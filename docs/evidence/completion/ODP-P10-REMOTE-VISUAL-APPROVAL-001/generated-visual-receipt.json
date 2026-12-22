@@ -1,0 +1,333 @@
+{
+  "status": "automated_rejected",
+  "acceptance_tier": "tier1",
+  "defects": [
+    "/operator?ws=network&tab=radar @390 recorded 1 console error(s)",
+    "/operator?ws=network&tab=radar @1024 recorded 1 console error(s)",
+    "/operator?ws=network&tab=radar @1440 recorded 1 console error(s)",
+    "/operator?ws=network&tab=listings @390 recorded 1 console error(s)",
+    "/operator?ws=network&tab=listings @1024 recorded 1 console error(s)",
+    "/operator?ws=network&tab=listings @1440 recorded 1 console error(s)",
+    "api_release_sha is unobserved in the release-identity response",
+    "web_release_sha is unobserved in the release-identity response"
+  ],
+  "generator": "delivery_toolchain/e2e/build_visual_approval_receipt.py",
+  "inputs": {
+    "audit": {
+      "path": "/home/lupin/odayplus/.odp_data/release/full-uat-current-dev-20261203/dec20-vm-chromium-visual-and-uat/staging-p10-business/staging-business-visual-audit.json",
+      "sha256": "02a2c15bda9d7fe967367999ad523e0c31f1e9a1a7cf225191f8727f8c9dbea9"
+    },
+    "screenshot_dir": "/home/lupin/odayplus/.orchestrator/worker-runtime/scratch/antigravity2-20261222T192145Z-e4a1f712/p10-receipt-stage",
+    "canonical_html": {
+      "path": "/tmp/pantheon-worker-worktrees/pantheon/odp-p10-remote-visual-approval-001-dev-6/docs_archive/00_source_zips/operator_console/r7-20260720-package-10/extracted/Oday Plus Operator Console.dc.html",
+      "sha256": "cc4e6ae97462bc99b1c2353c792cb3bec40d51a6c5efcfde165e5f47105e661d"
+    }
+  },
+  "audit_recorded_at_utc": "2026-12-20T14:15:00.109Z",
+  "audit_environment": "staging-ephemeral-1432",
+  "audit_base_url": "https://console-staging.oday-plus.com.tw",
+  "authenticated": true,
+  "actor": "stg-p10-ops-tqckx0",
+  "actor_roles": [
+    "operations_manager",
+    "marketing_manager",
+    "expansion_user",
+    "site_reviewer",
+    "executive"
+  ],
+  "canonical_html_sha256": "cc4e6ae97462bc99b1c2353c792cb3bec40d51a6c5efcfde165e5f47105e661d",
+  "release_sha": "c5ace8df081bad585bdd837aecd5b87a5a8dd274",
+  "web_release_sha": null,
+  "api_release_sha": null,
+  "release_identity_observation": {
+    "http_status": 504,
+    "error_code": "WEB_API_UPSTREAM_TIMEOUT",
+    "api_release_sha": "unobserved",
+    "web_release_sha": "unobserved"
+  },
+  "production_fixture_count": 0,
+  "viewports": [
+    390,
+    1024,
+    1440
+  ],
+  "routes": [
+    "/operator",
+    "/operator?ws=govern",
+    "/operator?ws=growth",
+    "/operator?ws=network&tab=listings",
+    "/operator?ws=network&tab=radar",
+    "/operator?ws=store"
+  ],
+  "na_routes": [
+    {
+      "route": "/intake/:intakeId",
+      "reason": "raw audit discovered_intake_case.links is empty: 0 readable intake cases"
+    }
+  ],
+  "automated_checks": {
+    "authenticated_business_role": true,
+    "console_errors": 6,
+    "horizontal_overflow_count": 0
+  },
+  "screenshots": [
+    {
+      "route": "/operator",
+      "viewport": 390,
+      "release_sha": null,
+      "path": "operator_390px.png",
+      "sha256": "7f701251840986d437468bcdea7d87be87313f1950f275c8bc8dc35a9f6e3458",
+      "console_error_count": 0,
+      "console_errors": [],
+      "http_errors": [],
+      "has_horizontal_overflow": false,
+      "overflow_px": 0
+    },
+    {
+      "route": "/operator",
+      "viewport": 1024,
+      "release_sha": null,
+      "path": "operator_1024px.png",
+      "sha256": "877735f53fe3f588b64614d0ed8fb274f1f0688330daaaac818d10792bd2efab",
+      "console_error_count": 0,
+      "console_errors": [],
+      "http_errors": [],
+      "has_horizontal_overflow": false,
+      "overflow_px": 0
+    },
+    {
+      "route": "/operator",
+      "viewport": 1440,
+      "release_sha": null,
+      "path": "operator_1440px.png",
+      "sha256": "8761c94d45e704ddec13e82d37d179ece179298bc034a67fd7b4a0026268a337",
+      "console_error_count": 0,
+      "console_errors": [],
+      "http_errors": [],
+      "has_horizontal_overflow": false,
+      "overflow_px": 0
+    },
+    {
+      "route": "/operator?ws=store",
+      "viewport": 390,
+      "release_sha": null,
+      "path": "store_390px.png",
+      "sha256": "4fb161e2b8a163d305649ca0889ec17a5e6a6568ff82e28b7e371d89d8cb13e9",
+      "console_error_count": 0,
+      "console_errors": [],
+      "http_errors": [],
+      "has_horizontal_overflow": false,
+      "overflow_px": 0
+    },
+    {
+      "route": "/operator?ws=store",
+      "viewport": 1024,
+      "release_sha": null,
+      "path": "store_1024px.png",
+      "sha256": "d5598119aa97ee026314d63c65819c08f4d99c640ae850ddaa48597b209f5f3e",
+      "console_error_count": 0,
+      "console_errors": [],
+      "http_errors": [],
+      "has_horizontal_overflow": false,
+      "overflow_px": 0
+    },
+    {
+      "route": "/operator?ws=store",
+      "viewport": 1440,
+      "release_sha": null,
+      "path": "store_1440px.png",
+      "sha256": "16f15b4e0bf4db1a997ab6c2e17c24ec50e1bc797873efc280a70d7aa9b22f0a",
+      "console_error_count": 0,
+      "console_errors": [],
+      "http_errors": [],
+      "has_horizontal_overflow": false,
+      "overflow_px": 0
+    },
+    {
+      "route": "/operator?ws=growth",
+      "viewport": 390,
+      "release_sha": null,
+      "path": "growth_390px.png",
+      "sha256": "e35f8d0e21cef9fad85611c5897fcfd201b4d887691d3fa5007913b88bea2014",
+      "console_error_count": 0,
+      "console_errors": [],
+      "http_errors": [],
+      "has_horizontal_overflow": false,
+      "overflow_px": 0
+    },
+    {
+      "route": "/operator?ws=growth",
+      "viewport": 1024,
+      "release_sha": null,
+      "path": "growth_1024px.png",
+      "sha256": "cd35a87ea151429f5b3eacf061be9ebb92039fcb097d45d8ee1e5c774f7cc660",
+      "console_error_count": 0,
+      "console_errors": [],
+      "http_errors": [],
+      "has_horizontal_overflow": false,
+      "overflow_px": 0
+    },
+    {
+      "route": "/operator?ws=growth",
+      "viewport": 1440,
+      "release_sha": null,
+      "path": "growth_1440px.png",
+      "sha256": "5bde9c927a4ef396e82c362b4058d92cb80675a81a0f508efb6f6b793e81c9e8",
+      "console_error_count": 0,
+      "console_errors": [],
+      "http_errors": [],
+      "has_horizontal_overflow": false,
+      "overflow_px": 0
+    },
+    {
+      "route": "/operator?ws=network&tab=radar",
+      "viewport": 390,
+      "release_sha": null,
+      "path": "network-radar_390px.png",
+      "sha256": "3b2ce98dc109aaba7d1569022526e6810d349050d31c911d47fcc61e90f84d05",
+      "console_error_count": 1,
+      "console_errors": [
+        "Failed to load resource: the server responded with a status of 503 ()"
+      ],
+      "http_errors": [
+        {
+          "status": 503,
+          "url": "https://console-staging.oday-plus.com.tw/api/v1/operator/network-scoring"
+        }
+      ],
+      "has_horizontal_overflow": false,
+      "overflow_px": 0
+    },
+    {
+      "route": "/operator?ws=network&tab=radar",
+      "viewport": 1024,
+      "release_sha": null,
+      "path": "network-radar_1024px.png",
+      "sha256": "8dd73bde8d0b09b29ce319f507d586b92ba44663f8d6d9ca960394f764036f3c",
+      "console_error_count": 1,
+      "console_errors": [
+        "Failed to load resource: the server responded with a status of 503 ()"
+      ],
+      "http_errors": [
+        {
+          "status": 503,
+          "url": "https://console-staging.oday-plus.com.tw/api/v1/operator/network-scoring"
+        }
+      ],
+      "has_horizontal_overflow": false,
+      "overflow_px": 0
+    },
+    {
+      "route": "/operator?ws=network&tab=radar",
+      "viewport": 1440,
+      "release_sha": null,
+      "path": "network-radar_1440px.png",
+      "sha256": "e2a7e476b8e0ae87149bead7a6687f66ca85711bf16eef729755ac22ff8b6ef5",
+      "console_error_count": 1,
+      "console_errors": [
+        "Failed to load resource: the server responded with a status of 503 ()"
+      ],
+      "http_errors": [
+        {
+          "status": 503,
+          "url": "https://console-staging.oday-plus.com.tw/api/v1/operator/network-scoring"
+        }
+      ],
+      "has_horizontal_overflow": false,
+      "overflow_px": 0
+    },
+    {
+      "route": "/operator?ws=network&tab=listings",
+      "viewport": 390,
+      "release_sha": null,
+      "path": "network-listings_390px.png",
+      "sha256": "e3a023d4c32fa6ce3bd19b9b9834adf0c505878a0817fba16a64edb962a64192",
+      "console_error_count": 1,
+      "console_errors": [
+        "Failed to load resource: the server responded with a status of 503 ()"
+      ],
+      "http_errors": [
+        {
+          "status": 503,
+          "url": "https://console-staging.oday-plus.com.tw/api/v1/operator/network-scoring"
+        }
+      ],
+      "has_horizontal_overflow": false,
+      "overflow_px": 0
+    },
+    {
+      "route": "/operator?ws=network&tab=listings",
+      "viewport": 1024,
+      "release_sha": null,
+      "path": "network-listings_1024px.png",
+      "sha256": "8dd73bde8d0b09b29ce319f507d586b92ba44663f8d6d9ca960394f764036f3c",
+      "console_error_count": 1,
+      "console_errors": [
+        "Failed to load resource: the server responded with a status of 503 ()"
+      ],
+      "http_errors": [
+        {
+          "status": 503,
+          "url": "https://console-staging.oday-plus.com.tw/api/v1/operator/network-scoring"
+        }
+      ],
+      "has_horizontal_overflow": false,
+      "overflow_px": 0
+    },
+    {
+      "route": "/operator?ws=network&tab=listings",
+      "viewport": 1440,
+      "release_sha": null,
+      "path": "network-listings_1440px.png",
+      "sha256": "e2a7e476b8e0ae87149bead7a6687f66ca85711bf16eef729755ac22ff8b6ef5",
+      "console_error_count": 1,
+      "console_errors": [
+        "Failed to load resource: the server responded with a status of 503 ()"
+      ],
+      "http_errors": [
+        {
+          "status": 503,
+          "url": "https://console-staging.oday-plus.com.tw/api/v1/operator/network-scoring"
+        }
+      ],
+      "has_horizontal_overflow": false,
+      "overflow_px": 0
+    },
+    {
+      "route": "/operator?ws=govern",
+      "viewport": 390,
+      "release_sha": null,
+      "path": "govern_390px.png",
+      "sha256": "e15bf3dbcef819d9246191d52ecdd048a01e69fc3b8eb6d0e48b6fb8c43867de",
+      "console_error_count": 0,
+      "console_errors": [],
+      "http_errors": [],
+      "has_horizontal_overflow": false,
+      "overflow_px": 0
+    },
+    {
+      "route": "/operator?ws=govern",
+      "viewport": 1024,
+      "release_sha": null,
+      "path": "govern_1024px.png",
+      "sha256": "909cb109b2f82b5f8193bf43c9fdf26e5d01bec71a7536c0c240b0ebdf3625c0",
+      "console_error_count": 0,
+      "console_errors": [],
+      "http_errors": [],
+      "has_horizontal_overflow": false,
+      "overflow_px": 0
+    },
+    {
+      "route": "/operator?ws=govern",
+      "viewport": 1440,
+      "release_sha": null,
+      "path": "govern_1440px.png",
+      "sha256": "cf4a79007c6328284bdcfa48c073d9c8c7693b1019ef5da18a383c378daf723c",
+      "console_error_count": 0,
+      "console_errors": [],
+      "http_errors": [],
+      "has_horizontal_overflow": false,
+      "overflow_px": 0
+    }
+  ]
+}
