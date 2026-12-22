@@ -361,9 +361,12 @@ class PostgresModelReadySource:
                 )
         import hashlib
 
+        # The fingerprint binds the declared model-ready contract columns. The
+        # optional prior-feature maturity guard is projected and NULL-checked
+        # above; the installed view version/SQL digest already binds its source.
         query_fingerprint = hashlib.sha256(
             (
-                f"{spec.relation}|{','.join(selected_columns)}|"
+                f"{spec.relation}|{','.join(spec.required_columns)}|"
                 f"{bounds.start.isoformat()}|{bounds.end.isoformat()}|{bounds.max_rows}"
             ).encode()
         ).hexdigest()
