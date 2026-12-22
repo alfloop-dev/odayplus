@@ -46,6 +46,10 @@ SUPERVISOR_STOP_GRACE_SECONDS = 20.0
 # A watchdog may start the stopped version again before the rollout takes the lock.
 SWITCH_LOCK_TIMEOUT_SECONDS = 60.0
 SWITCH_LOCK_RETRY_SECONDS = 0.1
+# A cron watchdog run is one-shot; one that outlives this is not going to finish.
+WATCHDOG_EXIT_TIMEOUT_SECONDS = 60.0
+WATCHDOG_SCRIPTS = frozenset({"supervisor_watchdog.py", "run-supervisor-watchdog.sh"})
+HUMAN_ACTORS = frozenset({"human/ops", "human", "ops"})
 # Proof needs one completed loop of the new process, which took 31s on the live
 # fleet on 2026-11-06 and grows with the amount of work queued.
 LOADED_RUNTIME_PROOF_TIMEOUT_SECONDS = 300.0
@@ -444,61 +448,90 @@ def stop_supervisors(runtime: Path) -> str | None:
     return f"supervisors of {runtime} did not stop: {remaining}" if remaining else None
 
 
-def previous_runtime_binding_refusal(
-    link: Path, previous: Path | None, status_root: Path, launcher_before: FileSnapshot,
-) -> str | None:
-    """Why ``previous`` is not proven to be the runtime of ``status_root``, or None.
+def watchdog_pids(runtime: Path) -> list[int]:
+    """Live watchdog runs serving ``runtime``, whether started by path or stable link."""
+    matches: list[int] = []
+    for proc_dir in Path("/proc").iterdir():
+        if not proc_dir.name.isdigit() or int(proc_dir.name) == os.getpid():
+            continue
+        try:
+            argv = [part.decode(errors="ignore") for part in (proc_dir / "cmdline").read_bytes().split(b"\0") if part]
+        except OSError:
+            continue
+        # The interpreter's script argument, not any process that mentions it.
+        script = next((Path(part) for part in argv[:3] if Path(part).name in WATCHDOG_SCRIPTS), None)
+        if script is None:
+            continue
+        try:
+            cwd = (proc_dir / "cwd").resolve(strict=True)
+        except OSError:
+            cwd = None
+        if cwd == runtime or (script.is_absolute() and script.resolve().is_relative_to(runtime)):
+            matches.append(int(proc_dir.name))
+    return sorted(matches)
 
-    The rollout knows the previous runtime only as the target of its stable
-    link.  That runtime served this canonical status root when the root's
-    status launcher is the one a rollout installed for the same link (and, on
-    watchdog installations, admission has verified the root's singleton is
-    held by that runtime's one supervisor or by nobody).  A runtime that is a
-    status root of its own may have rotated another root's log there.
+
+def wait_for_watchdog_exit(runtime: Path) -> None:
+    """Confirm no watchdog run of ``runtime`` is left; it may still write old-format records.
+
+    A run is not signalled: it can be in the middle of a state or log write.
     """
-    if previous is None:
-        return "no_previous_runtime"
-    if previous == status_root:
-        return "previous_runtime_is_the_status_root"
-    if (previous / ".orchestrator" / "config.json").exists():
-        return "previous_runtime_has_its_own_status_root"
-    if not launcher_before.exists or launcher_before.content != status_launcher(link):
-        return "status_root_not_bound_to_runtime_link"
-    return None
+    deadline = time.monotonic() + WATCHDOG_EXIT_TIMEOUT_SECONDS
+    while pids := watchdog_pids(runtime):
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"watchdogs of {runtime} did not exit: {pids}")
+        time.sleep(SWITCH_LOCK_RETRY_SECONDS)
 
 
-def adopt_previous_runtime_archives(
-    config: dict[str, Any], previous_runtime: Path | None, target: Path, binding_refusal: str | None,
-    adopted: list[Path], *, report_refusals: bool = True,
-) -> None:
-    """Hand the stopped runtime's Supervisor archives to the canonical archive.
+def unsettled_human_records(status_root: Path) -> list[str]:
+    """Cards whose Human/Ops records must be settled by the version that wrote them.
 
-    Runtimes before the canonical archive location rotated the canonical log
-    into their own checkout.  Runs only under ``switch_lock`` with that
-    runtime's writers stopped and before the selected runtime is published;
-    ``adopted`` collects copies to discard if the switch is rolled back.  A
-    runtime not bound to this status root hands nothing over, so readers keep
-    failing closed on the history it holds.
+    The new version does not reconstruct older approvals or handoffs. Read
+    only: Supervisor settles the listed cards, then the rollout runs again.
     """
-    if previous_runtime is None or previous_runtime == target:
-        return
-    legacy_dir = previous_runtime / common.ACTIVITY_LOG_ARCHIVE_SUBDIR
-    if not legacy_dir.is_dir():
-        return
-    if binding_refusal:
-        if report_refusals:
-            print(f"legacy_archive_not_adopted={legacy_dir} reason={binding_refusal}")
-        return
-    running = common.iter_supervisor_pids(previous_runtime)
-    if running:
-        raise RuntimeError(f"supervisors of {previous_runtime} still running: {running}")
-    outcome = common.adopt_legacy_activity_log_archives(config, previous_runtime)
-    adopted.extend(outcome["adopted"])
-    for path in outcome["adopted"]:
-        print(f"legacy_archive_adopted={path}")
-    if report_refusals:
-        for path, reason in outcome["unbound"]:
-            print(f"legacy_archive_not_adopted={path} reason={reason}")
+    status_file = status_root / "ai-status.json"
+    if not status_file.exists():
+        return []
+    try:
+        board = json.loads(status_file.read_text(encoding="utf-8"))
+        tasks = {
+            str(task["id"]): task
+            for task in board.get("tasks") or []
+            if task.get("status") not in {"done", "archived", "cancelled"}
+        }
+        handoffs = list(board.get("handoffs") or [])
+
+        def human(value: Any) -> bool:
+            return str(value or "").strip().casefold() in HUMAN_ACTORS
+
+        found: list[str] = []
+        for task_id, task in tasks.items():
+            if task.get("status") in {"review", "review_approved"}:
+                seats = [seat for seat in ("owner", "reviewer") if human(task.get(seat))]
+                if seats:
+                    found.append(f"{task_id}: Human/Ops is {' and '.join(seats)} in {task['status']}")
+            approval = task.get("human_continuation_approval")
+            if approval is not None and (
+                not isinstance(approval, dict) or approval.get("status") not in {"consumed", "expired", "rejected"}
+            ):
+                found.append(f"{task_id}: unconsumed continuation approval")
+        for handoff in handoffs:
+            task_id = str(handoff.get("task_id"))
+            if (
+                task_id in tasks
+                and handoff.get("status") not in {"done", "superseded"}
+                and human(handoff.get("to"))
+            ):
+                found.append(f"{task_id}: unsettled handoff to Human/Ops")
+        return found
+    except (OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
+        raise RuntimeError(f"canonical status is unreadable; Human/Ops record check cannot run: {exc}") from exc
+
+
+def require_settled_human_records(status_root: Path) -> None:
+    found = unsettled_human_records(status_root)
+    if found:
+        raise RuntimeError("unsettled Human/Ops records; Supervisor must settle them first: " + "; ".join(found))
 
 
 @contextlib.contextmanager
@@ -653,6 +686,11 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit(f"refusing rollout: restart_not_admissible: unusable_config: {exc}") from exc
         require_restart_admissible(watchdog_context, previous)
         print("restart_admission=admissible")
+    try:
+        require_settled_human_records(status_root)
+    except RuntimeError as exc:
+        raise SystemExit(f"refusing rollout: {exc}") from exc
+    print("human_records=settled")
     if args.dry_run:
         return 0
 
@@ -675,6 +713,10 @@ def main(argv: list[str] | None = None) -> int:
     if git(target, "rev-list", "--count", f"HEAD..{args.tracking_ref}") != "0":
         raise SystemExit("fresh runtime is behind tracking ref after preparation")
 
+    try:
+        require_settled_human_records(status_root)
+    except RuntimeError as exc:
+        raise SystemExit(f"refusing rollout: {exc}") from exc
     if watchdog_context is not None:
         # Preparing the worktree takes a while, and the cron watchdog keeps acting.
         require_restart_admissible(watchdog_context, previous)
@@ -683,7 +725,6 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("refusing rollout: canonical protected paths changed before runtime switch")
 
     launcher_before = snapshot_file(launcher)
-    binding_refusal = previous_runtime_binding_refusal(link, previous, status_root, launcher_before)
     if watchdog_context is not None:
         config = watchdog_context.config
 
@@ -731,25 +772,26 @@ def main(argv: list[str] | None = None) -> int:
         restore_file(launcher, launcher_before)
 
     # Fixed order under one hold of the singleton lock: stop the previous
-    # version, hand its archives over and verify them, then publish the
-    # stable entry points.  Only after the lock is released can any version
-    # start, and only the selected one is reachable by then.
-    adopted: list[Path] = []
+    # version, confirm its watchdog runs have exited, read the board nobody of
+    # that version writes any more, then publish the stable entry points. Only
+    # after the lock is released can any version start, and only the selected
+    # one is reachable by then.
+    replaces = previous is not None and previous != target
     try:
         with switch_lock(config, stop_previous):
+            if replaces:
+                wait_for_watchdog_exit(previous)
+            require_settled_human_records(status_root)
             try:
-                adopt_previous_runtime_archives(config, previous, target, binding_refusal, adopted)
                 # Install the stable entry point before changing the runtime
                 # symlink so every status writer follows the same code plane.
                 replace_file(launcher, status_launcher(link), 0o755)
                 point_link(link, target)
-                # A writer still running old code may have rotated meanwhile.
-                adopt_previous_runtime_archives(
-                    config, previous, target, binding_refusal, adopted, report_refusals=False,
-                )
+                # Cron may have started one more through the link before it moved.
+                if replaces:
+                    wait_for_watchdog_exit(previous)
             except BaseException:
                 restore_selection()
-                common.discard_adopted_activity_log_archives(adopted)
                 raise
     except Exception as exc:
         failure = f"switch raised {type(exc).__name__}: {exc}"
@@ -763,12 +805,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     # Roll back in the reverse order: stop the selected version's users and
-    # take the lock, restore the selection, withdraw the handed-over copies,
-    # and only then start the previous version.
+    # take the lock, restore the selection, and only then start the previous
+    # version.
     try:
         with switch_lock(config, stop_selected):
             restore_selection()
-            common.discard_adopted_activity_log_archives(adopted)
     except Exception as exc:
         raise SystemExit(
             f"supervisor restart failed: {failure}; rollback NOT done, selected runtime left in place: "

@@ -605,15 +605,6 @@ _NO_ALT_APPROVAL_FIELDS = (
     "review_churn_previous_owner",
 )
 
-_V2_CONTINUATION_APPROVAL_FIELDS = (
-    "task_event_version",
-    "covered_blocker_refs",
-    "covered_reopen_refs",
-    "review_churn_escalated_at",
-    *_NO_ALT_APPROVAL_FIELDS,
-)
-
-
 class ReviewChurnWaitBound(NamedTuple):
     mode: str  # "threshold" | "no_alt" | "blocker"
     escalated_count: int = 0
@@ -627,272 +618,23 @@ def _approval_has_no_alt_binding(approval: dict[str, Any]) -> bool:
     return any(field in approval for field in _NO_ALT_APPROVAL_FIELDS)
 
 
-def _approval_uses_v2_wait_format(approval: dict[str, Any]) -> bool:
-    return any(field in approval for field in _V2_CONTINUATION_APPROVAL_FIELDS)
-
-
-def _prior_threshold_escalation_consumed_at(
-    task: dict[str, Any],
-    escalated_count: int,
-    escalated_at: str,
-    *,
-    exclude_approval_id: str = "",
-) -> datetime | None:
-    """Return earliest verified consumption timestamp for a prior threshold escalation."""
-    task_id = str(task.get("id") or "").strip()
-    if escalated_count <= 0 or not task_id:
-        return None
-    escalated_dt: datetime | None = None
-    if escalated_at:
-        escalated_dt = parse_timestamp(escalated_at)
-        if escalated_dt is None:
-            return None
-        escalated_dt = escalated_dt.astimezone(UTC)
-
-    matched_dts: list[datetime] = []
-    for entry in task.get("human_continuation_approval_history") or []:
-        if not isinstance(entry, dict):
-            continue
-        entry_id = str(entry.get("approval_id") or "").strip()
-        if exclude_approval_id and entry_id == exclude_approval_id:
-            continue
-        if str(entry.get("status") or "").strip().lower() != "consumed":
-            continue
-        if str(entry.get("task_id") or "").strip() != task_id:
-            continue
-        if canonical_agent_name(entry.get("issued_by")) != "Human/Ops":
-            continue
-        if _approval_has_no_alt_binding(entry):
-            continue
-        raw_entry_esc = entry.get("review_churn_escalated_at_count")
-        if isinstance(raw_entry_esc, bool):
-            continue
-        if _continuation_nonnegative_int(raw_entry_esc) != escalated_count:
-            continue
-        if "review_reopen_count" in entry:
-            raw_entry_reopen = entry.get("review_reopen_count")
-            if isinstance(raw_entry_reopen, bool):
-                continue
-            if _continuation_nonnegative_int(raw_entry_reopen) != escalated_count:
-                continue
-        entry_issued_dt = parse_timestamp(entry.get("issued_at"))
-        entry_consumed_dt = parse_timestamp(entry.get("consumed_at"))
-        if entry_issued_dt is None or entry_consumed_dt is None:
-            continue
-        entry_issued_utc = entry_issued_dt.astimezone(UTC)
-        entry_consumed_utc = entry_consumed_dt.astimezone(UTC)
-        if entry_consumed_utc < entry_issued_utc:
-            continue
-        if escalated_dt is not None and entry_consumed_utc < escalated_dt:
-            continue
-        matched_dts.append(entry_consumed_utc)
-    return min(matched_dts) if matched_dts else None
-
-
-def _legacy_overlapping_no_alt_wait_error(
-    task: dict[str, Any],
-    approval: dict[str, Any],
-    no_alt_wait: ReviewChurnWaitBound,
-    *,
-    state: dict[str, Any] | None = None,
-    for_consumption: bool = False,
-) -> str | None:
-    """Validate a pre-upgrade overlapping receipt against the active no-alt wait."""
-    if no_alt_wait.mode != "no_alt":
-        return "approval review-churn wait binding does not match active candidate-exhaustion wait"
-    if _approval_uses_v2_wait_format(approval):
-        return "approval binds settled threshold escalation instead of active candidate-exhaustion wait"
-    task_id = str(task.get("id") or "").strip()
-    if not task_id:
-        return "task has no id"
-    if "review_reopen_count" not in approval or isinstance(approval.get("review_reopen_count"), bool):
-        return "approval review_reopen_count is missing or malformed for candidate-exhaustion wait"
-    approval_reopen_count = _continuation_nonnegative_int(approval.get("review_reopen_count"))
-    if approval_reopen_count <= 0 or approval_reopen_count != no_alt_wait.no_alt_count:
-        return "approval review_reopen_count does not match active candidate-exhaustion round"
-    raw_approval_esc = approval.get("review_churn_escalated_at_count")
-    if isinstance(raw_approval_esc, bool):
-        return "approval review_churn_escalated_at_count is malformed"
-    approval_esc_count = _continuation_nonnegative_int(raw_approval_esc)
-    raw_task_esc = task.get("review_churn_escalated_at_count")
-    if isinstance(raw_task_esc, bool):
-        return "task review_churn_escalated_at_count is malformed"
-    task_esc_count = _continuation_nonnegative_int(raw_task_esc)
-    if approval_esc_count <= 0 or approval_esc_count != task_esc_count:
-        return "approval review_churn_escalated_at_count does not match prior threshold escalation"
-    if no_alt_wait.no_alt_count <= approval_esc_count:
-        return "approval candidate-exhaustion round does not follow prior threshold escalation"
-    no_alt_dt = parse_timestamp(no_alt_wait.no_alt_at)
-    issued_dt = parse_timestamp(approval.get("issued_at"))
-    if no_alt_dt is None or issued_dt is None:
-        return "approval issued_at and wait timestamp must be timezone-aware timestamps"
-    no_alt_utc = no_alt_dt.astimezone(UTC)
-    issued_utc = issued_dt.astimezone(UTC)
-    escalated_at = str(task.get("review_churn_escalated_at") or "").strip()
-    if escalated_at:
-        escalated_dt = parse_timestamp(escalated_at)
-        if escalated_dt is None:
-            return "task review_churn_escalated_at is malformed"
-        if no_alt_utc <= escalated_dt.astimezone(UTC):
-            return "candidate-exhaustion wait does not follow prior threshold escalation"
-    approval_id = str(approval.get("approval_id") or "").strip()
-    prior_consumed_dt = _prior_threshold_escalation_consumed_at(
-        task,
-        approval_esc_count,
-        escalated_at,
-        exclude_approval_id=approval_id,
-    )
-    if prior_consumed_dt is None or prior_consumed_dt > no_alt_utc:
-        return "prior threshold escalation lacks verified consumption before candidate-exhaustion wait"
-    if issued_utc < no_alt_utc or issued_utc < prior_consumed_dt:
-        return "approval issued_at predates the active candidate-exhaustion wait"
-    if not _continuation_provable_reopen_refs(
-        task,
-        task_id,
-        task_event_version=None,
-        wait_bound=no_alt_wait,
-        bound_blocker=None,
-        has_bound_blocker_ref=False,
-    ):
-        return "approval lacks verifiable same-round v1 review_reopen_history evidence"
-    if for_consumption:
-        if "blocker_authority_digest" not in approval:
-            return "approval blocker_authority_digest is missing"
-        if approval.get("blocker_authority_digest") != blocker_authority_digest(task):
-            return "approval blocker authority does not match the task"
-        record_id = (task.get("blocker_provenance") or {}).get("record_id")
-        if approval.get("blocker_provenance_id") != record_id:
-            return "approval blocker provenance does not match the task"
-        if isinstance(state, dict):
-            eligible_open, ineligible_open = _legacy_open_human_blockers_partition(state, task_id)
-            if ineligible_open:
-                return "task has open Human/Ops blockers that are not bound to a verifiable review_churn continuation"
-            if len(eligible_open) > 1:
-                return "task has multiple open review_churn Human/Ops blockers without covered_blocker_refs; escalate ambiguity to Supervisor"
-    return None
-
-
-def _continuation_no_alt_wait_bound(
-    task: dict[str, Any],
-    *,
-    source: dict[str, Any] | None = None,
-    require_current_owner_match: bool = True,
-) -> tuple[int, str, str] | None:
-    """Return ``(reassigned_count, last_reassigned_at, previous_owner)`` for a no-alt wait."""
-    src = source if isinstance(source, dict) else task
-    if not isinstance(src, dict):
-        return None
-    raw_count = src.get("review_churn_reassigned_at_count")
+def _continuation_no_alt_wait_bound(source: dict[str, Any]) -> tuple[int, str, str] | None:
+    """Return ``(reassigned_count, last_reassigned_at, previous_owner)`` recorded by ``source``."""
+    raw_count = source.get("review_churn_reassigned_at_count")
     if isinstance(raw_count, bool):
         return None
     reassigned_count = _continuation_nonnegative_int(raw_count)
-    last_reassigned_at = str(src.get("review_churn_last_reassigned_at") or "").strip()
-    previous_owner = canonical_agent_name(src.get("review_churn_previous_owner"))
+    last_reassigned_at = str(source.get("review_churn_last_reassigned_at") or "").strip()
+    previous_owner = canonical_agent_name(source.get("review_churn_previous_owner"))
     if reassigned_count <= 0 or parse_timestamp(last_reassigned_at) is None or not previous_owner:
         return None
-    if source is None and require_current_owner_match:
-        task_owner = canonical_agent_name(task.get("owner"))
-        if not task_owner or previous_owner.casefold() != task_owner.casefold():
-            return None
     return (reassigned_count, last_reassigned_at, previous_owner)
 
 
-def _historical_legacy_no_alt_wait_bound(
-    task: dict[str, Any],
-    approval: dict[str, Any],
-) -> ReviewChurnWaitBound | None:
-    """Reconstruct a verifiable historical no-alt wait bound for a consumed pre-upgrade receipt."""
-    if not isinstance(task, dict) or not isinstance(approval, dict):
-        return None
-    if str(approval.get("status") or "").strip().lower() != "consumed":
-        return None
-    if _approval_uses_v2_wait_format(approval):
-        return None
-    if canonical_agent_name(approval.get("consumed_by")) != "Orchestrator":
-        return None
-    if not _is_valid_sha256_hex(approval.get("blocker_authority_digest")):
-        return None
-    if not str(approval.get("approval_id") or "").strip():
-        return None
-    if not _continuation_approval_nonce_is_valid(approval.get("nonce")):
-        return None
-    if "review_reopen_count" not in approval or isinstance(approval.get("review_reopen_count"), bool):
-        return None
-    approval_reopen_count = _continuation_nonnegative_int(approval.get("review_reopen_count"))
-    if approval_reopen_count <= 0:
-        return None
-    issued_dt = parse_timestamp(approval.get("issued_at"))
-    consumed_dt = parse_timestamp(approval.get("consumed_at"))
-    if issued_dt is None or consumed_dt is None:
-        return None
-    issued_utc = issued_dt.astimezone(UTC)
-    if issued_utc > consumed_dt.astimezone(UTC):
-        return None
-    task_reassigned_count = _continuation_nonnegative_int(task.get("review_churn_reassigned_at_count"))
-    if task_reassigned_count < approval_reopen_count:
-        return None
-
-    if task_reassigned_count == approval_reopen_count:
-        task_no_alt = _continuation_no_alt_wait_bound(task, require_current_owner_match=False)
-        if task_no_alt is None or task_no_alt[0] != approval_reopen_count:
-            return None
-        no_alt_dt = parse_timestamp(task_no_alt[1])
-        if no_alt_dt is None or no_alt_dt.astimezone(UTC) > issued_utc:
-            return None
-        return ReviewChurnWaitBound(
-            mode="no_alt",
-            no_alt_count=task_no_alt[0],
-            no_alt_at=task_no_alt[1],
-            no_alt_owner=task_no_alt[2],
-        )
-
-    task_id = str(task.get("id") or "").strip()
-    if not task_id:
-        return None
-    matching: list[dict[str, Any]] = []
-    for entry in task.get("review_reopen_history") or []:
-        if not isinstance(entry, dict) or not _is_substantive_reopen_entry(entry):
-            continue
-        ref = _normalized_task_event_ref(task_id, entry)
-        if ref is None or ref[2] <= 0:
-            continue
-        if _continuation_nonnegative_int(entry.get("count")) == approval_reopen_count:
-            matching.append(entry)
-    if len(matching) != 1:
-        return None
-    entry = matching[0]
-    entry_at = str(entry.get("at") or entry.get("ts") or entry.get("created_at") or "").strip()
-    entry_owner = canonical_agent_name(entry.get("owner"))
-    entry_dt = parse_timestamp(entry_at)
-    if entry_dt is None or not entry_owner:
-        return None
-    entry_utc = entry_dt.astimezone(UTC)
-    if entry_utc > issued_utc:
-        return None
-    task_last_reassigned_at = str(task.get("review_churn_last_reassigned_at") or "").strip()
-    if task_last_reassigned_at:
-        task_last_reassigned_dt = parse_timestamp(task_last_reassigned_at)
-        if task_last_reassigned_dt is not None and entry_utc > task_last_reassigned_dt.astimezone(UTC):
-            return None
-    return ReviewChurnWaitBound(
-        mode="no_alt",
-        no_alt_count=approval_reopen_count,
-        no_alt_at=entry_at,
-        no_alt_owner=entry_owner,
-    )
-
-
-def _approval_review_churn_wait_bound(
-    task: dict[str, Any],
-    approval: dict[str, Any],
-    *,
-    has_bound_blocker_ref: bool = False,
-) -> ReviewChurnWaitBound | None:
-    """Return the review-churn wait bound carried by ``approval``."""
-    if not isinstance(approval, dict):
-        return None
+def _approval_review_churn_wait_bound(approval: dict[str, Any]) -> ReviewChurnWaitBound | None:
+    """Return the review-churn wait ``approval`` itself records, never one inferred from the task."""
     if _approval_has_no_alt_binding(approval):
-        no_alt_bound = _continuation_no_alt_wait_bound(task, source=approval)
+        no_alt_bound = _continuation_no_alt_wait_bound(approval)
         if no_alt_bound is None:
             return None
         return ReviewChurnWaitBound(
@@ -904,86 +646,13 @@ def _approval_review_churn_wait_bound(
     raw_escalated = approval.get("review_churn_escalated_at_count")
     if isinstance(raw_escalated, bool):
         return None
-    approval_escalated_count = (
-        _continuation_nonnegative_int(raw_escalated) if raw_escalated is not None else 0
-    )
-    task_escalated_count = _continuation_nonnegative_int(task.get("review_churn_escalated_at_count"))
-    can_borrow_task_escalated_at = (
-        task_escalated_count == approval_escalated_count
-        if approval_escalated_count > 0
-        else (task_escalated_count == 0 and "review_churn_escalated_at" in approval)
-    )
-    escalated_at = str(
-        approval.get("review_churn_escalated_at")
-        or (task.get("review_churn_escalated_at") if can_borrow_task_escalated_at else "")
-        or ""
-    ).strip()
-    if approval_escalated_count > 0 or escalated_at:
-        if not _approval_uses_v2_wait_format(approval):
-            task_no_alt = _continuation_no_alt_wait_bound(task)
-            if task_no_alt is not None:
-                candidate_no_alt: ReviewChurnWaitBound | None = ReviewChurnWaitBound(
-                    mode="no_alt",
-                    no_alt_count=task_no_alt[0],
-                    no_alt_at=task_no_alt[1],
-                    no_alt_owner=task_no_alt[2],
-                )
-            else:
-                candidate_no_alt = _historical_legacy_no_alt_wait_bound(task, approval)
-            if (
-                candidate_no_alt is not None
-                and _legacy_overlapping_no_alt_wait_error(
-                    task, approval, candidate_no_alt, for_consumption=False
-                )
-                is None
-            ):
-                return candidate_no_alt
+    escalated_count = _continuation_nonnegative_int(raw_escalated)
+    escalated_at = str(approval.get("review_churn_escalated_at") or "").strip()
+    if escalated_count > 0 or escalated_at:
         return ReviewChurnWaitBound(
-            mode="threshold",
-            escalated_count=approval_escalated_count,
-            escalated_at=escalated_at,
+            mode="threshold", escalated_count=escalated_count, escalated_at=escalated_at
         )
-    task_escalated_at = str(task.get("review_churn_escalated_at") or "").strip()
-    if (
-        task_escalated_at
-        and _continuation_nonnegative_int(task.get("review_churn_escalated_at_count")) == 0
-    ):
-        return ReviewChurnWaitBound(
-            mode="threshold",
-            escalated_count=0,
-            escalated_at=task_escalated_at,
-        )
-    no_alt_bound = _continuation_no_alt_wait_bound(task)
-    if no_alt_bound is not None:
-        if (
-            "review_reopen_count" in approval
-            and not isinstance(approval.get("review_reopen_count"), bool)
-            and no_alt_bound[0] != _continuation_nonnegative_int(approval.get("review_reopen_count"))
-        ):
-            return None
-        return ReviewChurnWaitBound(
-            mode="no_alt",
-            no_alt_count=no_alt_bound[0],
-            no_alt_at=no_alt_bound[1],
-            no_alt_owner=no_alt_bound[2],
-        )
-    if (
-        not _approval_uses_v2_wait_format(approval)
-        and _continuation_nonnegative_int(task.get("review_churn_escalated_at_count")) == 0
-    ):
-        historical_no_alt = _historical_legacy_no_alt_wait_bound(task, approval)
-        if historical_no_alt is not None and _continuation_provable_reopen_refs(
-            task,
-            str(task.get("id") or "").strip(),
-            task_event_version=None,
-            wait_bound=historical_no_alt,
-            bound_blocker=None,
-            has_bound_blocker_ref=False,
-            issued_at=str(approval.get("issued_at") or "").strip(),
-            strict_before_issued=False,
-        ):
-            return historical_no_alt
-    if has_bound_blocker_ref:
+    if approval.get("covered_blocker_refs"):
         return ReviewChurnWaitBound(mode="blocker")
     return None
 
@@ -1037,94 +706,13 @@ def _resolve_active_review_churn_wait(
             and (escalated_count == 0 or reassigned_count >= escalated_count)
         ):
             threshold_consumed = True
-        else:
-            for entry in task.get("human_continuation_approval_history") or []:
-                if not isinstance(entry, dict):
-                    continue
-                if str(entry.get("status") or "").strip().lower() != "consumed":
-                    continue
-                if _approval_has_no_alt_binding(entry):
-                    continue
-                entry_wait = _approval_review_churn_wait_bound(task, entry)
-                if entry_wait is not None and entry_wait.mode == "no_alt":
-                    continue
-                entry_esc_count = _continuation_nonnegative_int(
-                    entry.get("review_churn_escalated_at_count")
-                )
-                entry_consumed_raw = str(entry.get("consumed_at") or "").strip()
-                entry_consumed_dt = (
-                    parse_timestamp(entry_consumed_raw) if entry_consumed_raw else None
-                )
-                if escalated_count > 0 and entry_esc_count == escalated_count:
-                    if (
-                        escalated_dt is None
-                        or entry_consumed_dt is None
-                        or entry_consumed_dt.astimezone(UTC) >= escalated_dt.astimezone(UTC)
-                    ):
-                        threshold_consumed = True
-                        break
-                elif (
-                    escalated_count == 0
-                    and escalated_dt is not None
-                    and entry_consumed_dt is not None
-                    and entry_consumed_dt.astimezone(UTC) >= escalated_dt.astimezone(UTC)
-                ):
-                    threshold_consumed = True
-                    break
 
-    no_alt_consumed = False
-    if has_no_alt_marker and blocked_dt is not None:
-        if consumed_dt is not None and consumed_dt.astimezone(UTC) >= blocked_dt.astimezone(UTC):
-            no_alt_consumed = True
-        else:
-            for entry in task.get("human_continuation_approval_history") or []:
-                if not isinstance(entry, dict):
-                    continue
-                if str(entry.get("status") or "").strip().lower() != "consumed":
-                    continue
-                entry_has_reassigned = "review_churn_reassigned_at_count" in entry
-                entry_reassigned_count = _continuation_nonnegative_int(
-                    entry.get("review_churn_reassigned_at_count")
-                )
-                entry_last_reassigned_at = str(
-                    entry.get("review_churn_last_reassigned_at") or ""
-                ).strip()
-                entry_consumed_raw = str(entry.get("consumed_at") or "").strip()
-                entry_consumed_dt = (
-                    parse_timestamp(entry_consumed_raw) if entry_consumed_raw else None
-                )
-                if (
-                    entry_has_reassigned
-                    and entry_reassigned_count == reassigned_count
-                    and entry_last_reassigned_at == last_reassigned_at
-                ):
-                    no_alt_consumed = True
-                    break
-                entry_wait = _approval_review_churn_wait_bound(task, entry)
-                if (
-                    entry_wait is not None
-                    and entry_wait.mode == "no_alt"
-                    and entry_wait.no_alt_count == reassigned_count
-                    and entry_wait.no_alt_at == last_reassigned_at
-                ):
-                    no_alt_consumed = True
-                    break
-                if (
-                    entry_consumed_dt is not None
-                    and entry_consumed_dt.astimezone(UTC) >= blocked_dt.astimezone(UTC)
-                    and (
-                        (entry_has_reassigned and entry_reassigned_count >= reassigned_count)
-                        or (
-                            not entry_has_reassigned
-                            and _continuation_nonnegative_int(
-                                entry.get("review_churn_escalated_at_count")
-                            )
-                            == 0
-                        )
-                    )
-                ):
-                    no_alt_consumed = True
-                    break
+    no_alt_consumed = (
+        has_no_alt_marker
+        and blocked_dt is not None
+        and consumed_dt is not None
+        and consumed_dt.astimezone(UTC) >= blocked_dt.astimezone(UTC)
+    )
 
     threshold_active = has_threshold_marker and not threshold_consumed
     no_alt_active = has_no_alt_marker and blocked_dt is not None and not no_alt_consumed
@@ -1234,7 +822,7 @@ def continuation_approval_gate_error(
     if isinstance(state, dict):
         task_id = str(task.get("id") or "").strip()
         if task_id:
-            eligible_open, ineligible_open = _legacy_open_human_blockers_partition(state, task_id)
+            eligible_open, ineligible_open = _open_human_blockers_partition(state, task_id)
             if (eligible_open or ineligible_open) and not eligible_open:
                 return "task has open Human/Ops blockers that are not bound to a verifiable review_churn continuation"
     return None
@@ -1446,142 +1034,83 @@ def continuation_approval_validation_error(
             or approval_prev.casefold() != task_owner.casefold()
         ):
             return "approval review_churn_previous_owner does not match the task"
-    if "task_event_version" in approval:
-        raw_approval_version = approval.get("task_event_version")
-        if type(raw_approval_version) is not int or raw_approval_version < 0:
-            return "approval task_event_version is malformed"
-        task_event_version, version_error = _continuation_task_event_version(task)
-        if version_error:
-            return f"task {version_error}"
-        if raw_approval_version != task_event_version:
-            return "approval task_event_version does not match the task"
-    if "covered_blocker_refs" in approval:
-        raw_covered = approval.get("covered_blocker_refs")
-        if not isinstance(raw_covered, list):
-            return "approval covered_blocker_refs is malformed"
-        if len(raw_covered) > 1:
-            return "approval covers multiple blockers; bind a single provable blocker identity or escalate to Supervisor"
-        if len(raw_covered) == 1:
-            entry = raw_covered[0]
-            if not isinstance(entry, dict):
-                return "approval covered_blocker_refs entry is malformed"
-            has_valid_v1 = (
-                entry.get("event_schema_version") == 1
-                and bool(str(entry.get("event_id") or "").strip())
-                and type(entry.get("event_version")) is int
-                and entry["event_version"] > 0
-            )
-            has_valid_legacy = (
-                isinstance(entry.get("legacy_blocker_fingerprint"), str)
-                and bool(entry["legacy_blocker_fingerprint"].strip())
-            )
-            if not (has_valid_v1 or has_valid_legacy):
-                return "approval covered_blocker_refs entry is malformed"
-            if has_valid_v1 and "task_event_version" in approval:
-                raw_approval_version = approval.get("task_event_version")
-                if type(raw_approval_version) is int and entry["event_version"] > raw_approval_version:
-                    return "approval covered_blocker_refs event_version exceeds task_event_version"
+    for bound_field in ("task_event_version", "covered_blocker_refs", "covered_reopen_refs"):
+        if bound_field not in approval:
+            return f"approval does not bind {bound_field}; Human/Ops must issue a new approval"
+    approval_version = approval.get("task_event_version")
+    if type(approval_version) is not int or approval_version < 0:
+        return "approval task_event_version is malformed"
+    task_event_version, version_error = _continuation_task_event_version(task)
+    if version_error:
+        return f"task {version_error}"
+    if approval_version != task_event_version:
+        return "approval task_event_version does not match the task"
+    raw_covered = approval.get("covered_blocker_refs")
+    if not isinstance(raw_covered, list):
+        return "approval covered_blocker_refs is malformed"
+    if len(raw_covered) > 1:
+        return "approval covers multiple blockers; bind a single provable blocker identity or escalate to Supervisor"
+    if len(raw_covered) == 1:
+        entry = raw_covered[0]
+        if not isinstance(entry, dict):
+            return "approval covered_blocker_refs entry is malformed"
+        has_valid_v1 = (
+            entry.get("event_schema_version") == 1
+            and bool(str(entry.get("event_id") or "").strip())
+            and type(entry.get("event_version")) is int
+            and entry["event_version"] > 0
+        )
+        has_valid_legacy = (
+            isinstance(entry.get("legacy_blocker_fingerprint"), str)
+            and bool(entry["legacy_blocker_fingerprint"].strip())
+        )
+        if not (has_valid_v1 or has_valid_legacy):
+            return "approval covered_blocker_refs entry is malformed"
+        if has_valid_v1 and entry["event_version"] > approval_version:
+            return "approval covered_blocker_refs event_version exceeds task_event_version"
     if isinstance(state, dict):
-        eligible_open, ineligible_open = _legacy_open_human_blockers_partition(state, task_id)
-        open_human_blockers = eligible_open + ineligible_open
-        if "covered_blocker_refs" in approval:
-            raw_covered = approval.get("covered_blocker_refs")
-            if isinstance(raw_covered, list) and len(raw_covered) == 1:
-                bound_blocker = _find_blocker_by_identity_ref(state, task_id, raw_covered[0])
-                if bound_blocker is None or not _is_continuation_eligible_blocker(
-                    task_id, bound_blocker
-                ):
-                    return "approval covered_blocker_refs does not match an open verifiable review_churn blocker"
-            elif isinstance(raw_covered, list) and len(raw_covered) == 0:
-                if open_human_blockers:
-                    return "task has open Human/Ops blockers that are not bound to a verifiable review_churn continuation"
-        elif open_human_blockers:
-            if not eligible_open:
-                return "task has no open verifiable review_churn blocker for continuation"
-            if len(eligible_open) > 1:
-                return "task has multiple open review_churn Human/Ops blockers without covered_blocker_refs; escalate ambiguity to Supervisor"
+        eligible_open, ineligible_open = _open_human_blockers_partition(state, task_id)
+        if raw_covered:
+            bound = _find_blocker_by_identity_ref(state, task_id, raw_covered[0])
+            if bound is None or not _is_continuation_eligible_blocker(task_id, bound):
+                return "approval covered_blocker_refs does not match an open verifiable review_churn blocker"
+        elif eligible_open or ineligible_open:
+            return "task has open Human/Ops blockers that are not bound to a verifiable review_churn continuation"
     active_wait, active_error = _resolve_active_review_churn_wait(task, state=state)
     if active_wait is None:
         return active_error
     has_no_alt_fields = _approval_has_no_alt_binding(approval)
-    raw_blocker_refs = approval.get("covered_blocker_refs")
-    has_bound_blocker_ref = isinstance(raw_blocker_refs, list) and len(raw_blocker_refs) > 0
     if active_wait.mode == "no_alt":
-        if has_no_alt_fields:
-            approval_wait = _approval_review_churn_wait_bound(
-                task, approval, has_bound_blocker_ref=has_bound_blocker_ref
-            )
-            if approval_wait != active_wait:
-                return "approval review-churn wait binding does not match active candidate-exhaustion wait"
-        elif _approval_uses_v2_wait_format(approval):
-            if (
-                _continuation_nonnegative_int(approval.get("review_churn_escalated_at_count")) > 0
-                or bool(str(approval.get("review_churn_escalated_at") or "").strip())
-            ):
-                return "approval binds settled threshold escalation instead of active candidate-exhaustion wait"
+        if _approval_review_churn_wait_bound(approval) != active_wait:
             return "approval review-churn wait binding does not match active candidate-exhaustion wait"
-        elif _continuation_nonnegative_int(approval.get("review_churn_escalated_at_count")) > 0:
-            legacy_error = _legacy_overlapping_no_alt_wait_error(
-                task,
-                approval,
-                active_wait,
-                state=state,
-                for_consumption=True,
-            )
-            if legacy_error:
-                return legacy_error
-        else:
-            if (
-                "review_reopen_count" not in approval
-                or isinstance(approval.get("review_reopen_count"), bool)
-                or _continuation_nonnegative_int(approval.get("review_reopen_count"))
-                != active_wait.no_alt_count
-            ):
-                return "approval review_reopen_count does not match active candidate-exhaustion round"
-        effective_wait = active_wait
-    elif active_wait.mode == "threshold":
-        if has_no_alt_fields:
-            return "approval binds candidate-exhaustion wait instead of active threshold escalation"
-        effective_wait = active_wait
-    else:
-        if has_no_alt_fields:
-            return "approval binds candidate-exhaustion wait instead of active review-churn blocker"
-        effective_wait = active_wait
-    if "covered_reopen_refs" in approval:
-        raw_reopens = approval.get("covered_reopen_refs")
-        if not isinstance(raw_reopens, list):
-            return "approval covered_reopen_refs is malformed"
-        raw_approval_version = approval.get("task_event_version")
-        approval_version = raw_approval_version if type(raw_approval_version) is int and raw_approval_version >= 0 else None
-        bound_blocker = (
-            _find_blocker_by_identity_ref(state, task_id, raw_blocker_refs[0])
-            if has_bound_blocker_ref and len(raw_blocker_refs) == 1
-            else None
+    elif has_no_alt_fields:
+        return f"approval binds candidate-exhaustion wait instead of active {active_wait.mode} wait"
+    raw_reopens = approval.get("covered_reopen_refs")
+    if not isinstance(raw_reopens, list):
+        return "approval covered_reopen_refs is malformed"
+    if active_wait.mode == "no_alt" and not raw_covered and not raw_reopens:
+        return "approval covered_reopen_refs must bind verifiable same-round review_reopen_history evidence"
+    valid_churn_reopens = {
+        (entry["event_id"], entry["event_version"])
+        for entry in _continuation_provable_reopen_refs(
+            task,
+            task_id,
+            task_event_version=approval_version,
+            wait_bound=active_wait,
+            bound_blocker=(
+                _find_blocker_by_identity_ref(state, task_id, raw_covered[0]) if raw_covered else None
+            ),
+            has_bound_blocker_ref=bool(raw_covered),
         )
-        if effective_wait.mode == "no_alt" and not has_bound_blocker_ref and not raw_reopens:
-            return "approval covered_reopen_refs must bind verifiable same-round review_reopen_history evidence"
-        valid_churn_reopens = {
-            (entry["event_id"], entry["event_version"])
-            for entry in _continuation_provable_reopen_refs(
-                task,
-                task_id,
-                task_event_version=approval_version,
-                wait_bound=effective_wait,
-                bound_blocker=bound_blocker,
-                has_bound_blocker_ref=has_bound_blocker_ref,
-            )
-        }
-        for entry in raw_reopens:
-            if not isinstance(entry, dict):
-                return "approval covered_reopen_refs entry is malformed"
-            ev_id = str(entry.get("event_id") or "").strip()
-            ev_ver = entry.get("event_version")
-            if entry.get("event_schema_version") != 1 or not ev_id or type(ev_ver) is not int or ev_ver <= 0:
-                return "approval covered_reopen_refs entry is malformed"
-            if approval_version is not None and ev_ver > approval_version:
-                return "approval covered_reopen_refs event_version exceeds task_event_version"
-            if (ev_id, ev_ver) not in valid_churn_reopens:
-                return "approval covered_reopen_refs does not match a valid substantive churn reopen"
+    }
+    for entry in raw_reopens:
+        ref = _normalized_task_event_ref(task_id, entry)
+        if ref is None or ref[2] <= 0:
+            return "approval covered_reopen_refs entry is malformed"
+        if ref[2] > approval_version:
+            return "approval covered_reopen_refs event_version exceeds task_event_version"
+        if (ref[1], ref[2]) not in valid_churn_reopens:
+            return "approval covered_reopen_refs does not match a valid substantive churn reopen"
     if canonical_agent_name(approval.get("issued_by")) != "Human/Ops":
         return "approval issuer is not Human/Ops"
     if not str(approval.get("approval_id") or "").strip():
@@ -1985,16 +1514,11 @@ def task_undecided_decision_events(
             )
         events.append(note_event)
 
-    reopen_meta: dict[tuple[str, int], tuple[bool, int]] = {}
     for entry in _dict_entries(task.get("review_reopen_history")):
         event = _task_event_from_entry(task_id, "reopen", entry)
         if not event.version:
             continue
         events.append(event)
-        reopen_meta[(event.event_id, event.version)] = (
-            _is_substantive_reopen_entry(entry),
-            _continuation_nonnegative_int(entry.get("count")),
-        )
 
     known_ids = {event.event_id for event in events if event.event_id}
     for entry in _dict_entries(board.get("handoffs")):
@@ -2006,7 +1530,6 @@ def task_undecided_decision_events(
         if not event.version or event.event_id in known_ids:
             continue
         events.append(event)
-        reopen_meta[(event.event_id, event.version)] = (True, reopen_count)
 
     if include_legacy_reopen:
         legacy = _legacy_reopen_event_for_task(
@@ -2016,21 +1539,8 @@ def task_undecided_decision_events(
             events.append(legacy)
 
     def _is_decided(event: TaskDecisionEvent) -> bool:
-        if event.kind == "reopen":
-            if event.version > 0:
-                is_churn, entry_count = reopen_meta.get((event.event_id, event.version), (False, 0))
-            else:
-                is_churn, entry_count = (True, reopen_count)
-            if continuation_decision_covers_event(
-                continuation_coverage,
-                event_kind=event.kind,
-                event_id=event.event_id,
-                event_version=event.version,
-                is_churn_reopen=is_churn,
-                reopen_count=entry_count,
-                event_at=event.at,
-            ):
-                return True
+        if event.kind == "reopen" and (event.event_id, event.version) in continuation_coverage:
+            return True
         return orchestrator_decision_covers_event(
             coverage,
             task_id=task_id,
@@ -2319,7 +1829,7 @@ def _find_blocker_by_identity_ref(
     return matches[0] if len(matches) == 1 else None
 
 
-def _legacy_open_human_blockers_partition(
+def _open_human_blockers_partition(
     state: dict[str, Any],
     task_id: str,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -2342,13 +1852,6 @@ def _legacy_open_human_blockers_partition(
     return eligible, ineligible
 
 
-def _is_valid_sha256_hex(value: Any) -> bool:
-    if not isinstance(value, str):
-        return False
-    candidate = value.strip()
-    return len(candidate) == 64 and all(ch in "0123456789abcdefABCDEF" for ch in candidate)
-
-
 def _continuation_provable_reopen_refs(
     task: dict[str, Any],
     task_id: str,
@@ -2357,13 +1860,11 @@ def _continuation_provable_reopen_refs(
     wait_bound: ReviewChurnWaitBound | None,
     bound_blocker: dict[str, Any] | None = None,
     has_bound_blocker_ref: bool = False,
-    issued_at: str = "",
-    strict_before_issued: bool = False,
 ) -> list[dict[str, Any]]:
     """Return substantive v1 reopens provably linked to a review-churn continuation.
 
     Supports either threshold escalation (``wait_bound.mode == "threshold"``)
-    or legacy candidate exhaustion (``wait_bound.mode == "no_alt"`` with a
+    or candidate exhaustion (``wait_bound.mode == "no_alt"`` with a
     parseable ``no_alt_at`` timestamp and an exact same-round substantive v1
     reopen for ``no_alt_owner``). Ordinary owner-created blockers (empty/other
     ``kind``) or unverifiable blocker references have no verifiable linkage to
@@ -2371,8 +1872,6 @@ def _continuation_provable_reopen_refs(
     ``task["review_reopen_count"]``.
     """
     if not task_id or wait_bound is None:
-        return []
-    if issued_at and parse_timestamp(issued_at) is None:
         return []
     if wait_bound.mode == "threshold":
         if wait_bound.escalated_count <= 0:
@@ -2437,14 +1936,6 @@ def _continuation_provable_reopen_refs(
         if blocker_created_at:
             if parse_timestamp(entry_at) is None or _timestamp_strictly_later(entry_at, blocker_created_at):
                 continue
-        if issued_at:
-            if parse_timestamp(entry_at) is None:
-                continue
-            if strict_before_issued:
-                if not _timestamp_strictly_later(issued_at, entry_at):
-                    continue
-            elif _timestamp_strictly_later(entry_at, issued_at):
-                continue
         if require_exact_round and entry_count == bound_count:
             entry_owner = canonical_agent_name(entry.get("owner"))
             if entry_owner and entry_owner.casefold() == expected_owner.casefold():
@@ -2465,82 +1956,6 @@ def _continuation_provable_reopen_refs(
     return covered
 
 
-def continuation_consumption_coverage_updates(
-    task: dict[str, Any],
-    approval: dict[str, Any],
-    *,
-    state: dict[str, Any] | None = None,
-    wait_bound: ReviewChurnWaitBound | None = None,
-) -> dict[str, Any]:
-    """Return archived coverage fields to persist when consuming ``approval``.
-
-    Ensures pre-upgrade receipts validated against a same-second wait persist
-    the exact wait binding and provable v1 reopen references they satisfied so
-    later coverage readback does not fall back to strict timestamp inequality.
-    """
-    updates: dict[str, Any] = {}
-    if (
-        "task_event_version" in approval
-        and type(approval.get("task_event_version")) is int
-        and approval["task_event_version"] >= 0
-    ):
-        updates["consumed_task_event_version"] = approval["task_event_version"]
-
-    effective_wait = wait_bound
-    if effective_wait is None:
-        effective_wait, _ = _resolve_active_review_churn_wait(task, state=state)
-
-    if effective_wait is not None:
-        if effective_wait.mode == "no_alt" and not _approval_has_no_alt_binding(approval):
-            updates["review_churn_reassigned_at_count"] = effective_wait.no_alt_count
-            updates["review_churn_last_reassigned_at"] = effective_wait.no_alt_at
-            updates["review_churn_previous_owner"] = effective_wait.no_alt_owner
-        if (
-            effective_wait.mode == "threshold"
-            and effective_wait.escalated_at
-            and "review_churn_escalated_at" not in approval
-        ):
-            updates["review_churn_escalated_at"] = effective_wait.escalated_at
-
-    if "covered_reopen_refs" not in approval:
-        task_id = str(task.get("id") or "").strip()
-        raw_blocker_refs = approval.get("covered_blocker_refs")
-        has_bound_blocker_ref = isinstance(raw_blocker_refs, list) and len(raw_blocker_refs) > 0
-        bound_blocker = (
-            _find_blocker_by_identity_ref(state, task_id, raw_blocker_refs[0])
-            if has_bound_blocker_ref and len(raw_blocker_refs) == 1
-            else None
-        )
-        approval_ver = (
-            approval["task_event_version"]
-            if "task_event_version" in approval
-            and type(approval.get("task_event_version")) is int
-            and approval["task_event_version"] >= 0
-            else None
-        )
-        issued_at = str(approval.get("issued_at") or "").strip()
-        strict_before_issued = (
-            approval_ver is None
-            and not _is_valid_sha256_hex(approval.get("blocker_authority_digest"))
-        )
-        provable_reopens = _continuation_provable_reopen_refs(
-            task,
-            task_id,
-            task_event_version=approval_ver,
-            wait_bound=effective_wait,
-            bound_blocker=bound_blocker,
-            has_bound_blocker_ref=has_bound_blocker_ref,
-            issued_at=issued_at,
-            strict_before_issued=strict_before_issued,
-        )
-        # Only persist covered_reopen_refs when non-empty so pure-legacy
-        # count-only tasks without v1 reopen history keep legacy coverage.
-        if provable_reopens:
-            updates["covered_reopen_refs"] = provable_reopens
-
-    return updates
-
-
 def resolve_continuation_covered_blockers(
     state: dict[str, Any],
     task: dict[str, Any],
@@ -2548,188 +1963,22 @@ def resolve_continuation_covered_blockers(
     *,
     now: str,
 ) -> int:
-    """Resolve only open Human/Ops blockers explicitly bound to ``approval``.
+    """Resolve only the one open Human/Ops blocker explicitly bound to ``approval``.
 
-    Never batch-closes blockers by matching prose such as ``"review churn"`` or
-    by bundling multiple open blockers into a single permit. Legacy approvals
-    without ``covered_blocker_refs`` never close multiple unbound blockers and
-    may resolve only a single unambiguously provable ``review_churn`` blocker
-    whose version/timestamp matches the approval.
+    Never closes a blocker by matching prose, by kind alone, or because it is
+    the only one open: an unbound blocker keeps waiting for its own decision.
     """
     task_id = str(task.get("id") or "").strip()
-    if not task_id:
+    covered = approval.get("covered_blocker_refs")
+    if not task_id or not isinstance(covered, list) or len(covered) != 1:
         return 0
-    approval_id = str(approval.get("approval_id") or "").strip()
-    resolution_ref = f"human_continuation_approval:{approval_id}"
-    raw_covered = approval.get("covered_blocker_refs")
-    has_covered_refs = isinstance(raw_covered, list)
-    if has_covered_refs and len(raw_covered) > 1:
+    blocker = _find_blocker_by_identity_ref(state, task_id, covered[0])
+    if blocker is None or not _is_continuation_eligible_blocker(task_id, blocker):
         return 0
-    raw_approval_version = approval.get("task_event_version")
-    approval_version = raw_approval_version if type(raw_approval_version) is int and raw_approval_version >= 0 else None
-
-    if not has_covered_refs:
-        eligible_open, _ = _legacy_open_human_blockers_partition(state, task_id)
-        if len(eligible_open) != 1:
-            return 0
-        blocker = eligible_open[0]
-        blocker_ver = blocker.get("event_version")
-        if blocker_ver is not None:
-            if not (type(blocker_ver) is int and blocker_ver > 0 and approval_version is not None and blocker_ver <= approval_version):
-                return 0
-        else:
-            issued_at = str(approval.get("issued_at") or "").strip()
-            created_at = str(blocker.get("created_at") or "").strip()
-            if created_at and issued_at and _timestamp_strictly_later(created_at, issued_at):
-                return 0
-            wait_bound = _approval_review_churn_wait_bound(task, approval)
-            if wait_bound is not None and wait_bound.mode == "no_alt":
-                if parse_timestamp(created_at) is None or _timestamp_strictly_later(
-                    wait_bound.no_alt_at, created_at
-                ):
-                    return 0
-        blocker["status"] = "resolved"
-        blocker["resolved_at"] = now
-        blocker["resolution_ref"] = resolution_ref
-        return 1
-
-    covered_v1: set[tuple[str, int]] = set()
-    covered_legacy: set[str] = set()
-    for entry in raw_covered:
-        if not isinstance(entry, dict):
-            continue
-        if (
-            entry.get("event_schema_version") == 1
-            and str(entry.get("event_id") or "").strip()
-            and type(entry.get("event_version")) is int
-            and entry["event_version"] > 0
-        ):
-            covered_v1.add((str(entry["event_id"]).strip(), entry["event_version"]))
-        elif isinstance(entry.get("legacy_blocker_fingerprint"), str) and entry["legacy_blocker_fingerprint"].strip():
-            covered_legacy.add(entry["legacy_blocker_fingerprint"].strip())
-
-    resolved_count = 0
-    for blocker in state.get("blockers", []) or []:
-        if not _is_continuation_eligible_blocker(task_id, blocker):
-            continue
-        identity = _blocker_identity_ref(task_id, blocker)
-        if identity.get("event_schema_version") == 1:
-            matched = (
-                (identity["event_id"], identity["event_version"]) in covered_v1
-                and (approval_version is None or identity["event_version"] <= approval_version)
-            )
-        else:
-            matched = identity.get("legacy_blocker_fingerprint") in covered_legacy
-
-        if not matched:
-            continue
-        blocker["status"] = "resolved"
-        blocker["resolved_at"] = now
-        blocker["resolution_ref"] = resolution_ref
-        resolved_count += 1
-    return resolved_count
-
-
-def _preupgrade_consumed_same_round_reopen_refs(
-    task: dict[str, Any],
-    task_id: str,
-    approval: dict[str, Any],
-    *,
-    wait_bound: ReviewChurnWaitBound | None,
-    bound_blocker: dict[str, Any] | None,
-    has_bound_blocker_ref: bool,
-    issued_at: str,
-    consumed_at: Any,
-) -> list[tuple[str, int]]:
-    """Verify a pre-upgrade consumed receipt against exact same-round v1 reopen evidence.
-
-    Allows same-second pre-upgrade receipts (emitted before task_event_version /
-    covered_reopen_refs existed) to keep their round settled after upgrade only
-    when every verifiable same-round identity, authority, timing, consumer,
-    checkpoint, and unique substantive-reopen-count invariant holds.
-    """
-    if wait_bound is None or wait_bound.mode not in {"threshold", "no_alt"}:
-        return []
-    if not _is_valid_sha256_hex(approval.get("blocker_authority_digest")):
-        return []
-    consumed_at_str = str(consumed_at or "").strip()
-    if not consumed_at_str:
-        return []
-    issued_dt = parse_timestamp(issued_at)
-    consumed_dt = parse_timestamp(consumed_at_str)
-    if issued_dt is None or consumed_dt is None:
-        return []
-    if canonical_agent_name(approval.get("consumed_by")) != "Orchestrator":
-        return []
-    if not str(approval.get("approval_id") or "").strip():
-        return []
-    if not _continuation_approval_nonce_is_valid(approval.get("nonce")):
-        return []
-    if wait_bound.mode == "threshold":
-        target_count = wait_bound.escalated_count
-        bound_at = wait_bound.escalated_at
-    else:
-        target_count = wait_bound.no_alt_count
-        bound_at = wait_bound.no_alt_at
-    if target_count <= 0:
-        return []
-    bound_dt = parse_timestamp(bound_at) if bound_at else None
-    if bound_dt is None:
-        return []
-    if not (bound_dt.astimezone(UTC) <= issued_dt.astimezone(UTC) <= consumed_dt.astimezone(UTC)):
-        return []
-    if (
-        "review_reopen_count" not in approval
-        or isinstance(approval.get("review_reopen_count"), bool)
-        or _continuation_nonnegative_int(approval.get("review_reopen_count")) != target_count
-    ):
-        return []
-    if _continuation_nonnegative_int(task.get("review_churn_reassigned_at_count")) < target_count:
-        return []
-
-    provable = _continuation_provable_reopen_refs(
-        task,
-        task_id,
-        task_event_version=None,
-        wait_bound=wait_bound,
-        bound_blocker=bound_blocker,
-        has_bound_blocker_ref=has_bound_blocker_ref,
-        issued_at=issued_at,
-        strict_before_issued=False,
-    )
-    if not provable:
-        return []
-
-    ref_to_count: dict[tuple[str, int], int] = {}
-    for entry in task.get("review_reopen_history") or []:
-        if not isinstance(entry, dict) or not _is_substantive_reopen_entry(entry):
-            continue
-        ref = _normalized_task_event_ref(task_id, entry)
-        if ref is None or ref[2] <= 0:
-            continue
-        entry_count = _continuation_nonnegative_int(entry.get("count"))
-        if entry_count > 0:
-            ref_to_count[(ref[1], ref[2])] = entry_count
-
-    matched_refs: list[tuple[str, int]] = []
-    seen_counts: set[int] = set()
-    for entry in provable:
-        key = (entry["event_id"], entry["event_version"])
-        entry_count = ref_to_count.get(key)
-        if entry_count is None:
-            return []
-        if entry_count in seen_counts:
-            return []
-        seen_counts.add(entry_count)
-        matched_refs.append(key)
-    if target_count not in seen_counts:
-        return []
-    return matched_refs
-
-
-class ContinuationDecisionCoverage(NamedTuple):
-    covered_reopen_v1_refs: frozenset[tuple[str, int]]
-    legacy_reopen_epochs: tuple[tuple[int, int | None, str, str], ...]
+    blocker["status"] = "resolved"
+    blocker["resolved_at"] = now
+    blocker["resolution_ref"] = f"human_continuation_approval:{str(approval.get('approval_id') or '').strip()}"
+    return 1
 
 
 def task_continuation_decision_coverage(
@@ -2737,194 +1986,77 @@ def task_continuation_decision_coverage(
     task_id: str,
     *,
     state: dict[str, Any] | None = None,
-) -> ContinuationDecisionCoverage:
-    covered_reopen_v1_refs: set[tuple[str, int]] = set()
-    legacy_reopen_epochs: list[tuple[int, int | None, str, str]] = []
-    for approval in task.get("human_continuation_approval_history") or []:
-        if not isinstance(approval, dict):
-            continue
+) -> frozenset[tuple[str, int]]:
+    """Return the exact reopen events that consumed Human/Ops approvals named.
+
+    An approval covers only the ``covered_reopen_refs`` it was issued with,
+    re-proven against the task's own history. A record without them covers
+    nothing; its events are handed to Orchestrator like any undecided one.
+    """
+    registry = state.get("human_continuation_approval_nonce_registry") if isinstance(state, dict) else None
+    current_version, version_error = _continuation_task_event_version(task)
+    if version_error:
+        return frozenset()
+    covered: set[tuple[str, int]] = set()
+    for approval in _dict_entries(task.get("human_continuation_approval_history")):
         if str(approval.get("status") or "").strip().lower() != "consumed":
             continue
-        if str(approval.get("task_id") or "").strip() != task_id:
-            continue
-        if "task_scope" in approval and str(approval.get("task_scope") or "").strip() != task_id:
-            continue
-        if "scope" in approval:
-            scope = approval.get("scope")
-            scoped_task_id = scope.get("task_id") if isinstance(scope, dict) else scope
-            if str(scoped_task_id or "").strip() != task_id:
-                continue
-        if canonical_agent_name(approval.get("issued_by")) != "Human/Ops":
-            continue
-        issued_at = str(approval.get("issued_at") or "").strip()
-        if parse_timestamp(issued_at) is None:
-            continue
-        consumed_at = approval.get("consumed_at")
-        if consumed_at:
-            if parse_timestamp(str(consumed_at).strip()) is None or _timestamp_strictly_later(issued_at, consumed_at):
-                continue
-        expires_at = approval.get("expires_at")
-        if expires_at:
-            if parse_timestamp(str(expires_at).strip()) is None or not _timestamp_strictly_later(expires_at, issued_at):
-                continue
-            if consumed_at and not _timestamp_strictly_later(expires_at, consumed_at):
-                continue
-        approval_id = str(approval.get("approval_id") or "").strip()
-        if "nonce" in approval:
-            raw_nonce = approval.get("nonce")
-            if not _continuation_approval_nonce_is_valid(raw_nonce):
-                continue
-            nonce_str = str(raw_nonce).strip()
-            registry = (
-                state.get("human_continuation_approval_nonce_registry")
-                if isinstance(state, dict)
-                else None
-            )
-            if isinstance(registry, dict) and nonce_str in registry:
-                reg_entry = registry[nonce_str]
-                if not isinstance(reg_entry, dict):
-                    continue
-                if str(reg_entry.get("task_id") or "").strip() != task_id:
-                    continue
-                if approval_id and str(reg_entry.get("approval_id") or "").strip() != approval_id:
-                    continue
-        issued_ver: int | None = None
-        if "task_event_version" in approval:
-            raw_issued_ver = approval.get("task_event_version")
-            if type(raw_issued_ver) is not int or raw_issued_ver < 0:
-                continue
-            if "consumed_task_event_version" in approval:
-                consumed_ver = approval.get("consumed_task_event_version")
-                if type(consumed_ver) is not int or consumed_ver < 0 or consumed_ver != raw_issued_ver:
-                    continue
-            current_ver = task.get("task_event_version")
-            if type(current_ver) is int and current_ver >= 0 and raw_issued_ver > current_ver:
-                continue
-            issued_ver = raw_issued_ver
-        raw_blocker_refs = approval.get("covered_blocker_refs")
-        has_bound_blocker_ref = isinstance(raw_blocker_refs, list) and len(raw_blocker_refs) > 0
-        if isinstance(raw_blocker_refs, list) and len(raw_blocker_refs) > 1:
-            continue
-        bound_blocker = (
-            _find_blocker_by_identity_ref(state, task_id, raw_blocker_refs[0])
-            if has_bound_blocker_ref and len(raw_blocker_refs) == 1
-            else None
-        )
-        raw_approval_esc = approval.get("review_churn_escalated_at_count")
-        approval_esc_count = (
-            _continuation_nonnegative_int(raw_approval_esc)
-            if not isinstance(raw_approval_esc, bool)
-            else 0
-        )
-        task_esc_count = _continuation_nonnegative_int(task.get("review_churn_escalated_at_count"))
-        can_borrow_task_escalated_at = (
-            task_esc_count == approval_esc_count
-            if approval_esc_count > 0
-            else (task_esc_count == 0)
-        )
-        escalated_at = str(
-            approval.get("review_churn_escalated_at")
-            or (task.get("review_churn_escalated_at") if can_borrow_task_escalated_at else "")
-            or ""
-        ).strip()
-        wait_bound = _approval_review_churn_wait_bound(
-            task, approval, has_bound_blocker_ref=has_bound_blocker_ref
-        )
-        if "covered_reopen_refs" in approval:
-            raw_reopens = approval.get("covered_reopen_refs")
-            if not isinstance(raw_reopens, list):
-                continue
-            provable_reopens = {
-                (entry["event_id"], entry["event_version"])
-                for entry in _continuation_provable_reopen_refs(
-                    task,
-                    task_id,
-                    task_event_version=issued_ver,
-                    wait_bound=wait_bound,
-                    bound_blocker=bound_blocker,
-                    has_bound_blocker_ref=has_bound_blocker_ref,
-                    issued_at=issued_at,
-                    strict_before_issued=(
-                        issued_ver is None
-                        and not _is_valid_sha256_hex(approval.get("blocker_authority_digest"))
-                    ),
-                )
-            }
-            for entry in raw_reopens:
-                if not isinstance(entry, dict):
-                    continue
-                ev_id = str(entry.get("event_id") or "").strip()
-                ev_ver = entry.get("event_version")
-                if entry.get("event_schema_version") != 1 or not ev_id or type(ev_ver) is not int or ev_ver <= 0:
-                    continue
-                if issued_ver is not None and ev_ver > issued_ver:
-                    continue
-                if (ev_id, ev_ver) not in provable_reopens:
-                    continue
-                covered_reopen_v1_refs.add((ev_id, ev_ver))
-        else:
-            if has_bound_blocker_ref and (
-                not isinstance(bound_blocker, dict)
-                or str(bound_blocker.get("kind") or "").strip().casefold() != "review_churn"
-            ):
-                continue
-            if issued_ver is None:
-                for ev_ref in _preupgrade_consumed_same_round_reopen_refs(
-                    task,
-                    task_id,
-                    approval,
-                    wait_bound=wait_bound,
-                    bound_blocker=bound_blocker,
-                    has_bound_blocker_ref=has_bound_blocker_ref,
-                    issued_at=issued_at,
-                    consumed_at=consumed_at,
-                ):
-                    covered_reopen_v1_refs.add(ev_ref)
-            if wait_bound is not None and wait_bound.mode == "no_alt":
-                legacy_reopen_epochs.append(
-                    (wait_bound.no_alt_count, issued_ver, issued_at, wait_bound.no_alt_at)
-                )
-            else:
-                raw_esc = _continuation_nonnegative_int(approval.get("review_churn_escalated_at_count"))
-                escalated_count = (
-                    raw_esc
-                    if raw_esc > 0
-                    else _continuation_nonnegative_int(approval.get("review_reopen_count"))
-                )
-                legacy_reopen_epochs.append((escalated_count, issued_ver, issued_at, escalated_at))
-    return ContinuationDecisionCoverage(
-        covered_reopen_v1_refs=frozenset(covered_reopen_v1_refs),
-        legacy_reopen_epochs=tuple(legacy_reopen_epochs),
-    )
-
-
-def continuation_decision_covers_event(
-    coverage: ContinuationDecisionCoverage,
-    *,
-    event_kind: str,
-    event_id: str = "",
-    event_version: int = 0,
-    is_churn_reopen: bool = False,
-    reopen_count: int = 0,
-    event_at: str = "",
-) -> bool:
-    if event_kind != "reopen" or not is_churn_reopen:
-        return False
-    if event_version > 0 and event_id and (event_id, event_version) in coverage.covered_reopen_v1_refs:
-        return True
-    for escalated_count, issued_ver, issued_at, escalated_at in coverage.legacy_reopen_epochs:
-        if escalated_count <= 0 or reopen_count <= 0 or reopen_count > escalated_count:
-            continue
-        if escalated_at and (
-            parse_timestamp(event_at) is None or _timestamp_strictly_later(event_at, escalated_at)
+        scope = approval.get("scope")
+        scoped_task_id = scope.get("task_id") if isinstance(scope, dict) else scope
+        if any(
+            str(value or "").strip() != task_id
+            for value in (approval.get("task_id"), approval.get("task_scope"), scoped_task_id)
         ):
             continue
-        if issued_ver is not None and event_version > 0:
-            if event_version <= issued_ver and not _timestamp_strictly_later(event_at, issued_at):
-                return True
-        elif _timestamp_strictly_later(issued_at, event_at):
-            return True
-    return False
+        if canonical_agent_name(approval.get("issued_by")) != "Human/Ops":
+            continue
+        issued_at = approval.get("issued_at")
+        consumed_at = approval.get("consumed_at")
+        if (
+            parse_timestamp(issued_at) is None
+            or parse_timestamp(consumed_at) is None
+            or _timestamp_strictly_later(issued_at, consumed_at)
+            or not _timestamp_strictly_later(approval.get("expires_at"), consumed_at)
+        ):
+            continue
+        nonce = approval.get("nonce")
+        if not _continuation_approval_nonce_is_valid(nonce):
+            continue
+        registered = registry.get(str(nonce).strip()) if isinstance(registry, dict) else None
+        if registered is not None and (
+            not isinstance(registered, dict)
+            or str(registered.get("task_id") or "").strip() != task_id
+            or registered.get("approval_id") != approval.get("approval_id")
+        ):
+            continue
+        version = approval.get("task_event_version")
+        if (
+            type(version) is not int
+            or not 0 <= version <= current_version
+            or approval.get("consumed_task_event_version") != version
+        ):
+            continue
+        blocker_refs = approval.get("covered_blocker_refs")
+        if not isinstance(blocker_refs, list) or len(blocker_refs) > 1:
+            continue
+        provable = {
+            (entry["event_id"], entry["event_version"])
+            for entry in _continuation_provable_reopen_refs(
+                task,
+                task_id,
+                task_event_version=version,
+                wait_bound=_approval_review_churn_wait_bound(approval),
+                bound_blocker=(
+                    _find_blocker_by_identity_ref(state, task_id, blocker_refs[0]) if blocker_refs else None
+                ),
+                has_bound_blocker_ref=bool(blocker_refs),
+            )
+        }
+        for entry in _dict_entries(approval.get("covered_reopen_refs")):
+            ref = _normalized_task_event_ref(task_id, entry)
+            if ref is not None and (ref[1], ref[2]) in provable:
+                covered.add((ref[1], ref[2]))
+    return frozenset(covered)
 
 
 def _waiting_for_is_non_worker(waiting_for: str) -> bool:
@@ -2963,7 +2095,6 @@ def waiting_for_is_historical_resolved_pointer(
     state: dict[str, Any] | None,
     *,
     ignore_designated_review_handoff_for: str | None = None,
-    logs: list[dict[str, Any]] | None = None,
 ) -> bool:
     """Return True only when ``task['waiting_for']`` is strictly a stale historical pointer.
 
@@ -3005,25 +2136,18 @@ def waiting_for_is_historical_resolved_pointer(
     if not has_matching_resolved_blocker:
         return False
 
-    resolved_logs = logs
     for handoff in state.get("handoffs") or []:
         if not isinstance(handoff, dict) or str(handoff.get("task_id") or "").strip() != task_id:
             continue
         if str(handoff.get("status") or "").strip().lower() in {"done", HANDOFF_SUPERSEDED}:
             continue
-        if _handoff_is_review_finalize_handoff(task, handoff, state=state, logs=resolved_logs):
+        if _handoff_is_review_finalize_handoff(task, handoff):
             continue
         if ignore_designated_review_handoff_for:
-            if resolved_logs is None and _needs_legacy_review_handoff_logs(
-                task, handoff, acting_reviewer=ignore_designated_review_handoff_for
-            ):
-                resolved_logs = _load_logs_fail_closed()
             if _handoff_is_designated_reviewer_submission_handoff(
                 task,
                 handoff,
                 acting_reviewer=ignore_designated_review_handoff_for,
-                state=state,
-                logs=resolved_logs,
             ):
                 continue
         target = canonical_agent_name(handoff.get("to"))
@@ -3032,8 +2156,7 @@ def waiting_for_is_historical_resolved_pointer(
     return True
 
 
-_REVIEW_HANDOFF_STAMP_FIELDS = ("handoff_kind", "submission_sha", "pr_number")
-_LEGACY_REVIEW_SUBMISSION_MATCH_FIELDS = (
+_REVIEW_CANDIDATE_FIELDS = (
     "pr_number",
     "pr_url",
     "branch",
@@ -3046,95 +2169,11 @@ _LEGACY_REVIEW_SUBMISSION_MATCH_FIELDS = (
 )
 
 
-def _load_logs_fail_closed() -> list[dict[str, Any]]:
-    try:
-        return load_logs(strict=True, include_archives=True)
-    except (OSError, UnicodeDecodeError, ValueError, EOFError):
-        return []
-
-
-def _needs_legacy_review_handoff_logs(
-    task: dict[str, Any],
-    handoff: dict[str, Any],
-    *,
-    acting_reviewer: str | None,
-) -> bool:
-    if not acting_reviewer:
-        return False
-    if str(task.get("status") or "").strip().lower() != "review":
-        return False
-    if any(field in handoff for field in _REVIEW_HANDOFF_STAMP_FIELDS):
-        return False
-    return canonical_agent_name(handoff.get("to")) == canonical_agent_name(acting_reviewer)
-
-
-def _handoff_has_legacy_review_provenance(
-    task: dict[str, Any],
-    handoff: dict[str, Any],
-    *,
-    handoffs: list[Any] | None,
-    logs: list[dict[str, Any]] | None = None,
-    finalize: bool = False,
-) -> bool:
-    """Bind an unstamped review/finalize delivery to its candidate and unique native writer event."""
-    if not isinstance(handoffs, list):
-        return False
-    if any(field in handoff for field in _REVIEW_HANDOFF_STAMP_FIELDS):
-        return False
-    created_at = handoff.get("created_at")
-    if not isinstance(created_at, str) or not created_at.strip():
-        return False
-    if not isinstance(handoff.get("message"), str):
-        return False
-    submission = task.get("review_submission")
-    if isinstance(submission, dict):
-        raw_branch = submission.get("branch")
-        raw_base = submission.get("base_branch")
-        if not isinstance(raw_branch, str) or not raw_branch.strip():
-            return False
-        if not isinstance(raw_base, str) or not raw_base.strip():
-            return False
-    task_id = str(task.get("id") or "").strip()
-    if not task_id:
-        return False
-    effective_logs = logs if logs is not None else _load_logs_fail_closed()
-    sent = _matching_review_handoff_events(task, handoff, effective_logs, finalize=finalize, handoffs=handoffs)
-    if len(sent) != 1:
-        return False
-    identity = ("task_id", "from", "to", "created_at", "message")
-    if finalize:
-        # Equal-second restores can have equal delivery fields but different
-        # completion receipts. The chain matcher proves their transaction order.
-        identity += ("status", "resolved_at")
-    alike = sum(
-        isinstance(other, dict)
-        and all(other.get(field) == handoff.get(field) for field in identity)
-        for other in handoffs
-    )
-    if alike != 1:
-        return False
-    if submission is None:
-        # A proven native re_review request before any verified publication is
-        # not an independent sign-off. It conveys no candidate/approval at all.
-        return sent == [{}]
-    if not isinstance(submission, dict):
-        return False
-    for field in _LEGACY_REVIEW_SUBMISSION_MATCH_FIELDS:
-        if sent[0].get(field) != submission.get(field):
-            return False
-    for field in ("pr_number", "pr_url", "branch"):
-        if task.get(field) != submission.get(field):
-            return False
-    return True
-
-
 def _handoff_is_designated_reviewer_submission_handoff(
     task: dict[str, Any] | None,
     handoff: Any,
     *,
     acting_reviewer: str | None = None,
-    state: dict[str, Any] | None = None,
-    logs: list[dict[str, Any]] | None = None,
 ) -> bool:
     """Return True only for the active review-submission handoff to the task's assigned reviewer."""
     if not isinstance(task, dict) or not isinstance(handoff, dict):
@@ -3154,11 +2193,11 @@ def _handoff_is_designated_reviewer_submission_handoff(
     if canonical_agent_name(handoff.get("to")) != reviewer:
         return False
     submission = task.get("review_submission")
-    if submission is not None and not isinstance(submission, dict):
+    if not isinstance(submission, dict):
         return False
-    submitted_sha = str((submission or {}).get("remote_sha") or "").strip()
-    pr_number = (submission or {}).get("pr_number")
-    if submission is not None and (
+    submitted_sha = str(submission.get("remote_sha") or "").strip()
+    pr_number = submission.get("pr_number")
+    if (
         not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", submitted_sha)
         or isinstance(pr_number, bool)
         or not isinstance(pr_number, int)
@@ -3166,7 +2205,7 @@ def _handoff_is_designated_reviewer_submission_handoff(
     ):
         return False
     owner = canonical_agent_name(task.get("owner"))
-    submitted_by = canonical_agent_name((submission or {}).get("submitted_by"))
+    submitted_by = canonical_agent_name(submission.get("submitted_by"))
     allowed_senders = {agent for agent in (owner, submitted_by) if agent}
     handoff_from = canonical_agent_name(handoff.get("from"))
     if not handoff_from or handoff_from not in allowed_senders or handoff_from == reviewer:
@@ -3180,20 +2219,12 @@ def _handoff_is_designated_reviewer_submission_handoff(
         or task_unresolved_human_or_independent_gate_reason(handoff)
     ):
         return False
-    if any(field in handoff for field in _REVIEW_HANDOFF_STAMP_FIELDS):
-        handoff_pr = handoff.get("pr_number")
-        return (
-            submission is not None
-            and handoff.get("handoff_kind") == "review_submission"
-            and str(handoff.get("submission_sha") or "").strip() == submitted_sha
-            and not isinstance(handoff_pr, bool)
-            and handoff_pr == pr_number
-        )
-    return _handoff_has_legacy_review_provenance(
-        task,
-        handoff,
-        handoffs=(state.get("handoffs") if isinstance(state, dict) else None),
-        logs=logs,
+    handoff_pr = handoff.get("pr_number")
+    return (
+        handoff.get("handoff_kind") == "review_submission"
+        and str(handoff.get("submission_sha") or "").strip() == submitted_sha
+        and not isinstance(handoff_pr, bool)
+        and handoff_pr == pr_number
     )
 
 
@@ -3202,26 +2233,12 @@ def _designated_reviewer_submission_handoffs(
     state: dict[str, Any],
     *,
     acting_reviewer: str,
-    logs: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    resolved_logs = logs
-    matches: list[dict[str, Any]] = []
-    for handoff in state.get("handoffs") or []:
-        if not isinstance(handoff, dict):
-            continue
-        if resolved_logs is None and _needs_legacy_review_handoff_logs(
-            task, handoff, acting_reviewer=acting_reviewer
-        ):
-            resolved_logs = _load_logs_fail_closed()
-        if _handoff_is_designated_reviewer_submission_handoff(
-            task,
-            handoff,
-            acting_reviewer=acting_reviewer,
-            state=state,
-            logs=resolved_logs,
-        ):
-            matches.append(handoff)
-    return matches
+    return [
+        handoff
+        for handoff in state.get("handoffs") or []
+        if _handoff_is_designated_reviewer_submission_handoff(task, handoff, acting_reviewer=acting_reviewer)
+    ]
 
 
 def _review_submission_handoff_provenance(task: dict[str, Any]) -> dict[str, Any]:
@@ -3246,7 +2263,6 @@ def _review_submission_handoff_provenance(task: dict[str, Any]) -> dict[str, Any
 
 def _handoff_is_review_finalize_handoff(
     task: dict[str, Any], handoff: Any, *, require_active_approval: bool = True,
-    state: dict[str, Any] | None = None, logs: list[dict[str, Any]] | None = None,
 ) -> bool:
     """The independent approval's exact-candidate return to its owner, not another wait.
 
@@ -3285,19 +2301,9 @@ def _handoff_is_review_finalize_handoff(
     )
     if not valid_approval:
         return False
-    if any(field in handoff for field in (*_REVIEW_HANDOFF_STAMP_FIELDS, "review_candidate")):
-        return (
-            handoff.get("handoff_kind") == "review_finalize"
-            and handoff.get("review_candidate") == {
-                key: submission.get(key) for key in _LEGACY_REVIEW_SUBMISSION_MATCH_FIELDS
-            }
-        )
-    # Older native approvals returned an unstamped delivery. Prove the exact
-    # verified candidate, roles at approval and unique writer event; absence of
-    # stamps (or today's owner/reviewer seats) alone conveys no authority.
-    return _handoff_has_legacy_review_provenance(
-        task, handoff, handoffs=state.get("handoffs") if isinstance(state, dict) else None,
-        logs=logs, finalize=True,
+    return (
+        handoff.get("handoff_kind") == "review_finalize"
+        and handoff.get("review_candidate") == {key: submission.get(key) for key in _REVIEW_CANDIDATE_FIELDS}
     )
 
 
@@ -3308,7 +2314,6 @@ def task_unresolved_board_obligation_reason(
     allow_worker_blockers: bool = False,
     allow_dependency_blockers: bool = False,
     ignore_designated_review_handoff_for: str | None = None,
-    logs: list[dict[str, Any]] | None = None,
 ) -> str | None:
     """Return why a task carries an unresolved gate, continuation, blocker, wait, or handoff.
 
@@ -3328,7 +2333,6 @@ def task_unresolved_board_obligation_reason(
         return "pending human continuation approval"
     task_id = str(task.get("id") or "").strip()
     has_open_ordinary_worker_blocker = False
-    resolved_logs = logs
     if isinstance(state, dict) and task_id:
         for blocker in state.get("blockers") or []:
             if not isinstance(blocker, dict) or str(blocker.get("task_id") or "").strip() != task_id:
@@ -3346,19 +2350,13 @@ def task_unresolved_board_obligation_reason(
                 continue
             if str(handoff.get("status") or "").strip().lower() in {"done", HANDOFF_SUPERSEDED}:
                 continue
-            if _handoff_is_review_finalize_handoff(task, handoff, state=state, logs=resolved_logs):
+            if _handoff_is_review_finalize_handoff(task, handoff):
                 continue
             if ignore_designated_review_handoff_for:
-                if resolved_logs is None and _needs_legacy_review_handoff_logs(
-                    task, handoff, acting_reviewer=ignore_designated_review_handoff_for
-                ):
-                    resolved_logs = _load_logs_fail_closed()
                 if _handoff_is_designated_reviewer_submission_handoff(
                     task,
                     handoff,
                     acting_reviewer=ignore_designated_review_handoff_for,
-                    state=state,
-                    logs=resolved_logs,
                 ):
                     continue
             target = canonical_agent_name(handoff.get("to"))
@@ -3370,7 +2368,6 @@ def task_unresolved_board_obligation_reason(
             task,
             state,
             ignore_designated_review_handoff_for=ignore_designated_review_handoff_for,
-            logs=resolved_logs,
         ):
             return f"waiting for {canonical_agent_name(waiting_for) or waiting_for}"
     if task_status == "blocked":
@@ -3386,7 +2383,6 @@ def task_review_gate_obligation_hold_reason(
     *,
     state: dict[str, Any] | None = None,
     ignore_designated_review_handoff_for: str | None = None,
-    logs: list[dict[str, Any]] | None = None,
 ) -> str | None:
     """Return why a task-review-gate must remain held (never success) despite approved_head."""
     if not isinstance(task, dict):
@@ -3398,7 +2394,6 @@ def task_review_gate_obligation_hold_reason(
         task,
         state=state,
         ignore_designated_review_handoff_for=ignore_designated_review_handoff_for,
-        logs=logs,
     )
     if board_hold:
         return board_hold
@@ -3962,7 +2957,7 @@ def load_state() -> dict[str, Any]:
     return state
 
 
-def load_logs(*, strict: bool = False, include_archives: bool = False) -> list[dict[str, Any]]:
+def load_logs(*, strict: bool = False) -> list[dict[str, Any]]:
     if not LOG_FILE.exists():
         if strict:
             raise ValueError(
@@ -3997,53 +2992,6 @@ def load_logs(*, strict: bool = False, include_archives: bool = False) -> list[d
                 f"non-object entry in canonical activity log line {line_no}."
             )
         logs.append(parsed)
-    if include_archives:
-        # Rotation copies the whole active log before retaining its tail. Merge
-        # only a physical suffix/prefix overlap, not equal events within a file:
-        # two native writes with identical payloads must remain ambiguous.
-        history: list[dict[str, Any]] = []
-        writer_archives = set((LOG_FILE.parent / "archive" / "logs").glob(f"{LOG_FILE.name}-*.gz"))
-        supervisor_archives = set(
-            orchestrator_common.activity_log_archive_dir(LOG_FILE).glob(f"{LOG_FILE.stem}-*.jsonl.gz")
-        )
-        # The native rotators use different stamp formats/precisions. File
-        # completion order, not filename lexicography or event timestamps,
-        # preserves the append order across interleaved rotations.
-        archives = sorted(writer_archives | supervisor_archives, key=lambda path: path.stat().st_mtime_ns)
-        groups: dict[int, list[Path]] = {}
-        for archive in archives:
-            groups.setdefault(archive.stat().st_mtime_ns, []).append(archive)
-        archives = []
-        for group in groups.values():
-            if len(group) > 1:
-                if any(path in writer_archives for path in group) and any(path in supervisor_archives for path in group):
-                    raise ValueError("ambiguous activity archive rotation order")
-                # Within one rotator, its stamp and numeric collision suffix
-                # prove order even on filesystems with coarse mtime precision.
-                def native_order(path: Path) -> tuple[str, int]:
-                    match = re.fullmatch(r"(.+?)(?:-(\d+))?(?:\.jsonl)?\.gz", path.name)
-                    assert match is not None
-                    return match[1], int(match[2] or 0)
-                group.sort(key=native_order)
-            archives.extend(group)
-        retained_tail = False
-        for archive in archives:
-            with gzip.open(archive, "rt", encoding="utf-8") as handle:
-                archived = [json.loads(line) for line in handle if line.strip()]
-            if any(not isinstance(entry, dict) for entry in archived):
-                raise ValueError(f"non-object entry in activity archive {archive.name}")
-            overlap = min(len(history), len(archived)) if retained_tail else 0
-            while overlap and history[-overlap:] != archived[:overlap]:
-                overlap -= 1
-            history.extend(archived[overlap:])
-            # Only the status writer copies a retained suffix into the next
-            # active file. Supervisor moves the whole file, so equal native
-            # writes on opposite sides of that boundary are NOT duplicates.
-            retained_tail = archive in writer_archives
-        overlap = min(len(history), len(logs)) if retained_tail else 0
-        while overlap and history[-overlap:] != logs[:overlap]:
-            overlap -= 1
-        return [*history, *logs[overlap:]]
     return logs
 
 
@@ -4769,10 +3717,6 @@ def maybe_rotate_activity_log(path: Path | None = None) -> Path | None:
         return None
     timestamp = datetime.now(UTC).strftime("%Y-%m-%dT%H%MZ")
     archive_path = archive_dir / f"{log_path.name}-{timestamp}.gz"
-    counter = 1
-    while archive_path.exists():
-        archive_path = archive_dir / f"{log_path.name}-{timestamp}-{counter}.gz"
-        counter += 1
     try:
         data = log_path.read_bytes()
     except OSError:
@@ -7030,7 +5974,7 @@ def ensure_review_finalize_handoff(
             and handoff.get("status") not in {"done", HANDOFF_SUPERSEDED}
             and (
                 owner not in NON_WORKER_ACTORS
-                or _handoff_is_review_finalize_handoff(task, handoff, state=state)
+                or _handoff_is_review_finalize_handoff(task, handoff)
             )
         ),
         None,
@@ -7051,7 +5995,7 @@ def ensure_review_finalize_handoff(
             "handoff_kind": "review_finalize",
             "review_candidate": {
                 key: (task.get("review_submission") or {}).get(key)
-                for key in _LEGACY_REVIEW_SUBMISSION_MATCH_FIELDS
+                for key in _REVIEW_CANDIDATE_FIELDS
             },
         }
     )
@@ -9098,7 +8042,7 @@ def settle_transition_worker_handoffs(
         if (
             task is not None
             and canonical_agent_name(handoff.get("to")) in all_participants
-            and _handoff_is_review_finalize_handoff(task, handoff, require_active_approval=False, state=state)
+            and _handoff_is_review_finalize_handoff(task, handoff, require_active_approval=False)
         ):
             handoff.update(status="done", resolved_at=resolved_at)
             continue
@@ -10784,228 +9728,6 @@ def _matching_review_submission_events(
     ]
 
 
-def _matching_review_handoff_events(
-    task: dict[str, Any], handoff: dict[str, Any], logs: list[dict[str, Any]], *, finalize: bool = False,
-    handoffs: list[Any] | None = None,
-) -> list[dict[str, Any]]:
-    """Prove native submit_review, handoff, re_review and approval deliveries separately.
-
-    Pre-stamp writers did not put PR/role fields on handoff or re_review events.
-    Their original verified submission binds the candidate; the exact assign
-    serialization binds the roles at delivery. Current seats or message intent
-    cannot supply missing historical authority. Assignments update delivery
-    roles without rewriting the verified candidate or original submitter. A
-    branch change invalidates that candidate, not the unchanged recorded roles.
-    A restore delivers an earlier signature: prove that signature independently
-    of the later owner's restore event and its delivery time/message.
-    """
-    task_id = str(task.get("id") or "")
-    submission = task.get("review_submission")
-    if (submission is not None and not isinstance(submission, dict)) or handoff.get("reason"):
-        return []
-    sender, target = handoff.get("from"), handoff.get("to")
-    created = parse_timestamp(handoff.get("created_at"))
-    if created is None:
-        return []
-    matches = [] if finalize else _matching_review_submission_events(task_id, handoff, logs)
-    if matches:
-        # submit_review itself records both the recipient and full candidate;
-        # unlike the other old writers it needs no reconstructed role snapshot.
-        return matches
-    owner = reviewer = None
-    anchor: dict[str, Any] | None = None
-    approval: tuple[dict[str, Any], str] | None = None
-    delivery: dict[str, Any] | None = None
-    downgrade: dict[str, Any] | None = None
-    approval_count = restore_delivery_count = 0
-    previous_ts: datetime | None = None
-    seen_submissions: set[str] = set()
-    had_verified_candidate = bool(task.get("last_approved_head") or task.get("approved_head"))
-    entries = [entry for entry in logs if isinstance(entry, dict) and entry.get("task_id") == task_id]
-    # Receipt indices follow the native writer's append order. Retain possible
-    # pairings until the next downgrade proves which return it settled; second-
-    # resolution clocks alone cannot distinguish adjacent transactions. Counts
-    # saturate at two: more than one complete pairing is ambiguous, not a grant.
-    return_paths: dict[int, int] | None = None
-    for position, entry in enumerate(entries):
-        timestamp = parse_timestamp(entry.get("ts"))
-        if timestamp is None or (previous_ts is not None and timestamp < previous_ts):
-            return []
-        previous_ts = timestamp
-        next_timestamp = parse_timestamp(entries[position + 1].get("ts")) if position + 1 < len(entries) else None
-        kind = entry.get("type")
-        if finalize and kind in {
-            "branch_retargeted", "review_submission", "reopen", "re_review", "handoff", "done",
-            *ROLE_TRANSFER_LOG_TYPES, ASSIGNMENT_REPAIR_LOG_TYPE,
-        }:
-            matches.clear()
-            approval, approval_count = None, 0
-            delivery = downgrade = None
-            return_paths = None
-        if finalize and kind in {"progress", "start"}:
-            # Only the first owner command after an approval/restore actually
-            # downgrades it and settles that delivery. Later ordinary progress
-            # must not replace the transaction that performed the settlement.
-            matches.clear()
-            if downgrade is None and delivery is not None and approval and entry.get("agent") == owner:
-                downgrade = entry
-                restore_delivery_count = 0
-        if kind in {"review_submission", "pre_review", "review_approved"}:
-            had_verified_candidate = True
-        if kind == "assign":
-            # This is the native writer's wire format, not prose classification.
-            assignment_message = str(entry.get("message") or "")
-            if entry.get("cleared_optional_pin") == "frozen_evidence_base_sha":
-                previous_pin = entry.get("previous_frozen_evidence_base_sha")
-                suffix = f" (cleared erroneous optional pin frozen_evidence_base_sha={previous_pin})"
-                if (
-                    isinstance(previous_pin, str) and previous_pin.strip()
-                    and "frozen_evidence_base_sha" in entry
-                    and entry["frozen_evidence_base_sha"] is None
-                    and assignment_message.endswith(suffix)
-                ):
-                    assignment_message = assignment_message[:-len(suffix)]
-            assigned = re.fullmatch(
-                rf"Assigned {re.escape(task_id)} to (\S+) with reviewer (\S+)",
-                assignment_message,
-            )
-            assigned_roles = assigned.groups() if assigned else (None, None)
-            # Re-recording both existing seats (e.g. a title update) does not
-            # revoke the exact candidate's approval. A changed or unprovable
-            # pair does; assigning the old pair back cannot restore it.
-            if finalize and (not assigned or assigned_roles != (owner, reviewer)):
-                matches.clear()
-                approval, approval_count = None, 0
-                delivery = downgrade = None
-                return_paths = None
-            owner, reviewer = assigned_roles
-        elif kind == "branch_retargeted":
-            anchor = None
-        elif kind in ROLE_TRANSFER_LOG_TYPES or kind == ASSIGNMENT_REPAIR_LOG_TYPE:
-            # A legacy event without a complete role snapshot is not a new grant.
-            anchor = None
-            owner = reviewer = None
-        elif kind == "review_submission":
-            source = entry.get("submission")
-            fingerprint = json.dumps(entry, sort_keys=True)
-            duplicate = fingerprint in seen_submissions
-            seen_submissions.add(fingerprint)
-            anchor = None
-            if (
-                not duplicate
-                and isinstance(source, dict) and isinstance(submission, dict)
-                and not entry.get("merge_group_recovery_publication")
-                and all(source.get(field) == submission.get(field) for field in _LEGACY_REVIEW_SUBMISSION_MATCH_FIELDS)
-                and entry.get("agent") == source.get("submitted_by")
-                and owner and reviewer
-                and isinstance(entry.get("message"), str)
-                and entry["message"].startswith(f"Submitted PR #{source.get('pr_number')} to {reviewer}: ")
-            ):
-                anchor = source
-        elif finalize and kind == "review_approved":
-            approval_count += 1
-            if (approval_count == 1 and anchor is not None and (owner, reviewer) == (target, sender)
-                    and entry.get("agent") == reviewer
-                    and not review_independence_block_reason(owner, reviewer)
-                    and all(not review_independence_block_reason(author, reviewer)
-                            for author in [anchor.get("submitted_by"), *(anchor.get("source_authors") or [])])):
-                approval = (anchor, reviewer)
-                return_paths = None
-                delivery, downgrade = entry, None
-                if timestamp == created and (entry.get("message") or _REVIEW_FINALIZE_DEFAULT_MESSAGE) == handoff.get("message"):
-                    matches.append(anchor)
-                else:
-                    matches.clear()
-            else:
-                matches.clear()
-                approval = None
-                delivery = downgrade = None
-        elif finalize and kind == "restore_approved":
-            # The owner restores, but never signs. Old CLI writers logged this
-            # command before sync independently timestamped the new delivery.
-            # Prove the transaction from the retained signature, the owner's
-            # downgrade and its settled prior delivery, then a unique complete
-            # chain of return receipts. No elapsed-time allowance; equal-second
-            # endpoints are disambiguated by settlement and append order.
-            restore_delivery_count += 1
-            prior = [
-                (index, other) for index, other in enumerate(handoffs or [])
-                if isinstance(other, dict) and delivery and downgrade
-                and other.get("task_id") == task_id
-                and (other.get("from"), other.get("to")) == (reviewer, owner)
-                and other.get("status") == "done"
-                and other.get("message") == (delivery.get("message") or _REVIEW_FINALIZE_DEFAULT_MESSAGE)
-                and not other.get("reason")
-                and (settled := parse_timestamp(other.get("resolved_at"))) is not None
-                and parse_timestamp(downgrade.get("ts")) <= settled <= timestamp
-                and (prior_created := parse_timestamp(other.get("created_at"))) is not None
-                and parse_timestamp(delivery.get("ts")) <= prior_created <= parse_timestamp(downgrade.get("ts"))
-                and (delivery.get("type") != "review_approved" or other.get("created_at") == delivery.get("ts"))
-            ]
-            returned = [
-                (index, other) for index, other in enumerate(handoffs or [])
-                if isinstance(other, dict) and other.get("task_id") == task_id
-                and (other.get("from"), other.get("to")) == (reviewer, owner)
-                and other.get("message") == (entry.get("message") or _REVIEW_FINALIZE_DEFAULT_MESSAGE)
-                and not other.get("reason")
-                and (return_created := parse_timestamp(other.get("created_at"))) is not None
-                and return_created >= timestamp
-                # Sync completes this transaction before the next command can
-                # run. Bound each return, so identical later restore messages
-                # cannot be counted in or substituted for an earlier cycle.
-                and (next_timestamp is None or return_created <= next_timestamp)
-            ]
-            # Append order cannot legitimize a copied receipt within this
-            # transaction. Unrelated settled history outside it grants nothing
-            # and must not revoke a later independently proven approval either.
-            ambiguous_receipts = False
-            for candidates in (prior, returned):
-                receipts = [
-                    json.dumps([other.get(field) for field in ("created_at", "message", "status", "resolved_at")], sort_keys=True)
-                    for _, other in candidates
-                ]
-                ambiguous_receipts |= len(receipts) != len(set(receipts))
-            if (restore_delivery_count == 1 and not ambiguous_receipts and anchor is not None
-                    and approval == (anchor, task.get("last_approved_by"))
-                    and (owner, reviewer) == (target, sender)
-                    and reviewer == task.get("last_approved_by")
-                    and entry.get("agent") == owner
-                    and entry.get("approved_head") == anchor.get("remote_sha")):
-                next_paths: dict[int, int] = {}
-                for prior_index, _ in prior:
-                    count = 1 if return_paths is None else return_paths.get(prior_index, 0)
-                    for return_index, _ in returned:
-                        # A return is appended after the delivery it replaces.
-                        # This also prevents reuse across equal-second rounds.
-                        if count and return_index > prior_index:
-                            next_paths[return_index] = min(2, next_paths.get(return_index, 0) + count)
-                return_paths = next_paths
-                delivery, downgrade = (entry if next_paths else None), None
-                matches.clear()
-                if sum(next_paths.values()) == 1 and any(
-                    index in next_paths and other == handoff for index, other in returned
-                ):
-                    matches.append(anchor)
-            else:
-                matches.clear()
-                delivery = downgrade = None
-                return_paths = {}
-        elif not finalize and kind in {"handoff", "re_review"} and timestamp == created:
-            unpublished_request = kind == "re_review" and submission is None and not had_verified_candidate
-            if (anchor is None and not unpublished_request) or (owner, reviewer) != (sender, target):
-                continue
-            actor = entry.get("agent")
-            if kind == "handoff":
-                delivered = actor == sender and entry.get("message") == f"Handoff to {target}: {handoff.get('message')}"
-            else:
-                # re_review always sends owner -> reviewer, even when the
-                # reviewer (not the sender) invoked the native command.
-                delivered = actor in {owner, reviewer} and entry.get("message") == handoff.get("message")
-            if delivered:
-                matches.append({} if unpublished_request else anchor)
-    return matches
-
-
 def _role_transfer_named_by(message: str, sender: str, target: str) -> str:
     """The role a scheduler reassignment message says it moved from `sender` to `target`, or ""."""
     old, new = re.escape(sender), re.escape(target)
@@ -11093,7 +9815,7 @@ def former_review_handoff_gap(
         return "the task has no review submission it could belong to"
     if handoff.get("reason"):
         return f"it is a {handoff['reason']} handoff, not one a review submission sent"
-    sent = _matching_review_handoff_events(task, handoff, logs)
+    sent = _matching_review_submission_events(task["id"], handoff, logs)
     if len(sent) != 1:
         return f"the activity log holds {len(sent)} review submissions that could have sent it, not exactly one"
     identity = ("task_id", "from", "to", "created_at", "message")
@@ -11219,7 +9941,7 @@ def retire_superseded_assignment_handoffs(
 
     def recorded_source(handoff: dict[str, Any], target: str, recorded: dict[str, Any]) -> tuple[str, str]:
         """The role `handoff` was sent for and the record that says so, or two empty strings."""
-        if _matching_review_handoff_events(task, handoff, logs):
+        if _matching_review_submission_events(task_id, handoff, logs):
             return "reviewer", FORMER_REVIEW_HANDOFF_SOURCE
         if handoff.get("reason") == MERGE_GROUP_FAILURE_HANDOFF_REASON and (
             target == previous_reviewer or recorded.get("role") == "reviewer"
@@ -12067,6 +10789,7 @@ def command_approve_continuation(state: dict[str, Any], args: list[str]) -> None
             if active_wait.mode == "no_alt"
             else {}
         ),
+        "review_churn_escalated_at": task.get("review_churn_escalated_at"),
         "task_event_version": task_event_version,
         "covered_blocker_refs": covered_blocker_refs,
         "covered_reopen_refs": covered_reopen_refs,
@@ -12202,35 +10925,8 @@ def _settle_orchestrator_decision_wait(
     else:
         if not was_waiting_orch or canonical_agent_name(decision_event.get("settled_by")) != "Orchestrator":
             return False
-        if "wait_retained_for_undecided" in decision_event:
-            if decision_event.get("wait_retained_for_undecided") is not True:
-                return False
-        else:
-            # Pre-fix settled record without explicit ownership flag: allow
-            # release only for an event that was already queued before the
-            # prior settlement and was not previously decided by Orchestrator.
-            settled_ver = decision_event.get("settled_by_event_version")
-            if (
-                bound_ref == decision_ref
-                or bound_ref[2] <= 0
-                or type(settled_ver) is not int
-                or not (0 < bound_ref[2] < settled_ver)
-            ):
-                return False
-            for entry in task.get("note_history") or []:
-                if not isinstance(entry, dict):
-                    continue
-                if canonical_agent_name(entry.get("agent")) != "Orchestrator":
-                    continue
-                entry_ver = entry.get("event_version")
-                if (
-                    entry.get("event_schema_version") == 1
-                    and type(entry_ver) is int
-                    and 0 < entry_ver <= settled_ver
-                    and "decided_event" in entry
-                    and _normalized_task_event_ref(task_id, entry.get("decided_event")) == bound_ref
-                ):
-                    return False
+        if decision_event.get("wait_retained_for_undecided") is not True:
+            return False
 
     remaining_open_blockers = [
         blocker
@@ -13030,7 +11726,7 @@ def command_submit_review(state: dict[str, Any], args: list[str]) -> None:
     # submission is overwritten it is indistinguishable from an external wait.
     replaced_finalize_handoffs = [
         handoff for handoff in state.get("handoffs", [])
-        if _handoff_is_review_finalize_handoff(task, handoff, state=state)
+        if _handoff_is_review_finalize_handoff(task, handoff)
     ]
     clear_historical_waiting_for = waiting_for_is_historical_resolved_pointer(
         task, state, ignore_designated_review_handoff_for=reviewer
@@ -13252,7 +11948,7 @@ def command_retarget_branch(state: dict[str, Any], args: list[str]) -> None:
         task, state, acting_reviewer=reviewer
     ) if reviewer else []
     replaced_review_handoffs.extend(
-        h for h in state.get("handoffs", []) if _handoff_is_review_finalize_handoff(task, h, state=state)
+        h for h in state.get("handoffs", []) if _handoff_is_review_finalize_handoff(task, h)
     )
     # Capture legacy SHA-only grants before clearing approval during retarget.
     retain_review_gate_targets(task)

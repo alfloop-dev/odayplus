@@ -4298,28 +4298,20 @@ def consume_human_continuation_approvals(
             continue
 
         task_id = str(task.get("id") or "").strip()
-        # Capture the active wait before appending the consumed record to
-        # history so legacy approvals omitting wait-binding fields still
-        # advance the exact validated wait epoch.
+        # Read the wait before the checkpoints below mark it consumed.
         consumed_wait, _ = runtime_ai_status._resolve_active_review_churn_wait(
             task, state=status
         )
         consumed = dict(approval)
-        consumed_updates: dict[str, Any] = {
-            "status": "consumed",
-            "consumed_at": now,
-            "consumed_by": "Orchestrator",
-            "consumption_reason": "review-churn continuation resumed through the owner dispatch path",
-        }
-        consumed_updates.update(
-            runtime_ai_status.continuation_consumption_coverage_updates(
-                task,
-                approval,
-                state=status,
-                wait_bound=consumed_wait,
-            )
+        consumed.update(
+            {
+                "status": "consumed",
+                "consumed_at": now,
+                "consumed_by": "Orchestrator",
+                "consumption_reason": "review-churn continuation resumed through the owner dispatch path",
+                "consumed_task_event_version": approval["task_event_version"],
+            }
         )
-        consumed.update(consumed_updates)
         history = task.get("human_continuation_approval_history")
         history = list(history) if isinstance(history, list) else []
         history.append(consumed)
@@ -4335,9 +4327,7 @@ def consume_human_continuation_approvals(
         except (TypeError, ValueError):
             reopen_count = 0
             reassigned_count = 0
-        # Resolve only open Human/Ops blockers explicitly bound to this
-        # approval's covered_blocker_refs / event version; never batch-close
-        # blockers by matching "review churn" prose or kind alone.
+        # Resolve only the Human/Ops blocker this approval names.
         runtime_ai_status.resolve_continuation_covered_blockers(
             status,
             task,
@@ -4369,10 +4359,8 @@ def consume_human_continuation_approvals(
         )
         # The existing review-churn policy uses this checkpoint to avoid
         # re-escalating the same reopen epoch on every ready-dispatch tick.
-        # Advance only to the consumed escalation epoch before checking
-        # remaining undecided events so the consumed legacy escalation itself
-        # is not mistaken for an unhandled reopen, while never advancing past
-        # undecided reviewer reopens beyond that epoch.
+        # Advance only to the consumed wait's own round, never past undecided
+        # reviewer reopens beyond it.
         consumed_epoch_count = 0
         if consumed_wait is not None:
             if consumed_wait.mode == "threshold":

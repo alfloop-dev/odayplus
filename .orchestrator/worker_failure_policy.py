@@ -2470,13 +2470,13 @@ def _task_has_active_non_worker_waiting_for(
         board = _board_snapshot_for_task_gates(config, task=task, status=status)
         task_id = str(task.get("id") or "").strip()
         decision = task.get("review_churn_decision_event")
-        decision_ref = _normalized_event_ref(task_id, decision)
+        decision_ref = runtime_ai_status._normalized_task_event_ref(task_id, decision)
         if isinstance(board, dict) and decision_ref is not None and isinstance(decision, dict) and decision.get("wait_origin") == "continuation_consume":
             # The native consume transaction created this event-bound wait
             # after releasing only its approved obligation, before handover.
             return False
         if isinstance(board, dict) and decision_ref is not None and any(
-            _record_matches_event_ref(record, decision_ref)
+            runtime_ai_status._record_matches_task_event_ref(record, decision_ref)
             and runtime_ai_status.canonical_agent_name(record.get(target)) == "Orchestrator"
             for collection, target in (("blockers", "waiting_for"), ("handoffs", "to"))
             for record in _dict_entries(board.get(collection))
@@ -3249,54 +3249,6 @@ def sync_dispatched_task_status(config: dict[str, Any], event: dict[str, Any]) -
 def sync_preempted_task_status(config: dict[str, Any], worker: dict[str, Any]) -> bool:
     return status_transition.sync_preempted_task_status(config, worker)
 
-def _normalized_event_ref(
-    task_id: str,
-    event_reference: dict[str, Any] | None,
-) -> tuple[str, str, int] | None:
-    if not task_id or not isinstance(event_reference, dict):
-        return None
-    ref_task_id = str(event_reference.get("task_id") or task_id).strip()
-    if ref_task_id != task_id:
-        return None
-    if event_reference.get("event_schema_version") == 1:
-        event_id = str(event_reference.get("event_id") or "").strip()
-        version = event_reference.get("event_version")
-        if event_id and type(version) is int and version > 0:
-            return (task_id, event_id, version)
-    legacy_id = str(event_reference.get("legacy_event_id") or "").strip()
-    if legacy_id.startswith("legacy:") and len(legacy_id) > len("legacy:"):
-        return (task_id, legacy_id, 0)
-    return None
-
-
-def _record_matches_event_ref(
-    record: Any,
-    ref: tuple[str, str, int] | None,
-) -> bool:
-    if ref is None or not isinstance(record, dict):
-        return False
-    if ref[2] > 0:
-        return (
-            record.get("event_schema_version") == 1
-            and str(record.get("task_id") or "").strip() == ref[0]
-            and str(record.get("event_id") or "").strip() == ref[1]
-            and type(record.get("event_version")) is int
-            and record.get("event_version") == ref[2]
-        )
-    if ref[1].startswith("legacy:"):
-        is_v1 = (
-            record.get("event_schema_version") == 1
-            and type(record.get("event_version")) is int
-            and record.get("event_version") > 0
-        )
-        return (
-            not is_v1
-            and str(record.get("task_id") or "").strip() == ref[0]
-            and str(record.get("legacy_event_id") or "").strip() == ref[1]
-        )
-    return False
-
-
 @_entrypoint
 def persist_task_reassignment(
     config: dict[str, Any],
@@ -3447,7 +3399,7 @@ def persist_task_reassignment(
         timestamp=timestamp,
     )
 
-    normalized_ref = _normalized_event_ref(task_id, event_reference)
+    normalized_ref = runtime_ai_status._normalized_task_event_ref(task_id, event_reference)
 
     if new_waiting_for and (new_status == "blocked" or record_blocker):
         # Use the native blocker shape in the same version-checked transaction
@@ -3458,7 +3410,7 @@ def persist_task_reassignment(
             (
                 blocker
                 for blocker in reversed(blockers)
-                if _record_matches_event_ref(blocker, normalized_ref)
+                if runtime_ai_status._record_matches_task_event_ref(blocker, normalized_ref)
                 and str(blocker.get("waiting_for") or "").strip() == new_waiting_for
                 and not str(blocker.get("kind") or "").strip()
             ),
@@ -3488,7 +3440,7 @@ def persist_task_reassignment(
             (
                 handoff
                 for handoff in reversed(handoffs)
-                if _record_matches_event_ref(handoff, normalized_ref)
+                if runtime_ai_status._record_matches_task_event_ref(handoff, normalized_ref)
                 and str(handoff.get("to") or "").strip() == handoff_to
                 and str(handoff.get("status") or "").strip().lower()
                 != runtime_ai_status.HANDOFF_SUPERSEDED
@@ -3704,7 +3656,7 @@ def _task_active_board_obligations(
             and not str(blocker.get("kind") or "").strip()
             and not runtime_ai_status.task_unresolved_human_or_independent_gate_reason(blocker)
             and runtime_ai_status.canonical_agent_name(blocker.get("waiting_for")) == "Orchestrator"
-            and _record_matches_event_ref(blocker, ignore_orchestrator_event_ref)
+            and runtime_ai_status._record_matches_task_event_ref(blocker, ignore_orchestrator_event_ref)
         )
         and _blocker_is_active_obligation(
             config,
@@ -3725,13 +3677,13 @@ def _task_active_board_obligations(
     has_pending_non_worker_handoff = any(
         str(handoff.get("task_id") or "").strip() == task_id
         and handoff not in designated_review_handoffs
-        and not runtime_ai_status._handoff_is_review_finalize_handoff(task, handoff, state=board)
+        and not runtime_ai_status._handoff_is_review_finalize_handoff(task, handoff)
         and str(handoff.get("status") or "").strip().lower()
         not in {"done", runtime_ai_status.HANDOFF_SUPERSEDED}
         and not (
             ignore_orchestrator_event_ref is not None
             and runtime_ai_status.canonical_agent_name(handoff.get("to")) == "Orchestrator"
-            and _record_matches_event_ref(handoff, ignore_orchestrator_event_ref)
+            and runtime_ai_status._record_matches_task_event_ref(handoff, ignore_orchestrator_event_ref)
         )
         and (
             is_human_gate_agent(str(handoff.get("to") or ""))
@@ -3971,7 +3923,7 @@ def reassign_tasks_after_review_churn(
                 event_ref_payload = {"legacy_event_id": event.legacy_id}
             else:
                 event_ref_payload = None
-            event_ref_key = _normalized_event_ref(task_id, event_ref_payload)
+            event_ref_key = runtime_ai_status._normalized_task_event_ref(task_id, event_ref_payload)
             if any(
                 _task_active_board_obligations(
                     config,
@@ -4046,21 +3998,21 @@ def reassign_tasks_after_review_churn(
                 "Awaiting Orchestrator decision on the original task; no automatic dispatch is authorized until decided."
             )
             existing_decision_event = task.get("review_churn_decision_event")
-            existing_matches_event = _record_matches_event_ref(existing_decision_event, event_ref_key)
+            existing_matches_event = runtime_ai_status._record_matches_task_event_ref(existing_decision_event, event_ref_key)
             existing_from_continuation_only = (
                 existing_matches_event
                 and isinstance(existing_decision_event, dict)
                 and existing_decision_event.get("wait_origin") == "continuation_consume"
             )
             has_pending_same_handoff = event_ref_key is not None and any(
-                _record_matches_event_ref(handoff, event_ref_key)
+                runtime_ai_status._record_matches_task_event_ref(handoff, event_ref_key)
                 and str(handoff.get("to") or "").strip() == "Orchestrator"
                 and str(handoff.get("status") or "").strip().lower()
                 not in {"done", runtime_ai_status.HANDOFF_SUPERSEDED}
                 for handoff in _dict_entries(status.get("handoffs"))
             )
             has_open_same_blocker = event_ref_key is not None and any(
-                _record_matches_event_ref(blocker, event_ref_key)
+                runtime_ai_status._record_matches_task_event_ref(blocker, event_ref_key)
                 and str(blocker.get("waiting_for") or "").strip() == "Orchestrator"
                 and str(blocker.get("status") or "").strip().lower() != "resolved"
                 and not str(blocker.get("kind") or "").strip()
@@ -4069,14 +4021,14 @@ def reassign_tasks_after_review_churn(
             same_event_handed_over = event_ref_key is not None and (
                 (existing_matches_event and not existing_from_continuation_only)
                 or any(
-                    _record_matches_event_ref(handoff, event_ref_key)
+                    runtime_ai_status._record_matches_task_event_ref(handoff, event_ref_key)
                     and str(handoff.get("to") or "").strip() == "Orchestrator"
                     and str(handoff.get("status") or "").strip().lower()
                     != runtime_ai_status.HANDOFF_SUPERSEDED
                     for handoff in _dict_entries(status.get("handoffs"))
                 )
                 or any(
-                    _record_matches_event_ref(blocker, event_ref_key)
+                    runtime_ai_status._record_matches_task_event_ref(blocker, event_ref_key)
                     and str(blocker.get("waiting_for") or "").strip() == "Orchestrator"
                     for blocker in _dict_entries(status.get("blockers"))
                 )

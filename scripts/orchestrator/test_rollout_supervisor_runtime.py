@@ -159,11 +159,9 @@ try:
 except OSError:
     sys.exit(0)
 (orchestrator / "supervisor.pid").write_text(f"{os.getpid()}\\n")
-if behaviour.get("observe"):
-    observed = pathlib.Path(behaviour["observe"])
-    names = sorted(path.name for path in observed.glob("*")) if observed.exists() else []
-    with open(behaviour["observations"], "a") as handle:
-        handle.write(json.dumps({"runtime": os.getcwd(), "archives": names}) + "\\n")
+if behaviour.get("starts"):
+    with open(behaviour["starts"], "a") as handle:
+        handle.write(os.getcwd() + "\\n")
 now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 state_file = orchestrator / "state.json"
 state = json.loads(state_file.read_text()) if state_file.exists() else {}
@@ -817,86 +815,107 @@ class WatchdogRolloutTests(WatchdogRolloutHarness):
             self.assertIn("heartbeat", rollout.loaded_runtime_failure(context, self.target, code_sha, digest, pid + 1))
 
 
-# Unversioned native receipts, as origin/dev's writer appends them.
-LEGACY_ENTRIES = [
-    {"ts": "2026-12-20T12:00:00Z", "agent": "Orchestrator", "type": "assign", "task_id": "LEG-1",
-     "message": "Assigned LEG-1 to Human/Ops with reviewer Claude"},
-    {"ts": "2026-12-20T12:00:01Z", "agent": "Human/Ops", "type": "review_submission", "task_id": "LEG-1",
-     "message": "Submitted PR #123 to Claude: Candidate ready"},
-    {"ts": "2026-12-20T12:00:02Z", "agent": "Claude", "type": "review_approved", "task_id": "LEG-1",
-     "message": "Independent reviewer approved"},
-]
+def human_card(**fields: object) -> dict[str, object]:
+    return {"id": "CARD-1", "status": "in_progress", "owner": "Claude", "reviewer": "Codex", **fields}
 
 
-def write_gzip_lines(path: Path, entries: list[dict[str, object]], mtime_ns: int) -> bytes:
-    import gzip
+class HumanRecordPreflightTests(WatchdogRolloutHarness):
+    """Older Human/Ops records are settled by the version that wrote them, not reinterpreted."""
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with gzip.open(path, "wt", encoding="utf-8") as handle:
-        for entry in entries:
-            handle.write(json.dumps(entry) + "\n")
-    os.utime(path, ns=(mtime_ns, mtime_ns))
-    return path.read_bytes()
+    REFUSED = {
+        "owner in review_approved": (human_card(status="review_approved", owner="Human/Ops"), []),
+        "reviewer in review": (human_card(status="review", reviewer="Human/Ops"), []),
+        "issued approval": (
+            human_card(status="blocked", human_continuation_approval={"status": "issued"}), [],
+        ),
+        "malformed approval": (human_card(status="blocked", human_continuation_approval="issued"), []),
+        "pending handoff": (
+            human_card(status="blocked"), [{"task_id": "CARD-1", "to": "Human/Ops", "status": "pending"}],
+        ),
+    }
+    ADMITTED = {
+        "ordinary review": (human_card(status="review"), []),
+        "human owner outside review": (human_card(status="blocked", owner="Human/Ops"), []),
+        "consumed approval": (human_card(
+            human_continuation_approval={"status": "consumed"},
+            human_continuation_approval_history=[{"status": "consumed"}],
+        ), []),
+        "settled handoffs": (human_card(), [
+            {"task_id": "CARD-1", "to": "Human/Ops", "status": "done"},
+            {"task_id": "CARD-1", "to": "Codex", "status": "pending"},
+        ]),
+        "finished card": (
+            human_card(status="done", reviewer="Human/Ops"),
+            [{"task_id": "CARD-1", "to": "Human/Ops", "status": "pending"}],
+        ),
+    }
+
+    def write_board(self, card: dict[str, object], handoffs: list[dict[str, object]]) -> bytes:
+        self.board = self.status_root / "ai-status.json"
+        self.board.write_text(json.dumps({"tasks": [card], "handoffs": handoffs}))
+        return self.board.read_bytes()
+
+    def test_unsettled_human_records_refuse_and_name_the_card(self) -> None:
+        old = self.spawn_supervisor(self.previous)
+        for label, (card, handoffs) in self.REFUSED.items():
+            for extra in ((), ("--dry-run",)):
+                with self.subTest(label, extra=extra):
+                    before = self.write_board(card, handoffs)
+                    with self.assertRaisesRegex(SystemExit, "refusing rollout: unsettled Human/Ops records.*CARD-1"):
+                        self.roll_out(*extra)
+                    self.assertEqual(self.board.read_bytes(), before)
+                    self.assert_untouched(old, self.config_file.read_text(), None)
+
+    def test_settled_boards_pass_without_being_written(self) -> None:
+        for label, (card, handoffs) in self.ADMITTED.items():
+            with self.subTest(label):
+                before = self.write_board(card, handoffs)
+                self.assertEqual(self.roll_out("--dry-run"), 0)
+                self.assertIn("human_records=settled", self.stdout.getvalue())
+                self.assertEqual(self.board.read_bytes(), before)
+
+    def test_unreadable_board_refuses(self) -> None:
+        self.write_board(human_card(), [])
+        for text in ('{"tasks": ["CARD-1"]}', '[]'):
+            with self.subTest(text):
+                self.board.write_text(text)
+                with self.assertRaisesRegex(RuntimeError, "Human/Ops record check cannot run"):
+                    rollout.require_settled_human_records(self.status_root)
+
+    def test_record_written_before_the_old_version_stopped_keeps_it_selected(self) -> None:
+        self.write_board(human_card(), [])
+        real_stop = rollout.stop_supervisors
+
+        def stop_after_late_write(runtime: Path) -> str | None:
+            failure = real_stop(runtime)
+            self.write_board(*self.REFUSED["pending handoff"])
+            return failure
+
+        self.spawn_supervisor(self.previous)
+        with mock.patch.object(rollout, "stop_supervisors", stop_after_late_write), \
+             self.assertRaises(SystemExit) as caught:
+            self.roll_out()
+
+        self.assertIn("CARD-1: unsettled handoff to Human/Ops", str(caught.exception))
+        self.assertIn("previous supervisor verified", str(caught.exception))
+        self.assertEqual(self.link.resolve(), self.previous)
+        self.assertEqual(self.launcher.read_text(), "old writer\n")
 
 
-class LegacyArchiveRolloutTests(WatchdogRolloutHarness):
-    """A runtime from before the canonical Supervisor archive location rotated the
-    canonical log into its own checkout; the switch hands that history over."""
+class SwitchOrderRolloutTests(WatchdogRolloutHarness):
+    """The old version and its scheduled watchdog runs are gone before the new one is reachable."""
 
     def setUp(self) -> None:
         super().setUp()
-        # An earlier rollout bound this status root to the stable link.
-        self.launcher.write_bytes(rollout.status_launcher(self.link))
-        self.launcher_bytes = self.launcher.read_bytes()
-        self.log_path = self.status_root / ".orchestrator" / "activity.jsonl"
-        self.canonical_dir = rollout.common.activity_log_archive_dir(self.log_path)
-        self.legacy_dir = self.previous / rollout.common.ACTIVITY_LOG_ARCHIVE_SUBDIR
-        rotated_ns = int(datetime(2026, 12, 20, 12, 5, tzinfo=UTC).timestamp() * 1e9)
-        # Three receipts across two rotations.
-        self.first = self.legacy_dir / "activity-20261220T120500Z.jsonl.gz"
-        self.second = self.legacy_dir / "activity-20261220T120600Z.jsonl.gz"
-        self.originals = {
-            self.first: write_gzip_lines(self.first, LEGACY_ENTRIES[:1], rotated_ns),
-            self.second: write_gzip_lines(self.second, LEGACY_ENTRIES[1:], rotated_ns + 60 * 10**9),
-        }
-        self.mtimes = {path: path.stat().st_mtime_ns for path in self.originals}
-        self.complete = sorted(path.name for path in self.originals)
-        self.observations = self.status_root / "observations.jsonl"
+        self.starts = self.status_root / "starts.txt"
         for runtime in (self.previous, self.target):
             behaviour_file = runtime / ".orchestrator" / "fake-supervisor.json"
             behaviour = json.loads(behaviour_file.read_text())
-            behaviour.update(observe=str(self.canonical_dir), observations=str(self.observations))
+            behaviour["starts"] = str(self.starts)
             behaviour_file.write_text(json.dumps(behaviour))
 
-    def assert_originals_untouched(self) -> None:
-        for path, content in self.originals.items():
-            self.assertEqual(path.read_bytes(), content)
-            self.assertEqual(path.stat().st_mtime_ns, self.mtimes[path])
-
-    def canonical_archives(self) -> list[str]:
-        return sorted(path.name for path in self.canonical_dir.glob("*")) if self.canonical_dir.exists() else []
-
-    def assert_handed_over(self) -> None:
-        self.assertEqual(self.canonical_archives(), self.complete)
-        for path, content in self.originals.items():
-            copy = self.canonical_dir / path.name
-            self.assertEqual(copy.read_bytes(), content)
-            self.assertEqual(copy.stat().st_mtime_ns, self.mtimes[path])
-
-    def observed(self) -> list[tuple[str, list[str]]]:
-        """What each supervisor that ever started found in the canonical archive."""
-        if not self.observations.exists():
-            return []
-        return [
-            (entry["runtime"], entry["archives"])
-            for entry in map(json.loads, self.observations.read_text().splitlines())
-        ]
-
-    def assert_no_version_saw_a_partial_archive(self) -> None:
-        for runtime, archives in self.observed():
-            # The selected version starts only once the handover is complete;
-            # any version sees all of it or none of it.
-            self.assertIn(archives, ([], self.complete) if runtime != str(self.target) else (self.complete,))
+    def started(self) -> list[Path]:
+        return [Path(line) for line in self.starts.read_text().splitlines()] if self.starts.exists() else []
 
     def fire_watchdog(self) -> dict[str, object]:
         """One scheduled run, exactly as the installed cron entry makes it."""
@@ -910,134 +929,75 @@ class LegacyArchiveRolloutTests(WatchdogRolloutHarness):
         )
         decision = json.loads(result.stdout)
         if decision.get("new_pid"):
-            self.wait_for_heartbeat(decision["new_pid"])
+            deadline = time.monotonic() + 20.0
+            while decision["new_pid"] != rollout.supervisor_watchdog.read_pid_file(self.pid_file):
+                self.assertLess(time.monotonic(), deadline, "watchdog-started supervisor did not start")
+                time.sleep(0.02)
         return decision
 
-    def wait_for_heartbeat(self, pid: int) -> None:
-        deadline = time.monotonic() + 20.0
-        while time.monotonic() < deadline:
-            state = json.loads(self.state_file.read_text()) if self.state_file.exists() else {}
-            if state.get("supervisor", {}).get("pid") == pid:
-                return
+    def spawn_old_watchdog(self, seconds: float) -> subprocess.Popen[bytes]:
+        """A scheduled run of the previous runtime that is still busy."""
+        script = self.root / "busy" / "supervisor_watchdog.py"
+        script.parent.mkdir(exist_ok=True)
+        script.write_text(f"import time\ntime.sleep({seconds})\n")
+        process = subprocess.Popen([sys.executable, str(script)], cwd=self.previous)
+
+        def reap() -> None:
+            process.kill()
+            process.wait()
+
+        self.addCleanup(reap)
+        deadline = time.monotonic() + 10.0
+        while process.pid not in rollout.watchdog_pids(self.previous):
+            self.assertLess(time.monotonic(), deadline, "old watchdog not recognised")
             time.sleep(0.02)
-        self.fail(f"watchdog-started supervisor {pid} did not start")
+        self.assertEqual(rollout.watchdog_pids(self.target), [])
+        return process
 
-    def assert_started_nothing(self, decision: dict[str, object]) -> None:
-        self.assertIsNone(decision["new_pid"], decision)
-        self.assertEqual(rollout.common.iter_supervisor_pids(self.previous), [])
-        self.assertEqual(rollout.common.iter_supervisor_pids(self.target), [])
-
-    def test_bound_archives_are_handed_over_whole_before_the_selected_version_starts(self) -> None:
+    def test_running_old_watchdog_exits_before_the_selection_is_published(self) -> None:
         self.spawn_supervisor(self.previous)
-        real_adopt = rollout.common.adopt_legacy_activity_log_archives
-        observed: list[tuple[list[int], list[int], Path, bool]] = []
+        watchdog = self.spawn_old_watchdog(3)
+        real_point = rollout.point_link
+        exits: list[int | None] = []
 
-        def adopt(config: dict[str, object], legacy_root: Path) -> dict[str, list[object]]:
-            observed.append((
-                rollout.common.iter_supervisor_pids(self.previous), rollout.common.iter_supervisor_pids(self.target),
-                self.link.resolve(), rollout.supervisor_watchdog.supervisor_lock_held(self.watchdog_context_config()),
-            ))
-            return real_adopt(config, legacy_root)
+        def point(link: Path, target: Path) -> None:
+            exits.append(watchdog.poll())
+            real_point(link, target)
 
-        with mock.patch.object(rollout.common, "adopt_legacy_activity_log_archives", adopt):
+        with mock.patch.object(rollout, "point_link", point):
             self.assertEqual(self.roll_out(), 0)
-            self.assert_handed_over()
-            self.stop_everything()
-            # Re-entry over the same previous runtime copies nothing twice.
-            self.link.unlink()
-            self.link.symlink_to(self.previous)
-            self.spawn_supervisor(self.previous)
-            self.assertEqual(self.roll_out(), 0)
+        self.assertEqual(exits, [0])
 
-        # Under the lock with every writer stopped: once before publishing the
-        # selection and once after, per switch.
-        self.assertEqual(observed, [
-            ([], [], self.previous, True), ([], [], self.target, True),
-        ] * 2)
-        self.assert_handed_over()
-        self.assert_originals_untouched()
-        output = self.stdout.getvalue()
-        for name in self.complete:
-            self.assertEqual(output.count(f"legacy_archive_adopted={self.canonical_dir / name}"), 1)
-        self.assert_no_version_saw_a_partial_archive()
-        self.assertIn((str(self.target), self.complete), self.observed())
-
-    def watchdog_context_config(self) -> dict[str, object]:
-        return rollout.load_status_config(self.status_root, self.config_file)
-
-    def test_unproven_or_foreign_runtime_hands_nothing_over(self) -> None:
-        def unbound_launcher() -> None:
-            self.launcher.write_text("old writer\n")
-
-        def other_link() -> None:
-            self.launcher.write_bytes(rollout.status_launcher(self.root / "other-link"))
-
-        def own_status_root() -> None:
-            (self.previous / ".orchestrator" / "config.json").write_text(self.config_file.read_text())
-
-        cases = {
-            "status_root_not_bound_to_runtime_link": (unbound_launcher, other_link),
-            "previous_runtime_has_its_own_status_root": (own_status_root,),
-        }
-        for reason, prepares in cases.items():
-            for prepare in prepares:
-                with self.subTest(reason=reason, case=prepare.__name__):
-                    self.stdout = io.StringIO()
-                    self.link.unlink()
-                    self.link.symlink_to(self.previous)
-                    self.launcher.write_bytes(self.launcher_bytes)
-                    (self.previous / ".orchestrator" / "config.json").unlink(missing_ok=True)
-                    prepare()
-                    self.spawn_supervisor(self.previous)
-
-                    self.assertEqual(self.roll_out(), 0)
-
-                    self.assertIn(f"legacy_archive_not_adopted={self.legacy_dir} reason={reason}", self.stdout.getvalue())
-                    self.assertEqual(self.canonical_archives(), [])
-                    self.assert_originals_untouched()
-                    self.stop_everything()
-
-    def test_failed_start_withdraws_the_copies_before_the_previous_version_restarts(self) -> None:
-        (self.target / "scripts" / "run-supervisor-watchdog.sh").write_text("#!/usr/bin/env bash\nexit 3\n")
+    def test_old_watchdog_started_just_before_publication_exits_before_the_new_version_starts(self) -> None:
         self.spawn_supervisor(self.previous)
+        real_point = rollout.point_link
+        real_start = rollout.restart_with_watchdog
+        watchdogs: list[subprocess.Popen[bytes]] = []
+        exits: list[int | None] = []
 
-        with self.assertRaises(SystemExit) as caught:
+        def point(link: Path, target: Path) -> None:
+            watchdogs.append(self.spawn_old_watchdog(2))
+            real_point(link, target)
+
+        def start(*args: object) -> str | None:
+            exits.append(watchdogs[0].poll())
+            return real_start(*args)
+
+        with mock.patch.object(rollout, "point_link", point), mock.patch.object(rollout, "restart_with_watchdog", start):
+            self.assertEqual(self.roll_out(), 0)
+        self.assertEqual(exits, [0])
+
+    def test_old_watchdog_that_never_exits_keeps_the_previous_version(self) -> None:
+        self.spawn_supervisor(self.previous)
+        watchdog = self.spawn_old_watchdog(600)
+        with mock.patch.object(rollout, "WATCHDOG_EXIT_TIMEOUT_SECONDS", 0.5), self.assertRaises(SystemExit) as caught:
             self.roll_out()
-
-        self.assertIn("watchdog exited 3", str(caught.exception))
+        self.assertIn(f"did not exit: [{watchdog.pid}]", str(caught.exception))
         self.assertIn("previous supervisor verified", str(caught.exception))
-        self.assertIn("legacy_archive_adopted=", self.stdout.getvalue())
-        self.assertEqual(self.canonical_archives(), [])
-        self.assert_originals_untouched()
+        self.assertIsNone(watchdog.poll())
         self.assertEqual(self.link.resolve(), self.previous)
-        self.assertEqual(self.launcher.read_bytes(), self.launcher_bytes)
-        self.assertEqual(len(rollout.common.iter_supervisor_pids(self.previous)), 1)
-        self.assert_no_version_saw_a_partial_archive()
-
-    def test_partial_copy_failure_publishes_nothing_and_restores_the_previous_supervisor(self) -> None:
-        real_link = os.link
-        calls: list[str] = []
-
-        def link_fails_second(source: object, destination: object, *args: object, **kwargs: object) -> None:
-            calls.append(str(destination))
-            if len(calls) == 2:
-                raise OSError("disk full")
-            real_link(source, destination, *args, **kwargs)
-
-        self.spawn_supervisor(self.previous)
-        with mock.patch.object(rollout.common.os, "link", link_fails_second), self.assertRaises(SystemExit) as caught:
-            self.roll_out()
-
-        self.assertIn("switch raised OSError: disk full", str(caught.exception))
-        self.assertIn("previous runtime and status launcher kept; previous supervisor verified", str(caught.exception))
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(self.canonical_archives(), [])
-        self.assert_originals_untouched()
-        self.assertEqual(self.link.resolve(), self.previous)
-        self.assertEqual(self.launcher.read_bytes(), self.launcher_bytes)
-        self.assertEqual(rollout.common.iter_supervisor_pids(self.target), [])
-        self.assertEqual(len(rollout.common.iter_supervisor_pids(self.previous)), 1)
-        self.assert_no_version_saw_a_partial_archive()
+        self.assertEqual(self.launcher.read_text(), "old writer\n")
+        self.assertNotIn(self.target, self.started())
 
     def test_watchdog_after_the_previous_version_stopped_restarts_only_that_version(self) -> None:
         real_stop = rollout.stop_supervisors
@@ -1057,147 +1017,38 @@ class LegacyArchiveRolloutTests(WatchdogRolloutHarness):
         # through the unchanged link, and the switch stopped it again first.
         (decision,) = decisions
         self.assertEqual(decision["decision"], "restart_supervisor")
-        self.assertIsInstance(decision["new_pid"], int)
         self.assertFalse(rollout.common.pid_is_alive(decision["new_pid"]))
-        # The initial previous version, the one the watchdog restarted, the selected one.
-        self.assertEqual(self.observed(), [
-            (str(self.previous), []), (str(self.previous), []), (str(self.target), self.complete),
-        ])
-        self.assert_handed_over()
-        self.assertEqual(len(rollout.common.iter_supervisor_pids(self.target)), 1)
+        self.assertEqual(self.started(), [self.previous, self.previous, self.target])
         self.assertEqual(rollout.common.iter_supervisor_pids(self.previous), [])
-        self.assert_no_version_saw_a_partial_archive()
-
-    def test_watchdog_halfway_through_the_handover_starts_no_version(self) -> None:
-        real_link = os.link
-        decisions: list[dict[str, object]] = []
-
-        def link_then_watchdog(source: object, destination: object, *args: object, **kwargs: object) -> None:
-            real_link(source, destination, *args, **kwargs)
-            if not decisions:
-                # One rotation handed over (beside its staging copy), one still due.
-                self.assertEqual([name for name in self.canonical_archives() if not name.startswith(".")], self.complete[:1])
-                decisions.append(self.fire_watchdog())
-
-        self.spawn_supervisor(self.previous)
-        with mock.patch.object(rollout.common.os, "link", link_then_watchdog):
-            self.assertEqual(self.roll_out(), 0)
-
-        (decision,) = decisions
-        self.assertIsNone(decision["new_pid"], decision)
-        self.assertTrue(decision["lock_held"])
-        self.assert_handed_over()
         self.assertEqual(len(rollout.common.iter_supervisor_pids(self.target)), 1)
-        self.assert_no_version_saw_a_partial_archive()
-        self.assertEqual(self.observed(), [(str(self.previous), []), (str(self.target), self.complete)])
 
-    def test_watchdog_after_the_selection_is_published_waits_for_the_lock(self) -> None:
+    def test_watchdog_while_the_selection_changes_starts_no_version(self) -> None:
+        """Neither at publication nor during the rollback of a failed start."""
         real_point = rollout.point_link
         decisions: list[dict[str, object]] = []
 
         def point_then_watchdog(link: Path, target: Path) -> None:
             real_point(link, target)
-            if target == self.target and not decisions:
-                decision = self.fire_watchdog()
-                self.assert_started_nothing(decision)
-                decisions.append(decision)
+            decisions.append(self.fire_watchdog())
+            self.assertEqual(rollout.common.iter_supervisor_pids(self.previous), [])
+            self.assertEqual(rollout.common.iter_supervisor_pids(self.target), [])
 
         self.spawn_supervisor(self.previous)
-        with mock.patch.object(rollout, "point_link", point_then_watchdog):
-            self.assertEqual(self.roll_out(), 0)
-
-        (decision,) = decisions
-        self.assertTrue(decision["lock_held"])
-        self.assert_handed_over()
-        self.assertEqual(len(rollout.common.iter_supervisor_pids(self.target)), 1)
-        self.assert_no_version_saw_a_partial_archive()
-        self.assertEqual(self.observed(), [(str(self.previous), []), (str(self.target), self.complete)])
-
-    def test_watchdog_after_a_failed_start_and_during_rollback_restores_complete_old_receipts(self) -> None:
         real_restart = rollout.restart_with_watchdog
-        real_discard = rollout.common.discard_adopted_activity_log_archives
-        decisions: dict[str, dict[str, object]] = {}
 
-        def started_then_fails(context: object, target: Path, target_sha: str) -> str | None:
-            self.assertIsNone(real_restart(context, target, target_sha))
-            # The selected version runs on the complete handover; a scheduled
-            # run finds it healthy and changes nothing.
-            decisions["after_start"] = self.fire_watchdog()
+        def started_then_fails(*args: object) -> str | None:
+            self.assertIsNone(real_restart(*args))
             return "injected failure after start"
 
-        def discard_under_watchdog(adopted: list[Path]) -> None:
-            if adopted and "rollback" not in decisions:
-                # The selected version is stopped and the lock is held: a
-                # scheduled run starts neither version mid-withdrawal.
-                decision = self.fire_watchdog()
-                self.assert_started_nothing(decision)
-                decisions["rollback"] = decision
-            real_discard(adopted)
-
-        self.spawn_supervisor(self.previous)
-        with mock.patch.object(rollout, "restart_with_watchdog", started_then_fails), \
-             mock.patch.object(rollout.common, "discard_adopted_activity_log_archives", discard_under_watchdog), \
-             self.assertRaises(SystemExit) as caught:
+        with mock.patch.object(rollout, "point_link", point_then_watchdog), \
+             mock.patch.object(rollout, "restart_with_watchdog", started_then_fails), \
+             self.assertRaisesRegex(SystemExit, "injected failure after start.*previous supervisor verified"):
             self.roll_out()
 
-        message = str(caught.exception)
-        self.assertIn("injected failure after start", message)
-        self.assertIn("restored previous runtime and status launcher; previous supervisor verified", message)
-        self.assertEqual(decisions["after_start"]["decision"], "observe_only")
-        self.assertIsNone(decisions["after_start"]["new_pid"])
-        self.assertTrue(decisions["rollback"]["lock_held"])
-        # The old version's receipts are complete where it reads them, and the
-        # handed-over copies are gone before it started again.
-        self.assertEqual(self.canonical_archives(), [])
-        self.assert_originals_untouched()
+        self.assertEqual([(entry["new_pid"], entry["lock_held"]) for entry in decisions], [(None, True)] * 2)
+        self.assertEqual(self.started(), [self.previous, self.target, self.previous])
         self.assertEqual(self.link.resolve(), self.previous)
-        self.assertEqual(self.launcher.read_bytes(), self.launcher_bytes)
-        self.assertEqual(rollout.common.iter_supervisor_pids(self.target), [])
-        self.assertEqual(len(rollout.common.iter_supervisor_pids(self.previous)), 1)
-        self.assertEqual(self.observed(), [
-            (str(self.previous), []), (str(self.target), self.complete), (str(self.previous), []),
-        ])
-        self.assert_no_version_saw_a_partial_archive()
-
-    def test_service_installation_hands_over_between_stop_and_start(self) -> None:
-        commands: list[list[str]] = []
-        canonical_at_command: list[list[str]] = []
-
-        def systemctl(args: list[str], **kwargs: object) -> SimpleNamespace:
-            commands.append(args)
-            canonical_at_command.append(self.canonical_archives())
-            return SimpleNamespace(returncode=0)
-
-        with mock.patch.object(rollout.subprocess, "run", systemctl), contextlib.redirect_stdout(self.stdout):
-            self.assertEqual(rollout.main(rollout_args(self.source, self.parent, self.link, self.status_root)), 0)
-
-        self.assertEqual([command[2] for command in commands], ["stop", "start"])
-        self.assertEqual(canonical_at_command, [[], self.complete])
-        self.assert_originals_untouched()
-
-        # A failed start stops the selected service, withdraws the copies with
-        # the selection, and only then starts the previous one.
-        self.link.unlink()
-        self.link.symlink_to(self.previous)
-        for name in self.complete:
-            (self.canonical_dir / name).unlink()
-        results = iter((0, 1, 0, 0))
-        commands.clear()
-        canonical_at_command.clear()
-
-        def failing_start(args: list[str], **kwargs: object) -> SimpleNamespace:
-            commands.append(args)
-            canonical_at_command.append(self.canonical_archives())
-            return SimpleNamespace(returncode=next(results))
-
-        with mock.patch.object(rollout.subprocess, "run", failing_start), \
-             self.assertRaisesRegex(SystemExit, "systemctl start pantheon-supervisor.service failed"):
-            rollout.main(rollout_args(self.source, self.parent, self.link, self.status_root))
-        self.assertEqual([command[2] for command in commands], ["stop", "start", "stop", "start"])
-        self.assertEqual(canonical_at_command, [[], self.complete, self.complete, []])
-        self.assertEqual(self.canonical_archives(), [])
-        self.assertEqual(self.link.resolve(), self.previous)
-        self.assert_originals_untouched()
+        self.assertEqual(self.launcher.read_text(), "old writer\n")
 
 
 class ProtectedRolloutPreflightTests(unittest.TestCase):

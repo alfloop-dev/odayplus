@@ -1343,11 +1343,6 @@ ACTIVITY_LOG_ROTATE_BYTES_DEFAULT = 50 * 1024 * 1024  # 50 MiB
 ACTIVITY_LOG_ARCHIVE_SUBDIR = Path(".orchestrator") / "logs" / "activity-log-archive"
 
 
-def activity_log_archive_dir(log_path: Path) -> Path:
-    """Canonical Supervisor archive directory alongside ``log_path``."""
-    return log_path.parent / ACTIVITY_LOG_ARCHIVE_SUBDIR
-
-
 def _activity_log_rotate_threshold(config: dict[str, Any]) -> int:
     raw = (config.get("paths") or {}).get("activity_log_rotate_bytes")
     try:
@@ -1364,7 +1359,7 @@ def _rotate_activity_log_if_needed(config: dict[str, Any], log_path: Path) -> No
         return
     if size <= _activity_log_rotate_threshold(config):
         return
-    archive_dir = activity_log_archive_dir(log_path)
+    archive_dir = ROOT / ACTIVITY_LOG_ARCHIVE_SUBDIR
     archive_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     archive_path = archive_dir / f"{log_path.stem}-{stamp}.jsonl.gz"
@@ -1385,109 +1380,6 @@ def _rotate_activity_log_if_needed(config: dict[str, Any], log_path: Path) -> No
             rotating_path.unlink()
         except FileNotFoundError:
             pass
-
-
-def _legacy_archive_refusal(archive: Path, destination: Path) -> str | None:
-    """Why ``archive`` cannot be handed over whole, or None.
-
-    Binding the runtime to this canonical status root is the caller's proof;
-    this only refuses what readers could not merge as one rotation.
-    """
-    if archive.is_symlink() or not archive.is_file():
-        return "not_a_regular_file"
-    if destination.exists() or destination.is_symlink():
-        return "name_conflict"
-    try:
-        with gzip.open(archive, "rt", encoding="utf-8") as handle:
-            entries = [json.loads(line) for line in handle if line.strip()]
-    except (OSError, EOFError, UnicodeDecodeError, ValueError) as exc:
-        return f"unreadable:{type(exc).__name__}"
-    if not all(isinstance(entry, dict) for entry in entries):
-        return "non_object_entry"
-    return None
-
-
-def adopt_legacy_activity_log_archives(config: dict[str, Any], legacy_root: Path) -> dict[str, list[Any]]:
-    """Copy, whole and once, the Supervisor archives an older runtime rotated
-    into its own checkout (``legacy_root``) into this log's canonical archive dir.
-
-    The caller must already have proven that ``legacy_root`` is the runtime
-    that served this config's canonical status root, and must hold the
-    supervisor singleton lock with every writer of ``legacy_root`` stopped.
-    Originals are never modified.  Copies keep the original bytes and
-    rotation mtime, which is the order readers merge by; equal bytes are the
-    same rotation (gzip stamps its own write time), so re-running is
-    idempotent.  Before returning, every candidate is checked to be present
-    in the canonical dir with its bytes and mtime, rescanning for rotations
-    that appeared meanwhile.  Any failure removes every copy this call made
-    before re-raising.
-    """
-    log_path = config_path(config, "activity_log")
-    canonical_dir = activity_log_archive_dir(log_path)
-    legacy_dir = Path(legacy_root).resolve() / ACTIVITY_LOG_ARCHIVE_SUBDIR
-    result: dict[str, list[Any]] = {"adopted": [], "present": [], "unbound": []}
-    if not legacy_dir.is_dir() or (canonical_dir.exists() and legacy_dir.samefile(canonical_dir)):
-        return result
-    pattern = f"{log_path.stem}-*.jsonl.gz"
-
-    def canonical_receipts() -> dict[str, int]:
-        if not canonical_dir.is_dir():
-            return {}
-        return {
-            hashlib.sha256(path.read_bytes()).hexdigest(): path.stat().st_mtime_ns
-            for path in canonical_dir.glob(pattern)
-        }
-
-    judged: set[Path] = set()
-    try:
-        while True:
-            pending = [path for path in sorted(legacy_dir.glob(pattern)) if path not in judged]
-            if not pending:
-                break
-            existing = canonical_receipts()
-            for archive in pending:
-                judged.add(archive)
-                destination = canonical_dir / archive.name
-                content = archive.read_bytes() if archive.is_file() and not archive.is_symlink() else b""
-                digest = hashlib.sha256(content).hexdigest()
-                if content and digest in existing:
-                    result["present"].append(archive)
-                    continue
-                refusal = _legacy_archive_refusal(archive, destination)
-                if refusal:
-                    result["unbound"].append((archive, refusal))
-                    continue
-                canonical_dir.mkdir(parents=True, exist_ok=True)
-                temporary = canonical_dir / f".{archive.name}.adopting-{os.getpid()}"
-                try:
-                    with temporary.open("wb") as handle:
-                        handle.write(content)
-                        handle.flush()
-                        os.fsync(handle.fileno())
-                    original = archive.stat()
-                    os.utime(temporary, ns=(original.st_atime_ns, original.st_mtime_ns))
-                    os.link(temporary, destination)  # never replaces a concurrent file
-                    result["adopted"].append(destination)
-                finally:
-                    temporary.unlink(missing_ok=True)
-                existing[digest] = original.st_mtime_ns
-        # Readers must find every handed-over rotation exactly as rotated.
-        receipts = canonical_receipts()
-        for archive in [*result["present"], *(Path(path) for path in result["adopted"])]:
-            source = archive if archive in result["present"] else legacy_dir / archive.name
-            digest = hashlib.sha256(source.read_bytes()).hexdigest()
-            if receipts.get(digest) != source.stat().st_mtime_ns:
-                raise OSError(f"legacy archive {source} is not present unchanged in {canonical_dir}")
-    except BaseException:
-        discard_adopted_activity_log_archives(result["adopted"])
-        raise
-    return result
-
-
-def discard_adopted_activity_log_archives(adopted: list[Path]) -> None:
-    """Undo ``adopt_legacy_activity_log_archives`` copies; originals were never touched."""
-    for path in adopted:
-        Path(path).unlink(missing_ok=True)
 
 
 def write_activity_log(config: dict[str, Any], entry: dict[str, Any]) -> None:
