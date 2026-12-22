@@ -19,6 +19,7 @@ from modules.forecastops.domain.forecasting import (
     ForecastOutput,
     InterventionHandoff,
     OperationalDimension,
+    TurningPointOutput,
     _stable_id,
     forecast_output_identity,
     prediction_identity,
@@ -174,8 +175,8 @@ def _joined_output(
         or not all(_band(item) for item in bands)
         or not all(_finite(getattr(output, key)) for key in (
             "p10", "p50", "p90", "actual_revenue", "sitescore_gap_ratio",
-            "turning_point_probability",
         ))
+        or not _turning_points_bound(output)
         or output.sitescore_baseline_p50 is not None and not _finite(output.sitescore_baseline_p50)
         or not all(_aware(value) for value in (output.prediction_origin_time, output.scored_at))
         or type(output.forecast_version) is not int or output.forecast_version < 1
@@ -189,9 +190,13 @@ def _joined_output(
         or not isinstance(canonical, CanonicalForecastOutput)
         or not all(getattr(canonical, key) == getattr(output, key) for key in (
             "forecast_output_id", "store_id", "prediction_run_id", "horizon_days",
-            "target_metric", "p10", "p50", "p90", "trajectory_class",
-            "turning_point_probability", "sitescore_gap_ratio",
+            "target_metric", "p10", "p50", "p90", "trajectory_class", "sitescore_gap_ratio",
         ))
+        or canonical.turning_point_heuristic_index != output.turning_point_index.value
+        or canonical.turning_point_calibrated_probability
+        != output.turning_point_calibrated_probability.value
+        or canonical.turning_point_calibration_status
+        != output.turning_point_calibrated_probability.calibration_status
         or not isinstance(run, PredictionRun)
         or run.prediction_run_id != output.prediction_run_id
         or not run_model_matches
@@ -230,6 +235,56 @@ def _joined_output(
             "model_version": output.model_version, "model_metadata": output.model_metadata,
         }
     )
+
+
+def _turning_points_bound(output: ForecastOutput) -> bool:
+    """Both retained turning-point outputs belong to this exact output version."""
+    binding = output.output_binding
+    return all(
+        isinstance(item, TurningPointOutput) and item.binding == binding
+        for item in (output.turning_point_index, output.turning_point_calibrated_probability)
+    )
+
+
+def _turning_point_public(item: TurningPointOutput) -> dict[str, Any]:
+    event = item.event_definition
+    evidence = item.calibration_evidence
+    return {
+        "outputKind": item.output_kind,
+        "value": item.value,
+        "calibrationStatus": item.calibration_status,
+        "unobservedReason": item.unobserved_reason,
+        "method": item.method,
+        "eventDefinition": {
+            "eventId": event.get("event_id"), "eventVersion": event.get("event_version"),
+            "horizonDays": event.get("horizon_days"), "direction": event.get("direction"),
+            "minChangeRatio": event.get("min_change_ratio"),
+            "description": event.get("description"),
+        },
+        "labelMaturityWindowDays": item.label_maturity_window_days,
+        "labelMaturesAt": item.label_matures_at.isoformat(),
+        "denominator": {
+            "kind": item.denominator.get("kind"), "value": item.denominator.get("value"),
+            "observationCount": item.denominator.get("observation_count"),
+        },
+        "calibrationLimitations": list(item.calibration_limitations),
+        "calibrationEvidence": None if evidence is None else {
+            "datasetId": evidence.get("calibration_dataset_id"),
+            "method": evidence.get("calibration_method"),
+            "reliabilityMetric": evidence.get("reliability_metric"),
+            "reliabilityValue": evidence.get("reliability_value"),
+            "labelMaturedThrough": evidence.get("label_matured_through"),
+        },
+        "asOf": item.as_of.isoformat(), "asOfSource": item.as_of_source,
+        "binding": {
+            "forecastOutputId": item.binding.forecast_output_id,
+            "predictionRunId": item.binding.prediction_run_id,
+            "engineName": item.binding.engine_name, "modelName": item.binding.model_name,
+            "modelVersion": item.binding.model_version,
+            "trainingDatasetSnapshotId": item.binding.training_dataset_snapshot_id,
+            "inputDatasetFingerprint": item.binding.input_dataset_fingerprint,
+        },
+    }
 
 
 def _quality_at_run(alert: Alert, output: ForecastOutput, run: PredictionRun) -> dict[str, Any]:
@@ -622,7 +677,10 @@ def recorded_alert_forecast(
         "modelTrained": binding is not None,
         "calculationDetails": dict(output.calculation_details),
         "trajectoryClass": output.trajectory_class,
-        "turningPointProbability": output.turning_point_probability,
+        "turningPointIndex": _turning_point_public(output.turning_point_index),
+        "turningPointCalibratedProbability": _turning_point_public(
+            output.turning_point_calibrated_probability
+        ),
         "predictionOriginTime": output.prediction_origin_time.isoformat(),
         "scoredAt": output.scored_at.isoformat(), "featureVersion": output.feature_version,
         "sourceSnapshotIds": list(output.source_snapshot_ids),
