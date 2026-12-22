@@ -643,7 +643,7 @@ describe("failed request whose sources were confirmed re-released", () => {
     const { posts, view } = mount(() => rereleased);
     await confirmRetry();
     await screen.findByText(notice);
-    view.rerender(<NetworkFindAreasWorkspace activeRoleId="executive" />);
+    view.rerender(<NetworkFindAreasWorkspace activeRoleId="pm-audit" />);
     await waitFor(() => expect(screen.queryByText(notice)).not.toBeInTheDocument());
     expect(screen.queryByTestId("sitescore-execution-status")).not.toBeInTheDocument();
     expect(posts()).toHaveLength(0);
