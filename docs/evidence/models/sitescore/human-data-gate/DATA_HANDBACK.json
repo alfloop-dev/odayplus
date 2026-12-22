@@ -5,7 +5,9 @@
   "phase": "P1 Human Data Gate",
   "class": "human_gate",
   "generated_at": "2026-08-03",
-  "depends_on": ["ODP-PLAN-SITESCORE-OUTCOME-001"],
+  "depends_on": [
+    "ODP-PLAN-SITESCORE-OUTCOME-001"
+  ],
   "paired_engineering_task": "ODP-PLAN-SITESCORE-PREDICTION-SOURCE-001",
   "dual_receipt_required": true,
   "target_artifacts": [
@@ -16,7 +18,7 @@
   "current_status": {
     "verdict": "FAIL_CLOSED",
     "is_governed_disabled": true,
-    "reason_code": "DATA_CONTRACT_NOT_MATURE",
+    "reason_code": "NO_SOURCE_INVENTORY",
     "eligible_count": 0,
     "activation_threshold": 200,
     "missing_labels_delta": 200,
@@ -37,21 +39,29 @@
     "evidence_owner": "UNVERIFIED",
     "artifact_lineage_id": null,
     "source_receipt": "docs/evidence/models/sitescore_gate2_receipt.json",
-    "model_card_hash": "16b3927153f59441b76fc8f150a0d72fa8157761b6090b025a009ede9a585302",
-    "handback_hash": "293ff10be98395684400ff9d810891d658eb450c7761f0955c89bec5bd96dd21"
+    "model_card_hash": "4863bb960abfed7249a64daccf22baa5afa6a85d58a12aa6816fb701abaa10c4",
+    "handback_hash": "c03dab4089adb8b6fa9bdb59b56994f38ddb61caa4d78bf84db06f48688cbe5c"
   },
   "discovery_contract": {
     "discovery_query_id": "sitescore_opening_outcome_discovery_query_v1",
     "discovery_source_identity": "model_ready.candidate_site_view",
     "eligibility_definition": "is_training_eligible IS True or eligible IS True",
-    "discovery_inventory_query": "SELECT entity_id, store_id, target_format_code, opened_on, is_training_eligible, realized_90d_net_revenue, (CURRENT_DATE - opened_on)::integer AS store_age_days FROM model_ready.candidate_site_view;"
+    "maturity_definition": "realized_90d_net_revenue IS NOT NULL AND realized_90d_net_revenue >= 0 AND (label_maturity_time IS NOT PROVIDED OR (observed_at - observable_age_days + 90d <= label_maturity_time <= observed_at)) AND observable_age_days >= 90, where observable_age_days comes from opened_on (observed_at - opened_on) or store_age_days, at least one is required, and store_age_days must equal observed_at - opened_on when both are provided AND every provided window (90d_days, label_covered_days, label_horizon_days, m6_days, m12_days) is a finite number in [90, observable_age_days] AND complete 90d observation window proven by: (90d_days or label_covered_days) OR (canonical view data_quality_score == 1.0 AND label_horizon_days AND exclusion_reason != 'LABEL_90D_PARTITION_COVERAGE_INCOMPLETE') OR (m6_days >= min(180, observable_age_days) or m12_days >= min(365, observable_age_days), with neither m6_covered nor m12_covered set to False) AND 90d_covered is not False; store_age_days or opened_on alone never proves a complete 90d window, and a window alone never proves store age; each source row counts once and only a 90d prediction is matched to the 90d label; contradictory windows exceeding observable period, invalid bounds, dates, or label_maturity_time reject maturity",
+    "discovery_inventory_query": "SELECT c.entity_id, c.store_id, c.target_format_code, c.opened_on, c.is_training_eligible, c.realized_90d_net_revenue, c.label_maturity_time, c.label_horizon_days, c.data_quality_score, c.exclusion_reason, (to_jsonb(c) ->> 'realized_180d_net_revenue')::double precision AS realized_180d_net_revenue, (to_jsonb(c) ->> 'realized_365d_net_revenue')::double precision AS realized_365d_net_revenue, (to_jsonb(c) ->> 'label_covered_days')::integer AS label_covered_days, (to_jsonb(c) ->> 'm6_days')::integer AS m6_days, (to_jsonb(c) ->> 'm12_days')::integer AS m12_days, (to_jsonb(c) ->> '90d_days')::integer AS \"90d_days\", (to_jsonb(c) ->> 'store_age_days')::integer AS store_age_days, (to_jsonb(c) ->> '90d_covered')::boolean AS \"90d_covered\", (to_jsonb(c) ->> 'm6_covered')::boolean AS m6_covered, (to_jsonb(c) ->> 'm12_covered')::boolean AS m12_covered, NULL::date AS prediction_as_of, NULL::text AS model_version, NULL::text AS horizon_code, NULL::double precision AS predicted_revenue, NULL::double precision AS p10, NULL::double precision AS p90, NULL::double precision AS p50, NULL::text AS dataset_snapshot_id, NULL::text AS artifact_lineage_id FROM model_ready.candidate_site_view c;"
   },
   "acceptance_criteria": {
     "min_eligible_mature_outcomes": 200,
+    "requires_90d_complete_observation_window": true,
+    "requires_age_and_window_bounds_consistent_with_opened_on": true,
     "requires_m6_outcomes": true,
     "requires_m12_outcomes": true,
     "requires_interval_bounds": true,
-    "requires_join_keys": ["entity_id", "store_id", "target_format_code", "opened_on"],
+    "requires_join_keys": [
+      "entity_id",
+      "store_id",
+      "target_format_code",
+      "opened_on"
+    ],
     "requires_dataset_hash": true,
     "requires_mature_population_digest": true,
     "requires_named_owner": true,

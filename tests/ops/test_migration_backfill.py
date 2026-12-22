@@ -54,6 +54,7 @@ def test_migration_plan_indexes_revision_hashes_and_rollback() -> None:
         "0031",
         "0032",
         "0033",
+        "0034",
     ]
     assert len(plan.manifest_sha256) == 64
     assert all(len(step.sha256) == 64 for step in plan.steps)
@@ -622,6 +623,7 @@ def test_store_opening_lineage_ddl_is_reachable_with_companion_sql_hash() -> Non
     assert "CREATE TABLE IF NOT EXISTS intake.source_" not in sql_text
 
     scripts = ScriptDirectory.from_config(Config("infra/db/migrations/alembic.ini"))
-    assert scripts.get_heads() == ["0033"]
     assert scripts.get_revision("0033").down_revision == "0032"
-    assert [revision.revision for revision in scripts.iterate_revisions("head", "0032")] == ["0033"]
+    # 0033 stays on the single linear chain to head.
+    assert scripts.get_heads() == ["0034"]
+    assert [revision.revision for revision in scripts.iterate_revisions("head", "0032")] == ["0034", "0033"]

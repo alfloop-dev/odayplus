@@ -31,8 +31,14 @@ STORE_OPS_MATERIALIZE_JOB_TYPE = "store-ops-materialize"
 
 def handle_forecast(job: JobRecord, persistence: PersistenceBundle) -> None:
     """Run a ForecastOps scoring pass for a store and persist the result."""
+    from collections.abc import Mapping, Sequence
+
     from models.shared_ml import MlflowProductionModelRuntime
     from modules.forecastops.application.forecasting import ForecastInput
+    from modules.forecastops.domain.forecasting import (
+        OperationalDimension,
+        coerce_operational_events,
+    )
     from modules.forecastops.runtime import forecastops_production_required
     from modules.forecastops.workers import run_forecastops_batch_forecast
 
@@ -43,9 +49,47 @@ def handle_forecast(job: JobRecord, persistence: PersistenceBundle) -> None:
     if not tenant_id:
         raise NonRetryableJobError("Forecast job payload missing authenticated tenant scope")
 
+    event_dimensions = (
+        OperationalDimension.UNIT_COST.value,
+        OperationalDimension.CS_TOPIC.value,
+        OperationalDimension.EQUIPMENT_DOWNTIME.value,
+    )
+    dimension_event_payloads: dict[str, tuple[Any, ...]] = {}
+    nested_events = job.payload.get("operational_events")
+    if nested_events is not None:
+        if not isinstance(nested_events, Mapping):
+            raise ValueError("Forecast job payload operational_events must be a mapping")
+        for raw_dim, raw_events in nested_events.items():
+            dim_key = str(raw_dim).strip().lower()
+            if dim_key not in event_dimensions:
+                raise ValueError(f"Unsupported operational dimension in job payload: {raw_dim!r}")
+            if isinstance(raw_events, (str, bytes)) or not isinstance(raw_events, Sequence):
+                raise ValueError(
+                    f"Forecast job payload operational_events[{dim_key!r}] must be a sequence"
+                )
+            dimension_event_payloads[dim_key] = coerce_operational_events(
+                dim_key,
+                raw_events,
+                default_tenant_id=tenant_id,
+                default_store_id=store_id,
+            )
+    for dim_key in event_dimensions:
+        top_key = f"{dim_key}_events"
+        if top_key in job.payload and job.payload[top_key] is not None:
+            raw_events = job.payload[top_key]
+            if isinstance(raw_events, (str, bytes)) or not isinstance(raw_events, Sequence):
+                raise ValueError(f"Forecast job payload {top_key} must be a sequence")
+            dimension_event_payloads[dim_key] = coerce_operational_events(
+                dim_key,
+                raw_events,
+                default_tenant_id=tenant_id,
+                default_store_id=store_id,
+            )
+
     repo = persistence.forecastops_repository
     series = repo.get_series(tenant_id, store_id)
-    if series is None or not series.observations:
+    has_timeseries = series is not None and bool(series.observations)
+    if not has_timeseries and not dimension_event_payloads:
         raise ValueError(
             f"Forecast job has no persisted timeseries for tenant {tenant_id}, "
             f"store {store_id}; "
@@ -61,7 +105,7 @@ def handle_forecast(job: JobRecord, persistence: PersistenceBundle) -> None:
         prediction_origin = datetime.fromisoformat(
             str(raw_origin).replace("Z", "+00:00")
         )
-    else:
+    elif has_timeseries:
         latest_business_date = max(
             observation.business_date for observation in series.observations
         )
@@ -70,18 +114,36 @@ def handle_forecast(job: JobRecord, persistence: PersistenceBundle) -> None:
             datetime.min.time(),
             tzinfo=UTC,
         )
+    else:
+        prediction_origin = job.created_at
     if prediction_origin.tzinfo is None:
         prediction_origin = prediction_origin.replace(tzinfo=UTC)
 
-    run_forecastops_batch_forecast(
-        inputs=(
+    batch_inputs: list[ForecastInput] = []
+    if has_timeseries:
+        batch_inputs.append(
             ForecastInput(
                 store_id=store_id,
                 observations=series.observations,
                 tenant_id=tenant_id,
                 prediction_origin_time=prediction_origin,
-            ),
-        ),
+            )
+        )
+    for dim_key in event_dimensions:
+        if dim_key in dimension_event_payloads:
+            batch_inputs.append(
+                ForecastInput(
+                    store_id=store_id,
+                    observations=(),
+                    tenant_id=tenant_id,
+                    target_metric=dim_key,
+                    prediction_origin_time=prediction_origin,
+                    operational_events=dimension_event_payloads[dim_key],
+                )
+            )
+
+    run_forecastops_batch_forecast(
+        inputs=tuple(batch_inputs),
         job_id=job.job_id,
         prediction_origin_time=prediction_origin,
         scored_at=job.created_at,

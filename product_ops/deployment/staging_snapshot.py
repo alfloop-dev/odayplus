@@ -269,9 +269,10 @@ def verify_staging_snapshot_tenant(engine: PostgresEngine, *, tenant_id: str) ->
     if engine.query("SELECT tenant_id FROM core.tenants LIMIT 2") != [expected]:
         raise StagingSnapshotValidationError("Snapshot database does not contain exactly the release tenant")
 
-# Digest of the six stock rows from the native tenant-insert triggers at this
-# schema head. Ignore only tenant-derived keys and the row creation clock.
-_SEEDED_POLICY_DIGEST = "ae037179d364e9016cdc3ad0801802de959c8df5f7dda00074d61cf64a727b7c"
+# Digest of the seven stock rows from the native tenant-insert triggers at this
+# schema head (0034 closes four-light v1 at 2026-12-21 and adds v2). Ignore
+# only tenant-derived keys and the row creation clock.
+_SEEDED_POLICY_DIGEST = "91cec169cda949d8d66edeccbb16116e28df0a21285778ca827a05db6966a54f"
 
 
 def verify_staging_seeded_policies(engine: PostgresEngine, *, tenant_id: str) -> None:

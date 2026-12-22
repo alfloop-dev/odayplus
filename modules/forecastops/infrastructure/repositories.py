@@ -10,6 +10,7 @@ from modules.forecastops.domain.forecasting import (
     ForecastOutput,
     ForecastSeries,
     InterventionHandoff,
+    latest_forecast_per_store_dimension,
 )
 from shared.domain import ForecastOutput as CanonicalForecastOutput
 from shared.domain import Prediction, PredictionRun
@@ -106,20 +107,26 @@ class InMemoryForecastOpsRepository:
             )
             if existing is not None:
                 return existing
+            # Versions count per store and dimension: a same-batch output of
+            # another dimension is not a newer version of this one.
             versioned = forecast.with_version(
-                forecast_version=len(versions) + 1,
+                forecast_version=sum(
+                    1 for item in versions if item.target_metric == forecast.target_metric
+                ) + 1,
                 forecast_output_id=forecast.forecast_output_id,
             )
             versions.append(versioned)
             return versioned
 
     def latest_forecasts(self, tenant_id: str) -> list[ForecastOutput]:
+        """Latest output of each store and dimension, in first-insertion order."""
         tenant_id = _require_tenant_id(tenant_id)
-        return [
-            versions[-1]
+        return latest_forecast_per_store_dimension(
+            forecast
             for (owner_tenant_id, _), versions in self._forecast_history.items()
-            if owner_tenant_id == tenant_id and versions
-        ]
+            if owner_tenant_id == tenant_id
+            for forecast in versions
+        )
 
     def history(self, tenant_id: str, store_id: str) -> list[ForecastOutput]:
         tenant_id = _require_tenant_id(tenant_id)
