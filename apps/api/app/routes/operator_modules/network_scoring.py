@@ -36,7 +36,8 @@ from modules.opsboard.application.network_scoring import (
     NetworkScoringRuntimeUnavailable,
     NetworkScoringService,
 )
-from shared.auth import Role
+from shared.auth import Action, Role
+from shared.auth.rbac import rbac_allows
 
 
 def execution_http_error(exc: Exception) -> HTTPException:
@@ -135,7 +136,12 @@ def create_network_scoring_sub_router(
                     principal=principal,
                     scope_snapshot=(read_scope_snapshot_fn(request) if read_scope_snapshot_fn else {}),
                 )
-            return resolve_service(request, service, service_resolver).snapshot(**kwargs)
+            snapshot = resolve_service(request, service, service_resolver).snapshot(**kwargs)
+            # Advisory projection of the write guard's own RBAC grant, so the
+            # console can stay read-only. Every POST still checks the guard.
+            return {**snapshot, "commandPermissions": {
+                "execute": rbac_allows(principal, "sitescore", Action.EXECUTE),
+            }}
         except NetworkScoringRuntimeUnavailable as exc:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
