@@ -114,6 +114,7 @@ class PersistenceBundle:
             engine=self.engine, forecasts=self.forecastops_repository,
             issues=self.store_ops_repository, stores=self.store_repository,
             evidence=self.diagnostic_evidence_repository, audit=self.audit_log,
+            interventions=self.intervention_repository,
         )
 
     @property

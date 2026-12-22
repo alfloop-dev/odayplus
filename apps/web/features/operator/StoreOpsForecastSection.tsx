@@ -6,9 +6,10 @@ import { Button, StatusBadge } from "./components";
 import { operatorSecurityHeaders } from "./operatorSecurityHeaders";
 import {
   isObservedWindow, observedCalculation, operationalDimensionSpec, readCurrentForecast, recordedQualityAtRun,
-  visibleForecastCsv,
+  recordedRootCause, visibleForecastCsv,
   type ForecastBand, type ForecastReadGuardFactory, type ForecastReadResult, type ObservedCalculation,
-  type ObservedSourceEvent, type RecordedForecast,
+  type ObservedSourceEvent, type RecordedForecast, type RootCauseEvidenceRole, type RootCauseJudgement,
+  type RootCauseUnavailableReason,
 } from "./storeOpsForecastClient";
 import styles from "./designAligned.module.css";
 
@@ -185,6 +186,59 @@ export function StoreOpsForecastQuality({ read }: { read: ForecastRead }) {
   </div>;
 }
 
+const rootCauseUnavailable: Record<RootCauseUnavailableReason, string> = {
+  ROOT_CAUSE_CANDIDATE_UNPRODUCED: "尚未產生根因判定；不代表沒有原因。",
+  ROOT_CAUSE_EVIDENCE_UNAVAILABLE: "根因證據來源目前無法讀取或不在授權範圍；各原因維持未知。",
+  ROOT_CAUSE_SOURCE_MISMATCH: "根因判定與目前顯示的預測來源無法核對，因此不顯示。",
+};
+const judgementState: Record<RootCauseJudgement["state"], { label: string; tone: "warning" | "neutral" }> = {
+  supported: { label: "有支持證據", tone: "warning" },
+  contradicted: { label: "有反例證據", tone: "neutral" },
+  unknown: { label: "未知（證據不足或衝突）", tone: "neutral" },
+};
+const evidenceRole: Record<RootCauseEvidenceRole, string> = {
+  supporting: "支持", contradicting: "反例", source_event: "原始事件",
+  pending_execution: "規劃中（未記錄執行）",
+  excluded_unassessed: "排除（未評估）", excluded_stale: "排除（過期）",
+};
+
+/** Stage C rules over recorded sources; each family shows its basis and limits. */
+export function StoreOpsForecastRootCause({ forecast }: { forecast: RecordedForecast }) {
+  const root = recordedRootCause(forecast);
+  if (root.state !== "assessed") return <section data-testid="forecast-root-cause-unavailable" aria-label="根因判定">
+    <h5>根因判定</h5>
+    <p role="status">{rootCauseUnavailable[root.reason]}</p>
+  </section>;
+  return <section data-testid="forecast-root-cause-assessed" aria-label="根因判定">
+    <h5>根因判定（規則判定，非因果估計）</h5>
+    <p role="status">依已記錄的預測、營運維度與事件來源逐項判定；未估計因果效果，也未驗證準確度。相似趨勢或相關性不視為原因。</p>
+    <dl>
+      <dt>判定方法／版本</dt><dd>{root.methodId}／{root.methodVersion}</dd>
+      <dt>觀測窗</dt><dd>{root.observationWindow.start} 至 {root.observationWindow.end}</dd>
+      <dt>預測起點</dt><dd>{root.predictionOriginTime}</dd>
+      <dt>證據／來源雜湊</dt><dd>{root.evidenceId}／{root.sourceSha256}</dd>
+    </dl>
+    <ul>
+      {root.judgements.map(row => <li key={row.category} data-testid={`root-cause-${row.category}`}>
+        <StatusBadge tone={judgementState[row.state].tone}>{row.category}：{judgementState[row.state].label}</StatusBadge>
+        <p>{row.rationale}（{row.reasonCode}）</p>
+        {row.evidence.length > 0 ? <ul aria-label={`${row.category} 依據`}>
+          {row.evidence.map(ref => <li key={`${ref.role}:${ref.sourceKind}:${ref.sourceId}:${ref.sourceVersion}`}>
+            {evidenceRole[ref.role]}：{ref.sourceKind} {ref.sourceId}（版本 {ref.sourceVersion}）；記錄於 {ref.recordedAt}；觀測 {ref.observedStart} 至 {ref.observedEnd}
+          </li>)}
+        </ul> : <p>未引用任何已記錄來源。</p>}
+        {row.limitations.length > 0 ? <p>限制：{row.limitations.join("；")}</p> : null}
+        {Object.keys(row.calculation).length > 0 ? <details>
+          <summary>計算</summary>
+          <dl>{Object.entries(row.calculation).map(([key, value]) => <div key={key}>
+            <dt>{key}</dt><dd>{value === null ? "未提供" : String(value)}</dd>
+          </div>)}</dl>
+        </details> : null}
+      </li>)}
+    </ul>
+  </section>;
+}
+
 export function StoreOpsForecastSection(props: Props) {
   const read = useStoreOpsForecastRead(props);
   return <StoreOpsForecastView read={read} storeId={props.storeId} />;
@@ -287,6 +341,7 @@ export function StoreOpsForecastView({ read, storeId, showQuality = true }: { re
           {observed ? "匯出目前顯示的觀測 CSV" : "匯出目前顯示的預測 CSV"}
         </Button>
         {exportError ? <p role="alert">匯出未完成，請重試。</p> : null}
+        <StoreOpsForecastRootCause forecast={forecast} />
         <details>
           <summary>版本與來源</summary>
           <dl>

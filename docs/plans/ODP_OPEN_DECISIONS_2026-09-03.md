@@ -96,7 +96,17 @@
   - **風險擁有者**：`蔡尚志 (負責人 / Owner)`；**有效期限**：`2027-12-09`（屆期 checker 拒絕，須回 `OPEN` 重新處置）。
   - **重啟條件**：真實根因候選能力經核准且具名推導方法、輸入資料與驗收證據（保留契約記載的落點為 ForecastOps / Platform Ops、Wave 5+），或負責人修訂裁決。
   - **揭露**：負責人裁決的內容是結果（保留欄位、正式 amendment、不接假生產者）與日期；範圍、風險擁有者、有效期限與重啟條件未在裁決紀錄中載明，由寫回任務依最窄解讀填入以供 checker 稽核，送審時請負責人確認。
-  - 登錄表：[`ODP_REQUIREMENT_DISPOSITIONS.md` §4.8](../governance/ODP_REQUIREMENT_DISPOSITIONS.md)；機器清單：`delivery_toolchain/governance/set_valued_requirements.json`（`state: DECIDED`）。
+  - 登錄表：[`ODP_REQUIREMENT_DISPOSITIONS.md` §4.8](../governance/ODP_REQUIREMENT_DISPOSITIONS.md)；機器清單：`delivery_toolchain/governance/set_valued_requirements.json`（當時 `state: DECIDED`，見下方 2026-12-21 更新）。
+
+<a id="fct004-root-cause-stage-c-2026-12-21"></a>
+
+- **更新（2026-12-21 負責人核准 W15 Stage C，`IMPLEMENTATION_READY`）**：負責人核准 W15 Stage C 的範圍與接線（Pantheon canonical task `ODP-FORECAST-ROOT-CAUSE-STAGE-C-261221`）。這符合 2026-12-09 裁決的重啟條件：具名推導方法、輸入資料與驗收證據。機器清單因此由 `DECIDED` 轉為 `IMPLEMENTATION_READY`，2026-12-09 裁決原文保留在 history。
+  - **推導方法**：單一版本化規則 `forecast-root-cause-traceable-evidence`／`stage-c-v1`（`modules/forecastops/domain/root_cause.py`），對十一類原因逐一判定 `supported`／`contradicted`／`unknown`。
+  - **輸入資料**：只讀已記錄、同租戶、預測起點以前的來源：Forecast facts、W28 四維營運告警及其原始事件、canonical 門市開幕日、介入工作流程的執行紀錄與施工類干擾因子。過期、未評估或衝突的讀數維持 `unknown`。Seasonality 與 Competitor 沒有已准入的來源擁有者，固定為 `unknown`。
+  - **接線**：Store Ops 事件證據路由在授權讀取提交後，以既有 `ScopedDiagnosticEvidenceReader.assess_current` 在自己的交易內判定。只有判定身分與畫面上的 Forecast 完全一致時，才顯示為 `forecast.data.rootCause`（`state: assessed`），每類附來源 id／版本／記錄與觀測時間、計算、理由與限制。讀取失敗或拒絕時顯示 `ROOT_CAUSE_EVIDENCE_UNAVAILABLE`。不保存判定，不另建根因 repository 或影子評估器，也不宣稱因果效果或準確度。
+  - **仍保留**：`WorkOrder.root_cause`、`maintenance_work_order_event.root_cause`、`core.work_orders.root_cause` 與 `RootCauseEvidenceCardContract.causeCandidate`（含 `evidenceStrength`、`dataConfidence`）維持 `RESERVED (unproduced)`，只承載人工／現場維修註記。
+  - **狀態**：成員維持 `absent`，待獨立審查與合併驗證 Stage C 後才可改為 `satisfied`。
+  - 登錄表：[`ODP_REQUIREMENT_DISPOSITIONS.md` §4.8](../governance/ODP_REQUIREMENT_DISPOSITIONS.md)；機器清單：`delivery_toolchain/governance/set_valued_requirements.json`（`state: IMPLEMENTATION_READY`）。
 
 ### 9. 人工校正只有旗標沒有寫入路徑（`ODP-FR-INT-006`）
 
