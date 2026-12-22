@@ -3392,9 +3392,10 @@ def _w30_post(client: TestClient, case: dict[str, Any], issue_id: str, action: s
     )
 
 
-def _w30_command(client: TestClient, case: dict[str, Any], issue_id: str, action_type: str) -> str:
+def _w30_command(client: TestClient, case: dict[str, Any], issue_id: str, action_type: str,
+                 category: str = "device") -> str:
     for step, payload, status in (
-        ("triage", {"severity": "high", "category": "device", "decision": "accept"}, "triaged"),
+        ("triage", {"severity": "high", "category": category, "decision": "accept"}, "triaged"),
         ("assign", {"ownerRoleId": "facilitiesLead"}, "assigned"),
         ("actions", {"actionType": action_type, "requiresApproval": False}, "inprogress"),
     ):
@@ -3683,3 +3684,99 @@ def test_w30_scoped_edit_cannot_rewrite_drop_or_forge_command_results(case) -> N
     ledger = client.get(f"{BASE}/store-ops/issues/{issue_id}/evidence", headers=case["headers"]).json()
     assert [row["status"] for row in ledger["commands"]] == ["rejected"]
     assert ledger["commands"][0]["executionConfirmed"] is False
+
+
+@pytest.mark.requires_live_env
+@pytest.mark.parametrize(("action_type", "category"), [("refund", "payment"), ("iotRestart", "device")])
+def test_w30_refund_and_device_command_outcomes(case, action_type: str, category: str) -> None:
+    """Refund and device commands: only an upstream success reads as executed.
+
+    One command walks reply-window timeout -> upstream unknown -> upstream
+    timeout -> upstream rejected; a second issue's command succeeds. Every
+    reply carries binary evidence whose hash and bytes read back.
+    """
+    import base64
+    import hashlib
+    from datetime import UTC, datetime, timedelta
+
+    from modules.opsboard.application import store_ops as store_ops_module
+
+    client = _store_ops_scoped._client(case["bundle"])
+    failing_issue = case["issue"]
+    succeeding_issue = f"{failing_issue}-w30-success"
+
+    def add_second_issue(state: dict[str, Any]) -> None:
+        template = next(row for row in state["issues"] if row["id"] == failing_issue)
+        state["issues"].append({**deepcopy(template), "id": succeeding_issue})
+
+    case["repo"].update_state(add_second_issue)
+
+    def reply(issue_id: str, command_id: str, status: str, key: str) -> dict[str, Any]:
+        raw = f"{action_type}:{status}:".encode() + bytes(range(256))
+        upload = client.post(
+            f"{BASE}/store-ops/issues/{issue_id}/attachments",
+            json={"filename": f"{status}.bin", "fileType": "application/octet-stream",
+                  "classification": "controlled_document", "sensitivityLevel": "controlled",
+                  "contentBase64": base64.b64encode(raw).decode("ascii"), "actorRoleId": "opsLead"},
+            headers=case["headers"],
+        )
+        assert upload.status_code == 200, upload.text
+        attachment = upload.json()
+        assert attachment["contentSha256"] == hashlib.sha256(raw).hexdigest()
+        response = _w30_post(client, case, issue_id, "command-result",
+                             {"commandId": command_id, "resultStatus": status,
+                              "reportedAt": datetime.now(UTC).isoformat(),
+                              "upstreamReference": f"SIM-{action_type}-{status}",
+                              "attachmentIds": [attachment["id"]]}, key)
+        assert response.status_code == 200, response.text
+        body = response.json()
+        [ledger] = body["commandLedger"][issue_id]
+        assert ledger["actionType"] == action_type and ledger["status"] == status
+        assert ledger["executionConfirmed"] is (status == "succeeded")
+        assert body["commandResult"]["executionConfirmed"] is (status == "succeeded")
+        assert body["auditEvent"]["action"] == "issue.command-result"
+        assert body["auditEvent"]["metadata"]["resultStatus"] == status
+        assert body["auditEvent"]["metadata"]["executionConfirmed"] is (status == "succeeded")
+        assert body["issue"]["status"] == ("executed" if status == "succeeded" else "inprogress")
+        assert ledger["latestResult"]["attachments"] == [
+            {"id": attachment["id"], "contentSha256": attachment["contentSha256"]}
+        ]
+        downloaded = client.get(
+            f"{BASE}/store-ops/issues/{issue_id}/attachments/{attachment['id']}/download",
+            headers={**case["headers"], "X-Masking-Profile": "unmasked"},
+        )
+        assert downloaded.status_code == 200, downloaded.text
+        assert base64.b64decode(downloaded.json()["contentBase64"]) == raw
+        assert downloaded.json()["contentSha256"] == attachment["contentSha256"]
+        assert downloaded.json()["contentIntegrity"] == "verified"
+        return body
+
+    command_id = _w30_command(client, case, failing_issue, action_type, category)
+    windows = store_ops_module.UPSTREAM_COMMAND_RESULT_WINDOWS
+    window = windows[action_type]
+    case["monkeypatch"].setitem(windows, action_type, timedelta(0))
+    [elapsed] = client.get(f"{BASE}/store-ops/issues/{failing_issue}/evidence",
+                           headers=case["headers"]).json()["commands"]
+    assert elapsed["status"] == "timeout" and elapsed["timeoutSource"] == "reply_window_elapsed"
+    assert elapsed["executionConfirmed"] is False
+    case["monkeypatch"].setitem(windows, action_type, window)
+
+    for status in ("unknown", "timeout", "rejected"):
+        reply(failing_issue, command_id, status, f"w30-{action_type}-{status}")
+    late = _w30_post(client, case, failing_issue, "command-result",
+                     {"commandId": command_id, "resultStatus": "succeeded",
+                      "reportedAt": datetime.now(UTC).isoformat()}, f"w30-{action_type}-late")
+    assert late.status_code == 409, late.text
+
+    success_command = _w30_command(client, case, succeeding_issue, action_type, category)
+    succeeded = reply(succeeding_issue, success_command, "succeeded", f"w30-{action_type}-succeeded")
+    resent = _w30_post(client, case, succeeding_issue, "command-result",
+                       {**succeeded["commandResult"]["submission"]}, f"w30-{action_type}-resent")
+    assert resent.status_code == 200 and resent.json()["idempotentReplay"] is True
+
+    trail = [row for row in case["repo"].get_state()["auditEvents"] if row["action"] == "issue.command-result"]
+    assert [(row["targetId"], row["metadata"]["resultStatus"], row["metadata"]["executionConfirmed"])
+            for row in trail] == [
+        (failing_issue, "unknown", False), (failing_issue, "timeout", False),
+        (failing_issue, "rejected", False), (succeeding_issue, "succeeded", True),
+    ]

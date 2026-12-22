@@ -3,7 +3,7 @@ import { canonicalStoredReviewJSON, nativeSubmissionStrip, validStoredReviewSour
 export type WorkflowSubmissions = {
   "triage": { severity: "low" | "medium" | "high" | "critical" | null; category: "service" | "cleanliness" | "staffing" | "device" | "payment" | "multiSignal" | null; evidenceStrength: "weak" | "usable" | "strong" | null; decision: "accept" | "needEvidence" | "fastForward" | null; observationWindow: string | null; needEvidence: boolean | null; demoFastForward: boolean | null; notes: string | null };
   "assign": { ownerRoleId: string | null; ownerName: string | null; slaDueAt: string | null; handoffNote: string | null };
-  "actions": { actionType: "staffBriefing" | "cleaningCheck" | "customerCallback" | "iotRestart" | "approvalRequest" | "remoteRestart" | null; title: string | null; instructions: string | null; checklistItems: string[] | null; needEvidence: boolean | null; requiresApproval: boolean | null; observationWindow: string | null; remoteRestartAuditNote: string | null };
+  "actions": { actionType: "staffBriefing" | "cleaningCheck" | "customerCallback" | "iotRestart" | "approvalRequest" | "remoteRestart" | "refund" | null; title: string | null; instructions: string | null; checklistItems: string[] | null; needEvidence: boolean | null; requiresApproval: boolean | null; observationWindow: string | null; remoteRestartAuditNote: string | null };
   "field-report": { reportedBy: string | null; observedAt: string | null; summary: string | null; checklistStatus: "complete" | "partial" | "blocked" | null; attachmentNames: string[] | null; blocker: string | null };
   "escalate": { target: "growth" | "network" | "govern" | null; urgency: "normal" | "high" | "critical" | null; reason: string | null; requestedOutcome: string | null; notifyOwner: boolean | null };
   "transfer": { targetRoleId: string | null; targetOwnerName: string | null; reason: string | null; handoffNote: string | null; keepWatching: boolean | null };
@@ -118,7 +118,8 @@ export const WORKFLOW_RECORD_RULES: Record<WorkflowAction, { fields: Record<stri
           "customerCallback",
           "iotRestart",
           "approvalRequest",
-          "remoteRestart"
+          "remoteRestart",
+          "refund"
         ],
         "nullable": true
       },
@@ -291,6 +292,69 @@ export const WORKFLOW_RECORD_RULES: Record<WorkflowAction, { fields: Record<stri
 };
 type Value = Record<string, unknown>;
 const object = (v: unknown): v is Value => !!v && typeof v === "object" && !Array.isArray(v);
+export type StoreOpsActionType = NonNullable<WorkflowSubmissions["actions"]["actionType"]>;
+/**
+ * Actions an upstream system executes (server: store_ops_reviews.UPSTREAM_COMMAND_RESULT_WINDOWS).
+ * Recording one only requests the command; execution is known only from a backfilled upstream reply.
+ */
+export const UPSTREAM_COMMAND_ACTION_LABELS = {
+  iotRestart: "IoT 重啟",
+  remoteRestart: "遠端重啟",
+  customerCallback: "客服回電",
+  refund: "退款",
+} as const satisfies Partial<Record<StoreOpsActionType, string>>;
+export type UpstreamCommandActionType = keyof typeof UPSTREAM_COMMAND_ACTION_LABELS;
+export const isUpstreamCommandAction = (v: unknown): v is UpstreamCommandActionType =>
+  typeof v === "string" && Object.hasOwn(UPSTREAM_COMMAND_ACTION_LABELS, v);
+/** Server command-ledger status (store_ops._command_ledger); only ``succeeded`` confirms execution. */
+export type StoreOpsCommandStatus = "requested" | "awaiting_approval" | "succeeded" | "failed" | "rejected" | "timeout" | "unknown";
+export const STORE_OPS_COMMAND_STATUS_LABELS: Record<StoreOpsCommandStatus, string> = {
+  requested: "已發出命令，等待上游回覆（尚未確認執行）",
+  awaiting_approval: "待核准，尚未送往上游",
+  succeeded: "上游回報執行成功",
+  failed: "上游回報執行失敗",
+  rejected: "上游拒絕執行",
+  timeout: "逾時未獲回覆（未確認執行）",
+  unknown: "上游結果未知（未確認執行）",
+};
+export type StoreOpsCommandAttachmentRef = { id: string; contentSha256: string };
+export type StoreOpsCommandEntry = {
+  commandId: string;
+  actionType: UpstreamCommandActionType;
+  requestedAt: string;
+  resultDeadlineAt: string;
+  status: StoreOpsCommandStatus;
+  executionConfirmed: boolean;
+  timeoutSource: "reply_window_elapsed" | "upstream_reported" | null;
+  latestResult: { reportedAt: string; upstreamReference: string | null; receivedAfterDeadline: boolean; attachments: StoreOpsCommandAttachmentRef[] } | null;
+};
+const commandAttachment = (v: unknown): v is StoreOpsCommandAttachmentRef =>
+  object(v) && typeof v.id === "string" && typeof v.contentSha256 === "string" && /^[0-9a-f]{64}$/.test(v.contentSha256);
+function commandEntry(v: unknown): v is StoreOpsCommandEntry {
+  if (!object(v) || typeof v.commandId !== "string" || !isUpstreamCommandAction(v.actionType)
+    || typeof v.requestedAt !== "string" || typeof v.resultDeadlineAt !== "string"
+    || typeof v.status !== "string" || !Object.hasOwn(STORE_OPS_COMMAND_STATUS_LABELS, v.status)
+    || v.executionConfirmed !== (v.status === "succeeded")
+    || ![null, "reply_window_elapsed", "upstream_reported"].includes(v.timeoutSource as string | null)) return false;
+  const latest = v.latestResult;
+  if (latest === null) return v.status === "requested" || v.status === "awaiting_approval" || v.status === "timeout" && v.timeoutSource === "reply_window_elapsed";
+  return object(latest) && latest.resultStatus === v.status && typeof latest.reportedAt === "string"
+    && (latest.upstreamReference === null || typeof latest.upstreamReference === "string")
+    && typeof latest.receivedAfterDeadline === "boolean"
+    && Array.isArray(latest.attachments) && latest.attachments.every(commandAttachment);
+}
+/**
+ * One issue's upstream commands from the server ledger kept beside the issue rows.
+ * ``[]`` when the issue has none; ``null`` when the ledger cannot be checked, so no status is shown.
+ */
+export function storeOpsCommandEntries(ledger: unknown, issueId: string): StoreOpsCommandEntry[] | null {
+  if (ledger === undefined) return [];
+  if (!object(ledger)) return null;
+  if (!Object.hasOwn(ledger, issueId)) return [];
+  const commands = ledger[issueId];
+  if (!Array.isArray(commands) || !commands.every(commandEntry)) return null;
+  return new Set(commands.map(entry => entry.commandId)).size === commands.length ? commands : null;
+}
 const exact = (v: Value, keys: string[]) => Object.keys(v).length === keys.length && keys.every(key => Object.hasOwn(v, key));
 const sourceKeys = ["id", "issueId", "storeId", "actorSubjectId", "actorName", "actorRoleId", "actorEvidence", "recordedAt", "correlationId", "workflowAuditId", "auditEventId", "sourceIssueUpdatedAt", "evidenceIds", "submission", "action"];
 const dialogActions: Record<string, WorkflowAction> = { triage: "triage", assign: "assign", action: "actions", fieldReport: "field-report", escalate: "escalate", transfer: "transfer", cameraPurpose: "camera-purpose" };

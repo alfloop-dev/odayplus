@@ -113,7 +113,7 @@ class AssignSubmission(_Submission):
 
 
 class ActionSubmission(_Submission):
-    actionType: Literal["staffBriefing", "cleaningCheck", "customerCallback", "iotRestart", "approvalRequest", "remoteRestart"] | None = None
+    actionType: Literal["staffBriefing", "cleaningCheck", "customerCallback", "iotRestart", "approvalRequest", "remoteRestart", "refund"] | None = None
     title: str | None = None
     instructions: str | None = None
     checklistItems: list[str] | None = None
@@ -209,14 +209,16 @@ class CameraPurposeRecord(_ReviewRecord):
     submission: CameraPurposeSubmission
 
 
-#: Store Ops actions executed by an upstream system (device controller or
-#: customer-service platform). Recording the action only requests the command;
-#: whether it ran is known only from a backfilled upstream result. The window
-#: is how long ODay waits for that result before the command reads ``timeout``.
+#: Store Ops actions executed by an upstream system (device controller,
+#: customer-service platform or payment refund channel). Recording the action
+#: only requests the command; whether it ran is known only from a backfilled
+#: upstream result. The window is how long ODay waits for that result before
+#: the command reads ``timeout``.
 UPSTREAM_COMMAND_RESULT_WINDOWS = {
     "iotRestart": timedelta(minutes=15),
     "remoteRestart": timedelta(minutes=15),
     "customerCallback": timedelta(hours=24),
+    "refund": timedelta(hours=24),
 }
 
 

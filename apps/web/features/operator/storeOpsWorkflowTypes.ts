@@ -1,5 +1,6 @@
 import type { Issue, OperatorRoleId, Severity } from "./types";
 import type { ForecastReadGuardFactory } from "./storeOpsForecastClient";
+import type { StoreOpsActionType } from "./storeOpsWorkflowRecords";
 
 export const STORE_OPS_REFRESH_EVENT = "oday:store-ops-refresh";
 
@@ -48,13 +49,8 @@ export type StoreOpsAssignPayload = StoreOpsWorkflowPayloadBase & {
   handoffNote: string;
 };
 
-export type StoreOpsActionType =
-  | "staffBriefing"
-  | "cleaningCheck"
-  | "customerCallback"
-  | "iotRestart"
-  | "approvalRequest"
-  | "remoteRestart";
+/** One list of Store Ops action types: the persisted-record contract in storeOpsWorkflowRecords. */
+export type { StoreOpsActionType } from "./storeOpsWorkflowRecords";
 
 export type StoreOpsActionPayload = StoreOpsWorkflowPayloadBase & {
   actionType: StoreOpsActionType;
