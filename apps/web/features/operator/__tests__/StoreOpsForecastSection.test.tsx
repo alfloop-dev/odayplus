@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { StoreOpsForecastSection } from "../StoreOpsForecastSection";
 import {
   observedCalculation, operationalDimensionSpec, parseCurrentForecast, readCurrentForecast, ROOT_CAUSE_CATEGORIES,
-  visibleForecastCsv, type ForecastBand, type ForecastReadGuardFactory, type RecordedForecast,
+  ROOT_CAUSE_EVIDENCE_ROLES, visibleForecastCsv, type ForecastBand, type ForecastReadGuardFactory, type RecordedForecast,
 } from "../storeOpsForecastClient";
 
 const STORE = "store-owned";
@@ -814,6 +814,10 @@ describe("Stage C root-cause judgements on the recorded Forecast", () => {
     recordedAt: "2026-10-14T13:00:00+00:00", observedStart: "2026-10-14T08:00:00+00:00",
     observedEnd: "2026-10-14T12:10:00+00:00",
   });
+  type WireJudgement = {
+    category: string; state: string; reasonCode: string; rationale: string;
+    calculation: Record<string, unknown>; evidence: ReturnType<typeof ref>[]; limitations: string[];
+  };
   function assessed() {
     return {
       state: "assessed", reason: null, assessmentId: "assessment-owned",
@@ -822,7 +826,7 @@ describe("Stage C root-cause judgements on the recorded Forecast", () => {
       predictionOriginTime: "2026-10-15T00:00:00+00:00",
       observationWindow: { start: "2026-09-17T00:00:00+00:00", end: "2026-10-15T00:00:00+00:00" },
       causalEffectEstimated: false, accuracyValidated: false,
-      judgements: ROOT_CAUSE_CATEGORIES.map(category => category === "Equipment Availability" ? {
+      judgements: ROOT_CAUSE_CATEGORIES.map((category): WireJudgement => category === "Equipment Availability" ? {
         category, state: "supported", reasonCode: "RECORDED_DIMENSION_ABNORMAL",
         rationale: "Recorded downtime window exceeded its band", calculation: { metric_value: 0.25 },
         evidence: [ref("supporting", "alert-downtime"), ref("source_event", "sim-eq")],
@@ -871,6 +875,31 @@ describe("Stage C root-cause judgements on the recorded Forecast", () => {
       .toHaveLength(11);
   });
 
+  it("keeps the assessment shown when a planned promotion has no recorded execution", async () => {
+    const value = assessed();
+    value.judgements[ROOT_CAUSE_CATEGORIES.indexOf("Promotion")] = {
+      category: "Promotion", state: "unknown", reasonCode: "EXECUTION_UNRECORDED",
+      rationale: "A Promotion action was planned in the window but no execution was recorded by the origin.",
+      calculation: {}, evidence: [ref("pending_execution", "intervention-planned")],
+      limitations: ["No causal effect size is estimated"],
+    };
+    await renderWith(value);
+    const area = screen.getByTestId("forecast-root-cause-assessed");
+    const promotion = within(area).getByTestId("root-cause-Promotion");
+    expect(within(promotion).getByText("Promotion：未知（證據不足或衝突）")).toBeVisible();
+    expect(within(promotion).getByText(/EXECUTION_UNRECORDED/)).toBeVisible();
+    expect(within(promotion).getByText(/規劃中（未記錄執行）：recorded_operational_event intervention-planned（版本 intervention-planned-snap）/)).toBeVisible();
+    expect(within(area).getByText("Equipment Availability：有支持證據")).toBeVisible();
+    expect(screen.queryByTestId("forecast-root-cause-unavailable")).not.toBeInTheDocument();
+  });
+
+  it.each(ROOT_CAUSE_EVIDENCE_ROLES)("accepts a cited %s source without hiding the assessment", async role => {
+    const value = assessed();
+    value.judgements[0].evidence = [ref(role, "source-owned")];
+    await renderWith(value);
+    expect(screen.getByTestId("forecast-root-cause-assessed")).toBeVisible();
+  });
+
   it.each([
     [undefined, "尚未產生根因判定；不代表沒有原因。"],
     [{ state: "unavailable", reason: "ROOT_CAUSE_CANDIDATE_UNPRODUCED", causeCandidate: null, evidenceStrength: null, dataConfidence: null },
@@ -894,6 +923,7 @@ describe("Stage C root-cause judgements on the recorded Forecast", () => {
     ["a claimed validated accuracy", value => { (value as { accuracyValidated: boolean }).accuracyValidated = true; }],
     ["a malformed source hash", value => { value.sourceSha256 = "not-a-hash"; }],
     ["a naive recorded time", value => { value.judgements[3].evidence[0].recordedAt = "2026-10-14T13:00:00"; }],
+    ["an unknown evidence role", value => { value.judgements[3].evidence.push(ref("guessed", "sim-eq")); }],
     ["an unknown state", value => { value.judgements[0].state = "likely"; }],
   ];
   it.each(contradictions)("does not show a judgement with %s", async (_name, mutate) => {

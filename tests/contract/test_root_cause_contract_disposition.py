@@ -306,3 +306,26 @@ def test_stage_c_is_one_versioned_evidence_method_not_a_heuristic_field_producer
     fct004 = next(r for r in manifest["requirements"] if r["id"] == "ODP-FR-FCT-004")
     member = next(m for m in fct004["members"] if m["name"] == "ROOT_CAUSE_CANDIDATE")
     assert (member["status"], member["disposition"]["state"]) == ("absent", "IMPLEMENTATION_READY")
+
+
+def test_web_client_lists_the_same_families_and_evidence_roles_as_the_server() -> None:
+    """The client refuses an unlisted role or family, hiding all eleven judgements."""
+    import inspect
+    import re
+
+    from modules.forecastops.domain import root_cause
+
+    client = (REPO_ROOT / "apps/web/features/operator/storeOpsForecastClient.ts").read_text(encoding="utf-8")
+
+    def listed(name: str) -> tuple[str, ...]:
+        found = re.search(rf"export const {name}\b[^=]*= \[(.*?)\]", client, re.S)
+        assert found, name
+        return tuple(re.findall(r'"([^"]+)"', found.group(1)))
+
+    assert listed("ROOT_CAUSE_EVIDENCE_ROLES") == root_cause.CAUSE_EVIDENCE_ROLES
+    assert listed("ROOT_CAUSE_CATEGORIES") == root_cause.CAUSE_CATEGORIES
+    # Every role the method writes is declared; the constructor refuses others.
+    source = inspect.getsource(root_cause.TraceableEvidenceRootCauseMethod)
+    written = set(re.findall(r'CauseEvidenceReference\.of\("(\w+)"', source))
+    written |= set(re.findall(r'excluded\.append\(\("(\w+)"', source))
+    assert written == set(root_cause.CAUSE_EVIDENCE_ROLES)

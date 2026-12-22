@@ -334,6 +334,12 @@ class VersionedRootCauseMethod(Protocol):
 
 
 SUPPORTED, CONTRADICTED, UNKNOWN = "supported", "contradicted", "unknown"
+# Wire vocabulary: ROOT_CAUSE_EVIDENCE_ROLES in the web client must list the
+# same roles, or it refuses the whole assessment (contract test pins both).
+CAUSE_EVIDENCE_ROLES = (
+    "supporting", "contradicting", "source_event", "pending_execution",
+    "excluded_unassessed", "excluded_stale",
+)
 _COMMON_LIMITATION = ("Co-occurrence with the diagnostic window only; no causal effect "
                       "is estimated and no accuracy is validated.")
 
@@ -349,6 +355,10 @@ class CauseEvidenceReference:
     recorded_at: datetime
     observed_start: datetime
     observed_end: datetime
+
+    def __post_init__(self) -> None:
+        if self.role not in CAUSE_EVIDENCE_ROLES:
+            raise ValueError("Cause evidence requires a known role")
 
     @classmethod
     def of(cls, role: str, signal: RecordedDiagnosticSignal) -> CauseEvidenceReference:

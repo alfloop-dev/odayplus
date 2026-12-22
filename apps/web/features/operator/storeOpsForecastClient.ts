@@ -131,7 +131,7 @@ export type RecommendationAtAlert = { state: "recorded"; reason: null; data: {
   handoffStatus: "proposed" | "dispatched"; actionIds: SavedForecastAction[];
 } } | { state: "unavailable"; reason: "RECORDED_RECOMMENDATION_UNAVAILABLE"; data: null };
 /** Stage C: versioned rules over recorded sources; no causal effect size or validated accuracy. */
-export type RootCauseEvidenceRole = "supporting" | "contradicting" | "source_event" | "excluded_unassessed" | "excluded_stale";
+export type RootCauseEvidenceRole = (typeof ROOT_CAUSE_EVIDENCE_ROLES)[number];
 export type RootCauseEvidenceRef = {
   role: RootCauseEvidenceRole; sourceKind: string; sourceId: string; sourceVersion: string;
   recordedAt: string; observedStart: string; observedEnd: string;
@@ -467,11 +467,14 @@ export const ROOT_CAUSE_CATEGORIES: readonly RootCauseCategory[] = [
   "Revenue Residual", "Store-age Ramp", "Seasonality", "Equipment Availability", "Cost Unit",
   "Customer Experience", "Price", "Ad", "Promotion", "Competitor", "External Shock",
 ];
-const rootCauseRoles: readonly string[] = ["supporting", "contradicting", "source_event", "excluded_unassessed", "excluded_stale"];
+/** The server's CAUSE_EVIDENCE_ROLES; a contract test keeps both lists equal. */
+export const ROOT_CAUSE_EVIDENCE_ROLES = [
+  "supporting", "contradicting", "source_event", "pending_execution", "excluded_unassessed", "excluded_stale",
+] as const;
 const sha256Hex = (value: unknown) => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
 
 function isRootCauseEvidence(value: unknown): value is RootCauseEvidenceRef {
-  return object(value) && typeof value.role === "string" && rootCauseRoles.includes(value.role)
+  return object(value) && ROOT_CAUSE_EVIDENCE_ROLES.some(role => role === value.role)
     && ["sourceKind", "sourceId", "sourceVersion"].every(key => text(value[key]))
     && ["recordedAt", "observedStart", "observedEnd"].every(key => awareTime(value[key]))
     && Date.parse(value.observedStart as string) <= Date.parse(value.observedEnd as string);

@@ -198,6 +198,7 @@ const judgementState: Record<RootCauseJudgement["state"], { label: string; tone:
 };
 const evidenceRole: Record<RootCauseEvidenceRole, string> = {
   supporting: "支持", contradicting: "反例", source_event: "原始事件",
+  pending_execution: "規劃中（未記錄執行）",
   excluded_unassessed: "排除（未評估）", excluded_stale: "排除（過期）",
 };
 
