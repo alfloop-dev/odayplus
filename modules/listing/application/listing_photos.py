@@ -1,22 +1,17 @@
-"""Photo source status and update history read model for canonical listings.
+"""Photo source status and update history of one canonical listing.
 
-W12 backend part (ODP-LISTING-RADAR-PHOTOS-HISTORY-261221-DEV, for the
-original card ODP-LISTING-RADAR-PHOTOS-HISTORY-261221).
+Everything here is derived from records the listing already has; nothing is
+written and no second history store exists. ``PersistedListingRecords`` reads
+the two existing owners:
 
-Every listing's photo status is exactly one of four states: has photo,
-no photo, rejected, invalidated. Each state names the existing record that
-decided it:
+- normalized SQL: published ``expansion.listing_revisions`` and the applied
+  ``intake.human_corrections`` each revision published;
+- retained operator intakes: the ``intake.decide.*`` and ``intake.correct``
+  audit events kept inside the intake, plus the listing's own archive/merge
+  audit events.
 
-- a canonical intake source snapshot / parser run (``source_snapshot_id`` and
-  ``parser_run_id``), read through ``intake_correction_lineage.field_lineage``
-  and ``effective_value``;
-- a published listing revision (``expansion.listing_revisions``);
-- an applied human correction (``intake.human_corrections``).
-
-No new identifier is minted. History is appended under the existing
-canonical listing identity ``(tenant_id, listing_id)``. The store refuses an
-entry for a listing it does not already know, so this model never creates a
-listing, intake or case.
+Every photo status is exactly one of four states (has photo, no photo,
+rejected, invalidated) and names the existing record that decided it.
 
 Status rules:
 
@@ -27,21 +22,20 @@ Status rules:
   usable photo. Admitting a photo again requires new content.
 - An entry without the photos field, or with an empty value, yields no photo
   with a reason. It does not inherit photos from older entries.
+- A correction counts only once a decision published it. When the values of an
+  older version can no longer be proven (its intake was retried afterwards),
+  the version says so instead of showing the newer values.
 
 Reads require an authenticated principal in the listing's tenant and go
 through the shared fail-closed ``check_tenant_isolation`` guard. Role
-authorization stays with the calling service (``NetworkListingService``).
-
-Persistence is only the ``ListingPhotoStore`` protocol plus an in-memory
-implementation for tests. Wiring a persistent store into the composition
-root is left to the original card.
+authorization and row visibility stay with the calling service and route.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
 from typing import Any, Protocol
@@ -50,6 +44,16 @@ from modules.listing.application.intake_correction_lineage import effective_valu
 from shared.auth import Principal, check_tenant_isolation
 
 PHOTO_FIELD_PATH = "photos"
+# Listing values whose changes are shown, with the spellings a published
+# revision may carry (the same ones the listing projection already reads).
+HISTORY_FIELDS: dict[str, tuple[str, ...]] = {
+    "address": ("address",),
+    "rent": ("rent", "rent_amount", "rentPerMonth"),
+    "areaPing": ("areaPing", "area_ping", "area"),
+    "floor": ("floor",),
+    "listingType": ("listingType",),
+    "listingStatus": ("listingStatus",),
+}
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -78,6 +82,7 @@ class PhotoVersionKind(StrEnum):
     SOURCE_SNAPSHOT = "SOURCE_SNAPSHOT"
     PUBLISHED_REVISION = "PUBLISHED_REVISION"
     MANUAL_CORRECTION = "MANUAL_CORRECTION"
+    LISTING_STATUS = "LISTING_STATUS"
 
 
 class ListingPhotoAccessDenied(PermissionError):
@@ -90,7 +95,11 @@ class ListingPhotoListingUnknown(LookupError):
 
 @dataclass(frozen=True)
 class PhotoVersionRef:
-    """Identifiers of the existing record behind one photo history entry."""
+    """Identifiers of the existing record behind one history entry.
+
+    Retained operator records have no revision or correction row; the audit
+    event that published or corrected them (``audit_event_id``) identifies them.
+    """
 
     kind: PhotoVersionKind
     source_snapshot_id: str | None = None
@@ -98,14 +107,17 @@ class PhotoVersionRef:
     listing_revision_id: str | None = None
     revision_no: int | None = None
     correction_id: str | None = None
+    audit_event_id: str | None = None
 
     @property
     def key(self) -> tuple[str, ...]:
         if self.kind is PhotoVersionKind.PUBLISHED_REVISION:
-            return (self.kind.value, str(self.listing_revision_id))
-        if self.kind is PhotoVersionKind.MANUAL_CORRECTION:
-            return (self.kind.value, str(self.correction_id))
-        return (self.kind.value, str(self.source_snapshot_id), str(self.parser_run_id))
+            identity: tuple[str | None, ...] = (self.listing_revision_id,)
+        elif self.kind is PhotoVersionKind.MANUAL_CORRECTION:
+            identity = (self.correction_id,)
+        else:
+            identity = (self.source_snapshot_id, self.parser_run_id)
+        return (self.kind.value, *(str(value) for value in (*identity, self.audit_event_id)))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -115,6 +127,7 @@ class PhotoVersionRef:
             "listingRevisionId": self.listing_revision_id,
             "revisionNo": self.revision_no,
             "correctionId": self.correction_id,
+            "auditEventId": self.audit_event_id,
         }
 
 
@@ -173,6 +186,49 @@ class ListingPhotoState:
         }
 
 
+def _shown(value: Any) -> str | float | None:
+    # Retained corrections accept any JSON; only a scalar is a listing value.
+    return value if value is None or isinstance(value, (str, int, float)) else str(value)
+
+
+@dataclass(frozen=True)
+class ListingFieldChange:
+    field: str
+    before: Any
+    after: Any
+    correction_ref: str | None = None
+    masked: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "field": self.field,
+            "before": _shown(self.before),
+            "after": _shown(self.after),
+            "correctionRef": self.correction_ref,
+            "masked": self.masked,
+        }
+
+
+@dataclass(frozen=True)
+class ListingVersion:
+    """One published change of the listing's own values or status."""
+
+    version: PhotoVersionRef
+    recorded_at: datetime
+    change_kind: str
+    changes: tuple[ListingFieldChange, ...] = ()
+    unavailable_reason: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "version": self.version.to_dict(),
+            "recordedAt": self.recorded_at.isoformat(),
+            "changeKind": self.change_kind,
+            "changes": [change.to_dict() for change in self.changes],
+            "unavailableReason": self.unavailable_reason,
+        }
+
+
 # ---------------------------------------------------------------------------
 # Entries from existing records. None of these write anything.
 # ---------------------------------------------------------------------------
@@ -197,24 +253,25 @@ def _instant(value: Any) -> datetime:
 
 
 def _photos(value: Any) -> tuple[tuple[ListingPhoto, ...], str | None]:
+    """Read a persisted photo value; an unreadable part never becomes usable."""
     if value is None or value == []:
         return (), "PHOTO_VALUE_EMPTY"
     if not isinstance(value, list):
-        raise ValueError("LISTING_PHOTO_VALUE_MUST_BE_LIST")
+        return (), "PHOTO_VALUE_INVALID"
     photos = []
     for item in value:
         if not isinstance(item, Mapping):
-            raise ValueError("LISTING_PHOTO_ITEM_MUST_BE_OBJECT")
+            continue
         uri = str(item.get("object_uri") or "").strip()
         digest = str(item.get("content_sha256") or "").strip().lower()
         if not uri or not _SHA256.match(digest):
             continue
-        photos.append(ListingPhoto(
-            object_uri=uri,
-            content_sha256=digest,
-            disposition=PhotoDisposition(item.get("disposition") or PhotoDisposition.USABLE),
-            reason=_optional_text(item.get("reason")),
-        ))
+        reason = _optional_text(item.get("reason"))
+        try:
+            disposition = PhotoDisposition(item.get("disposition") or PhotoDisposition.USABLE)
+        except ValueError:
+            disposition, reason = PhotoDisposition.REJECTED, "PHOTO_DISPOSITION_UNKNOWN"
+        photos.append(ListingPhoto(uri, digest, disposition, reason))
     return tuple(photos), None if photos else "PHOTO_REFERENCE_INCOMPLETE"
 
 
@@ -242,6 +299,7 @@ def entry_from_intake(intake: Mapping[str, Any], *, recorded_at: Any) -> Listing
             kind=PhotoVersionKind.SOURCE_SNAPSHOT,
             source_snapshot_id=_text(intake.get("source_snapshot_id"), "source_snapshot_id"),
             parser_run_id=_optional_text(intake.get("parser_run_id")),
+            audit_event_id=_optional_text(intake.get("audit_event_id")),
         ),
         recorded_at=_instant(recorded_at),
         photos=photos,
@@ -250,7 +308,11 @@ def entry_from_intake(intake: Mapping[str, Any], *, recorded_at: Any) -> Listing
 
 
 def entry_from_revision(revision: Mapping[str, Any]) -> ListingPhotoEntry:
-    """Read the photo value of a published ``expansion.listing_revisions`` row."""
+    """Read the photo value of a published listing version.
+
+    The version is an ``expansion.listing_revisions`` row, or a retained
+    operator decision identified by its ``audit_event_id``.
+    """
     values = revision.get("effective_values")
     if not isinstance(values, Mapping):
         raise ValueError("LISTING_PHOTO_EFFECTIVE_VALUES_REQUIRED")
@@ -265,8 +327,11 @@ def entry_from_revision(revision: Mapping[str, Any]) -> ListingPhotoEntry:
             kind=PhotoVersionKind.PUBLISHED_REVISION,
             source_snapshot_id=_optional_text(revision.get("source_snapshot_id")),
             parser_run_id=_optional_text(revision.get("parser_run_id")),
-            listing_revision_id=_text(revision.get("listing_revision_id"), "listing_revision_id"),
-            revision_no=int(revision["revision_no"]),
+            **({"audit_event_id": _text(revision["audit_event_id"], "audit_event_id")}
+               if "audit_event_id" in revision else {
+                "listing_revision_id": _text(revision.get("listing_revision_id"), "listing_revision_id"),
+                "revision_no": int(revision["revision_no"]),
+            }),
         ),
         recorded_at=_instant(revision.get("created_at")),
         photos=photos,
@@ -275,7 +340,10 @@ def entry_from_revision(revision: Mapping[str, Any]) -> ListingPhotoEntry:
 
 
 def entry_from_correction(correction: Mapping[str, Any]) -> ListingPhotoEntry:
-    """Read an applied ``intake.human_corrections`` row for the photo field.
+    """Read an applied manual correction of the photo field.
+
+    It is an ``intake.human_corrections`` row, or a retained operator
+    correction identified by its ``audit_event_id``.
 
     The row goes through the same ``field_lineage`` classification and
     masking rule as every other correction, and ``effective_value`` picks its
@@ -300,7 +368,10 @@ def entry_from_correction(correction: Mapping[str, Any]) -> ListingPhotoEntry:
             kind=PhotoVersionKind.MANUAL_CORRECTION,
             source_snapshot_id=_optional_text(correction.get("source_snapshot_id")),
             parser_run_id=_optional_text(correction.get("parser_run_id")),
-            correction_id=_text(correction.get("correction_id"), "correction_id"),
+            **({"audit_event_id": _text(correction["audit_event_id"], "audit_event_id")}
+               if "audit_event_id" in correction else {
+                "correction_id": _text(correction.get("correction_id"), "correction_id"),
+            }),
         ),
         recorded_at=_instant(correction.get("reviewed_at") or correction.get("created_at")),
         photos=photos,
@@ -309,50 +380,211 @@ def entry_from_correction(correction: Mapping[str, Any]) -> ListingPhotoEntry:
 
 
 # ---------------------------------------------------------------------------
-# Storage protocol and test-only in-memory implementation.
+# Listing records already persisted by the two existing owners.
 # ---------------------------------------------------------------------------
 
 
-class ListingPhotoStore(Protocol):
+class ListingRecords(Protocol):
     def has_listing(self, tenant_id: str, listing_id: str) -> bool:
         """Whether the canonical listing already exists in this tenant."""
 
-    def append(self, entry: ListingPhotoEntry) -> bool:
-        """Append under the existing listing identity; never create a listing.
-
-        Returns ``False`` for an identical replay of an already recorded
-        version, and raises for an unknown listing or a conflicting replay.
-        """
-
     def entries(self, tenant_id: str, listing_id: str) -> Sequence[ListingPhotoEntry]:
-        """Entries for one tenant's listing, in append order."""
+        """Photo entries of one tenant's listing."""
+
+    def versions(self, tenant_id: str, listing_id: str) -> Sequence[ListingVersion]:
+        """Published value and status changes of one tenant's listing."""
 
 
-class InMemoryListingPhotoStore:
-    """Test store. ``canonical_listings`` stands in for ``expansion.listings``."""
+def _native_history(
+    native: Mapping[str, Any],
+) -> tuple[list[ListingPhotoEntry], list[ListingVersion]]:
+    entries, versions, known = [], [], {}
+    for revision in sorted(native["revisions"], key=lambda row: int(row["revision_no"])):
+        # The revision writer stamps the corrections it applies with its own time.
+        applied = [row for row in native["corrections"]
+                   if _instant(row["reviewed_at"]) == _instant(revision["created_at"])
+                   and str(row["parser_run_id"]) == str(revision["parser_run_id"])]
+        corrected = {row["field_path"]: str(row["correction_id"]) for row in applied}
+        restricted = {row["field_path"] for row in applied if row["field_classification"] == "RESTRICTED"}
+        entry = entry_from_revision(revision)
+        if PHOTO_FIELD_PATH in restricted:
+            entries.append(replace(entry, photos=(), absent_reason="PHOTO_FIELD_MASKED"))
+        else:
+            entries.append(entry)
+            entries.extend(entry_from_correction(row) for row in applied if row["field_path"] == PHOTO_FIELD_PATH)
+        changes = []
+        for field, spellings in HISTORY_FIELDS.items():
+            after = next((revision["effective_values"][name] for name in spellings
+                          if revision["effective_values"].get(name) is not None), None)
+            before, known[field] = known.get(field), after
+            if before == after:
+                continue
+            ref = next((corrected[name] for name in spellings if name in corrected), None)
+            if restricted.intersection(spellings):
+                changes.append(ListingFieldChange(field, None, None, ref, masked=True))
+                known[field] = None
+            else:
+                changes.append(ListingFieldChange(field, before, after, ref))
+        versions.append(ListingVersion(entry.version, entry.recorded_at, str(revision["revision_kind"]), tuple(changes)))
+    return entries, versions
 
-    def __init__(self, canonical_listings: Iterable[tuple[str, str]]) -> None:
-        self._listings = frozenset(canonical_listings)
-        self._entries: dict[tuple[str, str], list[ListingPhotoEntry]] = {}
+
+def _decided_values(intake: Mapping[str, Any], position: int) -> tuple[dict[str, Any], dict[str, str]] | None:
+    """Effective intake values when the decision at ``position`` was taken.
+
+    Corrections recorded later are undone from the audit trail. A later retry
+    replaced the parsed values, so nothing about the older version is provable.
+    """
+    events = intake["auditEvents"]
+    retries = [index for index, event in enumerate(events) if event.get("action") == "intake.retry"]
+    if any(index > position for index in retries):
+        return None
+    corrections: dict[str, list[tuple[int, str, Any]]] = {}
+    for index, event in enumerate(events):
+        if event.get("action") == "intake.correct":
+            for change in (event.get("metadata") or {}).get("beforeAfter") or ():
+                corrections.setdefault(change["field"], []).append((index, str(event["id"]), change["after"]))
+    values, refs = {}, {}
+    for field, cell in (intake.get("parsedFields") or {}).items():
+        recorded = corrections.get(field, [])
+        made = [row for row in recorded if row[0] < position]
+        if len(made) == len(recorded):
+            corrected = cell.get("correctedValue")
+        elif not made:
+            corrected = None
+        elif any(made[-1][0] < index for index in retries):
+            return None
+        else:
+            corrected = made[-1][2]
+        if corrected in (None, ""):
+            if cell.get("normalizedValue") is not None:
+                values[field] = cell["normalizedValue"]
+            continue
+        values[field] = corrected
+        if made:
+            refs[field] = made[-1][1]
+    return values, refs
+
+
+def _operator_history(
+    tenant_id: str, listing_id: str, intakes: Sequence[Mapping[str, Any]],
+) -> tuple[list[ListingPhotoEntry], list[ListingVersion]]:
+    decisions = []
+    for intake in intakes:
+        if intake.get("tenantId") != tenant_id:
+            continue
+        for position, event in enumerate(intake.get("auditEvents") or ()):
+            kind = str(event.get("action") or "").removeprefix("intake.decide.")
+            if (kind in {"create", "revise", "duplicate"}
+                    and (event.get("metadata") or {}).get("targetListingId") == listing_id):
+                decisions.append((_instant(event.get("occurredAt")), kind != "create", intake, position, event, kind))
+    # Decision times are recorded per second; a listing's creation still comes first.
+    decisions.sort(key=lambda row: row[:2])
+
+    entries, versions, known, published = [], [], {}, set()
+    for at, _, intake, position, event, kind in decisions:
+        decided = _decided_values(intake, position)
+        values, refs = decided or ({}, {})
+        # The snapshot a later retry captured is not the one this decision used.
+        snapshot = intake.get("snapshotId") if decided else None
+        record = {"tenant_id": tenant_id, "listing_id": listing_id, "source_snapshot_id": snapshot,
+                  "audit_event_id": event.get("id")}
+        revision = {**record, "created_at": at, "effective_values": {
+            key: value for key, value in values.items() if key == PHOTO_FIELD_PATH}}
+        entry = entry_from_revision(revision)
+        corrected = refs.get(PHOTO_FIELD_PATH)
+        if kind != "duplicate":
+            entries.append(entry if decided else replace(entry, absent_reason="PHOTO_VERSION_UNAVAILABLE"))
+        elif PHOTO_FIELD_PATH in values and corrected is None and snapshot:
+            # A confirmed duplicate publishes no listing values; its own source
+            # snapshot is still a newer observation of the same listing.
+            entries.append(entry_from_intake({
+                **record, "resolved_listing_id": listing_id,
+                "fields": [{"field_path": PHOTO_FIELD_PATH, "classification": "CONFIDENTIAL", "masked": False,
+                            "normalized": values[PHOTO_FIELD_PATH]}],
+            }, recorded_at=at))
+        if corrected is not None and corrected not in published:
+            published.add(corrected)
+            entries.append(entry_from_correction({
+                **record, "audit_event_id": corrected, "field_path": PHOTO_FIELD_PATH, "status": "APPLIED",
+                "field_classification": "CONFIDENTIAL", "corrected_value": values[PHOTO_FIELD_PATH],
+                "after_effective_value": values[PHOTO_FIELD_PATH], "reviewed_at": at,
+            }))
+
+        changes = []
+        applied = (event.get("metadata") or {}).get("beforeAfter") or {}
+        # A revision publishes rent, area and floor only, and its audit event
+        # keeps both sides. Type and status are what the source then stated.
+        targets = {"rent": "target_rent", "areaPing": "target_area", "floor": "target_floor"}
+        for field in HISTORY_FIELDS if kind != "duplicate" else ():
+            if kind == "revise" and field == "address":
+                continue
+            recorded = applied.get(targets.get(field, ""))
+            if kind == "revise" and recorded:
+                before, after = recorded.get("before"), recorded.get("after")
+            else:
+                before, after = known.get(field), values.get(field, known.get(field))
+            known[field] = after
+            if before != after:
+                changes.append(ListingFieldChange(field, before, after, refs.get(field)))
+        versions.append(ListingVersion(
+            entry.version, at, {"create": "CREATED", "revise": "CONTENT_CHANGED"}.get(kind, "DUPLICATE_CONFIRMED"),
+            tuple(changes), None if decided else "VERSION_VALUES_UNAVAILABLE",
+        ))
+    return entries, versions
+
+
+def _status_history(listing_id: str, events: Sequence[Mapping[str, Any]]) -> list[ListingVersion]:
+    versions = []
+    for event in events:
+        metadata = event.get("metadata") or {}
+        before, after = metadata.get("before") or {}, metadata.get("after") or {}
+        if event.get("action") == "listing.archive" and event.get("targetId") == listing_id:
+            kind, name = "ARCHIVED", "status"
+        elif event.get("action") == "listing.merge" and metadata.get("sourceListingId") == listing_id:
+            kind, name = "MERGED", "sourceStatus"
+        else:
+            continue
+        versions.append(ListingVersion(
+            PhotoVersionRef(PhotoVersionKind.LISTING_STATUS, audit_event_id=_text(event.get("id"), "audit_event_id")),
+            _instant(event.get("occurredAt")), kind,
+            (ListingFieldChange("status", before.get(name), after.get(name)),),
+        ))
+    return versions
+
+
+class PersistedListingRecords:
+    """One listing's history, read from its existing owner on first use.
+
+    ``native`` returns the listing's SQL revisions and corrections, or ``None``
+    when normalized SQL does not own the listing. A native listing never takes
+    history from retained operator documents.
+    """
+
+    def __init__(self, tenant_id: str, listing_id: str, *, native: Callable[[], Mapping[str, Any] | None],
+                 intakes: Sequence[Mapping[str, Any]], audit_events: Sequence[Mapping[str, Any]]) -> None:
+        self._identity = (tenant_id, listing_id)
+        self._native, self._intakes, self._audit_events = native, intakes, audit_events
+        self._history: tuple[list[ListingPhotoEntry], list[ListingVersion]] | None = None
 
     def has_listing(self, tenant_id: str, listing_id: str) -> bool:
-        return (tenant_id, listing_id) in self._listings
-
-    def append(self, entry: ListingPhotoEntry) -> bool:
-        identity = (entry.tenant_id, entry.listing_id)
-        if identity not in self._listings:
-            raise ListingPhotoListingUnknown("LISTING_PHOTO_CANONICAL_LISTING_REQUIRED")
-        recorded = self._entries.setdefault(identity, [])
-        for existing in recorded:
-            if existing.version.key == entry.version.key:
-                if existing != entry:
-                    raise ValueError("LISTING_PHOTO_VERSION_CONFLICT")
-                return False
-        recorded.append(entry)
-        return True
+        return (tenant_id, listing_id) == self._identity
 
     def entries(self, tenant_id: str, listing_id: str) -> Sequence[ListingPhotoEntry]:
-        return tuple(self._entries.get((tenant_id, listing_id), ()))
+        return self._read()[0] if self.has_listing(tenant_id, listing_id) else ()
+
+    def versions(self, tenant_id: str, listing_id: str) -> Sequence[ListingVersion]:
+        return self._read()[1] if self.has_listing(tenant_id, listing_id) else ()
+
+    def _read(self) -> tuple[list[ListingPhotoEntry], list[ListingVersion]]:
+        if self._history is None:
+            native = self._native()
+            entries, versions = (_native_history(native) if native is not None
+                                 else _operator_history(*self._identity, self._intakes))
+            versions.extend(_status_history(self._identity[1], self._audit_events))
+            versions.sort(key=lambda row: row.recorded_at)
+            self._history = entries, versions
+        return self._history
 
 
 # ---------------------------------------------------------------------------
@@ -380,21 +612,26 @@ def _state(entry: ListingPhotoEntry, denied: Mapping[str, ListingPhoto]) -> List
 
 
 class ListingPhotoReadModel:
-    def __init__(self, store: ListingPhotoStore) -> None:
-        self._store = store
+    def __init__(self, records: ListingRecords) -> None:
+        self._records = records
 
-    def record(self, entry: ListingPhotoEntry) -> bool:
-        """Append one entry built from an existing record."""
-        return self._store.append(entry)
+    def versions(self, principal: Principal, tenant_id: str, listing_id: str) -> tuple[ListingVersion, ...]:
+        """Published value and status changes, oldest first."""
+        self._authorize(principal, tenant_id, listing_id)
+        return tuple(self._records.versions(tenant_id, listing_id))
 
     def history(self, principal: Principal, tenant_id: str, listing_id: str) -> tuple[ListingPhotoState, ...]:
         """Every version with the status it had, oldest first."""
         self._authorize(principal, tenant_id, listing_id)
-        ordered = sorted(enumerate(self._store.entries(tenant_id, listing_id)),
-                         key=lambda item: (item[1].recorded_at, item[0]))
+        entries: dict[tuple[str, ...], ListingPhotoEntry] = {}
+        for entry in self._records.entries(tenant_id, listing_id):
+            if (entry.tenant_id, entry.listing_id) != (tenant_id, listing_id):
+                raise ListingPhotoListingUnknown("LISTING_PHOTO_CANONICAL_LISTING_REQUIRED")
+            if entries.setdefault(entry.version.key, entry) != entry:
+                raise ValueError("LISTING_PHOTO_VERSION_CONFLICT")
         denied: dict[str, ListingPhoto] = {}
         states = []
-        for _, entry in ordered:
+        for entry in sorted(entries.values(), key=lambda item: item.recorded_at):
             for photo in entry.photos:
                 if photo.disposition is not PhotoDisposition.USABLE:
                     denied.setdefault(photo.content_sha256, photo)
@@ -412,5 +649,5 @@ class ListingPhotoReadModel:
                                           resource_id=listing_id)
         if not decision.allowed:
             raise ListingPhotoAccessDenied(decision.reason)
-        if not self._store.has_listing(tenant_id, listing_id):
+        if not self._records.has_listing(tenant_id, listing_id):
             raise ListingPhotoListingUnknown("LISTING_PHOTO_CANONICAL_LISTING_REQUIRED")

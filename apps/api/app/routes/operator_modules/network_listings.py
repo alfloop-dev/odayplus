@@ -2,6 +2,8 @@
 
 Owns:
 - GET /operator/network-listings
+- GET /operator/network-listings/listings/{id}/history
+- GET /operator/network-listings/listings/{id}/photos/{sha256}
 - POST /operator/network-listings/listings/{id}/convert
 - POST /operator/network-listings/listings/{id}/merge
 - POST /operator/network-listings/listings/{id}/archive
@@ -17,7 +19,17 @@ from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    Header,
+    HTTPException,
+    Path,
+    Query,
+    Request,
+    Response,
+    status,
+)
 from pydantic import BaseModel, ConfigDict, Field
 
 from apps.api.app.routes._common import reset_allowed_guard
@@ -26,11 +38,13 @@ from modules.external_data.application.assisted_intake import validate_url
 from modules.external_data.security import contains_sensitive_submission_material
 from modules.listing.application.intake_authorization import (
     authorize_intake_action,
+    can_read_listing_photo_content,
     collection_rows_are_scope_projected,
     has_recorded_legal_hold,
     intake_resource_in_scope,
     mask_intake,
     mask_listing,
+    mask_listing_history,
 )
 from modules.listing.application.intake_workflow_bootstrap import IntakeWorkflowUnavailable
 from modules.listing.domain.intake_states import AssignmentState
@@ -38,6 +52,7 @@ from modules.opsboard.application.network_listings import (
     NetworkListingConflict,
     NetworkListingGeocodeUnavailable,
     NetworkListingNotFound,
+    NetworkListingPhotoUnavailable,
     NetworkListingPolicyError,
     NetworkListingPreconditionRequired,
     NetworkListingService,
@@ -337,6 +352,66 @@ class NetworkListingRadarReadResponse(BaseModel):
     heatZoneAvailability: HeatZoneAvailabilityReadResponse | None = None
 
 
+class ListingHistoryVersionRef(BaseModel):
+    """The existing record behind one history entry."""
+
+    kind: Literal["SOURCE_SNAPSHOT", "PUBLISHED_REVISION", "MANUAL_CORRECTION", "LISTING_STATUS"]
+    sourceSnapshotId: str | None = None
+    parserRunId: str | None = None
+    listingRevisionId: str | None = None
+    revisionNo: int | None = None
+    correctionId: str | None = None
+    auditEventId: str | None = None
+
+
+class ListingPhotoReference(BaseModel):
+    objectUri: str | None = Field(description="Null when the caller's clearance does not cover photo sources.")
+    contentSha256: str
+    disposition: Literal["USABLE", "REJECTED", "INVALIDATED"]
+    reason: str | None = None
+
+
+class ListingPhotoStateResponse(BaseModel):
+    tenantId: str
+    listingId: str
+    status: Literal["HAS_PHOTO", "NO_PHOTO", "REJECTED", "INVALIDATED"]
+    label: str
+    reason: str | None = None
+    version: ListingHistoryVersionRef | None = None
+    recordedAt: str | None = None
+    photos: list[ListingPhotoReference]
+
+
+class ListingPhotoRecordResponse(BaseModel):
+    current: ListingPhotoStateResponse
+    history: list[ListingPhotoStateResponse]
+
+
+class ListingFieldChangeResponse(BaseModel):
+    field: str
+    before: str | float | None = None
+    after: str | float | None = None
+    correctionRef: str | None = None
+    masked: bool = False
+
+
+class ListingVersionResponse(BaseModel):
+    version: ListingHistoryVersionRef
+    recordedAt: str
+    changeKind: str
+    changes: list[ListingFieldChangeResponse]
+    unavailableReason: str | None = None
+
+
+class ListingHistoryResponse(BaseModel):
+    """Photo status and published changes of one listing, oldest first."""
+
+    tenantId: str
+    listingId: str
+    photos: ListingPhotoRecordResponse
+    versions: list[ListingVersionResponse]
+
+
 def create_network_listings_sub_router(
     service: NetworkListingService,
     *,
@@ -386,6 +461,64 @@ def create_network_listings_sub_router(
     def active_service(request: Request) -> Any:
         return resolve_service(request, service, service_resolver)
 
+    def visible_rows(principal: Principal, operator_role_id: str | None,
+                     snap: dict[str, Any]) -> dict[str, Any]:
+        """Keep the listing and intake rows this caller may see on the Radar."""
+        is_manager = principal.has_role(Role.SITE_REVIEWER, Role.EXECUTIVE) or operator_role_id in (
+            "expansion-manager",
+            "expansionManager",
+            "site-reviewer",
+            "siteReviewer",
+            "executive",
+        )
+        is_staff = (
+            principal.has_role(Role.EXPANSION_USER)
+            or operator_role_id
+            in (
+                "expansion-staff",
+                "expansionStaff",
+                "expansion-user",
+                "expansion_user",
+            )
+        ) and not is_manager
+
+        if is_staff:
+            if "listings" in snap:
+                snap["listings"] = [
+                    lst for lst in snap["listings"] if is_record_owner(principal, lst)
+                ]
+            if "assistedIntakes" in snap:
+                snap["assistedIntakes"] = [
+                    intake
+                    for intake in snap["assistedIntakes"]
+                    if is_record_owner(principal, intake)
+                ]
+
+        if collection_rows_are_scope_projected(principal):
+            snap = project_listing_snapshot(principal, snap)
+        return snap
+
+    def read_visible_listing(request: Request, listing_id: str, correlation_id: str | None,
+                             method: str, **arguments: Any) -> tuple[Principal, dict[str, Any]]:
+        """Read one listing's evidence only if the Radar list shows it to this caller."""
+        principal = get_principal(request)
+        operator_role_id = get_operator_role_id(request)
+        authorize_intake_action(principal, "view", operator_role_id=operator_role_id, audit_log=audit_log,
+                                correlation_id=correlation_id, tenant_id=principal.tenant_id)
+        owner = active_service(request)
+        snap = visible_rows(principal, operator_role_id, owner.snapshot(
+            correlation_id=correlation_id, tenant_id=principal.tenant_id))
+        if not any(row.get("id") == listing_id for row in snap.get("listings", [])):
+            raise HTTPException(status.HTTP_404_NOT_FOUND, detail=f"listing {listing_id} not found")
+        try:
+            return principal, getattr(owner, method)(principal=principal, listing_id=listing_id, **arguments)
+        except NetworkListingNotFound as exc:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except NetworkListingVersionUnavailable as exc:
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+        except NetworkListingPhotoUnavailable as exc:
+            raise HTTPException(status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
     require_reset_allowed = reset_allowed_guard(
         allow_reset=allow_reset,
         resource_label="network listing",
@@ -426,38 +559,7 @@ def create_network_listings_sub_router(
             snap = project_canonical_heat_zones(snap, heat_zone_reader(request),
                                                principal=principal, selected_id=selected_heat_zone_id)
 
-        is_manager = principal.has_role(Role.SITE_REVIEWER, Role.EXECUTIVE) or operator_role_id in (
-            "expansion-manager",
-            "expansionManager",
-            "site-reviewer",
-            "siteReviewer",
-            "executive",
-        )
-        is_staff = (
-            principal.has_role(Role.EXPANSION_USER)
-            or operator_role_id
-            in (
-                "expansion-staff",
-                "expansionStaff",
-                "expansion-user",
-                "expansion_user",
-            )
-        ) and not is_manager
-
-        if is_staff:
-            if "listings" in snap:
-                snap["listings"] = [
-                    lst for lst in snap["listings"] if is_record_owner(principal, lst)
-                ]
-            if "assistedIntakes" in snap:
-                snap["assistedIntakes"] = [
-                    intake
-                    for intake in snap["assistedIntakes"]
-                    if is_record_owner(principal, intake)
-                ]
-
-        if collection_rows_are_scope_projected(principal):
-            snap = project_listing_snapshot(principal, snap)
+        snap = visible_rows(principal, operator_role_id, snap)
 
         if "listings" in snap:
             snap["listings"] = [mask_listing(principal, lst) for lst in snap["listings"]]
@@ -468,6 +570,34 @@ def create_network_listings_sub_router(
         if (snap.get("heatZoneAvailability") or {}).get("state") == "unavailable":
             snap["counts"] = {**snap.get("counts", {}), "heatZones": None}
         return snap
+
+    @router.get("/listings/{listing_id}/history", dependencies=[Depends(require_view_permission_fn)],
+                response_model=ListingHistoryResponse)
+    def get_listing_history(
+        listing_id: str,
+        request: Request,
+        x_correlation_id: str | None = Header(default=None, alias="X-Correlation-Id"),
+    ) -> dict[str, Any]:
+        principal, history = read_visible_listing(request, listing_id, x_correlation_id, "listing_history")
+        return mask_listing_history(principal, history)
+
+    @router.get("/listings/{listing_id}/photos/{content_sha256}",
+                dependencies=[Depends(require_view_permission_fn)], response_class=Response,
+                responses={200: {"content": {"image/*": {"schema": {"type": "string", "format": "binary"}}}}})
+    def get_listing_photo(
+        listing_id: str,
+        request: Request,
+        content_sha256: Annotated[str, Path(pattern="^[0-9a-f]{64}$")],
+        x_correlation_id: str | None = Header(default=None, alias="X-Correlation-Id"),
+    ) -> Response:
+        if not can_read_listing_photo_content(get_principal(request)):
+            raise HTTPException(status.HTTP_403_FORBIDDEN, detail="FIELD_MASKED")
+        _, photo = read_visible_listing(request, listing_id, x_correlation_id, "listing_photo_content",
+                                        content_sha256=content_sha256)
+        return Response(content=photo["data"], media_type=photo["mediaType"], headers={
+            "Content-Disposition": f'attachment; filename="listing-photo-{photo["sha256"][:12]}.bin"',
+            "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
+            "X-Content-SHA256": photo["sha256"]})
 
     @router.post(
         "/reset",

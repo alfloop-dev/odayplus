@@ -1203,3 +1203,42 @@ class TestNativeGeoFreshIdentity(TestNativeGeoReservation):
         lineage = payload["input_lineage"]
         assert lineage["revision"]["parser_run_id"] == payload["parser_run_id"]
         assert lineage["corrections"] and {row["status"] for row in lineage["corrections"]} == {"APPLIED"}
+
+        # The Radar history reads back exactly what this real writer published.
+        from modules.listing.application.listing_photos import (
+            ListingPhotoReadModel,
+            PersistedListingRecords,
+        )
+        from shared.auth import Principal, Role, Scope
+        from shared.infrastructure.persistence.operator_domains import TenantScopedDocumentStore
+        from shared.infrastructure.persistence.postgresql import (
+            PostgresDocumentStore,
+            PostgresEngine,
+        )
+        from shared.infrastructure.persistence.repositories import DurableListingRepository
+
+        listing_id, foreign_tenant = str(intake[1]), str(uuid4())
+        engine = PostgresEngine(database.url(), bootstrap=False, validate_schema=False)
+        try:
+            def records(tenant):
+                store = TenantScopedDocumentStore(PostgresDocumentStore(engine), tenant)
+                return DurableListingRepository(store).native_listing_history(listing_id)
+
+            assert records(foreign_tenant) is None
+            principal = Principal(subject_id="radar-reader", roles=frozenset({Role.SITE_REVIEWER}),
+                                  scope=Scope(tenant_id=ids["tenant"]))
+            model = ListingPhotoReadModel(PersistedListingRecords(
+                ids["tenant"], listing_id, native=lambda: records(ids["tenant"]), intakes=(), audit_events=()))
+            versions = model.versions(principal, ids["tenant"], listing_id)
+            photo = model.current(principal, ids["tenant"], listing_id)
+        finally:
+            engine.close()
+        assert [row.change_kind for row in versions] == (["CREATED"] if mode == "NEW" else ["CREATED", "CONTENT_CHANGED"])
+        assert versions[-1].version.listing_revision_id == str(listing[1])
+        assert versions[-1].version.source_snapshot_id == str(revision[1])
+        applied = {row["correction_id"] for row in lineage["corrections"]}
+        assert {change.correction_ref for change in versions[-1].changes if change.correction_ref} <= applied
+        assert any(change.correction_ref for change in versions[-1].changes)
+        # Native inputs carry no photo field, so the version says exactly that.
+        assert (photo.status.value, photo.reason) == ("NO_PHOTO", "PHOTO_FIELD_ABSENT")
+        assert photo.version == versions[-1].version

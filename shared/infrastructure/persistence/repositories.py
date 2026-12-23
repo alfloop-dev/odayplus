@@ -6190,6 +6190,22 @@ class DurableListingRepository:
                     return bundle["domain_listing"]
         return self._store.get(self._LISTINGS, listing_id)
 
+    def native_listing_history(self, listing_id: str) -> dict[str, Any] | None:
+        """Return a listing's SQL revisions and corrections, or ``None`` when SQL does not own it."""
+        native_tenant = self.native_sql_tenant()
+        if native_tenant is None:
+            return None
+        from shared.infrastructure.persistence.canonical_intakes_sql import (
+            is_native_sql_owned,
+            load_native_listing_history,
+        )
+
+        engine = self._store.engine
+        with engine.lock, engine.transaction():
+            if not is_native_sql_owned(engine, native_tenant, listing_id=listing_id):
+                return None
+            return load_native_listing_history(engine, native_tenant, listing_id)
+
     def get_address(self, address_id: str) -> AddressLocation | None:
         native_tenant = self.native_sql_tenant()
         if native_tenant is not None:

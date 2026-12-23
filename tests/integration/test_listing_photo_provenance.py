@@ -1,9 +1,9 @@
-"""Listing photo source status and update history (ODP-LISTING-RADAR-PHOTOS-HISTORY-261221-DEV).
+"""Listing photo source status and update history (ODP-LISTING-RADAR-PHOTOS-HISTORY-261221).
 
-Backend read model for W12. Entries come from the existing canonical intake
-(snapshot / parser run via ``intake_correction_lineage``), published listing
-revisions and applied human corrections. The model is wired into
-``NetworkListingService`` and ``ListingRadarPanel`` on the original card.
+The read model derives photo entries and value changes from records that
+already exist: published listing revisions, applied human corrections, and the
+decision/correction audit events of retained operator intakes. The HTTP and
+persistence path is covered in ``test_listing_platform_observations.py``.
 """
 
 from __future__ import annotations
@@ -14,10 +14,11 @@ import pytest
 
 from modules.listing.application.listing_photos import (
     PHOTO_STATUS_LABEL,
-    InMemoryListingPhotoStore,
     ListingPhotoAccessDenied,
+    ListingPhotoEntry,
     ListingPhotoListingUnknown,
     ListingPhotoReadModel,
+    PersistedListingRecords,
     PhotoStatus,
     PhotoVersionKind,
     entry_from_correction,
@@ -86,9 +87,28 @@ def _principal(tenant: str = TENANT_A, *, authenticated: bool = True) -> Princip
                      scope=Scope(tenant_id=tenant), authenticated=authenticated)
 
 
-def _model(*listings: tuple[str, str]) -> tuple[ListingPhotoReadModel, InMemoryListingPhotoStore]:
-    store = InMemoryListingPhotoStore(listings or [(TENANT_A, LISTING)])
-    return ListingPhotoReadModel(store), store
+class _Records:
+    """Already persisted entries, in the order an owner happens to return them."""
+
+    def __init__(self, *listings: tuple[str, str]) -> None:
+        self.listings, self.rows = listings, []
+
+    def has_listing(self, tenant_id: str, listing_id: str) -> bool:
+        return (tenant_id, listing_id) in self.listings
+
+    def add(self, *entries: ListingPhotoEntry) -> None:
+        self.rows.extend(entries)
+
+    def entries(self, tenant_id: str, listing_id: str) -> list[ListingPhotoEntry]:
+        return [row for row in self.rows if (row.tenant_id, row.listing_id) == (tenant_id, listing_id)]
+
+    def versions(self, tenant_id: str, listing_id: str) -> list[Any]:
+        return []
+
+
+def _model(*listings: tuple[str, str]) -> tuple[ListingPhotoReadModel, _Records]:
+    records = _Records(*(listings or [(TENANT_A, LISTING)]))
+    return ListingPhotoReadModel(records), records
 
 
 # ---------------------------------------------------------------------------
@@ -97,8 +117,8 @@ def _model(*listings: tuple[str, str]) -> tuple[ListingPhotoReadModel, InMemoryL
 
 
 def test_source_snapshot_photo_is_has_photo_with_snapshot_identity() -> None:
-    model, _ = _model()
-    model.record(entry_from_intake(_intake([_photo(SHA_A)]), recorded_at="2026-12-01T00:00:00Z"))
+    model, records = _model()
+    records.add(entry_from_intake(_intake([_photo(SHA_A)]), recorded_at="2026-12-01T00:00:00Z"))
 
     state = model.current(_principal(), TENANT_A, LISTING)
 
@@ -132,8 +152,8 @@ def test_missing_source_is_no_photo_with_reason() -> None:
     ([{"object_uri": "s3://x.jpg", "content_sha256": "not-a-digest"}], "PHOTO_REFERENCE_INCOMPLETE"),
 ])
 def test_snapshot_without_usable_photo_reference_is_no_photo(photos: Any, reason: str) -> None:
-    model, _ = _model()
-    model.record(entry_from_intake(_intake(photos), recorded_at="2026-12-01T00:00:00Z"))
+    model, records = _model()
+    records.add(entry_from_intake(_intake(photos), recorded_at="2026-12-01T00:00:00Z"))
 
     state = model.current(_principal(), TENANT_A, LISTING)
 
@@ -143,10 +163,10 @@ def test_snapshot_without_usable_photo_reference_is_no_photo(photos: Any, reason
 
 
 def test_rejected_and_invalidated_photos_keep_their_state_and_reason() -> None:
-    model, _ = _model()
-    model.record(entry_from_revision(_revision([_photo(SHA_A, "REJECTED", "PHOTO_SHOWS_OTHER_PROPERTY")])))
+    model, records = _model()
+    records.add(entry_from_revision(_revision([_photo(SHA_A, "REJECTED", "PHOTO_SHOWS_OTHER_PROPERTY")])))
     rejected = model.current(_principal(), TENANT_A, LISTING)
-    model.record(entry_from_revision(_revision([_photo(SHA_B, "INVALIDATED", "SOURCE_IMAGE_EXPIRED")],
+    records.add(entry_from_revision(_revision([_photo(SHA_B, "INVALIDATED", "SOURCE_IMAGE_EXPIRED")],
                                                revision=REVISION_2, no=2, at="2026-12-04T00:00:00Z")))
     invalidated = model.current(_principal(), TENANT_A, LISTING)
 
@@ -165,9 +185,9 @@ def test_rejected_and_invalidated_photos_keep_their_state_and_reason() -> None:
 
 
 def test_manual_correction_overrides_published_revision() -> None:
-    model, _ = _model()
-    model.record(entry_from_revision(_revision([_photo(SHA_A)])))
-    model.record(entry_from_correction(_correction([_photo(SHA_B)])))
+    model, records = _model()
+    records.add(entry_from_revision(_revision([_photo(SHA_A)])))
+    records.add(entry_from_correction(_correction([_photo(SHA_B)])))
 
     state = model.current(_principal(), TENANT_A, LISTING)
     history = model.history(_principal(), TENANT_A, LISTING)
@@ -206,14 +226,14 @@ def test_masked_intake_photo_field_is_refused() -> None:
 
 
 def test_source_updates_append_history_in_time_order_under_existing_listing() -> None:
-    model, store = _model()
+    model, records = _model()
     second = entry_from_intake(_intake([_photo(SHA_B)], snapshot=SNAPSHOT_2, run=RUN_2),
                                recorded_at="2026-12-05T00:00:00Z")
     first = entry_from_intake(_intake([_photo(SHA_A)]), recorded_at="2026-12-01T00:00:00Z")
     published = entry_from_revision(_revision([_photo(SHA_A)], at="2026-12-02T00:00:00Z"))
 
-    # Appended out of time order; read back oldest first.
-    assert [model.record(entry) for entry in (second, first, published)] == [True, True, True]
+    # Persisted out of time order; read back oldest first.
+    records.add(second, first, published)
     history = model.history(_principal(), TENANT_A, LISTING)
 
     assert [item.version.key for item in history] == [first.version.key, published.version.key,
@@ -225,27 +245,23 @@ def test_source_updates_append_history_in_time_order_under_existing_listing() ->
     assert (current.version.source_snapshot_id, current.photos[0].content_sha256) == (SNAPSHOT_2, SHA_B)
 
 
-def test_replayed_source_update_does_not_duplicate_and_conflict_is_refused() -> None:
-    model, store = _model()
-    entry = entry_from_intake(_intake([_photo(SHA_A)]), recorded_at="2026-12-01T00:00:00Z")
+def test_repeated_record_is_one_version_and_conflicting_record_is_refused() -> None:
+    model, records = _model()
+    records.add(entry_from_intake(_intake([_photo(SHA_A)]), recorded_at="2026-12-01T00:00:00Z"),
+                entry_from_intake(_intake([_photo(SHA_A)]), recorded_at="2026-12-01T00:00:00Z"))
+    assert len(model.history(_principal(), TENANT_A, LISTING)) == 1
 
-    assert model.record(entry) is True
-    assert model.record(entry_from_intake(_intake([_photo(SHA_A)]), recorded_at="2026-12-01T00:00:00Z")) is False
+    records.add(entry_from_intake(_intake([_photo(SHA_C)]), recorded_at="2026-12-01T00:00:00Z"))
     with pytest.raises(ValueError, match="LISTING_PHOTO_VERSION_CONFLICT"):
-        model.record(entry_from_intake(_intake([_photo(SHA_C)]), recorded_at="2026-12-01T00:00:00Z"))
-    assert len(store.entries(TENANT_A, LISTING)) == 1
+        model.history(_principal(), TENANT_A, LISTING)
 
 
-def test_unknown_listing_is_refused_and_never_created() -> None:
-    model, store = _model()
-    entry = entry_from_intake(_intake([_photo(SHA_A)], listing=OTHER_LISTING), recorded_at="2026-12-01T00:00:00Z")
+def test_unknown_listing_is_refused() -> None:
+    model, _ = _model()
 
-    with pytest.raises(ListingPhotoListingUnknown):
-        model.record(entry)
-    with pytest.raises(ListingPhotoListingUnknown):
-        model.current(_principal(), TENANT_A, OTHER_LISTING)
-    assert store.has_listing(TENANT_A, OTHER_LISTING) is False
-    assert store.entries(TENANT_A, OTHER_LISTING) == ()
+    for read in (model.current, model.history, model.versions):
+        with pytest.raises(ListingPhotoListingUnknown):
+            read(_principal(), TENANT_A, OTHER_LISTING)
 
 
 def test_unresolved_intake_cannot_open_a_listing() -> None:
@@ -259,9 +275,9 @@ def test_unresolved_intake_cannot_open_a_listing() -> None:
 
 
 def test_same_listing_id_in_two_tenants_is_isolated() -> None:
-    model, _ = _model((TENANT_A, LISTING), (TENANT_B, LISTING))
-    model.record(entry_from_intake(_intake([_photo(SHA_A)]), recorded_at="2026-12-01T00:00:00Z"))
-    model.record(entry_from_intake(_intake([_photo(SHA_B)], tenant=TENANT_B, snapshot=SNAPSHOT_2, run=RUN_2),
+    model, records = _model((TENANT_A, LISTING), (TENANT_B, LISTING))
+    records.add(entry_from_intake(_intake([_photo(SHA_A)]), recorded_at="2026-12-01T00:00:00Z"))
+    records.add(entry_from_intake(_intake([_photo(SHA_B)], tenant=TENANT_B, snapshot=SNAPSHOT_2, run=RUN_2),
                                    recorded_at="2026-12-01T00:00:00Z"))
 
     own_a = model.current(_principal(TENANT_A), TENANT_A, LISTING)
@@ -271,7 +287,7 @@ def test_same_listing_id_in_two_tenants_is_isolated() -> None:
     assert [item.version.source_snapshot_id for item in model.history(_principal(TENANT_A), TENANT_A, LISTING)] == [
         SNAPSHOT_1]
 
-    for read in (model.current, model.history):
+    for read in (model.current, model.history, model.versions):
         with pytest.raises(ListingPhotoAccessDenied, match="[Cc]ross-tenant"):
             read(_principal(TENANT_A), TENANT_B, LISTING)
         with pytest.raises(ListingPhotoAccessDenied, match="[Cc]ross-tenant"):
@@ -289,13 +305,16 @@ def test_cross_tenant_read_is_denied_before_listing_existence_is_revealed() -> N
         model.current(_principal(TENANT_B), TENANT_A, OTHER_LISTING)
 
 
-def test_entry_for_a_listing_of_another_tenant_is_refused() -> None:
-    model, store = _model((TENANT_A, LISTING))
+@pytest.mark.parametrize("foreign", [
+    entry_from_revision(_revision([_photo(SHA_A)], tenant=TENANT_B)),
+    entry_from_intake(_intake([_photo(SHA_A)], listing=OTHER_LISTING), recorded_at="2026-12-01T00:00:00Z"),
+])
+def test_record_of_another_tenant_or_listing_is_refused(foreign: ListingPhotoEntry) -> None:
+    model, records = _model()
+    records.entries = lambda *_: [foreign]
 
     with pytest.raises(ListingPhotoListingUnknown):
-        model.record(entry_from_revision(_revision([_photo(SHA_A)], tenant=TENANT_B)))
-    assert store.entries(TENANT_B, LISTING) == ()
-    assert store.entries(TENANT_A, LISTING) == ()
+        model.current(_principal(), TENANT_A, LISTING)
 
 
 # ---------------------------------------------------------------------------
@@ -304,9 +323,9 @@ def test_entry_for_a_listing_of_another_tenant_is_refused() -> None:
 
 
 def test_rejected_content_stays_rejected_when_a_later_revision_reuses_it() -> None:
-    model, _ = _model()
-    model.record(entry_from_revision(_revision([_photo(SHA_A, "REJECTED", "WATERMARKED")])))
-    model.record(entry_from_revision(_revision([_photo(SHA_A)], revision=REVISION_2, no=2,
+    model, records = _model()
+    records.add(entry_from_revision(_revision([_photo(SHA_A, "REJECTED", "WATERMARKED")])))
+    records.add(entry_from_revision(_revision([_photo(SHA_A)], revision=REVISION_2, no=2,
                                                at="2026-12-04T00:00:00Z")))
 
     state = model.current(_principal(), TENANT_A, LISTING)
@@ -316,10 +335,10 @@ def test_rejected_content_stays_rejected_when_a_later_revision_reuses_it() -> No
 
 
 def test_invalidated_content_stays_invalidated_when_a_correction_reasserts_it() -> None:
-    model, _ = _model()
-    model.record(entry_from_intake(_intake([_photo(SHA_A, "INVALIDATED", "SOURCE_SNAPSHOT_PURGED")]),
+    model, records = _model()
+    records.add(entry_from_intake(_intake([_photo(SHA_A, "INVALIDATED", "SOURCE_SNAPSHOT_PURGED")]),
                                    recorded_at="2026-12-01T00:00:00Z"))
-    model.record(entry_from_correction(_correction([_photo(SHA_A)])))
+    records.add(entry_from_correction(_correction([_photo(SHA_A)])))
 
     state = model.current(_principal(), TENANT_A, LISTING)
 
@@ -329,9 +348,9 @@ def test_invalidated_content_stays_invalidated_when_a_correction_reasserts_it() 
 
 
 def test_new_content_after_rejection_is_usable_without_rewriting_history() -> None:
-    model, _ = _model()
-    model.record(entry_from_revision(_revision([_photo(SHA_A, "REJECTED")])))
-    model.record(entry_from_correction(_correction([_photo(SHA_A), _photo(SHA_B)])))
+    model, records = _model()
+    records.add(entry_from_revision(_revision([_photo(SHA_A, "REJECTED")])))
+    records.add(entry_from_correction(_correction([_photo(SHA_A), _photo(SHA_B)])))
 
     history = model.history(_principal(), TENANT_A, LISTING)
 
@@ -341,12 +360,167 @@ def test_new_content_after_rejection_is_usable_without_rewriting_history() -> No
 
 
 def test_older_photos_are_not_inherited_by_a_revision_without_photos() -> None:
-    model, _ = _model()
-    model.record(entry_from_revision(_revision([_photo(SHA_A)])))
-    model.record(entry_from_revision(_revision(None, revision=REVISION_2, no=2, at="2026-12-04T00:00:00Z",
+    model, records = _model()
+    records.add(entry_from_revision(_revision([_photo(SHA_A)])))
+    records.add(entry_from_revision(_revision(None, revision=REVISION_2, no=2, at="2026-12-04T00:00:00Z",
                                                include=False)))
 
     state = model.current(_principal(), TENANT_A, LISTING)
 
     assert (state.status, state.reason, state.version.revision_no) == (
         PhotoStatus.NO_PHOTO, "PHOTO_FIELD_ABSENT", 2)
+
+
+# ---------------------------------------------------------------------------
+# Unreadable persisted photo values are never usable.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("value", "status", "reason"), [
+    ("https://example.invalid/1.jpg", PhotoStatus.NO_PHOTO, "PHOTO_VALUE_INVALID"),
+    (["https://example.invalid/1.jpg"], PhotoStatus.NO_PHOTO, "PHOTO_REFERENCE_INCOMPLETE"),
+    ([_photo(SHA_A, "PENDING_CHECK")], PhotoStatus.REJECTED, "PHOTO_DISPOSITION_UNKNOWN"),
+])
+def test_unreadable_photo_value_is_reported_not_shown(value: Any, status: PhotoStatus, reason: str) -> None:
+    model, records = _model()
+    records.add(entry_from_revision(_revision(value)))
+
+    state = model.current(_principal(), TENANT_A, LISTING)
+
+    assert (state.status, state.reason, state.photos) == (status, reason, ())
+
+
+# ---------------------------------------------------------------------------
+# Histories derived from the two persisted owners.
+# ---------------------------------------------------------------------------
+
+
+def _persisted(*, native: dict[str, Any] | None = None, intakes: Any = (), audit_events: Any = ()) -> ListingPhotoReadModel:
+    return ListingPhotoReadModel(PersistedListingRecords(
+        TENANT_A, LISTING, native=lambda: native, intakes=intakes, audit_events=audit_events))
+
+
+def _changes(model: ListingPhotoReadModel) -> list[tuple[str, list[tuple[Any, ...]]]]:
+    return [(row.change_kind, [(item.field, item.before, item.after) for item in row.changes])
+            for row in model.versions(_principal(), TENANT_A, LISTING)]
+
+
+def test_native_revisions_give_photo_and_value_history_with_the_applied_correction() -> None:
+    first = _revision([_photo(SHA_A)])
+    first["effective_values"] |= {"rent": 58000, "areaPing": 23.5, "listingStatus": "active"}
+    second = _revision([_photo(SHA_B)], revision=REVISION_2, no=2, at="2026-12-04T00:00:00Z")
+    second["effective_values"] |= {"rent": 61000, "areaPing": 23.5, "listingStatus": "removed"}
+    correction = _correction([_photo(SHA_B)], at="2026-12-04T00:00:00Z")
+    model = _persisted(native={"revisions": [second, first], "corrections": [correction]})
+
+    current = model.current(_principal(), TENANT_A, LISTING)
+
+    assert (current.version.kind, current.version.correction_id) == (PhotoVersionKind.MANUAL_CORRECTION, CORRECTION_1)
+    assert [item.version.kind for item in model.history(_principal(), TENANT_A, LISTING)] == [
+        PhotoVersionKind.PUBLISHED_REVISION, PhotoVersionKind.PUBLISHED_REVISION, PhotoVersionKind.MANUAL_CORRECTION]
+    assert _changes(model) == [
+        ("CREATED", [("address", None, "台北市"), ("rent", None, 58000), ("areaPing", None, 23.5),
+                     ("listingStatus", None, "active")]),
+        ("CONTENT_CHANGED", [("rent", 58000, 61000), ("listingStatus", "active", "removed")]),
+    ]
+
+
+def test_native_restricted_correction_hides_the_value_its_revision_published() -> None:
+    revision = _revision([_photo(SHA_B)])
+    revision["effective_values"]["rent"] = 61000
+    at = revision["created_at"]
+    rent = {**_correction(61000, at=at, classification="RESTRICTED"), "field_path": "rent"}
+    photos = _correction([_photo(SHA_B)], at=at, classification="RESTRICTED")
+    model = _persisted(native={"revisions": [revision], "corrections": [rent, photos]})
+
+    current = model.current(_principal(), TENANT_A, LISTING)
+    change = next(item for item in model.versions(_principal(), TENANT_A, LISTING)[0].changes if item.masked)
+
+    assert (current.status, current.reason, current.photos) == (PhotoStatus.NO_PHOTO, "PHOTO_FIELD_MASKED", ())
+    assert (change.field, change.before, change.after) == ("rent", None, None)
+
+
+def _operator_intake(photos: Any, *events: dict[str, Any], corrected: Any = None, **overrides: Any) -> dict[str, Any]:
+    return {"id": "intake-1", "tenantId": TENANT_A, "snapshotId": SNAPSHOT_1, "auditEvents": list(events),
+            "parsedFields": {"rent": {"normalizedValue": 58000, "correctedValue": None},
+                             "photos": {"normalizedValue": photos, "correctedValue": corrected}}, **overrides}
+
+
+def _event(name: str, at: str, action: str, **metadata: Any) -> dict[str, Any]:
+    return {"id": name, "occurredAt": f"2026-12-0{at}T00:00:00Z", "action": action, "metadata": metadata}
+
+
+def _decided(name: str, at: str, kind: str = "create") -> dict[str, Any]:
+    return _event(name, at, f"intake.decide.{kind}", targetListingId=LISTING)
+
+
+def _corrected(name: str, at: str, value: Any) -> dict[str, Any]:
+    return _event(name, at, "intake.correct", beforeAfter=[{"field": "photos", "before": None, "after": value}])
+
+
+def test_operator_correction_counts_only_from_the_decision_that_published_it() -> None:
+    waiting = _operator_intake([_photo(SHA_A)], _decided("AUD-1", "1"), _corrected("AUD-2", "2", [_photo(SHA_B)]),
+                               corrected=[_photo(SHA_B)])
+    published = {**waiting, "auditEvents": [*waiting["auditEvents"], _decided("AUD-3", "3", "revise")]}
+
+    before = _persisted(intakes=[waiting]).current(_principal(), TENANT_A, LISTING)
+    history = _persisted(intakes=[published]).history(_principal(), TENANT_A, LISTING)
+
+    assert (before.version.audit_event_id, before.photos[0].content_sha256) == ("AUD-1", SHA_A)
+    assert [(row.version.kind.value, row.version.audit_event_id, row.photos[0].content_sha256) for row in history] == [
+        ("PUBLISHED_REVISION", "AUD-1", SHA_A),
+        ("PUBLISHED_REVISION", "AUD-3", SHA_B),
+        ("MANUAL_CORRECTION", "AUD-2", SHA_B),
+    ]
+
+
+def test_retry_after_the_decision_makes_the_old_version_unprovable_not_rewritten() -> None:
+    model = _persisted(intakes=[_operator_intake(
+        [_photo(SHA_C)], _decided("AUD-1", "1"), _event("AUD-2", "2", "intake.retry"))])
+
+    current = model.current(_principal(), TENANT_A, LISTING)
+    version = model.versions(_principal(), TENANT_A, LISTING)[0]
+
+    assert (current.status, current.reason, current.photos) == (PhotoStatus.NO_PHOTO, "PHOTO_VERSION_UNAVAILABLE", ())
+    assert current.version.source_snapshot_id is None
+    assert (version.unavailable_reason, version.changes) == ("VERSION_VALUES_UNAVAILABLE", ())
+
+
+def test_operator_history_ignores_other_tenants_other_listings_and_undecided_intakes() -> None:
+    foreign = _operator_intake([_photo(SHA_A)], _decided("AUD-1", "1"), tenantId=TENANT_B)
+    other = _operator_intake([_photo(SHA_A)], _event("AUD-2", "1", "intake.decide.create", targetListingId=OTHER_LISTING))
+    rejected = _operator_intake([_photo(SHA_A)], _decided("AUD-3", "1", "reject"))
+
+    model = _persisted(intakes=[foreign, other, rejected])
+
+    assert model.history(_principal(), TENANT_A, LISTING) == ()
+    assert model.versions(_principal(), TENANT_A, LISTING) == ()
+
+
+def test_confirmed_duplicate_adds_its_own_source_photo_without_changing_values() -> None:
+    first = _operator_intake([_photo(SHA_A)], _decided("AUD-1", "1"))
+    silent = _operator_intake(None, _decided("AUD-2", "2", "duplicate"), snapshotId=SNAPSHOT_2)
+    newer = _operator_intake([_photo(SHA_B)], _decided("AUD-3", "3", "duplicate"), snapshotId=SNAPSHOT_2)
+    model = _persisted(intakes=[first, silent, newer])
+
+    assert [(row.version.kind.value, row.photos[0].content_sha256)
+            for row in model.history(_principal(), TENANT_A, LISTING)] == [
+        ("PUBLISHED_REVISION", SHA_A), ("SOURCE_SNAPSHOT", SHA_B)]
+    assert _changes(model) == [("CREATED", [("rent", None, 58000)]), ("DUPLICATE_CONFIRMED", []),
+                               ("DUPLICATE_CONFIRMED", [])]
+
+
+def test_archive_and_merge_appear_as_status_changes_without_naming_the_other_listing() -> None:
+    model = _persisted(audit_events=[
+        {"id": "AUD-NET-1", "occurredAt": "2026-12-05T00:00:00Z", "action": "listing.merge", "targetId": OTHER_LISTING,
+         "metadata": {"sourceListingId": LISTING, "targetListingId": OTHER_LISTING,
+                      "before": {"sourceStatus": "watching"}, "after": {"sourceStatus": "duplicate"}}},
+        {"id": "AUD-NET-2", "occurredAt": "2026-12-06T00:00:00Z", "action": "listing.archive", "targetId": LISTING,
+         "metadata": {"before": {"status": "duplicate"}, "after": {"status": "archived"}}},
+        {"id": "AUD-NET-3", "occurredAt": "2026-12-06T00:00:00Z", "action": "listing.archive",
+         "targetId": OTHER_LISTING, "metadata": {"before": {"status": "new"}, "after": {"status": "archived"}}},
+    ])
+
+    assert _changes(model) == [("MERGED", [("status", "watching", "duplicate")]),
+                               ("ARCHIVED", [("status", "duplicate", "archived")])]
+    assert OTHER_LISTING not in str([row.to_dict() for row in model.versions(_principal(), TENANT_A, LISTING)])
