@@ -1189,6 +1189,26 @@ run_migration_compatibility_gate() {
       "${probes[@]}" --correlation-id "${correlation}" --output "${MIGRATION_COMPAT_REPORT}"
   fi
 }
+
+# The old scheduler and worker must not touch the database while it migrates.
+# Both snapshots are recorded and ROLLBACK_ARMED is set, so from here any
+# failure restores each trigger to its recorded target and state (a trigger
+# that was PAUSED stays PAUSED). The triggers then stay paused until this
+# release passes its live gate.
+#
+# Wait bound: an execution ends after at most task-timeout x (1 + max-retries).
+# The worker job this script deploys sets the longer one, 900s x 4 = 3600s (the
+# scheduler's is 600s x 1), plus 300s for container starts between attempts.
+# Past the bound the release fails before the migration job runs.
+OLD_EXECUTION_WAIT_SECONDS=3900
+OLD_EXECUTION_POLL_SECONDS=30
+echo "Pausing the scheduler and worker triggers before the migration..."
+SCHEDULER_ROLLBACK_ARMED=true
+pause_scheduler_trigger "${SCHEDULER_SCHEDULE_NAME}"
+pause_scheduler_trigger "${WORKER_SCHEDULE_NAME}"
+wait_for_trigger_jobs_idle "${OLD_EXECUTION_WAIT_SECONDS}" "${OLD_EXECUTION_POLL_SECONDS}" \
+  "${SCHEDULER_SCHEDULE_NAME}" "${SCHEDULER_TRIGGER_SNAPSHOT}" \
+  "${WORKER_SCHEDULE_NAME}" "${WORKER_TRIGGER_SNAPSHOT}"
 run_migration_compatibility_gate
 
 echo "Deploying immutable API candidate without production traffic..."
@@ -1298,9 +1318,6 @@ fi
 # same-minute scheduler idempotency replay may legitimately leave no new work.
 # Wrapper exit codes make retry-queued work retryable by Cloud Run and make
 # FAILED/CANCELLED/DLQ non-zero.
-SCHEDULER_ROLLBACK_ARMED=true
-pause_scheduler_trigger "${SCHEDULER_SCHEDULE_NAME}"
-pause_scheduler_trigger "${WORKER_SCHEDULE_NAME}"
 execute_job "scheduler" "${SCHEDULER_CANDIDATE_JOB}"
 execute_job "worker" "${WORKER_CANDIDATE_JOB}" \
   --args="product_ops/deployment/cloud_run_job_entrypoint.py,worker,--max-jobs,1"
