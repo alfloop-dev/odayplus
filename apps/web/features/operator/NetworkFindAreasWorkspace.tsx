@@ -87,6 +87,7 @@ import type { RebalancePanelProps } from "./network/RebalancePanel";
 import { createNetPlanBuilderApi } from "./network/netplanBuilderClient";
 import { createSurveyAssignmentApi, type SurveyTarget } from "./network/surveyAssignmentClient";
 import { createSurveyEvidenceApi } from "./network/surveyEvidenceClient";
+import { createListingHistoryReader } from "./network/listingHistoryClient";
 import { SurveyAssignmentDialog } from "./network/SurveyAssignmentDialog";
 import { parseHeatZoneSelection } from "./network/heatZoneNavigation";
 import {
@@ -2031,6 +2032,17 @@ export function NetworkFindAreasWorkspace({
     } };
   }, [NETWORK_OPERATOR_HEADERS, navigationContextKey, navigationLocationKey, fixturesAllowed]);
 
+  // Rebuilt with every accepted Network snapshot, so a refresh, decision or
+  // permission change re-reads the selected listing instead of keeping its photos.
+  const listingHistoryReader = useMemo(() => {
+    if (networkSnapshot?.source !== "api") return null;
+    const context = navigationContext.current;
+    const locationVersion = navigationLocation.current.version;
+    return createListingHistoryReader(NETWORK_OPERATOR_HEADERS, () =>
+      context === navigationContext.current && locationVersion === navigationLocation.current.version
+        && navigationLocation.current.mounted ? snapshotReadGuard() : async () => false, fetchImpl);
+  }, [NETWORK_OPERATOR_HEADERS, navigationContextKey, navigationLocationKey, networkSnapshot, fetchImpl]);
+
   const netPlanBuilderApi = useMemo(() => {
     const context = navigationContext.current;
     const locationVersion = navigationLocation.current.version;
@@ -2885,6 +2897,7 @@ export function NetworkFindAreasWorkspace({
       activeRoleId={activeRoleId}
       busyListingId={busyListingId}
       canonicalIntakeReadContext={nativeCommandContext ?? undefined}
+      historyReader={listingHistoryReader}
       intakeKind={parseUrlState(searchParams).intakeKind}
       intakeDetailOpen={intakeDetailOpen}
       listings={listingsEffective}
