@@ -598,6 +598,31 @@ def mask_listing(principal: Principal, listing: dict[str, Any]) -> dict[str, Any
     return masked
 
 
+def mask_listing_history(principal: Principal, history: dict[str, Any]) -> dict[str, Any]:
+    """Apply the ``mask_listing`` classes to a listing's photo and value history.
+
+    A photo reference is source evidence, like ``rawSnapshot``.
+    """
+    clearance = principal.scope.clearance if principal.authenticated else DataClassification.PUBLIC
+    if clearance >= DataClassification.CONFIDENTIAL:
+        return history
+    states = [history["photos"]["current"], *history["photos"]["history"]]
+    states = [{**state, "photos": [{**photo, "objectUri": None} for photo in state["photos"]]} for state in states]
+    versions = history["versions"]
+    if clearance < DataClassification.INTERNAL:
+        versions = [{**version, "changes": [
+            {**change, "before": None, "after": None, "masked": True}
+            if change["field"] in ("address", "rent", "areaPing", "floor") else change
+            for change in version["changes"]
+        ]} for version in versions]
+    return {**history, "photos": {"current": states[0], "history": states[1:]}, "versions": versions}
+
+
+def can_read_listing_photo_content(principal: Principal) -> bool:
+    """Photo bytes carry the same class as the reference ``mask_listing_history`` withholds."""
+    return principal.authenticated and principal.scope.clearance >= DataClassification.CONFIDENTIAL
+
+
 def mask_intake(principal: Principal, intake: dict[str, Any]) -> dict[str, Any]:
     """Mask fields based on principal clearance and field classification."""
     clearance = principal.scope.clearance if principal.authenticated else DataClassification.PUBLIC
@@ -652,12 +677,12 @@ def mask_intake(principal: Principal, intake: dict[str, Any]) -> dict[str, Any]:
 
             # Decide if this field is sensitive based on its name
             # INTERNAL: address, rent, areaPing, floor
-            # CONFIDENTIAL: coordinates, rawSnapshot, brokerCompany, contactEmail
+            # CONFIDENTIAL: coordinates, rawSnapshot, brokerCompany, contactEmail, photos
             # RESTRICTED: contactPhone, brokerEmail, privateNotes
             field_class = DataClassification.PUBLIC
             if key in ("address", "rent", "areaPing", "floor"):
                 field_class = DataClassification.INTERNAL
-            elif key in ("coordinates", "rawSnapshot", "brokerCompany", "contactEmail"):
+            elif key in ("coordinates", "rawSnapshot", "brokerCompany", "contactEmail", "photos"):
                 field_class = DataClassification.CONFIDENTIAL
             elif key in ("contactPhone", "brokerEmail", "privateNotes"):
                 field_class = DataClassification.RESTRICTED

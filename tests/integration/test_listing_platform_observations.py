@@ -13,11 +13,20 @@ Acceptance criteria:
 
 from __future__ import annotations
 
+import hashlib
+from collections.abc import Iterator
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+from fastapi import FastAPI, Request
+from fastapi.testclient import TestClient
 
+from apps.api.app.routes.operator_modules.network_listings import (
+    create_network_listings_sub_router,
+)
 from modules.external_data.application.assisted_intake import (
     RetrievalResult,
     effective_fields,
@@ -54,6 +63,8 @@ from modules.listing.domain.models import (
 )
 from modules.listing.infrastructure.repositories import InMemoryListingRepository
 from modules.listing.tests.test_promotion_candidate_gate import _ExplicitTestDispatcher
+from modules.opsboard.application import network_listings
+from modules.opsboard.application.network_listings import NetworkListingService
 from packages.oday_data_product_contracts_client.models.property_observation import (
     BenchmarkFallbackLevel,
     ListingStatus,
@@ -64,8 +75,16 @@ from packages.oday_data_product_contracts_client.models.property_observation imp
     PropertyTier,
     RentBenchmark,
 )
-from shared.auth import Principal, Role, Scope
+from shared.auth import DataClassification, Principal, Role, Scope
 from shared.domain.models import AddressLocation, Listing
+from shared.infrastructure.object_store.client import InMemoryObjectStore
+from shared.infrastructure.persistence.document_store import SqliteDocumentStore
+from shared.infrastructure.persistence.engine import SqliteEngine
+from shared.infrastructure.persistence.operator_domains import TenantScopedDocumentStore
+from shared.infrastructure.persistence.operator_network_listings import (
+    DurableAssistedIntakeRepository,
+)
+from shared.infrastructure.persistence.repositories import DurableListingRepository
 
 # ---------------------------------------------------------------------------
 # Fixtures & Sample Platform Data
@@ -675,3 +694,297 @@ def test_platform_bridge_selects_matching_observation_from_multi_item_document()
         principal=principal,
     )
     assert missing is None
+
+
+# ---------------------------------------------------------------------------
+# Listing Radar photo and update history over HTTP and a reopened database
+# (ODP-LISTING-RADAR-PHOTOS-HISTORY-261221). Photos and sources are synthetic:
+# no current source parser emits a photo field.
+# ---------------------------------------------------------------------------
+
+RADAR_TENANT = "00000000-0000-0000-0000-000000000001"
+RADAR_OTHER_TENANT = "00000000-0000-0000-0000-000000000002"
+RADAR_REVIEWER = "00000000-0000-0000-0000-000000000101"
+RADAR_STAFF = "00000000-0000-0000-0000-000000000102"
+RADAR_SUBMITTER = "00000000-0000-0000-0000-000000000103"
+JPEG_A, JPEG_B, JPEG_C = (b"\xff\xd8\xff" + mark * 64 for mark in (b"a", b"b", b"c"))
+
+
+def _digest(content: bytes) -> str:
+    return hashlib.sha256(content).hexdigest()
+
+
+def _radar_principal(subject: str = RADAR_REVIEWER, role: Role = Role.SITE_REVIEWER, tenant: str = RADAR_TENANT,
+                     clearance: DataClassification = DataClassification.CONFIDENTIAL) -> Principal:
+    return Principal(subject_id=subject, roles=frozenset({role}), authenticated=True,
+                     scope=Scope(tenant_id=tenant, clearance=clearance))
+
+
+class _Radar:
+    """The actual routes and service over one SQLite file that can be reopened."""
+
+    def __init__(self, path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.path, self.engine = path, SqliteEngine(path)
+        self.objects = InMemoryObjectStore()
+        self.principal = _radar_principal()
+        self.writes = 0
+        clock = iter(f"2026-12-01T00:00:{second:02d}Z" for second in range(60))
+        monkeypatch.setattr(network_listings, "_now", lambda: next(clock))
+        monkeypatch.setattr(NetworkListingService, "_get_snapshot_service",
+                            lambda _self: SimpleNamespace(object_store=self.objects))
+        app = FastAPI()
+
+        @app.middleware("http")
+        async def bind(request: Request, call_next: Any) -> Any:
+            request.state.operator_principal = self.principal
+            return await call_next(request)
+
+        app.include_router(create_network_listings_sub_router(
+            None, require_view_permission_fn=lambda: None, require_write_permission_fn=lambda: None,
+            service_resolver=lambda _request: self.service(self.principal.tenant_id)))
+        self.client = TestClient(app)
+
+    def service(self, tenant: str) -> NetworkListingService:
+        store = TenantScopedDocumentStore(SqliteDocumentStore(self.engine), tenant)
+        return NetworkListingService(listing_repository=DurableListingRepository(store),
+                                     intake_repository=DurableAssistedIntakeRepository(store),
+                                     seed_fixtures=False, tenant_id=tenant)
+
+    def reopen(self) -> None:
+        self.engine.close()
+        self.engine = SqliteEngine(self.path)
+
+    def photo(self, content: bytes, *, tenant: str = RADAR_TENANT, **extra: Any) -> dict[str, Any]:
+        key = f"tenants/{tenant}/listing-photos/{_digest(content)}.jpg"
+        uri = f"gs://taiwan-snapshots/{key}"
+        if key not in self.objects._objects.get("taiwan-snapshots", {}):
+            self.objects.upload_object(tenant, "taiwan-snapshots", key, content, "image/jpeg")
+        return {"object_uri": uri, "content_sha256": _digest(content), **extra}
+
+    def submit(self, number: int, photos: Any = None, *, target: str | None = None, rent: float = 58000,
+               tenant: str = RADAR_TENANT, address: str = "台北市信義區松仁路96號", source: str = "a") -> str:
+        """Persist one parsed source update as the intake worker leaves it."""
+        url = f"https://example.invalid/listing/{source}"
+        values = {"providerListingId": f"provider-listing-{source}", "address": address, "rent": rent,
+                  "areaPing": 23.25, "floor": "1F", "listingStatus": "active"}
+        if photos is not None:
+            values["photos"] = photos
+        store = TenantScopedDocumentStore(SqliteDocumentStore(self.engine), tenant)
+        intake_id = f"00000000-0000-0000-0000-00000000020{number}"
+        DurableAssistedIntakeRepository(store).save_intake({
+            "id": intake_id, "tenantId": tenant, "sourceId": f"provider-{source}", "heatZoneId": None,
+            "originalUrl": url, "canonicalUrl": url,
+            "snapshotId": f"snapshot-{number}", "stage": "NEEDS_REVIEW", "auditEvents": [], "version": 1,
+            "submitter": RADAR_SUBMITTER, "owner": RADAR_SUBMITTER,
+            "matchResult": {"outcome": "REVISION", "targetListingId": target} if target else None,
+            "parsedFields": {key: {"normalizedValue": value, "correctedValue": None} for key, value in values.items()},
+        })
+        return intake_id
+
+    def write(self, intake_id: str, command: str, **body: Any) -> dict[str, Any]:
+        self.writes += 1
+        version = self.service(self.principal.tenant_id).get_intake(intake_id)["version"]
+        response = self.client.post(f"/network-listings/intake/{intake_id}/{command}", json={
+            "reason": "Recorded source evidence reviewed", "riskSummary": "Listing values will change",
+            "riskAcknowledged": True, **body,
+        }, headers={"Idempotency-Key": f"radar-{self.writes}", "X-Correlation-Id": f"radar-{self.writes}",
+                    "If-Match": f'W/"{version}"'})
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    def create(self, number: int, photos: Any = None, **values: Any) -> str:
+        decided = self.write(self.submit(number, photos, **values), "decide", action="create")
+        return decided["matchResult"]["targetListingId"]
+
+    def history(self, listing_id: str) -> dict[str, Any]:
+        response = self.client.get(f"/network-listings/listings/{listing_id}/history")
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    def content(self, listing_id: str, content: bytes) -> Any:
+        return self.client.get(f"/network-listings/listings/{listing_id}/photos/{_digest(content)}")
+
+
+@pytest.fixture
+def radar(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Radar]:
+    value = _Radar(tmp_path / "radar.sqlite3", monkeypatch)
+    try:
+        yield value
+    finally:
+        value.engine.close()
+
+
+def test_radar_history_reads_back_source_updates_and_manual_photo_after_reopen(radar: _Radar) -> None:
+    listing_id = radar.create(1, [radar.photo(JPEG_A)])
+    radar.write(radar.submit(2, [radar.photo(JPEG_B)], target=listing_id, rent=61000), "decide", action="revise")
+    supplement = radar.submit(3, None, target=listing_id, rent=61000)
+    corrected = radar.write(supplement, "correct", fields={"photos": [radar.photo(JPEG_C)]})
+    # A saved supplement is not published until a reviewer decides on it.
+    assert radar.history(listing_id)["photos"]["current"]["photos"][0]["contentSha256"] == _digest(JPEG_B)
+    # The correction re-ran matching; the reviewer names the listing it belongs to.
+    radar.write(supplement, "decide", action="revise", targetListingId=listing_id)
+    before = radar.history(listing_id)
+
+    radar.reopen()
+    after = radar.history(listing_id)
+
+    assert after == before
+    assert [(row["version"]["kind"], row["version"]["sourceSnapshotId"], row["photos"][0]["contentSha256"])
+            for row in after["photos"]["history"]] == [
+        ("PUBLISHED_REVISION", "snapshot-1", _digest(JPEG_A)),
+        ("PUBLISHED_REVISION", "snapshot-2", _digest(JPEG_B)),
+        ("PUBLISHED_REVISION", "snapshot-3", _digest(JPEG_C)),
+        ("MANUAL_CORRECTION", "snapshot-3", _digest(JPEG_C)),
+    ]
+    assert after["photos"]["current"]["version"]["auditEventId"] == corrected["auditEvents"][-1]["id"]
+    assert [(row["changeKind"], [(item["field"], item["before"], item["after"]) for item in row["changes"]])
+            for row in after["versions"]] == [
+        ("CREATED", [("address", None, "台北市信義區松仁路96號"), ("rent", None, 58000), ("areaPing", None, 23.25),
+                     ("floor", None, "1F"), ("listingStatus", None, "active")]),
+        ("CONTENT_CHANGED", [("rent", 58000, 61000)]),
+        ("CONTENT_CHANGED", []),
+    ]
+    # Three source updates of one object stay one listing, not three.
+    assert [row["id"] for row in radar.client.get("/network-listings").json()["listings"]] == [listing_id]
+    served = radar.content(listing_id, JPEG_C)
+    assert (served.status_code, served.content, served.headers["content-type"]) == (200, JPEG_C, "image/jpeg")
+    assert served.headers["x-content-sha256"] == _digest(JPEG_C)
+    assert (served.headers["cache-control"], served.headers["x-content-type-options"]) == ("private, no-store", "nosniff")
+    # Only the current photo is served; superseded ones stay in the history.
+    assert radar.content(listing_id, JPEG_A).status_code == 404
+
+
+@pytest.mark.parametrize(("disposition", "status", "label", "content_status"), [
+    ("USABLE", "HAS_PHOTO", "有圖", 200),
+    (None, "NO_PHOTO", "無圖", 404),
+    ("REJECTED", "REJECTED", "拒用", 404),
+    ("INVALIDATED", "INVALIDATED", "失效", 404),
+])
+def test_radar_shows_four_photo_states_and_serves_only_a_usable_photo(
+    radar: _Radar, disposition: str | None, status: str, label: str, content_status: int,
+) -> None:
+    listing_id = radar.create(1, [radar.photo(JPEG_A, disposition=disposition)] if disposition else None)
+
+    current = radar.history(listing_id)["photos"]["current"]
+
+    assert (current["status"], current["label"]) == (status, label)
+    assert current["version"]["sourceSnapshotId"] == "snapshot-1"
+    assert radar.content(listing_id, JPEG_A).status_code == content_status
+
+
+def test_radar_stops_serving_a_photo_once_its_source_is_quarantined(radar: _Radar) -> None:
+    intake_id = radar.submit(1, [radar.photo(JPEG_A)])
+    listing_id = radar.write(intake_id, "decide", action="create")["matchResult"]["targetListingId"]
+    assert radar.content(listing_id, JPEG_A).status_code == 200
+
+    radar.write(intake_id, "decide", action="quarantine")
+    radar.reopen()
+
+    history = radar.history(listing_id)
+    assert [row["status"] for row in history["photos"]["history"]] == ["HAS_PHOTO", "INVALIDATED"]
+    assert history["photos"]["current"]["reason"] == "PHOTO_SOURCE_WITHDRAWN"
+    assert [row["changeKind"] for row in history["versions"]] == ["CREATED", "SOURCE_WITHDRAWN"]
+    assert radar.content(listing_id, JPEG_A).status_code == 404
+
+
+@pytest.mark.parametrize("action", ["quarantine", "reject"])
+@pytest.mark.parametrize("rematched", [False, True], ids=["matches-nothing", "matches-another-listing"])
+def test_radar_withdraws_the_photo_of_a_source_that_was_corrected_away_from_the_listing(
+    radar: _Radar, action: str, rematched: bool,
+) -> None:
+    elsewhere = {"address": "高雄市左營區博愛二路777號", "rent": 91000}
+    listing_id = radar.create(1, [radar.photo(JPEG_A)])
+    other_id = radar.create(3, [radar.photo(JPEG_C)], source="c", **elsewhere) if rematched else None
+    intake_id = radar.submit(2, [radar.photo(JPEG_B)], source="b", address="信義松仁路九十六號店面")
+    radar.write(intake_id, "decide", action="revise", targetListingId=listing_id)
+    assert radar.content(listing_id, JPEG_B).status_code == 200
+    other_before = radar.history(other_id) if other_id else None
+
+    corrected = radar.write(intake_id, "correct", fields={**elsewhere, "floor": "1F" if rematched else "9F"})
+    # A correction alone publishes nothing and withdraws nothing.
+    assert corrected["matchResult"]["targetListingId"] == other_id
+    assert radar.content(listing_id, JPEG_B).status_code == 200
+    withdrawn = radar.write(intake_id, "decide", action=action)
+    radar.reopen()
+
+    assert withdrawn["auditEvents"][-1]["metadata"]["targetListingId"] == other_id
+    history = radar.history(listing_id)
+    assert [row["status"] for row in history["photos"]["history"]] == ["HAS_PHOTO", "HAS_PHOTO", "INVALIDATED"]
+    current = history["photos"]["current"]
+    assert (current["reason"], current["version"]["sourceSnapshotId"], current["version"]["auditEventId"]) == (
+        "PHOTO_SOURCE_WITHDRAWN", "snapshot-2", withdrawn["auditEvents"][-1]["id"])
+    assert [row["changeKind"] for row in history["versions"]] == ["CREATED", "CONTENT_CHANGED", "SOURCE_WITHDRAWN"]
+    assert [radar.content(listing_id, photo).status_code for photo in (JPEG_A, JPEG_B)] == [404, 404]
+    if other_id:
+        # The listing it was last matched to never used this source.
+        assert radar.history(other_id) == other_before
+        assert radar.content(other_id, JPEG_C).status_code == 200
+
+
+@pytest.mark.parametrize("published_by", ["revise", "duplicate"])
+def test_radar_withdraws_the_photo_when_a_retry_is_quarantined_by_source_policy(
+    radar: _Radar, published_by: str,
+) -> None:
+    listing_id = radar.create(1, [radar.photo(JPEG_A)])
+    intake_id = radar.submit(2, [radar.photo(JPEG_B)], target=listing_id)
+    radar.write(intake_id, "decide", action=published_by)
+    assert radar.content(listing_id, JPEG_B).status_code == 200
+
+    # The host of this synthetic source is not registered, so policy fails closed.
+    retried = radar.write(intake_id, "retry")
+    radar.reopen()
+
+    assert (retried["stage"], retried["auditEvents"][-1]["action"]) == ("QUARANTINED", "intake.retry")
+    photos = radar.history(listing_id)["photos"]
+    assert [row["status"] for row in photos["history"]] == ["HAS_PHOTO", "HAS_PHOTO", "INVALIDATED"]
+    assert (photos["current"]["reason"], photos["current"]["version"]["auditEventId"]) == (
+        "PHOTO_SOURCE_WITHDRAWN", retried["auditEvents"][-1]["id"])
+    assert [radar.content(listing_id, photo).status_code for photo in (JPEG_A, JPEG_B)] == [404, 404]
+
+
+def test_radar_photo_and_history_of_another_tenant_are_not_readable(radar: _Radar) -> None:
+    listing_id = radar.create(1, [radar.photo(JPEG_A)])
+    own_missing = radar.client.get(f"/network-listings/listings/{RADAR_STAFF}/history")
+
+    radar.principal = _radar_principal(tenant=RADAR_OTHER_TENANT)
+    foreign = radar.client.get(f"/network-listings/listings/{listing_id}/history")
+    assert foreign.status_code == own_missing.status_code == 404
+    assert foreign.json()["detail"] == own_missing.json()["detail"].replace(RADAR_STAFF, listing_id)
+    assert radar.content(listing_id, JPEG_A).status_code == 404
+
+    # Naming another tenant's object from an own listing does not open it either.
+    borrowed = radar.create(2, [radar.photo(JPEG_A)], tenant=RADAR_OTHER_TENANT)
+    assert radar.history(borrowed)["photos"]["current"]["status"] == "HAS_PHOTO"
+    refused = radar.content(borrowed, JPEG_A)
+    assert (refused.status_code, refused.json()["detail"]) == (404, "LISTING_PHOTO_NOT_FOUND")
+
+
+def test_radar_history_follows_the_list_visibility_and_clearance(radar: _Radar) -> None:
+    listing_id = radar.create(1, [radar.photo(JPEG_A)])
+
+    radar.principal = _radar_principal(RADAR_STAFF, Role.EXPANSION_USER)
+    assert radar.client.get("/network-listings").json()["listings"] == []
+    assert radar.client.get(f"/network-listings/listings/{listing_id}/history").status_code == 404
+    assert radar.content(listing_id, JPEG_A).status_code == 404
+
+    radar.principal = _radar_principal(clearance=DataClassification.PUBLIC)
+    masked = radar.history(listing_id)
+    assert masked["photos"]["current"]["photos"][0]["objectUri"] is None
+    assert {row["field"]: (row["after"], row["masked"]) for row in masked["versions"][0]["changes"]} == {
+        "address": (None, True), "rent": (None, True), "areaPing": (None, True), "floor": (None, True),
+        "listingStatus": ("active", False)}
+    assert radar.content(listing_id, JPEG_A).status_code == 403
+
+
+def test_radar_photo_that_no_longer_matches_its_record_is_refused(radar: _Radar) -> None:
+    altered, page, removed = radar.photo(JPEG_A), radar.photo(b"<html>not an image</html>"), radar.photo(JPEG_C)
+    listing_id = radar.create(1, [altered, page, removed])
+    stored = radar.objects._objects["taiwan-snapshots"]
+    stored[altered["object_uri"].split("/", 3)[3]]["data"] = JPEG_B
+    radar.objects.delete_object(RADAR_TENANT, removed["object_uri"])
+
+    assert [(response.status_code, response.json()["detail"]) for response in (
+        radar.content(listing_id, JPEG_A), radar.content(listing_id, b"<html>not an image</html>"),
+        radar.content(listing_id, JPEG_C))] == [
+        (502, "LISTING_PHOTO_CONTENT_MISMATCH"), (502, "LISTING_PHOTO_TYPE_UNSUPPORTED"),
+        (404, "LISTING_PHOTO_NOT_FOUND")]
