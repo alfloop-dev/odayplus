@@ -10094,6 +10094,180 @@
         "title": "ListingConfirmation",
         "type": "object"
       },
+      "ListingFieldChangeResponse": {
+        "properties": {
+          "after": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "After"
+          },
+          "before": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Before"
+          },
+          "correctionRef": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Correctionref"
+          },
+          "field": {
+            "title": "Field",
+            "type": "string"
+          },
+          "masked": {
+            "default": false,
+            "title": "Masked",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "field"
+        ],
+        "title": "ListingFieldChangeResponse",
+        "type": "object"
+      },
+      "ListingHistoryResponse": {
+        "description": "Photo status and published changes of one listing, oldest first.",
+        "properties": {
+          "listingId": {
+            "title": "Listingid",
+            "type": "string"
+          },
+          "photos": {
+            "$ref": "#/components/schemas/ListingPhotoRecordResponse"
+          },
+          "tenantId": {
+            "title": "Tenantid",
+            "type": "string"
+          },
+          "versions": {
+            "items": {
+              "$ref": "#/components/schemas/ListingVersionResponse"
+            },
+            "title": "Versions",
+            "type": "array"
+          }
+        },
+        "required": [
+          "tenantId",
+          "listingId",
+          "photos",
+          "versions"
+        ],
+        "title": "ListingHistoryResponse",
+        "type": "object"
+      },
+      "ListingHistoryVersionRef": {
+        "description": "The existing record behind one history entry.",
+        "properties": {
+          "auditEventId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Auditeventid"
+          },
+          "correctionId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Correctionid"
+          },
+          "kind": {
+            "enum": [
+              "SOURCE_SNAPSHOT",
+              "PUBLISHED_REVISION",
+              "MANUAL_CORRECTION",
+              "LISTING_STATUS"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "listingRevisionId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Listingrevisionid"
+          },
+          "parserRunId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parserrunid"
+          },
+          "revisionNo": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Revisionno"
+          },
+          "sourceSnapshotId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sourcesnapshotid"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "title": "ListingHistoryVersionRef",
+        "type": "object"
+      },
       "ListingImportPayload": {
         "properties": {
           "records": {
@@ -10171,6 +10345,147 @@
           "expected_correction_versions"
         ],
         "title": "ListingInputBinding",
+        "type": "object"
+      },
+      "ListingPhotoRecordResponse": {
+        "properties": {
+          "current": {
+            "$ref": "#/components/schemas/ListingPhotoStateResponse"
+          },
+          "history": {
+            "items": {
+              "$ref": "#/components/schemas/ListingPhotoStateResponse"
+            },
+            "title": "History",
+            "type": "array"
+          }
+        },
+        "required": [
+          "current",
+          "history"
+        ],
+        "title": "ListingPhotoRecordResponse",
+        "type": "object"
+      },
+      "ListingPhotoReference": {
+        "properties": {
+          "contentSha256": {
+            "title": "Contentsha256",
+            "type": "string"
+          },
+          "disposition": {
+            "enum": [
+              "USABLE",
+              "REJECTED",
+              "INVALIDATED"
+            ],
+            "title": "Disposition",
+            "type": "string"
+          },
+          "objectUri": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null when the caller's clearance does not cover photo sources.",
+            "title": "Objecturi"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          }
+        },
+        "required": [
+          "objectUri",
+          "contentSha256",
+          "disposition"
+        ],
+        "title": "ListingPhotoReference",
+        "type": "object"
+      },
+      "ListingPhotoStateResponse": {
+        "properties": {
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "listingId": {
+            "title": "Listingid",
+            "type": "string"
+          },
+          "photos": {
+            "items": {
+              "$ref": "#/components/schemas/ListingPhotoReference"
+            },
+            "title": "Photos",
+            "type": "array"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "recordedAt": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Recordedat"
+          },
+          "status": {
+            "enum": [
+              "HAS_PHOTO",
+              "NO_PHOTO",
+              "REJECTED",
+              "INVALIDATED"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "tenantId": {
+            "title": "Tenantid",
+            "type": "string"
+          },
+          "version": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ListingHistoryVersionRef"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "tenantId",
+          "listingId",
+          "status",
+          "label",
+          "photos"
+        ],
+        "title": "ListingPhotoStateResponse",
         "type": "object"
       },
       "ListingPlan": {
@@ -10453,6 +10768,47 @@
         ],
         "title": "ListingState",
         "type": "string"
+      },
+      "ListingVersionResponse": {
+        "properties": {
+          "changeKind": {
+            "title": "Changekind",
+            "type": "string"
+          },
+          "changes": {
+            "items": {
+              "$ref": "#/components/schemas/ListingFieldChangeResponse"
+            },
+            "title": "Changes",
+            "type": "array"
+          },
+          "recordedAt": {
+            "title": "Recordedat",
+            "type": "string"
+          },
+          "unavailableReason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Unavailablereason"
+          },
+          "version": {
+            "$ref": "#/components/schemas/ListingHistoryVersionRef"
+          }
+        },
+        "required": [
+          "version",
+          "recordedAt",
+          "changeKind",
+          "changes"
+        ],
+        "title": "ListingVersionResponse",
+        "type": "object"
       },
       "ManualIntakeRow": {
         "properties": {
@@ -51234,6 +51590,124 @@
         ]
       }
     },
+    "/api/v1/operator/network-listings/listings/{listing_id}/history": {
+      "get": {
+        "operationId": "get_listing_history_api_v1_operator_network_listings_listings__listing_id__history_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "listing_id",
+            "required": true,
+            "schema": {
+              "title": "Listing Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Correlation-Id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Correlation-Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListingHistoryResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Missing or invalid identity"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server-derived authorization denied"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Conflicting state or idempotency replay conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Validation failed"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unexpected server error"
+          }
+        },
+        "summary": "Get Listing History",
+        "tags": [
+          "operator"
+        ]
+      }
+    },
     "/api/v1/operator/network-listings/listings/{listing_id}/merge": {
       "post": {
         "operationId": "merge_listing_api_v1_operator_network_listings_listings__listing_id__merge_post",
@@ -51407,6 +51881,135 @@
           }
         },
         "summary": "Merge Listing",
+        "tags": [
+          "operator"
+        ]
+      }
+    },
+    "/api/v1/operator/network-listings/listings/{listing_id}/photos/{content_sha256}": {
+      "get": {
+        "operationId": "get_listing_photo_api_v1_operator_network_listings_listings__listing_id__photos__content_sha256__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "listing_id",
+            "required": true,
+            "schema": {
+              "title": "Listing Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "content_sha256",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{64}$",
+              "title": "Content Sha256",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Correlation-Id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Correlation-Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "image/*": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Missing or invalid identity"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server-derived authorization denied"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Conflicting state or idempotency replay conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Validation failed"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unexpected server error"
+          }
+        },
+        "summary": "Get Listing Photo",
         "tags": [
           "operator"
         ]

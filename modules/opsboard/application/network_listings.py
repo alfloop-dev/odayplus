@@ -49,6 +49,12 @@ from modules.listing.application.intake_authorization import (
     LEGAL_HOLD_FIELDS,
     recorded_legal_hold_state,
 )
+from modules.listing.application.listing_photos import (
+    ListingPhotoAccessDenied,
+    ListingPhotoReadModel,
+    PersistedListingRecords,
+)
+from shared.auth import Principal
 
 # These bindings are recorded by the property/observation pipeline. The
 # operator adapter carries them through writes; it never derives new IDs.
@@ -243,6 +249,24 @@ class NetworkListingVersionUnavailable(NetworkListingPolicyError):
 
 class NetworkListingGeocodeUnavailable(RuntimeError):
     """Raised when no approved geocode provider is configured."""
+
+
+class NetworkListingPhotoUnavailable(RuntimeError):
+    """The recorded photo could not be read back as the image it names."""
+
+
+# A photo is served whole through the API, so its size is bounded up front.
+LISTING_PHOTO_MAX_BYTES = 10 * 1024 * 1024
+
+
+def _image_media_type(content: bytes) -> str | None:
+    if content.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if content.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if content[:4] == b"RIFF" and content[8:12] == b"WEBP":
+        return "image/webp"
+    return None
 
 
 _UNTRUSTED_GEOCODE_PROVIDERS = frozenset({
@@ -3740,6 +3764,76 @@ class NetworkListingService:
             if listing.get("id") == listing_id:
                 return listing
         raise NetworkListingNotFound(f"listing {listing_id} not found")
+
+    def _listing_photos(self, principal: Principal, listing_id: str) -> tuple[ListingPhotoReadModel, str]:
+        listing = self._listing(listing_id)
+        tenant_id = str(listing.get("tenantId") or self._tenant_id or "")
+        if principal.tenant_id != tenant_id or (self._tenant_id and tenant_id != self._tenant_id):
+            # Another tenant's listing is reported exactly like a missing one.
+            raise NetworkListingNotFound(f"listing {listing_id} not found")
+        native = getattr(self._listing_repository, "native_listing_history", None)
+        return ListingPhotoReadModel(PersistedListingRecords(
+            tenant_id, listing_id,
+            native=(lambda: native(listing_id)) if native is not None else (lambda: None),
+            intakes=self._state.get("assistedIntakes") or [],
+            # The audit list is kept newest first.
+            audit_events=list(reversed(self._state.get("auditEvents") or [])),
+        )), tenant_id
+
+    def listing_history(self, *, principal: Principal, listing_id: str) -> dict[str, Any]:
+        """Read one listing's photo status and published value history."""
+        model, tenant_id = self._listing_photos(principal, listing_id)
+        try:
+            history = model.history(principal, tenant_id, listing_id)
+            return {
+                "tenantId": tenant_id,
+                "listingId": listing_id,
+                "photos": {
+                    "current": model.current(principal, tenant_id, listing_id).to_dict(),
+                    "history": [state.to_dict() for state in history],
+                },
+                "versions": [row.to_dict() for row in model.versions(principal, tenant_id, listing_id)],
+            }
+        except ListingPhotoAccessDenied as exc:
+            raise NetworkListingNotFound(f"listing {listing_id} not found") from exc
+        except ValueError as exc:
+            raise NetworkListingVersionUnavailable("LISTING_HISTORY_UNAVAILABLE") from exc
+
+    def listing_photo_content(
+        self, *, principal: Principal, listing_id: str, content_sha256: str,
+    ) -> dict[str, Any]:
+        """Read back one currently usable photo from the tenant's object store.
+
+        Rejected, invalidated and superseded photos are not served. The object
+        store enforces the tenant prefix and residency of the recorded URI.
+        """
+        model, tenant_id = self._listing_photos(principal, listing_id)
+        try:
+            current = model.current(principal, tenant_id, listing_id)
+        except ListingPhotoAccessDenied as exc:
+            raise NetworkListingNotFound(f"listing {listing_id} not found") from exc
+        except ValueError as exc:
+            raise NetworkListingVersionUnavailable("LISTING_HISTORY_UNAVAILABLE") from exc
+        photo = next((item for item in current.photos if item.content_sha256 == content_sha256), None)
+        if photo is None:
+            raise NetworkListingNotFound("LISTING_PHOTO_NOT_FOUND")
+        store = self._get_snapshot_service().object_store
+        try:
+            head = store.head_object(tenant_id, photo.object_uri)
+            if not 0 < int(head["size"]) <= LISTING_PHOTO_MAX_BYTES:
+                raise NetworkListingPhotoUnavailable("LISTING_PHOTO_SIZE_UNSUPPORTED")
+            content = store.download_object(tenant_id, photo.object_uri, generation=head["generation"])
+        except (FileNotFoundError, ValueError) as exc:
+            # Missing, malformed, or outside this tenant's prefix/residency.
+            raise NetworkListingNotFound("LISTING_PHOTO_NOT_FOUND") from exc
+        except OSError as exc:
+            raise NetworkListingPhotoUnavailable("LISTING_PHOTO_STORE_UNAVAILABLE") from exc
+        if hashlib.sha256(content).hexdigest() != content_sha256:
+            raise NetworkListingPhotoUnavailable("LISTING_PHOTO_CONTENT_MISMATCH")
+        media_type = _image_media_type(content)
+        if media_type is None:
+            raise NetworkListingPhotoUnavailable("LISTING_PHOTO_TYPE_UNSUPPORTED")
+        return {"data": content, "mediaType": media_type, "sha256": content_sha256}
 
     def _candidate_for_listing(self, listing_id: str) -> dict[str, Any] | None:
         return next(

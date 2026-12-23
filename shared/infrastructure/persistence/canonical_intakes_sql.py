@@ -520,6 +520,33 @@ def load_native_listing_bundle(
     }
 
 
+def load_native_listing_history(engine: Any, tenant: str, listing_id: str) -> dict[str, Any]:
+    """Read every published revision and applied correction of one SQL listing."""
+    clean_tenant = _ensure_tenant_context(engine, tenant)
+    revisions = engine.query(
+        "SELECT tenant_id,listing_id,listing_revision_id,revision_no,revision_kind,source_snapshot_id,"
+        "parser_run_id,effective_values::text AS effective_values,created_at FROM expansion.listing_revisions "
+        "WHERE tenant_id=? AND listing_id=? ORDER BY revision_no",
+        (clean_tenant, listing_id),
+    )
+    corrections = engine.query(
+        "SELECT tenant_id,listing_id,correction_id,field_path,field_classification,"
+        "corrected_value::text AS corrected_value,after_effective_value::text AS after_effective_value,status,source_snapshot_id,parser_run_id,reviewed_at FROM intake.human_corrections "
+        "WHERE tenant_id=? AND listing_id=? AND status='APPLIED' AND reviewed_at IS NOT NULL "
+        "ORDER BY reviewed_at,created_at,correction_id",
+        (clean_tenant, listing_id),
+    )
+    # The engine hands back JSONB objects as text but scalars already decoded, so
+    # the queries ask for JSON text and every value is decoded exactly once.
+    return {
+        "revisions": [{**row, "effective_values": json.loads(row["effective_values"])} for row in revisions],
+        "corrections": [
+            {**row, **{name: json.loads(row[name]) for name in ("corrected_value", "after_effective_value")}}
+            for row in corrections
+        ],
+    }
+
+
 def _recorded_source_policy_version(engine: Any, tenant: str, intake_id: str) -> int | None:
     row = engine.query_one(
         "SELECT source_policy_version FROM intake.intake_stage_transitions "

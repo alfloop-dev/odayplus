@@ -1885,6 +1885,34 @@ export type ListingConfirmation = {
   risk_acknowledged: true;
 };
 
+/** ListingFieldChangeResponse */
+export type ListingFieldChangeResponse = {
+  after?: string | number | null;
+  before?: string | number | null;
+  correctionRef?: string | null;
+  field: string;
+  masked?: boolean;
+};
+
+/** Photo status and published changes of one listing, oldest first. */
+export type ListingHistoryResponse = {
+  listingId: string;
+  photos: ListingPhotoRecordResponse;
+  tenantId: string;
+  versions: ListingVersionResponse[];
+};
+
+/** The existing record behind one history entry. */
+export type ListingHistoryVersionRef = {
+  auditEventId?: string | null;
+  correctionId?: string | null;
+  kind: "SOURCE_SNAPSHOT" | "PUBLISHED_REVISION" | "MANUAL_CORRECTION" | "LISTING_STATUS";
+  listingRevisionId?: string | null;
+  parserRunId?: string | null;
+  revisionNo?: number | null;
+  sourceSnapshotId?: string | null;
+};
+
 /** ListingImportPayload */
 export type ListingImportPayload = {
   records?: Record<string, unknown>[];
@@ -1900,6 +1928,33 @@ export type ListingInputBinding = {
   parser_run_id: string;
   parser_run_version: number;
   source_snapshot_id: string;
+};
+
+/** ListingPhotoRecordResponse */
+export type ListingPhotoRecordResponse = {
+  current: ListingPhotoStateResponse;
+  history: ListingPhotoStateResponse[];
+};
+
+/** ListingPhotoReference */
+export type ListingPhotoReference = {
+  contentSha256: string;
+  disposition: "USABLE" | "REJECTED" | "INVALIDATED";
+  /** Null when the caller's clearance does not cover photo sources. */
+  objectUri: string | null;
+  reason?: string | null;
+};
+
+/** ListingPhotoStateResponse */
+export type ListingPhotoStateResponse = {
+  label: string;
+  listingId: string;
+  photos: ListingPhotoReference[];
+  reason?: string | null;
+  recordedAt?: string | null;
+  status: "HAS_PHOTO" | "NO_PHOTO" | "REJECTED" | "INVALIDATED";
+  tenantId: string;
+  version?: ListingHistoryVersionRef | null;
 };
 
 /** ListingPlan */
@@ -1964,6 +2019,15 @@ export type ListingSearchResultsResponse = {
 
 /** ListingState */
 export type ListingState = "ACTIVE" | "REMOVED" | "EXPIRED" | "STALE" | "QUARANTINED" | "ARCHIVED";
+
+/** ListingVersionResponse */
+export type ListingVersionResponse = {
+  changeKind: string;
+  changes: ListingFieldChangeResponse[];
+  recordedAt: string;
+  unavailableReason?: string | null;
+  version: ListingHistoryVersionRef;
+};
 
 /** ManualIntakeRow */
 export type ManualIntakeRow = {
@@ -3668,7 +3732,9 @@ export const API_PATHS = {
   "/api/v1/operator/network-listings/intake/{intake_id}/retry": ["POST"],
   "/api/v1/operator/network-listings/listings/{listing_id}/archive": ["POST"],
   "/api/v1/operator/network-listings/listings/{listing_id}/convert": ["POST"],
+  "/api/v1/operator/network-listings/listings/{listing_id}/history": ["GET"],
   "/api/v1/operator/network-listings/listings/{listing_id}/merge": ["POST"],
+  "/api/v1/operator/network-listings/listings/{listing_id}/photos/{content_sha256}": ["GET"],
   "/api/v1/operator/network-listings/reset": ["POST"],
   "/api/v1/operator/network-listings/searches": ["GET", "POST"],
   "/api/v1/operator/network-listings/searches/{identity}": ["DELETE", "GET", "PUT"],

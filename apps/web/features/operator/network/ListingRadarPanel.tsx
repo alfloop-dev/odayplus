@@ -18,7 +18,8 @@ import { intakePathSelection, parseUrlState } from "./intake/urlState";
 import { MERGE_DENIED_NOTE, canMergeListing } from "./listingPermissions";
 import { resolveListingAction, type ListingWriteContext } from "./listingActions";
 import { resolveListingNavigation, type ListingNavigation, type ListingNavigationTarget } from "./listingNavigation";
-import { ListingPhotoHistory, type ListingPhotoRecord } from "./ListingPhotoHistory";
+import type { ListingHistoryReader } from "./listingHistoryClient";
+import { ListingHistoryDetail } from "./ListingPhotoHistory";
 
 type NetworkListingDetail = Listing & {
   archivedReason?: string;
@@ -56,6 +57,7 @@ export function ListingRadarPanel({
   activeRoleId,
   busyListingId,
   canonicalIntakeReadContext,
+  historyReader,
   intakeKind,
   intakeDetailOpen = false,
   listings,
@@ -65,7 +67,6 @@ export function ListingRadarPanel({
   navigationError,
   onNavigate,
   onMerge,
-  photoHistoryByListing,
   rows,
   selectedHeatZoneId,
   heatZoneOptions,
@@ -76,6 +77,8 @@ export function ListingRadarPanel({
   activeRoleId: OperatorRoleId;
   busyListingId?: string | null;
   canonicalIntakeReadContext?: CanonicalIntakeReadContext;
+  /** Session-bound reader of the selected listing's photos and update history. */
+  historyReader?: ListingHistoryReader | null;
   intakeKind?: IntakeUrlState["intakeKind"];
   /**
    * True while the canonical intake detail owns the page. Package 10 puts the
@@ -97,12 +100,6 @@ export function ListingRadarPanel({
   navigationError?: string | null;
   onNavigate?: (listingId: string, target: ListingNavigationTarget) => void;
   onMerge?: (sourceListingId: string, targetListingId: string) => void;
-  /**
-   * Optional listing photo status and history keyed by canonical listing id.
-   * Original card ODP-LISTING-RADAR-PHOTOS-HISTORY-261221 will wire this prop
-   * from the backend API once CANONICAL-FRESHNESS releases its contract.
-   */
-  photoHistoryByListing?: ReadonlyMap<string, ListingPhotoRecord>;
   rows: ListingRadarRow[];
   selectedHeatZoneId?: string;
   heatZoneOptions?: IntakeHeatZoneOptions;
@@ -132,7 +129,6 @@ export function ListingRadarPanel({
   const selectedListing = selectedRow ? listingById.get(selectedRow.id) : undefined;
   const navigationFor = (id: string) => navigationByListing?.get(id) ?? resolveListingNavigation(id, null, false);
   const detailNavigation = selectedRow ? navigationFor(selectedRow.id) : null;
-  const detailPhotoRecord = selectedRow ? photoHistoryByListing?.get(selectedRow.id) : undefined;
   // `mergedIntoId` is the durable terminal marker: a merged source keeps
   // isDuplicate/status "duplicate", so only this field distinguishes "can still
   // be merged" from "already merged". A second click would mint a fresh
@@ -377,11 +373,7 @@ export function ListingRadarPanel({
                   <h3>{listingTitle(selectedRow)}</h3>
                   <p>{selectedRow.sourceName} · {selectedListing?.sourceUrl ?? "source evidence retained"}</p>
                 </div>
-                <ListingPhotoHistory
-                  current={detailPhotoRecord?.current}
-                  history={detailPhotoRecord?.history}
-                  listingId={selectedRow.id}
-                />
+                <ListingHistoryDetail listingId={selectedRow.id} reader={historyReader} />
                 <dl className={styles.listingDetailRows}>
                   <DetailRow label="正規化地址">{selectedRow.address}</DetailRow>
                   <DetailRow label="租金／坪數">{selectedRow.rentLabel} · {selectedRow.areaPing} ping</DetailRow>
