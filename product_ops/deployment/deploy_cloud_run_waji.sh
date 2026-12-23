@@ -1222,6 +1222,14 @@ API_TRAFFIC_ARGS=()
 if [ "${API_SERVICE_PRESENCE}" = "present" ]; then
   API_TRAFFIC_ARGS=(--no-traffic)
 fi
+# The dev API ran out of memory at Cloud Run's 512Mi default (OOM and 504s on
+# 2026-12-21) and was raised to 1Gi by hand; record it so a release keeps it.
+# Other environments send no memory setting: an existing service keeps its own
+# and a new one gets the Cloud Run default.
+API_MEMORY_ARGS=()
+if [ "${ODP_DEPLOY_ENV}" = "dev" ]; then
+  API_MEMORY_ARGS=(--memory=1Gi)
+fi
 gcloud run deploy "${API_SERVICE}" \
   --image="${API_IMAGE}" \
   --region="${GCP_REGION}" \
@@ -1239,6 +1247,7 @@ gcloud run deploy "${API_SERVICE}" \
   "${CLOUD_RUN_NETWORK_ARGS[@]}" \
   "${PROD_INGRESS_ARGS[@]}" \
   --tag="${API_REVISION_TAG}" \
+  "${API_MEMORY_ARGS[@]}" \
   "${API_TRAFFIC_ARGS[@]}" \
   --no-allow-unauthenticated \
   --quiet
