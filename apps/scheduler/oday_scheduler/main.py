@@ -25,13 +25,6 @@ logger = logging.getLogger("oday-scheduler")
 SCHEDULED_TENANT_ENV_VAR = "ODP_SCHEDULED_INGESTION_TENANT_ID"
 FALLBACK_TENANT_ENV_VAR = "ODP_TENANT_ID"
 MISSING_TENANT_REASON_CODE = "scheduled_ingestion_tenant_missing"
-INVALID_CUTOVER_MODE_REASON_CODE = "external_data_cutover_mode_invalid"
-CUTOVER_SKIP_REASON_CODE = "external_fetch_decommissioned"
-
-#: The one recurring job a tick enqueues while odayplus still owns external
-#: fetch. ODP-XR-CUTOVER-PREP-002 made that conditional rather than removing it:
-#: see :meth:`ODayScheduler.recurring_job_types`.
-EXTERNAL_FETCH_JOB_TYPE = "external-fetch"
 
 #: Refreshes the production Store Ops document from canonical stores and KPIs
 #: (ODP-STOREOPS-STATE-MATERIALIZER-001). Only scheduled where the Store Ops
@@ -49,18 +42,6 @@ class SchedulerTenantConfigurationError(RuntimeError):
     """
 
     code = MISSING_TENANT_REASON_CODE
-
-
-class SchedulerCutoverConfigurationError(RuntimeError):
-    """Fail-closed: the deployment's cutover mode is not one this release knows.
-
-    Treated exactly like a missing tenant: the tick enqueues nothing and says so
-    every time, until an operator fixes the variable. Guessing a mode would mean
-    either fetching from a deployment an operator believes is cut over, or
-    silently stopping ingestion on one they believe is not.
-    """
-
-    code = INVALID_CUTOVER_MODE_REASON_CODE
 
 
 class SchedulerNativeIntakeHandoffError(RuntimeError):
@@ -109,54 +90,22 @@ class ODayScheduler:
             "Scheduled ingestion has no configured tenant scope: set "
             f"{SCHEDULED_TENANT_ENV_VAR} (or {FALLBACK_TENANT_ENV_VAR}) on the "
             "oday-scheduler deployment, or construct ODayScheduler(tenant_id=...). "
-            "No external-fetch job was enqueued "
+            "No scheduled job was enqueued "
             f"(code={MISSING_TENANT_REASON_CODE})"
         )
-
-    def _resolve_cutover_mode(self) -> str:
-        """Read the cutover switch for this tick.
-
-        Imported lazily: the switch is defined by the read facade, and a
-        scheduler process should not pay for that import unless a tick actually
-        runs. Resolved per tick, never cached, so pulling the kill switch takes
-        effect on the next tick instead of the next redeploy.
-        """
-        from modules.external_data.application.market_data_facade import (
-            MarketDataValidationError,
-            resolve_cutover_mode,
-        )
-
-        try:
-            return resolve_cutover_mode(self.env)
-        except MarketDataValidationError as exc:
-            raise SchedulerCutoverConfigurationError(
-                f"{exc} No external-fetch job was enqueued "
-                f"(code={INVALID_CUTOVER_MODE_REASON_CODE})"
-            ) from exc
 
     def _store_ops_live(self) -> bool:
         repository = getattr(self.persistence, "store_ops_repository", None)
         return bool(getattr(repository, "is_live", False))
 
     def recurring_job_types(self) -> tuple[str, ...]:
-        """Job types a tick enqueues under the current cutover mode.
+        """Job types a tick enqueues.
 
         ``store-ops-materialize`` runs wherever the Store Ops repository is live
-        (PostgreSQL), independent of the cutover. ``external-fetch`` only runs
-        while odayplus still owns external fetch, so after the cutover a
-        non-live deployment schedules nothing. The deployment unit stays either
-        way: health and metrics still report, and a future recurring job
-        registers here.
+        (PostgreSQL). External sources are never scheduled here: that belongs to
+        oday-data-platform.
         """
-        store_ops = (STORE_OPS_MATERIALIZE_JOB_TYPE,) if self._store_ops_live() else ()
-        return store_ops + self._external_fetch_job_types()
-
-    def _external_fetch_job_types(self) -> tuple[str, ...]:
-        from modules.external_data.application.market_data_facade import (
-            legacy_external_fetch_enabled,
-        )
-
-        return (EXTERNAL_FETCH_JOB_TYPE,) if legacy_external_fetch_enabled(self.env) else ()
+        return (STORE_OPS_MATERIALIZE_JOB_TYPE,) if self._store_ops_live() else ()
 
     def _enqueue_store_ops_materialize(self, tenant_id: str, correlation_id: str) -> None:
         try:
@@ -306,16 +255,8 @@ class ODayScheduler:
         """Orchestrate and enqueue the scheduled tasks.
 
         Raises :class:`SchedulerTenantConfigurationError` when no tenant is
-        configured and :class:`SchedulerCutoverConfigurationError` when the
-        cutover mode is unreadable; nothing is enqueued in either case.
-
-        Once the cutover selects ``PLATFORM_PRIMARY`` the tick still runs and
-        still checks its tenant -- a deployment that lost its scheduled-ingestion
-        tenant is misconfigured whether or not there is work to enqueue -- but it
-        enqueues no external fetch, so no provider credential can be reached on a
-        schedule. A live Store Ops repository still gets its materialize job.
-        Moving the mode back, or pulling the kill switch, restores enqueueing on
-        the very next tick without a redeploy.
+        configured; nothing is enqueued in that case, whether or not this
+        deployment has recurring work.
         """
         correlation_id = new_correlation_id()
         self.last_native_handoff = {}
@@ -330,62 +271,12 @@ class ODayScheduler:
                 actor="scheduler",
                 resource="scheduler/tick",
             )
-            mode = self._resolve_cutover_mode()
             tenant_id = self._require_tenant_id()
-            job_types = self.recurring_job_types()
-            if STORE_OPS_MATERIALIZE_JOB_TYPE in job_types:
+            if STORE_OPS_MATERIALIZE_JOB_TYPE in self.recurring_job_types():
                 for materialize_tenant_id in self._store_ops_materialize_tenants(
                     tenant_id, correlation_id
                 ):
                     self._enqueue_store_ops_materialize(materialize_tenant_id, correlation_id)
-            if EXTERNAL_FETCH_JOB_TYPE not in job_types:
-                self.telemetry.logger.info(
-                    "Scheduler tick enqueued no external-fetch job: external fetch is "
-                    f"decommissioned on this deployment (cutover mode {mode})",
-                    correlation_id=correlation_id,
-                    actor="scheduler",
-                    resource="scheduler/tick",
-                    action="skip",
-                    result="ok",
-                    error_code=CUTOVER_SKIP_REASON_CODE,
-                )
-                self._run_native_intake(tenant_id, correlation_id)
-                return
-            try:
-                self.job_queue.enqueue(
-                    JobRequest(
-                        job_type=EXTERNAL_FETCH_JOB_TYPE,
-                        payload={
-                            "tenant_id": tenant_id,
-                            "provider_id": "listing.partner_feed",
-                            "schedule_id": "hourly-listing",
-                            "freshness_sla_hours": 6,
-                        },
-                        # The tenant belongs in the key: two tenants sharing one
-                        # window must not collapse into a single queued job.
-                        idempotency_key=(
-                            f"scheduled-fetch:{tenant_id}:"
-                            f"{datetime.now(UTC).strftime('%Y%m%d%H%M')}"
-                        ),
-                    ),
-                    correlation_id=correlation_id,
-                )
-                self.telemetry.logger.info(
-                    "Scheduler enqueued external-fetch job",
-                    correlation_id=correlation_id,
-                    actor="scheduler",
-                    resource="job/external-fetch",
-                    action="enqueue",
-                    result="ok",
-                )
-            except Exception as exc:
-                self.telemetry.logger.error(
-                    f"Failed to enqueue scheduled job: {exc}",
-                    correlation_id=correlation_id,
-                    actor="scheduler",
-                    resource="scheduler/tick",
-                    error_code=type(exc).__name__,
-                )
             self._run_native_intake(tenant_id, correlation_id)
 
     def export_metrics(self) -> dict[str, Any] | None:
@@ -413,7 +304,6 @@ class ODayScheduler:
                 self.run_once()
             except (
                 SchedulerTenantConfigurationError,
-                SchedulerCutoverConfigurationError,
                 SchedulerNativeIntakeHandoffError,
             ) as exc:
                 # Keep reporting configuration or phase errors on every tick.

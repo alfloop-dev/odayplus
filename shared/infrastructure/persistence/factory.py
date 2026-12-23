@@ -281,7 +281,6 @@ class PersistenceBundle:
     heatzone_evidence_repository: Any = None
     heatzone_absorption_outcome_writer: Any = None
     manual_correction_repository: Any = None
-    external_fetch_state_store: Any = None
     notification_repository: Any = None
     outbox_repository: Any = None
     operator_intake_repository: Any = None
@@ -673,7 +672,6 @@ def _memory_bundle(worm_sink: AuditWormSink | None = None) -> PersistenceBundle:
     from modules.external_data.application.ingestion_store import (
         InMemoryIngestionRunStore,
     )
-    from modules.external_data.workers.scheduled_fetch import InMemoryExternalFetchStateStore
     from modules.forecastops.infrastructure import InMemoryForecastOpsRepository
     from modules.heatzone.infrastructure import (
         HeatZoneResultStore,
@@ -771,7 +769,6 @@ def _memory_bundle(worm_sink: AuditWormSink | None = None) -> PersistenceBundle:
         machine_repository=InMemoryMachineRepository(),
         transaction_repository=InMemoryTransactionRepository(),
         machine_cycle_repository=InMemoryMachineCycleRepository(),
-        external_fetch_state_store=InMemoryExternalFetchStateStore(),
         notification_repository=InMemoryNotificationRepository(),
         outbox_repository=InMemoryOutboxRepository(),
         identity_store=mem_identity_store,
@@ -785,7 +782,6 @@ def _durable_bundle(
     db_path: str | Path, *, worm_sink: AuditWormSink | None = None
 ) -> PersistenceBundle:
     from modules.adlift.infrastructure.campaign_repository import DurableAdLiftCampaignRepository
-    from modules.external_data.workers.scheduled_fetch import DurableExternalFetchStateStore
     from modules.market_survey.infrastructure.assignment_repository import (
         DurableSurveyAssignmentRepository,
     )
@@ -911,7 +907,6 @@ def _durable_bundle(
         machine_repository=DurableMachineRepository(engine),
         transaction_repository=DurableTransactionRepository(engine),
         machine_cycle_repository=DurableMachineCycleRepository(engine),
-        external_fetch_state_store=DurableExternalFetchStateStore(store),
         notification_repository=DurableNotificationRepository(engine),
         outbox_repository=DurableOutboxRepository(engine),
         operator_intake_repository=DurableAssistedIntakeRepository(store),
@@ -929,7 +924,6 @@ def _postgres_bundle(
     worm_sink: AuditWormSink | None = None,
 ) -> PersistenceBundle:
     from modules.adlift.infrastructure.campaign_repository import DurableAdLiftCampaignRepository
-    from modules.external_data.workers.scheduled_fetch import DurableExternalFetchStateStore
     from modules.market_survey.infrastructure.assignment_repository import (
         DurableSurveyAssignmentRepository,
     )
@@ -1097,7 +1091,6 @@ def _postgres_bundle(
         machine_repository=DurableMachineRepository(engine),
         transaction_repository=DurableTransactionRepository(engine),
         machine_cycle_repository=DurableMachineCycleRepository(engine),
-        external_fetch_state_store=DurableExternalFetchStateStore(store),
         notification_repository=DurableNotificationRepository(engine),
         outbox_repository=DurableOutboxRepository(engine),
         operator_intake_repository=DurableAssistedIntakeRepository(store),

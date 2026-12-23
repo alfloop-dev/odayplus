@@ -150,7 +150,10 @@ classification:
     - id: legacy_source_scheduler
       disposition: frozen_legacy_producer
       include: ["modules/external_data/workers/**"]
-      rationale: Windowed fetch scheduling, watermarks, retry backoff, provider circuit breaker.
+      rationale: >-
+        Fetch scheduling, watermarks, retry backoff and the circuit breaker were
+        removed by the retirement recorded below. Only the persisted
+        freshness-evidence type remains, at the import path stored records name.
 
     - id: legacy_ingestion_runtime
       disposition: frozen_legacy_producer
@@ -161,8 +164,9 @@ classification:
         - "modules/external_data/application/listing_feed_store.py"
         - "modules/external_data/application/source_snapshots.py"
       rationale: >-
-        Closed-loop ingestion, run state, raw/canonical/quarantine snapshot
-        stores, and residency reconciliation. Producer-side by definition.
+        Read-only history of past ingestion runs, raw/canonical/quarantine
+        snapshot stores, and residency reconciliation. ingestion_service.py is
+        retired; the glob stays so re-adding it fails the freeze.
 
     - id: legacy_provider_gateway_service
       disposition: frozen_legacy_producer
@@ -177,7 +181,10 @@ classification:
     - id: legacy_external_data_backfill_ops
       disposition: frozen_legacy_producer
       include: ["product_ops/external_data_backfill.py"]
-      rationale: Operator-run bulk external ingestion, i.e. a scheduler by another name.
+      allow_absent: true
+      rationale: >-
+        Retired. The rule stays so a re-added operator backfill is classified as
+        frozen producer code and rejected by the empty inventory below.
 
     - id: legacy_source_contract_schemas
       disposition: frozen_legacy_producer
@@ -396,7 +403,7 @@ frozen_surfaces:
 
   - id: legacy_source_scheduler
     description: >-
-      Source scheduling is frozen; odayplus does not own recurring external
+      Source scheduling is retired; odayplus does not own recurring external
       fetch.
     include: ["modules/external_data/workers/**"]
     inventory:
@@ -415,7 +422,6 @@ frozen_surfaces:
       - "modules/external_data/application/listing_feed_store.py"
       - "modules/external_data/application/source_snapshots.py"
     inventory:
-      - modules/external_data/application/ingestion_service.py
       - modules/external_data/application/ingestion_store.py
       - modules/external_data/application/listing_feed_adapter.py
       - modules/external_data/application/listing_feed_store.py
@@ -443,11 +449,10 @@ frozen_surfaces:
 
   - id: legacy_external_data_backfill_ops
     description: >-
-      Operator-run external backfill is frozen; bulk re-ingestion belongs to the
-      data platform.
+      Operator-run external backfill is retired; bulk re-ingestion belongs to
+      the data platform.
     include: ["product_ops/external_data_backfill.py"]
-    inventory:
-      - product_ops/external_data_backfill.py
+    inventory: []
 
   - id: legacy_source_contract_schemas
     description: >-
@@ -519,6 +524,116 @@ allowed_surfaces:
       - direct_provider_reference
 
 # ---------------------------------------------------------------------------
+# Retirement record: odayplus external fetch
+# ---------------------------------------------------------------------------
+# What was deleted, who called it, what replaces it and what is still open.
+# The closure is enforced by runtime_gate_invariants and frozen_surfaces.
+
+retirements:
+  - id: odayplus_external_fetch
+    task_id: ODP-LEGACY-EXTERNAL-CUTOVER-RETIRE-261221
+    decided_at: "2026-12-24"
+    scope: >-
+      Scheduled fetch, manual fetch (API and operator CLI) and worker fetch of
+      external sources by odayplus.
+    rollback:
+      decision: terminated
+      reason: >-
+        The switch could not restore a real fetch: deploy-dev.yml pins
+        ODP_EXTERNAL_PROVIDER_MODE=disabled, and
+        validate_cloud_run_live_deployment.py and release_manifest.py reject a
+        deployment that does not. No retention period and no owner remain.
+      restore_path: git revert of the retirement change, released normally.
+    deleted_files:
+      - path: modules/external_data/application/ingestion_service.py
+        former_callers:
+          - apps/api/oday_api/main.py (create_app composition)
+          - apps/api/app/routes/external_data.py (POST /external-data/ingestion-runs)
+          - apps/worker/oday_worker/handlers.py (handle_external_fetch)
+      - path: product_ops/external_data_backfill.py
+        former_callers:
+          - Operator command line only; no code, workflow or job called it.
+    deleted_symbols:
+      - path: modules/external_data/workers/scheduled_fetch.py
+        symbols: >-
+          ExternalFetchScheduler, its job spec, run, alert and resilience types,
+          the three fetch state stores, the provider factories and the backfill
+          and lineage helpers.
+        former_callers:
+          - modules/external_data/application/ingestion_service.py
+          - product_ops/external_data_backfill.py
+          - shared/infrastructure/persistence/factory.py (external_fetch_state_store)
+          - apps/worker/oday_worker/handlers.py
+      - path: modules/external_data/application/ingestion_store.py
+        symbols: >-
+          build_ingestion_run_record, to_external_fetch_run and the replay
+          lookups by window key and API key (also in
+          shared/infrastructure/persistence/external_data.py).
+        former_callers:
+          - modules/external_data/application/ingestion_service.py
+      - path: modules/external_data/application/market_data_facade.py
+        symbols: >-
+          The cutover modes, resolve_cutover_mode, cutover_state,
+          kill_switch_active, legacy_external_fetch_enabled,
+          platform_read_enabled and rollback_probe.
+        former_callers:
+          - apps/api/app/routes/external_data.py
+          - apps/scheduler/oday_scheduler/main.py
+          - apps/worker/oday_worker/handlers.py
+          - alfloop-dev/oday-data-platform scripts/reconcile_legacy_external_data.py (rollback_probe, run by hand against an odayplus checkout)
+    configuration_removed:
+      - ODAY_MARKET_DATA_FACADE_MODE
+      - ODAY_MARKET_DATA_KILL_SWITCH_ACTIVE
+      - PersistenceBundle.external_fetch_state_store
+      - create_app(external_ingestion_service=...)
+    registrations:
+      - name: scheduler recurring external-fetch job
+        state: removed
+      - name: worker external-fetch job type
+        state: >-
+          kept as a terminal refusal. A job already queued dead-letters on its
+          first attempt; it reads no credential, writes no run and advances no
+          watermark.
+      - name: POST /external-data/ingestion-runs
+        state: always 410 external_fetch_decommissioned
+      - name: POST /jobs with job_type external-fetch
+        state: 410 external_fetch_decommissioned; the idempotency namespace stays reserved
+    replacement:
+      source_jobs: alfloop-dev/oday-data-platform Collector
+      consumer_read: modules/external_data/application/market_data_facade.py
+      live_status: >-
+        NOT LIVE. At oday-data-platform dev 38372ea7 the collector extension has
+        sources_enabled=false and live_evidence_status=PENDING_AUTHORIZATION, and
+        most sources are normalizer_unwired. This retirement does not claim that
+        a replacement source is producing data.
+    retained:
+      - path: modules/external_data/workers/scheduled_fetch.py
+        reason: >-
+          SourceFreshnessEvidence only. Stored ingestion runs are pickled and
+          name this import path; moving the class makes the history unreadable.
+      - path: shared/infrastructure/persistence/factory.py
+        reason: native_intake_geo_provider composes the live geocoder for native Intake.
+      - path: modules/external_data/providers/live.py
+        reason: Used by native_intake_geo_provider and geography_backfill.py.
+      - path: modules/external_data/connectors/provider_registry.py
+        reason: Startup validation and the deployment validator's forbidden-projection list.
+      - path: apps/data_platform/geography_backfill.py
+        reason: Still used; migration is a separate task.
+      - path: product_ops/modeling/real_estate_outcomes.py
+        reason: Still used; migration is a separate task.
+      - path: modules/external_data/application/source_snapshots.py
+        reason: Used by assisted intake and the release drills.
+      - path: modules/external_data/application/listing_feed_adapter.py
+        reason: >-
+          No product caller is left after the backfill CLI. Its removal, with
+          listing_feed_store.py, belongs to the provider migration task.
+    post_release_acceptance:
+      check: >-
+        After the Dev deployment, read the external-fetch job count per status
+        once, using the existing release workflow's read-only identity.
+      status: NOT VERIFIED
+
+# ---------------------------------------------------------------------------
 # Runtime closure invariants
 # ---------------------------------------------------------------------------
 # This is part of the v2 disposition contract. Auditors may derive candidates
@@ -530,14 +645,6 @@ allowed_surfaces:
 runtime_gate_invariants:
   schema_version: 1
   entries:
-    - id: facade_platform_primary_default
-      paths:
-        - modules/external_data/application/market_data_facade.py
-      assertions:
-        - type: constant_equals
-          name: DEFAULT_CUTOVER_MODE
-          value: CUTOVER_MODE_PLATFORM_PRIMARY
-
     - id: api_external_fetch_http_410
       paths:
         - apps/api/app/routes/external_data.py
@@ -552,49 +659,43 @@ runtime_gate_invariants:
         - type: contains
           text: 'code="external_fetch_decommissioned"'
 
-    - id: scheduler_no_external_fetch_default
+    - id: api_job_enqueue_refuses_external_fetch
+      paths:
+        - apps/api/oday_api/main.py
+      assertions:
+        - type: ordered_tokens
+          before: 'if body.job_type == "external-fetch":'
+          after: '"code": "external_fetch_decommissioned"'
+
+    - id: scheduler_enqueues_no_external_fetch
       paths:
         - apps/scheduler/oday_scheduler/main.py
       assertions:
         - type: contains
           text: >-
-            return (EXTERNAL_FETCH_JOB_TYPE,) if legacy_external_fetch_enabled(self.env) else ()
+            return (STORE_OPS_MATERIALIZE_JOB_TYPE,) if self._store_ops_live() else ()
 
-    - id: worker_fetch_gate
+    - id: worker_external_fetch_registered
       paths:
         - apps/worker/oday_worker/handlers.py
       assertions:
         - type: contains
-          text: "if not fetch_enabled:"
+          text: registry.register(EXTERNAL_FETCH_JOB_TYPE, handle_external_fetch)
 
-    - id: worker_non_retryable_rejection
-      paths:
-        - apps/worker/oday_worker/handlers.py
-      assertions:
-        - type: contains
-          text: "raise NonRetryableJobError("
-
-    - id: worker_gate_before_service_construction
+    - id: worker_external_fetch_terminal_refusal
       paths:
         - apps/worker/oday_worker/handlers.py
       assertions:
         - type: ordered_tokens
-          before: "if not fetch_enabled:"
-          after: "service = ExternalIngestionService("
+          before: "def handle_external_fetch("
+          after: '"external_fetch_decommissioned: odayplus no longer fetches external "'
 
-    - id: external_backfill_provider_validation
+    - id: persisted_freshness_type_import_path
       paths:
-        - product_ops/external_data_backfill.py
+        - modules/external_data/workers/scheduled_fetch.py
       assertions:
         - type: contains
-          text: "validate_external_providers_or_raise("
-
-    - id: external_backfill_feed_url_guard
-      paths:
-        - product_ops/external_data_backfill.py
-      assertions:
-        - type: contains
-          text: ODP_LISTING_PROVIDER_FEED_URL is required for live ingestion.
+          text: "class SourceFreshnessEvidence:"
 
     - id: geography_backfill_live_mode_guard
       paths:
@@ -609,20 +710,6 @@ runtime_gate_invariants:
       assertions:
         - type: contains
           text: 'raise GeographyBackfillError("ODAY_POSTGRES_DSN is required")'
-
-    - id: scheduled_fetch_configuration_error
-      paths:
-        - modules/external_data/workers/scheduled_fetch.py
-      assertions:
-        - type: contains
-          text: "class ExternalFetchProviderConfigurationError(RuntimeError):"
-
-    - id: scheduled_fetch_missing_credential_code
-      paths:
-        - modules/external_data/workers/scheduled_fetch.py
-      assertions:
-        - type: contains
-          text: '"missing_credential"'
 
     - id: provider_gateway_geocode_unconfigured
       paths:
@@ -722,7 +809,6 @@ blocked_capabilities:
       - modules/external_data/connectors/provider_registry.py
       - modules/external_data/providers/live.py
       - modules/external_data/providers/weather_demographics.py
-      - product_ops/external_data_backfill.py
       # Deployment plumbing that carries those same secrets to Cloud Run.
       - .github/workflows/deploy-dev.yml
       - infra/terraform/main.tf
@@ -758,13 +844,11 @@ blocked_capabilities:
       - "default_external_fetch_provider_factories"
       - "TenantScopedExternalFetchStateStore"
     grandfathered_paths:
-      - modules/external_data/workers/__init__.py
+      # Holds only the persisted freshness-evidence type; matched by file name.
       - modules/external_data/workers/scheduled_fetch.py
-      - modules/external_data/application/ingestion_service.py
-      # Worker job handler that still dispatches the frozen scheduler.
+      # Hold no scheduler code. Listed because runtime_gate_invariants may only
+      # name dispositioned paths, and both carry a retirement invariant.
       - apps/worker/oday_worker/handlers.py
-      # Scheduler runtime gate: it must remain dispositioned while the
-      # platform cutover controls whether a tick enqueues external-fetch.
       - apps/scheduler/oday_scheduler/main.py
 
   - id: new_raw_evidence_store
@@ -793,7 +877,6 @@ blocked_capabilities:
       - modules/external_data/application/listing_feed_adapter.py
       - modules/external_data/application/listing_feed_store.py
       - modules/external_data/application/source_snapshots.py
-      - product_ops/external_data_backfill.py
       - apps/data_platform/store_opening.py
 
   - id: new_canonical_market_writer
@@ -862,7 +945,6 @@ blocked_capabilities:
     grandfathered_paths:
       # Frozen producer packages naming each other.
       - modules/external_data/__init__.py
-      - modules/external_data/application/ingestion_service.py
       - modules/external_data/application/ingestion_store.py
       - modules/external_data/connectors/__init__.py
       - modules/external_data/connectors/provider_connectivity.py
@@ -870,22 +952,17 @@ blocked_capabilities:
       - modules/external_data/providers/__init__.py
       - modules/external_data/providers/live.py
       - modules/external_data/workers/__init__.py
-      - modules/external_data/workers/scheduled_fetch.py
       # Provider hosts named inside the frozen adapters and gateway.
       - modules/external_data/providers/taiwan_real_estate.py
       - services/provider-gateway/WIRING.md
       - services/provider-gateway/app.py
       # Consumer coupling that ODP-LEGACY-FACADE-001 replaces with the read facade.
-      # The facade's cutover default is a runtime closure invariant, not a
-      # second audit registry entry.
-      - modules/external_data/application/market_data_facade.py
+      # The external-data route is listed for its 410 closure invariant.
       - apps/api/app/routes/external_data.py
       - apps/api/oday_api/main.py
       - apps/data_platform/geography_backfill.py
-      - apps/worker/oday_worker/handlers.py
       - modules/integration/connectors/__init__.py
       - modules/integration/connectors/base.py
-      - product_ops/external_data_backfill.py
       - product_ops/modeling/real_estate_outcomes.py
       - product_ops/deployment/validate_cloud_run_live_deployment.py
       - shared/infrastructure/persistence/external_data.py
@@ -902,7 +979,6 @@ blocked_capabilities:
         - "apps/data_platform/**"
         - "services/provider-gateway/**"
         - "modules/integration/connectors/**"
-        - "product_ops/external_data_backfill.py"
       exclude:
         - "**/tests/**"
         - "**/test_*.py"
@@ -1093,7 +1169,6 @@ provider_references:
       paths:
         - "modules/external_data/connectors/provider_registry.py"
         - "modules/external_data/providers/**"
-        - "product_ops/external_data_backfill.py"
       rationale: >-
         The complete provider secret inventory, declared by the frozen registry
         and read by the frozen adapters. This list is closed: a new provider
