@@ -101,6 +101,7 @@ class ScoreAttempt:
     scored_at: datetime
     token: dict[str, Any]
     _candidate: Any
+    decision_context: Any = None
 
     @property
     def features(self) -> list[Any]:
@@ -236,6 +237,26 @@ class IntakeScoreJobRepository:
         current = read_current_candidate_inputs(self._repository(tenant), self.store, candidate)
         validate_current_candidate_inputs(candidate, current)
 
+    def _resolve_decision_context(
+        self,
+        tenant: str,
+        candidate: Any,
+        *,
+        principal: Any = None,
+        actor_id: str | None = None,
+    ) -> tuple[Any, dict[str, Any]]:
+        from modules.sitescore.application.reporting import resolve_decision_context
+
+        ctx = resolve_decision_context(
+            self.persistence,
+            tenant_id=tenant,
+            candidate_site_id=candidate.candidate_site.candidate_site_id,
+            target_format_code=candidate.candidate_site.target_format_code or "ODAY_G2",
+            principal=principal,
+            actor_id=actor_id,
+        )
+        return ctx, ctx.pin_dict()
+
     def _parents(self, row: dict[str, Any], *, live: bool = False) -> tuple[dict, dict, Any]:
         payload, tenant = row["payload"], str(row["tenant_id"])
         intake_id, promotion_id = payload["intake_id"], payload["promotion_decision_id"]
@@ -363,6 +384,9 @@ class IntakeScoreJobRepository:
                 raise ScoreDeliveryDenied("SITESCORE_PARENT_BINDING_DENIED")
             self._current_inputs(tenant, candidate)
             admission = validate_score_admission(self.engine, intake, candidate)
+            _, decision_context_pin = self._resolve_decision_context(
+                tenant, candidate, actor_id=context.actor.actor_id,
+            )
             now = self._now()
             correlation = context.correlation_id or intake["correlation_id"]
             UUID(correlation)
@@ -375,6 +399,7 @@ class IntakeScoreJobRepository:
                 "parent_fingerprint": self._fingerprint(intake, promotion, candidate),
                 "prediction_origin_time": now.isoformat(),
                 "admission": admission,
+                "decision_context_pin": decision_context_pin,
                 "retry_policy": retry_policy,
             }
             if native:
@@ -580,6 +605,12 @@ class IntakeScoreJobRepository:
         return accepted or promotion["status"] == "SCORE_QUEUED"
 
     def begin_attempt(self, job: JobRecord) -> ScoreAttempt | None:
+        from modules.sitescore.application.reporting import (
+            DECISION_CONTEXT_SUPERSEDED,
+            DECISION_CONTEXT_UNVERIFIED,
+            classify_decision_context,
+        )
+
         tenant = self._authenticate_reference(job)
         with self._unit(job.job_id, tenant) as (row, intake, promotion, candidate):
             if row["status"] == "SUCCEEDED":
@@ -630,6 +661,29 @@ class IntakeScoreJobRepository:
                     raise ScoreDeliveryDenied("SITESCORE_ADMISSION_CHANGED")
                 if score_retry_policy() != row["payload"].get("retry_policy"):
                     raise ScoreDeliveryDenied("SITESCORE_RETRY_POLICY_CHANGED")
+                decision_context, current_pin = self._resolve_decision_context(
+                    tenant, candidate, actor_id=row["payload"].get("actor_id"),
+                )
+                if "decision_context_pin" not in row["payload"]:
+                    # A payload queued before decision context pinning existed:
+                    # its first claim under this fence records the context it
+                    # reads, and publication must still match it.
+                    payload = deepcopy(row["payload"])
+                    payload["decision_context_pin"] = current_pin
+                    self._update(row, payload=payload)
+                    self._audit(row, intake, "sitescore.decision_context_pinned", row["payload"]["actor_id"])
+                state = classify_decision_context(row["payload"]["decision_context_pin"], current_pin)
+                if state == DECISION_CONTEXT_SUPERSEDED:
+                    raise ScoreDeliveryDenied("SITESCORE_DECISION_CONTEXT_CHANGED")
+                if state == DECISION_CONTEXT_UNVERIFIED:
+                    # Nothing is known to have changed: keep this pinned
+                    # request and retry it while budget remains.
+                    if row["attempt"] < row["max_attempts"]:
+                        self._schedule_attempt_retry(current, row, intake, "SITESCORE_DECISION_CONTEXT_UNVERIFIED")
+                    else:
+                        self._settle_failed(job, row, intake, promotion, candidate, current,
+                                            "SITESCORE_DECISION_CONTEXT_UNVERIFIED", True)
+                    return None
             except ScoreDeliveryDenied as exc:
                 self._settle_failed(job, row, intake, promotion, candidate, current, str(exc), False)
                 return None
@@ -640,9 +694,16 @@ class IntakeScoreJobRepository:
             return ScoreAttempt(tenant, row["payload"]["candidate_site_id"],
                                 _time(row["payload"]["prediction_origin_time"]), now,
                                 {"fence": fence, "version": row["version"], "generation": row["payload"]["generation"],
-                                 "fingerprint": row["payload"]["parent_fingerprint"]}, deepcopy(candidate))
+                                 "fingerprint": row["payload"]["parent_fingerprint"]},
+                                deepcopy(candidate), decision_context=decision_context)
 
     def _check_attempt(self, job: JobRecord, attempt: ScoreAttempt, row: dict, intake: dict, promotion: dict, candidate: Any):
+        from modules.sitescore.application.reporting import (
+            DECISION_CONTEXT_SUPERSEDED,
+            DECISION_CONTEXT_UNVERIFIED,
+            classify_decision_context,
+        )
+
         current = self._delivery(job, row)
         if (row["status"] != "RUNNING" or row["cancellation_requested_at"]
                 or row["fence_token"] != attempt.token["fence"]
@@ -657,6 +718,21 @@ class IntakeScoreJobRepository:
             raise JobFenceRejectedError("SITESCORE_ADMISSION_CHANGED")
         if score_retry_policy() != row["payload"].get("retry_policy"):
             raise JobFenceRejectedError("SITESCORE_RETRY_POLICY_CHANGED")
+        if "decision_context_pin" not in row["payload"]:
+            # Claims pin legacy payloads, so an unpinned running attempt cannot
+            # prove what its decision read. It never publishes.
+            raise JobFenceRejectedError("SITESCORE_DECISION_CONTEXT_UNPINNED")
+        try:
+            _, current_pin = self._resolve_decision_context(
+                attempt.tenant_id, candidate, actor_id=row["payload"].get("actor_id"),
+            )
+        except ScoreDeliveryDenied as exc:
+            raise JobFenceRejectedError(str(exc)) from exc
+        state = classify_decision_context(row["payload"]["decision_context_pin"], current_pin)
+        if state == DECISION_CONTEXT_SUPERSEDED:
+            raise JobFenceRejectedError("SITESCORE_DECISION_CONTEXT_CHANGED")
+        if state == DECISION_CONTEXT_UNVERIFIED:
+            raise JobFenceRejectedError("SITESCORE_DECISION_CONTEXT_UNVERIFIED")
         # Evidence locks may have blocked past the original lease deadline.
         # Recheck both leases against the DB clock before publishing anything.
         current = self._delivery(job, row)
@@ -799,6 +875,11 @@ class IntakeScoreJobRepository:
     def retry_score(self, job_id: str, *, tenant_id: str, actor_id: str, expected_version: int,
                     checkpoint: str, reason: str, override_retry_budget: bool, risk_acknowledged: bool,
                     correlation_id: str, request_key: str) -> dict:
+        from modules.sitescore.application.reporting import (
+            DECISION_CONTEXT_UNVERIFIED,
+            classify_decision_context,
+        )
+
         if checkpoint != "SCORE_QUEUED" or not reason.strip() or not request_key:
             raise ScoreDeliveryValidationError("SITESCORE_REPLAY_CHECKPOINT_REQUIRED")
         if override_retry_budget:
@@ -816,48 +897,66 @@ class IntakeScoreJobRepository:
             retry_policy = score_retry_policy()
             if retry_policy["max_attempts"] != row["max_attempts"]:
                 raise ScoreDeliveryDenied("SITESCORE_REPLAY_BUDGET_CHANGE_DENIED")
-            native = self._is_native_row(row)
-            if not accepted:
-                before = deepcopy(promotion)
-                self._promotion(promotion, "SCORE_QUEUED", native=native)
-                if native:
-                    self._native_promotion_audit(row, intake, before, promotion, "promotion.score_queued",
-                                                 actor_id, "job_platform")
-            if candidate.candidate_site.site_status not in {"approved", "opened"}:
-                candidate = _with_candidate_status(candidate, "new")
-                self._repository(tenant_id).save_candidate(candidate)
-                if native:
-                    candidate = self._candidate(tenant_id, candidate.candidate_site.candidate_site_id)
-            payload = deepcopy(row["payload"])
-            payload["generation"] += 1
-            payload.pop("model_admission", None)
-            payload["actor_id"] = actor_id
-            payload["prediction_origin_time"] = self._now().isoformat()
-            payload["admission"] = admission
-            payload["retry_policy"] = retry_policy
-            payload["parent_fingerprint"] = self._fingerprint(intake, promotion, candidate)
-            token = self._signed(job_id, tenant_id, payload["generation"])
-            self._update(row, status="QUEUED", payload=payload, fence_token=row["fence_token"] + 1,
-                         cancellation_requested_at=None, last_error=None, next_attempt_at=None,
-                         attempt_token_sha256=hashlib.sha256(token.encode()).hexdigest())
-            current = self.queue.get(job_id)
-            if current is None or current.status != JobStatus.FAILED:
-                raise ScoreDeliveryConflict("SITESCORE_REPLAY_DELIVERY_CONFLICT")
-            delivery_update = self.engine.execute(
-                "UPDATE durable_jobs SET status=?,delivery_state=NULL,payload_json=?,version=version+1,"
-                "fence_token=fence_token+1,locked_by=NULL,lease_expires_at=NULL,heartbeat_at=NULL,error_message=NULL,available_at=? "
-                "WHERE job_id=? AND version=? AND fence_token=?",
-                (JobStatus.QUEUED.value, json.dumps({"job_id": job_id, "tenant_id": tenant_id, "attempt_token": token}),
-                 self._now().isoformat(), job_id, current.version, current.fence_token),
-            )
-            if delivery_update.rowcount != 1:
-                raise JobFenceRejectedError("SITESCORE_REPLAY_DELIVERY_CAS_REJECTED")
-            self._event(row, "job.replay_requested", "job_platform", "JobReplayRequestedV1", {
-                "job_id": job_id, "checkpoint": checkpoint, "requested_by": actor_id,
-                "reason": reason, "override_retry_budget": False,
-            }, job_event=True)
-            self._audit(row, intake, "sitescore.replay_requested", actor_id)
-            return self._receipt(row)
+            # The pin reads only the candidate ID and format, so resolve it before
+            # any write: a denied source read then commits only the source owner's
+            # DENY audit and fails closed below.
+            denied: ScoreDeliveryDenied | None = None
+            try:
+                _, decision_context_pin = self._resolve_decision_context(
+                    tenant_id, candidate, actor_id=actor_id,
+                )
+            except ScoreDeliveryDenied as exc:
+                denied = exc
+            else:
+                pinned = row["payload"].get("decision_context_pin")
+                if (pinned is not None and classify_decision_context(pinned, decision_context_pin)
+                        == DECISION_CONTEXT_UNVERIFIED):
+                    # A failed read is not a release: replay the same pinned context.
+                    decision_context_pin = deepcopy(pinned)
+                native = self._is_native_row(row)
+                if not accepted:
+                    before = deepcopy(promotion)
+                    self._promotion(promotion, "SCORE_QUEUED", native=native)
+                    if native:
+                        self._native_promotion_audit(row, intake, before, promotion, "promotion.score_queued",
+                                                     actor_id, "job_platform")
+                if candidate.candidate_site.site_status not in {"approved", "opened"}:
+                    candidate = _with_candidate_status(candidate, "new")
+                    self._repository(tenant_id).save_candidate(candidate)
+                    if native:
+                        candidate = self._candidate(tenant_id, candidate.candidate_site.candidate_site_id)
+                payload = deepcopy(row["payload"])
+                payload["generation"] += 1
+                payload.pop("model_admission", None)
+                payload["actor_id"] = actor_id
+                payload["prediction_origin_time"] = self._now().isoformat()
+                payload["admission"] = admission
+                payload["retry_policy"] = retry_policy
+                payload["parent_fingerprint"] = self._fingerprint(intake, promotion, candidate)
+                payload["decision_context_pin"] = decision_context_pin
+                token = self._signed(job_id, tenant_id, payload["generation"])
+                self._update(row, status="QUEUED", payload=payload, fence_token=row["fence_token"] + 1,
+                             cancellation_requested_at=None, last_error=None, next_attempt_at=None,
+                             attempt_token_sha256=hashlib.sha256(token.encode()).hexdigest())
+                current = self.queue.get(job_id)
+                if current is None or current.status != JobStatus.FAILED:
+                    raise ScoreDeliveryConflict("SITESCORE_REPLAY_DELIVERY_CONFLICT")
+                delivery_update = self.engine.execute(
+                    "UPDATE durable_jobs SET status=?,delivery_state=NULL,payload_json=?,version=version+1,"
+                    "fence_token=fence_token+1,locked_by=NULL,lease_expires_at=NULL,heartbeat_at=NULL,error_message=NULL,available_at=? "
+                    "WHERE job_id=? AND version=? AND fence_token=?",
+                    (JobStatus.QUEUED.value, json.dumps({"job_id": job_id, "tenant_id": tenant_id, "attempt_token": token}),
+                     self._now().isoformat(), job_id, current.version, current.fence_token),
+                )
+                if delivery_update.rowcount != 1:
+                    raise JobFenceRejectedError("SITESCORE_REPLAY_DELIVERY_CAS_REJECTED")
+                self._event(row, "job.replay_requested", "job_platform", "JobReplayRequestedV1", {
+                    "job_id": job_id, "checkpoint": checkpoint, "requested_by": actor_id,
+                    "reason": reason, "override_retry_budget": False,
+                }, job_event=True)
+                self._audit(row, intake, "sitescore.replay_requested", actor_id)
+                return self._receipt(row)
+        raise denied
 
     def heartbeat(self, job_id: str, expected_version: int, fence_token: int) -> int:
         current = self.queue.get(job_id)

@@ -4,10 +4,13 @@ import math
 import os
 import sys
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from models.sitescore import opening_outcome as _opening_outcome
 from models.sitescore.opening_outcome import (
+    build_discovery_inventory_sql,
     build_sitescore_gate2_receipt,
     build_sitescore_opening_outcome_model_card,
     evaluate_sitescore_opening_outcome_benchmark,
@@ -23,87 +26,55 @@ def run_benchmark_from_inventory(
     db_url: str | None = None,
     records: Sequence[dict[str, Any]] | None = None,
     prediction_receipt: dict[str, Any] | None = None,
+    *,
+    observed_at: str | datetime | None = None,
 ) -> Any:
     """Load inventory records or evaluate provided candidate site records."""
     if records is not None:
         provenance = "provided_records" if records else "no_source"
-        return evaluate_sitescore_opening_outcome_benchmark(records, prediction_receipt=prediction_receipt, provenance=provenance)
+        return evaluate_sitescore_opening_outcome_benchmark(
+            records,
+            prediction_receipt=prediction_receipt,
+            provenance=provenance,
+            observed_at=observed_at,
+        )
+
+    effective_observed_at: str | datetime = (
+        _opening_outcome.datetime.now(UTC) if observed_at is None else observed_at
+    )
 
     # In PG16 environment if DB URL is provided
     if db_url and "postgresql" in db_url.lower():
         try:
             import psycopg
-            conn = psycopg.connect(db_url)
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT
-                        c.entity_id,
-                        c.store_id,
-                        c.target_format_code,
-                        c.opened_on,
-                        c.is_training_eligible,
-                        c.realized_90d_net_revenue,
-                        c.realized_180d_net_revenue,
-                        c.realized_365d_net_revenue,
-                        (CURRENT_DATE - c.opened_on)::integer AS store_age_days,
-                        p.prediction_as_of,
-                        p.model_version,
-                        p.horizon_code,
-                        p.predicted_revenue,
-                        p.p10,
-                        p.p90,
-                        p.p50,
-                        p.dataset_snapshot_id,
-                        p.artifact_lineage_id
-                    FROM model_ready.candidate_site_view c
-                    LEFT JOIN model_ready.sitescore_predictions p
-                        ON (c.entity_id = p.entity_id OR c.store_id = p.store_id)
-                       AND c.opened_on = p.prediction_as_of
-                       AND p.model_version = 'candidate-site-view-v2'
-                    """
+            with psycopg.connect(db_url) as conn, conn.cursor() as cur:
+                cur.execute("SELECT to_regclass('model_ready.sitescore_predictions')")
+                query = build_discovery_inventory_sql(has_predictions_table=cur.fetchone()[0] is not None)
+                cur.execute(query)
+                columns = [column.name for column in cur.description]
+                fetched = [dict(zip(columns, row, strict=True)) for row in cur.fetchall()]
+                return evaluate_sitescore_opening_outcome_benchmark(
+                    fetched,
+                    prediction_receipt=prediction_receipt,
+                    provenance="pg16_query",
+                    observed_at=effective_observed_at,
+                    discovery_inventory_query=query,
                 )
-                rows = cur.fetchall()
-                fetched = []
-                for row in rows:
-                    def _parse_float(val: Any) -> float | None:
-                        if val is not None:
-                            try:
-                                v = float(val)
-                                return v if math.isfinite(v) else None
-                            except (ValueError, TypeError):
-                                return None
-                        return None
-
-                    fetched.append({
-                        "entity_id": str(row[0]),
-                        "store_id": str(row[1]),
-                        "target_format_code": str(row[2]),
-                        "opened_on": str(row[3]) if row[3] else None,
-                        "is_training_eligible": bool(row[4]),
-                        "realized_90d_net_revenue": _parse_float(row[5]),
-                        "realized_m6_net_revenue": _parse_float(row[6]),
-                        "realized_m12_net_revenue": _parse_float(row[7]),
-                        "store_age_days": int(row[8]) if row[8] is not None and math.isfinite(float(row[8])) else 0,
-                        "prediction_as_of": str(row[9]) if row[9] else None,
-                        "model_version": str(row[10]) if row[10] else None,
-                        "horizon_code": str(row[11]) if row[11] else "90d",
-                        "predicted_revenue": _parse_float(row[12]),
-                        "p10": _parse_float(row[13]),
-                        "p90": _parse_float(row[14]),
-                        "p50": _parse_float(row[15]),
-                        "dataset_snapshot_id": str(row[16]) if row[16] else None,
-                        "artifact_lineage_id": str(row[17]) if row[17] else None,
-                    })
-                return evaluate_sitescore_opening_outcome_benchmark(fetched, prediction_receipt=prediction_receipt, provenance="pg16_query")
         except Exception as exc:
             print(f"Notice: PostgreSQL inventory query failed ({exc}); failing closed.", file=sys.stderr)
             return evaluate_sitescore_opening_outcome_benchmark(
-                [], provenance="unreachable_db", db_error=str(exc)
+                [],
+                provenance="unreachable_db",
+                db_error=str(exc),
+                observed_at=effective_observed_at,
             )
 
     # Default inventory check (no source provided)
-    return evaluate_sitescore_opening_outcome_benchmark([], provenance="no_source")
+    return evaluate_sitescore_opening_outcome_benchmark(
+        [],
+        provenance="no_source",
+        observed_at=effective_observed_at,
+    )
 
 
 def write_evidence_markdown(
@@ -234,10 +205,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Optional PostgreSQL database URL",
     )
 
+    parser.add_argument(
+        "--observed-at",
+        help="ISO observation timestamp for reproducible maturity evaluation (defaults to current UTC time)",
+    )
+
     args = parser.parse_args(argv)
 
     db_url = args.db_url or os.getenv("ODAY_DATABASE_URL") or os.getenv("ODP_DATABASE_URL")
-    benchmark_result = run_benchmark_from_inventory(db_url=db_url)
+    benchmark_result = run_benchmark_from_inventory(db_url=db_url, observed_at=args.observed_at)
 
     model_card = build_sitescore_opening_outcome_model_card(
         benchmark_result,

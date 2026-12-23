@@ -16,13 +16,16 @@ from modules.forecastops.domain.forecasting import (
     ForecastAlertPolicyError,
     ForecastOpsError,
     ForecastOutput,
+    OperationalDimension,
     StoreDayObservation,
     _parse_date,
     _parse_datetime,
     _policy_thresholds,
     _sitescore_gap_ratio,
     _utc_datetime,
-    is_green_alert_level,
+    alert_is_unknown_observation,
+    is_actionable_alert_level,
+    resolve_alert_dimension,
 )
 from shared.governance import DecisionPolicyRepository, resolve_policy
 
@@ -77,7 +80,8 @@ FORBIDDEN_FEEDBACK_OVERRIDE_KEYS = frozenset(
         "w24",
         "forecast_bands",
         "trajectory_class",
-        "turning_point_probability",
+        "turning_point_index",
+        "turning_point_calibrated_probability",
         "sitescore_gap_ratio",
         "decision",
         "decision_field",
@@ -119,7 +123,15 @@ class ForecastFeedback:
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        """Enforce the per-day correction invariant for every construction path."""
+        """Enforce revenue-only, per-day corrections for every construction path."""
+        if self.feedback_type is FeedbackType.OUTCOME_CORRECTION:
+            for key in ("target_metric", "operational_dimension", "light_dimension"):
+                if key in self.metadata:
+                    spec = resolve_alert_dimension({"evidence_json": {key: self.metadata[key]}})
+                    if spec is None or spec.dimension is not OperationalDimension.REVENUE:
+                        raise ForecastOpsError(
+                            "corrected_revenue only supports the revenue dimension"
+                        )
         if (
             self.feedback_type is FeedbackType.OUTCOME_CORRECTION
             and self.target_date_start != self.target_date_end
@@ -310,6 +322,10 @@ def calculate_forecast_precision(
     feedbacks: Iterable[ForecastFeedback | Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     """Calculate forecast precision metrics, excluding periods marked by CONTEXT_ANNOTATION."""
+    if forecast.target_metric != OperationalDimension.REVENUE.value:
+        raise ForecastOpsError(
+            "revenue observations cannot evaluate precision for a non-revenue output"
+        )
     # Materialize one-shot inputs once.  Filtering then operates on the stable
     # list, and the same list supplies the unfiltered count.
     materialized_observations = list(actual_observations)
@@ -370,10 +386,8 @@ def calculate_alert_precision_metrics(
 
     for item in alerts:
         raw_level = item.alert_level if isinstance(item, Alert) else item.get("alert_level")
-        if is_green_alert_level(raw_level):
-            # GREEN is a normal forecast outcome, not an alert eligible for
-            # precision evaluation.  Counting it as UNRESOLVED would pollute
-            # both the alert inventory and the maturity denominator.
+        if not is_actionable_alert_level(raw_level) or alert_is_unknown_observation(item)[0]:
+            # GREEN/UNKNOWN are scoring outcomes, not evaluated alerts.
             continue
         total_count += 1
         disp_str: str | None = None
@@ -514,7 +528,15 @@ def backfill_alert_precision(
 
     for item in alerts:
         alert = item if isinstance(item, Alert) else Alert.from_mapping(item)
-        if is_green_alert_level(alert.alert_level):
+        if not is_actionable_alert_level(alert.alert_level) or alert_is_unknown_observation(alert)[0]:
+            updated_alerts.append(alert)
+            continue
+        spec = resolve_alert_dimension(alert)
+        if spec is None or spec.dimension is not OperationalDimension.REVENUE:
+            # This evaluator consumes StoreDayObservation revenue only. Without
+            # same-dimension outcome evidence it must not manufacture TP/FP (or
+            # a known-context result) for cost, CS or equipment alerts. Preserve
+            # any prior manual adjudication and leave new alerts unevaluated.
             updated_alerts.append(alert)
             continue
 

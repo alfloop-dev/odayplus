@@ -54,9 +54,13 @@ class ModelReadyInventory:
     ineligible_row_count: int | None = None
     unknown_eligibility_row_count: int | None = None
     eligible_unlabeled_row_count: int | None = None
+    # Labeled eligible rows whose data_quality_score and confidence were both
+    # measured (a measured 0 counts). Snapshot admission refuses every other row.
+    quality_measured_row_count: int | None = None
 
     @property
-    def ready(self) -> bool:
+    def loadable(self) -> bool:
+        """The relation can be read; unmeasured rows still load as unknown."""
         return (
             self.contract_registry_exists
             and self.contract_trainable
@@ -65,6 +69,10 @@ class ModelReadyInventory:
             and self.eligible_row_count > 0
             and self.labeled_row_count > 0
         )
+
+    @property
+    def ready(self) -> bool:
+        return self.loadable and bool(self.quality_measured_row_count)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -90,6 +98,7 @@ class ModelReadyInventory:
             "ineligible_row_count": self.ineligible_row_count,
             "unknown_eligibility_row_count": self.unknown_eligibility_row_count,
             "eligible_unlabeled_row_count": self.eligible_unlabeled_row_count,
+            "quality_measured_row_count": self.quality_measured_row_count,
             "ready": self.ready,
         }
 
@@ -242,7 +251,9 @@ class PostgresModelReadySource:
                 f"WITH scoped AS MATERIALIZED ("
                 f"SELECT {spec.temporal_column} AS observed_at, {tenant_projection}, "
                 f"entity_id, source_snapshot_ids, is_training_eligible, "
-                f"{spec.label_column} IS NOT NULL AS has_label "
+                f"{spec.label_column} IS NOT NULL AS has_label, "
+                f"data_quality_score IS NOT NULL AND confidence IS NOT NULL "
+                f"AS has_quality "
                 f"FROM {spec.relation} "
                 f"WHERE view_name = ? AND view_version = ?"
                 f"), scoped_stats AS ("
@@ -251,7 +262,9 @@ class PostgresModelReadySource:
                 f"count(*) FILTER (WHERE is_training_eligible IS FALSE) AS ineligible_count, "
                 f"count(*) FILTER (WHERE is_training_eligible IS NULL) AS unknown_eligibility_count, "
                 f"count(*) FILTER (WHERE is_training_eligible IS TRUE AND NOT has_label) "
-                f"AS eligible_unlabeled_count FROM scoped"
+                f"AS eligible_unlabeled_count, "
+                f"count(*) FILTER (WHERE is_training_eligible IS TRUE AND has_label "
+                f"AND has_quality) AS quality_measured_count FROM scoped"
                 f"), eligible AS ("
                 f"SELECT observed_at, tenant_id, source_snapshot_ids, ntile(5) OVER ("
                 f"ORDER BY observed_at, entity_id) AS temporal_fifth "
@@ -273,18 +286,26 @@ class PostgresModelReadySource:
             )
             or {}
         )
+        labeled_count = int(stats.get("labeled_count") or 0)
+        quality_measured_count = (
+            int(stats["quality_measured_count"]) if "quality_measured_count" in stats else None
+        )
         return ModelReadyInventory(
             model_key=spec.key,
             relation=spec.relation,
             contract_registry_exists=True,
             contract_version=contract_version,
             contract_trainable=True,
-            blocked_reason=None,
+            blocked_reason=(
+                "MODEL_READY_QUALITY_UNMEASURED"
+                if labeled_count and quality_measured_count == 0
+                else None
+            ),
             relation_exists=True,
             available_columns=columns,
             missing_columns=(),
             eligible_row_count=int(stats.get("eligible_count") or 0),
-            labeled_row_count=int(stats.get("labeled_count") or 0),
+            labeled_row_count=labeled_count,
             temporal_min=_text_timestamp(stats.get("temporal_min")),
             temporal_max=_text_timestamp(stats.get("temporal_max")),
             train_row_count=int(stats.get("train_count") or 0),
@@ -300,17 +321,25 @@ class PostgresModelReadySource:
             eligible_unlabeled_row_count=(
                 int(stats["eligible_unlabeled_count"]) if "eligible_unlabeled_count" in stats else None
             ),
+            quality_measured_row_count=quality_measured_count,
         )
 
     def load(self, spec: ModelSpec, bounds: DataBounds) -> LoadedModelReadyRows:
         inventory = self.inventory(spec)
-        if not inventory.ready:
+        if not inventory.loadable:
             missing = ", ".join(inventory.missing_columns) or "eligible labeled rows"
             reason = inventory.blocked_reason or f"missing {missing}"
             raise ModelReadyDataError(
                 f"{spec.key}: model-ready relation is not trainable; {reason}"
             )
-        columns = ", ".join(spec.required_columns)
+        selected_columns = list(spec.required_columns)
+        if (
+            spec.prior_feature_maturity_column
+            and spec.prior_feature_maturity_column in inventory.available_columns
+            and spec.prior_feature_maturity_column not in selected_columns
+        ):
+            selected_columns.append(spec.prior_feature_maturity_column)
+        columns = ", ".join(selected_columns)
         sql = (
             f"SELECT {columns} FROM {spec.relation} "
             f"WHERE is_training_eligible = true "
@@ -344,8 +373,19 @@ class PostgresModelReadySource:
                 raise ModelReadyDataError(
                     f"{spec.key}: loaded row is not training eligible"
                 )
+            if (
+                spec.prior_feature_maturity_column
+                and spec.prior_feature_maturity_column in row
+                and row[spec.prior_feature_maturity_column] is None
+            ):
+                raise ModelReadyDataError(
+                    f"{spec.key}: loaded row is missing {spec.prior_feature_maturity_column}"
+                )
         import hashlib
 
+        # The fingerprint binds the declared model-ready contract columns. The
+        # optional prior-feature maturity guard is projected and NULL-checked
+        # above; the installed view version/SQL digest already binds its source.
         query_fingerprint = hashlib.sha256(
             (
                 f"{spec.relation}|{','.join(spec.required_columns)}|"
@@ -534,6 +574,17 @@ class GcsArtifactStore:
         version: str,
     ) -> list[ArtifactRecord]:
         return [record for record in self.list_artifacts(model_name) if record.version == version]
+
+    def restore_artifact(self, artifact_id: str, record: ArtifactRecord | None) -> None:
+        if record is None:
+            self._records.pop(artifact_id, None)
+            return
+        if (
+            record.artifact_id != artifact_id
+            or not self.verify_uri(record.uri, record.content_digest)
+        ):
+            raise ValueError(f"artifact {artifact_id!r} cannot be restored to {record.uri!r}")
+        self._records[artifact_id] = record
 
     def verify(self, artifact_id: str) -> bool:
         record = self.get_artifact(artifact_id)

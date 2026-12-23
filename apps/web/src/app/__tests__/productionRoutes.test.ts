@@ -201,4 +201,29 @@ describe("canonical production routes", () => {
     expect(source).toContain("selected: intakeId");
     expect(source).not.toContain("redirect(");
   });
+
+  it("converges Market Intelligence into Network workspace and wires canonical geocoder adoption", () => {
+    const operatorPage = readFileSync(
+      resolve(process.cwd(), "src/app/operator/page.tsx"),
+      "utf8",
+    );
+    const networkWorkspace = readFileSync(
+      resolve(process.cwd(), "features/operator/NetworkFindAreasWorkspace.tsx"),
+      "utf8",
+    );
+    const findAreas = readFileSync(
+      resolve(process.cwd(), "features/operator/network/FindAreasPanel.tsx"),
+      "utf8",
+    );
+    const geocoderClient = readFileSync(
+      resolve(process.cwd(), "features/operator/network/geocoder/geocoderClient.ts"),
+      "utf8",
+    );
+
+    expect(operatorPage).not.toContain("<MarketIntelligencePanel");
+    expect(networkWorkspace).toContain("NetworkMarketIntelligencePanel");
+    expect(networkWorkspace).toContain("adoptGeocodeCandidate");
+    expect(findAreas).not.toContain("onSelect={() => undefined}");
+    expect(geocoderClient).toContain("isFrozenProviderGatewayUrl");
+  });
 });

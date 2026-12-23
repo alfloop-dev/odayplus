@@ -1,8 +1,10 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { GrowthWorkspace } from "../GrowthWorkspace";
 import {
+  closeoutGate,
+  judgeEffectiveness,
   FIXTURE_FRESHNESS,
   buildGrowthViewModel,
   GROWTH_ITEMS,
@@ -1438,5 +1440,433 @@ describe("GrowthWorkspace API loading", () => {
         headers: expect.objectContaining({ "X-Operator-Role": "marketing-manager" }),
       }),
     );
+  });
+
+  it("renders persisted AdLift report/job traceability, maturity vs credibility, and simulation disclosure", () => {
+    vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "true");
+    const linkedAction = {
+      ...GROWTH_ITEMS[0],
+      id: "growth-adlift-linked-1",
+      kind: "adlift" as const,
+      sourceRecommendationId: undefined,
+      campaignId: "camp-spring-1",
+      adliftJobId: "job-adlift-1",
+      interventionId: "int-adlift-1",
+      observedLift: null,
+      evidenceLevel: null,
+      adlift: {
+        status: "AVAILABLE" as const,
+        campaignId: "camp-spring-1",
+        jobId: "job-adlift-1",
+        jobStatus: "succeeded",
+        reportId: "adlift-report-123",
+        reportVersion: 2,
+        interventionId: "int-adlift-1",
+        dataSource: "SIMULATED" as const,
+        banditEnabled: false,
+        maturityStatus: "IMMATURE" as const,
+        observationMature: false,
+        outcomeQualified: false,
+        disqualificationReasons: ["observation_window_not_mature"],
+        effectiveControlCount: 1,
+        controlStoreIds: ["c-clean"],
+        preTrendStatus: "PASS",
+        placeboStatus: "PASS",
+        incrementalRevenue: 4000,
+        incrementalGrossMargin: 2000,
+        iromi: 2.0,
+        evidenceLevel: "L3",
+        causalClaimAllowed: true,
+        recommendation: "SCALE",
+        uncertaintyReasons: [],
+        matchingBalance: {
+          candidate_control_count: 2,
+          eligible_control_count: 1,
+          excluded_control_count: 1,
+          degraded_control_count: 0,
+          effective_control_count: 1,
+          pre_revenue_gap_before: 120,
+          pre_revenue_gap_after: 10,
+          standardized_mean_diff_before: 0.8,
+          standardized_mean_diff_after: 0.1,
+        },
+        controlCandidates: [
+          { store_id: "c-promo", status: "excluded" as const, reasons: ["confounding_event:promotion"] },
+          { store_id: "c-clean", status: "matched" as const, reasons: ["store_type_match"] },
+        ],
+      },
+    };
+
+    render(
+      <GrowthWorkspace
+        apiData={{
+          availability: "ready",
+          freshness: FIXTURE_FRESHNESS,
+          fromApi: true,
+          segments: SEGMENTS,
+          recommendations: [],
+          items: [linkedAction],
+        }}
+        searchParams={{ item: linkedAction.id }}
+      />,
+    );
+
+    const card = screen.getByTestId(`growth-item-${linkedAction.id}`);
+    expect(within(card).getByTestId("growth-card-adlift-ref")).toHaveTextContent("camp-spring-1");
+    expect(within(card).getByTestId("growth-card-adlift-ref")).toHaveTextContent("adlift-report-123 v2");
+    expect(within(card).getByTestId("growth-card-adlift-ref")).toHaveTextContent("job-adlift-1");
+    expect(card).toHaveTextContent("NT$4,000");
+
+    const panel = screen.getByTestId("growth-adlift-report-panel");
+    expect(panel).toHaveTextContent("adlift-report-123 (v2)");
+    expect(panel).toHaveTextContent("job-adlift-1 (succeeded)");
+    expect(within(panel).getByTestId("growth-adlift-maturity")).toHaveTextContent("觀察中（未成熟）");
+    expect(within(panel).getByTestId("growth-adlift-credibility")).toHaveTextContent("L3 · 可宣稱因果效果");
+    expect(within(panel).getByTestId("growth-adlift-candidates")).toHaveTextContent("confounding_event:promotion");
+    expect(within(panel).getByTestId("growth-adlift-simulation-notice")).toHaveTextContent("SIMULATED");
+    expect(within(panel).getByTestId("growth-adlift-simulation-notice")).toHaveTextContent("未啟用自動 Bandit／RL");
+    expect(screen.getByTestId("growth-closeout-gate")).toHaveAttribute("data-can-close", "false");
+  });
+
+  it("blocks closeout and discloses non-causality when effective controls are missing or uncertain", () => {
+    vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "true");
+    const noControlAction = {
+      ...GROWTH_ITEMS[0],
+      id: "growth-adlift-no-ctrl",
+      kind: "adlift" as const,
+      campaignId: "camp-no-ctrl",
+      adlift: {
+        status: "AVAILABLE" as const,
+        campaignId: "camp-no-ctrl",
+        reportId: "adlift-report-nc",
+        reportVersion: 1,
+        dataSource: "SIMULATED" as const,
+        banditEnabled: false,
+        maturityStatus: "MATURE" as const,
+        observationMature: true,
+        outcomeQualified: false,
+        effectiveControlCount: 0,
+        controlStoreIds: [],
+        preTrendStatus: "NOT_TESTED",
+        placeboStatus: "NOT_TESTED",
+        incrementalRevenue: 1500,
+        incrementalGrossMargin: 750,
+        iromi: 1.5,
+        evidenceLevel: "L1",
+        causalClaimAllowed: false,
+        recommendation: "INCONCLUSIVE",
+        uncertaintyReasons: ["unknown_event_context"],
+      },
+    };
+
+    render(
+      <GrowthWorkspace
+        apiData={{
+          availability: "ready",
+          freshness: FIXTURE_FRESHNESS,
+          fromApi: true,
+          segments: SEGMENTS,
+          recommendations: [],
+          items: [noControlAction],
+        }}
+        searchParams={{ item: noControlAction.id }}
+      />,
+    );
+
+    const panel = screen.getByTestId("growth-adlift-report-panel");
+    expect(within(panel).getByTestId("growth-adlift-maturity")).toHaveTextContent("已成熟");
+    expect(within(panel).getByTestId("growth-adlift-credibility")).toHaveTextContent("L1 · 不可宣稱因果效果");
+    expect(panel).toHaveTextContent("缺有效對照，不得宣稱有效因果效果");
+    expect(panel).toHaveTextContent("unknown_event_context");
+    expect(screen.getByTestId("growth-closeout-gate")).toHaveAttribute("data-can-close", "false");
+  });
+
+  it.each([
+    ["a report the reader may not open", {
+      status: "UNAVAILABLE" as const, reportId: null, reportVersion: null,
+      accessDeniedReasons: ["adlift_view_denied"], causalClaimAllowed: false,
+    }, "INCONCLUSIVE", "growth-adlift-access-denied", "AdLift 報表／工作"],
+    ["a pre-execution report", {
+      status: "AVAILABLE" as const, reportId: "rep-readiness", reportVersion: 1,
+      effectiveControlCount: 1, evidenceLevel: "L3", reportStage: "READINESS" as const,
+      causalClaimAllowed: false,
+    }, "PENDING", "growth-adlift-stage", "執行前就緒報表"],
+  ])("does not treat %s as the action's result", (_name, adlift, outcome, testId, text) => {
+    const item = {
+      ...GROWTH_ITEMS[0], id: "growth-not-a-result", kind: "adlift" as const,
+      sourceRecommendationId: undefined, status: "OUTCOME_READY" as const, campaignId: "camp-x",
+      observedLift: 9, targetLift: 1, evidenceLevel: "L3" as const,
+      adlift: { campaignId: "camp-x", maturityStatus: "MATURE" as const, observationMature: true, ...adlift },
+    };
+    expect(judgeEffectiveness(item)).toBe(outcome);
+    expect(closeoutGate(item)).toMatchObject({ outcome, canClose: false });
+    render(
+      <GrowthWorkspace
+        apiData={{
+          availability: "ready", freshness: FIXTURE_FRESHNESS, fromApi: true,
+          segments: SEGMENTS, recommendations: [], items: [item],
+        }}
+        searchParams={{ item: item.id }}
+      />,
+    );
+    expect(screen.getByTestId(testId)).toHaveTextContent(text);
+  });
+
+  it.each([
+    ["a mismatched intervention", {
+      status: "UNAVAILABLE" as const, campaignId: "camp-refused", jobId: "job-refused",
+      interventionId: "int-other", reportId: null, reportVersion: null,
+      maturityStatus: "UNAVAILABLE" as const, observationMature: null, outcomeQualified: false,
+      mismatchReasons: ["intervention_campaign_mismatch"],
+      disqualificationReasons: ["intervention_campaign_mismatch"], causalClaimAllowed: false,
+    }, "intervention_campaign_mismatch"],
+    ["an unreadable requested job", {
+      status: "UNAVAILABLE" as const, campaignId: "camp-refused", jobId: "job-refused",
+      reportId: null, reportVersion: null, maturityStatus: "UNAVAILABLE" as const,
+      outcomeQualified: false, mismatchReasons: ["job_not_found"],
+      disqualificationReasons: ["job_not_found"], causalClaimAllowed: false,
+    }, "job_not_found"],
+    ["no readback at all", undefined, "不使用示範效果代替實際結果"],
+  ])("keeps the Growth refusal in list and detail for %s", async (_name, adlift, reason) => {
+    vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "true");
+    // The campaign's own report is readable, mature and L3. It must not be used.
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL) => new Response(JSON.stringify({
+      report_id: "rep-l3", report_version: 1, campaign_id: "camp-refused",
+      effective_control_count: 2, control_store_ids: ["c1", "c2"], pre_trend_status: "PASS",
+      incremental_revenue: 987654, incremental_gross_margin: 1600, evidence_level: "L3",
+      causal_claim_allowed: true, uncertainty_reasons: [],
+    }), { status: 200, headers: { "Content-Type": "application/json" } }));
+    vi.stubGlobal("fetch", fetchMock);
+    const refused = {
+      ...GROWTH_ITEMS[0], id: "growth-refused", kind: "adlift" as const,
+      sourceRecommendationId: undefined, status: "OUTCOME_READY" as const,
+      campaignId: "camp-refused", adliftJobId: "job-refused", interventionId: "int-other",
+      observedLift: 9, targetLift: 1, evidenceLevel: "L3" as const, adlift,
+    };
+    render(
+      <GrowthWorkspace
+        activeRoleId="marketing-manager"
+        apiData={{
+          availability: "ready",
+          freshness: FIXTURE_FRESHNESS,
+          fromApi: true,
+          segments: SEGMENTS,
+          recommendations: [],
+          items: [refused],
+        }}
+        searchParams={{ item: refused.id }}
+      />,
+    );
+    // Let any effect the detail might start settle before judging the screen.
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+    const card = screen.getByTestId(`growth-item-${refused.id}`);
+    const detail = screen.getByTestId("growth-item-detail");
+    expect(card).toHaveTextContent("尚未取得 AdLift 報表");
+    expect(card).toHaveTextContent("成效：待判定");
+    expect(within(detail).getByTestId("growth-adlift-unavailable")).toHaveTextContent(reason);
+    for (const surface of [card, detail]) {
+      expect(surface).not.toHaveTextContent("rep-l3");
+      expect(surface).not.toHaveTextContent("987,654");
+      expect(surface).not.toHaveTextContent("· 可宣稱因果效果");
+    }
+    expect(screen.getByTestId("growth-closeout-gate")).toHaveAttribute("data-can-close", "false");
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).includes("/adlift/"))).toEqual([]);
+  });
+
+  it("shows a historical report without matching diagnostics as unknown, not as a clean claim", () => {
+    vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "true");
+    const historical = {
+      ...GROWTH_ITEMS[0], id: "growth-historical", kind: "adlift" as const,
+      sourceRecommendationId: undefined, campaignId: "camp-old",
+      adlift: {
+        status: "AVAILABLE" as const, campaignId: "camp-old", reportId: "rep-old", reportVersion: 1,
+        maturityStatus: "MATURE" as const, observationMature: true, matchingMode: null,
+        effectiveControlCount: null, controlStoreIds: ["c1"], incrementalRevenue: 4000,
+        evidenceLevel: "L3", causalClaimAllowed: false,
+        uncertaintyReasons: ["matching_diagnostics_unavailable"],
+      },
+    };
+    render(
+      <GrowthWorkspace
+        apiData={{
+          availability: "ready",
+          freshness: FIXTURE_FRESHNESS,
+          fromApi: true,
+          segments: SEGMENTS,
+          recommendations: [],
+          items: [historical],
+        }}
+        searchParams={{ item: historical.id }}
+      />,
+    );
+    expect(screen.getByTestId(`growth-item-${historical.id}`)).toHaveTextContent("觀測增量（不可宣稱因果）");
+    const panel = screen.getByTestId("growth-adlift-report-panel");
+    expect(panel).toHaveTextContent("未知（c1）");
+    expect(panel).toHaveTextContent("matching_diagnostics_unavailable");
+    expect(within(panel).getByTestId("growth-adlift-credibility")).toHaveTextContent("不可宣稱因果效果");
+    expect(screen.getByTestId("growth-closeout-gate")).toHaveAttribute("data-can-close", "false");
+  });
+
+  it("judges a matured OBSERVING AdLift action from its saved report, without caller-filled numbers", async () => {
+    vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "true");
+    const matured = {
+      ...GROWTH_ITEMS[0],
+      id: "growth-adlift-observing-1",
+      kind: "adlift" as const,
+      sourceRecommendationId: undefined,
+      status: "OBSERVING" as const,
+      campaignId: "camp-formal-1",
+      adliftJobId: null,
+      interventionId: "int-formal-1",
+      // The action itself holds no lift or rung: the saved report is the basis.
+      observedLift: null,
+      evidenceLevel: null,
+      observation: { status: "MATURE" as const, startedAt: "2026-05-11T00:00:00+00:00",
+        endsAt: "2026-05-25T00:00:00+00:00", days: 14, observedAt: "2026-06-01T00:00:00+00:00" },
+      adlift: {
+        status: "AVAILABLE" as const, campaignId: "camp-formal-1", jobId: "job-formal-1", jobStatus: "succeeded",
+        reportId: "adlift-report-formal", reportVersion: 3, reportStage: "OUTCOME",
+        readinessReportId: "adlift-report-ready", interventionId: "int-formal-1", interventionIds: ["int-formal-1"],
+        dataSource: "SIMULATED" as const, banditEnabled: false, maturityStatus: "MATURE" as const,
+        observationMature: true, outcomeQualified: true, disqualificationReasons: [], mismatchReasons: [],
+        accessDeniedReasons: [], effectiveControlCount: 1, controlStoreIds: ["c-clean"], preTrendStatus: "PASS",
+        placeboStatus: "PASS", incrementalRevenue: 6000, incrementalGrossMargin: 3000, surfaceRevenue: 17000,
+        iromi: 3.0, evidenceLevel: "L3", observedLift: 54.55, causalClaimAllowed: true, recommendation: "SCALE",
+        uncertaintyReasons: [],
+      },
+    };
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response(JSON.stringify({
+      id: matured.id, growth_outcome: "EFFECTIVE", status: "CLOSED", correlation_id: "synthetic-formal-close",
+    }), { status: 200, headers: { "Content-Type": "application/json" } }));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<GrowthWorkspace apiData={{ availability: "ready", freshness: FIXTURE_FRESHNESS, fromApi: true,
+      segments: SEGMENTS, recommendations: [], items: [matured] }} searchParams={{ item: matured.id }} />);
+
+    // No disabled "觀察中" step stands between the matured read and the judgement.
+    expect(screen.queryByTestId("growth-transition-action")).not.toBeInTheDocument();
+    expect(screen.getByTestId("growth-closeout-gate")).toHaveAttribute("data-can-close", "true");
+    fireEvent.click(screen.getByTestId("growth-outcome-open"));
+    const dialog = screen.getByRole("dialog", { name: "活動成效判斷" });
+    expect(dialog).toHaveTextContent("+54.5%");
+    fireEvent.change(within(dialog).getByLabelText("判斷理由（寫入 Decision Log）"), { target: { value: "正式結果達標" } });
+    fireEvent.click(screen.getByTestId("growth-close-button"));
+    await screen.findByTestId("growth-closeout-success");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(String(url)).toContain(`/actions/${matured.id}/outcome`);
+    const sent = JSON.parse(String((init as RequestInit).body));
+    expect(sent).toMatchObject({ outcome: "EFFECTIVE", requiredAction: "CLOSE", rationale: "正式結果達標" });
+    // The server takes the lift and rung from the same saved report; the browser restates none.
+    expect(sent.observedLift).toBeNull();
+    expect(sent.evidenceLevel).toBeNull();
+  });
+
+  it("offers a matured unlinked OBSERVING action its judgement but never closes it without a measured lift", () => {
+    vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "true");
+    // Mirrors seed growth-7004: no AdLift link, server-recorded window matured, no lift.
+    const matured = {
+      ...GROWTH_ITEMS[0], id: "growth-observing-matured-unmeasured", status: "OBSERVING" as const,
+      sourceRecommendationId: undefined, campaignId: null, adliftJobId: null, interventionId: null, adlift: null,
+      observedLift: null, evidenceLevel: null,
+      observation: { status: "MATURE" as const, startedAt: "2026-07-05T00:00:00+00:00",
+        endsAt: "2026-07-19T00:00:00+00:00", days: 14, observedAt: "2026-12-21T00:00:00+00:00" },
+    };
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    render(<GrowthWorkspace apiData={{ availability: "ready", freshness: FIXTURE_FRESHNESS, fromApi: true,
+      segments: SEGMENTS, recommendations: [], items: [matured] }} searchParams={{ item: matured.id }} />);
+    expect(screen.queryByTestId("growth-transition-panel")).not.toBeInTheDocument();
+    expect(screen.getByTestId("growth-closeout-gate")).toHaveAttribute("data-can-close", "false");
+    expect(screen.getByTestId("growth-required-action")).toHaveTextContent("需先：延長觀察");
+    fireEvent.click(screen.getByTestId("growth-outcome-open"));
+    const dialog = screen.getByRole("dialog", { name: "活動成效判斷" });
+    fireEvent.change(within(dialog).getByLabelText("判斷理由（寫入 Decision Log）"), { target: { value: "尚無量測" } });
+    expect(screen.getByTestId("growth-close-button")).toBeDisabled();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps an immature OBSERVING action on observation instead of offering a judgement", () => {
+    vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "true");
+    const observing = {
+      ...GROWTH_ITEMS[0], id: "growth-observing-immature", status: "OBSERVING" as const,
+      observedLift: null, evidenceLevel: null,
+      observation: { status: "OBSERVING" as const, startedAt: "2026-05-11T00:00:00+00:00",
+        endsAt: "2026-05-25T00:00:00+00:00", days: 14, observedAt: "2026-05-20T00:00:00+00:00" },
+    };
+    render(<GrowthWorkspace apiData={{ availability: "ready", freshness: FIXTURE_FRESHNESS, fromApi: true,
+      segments: SEGMENTS, recommendations: [], items: [observing] }} searchParams={{ item: observing.id }} />);
+    expect(screen.getByTestId("growth-transition-action")).toBeDisabled();
+    expect(screen.queryByTestId("growth-outcome-open")).not.toBeInTheDocument();
+  });
+
+  it("sends AdLift bindings through the normal draft builder flow", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/conflicts/check")) {
+        return new Response(JSON.stringify({ checks: [], blocked: false, reasons: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/actions") && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({
+            id: "growth-ui-linked-1",
+            status: "DRAFT",
+            kind: "offpeak",
+            correlation_id: "corr-ui-1",
+            campaignId: "camp-A",
+            adliftJobId: "job-A",
+            interventionId: "int-A",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <GrowthWorkspace
+        activeRoleId="marketing-manager"
+        apiData={{
+          availability: "ready",
+          freshness: FIXTURE_FRESHNESS,
+          fromApi: true,
+          segments: SEGMENTS,
+          recommendations: [],
+          items: [],
+        }}
+        searchParams={{ builder: "offpeak", segment: SEGMENTS[0].id }}
+      />,
+    );
+
+    const step1 = await screen.findByTestId("growth-builder-step-1");
+    fireEvent.change(step1.querySelector('input[name="name"]')!, { target: { value: "UI AdLift 綁定測試" } });
+    fireEvent.click(screen.getByTestId("growth-builder-next"));
+
+    const step2 = await screen.findByTestId("growth-builder-step-2");
+    fireEvent.change(step2.querySelector('input[name="campaignId"]')!, { target: { value: "camp-A" } });
+    fireEvent.change(step2.querySelector('input[name="adliftJobId"]')!, { target: { value: "job-A" } });
+    fireEvent.change(step2.querySelector('input[name="interventionId"]')!, { target: { value: "int-A" } });
+    fireEvent.click(screen.getByTestId("growth-builder-next"));
+    await screen.findByTestId("growth-builder-step-3");
+    fireEvent.click(screen.getByTestId("growth-builder-next"));
+    await screen.findByTestId("growth-builder-step-4");
+    fireEvent.click(screen.getByTestId("growth-builder-next"));
+    await screen.findByTestId("growth-builder-step-5");
+    fireEvent.click(screen.getByTestId("growth-draft-submit"));
+
+    await waitFor(() => {
+      const postCall = fetchMock.mock.calls.find(
+        ([url, init]) => String(url).endsWith("/actions") && init?.method === "POST",
+      );
+      expect(postCall).toBeTruthy();
+      const sent = JSON.parse(String(postCall?.[1]?.body));
+      expect(sent.campaignId).toBe("camp-A");
+      expect(sent.adliftJobId).toBe("job-A");
+      expect(sent.interventionId).toBe("int-A");
+    });
   });
 });

@@ -22,6 +22,9 @@ from shared.infrastructure.persistence.assisted_listing_intake import DurableAss
 from shared.infrastructure.persistence.factory import PersistenceBundle
 from tests.intake_workflow_fixture import SyntheticIntakeWorkflowPolicy
 from tests.integration.test_assisted_listing_identity import canonical_graph as canonical_graph
+from tests.integration.test_operator_intake_workflow_postgresql import (
+    bridge_database as bridge_database,
+)
 
 pytestmark = pytest.mark.requires_live_env
 
@@ -2476,3 +2479,236 @@ def test_native_completion_rollback_and_backpressure_preserve_atomicity_and_same
         assert retried.status_code == 200, retried.text
         assert retried.json()["status"] == "COMPLETED"
         assert bundle.canonical_identity_graph().audit_sink.writer.verify_chain(ids["tenant"]).ok
+
+
+FRESHNESS_PATCH = "infra/db/migrations/000041_native_intake_source_freshness.sql"
+
+
+def _apply_freshness_patch(db):
+    from pathlib import Path
+
+    with db.connect() as connection:
+        connection.execute((Path(__file__).resolve().parents[2] / FRESHNESS_PATCH).read_text())
+
+
+def _set_freshness_policy(db, policy, max_age):
+    with db.connect() as connection:
+        connection.execute("UPDATE intake.source_registry SET freshness_policy_version=%s,freshness_max_age_seconds=%s,"
+            "version=version+1 WHERE source_id='synthetic-feed'", (policy, max_age))
+
+
+def _age_snapshot(db, snapshot_id, age):
+    # Move the whole recorded observation back; stored_at stays at or after observed_at.
+    with db.connect() as connection:
+        connection.execute("UPDATE intake.source_snapshots SET captured_at=captured_at-%s,observed_at=observed_at-%s "
+            "WHERE source_snapshot_id=%s", (age, age, snapshot_id))
+
+
+def _snapshot_freshness(client, intake_id):
+    response = client.get(f"/api/v1/canonical-intakes/{intake_id}", params={"include_evidence": "true"})
+    assert response.status_code == 200, response.text
+    page = response.json()["processing_evidence"]
+    verdicts = {item["metadata"]["source_snapshot_id"]: item for item in page["items"] if item["kind"] == "SNAPSHOT"}
+    assert all("freshness" not in item for item in page["items"] if item["kind"] == "PARSER_RUN")
+    return page, verdicts
+
+
+def test_processing_evidence_freshness_is_one_server_verdict_from_the_source_policy(canonical_graph, native_api):
+    _, _, _, db = canonical_graph
+    client, _, _ = native_api
+    receipt, snapshots, _, _ = _retained_processing_evidence(canonical_graph, native_api, 2)
+    old, new = snapshots
+    _age_snapshot(db, old, timedelta(days=2))
+
+    # Without the registry patch nothing can be judged, and no default age applies.
+    _, verdicts = _snapshot_freshness(client, receipt["intake_id"])
+    assert {v["freshness"]["reason_code"] for v in verdicts.values()} == {"SOURCE_FRESHNESS_POLICY_UNAVAILABLE"}
+    assert {v["freshness"]["verdict"] for v in verdicts.values()} == {"UNKNOWN"}
+
+    _apply_freshness_patch(db)
+    _, verdicts = _snapshot_freshness(client, receipt["intake_id"])
+    for item in verdicts.values():
+        assert item["freshness"] | {"basis_at": None} == {
+            "verdict": "UNKNOWN", "reason_code": "SOURCE_FRESHNESS_POLICY_UNDEFINED",
+            "rule_version": "native-source-freshness-v1", "basis": "observed_at", "basis_at": None,
+            "stale_after": None, "policy_version": None, "max_age_seconds": None, "source_policy_version": 1}
+        assert item["freshness"]["basis_at"] == item["metadata"]["observed_at"]
+
+    # Daily cadence: the old snapshot is stale, the newly saved one is fresh;
+    # neither inherits the other's verdict.
+    _set_freshness_policy(db, "daily-listing-v1", 86_400)
+    page, verdicts = _snapshot_freshness(client, receipt["intake_id"])
+    assert verdicts[old]["freshness"]["verdict"] == "STALE"
+    assert verdicts[old]["freshness"]["reason_code"] == "MAX_AGE_EXCEEDED"
+    assert verdicts[new]["freshness"]["verdict"] == "FRESH"
+    for item in verdicts.values():
+        freshness = item["freshness"]
+        assert (freshness["policy_version"], freshness["max_age_seconds"], freshness["source_policy_version"]) == (
+            "daily-listing-v1", 86_400, 2)
+        assert datetime.fromisoformat(freshness["stale_after"]) == (
+            datetime.fromisoformat(item["metadata"]["observed_at"]) + timedelta(days=1))
+        assert (freshness["verdict"] == "FRESH") == (
+            datetime.fromisoformat(page["observed_at"]) < datetime.fromisoformat(freshness["stale_after"]))
+
+    # A weekly source keeps the same two-day-old snapshot fresh; a reload
+    # reads the current policy version instead of the previous verdict.
+    _set_freshness_policy(db, "weekly-listing-v1", 7 * 86_400)
+    _, verdicts = _snapshot_freshness(client, receipt["intake_id"])
+    assert {key: v["freshness"]["verdict"] for key, v in verdicts.items()} == {old: "FRESH", new: "FRESH"}
+    assert {v["freshness"]["source_policy_version"] for v in verdicts.values()} == {3}
+
+    # Hourly cadence: the new snapshot ages out once it is two hours old.
+    _set_freshness_policy(db, "hourly-listing-v1", 3600)
+    _age_snapshot(db, new, timedelta(hours=2))
+    _, verdicts = _snapshot_freshness(client, receipt["intake_id"])
+    assert {key: v["freshness"]["verdict"] for key, v in verdicts.items()} == {old: "STALE", new: "STALE"}
+
+    # The paged evidence endpoint returns the same verdicts.
+    paged = client.get(f'/api/v1/canonical-intakes/{receipt["intake_id"]}/processing-evidence',
+        params={"intake_version": receipt["version"]})
+    assert paged.status_code == 200, paged.text
+    assert {item["metadata"]["source_snapshot_id"]: item["freshness"]["verdict"]
+            for item in paged.json()["items"] if item["kind"] == "SNAPSHOT"} == {old: "STALE", new: "STALE"}
+
+
+def test_processing_evidence_freshness_refuses_wrong_times_and_undeclared_policies(canonical_graph, native_api):
+    import psycopg
+
+    _, _, _, db = canonical_graph
+    client, _, _ = native_api
+    _apply_freshness_patch(db)
+    _set_freshness_policy(db, "monthly-listing-v1", 30 * 86_400)
+    receipt, snapshots, _, _ = _retained_processing_evidence(canonical_graph, native_api)
+    with db.connect() as connection:
+        connection.execute("UPDATE intake.source_snapshots SET observed_at=stored_at+interval '1 minute' "
+            "WHERE source_snapshot_id=%s", (snapshots[0],))
+    _, verdicts = _snapshot_freshness(client, receipt["intake_id"])
+    assert verdicts[snapshots[0]]["freshness"] | {"basis_at": None} == {
+        "verdict": "UNKNOWN", "reason_code": "SNAPSHOT_OBSERVATION_TIME_INVALID",
+        "rule_version": "native-source-freshness-v1", "basis": "observed_at", "basis_at": None,
+        "stale_after": None, "policy_version": None, "max_age_seconds": None, "source_policy_version": None}
+
+    # Partial, blank or non-positive policies cannot be saved, and the patch
+    # is rerunnable without granting any source a maximum age.
+    for policy, max_age in ((None, 3600), ("hourly-v1", None), (" ", 3600), ("hourly-v1", 0), ("hourly-v1", -1)):
+        with pytest.raises(psycopg.errors.CheckViolation), db.connect() as connection:
+            connection.execute("UPDATE intake.source_registry SET freshness_policy_version=%s,"
+                "freshness_max_age_seconds=%s WHERE source_id='synthetic-feed'", (policy, max_age))
+    _set_freshness_policy(db, None, None)
+    _apply_freshness_patch(db)
+    with db.connect() as connection:
+        assert connection.execute("SELECT count(*) FROM intake.source_registry WHERE freshness_policy_version "
+            "IS NOT NULL OR freshness_max_age_seconds IS NOT NULL").fetchone() == (0,)
+
+
+def test_processing_evidence_freshness_follows_the_reading_account(canonical_graph, native_api):
+    _, _, _, db = canonical_graph
+    client, caller, _ = native_api
+    _apply_freshness_patch(db)
+    _set_freshness_policy(db, "daily-listing-v1", 86_400)
+    first = caller["principal"]
+    mine, my_snapshots, _, _ = _retained_processing_evidence(canonical_graph, native_api)
+    caller["principal"] = replace(first, subject_id=str(uuid4()))
+    theirs, their_snapshots, _, _ = _retained_processing_evidence(canonical_graph, native_api)
+    _age_snapshot(db, their_snapshots[0], timedelta(days=3))
+
+    _, verdicts = _snapshot_freshness(client, theirs["intake_id"])
+    assert {key: v["freshness"]["verdict"] for key, v in verdicts.items()} == {their_snapshots[0]: "STALE"}
+    # The switched account cannot read, or inherit, the other account's verdict.
+    denied = client.get(f'/api/v1/canonical-intakes/{mine["intake_id"]}', params={"include_evidence": "true"})
+    assert denied.status_code == 403 and "freshness" not in denied.text
+    caller["principal"] = replace(first, scope=Scope(tenant_id=str(uuid4())))
+    foreign = client.get(f'/api/v1/canonical-intakes/{mine["intake_id"]}', params={"include_evidence": "true"})
+    assert foreign.status_code == 404 and "freshness" not in foreign.text
+
+    caller["principal"] = first
+    _, verdicts = _snapshot_freshness(client, mine["intake_id"])
+    assert {key: v["freshness"]["verdict"] for key, v in verdicts.items()} == {my_snapshots[0]: "FRESH"}
+
+
+@pytest.fixture(params=["legacy", "native"])
+def queued_score(request, tmp_path, monkeypatch):
+    """One approved score, queued on a registry that predates the freshness patch."""
+    from tests.integration import test_intake_score_delivery_postgresql as delivery
+    from tests.integration import test_operator_intake_promotion_postgresql as promotion
+
+    # Deliberately non-secret, local synthetic material; never production config.
+    monkeypatch.setenv("ODP_INTAKE_SCORE_ATTEMPT_SIGNING_KEY", "synthetic-local-score-freshness-test-key")
+    monkeypatch.setenv("ODP_INTAKE_SCORE_RETRY_POLICY_JSON", json.dumps({
+        "policy_id": "synthetic-local-score-retry-v1", "version": 1,
+        "max_attempts": 5, "backoff_seconds": [10, 30, 120, 600]}))
+    if request.param == "legacy":
+        db = request.getfixturevalue("bridge_database")
+        bundle, claim = delivery._bundle(db, monkeypatch), delivery._claim
+    else:
+        db = request.getfixturevalue("intake_db")
+        bundle, claim = promotion._native_bundle(db, tmp_path / "synthetic-freshness-worm"), promotion._claim_native_score_job
+    try:
+        with db.connect() as connection:
+            assert connection.execute("SELECT count(*) FROM information_schema.columns WHERE table_schema='intake' "
+                "AND table_name='source_registry' AND column_name LIKE 'freshness%'").fetchone() == (0,)
+        if request.param == "legacy":
+            _, _, receipt = delivery._approved_score(db, bundle, delivery._promotion_client(bundle), retrieved=True)
+        else:
+            _, receipt = delivery._approve_native_score(db, bundle, retrieved=True)
+        job_id = receipt["site_score_job_id"]
+        yield SimpleNamespace(db=db, bundle=bundle, claim=lambda: claim(bundle, job_id),
+            job=lambda: delivery._physical(db, job_id))
+    finally:
+        bundle.engine.close()
+
+
+def _update_registry(score, assignment, *values):
+    source_id = score.job()["payload"]["admission"]["source_id"]
+    with score.db.connect() as connection:
+        changed = connection.execute(f"UPDATE intake.source_registry SET {assignment} WHERE source_id=%s",
+            (*values, source_id))
+        assert changed.rowcount == 1
+
+
+@pytest.mark.parametrize("timing", ["queued", "during_inference"])
+@pytest.mark.parametrize("change", ["migration", "policy"])
+def test_freshness_patch_and_policy_do_not_invalidate_scores_in_flight(queued_score, change, timing):
+    from modules.sitescore.application.intake_score_worker import handle_intake_score
+    from modules.sitescore.tests.test_sitescore_production_runtime import RecordingRuntime
+
+    def apply_change():
+        if change == "migration":
+            _apply_freshness_patch(queued_score.db)
+        else:
+            _update_registry(queued_score, "freshness_policy_version=%s,freshness_max_age_seconds=%s",
+                "daily-listing-v1", 86_400)
+
+    class ChangingRuntime(RecordingRuntime):
+        def infer(self, **kwargs):
+            result = super().infer(**kwargs)
+            if timing == "during_inference":
+                apply_change()
+            return result
+
+    if change == "policy":
+        _apply_freshness_patch(queued_score.db)
+    if timing == "queued":
+        apply_change()
+    runtime = ChangingRuntime()
+    handle_intake_score(queued_score.claim(), queued_score.bundle, model_runtime=runtime)
+    current = queued_score.job()
+    assert (current["status"], current["last_error"], len(runtime.calls)) == ("SUCCEEDED", None, 1)
+
+
+@pytest.mark.parametrize("assignment,value", [
+    ("legal_approval_ref=%s", "synthetic-replaced-legal"),
+    ("license_approval_ref=%s", "synthetic-replaced-license"),
+    ("allowed_hosts=%s", ["replaced.example.invalid"]),
+])
+def test_other_registry_changes_without_a_version_still_refuse_queued_scores(queued_score, assignment, value):
+    from modules.sitescore.application.intake_score_worker import handle_intake_score
+    from modules.sitescore.tests.test_sitescore_production_runtime import RecordingRuntime
+
+    _apply_freshness_patch(queued_score.db)
+    _update_registry(queued_score, assignment, value)
+    runtime = RecordingRuntime()
+    handle_intake_score(queued_score.claim(), queued_score.bundle, model_runtime=runtime)
+    current = queued_score.job()
+    assert current["status"] == "FAILED" and runtime.calls == []
+    assert "SITESCORE_ADMISSION_CHANGED" in json.dumps(current["last_error"])

@@ -30,6 +30,45 @@ CREATE TABLE IF NOT EXISTS model_ready.view_contracts (
 COMMENT ON TABLE model_ready.view_contracts IS
     'Fail-closed registry for versioned model-ready relations and outcome readiness.';
 
+-- Approved recovery of an orders run that can never qualify by itself: it
+-- stopped while RUNNING, failed after projecting, or failed reconciliation.
+-- A row records who approved it and what a later clean full reread contained;
+-- it is written only by apps.data_platform.store.settle_order_run, and the
+-- view below re-checks it on every read. The original run is never changed.
+CREATE TABLE IF NOT EXISTS model_ready.order_run_settlement_approvals (
+    run_id UUID NOT NULL REFERENCES data_plane.ingestion_runs(run_id),
+    completion_run_id UUID NOT NULL REFERENCES data_plane.ingestion_runs(run_id),
+    run_status TEXT NOT NULL CHECK (
+        run_status IN ('RUNNING', 'FAILED', 'RECONCILIATION_FAILED')
+    ),
+    run_processed_count BIGINT NOT NULL,
+    run_finished_at TIMESTAMPTZ,
+    completion_finished_at TIMESTAMPTZ NOT NULL,
+    -- Set when the records already known at run_finished_at, taken from the
+    -- reread, reproduced the run's own recorded source checksum.
+    reproduced_source_checksum TEXT CHECK (length(reproduced_source_checksum) = 64),
+    reread_snapshot_ids UUID[] NOT NULL CHECK (array_position(reread_snapshot_ids, NULL) IS NULL),
+    reason TEXT NOT NULL CHECK (btrim(reason) <> ''),
+    evidence_ref TEXT NOT NULL CHECK (btrim(evidence_ref) <> ''),
+    approved_by TEXT NOT NULL CHECK (btrim(approved_by) <> ''),
+    approved_at TIMESTAMPTZ NOT NULL,
+    recorded_by TEXT NOT NULL CHECK (btrim(recorded_by) <> ''),
+    recorded_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    revoked_at TIMESTAMPTZ,
+    revoked_by TEXT,
+    revoke_reason TEXT,
+    PRIMARY KEY (run_id, completion_run_id),
+    CHECK (run_id <> completion_run_id),
+    CHECK (lower(btrim(approved_by)) <> lower(btrim(recorded_by))),
+    CHECK (approved_at <= recorded_at),
+    CHECK ((run_status = 'RECONCILIATION_FAILED') = (reproduced_source_checksum IS NOT NULL)),
+    CHECK ((revoked_at IS NULL) = (revoked_by IS NULL)
+           AND (revoked_at IS NULL) = (revoke_reason IS NULL))
+);
+
+COMMENT ON TABLE model_ready.order_run_settlement_approvals IS
+    'Audited approvals consumed only by model_ready.order_run_settlements. Revoke, never delete.';
+
 CREATE OR REPLACE VIEW model_ready.order_run_settlements AS
 WITH RECURSIVE clean_order_runs AS (
     -- One reconciliation rule for EOF candidates, bounded predecessors and
@@ -93,20 +132,68 @@ reread AS (
     INNER JOIN rooted_order_segments AS prefix ON prefix.run_id = edge.predecessor_run_id
     INNER JOIN closed_order_segments AS predecessor ON predecessor.run_id = prefix.run_id
 ),
-order_run_settlement AS (
-    -- One per-run recovery relation, consumed by partition validation and by
-    -- target/prior/global settlement below. Labels are not extraction identity.
-    -- NULL legacy bounds cannot form a cursor edge. A fresh covering reread
-    -- may account for clean legacy work (or an empty failure), but never for
-    -- projected/quarantined failed work. Its EOF supplies the real clock.
-    SELECT chunk.run_id, completion.run_id AS completion_run_id,
-           greatest(chunk.finished_at, completion.finished_at) AS finished_at
-    FROM data_plane.ingestion_runs AS chunk
+approved_order_runs AS (
+    -- An approval holds only while the run is exactly as approved, has no
+    -- quarantine, stopped before a clean whole-window reread began, and every
+    -- record it projected is a member of that reread. A run still marked
+    -- RUNNING must be a day older than the reread: no job lasts that long, so
+    -- that day stands in for the finish it never recorded.
+    SELECT chunk.run_id, chunk.source_database, chunk.source_kind, chunk.partition_key,
+           chunk.window_start, chunk.window_end, chunk.status, chunk.resumed_from,
+           coalesce(chunk.finished_at, chunk.started_at + interval '24 hours') AS finished_at,
+           approval.completion_run_id AS approved_completion_run_id,
+           approval.recorded_at AS approval_recorded_at,
+           (approval.reproduced_source_checksum IS NOT NULL
+            AND chunk.partition_complete
+            AND chunk.processed_count > 0) AS scope_reproduced
+    FROM model_ready.order_run_settlement_approvals AS approval
+    INNER JOIN data_plane.ingestion_runs AS chunk
+        ON chunk.run_id = approval.run_id
+       AND chunk.source_kind = 'orders'
+       AND chunk.status = approval.run_status
+       AND chunk.processed_count = approval.run_processed_count
+       AND chunk.finished_at IS NOT DISTINCT FROM approval.run_finished_at
+       AND (approval.run_status <> 'RECONCILIATION_FAILED'
+            OR chunk.source_checksum = approval.reproduced_source_checksum)
     INNER JOIN clean_order_runs AS completion
-        ON chunk.source_database = completion.source_database
-       AND chunk.source_kind = completion.source_kind
-    INNER JOIN closed_order_eofs AS eof ON eof.run_id = completion.run_id
-    WHERE chunk.started_at <= chunk.finished_at
+        ON completion.run_id = approval.completion_run_id
+       AND completion.finished_at = approval.completion_finished_at
+       AND completion.processed_count = cardinality(approval.reread_snapshot_ids)
+    WHERE approval.revoked_at IS NULL
+      AND completion.resumed_from IS NULL
+      AND completion.partition_complete
+      AND chunk.quarantined_count = 0
+      AND (chunk.finished_at IS NULL OR chunk.started_at <= chunk.finished_at)
+      AND coalesce(chunk.finished_at, chunk.started_at + interval '24 hours') < completion.started_at
+      AND NOT EXISTS (
+          SELECT 1 FROM data_plane.quarantined_records AS chunk_quarantine
+          WHERE chunk_quarantine.run_id = chunk.run_id
+      )
+      AND NOT EXISTS (
+          SELECT 1 FROM data_plane.canonical_lineage AS late_lineage
+          WHERE late_lineage.run_id = chunk.run_id
+            AND late_lineage.projected_at >= completion.started_at
+      )
+      AND NOT EXISTS (
+          SELECT owned.source_snapshot_id FROM data_plane.canonical_lineage AS owned
+          WHERE owned.run_id = chunk.run_id
+          EXCEPT
+          SELECT unnest(approval.reread_snapshot_ids)
+      )
+),
+recoverable_order_runs AS (
+    -- Runs a later reread may account for. Clean work and empty failures may
+    -- use any covering reread; approved work only the reread it was approved
+    -- with. Kept as separate arms so approvals cost nothing when there are none.
+    SELECT chunk.run_id, chunk.source_database, chunk.source_kind, chunk.partition_key,
+           chunk.window_start, chunk.window_end, chunk.status, chunk.resumed_from,
+           chunk.finished_at,
+           NULL::uuid AS approved_completion_run_id,
+           NULL::timestamptz AS approval_recorded_at,
+           FALSE AS scope_reproduced
+    FROM data_plane.ingestion_runs AS chunk
+    WHERE chunk.source_kind = 'orders'
+      AND chunk.started_at <= chunk.finished_at
       AND (
           EXISTS (SELECT 1 FROM clean_order_runs AS clean WHERE clean.run_id = chunk.run_id)
           OR (
@@ -124,8 +211,30 @@ order_run_settlement AS (
               )
           )
       )
-      AND (
-          (
+    UNION ALL
+    SELECT * FROM approved_order_runs
+),
+order_run_settlement AS (
+    -- One per-run recovery relation, consumed by partition validation and by
+    -- target/prior/global settlement below. Labels are not extraction identity.
+    -- NULL legacy bounds cannot form a cursor edge. A fresh covering reread
+    -- may account for clean legacy work (or an empty failure), but never for
+    -- projected/quarantined failed work without an approved content proof.
+    -- Its EOF, or the later approval, supplies the real clock.
+    SELECT chunk.run_id, completion.run_id AS completion_run_id,
+           greatest(chunk.finished_at, completion.finished_at, chunk.approval_recorded_at) AS finished_at
+    FROM recoverable_order_runs AS chunk
+    INNER JOIN clean_order_runs AS completion
+        ON chunk.source_database = completion.source_database
+       AND chunk.source_kind = completion.source_kind
+       AND (chunk.approved_completion_run_id IS NULL
+            OR chunk.approved_completion_run_id = completion.run_id)
+    INNER JOIN closed_order_eofs AS eof ON eof.run_id = completion.run_id
+    WHERE (
+          -- The reread reproduced everything a run that reached its own EOF
+          -- had read, so its recorded or lossy bounds add nothing.
+          chunk.scope_reproduced
+          OR (
               chunk.partition_key = completion.partition_key
               AND chunk.window_start = completion.window_start
               AND chunk.window_end = completion.window_end
@@ -417,16 +526,18 @@ transaction_source AS (
                     ),
                     FALSE
                 )
+                -- The settlement relation alone decides an orders run: it
+                -- already requires clean, or approved and proven, work.
                 AND bool_and(
-                    ingestion.status = 'SUCCEEDED'
-                    AND ingestion.reconciled
-                    AND ingestion.quarantined_count = 0
-                    AND ingestion.processed_count = ingestion.valid_loaded
-                    AND ingestion.finished_at IS NOT NULL
-                    AND (
+                    (
                         ingestion.source_kind <> 'orders'
-                        OR partition_proof.finished_at IS NOT NULL
+                        AND ingestion.status = 'SUCCEEDED'
+                        AND ingestion.reconciled
+                        AND ingestion.quarantined_count = 0
+                        AND ingestion.processed_count = ingestion.valid_loaded
+                        AND ingestion.finished_at IS NOT NULL
                     )
+                    OR partition_proof.finished_at IS NOT NULL
                 )
             ) AS source_run_complete,
             max(ingestion.finished_at) AS source_run_finished_at,
@@ -446,7 +557,7 @@ transaction_source AS (
             FROM settled_order_runs AS proof
             WHERE ingestion.source_kind = 'orders'
               AND proof.run_id = ingestion.run_id
-              AND proof.finished_at >= ingestion.finished_at
+              AND (proof.finished_at >= ingestion.finished_at OR ingestion.finished_at IS NULL)
         ) AS partition_proof ON TRUE
         WHERE lineage.tenant_id = store.tenant_id
           AND lineage.canonical_table = 'core.transactions'
@@ -775,7 +886,7 @@ point_in_time AS (
 )
 SELECT
     'forecast_training_view'::text AS view_name,
-    'forecast-training-view-v2'::text AS view_version,
+    'forecast-training-view-v3'::text AS view_version,
     concat(tenant_id::text, ':', store_id::text, ':', date::text) AS entity_id,
     tenant_id,
     store_id,
@@ -792,7 +903,8 @@ SELECT
     rolling_mean_28,
     lineage_window_snapshot_ids AS source_snapshot_ids,
     data_quality_score,
-    1.0::double precision AS confidence,
+    -- Source-run completeness is measured above; predictive confidence is not.
+    NULL::double precision AS confidence,
     (
         lineage_complete
         AND source_run_complete
@@ -826,7 +938,8 @@ SELECT
         -- source scope; do not relabel a known bad prior input as target failure.
         WHEN NOT source_scope_settled THEN 'SOURCE_RUN_NOT_COMPLETE'
         ELSE NULL
-    END AS exclusion_reason
+    END AS exclusion_reason,
+    prior_feature_maturity_time
 FROM point_in_time;
 
 COMMENT ON VIEW model_ready.forecast_training_view IS
@@ -895,8 +1008,17 @@ transaction_source AS (
             (
                 count(DISTINCT lineage.canonical_table) = 2
                 AND bool_and(
-                    ingestion.status = 'SUCCEEDED'
-                    AND ingestion.finished_at IS NOT NULL
+                    (
+                        (ingestion.status = 'SUCCEEDED'
+                         AND ingestion.finished_at IS NOT NULL)
+                        -- Orders projected by a run that never succeeded count
+                        -- only once the shared settlement relation admits it.
+                        OR (ingestion.source_kind = 'orders'
+                            AND ingestion.status <> 'SUCCEEDED'
+                            AND ingestion.run_id IN (
+                                SELECT run_id FROM model_ready.order_run_settlements
+                            ))
+                    )
                     AND (
                         lineage.canonical_table <> 'core.transactions'
                         OR (
@@ -1352,8 +1474,17 @@ transaction_source AS (
             (
                 count(DISTINCT lineage.canonical_table) = 2
                 AND bool_and(
-                    ingestion.status = 'SUCCEEDED'
-                    AND ingestion.finished_at IS NOT NULL
+                    (
+                        (ingestion.status = 'SUCCEEDED'
+                         AND ingestion.finished_at IS NOT NULL)
+                        -- Orders projected by a run that never succeeded count
+                        -- only once the shared settlement relation admits it.
+                        OR (ingestion.source_kind = 'orders'
+                            AND ingestion.status <> 'SUCCEEDED'
+                            AND ingestion.run_id IN (
+                                SELECT run_id FROM model_ready.order_run_settlements
+                            ))
+                    )
                     AND (
                         lineage.canonical_table <> 'core.transactions'
                         OR (
@@ -1788,7 +1919,7 @@ official_sale_features AS (
 )
 SELECT
     'listing_property_valuation_view'::text AS view_name,
-    'listing-property-valuation-view-v1'::text AS view_version,
+    'listing-property-valuation-view-v2'::text AS view_version,
     concat(
         'tw-official-sale:',
         source_id,
@@ -1826,8 +1957,9 @@ SELECT
     elevator_value AS has_elevator,
     elevator_known,
     ARRAY[source_snapshot_id]::text[] AS source_snapshot_ids,
-    1.0::double precision AS data_quality_score,
-    1.0::double precision AS confidence,
+    -- Licensed/qualified sale outcomes do not themselves measure these scores.
+    NULL::double precision AS data_quality_score,
+    NULL::double precision AS confidence,
     (
         ingestion_status = 'SUCCEEDED'
         AND license_id = 'government-open-data-license-v1'
@@ -1884,7 +2016,7 @@ INSERT INTO model_ready.view_contracts (
     (
         'model_ready.forecast_training_view',
         'forecast_training_view',
-        'forecast-training-view-v2',
+        'forecast-training-view-v3',
         ARRAY[
             'core.transactions',
             'core.stores',
@@ -1911,7 +2043,7 @@ INSERT INTO model_ready.view_contracts (
     (
         'model_ready.listing_property_valuation_view',
         'listing_property_valuation_view',
-        'listing-property-valuation-view-v1',
+        'listing-property-valuation-view-v2',
         CASE
             WHEN to_regclass('external_data.real_estate_transactions') IS NOT NULL
              AND to_regclass('external_data.real_estate_ingestion_runs') IS NOT NULL

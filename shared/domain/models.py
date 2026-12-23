@@ -536,7 +536,11 @@ class ForecastOutput:
     p50: float = 0.0
     p90: float = 0.0
     trajectory_class: str = "plateau"  # ramping/growing/plateau/declining
-    turning_point_probability: float = 0.0
+    # The heuristic index is never calibrated; the probability is set only
+    # when a calibrated turning-point model produced it. ``None`` = unobserved.
+    turning_point_heuristic_index: float | None = None
+    turning_point_calibrated_probability: float | None = None
+    turning_point_calibration_status: str = "uncalibrated"
     sitescore_gap_ratio: float = 0.0
 
 

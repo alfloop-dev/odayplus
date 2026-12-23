@@ -19,6 +19,7 @@ from models.shared_ml import (
     ModelRegistryError,
     ModelVersion,
 )
+from models.shared_ml.backtest import _same_backtest_value
 from models.shared_ml.validation import ValidationRun
 from modules.learninghub.domain import (
     BacktestReceipt,
@@ -133,6 +134,40 @@ def assert_release_saga_fence(
         )
 
 
+def assert_validation_run_binding(
+    stored: ValidationRun | None,
+    incoming: ValidationRun,
+) -> None:
+    """Reject rebinding an existing global validation_run_id to another identity."""
+
+    if stored is None:
+        return
+    stored_identity = (stored.model_name, stored.model_version, stored.dataset_snapshot_id)
+    incoming_identity = (
+        incoming.model_name,
+        incoming.model_version,
+        incoming.dataset_snapshot_id,
+    )
+    if stored_identity != incoming_identity:
+        raise LearningHubReleaseConflict(
+            f"validation_run_id {incoming.validation_run_id!r} is already bound to "
+            f"{stored.model_name}:{stored.model_version} "
+            f"(dataset {stored.dataset_snapshot_id!r}) and cannot be rebound to "
+            f"{incoming.model_name}:{incoming.model_version} "
+            f"(dataset {incoming.dataset_snapshot_id!r})"
+        )
+
+
+def validation_runs_match(left: ValidationRun, right: ValidationRun) -> bool:
+    """Compare every ValidationRun field with the shared evidence value rules.
+
+    Backtest receipts and validation runs keep separate identity rules, but one
+    definition decides when two recorded values are the same evidence.
+    """
+
+    return _same_backtest_value(left, right)
+
+
 @runtime_checkable
 class LearningHubRepository(Protocol):
     """Storage-neutral persistence surface for the Learning Hub registry.
@@ -191,6 +226,11 @@ class LearningHubRepository(Protocol):
         model_name: str,
         receipt_id: str,
     ) -> AbstractContextManager[None]: ...
+    def validation_run_guard(
+        self,
+        model_name: str,
+        validation_run_id: str,
+    ) -> AbstractContextManager[None]: ...
     def save_monitoring_evaluation(
         self, evaluation: MonitoringEvaluation
     ) -> MonitoringEvaluation: ...
@@ -244,6 +284,7 @@ class InMemoryLearningHubRepository:
     _release_locks: dict[str, RLock] = field(default_factory=dict, repr=False)
     _release_locks_guard: RLock = field(default_factory=RLock, repr=False)
     _backtest_receipt_lock: RLock = field(default_factory=RLock, repr=False)
+    _validation_run_lock: RLock = field(default_factory=RLock, repr=False)
 
     def save_dataset_snapshot(self, snapshot: DatasetSnapshot) -> DatasetSnapshot:
         self._datasets[snapshot.dataset_snapshot_id] = snapshot
@@ -287,11 +328,17 @@ class InMemoryLearningHubRepository:
         return self._model_cards.get((model_name, version))
 
     def save_validation_run(self, validation_run: ValidationRun) -> ValidationRun:
-        self._validation_runs[validation_run.validation_run_id] = validation_run
-        return validation_run
+        with self.validation_run_guard(validation_run.model_name, validation_run.validation_run_id):
+            existing = self._validation_runs.get(validation_run.validation_run_id)
+            assert_validation_run_binding(existing, validation_run)
+            if existing is not None and validation_runs_match(existing, validation_run):
+                return deepcopy(existing)
+            stored = deepcopy(validation_run)
+            self._validation_runs[validation_run.validation_run_id] = stored
+            return deepcopy(stored)
 
     def get_validation_run(self, validation_run_id: str) -> ValidationRun | None:
-        return self._validation_runs.get(validation_run_id)
+        return deepcopy(self._validation_runs.get(validation_run_id))
 
     def save_backtest_receipt(self, receipt: BacktestReceipt) -> BacktestReceipt:
         # A frozen receipt still holds mutable mappings. Store and return private
@@ -467,6 +514,21 @@ class InMemoryLearningHubRepository:
                 self._backtest_receipts.update(latest)
                 raise
 
+    @contextmanager
+    def validation_run_guard(self, model_name: str, validation_run_id: str) -> Iterator[None]:
+        """Hold the model writer key, then the validation-run-ID lock shared by all models."""
+
+        with self.release_recovery_guard(model_name), self._validation_run_lock:
+            existing = self._validation_runs.get(validation_run_id)
+            try:
+                yield
+            except BaseException:
+                if existing is None:
+                    self._validation_runs.pop(validation_run_id, None)
+                else:
+                    self._validation_runs[validation_run_id] = existing
+                raise
+
     def save_monitoring_evaluation(self, evaluation: MonitoringEvaluation) -> MonitoringEvaluation:
         self._monitoring_evaluations[evaluation.evaluation_id] = evaluation
         return evaluation
@@ -566,4 +628,6 @@ __all__ = [
     "ReleaseDecisionRecord",
     "ReleaseSagaState",
     "assert_release_saga_fence",
+    "assert_validation_run_binding",
+    "validation_runs_match",
 ]

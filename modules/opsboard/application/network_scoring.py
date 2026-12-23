@@ -980,7 +980,7 @@ class NetworkScoringService:
     @staticmethod
     def _scorecard_from_report(report: SiteScoreReport) -> dict[str, Any]:
         conditions = list(report.key_negative_factors)
-        return {
+        card: dict[str, Any] = {
             "id": report.candidate_site_id,
             "title": report.candidate_site_id,
             "zoneLabel": report.heat_zone_id,
@@ -1024,6 +1024,62 @@ class NetworkScoringService:
             "reportVersion": report.report_version,
             "sitescoreRunId": report.sitescore_run_id,
         }
+        v3 = getattr(report, "sitescore_v3_assessment", None)
+        feas = getattr(report, "feasibility_assessment", None)
+        econ = getattr(report, "economics_assessment", None)
+        prov = getattr(report, "decision_provenance", None)
+        if any(item is not None for item in (v3, feas, econ, prov)):
+            if isinstance(v3, dict):
+                assessment = v3.get("assessment") if isinstance(v3.get("assessment"), dict) else {}
+                card["sitescoreV3"] = {
+                    "documentId": v3.get("document_id"),
+                    "manifestId": v3.get("manifest_id"),
+                    "contractVersion": v3.get("contract_version"),
+                    "decision": assessment.get("decision"),
+                    "readiness": assessment.get("readiness"),
+                    "availability": assessment.get("availability"),
+                    "components": _copy(assessment.get("components")),
+                    "reasons": list(assessment.get("reasons") or ()),
+                    "sourceMarketContextSha256": v3.get("source_market_context_sha256"),
+                }
+            if isinstance(feas, dict):
+                decision = feas.get("decision") if isinstance(feas.get("decision"), dict) else {}
+                metadata = feas.get("metadata") if isinstance(feas.get("metadata"), dict) else {}
+                card["feasibility"] = {
+                    "documentId": feas.get("document_id"),
+                    "contractVersion": feas.get("contract_version"),
+                    "recommendation": decision.get("recommendation"),
+                    "reasons": list(decision.get("reasons") or ()),
+                    "approvedSurveyIds": list(metadata.get("approved_survey_ids") or ()),
+                    "bindingRecommendationAllowed": metadata.get("binding_recommendation_allowed"),
+                    "policyVersion": metadata.get("policy_version"),
+                    "sourceMarketContextId": metadata.get("source_market_context_id"),
+                    "sourceMarketContextSha256": metadata.get("source_market_context_sha256"),
+                }
+            if isinstance(econ, dict):
+                decision = econ.get("decision") if isinstance(econ.get("decision"), dict) else {}
+                card["economics"] = {
+                    "status": econ.get("status"),
+                    "documentId": econ.get("document_id"),
+                    "formatCode": econ.get("format_code"),
+                    "formatVersion": econ.get("format_version"),
+                    "assumptionVersion": econ.get("assumption_version"),
+                    "engineVersion": econ.get("engine_version"),
+                    "recommendation": decision.get("recommendation"),
+                    "reasons": list(decision.get("reasons") or ()),
+                    "riskFactors": list(decision.get("risk_flags") or ()),
+                    "metrics": _copy(econ.get("metrics")),
+                    "assumptions": _copy(econ.get("assumptions")),
+                    "scenarios": _copy(econ.get("scenarios")),
+                    "monthlySchedule": _copy(econ.get("monthly_schedule")),
+                    "missingFields": list(econ.get("missing_fields") or ()),
+                    "errorCode": econ.get("error_code"),
+                }
+            if isinstance(prov, dict):
+                card["decisionProvenance"] = _copy(prov)
+            missing = getattr(report, "missing_data_reasons", ()) or ()
+            card["missingDataReasons"] = [_copy(item) for item in missing]
+        return card
 
     def _candidate(self, candidate_id: str) -> dict[str, Any]:
         self._refresh_canonical_if_pending()
@@ -1109,6 +1165,8 @@ class NetworkScoringService:
         }
 
     def _build_scorecard(self, candidate: dict[str, Any]) -> dict[str, Any]:
+        if self._require_canonical:
+            raise NetworkScoringRuntimeUnavailable("SITESCORE_CANONICAL_FIXTURE_SCORECARD_DENIED")
         expected = candidate.get("expected")
         if expected is None:
             raise NetworkScoringGateError(

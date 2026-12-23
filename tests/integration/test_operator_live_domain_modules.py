@@ -3376,3 +3376,459 @@ def test_canonical_governance_export_postgresql_offset_window_replay_and_restart
             verify_retained_evidence(reloaded)
     finally:
         bundle2.engine.close()
+
+
+# ---------------------------------------------------------------------------
+# W30: simulated source event -> existing Store Ops issue -> upstream command
+# -> backfilled upstream replies -> audit, over the live scoped PostgreSQL path.
+# Header principals are fixtures, and every upstream reply below is a
+# simulated backfill through the operator API: no device controller or
+# customer-service platform is connected or certified by this test.
+# ---------------------------------------------------------------------------
+
+from tests.integration import test_store_ops_scoped_postgresql as _store_ops_scoped  # noqa: E402
+
+case = _store_ops_scoped.case
+
+
+def _w30_materialize_simulated_downtime_issue(case: dict[str, Any]) -> str:
+    """Run a simulated machine-downtime event through ForecastOps and the materializer."""
+    from datetime import UTC, datetime, timedelta
+
+    from modules.forecastops.domain.forecasting import (
+        EquipmentDowntimeEvent,
+        default_forecast_alert_policy,
+        evaluate_equipment_downtime_events,
+    )
+    from modules.opsboard.application.store_ops_materializer import materialize_store_ops_state
+    from shared.governance import InMemoryDecisionPolicyRepository
+
+    tenant, store = case["tenant"], case["store"]
+    as_of = datetime.now(UTC) - timedelta(hours=1)
+    alert, _handoff = evaluate_equipment_downtime_events(
+        tenant_id=tenant,
+        store_id=store,
+        events=[EquipmentDowntimeEvent(
+            "w30-sim-machine-status-1", tenant, store, (as_of - timedelta(days=1)).date(),
+            "w30-sim-machine-1", 900.0, 1440.0, fault_code="E07",
+            source_snapshot_ids=("w30-sim-machine-status-snapshot",),
+        )],
+        as_of=as_of,
+        policy_repository=InMemoryDecisionPolicyRepository([default_forecast_alert_policy(tenant)]),
+    )
+    assert alert.alert_level.value in {"red", "orange", "yellow"}
+
+    class _Alerts:
+        def list_alerts_by_store(self, tenant_id: str, store_id: str) -> list[dict[str, Any]]:
+            return [alert.to_dict()] if (tenant_id, store_id) == (tenant, store) else []
+
+    result = materialize_store_ops_state(
+        repository=case["bundle"].store_ops_repository,
+        store_repository=case["bundle"].store_repository,
+        forecastops_repository=_Alerts(),
+        tenant_id=tenant,
+    )
+    assert result.status == "written" and result.new_issue_count == 1
+    issue_id = f"ISS-FC-{alert.alert_id}"
+    issue = next(row for row in case["repo"].get_state()["issues"] if row["id"] == issue_id)
+    assert issue["storeId"] == store and issue["sourceRef"]["lightDimension"] == "operations"
+    return issue_id
+
+
+def _w30_post(client: TestClient, case: dict[str, Any], issue_id: str, action: str,
+              payload: dict[str, Any], key: str, headers: dict[str, str] | None = None):
+    return client.post(
+        f"{BASE}/store-ops/issues/{issue_id}/{action}",
+        json={**payload, "issueId": issue_id},
+        headers={**(headers or case["headers"]), "Idempotency-Key": key},
+    )
+
+
+def _w30_command(client: TestClient, case: dict[str, Any], issue_id: str, action_type: str,
+                 category: str = "device") -> str:
+    for step, payload, status in (
+        ("triage", {"severity": "high", "category": category, "decision": "accept"}, "triaged"),
+        ("assign", {"ownerRoleId": "facilitiesLead"}, "assigned"),
+        ("actions", {"actionType": action_type, "requiresApproval": False}, "inprogress"),
+    ):
+        response = _w30_post(client, case, issue_id, step, payload, f"w30-{issue_id}-{step}")
+        assert response.status_code == 200, response.text
+        assert response.json()["issue"]["status"] == status
+    command = response.json()["issue"]["workflowRecords"][-1]
+    assert command["action"] == "actions" and command["executionStatus"] == "not_executed"
+    assert "commands" not in response.json()["issue"]
+    [ledger] = response.json()["commandLedger"][issue_id]
+    assert ledger["commandId"] == command["id"] and ledger["status"] == "requested"
+    assert ledger["executionConfirmed"] is False and ledger["upstreamConnection"] == "not_verified"
+    return command["id"]
+
+
+@pytest.mark.requires_live_env
+def test_w30_simulated_event_command_results_backfill_replay_and_scope(case) -> None:
+    import base64
+    import hashlib
+    from datetime import UTC, datetime
+
+    client = _store_ops_scoped._client(case["bundle"])
+    issue_id = _w30_materialize_simulated_downtime_issue(case)
+    listed = client.get(f"{BASE}/store-ops/issues", headers=case["headers"])
+    assert listed.status_code == 200, listed.text
+    assert issue_id in {row["id"] for row in listed.json()["issues"]}
+
+    command_id = _w30_command(client, case, issue_id, "remoteRestart")
+    reported_at = datetime.now(UTC).isoformat()
+
+    # Binary reply evidence goes through the existing attachment owner.
+    raw = bytes(range(256)) + b"\x00upstream-reply\xff"
+    digest = hashlib.sha256(raw).hexdigest()
+    upload = client.post(
+        f"{BASE}/store-ops/issues/{issue_id}/attachments",
+        json={"filename": "reply.bin", "fileType": "application/octet-stream",
+              "classification": "controlled_document", "sensitivityLevel": "controlled",
+              "contentBase64": base64.b64encode(raw).decode("ascii"), "actorRoleId": "opsLead"},
+        headers=case["headers"],
+    )
+    assert upload.status_code == 200, upload.text
+    attachment = upload.json()
+    assert attachment["contentSha256"] == digest and attachment["sizeBytes"] == len(raw)
+    assert attachment["contentIntegrity"] == "verified" and attachment["masked"] is True
+    bad_upload = client.post(
+        f"{BASE}/store-ops/issues/{issue_id}/attachments",
+        json={"filename": "bad.bin", "contentBase64": "not base64!!", "actorRoleId": "opsLead"},
+        headers=case["headers"],
+    )
+    assert bad_upload.status_code == 422, bad_upload.text
+
+    # unknown: recorded, never success; the issue stays in progress.
+    unknown = _w30_post(client, case, issue_id, "command-result",
+                        {"commandId": command_id, "resultStatus": "unknown", "reportedAt": reported_at},
+                        "w30-unknown")
+    assert unknown.status_code == 200, unknown.text
+    body = unknown.json()
+    assert body["issue"]["status"] == "inprogress"
+    assert body["commandLedger"][issue_id][0]["status"] == "unknown"
+    assert body["commandLedger"][issue_id][0]["executionConfirmed"] is False
+    assert body["commandResult"]["executionConfirmed"] is False
+    assert body["commandResult"]["resultChannel"] == "operator_api_backfill"
+    assert body["auditEvent"]["action"] == "issue.command-result"
+    assert body["auditEvent"]["metadata"]["resultStatus"] == "unknown"
+    assert body["auditEvent"]["metadata"]["executionConfirmed"] is False
+    audits_after_unknown = len(case["repo"].get_state()["auditEvents"])
+
+    # A resent identical upstream reply (new transport key) is not recorded twice.
+    resent = _w30_post(client, case, issue_id, "command-result",
+                       {"commandId": command_id, "resultStatus": "unknown", "reportedAt": reported_at},
+                       "w30-unknown-resent")
+    assert resent.status_code == 200, resent.text
+    assert resent.json()["idempotentReplay"] is True
+    assert resent.json()["auditEvent"]["id"] == body["auditEvent"]["id"]
+    assert len(case["repo"].get_state()["auditEvents"]) == audits_after_unknown
+
+    # Cross-store scope: a principal for another store cannot backfill this command.
+    hidden_headers = {**case["headers"], "x-store-ids": case["hidden_store"], "x-region-ids": "south"}
+    before_hidden = deepcopy(case["repo"].get_state())
+    hidden = _w30_post(client, case, issue_id, "command-result",
+                       {"commandId": command_id, "resultStatus": "succeeded", "reportedAt": reported_at},
+                       "w30-hidden", headers=hidden_headers)
+    assert hidden.status_code == 404, hidden.text
+    assert case["repo"].get_state() == before_hidden
+
+    succeeded = _w30_post(client, case, issue_id, "command-result",
+                          {"commandId": command_id, "resultStatus": "succeeded", "reportedAt": reported_at,
+                           "upstreamReference": "SIM-IOT-REPLY-1", "attachmentIds": [attachment["id"]]},
+                          "w30-succeeded")
+    assert succeeded.status_code == 200, succeeded.text
+    ledger = succeeded.json()["commandLedger"][issue_id][0]
+    assert succeeded.json()["issue"]["status"] == "executed"
+    assert ledger["status"] == "succeeded" and ledger["executionConfirmed"] is True
+    assert ledger["latestResult"]["attachments"] == [{"id": attachment["id"], "contentSha256": digest}]
+    assert len(ledger["resultRecordIds"]) == 2
+
+    # A settled command refuses a contradicting reply; the evidence cannot be deleted.
+    contradicting = _w30_post(client, case, issue_id, "command-result",
+                              {"commandId": command_id, "resultStatus": "failed", "reportedAt": reported_at},
+                              "w30-failed-after-success")
+    assert contradicting.status_code == 409, contradicting.text
+    deleted = client.delete(f"{BASE}/store-ops/issues/{issue_id}/attachments/{attachment['id']}",
+                            headers=case["headers"])
+    assert deleted.status_code == 409, deleted.text
+
+    # The exact bytes read back with their hash for an authorized unmasked reader.
+    downloaded = client.get(
+        f"{BASE}/store-ops/issues/{issue_id}/attachments/{attachment['id']}/download",
+        headers={**case["headers"], "X-Masking-Profile": "unmasked"},
+    )
+    assert downloaded.status_code == 200, downloaded.text
+    assert downloaded.json()["masked"] is False
+    assert base64.b64decode(downloaded.json()["contentBase64"]) == raw
+    assert downloaded.json()["contentSha256"] == digest
+    assert downloaded.json()["contentIntegrity"] == "verified"
+
+    # The full sequence replays from the persisted audit trail after a restart.
+    restarted = _store_ops_scoped._client(case["bundle"])
+    reread = restarted.get(f"{BASE}/store-ops/issues/{issue_id}/evidence", headers=case["headers"])
+    assert reread.status_code == 200, reread.text
+    assert reread.json()["commands"] == succeeded.json()["commandLedger"][issue_id]
+    assert reread.json()["issue"]["commandResults"] == succeeded.json()["issue"]["commandResults"]
+    state = case["repo"].get_state()
+    trail = [row for row in state["auditEvents"] if row["targetId"] == issue_id]
+    assert [row["action"] for row in trail] == [
+        "issue.triage", "issue.assign", "issue.actions", "attachment.uploaded",
+        "issue.command-result", "issue.command-result", "attachment.downloaded",
+    ]
+    assert [row["metadata"].get("resultStatus") for row in trail if row["action"] == "issue.command-result"] == [
+        "unknown", "succeeded",
+    ]
+    shared = [
+        event for event in case["bundle"].audit_log.list_events(tenant_id=case["tenant"])
+        if event.event_type == "operator.store_ops.issue_transition" and event.action == "command-result"
+    ]
+    assert sorted(event.metadata["resultStatus"] for event in shared) == ["succeeded", "unknown"]
+    for step in ("triage", "assign", "actions"):
+        replay = _w30_post(restarted, case, issue_id, step, {
+            "triage": {"severity": "high", "category": "device", "decision": "accept"},
+            "assign": {"ownerRoleId": "facilitiesLead"},
+            "actions": {"actionType": "remoteRestart", "requiresApproval": False},
+        }[step], f"w30-{issue_id}-{step}")
+        assert replay.status_code == 200 and replay.json()["idempotentReplay"] is True
+    assert case["repo"].get_state()["auditEvents"] == state["auditEvents"]
+
+    # Stored bytes that no longer match their hash are refused, never served.
+    tampered = deepcopy(state)
+    stored = next(row for row in tampered["attachments"] if row["id"] == attachment["id"])
+    stored["contentBase64"] = base64.b64encode(raw + b"tampered").decode("ascii")
+    case["repo"].save_state(tampered)
+    refused = client.get(
+        f"{BASE}/store-ops/issues/{issue_id}/attachments/{attachment['id']}/download",
+        headers={**case["headers"], "X-Masking-Profile": "unmasked"},
+    )
+    assert refused.status_code == 503, refused.text
+
+
+@pytest.mark.requires_live_env
+def test_w30_timeout_and_reject_never_report_success(case) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from modules.opsboard.application import store_ops as store_ops_module
+
+    client = _store_ops_scoped._client(case["bundle"])
+    issue_id = case["issue"]
+    command_id = _w30_command(client, case, issue_id, "iotRestart")
+    pending = client.get(f"{BASE}/store-ops/issues", headers=case["headers"]).json()
+    assert pending["commandLedger"][issue_id][0]["status"] == "requested"
+
+    # With no reply inside the reply window the command reads timeout, not done.
+    case["monkeypatch"].setitem(
+        store_ops_module.UPSTREAM_COMMAND_RESULT_WINDOWS, "iotRestart", timedelta(0)
+    )
+    timed_out = client.get(f"{BASE}/store-ops/issues/{issue_id}/evidence", headers=case["headers"]).json()
+    [ledger] = timed_out["commands"]
+    assert ledger["status"] == "timeout" and ledger["timeoutSource"] == "reply_window_elapsed"
+    assert ledger["executionConfirmed"] is False and timed_out["issue"]["status"] == "inprogress"
+
+    # A command may not be answered before it was requested or from the future.
+    early = _w30_post(client, case, issue_id, "command-result",
+                      {"commandId": command_id, "resultStatus": "succeeded",
+                       "reportedAt": "2020-01-01T00:00:00+00:00"}, "w30-early")
+    assert early.status_code == 422, early.text
+    future = _w30_post(client, case, issue_id, "command-result",
+                       {"commandId": command_id, "resultStatus": "succeeded",
+                        "reportedAt": (datetime.now(UTC) + timedelta(days=1)).isoformat()}, "w30-future")
+    assert future.status_code == 422, future.text
+    unknown_command = _w30_post(client, case, issue_id, "command-result",
+                                {"commandId": "AUD-OPS-404", "resultStatus": "succeeded",
+                                 "reportedAt": datetime.now(UTC).isoformat()}, "w30-missing")
+    assert unknown_command.status_code == 404, unknown_command.text
+
+    rejected = _w30_post(client, case, issue_id, "command-result",
+                         {"commandId": command_id, "resultStatus": "rejected",
+                          "reportedAt": datetime.now(UTC).isoformat(),
+                          "resultSummary": "Simulated upstream refusal"}, "w30-rejected")
+    assert rejected.status_code == 200, rejected.text
+    body = rejected.json()
+    assert body["issue"]["status"] == "inprogress"
+    assert body["commandLedger"][issue_id][0]["status"] == "rejected"
+    assert body["commandLedger"][issue_id][0]["executionConfirmed"] is False
+    assert body["commandResult"]["receivedAfterDeadline"] is True
+    assert body["auditEvent"]["metadata"]["executionConfirmed"] is False
+    assert "execution not confirmed" in body["auditEvent"]["message"]
+    late_success = _w30_post(client, case, issue_id, "command-result",
+                             {"commandId": command_id, "resultStatus": "succeeded",
+                              "reportedAt": datetime.now(UTC).isoformat()}, "w30-late-success")
+    assert late_success.status_code == 409, late_success.text
+    assert case["repo"].get_state()["issues"][0]["status"] == "inprogress"
+
+
+@pytest.mark.requires_live_env
+def test_w30_scoped_edit_cannot_rewrite_drop_or_forge_command_results(case) -> None:
+    """commandResults is append-only, principal-bound and audit-bound at the live scoped boundary."""
+    from datetime import UTC, datetime
+
+    from modules.opsboard.application.store_ops import StoreOpsConflict
+    from modules.opsboard.application.store_ops_scope import ScopedStoreOpsRepository, binding_hash
+
+    client = _store_ops_scoped._client(case["bundle"])
+    issue_id = case["issue"]
+    command_id = _w30_command(client, case, issue_id, "remoteRestart")
+    for key, status in (("w30-scope-unknown", "unknown"), ("w30-scope-rejected", "rejected")):
+        response = _w30_post(client, case, issue_id, "command-result",
+                             {"commandId": command_id, "resultStatus": status,
+                              "reportedAt": datetime.now(UTC).isoformat()}, key)
+        assert response.status_code == 200, response.text
+    baseline = deepcopy(case["repo"].get_state())
+    [issue] = [row for row in baseline["issues"] if row["id"] == issue_id]
+    assert [row["submission"]["resultStatus"] for row in issue["commandResults"]] == ["unknown", "rejected"]
+
+    def scoped_edit(mutate) -> None:
+        repository = ScopedStoreOpsRepository(
+            case["repo"], store_ids=frozenset({case["store"]}), subject_id=case["subject"],
+            scope_hash=binding_hash([case["tenant"], case["subject"], [case["store"]]]),
+            request_hash=binding_hash({"issueId": issue_id}), operation="store_ops.transition",
+        )
+        with case["bundle"].engine.transaction():
+            repository.update_state(
+                lambda state: mutate(next(row for row in state["issues"] if row["id"] == issue_id), state)
+            )
+
+    def drop_rejected(row, _state) -> None:
+        row["commandResults"] = row["commandResults"][:1]
+
+    def rewrite_rejected_as_success(row, _state) -> None:
+        row["commandResults"][1] = {
+            **row["commandResults"][1],
+            "executionConfirmed": True,
+            "submission": {**row["commandResults"][1]["submission"], "resultStatus": "succeeded"},
+        }
+
+    def forge_success(row, state) -> None:
+        # A new record whose actor is another principal, bound to a fresh audit row.
+        forged = deepcopy(row["commandResults"][0])
+        forged_id = f"AUD-OPS-{state['nextAuditOrdinal']:04d}"
+        forged.update({
+            "id": forged_id, "workflowAuditId": forged_id, "actorSubjectId": "someone-else",
+            "sourceIssueUpdatedAt": row["updatedAt"], "executionConfirmed": True,
+            "submission": {**forged["submission"], "resultStatus": "succeeded"},
+        })
+        state["auditEvents"].append({
+            "id": forged_id, "action": "issue.command-result", "targetId": issue_id,
+            "metadata": {"commandResultHash": binding_hash(forged)},
+        })
+        state["nextAuditOrdinal"] += 1
+        row["commandResults"].append(forged)
+
+    def forge_unbound(row, state) -> None:
+        # Correct principal, but no audit row carries the record's hash.
+        forged = deepcopy(row["commandResults"][0])
+        forged_id = f"AUD-OPS-{state['nextAuditOrdinal']:04d}"
+        forged.update({"id": forged_id, "workflowAuditId": forged_id, "sourceIssueUpdatedAt": row["updatedAt"]})
+        row["commandResults"].append(forged)
+
+    for mutate, message in (
+        (drop_rejected, "review history cannot be rewritten"),
+        (rewrite_rejected_as_success, "review history cannot be rewritten"),
+        (forge_success, "does not match its authorized source and audit"),
+        (forge_unbound, "does not match its authorized source and audit"),
+    ):
+        with pytest.raises(StoreOpsConflict, match=message):
+            scoped_edit(mutate)
+        assert case["repo"].get_state() == baseline, mutate.__name__
+
+    ledger = client.get(f"{BASE}/store-ops/issues/{issue_id}/evidence", headers=case["headers"]).json()
+    assert [row["status"] for row in ledger["commands"]] == ["rejected"]
+    assert ledger["commands"][0]["executionConfirmed"] is False
+
+
+@pytest.mark.requires_live_env
+@pytest.mark.parametrize(("action_type", "category"), [("refund", "payment"), ("iotRestart", "device")])
+def test_w30_refund_and_device_command_outcomes(case, action_type: str, category: str) -> None:
+    """Refund and device commands: only an upstream success reads as executed.
+
+    One command walks reply-window timeout -> upstream unknown -> upstream
+    timeout -> upstream rejected; a second issue's command succeeds. Every
+    reply carries binary evidence whose hash and bytes read back.
+    """
+    import base64
+    import hashlib
+    from datetime import UTC, datetime, timedelta
+
+    from modules.opsboard.application import store_ops as store_ops_module
+
+    client = _store_ops_scoped._client(case["bundle"])
+    failing_issue = case["issue"]
+    succeeding_issue = f"{failing_issue}-w30-success"
+
+    def add_second_issue(state: dict[str, Any]) -> None:
+        template = next(row for row in state["issues"] if row["id"] == failing_issue)
+        state["issues"].append({**deepcopy(template), "id": succeeding_issue})
+
+    case["repo"].update_state(add_second_issue)
+
+    def reply(issue_id: str, command_id: str, status: str, key: str) -> dict[str, Any]:
+        raw = f"{action_type}:{status}:".encode() + bytes(range(256))
+        upload = client.post(
+            f"{BASE}/store-ops/issues/{issue_id}/attachments",
+            json={"filename": f"{status}.bin", "fileType": "application/octet-stream",
+                  "classification": "controlled_document", "sensitivityLevel": "controlled",
+                  "contentBase64": base64.b64encode(raw).decode("ascii"), "actorRoleId": "opsLead"},
+            headers=case["headers"],
+        )
+        assert upload.status_code == 200, upload.text
+        attachment = upload.json()
+        assert attachment["contentSha256"] == hashlib.sha256(raw).hexdigest()
+        response = _w30_post(client, case, issue_id, "command-result",
+                             {"commandId": command_id, "resultStatus": status,
+                              "reportedAt": datetime.now(UTC).isoformat(),
+                              "upstreamReference": f"SIM-{action_type}-{status}",
+                              "attachmentIds": [attachment["id"]]}, key)
+        assert response.status_code == 200, response.text
+        body = response.json()
+        [ledger] = body["commandLedger"][issue_id]
+        assert ledger["actionType"] == action_type and ledger["status"] == status
+        assert ledger["executionConfirmed"] is (status == "succeeded")
+        assert body["commandResult"]["executionConfirmed"] is (status == "succeeded")
+        assert body["auditEvent"]["action"] == "issue.command-result"
+        assert body["auditEvent"]["metadata"]["resultStatus"] == status
+        assert body["auditEvent"]["metadata"]["executionConfirmed"] is (status == "succeeded")
+        assert body["issue"]["status"] == ("executed" if status == "succeeded" else "inprogress")
+        assert ledger["latestResult"]["attachments"] == [
+            {"id": attachment["id"], "contentSha256": attachment["contentSha256"]}
+        ]
+        downloaded = client.get(
+            f"{BASE}/store-ops/issues/{issue_id}/attachments/{attachment['id']}/download",
+            headers={**case["headers"], "X-Masking-Profile": "unmasked"},
+        )
+        assert downloaded.status_code == 200, downloaded.text
+        assert base64.b64decode(downloaded.json()["contentBase64"]) == raw
+        assert downloaded.json()["contentSha256"] == attachment["contentSha256"]
+        assert downloaded.json()["contentIntegrity"] == "verified"
+        return body
+
+    command_id = _w30_command(client, case, failing_issue, action_type, category)
+    windows = store_ops_module.UPSTREAM_COMMAND_RESULT_WINDOWS
+    window = windows[action_type]
+    case["monkeypatch"].setitem(windows, action_type, timedelta(0))
+    [elapsed] = client.get(f"{BASE}/store-ops/issues/{failing_issue}/evidence",
+                           headers=case["headers"]).json()["commands"]
+    assert elapsed["status"] == "timeout" and elapsed["timeoutSource"] == "reply_window_elapsed"
+    assert elapsed["executionConfirmed"] is False
+    case["monkeypatch"].setitem(windows, action_type, window)
+
+    for status in ("unknown", "timeout", "rejected"):
+        reply(failing_issue, command_id, status, f"w30-{action_type}-{status}")
+    late = _w30_post(client, case, failing_issue, "command-result",
+                     {"commandId": command_id, "resultStatus": "succeeded",
+                      "reportedAt": datetime.now(UTC).isoformat()}, f"w30-{action_type}-late")
+    assert late.status_code == 409, late.text
+
+    success_command = _w30_command(client, case, succeeding_issue, action_type, category)
+    succeeded = reply(succeeding_issue, success_command, "succeeded", f"w30-{action_type}-succeeded")
+    resent = _w30_post(client, case, succeeding_issue, "command-result",
+                       {**succeeded["commandResult"]["submission"]}, f"w30-{action_type}-resent")
+    assert resent.status_code == 200 and resent.json()["idempotentReplay"] is True
+
+    trail = [row for row in case["repo"].get_state()["auditEvents"] if row["action"] == "issue.command-result"]
+    assert [(row["targetId"], row["metadata"]["resultStatus"], row["metadata"]["executionConfirmed"])
+            for row in trail] == [
+        (failing_issue, "unknown", False), (failing_issue, "timeout", False),
+        (failing_issue, "rejected", False), (succeeding_issue, "succeeded", True),
+    ]

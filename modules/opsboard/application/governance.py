@@ -43,6 +43,7 @@ __all__ = [
     "GovernanceAccessDenied",
     "GovernanceExportUnavailable",
     "DECISION_ACTIONS",
+    "retained_export_audit_matches",
 ]
 
 # The three decision verbs the Approval Center exposes (package-6 buttons
@@ -161,22 +162,44 @@ def _parse_canonical_window(date_from: str, date_to: str) -> tuple[datetime, dat
     return start, end
 
 
-def _retained_export_audit_matches(record: Any, event: Any, principal: Any) -> bool:
-    """Verify immutable audit-event correlation binding for a retained export."""
+def retained_export_audit_matches(
+    record: Any,
+    event: Any,
+    *,
+    tenant_id: str,
+    subject_id: str | None = None,
+) -> bool:
+    """Verify immutable audit-event identity and correlation binding for a retained export."""
     if record is None or event is None:
+        return False
+    if not isinstance(tenant_id, str) or not tenant_id.strip():
+        return False
+    if subject_id is not None and (not isinstance(subject_id, str) or not subject_id.strip()):
         return False
     metadata = getattr(event, "metadata", None)
     if not isinstance(metadata, dict):
         return False
+    record_audit_id = getattr(record, "audit_event_id", None)
+    record_requested_by = getattr(record, "requested_by", None)
+    record_correlation_id = getattr(record, "correlation_id", None)
+    if (
+        not isinstance(record_audit_id, str)
+        or not record_audit_id.strip()
+        or not isinstance(record_requested_by, str)
+        or not record_requested_by.strip()
+        or not isinstance(record_correlation_id, str)
+        or not record_correlation_id.strip()
+    ):
+        return False
     return (
-        event.event_id == record.audit_event_id
+        event.event_id == record_audit_id
         and event.event_type == "audit.evidence_export.v1"
         and event.action == "export"
-        and event.actor == principal.subject_id
-        and event.actor == record.requested_by
+        and (subject_id is None or event.actor == subject_id)
+        and event.actor == record_requested_by
         and event.resource == f"audit-evidence/{record.export_id}"
-        and event.correlation_id == record.correlation_id
-        and metadata.get("tenant_id") == principal.tenant_id
+        and event.correlation_id == record_correlation_id
+        and metadata.get("tenant_id") == tenant_id
         and metadata.get("decision_id") == record.program_id
         and metadata.get("bundle_checksum") == record.bundle_checksum
     )
@@ -519,7 +542,12 @@ class GovernanceService:
                         record.audit_event_id,
                         tenant_id=principal.tenant_id,
                     )
-                    if not _retained_export_audit_matches(record, event, principal):
+                    if not retained_export_audit_matches(
+                        record,
+                        event,
+                        tenant_id=principal.tenant_id,
+                        subject_id=principal.subject_id,
+                    ):
                         raise GovernanceExportUnavailable(
                             "CANONICAL_EVIDENCE_INPUT_REQUIRED:retained_audit_event_unavailable"
                         )
@@ -1432,7 +1460,12 @@ class GovernanceService:
                 raise GovernanceExportUnavailable(
                     "CANONICAL_EVIDENCE_INPUT_REQUIRED:retained_integrity_unavailable"
                 ) from exc
-            if not _retained_export_audit_matches(record, event, principal):
+            if not retained_export_audit_matches(
+                record,
+                event,
+                tenant_id=principal.tenant_id,
+                subject_id=principal.subject_id,
+            ):
                 raise GovernanceExportUnavailable(
                     "CANONICAL_EVIDENCE_INPUT_REQUIRED:retained_audit_event_unavailable"
                 )

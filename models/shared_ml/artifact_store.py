@@ -214,6 +214,14 @@ class ArtifactStore(Protocol):
 
     def verify(self, artifact_id: str) -> bool: ...
 
+    def restore_artifact(self, artifact_id: str, record: ArtifactRecord | None) -> None:
+        """Point a slot back at ``record`` exactly, or remove it when ``None``.
+
+        Blobs are content addressed and never deleted, so a record read before
+        a refused write still resolves to its bytes.
+        """
+        ...
+
 
 def make_artifact_id(model_name: str, version: str, kind: str) -> str:
     """Stable, logical id for an artifact slot (one per kind per version)."""
@@ -274,6 +282,14 @@ class InMemoryArtifactStore:
         return [
             r for r in self._records.values() if r.model_name == model_name and r.version == version
         ]
+
+    def restore_artifact(self, artifact_id: str, record: ArtifactRecord | None) -> None:
+        if record is None:
+            self._records.pop(artifact_id, None)
+            return
+        if record.artifact_id != artifact_id or record.content_digest not in self._blobs:
+            raise ValueError(f"artifact {artifact_id!r} cannot be restored to {record.uri!r}")
+        self._records[artifact_id] = record
 
     def verify(self, artifact_id: str) -> bool:
         record = self._records.get(artifact_id)

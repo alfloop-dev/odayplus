@@ -766,8 +766,8 @@
         {
           "name": "TURNING_POINT_PROBABILITY",
           "status": "satisfied",
-          "evidence": "modules/forecastops/domain/forecasting.py::ForecastOutput.turning_point_probability",
-          "note": "ForecastOutput carries turning_point_probability per ODP-FR-FCT-004.",
+          "evidence": "modules/forecastops/domain/forecasting.py::ForecastOutput.turning_point_calibrated_probability",
+          "note": "ForecastOutput carries the turning point per ODP-FR-FCT-004 as two outputs bound to one output version: turning_point_index (uncalibrated heuristic) and turning_point_calibrated_probability, which stays null with a reason until a calibrated turning-point model exists (validity evidence: W26).",
           "disposition": {
             "state": "VERIFIED"
           }
@@ -784,10 +784,13 @@
         {
           "name": "ROOT_CAUSE_CANDIDATE",
           "status": "absent",
-          "note": "Requirement amendment, owner decision 2026-12-09 (Open Decisions section 8): root_cause stays RESERVED (unproduced) and no fake heuristic producer is wired. No automated root-cause deduction producer exists in the production tree; WorkOrder.root_cause, the maintenance_work_order_event root_cause field, core.work_orders.root_cause and RootCauseEvidenceCardContract.causeCandidate remain RESERVED (unproduced) contracts that may carry manual/field maintenance annotations only. Those contracts still name ForecastOps / Platform Ops and Wave 5+ as where a real producer would land if the requirement is reopened. The member stays absent: the amendment does not assert that root-cause candidates are produced.",
+          "note": "W15 Stage C (owner approval 2026-12-21, ODP-FORECAST-ROOT-CAUSE-STAGE-C-261221) met the reopen trigger of the 2026-12-09 amendment (Open Decisions section 8). One versioned rule method (forecast-root-cause-traceable-evidence, stage-c-v1, modules/forecastops/domain/root_cause.py::TraceableEvidenceRootCauseMethod) judges eleven cause families as supported, contradicted or unknown on read from recorded, same-tenant, point-in-time Forecast facts, W28 dimension alerts, the canonical store opening date and intervention executions; ScopedDiagnosticEvidenceReader.assess_current feeds it to the Store Ops issue evidence route, which shows it as forecast.data.rootCause. Nothing is persisted and no causal effect size or accuracy is claimed. Seasonality and Competitor have no admitted source owner and stay unknown. WorkOrder.root_cause, the maintenance_work_order_event root_cause field, core.work_orders.root_cause and RootCauseEvidenceCardContract.causeCandidate (with evidenceStrength and dataConfidence) remain RESERVED (unproduced) contracts for manual/field maintenance annotations; earlier contracts named ForecastOps / Platform Ops and Wave 5+ as the landing. The member stays absent until independent review and merge verify the Stage C surface.",
           "disposition": {
-            "state": "DECIDED",
-            "previous_state": "OPEN",
+            "state": "IMPLEMENTATION_READY",
+            "previous_state": "DECIDED",
+            "assigned_to": "ForecastOps / 營運分析 (ODP-FORECAST-ROOT-CAUSE-STAGE-C-261221, W15)",
+            "target_phase": "ODay Plus 12/20 Backlog, Track C (W15 Stage C)",
+            "acceptance_criteria": "Every cause family has supported, contradicting and missing-data cases; simulated outage and promotion trace to their recorded event id, version and time; missing data stays unknown and the same version reproduces the same judgement; stale, future and foreign-tenant signals never become evidence; the Store Ops UI shows each judgement's basis and limitations with no extra root-cause repository or shadow evaluator.",
             "history": [
               {
                 "state": "IMPLEMENTATION_READY",
@@ -801,18 +804,23 @@
                 "state": "OPEN",
                 "date": "2026-12-09",
                 "note": "Reopened for disposition by the same 2026-12-09 owner review that took the ruling below (Open Decisions section 8 had never left OPEN); no separate OPEN period existed."
+              },
+              {
+                "state": "DECIDED",
+                "date": "2026-12-09",
+                "note": "Owner requirement amendment (Open Decisions section 8): root_cause stayed RESERVED (unproduced) with no fake heuristic producer. Its reopen trigger (an approved root-cause capability with a named derivation method, input data and acceptance evidence) was met by the 2026-12-21 owner approval of W15 Stage C; the ruling is kept here unchanged.",
+                "formal_decision_ref": "docs/plans/ODP_OPEN_DECISIONS_2026-09-03.md#fct004-root-cause-amendment-2026-12-09",
+                "decider": "蔡尚志 (負責人 / Owner)",
+                "decision_date": "2026-12-09",
+                "scope": "ODP-FR-FCT-004::ROOT_CAUSE_CANDIDATE only: the member is amended to a reserved, unproduced field. The existing RESERVED (unproduced) contracts stay as merged and may carry manual/field maintenance annotations; no automated or heuristic producer is wired. Does not cover TRAJECTORY_CLASS, TURNING_POINT_PROBABILITY or ANOMALY_EVIDENCE, and does not assert that root-cause derivation exists.",
+                "risk_owner": "蔡尚志 (負責人 / Owner)",
+                "expiry": "2027-12-09",
+                "reopen_trigger": "A real root-cause candidate capability is approved with a named derivation method, input data and acceptance evidence (the reserved contracts name ForecastOps / Platform Ops, Wave 5+ as its landing), or the owner revises the decision; the amendment also lapses after 2027-12-09 and the member then returns to OPEN.",
+                "decision_record": "Pantheon canonical task ODP-STRUCTURAL-REMEDIATION-CLOSEOUT-001, activity note 2026-12-09T12:25:46Z item (1), in which the coordinator recorded the owner decision; written back by ODP-STRUCTURAL-REGISTRY-WRITEBACK-261209.",
+                "writeback_disclosure": "The recorded owner decision fixes the outcome (root_cause stays RESERVED (unproduced) as a requirement amendment, with no fake producer) and its date. It does not state scope, risk_owner, expiry or reopen_trigger; this writeback filled those narrowly so the checker can audit the record, and they stand for owner confirmation in review.",
+                "rationale": "Root-cause derivation is a whole capability, not a field. Wiring a heuristic producer would make the schema claim an ability the system does not have; keeping the field reserved and recording the amendment makes the gap explicit instead."
               }
-            ],
-            "formal_decision_ref": "docs/plans/ODP_OPEN_DECISIONS_2026-09-03.md#fct004-root-cause-amendment-2026-12-09",
-            "decider": "蔡尚志 (負責人 / Owner)",
-            "decision_date": "2026-12-09",
-            "scope": "ODP-FR-FCT-004::ROOT_CAUSE_CANDIDATE only: the member is amended to a reserved, unproduced field. The existing RESERVED (unproduced) contracts stay as merged and may carry manual/field maintenance annotations; no automated or heuristic producer is wired. Does not cover TRAJECTORY_CLASS, TURNING_POINT_PROBABILITY or ANOMALY_EVIDENCE, and does not assert that root-cause derivation exists.",
-            "risk_owner": "蔡尚志 (負責人 / Owner)",
-            "expiry": "2027-12-09",
-            "reopen_trigger": "A real root-cause candidate capability is approved with a named derivation method, input data and acceptance evidence (the reserved contracts name ForecastOps / Platform Ops, Wave 5+ as its landing), or the owner revises the decision; the amendment also lapses after 2027-12-09 and the member then returns to OPEN.",
-            "decision_record": "Pantheon canonical task ODP-STRUCTURAL-REMEDIATION-CLOSEOUT-001, activity note 2026-12-09T12:25:46Z item (1), in which the coordinator recorded the owner decision; written back by ODP-STRUCTURAL-REGISTRY-WRITEBACK-261209.",
-            "writeback_disclosure": "The recorded owner decision fixes the outcome (root_cause stays RESERVED (unproduced) as a requirement amendment, with no fake producer) and its date. It does not state scope, risk_owner, expiry or reopen_trigger; this writeback filled those narrowly so the checker can audit the record, and they stand for owner confirmation in review.",
-            "rationale": "Root-cause derivation is a whole capability, not a field. Wiring a heuristic producer would make the schema claim an ability the system does not have; keeping the field reserved and recording the amendment makes the gap explicit instead."
+            ]
           }
         }
       ]

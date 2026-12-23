@@ -10643,3 +10643,437 @@ def test_non_production_deploy_projects_no_expected_database(tmp_path: Path) -> 
     assert len(api_env) == 1
     assert "ODAY_EXPECTED_DATABASE" not in api_env[0]
     assert "ODAY_EXPECTED_DB_USER" not in api_env[0]
+
+
+# --------------------------------------------------------------------------
+# Published data product binding (ODP-EMGI-DATA-PLATFORM-TRANSPORT-261221)
+#
+# The API reads the data platform's publication store from
+# ODAY_PUBLISHED_PRODUCTS_ROOT. The release entrypoint has to carry that value
+# to the API and mount the store there read-only, or the deployed API stays at
+# MARKET_INTELLIGENCE_PRODUCTION_BINDING_REQUIRED however the platform publishes.
+# --------------------------------------------------------------------------
+
+_PUBLISHED_PRODUCTS = {
+    "ODAY_PUBLISHED_PRODUCTS_BUCKET": "platform-publications",
+    "ODAY_PUBLISHED_PRODUCTS_PREFIX": "emgi/published",
+    "ODAY_PUBLISHED_PRODUCTS_ROOT": "/mnt/publications",
+}
+_NO_PUBLISHED_PRODUCTS = dict.fromkeys(_PUBLISHED_PRODUCTS, "")
+_PUBLISHED_PRODUCTS_CHECK = "config:published_products_binding"
+
+# Records the API service the way `gcloud run deploy` does: the environment file
+# replaces the runtime environment, volumes and mounts carry over from the
+# previous revision unless cleared, and clearing happens before adding.
+_PUBLISHED_PRODUCTS_FAKE_GCLOUD = r'''
+import json, os, sys
+from pathlib import Path
+state = Path(os.environ["FAKE_SERVICE"])
+args = sys.argv[1:]
+def flags(name):
+    return [a.split("=", 1)[1] for a in args if a.startswith(name + "=")]
+def fields(value):
+    return dict(item.split("=", 1) for item in value.split(","))
+service = json.loads(state.read_text())
+if args[:3] == ["run", "services", "describe"]:
+    print(service["metadata"]["name"] if flags("--format") != ["json"] else json.dumps(service))
+elif args[:2] == ["run", "deploy"]:
+    spec = service["spec"]["template"]["spec"]
+    container = spec["containers"][0]
+    runtime = json.loads(Path(flags("--env-vars-file")[0]).read_text())
+    container["env"] = [{"name": k, "value": v} for k, v in runtime.items()]
+    if "--clear-volume-mounts" in args:
+        container["volumeMounts"] = []
+    if "--clear-volumes" in args:
+        spec["volumes"] = []
+    for volume in map(fields, flags("--add-volume")):
+        assert volume["type"] == "cloud-storage"
+        csi = {"driver": "gcsfuse.run.googleapis.com",
+               "volumeAttributes": {"bucketName": volume["bucket"],
+                                    "mountOptions": volume.get("mount-options", "")}}
+        if volume.get("readonly") == "true" and not os.environ.get("FAKE_DROPS_READ_ONLY"):
+            csi["readOnly"] = True
+        spec["volumes"].append({"name": volume["name"], "csi": csi})
+    for mount in map(fields, flags("--add-volume-mount")):
+        container["volumeMounts"].append({"name": mount["volume"], "mountPath": mount["mount-path"]})
+    revision = service["metadata"]["name"] + "-" + flags("--revision-suffix")[0]
+    service["status"]["traffic"].append(
+        {"revisionName": revision, "tag": flags("--tag")[0], "url": "https://candidate.example.test"})
+    state.write_text(json.dumps(service))
+else:
+    sys.exit("unexpected gcloud command: " + " ".join(args))
+'''
+
+
+def _api_service(**binding: object) -> dict[str, object]:
+    """A deployed API service, by default with nothing mounted."""
+    return {
+        "metadata": {"name": "oday-api"},
+        "spec": {
+            "template": {
+                "spec": {
+                    "containers": [{"env": [], "volumeMounts": binding.get("mounts", [])}],
+                    "volumes": binding.get("volumes", []),
+                }
+            }
+        },
+        "status": {
+            "url": "https://service.example.test",
+            "traffic": [{"revisionName": "oday-api-previous", "percent": 100}],
+        },
+    }
+
+
+def _published_volume(name: str = "published-products", **csi: object) -> dict[str, object]:
+    return {
+        "name": name,
+        "csi": {
+            "driver": "gcsfuse.run.googleapis.com",
+            "readOnly": True,
+            "volumeAttributes": {
+                "bucketName": "platform-publications",
+                "mountOptions": "metadata-cache-ttl-secs=0",
+            },
+            **csi,
+        },
+    }
+
+
+def _deploy_api_with_published_products(
+    tmp_path: Path,
+    binding: dict[str, str],
+    *,
+    previous: dict[str, object] | None = None,
+    **extra: str,
+) -> tuple[subprocess.CompletedProcess[str], dict[str, object]]:
+    """Run the entrypoint's own API environment and API deploy steps."""
+    text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+
+    def segment(start_marker: str, end_marker: str) -> str:
+        start = text.index(start_marker)
+        return text[start : text.index(end_marker, start)]
+
+    # Absent from a script that never mounts the store.
+    mount_args = (
+        segment("API_PUBLISHED_PRODUCTS_ARGS=()", "OLD_API_URL=")
+        if "API_PUBLISHED_PRODUCTS_ARGS=()" in text
+        else ""
+    )
+    steps = (
+        segment('ODP_DATABASE_TARGET_REPORT="${DATABASE_TARGET_SOURCE}"', "gcloud auth configure-docker")
+        + mount_args
+        + segment(
+            'echo "Deploying immutable API candidate',
+            'echo "Deploying immutable scheduler candidate',
+        )
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake = tmp_path / "fake_gcloud.py"
+    fake.write_text(_PUBLISHED_PRODUCTS_FAKE_GCLOUD, encoding="utf-8")
+    (bin_dir / "gcloud").write_text(f'#!/bin/sh\nexec "{sys.executable}" "{fake}" "$@"\n')
+    (bin_dir / "gcloud").chmod(0o755)
+    service, snapshot = tmp_path / "service.json", tmp_path / "snapshot.json"
+    for path in (service, snapshot):
+        path.write_text(json.dumps(previous or _api_service()), encoding="utf-8")
+    harness = f"""set -euo pipefail
+source "{TRAFFIC_SHELL_HELPER}"
+run_locked_python() {{ "{sys.executable}" "$@"; }}
+prepare_private_api_transport() {{ :; }}
+CLOUD_RUN_NETWORK_ARGS=() PROD_API_AUDIENCE_ARGS=() PROD_API_EXTRA_INVOKERS=() PROD_INGRESS_ARGS=()
+DATABASE_TARGET_SOURCE=""
+"""
+    result = subprocess.run(
+        ["bash", "-c", harness + steps + '\necho "API_STEP_PASSED"\n'],
+        cwd=ROOT,
+        env={
+            **os.environ,
+            **complete_env(),
+            **binding,
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "FAKE_SERVICE": str(service),
+            "API_TRAFFIC_SNAPSHOT": str(snapshot),
+            "API_ENV_FILE": str(tmp_path / "api-env.json"),
+            "API_CANDIDATE_DESCRIPTION": str(tmp_path / "candidate.json"),
+            "API_SERVICE": "oday-api",
+            "API_IMAGE": "registry/api@sha256:" + "a" * 64,
+            "API_SERVICE_SECRET_BINDINGS": "ODAY_DATABASE_URL=db-url:latest",
+            "REVISION_SUFFIX": "aaaaaaaaaaaa-r1-a1",
+            "API_REVISION_TAG": "candidate-aaaaaaaaaaaaaaaa",
+            **extra,
+        },
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    return result, json.loads(service.read_text(encoding="utf-8"))
+
+
+def _api_runtime(service: dict[str, object]) -> tuple[dict[str, str], list, list]:
+    spec = service["spec"]["template"]["spec"]
+    container = spec["containers"][0]
+    env = {item["name"]: item["value"] for item in container["env"]}
+    return env, container["volumeMounts"], spec["volumes"]
+
+
+def test_published_products_binding_reaches_the_api_as_a_read_only_mount(tmp_path: Path) -> None:
+    from modules.external_data.infrastructure.published_product_store import (
+        PublishedProductStoreTransport,
+    )
+
+    result, service = _deploy_api_with_published_products(tmp_path, _PUBLISHED_PRODUCTS)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "API_STEP_PASSED" in result.stdout
+    env, mounts, volumes = _api_runtime(service)
+    # What the deployed API itself resolves from its environment is the mount.
+    transport = PublishedProductStoreTransport.from_environment(env)
+    assert transport is not None, "the deployed API has no publication root"
+    assert transport.store_dir == Path("/mnt/publications/emgi/published")
+    assert [mount["mountPath"] for mount in mounts] == ["/mnt/publications"]
+    assert [volume["name"] for volume in volumes] == [mounts[0]["name"]]
+    assert volumes[0]["csi"]["readOnly"] is True
+    assert volumes[0]["csi"]["volumeAttributes"] == {
+        "bucketName": "platform-publications",
+        "mountOptions": "metadata-cache-ttl-secs=0",
+    }
+    assert "ODAY_PUBLISHED_PRODUCTS_BUCKET" not in env
+
+
+def test_unset_published_products_binding_leaves_the_api_unbound(tmp_path: Path) -> None:
+    from modules.external_data.infrastructure.published_product_store import (
+        PublishedProductStoreTransport,
+    )
+
+    result, service = _deploy_api_with_published_products(tmp_path, _NO_PUBLISHED_PRODUCTS)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    env, mounts, volumes = _api_runtime(service)
+    assert PublishedProductStoreTransport.from_environment(env) is None
+    assert mounts == volumes == []
+
+
+@pytest.mark.parametrize("binding", [_PUBLISHED_PRODUCTS, _NO_PUBLISHED_PRODUCTS])
+def test_published_products_mount_does_not_outlive_its_configuration(
+    tmp_path: Path, binding: dict[str, str]
+) -> None:
+    previous = _api_service(
+        mounts=[{"name": "published-products", "mountPath": "/mnt/old"}],
+        volumes=[_published_volume(volumeAttributes={"bucketName": "old-publications"})],
+    )
+
+    result, service = _deploy_api_with_published_products(tmp_path, binding, previous=previous)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    _, mounts, volumes = _api_runtime(service)
+    root = binding["ODAY_PUBLISHED_PRODUCTS_ROOT"]
+    assert [mount["mountPath"] for mount in mounts] == ([root] if root else [])
+    assert len(volumes) == len(mounts)
+    assert "old-publications" not in json.dumps(volumes)
+
+
+def test_release_stops_when_cloud_run_records_a_writable_published_products_mount(
+    tmp_path: Path,
+) -> None:
+    result, _ = _deploy_api_with_published_products(
+        tmp_path, _PUBLISHED_PRODUCTS, FAKE_DROPS_READ_ONLY="1"
+    )
+
+    assert result.returncode == 1
+    assert "API_STEP_PASSED" not in result.stdout
+    assert "published-products:read_only" in result.stdout
+
+
+def _partial_published_products(name: str, *, others_set: bool) -> dict[str, str]:
+    if others_set:
+        return {**_PUBLISHED_PRODUCTS, name: ""}
+    return {**_NO_PUBLISHED_PRODUCTS, name: _PUBLISHED_PRODUCTS[name]}
+
+
+@pytest.mark.parametrize("name", sorted(_PUBLISHED_PRODUCTS))
+@pytest.mark.parametrize("others_set", [True, False], ids=["one-missing", "only-one-set"])
+def test_preflight_names_what_a_partial_published_products_binding_lacks(
+    name: str, others_set: bool
+) -> None:
+    binding = _partial_published_products(name, others_set=others_set)
+    check = validator.published_products_config_check(binding)
+
+    assert check.ok is False
+    absent = [key for key, value in binding.items() if not value]
+    assert check.detail == "partially configured; missing " + ", ".join(absent)
+
+
+def test_release_entrypoint_refuses_a_partial_published_products_binding(tmp_path: Path) -> None:
+    missing = "ODAY_PUBLISHED_PRODUCTS_BUCKET"
+    result, calls, root = _run_production_deploy_with_fake_cloud(
+        tmp_path,
+        _dt_responses(),
+        ODP_DEPLOY_ENV="dev",
+        **_partial_published_products(missing, others_set=True),
+    )
+
+    assert result.returncode == 1, result.stderr
+    assert calls == [], "refused before any gcloud call"
+    report = json.loads((root / "preflight.json").read_text(encoding="utf-8"))
+    failed = {check["name"]: check["detail"] for check in report["checks"] if not check["ok"]}
+    assert failed == {_PUBLISHED_PRODUCTS_CHECK: f"partially configured; missing {missing}"}
+
+
+@pytest.mark.parametrize("binding", [_PUBLISHED_PRODUCTS, _NO_PUBLISHED_PRODUCTS])
+def test_release_entrypoint_admits_a_whole_or_absent_published_products_binding(
+    tmp_path: Path, binding: dict[str, str]
+) -> None:
+    result, _, root = _run_production_deploy_with_fake_cloud(
+        tmp_path, _dt_responses(), ODP_DEPLOY_ENV="dev", **binding
+    )
+
+    assert "DT_FAKE_GCLOUD_STOP" in result.stderr, result.stdout + result.stderr
+    report = json.loads((root / "preflight.json").read_text(encoding="utf-8"))
+    checks = {check["name"]: check for check in report["checks"]}
+    assert checks[_PUBLISHED_PRODUCTS_CHECK]["ok"] is True
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("ODAY_PUBLISHED_PRODUCTS_BUCKET", "gs://platform-publications"),
+        ("ODAY_PUBLISHED_PRODUCTS_BUCKET", "platform-publications,readonly=false"),
+        ("ODAY_PUBLISHED_PRODUCTS_BUCKET", " "),
+        ("ODAY_PUBLISHED_PRODUCTS_BUCKET", "changeme"),
+        ("ODAY_PUBLISHED_PRODUCTS_PREFIX", "/emgi"),
+        ("ODAY_PUBLISHED_PRODUCTS_PREFIX", "emgi/../other"),
+        ("ODAY_PUBLISHED_PRODUCTS_ROOT", "mnt/publications"),
+        ("ODAY_PUBLISHED_PRODUCTS_ROOT", "/"),
+        ("ODAY_PUBLISHED_PRODUCTS_ROOT", "/mnt/publications/"),
+        ("ODAY_PUBLISHED_PRODUCTS_ROOT", "/mnt/../proc"),
+        ("ODAY_PUBLISHED_PRODUCTS_ROOT", "/proc/publications"),
+        ("ODAY_PUBLISHED_PRODUCTS_ROOT", "/app"),
+    ],
+)
+def test_preflight_names_an_unusable_published_products_value(name: str, value: str) -> None:
+    check = validator.published_products_config_check({**_PUBLISHED_PRODUCTS, name: value})
+
+    assert check.ok is False
+    assert check.detail.startswith(f"unusable {name};")
+
+
+def _bound_api_service() -> dict[str, object]:
+    service = _api_service(
+        mounts=[{"name": "published-products", "mountPath": "/mnt/publications"}],
+        volumes=[_published_volume()],
+    )
+    service["spec"]["template"]["spec"]["containers"][0]["env"] = [
+        {"name": name, "value": _PUBLISHED_PRODUCTS[name]}
+        for name in ("ODAY_PUBLISHED_PRODUCTS_ROOT", "ODAY_PUBLISHED_PRODUCTS_PREFIX")
+    ]
+    return service
+
+
+def _published_products_failures(
+    service: dict[str, object], binding: dict[str, str] = _PUBLISHED_PRODUCTS
+) -> list[str]:
+    checks = validator.published_products_binding_checks(env=binding, service_description=service)
+    return [check.name for check in checks if not check.ok]
+
+
+def test_deployment_validator_accepts_the_requested_published_products_binding() -> None:
+    assert _published_products_failures(_bound_api_service()) == []
+    assert _published_products_failures(_api_service(), _NO_PUBLISHED_PRODUCTS) == []
+
+
+@pytest.mark.parametrize(
+    ("change", "failure"),
+    [
+        (lambda s, c: s["volumes"][0]["csi"].pop("readOnly"), "read_only"),
+        (lambda s, c: s["volumes"][0]["csi"].update(readOnly=False), "read_only"),
+        (lambda s, c: s["volumes"][0]["csi"].update(readOnly="true"), "read_only"),
+        (lambda s, c: c["volumeMounts"][0].update(mountPath="/mnt/elsewhere"), "mount"),
+        (lambda s, c: c["volumeMounts"].clear(), "mount"),
+        (lambda s, c: c["env"][0].update(value="/mnt/elsewhere"), "env:ODAY_PUBLISHED_PRODUCTS_ROOT"),
+        (lambda s, c: c["env"].pop(0), "env:ODAY_PUBLISHED_PRODUCTS_ROOT"),
+        (lambda s, c: c["env"][1].update(value="other"), "env:ODAY_PUBLISHED_PRODUCTS_PREFIX"),
+        (
+            lambda s, c: s["volumes"][0]["csi"]["volumeAttributes"].update(bucketName="other"),
+            "bucket",
+        ),
+        (
+            lambda s, c: s["volumes"][0]["csi"]["volumeAttributes"].pop("mountOptions"),
+            "metadata_ttl",
+        ),
+        (
+            lambda s, c: s["volumes"][0]["csi"]["volumeAttributes"].update(
+                mountOptions="metadata-cache-ttl-secs=60"
+            ),
+            "metadata_ttl",
+        ),
+        (lambda s, c: s["containers"].append({}), "service"),
+    ],
+)
+def test_deployment_validator_refuses_a_drifted_published_products_binding(
+    change, failure: str
+) -> None:
+    service = _bound_api_service()
+    spec = service["spec"]["template"]["spec"]
+    change(spec, spec["containers"][0])
+
+    assert _published_products_failures(service) == [f"published-products:{failure}"]
+
+
+def test_deployment_validator_refuses_an_unrequested_published_products_binding() -> None:
+    assert _published_products_failures(_bound_api_service(), _NO_PUBLISHED_PRODUCTS) == [
+        "published-products:env:ODAY_PUBLISHED_PRODUCTS_ROOT",
+        "published-products:env:ODAY_PUBLISHED_PRODUCTS_PREFIX",
+        "published-products:unmounted",
+    ]
+
+
+def test_deployment_validator_refuses_a_store_still_mounted_after_the_binding_is_removed() -> None:
+    # The environment is cleared as requested, but the store is still attached.
+    leftover = _api_service(
+        mounts=[{"name": "published-products", "mountPath": "/mnt/publications"}],
+        volumes=[_published_volume()],
+    )
+    assert _published_products_failures(leftover, _NO_PUBLISHED_PRODUCTS) == [
+        "published-products:unmounted"
+    ]
+    # A volume without its mount is still a residue of the binding.
+    leftover["spec"]["template"]["spec"]["containers"][0]["volumeMounts"] = []
+    assert _published_products_failures(leftover, _NO_PUBLISHED_PRODUCTS) == [
+        "published-products:unmounted"
+    ]
+
+
+def test_release_stops_when_cloud_run_keeps_the_store_after_the_binding_is_removed(
+    tmp_path: Path,
+) -> None:
+    # The entrypoint only clears volumes when its snapshot shows a store; a
+    # snapshot that misses one must not let the candidate through.
+    previous = _api_service(
+        mounts=[{"name": "published-products", "mountPath": "/mnt/old"}],
+        volumes=[_published_volume()],
+    )
+    stale_snapshot = tmp_path / "stale-snapshot.json"
+    stale_snapshot.write_text(json.dumps(_api_service()), encoding="utf-8")
+    result, _ = _deploy_api_with_published_products(
+        tmp_path,
+        _NO_PUBLISHED_PRODUCTS,
+        previous=previous,
+        API_TRAFFIC_SNAPSHOT=str(stale_snapshot),
+    )
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "API_STEP_PASSED" not in result.stdout
+    assert "published-products:unmounted" in result.stdout
+
+
+def test_published_products_names_are_the_ones_the_api_and_workflow_use() -> None:
+    from modules.external_data.infrastructure import published_product_store as store
+
+    assert validator.PUBLISHED_PRODUCTS_ROOT_ENV == store.PUBLISHED_PRODUCTS_ROOT_ENV
+    assert validator.PUBLISHED_PRODUCTS_PREFIX_ENV == store.PUBLISHED_PRODUCTS_PREFIX_ENV
+    workflow = (ROOT / ".github/workflows/deploy-dev.yml").read_text(encoding="utf-8")
+    deploy_job = workflow[workflow.index("\n  deploy:\n") :]
+    deploy_job_env = deploy_job[: deploy_job.index("\n    steps:\n")]
+    for name in _PUBLISHED_PRODUCTS:
+        # No default: the location is only ever the environment's own variable.
+        assert f"\n      {name}: ${{{{ vars.{name} }}}}\n" in deploy_job_env

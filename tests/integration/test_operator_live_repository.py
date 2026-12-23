@@ -165,8 +165,16 @@ def test_live_repository_projects_persisted_rows_and_real_kpis() -> None:
     assert envelope["meta"]["source"] == "operator-shell-production"
 
 
-def test_green_in_band_alerts_never_reach_active_operator_views() -> None:
-    """GREEN is the persisted in-band outcome of every scoring run, not an alert."""
+@pytest.mark.parametrize(
+    "level,reason,evidence",
+    [
+        (AlertLevel.GREEN, "within_expected_band", {}),
+        (AlertLevel.UNKNOWN, "missing_data", {}),
+        (AlertLevel.RED, "missing_denominator", {"observation_status": "unknown"}),
+    ],
+)
+def test_non_actionable_outcomes_never_reach_active_operator_views(level, reason, evidence) -> None:
+    """Retain scoring outcomes without inventing work, risk or notifications."""
     bundle = replace(_memory_bundle(), mode="postgresql")
     bundle.store_repository.save_store(
         Store(
@@ -181,8 +189,9 @@ def test_green_in_band_alerts_never_reach_active_operator_views() -> None:
     bundle.forecastops_repository.save_alert(
         replace(
             _alert("alert-green-1"),
-            alert_level=AlertLevel.GREEN,
-            alert_reason_code="within_expected_band",
+            alert_level=level,
+            alert_reason_code=reason,
+            evidence_json=evidence,
         )
     )
     repository = OperatorLiveRepository(bundle)

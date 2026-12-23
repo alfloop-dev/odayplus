@@ -36,6 +36,18 @@ from tests.unit.test_network_review_canonical_action_metadata import (
     install_real_related_producers,
 )
 
+# SiteEconomics reports carry deterministic base scenario months, not quantiles.
+ECONOMICS_PAYBACK_SHAPES = ("deterministic", "right_censored", "mixed")
+
+
+def economics_report(shape):
+    censored = shape == "right_censored"
+    months = None if censored else 17.0
+    economics = {"status": "available", "metrics": {"simple_payback": {
+        "payback_months": months, "is_censored": censored}}}
+    return replace(report(), payback_period=None, payback_p50_months=18.0 if shape == "mixed" else months,
+        economics_assessment=economics)
+
 
 @pytest.fixture
 def approved_chain(tmp_path, request):
@@ -45,9 +57,15 @@ def approved_chain(tmp_path, request):
         approvals, _intake, _candidate = install_real_related_producers(engine, decisions, workflow, service)
         realized = DurableRealizedSiteStore(TenantScopedDocumentStore(SqliteDocumentStore(engine), TENANT))
         workflow.register_hook(CandidateSiteRealizationHook(realized))
-        partial = getattr(request, "param", None) == "partial"
-        value = replace(report(), payback_period=None, payback_p50_months=None,
-            buildout_capex=None, recommendation=SiteScoreRecommendation.WAIT) if partial else report()
+        shape = getattr(request, "param", None)
+        partial = shape == "partial"
+        if partial:
+            value = replace(report(), payback_period=None, payback_p50_months=None,
+                buildout_capex=None, recommendation=SiteScoreRecommendation.WAIT)
+        elif shape in ECONOMICS_PAYBACK_SHAPES:
+            value = economics_report(shape)
+        else:
+            value = report()
         frozen = scores.save_report(value)
         decision = workflow.open_decision(frozen, created_by="engineering-proposer", tenant_id=TENANT,
             correlation_id="engineering-chain-create", verified_creator=True)
@@ -162,3 +180,35 @@ def test_allowlist_detail_cannot_acquire_native_opaque_fields_after_construction
     changed = RecordedSiteScoreDecisionChain(actual.source_digest, json.dumps(value).encode())
     with pytest.raises(SiteScoreEvidenceUnavailable, match="recorded_chain_shape"):
         changed.document()
+
+
+@pytest.mark.parametrize("approved_chain", ["deterministic", "right_censored"], indirect=True)
+def test_economics_payback_reports_export_without_relabelling_base_months_as_quantile(approved_chain, tmp_path):
+    from modules.opsboard.audit.application.evidence_general_retention import (
+        general_retained_document_bytes,
+    )
+    from tests.integration.test_audit_sitescore_general_recorded_chain import chain_export
+    from tests.integration.test_audit_sitescore_general_retention import export
+
+    parts, approvals, outcome, realized, frozen = approved_chain
+    value = SiteScoreRecordedDecisionChainReader(resolver(parts, approvals), realized).read(
+        principal(), selected(outcome)).document()
+    # The deterministic base months remain bound through the report digest only.
+    assert value["prediction"]["report_sha256"] == sha256_hex(frozen.to_dict())
+    assert value["prediction"]["payback_period"] is None
+    assert value["prediction"]["payback_p50_months"] is None
+    assert frozen.payback_p50_months == (None if frozen.economics_assessment["metrics"]["simple_payback"][
+        "is_censored"] else 17.0)
+
+    # The existing retained general export admits and renders the same chain.
+    exported = chain_export(approved_chain, tmp_path)
+    record = exported[1].evidence_store.get(export(exported)["export_id"])
+    chain = json.loads(general_retained_document_bytes(record))["recorded_chain"]
+    assert chain["prediction"] == value["prediction"]
+
+
+@pytest.mark.parametrize("approved_chain", ["mixed"], indirect=True)
+def test_payback_scalar_unbound_to_recorded_economics_is_rejected(approved_chain):
+    parts, approvals, outcome, realized, _frozen = approved_chain
+    with pytest.raises(SiteScoreEvidenceUnavailable, match="recorded_prediction_shape"):
+        SiteScoreRecordedDecisionChainReader(resolver(parts, approvals), realized).read(principal(), selected(outcome))

@@ -16,6 +16,7 @@ from modules.priceops.application.pricing import (
     PriceOpsService,
     UnavailableSimulationResultError,
     normalize_approval_decision,
+    require_decision_reason,
 )
 
 __all__ = [
@@ -32,5 +33,6 @@ __all__ = [
     "UnavailableSimulationResultError",
     "authorize_exploration",
     "normalize_approval_decision",
+    "require_decision_reason",
 ]
 

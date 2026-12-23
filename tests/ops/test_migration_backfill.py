@@ -54,6 +54,8 @@ def test_migration_plan_indexes_revision_hashes_and_rollback() -> None:
         "0031",
         "0032",
         "0033",
+        "0034",
+        "0035",
     ]
     assert len(plan.manifest_sha256) == 64
     assert all(len(step.sha256) == 64 for step in plan.steps)
@@ -622,6 +624,31 @@ def test_store_opening_lineage_ddl_is_reachable_with_companion_sql_hash() -> Non
     assert "CREATE TABLE IF NOT EXISTS intake.source_" not in sql_text
 
     scripts = ScriptDirectory.from_config(Config("infra/db/migrations/alembic.ini"))
-    assert scripts.get_heads() == ["0033"]
     assert scripts.get_revision("0033").down_revision == "0032"
-    assert [revision.revision for revision in scripts.iterate_revisions("head", "0032")] == ["0033"]
+    # 0033 stays on the single linear chain to head.
+    assert scripts.get_heads() == ["0035"]
+    assert [revision.revision for revision in scripts.iterate_revisions("head", "0032")] == ["0035", "0034", "0033"]
+
+
+def test_native_intake_source_freshness_ddl_is_reachable_with_companion_sql_hash() -> None:
+    """ODP-INTAKE-CANONICAL-FRESHNESS-261221: 0035 versioned source freshness policy."""
+    from hashlib import sha256
+    from pathlib import Path
+
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
+    plan = build_migration_plan(environment="dev")
+    step = next(step for step in plan.steps if step.revision == "0035")
+    assert step.path == "infra/db/migrations/versions/0035_native_intake_source_freshness.py"
+    assets = [asset for asset in step.assets if asset.role == "sql"]
+    assert len(assets) == 1
+    assert assets[0].path == "infra/db/migrations/000041_native_intake_source_freshness.sql"
+    assert assets[0].sha256 == sha256(Path(assets[0].path).read_bytes()).hexdigest()
+    assert Path(assets[0].path).read_bytes() == Path(
+        "docs/data/ODAY_PLUS_ASSISTED_LISTING_INTAKE_SOURCE_FRESHNESS_PATCH.sql").read_bytes()
+
+    scripts = ScriptDirectory.from_config(Config("infra/db/migrations/alembic.ini"))
+    assert scripts.get_heads() == ["0035"]
+    assert scripts.get_revision("0035").down_revision == "0034"
+    assert [revision.revision for revision in scripts.iterate_revisions("head", "0034")] == ["0035"]

@@ -6,7 +6,7 @@ import { operatorSecurityHeaders } from "./operatorSecurityHeaders";
 import type { OperatorRoleId as NavigationOperatorRoleId } from "./navigation";
 import { nativeStoreLabels } from "./storeOpsNativeSummary";
 import { StoreOpsForecastQuality, StoreOpsForecastView, useStoreOpsForecastRead } from "./StoreOpsForecastSection";
-import { recordedAlertAtRun, recordedRecommendationAtAlert, savedForecastActionLabel, type ForecastReadGuardFactory } from "./storeOpsForecastClient";
+import { recordedAlertAtRun, recordedRecommendationAtAlert, savedForecastActionLabel, operationalDimensionSpec, type ForecastReadGuardFactory } from "./storeOpsForecastClient";
 import { OperatorDataUnavailableGate } from "./OperatorDataUnavailableGate";
 import {
   isSeedDataSource,
@@ -16,9 +16,10 @@ import {
   type OperatorDataAvailability,
 } from "./operatorDataMode";
 import styles from "./designAligned.module.css";
-import { ISSUE_STATUSES } from "./types";
-import type { AuditEvent, EvidenceItem, Issue, Severity, Store, StoreLightStatus, OperatorRoleId, StoreHealthAvailability, StoreHealthSlotAvailability, StoreOpsHealthAvailability } from "./types";
+import { ISSUE_STATUSES, STORE_OPS_LIGHT_DIMENSIONS } from "./types";
+import type { AuditEvent, EvidenceItem, Issue, Severity, Store, StoreLightStatus, OperatorRoleId, StoreHealthAvailability, StoreHealthSlotAvailability, StoreOpsHealthAvailability, StoreOpsLightDimension } from "./types";
 import { STORE_OPS_REFRESH_EVENT, type StoreOpsWorkflowDialogType } from "./storeOpsWorkflowTypes";
+import { STORE_OPS_COMMAND_STATUS_LABELS, UPSTREAM_COMMAND_ACTION_LABELS, storeOpsCommandEntries } from "./storeOpsWorkflowRecords";
 import {
   filterStoreOpsIssues,
   getIssueEvidence,
@@ -57,8 +58,6 @@ type DesignStoreOpsWorkspaceProps = {
   issues?: Issue[];
 };
 
-type StoreOpsLightDimension = keyof Store["lights"];
-
 type StoreOpsLightFilter = {
   dimension: StoreOpsLightDimension;
   status: StoreLightStatus;
@@ -83,6 +82,8 @@ type StoreOpsApiState = {
   auditEvents: AuditEvent[];
   fourLightSummary: StoreOpsLightSummary[];
   healthAvailability?: StoreOpsHealthAvailability;
+  /** Server-derived upstream command view per issue id; kept beside the issue rows. */
+  commandLedger?: unknown;
   count: number;
   source?: string;
 };
@@ -193,6 +194,29 @@ export function inspectStoreOpsApiPayload(
   return "ready";
 }
 
+function StoreOpsCommandLedger({ issueId, ledger }: { issueId: string; ledger: unknown }) {
+  const entries = storeOpsCommandEntries(ledger, issueId);
+  if (entries === null) return <div className={styles.nextStep} data-testid="store-ops-command-ledger" role="status">命令與上游結果資料無法核對，未顯示執行狀態。</div>;
+  if (entries.length === 0) return null;
+  return (
+    <div className={styles.nextStep} data-testid="store-ops-command-ledger">
+      <strong>命令與上游結果</strong>
+      <ul>
+        {entries.map((entry) => (
+          <li data-command-status={entry.status} data-execution-confirmed={entry.executionConfirmed} key={entry.commandId}>
+            {UPSTREAM_COMMAND_ACTION_LABELS[entry.actionType]}：{STORE_OPS_COMMAND_STATUS_LABELS[entry.status]}
+            {entry.status === "timeout" && entry.timeoutSource === "reply_window_elapsed" ? `（回覆期限 ${entry.resultDeadlineAt} 已過）` : null}
+            {entry.latestResult?.receivedAfterDeadline ? "（逾期後才收到回覆）" : null}
+            {entry.latestResult?.upstreamReference ? `；上游參考 ${entry.latestResult.upstreamReference}` : null}
+            {entry.latestResult?.attachments.length ? `；附件 ${entry.latestResult.attachments.map((ref) => `${ref.id}（SHA-256 ${ref.contentSha256.slice(0, 12)}…）`).join("、")}` : null}
+          </li>
+        ))}
+      </ul>
+      <small>結果經營運 API 回填；外部 IoT／客服系統的實際串接未在此驗證。</small>
+    </div>
+  );
+}
+
 function hasStoreOpsRenderData(payload: unknown): payload is StoreOpsApiState {
   const object = (value: unknown): value is Record<string, unknown> =>
     value !== null && typeof value === "object" && !Array.isArray(value);
@@ -237,8 +261,70 @@ function hasStoreOpsRenderData(payload: unknown): payload is StoreOpsApiState {
         "targetType", "targetId", "message"]));
 }
 
-const storeHealthDimensions = ["demand", "operations", "staffing", "margin"] as const;
-const storeHealthDimensionLabels = { demand: "需求", operations: "設備", staffing: "清潔", margin: "利潤" };
+const storeHealthDimensions = STORE_OPS_LIGHT_DIMENSIONS;
+const storeHealthDimensionLabels: Record<StoreOpsLightDimension, string> = {
+  demand: "需求",
+  operations: "設備",
+  staffing: "清潔",
+  margin: "利潤",
+};
+
+function preserveSlotMetadata(slot: unknown): Partial<StoreHealthSlotAvailability> {
+  if (!slot || typeof slot !== "object" || Array.isArray(slot)) return {};
+  const row = slot as Record<string, unknown>;
+  const meta: Partial<StoreHealthSlotAvailability> = {};
+  const spec = operationalDimensionSpec(row.dimension);
+  if (spec) meta.dimension = spec.key;
+  if (typeof row.label === "string" && row.label.trim()) meta.label = row.label;
+  if (typeof row.unit === "string" && row.unit.trim()) meta.unit = row.unit;
+  if (typeof row.window === "string" && row.window.trim()) meta.window = row.window;
+  return meta;
+}
+
+function issueForecastLightDimension(candidate: Issue): StoreOpsLightDimension | null {
+  if (candidate.source !== "forecastOps") return null;
+  const ref = candidate.sourceRef;
+  if (!ref || typeof ref !== "object") return null;
+  if (ref.lightDimension && (STORE_OPS_LIGHT_DIMENSIONS as readonly string[]).includes(ref.lightDimension)) {
+    return ref.lightDimension;
+  }
+  const spec = operationalDimensionSpec(ref.dimension);
+  return spec ? spec.lightDimension : null;
+}
+
+type IssueQuickCategory = "equipment" | "voice" | "revenue" | "cost";
+
+function classifyIssueQuickCategory(
+  candidate: Issue,
+  activeEvidence: EvidenceItem[],
+): IssueQuickCategory | null {
+  if (candidate.source === "forecastOps") {
+    const forecastDim = issueForecastLightDimension(candidate);
+    if (forecastDim === "operations") return "equipment";
+    if (forecastDim === "staffing") return "voice";
+    if (forecastDim === "margin") return "cost";
+    return "revenue";
+  }
+  if (candidate.source === "iot") return "equipment";
+  if (
+    candidate.source === "googleReview" ||
+    candidate.source === "csCase" ||
+    candidate.source === "camera" ||
+    candidate.source === "cleaning"
+  ) {
+    return "voice";
+  }
+  if (candidate.source === "payment") return "revenue";
+  const kinds = new Set(
+    activeEvidence
+      .filter((item) => item.issueId === candidate.id)
+      .map((item) => item.kind),
+  );
+  if (kinds.has("iot")) return "equipment";
+  if (kinds.has("googleReview") || kinds.has("csCase")) return "voice";
+  if (kinds.has("payment") || kinds.has("forecastOps")) return "revenue";
+  return null;
+}
 
 function hasAvailableHealthSlot(value: unknown): value is StoreHealthSlotAvailability {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
@@ -299,11 +385,34 @@ export function normalizeStoreOpsApiHealth(payload: unknown): unknown {
     };
     for (const dimension of storeHealthDimensions) {
       const slot = slots?.[dimension];
+      const metadata = preserveSlotMetadata(slot);
       if (lights[dimension] !== null && hasAvailableHealthSlot(slot)) {
-        lightAvailability[dimension] = { ...slot, ...(slot.recordIds ? { recordIds: [...slot.recordIds] } : {}) };
+        lightAvailability[dimension] = {
+          ...slot,
+          ...metadata,
+          ...(slot.recordIds ? { recordIds: [...slot.recordIds] } : {}),
+        };
       } else {
         lights[dimension] = null;
-        lightAvailability[dimension] = { ...unavailable };
+        const slotRecord = slot && typeof slot === "object" && !Array.isArray(slot)
+          ? slot as Record<string, unknown> : null;
+        const reasonCode = slotRecord && typeof slotRecord.reasonCode === "string" && slotRecord.reasonCode.trim()
+          ? slotRecord.reasonCode : unavailable.reasonCode;
+        const message = slotRecord && typeof slotRecord.message === "string" && slotRecord.message.trim()
+          ? slotRecord.message : unavailable.message;
+        const source = slotRecord && typeof slotRecord.source === "string" && slotRecord.source.trim()
+          ? slotRecord.source : null;
+        const recordIds = slotRecord && Array.isArray(slotRecord.recordIds)
+          && slotRecord.recordIds.every((id) => typeof id === "string" && !!id.trim())
+          ? [...slotRecord.recordIds] : undefined;
+        lightAvailability[dimension] = {
+          state: "unavailable",
+          source,
+          reasonCode,
+          message,
+          ...(recordIds ? { recordIds } : {}),
+          ...metadata,
+        };
       }
     }
     const riskSlot = row?.riskScore;
@@ -883,15 +992,25 @@ export function DesignStoreOpsWorkspace({
           },
           roleId
         );
-    if (!selectedStoreLightStatus) return baseIssues;
-
-    const matchingStoreIds = new Set(
-      activeStores
-        .filter((store) => classifyStoreLight(store) === selectedStoreLightStatus)
-        .map((store) => store.id),
-    );
-    return baseIssues.filter((candidate) => matchingStoreIds.has(candidate.storeId));
+    let result = baseIssues;
+    if (selectedStoreLightStatus) {
+      const matchingStoreIds = new Set(
+        activeStores
+          .filter((store) => classifyStoreLight(store) === selectedStoreLightStatus)
+          .map((store) => store.id),
+      );
+      result = result.filter((candidate) => matchingStoreIds.has(candidate.storeId));
+    }
+    if (activeQuickFilter === "equipment" || activeQuickFilter === "voice"
+      || activeQuickFilter === "revenue" || activeQuickFilter === "cost") {
+      result = result.filter(
+        (candidate) => classifyIssueQuickCategory(candidate, activeEvidence) === activeQuickFilter,
+      );
+    }
+    return result;
   }, [
+    activeEvidence,
+    activeQuickFilter,
     activeStores,
     apiState,
     issueSource,
@@ -1056,31 +1175,9 @@ export function DesignStoreOpsWorkspace({
       cost: 0,
     };
     issueSource.forEach((candidate) => {
-      const kinds = new Set(
-        activeEvidence
-          .filter((item) => item.issueId === candidate.id)
-          .map((item) => item.kind),
-      );
-      if (candidate.source === "iot" || kinds.has("iot")) {
-        counts.equipment += 1;
-      } else if (
-        candidate.source === "googleReview" ||
-        candidate.source === "csCase" ||
-        candidate.source === "camera" ||
-        candidate.source === "cleaning" ||
-        kinds.has("googleReview") ||
-        kinds.has("csCase")
-      ) {
-        counts.voice += 1;
-      } else if (
-        candidate.source === "payment" ||
-        candidate.source === "forecastOps" ||
-        kinds.has("payment") ||
-        kinds.has("forecastOps")
-      ) {
-        counts.revenue += 1;
-      } else {
-        counts.cost += 1;
+      const category = classifyIssueQuickCategory(candidate, activeEvidence);
+      if (category !== null) {
+        counts[category] += 1;
       }
     });
     const total = Math.max(issueSource.length, 1);
@@ -1134,14 +1231,6 @@ export function DesignStoreOpsWorkspace({
 
     if (nextKey === "red" || nextKey === "orange") {
       setSelectedStoreLightStatus(nextKey);
-    } else if (nextKey === "equipment") {
-      setSelectedSources(["iot"]);
-    } else if (nextKey === "voice") {
-      setSelectedSources(["googleReview", "csCase"]);
-    } else if (nextKey === "revenue") {
-      setSelectedSources(["payment", "forecastOps"]);
-    } else if (nextKey === "cost") {
-      setSelectedLightFilter({ dimension: "margin", status: "red" });
     }
   };
 
@@ -1192,6 +1281,7 @@ export function DesignStoreOpsWorkspace({
       selectedSeverities.length ||
       selectedLightFilter ||
       selectedStoreLightStatus ||
+      activeQuickFilter ||
       selectedStatusGroup !== "all" ||
       mineOnly,
     );
@@ -1451,6 +1541,7 @@ export function DesignStoreOpsWorkspace({
                 ? "查看下方保存政策建議，確認後再依既有流程建立處置。"
                 : "此告警尚無可核對的保存建議。"
               : getAiRecommendation(issue)}</div>
+            {!fixturePresentation ? <StoreOpsCommandLedger issueId={issue.id} ledger={apiState?.commandLedger} /> : null}
           </section>
 
           <section className={styles.storeStrip}>
@@ -1480,17 +1571,17 @@ export function DesignStoreOpsWorkspace({
               <small>FORECASTOPS 四燈</small>
               <strong className={styles.storeLightRow}>
                 {storeObj
-                  ? ([
-                      ["需求", storeObj.lights.demand],
-                      ["設備", storeObj.lights.operations],
-                      ["清潔", storeObj.lights.staffing],
-                      ["利潤", storeObj.lights.margin],
-                    ] as const).map(([label, status]) => (
-                      <span data-status={status ?? undefined} key={label}>
-                        {status !== null ? <i aria-hidden="true">{status === "green" ? "✓" : status === "red" ? "!" : "•"}</i> : null}
-                        {label} {status === null ? "資料不可用" : lightStatusLabels[status]}
-                      </span>
-                    ))
+                  ? storeHealthDimensions.map((dimension) => {
+                      const status = storeObj.lights[dimension];
+                      const slot = storeObj.healthAvailability?.lights?.[dimension];
+                      const label = slot?.label ?? storeHealthDimensionLabels[dimension];
+                      return (
+                        <span data-status={status ?? undefined} data-dimension={slot?.dimension ?? dimension} key={dimension} title={slot?.message ?? undefined}>
+                          {status !== null ? <i aria-hidden="true">{status === "green" ? "✓" : status === "red" ? "!" : "•"}</i> : null}
+                          {label} {status === null ? "資料不可用" : lightStatusLabels[status]}
+                        </span>
+                      );
+                    })
                   : "API 未提供門市四燈"}
               </strong>
             </span>
@@ -1810,7 +1901,14 @@ export function DesignStoreOpsWorkspace({
               <span><small>FORECASTOPS 四燈</small><strong className={styles.storeLightRow}>
                 {storeHealthDimensions.map((dimension) => {
                   const status = store.lights[dimension];
-                  return <span key={dimension}>{storeHealthDimensionLabels[dimension]} {status === null ? "資料不可用" : lightStatusLabels[status]}</span>;
+                  const slot = store.healthAvailability?.lights?.[dimension];
+                  const label = slot?.label ?? storeHealthDimensionLabels[dimension];
+                  return (
+                    <span data-status={status ?? undefined} data-dimension={slot?.dimension ?? dimension} key={dimension} title={slot?.message ?? undefined}>
+                      {status !== null ? <i aria-hidden="true">{status === "green" ? "✓" : status === "red" ? "!" : "•"}</i> : null}
+                      {label} {status === null ? "資料不可用" : lightStatusLabels[status]}
+                    </span>
+                  );
                 })}
               </strong></span>
             </section>;

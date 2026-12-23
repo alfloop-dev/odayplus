@@ -2336,6 +2336,70 @@
         "title": "CanonicalEvidenceExportPayload",
         "type": "object"
       },
+      "CanonicalEvidenceLedgerResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "correlation_export_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Correlation Export Ids",
+            "type": "array"
+          },
+          "correlation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Correlation Id"
+          },
+          "correlation_match_count": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Correlation Match Count"
+          },
+          "observer_coverage": {
+            "$ref": "#/components/schemas/LedgerObserverCoverage"
+          },
+          "tenant_id": {
+            "minLength": 1,
+            "title": "Tenant Id",
+            "type": "string"
+          },
+          "tenant_retained_count": {
+            "minimum": 0.0,
+            "title": "Tenant Retained Count",
+            "type": "integer"
+          },
+          "tenant_retained_digest": {
+            "pattern": "^[a-f0-9]{64}$",
+            "title": "Tenant Retained Digest",
+            "type": "string"
+          }
+        },
+        "required": [
+          "tenant_id",
+          "correlation_id",
+          "tenant_retained_count",
+          "tenant_retained_digest",
+          "correlation_match_count",
+          "correlation_export_ids",
+          "observer_coverage"
+        ],
+        "title": "CanonicalEvidenceLedgerResponse",
+        "type": "object"
+      },
       "CanonicalForecastMonitoringPayload": {
         "additionalProperties": false,
         "properties": {
@@ -3799,6 +3863,120 @@
         "title": "CanonicalIntakeResolution",
         "type": "object"
       },
+      "CanonicalIntakeSnapshotFreshness": {
+        "additionalProperties": false,
+        "description": "One snapshot's age under its source's current registry policy.\n\nEvaluated at the page's database ``observed_at``. UNKNOWN covers an absent,\nundefined or invalid policy and invalid or future observation times. This\ngrants or revokes no source action.",
+        "properties": {
+          "basis": {
+            "const": "observed_at",
+            "title": "Basis",
+            "type": "string"
+          },
+          "basis_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Basis At"
+          },
+          "max_age_seconds": {
+            "anyOf": [
+              {
+                "maximum": 2147483647.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Age Seconds"
+          },
+          "policy_version": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Version"
+          },
+          "reason_code": {
+            "enum": [
+              "WITHIN_MAX_AGE",
+              "MAX_AGE_EXCEEDED",
+              "SOURCE_FRESHNESS_POLICY_UNDEFINED",
+              "SOURCE_FRESHNESS_POLICY_INVALID",
+              "SOURCE_FRESHNESS_POLICY_UNAVAILABLE",
+              "SNAPSHOT_OBSERVATION_TIME_INVALID",
+              "SNAPSHOT_OBSERVATION_TIME_IN_FUTURE"
+            ],
+            "title": "Reason Code",
+            "type": "string"
+          },
+          "rule_version": {
+            "const": "native-source-freshness-v1",
+            "title": "Rule Version",
+            "type": "string"
+          },
+          "source_policy_version": {
+            "anyOf": [
+              {
+                "maximum": 9007199254740991.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Policy Version"
+          },
+          "stale_after": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stale After"
+          },
+          "verdict": {
+            "enum": [
+              "FRESH",
+              "STALE",
+              "UNKNOWN"
+            ],
+            "title": "Verdict",
+            "type": "string"
+          }
+        },
+        "required": [
+          "verdict",
+          "reason_code",
+          "rule_version",
+          "basis",
+          "basis_at",
+          "stale_after",
+          "policy_version",
+          "max_age_seconds",
+          "source_policy_version"
+        ],
+        "title": "CanonicalIntakeSnapshotFreshness",
+        "type": "object"
+      },
       "CanonicalIntakeSnapshotMetadata": {
         "additionalProperties": false,
         "properties": {
@@ -3933,6 +4111,9 @@
       "CanonicalIntakeSnapshotRecord": {
         "additionalProperties": false,
         "properties": {
+          "freshness": {
+            "$ref": "#/components/schemas/CanonicalIntakeSnapshotFreshness"
+          },
           "kind": {
             "const": "SNAPSHOT",
             "title": "Kind",
@@ -3950,7 +4131,8 @@
         "required": [
           "kind",
           "recorded_at",
-          "metadata"
+          "metadata",
+          "freshness"
         ],
         "title": "CanonicalIntakeSnapshotRecord",
         "type": "object"
@@ -5619,15 +5801,71 @@
             ],
             "title": "Actorroleid"
           },
+          "adliftJobId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Adliftjobid"
+          },
+          "adliftReportId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Adliftreportid"
+          },
+          "adliftReportVersion": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Adliftreportversion"
+          },
           "budget": {
             "default": 0,
             "title": "Budget",
             "type": "number"
           },
+          "campaignId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Campaignid"
+          },
           "channel": {
             "default": "LINE 推播",
             "title": "Channel",
             "type": "string"
+          },
+          "interventionId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Interventionid"
           },
           "kind": {
             "default": "offpeak",
@@ -7656,6 +7894,229 @@
         "title": "FranchiseeReportRequest",
         "type": "object"
       },
+      "GeocodeAdoptPayload": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "candidate_selected",
+              "low_confidence_override",
+              "search_rejected"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "addressRaw": {
+            "title": "Addressraw",
+            "type": "string"
+          },
+          "candidateId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Candidateid"
+          },
+          "expectedVersion": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expectedversion"
+          },
+          "flags": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Flags",
+            "type": "array"
+          },
+          "heatZoneId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Heatzoneid"
+          },
+          "requirement": {
+            "default": "auto_selectable",
+            "enum": [
+              "auto_selectable",
+              "explicit_review_required"
+            ],
+            "title": "Requirement",
+            "type": "string"
+          },
+          "reviewAcknowledged": {
+            "default": false,
+            "title": "Reviewacknowledged",
+            "type": "boolean"
+          },
+          "reviewReason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reviewreason"
+          },
+          "riskSummary": {
+            "default": "",
+            "title": "Risksummary",
+            "type": "string"
+          },
+          "selected": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GeocodeSelectedPayload"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "action",
+          "addressRaw"
+        ],
+        "title": "GeocodeAdoptPayload",
+        "type": "object"
+      },
+      "GeocodeSearchPayload": {
+        "additionalProperties": false,
+        "properties": {
+          "address": {
+            "title": "Address",
+            "type": "string"
+          },
+          "addressChangeKind": {
+            "default": "create",
+            "enum": [
+              "create",
+              "modify",
+              "unchanged"
+            ],
+            "title": "Addresschangekind",
+            "type": "string"
+          },
+          "heatZoneId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Heatzoneid"
+          },
+          "previousAddress": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Previousaddress"
+          }
+        },
+        "required": [
+          "address"
+        ],
+        "title": "GeocodeSearchPayload",
+        "type": "object"
+      },
+      "GeocodeSelectedPayload": {
+        "additionalProperties": false,
+        "properties": {
+          "confidence": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Confidence"
+          },
+          "formattedAddress": {
+            "default": "",
+            "title": "Formattedaddress",
+            "type": "string"
+          },
+          "h3Index": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "H3Index"
+          },
+          "latitude": {
+            "title": "Latitude",
+            "type": "number"
+          },
+          "longitude": {
+            "title": "Longitude",
+            "type": "number"
+          },
+          "observedAt": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Observedat"
+          },
+          "precision": {
+            "title": "Precision",
+            "type": "string"
+          },
+          "provider": {
+            "title": "Provider",
+            "type": "string"
+          },
+          "providerRequestId": {
+            "title": "Providerrequestid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "latitude",
+          "longitude",
+          "precision",
+          "provider",
+          "providerRequestId"
+        ],
+        "title": "GeocodeSelectedPayload",
+        "type": "object"
+      },
       "HTTPValidationError": {
         "properties": {
           "detail": {
@@ -9386,6 +9847,72 @@
         ],
         "title": "JobStatus",
         "type": "string"
+      },
+      "LedgerObserverCoverage": {
+        "additionalProperties": false,
+        "properties": {
+          "candidate_scope": {
+            "enum": [
+              "tenant_wide",
+              "restricted"
+            ],
+            "title": "Candidate Scope",
+            "type": "string"
+          },
+          "complete": {
+            "title": "Complete",
+            "type": "boolean"
+          },
+          "covers_all_candidates": {
+            "title": "Covers All Candidates",
+            "type": "boolean"
+          },
+          "covers_all_classifications": {
+            "title": "Covers All Classifications",
+            "type": "boolean"
+          },
+          "effective_classification": {
+            "enum": [
+              "PUBLIC",
+              "INTERNAL",
+              "CONFIDENTIAL",
+              "RESTRICTED",
+              "HIGHLY_RESTRICTED"
+            ],
+            "title": "Effective Classification",
+            "type": "string"
+          },
+          "required_classification": {
+            "const": "HIGHLY_RESTRICTED",
+            "title": "Required Classification",
+            "type": "string"
+          },
+          "restricted_candidate_axes": {
+            "items": {
+              "enum": [
+                "assigned_area_ids",
+                "brand_ids",
+                "heat_zone_ids",
+                "region_ids",
+                "store_ids"
+              ],
+              "type": "string"
+            },
+            "title": "Restricted Candidate Axes",
+            "type": "array"
+          }
+        },
+        "required": [
+          "effective_classification",
+          "required_classification",
+          "covers_all_classifications",
+          "candidate_scope",
+          "restricted_candidate_axes",
+          "covers_all_candidates",
+          "complete"
+        ],
+        "title": "LedgerObserverCoverage",
+        "type": "object"
       },
       "LifecycleCommandContext": {
         "additionalProperties": false,
@@ -17041,6 +17568,62 @@
             ],
             "title": "Actorroleid"
           },
+          "adliftJobId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Adliftjobid"
+          },
+          "adliftReportId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Adliftreportid"
+          },
+          "adliftReportVersion": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Adliftreportversion"
+          },
+          "campaignId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Campaignid"
+          },
+          "interventionId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Interventionid"
+          },
           "targetStatus": {
             "title": "Targetstatus",
             "type": "string"
@@ -21286,6 +21869,115 @@
           }
         },
         "summary": "Apply Legal Hold",
+        "tags": [
+          "audit"
+        ]
+      }
+    },
+    "/api/v1/audit/evidence/ledger": {
+      "get": {
+        "operationId": "canonical_evidence_ledger_api_v1_audit_evidence_ledger_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "correlation_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Correlation Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CanonicalEvidenceLedgerResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Missing or invalid identity"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server-derived authorization denied"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Conflicting state or idempotency replay conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Validation failed"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unexpected server error"
+          }
+        },
+        "summary": "Canonical Evidence Ledger",
         "tags": [
           "audit"
         ]
@@ -48145,6 +48837,280 @@
           }
         },
         "summary": "Get Network Listings",
+        "tags": [
+          "operator"
+        ]
+      }
+    },
+    "/api/v1/operator/network-listings/geocode/adopt": {
+      "post": {
+        "operationId": "adopt_geocode_api_v1_operator_network_listings_geocode_adopt_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Idempotency-Key"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Correlation-Id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Correlation-Id"
+            }
+          },
+          {
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "If-Match"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GeocodeAdoptPayload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Adopt Geocode Api V1 Operator Network Listings Geocode Adopt Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Missing or invalid identity"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server-derived authorization denied"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Conflicting state or idempotency replay conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Validation failed"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unexpected server error"
+          }
+        },
+        "summary": "Adopt Geocode",
+        "tags": [
+          "operator"
+        ]
+      }
+    },
+    "/api/v1/operator/network-listings/geocode/search": {
+      "post": {
+        "operationId": "search_geocode_api_v1_operator_network_listings_geocode_search_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-Correlation-Id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Correlation-Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GeocodeSearchPayload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Search Geocode Api V1 Operator Network Listings Geocode Search Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Missing or invalid identity"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server-derived authorization denied"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Conflicting state or idempotency replay conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Validation failed"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unexpected server error"
+          }
+        },
+        "summary": "Search Geocode",
         "tags": [
           "operator"
         ]

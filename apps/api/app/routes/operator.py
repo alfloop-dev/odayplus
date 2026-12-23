@@ -380,6 +380,7 @@ def create_operator_router(
     from apps.api.app.routes.operator_modules.growth import create_growth_sub_router
     from apps.api.app.routes.operator_modules.issues import create_issues_sub_router
     from apps.api.app.routes.operator_modules.network_listings import (
+        approved_geocode_provider,
         create_network_listings_sub_router,
     )
     from apps.api.app.routes.operator_modules.network_rebalance import (
@@ -964,6 +965,11 @@ def create_operator_router(
                 "decide_intake",
                 "retry_intake",
                 "promote_intake",
+                "adopt_geocode",
+                # The search's own HTTP lookup runs between proxy calls, outside
+                # the tenant lock; only these short writes are transactional.
+                "record_geocode_search",
+                "record_geocode_search_rejection",
             },
         )
         from modules.listing.application.candidate_score_context import CandidateScoreContextReader
@@ -1401,6 +1407,7 @@ def create_operator_router(
                 audit_log=active_audit_log,
                 service_resolver=listing_resolver,
                 heat_zone_reader=canonical_heat_zone_source,
+                geocode_provider=approved_geocode_provider(),
                 allow_reset=allow_test_reset,
             )
         )
@@ -1620,6 +1627,7 @@ def create_operator_router(
                 "listing", Action.UPDATE, engine=authz_engine
             ),
             audit_log=active_audit_log,
+            geocode_provider=approved_geocode_provider(),
         )
     )
 

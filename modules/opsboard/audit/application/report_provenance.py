@@ -55,11 +55,14 @@ def classify_report_provenance(
         external = raw_external if isinstance(raw_external, str) and raw_external in _EXTERNAL_VALUES else None
         if business is not None or external is not None:
             resolved_business = business or "unknown"
-            resolved_external = external or "unknown"
-            if resolved_business == "unknown" and resolved_external == "unknown":
-                reason: str | None = unrecorded_reason_code
-            else:
-                reason = None
+            # A record of one axis only does not hide the other axis' own
+            # canonical snapshot namespace.
+            resolved_external = external or (
+                "external_observed"
+                if any(_has_prefix(item, _EXTERNAL_PREFIXES) for item in cleaned_ids)
+                else "unknown"
+            )
+            reason = unrecorded_reason_code if resolved_business == "unknown" else None
             return {
                 "businessData": resolved_business,
                 "externalData": resolved_external,

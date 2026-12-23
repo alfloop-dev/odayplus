@@ -76,6 +76,41 @@ The deployment pipeline is configured via GitHub Environment Variables and Secre
 | `ODP_STAGING_KMS_KEY_ID` | Environment (`staging`) | Customer Managed Encryption Key (CMEK) resource ID for staging data protection. | `projects/.../locations/asia-east1/keyRings/.../cryptoKeys/...` |
 | `ODP_STAGING_DEPLOYER_SERVICE_ACCOUNT` | Environment (`staging`) | Deployer service account email for staging foundation Terraform execution. | `github-deployer@odayplus-runtime-20260825.iam.gserviceaccount.com` |
 
+#### Published data product binding (API, optional)
+
+The API reads the data platform's published EMGI data products from a Cloud
+Storage bucket that `deploy_cloud_run_waji.sh` mounts read-only into the API
+service. The deployment knows no default location: take all three values from
+the data platform's own publication configuration.
+
+| Variable Name | Scope | Description |
+|---|---|---|
+| `ODAY_PUBLISHED_PRODUCTS_BUCKET` | Environment | Bare name of the bucket the platform publishes to (no `gs://`). |
+| `ODAY_PUBLISHED_PRODUCTS_PREFIX` | Environment | Object prefix inside that bucket under which `index/` and `documents/` live, without leading or trailing slash. |
+| `ODAY_PUBLISHED_PRODUCTS_ROOT` | Environment | Absolute mount path in the API container. Also the runtime variable the API reads. Not under `/dev`, `/proc`, `/sys`, `/app` or `/cloudsql`. |
+
+- **None set**: nothing is mounted, and market intelligence keeps answering
+  `503 MARKET_INTELLIGENCE_PRODUCTION_BINDING_REQUIRED`. Unsetting all three
+  after a bound release removes the mount at the next deployment.
+- **Some set, or a value unusable**: the preflight fails with
+  `config:published_products_binding` and names the variables, before any build
+  or Cloud Run change.
+- **All set**: after the API candidate is deployed, the
+  `published-products-binding` check reads the service back and stops the
+  release unless the configured bucket is mounted read-only at exactly the path
+  the API was given.
+
+Prerequisites this pipeline does not create or verify: the runtime service
+account (`ODP_CLOUD_RUN_RUNTIME_SERVICE_ACCOUNT`) needs
+`roles/storage.objectViewer` on the bucket, and the platform must publish under
+the ODay tenant ID. Without bucket access Cloud Run cannot mount the volume, so
+the API candidate does not start and the release fails.
+
+The mount disables Cloud Storage FUSE metadata caching
+(`metadata-cache-ttl-secs=0`), because its 60-second default would delay seeing
+a retracted publication. `staging` is created by `staging_lifecycle.py`, not by
+this script, and does not mount the store.
+
 #### Authentication mode resolution
 
 `ODP_AUTH_MODE` is the single input that decides whether OIDC is deployed. The

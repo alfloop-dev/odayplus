@@ -6868,9 +6868,9 @@ class RunOnceSupervisorStateTests(unittest.TestCase):
             mock.patch.object(supervisor, "prune_stale_approvals", return_value=False),
             mock.patch.object(supervisor, "load_provider_report", return_value={}),
             mock.patch.object(supervisor, "run_scan", return_value=False),
-            mock.patch.object(supervisor, "poll_workers", return_value=False),
-            mock.patch.object(supervisor, "reconcile_queue_records", return_value=False),
-            mock.patch.object(supervisor, "prune_event_queue", return_value=False),
+            mock.patch.object(supervisor, "poll_workers", return_value=False) as poll_workers,
+            mock.patch.object(supervisor, "reconcile_queue_records", return_value=False) as reconcile_queue_records,
+            mock.patch.object(supervisor, "prune_event_queue", return_value=False) as prune_event_queue,
             mock.patch.object(supervisor, "load_discussion_planning_state", return_value=None),
             mock.patch.object(supervisor, "dispatch_ready_tasks", return_value=False),
             mock.patch.object(supervisor, "process_queue", return_value=False),
@@ -6885,6 +6885,9 @@ class RunOnceSupervisorStateTests(unittest.TestCase):
         self.assertEqual(saved_state["supervisor"]["pid"], os.getpid())
         self.assertIsNotNone(saved_state["supervisor"]["last_heartbeat_at"])
         self.assertEqual(saved_state["supervisor"]["started_at"], saved_state["supervisor"]["last_heartbeat_at"])
+        poll_workers.assert_called_once()
+        reconcile_queue_records.assert_called_once()
+        prune_event_queue.assert_called_once()
 
     def test_run_once_prioritizes_discussion_planning_dispatch(self) -> None:
         config = {
@@ -7754,6 +7757,7 @@ class QuotaPlanningAndCoordinationPollOrderTests(unittest.TestCase):
             mock.patch.object(supervisor, "load_status", return_value={"tasks": []}),
             mock.patch.object(supervisor, "load_provider_report", return_value={}),
             mock.patch.object(supervisor, "pid_is_alive", return_value=False),
+            mock.patch.object(supervisor, "higher_priority_ready_task_exists", return_value=True) as priority,
             mock.patch.object(supervisor, "record_account_pool_canary_success") as canary_success,
             mock.patch.object(supervisor, "write_activity_log"),
         ):
@@ -7765,6 +7769,7 @@ class QuotaPlanningAndCoordinationPollOrderTests(unittest.TestCase):
         self.assertTrue(worker.get("last_error"))
         pool_entry = state.get("account_pool_runtime", {}).get("antigravity_main", {})
         self.assertEqual(pool_entry.get("state"), "cooldown")
+        priority.assert_not_called()
         canary_success.assert_not_called()
 
     def test_failed_quota_coordination_worker_with_exit_code_1_fences_account_pool_and_fails(self) -> None:

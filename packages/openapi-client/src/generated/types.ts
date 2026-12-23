@@ -449,6 +449,17 @@ export type CanonicalEvidenceExportPayload = {
   to_time: string;
 };
 
+/** CanonicalEvidenceLedgerResponse */
+export type CanonicalEvidenceLedgerResponse = {
+  correlation_export_ids: string[];
+  correlation_id: string | null;
+  correlation_match_count: number | null;
+  observer_coverage: LedgerObserverCoverage;
+  tenant_id: string;
+  tenant_retained_count: number;
+  tenant_retained_digest: string;
+};
+
 /** CanonicalForecastMonitoringPayload */
 export type CanonicalForecastMonitoringPayload = {
   current_ids: string[];
@@ -689,6 +700,23 @@ export type CanonicalIntakeResolution = {
   property_version: number;
 };
 
+/** One snapshot's age under its source's current registry policy.
+
+Evaluated at the page's database ``observed_at``. UNKNOWN covers an absent,
+undefined or invalid policy and invalid or future observation times. This
+grants or revokes no source action. */
+export type CanonicalIntakeSnapshotFreshness = {
+  basis: "observed_at";
+  basis_at: string | null;
+  max_age_seconds: number | null;
+  policy_version: string | null;
+  reason_code: "WITHIN_MAX_AGE" | "MAX_AGE_EXCEEDED" | "SOURCE_FRESHNESS_POLICY_UNDEFINED" | "SOURCE_FRESHNESS_POLICY_INVALID" | "SOURCE_FRESHNESS_POLICY_UNAVAILABLE" | "SNAPSHOT_OBSERVATION_TIME_INVALID" | "SNAPSHOT_OBSERVATION_TIME_IN_FUTURE";
+  rule_version: "native-source-freshness-v1";
+  source_policy_version: number | null;
+  stale_after: string | null;
+  verdict: "FRESH" | "STALE" | "UNKNOWN";
+};
+
 /** CanonicalIntakeSnapshotMetadata */
 export type CanonicalIntakeSnapshotMetadata = {
   byte_length: number;
@@ -711,6 +739,7 @@ export type CanonicalIntakeSnapshotMetadata = {
 
 /** CanonicalIntakeSnapshotRecord */
 export type CanonicalIntakeSnapshotRecord = {
+  freshness: CanonicalIntakeSnapshotFreshness;
   kind: "SNAPSHOT";
   metadata: CanonicalIntakeSnapshotMetadata;
   recorded_at: string;
@@ -995,8 +1024,13 @@ Supports all three creation entry points:
 export type CreateActionPayload = {
   actorName?: string | null;
   actorRoleId?: string | null;
+  adliftJobId?: string | null;
+  adliftReportId?: string | null;
+  adliftReportVersion?: number | null;
   budget?: number;
+  campaignId?: string | null;
   channel?: string;
+  interventionId?: string | null;
   kind?: string;
   name: string;
   objective: string;
@@ -1407,6 +1441,42 @@ export type FranchiseeReportRequest = {
   storeId?: string | null;
 };
 
+/** GeocodeAdoptPayload */
+export type GeocodeAdoptPayload = {
+  action: "candidate_selected" | "low_confidence_override" | "search_rejected";
+  addressRaw: string;
+  candidateId?: string | null;
+  expectedVersion?: number | null;
+  flags?: string[];
+  heatZoneId?: string | null;
+  requirement?: "auto_selectable" | "explicit_review_required";
+  reviewAcknowledged?: boolean;
+  reviewReason?: string | null;
+  riskSummary?: string;
+  selected?: GeocodeSelectedPayload | null;
+};
+
+/** GeocodeSearchPayload */
+export type GeocodeSearchPayload = {
+  address: string;
+  addressChangeKind?: "create" | "modify" | "unchanged";
+  heatZoneId?: string | null;
+  previousAddress?: string | null;
+};
+
+/** GeocodeSelectedPayload */
+export type GeocodeSelectedPayload = {
+  confidence?: number | null;
+  formattedAddress?: string;
+  h3Index?: string | null;
+  latitude: number;
+  longitude: number;
+  observedAt?: string | null;
+  precision: string;
+  provider: string;
+  providerRequestId: string;
+};
+
 /** HTTPValidationError */
 export type HTTPValidationError = {
   detail?: ValidationError[];
@@ -1764,6 +1834,17 @@ export type JobRetryPayload = {
 
 /** JobStatus */
 export type JobStatus = "QUEUED" | "RUNNING" | "SUCCEEDED" | "FAILED" | "CANCELLED" | "PARTIAL";
+
+/** LedgerObserverCoverage */
+export type LedgerObserverCoverage = {
+  candidate_scope: "tenant_wide" | "restricted";
+  complete: boolean;
+  covers_all_candidates: boolean;
+  covers_all_classifications: boolean;
+  effective_classification: "PUBLIC" | "INTERNAL" | "CONFIDENTIAL" | "RESTRICTED" | "HIGHLY_RESTRICTED";
+  required_classification: "HIGHLY_RESTRICTED";
+  restricted_candidate_axes: ("assigned_area_ids" | "brand_ids" | "heat_zone_ids" | "region_ids" | "store_ids")[];
+};
 
 /** LifecycleCommandContext */
 export type LifecycleCommandContext = {
@@ -3085,6 +3166,11 @@ export type TotalCountAccuracy = "EXACT" | "ESTIMATED";
 export type TransitionActionPayload = {
   actorName?: string | null;
   actorRoleId?: string | null;
+  adliftJobId?: string | null;
+  adliftReportId?: string | null;
+  adliftReportVersion?: number | null;
+  campaignId?: string | null;
+  interventionId?: string | null;
   targetStatus: string;
 };
 
@@ -3337,6 +3423,7 @@ export const API_PATHS = {
   "/api/v1/audit/evidence/exports/{export_id}": ["GET"],
   "/api/v1/audit/evidence/exports/{export_id}/download": ["GET"],
   "/api/v1/audit/evidence/exports/{export_id}/legal-hold": ["POST"],
+  "/api/v1/audit/evidence/ledger": ["GET"],
   "/api/v1/audit/evidence/preview": ["POST"],
   "/api/v1/audit/evidence/retention/expired": ["GET"],
   "/api/v1/audit/evidence/retention/purge": ["POST"],
@@ -3550,6 +3637,8 @@ export const API_PATHS = {
   "/api/v1/operator/issues/{issue_id}/{action_type}": ["POST"],
   "/api/v1/operator/network-listings": ["GET"],
   "/api/v1/operator/network-listings/": ["GET"],
+  "/api/v1/operator/network-listings/geocode/adopt": ["POST"],
+  "/api/v1/operator/network-listings/geocode/search": ["POST"],
   "/api/v1/operator/network-listings/intake": ["GET"],
   "/api/v1/operator/network-listings/intake/submit": ["POST"],
   "/api/v1/operator/network-listings/intake/{intake_id}": ["GET"],
