@@ -400,6 +400,7 @@ class CandidateCellSummary:
     missing_domains: list[str] = field(default_factory=list)
     data_gaps_count: int = 0
     uncertainty_pct: float | None = None
+    reasons: list[str] = field(default_factory=list)
     period_grain: str = "MONTHLY"
     period_key: str = ""
     raw_cell: MarketCellProfile | None = None
@@ -451,6 +452,7 @@ class CandidateCellSummary:
             "missing_domains": list(self.missing_domains),
             "data_gaps_count": self.data_gaps_count,
             "uncertainty_pct": self.uncertainty_pct,
+            "reasons": list(self.reasons),
             "period_grain": self.period_grain,
             "period_key": self.period_key,
         }

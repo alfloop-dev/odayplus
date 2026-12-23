@@ -141,6 +141,20 @@ REQUIRED_RUNTIME_VALUES = {
     "ODP_OBJECT_STORE": "gcs",
     "ODP_COMPETITOR_MANUAL_SOURCE_STATUS": "disabled",
 }
+# The API's read-only binding to the data platform's durable publication store.
+# All three are deploy inputs; ROOT and PREFIX also reach the API runtime under
+# the names `PublishedProductStoreTransport.from_environment` reads. None of
+# them has a default here: the location belongs to the platform's deployment.
+PUBLISHED_PRODUCTS_BUCKET_ENV = "ODAY_PUBLISHED_PRODUCTS_BUCKET"
+PUBLISHED_PRODUCTS_PREFIX_ENV = "ODAY_PUBLISHED_PRODUCTS_PREFIX"
+PUBLISHED_PRODUCTS_ROOT_ENV = "ODAY_PUBLISHED_PRODUCTS_ROOT"
+_BUCKET_NAME_PATTERN = re.compile(r"[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]")
+_STORE_PATH_PATTERN = re.compile(r"[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*")
+# Cloud Run refuses mounts under the first three; the others would hide the API
+# image's code (infra/docker/api.Dockerfile WORKDIR) or the Cloud SQL socket.
+_RESERVED_MOUNT_ROOTS = frozenset({"dev", "proc", "sys", "app", "cloudsql"})
+_GCS_VOLUME_DRIVER = "gcsfuse.run.googleapis.com"
+
 SUPPORTED_FORECAST_BINDINGS = frozenset(
     {
         ("statsforecast", "seasonal_naive"),
@@ -1415,6 +1429,64 @@ def dynamic_provider_env_inventory(root: Path = ROOT) -> dict[str, Any]:
     }
 
 
+def _is_store_path(value: str) -> bool:
+    return bool(_STORE_PATH_PATTERN.fullmatch(value)) and not (
+        {".", ".."} & set(value.split("/"))
+    )
+
+
+def published_products_config_check(env: Mapping[str, str]) -> CheckResult:
+    """Admit the published product binding whole or not at all.
+
+    Without it the API keeps answering market intelligence with 503
+    (`MARKET_INTELLIGENCE_PRODUCTION_BINDING_REQUIRED`). A partial binding would
+    deploy an API that is unbound, or bound to a path nothing is mounted at, so
+    it is refused here, before any Cloud Run change. "Set" means non-empty, as
+    in the deploy script's own test.
+    """
+
+    name = "config:published_products_binding"
+    values = {
+        key: env.get(key, "")
+        for key in (
+            PUBLISHED_PRODUCTS_BUCKET_ENV,
+            PUBLISHED_PRODUCTS_PREFIX_ENV,
+            PUBLISHED_PRODUCTS_ROOT_ENV,
+        )
+    }
+    missing = [key for key, value in values.items() if not value]
+    if len(missing) == len(values):
+        return CheckResult(
+            True, name, "not configured; market intelligence stays unavailable (503)"
+        )
+    if missing:
+        return CheckResult(
+            False, name, f"partially configured; missing {', '.join(missing)}"
+        )
+
+    root = values[PUBLISHED_PRODUCTS_ROOT_ENV]
+    usable = {
+        PUBLISHED_PRODUCTS_BUCKET_ENV: bool(
+            _BUCKET_NAME_PATTERN.fullmatch(values[PUBLISHED_PRODUCTS_BUCKET_ENV])
+        ),
+        PUBLISHED_PRODUCTS_PREFIX_ENV: _is_store_path(values[PUBLISHED_PRODUCTS_PREFIX_ENV]),
+        PUBLISHED_PRODUCTS_ROOT_ENV: root.startswith("/")
+        and _is_store_path(root[1:])
+        and root[1:].split("/", 1)[0] not in _RESERVED_MOUNT_ROOTS,
+    }
+    unusable = [key for key, ok in usable.items() if not ok or not _configured(values[key])]
+    if unusable:
+        return CheckResult(
+            False,
+            name,
+            f"unusable {', '.join(unusable)}; expected a bare bucket name, a relative "
+            "object prefix and an absolute, non-reserved mount path",
+        )
+    return CheckResult(
+        True, name, "configured; bucket IAM and contents still require live verification"
+    )
+
+
 def preflight_checks(
     *,
     env: Mapping[str, str],
@@ -1463,6 +1535,8 @@ def preflight_checks(
                 detail="configured" if _configured(env.get(name, "")) else "missing or placeholder",
             )
         )
+
+    checks.append(published_products_config_check(env))
 
     production = expected_environment.strip().lower() in {"prod", "production"}
     for name in REQUIRED_SECRET_REFERENCES:
@@ -5515,6 +5589,153 @@ def cloud_run_job_binding(
     return binding
 
 
+def published_products_binding_checks(
+    *,
+    env: Mapping[str, str],
+    service_description: Mapping[str, Any],
+) -> list[CheckResult]:
+    """Hold the deployed API service to the published product binding requested.
+
+    Reads the Knative `gcloud run services describe --format=json` of the API
+    service, so the verdict is about what Cloud Run recorded, not about the
+    flags the deploy script sent.
+    """
+
+    config = published_products_config_check(env)
+    if not config.ok:
+        return [config]
+
+    template = _resolve_path(service_description, ("spec", "template", "spec"))
+    containers = template.get("containers") if isinstance(template, Mapping) else None
+    if (
+        not isinstance(containers, list)
+        or len(containers) != 1
+        or not isinstance(containers[0], Mapping)
+    ):
+        return [
+            CheckResult(
+                False,
+                "published-products:service",
+                "API service description must declare exactly one container",
+            )
+        ]
+    container = containers[0]
+
+    def entries(owner: Mapping[str, Any], key: str) -> list[Mapping[str, Any]]:
+        listed = owner.get(key)
+        return (
+            [item for item in listed if isinstance(item, Mapping)]
+            if isinstance(listed, list)
+            else []
+        )
+
+    def runtime_values(name: str) -> list[Any]:
+        found = [item for item in entries(container, "env") if item.get("name") == name]
+        return [item.get("value") for item in found if item.get("value") or "valueFrom" in item]
+
+    checks = []
+    for name in (PUBLISHED_PRODUCTS_ROOT_ENV, PUBLISHED_PRODUCTS_PREFIX_ENV):
+        wanted = [env[name]] if env.get(name) else []
+        ok = runtime_values(name) == wanted
+        checks.append(
+            CheckResult(
+                ok,
+                f"published-products:env:{name}",
+                ("matches the deploy input" if wanted else "unset, as requested")
+                if ok
+                else "API runtime value differs from the deploy input",
+            )
+        )
+    root = env.get(PUBLISHED_PRODUCTS_ROOT_ENV, "")
+    if not root:
+        # Unbound is the whole binding gone: a store still mounted under no
+        # configured path is a reader nothing verifies, so it is refused too.
+        storage_volumes = [
+            item
+            for item in entries(template, "volumes")
+            if isinstance(item.get("csi"), Mapping)
+            and item["csi"].get("driver") == _GCS_VOLUME_DRIVER
+        ]
+        checks.append(
+            CheckResult(
+                not storage_volumes,
+                "published-products:unmounted",
+                "no Cloud Storage volume is attached, as requested"
+                if not storage_volumes
+                else f"{len(storage_volumes)} Cloud Storage volume(s) still attached "
+                f"although {PUBLISHED_PRODUCTS_ROOT_ENV} is unset",
+            )
+        )
+        return checks
+
+    mounts = [
+        item for item in entries(container, "volumeMounts") if item.get("mountPath") == root
+    ]
+    checks.append(
+        CheckResult(
+            len(mounts) == 1,
+            "published-products:mount",
+            f"one volume is mounted at {PUBLISHED_PRODUCTS_ROOT_ENV}"
+            if len(mounts) == 1
+            else f"{len(mounts)} volumes are mounted at {PUBLISHED_PRODUCTS_ROOT_ENV}; expected one",
+        )
+    )
+    if len(mounts) != 1:
+        return checks
+
+    volumes = [
+        item
+        for item in entries(template, "volumes")
+        if item.get("name") and item.get("name") == mounts[0].get("name")
+    ]
+    csi = volumes[0].get("csi") if len(volumes) == 1 else None
+    csi = csi if isinstance(csi, Mapping) else {}
+    bucket_ok = (
+        csi.get("driver") == _GCS_VOLUME_DRIVER
+        and _resolve_path(csi, ("volumeAttributes", "bucketName"))
+        == env[PUBLISHED_PRODUCTS_BUCKET_ENV]
+    )
+    checks.append(
+        CheckResult(
+            bucket_ok,
+            "published-products:bucket",
+            "the mounted volume is the configured Cloud Storage bucket"
+            if bucket_ok
+            else "the mounted volume is not the configured Cloud Storage bucket",
+        )
+    )
+    read_only = csi.get("readOnly") is True
+    checks.append(
+        CheckResult(
+            read_only,
+            "published-products:read_only",
+            "the mounted volume is read-only"
+            if read_only
+            else "the mounted volume is not read-only; the API must never write the store",
+        )
+    )
+    # A retraction reaches the API only when the ledger is re-read from the
+    # bucket; Cloud Storage FUSE otherwise serves object metadata cached for 60s.
+    mount_options = _resolve_path(csi, ("volumeAttributes", "mountOptions"))
+    options = (
+        {part.strip() for part in re.split(r"[;,]", mount_options) if part.strip()}
+        if isinstance(mount_options, str)
+        else set()
+    )
+    ttl_ok = "metadata-cache-ttl-secs=0" in options
+    checks.append(
+        CheckResult(
+            ttl_ok,
+            "published-products:metadata_ttl",
+            "the mounted volume caches no object metadata"
+            if ttl_ok
+            else "the mounted volume does not set metadata-cache-ttl-secs=0; "
+            "a retracted publication could still be served",
+        )
+    )
+    return checks
+
+
 def _finalize(
     *,
     checks: list[CheckResult],
@@ -5816,6 +6037,10 @@ def main(argv: list[str] | None = None) -> int:
     job_binding.add_argument("--execution", type=Path)
     job_binding.add_argument("--expected-execution")
 
+    published_products = subparsers.add_parser("published-products-binding")
+    published_products.add_argument("--service-description", required=True, type=Path)
+    published_products.add_argument("--output", type=Path)
+
     resolve_execution = subparsers.add_parser("resolve-latest-execution")
     resolve_execution.add_argument("--executions", required=True, type=Path)
     resolve_execution.add_argument("--job")
@@ -5933,6 +6158,27 @@ def main(argv: list[str] | None = None) -> int:
             },
             output=args.output,
             label="Cloud Run bootstrap compatibility",
+        )
+
+    if args.command == "published-products-binding":
+        try:
+            checks = published_products_binding_checks(
+                env=os.environ,
+                service_description=_read_json_object(args.service_description),
+            )
+        except (OSError, ValueError):
+            checks = [
+                CheckResult(
+                    False,
+                    "published-products:service",
+                    "API service description is not readable JSON",
+                )
+            ]
+        return _finalize(
+            checks=checks,
+            report={"secret_values_redacted": True},
+            output=args.output,
+            label="Cloud Run API published product binding",
         )
 
     if args.command == "job-binding":
