@@ -142,6 +142,85 @@ export type ScoringCandidate = {
 
 export type RevenueValue = number | { p10: number; p50: number; p90: number } | null;
 
+export type SiteScoreV3Components = {
+  demand_score: number;
+  format_score: number;
+  ramp_score: number;
+  cannibalization_score: number;
+  economics_score: number;
+  policy_score: number;
+};
+
+export type SiteScoreV3Read = {
+  documentId?: string | null;
+  manifestId?: string | null;
+  contractVersion?: string | null;
+  decision?: string | null;
+  readiness?: string | null;
+  availability?: string | null;
+  components?: SiteScoreV3Components | null;
+  reasons?: string[];
+  sourceMarketContextSha256?: string | null;
+};
+
+export type SiteFeasibilityRead = {
+  documentId?: string | null;
+  contractVersion?: string | null;
+  recommendation?: string | null;
+  reasons?: string[];
+  approvedSurveyIds?: string[];
+  bindingRecommendationAllowed?: boolean | null;
+  policyVersion?: string | null;
+  sourceMarketContextId?: string | null;
+  sourceMarketContextSha256?: string | null;
+};
+
+export type SiteEconomicsScenarioRead = {
+  scenario_name?: string;
+  demand_multiplier?: number | null;
+  levered_npv?: number | null;
+  levered_irr?: number | null;
+  simple_payback_months?: number | null;
+  is_payback_censored?: boolean | null;
+};
+
+export type SiteEconomicsMetricsRead = {
+  levered_npv?: number | null;
+  unlevered_npv?: number | null;
+  levered_irr?: number | null;
+  average_monthly_ebitda?: number | null;
+  total_initial_cash_outlay?: number | null;
+  simple_payback?: {
+    payback_months?: number | null;
+    is_censored?: boolean | null;
+  } | null;
+};
+
+export type SiteEconomicsRead = {
+  status?: string | null;
+  documentId?: string | null;
+  formatCode?: string | null;
+  formatVersion?: string | null;
+  assumptionVersion?: string | null;
+  engineVersion?: string | null;
+  recommendation?: string | null;
+  reasons?: string[];
+  riskFactors?: string[];
+  metrics?: SiteEconomicsMetricsRead | null;
+  assumptions?: Record<string, unknown> | null;
+  scenarios?: Record<string, SiteEconomicsScenarioRead> | null;
+  monthlySchedule?: Array<Record<string, unknown>> | null;
+  missingFields?: string[];
+  errorCode?: string | null;
+};
+
+export type MissingDataReasonRead = {
+  domain: string;
+  field: string;
+  code: string;
+  reason: string;
+};
+
 export type ScoreCard = {
   id: string;
   title: string;
@@ -177,6 +256,11 @@ export type ScoreCard = {
   conditions: string[];
   conditionTitle: string;
   reviewId?: string | null;
+  sitescoreV3?: SiteScoreV3Read;
+  feasibility?: SiteFeasibilityRead;
+  economics?: SiteEconomicsRead;
+  decisionProvenance?: Record<string, unknown>;
+  missingDataReasons?: MissingDataReasonRead[];
 };
 
 export type BatchResultRow = {
@@ -303,6 +387,9 @@ export type ScoreExecutionContext = {
   originalJobId: string;
   predecessorJobId: string;
   activeExecutionRequest?: ScoreExecutionReceipt | null;
+  /** Failed request the server will never retry because its sources were
+   * re-released. Not covered by the context guard: check the receipt first. */
+  supersededExecutionRequest?: unknown;
 };
 
 export type ScoreExecutionReceipt = {

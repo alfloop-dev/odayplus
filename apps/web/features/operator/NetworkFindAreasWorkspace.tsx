@@ -1829,6 +1829,15 @@ export function NetworkFindAreasWorkspace({
         return;
       }
       if (retry) {
+        // The server confirmed this request's sources were re-released: it can never be
+        // retried. Drop it and stop; the next confirmation submits a new score below.
+        const superseded = context.supersededExecutionRequest;
+        if (!context.activeExecutionRequest && hasScoreExecutionReceipt(superseded)
+          && superseded.candidateSiteId === candidateId && superseded.executionRequestId === retry.executionRequestId) {
+          setScoreExecution(null);
+          setScoreExecutionError("來源已換版，先前失敗的評分工作不能再重試。請確認後再次送出重新評分；已保存報告仍可查閱。");
+          return;
+        }
         const current = context.activeExecutionRequest;
         if (!current || current.executionRequestId !== retry.executionRequestId || current.jobId !== retry.jobId
           || current.status !== retry.status || current.actualVersion !== retry.actualVersion || current.jobVersion !== retry.jobVersion
