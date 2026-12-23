@@ -11279,6 +11279,7 @@ def _run_release_with_fake_cloud(
             "GCP_AR_REPO": "oday",
             "API_SERVICE": "oday-api",
             "WEB_SERVICE": "oday-web",
+            "ODP_WEB_BASE_URL": "https://oday-web.run.app",
             "MIGRATION_JOB": "oday-migration",
             "WORKER_JOB": "oday-worker",
             "SCHEDULER_JOB": "oday-scheduler",
@@ -11432,8 +11433,12 @@ def test_unfinished_executions_are_read_exactly_or_refused(
         check=False, capture_output=True, text=True,
     )
 
-    assert (result.returncode == 0) is (expected is not None), result.stderr
     assert result.stdout == (expected or "")
+    if expected is None:
+        assert result.returncode != 0
+        assert "worker-old" in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
 
 
 def test_release_stops_before_the_migration_when_a_trigger_does_not_read_back_paused(tmp_path: Path) -> None:
