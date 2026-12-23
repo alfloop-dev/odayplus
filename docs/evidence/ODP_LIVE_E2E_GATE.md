@@ -80,15 +80,21 @@ release SHA.
    row per source record, accepted lineage matching the accepted count, complete
    provenance on every row, and a canonical snapshot binding. See
    *Required ≠ schedulable* below for why the requirement is not the full
-   required set.
-7. **Worker and durable audit receipts** — the gate enqueues a real
-   `external-fetch` job through `POST /api/v1/jobs` with an `Idempotency-Key`,
+   required set. When external providers are disabled the requirement is the
+   opposite: `/readiness` must prove they are disabled, the run history must be
+   readable, and it must hold no run carrying this gate's correlation id.
+7. **Worker and durable audit receipts** — in every provider mode the gate
+   reads its own tenant from `GET /api/v1/auth/principal` (`worker:probe_tenant`;
+   a missing tenant, or one that differs from `--operator-tenant`, blocks before
+   anything is enqueued), then enqueues a real `store-ops-materialize` job for
+   that tenant through `POST /api/v1/jobs` with an `Idempotency-Key`,
    replays it (which must return the same `job_id` with `created=false`),
    optionally triggers the worker Cloud Run Job, then polls
    `GET /api/v1/jobs/{job_id}` until the job reaches `succeeded`. It then reads
    `GET /api/v1/audit/events?correlation_id=...` back and requires the
    `job.enqueue` receipt for that job, the `idempotent_replay` receipt, and a
-   hash-chained integrity envelope.
+   hash-chained integrity envelope. This probe needs no external provider; the
+   real `external-fetch` checks are separate and run in live provider mode only.
 8. **No surrogates anywhere** — every response body is scanned with the marker
    vocabulary owned by `check_live_production_data.py` (imported, not copied, so
    the two gates cannot drift). A `fixture`, `mock`, `synthetic`, `seed`,
@@ -144,6 +150,7 @@ bearer token, and the routes it calls do not share one role
 | `GET /api/v1/operator/bootstrap` | `operator_console:view` | `operations_manager`, `regional_supervisor`, `expansion_user`, … |
 | `GET /api/v1/learninghub/models` | `model:view` | `model_owner`, `release_owner` |
 | `GET /api/v1/external-data/ingestion-runs` | `integration:view` | `data_owner` |
+| `GET /api/v1/auth/principal` | any authenticated principal; it must carry a tenant | any |
 | `GET /api/v1/audit/events` | `audit:view` | `data_owner`, `model_owner`, `operations_manager`, … |
 
 So `ODP_OPERATOR_SMOKE_BEARER_TOKEN` must be issued to a principal holding
@@ -254,13 +261,14 @@ would promote and then roll back every release.
 
 Consequences encoded in the gate:
 
-- The gate produces the evidence it asserts. `_check_worker_and_audit` runs
-  **before** `_check_source_data` and enqueues one `external-fetch` job per
-  entry in `config.snapshot_provider_ids` (the lifecycle/idempotency/audit
-  assertions ride on `config.probe_provider_id`; the rest are asserted terminal
-  via `worker:ingestion_probe:<provider_id>`). Only then does the gate read
+- The gate produces the evidence it asserts. In live provider mode
+  `_check_worker_and_audit` runs **before** `_check_source_data` and enqueues one
+  `external-fetch` job per entry in `config.snapshot_provider_ids`, each asserted
+  terminal via `worker:ingestion_probe:<provider_id>`. The
+  lifecycle/idempotency/audit assertions ride on the separate
+  `store-ops-materialize` probe. Only then does the gate read
   `GET /api/v1/external-data/ingestion-runs` back. The deployed Cloud Scheduler
-  cron only ever enqueues `listing.partner_feed`
+  cron's only `external-fetch` job is for `listing.partner_feed`
   (`apps/scheduler/oday_scheduler/main.py`), so without this the required
   snapshot providers would have no run on a fresh deployment.
 - `CloudRunWorkerDriver` is constructed with
@@ -270,9 +278,6 @@ Consequences encoded in the gate:
   `required_provider_ids`.
 - `config:snapshot_providers` blocks if the required set contains *no*
   schedulable provider, so the run assertions can never pass vacuously.
-- The `external-fetch` worker probe picks its provider from the schedulable
-  subset explicitly (`config:worker_probe_provider`); the old
-  `required_provider_ids[0]` default only worked by alphabetical luck.
 - `PROVIDER_CATEGORIES` / `SNAPSHOT_SCHEDULABLE_CATEGORIES` mirror the runtime
   registry (pinned, not imported, because a release gate must not import runtime
   code from the artefact it is judging). `config:provider_registry_known` blocks
@@ -281,14 +286,20 @@ Consequences encoded in the gate:
 
 ### Accepted operational side effect
 
-The worker probe enqueues a real `external-fetch` job under
-`schedule_id=live-e2e-gate`. `last_success_watermark` is keyed by `provider_id`
-only, so a successful probe advances the watermark for the probed provider and
-the next scheduled run for it starts from the gate's window. That is correct
-incremental-fetch semantics rather than data loss — but it does mean each deploy
-consumes one real fetch window for that provider, which is the price of a
-genuinely non-mock gate. Point `--worker-probe-provider` at a different
-schedulable provider if that window is contended.
+The worker probe enqueues a real `store-ops-materialize` job for the smoke
+principal's tenant. That tenant is the deployment's scheduled tenant, for which
+the scheduler enqueues the same job on every tick. The job only re-projects
+canonical data and writes nothing when the state is already current, so the probe
+adds one extra idempotent refresh.
+
+In live provider mode the ingestion probes also enqueue a real `external-fetch`
+job per required snapshot provider under `schedule_id=live-e2e-gate`.
+`last_success_watermark` is keyed by `provider_id` only, so a successful probe
+advances the watermark for that provider and the next scheduled run for it starts
+from the gate's window. That is correct incremental-fetch semantics rather than
+data loss — but it does mean each live-provider deploy consumes one real fetch
+window per snapshot provider, which is the price of a genuinely non-mock gate. A
+provider-disabled deploy enqueues no fetch at all.
 
 ### Known latent defect in a neighbouring gate (not fixed here)
 
@@ -313,7 +324,7 @@ carries anti-drift contract tests bound to the runtime itself:
 
 - the origin kind emitted by `OperatorLiveRepository`, the `meta.dataMode` key
   the operator envelope writes, every API path the gate calls, the
-  `external-fetch` job type registration in
+  `store-ops-materialize` and `external-fetch` job type registrations in
   `apps/worker/oday_worker/handlers.py`, the audit integrity envelope in
   `shared/audit/events.py`, and the `/login?returnTo=` redirect in
   `apps/web/src/middleware.ts`;

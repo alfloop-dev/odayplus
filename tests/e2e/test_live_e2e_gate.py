@@ -381,12 +381,14 @@ def ingestion_payload() -> dict[str, Any]:
 
 
 def disabled_ingestion_payload() -> dict[str, Any]:
+    """History of a consumer-only release: only runs from before this gate run."""
+
     return {
         "items": [
             {
                 "run_id": "run-provider-disabled-20260726",
-                "provider_id": gate.DISABLED_WORKER_PROBE_PROVIDER_ID,
-                "schedule_id": "live-e2e-gate",
+                "provider_id": "listing.partner_feed",
+                "schedule_id": "hourly-listing",
                 "trigger": "scheduled",
                 "status": "FAILED",
                 "data_status": "BLOCKED",
@@ -394,6 +396,7 @@ def disabled_ingestion_payload() -> dict[str, Any]:
                 "raw_snapshot_id": "",
                 "canonical_snapshot_id": "",
                 "source_snapshot_ids": [],
+                "correlation_id": "corr-ingest-20260726",
                 "alerts": [{"reason_code": "provider_mode_disabled"}],
             }
         ],
@@ -405,6 +408,11 @@ def enqueue_payload(
     *, created: bool = True, status: str = "queued", job_id: str = JOB_ID,
     provider_id: str | None = None, tenant_id: str = WORKER_TENANT,
 ) -> dict[str, Any]:
+    """The worker probe receipt, or an ingestion probe's when given a provider."""
+
+    payload = {"tenant_id": tenant_id}
+    if provider_id is not None:
+        payload.update(provider_id=provider_id, schedule_id="live-e2e-gate")
     return {
         "job_id": job_id,
         "status": status,
@@ -414,71 +422,51 @@ def enqueue_payload(
         "audit_event_id": "evt-0001",
         "job": {
             "job_id": job_id,
-            "job_type": "external-fetch",
+            "job_type": "store-ops-materialize" if provider_id is None else "external-fetch",
             "status": status,
             "correlation_id": CORRELATION_ID,
             "attempts": 0,
-            "payload": {"provider_id": provider_id or probe_provider_id(),
-                        "schedule_id": "live-e2e-gate", "tenant_id": tenant_id},
+            "payload": payload,
         },
     }
 
 
-def probe_provider_id() -> str:
-    return config().probe_provider_id
-
-
-def secondary_provider_ids() -> tuple[str, ...]:
-    primary = probe_provider_id()
-    return tuple(
-        provider_id
-        for provider_id in schedulable_required_provider_ids()
-        if provider_id != primary
-    )
-
-
-def secondary_job_id(provider_id: str) -> str:
+def ingestion_job_id(provider_id: str) -> str:
     return f"job-ingestion-{provider_id}"
 
 
-def jobs_enqueue_route() -> Any:
+def jobs_enqueue_route(*, tenant_id: str = WORKER_TENANT, requests: list[Any] | None = None) -> Any:
     """Model ``POST /api/v1/jobs``: one durable job per idempotency key.
 
-    The gate enqueues the lifecycle probe *and* one ingestion probe per snapshot
-    provider, so a fixture that returns the same job id for every call would hide
-    whether the extra providers were really driven to a terminal state.
+    The gate enqueues the worker probe and, in live provider mode, one ingestion
+    probe per snapshot provider, so a fixture that returns the same job id for
+    every call would hide whether the providers were really driven to a terminal
+    state. ``requests`` collects the submitted bodies.
     """
 
-    issued: dict[str, str] = {}
-
-    def handler(body: Any, headers: Any) -> Any:
-        request = body if isinstance(body, dict) else {}
-        payload = request.get("payload") if isinstance(request.get("payload"), dict) else {}
-        provider_id = str(payload.get("provider_id") or "")
-        key = str(request.get("idempotency_key") or "")
-        job_id = (
-            JOB_ID if provider_id == probe_provider_id() else secondary_job_id(provider_id)
-        )
-        created = key not in issued
-        issued[key] = job_id
-        return response(202, enqueue_payload(created=created, job_id=job_id, provider_id=provider_id))
-
-    return handler
-
-
-def disabled_jobs_enqueue_route(*, tenant_id: str) -> Any:
     issued: set[str] = set()
 
-    def handler(body: Any, headers: Any) -> Any:
-        del headers
-        request = body if isinstance(body, dict) else {}
-        key = str(request.get("idempotency_key") or "")
-        created = key not in issued
+    def handler(body: Any, _headers: Any) -> Any:
+        if requests is not None:
+            requests.append(deepcopy(body))
+        key = body["idempotency_key"]
+        provider_id = body["payload"].get("provider_id")
+        job_id = JOB_ID if provider_id is None else ingestion_job_id(provider_id)
+        receipt = enqueue_payload(
+            created=key not in issued, job_id=job_id, provider_id=provider_id, tenant_id=tenant_id,
+        )
+        assert body["job_type"] == receipt["job"]["job_type"]
+        assert body["payload"] == receipt["job"]["payload"]
         issued.add(key)
-        return response(202, enqueue_payload(created=created, job_id=JOB_ID,
-                        provider_id=request["payload"]["provider_id"], tenant_id=tenant_id))
+        return response(202, receipt)
 
     return handler
+
+
+def principal_response(tenant_id: Any = WORKER_TENANT) -> Any:
+    return response(
+        200, {"account_id": "live-e2e-gate", "tenant_id": tenant_id, "roles": ["data_owner"]}
+    )
 
 
 def terminal_job(job_id: str, *, status: str = "succeeded", attempts: int = 1,
@@ -495,7 +483,7 @@ def audit_payload(*, integrity: bool = True) -> dict[str, Any]:
             "event_type": "job.enqueue",
             "actor": "system",
             "action": "enqueue",
-            "resource": "job/external-fetch",
+            "resource": "job/store-ops-materialize",
             "outcome": outcome,
             "result": outcome,
             "correlation_id": CORRELATION_ID,
@@ -546,14 +534,15 @@ def live_routes(**overrides: Any) -> dict[str, Any]:
         "GET /api/v1/external-data/ingestion-runs?limit=100": response(
             200, ingestion_payload()
         ),
+        "GET /api/v1/auth/principal": principal_response(),
         "POST /api/v1/jobs": jobs_enqueue_route(),
         f"GET /api/v1/jobs/{JOB_ID}": terminal_job(JOB_ID),
         f"GET /api/v1/audit/events?correlation_id={CORRELATION_ID}": response(
             200, audit_payload()
         ),
     }
-    for provider_id in secondary_provider_ids():
-        job_id = secondary_job_id(provider_id)
+    for provider_id in schedulable_required_provider_ids():
+        job_id = ingestion_job_id(provider_id)
         routes[f"GET /api/v1/jobs/{job_id}"] = terminal_job(job_id, provider_id=provider_id)
     routes.update(overrides)
     return routes
@@ -566,10 +555,9 @@ def disabled_routes(*, tenant_id: str = WORKER_TENANT, **overrides: Any) -> dict
             "GET /api/v1/external-data/ingestion-runs?limit=100": response(
                 200, disabled_ingestion_payload()
             ),
-            "POST /api/v1/jobs": disabled_jobs_enqueue_route(tenant_id=tenant_id),
-            f"GET /api/v1/jobs/{JOB_ID}": terminal_job(
-                JOB_ID, provider_id=disabled_config().probe_provider_id, tenant_id=tenant_id,
-            ),
+            "GET /api/v1/auth/principal": principal_response(tenant_id),
+            "POST /api/v1/jobs": jobs_enqueue_route(tenant_id=tenant_id),
+            f"GET /api/v1/jobs/{JOB_ID}": terminal_job(JOB_ID, tenant_id=tenant_id),
         }
     )
     routes.update(overrides)
@@ -660,21 +648,112 @@ def test_fully_live_deployment_passes() -> None:
     assert report["inputs"]["secret_values_redacted"] is True
 
 
-def test_disabled_deployment_still_proves_worker_lifecycle_and_blocked_receipt() -> None:
+def test_disabled_deployment_proves_the_worker_lifecycle_without_any_fetch() -> None:
     driver = FakeWorkerDriver()
+    requests: list[Any] = []
     checks, report = run_gate(
-        disabled_routes(), cfg=disabled_config(), worker_driver=driver
+        disabled_routes(**{"POST /api/v1/jobs": jobs_enqueue_route(requests=requests)}),
+        cfg=disabled_config(),
+        worker_driver=driver,
     )
 
     assert report["ok"] is True, report["blockers"]
     assert all(check.ok for check in checks)
     assert report["worker"]["terminal_status"] == "succeeded"
+    assert report["worker"]["job_type"] == "store-ops-materialize"
+    assert report["worker"]["ingestion_probe_provider_ids"] == []
     assert driver.calls == 1
+    # One enqueue and its replay; no external-fetch job at all.
+    probe = {
+        "job_type": "store-ops-materialize",
+        "payload": {"tenant_id": WORKER_TENANT},
+        "idempotency_key": f"live-e2e-{EXPECTED_SHA[:12]}-{CORRELATION_ID}",
+    }
+    assert requests == [probe, probe]
     names = {check.name for check in checks}
-    # Disabled mode is a no-fetch receipt, not a skipped worker lifecycle.
-    assert "worker:terminal_disabled" in names
-    # ...and it is not an exemption from the data-binding contract either.
-    assert "data:no_surrogate_markers" in names
+    assert {
+        "worker:probe_tenant", "worker:enqueue", "worker:idempotent_replay",
+        "worker:terminal_success", "audit:durable_receipt", "data:ingestion_runs",
+        # Disabled mode is not an exemption from the data-binding contract.
+        "data:no_surrogate_markers",
+    } <= names
+    assert not any(name.startswith("worker:ingestion_probe:") for name in names)
+
+
+@pytest.mark.parametrize("cfg_factory", [config, disabled_config])
+@pytest.mark.parametrize(
+    ("principal", "operator_tenant", "dependency"),
+    [
+        (response(401, {"detail": "Authentication required"}), "", "auth"),
+        (response(503), "", "api-runtime"),
+        (gate.HttpResponse(status=0, error="URLError for /api/v1/auth/principal"), "", "api-runtime"),
+        (principal_response(None), "", "auth"),
+        (principal_response("  "), "", "auth"),
+        (principal_response(["synthetic"]), "", "auth"),
+        (principal_response(), "another-tenant", "auth"),
+    ],
+)
+def test_worker_probe_without_a_matching_principal_tenant_is_never_enqueued(
+    cfg_factory, principal, operator_tenant, dependency,
+) -> None:
+    driver = FakeWorkerDriver()
+    requests: list[Any] = []
+    build = disabled_routes if cfg_factory is disabled_config else live_routes
+    _, report = run_gate(
+        build(**{
+            "GET /api/v1/auth/principal": principal,
+            "POST /api/v1/jobs": jobs_enqueue_route(requests=requests),
+        }),
+        cfg=cfg_factory(operator_tenant=operator_tenant),
+        worker_driver=driver,
+    )
+
+    blocker = next(b for b in report["blockers"] if b["check"] == "worker:probe_tenant")
+    assert blocker["dependency"] == dependency
+    assert report["worker"] == {"skipped": False, "dispatched": False}
+    assert requests == []
+    assert driver.calls == 0
+
+
+def test_worker_probe_accepts_an_operator_tenant_matching_the_principal() -> None:
+    _, report = run_gate(disabled_routes(), cfg=disabled_config(operator_tenant=WORKER_TENANT))
+
+    assert report["ok"] is True, report["blockers"]
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        {"items": None},
+        {"items": ["not-a-run"]},
+        {"items": [{**disabled_ingestion_payload()["items"][0], "correlation_id": CORRELATION_ID}]},
+    ],
+)
+def test_disabled_deployment_blocks_on_unreadable_history_or_its_own_fetch(payload) -> None:
+    _, report = run_gate(
+        disabled_routes(
+            **{"GET /api/v1/external-data/ingestion-runs?limit=100": response(200, payload)}
+        ),
+        cfg=disabled_config(),
+    )
+
+    assert blocker_names(report) == {"data:ingestion_runs"}
+
+
+def test_disabled_deployment_accepts_an_empty_ingestion_history() -> None:
+    _, report = run_gate(
+        disabled_routes(
+            **{
+                "GET /api/v1/external-data/ingestion-runs?limit=100": response(
+                    200, {"items": [], "count": 0}
+                )
+            }
+        ),
+        cfg=disabled_config(),
+    )
+
+    assert report["ok"] is True, report["blockers"]
 
 
 def _disabled_readiness_from_the_real_app(monkeypatch: Any) -> dict[str, Any]:
@@ -778,15 +857,6 @@ def test_real_api_disabled_mode_does_not_block_readiness_on_provider(
         "MEMORY_PERSISTENCE",
         "OPERATOR_LIVE_REPOSITORY_UNAVAILABLE",
     }
-
-
-def test_gate_disabled_reason_code_matches_the_scheduler_constant() -> None:
-    """The gate is a standalone script, so it pins the shared string by test."""
-    from modules.external_data.workers.scheduled_fetch import (
-        PROVIDER_MODE_DISABLED_REASON_CODE,
-    )
-
-    assert gate.PROVIDER_MODE_DISABLED_REASON_CODE == PROVIDER_MODE_DISABLED_REASON_CODE
 
 
 def test_disabled_gate_does_not_skip_when_runtime_reports_live() -> None:
@@ -1682,26 +1752,6 @@ def test_provider_aggregate_health_alone_cannot_carry_a_broken_provider() -> Non
     } <= blocker_names(report)
 
 
-def test_worker_probe_provider_must_be_snapshot_schedulable() -> None:
-    _, report = run_gate(cfg=config(worker_probe_provider_id="geocode.primary_api"))
-
-    blocker = next(
-        b for b in report["blockers"] if b["check"] == "config:worker_probe_provider"
-    )
-    assert blocker["dependency"] == "config"
-    assert "geocode.primary_api" in blocker["detail"]
-
-
-def test_worker_probe_defaults_to_a_schedulable_provider() -> None:
-    _, report = run_gate()
-
-    probe_provider = report["inputs"]["worker_probe_provider_id"]
-    assert probe_provider in schedulable_required_provider_ids()
-    assert report["inputs"]["snapshot_provider_ids"] == list(
-        schedulable_required_provider_ids()
-    )
-
-
 def test_required_set_without_any_schedulable_provider_blocks() -> None:
     _, report = run_gate(
         cfg=config(required_provider_ids=("geocode.primary_api",)),
@@ -1858,13 +1908,23 @@ def test_worker_drain_trigger_failure_blocks() -> None:
     assert "worker:drain_trigger" in blocker_names(report)
 
 
-def test_worker_backlog_drains_fifth_disabled_probe_through_original_entrypoint(tmp_path, monkeypatch):
+@pytest.mark.parametrize("external_fetch_retired", [False, True])
+def test_worker_backlog_drains_fifth_disabled_probe_through_original_entrypoint(
+    tmp_path, monkeypatch, external_fetch_retired,
+):
+    """The disabled gate passes on the real API, queue and worker entrypoint.
+
+    ``external_fetch_retired`` models the cutover that removes the legacy
+    producer: the handler then refuses every job. The release gate must not
+    depend on it (ODP-LEGACY-EXTERNAL-CUTOVER-RETIRE-261221-DEV).
+    """
     from fastapi.testclient import TestClient
 
     from apps.api.oday_api.main import create_app
+    from apps.worker.oday_worker import handlers
     from product_ops.deployment import cloud_run_job_entrypoint as entry
     from shared.infrastructure.persistence.factory import build_persistence
-    from shared.jobs.queue import JobRequest
+    from shared.jobs.queue import JobRequest, NonRetryableJobError
     from tests.integration.test_external_fetch_enqueue_tenant_binding import (
         OPERATOR_HEADERS,
         OPERATOR_TENANT,
@@ -1874,16 +1934,20 @@ def test_worker_backlog_drains_fifth_disabled_probe_through_original_entrypoint(
     monkeypatch.setenv("ODAY_MARKET_DATA_FACADE_MODE", "LEGACY_ONLY")
     bundle = build_persistence(mode="sqlite", db_path=tmp_path / "queue.sqlite")
     monkeypatch.setattr(entry, "bootstrap_runtime", lambda: bundle)
+    if external_fetch_retired:
+        def refuse(_job, _persistence):
+            raise NonRetryableJobError("external fetch is retired")
+
+        monkeypatch.setattr(handlers, "handle_external_fetch", refuse)
     headers = {**OPERATOR_HEADERS, "x-correlation-id": CORRELATION_ID}
     results = []
     try:
         routes = disabled_routes()
         for index in range(4):
-            bundle.job_queue.enqueue(JobRequest("external-fetch", {
-                "tenant_id": OPERATOR_TENANT,
-                "provider_id": "listing.partner_feed",
-                "schedule_id": "background",
-            }), correlation_id=f"backlog-{index}")
+            bundle.job_queue.enqueue(
+                JobRequest("store-ops-materialize", {"tenant_id": OPERATOR_TENANT}),
+                correlation_id=f"backlog-{index}",
+            )
 
         with TestClient(create_app(persistence=bundle)) as client:
             probe_ids = set()
@@ -1904,24 +1968,24 @@ def test_worker_backlog_drains_fifth_disabled_probe_through_original_entrypoint(
                 return response(sent.status_code, receipt)
 
             routes["POST /api/v1/jobs"] = enqueue
-            audit_path = f"/api/v1/audit/events?correlation_id={CORRELATION_ID}"
+            for path in (
+                "/api/v1/auth/principal",
+                "/api/v1/external-data/ingestion-runs?limit=100",
+                f"/api/v1/audit/events?correlation_id={CORRELATION_ID}",
+            ):
+                def read(_body, _headers, path=path):
+                    result = client.get(path, headers=headers)
+                    return response(result.status_code, result.json())
 
-            def audit(_body, _headers):
-                result = client.get(audit_path, headers=headers)
-                return response(result.status_code, result.json())
-
-            routes[f"GET {audit_path}"] = audit
+                routes[f"GET {path}"] = read
 
             def runner(argv, timeout):
                 assert argv[-1].endswith(",--max-jobs,4") and 0 < timeout <= 60
                 assert len(probe_ids) == 1
                 code = entry.run_worker(max_jobs=4, require_job=False)
                 record = bundle.job_queue.get(next(iter(probe_ids)))
-                assert record.payload == {
-                    "provider_id": "listing.partner_feed",
-                    "schedule_id": "live-e2e-gate",
-                    "tenant_id": OPERATOR_TENANT,
-                }
+                assert record.job_type == "store-ops-materialize"
+                assert record.payload == {"tenant_id": OPERATOR_TENANT}
                 assert record.correlation_id == CORRELATION_ID
                 results.append((code, record.status.value, record.attempts))
                 return code, ""
@@ -1944,10 +2008,10 @@ def test_nonfinite_worker_config_refused_before_dispatch(field, value):
 
 
 @pytest.mark.parametrize("status", ["queued", "succeeded"])
-@pytest.mark.parametrize("field", ["correlation_id", "job_type", "tenant_id", "schedule_id", "provider_id"])
+@pytest.mark.parametrize("field", ["correlation_id", "job_type", "tenant_id"])
 def test_worker_readback_with_wrong_binding_cannot_trigger_or_pass(field, status):
     cfg = disabled_config()
-    receipt = terminal_job(JOB_ID, provider_id=cfg.probe_provider_id, status=status, attempts=int(status == "succeeded"))
+    receipt = terminal_job(JOB_ID, status=status, attempts=int(status == "succeeded"))
     target = receipt.payload if field in ("correlation_id", "job_type") else receipt.payload["payload"]
     target[field] = "unrelated"
     calls = []
@@ -1959,7 +2023,7 @@ def test_worker_readback_with_wrong_binding_cannot_trigger_or_pass(field, status
     driver = gate.CloudRunWorkerDriver(job="candidate", project="local", region="local", runner=runner)
     _, report = run_gate(disabled_routes(**{f"GET /api/v1/jobs/{JOB_ID}": receipt}), cfg=cfg, worker_driver=driver)
     assert len(calls) == 1
-    assert "worker:terminal_disabled" in blocker_names(report)
+    assert "worker:terminal_success" in blocker_names(report)
 
 
 @pytest.mark.parametrize(("status","attempts","read_id","runner_codes","expected_calls","passes"), [
@@ -1985,7 +2049,7 @@ def test_worker_bounded_executions_require_exact_probe(status, attempts, read_id
 
     driver = gate.CloudRunWorkerDriver(job="candidate", project="local", region="local", runner=runner)
     routes = disabled_routes(**{f"GET /api/v1/jobs/{JOB_ID}": terminal_job(
-        read_id, provider_id=disabled_config().probe_provider_id, status=status, attempts=attempts,
+        read_id, status=status, attempts=attempts,
     )})
     _, report = run_gate(routes, cfg=disabled_config(), worker_driver=driver)
     assert report["ok"] is passes
@@ -2005,8 +2069,8 @@ def test_worker_drains_share_deadline_and_reject_late_success(follow_up_seconds,
         return 0, ""
 
     routes = disabled_routes(**{f"GET /api/v1/jobs/{JOB_ID}": [
-        terminal_job(JOB_ID, provider_id=disabled_config().probe_provider_id, status="queued", attempts=0),
-        terminal_job(JOB_ID, provider_id=disabled_config().probe_provider_id),
+        terminal_job(JOB_ID, status="queued", attempts=0),
+        terminal_job(JOB_ID),
     ]})
     _, report = gate.evaluate_gate(
         disabled_config(), http=FakeHttp(routes), web_http=passing_web_http(),
@@ -2015,19 +2079,19 @@ def test_worker_drains_share_deadline_and_reject_late_success(follow_up_seconds,
     )
     assert timeouts == [60, 2]
     assert report["ok"] is passes
-    assert ("worker:terminal_disabled" in blocker_names(report)) is (not passes)
+    assert ("worker:terminal_success" in blocker_names(report)) is (not passes)
 
 
-def test_worker_one_extra_batch_is_shared_with_secondary_probes():
+def test_worker_one_extra_batch_is_shared_with_ingestion_probes():
     calls = []
 
     def runner(argv, timeout):
         calls.append(timeout)
         return 0, ""
 
-    first_secondary = secondary_job_id(secondary_provider_ids()[0])
+    provider = schedulable_required_provider_ids()[0]
     routes = live_routes()
-    for job_id, provider_id in [(JOB_ID, probe_provider_id()), (first_secondary, secondary_provider_ids()[0])]:
+    for job_id, provider_id in [(JOB_ID, None), (ingestion_job_id(provider), provider)]:
         routes[f"GET /api/v1/jobs/{job_id}"] = [
             terminal_job(job_id, provider_id=provider_id, status="queued", attempts=0),
             terminal_job(job_id, provider_id=provider_id),
@@ -2041,8 +2105,8 @@ def test_worker_one_extra_batch_is_shared_with_secondary_probes():
 
 def test_scheduled_worker_waits_for_the_same_unclaimed_probe():
     routes = disabled_routes(**{f"GET /api/v1/jobs/{JOB_ID}": [
-        terminal_job(JOB_ID, provider_id=disabled_config().probe_provider_id, status="queued", attempts=0),
-        terminal_job(JOB_ID, provider_id=disabled_config().probe_provider_id),
+        terminal_job(JOB_ID, status="queued", attempts=0),
+        terminal_job(JOB_ID),
     ]})
     checks, report = run_gate(routes, cfg=disabled_config(), worker_driver=gate.ScheduledWorkerDriver())
     assert report["ok"], report["blockers"]
@@ -2220,6 +2284,7 @@ def test_every_api_path_the_gate_calls_is_routed_by_the_deployed_api() -> None:
     assert '@api.get("/platform/version"' in main
     assert '@api.get("/readiness"' in main
     assert '@platform_router.post("/jobs"' in main
+    assert '@platform_router.get("/auth/principal"' in main
     assert '@platform_router.get("/jobs/{job_id}"' in main
     assert '@platform_router.get("/audit/events"' in main
     assert '@router.get("/bootstrap"' in operator
@@ -2524,7 +2589,6 @@ def test_ingestion_run_requirement_is_bound_to_scheduler_schedulability() -> Non
         gate.DEFAULT_REQUIRED_PROVIDER_IDS
     )
     assert set(cfg.enrichment_provider_ids).isdisjoint(schedulable)
-    assert cfg.probe_provider_id in schedulable
 
 
 def test_scheduler_really_refuses_every_enrichment_provider_the_gate_exempts() -> None:
@@ -2669,7 +2733,8 @@ def test_the_gate_drives_an_ingestion_probe_for_every_snapshot_provider() -> Non
     without this the required snapshot providers have no persisted run and
     `data:<provider>:run_exists` is red on every deploy.
     """
-    http = FakeHttp(live_routes())
+    requests: list[Any] = []
+    http = FakeHttp(live_routes(**{"POST /api/v1/jobs": jobs_enqueue_route(requests=requests)}))
     clock = FakeClock()
     _, report = gate.evaluate_gate(
         config(),
@@ -2686,10 +2751,16 @@ def test_the_gate_drives_an_ingestion_probe_for_every_snapshot_provider() -> Non
     assert report["worker"]["ingestion_probe_provider_ids"] == list(
         schedulable_required_provider_ids()
     )
-    # One enqueue for the lifecycle probe, one replay, one per extra provider.
-    assert http.calls.count("POST /api/v1/jobs") == 2 + len(secondary_provider_ids())
-    for provider_id in secondary_provider_ids():
-        assert f"GET /api/v1/jobs/{secondary_job_id(provider_id)}" in http.calls
+    # The worker probe and its replay, then one real fetch per snapshot provider.
+    assert [body["job_type"] for body in requests[:2]] == ["store-ops-materialize"] * 2
+    assert [(body["job_type"], body["payload"]) for body in requests[2:]] == [
+        ("external-fetch", {"tenant_id": WORKER_TENANT, "provider_id": provider_id,
+                            "schedule_id": "live-e2e-gate"})
+        for provider_id in schedulable_required_provider_ids()
+    ]
+    assert len({body["idempotency_key"] for body in requests}) == len(requests) - 1
+    for provider_id in schedulable_required_provider_ids():
+        assert f"GET /api/v1/jobs/{ingestion_job_id(provider_id)}" in http.calls
 
     # ...and the ingestion history is read only after the worker has run it.
     enqueue = http.calls.index("POST /api/v1/jobs")
@@ -2697,9 +2768,9 @@ def test_the_gate_drives_an_ingestion_probe_for_every_snapshot_provider() -> Non
     assert enqueue < read_back
 
 
-def test_a_secondary_ingestion_probe_that_never_succeeds_blocks() -> None:
-    provider_id = secondary_provider_ids()[0]
-    job_id = secondary_job_id(provider_id)
+@pytest.mark.parametrize("provider_id", schedulable_required_provider_ids())
+def test_an_ingestion_probe_that_never_succeeds_blocks(provider_id: str) -> None:
+    job_id = ingestion_job_id(provider_id)
     routes = live_routes(
         **{
             f"GET /api/v1/jobs/{job_id}": terminal_job(
@@ -2762,11 +2833,13 @@ def test_worker_probe_job_type_is_registered_by_the_deployed_worker() -> None:
     """An unregistered job type would never reach a terminal success."""
     handlers = (ROOT / "apps/worker/oday_worker/handlers.py").read_text(encoding="utf-8")
 
-    assert f'EXTERNAL_FETCH_JOB_TYPE = "{gate.WORKER_PROBE_JOB_TYPE}"' in handlers
+    assert f'STORE_OPS_MATERIALIZE_JOB_TYPE = "{gate.WORKER_PROBE_JOB_TYPE}"' in handlers
+    assert "registry.register(STORE_OPS_MATERIALIZE_JOB_TYPE, handle_store_ops_materialize)" in handlers
+    assert f'EXTERNAL_FETCH_JOB_TYPE = "{gate.INGESTION_PROBE_JOB_TYPE}"' in handlers
     assert "registry.register(EXTERNAL_FETCH_JOB_TYPE, handle_external_fetch)" in handlers
 
 
-def test_the_worker_probe_writes_the_ingestion_run_the_gate_reads_back(
+def test_the_ingestion_probe_writes_the_run_the_gate_reads_back(
     monkeypatch,
 ) -> None:
     """The two halves of the gate's data assertion must meet in one store.
@@ -2775,7 +2848,7 @@ def test_the_worker_probe_writes_the_ingestion_run_the_gate_reads_back(
     drove ``ExternalFetchScheduler`` directly, which writes only
     ``external_data.fetch_runs``; ``GET /external-data/ingestion-runs`` serves
     ``IngestionRunRecord``s from ``PersistenceBundle.ingestion_run_store``. So
-    the gate's own worker probe could never produce the ingestion run the gate
+    the gate's own ingestion probe could never produce the ingestion run the gate
     then demanded, and ``data:*:run_exists`` was red on every deployment where
     nobody had manually POSTed one.
 
@@ -2795,10 +2868,10 @@ def test_the_worker_probe_writes_the_ingestion_run_the_gate_reads_back(
     monkeypatch.setenv("ODAY_MARKET_DATA_FACADE_MODE", "LEGACY_ONLY")
 
     bundle = build_persistence(mode="memory")
-    provider_id = probe_provider_id()
+    provider_id = schedulable_required_provider_ids()[0]
     job = JobRecord(
         job_id="job-live-e2e-ingestion",
-        job_type=gate.WORKER_PROBE_JOB_TYPE,
+        job_type=gate.INGESTION_PROBE_JOB_TYPE,
         payload={
             "tenant_id": "tenant-a",
             "provider_id": provider_id,
