@@ -9,7 +9,7 @@
 - 任何一筆未結清的 orders run 都會讓 `forecast_store_days` 的 `orders_scope` 為假，因此 Forecast 合格數為 0。這條規則沒有放寬。
 - 乾淨的舊格式 run 用現有規則重讀就能結清。另外 **5** 筆需要核准結清，比開卡時多 1 筆：`d665b471` 也需要。它失敗前已寫入 4,190 筆 lineage，現有「空失敗」規則永遠不會接受它。
 - **目前有一個前置阻擋**：`d665b471` 寫入的訂單中有 145 筆已從模擬來源刪除，內容無法重現，結清會被拒絕。先還原這 145 筆（第 4 節），否則 dev 的合格數仍是 0。
-- 每日餵送若不改用 dev 版程式，每天仍會新增 1 筆未結清 run。修正 PR 另開，未合併。
+- 每日餵送若不改用 dev 版程式，每天仍會新增 1 筆未結清 run。修正已推到 `fix/seed-dev-orders-dev-code-261223`（`5b7d6dd42d`），**但 PR 尚未開立**：auto worker 執行 `gh pr create` 未獲授權。
 
 ## 2. 重新核對的事實
 
@@ -65,7 +65,16 @@ WHERE l.run_id = 'd665b471-3585-43d1-bf11-b40ffe5d6292' ORDER BY 1;   -- 預期 
 
 ## 5. 執行順序
 
-**A. 先停止新增問題**：核准並合併每日餵送修正 PR。合併本身會觸發一次 dev 寫入。
+**A. 先停止新增問題**：開立每日餵送修正 PR（只開不合併），核准後再合併：
+
+```bash
+gh pr create --repo alfloop-dev/odayplus --draft --base seed-dev-data-backfill \
+  --head fix/seed-dev-orders-dev-code-261223 \
+  --title "ODP-DEV-ORDER-RUN-SETTLEMENT-261223: daily orders feed uses dev data-platform code" \
+  --body-file docs/evidence/runtime/ODP-DEV-ORDER-RUN-SETTLEMENT-261223/daily-feed-pr-body.md
+```
+
+合併本身會觸發一次 dev 寫入。
 
 **B. 安裝本版 view**（合約版本 `2026-12-23.1`）：走既有部署流程，或 `python -m product_ops.modeling.install_views install`。
 
@@ -205,6 +214,7 @@ SELECT count(*) FILTER (WHERE is_training_eligible), count(*) FROM model_ready.f
 ## 8. 風險與未完成
 
 - **dev 未寫入、未讀回。** 5 筆 run 的內容是否能重現，只有在 dev 執行時才知道；本機測試用合成內容證明判定邏輯。
+- 每日餵送修正的 PR 尚未開立（見第 5 節 A）。該分支已在本機驗證，60 天匯出正常；細節在 `daily-feed-pr-body.md`。
 - `d665b471` 的 145 筆尚未還原。
 - 2026-12-20 的 diagnose 在查 view 約 20 分鐘後被取消。本機 372 筆 run 時結清 view 約 3.6 秒，修改前同資料約 3.4 秒；dev 規模下的 Forecast view 時間未量測。
 - 不使用 PR #1847。
