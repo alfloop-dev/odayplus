@@ -21,6 +21,23 @@ export const API_VERSION = "0.1.0";
 
 
 
+/** AVMAttachmentRevokeCommand */
+export type AVMAttachmentRevokeCommand = {
+  expectedVersion: string;
+  reason: string;
+};
+
+/** AVMAttachmentUploadCommand */
+export type AVMAttachmentUploadCommand = {
+  contentType: string;
+  dataBase64: string;
+  documentId: string;
+  expectedVersion: string;
+  expiresAt?: string | null;
+  filename: string;
+  reason: string;
+};
+
 /** AVMCasePayload */
 export type AVMCasePayload = {
   asset_book_value: number;
@@ -3606,6 +3623,9 @@ export const API_PATHS = {
   "/api/v1/operator/avm/cases": ["GET", "POST"],
   "/api/v1/operator/avm/cases/{case_id}": ["GET"],
   "/api/v1/operator/avm/cases/{case_id}/dataroom": ["POST"],
+  "/api/v1/operator/avm/cases/{case_id}/dataroom/attachments": ["POST"],
+  "/api/v1/operator/avm/cases/{case_id}/dataroom/attachments/{file_id}": ["GET"],
+  "/api/v1/operator/avm/cases/{case_id}/dataroom/attachments/{file_id}/revoke": ["POST"],
   "/api/v1/operator/avm/cases/{case_id}/dataroom/exports": ["POST"],
   "/api/v1/operator/avm/cases/{case_id}/dataroom/exports/{export_id}": ["GET"],
   "/api/v1/operator/avm/cases/{case_id}/finance-approval": ["POST"],
@@ -3708,6 +3728,7 @@ export const API_PATHS = {
   "/api/v1/operator/store-ops/issues/{issue_id}/attachments/{attachment_id}/download": ["GET"],
   "/api/v1/operator/store-ops/issues/{issue_id}/camera-purpose": ["POST"],
   "/api/v1/operator/store-ops/issues/{issue_id}/evidence": ["GET"],
+  "/api/v1/operator/store-ops/issues/{issue_id}/forecast/report": ["GET"],
   "/api/v1/operator/store-ops/issues/{issue_id}/{action_type}": ["POST"],
   "/api/v1/operator/store-ops/summary": ["GET"],
   "/api/v1/operator/today": ["GET"],
