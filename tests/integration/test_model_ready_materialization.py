@@ -11,6 +11,7 @@ durable repositories/recorder against the same on-disk SQLite file.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import sys
@@ -26,11 +27,12 @@ import pytest
 
 from models.model_ready.contracts import MODEL_SPECS, DataBounds
 from models.model_ready.storage import ModelReadyDataError, PostgresModelReadySource
-from modules.learninghub.domain import PointInTimeViolation
+from modules.learninghub.domain import DatasetQualityAdmissionError, PointInTimeViolation
+from modules.learninghub.domain.dataset_snapshot import model_ready_record_from_mapping
 from modules.learninghub.infrastructure import InMemoryLearningHubRepository
 from product_ops.modeling.forecast_training import expand_forecast_horizon_rows
-from product_ops.modeling.install_views import ModelReadyViewInstaller
-from product_ops.modeling.release import prepare_model_rows
+from product_ops.modeling.install_views import MODEL_READY_SQL_PATH, ModelReadyViewInstaller
+from product_ops.modeling.release import _content_snapshot_id, _snapshot_payload, prepare_model_rows
 from shared.infrastructure.persistence.document_store import SqliteDocumentStore
 from shared.infrastructure.persistence.engine import SqliteEngine
 from shared.infrastructure.persistence.model_ready import (
@@ -900,7 +902,10 @@ def test_postgresql_forecast_24w_vs_180d_counterexample_segment_and_snapshot_ide
                 training_rows=tr_map,
             )
             inv = source.inventory(spec)
-            assert inv.ready is True
+            # Loadable, but the canonical view measures no confidence.
+            assert inv.loadable is True
+            assert inv.ready is False
+            assert inv.quality_measured_row_count == 0
             loaded = source.load(spec, bounds)
             expanded = expand_forecast_horizon_rows(loaded.rows)
             readback._verify_24w_contiguous_windows(loaded.rows, expanded)
@@ -920,8 +925,14 @@ def test_postgresql_forecast_24w_vs_180d_counterexample_segment_and_snapshot_ide
                     DurableLearningHubRepository(doc_store),
                     DocumentStoreLineageRecorder(doc_store),
                 )
+                raw_snapshot_rows = [r.mapping for r in prepared]
+                assert all(row["confidence"] is None for row in raw_snapshot_rows)
+                with pytest.raises(DatasetQualityAdmissionError, match="confidence"):
+                    materializer.materialize(raw_snapshot_rows, run_id=run_id)
+                # Idempotency below uses explicit measured-confidence fixture
+                # rows; the canonical view above has no such measurement.
                 mat = materializer.materialize(
-                    [r.mapping for r in prepared],
+                    [{**row, "confidence": 0.8} for row in raw_snapshot_rows],
                     run_id=run_id,
                     require_training_eligible=True,
                     materialized_at=snapshot_as_of,
@@ -1054,6 +1065,156 @@ def test_postgresql_forecast_24w_vs_180d_counterexample_segment_and_snapshot_ide
             )
             with pytest.raises(ModelReadyDataError, match="TEST_BLOCKED"):
                 source.load(spec, bounds)
+
+
+_SUPERSEDED_VIEW_VERSIONS = {
+    "forecastops": ("forecast-training-view-v3", "forecast-training-view-v2"),
+    "listing_property_avm": (
+        "listing-property-valuation-view-v2",
+        "listing-property-valuation-view-v1",
+    ),
+}
+
+
+def _install_view_projection(
+    client: _PsycopgClient, *, score: str, versions: dict[str, tuple[str, str]] | None = None
+) -> None:
+    """Install the canonical SQL with a constant where it now reports unknown."""
+    sql = MODEL_READY_SQL_PATH.read_text(encoding="utf-8")
+    for column, occurrences in (("confidence", 2), ("data_quality_score", 1)):
+        unknown = f"NULL::double precision AS {column}"
+        assert sql.count(unknown) == occurrences
+        sql = sql.replace(unknown, f"{score}::double precision AS {column}")
+    for current, superseded in (versions or {}).values():
+        assert sql.count(f"'{current}'") == 2
+        sql = sql.replace(f"'{current}'", f"'{superseded}'")
+    client.execute(sql)
+    client.execute(
+        "UPDATE model_ready.view_contracts SET installer_sha256 = ?",
+        (hashlib.sha256(sql.encode()).hexdigest(),),
+    )
+
+
+@pytest.mark.requires_live_env
+def test_postgresql_quality_projection_preserves_unknown_through_loader_and_snapshot(intake_blank_db) -> None:
+    """Source qualification is not a measurement of confidence or AVM quality."""
+    with intake_blank_db.connect() as connection:
+        _install_forecast_canonical_schema(connection)
+        # Minimal official-sale inputs, matching the columns the canonical view consumes.
+        connection.execute("""
+            CREATE SCHEMA external_data;
+            CREATE TABLE external_data.real_estate_ingestion_runs AS SELECT
+                'official-run'::text AS run_id, '25119'::text AS dataset_id,
+                'tw_moi_lvr_land_a'::text AS source_id,
+                'government-open-data-license-v1'::text AS license_id,
+                'official-v1'::text AS parser_version, repeat('a', 64)::text AS schema_sha256,
+                ('tw_moi_lvr_land_a:sha256:' || repeat('b', 64))::text AS source_snapshot_id,
+                '2026-06-01T00:00:00Z'::timestamptz AS fetched_at, 'SUCCEEDED'::text AS status;
+            CREATE TABLE external_data.real_estate_transactions AS SELECT
+                'official-run'::text AS last_seen_run_id, 'sale-1'::text AS transaction_id,
+                'tw_moi_lvr_land_a'::text AS source_id, 'taipei-2026'::text AS authority_partition,
+                'record-1'::text AS source_record_id, 'variant-1'::text AS source_variant_id,
+                2000 AS completion_year, 1 AS completion_month,
+                '2000-01-01'::date AS completion_date, '2026-05-01'::date AS transaction_date,
+                NULL::boolean AS has_elevator, 'Taipei'::text AS municipality,
+                'Xinyi'::text AS district, 'land-and-building'::text AS transaction_target,
+                10000000::numeric AS total_price_twd, 20::numeric AS land_area_sqm,
+                80::numeric AS building_area_sqm, 2 AS room_count, 1 AS hall_count,
+                1 AS bathroom_count, 'apartment'::text AS building_type,
+                'residential'::text AS main_use, 'concrete'::text AS main_material,
+                NULL::numeric AS parking_area_sqm;
+        """)
+        tenant, store = _uuid("tenant:quality"), _uuid("store:quality")
+        connection.execute(
+            "INSERT INTO core.stores (store_id, tenant_id, store_format_code, opened_on) "
+            "VALUES (%s, %s, 'laundry', '2025-01-01')", (store, tenant),
+        )
+        start = date(2026, 1, 1)
+        for offset in range(70):
+            day = start + timedelta(days=offset)
+            run = _insert_settled_utc_order_run(connection, day, name_prefix="quality")
+            _insert_store_txn(connection, tenant_id=tenant, store_id=store, run_id=run,
+                              day=day, label=f"quality-{offset}", net_amount=100.0)
+        client = _PsycopgClient(connection)
+        source = PostgresModelReadySource(client)
+        bounds = DataBounds(_utc_at(start), datetime(2026, 7, 1, tzinfo=UTC), 1000)
+        keys = ("forecastops", "listing_property_avm")
+
+        # An installation that predates this contract still reports 1.0 as if it
+        # were measured. The loader must refuse it until the views are reinstalled.
+        _install_view_projection(client, score="1.0", versions=_SUPERSEDED_VIEW_VERSIONS)
+        for key in keys:
+            spec = MODEL_SPECS[key]
+            _, superseded = _SUPERSEDED_VIEW_VERSIONS[key]
+            assert client.query(
+                f"SELECT DISTINCT view_version, confidence FROM {spec.relation} "
+                "WHERE is_training_eligible"
+            ) == [{"view_version": superseded, "confidence": 1.0}]
+            stale = source.inventory(spec)
+            assert stale.contract_version == superseded
+            assert stale.blocked_reason == "MODEL_READY_CONTRACT_VERSION_MISMATCH"
+            assert not stale.loadable and not stale.ready
+            with pytest.raises(ModelReadyDataError, match="CONTRACT_VERSION_MISMATCH"):
+                source.load(spec, bounds)
+            # Relabelling only the registry row does not admit the old view body.
+            with connection.transaction(force_rollback=True):
+                client.execute(
+                    "UPDATE model_ready.view_contracts SET view_version = ? WHERE relation_name = ?",
+                    (spec.expected_view_version, spec.relation),
+                )
+                assert source.inventory(spec).total_row_count == 0
+                with pytest.raises(ModelReadyDataError, match="not trainable"):
+                    source.load(spec, bounds)
+
+        # A source that did measure zero stays zero and counts as measured.
+        with connection.transaction(force_rollback=True):
+            _install_view_projection(client, score="0.0")
+            for key in keys:
+                spec = MODEL_SPECS[key]
+                zero = source.inventory(spec)
+                assert zero.ready and zero.blocked_reason is None
+                assert zero.quality_measured_row_count == zero.labeled_row_count > 0
+                assert {row["confidence"] for row in source.load(spec, bounds).rows} == {0.0}
+
+        ModelReadyViewInstaller(client).install()
+        for key in keys:
+            unknown = source.inventory(MODEL_SPECS[key])
+            assert unknown.contract_version == MODEL_SPECS[key].expected_view_version
+            assert unknown.loadable and unknown.labeled_row_count > 0
+            assert unknown.quality_measured_row_count == 0
+            assert not unknown.ready
+            assert unknown.blocked_reason == "MODEL_READY_QUALITY_UNMEASURED"
+        for key, unknown_fields in (
+            ("forecastops", ("confidence",)),
+            ("listing_property_avm", ("data_quality_score", "confidence")),
+        ):
+            spec = MODEL_SPECS[key]
+            loaded = source.load(spec, bounds)
+            assert loaded.rows
+            for field in unknown_fields:
+                assert {row[field] for row in loaded.rows} == {None}
+            prepared = prepare_model_rows(spec, loaded)
+            materializer = DatasetSnapshotMaterializer(InMemoryLearningHubRepository())
+            records = [model_ready_record_from_mapping(row.mapping) for row in prepared]
+            for field in unknown_fields:
+                assert {getattr(record, field) for record in records} == {None}
+            with pytest.raises(DatasetQualityAdmissionError, match="missing quality fields"):
+                materializer.materialize(records, run_id=f"unknown-{key}")
+            # Explicitly measured fixture scores exercise the same loader's output
+            # mapping, not evidence that the official source measured these values.
+            for measured in (0.0, 0.25):
+                measured_loaded = replace(loaded, rows=tuple(
+                    {**row, **{field: measured for field in unknown_fields}} for row in loaded.rows
+                ))
+                measured_prepared = prepare_model_rows(spec, measured_loaded)
+                measured_mappings = [row.mapping for row in measured_prepared]
+                measured_snapshot = materializer.materialize(
+                    measured_mappings,
+                    dataset_snapshot_id=_content_snapshot_id(_snapshot_payload(measured_mappings)),
+                    run_id=f"measured-{key}-{measured}",
+                ).snapshot
+                for field in unknown_fields:
+                    assert {getattr(record, field) for record in measured_snapshot.records} == {measured}
 
 
 def test_classifier_refuses_transactions_without_an_explained_reason() -> None:
@@ -1236,6 +1397,10 @@ def test_canonical_store_keeps_availability_only_for_exact_transaction_replays(
 
     migrations = Path(__file__).resolve().parents[2] / "infra/db/migrations"
     with intake_blank_db.connect() as connection:
+        if not connection.execute(
+            "SELECT 1 FROM pg_available_extensions WHERE name = 'postgis'"
+        ).fetchone():
+            pytest.skip("Full canonical migrations require PostGIS; bundled pgserver lacks it")
         for name in (
             "000001_baseline_canonical_schema.sql",
             "000002_data_domain_canonical_entities.sql",
@@ -1365,11 +1530,28 @@ def test_readback_cli_full_replay_on_isolated_postgresql(
     The second pass is a full ``--no-resume`` replay of the same batch. It must
     re-project every record and still reproduce the same dataset_snapshot_id with
     one lineage record. If the source content really changed in between, the same
-    command must report a non-idempotent rerun and exit non-zero.
+    command must report a non-idempotent rerun and exit non-zero. Snapshot
+    idempotency uses an explicit confidence fixture, not a canonical measurement;
+    the unmodified PostgreSQL path's missing-quality rejection is tested above.
     """
     import psycopg
 
+    from product_ops.modeling import release as modeling_release
+
+    with intake_pg_server.connect(intake_pg_server.admin_params["dbname"]) as connection:
+        if not connection.execute(
+            "SELECT 1 FROM pg_available_extensions WHERE name = 'postgis'"
+        ).fetchone():
+            pytest.skip("Readback CLI canonical migrations require PostGIS; bundled pgserver lacks it")
     readback = _load_readback()
+    real_prepare = modeling_release.prepare_model_rows
+
+    def prepare_with_measured_confidence_fixture(spec, loaded):
+        prepared = real_prepare(spec, loaded)
+        assert all(row.mapping["confidence"] is None for row in prepared)
+        return tuple(replace(row, mapping={**row.mapping, "confidence": 0.8}) for row in prepared)
+
+    monkeypatch.setattr(modeling_release, "prepare_model_rows", prepare_with_measured_confidence_fixture)
     admin_dsn = psycopg.conninfo.make_conninfo(**intake_pg_server.admin_params)
     common = ["--admin-dsn", admin_dsn, "--stores", "2", "--order-days", "120"]
 

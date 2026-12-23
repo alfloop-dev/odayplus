@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -25,7 +26,11 @@ from models.shared_ml import (
     LocalModelArtifactStore,
     SegmentMetricThreshold,
 )
-from models.shared_ml.artifact_store import compute_content_digest
+from models.shared_ml.artifact_store import (
+    ArtifactRecord,
+    compute_content_digest,
+    make_artifact_id,
+)
 from models.shared_ml.backtest import (
     backtest_receipts_match,
     enforce_backtest_receipt_horizon_rules,
@@ -74,6 +79,8 @@ from modules.learninghub.infrastructure.repositories import (
     LearningHubReleaseConflict,
     LearningHubReleaseFenced,
     assert_release_saga_fence,
+    assert_validation_run_binding,
+    validation_runs_match,
 )
 from modules.learninghub.runtime import (
     LearningHubRuntimeConfigurationError,
@@ -84,6 +91,10 @@ from shared.audit import AuditEvent, AuditRecorder, InMemoryAuditLog
 
 class LearningHubError(ValueError):
     pass
+
+
+class LearningHubSelfReviewError(LearningHubError):
+    """The shared approval policy rejected self-review (HTTP 403)."""
 
 
 class LearningHubConflictError(LearningHubError):
@@ -112,6 +123,7 @@ DEFAULT_RELEASE_LEASE_SECONDS = 300.0
 # Roles that may carry a release approval, mirroring the approval-document
 # contract enforced by ``product_ops/modeling/contracts.require_approval_document``.
 _GOVERNANCE_APPROVAL_ROLES = frozenset({"model-review-board", "model-risk-owner"})
+_SHADOW_AUTOMATED_APPROVAL_ROLE = "automated-validation-gate"
 
 _BACKTEST_RECEIPT_EVENT_TYPE = "learninghub.backtest_receipt.v1"
 
@@ -201,6 +213,22 @@ class AliasReconciliationReceipt:
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 
+@dataclass
+class _RegistrationScope:
+    """What one registration may leave behind outside its own transaction.
+
+    Snapshots are taken under the model writer key before the first write and
+    keep the first value seen, so several registrations inside one guard undo
+    to the state before all of them.
+    """
+
+    versions: dict[str, ModelVersion | None] = field(default_factory=dict)
+    cards: dict[str, ModelCard | None] = field(default_factory=dict)
+    aliases: dict[ModelAlias, str | None] = field(default_factory=dict)
+    artifacts: dict[str, ArtifactRecord | None] = field(default_factory=dict)
+    remote_versions: set[str] = field(default_factory=set)
+
+
 class LearningHubService:
     def __init__(
         self,
@@ -218,6 +246,7 @@ class LearningHubService:
         job_queue: Any | None = None,
     ) -> None:
         self.worker_id = worker_id or f"learninghub-worker-{uuid4()}"
+        self._registrations = threading.local()
         self.feature_flags = feature_flags
         self.job_queue = job_queue
         self.release_lease_seconds = float(release_lease_seconds)
@@ -414,7 +443,44 @@ class LearningHubService:
             min_training_records=min_training_records,
             decision_policy=decision_policy,
         )
-        return self.repository.save_validation_run(validation_run)
+        try:
+            return self.repository.save_validation_run(validation_run)
+        except LearningHubReleaseConflict as exc:
+            raise LearningHubConflictError(str(exc)) from exc
+
+    @staticmethod
+    def _assert_validation_binding(
+        *,
+        model_version: ModelVersion,
+        model_card: ModelCard,
+        validation_run: ValidationRun,
+    ) -> None:
+        if model_card.model_name != model_version.model_name:
+            raise LearningHubError(
+                f"model card model name {model_card.model_name!r} does not match "
+                f"model version {model_version.model_name!r}"
+            )
+        if model_card.model_version != model_version.version:
+            raise LearningHubError(
+                f"model card version {model_card.model_version!r} does not match "
+                f"model version {model_version.version!r}"
+            )
+        if model_card.dataset_snapshot_id != model_version.dataset_snapshot_id:
+            raise LearningHubError("model card dataset does not match model version")
+        if model_card.validation_run_id != validation_run.validation_run_id:
+            raise LearningHubError("model card validation run does not match")
+        if validation_run.model_name != model_version.model_name:
+            raise LearningHubError(
+                f"validation run model name {validation_run.model_name!r} does not match "
+                f"model version {model_version.model_name!r}"
+            )
+        if validation_run.model_version != model_version.version:
+            raise LearningHubError(
+                f"validation run version {validation_run.model_version!r} does not match "
+                f"model version {model_version.version!r}"
+            )
+        if validation_run.dataset_snapshot_id != model_version.dataset_snapshot_id:
+            raise LearningHubError("validation run dataset does not match model version")
 
     def register_model_version(
         self,
@@ -425,42 +491,225 @@ class LearningHubService:
     ) -> ModelVersion:
         if self.production_required:
             self.registry.validate_production_model_version(model_version)
-        if validation_run.dataset_snapshot_id != model_version.dataset_snapshot_id:
-            raise LearningHubError("validation run dataset does not match model version")
-        if model_card.validation_run_id != validation_run.validation_run_id:
-            raise LearningHubError("model card validation run does not match")
-        if model_card.dataset_snapshot_id != model_version.dataset_snapshot_id:
-            raise LearningHubError("model card dataset does not match model version")
-        self.repository.save_validation_run(validation_run)
-        self.repository.save_model_card(model_card)
+        self._assert_validation_binding(
+            model_version=model_version,
+            model_card=model_card,
+            validation_run=validation_run,
+        )
+        model_name, version = model_version.model_name, model_version.version
+        try:
+            with self.registration_guard(model_name):
+                scope = self._active_registration(model_name)
+                with self.repository.validation_run_guard(
+                    model_name, validation_run.validation_run_id
+                ):
+                    existing = self.repository.get_validation_run(
+                        validation_run.validation_run_id
+                    )
+                    assert_validation_run_binding(existing, validation_run)
+                    if existing is not None and not validation_runs_match(
+                        existing, validation_run
+                    ):
+                        raise LearningHubConflictError(
+                            f"validation run {validation_run.validation_run_id!r} already "
+                            "registered with different evidence"
+                        )
+                    prior_version = self.repository.get_model_version(model_name, version)
+                    if version not in scope.versions:
+                        scope.versions[version] = prior_version
+                        scope.cards[version] = self.repository.get_model_card(
+                            model_name, version
+                        )
+                    for alias in model_version.aliases:
+                        if alias not in scope.aliases:
+                            current = self.repository.get_alias(model_name, alias)
+                            scope.aliases[alias] = (
+                                current.version if current is not None else None
+                            )
+                    if prior_version is not None:
+                        # Refuse changed artifact or run lineage before any write.
+                        remote = self.registry._find_model_version(model_name, version)
+                        if remote is not None:
+                            self.registry._assert_immutable_lineage(remote, model_version)
+                    self.track_registration_artifact(
+                        model_name=model_name, version=version, kind=ArtifactKind.MODEL_CARD
+                    )
+                    self._store_model_card_artifact(model_version, model_card)
+                    if existing is None:
+                        self.repository.save_validation_run(validation_run)
+                    self.repository.save_model_card(model_card)
+                    # Last: MLflow is outside the transaction, so the guard
+                    # undoes it only after the durable writes have rolled back.
+                    scope.remote_versions.add(version)
+                    return self.registry.register_model_version(model_version)
+        except LearningHubReleaseConflict as exc:
+            raise LearningHubConflictError(str(exc)) from exc
 
+    @contextmanager
+    def registration_guard(self, model_name: str) -> Iterator[None]:
+        """Serialize one registration and undo what it left behind if it fails.
+
+        Durable writes, a caller's artifact and validation run included, share
+        one model writer transaction. MLflow is outside it, and an aborted
+        PostgreSQL transaction refuses every further statement, the writer key
+        included. So a failed attempt first lets that transaction roll back and
+        end, and only then restores artifact slots and the remote tags, stage
+        and aliases under a new writer transaction. The process writer lock is
+        held from the first read until that restore is done. A registration
+        nested in an active guard for the same model joins it. Callers must
+        not hold a transaction of their own around the guard.
+        """
+        scopes = self._registration_scopes()
+        if model_name in scopes:
+            yield
+            return
+        scope = _RegistrationScope()
+        scopes[model_name] = scope
+        try:
+            with self.repository.release_execution_guard(model_name):
+                try:
+                    with self.repository.release_recovery_guard(model_name):
+                        yield
+                except BaseException as exc:
+                    errors = self._undo_failed_registration(model_name, scope)
+                    if errors:
+                        raise LearningHubError(
+                            f"registration of {model_name}:"
+                            f"{','.join(sorted(scope.versions)) or '-'} failed and "
+                            "restoring the previous registration is incomplete: "
+                            + "; ".join(errors)
+                        ) from exc
+                    raise
+        finally:
+            scopes.pop(model_name, None)
+
+    def track_registration_artifact(self, *, model_name: str, version: str, kind: str) -> None:
+        """Remember an artifact slot so a failed registration puts it back.
+
+        A slot holds one current artifact per kind, and registry evidence lists
+        it next to the registered version. A refused replacement must not stay
+        there, nor a slot the version never had. Call inside
+        ``registration_guard`` before writing the slot.
+        """
+        scope = self._active_registration(model_name)
+        if isinstance(self.artifact_store, LocalModelArtifactStore):
+            return
+        artifact_id = make_artifact_id(model_name, version, str(kind))
+        if artifact_id not in scope.artifacts:
+            scope.artifacts[artifact_id] = self.artifact_store.get_artifact(artifact_id)
+
+    def _registration_scopes(self) -> dict[str, _RegistrationScope]:
+        scopes = getattr(self._registrations, "scopes", None)
+        if scopes is None:
+            scopes = self._registrations.scopes = {}
+        return scopes
+
+    def _active_registration(self, model_name: str) -> _RegistrationScope:
+        scope = self._registration_scopes().get(model_name)
+        if scope is None:
+            raise LearningHubError(
+                f"registration writes for {model_name} must run inside registration_guard"
+            )
+        return scope
+
+    def _undo_failed_registration(
+        self, model_name: str, scope: _RegistrationScope
+    ) -> list[str]:
+        """Restore what a failed registration changed outside its transaction.
+
+        Runs after that transaction has ended. A durable repository rolled its
+        writes back already; if it now differs from the snapshots, another
+        process committed in between and the remote state is its to keep.
+        """
+        errors: list[str] = []
+        try:
+            with self.repository.release_recovery_guard(model_name):
+                for artifact_id, record in scope.artifacts.items():
+                    try:
+                        if self.artifact_store.get_artifact(artifact_id) != record:
+                            self.artifact_store.restore_artifact(artifact_id, record)
+                    except Exception as exc:
+                        errors.append(f"artifact:{artifact_id}={type(exc).__name__}: {exc}")
+                if self._durable_engine(self.repository) is not None:
+                    moved = [
+                        f"version:{version}"
+                        for version, prior in scope.versions.items()
+                        if self.repository.get_model_version(model_name, version) != prior
+                    ] + [
+                        f"alias:{alias.value}"
+                        for alias, prior in scope.aliases.items()
+                        if getattr(self.repository.get_alias(model_name, alias), "version", None)
+                        != prior
+                    ]
+                    if moved:
+                        errors.append(
+                            "another writer changed " + ", ".join(moved)
+                            + " before the remote state was restored; reconcile the registry"
+                        )
+                        return errors
+                else:
+                    for card in scope.cards.values():
+                        if card is not None:
+                            try:
+                                self.repository.save_model_card(card)
+                            except Exception as exc:
+                                errors.append(f"model-card={type(exc).__name__}: {exc}")
+                if isinstance(self.artifact_store, LocalModelArtifactStore):
+                    for version, card in scope.cards.items():
+                        prior = scope.versions[version]
+                        if card is not None and prior is not None:
+                            try:
+                                self._store_model_card_artifact(prior, card)
+                            except Exception as exc:
+                                errors.append(
+                                    f"model-card-artifact={type(exc).__name__}: {exc}"
+                                )
+                if scope.remote_versions:
+                    errors += self._restore_release_state(
+                        model_name=model_name,
+                        versions=tuple(
+                            prior
+                            for version, prior in scope.versions.items()
+                            if version in scope.remote_versions and prior is not None
+                        ),
+                        aliases=scope.aliases,
+                    )
+        except Exception as exc:
+            errors.append(f"writer-guard={type(exc).__name__}: {exc}")
+        return errors
+
+    @staticmethod
+    def _durable_engine(owner: Any) -> Any | None:
+        return getattr(getattr(owner, "_store", None), "engine", None)
+
+    def _store_model_card_artifact(
+        self, model_version: ModelVersion, model_card: ModelCard
+    ) -> None:
         if isinstance(self.artifact_store, LocalModelArtifactStore):
             self.artifact_store.save_model_card(
                 model_card,
                 artifact_uri=model_version.artifact_uri,
             )
-        else:
-            card_bytes = json.dumps(
-                model_card.to_dict(),
-                sort_keys=True,
-                separators=(",", ":"),
-                default=str,
-            ).encode()
-            record = self.artifact_store.put_artifact(
-                model_name=model_version.model_name,
-                version=model_version.version,
-                kind=ArtifactKind.MODEL_CARD,
-                data=card_bytes,
-                content_type="application/json",
-                metadata={
-                    "dataset_snapshot_id": model_version.dataset_snapshot_id,
-                    "validation_run_id": validation_run.validation_run_id,
-                },
-            )
-            if not self.artifact_store.verify(record.artifact_id):
-                raise LearningHubError("model card artifact verification failed")
-
-        return self.registry.register_model_version(model_version)
+            return
+        card_bytes = json.dumps(
+            model_card.to_dict(),
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        ).encode()
+        record = self.artifact_store.put_artifact(
+            model_name=model_version.model_name,
+            version=model_version.version,
+            kind=ArtifactKind.MODEL_CARD,
+            data=card_bytes,
+            content_type="application/json",
+            metadata={
+                "dataset_snapshot_id": model_version.dataset_snapshot_id,
+                "validation_run_id": model_card.validation_run_id,
+            },
+        )
+        if not self.artifact_store.verify(record.artifact_id):
+            raise LearningHubError("model card artifact verification failed")
 
     def register_backtest_receipt(
         self,
@@ -575,7 +824,7 @@ class LearningHubService:
 
         require_operation_feature_flag("high_risk.model.publish",
             owner=self.feature_flags,
-            engine=getattr(getattr(self.repository, "_store", None), "engine", None),
+            engine=self._durable_engine(self.repository),
             queue=self.job_queue, durable_required=self.production_required)
 
     def request_release(
@@ -748,6 +997,18 @@ class LearningHubService:
             rollback_card = self._require_model_card(model_name, rollback_target)
             if not rollback_card.is_approved:
                 raise LearningHubError("rollback target requires approved model card")
+            rollback_validation = self._require_validation_run(rollback_card.validation_run_id)
+            self._assert_validation_binding(
+                model_version=rollback_version,
+                model_card=rollback_card,
+                validation_run=rollback_validation,
+            )
+            self._assert_backtest_gate(
+                model_version=rollback_version,
+                model_card=rollback_card,
+                validation_run=rollback_validation,
+                release_type=release_type,
+            )
         else:
             rollback_version = None
 
@@ -1065,20 +1326,24 @@ class LearningHubService:
                     alias_mutations = [(released_alias, version)]
             saga = self._save_saga(saga, state=ReleaseSagaState.MODEL_STATE_APPLIED)
             with self._release_effects(saga):
-                if release_type in {ReleaseType.FULL, ReleaseType.CANARY}:
-                    # Same gate again: another process may have registered a
-                    # failed or newer receipt since the model-state step.
-                    self._release_governance_metadata(
-                        model_name=model_name,
-                        version=released_version,
-                        saga=saga,
-                        command=command,
+                # Re-read governance for every release type: the card, named approval,
+                # validation run, or backtest receipt may have changed since model state.
+                latest_governance = self._release_governance_metadata(
+                    model_name=model_name,
+                    version=released_version,
+                    saga=saga,
+                    command=command,
+                )
+                if latest_governance != governance:
+                    raise LearningHubError(
+                        f"release governance for {model_name}:{released_version} changed "
+                        "after model state was staged"
                     )
                 self._synchronize_aliases(model_name, alias_mutations)
                 self.registry.assert_release_governance(
                     model_name=model_name,
                     version=released_version,
-                    expected=governance,
+                    expected=latest_governance,
                     alias=released_alias,
                 )
             saga = self._save_saga(saga, state=ReleaseSagaState.ALIASES_APPLIED)
@@ -1169,8 +1434,14 @@ class LearningHubService:
         unknown to the runtime.
         """
 
+        model_version = self._require_model_version(model_name, version)
         model_card = self._require_model_card(model_name, version)
         validation_run = self._require_validation_run(model_card.validation_run_id)
+        self._assert_validation_binding(
+            model_version=model_version,
+            model_card=model_card,
+            validation_run=validation_run,
+        )
         if not validation_run.passed:
             raise LearningHubError(
                 f"release target {model_name}:{version} requires a passed validation run"
@@ -1183,6 +1454,37 @@ class LearningHubService:
             raise LearningHubError(
                 f"release target {model_name}:{version} requires an approved model card"
             )
+        release_type = ReleaseType(command["release_type"])
+        decision = command["decision"]
+        if release_type is ReleaseType.ROLLBACK:
+            source_card = self._require_model_card(model_name, str(command["version"]))
+            self._assert_release_authority(
+                model_card=source_card,
+                release_type=release_type,
+                requested_by=str(command["requested_by"]),
+                approved_by=str(command["approved_by"]),
+            )
+        else:
+            self._assert_release_authority(
+                model_card=model_card,
+                release_type=release_type,
+                requested_by=str(command["requested_by"]),
+                approved_by=str(command["approved_by"]),
+            )
+        card_checksum = _model_card_checksum(model_card)
+        if (
+            decision.model_name != model_name
+            or decision.to_version != version
+            or decision.dataset_snapshot_id != model_version.dataset_snapshot_id
+            or decision.feature_schema_version != model_version.feature_schema_version
+            or decision.label_version != model_version.label_version
+            or decision.model_artifact_uri != model_version.artifact_uri
+            or decision.model_card_checksum != card_checksum
+        ):
+            raise LearningHubError(
+                f"release target {model_name}:{version} model card or lineage changed "
+                "after release intent was recorded"
+            )
         metadata = {
             "release_id": saga.release_id,
             "release_revision": saga.release_revision,
@@ -1190,31 +1492,31 @@ class LearningHubService:
             "release_scope": "global",
             "requested_by": str(command["requested_by"]),
             "release_approved_by": str(command["approved_by"]),
-            "model_card_checksum": _model_card_checksum(model_card),
+            "model_card_checksum": card_checksum,
             "validation_run_id": model_card.validation_run_id,
             "validation_status": validation_run.status.value,
         }
-        if ReleaseType(command["release_type"]) in {ReleaseType.FULL, ReleaseType.CANARY}:
-            model_version = self._require_model_version(model_name, version)
+        # ROLLBACK moves the production alias, and the runtime admits that alias
+        # only on a PASSED receipt of the same identity, so it runs the gate
+        # before any alias moves; SHADOW runs it only when evidence exists.
+        backtest_receipt = self.repository.get_backtest_receipt(model_name, version)
+        if release_type in {ReleaseType.FULL, ReleaseType.CANARY, ReleaseType.ROLLBACK} or (
+            release_type is ReleaseType.SHADOW and backtest_receipt is not None
+        ):
             backtest_receipt = self._assert_backtest_gate(
                 model_version=model_version,
                 model_card=model_card,
                 validation_run=validation_run,
-                release_type=ReleaseType(command["release_type"]),
+                release_type=release_type,
             )
-            decision = command["decision"]
-            if (
-                decision.model_name != model_name
-                or decision.to_version != version
-                or decision.dataset_snapshot_id != model_version.dataset_snapshot_id
-                or decision.backtest_receipt_id != backtest_receipt.receipt_id
-            ):
-                raise LearningHubError(
-                    "backtest receipt bound to release decision was superseded or does not match target"
-                )
-        else:
-            # SHADOW and ROLLBACK retain their existing admission semantics.
-            backtest_receipt = self.repository.get_backtest_receipt(model_name, version)
+        # Every release type, rollback included, completes only on the receipt
+        # its decision recorded; the runtime refuses any other pairing.
+        if decision.backtest_receipt_id != (
+            backtest_receipt.receipt_id if backtest_receipt is not None else None
+        ):
+            raise LearningHubError(
+                "backtest receipt bound to release decision was superseded or does not match target"
+            )
         if backtest_receipt is not None:
             metadata["backtest_receipt_id"] = backtest_receipt.receipt_id
             metadata["backtest_status"] = backtest_receipt.status.value
@@ -2317,8 +2619,14 @@ class LearningHubService:
     ) -> None:
         if not approval_id:
             raise LearningHubError("release requires approval_id")
+        self._assert_validation_binding(
+            model_version=model_version,
+            model_card=model_card,
+            validation_run=validation_run,
+        )
         self._assert_release_authority(
             model_card=model_card,
+            release_type=release_type,
             requested_by=requested_by,
             approved_by=approved_by,
         )
@@ -2337,6 +2645,20 @@ class LearningHubService:
                 validation_run=validation_run,
                 release_type=release_type,
             )
+        elif release_type is ReleaseType.SHADOW:
+            if (
+                self.repository.get_backtest_receipt(
+                    model_version.model_name,
+                    model_version.version,
+                )
+                is not None
+            ):
+                self._assert_backtest_gate(
+                    model_version=model_version,
+                    model_card=model_card,
+                    validation_run=validation_run,
+                    release_type=release_type,
+                )
 
     def _assert_backtest_gate(
         self,
@@ -2420,6 +2742,7 @@ class LearningHubService:
     def _assert_release_authority(
         *,
         model_card: ModelCard,
+        release_type: ReleaseType = ReleaseType.FULL,
         requested_by: str,
         approved_by: str,
     ) -> None:
@@ -2428,8 +2751,10 @@ class LearningHubService:
         ``requested_by`` is the authenticated caller (the API layer refuses to
         take it from the request body) and ``approved_by`` must name an approver
         already recorded on the model card in a governance role. Self-review is
-        rejected, so a single identity can never both request and approve a
-        production release.
+        rejected for human governance roles and all Tier 2 releases
+        (CANARY/FULL/ROLLBACK). SHADOW releases additionally allow the
+        ``automated-validation-gate`` role, mirroring
+        ``models.model_ready.contracts.require_approval_document``.
         """
 
         requester = str(requested_by or "").strip()
@@ -2438,12 +2763,35 @@ class LearningHubService:
             raise LearningHubError("release requires an authenticated requested_by actor")
         if not approver:
             raise LearningHubError("release requires an approved_by actor")
-        if requester == approver:
-            raise LearningHubError("model release self-review is prohibited")
         approvals = [
             approval for approval in model_card.approvals if approval.decision == "approved"
         ]
         matching = [approval for approval in approvals if approval.approver == approver]
+        if release_type is ReleaseType.SHADOW:
+            if not matching:
+                if requester == approver:
+                    raise LearningHubSelfReviewError("model release self-review is prohibited")
+                raise LearningHubError(
+                    f"approved_by {approver!r} does not match a recorded model card approval"
+                )
+            has_automated_gate = any(
+                approval.role == _SHADOW_AUTOMATED_APPROVAL_ROLE for approval in matching
+            )
+            has_governance_role = any(
+                approval.role in _GOVERNANCE_APPROVAL_ROLES for approval in matching
+            )
+            if not (has_automated_gate or has_governance_role):
+                raise LearningHubError(
+                    f"model card approval by {approver!r} is not held in a governance role "
+                    + " or ".join(
+                        sorted((*_GOVERNANCE_APPROVAL_ROLES, _SHADOW_AUTOMATED_APPROVAL_ROLE))
+                    )
+                )
+            if not has_automated_gate and requester == approver:
+                raise LearningHubSelfReviewError("model release self-review is prohibited")
+            return
+        if requester == approver:
+            raise LearningHubSelfReviewError("model release self-review is prohibited")
         if not matching:
             raise LearningHubError(
                 f"approved_by {approver!r} does not match a recorded model card approval"

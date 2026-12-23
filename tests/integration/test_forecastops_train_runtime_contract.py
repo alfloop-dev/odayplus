@@ -58,16 +58,24 @@ from product_ops.modeling.storage import LoadedModelReadyRows, ModelReadyDataErr
 NOW = datetime(2026, 7, 24, 10, 0, tzinfo=UTC)
 
 
+@pytest.mark.parametrize(
+    "training_view_version",
+    ("forecast-training-view-v2", MODEL_SPECS["forecastops"].expected_view_version),
+    ids=("registered-before-view-upgrade", "current-view"),
+)
 def test_forecast_training_artifact_loads_and_scores_through_runtime(
-    tmp_path: Path,
+    tmp_path: Path, training_view_version: str,
 ) -> None:
+    """The installed view version is not the feature schema a model is bound to."""
     spec = MODEL_SPECS["forecastops"]
+    assert spec.expected_view_version != spec.feature_schema_version
     service = LearningHubService()
     artifacts = InMemoryArtifactStore()
     snapshot = service.register_dataset_snapshot(
-        _forecast_training_records(),
+        _forecast_training_records(view_version=training_view_version),
         dataset_snapshot_id="forecast-training-view-live-20260724",
     )
+    assert snapshot.view_versions == {"forecast_training_view": training_view_version}
     feature_artifact = FeaturePipelineRunner(
         repository=service.repository,
         artifact_store=artifacts,
@@ -639,13 +647,13 @@ class _UnexpectedRuntime:
         raise AssertionError("runtime must not be called for invalid live inputs")
 
 
-def _forecast_training_records() -> list[dict[str, object]]:
+def _forecast_training_records(*, view_version: str) -> list[dict[str, object]]:
     rows = expand_forecast_horizon_rows(_forecast_daily_rows(days=210))
     training_as_of_time = max(row["label_maturity_time"] for row in rows)
     return [
         {
             "view_name": "forecast_training_view",
-            "view_version": FORECASTOPS_FEATURE_SCHEMA_ID,
+            "view_version": view_version,
             "entity_id": row["entity_id"],
             "feature_snapshot_time": row["feature_snapshot_time"].isoformat(),
             "prediction_origin_time": row["prediction_origin_time"].isoformat(),
@@ -687,7 +695,7 @@ def _forecast_daily_rows(
         records.append(
             {
                 "view_name": "forecast_training_view",
-                "view_version": FORECASTOPS_FEATURE_SCHEMA_ID,
+                "view_version": MODEL_SPECS["forecastops"].expected_view_version,
                 "entity_id": f"{tenant_id}:{store_id}:{business_date}",
                 "date": business_date,
                 "feature_snapshot_time": feature_snapshot_time,
