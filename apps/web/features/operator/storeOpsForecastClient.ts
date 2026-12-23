@@ -1,4 +1,5 @@
 import type { RootCauseCategory } from "@oday-plus/domain-types";
+import { isDataProvenance, type DataProvenance } from "./avm/avmDealRoomClient";
 import { payloadContainsSeedData } from "./operatorDataMode";
 import type { OperationalDimensionDefinition, OperationalDimensionKey } from "./types";
 
@@ -197,7 +198,9 @@ export type RecordedForecast = {
   siteScoreGapRatio: number; trajectoryClass: string;
   turningPointIndex: TurningPointOutput; turningPointCalibratedProbability: TurningPointOutput;
   metricValue?: number | null; metricNumerator?: number | null; metricDenominator?: number | null;
-  sourceEventIds?: string[]; dataProvenance?: string | null; modelTrained?: boolean;
+  /** `dataProvenance` is the word submitted with the source; only `sourceClassification` is the server's own. */
+  sourceEventIds?: string[]; dataProvenance?: string | null; sourceClassification?: DataProvenance;
+  modelTrained?: boolean;
   calculationDetails?: Record<string, unknown>;
   predictionOriginTime: string; scoredAt: string; featureVersion: string; sourceSnapshotIds: string[];
   dataQualityScore: number | null; dataStalenessDays: number | null;
@@ -458,6 +461,7 @@ function isRecordedForecast(value: unknown): value is RecordedForecast {
   if (value.metricDenominator !== undefined && !nullableFinite(value.metricDenominator)) return false;
   if (value.sourceEventIds !== undefined && !(Array.isArray(value.sourceEventIds) && value.sourceEventIds.every(text))) return false;
   if (value.dataProvenance !== undefined && !nullableText(value.dataProvenance)) return false;
+  if (value.sourceClassification !== undefined && !isDataProvenance(value.sourceClassification)) return false;
   if (value.modelTrained !== undefined && typeof value.modelTrained !== "boolean") return false;
   if (value.calculationDetails !== undefined && !object(value.calculationDetails)) return false;
   const policy = value.policy;
@@ -667,6 +671,17 @@ function csvCell(value: string | number | null): string {
   return '"' + safe.replaceAll('"', '""') + '"';
 }
 
+/** Same column names and values as the server's report CSV, so the two files cannot disagree. */
+const provenanceColumns = [
+  "data_provenance_business", "data_provenance_external", "data_provenance_basis", "data_provenance_reason",
+  "data_provenance_recorded",
+] as const;
+function provenanceCells(forecast: RecordedForecast): (string | null)[] {
+  const source = forecast.sourceClassification;
+  return [source?.businessData ?? null, source?.externalData ?? null, source?.classificationBasis ?? null,
+    source?.reasonCode ?? null, forecast.dataProvenance ?? forecast.producerBinding?.dataProvenance ?? null];
+}
+
 /** Only the four displayed rows and their displayed source identities. */
 export function visibleForecastCsv(forecast: RecordedForecast, storeId: string): string {
   const quality = recordedQualityAtRun(forecast);
@@ -688,7 +703,7 @@ export function visibleForecastCsv(forecast: RecordedForecast, storeId: string):
       "numerator_label", "numerator_unit", "denominator_label", "denominator_unit", "observed_unit",
       "forecast_output_id", "prediction_run_id", "feature_version", "policy_version_id",
       "prediction_origin_time", "scored_at", "source_snapshot_ids", "source_event_ids",
-      "data_provenance", "model_trained", "data_quality_score", "data_staleness_days",
+      ...provenanceColumns, "model_trained", "data_quality_score", "data_staleness_days",
       "producer_kind", "producer_name", "producer_version", "producer_engine",
       "feature_snapshot_time", "quality_guard_state_at_run", "quality_evaluated_at", "quality_max_staleness_days",
       "quality_violated_at_run", "quality_on_violation", "actual_alert_level_at_run",
@@ -721,7 +736,8 @@ export function visibleForecastCsv(forecast: RecordedForecast, storeId: string):
       prediction_origin_time: forecast.predictionOriginTime, scored_at: forecast.scoredAt,
       source_snapshot_ids: forecast.sourceSnapshotIds.join(";"),
       source_event_ids: (forecast.sourceEventIds ?? producer?.sourceEventIds ?? []).join(";"),
-      data_provenance: forecast.dataProvenance ?? producer?.dataProvenance ?? null, model_trained: "false",
+      ...Object.fromEntries(provenanceCells(forecast).map((value, index) => [provenanceColumns[index], value])),
+      model_trained: "false",
       data_quality_score: forecast.dataQualityScore, data_staleness_days: forecast.dataStalenessDays,
       producer_kind: producer?.producerKind ?? null, producer_name: producer?.producerName ?? null,
       producer_version: producer?.producerVersion ?? null, producer_engine: producer?.engine ?? null,
@@ -757,7 +773,6 @@ export function visibleForecastCsv(forecast: RecordedForecast, storeId: string):
     const metricNumerator = forecast.metricNumerator ?? forecast.actualRevenue;
     const metricDenominator = forecast.metricDenominator ?? forecast.siteScoreBaselineP50;
     const sourceEventIds = forecast.sourceEventIds ?? producer?.sourceEventIds ?? [];
-    const dataProvenance = forecast.dataProvenance ?? producer?.dataProvenance ?? null;
     const modelTrained = forecast.modelTrained ?? (model !== null);
     const rows: (string | number | null)[][] = [[
       "store_id", "horizon_weeks", "p10", "p50", "p90",
@@ -766,7 +781,7 @@ export function visibleForecastCsv(forecast: RecordedForecast, storeId: string):
       "metric_value_unit", "forecast_unit", "target_metric", "dimension_label", "light_dimension", "observation_window",
       "forecast_output_id", "prediction_run_id", "feature_version", "policy_version_id",
       "prediction_origin_time", "scored_at", "source_snapshot_ids", "source_event_ids",
-      "data_provenance", "model_trained", "data_quality_score", "data_staleness_days",
+      ...provenanceColumns, "model_trained", "data_quality_score", "data_staleness_days",
       "producer_kind", "producer_name", "producer_version",
       "model_id", "model_name", "model_version", "model_stage", "model_engine",
       "artifact_sha256", "dataset_snapshot_id", "feature_schema_version", "label_version", "registry_version",
@@ -783,7 +798,7 @@ export function visibleForecastCsv(forecast: RecordedForecast, storeId: string):
       forecast.forecastOutputId, forecast.predictionRunId, forecast.featureVersion, forecast.policy.versionId,
       forecast.predictionOriginTime, forecast.scoredAt,
       forecast.sourceSnapshotIds.join(";"), sourceEventIds.join(";"),
-      dataProvenance, String(modelTrained), forecast.dataQualityScore, forecast.dataStalenessDays,
+      ...provenanceCells(forecast), String(modelTrained), forecast.dataQualityScore, forecast.dataStalenessDays,
       producer?.producerKind ?? null, producer?.producerName ?? null, producer?.producerVersion ?? null,
       model?.model_id ?? null, model?.model_name ?? null, model?.model_version ?? null,
       model?.model_stage ?? null, model?.model_engine ?? producer?.engine ?? null,
@@ -812,7 +827,7 @@ export function visibleForecastCsv(forecast: RecordedForecast, storeId: string):
     "feature_snapshot_time", "quality_guard_state_at_run", "quality_evaluated_at", "quality_max_staleness_days",
     "quality_violated_at_run", "quality_on_violation", "actual_alert_level_at_run", "threshold_alert_level_at_run", "alert_reason_code",
     "target_metric", "dimension_label", "light_dimension", "forecast_unit", "denominator_label", "observation_window",
-    "metric_value_unit",
+    "metric_value_unit", ...provenanceColumns,
   ], ...forecast.bands.map(band => [
     storeId, band.horizonWeeks, band.p10, band.p50, band.p90, forecast.actualRevenue, forecast.siteScoreBaselineP50,
     forecast.forecastOutputId, forecast.predictionRunId, model?.model_id ?? null, model?.model_version ?? null,
@@ -832,7 +847,7 @@ export function visibleForecastCsv(forecast: RecordedForecast, storeId: string):
     saved?.thresholdAlertLevel ?? null, saved?.alertReasonCode ?? null,
     forecast.targetMetric, spec?.label ?? null, spec?.lightDimension ?? null,
     spec?.unit ?? null, spec?.denominatorLabel ?? null, spec?.window ?? null,
-    spec?.metricValueUnit ?? null,
+    spec?.metricValueUnit ?? null, ...provenanceCells(forecast),
   ])];
   return "\uFEFF" + rows.map(row => row.map(csvCell).join(",")).join("\r\n") + "\r\n";
 }

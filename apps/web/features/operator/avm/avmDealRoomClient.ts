@@ -42,7 +42,9 @@ export function parseContext(value: unknown): Context {
   if (!object(value) || !text(value.subjectId) || !text(value.tenantId) || typeof value.contextKey !== "string" || !hash.test(value.contextKey) || typeof value.canCreate !== "boolean") invalid();
   return value as Context;
 }
-function provenance(value: unknown): value is DataProvenance {
+export const provenanceText = (value: DataProvenance) =>
+  `business=${value.businessData}、external=${value.externalData}（依據 ${value.classificationBasis}${value.reasonCode ? `；原因 ${value.reasonCode}` : ""}）`;
+export function isDataProvenance(value: unknown): value is DataProvenance {
   if (!object(value) || !["SIMULATED", "live_observed", "unknown"].includes(String(value.businessData))
     || !["external_observed", "unknown"].includes(String(value.externalData)) || !text(value.classificationBasis)
     || !Array.isArray(value.sourceSnapshotIds) || !value.sourceSnapshotIds.every(text)) return false;
@@ -86,7 +88,7 @@ function parseRow(value: unknown): Row {
 export function parseDetail(value: unknown, caseId: string): Detail {
   const base = parseRow(value);
   if (!object(value) || base.case.case_id !== caseId || !Array.isArray(value.reportHistory)
-    || !Array.isArray(value.sourceSnapshotIds) || !value.sourceSnapshotIds.every(text) || !provenance(value.dataProvenance) || !Array.isArray(value.exports)
+    || !Array.isArray(value.sourceSnapshotIds) || !value.sourceSnapshotIds.every(text) || !isDataProvenance(value.dataProvenance) || !Array.isArray(value.exports)
     || !object(value.attachmentProvider) || typeof value.attachmentProvider.available !== "boolean"
     || (value.attachmentProvider.available ? value.attachmentProvider.reasonCode !== null : !text(value.attachmentProvider.reasonCode))) invalid();
   const providerAvailable = (value.attachmentProvider as { available: boolean }).available;
@@ -118,7 +120,7 @@ export function parseDetail(value: unknown, caseId: string): Detail {
     || row.artifact !== null && (!object(row.artifact) || row.artifact.exportId !== row.export_id
       || typeof row.artifact.sha256 !== "string" || !hash.test(row.artifact.sha256)
       || !Number.isInteger(row.artifact.bytes) || (row.artifact.bytes as number) < 1 || !text(row.artifact.filename)
-      || row.artifact.dataProvenance !== undefined && row.artifact.dataProvenance !== null && !provenance(row.artifact.dataProvenance)))) invalid();
+      || row.artifact.dataProvenance !== undefined && row.artifact.dataProvenance !== null && !isDataProvenance(row.artifact.dataProvenance)))) invalid();
   return { ...value, ...base, attachments: parsedAttachments } as unknown as Detail;
 }
 export function createAVMDealRoomClient(current: () => boolean, fetcher: typeof fetch = fetch) {

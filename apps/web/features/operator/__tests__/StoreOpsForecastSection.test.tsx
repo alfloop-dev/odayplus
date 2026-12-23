@@ -84,6 +84,9 @@ function forecast(): RecordedForecast {
   } as unknown as RecordedForecast);
 }
 
+const SIMULATED_SOURCE = { businessData: "SIMULATED", externalData: "unknown", classificationBasis: "recorded_metadata",
+  reasonCode: "FORECAST_SOURCE_DATA_PROVENANCE_NOT_RECORDED_PARTIAL", sourceSnapshotIds: ["pos-owned"] } as const;
+
 function envelope() {
   return {
     issue: { id: ISSUE, storeId: STORE, source: "forecastOps", sourceRef: { kind: "forecastops.alert", id: "alert-owned" } },
@@ -709,6 +712,7 @@ describe("W28 four operational dimensions in Forecast client, view, and CSV", ()
     data.bands = [];
     data.sourceEventIds = [`sim-${metric}-1`];
     data.dataProvenance = "SIMULATED";
+    data.sourceClassification = { ...SIMULATED_SOURCE, sourceSnapshotIds: ["pos-owned"] };
     data.modelTrained = false;
     data.modelBinding = null;
     data.producerBinding = {
@@ -754,9 +758,9 @@ describe("W28 four operational dimensions in Forecast client, view, and CSV", ()
     expect(csv).not.toContain('"sitescore_baseline_p50"');
     expect(csv).not.toContain('"sitescore_gap_ratio"');
     expect(csv).toContain('"metric_value","metric_numerator","metric_denominator"');
-    expect(csv).toContain('"source_event_ids","data_provenance","model_trained"');
+    expect(csv).toContain('"source_event_ids","data_provenance_business","data_provenance_external","data_provenance_basis","data_provenance_reason","data_provenance_recorded","model_trained"');
     expect(csv).toContain(`"${val}","${num}","${den}"`);
-    expect(csv).toContain(`"sim-${metric}-1","SIMULATED","false"`);
+    expect(csv).toContain(`"sim-${metric}-1","SIMULATED","unknown","recorded_metadata","${SIMULATED_SOURCE.reasonCode}","SIMULATED","false"`);
     const cells = csv.replace(/^\uFEFF/, "").trimEnd().split("\r\n").map(line => line.slice(1, -1).split('\",\"'));
     expect(cells).toHaveLength(2);
     expect(cells[0]).not.toContain("horizon_weeks");
@@ -890,6 +894,7 @@ describe("W28 observed window raw source events (detail view and CSV share one r
     data.modelBinding = null;
     data.modelTrained = false;
     data.dataProvenance = "SIMULATED";
+    data.sourceClassification = { ...SIMULATED_SOURCE, sourceSnapshotIds: ["pos-owned"] };
     data.metricNumerator = 250; data.metricDenominator = 1000; data.metricValue = 0.25;
     data.producerBinding = {
       producerKind: "operational_event_rule", engine: "operational_event_producer",
@@ -909,6 +914,41 @@ describe("W28 observed window raw source events (detail view and CSV share one r
     value_kind: "observed_window", source_events: sourceEvents,
     machine_ids: ["M-1", "M-2"], fault_codes: ["E-502"],
   };
+
+  it.each([
+    ["unknown", "unrecorded", "來源型態：unknown；來源自述 REAL，未經伺服器核對（未訓練模型）"],
+    ["SIMULATED", "declared_simulated_namespace", "來源型態：SIMULATED；來源自述 REAL，未經伺服器核對（未訓練模型）"],
+  ] as const)("shows a submitted REAL as an unverified claim beside the report's %s classification", async (business, basis, copy) => {
+    const value = observedDowntime(recordedDetails);
+    const data = value.forecast.data;
+    data.dataProvenance = "REAL"; data.producerBinding!.dataProvenance = "REAL";
+    data.sourceClassification = { businessData: business, externalData: "unknown", classificationBasis: basis,
+      reasonCode: "SOURCE_DATA_PROVENANCE_CLAIM_UNVERIFIED", sourceSnapshotIds: ["pos-owned"] };
+    const parsed = parseCurrentForecast(value, ISSUE, STORE);
+    if (parsed.state !== "ready") throw new Error("Expected observed payload to parse");
+    const cells = visibleForecastCsv(parsed.forecast, STORE).replace(/^\uFEFF/, "").trimEnd().split("\r\n")
+      .map(line => line.slice(1, -1).split('","'));
+    const row = Object.fromEntries(cells[0].map((key, index) => [key, cells[1][index]]));
+    expect(row).toMatchObject({ data_provenance_business: business, data_provenance_external: "unknown",
+      data_provenance_basis: basis, data_provenance_reason: "SOURCE_DATA_PROVENANCE_CLAIM_UNVERIFIED",
+      data_provenance_recorded: "REAL" });
+
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(reply(value)));
+    const owner = ownerLease();
+    render(<StoreOpsForecastSection scopeKey="owner-a" issueId={ISSUE} storeId={STORE} roleId="ops-lead" createAuthenticatedReadGuard={owner.capture} />);
+    expect(await screen.findByText(text => text.includes(copy))).toBeVisible();
+    expect(screen.queryByText(/來源型態：REAL/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByText("版本與來源"));
+    expect(screen.getByTestId("forecast-source-classification")).toHaveTextContent(
+      `business=${business}、external=unknown（依據 ${basis}；原因 SOURCE_DATA_PROVENANCE_CLAIM_UNVERIFIED）`);
+  });
+
+  it("rejects a source classification that is unknown without a reason", () => {
+    const value = observedDowntime(recordedDetails);
+    value.forecast.data.sourceClassification = { businessData: "unknown", externalData: "unknown",
+      classificationBasis: "unrecorded", reasonCode: null, sourceSnapshotIds: [] };
+    expect(parseCurrentForecast(value, ISSUE, STORE).state).toBe("error");
+  });
 
   it("shows each included raw event and exports the same rows after the window row", async () => {
     const value = observedDowntime(recordedDetails);

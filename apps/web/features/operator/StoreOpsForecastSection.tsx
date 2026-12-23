@@ -3,6 +3,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { DataStatusBadge, Table, type TableColumnSpec } from "@oday-plus/ui";
 import { Button, StatusBadge } from "./components";
+import { provenanceText } from "./avm/avmDealRoomClient";
 import { operatorSecurityHeaders } from "./operatorSecurityHeaders";
 import {
   downloadRecordedForecastReport, isObservedWindow, observedCalculation, operationalDimensionSpec,
@@ -277,7 +278,11 @@ export function StoreOpsForecastView({ read, storeId, showQuality = true }: { re
   const numerator = forecast ? (forecast.metricNumerator ?? forecast.actualRevenue) : 0;
   const denominator = forecast ? (forecast.metricDenominator ?? forecast.siteScoreBaselineP50) : null;
   const metricVal = forecast ? (forecast.metricValue ?? forecast.siteScoreGapRatio) : 0;
-  const dataProvenance = forecast?.dataProvenance ?? forecast?.producerBinding?.dataProvenance ?? "未提供";
+  const claimed = forecast?.dataProvenance ?? forecast?.producerBinding?.dataProvenance ?? null;
+  const classified = forecast?.sourceClassification?.businessData ?? "未提供";
+  // The server's classification leads; a differing submitted word is only a claim.
+  const dataProvenance = claimed === null || claimed === classified
+    ? classified : `${classified}；來源自述 ${claimed}，未經伺服器核對`;
   const sourceEventIds = forecast?.sourceEventIds ?? forecast?.producerBinding?.sourceEventIds ?? [];
   const observationColumns: TableColumnSpec<{ id: string }>[] = [
     { id: "windowStart", header: "觀測窗起", render: () => observationWindow?.start ?? "未提供" },
@@ -409,12 +414,16 @@ export function StoreOpsForecastView({ read, storeId, showQuality = true }: { re
             </> : forecast.producerBinding ? <>
               <dt>計算來源</dt><dd>{forecast.producerBinding.producerKind}（{forecast.producerBinding.engine}）</dd>
               <dt>產生器／版本</dt><dd>{forecast.producerBinding.producerName}／{forecast.producerBinding.producerVersion}</dd>
-              <dt>資料來源型態</dt><dd>{dataProvenance}</dd>
+              <dt>來源自述（未核對）</dt><dd>{claimed ?? "未提供"}</dd>
               <dt>模型訓練狀態</dt><dd>未訓練模型（規則計算）</dd>
               <dt>原始事件</dt><dd>{sourceEventIds.join("、")}</dd>
             </> : null}
             <dt>特徵版本</dt><dd>{forecast.featureVersion}</dd>
             <dt>告警政策</dt><dd>{forecast.policy.id}／{forecast.policy.version}／{forecast.policy.versionId}</dd>
+            <dt>資料來源分類（與報告相同）</dt>
+            <dd data-testid="forecast-source-classification">
+              {forecast.sourceClassification ? provenanceText(forecast.sourceClassification) : "未提供"}
+            </dd>
             <dt>來源快照</dt><dd>{forecast.sourceSnapshotIds.join("、")}</dd>
           </dl>
         </details>

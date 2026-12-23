@@ -1,11 +1,12 @@
 """Shared fail-closed report data provenance classifier.
 
 An observed classification (``live_observed`` / ``external_observed``) is only
-ever taken from provenance a producer recorded. Snapshot ids can be typed by
-whoever opens a case, so an id that merely looks observed proves nothing: it
-stays ``unknown`` with a reason. A simulated id prefix is honoured because it
-can only lower the claim. Model execution mode (e.g. poc, production_oss,
-model_stage) never establishes data provenance.
+ever taken from provenance the server verified (``recorded_provenance``).
+Snapshot ids and request-body words can be typed by any caller, so one that
+merely looks observed proves nothing: it only selects the reason code. A
+simulated id prefix is honoured because it can only lower the claim, and it is
+never overridden by an observed record. Model execution mode (e.g. poc,
+production_oss, model_stage) never establishes data provenance.
 """
 from __future__ import annotations
 
@@ -15,7 +16,7 @@ from typing import Any
 _BUSINESS_VALUES = frozenset({"SIMULATED", "live_observed", "unknown"})
 _EXTERNAL_VALUES = frozenset({"external_observed", "unknown"})
 
-_SIMULATED_PREFIXES = ("sim-unified-", "simulated:")
+_SIMULATED_PREFIXES = ("sim-", "simulated:")
 # Unverified claims: they select the reason code, never an observed value.
 _EXTERNAL_CLAIM_PREFIXES = ("emgi:", "external-observed:", "external_observed:")
 _LIVE_CLAIM_PREFIXES = ("live-observed:", "live_observed:")
@@ -43,9 +44,14 @@ def classify_report_provenance(
     source_snapshot_ids: Sequence[str],
     dataset_snapshot_id: str | None = None,
     recorded_provenance: Mapping[str, Any] | None = None,
+    unverified_observed_claim: bool = False,
     unrecorded_reason_code: str = "SOURCE_DATA_PROVENANCE_NOT_RECORDED",
 ) -> dict[str, Any]:
-    """Classify business and external data provenance; observed needs a producer record."""
+    """Classify business and external data provenance; observed needs a verified record.
+
+    ``unverified_observed_claim`` says the caller itself called the business data
+    real. It never changes the classification, only the reason given for it.
+    """
     cleaned_ids = _clean_ids(source_snapshot_ids)
     record = recorded_provenance if isinstance(recorded_provenance, Mapping) else {}
     raw_business = record.get("businessData", record.get("business_data"))
@@ -60,6 +66,11 @@ def classify_report_provenance(
     live_claims = [item for item in business_ids if _has_prefix(item, _LIVE_CLAIM_PREFIXES)]
     declared_simulated = bool(simulated) and len(simulated) == len(business_ids)
 
+    # A record cannot call data observed while its own ids say it is simulated.
+    contradicted = recorded_business == "live_observed" and bool(simulated)
+    if contradicted:
+        recorded_business = "unknown"
+
     business_data = recorded_business or ("SIMULATED" if declared_simulated else "unknown")
     external_data = recorded_external or "unknown"
 
@@ -72,18 +83,20 @@ def classify_report_provenance(
 
     reason_code: str | None = None
     if business_data == "unknown":
-        if recorded_business is not None:
+        if contradicted:
+            reason_code = "SOURCE_DATA_PROVENANCE_AMBIGUOUS"
+        elif recorded_business is not None:
             reason_code = unrecorded_reason_code
         elif simulated:
             reason_code = "SOURCE_DATA_PROVENANCE_AMBIGUOUS"
-        elif live_claims or (external_claims and recorded_external is None):
+        elif unverified_observed_claim or live_claims or (external_claims and recorded_external is None):
             reason_code = "SOURCE_DATA_PROVENANCE_CLAIM_UNVERIFIED"
         else:
             reason_code = unrecorded_reason_code
     elif external_data == "unknown":
         reason_code = (
             "SOURCE_DATA_PROVENANCE_CLAIM_UNVERIFIED"
-            if external_claims and recorded_external is None
+            if unverified_observed_claim or (external_claims and recorded_external is None)
             else f"{unrecorded_reason_code}_PARTIAL"
         )
 

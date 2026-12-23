@@ -132,6 +132,31 @@ def _producer_binding(output: ForecastOutput) -> dict[str, Any] | None:
     }
 
 
+# The event word comes from the job request body and nothing on the server
+# verifies it, so REAL is a claim and never classifies data as observed.
+_UNVERIFIED_REAL = "REAL"
+
+
+def _source_classification(
+    recorded: str | None, source_snapshot_ids: list[str], dataset_snapshot_id: str | None,
+) -> dict[str, Any]:
+    """The one source classification the screen, API and every report format share."""
+    claimed_real = recorded == _UNVERIFIED_REAL
+    if recorded is None or claimed_real:
+        record = None
+    else:
+        record = {"businessData": "SIMULATED" if recorded == "SIMULATED" else "unknown"}
+    return classify_report_provenance(
+        source_snapshot_ids=source_snapshot_ids,
+        dataset_snapshot_id=dataset_snapshot_id,
+        recorded_provenance=record,
+        unverified_observed_claim=claimed_real,
+        unrecorded_reason_code="FORECAST_SOURCE_DATA_PROVENANCE_UNCLASSIFIED"
+        if record is not None and recorded != "SIMULATED"
+        else "FORECAST_SOURCE_DATA_PROVENANCE_NOT_RECORDED",
+    )
+
+
 def _matches_alert(alert: Alert, output: ForecastOutput) -> bool:
     evidence = alert.evidence_json
     if not isinstance(evidence, dict):
@@ -653,6 +678,7 @@ def recorded_alert_forecast(
     details = output.calculation_details if isinstance(output.calculation_details, dict) else {}
     window_start = details.get("window_start") if observed else None
     window_end = details.get("window_end") if observed else None
+    source_snapshot_ids = list(output.source_snapshot_ids)
     result.update(status="recorded", reason=None, data={
         "alertId": alert.alert_id, "forecastOutputId": output.forecast_output_id,
         "predictionRunId": output.prediction_run_id, "forecastVersion": output.forecast_version,
@@ -684,6 +710,10 @@ def recorded_alert_forecast(
         ),
         "sourceEventIds": list(output.source_event_ids),
         "dataProvenance": output.data_provenance,
+        "sourceClassification": _source_classification(
+            output.data_provenance or (producer_binding or {}).get("dataProvenance"),
+            source_snapshot_ids, (binding or {}).get("dataset_snapshot_id"),
+        ),
         "modelTrained": binding is not None,
         "calculationDetails": dict(output.calculation_details),
         "trajectoryClass": output.trajectory_class,
@@ -693,7 +723,7 @@ def recorded_alert_forecast(
         ),
         "predictionOriginTime": output.prediction_origin_time.isoformat(),
         "scoredAt": output.scored_at.isoformat(), "featureVersion": output.feature_version,
-        "sourceSnapshotIds": list(output.source_snapshot_ids),
+        "sourceSnapshotIds": source_snapshot_ids,
         "dataQualityScore": output.data_quality_score,
         "dataStalenessDays": output.data_staleness_days,
         "featureSnapshotTime": run.feature_snapshot_time.isoformat(),
@@ -709,10 +739,6 @@ def recorded_alert_forecast(
     return result
 
 
-# Provenance words the event producer records, in the report classifier's terms.
-_RECORDED_BUSINESS_PROVENANCE = {"SIMULATED": "SIMULATED", "REAL": "live_observed"}
-
-
 def build_forecast_report_document(forecast_envelope: Mapping[str, Any]) -> dict[str, Any]:
     """The verified forecast read itself, plus provenance and limitations.
 
@@ -721,20 +747,18 @@ def build_forecast_report_document(forecast_envelope: Mapping[str, Any]) -> dict
     """
     if forecast_envelope.get("status") != "recorded" or not isinstance(forecast_envelope.get("data"), dict):
         raise ValueError("FORECAST_REPORT_UNAVAILABLE")
-    data = forecast_envelope["data"]
+    data = dict(forecast_envelope["data"])
+    # The classification the screen shows, not a second one computed here.
+    provenance = data.pop("sourceClassification")
     recorded = data["dataProvenance"] or (data["producerBinding"] or {}).get("dataProvenance")
-    unclassified = recorded is not None and recorded not in _RECORDED_BUSINESS_PROVENANCE
-    provenance = classify_report_provenance(
-        source_snapshot_ids=data["sourceSnapshotIds"],
-        dataset_snapshot_id=(data["modelBinding"] or {}).get("dataset_snapshot_id"),
-        recorded_provenance=None if recorded is None else {
-            "businessData": _RECORDED_BUSINESS_PROVENANCE.get(recorded, "unknown")},
-        unrecorded_reason_code="FORECAST_SOURCE_DATA_PROVENANCE_UNCLASSIFIED" if unclassified
-        else "FORECAST_SOURCE_DATA_PROVENANCE_NOT_RECORDED",
-    )
     limitations = [
         "Model stage or execution engine does not establish SIMULATED or external observed data provenance.",
     ]
+    if recorded == _UNVERIFIED_REAL:
+        limitations.append(
+            "REAL is the word submitted with the events, not a server-verified source; "
+            "it does not establish observed data provenance."
+        )
     if data["valueKind"] == OBSERVED_WINDOW_VALUE_KIND:
         limitations.append("This is one observed window from an untrained event rule, not a forecast.")
     limitations.append(
@@ -805,6 +829,7 @@ def _report_rows(document: dict[str, Any]) -> list[dict[str, Any]]:
         "data_provenance_business": provenance["businessData"],
         "data_provenance_external": provenance["externalData"],
         "data_provenance_basis": provenance["classificationBasis"],
+        "data_provenance_reason": provenance["reasonCode"],
     }
     summary = {
         **identity,

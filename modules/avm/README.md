@@ -43,13 +43,20 @@ calculation path is created here.
 Data provenance (`businessData`, `externalData`) comes from the shared fail-closed
 classifier (`modules/opsboard/audit/application/report_provenance.py`):
 
-- `live_observed` / `external_observed` require provenance recorded by a producer.
+- `live_observed` / `external_observed` require provenance the server verified.
   The native AVM case records none and its `source_snapshot_ids` are typed by the
   case creator, so an AVM report currently never says observed. Ids that merely
   look observed (`live-observed:`, `external-observed:`, `emgi:`) stay **unknown**
   with `SOURCE_DATA_PROVENANCE_CLAIM_UNVERIFIED`.
-- `SIMULATED` is also accepted from a `sim-unified-`/`simulated:` id prefix, since
+- Store Ops Forecast events arrive in the `POST /jobs` body, so their `REAL` word is a
+  caller claim that no server source binding verifies. It never says observed: the
+  data stays unknown (`SOURCE_DATA_PROVENANCE_CLAIM_UNVERIFIED`), or `SIMULATED` when
+  all its ids are simulated. The word itself is kept as `recordedDataProvenance`.
+  No Forecast producer records verified provenance today, so none says observed.
+- `SIMULATED` is also accepted from a `sim-`/`simulated:` id prefix, since
   that can only lower the claim (`classificationBasis: declared_simulated_namespace`).
+  A verified observed record with any simulated id is unknown
+  (`SOURCE_DATA_PROVENANCE_AMBIGUOUS`).
   Simulated ids mixed with other business ids are unknown
   (`SOURCE_DATA_PROVENANCE_AMBIGUOUS`).
 - Other ids stay unknown (`AVM_SOURCE_DATA_PROVENANCE_NOT_RECORDED`); model
@@ -58,6 +65,11 @@ classifier (`modules/opsboard/audit/application/report_provenance.py`):
 The case detail returns this result as `dataProvenance`; an export retains that same
 value in its JSON (hence CSV/PDF) and lists it under `exports[].artifact.dataProvenance`,
 which is what the DataRoom screen shows. Exports retained before this field list `null`.
+The Forecast evidence read returns the same classifier's result as
+`sourceClassification`, which the screen shows and its report carries as
+`dataProvenance`. A Forecast download is pinned to the output id and version on
+screen, not to the root-cause judgement: if root-cause evidence changes between the
+read and the download, the report shows the newer judgement.
 
 Attachment upload and revocation are API-only for now; the screen lists and downloads.
 Neither same-version remote readback nor a real GCS attachment has been verified.

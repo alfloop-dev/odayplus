@@ -66,7 +66,16 @@ def test_shared_report_provenance_classifier_rules():
         assert classify("simulated:pos-1", other) == (
             "unknown", "unknown", "unrecorded", "SOURCE_DATA_PROVENANCE_AMBIGUOUS")
 
-    # Only what a producer recorded can say observed, one axis at a time.
+    # An unverified claim never changes the classification, only its reason.
+    assert classify("opaque", unverified_observed_claim=True) == ("unknown", "unknown", "unrecorded", unverified)
+    assert classify("sim-eq-1", unverified_observed_claim=True) == (
+        "SIMULATED", "unknown", "declared_simulated_namespace", unverified)
+
+    # Only a server-verified record can say observed, one axis at a time, and
+    # not while the data's own ids say it is simulated.
+    for ids, dataset in ((["simulated:x"], None), (["sim-eq-1", "opaque"], None), (["opaque"], "sim-unified-v1")):
+        assert classify(*ids, dataset_snapshot_id=dataset, recorded_provenance={"businessData": "live_observed"}) == (
+            "unknown", "unknown", "recorded_metadata", "SOURCE_DATA_PROVENANCE_AMBIGUOUS")
     assert classify("opaque", recorded_provenance={"businessData": "live_observed", "externalData": "external_observed"}) == (
         "live_observed", "external_observed", "recorded_metadata", None)
     assert classify("emgi:x", recorded_provenance={"businessData": "live_observed"}) == (

@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApprovalPanel, AuditMetadata, Badge, Button, Card, Drawer, Form, PageHeader, Table, type TableColumnSpec } from "@oday-plus/ui";
-import { createAVMDealRoomClient, SupersededAVMRead, type Artifact, type Attachment, type Context, type DataProvenance, type Detail, type Report, type Row, type Receipt, type Operation, type ValuationInput, type ReportFormat } from "./avmDealRoomClient";
+import { createAVMDealRoomClient, provenanceText, SupersededAVMRead, type Artifact, type Attachment, type Context, type Detail, type Report, type Row, type Receipt, type Operation, type ValuationInput, type ReportFormat } from "./avmDealRoomClient";
 
 type Location = { caseId: string | null; selected: string | null; store: string; status: string; confidence: string; pending: boolean; room: boolean; from: string; to: string };
 function location(): Location {
@@ -14,8 +14,6 @@ function location(): Location {
     from: url.searchParams.get("from") ?? "", to: url.searchParams.get("to") ?? "" };
 }
 const number = (value: number | null | undefined) => value === null || value === undefined ? "受限或未提供" : value.toLocaleString("zh-TW");
-const provenanceText = (value: DataProvenance) =>
-  `business=${value.businessData}、external=${value.externalData}（依據 ${value.classificationBasis}${value.reasonCode ? `；原因 ${value.reasonCode}` : ""}）`;
 function Range({ report }: { report: Report }) {
   const points = [...report.lenses.flatMap((r) => [r.p10, r.p50, r.p90]), report.fair_price.p10, report.fair_price.p90,
     ...(report.reserve_price === null ? [] : [report.reserve_price]), ...(report.asking_price === null ? [] : [report.asking_price])];

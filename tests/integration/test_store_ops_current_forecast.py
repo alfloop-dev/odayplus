@@ -815,8 +815,11 @@ def _assert_report_is_the_screen_read(client, issue_id, recorded):
     from pypdf import PdfReader
 
     document = _report(client, issue_id, recorded, "json").json()
-    assert {key: document[key] for key in recorded if key != "dataProvenance"} == {
-        key: value for key, value in recorded.items() if key != "dataProvenance"}
+    renamed = {"dataProvenance", "sourceClassification"}
+    assert {key: document[key] for key in recorded if key not in renamed} == {
+        key: value for key, value in recorded.items() if key not in renamed}
+    source = recorded["sourceClassification"]
+    assert document["dataProvenance"] == source
     rows = list(csv.DictReader(io.StringIO(_report(client, issue_id, recorded, "csv").text)))
     # The shared evidence CSV writer quotes a leading "-" against formula execution.
     assert float(rows[0]["metric_value"].lstrip("'")) == recorded["metricValue"]
@@ -826,6 +829,11 @@ def _assert_report_is_the_screen_read(client, issue_id, recorded):
     assert {row["forecast_output_id"] for row in rows} == {recorded["forecastOutputId"]}
     pdf = _report(client, issue_id, recorded, "pdf").content
     text = "\n".join(page.extract_text() for page in PdfReader(io.BytesIO(pdf)).pages)
+    assert {(row["data_provenance_business"], row["data_provenance_external"], row["data_provenance_basis"],
+             row["data_provenance_reason"]) for row in rows} == {
+        (source["businessData"], source["externalData"], source["classificationBasis"], source["reasonCode"] or "")}
+    assert (f"Data provenance: business={source['businessData']}, external={source['externalData']} "
+            f"(basis={source['classificationBasis']})") in " ".join(text.split())
     assert f"({recorded['targetMetric']}): {recorded['metricValue']} ratio" in text
     return document, rows, text
 
@@ -950,24 +958,66 @@ def test_forecast_report_version_mismatch_scope_denial_and_renderer_unavailable(
     assert after_audits == before_audits
 
 
-@pytest.mark.parametrize("recorded,business,reason", [
-    ("SIMULATED", "SIMULATED", "SOURCE_DATA_PROVENANCE_CLAIM_UNVERIFIED"),
-    ("REAL", "live_observed", "SOURCE_DATA_PROVENANCE_CLAIM_UNVERIFIED"),
-    ("MIXED", "unknown", "FORECAST_SOURCE_DATA_PROVENANCE_UNCLASSIFIED"),
-])
-def test_forecast_report_provenance_uses_the_recorded_word_never_the_model_stage(
-        case, recorded, business, reason):
-    from modules.opsboard.application.store_ops_forecast import build_forecast_report_document
+UNVERIFIED = "SOURCE_DATA_PROVENANCE_CLAIM_UNVERIFIED"
 
-    envelope = _read(case).json()["forecast"]
-    envelope["data"]["dataProvenance"] = recorded
-    envelope["data"]["sourceSnapshotIds"] = ["simulated:batch", "emgi:weather"]
-    document = build_forecast_report_document(envelope)
-    assert document["recordedDataProvenance"] == recorded
-    assert document["dataProvenance"]["businessData"] == business
-    # An "emgi:" id alone is not a producer record of external observation.
-    assert document["dataProvenance"]["externalData"] == "unknown"
-    assert document["dataProvenance"]["reasonCode"] == reason
+
+@pytest.mark.parametrize("word,snapshots,business,basis,reason", [
+    # The REAL word cannot raise a simulated source, nor an unidentified one.
+    ("REAL", ["simulated:typed-by-hand"], "SIMULATED", "declared_simulated_namespace", UNVERIFIED),
+    ("REAL", ["sim-eq-snap-1", "emgi:typed-by-hand"], "SIMULATED", "declared_simulated_namespace", UNVERIFIED),
+    ("REAL", ["typed-by-hand"], "unknown", "unrecorded", UNVERIFIED),
+    ("REAL", ["live-observed:typed-by-hand"], "unknown", "unrecorded", UNVERIFIED),
+    ("REAL", ["sim-eq-snap-1", "typed-by-hand"], "unknown", "unrecorded", "SOURCE_DATA_PROVENANCE_AMBIGUOUS"),
+    # The classifier's own vocabulary is no shortcut either.
+    ("live_observed", ["typed-by-hand"], "unknown", "recorded_metadata",
+     "FORECAST_SOURCE_DATA_PROVENANCE_UNCLASSIFIED"),
+    ("SIMULATED", ["typed-by-hand"], "SIMULATED", "recorded_metadata",
+     "FORECAST_SOURCE_DATA_PROVENANCE_NOT_RECORDED_PARTIAL"),
+])
+def test_word_submitted_through_post_jobs_never_becomes_observed_on_screen_or_in_any_report(
+        case, word, snapshots, business, basis, reason):
+    """POST /jobs -> real worker handler -> evidence read -> JSON/CSV/PDF downloads."""
+    from types import SimpleNamespace
+
+    from apps.api.oday_api.main import create_app
+    from apps.worker.oday_worker.handlers import handle_forecast
+    from shared.jobs.queue import InMemoryJobQueue
+
+    queue = InMemoryJobQueue()
+    with TestClient(create_app(job_queue=queue, audit_log=case.audit)) as jobs:
+        accepted = jobs.post("/jobs", headers=_headers("ops", correlation_id="typed-real"), json={
+            "job_type": "forecast", "payload": {
+                "store_id": STORE, "prediction_origin_time": ORIGIN.isoformat(),
+                "operational_events": {"equipment_downtime": [{
+                    "event_id": "typed-event", "machine_id": "M-1",
+                    "business_date": (ORIGIN - timedelta(days=1)).date().isoformat(),
+                    "downtime_minutes": 250.0, "scheduled_minutes": 1000.0, "data_quality_score": 1.0,
+                    "source_snapshot_ids": snapshots, "data_provenance": word,
+                }]},
+            }})
+    assert accepted.status_code == 202, accepted.text
+    job = queue.get(accepted.json()["job_id"])
+    handle_forecast(job, SimpleNamespace(
+        forecastops_repository=case.forecasts,
+        forecastops_policy_repository=InMemoryDecisionPolicyRepository([default_forecast_alert_policy(TENANT)]),
+    ))
+    materialize_store_ops_state(
+        repository=DurableStoreOpsRepository(case.documents), store_repository=case.stores,
+        forecastops_repository=case.forecasts, tenant_id=TENANT,
+    )
+    [alert] = [row for row in case.forecasts.list_alerts_by_store(TENANT, STORE)
+               if row.evidence_json.get("target_metric") == "equipment_downtime"]
+    response = _read(case, issue_id="ISS-FC-" + alert.alert_id)
+    assert response.status_code == 200, response.text
+    recorded = response.json()["forecast"]["data"]
+    assert recorded["sourceClassification"] == {
+        "businessData": business, "externalData": "unknown", "classificationBasis": basis,
+        "reasonCode": reason, "sourceSnapshotIds": sorted(snapshots)}
+    document, rows, text = _assert_report_is_the_screen_read(case.client, response.json()["issue"]["id"], recorded)
+    # The submitted word is kept for audit, labelled as recorded, never as the classification.
+    assert document["recordedDataProvenance"] == rows[0]["data_provenance_recorded"] == word
+    assert any("not a server-verified source" in line for line in document["limitations"]) is (word == "REAL")
+    assert "business=live_observed" not in text and '"businessData": "live_observed"' not in text
 
 
 def test_forecast_report_carries_the_displayed_root_cause_judgement(case, monkeypatch):
