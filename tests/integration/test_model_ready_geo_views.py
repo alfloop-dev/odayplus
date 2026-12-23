@@ -360,6 +360,7 @@ def _install_minimal_authoritative_schema(connection) -> None:
             partition_complete BOOLEAN NOT NULL,
             resumed_from TEXT,
             final_cursor TEXT,
+            source_checksum TEXT,
             window_start TIMESTAMPTZ,
             window_end TIMESTAMPTZ,
             started_at TIMESTAMPTZ NOT NULL,
@@ -2031,6 +2032,46 @@ def test_postgresql_geo_views_admit_modern_bounded_runs_with_strict_causal_prior
                         None if eligible else "PRIOR_FEATURE_LINEAGE_NOT_POINT_IN_TIME"
                     )
 
+        # 8. An order projected by a run left RUNNING counts only once the shared
+        # settlement relation admits that run: a later full reread containing
+        # the order, plus a recorded approval that is still active.
+        with connection.transaction(force_rollback=True):
+            prior_last = ORIGIN - timedelta(days=2)
+            stranded = _insert_run(
+                connection, name="geo-bounded-stranded", source_kind="orders",
+                partition_key=prior_last.isoformat(), status="RUNNING", reconciled=False,
+                partition_complete=False, started_at=last_prior_closed + timedelta(minutes=10),
+                finished_at=None,
+            )
+            owned = connection.execute(
+                "UPDATE data_plane.canonical_lineage SET run_id = %s WHERE canonical_id = %s "
+                "AND canonical_table = 'core.transactions' RETURNING source_snapshot_id",
+                (stranded, last_prior_txn_id),
+            ).fetchone()[0]
+            reread_at = _at(ORIGIN + timedelta(days=400), 0)
+            reread = _insert_run(
+                connection, name="geo-bounded-stranded-reread", source_kind="orders",
+                partition_key=prior_last.isoformat(), processed_count=1, valid_loaded=1,
+                started_at=reread_at, finished_at=reread_at + timedelta(minutes=5),
+            )
+            for row in (fetch_site(), fetch_zone()):
+                assert row["is_training_eligible"] is False
+            connection.execute(
+                "INSERT INTO model_ready.order_run_settlement_approvals (run_id, completion_run_id, "
+                "run_status, run_processed_count, completion_finished_at, reread_snapshot_ids, reason, "
+                "evidence_ref, approved_by, approved_at, recorded_by) VALUES (%s, %s, 'RUNNING', 0, %s, "
+                "%s, 'SIMULATED', 'SIMULATED', 'approver', now() - interval '1 minute', 'operator')",
+                (stranded, reread, reread_at + timedelta(minutes=5), [owned]),
+            )
+            for row in (fetch_site(), fetch_zone()):
+                assert row["is_training_eligible"] is True
+                assert row["exclusion_reason"] is None
+            connection.execute(
+                "UPDATE model_ready.order_run_settlement_approvals "
+                "SET revoked_at = now(), revoked_by = 'operator', revoke_reason = 'SIMULATED'"
+            )
+            for row in (fetch_site(), fetch_zone()):
+                assert row["is_training_eligible"] is False
 
 
 def test_postgresql_geo_views_admit_backfilled_history_on_source_time(intake_blank_db) -> None:
