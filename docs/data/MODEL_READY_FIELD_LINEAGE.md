@@ -70,7 +70,7 @@ Every occurrence of `1.0`, `1.00`, `coalesce(..., 1.0)`, and score constants acr
 | View | Column | Expression | Classification | Nullable? | Rationale & Evidence |
 |---|---|---|---|---|---|
 | `model_ready.forecast_training_view` | `data_quality_score` | `CASE WHEN lineage_complete AND source_run_complete THEN 1.0 ELSE 0.0 END::double precision` | **Derived Rule** | No (0.0/1.0) | Full data-plane canonical lineage and ingestion completion audit. |
-| `model_ready.forecast_training_view` | `confidence` | `1.0::double precision AS confidence` | **Derived Contract** | No (1.0) | The production view filters `transaction_status = 'succeeded'` and `currency = 'TWD'`, then gates the score through canonical lineage and ingestion-run completion. |
+| `model_ready.forecast_training_view` | `confidence` | `NULL::double precision AS confidence` | **Measurement** | **Yes (NULL)** | `forecast-training-view-v3`: source-run completeness is scored by `data_quality_score`; predictive confidence is not measured and stays unknown. |
 | `model_ready.candidate_site_view` | `data_quality_score` | `CASE WHEN identity_lineage_complete AND prior_lineage_complete AND label_lineage_complete AND prior_covered_days = 90 AND label_covered_days = 90 THEN 1.0 ELSE 0.0 END::double precision` | **Derived Rule** | No (0.0/1.0) | Full 90-day prior/label partition completeness and point-in-time sanity. |
 | `model_ready.candidate_site_view` | `confidence` | `CASE WHEN geocode_confidence IS NOT NULL THEN least(geocode_confidence, 1.0)::double precision ELSE NULL END` | **Measurement** | **Yes (NULL)** | Empirical geocode confidence from `data_plane.place_geography`. Propagates NULL when unmeasured. |
 | `model_ready.heatzone_training_view` | `data_quality_score` | `CASE WHEN identity_lineage_complete AND prior_lineage_complete AND label_lineage_complete AND prior_covered_days = 90 AND label_covered_days = 28 THEN 1.0 ELSE 0.0 END::double precision` | **Derived Rule** | No (0.0/1.0) | 90-day prior and 28-day forward partition coverage audit. |
@@ -80,8 +80,8 @@ Every occurrence of `1.0`, `1.00`, `coalesce(..., 1.0)`, and score constants acr
 | `model_ready.heatzone_training_view` | `feature_identity_available_at` | `max(geography.valid_from)` over opened stores of the cell at `origin_date` 00:00 UTC | **Derived Rule** | No | Source place `createdAt` of each opened store; HeatZone keeps strict `< feature_cutoff_time`. |
 | `model_ready.candidate_site_view`, `model_ready.heatzone_training_view` | `feature_partition_available_at` | `max((partition_date + 1)::timestamp AT TIME ZONE 'UTC')` over reconciled `geographic_order_utc_days` in the prior window | **Derived Rule** | Yes (NULL when no covered day) | A UTC order day is available when it closes. `geographic_order_utc_days.finished_at` does not gate the prior window; coverage still requires reconciled, EOF-proven days (90 prior, 90/28 label). |
 | `model_ready.candidate_site_view`, `model_ready.heatzone_training_view` | `label_maturity_time` | `greatest(feature_cutoff_time + horizon, label transaction source times, label partition closes)` | **Derived Rule** | No | Label matures on source time; rows train once `label_maturity_time <= CURRENT_TIMESTAMP`. Comparisons are as-of (`<=`) in SiteScore and strict (`<`) in HeatZone; anything observed after the cutoff stays excluded in both. |
-| `model_ready.listing_property_valuation_view` | `data_quality_score` | `1.0::double precision AS data_quality_score` | **Derived Contract** | No (1.0) | Official government open data (MOI / NTPC) transactions with verified schema sha256 and succeeded ingestion. |
-| `model_ready.listing_property_valuation_view` | `confidence` | `1.0::double precision AS confidence` | **Derived Contract** | No (1.0) | Official government real estate deed registration records. |
+| `model_ready.listing_property_valuation_view` | `data_quality_score` | `NULL::double precision AS data_quality_score` | **Measurement** | **Yes (NULL)** | `listing-property-valuation-view-v2`: license, schema and ingestion status qualify the source but do not measure a quality score. |
+| `model_ready.listing_property_valuation_view` | `confidence` | `NULL::double precision AS confidence` | **Measurement** | **Yes (NULL)** | `listing-property-valuation-view-v2`: a deed registration record carries no confidence measurement. |
 
 ---
 
@@ -414,7 +414,7 @@ Every occurrence of `1.0`, `1.00`, `coalesce(..., 1.0)`, and score constants acr
 | Column | Type | Nullable | Source Expression | Classification | Missing Source Handling |
 |---|---|---|---|---|---|
 | `view_name` | TEXT | No | `'listing_property_valuation_view'::text` | Constant | Static contract string |
-| `view_version` | TEXT | No | `'listing-property-valuation-view-v1'::text` | Constant | Static contract version |
+| `view_version` | TEXT | No | `'listing-property-valuation-view-v2'::text` | Constant | Static contract version |
 | `entity_id` | TEXT | No | `concat('tw-official-sale:', source_id, ':', ...)` | Identifier | Composite transaction key |
 | `source_id` | TEXT | No | `outcome.source_id` | Identifier | Authority source ID |
 | `authority_partition` | TEXT | No | `outcome.authority_partition` | Dimension | Partition key |
@@ -442,8 +442,8 @@ Every occurrence of `1.0`, `1.00`, `coalesce(..., 1.0)`, and score constants acr
 | `has_elevator` | BOOLEAN | No | `coalesce(ranked.has_elevator, FALSE)` | Dimension | FALSE fallback |
 | `elevator_known` | BOOLEAN | No | `ranked.has_elevator is not null` | Derived Rule | True if elevator recorded |
 | `source_snapshot_ids` | TEXT[] | No | `ARRAY[source_snapshot_id]::text[]` | Provenance | Source snapshot array |
-| `data_quality_score` | DOUBLE PRECISION | No | `1.0::double precision` | **Derived Contract** | Official government deed registration |
-| `confidence` | DOUBLE PRECISION | No | `1.0::double precision` | **Derived Contract** | Official government deed registration |
+| `data_quality_score` | DOUBLE PRECISION | **Yes** | `NULL::double precision` | Measurement | Not measured by the official source |
+| `confidence` | DOUBLE PRECISION | **Yes** | `NULL::double precision` | Measurement | Not measured by the official source |
 | `is_training_eligible` | BOOLEAN | No | `ingestion_status = 'SUCCEEDED' and total_price_twd > 0 and ...` | Derived Rule | Multi-predicate gate |
 | `is_scoring_eligible` | BOOLEAN | No | `FALSE` | Derived Rule | Constant FALSE for outcome relation |
 | `exclusion_reason` | TEXT | Yes | `CASE WHEN ingestion_status <> 'SUCCEEDED' THEN 'SOURCE_RUN_NOT_COMPLETE' ... ELSE NULL END` | Derived Rule | Machine-readable exclusion code |

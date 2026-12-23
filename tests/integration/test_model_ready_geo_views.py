@@ -146,6 +146,8 @@ def inventory_source(intake_blank_db, request):
                     "is_training_eligible": True,
                     spec.label_column: 100,
                     "source_snapshot_ids": ["shared", f"snapshot-{index}"],
+                    "data_quality_score": "0",
+                    "confidence": "0",
                     **({"tenant_id": f"tenant-{index % 2}"} if "tenant_id" in spec.required_columns else {}),
                     **overrides,
                 }
@@ -3372,7 +3374,11 @@ def test_postgresql_forecast_view_admits_only_eof_proven_target_and_prior_partit
                         daily_runs=healthy_daily_runs,
                     )
                 healthy_inventory = source.inventory(spec)
-                assert healthy_inventory.ready is True
+                # Loadable, but the canonical view measures no confidence.
+                assert healthy_inventory.loadable is True
+                assert healthy_inventory.ready is False
+                assert healthy_inventory.quality_measured_row_count == 0
+                assert healthy_inventory.blocked_reason == "MODEL_READY_QUALITY_UNMEASURED"
                 assert healthy_inventory.eligible_row_count == 1
                 assert healthy_inventory.total_row_count == len(future) + 29
                 assert healthy_inventory.ineligible_row_count == len(future) + 28

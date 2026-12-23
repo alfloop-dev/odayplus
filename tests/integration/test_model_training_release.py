@@ -15,8 +15,10 @@ import pytest
 
 from infra.mlflow.runtime import MlflowServerSettings, MlflowServerSettingsError
 from models.shared_ml import (
+    ArtifactStore,
     MetricThreshold,
     ModelAlias,
+    ModelCardApproval,
     ModelStage,
     SegmentMetric,
     ValidationStatus,
@@ -24,10 +26,12 @@ from models.shared_ml import (
 )
 from models.shared_ml.oss_estimators import train_oss_estimator
 from modules.learninghub import (
+    DatasetQualityAdmissionError,
     InMemoryLearningHubRepository,
     LearningHubConflictError,
     LearningHubError,
     LearningHubService,
+    MlflowRegistryAdapter,
     ReleaseSagaState,
     ReleaseType,
 )
@@ -132,7 +136,7 @@ class FakeQueryClient:
         exists: bool = True,
         registry_exists: bool = True,
         contract_trainable: bool = True,
-        contract_version: str = "forecast-training-view-v2",
+        contract_version: str = "forecast-training-view-v3",
         blocked_reason: str | None = None,
     ) -> None:
         self.columns = columns
@@ -168,6 +172,10 @@ class FakeQueryClient:
         return {
             "eligible_count": len(self.rows),
             "labeled_count": len(self.rows),
+            "quality_measured_count": sum(
+                row.get("data_quality_score") is not None and row.get("confidence") is not None
+                for row in self.rows
+            ),
             "temporal_min": "2026-01-01",
             "temporal_max": "2026-06-30",
         }
@@ -268,7 +276,7 @@ class FakeInstallationClient:
             self.contracts["model_ready.listing_property_valuation_view"] = {
                 "relation_name": "model_ready.listing_property_valuation_view",
                 "view_name": "listing_property_valuation_view",
-                "view_version": "listing-property-valuation-view-v1",
+                "view_version": "listing-property-valuation-view-v2",
                 "contract_state": "ACTIVE" if official_ready else "BLOCKED",
                 "training_enabled": official_ready,
                 "blocked_reason": (
@@ -397,13 +405,15 @@ def _raw_forecast_rows(count: int = 120) -> list[dict[str, Any]]:
         rows.append(
             {
                 "view_name": "forecast_training_view",
-                "view_version": "forecast-training-view-v2",
+                "view_version": "forecast-training-view-v3",
                 "entity_id": store_id,
                 "tenant_id": "tenant-1",
                 "feature_snapshot_time": observed,
                 "prediction_origin_time": observed + timedelta(microseconds=1),
                 "label_maturity_time": observed + timedelta(days=1),
                 "source_snapshot_ids": [f"snapshot-{index:04d}"],
+                "data_quality_score": 1.0,
+                "confidence": 1.0,
                 "is_training_eligible": True,
                 "date": observed.date(),
                 "store_id": store_id,
@@ -533,7 +543,8 @@ def test_model_ready_sql_is_real_causal_and_activates_supported_outcomes() -> No
     assert "is_training_eligible" in lowered
     assert "tenant_id" in lowered
     assert "store_id" in lowered
-    assert "forecast-training-view-v2" in lowered
+    assert "forecast-training-view-v3" in lowered
+    assert "forecast-training-view-v2" not in lowered
     assert "authoritative_order_partitions" in lowered
     assert "proof.run_id = ingestion.run_id" in lowered
     assert "predecessor.window_start = successor.window_start" in lowered
@@ -565,7 +576,8 @@ def test_model_ready_sql_is_real_causal_and_activates_supported_outcomes() -> No
     assert "external_data.real_estate_ingestion_runs as ingestion" in lowered
     assert "government-open-data-license-v1" in lowered
     assert "total_price_twd::double precision as realized_transaction_price" in lowered
-    assert "listing-property-valuation-view-v1" in lowered
+    assert "listing-property-valuation-view-v2" in lowered
+    assert "listing-property-valuation-view-v1" not in lowered
     assert "official_sale_outcome_has_no_marketing_interval" in lowered
     assert "mature_realized_transaction_outcome_relation_missing" in lowered
     assert "mature_liquidity_event_relation_missing" in lowered
@@ -617,11 +629,20 @@ def test_model_ready_view_installer_preflights_and_applies_one_sql_transaction()
     inventory = preflight.to_dict()
     assert inventory["optional_outcome_models"]["sitescore"]["contract_installable"] is True
     assert inventory["optional_outcome_models"]["heatzone"]["contract_installable"] is True
+    # Installable is not trainable: the official source measures neither score.
+    assert inventory["optional_outcome_models"]["listing_property_avm"] == {
+        "contract_installable": True,
+        "trainable": False,
+        "reason": "MODEL_READY_QUALITY_UNMEASURED",
+    }
     assert (
         inventory["eligible_row_prerequisite_evidence"]["counts"]["stores_missing_opened_on"] == 30
     )
     result = installer.install()
     assert result["status"] == "installed"
+    assert result["forecast"]["view_version"] == "forecast-training-view-v3"
+    assert result["listing_property_avm"]["view_version"] == "listing-property-valuation-view-v2"
+    assert result["optional_outcome_models_trainable"]["listing_property_avm"] is False
     assert len(result["sql_sha256"]) == 64
     assert set(result["active_contracts"]) == {
         "model_ready.forecast_training_view",
@@ -703,6 +724,58 @@ def test_model_ready_view_install_rejects_non_active_geo_contract() -> None:
         ModelReadyViewInstaller(client).install()
     assert client.verification_transaction_states
     assert all(client.verification_transaction_states)
+
+
+@pytest.mark.parametrize(
+    ("relation", "stale_version", "message"),
+    (
+        (
+            "model_ready.forecast_training_view",
+            "forecast-training-view-v2",
+            "model_ready.forecast_training_view: version mismatch",
+        ),
+        (
+            "model_ready.listing_property_valuation_view",
+            "listing-property-valuation-view-v1",
+            "listing-property valuation view did not satisfy",
+        ),
+    ),
+)
+def test_model_ready_view_install_rejects_the_superseded_contract_version(
+    relation: str, stale_version: str, message: str
+) -> None:
+    class StaleContractClient(FakeInstallationClient):
+        def execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
+            super().execute(sql, params)
+            if "CREATE OR REPLACE VIEW model_ready.forecast_training_view" in sql:
+                self.contracts[relation]["view_version"] = stale_version
+
+    with pytest.raises(RuntimeError, match=message):
+        ModelReadyViewInstaller(StaleContractClient()).install()
+
+
+def test_inventory_reports_unmeasured_quality_instead_of_ready() -> None:
+    spec = MODEL_SPECS["forecastops"]
+    measured_zero = [
+        {**row, "data_quality_score": 0.0, "confidence": 0.0} for row in _raw_forecast_rows(120)
+    ]
+    unmeasured = [{**row, "confidence": None} for row in measured_zero]
+    partial = [*unmeasured[:40], *measured_zero[40:]]
+    for rows, measured, ready, trainable, reason in (
+        (measured_zero, 120, True, True, None),
+        (partial, 80, True, False, None),
+        (unmeasured, 0, False, False, "MODEL_READY_QUALITY_UNMEASURED"),
+    ):
+        application = _policy_application(LearningHubService(), _loaded(rows))
+        application.source = PostgresModelReadySource(
+            FakeQueryClient(columns=spec.required_columns, rows=rows)
+        )
+        item = application.inventory(spec)
+        assert item["labeled_row_count"] == 120
+        assert item["quality_measured_row_count"] == measured
+        assert item["ready"] is ready
+        assert item["trainable"] is trainable
+        assert item["blocked_reason"] == reason
 
 
 def test_model_ready_view_install_and_inventory_fail_closed(
@@ -792,6 +865,147 @@ def test_gcs_artifact_store_is_content_addressed_and_verifies_bytes() -> None:
     assert store.verify(first.artifact_id)
     assert store.verify_uri(first.uri, first.content_digest)
     assert store.open_artifact(first.artifact_id) == b"actual-trained-model"
+
+
+def test_gcs_artifact_store_restore_artifact_reverts_slots_without_deleting_blobs() -> None:
+    transport = FakeGcsTransport()
+    store = GcsArtifactStore("gs://oday-model-artifacts/production", transport)
+    assert isinstance(store, ArtifactStore)
+
+    first = store.put_artifact(
+        model_name="forecast_revenue_interval",
+        version="2026.07.24.1",
+        kind="model_card",
+        data=b'{"intended_use":"original"}',
+        content_type="application/json",
+    )
+    first_created_at = first.created_at
+    second = store.put_artifact(
+        model_name="forecast_revenue_interval",
+        version="2026.07.24.1",
+        kind="model_card",
+        data=b'{"intended_use":"replacement"}',
+        content_type="application/json",
+    )
+    extra = store.put_artifact(
+        model_name="forecast_revenue_interval",
+        version="2026.07.24.1",
+        kind="other",
+        data=b"extra-slot-bytes",
+    )
+    assert second.uri != first.uri
+    blobs_before = dict(transport.objects)
+    assert len(blobs_before) == 3
+
+    store.restore_artifact(first.artifact_id, first)
+    store.restore_artifact(extra.artifact_id, None)
+
+    restored = store.get_artifact(first.artifact_id)
+    assert restored == first
+    assert restored is not None and restored.created_at == first_created_at
+    assert store.open_artifact(first.artifact_id) == b'{"intended_use":"original"}'
+    assert store.verify(first.artifact_id)
+    assert store.get_artifact(extra.artifact_id) is None
+    assert set(transport.objects) == set(blobs_before)
+
+    with pytest.raises(ValueError, match="cannot be restored"):
+        store.restore_artifact(first.artifact_id, replace(first, artifact_id="wrong/id/model_card"))
+    assert store.get_artifact(first.artifact_id) == first
+
+    outside_prefix = replace(first, uri="gs://other-bucket/production/models/missing")
+    with pytest.raises(ValueError, match="cannot be restored"):
+        store.restore_artifact(first.artifact_id, outside_prefix)
+    assert store.get_artifact(first.artifact_id) == first
+
+    # Put a distinct current slot so failed restores prove the slot is untouched.
+    overwritten = store.put_artifact(
+        model_name="forecast_revenue_interval",
+        version="2026.07.24.1",
+        kind="model_card",
+        data=b'{"intended_use":"replacement"}',
+        content_type="application/json",
+    )
+    corrupted_key = ("oday-model-artifacts", first.uri.removeprefix("gs://oday-model-artifacts/"))
+    corrupted_bytes, corrupted_obj = transport.objects[corrupted_key]
+    transport.objects[corrupted_key] = (b"tampered-bytes", corrupted_obj)
+    with pytest.raises(ValueError, match="cannot be restored"):
+        store.restore_artifact(first.artifact_id, first)
+    assert store.get_artifact(first.artifact_id) == overwritten
+
+    transport.objects.pop(corrupted_key)
+    with pytest.raises(ValueError, match="cannot be restored"):
+        store.restore_artifact(first.artifact_id, first)
+    assert store.get_artifact(first.artifact_id) == overwritten
+
+    transport.objects[corrupted_key] = (corrupted_bytes, corrupted_obj)
+    store.restore_artifact(first.artifact_id, first)
+    assert store.get_artifact(first.artifact_id) == first
+
+
+@pytest.mark.parametrize("scenario", ["same-process-existing-slot", "fresh-process-no-slot"])
+def test_gcs_artifact_store_registration_failure_restores_or_clears_slot(
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+) -> None:
+    transport = FakeGcsTransport()
+    initial_store = GcsArtifactStore("gs://oday-model-artifacts/production", transport)
+    repository = InMemoryLearningHubRepository()
+    registry = MlflowRegistryAdapter(repository)
+    initial_service = LearningHubService(
+        repository=repository,
+        registry=registry,
+        artifact_store=initial_store,
+    )
+    registered = prepare_candidate(initial_service, "1.0.0")
+    slot_id = f"{registered.model_name}/1.0.0/model_card"
+    initial_slot = initial_store.get_artifact(slot_id)
+    assert initial_slot is not None
+    card_before = repository.get_model_card(registered.model_name, "1.0.0")
+    assert card_before is not None
+    validation = repository.get_validation_run(card_before.validation_run_id)
+    assert validation is not None
+    blobs_before = set(transport.objects)
+
+    if scenario == "same-process-existing-slot":
+        store = initial_store
+        service = initial_service
+        expected_slot = initial_slot
+    else:
+        store = GcsArtifactStore("gs://oday-model-artifacts/production", transport)
+        service = LearningHubService(
+            repository=repository,
+            registry=registry,
+            artifact_store=store,
+        )
+        assert store.get_artifact(slot_id) is None
+        expected_slot = None
+
+    transition = registry._transition_mlflow_stage
+
+    def fail_once(*args: Any, **kwargs: Any) -> Any:
+        monkeypatch.setattr(registry, "_transition_mlflow_stage", transition)
+        raise RuntimeError("mlflow stage transition failed")
+
+    monkeypatch.setattr(registry, "_transition_mlflow_stage", fail_once)
+
+    with pytest.raises(RuntimeError, match="mlflow stage transition failed"):
+        service.register_model_version(
+            model_version=registered,
+            model_card=replace(card_before, intended_use="rejected intended use"),
+            validation_run=validation,
+        )
+
+    actual_slot = store.get_artifact(slot_id)
+    assert actual_slot == expected_slot
+    if expected_slot is not None:
+        assert actual_slot is not None
+        assert actual_slot.created_at == initial_slot.created_at
+        payload = store.open_artifact(slot_id)
+        assert payload is not None
+        assert json.loads(payload)["intended_use"] == card_before.intended_use
+    assert repository.get_model_card(registered.model_name, "1.0.0") == card_before
+    assert blobs_before.issubset(set(transport.objects))
+    assert len(transport.objects) > len(blobs_before)
 
 
 def test_model_ready_inventory_reports_missing_realized_labels() -> None:
@@ -1674,6 +1888,8 @@ def _raw_liquidity_rows(
                 "feature_snapshot_time": snapshot_time,
                 "prediction_origin_time": prediction_time,
                 "source_snapshot_ids": [f"deal-snapshot-{index:04d}"],
+                "data_quality_score": 1.0,
+                "confidence": 1.0,
                 "is_training_eligible": True,
                 "outcome_id": f"outcome-{index:04d}",
                 "valuation_id": f"val-{index:04d}",
@@ -2263,6 +2479,8 @@ def test_temporal_holdout_availability_rejects_future_as_of_and_known_survival_o
                 "prediction_origin_time": opened,
                 "label_maturity_time": opened + timedelta(days=90),
                 "source_snapshot_ids": [f"site-snap-{index:04d}"],
+                "data_quality_score": 1.0,
+                "confidence": 0.95,
                 "is_training_eligible": True,
                 "latitude": 25.033,
                 "longitude": 121.565,
@@ -3101,6 +3319,8 @@ def test_non_forecast_sitescore_and_end_to_end_train_persist_traceable_evidence(
                 "prediction_origin_time": opened,
                 "label_maturity_time": opened + timedelta(days=90),
                 "source_snapshot_ids": [f"site-snap-{index:04d}"],
+                "data_quality_score": 1.0,
+                "confidence": 0.95,
                 "is_training_eligible": True,
                 "latitude": 25.033,
                 "longitude": 121.565,
@@ -3420,12 +3640,14 @@ def test_forecast_train_receipt_traces_dataset_baseline_candidate_and_horizons(
             }
         },
     )
-    # Injected scores exercise the counting only. The production loader does not
-    # select this column; see
-    # test_production_loader_does_not_supply_sample_quality_to_the_receipt.
+    # Explicit measured scores flow end-to-end into the snapshot and receipt.
     rows = _raw_forecast_rows(200)
     for row in rows[:50]:
         row["data_quality_score"] = 0.9
+        row["confidence"] = 0.85
+    for row in rows[50:]:
+        row["data_quality_score"] = 1.0
+        row["confidence"] = 0.95
     loaded = _loaded(rows)
     transport = FakeGcsTransport()
     engine, service = _release_backend(tmp_path, durable)
@@ -3458,10 +3680,14 @@ def test_forecast_train_receipt_traces_dataset_baseline_candidate_and_horizons(
         assert evidence["sample_quality"] == {
             "source_field": "data_quality_score",
             "row_count": 200,
-            "measured_row_count": 50,
-            "unmeasured_row_count": 150,
+            "measured_row_count": 200,
+            "unmeasured_row_count": 0,
             "minimum_measured_score": 0.9,
-            "unavailable_reason": "data_quality_score_missing_on_some_rows",
+            "unavailable_reason": None,
+            "confidence_measured_row_count": 200,
+            "confidence_unmeasured_row_count": 0,
+            "minimum_measured_confidence": 0.85,
+            "confidence_unavailable_reason": None,
         }
 
         temporal = evidence["temporal_validation"]
@@ -3629,8 +3855,8 @@ def test_rejected_forecast_version_leaves_reason_and_cannot_be_promoted(
         assert repository.get_dataset_snapshot(receipt.dataset_snapshot_id) is not None
         assert receipt.dataset_snapshot_id != bad.dataset_snapshot_id
         assert receipt.decision_policy_version_id == policy.policy_version_id
-        assert receipt.calibration_summary["sample_quality"]["measured_row_count"] == 0
-        assert receipt.calibration_summary["sample_quality"]["minimum_measured_score"] is None
+        assert receipt.calibration_summary["sample_quality"]["measured_row_count"] == len(rows)
+        assert receipt.calibration_summary["sample_quality"]["minimum_measured_score"] == 1.0
         if scored:
             assert receipt.calibration_summary["metrics_basis"] == "temporal_holdout"
             assert receipt.metrics["mae"] >= 0.0
@@ -4551,16 +4777,18 @@ def test_survival_fit_failure_leaves_a_failed_receipt(
     assert service.repository.get_model_version(spec.model_name, "1.0.0") is None
 
 
-def test_production_loader_does_not_supply_sample_quality_to_the_receipt() -> None:
-    """Pin a known gap: the view measures quality, the bounded loader drops it.
-
-    ``ModelSpec.required_columns`` (models/model_ready/contracts.py) omits
-    ``data_quality_score``. Until it is selected, a 0.4 source score reaches the
-    snapshot as the default 1.0, and the receipt must call it unmeasured.
-    """
+def test_production_loader_propagates_measured_sample_quality_and_confidence(
+    tmp_path: Path,
+) -> None:
+    """Measured quality and confidence flow from SQL view -> snapshot -> receipt across restart."""
     pytest.importorskip("lightgbm")
     spec = MODEL_SPECS["forecastops"]
-    view_rows = [{**row, "data_quality_score": 0.4} for row in _stationary_forecast_rows()]
+    assert "data_quality_score" in spec.required_columns
+    assert "confidence" in spec.required_columns
+    view_rows = [
+        {**row, "data_quality_score": 0.4, "confidence": 0.55}
+        for row in _stationary_forecast_rows()
+    ]
 
     class ProjectingClient(FakeQueryClient):
         def query(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
@@ -4570,30 +4798,347 @@ def test_production_loader_does_not_supply_sample_quality_to_the_receipt() -> No
             selected = sql.removeprefix("SELECT ").split(" FROM ", 1)[0].split(", ")
             return [{name: row[name] for name in selected} for row in rows]
 
-    client = ProjectingClient(
-        columns=(*spec.required_columns, "data_quality_score"), rows=view_rows
-    )
+    client = ProjectingClient(columns=spec.required_columns, rows=view_rows)
     source = PostgresModelReadySource(client)
     bounds = DataBounds(
         datetime(2026, 1, 1, tzinfo=UTC), datetime(2026, 7, 1, tzinfo=UTC), 1000
     )
-    service = LearningHubService(repository=InMemoryLearningHubRepository())
-    application = _policy_application(service, _loaded(view_rows))
-    application.source = source
-    result = application.train(spec=spec, version="3.0.0", bounds=bounds)
+    db_path = tmp_path / "quality-propagation.db"
+    engine, service = _release_backend(tmp_path, True)
+    try:
+        application = _policy_application(service, _loaded(view_rows))
+        application.source = source
+        result = application.train(spec=spec, version="3.0.0", bounds=bounds)
+    finally:
+        engine.close()
 
-    assert "data_quality_score" not in client.load_calls[-1][0]
-    receipt = service.repository.get_backtest_receipt(spec.model_name, "3.0.0")
-    assert receipt.calibration_summary["sample_quality"] == {
-        "source_field": "data_quality_score",
-        "row_count": 400,
-        "measured_row_count": 0,
-        "unmeasured_row_count": 400,
-        "minimum_measured_score": None,
-        "unavailable_reason": "data_quality_score_not_selected_by_model_ready_source",
-    }
-    snapshot = service.repository.get_dataset_snapshot(result.dataset_snapshot_id)
-    assert {record.data_quality_score for record in snapshot.records} == {1.0}
+    load_sql = client.load_calls[-1][0]
+    assert "data_quality_score" in load_sql
+    assert "confidence" in load_sql
+
+    # Reopen durable store to verify persisted readback.
+    reopened_engine = SqliteEngine(str(tmp_path / "release.db"))
+    try:
+        reopened_repo = DurableLearningHubRepository(SqliteDocumentStore(reopened_engine))
+        receipt = reopened_repo.get_backtest_receipt(spec.model_name, "3.0.0")
+        assert receipt is not None
+        assert receipt.calibration_summary["sample_quality"] == {
+            "source_field": "data_quality_score",
+            "row_count": 400,
+            "measured_row_count": 400,
+            "unmeasured_row_count": 0,
+            "minimum_measured_score": 0.4,
+            "unavailable_reason": None,
+            "confidence_measured_row_count": 400,
+            "confidence_unmeasured_row_count": 0,
+            "minimum_measured_confidence": 0.55,
+            "confidence_unavailable_reason": None,
+        }
+        snapshot = reopened_repo.get_dataset_snapshot(result.dataset_snapshot_id)
+        assert snapshot is not None
+        assert {record.data_quality_score for record in snapshot.records} == {0.4}
+        assert {record.confidence for record in snapshot.records} == {0.55}
+    finally:
+        reopened_engine.close()
+
+    # Zero is a valid measured value and must never be coerced to 1.0 or None.
+    zero_rows = [
+        {**row, "data_quality_score": 0.0, "confidence": 0.0}
+        for row in _raw_forecast_rows(120)
+    ]
+    zero_prepared = prepare_model_rows(spec, _loaded(zero_rows))
+    assert zero_prepared[0].mapping["data_quality_score"] == 0.0
+    assert zero_prepared[0].mapping["confidence"] == 0.0
+    del db_path
+
+
+@pytest.mark.parametrize("quality_field", ["data_quality_score", "confidence"])
+@pytest.mark.parametrize("invalid", [False, True], ids=["missing", "invalid"])
+def test_preparation_failure_invalidates_previous_passed_unreleased_candidate(
+    tmp_path: Path, quality_field: str, invalid: bool,
+) -> None:
+    spec = MODEL_SPECS["forecastops"]
+    engine, service = _release_backend(tmp_path, True)
+    try:
+        enable_model_publish(service, tenant_id="tenant-modeling")
+        candidate = prepare_candidate(service, "1.0.0")
+        previous = service.repository.get_backtest_receipt(spec.model_name, candidate.version)
+        assert previous.passed
+        assert candidate.stage is ModelStage.DEV
+        rows = _raw_forecast_rows(200)
+        rows[0][quality_field] = "not-a-score" if invalid else None
+        loaded = _loaded(rows)
+        with pytest.raises((DatasetQualityAdmissionError, ModelReadyDataError)):
+            _policy_application(service, loaded).train(
+                spec=spec, version=candidate.version, bounds=loaded.bounds,
+            )
+        failed = service.repository.get_backtest_receipt(spec.model_name, candidate.version)
+        assert failed.status is ValidationStatus.FAILED
+        assert failed.receipt_id != previous.receipt_id
+        assert failed.metrics == {}
+        assert failed.calibration_summary["metrics_basis"] == "not_evaluated"
+        assert quality_field in failed.failed_rules[0].message
+        assert service.repository.get_model_version(spec.model_name, candidate.version) == candidate
+    finally:
+        engine.close()
+
+    reopened = SqliteEngine(str(tmp_path / "release.db"))
+    try:
+        repository = DurableLearningHubRepository(SqliteDocumentStore(reopened))
+        reader = LearningHubService(repository=repository, audit_log=DurableAuditLog(reopened))
+        for release_type in (ReleaseType.SHADOW, ReleaseType.CANARY, ReleaseType.FULL):
+            with pytest.raises(LearningHubError, match="backtest gate failed"):
+                _request_isolated_release(
+                    reader, version=candidate.version, release_type=release_type,
+                    rollback_target=candidate.version, approval_id=f"missing-{release_type.value}",
+                )
+        # Even #2002 automated-validation-gate SHADOW must fail when the latest receipt is FAILED.
+        card = repository.get_model_card(spec.model_name, candidate.version)
+        repository.save_model_card(
+            replace(
+                card,
+                approvals=tuple(card.approvals)
+                + (
+                    ModelCardApproval(
+                        approver="ml-training-operator",
+                        role="automated-validation-gate",
+                    ),
+                ),
+            )
+        )
+        with pytest.raises(LearningHubError, match="backtest gate failed"):
+            reader.request_release(
+                model_name=spec.model_name,
+                version=candidate.version,
+                release_type=ReleaseType.SHADOW,
+                reason="isolated auto-gate shadow release test",
+                approval_id="missing-shadow-auto-gate",
+                rollback_target=None,
+                monitoring_window="48h",
+                success_criteria=("low error",),
+                fail_criteria=("drift",),
+                affected_modules=("forecastops",),
+                requested_by="ml-training-operator",
+                approved_by="ml-training-operator",
+                expected_release_revision=repository.get_release_revision(spec.model_name),
+                idempotency_key="missing-shadow-auto-gate",
+            )
+        assert all(repository.get_alias(spec.model_name, alias) is None for alias in ModelAlias)
+    finally:
+        reopened.close()
+
+
+@pytest.mark.parametrize("quality_field", ["data_quality_score", "confidence"])
+def test_promote_shadow_rejects_failed_retrain_and_preserves_qualified_auto_gate(
+    quality_field: str,
+) -> None:
+    spec = MODEL_SPECS["forecastops"]
+    application = _promotion_application()
+    enable_model_publish(application.service, tenant_id="tenant-modeling")
+    repository = application.service.repository
+    policy = default_model_performance_drift_policy()
+    failed_version = "2026.07.24.shadow-failed"
+    _register_promotable_candidate(application, failed_version)
+    mv = repository.get_model_version(spec.model_name, failed_version)
+    application.service.evaluate_backtest(
+        model_name=spec.model_name,
+        model_version=failed_version,
+        dataset_snapshot_id=mv.dataset_snapshot_id,
+        code_version=mv.git_sha,
+        metrics={"normalized_mae": 0.11, "p80_coverage": 0.82},
+        baseline_metrics={"normalized_mae": 0.15, "p80_coverage": 0.78},
+        decision_policy=policy,
+    )
+    rows = _raw_forecast_rows(200)
+    rows[0][quality_field] = None
+    with pytest.raises((DatasetQualityAdmissionError, ModelReadyDataError)):
+        _policy_application(application.service, _loaded(rows)).train(
+            spec=spec, version=failed_version, bounds=DataBounds(
+                datetime(2026, 1, 1, tzinfo=UTC), datetime(2026, 7, 1, tzinfo=UTC), 1000
+            )
+        )
+    assert repository.get_backtest_receipt(spec.model_name, failed_version).status is ValidationStatus.FAILED
+    approvals_before = repository.get_model_card(spec.model_name, failed_version).approvals
+
+    with pytest.raises(LearningHubError, match="backtest gate failed"):
+        application.promote(
+            spec=spec,
+            version=failed_version,
+            approval_payload=_approval(
+                model_version=failed_version,
+                release_type="shadow",
+                role="automated-validation-gate",
+                approver="ml-training-operator",
+            ),
+            rollback_target=None,
+        )
+    assert repository.get_model_card(spec.model_name, failed_version).approvals == approvals_before
+    assert repository.get_alias(spec.model_name, ModelAlias.SHADOW) is None
+
+    # A separate qualified version still succeeds for SHADOW with automated-validation-gate.
+    good_version = "2026.07.25.shadow-ok"
+    _register_promotable_candidate(application, good_version)
+    good_mv = repository.get_model_version(spec.model_name, good_version)
+    application.service.evaluate_backtest(
+        model_name=spec.model_name,
+        model_version=good_version,
+        dataset_snapshot_id=good_mv.dataset_snapshot_id,
+        code_version=good_mv.git_sha,
+        metrics={"normalized_mae": 0.11, "p80_coverage": 0.82},
+        baseline_metrics={"normalized_mae": 0.15, "p80_coverage": 0.78},
+        decision_policy=policy,
+    )
+    promoted = application.promote(
+        spec=spec,
+        version=good_version,
+        approval_payload=_approval(
+            approval_id="MRB-2026-0099",
+            model_version=good_version,
+            release_type="shadow",
+            role="automated-validation-gate",
+            approver="ml-training-operator",
+        ),
+        rollback_target=None,
+    )
+    assert promoted["status"] == "promoted"
+    assert repository.get_alias(spec.model_name, ModelAlias.SHADOW).version == good_version
+
+
+@pytest.mark.parametrize("quality_field", ["data_quality_score", "confidence"])
+@pytest.mark.parametrize("mode", ["none", "omitted", "partial_none"])
+def test_missing_quality_or_confidence_stays_unknown_and_is_rejected_at_admission(
+    quality_field: str,
+    mode: str,
+) -> None:
+    spec = MODEL_SPECS["forecastops"]
+    rows = _raw_forecast_rows(200)
+    if mode == "none":
+        for row in rows:
+            row[quality_field] = None
+    elif mode == "omitted":
+        for row in rows:
+            row.pop(quality_field, None)
+    else:
+        rows[0][quality_field] = None
+    loaded = _loaded(rows)
+    prepared = prepare_model_rows(spec, loaded)
+    if mode == "partial_none":
+        assert any(row.mapping[quality_field] is None for row in prepared)
+    else:
+        assert {row.mapping[quality_field] for row in prepared} == {None}
+
+    service = LearningHubService(repository=InMemoryLearningHubRepository())
+    application = _policy_application(service, loaded)
+    with pytest.raises(DatasetQualityAdmissionError, match=quality_field):
+        application.train(spec=spec, version="3.1.0", bounds=loaded.bounds)
+    assert service.repository.get_model_version(spec.model_name, "3.1.0") is None
+    receipt = service.repository.get_backtest_receipt(spec.model_name, "3.1.0")
+    assert receipt.status is ValidationStatus.FAILED
+    assert receipt.metrics == {}
+    assert receipt.failed_rules[0].rule_name == "backtest:dataset_preparation"
+    assert quality_field in receipt.failed_rules[0].message
+    assert service.repository._datasets == {}
+
+
+@pytest.mark.parametrize("quality_field", ["data_quality_score", "confidence"])
+@pytest.mark.parametrize("bad_value", [True, False, float("nan"), float("inf"), "not-numeric"])
+def test_invalid_quality_or_confidence_values_are_rejected(
+    quality_field: str,
+    bad_value: Any,
+) -> None:
+    spec = MODEL_SPECS["forecastops"]
+    rows = _raw_forecast_rows(120)
+    rows[0][quality_field] = bad_value
+    with pytest.raises(ModelReadyDataError, match=f"{quality_field} must be a finite numeric score"):
+        prepare_model_rows(spec, _loaded(rows))
+
+
+@pytest.mark.parametrize("missing_column", ["data_quality_score", "confidence"])
+def test_model_ready_source_rejects_view_missing_quality_columns(missing_column: str) -> None:
+    spec = MODEL_SPECS["forecastops"]
+    columns = tuple(name for name in spec.required_columns if name != missing_column)
+    source = PostgresModelReadySource(
+        FakeQueryClient(
+            columns=columns,
+            rows=_raw_forecast_rows(4),
+            contract_version=spec.expected_view_version,
+        )
+    )
+    inventory = source.inventory(spec)
+    assert not inventory.ready
+    assert inventory.blocked_reason == "MODEL_READY_COLUMNS_MISSING"
+    assert missing_column in inventory.missing_columns
+    bounds = DataBounds(
+        datetime(2026, 1, 1, tzinfo=UTC), datetime(2026, 2, 1, tzinfo=UTC), 10
+    )
+    with pytest.raises(ModelReadyDataError, match="MODEL_READY_COLUMNS_MISSING"):
+        source.load(spec, bounds)
+
+
+def test_promote_shadow_allows_automated_validation_gate_while_prod_rejects_it() -> None:
+    spec = MODEL_SPECS["forecastops"]
+    application = _promotion_application()
+    enable_model_publish(application.service, tenant_id="tenant-modeling")
+    repository = application.service.repository
+    version = "2026.07.24.shadow"
+    _register_promotable_candidate(application, version)
+
+    # Human-role shadow self-review stays rejected.
+    with pytest.raises(ModelTrainingConfigurationError, match="self-review"):
+        application.promote(
+            spec=spec,
+            version=version,
+            approval_payload=_approval(
+                model_version=version,
+                release_type="shadow",
+                approver="ml-training-operator",
+            ),
+            rollback_target=None,
+        )
+
+    # Tier 2 CANARY/FULL reject automated-validation-gate even with a distinct approver,
+    # and still reject self-review.
+    for prod_type in ("canary", "full"):
+        with pytest.raises(ModelTrainingConfigurationError, match="self-review"):
+            application.promote(
+                spec=spec,
+                version=version,
+                approval_payload=_approval(
+                    model_version=version,
+                    release_type=prod_type,
+                    role="automated-validation-gate",
+                    approver="ml-training-operator",
+                ),
+                rollback_target=version,
+            )
+        with pytest.raises(ModelTrainingConfigurationError, match="model-review-board or model-risk-owner"):
+            application.promote(
+                spec=spec,
+                version=version,
+                approval_payload=_approval(
+                    model_version=version,
+                    release_type=prod_type,
+                    role="automated-validation-gate",
+                    approver="auto-gate-bot",
+                ),
+                rollback_target=version,
+            )
+
+    # Tier 1 SHADOW with automated-validation-gate succeeds end-to-end.
+    promoted = application.promote(
+        spec=spec,
+        version=version,
+        approval_payload=_approval(
+            model_version=version,
+            release_type="shadow",
+            role="automated-validation-gate",
+            approver="ml-training-operator",
+        ),
+        rollback_target=None,
+    )
+    assert promoted["status"] == "promoted"
+    assert promoted["release_type"] == "SHADOW"
+    assert repository.get_alias(DEFAULT_MODEL_NAME, ModelAlias.SHADOW).version == version
 
 
 def test_promotion_approval_is_version_bound_and_prohibits_self_review() -> None:
