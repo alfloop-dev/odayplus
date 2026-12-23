@@ -54,6 +54,7 @@ from modules.listing.application.native_intake_pending_commands import NativeInt
 from modules.listing.application.native_intake_requester_authority import (
     NativeIntakeRequesterAuthorityUnavailable,
 )
+from modules.listing.application.native_intake_source_freshness import evaluate_snapshot_freshness
 from modules.listing.application.native_intake_source_policy import (
     NativeIntakeSourcePolicyConflict,
     NativeIntakeSourcePolicyUnavailable,
@@ -427,11 +428,45 @@ class CanonicalIntakeParserRunMetadata(_CanonicalRecordedMetadata):
     output_schema_version: str = Field(min_length=1, max_length=256)
 
 
+class CanonicalIntakeSnapshotFreshness(BaseModel):
+    """One snapshot's age under its source's current registry policy.
+
+    Evaluated at the page's database ``observed_at``. UNKNOWN covers an absent,
+    undefined or invalid policy and invalid or future observation times. This
+    grants or revokes no source action.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+    verdict: Literal["FRESH", "STALE", "UNKNOWN"]
+    reason_code: Literal["WITHIN_MAX_AGE", "MAX_AGE_EXCEEDED", "SOURCE_FRESHNESS_POLICY_UNDEFINED",
+        "SOURCE_FRESHNESS_POLICY_INVALID", "SOURCE_FRESHNESS_POLICY_UNAVAILABLE",
+        "SNAPSHOT_OBSERVATION_TIME_INVALID", "SNAPSHOT_OBSERVATION_TIME_IN_FUTURE"]
+    rule_version: Literal["native-source-freshness-v1"]
+    basis: Literal["observed_at"]
+    basis_at: AwareDatetime | None
+    stale_after: AwareDatetime | None
+    policy_version: str | None = Field(min_length=1, max_length=128)
+    max_age_seconds: int | None = Field(ge=1, le=2_147_483_647, strict=True)
+    source_policy_version: int | None = Field(ge=1, le=9_007_199_254_740_991, strict=True)
+
+    @model_validator(mode="after")
+    def verdict_matches_policy(self):
+        decided = self.verdict != "UNKNOWN"
+        if decided != (self.policy_version is not None and self.max_age_seconds is not None
+                       and self.stale_after is not None and self.basis_at is not None
+                       and self.source_policy_version is not None):
+            raise ValueError("Freshness verdict differs from its policy")
+        if decided and self.stale_after != self.basis_at + timedelta(seconds=self.max_age_seconds):
+            raise ValueError("Freshness bound differs from its policy")
+        return self
+
+
 class CanonicalIntakeSnapshotRecord(BaseModel):
     model_config = ConfigDict(extra="forbid")
     kind: Literal["SNAPSHOT"]
     recorded_at: AwareDatetime
     metadata: CanonicalIntakeSnapshotMetadata
+    freshness: CanonicalIntakeSnapshotFreshness
 
 
 class CanonicalIntakeParserRunRecord(BaseModel):
@@ -459,6 +494,10 @@ class CanonicalIntakeEvidencePage(BaseModel):
             stamp = item.metadata.stored_at if item.kind == "SNAPSHOT" else item.metadata.created_at
             if item.metadata.intake_id != self.intake_id or item.recorded_at != stamp or stamp > self.through_at:
                 raise ValueError("Evidence record differs from its parent or recorded time")
+            if item.kind == "SNAPSHOT" and item.freshness.verdict != "UNKNOWN" and (
+                    item.freshness.basis_at != item.metadata.observed_at
+                    or (item.freshness.verdict == "FRESH") != (self.observed_at < item.freshness.stale_after)):
+                raise ValueError("Snapshot freshness differs from its observation time")
         return self
 
 
@@ -699,6 +738,8 @@ def create_canonical_intakes_router(store) -> APIRouter:
             if backward:
                 chosen.reverse()
             items = []
+            freshness_source = repo.source_freshness_policy(tenant, row["source_id"]) if any(
+                record["kind"] == "SNAPSHOT" for record in chosen) else None
             for record in chosen:
                 snapshot = record["kind"] == "SNAPSHOT"
                 model = CanonicalIntakeSnapshotMetadata if snapshot else CanonicalIntakeParserRunMetadata
@@ -710,8 +751,14 @@ def create_canonical_intakes_router(store) -> APIRouter:
                         raise ValueError("Recorded generation differs")
                     metadata["object_generation"] = str(metadata["object_generation"])
                 record_model = CanonicalIntakeSnapshotRecord if snapshot else CanonicalIntakeParserRunRecord
-                items.append(record_model.model_validate({"kind": record["kind"],
-                    "recorded_at": record["recorded_at"], "metadata": metadata}))
+                payload = {"kind": record["kind"], "recorded_at": record["recorded_at"], "metadata": metadata}
+                if snapshot:
+                    # The one freshness owner: the snapshot's own source policy
+                    # at this read's database time, never a client timer.
+                    payload["freshness"] = vars(evaluate_snapshot_freshness(freshness_source,
+                        source_id=metadata["source_id"], observed_at=metadata["observed_at"],
+                        stored_at=metadata["stored_at"], evaluated_at=observed))
+                items.append(record_model.model_validate(payload))
 
             def at(item, direction):
                 reference = item.metadata.source_snapshot_id if item.kind == "SNAPSHOT" else item.metadata.parser_run_id

@@ -1230,6 +1230,27 @@ class CanonicalIntakeRepository:
                 item["metadata"]["source_snapshot_id" if item["kind"] == "SNAPSHOT" else "parser_run_id"]), reverse=backward)
             return records[:limit]
 
+    def source_freshness_policy(self, tenant: str, source_id: str) -> dict | None:
+        """Read the evidence source's current registry policy, or None if absent.
+
+        The whole row is projected so a database without the freshness patch
+        reads as an unavailable policy instead of an error or a default age.
+        """
+        from modules.listing.application.native_intake_source_freshness import (
+            SOURCE_FRESHNESS_POLICY_FIELDS,
+        )
+
+        with self.graph.transaction(tenant):
+            row = self.engine.query_one(
+                "SELECT to_jsonb(s) AS source FROM intake.source_registry s WHERE s.source_id=?", (source_id,))
+        if row is None:
+            return None
+        source = row["source"]
+        source = json.loads(source) if isinstance(source, str) else source
+        if not isinstance(source, dict):
+            raise ValueError("Recorded source policy is unavailable")
+        return {key: source[key] for key in ("source_id", "version", *SOURCE_FRESHNESS_POLICY_FIELDS) if key in source}
+
     def parser_fields(self, intake, run_id, *, intake_version, run_version, before):
         """Read the selected actual run through its original complete proof.
 

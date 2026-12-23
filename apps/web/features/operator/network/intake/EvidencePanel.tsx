@@ -1,6 +1,6 @@
 "use client";
 
-import type { AssistedIntake, AuditReference, CanonicalIntakeDetail, CanonicalIntakeEvidencePage, CanonicalIntakeParserRunMetadata, FieldValue } from "@oday-plus/openapi-client";
+import type { AssistedIntake, AuditReference, CanonicalIntakeDetail, CanonicalIntakeEvidencePage, CanonicalIntakeParserRunMetadata, CanonicalIntakeSnapshotFreshness, FieldValue } from "@oday-plus/openapi-client";
 import styles from "./intake.module.css";
 import { INTAKE_LINEAGE_GROUPS, hasLowLineageConfidence, intakeLineageGroup, policyLabel, policyTone } from "./intakeTypes";
 import { readCanonicalIntakeEvidence, type CanonicalIntakeReadContext } from "./canonicalIntakeReadClient";
@@ -26,6 +26,32 @@ export function EvidencePanel(props: EvidencePanelProps) {
 
 const loadEvidencePage: CanonicalIntakePageLoader<CanonicalIntakeEvidencePage> = (context, parent, cursor, signal, initial) =>
   readCanonicalIntakeEvidence(context, parent, cursor, initial.through_at, signal);
+
+const FRESHNESS_LABEL: Record<CanonicalIntakeSnapshotFreshness["verdict"], { label: string; tone: string }> = {
+  FRESH: { label: "未過期", tone: "good" }, STALE: { label: "已過期", tone: "watch" }, UNKNOWN: { label: "無法判定", tone: "neutral" },
+};
+const FRESHNESS_REASON: Record<CanonicalIntakeSnapshotFreshness["reason_code"], string> = {
+  WITHIN_MAX_AGE: "仍在來源政策的有效時間內", MAX_AGE_EXCEEDED: "已超過來源政策的有效時間",
+  SOURCE_FRESHNESS_POLICY_UNDEFINED: "來源尚未設定新鮮度政策", SOURCE_FRESHNESS_POLICY_INVALID: "來源的新鮮度政策內容無效",
+  SOURCE_FRESHNESS_POLICY_UNAVAILABLE: "無法讀取來源的新鮮度政策", SNAPSHOT_OBSERVATION_TIME_INVALID: "快照的觀察時間無效",
+  SNAPSHOT_OBSERVATION_TIME_IN_FUTURE: "快照的觀察時間晚於讀取時間",
+};
+
+/** Shows the API's own verdict as of its read time; no browser clock is used. */
+function SnapshotFreshness({ freshness, readAt }: { freshness: CanonicalIntakeSnapshotFreshness; readAt: string }) {
+  const { label, tone } = FRESHNESS_LABEL[freshness.verdict];
+  const rows = [
+    ["判定時間", readAt], ["時間依據（觀察時間）", freshness.basis_at], ["有效至", freshness.stale_after],
+    ["新鮮度政策版本", freshness.policy_version], ["來源設定版本", freshness.source_policy_version],
+    ["判定規則版本", freshness.rule_version],
+  ] as const;
+  return <div data-testid="snapshot-freshness">
+    <p>資料新鮮度 <span className={styles.chip} data-tone={tone}>{label} {freshness.verdict}</span> {FRESHNESS_REASON[freshness.reason_code]}</p>
+    <div className={styles.metaGrid}>{rows.map(([caption, value]) => <div key={caption}>
+      <span className={styles.metaCaption}>{caption}</span><div className={styles.metaValue}>{available(value)}</div>
+    </div>)}</div>
+  </div>;
+}
 
 function NativeEvidencePanel({ canonical, context, onSelectParserRun, selectedParserRunId, busy: commandBusy }: NativeEvidencePanelProps) {
   const { page, busy, error, selectCursor } = useCanonicalIntakeReadPage(context, canonical,
@@ -71,6 +97,7 @@ function NativeEvidencePanel({ canonical, context, onSelectParserRun, selectedPa
             <div className={styles.metaGrid}>{rows.map(([label, value]) => <div key={String(label)}>
               <span className={styles.metaCaption}>{label}</span><div className={styles.metaValue}>{available(value)}</div>
             </div>)}</div>
+            {item.kind === "SNAPSHOT" ? <SnapshotFreshness freshness={item.freshness} readAt={page.observed_at} /> : null}
             {item.kind === "PARSER_RUN" && onSelectParserRun ? <button className={styles.secondaryButton}
               type="button" disabled={commandBusy} aria-pressed={selectedParserRunId === item.metadata.parser_run_id}
               onClick={() => onSelectParserRun(item.metadata)}>檢視此解析紀錄的欄位</button> : null}
