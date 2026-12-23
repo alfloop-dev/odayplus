@@ -3863,6 +3863,120 @@
         "title": "CanonicalIntakeResolution",
         "type": "object"
       },
+      "CanonicalIntakeSnapshotFreshness": {
+        "additionalProperties": false,
+        "description": "One snapshot's age under its source's current registry policy.\n\nEvaluated at the page's database ``observed_at``. UNKNOWN covers an absent,\nundefined or invalid policy and invalid or future observation times. This\ngrants or revokes no source action.",
+        "properties": {
+          "basis": {
+            "const": "observed_at",
+            "title": "Basis",
+            "type": "string"
+          },
+          "basis_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Basis At"
+          },
+          "max_age_seconds": {
+            "anyOf": [
+              {
+                "maximum": 2147483647.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Age Seconds"
+          },
+          "policy_version": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Version"
+          },
+          "reason_code": {
+            "enum": [
+              "WITHIN_MAX_AGE",
+              "MAX_AGE_EXCEEDED",
+              "SOURCE_FRESHNESS_POLICY_UNDEFINED",
+              "SOURCE_FRESHNESS_POLICY_INVALID",
+              "SOURCE_FRESHNESS_POLICY_UNAVAILABLE",
+              "SNAPSHOT_OBSERVATION_TIME_INVALID",
+              "SNAPSHOT_OBSERVATION_TIME_IN_FUTURE"
+            ],
+            "title": "Reason Code",
+            "type": "string"
+          },
+          "rule_version": {
+            "const": "native-source-freshness-v1",
+            "title": "Rule Version",
+            "type": "string"
+          },
+          "source_policy_version": {
+            "anyOf": [
+              {
+                "maximum": 9007199254740991.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Policy Version"
+          },
+          "stale_after": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stale After"
+          },
+          "verdict": {
+            "enum": [
+              "FRESH",
+              "STALE",
+              "UNKNOWN"
+            ],
+            "title": "Verdict",
+            "type": "string"
+          }
+        },
+        "required": [
+          "verdict",
+          "reason_code",
+          "rule_version",
+          "basis",
+          "basis_at",
+          "stale_after",
+          "policy_version",
+          "max_age_seconds",
+          "source_policy_version"
+        ],
+        "title": "CanonicalIntakeSnapshotFreshness",
+        "type": "object"
+      },
       "CanonicalIntakeSnapshotMetadata": {
         "additionalProperties": false,
         "properties": {
@@ -3997,6 +4111,9 @@
       "CanonicalIntakeSnapshotRecord": {
         "additionalProperties": false,
         "properties": {
+          "freshness": {
+            "$ref": "#/components/schemas/CanonicalIntakeSnapshotFreshness"
+          },
           "kind": {
             "const": "SNAPSHOT",
             "title": "Kind",
@@ -4014,7 +4131,8 @@
         "required": [
           "kind",
           "recorded_at",
-          "metadata"
+          "metadata",
+          "freshness"
         ],
         "title": "CanonicalIntakeSnapshotRecord",
         "type": "object"

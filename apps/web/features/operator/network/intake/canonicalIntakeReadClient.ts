@@ -2,6 +2,7 @@ import type {
   CanonicalIdentityPlanningContext, CanonicalIdentityReceipt, CanonicalIdentitySummary,
   CanonicalIntakeAssistedEntryRequestReceipt, CanonicalIntakeDetail, CanonicalIntakePage, CanonicalIntakeReceipt, CanonicalIntakeSummary, CanonicalIntakeWorkflow,
   CanonicalIntakeHistoryPage, CanonicalIntakeSourceInfo, CanonicalIntakeEvidencePage, CanonicalIntakeParserFields, CanonicalIntakeParserRunMetadata,
+  CanonicalIntakeSnapshotFreshness,
   CanonicalMatchCasePropertyPage, CreateMatchCaseRequest, MatchCaseReceipt,
   DuplicateProposal, IdentityReviewRequest, ListingConfirmation, MatchCaseSummary, MergeProposal, NativeAssistedEntryCommand, SplitProposal, SubmitCanonicalIntakeRequest,
   NativeReceiptCommitted_CanonicalIntakeReceipt_, NativeReceiptNotObserved,
@@ -138,6 +139,26 @@ const snapshotMetadataKeys = ["source_snapshot_id", "intake_id", "source_id", "c
 const parserMetadataKeys = ["parser_run_id", "intake_id", "source_snapshot_id", "parser_release_id", "source_id", "status",
   "version", "created_at", "started_at", "completed_at", "correlation_id", "semantic_version", "package_name", "output_schema_version"];
 
+const freshnessKeys = ["verdict", "reason_code", "rule_version", "basis", "basis_at", "stale_after", "policy_version",
+  "max_age_seconds", "source_policy_version"];
+const freshnessReasons: Record<CanonicalIntakeSnapshotFreshness["verdict"], readonly CanonicalIntakeSnapshotFreshness["reason_code"][]> = {
+  FRESH: ["WITHIN_MAX_AGE"], STALE: ["MAX_AGE_EXCEEDED"],
+  UNKNOWN: ["SOURCE_FRESHNESS_POLICY_UNDEFINED", "SOURCE_FRESHNESS_POLICY_INVALID", "SOURCE_FRESHNESS_POLICY_UNAVAILABLE",
+    "SNAPSHOT_OBSERVATION_TIME_INVALID", "SNAPSHOT_OBSERVATION_TIME_IN_FUTURE"],
+};
+
+/** Accept only a complete server verdict bound to this snapshot's observation
+ * time. The browser never works out an age or replaces the verdict. */
+function snapshotFreshness(v: unknown, observedAt: unknown): v is CanonicalIntakeSnapshotFreshness {
+  if (!object(v) || !onlyKeys(v, freshnessKeys) || v.rule_version !== "native-source-freshness-v1" || v.basis !== "observed_at"
+    || v.verdict !== "FRESH" && v.verdict !== "STALE" && v.verdict !== "UNKNOWN"
+    || !(freshnessReasons[v.verdict] as readonly unknown[]).includes(v.reason_code) || !nullableVersion(v.source_policy_version)) return false;
+  if (v.basis_at !== (v.reason_code === "SNAPSHOT_OBSERVATION_TIME_INVALID" ? null : observedAt)) return false;
+  return v.verdict === "UNKNOWN"
+    ? v.stale_after === null && v.policy_version === null && v.max_age_seconds === null
+    : timestamp(v.stale_after) && text(v.policy_version, 128) && version(v.max_age_seconds) && version(v.source_policy_version);
+}
+
 function evidencePage(v: unknown, parent: CanonicalIntakeSummary, sourceId: string | null, through?: string): v is CanonicalIntakeEvidencePage {
   if (!object(v) || !onlyKeys(v, ["intake_id", "intake_version", "through_at", "observed_at", "items", "next_cursor", "previous_cursor"])
     || v.intake_id !== parent.intake_id || v.intake_version !== parent.version
@@ -146,7 +167,7 @@ function evidencePage(v: unknown, parent: CanonicalIntakeSummary, sourceId: stri
     || !Array.isArray(v.items) || v.items.length > 25) return false;
   const items = v.items;
   const valid = items.every((item) => {
-    if (!object(item) || !onlyKeys(item, ["kind", "recorded_at", "metadata"]) || !timestamp(item.recorded_at)
+    if (!object(item) || !onlyKeys(item, ["kind", "recorded_at", "metadata", ...(item.kind === "SNAPSHOT" ? ["freshness"] : [])]) || !timestamp(item.recorded_at)
       || Date.parse(item.recorded_at) > Date.parse(v.through_at as string) || !object(item.metadata)) return false;
     const m = item.metadata;
     if (m.intake_id !== parent.intake_id || sourceId === null || m.source_id !== sourceId || !version(m.version)) return false;
@@ -157,7 +178,8 @@ function evidencePage(v: unknown, parent: CanonicalIntakeSummary, sourceId: stri
       && typeof m.capture_method === "string" && ["SERVER_RETRIEVAL", "OPERATOR_UPLOAD", "APPROVED_FEED", "MANUAL_ENTRY"].includes(m.capture_method)
       && text(m.retention_class, 64) && (m.purge_after === null || timestamp(m.purge_after)) && typeof m.legal_hold === "boolean"
       && (m.object_generation === null || typeof m.object_generation === "string" && /^[1-9][0-9]{0,18}$/.test(m.object_generation))
-      && typeof m.residency_mode === "string" && ["TW_ONLY", "APPROVED_APAC_DR"].includes(m.residency_mode);
+      && typeof m.residency_mode === "string" && ["TW_ONLY", "APPROVED_APAC_DR"].includes(m.residency_mode)
+      && snapshotFreshness(item.freshness, m.observed_at);
     if (item.kind === "PARSER_RUN") return onlyKeys(m, parserMetadataKeys) && uuid(m.parser_run_id)
       && uuid(m.source_snapshot_id) && uuid(m.parser_release_id) && uuid(m.correlation_id)
       && typeof m.status === "string" && ["QUEUED", "RUNNING", "SUCCEEDED", "PARTIAL", "FAILED", "CANCELLED"].includes(m.status)

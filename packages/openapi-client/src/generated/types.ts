@@ -700,6 +700,23 @@ export type CanonicalIntakeResolution = {
   property_version: number;
 };
 
+/** One snapshot's age under its source's current registry policy.
+
+Evaluated at the page's database ``observed_at``. UNKNOWN covers an absent,
+undefined or invalid policy and invalid or future observation times. This
+grants or revokes no source action. */
+export type CanonicalIntakeSnapshotFreshness = {
+  basis: "observed_at";
+  basis_at: string | null;
+  max_age_seconds: number | null;
+  policy_version: string | null;
+  reason_code: "WITHIN_MAX_AGE" | "MAX_AGE_EXCEEDED" | "SOURCE_FRESHNESS_POLICY_UNDEFINED" | "SOURCE_FRESHNESS_POLICY_INVALID" | "SOURCE_FRESHNESS_POLICY_UNAVAILABLE" | "SNAPSHOT_OBSERVATION_TIME_INVALID" | "SNAPSHOT_OBSERVATION_TIME_IN_FUTURE";
+  rule_version: "native-source-freshness-v1";
+  source_policy_version: number | null;
+  stale_after: string | null;
+  verdict: "FRESH" | "STALE" | "UNKNOWN";
+};
+
 /** CanonicalIntakeSnapshotMetadata */
 export type CanonicalIntakeSnapshotMetadata = {
   byte_length: number;
@@ -722,6 +739,7 @@ export type CanonicalIntakeSnapshotMetadata = {
 
 /** CanonicalIntakeSnapshotRecord */
 export type CanonicalIntakeSnapshotRecord = {
+  freshness: CanonicalIntakeSnapshotFreshness;
   kind: "SNAPSHOT";
   metadata: CanonicalIntakeSnapshotMetadata;
   recorded_at: string;
