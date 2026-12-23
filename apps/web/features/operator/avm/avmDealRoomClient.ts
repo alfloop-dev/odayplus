@@ -14,13 +14,20 @@ export type Case = { case_id: string; store_id: string; status: string; created_
   status_history: Array<{ from_status: string; to_status: string; actor: string; reason: string; timestamp: string; correlation_id: string }> };
 export type Room = { dataroom_id: string; case_id: string; checklist: Array<{ document_id: string; name: string; status: string; source_snapshot_id: string | null }>;
   completeness: number; is_complete: boolean; missing_documents: string[]; valuation_card: Record<string, unknown> };
-export type Artifact = { exportId: string; sha256: string; bytes: number; filename: string };
+export type DataProvenance = { businessData: "SIMULATED" | "live_observed" | "unknown"; externalData: "external_observed" | "unknown";
+  classificationBasis: string; reasonCode: string | null; sourceSnapshotIds: string[] };
+export type Artifact = { exportId: string; sha256: string; bytes: number; filename: string; dataProvenance?: DataProvenance | null };
+export type AttachmentStatus = "available" | "expired" | "revoked" | "provider_unavailable";
+export type Attachment = { fileId: string; documentId: string; version: number; filename: string; contentType: string;
+  sizeBytes: number; sha256: string; uploadedBy: string; uploadedAt: string; expiresAt: string | null;
+  revokedAt: string | null; revokedBy: string | null; revokedReason: string | null; status: AttachmentStatus };
+export type ReportFormat = "json" | "csv" | "pdf";
 export type Detail = { context: Context; expectedVersion: string; case: Case; report: Report | null; reportHistory: Report[];
   creatorVerification: { verified: boolean; reasonCode?: string }; financeVerification: { verified: boolean; reasonCode?: string };
-  normalizedMargin: Margin | null; dataRoom: Room | null; sourceSnapshotIds: string[]; sensitiveValuesVisible: boolean;
+  normalizedMargin: Margin | null; dataRoom: Room | null; sourceSnapshotIds: string[]; dataProvenance: DataProvenance; sensitiveValuesVisible: boolean;
   exportCount: number; reportAvailability: { state: "available" | "unavailable"; reasonCode: string | null };
   actions: Record<Operation, boolean>; exports: Array<{ export_id: string; actor: string; reason: string; exported_at: string; correlation_id: string; artifact: Artifact | null }>;
-  attachmentProvider: { available: false; reasonCode: string } };
+  attachmentProvider: { available: boolean; reasonCode: string | null }; attachments?: Attachment[] };
 export type Row = Pick<Detail, "case" | "report" | "dataRoom" | "expectedVersion" | "actions" | "sensitiveValuesVisible" | "reportAvailability" | "exportCount">;
 export type Receipt = { sourceId: string; operation: string; actor: string; auditEventId: string; correlationId: string; artifact: Artifact | null; deliveryStatus: string };
 export class SupersededAVMRead extends Error {
@@ -34,6 +41,15 @@ function invalid(): never { throw new Error("AVM 來源格式或物件識別無�
 export function parseContext(value: unknown): Context {
   if (!object(value) || !text(value.subjectId) || !text(value.tenantId) || typeof value.contextKey !== "string" || !hash.test(value.contextKey) || typeof value.canCreate !== "boolean") invalid();
   return value as Context;
+}
+export const provenanceText = (value: DataProvenance) =>
+  `business=${value.businessData}、external=${value.externalData}（依據 ${value.classificationBasis}${value.reasonCode ? `；原因 ${value.reasonCode}` : ""}）`;
+export function isDataProvenance(value: unknown): value is DataProvenance {
+  if (!object(value) || !["SIMULATED", "live_observed", "unknown"].includes(String(value.businessData))
+    || !["external_observed", "unknown"].includes(String(value.externalData)) || !text(value.classificationBasis)
+    || !Array.isArray(value.sourceSnapshotIds) || !value.sourceSnapshotIds.every(text)) return false;
+  // An unknown axis must say why; it is never shown as a bare blank.
+  return text(value.reasonCode) || value.reasonCode === null && value.businessData !== "unknown" && value.externalData !== "unknown";
 }
 function parseReport(value: unknown, parent: Case): Report | null {
   if (value === null) return null;
@@ -72,8 +88,28 @@ function parseRow(value: unknown): Row {
 export function parseDetail(value: unknown, caseId: string): Detail {
   const base = parseRow(value);
   if (!object(value) || base.case.case_id !== caseId || !Array.isArray(value.reportHistory)
-    || !Array.isArray(value.sourceSnapshotIds) || !value.sourceSnapshotIds.every(text) || !Array.isArray(value.exports)
-    || !object(value.attachmentProvider) || value.attachmentProvider.available !== false || !text(value.attachmentProvider.reasonCode)) invalid();
+    || !Array.isArray(value.sourceSnapshotIds) || !value.sourceSnapshotIds.every(text) || !isDataProvenance(value.dataProvenance) || !Array.isArray(value.exports)
+    || !object(value.attachmentProvider) || typeof value.attachmentProvider.available !== "boolean"
+    || (value.attachmentProvider.available ? value.attachmentProvider.reasonCode !== null : !text(value.attachmentProvider.reasonCode))) invalid();
+  const providerAvailable = (value.attachmentProvider as { available: boolean }).available;
+  let parsedAttachments: Attachment[] = [];
+  if (value.attachments !== undefined) {
+    if (!Array.isArray(value.attachments)) invalid();
+    parsedAttachments = value.attachments.map((row) => {
+      if (!object(row) || ![row.fileId, row.documentId, row.filename, row.contentType, row.uploadedBy, row.uploadedAt].every(text)
+        || !Number.isInteger(row.version) || (row.version as number) < 1
+        || !Number.isInteger(row.sizeBytes) || (row.sizeBytes as number) < 1
+        || typeof row.sha256 !== "string" || !hash.test(row.sha256)
+        || (row.expiresAt !== null && !text(row.expiresAt))
+        || (row.revokedAt !== null && !text(row.revokedAt))
+        || (row.revokedBy !== null && !text(row.revokedBy))
+        || (row.revokedReason !== null && !text(row.revokedReason))
+        || !["available", "expired", "revoked", "provider_unavailable"].includes(String(row.status))) invalid();
+      return row as unknown as Attachment;
+    });
+  } else if (providerAvailable) {
+    invalid();
+  }
   parseContext(value.context); value.reportHistory.forEach((report) => parseReport(report, base.case));
   if (!object(value.creatorVerification) || typeof value.creatorVerification.verified !== "boolean"
     || !object(value.financeVerification) || typeof value.financeVerification.verified !== "boolean") invalid();
@@ -83,8 +119,9 @@ export function parseDetail(value: unknown, caseId: string): Detail {
   if (value.exports.some((row) => !object(row) || ![row.export_id, row.actor, row.reason, row.exported_at, row.correlation_id].every(text)
     || row.artifact !== null && (!object(row.artifact) || row.artifact.exportId !== row.export_id
       || typeof row.artifact.sha256 !== "string" || !hash.test(row.artifact.sha256)
-      || !Number.isInteger(row.artifact.bytes) || (row.artifact.bytes as number) < 1 || !text(row.artifact.filename)))) invalid();
-  return { ...value, ...base } as unknown as Detail;
+      || !Number.isInteger(row.artifact.bytes) || (row.artifact.bytes as number) < 1 || !text(row.artifact.filename)
+      || row.artifact.dataProvenance !== undefined && row.artifact.dataProvenance !== null && !isDataProvenance(row.artifact.dataProvenance)))) invalid();
+  return { ...value, ...base, attachments: parsedAttachments } as unknown as Detail;
 }
 export function createAVMDealRoomClient(current: () => boolean, fetcher: typeof fetch = fetch) {
   async function session() {
@@ -157,10 +194,12 @@ export function createAVMDealRoomClient(current: () => boolean, fetcher: typeof 
       if (next.context.contextKey !== detail.context.contextKey) throw new SupersededAVMRead();
       return { detail: next, receipt: value.receipt as unknown as Receipt };
     },
-    async download(detail: Detail, artifact: Artifact) {
+    async download(detail: Detail, artifact: Artifact, format: ReportFormat = "json") {
+      if (!["json", "csv", "pdf"].includes(format) || !/^avm-export-[a-f0-9-]+\.json$/.test(artifact.filename)
+        || artifact.filename !== `${artifact.exportId}.json`) invalid();
       await verify(detail.context);
       let response: Response;
-      try { response = await fetcher(`/api/v1/operator/avm/cases/${encodeURIComponent(detail.case.case_id)}/dataroom/exports/${encodeURIComponent(artifact.exportId)}`, {
+      try { response = await fetcher(`/api/v1/operator/avm/cases/${encodeURIComponent(detail.case.case_id)}/dataroom/exports/${encodeURIComponent(artifact.exportId)}?format=${format}`, {
           credentials: "include", cache: "no-store", headers: { "If-Actor-Match": detail.context.subjectId },
         }); } catch (failure) { await verify(detail.context); throw failure; }
       await verify(detail.context);
@@ -170,9 +209,35 @@ export function createAVMDealRoomClient(current: () => boolean, fetcher: typeof 
       await verify(detail.context);
       const digest = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), (v) => v.toString(16).padStart(2, "0")).join("");
       await verify(detail.context);
-      if (digest !== artifact.sha256 || bytes.byteLength !== artifact.bytes || response.headers.get("X-AVM-Export-Id") !== artifact.exportId
-        || response.headers.get("X-Content-SHA256") !== digest || !/^avm-export-[a-f0-9-]+\.json$/.test(artifact.filename)) invalid();
-      return new Blob([bytes], { type: "application/json" });
+      const mediaType = { json: "application/json", csv: "text/csv", pdf: "application/pdf" }[format];
+      if (bytes.byteLength < 1 || response.headers.get("X-AVM-Export-Id") !== artifact.exportId
+        || response.headers.get("X-Content-SHA256") !== digest
+        || response.headers.get("ETag") !== `"${digest}:${artifact.sha256}"`
+        || response.headers.get("Content-Type")?.split(";")[0] !== mediaType
+        || format === "json" && (digest !== artifact.sha256 || bytes.byteLength !== artifact.bytes)) invalid();
+      return new Blob([bytes], { type: mediaType });
+    },
+    async downloadAttachment(detail: Detail, attachment: Attachment) {
+      if (!text(attachment.fileId) || !Number.isInteger(attachment.version) || attachment.version < 1
+        || !hash.test(attachment.sha256) || !Number.isInteger(attachment.sizeBytes) || attachment.sizeBytes < 1
+        || !text(attachment.contentType) || !text(attachment.filename)) invalid();
+      await verify(detail.context);
+      let response: Response;
+      try { response = await fetcher(`/api/v1/operator/avm/cases/${encodeURIComponent(detail.case.case_id)}/dataroom/attachments/${encodeURIComponent(attachment.fileId)}?version=${attachment.version}`, {
+          credentials: "include", cache: "no-store", headers: { "If-Actor-Match": detail.context.subjectId },
+        }); } catch (failure) { await verify(detail.context); throw failure; }
+      await verify(detail.context);
+      if (!response.ok) throw new Error(`原始附件讀取未完成（HTTP ${response.status}）。`);
+      let bytes: ArrayBuffer;
+      try { bytes = await response.arrayBuffer(); } catch (failure) { await verify(detail.context); throw failure; }
+      await verify(detail.context);
+      const digest = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), (v) => v.toString(16).padStart(2, "0")).join("");
+      await verify(detail.context);
+      if (bytes.byteLength !== attachment.sizeBytes || digest !== attachment.sha256
+        || response.headers.get("X-Content-SHA256") !== digest
+        || response.headers.get("ETag") !== `"${digest}:v${attachment.version}"`
+        || response.headers.get("Content-Type")?.split(";")[0] !== attachment.contentType) invalid();
+      return new Blob([bytes], { type: attachment.contentType });
     },
   };
 }

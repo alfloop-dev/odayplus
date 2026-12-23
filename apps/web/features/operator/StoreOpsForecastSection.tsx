@@ -3,12 +3,15 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { DataStatusBadge, Table, type TableColumnSpec } from "@oday-plus/ui";
 import { Button, StatusBadge } from "./components";
+import { provenanceText } from "./avm/avmDealRoomClient";
 import { operatorSecurityHeaders } from "./operatorSecurityHeaders";
 import {
-  isObservedWindow, observedCalculation, operationalDimensionSpec, readCurrentForecast, recordedQualityAtRun,
+  downloadRecordedForecastReport, isObservedWindow, observedCalculation, operationalDimensionSpec,
+  readCurrentForecast, recordedQualityAtRun,
   recordedRootCause, visibleForecastCsv,
-  type ForecastBand, type ForecastReadGuardFactory, type ForecastReadResult, type ObservedCalculation,
-  type ObservedSourceEvent, type RecordedForecast, type RootCauseEvidenceRole, type RootCauseJudgement,
+  type ForecastBand, type ForecastReadGuardFactory, type ForecastReadResult, type ForecastReportFormat,
+  type ObservedCalculation, type ObservedSourceEvent, type RecordedForecast, type RootCauseEvidenceRole,
+  type RootCauseJudgement,
   type RootCauseUnavailableReason,
 } from "./storeOpsForecastClient";
 import styles from "./designAligned.module.css";
@@ -275,7 +278,11 @@ export function StoreOpsForecastView({ read, storeId, showQuality = true }: { re
   const numerator = forecast ? (forecast.metricNumerator ?? forecast.actualRevenue) : 0;
   const denominator = forecast ? (forecast.metricDenominator ?? forecast.siteScoreBaselineP50) : null;
   const metricVal = forecast ? (forecast.metricValue ?? forecast.siteScoreGapRatio) : 0;
-  const dataProvenance = forecast?.dataProvenance ?? forecast?.producerBinding?.dataProvenance ?? "未提供";
+  const claimed = forecast?.dataProvenance ?? forecast?.producerBinding?.dataProvenance ?? null;
+  const classified = forecast?.sourceClassification?.businessData ?? "未提供";
+  // The server's classification leads; a differing submitted word is only a claim.
+  const dataProvenance = claimed === null || claimed === classified
+    ? classified : `${classified}；來源自述 ${claimed}，未經伺服器核對`;
   const sourceEventIds = forecast?.sourceEventIds ?? forecast?.producerBinding?.sourceEventIds ?? [];
   const observationColumns: TableColumnSpec<{ id: string }>[] = [
     { id: "windowStart", header: "觀測窗起", render: () => observationWindow?.start ?? "未提供" },
@@ -309,6 +316,33 @@ export function StoreOpsForecastView({ read, storeId, showQuality = true }: { re
       const link = document.createElement("a"); link.href = url;
       link.download = `forecast-${storeId.replace(/[^a-zA-Z0-9_.-]/g, "_")}-v${forecast.forecastVersion}.csv`;
       link.click();
+    } catch { if (current()) setExportError(true); }
+    finally {
+      if (url !== null) URL.revokeObjectURL(url);
+      if (current()) setExporting(false);
+    }
+  };
+
+  const exportVerified = async (format: ForecastReportFormat) => {
+    if (!forecast || exporting || context.current !== contextKey) return;
+    const epoch = generation.current;
+    const current = () => epoch === generation.current && context.current === contextKey;
+    const guard = sourceGuard.current;
+    setExportError(false);
+    setExporting(true);
+    let url: string | null = null;
+    try {
+      const report = await downloadRecordedForecastReport({
+        issueId: `ISS-FC-${forecast.alertId}`,
+        storeId,
+        forecast,
+        format,
+        headers: operatorSecurityHeaders(JSON.parse(contextKey)[3] as string),
+        guard: guard ? async () => current() && await guard() : undefined,
+      });
+      if (!current()) return;
+      url = URL.createObjectURL(report.blob);
+      const link = document.createElement("a"); link.href = url; link.download = report.filename; link.click();
     } catch { if (current()) setExportError(true); }
     finally {
       if (url !== null) URL.revokeObjectURL(url);
@@ -353,6 +387,11 @@ export function StoreOpsForecastView({ read, storeId, showQuality = true }: { re
         <Button size="sm" disabled={exporting} onClick={() => void exportVisible()}>
           {observed ? "匯出目前顯示的觀測 CSV" : "匯出目前顯示的預測 CSV"}
         </Button>
+        {(["json", "csv", "pdf"] as const).map(format => (
+          <Button key={format} size="sm" disabled={exporting} onClick={() => void exportVerified(format)}>
+            下載已驗證報告 {format.toUpperCase()}
+          </Button>
+        ))}
         {exportError ? <p role="alert">匯出未完成，請重試。</p> : null}
         <StoreOpsForecastRootCause forecast={forecast} />
         <details>
@@ -375,12 +414,16 @@ export function StoreOpsForecastView({ read, storeId, showQuality = true }: { re
             </> : forecast.producerBinding ? <>
               <dt>計算來源</dt><dd>{forecast.producerBinding.producerKind}（{forecast.producerBinding.engine}）</dd>
               <dt>產生器／版本</dt><dd>{forecast.producerBinding.producerName}／{forecast.producerBinding.producerVersion}</dd>
-              <dt>資料來源型態</dt><dd>{dataProvenance}</dd>
+              <dt>來源自述（未核對）</dt><dd>{claimed ?? "未提供"}</dd>
               <dt>模型訓練狀態</dt><dd>未訓練模型（規則計算）</dd>
               <dt>原始事件</dt><dd>{sourceEventIds.join("、")}</dd>
             </> : null}
             <dt>特徵版本</dt><dd>{forecast.featureVersion}</dd>
             <dt>告警政策</dt><dd>{forecast.policy.id}／{forecast.policy.version}／{forecast.policy.versionId}</dd>
+            <dt>資料來源分類（與報告相同）</dt>
+            <dd data-testid="forecast-source-classification">
+              {forecast.sourceClassification ? provenanceText(forecast.sourceClassification) : "未提供"}
+            </dd>
             <dt>來源快照</dt><dd>{forecast.sourceSnapshotIds.join("、")}</dd>
           </dl>
         </details>

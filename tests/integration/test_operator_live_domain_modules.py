@@ -1970,6 +1970,58 @@ def test_canonical_governance_export_persists_delivers_and_reads_back_after_rest
             assert row["deliveryStatus"] == "delivered"
             assert row["externalAcknowledged"] is True
             assert row["downloadReady"] is True
+
+            # Verify cross-format numeric/version parity (JSON, CSV ZIP, PDF) via the
+            # single retained reader bound to the same export/decision/version.
+            import csv
+            import hashlib
+            import io
+            import json
+            import zipfile
+
+            from pypdf import PdfReader
+
+            from modules.opsboard.audit.application.evidence_general_read import (
+                GeneralSiteScoreRetainedReader,
+            )
+
+            factory3 = GeneralSiteScoreExportFactory(
+                bundle3,
+                audit_log=bundle3.audit_log,
+                evidence_store=bundle3.evidence_store,
+                queue=bundle3.job_queue,
+            )
+            reader3 = GeneralSiteScoreRetainedReader(factory3(tenant))
+            stored3 = bundle3.evidence_store.get(pkg["id"])
+            assert stored3 is not None
+            from shared.auth import DataClassification, Principal, Role, Scope
+
+            principal3 = Principal(
+                subject_id="independent-exporter",
+                roles=frozenset({Role.AUDITOR, Role.SITE_REVIEWER}),
+                scope=Scope(
+                    tenant_id=tenant,
+                    modules=frozenset({"operator_console", "sitescore", "audit"}),
+                    clearance=DataClassification.CONFIDENTIAL,
+                ),
+                authenticated=True,
+            )
+            artifacts = {
+                fmt: reader3.artifact(principal3, pkg["id"], correlation_id=f"gov-parity-{fmt}", format=fmt)
+                for fmt in ("json", "csv", "pdf")
+            }
+            for _fmt, art in artifacts.items():
+                assert art.sha256 == hashlib.sha256(art.content).hexdigest()
+            doc_json = json.loads(artifacts["json"].content)
+            assert doc_json["sections"]["decision_log"][0]["decision_id"] == decision.decision_id
+            assert doc_json["sections"]["decision_log"][0]["decision_version"] == decision.version
+            assert artifacts["json"].sha256 == pkg["artifactSha256"]
+            with zipfile.ZipFile(io.BytesIO(artifacts["csv"].content)) as zf:
+                d_rows = list(csv.DictReader(io.StringIO(zf.read("decision-log.csv").decode("utf-8"))))
+                assert d_rows[0]["decision_id"] == decision.decision_id
+                assert int(d_rows[0]["decision_version"]) == decision.version
+            pdf_text = "\n".join(page.extract_text() for page in PdfReader(io.BytesIO(artifacts["pdf"].content)).pages)
+            assert decision.decision_id in pdf_text
     finally:
         bundle3.engine.close()
 

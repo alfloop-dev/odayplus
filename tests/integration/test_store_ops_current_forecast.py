@@ -793,6 +793,286 @@ def test_later_policy_handoff_does_not_replace_old_selected_alert_recommendation
     _assert_read_only(case, before, calls)
 
 
+def _report(client, issue_id, recorded, fmt):
+    import hashlib
+
+    response = client.get(
+        f"{BASE}/issues/{issue_id}/forecast/report",
+        headers=_headers("ops", correlation_id=f"forecast-report-{fmt}"),
+        params={"format": fmt, "expected_output_id": recorded["forecastOutputId"],
+                "expected_forecast_version": recorded["forecastVersion"]},
+    )
+    assert response.status_code == 200, response.text
+    assert response.headers["X-Content-SHA256"] == hashlib.sha256(response.content).hexdigest()
+    return response
+
+
+def _assert_report_is_the_screen_read(client, issue_id, recorded):
+    """JSON carries every field the screen reads; CSV/PDF carry the same numbers."""
+    import csv
+    import io
+
+    from pypdf import PdfReader
+
+    document = _report(client, issue_id, recorded, "json").json()
+    renamed = {"dataProvenance", "sourceClassification"}
+    assert {key: document[key] for key in recorded if key not in renamed} == {
+        key: value for key, value in recorded.items() if key not in renamed}
+    source = recorded["sourceClassification"]
+    assert document["dataProvenance"] == source
+    rows = list(csv.DictReader(io.StringIO(_report(client, issue_id, recorded, "csv").text)))
+    # The shared evidence CSV writer quotes a leading "-" against formula execution.
+    assert float(rows[0]["metric_value"].lstrip("'")) == recorded["metricValue"]
+    assert float(rows[0]["metric_numerator"]) == recorded["metricNumerator"]
+    assert float(rows[0]["metric_denominator"]) == recorded["metricDenominator"]
+    assert rows[0]["root_cause_state"] == recorded["rootCause"]["state"]
+    assert {row["forecast_output_id"] for row in rows} == {recorded["forecastOutputId"]}
+    pdf = _report(client, issue_id, recorded, "pdf").content
+    text = "\n".join(page.extract_text() for page in PdfReader(io.BytesIO(pdf)).pages)
+    assert {(row["data_provenance_business"], row["data_provenance_external"], row["data_provenance_basis"],
+             row["data_provenance_reason"]) for row in rows} == {
+        (source["businessData"], source["externalData"], source["classificationBasis"], source["reasonCode"] or "")}
+    assert (f"Data provenance: business={source['businessData']}, external={source['externalData']} "
+            f"(basis={source['classificationBasis']})") in " ".join(text.split())
+    assert f"({recorded['targetMetric']}): {recorded['metricValue']} ratio" in text
+    return document, rows, text
+
+
+def test_forecast_report_exports_match_evidence_across_json_csv_and_pdf_with_audit(case):
+    import csv
+    import hashlib
+    import io
+    import json
+
+    from pypdf import PdfReader
+
+    evidence = _read(case)
+    assert evidence.status_code == 200, evidence.text
+    recorded = evidence.json()["forecast"]["data"]
+
+    responses = {}
+    for fmt in ("json", "csv", "pdf"):
+        resp = case.client.get(
+            f"{BASE}/issues/{case.issue_id}/forecast/report",
+            headers=_headers("ops", correlation_id=f"forecast-report-{fmt}"),
+            params={
+                "format": fmt,
+                "expected_output_id": recorded["forecastOutputId"],
+                "expected_forecast_version": recorded["forecastVersion"],
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        digest = hashlib.sha256(resp.content).hexdigest()
+        assert resp.headers["X-Content-SHA256"] == digest
+        assert resp.headers["ETag"].startswith(f'"{digest}:')
+        assert resp.headers["ETag"].endswith('"')
+        assert resp.headers["Content-Disposition"].endswith(f'.{fmt}"')
+        responses[fmt] = resp
+
+    doc = json.loads(responses["json"].content)
+    assert doc["schema"] == "forecastops.issue-report.v1"
+    assert doc["forecastOutputId"] == recorded["forecastOutputId"]
+    assert doc["forecastVersion"] == recorded["forecastVersion"]
+    assert doc["bands"] == recorded["bands"]
+    assert doc["actualRevenue"] == recorded["actualRevenue"]
+    assert doc["dataProvenance"]["businessData"] == "unknown"
+    assert doc["dataProvenance"]["externalData"] == "unknown"
+    assert doc["dataProvenance"]["reasonCode"] == "FORECAST_SOURCE_DATA_PROVENANCE_NOT_RECORDED"
+
+    csv_rows = list(csv.DictReader(io.StringIO(responses["csv"].text)))
+    assert len(csv_rows) == 4
+    for row, band in zip(csv_rows, recorded["bands"], strict=True):
+        assert int(row["horizon_weeks"]) == band["horizonWeeks"]
+        assert float(row["p10"]) == band["p10"]
+        assert float(row["p50"]) == band["p50"]
+        assert float(row["p90"]) == band["p90"]
+        assert row["forecast_output_id"] == recorded["forecastOutputId"]
+        assert row["data_provenance_business"] == "unknown"
+        assert row["data_provenance_external"] == "unknown"
+
+    pdf_text = "\n".join(page.extract_text() for page in PdfReader(io.BytesIO(responses["pdf"].content)).pages)
+    assert recorded["forecastOutputId"] in pdf_text
+    assert "FORECAST_SOURCE_DATA_PROVENANCE_NOT_RECORDED" in pdf_text
+    assert "business=unknown, external=unknown" in pdf_text
+
+    # Transactional download audits recorded for all three formats.
+    dl_events = [
+        e for e in case.audit.list_events()
+        if e.event_type == "operator.store_ops.forecast_report_downloaded.v1"
+    ]
+    assert {e.metadata["format"] for e in dl_events} == {"json", "csv", "pdf"}
+
+
+def test_forecast_report_version_mismatch_scope_denial_and_renderer_unavailable(case, monkeypatch):
+    recorded = _read(case).json()["forecast"]["data"]
+
+    mismatch = case.client.get(
+        f"{BASE}/issues/{case.issue_id}/forecast/report",
+        headers=_headers("ops", correlation_id="forecast-report-mismatch"),
+        params={"format": "json", "expected_forecast_version": recorded["forecastVersion"] + 1},
+    )
+    assert mismatch.status_code == 409
+    assert mismatch.json()["detail"] == "FORECAST_REPORT_VERSION_MISMATCH"
+
+    for actor, expected_status in (
+        ("outside-store", 404),
+        ("outside-brand", 404),
+        ("outside-region", 404),
+        ("outside-module", 403),
+        ("foreign", 503),
+    ):
+        denied = case.client.get(
+            f"{BASE}/issues/{case.issue_id}/forecast/report",
+            headers=_headers(actor, correlation_id=f"forecast-report-{actor}"),
+            params={"format": "json"},
+        )
+        assert denied.status_code == expected_status, denied.text
+        assert recorded["forecastOutputId"] not in denied.text
+        assert recorded["predictionRunId"] not in denied.text
+
+    unsupported = case.client.get(
+        f"{BASE}/issues/{case.issue_id}/forecast/report",
+        headers=_headers("ops", correlation_id="forecast-report-bad-fmt"),
+        params={"format": "html"},
+    )
+    assert unsupported.status_code == 422
+
+    before_audits = len([
+        e for e in case.audit.list_events()
+        if e.event_type == "operator.store_ops.forecast_report_downloaded.v1"
+    ])
+    def boom(*_args, **_kwargs):
+        raise ImportError("missing pdf renderer")
+    monkeypatch.setattr("apps.api.app.routes.operator_modules.store_ops.render_forecast_report", boom)
+    unavailable = case.client.get(
+        f"{BASE}/issues/{case.issue_id}/forecast/report",
+        headers=_headers("ops", correlation_id="forecast-report-boom"),
+        params={"format": "pdf"},
+    )
+    assert unavailable.status_code == 503
+    assert unavailable.json()["detail"] == "FORECAST_REPORT_FORMAT_UNAVAILABLE"
+    after_audits = len([
+        e for e in case.audit.list_events()
+        if e.event_type == "operator.store_ops.forecast_report_downloaded.v1"
+    ])
+    assert after_audits == before_audits
+
+
+UNVERIFIED = "SOURCE_DATA_PROVENANCE_CLAIM_UNVERIFIED"
+
+
+@pytest.mark.parametrize("word,snapshots,business,basis,reason", [
+    # The REAL word cannot raise a simulated source, nor an unidentified one.
+    ("REAL", ["simulated:typed-by-hand"], "SIMULATED", "declared_simulated_namespace", UNVERIFIED),
+    ("REAL", ["sim-eq-snap-1", "emgi:typed-by-hand"], "SIMULATED", "declared_simulated_namespace", UNVERIFIED),
+    ("REAL", ["typed-by-hand"], "unknown", "unrecorded", UNVERIFIED),
+    ("REAL", ["live-observed:typed-by-hand"], "unknown", "unrecorded", UNVERIFIED),
+    ("REAL", ["sim-eq-snap-1", "typed-by-hand"], "unknown", "unrecorded", "SOURCE_DATA_PROVENANCE_AMBIGUOUS"),
+    # The classifier's own vocabulary is no shortcut either.
+    ("live_observed", ["typed-by-hand"], "unknown", "recorded_metadata",
+     "FORECAST_SOURCE_DATA_PROVENANCE_UNCLASSIFIED"),
+    ("SIMULATED", ["typed-by-hand"], "SIMULATED", "recorded_metadata",
+     "FORECAST_SOURCE_DATA_PROVENANCE_NOT_RECORDED_PARTIAL"),
+])
+def test_word_submitted_through_post_jobs_never_becomes_observed_on_screen_or_in_any_report(
+        case, word, snapshots, business, basis, reason):
+    """POST /jobs -> real worker handler -> evidence read -> JSON/CSV/PDF downloads."""
+    from types import SimpleNamespace
+
+    from apps.api.oday_api.main import create_app
+    from apps.worker.oday_worker.handlers import handle_forecast
+    from shared.jobs.queue import InMemoryJobQueue
+
+    queue = InMemoryJobQueue()
+    with TestClient(create_app(job_queue=queue, audit_log=case.audit)) as jobs:
+        accepted = jobs.post("/jobs", headers=_headers("ops", correlation_id="typed-real"), json={
+            "job_type": "forecast", "payload": {
+                "store_id": STORE, "prediction_origin_time": ORIGIN.isoformat(),
+                "operational_events": {"equipment_downtime": [{
+                    "event_id": "typed-event", "machine_id": "M-1",
+                    "business_date": (ORIGIN - timedelta(days=1)).date().isoformat(),
+                    "downtime_minutes": 250.0, "scheduled_minutes": 1000.0, "data_quality_score": 1.0,
+                    "source_snapshot_ids": snapshots, "data_provenance": word,
+                }]},
+            }})
+    assert accepted.status_code == 202, accepted.text
+    job = queue.get(accepted.json()["job_id"])
+    handle_forecast(job, SimpleNamespace(
+        forecastops_repository=case.forecasts,
+        forecastops_policy_repository=InMemoryDecisionPolicyRepository([default_forecast_alert_policy(TENANT)]),
+    ))
+    materialize_store_ops_state(
+        repository=DurableStoreOpsRepository(case.documents), store_repository=case.stores,
+        forecastops_repository=case.forecasts, tenant_id=TENANT,
+    )
+    [alert] = [row for row in case.forecasts.list_alerts_by_store(TENANT, STORE)
+               if row.evidence_json.get("target_metric") == "equipment_downtime"]
+    response = _read(case, issue_id="ISS-FC-" + alert.alert_id)
+    assert response.status_code == 200, response.text
+    recorded = response.json()["forecast"]["data"]
+    assert recorded["sourceClassification"] == {
+        "businessData": business, "externalData": "unknown", "classificationBasis": basis,
+        "reasonCode": reason, "sourceSnapshotIds": sorted(snapshots)}
+    document, rows, text = _assert_report_is_the_screen_read(case.client, response.json()["issue"]["id"], recorded)
+    # The submitted word is kept for audit, labelled as recorded, never as the classification.
+    assert document["recordedDataProvenance"] == rows[0]["data_provenance_recorded"] == word
+    assert any("not a server-verified source" in line for line in document["limitations"]) is (word == "REAL")
+    assert "business=live_observed" not in text and '"businessData": "live_observed"' not in text
+
+
+def test_forecast_report_carries_the_displayed_root_cause_judgement(case, monkeypatch):
+    from modules.forecastops.application.root_cause_evidence import ScopedDiagnosticEvidenceReader
+    from modules.forecastops.domain.root_cause import (
+        CAUSE_CATEGORIES,
+        CauseEvidenceReference,
+        CauseJudgement,
+        RootCauseAssessment,
+    )
+
+    start = ORIGIN - timedelta(days=28)
+    assessment = RootCauseAssessment(
+        "engineering-method", "v1", "a" * 64, "engineering-evidence", "b" * 64, ORIGIN, start, ORIGIN,
+        tuple(CauseJudgement(
+            category, "supported" if category == "Revenue Residual" else "unknown", "ENGINEERING_REASON",
+            "Engineering rationale", (("metric_value", -1.0),),
+            (CauseEvidenceReference("supporting", "recorded_forecast_result", case.output.forecast_output_id,
+                                    "1", ORIGIN, start, ORIGIN),) if category == "Revenue Residual" else (),
+            ("Engineering limitation",),
+        ) for category in CAUSE_CATEGORIES),
+        TENANT, STORE, case.issue_id, case.alert.alert_id, case.output.forecast_output_id,
+    )
+    reader = object.__new__(ScopedDiagnosticEvidenceReader)
+    reader.engine = case.engine
+    monkeypatch.setattr(ScopedDiagnosticEvidenceReader, "assess_current", lambda self, **_: assessment)
+    with _route_with_reader_factory(case, lambda: reader) as client:
+        recorded = client.get(f"{BASE}/issues/{case.issue_id}/evidence",
+                              headers=_headers("ops", correlation_id="forecast-read-ops")).json()["forecast"]["data"]
+        assert recorded["rootCause"]["state"] == "assessed"
+        document, rows, text = _assert_report_is_the_screen_read(client, case.issue_id, recorded)
+    assert document["rootCause"]["assessmentId"] == assessment.assessment_id
+    assert not any("unavailable" in line for line in document["limitations"])
+    assert rows[0]["root_cause_assessment_id"] == assessment.assessment_id
+    assert "Revenue Residual=supported:ENGINEERING_REASON" in rows[0]["root_cause_judgements"]
+    assert assessment.assessment_id in text
+
+
+def test_forecast_report_releases_no_bytes_without_its_download_audit(case, monkeypatch):
+    original = case.audit.record
+
+    def record(event):
+        if event.event_type == "operator.store_ops.forecast_report_downloaded.v1":
+            raise OSError("audit sink lost")
+        return original(event)
+
+    monkeypatch.setattr(case.audit, "record", record)
+    response = case.client.get(
+        f"{BASE}/issues/{case.issue_id}/forecast/report",
+        headers=_headers("ops", correlation_id="forecast-report-no-audit"), params={"format": "csv"},
+    )
+    assert response.status_code == 503
+    assert case.output.forecast_output_id not in response.text
+
+
 def test_same_batch_four_dimensions_worker_readback_replay_and_summary_isolation(case, monkeypatch):
     from types import SimpleNamespace
 
@@ -949,6 +1229,20 @@ def test_same_batch_four_dimensions_worker_readback_replay_and_summary_isolation
             assert data["producerBinding"]["modelTrained"] is False
             assert data["producerBinding"]["dataProvenance"] == "SIMULATED"
             assert data["sourceEventIds"]
+
+        document, rows, _text = _assert_report_is_the_screen_read(case.client, response.json()["issue"]["id"], data)
+        if trained:
+            assert [row["row_kind"] for row in rows] == ["forecast_horizon"] * 4
+            assert document["dataProvenance"]["businessData"] == "unknown"
+        else:
+            # One observed window and its raw events; never forecast horizons.
+            assert [row["row_kind"] for row in rows] == ["observed_window", "source_event"]
+            assert "horizon_weeks" not in rows[0] and "p50" not in rows[0]
+            assert (rows[0]["window_start"], rows[0]["window_end"]) == (
+                data["observationWindow"]["start"], data["observationWindow"]["end"])
+            assert rows[1]["event_id"] == data["sourceEventIds"][0]
+            assert rows[0]["data_provenance_business"] == "SIMULATED"
+            assert document["dataProvenance"]["businessData"] == "SIMULATED"
 
     # Summary counts ONLY each dimension's own issues (not all store issues 4x).
     summary_res = case.client.get(f"{BASE}/summary", headers=_headers("ops"))

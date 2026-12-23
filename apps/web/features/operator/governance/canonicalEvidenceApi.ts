@@ -204,15 +204,20 @@ export async function fetchCanonicalEvidenceHistory(roleId?: string): Promise<Ca
   });
 }
 
-export async function downloadCanonicalEvidence(id: string, format: "pdf" | "csv", roleId?: string): Promise<{ blob: Blob; filename: string }> {
+export async function downloadCanonicalEvidence(id: string, format: "pdf" | "csv" | "json", roleId?: string): Promise<{ blob: Blob; filename: string }> {
   return withResponse(`/exports/${encodeURIComponent(id)}/download?format=${format}`, roleId, {}, async (response) => {
     const expected = response.headers.get("x-artifact-sha256");
-    const media = format === "pdf" ? "application/pdf" : "application/zip";
+    const media = format === "pdf" ? "application/pdf" : format === "csv" ? "application/zip" : "application/json";
     if (!expected || !HASH.test(expected) || !response.headers.get("content-type")?.startsWith(media)) return invalid();
     const bytes = await response.arrayBuffer();
     const hash = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), (v) => v.toString(16).padStart(2, "0")).join("");
-    const prefix = new TextDecoder().decode(bytes.slice(0, format === "pdf" ? 5 : 4));
-    if (hash !== expected || (format === "pdf" ? prefix !== "%PDF-" : prefix !== "PK\u0003\u0004")) return invalid();
-    return { blob: new Blob([bytes], { type: media }), filename: `audit-evidence.${format === "pdf" ? "pdf" : "zip"}` };
+    if (hash !== expected) return invalid();
+    if (format === "json") {
+      try { JSON.parse(new TextDecoder().decode(bytes)); } catch { return invalid(); }
+    } else {
+      const prefix = new TextDecoder().decode(bytes.slice(0, format === "pdf" ? 5 : 4));
+      if (format === "pdf" ? prefix !== "%PDF-" : prefix !== "PK\u0003\u0004") return invalid();
+    }
+    return { blob: new Blob([bytes], { type: media }), filename: `audit-evidence.${format === "csv" ? "zip" : format}` };
   });
 }

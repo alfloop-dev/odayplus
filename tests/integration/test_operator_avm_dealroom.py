@@ -355,8 +355,9 @@ def test_formal_mount_never_uses_POC_report_as_finance_authority_or_missing_exec
     assert case.repository.report_history(case.identity) == before
 
 
+@pytest.mark.parametrize("format", ["json", "csv", "pdf"])
 @pytest.mark.parametrize("tamper", ["bytes", "audit-id"])
-def test_retained_export_checks_actual_bytes_and_actual_audit_before_download(case, tamper):
+def test_retained_export_checks_actual_bytes_and_actual_audit_before_download(case, tamper, format):
     approved = command(case, "approve", read(case)).json()["detail"]
     built = command(case, "build", approved).json()["detail"]
     response = command(case, "export", built)
@@ -365,13 +366,14 @@ def test_retained_export_checks_actual_bytes_and_actual_audit_before_download(ca
     row = case.repository._store.get(ScopedAVMDealRoom._EXPORTS, artifact["exportId"])
     row["content" if tamper == "bytes" else "auditEventId"] = b"tampered" if tamper == "bytes" else "not-a-real-audit-id"
     case.repository._store.put(ScopedAVMDealRoom._EXPORTS, artifact["exportId"], row, group_key=case.identity)
-    download = case.client.get(f"{BASE}/cases/{case.identity}/dataroom/exports/{artifact['exportId']}", headers=headers())
+    download = case.client.get(f"{BASE}/cases/{case.identity}/dataroom/exports/{artifact['exportId']}?format={format}", headers=headers())
     assert download.status_code == 503
     assert b"tampered" not in download.content
 
 
+@pytest.mark.parametrize("format", ["json", "csv", "pdf"])
 @pytest.mark.parametrize("newer_formal_report", [False, True])
-def test_formal_download_rejects_exact_older_POC_export_even_with_newer_production_provenance(case, newer_formal_report):
+def test_formal_download_rejects_exact_older_POC_export_even_with_newer_production_provenance(case, newer_formal_report, format):
     approved = command(case, "approve", read(case)).json()["detail"]
     built = command(case, "build", approved).json()["detail"]
     exported = command(case, "export", built)
@@ -389,7 +391,7 @@ def test_formal_download_rejects_exact_older_POC_export_even_with_newer_producti
             execution_metadata={**previous.execution_metadata, "mode": "production_oss"}))
         assert later.valuation_version > previous.valuation_version
         assert later.report_id != previous.report_id
-    response = case.client.get(f"{BASE}/cases/{case.identity}/dataroom/exports/{artifact['exportId']}", headers=headers())
+    response = case.client.get(f"{BASE}/cases/{case.identity}/dataroom/exports/{artifact['exportId']}?format={format}", headers=headers())
     assert response.status_code == 503
     assert response.json()["detail"] == "AVM_PRODUCTION_REPORT_UNAVAILABLE"
     assert response.headers.get("X-Content-SHA256") is None
@@ -610,3 +612,391 @@ def test_actual_scoped_HTTP_other409_keeps_original_rollback_and_no_success_rece
         assert _scoped_actual_business_snapshot(case) == before
         assert case.repository.get_case(identity).status.value == "DATA_READY"
         assert case.repository.get_margin(identity) is None and case.repository.latest_report(identity) is None
+
+
+def test_report_formats_read_exact_retained_version_and_hash_after_reopening_owner(case):
+    import csv
+    import io
+
+    from pypdf import PdfReader
+
+    from apps.api.app.routes.operator import create_operator_router
+
+    approved = command(case, "approve", read(case)).json()["detail"]
+    built = command(case, "build", approved).json()["detail"]
+    exported = command(case, "export", built)
+    assert exported.status_code == 200, exported.text
+    artifact = exported.json()["receipt"]["artifact"]
+    path = f"{BASE}/cases/{case.identity}/dataroom/exports/{artifact['exportId']}"
+    canonical = case.client.get(path, headers=headers())
+    assert canonical.status_code == 200
+    snapshot = canonical.json()
+    assert snapshot["report"] == built["report"]
+    assert snapshot["dataProvenance"] == {
+        "businessData": "unknown",
+        "externalData": "unknown",
+        "classificationBasis": "unrecorded",
+        "reasonCode": "AVM_SOURCE_DATA_PROVENANCE_NOT_RECORDED",
+        "sourceSnapshotIds": built["sourceSnapshotIds"],
+    }
+    assert snapshot["sourceDocumentBytesIncluded"] is False
+    assert snapshot["cashFlowSchedule"]["status"] == "unavailable"
+    assert snapshot["sensitivityAnalysis"]["status"] == "unavailable"
+    assert snapshot["valuationAssumptions"]["normalizedMargin"] == built["normalizedMargin"]
+    versions = {format: case.client.get(path + "?format=" + format, headers=headers()) for format in ("json", "csv", "pdf")}
+    for format, response in versions.items():
+        assert response.status_code == 200, response.text
+        assert response.headers["X-Content-SHA256"] == hashlib.sha256(response.content).hexdigest()
+        assert response.headers["ETag"] == f'"{hashlib.sha256(response.content).hexdigest()}:{artifact["sha256"]}"'
+        assert response.headers["Content-Disposition"].endswith(f'.{format}"')
+        event = case.audit.get_event(response.headers["X-AVM-Download-Audit-Id"], tenant_id=TENANT)
+        assert event.event_type == "avm.dataroom_downloaded.v1"
+        assert event.metadata["artifact_sha256"] == response.headers["X-Content-SHA256"]
+        assert event.metadata["canonical_json_sha256"] == artifact["sha256"]
+        assert event.metadata["external_acknowledged"] is False
+    values = {row["field"]: json.loads(row["value"]) for row in csv.DictReader(io.StringIO(versions["csv"].text))}
+    assert values["report.fair_price.p50"] == built["report"]["fair_price"]["p50"]
+    assert values["report.valuation_version"] == built["report"]["valuation_version"]
+    assert values["report.report_id"] == built["report"]["report_id"]
+    assert values["dataRoom.missing_documents"] == built["dataRoom"]["missing_documents"]  # fixture has no missing references
+    pdf_text = "\n".join(page.extract_text() for page in PdfReader(io.BytesIO(versions["pdf"].content)).pages)
+    assert built["report"]["report_id"] in pdf_text
+    assert str(built["report"]["fair_price"]["p50"]) in pdf_text
+    assert "AVM_SOURCE_DATA_PROVENANCE_NOT_RECORDED" in pdf_text
+
+    # A newer native report must not replace the immutable export's content.
+    latest = case.repository.latest_report(case.identity)
+    case.repository.save_report(replace(latest, finance_approval=None))
+    other = SqliteEngine(case.engine.path)
+    try:
+        docs = SqliteDocumentStore(other)
+        app = FastAPI()
+        install_error_handlers(app)
+        app.include_router(create_operator_router(audit_log=DurableAuditLog(other), document_store=docs,
+            job_queue=DurableJobQueue(other),
+            avm_repository_for_tenant=lambda tenant: DurableAVMRepository(TenantScopedDocumentStore(docs, tenant)),
+            priceops_store_repository=case.stores, priceops_brand_repository=case.brands,
+            require_live_data=False, persistence_mode="sqlite", provider_mode="fixture"), prefix="/api/v1")
+        with TestClient(app) as client:
+            for format, original in versions.items():
+                response = client.get(path + "?format=" + format, headers=headers())
+                assert response.status_code == 200, response.text
+                assert response.content == original.content
+                assert response.headers["X-Content-SHA256"] == original.headers["X-Content-SHA256"]
+    finally:
+        other.close()
+    assert len(case.repository._store.list_by_group(ScopedAVMDealRoom._EXPORTS, case.identity)) == 1
+
+
+@pytest.mark.parametrize("snapshot_ids,business,basis,reason", [
+    (["live-observed:typed-by-hand", "emgi:typed-by-hand", "external-observed:typed-by-hand"],
+     "unknown", "unrecorded", "SOURCE_DATA_PROVENANCE_CLAIM_UNVERIFIED"),
+    (["sim-unified-v1:store-1"], "SIMULATED", "declared_simulated_namespace",
+     "AVM_SOURCE_DATA_PROVENANCE_NOT_RECORDED_PARTIAL"),
+    (["forecast-20260627"], "unknown", "unrecorded", "AVM_SOURCE_DATA_PROVENANCE_NOT_RECORDED"),
+])
+def test_typed_snapshot_ids_never_become_observed_and_screen_matches_every_report_format(
+        case, snapshot_ids, business, basis, reason):
+    import csv
+    import io
+
+    from pypdf import PdfReader
+
+    created = case.client.post(BASE + "/cases", headers=headers("creator", key="typed-ids-create"),
+        json={"valuationInput": {**_valuation_payload(), "source_snapshot_ids": snapshot_ids}})
+    assert created.status_code == 201, created.text
+    detail = created.json()["detail"]
+    root = f"{BASE}/cases/{detail['case']['case_id']}"
+    expected = {"businessData": business, "externalData": "unknown", "classificationBasis": basis,
+                "reasonCode": reason, "sourceSnapshotIds": snapshot_ids}
+    assert detail["dataProvenance"] == expected
+    for actor, path in (("creator", "normalize"), ("creator", "value"), ("finance", "finance-approval"),
+                        ("finance", "dataroom"), ("finance", "dataroom/exports")):
+        response = case.client.post(f"{root}/{path}", headers=headers(actor, key="typed-ids-" + path.replace("/", "-")),
+            json={"expectedVersion": detail["expectedVersion"], "reason": "Typed snapshot id provenance control"})
+        assert response.status_code == 200, response.text
+        detail = response.json()["detail"]
+    screen = case.client.get(root, headers=headers()).json()
+    artifact = screen["exports"][0]["artifact"]
+    assert screen["dataProvenance"] == artifact["dataProvenance"] == expected
+
+    files = {}
+    for fmt in ("json", "csv", "pdf"):
+        files[fmt] = case.client.get(f"{root}/dataroom/exports/{artifact['exportId']}?format={fmt}", headers=headers())
+        assert files[fmt].status_code == 200, files[fmt].text
+    assert files["json"].json()["dataProvenance"] == expected
+    values = {row["field"]: json.loads(row["value"]) for row in csv.DictReader(io.StringIO(files["csv"].text))}
+    assert {key: values["dataProvenance." + key] for key in ("businessData", "externalData", "classificationBasis", "reasonCode")} == {
+        key: value for key, value in expected.items() if key != "sourceSnapshotIds"}
+    text = "\n".join(page.extract_text() for page in PdfReader(io.BytesIO(files["pdf"].content)).pages)
+    assert f"business={business}, external=unknown (basis={basis})" in text
+    assert reason in text
+
+
+@pytest.mark.parametrize("format", ["json", "csv", "pdf"])
+def test_report_formats_keep_current_tenant_store_role_and_actor_guards(case, format):
+    approved = command(case, "approve", read(case)).json()["detail"]
+    built = command(case, "build", approved).json()["detail"]
+    artifact = command(case, "export", built).json()["receipt"]["artifact"]
+    path = f"{BASE}/cases/{case.identity}/dataroom/exports/{artifact['exportId']}?format={format}"
+    for actor, status in (("foreign", 404), ("outside", 404), ("auditor", 403)):
+        response = case.client.get(path, headers=headers(actor))
+        assert response.status_code == status
+        assert response.headers.get("X-Content-SHA256") is None
+    assert case.client.get(path, headers={**headers(), "If-Actor-Match": "creator"}).status_code == 403
+    store = case.stores.get_store(STORE)
+    case.stores.save_store(replace(store, tenant_id="revoked-tenant"))
+    assert case.client.get(path, headers=headers()).status_code == 404
+    case.stores.save_store(store)
+    assert case.client.get(path.replace("format=" + format, "format=html"), headers=headers()).status_code == 422
+
+
+@pytest.mark.parametrize("failure", [ImportError, FileNotFoundError])
+def test_report_missing_renderer_dependency_is_unavailable_not_a_blank_file(case, monkeypatch, failure):
+    approved = command(case, "approve", read(case)).json()["detail"]
+    built = command(case, "build", approved).json()["detail"]
+    artifact = command(case, "export", built).json()["receipt"]["artifact"]
+    def unavailable(*args, **kwargs):
+        raise failure("missing report renderer dependency")
+    monkeypatch.setattr("modules.avm.application.report_export.render_avm_report", unavailable)
+    response = case.client.get(f"{BASE}/cases/{case.identity}/dataroom/exports/{artifact['exportId']}?format=pdf", headers=headers())
+    assert response.status_code == 503
+    assert response.json()["detail"] == "AVM_REPORT_FORMAT_UNAVAILABLE"
+    assert response.headers.get("Content-Disposition") is None
+    assert response.headers.get("X-Content-SHA256") is None
+    assert not any(event.event_type == "avm.dataroom_downloaded.v1" for event in case.audit.list_events())
+
+
+def test_report_download_audit_failure_does_not_return_a_file_or_commit_a_receipt(case, monkeypatch):
+    approved = command(case, "approve", read(case)).json()["detail"]
+    built = command(case, "build", approved).json()["detail"]
+    artifact = command(case, "export", built).json()["receipt"]["artifact"]
+    receipts = case.repository._store.list_all(ScopedAVMDealRoom._RECEIPTS)
+    original = case.audit.record
+    def unavailable(event):
+        if event.event_type == "avm.dataroom_downloaded.v1":
+            raise RuntimeError("download audit unavailable")
+        return original(event)
+    monkeypatch.setattr(case.audit, "record", unavailable)
+    with pytest.raises(RuntimeError, match="download audit unavailable"):
+        case.client.get(f"{BASE}/cases/{case.identity}/dataroom/exports/{artifact['exportId']}?format=csv", headers=headers())
+    assert case.repository._store.list_all(ScopedAVMDealRoom._RECEIPTS) == receipts
+    assert not any(event.event_type == "avm.dataroom_downloaded.v1" for event in case.audit.list_events())
+
+
+def test_attachment_lifecycle_versioning_restart_revocation_expiry_and_integrity(case, tmp_path):
+    import base64
+    from datetime import UTC, datetime, timedelta
+
+    from modules.avm.application.attachments import VerifiedAVMAttachmentContent
+    from shared.infrastructure.object_store.client import InMemoryObjectStore
+
+    # Without an attachment provider, upload/download fail closed as 503.
+    missing_upload = case.client.post(
+        f"{BASE}/cases/{case.identity}/dataroom/attachments",
+        headers=headers("finance", key="att-no-provider"),
+        json={
+            "expectedVersion": read(case)["expectedVersion"],
+            "documentId": "lease",
+            "filename": "lease.pdf",
+            "contentType": "application/pdf",
+            "dataBase64": base64.b64encode(b"%PDF-1.4 lease").decode(),
+            "reason": "Missing provider should fail closed",
+        },
+    )
+    assert missing_upload.status_code == 503
+    assert missing_upload.json()["detail"] == "AVM_ATTACHMENT_PROVIDER_UNAVAILABLE"
+
+    object_store = InMemoryObjectStore()
+    provider = VerifiedAVMAttachmentContent(object_store, "snapshots-taiwan")
+    app = FastAPI()
+    install_error_handlers(app)
+    app.state.job_queue = case.app.state.job_queue
+
+    @app.middleware("http")
+    async def correlation(request: Request, call_next):
+        request.state.correlation_id = request.headers.get("X-Correlation-Id", "avm-att-cid")
+        return await call_next(request)
+
+    def factory(request):
+        principal = request.state.operator_principal
+        return ScopedAVMDealRoom(
+            principal=principal,
+            repository=DurableAVMRepository(TenantScopedDocumentStore(case.docs, principal.tenant_id)),
+            stores=case.stores,
+            brands=case.brands,
+            audit_log=case.audit,
+            queue=app.state.job_queue,
+            correlation_id=request.state.correlation_id,
+            attachment_provider=provider,
+        )
+
+    def guard(action):
+        return dependencies.require_permission(
+            "avm", action, engine=dependencies.build_engine(audit_log=case.audit), boundary=case.boundary
+        )
+
+    app.include_router(
+        create_avm_dealroom_router(
+            factory=factory,
+            require_view=guard(Action.VIEW),
+            require_create=guard(Action.CREATE),
+            require_approve=guard(Action.APPROVE),
+            require_export=guard(Action.EXPORT),
+        ),
+        prefix="/api/v1/operator",
+    )
+
+    payload_v1 = b"%PDF-1.4 lease agreement v1"
+    payload_v2 = b"%PDF-1.4 lease agreement v2"
+    sha_v1 = hashlib.sha256(payload_v1).hexdigest()
+    sha_v2 = hashlib.sha256(payload_v2).hexdigest()
+    with TestClient(app) as client:
+        detail = client.get(f"{BASE}/cases/{case.identity}", headers=headers("finance")).json()
+        assert detail["attachmentProvider"] == {"available": True, "reasonCode": None}
+
+        # Upload v1
+        up1 = client.post(
+            f"{BASE}/cases/{case.identity}/dataroom/attachments",
+            headers=headers("finance", key="att-up-1"),
+            json={
+                "expectedVersion": detail["expectedVersion"],
+                "documentId": "lease",
+                "filename": "租約 v1.pdf",
+                "contentType": "application/pdf",
+                "dataBase64": base64.b64encode(payload_v1).decode(),
+                "reason": "Upload original lease v1",
+                "expiresAt": (datetime.now(UTC) + timedelta(days=7)).isoformat(),
+            },
+        )
+        assert up1.status_code == 201, up1.text
+        att1 = up1.json()["attachment"]
+        assert att1["version"] == 1 and att1["sha256"] == sha_v1 and att1["status"] == "available"
+        assert "objectUri" not in att1 and "objectGeneration" not in att1
+
+        # Upload v2 for same document_id
+        up2 = client.post(
+            f"{BASE}/cases/{case.identity}/dataroom/attachments",
+            headers=headers("finance", key="att-up-2"),
+            json={
+                "expectedVersion": up1.json()["detail"]["expectedVersion"],
+                "documentId": "lease",
+                "filename": "lease_v2.pdf",
+                "contentType": "application/pdf",
+                "dataBase64": base64.b64encode(payload_v2).decode(),
+                "reason": "Upload updated lease v2",
+            },
+        )
+        assert up2.status_code == 201, up2.text
+        att2 = up2.json()["attachment"]
+        assert att2["version"] == 2 and att2["sha256"] == sha_v2
+
+        # Download v1 and verify bytes, headers, and audit
+        dl1 = client.get(
+            f"{BASE}/cases/{case.identity}/dataroom/attachments/{att1['fileId']}?version=1",
+            headers=headers("finance"),
+        )
+        assert dl1.status_code == 200, dl1.text
+        assert dl1.content == payload_v1
+        assert dl1.headers["X-Content-SHA256"] == sha_v1
+        assert dl1.headers["Content-Disposition"] == "attachment; filename*=UTF-8''%E7%A7%9F%E7%B4%84%20v1.pdf"
+        assert dl1.headers["ETag"] == f'"{sha_v1}:v1"'
+        dl_event = case.audit.get_event(dl1.headers["X-AVM-Download-Audit-Id"], tenant_id=TENANT)
+        assert dl_event.event_type == "avm.attachment_downloaded.v1"
+        assert dl_event.metadata["sha256"] == sha_v1
+
+        # Cross-tenant, outside-store, auditor, If-Actor-Match guards
+        for actor, status in (("foreign", 404), ("outside", 404), ("auditor", 403)):
+            assert client.get(
+                f"{BASE}/cases/{case.identity}/dataroom/attachments/{att1['fileId']}",
+                headers=headers(actor),
+            ).status_code == status
+        assert client.get(
+            f"{BASE}/cases/{case.identity}/dataroom/attachments/{att1['fileId']}",
+            headers={**headers("finance"), "If-Actor-Match": "creator"},
+        ).status_code == 403
+
+        # Store revocation blocks download
+        store = case.stores.get_store(STORE)
+        case.stores.save_store(replace(store, tenant_id="revoked-tenant"))
+        assert client.get(
+            f"{BASE}/cases/{case.identity}/dataroom/attachments/{att1['fileId']}",
+            headers=headers("finance"),
+        ).status_code == 404
+        case.stores.save_store(store)
+
+        # Revoke v1 -> 410 + durable denial audit
+        revoked = client.post(
+            f"{BASE}/cases/{case.identity}/dataroom/attachments/{att1['fileId']}/revoke",
+            headers=headers("finance", key="att-rev-1"),
+            json={"expectedVersion": up2.json()["detail"]["expectedVersion"], "reason": "Superseded by v2"},
+        )
+        assert revoked.status_code == 200, revoked.text
+        assert revoked.json()["attachment"]["status"] == "revoked"
+        dl_revoked = client.get(
+            f"{BASE}/cases/{case.identity}/dataroom/attachments/{att1['fileId']}",
+            headers=headers("finance"),
+        )
+        assert dl_revoked.status_code == 410
+        assert dl_revoked.json()["detail"] == "AVM_ATTACHMENT_REVOKED"
+        assert any(
+            e.event_type == "avm.attachment_download_denied.v1"
+            and e.metadata.get("reason") == "AVM_ATTACHMENT_REVOKED"
+            for e in case.audit.list_events()
+        )
+
+        # Force expiry on v2 -> 410 + durable denial audit
+        raw_v2 = case.docs.get(TenantScopedDocumentStore(case.docs, TENANT)._collection(ScopedAVMDealRoom._ATTACHMENTS), att2["fileId"])
+        assert raw_v2 is not None
+        expired_v2 = {**raw_v2, "expiresAt": (datetime.now(UTC) - timedelta(minutes=5)).isoformat()}
+        case.docs.put(
+            TenantScopedDocumentStore(case.docs, TENANT)._collection(ScopedAVMDealRoom._ATTACHMENTS),
+            att2["fileId"],
+            expired_v2,
+            group_key=case.identity,
+        )
+        dl_expired = client.get(
+            f"{BASE}/cases/{case.identity}/dataroom/attachments/{att2['fileId']}",
+            headers=headers("finance"),
+        )
+        assert dl_expired.status_code == 410
+        assert dl_expired.json()["detail"] == "AVM_ATTACHMENT_EXPIRED"
+        assert any(
+            e.event_type == "avm.attachment_download_denied.v1"
+            and e.metadata.get("reason") == "AVM_ATTACHMENT_EXPIRED"
+            for e in case.audit.list_events()
+        )
+
+        # Upload v3 then tamper stored bytes -> 503 integrity unavailable
+        up3 = client.post(
+            f"{BASE}/cases/{case.identity}/dataroom/attachments",
+            headers=headers("finance", key="att-up-3"),
+            json={
+                "expectedVersion": revoked.json()["detail"]["expectedVersion"],
+                "documentId": "assets",
+                "filename": "assets.pdf",
+                "contentType": "application/pdf",
+                "dataBase64": base64.b64encode(b"%PDF-1.4 assets original").decode(),
+                "reason": "Upload assets for tamper check",
+            },
+        )
+        assert up3.status_code == 201, up3.text
+        att3 = up3.json()["attachment"]
+        key3 = provider.object_key(TENANT, case.identity, att3["fileId"], att3["version"])
+        object_store._objects["snapshots-taiwan"][key3]["data"] = b"%PDF-1.4 tampered"
+        dl_tampered = client.get(
+            f"{BASE}/cases/{case.identity}/dataroom/attachments/{att3['fileId']}",
+            headers=headers("finance"),
+        )
+        assert dl_tampered.status_code == 503
+        assert dl_tampered.json()["detail"] == "AVM_ATTACHMENT_INTEGRITY_UNAVAILABLE"
+
+    # Restart SQLite engine and confirm attachment metadata persists
+    reopened = SqliteEngine(case.engine.path)
+    try:
+        reopened_docs = SqliteDocumentStore(reopened)
+        reopened_scoped = TenantScopedDocumentStore(reopened_docs, TENANT)
+        items = reopened_scoped.list_by_group(ScopedAVMDealRoom._ATTACHMENTS, case.identity)
+        assert {item["fileId"] for item in items} == {att1["fileId"], att2["fileId"], att3["fileId"]}
+    finally:
+        reopened.close()

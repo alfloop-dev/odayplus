@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import math
 import re
-from typing import Any
+from typing import Any, Literal
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
@@ -63,6 +64,23 @@ class AVMCommand(BaseModel):
             if not valid:
                 raise HTTPException(422, "AVM_COMMAND_INVALID")
         return value
+
+
+class AVMAttachmentUploadCommand(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expectedVersion: str
+    documentId: str
+    filename: str
+    contentType: str
+    dataBase64: str
+    reason: str
+    expiresAt: str | None = None
+
+
+class AVMAttachmentRevokeCommand(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expectedVersion: str
+    reason: str
 
 
 def create_avm_dealroom_router(*, factory, require_view, require_create, require_approve, require_export):
@@ -136,12 +154,62 @@ def create_avm_dealroom_router(*, factory, require_view, require_create, require
 
     @router.get("/cases/{case_id}/dataroom/exports/{export_id}", dependencies=[Depends(require_export)])
     def download(case_id: str, export_id: str, request: Request,
+                 format: Literal["json", "csv", "pdf"] = "json",
                  expected_actor: str | None = Header(None, alias="If-Actor-Match")):
         actual_actor(request, expected_actor)
-        row = factory(request).export_content(case_id, export_id)
-        return Response(content=row["content"], media_type="application/json",
+        row = factory(request).export_content(case_id, export_id, format=format)
+        return Response(content=row["content"], media_type=row["mediaType"],
             headers={"Content-Disposition": f'attachment; filename="{row["filename"]}"',
                      "X-Content-SHA256": row["sha256"], "X-AVM-Export-Id": row["exportId"],
-                     "Cache-Control": "private, no-store"})
+                     "ETag": f'"{row["sha256"]}:{row["canonicalSha256"]}"',
+                     "X-AVM-Download-Audit-Id": row["auditEventId"],
+                     "X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store"})
+
+    @router.post("/cases/{case_id}/dataroom/attachments", status_code=201, dependencies=[Depends(require_create)])
+    def upload_attachment(case_id: str, body: AVMAttachmentUploadCommand, request: Request,
+                          idempotency_key: str | None = Header(None, alias="Idempotency-Key"),
+                          expected_actor: str | None = Header(None, alias="If-Actor-Match")):
+        actual_actor(request, expected_actor)
+        if not idempotency_key or not idempotency_key.strip():
+            raise HTTPException(422, "AVM_IDEMPOTENCY_REQUIRED")
+        return factory(request).upload_attachment(
+            case_id,
+            document_id=body.documentId,
+            filename=body.filename,
+            content_type=body.contentType,
+            data_base64=body.dataBase64,
+            reason=body.reason,
+            expires_at=body.expiresAt,
+            expected_version=body.expectedVersion,
+            idempotency_key=idempotency_key,
+        )
+
+    @router.post("/cases/{case_id}/dataroom/attachments/{file_id}/revoke", dependencies=[Depends(require_create)])
+    def revoke_attachment(case_id: str, file_id: str, body: AVMAttachmentRevokeCommand, request: Request,
+                          idempotency_key: str | None = Header(None, alias="Idempotency-Key"),
+                          expected_actor: str | None = Header(None, alias="If-Actor-Match")):
+        actual_actor(request, expected_actor)
+        if not idempotency_key or not idempotency_key.strip():
+            raise HTTPException(422, "AVM_IDEMPOTENCY_REQUIRED")
+        return factory(request).revoke_attachment(
+            case_id,
+            file_id,
+            reason=body.reason,
+            expected_version=body.expectedVersion,
+            idempotency_key=idempotency_key,
+        )
+
+    @router.get("/cases/{case_id}/dataroom/attachments/{file_id}", dependencies=[Depends(require_export)])
+    def download_attachment(case_id: str, file_id: str, request: Request,
+                            version: int | None = None,
+                            expected_actor: str | None = Header(None, alias="If-Actor-Match")):
+        actual_actor(request, expected_actor)
+        row = factory(request).download_attachment(case_id, file_id, version=version)
+        return Response(content=row["content"], media_type=row["contentType"],
+            headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(row['filename'], safe='')}",
+                     "X-Content-SHA256": row["sha256"],
+                     "ETag": f'"{row["sha256"]}:v{row["version"]}"',
+                     "X-AVM-Download-Audit-Id": row["auditEventId"],
+                     "X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store"})
 
     return router

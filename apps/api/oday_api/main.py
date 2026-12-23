@@ -2797,6 +2797,9 @@ else:
             ),
         )
 
+        from modules.avm.application.attachments import VerifiedAVMAttachmentContent
+
+        avm_attachment_provider = VerifiedAVMAttachmentContent.configured()
         mount_versioned(
             api,
             create_operator_router(
@@ -2829,6 +2832,7 @@ else:
                 avm_production_executor=avm_production_executor,
                 avm_depreciation_version_pin=avm_dep_pin,
                 avm_rollback_receipt=avm_rollback_receipt,
+                avm_attachment_provider=avm_attachment_provider,
                 netplan_production_executor=netplan_production_executor,
                 netplan_policy_repository=netplan_policy_repo,
                 netplan_approval_verifier=netplan_approval_verifier,

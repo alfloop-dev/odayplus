@@ -460,4 +460,18 @@ describe("real ordinary evidence client fail-closed transport contracts", () => 
     } else await expect(operation).rejects.toThrow(/尚未完整驗證/);
     expect(String(vi.mocked(fetch).mock.calls[0][0])).toContain("engineering%2Fexport%3Fforeign/download");
   });
+
+  it.each(["valid", "hash", "invalid-json"])("verifies downloaded json %s bytes before creating a file", async (change) => {
+    const payload = change === "invalid-json" ? "{not-json" : '{"schema":"sitescore.decision-audit.references.v1"}';
+    const bytes = new TextEncoder().encode(payload);
+    const hash = Buffer.from(await webcrypto.subtle.digest("SHA-256", bytes)).toString("hex");
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(bytes, { headers: {
+      "Content-Type": "application/json", "X-Artifact-SHA256": change === "hash" ? "b".repeat(64) : hash } })));
+    const operation = downloadCanonicalEvidence("engineering-export", "json", "pm-audit");
+    if (change === "valid") {
+      const value = await operation;
+      expect(value.blob.type).toBe("application/json");
+      expect(value.filename).toBe("audit-evidence.json");
+    } else await expect(operation).rejects.toThrow(/尚未完整驗證/);
+  });
 });

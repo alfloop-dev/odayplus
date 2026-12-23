@@ -63,7 +63,7 @@ export function CanonicalEvidencePanel({ roleId, canExport, requestedDecisionId,
   const [reason, setReason] = useState("");
   const [audit, setAudit] = useState(true);
   const [decision, setDecision] = useState(true);
-  const [format, setFormat] = useState<"pdf" | "csv">("pdf");
+  const [format, setFormat] = useState<"pdf" | "csv" | "json">("pdf");
   const [preview, setPreview] = useState<{ signature: string; value: CanonicalEvidencePreview } | null>(null);
   const [running, setRunning] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -270,7 +270,7 @@ export function CanonicalEvidencePanel({ roleId, canExport, requestedDecisionId,
         <label className={styles.formLabel} htmlFor="canonical-evidence-reason">匯出理由</label>
         <textarea id="canonical-evidence-reason" className={styles.formInputDate} value={reason} onChange={(e) => setReason(e.target.value)} />
         <label className={styles.formLabel} htmlFor="governance-export-format">下載格式</label>
-        <select id="governance-export-format" className={styles.formSelect} value={format} onChange={(e) => setFormat(e.target.value === "csv" ? "csv" : "pdf")}><option value="pdf">PDF</option><option value="csv">CSV (zip)</option></select>
+        <select id="governance-export-format" className={styles.formSelect} value={format} onChange={(e) => setFormat(e.target.value === "csv" ? "csv" : e.target.value === "json" ? "json" : "pdf")}><option value="pdf">PDF</option><option value="csv">CSV (zip)</option><option value="json">JSON</option></select>
         <button className={styles.downloadButton} type="button" disabled={!selection} onClick={() => void perform("preview")}>預覽實際欄位與遮罩</button>
       </fieldset>
       {shownPreview ? <div className={styles.exportResult} data-testid="canonical-evidence-preview" style={{ minWidth: 0, overflowWrap: "anywhere" }}>
@@ -316,7 +316,7 @@ export function CanonicalEvidencePanel({ roleId, canExport, requestedDecisionId,
       {ready ? history.map((row) => <div className={styles.historyItem} key={row.export_id} style={{ overflowWrap: "anywhere" }}>
         <span className={styles.historyFileId}>{row.export_id}</span><span>{row.decision_id}</span><span>{row.reason}</span><time>{row.generated_at}</time>
         <span>{row.purged_at ? "內容已清除" : row.external_acknowledged ? "已有真實外部投遞收據" : "等待外部投遞收據"}{row.legal_hold ? " · 法律保留" : ""}</span>
-        <button className={styles.downloadButton} type="button" disabled={!row.download_ready || running} onClick={() => void download(row)}>下載 {format === "pdf" ? "PDF" : "CSV (zip)"}</button>
+        <button className={styles.downloadButton} type="button" disabled={!row.download_ready || running} onClick={() => void download(row)}>下載 {format === "pdf" ? "PDF" : format === "csv" ? "CSV (zip)" : "JSON"}</button>
       </div>) : null}
       {ready && history.length === 0 ? <p>目前沒有本登入者可讀的正式匯出紀錄。</p> : null}
     </div>
