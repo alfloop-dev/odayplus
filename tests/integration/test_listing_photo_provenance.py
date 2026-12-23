@@ -486,6 +486,19 @@ def test_retry_after_the_decision_makes_the_old_version_unprovable_not_rewritten
     assert (version.unavailable_reason, version.changes) == ("VERSION_VALUES_UNAVAILABLE", ())
 
 
+def test_replayed_job_that_the_worker_quarantined_withdraws_the_published_photo() -> None:
+    replayed = _operator_intake([_photo(SHA_A)], _decided("AUD-1", "1"),
+                                _event("AUD-2", "2", "intake.retry", stage="SUBMITTED"), stage="QUARANTINED")
+
+    history = _persisted(intakes=[replayed]).history(_principal(), TENANT_A, LISTING)
+    pending = _persisted(intakes=[{**replayed, "stage": "SUBMITTED"}]).current(_principal(), TENANT_A, LISTING)
+
+    assert [(row.status, row.reason, row.version.audit_event_id) for row in history] == [
+        (PhotoStatus.HAS_PHOTO, None, "AUD-1"), (PhotoStatus.INVALIDATED, "PHOTO_SOURCE_WITHDRAWN", "AUD-2")]
+    # Until the worker decides, the retried version is only unprovable.
+    assert (pending.status, pending.reason) == (PhotoStatus.NO_PHOTO, "PHOTO_VERSION_UNAVAILABLE")
+
+
 def test_operator_history_ignores_other_tenants_other_listings_and_undecided_intakes() -> None:
     foreign = _operator_intake([_photo(SHA_A)], _decided("AUD-1", "1"), tenantId=TENANT_B)
     other = _operator_intake([_photo(SHA_A)], _event("AUD-2", "1", "intake.decide.create", targetListingId=OTHER_LISTING))

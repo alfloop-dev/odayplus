@@ -26,7 +26,9 @@ Status rules:
   older version can no longer be proven (its intake was retried afterwards),
   the version says so instead of showing the newer values.
 - Quarantining or rejecting the intake whose photos are current withdraws that
-  source: its photos become invalidated, and older ones do not return.
+  source: its photos become invalidated, and older ones do not return. This
+  follows the intake itself, because a later correction may have matched it to
+  another listing or none. A retry that source policy quarantined counts too.
 
 Reads require an authenticated principal in the listing's tenant and go
 through the shared fail-closed ``check_tenant_isolation`` guard. Role
@@ -431,14 +433,29 @@ def _native_history(
     return entries, versions
 
 
+def _quarantined_by_retry(intake: Mapping[str, Any], position: int) -> bool:
+    """Whether source policy quarantined the intake when it was retried.
+
+    A direct retry records that stage itself. A replayed job is quarantined by
+    the worker afterwards, which leaves only the intake's own stage.
+    """
+    events = intake["auditEvents"]
+    return events[position].get("action") == "intake.retry" and "QUARANTINED" in (
+        (events[position].get("metadata") or {}).get("stage"),
+        intake.get("stage") if position == len(events) - 1 else None,
+    )
+
+
 def _decided_values(intake: Mapping[str, Any], position: int) -> tuple[dict[str, Any], dict[str, str]] | None:
     """Effective intake values when the decision at ``position`` was taken.
 
     Corrections recorded later are undone from the audit trail. A later retry
-    replaced the parsed values, so nothing about the older version is provable.
+    replaced the parsed values, so nothing about the older version is provable;
+    a retry that ended in quarantine retrieved nothing and kept them.
     """
     events = intake["auditEvents"]
-    retries = [index for index, event in enumerate(events) if event.get("action") == "intake.retry"]
+    retries = [index for index, event in enumerate(events)
+               if event.get("action") == "intake.retry" and not _quarantined_by_retry(intake, index)]
     if any(index > position for index in retries):
         return None
     corrections: dict[str, list[tuple[int, str, Any]]] = {}
@@ -477,7 +494,12 @@ def _operator_history(
             continue
         for position, event in enumerate(intake.get("auditEvents") or ()):
             kind = str(event.get("action") or "").removeprefix("intake.decide.")
-            if (kind in {"create", "revise", "duplicate", "quarantine", "reject"}
+            if _quarantined_by_retry(intake, position):
+                kind = "quarantine"
+            # A withdrawal names the intake's latest match, which need not be the
+            # listing it published to; whether it applies is decided below.
+            if kind in {"quarantine", "reject"} or (
+                    kind in {"create", "revise", "duplicate"}
                     and (event.get("metadata") or {}).get("targetListingId") == listing_id):
                 decisions.append((_instant(event.get("occurredAt")), kind != "create", intake, position, event, kind))
     # Decision times are recorded per second; a listing's creation still comes first.

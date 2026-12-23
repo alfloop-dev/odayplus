@@ -762,17 +762,18 @@ class _Radar:
         return {"object_uri": uri, "content_sha256": _digest(content), **extra}
 
     def submit(self, number: int, photos: Any = None, *, target: str | None = None, rent: float = 58000,
-               tenant: str = RADAR_TENANT) -> str:
+               tenant: str = RADAR_TENANT, address: str = "台北市信義區松仁路96號", source: str = "a") -> str:
         """Persist one parsed source update as the intake worker leaves it."""
-        values = {"providerListingId": "provider-123", "address": "台北市信義區松仁路96號", "rent": rent,
+        url = f"https://example.invalid/listing/{source}"
+        values = {"providerListingId": f"provider-listing-{source}", "address": address, "rent": rent,
                   "areaPing": 23.25, "floor": "1F", "listingStatus": "active"}
         if photos is not None:
             values["photos"] = photos
         store = TenantScopedDocumentStore(SqliteDocumentStore(self.engine), tenant)
         intake_id = f"00000000-0000-0000-0000-00000000020{number}"
         DurableAssistedIntakeRepository(store).save_intake({
-            "id": intake_id, "tenantId": tenant, "sourceId": "provider-a", "heatZoneId": None,
-            "originalUrl": "https://example.invalid/listing/123", "canonicalUrl": "https://example.invalid/listing/123",
+            "id": intake_id, "tenantId": tenant, "sourceId": f"provider-{source}", "heatZoneId": None,
+            "originalUrl": url, "canonicalUrl": url,
             "snapshotId": f"snapshot-{number}", "stage": "NEEDS_REVIEW", "auditEvents": [], "version": 1,
             "submitter": RADAR_SUBMITTER, "owner": RADAR_SUBMITTER,
             "matchResult": {"outcome": "REVISION", "targetListingId": target} if target else None,
@@ -884,6 +885,61 @@ def test_radar_stops_serving_a_photo_once_its_source_is_quarantined(radar: _Rada
     assert history["photos"]["current"]["reason"] == "PHOTO_SOURCE_WITHDRAWN"
     assert [row["changeKind"] for row in history["versions"]] == ["CREATED", "SOURCE_WITHDRAWN"]
     assert radar.content(listing_id, JPEG_A).status_code == 404
+
+
+@pytest.mark.parametrize("action", ["quarantine", "reject"])
+@pytest.mark.parametrize("rematched", [False, True], ids=["matches-nothing", "matches-another-listing"])
+def test_radar_withdraws_the_photo_of_a_source_that_was_corrected_away_from_the_listing(
+    radar: _Radar, action: str, rematched: bool,
+) -> None:
+    elsewhere = {"address": "高雄市左營區博愛二路777號", "rent": 91000}
+    listing_id = radar.create(1, [radar.photo(JPEG_A)])
+    other_id = radar.create(3, [radar.photo(JPEG_C)], source="c", **elsewhere) if rematched else None
+    intake_id = radar.submit(2, [radar.photo(JPEG_B)], source="b", address="信義松仁路九十六號店面")
+    radar.write(intake_id, "decide", action="revise", targetListingId=listing_id)
+    assert radar.content(listing_id, JPEG_B).status_code == 200
+    other_before = radar.history(other_id) if other_id else None
+
+    corrected = radar.write(intake_id, "correct", fields={**elsewhere, "floor": "1F" if rematched else "9F"})
+    # A correction alone publishes nothing and withdraws nothing.
+    assert corrected["matchResult"]["targetListingId"] == other_id
+    assert radar.content(listing_id, JPEG_B).status_code == 200
+    withdrawn = radar.write(intake_id, "decide", action=action)
+    radar.reopen()
+
+    assert withdrawn["auditEvents"][-1]["metadata"]["targetListingId"] == other_id
+    history = radar.history(listing_id)
+    assert [row["status"] for row in history["photos"]["history"]] == ["HAS_PHOTO", "HAS_PHOTO", "INVALIDATED"]
+    current = history["photos"]["current"]
+    assert (current["reason"], current["version"]["sourceSnapshotId"], current["version"]["auditEventId"]) == (
+        "PHOTO_SOURCE_WITHDRAWN", "snapshot-2", withdrawn["auditEvents"][-1]["id"])
+    assert [row["changeKind"] for row in history["versions"]] == ["CREATED", "CONTENT_CHANGED", "SOURCE_WITHDRAWN"]
+    assert [radar.content(listing_id, photo).status_code for photo in (JPEG_A, JPEG_B)] == [404, 404]
+    if other_id:
+        # The listing it was last matched to never used this source.
+        assert radar.history(other_id) == other_before
+        assert radar.content(other_id, JPEG_C).status_code == 200
+
+
+@pytest.mark.parametrize("published_by", ["revise", "duplicate"])
+def test_radar_withdraws_the_photo_when_a_retry_is_quarantined_by_source_policy(
+    radar: _Radar, published_by: str,
+) -> None:
+    listing_id = radar.create(1, [radar.photo(JPEG_A)])
+    intake_id = radar.submit(2, [radar.photo(JPEG_B)], target=listing_id)
+    radar.write(intake_id, "decide", action=published_by)
+    assert radar.content(listing_id, JPEG_B).status_code == 200
+
+    # The host of this synthetic source is not registered, so policy fails closed.
+    retried = radar.write(intake_id, "retry")
+    radar.reopen()
+
+    assert (retried["stage"], retried["auditEvents"][-1]["action"]) == ("QUARANTINED", "intake.retry")
+    photos = radar.history(listing_id)["photos"]
+    assert [row["status"] for row in photos["history"]] == ["HAS_PHOTO", "HAS_PHOTO", "INVALIDATED"]
+    assert (photos["current"]["reason"], photos["current"]["version"]["auditEventId"]) == (
+        "PHOTO_SOURCE_WITHDRAWN", retried["auditEvents"][-1]["id"])
+    assert [radar.content(listing_id, photo).status_code for photo in (JPEG_A, JPEG_B)] == [404, 404]
 
 
 def test_radar_photo_and_history_of_another_tenant_are_not_readable(radar: _Radar) -> None:
