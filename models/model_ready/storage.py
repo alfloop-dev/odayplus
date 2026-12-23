@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Protocol, runtime_checkable
@@ -20,6 +21,11 @@ from .contracts import (
 )
 
 _IDENTIFIER = re.compile(r"^[a-z_][a-z0-9_]*$")
+
+# Ceiling for one model's inventory statistics statement. The whole healthy Dev
+# inventory took 131 seconds, so a single statement beyond this is not healthy.
+INVENTORY_STATEMENT_TIMEOUT_MS = 180_000
+_QUERY_CANCELED = "57014"
 
 
 class ModelReadyDataError(RuntimeError):
@@ -128,6 +134,13 @@ class QueryClient(Protocol):
 
 
 @runtime_checkable
+class TransactionalQueryClient(QueryClient, Protocol):
+    """A client that can bind several statements to one database transaction."""
+
+    def transaction(self) -> AbstractContextManager[Any]: ...
+
+
+@runtime_checkable
 class ModelReadySource(Protocol):
     def inventory(self, spec: ModelSpec) -> ModelReadyInventory: ...
 
@@ -135,8 +148,16 @@ class ModelReadySource(Protocol):
 
 
 class PostgresModelReadySource:
-    def __init__(self, client: QueryClient) -> None:
+    def __init__(
+        self,
+        client: QueryClient,
+        *,
+        inventory_timeout_ms: int = INVENTORY_STATEMENT_TIMEOUT_MS,
+    ) -> None:
+        if inventory_timeout_ms <= 0:  # PostgreSQL reads 0 as "no limit".
+            raise ModelTrainingConfigurationError("inventory_timeout_ms must be positive")
         self.client = client
+        self.inventory_timeout_ms = inventory_timeout_ms
 
     @classmethod
     def from_database_url(cls, database_url: str) -> PostgresModelReadySource:
@@ -247,7 +268,8 @@ class PostgresModelReadySource:
             else "NULL::text AS tenant_id"
         )
         stats = (
-            self.client.query_one(
+            self._query_inventory_stats(
+                spec,
                 f"WITH scoped AS MATERIALIZED ("
                 f"SELECT {spec.temporal_column} AS observed_at, {tenant_projection}, "
                 f"entity_id, source_snapshot_ids, is_training_eligible, "
@@ -322,6 +344,49 @@ class PostgresModelReadySource:
                 int(stats["eligible_unlabeled_count"]) if "eligible_unlabeled_count" in stats else None
             ),
             quality_measured_row_count=quality_measured_count,
+        )
+
+    def _query_inventory_stats(
+        self,
+        spec: ModelSpec,
+        sql: str,
+        params: tuple[Any, ...],
+    ) -> dict[str, Any] | None:
+        """Run the statistics statement under a transaction-local time limit.
+
+        Every PostgreSQL client is transactional; only in-memory stand-ins, which
+        have no server-side statement to cancel, take the direct path.
+        """
+        client = self.client
+        if not isinstance(client, TransactionalQueryClient):
+            return client.query_one(sql, params)
+        try:
+            with client.transaction():
+                row = client.query_one(
+                    "SELECT setting FROM pg_settings WHERE name = 'statement_timeout'"
+                )
+                if row is None:
+                    raise ModelReadyDataError(f"{spec.key}: statement_timeout is unreadable")
+                previous = int(row["setting"])
+                # A stricter limit already set by the caller stays in force.
+                limit = min(previous or self.inventory_timeout_ms, self.inventory_timeout_ms)
+                self._set_statement_timeout(limit)
+                stats = client.query_one(sql, params)
+                # This may be nested in a caller's transaction, where a local
+                # setting would outlive this block. Failures roll it back.
+                self._set_statement_timeout(previous)
+                return stats
+        except Exception as exc:
+            if getattr(exc, "sqlstate", None) != _QUERY_CANCELED:
+                raise
+            raise ModelReadyDataError(
+                f"{spec.key}: MODEL_READY_INVENTORY_TIMEOUT; the {spec.relation} inventory "
+                f"was cancelled (ceiling {self.inventory_timeout_ms} ms) and no counts are known"
+            ) from exc
+
+    def _set_statement_timeout(self, milliseconds: int) -> None:
+        self.client.query_one(
+            "SELECT set_config('statement_timeout', ?, true)", (str(milliseconds),)
         )
 
     def load(self, spec: ModelSpec, bounds: DataBounds) -> LoadedModelReadyRows:
@@ -673,6 +738,7 @@ def _blob_to_object(bucket: str, key: str, blob: Any) -> GcsObject:
 
 
 __all__ = [
+    "INVENTORY_STATEMENT_TIMEOUT_MS",
     "GcsArtifactStore",
     "GcsObject",
     "GcsTransport",

@@ -25,7 +25,11 @@ from uuid import UUID, uuid5
 
 import pytest
 
-from models.model_ready.contracts import MODEL_SPECS, DataBounds
+from models.model_ready.contracts import (
+    MODEL_SPECS,
+    DataBounds,
+    ModelTrainingConfigurationError,
+)
 from models.model_ready.storage import ModelReadyDataError, PostgresModelReadySource
 from modules.learninghub.domain import DatasetQualityAdmissionError, PointInTimeViolation
 from modules.learninghub.domain.dataset_snapshot import model_ready_record_from_mapping
@@ -1215,6 +1219,126 @@ def test_postgresql_quality_projection_preserves_unknown_through_loader_and_snap
                 ).snapshot
                 for field in unknown_fields:
                     assert {getattr(record, field) for record in measured_snapshot.records} == {measured}
+
+
+def _install_inventory_relation(client: _PsycopgClient, spec: Any, *, sleep_seconds: float) -> None:
+    """One labeled row behind a view that takes ``sleep_seconds`` to read."""
+    values = {
+        "view_name": f"'{spec.relation.split('.')[1]}'::text",
+        "view_version": f"'{spec.expected_view_version}'::text",
+        "is_training_eligible": "TRUE",
+        "source_snapshot_ids": "ARRAY['snapshot-1']::text[]",
+        spec.temporal_column: "DATE '2026-01-01'",
+        spec.label_column: "100::double precision",
+    }
+    columns = ", ".join(
+        f"{values.get(name, 'NULL::text')} AS {name}" for name in spec.required_columns
+    )
+    client.execute(
+        "CREATE SCHEMA IF NOT EXISTS model_ready; "
+        "CREATE TABLE IF NOT EXISTS model_ready.view_contracts (relation_name text, "
+        "view_version text, contract_state text, training_enabled boolean, "
+        "blocked_reason text, installer_sha256 text); "
+        "TRUNCATE model_ready.view_contracts; "
+        f"CREATE OR REPLACE VIEW {spec.relation} AS SELECT {columns} "
+        f"FROM (SELECT pg_sleep({sleep_seconds}) OFFSET 0) AS slow"
+    )
+    client.execute(
+        "INSERT INTO model_ready.view_contracts VALUES (?, ?, 'ACTIVE', TRUE, NULL, ?)",
+        (spec.relation, spec.expected_view_version, "a" * 64),
+    )
+
+
+def _statement_timeout(client: Any) -> str:
+    return client.query_one("SELECT current_setting('statement_timeout') AS value")["value"]
+
+
+@pytest.mark.requires_live_env
+def test_postgresql_inventory_timeout_fails_and_leaves_connection_settings_alone(
+    intake_blank_db,
+) -> None:
+    spec = MODEL_SPECS["forecastops"]
+    with intake_blank_db.connect() as connection:
+        client = _PsycopgClient(connection)
+        client.execute("SET statement_timeout = '45s'")
+        bounded = PostgresModelReadySource(client, inventory_timeout_ms=200)
+
+        # A timed-out statistics query is a failure, never a zero-row inventory,
+        # and the loader inherits the same refusal.
+        _install_inventory_relation(client, spec, sleep_seconds=30)
+        with pytest.raises(ModelReadyDataError, match="MODEL_READY_INVENTORY_TIMEOUT"):
+            bounded.inventory(spec)
+        assert _statement_timeout(client) == "45s"
+        bounds = DataBounds(_utc_at(date(2026, 1, 1)), _utc_at(date(2026, 2, 1)), 10)
+        with pytest.raises(ModelReadyDataError, match="MODEL_READY_INVENTORY_TIMEOUT"):
+            bounded.load(spec, bounds)
+        with client.transaction():
+            with pytest.raises(ModelReadyDataError, match="MODEL_READY_INVENTORY_TIMEOUT"):
+                bounded.inventory(spec)
+            assert _statement_timeout(client) == "45s"
+
+        # A caller's stricter limit is not loosened by the default ceiling.
+        client.execute("SET statement_timeout = '150ms'")
+        with pytest.raises(ModelReadyDataError, match="MODEL_READY_INVENTORY_TIMEOUT"):
+            PostgresModelReadySource(client).inventory(spec)
+        assert _statement_timeout(client) == "150ms"
+
+        # Success inside a caller-owned transaction also restores the setting,
+        # and the limit does not reach the caller's later statements.
+        client.execute("SET statement_timeout = 0")
+        _install_inventory_relation(client, spec, sleep_seconds=0)
+        with client.transaction():
+            assert bounded.inventory(spec).total_row_count == 1
+            assert _statement_timeout(client) == "0"
+            client.query("SELECT pg_sleep(0.4)")
+
+        # Any other database error keeps its own identity.
+        client.execute(
+            f"CREATE OR REPLACE VIEW {spec.relation} AS "
+            + client.query_one("SELECT pg_get_viewdef(?::regclass) AS body", (spec.relation,))[
+                "body"
+            ].rstrip("; ")
+            + " WHERE 1 / (random() * 0)::integer = 1"
+        )
+        with pytest.raises(Exception, match="division by zero") as failure:
+            bounded.inventory(spec)
+        assert not isinstance(failure.value, ModelReadyDataError)
+
+
+@pytest.mark.requires_live_env
+def test_postgresql_engine_inventory_is_bounded_and_returns_a_clean_pooled_connection(
+    intake_blank_db,
+) -> None:
+    """The production engine opens one transaction per call unless they are bound."""
+    from psycopg.conninfo import make_conninfo
+    from psycopg.rows import dict_row
+    from psycopg_pool import ConnectionPool
+
+    from shared.infrastructure.persistence import postgresql
+
+    spec = MODEL_SPECS["forecastops"]
+    with intake_blank_db.connect() as connection:
+        _install_inventory_relation(_PsycopgClient(connection), spec, sleep_seconds=30)
+    pool = ConnectionPool(
+        make_conninfo(**{**intake_blank_db.server.admin_params, "dbname": intake_blank_db.dbname}),
+        min_size=1, max_size=1, kwargs={"row_factory": dict_row}, open=True,
+    )
+    engine = postgresql.PostgresEngine(
+        "postgresql://isolated@127.0.0.1/isolated",
+        pool=pool, bootstrap=False, validate_schema=False,
+    )
+    try:
+        with pytest.raises(ModelReadyDataError, match="MODEL_READY_INVENTORY_TIMEOUT"):
+            PostgresModelReadySource(engine, inventory_timeout_ms=200).inventory(spec)
+        assert _statement_timeout(engine) == "0"
+    finally:
+        pool.close()
+
+
+@pytest.mark.parametrize("limit", (0, -1))
+def test_inventory_timeout_cannot_be_disabled(limit: int) -> None:
+    with pytest.raises(ModelTrainingConfigurationError, match="must be positive"):
+        PostgresModelReadySource(object(), inventory_timeout_ms=limit)  # type: ignore[arg-type]
 
 
 def test_classifier_refuses_transactions_without_an_explained_reason() -> None:
