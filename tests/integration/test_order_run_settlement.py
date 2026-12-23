@@ -566,3 +566,129 @@ def test_settlement_options_are_checked_before_any_read(plane: Plane, capsys) ->
         assert refused.value.code == 2
         assert message in capsys.readouterr().err
     assert plane.sql("SELECT count(*) FROM data_plane.ingestion_runs") == [(0,)]
+
+
+def _record(
+    connection: Any, run_id: str, first: str, end: str = "", *, started: datetime, **state: Any
+) -> None:
+    row = {
+        "run_id": run_id, "source_database": "fongniao_prod", "source_kind": "orders",
+        "partition_key": f"{first}__{end}", "status": "SUCCEEDED", "reconciled": True,
+        "partition_complete": True, "processed_count": 0, "valid_loaded": 0,
+        "window_start": f"{first}T00:00:00Z", "window_end": f"{end}T00:00:00Z",
+        "started_at": started, "finished_at": started + timedelta(minutes=1),
+    } | state
+    connection.execute(
+        f"INSERT INTO data_plane.ingestion_runs ({', '.join(row)}) "
+        f"VALUES ({', '.join(['%s'] * len(row))})", list(row.values()),
+    )
+
+
+def test_the_dev_reread_plan_settles_every_recorded_dev_run(plane: Plane) -> None:
+    """Replay dev's run shapes (from Actions logs) and the delivered plan.
+
+    Run-level only: no dev order content is available here, so whether a reread
+    really reproduces a run's content is decided in dev by settle_order_run.
+    """
+    runs = json.loads((EVIDENCE_DIR / "dev-orders-runs.json").read_text())["runs"]
+    document = json.loads((EVIDENCE_DIR / "reread-plan.json").read_text())
+    plan, recent = document["steps"], document["day_proofs"][0]
+
+    def counts() -> tuple[int, int]:
+        total = plane.sql("SELECT count(*) FROM data_plane.ingestion_runs")[0][0]
+        return total, total - len(plane.unsettled())
+
+    def geographic_days() -> tuple[Any, ...]:
+        return plane.sql(
+            "SELECT min(partition_date), max(partition_date), count(*) "
+            "FROM model_ready.geographic_order_utc_days"
+        )[0]
+
+    with plane.connect() as connection:
+        for run in runs:
+            clean = run["status"] == "SUCCEEDED"
+            ended = run["status"] != "RUNNING"
+            started = datetime.fromisoformat(run["started_at"])
+            read_to_eof = clean or run["status"] == "RECONCILIATION_FAILED"
+            state = {
+                "status": run["status"], "reconciled": clean, "partition_complete": read_to_eof,
+                "processed_count": run["processed"], "valid_loaded": run["processed"] if clean else 0,
+                "source_checksum": "0" * 64 if read_to_eof else None,
+            }
+            if not run["recorded_window"]:
+                state |= LEGACY
+            if not ended:
+                state["finished_at"] = None
+            _record(connection, run["run_id"] or str(uuid4()), *run["partition_key"].split("__"),
+                    started=started, **state)
+    # The state the 2026-12-20 diagnosis reported, then the three daily runs since.
+    # d665b471 failed after projecting (one record stands for its 4,190 here).
+    projected = str(uuid4())
+    plane.sql(
+        "INSERT INTO data_plane.canonical_lineage (source_snapshot_id, source_kind, source_id, "
+        "content_sha256, run_id, tenant_id, canonical_table, canonical_id, projected_at) "
+        "SELECT %s, 'orders', 'SIMULATED', 'x', run_id, (SELECT tenant_id FROM core.tenants), "
+        "'core.transactions', gen_random_uuid(), started_at "
+        "FROM data_plane.ingestion_runs WHERE status = 'FAILED'", projected,
+    )
+    since = "DELETE FROM data_plane.ingestion_runs WHERE started_at >= '2026-12-21Z'"
+    with plane.connect() as connection, connection.transaction(force_rollback=True):
+        connection.execute(since)
+        assert connection.execute(
+            "SELECT (SELECT count(*) FROM data_plane.ingestion_runs), "
+            "(SELECT count(DISTINCT run_id) FROM model_ready.order_run_settlements)"
+        ).fetchone() == (312, 223)
+    assert counts() == (315, 223)
+    assert geographic_days()[2] == 0
+
+    stranded = {step["settles"][0] for step in plan if step["kind"] == "approved_settlement"}
+    assert stranded == {run["run_id"] for run in runs if run["status"] != "SUCCEEDED"}
+    rereads: dict[str, str] = {}
+    with plane.connect() as connection:
+        for number, step in enumerate(plan):
+            run_id = str(uuid4())
+            started = datetime(2026, 12, 25, tzinfo=UTC) + timedelta(hours=number)
+            _record(connection, run_id, step["start"], step["end"], started=started,
+                    processed_count=1, valid_loaded=1)
+            if step["kind"] == "approved_settlement":
+                rereads[step["settles"][0]] = run_id
+    # Rereads alone settle all clean legacy work and none of the stranded runs.
+    assert plane.unsettled() - set(rereads.values()) == stranded
+    for run_id, completion in rereads.items():
+        assert run_id in plane.unsettled()
+        plane.sql(
+            "INSERT INTO model_ready.order_run_settlement_approvals (run_id, completion_run_id, "
+            "run_status, run_processed_count, run_finished_at, completion_finished_at, "
+            "reproduced_source_checksum, reread_snapshot_ids, reason, evidence_ref, approved_by, "
+            "approved_at, recorded_by) SELECT run.run_id, reread.run_id, run.status, "
+            "run.processed_count, run.finished_at, reread.finished_at, run.source_checksum, "
+            "ARRAY[%s::uuid], 'SIMULATED', 'SIMULATED', 'approver', now() - interval '1 minute', 'operator' "
+            "FROM data_plane.ingestion_runs AS run, data_plane.ingestion_runs AS reread "
+            "WHERE run.run_id = %s AND reread.run_id = %s", projected, run_id, completion,
+        )
+        assert run_id not in plane.unsettled()
+    assert counts() == (315 + len(plan), 315 + len(plan))
+    # The day windows dev already read now count; the recent days still need
+    # their own rereads, since a longer window proves no single day.
+    assert geographic_days() == (date(2026, 3, 10), date(2026, 10, 13), 218)
+
+    def read_days(first: datetime, end: datetime) -> None:
+        with plane.connect() as connection:
+            for offset, window in enumerate(backfill._windows(
+                first, end, partition_days=1, max_partitions=(end - first).days
+            )):
+                window = window.with_orders_business_day_key()
+                _record(connection, str(uuid4()), *window.partition_key.split("__"),
+                        started=datetime(2026, 12, 28, tzinfo=UTC) + timedelta(minutes=2 * offset),
+                        partition_key=window.partition_key,
+                        window_start=window.start, window_end=window.end)
+
+    first, end = (datetime.fromisoformat(recent[name]) for name in ("start", "end"))
+    read_days(first, end)
+    assert plane.unsettled() == set()
+    assert geographic_days() == (date(2026, 3, 10), date(2026, 12, 22), 288)
+
+    # Why the plan reads Taipei days: a UTC day window carries the same label
+    # as the legacy daily run of that day, which then vetoes it.
+    read_days(datetime(2026, 12, 21, tzinfo=UTC), datetime(2026, 12, 22, tzinfo=UTC))
+    assert len(plane.unsettled()) == 1
