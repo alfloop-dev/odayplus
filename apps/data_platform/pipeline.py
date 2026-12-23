@@ -9,6 +9,7 @@ from uuid import uuid4
 from apps.data_platform.config import DataPlaneConfig
 from apps.data_platform.contracts import (
     BackfillWindow,
+    OrderRunSettlementApproval,
     ProjectionBatchResult,
     RunSummary,
     SourceEnvelope,
@@ -56,6 +57,12 @@ class DataPlaneRunner:
             raw_loader=DltRawLoader(config),
             canonical_store=store,
         )
+
+    def settle_order_run(
+        self, approval: OrderRunSettlementApproval, completion_run_id: str
+    ) -> dict[str, object]:
+        """Settle a stranded orders run with the full reread this runner just made."""
+        return self._store.settle_order_run(approval, completion_run_id)
 
     def run_partition(
         self,

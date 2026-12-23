@@ -1,0 +1,568 @@
+"""Settle stranded orders runs through the real backfill CLI, store and views.
+
+SIMULATED data only. An isolated PostgreSQL holds the real control schema and
+the installed model-ready views; a small in-memory collection stands in for the
+source and a merge-by-snapshot loader for dlt. The stranded runs reproduce the
+four shapes found in dev on 2026-12-20: reconciliation failures with and
+without records of their own, and runs left RUNNING, plus a failure that had
+already projected records.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+import pytest
+
+from apps.data_platform.config import DataPlaneConfig
+from apps.data_platform.contracts import BackfillWindow, SourceKind
+from apps.data_platform.dlt_runtime import RawLoadResult
+from apps.data_platform.identifiers import (
+    brand_id_for_merchant,
+    store_id_for_place,
+    tenant_id_for_merchant,
+)
+from apps.data_platform.pipeline import DataPlaneRunner
+from apps.data_platform.source import MongoSource
+from apps.data_platform.store import PsycopgCanonicalStore
+from product_ops.data_platform import backfill
+from product_ops.modeling.install_views import ModelReadyViewInstaller
+
+FIRST_DAY = date(2026, 1, 1)
+DAYS = 35
+MERCHANT, PLACE = "SIMULATED-merchant", "SIMULATED-place"
+EVIDENCE_DIR = (
+    Path(__file__).resolve().parents[2]
+    / "docs/evidence/runtime/ODP-DEV-ORDER-RUN-SETTLEMENT-261223"
+)
+
+CORE_SCHEMA = """
+CREATE SCHEMA core;
+CREATE SCHEMA fongniao_raw;
+CREATE TABLE core.tenants (tenant_id UUID PRIMARY KEY);
+CREATE TABLE core.brands (
+    brand_id UUID PRIMARY KEY, tenant_id UUID NOT NULL, brand_code TEXT NOT NULL
+);
+CREATE TABLE core.stores (
+    store_id UUID PRIMARY KEY, tenant_id UUID NOT NULL, brand_id UUID NOT NULL,
+    source_store_id TEXT, store_format_code TEXT, opened_on DATE, address_id UUID,
+    effective_from TIMESTAMPTZ NOT NULL DEFAULT '2024-01-01Z',
+    effective_to TIMESTAMPTZ NOT NULL DEFAULT '9999-12-31Z',
+    is_current BOOLEAN NOT NULL DEFAULT TRUE,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT '2024-01-01Z'
+);
+CREATE TABLE core.machines (
+    machine_id UUID PRIMARY KEY, store_id UUID NOT NULL, source_machine_id TEXT,
+    machine_status TEXT NOT NULL DEFAULT 'active',
+    effective_from TIMESTAMPTZ NOT NULL DEFAULT '2024-01-01Z',
+    effective_to TIMESTAMPTZ NOT NULL DEFAULT '9999-12-31Z',
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT '2024-01-01Z'
+);
+CREATE TABLE core.machine_status_events (status_event_id UUID PRIMARY KEY);
+CREATE TABLE core.transactions (
+    transaction_id UUID PRIMARY KEY, source_transaction_id TEXT, store_id UUID NOT NULL,
+    machine_id UUID, member_id UUID, event_time TIMESTAMPTZ, observation_time TIMESTAMPTZ,
+    payment_time TIMESTAMPTZ, gross_amount NUMERIC, discount_amount NUMERIC, net_amount NUMERIC,
+    currency TEXT, payment_method TEXT, transaction_status TEXT, refund_of_transaction_id UUID,
+    price_schedule_id UUID, promotion_id UUID, source_system TEXT, ingested_at TIMESTAMPTZ
+);
+CREATE TABLE fongniao_raw.raw_orders (
+    source_snapshot_id TEXT PRIMARY KEY, content_sha256 TEXT NOT NULL, run_id TEXT NOT NULL
+);
+"""
+
+
+class _Client:
+    def __init__(self, connection: Any) -> None:
+        self.connection = connection
+
+    def execute(self, sql: str, params: tuple[Any, ...] = ()) -> Any:
+        return self.connection.execute(sql.replace("?", "%s"), params) if params else (
+            self.connection.execute(sql)
+        )
+
+    def query(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+        cursor = self.execute(sql, params)
+        names = [column.name for column in cursor.description]
+        return [dict(zip(names, row, strict=True)) for row in cursor.fetchall()]
+
+    def query_one(self, sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None:
+        return next(iter(self.query(sql, params)), None)
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        with self.connection.transaction():
+            yield
+
+
+class _Orders:
+    """The slice of a Mongo collection that MongoSource uses."""
+
+    def __init__(self) -> None:
+        self.documents: dict[str, dict[str, Any]] = {}
+        self._rows: list[dict[str, Any]] = []
+
+    def find(self, query: dict[str, Any], *_args: Any, **_kwargs: Any) -> _Orders:
+        def in_window(document: dict[str, Any]) -> bool:
+            return any(
+                bounds["$gte"] <= document[name] < bounds["$lt"]
+                for clause in query["$or"]
+                for name, bounds in clause.items()
+            )
+
+        self._rows = [dict(value) for value in self.documents.values() if in_window(value)]
+        return self
+
+    def sort(self, key: str, _direction: int) -> _Orders:
+        self._rows.sort(key=lambda value: value[key])
+        return self
+
+    def limit(self, count: int) -> _Orders:
+        self._rows = self._rows[:count]
+        return self
+
+    def batch_size(self, _size: int) -> _Orders:
+        return self
+
+    def __iter__(self) -> Iterator[dict[str, Any]]:
+        return iter(self._rows)
+
+    def close(self) -> None:
+        return None
+
+
+class _RawLoader:
+    """dlt's merge on source_snapshot_id: a later run takes over the raw row."""
+
+    def __init__(self, connect: Any) -> None:
+        self._connect = connect
+
+    def load(self, source_kind: SourceKind, envelopes: Any) -> RawLoadResult:
+        with self._connect() as connection:
+            for envelope in envelopes:
+                connection.execute(
+                    "INSERT INTO fongniao_raw.raw_orders VALUES (%s, %s, %s) "
+                    "ON CONFLICT (source_snapshot_id) DO UPDATE SET run_id = EXCLUDED.run_id",
+                    (envelope.source_snapshot_id, envelope.content_sha256, envelope.run_id),
+                )
+        return RawLoadResult(source_kind, len(envelopes), ())
+
+
+def _at(offset: int, hour: int = 0) -> datetime:
+    return datetime.combine(FIRST_DAY, datetime.min.time(), UTC) + timedelta(days=offset, hours=hour)
+
+
+def _window(first: int, end: int) -> BackfillWindow:
+    start, stop = _at(first), _at(end)
+    return BackfillWindow(start, stop, f"{start.date()}__{stop.date()}")
+
+
+class Plane:
+    """One simulated store with one order a day, driven by the production code."""
+
+    def __init__(self, database: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.connect = database.connect
+        self.orders = _Orders()
+        self.config = DataPlaneConfig(
+            mongo_uri="mongodb+srv://simulated@approved.example/fongniao_prod",
+            postgres_dsn="postgresql://simulated@sql.example/oday",
+        )
+        self.store = PsycopgCanonicalStore(self.config, connection_factory=self.connect)
+        with self.connect() as connection:
+            connection.execute(CORE_SCHEMA)
+            self.store.install()
+            tenant, brand = tenant_id_for_merchant(MERCHANT), brand_id_for_merchant(MERCHANT)
+            connection.execute("INSERT INTO core.tenants VALUES (%s)", (tenant,))
+            connection.execute(
+                "INSERT INTO core.brands VALUES (%s, %s, %s)", (brand, tenant, f"fongniao_{MERCHANT}")
+            )
+            connection.execute(
+                "INSERT INTO core.stores (store_id, tenant_id, brand_id, source_store_id) "
+                "VALUES (%s, %s, %s, %s)", (store_id_for_place(PLACE), tenant, brand, PLACE),
+            )
+            ModelReadyViewInstaller(_Client(connection)).install()
+        self.runner = DataPlaneRunner(
+            self.config,
+            source=MongoSource(self.config, database={"orders": self.orders}),
+            raw_loader=_RawLoader(self.connect),
+            canonical_store=self.store,
+        )
+        monkeypatch.setattr(DataPlaneRunner, "from_env", lambda: self.runner)
+        monkeypatch.setattr(DataPlaneConfig, "from_env", lambda: self.config)
+        monkeypatch.setattr(backfill, "PsycopgCanonicalStore", lambda _config: self.store)
+
+    def order(self, offset: int, amount: int = 100, suffix: str = "") -> str:
+        source_id = f"order-{offset:03d}{suffix}"
+        self.orders.documents[source_id] = {
+            "_id": source_id, "orderId": source_id, "merchant": MERCHANT, "place": PLACE,
+            "state": "TRADE_SUCCESS", "amount": amount, "currency": "TWD",
+            "payment": {"payGateway": "linepay"},
+            "createdAt": _at(offset, 2), "updatedAt": _at(offset, 3),
+        }
+        return source_id
+
+    def sql(self, statement: str, *params: Any) -> list[tuple[Any, ...]]:
+        with self.connect() as connection:
+            cursor = connection.execute(statement, params)
+            return cursor.fetchall() if cursor.description else []
+
+    def historical_run(
+        self, window: BackfillWindow, *, days_ago: int, limit: int | None = None, **state: Any
+    ) -> str:
+        """Run the real pipeline, then age its rows and give the run its recorded state."""
+        run_id = str(uuid4())
+        self.runner.run_partition(
+            SourceKind.ORDERS, window, resume=False, limit=limit, run_id=run_id
+        )
+        age = timedelta(days=days_ago)
+        self.sql(
+            "UPDATE core.transactions SET observation_time = observation_time - %s, "
+            "ingested_at = ingested_at - %s WHERE transaction_id IN "
+            "(SELECT canonical_id FROM data_plane.canonical_lineage WHERE run_id = %s)",
+            age, age, run_id,
+        )
+        self.sql(
+            "UPDATE data_plane.canonical_lineage SET projected_at = projected_at - %s WHERE run_id = %s",
+            age, run_id,
+        )
+        assignments = "".join(f", {name} = %s" for name in state)
+        self.sql(
+            "UPDATE data_plane.ingestion_runs SET started_at = started_at - %s, "
+            f"finished_at = finished_at - %s{assignments} WHERE run_id = %s",
+            age, age, *state.values(), run_id,
+        )
+        return run_id
+
+    def cli(self, first: int, end: int, *extra: str, days: int | None = None) -> int:
+        span = end - first if days is None else days
+        return backfill.main([
+            "--kind", "orders", "--start", _at(first).isoformat(), "--end", _at(end).isoformat(),
+            "--partition-days", str(span), "--max-partitions", str(-(-(end - first) // span)),
+            "--no-resume", *extra,
+        ])
+
+    def settle(self, run_id: str, first: int, end: int, *, approver: str = "approver") -> int:
+        return self.cli(first, end, *settle_args(run_id, approver=approver))
+
+    def unsettled(self) -> set[str]:
+        return {str(row[0]) for row in self.sql(
+            "SELECT run_id FROM data_plane.ingestion_runs WHERE source_kind = 'orders' EXCEPT "
+            "SELECT run_id FROM model_ready.order_run_settlements"
+        )}
+
+    def eligible(self) -> list[date]:
+        return [row[0] for row in self.sql(
+            "SELECT date FROM model_ready.forecast_training_view WHERE is_training_eligible ORDER BY date"
+        )]
+
+    def clocks(self) -> dict[str, tuple[Any, ...]]:
+        return {row[0]: row[1:] for row in self.sql(
+            "SELECT source_transaction_id, observation_time, ingested_at, net_amount "
+            "FROM core.transactions"
+        )}
+
+    def runs(self, *run_ids: str) -> list[tuple[Any, ...]]:
+        return self.sql(
+            "SELECT * FROM data_plane.ingestion_runs WHERE run_id = ANY(%s::uuid[]) ORDER BY run_id",
+            list(run_ids),
+        )
+
+    def lineage(self) -> list[tuple[Any, ...]]:
+        return self.sql(
+            "SELECT source_snapshot_id, run_id, content_sha256, projected_at "
+            "FROM data_plane.canonical_lineage ORDER BY source_snapshot_id"
+        )
+
+    def approvals(self) -> list[tuple[Any, ...]]:
+        return self.sql("SELECT run_id::text FROM model_ready.order_run_settlement_approvals")
+
+
+def settle_args(run_id: str, *, approver: str = "approver") -> list[str]:
+    return [
+        "--settle-run", run_id,
+        "--settlement-reason", "SIMULATED: this run can never succeed",
+        "--settlement-evidence", "https://example.invalid/actions/runs/1",
+        "--settlement-approved-by", approver,
+        "--settlement-approved-at", (datetime.now(UTC) - timedelta(minutes=1)).isoformat(),
+        "--settlement-recorded-by", "operator",
+    ]
+
+
+@pytest.fixture
+def plane(intake_blank_db, monkeypatch) -> Plane:
+    return Plane(intake_blank_db, monkeypatch)
+
+
+RUNNING = {
+    "status": "RUNNING", "reconciled": False, "partition_complete": False, "processed_count": 0,
+    "valid_loaded": 0, "finished_at": None, "final_cursor": None, "source_checksum": None,
+    "raw_checksum": None, "canonical_checksum": None,
+}
+FAILED = {name: value for name, value in RUNNING.items() if name != "finished_at"} | {
+    "status": "FAILED", "error_type": "CursorNotFound",
+}
+LEGACY = {"window_start": None, "window_end": None}
+
+
+def _aged(state: dict[str, Any]) -> dict[str, Any]:
+    # finished_at is already assigned by historical_run; NULL needs its own update.
+    return {name: value for name, value in state.items() if name != "finished_at"}
+
+
+def _running(plane: Plane, window: BackfillWindow, *, limit: int, days_ago: int = 10, **extra: Any) -> str:
+    run_id = plane.historical_run(window, days_ago=days_ago, limit=limit, **_aged(RUNNING), **extra)
+    plane.sql("UPDATE data_plane.ingestion_runs SET finished_at = NULL WHERE run_id = %s", run_id)
+    return run_id
+
+
+def _failed_reconciliation(plane: Plane, window: BackfillWindow, *, valid: int, days_ago: int) -> str:
+    """Earlier code counted only its own lineage, so a replay never reconciled."""
+    return plane.historical_run(
+        window, days_ago=days_ago, status="RECONCILIATION_FAILED", reconciled=False,
+        valid_loaded=valid, **LEGACY,
+    )
+
+
+def _stranded_history(plane: Plane) -> dict[str, tuple[str, int, int]]:
+    """Every dev shape: name -> (run, first and end day of the reread that proves it)."""
+    for offset in range(DAYS):
+        plane.order(offset)
+    legacy = plane.historical_run(_window(0, 10), days_ago=12, **LEGACY)
+    running_legacy = _running(plane, _window(12, 19), limit=3, days_ago=11, **LEGACY)
+    return {
+        "legacy": (legacy, 0, 11),
+        # 9903ec60: everything it read was already owned by an earlier run.
+        "reconciliation_replay": (
+            _failed_reconciliation(plane, _window(3, 8), valid=0, days_ago=10), 3, 8,
+        ),
+        # a6a6ee0e: part of what it read is its own.
+        "reconciliation_owned": (
+            _failed_reconciliation(plane, _window(10, 19), valid=6, days_ago=9), 10, 19,
+        ),
+        # 4d1e4c36: legacy bounds, so the reread must include the label's last day.
+        "running_legacy": (running_legacy, 12, 20),
+        # d665b471: failed after projecting one batch; its counters stayed zero.
+        "failed_projected": (
+            plane.historical_run(_window(19, 28), days_ago=8, limit=4, **FAILED), 19, 28,
+        ),
+        # 80c261e1: stopped before projecting anything.
+        "running_empty": (_running(plane, _window(26, 35), limit=1, days_ago=7), 26, 35),
+    }
+
+
+def test_stranded_runs_block_forecast_until_each_is_reread_and_approved(plane: Plane, capsys) -> None:
+    stranded = _stranded_history(plane)
+    before_runs = plane.runs(*(run for run, *_ in stranded.values()))
+    before_clocks, before_lineage = plane.clocks(), plane.lineage()
+    owned = dict(plane.sql(
+        "SELECT run_id::text, count(*) FROM data_plane.canonical_lineage GROUP BY run_id"
+    ))
+    assert owned.get(stranded["reconciliation_replay"][0]) is None
+    assert owned[stranded["reconciliation_owned"][0]] == 6
+    assert owned[stranded["running_legacy"][0]] == 3
+    assert owned[stranded["failed_projected"][0]] == 4
+
+    # Complete clean daily rereads prove every day, yet nothing may train while
+    # any run of the source is unsettled.
+    assert plane.cli(0, DAYS, days=1) == 0
+    assert plane.unsettled() == {run for run, *_ in stranded.values()}
+    assert plane.eligible() == []
+
+    # A clean covering reread settles the clean legacy run by the existing
+    # rule, but the same rereads never settle the others without an approval.
+    for _run, first, end in stranded.values():
+        assert plane.cli(first, end) == 0
+    # Rereads of a stranded run's exact window wait with it.
+    needs_approval = {run for name, (run, *_) in stranded.items() if name != "legacy"}
+    assert needs_approval <= plane.unsettled()
+    assert stranded["legacy"][0] not in plane.unsettled()
+    assert plane.eligible() == []
+
+    for name, (run, first, end) in stranded.items():
+        if name == "legacy":
+            continue
+        assert plane.eligible() == []
+        capsys.readouterr()
+        assert plane.settle(run, first, end) == 0
+        receipt = json.loads(capsys.readouterr().out.split(backfill.BACKFILL_RECEIPT_PREFIX, 1)[1])
+        assert receipt["settlement"]["run_id"] == run
+        assert receipt["settlement"]["completion_run_id"] == receipt["runs"][0]["run_id"]
+        assert receipt["settlement"]["projected_records_reread"] == owned.get(run, 0)
+        assert (receipt["settlement"]["reproduced_source_checksum"] is not None) is (
+            name.startswith("reconciliation")
+        )
+    assert plane.unsettled() == set()
+    expected = [FIRST_DAY + timedelta(days=offset) for offset in range(28, DAYS)]
+    assert plane.eligible() == expected
+
+    # Original runs and lineage are untouched, and existing orders kept their clocks.
+    assert plane.runs(*(run for run, *_ in stranded.values())) == before_runs
+    after_lineage = plane.lineage()
+    assert set(before_lineage) <= set(after_lineage)
+    after_clocks = plane.clocks()
+    assert {key: after_clocks[key] for key in before_clocks} == before_clocks
+
+    # The audit record names the run, reason, approver, time and evidence, and
+    # nothing is usable before it was recorded.
+    rows = plane.sql(
+        "SELECT approval.run_id::text, reason, evidence_ref, approved_by, recorded_by, "
+        "approved_at <= recorded_at, settlement.finished_at >= recorded_at "
+        "FROM model_ready.order_run_settlement_approvals AS approval "
+        "JOIN model_ready.order_run_settlements AS settlement "
+        "ON settlement.run_id = approval.run_id AND settlement.eof_run_id = approval.completion_run_id"
+    )
+    assert {row[0] for row in rows} == needs_approval
+    assert {row[1:] for row in rows} == {(
+        "SIMULATED: this run can never succeed", "https://example.invalid/actions/runs/1",
+        "approver", "operator", True, True,
+    )}
+    # Orders projected by a settled run become available only with its settlement.
+    run = stranded["failed_projected"][0]
+    assert plane.sql(
+        "SELECT bool_and(day.label_maturity_time >= approval.recorded_at) "
+        "FROM model_ready.forecast_training_view AS day, "
+        "model_ready.order_run_settlement_approvals AS approval "
+        "WHERE approval.run_id = %s AND day.date BETWEEN %s AND %s",
+        run, FIRST_DAY + timedelta(days=19), FIRST_DAY + timedelta(days=22),
+    ) == [(True,)]
+
+    # Reading the same content once more changes no clock, lineage or verdict.
+    assert plane.cli(0, DAYS, days=1) == 0
+    assert plane.clocks() == after_clocks
+    assert plane.lineage() == after_lineage
+    assert plane.eligible() == expected
+
+    # Revoking one settlement closes the gate again and keeps the record.
+    revoke = ["--revoke-settlement", run, "--settlement-reason", "rollback",
+              "--settlement-recorded-by", "operator"]
+    assert backfill.main(revoke) == 0
+    assert run in plane.unsettled()
+    assert plane.eligible() == []
+    assert len(plane.approvals()) == len(needs_approval)
+    with pytest.raises(RuntimeError, match="no active settlement"):
+        backfill.main(revoke)
+    assert plane.settle(run, 19, 28) == 0
+    assert plane.eligible() == expected
+
+
+def _refused(plane: Plane, capsys, run: str, first: int, end: int) -> str:
+    capsys.readouterr()
+    before = plane.approvals()
+    assert plane.settle(run, first, end) == 1
+    receipt = json.loads(capsys.readouterr().out.split(backfill.BACKFILL_RECEIPT_PREFIX, 1)[1])
+    assert receipt["status"] == "SETTLEMENT_REFUSED"
+    assert plane.approvals() == before
+    assert run in plane.unsettled()
+    return receipt["settlement_error"]
+
+
+def test_a_run_whose_content_is_not_reproduced_stays_unsettled(plane: Plane, capsys) -> None:
+    for offset in range(20):
+        plane.order(offset)
+    plane.historical_run(_window(0, 5), days_ago=12)
+    replay = _failed_reconciliation(plane, _window(0, 5), valid=0, days_ago=10)
+    failed = plane.historical_run(_window(5, 12), days_ago=9, limit=4, **FAILED)
+
+    # An order arriving later in the same window is new content, not a mismatch.
+    plane.order(2, suffix="-late")
+    # A changed order is: its old content is no longer in the source.
+    plane.order(1, amount=999)
+    assert "reproduces 4 of the 5 records" in _refused(plane, capsys, replay, 0, 5)
+    plane.order(1)
+    assert plane.settle(replay, 0, 5) == 0
+
+    # An order the failed run projected and the source later dropped or changed.
+    kept = plane.orders.documents.pop("order-006")
+    assert "1 of 4 records projected" in _refused(plane, capsys, failed, 5, 12)
+    plane.orders.documents["order-006"] = {**kept, "amount": 101}
+    assert "order-006" in _refused(plane, capsys, failed, 5, 12)
+    plane.orders.documents["order-006"] = kept
+    assert plane.settle(failed, 5, 12) == 0
+
+
+def test_running_quarantined_or_uncovered_runs_stay_unsettled(plane: Plane, capsys) -> None:
+    for offset in range(20):
+        plane.order(offset)
+    succeeded = plane.historical_run(_window(0, 5), days_ago=12)
+    executing = _running(plane, _window(5, 9), limit=2, days_ago=0)
+    legacy = _running(plane, _window(9, 12), limit=2, days_ago=9, **LEGACY)
+    dirty = plane.historical_run(_window(13, 16), days_ago=8, limit=2, **FAILED)
+
+    capsys.readouterr()
+    assert plane.settle(succeeded, 0, 5) == 1
+    assert "Only an unsuccessful orders run" in capsys.readouterr().out
+
+    assert "still be executing" in _refused(plane, capsys, executing, 5, 9)
+    # The legacy label does not say when its last day ended.
+    assert "whole window" in _refused(plane, capsys, legacy, 9, 12)
+    assert plane.settle(legacy, 9, 13) == 0
+
+    plane.sql(
+        "INSERT INTO data_plane.quarantined_records (source_snapshot_id, source_kind, source_id, "
+        "content_sha256, run_id, partition_key, reason_code, reason_detail) "
+        "VALUES (%s, 'orders', 'order-x', 'x', %s, 'k', 'INVALID_AMOUNT', 'SIMULATED')",
+        uuid4(), dirty,
+    )
+    assert "quarantined" in _refused(plane, capsys, dirty, 13, 16)
+
+    # A reread that is itself incomplete proves nothing.
+    assert plane.cli(13, 16, *settle_args(dirty), "--max-records", "1") == 1
+    assert dirty in plane.unsettled()
+
+
+def test_a_settlement_ends_when_the_run_or_its_proof_changes(plane: Plane) -> None:
+    for offset in range(12):
+        plane.order(offset)
+    run = _running(plane, _window(0, 6), limit=3)
+    assert plane.settle(run, 0, 6) == 0
+    assert plane.unsettled() == set()
+    late = (
+        "INSERT INTO data_plane.canonical_lineage (source_snapshot_id, source_kind, source_id, "
+        "content_sha256, run_id, tenant_id, canonical_table, canonical_id) "
+        "SELECT gen_random_uuid(), 'orders', 'late', 'x', run_id, "
+        "(SELECT tenant_id FROM core.tenants), 'core.transactions', gen_random_uuid() "
+        "FROM data_plane.ingestion_runs WHERE run_id = %s"
+    )
+    changes = (
+        # The run was alive after all: it moved on, or projected another record.
+        ("UPDATE data_plane.ingestion_runs SET status = 'FAILED', finished_at = now() WHERE run_id = %s", run),
+        (late, run),
+        # The approval record or the reread no longer carries the full proof.
+        ("UPDATE model_ready.order_run_settlement_approvals SET reread_snapshot_ids = "
+         "reread_snapshot_ids[2:] WHERE run_id = %s", run),
+        ("UPDATE data_plane.ingestion_runs SET reconciled = FALSE WHERE run_id = (SELECT "
+         "completion_run_id FROM model_ready.order_run_settlement_approvals WHERE run_id = %s)", run),
+    )
+    for statement, value in changes:
+        with plane.connect() as connection, connection.transaction(force_rollback=True):
+            connection.execute(statement, (value,))
+            assert connection.execute(
+                "SELECT count(*) FROM model_ready.order_run_settlements WHERE run_id = %s", (run,)
+            ).fetchone() == (0,)
+    assert plane.unsettled() == set()
+
+
+def test_settlement_options_are_checked_before_any_read(plane: Plane, capsys) -> None:
+    run = str(uuid4())
+    complete = settle_args(run)
+    base = ["--kind", "orders", "--start", "2026-01-01", "--end", "2026-01-03", "--partition-days", "2"]
+    for argv, message in (
+        ([*base, "--no-resume", *settle_args(run, approver=" Operator ")], "other than its recorder"),
+        ([*base, *complete], "--no-resume"),
+        ([*base, "--no-resume", *complete[:-2]], "every --settlement-* option"),
+        ([*base, "--no-resume", "--kind", "place", *complete], "exactly --kind orders"),
+        ([*base[:-1], "1", "--no-resume", *complete], "one window"),
+        (["--revoke-settlement", run], "--settlement-reason"),
+        ([], "--kind, --start, --end"),
+    ):
+        with pytest.raises(SystemExit) as refused:
+            backfill.main(argv)
+        assert refused.value.code == 2
+        assert message in capsys.readouterr().err
+    assert plane.sql("SELECT count(*) FROM data_plane.ingestion_runs") == [(0,)]

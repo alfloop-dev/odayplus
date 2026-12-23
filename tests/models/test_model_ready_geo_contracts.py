@@ -127,7 +127,16 @@ def test_forecast_sql_requires_eof_proven_partitions_for_target_and_prior_days()
     assert "FROM closed_order_segments AS predecessor\n    INNER JOIN closed_order_segments AS successor" in body
     assert "reread.resumed_from IS NULL" in body
     assert "AND reread.resumed_from = chunk.resumed_from" in body
-    assert "WHERE chunk.started_at <= chunk.finished_at" in body
+    assert "WHERE (chunk.started_at <= chunk.finished_at" in body
+    # Only an approval that still matches the run and a clean full reread may
+    # admit a run which never succeeded; it feeds the one settlement relation.
+    approved = body.split("approved_order_runs AS (", 1)[1].split("order_run_settlement AS (", 1)[0]
+    assert "FROM model_ready.order_run_settlement_approvals AS approval" in approved
+    assert "INNER JOIN clean_order_runs AS completion" in approved
+    assert "approval.revoked_at IS NULL" in approved
+    assert "chunk.quarantined_count = 0" in approved
+    assert "SELECT unnest(approval.reread_snapshot_ids)" in approved
+    assert sql.count("FROM model_ready.order_run_settlement_approvals") == 1
     assert "chunk.finished_at < reread.started_at" in body
     assert "failed_lineage.run_id = chunk.run_id" in body
     assert "failed_quarantine.run_id = chunk.run_id" in body

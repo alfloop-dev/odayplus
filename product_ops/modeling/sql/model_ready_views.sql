@@ -30,6 +30,45 @@ CREATE TABLE IF NOT EXISTS model_ready.view_contracts (
 COMMENT ON TABLE model_ready.view_contracts IS
     'Fail-closed registry for versioned model-ready relations and outcome readiness.';
 
+-- Approved recovery of an orders run that can never qualify by itself: it
+-- stopped while RUNNING, failed after projecting, or failed reconciliation.
+-- A row records who approved it and what a later clean full reread contained;
+-- it is written only by apps.data_platform.store.settle_order_run, and the
+-- view below re-checks it on every read. The original run is never changed.
+CREATE TABLE IF NOT EXISTS model_ready.order_run_settlement_approvals (
+    run_id UUID NOT NULL REFERENCES data_plane.ingestion_runs(run_id),
+    completion_run_id UUID NOT NULL REFERENCES data_plane.ingestion_runs(run_id),
+    run_status TEXT NOT NULL CHECK (
+        run_status IN ('RUNNING', 'FAILED', 'RECONCILIATION_FAILED')
+    ),
+    run_processed_count BIGINT NOT NULL,
+    run_finished_at TIMESTAMPTZ,
+    completion_finished_at TIMESTAMPTZ NOT NULL,
+    -- Set when the records already known at run_finished_at, taken from the
+    -- reread, reproduced the run's own recorded source checksum.
+    reproduced_source_checksum TEXT CHECK (length(reproduced_source_checksum) = 64),
+    reread_snapshot_ids UUID[] NOT NULL,
+    reason TEXT NOT NULL CHECK (btrim(reason) <> ''),
+    evidence_ref TEXT NOT NULL CHECK (btrim(evidence_ref) <> ''),
+    approved_by TEXT NOT NULL CHECK (btrim(approved_by) <> ''),
+    approved_at TIMESTAMPTZ NOT NULL,
+    recorded_by TEXT NOT NULL CHECK (btrim(recorded_by) <> ''),
+    recorded_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    revoked_at TIMESTAMPTZ,
+    revoked_by TEXT,
+    revoke_reason TEXT,
+    PRIMARY KEY (run_id, completion_run_id),
+    CHECK (run_id <> completion_run_id),
+    CHECK (lower(btrim(approved_by)) <> lower(btrim(recorded_by))),
+    CHECK (approved_at <= recorded_at),
+    CHECK ((run_status = 'RECONCILIATION_FAILED') = (reproduced_source_checksum IS NOT NULL)),
+    CHECK ((revoked_at IS NULL) = (revoked_by IS NULL)
+           AND (revoked_at IS NULL) = (revoke_reason IS NULL))
+);
+
+COMMENT ON TABLE model_ready.order_run_settlement_approvals IS
+    'Audited approvals consumed only by model_ready.order_run_settlements. Revoke, never delete.';
+
 CREATE OR REPLACE VIEW model_ready.order_run_settlements AS
 WITH RECURSIVE clean_order_runs AS (
     -- One reconciliation rule for EOF candidates, bounded predecessors and
@@ -93,22 +132,69 @@ reread AS (
     INNER JOIN rooted_order_segments AS prefix ON prefix.run_id = edge.predecessor_run_id
     INNER JOIN closed_order_segments AS predecessor ON predecessor.run_id = prefix.run_id
 ),
+approved_order_runs AS (
+    -- An approval holds only while the run is exactly as approved, has no
+    -- quarantine, stopped before a clean whole-window reread began, and every
+    -- record it projected is a member of that reread. A run still marked
+    -- RUNNING must be a day older than the reread: no job lasts that long.
+    SELECT chunk.run_id, approval.completion_run_id, approval.recorded_at,
+           (approval.reproduced_source_checksum IS NOT NULL
+            AND chunk.partition_complete
+            AND chunk.processed_count > 0) AS scope_reproduced
+    FROM model_ready.order_run_settlement_approvals AS approval
+    INNER JOIN data_plane.ingestion_runs AS chunk
+        ON chunk.run_id = approval.run_id
+       AND chunk.source_kind = 'orders'
+       AND chunk.status = approval.run_status
+       AND chunk.processed_count = approval.run_processed_count
+       AND chunk.finished_at IS NOT DISTINCT FROM approval.run_finished_at
+    INNER JOIN clean_order_runs AS completion
+        ON completion.run_id = approval.completion_run_id
+       AND completion.finished_at = approval.completion_finished_at
+       AND completion.processed_count = cardinality(approval.reread_snapshot_ids)
+    WHERE approval.revoked_at IS NULL
+      AND completion.resumed_from IS NULL
+      AND completion.partition_complete
+      AND chunk.quarantined_count = 0
+      AND coalesce(chunk.finished_at, chunk.started_at + interval '24 hours') < completion.started_at
+      AND NOT EXISTS (
+          SELECT 1 FROM data_plane.quarantined_records AS chunk_quarantine
+          WHERE chunk_quarantine.run_id = chunk.run_id
+      )
+      AND NOT EXISTS (
+          SELECT 1 FROM data_plane.canonical_lineage AS late_lineage
+          WHERE late_lineage.run_id = chunk.run_id
+            AND late_lineage.projected_at >= completion.started_at
+      )
+      AND NOT EXISTS (
+          SELECT owned.source_snapshot_id FROM data_plane.canonical_lineage AS owned
+          WHERE owned.run_id = chunk.run_id
+          EXCEPT
+          SELECT unnest(approval.reread_snapshot_ids)
+      )
+),
 order_run_settlement AS (
     -- One per-run recovery relation, consumed by partition validation and by
     -- target/prior/global settlement below. Labels are not extraction identity.
     -- NULL legacy bounds cannot form a cursor edge. A fresh covering reread
     -- may account for clean legacy work (or an empty failure), but never for
-    -- projected/quarantined failed work. Its EOF supplies the real clock.
+    -- projected/quarantined failed work without an approved content proof.
+    -- Its EOF, or the later approval, supplies the real clock.
     SELECT chunk.run_id, completion.run_id AS completion_run_id,
-           greatest(chunk.finished_at, completion.finished_at) AS finished_at
+           greatest(chunk.finished_at, completion.finished_at, approved.recorded_at) AS finished_at
     FROM data_plane.ingestion_runs AS chunk
     INNER JOIN clean_order_runs AS completion
         ON chunk.source_database = completion.source_database
        AND chunk.source_kind = completion.source_kind
     INNER JOIN closed_order_eofs AS eof ON eof.run_id = completion.run_id
-    WHERE chunk.started_at <= chunk.finished_at
+    LEFT JOIN approved_order_runs AS approved
+        ON approved.run_id = chunk.run_id
+       AND approved.completion_run_id = completion.run_id
+    WHERE (chunk.started_at <= chunk.finished_at
+           OR (chunk.finished_at IS NULL AND approved.run_id IS NOT NULL))
       AND (
           EXISTS (SELECT 1 FROM clean_order_runs AS clean WHERE clean.run_id = chunk.run_id)
+          OR approved.run_id IS NOT NULL
           OR (
               chunk.status = 'FAILED'
               AND chunk.processed_count = 0
@@ -125,7 +211,10 @@ order_run_settlement AS (
           )
       )
       AND (
-          (
+          -- The reread reproduced everything a run that reached its own EOF
+          -- had read, so its recorded or lossy bounds add nothing.
+          coalesce(approved.scope_reproduced, FALSE)
+          OR (
               chunk.partition_key = completion.partition_key
               AND chunk.window_start = completion.window_start
               AND chunk.window_end = completion.window_end
@@ -137,7 +226,7 @@ order_run_settlement AS (
                         AND (
                             reread.run_id = chunk.run_id
                             OR (
-                                chunk.finished_at < reread.started_at
+                                (chunk.finished_at < reread.started_at OR approved.run_id IS NOT NULL)
                                 AND (
                                     reread.resumed_from IS NULL
                                     OR (chunk.status = 'FAILED'
@@ -155,7 +244,7 @@ order_run_settlement AS (
                   SELECT 1 FROM reread
                   WHERE reread.completion_run_id = completion.run_id
                     AND reread.resumed_from IS NULL
-                    AND chunk.finished_at < reread.started_at
+                    AND (chunk.finished_at < reread.started_at OR approved.run_id IS NOT NULL)
               )
               AND (
                   (completion.window_start <= chunk.window_start
@@ -417,16 +506,18 @@ transaction_source AS (
                     ),
                     FALSE
                 )
+                -- The settlement relation alone decides an orders run: it
+                -- already requires clean, or approved and proven, work.
                 AND bool_and(
-                    ingestion.status = 'SUCCEEDED'
-                    AND ingestion.reconciled
-                    AND ingestion.quarantined_count = 0
-                    AND ingestion.processed_count = ingestion.valid_loaded
-                    AND ingestion.finished_at IS NOT NULL
-                    AND (
+                    (
                         ingestion.source_kind <> 'orders'
-                        OR partition_proof.finished_at IS NOT NULL
+                        AND ingestion.status = 'SUCCEEDED'
+                        AND ingestion.reconciled
+                        AND ingestion.quarantined_count = 0
+                        AND ingestion.processed_count = ingestion.valid_loaded
+                        AND ingestion.finished_at IS NOT NULL
                     )
+                    OR partition_proof.finished_at IS NOT NULL
                 )
             ) AS source_run_complete,
             max(ingestion.finished_at) AS source_run_finished_at,
@@ -446,7 +537,7 @@ transaction_source AS (
             FROM settled_order_runs AS proof
             WHERE ingestion.source_kind = 'orders'
               AND proof.run_id = ingestion.run_id
-              AND proof.finished_at >= ingestion.finished_at
+              AND (proof.finished_at >= ingestion.finished_at OR ingestion.finished_at IS NULL)
         ) AS partition_proof ON TRUE
         WHERE lineage.tenant_id = store.tenant_id
           AND lineage.canonical_table = 'core.transactions'
@@ -835,7 +926,12 @@ COMMENT ON VIEW model_ready.forecast_training_view IS
     'v2: tenant/store daily revenue labels from core.transactions; all features use only prior dates.';
 
 CREATE OR REPLACE VIEW model_ready.candidate_site_view AS
-WITH authoritative_order_days AS (
+WITH settled_order_runs AS MATERIALIZED (
+    -- Orders projected by a run that never succeeded count only once the
+    -- shared settlement relation has admitted that run.
+    SELECT DISTINCT run_id FROM model_ready.order_run_settlements
+),
+authoritative_order_days AS (
     SELECT tenant.tenant_id, day.partition_date, day.run_ids
     FROM model_ready.geographic_order_utc_days AS day
     CROSS JOIN (
@@ -897,8 +993,12 @@ transaction_source AS (
             (
                 count(DISTINCT lineage.canonical_table) = 2
                 AND bool_and(
-                    ingestion.status = 'SUCCEEDED'
-                    AND ingestion.finished_at IS NOT NULL
+                    (
+                        (ingestion.status = 'SUCCEEDED'
+                         AND ingestion.finished_at IS NOT NULL)
+                        OR (ingestion.source_kind = 'orders'
+                            AND ingestion.run_id IN (SELECT run_id FROM settled_order_runs))
+                    )
                     AND (
                         lineage.canonical_table <> 'core.transactions'
                         OR (
@@ -1260,7 +1360,12 @@ COMMENT ON VIEW model_ready.candidate_site_view IS
     'v2: historical opened-store SiteScore rows. Label is realized TWD net revenue in the complete 90-day post-opening horizon, including legitimate zero outcomes; features and immutable geography evidence must be available at the source (event/observation time, place valid_from, closed UTC order day) no later than the opening instant, independent of platform ingestion time.';
 
 CREATE OR REPLACE VIEW model_ready.heatzone_training_view AS
-WITH authoritative_order_days AS (
+WITH settled_order_runs AS MATERIALIZED (
+    -- Orders projected by a run that never succeeded count only once the
+    -- shared settlement relation has admitted that run.
+    SELECT DISTINCT run_id FROM model_ready.order_run_settlements
+),
+authoritative_order_days AS (
     SELECT tenant.tenant_id, day.partition_date, day.run_ids
     FROM model_ready.geographic_order_utc_days AS day
     CROSS JOIN (
@@ -1354,8 +1459,12 @@ transaction_source AS (
             (
                 count(DISTINCT lineage.canonical_table) = 2
                 AND bool_and(
-                    ingestion.status = 'SUCCEEDED'
-                    AND ingestion.finished_at IS NOT NULL
+                    (
+                        (ingestion.status = 'SUCCEEDED'
+                         AND ingestion.finished_at IS NOT NULL)
+                        OR (ingestion.source_kind = 'orders'
+                            AND ingestion.run_id IN (SELECT run_id FROM settled_order_runs))
+                    )
                     AND (
                         lineage.canonical_table <> 'core.transactions'
                         OR (
