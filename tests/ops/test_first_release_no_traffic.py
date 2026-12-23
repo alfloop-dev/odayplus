@@ -254,6 +254,9 @@ with open(os.environ["FAKE_LOG"], "a") as handle:
   return "${FAKE_LIVE_E2E_EXIT:-0}"
 }
 upsert_scheduler_trigger() { :; }
+# Production only: the VPC smoke job and the database re-check have their own tests.
+run_private_release_smoke() { run_locked_python "$@"; }
+verify_database_target() { :; }
 eval "$2"
 eval "$3"
 printf 'API_REVISION=%s\nAPI_URL=%s\nAPI_SERVICE_AUDIENCE=%s\nWEB_REVISION=%s\nWEB_URL=%s\nLIVE_E2E_API_URL=%s\nLIVE_E2E_WEB_URL=%s\n' \
@@ -419,8 +422,9 @@ def _outputs(stdout: str) -> dict[str, str]:
     return dict(line.split("=", 1) for line in stdout.splitlines() if "=" in line)
 
 
-def _expected_deploy(service: str, *, existing: bool) -> list[str]:
-    """The exact argv the pre-fix script sent, adjusted only for a new service."""
+def _expected_deploy(service: str, *, existing: bool, deploy_env: str = "dev") -> list[str]:
+    """The exact argv the pre-fix script sent, adjusted only for a new service
+    and for the memory limit the dev API records."""
     api = service == API_SERVICE
     argv = [
         "run",
@@ -440,6 +444,8 @@ def _expected_deploy(service: str, *, existing: bool) -> list[str]:
         "--vpc-egress=all-traffic",
         f"--tag={TAG}",
     ]
+    if api and deploy_env == "dev":
+        argv.append("--memory=1Gi")
     if existing:
         argv.append("--no-traffic")
     public = not api and existing
