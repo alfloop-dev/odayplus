@@ -12,8 +12,8 @@ Per run (idempotent, catch-up capped):
   2. for each following closed UTC day (up to yesterday, max MAX_CATCHUP_DAYS),
      regenerate the deterministic synthetic dataset with as_of = day + 1 and
      upsert only that day's orders into the sample Atlas ``fongniao_prod``;
-  3. run the REAL data-plane backfill over exactly those new days in one
-     partition (no already-canonical rows in the window -> reconcile passes);
+  3. run the REAL data-plane backfill over exactly those new days, one window
+     per day (a longer catch-up window would prove no single day complete);
   4. report how many forecast origins now have an incremental 28-day horizon.
 
 Simulated decline (owner request 2026-11-19, dev only): from DECLINE_START the
@@ -156,14 +156,13 @@ def main() -> int:
 
     from product_ops.data_platform.backfill import main as backfill_main
 
-    span = len(days)
     rc = backfill_main(
         [
             "--kind", "orders",
             "--start", _iso(first),
             "--end", _iso(last + timedelta(days=1)),
-            "--partition-days", str(span),
-            "--max-partitions", "1",
+            "--partition-days", "1",
+            "--max-partitions", str(len(days)),
         ]
     )
     print(f"BACKFILL orders {first}..{last} rc={rc} expected_source={expected}", flush=True)
