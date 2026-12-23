@@ -517,6 +517,96 @@ pause_scheduler_trigger() {
   [ "${state}" = "PAUSED" ]
 }
 
+# Print the names of the job's executions that have not finished, one per line.
+# Same completion rule as the database_target writer inventory: a completion
+# time is the only evidence that an execution has stopped, whatever its result.
+# An unreadable or unexpected listing fails; it never reads as "nothing running".
+unfinished_job_executions() {
+  local job="$1" listing
+  listing="$(gcloud run jobs executions list --job="${job}" --region="${GCP_REGION}" \
+    --project="${GCP_PROJECT}" --format=json)" || return 1
+  printf '%s' "${listing}" | python3 -c '
+import json
+import sys
+
+job = sys.argv[1]
+try:
+    rows = json.load(sys.stdin)
+except ValueError as error:
+    raise SystemExit(f"Error: execution list for {job!r} is not JSON: {error}")
+if not isinstance(rows, list):
+    raise SystemExit(f"Error: execution list for {job!r} is not a JSON array.")
+for row in rows:
+    if not isinstance(row, dict):
+        raise SystemExit(f"Error: execution list for {job!r} holds a non-object entry.")
+    metadata = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+    labels = metadata.get("labels") if isinstance(metadata.get("labels"), dict) else {}
+    status = row.get("status") if isinstance(row.get("status"), dict) else {}
+    name = metadata.get("name") or row.get("name")
+    owner = labels.get("run.googleapis.com/job") or row.get("job")
+    if not isinstance(name, str) or not name:
+        raise SystemExit(f"Error: execution list for {job!r} holds an unnamed execution.")
+    if not isinstance(owner, str) or owner.rsplit("/", 1)[-1] != job:
+        raise SystemExit(f"Error: execution {name!r} does not belong to job {job!r}.")
+    if not (status.get("completionTime") or row.get("completionTime")):
+        print(name.rsplit("/", 1)[-1])
+' "${job}"
+}
+
+# Wait until the jobs the captured triggers target have no unfinished execution.
+# Arguments: timeout and poll interval in seconds, then trigger/snapshot pairs.
+# One deadline covers all jobs: their triggers are already paused, so the
+# executions drain in parallel. Idle must hold for two consecutive reads, one
+# interval apart, because a trigger that fired just before its pause can create
+# its execution just after the first read. Nothing is ever cancelled here, and
+# the durable work queue is not inspected: only running executions matter.
+wait_for_trigger_jobs_idle() {
+  local timeout="$1" interval="$2"
+  local exists job names running deadline idle_reads=0
+  local jobs=()
+  shift 2
+  while [ "$#" -gt 0 ]; do
+    exists="$(python3 "${ODP_SCHEDULER_HELPER}" exists --description="$2")" || return 1
+    if [ "${exists}" != "false" ]; then
+      job="$(python3 "${ODP_SCHEDULER_HELPER}" target-job --description="$2" \
+        --project="${GCP_PROJECT}" --location="${GCP_REGION}" --trigger="$1")" || return 1
+      jobs+=("${job}")
+    fi
+    shift 2
+  done
+  if [ "${#jobs[@]}" -eq 0 ]; then
+    echo "No previous scheduler trigger exists; there is no old execution to wait for." >&2
+    return 0
+  fi
+  deadline=$((SECONDS + timeout))
+  while true; do
+    running=""
+    for job in "${jobs[@]}"; do
+      if ! names="$(unfinished_job_executions "${job}")"; then
+        echo "Error: cannot read the executions of previous Cloud Run Job '${job}'." >&2
+        return 1
+      fi
+      names="${names//$'\n'/, }"
+      running+="${names:+ ${job}: ${names};}"
+    done
+    if [ -z "${running}" ]; then
+      idle_reads=$((idle_reads + 1))
+      if [ "${idle_reads}" -ge 2 ]; then
+        echo "Previous Cloud Run Jobs have no running execution: ${jobs[*]}." >&2
+        return 0
+      fi
+    else
+      idle_reads=0
+      if [ "${SECONDS}" -ge "${deadline}" ]; then
+        echo "Error: previous Cloud Run Job executions still running after ${timeout}s:${running}" >&2
+        return 1
+      fi
+      echo "Waiting for previous Cloud Run Job executions to finish:${running}" >&2
+    fi
+    sleep "${interval}"
+  done
+}
+
 verify_release_job() {
   local job="$1" image="$2" release="$3" readback execution_file
   local execution_args=()

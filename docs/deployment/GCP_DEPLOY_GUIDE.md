@@ -265,6 +265,30 @@ In accordance with Rollout Plan §16, Auto-Workers must **fail-closed** and not 
    - Verify Web operator console loads and authentication flows succeed.
    - Redacted JSON validation receipts are published as workflow artifacts (`runtime-release-${environment}-validation`).
 
+### 5.1 Migration 前的排程暫停與舊執行等待（`dev`、`production`）
+
+`deploy_cloud_run_waji.sh` 在既有環境依下列順序執行，避免舊版 scheduler／worker 在 migration 期間讀寫資料庫：
+
+1. 記錄 API／Web 流量與兩個 Cloud Scheduler 觸發器的快照（目標、設定、`ENABLED`／`PAUSED` 狀態），並啟用失敗還原。
+2. 部署 migration candidate Job（只建立，不執行）。
+3. 暫停 scheduler 與 worker 觸發器，讀回 `PAUSED` 才繼續。
+4. 從快照取得觸發器原本指向的 Job，等待其執行中的 execution 結束。須連續兩次（間隔 30 秒）都查無執行中的 execution，以涵蓋暫停前一刻才觸發的執行。
+5. 執行 migration 與相容性檢查，接著部署 API、scheduler、worker candidate，執行 egress probe 與 one-shot Jobs。
+6. 發布驗證全部通過後，觸發器改指新 Job，並回到原本的 `ENABLED` 或 `PAUSED` 狀態。
+
+首次部署沒有觸發器，第 3、4 步直接通過。
+
+- **等待上限 3900 秒**：一次 execution 最長為 `task-timeout ×（1 + max-retries）`。worker Job 是 900 秒 × 4 = 3600 秒，scheduler Job 是 600 秒，兩者同時等待，取較長者再加 300 秒容器啟動時間。調整 Job 的 timeout 或重試次數時，必須同步調整 `OLD_EXECUTION_WAIT_SECONDS`。
+- **逾時或查詢失敗**：不執行 migration，以非零狀態結束，並依快照還原觸發器。流程不會取消執行中的 execution，也不要求工作佇列為空。
+- **暫停後任一步驟失敗**：依快照還原觸發器的目標與狀態；原本就是 `PAUSED` 的觸發器不會被啟用。
+
+**對操作的影響**
+
+- 觸發器的暫停期間涵蓋舊執行等待、migration、candidate 部署與驗證，比先前更長。這段期間不會有定時的排程與 worker 執行，工作會留在佇列中，待新版觸發器恢復後處理。有長時間執行的舊 worker 時，單是等待就可能超過一小時。
+- 舊版 API 在切換流量前仍持續服務，**仍可能送入新工作**。暫停觸發器只會停止定時執行，不會停止入列，因此 migration 仍必須與舊版 API 相容，由相容性檢查把關。
+- **不要在暫停期間取消 workflow**。取消會以訊號中止腳本，失敗還原不會執行，觸發器會停在 `PAUSED`。若已取消，先確認 migration Job 是否仍在執行，再依發布前記錄的狀態人工還原；原本是 `PAUSED` 的不要啟用。
+- GitHub 部署 job 沒有另設時限，適用預設的 360 分鐘，足以容納上述等待。`provision_dev_smoke.py` 的前景 rollout 上限則是 7200 秒，若舊執行等到接近上限，剩餘時間可能不足；請先確認沒有長時間執行的舊 worker 再啟動。
+
 Staging 的 Terraform state 與 recovery bundle 必須使用嚴格隔離的受保護 GCS bucket：
 - **Terraform state backend**：必須使用專屬受保護 GCS bucket（`ODP_STAGING_TERRAFORM_STATE_BUCKET`），prefix 固定包含完整 release id（`oday-plus/ephemeral-staging/<release_id>`）；state 內含 generated credentials，僅供 Terraform state/lock 使用，禁止寫入 recovery sidecar 或其他非 state 物件。
 - **Recovery Bundle 儲存**：`create` 產生的 tfvars/inventory/lifecycle sidecar 與 output handoff 必須寫入獨立受治理的受保護非 state GCS bucket（`ODP_STAGING_RECOVERY_BUNDLE_BUCKET`），路徑為 `gs://${ODP_STAGING_RECOVERY_BUNDLE_BUCKET}/oday-plus/ephemeral-staging/<release_id>/bundle`，供 failure hold、orphan recovery 及 production closeout 使用。若未設定或與 state bucket 相同時一律 fail-closed，嚴禁混用或 fallback 至 state/snapshot/model/lease bucket。

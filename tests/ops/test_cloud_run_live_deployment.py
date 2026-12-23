@@ -2852,9 +2852,15 @@ def test_deploy_script_preflights_before_build_and_uses_secret_references() -> N
     web_cut = text.index('promote_service_traffic "${WEB_SERVICE}"')
     committed = text.index("DEPLOYMENT_COMMITTED=true")
     assert migration_gate < candidate_smoke < api_cut < web_cut < committed
-    assert text.index('pause_scheduler_trigger "${SCHEDULER_SCHEDULE_NAME}"') < text.index(
-        'execute_job "scheduler" "${SCHEDULER_CANDIDATE_JOB}"'
-    )
+    # One pause per trigger, after the rollback trap is armed and before the
+    # migration gate (DEV-FIX-3FB6A5909C6DFD6D).
+    armed = text.index("\nROLLBACK_ARMED=true\n")
+    scheduler_armed = text.index("\nSCHEDULER_ROLLBACK_ARMED=true\n")
+    for name in ("SCHEDULER", "WORKER"):
+        pause = f'pause_scheduler_trigger "${{{name}_SCHEDULE_NAME}}"'
+        assert text.count(pause) == 1
+        assert armed < scheduler_armed < text.index(pause) < text.index("\nwait_for_trigger_jobs_idle ")
+    assert text.index("\nwait_for_trigger_jobs_idle ") < migration_gate
     assert text.index('--output "${LIVE_E2E_REPORT}"') < text.index(
         'resume_scheduler_trigger "${SCHEDULER_SCHEDULE_NAME}"'
     ) < committed
@@ -11077,3 +11083,431 @@ def test_published_products_names_are_the_ones_the_api_and_workflow_use() -> Non
     for name in _PUBLISHED_PRODUCTS:
         # No default: the location is only ever the environment's own variable.
         assert f"\n      {name}: ${{{{ vars.{name} }}}}\n" in deploy_job_env
+
+
+# --------------------------------------------------------------------------
+# DEV-FIX-3FB6A5909C6DFD6D: the old scheduler and worker must be paused and
+# drained before the migration Job runs. These tests execute the whole release
+# script. Only the external tools are doubled: a stateful gcloud, curl, and a
+# `uv` that runs the real validators except for the minute-long repository
+# preflight and the probes that need a served release. `sleep` advances bash's own SECONDS clock instead of waiting.
+# --------------------------------------------------------------------------
+
+_DRAIN_FAKE_GCLOUD_COMMANDS = r'''
+def job_of(row):
+    return row["metadata"]["labels"]["run.googleapis.com/job"]
+def absent_service(name):
+    print(f"ERROR: (gcloud.run.services.describe) Cannot find service [{name}]", file=sys.stderr)
+    sys.exit(1)
+if args[:2] == ["auth", "configure-docker"] or "add-iam-policy-binding" in args:
+    pass
+elif args[:2] == ["auth", "print-identity-token"]:
+    print("token-for:" + flag("audiences"))
+elif args[:2] == ["logging", "read"]:
+    print(json.dumps([{"textPayload": json.dumps(data["probe_receipt"])}]))
+elif args[:3] == ["run", "jobs", "deploy"]:
+    env = [{"name": pair.split("=", 1)[0], "valueFrom": {"secretKeyRef": {
+        "name": pair.split("=", 1)[1].split(":")[0], "key": pair.rsplit(":", 1)[1]}}}
+        for pair in flag("set-secrets").split(",")]
+    data["jobs"][args[3]] = {
+        "metadata": {"name": args[3], "labels": dict(item.split("=", 1) for item in flag("labels").split(","))},
+        "spec": {"template": {
+            "metadata": {"annotations": {"run.googleapis.com/vpc-access-egress": flag("vpc-egress")}},
+            "spec": {"template": {"spec": {"containers": [
+                {"image": flag("image"), "args": flag("args").split(","), "env": env}]}}}}},
+    }
+    save()
+elif args[:3] == ["run", "jobs", "execute"]:
+    with Path(os.environ["RELEASE_CLOUD_LOG"]).open("a") as stream:
+        stream.write(json.dumps(["trigger-states", args[3],
+            {name: trigger["state"] for name, trigger in data["triggers"].items()}]) + "\n")
+    serial = len(data["executions"])
+    name = f"{args[3]}-x{serial}"
+    data["executions"][name] = {
+        "metadata": {"name": name, "labels": {"run.googleapis.com/job": args[3]},
+                     "creationTimestamp": f"2026-12-23T00:00:{serial:02d}Z"},
+        "spec": {"template": {"spec": {"containers": [{"image":
+            data["jobs"][args[3]]["spec"]["template"]["spec"]["template"]["spec"]["containers"][0]["image"]}]}}},
+        "status": {"succeededCount": 1, "completionTime": "2026-12-23T00:01:00Z",
+                   "conditions": [{"type": "Completed", "status": "True"}]},
+    }
+    save()
+elif args[:4] == ["run", "jobs", "executions", "list"]:
+    if flag("job") in control.get("list_fault", []):
+        print("ERROR: (gcloud.run.jobs.executions.list) UNAVAILABLE", file=sys.stderr)
+        sys.exit(1)
+    rows = [row for row in data["executions"].values() if job_of(row) == flag("job")]
+    # How many executions are running at each successive read; the last repeats.
+    running = control.get("running", {}).get(flag("job"), [0])
+    for index in range(running[0]):
+        rows.append({"metadata": {"name": f"{flag('job')}-running{index}",
+                                  "labels": {"run.googleapis.com/job": flag("job")}},
+                     "status": {"runningCount": 1, "conditions": [{"type": "Completed", "status": "Unknown"}]}})
+    if len(running) > 1:
+        running.pop(0)
+        save()
+    print(json.dumps(rows))
+elif args[:3] == ["run", "jobs", "list"]:
+    name = flag("filter").split("metadata.name=", 1)[1]
+    if name in data["jobs"]:
+        print(name)
+elif args[:3] == ["run", "jobs", "delete"]:
+    del data["jobs"][args[3]]
+    save()
+elif args[:3] == ["run", "services", "describe"] and args[3] not in data["services"]:
+    absent_service(args[3])
+elif args[:3] == ["run", "services", "describe"] and flag("format") != "json":
+    print(args[3])
+elif args[:2] == ["run", "deploy"]:
+    revision = args[2] + "-" + flag("revision-suffix")
+    service = data["services"].setdefault(args[2], {
+        "metadata": {"name": args[2]},
+        "status": {"url": f"https://{args[2]}.run.app", "traffic": [{"revisionName": revision, "percent": 100}]},
+    })
+    service["status"]["traffic"].append(
+        {"revisionName": revision, "tag": flag("tag"), "url": f"https://{flag('tag')}---{args[2]}.run.app"})
+    save()
+elif args[:3] == ["run", "services", "update"]:
+    pass
+el'''
+
+_DRAIN_FAKE_UV = r'''
+import json, os, sys
+args = [arg for arg in sys.argv[1:] if arg not in ("run", "--frozen")][1:]
+probe = next((name for name in ("preflight", "compatibility-smoke", "smoke", "published-products-binding",
+    "delivery_toolchain/e2e/check_live_e2e_gate.py") if name in args[:2]), None)
+if probe is None:
+    os.execv(sys.executable, [sys.executable, *args])
+with open(os.environ["RELEASE_CLOUD_LOG"], "a") as stream:
+    stream.write(json.dumps(["probe", probe]) + "\n")
+sys.exit(1 if os.environ.get("FAKE_FAILING_PROBE") == probe else 0)
+'''
+
+# Private services refuse anonymous callers and admit a transport token; a
+# service opened to allUsers admits everyone.
+_DRAIN_FAKE_CURL = r'''
+import os, sys
+from pathlib import Path
+service = sys.argv[-1].split("://", 1)[1].split("---")[-1].split(".run.app")[0]
+opened = any(f'"{service}"' in line and "--member=allUsers" in line
+             for line in Path(os.environ["RELEASE_CLOUD_LOG"]).read_text().splitlines())
+print("200" if opened or any(arg.startswith("@") for arg in sys.argv) else "403", end="")
+'''
+
+_DRAIN_OLD_JOBS = {"scheduler": "scheduler-old", "worker": "worker-old"}
+_DRAIN_CANDIDATES = {
+    kind: f"oday-{kind}-r-{EXPECTED_SHA[:12]}" for kind in ("migration", "scheduler", "worker")
+}
+_DRAIN_WAIT_SECONDS = 3900
+
+
+def _run_release_with_fake_cloud(
+    tmp_path: Path,
+    *,
+    states: dict[str, str] | None = None,
+    first_release: bool = False,
+    control: dict[str, object] | None = None,
+    **extra: str,
+) -> tuple[subprocess.CompletedProcess[str], list[list[object]], dict[str, dict], dict[str, dict]]:
+    """Run deploy_cloud_run_waji.sh; return result, call log, and the cloud before and after."""
+    from product_ops.deployment.release_manifest import (
+        SOURCES_OFF_RUNTIME_PROBE_REASON,
+        SOURCES_OFF_RUNTIME_PROBE_RESULT,
+        compute_sources_off_probe_receipt_content_digest,
+    )
+    from tests.ops.test_bluegreen_release import FAKE_RELEASE_GCLOUD, _job, _trigger
+
+    states = states or {"scheduler": "ENABLED", "worker": "ENABLED"}
+    cloud: dict[str, dict] = {
+        "jobs": {}, "triggers": {}, "services": {}, "executions": {}, "control": control or {},
+        "probe_receipt": {
+            "schema_version": 1, "receipt_kind": "public_egress_probe", "secret_values_redacted": True,
+            "candidate_sha": EXPECTED_SHA, "manifest_digest": _SOURCES_OFF_MANIFEST_DIGEST,
+            "job": _DRAIN_CANDIDATES["worker"], "probe_url": "https://example.com/", "expected": "denied",
+            "vpc_egress": "ALL_TRAFFIC", "result": SOURCES_OFF_RUNTIME_PROBE_RESULT,
+            "reason": SOURCES_OFF_RUNTIME_PROBE_REASON, "execution": "succeeded",
+            "recorded_at": "2026-12-23T00:00:00Z",
+            "receipt_content_digest": compute_sources_off_probe_receipt_content_digest(),
+        },
+    }
+    if not first_release:
+        for kind, job in _DRAIN_OLD_JOBS.items():
+            cloud["jobs"][job] = _job(kind, job, old=True)
+            cloud["triggers"][f"{kind}-trigger"] = _trigger(kind, states[kind])
+        for name in ("oday-api", "oday-web"):
+            cloud["services"][name] = {
+                "metadata": {"name": name},
+                "status": {"url": f"https://{name}.run.app",
+                           "traffic": [{"revisionName": f"{name}-old", "percent": 100}]},
+            }
+    state_path, log_path = tmp_path / "cloud.json", tmp_path / "calls.jsonl"
+    state_path.write_text(json.dumps(cloud), encoding="utf-8")
+    first_branch = 'if args[:4] == ["artifacts", "docker", "images", "describe"]:'
+    assert FAKE_RELEASE_GCLOUD.count(first_branch) == 1
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name, body in (
+        ("gcloud", FAKE_RELEASE_GCLOUD.replace(first_branch, _DRAIN_FAKE_GCLOUD_COMMANDS.lstrip() + first_branch)),
+        ("uv", _DRAIN_FAKE_UV),
+        ("curl", _DRAIN_FAKE_CURL),
+        ("docker", "raise SystemExit('unexpected docker call')\n"),
+    ):
+        source = tmp_path / f"fake_{name}.py"
+        source.write_text(body, encoding="utf-8")
+        (bin_dir / name).write_text(f'#!/bin/sh\nexec "{sys.executable}" "{source}" "$@"\n', encoding="utf-8")
+        (bin_dir / name).chmod(0o755)
+    clock = tmp_path / "clock.sh"
+    clock.write_text(
+        'sleep() { local seconds=$(($1 * ${FAKE_CLOCK_SPEED:-1})); SECONDS=$((SECONDS + seconds));\n'
+        '  printf \'["sleep", %s]\\n\' "${seconds}" >> "${RELEASE_CLOUD_LOG}"; }\n',
+        encoding="utf-8",
+    )
+    reports = tmp_path / "reports"
+    result = subprocess.run(
+        ["/bin/bash", str(DEPLOY_SCRIPT)],
+        cwd=ROOT,
+        env={
+            **{key: value for key, value in os.environ.items() if not key.startswith("GITHUB_")},
+            **complete_env(),
+            **_direct_vpc_sources_off_env(),
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "BASH_ENV": str(clock),
+            "RELEASE_CLOUD_STATE": str(state_path),
+            "RELEASE_CLOUD_LOG": str(log_path),
+            "GCP_PROJECT": "p",
+            "GCP_REGION": "r",
+            "GCP_AR_REPO": "oday",
+            "API_SERVICE": "oday-api",
+            "WEB_SERVICE": "oday-web",
+            "MIGRATION_JOB": "oday-migration",
+            "WORKER_JOB": "oday-worker",
+            "SCHEDULER_JOB": "oday-scheduler",
+            "WORKER_SCHEDULE_NAME": "worker-trigger",
+            "SCHEDULER_SCHEDULE_NAME": "scheduler-trigger",
+            "ODP_CLOUD_SCHEDULER_SERVICE_ACCOUNT": "scheduler@example.test",
+            "ODP_OPERATOR_SMOKE_SERVICE_ACCOUNT": "smoke@example.test",
+            "ODP_WORKER_CRON": "*/5 * * * *",
+            "ODP_SCHEDULER_CRON": "0 * * * *",
+            "ODP_SCHEDULER_TIME_ZONE": "Asia/Taipei",
+            "ODP_DEPLOY_BY_DIGEST": "true",
+            **{f"{name}_IMAGE": f"registry/{name.lower()}@sha256:{digit * 64}"
+               for name, digit in (("API", "1"), ("WEB", "2"), ("WORKER", "3"), ("SCHEDULER", "4"))},
+            "PREFLIGHT_REPORT": str(reports / "preflight.json"),
+            "SMOKE_REPORT": str(reports / "smoke.json"),
+            "MIGRATION_COMPAT_REPORT": str(reports / "compat.json"),
+            "LIVE_E2E_REPORT": str(reports / "live.json"),
+            "PUBLIC_EGRESS_PROBE_REPORT": str(reports / "egress.json"),
+            "JOB_REPORT_DIR": str(reports / "jobs"),
+            **extra,
+        },
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    calls = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+    return result, calls, cloud, json.loads(state_path.read_text(encoding="utf-8"))
+
+
+def _drain_positions(calls: list[list[object]], *prefix: object) -> list[int]:
+    return [index for index, call in enumerate(calls) if call[: len(prefix)] == list(prefix)]
+
+
+def _migration_executions(calls: list[list[object]]) -> list[int]:
+    return _drain_positions(calls, "run", "jobs", "execute", _DRAIN_CANDIDATES["migration"])
+
+
+def _assert_triggers_restored(
+    calls: list[list[object]], before: dict[str, dict], after: dict[str, dict]
+) -> None:
+    """Targets, settings and ENABLED/PAUSED state all match the pre-release cloud."""
+    assert after["triggers"] == before["triggers"]
+    for name, trigger in before["triggers"].items():
+        if trigger["state"] == "PAUSED":
+            assert not _drain_positions(calls, "scheduler", "jobs", "resume", name)
+    assert not any("cancel" in call for call in calls)
+
+
+@pytest.mark.parametrize(
+    ("states", "running"),
+    [
+        ({"scheduler": "PAUSED", "worker": "ENABLED"}, {"worker-old": [2, 1, 0], "scheduler-old": [1, 0]}),
+        # The trigger fired right before its pause: the first read is still empty.
+        ({"scheduler": "ENABLED", "worker": "PAUSED"}, {"scheduler-old": [0, 1, 0]}),
+    ],
+    ids=["scheduler-was-paused", "worker-was-paused-late-execution"],
+)
+def test_release_pauses_triggers_and_drains_old_jobs_before_the_migration(
+    tmp_path: Path, states: dict[str, str], running: dict[str, list[int]]
+) -> None:
+    result, calls, _, after = _run_release_with_fake_cloud(
+        tmp_path, states=states, control={"running": running},
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    [migration] = _migration_executions(calls)
+    # The double records every trigger's state at the moment a Job executes.
+    assert calls[migration + 1] == [
+        "trigger-states", _DRAIN_CANDIDATES["migration"],
+        {"scheduler-trigger": "PAUSED", "worker-trigger": "PAUSED"},
+    ]
+    pauses, drained = [], []
+    for kind, state in states.items():
+        trigger, old_job = f"{kind}-trigger", _DRAIN_OLD_JOBS[kind]
+        paused = [i for i in _drain_positions(calls, "scheduler", "jobs", "pause", trigger) if i < migration]
+        assert len(paused) == (1 if state == "ENABLED" else 0)
+        described = _drain_positions(calls, "scheduler", "jobs", "describe", trigger)
+        # Snapshot first; the PAUSED readback follows the pause.
+        assert described[0] < min(paused, default=migration)
+        reads = [i for i in _drain_positions(calls, "run", "jobs", "executions", "list", f"--job={old_job}")]
+        assert max(i for i in described if i < migration) < reads[0]
+        assert max(paused, default=0) < reads[0] and reads[-1] < migration
+        pauses += paused
+        drained.append(len(reads))
+        # The release ends on the new Job in the state the trigger started in.
+        assert after["triggers"][trigger]["state"] == state
+        assert f"/jobs/{_DRAIN_CANDIDATES[kind]}:run" in after["triggers"][trigger]["httpTarget"]["uri"]
+        assert bool(_drain_positions(calls, "scheduler", "jobs", "resume", trigger)) is (state == "ENABLED")
+    # The last running execution is seen on the second read; the migration then
+    # still needs two consecutive reads with both jobs idle.
+    assert drained == [4, 4]
+    for job, counts in running.items():
+        names = ", ".join(f"{job}-running{index}" for index in range(max(counts)))
+        assert f" {job}: {names};" in result.stderr
+    assert not any("cancel" in call for call in calls)
+
+
+def test_release_stops_before_the_migration_when_an_old_execution_outlives_the_wait(tmp_path: Path) -> None:
+    result, calls, before, after = _run_release_with_fake_cloud(
+        tmp_path, states={"scheduler": "PAUSED", "worker": "ENABLED"},
+        control={"running": {"worker-old": [1]}}, FAKE_CLOCK_SPEED="10",
+    )
+
+    assert result.returncode != 0
+    assert f"still running after {_DRAIN_WAIT_SECONDS}s: worker-old: worker-old-running0;" in result.stderr
+    assert _migration_executions(calls) == []
+    waited = sum(call[1] for call in calls if call[0] == "sleep")
+    # At most one (here tenfold) poll interval past the bound.
+    assert _DRAIN_WAIT_SECONDS - 300 <= waited <= _DRAIN_WAIT_SECONDS + 300
+    _assert_triggers_restored(calls, before, after)
+
+
+def test_release_stops_before_the_migration_when_old_executions_cannot_be_read(tmp_path: Path) -> None:
+    result, calls, before, after = _run_release_with_fake_cloud(
+        tmp_path, control={"list_fault": ["worker-old"]},
+    )
+
+    assert result.returncode != 0
+    assert "cannot read the executions of previous Cloud Run Job 'worker-old'" in result.stderr
+    assert _migration_executions(calls) == []
+    _assert_triggers_restored(calls, before, after)
+
+
+@pytest.mark.parametrize(
+    ("listing", "expected"),
+    [
+        ([], ""),
+        # v1 and v2 rows; a failed execution has stopped just like a successful one.
+        ([{"metadata": {"name": "a", "labels": {"run.googleapis.com/job": "worker-old"}},
+           "status": {"failedCount": 1, "completionTime": "2026-12-23T00:00:00Z"}},
+          {"metadata": {"name": "b", "labels": {"run.googleapis.com/job": "worker-old"}}, "status": {}},
+          {"name": "projects/p/locations/r/jobs/worker-old/executions/c", "job": "worker-old"},
+          {"name": "d", "job": "worker-old", "completionTime": "2026-12-23T00:00:00Z"}], "b\nc\n"),
+        ("not json", None),
+        ({"items": []}, None),
+        (["worker-old-x"], None),
+        ([{"metadata": {"name": "x", "labels": {"run.googleapis.com/job": "another-job"}}}], None),
+        ([{"job": "worker-old", "status": {}}], None),
+    ],
+    ids=["none", "mixed", "not-json", "not-a-list", "not-an-object", "foreign-job", "unnamed"],
+)
+def test_unfinished_executions_are_read_exactly_or_refused(
+    tmp_path: Path, listing: object, expected: str | None
+) -> None:
+    payload = tmp_path / "executions.json"
+    payload.write_text(listing if isinstance(listing, str) else json.dumps(listing), encoding="utf-8")
+    result = subprocess.run(
+        ["bash", "-c", f'source "{TRAFFIC_SHELL_HELPER}"\ngcloud() {{ cat "{payload}"; }}\n'
+                       "unfinished_job_executions worker-old"],
+        cwd=ROOT, env={**os.environ, "GCP_PROJECT": "p", "GCP_REGION": "r"},
+        check=False, capture_output=True, text=True,
+    )
+
+    assert (result.returncode == 0) is (expected is not None), result.stderr
+    assert result.stdout == (expected or "")
+
+
+def test_release_stops_before_the_migration_when_a_trigger_does_not_read_back_paused(tmp_path: Path) -> None:
+    result, calls, before, after = _run_release_with_fake_cloud(tmp_path, control={"ignore_pause": True})
+
+    assert result.returncode != 0
+    assert _migration_executions(calls) == []
+    assert after["triggers"] == before["triggers"]
+
+
+@pytest.mark.parametrize(
+    ("control", "extra", "reached"),
+    [
+        ({"fail_once": f"run jobs execute {_DRAIN_CANDIDATES['migration']}"}, {},
+         ("run", "jobs", "execute", _DRAIN_CANDIDATES["migration"])),
+        ({}, {"FAKE_FAILING_PROBE": "compatibility-smoke"}, ("probe", "compatibility-smoke")),
+        ({"fail_once": "run deploy oday-api"}, {}, ("run", "deploy", "oday-api")),
+        ({"fail_once": f"run jobs execute {_DRAIN_CANDIDATES['worker']}"}, {},
+         ("run", "jobs", "execute", _DRAIN_CANDIDATES["worker"])),
+    ],
+    ids=["migration", "compatibility", "api-candidate", "egress-probe"],
+)
+def test_failure_after_the_pause_restores_the_recorded_triggers(
+    tmp_path: Path, control: dict[str, object], extra: dict[str, str], reached: tuple[str, ...]
+) -> None:
+    result, calls, before, after = _run_release_with_fake_cloud(
+        tmp_path, states={"scheduler": "PAUSED", "worker": "ENABLED"}, control=control, **extra,
+    )
+
+    assert result.returncode != 0
+    # The run got to the stage under test and stopped there.
+    [failed] = _drain_positions(calls, *reached)
+    paused = _drain_positions(calls, "scheduler", "jobs", "pause", "worker-trigger")
+    assert paused[0] < failed
+    assert not _drain_positions(calls, "run", "deploy", "oday-web")
+    assert "trigger restores failed" not in result.stderr
+    [resumed] = _drain_positions(calls, "scheduler", "jobs", "resume", "worker-trigger")
+    assert failed < resumed
+    _assert_triggers_restored(calls, before, after)
+
+
+def test_first_release_has_nothing_to_pause_or_drain(tmp_path: Path) -> None:
+    result, calls, _, after = _run_release_with_fake_cloud(tmp_path, first_release=True)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "there is no old execution to wait for" in result.stderr
+    [migration] = _migration_executions(calls)
+    assert not [i for i in _drain_positions(calls, "scheduler", "jobs", "pause") if i < migration]
+    assert not [i for i in _drain_positions(calls, "run", "jobs", "executions", "list") if i < migration]
+    # New triggers are created for the new Jobs and stay paused by default.
+    assert {name: trigger["state"] for name, trigger in after["triggers"].items()} == {
+        "scheduler-trigger": "PAUSED", "worker-trigger": "PAUSED",
+    }
+
+
+def test_old_execution_wait_covers_the_deployed_jobs_and_fits_the_workflow() -> None:
+    text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+
+    def longest_execution(job: str) -> int:
+        start = text.index(f'gcloud run jobs deploy "${{{job}_CANDIDATE_JOB}}"')
+        block = text[start : text.index("--quiet", start)]
+        retries = int(re.search(r"--max-retries=(\d+)", block).group(1))
+        return int(re.search(r"--task-timeout=(\d+)s", block).group(1)) * (1 + retries)
+
+    worker, scheduler, migration = (longest_execution(job) for job in ("WORKER", "SCHEDULER", "MIGRATION"))
+    wait = int(re.search(r"^OLD_EXECUTION_WAIT_SECONDS=(\d+)$", text, re.MULTILINE).group(1))
+    assert wait == _DRAIN_WAIT_SECONDS
+    assert max(worker, scheduler) < wait <= max(worker, scheduler) + 600
+
+    # The live step's worst case: the drain, the migration, both one-shot Jobs,
+    # the egress probe (which runs on the worker Job) and, in production, two
+    # 20-minute private smoke Jobs. A job without its own limit gets GitHub's.
+    workflow = (ROOT / ".github/workflows/deploy-dev.yml").read_text(encoding="utf-8")
+    deploy_job = workflow[workflow.index("\n  deploy:\n") : workflow.index("\n  staging_closeout:\n")]
+    limit = re.search(r"^    timeout-minutes: (\d+)$", deploy_job, re.MULTILINE)
+    limit_seconds = int(limit.group(1)) * 60 if limit else 360 * 60
+    assert wait + migration + scheduler + 2 * worker + 2 * 1200 < limit_seconds
