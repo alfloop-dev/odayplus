@@ -11,9 +11,11 @@ const report = { report_id: "actual-report", case_id: "actual-case", store_id: "
   prediction_origin_time: "2026-10-15T00:00:00Z", valued_at: "2026-10-15T01:00:00Z", finance_approval: null,
   lenses: ["income", "asset", "market", "blended"].map((lens) => ({ lens, p10: 200, p50: 250, p90: 300, method: "actual-recorded-method", evidence: { source_snapshot_ids: ["actual-source"] } })) };
 function detail(): Detail { return { context, expectedVersion: "d".repeat(64), case: { case_id: "actual-case", store_id: "actual-store", status: "REVIEW_REQUIRED", created_by: "actual-creator", created_at: "2026-10-15T00:00:00Z", status_history: [] },
-  report, reportHistory: [report], normalizedMargin: null, dataRoom: null, sourceSnapshotIds: ["actual-source"], sensitiveValuesVisible: true,
+  report, reportHistory: [report], normalizedMargin: null, dataRoom: null, sourceSnapshotIds: ["actual-source"], dataProvenance: { ...unrecorded, sourceSnapshotIds: ["actual-source"] }, sensitiveValuesVisible: true,
   creatorVerification: { verified: true }, financeVerification: { verified: false },
   exportCount: 0, reportAvailability: { state: "available", reasonCode: null }, actions: { normalize: false, value: false, approve: true, build: false, export: false }, exports: [], attachmentProvider: { available: false, reasonCode: "AVM_SOURCE_DOCUMENT_BYTES_NOT_PROVIDED" } }; }
+const unrecorded = { businessData: "unknown", externalData: "unknown", classificationBasis: "unrecorded",
+  reasonCode: "AVM_SOURCE_DATA_PROVENANCE_NOT_RECORDED", sourceSnapshotIds: ["actual-source"] } as const;
 const response = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status });
 const prior = `${window.location.pathname}${window.location.search}`;
 afterEach(() => { cleanup(); window.history.replaceState(null, "", prior); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
@@ -154,4 +156,29 @@ it("renders bound original attachments when provider is available and disables r
   expect(await screen.findByRole("button", { name: "下載原始附件 lease_v1.pdf" })).toBeEnabled();
   expect(screen.getByRole("button", { name: "下載原始附件 assets_revoked.pdf" })).toBeDisabled();
   expect(screen.getByRole("button", { name: "下載原始附件 fin_expired.pdf" })).toBeDisabled();
+});
+
+const simulated = { businessData: "SIMULATED" as const, externalData: "unknown" as const, classificationBasis: "declared_simulated_namespace",
+  reasonCode: "AVM_SOURCE_DATA_PROVENANCE_NOT_RECORDED_PARTIAL", sourceSnapshotIds: ["sim-unified-v1:store-1"] };
+it.each([["SIMULATED", simulated], ["unknown", { ...unrecorded, sourceSnapshotIds: ["actual-source"] }]] as const)(
+  "shows the server's %s classification for the case and for the retained export", async (business, value) => {
+    const data = detail(); data.dataProvenance = { ...value, sourceSnapshotIds: [...value.sourceSnapshotIds] };
+    data.exports = [{ export_id: "avm-export-1", actor: "actual-finance", reason: "r", exported_at: "2026-12-21T00:00:00Z", correlation_id: "c",
+      artifact: { exportId: "avm-export-1", sha256: "e".repeat(64), bytes: 10, filename: "avm-export-1.json", dataProvenance: data.dataProvenance } }];
+    data.exportCount = 1;
+    window.history.replaceState(null, "", "/w/dealroom/cases/actual-case"); transport(data); render(<AVMDealRoomWorkspace />);
+    const line = await screen.findByTestId("avm-data-provenance");
+    expect(line).toHaveTextContent(`business=${business}、external=unknown`);
+    expect(line).toHaveTextContent(value.reasonCode);
+    expect(screen.getByText(/該次報告來源分類/)).toHaveTextContent(`business=${business}、external=unknown`);
+    expect(screen.queryByText(/來源尚未記錄 SIMULATED/)).not.toBeInTheDocument();
+  });
+
+it("refuses a detail whose source classification is missing or gives no reason for unknown", async () => {
+  for (const broken of [undefined, { ...unrecorded, reasonCode: null }]) {
+    window.history.replaceState(null, "", "/w/dealroom/cases/actual-case");
+    transport({ ...detail(), dataProvenance: broken } as unknown as Detail); render(<AVMDealRoomWorkspace />);
+    expect(await screen.findByRole("alert")).toBeVisible();
+    expect(screen.queryByTestId("avm-data-provenance")).not.toBeInTheDocument(); cleanup();
+  }
 });

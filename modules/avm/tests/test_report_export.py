@@ -46,38 +46,35 @@ def test_unknown_format_is_not_an_empty_artifact():
 def test_shared_report_provenance_classifier_rules():
     from modules.opsboard.audit.application.report_provenance import classify_report_provenance
 
-    sim = classify_report_provenance(
-        source_snapshot_ids=["sim-unified-v1:store-1", "emgi:moi-rental:2026q1"],
-        unrecorded_reason_code="AVM_SOURCE_DATA_PROVENANCE_NOT_RECORDED",
-    )
-    assert sim["businessData"] == "SIMULATED"
-    assert sim["externalData"] == "external_observed"
-    assert sim["classificationBasis"] == "canonical_snapshot_namespace"
-    assert sim["reasonCode"] is None
+    def classify(*ids, code="AVM_SOURCE_DATA_PROVENANCE_NOT_RECORDED", **kwargs):
+        result = classify_report_provenance(source_snapshot_ids=list(ids), unrecorded_reason_code=code, **kwargs)
+        assert result["sourceSnapshotIds"] == list(ids)
+        return tuple(result[key] for key in ("businessData", "externalData", "classificationBasis", "reasonCode"))
 
-    opaque = classify_report_provenance(
-        source_snapshot_ids=["snap-opaque-1"],
-        unrecorded_reason_code="AVM_SOURCE_DATA_PROVENANCE_NOT_RECORDED",
-    )
-    assert opaque["businessData"] == "unknown"
-    assert opaque["externalData"] == "unknown"
-    assert opaque["classificationBasis"] == "unrecorded"
-    assert opaque["reasonCode"] == "AVM_SOURCE_DATA_PROVENANCE_NOT_RECORDED"
+    unverified = "SOURCE_DATA_PROVENANCE_CLAIM_UNVERIFIED"
+    not_recorded = "AVM_SOURCE_DATA_PROVENANCE_NOT_RECORDED"
+    # A typed id can lower the claim to SIMULATED, never raise it to observed.
+    assert classify("simulated:pos-1") == (
+        "SIMULATED", "unknown", "declared_simulated_namespace", not_recorded + "_PARTIAL")
+    assert classify("sim-unified-v1:store-1", "emgi:moi-rental:2026q1") == (
+        "SIMULATED", "unknown", "declared_simulated_namespace", unverified)
+    for ids in (["live-observed:x", "emgi:x"], ["LIVE_OBSERVED:x"], ["external-observed:x"], ["opaque", "emgi:x"]):
+        assert classify(*ids) == ("unknown", "unknown", "unrecorded", unverified)
+    assert classify("opaque", dataset_snapshot_id="live-observed:x") == ("unknown", "unknown", "unrecorded", unverified)
+    assert classify("snap-opaque-1") == ("unknown", "unknown", "unrecorded", not_recorded)
+    for other in ("live-observed:pos-2", "opaque"):
+        assert classify("simulated:pos-1", other) == (
+            "unknown", "unknown", "unrecorded", "SOURCE_DATA_PROVENANCE_AMBIGUOUS")
 
-    mixed = classify_report_provenance(
-        source_snapshot_ids=["simulated:pos-1", "live-observed:pos-2"],
-        unrecorded_reason_code="AVM_SOURCE_DATA_PROVENANCE_NOT_RECORDED",
-    )
-    assert mixed["businessData"] == "unknown"
-    assert mixed["reasonCode"] == "SOURCE_DATA_PROVENANCE_AMBIGUOUS"
-
-    partial = classify_report_provenance(
-        source_snapshot_ids=["simulated:pos-1"],
-        unrecorded_reason_code="FORECAST_SOURCE_DATA_PROVENANCE_NOT_RECORDED",
-    )
-    assert partial["businessData"] == "SIMULATED"
-    assert partial["externalData"] == "unknown"
-    assert partial["reasonCode"] == "FORECAST_SOURCE_DATA_PROVENANCE_NOT_RECORDED_PARTIAL"
+    # Only what a producer recorded can say observed, one axis at a time.
+    assert classify("opaque", recorded_provenance={"businessData": "live_observed", "externalData": "external_observed"}) == (
+        "live_observed", "external_observed", "recorded_metadata", None)
+    assert classify("emgi:x", recorded_provenance={"businessData": "live_observed"}) == (
+        "live_observed", "unknown", "recorded_metadata", unverified)
+    assert classify("simulated:x", recorded_provenance={"businessData": "unknown"}) == (
+        "unknown", "unknown", "recorded_metadata", not_recorded)
+    assert classify("live-observed:x", recorded_provenance={"businessData": "made-up"}) == (
+        "unknown", "unknown", "unrecorded", unverified)
 
 
 def test_enriched_avm_report_formats_preserve_assumptions_provenance_and_unavailable_sections():
@@ -87,7 +84,7 @@ def test_enriched_avm_report_formats_preserve_assumptions_provenance_and_unavail
         "dataProvenance": {
             "businessData": "SIMULATED",
             "externalData": "external_observed",
-            "classificationBasis": "canonical_snapshot_namespace",
+            "classificationBasis": "recorded_metadata",
             "reasonCode": None,
             "sourceSnapshotIds": ["sim-unified-v1:1", "emgi:tdx:1"],
         },

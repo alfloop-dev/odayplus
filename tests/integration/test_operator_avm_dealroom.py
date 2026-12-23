@@ -688,6 +688,51 @@ def test_report_formats_read_exact_retained_version_and_hash_after_reopening_own
     assert len(case.repository._store.list_by_group(ScopedAVMDealRoom._EXPORTS, case.identity)) == 1
 
 
+@pytest.mark.parametrize("snapshot_ids,business,basis,reason", [
+    (["live-observed:typed-by-hand", "emgi:typed-by-hand", "external-observed:typed-by-hand"],
+     "unknown", "unrecorded", "SOURCE_DATA_PROVENANCE_CLAIM_UNVERIFIED"),
+    (["sim-unified-v1:store-1"], "SIMULATED", "declared_simulated_namespace",
+     "AVM_SOURCE_DATA_PROVENANCE_NOT_RECORDED_PARTIAL"),
+    (["forecast-20260627"], "unknown", "unrecorded", "AVM_SOURCE_DATA_PROVENANCE_NOT_RECORDED"),
+])
+def test_typed_snapshot_ids_never_become_observed_and_screen_matches_every_report_format(
+        case, snapshot_ids, business, basis, reason):
+    import csv
+    import io
+
+    from pypdf import PdfReader
+
+    created = case.client.post(BASE + "/cases", headers=headers("creator", key="typed-ids-create"),
+        json={"valuationInput": {**_valuation_payload(), "source_snapshot_ids": snapshot_ids}})
+    assert created.status_code == 201, created.text
+    detail = created.json()["detail"]
+    root = f"{BASE}/cases/{detail['case']['case_id']}"
+    expected = {"businessData": business, "externalData": "unknown", "classificationBasis": basis,
+                "reasonCode": reason, "sourceSnapshotIds": snapshot_ids}
+    assert detail["dataProvenance"] == expected
+    for actor, path in (("creator", "normalize"), ("creator", "value"), ("finance", "finance-approval"),
+                        ("finance", "dataroom"), ("finance", "dataroom/exports")):
+        response = case.client.post(f"{root}/{path}", headers=headers(actor, key="typed-ids-" + path.replace("/", "-")),
+            json={"expectedVersion": detail["expectedVersion"], "reason": "Typed snapshot id provenance control"})
+        assert response.status_code == 200, response.text
+        detail = response.json()["detail"]
+    screen = case.client.get(root, headers=headers()).json()
+    artifact = screen["exports"][0]["artifact"]
+    assert screen["dataProvenance"] == artifact["dataProvenance"] == expected
+
+    files = {}
+    for fmt in ("json", "csv", "pdf"):
+        files[fmt] = case.client.get(f"{root}/dataroom/exports/{artifact['exportId']}?format={fmt}", headers=headers())
+        assert files[fmt].status_code == 200, files[fmt].text
+    assert files["json"].json()["dataProvenance"] == expected
+    values = {row["field"]: json.loads(row["value"]) for row in csv.DictReader(io.StringIO(files["csv"].text))}
+    assert {key: values["dataProvenance." + key] for key in ("businessData", "externalData", "classificationBasis", "reasonCode")} == {
+        key: value for key, value in expected.items() if key != "sourceSnapshotIds"}
+    text = "\n".join(page.extract_text() for page in PdfReader(io.BytesIO(files["pdf"].content)).pages)
+    assert f"business={business}, external=unknown (basis={basis})" in text
+    assert reason in text
+
+
 @pytest.mark.parametrize("format", ["json", "csv", "pdf"])
 def test_report_formats_keep_current_tenant_store_role_and_actor_guards(case, format):
     approved = command(case, "approve", read(case)).json()["detail"]

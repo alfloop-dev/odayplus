@@ -40,12 +40,27 @@ closed with `503 AVM_ATTACHMENT_PROVIDER_UNAVAILABLE` rather than returning empt
 files. No second object store backend, export queue, audit registry, or
 calculation path is created here.
 
-Data provenance (`businessData`, `externalData`) is classified strictly by the
-shared fail-closed classifier (`modules/opsboard/audit/application/report_provenance.py`)
-from explicit recorded metadata or canonical snapshot namespace prefixes
-(`sim-unified-`/`simulated:` vs `live-observed:` vs `emgi:`/`external-observed:`).
-Opaque snapshot IDs remain **unknown** (`AVM_SOURCE_DATA_PROVENANCE_NOT_RECORDED`),
-never inferred from model execution mode.
+Data provenance (`businessData`, `externalData`) comes from the shared fail-closed
+classifier (`modules/opsboard/audit/application/report_provenance.py`):
+
+- `live_observed` / `external_observed` require provenance recorded by a producer.
+  The native AVM case records none and its `source_snapshot_ids` are typed by the
+  case creator, so an AVM report currently never says observed. Ids that merely
+  look observed (`live-observed:`, `external-observed:`, `emgi:`) stay **unknown**
+  with `SOURCE_DATA_PROVENANCE_CLAIM_UNVERIFIED`.
+- `SIMULATED` is also accepted from a `sim-unified-`/`simulated:` id prefix, since
+  that can only lower the claim (`classificationBasis: declared_simulated_namespace`).
+  Simulated ids mixed with other business ids are unknown
+  (`SOURCE_DATA_PROVENANCE_AMBIGUOUS`).
+- Other ids stay unknown (`AVM_SOURCE_DATA_PROVENANCE_NOT_RECORDED`); model
+  execution mode is never used.
+
+The case detail returns this result as `dataProvenance`; an export retains that same
+value in its JSON (hence CSV/PDF) and lists it under `exports[].artifact.dataProvenance`,
+which is what the DataRoom screen shows. Exports retained before this field list `null`.
+
+Attachment upload and revocation are API-only for now; the screen lists and downloads.
+Neither same-version remote readback nor a real GCS attachment has been verified.
 
 Valuation assumptions (normalized margin, depreciation metadata, and sanitized
 lens evidence) are exported directly from the retained snapshot. Cash-flow

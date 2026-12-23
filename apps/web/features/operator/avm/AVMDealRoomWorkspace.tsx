@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApprovalPanel, AuditMetadata, Badge, Button, Card, Drawer, Form, PageHeader, Table, type TableColumnSpec } from "@oday-plus/ui";
-import { createAVMDealRoomClient, SupersededAVMRead, type Artifact, type Attachment, type Context, type Detail, type Report, type Row, type Receipt, type Operation, type ValuationInput, type ReportFormat } from "./avmDealRoomClient";
+import { createAVMDealRoomClient, SupersededAVMRead, type Artifact, type Attachment, type Context, type DataProvenance, type Detail, type Report, type Row, type Receipt, type Operation, type ValuationInput, type ReportFormat } from "./avmDealRoomClient";
 
 type Location = { caseId: string | null; selected: string | null; store: string; status: string; confidence: string; pending: boolean; room: boolean; from: string; to: string };
 function location(): Location {
@@ -14,6 +14,8 @@ function location(): Location {
     from: url.searchParams.get("from") ?? "", to: url.searchParams.get("to") ?? "" };
 }
 const number = (value: number | null | undefined) => value === null || value === undefined ? "受限或未提供" : value.toLocaleString("zh-TW");
+const provenanceText = (value: DataProvenance) =>
+  `business=${value.businessData}、external=${value.externalData}（依據 ${value.classificationBasis}${value.reasonCode ? `；原因 ${value.reasonCode}` : ""}）`;
 function Range({ report }: { report: Report }) {
   const points = [...report.lenses.flatMap((r) => [r.p10, r.p50, r.p90]), report.fair_price.p10, report.fair_price.p90,
     ...(report.reserve_price === null ? [] : [report.reserve_price]), ...(report.asking_price === null ? [] : [report.asking_price])];
@@ -148,7 +150,8 @@ function CaseDetail({ detail, execute, download, downloadAttachment, busy, recei
                     onClick={() => { void downloadAttachment(att); }}>下載原始附件 {att.filename}</Button>
                 </li>)}</ol>}
           </section>}
-      <p>JSON／CSV／PDF 僅呈現同次留存的估值、核准與清單，非完整原始附件包；現金流明細與敏感度情境未提供。來源尚未記錄 SIMULATED／external observed 分類，維持 unknown，不由模型模式推定。</p>
+      <p>JSON／CSV／PDF 僅呈現同次留存的估值、核准與清單，非完整原始附件包；現金流明細與敏感度情境未提供。</p>
+      <p data-testid="avm-data-provenance">資料來源分類：{provenanceText(detail.dataProvenance)}。此為後端寫入匯出報告的同一分類，不由模型模式或 snapshot ID 字樣推定為真實觀測。</p>
       {detail.dataRoom ? <><p>資料室 {detail.dataRoom.dataroom_id} · 完整度 {detail.dataRoom.completeness * 100}% · {detail.dataRoom.is_complete ? "清單項目已就緒" : "仍有缺件"}</p>
         <dl><dt>Valuation card</dt><dd>{detail.dataRoom.valuation_card.case_id as string}／{detail.dataRoom.valuation_card.store_id as string}</dd>
           <dt>模型 Reserve／Asking</dt><dd>{number(detail.dataRoom.valuation_card.reserve_price as number | undefined)}／{number(detail.dataRoom.valuation_card.asking_price as number | undefined)}</dd></dl>
@@ -167,6 +170,7 @@ function CaseDetail({ detail, execute, download, downloadAttachment, busy, recei
         </fieldset></Form> : null}
       <h3>歷次匯出</h3>{detail.exports.length === 0 ? <p>尚無已記錄匯出。</p> : <ol>{detail.exports.map((row) => <li key={row.export_id}>
         {row.export_id} · {row.actor} · {row.reason} · {row.exported_at} · CID {row.correlation_id}
+        {row.artifact ? <span> · 該次報告來源分類：{row.artifact.dataProvenance ? provenanceText(row.artifact.dataProvenance) : "未記錄"}</span> : null}
         {detail.actions.export && row.artifact ? (["json", "csv", "pdf"] as const).map((format) => <Button key={format} disabled={busy}
           onClick={() => { void download(row.artifact!, format); }}>下載已記錄 {format.toUpperCase()} {row.export_id}</Button>) : <span> 原始匯出檔案未留存或目前無匯出權限</span>}
       </li>)}</ol>}

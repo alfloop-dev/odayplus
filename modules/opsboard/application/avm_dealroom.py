@@ -370,7 +370,9 @@ class ScopedAVMDealRoom:
         for row in exports:
             artifact = retained.get(row["export_id"])
             row["artifact"] = ({"exportId": artifact["exportId"], "sha256": artifact["sha256"], "bytes": artifact["bytes"],
-                                 "filename": artifact["filename"], "mediaType": "application/json"} if artifact else None)
+                                 "filename": artifact["filename"], "mediaType": "application/json",
+                                 # What that retained file says, not today's reading of the case.
+                                 "dataProvenance": artifact.get("dataProvenance")} if artifact else None)
         now = datetime.now(UTC)
         attachments = [
             self._attachment_public_view(row, now=now)
@@ -383,6 +385,11 @@ class ScopedAVMDealRoom:
         result = {"context": self.context(), "expectedVersion": version,
             "case": {key: value["case"][key] for key in ("case_id", "store_id", "status", "created_by", "created_at", "status_history")},
             "sourceSnapshotIds": list(case.valuation_input.source_snapshot_ids), "normalizedMargin": value["normalizedMargin"],
+            # Snapshot ids are typed by the case creator and the native case
+            # records no producer provenance, so none is passed as recorded.
+            "dataProvenance": classify_report_provenance(
+                source_snapshot_ids=case.valuation_input.source_snapshot_ids,
+                unrecorded_reason_code="AVM_SOURCE_DATA_PROVENANCE_NOT_RECORDED"),
             "creatorVerification": creator_proof,
             "financeVerification": finance_proof,
             "report": report_view(latest) if verified_report else None,
@@ -482,10 +489,6 @@ class ScopedAVMDealRoom:
                 after = self._projection(case_id)
                 artifact = None
                 if operation == "export":
-                    provenance = classify_report_provenance(
-                        source_snapshot_ids=after["sourceSnapshotIds"],
-                        unrecorded_reason_code="AVM_SOURCE_DATA_PROVENANCE_NOT_RECORDED",
-                    )
                     report_data = after["report"]
                     valuation_assumptions = {
                         "normalizedMargin": after["normalizedMargin"],
@@ -500,7 +503,7 @@ class ScopedAVMDealRoom:
                         "case": after["case"], "report": report_data, "dataRoom": after["dataRoom"],
                         "sourceSnapshotIds": after["sourceSnapshotIds"],
                         "sourceDocumentBytesIncluded": False,
-                        "dataProvenance": provenance,
+                        "dataProvenance": after["dataProvenance"],
                         "valuationAssumptions": valuation_assumptions,
                         "cashFlowSchedule": {"status": "unavailable",
                             "reasonCode": "AVM_CASH_FLOW_SCHEDULE_NOT_RECORDED", "periods": []},
@@ -512,7 +515,8 @@ class ScopedAVMDealRoom:
                             "Cash-flow schedule and sensitivity scenarios are not recorded in this report.",
                             "Model execution mode does not establish SIMULATED or external observed data provenance."]})
                     artifact = {"exportId": identity, "caseId": case_id, "content": content,
-                        "sha256": hashlib.sha256(content).hexdigest(), "bytes": len(content), "filename": f"{identity}.json"}
+                        "sha256": hashlib.sha256(content).hexdigest(), "bytes": len(content), "filename": f"{identity}.json",
+                        "dataProvenance": after["dataProvenance"]}
                 event_type = {"approve": "avm.finance_approved.v1", "build": "avm.dataroom_ready.v1", "export": "avm.dataroom_exported.v1",
                               "normalize": "avm.normalized.v1", "value": "avm.valued.v1"}[operation]
                 event = self.audit.record(AuditEvent(event_type=event_type, actor=self.principal.subject_id,

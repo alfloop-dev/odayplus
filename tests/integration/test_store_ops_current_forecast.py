@@ -951,8 +951,8 @@ def test_forecast_report_version_mismatch_scope_denial_and_renderer_unavailable(
 
 
 @pytest.mark.parametrize("recorded,business,reason", [
-    ("SIMULATED", "SIMULATED", None),
-    ("REAL", "live_observed", None),
+    ("SIMULATED", "SIMULATED", "SOURCE_DATA_PROVENANCE_CLAIM_UNVERIFIED"),
+    ("REAL", "live_observed", "SOURCE_DATA_PROVENANCE_CLAIM_UNVERIFIED"),
     ("MIXED", "unknown", "FORECAST_SOURCE_DATA_PROVENANCE_UNCLASSIFIED"),
 ])
 def test_forecast_report_provenance_uses_the_recorded_word_never_the_model_stage(
@@ -965,7 +965,8 @@ def test_forecast_report_provenance_uses_the_recorded_word_never_the_model_stage
     document = build_forecast_report_document(envelope)
     assert document["recordedDataProvenance"] == recorded
     assert document["dataProvenance"]["businessData"] == business
-    assert document["dataProvenance"]["externalData"] == "external_observed"
+    # An "emgi:" id alone is not a producer record of external observation.
+    assert document["dataProvenance"]["externalData"] == "unknown"
     assert document["dataProvenance"]["reasonCode"] == reason
 
 
