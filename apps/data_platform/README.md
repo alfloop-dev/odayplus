@@ -237,6 +237,18 @@ python -m product_ops.data_platform.backfill \
   --allow-device-log
 ```
 
+### Settling a stranded orders run
+
+An orders run left `RUNNING`, failed after projecting, or failed reconciliation
+can never qualify by itself, and rerunning does not move its lineage. Add
+`--settle-run <run-id>` and every `--settlement-*` option to a `--no-resume`,
+single-window orders backfill. The complete reread must contain everything the
+run projected (and reproduce its recorded checksum after a reconciliation
+failure); the approval is then recorded in
+`model_ready.order_run_settlement_approvals`. The run and its lineage are never
+changed, and `model_ready.order_run_settlements` remains the only judge.
+`--revoke-settlement <run-id>` withdraws it.
+
 ## Live-Provider Geography Backfill
 
 `python -m apps.data_platform.geography_backfill run` geocodes every current

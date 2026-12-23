@@ -350,6 +350,7 @@ def _install_forecast_canonical_schema(connection: Any) -> None:
             partition_complete BOOLEAN NOT NULL,
             resumed_from TEXT,
             final_cursor TEXT,
+            source_checksum TEXT,
             window_start TIMESTAMPTZ,
             window_end TIMESTAMPTZ,
             started_at TIMESTAMPTZ NOT NULL,

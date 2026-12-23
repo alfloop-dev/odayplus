@@ -17,7 +17,7 @@ from .contracts import (
 )
 
 MODEL_READY_SQL_PATH = Path(__file__).with_name("sql") / "model_ready_views.sql"
-MODEL_READY_CONTRACT_VERSION = "2026-12-21.1"
+MODEL_READY_CONTRACT_VERSION = "2026-12-23.1"
 
 REQUIRED_PREREQUISITE_COLUMNS: Mapping[str, tuple[str, ...]] = {
     "core.transactions": (
@@ -93,6 +93,7 @@ REQUIRED_PREREQUISITE_COLUMNS: Mapping[str, tuple[str, ...]] = {
         "partition_complete",
         "resumed_from",
         "final_cursor",
+        "source_checksum",
         "window_start",
         "window_end",
         "started_at",
