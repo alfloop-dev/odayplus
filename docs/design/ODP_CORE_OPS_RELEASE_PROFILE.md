@@ -352,7 +352,7 @@ Task: ODP-CORE-OPS-STAGING-LIVE-GATE-001 · Owner: Claude2 · Reviewer: Codex2
 ### 12.4 Provider posture（設定來源）
 
 - 模組把五個容器的 `ODP_EXTERNAL_PROVIDER_MODE` 都寫死為 `disabled`，沒有 variable 可以改。
-- gate 以 `external_provider_mode=disabled`、`required_provider_ids=()` 執行。它要求 runtime 回報 disabled，worker probe 對 `listing.partner_feed` 產生 `provider_mode_disabled` 的 BLOCKED receipt（`worker:terminal_disabled`），並且不得有任何 live ingestion。
+- gate 以 `external_provider_mode=disabled`、`required_provider_ids=()` 執行。它要求 runtime 回報 disabled、ingestion-runs 可讀，且沒有任何帶本次 correlation id 的抓取紀錄。worker probe 與外部 provider 無關：gate 先以同一憑證讀 `GET /api/v1/auth/principal` 取得 tenant（缺值或與 `operator_tenant` 不符時失敗且不入列），再對該 tenant 排入 `store-ops-materialize`，並要求終態 `succeeded`（`worker:terminal_success`）。`external-fetch` 只在 live provider 模式對每個必要 snapshot provider 送出。
 - 外部來源維持 disabled。本 task 沒有任何啟用路徑。
 
 ### 12.5 Human/Ops 前置條件（本 task 沒有新增，也沒有設定）
@@ -363,7 +363,7 @@ Task: ODP-CORE-OPS-STAGING-LIVE-GATE-001 · Owner: Claude2 · Reviewer: Codex2
 2. **Cloud Run invoker**：模組只授予 web SA 與 worker SA `run.invoker`。verify 以 runtime SA 的 token 讀 API 與 Web，需要 runtime SA 對兩個 service 有 `roles/run.invoker`（或在專案層級已有同等權限）。
 3. **API 可達性**：staging API 的 ingress 原本是 `INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER`，已由 §12.5.1 改為 `INGRESS_TRAFFIC_ALL`（仍只靠 IAM）。執行 verify 的 runner 必須在可到達它的網路路徑上（既有 `/platform/health` 讀取也是如此）。
 4. **JWKS 連線**：API 的 egress 是 `ALL_TRAFFIC`，經過 default-deny 的 VPC。驗證 smoke token 需要從 API 連到 `www.googleapis.com`（Private Google Access 與對應的 firewall/DNS）。GCS、Pub/Sub 本來就需要同樣的路徑。
-5. **`worker_idempotency` 自行 enqueue（ODP-STAGING-WORKER-IDEMPOTENCY-SELF-ENQUEUE-001 已修正）**：worker job 以 `--max-jobs 1 --require-job` 執行，scheduler trigger 是 paused，演練中沒有其他步驟先 enqueue，原本佇列為空時這個 stage 必定以 `required_job_not_claimed` 失敗。現在這個 stage 以 gate 的 `_check_worker_and_audit` 透過 staging API 排入 provider disabled 的 `external-fetch` 探測（smoke principal 與 API transport token 與 `release_profile_readback` 相同），重放確認 `created=False`，再以 Terraform 原參數執行 worker job，最後讀回終態 `succeeded` 與 audit receipt。`--require-job` 保留，worker 沒有處理工作時 stage 仍失敗。
+5. **`worker_idempotency` 自行 enqueue（ODP-STAGING-WORKER-IDEMPOTENCY-SELF-ENQUEUE-001 已修正）**：worker job 以 `--max-jobs 1 --require-job` 執行，scheduler trigger 是 paused，演練中沒有其他步驟先 enqueue，原本佇列為空時這個 stage 必定以 `required_job_not_claimed` 失敗。現在這個 stage 以 gate 的 `_check_worker_and_audit` 透過 staging API 排入本 release tenant 的 `store-ops-materialize` 探測（與下一個 `scheduler_oneshot` stage 本來就會為同一 tenant 排入的冪等工作相同，提前執行一次不影響後續 stage；smoke principal 與 API transport token 與 `release_profile_readback` 相同），重放確認 `created=False`，再以 Terraform 原參數執行 worker job，最後讀回終態 `succeeded` 與 audit receipt。`--require-job` 保留，worker 沒有處理工作時 stage 仍失敗。
 
 這些條件不成立時，gate 會如實失敗（例如 `auth:operator_bootstrap` 401 的 dependency 是 `auth`），stage 失敗並進入 hold，不會被當成通過。
 

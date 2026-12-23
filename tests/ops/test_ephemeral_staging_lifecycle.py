@@ -5387,7 +5387,7 @@ class StagingLiveE2EGateTests(unittest.TestCase):
             "worker:enqueue",
             "worker:idempotent_replay",
             "worker:drain_trigger",
-            "worker:terminal_disabled",
+            "worker:terminal_success",
             "audit:durable_receipt",
             "audit:receipt_integrity",
         } <= names, names)
@@ -6649,7 +6649,6 @@ class StagingWorkerIdempotencyStageTests(unittest.TestCase):
             status = processed_status if worker["executions"] else "queued"
             return base.terminal_job(
                 base.JOB_ID, status=status, attempts=worker["executions"],
-                provider_id=base.disabled_config().probe_provider_id,
                 tenant_id=self.outputs["staging_tenant_id"],
             )
 
@@ -6659,13 +6658,17 @@ class StagingWorkerIdempotencyStageTests(unittest.TestCase):
         })
 
     def _run_stage(
-        self, routes: dict[str, Any] | None = None, *, claims: bool = True
+        self,
+        routes: dict[str, Any] | None = None,
+        *,
+        claims: bool = True,
+        run_worker: Any = None,
     ) -> tuple[Mapping[str, Any], dict[str, Any]]:
         from unittest.mock import patch
 
         from product_ops.deployment import staging_lifecycle as lifecycle
 
-        seen: dict[str, Any] = {"events": [], "tokens": [], "correlation": []}
+        seen: dict[str, Any] = {"events": [], "tokens": [], "correlation": [], "enqueued": []}
         routes = routes if routes is not None else self._routes()
         tokens = {
             lifecycle.staging_smoke_token_audience(self.release_id): self.SMOKE_TOKEN,
@@ -6678,8 +6681,10 @@ class StagingWorkerIdempotencyStageTests(unittest.TestCase):
             def request(self, method: str, path: str, **kwargs: Any) -> Any:
                 result = super().request(method, path, **kwargs)
                 seen["events"].append(self.calls[-1])
-                if method == "POST" and path == "/api/v1/jobs" and result.payload.get("created"):
-                    worker_state["queued"] += 1
+                if method == "POST" and path == "/api/v1/jobs":
+                    seen["enqueued"].append(kwargs["body"])
+                    if result.payload.get("created"):
+                        worker_state["queued"] += 1
                 return result
 
         worker_state = self.worker
@@ -6691,6 +6696,8 @@ class StagingWorkerIdempotencyStageTests(unittest.TestCase):
                 seen["events"].append("gcloud " + " ".join(argv))
                 if not claims or worker_state["queued"] == 0:
                     # --require-job: an empty queue is a failed execution.
+                    raise RuntimeError(f"gcloud run jobs execute {argv[3]} failed with exit status 1")
+                if run_worker is not None and run_worker() != 0:
                     raise RuntimeError(f"gcloud run jobs execute {argv[3]} failed with exit status 1")
                 worker_state["queued"] -= 1
                 worker_state["executions"] += 1
@@ -6748,7 +6755,7 @@ class StagingWorkerIdempotencyStageTests(unittest.TestCase):
             "worker:enqueue",
             "worker:idempotent_replay",
             "worker:drain_trigger",
-            "worker:terminal_disabled",
+            "worker:terminal_success",
             "audit:durable_receipt",
             "audit:idempotent_replay_receipt",
         } <= {check["name"] for check in proof["checks"]})
@@ -6763,11 +6770,15 @@ class StagingWorkerIdempotencyStageTests(unittest.TestCase):
         self.assertNotIn("--args", events[executes[0]])
         self.assertIn(self.outputs["staging_worker_job_name"], events[executes[0]])
         self.assertEqual(self.worker, {"queued": 0, "executions": 1})
-        # The probe is the gate's provider-disabled external-fetch, with the
-        # smoke principal and API transport token of the release.
+        # The probe is the gate's store-ops-materialize job for the release
+        # tenant (the scheduler's own next job), never an external-fetch, with
+        # the smoke principal and API transport token of the release.
+        self.assertEqual(
+            [(body["job_type"], body["payload"]) for body in seen["enqueued"]],
+            [("store-ops-materialize", {"tenant_id": self.outputs["staging_tenant_id"]})] * 2,
+        )
         config = seen["config"]
         self.assertEqual((config.external_provider_mode, config.required_provider_ids), ("disabled", ()))
-        self.assertEqual(config.probe_provider_id, "listing.partner_feed")
         self.assertEqual((config.bearer_token, config.api_transport_token), (self.SMOKE_TOKEN, self.API_TOKEN))
         self.assertEqual(
             sorted(set(seen["tokens"])),
@@ -6775,13 +6786,94 @@ class StagingWorkerIdempotencyStageTests(unittest.TestCase):
         )
         self.assertEqual(seen["correlation"], [{"purpose": "worker-idempotency"}])
 
+    def test_the_stage_passes_on_the_real_api_and_worker_with_external_fetch_retired(self) -> None:
+        """ODP-LEGACY-EXTERNAL-CUTOVER-RETIRE-261221-DEV: no legacy producer needed.
+
+        The release API, durable queue and worker entrypoint (``--max-jobs 1
+        --require-job``) are real; only ``handle_external_fetch`` is replaced by
+        one that refuses every job, as it will after the producer is removed.
+        """
+        import tempfile
+        from unittest.mock import patch
+
+        from fastapi.testclient import TestClient
+
+        from apps.api.oday_api.main import create_app
+        from apps.worker.oday_worker import handlers
+        from product_ops.deployment import cloud_run_job_entrypoint as entry
+        from product_ops.deployment.staging_lifecycle import STAGING_SMOKE_ROLES
+        from shared.infrastructure.persistence.factory import build_persistence
+        from shared.jobs.queue import NonRetryableJobError
+
+        base = self.fx.base
+        tenant_id = self.outputs["staging_tenant_id"]
+        caller = {
+            "x-subject-id": "staging-smoke",
+            "x-roles": ",".join(STAGING_SMOKE_ROLES),
+            "x-tenant-id": tenant_id,
+            "x-correlation-id": base.CORRELATION_ID,
+        }
+
+        def refuse(_job: Any, _persistence: Any) -> None:
+            raise NonRetryableJobError("external fetch is retired")
+
+        with tempfile.TemporaryDirectory() as directory:
+            bundle = build_persistence(mode="sqlite", db_path=Path(directory) / "queue.sqlite")
+            try:
+                client = TestClient(create_app(persistence=bundle))
+                routes = self._routes()
+
+                def serve(method: str, path: str) -> None:
+                    def handler(body: Any, headers: Any) -> Any:
+                        sent = client.request(
+                            method, path, json=body, headers={**caller, **(headers or {})}
+                        )
+                        payload = sent.json()
+                        if method == "POST" and sent.status_code == 202:
+                            serve("GET", f"/api/v1/jobs/{payload['job_id']}")
+                        return base.response(sent.status_code, payload)
+
+                    routes[f"{method} {path}"] = handler
+
+                serve("GET", "/api/v1/auth/principal")
+                serve("POST", "/api/v1/jobs")
+                serve("GET", f"/api/v1/audit/events?correlation_id={base.CORRELATION_ID}")
+                with patch.object(handlers, "handle_external_fetch", refuse), \
+                        patch.object(entry, "bootstrap_runtime", lambda: bundle):
+                    result, _ = self._run_stage(
+                        routes, run_worker=lambda: entry.run_worker(max_jobs=1, require_job=True)
+                    )
+                jobs = [
+                    bundle.job_queue.get(row["job_id"])
+                    for row in bundle.engine.query("SELECT job_id FROM durable_jobs")
+                ]
+            finally:
+                bundle.engine.close()
+
+        self.assertTrue(result["success"], result.get("detail"))
+        self.assertEqual(
+            [(job.job_type, job.payload, job.status.value) for job in jobs],
+            [("store-ops-materialize", {"tenant_id": tenant_id}, "succeeded")],
+        )
+
+    def test_a_credential_bound_to_another_tenant_is_never_enqueued(self) -> None:
+        for tenant_id in ("another-tenant", None):
+            with self.subTest(tenant_id=tenant_id):
+                result, seen = self._run_stage(self._routes(**{
+                    "GET /api/v1/auth/principal": self.fx.base.principal_response(tenant_id),
+                }))
+
+                self.assertFalse(result["success"])
+                self.assertIn("worker:probe_tenant", result["detail"])
+                self.assertEqual(seen["enqueued"], [])
+                self.assertFalse(any(event.startswith("gcloud") for event in seen["events"]))
+
     def test_a_replay_that_creates_a_new_job_fails_the_stage(self) -> None:
         base = self.fx.base
 
         def always_new(_body: Any, _headers: Any) -> Any:
             return base.response(202, base.enqueue_payload(
-                created=True, provider_id=base.disabled_config().probe_provider_id,
-                tenant_id=self.outputs["staging_tenant_id"],
+                created=True, tenant_id=self.outputs["staging_tenant_id"],
             ))
 
         result, _ = self._run_stage(self._routes(**{"POST /api/v1/jobs": always_new}))
@@ -6795,7 +6887,7 @@ class StagingWorkerIdempotencyStageTests(unittest.TestCase):
 
         self.assertFalse(result["success"])
         failed = {check["name"] for check in result["worker_idempotency"]["checks"] if not check["ok"]}
-        self.assertEqual(failed, {"worker:drain_trigger", "worker:terminal_disabled"})
+        self.assertEqual(failed, {"worker:drain_trigger", "worker:terminal_success"})
         self.assertIn("worker job execution failed", result["detail"])
         self.assertIn("status=queued", result["detail"])
         self.assertEqual(result["worker_idempotency"]["terminal_status"], "queued")
@@ -6804,7 +6896,7 @@ class StagingWorkerIdempotencyStageTests(unittest.TestCase):
         result, _ = self._run_stage(self._routes(processed_status="failed"))
 
         self.assertFalse(result["success"])
-        self.assertIn("worker:terminal_disabled", result["detail"])
+        self.assertIn("worker:terminal_success", result["detail"])
         self.assertIn("status=failed", result["detail"])
 
     def test_a_runtime_not_confirming_disabled_providers_is_never_enqueued(self) -> None:

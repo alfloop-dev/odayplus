@@ -29,6 +29,8 @@ These tests pin the fix and the defect it replaces:
 
 from __future__ import annotations
 
+import time
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -281,44 +283,118 @@ def test_two_tenants_sharing_one_idempotency_key_are_not_collapsed(bundle) -> No
 # -- 6. the gate no longer guesses a tenant ----------------------------------
 
 
-def _gate_config(**overrides):
+class _ApiClient:
+    """The gate's HTTP client contract, served by the real app for one caller."""
+
+    def __init__(self, client: TestClient, headers: dict[str, str]) -> None:
+        self._client = client
+        self._headers = headers
+
+    def request(self, method, path, *, body=None, headers=None, **_kwargs):
+        from delivery_toolchain.e2e import check_live_e2e_gate as gate
+
+        sent = self._client.request(
+            method, path, json=body, headers={**self._headers, **(headers or {})}
+        )
+        return gate.HttpResponse(status=sent.status_code, payload=sent.json())
+
+
+class _DrainWithRealWorker:
+    def __init__(self, bundle) -> None:
+        self._bundle = bundle
+        self.calls = 0
+
+    def drain(self) -> tuple[bool, str]:
+        self.calls += 1
+        while ODayWorker(persistence=self._bundle).run_once():
+            pass
+        return True, "drained"
+
+
+def _queued_jobs(bundle) -> list:
+    rows = bundle.engine.query("SELECT job_id FROM durable_jobs ORDER BY created_at")
+    return [bundle.job_queue.get(row["job_id"]) for row in rows]
+
+
+def _run_worker_probe(bundle, *, headers: dict[str, str], operator_tenant: str = ""):
     from delivery_toolchain.e2e import check_live_e2e_gate as gate
 
-    return gate.GateConfig(
-        api_url="https://api.example.invalid",
-        expected_sha="0" * 40,
-        bearer_token="unused",
-        operator_role="data_owner",
-        worker_probe_provider_id=PROVIDER_ID,
-        **overrides,
+    checks: list = []
+    driver = _DrainWithRealWorker(bundle)
+    gate._check_worker_and_audit(
+        http=_ApiClient(
+            TestClient(create_app(persistence=bundle)),
+            {**headers, "x-correlation-id": "corr-gate-probe"},
+        ),
+        config=gate.GateConfig(
+            api_url="https://api.example.invalid",
+            expected_sha="0" * 40,
+            bearer_token="unused",
+            operator_role="data_owner",
+            operator_tenant=operator_tenant,
+            required_provider_ids=(),
+            external_provider_mode="disabled",
+            worker_deadline_seconds=5.0,
+            poll_interval_seconds=0.01,
+        ),
+        worker_driver=driver,
+        correlation_id="corr-gate-probe",
+        checks=checks,
+        report={},
+        provider={
+            "mode": "disabled",
+            "configurationValid": True,
+            "connectivityHealthy": False,
+            "live": False,
+        },
+        monotonic=time.monotonic,
+        sleep=time.sleep,
     )
+    return {check.name: check.ok for check in checks}, driver
 
 
-def test_gate_enqueue_body_omits_the_tenant_instead_of_guessing(monkeypatch) -> None:
+@pytest.mark.parametrize("operator_tenant", ["", OPERATOR_TENANT])
+def test_gate_probe_runs_under_the_authenticated_tenant_not_the_environment(
+    bundle, monkeypatch, operator_tenant
+) -> None:
     """Item 4 of the T11 handoff: no environment fallback chain.
 
     With the deployment variables set to a tenant the operator credential
-    cannot read, the probe body must carry no tenant at all -- the API binds it
-    -- rather than reintroducing the split through the environment.
+    cannot read, the probe must still run under the tenant the API verifies for
+    that same credential rather than reintroducing the split.
     """
-    from delivery_toolchain.e2e import check_live_e2e_gate as gate
-
     monkeypatch.setenv("ODP_SCHEDULED_INGESTION_TENANT_ID", DEPLOYMENT_TENANT)
     monkeypatch.setenv("ODP_TENANT_ID", DEPLOYMENT_TENANT)
 
-    body = gate._enqueue_body(_gate_config(), "gate-probe-1")
+    checks, driver = _run_worker_probe(
+        bundle, headers=OPERATOR_HEADERS, operator_tenant=operator_tenant
+    )
 
-    assert "tenant_id" not in body["payload"]
-    assert body["payload"]["provider_id"] == PROVIDER_ID
-    assert body["job_type"] == gate.WORKER_PROBE_JOB_TYPE
+    assert checks and all(checks.values()), checks
+    assert driver.calls == 1
+    jobs = _queued_jobs(bundle)
+    assert [(job.job_type, job.payload) for job in jobs] == [
+        ("store-ops-materialize", {"tenant_id": OPERATOR_TENANT})
+    ]
+    assert jobs[0].status is JobStatus.SUCCEEDED
 
 
-def test_gate_still_sends_an_explicit_operator_tenant(monkeypatch) -> None:
-    """An explicit ``--operator-tenant`` is asserted, not silently dropped."""
-    from delivery_toolchain.e2e import check_live_e2e_gate as gate
+@pytest.mark.parametrize(
+    ("headers", "operator_tenant"),
+    [
+        (OPERATOR_HEADERS, DEPLOYMENT_TENANT),
+        (_headers(tenant=None), ""),
+        ({}, ""),
+    ],
+)
+def test_gate_probe_is_refused_before_enqueue_without_a_matching_tenant(
+    bundle, headers, operator_tenant
+) -> None:
+    """A stale ``--operator-tenant`` or an unscoped credential never enqueues."""
+    checks, driver = _run_worker_probe(
+        bundle, headers=headers, operator_tenant=operator_tenant
+    )
 
-    monkeypatch.setenv("ODP_SCHEDULED_INGESTION_TENANT_ID", DEPLOYMENT_TENANT)
-
-    body = gate._enqueue_body(_gate_config(operator_tenant=OPERATOR_TENANT), "gate-probe-1")
-
-    assert body["payload"]["tenant_id"] == OPERATOR_TENANT
+    assert checks == {"worker:probe_tenant": False}
+    assert driver.calls == 0
+    assert _queued_jobs(bundle) == []

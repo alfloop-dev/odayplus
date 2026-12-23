@@ -5295,11 +5295,14 @@ def make_live_rehearsal_executor(
         The worker job runs ``--max-jobs 1 --require-job`` and nothing earlier
         in the rehearsal enqueues (the scheduler trigger stays paused), so an
         empty queue must fail it. The stage therefore puts the live gate's
-        provider-disabled ``external-fetch`` probe on the queue through the
-        release API itself. Enqueue, idempotent replay, terminal state and
-        audit receipts are judged by the gate's own ``_check_worker_and_audit``;
-        the drain is the worker job with its Terraform args unchanged, so the
-        job still fails when it claims nothing.
+        ``store-ops-materialize`` probe on the queue through the release API
+        itself, for the release tenant its own smoke credential resolves to.
+        That is the idempotent job the next stage's scheduler run enqueues for
+        the same tenant anyway, so running it once earlier changes nothing for
+        later stages, and it needs no external provider. Enqueue, idempotent
+        replay, terminal state and audit receipts are judged by the gate's own
+        ``_check_worker_and_audit``; the drain is the worker job with its
+        Terraform args unchanged, so the job still fails when it claims nothing.
         """
 
         gate = _live_e2e_gate()
