@@ -871,6 +871,21 @@ def test_radar_shows_four_photo_states_and_serves_only_a_usable_photo(
     assert radar.content(listing_id, JPEG_A).status_code == content_status
 
 
+def test_radar_stops_serving_a_photo_once_its_source_is_quarantined(radar: _Radar) -> None:
+    intake_id = radar.submit(1, [radar.photo(JPEG_A)])
+    listing_id = radar.write(intake_id, "decide", action="create")["matchResult"]["targetListingId"]
+    assert radar.content(listing_id, JPEG_A).status_code == 200
+
+    radar.write(intake_id, "decide", action="quarantine")
+    radar.reopen()
+
+    history = radar.history(listing_id)
+    assert [row["status"] for row in history["photos"]["history"]] == ["HAS_PHOTO", "INVALIDATED"]
+    assert history["photos"]["current"]["reason"] == "PHOTO_SOURCE_WITHDRAWN"
+    assert [row["changeKind"] for row in history["versions"]] == ["CREATED", "SOURCE_WITHDRAWN"]
+    assert radar.content(listing_id, JPEG_A).status_code == 404
+
+
 def test_radar_photo_and_history_of_another_tenant_are_not_readable(radar: _Radar) -> None:
     listing_id = radar.create(1, [radar.photo(JPEG_A)])
     own_missing = radar.client.get(f"/network-listings/listings/{RADAR_STAFF}/history")

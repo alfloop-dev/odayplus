@@ -25,6 +25,8 @@ Status rules:
 - A correction counts only once a decision published it. When the values of an
   older version can no longer be proven (its intake was retried afterwards),
   the version says so instead of showing the newer values.
+- Quarantining or rejecting the intake whose photos are current withdraws that
+  source: its photos become invalidated, and older ones do not return.
 
 Reads require an authenticated principal in the listing's tenant and go
 through the shared fail-closed ``check_tenant_isolation`` guard. Role
@@ -475,14 +477,27 @@ def _operator_history(
             continue
         for position, event in enumerate(intake.get("auditEvents") or ()):
             kind = str(event.get("action") or "").removeprefix("intake.decide.")
-            if (kind in {"create", "revise", "duplicate"}
+            if (kind in {"create", "revise", "duplicate", "quarantine", "reject"}
                     and (event.get("metadata") or {}).get("targetListingId") == listing_id):
                 decisions.append((_instant(event.get("occurredAt")), kind != "create", intake, position, event, kind))
     # Decision times are recorded per second; a listing's creation still comes first.
     decisions.sort(key=lambda row: row[:2])
 
     entries, versions, known, published = [], [], {}, set()
+    source = None  # the intake whose photo field is the listing's current one
     for at, _, intake, position, event, kind in decisions:
+        if kind in {"quarantine", "reject"}:
+            if source is not intake:
+                continue
+            source, last = None, entries[-1]
+            withdrawn = replace(last.version, kind=PhotoVersionKind.SOURCE_SNAPSHOT,
+                                audit_event_id=_text(event.get("id"), "audit_event_id"))
+            entries.append(replace(last, version=withdrawn, recorded_at=at, photos=tuple(
+                replace(photo, disposition=PhotoDisposition.INVALIDATED, reason="PHOTO_SOURCE_WITHDRAWN")
+                if photo.disposition is PhotoDisposition.USABLE else photo for photo in last.photos)))
+            versions.append(ListingVersion(withdrawn, at, "SOURCE_WITHDRAWN"))
+            continue
+        recorded_before = len(entries)
         decided = _decided_values(intake, position)
         values, refs = decided or ({}, {})
         # The snapshot a later retry captured is not the one this decision used.
@@ -510,6 +525,8 @@ def _operator_history(
                 "field_classification": "CONFIDENTIAL", "corrected_value": values[PHOTO_FIELD_PATH],
                 "after_effective_value": values[PHOTO_FIELD_PATH], "reviewed_at": at,
             }))
+        if len(entries) > recorded_before:
+            source = intake
 
         changes = []
         applied = (event.get("metadata") or {}).get("beforeAfter") or {}

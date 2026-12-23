@@ -510,6 +510,23 @@ def test_confirmed_duplicate_adds_its_own_source_photo_without_changing_values()
                                ("DUPLICATE_CONFIRMED", [])]
 
 
+@pytest.mark.parametrize("kind", ["quarantine", "reject"])
+def test_withdrawing_the_current_source_invalidates_its_photo_without_reviving_an_older_one(kind: str) -> None:
+    first = _operator_intake([_photo(SHA_A)], _decided("AUD-1", "1"), _decided("AUD-4", "4", kind))
+    second = _operator_intake([_photo(SHA_B)], _decided("AUD-2", "2", "revise"), _decided("AUD-3", "3", kind),
+                              snapshotId=SNAPSHOT_2)
+
+    current = _persisted(intakes=[first, second]).current(_principal(), TENANT_A, LISTING)
+    superseded = {**second, "auditEvents": second["auditEvents"][:1]}
+    unaffected = _persisted(intakes=[first, superseded]).current(_principal(), TENANT_A, LISTING)
+
+    assert (current.status, current.reason, current.photos) == (
+        PhotoStatus.INVALIDATED, "PHOTO_SOURCE_WITHDRAWN", ())
+    assert (current.version.source_snapshot_id, current.version.audit_event_id) == (SNAPSHOT_2, "AUD-3")
+    # Withdrawing an already superseded source leaves the current photo alone.
+    assert (unaffected.status, unaffected.photos[0].content_sha256) == (PhotoStatus.HAS_PHOTO, SHA_B)
+
+
 def test_archive_and_merge_appear_as_status_changes_without_naming_the_other_listing() -> None:
     model = _persisted(audit_events=[
         {"id": "AUD-NET-1", "occurredAt": "2026-12-05T00:00:00Z", "action": "listing.merge", "targetId": OTHER_LISTING,

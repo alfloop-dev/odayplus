@@ -80,6 +80,7 @@ const KNOWN_REASON_LABEL: Record<string, string> = {
   PHOTO_REFERENCE_INCOMPLETE: "照片參照不完整",
   PHOTO_REJECTED: "照片已拒用",
   PHOTO_INVALIDATED: "照片已失效",
+  PHOTO_SOURCE_WITHDRAWN: "照片來源已隔離或拒絕",
   PHOTO_VALUE_INVALID: "照片欄位格式無法讀取",
   PHOTO_DISPOSITION_UNKNOWN: "照片使用狀態無法辨識",
   PHOTO_FIELD_MASKED: "照片欄位受限，未顯示",
@@ -407,7 +408,7 @@ const FIELD_LABEL: Record<string, string> = {
 const CHANGE_LABEL: Record<string, string> = {
   CREATED: "建立物件", CONTENT_CHANGED: "內容更新", STATUS_CHANGED: "狀態變更", CORRECTED: "人工更正",
   RELISTED: "重新上架", IDENTITY_REBOUND: "身分重新綁定", DUPLICATE_CONFIRMED: "確認為同一物件",
-  ARCHIVED: "封存", MERGED: "併入其他物件",
+  SOURCE_WITHDRAWN: "來源撤回", ARCHIVED: "封存", MERGED: "併入其他物件",
 };
 const SOURCE_STATUS_LABEL: Record<string, string> = { active: "上架", inactive: "下架", removed: "下架" };
 
