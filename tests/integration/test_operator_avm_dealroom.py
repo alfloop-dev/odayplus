@@ -817,7 +817,7 @@ def test_attachment_lifecycle_versioning_restart_revocation_expiry_and_integrity
             json={
                 "expectedVersion": detail["expectedVersion"],
                 "documentId": "lease",
-                "filename": "lease_v1.pdf",
+                "filename": "租約 v1.pdf",
                 "contentType": "application/pdf",
                 "dataBase64": base64.b64encode(payload_v1).decode(),
                 "reason": "Upload original lease v1",
@@ -854,6 +854,7 @@ def test_attachment_lifecycle_versioning_restart_revocation_expiry_and_integrity
         assert dl1.status_code == 200, dl1.text
         assert dl1.content == payload_v1
         assert dl1.headers["X-Content-SHA256"] == sha_v1
+        assert dl1.headers["Content-Disposition"] == "attachment; filename*=UTF-8''%E7%A7%9F%E7%B4%84%20v1.pdf"
         assert dl1.headers["ETag"] == f'"{sha_v1}:v1"'
         dl_event = case.audit.get_event(dl1.headers["X-AVM-Download-Audit-Id"], tenant_id=TENANT)
         assert dl_event.event_type == "avm.attachment_downloaded.v1"

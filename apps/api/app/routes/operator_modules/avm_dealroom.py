@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 import re
 from typing import Any, Literal
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
@@ -205,7 +206,7 @@ def create_avm_dealroom_router(*, factory, require_view, require_create, require
         actual_actor(request, expected_actor)
         row = factory(request).download_attachment(case_id, file_id, version=version)
         return Response(content=row["content"], media_type=row["contentType"],
-            headers={"Content-Disposition": f'attachment; filename="{row["filename"]}"',
+            headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(row['filename'], safe='')}",
                      "X-Content-SHA256": row["sha256"],
                      "ETag": f'"{row["sha256"]}:v{row["version"]}"',
                      "X-AVM-Download-Audit-Id": row["auditEventId"],

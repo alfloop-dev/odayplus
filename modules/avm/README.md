@@ -63,5 +63,3 @@ engineering/SQLite evidence, not production-model or remote UAT evidence.
 
 Browser checks: `npm run typecheck --workspace=@oday-plus/web` and
 `npm run test --workspace=@oday-plus/web -- features/operator/avm/reportExport.test.ts features/operator/__tests__/AVMDealRoomWorkspace.test.tsx`.
-The helper environment initially lacks `tsc` and `vitest` (exit 127); these checks
-must pass in a dependency-provisioned environment before review acceptance.
