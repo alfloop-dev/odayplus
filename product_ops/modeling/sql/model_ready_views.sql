@@ -724,53 +724,47 @@ WITH mature_daily AS (
     FROM model_ready.forecast_store_days
     WHERE calendar_timezone = 'UTC'
 ),
+causal_window AS (
+    -- Rows are unique per tenant/store/date, so each frame below is a calendar
+    -- range of prior days, not a row count: a missing day stays missing.
+    SELECT
+        daily.*,
+        max(daily_net_revenue) OVER (
+            store_history RANGE BETWEEN '1 day' PRECEDING AND '1 day' PRECEDING
+        ) AS revenue_lag_1,
+        max(daily_net_revenue) OVER (
+            store_history RANGE BETWEEN '7 days' PRECEDING AND '7 days' PRECEDING
+        ) AS revenue_lag_7,
+        avg(daily_net_revenue) OVER (
+            store_history RANGE BETWEEN '7 days' PRECEDING AND '1 day' PRECEDING
+        ) AS rolling_mean_7,
+        avg(daily_net_revenue) OVER prior_28_days AS rolling_mean_28,
+        (count(*) OVER prior_28_days)::integer AS prior_day_count_28,
+        (count(*) FILTER (WHERE lineage_complete AND source_run_complete)
+            OVER prior_28_days)::integer AS prior_complete_day_count_28,
+        max(label_maturity_time) OVER prior_28_days AS prior_feature_maturity_time,
+        -- Same comma-safe UUID encoding as forecast_store_days: a window
+        -- aggregate cannot be DISTINCT, so the IDs are deduplicated below.
+        string_agg(array_to_string(source_snapshot_ids, ','), ',') OVER (
+            store_history RANGE BETWEEN '28 days' PRECEDING AND CURRENT ROW
+        ) AS encoded_window_snapshot_ids
+    FROM mature_daily AS daily
+    WINDOW
+        store_history AS (PARTITION BY tenant_id, store_id ORDER BY date),
+        prior_28_days AS (
+            store_history RANGE BETWEEN '28 days' PRECEDING AND '1 day' PRECEDING
+        )
+),
 point_in_time AS (
     SELECT
-        target.*,
-        causal.revenue_lag_1,
-        causal.revenue_lag_7,
-        causal.rolling_mean_7,
-        causal.rolling_mean_28,
-        causal.prior_day_count_28,
-        causal.prior_complete_day_count_28,
-        causal.prior_feature_maturity_time,
+        causal_window.*,
         lineage_window.source_snapshot_ids AS lineage_window_snapshot_ids
-    FROM mature_daily AS target
-    LEFT JOIN LATERAL (
-        SELECT
-            max(prior.daily_net_revenue)
-                FILTER (WHERE prior.date = target.date - 1) AS revenue_lag_1,
-            max(prior.daily_net_revenue)
-                FILTER (WHERE prior.date = target.date - 7) AS revenue_lag_7,
-            avg(prior.daily_net_revenue)
-                FILTER (WHERE prior.date >= target.date - 7) AS rolling_mean_7,
-            avg(prior.daily_net_revenue) AS rolling_mean_28,
-            count(*)::integer AS prior_day_count_28,
-            count(*) FILTER (
-                WHERE prior.lineage_complete AND prior.source_run_complete
-            )::integer AS prior_complete_day_count_28,
-            max(prior.label_maturity_time) AS prior_feature_maturity_time
-        FROM mature_daily AS prior
-        WHERE prior.tenant_id = target.tenant_id
-          AND prior.store_id = target.store_id
-          AND prior.date >= target.date - 28
-          AND prior.date < target.date
-    ) AS causal ON TRUE
+    FROM causal_window
     LEFT JOIN LATERAL (
         SELECT array_agg(DISTINCT snapshot_id ORDER BY snapshot_id)
             AS source_snapshot_ids
-        FROM (
-            SELECT unnest(coalesce(target.source_snapshot_ids, ARRAY[]::text[]))
-                AS snapshot_id
-            UNION ALL
-            SELECT unnest(coalesce(prior.source_snapshot_ids, ARRAY[]::text[]))
-                AS snapshot_id
-            FROM mature_daily AS prior
-            WHERE prior.tenant_id = target.tenant_id
-              AND prior.store_id = target.store_id
-              AND prior.date >= target.date - 28
-              AND prior.date < target.date
-        ) AS lineage_ids
+        FROM unnest(string_to_array(causal_window.encoded_window_snapshot_ids, ','))
+            AS lineage(snapshot_id)
     ) AS lineage_window ON TRUE
 )
 SELECT

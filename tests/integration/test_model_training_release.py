@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import tomllib
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -532,10 +534,23 @@ def test_model_ready_sql_is_real_causal_and_activates_supported_outcomes() -> No
     assert "inner join core.stores as store" in lowered
     assert "data_plane.canonical_lineage" in lowered
     assert "txn.transaction_status = 'succeeded'" in lowered
-    assert "prior.date < target.date" in lowered
-    assert "prior.date >= target.date - 28" in lowered
-    assert "target.date - 1" in lowered
-    assert "target.date - 7" in lowered
+    # Every feature frame is a date range ending the day before the target; the
+    # daily history is read once, never re-joined to itself per target row.
+    forecast_view = lowered.split("create or replace view model_ready.forecast_training_view as", 1)[
+        1
+    ].split("comment on view", 1)[0]
+    assert "partition by tenant_id, store_id order by date" in forecast_view
+    assert sorted(re.findall(r"range between (.+? preceding) and (.+?)\s*\)", forecast_view)) == [
+        ("'1 day' preceding", "'1 day' preceding"),
+        ("'28 days' preceding", "'1 day' preceding"),
+        ("'28 days' preceding", "current row"),
+        ("'7 days' preceding", "'1 day' preceding"),
+        ("'7 days' preceding", "'7 days' preceding"),
+    ]
+    assert "rows between" not in forecast_view
+    assert re.findall(r"(?:from|join) (?!lateral)([\w.]+)", forecast_view) == [
+        "model_ready.forecast_store_days", "mature_daily", "causal_window", "unnest", "point_in_time",
+    ]
     assert "daily_net_revenue" in lowered
     assert "feature_snapshot_time" in lowered
     assert "prediction_origin_time" in lowered
@@ -643,7 +658,7 @@ def test_model_ready_view_installer_preflights_and_applies_one_sql_transaction()
     assert result["forecast"]["view_version"] == "forecast-training-view-v3"
     assert result["listing_property_avm"]["view_version"] == "listing-property-valuation-view-v2"
     assert result["optional_outcome_models_trainable"]["listing_property_avm"] is False
-    assert len(result["sql_sha256"]) == 64
+    assert result["sql_sha256"] == hashlib.sha256(MODEL_READY_SQL_PATH.read_bytes()).hexdigest()
     assert set(result["active_contracts"]) == {
         "model_ready.forecast_training_view",
         "model_ready.candidate_site_view",
