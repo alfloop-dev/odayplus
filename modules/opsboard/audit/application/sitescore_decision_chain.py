@@ -51,6 +51,35 @@ def _interval(value) -> dict:
     return {"p10": value.p10, "p50": value.p50, "p90": value.p90}
 
 
+def _recorded_payback(report: SiteScoreReport) -> tuple[dict | None, float | None]:
+    """Return the chain's probabilistic payback pair for three report formats.
+
+    Legacy reports carry a P10/P50/P90 payback interval with its P50 scalar.
+    SiteEconomics reports carry only the deterministic base scenario months
+    (bound to the recorded economics document), or none when the scenario is
+    right-censored inside the horizon or unavailable. Base scenario months are
+    not a probability quantile, so they never enter ``payback_p50_months``;
+    the report digest still binds them. A mixed pair matching neither format
+    is rejected.
+    """
+    months = report.payback_p50_months
+    if report.payback_period is not None:
+        payback = _interval(report.payback_period)
+        if not _finite(months):
+            raise _missing("recorded_prediction_shape")
+        return payback, months
+    if months is None:
+        return None, None
+    economics = getattr(report, "economics_assessment", None)
+    metrics = economics.get("metrics") if isinstance(economics, dict) else None
+    simple = metrics.get("simple_payback") if isinstance(metrics, dict) else None
+    if (not isinstance(economics, dict) or economics.get("status") != "available"
+            or not isinstance(simple, dict) or simple.get("is_censored") is not False
+            or not _finite(months) or simple.get("payback_months") != months):
+        raise _missing("recorded_prediction_shape")
+    return None, None
+
+
 def _actor(value: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise _missing("recorded_chain_actor")
@@ -269,18 +298,15 @@ class SiteScoreRecordedDecisionChainReader:
             if not isinstance(report, SiteScoreReport) or sha256_hex(report.to_dict()) != source.report_sha256:
                 raise _missing("recorded_chain_report_binding")
             intervals = {key: _interval(report.horizons[key]) for key in ("m1", "m3", "m6", "m12")}
-            payback = _interval(report.payback_period) if report.payback_period is not None else None
+            payback, payback_p50_months = _recorded_payback(report)
             # Abstention/legacy unknown is absence, never measured 0 or 100%.
             confidence = report.confidence if report.confidence_status == "measured" else None
             if confidence is not None and (not _finite(confidence) or not 0 <= confidence <= 1):
                 raise _missing("recorded_prediction_confidence")
-            if ((report.payback_p50_months is None) != (payback is None)
-                    or (report.payback_p50_months is not None and not _finite(report.payback_p50_months))):
-                raise _missing("recorded_prediction_shape")
             prediction = {"status": "recorded", "report_id": source.report_id,
                 "report_version": source.report_version, "report_sha256": source.report_sha256,
                 "intervals": intervals, "payback_period": payback,
-                "payback_p50_months": report.payback_p50_months, "confidence": confidence,
+                "payback_p50_months": payback_p50_months, "confidence": confidence,
                 "confidence_status": report.confidence_status, "model_reference": source.recorded_model_reference,
                 "feature_reference": source.recorded_feature_reference,
                 "feature_snapshot_time": _time(report.feature_snapshot_time),
