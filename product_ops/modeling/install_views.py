@@ -93,6 +93,7 @@ REQUIRED_PREREQUISITE_COLUMNS: Mapping[str, tuple[str, ...]] = {
         "partition_complete",
         "resumed_from",
         "final_cursor",
+        "source_checksum",
         "window_start",
         "window_end",
         "started_at",

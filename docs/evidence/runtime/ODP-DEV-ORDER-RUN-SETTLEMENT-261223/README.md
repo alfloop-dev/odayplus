@@ -41,7 +41,7 @@
 
 1. 重讀必須從頭開始、讀到結尾、對帳成功、無隔離，且晚於原 run。RUNNING 的 run 必須比重讀早 24 小時以上。
 2. 原 run 寫入過的每一筆，都要以相同內容出現在重讀中。
-3. RECONCILIATION_FAILED 還要能重現原 run 自己記錄的來源 checksum。
+3. RECONCILIATION_FAILED 還要能重現原 run 自己記錄的來源 checksum。view 每次讀取都會重新比對，任一邊改變即失效。
 4. 核准人、紀錄人、理由、佐證、核准時間都必填，核准人與紀錄人不得相同。
 5. 紀錄寫入 `model_ready.order_run_settlement_approvals`。是否結清仍只由 `model_ready.order_run_settlements` 判定；它不接受時整筆紀錄回滾。
 
@@ -216,8 +216,18 @@ SELECT count(*) FILTER (WHERE is_training_eligible), count(*) FROM model_ready.f
 - **dev 未寫入、未讀回。** 5 筆 run 的內容是否能重現，只有在 dev 執行時才知道；本機測試用合成內容證明判定邏輯。
 - 每日餵送修正的 PR 尚未開立（見第 5 節 A）。該分支已在本機驗證，60 天匯出正常；細節在 `daily-feed-pr-body.md`。
 - `d665b471` 的 145 筆尚未還原。
-- 2026-12-20 的 diagnose 在查 view 約 20 分鐘後被取消。本機 372 筆 run 時結清 view 約 3.6 秒，修改前同資料約 3.4 秒；dev 規模下的 Forecast view 時間未量測。
+- 2026-12-20 的 diagnose 在查 view 約 20 分鐘後被取消。dev 規模下的 Forecast view 時間未量測。結清 view 本身的本機量測見下表。
 - 不使用 PR #1847。
+
+查詢成本（本機 PostgreSQL 16.9，秒）。第一版 `dc25b8de8e` 在缺少統計資訊時會選到很慢的計畫；現在核准與一般 run 分成兩支，SiteScore／HeatZone 只在遇到未成功的 run 時才查結清 view：
+
+| 量測 | 修改前 `a163a0799d` | 第一版 `dc25b8de8e` | 本版 |
+|---|---:|---:|---:|
+| 結清 view，dev 清單加計畫共 372 筆 run、無統計資訊，首次查詢 | 3.3 | 32.6 | 2.5 |
+| 同上，`ANALYZE` 後 | 2.4 | 2.6 | 2.5 |
+| geo view 4 個最慢測試，關閉 autovacuum 與 JIT | 82.7 | 479.4 | 105.8 |
+
+最後一列本版多出的時間來自新增的第 8 項情境；拿掉它後，該測試為 31.3 秒，修改前為 30.9 秒。沒有核准紀錄時，本版 view 與修改前逐列相同。
 
 ## 9. 測試對照
 

@@ -517,10 +517,16 @@ def test_running_quarantined_or_uncovered_runs_stay_unsettled(plane: Plane, caps
 
 
 def test_a_settlement_ends_when_the_run_or_its_proof_changes(plane: Plane) -> None:
+    import psycopg
+
     for offset in range(12):
         plane.order(offset)
     run = _running(plane, _window(0, 6), limit=3)
     assert plane.settle(run, 0, 6) == 0
+    # Its legacy label names one day more than the reread covers, so only the
+    # reproduced checksum settles this run.
+    replay = _failed_reconciliation(plane, _window(6, 12), valid=6, days_ago=9)
+    assert plane.settle(replay, 6, 12) == 0
     assert plane.unsettled() == set()
     late = (
         "INSERT INTO data_plane.canonical_lineage (source_snapshot_id, source_kind, source_id, "
@@ -538,13 +544,25 @@ def test_a_settlement_ends_when_the_run_or_its_proof_changes(plane: Plane) -> No
          "reread_snapshot_ids[2:] WHERE run_id = %s", run),
         ("UPDATE data_plane.ingestion_runs SET reconciled = FALSE WHERE run_id = (SELECT "
          "completion_run_id FROM model_ready.order_run_settlement_approvals WHERE run_id = %s)", run),
+        # The checksum approved as reproduced is not, or no longer, the run's own.
+        ("UPDATE data_plane.ingestion_runs SET source_checksum = repeat('f', 64) WHERE run_id = %s", replay),
+        ("UPDATE data_plane.ingestion_runs SET source_checksum = NULL WHERE run_id = %s", replay),
+        ("UPDATE model_ready.order_run_settlement_approvals SET reproduced_source_checksum = "
+         "repeat('f', 64) WHERE run_id = %s", replay),
     )
     for statement, value in changes:
         with plane.connect() as connection, connection.transaction(force_rollback=True):
             connection.execute(statement, (value,))
             assert connection.execute(
-                "SELECT count(*) FROM model_ready.order_run_settlements WHERE run_id = %s", (run,)
+                "SELECT count(*) FROM model_ready.order_run_settlements WHERE run_id = %s", (value,)
             ).fetchone() == (0,)
+    assert plane.unsettled() == set()
+    # A NULL member would keep the reread's size right while hiding a gap.
+    with pytest.raises(psycopg.errors.CheckViolation, match="reread_snapshot_ids"):
+        plane.sql(
+            "UPDATE model_ready.order_run_settlement_approvals SET reread_snapshot_ids = "
+            "reread_snapshot_ids[2:] || NULL::uuid WHERE run_id = %s", run,
+        )
     assert plane.unsettled() == set()
 
 
