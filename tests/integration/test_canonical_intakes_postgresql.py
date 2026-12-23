@@ -22,6 +22,9 @@ from shared.infrastructure.persistence.assisted_listing_intake import DurableAss
 from shared.infrastructure.persistence.factory import PersistenceBundle
 from tests.intake_workflow_fixture import SyntheticIntakeWorkflowPolicy
 from tests.integration.test_assisted_listing_identity import canonical_graph as canonical_graph
+from tests.integration.test_operator_intake_workflow_postgresql import (
+    bridge_database as bridge_database,
+)
 
 pytestmark = pytest.mark.requires_live_env
 
@@ -2621,3 +2624,91 @@ def test_processing_evidence_freshness_follows_the_reading_account(canonical_gra
     caller["principal"] = first
     _, verdicts = _snapshot_freshness(client, mine["intake_id"])
     assert {key: v["freshness"]["verdict"] for key, v in verdicts.items()} == {my_snapshots[0]: "FRESH"}
+
+
+@pytest.fixture(params=["legacy", "native"])
+def queued_score(request, tmp_path, monkeypatch):
+    """One approved score, queued on a registry that predates the freshness patch."""
+    from tests.integration import test_intake_score_delivery_postgresql as delivery
+    from tests.integration import test_operator_intake_promotion_postgresql as promotion
+
+    # Deliberately non-secret, local synthetic material; never production config.
+    monkeypatch.setenv("ODP_INTAKE_SCORE_ATTEMPT_SIGNING_KEY", "synthetic-local-score-freshness-test-key")
+    monkeypatch.setenv("ODP_INTAKE_SCORE_RETRY_POLICY_JSON", json.dumps({
+        "policy_id": "synthetic-local-score-retry-v1", "version": 1,
+        "max_attempts": 5, "backoff_seconds": [10, 30, 120, 600]}))
+    if request.param == "legacy":
+        db = request.getfixturevalue("bridge_database")
+        bundle, claim = delivery._bundle(db, monkeypatch), delivery._claim
+    else:
+        db = request.getfixturevalue("intake_db")
+        bundle, claim = promotion._native_bundle(db, tmp_path / "synthetic-freshness-worm"), promotion._claim_native_score_job
+    try:
+        with db.connect() as connection:
+            assert connection.execute("SELECT count(*) FROM information_schema.columns WHERE table_schema='intake' "
+                "AND table_name='source_registry' AND column_name LIKE 'freshness%'").fetchone() == (0,)
+        if request.param == "legacy":
+            _, _, receipt = delivery._approved_score(db, bundle, delivery._promotion_client(bundle), retrieved=True)
+        else:
+            _, receipt = delivery._approve_native_score(db, bundle, retrieved=True)
+        job_id = receipt["site_score_job_id"]
+        yield SimpleNamespace(db=db, bundle=bundle, claim=lambda: claim(bundle, job_id),
+            job=lambda: delivery._physical(db, job_id))
+    finally:
+        bundle.engine.close()
+
+
+def _update_registry(score, assignment, *values):
+    source_id = score.job()["payload"]["admission"]["source_id"]
+    with score.db.connect() as connection:
+        changed = connection.execute(f"UPDATE intake.source_registry SET {assignment} WHERE source_id=%s",
+            (*values, source_id))
+        assert changed.rowcount == 1
+
+
+@pytest.mark.parametrize("timing", ["queued", "during_inference"])
+@pytest.mark.parametrize("change", ["migration", "policy"])
+def test_freshness_patch_and_policy_do_not_invalidate_scores_in_flight(queued_score, change, timing):
+    from modules.sitescore.application.intake_score_worker import handle_intake_score
+    from modules.sitescore.tests.test_sitescore_production_runtime import RecordingRuntime
+
+    def apply_change():
+        if change == "migration":
+            _apply_freshness_patch(queued_score.db)
+        else:
+            _update_registry(queued_score, "freshness_policy_version=%s,freshness_max_age_seconds=%s",
+                "daily-listing-v1", 86_400)
+
+    class ChangingRuntime(RecordingRuntime):
+        def infer(self, **kwargs):
+            result = super().infer(**kwargs)
+            if timing == "during_inference":
+                apply_change()
+            return result
+
+    if change == "policy":
+        _apply_freshness_patch(queued_score.db)
+    if timing == "queued":
+        apply_change()
+    runtime = ChangingRuntime()
+    handle_intake_score(queued_score.claim(), queued_score.bundle, model_runtime=runtime)
+    current = queued_score.job()
+    assert (current["status"], current["last_error"], len(runtime.calls)) == ("SUCCEEDED", None, 1)
+
+
+@pytest.mark.parametrize("assignment,value", [
+    ("legal_approval_ref=%s", "synthetic-replaced-legal"),
+    ("license_approval_ref=%s", "synthetic-replaced-license"),
+    ("allowed_hosts=%s", ["replaced.example.invalid"]),
+])
+def test_other_registry_changes_without_a_version_still_refuse_queued_scores(queued_score, assignment, value):
+    from modules.sitescore.application.intake_score_worker import handle_intake_score
+    from modules.sitescore.tests.test_sitescore_production_runtime import RecordingRuntime
+
+    _apply_freshness_patch(queued_score.db)
+    _update_registry(queued_score, assignment, value)
+    runtime = RecordingRuntime()
+    handle_intake_score(queued_score.claim(), queued_score.bundle, model_runtime=runtime)
+    current = queued_score.job()
+    assert current["status"] == "FAILED" and runtime.calls == []
+    assert "SITESCORE_ADMISSION_CHANGED" in json.dumps(current["last_error"])

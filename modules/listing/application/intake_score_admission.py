@@ -13,6 +13,10 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
+from modules.listing.application.native_intake_source_freshness import (
+    SOURCE_FRESHNESS_POLICY_FIELDS,
+)
+
 
 def _deny(code: str) -> None:
     # Imported when called to keep delivery/admission composition acyclic.
@@ -54,6 +58,15 @@ def _nonempty(value: Any) -> bool:
 
 def _row_hash(row: dict[str, Any]) -> str:
     return hashlib.sha256(json.dumps(row, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
+
+
+def _source_policy_hash(policy: dict[str, Any]) -> str:
+    """Pin every registry column except the display-only freshness policy.
+
+    Freshness grants or revokes no access, so adding or setting those columns
+    must not invalidate queued scores. Any other column still does.
+    """
+    return _row_hash({key: value for key, value in policy.items() if key not in SOURCE_FRESHNESS_POLICY_FIELDS})
 
 
 def _json_field(value: Any, expected_type: type, code: str) -> Any:
@@ -135,7 +148,7 @@ def validate_score_admission(engine: Any, intake: dict[str, Any], candidate: Any
 
     admission = {
         "source_id": source_id, "source_policy_version": policy_version,
-        "source_policy_sha256": _row_hash(policy), "source_snapshot_metadata_sha256": _row_hash(snapshot),
+        "source_policy_sha256": _source_policy_hash(policy), "source_snapshot_metadata_sha256": _row_hash(snapshot),
         "retrieval_mode": policy["retrieval_mode"],
         "legal_approval_ref": policy["legal_approval_ref"], "license_approval_ref": policy["license_approval_ref"],
         "review_expires_at": expiry.isoformat(),
