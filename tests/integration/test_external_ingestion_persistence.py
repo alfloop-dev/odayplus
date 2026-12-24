@@ -1,125 +1,185 @@
-"""Closed-loop external-data ingestion persistence (ODP-FLOW-001).
+"""Read-back of the external-data ingestion history (ODP-FLOW-001).
 
-Acceptance covered:
-- scheduled and manual ingestion persist canonical outputs;
-- DQ quarantine, lineage, and freshness are queryable;
-- API reads persisted run state (not a hardcoded fixture);
-- idempotent retry rejection and audit trail hold, including across a
-  simulated process restart on the durable backend.
+odayplus no longer ingests external sources, so every run here is written
+straight to the store, as the retired ingestion left it. Acceptance covered:
+
+- a stored run, its lineage and its quarantine are queryable, also after a
+  process restart on the durable backend;
+- a tenant only ever reads its own runs, and a failing store is an error rather
+  than an empty or a foreign answer;
+- freshness is never derived from that history.
 """
 
 from __future__ import annotations
 
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 
 from apps.api.oday_api.main import create_app
-from modules.external_data.application.ingestion_service import ExternalIngestionService
-from modules.external_data.application.ingestion_store import InMemoryIngestionRunStore
+from modules.external_data.application.ingestion_store import (
+    IngestionRunRecord,
+    LineageRecord,
+    QuarantineRecord,
+)
 from modules.external_data.connectors import ExternalProviderMode, ProviderValidationResult
-from modules.external_data.providers import ListingPartnerFeedProvider
-from modules.external_data.workers.scheduled_fetch import ExternalFetchJobSpec
-from shared.audit.events import InMemoryAuditLog
-from shared.infrastructure.persistence.factory import _durable_bundle
+from modules.external_data.workers.scheduled_fetch import SourceFreshnessEvidence
+from shared.infrastructure.persistence.factory import _durable_bundle, build_persistence
 from tests.integration._authz import EXTERNAL_DATA_HEADERS
 
-WINDOW_START = "2026-06-28T08:00:00Z"
-WINDOW_END = "2026-06-28T09:00:00Z"
-
-_DUP_FIXTURE = (
-    Path(__file__).resolve().parents[1]
-    / "fixtures"
-    / "source_data"
-    / "external"
-    / "listing_raw_snapshot.duplicate.json"
-)
+WINDOW_START = datetime(2026, 6, 28, 8, 0, tzinfo=UTC)
+WINDOW_END = datetime(2026, 6, 28, 9, 0, tzinfo=UTC)
+TENANT = EXTERNAL_DATA_HEADERS["x-tenant-id"]
 
 
-@pytest.fixture(autouse=True)
-def _legacy_fetch_mode(monkeypatch):
-    """Pin this module to the arm it asserts on.
+def stored_run(
+    *,
+    run_id: str = "run-stored",
+    provider_id: str = "listing.partner_feed",
+    tenant_id: str = TENANT,
+    completed_at: datetime = WINDOW_END,
+    quarantine_reasons: tuple[str, ...] = (),
+    refusal: str = "",
+) -> IngestionRunRecord:
+    """A run as the retired ingestion stored it.
 
-    Every case below drives the legacy ingestion surface -- the manual
-    ``POST /external-data/ingestion-runs`` trigger, its persisted run state and
-    the freshness it derives from that state. ODP-XR-CUTOVER-ACTIVATE-002 moved
-    the deployment default to ``PLATFORM_PRIMARY``, where that trigger is 410
-    and freshness is served from the platform snapshot instead. The legacy arm
-    is still reachable (kill switch / explicit mode), so it still needs
-    coverage; it just has to name the mode it exercises rather than inherit it.
+    One accepted row, plus one quarantined row when ``quarantine_reasons`` is
+    given; or, with ``refusal``, a run that was blocked before any fetch.
     """
-    monkeypatch.setenv("ODAY_MARKET_DATA_FACADE_MODE", "LEGACY_ONLY")
 
+    def row(ordinal: int, reasons: tuple[str, ...] = ()) -> LineageRecord:
+        return LineageRecord(
+            contract_id="listing_raw_snapshot",
+            source_system=provider_id,
+            source_id=f"{provider_id}:{ordinal}",
+            source_record_id=f"SRC-{run_id}-{ordinal}",
+            canonical_target="canonical.listing",
+            mapping_id="listing.map.v1",
+            schema_version="1",
+            accepted=not reasons,
+            event_time=None,
+            observation_time=completed_at,
+            ingestion_time=completed_at,
+            quarantine_reasons=reasons,
+        )
 
-def _run_payload(**overrides):
-    body = {
-        "provider_id": "listing.partner_feed",
-        "schedule_id": "manual",
-        "window_start": WINDOW_START,
-        "window_end": WINDOW_END,
-    }
-    body.update(overrides)
-    return body
-
-
-# -- manual ingestion persists canonical outputs & is readable ---------------
-
-
-def test_manual_ingestion_persists_and_is_readable_via_api() -> None:
-    client = TestClient(create_app())
-
-    created = client.post(
-        "/external-data/ingestion-runs",
-        json=_run_payload(),
-        headers={**EXTERNAL_DATA_HEADERS, "Idempotency-Key": "flow-001-run-a"},
+    lineage: tuple[LineageRecord, ...] = ()
+    if not refusal:
+        lineage = (row(0),) + ((row(1, quarantine_reasons),) if quarantine_reasons else ())
+    quarantine = tuple(
+        QuarantineRecord(
+            source_system=item.source_system,
+            source_record_id=item.source_record_id,
+            canonical_target=item.canonical_target,
+            quarantine_reasons=item.quarantine_reasons,
+            issues=({"field": "source_listing_id", "message": "free text from the source"},),
+        )
+        for item in lineage
+        if not item.accepted
     )
-    assert created.status_code == 202
-    body = created.json()
-    assert body["created"] is True
-    assert body["status"] == "SUCCEEDED"
-    assert body["accepted_count"] == 2
-    assert body["canonical_snapshot_id"]
-    assert body["audit_event_id"]
-    run_id = body["run_id"]
+    snapshot = "" if refusal else f"snapshot-{run_id}"
+    data_status = "BLOCKED" if refusal else "FRESH"
+    return IngestionRunRecord(
+        run_id=run_id,
+        provider_id=provider_id,
+        schedule_id="hourly-listing",
+        trigger="scheduled",
+        idempotency_key=f"{provider_id}:hourly-listing:{run_id}",
+        status="FAILED" if refusal else "SUCCEEDED",
+        data_status=data_status,
+        window_start=completed_at - timedelta(hours=1),
+        window_end=completed_at,
+        started_at=completed_at,
+        completed_at=completed_at,
+        raw_snapshot_id=snapshot,
+        canonical_snapshot_id=snapshot,
+        source_snapshot_id=snapshot,
+        source_snapshot_ids=(snapshot,) if snapshot else (),
+        provider_observed_at=None if refusal else completed_at,
+        ingested_at=None if refusal else completed_at,
+        last_success_watermark_before=None,
+        last_success_watermark_after=None if refusal else completed_at,
+        correlation_id=f"corr-{run_id}",
+        accepted_count=len(lineage) - len(quarantine),
+        quarantined_count=len(quarantine),
+        total_count=len(lineage),
+        message=f"ExternalFetchProviderConfigurationError: {refusal}" if refusal else "",
+        alerts=({"reason_code": refusal, "message": "free text"},) if refusal else (),
+        lineage=lineage,
+        quarantine=quarantine,
+        tenant_id=tenant_id,
+        freshness=SourceFreshnessEvidence(
+            provider_id=provider_id,
+            source_snapshot_id=snapshot,
+            data_status=data_status,
+            provider_observed_at=None if refusal else completed_at,
+            ingested_at=None if refusal else completed_at,
+            freshness_sla_seconds=86_400,
+            correlation_id=f"corr-{run_id}",
+            quality_flags=("blocked",) if refusal else (),
+        ),
+    )
 
-    # Persisted run is retrievable by id, with lineage preserved.
-    detail = client.get(f"/external-data/ingestion-runs/{run_id}", headers=EXTERNAL_DATA_HEADERS)
-    assert detail.status_code == 200
-    detail_body = detail.json()
-    assert detail_body["run_id"] == run_id
-    assert len(detail_body["lineage"]) == 2
 
-    # And it shows up in the list endpoint.
-    listing = client.get("/external-data/ingestion-runs", headers=EXTERNAL_DATA_HEADERS)
-    assert listing.status_code == 200
-    assert listing.json()["count"] == 1
+# -- stored runs are readable ------------------------------------------------
 
 
-def test_freshness_reads_persisted_run_state(monkeypatch) -> None:
+def test_stored_run_lineage_and_quarantine_survive_a_restart(tmp_path) -> None:
+    db_path = str(tmp_path / "durable.sqlite3")
+    record = stored_run(quarantine_reasons=("duplicate_idempotency_key",))
+    bundle = _durable_bundle(db_path)
+    try:
+        bundle.ingestion_run_store_for_tenant(TENANT).save(record)
+    finally:
+        bundle.engine.close()
+
+    # Simulated restart: fresh app + bundle on the same on-disk database.
+    reopened = _durable_bundle(db_path)
+    try:
+        client = TestClient(create_app(persistence=reopened))
+
+        listing = client.get("/external-data/ingestion-runs", headers=EXTERNAL_DATA_HEADERS)
+        assert listing.status_code == 200
+        assert listing.json()["count"] == 1
+        assert listing.json()["items"][0]["run_id"] == record.run_id
+
+        detail = client.get(
+            f"/external-data/ingestion-runs/{record.run_id}", headers=EXTERNAL_DATA_HEADERS
+        )
+        assert detail.status_code == 200
+        assert detail.json() == record.to_dict()
+        assert [row["accepted"] for row in detail.json()["lineage"]] == [True, False]
+
+        rows = client.get("/external-data/quarantine", headers=EXTERNAL_DATA_HEADERS).json()["items"]
+        assert len(rows) == 1
+        assert rows[0]["run_id"] == record.run_id
+        assert rows[0]["quarantine_reasons"] == ["duplicate_idempotency_key"]
+    finally:
+        reopened.engine.close()
+
+
+# -- freshness is not derived from the history -------------------------------
+
+
+def test_stored_runs_do_not_drive_freshness(monkeypatch) -> None:
+    """An old run is not evidence that a source is fresh now."""
     monkeypatch.setenv("ODP_PRODUCT_MODE", "poc")
-    client = TestClient(create_app())
+    bundle = build_persistence()
+    client = TestClient(create_app(persistence=bundle))
+    cold = client.get("/external-data/freshness", headers=EXTERNAL_DATA_HEADERS).json()
 
-    # Explicit POC mode keeps the deterministic fixture for product tests.
-    cold = client.get("/external-data/freshness", headers=EXTERNAL_DATA_HEADERS)
-    assert cold.json()["freshness"][0]["source_snapshot_id"] == "snap-expansion-20260628-0100"
-    assert cold.json()["availability"]["source"] == "fixture"
+    bundle.ingestion_run_store.save(stored_run())
+    warm = client.get("/external-data/freshness", headers=EXTERNAL_DATA_HEADERS).json()
 
-    client.post(
-        "/external-data/ingestion-runs",
-        json=_run_payload(),
-        headers={**EXTERNAL_DATA_HEADERS, "Idempotency-Key": "flow-001-fresh"},
-    )
-
-    warm = client.get("/external-data/freshness", headers=EXTERNAL_DATA_HEADERS)
-    fresh = warm.json()["freshness"][0]
-    # Now the persisted run's snapshot drives freshness, not the fixture.
-    assert fresh["source_snapshot_id"] == "listing-2026-06-26"
-    assert fresh["data_status"] == "FRESH"
-    assert warm.json()["availability"]["source"] == "persisted"
+    assert cold["availability"]["source"] == "data_platform"
+    assert warm["availability"] == cold["availability"]
+    assert [row["source_snapshot_id"] for row in warm["freshness"]] == [
+        row["source_snapshot_id"] for row in cold["freshness"]
+    ]
+    assert "snapshot-run-stored" not in str(warm)
 
 
 def test_production_cold_store_fails_closed_without_live_runtime(monkeypatch) -> None:
@@ -149,374 +209,80 @@ def test_live_provider_mode_never_uses_poc_freshness_fixture(monkeypatch) -> Non
     )
 
     assert response.status_code == 200
-    assert response.json()["freshness"] == []
-    assert response.json()["availability"]["status"] == "UNAVAILABLE"
-    assert response.json()["correlation_id"] == "corr-live-cold-store"
+    body = response.json()
+    assert body["availability"]["source"] == "data_platform"
+    assert body["correlation_id"] == "corr-live-cold-store"
+    assert "snap-expansion-20260628-0100" not in response.text
 
 
-# -- idempotent retry rejection + audit --------------------------------------
+# -- tenant isolation of the read path ---------------------------------------
 
 
-def test_idempotent_retry_rejection_and_audit() -> None:
-    audit_log = InMemoryAuditLog()
-    client = TestClient(create_app(audit_log=audit_log))
-    headers = {**EXTERNAL_DATA_HEADERS, "Idempotency-Key": "flow-001-idem"}
-
-    first = client.post("/external-data/ingestion-runs", json=_run_payload(), headers=headers)
-    second = client.post("/external-data/ingestion-runs", json=_run_payload(), headers=headers)
-
-    assert first.json()["created"] is True
-    assert second.json()["created"] is False
-    # Retry is rejected as a replay of the same run, not a new run.
-    assert first.json()["run_id"] == second.json()["run_id"]
-
-    runs = client.get("/external-data/ingestion-runs", headers=EXTERNAL_DATA_HEADERS)
-    assert runs.json()["count"] == 1
-
-    outcomes = [
-        event.outcome
-        for event in audit_log.list_events()
-        if event.event_type == "external_data.ingested.v1"
-    ]
-    assert "accepted" in outcomes
-    assert "idempotent_replay" in outcomes
+READ_PATHS = (
+    "/api/v1/external-data/ingestion-runs",
+    "/api/v1/external-data/ingestion-runs/run-{tenant}",
+    "/api/v1/external-data/quarantine",
+)
 
 
-# -- DQ quarantine + lineage queryable ---------------------------------------
-
-
-def test_quarantine_and_lineage_are_queryable() -> None:
-    service = ExternalIngestionService(
-        store=InMemoryIngestionRunStore(),
-        audit_log=InMemoryAuditLog(),
-        provider_factories={
-            "listing.partner_feed": lambda: ListingPartnerFeedProvider(
-                mode="fixture", replay_fixture_path=_DUP_FIXTURE
-            )
-        },
-    )
-    client = TestClient(create_app(external_ingestion_service=service))
-
-    run = client.post(
-        "/external-data/ingestion-runs",
-        json=_run_payload(),
-        headers={**EXTERNAL_DATA_HEADERS, "Idempotency-Key": "flow-001-dq"},
-    ).json()
-    assert run["quarantined_count"] == 1
-    assert run["accepted_count"] == 1
-
-    quarantine = client.get("/external-data/quarantine", headers=EXTERNAL_DATA_HEADERS)
-    assert quarantine.status_code == 200
-    rows = quarantine.json()["items"]
-    assert len(rows) == 1
-    assert "duplicate_idempotency_key" in rows[0]["quarantine_reasons"]
-    assert rows[0]["run_id"] == run["run_id"]
-
-
-# -- scheduled ingestion persists via the same path --------------------------
-
-
-def test_scheduled_ingestion_persists_with_scheduled_trigger() -> None:
-    store = InMemoryIngestionRunStore()
-    service = ExternalIngestionService(store=store, audit_log=InMemoryAuditLog())
-
-    spec = ExternalFetchJobSpec(
-        provider_id="listing.partner_feed",
-        schedule_id="hourly",
-        interval=timedelta(hours=1),
-        freshness_sla=timedelta(hours=24),
-    )
-    outcome = service.run_scheduled(
-        spec,
-        scheduled_at=datetime(2026, 6, 28, 9, 0, tzinfo=UTC),
-        tenant_id="tenant-scheduled",
-    )
-
-    assert outcome.created is True
-    assert outcome.record.trigger == "scheduled"
-    assert outcome.record.tenant_id == "tenant-scheduled"
-    assert store.list_runs()[0].trigger == "scheduled"
-
-
-# -- durable persistence survives a simulated process restart ----------------
-
-
-def test_ingestion_run_survives_restart_and_replays(tmp_path) -> None:
-    db_path = str(tmp_path / "durable.sqlite3")
-    bundle = _durable_bundle(db_path)
-    headers = {**EXTERNAL_DATA_HEADERS, "Idempotency-Key": "flow-001-durable"}
+def test_each_tenant_reads_only_its_own_runs(tmp_path) -> None:
+    bundle = _durable_bundle(str(tmp_path / "tenants.sqlite3"))
     try:
+        for tenant in ("tenant-a", "tenant-b"):
+            bundle.ingestion_run_store_for_tenant(tenant).save(
+                stored_run(
+                    run_id=f"run-{tenant}", tenant_id=tenant,
+                    quarantine_reasons=("schema_mismatch",),
+                )
+            )
         client = TestClient(create_app(persistence=bundle))
-        created = client.post(
-            "/external-data/ingestion-runs", json=_run_payload(), headers=headers
-        ).json()
-        assert created["created"] is True
-        run_id = created["run_id"]
+
+        for tenant, other in (("tenant-a", "tenant-b"), ("tenant-b", "tenant-a")):
+            headers = {**EXTERNAL_DATA_HEADERS, "x-tenant-id": tenant}
+            for path in READ_PATHS:
+                own = client.get(path.format(tenant=tenant), headers=headers)
+                assert own.status_code == 200, own.text
+                assert f"run-{tenant}" in own.text
+                assert f"run-{other}" not in own.text
+            foreign = client.get(READ_PATHS[1].format(tenant=other), headers=headers)
+            assert foreign.status_code == 404
     finally:
         bundle.engine.close()
 
-    # Simulated restart: fresh app + bundle on the same on-disk database.
-    reopened = _durable_bundle(db_path)
-    try:
-        client2 = TestClient(create_app(persistence=reopened))
 
-        # Run written before restart is still retrievable.
-        detail = client2.get(
-            f"/external-data/ingestion-runs/{run_id}", headers=EXTERNAL_DATA_HEADERS
-        )
-        assert detail.status_code == 200
+@pytest.mark.parametrize("path", READ_PATHS)
+def test_a_failing_tenant_store_is_an_error_on_every_request(tmp_path, monkeypatch, path) -> None:
+    """No fallback to the unscoped store, and no answer kept from a good read."""
+    from shared.infrastructure.persistence.factory import PersistenceBundle
 
-        # Idempotent replay after restart returns the original run, no dup.
-        replay = client2.post(
-            "/external-data/ingestion-runs", json=_run_payload(), headers=headers
-        ).json()
-        assert replay["created"] is False
-        assert replay["run_id"] == run_id
+    bundle = _durable_bundle(str(tmp_path / "fault.sqlite3"))
+    resolve = PersistenceBundle.ingestion_run_store_for_tenant
+    calls: list[str] = []
 
-        runs = client2.get("/external-data/ingestion-runs", headers=EXTERNAL_DATA_HEADERS)
-        assert runs.json()["count"] == 1
-    finally:
-        reopened.engine.close()
-
-
-def test_cross_tenant_ingestion_store_isolation_and_factory_failure_negatives() -> None:
-    store_a = InMemoryIngestionRunStore()
-
-    def resolver(tenant_id: str) -> InMemoryIngestionRunStore:
-        if tenant_id == "tenant-a":
-            return store_a
-        if tenant_id == "tenant-b":
-            raise RuntimeError("Tenant B store failed to resolve")
-        raise ValueError(f"Unknown tenant {tenant_id}")
-
-    service = ExternalIngestionService(
-        ingestion_run_store_for_tenant=resolver,
-        audit_log=InMemoryAuditLog(),
-    )
-
-    # Tenant A ingests successfully into tenant A store
-    outcome_a = service.ingest(
-        tenant_id="tenant-a",
-        api_idempotency_key="shared-api-key",
-    )
-    assert outcome_a.created is True
-    assert outcome_a.record.tenant_id == "tenant-a"
-    assert len(store_a.list_runs()) == 1
-
-    # Tenant B attempt with factory failure propagates exception immediately (no fallback to global/unscoped store or tenant A run)
-    with pytest.raises(RuntimeError, match="Tenant B store failed to resolve"):
-        service.ingest(
-            tenant_id="tenant-b",
-            api_idempotency_key="shared-api-key",
-        )
-
-    # Global store and tenant A store remain unpolluted by tenant B's failed resolution
-    assert len(service.store.list_runs()) == 0
-    assert len(store_a.list_runs()) == 1
-
-    # Same-service same-window A/B isolation: single service instance handles both tenant A and B
-    store_b = InMemoryIngestionRunStore()
-    store_map = {"tenant-a": store_a, "tenant-b": store_b}
-    service_single = ExternalIngestionService(
-        ingestion_run_store_for_tenant=lambda tid: store_map[tid],
-        audit_log=InMemoryAuditLog(),
-    )
-
-    # First ingest on tenant A with explicit window & correlation
-    w_start = datetime(2026, 6, 28, 8, 0, tzinfo=UTC)
-    w_end = datetime(2026, 6, 28, 9, 0, tzinfo=UTC)
-    run_a = service_single.ingest(
-        tenant_id="tenant-a",
-        window_start=w_start,
-        window_end=w_end,
-        correlation_id="corr-tenant-a",
-    )
-    assert run_a.created is True
-    assert run_a.record.tenant_id == "tenant-a"
-    assert run_a.record.correlation_id == "corr-tenant-a"
-
-    # Next ingest on tenant B on SAME service instance with SAME window & different correlation
-    run_b = service_single.ingest(
-        tenant_id="tenant-b",
-        window_start=w_start,
-        window_end=w_end,
-        correlation_id="corr-tenant-b",
-    )
-    assert run_b.created is True
-    assert run_b.record.tenant_id == "tenant-b"
-    assert run_b.record.correlation_id == "corr-tenant-b"
-    assert run_b.record.run_id != run_a.record.run_id
-    assert len(store_b.list_runs()) == 1
-
-    # Same-service window replay dedupes per tenant
-    replay_a = service_single.ingest(
-        tenant_id="tenant-a",
-        window_start=w_start,
-        window_end=w_end,
-        correlation_id="corr-tenant-a-replay",
-    )
-    assert replay_a.created is False
-    assert replay_a.record.run_id == run_a.record.run_id
-
-    replay_b = service_single.ingest(
-        tenant_id="tenant-b",
-        window_start=w_start,
-        window_end=w_end,
-        correlation_id="corr-tenant-b-replay",
-    )
-    assert replay_b.created is False
-    assert replay_b.record.run_id == run_b.record.run_id
-
-
-def test_cross_tenant_api_fault_isolation() -> None:
-    def failing_resolver(tenant_id: str) -> InMemoryIngestionRunStore:
-        if tenant_id == "tenant-fault":
+    def failing_after_first(self: Any, tenant_id: str) -> Any:
+        calls.append(tenant_id)
+        if len(calls) > 1:
             raise RuntimeError("Tenant store factory failure")
-        return InMemoryIngestionRunStore()
+        return resolve(self, tenant_id)
 
-    failing_service = ExternalIngestionService(
-        ingestion_run_store_for_tenant=failing_resolver,
-        audit_log=InMemoryAuditLog(),
-    )
-    app = create_app(external_ingestion_service=failing_service)
-
-    client = TestClient(app)
-    headers = {
-        **EXTERNAL_DATA_HEADERS,
-        "x-tenant-id": "tenant-fault",
-        "Idempotency-Key": "fault-key",
-    }
-    res = client.post(
-        "/api/v1/external-data/ingestion-runs",
-        json=_run_payload(),
-        headers=headers,
-    )
-    assert res.status_code == 500, res.text
-    assert res.json()["detail"] == "Failed to execute tenant ingestion run: Tenant store factory failure"
-
-
-def test_resolver_call_count_and_non_stable_factory_isolation() -> None:
-    call_counts: dict[str, int] = {}
-
-    store_instance = InMemoryIngestionRunStore()
-
-    def non_stable_factory(tenant_id: str) -> Any:
-        call_counts[tenant_id] = call_counts.get(tenant_id, 0) + 1
-        return store_instance
-
-    service = ExternalIngestionService(
-        ingestion_run_store_for_tenant=non_stable_factory,
-        audit_log=InMemoryAuditLog(),
-    )
-
-    w_start = datetime(2026, 6, 28, 8, 0, tzinfo=UTC)
-    w_end = datetime(2026, 6, 28, 9, 0, tzinfo=UTC)
-    run_1 = service.ingest(
-        tenant_id="tenant-non-stable",
-        api_idempotency_key="key-ns-1",
-        window_start=w_start,
-        window_end=w_end,
-    )
-    assert run_1.created is True
-    assert call_counts["tenant-non-stable"] == 1
-
-    run_replay = service.ingest(
-        tenant_id="tenant-non-stable",
-        api_idempotency_key="key-ns-1",
-        window_start=w_start,
-        window_end=w_end,
-    )
-    assert run_replay.created is False
-    assert run_replay.record.run_id == run_1.record.run_id
-    assert call_counts["tenant-non-stable"] == 2
-
-    run_window_replay = service.ingest(
-        tenant_id="tenant-non-stable",
-        window_start=w_start,
-        window_end=w_end,
-    )
-    assert run_window_replay.created is False
-    assert run_window_replay.record.run_id == run_1.record.run_id
-    assert call_counts["tenant-non-stable"] == 3
-
-
-def test_same_api_key_and_same_window_tenant_ab_isolation() -> None:
-    stores = {
-        "tenant-alpha": InMemoryIngestionRunStore(),
-        "tenant-beta": InMemoryIngestionRunStore(),
-    }
-    service = ExternalIngestionService(
-        ingestion_run_store_for_tenant=lambda tid: stores[tid],
-        audit_log=InMemoryAuditLog(),
-    )
-
-    w_start = datetime(2026, 6, 28, 8, 0, tzinfo=UTC)
-    w_end = datetime(2026, 6, 28, 9, 0, tzinfo=UTC)
-    shared_key = "shared-tenant-api-key"
-
-    run_alpha = service.ingest(
-        tenant_id="tenant-alpha",
-        api_idempotency_key=shared_key,
-        window_start=w_start,
-        window_end=w_end,
-        correlation_id="corr-alpha",
-    )
-    assert run_alpha.created is True
-    assert run_alpha.record.tenant_id == "tenant-alpha"
-
-    run_beta = service.ingest(
-        tenant_id="tenant-beta",
-        api_idempotency_key=shared_key,
-        window_start=w_start,
-        window_end=w_end,
-        correlation_id="corr-beta",
-    )
-    assert run_beta.created is True
-    assert run_beta.record.tenant_id == "tenant-beta"
-    assert run_beta.record.run_id != run_alpha.record.run_id
-
-    assert len(stores["tenant-alpha"].list_runs()) == 1
-    assert stores["tenant-alpha"].list_runs()[0].run_id == run_alpha.record.run_id
-    assert len(stores["tenant-beta"].list_runs()) == 1
-    assert stores["tenant-beta"].list_runs()[0].run_id == run_beta.record.run_id
-
-
-def test_per_request_resolver_failure_and_rotation() -> None:
-    calls = []
-    store = InMemoryIngestionRunStore()
-
-    def rotating_factory(tid: str) -> Any:
-        calls.append(tid)
-        if len(calls) == 1:
-            return store
-        raise RuntimeError(f"Tenant store unavailable on call {len(calls)}")
-
-    service = ExternalIngestionService(
-        ingestion_run_store_for_tenant=rotating_factory,
-        audit_log=InMemoryAuditLog(),
-    )
-
-    w_start = datetime(2026, 6, 28, 8, 0, tzinfo=UTC)
-    w_end = datetime(2026, 6, 28, 9, 0, tzinfo=UTC)
-
-    # First request resolves tenant store successfully
-    first_res = service.ingest(
-        tenant_id="tenant-probe",
-        window_start=w_start,
-        window_end=w_end,
-    )
-    assert first_res.created is True
-    assert len(calls) == 1
-
-    # Second request invokes resolver again; when resolver fails, exception is NOT suppressed by caching
-    with pytest.raises(RuntimeError, match="Tenant store unavailable on call 2"):
-        service.ingest(
-            tenant_id="tenant-probe",
-            window_start=w_start,
-            window_end=w_end,
+    try:
+        bundle.ingestion_run_store_for_tenant(TENANT).save(stored_run(run_id=f"run-{TENANT}"))
+        bundle.ingestion_run_store.save(stored_run(run_id="run-unscoped"))
+        monkeypatch.setattr(
+            PersistenceBundle, "ingestion_run_store_for_tenant", failing_after_first
         )
+        client = TestClient(create_app(persistence=bundle))
+        url = path.format(tenant=TENANT)
 
-    assert len(calls) == 2
+        assert client.get(url, headers=EXTERNAL_DATA_HEADERS).status_code == 200
+        failed = client.get(url, headers=EXTERNAL_DATA_HEADERS)
+
+        assert failed.status_code == 500
+        assert "Failed to resolve tenant-scoped ingestion store" in failed.text
+        assert "run-unscoped" not in failed.text
+        assert calls == [TENANT, TENANT]
+    finally:
+        bundle.engine.close()
 
 
 # -- Governance Data Quality summary readback, isolation, RBAC & bounds -------
@@ -548,27 +314,10 @@ def test_durable_persisted_refusal_summary_omits_sensitive_evidence_and_preserve
     db_path = str(tmp_path / "dq-refusal.sqlite3")
     bundle = _durable_bundle(db_path)
     try:
-        disabled_service = ExternalIngestionService(
-            store=bundle.ingestion_run_store,
-            ingestion_run_store_for_tenant=bundle.ingestion_run_store_for_tenant,
-            state_store=bundle.external_fetch_state_store,
-            audit_log=bundle.audit_log,
-            env={"ODP_EXTERNAL_PROVIDER_MODE": "disabled"},
+        run_id = "run-refused"
+        bundle.ingestion_run_store_for_tenant(TENANT).save(
+            stored_run(run_id=run_id, refusal="provider_mode_disabled")
         )
-        outcome = disabled_service.ingest(
-            provider_id="listing.partner_feed",
-            schedule_id="governance-dq-probe",
-            trigger="scheduled",
-            window_start=datetime(2026, 6, 28, 8, 0, tzinfo=UTC),
-            window_end=datetime(2026, 6, 28, 9, 0, tzinfo=UTC),
-            correlation_id="corr-dq-refusal-001",
-            tenant_id="tenant-a",
-        )
-        assert outcome.created is True
-        assert outcome.record.status == "FAILED"
-        assert outcome.record.data_status == "BLOCKED"
-        assert outcome.record.quarantined_count == 0
-        run_id = outcome.record.run_id
     finally:
         bundle.engine.close()
 
@@ -621,27 +370,9 @@ def test_durable_persisted_quarantine_summary_strips_record_ids_and_free_text(tm
     db_path = str(tmp_path / "dq-quarantine.sqlite3")
     bundle = _durable_bundle(db_path)
     try:
-        dup_service = ExternalIngestionService(
-            store=bundle.ingestion_run_store,
-            ingestion_run_store_for_tenant=bundle.ingestion_run_store_for_tenant,
-            state_store=bundle.external_fetch_state_store,
-            audit_log=bundle.audit_log,
-            provider_factories={
-                "listing.partner_feed": lambda: ListingPartnerFeedProvider(
-                    mode="fixture", replay_fixture_path=_DUP_FIXTURE
-                )
-            },
-        )
-        outcome = dup_service.ingest(
-            provider_id="listing.partner_feed",
-            schedule_id="manual",
-            window_start=datetime(2026, 6, 28, 8, 0, tzinfo=UTC),
-            window_end=datetime(2026, 6, 28, 9, 0, tzinfo=UTC),
-            tenant_id="tenant-a",
-        )
-        assert outcome.record.quarantined_count == 1
-        source_record_id = outcome.record.quarantine[0].source_record_id
-        assert source_record_id
+        record = stored_run(quarantine_reasons=("duplicate_idempotency_key",))
+        source_record_id = record.quarantine[0].source_record_id
+        bundle.ingestion_run_store_for_tenant(TENANT).save(record)
     finally:
         bundle.engine.close()
 
@@ -693,29 +424,17 @@ def test_external_data_readback_enforces_rbac_tenant_isolation_empty_and_limits(
     db_path = str(tmp_path / "dq-boundaries.sqlite3")
     bundle = _durable_bundle(db_path)
     try:
-        dup_service = ExternalIngestionService(
-            store=bundle.ingestion_run_store,
-            ingestion_run_store_for_tenant=bundle.ingestion_run_store_for_tenant,
-            state_store=bundle.external_fetch_state_store,
-            audit_log=bundle.audit_log,
-            provider_factories={
-                "listing.partner_feed": lambda: ListingPartnerFeedProvider(
-                    mode="fixture", replay_fixture_path=_DUP_FIXTURE
-                )
-            },
+        first, second = (
+            stored_run(
+                run_id=f"run-{name}",
+                completed_at=completed_at,
+                quarantine_reasons=("duplicate_idempotency_key",),
+            )
+            for name, completed_at in (("first", WINDOW_START), ("second", WINDOW_END))
         )
-        first = dup_service.ingest(
-            provider_id="listing.partner_feed",
-            window_start=datetime(2026, 6, 28, 7, 0, tzinfo=UTC),
-            window_end=datetime(2026, 6, 28, 8, 0, tzinfo=UTC),
-            tenant_id="tenant-a",
-        )
-        second = dup_service.ingest(
-            provider_id="listing.partner_feed",
-            window_start=datetime(2026, 6, 28, 8, 0, tzinfo=UTC),
-            window_end=datetime(2026, 6, 28, 9, 0, tzinfo=UTC),
-            tenant_id="tenant-a",
-        )
+        tenant_store = bundle.ingestion_run_store_for_tenant(TENANT)
+        tenant_store.save(first)
+        tenant_store.save(second)
 
         client = TestClient(create_app(persistence=bundle))
 
@@ -753,7 +472,7 @@ def test_external_data_readback_enforces_rbac_tenant_isolation_empty_and_limits(
         ).json() == {"items": [], "count": 0, "history_complete": True}
         assert (
             client.get(
-                f"/api/v1/external-data/ingestion-runs/{first.record.run_id}",
+                f"/api/v1/external-data/ingestion-runs/{first.run_id}",
                 headers=tenant_b_headers,
             ).status_code
             == 404
@@ -766,7 +485,7 @@ def test_external_data_readback_enforces_rbac_tenant_isolation_empty_and_limits(
         )
         assert bounded_runs.status_code == 200
         assert bounded_runs.json()["count"] == 1
-        assert bounded_runs.json()["items"][0]["completed_at"] == second.record.completed_at.isoformat()
+        assert bounded_runs.json()["items"][0]["completed_at"] == second.completed_at.isoformat()
 
         bounded_q = client.get(
             "/api/v1/external-data/quarantine?limit=1&summary=true",
@@ -801,12 +520,10 @@ def test_external_data_readback_enforces_rbac_tenant_isolation_empty_and_limits(
             )
 
         # Existing callers can read complete records with explicit full limits.
-        assert first.record.quarantined_count == second.record.quarantined_count == 1
-        tenant_store = bundle.ingestion_run_store_for_tenant("tenant-a")
         for ordinal in range(99):
             tenant_store.save(
                 replace(
-                    first.record,
+                    first,
                     run_id=f"compatibility-fixture-{ordinal}",
                     idempotency_key=f"compatibility-window-{ordinal}",
                 )

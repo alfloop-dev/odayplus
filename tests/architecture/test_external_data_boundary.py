@@ -159,8 +159,8 @@ def test_runtime_gate_check_rejects_a_mutated_live_file(
     """The boundary report must fail when a closure gate is broken."""
     path = "apps/scheduler/oday_scheduler/main.py"
     original = make_reader(REPO_ROOT)(path)
-    expected = "return (EXTERNAL_FETCH_JOB_TYPE,) if legacy_external_fetch_enabled(self.env) else ()"
-    mutated = original.replace(expected, "return (EXTERNAL_FETCH_JOB_TYPE,)")
+    expected = "return (STORE_OPS_MATERIALIZE_JOB_TYPE,) if self._store_ops_live() else ()"
+    mutated = original.replace(expected, 'return ("external-fetch",)')
     assert mutated != original
 
     report = evaluate(
@@ -173,29 +173,21 @@ def test_runtime_gate_check_rejects_a_mutated_live_file(
 
 
 def test_runtime_gate_invariants_reject_scheduler_mutation(policy: Mapping[str, Any]) -> None:
-    """Mutating scheduler to unconditionally enqueue external fetch fails the invariant."""
+    """A scheduler that enqueues an external fetch again fails the invariant."""
     entry = next(
         e for e in policy["runtime_gate_invariants"]["entries"]
-        if e["id"] == "scheduler_no_external_fetch_default"
+        if e["id"] == "scheduler_enqueues_no_external_fetch"
     )
     assertion = entry["assertions"][0]
     mutated_scheduler = """
     def recurring_job_types(self) -> tuple[str, ...]:
-        return (EXTERNAL_FETCH_JOB_TYPE,)
+        return ("external-fetch",)
     """
     assert not evaluate_runtime_gate_assertion(assertion, mutated_scheduler)
 
 
 def test_runtime_gate_invariants_reject_command_mutations(policy: Mapping[str, Any]) -> None:
-    """Mutating backfill commands to drop provider validation or guards fails invariants."""
-    provider_entry = next(
-        e for e in policy["runtime_gate_invariants"]["entries"]
-        if e["id"] == "external_backfill_provider_validation"
-    )
-    feed_guard_entry = next(
-        e for e in policy["runtime_gate_invariants"]["entries"]
-        if e["id"] == "external_backfill_feed_url_guard"
-    )
+    """Mutating the geography backfill to drop its guards fails invariants."""
     geo_live_entry = next(
         e for e in policy["runtime_gate_invariants"]["entries"]
         if e["id"] == "geography_backfill_live_mode_guard"
@@ -205,13 +197,6 @@ def test_runtime_gate_invariants_reject_command_mutations(policy: Mapping[str, A
         if e["id"] == "geography_backfill_dsn_guard"
     )
 
-    mutated_backfill = """
-    def run_backfill():
-        do_unvalidated_ingestion()
-    """
-    assert not evaluate_runtime_gate_assertion(provider_entry["assertions"][0], mutated_backfill)
-    assert not evaluate_runtime_gate_assertion(feed_guard_entry["assertions"][0], mutated_backfill)
-
     mutated_geo = """
     def main():
         connect_unconditionally()
@@ -220,35 +205,34 @@ def test_runtime_gate_invariants_reject_command_mutations(policy: Mapping[str, A
     assert not evaluate_runtime_gate_assertion(geo_dsn_entry["assertions"][0], mutated_geo)
 
 
-def test_runtime_gate_invariants_reject_worker_facade_and_api_mutations(
+def test_runtime_gate_invariants_reject_worker_and_api_mutations(
     policy: Mapping[str, Any],
 ) -> None:
-    """Mutating worker handler, facade cutover default, or API routes fails invariants."""
-    order_entry = next(
+    """A worker that fetches again, or an API that stops refusing, fails invariants."""
+    refusal_entry = next(
         e for e in policy["runtime_gate_invariants"]["entries"]
-        if e["id"] == "worker_gate_before_service_construction"
+        if e["id"] == "worker_external_fetch_terminal_refusal"
     )
-    mutated_worker_order = """
-    service = ExternalIngestionService()
-    if not fetch_enabled:
-        raise NonRetryableJobError()
+    mutated_worker = """
+    def handle_external_fetch(job, persistence):
+        ExternalIngestionService(store=persistence.ingestion_run_store).ingest()
     """
-    assert not evaluate_runtime_gate_assertion(order_entry["assertions"][0], mutated_worker_order)
+    assert not evaluate_runtime_gate_assertion(refusal_entry["assertions"][0], mutated_worker)
 
-    gate_entry = next(
+    registered_entry = next(
         e for e in policy["runtime_gate_invariants"]["entries"]
-        if e["id"] == "worker_fetch_gate"
+        if e["id"] == "worker_external_fetch_registered"
     )
     assert not evaluate_runtime_gate_assertion(
-        gate_entry["assertions"][0], "service = ExternalIngestionService()"
+        registered_entry["assertions"][0], "registry = JobRegistry()"
     )
 
-    facade_entry = next(
+    enqueue_entry = next(
         e for e in policy["runtime_gate_invariants"]["entries"]
-        if e["id"] == "facade_platform_primary_default"
+        if e["id"] == "api_job_enqueue_refuses_external_fetch"
     )
-    mutated_facade = "DEFAULT_CUTOVER_MODE = CUTOVER_MODE_LEGACY_ONLY\n"
-    assert not evaluate_runtime_gate_assertion(facade_entry["assertions"][0], mutated_facade)
+    mutated_enqueue = "return job_queue.enqueue(JobRequest(job_type=body.job_type))\n"
+    assert not evaluate_runtime_gate_assertion(enqueue_entry["assertions"][0], mutated_enqueue)
 
     api_410_entry = next(
         e for e in policy["runtime_gate_invariants"]["entries"]
@@ -325,7 +309,6 @@ def test_external_data_footprint_outside_the_module_is_classified_as_such(
     expected = {
         "services/provider-gateway/app.py": "frozen_legacy_producer",
         "shared/infrastructure/persistence/external_data.py": "frozen_legacy_producer",
-        "product_ops/external_data_backfill.py": "frozen_legacy_producer",
         "packages/schemas/source_contracts/external/poi_snapshot.json": "frozen_legacy_producer",
         "apps/api/app/routes/external_data.py": "migrating_to_platform_client",
         "modules/integration/connectors/base.py": "migrating_to_platform_client",
@@ -781,15 +764,15 @@ def test_loader_rejects_a_missing_file(tmp_path: Path) -> None:
         (
             lambda p: p["runtime_gate_invariants"]["entries"].append({
                 "id": "bad_assertion",
-                "paths": ["modules/external_data/application/market_data_facade.py"],
+                "paths": ["apps/worker/oday_worker/handlers.py"],
                 "assertions": [{"type": "unknown_type"}],
             }),
             "unknown assertion type",
         ),
         (
             lambda p: p["runtime_gate_invariants"]["entries"].append({
-                "id": "facade_platform_primary_default",
-                "paths": ["modules/external_data/application/market_data_facade.py"],
+                "id": "worker_external_fetch_registered",
+                "paths": ["apps/worker/oday_worker/handlers.py"],
                 "assertions": [{"type": "contains", "text": "foo"}],
             }),
             "duplicate runtime gate invariant id",
@@ -805,7 +788,7 @@ def test_loader_rejects_a_missing_file(tmp_path: Path) -> None:
         (
             lambda p: p["runtime_gate_invariants"]["entries"].append({
                 "id": "no_assertions_entry",
-                "paths": ["modules/external_data/application/market_data_facade.py"],
+                "paths": ["apps/worker/oday_worker/handlers.py"],
                 "assertions": [],
             }),
             "assertions must not be empty",

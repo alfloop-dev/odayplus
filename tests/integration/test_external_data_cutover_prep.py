@@ -1,128 +1,52 @@
-"""Reversible consumer cutover activation (ODP-XR-CUTOVER-ACTIVATE-002).
+"""The retired external-source producer (ODP-LEGACY-EXTERNAL-CUTOVER-RETIRE-261221).
 
-ODayPlus is updated to read the versioned data-platform snapshot by default
-(PLATFORM_PRIMARY), with external acquisition remaining disabled by default,
-while the reversible switch and kill switch allow emergency rollback.
+odayplus performs no external fetch: the scheduler enqueues none, the API
+refuses to start one, and a job queued before the retirement dead-letters on its
+first attempt. No setting restores any of it, so every old switch value is
+exercised here as an input that must change nothing.
 """
 
 from __future__ import annotations
 
+import base64
+import pickle
+import zlib
+
 import pytest
 
 from apps.scheduler.oday_scheduler.main import (
-    EXTERNAL_FETCH_JOB_TYPE,
+    STORE_OPS_MATERIALIZE_JOB_TYPE,
     ODayScheduler,
-    SchedulerCutoverConfigurationError,
     SchedulerTenantConfigurationError,
 )
+from apps.worker.oday_worker import handlers
+from apps.worker.oday_worker.main import ODayWorker
 from delivery_toolchain.e2e import seed_product_e2e_data
-from modules.external_data.application import market_data_facade as facade_module
-from modules.external_data.application.market_data_facade import (
-    CUTOVER_MODE_DUAL_RUN,
-    CUTOVER_MODE_LEGACY_ONLY,
-    CUTOVER_MODE_PLATFORM_PRIMARY,
-    CUTOVER_MODES,
-    DEFAULT_CUTOVER_MODE,
-    FACADE_MODE_ENV,
-    KILL_SWITCH_ENV,
-    MarketDataFacade,
-    MarketDataValidationError,
-    cutover_state,
-    kill_switch_active,
-    legacy_external_fetch_enabled,
-    platform_read_enabled,
-    resolve_cutover_mode,
-    rollback_probe,
-)
+from modules.external_data.application.market_data_facade import MarketDataFacade
 from shared.infrastructure.persistence.factory import build_persistence
-from shared.jobs.queue import JobRecord, NonRetryableJobError
-
-LEGACY_ENV = {FACADE_MODE_ENV: CUTOVER_MODE_LEGACY_ONLY}
-DUAL_RUN_ENV = {FACADE_MODE_ENV: CUTOVER_MODE_DUAL_RUN}
-PLATFORM_ENV = {FACADE_MODE_ENV: CUTOVER_MODE_PLATFORM_PRIMARY}
-ROLLED_BACK_ENV = {
-    FACADE_MODE_ENV: CUTOVER_MODE_PLATFORM_PRIMARY,
-    KILL_SWITCH_ENV: "true",
-}
-
-
-# ---------------------------------------------------------------------------
-# The switch itself
-# ---------------------------------------------------------------------------
-
-
-def test_unconfigured_deployment_reads_the_platform_by_default() -> None:
-    """ODP-XR-CUTOVER-ACTIVATE-002: platform snapshot is now the default read path."""
-    assert DEFAULT_CUTOVER_MODE == CUTOVER_MODE_PLATFORM_PRIMARY
-    assert resolve_cutover_mode({}) == CUTOVER_MODE_PLATFORM_PRIMARY
-    assert legacy_external_fetch_enabled({}) is False
-    assert platform_read_enabled({}) is True
-
-
-@pytest.mark.parametrize(
-    ("configured", "expected"),
-    [
-        ("LEGACY_ONLY", CUTOVER_MODE_LEGACY_ONLY),
-        ("DUAL_RUN", CUTOVER_MODE_DUAL_RUN),
-        ("PLATFORM_PRIMARY", CUTOVER_MODE_PLATFORM_PRIMARY),
-        ("platform_primary", CUTOVER_MODE_PLATFORM_PRIMARY),
-        ("  DUAL_RUN  ", CUTOVER_MODE_DUAL_RUN),
-        # PR #970's vocabulary for the rolled-back state resolves rather than
-        # becoming a fourth mode indistinguishable from LEGACY_ONLY.
-        ("LEGACY_FALLBACK", CUTOVER_MODE_LEGACY_ONLY),
-    ],
+from shared.jobs.queue import (
+    JobDeliveryState,
+    JobRecord,
+    JobRequest,
+    JobStatus,
+    NonRetryableJobError,
 )
-def test_configured_mode_resolves(configured: str, expected: str) -> None:
-    assert resolve_cutover_mode({FACADE_MODE_ENV: configured}) == expected
 
-
-def test_dual_run_keeps_fetching_while_reading_the_platform() -> None:
-    """Dual run is the comparison state: both arms live, neither retired."""
-    assert legacy_external_fetch_enabled(DUAL_RUN_ENV) is True
-    assert platform_read_enabled(DUAL_RUN_ENV) is True
-
-
-def test_platform_primary_retires_fetch_and_serves_the_platform() -> None:
-    assert legacy_external_fetch_enabled(PLATFORM_ENV) is False
-    assert platform_read_enabled(PLATFORM_ENV) is True
-
-
-@pytest.mark.parametrize("truthy", ["1", "true", "TRUE", "yes", "on"])
-def test_kill_switch_rolls_a_cut_over_deployment_back(truthy: str) -> None:
-    env = {FACADE_MODE_ENV: CUTOVER_MODE_PLATFORM_PRIMARY, KILL_SWITCH_ENV: truthy}
-    assert kill_switch_active(env) is True
-    assert resolve_cutover_mode(env) == CUTOVER_MODE_LEGACY_ONLY
-    assert legacy_external_fetch_enabled(env) is True
-
-
-def test_kill_switch_is_not_blocked_by_a_typo_in_the_mode_it_rolls_back_from() -> None:
-    """The emergency lever must win before the value it overrides is validated.
-
-    An operator rolling back at 3am should not be stopped because the variable
-    they are rolling back *from* is the one that was mistyped.
-    """
-    env = {FACADE_MODE_ENV: "PLATFORM_PRIMAR", KILL_SWITCH_ENV: "true"}
-    assert resolve_cutover_mode(env) == CUTOVER_MODE_LEGACY_ONLY
-
-
-def test_unknown_mode_is_refused_rather_than_guessed() -> None:
-    with pytest.raises(MarketDataValidationError) as excinfo:
-        resolve_cutover_mode({FACADE_MODE_ENV: "PLATFORM_PRIMAR"})
-
-    assert excinfo.value.details["env_var"] == FACADE_MODE_ENV
-    assert excinfo.value.details["value"] == "PLATFORM_PRIMAR"
-    assert excinfo.value.details["supported"] == list(CUTOVER_MODES)
-
-
-def test_cutover_state_separates_configured_from_effective() -> None:
-    """A pulled kill switch must read as a rollback, not as an edited config."""
-    state = cutover_state(ROLLED_BACK_ENV)
-
-    assert state["configured_mode"] == CUTOVER_MODE_PLATFORM_PRIMARY
-    assert state["mode"] == CUTOVER_MODE_LEGACY_ONLY
-    assert state["kill_switch_active"] is True
-    assert state["legacy_external_fetch_enabled"] is True
-    assert state["platform_read_enabled"] is False
+# Retired settings, spelled out because the code no longer defines them. A
+# deployment may still carry any of these values.
+OLD_MODE_ENV = "ODAY_MARKET_DATA_FACADE_MODE"
+OLD_KILL_SWITCH_ENV = "ODAY_MARKET_DATA_KILL_SWITCH_ACTIVE"
+OLD_SETTINGS = {
+    "unset": {},
+    "legacy": {OLD_MODE_ENV: "LEGACY_ONLY"},
+    "dual_run": {OLD_MODE_ENV: "DUAL_RUN"},
+    "platform_primary": {OLD_MODE_ENV: "PLATFORM_PRIMARY"},
+    "kill_switch": {OLD_MODE_ENV: "PLATFORM_PRIMARY", OLD_KILL_SWITCH_ENV: "true"},
+    "unreadable": {OLD_MODE_ENV: "PLATFORM_PRIMAR"},
+}
+every_old_setting = pytest.mark.parametrize(
+    "env", list(OLD_SETTINGS.values()), ids=list(OLD_SETTINGS)
+)
 
 
 # ---------------------------------------------------------------------------
@@ -165,11 +89,13 @@ def test_snapshot_read_path_reports_published_release_provenance() -> None:
     client = _StubClient(HEALTHY_INTEGRITY)
     facade = MarketDataFacade(client=client, enforce_auth=False)
 
-    snapshot = facade.get_platform_snapshot(correlation_id="corr-1", env=PLATFORM_ENV)
+    snapshot = facade.get_platform_snapshot(correlation_id="corr-1")
 
     assert snapshot["source"] == "data_platform"
     assert snapshot["status"] == "healthy"
-    assert snapshot["mode"] == CUTOVER_MODE_PLATFORM_PRIMARY
+    # No mode is reported because there is no longer a mode to be in.
+    assert "mode" not in snapshot
+    assert "kill_switch_active" not in snapshot
     # Asserted in the payload a verifier reads back, not only in a docstring.
     assert snapshot["writes"] == 0
     assert client.calls == ["verify_integrity"]
@@ -200,7 +126,7 @@ def test_snapshot_read_path_emits_no_row_for_an_unverifiable_arm() -> None:
     )
     facade = MarketDataFacade(client=client, enforce_auth=False)
 
-    snapshot = facade.get_platform_snapshot(env=PLATFORM_ENV)
+    snapshot = facade.get_platform_snapshot()
 
     assert [row["provider_id"] for row in snapshot["freshness"]] == [
         "data_platform.foundation"
@@ -215,7 +141,7 @@ def test_snapshot_read_path_degrades_instead_of_raising() -> None:
     client = _StubClient(DataPlatformIntegrityError("release mismatch"))
     facade = MarketDataFacade(client=client, enforce_auth=False)
 
-    snapshot = facade.get_platform_snapshot(env=PLATFORM_ENV)
+    snapshot = facade.get_platform_snapshot()
 
     assert snapshot["status"] == "degraded"
     assert snapshot["freshness"] == []
@@ -235,7 +161,7 @@ def test_snapshot_read_path_reaches_the_real_pinned_release() -> None:
         enforce_auth=False,
     )
 
-    snapshot = facade.get_platform_snapshot(correlation_id="corr-real", env=PLATFORM_ENV)
+    snapshot = facade.get_platform_snapshot(correlation_id="corr-real")
 
     assert snapshot["status"] == "healthy"
     assert {row["provider_id"] for row in snapshot["freshness"]} == {
@@ -246,92 +172,34 @@ def test_snapshot_read_path_reaches_the_real_pinned_release() -> None:
 
 
 # ---------------------------------------------------------------------------
-# The rollback probe consumed by the producer-side cutover verifier
-# ---------------------------------------------------------------------------
-
-
-def test_rollback_probe_reads_the_platform_by_default() -> None:
-    probe = rollback_probe({})
-
-    assert probe["mode"] == CUTOVER_MODE_PLATFORM_PRIMARY
-    assert probe["source"] == "platform"
-    assert probe["payload"]["contract"] == "emgi.site-market-context.v1"
-    assert probe["writes"] == 0
-
-
-def test_rollback_probe_double_uses_document_contract_with_resource_tenant() -> None:
-    client = facade_module._RollbackProbeClient()
-
-    document = client.get_site_market_context_document(
-        site_id=facade_module.ROLLBACK_PROBE_SITE_ID,
-        tenant_id="caller-controlled-tenant",
-    )
-
-    assert document.tenant_id == "rollback-probe-tenant"
-    assert isinstance(document, facade_module.SiteMarketContextDocument)
-    assert document.contexts[0].identity.site_id == facade_module.ROLLBACK_PROBE_SITE_ID
-    assert document.contexts[0].period_grain.value == "MONTHLY"
-
-
-def test_rollback_probe_reads_legacy_when_configured() -> None:
-    probe = rollback_probe(LEGACY_ENV)
-
-    assert probe["mode"] == CUTOVER_MODE_LEGACY_ONLY
-    assert probe["source"] == "legacy"
-    assert probe["writes"] == 0
-    assert probe["payload"]["site_id"] == facade_module.ROLLBACK_PROBE_SITE_ID
-
-
-def test_rollback_probe_payload_is_stable_across_repeated_reads() -> None:
-    """The verifier detects corruption by comparing repeated rollback reads."""
-    assert rollback_probe({}) == rollback_probe({})
-
-
-def test_rollback_probe_reads_the_platform_when_cut_over() -> None:
-    probe = rollback_probe(PLATFORM_ENV)
-
-    assert probe["mode"] == CUTOVER_MODE_PLATFORM_PRIMARY
-    assert probe["source"] == "platform"
-    assert probe["payload"]["contract"] == "emgi.site-market-context.v1"
-    assert probe["writes"] == 0
-
-
-def test_rollback_probe_returns_both_arms_in_dual_run() -> None:
-    probe = rollback_probe(DUAL_RUN_ENV)
-
-    assert probe["mode"] == CUTOVER_MODE_DUAL_RUN
-    # Neither arm is authoritative yet; that is what dual run is for.
-    assert probe["payload"]["source"] == "legacy"
-    assert probe["platform_payload"]["source"] == "platform"
-    assert probe["snapshot"]["writes"] == 0
-    assert probe["writes"] == 0
-
-
-def test_rollback_probe_follows_the_kill_switch() -> None:
-    assert rollback_probe(ROLLED_BACK_ENV)["source"] == "legacy"
-
-
-# ---------------------------------------------------------------------------
-# API: the manual ingestion trigger
+# API: the retired triggers
 # ---------------------------------------------------------------------------
 
 
 @pytest.fixture
 def api_client(monkeypatch):
-    """A TestClient factory that applies cutover env before the app is built."""
+    """A TestClient factory whose app is built with the old kill switch pulled.
+
+    The retired switches were read per request, so each test then walks every
+    old setting against that one running app.
+    """
     from fastapi.testclient import TestClient
 
     from apps.api.oday_api.main import create_app
 
-    def build(env: dict[str, str]):
+    def build(persistence=None):
         monkeypatch.setenv("ODP_PRODUCT_MODE", "poc")
-        for name in (FACADE_MODE_ENV, KILL_SWITCH_ENV):
-            monkeypatch.delenv(name, raising=False)
-        for name, value in env.items():
-            monkeypatch.setenv(name, value)
-        return TestClient(create_app())
+        _apply(monkeypatch, OLD_SETTINGS["kill_switch"])
+        return TestClient(create_app(persistence=persistence))
 
     return build
+
+
+def _apply(monkeypatch, env: dict[str, str]) -> None:
+    for name in (OLD_MODE_ENV, OLD_KILL_SWITCH_ENV):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
 
 
 API_HEADERS = {
@@ -342,53 +210,45 @@ API_HEADERS = {
 }
 
 
-def _trigger(client):
-    return client.post(
-        "/external-data/ingestion-runs",
-        headers=API_HEADERS,
-        json={"provider_id": "listing.partner_feed", "schedule_id": "manual"},
-    )
+def test_both_triggers_are_gone_under_every_old_setting(api_client, monkeypatch) -> None:
+    bundle = build_persistence()
+    client = api_client(bundle)
+
+    for setting, env in OLD_SETTINGS.items():
+        _apply(monkeypatch, env)
+        manual = client.post(
+            "/external-data/ingestion-runs",
+            headers=API_HEADERS,
+            json={"provider_id": "listing.partner_feed", "schedule_id": "manual"},
+        )
+        queued = client.post(
+            "/jobs",
+            headers={**API_HEADERS, "Idempotency-Key": f"retired-fetch-{setting}"},
+            json={
+                "job_type": "external-fetch",
+                "payload": {"provider_id": "listing.partner_feed"},
+            },
+        )
+
+        assert manual.status_code == 410, setting
+        assert manual.json()["error"]["code"] == "external_fetch_decommissioned", setting
+        assert "next_action" in manual.json()["error"], setting
+        assert queued.status_code == 410, setting
+        assert "external_fetch_decommissioned" in queued.text, setting
+
+    assert bundle.ingestion_run_store.list_runs() == []
+    assert bundle.job_queue.claim_next() is None
 
 
-@pytest.mark.parametrize("env", [LEGACY_ENV, DUAL_RUN_ENV], ids=["legacy", "dual_run"])
-def test_manual_trigger_keeps_working_when_configured(
-    api_client, env: dict[str, str]
-) -> None:
-    response = _trigger(api_client(env))
+def test_manual_trigger_is_gone_before_the_body_is_judged(api_client) -> None:
+    """A 422 would tell the caller to fix the request and try again."""
+    client = api_client()
 
-    assert response.status_code == 202
-
-
-def test_manual_trigger_answers_410_with_a_branchable_code_by_default(
-    api_client,
-) -> None:
-    response = _trigger(api_client({}))
-
-    assert response.status_code == 410
-    error = response.json()["error"]
-    assert error["code"] == "external_fetch_decommissioned"
-    assert "next_action" in error
-
-
-def test_manual_trigger_returns_on_rollback_without_a_redeploy(api_client) -> None:
-    """The reversibility claim, proved against one running app instance."""
-    client = api_client(PLATFORM_ENV)
-    assert _trigger(client).status_code == 410
-
-    import os
-
-    os.environ[KILL_SWITCH_ENV] = "true"
-    try:
-        assert _trigger(client).status_code == 202
-    finally:
-        os.environ.pop(KILL_SWITCH_ENV, None)
-
-
-def test_manual_trigger_fails_loudly_on_an_unreadable_mode(api_client) -> None:
-    response = _trigger(api_client({FACADE_MODE_ENV: "PLATFORM_PRIMAR"}))
-
-    assert response.status_code == 500
-    assert response.json()["error"]["code"] == "external_data_cutover_mode_invalid"
+    for body in ({}, {"unexpected": 1}, []):
+        response = client.post(
+            "/external-data/ingestion-runs", headers=API_HEADERS, json=body
+        )
+        assert response.status_code == 410, body
 
 
 # ---------------------------------------------------------------------------
@@ -400,74 +260,48 @@ def _freshness(client):
     return client.get("/external-data/freshness", headers=API_HEADERS)
 
 
-def test_freshness_is_served_from_the_platform_by_default(api_client) -> None:
-    response = _freshness(api_client({}))
-
-    assert response.status_code == 200
-    body = response.json()
-    assert body["availability"]["source"] == "data_platform"
-    assert body["correlation_id"] == "corr-cutover"
-    assert {row["provider_id"] for row in body["freshness"]} == {
-        "data_platform.foundation",
-        "data_platform.product",
-    }
-    assert all(row["provider_id"].startswith("data_platform.") for row in body["freshness"])
-
-
-def test_freshness_serves_legacy_when_configured(api_client) -> None:
-    response = _freshness(api_client(LEGACY_ENV))
-
-    assert response.status_code == 200
-    body = response.json()
-    assert body["availability"]["source"] == "fixture"
-    assert body["freshness"][0]["provider_id"] == "listing.partner_feed"
-    # The switch is observable, but it does not add a second opinion here.
-    assert body["cutover"]["mode"] == CUTOVER_MODE_LEGACY_ONLY
-    assert "dual_run" not in body
-
-
-def test_freshness_dual_run_compares_without_changing_the_authoritative_answer(
-    api_client,
-) -> None:
-    response = _freshness(api_client(DUAL_RUN_ENV))
-
-    assert response.status_code == 200
-    body = response.json()
-    # Legacy stays authoritative: dual run observes, it does not switch.
-    assert body["availability"]["source"] == "fixture"
-    assert body["freshness"][0]["provider_id"] == "listing.partner_feed"
-
-    platform_arm = body["dual_run"]
-    assert platform_arm["availability"]["source"] == "data_platform"
-    assert platform_arm["availability"]["status"] == "AVAILABLE"
-    assert {row["provider_id"] for row in platform_arm["freshness"]} == {
-        "data_platform.foundation",
-        "data_platform.product",
-    }
-
-
-def test_freshness_reports_an_unwired_platform_arm_instead_of_inventing_one(
+def test_freshness_is_served_from_the_platform_under_every_old_setting(
     api_client, monkeypatch
 ) -> None:
-    """A deployment with no bound transport must say so, not serve an empty read.
+    client = api_client()
 
-    `main.py` leaves the facade `None` when no production binding resolves, so
-    the route has to report an unwired arm rather than create an implicit empty
-    transport of its own.
-    """
+    for setting, env in OLD_SETTINGS.items():
+        _apply(monkeypatch, env)
+        response = _freshness(client)
+
+        assert response.status_code == 200, setting
+        body = response.json()
+        assert body["availability"]["source"] == "data_platform", setting
+        assert body["correlation_id"] == "corr-cutover", setting
+        assert {row["provider_id"] for row in body["freshness"]} == {
+            "data_platform.foundation",
+            "data_platform.product",
+        }, setting
+        assert "cutover" not in body, setting
+        assert "dual_run" not in body, setting
+
+
+def _with_facade(monkeypatch, facade) -> None:
     # `main.py` imports the factory inside its composition function, so the
     # route module is where the binding has to be replaced.
     import apps.api.app.routes.external_data as routes
 
     real = routes.create_external_data_router
 
-    def unwired(**kwargs):
-        kwargs["market_data_facade"] = None
+    def replaced(**kwargs):
+        kwargs["market_data_facade"] = facade
         return real(**kwargs)
 
-    monkeypatch.setattr(routes, "create_external_data_router", unwired)
+    monkeypatch.setattr(routes, "create_external_data_router", replaced)
 
-    body = _freshness(api_client(PLATFORM_ENV)).json()
+
+def test_freshness_reports_an_unwired_platform_arm_instead_of_inventing_one(
+    api_client, monkeypatch
+) -> None:
+    """A deployment with no bound transport must say so, not serve an empty read."""
+    _with_facade(monkeypatch, None)
+
+    body = _freshness(api_client()).json()
 
     assert body["freshness"] == []
     assert body["availability"] == {
@@ -477,33 +311,21 @@ def test_freshness_reports_an_unwired_platform_arm_instead_of_inventing_one(
     }
 
 
-def test_freshness_dual_run_survives_a_failing_platform_arm(
+def test_freshness_reports_a_failing_platform_read_as_unavailable(
     api_client, monkeypatch
 ) -> None:
-    """In dual run the legacy answer is authoritative, so a platform-side
-    failure is reported as an unavailable arm rather than taken out on the caller."""
-
     class _Broken:
         def get_platform_snapshot(self, **_kwargs):
             raise RuntimeError("platform read exploded")
 
-    import apps.api.app.routes.external_data as routes
+    _with_facade(monkeypatch, _Broken())
 
-    real = routes.create_external_data_router
-
-    def broken(**kwargs):
-        kwargs["market_data_facade"] = _Broken()
-        return real(**kwargs)
-
-    monkeypatch.setattr(routes, "create_external_data_router", broken)
-
-    response = _freshness(api_client(DUAL_RUN_ENV))
+    response = _freshness(api_client())
 
     assert response.status_code == 200
     body = response.json()
-    assert body["availability"]["source"] == "fixture"
-    assert body["dual_run"]["availability"]["reason_code"] == "PLATFORM_SNAPSHOT_READ_FAILED"
-    assert "platform read exploded" in body["dual_run"]["error"]
+    assert body["freshness"] == []
+    assert body["availability"]["reason_code"] == "PLATFORM_SNAPSHOT_READ_FAILED"
 
 
 # ---------------------------------------------------------------------------
@@ -511,82 +333,53 @@ def test_freshness_dual_run_survives_a_failing_platform_arm(
 # ---------------------------------------------------------------------------
 
 
-def _scheduler(env: dict[str, str], *, tenant_id: str = "tenant-cutover"):
-    return ODayScheduler(
-        persistence=build_persistence(), tenant_id=tenant_id, env=env
-    )
+class _LiveStoreOps:
+    is_live = True
 
 
-@pytest.mark.parametrize("env", [LEGACY_ENV, DUAL_RUN_ENV], ids=["legacy", "dual_run"])
-def test_scheduler_enqueues_when_configured(
+@every_old_setting
+def test_scheduler_enqueues_no_external_fetch_under_every_old_setting(
     env: dict[str, str],
 ) -> None:
-    scheduler = _scheduler(env)
-
-    assert scheduler.recurring_job_types() == (EXTERNAL_FETCH_JOB_TYPE,)
-
-
-def test_scheduler_enqueues_nothing_by_default() -> None:
-    scheduler = _scheduler({})
-    enqueued: list = []
-    scheduler.job_queue.enqueue = lambda *a, **kw: enqueued.append((a, kw))
+    scheduler = ODayScheduler(
+        persistence=build_persistence(), tenant_id="tenant-cutover", env=env
+    )
 
     scheduler.run_once()
 
     assert scheduler.recurring_job_types() == ()
-    assert enqueued == []
+    assert scheduler.job_queue.claim_next() is None
 
 
-def test_scheduler_still_enqueues_when_configured_legacy() -> None:
-    scheduler = _scheduler(LEGACY_ENV)
-    enqueued: list = []
-    scheduler.job_queue.enqueue = lambda request, **kw: enqueued.append(request)
+def test_scheduler_still_enqueues_its_other_recurring_work() -> None:
+    from types import SimpleNamespace
+
+    bundle = build_persistence()
+    scheduler = ODayScheduler(
+        persistence=SimpleNamespace(
+            job_queue=bundle.job_queue,
+            tenant_repository=bundle.tenant_repository,
+            store_ops_repository=_LiveStoreOps(),
+        ),
+        tenant_id="tenant-cutover",
+        env={},
+    )
 
     scheduler.run_once()
 
-    assert [request.job_type for request in enqueued] == [EXTERNAL_FETCH_JOB_TYPE]
+    job = scheduler.job_queue.claim_next()
+    assert job is not None
+    assert job.job_type == STORE_OPS_MATERIALIZE_JOB_TYPE
+    assert job.payload["tenant_id"] == "tenant-cutover"
 
 
-def test_scheduler_resumes_enqueueing_when_the_kill_switch_is_pulled() -> None:
-    assert _scheduler(ROLLED_BACK_ENV).recurring_job_types() == (EXTERNAL_FETCH_JOB_TYPE,)
-
-
-def test_scheduler_still_reports_a_missing_tenant_after_cutover() -> None:
+def test_scheduler_still_reports_a_missing_tenant() -> None:
     """A deployment that lost its tenant is misconfigured whether or not there
-    is work to enqueue, so the guard must not be skipped by the cutover."""
-    scheduler = _scheduler(PLATFORM_ENV, tenant_id="")
+    is work to enqueue."""
+    scheduler = ODayScheduler(persistence=build_persistence(), tenant_id="", env={})
 
     with pytest.raises(SchedulerTenantConfigurationError):
         scheduler.run_once()
-
-
-def test_scheduler_refuses_an_unreadable_mode_rather_than_guessing() -> None:
-    scheduler = _scheduler({FACADE_MODE_ENV: "BOGUS"})
-    enqueued: list = []
-    scheduler.job_queue.enqueue = lambda *a, **kw: enqueued.append((a, kw))
-
-    with pytest.raises(SchedulerCutoverConfigurationError) as excinfo:
-        scheduler.run_once()
-
-    assert excinfo.value.code == "external_data_cutover_mode_invalid"
-    assert enqueued == []
-
-
-def test_scheduler_loop_survives_an_unreadable_mode() -> None:
-    """Fail closed and stay loud: a bad mode must not become a restart loop."""
-
-    class _Stop:
-        def __init__(self) -> None:
-            self.ticks = 0
-
-        def is_set(self) -> bool:
-            self.ticks += 1
-            return self.ticks > 1
-
-    scheduler = _scheduler({FACADE_MODE_ENV: "BOGUS"})
-    scheduler.export_metrics = lambda: None
-
-    scheduler.loop(stop_event=_Stop(), interval=0)
 
 
 # ---------------------------------------------------------------------------
@@ -594,237 +387,140 @@ def test_scheduler_loop_survives_an_unreadable_mode() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _external_fetch_job() -> JobRecord:
-    from apps.worker.oday_worker import handlers
-
-    return JobRecord(
-        job_type=handlers.EXTERNAL_FETCH_JOB_TYPE,
-        payload={
-            "tenant_id": "tenant-cutover",
-            "provider_id": "listing.partner_feed",
-            "schedule_id": "hourly-listing",
-        },
-        correlation_id="corr-cutover",
-    )
+OLD_JOB_PAYLOAD = {
+    "tenant_id": "tenant-cutover",
+    "provider_id": "listing.partner_feed",
+    "schedule_id": "hourly-listing",
+}
 
 
 class _ExplodingPersistence:
     """Any attribute read means the handler started doing ingestion work."""
 
     def __getattr__(self, name: str):
-        raise AssertionError(f"cutover handler must not touch persistence.{name}")
+        raise AssertionError(f"retired handler must not touch persistence.{name}")
 
 
-def test_worker_dead_letters_external_fetch_by_default(monkeypatch) -> None:
-    from apps.worker.oday_worker import handlers
-
-    monkeypatch.delenv(FACADE_MODE_ENV, raising=False)
-    monkeypatch.delenv(KILL_SWITCH_ENV, raising=False)
+@pytest.mark.parametrize("provider_mode", ["live", "disabled"])
+@every_old_setting
+def test_handler_refuses_without_touching_persistence(
+    monkeypatch, env: dict[str, str], provider_mode: str
+) -> None:
+    _apply(monkeypatch, env)
+    monkeypatch.setenv("ODP_EXTERNAL_PROVIDER_MODE", provider_mode)
+    job = JobRecord(
+        job_type=handlers.EXTERNAL_FETCH_JOB_TYPE,
+        payload=dict(OLD_JOB_PAYLOAD),
+        correlation_id="corr-cutover",
+    )
 
     with pytest.raises(NonRetryableJobError) as excinfo:
-        handlers.handle_external_fetch(_external_fetch_job(), _ExplodingPersistence())
+        handlers.handle_external_fetch(job, _ExplodingPersistence())
 
     message = str(excinfo.value)
-    assert "decommissioned" in message
-    assert CUTOVER_MODE_PLATFORM_PRIMARY in message
+    assert message.startswith("external_fetch_decommissioned:")
+    assert "listing.partner_feed" in message
 
 
-def test_worker_dead_letters_rather_than_retrying_an_unreadable_mode(monkeypatch) -> None:
-    from apps.worker.oday_worker import handlers
-
-    monkeypatch.setenv(FACADE_MODE_ENV, "BOGUS")
-    monkeypatch.delenv(KILL_SWITCH_ENV, raising=False)
-
-    with pytest.raises(NonRetryableJobError) as excinfo:
-        handlers.handle_external_fetch(_external_fetch_job(), _ExplodingPersistence())
-
-    assert FACADE_MODE_ENV in str(excinfo.value)
-
-
-def test_provider_off_overrides_the_unrelated_cutover_switch(monkeypatch) -> None:
-    """Provider-off is authoritative: it must not dead-letter as "decommissioned".
-
-    The market-data cutover switch and the third-party provider switch answer
-    different questions. With providers disabled the worker still has to produce
-    an auditable blocked receipt, so it must proceed past the cutover gate
-    instead of failing the job for an unrelated reason.
-    """
-    from apps.worker.oday_worker import handlers
-
-    monkeypatch.setenv("ODP_EXTERNAL_PROVIDER_MODE", "disabled")
-    monkeypatch.setenv(FACADE_MODE_ENV, CUTOVER_MODE_PLATFORM_PRIMARY)
-    monkeypatch.delenv(KILL_SWITCH_ENV, raising=False)
-
-    with pytest.raises(AssertionError) as excinfo:
-        handlers.handle_external_fetch(_external_fetch_job(), _ExplodingPersistence())
-
-    assert "must not touch persistence" in str(excinfo.value)
-
-
-def test_worker_reads_provider_off_through_the_consumer_boundary() -> None:
-    """``apps/`` may not import ``connectors.provider_registry`` directly.
-
-    ``delivery_toolchain/governance/emgi-consumer-boundary.json`` lists that
-    module in ``forbidden_direct_reference_patterns``: producer internals are
-    owned by alfloop-dev/oday-data-platform. The disabled-mode question is
-    answered through ``workers.scheduled_fetch``, which is the surface product
-    code is allowed to depend on.
-    """
-    from pathlib import Path
-
-    from modules.external_data.workers.scheduled_fetch import (
-        PROVIDER_MODE_DISABLED_REASON_CODE,
-        external_provider_fetch_disabled,
-    )
-
-    repo_root = Path(__file__).resolve().parents[2]
-    source = (repo_root / "apps/worker/oday_worker/handlers.py").read_text(
-        encoding="utf-8"
-    )
-    assert "modules.external_data.connectors" not in source
-    assert "external_provider_fetch_disabled" in source
-
-    assert external_provider_fetch_disabled({"ODP_EXTERNAL_PROVIDER_MODE": "disabled"})
-    assert not external_provider_fetch_disabled({"ODP_EXTERNAL_PROVIDER_MODE": "live"})
-    assert PROVIDER_MODE_DISABLED_REASON_CODE == "provider_mode_disabled"
-
-
-def test_disabled_worker_is_terminal_even_with_an_open_circuit(monkeypatch) -> None:
-    """A circuit left open by the last fetching release must not resurrect retries.
-
-    ``ODP_EXTERNAL_PROVIDER_MODE=disabled`` is the operator closing every
-    third-party source. The scheduler must answer with the reason code the
-    worker recognises as terminal; answering with the stale ``circuit_open``
-    health verdict instead makes the worker raise a retryable failure on a
-    provider this release never contacts, and the schedule re-enqueues it every
-    tick.
-    """
-    from datetime import UTC, datetime
-
-    from apps.worker.oday_worker import handlers
-    from modules.external_data.workers.scheduled_fetch import (
-        PROVIDER_MODE_DISABLED_REASON_CODE,
-        ExternalFetchResiliencePolicy,
-        TenantScopedExternalFetchStateStore,
-    )
-
-    monkeypatch.setenv("ODP_EXTERNAL_PROVIDER_MODE", "disabled")
-    monkeypatch.setenv(FACADE_MODE_ENV, CUTOVER_MODE_PLATFORM_PRIMARY)
-    monkeypatch.delenv(KILL_SWITCH_ENV, raising=False)
-
-    persistence = build_persistence(mode="memory")
-    # Namespaced through the production wrapper rather than a hand-built key, so
-    # the test opens exactly the circuit the handler's scheduler will read.
-    scoped = TenantScopedExternalFetchStateStore(
-        persistence.external_fetch_state_store, "tenant-cutover"
-    )
-    policy = ExternalFetchResiliencePolicy()
-    # The handler runs at wall-clock "now", so the cooldown has to start there
-    # for the circuit to still be open when the run happens.
-    opened_at = datetime.now(UTC)
-    for _ in range(policy.max_consecutive_failures):
-        scoped.record_failure("listing.partner_feed", at=opened_at, policy=policy)
-    assert scoped.circuit_open_until("listing.partner_feed", opened_at) is not None
-
-    handlers.handle_external_fetch(_external_fetch_job(), persistence)
-
-    records = [
-        record
-        for record in persistence.ingestion_run_store.list_runs()
-        if record.provider_id == "listing.partner_feed"
-    ]
-    assert len(records) == 1
-    assert records[0].status == "FAILED"
-    assert records[0].data_status == "BLOCKED"
-    assert [alert["reason_code"] for alert in records[0].alerts] == [
-        PROVIDER_MODE_DISABLED_REASON_CODE
-    ]
-    assert scoped.circuit_open_until("listing.partner_feed", datetime.now(UTC)) is None
-
-
-def test_external_fetch_stays_registered_after_cutover(monkeypatch) -> None:
+def test_external_fetch_stays_registered() -> None:
     """An unregistered type would retry to an opaque 'unknown job type' instead
     of dead-lettering on the first attempt with the operator's reason."""
-    from apps.worker.oday_worker import handlers
-
-    monkeypatch.setenv(FACADE_MODE_ENV, CUTOVER_MODE_PLATFORM_PRIMARY)
-
     registry = handlers.build_default_registry()
 
     assert registry.get(handlers.EXTERNAL_FETCH_JOB_TYPE) is handlers.handle_external_fetch
 
 
-def test_worker_runs_the_legacy_path_when_configured(monkeypatch) -> None:
-    """Explicit LEGACY_ONLY mode allows the handler to proceed past the switch."""
-    from apps.worker.oday_worker import handlers
-
-    monkeypatch.setenv(FACADE_MODE_ENV, CUTOVER_MODE_LEGACY_ONLY)
-    monkeypatch.delenv(KILL_SWITCH_ENV, raising=False)
-
-    with pytest.raises(AssertionError) as excinfo:
-        handlers.handle_external_fetch(_external_fetch_job(), _ExplodingPersistence())
-
-    assert "must not touch persistence" in str(excinfo.value)
-
-
-def test_worker_resumes_the_legacy_path_when_the_kill_switch_is_pulled(
-    monkeypatch,
+@pytest.mark.parametrize("mode", ["memory", "durable"])
+def test_a_job_queued_before_the_retirement_dead_letters_on_its_first_attempt(
+    mode: str, tmp_path
 ) -> None:
-    from apps.worker.oday_worker import handlers
+    bundle = (
+        build_persistence(mode="memory")
+        if mode == "memory"
+        else build_persistence(mode="durable", db_path=tmp_path / "queue.sqlite3")
+    )
+    old_job, _ = bundle.job_queue.enqueue(
+        JobRequest(
+            job_type=handlers.EXTERNAL_FETCH_JOB_TYPE,
+            payload=dict(OLD_JOB_PAYLOAD),
+            idempotency_key="external-fetch:listing.partner_feed:old-window",
+        ),
+        correlation_id="corr-old",
+    )
+    next_job, _ = bundle.job_queue.enqueue(
+        JobRequest(job_type="after-retirement", payload={}, idempotency_key="next"),
+        correlation_id="corr-next",
+    )
+    registry = handlers.build_default_registry()
+    processed: list[str] = []
+    registry.register("after-retirement", lambda job, _persistence: processed.append(job.job_id))
+    worker = ODayWorker(persistence=bundle, registry=registry)
 
-    monkeypatch.setenv(FACADE_MODE_ENV, CUTOVER_MODE_PLATFORM_PRIMARY)
-    monkeypatch.setenv(KILL_SWITCH_ENV, "true")
+    assert worker.run_once() is True
 
-    with pytest.raises(AssertionError) as excinfo:
-        handlers.handle_external_fetch(_external_fetch_job(), _ExplodingPersistence())
+    dead = bundle.job_queue.get(old_job.job_id)
+    assert dead.status == JobStatus.FAILED
+    assert dead.delivery_state == JobDeliveryState.DEAD_LETTER
+    assert "external_fetch_decommissioned" in dead.error_message
+    assert "_retry_count" not in dead.payload
 
-    assert "must not touch persistence" in str(excinfo.value)
+    # The next tick reaches the job behind it, and nothing is left to claim.
+    assert worker.run_once() is True
+    assert processed == [next_job.job_id]
+    assert bundle.job_queue.get(next_job.job_id).status == JobStatus.SUCCEEDED
+    assert worker.run_once() is False
+    assert bundle.job_queue.get(old_job.job_id).status == JobStatus.FAILED
+    assert bundle.ingestion_run_store.list_runs() == []
+
+
+# ---------------------------------------------------------------------------
+# Retained history
+# ---------------------------------------------------------------------------
+
+# One IngestionRunRecord as the last fetching release (b8e822e149) stored it:
+# zlib-compressed pickle of a successful run with one quarantined row. The bytes
+# name each class by import path, which is what this guards.
+STORED_RUN = (
+    "eNp9VVtvG0UUTlDja+KmTQMvBfkhDynFlmOJKLXEU+pCm5KSBN4qDePdY58hu7PuzGyCkZDKQwpI89bh1/CP+BWc"
+    "Ga8vSQO72tWe++07s2/X/vq7tBIuu5dmcZ6AbsPPBpTkCYu54W0+Hici4kZksi3kCLT/YtpkCpy9/3zGOc3lKUSZ"
+    "it179+g396vbtSWVSyZiZ7+eeWwNwUTYSwSZyFF7zJWRoNgQIO4pftna63U73f3Ofveg86RDV8+A5NK0UPh4E2fr"
+    "Y5VdiJhsvN8HtzkiJR0h+FKCUinlMueJs2WjxGgEymHN3iUf6Tgj99GEnQN5fnVrUlPbkFWrs9/qHnzfOehRXp3O"
+    "4/C+JnmyLKHA2nCTa2erZz8cHvb7T/tPKTffUzaTrD077Z994+z6pZBxdun5yjhbISUwIoXlz/fusFb+p/SwEqbl"
+    "cMtWPP+XTHoZkVVPxpAYTvTRir9/d6fuip539NhaEQRk7HB76qxaOPtsqhHiQ8y4cbhj16MsHSewYNylGTEt+Vhj"
+    "ZkJz18LUnN2OuMwkwSS5Lq/P+V7rvs5yFcE1Fdy1D+ZDzQYa1MU8Xn2Ktzn9acK1YTqPItCaXVJnVMrVORvA0KPx"
+    "2D78DwU+NH7uO7ZBCFWQBDSHBNc9Y4GvBifTsY8YZbk07mjV3nuTc0UgFHKZWzeZoWIL+iNbHSrQKCmss63bF+ky"
+    "U+egdHuGzpiFbXD2k7PQlmczD33fDBnBfJOwjBV8jLu4iffwC9zBFpWyPY/IdEKQouWTsXYv3p6srmAH9+wGJZ4I"
+    "M2HDhI+0e5QPbDkldT4iXH1JPaDWNmetb05bHxrT/B9Qb/GxYB8sT53eS0uqwKhJ0fRju/Xh1DWNHT9/R4hbNNfh"
+    "it08mZM3D5ONmZcJASKlbS721NnNQqKCRQFLiFpdEi1gScgeAe1WudhzQuMiNtlynUma3cep0JrExHmTC+WHJCCJ"
+    "aYtsiSQ56JDNnSiLKePv8CvqSBzTJHRT6ObMiDKYmtlyIXX5lcsHVyG+BD8CKnfj5fT7Zq11GqVRPDLXTjm2vH0O"
+    "n+MLWy1K92p3wuGHR9Pi9xx+i8e2ltLx7W1DV4jwa9jwCEw5uyA00ridXSVmZYZ894etwQVIw8KxQ0jbXMLGnNlY"
+    "/AsKFr4iiOHrArIMf/QpIscBHuFLnw3GCDjEEeKfKEj/J3rOvR2e5AMCQ4knoAwh1a7zPBaGhTQ8XZ3+B0IVjRv/"
+    "hHzQ/hdB4Zg5"
+)
+
+
+def test_a_run_stored_by_the_last_fetching_release_is_still_readable(api_client) -> None:
+    raw = zlib.decompress(base64.b64decode(STORED_RUN))
+    assert b"modules.external_data.workers.scheduled_fetch" in raw
+    record = pickle.loads(raw)
+    bundle = build_persistence()
+    bundle.ingestion_run_store.save(record)
+
+    client = api_client(bundle)
+    headers = {**API_HEADERS, "x-tenant-id": "tenant-history"}
+    runs = client.get("/external-data/ingestion-runs", headers=headers)
+    quarantine = client.get("/external-data/quarantine", headers=headers)
+
+    assert record.freshness.provider_id == "listing.partner_feed"
+    assert runs.status_code == 200
+    assert record.run_id in runs.text
+    assert quarantine.status_code == 200
+    assert "missing_required_field" in quarantine.text
 
 
 # ---------------------------------------------------------------------------
 # E2E seeding
 # ---------------------------------------------------------------------------
-
-
-def test_seed_vocabulary_cannot_drift_from_the_facade() -> None:
-    """The seed script restates the contract because it runs without the repo on
-    sys.path. This is the assertion that keeps the restatement honest."""
-    assert seed_product_e2e_data.FACADE_MODE_ENV == FACADE_MODE_ENV
-    assert seed_product_e2e_data.KILL_SWITCH_ENV == KILL_SWITCH_ENV
-    assert seed_product_e2e_data.DEFAULT_CUTOVER_MODE == DEFAULT_CUTOVER_MODE
-
-    for mode in [*seed_product_e2e_data.LEGACY_FETCH_MODES, *CUTOVER_MODES]:
-        env = {FACADE_MODE_ENV: mode}
-        assert seed_product_e2e_data.legacy_ingestion_trigger_available(
-            env
-        ) is legacy_external_fetch_enabled(env), mode
-
-    for truthy in seed_product_e2e_data.KILL_SWITCH_TRUTHY:
-        env = {FACADE_MODE_ENV: CUTOVER_MODE_PLATFORM_PRIMARY, KILL_SWITCH_ENV: truthy}
-        assert seed_product_e2e_data.legacy_ingestion_trigger_available(env) is True
-        assert kill_switch_active(env) is True
-
-
-def test_seed_does_not_call_the_retired_trigger_by_default(monkeypatch) -> None:
-    monkeypatch.delenv(FACADE_MODE_ENV, raising=False)
-    monkeypatch.delenv(KILL_SWITCH_ENV, raising=False)
-
-    posted: list = []
-    monkeypatch.setattr(
-        seed_product_e2e_data,
-        "post_json",
-        lambda url, payload: posted.append(url),
-    )
-
-    assert seed_product_e2e_data.legacy_ingestion_trigger_available() is False
-    assert posted == []
-
-
-def test_seed_still_triggers_ingestion_when_configured(monkeypatch) -> None:
-    monkeypatch.setenv(FACADE_MODE_ENV, CUTOVER_MODE_LEGACY_ONLY)
-    monkeypatch.delenv(KILL_SWITCH_ENV, raising=False)
-
-    assert seed_product_e2e_data.legacy_ingestion_trigger_available() is True
 
 
 def test_seed_waits_for_a_real_published_platform_snapshot(monkeypatch) -> None:
