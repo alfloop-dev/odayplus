@@ -4,7 +4,11 @@
 
 - **子卡**：`ODP-P10-REMOTE-VISUAL-APPROVAL-001-DEV-9`（獨立開發文件交付，僅修改本檔案；未新增 Python 檔，未修改產品程式、測試、設定、收據或原卡）。
 - **原卡與接回位置**：`ODP-P10-REMOTE-VISUAL-APPROVAL-001`（目前狀態維持 `blocked`；原候選 PR #2037 不動）。
-- **分支與基準**：`task/ODP-P10-REMOTE-VISUAL-APPROVAL-001-DEV-9`，已合併最新 `origin/dev` **`1ac294001212`**（merge commit `342580dbb7db78ec0f324a22d41f98997ebe6923`；含 `53c45e9411`，即 PR #2082）。前版基準 `6d8607f9bb39` 到 `1ac294001212` 只改了 6 個 data platform／訂單回填檔案，沒有動到 `apps/web`、`apps/api` 或 `modules`，因此 §4、§5 標明 `6d8607f9bb39` 的實測仍適用。
+- **分支與基準**：`task/ODP-P10-REMOTE-VISUAL-APPROVAL-001-DEV-9`，已合併 `origin/dev` **`78bf602a86f0`**（merge commit `e7fe79313e4c`；含 `53c45e9411`，即 PR #2082）。本文件的 LOCAL 截圖與雜湊是在前一個基準 `1ac294001212`（merge commit `342580dbb7db`）擷取，各表欄名維持該版本；在新基準重驗的結果見下一項。更早的基準 `6d8607f9bb39` 到 `1ac294001212` 只改了 6 個 data platform／訂單回填檔案，沒有動到 `apps/web`、`apps/api` 或 `modules`，因此 §4、§5 標明 `6d8607f9bb39` 的實測仍適用。
+- **新基準 `78bf602a86f0` 重驗（merge commit `e7fe79313e4c`）**：這段只多了 PR #2110（Intake 拒絕稽核），改到 `apps/api` 與 `modules`，沒有改 `apps/web`、`tests/visual`、`tests/e2e`。實跑結果與本文件既有結論一致：
+  - 環境 A 的 18 格（6 條路由 × 3 寬度）：雜湊與 axe 全部與 §2.3 相同，溢位與無標籤按鈕皆為 0。
+  - `/intake/:intakeId` 3 格（新合成案例，Web 改用 `npm run build` 後 `npm run start`）：穩定頁高 7324／5349／4806 與 axe 都與 §2.3 相同；換了案例，雜湊本來就不同。
+  - VDC-001～004 的結果見 §5.1。退役端點仍回 HTTP 422；`network_listings.py` 的引用行號已改為新基準的行號。
 - **重複工作預檢（已完成）**：
   - `origin/dev` 上 `docs/evidence/completion/ODP-P10-REMOTE-VISUAL-APPROVAL-001/package10-region-diff.md` 原先不存在（僅既有 `generated-visual-receipt.json` 與 `generated-visual-receipt.md`）。
   - 本卡僅交付此單一 `.md` 檔。
@@ -260,13 +264,14 @@ try {
 
 - **第一點不同很常見**：500ms 時的畫面不能當成載入完成。同一格在不同次執行中，第一點的頁高也可能不同（例如 `radar` 1440 曾量到 1523），但穩定值每次相同。
 - **與審查者量測相符**：`radar`／`listings` 1440 頁高 1704、1024 頁高 2159、「未確認」0 處，為本輪獨立量得。
+- **擷取前必須先熱機**：穩定判斷擋不住 API 逾時。在 `78bf602a86f0` 第一次重跑時，伺服器剛啟動、同機又在跑其他測試，18 格有 13 格與本表不同；`radar`／`listings` 的文字內出現「連線逾時 — 後端未在時限內回應」，但連續兩點相同，腳本仍判為穩定。該輪不採用；伺服器熱機後單獨重跑，18 格全部相同。重跑時請先各開一次六條路由，並檢查輸出的 `.txt` 沒有「連線逾時」，再採用雜湊。
 - **重現性**：從本文件抽出腳本，在兩個全新空目錄各跑一次環境 A，18 格雜湊與 axe 全部相同（兩次之間只加了一個輸出欄位與並行數）。環境 B 以同一合成案例重拍一次，3 格雜湊也相同。
 - **雜湊的適用限制**：
   - `store`：逾期文字由瀏覽器時鐘逐分鐘計算（`storeOpsViewModel.ts:517`），腳本只在這條路由把時鐘固定為 `2026-12-24T22:00:00Z`。
   - `/intake/:intakeId`：每個新案例的 UUID 與送件時間都不同，換案例或換資料庫後雜湊必然不同，請比對頁高、結構與 axe。
   - `govern` 1440：web 重啟前後曾出現最大 6／255 的字緣色差（文字與頁高相同），雜湊因此不同。
 - **更正 37／39 的歸因**：前版 `listings` 1440 記 39、`radar` 1440 記 37，並歸因於 `next dev` 指示標，這是錯的。前版先拍圖、後量 axe，而畫面當時仍在載入。本輪扣住 `network-scoring` 回應，量到回應前為 390 `34`／1024 `40`／1440 `41`，回應後為 `30`／`36`／`37`，指示標在兩個時點都在。穩定後兩條路由筆數相同。（沒有重現到剛好 39 的那個中間時點。）
-- **退役端點實測**：`POST /api/v1/operator/network-listings/intake/submit` 在 `6d8607f9bb39` 仍回傳 **HTTP 422** `LEGACY_URL_CREATE_RETIRED: use POST /api/v1/canonical-intakes with an explicit reason and scope`（`modules/opsboard/application/network_listings.py:2744`）。
+- **退役端點實測**：`POST /api/v1/operator/network-listings/intake/submit` 在 `78bf602a86f0` 仍回傳 **HTTP 422** `LEGACY_URL_CREATE_RETIRED: use POST /api/v1/canonical-intakes with an explicit reason and scope`（`modules/opsboard/application/network_listings.py:2765`）。
 - **未登入 cookie session 註記**：環境 A/B 在 `fixture/e2e` 模式下背景檢查 `GET /auth/session` 會回 HTTP 401（無任何 `network-scoring` 503）。
 
 #### 可直接重現之最小 LOCAL 擷取腳本（內嵌，不新增 repo 檔案；取代前版兩支腳本）
@@ -497,7 +502,7 @@ async function capture({ r, width }) {
 | 區塊 | 寬度 | 原稿區塊 | Staging `c5ace8df`（**受 503 影響**） | LOCAL `1ac294001212`（`expansion-manager`，穩定畫面） | 判定依據 |
 |---|---|---|---|---|---|
 | 標題列 | 390/1024/1440 | `展店與店網`；KPI `1／1／1／4` | KPI `0／0／0／0`。**受 503 影響**，無法分辨是真的沒有資料還是讀取失敗。分類：`無法判定` | KPI `1 今日新物件／0 進行中候選／3 待審 Review／1 重配候選`，分類：`資料不同`。標題用 `<h2>` 非 `<h1>`，觸發 axe **`page-has-heading-one`（moderate: 1）**，分類：**`產品缺陷`**（D-06） | `NetworkFindAreasWorkspace.tsx:2987` |
-| 六步流程：步驟狀態 | 390/1024/1440 | 1 `✓` 完成、2 標 `目前`，3～6 為無標籤的一般編號 | 六步都是黃底 `未確認`，圓圈為編號 `1`～`6`。**原因是沒有選取候選點，不是 503**：未選取時程式在檢查 `scoring` 讀取結果之前就回傳這個狀態，提示文字也正是「請選取候選點」這一句。分類：`資料不同`（選取狀態與資料模式不同） | 1 `✓`／`HZ-01`、2 `目前步驟`／`L-2024`、3 下一步／`L-2024`、4～6 黃底 `!`／`缺資料`；`未確認` 0 處。這是 fixture 模式由 API 提供的示範步驟，Staging 走的是另一條投影路徑，兩者不能互相代替。與原稿相比，多了編號標籤與 `缺資料` 樣式，且候選點步驟顯示的是物件編號 `L-2024`；查無核准文件。分類：`無法判定` | `networkWorkflowProjection.ts:52-59, 98-104`、`NetworkFindAreasWorkspace.tsx:2799-2830`、`network_listings.py:4027-4098` |
+| 六步流程：步驟狀態 | 390/1024/1440 | 1 `✓` 完成、2 標 `目前`，3～6 為無標籤的一般編號 | 六步都是黃底 `未確認`，圓圈為編號 `1`～`6`。**原因是沒有選取候選點，不是 503**：未選取時程式在檢查 `scoring` 讀取結果之前就回傳這個狀態，提示文字也正是「請選取候選點」這一句。分類：`資料不同`（選取狀態與資料模式不同） | 1 `✓`／`HZ-01`、2 `目前步驟`／`L-2024`、3 下一步／`L-2024`、4～6 黃底 `!`／`缺資料`；`未確認` 0 處。這是 fixture 模式由 API 提供的示範步驟，Staging 走的是另一條投影路徑，兩者不能互相代替。與原稿相比，多了編號標籤與 `缺資料` 樣式，且候選點步驟顯示的是物件編號 `L-2024`；查無核准文件。分類：`無法判定` | `networkWorkflowProjection.ts:52-59, 98-104`、`NetworkFindAreasWorkspace.tsx:2799-2830`、`network_listings.py:4048-4119` |
 | 六步流程：圓圈文字 | 390/1024/1440 | 深底白字，`✓` 與 `2` 清楚可讀 | 六步都是黃底深字，沒有完成或目前狀態可比對。分類：`無法判定` | 步驟 1 的 `✓` 與步驟 2 的 `2` 為灰字 `rgb(110, 120, 145)` 壓在深底上，對比只有 **1.11:1** 與 **2.19:1**，幾乎看不見。圓圈是 `aria-hidden`，axe 不會報。分類：**`產品缺陷`**（D-16） | `networkFindAreas.module.css:2955-2972` |
 | 六步流程：下一步與提示列 | 390/1024/1440 | `下一步：查看本區物件並轉為候選點`，無提示列 | 右上為 `請選取候選點以查看流程`，下方多一條黃底提示 `請選取候選點以查看對應物件與已保存報告；區域與物件頁籤仍可瀏覽。`。分類：`資料不同`（同上，未選取候選點） | `下一步：查看本區物件並轉為候選點`，無提示列。分類：相符（LOCAL） | `networkWorkflowProjection.ts:98-104`、`NetworkFindAreasWorkspace.tsx:3012-3013` |
 | 六步流程：`目前流程` 列 | 390/1024/1440 | 顯示實際對象：`信義松仁生活圈 → 591｜信義區松仁路 18 坪店面 → 尚未建立候選點 → — → — → —` | 只列步驟名稱。分類：`無法判定` | 只列步驟名稱，不顯示選到的區域與物件；390px 右端 `審核` 需捲動才看得到。查無核准文件。分類：`無法判定` | `ExpansionStepper.tsx:104-120` |
@@ -580,7 +585,11 @@ async function capture({ r, width }) {
 
 ### 5.1 既有測試執行總表（於 `origin/dev` `6d8607f9bb39` 實跑，未修改任何測試或設定）
 
-> 本輪合併 `1ac294001212` 後只重跑 VDC-001（29 passed）。VDC-002～004 沒有重跑：新基準沒有改到前端、API 或這些測試，結果沿用下表。
+> 合併 `78bf602a86f0` 後已重跑下列各項，結果與下表相同（表內秒數為 `6d8607f9bb39` 當次的紀錄）：
+> - VDC-001：29 passed，exit 0。
+> - VDC-002：4 passed，exit 0；VDC-003 retained：3 passed，exit 0（兩個 spec 分開執行，皆 `--workers=1 --retries=0`，0 skipped）。環境 B 的 API 沒有 `/platform/health`，需另設 `ODP_PLAYWRIGHT_API_HEALTH_URL=<API URL>/_synthetic/health` 與 `ODP_PLAYWRIGHT_REUSE_EXISTING=1`。
+> - VDC-004：3 failed，exit 1，都停在 `operator-intake-url-parity.spec.ts:58`（D-10）。
+> - VDC-003 `canonical native:` **沒有在新基準於本機重跑**，下表是 `6d8607f9bb39` 的結果。
 
 | 對應 VDC | 實際執行指令 | Exit | Passed | Failed | Skipped | 備註 |
 |---|---|---:|---:|---:|---:|---|
@@ -626,7 +635,7 @@ async function capture({ r, width }) {
 | **D-07** | **Moderate** | `apps/web/features/operator/GovernanceWorkspace.tsx:1288` | 核准詳情標題用 `<h3>`（跳過 `<h2>`），觸發 `heading-order`（1 node） | 以 `ops-lead` 於任一寬度開啟 `?ws=govern`（有核准案件）執行 axe |
 | **D-08** | **Minor (Visual)** | `apps/web/features/operator/networkFindAreas.module.css:1175-1182, 1303-1309` | **已重現**。來源卡的 `.toneBadge` 沒有 `white-space: nowrap` 與 `flex: none`，卡名較長時標籤被壓縮，`已連接` 折成兩行（高 40px，單行為 23px） | 環境 A 以 `expansion-manager` 開啟 `/operator?ws=network&tab=radar`，等 `network-scoring` 回 200 且畫面穩定。1440px 看 `Synthetic intake fixture` 與 `591 licensed broker intake` 兩張卡；1024px 看 `591 licensed broker intake`。390px 不會重現 |
 | **D-09** | **Minor (i18n)** | `apps/web/features/operator/network/ListingRadarPanel.tsx:237, 362, 430` | 繁中介面混出硬編碼英文：`"All zones"`、`"No listings match the selected filter"`、`"No listing selected"` | LOCAL：環境 B 開啟 `/intake/:intakeId`，頁面下方物件清單顯示 `No listings match the selected filter`。另外兩句只在 Staging `network-radar_1440px.png` 看到，LOCAL 未重現 |
-| **D-10** | **Test Drift** | `tests/visual/operator-intake-url-parity.spec.ts:57-58` | 既有視覺測試仍呼叫已退役 `POST /api/v1/operator/network-listings/intake/submit`（`modules/opsboard/application/network_listings.py:2744` 回 422 `LEGACY_URL_CREATE_RETIRED`），3/3 失敗 | 執行 `npx playwright test --config=tests/visual/operator-intake-url.config.ts` |
+| **D-10** | **Test Drift** | `tests/visual/operator-intake-url-parity.spec.ts:57-58` | 既有視覺測試仍呼叫已退役 `POST /api/v1/operator/network-listings/intake/submit`（`modules/opsboard/application/network_listings.py:2765` 回 422 `LEGACY_URL_CREATE_RETIRED`），3/3 失敗 | 執行 `npx playwright test --config=tests/visual/operator-intake-url.config.ts` |
 | **D-11** | **Minor (Visual)** | `apps/web/features/operator/network/intake/intake.module.css:465-471, 610-614, 723-727` | `.inboxFilterBar`（radar）與 `.sectionBox`／`.metaGrid`（`/intake/:intakeId`）皆 `padding: 0px`，導致篩選欄、送件摘要、指派與 SLA、來源政策內容貼齊外框左緣；`.metaGrid` 子項亦缺原稿 5 張獨立白底有框 meta 卡 | 以 `expansion-manager` 開啟 `?ws=network&tab=radar` 或 `/intake/:intakeId`（1440px）檢視 `getComputedStyle(...).padding` |
 | **D-12** | **Major (Mobile)** | `apps/web/features/operator/network/intake/intake.module.css:33-51`、`ListingInboxIntakeView.tsx:116-159` | `.inboxPaginationControls` 缺 `flex-wrap: wrap` 且固定 `width: 320px`，於 390px 下把 `＋ 從網址新增物件` 推到 `left=331..right=472`（被裁切 `+82px`，僅見 `+ 從`） | 以 `expansion-manager` 於 `390×900` 開啟 `?ws=network&tab=radar` |
 | **D-13** | **Minor (Visual)** | `apps/web/features/operator/OperatorConsole.tsx:1420-1452`、`operator.module.css:194-205` | 未授權／鎖定頁籤（`aria-disabled="true"`）缺少原稿 `限` 外框小標記（`Oday Plus Operator Console.dc.html:47`） | 以 `ops-lead`（`x-roles: operations_manager`）開啟 `/operator` 檢視頂部 `展店與店網` 頁籤 |
