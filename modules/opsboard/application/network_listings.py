@@ -35,6 +35,7 @@ import hashlib
 import json
 import math
 import re
+import sqlite3
 import unicodedata
 import uuid
 from collections.abc import Callable, Mapping
@@ -95,7 +96,7 @@ def _atomic_intake_submission(method: Callable[..., Any]) -> Callable[..., Any]:
                         raise NetworkListingPolicyError("INTAKE_SCOPE_CONTEXT_REQUIRED")
                     if authorize is not None:
                         current = _copy(self._listing_intake(kwargs["intake_id"]))
-                        self._lock_cut_over_policy()
+                        self._lock_cut_over_policy(current)
                         authorize(current)
                 return method(self, *args, **kwargs)
         except BaseException:
@@ -253,6 +254,18 @@ class NetworkListingWriteRetired(NetworkListingConflict):
 
 class NetworkListingWriteUnavailable(RuntimeError):
     """Whether the legacy writer still owns this source cannot be established."""
+
+
+class NetworkListingFlagReadFailed(NetworkListingWriteUnavailable):
+    """The database rejected the flag read, so the command's transaction is lost.
+
+    ``record`` is the stored row the command was about to write. The caller
+    decides that row's refusal again once the transaction has ended.
+    """
+
+    def __init__(self, message: str, record: dict[str, Any]) -> None:
+        super().__init__(message)
+        self.record = record
 
 
 class NetworkListingPolicyError(RuntimeError):
@@ -751,17 +764,21 @@ class NetworkListingService:
                 raise NetworkListingPolicyError("CANONICAL_TENANT_REQUIRED") from exc
         return value
 
-    def _lock_cut_over_policy(self) -> None:
+    def _lock_cut_over_policy(self, record: dict[str, Any]) -> None:
         """Hold the flag row before this transaction's first access record.
 
         Flag administration updates its row and then takes the durable audit
         chain. Authorizing inside the transaction takes that same chain, so
         reading the flag only afterwards would deadlock with a flag change.
         Nothing is decided or reported here: the caller's grant comes first,
-        and an unusable owner is refused by ``_refuse_cut_over_write``.
+        and an unusable owner is refused by ``_refuse_cut_over_write``. A read
+        the database rejected ends the command, because PostgreSQL accepts no
+        further statement in that transaction, not even the access record.
         """
         try:
-            self._cut_over({})
+            self._cut_over(record)
+        except NetworkListingFlagReadFailed:
+            raise
         except NetworkListingWriteUnavailable:
             pass
 
@@ -804,6 +821,10 @@ class NetworkListingService:
                 for record in records
             )
         except FeatureFlagStoreUnavailable as exc:
+            # The registry chains the driver's error; every psycopg error has ``sqlstate``.
+            if isinstance(exc.__cause__, sqlite3.Error) or hasattr(exc.__cause__, "sqlstate"):
+                raise NetworkListingFlagReadFailed(
+                    "INTAKE_WRITE_POLICY_UNAVAILABLE", _copy(records[0])) from exc
             raise NetworkListingWriteUnavailable("INTAKE_WRITE_POLICY_UNAVAILABLE") from exc
 
     def refuse_cut_over_intake(self, intake_id: str) -> None:
@@ -2379,7 +2400,7 @@ class NetworkListingService:
         if authorize_existing is None and not self._seed_fixtures:
             raise NetworkListingPolicyError("LISTING_SCOPE_CONTEXT_REQUIRED")
         if authorize_existing is not None:
-            self._lock_cut_over_policy()
+            self._lock_cut_over_policy(records[0])
             for record in records:
                 authorize_existing(_copy(record))
 
