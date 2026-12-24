@@ -290,3 +290,56 @@ for cmd in "git push" "git push origin dev" "git push origin fix/seed-dev-orders
   printf "%-8s | %s\n" "$(python3 "$TMP/.orchestrator/permission_broker.py" classify "$cmd")" "$cmd"
 done && rm -rf "$TMP"
 ```
+
+---
+
+## 7. 補充稽核：`53021cfc` 之後的合併（2026-12-24）
+
+> 由 `ODP-DEV-ORDER-RUN-REREAD-TOOLING-261224-DEV-2`（`Claude2`）補充，第 1 至 6 節未改動。本節只列事實，不是核准，也不是換版決定。
+>
+> **利害揭露：** 本節兩筆合併的核准者都是 `Claude2`，與本節作者相同。請本節的獨立審查者直接對照來源紀錄。
+
+| 項目 | 值 |
+|---|---|
+| 起點（不含） | `53021cfcafdf62d0d44e900fda140d84277643de` |
+| **稽核終點（含）** | `f3e01ded11dd3e1b417887702b25703c83fa9fb4`（開工時的 `origin/dev`） |
+| first-parent 提交數 | 2，全部是 PR 合併，沒有直接提交 |
+
+### 合併清單
+
+| 項目 | PR #2088 | PR #2090 |
+|---|---|---|
+| 任務 | `ODP-INTAKE-SOURCE-FRESHNESS-POLICY-261224` | `ODP-DEV-ORDER-RUN-REREAD-TOOLING-261224-DEV` |
+| 候選 SHA（送審、核准與 PR head 相同） | `8defca4ac1c4a9f0422c2408d8f3fc461b4ffa2b` | `838191b06383737a1a5c7e4a0d2092b18d6154d4` |
+| 合併 SHA | `38fabf44c96e6f8f27d14b5bf8d8eb919d0c76b9` | `f3e01ded11dd3e1b417887702b25703c83fa9fb4` |
+| 第一父提交 | `53021cfcafdf62d0d44e900fda140d84277643de` | `38fabf44c96e6f8f27d14b5bf8d8eb919d0c76b9` |
+| 作者（提交的 `LLM-Agent`） | `Claude`（`82e9b62799`）、`Antigravity2`（`8defca4ac1`） | `Antigravity2` |
+| 核准者 | `Claude2` | `Claude2` |
+| 核准時間（看板 `review_approved`） | 2026-12-24T08:44:28Z | 2026-12-24T08:57:54Z |
+| 合併時間（git／GitHub `mergedAt`） | 08:47:03Z／09:22:13Z | 09:02:33Z／10:01:48Z |
+| 同 SHA 的 CI | `51543149551`：26 成功、1 略過 | `51548202546`：14 成功、8 略過 |
+| 其他檢查 | `51543149523`、`51543149507` 成功 | `51548202479`、`51548202642` 成功 |
+| 重算合併樹 | 與實際相同（`4f402d6875ef`） | 與實際相同（`38151259bf89`） |
+| 變更範圍 | 11 個檔案，含資料庫 migration `000042`／`0036`；未動 `.orchestrator/`、`scripts/` | 只新增本報告 |
+| 看板狀態 | 已封存，`done` | 已封存，`done` |
+
+- 帳號池依現行設定為 `Claude`=`claude_main`、`Claude2`=`claude_lupin`、`Antigravity2`=`antigravity_secondary`，兩筆的核准者都與作者不同池。
+- 兩筆的核准都早於合併。`task-review-gate` 都有「Approved by assigned reviewer Claude2」紀錄；較早的自動檢查 success 不算獨審。
+
+### 查不到或尚未結案
+
+- 兩筆 PR 的 GitHub `reviews` 都是空的，且作者與合併者都是共用帳號 `ajoe734`。GitHub 本身無法證明誰審查，核准者身分只能依看板紀錄。
+- 第 3 節列出的 3 筆 `review_approved` 在本次查核時仍未結案：`DEV-FIX-6D87A6B140C433A0`（#2069）、`DEV-FIX-B6BADE7D67247963`（#2078）、`DEV-FIX-E41027A52C336538`（#2075）。
+- 稽核終點之後的合併不在本節範圍。
+
+### 重查指令
+
+```bash
+git log --first-parent --format='%H %P %s' 53021cfcafdf62d0d44e900fda140d84277643de..f3e01ded11dd3e1b417887702b25703c83fa9fb4
+git merge-tree --write-tree 53021cfcafdf62d0d44e900fda140d84277643de 8defca4ac1c4a9f0422c2408d8f3fc461b4ffa2b
+git rev-parse '38fabf44c96e6f8f27d14b5bf8d8eb919d0c76b9^{tree}'
+git merge-tree --write-tree 38fabf44c96e6f8f27d14b5bf8d8eb919d0c76b9 838191b06383737a1a5c7e4a0d2092b18d6154d4
+git rev-parse 'f3e01ded11dd3e1b417887702b25703c83fa9fb4^{tree}'
+gh pr view 2088 --json headRefOid,mergeCommit,mergedAt,reviews
+gh pr view 2090 --json headRefOid,mergeCommit,mergedAt,reviews
+```
