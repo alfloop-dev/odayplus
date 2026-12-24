@@ -319,19 +319,15 @@ source product_ops/deployment/cloud_run_release_traffic.sh
 # the signal's status. Bash runs these traps after its foreground command, which
 # can outlast the runner's 10-second kill, so the workflow's closing step can
 # finish the trigger restore from the record kept here (see
-# record_release_recovery). Outside the workflow the record is a private
-# temporary directory, removed once nothing is left to restore.
+# record_release_recovery). It starts before the preflight, so that step can
+# also stop a script that outlived its cancelled step this early.
 trap 'exit 130' INT
 trap 'exit 143' TERM
 SCHEDULER_RECOVERY_SCRATCH=""
 SCHEDULER_RECOVERY_DIR="${ODP_SCHEDULER_RECOVERY_DIR:-}"
-if [ -z "${SCHEDULER_RECOVERY_DIR}" ]; then
-  SCHEDULER_RECOVERY_SCRATCH="$(mktemp -d)"
-  SCHEDULER_RECOVERY_DIR="${SCHEDULER_RECOVERY_SCRATCH}"
-  # Replaced by handle_deployment_exit before the first mutation.
-  trap 'rm -rf -- "${SCHEDULER_RECOVERY_SCRATCH}"' EXIT
+if [ -n "${SCHEDULER_RECOVERY_DIR}" ]; then
+  start_release_recovery_record
 fi
-start_release_recovery_record
 
 # #1783 contract §2-§4: production binds the pinned database secret to one
 # read-back database_target (instance incl. createTime, database, DB user,
@@ -521,6 +517,13 @@ echo "  Scheduler Job:    ${SCHEDULER_JOB}"
 echo "  Runtime Mode:     live / production / PostgreSQL"
 echo "----------------------------------------------"
 
+# Outside the workflow the recovery record is a private temporary directory,
+# removed on exit unless the triggers are left unsettled.
+if [ -z "${SCHEDULER_RECOVERY_DIR}" ]; then
+  SCHEDULER_RECOVERY_SCRATCH="$(mktemp -d)"
+  SCHEDULER_RECOVERY_DIR="${SCHEDULER_RECOVERY_SCRATCH}"
+  start_release_recovery_record
+fi
 API_ENV_FILE="$(mktemp)"
 WEB_ENV_FILE="$(mktemp)"
 API_TRAFFIC_SNAPSHOT="$(mktemp)"
