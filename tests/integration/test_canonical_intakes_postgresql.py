@@ -2482,13 +2482,48 @@ def test_native_completion_rollback_and_backpressure_preserve_atomicity_and_same
 
 
 FRESHNESS_PATCH = "infra/db/migrations/000041_native_intake_source_freshness.sql"
+DECLARED_PERIODS_PATCH = "infra/db/migrations/000042_intake_source_freshness_policy.sql"
+# The owner's 2026-12-24 decision, restated here so a changed migration fails.
+DECLARED_PERIODS = {"SRC-591": 604_800, "SRC-RAKUYA": 604_800, "SRC-HOUSEFUN": 604_800, "SRC-BROKER": 1_209_600}
+FRESHNESS_COLUMNS = {"freshness_policy_version", "freshness_max_age_seconds"}
 
 
-def _apply_freshness_patch(db):
+def _apply_sql_file(db, path):
     from pathlib import Path
 
     with db.connect() as connection:
-        connection.execute((Path(__file__).resolve().parents[2] / FRESHNESS_PATCH).read_text())
+        connection.execute((Path(__file__).resolve().parents[2] / path).read_text())
+
+
+def _apply_freshness_patch(db):
+    _apply_sql_file(db, FRESHNESS_PATCH)
+
+
+def _apply_declared_periods(db):
+    _apply_sql_file(db, DECLARED_PERIODS_PATCH)
+
+
+def _registry(db):
+    with db.connect() as connection:
+        return dict(connection.execute("SELECT source_id,to_jsonb(r) FROM intake.source_registry r").fetchall())
+
+
+def _register_authorized_source(db, source_id, **values):
+    """A synthetic row with every authorization column set, so any change shows."""
+    row = {"source_id": source_id, "display_name": "Synthetic " + source_id, "allowed_hosts": ["example.invalid"],
+           "canonicalization_rule_version": "synthetic-v1", "retrieval_mode": "APPROVED_RETRIEVAL",
+           "legal_approval_ref": "synthetic-legal", "license_approval_ref": "synthetic-license",
+           "policy_owner_subject_id": str(uuid4()), "review_expires_at": "2027-06-30T00:00:00+00:00",
+           "requests_per_minute": 3, "concurrent_requests": 2, "kill_switch": False, "production_enabled": True,
+           "version": 7, "created_at": "2026-07-01T00:00:00+00:00", "updated_at": "2026-07-02T00:00:00+00:00", **values}
+    with db.connect() as connection:
+        connection.execute(f"INSERT INTO intake.source_registry ({','.join(row)}) "
+            f"VALUES ({','.join(['%s'] * len(row))})", tuple(row.values()))
+
+
+def _without_freshness(registry):
+    return {source: {key: value for key, value in row.items() if key not in FRESHNESS_COLUMNS}
+            for source, row in registry.items()}
 
 
 def _set_freshness_policy(db, policy, max_age):
@@ -2626,11 +2661,35 @@ def test_processing_evidence_freshness_follows_the_reading_account(canonical_gra
     assert {key: v["freshness"]["verdict"] for key, v in verdicts.items()} == {my_snapshots[0]: "FRESH"}
 
 
+def _rename_source(db, old, new):
+    """Move a synthetic source's rows to a real registry id before anything pins them."""
+    with db.connect() as connection:
+        connection.execute("INSERT INTO intake.source_registry SELECT (jsonb_populate_record(r,"
+            "jsonb_build_object('source_id',%s::text))).* FROM intake.source_registry r WHERE source_id=%s", (new, old))
+        for table in ("intake.parser_releases", "intake.intakes", "intake.source_snapshots", "expansion.listings"):
+            connection.execute(f"UPDATE {table} SET source_id=%s WHERE source_id=%s", (new, old))
+        connection.execute("DELETE FROM intake.source_registry WHERE source_id=%s", (old,))
+
+
 @pytest.fixture(params=["legacy", "native"])
 def queued_score(request, tmp_path, monkeypatch):
-    """One approved score, queued on a registry that predates the freshness patch."""
+    """One approved score, queued on a registry that predates the freshness patch.
+
+    The legacy score belongs to SRC-591 and the native one to SRC-BROKER, so the
+    declared periods really land on the registry row each score has pinned.
+    """
     from tests.integration import test_intake_score_delivery_postgresql as delivery
     from tests.integration import test_operator_intake_promotion_postgresql as promotion
+
+    legacy_listing, seed_native = promotion.Listing, promotion._seed_native_ready_intake
+
+    def seed_broker_intake(db, **kwargs):
+        ids = seed_native(db, **kwargs)
+        _rename_source(db, ids["source_id"], "SRC-BROKER")
+        return {**ids, "source_id": "SRC-BROKER"}
+
+    monkeypatch.setattr(promotion, "Listing", lambda **kwargs: legacy_listing(**{**kwargs, "source_id": "SRC-591"}))
+    monkeypatch.setattr(promotion, "_seed_native_ready_intake", seed_broker_intake)
 
     # Deliberately non-secret, local synthetic material; never production config.
     monkeypatch.setenv("ODP_INTAKE_SCORE_ATTEMPT_SIGNING_KEY", "synthetic-local-score-freshness-test-key")
@@ -2667,15 +2726,20 @@ def _update_registry(score, assignment, *values):
 
 
 @pytest.mark.parametrize("timing", ["queued", "during_inference"])
-@pytest.mark.parametrize("change", ["migration", "policy"])
+@pytest.mark.parametrize("change", ["migration", "policy", "declared_periods", "both_migrations"])
 def test_freshness_patch_and_policy_do_not_invalidate_scores_in_flight(queued_score, change, timing):
     from modules.sitescore.application.intake_score_worker import handle_intake_score
     from modules.sitescore.tests.test_sitescore_production_runtime import RecordingRuntime
 
+    source_id = queued_score.job()["payload"]["admission"]["source_id"]
+
     def apply_change():
-        if change == "migration":
+        if change in {"migration", "both_migrations"}:
             _apply_freshness_patch(queued_score.db)
-        else:
+        if change in {"declared_periods", "both_migrations"}:
+            _apply_declared_periods(queued_score.db)
+            assert _registry(queued_score.db)[source_id]["freshness_max_age_seconds"] == DECLARED_PERIODS[source_id]
+        if change == "policy":
             _update_registry(queued_score, "freshness_policy_version=%s,freshness_max_age_seconds=%s",
                 "daily-listing-v1", 86_400)
 
@@ -2686,7 +2750,7 @@ def test_freshness_patch_and_policy_do_not_invalidate_scores_in_flight(queued_sc
                 apply_change()
             return result
 
-    if change == "policy":
+    if change in {"policy", "declared_periods"}:
         _apply_freshness_patch(queued_score.db)
     if timing == "queued":
         apply_change()
@@ -2712,3 +2776,138 @@ def test_other_registry_changes_without_a_version_still_refuse_queued_scores(que
     current = queued_score.job()
     assert current["status"] == "FAILED" and runtime.calls == []
     assert "SITESCORE_ADMISSION_CHANGED" in json.dumps(current["last_error"])
+
+
+def _alembic_at_0035_with_intake(db):
+    """An environment that already runs 000041, reached through the real Alembic chain."""
+    from shared.infrastructure.persistence.assisted_listing_intake import apply_upgrade_to_database
+    from tests.integration.test_store_opening_backfill import _alembic_upgrade
+
+    _alembic_upgrade(db, "0034")
+    apply_upgrade_to_database(db.url())
+    _alembic_upgrade(db, "0035")
+
+
+def test_declared_periods_reach_only_the_decided_sources_through_alembic(intake_blank_db):
+    from tests.integration.test_store_opening_backfill import _alembic_upgrade
+
+    db = intake_blank_db
+    _alembic_at_0035_with_intake(db)
+    undeclared = ("SRC-AGGREGATOR", "SRC-SYNTHETIC", "SRC-UNLISTED")
+    for source_id in (*DECLARED_PERIODS, *undeclared):
+        _register_authorized_source(db, source_id)
+    before = _registry(db)
+    assert all(row[column] is None for row in before.values() for column in FRESHNESS_COLUMNS)
+
+    _alembic_upgrade(db, "head")
+    after = _registry(db)
+    assert {source: row["freshness_max_age_seconds"] for source, row in after.items()} == {
+        **DECLARED_PERIODS, **dict.fromkeys(undeclared)}
+    assert all(after[source]["freshness_policy_version"].strip() for source in DECLARED_PERIODS)
+    assert all(after[source]["freshness_policy_version"] is None for source in undeclared)
+    # version, approvals, expiry, switches and timestamps are the queued scores' pins.
+    assert _without_freshness(after) == _without_freshness(before)
+
+    _apply_declared_periods(db)
+    assert _registry(db) == after
+
+
+def test_declared_periods_keep_existing_policies_and_add_no_source(intake_db):
+    _apply_freshness_patch(intake_db)
+    _apply_declared_periods(intake_db)
+    assert _registry(intake_db) == {}
+
+    _register_authorized_source(intake_db, "SRC-591", freshness_policy_version="owner-later-v2",
+                                freshness_max_age_seconds=3600)
+    _register_authorized_source(intake_db, "SRC-BROKER")
+    before = _registry(intake_db)
+    for _ in range(2):
+        _apply_declared_periods(intake_db)
+        after = _registry(intake_db)
+        assert set(after) == {"SRC-591", "SRC-BROKER"} and after["SRC-591"] == before["SRC-591"]
+        assert after["SRC-BROKER"]["freshness_max_age_seconds"] == 1_209_600
+        assert _without_freshness(after) == _without_freshness(before)
+
+
+def test_declared_periods_skip_an_absent_context_and_refuse_a_partial_one(intake_blank_db):
+    import psycopg
+
+    from shared.infrastructure.persistence.assisted_listing_intake import apply_upgrade_to_database
+
+    _apply_declared_periods(intake_blank_db)
+    with intake_blank_db.connect() as connection:
+        assert connection.execute("SELECT to_regnamespace('intake')").fetchone() == (None,)
+        connection.execute("CREATE SCHEMA intake")
+        connection.execute("CREATE TABLE intake.source_registry (source_id text PRIMARY KEY)")
+    with pytest.raises(psycopg.errors.ObjectNotInPrerequisiteState, match="partially installed"):
+        _apply_declared_periods(intake_blank_db)
+    with intake_blank_db.connect() as connection:
+        connection.execute("DROP SCHEMA intake CASCADE")
+
+    # Installed, but 000041 never ran on it: say so instead of silently skipping.
+    apply_upgrade_to_database(intake_blank_db.url())
+    with pytest.raises(psycopg.errors.ObjectNotInPrerequisiteState, match="000041"):
+        _apply_declared_periods(intake_blank_db)
+    _apply_freshness_patch(intake_blank_db)
+    _apply_declared_periods(intake_blank_db)
+
+
+def test_newly_registered_sources_get_the_declared_periods(intake_db):
+    from product_ops.migrations.assisted_listing_intake.migrate import IntakeMigrator
+
+    def register(sources=None):
+        connection = intake_db.connect()
+        try:
+            IntakeMigrator(connection).register_sources_and_parsers(sources=sources)
+            connection.commit()
+        finally:
+            connection.close()
+
+    def periods():
+        return {source: (row["freshness_max_age_seconds"], row["version"]) for source, row in _registry(intake_db).items()}
+
+    # Before 000041 the registry has no policy columns; 000042 fills these rows later.
+    register([("SRC-591", "Synthetic", "APPROVED_RETRIEVAL", ["591.com.tw"])])
+    assert not FRESHNESS_COLUMNS & set(_registry(intake_db)["SRC-591"])
+    _apply_freshness_patch(intake_db)
+    # Registration only inserts: an existing row keeps what the migration or owner gave it.
+    register()
+    assert periods() == {"SRC-591": (None, 1), "SRC-BROKER": (1_209_600, 1)}
+    with intake_db.connect() as connection:
+        connection.execute("DELETE FROM intake.source_registry")
+
+    register()
+    assert periods() == {"SRC-591": (604_800, 1), "SRC-BROKER": (1_209_600, 1)}
+    register([(source, "Synthetic", "ASSISTED_ENTRY_ONLY", []) for source in ("SRC-RAKUYA", "SRC-HOUSEFUN", "SRC-SYNTHETIC")])
+    assert periods() == {**{source: (seconds, 1) for source, seconds in DECLARED_PERIODS.items()}, "SRC-SYNTHETIC": (None, 1)}
+    registered = _registry(intake_db)
+    assert registered["SRC-SYNTHETIC"]["freshness_policy_version"] is None
+
+    # Same values and policy version as the migration gives to existing rows.
+    with intake_db.connect() as connection:
+        connection.execute("UPDATE intake.source_registry SET freshness_policy_version=NULL,freshness_max_age_seconds=NULL")
+    _apply_declared_periods(intake_db)
+    assert _registry(intake_db) == registered
+
+
+@pytest.mark.parametrize("source_id", ["SRC-591", "SRC-BROKER", "SRC-SYNTHETIC"])
+def test_declared_periods_are_read_as_fresh_before_and_stale_at_the_bound(canonical_graph, native_api, source_id):
+    _, _, _, db = canonical_graph
+    client, _, _ = native_api
+    receipt, (inside, reached), _, _ = _retained_processing_evidence(canonical_graph, native_api, 2)
+    _rename_source(db, "synthetic-feed", source_id)
+    _apply_freshness_patch(db)
+    _apply_declared_periods(db)
+    period = timedelta(seconds=DECLARED_PERIODS.get(source_id, 604_800))
+    _age_snapshot(db, inside, period - timedelta(hours=1))
+    _age_snapshot(db, reached, period)
+
+    _, verdicts = _snapshot_freshness(client, receipt["intake_id"])
+    read = {key: (item["freshness"]["verdict"], item["freshness"]["max_age_seconds"]) for key, item in verdicts.items()}
+    if source_id in DECLARED_PERIODS:
+        seconds = DECLARED_PERIODS[source_id]
+        assert read == {inside: ("FRESH", seconds), reached: ("STALE", seconds)}
+        assert all(item["freshness"]["policy_version"].strip() for item in verdicts.values())
+    else:
+        assert read == {inside: ("UNKNOWN", None), reached: ("UNKNOWN", None)}
+        assert {item["freshness"]["reason_code"] for item in verdicts.values()} == {"SOURCE_FRESHNESS_POLICY_UNDEFINED"}
