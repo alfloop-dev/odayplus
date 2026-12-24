@@ -642,6 +642,42 @@ def _client(monkeypatch, bundle, **flags):
         return workflow._client(bundle)
 
 
+def _break_flag_owner(bundle, fault, monkeypatch=None):
+    """Make the policy unusable the way ``fault`` names; "missing" is composed without an owner instead."""
+    if fault == "rejected":
+        _fail_flag_read(monkeypatch, bundle, read=1)
+    elif fault == "corrupt":
+        bundle.feature_flag_registry.store.put(
+            COLLECTION, DOCUMENT, {"schema_version": 1, "flags": {KEY: {"enabled": False}}})
+    elif fault == "uninitialized":
+        bundle.engine.execute("DELETE FROM durable_documents WHERE collection = ?", (COLLECTION,))
+
+
+FAULTS = ["missing", "corrupt", "uninitialized"]
+
+
+class RejectsDenials(DurableAuditLog):
+    """An audit store whose database refuses every denial record."""
+
+    def record(self, event):
+        if event.outcome == "deny":
+            self._engine.query_one("SELECT 1 / 0")
+        return super().record(event)
+
+
+class ObservesDenials(DurableAuditLog):
+    """Notes whether the writer still had a transaction open when a denial was recorded."""
+
+    def __init__(self, engine):
+        super().__init__(engine)
+        self.open_transactions = []
+
+    def record(self, event):
+        if event.outcome == "deny":
+            self.open_transactions.append(_in_transaction(self._engine))
+        return super().record(event)
+
+
 def _business_rows(engine):
     """Every business row a legacy command can touch.
 
@@ -1151,13 +1187,53 @@ ORIGINAL_ZONE, MOVED_ZONE = "synthetic-original-zone", "synthetic-moved-zone"
 STORE_UNAVAILABLE = "FEATURE_FLAG_STORE_UNAVAILABLE"
 
 
+# These two decide their grant once, before the transaction.
+SINGLE_CHECK = ["convert", "adopt"]
+
+
+def _single_check_case(bundle, monkeypatch, action, *, audit_log=None, **flags):
+    """A Listing conversion, or a new geocode for the Candidate an earlier adoption created."""
+    composed = replace(bundle, audit_log=audit_log(bundle.engine)) if audit_log else bundle
+    address = "新北市新莊區興德路100號"
+    point = {"latitude": 25.036, "longitude": 121.45, "precision": "rooftop"}
+    monkeypatch.setattr(routes, "approved_geocode_provider", lambda: lambda *_: {"results": [{
+        **point, "confidence": 0.96, "provider_id": "geocode.primary_api",
+        "provider_request_id": "synthetic-geocode-1", "admin_city": "新北市", "admin_district": "新莊區"}]})
+    client = TestClient(_client(monkeypatch, composed, **flags).app, raise_server_exceptions=False)
+    if action == "convert":
+        listings = bundle.listing_repository_for_tenant(TENANT)
+        for row in _service().export_state()["listings"]:
+            listings.save_listing(*_service()._dict_to_listing(row))
+            bundle.operator_intake_repository_for_tenant(TENANT).save_listing_metadata(row["id"], row)
+        listing_id, path = SOURCE, f"/listings/{SOURCE}/convert"
+        body = {"riskSummary": "Synthetic local risk", "riskAcknowledged": True}
+    else:
+        path = "/geocode/adopt"
+        body = {"action": "candidate_selected", "addressRaw": address, "heatZoneId": "HZ-SYNTHETIC",
+                "riskSummary": "Synthetic local risk",
+                "selected": {**point, "provider": "geocode.primary_api", "providerRequestId": "synthetic-geocode-1"}}
+        for step, payload in (("search", {"address": address}), ("adopt", body)):
+            prepared = client.post(f"{BASE}/geocode/{step}", json=payload,
+                                   headers=_headers(key=f"synthetic-geocode-{step}"))
+            assert prepared.status_code == 200, prepared.text
+        listing_id = prepared.json()["listing"]["id"]
+        body["candidateId"] = prepared.json()["candidate"]["id"]
+
+    def send(key="synthetic-refused-in-transaction"):
+        return client.post(f"{BASE}{path}", json=body, headers=_headers(key=key))
+
+    return SimpleNamespace(send=send, client=client, resource=f"listing/{listing_id}", audit_log=composed.audit_log)
+
+
 @pytest.fixture
 def operator_case(bridge_database, monkeypatch):
     """One Operator command over HTTP, with another replica that can move its grant."""
     _as_reviewer(bridge_database)
     bundle, admin = _bundle(bridge_database, monkeypatch), _bundle(bridge_database, monkeypatch)
 
-    def build(action, *, audit_log=None):
+    def build(action, *, audit_log=None, **flags):
+        if action in SINGLE_CHECK:
+            return _single_check_case(bundle, monkeypatch, action, audit_log=audit_log, **flags)
         if action in MARKERS:
             rows = {row["id"]: row for row in _service().export_state()["listings"]}
             listings = bundle.listing_repository_for_tenant(TENANT)
@@ -1181,7 +1257,7 @@ def operator_case(bridge_database, monkeypatch):
             _move_case(admin, ORIGINAL_ZONE)
             resource, move_grant = f"intake/{intake_id}", partial(_move_case, admin, MOVED_ZONE)
         composed = replace(bundle, audit_log=audit_log(bundle.engine)) if audit_log else bundle
-        client = TestClient(_client(monkeypatch, composed).app, raise_server_exceptions=False)
+        client = TestClient(_client(monkeypatch, composed, **flags).app, raise_server_exceptions=False)
         client.headers["x-heat-zone-ids"] = ORIGINAL_ZONE
 
         def send(key="synthetic-refused-in-transaction"):
@@ -1189,7 +1265,8 @@ def operator_case(bridge_database, monkeypatch):
                 return client.post(f"{BASE}{path}", json=body, headers={**_headers(key=key), "If-Match": 'W/"7"'})
             return _command(client, action, intake_id, key=key, version=3)  # Recording the zone added one.
 
-        return SimpleNamespace(send=send, client=client, resource=resource, move_grant=move_grant)
+        return SimpleNamespace(send=send, client=client, resource=resource, move_grant=move_grant,
+                               audit_log=composed.audit_log)
 
     try:
         yield SimpleNamespace(build=build, bundle=bundle, admin=admin)
@@ -1236,14 +1313,7 @@ def _fail_flag_read(monkeypatch, bundle, *, read):
 @live
 @pytest.mark.parametrize("action", COMMANDS)
 def test_grant_lost_after_the_route_check_is_denied_and_recorded_once(operator_case, monkeypatch, action):
-    bundle, open_transactions = operator_case.bundle, []
-
-    class ObservesDenials(DurableAuditLog):
-        def record(self, event):
-            if event.outcome == "deny":
-                open_transactions.append(_in_transaction(self._engine))
-            return super().record(event)
-
+    bundle = operator_case.bundle
     case = operator_case.build(action, audit_log=ObservesDenials)
     snapshot, seen = {}, _access_events(bundle)
 
@@ -1262,7 +1332,7 @@ def test_grant_lost_after_the_route_check_is_denied_and_recorded_once(operator_c
     assert (denial.resource, denial.metadata["reason"]) == (case.resource, "SCOPE_DENIED")
     assert events[-1] == denial and denial.actor in {MANAGER, APPROVER}
     # The command's locks, including the audit chain, are released before this write.
-    assert open_transactions == [False]
+    assert case.audit_log.open_transactions == [False]
     assert bundle.audit_log.verify_chain().ok
 
 
@@ -1326,35 +1396,65 @@ def test_lost_grant_stays_the_answer_when_the_flag_read_also_fails(operator_case
 
 
 @live
-@pytest.mark.parametrize("cause", ["grant", "flag"])
+@pytest.mark.parametrize("cause", ["grant", "flag", "owner"])
 @pytest.mark.parametrize("action", ["correct", "merge"])
 def test_unwritable_denial_record_keeps_the_refusal_and_is_logged(
     operator_case, monkeypatch, caplog, action, cause,
 ):
-    class RejectsDenials(DurableAuditLog):
-        def record(self, event):
-            if event.outcome == "deny":
-                self._engine.query_one("SELECT 1 / 0")
-            return super().record(event)
-
     bundle, case = operator_case.bundle, operator_case.build(action, audit_log=RejectsDenials)
     seen, snapshot = _access_events(bundle), {}
 
     def change():
         if cause == "grant":
             case.move_grant()
+        elif cause == "owner":
+            _break_flag_owner(bundle, "uninitialized")
         snapshot["rows"] = _business_rows(bundle.engine)
 
     _before_the_transaction(monkeypatch, change)
     if cause == "flag":
         _fail_flag_read(monkeypatch, bundle, read=1)
     refused = case.send()
-    expected = (403, "SCOPE_DENIED") if cause == "grant" else (503, STORE_UNAVAILABLE)
+    expected = {"grant": (403, "SCOPE_DENIED"), "flag": (503, STORE_UNAVAILABLE), "owner": (503, UNAVAILABLE)}[cause]
     assert (refused.status_code, refused.json()["detail"]) == expected
     assert _business_rows(bundle.engine) == snapshot["rows"]
     assert "deny" not in [event.outcome for event in _access_events(bundle, seen)]
     (logged,) = [row for row in caplog.records if "denial audit failed" in row.getMessage()]
     assert logged.levelname == "ERROR" and logged.exc_info and expected[1] in logged.getMessage()
+
+
+def _refused_and_recorded_once(bundle, audit_log, seen, resource):
+    """The grant was given, so the unreadable policy is the only denial, written after the rollback."""
+    events = _access_events(bundle, seen)
+    print([(event.outcome, event.resource, event.metadata["reason"]) for event in events])
+    (denial,) = [event for event in events if event.outcome == "deny"]
+    assert events[-1] == denial and denial.resource == resource
+    assert (denial.metadata["reason"], denial.metadata["policy_id"]) == (UNAVAILABLE, "intake_feature_flag")
+    assert denial.metadata["tenant_id"] == TENANT and denial.actor in {MANAGER, APPROVER, OWNER}
+    assert audit_log.open_transactions == [False]
+    assert bundle.audit_log.verify_chain().ok
+    return denial
+
+
+@live
+@pytest.mark.parametrize("action,fault", [
+    *((action, fault) for action in COMMANDS + SINGLE_CHECK for fault in FAULTS),
+    # The other commands decide their grant again after a rejected read; see above.
+    *((action, "rejected") for action in SINGLE_CHECK),
+])
+def test_unusable_flag_owner_refusal_is_recorded_once(operator_case, monkeypatch, action, fault):
+    bundle = operator_case.bundle
+    case = operator_case.build(
+        action, audit_log=ObservesDenials, **({"feature_flags": None} if fault == "missing" else {}))
+    _break_flag_owner(bundle, fault, monkeypatch)
+    before, seen = _business_rows(bundle.engine), _access_events(bundle)
+    refused = case.send()
+    print(action, fault, refused.status_code, refused.text)
+    assert (refused.status_code, refused.json()) == (503, {"detail": UNAVAILABLE})
+    assert _business_rows(bundle.engine) == before
+    # A merge is refused for the Listing the command names, not for its target.
+    resource = f"listing/{SOURCE}" if action == "merge" else case.resource
+    _refused_and_recorded_once(bundle, case.audit_log, seen, resource)
 
 
 @live
@@ -1834,6 +1934,38 @@ def test_unusable_flag_owner_refuses_v1_command_as_unavailable(bridge_database, 
 
 
 @live
+@pytest.mark.parametrize("command,fault", [
+    *((command, "uninitialized") for command in V1_COMMANDS + V1_SOURCELESS),
+    # One command that owns its transaction, and the three that load their case in a longer one.
+    *((command, fault) for command in ("quarantine", "request-promotion", "review-promotion", "retry-job")
+      for fault in ("missing", "corrupt", "rejected")),
+])
+def test_v1_unusable_flag_owner_refusal_is_recorded_once(bridge_database, monkeypatch, command, fault):
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        audit_log = ObservesDenials(bundle.engine)
+        client = _v1_client(bundle, audit_log=audit_log)
+        send = _v1_command(bridge_database, bundle, client, monkeypatch, command)
+        if fault == "missing":
+            client.app.state.feature_flag_registry = None
+        _break_flag_owner(bundle, fault, monkeypatch)
+        before, seen = _business_rows(bundle.engine), _access_events(bundle)
+        refused = send()
+        print(command, fault, refused.status_code, refused.text)
+        assert (refused.status_code, refused.json()["detail"]) == (503, UNAVAILABLE)
+        assert _business_rows(bundle.engine) == before
+        # A command without a recorded case is refused as a whole, not for one Intake.
+        resource = "listing_collection"
+        if command in V1_COMMANDS:
+            (intake_id,) = bundle.assisted_intake_store.intakes
+            resource = f"intake/{intake_id}"
+        denial = _refused_and_recorded_once(bundle, audit_log, seen, resource)
+        assert denial.action == ("create" if command in {"submit-batch", "commit-xlsx"} else "update")
+    finally:
+        bundle.engine.close()
+
+
+@live
 def test_v1_approval_also_refuses_when_only_the_target_listing_source_moved(bridge_database, monkeypatch):
     """Approval rewrites the Listing, as an Operator revise decision does; a rejection does not."""
     bundle = _bundle(bridge_database, monkeypatch)
@@ -2133,6 +2265,48 @@ def test_v1_grant_lost_before_the_row_lock_is_denied_and_audited(bridge_database
         store.refresh(TENANT)
         assert not store.promotions and not store.replays
         assert all(job["status"] == "FAILED" for job in store.jobs.values())
+    finally:
+        bundle.engine.close()
+        admin.engine.close()
+
+
+@live
+@pytest.mark.parametrize("cause", ["grant", "owner"])
+@pytest.mark.parametrize("command", V1_LOCKED_COMMANDS)
+def test_v1_unwritable_denial_record_keeps_the_refusal_and_is_logged(
+    bridge_database, monkeypatch, caplog, command, cause,
+):
+    bundle, admin = _bundle(bridge_database, monkeypatch), _bundle(bridge_database, monkeypatch)
+    pending, snapshot = [], {}
+
+    class ChangesAfterTheAttempt(RejectsDenials):
+        def record(self, event):
+            recorded = super().record(event)
+            if pending:
+                pending.pop()()
+                snapshot["rows"] = _business_rows(admin.engine)
+            return recorded
+
+    try:
+        client = _v1_client(bundle, audit_log=ChangesAfterTheAttempt(bundle.engine))
+        send = _v1_command(bridge_database, bundle, client, monkeypatch, command)
+        _move_case(admin, ORIGINAL_ZONE)
+        client.headers["x-heat-zone-ids"] = ORIGINAL_ZONE
+        client._transport.raise_server_exceptions = False
+        seen = _access_events(bundle)
+        pending.append(partial(_move_case, admin, MOVED_ZONE) if cause == "grant"
+                       else partial(_break_flag_owner, admin, "uninitialized"))
+        refused = send()
+        print("V1", command, cause, refused.status_code, refused.text)
+        assert not pending
+        expected = (403, "SCOPE_DENIED") if cause == "grant" else (503, UNAVAILABLE)
+        assert refused.status_code == expected[0], refused.text
+        assert refused.json()["detail"] == expected[1]
+        assert _business_rows(bundle.engine) == snapshot["rows"]
+        # Nothing claims a denial record that the store refused.
+        assert [event.outcome for event in _access_events(bundle, seen)] == ["allow"]
+        (logged,) = [row for row in caplog.records if "denial audit failed" in row.getMessage()]
+        assert logged.levelname == "ERROR" and logged.exc_info and expected[1] in logged.getMessage()
     finally:
         bundle.engine.close()
         admin.engine.close()
