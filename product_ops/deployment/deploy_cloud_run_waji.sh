@@ -590,7 +590,7 @@ handle_deployment_exit() {
     fi
     if [ "${SCHEDULER_ROLLBACK_ARMED}" = "true" ]; then
       echo "Restoring the recorded Cloud Scheduler trigger targets." >&2
-      if restore_release_scheduler_triggers "${UNFINISHED_MIGRATION_JOB:-}" \
+      if restore_scheduler_triggers "${UNFINISHED_MIGRATION_JOB:-}" \
         "${SCHEDULER_SCHEDULE_NAME}" "${SCHEDULER_TRIGGER_SNAPSHOT}" \
         "${WORKER_SCHEDULE_NAME}" "${WORKER_TRIGGER_SNAPSHOT}"; then
         record_release_recovery phase restored

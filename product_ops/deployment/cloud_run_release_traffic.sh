@@ -922,7 +922,7 @@ migration_job_idle() {
 # migration may still be writing. The first argument is the migration Job when
 # this release started it and has not seen it finish, else empty. A trigger that
 # did not exist before the release is always removed: that enables nothing.
-restore_release_scheduler_triggers() {
+restore_scheduler_triggers() {
   local migration_job="$1" hold=false failed=0 index exists
   shift
   local pairs=("$@")
@@ -1019,7 +1019,7 @@ finalize_release_scheduler_triggers() {
   esac
   migration_job="$(cat "${dir}/migration-job")" || return 1
   echo "This step restores Cloud Scheduler triggers only; check API/Web traffic separately." >&2
-  if ! restore_release_scheduler_triggers "${migration_job}" \
+  if ! restore_scheduler_triggers "${migration_job}" \
     "${SCHEDULER_SCHEDULE_NAME}" "${dir}/scheduler.json" \
     "${WORKER_SCHEDULE_NAME}" "${dir}/worker.json"; then
     echo "Error: Cloud Scheduler triggers '${SCHEDULER_SCHEDULE_NAME}' and '${WORKER_SCHEDULE_NAME}' need manual recovery; do not start another release first (it would record the paused state as the original)." >&2
