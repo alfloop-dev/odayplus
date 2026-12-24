@@ -21,7 +21,7 @@ from uuid import uuid4
 import pytest
 
 from apps.data_platform.config import DataPlaneConfig
-from apps.data_platform.contracts import BackfillWindow, SourceKind
+from apps.data_platform.contracts import BackfillWindow, OrderRunSettlementApproval, SourceKind
 from apps.data_platform.dlt_runtime import RawLoadResult
 from apps.data_platform.identifiers import (
     brand_id_for_merchant,
@@ -484,6 +484,68 @@ def test_a_run_whose_content_is_not_reproduced_stays_unsettled(plane: Plane, cap
     assert "order-006" in _refused(plane, capsys, failed, 5, 12)
     plane.orders.documents["order-006"] = kept
     assert plane.settle(failed, 5, 12) == 0
+
+
+@pytest.mark.parametrize("state", ["RUNNING", "FAILED", "RECONCILIATION_FAILED"])
+def test_an_interrupted_whole_month_reread_vetoes_every_later_31_day_reread(
+    plane: Plane, capsys, state: str
+) -> None:
+    """Reproduce what blocks recovery, with the CLI limit and without it.
+
+    The 32-day reads below use the production runner, store and views directly,
+    because the CLI refuses that window. They show the limit is not the only
+    obstacle: an approval binds the interrupted reread to one completion, and
+    its own 31-day window keeps vetoing any other 31-day completion.
+    """
+    def settle_without_cli_limit(run: str) -> None:
+        reread = plane.runner.run_partition(SourceKind.ORDERS, _window(0, 32), resume=False)
+        plane.runner.settle_order_run(
+            OrderRunSettlementApproval(
+                run_id=run, reason="SIMULATED", evidence_ref="SIMULATED", approved_by="approver",
+                approved_at=datetime.now(UTC) - timedelta(minutes=1), recorded_by="operator",
+            ),
+            str(reread.as_dict()["run_id"]),
+        )
+
+    for offset in range(32):
+        plane.order(offset)
+    plane.historical_run(_window(0, 31), days_ago=12)
+    # 9903ec60: legacy bounds, and an earlier run already owned what it read.
+    original = _failed_reconciliation(plane, _window(0, 31), valid=0, days_ago=10)
+    late = plane.order(5, suffix="-late")
+    if state == "RUNNING":
+        interrupted = _running(plane, _window(0, 31), limit=None, days_ago=2)
+    elif state == "FAILED":
+        interrupted = plane.historical_run(_window(0, 31), days_ago=2, **FAILED)
+    else:
+        interrupted = plane.historical_run(
+            _window(0, 31), days_ago=2, status=state, reconciled=False, valid_loaded=1
+        )
+    assert plane.sql(
+        "SELECT source_id FROM data_plane.canonical_lineage WHERE run_id = %s", interrupted
+    ) == [(late,)]
+    before = plane.runs(original, interrupted), plane.lineage(), plane.clocks()
+
+    # Neither run can be settled by rereading the same window, and the only
+    # wider window is refused by the CLI.
+    for run in (original, interrupted):
+        assert "does not admit" in _refused(plane, capsys, run, 0, 31)
+    with pytest.raises(ValueError, match="between 1 and 31"):
+        plane.settle(interrupted, 0, 32)
+
+    # A 32-day reread settles the interrupted one, but the original still
+    # cannot use its own 31-day window.
+    settle_without_cli_limit(interrupted)
+    assert plane.unsettled() == {original}
+    assert "does not admit" in _refused(plane, capsys, original, 0, 31)
+
+    # Using the 32-day window for the original too settles everything.
+    settle_without_cli_limit(original)
+    assert plane.unsettled() == set()
+    assert plane.runs(original, interrupted) == before[0]
+    assert set(before[1]) <= set(plane.lineage())
+    clocks = plane.clocks()
+    assert {key: clocks[key] for key in before[2]} == before[2]
 
 
 def test_running_quarantined_or_uncovered_runs_stay_unsettled(plane: Plane, capsys) -> None:
