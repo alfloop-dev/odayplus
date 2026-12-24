@@ -460,7 +460,7 @@ class WorkerSettlementPathTests(unittest.TestCase):
     def test_failed_runner_waits_for_its_process_to_exit_before_the_decision_settles(self) -> None:
         """A runner that reported failure cannot continue, but it is not gone yet either."""
         self._assert_decision_waits_for_exit(
-            self._parked_worker(runner_status="failed", exit_code=1), terminations=2
+            self._parked_worker(runner_status="failed", exit_code=1, deferred_tool_use=None), terminations=2
         )
 
     def test_deferred_session_waits_for_its_process_to_exit_before_the_decision_settles(self) -> None:
