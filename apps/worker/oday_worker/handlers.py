@@ -247,7 +247,32 @@ def build_batch_listing_intake_service(tenant_id: str, persistence: PersistenceB
         intake_repository=intake_repo,
         seed_fixtures=False,
         tenant_id=tenant_id,
+        feature_flags=getattr(persistence, "feature_flag_registry", None),
+        job_queue=getattr(persistence, "job_queue", None),
     )
+
+
+def refuse_cut_over_batch_intake(
+    tenant_id: str, *, feature_flags: Any, engine: Any, job_queue: Any,
+) -> None:
+    """Ask the intake service's own cutover check about the source every batch row records.
+
+    ``NetworkListingService`` owns the flag and both refusals. No row exists yet,
+    so this only presents the server-owned source, never a submitted value. Call
+    it inside the transaction of the write it admits.
+    """
+    from types import SimpleNamespace
+
+    from modules.opsboard.application.network_listings import NetworkListingService
+
+    NetworkListingService(
+        intake_repository=SimpleNamespace(
+            _store=SimpleNamespace(engine=engine),
+            get_intake=lambda _: {"sourceId": BATCH_LISTING_INTAKE_SOURCE_ID},
+            list_intakes=lambda: [], list_idempotency_records=lambda: [],
+        ),
+        seed_fixtures=False, tenant_id=tenant_id, feature_flags=feature_flags, job_queue=job_queue,
+    ).refuse_cut_over_intake(BATCH_LISTING_INTAKE_SOURCE_ID)
 
 
 def _default_batch_listing_item_executor(
@@ -271,6 +296,7 @@ def _default_batch_listing_item_executor(
     from modules.opsboard.application.network_listings import (
         NetworkListingConflict,
         NetworkListingPolicyError,
+        NetworkListingWriteRetired,
     )
     from shared.jobs.receipts import ItemError
 
@@ -315,6 +341,8 @@ def _default_batch_listing_item_executor(
             actor_name=actor_name,
             require_absent=require_absent,
         )
+    except NetworkListingWriteRetired:
+        raise  # A moved source is a decision about the whole batch, not this row.
     except NetworkListingConflict as exc:
         raise NonRetryableJobError(f"{LEGACY_PRE_CUTOVER_DRAIN_CODE}: {exc}") from exc
     except NetworkListingPolicyError as exc:
@@ -518,7 +546,7 @@ class _AtomicBatchNonRetryableError(_AtomicBatchFailureMixin, NonRetryableJobErr
     """Permanent atomic batch failure; outer SQL transaction rolled back."""
 
 
-def _attach_worm_failure_payload(
+def _attach_batch_failure_payload(
     exc: BaseException,
     *,
     job: JobRecord,
@@ -527,9 +555,10 @@ def _attach_worm_failure_payload(
     attempt_num: int,
     started_at: str,
     created_at: str,
-    unresolved: bool,
+    error_code: str,
+    retryable: bool = True,
 ) -> BaseException:
-    """Attach a truthful rolled-back failure receipt builder for dead-letter WORM failures."""
+    """Attach a truthful rolled-back receipt builder for a failure of the whole batch."""
     from shared.jobs.receipts import (
         DurableJobReceipt,
         ItemError,
@@ -539,10 +568,9 @@ def _attach_worm_failure_payload(
     )
 
     occurred_at = datetime.now(UTC).isoformat()
-    error_code = "AUDIT_WORM_UNRESOLVED" if unresolved else "AUDIT_WORM_WRITE_FAILED"
     error_message = str(exc) or (
         "Completion audit WORM write outcome is unresolved; batch commit withheld"
-        if unresolved
+        if error_code == "AUDIT_WORM_UNRESOLVED"
         else "Completion audit WORM write failed; batch commit rolled back"
     )
 
@@ -566,7 +594,7 @@ def _attach_worm_failure_payload(
                     error=ItemError(
                         code=error_code,
                         message=error_message,
-                        retryable=True,
+                        retryable=retryable,
                     ),
                     idempotency_key=raw_item.get("idempotency_key"),
                     last_attempt_at=occurred_at,
@@ -682,10 +710,17 @@ def handle_batch_listing_intake(job: JobRecord, persistence: PersistenceBundle) 
     attempt rolls back. Pre-cutover jobs that already carry legacy per-item
     checkpoints or landed intakes are fenced for explicit operator drain and
     reconciliation without mutating historical data.
+
+    A tenant whose batch source has been cut over is refused before the first
+    row and again before the commit; the job dead-letters without a retry.
     """
     from contextlib import contextmanager
 
     from apps.worker.oday_worker.main import active_job_lease_state
+    from modules.opsboard.application.network_listings import (
+        NetworkListingWriteRetired,
+        NetworkListingWriteUnavailable,
+    )
     from shared.audit import AuditEvent
     from shared.infrastructure.persistence.audit_log import DurableAuditLog
     from shared.infrastructure.persistence.job_queue import JobFenceRejectedError
@@ -799,6 +834,30 @@ def handle_batch_listing_intake(job: JobRecord, persistence: PersistenceBundle) 
             raise JobFenceRejectedError(f"Job {job.job_id} lease expired")
         return expected_version
 
+    def _refuse_when_cut_over() -> None:
+        refuse_cut_over_batch_intake(
+            tenant_id, feature_flags=getattr(persistence, "feature_flag_registry", None),
+            engine=engine, job_queue=persistence.job_queue,
+        )
+
+    def _cutover_failure(exc: Exception) -> BaseException:
+        # The target owns a moved source, so no attempt can ever publish. An
+        # unavailable flag owner may recover and keeps the ordinary retries.
+        retired = isinstance(exc, NetworkListingWriteRetired)
+        return _attach_batch_failure_payload(
+            NonRetryableJobError(str(exc)) if retired else RuntimeError(str(exc)),
+            job=job, tenant_id=tenant_id, items=items, attempt_num=attempt_num,
+            started_at=started_at, created_at=created_at_str,
+            error_code=str(exc).partition(":")[0], retryable=not retired,
+        )
+
+    @contextmanager
+    def _report_cutover_refusal():
+        try:
+            yield
+        except (NetworkListingWriteRetired, NetworkListingWriteUnavailable) as exc:
+            raise _cutover_failure(exc) from exc
+
     service = build_batch_listing_intake_service(tenant_id, persistence)
     if engine is not None:
         service.transaction_scope(engine, tenant_id)
@@ -840,6 +899,16 @@ def handle_batch_listing_intake(job: JobRecord, persistence: PersistenceBundle) 
             post_resolution_audits = tuple(
                 pending_commit.get("post_resolution_audits") or ()
             )
+            # A completion event already in WORM was admitted before the source
+            # moved, so its rows still land once. An absent one must not be
+            # written now. An unreadable flag leaves the pending commit as it is.
+            cutover_refusal: NetworkListingWriteRetired | None = None
+            if not cancel_requested:
+                with _report_cutover_refusal():
+                    try:
+                        _refuse_when_cut_over()
+                    except NetworkListingWriteRetired as exc:
+                        cutover_refusal = exc
 
             _, _, commit_guard = active_job_lease_state(job.job_id, job.fence_token)
             with commit_guard:
@@ -849,11 +918,15 @@ def handle_batch_listing_intake(job: JobRecord, persistence: PersistenceBundle) 
                     try:
                         with resolve_section(
                             pending_events,
-                            write_if_absent=not cancel_requested,
+                            write_if_absent=not cancel_requested and cutover_refusal is None,
                         ) as resolution_outcome:
                             # Re-verify lease AFTER WORM I/O returns and BEFORE committing.
                             commit_version = _verify_live_lease()
-                            if (
+                            if resolution_outcome == "confirmed_written":
+                                cutover_refusal = None
+                            if cutover_refusal is not None:
+                                queue_tx.clear_pending_commit(job.job_id)
+                            elif (
                                 resolution_outcome == "confirmed_not_written"
                                 and cancel_requested
                             ):
@@ -911,7 +984,7 @@ def handle_batch_listing_intake(job: JobRecord, persistence: PersistenceBundle) 
                             )
                             unresolved_cancel_error = exc
                         else:
-                            _attach_worm_failure_payload(
+                            _attach_batch_failure_payload(
                                 exc,
                                 job=job,
                                 tenant_id=tenant_id,
@@ -919,7 +992,7 @@ def handle_batch_listing_intake(job: JobRecord, persistence: PersistenceBundle) 
                                 attempt_num=attempt_num,
                                 started_at=started_at,
                                 created_at=created_at_str,
-                                unresolved=True,
+                                error_code="AUDIT_WORM_UNRESOLVED",
                             )
                             raise
                     except BaseException as exc:
@@ -933,7 +1006,7 @@ def handle_batch_listing_intake(job: JobRecord, persistence: PersistenceBundle) 
                             if callable(clear_pending):
                                 clear_pending(job.job_id)
                             if isinstance(exc, AuditWormSinkError):
-                                _attach_worm_failure_payload(
+                                _attach_batch_failure_payload(
                                     exc,
                                     job=job,
                                     tenant_id=tenant_id,
@@ -941,7 +1014,7 @@ def handle_batch_listing_intake(job: JobRecord, persistence: PersistenceBundle) 
                                     attempt_num=attempt_num,
                                     started_at=started_at,
                                     created_at=created_at_str,
-                                    unresolved=False,
+                                    error_code="AUDIT_WORM_WRITE_FAILED",
                                 )
                         raise
                 if unresolved_cancel_error is not None:
@@ -951,6 +1024,8 @@ def handle_batch_listing_intake(job: JobRecord, persistence: PersistenceBundle) 
                         audit_log.record(deferred_audit)
                     except Exception:
                         pass
+            if cutover_refusal is not None:
+                raise _cutover_failure(cutover_refusal) from cutover_refusal
             return
 
     # Intake ids this attempt itself created. Without a SQL engine the unit of
@@ -982,8 +1057,11 @@ def handle_batch_listing_intake(job: JobRecord, persistence: PersistenceBundle) 
                     intake_records.pop(intake_id, None)
             raise
 
-    with _atomic_unit():
+    with _report_cutover_refusal(), _atomic_unit():
         _verify_live_lease()
+        # SQL holds the flag row from here to the commit, taken before the audit
+        # chain as flag administration does.
+        _refuse_when_cut_over()
 
         # Re-check pre-cutover landed rows inside the transaction boundary.
         landed_in_tx = _find_landed_batch_intakes(
@@ -1015,7 +1093,7 @@ def handle_batch_listing_intake(job: JobRecord, persistence: PersistenceBundle) 
                     actor_name=actor_name,
                     require_absent=True,
                 )
-            except JobFenceRejectedError:
+            except (JobFenceRejectedError, NetworkListingWriteRetired, NetworkListingWriteUnavailable):
                 raise
             except NonRetryableJobError as exc:
                 err_obj = ItemError(
@@ -1163,6 +1241,7 @@ def handle_batch_listing_intake(job: JobRecord, persistence: PersistenceBundle) 
         if engine is not None:
             # commit_guard is already held outside engine.transaction() by _atomic_unit().
             commit_version = _verify_live_lease()
+            _refuse_when_cut_over()
             persistence.job_queue.update_status(
                 job.job_id,
                 JobStatus.SUCCEEDED,
@@ -1249,6 +1328,9 @@ def handle_batch_listing_intake(job: JobRecord, persistence: PersistenceBundle) 
                             else nullcontext()
                         ):
                             commit_version = _verify_live_lease()
+                            # Nothing holds the flag without SQL. This is the last
+                            # check before the WORM write decides the outcome.
+                            _refuse_when_cut_over()
                             _record_audit_in_transaction(
                                 persistence,
                                 tenant_id=tenant_id,
@@ -1291,7 +1373,7 @@ def handle_batch_listing_intake(job: JobRecord, persistence: PersistenceBundle) 
                                     "intake_snapshots": intake_snapshots,
                                 },
                             )
-                        _attach_worm_failure_payload(
+                        _attach_batch_failure_payload(
                             exc,
                             job=job,
                             tenant_id=tenant_id,
@@ -1299,11 +1381,11 @@ def handle_batch_listing_intake(job: JobRecord, persistence: PersistenceBundle) 
                             attempt_num=attempt_num,
                             started_at=started_at,
                             created_at=created_at_str,
-                            unresolved=True,
+                            error_code="AUDIT_WORM_UNRESOLVED",
                         )
                         raise
                     except AuditWormSinkError as exc:
-                        _attach_worm_failure_payload(
+                        _attach_batch_failure_payload(
                             exc,
                             job=job,
                             tenant_id=tenant_id,
@@ -1311,7 +1393,7 @@ def handle_batch_listing_intake(job: JobRecord, persistence: PersistenceBundle) 
                             attempt_num=attempt_num,
                             started_at=started_at,
                             created_at=created_at_str,
-                            unresolved=False,
+                            error_code="AUDIT_WORM_WRITE_FAILED",
                         )
                         raise
                     except BaseException:
@@ -1505,6 +1587,7 @@ __all__ = [
     "STORE_OPS_MATERIALIZE_JOB_TYPE",
     "build_default_registry",
     "handle_batch_listing_intake",
+    "refuse_cut_over_batch_intake",
     "handle_external_fetch",
     "handle_forecast",
     "handle_store_ops_materialize",
