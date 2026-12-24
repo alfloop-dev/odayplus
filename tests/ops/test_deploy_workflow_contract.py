@@ -3936,3 +3936,620 @@ def test_no_release_artifact_can_contain_the_scheduler_recovery_record() -> None
             assert "cloud-scheduler-recovery" not in paths
             for path in paths.split():
                 assert not path.startswith(("/", "~", "..")), path
+
+
+# ---------------------------------------------------------------------------
+# DEV-FIX-5A92EA56F4C2C8D2: image-tag-lookup-error-masking regression suite.
+# Exercises the verbatim `publish-images` step from `.github/workflows/deploy-dev.yml`
+# and `build_publish_sign()` from `deploy_cloud_run_waji.sh` against the real
+# `product_ops/deployment/cloud_run_release_traffic.sh` helper with offline
+# fake `gcloud`, fake `docker`, and stub `sign_images.sh`.
+# ---------------------------------------------------------------------------
+
+_TAG_LOOKUP_REPO = "asia-east1-docker.pkg.dev/project/repo"
+_TAG_LOOKUP_SHA = "e" * 40
+_TAG_LOOKUP_TAG = f"release-{_TAG_LOOKUP_SHA}"
+_TAG_LOOKUP_DIGEST = "sha256:" + "1" * 64
+_TAG_LOOKUP_SIG_DIGEST = "sha256:" + "2" * 64
+_TAG_LOOKUP_ATT_DIGEST = "sha256:" + "3" * 64
+_TAG_LOOKUP_NOT_FOUND_STDERR = (
+    "ERROR: (gcloud.artifacts.docker.images.describe) Image not found.\n\n"
+    "A valid container image can be referenced by tag or digest, has the format of\n"
+    "  LOCATION-docker.pkg.dev/PROJECT-ID/REPOSITORY-ID/IMAGE:tag\n"
+    "  LOCATION-docker.pkg.dev/PROJECT-ID/REPOSITORY-ID/IMAGE@sha256:digest\n"
+)
+
+_TAG_LOOKUP_FAKE_GCLOUD = r"""
+import json, os, pathlib, sys
+
+args = sys.argv[1:]
+calls_path = pathlib.Path(os.environ["CALLS"])
+state_path = pathlib.Path(os.environ["STATE"])
+state = json.loads(state_path.read_text(encoding="utf-8"))
+with calls_path.open("a", encoding="utf-8") as handle:
+    handle.write(json.dumps({"tool": "gcloud", "args": args}) + "\n")
+
+if args[:2] == ["auth", "configure-docker"]:
+    sys.exit(0)
+
+if args[:4] == ["artifacts", "docker", "images", "describe"]:
+    ref = args[4]
+    faults = state.get("faults", {})
+    if ref in faults:
+        fault = faults[ref]
+        if fault.get("stdout"):
+            sys.stdout.write(fault["stdout"])
+        if fault.get("stderr"):
+            sys.stderr.write(fault["stderr"])
+        sys.exit(fault.get("rc", 1))
+    refs = state.get("refs", {})
+    if ref in refs:
+        print(refs[ref])
+        sys.exit(0)
+    sys.stderr.write(os.environ["NOT_FOUND_STDERR"])
+    sys.exit(1)
+
+sys.stderr.write(f"unexpected gcloud call: {args!r}\n")
+sys.exit(2)
+"""
+
+_TAG_LOOKUP_FAKE_DOCKER = r"""
+import json, os, pathlib, sys
+
+args = sys.argv[1:]
+calls_path = pathlib.Path(os.environ["CALLS"])
+state_path = pathlib.Path(os.environ["STATE"])
+state = json.loads(state_path.read_text(encoding="utf-8"))
+with calls_path.open("a", encoding="utf-8") as handle:
+    handle.write(json.dumps({"tool": "docker", "args": args}) + "\n")
+
+if args and args[0] == "push":
+    state.setdefault("refs", {})[args[1]] = os.environ["DIGEST"]
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+sys.exit(0)
+"""
+
+_TAG_LOOKUP_FAKE_SIGN = r"""#!/usr/bin/env python3
+import json, os, pathlib, sys
+
+args = sys.argv[1:]
+calls_path = pathlib.Path(os.environ["CALLS"])
+state_path = pathlib.Path(os.environ["STATE"])
+state = json.loads(state_path.read_text(encoding="utf-8"))
+with calls_path.open("a", encoding="utf-8") as handle:
+    handle.write(json.dumps({"tool": "sign_images.sh", "args": args}) + "\n")
+
+if args and args[0] in ("sign", "attest"):
+    image = args[1]
+    repo = image.split("@", 1)[0]
+    digest_hex = os.environ["DIGEST"].split(":", 1)[1]
+    suffix = "sig" if args[0] == "sign" else "att"
+    ref = f"{repo}:sha256-{digest_hex}.{suffix}"
+    state.setdefault("refs", {})[ref] = (
+        os.environ["SIG_DIGEST"] if suffix == "sig" else os.environ["ATT_DIGEST"]
+    )
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+sys.exit(0)
+"""
+
+
+def _setup_publish_images_harness(tmp_path: Path):
+    step = next(
+        s for s in _release_jobs()["build"]["steps"] if s.get("id") == "publish-images"
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for tool, body in (
+        ("gcloud", f"#!{sys.executable}\n" + _TAG_LOOKUP_FAKE_GCLOUD),
+        ("docker", f"#!{sys.executable}\n" + _TAG_LOOKUP_FAKE_DOCKER),
+        ("cosign", f"#!{sys.executable}\nimport json, os, sys\nopen(os.environ['CALLS'],'a').write(json.dumps({{'tool':'cosign','args':sys.argv[1:]}})+'\\n')\n"),
+    ):
+        path = bin_dir / tool
+        path.write_text(body, encoding="utf-8")
+        path.chmod(0o755)
+    sign_helper = tmp_path / "delivery_toolchain/security/sign_images.sh"
+    sign_helper.parent.mkdir(parents=True)
+    sign_helper.write_text(_TAG_LOOKUP_FAKE_SIGN, encoding="utf-8")
+    sign_helper.chmod(0o755)
+    traffic_helper = tmp_path / "product_ops/deployment/cloud_run_release_traffic.sh"
+    traffic_helper.parent.mkdir(parents=True)
+    traffic_helper.symlink_to(ROOT / "product_ops/deployment/cloud_run_release_traffic.sh")
+    sbom = tmp_path / "sbom.json"
+    sbom.write_text("{}\n", encoding="utf-8")
+    state_path = tmp_path / "state.json"
+    calls_path = tmp_path / "calls.jsonl"
+    output_path = tmp_path / "github-output.txt"
+    base_env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "GCP_REGION": "asia-east1",
+        "GCP_PROJECT": "project",
+        "GCP_AR_REPO": "repo",
+        "API_SERVICE": "api",
+        "WEB_SERVICE": "web",
+        "WORKER_JOB": "worker",
+        "SCHEDULER_JOB": "scheduler",
+        "ODAY_RELEASE_SHA": _TAG_LOOKUP_SHA,
+        "IMAGE_TAG": _TAG_LOOKUP_TAG,
+        "SBOM_PATH": str(sbom),
+        "GITHUB_OUTPUT": str(output_path),
+        "STATE": str(state_path),
+        "CALLS": str(calls_path),
+        "DIGEST": _TAG_LOOKUP_DIGEST,
+        "SIG_DIGEST": _TAG_LOOKUP_SIG_DIGEST,
+        "ATT_DIGEST": _TAG_LOOKUP_ATT_DIGEST,
+        "NOT_FOUND_STDERR": _TAG_LOOKUP_NOT_FOUND_STDERR,
+    }
+
+    def run_step(
+        *,
+        existing_components: tuple[str, ...] = (),
+        faults: dict[str, dict[str, object]] | None = None,
+    ) -> tuple[subprocess.CompletedProcess[str], list[dict[str, object]], str]:
+        refs: dict[str, str] = {}
+        digest_hex = _TAG_LOOKUP_DIGEST.split(":", 1)[1]
+        for component in existing_components:
+            repo = f"{_TAG_LOOKUP_REPO}/{component}"
+            refs[f"{repo}:{_TAG_LOOKUP_TAG}"] = _TAG_LOOKUP_DIGEST
+            refs[f"{repo}:sha256-{digest_hex}.sig"] = _TAG_LOOKUP_SIG_DIGEST
+            refs[f"{repo}:sha256-{digest_hex}.att"] = _TAG_LOOKUP_ATT_DIGEST
+        state_path.write_text(
+            json.dumps({"refs": refs, "faults": faults or {}}), encoding="utf-8"
+        )
+        calls_path.write_text("", encoding="utf-8")
+        output_path.write_text("", encoding="utf-8")
+        proc = subprocess.run(
+            ["/bin/bash", "-c", step["run"]],
+            cwd=tmp_path,
+            env=base_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        calls = [
+            json.loads(line)
+            for line in calls_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        return proc, calls, output_path.read_text(encoding="utf-8")
+
+    return run_step, step["run"]
+
+
+def test_tag_lookup_step_removes_error_swallowing() -> None:
+    step = next(
+        s for s in _release_jobs()["build"]["steps"] if s.get("id") == "publish-images"
+    )
+    assert 'resolve_image_digest "${tagged}" || true' not in step["run"]
+
+
+def test_tag_lookup_all_absent_explicitly_builds_pushes_signs_and_attests(
+    tmp_path: Path,
+) -> None:
+    run_step, _ = _setup_publish_images_harness(tmp_path)
+    proc, calls, output = run_step()
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert len([c for c in calls if c["tool"] == "docker" and c["args"][0] == "build"]) == 4
+    assert len([c for c in calls if c["tool"] == "docker" and c["args"][0] == "push"]) == 4
+    for op in ("sign", "verify", "attest"):
+        assert len([c for c in calls if c["tool"] == "sign_images.sh" and c["args"][0] == op]) == 4
+    for component in ("api", "web", "worker", "scheduler"):
+        assert f"{component}_image={_TAG_LOOKUP_REPO}/{component}@{_TAG_LOOKUP_DIGEST}" in output
+    assert "signature_refs=" in output
+    assert "sbom_refs=" in output
+
+
+@pytest.mark.parametrize(
+    ("fault", "expected_category", "secrets"),
+    (
+        pytest.param(
+            {
+                "rc": 1,
+                "stderr": (
+                    "ERROR: (gcloud.artifacts.docker.images.describe) PERMISSION_DENIED: "
+                    "This API method requires billing to be enabled.\n"
+                ),
+            },
+            "billing_disabled",
+            (),
+            id="billing_disabled",
+        ),
+        pytest.param(
+            {
+                "rc": 1,
+                "stderr": (
+                    "ERROR: (gcloud.artifacts.docker.images.describe) PERMISSION_DENIED: "
+                    "Permission 'artifactregistry.repositories.get' denied\n"
+                ),
+            },
+            "permission_denied",
+            (),
+            id="permission_denied",
+        ),
+        pytest.param(
+            {
+                "rc": 1,
+                "stderr": (
+                    "ERROR: (gcloud.artifacts.docker.images.describe) UNAUTHENTICATED: "
+                    'invalid_grant {"access_token":"ya29.fake-secret-token-value"} '
+                    "Authorization: Bearer ya29.second-secret\n"
+                ),
+            },
+            "authentication_failed",
+            (
+                "ya29.fake-secret-token-value",
+                "ya29.second-secret",
+                "access_token",
+                "Authorization: Bearer",
+            ),
+            id="authentication_failed",
+        ),
+        pytest.param(
+            {
+                "rc": 1,
+                "stderr": (
+                    "ERROR: (gcloud.artifacts.docker.images.describe) HTTPError: "
+                    "Failed to connect: Name or service not known\n"
+                ),
+            },
+            "network_error",
+            (),
+            id="network_error",
+        ),
+        pytest.param(
+            {
+                "rc": 1,
+                "stderr": (
+                    "ERROR: (gcloud.artifacts.docker.images.describe) NOT_FOUND: "
+                    'Repository "projects/p/locations/r/repositories/repo" was not found\n'
+                ),
+            },
+            "repository_not_found",
+            (),
+            id="repository_not_found",
+        ),
+        pytest.param(
+            {
+                "rc": 1,
+                "stderr": (
+                    "ERROR: (gcloud.artifacts.docker.images.describe) NOT_FOUND: "
+                    'Repository "projects/p/locations/asia-east1/repositories/repo" was not found. '
+                    "This command is authenticated as deployer@example.com which is the active "
+                    "account specified by the [core/account] property.\n"
+                ),
+            },
+            "repository_not_found",
+            (),
+            id="repository_not_found_with_active_account_footer",
+        ),
+        pytest.param(
+            {
+                "rc": 1,
+                "stderr": (
+                    "ERROR: (gcloud.artifacts.docker.images.describe) NOT_FOUND: "
+                    'Repository "projects/p/locations/asia-east1/repositories/repo" was not found. '
+                    "This command is authenticated as deployer@example.com using the credentials "
+                    "in /tmp/cred.json, specified by the [auth/credential_file_override] property.\n"
+                ),
+            },
+            "repository_not_found",
+            (),
+            id="repository_not_found_with_credential_file_override_footer",
+        ),
+        pytest.param(
+            {
+                "rc": 1,
+                "stderr": (
+                    "ERROR: (gcloud.artifacts.docker.images.describe) There was a problem refreshing "
+                    'your current auth tokens: HTTPSConnectionPool(host="oauth2.googleapis.com", '
+                    'port=443): Max retries exceeded with url: /token (Caused by NewConnectionError('
+                    '"<urllib3.connection.HTTPSConnection object>: Failed to establish a new '
+                    'connection: [Errno -3] Temporary failure in name resolution"))\n'
+                    "Please run:\n\n"
+                    "  $ gcloud auth login\n\n"
+                    "to obtain new credentials.\n\n"
+                    "If you have already logged in with a different account, run:\n\n"
+                    "  $ gcloud config set account ACCOUNT\n\n"
+                    "to select an already authenticated account to use.\n"
+                ),
+            },
+            "network_error",
+            (),
+            id="token_refresh_network_error",
+        ),
+        pytest.param(
+            {
+                "rc": 1,
+                "stderr": (
+                    "ERROR: (gcloud.artifacts.docker.images.describe) There was a problem refreshing "
+                    'your current auth tokens: ("invalid_grant: Token has been expired or revoked.", '
+                    '{"error": "invalid_grant"})\n'
+                    "Please run:\n\n"
+                    "  $ gcloud auth login\n\n"
+                    "to obtain new credentials.\n"
+                ),
+            },
+            "authentication_failed",
+            (),
+            id="token_refresh_invalid_grant",
+        ),
+        pytest.param(
+            {
+                "rc": 1,
+                "stderr": (
+                    "ERROR: (gcloud.artifacts.docker.images.describe) You do not currently have an "
+                    "active account selected.\n"
+                    "Please run:\n\n"
+                    "  $ gcloud auth login\n\n"
+                    "to obtain new credentials.\n"
+                ),
+            },
+            "authentication_failed",
+            (),
+            id="no_active_account",
+        ),
+        pytest.param(
+            {"rc": 1, "stderr": ""},
+            "unrecognized_lookup_error",
+            (),
+            id="unrecognized_empty_stderr",
+        ),
+        pytest.param(
+            {
+                "rc": 1,
+                "stderr": (
+                    "ERROR: (gcloud.artifacts.docker.images.describe) INTERNAL: "
+                    "transient backend failure\n"
+                ),
+            },
+            "unrecognized_lookup_error",
+            (),
+            id="unrecognized_internal_error",
+        ),
+        pytest.param(
+            {
+                "rc": 1,
+                "stderr": (
+                    "ERROR: (gcloud.artifacts.docker.images.describe) INTERNAL: "
+                    "transient backend failure. This command is authenticated as "
+                    "deployer@example.com which is the active account specified by the "
+                    "[core/account] property.\n"
+                ),
+            },
+            "unrecognized_lookup_error",
+            (),
+            id="unrecognized_internal_error_with_active_account_footer",
+        ),
+        pytest.param(
+            {
+                "rc": 1,
+                "stderr": (
+                    _TAG_LOOKUP_NOT_FOUND_STDERR
+                    + "ERROR: (gcloud.artifacts.docker.images.describe) INTERNAL: "
+                    "secondary failure\n"
+                ),
+            },
+            "unrecognized_lookup_error",
+            (),
+            id="not_found_with_other_error_line",
+        ),
+        pytest.param(
+            {
+                "rc": 1,
+                "stdout": "unexpected-output\n",
+                "stderr": _TAG_LOOKUP_NOT_FOUND_STDERR,
+            },
+            "unrecognized_lookup_error",
+            (),
+            id="not_found_with_nonempty_stdout",
+        ),
+        pytest.param(
+            {
+                "rc": 1,
+                "stderr": (
+                    "ERROR: (gcloud.artifacts.docker.images.describe) PERMISSION_DENIED: "
+                    "Image not found.\n"
+                ),
+            },
+            "permission_denied",
+            (),
+            id="unrecognized_spoofed_not_found",
+        ),
+        pytest.param(
+            {"rc": 0, "stdout": ""},
+            "malformed_output",
+            (),
+            id="malformed_empty_stdout",
+        ),
+        pytest.param(
+            {"rc": 0, "stdout": "not-a-digest\n"},
+            "malformed_output",
+            (),
+            id="malformed_invalid_digest",
+        ),
+        pytest.param(
+            {"rc": 0, "stdout": f"{_TAG_LOOKUP_DIGEST}\n{_TAG_LOOKUP_SIG_DIGEST}\n"},
+            "malformed_output",
+            (),
+            id="malformed_two_digests",
+        ),
+        pytest.param(
+            {"rc": 0, "stdout": "Bearer ya29.stdout-secret-token\n"},
+            "malformed_output",
+            ("ya29.stdout-secret-token",),
+            id="malformed_stdout_secret",
+        ),
+    ),
+)
+def test_tag_lookup_failure_stops_without_building_or_leaking_credentials(
+    tmp_path: Path,
+    fault: dict[str, object],
+    expected_category: str,
+    secrets: tuple[str, ...],
+) -> None:
+    run_step, _ = _setup_publish_images_harness(tmp_path)
+    api_tagged = f"{_TAG_LOOKUP_REPO}/api:{_TAG_LOOKUP_TAG}"
+    proc, calls, output = run_step(faults={api_tagged: fault})
+    combined = proc.stdout + proc.stderr
+    assert proc.returncode != 0, (
+        f"expected non-zero stop on {expected_category}, got rc=0; "
+        f"docker calls={[c for c in calls if c['tool'] == 'docker']}"
+    )
+    assert not any(c["tool"] in ("docker", "sign_images.sh") for c in calls), calls
+    assert api_tagged in proc.stderr, combined
+    assert f"category={expected_category}" in proc.stderr, combined
+    assert output == ""
+    for secret in secrets:
+        assert secret not in combined, f"leaked sensitive string {secret!r}"
+
+
+def test_tag_lookup_complete_set_reuses_digests_and_verifies_only(tmp_path: Path) -> None:
+    run_step, _ = _setup_publish_images_harness(tmp_path)
+    proc, calls, output = run_step(
+        existing_components=("api", "web", "worker", "scheduler")
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert not any(c["tool"] == "docker" for c in calls)
+    assert [c["args"][0] for c in calls if c["tool"] == "sign_images.sh"] == ["verify"] * 4
+    for component in ("api", "web", "worker", "scheduler"):
+        assert f"{component}_image={_TAG_LOOKUP_REPO}/{component}@{_TAG_LOOKUP_DIGEST}" in output
+    assert "signature_refs=" in output
+    assert "sbom_refs=" in output
+
+
+@pytest.mark.parametrize(
+    "existing_components",
+    (
+        ("api",),
+        ("api", "web"),
+        ("api", "web", "worker"),
+    ),
+)
+def test_tag_lookup_partial_set_refuses_rebuild(
+    tmp_path: Path, existing_components: tuple[str, ...]
+) -> None:
+    run_step, _ = _setup_publish_images_harness(tmp_path)
+    proc, calls, output = run_step(existing_components=existing_components)
+    assert proc.returncode != 0
+    assert "refusing to rebuild or move an existing tag" in proc.stderr
+    assert not any(c["tool"] in ("docker", "sign_images.sh") for c in calls)
+    assert output == ""
+
+
+def test_tag_lookup_existing_then_lookup_error_stops_with_error_not_incomplete(
+    tmp_path: Path,
+) -> None:
+    run_step, _ = _setup_publish_images_harness(tmp_path)
+    web_tagged = f"{_TAG_LOOKUP_REPO}/web:{_TAG_LOOKUP_TAG}"
+    proc, calls, output = run_step(
+        existing_components=("api",),
+        faults={
+            web_tagged: {
+                "rc": 1,
+                "stderr": (
+                    "ERROR: (gcloud.artifacts.docker.images.describe) PERMISSION_DENIED: "
+                    "This API method requires billing to be enabled.\n"
+                ),
+            }
+        },
+    )
+    assert proc.returncode != 0
+    assert web_tagged in proc.stderr
+    assert "category=billing_disabled" in proc.stderr
+    assert "incomplete" not in proc.stderr
+    assert not any(c["tool"] in ("docker", "sign_images.sh") for c in calls)
+    assert output == ""
+
+
+@pytest.mark.parametrize("mode_env", ({"ODP_DEPLOY_BY_DIGEST": "true"}, {"ODP_SKIP_BUILD": "true"}))
+@pytest.mark.parametrize(
+    ("fault", "expected_category"),
+    (
+        (
+            {
+                "rc": 1,
+                "stderr": (
+                    "ERROR: (gcloud.artifacts.docker.images.describe) PERMISSION_DENIED: "
+                    "This API method requires billing to be enabled.\n"
+                ),
+            },
+            "billing_disabled",
+        ),
+        (
+            {
+                "rc": 1,
+                "stderr": (
+                    "ERROR: (gcloud.artifacts.docker.images.describe) PERMISSION_DENIED: "
+                    "Permission 'artifactregistry.repositories.get' denied\n"
+                ),
+            },
+            "permission_denied",
+        ),
+        (
+            {
+                "rc": 1,
+                "stderr": (
+                    "ERROR: (gcloud.artifacts.docker.images.describe) HTTPError: "
+                    "Failed to connect: Name or service not known\n"
+                ),
+            },
+            "network_error",
+        ),
+        (
+            {"rc": 0, "stdout": "not-a-digest\n"},
+            "malformed_output",
+        ),
+    ),
+)
+def test_tag_lookup_deploy_script_build_publish_sign_stops_on_lookup_error(
+    tmp_path: Path,
+    mode_env: dict[str, str],
+    fault: dict[str, object],
+    expected_category: str,
+) -> None:
+    _setup_publish_images_harness(tmp_path)
+    script_text = _deploy_script_text()
+    start = script_text.index("build_publish_sign() {")
+    end = script_text.index('\nbuild_publish_sign "API"', start)
+    func_src = script_text[start:end]
+
+    image = f"{_TAG_LOOKUP_REPO}/api:{_TAG_LOOKUP_TAG}"
+    state_path = tmp_path / "state.json"
+    calls_path = tmp_path / "calls.jsonl"
+    state_path.write_text(json.dumps({"refs": {}, "faults": {image: fault}}), encoding="utf-8")
+    calls_path.write_text("", encoding="utf-8")
+
+    env = {
+        **os.environ,
+        **mode_env,
+        "PATH": f"{tmp_path / 'bin'}:{os.environ['PATH']}",
+        "STATE": str(state_path),
+        "CALLS": str(calls_path),
+        "NOT_FOUND_STDERR": _TAG_LOOKUP_NOT_FOUND_STDERR,
+        "API_IMAGE": image,
+    }
+    proc = subprocess.run(
+        [
+            "/bin/bash",
+            "-euo",
+            "pipefail",
+            "-c",
+            f'source product_ops/deployment/cloud_run_release_traffic.sh\n{func_src}\nbuild_publish_sign "API" API_IMAGE "infra/docker/api.Dockerfile"\n',
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    calls = [
+        json.loads(line)
+        for line in calls_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert proc.returncode != 0
+    assert image in proc.stderr
+    assert f"category={expected_category}" in proc.stderr
+    assert not any(c["tool"] in ("cosign", "sign_images.sh", "docker") for c in calls), calls
