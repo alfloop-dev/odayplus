@@ -4,16 +4,19 @@
 
 - **子卡**：`ODP-P10-REMOTE-VISUAL-APPROVAL-001-DEV-9`（獨立開發文件交付，僅修改本檔案；未新增 Python 檔，未修改產品程式、測試、設定、收據或原卡）。
 - **原卡與接回位置**：`ODP-P10-REMOTE-VISUAL-APPROVAL-001`（目前狀態維持 `blocked`；原候選 PR #2037 不動）。
-- **分支與基準**：`task/ODP-P10-REMOTE-VISUAL-APPROVAL-001-DEV-9`，已合併最新 `origin/dev` **`6d8607f9bb390d0204b79d98a57fdffbe789c806`**（merge commit `35e453f527e74d6911dcbda50df5527c0db737eb`；已驗證包含 `53c45e9411`，即 PR #2082 `ODP-P10-REMOTE-VISUAL-APPROVAL-001-DEV-8`）。
+- **分支與基準**：`task/ODP-P10-REMOTE-VISUAL-APPROVAL-001-DEV-9`，已合併最新 `origin/dev` **`1ac294001212`**（merge commit `342580dbb7db78ec0f324a22d41f98997ebe6923`；含 `53c45e9411`，即 PR #2082）。前版基準 `6d8607f9bb39` 到 `1ac294001212` 只改了 6 個 data platform／訂單回填檔案，沒有動到 `apps/web`、`apps/api` 或 `modules`，因此 §4、§5 標明 `6d8607f9bb39` 的實測仍適用。
 - **重複工作預檢（已完成）**：
   - `origin/dev` 上 `docs/evidence/completion/ODP-P10-REMOTE-VISUAL-APPROVAL-001/package10-region-diff.md` 原先不存在（僅既有 `generated-visual-receipt.json` 與 `generated-visual-receipt.md`）。
   - 本卡僅交付此單一 `.md` 檔。
-- **PR #2108 審查意見修正紀錄（回應 Claude2）**：
-  1. **重產指令可完全重現（§2.1、§2.3）**：補齊 `playwright.config.ts:56-68` 全部 10 個環境變數（含 5 個 `NEXT_PUBLIC_*` 變數），並於文件內直接內嵌可執行的最小擷取腳本（不新增 repo 檔案；密碼／控制金鑰以佔位符表示）。
-  2. **排除載入中畫面（§2.3、§3.3、§3.7）**：修正等待條件，明確禁止 `登入已過期`、`載入中`、`目前沒有可顯示的 KPI 資料`；21 張 `LOCAL` 截圖全部重拍並逐格確認內容已載入（`store@1024`：`h1=門市營運`、對比 `34`、`aria-prohibited-attr: 4`；`govern@390`：`h1=治理稽核`、對比 `13`、`heading-order: 1`；全 21 張皆 `overflow=0`、`unlabeled=0`）。
-  3. **VDC-003 完整補跑（§5.1、§5.2）**：在同型環境 B 以 production-compiled e2e bundle（`next start`）補跑 `operator-assisted-listing-intake-a11y.spec.ts` 與 `operator-assisted-listing-intake-mobile.spec.ts`（`-g "retained|VDC-002"`），**`7 passed`（3 項 retained + 4 項 VDC-002）**；並透過既有 `tests/support/intake_score_synthetic.py`（`run_native_identity_browser` / `pytest tests/integration/test_native_matching_case_command_postgresql.py -k "... and UNSCOPED"`）完成 real PG16 + password session + registered worker 實測，**`1 passed`（exit 0，含 3 項 `canonical native:` a11y 測試）**。
-  4. **逐區比對補列與 390 / 1024 / 1440 分開記錄（§3.1～§3.8、§6）**：逐張重看原稿（18 張）、Staging（18 張中全部 1440 + 全部 390 + 抽查 1024）與 `LOCAL`（21 張全數開啟檢視），補列 `/intake/:intakeId` `.sectionBox`／`.metaGrid` 貼邊與缺 5 獨立卡片、`radar` `.inboxFilterBar` `padding: 0px`／缺計數列與 `Intake 權限` 列／390px `＋ 從網址新增物件` 右緣裁切、導覽列缺 `限` 標記並揭露實送 `x-roles` 與伺服器實際回傳 `allowedWorkspaces`、`growth` 選中樣式差異與缺 `GRW` 編號／`衝突檢查` 列、`govern` 390 vs 1024/1440 決策按鈕／fail-closed 時機差異。
-  5. **radar 篩選欄位數更正**：由 `14` 更正為 **`18`**（實測 DOM：`10 inputs + 8 selects = 18` 欄 + `1` 顆 `重置` 按鈕）。
+- **PR #2108 第二次退修（head `cf6bad35d0`）的修正位置**：
+  0. **擷取方法（§2.3 腳本與穩定性表）**：移除「排除載入中再等 500ms」的判斷，改為比較 500ms 與約 10 秒後的整頁文字與頁高，相同才拍。7 條路由 × 3 寬度全部重拍。
+  1. **`radar`／`listings`（§2.3、§3.5、§3.6）**：6 張重拍並重量 axe，雜湊、頁高、內容與 37／39 差異的歸因都已更正。
+  2. **D-08（§3.5、§6）**：改為**已重現**，換成穩定畫面的重現步驟，並分寬度記錄。
+  3. **六步流程（§3.5）**：以穩定畫面重新比對並補列與 Staging 的差異；Staging 六步「未確認」不再歸因於 503。
+  4. **`govern` 決策按鈕（§2.3、§3.7）**：3 張重拍，三種寬度都顯示三顆按鈕；刪除前版的 fail-closed 結論。
+  5. **D-15（§3.4、§6.1、§6.2）**：維持無法判定，移出已確認清單，改列待確認項。
+  - **其他路由**：`/intake/:intakeId` 前版 3 張也拍得太早（右下照片區仍為「照片與更新歷程讀取中…」），已重拍（§2.3、§3.8）。`store` 前版內容已載入，但逾期文字每分鐘都變、雜湊無法重現，已固定時鐘重拍。`operator`、`growth` 共 6 格與前版雜湊相同。
+  - **穩定畫面新發現**：D-16（步驟 1、2 的圓圈文字幾乎看不見）；D-09 其中一句英文可在 LOCAL 重現。
 - **明確非宣稱**：
   - **未執行 `verify_automated`**，**未宣稱 F11、tier0、tier1 或 tier2 任何項目通過**。
   - **未連線 Staging 或正式環境**、未部署、未觸發任何 GitHub workflow。
@@ -144,7 +147,7 @@ try {
   - `network-radar` 與 `network-listings` 共 6 個 slot（390/1024/1440）皆受 `/api/v1/operator/network-scoring` **HTTP 503** 影響，**不得判為相符**。
   - `/intake/:intakeId` 因 `discovered_intake_case.links` 為空，**Staging 缺件（0 張截圖）**。
 
-### 2.3 LOCAL 本機隔離截圖（`origin/dev` `6d8607f9bb39`，一律標示 **`LOCAL`**）
+### 2.3 LOCAL 本機隔離截圖（`origin/dev` `1ac294001212`，一律標示 **`LOCAL`**）
 
 #### 環境啟動指令（補齊 `playwright.config.ts:56-68` 全部 10 個環境變數）
 
@@ -184,7 +187,7 @@ try {
   ODP_PRODUCT_MODE=poc ODP_PERSISTENCE=postgresql MLFLOW_DISABLE_AGENT_HINT=1 \
   .venv/bin/python -m uvicorn tests.support.intake_score_browser_server:app --host 127.0.0.1 --port 38299
 
-  # 終端 3：Web（同環境 A 全部 10 個變數，API URL 改指向 127.0.0.1:38299，port 38300；
+  # 終端 3：Web（本輪截圖同樣用 npm run dev；同環境 A 全部 10 個變數，API URL 改指向 127.0.0.1:38299，port 38300；
   # 執行 retained/VDC-002 Playwright 測試建議比照 .github/workflows/ci.yml:2045-2055 先 npm run build 再 npm run start 以避免 next dev StrictMode 逾時）
   ```
 
@@ -203,40 +206,86 @@ try {
 > - 前版 PR #2108 初稿（`bdaaf979b1`）宣稱 `ops-lead` 僅開放 `["today", "store", "govern"]`（對齊 `apps/web/features/operator/navigation.tsx:70` 與原稿 `ALLOW.ops`），但當時擷取腳本實送了 5 個角色導致 5 個頁籤全未鎖定。
 > - 本次改送正確的單一角色 `x-roles: operations_manager` 後，**仍出現 4 格開放（`today`/`store`/`growth`/`govern`）、僅 `network` 鎖定**，原因是後端 `apps/api/app/routes/operator_modules/shell.py:99-110` 依 `can_read("operator_console")` 一次開放所有非 `network` 工作區，而前端以伺服器回傳的 `allowedWorkspaces` 覆寫 persona 目錄（`navigation.tsx` 僅作為 label）。且無論哪一角色，**鎖定頁籤都缺少原稿的 `限` 標記**（見 §3.1 與 D-13）。
 
-#### LOCAL 21 張截圖雜湊、已載入證明與每格 axe 結果（全數 `overflow=0`、`unlabeledButtons=0`）
+#### LOCAL 21 張截圖雜湊與每格 axe 結果（全數 `overflow=0`、`unlabeledButtons=0`、「未確認」0 處）
 
-| LOCAL 截圖檔名（未入庫） | 角色 | 寬度 | `h1` 文字（載入完成確認） | axe 違規（`id:nodes`） | SHA-256 |
-|---|---|---:|---|---|---|
-| `local_operator_390px.png` | `ops-lead` | 390 | `早安，林承翰 — 營運主管` | `color-contrast:27`, `region:2` | `942d17f4ee7e85ca4efa2159f36d1c26cc5e429226dad6fe70ed1794562813cd` |
-| `local_operator_1024px.png` | `ops-lead` | 1024 | `早安，林承翰 — 營運主管` | `color-contrast:28`, `region:2` | `ff591d828a1ebb8a9f434ba3e7e664e512a54b58aac23364f866fae7ffc09319` |
-| `local_operator_1440px.png` | `ops-lead` | 1440 | `早安，林承翰 — 營運主管` | `color-contrast:28`, `region:2` | `a2a499e049f78a28a46bddb8e714ea373d682541f7d60df204440cdc8359e12e` |
-| `local_store_390px.png` | `ops-lead` | 390 | `門市營運` | `aria-prohibited-attr:4`, `color-contrast:29`, `region:2`, `scrollable-region-focusable:1` | `fcab658aadb1dd029ffbf68a700a4c882de24b715ead741951bb1c86d4f223f3` |
-| `local_store_1024px.png` | `ops-lead` | 1024 | `門市營運` | `aria-prohibited-attr:4`, `color-contrast:34`, `region:2` | `bc980d6296f9c36aca575e6a8564a6f14a2d15dbd979c4017916efa9743d446e` |
-| `local_store_1440px.png` | `ops-lead` | 1440 | `門市營運` | `aria-prohibited-attr:4`, `color-contrast:34`, `region:2` | `7be3ef68fa4ff00affe93c2879bab05ae17cb3c5289e8e4bae0f3040a3428328` |
-| `local_growth_marketing-manager_390px.png` | `marketing-manager` | 390 | `null`（`<div>` 標題） | `aria-allowed-attr:5`, `color-contrast:22`, `page-has-heading-one:1`, `region:2` | `31dd3c046925f2933e032f2028ea95f79008b2d6a9f94f8147ca0b7775ac9c8d` |
-| `local_growth_marketing-manager_1024px.png` | `marketing-manager` | 1024 | `null`（`<div>` 標題） | `aria-allowed-attr:5`, `color-contrast:23`, `page-has-heading-one:1`, `region:2` | `c3152d41cf385fabd878a67e107be79ed2879689d1da6d1b20964a44a6d13381` |
-| `local_growth_marketing-manager_1440px.png` | `marketing-manager` | 1440 | `null`（`<div>` 標題） | `aria-allowed-attr:5`, `color-contrast:23`, `page-has-heading-one:1`, `region:2` | `c53a5e9b6de89c53d175fee4adcccbb2c9706b7ee635741844c21e7d1a5e32c3` |
-| `local_network-radar_expansion-manager_390px.png` | `expansion-manager` | 390 | `null`（`<h2>` 標題） | `color-contrast:33`, `page-has-heading-one:1`, `region:2` | `76ed13d7eba9aaac92a6f24e524daaf5f881510787fa2b6b7e6fa220be6025c4` |
-| `local_network-radar_expansion-manager_1024px.png` | `expansion-manager` | 1024 | `null`（`<h2>` 標題） | `color-contrast:38`, `page-has-heading-one:1`, `region:2` | `bd3915f1169879246eb5f26c8f48526083d974d250e6ce9b59514ca9742a71fa` |
-| `local_network-radar_expansion-manager_1440px.png` | `expansion-manager` | 1440 | `null`（`<h2>` 標題） | `color-contrast:37`, `page-has-heading-one:1`, `region:2` | `bd4e9ed575d743e13e7c4427d5c8eb2ebf866626be06efd29173d8a11a2804b3` |
-| `local_network-listings_expansion-manager_390px.png` | `expansion-manager` | 390 | `null`（`<h2>` 標題） | `color-contrast:33`, `page-has-heading-one:1`, `region:2` | `76ed13d7eba9aaac92a6f24e524daaf5f881510787fa2b6b7e6fa220be6025c4` |
-| `local_network-listings_expansion-manager_1024px.png` | `expansion-manager` | 1024 | `null`（`<h2>` 標題） | `color-contrast:38`, `page-has-heading-one:1`, `region:2` | `bd3915f1169879246eb5f26c8f48526083d974d250e6ce9b59514ca9742a71fa` |
-| `local_network-listings_expansion-manager_1440px.png` | `expansion-manager` | 1440 | `null`（`<h2>` 標題） | `color-contrast:39`, `page-has-heading-one:1`, `region:2` | `bd4e9ed575d743e13e7c4427d5c8eb2ebf866626be06efd29173d8a11a2804b3` |
-| `local_govern_390px.png` | `ops-lead` | 390 | `治理稽核` | `color-contrast:13`, `heading-order:1`, `region:2` | `15d5a2a0911ef8ef273dd342990f448adf8ee26dca4cc30d5ad23969fa944547` |
-| `local_govern_1024px.png` | `ops-lead` | 1024 | `治理稽核` | `color-contrast:13`, `heading-order:1`, `region:2` | `5be3ee66132fca24213efe6e9f9631e2a77ac99697e9bfc42677078b32ddd984` |
-| `local_govern_1440px.png` | `ops-lead` | 1440 | `治理稽核` | `color-contrast:13`, `heading-order:1`, `region:2` | `11abb73974e2ae509dc01874f2b675c5966ef871383630fcf614bea1f39ff89e` |
-| `local_intake-detail_390px.png` | `expansion-manager` | 390 | `intake-detail-id` 已顯示（`DESKTOP_REQUIRED`） | scoped `intake-detail-dialog`: **0**；full page: `color-contrast:18`, `page-has-heading-one:1`, `region:2` | `c5a9b12e5269eac0d8db2f3b5c183a0e14256a1ba22d1ed45f7d2318fde65ec4` |
-| `local_intake-detail_1024px.png` | `expansion-manager` | 1024 | `intake-detail-id` 已顯示 | scoped `intake-detail-dialog`: **0**；full page: `color-contrast:19`, `page-has-heading-one:1`, `region:2` | `89a681a7ee62d036b25a8237515af8040d35e1e5be04a4bfea66c055b027dec1` |
-| `local_intake-detail_1440px.png` | `expansion-manager` | 1440 | `intake-detail-id` 已顯示 | scoped `intake-detail-dialog`: **0**；full page: `color-contrast:19`, `page-has-heading-one:1`, `region:2` | `8f6477b80e488b87e8df60b48fd77753e6c638d3c2ed2d69f37e8aca1fc467a1` |
+| LOCAL 截圖檔名（未入庫） | 角色 | `h1` | axe 違規（`id:nodes`） | SHA-256 |
+|---|---|---|---|---|
+| `local_operator_390px.png` | `ops-lead` | `早安，林承翰 — 營運主管` | `color-contrast:27`、`region:2` | `942d17f4ee7e85ca4efa2159f36d1c26cc5e429226dad6fe70ed1794562813cd` |
+| `local_operator_1024px.png` | `ops-lead` | `早安，林承翰 — 營運主管` | `color-contrast:28`、`region:2` | `ff591d828a1ebb8a9f434ba3e7e664e512a54b58aac23364f866fae7ffc09319` |
+| `local_operator_1440px.png` | `ops-lead` | `早安，林承翰 — 營運主管` | `color-contrast:28`、`region:2` | `a2a499e049f78a28a46bddb8e714ea373d682541f7d60df204440cdc8359e12e` |
+| `local_store_390px.png` | `ops-lead` | `門市營運` | `aria-prohibited-attr:4`、`color-contrast:29`、`region:2`、`scrollable-region-focusable:1` | `d18c11c3d62fd0da8c1f77ed41fc44fe310bcda8dfccb26601f52ee013e38b99` |
+| `local_store_1024px.png` | `ops-lead` | `門市營運` | `aria-prohibited-attr:4`、`color-contrast:34`、`region:2` | `d186d3126721555c74c19e7b681b8f30747f86b3c517e5ab62ca2499fb493144` |
+| `local_store_1440px.png` | `ops-lead` | `門市營運` | `aria-prohibited-attr:4`、`color-contrast:34`、`region:2` | `0e554759b6f76758ffe67f84a491b081f9e69f1206f11bfa64969483facc7b8c` |
+| `local_growth_marketing-manager_390px.png` | `marketing-manager` | 無 | `aria-allowed-attr:5`、`color-contrast:22`、`page-has-heading-one:1`、`region:2` | `31dd3c046925f2933e032f2028ea95f79008b2d6a9f94f8147ca0b7775ac9c8d` |
+| `local_growth_marketing-manager_1024px.png` | `marketing-manager` | 無 | `aria-allowed-attr:5`、`color-contrast:23`、`page-has-heading-one:1`、`region:2` | `c3152d41cf385fabd878a67e107be79ed2879689d1da6d1b20964a44a6d13381` |
+| `local_growth_marketing-manager_1440px.png` | `marketing-manager` | 無 | `aria-allowed-attr:5`、`color-contrast:23`、`page-has-heading-one:1`、`region:2` | `c53a5e9b6de89c53d175fee4adcccbb2c9706b7ee635741844c21e7d1a5e32c3` |
+| `local_network-radar_expansion-manager_390px.png` | `expansion-manager` | 無 | `color-contrast:30`、`page-has-heading-one:1`、`region:2` | `00df9b045a5d273e2dd418681e776073d41d7a1ef03e40db427fa9489b83e64c` |
+| `local_network-radar_expansion-manager_1024px.png` | `expansion-manager` | 無 | `color-contrast:36`、`page-has-heading-one:1`、`region:2` | `329bd7657beca1dc5c18f059b7ec6007944545d32d81780d4793c767e366d0f7` |
+| `local_network-radar_expansion-manager_1440px.png` | `expansion-manager` | 無 | `color-contrast:37`、`page-has-heading-one:1`、`region:2` | `fa54a5d9c38abdc5c513dffbc79448925e79cf1c281905ad90da9689d8601b96` |
+| `local_network-listings_expansion-manager_390px.png` | `expansion-manager` | 無 | `color-contrast:30`、`page-has-heading-one:1`、`region:2` | `00df9b045a5d273e2dd418681e776073d41d7a1ef03e40db427fa9489b83e64c` |
+| `local_network-listings_expansion-manager_1024px.png` | `expansion-manager` | 無 | `color-contrast:36`、`page-has-heading-one:1`、`region:2` | `329bd7657beca1dc5c18f059b7ec6007944545d32d81780d4793c767e366d0f7` |
+| `local_network-listings_expansion-manager_1440px.png` | `expansion-manager` | 無 | `color-contrast:37`、`page-has-heading-one:1`、`region:2` | `fa54a5d9c38abdc5c513dffbc79448925e79cf1c281905ad90da9689d8601b96` |
+| `local_govern_390px.png` | `ops-lead` | `治理稽核` | `color-contrast:13`、`heading-order:1`、`region:2` | `2196028c60ca6212746196f27c7595ee7107a8d6c6fc042c6b67d485a27d6596` |
+| `local_govern_1024px.png` | `ops-lead` | `治理稽核` | `color-contrast:13`、`heading-order:1`、`region:2` | `1059c6f9428ceea04adcefb12008e96945dbf44c953167ba71357a3f1983a9f2` |
+| `local_govern_1440px.png` | `ops-lead` | `治理稽核` | `color-contrast:13`、`heading-order:1`、`region:2` | `e139f9bfcd0aa1bdea5cb16eee18698f00b1ceb86a85882116d508e818fce3e3` |
+| `local_intake-detail_390px.png` | `expansion-manager` | 無 | 詳情對話框範圍：**0**；整頁：`color-contrast:18`、`page-has-heading-one:1`、`region:2` | `00695bb29be56270157946dce3ce0d1b80e756d9f7c49b36917e099529f3502c` |
+| `local_intake-detail_1024px.png` | `expansion-manager` | 無 | 詳情對話框範圍：**0**；整頁：`color-contrast:19`、`page-has-heading-one:1`、`region:2` | `84a90165cfeb0d2c09bd5c31614ac73ee0acb69276e93f086c6deb59f2389597` |
+| `local_intake-detail_1440px.png` | `expansion-manager` | 無 | 詳情對話框範圍：**0**；整頁：`color-contrast:19`、`page-has-heading-one:1`、`region:2` | `3e0676c527996d8164084541c2b4a64d6cf7353b9935d7022b4fe7e0c63b0dcd` |
 
-- 註：`local_network-radar_1440px`（contrast 37）與 `local_network-listings_1440px`（contrast 39）PNG 位元組完全相同，差異來自 `next dev` 浮動指示標／非同步歷史區塊對比計數。
+#### 每格穩定性比對（同一次執行的輸出）
+
+| 截圖 | 500ms 頁高 | 約 10 秒頁高 | 兩點比對 | 約 20 秒頁高 | 結果 |
+|---|---:|---:|---|---:|---|
+| `operator` 390 | 2729 | 2729 | 文字與頁高相同 | — | 第 1、2 點相同，穩定 |
+| `operator` 1024 | 1309 | 1309 | 文字與頁高相同 | — | 第 1、2 點相同，穩定 |
+| `operator` 1440 | 1288 | 1288 | 文字與頁高相同 | — | 第 1、2 點相同，穩定 |
+| `store` 390 | 4399 | 4498 | 文字與頁高都不同 | 4498 | 第 2、3 點相同，穩定 |
+| `store` 1024 | 3218 | 3378 | 文字與頁高都不同 | 3378 | 第 2、3 點相同，穩定 |
+| `store` 1440 | 2068 | 2068 | 頁高相同、文字不同 | 2068 | 第 2、3 點相同，穩定 |
+| `growth` 390 | 3110 | 3110 | 頁高相同、文字不同 | 3110 | 第 2、3 點相同，穩定 |
+| `growth` 1024 | 1302 | 1302 | 頁高相同、文字不同 | 1302 | 第 2、3 點相同，穩定 |
+| `growth` 1440 | 1193 | 1193 | 頁高相同、文字不同 | 1193 | 第 2、3 點相同，穩定 |
+| `network-radar` 390 | 3956 | 3956 | 文字與頁高相同 | — | 第 1、2 點相同，穩定 |
+| `network-radar` 1024 | 2159 | 2159 | 文字與頁高相同 | — | 第 1、2 點相同，穩定 |
+| `network-radar` 1440 | 1704 | 1704 | 文字與頁高相同 | — | 第 1、2 點相同，穩定 |
+| `network-listings` 390 | 3956 | 3956 | 文字與頁高相同 | — | 第 1、2 點相同，穩定 |
+| `network-listings` 1024 | 2159 | 2159 | 文字與頁高相同 | — | 第 1、2 點相同，穩定 |
+| `network-listings` 1440 | 1704 | 1704 | 文字與頁高相同 | — | 第 1、2 點相同，穩定 |
+| `govern` 390 | 1187 | 1286 | 文字與頁高都不同 | 1286 | 第 2、3 點相同，穩定 |
+| `govern` 1024 | 900 | 900 | 頁高相同、文字不同 | 900 | 第 2、3 點相同，穩定 |
+| `govern` 1440 | 900 | 900 | 頁高相同、文字不同 | 900 | 第 2、3 點相同，穩定 |
+| `intake-detail` 390 | 7196 | 7324 | 文字與頁高都不同 | 7324 | 第 2、3 點相同，穩定 |
+| `intake-detail` 1024 | 5203 | 5349 | 文字與頁高都不同 | 5349 | 第 2、3 點相同，穩定 |
+| `intake-detail` 1440 | 4625 | 4806 | 文字與頁高都不同 | 4806 | 第 2、3 點相同，穩定 |
+
+- **第一點不同很常見**：500ms 時的畫面不能當成載入完成。同一格在不同次執行中，第一點的頁高也可能不同（例如 `radar` 1440 曾量到 1523），但穩定值每次相同。
+- **與審查者量測相符**：`radar`／`listings` 1440 頁高 1704、1024 頁高 2159、「未確認」0 處，為本輪獨立量得。
+- **重現性**：從本文件抽出腳本，在兩個全新空目錄各跑一次環境 A，18 格雜湊與 axe 全部相同（兩次之間只加了一個輸出欄位與並行數）。環境 B 以同一合成案例重拍一次，3 格雜湊也相同。
+- **雜湊的適用限制**：
+  - `store`：逾期文字由瀏覽器時鐘逐分鐘計算（`storeOpsViewModel.ts:517`），腳本只在這條路由把時鐘固定為 `2026-12-24T22:00:00Z`。
+  - `/intake/:intakeId`：每個新案例的 UUID 與送件時間都不同，換案例或換資料庫後雜湊必然不同，請比對頁高、結構與 axe。
+  - `govern` 1440：web 重啟前後曾出現最大 6／255 的字緣色差（文字與頁高相同），雜湊因此不同。
+- **更正 37／39 的歸因**：前版 `listings` 1440 記 39、`radar` 1440 記 37，並歸因於 `next dev` 指示標，這是錯的。前版先拍圖、後量 axe，而畫面當時仍在載入。本輪扣住 `network-scoring` 回應，量到回應前為 390 `34`／1024 `40`／1440 `41`，回應後為 `30`／`36`／`37`，指示標在兩個時點都在。穩定後兩條路由筆數相同。（沒有重現到剛好 39 的那個中間時點。）
 - **退役端點實測**：`POST /api/v1/operator/network-listings/intake/submit` 在 `6d8607f9bb39` 仍回傳 **HTTP 422** `LEGACY_URL_CREATE_RETIRED: use POST /api/v1/canonical-intakes with an explicit reason and scope`（`modules/opsboard/application/network_listings.py:2744`）。
 - **未登入 cookie session 註記**：環境 A/B 在 `fixture/e2e` 模式下背景檢查 `GET /auth/session` 會回 HTTP 401（無任何 `network-scoring` 503）。
 
-#### 可直接重現之最小 LOCAL 擷取腳本（內嵌，不新增 repo 檔案）
+#### 可直接重現之最小 LOCAL 擷取腳本（內嵌，不新增 repo 檔案；取代前版兩支腳本）
+
+穩定判斷：內容條件成立後 500ms 取第一點，再隔約 10 秒取第二點，整頁文字與頁高都相同才拍圖。不同就每 10 秒再取一點，直到連續兩點相同；12 點仍不穩定即失敗，不拍圖。`radar` 與 `listings` 另須先等 `network-scoring` 回 200，且標題列的「示範資料」標籤與「關聯資料尚未完成讀取」都消失。
+
+```bash
+# 於 repo 根目錄執行；從本文件抽出腳本，放進全新的空目錄
+RUN_DIR="$(mktemp -d "$ORCH_SCRATCH_DIR/clean-XXXX")"
+awk '/^\/\/ \$ORCH_SCRATCH_DIR\/capture_local\.mjs/{p=1} /^```/{p=0} p' \
+  docs/evidence/completion/ODP-P10-REMOTE-VISUAL-APPROVAL-001/package10-region-diff.md > "$RUN_DIR/capture_local.mjs"
+LOCAL_ENV=A LOCAL_WEB_URL=http://127.0.0.1:13100 LOCAL_OUT_DIR="$RUN_DIR/a" node "$RUN_DIR/capture_local.mjs"
+```
 
 ```js
-// $ORCH_SCRATCH_DIR/capture_local_env_a.mjs — LOCAL_WEB_URL=http://127.0.0.1:13100 LOCAL_OUT_DIR=... node capture_local_env_a.mjs
+// $ORCH_SCRATCH_DIR/capture_local.mjs（於 repo 根目錄執行）
+//   環境 A：LOCAL_ENV=A LOCAL_WEB_URL=http://127.0.0.1:13100 LOCAL_OUT_DIR=<空目錄> node capture_local.mjs
+//   環境 B：LOCAL_ENV=B LOCAL_WEB_URL=http://127.0.0.1:38300 LOCAL_API_URL=http://127.0.0.1:38299 \
+//           ODP_SCORE_BROWSER_CONTROL_KEY=<LOCAL_EPHEMERAL_CTRL_KEY> LOCAL_OUT_DIR=<空目錄> node capture_local.mjs
 import { createRequire } from "node:module";
 import fs from "node:fs";
 import path from "node:path";
@@ -245,103 +294,125 @@ import crypto from "node:crypto";
 const require = createRequire(path.resolve(process.cwd(), "package.json"));
 const { chromium } = require("@playwright/test");
 const AxeBuilder = require("@axe-core/playwright").default;
-const baseUrl = process.env.LOCAL_WEB_URL ?? "http://127.0.0.1:13100";
+const env = process.env.LOCAL_ENV ?? "A";
+const webUrl = process.env.LOCAL_WEB_URL;
 const outDir = process.env.LOCAL_OUT_DIR;
 fs.mkdirSync(outDir, { recursive: true });
-const sha256 = (f) => crypto.createHash("sha256").update(fs.readFileSync(f)).digest("hex");
-const ROLE_HEADERS = {
-  "ops-lead": { "x-subject-id": "local-visual-ops-lead", "x-tenant-id": "tenant-a", "x-operator-role": "ops-lead", "x-roles": "operations_manager" },
-  "marketing-manager": { "x-subject-id": "local-visual-mkt", "x-tenant-id": "tenant-a", "x-operator-role": "marketing-manager", "x-roles": "marketing_manager" },
-  "expansion-manager": { "x-subject-id": "local-visual-exp", "x-tenant-id": "tenant-a", "x-operator-role": "expansion-manager", "x-roles": "expansion_user,site_reviewer" },
-};
-const routes = [
-  { name: "operator", role: "ops-lead", url: "/operator", prefix: "local_operator", forbidden: ["登入已過期", "載入中", "目前沒有可顯示的 KPI 資料"], mustAny: ["高風險未指派", "今天最需要處理"] },
-  { name: "store", role: "ops-lead", url: "/operator?ws=store", prefix: "local_store", forbidden: ["登入已過期", "載入中"], mustAny: ["主要異常來源", "ACTION RAIL", "目前沒有營運資料"] },
-  { name: "growth", role: "marketing-manager", url: "/operator?ws=growth", prefix: "local_growth_marketing-manager", ready: '[data-testid="growth-item-table"]', forbidden: ["登入已過期", "載入中"], mustAny: ["新增 Growth Action"] },
-  { name: "network-radar", role: "expansion-manager", url: "/operator?ws=network&tab=radar", prefix: "local_network-radar_expansion-manager", ready: '[data-testid="network-panel-listings"] [data-testid="intake-search-input"]', forbidden: ["登入已過期", "載入中"], mustAny: ["Listing Inbox 收件匣", "物件收件匣"] },
-  { name: "network-listings", role: "expansion-manager", url: "/operator?ws=network&tab=listings", prefix: "local_network-listings_expansion-manager", ready: '[data-testid="network-panel-listings"] [data-testid="intake-search-input"]', forbidden: ["登入已過期", "載入中"], mustAny: ["Listing Inbox 收件匣", "物件收件匣"] },
-  { name: "govern", role: "ops-lead", url: "/operator?ws=govern", prefix: "local_govern", forbidden: ["登入已過期", "載入中"], mustAny: ["核准中心", "目前沒有核准請求"] },
-];
+const sha = (data) => crypto.createHash("sha256").update(data).digest("hex");
+const EXPANSION = { "x-operator-role": "expansion-manager", "x-roles": "expansion_user,site_reviewer" };
+const OPS = { "x-subject-id": "local-visual-ops-lead", "x-tenant-id": "tenant-a", "x-operator-role": "ops-lead", "x-roles": "operations_manager" };
+const MKT = { "x-subject-id": "local-visual-mkt", "x-tenant-id": "tenant-a", "x-operator-role": "marketing-manager", "x-roles": "marketing_manager" };
+const EXP = { "x-subject-id": "local-visual-exp", "x-tenant-id": "tenant-a", ...EXPANSION };
+const inbox = '[data-testid="network-panel-listings"] [data-testid="intake-search-input"]';
+
+// 門市逾期文字由瀏覽器時鐘逐分鐘計算（storeOpsViewModel.ts:517），只在該路由固定時鐘，雜湊才可重現。
+const routes = env === "A" ? [
+  { prefix: "local_operator", headers: OPS, url: "/operator", mustAny: ["今天最需要處理"], forbidden: ["目前沒有可顯示的 KPI 資料"] },
+  { prefix: "local_store", headers: OPS, url: "/operator?ws=store", clock: "2026-12-24T22:00:00Z", mustAny: ["主要異常來源", "ACTION RAIL"] },
+  { prefix: "local_growth_marketing-manager", headers: MKT, url: "/operator?ws=growth", ready: '[data-testid="growth-item-table"]', mustAny: ["新增 Growth Action"] },
+  { prefix: "local_network-radar_expansion-manager", headers: EXP, url: "/operator?ws=network&tab=radar", ready: inbox, network: true },
+  { prefix: "local_network-listings_expansion-manager", headers: EXP, url: "/operator?ws=network&tab=listings", ready: inbox, network: true },
+  { prefix: "local_govern", headers: OPS, url: "/operator?ws=govern", mustAny: ["核准中心"] },
+] : [await intakeRoute()];
+
+// 合成案例每次都有新的 UUID 與送件時間；指定 LOCAL_SCENARIO_FILE 可對同一案例重拍並比對雜湊。
+async function intakeRoute() {
+  const saved = process.env.LOCAL_SCENARIO_FILE;
+  if (saved) return intakeView(JSON.parse(fs.readFileSync(saved, "utf8")));
+  const res = await fetch(`${process.env.LOCAL_API_URL}/_synthetic/scenarios`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-synthetic-control": process.env.ODP_SCORE_BROWSER_CONTROL_KEY },
+    body: JSON.stringify({ retained_history: "possible-match" }),
+  });
+  if (!res.ok) throw new Error(`scenario HTTP ${res.status}`);
+  const { proposer_id, tenant_id, intake_id } = await res.json();
+  fs.writeFileSync(path.join(outDir, "scenario.json"), JSON.stringify({ proposer_id, tenant_id, intake_id }));
+  return intakeView({ proposer_id, tenant_id, intake_id });
+}
+function intakeView(s) {
+  return { prefix: "local_intake-detail", headers: { "x-subject-id": s.proposer_id, "x-tenant-id": s.tenant_id, ...EXPANSION },
+    url: `/intake/${s.intake_id}?ws=network&tab=radar`, ready: '[data-testid="intake-submission-summary"]', scope: '[data-testid="intake-detail-dialog"]' };
+}
+
+const sample = (page) => page.evaluate(() => ({ text: document.body.innerText, height: document.documentElement.scrollHeight }));
+const same = (a, b) => a.text === b.text && a.height === b.height;
+
+// 穩定判斷：內容條件成立後 500ms 取第一點，再隔約 10 秒取第二點；整頁文字與頁高都相同才算穩定。
+// 不同就每 10 秒再取一點，直到連續兩點相同；12 點仍不穩定即失敗，不拍圖。
+async function settle(page) {
+  await page.waitForTimeout(500);
+  const points = [await sample(page)];
+  while (points.length < 12) {
+    await page.waitForTimeout(points.length === 1 ? 9500 : 10000);
+    points.push(await sample(page));
+    if (same(points.at(-1), points.at(-2))) return points;
+  }
+  throw new Error(`not stable: ${points.map((p) => p.height).join(",")}`);
+}
+
 const browser = await chromium.launch({ headless: true });
 try {
-  for (const r of routes) for (const width of [390, 1024, 1440]) {
-    const h = ROLE_HEADERS[r.role];
-    const ctx = await browser.newContext({ viewport: { width, height: 900 }, extraHTTPHeaders: h });
+  // 每格各用獨立 context；最多 9 格並行，每格仍各自等滿兩個時點。
+  const cells = routes.flatMap((r) => [390, 1024, 1440].map((width) => ({ r, width })));
+  await Promise.all(Array.from({ length: Math.min(9, cells.length) }, async () => {
+    for (let cell = cells.shift(); cell; cell = cells.shift()) await capture(cell);
+  }));
+} finally { await browser.close(); }
+
+async function capture({ r, width }) {
+    const ctx = await browser.newContext({ viewport: { width, height: 900 }, extraHTTPHeaders: r.headers });
     const page = await ctx.newPage();
-    await page.addInitScript(({ roleId, subjectId }) => {
-      sessionStorage.setItem("oday.operator.role", roleId);
-      sessionStorage.setItem("oday.operator.subject", subjectId);
-      sessionStorage.setItem("oday.operator.tenant", "tenant-a");
-    }, { roleId: r.role, subjectId: h["x-subject-id"] });
-    await page.goto(`${baseUrl}${r.url}`, { waitUntil: "domcontentloaded", timeout: 90000 });
+    if (r.clock) await page.clock.setFixedTime(new Date(r.clock));
+    const scoring = [];
+    page.on("response", (res) => { if (new URL(res.url()).pathname === "/api/v1/operator/network-scoring") scoring.push(res.status()); });
+    await page.addInitScript((h) => {
+      sessionStorage.setItem("oday.operator.role", h["x-operator-role"]);
+      sessionStorage.setItem("oday.operator.subject", h["x-subject-id"]);
+      sessionStorage.setItem("oday.operator.tenant", h["x-tenant-id"]);
+    }, r.headers);
+    const scoringOk = r.network ? page.waitForResponse((res) => new URL(res.url()).pathname === "/api/v1/operator/network-scoring" && res.status() === 200, { timeout: 90000 }) : null;
+    await page.goto(`${webUrl}${r.url}`, { waitUntil: "domcontentloaded", timeout: 90000 });
     await page.waitForSelector("header nav", { timeout: 60000 });
-    if (r.ready) await page.waitForSelector(r.ready, { timeout: 30000 });
-    await page.waitForFunction(({ f, m }) => {
-      const t = document.body.innerText || "";
-      return f.every((bad) => !t.includes(bad)) && m.some((ok) => t.includes(ok));
-    }, { f: r.forbidden, m: r.mustAny }, { timeout: 60000 });
-    await page.waitForTimeout(500);
-    const outPath = path.join(outDir, `${r.prefix}_${width}px.png`);
-    await page.screenshot({ path: outPath, fullPage: true });
-    const axe = (await new AxeBuilder({ page }).analyze()).violations.map((v) => `${v.id}:${v.nodes.length}`);
+    if (r.ready) await page.waitForSelector(r.ready, { timeout: 60000 });
+    if (scoringOk) await scoringOk;
+    await page.waitForFunction(({ forbidden, mustAny, network }) => {
+      const t = document.body.innerText;
+      if (["登入已過期", "載入中", "讀取中", ...forbidden].some((bad) => t.includes(bad))) return false;
+      if (mustAny.length && !mustAny.some((ok) => t.includes(ok))) return false;
+      if (!network) return true;
+      // 頁首橫幅固定含「本機示範資料」，故只檢查 Network 標題列的「示範資料」標籤。
+      const chip = [...document.querySelectorAll('[data-testid="network-header"] span')].some((el) => el.textContent.trim() === "示範資料");
+      return !chip && !t.includes("關聯資料尚未完成讀取");
+    }, { forbidden: r.forbidden ?? [], mustAny: r.mustAny ?? [], network: Boolean(r.network) }, { timeout: 90000 });
+    const points = await settle(page);
+    const file = `${r.prefix}_${width}px.png`;
+    await page.screenshot({ path: path.join(outDir, file), fullPage: true });
+    const axe = async (b) => (await b.analyze()).violations.map((v) => `${v.id}:${v.nodes.length}`);
+    const full = await axe(new AxeBuilder({ page }));
+    const scoped = r.scope ? await axe(new AxeBuilder({ page }).include(r.scope)) : undefined;
     const dom = await page.evaluate(() => ({
       h1: document.querySelector("h1")?.textContent?.trim() ?? null,
       overflow: document.documentElement.scrollWidth - window.innerWidth,
       unlabeled: [...document.querySelectorAll('button, [role="button"]')].filter((el) => !(el.getAttribute("aria-label") || el.getAttribute("aria-labelledby") || el.getAttribute("title") || el.textContent?.trim())).length,
+      unconfirmed: (document.body.innerText.match(/未確認/g) ?? []).length,
+      steps: [...document.querySelectorAll('[data-testid^="network-step-"]')].map((el) => {
+        const mark = el.querySelector('[aria-hidden="true"]');
+        const css = getComputedStyle(mark);
+        return `${mark.textContent.trim()}|${el.dataset.state}|${mark.nextElementSibling.nextElementSibling.textContent.trim()}|${css.color} on ${css.backgroundColor}`;
+      }),
+      badges: [...document.querySelectorAll('[aria-label="Listing sources"] article')].map((el) => {
+        const badge = el.querySelector("strong + span");
+        return `${el.querySelector("strong").textContent}|${badge.textContent.trim()}|${Math.round(badge.getBoundingClientRect().height)}px`;
+      }),
+      decisions: [...document.querySelectorAll("button")].map((el) => el.textContent.trim()).filter((t) => ["核准", "退回修改", "駁回"].includes(t)),
     }));
-    console.log(JSON.stringify({ file: path.basename(outPath), sha256: sha256(outPath), ...dom, axe }));
+    const after = await sample(page);
+    fs.writeFileSync(path.join(outDir, file.replace(".png", ".txt")), points.at(-1).text);
+    console.log(JSON.stringify({ file, sha256: sha(fs.readFileSync(path.join(outDir, file))), heights: points.map((p) => p.height),
+      textSha: points.map((p) => sha(p.text).slice(0, 8)), firstPairSame: same(points[0], points[1]),
+      textSameAfterShot: after.text === points.at(-1).text, scoring, ...dom, axe: full, scoped }));
     await ctx.close();
-  }
-} finally { await browser.close(); }
-```
-
-```js
-// $ORCH_SCRATCH_DIR/capture_local_env_b.mjs — ODP_SCORE_BROWSER_CONTROL_KEY=<LOCAL_EPHEMERAL_CTRL_KEY> LOCAL_OUT_DIR=... node capture_local_env_b.mjs
-import { createRequire } from "node:module";
-import fs from "node:fs";
-import path from "node:path";
-import crypto from "node:crypto";
-
-const require = createRequire(path.resolve(process.cwd(), "package.json"));
-const { chromium } = require("@playwright/test");
-const AxeBuilder = require("@axe-core/playwright").default;
-const apiUrl = process.env.LOCAL_ENV_B_API_URL ?? "http://127.0.0.1:38299";
-const webUrl = process.env.LOCAL_ENV_B_WEB_URL ?? "http://127.0.0.1:38300";
-const ctrlKey = process.env.ODP_SCORE_BROWSER_CONTROL_KEY;
-const outDir = process.env.LOCAL_OUT_DIR;
-fs.mkdirSync(outDir, { recursive: true });
-const sha256 = (f) => crypto.createHash("sha256").update(fs.readFileSync(f)).digest("hex");
-const res = await fetch(`${apiUrl}/_synthetic/scenarios`, {
-  method: "POST",
-  headers: { "content-type": "application/json", "x-synthetic-control": ctrlKey },
-  body: JSON.stringify({ retained_history: "possible-match" }),
-});
-const scenario = await res.json();
-const browser = await chromium.launch({ headless: true });
-try {
-  for (const width of [390, 1024, 1440]) {
-    const ctx = await browser.newContext({
-      viewport: { width, height: 900 },
-      extraHTTPHeaders: { "x-subject-id": scenario.proposer_id, "x-tenant-id": scenario.tenant_id, "x-operator-role": "expansion-manager", "x-roles": "expansion_user,site_reviewer" },
-    });
-    const page = await ctx.newPage();
-    await page.addInitScript(({ t, s }) => {
-      sessionStorage.setItem("oday.operator.role", "expansion-manager");
-      sessionStorage.setItem("oday.operator.subject", s);
-      sessionStorage.setItem("oday.operator.tenant", t);
-    }, { t: scenario.tenant_id, s: scenario.proposer_id });
-    await page.goto(`${webUrl}/intake/${scenario.intake_id}?ws=network&tab=radar`, { waitUntil: "domcontentloaded", timeout: 90000 });
-    await page.waitForSelector('[data-testid="intake-detail-id"]', { timeout: 90000 });
-    await page.waitForSelector('[data-testid="intake-submission-summary"]', { timeout: 30000 });
-    await page.waitForTimeout(500);
-    const outPath = path.join(outDir, `local_intake-detail_${width}px.png`);
-    await page.screenshot({ path: outPath, fullPage: true });
-    const scopedAxe = (await new AxeBuilder({ page }).include('[data-testid="intake-detail-dialog"]').analyze()).violations.map((v) => `${v.id}:${v.nodes.length}`);
-    const fullAxe = (await new AxeBuilder({ page }).analyze()).violations.map((v) => `${v.id}:${v.nodes.length}`);
-    console.log(JSON.stringify({ file: path.basename(outPath), sha256: sha256(outPath), scopedAxe, fullAxe }));
-    await ctx.close();
-  }
-} finally { await browser.close(); }
+}
 ```
 
 ---
@@ -349,11 +420,11 @@ try {
 ## 3. 逐區差異總表（7 條 `REQUIRED_VISUAL_ROUTES` × 3 寬度 × 7 區塊）
 
 > **分類詞彙（嚴格四類）**：`產品缺陷`、`已核准的設計變更`（須附來源文件或 PR，查無依據改列`無法判定`）、`資料不同`、`無法判定`。
-> **來源隔離原則**：每一列皆嚴格分開 **Staging（`c5ace8df`，實際 `release-identity` 504 未讀回）** 與 **LOCAL（`6d8607f9bb39` 本機隔離建置）** 兩欄與其 SHA-256，不混為同一結論。凡 390 / 1024 / 1440 結果不同者皆**分列呈現**。
+> **來源隔離原則**：每一列皆嚴格分開 **Staging（`c5ace8df`，實際 `release-identity` 504 未讀回）** 與 **LOCAL（`1ac294001212` 本機隔離建置）** 兩欄與其 SHA-256，不混為同一結論。凡 390 / 1024 / 1440 結果不同者皆**分列呈現**。
 
 ### 3.1 共通頂部導覽與橫幅（所有路由皆適用）
 
-| 寬度 | 區塊 | 原稿（`cc4e6ae9`） | Staging（`c5ace8df`）差異與分類 | LOCAL（`6d8607f9bb39`）差異與分類 | 判定依據 |
+| 寬度 | 區塊 | 原稿（`cc4e6ae9`） | Staging（`c5ace8df`）差異與分類 | LOCAL（`1ac294001212`）差異與分類 | 判定依據 |
 |---|---|---|---|---|---|
 | 1440 | 導覽列（動作區） | 53px 單列：`POC DEMO · R7`、搜尋框（無 `⌘K`）、`通知 4`、`待核准 4`（無 `任務中心`）、角色選單、獨立 `登出` | `STAGING` badge、`⌘K`、`任務中心 2`、登出收進角色選單。分類：環境 badge／登出收納為 `已核准的設計變更`；新增 `任務中心` 為 `無法判定` | `E2E` badge、`⌘K`、`任務中心 6`（ops-lead）、登出收進角色選單；53px 單列。分類：環境 badge／登出收納為 `已核准的設計變更`；新增 `任務中心` 為 `無法判定` | PR #1432（`aa3705ec5a` / `f75cf5fafe`）；未查獲 `任務中心` 單獨核准文件 |
 | 1024 | 導覽列（換行） | 91px 兩列換行；`0px` 溢位 | brand+nav 同列、actions 折行（`0px` 溢位）。分類：`已核准的設計變更` | brand+nav 同列、actions 折行（`0px` 溢位）。分類：`已核准的設計變更` | PR #1432（`operator.module.css:2362-2383`） |
@@ -370,32 +441,32 @@ try {
 - **Staging 截圖 SHA-256**：390 `7f701251840986d437468bcdea7d87be87313f1950f275c8bc8dc35a9f6e3458` ｜ 1024 `877735f53fe3f588b64614d0ed8fb274f1f0688330daaaac818d10792bd2efab` ｜ 1440 `8761c94d45e704ddec13e82d37d179ece179298bc034a67fd7b4a0026268a337`
 - **LOCAL 截圖 SHA-256**：390 `942d17f4ee7e85ca4efa2159f36d1c26cc5e429226dad6fe70ed1794562813cd` ｜ 1024 `ff591d828a1ebb8a9f434ba3e7e664e512a54b58aac23364f866fae7ffc09319` ｜ 1440 `a2a499e049f78a28a46bddb8e714ea373d682541f7d60df204440cdc8359e12e`
 
-| 區塊 | 寬度 | 原稿區塊 | Staging `c5ace8df` | LOCAL `6d8607f9bb39` | 判定依據 |
+| 區塊 | 寬度 | 原稿區塊 | Staging `c5ace8df` | LOCAL `1ac294001212` | 判定依據 |
 |---|---|---|---|---|---|
 | 標題列 | 390/1024/1440 | `晚安，林承翰 — 營運主管`、12 門市、`Demo 視角` | `早安，營運主管 — 營運主管`、0 stores、`目前視角：營運主管`。分類：`資料不同` | `早安，林承翰 — 營運主管`、12 門市、`2026/07/05`。分類：`資料不同` | 帳號／資料集差異 |
 | 篩選 | 390/1024/1440 | 無獨立篩選列 | 同原稿。分類：無差異 | 同原稿。分類：無差異 | 截圖核對 |
 | 清單（KPI + 今天最需要處理） | 390 | 6 KPI 單欄；右側 `需要你決策`／`門市風險`／`動態` 置底 | 6 KPI 全 `0`；2 筆英文 `external-fetch:listing.partner_feed:blocked:...`，長 ID 自動折行；`listing.partner_feed` badge 完整未截斷。分類：`資料不同` | 6 KPI（`即將逾期` 為 `—` 資料尚未備妥）單欄堆疊；6 筆 fixture 項目；無水平溢位。分類：`資料不同` | 截圖核對 |
 | 清單（KPI + 今天最需要處理） | 1024 / 1440 | 1024/1440 雙欄（左清單、右三卡） | 2 筆英文標題，1024/1440 下 badge 截斷為 **`listing...`**。分類：`資料不同`（內容）；badge 截斷為 `無法判定` | 1024 下右側三卡排成下方 3 欄；1440 為標準雙欄；6 筆 fixture + 4 筆 `需要你決策` + 4 門市散點圖 + 4 筆英文 `AUDIT FEED`（原稿 12 門市、6 筆動態）。分類：`資料不同` | 截圖核對 |
 | 對話框 | 1440 | `Notifications`、`Role Switch Menu` | 未開啟。分類：`無法判定` | `⌘K` Command Palette 開啟與 Escape 關閉後焦點返回 trigger（`cmdFocusReturned=true`）。分類：通過焦點返回 | `probe_env_a_details.mjs` |
-| 操作按鈕 | 390 / 1024 / 1440 | `進行核准 →`、`完成 Triage →` | `前往處理 →`、`重設視角`；該次 run `unlabeledButtons: 1`（無 selector）。分類：`無法判定`（§4.2） | `前往處理 →`、`Open Govern →`、`重設視角`；**0 個無標籤按鈕**；axe `color-contrast`：**390px `27` nodes、1024px `28` nodes、1440px `28` nodes**。分類：**`產品缺陷`**（D-04） | `capture_local_env_a.mjs` |
+| 操作按鈕 | 390 / 1024 / 1440 | `進行核准 →`、`完成 Triage →` | `前往處理 →`、`重設視角`；該次 run `unlabeledButtons: 1`（無 selector）。分類：`無法判定`（§4.2） | `前往處理 →`、`Open Govern →`、`重設視角`；**0 個無標籤按鈕**；axe `color-contrast`：**390px `27` nodes、1024px `28` nodes、1440px `28` nodes**。分類：**`產品缺陷`**（D-04） | `capture_local.mjs` |
 
 ---
 
 ### 3.3 路由 2：`/operator?ws=store`（`Store Ops 門市營運`）
 
 - **Staging 截圖 SHA-256**：390 `4fb161e2b8a163d305649ca0889ec17a5e6a6568ff82e28b7e371d89d8cb13e9` ｜ 1024 `d5598119aa97ee026314d63c65819c08f4d99c640ae850ddaa48597b209f5f3e` ｜ 1440 `16f15b4e0bf4db1a997ab6c2e17c24ec50e1bc797873efc280a70d7aa9b22f0a`
-- **LOCAL 截圖 SHA-256**：390 `fcab658aadb1dd029ffbf68a700a4c882de24b715ead741951bb1c86d4f223f3` ｜ 1024 `bc980d6296f9c36aca575e6a8564a6f14a2d15dbd979c4017916efa9743d446e` ｜ 1440 `7be3ef68fa4ff00affe93c2879bab05ae17cb3c5289e8e4bae0f3040a3428328`
+- **LOCAL 截圖 SHA-256**（固定時鐘）：390 `d18c11c3d62fd0da8c1f77ed41fc44fe310bcda8dfccb26601f52ee013e38b99` ｜ 1024 `d186d3126721555c74c19e7b681b8f30747f86b3c517e5ab62ca2499fb493144` ｜ 1440 `0e554759b6f76758ffe67f84a491b081f9e69f1206f11bfa64969483facc7b8c`
 
-| 區塊 | 寬度 | 原稿區塊 | Staging `c5ace8df` | LOCAL `6d8607f9bb39`（已確認完全載入） | 判定依據 |
+| 區塊 | 寬度 | 原稿區塊 | Staging `c5ace8df` | LOCAL `1ac294001212`（已確認完全載入） | 判定依據 |
 |---|---|---|---|---|---|
 | 標題列／全店四燈摘要 | 390/1024/1440 | `門市營運` + 四燈卡（3/8/14/52）+ 來源長條 + `TREND vs 昨日` | 空資料 gate（`尚無資料 / 目前沒有營運資料`）。分類：`資料不同` | 完整四燈卡（0/0/0/0 + `另有 3 家指標資料未取得`）、來源長條、`TREND · API SNAPSHOT`；`<i aria-label="...%">` 觸發 **`aria-prohibited-attr`（serious: 4 nodes）**。分類：缺值為 `資料不同`；`<i aria-label>` 為 **`產品缺陷`**（D-02） | `DesignAlignedWorkspaces.tsx:1363` |
 | 篩選 | 390/1024/1440 | 快速篩選 6 鈕 + 搜尋框 + 狀態/來源 chips | 空資料 gate 無篩選列。分類：`資料不同` | 6 快速篩選 + 搜尋框 + chips 齊備；390px 自動折行無溢位。分類：相符（LOCAL） | 截圖核對 |
-| 清單 | 390/1024/1440 | 左欄 Issue 列表（中文 mock） | 空資料 gate 無清單。分類：`資料不同` | 3 筆 fixture Issue（`4136h 58m overdue` 等）。分類：`資料不同` | 截圖核對 |
+| 清單 | 390/1024/1440 | 左欄 Issue 列表（中文 mock） | 空資料 gate 無清單。分類：`資料不同` | 3 筆 fixture Issue（固定時鐘下的 `overdue` 逾期文字）。分類：`資料不同` | 截圖核對 |
 | 詳情（8 階段 stepper） | 390 | 中欄壓縮成 1 字寬直條（原稿嚴重破版） | 空資料 gate 無詳情。分類：`資料不同` | 改單欄堆疊無破版，但 `.progress` `<ol>` 僅顯示至 `已指派` 須水平捲動且無 `tabIndex`，觸發 axe **`scrollable-region-focusable: 1`（serious）**。分類：**`產品缺陷`**（D-03，**僅 390px 出現**） | `DesignAlignedWorkspaces.tsx:1522` |
 | 詳情（8 階段 stepper） | 1024 | 水平排列良好 | 空資料 gate 無詳情。分類：`資料不同` | 中欄較窄，8 階段標籤直折成 2～3 行（`已 / 分 / 類`、`成效 / 待判`）；**無 `scrollable-region-focusable`**。分類：`無法判定`（排版擁擠，建議檢視最小欄寬） | 截圖核對 |
 | 詳情（8 階段 stepper） | 1440 | 水平排列良好 | 空資料 gate 無詳情。分類：`資料不同` | 8 階段單列完整展開；**無 `scrollable-region-focusable`**。分類：相符（LOCAL） | 截圖核對 |
 | 詳情（證據融合與圖表） | 390 / 1024 / 1440 | 6 卡 + **`付款失敗率` 紅柱狀圖（`12.4%`）** + 底部 6 分頁 | 空資料 gate 無詳情。分類：`資料不同` | 6 卡齊備；`付款失敗率` 區顯示 `來源未提供付款失敗率序列 — 不以信心值代替付款失敗率`（分類：`資料不同`）；底部來源分頁條在 390px 僅見前 5 頁籤、1024px 截於 `IoT 設備`、1440px 完整顯示至 `清潔`＋`證據來源明細`。 | 截圖核對 |
-| 操作按鈕 | 390 / 1024 / 1440 | `完成 Triage`、`升級` | 空資料 gate 僅 `重新載入`、`技術資訊`。分類：`資料不同` | `完成 Triage`、`回覆審查`、`更多動作`；`unlabeled=0`；axe `color-contrast`：**390px `29` nodes、1024px `34` nodes、1440px `34` nodes**。分類：**`產品缺陷`**（D-04） | `capture_local_env_a.mjs` |
+| 操作按鈕 | 390 / 1024 / 1440 | `完成 Triage`、`升級` | 空資料 gate 僅 `重新載入`、`技術資訊`。分類：`資料不同` | `完成 Triage`、`回覆審查`、`更多動作`；`unlabeled=0`；axe `color-contrast`：**390px `29` nodes、1024px `34` nodes、1440px `34` nodes**。分類：**`產品缺陷`**（D-04） | `capture_local.mjs` |
 
 ---
 
@@ -404,14 +475,14 @@ try {
 - **Staging 截圖 SHA-256**：390 `e35f8d0e21cef9fad85611c5897fcfd201b4d887691d3fa5007913b88bea2014` ｜ 1024 `cd35a87ea151429f5b3eacf061be9ebb92039fcb097d45d8ee1e5c774f7cc660` ｜ 1440 `5bde9c927a4ef396e82c362b4058d92cb80675a81a0f508efb6f6b793e81c9e8`
 - **LOCAL 截圖 SHA-256**（`marketing-manager`）：390 `31dd3c046925f2933e032f2028ea95f79008b2d6a9f94f8147ca0b7775ac9c8d` ｜ 1024 `c3152d41cf385fabd878a67e107be79ed2879689d1da6d1b20964a44a6d13381` ｜ 1440 `c53a5e9b6de89c53d175fee4adcccbb2c9706b7ee635741844c21e7d1a5e32c3`
 
-| 區塊 | 寬度 | 原稿區塊 | Staging `c5ace8df` | LOCAL `6d8607f9bb39` | 判定依據 |
+| 區塊 | 寬度 | 原稿區塊 | Staging `c5ace8df` | LOCAL `1ac294001212` | 判定依據 |
 |---|---|---|---|---|---|
 | 標題列 | 390/1024/1440 | `營收成長` + 副標 | 空資料 gate。分類：`資料不同` | 使用 `<div className={g.headerTitle}>` 而非 `<h1>`，觸發 axe **`page-has-heading-one`（moderate: 1）**。分類：**`產品缺陷`**（D-06） | `GrowthWorkspace.tsx:323` |
 | 建立入口（3 卡） | 390 / 1024 / 1440 | 3 張建立卡（390px 原稿水平溢位 `+230px`） | 空資料 gate。分類：`資料不同` | 390px 單欄垂直堆疊無溢位；1024/1440px 維持 3 欄並排。分類：響應式修正（`已核准的設計變更`／相符 LOCAL） | 截圖核對 |
 | 篩選（選中樣式差異） | 390/1024/1440 | 左欄 `類型` 與 `狀態` 選中皆為**深藍實底白字**（`#2E3A97`） | 空資料 gate。分類：`資料不同` | **`類型` 選中（`.typeChipActive`）為淺藍底＋淺藍框**（`rgb(236, 239, 251)` / `rgb(185, 196, 238)`，`#2e3a97` 字），僅 **`狀態` 選中（`.statusChipActive`）** 為深藍實底白字（`rgb(46, 58, 151)`）。分類：**`產品缺陷`**（D-14；選中樣式不一致，未見核准變更） | `growth.module.css:467-471, 500-504` |
-| 清單（活動卡內容與屬性） | 390/1024/1440 | 每張卡含 **`GRW-201..206` 編號** + 黃／橘 **`衝突檢查` 提示列**（如 `衝突檢查：與 GRW-202 檔期重疊...`） | 空資料 gate。分類：`資料不同` | **缺少 `GRW` 編號顯示**（僅存於 HTML `title={item.id}`）且**缺少卡片層級 `衝突檢查` 提示列**（僅在右側詳情欄顯示 `衝突檢查：已進入核准生命週期`）；另 `<Link aria-selected>` 觸發 **`aria-allowed-attr`（CRITICAL: 5 nodes）**。分類：缺編號／衝突列為 **`無法判定`**（可能未回傳或未實作卡片顯示，D-15 記錄）；`aria-selected` 為 **`產品缺陷`**（D-01） | `GrowthWorkspace.tsx:787-865`、`Oday Plus Operator Console.dc.html:740, 3260-3285` |
+| 清單（活動卡內容與屬性） | 390/1024/1440 | 每張卡含 **`GRW-201..206` 編號** + 黃／橘 **`衝突檢查` 提示列**（如 `衝突檢查：與 GRW-202 檔期重疊...`） | 空資料 gate。分類：`資料不同` | **缺少 `GRW` 編號顯示**（僅存於 HTML `title={item.id}`）且**缺少卡片層級 `衝突檢查` 提示列**（僅在右側詳情欄顯示 `衝突檢查：已進入核准生命週期`）；另 `<Link aria-selected>` 觸發 **`aria-allowed-attr`（CRITICAL: 5 nodes）**。分類：缺編號／衝突列為 **`無法判定`**（可能未回傳或未實作卡片顯示；列為 §6.2 待確認項 D-15，不計入已確認缺陷）；`aria-selected` 為 **`產品缺陷`**（D-01） | `GrowthWorkspace.tsx:787-865`、`Oday Plus Operator Console.dc.html:740, 3260-3285` |
 | 詳情（右欄） | 390 / 1024 / 1440 | 8 階段 stepper + AI 建議 + 指標 + 衝突檢查（390px 原稿直排破版） | 空資料 gate。分類：`資料不同` | 390px 單欄置底無破版；1024/1440px 為三欄並排（`1024px` 右欄 stepper 標籤較緊密）；含 `衝突檢查`、`PriceOps 來源 rec-9001`、`AUDIT`。分類：`資料不同`（內容） | 截圖核對 |
-| 操作按鈕 | 390 / 1024 / 1440 | `建立活動草稿` | 空資料 gate 僅 `重新載入`、`技術資訊`。分類：`資料不同` | `判斷成效`、`重新整理判定`；`unlabeled=0`；axe `color-contrast`：**390px `22` nodes、1024px `23` nodes、1440px `23` nodes**。分類：**`產品缺陷`**（D-04） | `capture_local_env_a.mjs` |
+| 操作按鈕 | 390 / 1024 / 1440 | `建立活動草稿` | 空資料 gate 僅 `重新載入`、`技術資訊`。分類：`資料不同` | `判斷成效`、`重新整理判定`；`unlabeled=0`；axe `color-contrast`：**390px `22` nodes、1024px `23` nodes、1440px `23` nodes**。分類：**`產品缺陷`**（D-04） | `capture_local.mjs` |
 
 ---
 
@@ -421,16 +492,23 @@ try {
 > **Staging #1432 本路由全 3 寬度（slots 9–11）皆發生 `/api/v1/operator/network-scoring` HTTP 503（各 1 筆 console error），嚴禁判為「相符」。**
 
 - **Staging 截圖 SHA-256（受 503 影響）**：390 `3b2ce98dc109aaba7d1569022526e6810d349050d31c911d47fcc61e90f84d05` ｜ 1024 `8dd73bde8d0b09b29ce319f507d586b92ba44663f8d6d9ca960394f764036f3c` ｜ 1440 `e2a7e476b8e0ae87149bead7a6687f66ca85711bf16eef729755ac22ff8b6ef5`
-- **LOCAL 截圖 SHA-256**（`expansion-manager`，無 503）：390 `76ed13d7eba9aaac92a6f24e524daaf5f881510787fa2b6b7e6fa220be6025c4` ｜ 1024 `bd3915f1169879246eb5f26c8f48526083d974d250e6ce9b59514ca9742a71fa` ｜ 1440 `bd4e9ed575d743e13e7c4427d5c8eb2ebf866626be06efd29173d8a11a2804b3`
+- **LOCAL 截圖 SHA-256**（`expansion-manager`，`network-scoring` 回 200 且畫面穩定後拍攝）：390 `00df9b045a5d273e2dd418681e776073d41d7a1ef03e40db427fa9489b83e64c` ｜ 1024 `329bd7657beca1dc5c18f059b7ec6007944545d32d81780d4793c767e366d0f7` ｜ 1440 `fa54a5d9c38abdc5c513dffbc79448925e79cf1c281905ad90da9689d8601b96`
 
-| 區塊 | 寬度 | 原稿區塊 | Staging `c5ace8df`（**受 503 影響**） | LOCAL `6d8607f9bb39`（`expansion-manager`） | 判定依據 |
+| 區塊 | 寬度 | 原稿區塊 | Staging `c5ace8df`（**受 503 影響**） | LOCAL `1ac294001212`（`expansion-manager`，穩定畫面） | 判定依據 |
 |---|---|---|---|---|---|
-| 標題列 + Stepper | 390/1024/1440 | `展店與店網` + 4 KPI + 6 步 Expansion Flow Stepper | **受 503 影響**，6 步全顯示 `未確認`。分類：`產品缺陷`（503 外部阻塞） | 標題用 `<h2>` 非 `<h1>`，觸發 axe **`page-has-heading-one`（moderate: 1）**。分類：**`產品缺陷`**（D-06） | `NetworkFindAreasWorkspace.tsx:2987` |
-| 子頁籤 | 390 / 1024 / 1440 | **7** 頁籤（無 `Merge & Split`） | **受 503 影響**；多第 8 頁籤 `空間治理 Merge & Split`。390px 裁切於 `候選點 Candidates` 後。分類：`已核准的設計變更`（第 8 頁籤） | 含第 8 頁籤；**390px** 裁切於 `候選點 Candidat` 後；**1024px** 裁切第 8 頁籤為 `空`；**1440px** 8 頁籤全展開。分類：第 8 頁籤為 `已核准的設計變更`（`1e37cf996e`） | `networkUrlState.ts:3-12`、截圖核對 |
-| 收件匣頂部工具列 | **390** | 按鈕與標題不裁切（但整頁溢位） | 受 503 影響且無 `expansion` 角色，未顯示此工具列。分類：`資料不同` | **`＋ 從網址新增物件` 被右緣裁切**（`addBtnLeft: 331, addBtnRight: 472` vs `innerW: 390`，僅見 `+ 從`）。原因是 `.inboxPaginationControls` 缺 `flex-wrap: wrap` 且固定 `width: 320px`。分類：**`產品缺陷`**（D-12，**390px 專屬**） | `intake.module.css:33-51`、`ListingInboxIntakeView.tsx:116-159` |
-| 收件匣狀態計數列與權限列 | 390/1024/1440 | 右上顯示 **`需覆核／待補錄／處理中／隔離／失敗`** 計數列 + 下方紫色 **`Intake 權限：Expansion manager ...`** 權限提示列（`dc.html:966, 5270`） | 未顯示（無權限角色 + 503）。分類：`資料不同` | **未見獨立計數列與 `Intake 權限` 提示列**（僅有 5 顆 saved-view tab 含括號 `(0)` 及 fail-closed 黃字警語）。分類：**`無法判定`**（未查獲移除這兩列之設計簽核文件） | `Oday Plus Operator Console.dc.html:966, 5270` |
-| 篩選（欄位數與內距） | 390 / 1024 / 1440 | 單列 7 顆 pill 篩選鈕 | 受 503 影響；顯示英文 **`All zones`**。分類：**`產品缺陷`**（D-09）+ 503 | 共 **`18` 個篩選欄位**（`10 inputs + 8 selects` + `1` 顆 `重置` 按鈕；更正前稿誤寫 14）：390px 垂直堆疊近 900px 高；1024/1440px 折成 4 列；且 **`.inboxFilterBar` `padding: 0px`** 導致左緣輸入框貼齊卡片邊界。分類：`.inboxFilterBar` 貼邊為 **`產品缺陷`**（D-11）；18 欄佈局為 `無法判定` | `intake.module.css:465-471`、`ListingInboxIntakeView.tsx:186-325` |
-| 清單／詳情／操作按鈕 | 390 / 1024 / 1440 | `IN-3001..3010` + 來源政策卡 | 受 503 影響；顯示英文 **`No listings match the selected filter`**、**`No listing selected`**。分類：**`產品缺陷`**（D-09）+ 503 | **390/1024px**：右欄物件詳情折疊至清單下方；**1440px**：左右並排。`Manual broker intake` 標籤 `.toneBadge`（`已連接`）**本輪實測為單行（`height: 23px`）**，但 CSS 仍缺 `white-space: nowrap; flex: none;`（長標題時會折行，保留 D-08 風險）；`unlabeled=0`；axe `color-contrast`：**390px `33`、1024px `38`、1440px `37` nodes**。分類：**`產品缺陷`**（D-04、D-08） | `ListingRadarPanel.tsx:237,362,430`、`networkFindAreas.module.css:1175-1182` |
+| 標題列 | 390/1024/1440 | `展店與店網`；KPI `1／1／1／4` | KPI `0／0／0／0`。**受 503 影響**，無法分辨是真的沒有資料還是讀取失敗。分類：`無法判定` | KPI `1 今日新物件／0 進行中候選／3 待審 Review／1 重配候選`，分類：`資料不同`。標題用 `<h2>` 非 `<h1>`，觸發 axe **`page-has-heading-one`（moderate: 1）**，分類：**`產品缺陷`**（D-06） | `NetworkFindAreasWorkspace.tsx:2987` |
+| 六步流程：步驟狀態 | 390/1024/1440 | 1 `✓` 完成、2 標 `目前`，3～6 為無標籤的一般編號 | 六步都是黃底 `未確認`，圓圈為編號 `1`～`6`。**原因是沒有選取候選點，不是 503**：未選取時程式在檢查 `scoring` 讀取結果之前就回傳這個狀態，提示文字也正是「請選取候選點」這一句。分類：`資料不同`（選取狀態與資料模式不同） | 1 `✓`／`HZ-01`、2 `目前步驟`／`L-2024`、3 下一步／`L-2024`、4～6 黃底 `!`／`缺資料`；`未確認` 0 處。這是 fixture 模式由 API 提供的示範步驟，Staging 走的是另一條投影路徑，兩者不能互相代替。與原稿相比，多了編號標籤與 `缺資料` 樣式，且候選點步驟顯示的是物件編號 `L-2024`；查無核准文件。分類：`無法判定` | `networkWorkflowProjection.ts:52-59, 98-104`、`NetworkFindAreasWorkspace.tsx:2799-2830`、`network_listings.py:4027-4098` |
+| 六步流程：圓圈文字 | 390/1024/1440 | 深底白字，`✓` 與 `2` 清楚可讀 | 六步都是黃底深字，沒有完成或目前狀態可比對。分類：`無法判定` | 步驟 1 的 `✓` 與步驟 2 的 `2` 為灰字 `rgb(110, 120, 145)` 壓在深底上，對比只有 **1.11:1** 與 **2.19:1**，幾乎看不見。圓圈是 `aria-hidden`，axe 不會報。分類：**`產品缺陷`**（D-16） | `networkFindAreas.module.css:2955-2972` |
+| 六步流程：下一步與提示列 | 390/1024/1440 | `下一步：查看本區物件並轉為候選點`，無提示列 | 右上為 `請選取候選點以查看流程`，下方多一條黃底提示 `請選取候選點以查看對應物件與已保存報告；區域與物件頁籤仍可瀏覽。`。分類：`資料不同`（同上，未選取候選點） | `下一步：查看本區物件並轉為候選點`，無提示列。分類：相符（LOCAL） | `networkWorkflowProjection.ts:98-104`、`NetworkFindAreasWorkspace.tsx:3012-3013` |
+| 六步流程：`目前流程` 列 | 390/1024/1440 | 顯示實際對象：`信義松仁生活圈 → 591｜信義區松仁路 18 坪店面 → 尚未建立候選點 → — → — → —` | 只列步驟名稱。分類：`無法判定` | 只列步驟名稱，不顯示選到的區域與物件；390px 右端 `審核` 需捲動才看得到。查無核准文件。分類：`無法判定` | `ExpansionStepper.tsx:104-120` |
+| 子頁籤 | 390 / 1024 / 1440 | **7** 頁籤（無 `Merge & Split`），有件數標記 | **受 503 影響**；多第 8 頁籤 `空間治理 Merge & Split`，沒有件數標記。390px 可見到 `候選點 Candidates`；1024px 8 頁籤都看得到。分類：第 8 頁籤為 `已核准的設計變更`；件數為 `無法判定` | 含第 8 頁籤，件數為物件雷達 1、比較 3、審核 3、低效重配 1。**390px** 裁切於 `候選點 Can`；**1024px** 因件數標記占寬，第 8 頁籤完全在可視範圍外，需橫向捲動；**1440px** 全部展開。分類：第 8 頁籤為 `已核准的設計變更`（`1e37cf996e`）；件數為 `資料不同` | `networkUrlState.ts:3-12`、截圖核對 |
+| 收件匣頂部工具列 | **390** | 按鈕與標題不裁切（但整頁溢位） | 帳號無展店角色，顯示 `權限不足 — URL 收件佇列僅開放展店角色`。分類：`資料不同` | **`＋ 從網址新增物件` 被右緣裁切**（按鈕 `left: 331, right: 472`，畫面寬 390，僅見 `+ 從`）。原因是 `.inboxPaginationControls` 缺 `flex-wrap: wrap` 且固定 `width: 320px`。分類：**`產品缺陷`**（D-12，**390px 專屬**） | `intake.module.css:33-51`、`ListingInboxIntakeView.tsx:116-159` |
+| 收件匣狀態計數列與權限列 | 390/1024/1440 | 右上 **`需覆核／待補錄／處理中／隔離／失敗`** 計數列 + 紫色 **`Intake 權限：Expansion manager ...`** 提示列（`dc.html:966, 5270`） | 未顯示（無展店角色）。分類：`資料不同` | **未見獨立計數列與 `Intake 權限` 提示列**，只有 5 顆含件數的檢視頁籤與黃字 `目前無法驗證正式收件的讀取資格…`。分類：**`無法判定`**（未查獲移除這兩列的設計簽核文件） | `Oday Plus Operator Console.dc.html:966, 5270` |
+| 篩選（欄位數與內距） | 390 / 1024 / 1440 | 單列 7 顆 pill 篩選鈕 | 左側區域篩選顯示英文 **`All zones`**，分類：**`產品缺陷`**（D-09）；收件篩選因無展店角色未顯示，分類：`資料不同` | 共 **`18` 個篩選欄位**（`10 inputs + 8 selects`，另有 `重置` 按鈕）：390px 垂直堆疊；1024／1440px 折成多列；**`.inboxFilterBar` 的 `padding: 0px`** 讓欄位貼齊卡片邊界。分類：貼邊為 **`產品缺陷`**（D-11）；18 欄佈局為 `無法判定` | `intake.module.css:465-471`、`ListingInboxIntakeView.tsx:186-325` |
+| 來源卡 | 390 / 1024 / 1440 | 9 張來源卡；1440px 下狀態標籤皆單行 | 無來源卡。**受 503 影響**。分類：`無法判定` | 3 張來源卡。`已連接` 標籤折行（單行高 23px、折行高 40px）：**1440px** 為 `Synthetic intake fixture` 與 `591 licensed broker intake` 兩張；**1024px** 只有 `591 licensed broker intake`；**390px** 都不折。分類：張數為 `資料不同`；折行為 **`產品缺陷`**（D-08，**已重現**） | `networkFindAreas.module.css:1175-1182, 1303-1309`、`ListingRadarPanel.tsx:203-207` |
+| 清單／詳情／操作按鈕 | 390 / 1024 / 1440 | 收件 `IN-3001..3010`、物件 7 筆；詳情有 `轉為候選點` 等 5 顆按鈕 | 物件 0 筆，顯示英文 **`No listings match the selected filter`**、**`No listing selected`**。分類：英文為 **`產品缺陷`**（D-09）；件數**受 503 影響**，為 `無法判定` | 收件 0 筆、物件 2 筆（`L-2024`、`L-2030`）。390／1024px 詳情在清單下方，1440px 左右並排。詳情只有 1 顆停用按鈕 `目前未找到可存取的關聯紀錄`，沒有原稿的 5 顆。`unlabeled=0`；axe `color-contrast`：**390px `30`、1024px `36`、1440px `37` nodes**。分類：件數為 `資料不同`；按鈕差異為 `無法判定`；對比度為 **`產品缺陷`**（D-04） | `ListingRadarPanel.tsx:237,362,430`、`listingNavigation.ts:20`、截圖核對 |
+
+> **503 的範圍**：503 影響 Staging 的評分資料，因此件數、KPI 與空清單都無法判定。六步「未確認」、收件匣權限不足與英文文案各有其他原因，恢復 200 後仍須在選取候選點、使用展店角色的條件下重拍才能比對。
 
 ---
 
@@ -440,43 +518,44 @@ try {
 > **Staging #1432 本路由全 3 寬度（slots 12–14）同受 `/api/v1/operator/network-scoring` HTTP 503 影響，嚴禁判為「相符」。**
 
 - **Staging 截圖 SHA-256（受 503 影響）**：390 `e3a023d4c32fa6ce3bd19b9b9834adf0c505878a0817fba16a64edb962a64192` ｜ 1024 `8dd73bde8d0b09b29ce319f507d586b92ba44663f8d6d9ca960394f764036f3c` ｜ 1440 `e2a7e476b8e0ae87149bead7a6687f66ca85711bf16eef729755ac22ff8b6ef5`
-- **LOCAL 截圖 SHA-256**（`expansion-manager`，無 503）：與 §3.5 `tab=radar` **3 個寬度位元組完全相同**（390 `76ed13d7...`、1024 `bd3915f1...`、1440 `bd4e9ed5...`）。
+- **LOCAL 截圖 SHA-256**（`expansion-manager`，`network-scoring` 回 200 且畫面穩定後拍攝）：與 §3.5 `tab=radar` **3 個寬度位元組完全相同**（390 `00df9b04...`、1024 `329bd765...`、1440 `fa54a5d9...`）。
 
-| 區塊 | 寬度 | 原稿對應 | Staging `c5ace8df`（**受 503 影響**） | LOCAL `6d8607f9bb39` | 判定依據 |
+| 區塊 | 寬度 | 原稿對應 | Staging `c5ace8df`（**受 503 影響**） | LOCAL `1ac294001212` | 判定依據 |
 |---|---|---|---|---|---|
-| 全部 7 區塊 | 390 / 1024 / 1440 | 原稿無獨立 `listings` 路由，對應 `Network 物件雷達` | 1024/1440 SHA-256 與 `tab=radar` 相同，同受 503 影響。分類：別名機制為 `已核准的設計變更`；Staging 狀態為 `產品缺陷`（503） | 3 寬度與 `tab=radar` 位元組全同；子區塊差異與缺陷同 §3.5（含 D-04、D-06、D-08、D-11、D-12）；axe `color-contrast`：390 `33`、1024 `38`、1440 `39` nodes。分類：別名機制為 `已核准的設計變更` | PR #2008（`0c5064977d`）、`networkUrlState.ts:22` |
+| 全部 7 區塊 | 390 / 1024 / 1440 | 原稿無獨立 `listings` 路由，對應 `Network 物件雷達` | 1024/1440 SHA-256 與 `tab=radar` 相同，同受 503 影響。分類：別名機制為 `已核准的設計變更`；其餘受 503 影響，為 `無法判定`，逐項同 §3.5 | 3 寬度與 `tab=radar` 位元組全同；穩定頁高與文字也相同；子區塊差異與缺陷同 §3.5（含 D-04、D-06、D-08、D-11、D-12、D-16）；axe `color-contrast`：390 `30`、1024 `36`、1440 `37` nodes，與 `radar` 一致。分類：別名機制為 `已核准的設計變更` | PR #2008（`0c5064977d`）、`networkUrlState.ts:22` |
 
 ---
 
 ### 3.7 路由 6：`/operator?ws=govern`（`Govern 治理稽核`）
 
 - **Staging 截圖 SHA-256**：390 `e15bf3dbcef819d9246191d52ecdd048a01e69fc3b8eb6d0e48b6fb8c43867de` ｜ 1024 `909cb109b2f82b5f8193bf43c9fdf26e5d01bec71a7536c0c240b0ebdf3625c0` ｜ 1440 `cf4a79007c6328284bdcfa48c073d9c8c7693b1019ef5da18a383c378daf723c`
-- **LOCAL 截圖 SHA-256**：390 `15d5a2a0911ef8ef273dd342990f448adf8ee26dca4cc30d5ad23969fa944547` ｜ 1024 `5be3ee66132fca24213efe6e9f9631e2a77ac99697e9bfc42677078b32ddd984` ｜ 1440 `11abb73974e2ae509dc01874f2b675c5966ef871383630fcf614bea1f39ff89e`
+- **LOCAL 截圖 SHA-256**（畫面穩定後拍攝）：390 `2196028c60ca6212746196f27c7595ee7107a8d6c6fc042c6b67d485a27d6596` ｜ 1024 `1059c6f9428ceea04adcefb12008e96945dbf44c953167ba71357a3f1983a9f2` ｜ 1440 `e139f9bfcd0aa1bdea5cb16eee18698f00b1ceb86a85882116d508e818fce3e3`
 
-| 區塊 | 寬度 | 原稿區塊 | Staging `c5ace8df` | LOCAL `6d8607f9bb39`（已確認完全載入） | 判定依據 |
+| 區塊 | 寬度 | 原稿區塊 | Staging `c5ace8df` | LOCAL `1ac294001212`（已確認完全載入） | 判定依據 |
 |---|---|---|---|---|---|
 | 標題列／篩選頁籤 | 390/1024/1440 | `治理稽核` + `核准中心 4`、`Decision Log`、`Audit Trail` | `<h1>` 正常；3 頁籤齊備，0 件。分類：`資料不同` | `<h1>` 正常（`GovernanceWorkspace.tsx:1193`）；3 頁籤齊備，4 件。分類：`資料不同` | 截圖核對 |
 | 清單／詳情 | 390 / 1024 / 1440 | 左欄 4 筆 `APR-501..504` + 右欄詳情（390px 原稿壓縮破版） | `目前沒有核准請求`（空狀態）。分類：`資料不同` | 390px 單欄堆疊無破版；1024/1440px 左右雙欄；詳情標題 `<h3 className={styles.detailTitle}>` 跳過 `<h2>`，觸發 axe **`heading-order: 1`（moderate）**。分類：**`產品缺陷`**（D-07） | `GovernanceWorkspace.tsx:1288` |
-| 操作按鈕（**寬度／時機差異**） | **390** vs **1024/1440** | `核准`、`退回修改`、`駁回` 三鈕 | 空狀態無按鈕。分類：`資料不同` | 本次 **390px** 截圖於 `/auth/session` 401 回應前渲染 `核准`／`退回修改` 兩鈕；**1024/1440px** 於 401 回應後顯示黃色 fail-closed 提醒 **`尚未取得伺服器驗證的決策權限，核准、退回與駁回不開放。`**（無按鈕）。全 3 寬度 `unlabeled=0`、axe `color-contrast: 13` nodes。分類：fail-closed 符合權限安全；對比度為 **`產品缺陷`**（D-04） | 截圖核對（`local_govern_390/1024/1440px.png`） |
+| 操作按鈕 | 390 / 1024 / 1440 | `核准`、`退回修改`、`駁回` 三鈕 | 空狀態無按鈕。分類：`資料不同` | 穩定後**三種寬度都顯示 `核准`、`退回修改`、`駁回` 三鈕**，390px 為垂直堆疊、無裁切（頁高 1187 → 1286）。載入初期會先短暫顯示決策權限未確認的提醒，之後才換成按鈕，所以前版的寬度差異與兩鈕之說都是拍得太早造成的。**按鈕來自 fixture 模式沿用呼叫端權限，不代表正式環境的權限結果**；本卡沒有驗證正式環境的決策權限。`unlabeled=0`；axe `color-contrast: 13` nodes。分類：三鈕為相符（LOCAL）；對比度為 **`產品缺陷`**（D-04） | `GovernanceWorkspace.tsx:404-411`、`local_govern_390/1024/1440px.png` |
 
 ---
 
 ### 3.8 路由 7：`/intake/:intakeId`（`Intake 收件處理詳情頁`）
 
 > [!IMPORTANT]
-> **本路由在 Staging #1432 無可讀案件（`discovered_intake_case.links` 為空），屬 `Staging 缺件`。以下僅列 `LOCAL`（`6d8607f9bb39` + 暫存 PG `possible-match` 合成案例）結果，不可代替 Staging 驗收。**
+> **本路由在 Staging #1432 無可讀案件（`discovered_intake_case.links` 為空），屬 `Staging 缺件`。以下僅列 `LOCAL`（`1ac294001212` + 暫存 PG `possible-match` 合成案例）結果，不可代替 Staging 驗收。**
 
 - **Staging 截圖**：**`Staging 缺件`（0 張）**
-- **LOCAL 截圖 SHA-256**（`expansion-manager`，合成案例 `f32ab042-0497-4cef-bc06-fa40847cf8a2`）：390 `c5a9b12e5269eac0d8db2f3b5c183a0e14256a1ba22d1ed45f7d2318fde65ec4` ｜ 1024 `89a681a7ee62d036b25a8237515af8040d35e1e5be04a4bfea66c055b027dec1` ｜ 1440 `8f6477b80e488b87e8df60b48fd77753e6c638d3c2ed2d69f37e8aca1fc467a1`
+- **LOCAL 截圖 SHA-256**（`expansion-manager`，合成案例 `4e8395fd-43d4-4dcb-a0c4-ba264a3ffa72`，畫面穩定後拍攝）：390 `00695bb29be56270157946dce3ce0d1b80e756d9f7c49b36917e099529f3502c` ｜ 1024 `84a90165cfeb0d2c09bd5c31614ac73ee0acb69276e93f086c6deb59f2389597` ｜ 1440 `3e0676c527996d8164084541c2b4a64d6cf7353b9935d7022b4fe7e0c63b0dcd`
+- **載入過程**：最初比較區會顯示 `AUTHORITATIVE_TARGET_UNAVAILABLE`（目標資料尚未取得），約 10 秒內換成完整比較結果，右下照片與更新歷程也在這段時間載入。前版 3 張拍在照片載入前（頁高 390 `7143`／1024 `5203`／1440 `4625`），穩定值為 `7324`／`5349`／`4806`。下表各區塊在穩定畫面上重新看過，原結論不變。
 
-| 區塊 | 寬度 | 原稿區塊 | Staging `c5ace8df` | LOCAL `6d8607f9bb39`（環境 B，**`LOCAL`**） | 判定依據 |
+| 區塊 | 寬度 | 原稿區塊 | Staging `c5ace8df` | LOCAL `1ac294001212`（環境 B，**`LOCAL`**） | 判定依據 |
 |---|---|---|---|---|---|
-| 標題列 | 390/1024/1440 | `← 返回物件雷達`、durable URL、狀態 badge、ETag | **Staging 缺件** | `← 返回收件匣`、`收件處理詳情`、durable URL、狀態 badge、`重新整理`；scoped `intake-detail-dialog` axe **0** 違規，但整頁缺 `<h1>` 觸發 **`page-has-heading-one: 1`** 與 `region: 2`。分類：見 §6 | `capture_local_env_b.mjs` |
+| 標題列 | 390/1024/1440 | `← 返回物件雷達`、durable URL、狀態 badge、ETag | **Staging 缺件** | `← 返回收件匣`、`收件處理詳情`、durable URL、狀態 badge、`重新整理`；scoped `intake-detail-dialog` axe **0** 違規，但整頁缺 `<h1>` 觸發 **`page-has-heading-one: 1`** 與 `region: 2`。分類：見 §6 | `capture_local.mjs` |
 | 送件摘要／指派與 SLA／來源政策區塊（**內距與卡片缺陷**） | 390 / 1024 / 1440 | **5 張獨立白底有框 meta 卡**；`指派與 SLA` 與 `來源證據／WORM` 皆有明確內距（約 12–14px） | **Staging 缺件** | **實測 `.sectionBox`（`送件摘要`、`指派與 SLA`、`來源政策與證據`、`解析與修正`、`比對證據`）皆為 `padding: 0px`**，文字與按鈕貼齊外框左緣；**`.metaGrid` 同樣 `padding: 0px` 且子元素無框（`border: 0px none`）**，缺少原稿 5 張獨立 meta 卡（390px 為 2 欄、1024px 為 3 欄、1440px 為 5 欄）。分類：**`產品缺陷`**（D-11；移除前稿誤寫「無缺陷」） | `intake.module.css:610-614, 723-727`、`IntakeProcessingDetail.tsx:153,422`、`AssignmentSlaSummary.tsx:132` |
 | 清單／時序 | 390/1024/1440 | 7 階段水平 stepper | **Staging 缺件** | 7 階段 stepper（帶文字標記不單靠顏色）；390px 自動換行無溢位。分類：相符（LOCAL） | 截圖核對 |
-| 詳情（比較表與 RWD） | **390** vs **1024/1440** | 比較表 + WORM 證據 | **Staging 缺件** | **390px**：顯示 **`DESKTOP_REQUIRED · POSSIBLE_MATCH 比較與關鍵決策`** 提示卡，隱藏橫向比較表，整頁 `0px` 溢位；**1024/1440px**：完整顯示三欄並排比較表（`compare-table-grid`），`0px` 溢位。分類：符合 VDC-002（LOCAL） | `local_intake-detail_390/1024/1440px.png`、VDC-002 測試 |
+| 詳情（比較表與 RWD） | **390** vs **1024/1440** | 比較表 + WORM 證據 | **Staging 缺件** | **390px**：顯示 **`DESKTOP_REQUIRED — POSSIBLE_MATCH 完整比對需在桌面完成`** 提示卡，隱藏橫向比較表，整頁 `0px` 溢位；**1024/1440px**：完整顯示三欄並排比較表（`compare-table-grid`），`0px` 溢位。分類：符合 VDC-002（LOCAL） | `local_intake-detail_390/1024/1440px.png`、VDC-002 測試 |
 | 對話框（轉交／暫停） | 390/1024/1440 | 原稿**單一** `Dialog 轉交／暫停`（有 **VDC-001 反轉缺陷**） | **Staging 缺件** | 拆分為獨立 `TransferIntakeDialog.tsx` 與 `PauseSlaDialog.tsx`（Vitest **29 passed**）。分類：**`已核准的設計變更`**（修正原稿缺陷） | `REVIEW_003` VDC-001 |
-| 操作按鈕 | 390 / 1024 / 1440 | `轉交`、`暫停 SLA` | **Staging 缺件** | 本 retained 案例為 `UNASSIGNED`，顯示 `暫停 SLA (Pause)`（count=1）、無 `轉交` 按鈕（count=0）；全寬度 `unlabeled=0`；整頁 axe `color-contrast`：**390px `18`、1024px `19`、1440px `19` nodes**（scoped `intake-detail-dialog` = **0**）。分類：按鈕條件顯示正確；整頁對比度見 D-04 | `capture_local_env_b.mjs` |
+| 操作按鈕 | 390 / 1024 / 1440 | `轉交`、`暫停 SLA` | **Staging 缺件** | 本 retained 案例為 `UNASSIGNED`，顯示 `暫停 SLA (Pause)`（count=1）、無 `轉交` 按鈕（count=0）；全寬度 `unlabeled=0`；整頁 axe `color-contrast`：**390px `18`、1024px `19`、1440px `19` nodes**（scoped `intake-detail-dialog` = **0**）。分類：按鈕條件顯示正確；整頁對比度見 D-04 | `capture_local.mjs` |
 
 ---
 
@@ -492,14 +571,16 @@ try {
 ### 4.2 `vdc_003` 記錄之 `unlabeledButtons: 1`
 
 - **Staging `c5ace8df` 現象**：`staging-business-visual-audit.json` 記 `unlabeledButtons: 1`（無 selector）。
-- **最新 `dev`（`6d8607f9bb39`）實測**：動態 DOM 全清查 **21/21 張截圖（7 路由 × 3 寬度）皆為 `0` 個無標籤按鈕**。
+- **最新 `dev`（`1ac294001212`）實測**：動態 DOM 全清查 **21/21 張截圖（7 路由 × 3 寬度）皆為 `0` 個無標籤按鈕**。
 - **判定**：最新 `dev` 未重現；因 Staging 稽核檔缺 selector，**無法判定**當時具體節點，須於下次 Staging 重拍時一併確認。
 
 ---
 
 ## 5. VDC-001～004 本機實測結果與 VDC-005 缺項清單
 
-### 5.1 既有測試執行總表（全數於 `origin/dev` `6d8607f9bb39` 實跑，未修改任何測試或設定）
+### 5.1 既有測試執行總表（於 `origin/dev` `6d8607f9bb39` 實跑，未修改任何測試或設定）
+
+> 本輪合併 `1ac294001212` 後只重跑 VDC-001（29 passed）。VDC-002～004 沒有重跑：新基準沒有改到前端、API 或這些測試，結果沿用下表。
 
 | 對應 VDC | 實際執行指令 | Exit | Passed | Failed | Skipped | 備註 |
 |---|---|---:|---:|---:|---:|---|
@@ -525,36 +606,44 @@ try {
 - **缺少的跨領域正式簽核**：System Design、Frontend、Accessibility、QA 與 Claude 正式遠端視覺驗收結論皆尚未記錄。
 - **缺少的 release SHA 讀回與候選對齊**：
   - Staging #1432 `/api/v1/platform/release-identity` 回 HTTP **504**（`WEB_API_UPSTREAM_TIMEOUT`），`api_release_sha` 與 `web_release_sha` 皆為 **`null`**。
-  - `docs/evidence/gates/RELEASE_GATE_REGISTRY.json` 的 `release.candidate_sha` 為 `f2a97f4308908d14b8d3217841381b8abeb0e7b0`，與 Staging `c5ace8df...` 及本機基準 `6d8607f9bb39` 皆不同。
+  - `docs/evidence/gates/RELEASE_GATE_REGISTRY.json` 的 `release.candidate_sha` 為 `f2a97f4308908d14b8d3217841381b8abeb0e7b0`，與 Staging `c5ace8df...` 及本機基準 `1ac294001212` 皆不同。
   - `docs/evidence/PRODUCT_RELEASE_GO_NO_GO.md` 仍為 `conditional go ...` / `pending-human`。
 
 ---
 
-## 6. 已確認產品缺陷清單（供 Supervisor 分派，本卡未修改程式）
+## 6. 缺陷清單與待確認項（供 Supervisor 分派，本卡未修改程式）
+
+### 6.1 已確認缺陷
 
 | ID | 嚴重度 | 檔案與行號 | 缺陷描述 | 最小重現 |
 |---|---|---|---|---|
 | **D-01** | **Critical** | `apps/web/features/operator/GrowthWorkspace.tsx:787-795` | `<Link>`（`<a>`）直接掛載 `aria-selected`，觸發 axe `aria-allowed-attr`（5 nodes） | 以 `marketing-manager` 開啟 `/operator?ws=growth` 執行 axe |
 | **D-02** | **Serious** | `apps/web/features/operator/DesignAlignedWorkspaces.tsx:1363` | 來源分布長條 `<i aria-label="...%">` 無適當 role，觸發 `aria-prohibited-attr`（4 nodes） | 以 `ops-lead` 開啟 `/operator?ws=store`（已載入完成）執行 axe |
 | **D-03** | **Serious** | `apps/web/features/operator/DesignAlignedWorkspaces.tsx:1522` | 390px 下 8 階段 `<ol className={styles.progress}>` 可水平捲動但無 `tabIndex`，觸發 `scrollable-region-focusable`（1 node，**僅 390px**） | 以 `ops-lead` 於 `390×900` 開啟 `/operator?ws=store` 執行 axe |
-| **D-04** | **Serious** | `apps/web/features/operator/operator.module.css:171, 413, 808`（及各工作台 CSS） | 多處小字／次要按鈕未達 WCAG 2.2 AA 4.5:1（Today 27–28、Store 29–34、Growth 22–23、Network 33–39、Govern 13、Intake 整頁 18–19 nodes） | 任一工作台執行 `@axe-core/playwright` `color-contrast` |
+| **D-04** | **Serious** | `apps/web/features/operator/operator.module.css:171, 413, 808`（及各工作台 CSS） | 多處小字／次要按鈕未達 WCAG 2.2 AA 4.5:1（Today 27–28、Store 29–34、Growth 22–23、Network 30–37、Govern 13、Intake 整頁 18–19 nodes） | 任一工作台執行 `@axe-core/playwright` `color-contrast` |
 | **D-05** | **Moderate** | `apps/web/features/operator/OperatorConsole.tsx:1606-1615` | `.pocBanner` `<div>` 置於 `<header>` 與 `<main>` 之外，全站觸發 axe `region`（2 nodes） | 任一工作台執行 axe `region` |
 | **D-06** | **Moderate** | `apps/web/features/operator/GrowthWorkspace.tsx:323`、`apps/web/features/operator/NetworkFindAreasWorkspace.tsx:2987` | `Growth` 使用 `<div>`、`Network` 使用 `<h2>` 而非 `<h1>`，觸發 `page-has-heading-one`（1 node） | 開啟 `?ws=growth` 或 `?ws=network&tab=radar` 執行 axe |
 | **D-07** | **Moderate** | `apps/web/features/operator/GovernanceWorkspace.tsx:1288` | 核准詳情標題用 `<h3>`（跳過 `<h2>`），觸發 `heading-order`（1 node） | 以 `ops-lead` 於任一寬度開啟 `?ws=govern`（有核准案件）執行 axe |
-| **D-08** | **Minor (Visual)** | `apps/web/features/operator/networkFindAreas.module.css:1175-1182` | `.toneBadge` 缺 `white-space: nowrap; flex: none;`，長來源名稱時可能把 `已連接` 折成兩行（本輪 1440 單行，`whiteSpace: normal`） | 檢視 `Manual broker intake` 卡片於窄容器之徽章斷行 |
-| **D-09** | **Minor (i18n)** | `apps/web/features/operator/network/ListingRadarPanel.tsx:237, 362, 430` | 繁中介面混出硬編碼英文：`"All zones"`、`"No listings match the selected filter"`、`"No listing selected"` | 檢視 Staging `network-radar_1440px.png` 或無篩選結果之 `ListingRadarPanel` |
+| **D-08** | **Minor (Visual)** | `apps/web/features/operator/networkFindAreas.module.css:1175-1182, 1303-1309` | **已重現**。來源卡的 `.toneBadge` 沒有 `white-space: nowrap` 與 `flex: none`，卡名較長時標籤被壓縮，`已連接` 折成兩行（高 40px，單行為 23px） | 環境 A 以 `expansion-manager` 開啟 `/operator?ws=network&tab=radar`，等 `network-scoring` 回 200 且畫面穩定。1440px 看 `Synthetic intake fixture` 與 `591 licensed broker intake` 兩張卡；1024px 看 `591 licensed broker intake`。390px 不會重現 |
+| **D-09** | **Minor (i18n)** | `apps/web/features/operator/network/ListingRadarPanel.tsx:237, 362, 430` | 繁中介面混出硬編碼英文：`"All zones"`、`"No listings match the selected filter"`、`"No listing selected"` | LOCAL：環境 B 開啟 `/intake/:intakeId`，頁面下方物件清單顯示 `No listings match the selected filter`。另外兩句只在 Staging `network-radar_1440px.png` 看到，LOCAL 未重現 |
 | **D-10** | **Test Drift** | `tests/visual/operator-intake-url-parity.spec.ts:57-58` | 既有視覺測試仍呼叫已退役 `POST /api/v1/operator/network-listings/intake/submit`（`modules/opsboard/application/network_listings.py:2744` 回 422 `LEGACY_URL_CREATE_RETIRED`），3/3 失敗 | 執行 `npx playwright test --config=tests/visual/operator-intake-url.config.ts` |
 | **D-11** | **Minor (Visual)** | `apps/web/features/operator/network/intake/intake.module.css:465-471, 610-614, 723-727` | `.inboxFilterBar`（radar）與 `.sectionBox`／`.metaGrid`（`/intake/:intakeId`）皆 `padding: 0px`，導致篩選欄、送件摘要、指派與 SLA、來源政策內容貼齊外框左緣；`.metaGrid` 子項亦缺原稿 5 張獨立白底有框 meta 卡 | 以 `expansion-manager` 開啟 `?ws=network&tab=radar` 或 `/intake/:intakeId`（1440px）檢視 `getComputedStyle(...).padding` |
 | **D-12** | **Major (Mobile)** | `apps/web/features/operator/network/intake/intake.module.css:33-51`、`ListingInboxIntakeView.tsx:116-159` | `.inboxPaginationControls` 缺 `flex-wrap: wrap` 且固定 `width: 320px`，於 390px 下把 `＋ 從網址新增物件` 推到 `left=331..right=472`（被裁切 `+82px`，僅見 `+ 從`） | 以 `expansion-manager` 於 `390×900` 開啟 `?ws=network&tab=radar` |
 | **D-13** | **Minor (Visual)** | `apps/web/features/operator/OperatorConsole.tsx:1420-1452`、`operator.module.css:194-205` | 未授權／鎖定頁籤（`aria-disabled="true"`）缺少原稿 `限` 外框小標記（`Oday Plus Operator Console.dc.html:47`） | 以 `ops-lead`（`x-roles: operations_manager`）開啟 `/operator` 檢視頂部 `展店與店網` 頁籤 |
 | **D-14** | **Minor (Visual)** | `apps/web/features/operator/growth.module.css:467-471` | 類型篩選選中樣式 `.typeChipActive` 使用淺藍底＋淺藍框（`#eceffb`/`#b9c4ee`），與原稿深藍實底白字及同側 `.statusChipActive`（`#2e3a97`）不一致 | 以 `marketing-manager` 開啟 `?ws=growth` 比對左欄 `全部類型` 與 `全部` |
-| **D-15** | **Minor (Parity)** | `apps/web/features/operator/GrowthWorkspace.tsx:787-865` | 活動卡未顯示 `GRW-xxx` 編號（僅放 `title={item.id}`）亦無原稿之卡片層級 `衝突檢查` 提示列 | 以 `marketing-manager` 開啟 `?ws=growth` 比對原稿活動卡清單 |
+| **D-16** | **Minor (Visual)** | `apps/web/features/operator/networkFindAreas.module.css:2955-2972` | 六步流程圓圈的 `✓`（完成）與數字（目前）幾乎看不見。`:2955` 把圓圈文字改成灰色 `#6e7891`，完成與目前兩個狀態只改底色、沒有改回白字，對比為 1.11:1 與 2.19:1；原稿是深底白字。圓圈為 `aria-hidden`，axe 不會報 | 環境 A 以 `expansion-manager` 開啟 `/operator?ws=network&tab=radar`，畫面穩定後看步驟 1、2 的圓圈（三種寬度皆同） |
+
+### 6.2 待確認項（無法判定，不計入已確認缺陷）
+
+| ID | 位置 | 現象 | 需要確認的事 |
+|---|---|---|---|
+| **D-15** | `apps/web/features/operator/GrowthWorkspace.tsx:787-865` | 活動卡沒有顯示 `GRW-xxx` 編號（只放在 `title={item.id}`），也沒有原稿的卡片層級 `衝突檢查` 提示列 | 設計負責人是否已同意移除；若沒有，再確認是 API 未回傳還是前端未實作 |
 
 ---
 
 ## 7. 接回方式與獨立審查清單（Claude2）
 
 1. 原卡 `ODP-P10-REMOTE-VISUAL-APPROVAL-001` 維持 `blocked`，PR #2037 不動。
-2. 本子卡合併後於原卡記錄 PR #2108、核准 head SHA 與合併 SHA，將第 6 節 D-01～D-15 交 Supervisor 決定修正分工。
+2. 本子卡合併後於原卡記錄 PR #2108、核准 head SHA 與合併 SHA，將 §6.1 已確認缺陷（D-01～D-14、D-16）交 Supervisor 決定修正分工，§6.2 的 D-15 另行確認。
 3. 外部條件（`network-scoring` 503 重拍、`release-identity` SHA 讀回、Staging 可讀 intake 補拍、`unlabeledButtons` selector 確認、VDC-005 各領域簽核）仍須另行完成，本卡不代行。
 4. 審查建議核對：僅修改本單一 `.md` 檔、不含截圖與機敏值、`radar`/`listings` 標明 503、`/intake/:intakeId` 標明 Staging 缺件、VDC-005 未代填、未宣稱 `verify_automated` / F11 / tier 通過。
