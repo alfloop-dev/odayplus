@@ -20,8 +20,12 @@ from __future__ import annotations
 import io
 import json
 import os
+import queue
+import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -31,6 +35,7 @@ THIS_DIR = Path(__file__).resolve().parent
 if str(THIS_DIR) not in sys.path:
     sys.path.insert(0, str(THIS_DIR))
 
+import approval_queue
 import common
 import permission_broker
 from common import approval_tool_input_signature
@@ -428,6 +433,198 @@ class WorkerWorktreeWorkspaceTests(unittest.TestCase):
     def test_the_control_root_hunk_is_present_so_a_publish_cannot_drop_it(self) -> None:
         source = Path(permission_broker.__file__).read_text(encoding="utf-8")
         self.assertIn("ORCH_WORKSPACE_PATH", source)
+
+
+MCP_ENTRYPOINT = THIS_DIR / "claude_permission_prompt_mcp.py"
+MCP_REPLY_SECONDS = 20
+MCP_RUN_ID = "claude-20261224T000000Z-mcpstdio"
+
+
+class McpStdioTransportTests(TwoRootFixture):
+    """Drive the real MCP entrypoint as a subprocess, the way the Claude CLI does.
+
+    MCP stdio is one JSON message per line. The server used to read LSP
+    ``Content-Length`` frames, so it never answered ``initialize``: the CLI
+    reported ``CONNECT_TIMEOUT`` after 30 seconds and no Claude worker could
+    reach an approver.
+    """
+
+    def _start(self, *, wait_seconds: int = 60) -> subprocess.Popen:
+        config = self._config_for(self.live_root)
+        config["providers"]["claude"]["broker"]["approval_wait_seconds"] = wait_seconds
+        _write_json(self.live_root / ".orchestrator" / "config.json", config)
+        # A complete environment, so neither the live board nor any credential
+        # of the process running the suite can reach the server.
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "PYTHONUNBUFFERED": "1",
+            common.STATUS_ROOT_ENV_VAR: str(self.live_root),
+            "ORCH_PROVIDER": "claude",
+            "ORCH_RUN_ID": MCP_RUN_ID,
+            "ORCH_TASK_ID": "MCP-STDIO-TEST",
+            "ORCH_AGENT_ID": "claude_slot_1",
+        }
+        server = subprocess.Popen(
+            [sys.executable, str(MCP_ENTRYPOINT), "--config", ".orchestrator/config.json"],
+            cwd=self.control_root,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        self.lines: queue.Queue[bytes] = queue.Queue()
+        self.stderr_lines: list[bytes] = []
+        readers = [
+            threading.Thread(target=lambda: [self.lines.put(line) for line in server.stdout], daemon=True),
+            threading.Thread(target=lambda: self.stderr_lines.extend(server.stderr), daemon=True),
+        ]
+        for reader in readers:
+            reader.start()
+
+        def stop() -> None:
+            if server.poll() is None:
+                server.kill()
+            server.wait(timeout=MCP_REPLY_SECONDS)
+            for reader in readers:
+                reader.join(timeout=MCP_REPLY_SECONDS)
+            for stream in (server.stdin, server.stdout, server.stderr):
+                stream.close()
+
+        self.addCleanup(stop)
+        return server
+
+    @staticmethod
+    def _send_raw(server: subprocess.Popen, data: bytes) -> None:
+        server.stdin.write(data)
+        server.stdin.flush()
+
+    def _send(self, server: subprocess.Popen, method: str, *, params: dict | None = None, **fields: object) -> None:
+        message = {"jsonrpc": "2.0", "method": method, **fields}
+        if params is not None:
+            message["params"] = params
+        self._send_raw(server, json.dumps(message).encode("utf-8") + b"\n")
+
+    def _reply(self) -> dict:
+        try:
+            line = self.lines.get(timeout=MCP_REPLY_SECONDS)
+        except queue.Empty:
+            self.fail(f"the MCP server sent no line within {MCP_REPLY_SECONDS}s")
+        reply = json.loads(line)
+        self.assertEqual(reply["jsonrpc"], "2.0")
+        return reply
+
+    def _ask(self, server: subprocess.Popen, request_id: int, tool_input: dict, tool_name: str = "Bash") -> None:
+        # The argument names the installed CLI sends to a permission prompt tool.
+        self._send(
+            server,
+            "tools/call",
+            id=request_id,
+            params={
+                "name": "approval_prompt",
+                "arguments": {
+                    "tool_name": tool_name,
+                    "input": tool_input,
+                    "tool_use_id": f"toolu_{request_id}",
+                },
+            },
+        )
+
+    def _verdict(self, request_id: int) -> dict:
+        reply = self._reply()
+        self.assertEqual(reply["id"], request_id)
+        (content,) = reply["result"]["content"]
+        self.assertEqual(content["type"], "text")
+        return json.loads(content["text"])
+
+    def _wait_pending(self, count: int = 1) -> list[dict]:
+        deadline = time.monotonic() + MCP_REPLY_SECONDS
+        while time.monotonic() < deadline:
+            pending = self._live_queue()["pending"]
+            if len(pending) >= count:
+                return pending
+            time.sleep(0.05)
+        self.fail(f"no pending approval reached the authoritative queue within {MCP_REPLY_SECONDS}s")
+
+    def _resolve_live(self, approval_id: str, decision: str, note: str) -> None:
+        config = common.anchor_config_paths(self._config_for(self.live_root), self.live_root)
+        approval_queue.resolve_approval(config, approval_id, decision=decision, note=note)
+
+    def test_every_request_gets_one_json_line_carrying_its_id(self) -> None:
+        server = self._start()
+        self._send(
+            server,
+            "initialize",
+            id=0,
+            params={"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}},
+        )
+        initialized = self._reply()
+        self.assertEqual(initialized["id"], 0)
+        self.assertEqual(initialized["result"]["serverInfo"]["name"], "orchestrator_approval_broker")
+
+        self._send(server, "notifications/initialized")
+        self._send(server, "tools/list", id="list-1")
+        listed = self._reply()
+        self.assertEqual(listed["id"], "list-1")
+        self.assertEqual([tool["name"] for tool in listed["result"]["tools"]], ["approval_prompt"])
+
+        safe_input = {"command": "git status", "description": "狀態"}
+        self._ask(server, 2, safe_input)
+        self.assertEqual(self._verdict(2), {"behavior": "allow", "updatedInput": safe_input})
+
+        server.stdin.close()
+        self.assertEqual(server.wait(timeout=MCP_REPLY_SECONDS), 0)
+        self.assertTrue(self.lines.empty(), "stdout may carry nothing but the three replies")
+
+    def test_notifications_blank_lines_and_invalid_json_get_no_reply_and_keep_the_server_up(self) -> None:
+        server = self._start()
+        self._send(server, "notifications/cancelled", params={"requestId": 9, "reason": "test"})
+        self._send_raw(server, b"\n\r\n   \n")
+        self._send_raw(server, b"{not json}\n\xff\xfe\n[1]\n")
+        self._send(server, "ping", id=1)
+        # The first line out answers the ping, so none of the above was answered.
+        self.assertEqual(self._reply(), {"jsonrpc": "2.0", "id": 1, "result": {}})
+        server.stdin.close()
+        self.assertEqual(server.wait(timeout=MCP_REPLY_SECONDS), 0)
+        self.assertTrue(self.lines.empty())
+        # Dropped input is reported where it cannot corrupt the protocol.
+        self.assertEqual(len([line for line in self.stderr_lines if b"Ignored" in line]), 3)
+
+    def test_an_approval_waits_in_the_authoritative_queue_and_allows_only_that_input(self) -> None:
+        control_queue = self.control_root / ".orchestrator" / "approval-queue.json"
+        control_before = control_queue.read_bytes()
+        _write_json(self.live_root / ".claude" / "settings.local.json", {"permissions": {"allow": [], "ask": []}})
+        server = self._start()
+        self._ask(server, 1, APPROVED_INPUT)
+        (pending,) = self._wait_pending()
+        self.assertEqual(pending["worker_run_id"], MCP_RUN_ID)
+        self.assertEqual(pending["tool_use_id"], "toolu_1")
+        self.assertEqual(pending["tool_input_signature"], self.signature)
+        self.assertTrue(self.lines.empty(), "nothing may be answered before a decision exists")
+
+        self._resolve_live(pending["approval_id"], "allow", "exact command only")
+        self.assertEqual(self._verdict(1), {"behavior": "allow", "updatedInput": APPROVED_INPUT})
+        self.assertEqual(self._live_queue()["pending"], [])
+        self.assertEqual(control_queue.read_bytes(), control_before)
+        # The answer is the approval's one use: no rule or override outlives it.
+        self.assertTrue(self._live_queue()["history"][-1]["resume_override_consumed_at"])
+        self.assertEqual(self._live_settings()["permissions"]["allow"], [])
+
+        # Neither another command nor a repeat of the approved one rides on it.
+        for request_id, tool_input in ((2, {"command": "docker run -d --name other postgres:16"}), (3, APPROVED_INPUT)):
+            with self.subTest(request_id=request_id):
+                self._ask(server, request_id, tool_input)
+                (again,) = self._wait_pending()
+                self.assertNotEqual(again["approval_id"], pending["approval_id"])
+                self.assertTrue(self.lines.empty())
+                self._resolve_live(again["approval_id"], "deny", "not this one")
+                self.assertEqual(self._verdict(request_id), {"behavior": "deny", "message": "not this one"})
+
+    def test_a_timeout_and_a_policy_denial_both_answer_deny(self) -> None:
+        server = self._start(wait_seconds=1)
+        self._ask(server, 1, APPROVED_INPUT)
+        self.assertEqual(self._verdict(1), {"behavior": "deny", "message": "Approval timed out"})
+        self._ask(server, 2, {"file_path": str(self.live_root / "outside.txt"), "content": "x"}, "Write")
+        self.assertEqual(self._verdict(2)["behavior"], "deny")
 
 
 if __name__ == "__main__":
