@@ -48,7 +48,7 @@ on:
         description: 'Writes: operator; must differ from the approver'
         required: false
       recover_run_id:
-        description: 'reread, one step only: reread run left RUNNING/FAILED by a killed job'
+        description: 'reread, one step only: reread run the tool names after a job was cut off'
         required: false
 
 permissions:

@@ -400,6 +400,26 @@ def test_a_killed_reread_needs_an_approved_recovery(dev: Dev, capsys, step, wind
     assert dev.plane.unsettled() == set()
 
 
+def test_a_cancelled_reread_that_projected_new_orders_needs_recovery(dev: Dev, capsys) -> None:
+    assert dev.operate("reread", capsys, "1-2")[0] == 0
+    with pytest.MonkeyPatch.context() as patch:
+        def cancelled(*_args: Any) -> Any:
+            raise KeyboardInterrupt
+
+        patch.setattr(dev.plane.store, "reconcile", cancelled)
+        code, output = dev.operate("reread", capsys, "3-3")
+        assert code == 1 and "RESULT: CANCELLED" in output
+    failed, status = dev.runs()[-1]
+    assert status == "FAILED"
+    runs = dev.runs()
+    code, output = dev.operate("reread", capsys, "3-3")
+    assert code == 1 and f"set RECOVER_RUN_ID to {failed}" in output
+    assert dev.runs() == runs
+    code, output = dev.operate("reread", capsys, "3-3", RECOVER_RUN_ID=failed)
+    assert code == 0, output
+    assert dev.plane.unsettled() == set()
+
+
 def test_any_section_6_difference_fails_the_step(dev: Dev, capsys) -> None:
     load = dev.plane.runner._raw_loader.load
 

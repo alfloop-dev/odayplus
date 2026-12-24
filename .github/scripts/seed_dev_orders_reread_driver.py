@@ -298,7 +298,12 @@ class State:
         return [run for run in self.runs if run not in self.settled]
 
 
-RUN_COLUMNS = "run_id::text, status, partition_key, window_start, window_end, started_at"
+# An unsuccessful run that projected orders needs an approval, as a RUNNING one does.
+RUN_COLUMNS = (
+    "run_id::text, status, partition_key, window_start, window_end, started_at, "
+    "status <> 'SUCCEEDED' AND EXISTS (SELECT 1 FROM data_plane.canonical_lineage AS lineage "
+    "WHERE lineage.run_id = run.run_id)"
+)
 APPROVAL_COLUMNS = (
     "run_id::text, completion_run_id::text, run_status, reason, evidence_ref, approved_by, "
     "approved_at, recorded_by, recorded_at, revoked_at"
@@ -321,9 +326,10 @@ def read_state(connect: Callable[[], Any]) -> State:
 
         if rows("SELECT to_regclass('model_ready.order_run_settlement_approvals')")[0][0] is None:
             raise Refused("the settlement view is not installed; do runbook section 5 B first")
-        names = ("run_id", "status", "partition_key", "window_start", "window_end", "started_at")
+        names = ("run_id", "status", "partition_key", "window_start", "window_end", "started_at",
+                 "projected")
         runs = {row[0]: dict(zip(names, row, strict=True)) for row in rows(
-            f"SELECT {RUN_COLUMNS} FROM data_plane.ingestion_runs "  # nosec B608 -- constants
+            f"SELECT {RUN_COLUMNS} FROM data_plane.ingestion_runs AS run "  # nosec B608 -- constants
             "WHERE source_kind = 'orders' ORDER BY started_at, run_id"
         )}
         settlements = rows(
@@ -606,10 +612,11 @@ def writes_for(step: Step, state: State) -> list[Write]:
     if recover is None:
         for run, row in state.runs.items():
             if (
-                row["status"] == "RUNNING" and run not in state.settled and run not in targets
+                (row["status"] == "RUNNING" or row["projected"])
+                and run not in state.settled and run not in targets
                 and (row["window_start"], row["window_end"]) in windows
             ):
-                raise Refused(f"{label}: an earlier reread was killed; set RECOVER_RUN_ID to {run}")
+                raise Refused(f"{label}: an earlier reread was cut off; set RECOVER_RUN_ID to {run}")
         if step.kind == "daily_proof":
             first = next(day for day in windows if day not in state.proven)[0]
             return [Write(label, first, step.end, 1)]
