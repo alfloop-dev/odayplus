@@ -642,9 +642,11 @@ def _client(monkeypatch, bundle, **flags):
         return workflow._client(bundle)
 
 
-def _break_flag_owner(bundle, fault):
-    """Damage the stored policy the way ``fault`` names; "missing" is composed without an owner instead."""
-    if fault == "corrupt":
+def _break_flag_owner(bundle, fault, monkeypatch=None):
+    """Make the policy unusable the way ``fault`` names; "missing" is composed without an owner instead."""
+    if fault == "rejected":
+        _fail_flag_read(monkeypatch, bundle, read=1)
+    elif fault == "corrupt":
         bundle.feature_flag_registry.store.put(
             COLLECTION, DOCUMENT, {"schema_version": 1, "flags": {KEY: {"enabled": False}}})
     elif fault == "uninitialized":
@@ -1435,13 +1437,16 @@ def _refused_and_recorded_once(bundle, audit_log, seen, resource):
 
 
 @live
-@pytest.mark.parametrize("fault", FAULTS)
-@pytest.mark.parametrize("action", COMMANDS + SINGLE_CHECK)
-def test_unusable_flag_owner_refusal_is_recorded_once(operator_case, action, fault):
+@pytest.mark.parametrize("action,fault", [
+    *((action, fault) for action in COMMANDS + SINGLE_CHECK for fault in FAULTS),
+    # The other commands decide their grant again after a rejected read; see above.
+    *((action, "rejected") for action in SINGLE_CHECK),
+])
+def test_unusable_flag_owner_refusal_is_recorded_once(operator_case, monkeypatch, action, fault):
     bundle = operator_case.bundle
     case = operator_case.build(
         action, audit_log=ObservesDenials, **({"feature_flags": None} if fault == "missing" else {}))
-    _break_flag_owner(bundle, fault)
+    _break_flag_owner(bundle, fault, monkeypatch)
     before, seen = _business_rows(bundle.engine), _access_events(bundle)
     refused = case.send()
     print(action, fault, refused.status_code, refused.text)
@@ -1933,7 +1938,7 @@ def test_unusable_flag_owner_refuses_v1_command_as_unavailable(bridge_database, 
     *((command, "uninitialized") for command in V1_COMMANDS + V1_SOURCELESS),
     # One command that owns its transaction, and the three that load their case in a longer one.
     *((command, fault) for command in ("quarantine", "request-promotion", "review-promotion", "retry-job")
-      for fault in ("missing", "corrupt")),
+      for fault in ("missing", "corrupt", "rejected")),
 ])
 def test_v1_unusable_flag_owner_refusal_is_recorded_once(bridge_database, monkeypatch, command, fault):
     bundle = _bundle(bridge_database, monkeypatch)
@@ -1943,7 +1948,7 @@ def test_v1_unusable_flag_owner_refusal_is_recorded_once(bridge_database, monkey
         send = _v1_command(bridge_database, bundle, client, monkeypatch, command)
         if fault == "missing":
             client.app.state.feature_flag_registry = None
-        _break_flag_owner(bundle, fault)
+        _break_flag_owner(bundle, fault, monkeypatch)
         before, seen = _business_rows(bundle.engine), _access_events(bundle)
         refused = send()
         print(command, fault, refused.status_code, refused.text)

@@ -569,7 +569,7 @@ def test_retry_grant_lost_before_the_row_lock_is_denied_and_audited(bridge_datab
         admin.engine.close()
 
 
-@pytest.mark.parametrize("fault", FAULTS)
+@pytest.mark.parametrize("fault", [*FAULTS, "rejected"])
 @pytest.mark.parametrize("command", ["submit", "retry-assisted", "retry-batch"])
 def test_unusable_flag_owner_job_refusal_is_recorded_once(bridge_database, monkeypatch, command, fault):
     bundle = _bundle(bridge_database, monkeypatch)
@@ -587,7 +587,7 @@ def test_unusable_flag_owner_job_refusal_is_recorded_once(bridge_database, monke
             if kind == "assisted":
                 (intake_id,) = bundle.assisted_intake_store.intakes
                 resource = f"intake/{intake_id}"
-        _break_flag_owner(bundle, fault)
+        _break_flag_owner(bundle, fault, monkeypatch)
         before, seen = _business_rows(bundle.engine), _access_events(bundle)
         refused = send()
         print(command, fault, refused.status_code, refused.text)
