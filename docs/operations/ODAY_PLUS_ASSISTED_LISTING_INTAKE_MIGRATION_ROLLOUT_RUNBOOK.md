@@ -32,7 +32,7 @@ following owners are maintained; the migration phases below govern their cutover
 | Native handoff and recovery | Existing `ODayScheduler.run_once` calls parser admission, `CanonicalMatchCaseRepository.match_partition` (also used by the parser CLI), and `NativeIntakeIdentityOwner.confirm_exact_partition`; canonical states and receipts retain progress |
 | Scoped rollout policy and administration | `FeatureFlag` in `shared/auth/feature_flags.py` holds exact tenant or tenant/source units; `DurableFeatureFlagRegistry` retains one global CAS/audit owner. The existing admin routes register, configure scope, approve and enable that same record. Scope changes and explicit disable invalidate prior confirmation versions; they never reuse old approvals. Inside an existing same-engine business transaction, `is_enabled` protects the policy read through that transaction's commit or rollback. Outside that boundary it remains a preflight read; it cannot make a later external saga atomic. |
 | Release governance configuration | `modules/listing/application/intake_release_governance.py` is the shared owner of the existing governed YAML loader and release-authority/live-evidence checks, moved from the release-only config module. Runtime activation and the existing release harness use this same implementation; neither writes approvals. |
-| Legacy write refusal | `NetworkListingService._refuse_cut_over_write` is the only check. It reads `assisted_intake_v1_write` from the existing same-engine flag owner and refuses while the flag is **active**, the opposite of `require_operation_feature_flag`. Section 4 Phase 5 lists which writers are wired; the cutover is not complete. |
+| Legacy write refusal | `NetworkListingService._refuse_cut_over_write` is the only check; the V1 commands in `listings.py` call it through `refuse_cut_over_intake`. It reads `assisted_intake_v1_write` from the existing same-engine flag owner and refuses while the flag is **active**, the opposite of `require_operation_feature_flag`. Section 4 Phase 5 lists which writers are wired; the cutover is not complete. |
 | Native target reads | The canonical Intake detail, processing-history and processing-evidence GETs bind the same-engine flag owner/queue and pass `assisted_intake_v1_read` into the existing `authorize_intake_action` decision. Verified tenant eligibility is additional to current role/ownership/field scope. Missing/corrupt owner is unavailable; missing enrollment is disabled. This read flag does not select a writer or gate submission. |
 
 The native parser can reach `MATCHING`. The canonical case and decision API now
@@ -580,11 +580,41 @@ legacy write or makes the next one refuse.
 | `assisted-listing-intake` worker | Wired | Checked before the first stage and again in each save transaction. A moved source is dead-lettered once; an unavailable owner uses the existing three-retry limit. The case keeps its last stage |
 | Operator URL submit | No new writes | Creation is already retired; it only replays receipts |
 | Batch import, `apps/worker/oday_worker/handlers.py` | **Not wired** | `record_batch_assisted_entry` contains the check, but `build_batch_listing_intake_service` passes no flag owner. Wiring must also put the check and the insert in one transaction |
-| Job retry, `POST /api/v1/jobs/{job_id}/retry` in `apps/api/oday_api/main.py` | **Not wired** | It can still requeue a moved case and change its stage; the worker then refuses the job |
-| V1 workflow commands in `apps/api/app/routes/listings.py` (corrections, promotion requests and reviews, cancel, quarantine, reopen, assignment, SLA, identity decisions, batch submission) | **Not wired** | They write the same stored cases without `NetworkListingService`. Their cutover scope still needs a decision |
+| Job retry, `POST /api/v1/jobs/{job_id}/retries` in `apps/api/oday_api/main.py` | **Not wired** | A different route from the V1 `/retry` below. It can still requeue a moved case and change its stage; the worker then refuses the job |
+| V1 workflow commands in `apps/api/app/routes/listings.py` | Wired | Listed command by command in the next table |
 | Local Operator composition (`require_live_data=False`) | Not wired | Fixture use only; it has no verified tenant to match |
 | Candidate review result, geocode search receipts, geocode adoption that creates a Candidate | Outside this flag | Review state belongs to Network Review, and the geocoder is not an Intake source |
 | Test-only reset | Outside this flag | Mounted only behind the test reset gate |
+
+V1 commands in `apps/api/app/routes/listings.py`. The check runs in the command's
+own transaction, before the first change. When the retained documents hold no
+such row and the native SQL graph does, the native owner handles the command and
+this check does not apply.
+
+| V1 command | Row whose source is checked |
+|---|---|
+| `proposeCorrection`, `cancelIntake`, `quarantineIntake`, `reopenIntake`, `assignIntake` | The Intake |
+| `claimAssignment`, `transferAssignment`, `completeAssignment`, `pauseSla`, `resumeSla` | The Intake linked to the Assignment or SLA |
+| `requestCandidatePromotion` | The Intake, including an older Operator document |
+| `reviewPromotionDecision` | The Intake. An approval also checks the target Listing, because it rewrites that row |
+| `reviewIdentityDecision`, `requestIdentityDecisionReversal` | The Intake linked to the decision. A decision with no linked Intake has no source |
+| `retryJob` (`POST /api/v1/jobs/{job_id}/retry`), including score jobs | The Intake linked to the job |
+| `submitIntakeBatch`, `commitXlsxBatch` | None. The rows record no source; a submitted `source_id` is only the submitter's claim |
+| `decideMatchCase`, `mergeProperties`, `splitProperty`, `unmergeProperty` | None. These proposals name no Intake |
+| `submitUrlIntake` | Not checked. Creation is retired (`LEGACY_URL_CREATE_RETIRED`); it only replays receipts |
+| `createSavedView`, `previewXlsxBatch` | Not checked. They write no Intake, Promotion, Assignment or SLA |
+| Listing import and address correction or rollback | Not checked. They write Listing or address rows, not Intake cases. Whether they must also stop at cutover is undecided |
+
+**Commands with no recorded source are not stopped by a tenant/source binding.**
+They refuse only when the flag owner is unavailable. V1 batch rows therefore stay
+writable, as do later commands on them, until the Data owner settles the null
+source below. Do not activate a unit on the assumption that they stop.
+
+The V1 router reads the flag owner that `main.py` publishes as
+`app.state.feature_flag_registry`, or the persistence bundle's when that is not
+set. An app that sets neither is not wired. The local non-PostgreSQL composition
+reads the same policy but has no shared SQL transaction, so it does not prove
+concurrency.
 
 Source identifiers are compared exactly; no alias table exists. These stored
 values do not identify a source in `intake.source_registry`, so a binding for the
@@ -595,7 +625,7 @@ real source does not stop legacy writes to them:
 | `SRC-591`, `SRC-RAKUYA`, `SRC-HOUSEFUN`, `SRC-AGGREGATOR`, `SRC-SYNTHETIC` | Code registry in `assisted_intake.py` | Matches only if the governed registry row uses the same text. The staging migrator registers only `SRC-591` and `SRC-BROKER` by default, and no live registry was read, so equality is unproven |
 | `SRC-BATCH-IMPORT` | Every batch import row | One value covers all providers; the row's own source is not recorded here |
 | `SRC-UNKNOWN` | Unregistered hosts | Different real sources share one value |
-| Null or missing | V1 batch submissions and some older rows | Never matches a binding |
+| Null or missing | V1 batch submissions, V1 match, merge, split and unmerge proposals, and some older rows | Never matches a binding |
 | `geocode.primary_api` | Listings created by geocode adoption | Names the geocoder, not the listing's source |
 
 Resolve these with the Data owner before any unit is bound. Do not infer a mapping.
