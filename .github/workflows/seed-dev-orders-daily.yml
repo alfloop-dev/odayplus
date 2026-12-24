@@ -41,6 +41,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # This branch's older data-platform code records no window_start/window_end,
+      # so every daily run stayed unsettled and blocked all Forecast training.
+      - name: Use dev data-platform code (records run windows), keep seed tooling
+        run: |
+          set -euo pipefail
+          git fetch --depth=1 origin dev
+          git checkout FETCH_HEAD -- apps modules shared packages pipelines services models product_ops solver infra/vendor pyproject.toml uv.lock
+          git checkout HEAD -- product_ops/data_platform/synthetic_source.py product_ops/data_platform/seed_sample_mongo.py
+          echo "dev code at $(git rev-parse FETCH_HEAD)"
+
       - name: Authenticate to GCP (WIF)
         uses: google-github-actions/auth@v2
         with:
