@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import AxeBuilder from "@axe-core/playwright";
-import { expect, type Page } from "@playwright/test";
+import { expect, type Page, type TestInfo } from "@playwright/test";
 import { test, loginNativeSession, nativeBrowserInput, submitNativeURL } from "./_intakeScorePg";
 import { openOperatorWorkspace } from "./_operatorPersona";
 import type { OperatorHeatZone } from "../../apps/web/features/operator/types";
@@ -176,6 +176,138 @@ async function openWorkspace(page: Page, workspace: string) {
   await openOperatorWorkspace(page, workspace);
   await expect(page.getByTestId("operator-topbar-inner")).toBeVisible();
   await expect(page.locator('[data-testid="operator-console"] > main')).not.toBeEmpty();
+}
+
+// ODP-P10-REMOTE-VISUAL-APPROVAL-001-DEV-7 reconnects here for the parent
+// ODP-P10-REMOTE-VISUAL-APPROVAL-001: local synthetic keyboard evidence only,
+// never Staging evidence or human visual approval.
+type RingWorkspace = "govern" | "growth";
+const RING_WIDTHS: readonly number[] = [390, 1440];
+const EVIDENCE_CHIP = 'section[aria-label="隨附證據"] button[aria-pressed]';
+const RING_CONTROLS: Record<RingWorkspace, ReadonlyArray<{ kind: string; selector: string }>> = {
+  govern: [
+    { kind: "tab", selector: '[data-testid^="governance-tab-"]' },
+    { kind: "evidenceChip", selector: EVIDENCE_CHIP },
+  ],
+  growth: [
+    { kind: "entryCard", selector: 'a[data-testid^="growth-entry-"]' },
+    { kind: "tab", selector: 'a[data-testid^="growth-tab-"]' },
+    { kind: "actionCard", selector: "a[data-growth-item-id]" },
+  ],
+};
+
+// Computed values recorded from the stylesheet before the focus rings were
+// split out: separating :focus-visible must not restyle hover or selection.
+const HOVER_AND_SELECTED = {
+  govern: {
+    governTabHover: { color: "rgb(15, 23, 42)", background: "rgba(0, 0, 0, 0)", border: "rgb(15, 23, 42)", borderWidth: "0px",
+      underline: "2px rgba(0, 0, 0, 0)", shadow: "none", outline: "none" },
+    governTabSelected: { color: "rgb(46, 58, 151)", background: "rgba(0, 0, 0, 0)", border: "rgb(46, 58, 151)", borderWidth: "0px",
+      underline: "2px rgb(46, 58, 151)", shadow: "none", outline: "none" },
+    chipHover: { color: "rgb(14, 124, 140)", background: "rgb(226, 244, 246)", border: "rgb(14, 124, 140)", borderWidth: "0px",
+      underline: "0px rgb(14, 124, 140)", shadow: "none", outline: "solid" },
+    chipSelected: { color: "rgb(14, 124, 140)", background: "rgb(226, 244, 246)", border: "rgb(14, 124, 140)", borderWidth: "0px",
+      underline: "0px rgb(14, 124, 140)", shadow: "none", outline: "none" },
+  },
+  growth: {
+    entryCardHover: { color: "rgb(28, 35, 51)", background: "rgb(255, 255, 255)", border: "rgb(185, 196, 238)", borderWidth: "1px",
+      underline: "1px rgb(185, 196, 238)", shadow: "rgba(18, 24, 58, 0.07) 0px 4px 14px 0px", outline: "none" },
+    growthTabHover: { color: "rgb(46, 58, 151)", background: "rgba(0, 0, 0, 0)", border: "rgb(46, 58, 151)", borderWidth: "0px",
+      underline: "2px rgba(0, 0, 0, 0)", shadow: "none", outline: "none" },
+    growthTabSelected: { color: "rgb(46, 58, 151)", background: "rgba(0, 0, 0, 0)", border: "rgb(46, 58, 151)", borderWidth: "0px",
+      underline: "2px rgb(46, 58, 151)", shadow: "none", outline: "none" },
+    actionCardHover: { color: "rgb(28, 35, 51)", background: "rgb(255, 255, 255)", border: "rgb(185, 196, 238)", borderWidth: "1px",
+      underline: "1px rgb(185, 196, 238)", shadow: "none", outline: "none" },
+    actionCardSelected: { color: "rgb(28, 35, 51)", background: "rgb(241, 244, 253)", border: "rgb(185, 196, 238)", borderWidth: "1px",
+      underline: "1px rgb(185, 196, 238)", shadow: "none", outline: "none" },
+  },
+};
+
+async function expectHoverAndSelectedUnchanged(page: Page, workspace: RingWorkspace, width: number, testInfo: TestInfo) {
+  // The synthetic data must supply every control: absence is a failure, not a pass.
+  for (const { selector } of RING_CONTROLS[workspace]) {
+    await expect(page.locator(selector).first()).toBeVisible({ timeout: 30_000 });
+  }
+  const appearance = (selector: string) => page.locator(selector).first().evaluate((element) => {
+    const style = getComputedStyle(element);
+    return { color: style.color, background: style.backgroundColor, border: style.borderTopColor,
+      borderWidth: style.borderTopWidth, underline: `${style.borderBottomWidth} ${style.borderBottomColor}`,
+      shadow: style.boxShadow, outline: style.outlineStyle };
+  });
+  const hovered = async (selector: string) => {
+    await page.locator(selector).first().hover();
+    // Entry cards transition over 120ms; finish running transitions first.
+    await page.locator(selector).first().evaluate((element) =>
+      Promise.all(element.getAnimations().map((animation) => animation.finished)));
+    return appearance(selector);
+  };
+  const observed: Record<string, Awaited<ReturnType<typeof appearance>>> = {};
+  if (workspace === "govern") {
+    observed.governTabHover = await hovered('[data-testid^="governance-tab-"]:not([aria-current])');
+    observed.governTabSelected = await appearance('[data-testid^="governance-tab-"][aria-current="page"]');
+    observed.chipHover = await hovered(EVIDENCE_CHIP);
+    await page.locator(EVIDENCE_CHIP).first().click();
+    await page.mouse.move(0, 0);
+    const selected = 'section[aria-label="隨附證據"] button[aria-pressed="true"]';
+    await expect(page.locator(selected)).toHaveCount(1);
+    observed.chipSelected = await appearance(selected);
+  } else {
+    observed.entryCardHover = await hovered('a[data-testid^="growth-entry-"]');
+    observed.growthTabHover = await hovered('a[data-testid^="growth-tab-"]:not([aria-current])');
+    observed.growthTabSelected = await appearance('a[data-testid^="growth-tab-"][aria-current="page"]');
+    observed.actionCardHover = await hovered('a[data-growth-item-id][aria-selected="false"]');
+    await page.mouse.move(0, 0);
+    observed.actionCardSelected = await appearance('a[data-growth-item-id][aria-selected="true"]');
+  }
+  await testInfo.attach(`hover-selected-${workspace}-${width}.json`, {
+    body: JSON.stringify(observed, null, 2), contentType: "application/json",
+  });
+  expect(observed, `${workspace} hover and selected appearance at ${width}px`).toEqual(HOVER_AND_SELECTED[workspace]);
+}
+
+async function expectKeyboardFocusRings(page: Page, workspace: RingWorkspace, width: number, testInfo: TestInfo) {
+  const controls = RING_CONTROLS[workspace];
+  await page.evaluate(() => document.fonts.ready);
+  const expected: Record<string, number> = {};
+  for (const { kind, selector } of controls) expected[kind] = await page.locator(selector).count();
+  const total = Object.values(expected).reduce((sum, count) => sum + count, 0);
+
+  // Only the starting point is set by script; every measured control is
+  // reached with a real Tab key press.
+  await page.getByRole("textbox", { name: "Global search" }).focus();
+  const measured: Array<{ kind: string; name: string } & ReturnType<typeof measureFocusRingInDocument>> = [];
+  for (let press = 0; press < 120 && measured.length < total; press++) {
+    await page.keyboard.press("Tab");
+    // Let native focus scrolling and style transitions settle.
+    await page.evaluate(() => new Promise<void>((resolve) => {
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+    }));
+    const reached = await page.evaluate((targets) => {
+      const active = document.activeElement;
+      const target = targets.find(({ selector }) => active?.matches(selector));
+      return target ? { kind: target.kind, name: active!.textContent!.trim().slice(0, 40) } : null;
+    }, controls);
+    if (!reached) continue;
+    measured.push({ ...reached, ...await page.evaluate(measureFocusRingInDocument) });
+    if (measured.filter(({ kind }) => kind === reached.kind).length === 1) {
+      await testInfo.attach(`focus-ring-${workspace}-${reached.kind}-${width}`, {
+        body: await page.screenshot(), contentType: "image/png",
+      });
+    }
+  }
+  await testInfo.attach(`focus-ring-${workspace}-${width}.json`, {
+    body: JSON.stringify({ expected, measured }, null, 2), contentType: "application/json",
+  });
+  const reachedCounts = Object.fromEntries(controls.map(({ kind }) =>
+    [kind, measured.filter((entry) => entry.kind === kind).length]));
+  expect(reachedCounts, "every control must be reachable with Tab").toEqual(expected);
+  const defects = measured.filter((entry) => !(entry.focusVisible && entry.outlineStyle === "solid"
+    && entry.outlineWidth >= 2 && entry.outlineColor === "rgb(46, 58, 151)"
+    && entry.minContrast >= 3 && entry.clippedBy.length === 0))
+    .map(({ kind, name, outlineStyle, outlineWidth, outlineColor, minContrast, clippedBy, box }) =>
+      ({ kind, name, outlineStyle, outlineWidth, outlineColor, minContrast, clippedBy, box }));
+  // Soft: one run reports both workspaces, and any defect still fails the case.
+  expect.soft(defects, `${workspace} missing, faint or clipped keyboard focus rings at ${width}px`).toEqual([]);
 }
 
 // Each width loads five workspaces; a cold dev-server compile needs headroom.
@@ -448,7 +580,7 @@ test.describe("Operator shared header layout", () => {
   }
 
   for (const width of WIDTHS) {
-    test(`header geometry is identical across workspaces at ${width}px`, async ({ page }) => {
+    test(`header geometry is identical across workspaces at ${width}px`, async ({ page }, testInfo) => {
       await page.setViewportSize({ width, height: 900 });
       const measured: Record<string, HeaderGeometry> = {};
 
@@ -464,6 +596,11 @@ test.describe("Operator shared header layout", () => {
         expect(geometry.innerBoxSizing).toBe("border-box");
         expect(geometry.badgeFontSize).toBe("9.5px");
         expect(geometry.badgeHeight).toBeLessThanOrEqual(22);
+        // Extends this width case instead of adding to the pinned case inventory.
+        if (RING_WIDTHS.includes(width) && (workspace === "govern" || workspace === "growth")) {
+          await expectHoverAndSelectedUnchanged(page, workspace, width, testInfo);
+          await expectKeyboardFocusRings(page, workspace, width, testInfo);
+        }
       }
 
       const reference = measured.today;
@@ -509,132 +646,6 @@ test.describe("Operator shared header layout", () => {
         .toBeGreaterThanOrEqual(scrolled.headerBottom);
       await radarTab.click();
       await expect(radarTab).toHaveAttribute("aria-selected", "true");
-    });
-  }
-
-  // ODP-P10-REMOTE-VISUAL-APPROVAL-001-DEV-7 reconnects here for the parent
-  // ODP-P10-REMOTE-VISUAL-APPROVAL-001: local synthetic keyboard evidence only,
-  // never Staging evidence or human visual approval.
-  const RING_CONTROLS = [
-    { workspace: "govern", kind: "tab", selector: '[data-testid^="governance-tab-"]' },
-    { workspace: "govern", kind: "evidenceChip", selector: 'section[aria-label="隨附證據"] button[aria-pressed]' },
-    { workspace: "growth", kind: "entryCard", selector: 'a[data-testid^="growth-entry-"]' },
-    { workspace: "growth", kind: "tab", selector: 'a[data-testid^="growth-tab-"]' },
-    { workspace: "growth", kind: "actionCard", selector: 'a[data-growth-item-id]' },
-  ] as const;
-
-  // Computed values recorded from the stylesheet before the focus rings were
-  // split out: separating :focus-visible must not restyle hover or selection.
-  const HOVER_AND_SELECTED = {
-    governTabHover: { color: "rgb(15, 23, 42)", background: "rgba(0, 0, 0, 0)", border: "rgb(15, 23, 42)", borderWidth: "0px",
-      underline: "2px rgba(0, 0, 0, 0)", shadow: "none", outline: "none" },
-    governTabSelected: { color: "rgb(46, 58, 151)", background: "rgba(0, 0, 0, 0)", border: "rgb(46, 58, 151)", borderWidth: "0px",
-      underline: "2px rgb(46, 58, 151)", shadow: "none", outline: "none" },
-    chipHover: { color: "rgb(14, 124, 140)", background: "rgb(226, 244, 246)", border: "rgb(14, 124, 140)", borderWidth: "0px",
-      underline: "0px rgb(14, 124, 140)", shadow: "none", outline: "solid" },
-    chipSelected: { color: "rgb(14, 124, 140)", background: "rgb(226, 244, 246)", border: "rgb(14, 124, 140)", borderWidth: "0px",
-      underline: "0px rgb(14, 124, 140)", shadow: "none", outline: "none" },
-    entryCardHover: { color: "rgb(28, 35, 51)", background: "rgb(255, 255, 255)", border: "rgb(185, 196, 238)", borderWidth: "1px",
-      underline: "1px rgb(185, 196, 238)", shadow: "rgba(18, 24, 58, 0.07) 0px 4px 14px 0px", outline: "none" },
-    growthTabHover: { color: "rgb(46, 58, 151)", background: "rgba(0, 0, 0, 0)", border: "rgb(46, 58, 151)", borderWidth: "0px",
-      underline: "2px rgba(0, 0, 0, 0)", shadow: "none", outline: "none" },
-    growthTabSelected: { color: "rgb(46, 58, 151)", background: "rgba(0, 0, 0, 0)", border: "rgb(46, 58, 151)", borderWidth: "0px",
-      underline: "2px rgb(46, 58, 151)", shadow: "none", outline: "none" },
-    actionCardHover: { color: "rgb(28, 35, 51)", background: "rgb(255, 255, 255)", border: "rgb(185, 196, 238)", borderWidth: "1px",
-      underline: "1px rgb(185, 196, 238)", shadow: "none", outline: "none" },
-    actionCardSelected: { color: "rgb(28, 35, 51)", background: "rgb(241, 244, 253)", border: "rgb(185, 196, 238)", borderWidth: "1px",
-      underline: "1px rgb(185, 196, 238)", shadow: "none", outline: "none" },
-  };
-
-  for (const width of [390, 1440]) {
-    for (const workspace of ["govern", "growth"] as const) {
-      test(`${workspace} controls show an unclipped keyboard focus ring at ${width}px`, async ({ page }, testInfo) => {
-        await page.setViewportSize({ width, height: 900 });
-        await openWorkspace(page, workspace);
-        const controls = RING_CONTROLS.filter((control) => control.workspace === workspace);
-        // The synthetic data must supply every control: absence is a failure, not a pass.
-        for (const { selector } of controls) await expect(page.locator(selector).first()).toBeVisible({ timeout: 30_000 });
-        await page.evaluate(() => document.fonts.ready);
-        const expected: Record<string, number> = {};
-        for (const { kind, selector } of controls) expected[kind] = await page.locator(selector).count();
-        const total = Object.values(expected).reduce((sum, count) => sum + count, 0);
-
-        // Only the starting point is set by script; every measured control is
-        // reached with a real Tab key press.
-        await page.getByRole("textbox", { name: "Global search" }).focus();
-        const measured: Array<{ kind: string; name: string } & ReturnType<typeof measureFocusRingInDocument>> = [];
-        for (let press = 0; press < 120 && measured.length < total; press++) {
-          await page.keyboard.press("Tab");
-          // Let native focus scrolling and style transitions settle.
-          await page.evaluate(() => new Promise<void>((resolve) => {
-            requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
-          }));
-          const reached = await page.evaluate((targets) => {
-            const active = document.activeElement;
-            const target = targets.find(({ selector }) => active?.matches(selector));
-            return target ? { kind: target.kind, name: active!.textContent!.trim().slice(0, 40) } : null;
-          }, controls.map(({ kind, selector }) => ({ kind, selector })));
-          if (!reached) continue;
-          measured.push({ ...reached, ...await page.evaluate(measureFocusRingInDocument) });
-          if (measured.filter(({ kind }) => kind === reached.kind).length === 1) {
-            await testInfo.attach(`focus-ring-${workspace}-${reached.kind}-${width}`, {
-              body: await page.screenshot(), contentType: "image/png",
-            });
-          }
-        }
-        await testInfo.attach(`focus-ring-${workspace}-${width}.json`, {
-          body: JSON.stringify({ expected, measured }, null, 2), contentType: "application/json",
-        });
-        const reachedCounts = Object.fromEntries(controls.map(({ kind }) =>
-          [kind, measured.filter((entry) => entry.kind === kind).length]));
-        expect(reachedCounts, "every control must be reachable with Tab").toEqual(expected);
-        const defects = measured.filter((entry) => !(entry.focusVisible && entry.outlineStyle === "solid"
-          && entry.outlineWidth >= 2 && entry.outlineColor === "rgb(46, 58, 151)"
-          && entry.minContrast >= 3 && entry.clippedBy.length === 0))
-          .map(({ kind, name, outlineStyle, outlineWidth, outlineColor, minContrast, clippedBy, box }) =>
-            ({ kind, name, outlineStyle, outlineWidth, outlineColor, minContrast, clippedBy, box }));
-        expect(defects, "missing, faint or clipped keyboard focus rings").toEqual([]);
-      });
-    }
-
-    test(`govern and growth hover and selected appearance is unchanged at ${width}px`, async ({ page }, testInfo) => {
-      await page.setViewportSize({ width, height: 900 });
-      const appearance = (selector: string) => page.locator(selector).first().evaluate((element) => {
-        const style = getComputedStyle(element);
-        return { color: style.color, background: style.backgroundColor, border: style.borderTopColor,
-          borderWidth: style.borderTopWidth, underline: `${style.borderBottomWidth} ${style.borderBottomColor}`,
-          shadow: style.boxShadow, outline: style.outlineStyle };
-      });
-      const observed: Record<string, Awaited<ReturnType<typeof appearance>>> = {};
-      const hover = async (name: string, selector: string) => {
-        await page.locator(selector).first().hover();
-        // Entry cards transition over 120ms; finish running transitions first.
-        await page.locator(selector).first().evaluate((element) =>
-          Promise.all(element.getAnimations().map((animation) => animation.finished)));
-        observed[name] = await appearance(selector);
-      };
-      await openWorkspace(page, "govern");
-      const chip = 'section[aria-label="隨附證據"] button';
-      await expect(page.locator(chip).first()).toBeVisible({ timeout: 30_000 });
-      await hover("governTabHover", '[data-testid^="governance-tab-"]:not([aria-current])');
-      observed.governTabSelected = await appearance('[data-testid^="governance-tab-"][aria-current="page"]');
-      await hover("chipHover", chip);
-      await page.locator(chip).first().click();
-      await page.mouse.move(0, 0);
-      await expect(page.locator(`${chip}[aria-pressed="true"]`)).toHaveCount(1);
-      observed.chipSelected = await appearance(`${chip}[aria-pressed="true"]`);
-      await openWorkspace(page, "growth");
-      await expect(page.locator("a[data-growth-item-id]").first()).toBeVisible({ timeout: 30_000 });
-      await hover("entryCardHover", 'a[data-testid^="growth-entry-"]');
-      await hover("growthTabHover", 'a[data-testid^="growth-tab-"]:not([aria-current])');
-      observed.growthTabSelected = await appearance('a[data-testid^="growth-tab-"][aria-current="page"]');
-      await hover("actionCardHover", 'a[data-growth-item-id][aria-selected="false"]');
-      await page.mouse.move(0, 0);
-      observed.actionCardSelected = await appearance('a[data-growth-item-id][aria-selected="true"]');
-      await testInfo.attach(`hover-selected-${width}.json`, {
-        body: JSON.stringify(observed, null, 2), contentType: "application/json",
-      });
-      expect(observed).toEqual(HOVER_AND_SELECTED);
     });
   }
 
