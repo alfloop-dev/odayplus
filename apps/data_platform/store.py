@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, Protocol
 from uuid import UUID, uuid4
@@ -147,8 +147,8 @@ class CanonicalStore(Protocol):
     ) -> None: ...
 
     def settle_order_run(
-        self, approval: OrderRunSettlementApproval, completion_run_id: str
-    ) -> dict[str, object]: ...
+        self, approvals: Sequence[OrderRunSettlementApproval], completion_run_id: str
+    ) -> list[dict[str, object]]: ...
 
     def revoke_order_run_settlement(
         self, run_id: str, *, revoked_by: str, reason: str
@@ -2175,15 +2175,17 @@ class PsycopgCanonicalStore:
                 )
 
     def settle_order_run(
-        self, approval: OrderRunSettlementApproval, completion_run_id: str
-    ) -> dict[str, object]:
-        """Record an approved settlement of a stranded orders run by a full reread.
+        self, approvals: Sequence[OrderRunSettlementApproval], completion_run_id: str
+    ) -> list[dict[str, object]]:
+        """Record the approved settlements of stranded orders runs by one full reread.
 
         Must run right after the reread: raw rows carry only their latest run
         ID, so this is when its exact membership can still be read and checked
-        against the checksum the reread recorded. Neither run nor any lineage is
-        changed. ``model_ready.order_run_settlements`` stays the only judge: if
-        it does not admit the run, the record is rolled back.
+        against the checksum the reread recorded. No run and no lineage is
+        changed. Every run needs its own approval and passes every check alone.
+        They are recorded together because the reread proves its window only once
+        it settles every run of that window. ``model_ready.order_run_settlements``
+        stays the only judge: if it does not admit every run, nothing is recorded.
         """
         with self._connect() as connection, connection.transaction():
             rows = connection.execute(
@@ -2195,19 +2197,23 @@ class PsycopgCanonicalStore:
                 ORDER BY run_id
                 FOR SHARE
                 """,  # nosec B608 -- DataPlaneConfig validates the schema identifier.
-                ([approval.run_id, completion_run_id],),
+                ([*(approval.run_id for approval in approvals), completion_run_id],),
             ).fetchall()
             runs = {str(row[0]): row for row in rows}
-            stranded = runs.get(str(UUID(approval.run_id)))
             reread = runs.get(str(UUID(completion_run_id)))
-            if stranded is None or reread is None or stranded is reread:
-                raise OrderRunSettlementError("The run and its later reread must both be recorded")
-            if stranded[1] != "orders" or stranded[2] == "SUCCEEDED" or reread[1:3] != (
-                "orders", "SUCCEEDED"
-            ):
-                raise OrderRunSettlementError(
-                    "Only an unsuccessful orders run can be settled, by a successful orders reread"
-                )
+            for approval in approvals:
+                stranded = runs.get(str(UUID(approval.run_id)))
+                if stranded is None or reread is None or stranded is reread:
+                    raise OrderRunSettlementError(
+                        f"Run {approval.run_id} and its later reread must both be recorded"
+                    )
+                if stranded[1] != "orders" or stranded[2] == "SUCCEEDED" or reread[1:3] != (
+                    "orders", "SUCCEEDED"
+                ):
+                    raise OrderRunSettlementError(
+                        "Only an unsuccessful orders run can be settled, by a successful orders "
+                        f"reread; run {approval.run_id} is {stranded[1]} {stranded[2]}"
+                    )
             raw_orders = f"{self._config.raw_schema}.raw_{SourceKind.ORDERS.value}"
             members = [] if not reread[3] else connection.execute(
                 f"SELECT source_snapshot_id::text, content_sha256 FROM {raw_orders} WHERE run_id = %s",  # nosec B608 -- Validated identifiers.
@@ -2220,75 +2226,150 @@ class PsycopgCanonicalStore:
                 raise OrderRunSettlementError(
                     "The reread membership is no longer intact; run a fresh full reread"
                 )
-            owned = connection.execute(
-                f"""
-                SELECT source_snapshot_id::text, content_sha256, source_id
-                FROM {self._schema}.canonical_lineage WHERE run_id = %s
-                """,  # nosec B608 -- DataPlaneConfig validates the schema identifier.
-                (approval.run_id,),
-            ).fetchall()
-            missing = sorted(str(row[2]) for row in owned if content.get(str(row[0])) != str(row[1]))
-            if missing:
-                raise OrderRunSettlementError(
-                    f"{len(missing)} of {len(owned)} records projected by run {approval.run_id} "
-                    f"are absent or different in the reread, e.g. {missing[:5]}"
+            receipts = [
+                self._record_order_run_settlement(
+                    connection, approval, runs[str(UUID(approval.run_id))], reread, content
                 )
-            reproduced = None
-            if stranded[2] == "RECONCILIATION_FAILED":
-                # The run read the whole source of its time. Everything it read
-                # was projected, by it or earlier, before it finished; later
-                # arrivals in the same window are not part of its content.
-                known = connection.execute(
-                    f"""
-                    SELECT DISTINCT source_snapshot_id::text
-                    FROM {self._schema}.canonical_lineage
-                    WHERE source_kind = 'orders'
-                      AND source_snapshot_id = ANY(%s::uuid[])
-                      AND projected_at <= %s
-                    """,  # nosec B608 -- DataPlaneConfig validates the schema identifier.
-                    (list(content), stranded[4]),
-                ).fetchall()
-                reproduced = aggregate_checksum([f"{row[0]}:{content[str(row[0])]}" for row in known])
-                if len(known) != stranded[3] or reproduced != stranded[5]:
-                    raise OrderRunSettlementError(
-                        f"The reread reproduces {len(known)} of the {stranded[3]} records run "
-                        f"{approval.run_id} read, not its recorded source checksum"
-                    )
-            connection.execute(
+                for approval in approvals
+            ]
+            settled = dict(connection.execute(
                 """
-                INSERT INTO model_ready.order_run_settlement_approvals (
-                    run_id, completion_run_id, run_status, run_processed_count, run_finished_at,
-                    completion_finished_at, reproduced_source_checksum, reread_snapshot_ids,
-                    reason, evidence_ref, approved_by, approved_at, recorded_by
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s::uuid[], %s, %s, %s, %s, %s)
+                SELECT run_id::text, finished_at FROM model_ready.order_run_settlements
+                WHERE run_id = ANY(%s::uuid[]) AND eof_run_id = %s
                 """,
-                (
-                    approval.run_id, completion_run_id, stranded[2], stranded[3], stranded[4],
-                    reread[4], reproduced, sorted(content), approval.reason, approval.evidence_ref,
-                    approval.approved_by, approval.approved_at, approval.recorded_by,
-                ),
-            )
-            settled = connection.execute(
-                """
-                SELECT finished_at FROM model_ready.order_run_settlements
-                WHERE run_id = %s AND eof_run_id = %s
-                """,
-                (approval.run_id, completion_run_id),
-            ).fetchone()
-            if settled is None:
+                ([approval.run_id for approval in approvals], completion_run_id),
+            ).fetchall())
+            refused = [
+                approval.run_id for approval in approvals
+                if str(UUID(approval.run_id)) not in settled
+            ]
+            if refused:
+                blocking = self._unlisted_window_runs(connection, approvals, completion_run_id)
                 raise OrderRunSettlementError(
-                    f"model_ready.order_run_settlements does not admit run {approval.run_id}: it may "
+                    f"model_ready.order_run_settlements does not admit run {', '.join(refused)}: it may "
                     "still be executing, be quarantined, or the reread may not be a clean, complete, "
                     "later read of its whole window"
+                    + (
+                        "; the reread also has to settle these runs of its window, which were not "
+                        f"listed: {', '.join(blocking)}" if blocking else ""
+                    )
                 )
+        return [
+            receipt | {"settled_at": settled[str(UUID(approval.run_id))].isoformat()}
+            for approval, receipt in zip(approvals, receipts, strict=True)
+        ]
+
+    def _record_order_run_settlement(
+        self,
+        connection: Any,
+        approval: OrderRunSettlementApproval,
+        stranded: Sequence[Any],
+        reread: Sequence[Any],
+        content: Mapping[str, str],
+    ) -> dict[str, object]:
+        """Check one run against the reread's content and record its approval."""
+        owned = connection.execute(
+            f"""
+            SELECT source_snapshot_id::text, content_sha256, source_id
+            FROM {self._schema}.canonical_lineage WHERE run_id = %s
+            """,  # nosec B608 -- DataPlaneConfig validates the schema identifier.
+            (approval.run_id,),
+        ).fetchall()
+        missing = sorted(str(row[2]) for row in owned if content.get(str(row[0])) != str(row[1]))
+        if missing:
+            raise OrderRunSettlementError(
+                f"{len(missing)} of {len(owned)} records projected by run {approval.run_id} "
+                f"are absent or different in the reread, e.g. {missing[:5]}"
+            )
+        reproduced = None
+        if stranded[2] == "RECONCILIATION_FAILED":
+            # The run read the whole source of its time. Everything it read
+            # was projected, by it or earlier, before it finished; later
+            # arrivals in the same window are not part of its content.
+            known = connection.execute(
+                f"""
+                SELECT DISTINCT source_snapshot_id::text
+                FROM {self._schema}.canonical_lineage
+                WHERE source_kind = 'orders'
+                  AND source_snapshot_id = ANY(%s::uuid[])
+                  AND projected_at <= %s
+                """,  # nosec B608 -- DataPlaneConfig validates the schema identifier.
+                (list(content), stranded[4]),
+            ).fetchall()
+            reproduced = aggregate_checksum([f"{row[0]}:{content[str(row[0])]}" for row in known])
+            if len(known) != stranded[3] or reproduced != stranded[5]:
+                raise OrderRunSettlementError(
+                    f"The reread reproduces {len(known)} of the {stranded[3]} records run "
+                    f"{approval.run_id} read, not its recorded source checksum"
+                )
+        connection.execute(
+            """
+            INSERT INTO model_ready.order_run_settlement_approvals (
+                run_id, completion_run_id, run_status, run_processed_count, run_finished_at,
+                completion_finished_at, reproduced_source_checksum, reread_snapshot_ids,
+                reason, evidence_ref, approved_by, approved_at, recorded_by
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s::uuid[], %s, %s, %s, %s, %s)
+            """,
+            (
+                approval.run_id, reread[0], stranded[2], stranded[3], stranded[4],
+                reread[4], reproduced, sorted(content), approval.reason, approval.evidence_ref,
+                approval.approved_by, approval.approved_at, approval.recorded_by,
+            ),
+        )
         return {
             "run_id": approval.run_id,
-            "completion_run_id": completion_run_id,
+            "completion_run_id": reread[0],
             "run_status": stranded[2],
             "projected_records_reread": len(owned),
             "reproduced_source_checksum": reproduced,
-            "settled_at": settled[0].isoformat(),
         }
+
+    def _unlisted_window_runs(
+        self,
+        connection: Any,
+        approvals: Sequence[OrderRunSettlementApproval],
+        completion_run_id: str,
+    ) -> list[str]:
+        """Name the runs of the reread's window that it cannot settle by itself.
+
+        Only explains a refusal the view already made; it never admits a run.
+        """
+        rows = connection.execute(
+            f"""
+            SELECT run.run_id::text
+            FROM {self._schema}.ingestion_runs AS run
+            INNER JOIN {self._schema}.ingestion_runs AS reread
+                ON reread.source_database = run.source_database
+               AND reread.source_kind = run.source_kind
+               AND ((run.window_start = reread.window_start AND run.window_end = reread.window_end)
+                    OR (run.window_start IS NULL AND run.partition_key = reread.partition_key))
+            WHERE reread.run_id = %s
+              AND run.run_id <> reread.run_id
+              AND NOT run.run_id = ANY(%s::uuid[])
+              AND (
+                  run.finished_at < reread.started_at
+                  AND run.quarantined_count = 0
+                  AND run.processed_count = run.valid_loaded
+                  AND (
+                      (run.status = 'SUCCEEDED' AND run.reconciled)
+                      OR (
+                          run.status = 'FAILED' AND run.processed_count = 0
+                          AND NOT EXISTS (
+                              SELECT 1 FROM {self._schema}.canonical_lineage AS lineage
+                              WHERE lineage.run_id = run.run_id
+                          )
+                          AND NOT EXISTS (
+                              SELECT 1 FROM {self._schema}.quarantined_records AS quarantine
+                              WHERE quarantine.run_id = run.run_id
+                          )
+                      )
+                  )
+              ) IS NOT TRUE
+            ORDER BY run.started_at, run.run_id
+            """,  # nosec B608 -- DataPlaneConfig validates the schema identifier.
+            (completion_run_id, [approval.run_id for approval in approvals]),
+        ).fetchall()
+        return [str(row[0]) for row in rows]
 
     def revoke_order_run_settlement(
         self, run_id: str, *, revoked_by: str, reason: str

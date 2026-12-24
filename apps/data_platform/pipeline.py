@@ -59,10 +59,10 @@ class DataPlaneRunner:
         )
 
     def settle_order_run(
-        self, approval: OrderRunSettlementApproval, completion_run_id: str
-    ) -> dict[str, object]:
-        """Settle a stranded orders run with the full reread this runner just made."""
-        return self._store.settle_order_run(approval, completion_run_id)
+        self, approvals: Sequence[OrderRunSettlementApproval], completion_run_id: str
+    ) -> list[dict[str, object]]:
+        """Settle stranded orders runs, all or none, with the full reread just made."""
+        return self._store.settle_order_run(approvals, completion_run_id)
 
     def run_partition(
         self,

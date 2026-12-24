@@ -4,6 +4,7 @@ import argparse
 import json
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
+from uuid import UUID
 
 from apps.data_platform.config import DataPlaneConfig
 from apps.data_platform.contracts import BackfillWindow, OrderRunSettlementApproval, SourceKind
@@ -29,6 +30,10 @@ _LOAD_ORDER = {
     SourceKind.MEMBER: 90,
 }
 BACKFILL_RECEIPT_PREFIX = "ODP_BACKFILL_RECEIPT="
+MAX_PARTITION_DAYS = 31
+# A whole-month reread that was itself cut off needs a covering window that is
+# not its own, so an approved settlement may read one day more than a month.
+MAX_SETTLEMENT_PARTITION_DAYS = 32
 
 
 def _instant(value: str) -> datetime:
@@ -44,9 +49,10 @@ def _windows(
     *,
     partition_days: int,
     max_partitions: int,
+    max_partition_days: int = MAX_PARTITION_DAYS,
 ) -> list[BackfillWindow]:
-    if not 1 <= partition_days <= 31:
-        raise ValueError("--partition-days must be between 1 and 31")
+    if not 1 <= partition_days <= max_partition_days:
+        raise ValueError(f"--partition-days must be between 1 and {max_partition_days}")
     windows: list[BackfillWindow] = []
     cursor = start
     while cursor < end:
@@ -86,11 +92,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     settlement = parser.add_argument_group(
         "stranded orders run settlement",
-        "Settle one run that can never succeed with the full reread of this same "
+        "Settle runs that can never succeed with the full reread of this same "
         "invocation, or revoke an earlier settlement. Every action is recorded.",
     )
     target = settlement.add_mutually_exclusive_group()
-    target.add_argument("--settle-run", metavar="RUN_ID")
+    target.add_argument(
+        "--settle-run",
+        action="append",
+        metavar="RUN_ID",
+        help="Repeat for every run the approval names; all are settled by this reread, or none",
+    )
     target.add_argument("--revoke-settlement", metavar="RUN_ID")
     settlement.add_argument("--settlement-reason")
     settlement.add_argument("--settlement-evidence", help="URL or path of the supporting evidence")
@@ -102,18 +113,18 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _settlement(
     parser: argparse.ArgumentParser, args: argparse.Namespace
-) -> OrderRunSettlementApproval | None:
+) -> list[OrderRunSettlementApproval]:
     """Validate the settlement options before any source or database access."""
     if args.revoke_settlement:
         if args.kind or args.start or args.end:
             parser.error("--revoke-settlement does not read the source")
         if not (args.settlement_reason and args.settlement_recorded_by):
             parser.error("--revoke-settlement requires --settlement-reason and --settlement-recorded-by")
-        return None
+        return []
     if not (args.kind and args.start and args.end):
         parser.error("the following arguments are required: --kind, --start, --end")
     if not args.settle_run:
-        return None
+        return []
     if not (
         args.settlement_reason and args.settlement_evidence and args.settlement_approved_by
         and args.settlement_approved_at and args.settlement_recorded_by
@@ -122,22 +133,28 @@ def _settlement(
     if args.kind != [SourceKind.ORDERS.value] or not args.no_resume:
         parser.error("--settle-run requires exactly --kind orders and --no-resume")
     try:
-        return OrderRunSettlementApproval(
-            run_id=args.settle_run,
-            reason=args.settlement_reason,
-            evidence_ref=args.settlement_evidence,
-            approved_by=args.settlement_approved_by,
-            approved_at=_instant(args.settlement_approved_at),
-            recorded_by=args.settlement_recorded_by,
-        )
+        approvals = [
+            OrderRunSettlementApproval(
+                run_id=run_id,
+                reason=args.settlement_reason,
+                evidence_ref=args.settlement_evidence,
+                approved_by=args.settlement_approved_by,
+                approved_at=_instant(args.settlement_approved_at),
+                recorded_by=args.settlement_recorded_by,
+            )
+            for run_id in args.settle_run
+        ]
     except ValueError as exc:
         parser.error(str(exc))
+    if len({UUID(approval.run_id) for approval in approvals}) != len(approvals):
+        parser.error("--settle-run names the same run more than once")
+    return approvals
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    approval = _settlement(parser, args)
+    approvals = _settlement(parser, args)
     if args.revoke_settlement:
         count = PsycopgCanonicalStore(DataPlaneConfig.from_env()).revoke_order_run_settlement(
             args.revoke_settlement,
@@ -152,8 +169,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         end,
         partition_days=args.partition_days,
         max_partitions=args.max_partitions,
+        max_partition_days=MAX_SETTLEMENT_PARTITION_DAYS if approvals else MAX_PARTITION_DAYS,
     )
-    if approval is not None and len(windows) != 1:
+    if approvals and len(windows) != 1:
         parser.error("--settle-run requires one window: set --partition-days to the whole range")
     kinds = sorted(
         {SourceKind(value) for value in args.kind},
@@ -189,11 +207,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         "load_order": [value.value for value in kinds],
         "runs": results,
     }
-    if approval is not None:
+    if approvals:
         # The clean reread above stays recorded even when its evidence does not
-        # settle the run, so report both outcomes.
+        # settle the runs, so report both outcomes.
         try:
-            payload["settlement"] = runner.settle_order_run(approval, str(results[0]["run_id"]))
+            settled = runner.settle_order_run(approvals, str(results[0]["run_id"]))
+            if len(settled) == 1:
+                payload["settlement"] = settled[0]
+            else:
+                payload["settlements"] = settled
         except OrderRunSettlementError as exc:
             payload["status"] = "SETTLEMENT_REFUSED"
             payload["settlement_error"] = str(exc)
