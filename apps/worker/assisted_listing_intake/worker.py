@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
 from typing import Any
 
@@ -10,6 +11,7 @@ from modules.notifications import NotificationService, get_notification_adapter
 from modules.opsboard.application.network_listings import (
     InMemoryAssistedIntakeRepository,
     NetworkListingService,
+    NetworkListingWriteRetired,
 )
 from shared.audit.events import AuditEvent
 from shared.domain.events import DomainEvent
@@ -119,15 +121,29 @@ def handle_assisted_listing_intake(job: JobRecord, persistence: PersistenceBundl
         intake_repository=intake_repo,
         seed_fixtures=canonical_store is None,
         tenant_id=tenant_id,
+        feature_flags=getattr(persistence, "feature_flag_registry", None),
+        job_queue=persistence.job_queue,
     )
+
+    @contextmanager
+    def dead_letter_when_cut_over():
+        # The target now owns this source, so no attempt of this job can ever
+        # publish. An unavailable flag owner keeps the ordinary bounded retry.
+        try:
+            yield
+        except NetworkListingWriteRetired as exc:
+            raise NonRetryableJobError(str(exc)) from exc
 
     def save_progress(intake):
         def save():
             intake["version"] = intake.get("version", 0) + 1
-            service.save_intake(intake)
+            with dead_letter_when_cut_over():
+                service.save_intake(intake)
 
         if canonical_store is None:
-            save()
+            # The cutover check and the write it admits share one transaction.
+            with persistence.engine.transaction() if persistence.is_durable else nullcontext():
+                save()
             return
         # A stale worker can be first to save an otherwise unchanged Intake.
         # Intake CAS alone does not establish ownership of its executing job.
@@ -157,6 +173,11 @@ def handle_assisted_listing_intake(job: JobRecord, persistence: PersistenceBundl
 
     if not intake_id or not url:
         raise ValueError("Intake job payload missing intake_id or url")
+
+    # Stop before any stage, retrieval or snapshot. Each save checks again,
+    # because the source can move while this job is running.
+    with dead_letter_when_cut_over():
+        service.refuse_cut_over_intake(intake_id)
 
     # Fencing and version tracking
     expected_version = job.version

@@ -64,6 +64,16 @@ _LISTING_LINEAGE_FIELDS = (
 )
 
 
+# Runbook Phase 5: while this flag is active for a tenant/source unit the target
+# Intake/Listing is authoritative there and this service must not write it.
+_CUT_OVER_FLAG = "assisted_intake_v1_write"
+
+# A composition that never mentions a flag owner is not wired to the cutover yet
+# and keeps its original behavior. Passing an absent or unusable owner is a
+# fault instead, and refuses the write. The two must stay distinguishable.
+FLAG_OWNER_NOT_WIRED: Any = object()
+
+
 def _atomic_intake_submission(method: Callable[..., Any]) -> Callable[..., Any]:
     """Keep the workflow, intake and existing actor-bound replay in one unit of work."""
     @wraps(method)
@@ -233,6 +243,14 @@ class NetworkListingNotFound(RuntimeError):
 
 class NetworkListingConflict(RuntimeError):
     """Raised when a requested mutation conflicts with current state."""
+
+
+class NetworkListingWriteRetired(NetworkListingConflict):
+    """The target owns this tenant/source; the legacy write was not applied."""
+
+
+class NetworkListingWriteUnavailable(RuntimeError):
+    """Whether the legacy writer still owns this source cannot be established."""
 
 
 class NetworkListingPolicyError(RuntimeError):
@@ -649,10 +667,14 @@ class NetworkListingService:
         tenant_id: str | None = None,
         high_risk_write_guard: Callable[[str], None] | None = None,
         review_decision_repository: Any | None = None,
+        feature_flags: Any = FLAG_OWNER_NOT_WIRED,
+        job_queue: Any | None = None,
     ) -> None:
         self._seed_fixtures = seed_fixtures
         self._high_risk_write_guard = high_risk_write_guard
         self._review_decision_repository = review_decision_repository
+        self._feature_flags = feature_flags
+        self._job_queue = job_queue
         self._tenant_id = tenant_id.strip() if tenant_id and tenant_id.strip() else None
         self._listing_repository = listing_repository
         self._intakes: AssistedIntakeRepository = (
@@ -726,6 +748,48 @@ class NetworkListingService:
             except ValueError as exc:
                 raise NetworkListingPolicyError("CANONICAL_TENANT_REQUIRED") from exc
         return value
+
+    def _refuse_cut_over_write(self, *records: dict[str, Any]) -> None:
+        """Refuse a legacy write to any recorded row whose source has moved.
+
+        An active flag means *stop* here, the opposite of
+        ``require_operation_feature_flag``. Callers pass the stored rows they
+        are about to write, after a completed receipt has been replayed and
+        before the first change. The tenant is this service's verified one and
+        the source is the row's recorded ``sourceId``, never a request value.
+        Inside the caller's transaction ``is_enabled`` holds the flag row until
+        commit, so an activation and this write cannot both succeed.
+        """
+        if self._feature_flags is FLAG_OWNER_NOT_WIRED:
+            return
+        from shared.infrastructure.persistence.feature_flags import (
+            FeatureFlagStoreUnavailable,
+            require_durable_flag_owner,
+        )
+
+        owner = self._feature_flags
+        engine = getattr(getattr(self._intakes, "_store", None), "engine", None)
+        try:
+            if engine is not None:
+                owner = require_durable_flag_owner(owner, engine, queue=self._job_queue)
+            elif owner is None:
+                return  # A process-local fixture has no durable rollout policy.
+            retired = any(
+                owner.is_enabled(_CUT_OVER_FLAG, tenant_id=self._tenant_id, source_id=record.get("sourceId"))
+                for record in records
+            )
+        except FeatureFlagStoreUnavailable as exc:
+            raise NetworkListingWriteUnavailable("INTAKE_WRITE_POLICY_UNAVAILABLE") from exc
+        if retired:
+            raise NetworkListingWriteRetired(
+                "LEGACY_INTAKE_WRITE_RETIRED: use the canonical intake workflow for this source"
+            )
+
+    def refuse_cut_over_intake(self, intake_id: str) -> None:
+        """Apply the same check to a stored Intake outside an Operator command."""
+        stored = self._intakes.get_intake(intake_id)
+        if stored is not None:
+            self._refuse_cut_over_write(stored)
 
     def _prepare_write(self, action: str, key: str | None, actor: str,
                        request_value: dict[str, Any], correlation_id: str | None) -> OperatorWrite:
@@ -1430,6 +1494,7 @@ class NetworkListingService:
             self._load_listings()
             self._load_candidates()
         listing = self._listing(listing_id)
+        self._refuse_cut_over_write(listing)
         failures = listing.get("hardRuleFailures")
         if not isinstance(failures, list) or not all(isinstance(item, str) for item in failures):
             raise NetworkListingPolicyError("HARD_RULE_EVIDENCE_REQUIRED: recorded hard-rule verdict is required")
@@ -1970,6 +2035,7 @@ class NetworkListingService:
             target_listing_id = str(existing_candidate.get("listingId") or "")
             target_zone_id = trimmed_zone or str(existing_candidate.get("heatZoneId") or "")
             existing_listing = self._listing(target_listing_id)
+            self._refuse_cut_over_write(existing_listing)
             address_id = str(existing_listing.get("addressId") or f"ADDR-{target_listing_id}")
             prev_addr = self._repo_address(address_id)
             normalized_addr = _normalize_geocode_address(formatted_address)
@@ -2433,6 +2499,8 @@ class NetworkListingService:
         if write.replayed_response is not None:
             return write.replayed_response
 
+        self._refuse_cut_over_write(source, target)
+
         # Same-key replay has already returned its receipt; a new request
         # preserves the established terminal explanation without another write.
         merged_into = source.get("mergedIntoId")
@@ -2554,6 +2622,7 @@ class NetworkListingService:
         if write.replayed_response is not None:
             return write.replayed_response
 
+        self._refuse_cut_over_write(listing)
         self._check_listing_revision(listing, if_match)
         self._guard_listing_retention(listing)
         before_status = listing.get("status")
@@ -2695,6 +2764,7 @@ class NetworkListingService:
         )
 
         intake = self._listing_intake(intake_id)
+        self._refuse_cut_over_write(intake)
 
         from modules.external_data.application.assisted_intake import (
             IDENTITY_FIELDS,
@@ -2857,6 +2927,9 @@ class NetworkListingService:
             # Crash replay / idempotency: reuse the existing intake without destructive
             # upsert, preserving any operator corrections and current stage.
             return _copy(existing)
+
+        # A new row has no stored record yet; the server-owned caller names its source.
+        self._refuse_cut_over_write({"sourceId": source_id})
 
         def _resolve_scope(camel_key: str, snake_key: str) -> Any:
             has_camel = camel_key in row and row[camel_key] is not None
@@ -3046,6 +3119,8 @@ class NetworkListingService:
                                     request_value, correlation_id)
         if write.replayed_response is not None:
             return write.replayed_response
+        # A revise/duplicate decision also writes its target Listing.
+        self._refuse_cut_over_write(intake, *targets)
         if not (self._seed_fixtures and if_match is None):
             if if_match is None:
                 raise NetworkListingPreconditionRequired("PRECONDITION_REQUIRED")
@@ -3300,6 +3375,7 @@ class NetworkListingService:
         if write.replayed_response is not None:
             return write.replayed_response
         intake = self._listing_intake(intake_id)
+        self._refuse_cut_over_write(intake)
         if intake["stage"] not in {"FAILED", "READY", "NEEDS_REVIEW", "AWAITING_ASSISTED_ENTRY"}:
             raise NetworkListingConflict(f"intake {intake_id} is in stage {intake['stage']} and cannot be retried")
 
@@ -3585,6 +3661,8 @@ class NetworkListingService:
             return None
 
     def save_intake(self, intake: dict[str, Any]) -> None:
+        # The stored row, not the caller's working copy, names the source.
+        self.refuse_cut_over_intake(intake["id"])
         self._save_intake(intake)
 
     @_atomic_intake_submission
@@ -3630,6 +3708,7 @@ class NetworkListingService:
         )
 
         intake = self._listing_intake(intake_id)
+        self._refuse_cut_over_write(intake)
         target_listing_id = intake["matchResult"].get("targetListingId")
         if not target_listing_id:
             raise NetworkListingConflict("intake must be resolved to a listing before promotion")
