@@ -763,10 +763,21 @@ jobs:
           for entry in "api=${api_tagged}" "web=${web_tagged}" "worker=${worker_tagged}" "scheduler=${scheduler_tagged}"; do
             name="${entry%%=*}"
             tagged="${entry#*=}"
-            found="$(resolve_image_digest "${tagged}" || true)"
-            if [ -n "${found}" ]; then
+            found=""
+            lookup_status=0
+            if found="$(resolve_image_digest "${tagged}")"; then
+              if [[ ! "${found}" =~ ^[^[:space:]]+@sha256:[0-9a-f]{64}$ ]]; then
+                echo "Error: Artifact Registry lookup for '${tagged}' returned an invalid digest reference; refusing to build." >&2
+                exit 1
+              fi
               resolved["${name}"]="${found}"
               existing_count=$((existing_count + 1))
+            else
+              lookup_status=$?
+              if [ "${lookup_status}" -ne 3 ]; then
+                echo "Error: cannot verify whether release image tag '${tagged}' exists; refusing to build." >&2
+                exit "${lookup_status}"
+              fi
             fi
           done
 
@@ -804,7 +815,10 @@ jobs:
                 .
               docker push "${tagged}"
               local digest_ref
-              digest_ref="$(resolve_image_digest "${tagged}")"
+              digest_ref="$(resolve_image_digest "${tagged}")" || {
+                echo "Error: cannot resolve pushed release image '${tagged}' to an immutable digest." >&2
+                return 1
+              }
               # Sign and verify the same immutable reference used at runtime.
               CI=true ./delivery_toolchain/security/sign_images.sh sign "${digest_ref}"
               CI=true ./delivery_toolchain/security/sign_images.sh verify "${digest_ref}"

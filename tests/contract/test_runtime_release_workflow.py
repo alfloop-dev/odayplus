@@ -36,6 +36,10 @@ if name == "gcloud" and args[:4] == ["artifacts", "docker", "images", "describe"
     elif ref in state["refs"]:
         print(state["refs"][ref])
     else:
+        print(
+            "ERROR: (gcloud.artifacts.docker.images.describe) Image not found.",
+            file=sys.stderr,
+        )
         rc = 1
 elif name == "docker" and args[0] == "push":
     state["refs"][args[1]] = os.environ["DIGEST"]

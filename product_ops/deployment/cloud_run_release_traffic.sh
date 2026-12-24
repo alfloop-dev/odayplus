@@ -7,18 +7,72 @@ ODP_TRAFFIC_HELPER="${ODP_TRAFFIC_HELPER:-product_ops/deployment/cloud_run_traff
 ODP_SCHEDULER_HELPER="${ODP_SCHEDULER_HELPER:-product_ops/deployment/cloud_scheduler_trigger.py}"
 ODP_JOB_VALIDATOR="${ODP_JOB_VALIDATOR:-product_ops/deployment/validate_cloud_run_live_deployment.py}"
 
+# Exit codes for resolve_image_digest:
+#   0: image digest resolved (stdout holds "<repo>@sha256:<64-hex>").
+#   3: Artifact Registry explicitly reported that the image tag does not exist.
+#   1: lookup failed (billing, permission, auth, network, missing repo,
+#      malformed output, or unrecognized error); stderr reports image + category
+#      without echoing raw gcloud output or credentials.
 resolve_image_digest() {
-  local image="$1" digest
+  local image="${1:-}" raw_output="" digest="" stderr_file="" stderr_text=""
+  local gcloud_status=0 category="unrecognized_lookup_error"
+  local found_not_found=0 other_error=0 line=""
+  if [[ -z "${image}" ]]; then
+    echo "Error: Artifact Registry lookup failed for '<empty>' (category=invalid_image_reference)." >&2
+    return 1
+  fi
   if [[ "${image}" =~ ^[^[:space:]]+@sha256:[0-9a-f]{64}$ ]]; then
     printf '%s' "${image}"
     return 0
   fi
-  digest="$(gcloud artifacts docker images describe "${image}" \
-    --format='value(image_summary.digest)' 2>/dev/null | tr -d '\r\n')" || return 1
-  if [[ ! "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+  stderr_file="$(mktemp)" || {
+    echo "Error: Artifact Registry lookup failed for '${image}' (category=local_runtime_error)." >&2
     return 1
+  }
+  if raw_output="$(gcloud artifacts docker images describe "${image}" \
+    --format='value(image_summary.digest)' 2>"${stderr_file}")"; then
+    rm -f "${stderr_file}"
+    digest="${raw_output%$'\r'}"
+    if [[ ! "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+      echo "Error: Artifact Registry lookup failed for '${image}' (category=malformed_output): expected a single sha256 digest." >&2
+      return 1
+    fi
+    printf '%s@%s' "${image%:*}" "${digest}"
+    return 0
+  else
+    gcloud_status=$?
   fi
-  printf '%s@%s' "${image%:*}" "${digest}"
+  stderr_text="$(tr -d '\r' < "${stderr_file}" 2>/dev/null || true)"
+  rm -f "${stderr_file}"
+
+  while IFS= read -r line; do
+    if [[ "${line}" == "ERROR: (gcloud.artifacts.docker.images.describe) Image not found." ]]; then
+      found_not_found=1
+    elif [[ "${line}" == ERROR:* ]]; then
+      other_error=1
+    fi
+  done <<< "${stderr_text}"
+
+  if [[ -z "${raw_output}" && "${found_not_found}" -eq 1 && "${other_error}" -eq 0 ]]; then
+    return 3
+  fi
+
+  if grep -qiE 'BILLING_DISABLED|billing to be enabled|billing account.*(disabled|not active|closed|delinquent)|requires billing|accountDisabled|billingNotEnabled' <<< "${stderr_text}"; then
+    category="billing_disabled"
+  elif grep -qiE "PERMISSION_DENIED|does not have permission|Permission '.*' denied|HTTP 403|403 Forbidden|\bforbidden\b" <<< "${stderr_text}"; then
+    category="permission_denied"
+  elif grep -qiE 'UNAUTHENTICATED|Reauthentication|invalid_grant|invalid_token|credential|access_token|id_token|Bearer |active account|HTTP 401|401 Unauthorized|RefreshError' <<< "${stderr_text}"; then
+    category="authentication_failed"
+  elif grep -qiE 'network|timed out|timeout|connection (refused|reset|aborted|closed|error)|could not reach|failed to connect|name or service not known|temporary failure in name resolution|nodename nor servname|gaierror|Unable to find the server|TransportError|SSLError|EOF occurred in violation of protocol|UNAVAILABLE|DEADLINE_EXCEEDED|502 Bad Gateway|503 Service Unavailable|504 Gateway Timeout' <<< "${stderr_text}"; then
+    category="network_error"
+  elif grep -qiE 'Repository .* not found|repositories/.* was not found' <<< "${stderr_text}"; then
+    category="repository_not_found"
+  elif grep -qiE 'Invalid Docker image|Invalid repository type|Invalid Docker string' <<< "${stderr_text}"; then
+    category="invalid_image_reference"
+  fi
+
+  echo "Error: Artifact Registry lookup failed for '${image}' (category=${category}, exit=${gcloud_status})." >&2
+  return 1
 }
 
 capture_service_traffic() {
