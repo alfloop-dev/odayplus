@@ -634,8 +634,9 @@ after the rollback. A refused command keeps its access record. The generic
 **Known gap in the Operator routes.** Correct, decide, retry and promote in
 `apps/api/app/routes/operator_modules/network_listings.py` still write their access
 record inside the transaction before the check, the reverse of this order. A flag
-change at the same moment can deadlock with them, and PostgreSQL then aborts one
-side. Fix this before any unit is activated.
+change at the same moment can deadlock with them. Reproduced for retry: PostgreSQL
+aborted the command, which answered 503 with nothing written. Fix this before any
+unit is activated.
 
 | V1 command | Row whose source is checked |
 |---|---|
