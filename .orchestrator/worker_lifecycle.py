@@ -5,6 +5,7 @@ from __future__ import annotations
 """Worker lifecycle logic extracted from legacy supervisor."""
 
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import worker_workspace
@@ -1172,9 +1173,9 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
             ).verified
         )
         decided = resolved_by_run.get(run_id)
-        if decided and not process_alive:
-            # The tick read the queue before this exit was seen. Nothing can use
-            # the approval any more, so read again what became of it.
+        if decided and not alive:
+            # The tick read the queue before this exit was seen, so read again
+            # what became of the approval.
             decided[-1] = next(
                 (
                     item
@@ -1206,8 +1207,9 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
                     != "no_progress"
                 )
             ):
-                # It was alive when the allow landed and exited without using
-                # it. Park it again so the verdict below resumes it once.
+                # It was alive when the allow landed and stopped without using
+                # it. Park it again so the verdict below waits until its process
+                # is gone and then resumes it once.
                 worker["status"] = "suspended_approval"
                 changed = True
         if not alive and str(worker.get("status") or "").lower() == "stalled":
@@ -1648,9 +1650,19 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
                         preserve_worker_worktree_once("worker_superseded:execution_authority")
                         changed = True
                         continue
+                    # The new runner publishes to the same marker file. Remove the
+                    # exited one's before the launch, or a poll that runs before
+                    # the first publish would read that exit as the new session's.
+                    marker_path = worker.get("runner_status_path") or (worker.get("metadata") or {}).get(
+                        "runner_status_path"
+                    )
+                    if marker_path:
+                        Path(str(marker_path)).unlink(missing_ok=True)
                     resumed = resume_claude_worker(config, worker, provider_report, approval=latest)
                     changed = True
                     if resumed:
+                        for field in ("runner_status", "exit_code", "runner_finished_at", "runner_signal", "signal"):
+                            worker.pop(field, None)
                         # Only a session that actually started again is reported
                         # as resumed; a refused one is failed below instead.
                         write_activity_log(
