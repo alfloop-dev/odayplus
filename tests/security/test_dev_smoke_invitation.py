@@ -684,6 +684,106 @@ def test_simulated_seven_business_roles_pg_invitation_provenance_roundtrip(invit
     assert "store_scope_missing" in bad_fran_res.failures
 
 
+@pytest.mark.parametrize("tenant", [TENANT, OTHER_TENANT], ids=["exporter", "foreign_exporter"])
+def test_audit_exporter_pg_invitation_is_read_back_by_its_own_tenant_administrator(
+    stack: Any, tenant: str
+) -> None:
+    """Bootstrap -> formal invitation -> acceptance -> the two real administration reads.
+
+    Every identity row comes from the product services. Bootstrap only creates the
+    first administrator of an empty database, so each tenant runs on its own.
+    """
+    from datetime import UTC, datetime, timedelta
+
+    from shared.auth import Action, rbac_allows
+    from shared.identity.bootstrap import STATUS_NOOP, bootstrap_first_admin, request_from_env
+    from shared.identity.invitation_provenance import (
+        SIMULATED_AUDIT_ROLES,
+        verify_business_invitation_provenance,
+    )
+
+    s, other = stack, OTHER_TENANT if tenant == TENANT else TENANT
+
+    def bootstrap(for_tenant: str) -> Any:
+        return bootstrap_first_admin(s.engine, s.audit, request_from_env({
+            "ODP_IDENTITY_BOOTSTRAP_SECRET": SECRET,
+            "ODP_IDENTITY_BOOTSTRAP_EXPIRES_AT": (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+            "ODP_IDENTITY_BOOTSTRAP_TENANT_ID": for_tenant,
+            "ODP_IDENTITY_BOOTSTRAP_USERNAME": "tenant.admin",
+            "ODP_IDENTITY_BOOTSTRAP_EMAIL": "tenant.admin@example.invalid",
+        }))
+
+    admin = str(bootstrap(tenant).account_id)
+    _rotate_password(s, admin)
+    headers = _sign_in(s, admin, tenant)
+    issuer = s.boundary.authenticate(Credentials.from_headers(headers)).principal
+    assert issuer.roles == frozenset({Role.PLATFORM_ADMIN}) and issuer.tenant_id == tenant
+    invites = InvitationService(engine=s.engine, audit_log=s.audit)
+
+    def view_grants(principal: Any) -> tuple[bool, bool, bool, bool]:
+        return (
+            rbac_allows(principal, "audit", Action.EXPORT),
+            rbac_allows(principal, "operator_console", Action.VIEW),
+            rbac_allows(principal, "sitescore", Action.VIEW),
+            rbac_allows(principal, "intervention", Action.APPROVE),
+        )
+
+    # What each account can really do: export, open the console, read SiteScore, decide.
+    for username, roles, grants in (
+        ("sim-auditor", ["auditor", "site_reviewer"], (True, True, True, False)),
+        ("sim-compliance", ["compliance_officer", "site_reviewer"], (True, True, True, False)),
+        ("sim-bare-auditor", ["auditor"], (True, True, False, False)),
+        ("sim-bare-compliance", ["compliance_officer"], (True, False, False, False)),
+    ):
+        # An administrator can invite into its own tenant only.
+        with pytest.raises(InvitationRefused, match="INVITATION_SCOPE_INVALID"):
+            invites.issue_account(issuer, username=username, email=f"{username}@simulated.invalid",
+                                  roles=roles, scope={"tenant_id": other})
+        issued = invites.issue_account(
+            issuer, username=username, email=f"{username}@simulated.invalid", roles=roles,
+            scope={"tenant_id": tenant, "clearance": "HIGHLY_RESTRICTED"},
+            reason="SIMULATED audit exporter provenance check",
+        )
+        account = invites.accept(invitation_id=issued.invitation_id, token=issued.token,
+                                 username=username, password=PASSWORD).account_id
+        actor = s.boundary.authenticate(
+            Credentials.from_headers(_sign_in(s, account, tenant))).principal
+        assert view_grants(actor) == grants
+
+        users = s.client.get("/api/v1/operator/users", headers=headers)
+        trail = s.client.get("/api/v1/operator/users/audit-trail", headers=headers)
+        assert users.status_code == trail.status_code == 200
+        (record,) = [u for u in users.json()["users"] if u["subject_id"] == account]
+        assert record["scope"]["clearance"] == "HIGHLY_RESTRICTED"
+
+        def verify(tenant_id: str, foreign_id: str, audit_roles: Any) -> Any:
+            return verify_business_invitation_provenance(
+                record, trail.json()["events"],  # noqa: B023 - called in this iteration
+                principal={"account_id": actor.subject_id, "tenant_id": actor.tenant_id,  # noqa: B023
+                           "roles": sorted(r.value for r in actor.roles)},  # noqa: B023
+                expected_tenant_id=tenant_id, foreign_tenant_id=foreign_id,
+                expected_account_id=account, expected_username=username,  # noqa: B023
+                required_any_roles=SIMULATED_AUDIT_ROLES,
+                forbidden_roles={"operations_manager", "executive"},
+                allowed_audit_roles=audit_roles,
+            )
+
+        result = verify(tenant, other, SIMULATED_AUDIT_ROLES)
+        assert result.ok is True, (username, result.failures)
+        assert result.provenance["tenant_id"] == tenant
+        assert result.provenance["issuer_account_id"] == admin
+        assert result.provenance["invitation_id"] == issued.invitation_id
+        assert verify(tenant, other, ()).failures == ("disallowed_business_role",)
+        assert "cross_tenant_record" in verify(other, tenant, SIMULATED_AUDIT_ROLES).failures
+
+    # The other tenant's administration reads never contain these accounts.
+    assert s.service.list_users(tenant_id=other) == s.service.get_audit_trail(tenant_id=other) == []
+    # Bootstrap does not add an administrator to a second tenant of a database in use.
+    refused = bootstrap(other)
+    assert (refused.status, refused.account_id) == (STATUS_NOOP, None)
+    assert s.audit.verify_chain().ok
+
+
 def test_invitation_provenance_exposes_only_wired_business_verifier() -> None:
     """Regression for ODP-SIM-JOURNEY-INVITE-261213 defect 2: no unwired duplicate wrapper."""
     import shared.identity.invitation_provenance as inv_prov

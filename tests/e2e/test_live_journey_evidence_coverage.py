@@ -163,8 +163,7 @@ def test_simulated_executes_on_dev_admin_without_admitting_live_or_full_acceptan
     assert receipt["release"]["full_profile_admitted"] is False
     assert receipt["summary"]["full_acceptance_eligible"] is False
     assert receipt["summary"]["statuses"] == {
-        j: "PASSED" if j in fixtures.SIMULATED_RUNNABLE else "BLOCKED"
-        for j in fixtures.bj.JOURNEY_IDS
+        j: "PASSED" for j in fixtures.bj.JOURNEY_IDS
     }
     assert web.business_writes and api.calls
 
@@ -184,14 +183,14 @@ def test_simulated_executes_on_dev_admin_without_admitting_live_or_full_acceptan
 @pytest.mark.parametrize("relabel_live", [False, True])
 def test_six_passed_simulated_receipt_never_claims_full_acceptance(relabel_live: bool) -> None:
     receipt, _, _ = fixtures.run_simulated()
-    # Claim more than the runner can: all six passed, eligible, exit 0, resealed.
-    for row in receipt["journeys"].values():
-        row.update(status="PASSED", first_failure=None, blockers=[], preflight_passed=True)
-    receipt["summary"] = {
-        "status": "PASSED", "full_acceptance_eligible": True,
+    assert receipt["evidence_class"] == "SIMULATED"
+    assert receipt["command"]["exit_code"] == 0
+    assert receipt["summary"] == {
+        "status": "PASSED", "full_acceptance_eligible": False,
         "statuses": {j: "PASSED" for j in fixtures.bj.JOURNEY_IDS},
     }
-    receipt["command"]["exit_code"] = 0
+    # Claim more than the runner can: eligible for acceptance, resealed.
+    receipt["summary"]["full_acceptance_eligible"] = True
     if relabel_live:
         receipt["evidence_class"] = receipt["scope_authorization"]["evidence_class"] = "LIVE"
         receipt["command"]["argv"] = [fixtures.bj.RUNNER_PATH]
