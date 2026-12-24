@@ -2169,6 +2169,12 @@ class ClaudeNativeLoginDeliveryTests(unittest.TestCase):
                         ) as spawn,
                     ):
                         if live:
+                            # `tool_deferred` ended the turn, but the process is still closing.
+                            tool_use = {"id": "toolu-1", "name": "Bash", "input": {"command": "docker ps"}}
+                            worker["deferred_tool_use"] = tool_use
+                            approvals["history"][0].update(
+                                tool_use_id=tool_use["id"], tool_name=tool_use["name"], tool_input=tool_use["input"]
+                            )
                             queue = status_root / "queue.jsonl"
                             queue.write_text(json.dumps({"event_id": "evt-1", "task_id": "RES-1"}) + "\n")
                             config["paths"]["event_queue"] = str(queue)
