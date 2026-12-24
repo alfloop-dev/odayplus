@@ -36,6 +36,7 @@ import os
 import sys
 import tempfile
 import unittest
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -343,6 +344,7 @@ class WorkerSettlementPathTests(unittest.TestCase):
 
     APPROVAL_ID = "ap-1"
     MOVED_STATUS = {"tasks": [{**TASK, "owner": "Codex", "reviewer": "Claude2"}]}
+    LEASE_END = (datetime.now(UTC) + timedelta(seconds=30)).isoformat()
 
     def _parked_worker(self, **overrides) -> dict:
         fields = {
@@ -405,35 +407,92 @@ class WorkerSettlementPathTests(unittest.TestCase):
             state, activity = self._run_settlement(supervisor.poll_workers, worker or {}, **settlement)
         return state, [call.args[1] for call in activity.call_args_list], resumed
 
+    def _leased(self, worker: dict) -> dict:
+        """Give the worker a fresh heartbeat and a lease that only a renewal extends past `LEASE_END`."""
+        return {**worker, "last_heartbeat_at": datetime.now(UTC).isoformat(), "lease_expires_at": self.LEASE_END}
+
+    def _assert_original_keeps_its_slot(self, state: dict, status: str, *, renewed: bool = True) -> None:
+        self.assertEqual(list(state["workers"]), ["run-1"])
+        tracked = state["workers"]["run-1"]
+        self.assertEqual((tracked["status"], tracked["pid"]), (status, 999999))
+        record = state["queue"]["events"]["evt-1"]
+        self.assertNotIn(record["status"], {"queued", "completed", "failed", "done"})
+        self.assertNotIn("lease_released_at", record)
+        if renewed:
+            lease_end = datetime.fromisoformat(tracked["lease_expires_at"])
+            self.assertGreater(lease_end, datetime.fromisoformat(self.LEASE_END))
+            self.assertEqual(record["lease_owner"], "run-1")
+
+    def _decide_live_worker(self, decision: str) -> dict:
+        """Park a live worker on its approval, decide it, and poll it while it carries on."""
+        with mock.patch.object(supervisor, "terminate_worker_pid") as terminate:
+            worker = self._leased(self._worker(session_id="sess-1"))
+            state, _entries, _resume = self._poll_approval(None, worker, pid_alive=True)
+            self._assert_original_keeps_its_slot(state, "waiting_approval")
+            self.assertEqual(state["queue"]["events"]["evt-1"]["status"], "manual_pending")
+
+            for poll in (1, 2, 3):
+                # The MCP server marks an allow used once it has answered with it.
+                state, entries, resume = self._poll_approval(
+                    decision, state=state, pid_alive=True, used=decision == "allow" and poll > 1
+                )
+                tracked = state["workers"]["run-1"]
+                resume.assert_not_called()
+                self._assert_original_keeps_its_slot(state, "running")
+                # An allow stays open until the queue shows it was used.
+                self.assertEqual(tracked.get("last_approval_id"), self.APPROVAL_ID if decision == "deny" else None)
+                self.assertIsNone(tracked["deferred_action"])
+                self.assertIsNone(tracked["deferred_tool_use"])
+                self.assertEqual(state["queue"]["events"]["evt-1"]["status"], "started", f"poll {poll}")
+                self.assertFalse({entry["type"] for entry in entries} & {"worker_resumed", "worker_failed"})
+            terminate.assert_not_called()
+        return state
+
     def test_live_worker_continues_in_its_own_process_after_either_decision(self) -> None:
         """The waiting MCP call answers the live session; the poll only records it."""
         for decision in ("allow", "deny"):
-            with (
-                self.subTest(decision),
-                mock.patch.object(supervisor, "terminate_worker_pid") as terminate,
-            ):
-                state, _entries, _resume = self._poll_approval(None, self._worker(session_id="sess-1"), pid_alive=True)
-                self.assertEqual(state["workers"]["run-1"]["status"], "waiting_approval")
-                self.assertEqual(state["queue"]["events"]["evt-1"]["status"], "manual_pending")
+            with self.subTest(decision):
+                self._decide_live_worker(decision)
 
-                for poll in (1, 2, 3):
-                    # The MCP server marks an allow used once it has answered with it.
-                    state, entries, resume = self._poll_approval(
-                        decision, state=state, pid_alive=True, used=decision == "allow" and poll > 1
-                    )
-                    tracked = state["workers"]["run-1"]
-                    resume.assert_not_called()
-                    self.assertEqual(list(state["workers"]), ["run-1"], f"poll {poll}")
-                    self.assertEqual((tracked["status"], tracked["pid"]), ("running", 999999), f"poll {poll}")
-                    # An allow stays open until the queue shows it was used.
-                    self.assertEqual(tracked.get("last_approval_id"), self.APPROVAL_ID if decision == "deny" else None)
-                    self.assertIsNone(tracked["deferred_action"])
-                    self.assertIsNone(tracked["deferred_tool_use"])
-                    self.assertEqual(state["queue"]["events"]["evt-1"]["status"], "started", f"poll {poll}")
-                    self.assertEqual(
-                        [entry for entry in entries if entry["type"] in {"worker_resumed", "worker_failed"}], []
-                    )
-                terminate.assert_not_called()
+    def _assert_exit_settles_once(self, decision: str, exit_record: dict, settled: str, **settlement) -> dict:
+        """Let the decided worker's own process exit; return the one entry that settled it."""
+        state = self._decide_live_worker(decision)
+        state["workers"]["run-1"].update(exit_record)
+        settlements, released = [], set()
+        for poll in (1, 2, 3):
+            state, entries, resume = self._poll_approval(
+                decision, state=state, pid_alive=False, used=decision == "allow", **settlement
+            )
+            resume.assert_not_called()
+            self.assertEqual(list(state["workers"]), ["run-1"])
+            tracked = state["workers"]["run-1"]
+            self.assertEqual((tracked["status"], tracked["pid"]), (settled, 999999), f"poll {poll}")
+            record = state["queue"]["events"]["evt-1"]
+            self.assertEqual((record["status"], record["lease_owner"]), (settled, "run-1"), f"poll {poll}")
+            released.add(record["lease_released_at"])
+            settlements += [e for e in entries if e["type"] in {"worker_completed", "worker_failed", "worker_resumed"}]
+        self.assertEqual(len(released), 1)
+        self.assertEqual([entry["type"] for entry in settlements], [f"worker_{settled}"])
+        return settlements[0]
+
+    def test_decided_worker_that_finishes_normally_is_completed_and_never_resumed(self) -> None:
+        """A denied tool call is only an answer: the session may still finish its task."""
+        for decision in ("allow", "deny"):
+            with self.subTest(decision):
+                self._assert_exit_settles_once(
+                    decision, {"runner_status": "completed", "exit_code": 0}, "completed", status_doc=DONE_STATUS
+                )
+
+    def test_denied_worker_that_fails_later_is_settled_by_its_own_exit(self) -> None:
+        for name, exit_record in (
+            ("failed runner", {"runner_status": "failed", "exit_code": 1}),
+            ("no exit record", {}),
+        ):
+            with self.subTest(name):
+                entry = self._assert_exit_settles_once("deny", exit_record, "failed")
+                # The denial did not end this process, so it is not the reason recorded.
+                self.assertNotIn("denied", entry["message"])
+                self.assertNotIn("approval_id", entry)
 
     def test_live_worker_without_execution_authority_is_stopped_after_either_decision(self) -> None:
         for decision in ("allow", "deny"):
@@ -457,7 +516,10 @@ class WorkerSettlementPathTests(unittest.TestCase):
                 self.assertEqual(state["queue"]["events"]["evt-1"]["status"], "completed")
                 self.assertEqual([entry["type"] for entry in entries], ["worker_superseded"])
 
-    def _assert_decision_waits_for_exit(self, worker: dict, *, terminations: int) -> None:
+    def _assert_decision_waits_for_exit(
+        self, worker: dict, *, terminations: int, exit_record: dict | None = None
+    ) -> None:
+        """Poll a closing worker whose approval was decided before its first poll."""
         for decision, settled in (("allow", ("running", 1)), ("deny", ("failed", 0))):
             with (
                 self.subTest(decision),
@@ -465,18 +527,32 @@ class WorkerSettlementPathTests(unittest.TestCase):
             ):
                 state = None
                 for _poll in range(2):
-                    state, entries, resume = self._poll_approval(decision, worker, state=state, pid_alive=True)
+                    state, entries, resume = self._poll_approval(
+                        decision, self._leased(worker), state=state, pid_alive=True
+                    )
                     resume.assert_not_called()
-                    tracked = state["workers"]["run-1"]
-                    self.assertEqual((tracked["status"], tracked["pid"]), ("waiting_approval", 999999))
-                    self.assertNotIn(
-                        state["queue"]["events"]["evt-1"]["status"], {"queued", "completed", "failed", "done"}
+                    # A runner that reported failure keeps its lease but no longer renews it.
+                    self._assert_original_keeps_its_slot(
+                        state, "waiting_approval", renewed=worker.get("runner_status") != "failed"
                     )
                     self.assertFalse({entry["type"] for entry in entries} & {"worker_resumed", "worker_failed"})
                 self.assertEqual(terminate.call_count, terminations)
 
+                state["workers"]["run-1"].update(exit_record or {})
                 state, _entries, resume = self._poll_approval(decision, state=state, pid_alive=False)
                 self.assertEqual((state["workers"]["run-1"]["status"], resume.call_count), settled)
+
+                # Later polls neither use the decision again nor settle it twice.
+                if decision == "allow":
+                    self.assertEqual(resume.call_args.args[1]["run_id"], "run-1")
+                    self.assertNotIn("lease_released_at", state["queue"]["events"]["evt-1"])
+                    self._assert_resumed_session_keeps_running(state)
+                for _poll in range(2):
+                    state, entries, resume = self._poll_approval(decision, state=state, pid_alive=False)
+                    resume.assert_not_called()
+                    if decision == "deny":
+                        self.assertNotIn("worker_failed", [entry["type"] for entry in entries])
+                self.assertEqual(state["queue"]["events"]["evt-1"]["status"], "failed")
 
     def test_failed_runner_waits_for_its_process_to_exit_before_the_decision_settles(self) -> None:
         """A runner that reported failure cannot continue, but it is not gone yet either."""
@@ -497,7 +573,9 @@ class WorkerSettlementPathTests(unittest.TestCase):
             "deferred_tool_use": {"id": "toolu-1", "name": "Bash", "input": {"command": "docker ps"}},
         }
         worker = self._worker(log_path=self._log("deferred", json.dumps(receipt) + "\n"))
-        self._assert_decision_waits_for_exit(worker, terminations=0)
+        self._assert_decision_waits_for_exit(
+            worker, terminations=0, exit_record={"runner_status": "completed", "exit_code": 0}
+        )
 
     def test_exited_worker_is_resumed_once_after_approval(self) -> None:
         state, entries, resume = self._poll_approval("allow", self._parked_worker(), pid_alive=False)
