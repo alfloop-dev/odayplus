@@ -1,0 +1,567 @@
+"""Restore and reread SIMULATED orders through the real CLI, store and views.
+
+Runs against the tree the workflow builds: this branch overlaid with dev code
+(see "Use dev data-platform code" in seed-dev-orders-reread.yml) plus dev's
+tests/conftest.py and tests/integration/test_order_run_settlement.py, whose
+simulated plane is reused. An isolated PostgreSQL holds the real schema and
+views; a small in-memory collection stands in for the sample Mongo.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import signal
+import sys
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+from apps.data_platform.contracts import BackfillWindow
+from apps.data_platform.source import MongoSource
+from tests.integration import test_order_run_settlement as settlement
+from tests.integration.test_order_run_settlement import FAILED, LEGACY, _at, _window
+
+ROOT = Path(__file__).resolve().parents[2]
+DRIVER = ROOT / ".github/scripts/seed_dev_orders_reread_driver.py"
+WORKFLOW = ROOT / ".github/workflows/seed-dev-orders-reread.yml"
+PLACE = "ODP-DEMO-SITESCORE-001-STORE-001"
+SECRET = "SIMULATED p@ss"
+RAW_DB_URL = "postgresql://simulated:SIMULATED%20p%40ss@10.0.0.9/oday"
+APPROVAL = {
+    "SETTLEMENT_APPROVED_BY": "approver",
+    "SETTLEMENT_APPROVED_AT": "2026-01-01T10:00:00+08:00",
+    "SETTLEMENT_REASON": "SIMULATED: this run can never succeed",
+    "SETTLEMENT_EVIDENCE": "https://example.invalid/approvals/1",
+    "SETTLEMENT_RECORDED_BY": "operator",
+}
+
+
+class _Session:
+    def __init__(self, orders: _Orders) -> None:
+        self.orders = orders
+
+    def __enter__(self) -> _Session:
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        return None
+
+    def with_transaction(self, callback: Any) -> None:
+        before = dict(self.orders.documents)
+        try:
+            callback(self)
+        except BaseException:
+            self.orders.documents = before
+            raise
+
+
+class _Orders(settlement._Orders):
+    """Adds what the restore and the row count use."""
+
+    def find(self, query: dict[str, Any], *args: Any, **kwargs: Any) -> Any:
+        if "_id" not in query:
+            return super().find(query, *args, **kwargs)
+        self._rows = [dict(self.documents[key]) for key in query["_id"]["$in"] if key in self.documents]
+        return self
+
+    def count_documents(self, query: dict[str, Any]) -> int:
+        return len(list(self.find(query)))
+
+    def insert_many(self, documents: list[dict[str, Any]], *, ordered: bool, session: Any) -> None:
+        for document in documents:
+            if document["_id"] in self.documents:
+                raise RuntimeError(f"duplicate key {document['_id']}")
+            self.documents[document["_id"]] = dict(document)
+
+
+class _Database(dict):
+    @property
+    def client(self) -> Any:
+        return self
+
+    def start_session(self) -> _Session:
+        return _Session(self["orders"])
+
+
+class _RawLoader(settlement._RawLoader):
+    """Keeps the stored document, and can fail in the middle of a run."""
+
+    failure: BaseException | None = None
+
+    def load(self, source_kind: Any, envelopes: Any) -> Any:
+        if self.failure is not None:
+            raise self.failure
+        result = super().load(source_kind, envelopes)
+        with self._connect() as connection:
+            for envelope in envelopes:
+                connection.execute(
+                    "UPDATE fongniao_raw.raw_orders SET source_document = %s::jsonb "
+                    "WHERE source_snapshot_id = %s",
+                    (json.dumps(envelope.source_document), envelope.source_snapshot_id),
+                )
+        return result
+
+
+@pytest.fixture
+def driver(monkeypatch) -> Any:
+    spec = importlib.util.spec_from_file_location("seed_dev_orders_reread_driver", DRIVER)
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    spec.loader.exec_module(module)
+    for name in (*APPROVAL, "CONFIRM", "FROM_STEP", "TO_STEP", "RECOVER_RUN_ID", "OPERATION"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("RAW_DB_URL", RAW_DB_URL)
+    monkeypatch.setenv("GITHUB_RUN_ID", "1")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "example/simulated")
+    handlers = {name: signal.getsignal(name) for name in (signal.SIGINT, signal.SIGTERM)}
+    yield module
+    for name, handler in handlers.items():
+        signal.signal(name, handler)
+
+
+class Dev:
+    """A small dev: two legacy runs, one projected failure and a four-step plan."""
+
+    def __init__(self, driver: Any, database: Any, monkeypatch: Any, evidence: Path) -> None:
+        monkeypatch.setattr(settlement, "MERCHANT", driver.MERCHANT)
+        monkeypatch.setattr(settlement, "PLACE", PLACE)
+        monkeypatch.setattr(settlement, "_Orders", _Orders)
+        monkeypatch.setattr(settlement, "_RawLoader", _RawLoader)
+        monkeypatch.setattr(settlement, "CORE_SCHEMA", settlement.CORE_SCHEMA + (
+            "ALTER TABLE fongniao_raw.raw_orders ADD COLUMN source_document JSONB;"
+        ))
+        self.driver, self.monkeypatch, self.evidence = driver, monkeypatch, evidence
+        self.plane = plane = settlement.Plane(database, monkeypatch)
+        self.source = MongoSource(plane.config, database=_Database(orders=plane.orders))
+        self.active: dict[str, list[dict[str, Any]]] = {}
+        self.tags: list[str] = []
+        self.ids = [self._order(offset) for offset in range(12)]
+        self.first = plane.historical_run(_window(0, 3), days_ago=12, **LEGACY)
+        self.failed = plane.historical_run(_window(4, 8), days_ago=10, limit=3, **FAILED)
+        self.last = plane.historical_run(_window(8, 11), days_ago=9, **LEGACY)
+        self.deleted = self.ids[5:7]
+        for name, value in {
+            "PROJECTED_RUN": self.failed, "PROJECTED_RECORDS": 3, "STRANDED_RUNS": (self.failed,),
+            "EVIDENCE_DIR": evidence, "_configure": lambda: None, "_connect": plane.connect,
+            "_source": lambda: self.source, "_github": self.github,
+        }.items():
+            monkeypatch.setattr(driver, name, value)
+
+        def step(number: int, kind: str, first: int, end: int, settles: str) -> dict[str, Any]:
+            return {"step": number, "kind": kind, "start": str(_at(first).date()),
+                    "end": str(_at(end).date()), "settles": [settles]}
+
+        self.publish("reread-plan.json", {
+            "steps": [
+                step(1, "reread", 0, 4, "2026-01-01__2026-01-04"),
+                step(2, "approved_settlement", 4, 8, self.failed),
+                step(3, "reread", 8, 12, "2026-01-09__2026-01-12"),
+            ],
+            "day_proofs": [{"kind": "daily_proof", "start": "2026-01-09T16:00:00Z",
+                            "end": "2026-01-11T16:00:00Z"}],
+        })
+        self.publish("d665-orders-missing-from-source.json",
+                     {"run_id": self.failed, "source_ids": self.deleted})
+
+    def _order(self, offset: int) -> str:
+        order = f"{PLACE}-ORD-{_at(offset):%Y%m%d}-1"
+        self.plane.orders.documents[order] = {
+            "_id": order, "id": order, "orderId": order, "merchant": {"_id": self.driver.MERCHANT},
+            "place": {"_id": PLACE}, "state": "TRADE_SUCCESS", "amount": 100.0 + offset / 4,
+            "currency": "TWD", "payment": {"payGateway": "linepay", "currency": "TWD"},
+            "createdAt": _at(offset, 2), "updatedAt": _at(offset, 3),
+        }
+        return order
+
+    def publish(self, name: str, document: dict[str, Any]) -> None:
+        payload = json.dumps(document).encode()
+        (self.evidence / name).write_bytes(payload)
+        self.monkeypatch.setitem(self.driver.PINNED, name, hashlib.sha256(payload).hexdigest())
+
+    def github(self, path: str) -> Any:
+        if path.startswith("git/"):
+            return [{"ref": f"refs/tags/{tag}"} for tag in self.tags]
+        return {"workflow_runs": self.active.get(path.split("/")[2], [])}
+
+    def delete_source(self) -> None:
+        for order in self.deleted:
+            del self.plane.orders.documents[order]
+
+    def runs(self) -> list[tuple[Any, ...]]:
+        return self.plane.sql(
+            "SELECT run_id::text, status FROM data_plane.ingestion_runs ORDER BY started_at"
+        )
+
+    def operate(self, operation: str, capsys: Any, scope: str = "", **inputs: str) -> tuple[int, str]:
+        first, _, last = scope.partition("-")
+        confirm = f"WRITE-DEV-SIMULATED-ORDERS {operation} {scope}".strip()
+        values = APPROVAL | {"CONFIRM": confirm, "FROM_STEP": first, "TO_STEP": last} | inputs
+        return invoke(self.driver, self.monkeypatch, capsys, operation, values)
+
+
+def invoke(
+    driver: Any, monkeypatch: Any, capsys: Any, operation: str, values: dict[str, str]
+) -> tuple[int, str]:
+    capsys.readouterr()
+    with monkeypatch.context() as patch:
+        for name, value in ({"OPERATION": operation, "RECOVER_RUN_ID": ""} | values).items():
+            patch.setenv(name, value)
+        patch.setattr(sys, "stdout", sys.stdout)
+        patch.setattr(sys, "stderr", sys.stderr)
+        code = driver.main()
+    captured = capsys.readouterr()
+    return code, captured.out + captured.err
+
+
+@pytest.fixture
+def dev(driver, intake_blank_db, monkeypatch, tmp_path) -> Dev:
+    return Dev(driver, intake_blank_db, monkeypatch, tmp_path)
+
+
+# ------------------------------------------------------------------------ restore
+
+
+def test_restore_inserts_exactly_the_deleted_orders_once(dev: Dev, capsys) -> None:
+    complete = dict(dev.plane.orders.documents)
+    dev.delete_source()
+    remaining = dict(dev.plane.orders.documents)
+    code, output = dev.operate("check", capsys)
+    assert code == 0 and "source orders to restore" in output
+    assert dev.plane.orders.documents == remaining
+
+    before = dev.runs(), dev.plane.clocks(), dev.plane.lineage()
+    code, output = dev.operate("restore", capsys)
+    assert code == 0, output
+    assert "restored 2 orders and read them back" in output
+    assert dev.plane.orders.documents == complete
+    assert isinstance(dev.plane.orders.documents[dev.deleted[0]]["createdAt"], datetime)
+    assert (dev.runs(), dev.plane.clocks(), dev.plane.lineage()) == before
+    for part in ("unsettled", "original_runs", "order_clocks", "approvals"):
+        assert f"SECTION6 before restore {part}" in output
+        assert f"SECTION6 after restore {part}" in output
+
+    code, output = dev.operate("restore", capsys)
+    assert code == 0 and "already restored; nothing written" in output
+    assert dev.plane.orders.documents == complete
+
+
+def test_restore_writes_nothing_when_any_precondition_differs(dev: Dev, capsys) -> None:
+    dev.delete_source()
+    remaining = dict(dev.plane.orders.documents)
+
+    def refused(message: str) -> None:
+        code, output = dev.operate("restore", capsys)
+        assert code == 1 and message in output, output
+        assert dev.plane.orders.documents == remaining
+
+    # One more order of the run is gone than was reviewed, then one fewer.
+    extra = remaining.pop(dev.ids[4])
+    del dev.plane.orders.documents[dev.ids[4]]
+    refused("not the reviewed list: 3 missing")
+    remaining[dev.ids[4]] = dev.plane.orders.documents[dev.ids[4]] = extra
+    dev.publish("d665-orders-missing-from-source.json",
+                {"run_id": dev.failed, "source_ids": [*dev.deleted, dev.ids[9]]})
+    refused("not the reviewed list: 2 missing")
+    dev.publish("d665-orders-missing-from-source.json",
+                {"run_id": dev.failed, "source_ids": dev.deleted})
+    (dev.evidence / "d665-orders-missing-from-source.json").write_text("{}")
+    refused("not the reviewed version")
+    dev.publish("d665-orders-missing-from-source.json",
+                {"run_id": dev.failed, "source_ids": dev.deleted})
+
+    # One of the two stored documents no longer reproduces its content hash.
+    change = (
+        "UPDATE fongniao_raw.raw_orders SET source_document = "
+        "jsonb_set(source_document, %s::text[], %s::jsonb) WHERE source_document->>'_id' = %s"
+    )
+    dev.plane.sql(change, ["amount"], "1", dev.deleted[1])
+    refused("does not reproduce its recorded content_sha256")
+    dev.plane.sql(change, ["merchant", "_id"], '"ODP-DEMO-FONGNIAO-001"', dev.deleted[1])
+    refused("does not belong to the simulated merchant")
+    # An order still present in the source has other content than the run read.
+    kept = dev.plane.orders.documents[dev.ids[4]]
+    remaining[dev.ids[4]] = dev.plane.orders.documents[dev.ids[4]] = kept | {"amount": 1.0}
+    dev.plane.sql(change, ["merchant", "_id"], json.dumps(dev.driver.MERCHANT), dev.deleted[1])
+    dev.plane.sql(change, ["amount"], "101.5", dev.deleted[1])
+    refused("source orders differ from the run")
+
+
+# ------------------------------------------------------------------------- reread
+
+
+def test_plan_runs_in_order_resumes_and_skips_completed_steps(dev: Dev, capsys) -> None:
+    plane = dev.plane
+    original, clocks = plane.runs(dev.failed), plane.clocks()
+    assert plane.unsettled() == {dev.first, dev.failed, dev.last}
+    code, output = dev.operate("reread", capsys, "2-3")
+    assert code == 1 and "start at step 1" in output
+
+    dev.delete_source()
+    code, output = dev.operate("reread", capsys, "1-3")
+    assert code == 1 and "restore the deleted source orders first" in output
+    assert plane.unsettled() == {dev.failed, dev.last}  # step 1 done, step 2 never started
+    assert dev.operate("restore", capsys)[0] == 0
+
+    code, output = dev.operate("reread", capsys, "1-2")
+    assert code == 0, output
+    assert 'SKIP step 1 {"reason": "already complete"}' in output
+    assert "START step 1" not in output and "DONE step 2" in output
+    assert plane.unsettled() == {dev.last}
+    assert plane.approvals() == [(dev.failed,)]
+
+    code, output = dev.operate("reread", capsys, "3-4")
+    assert code == 0, output
+    assert output.index("DONE step 3") < output.index("START step 4")
+    assert "GEOGRAPHIC DAYS" in output
+    assert plane.unsettled() == set()
+    # Taipei business days, never the UTC day windows that share a legacy label.
+    assert plane.sql(
+        "SELECT partition_key, window_start FROM data_plane.ingestion_runs "
+        "WHERE partition_key LIKE '%%@%%' ORDER BY 1", *(),
+    ) == [(f"2026-01-{day}@Asia/Taipei", datetime(2026, 1, day - 1, 16, tzinfo=UTC))
+          for day in (10, 11)]
+    assert plane.runs(dev.failed) == original
+    assert {key: value for key, value in plane.clocks().items() if key in clocks} == clocks
+
+    finished = dev.runs()
+    code, output = dev.operate("reread", capsys, "1-4")
+    assert code == 0 and "START" not in output
+    assert dev.runs() == finished
+    code, output = dev.operate("check", capsys)
+    assert code == 0 and '"complete": [1, 2, 3, 4], "next_step": null' in output
+
+
+@pytest.mark.parametrize(
+    ("failure", "result"),
+    [(ConnectionError(f"lost {RAW_DB_URL} for {SECRET}"), "RESULT: FAILED"),
+     (KeyboardInterrupt(), "RESULT: CANCELLED")],
+    ids=["error", "cancelled"],
+)
+def test_a_failed_step_stops_the_plan_and_can_be_resumed(dev: Dev, capsys, failure, result) -> None:
+    loader = dev.plane.runner._raw_loader
+    assert dev.operate("reread", capsys, "1-1")[0] == 0
+    loader.failure = failure
+    code, output = dev.operate("reread", capsys, "2-4")
+    assert code == 1 and result in output
+    assert "START step 3" not in output
+    assert SECRET not in output and "SIMULATED%20p" not in output and "10.0.0.9" not in output
+    assert dev.runs()[-1][1] == "FAILED"
+    assert dev.plane.approvals() == []
+
+    loader.failure = None
+    code, output = dev.operate("reread", capsys, "2-4")
+    assert code == 0, output
+    assert dev.plane.unsettled() == set()
+
+
+def _killed(dev: Dev, first: int, end: int) -> str:
+    """A reread whose runner vanished: nothing could mark its run as failed."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(dev.plane.store, "fail_run", lambda *_args, **_kwargs: None)
+        dev.plane.runner._raw_loader.failure = ConnectionError("runner lost")
+        with pytest.raises(ConnectionError):
+            dev.plane.cli(first, end)
+    dev.plane.runner._raw_loader.failure = None
+    return dev.runs()[-1][0]
+
+
+@pytest.mark.parametrize(("step", "window"), [(1, (0, 4)), (2, (4, 8))], ids=["plain", "approved"])
+def test_a_killed_reread_needs_an_approved_recovery(dev: Dev, capsys, step, window) -> None:
+    if step == 2:
+        assert dev.operate("reread", capsys, "1-1")[0] == 0
+    killed = _killed(dev, *window)
+    scope = f"{step}-{step}"
+    code, output = dev.operate("reread", capsys, scope)
+    assert code == 1 and "started in the last 24 hours" in output
+    dev.plane.sql(
+        "UPDATE data_plane.ingestion_runs SET started_at = started_at - interval '25 hours' "
+        "WHERE run_id = %s", killed,
+    )
+    code, output = dev.operate("reread", capsys, scope)
+    assert code == 1 and f"set RECOVER_RUN_ID to {killed}" in output
+    code, output = dev.operate("reread", capsys, scope, RECOVER_RUN_ID=dev.last)
+    assert code == 1 and "not an unsettled failed reread of this step" in output
+
+    code, output = dev.operate("reread", capsys, scope, RECOVER_RUN_ID=killed)
+    assert code == 0, output
+    assert killed not in dev.plane.unsettled()
+    assert {row[0] for row in dev.plane.approvals()} == {killed} | ({dev.failed} if step == 2 else set())
+    code, output = dev.operate("reread", capsys, f"{step}-4")
+    assert code == 0 and f"SKIP step {step}" in output
+    assert dev.plane.unsettled() == set()
+
+
+def test_any_section_6_difference_fails_the_step(dev: Dev, capsys) -> None:
+    load = dev.plane.runner._raw_loader.load
+
+    def tampering(*args: Any) -> Any:
+        dev.plane.sql("UPDATE core.transactions SET ingested_at = now() WHERE source_transaction_id = %s",
+                      dev.ids[9])
+        dev.plane.sql("UPDATE data_plane.ingestion_runs SET error_message = 'x' WHERE run_id = %s",
+                      dev.failed)
+        return load(*args)
+
+    dev.plane.runner._raw_loader.load = tampering
+    code, output = dev.operate("reread", capsys, "1-3")
+    assert code == 1 and "step 1 failed; no later step was started" in output
+    diff = json.loads(output.split("SECTION6 diff step 1 ", 1)[1].splitlines()[0])
+    assert {name: entry["count"] for name, entry in diff.items()} == {
+        "new_unsettled_runs": 0, "targets_still_unsettled": 0, "original_runs_changed": 1,
+        "order_clocks_changed": 1, "approvals_changed": 0,
+    }
+
+
+def test_other_jobs_the_stop_tag_and_the_time_budget_hold_steps_back(dev: Dev, capsys) -> None:
+    before = dev.runs()
+
+    def held(message: str, code: int) -> None:
+        actual, output = dev.operate("reread", capsys, "1-3")
+        assert actual == code and message in output, output
+        assert dev.runs() == before
+
+    waiting = {"id": 2, "status": "pending"}
+    dev.active = {"seed-dev-orders-daily.yml": [waiting, {"id": 3, "status": "completed"}]}
+    held("PAUSED next_step=1 (the daily feed is waiting", 0)
+    dev.active = {"seed-dev-orders-history-chunks.yml": [waiting]}
+    held("other jobs are active", 1)
+    dev.active, dev.tags = {}, [dev.driver.STOP_TAG]
+    held("PAUSED next_step=1 (stop tag", 0)
+    dev.tags = [f"{dev.driver.STOP_TAG}-old"]
+    dev.monkeypatch.setattr(dev.driver, "BUDGET_SECONDS", 60)
+    held("PAUSED next_step=1 (the next step would not end", 0)
+    dev.monkeypatch.setattr(dev.driver, "MAX_STEP_ROWS", 3)
+    held("4 orders exceed 3 in one transaction", 1)
+
+
+# ------------------------------------------------------- inputs, output and workflow
+
+
+@pytest.fixture
+def isolated(driver, monkeypatch) -> Any:
+    """Any connection attempt fails the test; the real pinned files are used."""
+    def forbidden(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("connected before the inputs were checked")
+
+    for name in ("_connect", "_source", "_github", "_configure"):
+        monkeypatch.setattr(driver, name, forbidden)
+    monkeypatch.setattr(driver, "EVIDENCE_DIR", ROOT / driver.EVIDENCE_DIR)
+    return driver
+
+
+@pytest.mark.parametrize("operation", ["restore", "reread", "gate"])
+def test_writes_are_refused_before_any_access_without_explicit_approval(
+    isolated, monkeypatch, capsys, operation
+) -> None:
+    valid = APPROVAL | {
+        "REQUESTED_OPERATION": "reread", "FROM_STEP": "1", "TO_STEP": "2",
+        "CONFIRM": "WRITE-DEV-SIMULATED-ORDERS " + ("restore" if operation == "restore" else "reread 1-2"),
+    }
+
+    def output(**changes: str) -> str:
+        code, text = invoke(isolated, monkeypatch, capsys, operation, valid | changes)
+        assert code == 1
+        return text
+
+    for name in APPROVAL:
+        assert f"missing approval inputs: {name}" in output(**{name: " "})
+    assert "CONFIRM must be exactly" in output(CONFIRM="yes")
+    assert "https URL" in output(SETTLEMENT_EVIDENCE="approved in chat")
+    assert "timezone aware" in output(SETTLEMENT_APPROVED_AT="2026-01-01T10:00:00")
+    assert "in the future" in output(SETTLEMENT_APPROVED_AT="2999-01-01T10:00:00Z")
+    assert "other than its recorder" in output(SETTLEMENT_RECORDED_BY=" Approver ")
+    if operation != "restore":
+        assert "plan steps 1..58" in output(TO_STEP="59")
+        assert "exactly one step" in output(RECOVER_RUN_ID=isolated.PROJECTED_RUN)
+    # Complete inputs get past the check, to the first access.
+    assert "connected before" in output()
+
+
+def test_gate_refuses_while_any_other_order_job_is_active(isolated, monkeypatch, capsys) -> None:
+    active: dict[str, list[dict[str, Any]]] = {}
+
+    def github(path: str) -> Any:
+        return [] if path.startswith("git/") else {"workflow_runs": active.get(path.split("/")[2], [])}
+
+    monkeypatch.setattr(isolated, "_github", github)
+    values = {"REQUESTED_OPERATION": "check"}
+    own = isolated.OWN_WORKFLOW
+    active[own] = [{"id": 1, "status": "in_progress"}]  # this very run
+    assert invoke(isolated, monkeypatch, capsys, "gate", values)[0] == 0
+    for workflow in (*isolated.GROUPED_LOADERS, *isolated.UNGROUPED_LOADERS, own):
+        assert (ROOT / ".github/workflows" / workflow).is_file()
+        active = {workflow: [{"id": 2, "status": "pending"}]}
+        code, output = invoke(isolated, monkeypatch, capsys, "gate", values)
+        assert code == 1 and workflow in output
+
+
+def test_configuration_and_redaction(driver, monkeypatch) -> None:
+    import os
+
+    monkeypatch.setattr(os, "environ", dict(os.environ) | {
+        "CLOUD_SQL_INSTANCE": "simulated:region:dev",
+        "ODP_DATA_MONGO_URI": "mongodb+srv://seed:m0ngo%21@cluster.example.invalid/x",
+    })
+    driver._configure()
+    assert os.environ["ODP_DATA_BATCH_SIZE"] == "20000"
+    text = driver.redact(
+        f"{os.environ['ODP_DATA_POSTGRES_DSN']} {RAW_DB_URL} {SECRET} "
+        f"{os.environ['ODP_DATA_MONGO_URI']} m0ngo! mongodb://a:b@h/x step 1"
+    )
+    for secret in (SECRET, "SIMULATED%20p", "m0ngo", "cluster.example", "a:b"):
+        assert secret not in text
+    assert text.endswith("step 1")
+
+
+def test_merging_registers_the_workflow_without_reaching_dev() -> None:
+    added = {str(path.relative_to(ROOT)) for path in (DRIVER, WORKFLOW, Path(__file__))}
+    for path in (ROOT / ".github/workflows").glob("*.yml"):
+        document = yaml.safe_load(path.read_text())
+        push = (document[True] or {}).get("push") if isinstance(document[True], dict) else None
+        if path == WORKFLOW or not push or "seed-dev-data-backfill" not in push.get("branches", []):
+            continue
+        assert push["paths"] and not added & set(push["paths"]), path.name
+
+    text = WORKFLOW.read_text()
+    document = yaml.safe_load(text)
+    jobs = document["jobs"]
+    on_push = [name for name, job in jobs.items() if "workflow_dispatch" not in job.get("if", "")
+               and "needs" not in job]
+    assert on_push == ["offline-check"]
+    offline = json.dumps(jobs["offline-check"])
+    assert not any(word in offline for word in ("environment", "secrets.", "vars.", "gcloud", "id-token"))
+    assert document["permissions"] == {"contents": "read"}
+    assert jobs["run"]["needs"] == "gate" and jobs["run"]["environment"] == "dev"
+    daily = yaml.safe_load((WORKFLOW.parent / "seed-dev-orders-daily.yml").read_text())
+    assert daily["concurrency"] == {"group": "seed-dev-orders-daily", "cancel-in-progress": False}
+    assert jobs["run"]["concurrency"] == {
+        "group": "${{ needs.gate.result == 'success' && 'seed-dev-orders-daily' || "
+                 "format('seed-dev-orders-reread-skipped-{0}', github.run_id) }}",
+        "cancel-in-progress": False,
+    }
+    assert "concurrency" not in jobs["gate"] and "concurrency" not in document
+    inputs = document[True]["workflow_dispatch"]["inputs"]
+    assert [name for name, value in inputs.items() if "default" in value] == ["operation"]
+    assert inputs["operation"]["default"] == "check"
+    assert "actor" not in text and jobs["run"]["env"]["ODP_DATA_BATCH_SIZE"] == "20000"
+
+
+def test_reviewed_plan_uses_taipei_days_and_fits_the_limits(isolated) -> None:
+    plan = isolated.load_plan()
+    raw = json.loads((isolated.EVIDENCE_DIR / "reread-plan.json").read_text())
+    assert len(plan) == 58 and len(isolated.missing_orders()) == 145
+    assert [step.settles[0] for step in plan if step.kind == "approved_settlement"] == [
+        isolated.PROJECTED_RUN, isolated.STRANDED_RUNS[3], isolated.STRANDED_RUNS[0],
+        isolated.STRANDED_RUNS[1], isolated.STRANDED_RUNS[2],
+    ]
+    for step, source in zip(plan, raw["steps"], strict=False):
+        assert 1 <= step.days <= 31 and source["estimated_rows"] <= isolated.MAX_STEP_ROWS
+        assert source["estimated_rows"] * isolated.SECONDS_PER_ROW < isolated.BUDGET_SECONDS
+    for start, end in isolated.proof_days(plan[-1]):
+        window = BackfillWindow(start, end, "x").with_orders_business_day_key()
+        assert window.partition_key.endswith("@Asia/Taipei")
+        assert end - start == timedelta(days=1)

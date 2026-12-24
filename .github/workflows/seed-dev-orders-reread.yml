@@ -1,0 +1,211 @@
+name: seed-dev-orders-reread
+
+# Dev only, SIMULATED data: restore the 145 deleted source orders of run
+# d665b471 and run the reviewed reread/settlement plan in bounded batches.
+# Runbook: docs/evidence/runtime/ODP-DEV-ORDER-RUN-SETTLEMENT-261223 (dev branch).
+#
+# A push only runs offline-check, which has no environment, credentials or
+# connection. It also registers this file with GitHub, after which it can be
+# dispatched although it is not on the default branch:
+#   gh workflow run seed-dev-orders-reread.yml --ref seed-dev-data-backfill ...
+# Every write is a separate manual dispatch with a typed confirmation.
+on:
+  push:
+    branches: [seed-dev-data-backfill]
+    paths:
+      - .github/workflows/seed-dev-orders-reread.yml
+      - .github/scripts/seed_dev_orders_reread_driver.py
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: check (read-only), restore (writes sample Mongo), reread (writes dev database)
+        type: choice
+        required: true
+        default: check
+        options: [check, restore, reread]
+      from_step:
+        description: 'reread: first plan step (1-57; 58 = day proofs)'
+        required: false
+      to_step:
+        description: 'reread: last plan step'
+        required: false
+      confirm:
+        description: '"WRITE-DEV-SIMULATED-ORDERS restore" or "WRITE-DEV-SIMULATED-ORDERS reread <from>-<to>"'
+        required: false
+      settlement_approved_by:
+        description: 'Writes: who approved (this log is public)'
+        required: false
+      settlement_approved_at:
+        description: 'Writes: approval time with UTC offset, e.g. 2026-12-25T10:00:00+08:00'
+        required: false
+      settlement_reason:
+        description: 'Writes: reason'
+        required: false
+      settlement_evidence:
+        description: 'Writes: https URL of the approval record'
+        required: false
+      settlement_recorded_by:
+        description: 'Writes: operator; must differ from the approver'
+        required: false
+      recover_run_id:
+        description: 'reread, one step only: reread run left RUNNING/FAILED by a killed job'
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  offline-check:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Use the reviewed plan from dev
+        run: |
+          set -euo pipefail
+          git fetch --depth=1 origin dev
+          git checkout FETCH_HEAD -- docs/evidence/runtime/ODP-DEV-ORDER-RUN-SETTLEMENT-261223
+      - name: Verify the pinned plan (no connection)
+        run: OPERATION=offline python3 .github/scripts/seed_dev_orders_reread_driver.py
+
+  # Runs outside the concurrency group: joining it while a daily feed is pending
+  # would cancel that feed. For the same reason one dispatch has one write job.
+  gate:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/seed-dev-data-backfill'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Use dev data-platform code and the reviewed plan
+        run: |
+          set -euo pipefail
+          git fetch --depth=1 origin dev
+          git checkout FETCH_HEAD -- apps modules shared packages pipelines services models product_ops solver infra/vendor pyproject.toml uv.lock docs/evidence/runtime/ODP-DEV-ORDER-RUN-SETTLEMENT-261223
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install project env
+        env:
+          UV_PYTHON: '3.12'
+        run: |
+          set -euo pipefail
+          pip install uv
+          uv sync --frozen
+      - name: Check inputs and that no other orders load is active
+        env:
+          OPERATION: gate
+          REQUESTED_OPERATION: ${{ inputs.operation }}
+          FROM_STEP: ${{ inputs.from_step }}
+          TO_STEP: ${{ inputs.to_step }}
+          CONFIRM: ${{ inputs.confirm }}
+          SETTLEMENT_APPROVED_BY: ${{ inputs.settlement_approved_by }}
+          SETTLEMENT_APPROVED_AT: ${{ inputs.settlement_approved_at }}
+          SETTLEMENT_REASON: ${{ inputs.settlement_reason }}
+          SETTLEMENT_EVIDENCE: ${{ inputs.settlement_evidence }}
+          SETTLEMENT_RECORDED_BY: ${{ inputs.settlement_recorded_by }}
+          RECOVER_RUN_ID: ${{ inputs.recover_run_id }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: PYTHONPATH="${GITHUB_WORKSPACE}" .venv/bin/python .github/scripts/seed_dev_orders_reread_driver.py
+
+  run:
+    needs: gate
+    runs-on: ubuntu-latest
+    # The driver starts no step it expects to end after 270 minutes.
+    timeout-minutes: 340
+    environment: dev
+    concurrency:
+      # The daily feed's group: GitHub then never runs both at once. A feed that
+      # arrives meanwhile waits, and the driver yields to it after the current step.
+      # A skipped job (push, or a refused gate) never names that group.
+      group: ${{ needs.gate.result == 'success' && 'seed-dev-orders-daily' || format('seed-dev-orders-reread-skipped-{0}', github.run_id) }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    env:
+      GCP_PROJECT: ${{ vars.GCP_PROJECT_ID }}
+      CLOUD_SQL_INSTANCE: ${{ vars.GCP_CLOUD_SQL_INSTANCE }}
+      DB_URL_SECRET: ${{ vars.ODAY_DATABASE_URL_SECRET }}
+      ODP_DATA_BATCH_SIZE: '20000'
+      DO_NOT_TRACK: '1'
+      DLT__RUNTIME__DLTHUB_TELEMETRY: 'false'
+      DLT__RUNTIME__LOG_LEVEL: 'WARNING'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Use dev data-platform code and the reviewed plan, keep seed tooling
+        run: |
+          set -euo pipefail
+          git fetch --depth=1 origin dev
+          git checkout FETCH_HEAD -- apps modules shared packages pipelines services models product_ops solver infra/vendor pyproject.toml uv.lock docs/evidence/runtime/ODP-DEV-ORDER-RUN-SETTLEMENT-261223
+          git checkout HEAD -- product_ops/data_platform/synthetic_source.py product_ops/data_platform/seed_sample_mongo.py
+          echo "dev code at $(git rev-parse FETCH_HEAD)"
+
+      - name: Authenticate to GCP (WIF)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install project env (root deps) + Mongo deps
+        env:
+          UV_PYTHON: '3.12'
+        run: |
+          set -euo pipefail
+          pip install uv
+          uv sync --frozen
+          uv pip install 'pymongo>=4.10,<5' dnspython
+
+      - name: Start Cloud SQL Auth Proxy
+        run: |
+          set -euo pipefail
+          curl -sSL -o cloud-sql-proxy \
+            https://storage.googleapis.com/cloud-sql-connectors/cloud-sql-proxy/v2.14.1/cloud-sql-proxy.linux.amd64
+          chmod +x cloud-sql-proxy
+          ./cloud-sql-proxy --port 5432 "${CLOUD_SQL_INSTANCE}" &
+          for i in $(seq 1 30); do
+            if (echo > /dev/tcp/127.0.0.1/5432) >/dev/null 2>&1; then
+              echo "Cloud SQL proxy is up"; break
+            fi
+            sleep 1
+          done
+
+      - name: Run the requested operation
+        env:
+          OPERATION: ${{ inputs.operation }}
+          FROM_STEP: ${{ inputs.from_step }}
+          TO_STEP: ${{ inputs.to_step }}
+          CONFIRM: ${{ inputs.confirm }}
+          SETTLEMENT_APPROVED_BY: ${{ inputs.settlement_approved_by }}
+          SETTLEMENT_APPROVED_AT: ${{ inputs.settlement_approved_at }}
+          SETTLEMENT_REASON: ${{ inputs.settlement_reason }}
+          SETTLEMENT_EVIDENCE: ${{ inputs.settlement_evidence }}
+          SETTLEMENT_RECORDED_BY: ${{ inputs.settlement_recorded_by }}
+          RECOVER_RUN_ID: ${{ inputs.recover_run_id }}
+          GITHUB_TOKEN: ${{ github.token }}
+          ODP_DATA_MONGO_URI: ${{ secrets.ODP_DATA_MONGO_URI }}
+        run: |
+          set -euo pipefail
+          RAW_DB_URL="$(gcloud secrets versions access latest \
+            --secret="${DB_URL_SECRET%%:*}" --project="${GCP_PROJECT}")"
+          echo "::add-mask::${RAW_DB_URL}"
+          export RAW_DB_URL PYTHONPATH="${GITHUB_WORKSPACE}"
+          # exec: a cancelled job must reach the driver, which then closes its run.
+          exec .venv/bin/python .github/scripts/seed_dev_orders_reread_driver.py

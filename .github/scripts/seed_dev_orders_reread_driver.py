@@ -1,0 +1,809 @@
+"""Dev-only operator tool for the stranded SIMULATED orders runs.
+
+Runbook (dev branch): docs/evidence/runtime/ODP-DEV-ORDER-RUN-SETTLEMENT-261223.
+It only sequences what already exists: every reread, settlement and day proof is
+one call of ``product_ops.data_platform.backfill``, and whether a run is settled
+is read from ``model_ready.order_run_settlements``. Nothing is decided here.
+
+OPERATION:
+  offline  verify the pinned plan and order list; no credentials, no connection
+  gate     check inputs and that no other orders load is active (GitHub API only)
+  check    read-only: source gap of d665b471, plan progress, runbook section 6
+  restore  insert the 145 orders deleted from the sample source after d665b471
+  reread   run plan steps FROM_STEP..TO_STEP in order (last step: day proofs)
+
+``restore`` and ``reread`` need CONFIRM and all five approval values typed by the
+operator; they are checked before any read and never derived or defaulted.
+Section 6 is read before and after every write, and any difference fails the job.
+
+Env: RAW_DB_URL, CLOUD_SQL_INSTANCE, ODP_DATA_MONGO_URI, GITHUB_TOKEN,
+GITHUB_REPOSITORY, GITHUB_RUN_ID. Secrets are redacted from all output.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import signal
+import sys
+import time
+import urllib.parse
+import urllib.request
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+EVIDENCE_DIR = Path("docs/evidence/runtime/ODP-DEV-ORDER-RUN-SETTLEMENT-261223")
+# An approval covers this exact plan and list; a changed file needs a new review.
+PINNED = {
+    "reread-plan.json": "d189ed9c7fcb8311d1881ebe39d3bc9e751067692b16e60415d2e07a391a2001",
+    "d665-orders-missing-from-source.json": (
+        "c4f37e88ff5aa8943533b06e6f0904ee64c9568077089c003c297f41e2c7565f"
+    ),
+}
+MERCHANT = "ODP-DEMO-SITESCORE-001"
+PROJECTED_RUN = "d665b471-3585-43d1-bf11-b40ffe5d6292"
+PROJECTED_RECORDS = 4190
+STRANDED_RUNS = (
+    "9903ec60-76d5-464c-a939-b1ea1b45dd3b",
+    "a6a6ee0e-7a60-42d8-abe3-b4311658496d",
+    "4d1e4c36-fa3d-47fa-806c-c932117e5a8b",
+    "80c261e1-7dc6-49e8-b42d-6314527d5c56",
+    PROJECTED_RUN,
+)
+APPROVAL_INPUTS = (
+    "SETTLEMENT_APPROVED_BY",
+    "SETTLEMENT_APPROVED_AT",
+    "SETTLEMENT_REASON",
+    "SETTLEMENT_EVIDENCE",
+    "SETTLEMENT_RECORDED_BY",
+)
+CONFIRM_PREFIX = "WRITE-DEV-SIMULATED-ORDERS"
+
+# A step must fit one source batch: a cursor idle for longer than 10 minutes
+# between batches is dropped by Mongo (that is what stranded d665b471).
+BATCH_SIZE = 20_000
+# One batch is one transaction holding two advisory locks per order. PostgreSQL
+# with max_connections=100 ran out of lock memory between 12,800 and 13,200.
+MAX_STEP_ROWS = 6_000
+# Observed 1.3-1.8 s per order from GitHub runners. The longest seed job that
+# kept its credentials so far ran 4h37m, so no step may be expected to end later.
+SECONDS_PER_ROW, STEP_OVERHEAD_SECONDS, BUDGET_SECONDS = 1.8, 180, 270 * 60
+
+STOP_TAG = "seed-dev-orders-reread-stop"
+# These share this job's concurrency group, so GitHub keeps them from overlapping.
+GROUPED_LOADERS = ("seed-dev-orders-daily.yml", "seed-dev-orders-gapfill.yml")
+# These do not: other orders loaders, and the Forecast inventory whose heavy
+# view queries must not compete with this job for the 1 vCPU dev database.
+UNGROUPED_LOADERS = (
+    "seed-dev-orders-history-chunks.yml",
+    "seed-dev-orders.yml",
+    "seed-dev-data.yml",
+    "seed-dev-sitescore-tenant.yml",
+    "seed-dev-forecast-train.yml",
+)
+OWN_WORKFLOW = "seed-dev-orders-reread.yml"
+
+
+class Refused(RuntimeError):
+    """A precondition or check failed; nothing further may be written."""
+
+
+# --------------------------------------------------------------------------- output
+
+
+def _secrets() -> list[str]:
+    found: set[str] = set()
+    for name in ("RAW_DB_URL", "ODP_DATA_MONGO_URI", "ODP_DATA_POSTGRES_DSN", "GITHUB_TOKEN"):
+        value = os.environ.get(name, "").strip()
+        if not value:
+            continue
+        found.add(value)
+        password = urllib.parse.urlparse(value).password if "://" in value else None
+        if password:
+            plain = urllib.parse.unquote(password)
+            found |= {password, plain, urllib.parse.quote(plain, safe="")}
+    return sorted(found, key=len, reverse=True)
+
+
+def redact(text: str) -> str:
+    for secret in _secrets():
+        text = text.replace(secret, "***")
+    return re.sub(r"\b(postgres(?:ql)?|mongodb(?:\+srv)?)://[^\s'\"]+", r"\1://***", text)
+
+
+class _RedactedStream:
+    """Also covers dlt and driver messages that do not go through say()."""
+
+    def __init__(self, stream: Any) -> None:
+        self._stream = stream
+
+    def write(self, text: str) -> int:
+        self._stream.write(redact(text))
+        return len(text)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+
+def say(label: str, **values: Any) -> None:
+    detail = json.dumps(values, ensure_ascii=False, default=str) if values else ""
+    print(redact(f"{label} {detail}".rstrip()), flush=True)
+
+
+# --------------------------------------------------------------------- pinned inputs
+
+
+def _pinned(name: str) -> dict[str, Any]:
+    payload = (EVIDENCE_DIR / name).read_bytes()
+    if hashlib.sha256(payload).hexdigest() != PINNED[name]:
+        raise Refused(f"{name} is not the reviewed version")
+    return json.loads(payload)
+
+
+def missing_orders() -> list[str]:
+    document = _pinned("d665-orders-missing-from-source.json")
+    if document["run_id"] != PROJECTED_RUN:
+        raise Refused("The order list belongs to another run")
+    return document["source_ids"]
+
+
+@dataclass(frozen=True)
+class Step:
+    number: int
+    kind: str  # reread | approved_settlement | daily_proof
+    start: datetime
+    end: datetime
+    settles: tuple[str, ...] = ()
+
+    @property
+    def days(self) -> int:
+        return (self.end - self.start).days
+
+
+def _utc(value: str) -> datetime:
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+
+
+def load_plan() -> list[Step]:
+    document = _pinned("reread-plan.json")
+    steps = [
+        Step(raw["step"], raw["kind"], _utc(raw["start"]), _utc(raw["end"]), tuple(raw["settles"]))
+        for raw in document["steps"]
+    ]
+    if [step.number for step in steps] != list(range(1, len(steps) + 1)):
+        raise Refused("The plan steps are not consecutive")
+    proof = next(raw for raw in document["day_proofs"] if raw["kind"] == "daily_proof")
+    return [*steps, Step(len(steps) + 1, "daily_proof", _utc(proof["start"]), _utc(proof["end"]))]
+
+
+# ------------------------------------------------------------------- operator inputs
+
+
+def _input(name: str) -> str:
+    return os.environ.get(name, "").strip()
+
+
+def step_range(plan: list[Step]) -> tuple[int, int]:
+    first, last = _input("FROM_STEP"), _input("TO_STEP")
+    if not (first.isdigit() and last.isdigit() and 1 <= int(first) <= int(last) <= len(plan)):
+        raise Refused(f"FROM_STEP and TO_STEP must name plan steps 1..{len(plan)}")
+    return int(first), int(last)
+
+
+def recover_run() -> str | None:
+    return _input("RECOVER_RUN_ID") or None
+
+
+def write_approval(operation: str, plan: list[Step]) -> Any:
+    """Validate everything a write needs, before any connection is opened."""
+    from apps.data_platform.contracts import OrderRunSettlementApproval
+
+    absent = [name for name in APPROVAL_INPUTS if not _input(name)]
+    if absent:
+        raise Refused(f"missing approval inputs: {', '.join(absent)}")
+    scope = operation
+    if operation == "reread":
+        first, last = step_range(plan)
+        scope = f"reread {first}-{last}"
+        if recover_run() and first != last:
+            raise Refused("RECOVER_RUN_ID needs exactly one step")
+    if _input("CONFIRM") != f"{CONFIRM_PREFIX} {scope}":
+        raise Refused(f"CONFIRM must be exactly: {CONFIRM_PREFIX} {scope}")
+    evidence = urllib.parse.urlparse(_input("SETTLEMENT_EVIDENCE"))
+    if evidence.scheme != "https" or not evidence.netloc:
+        raise Refused("SETTLEMENT_EVIDENCE must be an https URL")
+    try:
+        approved_at = datetime.fromisoformat(_input("SETTLEMENT_APPROVED_AT").replace("Z", "+00:00"))
+        # The CLI reads a time without an offset as UTC; here it must be explicit.
+        approval = OrderRunSettlementApproval(
+            run_id=recover_run() or PROJECTED_RUN,
+            reason=_input("SETTLEMENT_REASON"),
+            evidence_ref=_input("SETTLEMENT_EVIDENCE"),
+            approved_by=_input("SETTLEMENT_APPROVED_BY"),
+            approved_at=approved_at,
+            recorded_by=_input("SETTLEMENT_RECORDED_BY"),
+        )
+    except ValueError as exc:
+        raise Refused(f"invalid approval: {exc}") from exc
+    if approved_at > datetime.now(UTC):
+        raise Refused("SETTLEMENT_APPROVED_AT is in the future")
+    return approval
+
+
+# ---------------------------------------------------------------- other jobs (GitHub)
+
+
+def _github(path: str) -> Any:
+    request = urllib.request.Request(
+        f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/{path}",
+        headers={
+            "Authorization": f"Bearer {os.environ['GITHUB_TOKEN']}",
+            "Accept": "application/vnd.github+json",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:  # nosec B310 -- fixed https host
+        return json.load(response)
+
+
+def active_runs(workflows: Iterable[str]) -> list[str]:
+    own = os.environ.get("GITHUB_RUN_ID", "")
+    return [
+        f"{workflow} run {run['id']} ({run['status']})"
+        for workflow in workflows
+        for run in _github(f"actions/workflows/{workflow}/runs?per_page=30")["workflow_runs"]
+        if run["status"] != "completed" and str(run["id"]) != own
+    ]
+
+
+def stop_requested() -> bool:
+    refs = _github(f"git/matching-refs/tags/{STOP_TAG}")
+    return any(ref["ref"] == f"refs/tags/{STOP_TAG}" for ref in refs)
+
+
+def gate(operation: str) -> None:
+    """Run before the job joins the daily feed's concurrency group.
+
+    A group keeps one pending entry, and a newer one cancels it. Joining while a
+    daily feed waits would drop that feed, so nothing else may be active here.
+    """
+    if operation in {"restore", "reread"}:
+        write_approval(operation, load_plan())
+    elif operation != "check":
+        raise Refused(f"unknown operation {operation!r}")
+    busy = active_runs((*GROUPED_LOADERS, *UNGROUPED_LOADERS, OWN_WORKFLOW))
+    if busy:
+        raise Refused(f"other jobs are active, retry when they are done: {busy}")
+    if stop_requested():
+        raise Refused(f"the stop tag {STOP_TAG} is set; delete it to continue")
+    say("GATE OK", operation=operation)
+
+
+# --------------------------------------------------------------- section 6 of the runbook
+
+
+@dataclass(frozen=True)
+class State:
+    runs: dict[str, dict[str, Any]]
+    settled: frozenset[str]
+    proven: frozenset[tuple[datetime, datetime]]
+    originals: dict[str, str]
+    clocks: dict[str, tuple[Any, ...]]
+    approvals: dict[tuple[str, str], tuple[Any, ...]]
+
+    @property
+    def unsettled(self) -> list[str]:
+        return [run for run in self.runs if run not in self.settled]
+
+
+RUN_COLUMNS = "run_id::text, status, partition_key, window_start, window_end, started_at"
+APPROVAL_COLUMNS = (
+    "run_id::text, completion_run_id::text, run_status, reason, evidence_ref, approved_by, "
+    "approved_at, recorded_by, recorded_at, revoked_at"
+)
+
+
+def _connect() -> Any:
+    import psycopg
+
+    return psycopg.connect(os.environ["ODP_DATA_POSTGRES_DSN"], connect_timeout=30)
+
+
+def read_state(connect: Callable[[], Any]) -> State:
+    """One consistent read-only snapshot; the settlement view is evaluated once."""
+    with connect() as connection, connection.transaction():
+        connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+
+        def rows(sql: str, *params: Any) -> list[tuple[Any, ...]]:
+            return connection.execute(sql, params or None).fetchall()
+
+        if rows("SELECT to_regclass('model_ready.order_run_settlement_approvals')")[0][0] is None:
+            raise Refused("the settlement view is not installed; do runbook section 5 B first")
+        names = ("run_id", "status", "partition_key", "window_start", "window_end", "started_at")
+        runs = {row[0]: dict(zip(names, row, strict=True)) for row in rows(
+            f"SELECT {RUN_COLUMNS} FROM data_plane.ingestion_runs "  # nosec B608 -- constants
+            "WHERE source_kind = 'orders' ORDER BY started_at, run_id"
+        )}
+        settlements = rows(
+            "SELECT DISTINCT run_id::text, run_id = eof_run_id, window_start, window_end "
+            "FROM model_ready.order_run_settlements"
+        )
+        originals = {row[0]: hashlib.sha256(row[1].encode()).hexdigest() for row in rows(
+            "SELECT run_id::text, to_jsonb(run)::text FROM data_plane.ingestion_runs AS run "
+            "WHERE run_id = ANY(%s::uuid[]) ORDER BY 1", list(STRANDED_RUNS),
+        )}
+        clocks = {row[0]: row[1:] for row in rows(
+            "SELECT transaction_id::text, observation_time, ingested_at FROM core.transactions"
+        )}
+        approvals = {row[:2]: row[2:] for row in rows(
+            f"SELECT {APPROVAL_COLUMNS} FROM "  # nosec B608 -- constants
+            "model_ready.order_run_settlement_approvals ORDER BY recorded_at"
+        )}
+    return State(
+        runs=runs,
+        settled=frozenset(row[0] for row in settlements),
+        proven=frozenset((row[2], row[3]) for row in settlements if row[1]),
+        originals=originals,
+        clocks=clocks,
+        approvals=approvals,
+    )
+
+
+def report(moment: str, state: State) -> None:
+    say(f"SECTION6 {moment} unsettled", count=len(state.unsettled), runs=[
+        [run, state.runs[run]["status"], state.runs[run]["partition_key"]]
+        for run in state.unsettled
+    ])
+    say(f"SECTION6 {moment} original_runs", rows=[
+        [run, state.runs.get(run, {}).get("status"), digest]
+        for run, digest in state.originals.items()
+    ])
+    clocks = hashlib.sha256(repr(sorted(state.clocks.items())).encode()).hexdigest()
+    say(f"SECTION6 {moment} order_clocks", orders=len(state.clocks), sha256=clocks)
+    say(f"SECTION6 {moment} approvals", rows=[[*key, *row] for key, row in state.approvals.items()])
+
+
+def differences(
+    before: State, after: State, *, targets: Iterable[str] = (), approved: str | None = None
+) -> dict[str, list[Any]]:
+    """Everything that must be empty after a write."""
+    added = [key for key in after.approvals if key not in before.approvals]
+    return {
+        "new_unsettled_runs": [run for run in after.unsettled if run not in before.unsettled],
+        "targets_still_unsettled": [run for run in targets if run not in after.settled],
+        "original_runs_changed": [
+            run for run in STRANDED_RUNS if before.originals.get(run) != after.originals.get(run)
+        ],
+        "order_clocks_changed": [
+            order for order, clock in before.clocks.items() if after.clocks.get(order) != clock
+        ],
+        "approvals_changed": [
+            key for key, row in before.approvals.items() if after.approvals.get(key) != row
+        ] + ([] if [run for run, _ in added] == ([approved] if approved else []) else
+             [["unexpected new approvals", added]]),
+    }
+
+
+def verify(
+    label: str, before: State, after: State, *, targets: Iterable[str] = (), approved: str | None = None
+) -> bool:
+    report(f"after {label}", after)
+    found = differences(before, after, targets=targets, approved=approved)
+    say(f"SECTION6 diff {label}", **{
+        name: {"count": len(values), "first": values[:5]} for name, values in found.items()
+    })
+    return not any(found.values())
+
+
+# --------------------------------------------------------------- tool 1: source orders
+
+
+@dataclass(frozen=True)
+class SourceGap:
+    missing: list[str]
+    documents: dict[str, dict[str, Any]]  # missing order -> verified source document
+    different: list[str]  # present in the source with other content
+
+
+def _source() -> Any:
+    from apps.data_platform.config import DataPlaneConfig
+    from apps.data_platform.source import MongoSource
+
+    return MongoSource(DataPlaneConfig.from_env())
+
+
+def _identity(document: dict[str, Any]) -> tuple[str, str]:
+    """The reader's own content address of an order document."""
+    from apps.data_platform.contracts import SourceKind
+    from apps.data_platform.source import envelope_for_document
+
+    envelope = envelope_for_document(
+        SourceKind.ORDERS, document, run_id=PROJECTED_RUN, observed_at=datetime.now(UTC)
+    )
+    return envelope.source_snapshot_id, envelope.content_sha256
+
+
+def _source_document(row: tuple[Any, ...]) -> dict[str, Any]:
+    """Rebuild one deleted order from its raw row, or refuse."""
+    from apps.data_platform.serialization import parse_datetime
+
+    order, snapshot, content, _tenant, raw_content, stored = row
+    if stored is None:
+        raise Refused(f"{order} has no raw row to restore from")
+    document = dict(json.loads(stored) if isinstance(stored, str) else stored)
+    owner = (document.get("merchant") or {}).get("_id")
+    place = str((document.get("place") or {}).get("_id"))
+    if (
+        owner != MERCHANT
+        or not place.startswith(f"{MERCHANT}-STORE-")
+        or document.get("_id") != order
+        or not order.startswith(f"{place}-ORD-")
+    ):
+        raise Refused(f"{order} does not belong to the simulated merchant {MERCHANT}")
+    for name in ("createdAt", "updatedAt"):
+        document[name] = parse_datetime(document.get(name), field_name=name)
+    if raw_content != content or _identity(document) != (snapshot, content):
+        raise Refused(f"{order} does not reproduce its recorded content_sha256; nothing written")
+    return document
+
+
+def source_gap(connect: Callable[[], Any], source: Any) -> SourceGap:
+    from apps.data_platform.contracts import SourceKind
+    from apps.data_platform.identifiers import tenant_id_for_merchant
+    from apps.data_platform.source import SOURCE_PROJECTIONS
+
+    with connect() as connection, connection.transaction():
+        connection.execute("SET TRANSACTION READ ONLY")
+        rows = connection.execute(
+            "SELECT l.source_id, l.source_snapshot_id::text, l.content_sha256, l.tenant_id::text, "
+            "r.content_sha256, r.source_document FROM data_plane.canonical_lineage AS l "
+            "LEFT JOIN fongniao_raw.raw_orders AS r "
+            "ON r.source_snapshot_id::text = l.source_snapshot_id::text "
+            "WHERE l.run_id = %s ORDER BY 1", (PROJECTED_RUN,),
+        ).fetchall()
+    recorded = {row[0]: row for row in rows}
+    if len(rows) != PROJECTED_RECORDS or len(recorded) != len(rows):
+        raise Refused(f"run {PROJECTED_RUN} projected {len(rows)} records, not {PROJECTED_RECORDS}")
+    if {row[3] for row in rows} != {str(tenant_id_for_merchant(MERCHANT))}:
+        raise Refused(f"run {PROJECTED_RUN} projected orders of another tenant")
+    orders = source.database[SourceKind.ORDERS.value]
+    present = {
+        document["_id"]: _identity(document)
+        for document in orders.find(
+            {"_id": {"$in": list(recorded)}}, SOURCE_PROJECTIONS[SourceKind.ORDERS]
+        )
+    }
+    missing = [order for order in recorded if order not in present]
+    return SourceGap(
+        missing=missing,
+        documents={order: _source_document(recorded[order]) for order in missing},
+        different=[
+            order for order, identity in present.items() if identity != tuple(recorded[order][1:3])
+        ],
+    )
+
+
+def reviewed_gap(gap: SourceGap) -> bool:
+    """True if exactly the reviewed orders are missing, False if none are."""
+    expected = missing_orders()
+    say("SOURCE GAP", missing=len(gap.missing), expected=len(expected),
+        different_content=len(gap.different), source_ids=gap.missing)
+    if gap.different:
+        raise Refused(f"{len(gap.different)} source orders differ from the run: {gap.different[:5]}")
+    if not gap.missing:
+        return False
+    if sorted(gap.missing) != sorted(expected):
+        raise Refused(
+            f"the missing orders are not the reviewed list: {len(gap.missing)} missing, "
+            f"unlisted {sorted(set(gap.missing) - set(expected))[:5]}, "
+            f"listed but present {sorted(set(expected) - set(gap.missing))[:5]}"
+        )
+    return True
+
+
+def restore(connect: Callable[[], Any], source: Any) -> str:
+    before = read_state(connect)
+    refuse_running_loads(before)
+    report("before restore", before)
+    gap = source_gap(connect, source)
+    if not reviewed_gap(gap):
+        return "RESULT: OK (already restored; nothing written)"
+    documents = list(gap.documents.values())
+    orders = source.database["orders"]
+    # One transaction of plain inserts: an existing _id aborts all of them, so
+    # an order is never overwritten and the list is never half restored.
+    with source.database.client.start_session() as session:
+        session.with_transaction(
+            lambda active: orders.insert_many(documents, ordered=True, session=active)
+        )
+    say("SOURCE INSERTED", orders=len(documents), merchant=MERCHANT, data_label="SIMULATED")
+    if reviewed_gap(source_gap(connect, source)):
+        raise Refused("the restored orders cannot be read back")
+    if not verify("restore", before, read_state(connect)):
+        raise Refused("section 6 differs after the restore")
+    return f"RESULT: OK (restored {len(documents)} orders and read them back)"
+
+
+# ------------------------------------------------------------------ tool 2: the plan
+
+
+def refuse_running_loads(state: State) -> None:
+    recent = datetime.now(UTC) - timedelta(hours=24)
+    running = [
+        run for run, row in state.runs.items()
+        if row["status"] == "RUNNING" and row["started_at"] > recent
+    ]
+    if running:
+        raise Refused(f"orders runs started in the last 24 hours are still RUNNING: {running}")
+
+
+def targets_of(step: Step, state: State) -> list[str]:
+    if step.kind == "approved_settlement":
+        return list(step.settles)
+    # Plain steps name the labels of runs recorded without a window.
+    return [
+        run for run, row in state.runs.items()
+        if row["window_start"] is None and row["partition_key"] in step.settles
+    ]
+
+
+def proof_days(step: Step) -> list[tuple[datetime, datetime]]:
+    return [
+        (step.start + timedelta(days=offset), step.start + timedelta(days=offset + 1))
+        for offset in range(step.days)
+    ]
+
+
+def is_complete(step: Step, state: State) -> bool:
+    if step.kind == "daily_proof":
+        return all(day in state.proven for day in proof_days(step))
+    settled = all(run in state.settled for run in targets_of(step, state))
+    return settled and (
+        step.kind == "approved_settlement" or (step.start, step.end) in state.proven
+    )
+
+
+@dataclass(frozen=True)
+class Write:
+    """One backfill CLI call."""
+
+    label: str
+    start: datetime
+    end: datetime
+    partition_days: int
+    targets: tuple[str, ...] = ()
+    settle: str | None = None
+
+    def argv(self) -> list[str]:
+        days = (self.end - self.start).days
+        arguments = [
+            "--kind", "orders", "--no-resume",
+            "--start", self.start.isoformat(), "--end", self.end.isoformat(),
+            "--partition-days", str(self.partition_days),
+            "--max-partitions", str(days // self.partition_days),
+        ]
+        if self.settle:
+            arguments += [
+                "--settle-run", self.settle,
+                "--settlement-reason", _input("SETTLEMENT_REASON"),
+                "--settlement-evidence", _input("SETTLEMENT_EVIDENCE"),
+                "--settlement-approved-by", _input("SETTLEMENT_APPROVED_BY"),
+                "--settlement-approved-at", _input("SETTLEMENT_APPROVED_AT"),
+                "--settlement-recorded-by", _input("SETTLEMENT_RECORDED_BY"),
+            ]
+        return arguments
+
+
+def writes_for(step: Step, state: State) -> list[Write]:
+    label = f"step {step.number}"
+    targets = tuple(targets_of(step, state))
+    if step.kind == "approved_settlement" and not set(targets) <= set(state.runs):
+        raise Refused(f"{label}: run {targets} is not recorded in this database")
+    windows = proof_days(step) if step.kind == "daily_proof" else [(step.start, step.end)]
+    recover = recover_run()
+    if recover is None:
+        for run, row in state.runs.items():
+            if (
+                row["status"] == "RUNNING" and run not in state.settled and run not in targets
+                and (row["window_start"], row["window_end"]) in windows
+            ):
+                raise Refused(f"{label}: an earlier reread was killed; set RECOVER_RUN_ID to {run}")
+        if step.kind == "daily_proof":
+            first = next(day for day in windows if day not in state.proven)[0]
+            return [Write(label, first, step.end, 1)]
+        settle = targets[0] if step.kind == "approved_settlement" else None
+        return [Write(label, step.start, step.end, step.days, targets, settle)]
+    row = state.runs.get(recover)
+    if (
+        row is None or recover in state.settled or recover in targets or row["status"] == "SUCCEEDED"
+        or (row["window_start"], row["window_end"]) not in windows
+    ):
+        raise Refused(f"{label}: {recover} is not an unsettled failed reread of this step")
+    if row["status"] == "RUNNING" and row["started_at"] > datetime.now(UTC) - timedelta(hours=24):
+        raise Refused(f"{label}: {recover} started less than 24 hours ago")
+    label = f"{label} recovery"
+    start, end = row["window_start"], row["window_end"]
+    if step.kind != "approved_settlement":
+        return [Write(label, start, end, (end - start).days, (*targets, recover), recover)]
+    # Two runs to approve and one per reread: in the step's own window each
+    # would veto the other's reread, so both use a window one day longer.
+    end += timedelta(days=1)
+    return [
+        Write(label, start, end, (end - start).days, (run,), run) for run in (recover, targets[0])
+    ]
+
+
+def count_rows(source: Any, write: Write) -> int:
+    from apps.data_platform.contracts import BackfillWindow, SourceKind
+
+    return source.count(SourceKind.ORDERS, BackfillWindow(write.start, write.end, "count"))
+
+
+def pause_before(estimate: float, started: float) -> str | None:
+    """Between steps is the only place to stop without leaving a failed run."""
+    if stop_requested():
+        return f"stop tag {STOP_TAG} is set"
+    waiting = active_runs(GROUPED_LOADERS)
+    if waiting:
+        return f"the daily feed is waiting for this job: {waiting}"
+    if time.monotonic() - started + estimate > BUDGET_SECONDS:
+        return "the next step would not end within this job's time budget"
+    return None
+
+
+def reread(connect: Callable[[], Any], source: Any) -> str:
+    from product_ops.data_platform import backfill
+
+    started = time.monotonic()
+    plan = load_plan()
+    first, last = step_range(plan)
+    state = read_state(connect)
+    refuse_running_loads(state)
+    skipped = [step.number for step in plan[: first - 1] if not is_complete(step, state)]
+    if skipped:
+        raise Refused(f"earlier steps are not complete, start at step {skipped[0]}")
+    for step in plan[first - 1 : last]:
+        if is_complete(step, state) and not recover_run():
+            say(f"SKIP step {step.number}", reason="already complete")
+            continue
+        for write in writes_for(step, state):
+            rows = count_rows(source, write)
+            if step.kind != "daily_proof" and rows > MAX_STEP_ROWS:
+                raise Refused(f"{write.label}: {rows} orders exceed {MAX_STEP_ROWS} in one transaction")
+            if write.settle == PROJECTED_RUN and reviewed_gap(source_gap(connect, source)):
+                raise Refused(f"{write.label}: restore the deleted source orders first")
+            busy = active_runs(UNGROUPED_LOADERS)
+            if busy:
+                raise Refused(f"{write.label}: other jobs are active: {busy}")
+            pause = pause_before(rows * SECONDS_PER_ROW + STEP_OVERHEAD_SECONDS, started)
+            if pause:
+                return f"RESULT: PAUSED next_step={step.number} ({pause})"
+            say(f"START {write.label}", kind=step.kind, start=write.start, end=write.end,
+                orders=rows, settle=write.settle)
+            report(f"before {write.label}", state)
+            failure = None
+            try:
+                code = backfill.main(write.argv())
+                failure = None if code == 0 else f"backfill exit code {code}"
+            except Exception as exc:  # noqa: BLE001 -- reported below, then stops
+                failure = f"{type(exc).__name__}: {exc}"
+            after = read_state(connect)
+            clean = verify(
+                write.label, state, after, targets=write.targets,
+                approved=write.settle if failure is None else None,
+            )
+            if failure or not clean:
+                say(f"FAILED {write.label}", failure=failure, section6_clean=clean)
+                raise Refused(f"{write.label} failed; no later step was started")
+            say(f"DONE {write.label}")
+            state = after
+    remaining = [step.number for step in plan[first - 1 : last] if not is_complete(step, state)]
+    if remaining:
+        return f"RESULT: PAUSED next_step={remaining[0]} (recovered; run it again without RECOVER_RUN_ID)"
+    if last == len(plan):
+        with connect() as connection:
+            say("GEOGRAPHIC DAYS", first_last_count=connection.execute(
+                "SELECT min(partition_date), max(partition_date), count(*) "
+                "FROM model_ready.geographic_order_utc_days"
+            ).fetchone())
+    return f"RESULT: OK (steps {first}-{last} complete)"
+
+
+def check(connect: Callable[[], Any], source: Any) -> str:
+    plan = load_plan()
+    state = read_state(connect)
+    report("now", state)
+    done = [step.number for step in plan if is_complete(step, state)]
+    planned = {run for step in plan for run in targets_of(step, state)}
+    recorded = {row["partition_key"] for row in state.runs.values()} | set(state.runs)
+    say("PLAN", steps=len(plan), complete=done,
+        next_step=next((step.number for step in plan if step.number not in done), None),
+        unsettled_not_in_plan=[run for run in state.unsettled if run not in planned],
+        planned_but_not_recorded=[
+            name for step in plan for name in step.settles if name not in recorded
+        ])
+    with connect() as connection:
+        limits = connection.execute(
+            "SELECT current_setting('max_connections'), current_setting('max_locks_per_transaction')"
+        ).fetchone()
+    say("DATABASE", max_connections=limits[0], max_locks_per_transaction=limits[1])
+    try:
+        restorable = reviewed_gap(source_gap(connect, source))
+    except Refused as exc:
+        return f"RESULT: CHECK FAILED (source orders: {exc})"
+    return f"RESULT: OK (read-only; source orders {'to restore' if restorable else 'complete'})"
+
+
+# --------------------------------------------------------------------------- entry
+
+
+def _configure() -> None:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from seed_dev_orders_daily_driver import _proxy_dsn
+
+    os.environ.update(
+        ODP_DATA_ENV="production",
+        ODP_DATA_MONGO_DATABASE="fongniao_prod",
+        ODP_DATA_POSTGRES_DSN=_proxy_dsn(os.environ["RAW_DB_URL"]),
+        ODP_DATA_CLOUD_SQL_PROXY="true",
+        ODP_DATA_CLOUD_SQL_INSTANCE=os.environ["CLOUD_SQL_INSTANCE"],
+        ODP_DATA_CLOUD_SQL_CONNECTOR_EVIDENCE="cloud-sql-auth-proxy-sidecar",
+        ODP_DATA_BATCH_SIZE=str(BATCH_SIZE),
+        DO_NOT_TRACK="1",
+        DLT__RUNTIME__DLTHUB_TELEMETRY="false",
+        # Every connection of this process, including the CLI's and dlt's: stop
+        # instead of queueing web queries behind a lock or a runaway statement.
+        PGAPPNAME="seed-dev-orders-reread",
+        PGOPTIONS=(
+            "-c lock_timeout=60s -c statement_timeout=600s "
+            "-c max_parallel_workers_per_gather=0 -c jit=off"
+        ),
+    )
+
+
+def _interrupt(_signal: int, _frame: Any) -> None:
+    # A cancelled job gets SIGINT, then SIGTERM. Raise once, so the pipeline can
+    # roll back and record its run as FAILED instead of leaving it RUNNING.
+    for name in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(name, signal.SIG_IGN)
+    raise KeyboardInterrupt
+
+
+def run(operation: str) -> str:
+    if operation == "offline":
+        plan = load_plan()
+        return f"RESULT: OK (offline; {len(plan)} steps, {len(missing_orders())} listed orders)"
+    if operation == "gate":
+        gate(_input("REQUESTED_OPERATION"))
+        return "RESULT: OK (gate)"
+    if operation not in {"check", "restore", "reread"}:
+        raise Refused(f"unknown operation {operation!r}")
+    if operation != "check":
+        write_approval(operation, load_plan())
+    _configure()
+    return {"check": check, "restore": restore, "reread": reread}[operation](_connect, _source())
+
+
+def main() -> int:
+    sys.stdout, sys.stderr = _RedactedStream(sys.stdout), _RedactedStream(sys.stderr)
+    signal.signal(signal.SIGINT, _interrupt)
+    signal.signal(signal.SIGTERM, _interrupt)
+    try:
+        result = run(_input("OPERATION"))
+    except KeyboardInterrupt:
+        result = "RESULT: CANCELLED (check the last step before resuming)"
+    except Refused as exc:
+        result = f"RESULT: FAILED ({exc})"
+    except Exception as exc:  # noqa: BLE001 -- a traceback could carry connection details
+        result = f"RESULT: FAILED ({type(exc).__name__}: {exc})"
+    say(result)
+    return 0 if result.startswith(("RESULT: OK", "RESULT: PAUSED")) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
