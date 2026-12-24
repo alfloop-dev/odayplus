@@ -315,6 +315,20 @@ PUBLIC_EGRESS_PROBE_REPORT="${PUBLIC_EGRESS_PROBE_REPORT:-.odp_data/deployment/p
 JOB_REPORT_DIR="${JOB_REPORT_DIR:-.odp_data/deployment/cloud-run-jobs}"
 source product_ops/deployment/cloud_run_release_traffic.sh
 
+# A cancelled release exits through the same EXIT handler as a failed one, with
+# the signal's status. Bash runs these traps after its foreground command, which
+# can outlast the runner's 10-second kill, so the workflow's closing step can
+# finish the trigger restore from the record kept here (see
+# record_release_recovery). It starts before the preflight, so that step can
+# also stop a script that outlived its cancelled step this early.
+trap 'exit 130' INT
+trap 'exit 143' TERM
+SCHEDULER_RECOVERY_SCRATCH=""
+SCHEDULER_RECOVERY_DIR="${ODP_SCHEDULER_RECOVERY_DIR:-}"
+if [ -n "${SCHEDULER_RECOVERY_DIR}" ]; then
+  start_release_recovery_record
+fi
+
 # #1783 contract §2-§4: production binds the pinned database secret to one
 # read-back database_target (instance incl. createTime, database, DB user,
 # numeric secret version), refuses competing Cloud Run / DB-user writers, and
@@ -503,6 +517,13 @@ echo "  Scheduler Job:    ${SCHEDULER_JOB}"
 echo "  Runtime Mode:     live / production / PostgreSQL"
 echo "----------------------------------------------"
 
+# Outside the workflow the recovery record is a private temporary directory,
+# removed on exit unless the triggers are left unsettled.
+if [ -z "${SCHEDULER_RECOVERY_DIR}" ]; then
+  SCHEDULER_RECOVERY_SCRATCH="$(mktemp -d)"
+  SCHEDULER_RECOVERY_DIR="${SCHEDULER_RECOVERY_SCRATCH}"
+  start_release_recovery_record
+fi
 API_ENV_FILE="$(mktemp)"
 WEB_ENV_FILE="$(mktemp)"
 API_TRAFFIC_SNAPSHOT="$(mktemp)"
@@ -531,6 +552,8 @@ handle_deployment_exit() {
   local status=$?
   local rollback_status=0
   local recovery_mode="unknown"
+  # A second signal must not cut the recovery short.
+  trap '' INT TERM
   trap - EXIT
   set +e
   if [ "${status}" -ne 0 ] \
@@ -567,12 +590,13 @@ handle_deployment_exit() {
     fi
     if [ "${SCHEDULER_ROLLBACK_ARMED}" = "true" ]; then
       echo "Restoring the recorded Cloud Scheduler trigger targets." >&2
-      restore_scheduler_trigger \
-        "${SCHEDULER_SCHEDULE_NAME}" \
-        "${SCHEDULER_TRIGGER_SNAPSHOT}" || rollback_status=$?
-      restore_scheduler_trigger \
-        "${WORKER_SCHEDULE_NAME}" \
-        "${WORKER_TRIGGER_SNAPSHOT}" || rollback_status=$?
+      if restore_scheduler_triggers "${UNFINISHED_MIGRATION_JOB:-}" \
+        "${SCHEDULER_SCHEDULE_NAME}" "${SCHEDULER_TRIGGER_SNAPSHOT}" \
+        "${WORKER_SCHEDULE_NAME}" "${WORKER_TRIGGER_SNAPSHOT}"; then
+        record_release_recovery phase restored
+      else
+        rollback_status=1
+      fi
       if [ "${rollback_status}" -ne 0 ]; then
         echo "Error: one or more Cloud Scheduler trigger restores failed." >&2
       fi
@@ -584,6 +608,13 @@ handle_deployment_exit() {
   fi
   if [ -n "${PRIVATE_SMOKE_SCRATCH:-}" ]; then
     rm -rf -- "${PRIVATE_SMOKE_SCRATCH}"
+  fi
+  if [ -n "${SCHEDULER_RECOVERY_SCRATCH:-}" ]; then
+    if [ "$(cat "${SCHEDULER_RECOVERY_SCRATCH}/phase" 2>/dev/null)" = "pausing" ]; then
+      echo "Error: triggers are not settled; the recovery record is kept in ${SCHEDULER_RECOVERY_SCRATCH}." >&2
+    else
+      rm -rf -- "${SCHEDULER_RECOVERY_SCRATCH}"
+    fi
   fi
   cleanup
   exit "${status}"
@@ -1203,13 +1234,20 @@ run_migration_compatibility_gate() {
 OLD_EXECUTION_WAIT_SECONDS=3900
 OLD_EXECUTION_POLL_SECONDS=30
 echo "Pausing the scheduler and worker triggers before the migration..."
+arm_scheduler_recovery "${SCHEDULER_TRIGGER_SNAPSHOT}" "${WORKER_TRIGGER_SNAPSHOT}"
 SCHEDULER_ROLLBACK_ARMED=true
 pause_scheduler_trigger "${SCHEDULER_SCHEDULE_NAME}"
 pause_scheduler_trigger "${WORKER_SCHEDULE_NAME}"
 wait_for_trigger_jobs_idle "${OLD_EXECUTION_WAIT_SECONDS}" "${OLD_EXECUTION_POLL_SECONDS}" \
   "${SCHEDULER_SCHEDULE_NAME}" "${SCHEDULER_TRIGGER_SNAPSHOT}" \
   "${WORKER_SCHEDULE_NAME}" "${WORKER_TRIGGER_SNAPSHOT}"
+# From here until the gate passes, a restore must first prove that the migration
+# execution has ended.
+record_release_recovery migration-job "${MIGRATION_CANDIDATE_JOB}"
+UNFINISHED_MIGRATION_JOB="${MIGRATION_CANDIDATE_JOB}"
 run_migration_compatibility_gate
+UNFINISHED_MIGRATION_JOB=""
+record_release_recovery migration-job ""
 
 echo "Deploying immutable API candidate without production traffic..."
 # A first release creates the service, and Cloud Run rejects the no-traffic flag
@@ -1638,6 +1676,10 @@ for resume_mode in verify-only resume; do
     "${ODP_CLOUD_SCHEDULER_SERVICE_ACCOUNT}" "${WORKER_TRIGGER_SNAPSHOT}" \
     "${ODAY_RELEASE_SHA}" worker "${JOB_REPORT_DIR}/worker-validation.json" "${ODP_NEW_SCHEDULER_STATE:-PAUSED}" "${resume_mode}"
 done
+# The commit point. Signals are ignored from here, and the record is written
+# first, so neither the EXIT handler nor the closing step undoes this release.
+trap '' INT TERM
+record_release_recovery phase committed
 DEPLOYMENT_COMMITTED=true
 
 echo "=== Cloud Run deployment passed all live-data gates ==="

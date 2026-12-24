@@ -6,7 +6,10 @@ import inspect
 import json
 import os
 import re
+import shutil
+import signal
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -11094,6 +11097,12 @@ def test_published_products_names_are_the_ones_the_api_and_workflow_use() -> Non
 # --------------------------------------------------------------------------
 
 _DRAIN_FAKE_GCLOUD_COMMANDS = r'''
+for block in json.loads(os.environ.get("FAKE_BLOCKS", "[]")):
+    reached = Path(block["reached"])
+    if " ".join(args).startswith(block["command"]) and not reached.exists():
+        import time
+        reached.write_text(str(os.getpid()))
+        time.sleep(block["seconds"])
 def job_of(row):
     return row["metadata"]["labels"]["run.googleapis.com/job"]
 def absent_service(name):
@@ -11207,6 +11216,7 @@ def _run_release_with_fake_cloud(
     states: dict[str, str] | None = None,
     first_release: bool = False,
     control: dict[str, object] | None = None,
+    run=subprocess.run,
     **extra: str,
 ) -> tuple[subprocess.CompletedProcess[str], list[list[object]], dict[str, dict], dict[str, dict]]:
     """Run deploy_cloud_run_waji.sh; return result, call log, and the cloud before and after."""
@@ -11263,7 +11273,7 @@ def _run_release_with_fake_cloud(
         encoding="utf-8",
     )
     reports = tmp_path / "reports"
-    result = subprocess.run(
+    result = run(
         ["/bin/bash", str(DEPLOY_SCRIPT)],
         cwd=ROOT,
         env={
@@ -11516,3 +11526,314 @@ def test_old_execution_wait_covers_the_deployed_jobs_and_fits_the_workflow() -> 
     limit = re.search(r"^    timeout-minutes: (\d+)$", deploy_job, re.MULTILINE)
     limit_seconds = int(limit.group(1)) * 60 if limit else 360 * 60
     assert wait + migration + scheduler + 2 * worker + 2 * 1200 < limit_seconds
+
+
+# --------------------------------------------------------------------------
+# DEV-FIX-6D87A6B140C433A0: a cancelled release must not leave the triggers
+# paused. The runner signals only the step's shell and kills it after 10s, so
+# these tests signal or kill the real deploy script while the fake gcloud holds
+# it at a chosen command, then run the real closing step of the workflow.
+# --------------------------------------------------------------------------
+
+_AT_DRAIN = "run jobs executions list --job=worker-old"
+_AT_MIGRATION = f"run jobs execute {_DRAIN_CANDIDATES['migration']}"
+_CLOSING_STEP = "Restore Cloud Scheduler triggers after an interrupted release"
+_MIXED_STATES = {"scheduler": "PAUSED", "worker": "ENABLED"}
+
+
+def _deploy_job_step(name: str) -> dict:
+    import yaml
+
+    workflow = yaml.safe_load((ROOT / ".github/workflows/deploy-dev.yml").read_text(encoding="utf-8"))
+    [step] = [step for step in workflow["jobs"]["deploy"]["steps"] if step.get("name") == name]
+    return step
+
+
+class _InterruptedRelease:
+    """One release attempt: run it, interrupt it at a command, then close it."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.tmp_path = tmp_path
+        self.record = tmp_path / "recovery"
+        self.env: dict[str, str] = {}
+        self.blocks: list[dict[str, object]] = []
+
+    def _step_command(self, name: str) -> list[str]:
+        """GitHub runs a step as `bash -e <file>`."""
+        script = self.tmp_path / "step.sh"
+        script.write_text(_deploy_job_step(name)["run"] + "\n", encoding="utf-8")
+        return ["/bin/bash", "-e", str(script)]
+
+    def _wait_for(self, process: subprocess.Popen, index: int) -> None:
+        reached = Path(str(self.blocks[index]["reached"]))
+        while not reached.exists():
+            assert process.poll() is None, (self.tmp_path / "stderr").read_text()
+            time.sleep(0.05)
+
+    def run(self, interrupt, *commands: tuple[str, float], as_step: bool = False, **kwargs):
+        self.blocks = [
+            {"command": command, "seconds": seconds, "reached": str(self.tmp_path / f"reached-{index}")}
+            for index, (command, seconds) in enumerate(commands)
+        ]
+
+        def run(command, *, cwd, env, **_):
+            self.env = env
+            if as_step:
+                command = self._step_command("Deploy Cloud Run by immutable digest")
+            # Files, not pipes: a surviving child must not hold this test open.
+            with (self.tmp_path / "stdout").open("w") as out, (self.tmp_path / "stderr").open("w") as err:
+                process = subprocess.Popen(command, cwd=cwd, env=env, stdout=out, stderr=err)
+                interrupt(process, lambda index: self._wait_for(process, index))
+                status = process.wait(timeout=600)
+            return subprocess.CompletedProcess(
+                command, status, (self.tmp_path / "stdout").read_text(), (self.tmp_path / "stderr").read_text()
+            )
+
+        return _run_release_with_fake_cloud(
+            self.tmp_path, run=run, FAKE_BLOCKS=json.dumps(self.blocks),
+            ODP_SCHEDULER_RECOVERY_DIR=str(self.record), **kwargs,
+        )
+
+    def close(self) -> tuple[subprocess.CompletedProcess[str], list[list[object]]]:
+        """Run the workflow's closing step; return its result and its cloud calls."""
+        seen = len(self.calls())
+        env = {key: value for key, value in self.env.items() if key not in ("BASH_ENV", "FAKE_BLOCKS")}
+        result = subprocess.run(
+            self._step_command(_CLOSING_STEP), cwd=ROOT, env=env, check=False, capture_output=True, text=True,
+        )
+        return result, self.calls()[seen:]
+
+    def calls(self) -> list[list[object]]:
+        return [json.loads(line) for line in (self.tmp_path / "calls.jsonl").read_text().splitlines()]
+
+    def cloud(self) -> dict[str, dict]:
+        return json.loads((self.tmp_path / "cloud.json").read_text())
+
+    def set_control(self, **control: object) -> None:
+        (self.tmp_path / "cloud.json").write_text(json.dumps({**self.cloud(), "control": control}))
+
+    def phase(self) -> str:
+        return (self.record / "phase").read_text().strip()
+
+    def script_is_running(self) -> bool:
+        pid, started = (self.record / "process").read_text().split()
+        try:
+            fields = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
+        except (FileNotFoundError, ProcessLookupError):
+            return False
+        return fields[0] != "Z" and fields[19] == started
+
+
+def _trigger_states(cloud: dict[str, dict]) -> dict[str, str]:
+    return {name: trigger["state"] for name, trigger in cloud["triggers"].items()}
+
+
+def _kill_at(index: int = 0):
+    def interrupt(process, wait_for) -> None:
+        wait_for(index)
+        process.kill()
+
+    return interrupt
+
+
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM], ids=["sigint", "sigterm"])
+@pytest.mark.parametrize("command", [_AT_DRAIN, _AT_MIGRATION], ids=["drain", "migration"])
+def test_a_signalled_release_restores_the_triggers_and_keeps_the_signal_status(
+    tmp_path: Path, command: str, signum: signal.Signals
+) -> None:
+    release = _InterruptedRelease(tmp_path)
+
+    def interrupt(process, wait_for) -> None:
+        wait_for(0)
+        assert _trigger_states(release.cloud()) == {"scheduler-trigger": "PAUSED", "worker-trigger": "PAUSED"}
+        process.send_signal(signum)
+
+    result, calls, before, after = release.run(interrupt, (command, 1.0), states=_MIXED_STATES)
+
+    assert result.returncode == 128 + signum, result.stderr
+    _assert_triggers_restored(calls, before, after)
+    assert not _drain_positions(calls, "run", "deploy")
+    assert release.phase() == "restored"
+
+    closed, more = release.close()
+    assert closed.returncode == 0, closed.stderr
+    assert more == []
+
+
+def test_a_killed_release_is_finished_by_the_closing_step_and_closing_twice_changes_nothing(
+    tmp_path: Path,
+) -> None:
+    release = _InterruptedRelease(tmp_path)
+    update = "scheduler jobs update http worker-trigger"
+
+    def interrupt(process, wait_for) -> None:
+        wait_for(0)
+        process.send_signal(signal.SIGINT)
+        wait_for(1)  # The script is restoring; the runner's patience ends here.
+        process.kill()
+
+    result, _, before, cut_off = release.run(
+        interrupt, (_AT_MIGRATION, 0.5), (update, 1.0), states=_MIXED_STATES,
+    )
+    assert result.returncode == -signal.SIGKILL
+    assert _trigger_states(cut_off)["worker-trigger"] == "PAUSED"
+    assert release.phase() == "pausing"
+
+    closed, _ = release.close()
+    assert closed.returncode == 0, closed.stderr
+    assert release.cloud()["triggers"] == before["triggers"]
+    assert not _drain_positions(release.calls(), "scheduler", "jobs", "resume", "scheduler-trigger")
+
+    # Once settled nothing is touched; even without that mark the result is the same.
+    closed, more = release.close()
+    assert (closed.returncode, more) == (0, [])
+    (release.record / "phase").write_text("pausing\n")
+    closed, _ = release.close()
+    assert closed.returncode == 0, closed.stderr
+    assert release.cloud()["triggers"] == before["triggers"]
+
+
+def test_the_closing_step_stops_a_script_that_outlived_its_cancelled_step(tmp_path: Path) -> None:
+    release = _InterruptedRelease(tmp_path)
+
+    def cancel(process, wait_for) -> None:
+        # The runner's sequence: only the step's shell gets the signals.
+        wait_for(0)
+        process.send_signal(signal.SIGINT)
+        time.sleep(0.5)
+        assert process.poll() is None
+        process.send_signal(signal.SIGTERM)
+
+    # The command would hold the script far longer than the cancellation allows.
+    result, _, before, _ = release.run(
+        cancel, (_AT_MIGRATION, 300.0), as_step=True, states=_MIXED_STATES,
+        ODP_RELEASE_STOP_GRACE_SECONDS="1",
+    )
+    assert result.returncode == -signal.SIGTERM
+    assert release.script_is_running()
+
+    closed, _ = release.close()
+
+    assert closed.returncode == 0, closed.stderr
+    assert "is still running; stopping it" in closed.stderr
+    assert not release.script_is_running()
+    assert release.phase() == "restored"
+    after, calls = release.cloud(), release.calls()
+    _assert_triggers_restored(calls, before, after)
+    # The script's own handler ran, so the traffic is back as well.
+    assert _drain_positions(calls, "run", "services", "update-traffic", "oday-api")
+    assert not _drain_positions(calls, "run", "deploy")
+
+
+@pytest.mark.parametrize(
+    ("control", "reason"),
+    [
+        ({"running": {_DRAIN_CANDIDATES["migration"]: [1]}}, "is still running: oday-migration"),
+        ({"list_fault": [_DRAIN_CANDIDATES["migration"]]}, "cannot read whether migration Job"),
+    ],
+    ids=["running", "unreadable"],
+)
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGKILL], ids=["handler", "closing-step"])
+def test_triggers_stay_paused_until_the_migration_is_known_to_have_ended(
+    tmp_path: Path, control: dict[str, object], reason: str, signum: signal.Signals
+) -> None:
+    release = _InterruptedRelease(tmp_path)
+
+    def interrupt(process, wait_for) -> None:
+        wait_for(0)
+        process.send_signal(signum)
+
+    result, _, before, _ = release.run(interrupt, (_AT_MIGRATION, 0.5), states=_MIXED_STATES, control=control)
+    assert result.returncode == (143 if signum == signal.SIGTERM else -signal.SIGKILL)
+    closed, _ = release.close()
+
+    assert closed.returncode != 0
+    for stderr in [closed.stderr] + ([result.stderr] if signum == signal.SIGTERM else []):
+        assert reason in stderr
+        for trigger in ("scheduler-trigger", "worker-trigger"):
+            assert f"trigger '{trigger}' is held PAUSED and needs manual recovery" in stderr
+    for kind, state in _MIXED_STATES.items():
+        assert f"Recorded state: {state}, target: {before['triggers'][kind + '-trigger']['httpTarget']['uri']}." in closed.stderr
+    assert "do not start another release first" in closed.stderr
+    assert _trigger_states(release.cloud()) == {"scheduler-trigger": "PAUSED", "worker-trigger": "PAUSED"}
+    assert not _drain_positions(release.calls(), "scheduler", "jobs", "resume")
+    assert release.phase() == "pausing"
+
+    # Once the migration has ended the same record still restores the triggers.
+    release.set_control()
+    closed, _ = release.close()
+    assert closed.returncode == 0, closed.stderr
+    assert release.cloud()["triggers"] == before["triggers"]
+
+
+def test_the_closing_step_leaves_a_committed_release_on_its_new_targets(tmp_path: Path) -> None:
+    release = _InterruptedRelease(tmp_path)
+    result, _, _, after = release.run(lambda process, wait_for: None, states=_MIXED_STATES)
+    assert result.returncode == 0, result.stderr
+    assert release.phase() == "committed"
+
+    closed, calls = release.close()
+
+    assert (closed.returncode, calls) == (0, []), closed.stderr
+    assert release.cloud() == after
+    for kind, state in _MIXED_STATES.items():
+        assert after["triggers"][f"{kind}-trigger"]["state"] == state
+        assert _DRAIN_CANDIDATES[kind] in after["triggers"][f"{kind}-trigger"]["httpTarget"]["uri"]
+
+
+def test_a_killed_first_release_leaves_no_trigger_even_while_its_migration_runs(tmp_path: Path) -> None:
+    release = _InterruptedRelease(tmp_path)
+    release.run(
+        _kill_at(), (_AT_MIGRATION, 0.5), first_release=True,
+        control={"running": {_DRAIN_CANDIDATES["migration"]: [1]}},
+    )
+
+    closed, _ = release.close()
+
+    assert closed.returncode == 0, closed.stderr
+    assert release.cloud()["triggers"] == {}
+
+
+def test_the_closing_step_ignores_a_release_that_never_paused_a_trigger(tmp_path: Path) -> None:
+    release = _InterruptedRelease(tmp_path)
+    _, _, before, _ = release.run(_kill_at(), ("run jobs deploy oday-migration", 0.5))
+    closed, calls = release.close()
+    assert (closed.returncode, calls) == (0, []), closed.stderr
+    assert "nothing to restore" in closed.stdout
+    assert release.cloud()["triggers"] == before["triggers"]
+
+    shutil.rmtree(release.record)
+    closed, calls = release.close()
+    assert (closed.returncode, calls) == (0, []), closed.stderr
+    assert "never started" in closed.stdout
+
+
+def test_the_recovery_record_is_private_and_holds_only_restorable_trigger_settings(tmp_path: Path) -> None:
+    release = _InterruptedRelease(tmp_path)
+    release.run(_kill_at(), (_AT_MIGRATION, 0.5), ODP_DEV_ADMIN_PASSWORD="not-for-the-record")
+
+    assert stat.S_IMODE(release.record.stat().st_mode) == 0o700
+    assert {path.name for path in release.record.iterdir()} == {
+        "process", "phase", "migration-job", "scheduler.json", "worker.json",
+    }
+    for kind in ("scheduler", "worker"):
+        snapshot = json.loads((release.record / f"{kind}.json").read_text())
+        assert set(snapshot) <= {
+            "name", "exists", "schedule", "timeZone", "state", "httpTarget", "retryConfig",
+            "attemptDeadline", "description", "jobBinding",
+        }
+    for path in release.record.iterdir():
+        text = path.read_text()
+        assert "not-for-the-record" not in text and "secretKeyRef" not in text and "Bearer" not in text
+
+
+def test_a_local_release_keeps_its_recovery_record_only_while_triggers_are_unsettled(tmp_path: Path) -> None:
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    result, _, _, _ = _run_release_with_fake_cloud(
+        tmp_path, control={"list_fault": [_DRAIN_CANDIDATES["migration"]]},
+        TMPDIR=str(scratch), ODP_SCHEDULER_RECOVERY_DIR="",
+    )
+    assert result.returncode != 0
+    [record] = [path.parent for path in scratch.glob("*/phase")]
+    assert f"the recovery record is kept in {record}" in result.stderr
