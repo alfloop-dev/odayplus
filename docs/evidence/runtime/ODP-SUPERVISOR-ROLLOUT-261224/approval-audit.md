@@ -1,5 +1,7 @@
 # Supervisor Rollout Pre-Flight Independent Approval Audit & Risk A/B Verification
 
+> 換版目標 `878025ee` 的最新稽核在[第 8 節](#8-換版目標-878025ee-的核准稽核2026-12-24)。下方摘要與第 1 至 6 節只涵蓋 `e4d8c52d..53021cfc`。
+
 ## Metadata & Scope
 
 | Item | Value |
@@ -342,4 +344,146 @@ git merge-tree --write-tree 38fabf44c96e6f8f27d14b5bf8d8eb919d0c76b9 838191b0638
 git rev-parse 'f3e01ded11dd3e1b417887702b25703c83fa9fb4^{tree}'
 gh pr view 2088 --json headRefOid,mergeCommit,mergedAt,reviews
 gh pr view 2090 --json headRefOid,mergeCommit,mergedAt,reviews
+```
+
+---
+
+## 8. 換版目標 `878025ee` 的核准稽核（2026-12-24）
+
+> 由 `ODP-DEV-ORDER-RUN-REREAD-TOOLING-261224-DEV-3`（`Claude2`）補充，第 1 至 7 節未改動。原卡與接回位置是 `ODP-DEV-ORDER-RUN-REREAD-TOOLING-261224`。本節只列查證結果，不是核准，也不是換版決定。
+>
+> **利害揭露：** 6 筆合併全都有 `Claude2`（本節作者）與 `Antigravity2`（本節審查者）參與，不是作者就是核准者。兩者帳號池不同，但都不是局外人，請直接對照來源紀錄。
+
+### 8.1 結論
+
+| 分類 | `53021cfc..878025ee`（6 筆） | 連同第 1 節，自現役 runtime `e4d8c52d` 起（37 筆） |
+|---|---|---|
+| 確實缺審 | 0 | 0 |
+| 有核准，但原生查詢 `show` 讀不到 | 0 | 0 |
+| 核准齊全（核准 head 等於合併的第二父提交，且核准者與作者不同帳號池） | 6 | 37 |
+
+- **沒有需要補審的 PR**，所以不列補審候選與審查者。
+- **`independent approval outstanding` 的來源仍未知。** 能確認的是，同一個 `show` 指令對未結案卡與已封存卡回傳不同結構（8.4）。只讀固定欄位的程式會漏掉其中一類，但沒有證據顯示換版服務就是這樣讀。
+- #2069、#2078、#2075 的核准都讀得到。未結案是因為作者 `Claude` 收尾時用量額度已滿，不是缺審（8.5）。
+
+### 8.2 合併清單
+
+起點（不含）`53021cfcafdf62d0d44e900fda140d84277643de`，終點（含）`878025eebf0b3a44658dc5268f4a1dd66bdbf976`。first-parent 提交 6 筆，其中合併 6 筆，**直接提交 0 筆**。派工時已知 4 筆，git 另外列出 #2088 與 #2090。這兩筆已見於第 7 節，本節重新查證。
+
+依合併先後排列，時間皆為 2026-12-24 UTC：
+
+| PR | 任務 | 作者 | 核准者 | 核准時間 | 合併時間（git／GitHub） | 看板 |
+|---|---|---|---|---|---|---|
+| #2088 | `ODP-INTAKE-SOURCE-FRESHNESS-POLICY-261224` | `Claude`、`Antigravity2` | `Claude2` | 08:44:28 | 08:47:03／09:22:13 | 封存 `done` |
+| #2090 | `ODP-DEV-ORDER-RUN-REREAD-TOOLING-261224-DEV` | `Antigravity2` | `Claude2` | 08:57:54 | 09:02:33／10:01:48 | 封存 `done` |
+| #2083 | `ODP-INTAKE-MIGRATION-CUTOVER-RETIRE-261221-DEV-2` | `Claude2` | `Antigravity2` | 09:22:30 | 09:27:02／10:35:07 | 封存 `done` |
+| #2093 | `DEV-FIX-0644FCCCEBEFDAFD` | `Claude2` | `Antigravity2` | 09:29:21 | 09:30:32／10:35:07 | 封存 `done` |
+| #2089 | `DEV-FIX-D9F306936C7DEBE8` | `Claude2` | `Antigravity2` | 09:01:17 | 09:34:57／10:35:07 | 封存 `done` |
+| #2096 | `ODP-DEV-ORDER-RUN-REREAD-TOOLING-261224-DEV-2` | `Claude2` | `Antigravity2` | 10:40:14 | 10:40:38／10:53:56 | 封存 `done` |
+
+- 核准者就是看板指派的審查者。6 筆都是先核准後合併。
+- 帳號池：`Claude`=`claude_main`、`Claude2`=`claude_lupin`、`Antigravity2`=`antigravity_secondary`。以現行設定執行 `dispatch_policy.review_is_independent`，每位作者對核准者的結果都是 `True`。
+- 作者取自 `review_submission.source_authors`，並與提交的 `LLM-Agent` 相符。
+- #2083 曾在 08:18:13 退回舊 head `095042c970`。核准的是修正後重新送審的 `94f7f46bc3`。
+- GitHub `reviews` 全為空，作者與合併者都是共用帳號 `ajoe734`，所以 GitHub 帳號無法證明審查者身分。
+
+來源：`ai-status.sh show <任務>`、活動紀錄的 `review_approved` 事件（與封存 `handoffs` 時間一致）、`gh pr view`、GitHub Actions 與 commit status API。
+
+### 8.3 核准 head、CI 與合併樹
+
+核准 head、送審 head、PR head 與合併的第二父提交，6 筆都是同一個 SHA。
+
+| PR | 核准 head | 同 SHA 的 CI（成功／略過） | 審查者的 `task-review-gate` |
+|---|---|---|---|
+| #2088 | `8defca4ac1c4a9f0422c2408d8f3fc461b4ffa2b` | `51543149551`（26／1） | 08:44:38 |
+| #2090 | `838191b06383737a1a5c7e4a0d2092b18d6154d4` | `51548202546`（14／8） | 08:57:59 |
+| #2083 | `94f7f46bc32ecd61a636061c82ce378b2997f862` | `51546177345`（26／1） | 09:22:39 |
+| #2093 | `7627a8d0e1dae0d0e25a6c68ca7e5f6bb16b894c` | `51551677835`（14／8） | 09:29:23 |
+| #2089 | `bb98250d2d107882e7809dd611dbc7112f8c84ae` | `51544894030`（26／1） | 09:01:21 |
+| #2096 | `e200d25a9606e493e5b5fda812808a4382fef566` | `51564084443`（14／8） | 10:40:18 |
+
+- 6 筆 CI 都在核准前完成，沒有失敗的工作。略過 8 項的 3 筆沒有執行 product 測試；略過 1 項的是自動發版請求。
+- 同一 head 的 `EMGI consumer repository boundary` 與 `Tooling scope review gate` 也都成功，#2083 另有 `Assisted Listing Intake Design Contract Gate` 成功。這些都不算獨審。
+- 自動檢查也會把 `task-review-gate` 設為 success。上表只採計說明為「Approved by assigned reviewer …」的紀錄。
+
+| PR | 合併 SHA | 第一父提交 | 實際 tree（與重算結果相同） | 檔案數 |
+|---|---|---|---|---|
+| #2088 | `38fabf44c96e6f8f27d14b5bf8d8eb919d0c76b9` | `53021cfcafdf62d0d44e900fda140d84277643de` | `4f402d6875ef09c3baeb07acc192db8bd4375242` | 11 |
+| #2090 | `f3e01ded11dd3e1b417887702b25703c83fa9fb4` | `38fabf44c96e6f8f27d14b5bf8d8eb919d0c76b9` | `38151259bf894197bb483a4b9eb88f8c4dee2c22` | 1 |
+| #2083 | `479f5658a351c302e2bc84b465647c1d9e6d2bcc` | `f3e01ded11dd3e1b417887702b25703c83fa9fb4` | `fb54a31b4936b399886d492d694379b6f9da7f84` | 3 |
+| #2093 | `30aa0a00d967ccc3b51d041ea2f6d0c31e231088` | `479f5658a351c302e2bc84b465647c1d9e6d2bcc` | `da93f2354a1daeae58f90bddcdf6e24b1910985d` | 1 |
+| #2089 | `d7cb88007378984af93bbe26c6bf5c22ff940340` | `30aa0a00d967ccc3b51d041ea2f6d0c31e231088` | `bd2268d18dbdf3afab30b831cc2ce33a4ba92d92` | 2 |
+| #2096 | `878025eebf0b3a44658dc5268f4a1dd66bdbf976` | `d7cb88007378984af93bbe26c6bf5c22ff940340` | `2b7717cffb9e1232d52dd747cfe70b8b7e949d91` | 4 |
+
+- `git merge-tree --write-tree <第一父提交> <核准 head>` 的結果 6 筆都與實際 tree 相同，**沒有差異檔案**。`git diff-tree --cc` 皆為空，合併帶入的檔案清單也與 PR 自身差異相同。
+- 6 筆中只有 #2093 動到 `.orchestrator/`，且只改測試檔 `test_worker_settlement_paths.py`。`scripts/` 沒有變更。
+
+### 8.4 原生查詢讀得到什麼
+
+對 37 筆逐一執行 `ai-status.sh show <任務>`，全部 exit 0，也都讀得到核准者及與合併相符的核准 head。但欄位位置有兩種：
+
+| 卡片狀態 | 筆數 | 核准 head 的位置 | 核准時間 |
+|---|---|---|---|
+| 已封存 | 34（含本節 6 筆） | `.snapshot.task.approved_head` | `.snapshot.handoffs` |
+| 未結案 | 3 | `.task.approved_head` | `show` 不輸出，要看 `ai-status.json` 的 `handoffs` 或活動紀錄 |
+
+第一個差異在頂層欄位：已封存卡沒有 `task`，只有 `snapshot`。
+
+```text
+$ ai-status.sh show ODP-INTAKE-SOURCE-FRESHNESS-POLICY-261224 | jq -c '{source, a: .task.approved_head, b: .snapshot.task.approved_head}'
+{"source":"archive","a":null,"b":"8defca4ac1c4a9f0422c2408d8f3fc461b4ffa2b"}
+$ ai-status.sh show DEV-FIX-6D87A6B140C433A0 | jq -c '{source, a: .task.approved_head, b: .snapshot.task.approved_head}'
+{"source":"active","a":"6fd8f625327e4eb92dc79d9deb7f4512d3dc7c1b","b":null}
+```
+
+依讀取方式推得的漏讀範圍（37 筆）：
+
+| 讀取方式 | 會漏掉 |
+|---|---|
+| 只讀 `.task.approved_head`，或只看 `ai-status.json` 的現有任務 | 34 筆已封存，含本節全部 6 筆 |
+| 只讀 `.snapshot.task`，或只接受 `done`／已封存 | 3 筆未結案 |
+| 只看 GitHub PR `reviews` | 37 筆 |
+
+### 8.5 三筆未結案卡
+
+| PR | 任務 | 核准者與時間 | 核准 head（等於合併的第二父提交） | 合併 SHA | 同 SHA 的 CI |
+|---|---|---|---|---|---|
+| #2069 | `DEV-FIX-6D87A6B140C433A0` | `Antigravity2` 05:21:35 | `6fd8f625327e4eb92dc79d9deb7f4512d3dc7c1b` | `a7d4814135cc71cc30d0009a6cad216f3eecfa3f` | `51488800683`（26／1） |
+| #2078 | `DEV-FIX-B6BADE7D67247963` | `Claude2` 03:51:48 | `0ed687c9d67a3ca67927bb7533ca999a22c37601` | `a09826ad58b4afe3a8358c75fd2e1afcb35c3de6` | `51501966260`（14／8） |
+| #2075 | `DEV-FIX-E41027A52C336538` | `Antigravity2` 03:42:37 | `20fd955e1e2876b22fc6ea99694cc53d107ce3f9` | `595fca32f82133648e3527ec9ddd71f240e94c74` | `51495842035`（26／1） |
+
+- **核准讀得到。** 三筆的 `.task.approved_head`、`.task.last_approved_by` 都有值，作者都是 `Claude`，與核准者不同池。重算合併樹也都與實際相同。
+- **未結案原因。** 三筆合併後都派過收尾，但 worker 都失敗，原文為 `You've hit your weekly limit · resets Dec 28, 12pm (UTC)`：#2075 於 05:01:26、#2069 於 06:08:19、#2078 於 07:13:23。暫停到期後派工雖恢復，查詢時三筆仍是 `review_approved`。
+- **會不會讓讀取方漏掉核准。** 讀 `.task.approved_head` 不會。只接受 `done` 或封存紀錄才會。
+- **#2069 另有外部驗收。** 看板 10:39 的備註寫明，尚無成功的自動 Dev 發版可作為該卡的驗收，所以額度恢復後也未必能立即結案。
+
+### 8.6 查證限制
+
+- `independent approval outstanding` 不在 `878025ee` 的程式中，只出現在本報告。版本庫內的 `scripts/orchestrator/rollout_supervisor_runtime.py` 也沒有核准檢查。
+- 找不到發出這句訊息的程式或原始輸出，因此**無法確認它檢查哪個範圍、讀哪個欄位、指哪一筆**。
+- 要定位來源，需要換版服務提供被判定缺審的 PR 或 commit，以及它的查詢指令與回應。
+- 第 1 節的 31 筆，本次只重跑原生查詢，核對核准 head、核准者與負責人。除 8.5 的三筆外，其 CI、合併樹與歷史作者沿用第 1 節的結果。
+- 本節沒有重審各 PR 的程式內容，只查核准紀錄、CI 與合併內容。
+- 看板與活動紀錄會繼續變動，以上是 2026-12-24 11:11 至 11:18 UTC 之間的讀數。稽核終點固定為 `878025ee`，之後的合併不在範圍內。
+- 全程唯讀，沒有補簽、改封存或請求換版。`68185e665500f73c285f94aa2be16678f0302359` 未推送也未修改，遠端查無 `fix/seed-dev-orders-reread-tooling-261224`。
+
+### 8.7 重查指令
+
+```bash
+A=53021cfcafdf62d0d44e900fda140d84277643de; B=878025eebf0b3a44658dc5268f4a1dd66bdbf976
+git rev-list --first-parent --count $A..$B            # 6
+git rev-list --first-parent --merges --count $A..$B   # 6
+git log --first-parent --merges --format='%H %P %s' $A..$B
+
+# 逐筆重算合併樹，兩欄應相同
+for m in $(git rev-list --first-parent $A..$B); do
+  echo "$m $(git merge-tree --write-tree $m^1 $m^2) $(git rev-parse $m^{tree})"
+done
+
+# 核准紀錄：同時支援未結案與已封存
+"$PANTHEON_STATUS_ROOT/scripts/ai-status.sh" show DEV-FIX-0644FCCCEBEFDAFD \
+  | jq '(.task // .snapshot.task) | {id, status, owner, reviewer, approved_head, last_approved_by}'
+
+gh api "repos/alfloop-dev/odayplus/commits/7627a8d0e1dae0d0e25a6c68ca7e5f6bb16b894c/statuses" \
+  -q '.[] | [.context, .state, .created_at, .description] | @tsv'
 ```
