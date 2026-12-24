@@ -37,22 +37,24 @@ class DeferredDenialAudit:
 
     An allowed check is written through, so it commits or rolls back with the
     write it admitted. A denial is held, because the refusal it causes rolls the
-    transaction back.
+    transaction back. ``attempt_recorded`` means the caller recorded the allowed
+    attempt before the transaction, so repeating that check adds nothing.
     """
 
-    def __init__(self, sink: Any) -> None:
+    def __init__(self, sink: Any, *, attempt_recorded: bool = False) -> None:
         self._sink = sink
+        self._attempt_recorded = attempt_recorded
         self.denials: list[AuditEvent] = []
 
     def record(self, event: AuditEvent) -> AuditEvent:
         if event.outcome == "deny":
             self.denials.append(event)
             return event
-        return event if self._sink is None else self._sink.record(event)
+        return event if self._sink is None or self._attempt_recorded else self._sink.record(event)
 
 
 @contextmanager
-def deferred_denials(sink: Any) -> Iterator[DeferredDenialAudit]:
+def deferred_denials(sink: Any, *, attempt_recorded: bool = False) -> Iterator[DeferredDenialAudit]:
     """Write denials held by the enclosed transaction once it has ended.
 
     Enclose the outermost business transaction. That transaction may hold the
@@ -60,7 +62,7 @@ def deferred_denials(sink: Any) -> Iterator[DeferredDenialAudit]:
     ends could wait on itself. A failed write is logged and never replaces the
     refusal, which has already been decided.
     """
-    audit = DeferredDenialAudit(sink)
+    audit = DeferredDenialAudit(sink, attempt_recorded=attempt_recorded)
     try:
         yield audit
     finally:
@@ -182,6 +184,41 @@ def _declared_query_scope_tenant(tenant_id: str | None) -> str | None:
     if isinstance(tenant_id, str) and tenant_id.strip():
         return tenant_id.strip()
     return None
+
+
+def _access_target(resource: dict[str, Any] | None, tenant_id: str | None) -> ResourceDescriptor:
+    """Name what an access record is about: one stored object, or a declared query scope."""
+    if resource is None:
+        return ResourceDescriptor(type=COLLECTION_RESOURCE_TYPE, resource_id=None,
+                                  tenant_id=_declared_query_scope_tenant(tenant_id))
+    return ResourceDescriptor(
+        type="intake" if ("url" in resource or "parsedFields" in resource) else "listing",
+        resource_id=resource.get("id") or resource.get("listingId") or resource.get("listing_id"),
+        tenant_id=_target_resource_tenant(resource),
+    )
+
+
+def _access_event(principal: Principal, action: Action, target: ResourceDescriptor,
+                  decision: Decision, correlation_id: str | None) -> AuditEvent:
+    return build_security_event(AccessRequest(
+        principal=principal, action=action, resource=target,
+        environment=Environment(source_ip=None, attributes={"correlation_id": correlation_id or "unknown"}),
+    ), decision)
+
+
+def unavailable_flag_denial(principal: Principal, action: Action, record: dict[str, Any], *,
+                            reason: str, correlation_id: str | None) -> AuditEvent:
+    """The denial of a granted command whose rollout flag cannot be established.
+
+    ``record`` is the stored row the command was about to write. A row that
+    names no object, such as a batch that does not exist yet, is refused as a
+    collection in the caller's verified tenant.
+    """
+    target = _access_target(record, None)
+    if target.resource_id is None:
+        target = _access_target(None, principal.tenant_id)
+    return _access_event(principal, action, target,
+                         Decision.deny(reason, policy_id="intake_feature_flag"), correlation_id)
 
 
 def intake_resource_in_scope(principal: Principal, resource: dict[str, Any]) -> bool:
@@ -315,40 +352,17 @@ def authorize_intake_action(
     # that the allow path, the deny path, and the audit trail can never disagree
     # about which tenant was actually evaluated.
     is_collection_request = resource is None
-    if is_collection_request:
-        target_tenant = _declared_query_scope_tenant(tenant_id)
-        res_type = COLLECTION_RESOURCE_TYPE
-        res_id = None
-        scope_subject = collection_scope
-    else:
-        target_tenant = _target_resource_tenant(resource)
-        res_type = "intake" if ("url" in resource or "parsedFields" in resource) else "listing"
-        res_id = resource.get("id") or resource.get("listingId") or resource.get("listing_id")
-        scope_subject = resource
+    target = _access_target(resource, tenant_id)
+    target_tenant, res_type, res_id = target.tenant_id, target.type, target.resource_id
+    scope_subject = collection_scope if is_collection_request else resource
 
     def _raise_and_audit(status_code: int, detail: str, *, decision: Decision | None = None) -> None:
         if audit_log is not None:
-            action_enum = map_action_to_enum(action)
-            desc = ResourceDescriptor(
-                type=res_type,
-                resource_id=res_id,
-                tenant_id=target_tenant,
-            )
-            access = AccessRequest(
-                principal=principal,
-                action=action_enum,
-                resource=desc,
-                environment=Environment(
-                    source_ip=None,
-                    attributes={"correlation_id": correlation_id or "unknown"}
-                ),
-            )
             dec = decision or Decision.deny(
                 reason=detail,
                 policy_id="intake_authorization",
             )
-            event = build_security_event(access, dec)
-            audit_log.record(event)
+            audit_log.record(_access_event(principal, map_action_to_enum(action), target, dec, correlation_id))
         raise HTTPException(status_code=status_code, detail=detail)
 
     # 1. Authenticated check
@@ -604,27 +618,12 @@ def authorize_intake_action(
 
     # Mandatory immutable audit recording for all authorized intake actions
     if audit_log is not None:
-        action_enum = map_action_to_enum(action)
-        desc = ResourceDescriptor(
-            type=res_type,
-            resource_id=res_id,
-            tenant_id=target_tenant,
-        )
-        access = AccessRequest(
-            principal=principal,
-            action=action_enum,
-            resource=desc,
-            environment=Environment(
-                source_ip=None,
-                attributes={"correlation_id": correlation_id or "unknown"},
-            ),
-        )
         decision = (
             tenant_decision
             if "cross_tenant_waiver" in tenant_decision.obligations
             else Decision.allow("authorized")
         )
-        audit_log.record(build_security_event(access, decision))
+        audit_log.record(_access_event(principal, map_action_to_enum(action), target, decision, correlation_id))
 
 
 

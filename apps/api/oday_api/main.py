@@ -1268,7 +1268,7 @@ else:
             # post-enqueue check below still authorizes the actual replay.
             _authorize_job_access(job_request, request)
             with _batch_intake_write(
-                job_request.job_type, idempotency_tenant_id,
+                request, job_request.job_type, idempotency_tenant_id,
                 # A reserved command only replays its original job.
                 admitted=bool(queue_idempotency_key)
                 and job_queue.get_by_idempotency_key(queue_idempotency_key) is not None,
@@ -1311,25 +1311,35 @@ else:
             }
 
         @contextmanager
-        def _batch_intake_write(job_type: str, tenant_id: str | None, *, admitted: bool = False):
+        def _batch_intake_write(request: Request, job_type: str, tenant_id: str | None, *, admitted: bool = False):
             """Admit one batch job write under the legacy Intake cutover check.
 
             The check and the write share one SQL transaction, so an activation
             either waits for this write or refuses it. Audit records follow after
-            it: flag administration locks its row before the audit chain.
+            it: flag administration locks its row before the audit chain. So does
+            the denial of an unusable flag owner, after the rollback.
             """
             if job_type != "batch-listing-intake" or admitted:
                 yield
                 return
+            from apps.api.oday_api.security.dependencies import principal_from_headers
             from apps.worker.oday_worker.handlers import refuse_cut_over_batch_intake
+            from modules.listing.application.intake_authorization import deferred_denials
             from modules.opsboard.application.network_listings import (
                 NetworkListingWriteRetired,
                 NetworkListingWriteUnavailable,
+                recorded_flag_refusals,
             )
+            from shared.auth import Action
 
             engine = getattr(bundle, "engine", None)
             try:
-                with engine.transaction() if engine is not None else nullcontext():
+                with (
+                    deferred_denials(audit_log) as audit,
+                    recorded_flag_refusals(audit, principal_from_headers(request.headers), Action.CREATE,
+                                           correlation_id=request.state.correlation_id),
+                    engine.transaction() if engine is not None else nullcontext(),
+                ):
                     refuse_cut_over_batch_intake(
                         tenant_id, feature_flags=feature_flags, engine=engine, job_queue=job_queue,
                     )
@@ -1649,6 +1659,10 @@ else:
                         detail="job not found",
                     )
                 if job.job_type == "assisted-listing-intake":
+                    from modules.listing.application.intake_authorization import (
+                        authorize_intake_action,
+                        deferred_denials,
+                    )
                     from modules.listing.application.intake_workflow_bootstrap import (
                         IntakeWorkflowUnavailable,
                     )
@@ -1658,6 +1672,7 @@ else:
                         NetworkListingPolicyError,
                         NetworkListingService,
                         NetworkListingWriteUnavailable,
+                        recorded_flag_refusals,
                     )
                     from modules.opsboard.application.operator_actor import operator_actor
                     from shared.infrastructure.persistence.assisted_listing_intake import (
@@ -1688,13 +1703,7 @@ else:
                     # the row locks would take the audit chain before the flag row,
                     # the reverse of flag administration, and could deadlock. Only
                     # a denial found by the recheck is added, after the rollback.
-                    recheck = InMemoryAuditLog()
-
-                    def authorize_retry(current: dict[str, Any]) -> None:
-                        from modules.listing.application.intake_authorization import (
-                            authorize_intake_action,
-                        )
-
+                    def authorize_retry(current: dict[str, Any], audit: Any) -> None:
                         if current.get("id") != intake["id"] or current.get("jobId") != job_id:
                             raise HTTPException(404, "job not found")
                         resource = {**current, "submitter": current.get("submittedBy"),
@@ -1702,7 +1711,7 @@ else:
                         authorize_intake_action(
                             principal,
                             "reopen_quarantine" if current.get("stage") == "QUARANTINED" else "reopen_failed",
-                            resource=resource, audit_log=recheck,
+                            resource=resource, audit_log=audit,
                             correlation_id=request.state.correlation_id,
                         )
 
@@ -1713,18 +1722,18 @@ else:
                             intake_repository=repository, seed_fixtures=False, tenant_id=active_tenant_id,
                             feature_flags=feature_flags, job_queue=job_queue,
                         )
-                        result = service.retry_intake(
-                            intake_id=intake["id"], actor_role_id=actor.role_id,
-                            actor_name=actor.subject_id, tenant_id=actor.tenant_id,
-                            correlation_id=request.state.correlation_id,
-                            idempotency_key=request.headers.get("Idempotency-Key"), job_queue=job_queue,
-                            authorize_existing=authorize_retry,
-                        )
-                    except HTTPException:
-                        for event in recheck.list_events():
-                            if event.outcome == "deny":
-                                audit_log.record(event)
-                        raise
+                        with (
+                            deferred_denials(audit_log, attempt_recorded=True) as audit,
+                            recorded_flag_refusals(audit, principal, Action.UPDATE,
+                                                   correlation_id=request.state.correlation_id),
+                        ):
+                            result = service.retry_intake(
+                                intake_id=intake["id"], actor_role_id=actor.role_id,
+                                actor_name=actor.subject_id, tenant_id=actor.tenant_id,
+                                correlation_id=request.state.correlation_id,
+                                idempotency_key=request.headers.get("Idempotency-Key"), job_queue=job_queue,
+                                authorize_existing=lambda current: authorize_retry(current, audit),
+                            )
                     except NetworkListingWriteUnavailable as exc:
                         raise HTTPException(503, str(exc)) from exc
                     except IntakeWorkflowUnavailable as exc:
@@ -1922,7 +1931,7 @@ else:
             if callable(queue_commit_section):
                 get_pending_commit = getattr(job_queue, "get_pending_commit", None)
                 unresolved_fn = getattr(audit_log, "unresolved_events", None)
-                with _batch_intake_write(job.job_type, active_tenant_id), queue_commit_section() as queue_tx:
+                with _batch_intake_write(request, job.job_type, active_tenant_id), queue_commit_section() as queue_tx:
                     pending_commit = (
                         get_pending_commit(job.job_id) if callable(get_pending_commit) else None
                     )
@@ -1973,7 +1982,7 @@ else:
                         audit_log.record(retry_audit_event)
             else:
                 try:
-                    with _batch_intake_write(job.job_type, active_tenant_id):
+                    with _batch_intake_write(request, job.job_type, active_tenant_id):
                         job_queue.update_status(
                             job.job_id,
                             JobStatus.QUEUED,
