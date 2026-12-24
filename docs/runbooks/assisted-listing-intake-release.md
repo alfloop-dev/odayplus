@@ -190,7 +190,67 @@ Triggers: see `rollback_triggers.yaml` (§5.1). On any trigger:
 4. Capture the evidence packet fields listed in
    `rollback_triggers.yaml → evidence_packet.required_fields`.
 
-## 7. Verification commands (release gate)
+## 7. Release check: first deployment that includes migration 000041
+
+Applies **once per environment**: to the first release that contains
+`infra/db/migrations/000041_native_intake_source_freshness.sql` (Alembic `0035`,
+PR #2052, merge `6faf46c7`) when that environment has not applied it yet:
+
+```sql
+SELECT version_num FROM public.oday_plus_alembic_version;  -- below 0035: this check applies
+```
+
+A first release into an empty environment has no old API, so the check is not applicable.
+
+**Why.** Each queued SiteScore job stores a hash of its source's
+`intake.source_registry` row, and the worker compares it again before and after
+inference. This covers both job types: `intake-sitescore` (queued by a promotion
+approval) and `sitescore-execution` (an operator's rescore). Releases before PR
+#2052 hash every column; later releases leave out the two freshness columns that
+000041 adds. The two sides agree on jobs queued before the migration, but the old
+API and the new worker disagree on jobs queued after it. Such a job ends with `SITESCORE_ADMISSION_CHANGED`. Migration
+000042 (Alembic `0036`) only fills those two columns and adds no further risk.
+
+**What the deploy script already does.** Before the migration,
+`product_ops/deployment/deploy_cloud_run_waji.sh` pauses the scheduler and worker
+triggers and waits for old executions to end (PR #2066). It does not stop the old
+API, which keeps all traffic until the candidate checks pass and can still queue
+work. The script needs no change, and the queue does not have to be empty.
+
+| Step | When | Action |
+|---|---|---|
+| 1. Pause score submission | Before the deployment starts its migration job (`execute_job "migration"`) | Tell reviewers and operators to stop every action that queues a score: approving a promotion, retrying a score job, and requesting or retrying a rescore on the network scoring page. This is an operator instruction: no switch in the deploy script enforces it. |
+| 2. Keep it paused | From the migration until the new API takes over, meaning API traffic is 100% on the new revision | Resume only after the deployment itself succeeds. The live E2E gate runs after the traffic switch, and its failure returns traffic to the old API. |
+| 3. Check for failures | After the worker trigger has resumed and the queue has been processed | Run the query below for every tenant and record the result, including "0 rows". |
+| 4. Handle any rows | Before closing the check | `intake-sitescore`, `FAILED`: on the new release, an authorized reviewer retries it through `POST /api/v1/jobs/{job_id}/retry`, which repeats the admission check and stores a new hash. `sitescore-execution`: a retry is refused with `SITESCORE_REPLAY_PINNED_INPUT_CHANGED` because the request keeps its old hash, and the failed request normally also blocks a new rescore of that candidate, so escalate it. Also escalate any `DEAD_LETTER` job: it has no attempts left. |
+
+```sql
+-- workflow.jobs is tenant-isolated: without app.tenant_id the result is empty, not clean.
+BEGIN READ ONLY;
+SELECT set_config('app.tenant_id', '<tenant uuid>', true);
+SELECT job_id, job_type, status, attempt, updated_at
+FROM workflow.jobs
+WHERE job_type IN ('intake-sitescore', 'sitescore-execution')
+  AND status IN ('FAILED', 'DEAD_LETTER')
+  AND last_error->>'code' = 'SITESCORE_ADMISSION_CHANGED'
+  AND updated_at >= '<migration start, UTC>';
+ROLLBACK;
+```
+
+**Rolling back.** This includes the automatic traffic and trigger restore after a
+failed deployment. Returning to a release before PR #2052 does not remove the
+columns (the migrations are expand-only), so the old worker hashes them too. Jobs
+queued before the migration, and jobs queued by the new API, can then fail with the
+same code. Keep score submission paused, repeat step 3 after the old worker has run,
+and handle failures as in step 4 on whichever release stays in service. Rolling
+back to a release that already contains PR #2052 does not have this problem.
+
+**Intake installed after Alembic.** The migration job runs Alembic first and the
+Intake schema second. In a new environment 000041 and 000042 therefore find no Intake
+context and skip. Apply both files, in that order, once Intake is installed; until
+then every source reads `UNKNOWN`. 000042 refuses to run without 000041's columns.
+
+## 8. Verification commands (release gate)
 
 ```bash
 python3 -m pytest tests/ops/test_assisted_listing_intake_release.py -q

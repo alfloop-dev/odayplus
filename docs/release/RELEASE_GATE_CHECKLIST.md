@@ -1,12 +1,12 @@
 ---
 doc_id: ODP-R0-RELEASE-GATE-CHECKLIST
 title: "ODay Plus Release Gate Checklist"
-version: 0.1.0
+version: 0.1.1
 status: approved
 document_class: release-governance
 project: ODay Plus
 language: zh-TW
-updated_at: 2026-06-26
+updated_at: 2026-12-24
 owner: "QA Lead / Release Owner"
 approvers: "Product Lead / Architecture Owner / SRE Owner / Security Owner"
 content_format: markdown
@@ -131,6 +131,7 @@ Allowed statuses: `not-started`, `passed`, `passed-with-deviation`, `failed`, `n
 | Monitoring watch window assigned | watch plan | not-started |
 | Runbook updated for changed operational behavior | runbook diff | not-started |
 | Backup/DR impact reviewed where applicable | DR review | not-started |
+| First deployment that includes migration 000041: score submission paused from the migration until the new API takes over, then `SITESCORE_ADMISSION_CHANGED` failures checked (also after any rollback) | [Assisted Listing Intake release runbook §7](../runbooks/assisted-listing-intake-release.md#7-release-check-first-deployment-that-includes-migration-000041) result per tenant, or `not-applicable` when the environment already runs Alembic `0035` or later | not-started |
 
 ## 11. Audit and Subsidy Evidence Gate
 
@@ -157,3 +158,4 @@ Allowed statuses: `not-started`, `passed`, `passed-with-deviation`, `failed`, `n
 | Version | Date | Change Class | Summary | Author | Approver |
 |---|---|---|---|---|---|
 | 0.1.0 | 2026-06-26 | C1 | Initial release gate checklist derived from ODP QA, SD, and OPS documents | Codex2 | Claude |
+| 0.1.1 | 2026-12-24 | C1 | Added the first-deployment check for Intake migration 000041 (ODP-INTAKE-SOURCE-FRESHNESS-POLICY-261224) | Claude | Pending review (Claude2) |
