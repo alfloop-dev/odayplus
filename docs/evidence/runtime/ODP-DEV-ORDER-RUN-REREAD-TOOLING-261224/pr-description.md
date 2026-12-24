@@ -1,10 +1,10 @@
 # 草稿 PR 說明：dev 舊訂單 run 的還原與重讀工具
 
-> 資料標示：**SIMULATED**。這是草稿文字，PR **尚未開立**；工具分支已於 2026-12-24 推送，尚未合併。dev 尚未修復。
+> 資料標示：**SIMULATED**。這是草稿文字，PR **尚未開立**，由 Supervisor 開立；工具分支已於 2026-12-24 推送，尚未合併。dev 尚未寫入，也尚未修復。
 >
 > - base：`seed-dev-data-backfill`
-> - head：`fix/seed-dev-orders-reread-tooling-261224`，提交 `4ec4ee360f6b8495b7b0895d02a28da5ff1b4ec7`
-> - 標題：`ODP-DEV-ORDER-RUN-REREAD-TOOLING-261224: restore and reread tooling for dev orders runs`
+> - head：`fix/seed-dev-orders-reread-long-window-recovery-261224`，提交 `0b5efea821495d768531fd99d7827ddb1274bb2a`（接續並取代 `fix/seed-dev-orders-reread-tooling-261224` 的 `4ec4ee360f`）
+> - 標題：`DEV-FIX-12E2AFB1B00D44E3: restore and reread tooling for dev orders runs`
 > - 開 PR 前：再讀回一次遠端 SHA，確認仍等於上述提交。以下為 PR 內文。
 
 ---
@@ -24,6 +24,7 @@
 - `check`：只讀，列出缺少的訂單、計畫進度與各項核對。
 - `restore`：還原 `d665b471` 寫入後從來源刪除的 145 筆模擬訂單。名單、商家或任一筆雜湊不符，整批不寫。
 - `reread`：依已審查的 57 步計畫重讀與核准結清，再補每日證明（步驟 58）。任何一步失敗就停止，可續跑。
+- 步驟 33 的重讀被切斷後可復原：先用 32 天視窗結清中斷的重讀，再用原本的 31 天視窗同列結清原 run 與中斷的重讀。中斷的重讀是 `RECONCILIATION_FAILED` 時只做第二段。需要含 #2109（`1ac2940012`）的 `dev` 程式，不支援時在連線前失敗。
 
 重讀與結清只呼叫 `dev` 既有的 `product_ops.data_platform.backfill`；是否結清只讀 `model_ready.order_run_settlements`。
 
@@ -60,8 +61,8 @@ gh workflow run seed-dev-orders-reread.yml --repo alfloop-dev/odayplus --ref see
 
 ## 測試與限制
 
-- 25 項目標測試在本機通過，0 略過。詳見 `dev` 分支的 `docs/evidence/runtime/ODP-DEV-ORDER-RUN-REREAD-TOOLING-261224/README.md` 第 4 節。
-- **步驟 33 被切斷後可能無法復原**：它已是 CLI 上限的 31 天視窗。工具會在寫入前拒絕；處理方式見操作手冊第 5 節停止方法第 4 點。
+- 33 項工具測試與 10 項結清回歸在本機通過，0 失敗、0 略過。逐項輸出與修正前對照見 `dev` 分支的 `docs/evidence/runtime/ODP-DEV-ORDER-RUN-REREAD-TOOLING-261224/local-verification.md`。
+- **步驟 53 被切斷後可能無法復原**（既有限制，本次未改）：請單獨執行，開始後不要取消。見操作手冊第 5 節停止方法第 5 點。
 - base 為 `seed-dev-data-backfill` 的 PR 不會執行 CI，所以這組測試沒有 GitHub 結果。
 - 執行時會取用當下最新的 `dev` 程式。計畫與訂單清單有固定雜湊，`dev` 程式沒有固定版本。
 - 尚未在 GitHub runner、Atlas 或 Cloud SQL 執行。

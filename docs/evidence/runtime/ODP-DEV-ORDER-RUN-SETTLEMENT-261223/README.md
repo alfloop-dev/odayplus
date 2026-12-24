@@ -10,7 +10,8 @@
 - 乾淨的舊格式 run 用現有規則重讀就能結清。另外 **5** 筆需要核准結清，比開卡時多 1 筆：`d665b471` 也需要。它失敗前已寫入 4,190 筆 lineage，現有「空失敗」規則永遠不會接受它。
 - **目前有一個前置阻擋**：`d665b471` 寫入的訂單中有 145 筆已從模擬來源刪除，內容無法重現，結清會被拒絕。先還原這 145 筆（第 4 節），否則 dev 的合格數仍是 0。
 - 每日餵送已由 #2067 改用 dev 版程式（2026-12-24 併入 `seed-dev-data-backfill`，首跑 Actions 51474367526 成功）。從 2026-12-23 這天起不再新增舊格式 run，步驟 57 的迄日不必延後。
-- 第 4、5 節的執行工具是 `seed-dev-orders-reread` workflow，分支 `fix/seed-dev-orders-reread-tooling-261224` 已推送，2026-12-24T18:39:28Z 讀回的遠端 SHA 為 `4ec4ee360f6b8495b7b0895d02a28da5ff1b4ec7`；**未合併、未執行**。本機測試結果見[證據第 4 節](../ODP-DEV-ORDER-RUN-REREAD-TOOLING-261224/README.md)。
+- 第 4、5 節的執行工具是 `seed-dev-orders-reread` workflow，提交 `0b5efea821495d768531fd99d7827ddb1274bb2a`，分支 `fix/seed-dev-orders-reread-long-window-recovery-261224` 已推送；**PR 尚未開立，待獨審，未合併、未執行**。合併目標 `seed-dev-data-backfill` 的 PR 不會跑 CI，本機測試結果見 [local-verification.md](../ODP-DEV-ORDER-RUN-REREAD-TOOLING-261224/local-verification.md)。
+- 步驟 33 被切斷後，工具現在可以復原（第 5 節停止方法第 4 點）。它需要含 #2109（`1ac2940012`）的 `dev` 程式；載入的程式不支援時，工具在連線前就失敗。
 
 ## 2. 重新核對的事實
 
@@ -91,7 +92,7 @@ run -f operation=reread -f from_step=1 -f to_step=12 \
 - 順序：`check` → `restore` → `reread`。步驟 58 是 D 的每日證明。
 - 確認字串必須完全相符：`restore` 用 `WRITE-DEV-SIMULATED-ORDERS restore`；`reread` 用 `WRITE-DEV-SIMULATED-ORDERS reread <起>-<迄>`，起迄要與 `from_step`、`to_step` 相同，單一步驟寫成 `22-22`。
 - 五項核准資訊由執行者在觸發時逐項輸入，缺一就在連線資料庫或 Mongo 前失敗。工具不帶預設值，也不取觸發者。核准時間必須含時區且不得在未來，佐證必須是 https 網址，紀錄人不得與核准人相同。`check` 只讀，不需要這些輸入。**repo 是公開的**，輸入值與 log 任何人都看得到，不要填個資、內部網址或其他敏感內容。
-- 核准結清的步驟（22、24、33、53、54）建議各自單獨觸發，讓理由對應到該 run。**步驟 33 務必單獨觸發，開始後不要取消**：它被切斷後可能無法復原，見下方停止方法第 4 點。
+- 核准結清的步驟（22、24、33、53、54）建議各自單獨觸發，讓理由對應到該 run。**步驟 53 開始後不要取消**：它被切斷後目前可能無法復原，見停止方法第 5 點。
 - 續跑：從結果列印的 `next_step` 開始。已完成的步驟自動略過；前面有未完成的步驟就拒絕，不能跳號。
 - 批次大小：workflow 固定設定 `ODP_DATA_BATCH_SIZE=20000`，不必輸入。每步開始前先數來源筆數，超過 20,000 就拒絕，確保一步只用一個來源批次。
 - 每次觸發只有一個寫入 job（GitHub 時限 340 分鐘）。預估會讓 job 超過 270 分鐘的步驟不會開始，結果顯示 `PAUSED next_step=N`，不算失敗。以每筆 1.8 秒估算可分為 1–12、13–20、21、22、23–26、27–42、43–57、58，合計約 27 小時；以 1.3 秒估算約 20 小時（都含每步 3 分鐘的額外時間）。
@@ -118,15 +119,30 @@ run -f operation=reread -f from_step=1 -f to_step=12 \
    gh api repos/alfloop-dev/odayplus/git/refs -f ref=refs/tags/seed-dev-orders-reread-stop -f sha="$(git rev-parse origin/dev)"
    gh api -X DELETE repos/alfloop-dev/odayplus/git/refs/tags/seed-dev-orders-reread-stop
    ```
-2. 立即停止：`gh run cancel <run id>`。工具會把該 run 記為 `FAILED`，通常從同一步驟續跑即可。步驟 33 請改用第 1 點。
-3. 若中斷的重讀已寫入新訂單，或 runner 直接消失使該 run 停在 `RUNNING`，它會擋住同一視窗。續跑時工具會拒絕並印出它的 run id；以該步驟單獨觸發並加上 `-f recover_run_id=<run id>`（`RUNNING` 需滿 24 小時）。這也是一次核准結清。
-   - 復原本身又被切斷時，做法相同：不帶 `recover_run_id` 再觸發一次，工具會印出下一個要復原的 run id。每次觸發只復原一筆，照提示重複到結果為 `RESULT: OK`。
-   - 兩筆都需要核准的 run 不能用同一個視窗結清，所以復原視窗會視需要加長，每次加 1 天。步驟 22、24、53、54 第一次復原最長分別為 28、15、10、9 天，都在 CLI 的 31 天上限內。
-4. **以下兩種情況無法用 `recover_run_id` 復原**，工具會在寫入前拒絕，並顯示 `RECOVER_RUN_ID cannot recover it`：
-   - **步驟 33**：視窗本來就是 31 天，加 1 天會超過上限。只要它的重讀停在 `RUNNING`、對帳失敗，或失敗前已寫入新訂單，就屬於這種情況。單純失敗、沒有寫入新訂單時，直接重跑步驟 33 即可。
-   - **步驟 58**：同一個營業日的重讀被切斷兩次。單日證明不能加長視窗；只切斷一次仍可復原。
+2. 立即停止：`gh run cancel <run id>`。工具會把該 run 記為 `FAILED`。沒有寫入新訂單時，從同一步驟續跑即可；否則依第 3、4 點復原。步驟 53 請改用第 1 點。
+3. 若中斷的重讀已寫入新訂單、對帳失敗，或 runner 直接消失使該 run 停在 `RUNNING`，它會擋住同一視窗。續跑時工具會拒絕並印出它的 run id；以該步驟單獨觸發並加上 `-f recover_run_id=<run id>`（`RUNNING` 需滿 24 小時）。這也是一次核准結清。
+   - 步驟 33 以外，復原本身又被切斷時做法相同：不帶 `recover_run_id` 再觸發一次，工具會印出下一個要復原的 run id。每次觸發只復原一筆，照提示重複到結果為 `RESULT: OK`。
+   - 這些步驟的復原視窗會視需要加長，每次加 1 天。步驟 22、24、54 第一次復原最長分別為 28、15、9 天，都在 31 天上限內。
+4. **步驟 33 的復原**（2026-05-01 → 06-01，已是一般上限的 31 天）。同樣單獨觸發並加上 `recover_run_id`，工具會依序做兩段：
 
-   遇到時請停止，不要重試，也不要手動改資料庫。後續步驟會一直被擋住，Forecast 合格數維持 0。解法是另開一張卡修改 `dev` 的 `product_ops.data_platform.backfill`，例如讓同一次重讀可結清兩筆 run；目前**沒有**這個功能。
+   | 段 | 視窗 | `--settle-run` |
+   |---|---|---|
+   | A | 2026-05-01 → 06-02（32 天） | 中斷的重讀 |
+   | B | 2026-05-01 → 06-01（31 天） | 原 run `9903ec60…` 與中斷的重讀 |
+
+   ```bash
+   run -f operation=reread -f from_step=33 -f to_step=33 -f recover_run_id='<工具印出的 run id>' \
+     -f confirm='WRITE-DEV-SIMULATED-ORDERS reread 33-33' "${approval[@]}"
+   ```
+
+   - B 必須再列一次中斷的重讀，因為每筆核准只對當次重讀有效；所以它會有兩筆核准紀錄。核准理由要涵蓋原 run 與中斷的重讀。
+   - 中斷的重讀若是 `RECONCILIATION_FAILED`，工具會**略過 A，只做 B**。這種 run 只能由內容完全相同的視窗結清；06-01 的訂單在步驟 32 已載入，32 天視窗會多出這些訂單而被拒絕。B 一段就能結清兩筆。
+   - 兩段各自計算時間（各約 30–45 分鐘），之間會檢查停止標籤、每日餵送與 270 分鐘上限。停在兩段之間時顯示 `PAUSED next_step=33`；**用同一個 `recover_run_id` 再觸發**，只會執行 B。
+   - 復原又被切斷時，不帶 `recover_run_id` 再觸發一次，工具會印出要填的完整內容（多個 run id，以逗號分隔），整串照填即可。漏列或多列都會在寫入前拒絕。
+   - 失敗且沒有寫入任何訂單時不需要復原，直接重跑步驟 33。
+5. **以下兩種情況仍無法用工具復原**。遇到時請停止，不要重試，也不要手動改資料庫；後續步驟會被擋住，Forecast 合格數維持 0，需另開卡處理。
+   - **步驟 53**：原 run `a6a6ee0e` 是 `RECONCILIATION_FAILED`，而 10-23 的訂單在它之前已由 `2724c079` 載入（紀錄推得）。復原會用 10 天視窗，因內容多出 10-23 而被拒絕，工具顯示 `SETTLEMENT_REFUSED`。本機已用相同形狀的模擬資料重現。只有重讀停在 `RUNNING`、對帳失敗，或失敗前已寫入新訂單時才會遇到。
+   - **步驟 58**：同一個營業日的重讀被切斷兩次。單日證明不能加長視窗；只切斷一次仍可復原。工具會在寫入前拒絕，並顯示 `RECOVER_RUN_ID cannot recover it`。
 
 **C. 依序執行下表。** 必須由舊到新，因為重讀會讓資料的可用時間變成重讀當天，Forecast 訓練會排除在預測起點當時已成熟的 label。`9903ec60` 排在五月各週之後。任何一步不是成功就停止。
 
@@ -264,8 +280,9 @@ SELECT count(*) FILTER (WHERE is_training_eligible), count(*) FROM model_ready.f
 ## 8. 風險與未完成
 
 - **dev 未寫入、未讀回。** 5 筆 run 的內容是否能重現，只有在 dev 執行時才知道；本機測試用合成內容證明判定邏輯。
-- 還原與重讀工具已推送，但未合併、未在 GitHub 或 dev 執行；`d665b471` 的 145 筆尚未還原。
-- **步驟 33 被切斷後可能無法復原**，會擋住步驟 34 之後的全部工作，見第 5 節停止方法第 4 點。以每筆 1.3–1.8 秒估算約需 30–45 分鐘，建議單獨執行並全程看著。
+- 還原與重讀工具（`0b5efea821495d768531fd99d7827ddb1274bb2a`）未合併，也未在 GitHub 或 dev 執行；`d665b471` 的 145 筆尚未還原。
+- 步驟 33 被切斷後的復原只在隔離 PostgreSQL 以模擬資料驗證過，三種中斷狀態都能結清到 0 筆。**dev 上沒有執行過。**
+- **步驟 53 被切斷後可能無法復原**，會擋住步驟 54 之後的工作，見第 5 節停止方法第 5 點。它約 335 筆，以每筆 1.3–1.8 秒估算約 10–13 分鐘，建議單獨執行並全程看著。
 - 工具尚未實測的項目：GitHub 上的手動觸發、concurrency 排隊與讓出、取消訊號與 job 時限；Atlas 是否允許 transaction；Cloud SQL Proxy 與 GCP 憑證能否維持整個 job；dev 的實際內容與資料庫負載。詳見 [local-verification.md](../ODP-DEV-ORDER-RUN-REREAD-TOOLING-261224/local-verification.md) 第 4 節。
 - **每日餵送中斷後，隔日會跳過那一天並顯示成功（#2067 未處理）。** 它以「資料庫最新訂單日」決定從哪天開始。若在寫入訂單後、run 完成前中斷，下一次會認為那天已完成，跳過並顯示成功。訂單是逐筆提交的，所以那天**可能只有部分訂單**；那筆 run 也會一直停在 `RUNNING` 或 `FAILED`，Forecast 合格數再度變 0。餵送失敗或取消後，請執行 `check`，看 `unsettled_not_in_plan`。處理方式是核准後重讀那一天，會同時補齊訂單並結清 run（`RUNNING` 需滿 24 小時），使用該日的 UTC 視窗：
 
