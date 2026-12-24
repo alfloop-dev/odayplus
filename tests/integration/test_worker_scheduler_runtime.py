@@ -3,13 +3,13 @@
 These tests exercise the runtime layer that replaced the heartbeat-only worker
 and scheduler processes:
 
-1. ``ODayScheduler`` enqueues a scheduled external-fetch job and ``ODayWorker``
-   claims, executes, and marks it ``SUCCEEDED`` end-to-end.
-2. ``ODayWorker`` retries a failing job three times and then dead-letters it to
+1. ``ODayWorker`` retries a failing job three times and then dead-letters it to
    ``FAILED`` (the claim -> execute -> retry -> dead-letter path).
-3. Scheduler enqueue is idempotent within a schedule window.
-4. ``DurableExternalFetchStateStore`` persists the success watermark across a
-   simulated process restart (build_persistence(durable) -> close -> reopen).
+2. A lost lease never overwrites the replacement worker's state.
+3. Queue enqueue is idempotent by key.
+
+The scheduler tick is covered by ``test_store_ops_state_materializer.py`` and
+the retired ``external-fetch`` job by ``test_external_data_cutover_prep.py``.
 """
 
 from __future__ import annotations
@@ -21,11 +21,7 @@ from datetime import date, timedelta
 
 import pytest
 
-from apps.scheduler.oday_scheduler.main import ODayScheduler
 from apps.worker.oday_worker.main import ODayWorker
-from modules.external_data.workers.scheduled_fetch import (
-    TenantScopedExternalFetchStateStore,
-)
 from modules.forecastops import (
     ForecastOpsService,
     StoreDayObservation,
@@ -38,9 +34,7 @@ from shared.infrastructure.persistence.factory import _durable_bundle, build_per
 from shared.jobs.queue import JobRequest, JobStatus
 from shared.jobs.registry import JobRegistry
 
-PROVIDER_ID = "listing.partner_feed"
 TENANT_ID = "tenant-test"
-OTHER_TENANT_ID = "tenant-other"
 
 
 def _forecast_policy_repository() -> InMemoryDecisionPolicyRepository:
@@ -49,29 +43,9 @@ def _forecast_policy_repository() -> InMemoryDecisionPolicyRepository:
     )
 
 
-def _tenant_watermark(bundle, tenant_id: str = TENANT_ID):
-    """Watermark as the scheduled path writes it: namespaced per tenant."""
-    scoped = TenantScopedExternalFetchStateStore(
-        bundle.external_fetch_state_store, tenant_id
-    )
-    return scoped.last_success_watermark(PROVIDER_ID)
-
-
 @pytest.fixture
 def db_path(tmp_path) -> str:
     return str(tmp_path / "durable.sqlite3")
-
-
-@pytest.fixture
-def legacy_fetch_mode(monkeypatch):
-    """Name the cutover arm the external-fetch cases below run in.
-
-    ODP-XR-CUTOVER-ACTIVATE-002 made ``PLATFORM_PRIMARY`` the deployment
-    default, so a scheduler tick no longer enqueues ``external-fetch`` and the
-    worker no longer executes it. The forecastops cases in this module are
-    unaffected, so the mode is requested per test rather than made autouse.
-    """
-    monkeypatch.setenv("ODAY_MARKET_DATA_FACADE_MODE", "LEGACY_ONLY")
 
 
 def _queued_of_type(bundle, job_type: str) -> list:
@@ -92,32 +66,6 @@ def _seed_forecast_series(bundle, store_id: str) -> None:
         ),
         tenant_id=TENANT_ID,
     )
-
-
-def test_scheduler_enqueue_then_worker_claim_execute_success(legacy_fetch_mode) -> None:
-    """Scheduler enqueues external-fetch; worker claims, runs it, marks SUCCEEDED."""
-    bundle = build_persistence()  # in-memory
-    scheduler = ODayScheduler(persistence=bundle, tenant_id=TENANT_ID)
-    worker = ODayWorker(persistence=bundle)
-
-    scheduler.run_once()
-    queued = _queued_of_type(bundle, "external-fetch")
-    assert len(queued) == 1
-    assert queued[0].status == JobStatus.QUEUED
-    job_id = queued[0].job_id
-
-    assert worker.run_once() is True
-
-    executed = bundle.job_queue.get(job_id)
-    assert executed.status == JobStatus.SUCCEEDED
-    # The fetch advanced the success watermark for this tenant's provider,
-    # and only for that tenant.
-    assert _tenant_watermark(bundle) is not None
-    assert _tenant_watermark(bundle, OTHER_TENANT_ID) is None
-    assert bundle.external_fetch_state_store.last_success_watermark(PROVIDER_ID) is None
-
-    # No more queued work -> the next claim is a no-op.
-    assert worker.run_once() is False
 
 
 def test_idle_worker_loop_exports_metrics_without_claiming_a_job(monkeypatch) -> None:
@@ -273,24 +221,13 @@ def test_worker_retries_three_times_then_dead_letters() -> None:
     assert worker.run_once() is False
 
 
-def test_scheduler_enqueue_is_idempotent_within_window(legacy_fetch_mode) -> None:
-    """Two scheduler ticks in the same window produce a single external-fetch job."""
-    bundle = build_persistence()
-    scheduler = ODayScheduler(persistence=bundle, tenant_id=TENANT_ID)
-
-    scheduler.run_once()
-    scheduler.run_once()
-
-    assert len(_queued_of_type(bundle, "external-fetch")) == 1
-
-
 def test_queue_enqueue_is_idempotent_by_key() -> None:
     """Deterministic queue-level idempotency: same key never duplicates a job."""
     bundle = build_persistence()
     request = JobRequest(
-        job_type="external-fetch",
-        payload={"provider_id": PROVIDER_ID},
-        idempotency_key="scheduled-fetch:fixed-window",
+        job_type="store-ops-materialize",
+        payload={"tenant_id": TENANT_ID},
+        idempotency_key="store-ops-materialize:fixed-window",
     )
 
     first, created_first = bundle.job_queue.enqueue(request, correlation_id="c1")
@@ -299,27 +236,4 @@ def test_queue_enqueue_is_idempotent_by_key() -> None:
     assert created_first is True
     assert created_second is False
     assert first.job_id == second.job_id
-    assert len(_queued_of_type(bundle, "external-fetch")) == 1
-
-
-def test_durable_watermark_persists_across_restart(db_path, legacy_fetch_mode) -> None:
-    """Success watermark written through the worker survives a process restart."""
-    bundle = _durable_bundle(db_path)
-    try:
-        ODayScheduler(persistence=bundle, tenant_id=TENANT_ID).run_once()
-        assert ODayWorker(persistence=bundle).run_once() is True
-        watermark = _tenant_watermark(bundle)
-        assert watermark is not None
-    finally:
-        bundle.engine.close()
-
-    # Simulate process restart: new bundle pointed at the same on-disk file.
-    reopened = _durable_bundle(db_path)
-    try:
-        persisted = _tenant_watermark(reopened)
-        assert persisted is not None
-        assert persisted == watermark
-        # A different tenant does not inherit the restored watermark.
-        assert _tenant_watermark(reopened, OTHER_TENANT_ID) is None
-    finally:
-        reopened.engine.close()
+    assert len(_queued_of_type(bundle, "store-ops-materialize")) == 1

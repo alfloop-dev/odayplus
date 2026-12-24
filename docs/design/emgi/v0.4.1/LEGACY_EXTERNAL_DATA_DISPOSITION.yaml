@@ -627,11 +627,32 @@ retirements:
         reason: >-
           No product caller is left after the backfill CLI. Its removal, with
           listing_feed_store.py, belongs to the provider migration task.
-    post_release_acceptance:
-      check: >-
-        After the Dev deployment, read the external-fetch job count per status
-        once, using the existing release workflow's read-only identity.
-      status: NOT VERIFIED
+    gate_changes:
+      - path: delivery_toolchain/e2e/check_live_e2e_gate.py
+        change: >-
+          The external-fetch probe per provider and the checks on the run it
+          produced are removed. Provider probes, worker, audit, readable history,
+          no run of this gate and no surrogate value still block.
+      - path: delivery_toolchain/e2e/seed_product_e2e_data.py
+        change: The cutover-mode copy and the ingestion trigger are removed.
+    release_effect: >-
+      A worker job execution that claims a leftover external-fetch job reports
+      failure once, because the job is dead-lettered. If one is still queued when
+      a release drains the queue, that release can fail its worker step; the job
+      is terminal by then and is not claimed again.
+    open_items:
+      - item: Replacement sources in oday-data-platform are not enabled.
+        status: NOT DONE; see replacement.live_status.
+      - item: >-
+          Dev and staging releases of this change, and the external-fetch job
+          count per status after each deployment. Read the count once with the
+          existing release workflow's read-only identity.
+        status: NOT VERIFIED; no count is known, and it must not be reported as 0.
+      - item: >-
+          alfloop-dev/oday-data-platform scripts/reconcile_legacy_external_data.py
+          and emgi-cutover.md still call rollback_probe(), which no longer exists
+          here. They fail against an odayplus checkout with this change.
+        status: NOT DONE; needs its own change in that repository.
 
 # ---------------------------------------------------------------------------
 # Runtime closure invariants
