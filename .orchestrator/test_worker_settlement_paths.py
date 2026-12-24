@@ -423,7 +423,7 @@ class WorkerSettlementPathTests(unittest.TestCase):
             ):
                 state, entries, resume = self._poll_approval(
                     decision,
-                    self._parked_worker(),
+                    self._parked_worker(deferred_tool_use=None),
                     pid_alive=True,
                     later_status_doc=self.MOVED_STATUS,
                     assignment_matches=None,
@@ -436,15 +436,13 @@ class WorkerSettlementPathTests(unittest.TestCase):
                 self.assertEqual(state["queue"]["events"]["evt-1"]["status"], "completed")
                 self.assertEqual([entry["type"] for entry in entries], ["worker_superseded"])
 
-    def test_failed_runner_waits_for_its_process_to_exit_before_the_decision_settles(self) -> None:
-        """A runner that reported failure cannot continue, but it is not gone yet either."""
+    def _assert_decision_waits_for_exit(self, worker: dict, *, terminations: int) -> None:
         for decision, settled in (("allow", ("running", 1)), ("deny", ("failed", 0))):
             with (
                 self.subTest(decision),
                 mock.patch.object(supervisor, "terminate_worker_pid") as terminate,
             ):
                 state = None
-                worker = self._parked_worker(runner_status="failed", exit_code=1)
                 for _poll in range(2):
                     state, entries, resume = self._poll_approval(decision, worker, state=state, pid_alive=True)
                     resume.assert_not_called()
@@ -454,10 +452,31 @@ class WorkerSettlementPathTests(unittest.TestCase):
                         state["queue"]["events"]["evt-1"]["status"], {"queued", "completed", "failed", "done"}
                     )
                     self.assertFalse({entry["type"] for entry in entries} & {"worker_resumed", "worker_failed"})
-                self.assertEqual(terminate.call_count, 2)
+                self.assertEqual(terminate.call_count, terminations)
 
                 state, _entries, resume = self._poll_approval(decision, state=state, pid_alive=False)
                 self.assertEqual((state["workers"]["run-1"]["status"], resume.call_count), settled)
+
+    def test_failed_runner_waits_for_its_process_to_exit_before_the_decision_settles(self) -> None:
+        """A runner that reported failure cannot continue, but it is not gone yet either."""
+        self._assert_decision_waits_for_exit(
+            self._parked_worker(runner_status="failed", exit_code=1), terminations=2
+        )
+
+    def test_deferred_session_waits_for_its_process_to_exit_before_the_decision_settles(self) -> None:
+        """`tool_deferred` ended the turn: nothing in the closing process awaits the answer.
+
+        Recording the decision while that process is still closing would spend the
+        approval, and the session would never be resumed with it.
+        """
+        receipt = {
+            "type": "result",
+            "stop_reason": "tool_deferred",
+            "session_id": "sess-1",
+            "deferred_tool_use": {"id": "toolu-1", "name": "Bash", "input": {"command": "docker ps"}},
+        }
+        worker = self._worker(log_path=self._log("deferred", json.dumps(receipt) + "\n"))
+        self._assert_decision_waits_for_exit(worker, terminations=0)
 
     def test_exited_worker_is_resumed_once_after_approval(self) -> None:
         state, entries, resume = self._poll_approval("allow", self._parked_worker(), pid_alive=False)

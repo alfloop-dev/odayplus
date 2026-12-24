@@ -1560,10 +1560,12 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
         if worker.get("status") in {"waiting_approval", "suspended_approval"} and resolved and not worker.get("protected_resume_refused"):
             latest = resolved[-1]
             if latest.get("approval_id") != worker.get("last_approval_id"):
-                if process_alive and not alive:
-                    # The runner reported failure and was told to stop, but it has
-                    # not exited. Leave the decision unrecorded until it has, so
-                    # neither a resume nor a redispatch can overlap it.
+                if process_alive and (not alive or worker.get("deferred_tool_use")):
+                    # Still exiting, with nothing left in it to take the answer:
+                    # the runner reported failure, or `tool_deferred` ended the
+                    # session's turn. Leave the decision unrecorded until it has
+                    # exited, so the settlement below can neither overlap it nor
+                    # lose the one resume the approval allows.
                     continue
                 worker["last_approval_id"] = latest.get("approval_id")
                 if alive:
