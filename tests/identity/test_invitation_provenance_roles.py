@@ -11,7 +11,13 @@ from typing import Any
 
 import pytest
 
-from shared.identity.invitation_provenance import SCOPE_AXES, invitation_provenance
+from shared.identity.invitation_provenance import (
+    SCOPE_AXES,
+    SIMULATED_AUDIT_ROLES,
+    SIMULATED_BUSINESS_ROLES,
+    invitation_provenance,
+    verify_business_invitation_provenance,
+)
 
 TENANT_ID = "0b5e8f0e-9c55-4f0e-8a51-0d7f1c2a3b4c"
 FOREIGN_TENANT_ID = "7d3a1b2c-4e5f-4a6b-9c7d-8e9f0a1b2c3d"
@@ -666,3 +672,45 @@ def test_invitation_provenance_rejects_duplicate_event_ids_and_envelope_defects(
         )
         is None
     )
+
+
+def _verify_operator_account(roles: list[str], **kwargs: Any) -> Any:
+    record, events, _, scope = _build_lifecycle(roles=roles)
+    events[0]["metadata"]["preset_scope"] = {
+        "kind": "operator-account-v1", "username": record["username"], "display_name": "",
+        "scope": deepcopy(scope), "must_change": True,
+    }
+    events[1]["metadata"]["must_change"] = True
+    return verify_business_invitation_provenance(
+        record, events,
+        principal={"account_id": ACCOUNT_ID, "tenant_id": TENANT_ID, "roles": sorted(roles)},
+        expected_tenant_id=TENANT_ID, foreign_tenant_id=FOREIGN_TENANT_ID, **kwargs,
+    )
+
+
+def test_audit_roles_are_not_business_roles_and_need_an_explicit_caller_grant() -> None:
+    assert SIMULATED_AUDIT_ROLES == {"auditor", "compliance_officer"}
+    assert not SIMULATED_AUDIT_ROLES & SIMULATED_BUSINESS_ROLES
+    for role in sorted(SIMULATED_AUDIT_ROLES):
+        roles = [role, "site_reviewer"]
+        assert _verify_operator_account(roles).failures == ("disallowed_business_role",)
+        # A required role is not a grant.
+        assert _verify_operator_account(roles, required_any_roles=[role]).ok is False
+        other = SIMULATED_AUDIT_ROLES - {role}
+        assert _verify_operator_account(roles, allowed_audit_roles=other).ok is False
+        assert _verify_operator_account(roles, allowed_audit_roles=[role]).ok is True
+
+
+@pytest.mark.parametrize("role", ["platform_admin", "finance_legal", "operations_manager"])
+def test_allowed_audit_roles_cannot_admit_anything_but_audit_roles(role: str) -> None:
+    result = _verify_operator_account(
+        ["auditor", role], allowed_audit_roles=["auditor", role])
+    assert result.ok is False and result.provenance is None
+    assert {"allowed_audit_roles_invalid", "disallowed_business_role"} <= set(result.failures)
+
+
+def test_platform_admin_is_refused_beside_an_admitted_audit_role() -> None:
+    result = _verify_operator_account(
+        ["auditor", "platform_admin"], allowed_audit_roles=SIMULATED_AUDIT_ROLES)
+    assert result.ok is False
+    assert "platform_admin_forbidden" in result.failures

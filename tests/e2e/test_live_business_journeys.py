@@ -136,13 +136,15 @@ ACCOUNTS: dict[str, frozenset[str]] = {
     # intake
     "intake.manager": frozenset({"site_reviewer", "expansion_user"}),
     "pricing.analyst": frozenset({"pricing_manager"}),
-    # SIMULATED only: the identity reader, and a role no journey names as ``denied``
+    # SIMULATED only: each tenant's identity reader, and a role no journey names as ``denied``
     "dev.admin": frozenset({"platform_admin"}),
+    "foreign.admin": frozenset({"platform_admin"}),
     "sim-viewer-denied": frozenset({"operator_viewer"}),
 }
 
 ACCOUNT_TENANTS: dict[str, str] = {
     "foreign.auditor": FOREIGN_TENANT,
+    "foreign.admin": FOREIGN_TENANT,
 }
 
 
@@ -306,10 +308,10 @@ class BusinessWeb:
             "manifest_digest": DIGEST, "web_release_sha": SHA,
             "web_release_profile": "full", "web_manifest_digest": DIGEST,
         }
-        self.admins: set[str] = {"dev.admin"}
-        #: What the tenant's identity administration reads serve.
-        self.identity_users: list[dict[str, Any]] = []
-        self.identity_events: list[dict[str, Any]] = []
+        self.admins: set[str] = {"dev.admin", "foreign.admin"}
+        #: What each tenant's own identity administration reads serve.
+        self.identity_users: dict[str, list[dict[str, Any]]] = {}
+        self.identity_events: dict[str, list[dict[str, Any]]] = {}
         self.account_roles = dict(ACCOUNTS)
         self.calls: list[tuple[str, str, str]] = []
         self.audit: list[dict[str, Any]] = []
@@ -708,12 +710,12 @@ class BusinessWeb:
             )
         if bare == "/api/v1/operator/users":
             return (
-                Resp(200, {"users": deepcopy(self.identity_users)})
+                Resp(200, {"users": deepcopy(self.identity_users.get(tenant_of(actor), []))})
                 if actor in self.admins else Resp(403, {})
             )
         if bare == bj.IDENTITY_AUDIT_PATH:
             return (
-                Resp(200, {"events": deepcopy(self.identity_events)})
+                Resp(200, {"events": deepcopy(self.identity_events.get(tenant_of(actor), []))})
                 if actor in self.admins else Resp(403, {})
             )
         query = dict(urllib.parse.parse_qsl(parts.query))
@@ -2264,12 +2266,15 @@ def run(
     api: Any = _DEFAULT,
     ui: Any = _DEFAULT,
     identity_provenance: Any = None,
+    foreign_identity_provenance: Any = None,
 ) -> tuple[dict[str, Any], BusinessWeb, Any]:
     web = web or BusinessWeb()
-    if identity_provenance is not None:
-        # The runner takes no caller readback; the deployment serves these rows.
-        web.identity_users = deepcopy(list(identity_provenance.users))
-        web.identity_events = deepcopy(list(identity_provenance.audit_events))
+    # The runner takes no caller readback; the deployment serves these rows, each
+    # tenant's only to its own administrator.
+    for tenant, rows in ((TENANT, identity_provenance), (FOREIGN_TENANT, foreign_identity_provenance)):
+        if rows is not None:
+            web.identity_users[tenant] = deepcopy(list(rows.users))
+            web.identity_events[tenant] = deepcopy(list(rows.audit_events))
     api = RuntimeApi() if api is _DEFAULT else api
     binding = bj.bind_release(
         FULL_MANIFEST if manifest_doc is _DEFAULT else manifest_doc,
@@ -8292,33 +8297,52 @@ SIMULATED_ACTORS: dict[str, dict[str, str]] = {
     **ACTORS,
     "operations": {**ACTORS["operations"], "denied": "pricing.analyst"},
 }
-#: The five journeys whose every slot can hold a verifiable SIMULATED invitation.
-SIMULATED_RUNNABLE = tuple(j for j in bj.JOURNEY_IDS if j != "governance")
+FOREIGN_SIM_ISSUER_ID = "00000000-0000-4000-8000-000000000002"
 
 
-def simulated_six_journey_inputs(
+def simulated_identity_readback(
     digest: str = DIGEST,
-) -> tuple[dict[str, Any], dict[str, str], bj.IdentityProvenanceReadback]:
-    """SIMULATED scope and credentials, plus the identity rows the tenant holds.
+    *,
+    tenant: str = TENANT,
+    roles: dict[str, frozenset[str]] | None = None,
+) -> bj.IdentityProvenanceReadback:
+    """The identity rows one tenant holds, as its own administration reads serve them.
 
-    Like the real tenant-scoped administration read, the rows never include the
-    ``foreign_exporter`` account of the other tenant.
+    Like the real tenant-scoped reads, they never include the other tenant's accounts.
     """
     users: list[dict[str, Any]] = []
     events: list[dict[str, Any]] = []
     principals: dict[str, dict[str, Any]] = {}
     names = {name for slots in SIMULATED_ACTORS.values() for name in slots.values()}
     for name in sorted({*names, "sim-viewer-denied"}):
-        if tenant_of(name) != TENANT:
+        if tenant_of(name) != tenant:
             continue
+        held = (roles or {}).get(name, ACCOUNTS[name])
         record, issued, principal = _make_simulated_actor_bundle(
             name,
-            sorted(ACCOUNTS[name]),
-            store_ids=["ST-0412"] if "franchisee" in ACCOUNTS[name] else [],
+            sorted(held),
+            store_ids=["ST-0412"] if "franchisee" in held else [],
+            tenant_id=tenant,
+            issuer_id=SIM_ISSUER_ID if tenant == TENANT else FOREIGN_SIM_ISSUER_ID,
         )
         users.append(record)
         events.extend(issued)
         principals[record["subject_id"]] = principal
+    return bj.IdentityProvenanceReadback(
+        release_sha=SHA,
+        manifest_digest=digest,
+        evidence_class=bj.EVIDENCE_SIMULATED,
+        tenant_id=tenant,
+        users=users,
+        audit_events=events,
+        principals=principals,
+    )
+
+
+def simulated_six_journey_inputs(
+    digest: str = DIGEST,
+) -> tuple[dict[str, Any], dict[str, str], bj.IdentityProvenanceReadback]:
+    """SIMULATED scope and credentials, plus the identity rows the simulation tenant holds."""
     scope = scope_document()
     scope["evidence_class"] = bj.EVIDENCE_SIMULATED
     scope["manifest_digest"] = digest
@@ -8329,17 +8353,10 @@ def simulated_six_journey_inputs(
         **credential_env(SIMULATED_ACTORS),
         bj.IDENTITY_READER_USERNAME_ENV: "dev.admin",
         bj.IDENTITY_READER_PASSWORD_ENV: password_for("dev.admin"),
+        bj.FOREIGN_IDENTITY_READER_USERNAME_ENV: "foreign.admin",
+        bj.FOREIGN_IDENTITY_READER_PASSWORD_ENV: password_for("foreign.admin"),
     }
-    readback = bj.IdentityProvenanceReadback(
-        release_sha=SHA,
-        manifest_digest=digest,
-        evidence_class=bj.EVIDENCE_SIMULATED,
-        tenant_id=TENANT,
-        users=users,
-        audit_events=events,
-        principals=principals,
-    )
-    return scope, env, readback
+    return scope, env, simulated_identity_readback(digest)
 
 
 def run_simulated(
@@ -8364,6 +8381,8 @@ def run_simulated(
         "evidence_class": bj.EVIDENCE_SIMULATED,
         "api": RuntimeApi(profile="dev-admin", digest=DEV_ADMIN_DIGEST),
         "identity_provenance": readback,
+        "foreign_identity_provenance": simulated_identity_readback(
+            DEV_ADMIN_DIGEST, tenant=FOREIGN_TENANT),
         **overrides,
     })
 
@@ -8429,12 +8448,12 @@ def test_seven_simulated_business_roles_verified_while_pure_admin_predicate_stay
 
 
 def test_simulated_dev_admin_release_executes_through_the_live_runner() -> None:
-    """Same runner, real writes and audit; governance stays BLOCKED on its auditors."""
+    """Same runner, real writes and audit; all six pass and none of it is acceptance."""
     ui = OfflineUi()
     receipt, web, api = run_simulated(ui=ui)
 
     assert receipt["summary"]["statuses"] == {
-        j: "PASSED" if j in SIMULATED_RUNNABLE else "BLOCKED" for j in bj.JOURNEY_IDS
+        j: "PASSED" for j in bj.JOURNEY_IDS
     }, {j: receipt["journeys"][j]["blockers"] for j in bj.JOURNEY_IDS}
     assert receipt["evidence_class"] == bj.EVIDENCE_SIMULATED
     assert receipt["release"]["sealed_release_profile"] == "dev-admin"
@@ -8442,40 +8461,43 @@ def test_simulated_dev_admin_release_executes_through_the_live_runner() -> None:
     assert receipt["release"]["api_identity"]["release_profile_valid"] is True
     assert receipt["summary"]["full_acceptance_eligible"] is False
     assert receipt["command"] == {
-        "argv": [bj.RUNNER_PATH, "--evidence-class", "SIMULATED"], "exit_code": 1,
+        "argv": [bj.RUNNER_PATH, "--evidence-class", "SIMULATED"], "exit_code": 0,
     }
+    assert receipt["complete_selection"] is True
     assert api.calls == [f"GET {bj.RELEASE_IDENTITY_PATH}"] and ui.calls
     assert web.issue["status"] == "triaged" and web.scenario["status"] == "approved"
     assert receipt["journeys"]["growth"]["job_refs"]
-    for jid in SIMULATED_RUNNABLE:
+    for jid in bj.JOURNEY_IDS:
         row = receipt["journeys"][jid]
         assert row["preflight_passed"] is True and row["requests"]["business_writes"] > 0
         assert row["audit_refs"] and all(ref["event_id"] for ref in row["audit_refs"])
         assert row["release_identity"]["manifest_digest"] == DEV_ADMIN_DIGEST
         for slot in bj.JOURNEYS_BY_ID[jid].actors:
             entry = row["actor"]["invitation_provenance"][slot]
-            assert entry["status"] == "VERIFIED" and entry["tenant_id"] == TENANT
+            foreign = slot == "foreign_exporter"
+            assert entry["status"] == "VERIFIED"
+            assert entry["tenant_id"] == (FOREIGN_TENANT if foreign else TENANT)
             assert entry["evidence_class"] == bj.EVIDENCE_SIMULATED
-            assert entry["issuer_account_id"] == SIM_ISSUER_ID
+            assert entry["issuer_account_id"] == (
+                FOREIGN_SIM_ISSUER_ID if foreign else SIM_ISSUER_ID)
     assert receipt["journeys"]["franchise"]["actor"]["invitation_provenance"]["primary"][
         "store_ids"] == ["ST-0412"]
 
-    # The administrator only signs in and reads; it never writes.
-    assert {(m, p) for m, p, who in web.calls if who == "dev.admin"} == {
+    # Each administrator only signs in and reads; it never writes.
+    reads = [
         ("GET", "/auth/session"), ("GET", bj.PRINCIPAL_PATH),
         ("GET", bj.USER_ADMIN_PROBE_PATH), ("GET", bj.IDENTITY_AUDIT_PATH),
-    }
-    assert password_for("dev.admin") not in json.dumps(receipt)
+        ("GET", bj.RELEASE_IDENTITY_PATH),
+    ]
+    assert [(m, p) for m, p, who in web.calls if who == "dev.admin"] == reads * 6
+    # The foreign administrator is used by governance alone.
+    assert [(m, p) for m, p, who in web.calls if who == "foreign.admin"] == reads
+    for name in ("dev.admin", "foreign.admin"):
+        assert password_for(name) not in json.dumps(receipt)
 
-    assert_simulated_blocked_without_effects(receipt, web, ("governance",))
-    provenance = receipt["journeys"]["governance"]["actor"]["invitation_provenance"]
-    assert provenance["primary"]["status"] == provenance["denied"]["status"] == "VERIFIED"
-    assert "disallowed_business_role" in provenance["exporter"]["failures"]
-    assert "identity_record_missing" in provenance["foreign_exporter"]["failures"]
 
-
-def test_simulated_selection_that_passes_exits_zero_without_acceptance() -> None:
-    receipt, _, _ = run_simulated(selection=list(SIMULATED_RUNNABLE))
+def test_simulated_partial_selection_exits_zero_without_acceptance() -> None:
+    receipt, _, _ = run_simulated(selection=["operations", "governance"])
     assert receipt["summary"]["status"] == "PASSED"
     assert receipt["command"]["exit_code"] == 0
     assert receipt["complete_selection"] is False
@@ -8488,7 +8510,10 @@ def test_live_run_is_not_limited_to_the_simulation_tenant_and_reads_no_identity_
     monkeypatch.setattr(bj, "SIMULATED_TENANT_ID", str(uuid4()))
     receipt, web, _ = run()
     assert receipt["summary"]["status"] == "PASSED"
-    assert not [c for c in web.calls if c[2] == "dev.admin" or c[1] == bj.IDENTITY_AUDIT_PATH]
+    assert not [
+        c for c in web.calls
+        if c[2] in {"dev.admin", "foreign.admin"} or c[1] == bj.IDENTITY_AUDIT_PATH
+    ]
     assert all("invitation_provenance" not in r["actor"] for r in receipt["journeys"].values())
 
 
@@ -8885,17 +8910,317 @@ def test_simulated_runner_refuses_mismatched_version_or_tenant_readback(
     bad_field: str, bad_value: str
 ) -> None:
     _, _, readback = simulated_six_journey_inputs()
-    for jid in SIMULATED_RUNNABLE:
-        assert _provenance_runner(jid).verify_business_invitation_provenance(readback) is True
+    foreign = simulated_identity_readback(tenant=FOREIGN_TENANT)
+    foreign_bad_value = TENANT if bad_field == "tenant_id" else bad_value
+    for jid in bj.JOURNEY_IDS:
+        assert _provenance_runner(jid).verify_business_invitation_provenance(
+            readback, foreign) is True
         runner = _provenance_runner(jid)
-        bad = replace(readback, **{bad_field: bad_value})
-        assert runner.verify_business_invitation_provenance(bad) is False
+        assert runner.verify_business_invitation_provenance(
+            replace(readback, **{bad_field: bad_value}),
+            replace(foreign, **{bad_field: foreign_bad_value}),
+        ) is False
         assert {b["check"] for b in runner.result.blockers} == {
             "preflight:business_invitation", "preflight:business_store_scope",
         }
         for entry in runner.result.actor["invitation_provenance"].values():
             assert entry["status"] == "UNVERIFIED"
             assert entry["responsible_owner"] == bj.SIMULATED_ACCEPTANCE_OWNER
+
+
+def _governance_entry(receipt: dict[str, Any], slot: str) -> dict[str, Any]:
+    return receipt["journeys"]["governance"]["actor"]["invitation_provenance"][slot]
+
+
+def _assert_governance_blocked(receipt: dict[str, Any], web: BusinessWeb) -> None:
+    assert_simulated_blocked_without_effects(receipt, web, ("governance",))
+    assert web.business_writes == []
+    assert receipt["command"]["exit_code"] == 1
+
+
+@pytest.mark.parametrize("username", ["governance.auditor", "governance.compliance"])
+def test_simulated_governance_admits_either_audit_role_for_the_exporter(username: str) -> None:
+    scope, env, readback = simulated_six_journey_inputs(DEV_ADMIN_DIGEST)
+    record, events, principal = _make_simulated_actor_bundle(username, sorted(ACCOUNTS[username]))
+    if username not in {u["username"] for u in readback.users}:
+        readback = replace(
+            readback, users=[*readback.users, record],
+            audit_events=[*readback.audit_events, *events],
+        )
+    scope["journeys"]["governance"]["actors"]["exporter"] = username
+    scope["journeys"]["governance"]["account_ids"]["exporter"] = principal["account_id"]
+    prefix = bj.JOURNEYS_BY_ID["governance"].env_prefix("exporter")
+    env[f"{prefix}_USERNAME"], env[f"{prefix}_PASSWORD"] = username, password_for(username)
+    receipt, web, _ = run_simulated(
+        scope=scope, environ=env, identity_provenance=readback, selection=["governance"])
+    assert receipt["journeys"]["governance"]["status"] == "PASSED", blockers(receipt, "governance")
+    assert _governance_entry(receipt, "exporter")["roles"] == sorted(ACCOUNTS[username])
+    assert web.business_writes and receipt["summary"]["full_acceptance_eligible"] is False
+
+
+@pytest.mark.parametrize("audit_role", sorted(inv_prov.SIMULATED_AUDIT_ROLES))
+@pytest.mark.parametrize("jid,slot", [
+    (jid, slot) for jid in bj.JOURNEY_IDS for slot in bj.JOURNEYS_BY_ID[jid].actors
+])
+def test_audit_roles_only_pass_provenance_in_the_two_governance_exporter_slots(
+    jid: str, slot: str, audit_role: str
+) -> None:
+    exporter = jid == "governance" and slot in {"exporter", "foreign_exporter"}
+    name = SIMULATED_ACTORS[jid][slot]
+    held = {name: frozenset({audit_role, "site_reviewer"}) if exporter
+            else ACCOUNTS[name] | {audit_role}}
+    runner = _provenance_runner(jid)
+    assert runner.verify_business_invitation_provenance(
+        simulated_identity_readback(roles=held),
+        simulated_identity_readback(tenant=FOREIGN_TENANT, roles=held),
+    ) is exporter
+    entry = runner.result.actor["invitation_provenance"][slot]
+    assert entry["status"] == ("VERIFIED" if exporter else "FAILED")
+    if not exporter:
+        assert "disallowed_business_role" in entry["failures"]
+
+
+@pytest.mark.parametrize("slot,held,failure", [
+    ("exporter", {"auditor", "operations_manager"}, "forbidden_role_present"),
+    ("exporter", {"auditor", "executive"}, "forbidden_role_present"),
+    ("exporter", {"auditor", "platform_admin"}, "platform_admin_forbidden"),
+    ("exporter", {"auditor", "finance_legal"}, "disallowed_business_role"),
+    ("exporter", {"site_reviewer"}, "expected_role_missing"),
+    ("foreign_exporter", {"compliance_officer", "operations_manager"}, "forbidden_role_present"),
+    ("foreign_exporter", {"compliance_officer", "executive"}, "forbidden_role_present"),
+    ("foreign_exporter", {"compliance_officer", "platform_admin"}, "platform_admin_forbidden"),
+    ("primary", {"operations_manager", "auditor"}, "forbidden_role_present"),
+    ("primary", {"executive", "compliance_officer"}, "forbidden_role_present"),
+    ("denied", {"marketing_manager", "auditor"}, "forbidden_role_present"),
+    ("denied", {"marketing_manager", "compliance_officer"}, "forbidden_role_present"),
+])
+def test_simulated_governance_refuses_combined_export_and_decision_authority(
+    slot: str, held: set[str], failure: str
+) -> None:
+    name = SIMULATED_ACTORS["governance"][slot]
+    roles = {name: frozenset(held)}
+    # The invitation judgement refuses it on its own ...
+    runner = _provenance_runner("governance")
+    assert runner.verify_business_invitation_provenance(
+        simulated_identity_readback(roles=roles),
+        simulated_identity_readback(tenant=FOREIGN_TENANT, roles=roles),
+    ) is False
+    assert failure in runner.result.actor["invitation_provenance"][slot]["failures"]
+    # ... and the whole run stops before any business write.
+    web = BusinessWeb()
+    web.account_roles[name] = frozenset(held)
+    receipt, web, _ = run_simulated(
+        web, selection=["governance"],
+        identity_provenance=simulated_identity_readback(DEV_ADMIN_DIGEST, roles=roles),
+        foreign_identity_provenance=simulated_identity_readback(
+            DEV_ADMIN_DIGEST, tenant=FOREIGN_TENANT, roles=roles),
+    )
+    if held == {"auditor", "finance_legal"}:  # Sign-in is LIVE's shared rule; provenance stops it.
+        assert "actor:exporter_invitation_provenance" in blockers(receipt, "governance")
+    else:
+        assert f"actor:{slot}_authoritative_roles" in blockers(receipt, "governance")
+    _assert_governance_blocked(receipt, web)
+
+
+@pytest.mark.parametrize("env_name,removed", [
+    (bj.FOREIGN_IDENTITY_READER_USERNAME_ENV, (bj.FOREIGN_IDENTITY_READER_USERNAME_ENV,)),
+    (bj.FOREIGN_IDENTITY_READER_PASSWORD_ENV, (bj.FOREIGN_IDENTITY_READER_PASSWORD_ENV,)),
+    ("both", (bj.FOREIGN_IDENTITY_READER_USERNAME_ENV, bj.FOREIGN_IDENTITY_READER_PASSWORD_ENV)),
+])
+def test_simulated_missing_foreign_administrator_names_the_variables_not_their_values(
+    env_name: str, removed: tuple[str, ...]
+) -> None:
+    _, env, _ = simulated_six_journey_inputs(DEV_ADMIN_DIGEST)
+    for name in removed:
+        env.pop(name)
+    receipt, web, _ = run_simulated(environ=env)
+    # Only governance has an account in the foreign tenant.
+    assert receipt["summary"]["statuses"] == {
+        j: "BLOCKED" if j == "governance" else "PASSED" for j in bj.JOURNEY_IDS
+    }
+    assert_simulated_blocked_without_effects(receipt, web, ("governance",))
+    (blocker,) = [b for b in receipt["journeys"]["governance"]["blockers"]
+                  if b["check"] == "foreign_identity_reader:credential"]
+    assert blocker["detail"] == f"missing {'/'.join(removed)}"
+    assert password_for("foreign.admin") not in json.dumps(receipt)
+    assert not [c for c in web.calls if c[2] == "foreign.admin"]
+    # The home tenant's read never stands in for the missing one.
+    assert _governance_entry(receipt, "foreign_exporter")["status"] == "UNVERIFIED"
+    assert _governance_entry(receipt, "exporter")["status"] == "VERIFIED"
+
+
+def test_simulated_swapped_tenant_administrators_are_refused_with_zero_writes() -> None:
+    _, env, _ = simulated_six_journey_inputs(DEV_ADMIN_DIGEST)
+    env[bj.IDENTITY_READER_USERNAME_ENV] = "foreign.admin"
+    env[bj.IDENTITY_READER_PASSWORD_ENV] = password_for("foreign.admin")
+    env[bj.FOREIGN_IDENTITY_READER_USERNAME_ENV] = "dev.admin"
+    env[bj.FOREIGN_IDENTITY_READER_PASSWORD_ENV] = password_for("dev.admin")
+    receipt, web, _ = run_simulated(environ=env, selection=["governance"])
+    _assert_governance_blocked(receipt, web)
+    assert {"identity_reader:principal", "foreign_identity_reader:principal"} <= set(
+        blockers(receipt, "governance"))
+    # Neither administrator was allowed to read identity rows for the other tenant.
+    assert not [c for c in web.calls if c[1] == bj.IDENTITY_AUDIT_PATH]
+
+
+@pytest.mark.parametrize("case", ["swapped", "home_twice", "foreign_twice", "foreign_missing"])
+def test_simulated_runner_never_uses_one_tenants_readback_for_the_other(case: str) -> None:
+    home = simulated_identity_readback()
+    foreign = simulated_identity_readback(tenant=FOREIGN_TENANT)
+    first, second = {
+        "swapped": (foreign, home), "home_twice": (home, home),
+        "foreign_twice": (foreign, foreign), "foreign_missing": (home, None),
+    }[case]
+    runner = _provenance_runner("governance")
+    assert runner.verify_business_invitation_provenance(first, second) is False
+    entries = runner.result.actor["invitation_provenance"]
+    home_ok = first is home
+    assert {s: e["status"] for s, e in entries.items()} == {
+        "primary": "VERIFIED" if home_ok else "UNVERIFIED",
+        "exporter": "VERIFIED" if home_ok else "UNVERIFIED",
+        "denied": "VERIFIED" if home_ok else "UNVERIFIED",
+        "foreign_exporter": "VERIFIED" if second is foreign else "UNVERIFIED",
+    }
+    assert {b["check"] for b in runner.result.blockers} == {
+        "preflight:business_invitation", "preflight:business_store_scope"}
+
+
+@pytest.mark.parametrize("served", ["swapped", "foreign_rows_in_home", "home_rows_in_foreign"])
+def test_simulated_rows_of_another_tenant_block_with_zero_writes(served: str) -> None:
+    home = simulated_identity_readback(DEV_ADMIN_DIGEST)
+    foreign = simulated_identity_readback(DEV_ADMIN_DIGEST, tenant=FOREIGN_TENANT)
+    both = {
+        "users": [*home.users, *foreign.users],
+        "audit_events": [*home.audit_events, *foreign.audit_events],
+    }
+    rows = {
+        "swapped": (foreign, home),
+        "foreign_rows_in_home": (replace(home, **both), foreign),
+        "home_rows_in_foreign": (home, replace(foreign, **both)),
+    }[served]
+    receipt, web, _ = run_simulated(
+        selection=["governance"],
+        identity_provenance=rows[0], foreign_identity_provenance=rows[1])
+    _assert_governance_blocked(receipt, web)
+    detail = next(b["detail"] for b in receipt["journeys"]["governance"]["blockers"]
+                  if b["check"] == "preflight:business_invitation")
+    assert "rows of another tenant are mixed into this readback" in detail
+
+
+def test_simulated_governance_refuses_a_foreign_tenant_that_is_the_home_tenant() -> None:
+    # 1. The scope names the simulation tenant twice.
+    scope, env, _ = simulated_six_journey_inputs(DEV_ADMIN_DIGEST)
+    scope["journeys"]["governance"]["foreign_tenant_id"] = TENANT
+    receipt, web, _ = run_simulated(scope=scope, selection=["governance"])
+    _assert_governance_blocked(receipt, web)
+    assert web.calls == []
+    # 2. Both administrators belong to the simulation tenant.
+    env[bj.FOREIGN_IDENTITY_READER_USERNAME_ENV] = "dev.admin"
+    env[bj.FOREIGN_IDENTITY_READER_PASSWORD_ENV] = password_for("dev.admin")
+    receipt, web, _ = run_simulated(environ=env, selection=["governance"])
+    _assert_governance_blocked(receipt, web)
+    assert "foreign_identity_reader:principal" in blockers(receipt, "governance")
+
+
+@pytest.mark.parametrize("reader,slots", [
+    ("dev.admin", {"primary", "exporter", "denied"}), ("foreign.admin", {"foreign_exporter"}),
+])
+@pytest.mark.parametrize("drift", [
+    {"release_sha": "c" * 40}, {"manifest_digest": DIGEST}, {"manifest_digest": None}, None,
+])
+def test_simulated_each_tenants_read_is_bound_to_the_release_it_was_served_by(
+    reader: str, slots: set[str], drift: dict[str, Any] | None
+) -> None:
+    """A rollout between the two reads is seen, because each reads the release itself."""
+
+    class DriftWeb(BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            response = super().request(method, path, **kwargs)
+            if path == bj.RELEASE_IDENTITY_PATH and self.calls[-1][2] == reader:
+                return Resp(503, {}) if drift is None else Resp(200, {**response.payload, **drift})
+            return response
+
+    receipt, web, _ = run_simulated(DriftWeb(), selection=["governance"])
+    _assert_governance_blocked(receipt, web)
+    entries = receipt["journeys"]["governance"]["actor"]["invitation_provenance"]
+    assert {s for s, e in entries.items() if e["status"] == "UNVERIFIED"} == slots
+    assert all(entries[s]["failures"] == ["same_version_readback_mismatch"] for s in slots)
+
+
+@pytest.mark.parametrize("slot", ["exporter", "foreign_exporter"])
+@pytest.mark.parametrize("fault,failure", [
+    ("duplicate_invite", "duplicate_invite_event"),
+    ("duplicate_accept", "duplicate_accept_event"),
+    ("revoked", "invitation_revoked"),
+    ("no_accept", "accept_event_missing"),
+    ("no_account", "identity_record_missing"),
+    ("twin_account", "duplicate_identity_record"),
+    ("role_changed_later", "post_invite_mutation_present"),
+])
+def test_simulated_exporter_invitation_faults_block_with_zero_writes(
+    slot: str, fault: str, failure: str
+) -> None:
+    rows = {
+        "exporter": simulated_identity_readback(DEV_ADMIN_DIGEST),
+        "foreign_exporter": simulated_identity_readback(DEV_ADMIN_DIGEST, tenant=FOREIGN_TENANT),
+    }
+    account = account_id(SIMULATED_ACTORS["governance"][slot])
+    users, events = list(rows[slot].users), list(rows[slot].audit_events)
+    accept = next(e for e in events if e["metadata"].get("account_id") == account)
+    invite = next(e for e in events if e["event_type"] == "identity.account.invite"
+                  and e["metadata"]["invitation_id"] == accept["metadata"]["invitation_id"])
+    if fault in {"duplicate_invite", "duplicate_accept"}:
+        source = invite if fault == "duplicate_invite" else accept
+        events.append({**deepcopy(source), "event_id": str(uuid4())})
+    elif fault in {"revoked", "role_changed_later"}:
+        kind = "invitation_revoked" if fault == "revoked" else "roles_updated"
+        events.append({**deepcopy(accept), "event_id": str(uuid4()),
+                       "event_type": f"identity.account.{kind}"})
+    elif fault == "no_accept":
+        events.remove(accept)
+    elif fault == "no_account":
+        users = [u for u in users if u["subject_id"] != account]
+    else:
+        users.append(deepcopy(next(u for u in users if u["subject_id"] == account)))
+    rows[slot] = replace(rows[slot], users=users, audit_events=events)
+    receipt, web, _ = run_simulated(
+        selection=["governance"], identity_provenance=rows["exporter"],
+        foreign_identity_provenance=rows["foreign_exporter"])
+    _assert_governance_blocked(receipt, web)
+    assert failure in _governance_entry(receipt, slot)["failures"]
+    others = set(bj.JOURNEYS_BY_ID["governance"].actors) - {slot}
+    assert {_governance_entry(receipt, other)["status"] for other in others} == {"VERIFIED"}
+
+
+@pytest.mark.parametrize("fault,check", [
+    ("wrong_password", "foreign_identity_reader:password_login"),
+    ("not_admin", "foreign_identity_reader:principal"),
+    ("slot_account", "foreign_identity_reader:principal"),
+    ("users_refused", "foreign_identity_reader:readback"),
+    ("audit_refused", "foreign_identity_reader:readback"),
+])
+def test_simulated_untrusted_foreign_administrator_sends_no_write(fault: str, check: str) -> None:
+    class FaultWeb(BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            response = super().request(method, path, **kwargs)
+            refused = {"users_refused": bj.USER_ADMIN_PROBE_PATH,
+                       "audit_refused": bj.IDENTITY_AUDIT_PATH}.get(fault)
+            return Resp(403, {}) if path == refused and self.calls[-1][2] == "foreign.admin" else response
+
+    web = FaultWeb()
+    _, env, _ = simulated_six_journey_inputs(DEV_ADMIN_DIGEST)
+    if fault == "wrong_password":
+        env[bj.FOREIGN_IDENTITY_READER_PASSWORD_ENV] = "wrong"
+    elif fault == "not_admin":
+        web.admins.discard("foreign.admin")
+        web.account_roles["foreign.admin"] = frozenset({"executive"})
+    elif fault == "slot_account":
+        env[bj.FOREIGN_IDENTITY_READER_USERNAME_ENV] = "foreign.auditor"
+        env[bj.FOREIGN_IDENTITY_READER_PASSWORD_ENV] = password_for("foreign.auditor")
+    receipt, web, _ = run_simulated(web, environ=env, selection=["governance"])
+    _assert_governance_blocked(receipt, web)
+    assert check in blockers(receipt, "governance")
+    assert _governance_entry(receipt, "foreign_exporter")["status"] == "UNVERIFIED"
 
 
 def test_netplan_runner_constant_matches_production_solver_version() -> None:

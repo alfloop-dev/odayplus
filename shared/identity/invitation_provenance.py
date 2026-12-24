@@ -37,6 +37,9 @@ SIMULATED_BUSINESS_ROLES: frozenset[str] = frozenset(
         "operator_viewer",
     }
 )
+#: Audit roles a caller may admit for one named position. Never business roles: every
+#: position that does not pass ``allowed_audit_roles`` keeps refusing them.
+SIMULATED_AUDIT_ROLES: frozenset[str] = frozenset({"auditor", "compliance_officer"})
 
 
 @dataclass(frozen=True)
@@ -395,13 +398,22 @@ def verify_business_invitation_provenance(
     expected_username: str | None = None,
     required_any_roles: Collection[str] | None = None,
     forbidden_roles: Collection[str] | None = None,
+    allowed_audit_roles: Collection[str] = (),
     required_store_ids: Collection[str] = (),
     forbidden_store_ids: Collection[str] = (),
     expected_store_ids: Collection[str] | None = None,
     require_explicit_store_scope: bool = False,
 ) -> BusinessInvitationCheckResult:
-    """Verify one non-admin business actor against authenticated invite/accept/principal reads."""
+    """Verify one non-admin business actor against authenticated invite/accept/principal reads.
+
+    ``allowed_audit_roles`` admits members of ``SIMULATED_AUDIT_ROLES`` for this one
+    account; any other value is refused, so it can never widen the business roles.
+    """
     failures: list[str] = []
+    audit_roles = frozenset(allowed_audit_roles)
+    if not audit_roles <= SIMULATED_AUDIT_ROLES:
+        failures.append("allowed_audit_roles_invalid")
+        audit_roles = frozenset()
 
     expected_tenant = canonical_uuid(expected_tenant_id)
     if expected_tenant is None or expected_tenant != expected_tenant_id:
@@ -450,7 +462,7 @@ def verify_business_invitation_provenance(
         role_set = set(roles)
         if "platform_admin" in role_set:
             failures.append("platform_admin_forbidden")
-        if role_set - SIMULATED_BUSINESS_ROLES:
+        if role_set - SIMULATED_BUSINESS_ROLES - audit_roles:
             failures.append("disallowed_business_role")
         if required_any_roles is not None and not (role_set & set(required_any_roles)):
             failures.append("expected_role_missing")
