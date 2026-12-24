@@ -2356,7 +2356,7 @@ def test_readback_release_digest_drift_degrades_health_and_snapshot(monkeypatch,
     assert health["status"] == "degraded"
     assert "product release digest drift" in health["error"]
 
-    snapshot = facade.get_platform_snapshot(env={})
+    snapshot = facade.get_platform_snapshot()
     assert snapshot["status"] == "degraded"
     assert snapshot["freshness"] == []
     assert snapshot["writes"] == 0
