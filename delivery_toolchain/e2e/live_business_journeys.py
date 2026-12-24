@@ -68,15 +68,17 @@ execution belongs to ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001 once its admission
 actually exists. Offline regressions live in
 ``tests/e2e/test_live_business_journeys.py`` and are not live acceptance.
 
-``--evidence-class SIMULATED`` requests diagnostic evidence, not admission.
-SIMULATED execution is currently BLOCKED before any network/UI activity: this
-runner has no trusted isolated-environment or approved simulation-tenant readback.
-``shared.identity.invitation_provenance`` preserves the pure-admin predicate while
-providing business-role invitation, acceptance, principal, tenant, and store-scope
-verification, wired into ``JourneyRunner`` for SIMULATED per-journey diagnostics
-when authenticated same-version readbacks are supplied. Scope labels and
-caller-supplied assertions cannot supply those facts. LIVE behavior and
-dev-admin refusal remain unchanged. SIMULATED can never claim full acceptance.
+``--evidence-class SIMULATED`` runs the same journeys in the controlled Dev
+simulation tenant. It is a bounded permission to execute, never admission: the
+sealed manifest must be ``dev-admin``, the served API and Web identity must match
+it exactly, and the API must report the profile as valid, which it only does when
+its own deployment is ``dev`` (``apps/api/oday_api/runtime_mode.py``). Only
+``SIMULATED_TENANT_ID`` is accepted. Every actor's tenant, roles, invitation and
+acceptance are read back through the deployed identity API and judged by
+``shared.identity.invitation_provenance`` before any write is armed. The platform
+administrator that performs those reads can never fill a business slot. Labels,
+scope claims and environment variables supply none of these facts. LIVE still
+needs the ``full`` profile, and SIMULATED can never claim full acceptance.
 
 Secrets come from named environment variables and are never written: no
 password, bearer token, cookie or session value appears in the receipt.
@@ -169,6 +171,14 @@ AUTH_PATHS = frozenset({"/login", "/auth/logout", "/auth/session"})
 USER_ADMIN_PROBE_PATH = "/api/v1/operator/users"
 PRINCIPAL_PATH = "/api/v1/auth/principal"
 RELEASE_IDENTITY_PATH = "/api/v1/platform/release-identity"
+IDENTITY_AUDIT_PATH = "/api/v1/operator/users/audit-trail"
+
+#: The one tenant a SIMULATED run may touch (the controlled Dev simulation tenant).
+SIMULATED_TENANT_ID = "d4fe5181-da2c-5438-bd12-230036ea6f59"
+#: The dev-admin account ``check_live_e2e_gate.py`` already signs in with. A
+#: SIMULATED run uses it only to read users and their identity audit trail.
+IDENTITY_READER_USERNAME_ENV = "ODP_DEV_ADMIN_USERNAME"
+IDENTITY_READER_PASSWORD_ENV = "ODP_DEV_ADMIN_PASSWORD"
 PRICEOPS_AUDIT_EVENTS = {
     "submit": "priceops.submitted.v1",
     "approve": "priceops.approved.v1",
@@ -5631,6 +5641,12 @@ class ReleaseBinding:
     def full_admitted(self) -> bool:
         return self.valid and self.profile == RELEASE_PROFILE_FULL
 
+    def execution_admitted(self, evidence_class: str) -> bool:
+        """May this class of run execute? For SIMULATED this is never acceptance."""
+        if evidence_class == EVIDENCE_SIMULATED:
+            return self.valid and self.profile == RELEASE_PROFILE_DEV_ADMIN
+        return self.full_admitted
+
     @property
     def caller_override_refused(self) -> bool:
         return bool(self.caller_profile) and self.caller_profile != self.profile
@@ -5884,7 +5900,8 @@ def parse_scope(
     errors: list[str] = []
     # Old full scopes predate this label. A SIMULATED collection requires an
     # explicit matching scope; a LIVE caller cannot relabel that authorization.
-    # This metadata is not proof of isolation, tenant approval or invitations.
+    # This metadata is not proof of isolation, tenant or invitations; those are
+    # read back from the deployed release.
     scope_class = _scope_evidence_class(document)
     if scope_class is None:
         errors.append("scope evidence_class must be LIVE or SIMULATED")
@@ -6425,6 +6442,13 @@ class Credential:
         return bool(self.username) and bool(self.password)
 
 
+def identity_reader_from_env(environ: Mapping[str, str]) -> Credential:
+    return Credential(
+        username=environ.get(IDENTITY_READER_USERNAME_ENV, "").strip(),
+        password=environ.get(IDENTITY_READER_PASSWORD_ENV, ""),
+    )
+
+
 def credential_from_env(spec: JourneySpec, actor: str, environ: Mapping[str, str]) -> Credential:
     prefix = spec.env_prefix(actor)
     return Credential(
@@ -6673,23 +6697,6 @@ class IdentityProvenanceReadback:
     principals: Mapping[str, Mapping[str, Any]]
 
 
-class _NoNetworkHttp:
-    """Fails closed if any SIMULATED diagnostic attempts an HTTP request."""
-
-    def request(
-        self,
-        method: str,
-        path: str,
-        *,
-        authenticated: bool = True,
-        body: Mapping[str, Any] | None = None,
-        headers: Mapping[str, str] | None = None,
-        follow_redirects: bool = True,
-    ) -> Response:
-        del authenticated, body, headers, follow_redirects
-        raise PreflightViolation(f"SIMULATED diagnostic attempted unexpected HTTP call: {method} {path}")
-
-
 class JourneyRunner:
     """Execute one journey against the deployed Web origin."""
 
@@ -6710,14 +6717,17 @@ class JourneyRunner:
         poll_interval_seconds: float = 10.0,
         ui_driver: UiDriver | None = None,
         earlier_identities: Collection[tuple[str, str]] = (),
-        identity_provenance: IdentityProvenanceReadback | None = None,
+        evidence_class: str = EVIDENCE_LIVE,
+        identity_reader: Credential | None = None,
         seen_invitation_bindings: dict[tuple[str, str], str] | None = None,
     ) -> None:
         self.spec = spec
         self.scope = scope
         #: Audit identities the journeys before this one already rest on.
         self.earlier_identities = earlier_identities
-        self.identity_provenance = identity_provenance
+        self.evidence_class = evidence_class
+        #: SIMULATED only: the administrator account that reads identity records.
+        self.identity_reader = identity_reader
         self.seen_invitation_bindings = (
             seen_invitation_bindings if seen_invitation_bindings is not None else {}
         )
@@ -6728,6 +6738,8 @@ class JourneyRunner:
         self.http = LedgerHttp(web, result.ledger)
         self.origin = web_origin
         self.cookies: dict[str, dict[str, str]] = {}
+        #: account UUID -> the principal the API served for that signed-in actor.
+        self.principals: dict[str, dict[str, Any]] = {}
         self.captured: dict[str, Any] = {}
         self.monotonic = monotonic
         self.sleep = sleep
@@ -6807,15 +6819,81 @@ class JourneyRunner:
             explicit,
         )
 
+    def read_identity_provenance(self) -> IdentityProvenanceReadback | None:
+        """Read this release's own identity records as the platform administrator.
+
+        Release and tenant come from what the deployment served, never from the
+        scope, so the comparison in ``verify_business_invitation_provenance`` is
+        between two independent sources.
+        """
+        reader = self.identity_reader
+        if not self.result.check(
+            reader is not None and reader.configured,
+            "identity_reader:credential",
+            f"{IDENTITY_READER_USERNAME_ENV}/{IDENTITY_READER_PASSWORD_ENV} are required",
+            "business-credential",
+        ):
+            return None
+        assert reader is not None
+        signed_in, cookies, detail = self._password_login(reader, "/operator?view=admin")
+        if not self.result.check(
+            signed_in, "identity_reader:password_login", detail, "business-credential"
+        ):
+            return None
+        session = self._session_get("/auth/session", cookies)
+        principal = self._session_get(PRINCIPAL_PATH, cookies)
+        account = _canonical_uuid(principal.payload.get("account_id"))
+        tenant = _canonical_uuid(principal.payload.get("tenant_id"))
+        roles = principal.payload.get("roles")
+        if not self.result.check(
+            not session.failed
+            and session.status == 200
+            and not principal.failed
+            and principal.status == 200
+            and account is not None
+            and session.payload.get("subject") == account
+            and tenant == self.scope.tenant_id
+            and isinstance(roles, list)
+            and "platform_admin" in roles
+            and account not in self.scope.account_ids.values(),
+            "identity_reader:principal",
+            f"session={session.status} principal={principal.status} (expected a platform "
+            "administrator of the simulation tenant that fills no journey slot)",
+            "business-role",
+        ):
+            return None
+        users = self._session_get(USER_ADMIN_PROBE_PATH, cookies)
+        trail = self._session_get(IDENTITY_AUDIT_PATH, cookies)
+        user_rows = users.payload.get("users")
+        event_rows = trail.payload.get("events")
+        if not self.result.check(
+            not users.failed
+            and users.status == 200
+            and _object_rows(user_rows)
+            and not trail.failed
+            and trail.status == 200
+            and _object_rows(event_rows),
+            "identity_reader:readback",
+            f"users={users.status} auditTrail={trail.status}",
+            "business-role",
+        ):
+            return None
+        served = _as_dict(self.result.release_identity)
+        return IdentityProvenanceReadback(
+            release_sha=served.get("release_sha", ""),
+            manifest_digest=served.get("manifest_digest", ""),
+            evidence_class=self.evidence_class,
+            tenant_id=str(tenant),
+            users=user_rows,
+            audit_events=event_rows,
+            principals=dict(self.principals),
+        )
+
     def verify_business_invitation_provenance(
-        self,
-        readback: IdentityProvenanceReadback | None = None,
-        *,
-        record_preflight_checks: bool = True,
+        self, readback_input: IdentityProvenanceReadback | None
     ) -> bool:
         """Verify all journey business actors against authenticated invite/accept/principal reads."""
         self._ensure_actor_summary()
-        readback_input = readback if readback is not None else self.identity_provenance
         provenance_summary = self.result.actor.setdefault("invitation_provenance", {})
 
         if readback_input is None:
@@ -6828,21 +6906,20 @@ class JourneyRunner:
                     "missing_evidence": list(INVITATION_UNAVAILABLE_MISSING_EVIDENCE),
                     "responsible_owner": SIMULATED_ACCEPTANCE_OWNER,
                 }
-            if record_preflight_checks:
-                self.result.check(
-                    False,
-                    "preflight:business_invitation",
-                    "business-role invitation/acceptance readback is unavailable; "
-                    "shared.identity.invitation_provenance supports pure administrators only for "
-                    "unauthenticated callers; provide authenticated same-version readbacks",
-                    "business-role",
-                )
-                self.result.check(
-                    False,
-                    "preflight:business_store_scope",
-                    "trusted invited business-actor tenant/store-scope readback is unavailable",
-                    "scope-authorization",
-                )
+            self.result.check(
+                False,
+                "preflight:business_invitation",
+                "business-role invitation/acceptance readback from the deployed identity API "
+                "is unavailable",
+                "business-role",
+            )
+            self.result.check(
+                False,
+                "preflight:business_store_scope",
+                "business-actor tenant/store-scope readback from the deployed identity API "
+                "is unavailable",
+                "scope-authorization",
+            )
             return False
 
         version_errors: list[str] = []
@@ -7176,9 +7253,10 @@ class JourneyRunner:
 
     # -- preflight --------------------------------------------------------
 
-    def sign_in(self, actor: str) -> bool:
-        credential = self.credentials[actor]
-        expected_account_id = self.scope.account_ids[actor]
+    def _password_login(
+        self, credential: Credential, return_to: str
+    ) -> tuple[bool, dict[str, str], str]:
+        """Sign in through the Web password form: ``(ok, cookies, detail)``."""
         login = self.http.request(
             "POST",
             "/login",
@@ -7186,7 +7264,7 @@ class JourneyRunner:
             body={
                 "username": credential.username,
                 "password": credential.password,
-                "returnTo": self.spec.selector,
+                "returnTo": return_to,
             },
         )
         cookies = {name: value for name, value in login.cookies.items() if value}
@@ -7197,19 +7275,27 @@ class JourneyRunner:
             and login.payload.get("subject") == credential.username
             and bool(cookies)
         )
+        detail = f"status={login.status} sessionCookie={'issued' if cookies else 'missing'}"
+        return signed_in, cookies, detail
+
+    def _session_get(self, path: str, cookies: Mapping[str, str]) -> Response:
+        return self.http.request(
+            "GET",
+            path,
+            headers={"accept": "application/json", "cookie": _cookie_header(cookies)},
+        )
+
+    def sign_in(self, actor: str) -> bool:
+        expected_account_id = self.scope.account_ids[actor]
+        signed_in, cookies, detail = self._password_login(
+            self.credentials[actor], self.spec.selector
+        )
         if not self.result.check(
-            signed_in,
-            f"session:{actor}_password_login",
-            f"status={login.status} sessionCookie={'issued' if cookies else 'missing'}",
-            "business-credential",
+            signed_in, f"session:{actor}_password_login", detail, "business-credential"
         ):
             return False
         self.cookies[actor] = cookies
-        session = self.http.request(
-            "GET",
-            "/auth/session",
-            headers={"accept": "application/json", "cookie": _cookie_header(cookies)},
-        )
+        session = self._session_get("/auth/session", cookies)
         # /auth/session names the server-side account UUID, never the username.
         if not self.result.check(
             not session.failed
@@ -7220,11 +7306,7 @@ class JourneyRunner:
             "business-credential",
         ):
             return False
-        principal = self.http.request(
-            "GET",
-            PRINCIPAL_PATH,
-            headers={"accept": "application/json", "cookie": _cookie_header(cookies)},
-        )
+        principal = self._session_get(PRINCIPAL_PATH, cookies)
         roles = principal.payload.get("roles")
         role_values = (
             set(roles)
@@ -7245,12 +7327,9 @@ class JourneyRunner:
             "business-role",
         ):
             return False
+        self.principals[expected_account_id] = copy.deepcopy(principal.payload)
         self.result.actor["verified_business_roles"][actor] = sorted(role_values)
-        probe = self.http.request(
-            "GET",
-            USER_ADMIN_PROBE_PATH,
-            headers={"accept": "application/json", "cookie": _cookie_header(cookies)},
-        )
+        probe = self._session_get(USER_ADMIN_PROBE_PATH, cookies)
         return self.result.check(
             not probe.failed and probe.status in DENIED_STATUSES,
             f"actor:{actor}_not_platform_admin",
@@ -11708,6 +11787,11 @@ class JourneyRunner:
             or f"status={response.status}", "release",
         ):
             return
+        if (
+            self.evidence_class == EVIDENCE_SIMULATED
+            and not self.verify_business_invitation_provenance(self.read_identity_provenance())
+        ):
+            return
         payload = self.read_record()
         if payload is None:
             return
@@ -11957,13 +12041,15 @@ def run_journeys(
     job_deadline_seconds: float = 600.0,
     poll_interval_seconds: float = 10.0,
     ui_driver: UiDriver | None = None,
-    identity_provenance: IdentityProvenanceReadback | None = None,
 ) -> dict[str, Any]:
     """Run the selected journeys and return the sealed receipt."""
 
     run_id = run_id or f"journey-{binding.release_sha[:12] or 'unbound'}-{uuid4().hex[:8]}"
     specs, unknown = select_journeys(selection)
+    simulated = evidence_class == EVIDENCE_SIMULATED
+    identity_reader = identity_reader_from_env(environ) if simulated else None
     redact = _redactor(
+        *((identity_reader.password,) if identity_reader is not None else ()),
         *(
             credential_from_env(spec, slot, environ).password
             for spec in JOURNEYS
@@ -12010,52 +12096,27 @@ def run_journeys(
         )
     for error in binding.errors:
         shared.append(("release:manifest_binding", "release", error))
-    admitted = binding.full_admitted
+    admitted = binding.execution_admitted(evidence_class)
     api_identity: dict[str, Any] | None = None
     scope_journeys: dict[str, Any] = {}
     scope_header: dict[str, Any] = {}
-    scope_errors: list[str] = []
-    if admitted:
+    if admitted or binding.full_admitted:
         scope_journeys, scope_header, scope_errors = parse_scope(
             scope_document, binding=binding, evidence_class=evidence_class
         )
         shared.extend(("scope:authorization", "scope-authorization", e) for e in scope_errors)
-        if evidence_class == EVIDENCE_SIMULATED:
-            # No trusted readback is wired for isolated runtime or tenant approval.
-            # Never let a full manifest plus a relabelled scope arm JourneyRunner
-            # writes. Keep missing boundaries visible; never trust uploaded claims
-            # or weaken shared.identity.invitation_provenance's admin predicate.
-            shared.extend([
-                ("preflight:simulated_isolation", "release",
-                 "trusted isolated simulation-environment readback is unavailable"),
-                ("preflight:simulated_tenant", "scope-authorization",
-                 "trusted approval readback for the bounded SIMULATED tenant is unavailable"),
-            ])
-            if identity_provenance is None:
-                shared.extend([
-                    ("preflight:business_invitation", "business-role",
-                     "business-role invitation/acceptance readback is unavailable; "
-                     "shared.identity.invitation_provenance supports pure administrators only "
-                     "without authenticated business-actor readback; supply readbacks to diagnose"),
-                    ("preflight:business_store_scope", "scope-authorization",
-                     "trusted invited business-actor tenant/store-scope readback is unavailable"),
-                ])
-        if not shared and evidence_class != EVIDENCE_SIMULATED:
+        if not admitted:
+            # A full release may serve any environment, so it proves no isolation.
+            shared.append((
+                "preflight:simulated_isolation", "release",
+                f"sealed release profile {binding.profile!r} is not confined to Dev; SIMULATED "
+                f"may only execute on a {RELEASE_PROFILE_DEV_ADMIN!r} release",
+            ))
+        if not shared:
             runtime_failures, api_identity = runtime_preflight(api, binding)
             shared.extend(runtime_failures)
-        if web is None and evidence_class != EVIDENCE_SIMULATED:
+        if web is None:
             shared.append(("web:origin", "web", f"no usable deployed Web origin ({WEB_URL_ENV})"))
-
-    top_level_binding_valid = (
-        admitted
-        and valid_evidence_class
-        and command_evidence_class(command) == evidence_class
-        and cmd_sha_matches
-        and cmd_digest_matches
-        and not unknown
-        and command_selected_journeys(command) == [spec.journey_id for spec in specs]
-        and not scope_errors
-    )
 
     results: list[JourneyResult] = []
     earlier_identities: set[tuple[str, str]] = set()
@@ -12063,7 +12124,7 @@ def run_journeys(
     for spec in specs:
         result = JourneyResult(journey_id=spec.journey_id, selector=spec.selector)
         results.append(result)
-        if binding.valid and not admitted:
+        if binding.valid and not admitted and not binding.full_admitted:
             result.check(
                 False,
                 "preflight:release_profile_admission",
@@ -12082,7 +12143,7 @@ def run_journeys(
             continue
         for name, dependency, detail in shared:
             result.check(False, name, detail, dependency)
-        if result.blockers and not (evidence_class == EVIDENCE_SIMULATED and top_level_binding_valid):
+        if result.blockers:
             result.settle()
             continue
         raw_entry = scope_journeys.get(spec.journey_id)
@@ -12121,43 +12182,13 @@ def run_journeys(
                 )
         if scope is not None:
             result.scope = scope.as_receipt()
-        if evidence_class == EVIDENCE_SIMULATED:
-            if scope is not None:
-                JourneyRunner(
-                    spec,
-                    web=_NoNetworkHttp(),
-                    web_origin=web_origin,
-                    scope=scope,
-                    binding=binding,
-                    credentials=credentials,
-                    run_id=run_id,
-                    result=result,
-                    monotonic=monotonic,
-                    sleep=sleep,
-                    job_deadline_seconds=job_deadline_seconds,
-                    poll_interval_seconds=poll_interval_seconds,
-                    ui_driver=ui_driver,
-                    earlier_identities=earlier_identities,
-                    identity_provenance=identity_provenance,
-                    seen_invitation_bindings=seen_invitation_bindings,
-                ).verify_business_invitation_provenance(
-                    record_preflight_checks=(identity_provenance is not None)
-                )
-            elif identity_provenance is not None:
+            if simulated:
                 result.check(
-                    False,
-                    "preflight:business_invitation",
-                    "journey scope invalid; cannot verify business invitation provenance",
-                    "business-role",
-                )
-                result.check(
-                    False,
-                    "preflight:business_store_scope",
-                    "journey scope invalid; cannot verify business tenant/store scope",
+                    scope.tenant_id == SIMULATED_TENANT_ID,
+                    "preflight:simulated_tenant",
+                    f"tenant_id={scope.tenant_id} (SIMULATED may only use {SIMULATED_TENANT_ID})",
                     "scope-authorization",
                 )
-            result.settle()
-            continue
         if result.blockers or scope is None or web is None:
             result.settle()
             continue
@@ -12176,6 +12207,9 @@ def run_journeys(
             poll_interval_seconds=poll_interval_seconds,
             ui_driver=ui_driver,
             earlier_identities=earlier_identities,
+            evidence_class=evidence_class,
+            identity_reader=identity_reader,
+            seen_invitation_bindings=seen_invitation_bindings,
         )
         runner.run()
         # An export refused at the end is not saved, but its ids still cannot prove a later write.
@@ -14912,7 +14946,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--timeout", type=float, default=20.0)
     parser.add_argument(
         "--evidence-class", choices=EVIDENCE_CLASSES, default=EVIDENCE_LIVE,
-        help="Evidence label only; SIMULATED never grants admission or full acceptance.",
+        help="LIVE needs a full-profile release. SIMULATED runs only on a dev-admin release in "
+        "the simulation tenant and never grants full acceptance.",
     )
     parser.add_argument("--output", type=Path, default=None)
     parser.add_argument(

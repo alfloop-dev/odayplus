@@ -42,11 +42,7 @@ def test_relabelled_full_scope_cannot_arm_simulated_execution(asserted_proof: st
         assert row["preflight_passed"] is False
         assert row["requests"]["business_writes"] == row["requests"]["worker_or_provider_triggers"] == 0
         assert row["ui_checks"] == row["audit_refs"] == []
-        assert {b["check"] for b in row["blockers"]} == {
-            "preflight:simulated_isolation", "preflight:simulated_tenant",
-            "preflight:business_invitation", "preflight:business_store_scope",
-        }
-        assert "pure administrators only" in row["blockers"][2]["detail"]
+        assert {b["check"] for b in row["blockers"]} == {"preflight:simulated_isolation"}
     assert fixtures.failing_checks(receipt)
     report = fixtures.gate_report(receipt)
     assert report["ok"] is True  # Offline platform fixture, not business proof.
@@ -55,6 +51,23 @@ def test_relabelled_full_scope_cannot_arm_simulated_execution(asserted_proof: st
     assert report["full_acceptance"]["status"] == "BLOCKED"
     assert report["full_acceptance"]["status"] != "PASSED"
     assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+def test_caller_claims_on_a_dev_admin_release_cannot_replace_identity_readback() -> None:
+    """A right-looking scope, labels and environment still need the served identity rows."""
+    scope, env, readback = fixtures.simulated_six_journey_inputs(fixtures.DEV_ADMIN_DIGEST)
+    for key in ("isolation", "tenant", "invitation", "store_scope"):
+        scope[key] = {"verified": True, "approved": True, "evidence_ref": "caller-claim"}
+    env.update({"ODP_DEPLOY_ENV": "dev", "ODP_RELEASE_PROFILE": "dev-admin"})
+    receipt, web, _ = fixtures.run_simulated(
+        scope=scope, environ=env, caller_profile="dev-admin",
+        identity_provenance=fixtures.replace(readback, users=[], audit_events=[]),
+    )
+    fixtures.assert_simulated_blocked_without_effects(receipt, web)
+    assert all(
+        "preflight:business_invitation" in fixtures.blockers(receipt, j)
+        for j in fixtures.bj.JOURNEY_IDS
+    )
 
 
 @pytest.mark.parametrize("option", [
@@ -143,25 +156,57 @@ def test_missing_evidence_class_fails_closed_after_resealing(missing: str) -> No
     assert fixtures.gate_report(receipt)["full_acceptance"]["status"] == "BLOCKED"
 
 
-def test_simulated_does_not_admit_dev_admin_or_bypass_any_request_guard() -> None:
-    manifest = fixtures.manifest("dev-admin")
-    scope = fixtures.scope_document()
-    scope["evidence_class"] = "SIMULATED"
-    receipt, web, api = fixtures.run(
-        manifest_doc=manifest, expected_digest=manifest["manifest_digest"],
-        scope=scope, evidence_class="SIMULATED", caller_profile="full",
-    )
+def test_simulated_executes_on_dev_admin_without_admitting_live_or_full_acceptance() -> None:
+    receipt, web, api = fixtures.run_simulated(caller_profile="full")
     assert receipt["evidence_class"] == "SIMULATED"
-    assert receipt["summary"]["status"] == "NOT_ADMITTED"
-    assert receipt["command"]["exit_code"] == 1
-    assert web.calls == api.calls == []
+    assert receipt["release"]["caller_profile_override_refused"] is True
+    assert receipt["release"]["full_profile_admitted"] is False
+    assert receipt["summary"]["full_acceptance_eligible"] is False
+    assert receipt["summary"]["statuses"] == {
+        j: "PASSED" if j in fixtures.SIMULATED_RUNNABLE else "BLOCKED"
+        for j in fixtures.bj.JOURNEY_IDS
+    }
+    assert web.business_writes and api.calls
+
+    # The very same release, account set and tenant stays NOT_ADMITTED for LIVE.
+    scope, env, readback = fixtures.simulated_six_journey_inputs(fixtures.DEV_ADMIN_DIGEST)
+    scope["evidence_class"] = "LIVE"
+    live, live_web, live_api = fixtures.run_simulated(
+        scope=scope, environ=env, identity_provenance=readback, evidence_class="LIVE",
+    )
+    assert live["summary"]["status"] == "NOT_ADMITTED"
+    assert live["command"]["exit_code"] == 1
+    assert live_web.calls == live_api.calls == []
     assert all(row["first_failure"]["check"] == "preflight:release_profile_admission"
-               for row in receipt["journeys"].values())
-    assert fixtures.failing_checks(receipt)
-    report = fixtures.gate_report(receipt)
-    assert report["full_acceptance"]["status"] == "BLOCKED"
-    assert report["full_acceptance"]["status"] != "PASSED"
-    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+               for row in live["journeys"].values())
+
+
+@pytest.mark.parametrize("relabel_live", [False, True])
+def test_six_passed_simulated_receipt_never_claims_full_acceptance(relabel_live: bool) -> None:
+    receipt, _, _ = fixtures.run_simulated()
+    # Claim more than the runner can: all six passed, eligible, exit 0, resealed.
+    for row in receipt["journeys"].values():
+        row.update(status="PASSED", first_failure=None, blockers=[], preflight_passed=True)
+    receipt["summary"] = {
+        "status": "PASSED", "full_acceptance_eligible": True,
+        "statuses": {j: "PASSED" for j in fixtures.bj.JOURNEY_IDS},
+    }
+    receipt["command"]["exit_code"] = 0
+    if relabel_live:
+        receipt["evidence_class"] = receipt["scope_authorization"]["evidence_class"] = "LIVE"
+        receipt["command"]["argv"] = [fixtures.bj.RUNNER_PATH]
+    fixtures.reseal(receipt)
+    digest = fixtures.DEV_ADMIN_DIGEST
+    failing = fixtures.failing_checks(receipt, expected_digest=digest)
+    assert "business_journeys:sealed_profile" in failing
+    assert ("business_journeys:evidence_class" in failing) is not relabel_live
+    # Even relabelled LIVE, each journey still carries SIMULATED invitations.
+    assert {f"business_journey:{j}" for j in fixtures.bj.JOURNEY_IDS} <= failing
+    for profile, expected in (("full", "BLOCKED"), ("dev-admin", "NOT_ADMITTED")):
+        report = fixtures.gate_report(
+            receipt, expected_manifest_digest=digest, release_profile=profile)
+        assert report["full_acceptance"]["status"] == expected
+        assert report["release_profile"]["full_product_acceptance_claimed"] is False
 
 
 def test_historical_two_passed_shape_cannot_replace_six_journey_proof() -> None:
@@ -378,83 +423,36 @@ def test_omitted_scope_evidence_class_keeps_live_default_and_blocks_simulated() 
     for row in sim_receipt["journeys"].values():
         assert row["first_failure"]["check"] == "scope:authorization"
         assert "differs" in row["first_failure"]["detail"]
-        assert {
-            "preflight:simulated_isolation",
-            "preflight:simulated_tenant",
-            "preflight:business_invitation",
-            "preflight:business_store_scope",
-        } <= {b["check"] for b in row["blockers"]}
+        assert "preflight:simulated_isolation" in {b["check"] for b in row["blockers"]}
 
 
-def test_simulated_runs_per_journey_local_diagnostics_with_zero_network_calls() -> None:
-    from copy import deepcopy
-
-    common_checks = {
-        "preflight:simulated_isolation",
-        "preflight:simulated_tenant",
-        "preflight:business_invitation",
-        "preflight:business_store_scope",
-    }
-
-    control_scope = fixtures.scope_document()
-    control_scope["evidence_class"] = "SIMULATED"
-    control_ui = fixtures.OfflineUi()
-    control_receipt, control_web, control_api = fixtures.run(
-        scope=control_scope,
-        evidence_class="SIMULATED",
-        ui=control_ui,
+def test_simulated_scope_defects_block_their_own_journey_before_any_sign_in() -> None:
+    scope, env, readback = fixtures.simulated_six_journey_inputs(fixtures.DEV_ADMIN_DIGEST)
+    scope["journeys"].pop("growth")
+    scope["journeys"]["governance"].pop("approval_ref")
+    scope["journeys"]["intake"]["writes"].pop("policy_probe")
+    scope["journeys"]["expansion"]["actors"].pop("approver")
+    scope["journeys"]["franchise"]["foreign_records"]["store_id"] = (
+        scope["journeys"]["franchise"]["records"]["store_id"]
     )
+    env.pop(f"{fixtures.bj.JOURNEYS_BY_ID['expansion'].env_prefix('approver')}_USERNAME")
+    receipt, web, _ = fixtures.run_simulated(
+        scope=scope, environ=env, identity_provenance=readback)
 
-    broken_scope = deepcopy(control_scope)
-    broken_scope["journeys"].pop("growth")
-    broken_scope["journeys"]["governance"].pop("approval_ref")
-    broken_scope["journeys"]["intake"]["writes"].pop("policy_probe")
-    broken_scope["journeys"]["expansion"]["actors"].pop("approver")
-    broken_scope["journeys"]["franchise"]["foreign_records"]["store_id"] = (
-        broken_scope["journeys"]["franchise"]["records"]["store_id"]
-    )
-    broken_env = fixtures.credential_env()
-    exp_approver_prefix = fixtures.bj.JOURNEYS_BY_ID["expansion"].env_prefix("approver")
-    broken_env.pop(f"{exp_approver_prefix}_USERNAME")
-
-    broken_ui = fixtures.OfflineUi()
-    broken_receipt, broken_web, broken_api = fixtures.run(
-        scope=broken_scope,
-        environ=broken_env,
-        evidence_class="SIMULATED",
-        ui=broken_ui,
-    )
-
-    assert control_receipt["command"]["exit_code"] == 1
-    assert broken_receipt["command"]["exit_code"] == 1
-    assert control_web.calls == control_api.calls == control_ui.calls == []
-    assert broken_web.calls == broken_api.calls == broken_ui.calls == []
-    assert broken_receipt["receipt_digest"] != control_receipt["receipt_digest"]
-    assert broken_receipt["summary"]["full_acceptance_eligible"] is False
-
-    for row in broken_receipt["journeys"].values():
-        assert row["status"] == "BLOCKED"
-        assert row["first_failure"]["check"] == "preflight:simulated_isolation"
-        assert row["requests"]["business_writes"] == 0
-        assert row["requests"]["worker_or_provider_triggers"] == 0
-        assert common_checks <= {b["check"] for b in row["blockers"]}
-
-    assert {b["check"] for b in broken_receipt["journeys"]["operations"]["blockers"]} == common_checks
-    assert "preflight:scope-authorization" in {
-        b["check"] for b in broken_receipt["journeys"]["growth"]["blockers"]
-    }
-    assert "preflight:named-approval" in {
-        b["check"] for b in broken_receipt["journeys"]["governance"]["blockers"]
-    }
-    assert "preflight:source" in {
-        b["check"] for b in broken_receipt["journeys"]["intake"]["blockers"]
-    }
-    exp_blockers = {b["check"] for b in broken_receipt["journeys"]["expansion"]["blockers"]}
-    assert {"preflight:named-approval", "preflight:approver_credential"} <= exp_blockers
-    assert "preflight:scope-authorization" in {
-        b["check"] for b in broken_receipt["journeys"]["franchise"]["blockers"]
-    }
-    assert fixtures.gate_report(broken_receipt)["full_acceptance"]["status"] == "BLOCKED"
+    # Only the intact journey signs anyone in; one defect never stops another journey.
+    assert receipt["summary"]["statuses"]["operations"] == "PASSED"
+    broken = tuple(j for j in fixtures.bj.JOURNEY_IDS if j != "operations")
+    fixtures.assert_simulated_blocked_without_effects(receipt, web, broken)
+    for jid, checks in {
+        "growth": {"preflight:scope-authorization"},
+        "governance": {"preflight:named-approval"},
+        "intake": {"preflight:source"},
+        "expansion": {"preflight:named-approval", "preflight:approver_credential"},
+        "franchise": {"preflight:scope-authorization"},
+    }.items():
+        assert checks <= set(fixtures.blockers(receipt, jid))
+        assert receipt["journeys"][jid]["requests"]["auth_requests"] == 0
+    assert receipt["summary"]["full_acceptance_eligible"] is False
 
 
 def test_simulated_cli_output_is_isolated_and_preserves_existing_live_receipt(
@@ -720,12 +718,11 @@ def test_ambiguous_cli_evidence_class_refuses_without_touching_live_output(
 
 @pytest.mark.parametrize("bad_value", [[], {}])
 def test_unhashable_json_values_never_raise_typeerror_in_runner_or_gate(bad_value: Any) -> None:
-    scope = fixtures.scope_document()
-    scope["evidence_class"] = "SIMULATED"
+    scope, _, _ = fixtures.simulated_six_journey_inputs(fixtures.DEV_ADMIN_DIGEST)
     scope["journeys"]["intake"]["writes"]["decide"]["action"] = bad_value
-    receipt, web, api = fixtures.run(scope=scope, evidence_class="SIMULATED")
+    receipt, web, _ = fixtures.run_simulated(scope=scope, selection=["intake"])
     assert set(receipt["summary"]["statuses"].values()) == {"BLOCKED"}
-    assert web.calls == api.calls == []
+    assert web.calls == []
     assert any(
         "writes.decide.action" in b["detail"]
         for b in receipt["journeys"]["intake"]["blockers"]
@@ -8835,55 +8832,13 @@ def test_raw_unsealed_historical_two_passed_receipt_cannot_pass_full_or_dev_admi
     assert dev_admin_report["release_profile"]["full_product_acceptance_claimed"] is False
 
 
-def test_simulated_seven_role_invitation_verification_cannot_claim_full_acceptance() -> None:
-    scope, env, readback = fixtures.simulated_six_journey_inputs()
-    receipt, web, api = fixtures.run(
-        scope=scope,
-        environ=env,
-        evidence_class="SIMULATED",
-        identity_provenance=readback,
+def test_simulated_invitation_provenance_cannot_stand_in_a_live_receipt() -> None:
+    receipt, _, _ = fixtures.run_simulated(selection=["operations"])
+    assert receipt["journeys"]["operations"]["status"] == "PASSED"
+    assert all(
+        entry["status"] == "VERIFIED" and entry["evidence_class"] == "SIMULATED"
+        for entry in receipt["journeys"]["operations"]["actor"]["invitation_provenance"].values()
     )
-    assert web.calls == api.calls == []
-    assert receipt["summary"]["status"] == "BLOCKED"
-    assert receipt["summary"]["full_acceptance_eligible"] is False
-    for jid in fixtures.bj.JOURNEY_IDS:
-        row = receipt["journeys"][jid]
-        if jid == "governance":
-            assert fixtures.blockers(receipt, jid) == {
-                "preflight:simulated_isolation": "release",
-                "preflight:simulated_tenant": "scope-authorization",
-                "actor:exporter_invitation_provenance": "business-role",
-                "actor:exporter_store_scope": "scope-authorization",
-                "actor:foreign_exporter_invitation_provenance": "business-role",
-                "actor:foreign_exporter_store_scope": "scope-authorization",
-                "preflight:business_invitation": "business-role",
-                "preflight:business_store_scope": "scope-authorization",
-            }
-            for slot in ("primary", "denied"):
-                assert row["actor"]["invitation_provenance"][slot]["status"] == "VERIFIED"
-                assert row["actor"]["invitation_provenance"][slot]["evidence_class"] == "SIMULATED"
-            for slot in ("exporter", "foreign_exporter"):
-                assert row["actor"]["invitation_provenance"][slot]["status"] == "FAILED"
-                assert (
-                    "disallowed_business_role"
-                    in row["actor"]["invitation_provenance"][slot]["failures"]
-                )
-            continue
-        assert fixtures.blockers(receipt, jid) == {
-            "preflight:simulated_isolation": "release",
-            "preflight:simulated_tenant": "scope-authorization",
-        }
-        assert all(
-            entry["status"] == "VERIFIED" and entry["evidence_class"] == "SIMULATED"
-            for entry in row["actor"]["invitation_provenance"].values()
-        )
-
-    assert fixtures.failing_checks(receipt)
-    report = fixtures.gate_report(receipt)
-    assert report["ok"] is True
-    assert report["full_acceptance"]["evidence_class"] == "SIMULATED"
-    assert report["full_acceptance"]["status"] == "BLOCKED"
-    assert report["release_profile"]["full_product_acceptance_claimed"] is False
 
     # Even if a resealed receipt relabels evidence_class to LIVE, SIMULATED
     # actor.invitation_provenance entries must still be rejected per journey.
