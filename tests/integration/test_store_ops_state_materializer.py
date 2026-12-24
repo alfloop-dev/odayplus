@@ -26,18 +26,12 @@ from fastapi.testclient import TestClient
 
 from apps.api.app.routes.operator_modules import create_operator_store_ops_router
 from apps.scheduler.oday_scheduler.main import (
-    EXTERNAL_FETCH_JOB_TYPE,
     STORE_OPS_MATERIALIZE_JOB_TYPE,
     ODayScheduler,
 )
 from apps.worker.oday_worker.handlers import (
     build_default_registry,
     handle_store_ops_materialize,
-)
-from modules.external_data.application.market_data_facade import (
-    CUTOVER_MODE_LEGACY_ONLY,
-    CUTOVER_MODE_PLATFORM_PRIMARY,
-    FACADE_MODE_ENV,
 )
 from modules.opsboard.application.store_ops import (
     _STORE_OPS_FIXTURE_IDS,
@@ -908,24 +902,15 @@ def test_scheduler_registers_store_ops_job_only_for_live_repository(
     live = ODayScheduler(
         persistence=_live_bundle(document_store, []),
         tenant_id=TENANT_ID,
-        env={FACADE_MODE_ENV: CUTOVER_MODE_PLATFORM_PRIMARY},
-    )
-    legacy_live = ODayScheduler(
-        persistence=_live_bundle(document_store, []),
-        tenant_id=TENANT_ID,
-        env={FACADE_MODE_ENV: CUTOVER_MODE_LEGACY_ONLY},
+        env={},
     )
     memory = ODayScheduler(
         persistence=build_persistence(mode="memory"),
         tenant_id=TENANT_ID,
-        env={FACADE_MODE_ENV: CUTOVER_MODE_PLATFORM_PRIMARY},
+        env={},
     )
 
     assert live.recurring_job_types() == (STORE_OPS_MATERIALIZE_JOB_TYPE,)
-    assert legacy_live.recurring_job_types() == (
-        STORE_OPS_MATERIALIZE_JOB_TYPE,
-        EXTERNAL_FETCH_JOB_TYPE,
-    )
     assert memory.recurring_job_types() == ()
 
 
@@ -936,7 +921,7 @@ def test_scheduler_tick_enqueues_job_and_worker_materializes_state(document_stor
     scheduler = ODayScheduler(
         persistence=bundle,
         tenant_id=TENANT_ID,
-        env={FACADE_MODE_ENV: CUTOVER_MODE_PLATFORM_PRIMARY},
+        env={},
     )
     enqueued: list[Any] = []
     original_enqueue = scheduler.job_queue.enqueue

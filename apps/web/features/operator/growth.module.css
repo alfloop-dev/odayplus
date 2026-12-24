@@ -58,13 +58,20 @@
   text-align: left;
   text-decoration: none;
   transition: border-color 120ms ease, box-shadow 120ms ease;
+  /* Native focus scrolling must also reveal the outer focus ring. */
+  scroll-margin: 4px;
 }
 
-.entryCard:hover,
+.entryCard:hover {
+  border-color: #b9c4ee;
+  box-shadow: 0 4px 14px rgba(18, 24, 58, 0.07);
+}
+
 .entryCard:focus-visible {
   border-color: #b9c4ee;
   box-shadow: 0 4px 14px rgba(18, 24, 58, 0.07);
-  outline: none;
+  outline: 2px solid #2e3a97;
+  outline-offset: 2px;
 }
 
 .entryTop {
@@ -127,10 +134,15 @@
   white-space: nowrap;
 }
 
-.tab:hover,
+.tab:hover {
+  color: #2e3a97;
+}
+
+/* .tabBar scrolls horizontally: keep the ring inside the tab so it is not clipped. */
 .tab:focus-visible {
   color: #2e3a97;
-  outline: none;
+  outline: 2px solid #2e3a97;
+  outline-offset: -2px;
 }
 
 .tabActive {
@@ -523,12 +535,18 @@
   color: inherit;
   cursor: pointer;
   text-decoration: none;
+  /* Native focus scrolling must also reveal the outer focus ring. */
+  scroll-margin: 4px;
 }
 
-.actionCard:hover,
+.actionCard:hover {
+  border-color: #b9c4ee;
+}
+
 .actionCard:focus-visible {
   border-color: #b9c4ee;
-  outline: none;
+  outline: 2px solid #2e3a97;
+  outline-offset: 2px;
 }
 
 .actionCardSelected {

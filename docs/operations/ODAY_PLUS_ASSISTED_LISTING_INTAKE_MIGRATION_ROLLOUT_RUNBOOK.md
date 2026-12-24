@@ -32,6 +32,7 @@ following owners are maintained; the migration phases below govern their cutover
 | Native handoff and recovery | Existing `ODayScheduler.run_once` calls parser admission, `CanonicalMatchCaseRepository.match_partition` (also used by the parser CLI), and `NativeIntakeIdentityOwner.confirm_exact_partition`; canonical states and receipts retain progress |
 | Scoped rollout policy and administration | `FeatureFlag` in `shared/auth/feature_flags.py` holds exact tenant or tenant/source units; `DurableFeatureFlagRegistry` retains one global CAS/audit owner. The existing admin routes register, configure scope, approve and enable that same record. Scope changes and explicit disable invalidate prior confirmation versions; they never reuse old approvals. Inside an existing same-engine business transaction, `is_enabled` protects the policy read through that transaction's commit or rollback. Outside that boundary it remains a preflight read; it cannot make a later external saga atomic. |
 | Release governance configuration | `modules/listing/application/intake_release_governance.py` is the shared owner of the existing governed YAML loader and release-authority/live-evidence checks, moved from the release-only config module. Runtime activation and the existing release harness use this same implementation; neither writes approvals. |
+| Legacy write refusal | `NetworkListingService._refuse_cut_over_write` is the only check. It reads `assisted_intake_v1_write` from the existing same-engine flag owner and refuses while the flag is **active**, the opposite of `require_operation_feature_flag`. Section 4 Phase 5 lists which writers are wired; the cutover is not complete. |
 | Native target reads | The canonical Intake detail, processing-history and processing-evidence GETs bind the same-engine flag owner/queue and pass `assisted_intake_v1_read` into the existing `authorize_intake_action` decision. Verified tenant eligibility is additional to current role/ownership/field scope. Missing/corrupt owner is unavailable; missing enrollment is disabled. This read flag does not select a writer or gate submission. |
 
 The native parser can reach `MATCHING`. The canonical case and decision API now
@@ -550,6 +551,65 @@ Tenant/source rollout units:
 `assisted_intake_v1_write` makes target Intake/Listing authoritative. Legacy writes are disabled for that tenant/source; do not use indefinite dual-write. A temporary change-data capture/compatibility projection may feed legacy readers, but only target is authoritative.
 
 Promotion remains separately gated by `assisted_intake_v1_promotion` after identity/review UAT.
+
+#### Legacy writer wiring status
+
+This is partial engineering integration, not a completed or approved cutover.
+`DurableFeatureFlagRegistry` still refuses to enable `assisted_intake_v1_write`
+with `INTAKE_FLAG_CONSUMER_NOT_INTEGRATED`. Keep that refusal until every row
+marked **not wired** below is wired and verified.
+
+The tenant comes from the verified service and the source from the stored row's
+`sourceId`, never from the request. The check runs after an existing receipt has
+been replayed and before the first change. Inside the business transaction the
+flag row stays locked until commit, so an activation either waits for an admitted
+legacy write or makes the next one refuse.
+
+| Condition | Result |
+|---|---|
+| Active for the tenant and source | 409 `LEGACY_INTAKE_WRITE_RETIRED`; no Intake, Listing, job, business audit or receipt change. The route's authorization access log still records the attempt. |
+| Absent, disabled, expired, or bound to another tenant or source | Original legacy behavior |
+| Flag owner missing, corrupt, uninitialized or on another SQL engine | 503 `INTAKE_WRITE_POLICY_UNAVAILABLE`; no change |
+| Completed command repeated with the same key | Original receipt, under current authorization |
+
+| Legacy writer | Status | Notes |
+|---|---|---|
+| Operator correct, decide, retry, promote | Wired | A revise or duplicate decision also checks its target Listing's source |
+| Operator convert, merge, archive | Wired | They write Listing rows, which this flag makes target-authoritative. Merge checks both rows |
+| Operator geocode adoption onto an existing Candidate | Wired | It rewrites the linked Listing and address |
+| `assisted-listing-intake` worker | Wired | Checked before the first stage and again in each save transaction. A moved source is dead-lettered once; an unavailable owner uses the existing three-retry limit. The case keeps its last stage |
+| Operator URL submit | No new writes | Creation is already retired; it only replays receipts |
+| Batch import, `apps/worker/oday_worker/handlers.py` | **Not wired** | `record_batch_assisted_entry` contains the check, but `build_batch_listing_intake_service` passes no flag owner. Wiring must also put the check and the insert in one transaction |
+| Job retry, `POST /api/v1/jobs/{job_id}/retry` in `apps/api/oday_api/main.py` | **Not wired** | It can still requeue a moved case and change its stage; the worker then refuses the job |
+| V1 workflow commands in `apps/api/app/routes/listings.py` (corrections, promotion requests and reviews, cancel, quarantine, reopen, assignment, SLA, identity decisions, batch submission) | **Not wired** | They write the same stored cases without `NetworkListingService`. Their cutover scope still needs a decision |
+| Local Operator composition (`require_live_data=False`) | Not wired | Fixture use only; it has no verified tenant to match |
+| Candidate review result, geocode search receipts, geocode adoption that creates a Candidate | Outside this flag | Review state belongs to Network Review, and the geocoder is not an Intake source |
+| Test-only reset | Outside this flag | Mounted only behind the test reset gate |
+
+Source identifiers are compared exactly; no alias table exists. These stored
+values do not identify a source in `intake.source_registry`, so a binding for the
+real source does not stop legacy writes to them:
+
+| Stored `sourceId` | Origin | Effect |
+|---|---|---|
+| `SRC-591`, `SRC-RAKUYA`, `SRC-HOUSEFUN`, `SRC-AGGREGATOR`, `SRC-SYNTHETIC` | Code registry in `assisted_intake.py` | Matches only if the governed registry row uses the same text. The staging migrator registers only `SRC-591` and `SRC-BROKER` by default, and no live registry was read, so equality is unproven |
+| `SRC-BATCH-IMPORT` | Every batch import row | One value covers all providers; the row's own source is not recorded here |
+| `SRC-UNKNOWN` | Unregistered hosts | Different real sources share one value |
+| Null or missing | V1 batch submissions and some older rows | Never matches a binding |
+| `geocode.primary_api` | Listings created by geocode adoption | Names the geocoder, not the listing's source |
+
+Resolve these with the Data owner before any unit is bound. Do not infer a mapping.
+
+Rollback of this check, before target authority: disable the flag through the
+existing administration route. Legacy writes resume on their next transaction,
+and refused commands left nothing to undo. Jobs dead-lettered while the flag was
+active do not resume by themselves. List them by `LEGACY_INTAKE_WRITE_RETIRED` in
+the job error. The retry command accepts a case in `FAILED`, `READY`,
+`NEEDS_REVIEW` or `AWAITING_ASSISTED_ENTRY`; a case still in `SUBMITTED` is not
+retryable and has no requeue command today. That recovery path is unfinished and
+must exist before any unit is activated.
+After target authority, section 5.2 applies instead and legacy writes must not be
+resumed this way.
 
 ### Phase 6 — Event and promotion enablement
 

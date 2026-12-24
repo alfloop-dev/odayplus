@@ -1321,5 +1321,172 @@ class AgentPRCreationIsDeniedTests(unittest.TestCase):
         self.assertNotIn("Bash(gh pr create *)", merged["permissions"]["allow"])
 
 
+class HighImpactCommandsNeedApprovalTests(unittest.TestCase):
+    """A high-impact command is never allowed because of what surrounds it.
+
+    Every command here is only classified, never executed.
+    """
+
+    WRAPPINGS = (
+        "{}",
+        "cd /tmp/work && {}",
+        "echo ready && {}",
+        "git status --short; {}",
+        "git status --short\n{}",
+        "false || {}",
+        "{} 2>&1 | tail -5",
+        "printf y | {}",
+        "GH_TOKEN=x FOO='a b' {}",
+        "cd /tmp/work && FOO=1 {} && echo done",
+        "env FOO=1 {}",
+        "timeout 60 {}",
+        "if true; then {}; fi",
+        "({})",
+        "echo \"$({})\"",
+        "echo \"at `date`\" && {}",
+        "bash -lc '{}'",
+    )
+
+    DEFERRED = (
+        "gh pr merge 12 --squash --auto",
+        "gh -R owner/repo pr merge 12",
+        "gh workflow run deploy.yml --ref dev",
+        "gh run rerun 123 --failed",
+        "gh api -X POST repos/o/r/actions/workflows/deploy.yml/dispatches -f ref=dev",
+        "gh api --method PUT repos/o/r/pulls/12/merge",
+        "gcloud run deploy api --image x --region asia-east1",
+        "gcloud --project demo run services update api --no-traffic",
+        "gcloud run services delete list",
+        "gcloud run jobs execute seed --wait",
+        "gcloud beta builds submit .",
+        "gcloud projects add-iam-policy-binding demo --member x --role y",
+        "rm -rf build",
+        "rm -fr build",
+        "rm -r -f build",
+        "rm --recursive --force build",
+        "/bin/rm -Rf build",
+        "git push origin dev",
+        "git push origin main",
+        "git push origin seed-dev-data-backfill",
+        "git push origin HEAD:dev",
+        "git push -u origin HEAD:refs/heads/main",
+        "git push origin 68185e66:seed-dev-data-backfill",
+        "git push origin task/X-1 HEAD:dev",
+        "git -C /tmp/work push origin dev",
+        # The target is not in the command, so it cannot be cleared here.
+        "git push",
+        "git push origin",
+        "git push -u origin HEAD",
+        "git push origin $BRANCH",
+        "git push origin refs/heads/*:refs/heads/*",
+    )
+
+    DENIED = (
+        "gh pr create --base dev --fill",
+        "gh pr close 12",
+        "gh pr merge 12 --delete-branch",
+        "gh pr merge 12 -d",
+        "gh pr merge 12 --delete-branch=true",
+        "gh api -X DELETE repos/o/r/git/refs/heads/x",
+        "gh api --method=DELETE repos/o/r/git/refs/heads/x",
+        "git push --force origin task/X-1",
+        "git push --force-with-lease=task/X-1:abc origin task/X-1",
+        "git push -fu origin task/X-1",
+        "git push origin +HEAD:dev",
+        "git push origin --delete task/X-1",
+        "git push -d origin task/X-1",
+        "git push origin :task/X-1",
+        "git -C /tmp/work push --force origin task/X-1",
+        "rm -rf /",
+        "rm -rf /*",
+        "git reset --hard HEAD~1",
+        "git checkout -- a.txt",
+        "sudo ls",
+    )
+
+    ALLOWED = (
+        "git push origin task/X-1",
+        "git push -u origin fix/seed-dev-orders",
+        "git push origin HEAD:refs/heads/task/X-1",
+        "git push origin HEAD:fix/dev",
+        "gh pr view 12 --json state",
+        "gh pr checks 12",
+        "gh run view 123 --log-failed",
+        "gh workflow list",
+        "gh api repos/o/r/pulls/12",
+        "gh api repos/o/r/pulls/12/merge",
+        "gh api -X GET repos/o/r/git/refs/heads/dev",
+        "gcloud run services describe update --region asia-east1",
+        "gcloud run services list --format=json",
+        "gcloud logging read severity=ERROR --limit 5",
+        "gcloud auth print-access-token",
+        "gcloud config get-value project",
+        "gcloud deploy releases list",
+        "find . -name sudo",
+        "command -v sudo",
+        "gcloud run deploy --help",
+        "rm -f build.log",
+        "rm -r build",
+        "uv run pytest .orchestrator/test_provider_permissions.py",
+        "./delivery_toolchain/git/task_finalize.sh X-1",
+    )
+
+    def _assert_decision(self, command: str, expected: str) -> None:
+        self.assertEqual(permission_broker.classify_command(command), expected)
+        with (
+            mock.patch.object(permission_broker, "load_runtime_state", return_value={}),
+            mock.patch.object(permission_broker, "load_status", return_value={"tasks": []}),
+        ):
+            evaluation = permission_broker.evaluate_tool_request("Bash", {"command": command}, {})
+        self.assertEqual(evaluation["decision"], expected)
+
+    def _assert_in_every_wrapping(self, commands: tuple[str, ...], expected: str) -> None:
+        for command in commands:
+            for wrapping in self.WRAPPINGS:
+                wrapped = wrapping.format(command)
+                with self.subTest(command=wrapped):
+                    self._assert_decision(wrapped, expected)
+
+    def test_high_impact_commands_are_deferred_in_every_position(self) -> None:
+        self._assert_in_every_wrapping(self.DEFERRED, "defer")
+
+    def test_denied_commands_stay_denied_in_every_position(self) -> None:
+        self._assert_in_every_wrapping(self.DENIED, "deny")
+
+    def test_ordinary_commands_stay_allowed_in_every_position(self) -> None:
+        self._assert_in_every_wrapping(self.ALLOWED, "allow")
+
+    def test_deny_outranks_defer_whatever_the_order(self) -> None:
+        self._assert_decision("git push origin dev && gh pr create --fill", "deny")
+        self._assert_decision("gh pr create --fill; git push origin dev", "deny")
+
+    def test_status_command_does_not_clear_what_follows_it(self) -> None:
+        self._assert_decision("bash scripts/ai-status.sh sync && gh pr merge 12", "defer")
+
+    def test_commands_run_through_xargs_find_and_heredoc_are_checked(self) -> None:
+        for command in (
+            "ls -d build* | xargs -n 1 rm -rf",
+            "find . -name git -exec rm -rf {} +",
+            "bash <<'EOF'\ngh pr merge 12\nEOF",
+            "timeout 60 bash <<'EOF'\ngh pr merge 12\nEOF",
+            "cat <<EOF\\n$(gh pr merge 12)\\nEOF",
+            "trap 'rm -rf \"$tmp\"' EXIT",
+        ):
+            with self.subTest(command=command):
+                self._assert_decision(command, "defer")
+
+    def test_mentioning_a_high_impact_command_is_not_running_it(self) -> None:
+        for command in (
+            "rg -n 'gh pr merge|rm -rf' docs",
+            'echo "next: gh pr merge 12; git push origin dev"',
+            "gh issue comment 12 --body 'then && gcloud run deploy api'",
+            "echo ok # gh pr merge 12",
+            "cat > note.md <<'EOF'\ngit push origin dev\nrm -rf build\nEOF\ngit status",
+            "git commit -m \"$(cat <<'EOF'\nX-1: say \"no\" to it\n\ngit push origin dev\nEOF\n)\"",
+        ):
+            with self.subTest(command=command):
+                self._assert_decision(command, "allow")
+
+
 if __name__ == "__main__":
     unittest.main()

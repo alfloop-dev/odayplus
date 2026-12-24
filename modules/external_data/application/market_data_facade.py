@@ -15,7 +15,6 @@ Architectural Invariants:
 
 from __future__ import annotations
 
-import os
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import Any, NoReturn
@@ -60,23 +59,8 @@ from packages.oday_data_product_contracts_client.models.property_observation imp
     PropertyListingObservation,
 )
 from packages.oday_data_product_contracts_client.models.site_market_context import (
-    DomainStatus,
     PeriodGrain,
-    ReadinessLevel,
-    SiteCatchment,
-    SiteCompetitor,
-    SiteCoverage,
-    SiteDemand,
-    SiteEvent,
-    SiteIdentity,
-    SiteListing,
     SiteMarketContext,
-    SiteMobility,
-    SitePOI,
-    SiteRent,
-    SiteTraffic,
-    SourceSupportSummary,
-    TravelMode,
 )
 from shared.audit.policy import build_security_event
 from shared.auth import (
@@ -96,55 +80,6 @@ from shared.auth.engine import AuthorizationEngine
 
 FACADE_CONTRACT = "odayplus.market-data-facade.v2"
 FACADE_VERSION = "2.0.0"
-
-# ---------------------------------------------------------------------------
-# Reversible consumer cutover switch (ODP-XR-CUTOVER-ACTIVATE-002)
-# ---------------------------------------------------------------------------
-# One env-driven switch decides, for every consumer of legacy external
-# ingestion, whether odayplus still fetches (`LEGACY_ONLY`), fetches while the
-# platform read path is exercised alongside it (`DUAL_RUN`), or has handed the
-# datasets over entirely (`PLATFORM_PRIMARY`).
-#
-# It lives here rather than in each consumer because the API trigger, the
-# scheduler tick and the worker handler have to agree on the answer. A
-# scheduler that still enqueues while the worker dead-letters produces nothing
-# but dead letters, so three independent readings of the environment is the one
-# failure mode a cutover switch may not have.
-#
-# ODP-XR-CUTOVER-ACTIVATE-002 activates the cutover by setting the default to
-# `PLATFORM_PRIMARY`: ODayPlus consumers read versioned data-platform snapshots
-# directly, external ingestion is decommissioned by default, and legacy fetch
-# paths remain available only as an emergency rollback via kill switch.
-
-FACADE_MODE_ENV = "ODAY_MARKET_DATA_FACADE_MODE"
-KILL_SWITCH_ENV = "ODAY_MARKET_DATA_KILL_SWITCH_ACTIVE"
-
-CUTOVER_MODE_LEGACY_ONLY = "LEGACY_ONLY"
-CUTOVER_MODE_DUAL_RUN = "DUAL_RUN"
-CUTOVER_MODE_PLATFORM_PRIMARY = "PLATFORM_PRIMARY"
-
-CUTOVER_MODES = (
-    CUTOVER_MODE_LEGACY_ONLY,
-    CUTOVER_MODE_DUAL_RUN,
-    CUTOVER_MODE_PLATFORM_PRIMARY,
-)
-DEFAULT_CUTOVER_MODE = CUTOVER_MODE_PLATFORM_PRIMARY
-
-#: PR #970 named the rolled-back state `LEGACY_FALLBACK`. It describes the same
-#: consumer behaviour as `LEGACY_ONLY`, so it resolves to it instead of
-#: becoming a fourth mode nobody can tell apart from the third.
-_CUTOVER_MODE_ALIASES = {"LEGACY_FALLBACK": CUTOVER_MODE_LEGACY_ONLY}
-
-#: Modes in which odayplus still owns external fetch: the manual API trigger,
-#: the scheduler tick and the worker handler all stay live.
-_LEGACY_FETCH_MODES = frozenset({CUTOVER_MODE_LEGACY_ONLY, CUTOVER_MODE_DUAL_RUN})
-
-#: Modes in which the data-platform snapshot read path is consulted. `DUAL_RUN`
-#: reads it for comparison only; `PLATFORM_PRIMARY` serves it.
-_PLATFORM_READ_MODES = frozenset({CUTOVER_MODE_DUAL_RUN, CUTOVER_MODE_PLATFORM_PRIMARY})
-
-ROLLBACK_PROBE_SITE_ID = "cutover-probe-site"
-ROLLBACK_PROBE_TENANT_ID = "rollback-probe-tenant"
 
 #: Freshness SLA reported for a platform-sourced snapshot row. The published
 #: release carries no per-source SLA of its own, so the consumer states the one
@@ -217,85 +152,6 @@ def _extract_envelope_tenant(envelope: Any) -> str | None:
     if len(auth_tenants) == 1 and all_tenants <= auth_tenants:
         return next(iter(auth_tenants))
     return None
-
-
-def _env_source(env: Mapping[str, str] | None) -> Mapping[str, str]:
-    return os.environ if env is None else env
-
-
-def kill_switch_active(env: Mapping[str, str] | None = None) -> bool:
-    """True when the operator has pulled the rollback lever."""
-    raw = str(_env_source(env).get(KILL_SWITCH_ENV, "") or "").strip().lower()
-    return raw in {"1", "true", "yes", "on"}
-
-
-def resolve_cutover_mode(env: Mapping[str, str] | None = None) -> str:
-    """Return the effective cutover mode for this process, right now.
-
-    Callers must resolve per request / per tick rather than caching at start-up:
-    the point of the switch is that an operator can move a running deployment
-    back to legacy without a redeploy.
-
-    The kill switch is evaluated before the configured mode is validated. It is
-    the emergency lever, so a rollback must not be blocked by a typo in the very
-    variable the operator is rolling back from.
-
-    Raises:
-        MarketDataValidationError: the configured mode is not one this
-            deployment knows. Refusing beats guessing: silently continuing to
-            fetch while an operator believes they cut over is the failure this
-            switch exists to prevent.
-    """
-    source = _env_source(env)
-    if kill_switch_active(source):
-        return CUTOVER_MODE_LEGACY_ONLY
-
-    raw = str(source.get(FACADE_MODE_ENV, "") or "").strip()
-    if not raw:
-        return DEFAULT_CUTOVER_MODE
-    normalized = raw.upper()
-    normalized = _CUTOVER_MODE_ALIASES.get(normalized, normalized)
-    if normalized not in CUTOVER_MODES:
-        raise MarketDataValidationError(
-            f"Unsupported {FACADE_MODE_ENV}={raw!r}: expected one of "
-            + ", ".join(CUTOVER_MODES),
-            details={
-                "env_var": FACADE_MODE_ENV,
-                "value": raw,
-                "supported": list(CUTOVER_MODES),
-            },
-        )
-    return normalized
-
-
-def legacy_external_fetch_enabled(env: Mapping[str, str] | None = None) -> bool:
-    """True while odayplus still owns external fetch (manual, scheduled, worker)."""
-    return resolve_cutover_mode(env) in _LEGACY_FETCH_MODES
-
-
-def platform_read_enabled(env: Mapping[str, str] | None = None) -> bool:
-    """True when the data-platform snapshot read path should be consulted."""
-    return resolve_cutover_mode(env) in _PLATFORM_READ_MODES
-
-
-def cutover_state(env: Mapping[str, str] | None = None) -> dict[str, Any]:
-    """Operator-facing description of the switch, for responses and logs.
-
-    Reports both the configured and the effective mode so a pulled kill switch
-    is visible as a rollback rather than as someone having edited the config.
-    """
-    source = _env_source(env)
-    killed = kill_switch_active(source)
-    effective = resolve_cutover_mode(source)
-    configured = str(source.get(FACADE_MODE_ENV, "") or "").strip().upper()
-    configured = _CUTOVER_MODE_ALIASES.get(configured, configured) or DEFAULT_CUTOVER_MODE
-    return {
-        "mode": effective,
-        "configured_mode": configured,
-        "kill_switch_active": killed,
-        "legacy_external_fetch_enabled": effective in _LEGACY_FETCH_MODES,
-        "platform_read_enabled": effective in _PLATFORM_READ_MODES,
-    }
 
 
 _GLOBAL_FOUNDATION_RESOURCE_TYPES = frozenset({
@@ -1625,7 +1481,7 @@ class MarketDataFacade:
         }
 
     # -----------------------------------------------------------------------
-    # Reversible Data-Platform Snapshot Read Path (ODP-XR-CUTOVER-PREP-002)
+    # Data-Platform Snapshot Read Path (ODP-XR-CUTOVER-PREP-002)
     # -----------------------------------------------------------------------
 
     def get_platform_snapshot(
@@ -1633,16 +1489,12 @@ class MarketDataFacade:
         *,
         correlation_id: str = "",
         freshness_sla_seconds: int = DEFAULT_SNAPSHOT_FRESHNESS_SLA_SECONDS,
-        env: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
         """Describe the published platform snapshot this consumer reads.
 
-        This is the read path the cutover moves ``/external-data/freshness``
-        onto: instead of the provenance of a run odayplus performed itself, it
-        reports the provenance of the release odayplus consumes. Each verified
-        release arm becomes one freshness row in the same wire shape the legacy
-        route already serves, so a dual run compares like with like and the
-        cutover is a change of source rather than a change of contract.
+        ``/external-data/freshness`` reports the provenance of the release
+        odayplus consumes, not of a fetch odayplus performed. Each verified
+        release arm becomes one freshness row.
 
         Like :meth:`check_health` and :meth:`get_diagnostics` this reads release
         identity only -- no tenant-scoped or subject data -- so it takes no
@@ -1653,7 +1505,6 @@ class MarketDataFacade:
         the read-only claim is asserted in the payload a verifier reads back,
         not only in this docstring.
         """
-        state = cutover_state(env)
         try:
             integrity = self._client.verify_integrity()
             status = "healthy"
@@ -1668,8 +1519,6 @@ class MarketDataFacade:
             "version": self.version,
             "source": "data_platform",
             "status": status,
-            "mode": state["mode"],
-            "kill_switch_active": state["kill_switch_active"],
             "release": integrity,
             "freshness": _platform_freshness_rows(
                 integrity,
@@ -1707,15 +1556,15 @@ def _platform_freshness_rows(
     correlation_id: str,
     freshness_sla_seconds: int,
 ) -> list[dict[str, Any]]:
-    """Map a verified release report onto legacy-shaped freshness rows.
+    """Map a verified release report onto freshness rows.
 
     A row is emitted only for an arm that reported a release id. An arm the
     client could not verify has no snapshot to describe, and inventing a row
-    for it would report the cutover as healthier than it is.
+    for it would report the release as healthier than it is.
 
     ``provider_observed_at`` / ``ingested_at`` stay ``None`` on purpose: those
-    are timestamps of a fetch odayplus performed, and after the cutover it
-    performs none. The release id is the provenance the consumer actually holds.
+    are timestamps of a fetch odayplus performed, and it performs
+    none. The release id is the provenance the consumer actually holds.
     """
     rows: list[dict[str, Any]] = []
     for arm in PLATFORM_SNAPSHOT_ARMS:
@@ -1739,187 +1588,15 @@ def _platform_freshness_rows(
     return rows
 
 
-class _RollbackProbeClient:
-    """Read-only platform client double used by the subprocess rollback contract.
-
-    The production facade receives a generated ``DataPlatformClient``. The probe
-    intentionally supplies a tiny client double so it can run without
-    credentials or network access while still exercising the same
-    ``MarketDataFacade`` authorization and document read dispatch path.
-
-    The document envelope carries its own tenant instead of echoing a query
-    tenant. This keeps the probe-shaped input aligned with the production
-    resource-derived tenant boundary, even though the probe deliberately runs
-    with authorization disabled.
-    """
-
-    def get_site_market_context_document(
-        self,
-        document_id: str | None = None,
-        *,
-        site_id: str | None = None,
-        period_grain: PeriodGrain | str | None = None,
-        period_key: str | None = None,
-        tenant_id: str | None = None,
-    ) -> SiteMarketContextDocument:
-        """Return a deterministic document-shaped read without network access.
-
-        ``MarketDataFacade.get_site_market_context`` now consumes the generated
-        client's document API before selecting a context. These tiny objects
-        provide only the attributes that route needs, including a
-        resource-owned tenant envelope; ``tenant_id`` is intentionally ignored
-        so a caller cannot make the probe resource belong to its own tenant.
-        """
-        del tenant_id
-        resolved_site_id = site_id or ROLLBACK_PROBE_SITE_ID
-        resolved_grain = (
-            PeriodGrain(period_grain) if isinstance(period_grain, str) else period_grain
-        ) or PeriodGrain.MONTHLY
-        resolved_period_key = period_key or "2026-08"
-        support = SourceSupportSummary(observation_count=0, sample_count=0)
-        context = SiteMarketContext(
-            catchment=SiteCatchment(
-                catchment_id="rollback-probe-catchment",
-                cutoff_seconds=0,
-                geom={},
-                graph_version="rollback-probe",
-                routing_engine="rollback-probe",
-                status=DomainStatus.unavailable,
-                travel_mode=TravelMode.pedestrian,
-            ),
-            competitor=SiteCompetitor(status=DomainStatus.unavailable),
-            context_id="rollback-probe-context",
-            coverage=SiteCoverage(
-                domain_coverage={},
-                overall_readiness=ReadinessLevel.unknown,
-            ),
-            demand=SiteDemand(status=DomainStatus.unavailable),
-            event=SiteEvent(status=DomainStatus.unavailable),
-            identity=SiteIdentity(
-                h3_resolution=0,
-                latitude=0.0,
-                longitude=0.0,
-                primary_h3_index="rollback-probe",
-                site_id=resolved_site_id,
-            ),
-            listing=SiteListing(status=DomainStatus.unavailable),
-            mobility=SiteMobility(status=DomainStatus.unavailable),
-            period_grain=resolved_grain,
-            period_key=resolved_period_key,
-            poi=SitePOI(status=DomainStatus.unavailable),
-            rent=SiteRent(status=DomainStatus.unavailable),
-            source_support=support,
-            traffic=SiteTraffic(status=DomainStatus.unavailable),
-            metadata={"probe_value": 42},
-        )
-        return SiteMarketContextDocument(
-            contexts=[context],
-            document_id=document_id or "rollback-probe-document",
-            generated_at="2026-08-01T00:00:00Z",
-            period_grain=resolved_grain,
-            period_key=resolved_period_key,
-            source_support=support,
-            metadata={"probe": True},
-            tenant_id=ROLLBACK_PROBE_TENANT_ID,
-        )
-
-    def verify_integrity(self) -> dict[str, Any]:
-        return {
-            "status": "healthy",
-            "foundation": {
-                "compatible": True,
-                "release_id": "rollback-probe-foundation",
-                "semantic_version": "0.0.0",
-                "contracts_checked": 0,
-            },
-            "product": {
-                "compatible": True,
-                "release_id": "rollback-probe-product",
-                "semantic_version": "0.0.0",
-                "contracts_checked": 0,
-            },
-        }
-
-
-def rollback_probe(env: Mapping[str, str] | None = None) -> dict[str, Any]:
-    """Exercise platform-primary, dual-run and legacy-fallback read-only routing.
-
-    This test-only hook is consumed by the producer cutover verifier in a
-    subprocess. It does not instantiate provider code, access credentials,
-    perform network I/O, or write snapshots. The legacy payload is stable so the
-    verifier can detect corruption across repeated rollback reads.
-
-    ``LEGACY_ONLY`` (and its ``LEGACY_FALLBACK`` alias) is the default, so an
-    unconfigured deployment probes as rolled back rather than as cut over.
-    """
-    mode = resolve_cutover_mode(env)
-    legacy_payload = {
-        "contract": FACADE_CONTRACT,
-        "site_id": ROLLBACK_PROBE_SITE_ID,
-        "source": "legacy",
-        "value": 42,
-    }
-
-    if mode == CUTOVER_MODE_LEGACY_ONLY:
-        return {
-            "mode": mode,
-            "source": "legacy",
-            "payload": legacy_payload,
-            "writes": 0,
-        }
-
-    facade = MarketDataFacade(client=_RollbackProbeClient(), enforce_auth=False)
-    platform_context = facade.get_site_market_context(ROLLBACK_PROBE_SITE_ID)
-    platform_payload = {
-        "contract": "emgi.site-market-context.v1",
-        "site_id": platform_context.identity.site_id,
-        "value": platform_context.metadata["probe_value"],
-        "source": "platform",
-    }
-    if mode == CUTOVER_MODE_PLATFORM_PRIMARY:
-        return {
-            "mode": mode,
-            "source": "platform",
-            "payload": platform_payload,
-            "writes": 0,
-        }
-
-    # DUAL_RUN: both arms are read and returned side by side. The verifier
-    # compares them; neither one is authoritative yet, which is the whole point
-    # of running the cutover in this mode before selecting PLATFORM_PRIMARY.
-    return {
-        "mode": mode,
-        "source": "legacy",
-        "payload": legacy_payload,
-        "platform_payload": platform_payload,
-        "snapshot": facade.get_platform_snapshot(env=env),
-        "writes": 0,
-    }
-
-
 __all__ = [
     "ALLOWED_MARKET_DATA_ROLES",
-    "CUTOVER_MODES",
-    "CUTOVER_MODE_DUAL_RUN",
-    "CUTOVER_MODE_LEGACY_ONLY",
-    "CUTOVER_MODE_PLATFORM_PRIMARY",
-    "DEFAULT_CUTOVER_MODE",
     "DEFAULT_SNAPSHOT_FRESHNESS_SLA_SECONDS",
     "FACADE_CONTRACT",
-    "FACADE_MODE_ENV",
     "FACADE_VERSION",
-    "KILL_SWITCH_ENV",
     "MarketDataAuthorizationError",
     "MarketDataFacade",
     "MarketDataFacadeError",
     "MarketDataNotFoundError",
     "MarketDataValidationError",
     "PLATFORM_SNAPSHOT_ARMS",
-    "ROLLBACK_PROBE_SITE_ID",
-    "cutover_state",
-    "kill_switch_active",
-    "legacy_external_fetch_enabled",
-    "platform_read_enabled",
-    "resolve_cutover_mode",
-    "rollback_probe",
 ]

@@ -3899,3 +3899,40 @@ def test_staging_restore_ab_input_is_optional_and_binds_cleanup_to_the_verify_re
         < _step_index(deploy, "Retire isolated A/B staging restore rehearsal resources")
         < _step_index(deploy, "Upload staging lifecycle receipts")
     )
+
+
+def test_an_interrupted_release_closes_its_scheduler_triggers_from_the_same_attempt() -> None:
+    steps = _job_steps(_deploy_job())
+    names = [step.get("name") for step in steps]
+    live = names.index("Deploy Cloud Run by immutable digest")
+    closing = names.index("Restore Cloud Scheduler triggers after an interrupted release")
+    # Right after the release, so a repaired restore is what the read-back sees.
+    assert closing == live + 1 < names.index("Read back dev live state after a failed live step")
+
+    condition = steps[closing]["if"]
+    assert "always()" in condition  # failure() and success() are both false after a cancellation
+    assert "inputs.environment != 'staging'" in condition
+    for settled in ("success", "skipped"):
+        assert f"steps.live-deploy.outcome != '{settled}'" in condition
+
+    record = steps[closing]["env"]["ODP_SCHEDULER_RECOVERY_DIR"]
+    assert record == steps[live]["env"]["ODP_SCHEDULER_RECOVERY_DIR"]
+    assert record.startswith("${{ runner.temp }}/")
+    assert "github.run_id" in record and "github.run_attempt" in record
+    # The shared release functions do the work; the step has no logic of its own.
+    assert steps[closing]["run"].split("\n")[:2] == [
+        "source product_ops/deployment/cloud_run_release_traffic.sh",
+        'finalize_release_scheduler_triggers "${ODP_SCHEDULER_RECOVERY_DIR}"',
+    ]
+
+
+def test_no_release_artifact_can_contain_the_scheduler_recovery_record() -> None:
+    for job in _release_jobs().values():
+        for step in _job_steps(job):
+            if not str(step.get("uses", "")).startswith("actions/upload-artifact@"):
+                continue
+            paths = str(step["with"]["path"])
+            assert "runner.temp" not in paths and "RUNNER_TEMP" not in paths
+            assert "cloud-scheduler-recovery" not in paths
+            for path in paths.split():
+                assert not path.startswith(("/", "~", "..")), path

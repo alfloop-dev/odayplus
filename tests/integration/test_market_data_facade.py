@@ -20,8 +20,6 @@ from typing import Any
 import pytest
 
 from modules.external_data.application.market_data_facade import (
-    CUTOVER_MODE_PLATFORM_PRIMARY,
-    DEFAULT_CUTOVER_MODE,
     FACADE_CONTRACT,
     FACADE_VERSION,
     MarketDataAuthorizationError,
@@ -29,7 +27,6 @@ from modules.external_data.application.market_data_facade import (
     MarketDataFacadeError,
     MarketDataNotFoundError,
     MarketDataValidationError,
-    legacy_external_fetch_enabled,
 )
 from modules.external_data.infrastructure.data_platform_client import (
     _DOMAIN_SUPPORT_FIELDS,
@@ -2359,7 +2356,7 @@ def test_readback_release_digest_drift_degrades_health_and_snapshot(monkeypatch,
     assert health["status"] == "degraded"
     assert "product release digest drift" in health["error"]
 
-    snapshot = facade.get_platform_snapshot(env={})
+    snapshot = facade.get_platform_snapshot()
     assert snapshot["status"] == "degraded"
     assert snapshot["freshness"] == []
     assert snapshot["writes"] == 0
@@ -2938,9 +2935,7 @@ def test_readback_preserves_non_usable_states_and_sources_off_default(
     assert cov.coverage.is_complete is False
     assert cov.coverage.state.value == "source_error"
 
-    assert DEFAULT_CUTOVER_MODE == CUTOVER_MODE_PLATFORM_PRIMARY
-    assert legacy_external_fetch_enabled({}) is False
-    snapshot = facade.get_platform_snapshot(env={})
+    snapshot = facade.get_platform_snapshot()
     assert snapshot["status"] == "healthy"
     assert snapshot["writes"] == 0
 
