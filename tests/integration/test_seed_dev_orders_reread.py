@@ -11,9 +11,12 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import itertools
 import json
 import signal
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -23,8 +26,15 @@ import yaml
 
 from apps.data_platform.contracts import BackfillWindow
 from apps.data_platform.source import MongoSource
+from product_ops.data_platform import backfill
 from tests.integration import test_order_run_settlement as settlement
-from tests.integration.test_order_run_settlement import FAILED, LEGACY, _at, _window
+from tests.integration.test_order_run_settlement import (
+    FAILED,
+    LEGACY,
+    _at,
+    _failed_reconciliation,
+    _window,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 DRIVER = ROOT / ".github/scripts/seed_dev_orders_reread_driver.py"
@@ -363,33 +373,70 @@ def test_a_failed_step_stops_the_plan_and_can_be_resumed(dev: Dev, capsys, failu
     assert dev.plane.unsettled() == set()
 
 
-def _killed(dev: Dev, first: int, end: int) -> str:
-    """A reread whose runner vanished: nothing could mark its run as failed."""
+@contextmanager
+def _runner_lost(dev: Dev, *, load: int = 1) -> Iterator[None]:
+    """The runner vanishes in the given load: nothing can mark its run as failed."""
+    loader, calls = dev.plane.runner._raw_loader, itertools.count(1)
+    real = loader.load
+
+    def vanishing(*args: Any) -> Any:
+        if next(calls) == load:
+            raise ConnectionError("runner lost")
+        return real(*args)
+
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(dev.plane.store, "fail_run", lambda *_args, **_kwargs: None)
-        dev.plane.runner._raw_loader.failure = ConnectionError("runner lost")
-        with pytest.raises(ConnectionError):
-            dev.plane.cli(first, end)
-    dev.plane.runner._raw_loader.failure = None
-    return dev.runs()[-1][0]
+        patch.setattr(loader, "load", vanishing)
+        yield
+
+
+def _age(dev: Dev, run: str) -> None:
+    dev.plane.sql(
+        "UPDATE data_plane.ingestion_runs SET started_at = started_at - interval '25 hours' "
+        "WHERE run_id = %s", run,
+    )
+
+
+def _killed(dev: Dev, start: datetime, end: datetime) -> str:
+    """A reread of one window whose runner vanished, more than a day ago."""
+    known = {run for run, _ in dev.runs()}
+    with _runner_lost(dev), pytest.raises(ConnectionError):
+        backfill.main([
+            "--kind", "orders", "--no-resume", "--start", start.isoformat(), "--end", end.isoformat(),
+            "--partition-days", str((end - start).days), "--max-partitions", "1",
+        ])
+    [run] = {run for run, _ in dev.runs()} - known
+    return run
+
+
+def _follow_the_hints(dev: Dev, capsys: Any, scope: str) -> list[str]:
+    """Do what the tool prints until the step is done; return the runs it named."""
+    named: list[str] = []
+    while True:
+        code, output = dev.operate("reread", capsys, scope)
+        if code == 0:
+            assert "RESULT: OK" in output
+            return named
+        run = output.split("set RECOVER_RUN_ID to ", 1)[1][:36]
+        assert run not in named, output
+        named.append(run)
+        code, output = dev.operate("reread", capsys, scope, RECOVER_RUN_ID=run)
+        assert code == 0, output
 
 
 @pytest.mark.parametrize(("step", "window"), [(1, (0, 4)), (2, (4, 8))], ids=["plain", "approved"])
 def test_a_killed_reread_needs_an_approved_recovery(dev: Dev, capsys, step, window) -> None:
     if step == 2:
         assert dev.operate("reread", capsys, "1-1")[0] == 0
-    killed = _killed(dev, *window)
+    killed = _killed(dev, *map(_at, window))
     scope = f"{step}-{step}"
     code, output = dev.operate("reread", capsys, scope)
     assert code == 1 and "started in the last 24 hours" in output
-    dev.plane.sql(
-        "UPDATE data_plane.ingestion_runs SET started_at = started_at - interval '25 hours' "
-        "WHERE run_id = %s", killed,
-    )
+    _age(dev, killed)
     code, output = dev.operate("reread", capsys, scope)
     assert code == 1 and f"set RECOVER_RUN_ID to {killed}" in output
     code, output = dev.operate("reread", capsys, scope, RECOVER_RUN_ID=dev.last)
-    assert code == 1 and "not an unsettled failed reread of this step" in output
+    assert code == 1 and "not an unsettled cut-off reread of this step" in output
 
     code, output = dev.operate("reread", capsys, scope, RECOVER_RUN_ID=killed)
     assert code == 0, output
@@ -398,6 +445,114 @@ def test_a_killed_reread_needs_an_approved_recovery(dev: Dev, capsys, step, wind
     code, output = dev.operate("reread", capsys, f"{step}-4")
     assert code == 0 and f"SKIP step {step}" in output
     assert dev.plane.unsettled() == set()
+
+
+@pytest.mark.parametrize("load", [1, 2], ids=["cut-off-run", "own-run"])
+def test_a_recovery_that_is_killed_itself_can_be_recovered(dev: Dev, capsys, load) -> None:
+    """An approved step recovers with two rereads; the runner vanishes in either."""
+    assert dev.operate("reread", capsys, "1-1")[0] == 0
+    first = _killed(dev, _at(4), _at(8))
+    _age(dev, first)
+    known = {run for run, _ in dev.runs()}
+    with _runner_lost(dev, load=load):
+        code, output = dev.operate("reread", capsys, "2-2", RECOVER_RUN_ID=first)
+    assert code == 1 and "step 2 recovery failed; no later step was started" in output
+    [second] = {run for run, status in dev.runs() if status == "RUNNING"} - known
+    _age(dev, second)
+
+    assert set(_follow_the_hints(dev, capsys, "2-2")) == {first, second}
+    assert dev.plane.unsettled() == {dev.last}
+    code, output = dev.operate("reread", capsys, "2-4")
+    assert code == 0 and "SKIP step 2" in output, output
+    assert dev.plane.unsettled() == set()
+
+
+def test_a_recovery_that_pauses_halfway_continues_without_recover_run_id(dev: Dev, capsys) -> None:
+    assert dev.operate("reread", capsys, "1-1")[0] == 0
+    killed = _killed(dev, _at(4), _at(8))
+    _age(dev, killed)
+    pauses = iter([None, "the daily feed is waiting"])
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(dev.driver, "pause_before", lambda *_args: next(pauses))
+        code, output = dev.operate("reread", capsys, "2-2", RECOVER_RUN_ID=killed)
+    assert code == 0 and "PAUSED next_step=2" in output
+    assert dev.plane.unsettled() == {dev.failed, dev.last}
+    code, output = dev.operate("reread", capsys, "2-2")
+    assert code == 0 and "RESULT: OK" in output, output
+    assert dev.plane.unsettled() == {dev.last}
+
+
+def test_a_plain_step_killed_twice_can_be_recovered(dev: Dev, capsys) -> None:
+    killed = [_killed(dev, _at(0), _at(4)) for _ in range(2)]
+    for run in killed:
+        _age(dev, run)
+    assert set(_follow_the_hints(dev, capsys, "1-1")) == set(killed)
+    code, output = dev.operate("reread", capsys, "1-4")
+    assert code == 0 and "SKIP step 1" in output, output
+    assert dev.plane.unsettled() == set()
+
+
+def test_a_proof_day_killed_twice_is_refused_before_any_write(dev: Dev, capsys) -> None:
+    assert dev.operate("reread", capsys, "1-3")[0] == 0
+    day = _at(8, 16), _at(9, 16)
+    killed = _killed(dev, *day)
+    _age(dev, killed)
+    assert _follow_the_hints(dev, capsys, "4-4") == [killed]  # once is recoverable
+    dev.plane.sql("DELETE FROM model_ready.order_run_settlement_approvals WHERE run_id = %s", killed)
+    again = _killed(dev, *day)
+    _age(dev, again)
+    before = dev.runs()
+    for recover in ("", killed, again):
+        code, output = dev.operate("reread", capsys, "4-4", RECOVER_RUN_ID=recover)
+        assert code == 1 and "takes a 2-day window and this step allows 1" in output, output
+    assert dev.runs() == before
+
+
+def test_a_killed_31_day_settlement_is_refused_before_any_write(dev: Dev, capsys) -> None:
+    """The shape of step 33: its window is already the longest the CLI reads."""
+    plane = dev.plane
+    stranded = _failed_reconciliation(plane, _window(0, 31), valid=0, days_ago=8)
+    dev.publish("reread-plan.json", {
+        "steps": [{"step": 1, "kind": "approved_settlement", "start": "2026-01-01",
+                   "end": "2026-02-01", "settles": [stranded]}],
+        "day_proofs": [{"kind": "daily_proof", "start": "2026-01-09T16:00:00Z",
+                        "end": "2026-01-11T16:00:00Z"}],
+    })
+    # A failure that could be recorded needs no recovery: the step is just run again.
+    plane.runner._raw_loader.failure = ConnectionError("lost")
+    assert dev.operate("reread", capsys, "1-1")[0] == 1
+    plane.runner._raw_loader.failure = None
+    assert dev.runs()[-1][1] == "FAILED"
+
+    killed = _killed(dev, _at(0), _at(31))
+    _age(dev, killed)
+    before = dev.runs()
+    for recover in ("", killed):
+        code, output = dev.operate("reread", capsys, "1-1", RECOVER_RUN_ID=recover)
+        assert code == 1 and "RECOVER_RUN_ID cannot recover it" in output, output
+        assert "takes a 32-day window and this step allows 31" in output
+        assert "set RECOVER_RUN_ID to" not in output and "START" not in output
+    assert dev.runs() == before and plane.approvals() == []
+
+    plane.sql("DELETE FROM data_plane.ingestion_runs WHERE run_id = %s", killed)
+    code, output = dev.operate("reread", capsys, "1-1")
+    assert code == 0, output
+    assert plane.approvals() == [(stranded,)] and stranded not in plane.unsettled()
+
+
+def test_a_rejected_backfill_call_still_reports_section_6(dev: Dev, capsys) -> None:
+    before = dev.runs()
+
+    def rejected(_argv: Any) -> int:
+        raise SystemExit(2)  # what argparse does for an argument it refuses
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(backfill, "main", rejected)
+        code, output = dev.operate("reread", capsys, "1-3")
+    assert code == 1 and "step 1 failed; no later step was started" in output
+    assert '"failure": "SystemExit: 2"' in output
+    assert "SECTION6 after step 1 unsettled" in output and "SECTION6 diff step 1" in output
+    assert "START step 2" not in output and dev.runs() == before
 
 
 def test_a_cancelled_reread_that_projected_new_orders_needs_recovery(dev: Dev, capsys) -> None:
@@ -589,3 +744,60 @@ def test_reviewed_plan_uses_taipei_days_and_fits_the_limits(isolated) -> None:
         window = BackfillWindow(start, end, "x").with_orders_business_day_key()
         assert window.partition_key.endswith("@Asia/Taipei")
         assert end - start == timedelta(days=1)
+
+
+def test_every_reviewed_step_plans_a_recovery_the_cli_accepts_or_refuses(isolated, monkeypatch) -> None:
+    """Each step of the real plan against the recorded dev runs, cut off once or twice."""
+    recorded = json.loads((isolated.EVIDENCE_DIR / "dev-orders-runs.json").read_text())["runs"]
+    started = datetime(2026, 11, 1, tzinfo=UTC)
+
+    def row(status: str, key: str, window: tuple[Any, Any]) -> dict[str, Any]:
+        return dict(zip(
+            ("status", "partition_key", "window_start", "window_end", "started_at", "needs_approval"),
+            (status, key, *window, started, status != "SUCCEEDED"), strict=True,
+        ))
+
+    plan = isolated.load_plan()
+    own_window = {step.settles[0]: (step.start, step.end) for step in plan
+                  if step.kind == "approved_settlement"}
+    runs = {
+        run["run_id"] or f"unknown-{number}": row(
+            run["status"], run["partition_key"],
+            own_window.get(run["run_id"], (_at(0), _at(0, 1))) if run["recorded_window"] else (None, None),
+        ) for number, run in enumerate(recorded)
+    }
+    for name, value in APPROVAL.items():
+        monkeypatch.setenv(name, value)
+
+    def outcome(step: Any, cuts: int) -> list[int] | str:
+        window = isolated.windows_of(step)[0]
+        cut = {f"cut-{number}": row("RUNNING", "x", window) for number in range(cuts)}
+        state = isolated.State(runs=runs | cut, settled=frozenset(), proven=frozenset(),
+                               originals={}, clocks={}, approvals={})
+        assert isolated.cut_off(step, state) == list(cut)
+        monkeypatch.setenv("RECOVER_RUN_ID", "cut-0" if cuts else "")
+        try:
+            writes = isolated.writes_for(step, state)
+        except isolated.Refused as exc:
+            return str(exc)
+        for write in writes:
+            args = backfill.build_parser().parse_args(write.argv())
+            windows = backfill._windows(
+                backfill._instant(args.start), backfill._instant(args.end),
+                partition_days=args.partition_days, max_partitions=args.max_partitions,
+            )
+            assert windows[0].start == write.start and windows[-1].end == write.end
+            assert write.settle is None or len(windows) == 1
+        return [(write.end - write.start).days for write in writes]
+
+    refused = {}
+    for step in plan:
+        assert outcome(step, 0) == [step.days]
+        once, twice = outcome(step, 1), outcome(step, 2)
+        refused |= {(step.number, cuts): result for cuts, result in ((1, once), (2, twice))
+                    if isinstance(result, str)}
+        if step.kind == "approved_settlement" and step.number != 33:
+            assert len(once) == 2 and max(once) == step.days + 1 <= isolated.MAX_WINDOW_DAYS
+            assert len(twice) == 1 and step.days <= twice[0] <= step.days + 1
+    assert set(refused) == {(33, 1), (33, 2), (58, 2)}
+    assert "step 33" in refused[33, 1] and "32-day window and this step allows 31" in refused[33, 1]
