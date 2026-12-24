@@ -112,7 +112,11 @@ def handle_tool_call(config: dict[str, Any], args: dict[str, Any]) -> dict[str, 
     expires_at = (
         datetime.now(UTC) + timedelta(seconds=timeout)
     ).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-    if decision["decision"] == "allow":
+    # Reaching this MCP entrypoint means Claude CLI already escalated the call
+    # for approval, so Bash requests never auto-allow here even when the broker
+    # classifies them as allow. Policy denies still reject immediately, while
+    # read-only tools and in-workspace edits keep auto-allowing.
+    if decision["decision"] == "allow" and tool_name != "Bash":
         write_activity_log(
             config,
             {
