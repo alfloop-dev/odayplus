@@ -62,6 +62,7 @@ from modules.opsboard.application.network_listings import (
     NetworkListingService,
     NetworkListingVersionUnavailable,
     NetworkListingWriteUnavailable,
+    recorded_flag_refusals,
 )
 from modules.opsboard.application.network_listings import (
     search_geocode as run_geocode_search,
@@ -73,7 +74,7 @@ from modules.opsboard.application.network_read_scope import (
 from modules.opsboard.application.operator_actor import operator_actor
 from shared.api.errors import ErrorResponse
 from shared.audit import InMemoryAuditLog
-from shared.auth import DataClassification, Principal, Role
+from shared.auth import Action, DataClassification, Principal, Role
 from shared.infrastructure.persistence.assisted_listing_intake import (
     AssistedIntakePersistenceConflict,
 )
@@ -467,18 +468,24 @@ def create_network_listings_sub_router(
         return resolve_service(request, service, service_resolver)
 
     @contextmanager
-    def command_check(authorize: Callable[..., None]) -> Iterator[Callable[..., None]]:
+    def command_check(request: Request, authorize: Callable[..., None] | None = None,
+                      ) -> Iterator[Callable[..., None] | None]:
         """Yield the grant check a command repeats inside its own transaction.
 
         Enclose the whole service call: the refusal is recorded once that
-        transaction has rolled back and released its locks.
+        transaction has rolled back and released its locks. A command that
+        decides its grant only once, before the call, passes no check.
         """
-        with deferred_denials(audit_log) as audit:
-            check = partial(authorize, audit=audit)
+        with deferred_denials(audit_log) as audit, recorded_flag_refusals(
+            audit, get_principal(request), Action.UPDATE,
+            correlation_id=request.headers.get("x-correlation-id"),
+        ):
+            check = partial(authorize, audit=audit) if authorize is not None else None
             try:
                 yield check
             except NetworkListingFlagReadFailed as exc:
-                check(exc.record, flag_read_failed=True)
+                if check is not None:
+                    check(exc.record, flag_read_failed=True)
                 raise
 
     def visible_rows(principal: Principal, operator_role_id: str | None,
@@ -663,13 +670,14 @@ def create_network_listings_sub_router(
                 correlation_id=x_correlation_id,
             )
 
-            result = active_service(request).convert_listing(
-                listing_id=listing_id,
-                actor_role_id=actor.role_id,
-                actor_name=actor.subject_id,
-                idempotency_key=idempotency_key,
-                correlation_id=x_correlation_id,
-            )
+            with command_check(request):
+                result = active_service(request).convert_listing(
+                    listing_id=listing_id,
+                    actor_role_id=actor.role_id,
+                    actor_name=actor.subject_id,
+                    idempotency_key=idempotency_key,
+                    correlation_id=x_correlation_id,
+                )
 
             if "listing" in result:
                 result["listing"] = mask_listing(principal, result["listing"])
@@ -721,7 +729,7 @@ def create_network_listings_sub_router(
                     correlation_id=x_correlation_id, flag_read_failed=flag_read_failed,
                 )
 
-            with command_check(authorize_current) as check:
+            with command_check(request, authorize_current) as check:
                 result = active_service(request).merge_listing(
                     source_listing_id=listing_id,
                     target_listing_id=body.targetListingId,
@@ -790,7 +798,7 @@ def create_network_listings_sub_router(
                     correlation_id=x_correlation_id, flag_read_failed=flag_read_failed,
                 )
 
-            with command_check(authorize_current) as check:
+            with command_check(request, authorize_current) as check:
                 result = active_service(request).archive_listing(
                     listing_id=listing_id,
                     reason=body.reason or "",
@@ -1152,7 +1160,7 @@ def create_network_listings_sub_router(
 
             authorize_existing(intake)
 
-            with command_check(authorize_existing) as check:
+            with command_check(request, authorize_existing) as check:
                 result = active_service(request).correct_intake(
                     intake_id=intake_id,
                     fields=body.fields,
@@ -1216,7 +1224,7 @@ def create_network_listings_sub_router(
 
             authorize_existing(intake)
 
-            with command_check(authorize_existing) as check:
+            with command_check(request, authorize_existing) as check:
                 result = active_service(request).decide_intake(
                     intake_id=intake_id,
                     action=body.action,
@@ -1278,7 +1286,7 @@ def create_network_listings_sub_router(
             authorize_retry(intake)
 
             job_queue = getattr(request.app.state, "job_queue", None)
-            with command_check(authorize_retry) as check:
+            with command_check(request, authorize_retry) as check:
                 result = active_service(request).retry_intake(
                     intake_id=intake_id,
                     actor_role_id=actor.role_id,
@@ -1337,7 +1345,7 @@ def create_network_listings_sub_router(
 
             authorize_existing(intake)
 
-            with command_check(authorize_existing) as check:
+            with command_check(request, authorize_existing) as check:
                 result = active_service(request).promote_intake(
                     intake_id=intake_id,
                     reason=body.reason,
@@ -1431,23 +1439,24 @@ def create_network_listings_sub_router(
                 cleaned_match = if_match.strip().strip('"').lstrip("W/").strip('"')
                 if cleaned_match.isdigit():
                     expected_version = int(cleaned_match)
-            result = active_service(request).adopt_geocode(
-                action=body.action,
-                address_raw=body.addressRaw,
-                heat_zone_id=body.heatZoneId,
-                candidate_id=body.candidateId,
-                selected=body.selected.model_dump() if body.selected is not None else None,
-                flags=list(body.flags),
-                requirement=body.requirement,
-                review_reason=body.reviewReason,
-                review_acknowledged=body.reviewAcknowledged,
-                risk_summary=body.riskSummary,
-                actor_role_id=actor.role_id,
-                actor_name=actor.subject_id,
-                idempotency_key=idempotency_key,
-                correlation_id=x_correlation_id,
-                expected_version=expected_version,
-            )
+            with command_check(request):
+                result = active_service(request).adopt_geocode(
+                    action=body.action,
+                    address_raw=body.addressRaw,
+                    heat_zone_id=body.heatZoneId,
+                    candidate_id=body.candidateId,
+                    selected=body.selected.model_dump() if body.selected is not None else None,
+                    flags=list(body.flags),
+                    requirement=body.requirement,
+                    review_reason=body.reviewReason,
+                    review_acknowledged=body.reviewAcknowledged,
+                    risk_summary=body.riskSummary,
+                    actor_role_id=actor.role_id,
+                    actor_name=actor.subject_id,
+                    idempotency_key=idempotency_key,
+                    correlation_id=x_correlation_id,
+                    expected_version=expected_version,
+                )
             if isinstance(result.get("listing"), dict):
                 result["listing"] = mask_listing(principal, result["listing"])
             if isinstance(result.get("candidate"), dict):

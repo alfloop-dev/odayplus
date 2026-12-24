@@ -1447,7 +1447,9 @@ def test_unusable_flag_owner_refusal_is_recorded_once(operator_case, action, fau
     print(action, fault, refused.status_code, refused.text)
     assert (refused.status_code, refused.json()) == (503, {"detail": UNAVAILABLE})
     assert _business_rows(bundle.engine) == before
-    _refused_and_recorded_once(bundle, case.audit_log, seen, case.resource)
+    # A merge is refused for the Listing the command names, not for its target.
+    resource = f"listing/{SOURCE}" if action == "merge" else case.resource
+    _refused_and_recorded_once(bundle, case.audit_log, seen, resource)
 
 
 @live

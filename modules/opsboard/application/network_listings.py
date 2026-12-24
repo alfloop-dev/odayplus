@@ -38,8 +38,8 @@ import re
 import sqlite3
 import unicodedata
 import uuid
-from collections.abc import Callable, Mapping
-from contextlib import AbstractContextManager, nullcontext
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import wraps
@@ -48,14 +48,16 @@ from typing import Any, Protocol
 from modules.external_data.application.assisted_intake import missing_assisted_entry_fields
 from modules.listing.application.intake_authorization import (
     LEGAL_HOLD_FIELDS,
+    DeferredDenialAudit,
     recorded_legal_hold_state,
+    unavailable_flag_denial,
 )
 from modules.listing.application.listing_photos import (
     ListingPhotoAccessDenied,
     ListingPhotoReadModel,
     PersistedListingRecords,
 )
-from shared.auth import Principal
+from shared.auth import Action, Principal
 
 # These bindings are recorded by the property/observation pipeline. The
 # operator adapter carries them through writes; it never derives new IDs.
@@ -253,19 +255,39 @@ class NetworkListingWriteRetired(NetworkListingConflict):
 
 
 class NetworkListingWriteUnavailable(RuntimeError):
-    """Whether the legacy writer still owns this source cannot be established."""
+    """Whether the legacy writer still owns this source cannot be established.
 
-
-class NetworkListingFlagReadFailed(NetworkListingWriteUnavailable):
-    """The database rejected the flag read, so the command's transaction is lost.
-
-    ``record`` is the stored row the command was about to write. The caller
-    decides that row's refusal again once the transaction has ended.
+    ``record`` is the stored row the command was about to write.
     """
 
     def __init__(self, message: str, record: dict[str, Any]) -> None:
         super().__init__(message)
         self.record = record
+
+
+class NetworkListingFlagReadFailed(NetworkListingWriteUnavailable):
+    """The database rejected the flag read, so the command's transaction is lost.
+
+    An Operator command decides the row's refusal again once that has ended.
+    """
+
+
+@contextmanager
+def recorded_flag_refusals(audit: DeferredDenialAudit, principal: Principal, action: Action, *,
+                           correlation_id: str | None) -> Iterator[None]:
+    """Record the denial of a command refused because its flag owner is unusable.
+
+    Every Intake writer refuses through ``_refuse_cut_over_write``, so this is
+    the only place that turns that refusal into an access record. ``audit``
+    comes from the ``deferred_denials`` around the outermost transaction: the
+    command still holds locks here, and its rollback would take the record away.
+    """
+    try:
+        yield
+    except NetworkListingWriteUnavailable as exc:
+        audit.record(unavailable_flag_denial(
+            principal, action, exc.record, reason=str(exc), correlation_id=correlation_id))
+        raise
 
 
 class NetworkListingPolicyError(RuntimeError):
@@ -822,10 +844,9 @@ class NetworkListingService:
             )
         except FeatureFlagStoreUnavailable as exc:
             # The registry chains the driver's error; every psycopg error has ``sqlstate``.
-            if isinstance(exc.__cause__, sqlite3.Error) or hasattr(exc.__cause__, "sqlstate"):
-                raise NetworkListingFlagReadFailed(
-                    "INTAKE_WRITE_POLICY_UNAVAILABLE", _copy(records[0])) from exc
-            raise NetworkListingWriteUnavailable("INTAKE_WRITE_POLICY_UNAVAILABLE") from exc
+            rejected = isinstance(exc.__cause__, sqlite3.Error) or hasattr(exc.__cause__, "sqlstate")
+            refusal = NetworkListingFlagReadFailed if rejected else NetworkListingWriteUnavailable
+            raise refusal("INTAKE_WRITE_POLICY_UNAVAILABLE", _copy(records[0])) from exc
 
     def refuse_cut_over_intake(self, intake_id: str) -> None:
         """Apply the same check to a stored Intake outside an Operator command."""

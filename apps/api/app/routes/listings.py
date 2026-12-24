@@ -1772,11 +1772,13 @@ else:
     ) -> APIRouter:
         """Implement the approved ODP assisted-intake `/api/v1` contract."""
         from modules.listing.application.intake_authorization import (
+            DeferredDenialAudit,
             authorize_intake_action,
+            deferred_denials,
             intake_resource_in_scope,
             mask_intake,
         )
-        from shared.auth import Principal, Role
+        from shared.auth import Action, Principal, Role
 
         active = store or AssistedIntakeStore()
         active_audit_log = audit_log or InMemoryAuditLog()
@@ -1986,24 +1988,6 @@ else:
                     active.flush()
             except AssistedIntakePersistenceConflict as exc:
                 raise HTTPException(409, "VERSION_CONFLICT: Assisted Intake state changed in another replica") from exc
-
-        @contextmanager
-        def recheck_audit():
-            """Collect a grant rechecked under the row locks; audit its denial after rollback.
-
-            The flag owner updates its row, then takes the durable audit chain.
-            A command holding that chain when it reads the row for its cutover
-            check would deadlock with it. The attempt is therefore audited
-            before the locks, and only a later denial is added here.
-            """
-            recheck = InMemoryAuditLog()
-            try:
-                yield recheck
-            except HTTPException:
-                for event in recheck.list_events():
-                    if event.outcome == "deny":
-                        active_audit_log.record(event)
-                raise
 
         def linked_intake(value: dict[str, Any], store: Any = None) -> dict[str, Any] | None:
             intake_id = value.get("intake_id")
@@ -2279,13 +2263,15 @@ else:
         def fingerprint(body: Any) -> str:
             return hashlib.sha256(json.dumps(body, sort_keys=True, default=str).encode()).hexdigest()
 
-        def refuse_cut_over_write(request: Request, tenant_id: str, *retained: dict[str, Any]) -> None:
+        def refuse_cut_over_write(request: Request, tenant_id: str, audit: DeferredDenialAudit,
+                                  *retained: dict[str, Any], action: Action = Action.UPDATE) -> None:
             """Ask the Operator writer's own cutover check about the retained rows a command writes.
 
             NetworkListingService owns the flag, the null-source rule and both
             errors; this only presents V1 rows in the names it reads. Callers
             pass rows they already loaded and matched to ``tenant_id``, never a
-            request value. An empty row is a write that records no source.
+            request value. An empty row is a write that records no source. ``audit``
+            holds the denial of an unusable owner until the transaction has ended.
             """
             from types import SimpleNamespace
 
@@ -2294,6 +2280,7 @@ else:
                 NetworkListingService,
                 NetworkListingWriteRetired,
                 NetworkListingWriteUnavailable,
+                recorded_flag_refusals,
             )
             from shared.infrastructure.persistence.operator_intake_workflow import (
                 project_operator_intake,
@@ -2319,8 +2306,10 @@ else:
                 job_queue=getattr(state, "job_queue", None) or getattr(bundle, "job_queue", None),
             )
             try:
-                for row_id in rows:
-                    service.refuse_cut_over_intake(row_id)
+                with recorded_flag_refusals(audit, get_principal(request), action,
+                                            correlation_id=request.headers.get("x-correlation-id")):
+                    for row_id in rows:
+                        service.refuse_cut_over_intake(row_id)
             except NetworkListingWriteRetired as exc:
                 raise HTTPException(409, str(exc)) from exc
             except NetworkListingWriteUnavailable as exc:
@@ -2357,7 +2346,8 @@ else:
             operation_id: str,
             make: Any,
             *,
-            cutover: Callable[[], None] | None,
+            cutover: Callable[[DeferredDenialAudit], None] | None,
+            denials: DeferredDenialAudit | None = None,
             resource_id: str | None = None,
             authorize_replay: Callable[[dict[str, Any]], None] | None = None,
         ) -> tuple[dict[str, Any], int, bool]:
@@ -2365,6 +2355,8 @@ else:
 
             Every caller states its ``cutover`` check, so a new retained write
             cannot omit it silently. ``None`` means no retained Intake is written.
+            A caller that already holds a longer transaction passes the ``denials``
+            it opened around that one.
             """
             prior = load_replay(
                 key,
@@ -2386,7 +2378,8 @@ else:
                 # The cutover check only binds a write that shares its transaction.
                 unit_of_work = (active.transaction() if cutover is not None or operation_id in atomic_operations
                                 else nullcontext())
-                with unit_of_work:
+                held = deferred_denials(active_audit_log) if denials is None else nullcontext(denials)
+                with held as audit, unit_of_work:
                     # Memory requests share one locked surface; recheck after
                     # entering it so concurrent same-key submissions converge.
                     prior = load_replay(key, body, tenant_id, actor_id, operation_id, resource_id=resource_id)
@@ -2395,7 +2388,7 @@ else:
                             authorize_replay(prior[0])
                         return prior[0], prior[1], True
                     if cutover is not None:
-                        cutover()
+                        cutover(audit)
                     high_risk = operation_id in {
                         "requestCandidatePromotion", "decideMatchCase", "mergeProperties", "splitProperty",
                         "unmergeProperty", "reviewPromotionDecision", "reviewIdentityDecision", "requestIdentityDecisionReversal",
@@ -2925,7 +2918,7 @@ else:
             val, code, was_replayed = replay(
                 key, body.model_dump(), tenant_id, actor_id, "submitIntakeBatch", make,
                 # New rows record no source.
-                cutover=lambda: refuse_cut_over_write(request, tenant_id, {}),
+                cutover=lambda audit: refuse_cut_over_write(request, tenant_id, audit, {}, action=Action.CREATE),
             )
             response.status_code = code
             return BatchIntakeReceipt(**val)
@@ -3128,7 +3121,7 @@ else:
             val, code, was_replayed = replay(
                 key, body.model_dump(), tenant_id, actor_id, "commitXlsxBatch", make,
                 # New rows record no source.
-                cutover=lambda: refuse_cut_over_write(request, tenant_id, {}),
+                cutover=lambda audit: refuse_cut_over_write(request, tenant_id, audit, {}, action=Action.CREATE),
             )
             response.status_code = code
             response.headers["Idempotency-Replayed"] = str(was_replayed).lower()
@@ -3401,7 +3394,7 @@ else:
                 actor_id,
                 "proposeCorrection",
                 make,
-                cutover=lambda: refuse_cut_over_write(request, tenant_id, current),
+                cutover=lambda audit: refuse_cut_over_write(request, tenant_id, audit, current),
                 resource_id=intake_id,
             )
             response.status_code = code
@@ -3553,7 +3546,7 @@ else:
                 actor_id,
                 "assignIntake",
                 make,
-                cutover=lambda: refuse_cut_over_write(request, tenant_id, current),
+                cutover=lambda audit: refuse_cut_over_write(request, tenant_id, audit, current),
                 resource_id=intake_id,
             )
             response.status_code = code
@@ -3638,7 +3631,7 @@ else:
                 authorize_retained(initial, initial_score_repository, active_audit_log)
             unit = (native_workflow_unit(request, tenant_id, *native) if native is not None
                     else promotion_unit(tenant_id, initial["intake_id"], initial.get("promotion_decision_id")))
-            with recheck_audit() as recheck, unit as native_context:
+            with deferred_denials(active_audit_log, attempt_recorded=True) as recheck, unit as native_context:
                 validate_idempotency_key(key)
                 job, score_repository = lookup_job(request, job_id, tenant_id)
                 if job is None:
@@ -3708,8 +3701,9 @@ else:
                     actor_id,
                     "retryJob",
                     make,
+                    denials=recheck,
                     cutover=None if native_context is not None else (
-                        lambda: refuse_cut_over_write(request, tenant_id, intake)),
+                        lambda audit: refuse_cut_over_write(request, tenant_id, audit, intake)),
                     resource_id=job_id,
                 )
                 response.status_code = code
@@ -3986,7 +3980,10 @@ else:
                 return principal, intake_repository, current
 
             authorize_retained(active_audit_log)
-            with recheck_audit() as recheck, promotion_unit(tenant_id, intake_id):
+            # The attempt is recorded before the locks: the flag owner locks its row
+            # and then the audit chain, so taking the chain first could deadlock.
+            with (deferred_denials(active_audit_log, attempt_recorded=True) as recheck,
+                  promotion_unit(tenant_id, intake_id)):
                 principal, intake_repository, current = authorize_retained(recheck)
                 actor_id = principal.subject_id
 
@@ -4067,7 +4064,8 @@ else:
                     actor_id,
                     "requestCandidatePromotion",
                     make,
-                    cutover=lambda: refuse_cut_over_write(request, tenant_id, current),
+                    denials=recheck,
+                    cutover=lambda audit: refuse_cut_over_write(request, tenant_id, audit, current),
                     resource_id=intake_id,
                 )
                 response.status_code = code
@@ -4300,7 +4298,7 @@ else:
                 "decideMatchCase",
                 make,
                 # This proposal names no Intake, so it has no recorded source.
-                cutover=lambda: refuse_cut_over_write(request, tenant_id, {}),
+                cutover=lambda audit: refuse_cut_over_write(request, tenant_id, audit, {}),
                 resource_id=match_case_id,
             )
             response.status_code = code
@@ -4361,7 +4359,7 @@ else:
             val, code, was_replayed = replay(
                 key, body.model_dump(), tenant_id, actor_id, "mergeProperties", make,
                 # This proposal names no Intake, so it has no recorded source.
-                cutover=lambda: refuse_cut_over_write(request, tenant_id, {}),
+                cutover=lambda audit: refuse_cut_over_write(request, tenant_id, audit, {}),
             )
             response.status_code = code
             return DecisionReceipt(**val)
@@ -4420,7 +4418,7 @@ else:
             val, code, was_replayed = replay(
                 key, body.model_dump(), tenant_id, actor_id, "splitProperty", make,
                 # This proposal names no Intake, so it has no recorded source.
-                cutover=lambda: refuse_cut_over_write(request, tenant_id, {}),
+                cutover=lambda audit: refuse_cut_over_write(request, tenant_id, audit, {}),
             )
             response.status_code = code
             return DecisionReceipt(**val)
@@ -4479,7 +4477,7 @@ else:
             val, code, was_replayed = replay(
                 key, body.model_dump(), tenant_id, actor_id, "unmergeProperty", make,
                 # This proposal names no Intake, so it has no recorded source.
-                cutover=lambda: refuse_cut_over_write(request, tenant_id, {}),
+                cutover=lambda audit: refuse_cut_over_write(request, tenant_id, audit, {}),
             )
             response.status_code = code
             return DecisionReceipt(**val)
@@ -4592,7 +4590,7 @@ else:
                 actor_id,
                 "cancelIntake",
                 make,
-                cutover=lambda: refuse_cut_over_write(request, tenant_id, current),
+                cutover=lambda audit: refuse_cut_over_write(request, tenant_id, audit, current),
                 resource_id=intake_id,
             )
             response.status_code = 200 if was_replayed else code
@@ -4669,7 +4667,7 @@ else:
                 actor_id,
                 "quarantineIntake",
                 make,
-                cutover=lambda: refuse_cut_over_write(request, tenant_id, current),
+                cutover=lambda audit: refuse_cut_over_write(request, tenant_id, audit, current),
                 resource_id=intake_id,
             )
             response.status_code = 200 if was_replayed else code
@@ -4785,7 +4783,7 @@ else:
                 actor_id,
                 "reopenIntake",
                 make,
-                cutover=lambda: refuse_cut_over_write(request, tenant_id, current),
+                cutover=lambda audit: refuse_cut_over_write(request, tenant_id, audit, current),
                 resource_id=intake_id,
             )
             response.status_code = 200 if was_replayed else code
@@ -4879,7 +4877,7 @@ else:
                 actor_id,
                 "claimAssignment",
                 make,
-                cutover=lambda: refuse_cut_over_write(request, tenant_id, linked_intake(current) or {}),
+                cutover=lambda audit: refuse_cut_over_write(request, tenant_id, audit, linked_intake(current) or {}),
                 resource_id=assignment_id,
             )
             response.status_code = 200 if was_replayed else code
@@ -5019,7 +5017,7 @@ else:
                 actor_id,
                 "transferAssignment",
                 make,
-                cutover=lambda: refuse_cut_over_write(request, tenant_id, linked_intake(current) or {}),
+                cutover=lambda audit: refuse_cut_over_write(request, tenant_id, audit, linked_intake(current) or {}),
                 resource_id=assignment_id,
             )
             response.status_code = 200 if was_replayed else code
@@ -5113,7 +5111,7 @@ else:
                 actor_id,
                 "completeAssignment",
                 make,
-                cutover=lambda: refuse_cut_over_write(request, tenant_id, linked_intake(current) or {}),
+                cutover=lambda audit: refuse_cut_over_write(request, tenant_id, audit, linked_intake(current) or {}),
                 resource_id=assignment_id,
             )
             response.status_code = 200 if was_replayed else code
@@ -5206,7 +5204,7 @@ else:
                 actor_id,
                 "pauseSla",
                 make,
-                cutover=lambda: refuse_cut_over_write(request, tenant_id, linked_intake(current) or {}),
+                cutover=lambda audit: refuse_cut_over_write(request, tenant_id, audit, linked_intake(current) or {}),
                 resource_id=sla_instance_id,
             )
             response.status_code = 200 if was_replayed else code
@@ -5298,7 +5296,7 @@ else:
                 actor_id,
                 "resumeSla",
                 make,
-                cutover=lambda: refuse_cut_over_write(request, tenant_id, linked_intake(current) or {}),
+                cutover=lambda audit: refuse_cut_over_write(request, tenant_id, audit, linked_intake(current) or {}),
                 resource_id=sla_instance_id,
             )
             response.status_code = 200 if was_replayed else code
@@ -5512,7 +5510,8 @@ else:
                 response.status_code = 200
                 response.headers["Idempotency-Replayed"] = str(was_replayed).lower()
                 return native_promotion_receipt(response, val, tenant_id)
-            with promotion_unit(tenant_id, initial["intake_id"], promotion_decision_id):
+            with (deferred_denials(active_audit_log) as denials,
+                  promotion_unit(tenant_id, initial["intake_id"], promotion_decision_id)):
                 validate_idempotency_key(key)
                 current = V1PromotionRepositoryAdapter(active, request.app.state).get_promotion(promotion_decision_id)
                 if current is None:
@@ -5549,12 +5548,12 @@ else:
 
                 before_promotion = copy.deepcopy(current)
 
-                def refuse_cut_over_review() -> None:
+                def refuse_cut_over_review(audit: DeferredDenialAudit) -> None:
                     # Approval also rewrites the target Listing, so its source counts too.
                     listing = (_repository(request).get_listing(current["listing_id"])
                                if body.decision == ReviewDecision.APPROVE and current.get("listing_id") else None)
-                    refuse_cut_over_write(request, tenant_id, intake,
-                                          *([{"sourceId": listing.source_id}] if listing is not None else []))
+                    refuse_cut_over_write(request, tenant_id, audit, intake, *(
+                        [{"id": current["listing_id"], "sourceId": listing.source_id}] if listing is not None else []))
 
                 def make() -> tuple[dict[str, Any], int]:
                     if current.get("status") != "PENDING_REVIEW":
@@ -5628,6 +5627,7 @@ else:
                     actor_id,
                     "reviewPromotionDecision",
                     make,
+                    denials=denials,
                     cutover=refuse_cut_over_review,
                     resource_id=promotion_decision_id,
                 )
@@ -5786,7 +5786,7 @@ else:
                 actor_id,
                 "reviewIdentityDecision",
                 make,
-                cutover=lambda: refuse_cut_over_write(request, tenant_id, linked_intake(current) or {}),
+                cutover=lambda audit: refuse_cut_over_write(request, tenant_id, audit, linked_intake(current) or {}),
                 resource_id=decision_id,
             )
             response.status_code = 200 if was_replayed else code
@@ -5859,7 +5859,7 @@ else:
                 actor_id,
                 "requestIdentityDecisionReversal",
                 make,
-                cutover=lambda: refuse_cut_over_write(request, tenant_id, linked_intake(current) or {}),
+                cutover=lambda audit: refuse_cut_over_write(request, tenant_id, audit, linked_intake(current) or {}),
                 resource_id=decision_id,
             )
             response.status_code = code

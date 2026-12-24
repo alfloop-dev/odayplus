@@ -571,8 +571,8 @@ legacy write or makes the next one refuse.
 |---|---|
 | Active for the tenant and source | 409 `LEGACY_INTAKE_WRITE_RETIRED`; no Intake, Listing, job, business audit or receipt change. The route's authorization access log still records the attempt. |
 | Absent, disabled, expired, or bound to another tenant or source | Original legacy behavior |
-| Flag owner missing, corrupt, uninitialized or on another SQL engine | 503 `INTAKE_WRITE_POLICY_UNAVAILABLE`; no change |
-| The database rejects the flag read, for example an SQL error or a lock timeout | No change. Operator correct, decide, retry, promote, merge and archive answer 503 `FEATURE_FLAG_STORE_UNAVAILABLE` and record one denial. Other writers keep 503 `INTAKE_WRITE_POLICY_UNAVAILABLE` |
+| Flag owner missing, corrupt, uninitialized or on another SQL engine | 503 `INTAKE_WRITE_POLICY_UNAVAILABLE`; no change. An HTTP command records one denial with that reason |
+| The database rejects the flag read, for example an SQL error or a lock timeout | No change, and an HTTP command records one denial. Operator correct, decide, retry, promote, merge and archive answer 503 `FEATURE_FLAG_STORE_UNAVAILABLE`. Other writers keep 503 `INTAKE_WRITE_POLICY_UNAVAILABLE` |
 | Completed command repeated with the same key | Original receipt, under current authorization |
 
 | Legacy writer | Status | Notes |
@@ -640,24 +640,46 @@ denial whatever the flag says. Before this, all six deadlocked with a flag chang
 isolated PostgreSQL tests, and either the command answered 503 or the flag change
 was aborted.
 
-Two gaps in those six commands are closed in engineering, tested through the
-Operator HTTP routes on isolated PostgreSQL only:
+These audit gaps are closed in engineering, tested through the HTTP routes on
+isolated PostgreSQL only. The first two rows concern those six Operator commands:
 
 | Gap | Before | Now |
 |---|---|---|
 | The grant is lost after the route's check and before the locks | 403, but the denial rolled back with the command | 403, no business change, and one denial record written after the rollback |
 | The database rejects a flag read inside the transaction | 500 on the first read, because PostgreSQL accepts nothing more in that transaction; 503 without a denial record on the second | 503 `FEATURE_FLAG_STORE_UNAVAILABLE`, no business change, and one denial record. A caller without the grant still gets the ordinary 403 |
+| The denial found under the locks by `requestCandidatePromotion`, `retryJob` or the generic `/retries` route cannot be written | 500 instead of the 403 | The 403 stays, no business change, and the API logs the failure |
+| The flag owner is missing, corrupt or uninitialized, on any wired HTTP writer | 503 without a denial record | The same 503 with one denial record |
 
-`deferred_denials` in `intake_authorization.py` holds the denial until the outermost
-transaction has ended and released its locks. The canonical identity routes and the
-replay of a retired Operator URL submission use the same helper. Never write a denial
-on another connection while the command is open: the command may hold the audit chain.
-Allowed records still commit with the business write. If the denial cannot be written,
-the refusal and its status stay the same and the API logs `denial audit failed`.
+`deferred_denials` in `intake_authorization.py` is the only place that holds a denial
+until the outermost transaction has ended and released its locks. The Operator, V1,
+generic job and canonical identity routes all use it. Never write a denial on another
+connection while the command is open: the command may hold the audit chain. If the
+denial cannot be written, the refusal and its status stay the same and the API logs
+`denial audit failed` with the actor, action, resource and reason. That log line means
+no denial record exists.
 
-Still open: a missing, corrupt or uninitialized flag owner is refused without a denial
-record. `recheck_audit` in `listings.py` and the generic `/retries` route in `main.py`
-still write their own held denials, and a failed write there turns the 403 into a 500.
+Allowed records still commit with the business write. `requestCandidatePromotion`,
+`retryJob` and the generic `/retries` route recorded their attempt before the
+transaction, so their repeated check adds a record only when it denies.
+
+An unusable flag owner is recorded by `recorded_flag_refusals` in
+`network_listings.py`, next to the check that refuses. A new HTTP writer must run its
+check inside it. The record names the row the command was about to write. A command
+with no recorded row, such as a batch, is recorded against `listing_collection` in the
+caller's tenant.
+
+These refusals leave no such denial record:
+
+- The two workers have no caller to deny. The job records its error and retry state.
+- The canonical identity routes do not read this flag.
+- The canonical Intake GETs depend on `assisted_intake_v1_read`, not on this flag, and
+  write nothing. When the API is composed without the same-engine flag owner they answer
+  503 `FEATURE_FLAG_STORE_UNAVAILABLE` before any grant is decided.
+
+Still open for reads: the canonical Intake detail GET checks the grant inside its own
+SQL transaction. A corrupt or uninitialized flag is refused with 503, but the denial
+rolls back with that transaction. The list GET checks before its transaction and keeps
+the record.
 
 | V1 command | Row whose source is checked |
 |---|---|
