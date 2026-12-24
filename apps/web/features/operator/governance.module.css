@@ -367,6 +367,8 @@
 
 .evidenceChip {
   cursor: pointer;
+  /* Native focus scrolling must also reveal the outer focus ring. */
+  scroll-margin: 4px;
 }
 
 .evidenceChip:hover,

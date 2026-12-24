@@ -58,6 +58,8 @@
   text-align: left;
   text-decoration: none;
   transition: border-color 120ms ease, box-shadow 120ms ease;
+  /* Native focus scrolling must also reveal the outer focus ring. */
+  scroll-margin: 4px;
 }
 
 .entryCard:hover {
@@ -533,6 +535,8 @@
   color: inherit;
   cursor: pointer;
   text-decoration: none;
+  /* Native focus scrolling must also reveal the outer focus ring. */
+  scroll-margin: 4px;
 }
 
 .actionCard:hover {

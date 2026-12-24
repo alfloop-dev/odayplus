@@ -523,6 +523,29 @@ test.describe("Operator shared header layout", () => {
     { workspace: "growth", kind: "actionCard", selector: 'a[data-growth-item-id]' },
   ] as const;
 
+  // Computed values recorded from the stylesheet before the focus rings were
+  // split out: separating :focus-visible must not restyle hover or selection.
+  const HOVER_AND_SELECTED = {
+    governTabHover: { color: "rgb(15, 23, 42)", background: "rgba(0, 0, 0, 0)", border: "rgb(15, 23, 42)", borderWidth: "0px",
+      underline: "2px rgba(0, 0, 0, 0)", shadow: "none", outline: "none" },
+    governTabSelected: { color: "rgb(46, 58, 151)", background: "rgba(0, 0, 0, 0)", border: "rgb(46, 58, 151)", borderWidth: "0px",
+      underline: "2px rgb(46, 58, 151)", shadow: "none", outline: "none" },
+    chipHover: { color: "rgb(14, 124, 140)", background: "rgb(226, 244, 246)", border: "rgb(14, 124, 140)", borderWidth: "0px",
+      underline: "0px rgb(14, 124, 140)", shadow: "none", outline: "solid" },
+    chipSelected: { color: "rgb(14, 124, 140)", background: "rgb(226, 244, 246)", border: "rgb(14, 124, 140)", borderWidth: "0px",
+      underline: "0px rgb(14, 124, 140)", shadow: "none", outline: "none" },
+    entryCardHover: { color: "rgb(28, 35, 51)", background: "rgb(255, 255, 255)", border: "rgb(185, 196, 238)", borderWidth: "1px",
+      underline: "1px rgb(185, 196, 238)", shadow: "rgba(18, 24, 58, 0.07) 0px 4px 14px 0px", outline: "none" },
+    growthTabHover: { color: "rgb(46, 58, 151)", background: "rgba(0, 0, 0, 0)", border: "rgb(46, 58, 151)", borderWidth: "0px",
+      underline: "2px rgba(0, 0, 0, 0)", shadow: "none", outline: "none" },
+    growthTabSelected: { color: "rgb(46, 58, 151)", background: "rgba(0, 0, 0, 0)", border: "rgb(46, 58, 151)", borderWidth: "0px",
+      underline: "2px rgb(46, 58, 151)", shadow: "none", outline: "none" },
+    actionCardHover: { color: "rgb(28, 35, 51)", background: "rgb(255, 255, 255)", border: "rgb(185, 196, 238)", borderWidth: "1px",
+      underline: "1px rgb(185, 196, 238)", shadow: "none", outline: "none" },
+    actionCardSelected: { color: "rgb(28, 35, 51)", background: "rgb(241, 244, 253)", border: "rgb(185, 196, 238)", borderWidth: "1px",
+      underline: "1px rgb(185, 196, 238)", shadow: "none", outline: "none" },
+  };
+
   for (const width of [390, 1440]) {
     for (const workspace of ["govern", "growth"] as const) {
       test(`${workspace} controls show an unclipped keyboard focus ring at ${width}px`, async ({ page }, testInfo) => {
@@ -611,7 +634,7 @@ test.describe("Operator shared header layout", () => {
       await testInfo.attach(`hover-selected-${width}.json`, {
         body: JSON.stringify(observed, null, 2), contentType: "application/json",
       });
-      console.log(JSON.stringify(observed));
+      expect(observed).toEqual(HOVER_AND_SELECTED);
     });
   }
 
