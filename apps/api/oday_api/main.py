@@ -1311,8 +1311,12 @@ else:
             }
 
         @contextmanager
-        def _batch_intake_write(request: Request, job_type: str, tenant_id: str | None, *, admitted: bool = False):
+        def _batch_intake_write(request: Request, job_type: str, tenant_id: str | None, *,
+                                admitted: bool = False, action: str = "create"):
             """Admit one batch job write under the legacy Intake cutover check.
+
+            ``action`` is what a denial records: a submission creates a job, a
+            retry updates one.
 
             The check and the write share one SQL transaction, so an activation
             either waits for this write or refuses it. Audit records follow after
@@ -1336,7 +1340,7 @@ else:
             try:
                 with (
                     deferred_denials(audit_log) as audit,
-                    recorded_flag_refusals(audit, principal_from_headers(request.headers), Action.CREATE,
+                    recorded_flag_refusals(audit, principal_from_headers(request.headers), Action(action),
                                            correlation_id=request.state.correlation_id),
                     engine.transaction() if engine is not None else nullcontext(),
                 ):
@@ -1931,7 +1935,7 @@ else:
             if callable(queue_commit_section):
                 get_pending_commit = getattr(job_queue, "get_pending_commit", None)
                 unresolved_fn = getattr(audit_log, "unresolved_events", None)
-                with _batch_intake_write(request, job.job_type, active_tenant_id), queue_commit_section() as queue_tx:
+                with _batch_intake_write(request, job.job_type, active_tenant_id, action="update"), queue_commit_section() as queue_tx:
                     pending_commit = (
                         get_pending_commit(job.job_id) if callable(get_pending_commit) else None
                     )
@@ -1982,7 +1986,7 @@ else:
                         audit_log.record(retry_audit_event)
             else:
                 try:
-                    with _batch_intake_write(request, job.job_type, active_tenant_id):
+                    with _batch_intake_write(request, job.job_type, active_tenant_id, action="update"):
                         job_queue.update_status(
                             job.job_id,
                             JobStatus.QUEUED,

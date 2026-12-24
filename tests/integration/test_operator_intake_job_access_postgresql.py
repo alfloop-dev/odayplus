@@ -489,7 +489,9 @@ def test_flag_activation_waits_for_an_admitted_batch_to_commit(bridge_database, 
         admin.engine.close()
 
 
-@pytest.mark.parametrize("command", ["retry-assisted", "retry-stopped", "retry-batch", "submit", "execute"])
+@pytest.mark.parametrize("command", [
+    "retry-assisted", "retry-stopped", "operator-stopped", "retry-batch", "submit", "execute",
+])
 def test_job_command_and_flag_disable_finish_when_they_interleave(bridge_database, monkeypatch, command):
     """The flag owner locks its row, then the audit chain; no command may hold them the other way."""
     bundle, admin = _bundle(bridge_database, monkeypatch), _bundle(bridge_database, monkeypatch)
@@ -512,6 +514,11 @@ def test_job_command_and_flag_disable_finish_when_they_interleave(bridge_databas
         if command.startswith("retry-"):
             job_id, _ = _retryable(bundle, client, command.removeprefix("retry-"))
             send = lambda: _retry(client, job_id).status_code == 202  # noqa: E731
+        elif command == "operator-stopped":
+            job_id, _ = _retryable(bundle, client, "stopped")
+            requeue = _requeue("operator", bundle, monkeypatch,
+                               {"id": bundle.job_queue.get(job_id).payload["intake_id"], "jobId": job_id})
+            send = lambda: requeue().status_code == 200  # noqa: E731
         elif command == "submit":
             send = lambda: _submit_batch(client).status_code == 202  # noqa: E731
         else:
@@ -693,6 +700,14 @@ def _requeue(entry, bundle, monkeypatch, record, **flags):
     return lambda key="synthetic-requeue", headers=None: client.post(path, json={}, headers=headers or _headers(key=key))
 
 
+def _rows_without_projection(bundle):
+    """The Operator resolver re-saves its rebuilt read projection on every replay."""
+    rows = _business_rows(bundle.engine)
+    rows["documents"] = [row for row in rows["documents"]
+                         if not row["collection"].startswith("operator.live_domain_state.")]
+    return rows
+
+
 def _let_the_worker_finish(monkeypatch):
     """Synthetic retrieval and match, so the unchanged worker can reach its next stage offline."""
     from types import SimpleNamespace
@@ -739,12 +754,12 @@ def test_stopped_case_is_requeued_once_the_flag_is_off_and_the_worker_continues(
         assert case["state"] == "SUBMITTED"
         assert [event["action"] for event in case["operator_presentation"]["auditEvents"]] == ["intake.retry"]
         # The same key returns its receipt and queues nothing again.
-        queued = _business_rows(bundle.engine)
+        queued = _rows_without_projection(bundle)
         repeated = send()
         assert (repeated.status_code, repeated.json()) == (accepted.status_code, accepted.json())
         other_key = send("synthetic-requeue-again")
         assert (other_key.status_code, other_key.json()["detail"]) == (409, "INTAKE_JOB_NOT_RETRYABLE")
-        assert _business_rows(bundle.engine) == queued
+        assert _rows_without_projection(bundle) == queued
         _let_the_worker_finish(monkeypatch)
         executions, job = _run_until_settled(bundle, job_id)
         assert (executions, job.status) == (1, JobStatus.SUCCEEDED), job.error_message
