@@ -247,8 +247,8 @@ class Plane:
             "--no-resume", *extra,
         ])
 
-    def settle(self, run_id: str, first: int, end: int, *, approver: str = "approver") -> int:
-        return self.cli(first, end, *settle_args(run_id, approver=approver))
+    def settle(self, run_id: str, first: int, end: int, *listed_with: str) -> int:
+        return self.cli(first, end, *settle_args(run_id, *listed_with))
 
     def unsettled(self) -> set[str]:
         return {str(row[0]) for row in self.sql(
@@ -283,9 +283,9 @@ class Plane:
         return self.sql("SELECT run_id::text FROM model_ready.order_run_settlement_approvals")
 
 
-def settle_args(run_id: str, *, approver: str = "approver") -> list[str]:
+def settle_args(*run_ids: str, approver: str = "approver") -> list[str]:
     return [
-        "--settle-run", run_id,
+        *(option for run_id in run_ids for option in ("--settle-run", run_id)),
         "--settlement-reason", "SIMULATED: this run can never succeed",
         "--settlement-evidence", "https://example.invalid/actions/runs/1",
         "--settlement-approved-by", approver,
@@ -451,12 +451,17 @@ def test_stranded_runs_block_forecast_until_each_is_reread_and_approved(plane: P
     assert plane.eligible() == expected
 
 
-def _refused(plane: Plane, capsys, run: str, first: int, end: int) -> str:
+def _receipt(capsys) -> dict[str, Any]:
+    return json.loads(capsys.readouterr().out.split(backfill.BACKFILL_RECEIPT_PREFIX, 1)[1])
+
+
+def _refused(plane: Plane, capsys, run: str, first: int, end: int, *listed_with: str) -> str:
     capsys.readouterr()
     before = plane.approvals()
-    assert plane.settle(run, first, end) == 1
-    receipt = json.loads(capsys.readouterr().out.split(backfill.BACKFILL_RECEIPT_PREFIX, 1)[1])
+    assert plane.settle(run, first, end, *listed_with) == 1
+    receipt = _receipt(capsys)
     assert receipt["status"] == "SETTLEMENT_REFUSED"
+    assert not {"settlement", "settlements"} & set(receipt)
     assert plane.approvals() == before
     assert run in plane.unsettled()
     return receipt["settlement_error"]
@@ -484,6 +489,113 @@ def test_a_run_whose_content_is_not_reproduced_stays_unsettled(plane: Plane, cap
     assert "order-006" in _refused(plane, capsys, failed, 5, 12)
     plane.orders.documents["order-006"] = kept
     assert plane.settle(failed, 5, 12) == 0
+
+
+def _interrupted_reread(plane: Plane, state: str) -> tuple[str, str, str]:
+    """9903ec60's shape, and a whole-month reread of it that was cut off in turn."""
+    for offset in range(33):
+        plane.order(offset)
+    plane.historical_run(_window(0, 31), days_ago=12)
+    # Legacy bounds, and an earlier run already owned what it read.
+    original = _failed_reconciliation(plane, _window(0, 31), valid=0, days_ago=10)
+    late = plane.order(5, suffix="-late")
+    if state == "RUNNING":
+        interrupted = _running(plane, _window(0, 31), limit=None, days_ago=2)
+    elif state == "FAILED":
+        interrupted = plane.historical_run(_window(0, 31), days_ago=2, **FAILED)
+    else:
+        interrupted = plane.historical_run(
+            _window(0, 31), days_ago=2, status=state, reconciled=False, valid_loaded=1
+        )
+    return original, interrupted, late
+
+
+@pytest.mark.parametrize("state", ["RUNNING", "FAILED", "RECONCILIATION_FAILED"])
+def test_a_32_day_reread_recovers_an_interrupted_whole_month_reread(
+    plane: Plane, capsys, state: str
+) -> None:
+    original, interrupted, late = _interrupted_reread(plane, state)
+    assert plane.sql(
+        "SELECT source_id FROM data_plane.canonical_lineage WHERE run_id = %s", interrupted
+    ) == [(late,)]
+    before_runs, before_lineage, before_clocks = (
+        plane.runs(original, interrupted), plane.lineage(), plane.clocks()
+    )
+
+    # A reread of the shared window settles neither run while only one is
+    # listed, and the refusal names the run that is still in the way.
+    for run, other in ((original, interrupted), (interrupted, original)):
+        error = _refused(plane, capsys, run, 0, 31)
+        assert f"does not admit run {run}:" in error
+        assert error.endswith(f"not listed: {other}")
+
+    # One day more is a window of its own, so it settles the interrupted reread.
+    assert plane.settle(interrupted, 0, 32) == 0
+    settlement = _receipt(capsys)["settlement"]
+    assert (settlement["run_id"], settlement["run_status"]) == (interrupted, state)
+    assert plane.unsettled() == {original}
+
+    # That approval names the 32-day reread, so the original's own window still
+    # needs the interrupted run listed: it is never added silently.
+    assert _refused(plane, capsys, original, 0, 31).endswith(f"not listed: {interrupted}")
+    assert plane.settle(original, 0, 31, interrupted) == 0
+    receipt = _receipt(capsys)
+    assert "settlement" not in receipt
+    completion = receipt["runs"][0]["run_id"]
+    assert [(row["run_id"], row["completion_run_id"]) for row in receipt["settlements"]] == [
+        (original, completion), (interrupted, completion),
+    ]
+    assert all(set(row) == set(settlement) for row in receipt["settlements"])
+    assert plane.unsettled() == set()
+    # One audit record for each run and reread.
+    assert sorted(plane.approvals()) == sorted([(original,), (interrupted,), (interrupted,)])
+
+    assert plane.runs(original, interrupted) == before_runs
+    assert set(before_lineage) <= set(plane.lineage())
+    clocks = plane.clocks()
+    assert {key: clocks[key] for key in before_clocks} == before_clocks
+
+
+def test_runs_listed_together_are_settled_all_or_none(plane: Plane, capsys) -> None:
+    original, interrupted, late = _interrupted_reread(plane, "FAILED")
+    listed = (original, 0, 31, interrupted)
+
+    # The original passes every check; the other's projected order changed.
+    kept = plane.orders.documents[late]
+    plane.orders.documents[late] = {**kept, "amount": 101}
+    error = _refused(plane, capsys, *listed)
+    assert f"1 of 1 records projected by run {interrupted}" in error
+    assert plane.approvals() == []
+    # Order does not matter: nothing recorded first survives either.
+    assert f"projected by run {interrupted}" in _refused(plane, capsys, interrupted, 0, 31, original)
+    plane.orders.documents[late] = kept
+
+    # Every listed run passes its content checks, but the view refuses one.
+    quarantine = str(uuid4())
+    plane.sql(
+        "INSERT INTO data_plane.quarantined_records (source_snapshot_id, source_kind, source_id, "
+        "content_sha256, run_id, partition_key, reason_code, reason_detail) "
+        "VALUES (%s, 'orders', 'order-x', 'x', %s, 'k', 'INVALID_AMOUNT', 'SIMULATED')",
+        quarantine, interrupted,
+    )
+    assert "be quarantined" in _refused(plane, capsys, *listed)
+    plane.sql(
+        "DELETE FROM data_plane.quarantined_records WHERE source_snapshot_id = %s", quarantine
+    )
+    assert plane.approvals() == []
+
+    assert plane.settle(*listed) == 0
+    assert plane.unsettled() == set()
+
+    # Withdrawing one of them reopens the window they were settled in.
+    assert backfill.main([
+        "--revoke-settlement", interrupted, "--settlement-reason", "rollback",
+        "--settlement-recorded-by", "operator",
+    ]) == 0
+    assert {original, interrupted} <= plane.unsettled()
+    assert _refused(plane, capsys, original, 0, 31).endswith(f"not listed: {interrupted}")
+    assert plane.settle(*listed) == 0
+    assert plane.unsettled() == set()
 
 
 def test_running_quarantined_or_uncovered_runs_stay_unsettled(plane: Plane, capsys) -> None:
@@ -576,6 +688,7 @@ def test_settlement_options_are_checked_before_any_read(plane: Plane, capsys) ->
         ([*base, "--no-resume", *complete[:-2]], "every --settlement-* option"),
         ([*base, "--no-resume", "--kind", "place", *complete], "exactly --kind orders"),
         ([*base[:-1], "1", "--no-resume", *complete], "one window"),
+        ([*base, "--no-resume", *settle_args(run, str(uuid4()), run.upper())], "more than once"),
         (["--revoke-settlement", run], "--settlement-reason"),
         ([], "--kind, --start, --end"),
     ):
