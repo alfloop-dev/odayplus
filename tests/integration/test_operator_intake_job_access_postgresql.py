@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from dataclasses import replace
 from threading import Event
 from unittest.mock import patch
 from uuid import uuid4
@@ -18,12 +19,17 @@ from shared.jobs.queue import JobDeliveryState
 from tests.intake_registry_fixture import MANAGER, OWNER, TENANT
 from tests.integration.test_intake_registry_calendar_postgresql import _bundle
 from tests.integration.test_network_listing_mutation_atomicity import (
+    FAULTS,
     INACTIVE,
     KEY,
     RETIRED,
     UNAVAILABLE,
+    ObservesDenials,
+    RejectsDenials,
     _access_events,
+    _break_flag_owner,
     _business_rows,
+    _refused_and_recorded_once,
     _store_flag,
     _wait_for_blocked_statement,
 )
@@ -558,6 +564,80 @@ def test_retry_grant_lost_before_the_row_lock_is_denied_and_audited(bridge_datab
         assert denied.status_code == 403 and denied.json()["detail"] == "SCOPE_DENIED", denied.text
         assert [event.outcome for event in _access_events(bundle, seen)] == ["allow", "deny"]
         assert bundle.job_queue.get(record["jobId"]).status == JobStatus.FAILED
+    finally:
+        bundle.engine.close()
+        admin.engine.close()
+
+
+@pytest.mark.parametrize("fault", FAULTS)
+@pytest.mark.parametrize("command", ["submit", "retry-assisted", "retry-batch"])
+def test_unusable_flag_owner_job_refusal_is_recorded_once(bridge_database, monkeypatch, command, fault):
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        audit_log = ObservesDenials(bundle.engine)
+        composed = replace(bundle, audit_log=audit_log,
+                           **({"feature_flag_registry": None} if fault == "missing" else {}))
+        client, resource = TestClient(create_app(persistence=composed)), "listing_collection"
+        if command == "submit":
+            send = lambda: _submit_batch(client)  # noqa: E731
+        else:
+            kind = command.removeprefix("retry-")
+            job_id, _ = _retryable(bundle, TestClient(create_app(persistence=bundle)), kind)
+            send = lambda: _retry(client, job_id)  # noqa: E731
+            if kind == "assisted":
+                (intake_id,) = bundle.assisted_intake_store.intakes
+                resource = f"intake/{intake_id}"
+        _break_flag_owner(bundle, fault)
+        before, seen = _business_rows(bundle.engine), _access_events(bundle)
+        refused = send()
+        print(command, fault, refused.status_code, refused.text)
+        assert (refused.status_code, refused.json()["detail"]) == (503, UNAVAILABLE)
+        assert _business_rows(bundle.engine) == before and not _retry_audits(bundle)
+        _refused_and_recorded_once(bundle, audit_log, seen, resource)
+    finally:
+        bundle.engine.close()
+
+
+@pytest.mark.parametrize("cause", ["grant", "owner"])
+def test_unwritable_retry_denial_keeps_the_refusal_and_is_logged(bridge_database, monkeypatch, caplog, cause):
+    from modules.opsboard.application.network_listings import NetworkListingService
+
+    bundle, admin = _bundle(bridge_database, monkeypatch), _bundle(bridge_database, monkeypatch)
+    original, snapshot = NetworkListingService.retry_intake, {}
+    try:
+        record = _failed_submission(bundle)
+        composed = replace(bundle, audit_log=RejectsDenials(bundle.engine))
+        client = TestClient(create_app(persistence=composed), raise_server_exceptions=False)
+
+        def move_to(zone):
+            store = admin.assisted_intake_store
+            store.refresh(TENANT)
+            with store.transaction():
+                store.intakes[record["id"]]["scope"]["heat_zone_id"] = zone
+                store.intakes[record["id"]]["version"] += 1
+                store.flush()
+
+        def change_first(service, *args, **kwargs):
+            if cause == "grant":
+                move_to("moved-zone")
+            else:
+                _break_flag_owner(admin, "uninitialized")
+            snapshot["rows"] = _business_rows(admin.engine)
+            return original(service, *args, **kwargs)
+
+        move_to("permitted-zone")
+        monkeypatch.setattr(NetworkListingService, "retry_intake", change_first)
+        seen = _access_events(bundle)
+        refused = client.post(f"/api/v1/jobs/{record['jobId']}/retries",
+                              headers={**_headers(), "x-heat-zone-ids": "permitted-zone"})
+        print("generic retries", cause, refused.status_code, refused.text)
+        expected = (403, "SCOPE_DENIED") if cause == "grant" else (503, UNAVAILABLE)
+        assert refused.status_code == expected[0], refused.text
+        assert refused.json()["detail"] == expected[1]
+        assert _business_rows(bundle.engine) == snapshot["rows"]
+        assert [event.outcome for event in _access_events(bundle, seen)] == ["allow"]
+        (logged,) = [row for row in caplog.records if "denial audit failed" in row.getMessage()]
+        assert logged.levelname == "ERROR" and logged.exc_info and expected[1] in logged.getMessage()
     finally:
         bundle.engine.close()
         admin.engine.close()
