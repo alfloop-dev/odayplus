@@ -40,6 +40,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, s
 from pydantic import BaseModel
 
 from modules.opsboard.application.growth import GrowthService
+from modules.opsboard.application.network_listings import FLAG_OWNER_NOT_WIRED
 from modules.opsboard.application.operator_live_repository import (
     OPERATOR_DATA_UNAVAILABLE_MESSAGE,
     OperatorLiveRepositoryError,
@@ -120,7 +121,7 @@ def create_operator_router(
     audit_log: InMemoryAuditLog | None = None,
     document_store: Any | None = None,
     job_queue: Any | None = None,
-    feature_flags: Any | None = None,
+    feature_flags: Any = FLAG_OWNER_NOT_WIRED,
     state_service: OperatorStateService | None = None,
     growth_service: GrowthService | None = None,
     listing_repository: Any | None = None,
@@ -198,6 +199,11 @@ def create_operator_router(
         Principal,
         ResourceDescriptor,
     )
+
+    # Only the legacy listing writer tells "never wired" from "wired but absent".
+    listing_write_flags = feature_flags
+    if feature_flags is FLAG_OWNER_NOT_WIRED:
+        feature_flags = None
 
     active_audit_log = audit_log or InMemoryAuditLog()
     authz_engine = build_engine(audit_log=active_audit_log)
@@ -949,6 +955,8 @@ def create_operator_router(
                 seed_fixtures=allow_test_reset,
                 tenant_id=tenant_id,
                 high_risk_write_guard=listing_write_guard,
+                feature_flags=listing_write_flags,
+                job_queue=job_queue,
                 review_decision_repository=require_tenant_repository(
                     sitescore_decision_repository_for_tenant, "sitescore_decision_repository", tenant_id,
                 ),
