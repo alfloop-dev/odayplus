@@ -13,7 +13,7 @@ THIS_DIR = Path(__file__).resolve().parent
 if str(THIS_DIR) not in sys.path:
     sys.path.insert(0, str(THIS_DIR))
 
-from approval_queue import create_approval, wait_for_decision
+from approval_queue import consume_resume_override, create_approval, wait_for_decision
 from common import (
     ROOT,
     anchor_config_paths,
@@ -36,31 +36,28 @@ def parse_args() -> argparse.Namespace:
 
 
 def read_message() -> dict[str, Any] | None:
-    headers: dict[str, str] = {}
-    while True:
-        line = sys.stdin.buffer.readline()
-        if not line:
-            return None
-        if line in {b"\r\n", b"\n"}:
-            break
-        text = line.decode("utf-8").strip()
-        if ":" in text:
-            key, value = text.split(":", 1)
-            headers[key.strip().lower()] = value.strip()
-    length = int(headers.get("content-length", "0") or "0")
-    if length <= 0:
-        return None
-    payload = sys.stdin.buffer.read(length)
-    if not payload:
-        return None
-    return json.loads(payload.decode("utf-8"))
+    """Return the next client message, or None once stdin closes.
+
+    MCP stdio carries one JSON message per line. A line that is not a message
+    has no id to answer, so it is reported on stderr and skipped.
+    """
+    for line in sys.stdin.buffer:
+        if not line.strip():
+            continue
+        try:
+            message = json.loads(line)
+        except ValueError as error:
+            print(f"Ignored invalid JSON on stdin: {error}", file=sys.stderr)
+            continue
+        if isinstance(message, dict):
+            return message
+        print("Ignored a JSON value on stdin that is not a message object.", file=sys.stderr)
+    return None
 
 
 def write_message(payload: dict[str, Any]) -> None:
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    header = f"Content-Length: {len(body)}\r\n\r\n".encode()
-    sys.stdout.buffer.write(header)
-    sys.stdout.buffer.write(body)
+    # json.dumps escapes newlines inside strings, so one message is one line.
+    sys.stdout.buffer.write(json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n")
     sys.stdout.buffer.flush()
 
 
@@ -163,6 +160,9 @@ def handle_tool_call(config: dict[str, Any], args: dict[str, Any]) -> dict[str, 
     )
     resolved = wait_for_decision(config, approval["approval_id"], timeout_seconds=timeout)
     if resolved.get("decision") == "allow":
+        # Answering is this approval's one use. The PostToolUse hook cannot
+        # retire it: it matches on a session id this request never carries.
+        consume_resume_override(config, approval_id=approval["approval_id"], reason=f"{TOOL_NAME}:{tool_name}")
         return text_result({"behavior": "allow", "updatedInput": tool_input})
     message = resolved.get("note") or "Approval was denied or timed out."
     return text_result({"behavior": "deny", "message": message})
@@ -176,6 +176,9 @@ def main() -> int:
         if message is None:
             return 0
         method = message.get("method")
+        if "id" not in message and method != "exit":
+            # A notification; JSON-RPC forbids answering it.
+            continue
         if method == "initialize":
             write_message(
                 {
@@ -188,8 +191,6 @@ def main() -> int:
                     },
                 }
             )
-            continue
-        if method == "notifications/initialized":
             continue
         if method == "ping":
             write_message({"jsonrpc": "2.0", "id": message.get("id"), "result": {}})

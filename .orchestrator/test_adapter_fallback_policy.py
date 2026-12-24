@@ -827,6 +827,73 @@ class AdapterFallbackPolicyTests(unittest.TestCase):
         self.assertNotIn("--model", command)
         self.assertNotIn("--effort", command)
 
+    def _claude_command(self, root: Path, **runtime: object) -> list[str]:
+        """The argv a Claude worker is started with; MCP paths belong to `root`."""
+        config = {
+            "paths": {
+                "status_file": str(root / "ai-status.json"),
+                "claude_mcp_config": ".orchestrator/claude-approval-broker.mcp.json",
+            },
+            "providers": {
+                "claude": {"allow_inbox_fallback": False, "runtime": {"cli": ".orchestrator/bin/claude", **runtime}}
+            },
+        }
+        request = DeliveryRequest(agent_id="claude", provider="claude", delivery_mode="claude_cli", message="wake")
+        adapter = ClaudeCLIAdapter(config=config, provider_capabilities={})
+        with (
+            mock.patch("adapters.claude_cli.configured_provider_binary", return_value="/opt/claude"),
+            mock.patch("adapters.claude_cli.claude_auth_ready", return_value=True),
+            mock.patch(
+                "adapters.base.spawn_background_process", return_value=(mock.Mock(pid=1234), root / "claude.log")
+            ) as spawn,
+        ):
+            self.assertTrue(adapter.deliver(request).ok)
+        return spawn.call_args.args[0]
+
+    def test_claude_worker_command_is_unchanged_without_a_permission_prompt_tool(self) -> None:
+        mcp_path = common.ROOT / ".orchestrator" / "claude-approval-broker.mcp.json"
+        expected = [
+            "/opt/claude", "-p", "wake", "--output-format", "stream-json", "--verbose",
+            "--include-hook-events", "--permission-mode", "acceptEdits",
+        ]  # fmt: skip
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self.assertEqual(self._claude_command(Path(tmpdir)), expected)
+            for unset in ({}, {"permission_prompt_tool": ""}):
+                with self.subTest(unset=unset):
+                    command = self._claude_command(Path(tmpdir), mcp_config="set", **unset)
+                    self.assertEqual(command, [*expected, "--mcp-config", str(mcp_path)])
+
+    def test_claude_worker_gets_the_permission_prompt_tool_and_a_broker_its_cwd_cannot_hide(self) -> None:
+        """The CLI exits 1 at the first prompt when the named tool did not start.
+
+        It resolves the broker script against the worker's cwd, which is another
+        repository, or a branch holding an older broker, for many workers.
+        """
+        tool = "mcp__orchestrator_approval_broker__approval_prompt"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            command = self._claude_command(Path(tmpdir), mcp_config="set", permission_prompt_tool=tool)
+            self.assertEqual(command.count("--permission-prompt-tool"), 1)
+            self.assertEqual(command[command.index("--permission-prompt-tool") + 1], tool)
+            server = json.loads(command[command.index("--mcp-config") + 1])["mcpServers"]["orchestrator_approval_broker"]
+            # Longer than the broker waits, in the milliseconds the CLI reads.
+            self.assertGreater(server["timeout"], 3600 * 1000)
+            # Start exactly what the CLI would start, from an unrelated directory.
+            status_root = Path(tmpdir) / "board"
+            (status_root / ".orchestrator").mkdir(parents=True)
+            (status_root / ".orchestrator" / "config.json").write_text(json.dumps({"providers": {}}), encoding="utf-8")
+            started = subprocess.run(
+                [server["command"], *server["args"]],
+                cwd=tmpdir,
+                env={"PATH": os.environ.get("PATH", ""), **server["env"], common.STATUS_ROOT_ENV_VAR: str(status_root)},
+                input='{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}\n',
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        self.assertEqual(started.returncode, 0, started.stderr)
+        (tool_entry,) = json.loads(started.stdout)["result"]["tools"]
+        self.assertEqual(f"mcp__orchestrator_approval_broker__{tool_entry['name']}", tool)
+
 
 
 class ClaudeAuthProbeRefreshTests(unittest.TestCase):
