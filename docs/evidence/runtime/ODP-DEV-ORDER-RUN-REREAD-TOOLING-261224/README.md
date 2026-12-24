@@ -10,10 +10,10 @@
 | 項目 | 位置 |
 |---|---|
 | 工具（workflow、driver、測試，共 3 個新檔） | 分支 `fix/seed-dev-orders-reread-tooling-261224`，base 為 `seed-dev-data-backfill` 的 `9a726855a2` |
-| **須審查的確切 head** | `68185e665500f73c285f94aa2be16678f0302359` |
+| **須審查的確切 head** | `4ec4ee360f6b8495b7b0895d02a28da5ff1b4ec7`（前一版 `68185e6655` 已被退審，見第 6 節） |
 | 草稿 PR 說明 | [pr-description.md](pr-description.md) |
 
-工具分支**已推送**：2026-12-24T17:42:36Z 建立，17:42:52Z 以 `git ls-remote` 讀回的 SHA 等於上表的 head。推送沒有啟動任何 Actions（該分支與該 SHA 的 run 都是 0）。PR 尚未開立，由協調者另開草稿 PR。[local-verification.md](local-verification.md) 寫於推送之前，其中「尚未推送」是當時狀態。
+工具分支**已推送**：2026-12-24T18:39:28Z 以 `git ls-remote` 讀回的 SHA 等於上表的 head。推送沒有啟動任何 Actions（該分支的 run 是 0）。PR 尚未開立，由協調者另開草稿 PR。[local-verification.md](local-verification.md) 是前一版 `68185e6655` 在推送前的紀錄，內容未更動。
 
 工具分支不修改任何既有檔案。兩個工具做成同一個 workflow 的 `restore` 與 `reread`，共用核准檢查、互斥檢查與第 6 節核對。
 
@@ -44,15 +44,13 @@ sed '1,/^---$/d' docs/evidence/runtime/ODP-DEV-ORDER-RUN-REREAD-TOOLING-261224/p
 
 ## 4. 本機驗證
 
-環境：工具分支加上 `dev` `f0c16f8241` 的程式，組法與 workflow 相同。
+環境：第 1 節的 head 加上 `dev` `95fca5528a` 的程式，組法與 workflow 相同。
 
-**自動測試**，使用隔離 PostgreSQL、真正的 CLI／store／view 與記憶體版 Mongo：在上述 head 執行，17 項通過，0 skipped，0 failed。
-
-推送後以較新的 `dev` `374675f072` 重跑（2026-12-24T17:44:43Z 至 17:48:01Z，方法同 [local-verification.md](local-verification.md)，分 3 個程序並行，全部 exit 0，案例與收集清單相符）：
+**自動測試**，使用隔離 PostgreSQL、真正的 CLI／store／view 與記憶體版 Mongo（2026-12-24T18:34:36Z 至 18:44:10Z，分 3 個程序並行，全部 exit 0，案例數與收集清單相符）：
 
 | 測試檔 | 通過 | 失敗 | 錯誤 | 略過 |
 |---|---:|---:|---:|---:|
-| `test_seed_dev_orders_reread.py` | 17 | 0 | 0 | 0 |
+| `test_seed_dev_orders_reread.py` | 25 | 0 | 0 | 0 |
 | `test_order_run_settlement.py` | 6 | 0 | 0 | 0 |
 
 離線檢查 `OPERATION=offline` 也通過：58 個步驟、145 筆訂單。
@@ -64,6 +62,10 @@ sed '1,/^---$/d' docs/evidence/runtime/ODP-DEV-ORDER-RUN-REREAD-TOOLING-261224/p
 | 重讀：依序、續跑、略過已完成、台北營業日 | `test_plan_runs_in_order_resumes_and_skips_completed_steps` |
 | 中途失敗或取消即停止，可續跑，不洩漏密鑰 | `test_a_failed_step_stops_the_plan_and_can_be_resumed` |
 | 被切斷的重讀需核准復原 | `test_a_killed_reread_needs_an_approved_recovery`、`test_a_cancelled_reread_that_projected_new_orders_needs_recovery` |
+| 復原本身又被切斷、復原中途讓出、一般步驟被切斷兩次 | `test_a_recovery_that_is_killed_itself_can_be_recovered`（2 項）、`test_a_recovery_that_pauses_halfway_continues_without_recover_run_id`、`test_a_plain_step_killed_twice_can_be_recovered` |
+| 31 天視窗（步驟 33）與單日證明無法復原時，寫入前拒絕 | `test_a_killed_31_day_settlement_is_refused_before_any_write`、`test_a_proof_day_killed_twice_is_refused_before_any_write` |
+| 正式計畫 58 步逐步規劃復原：CLI 都接受，或明確拒絕 | `test_every_reviewed_step_plans_a_recovery_the_cli_accepts_or_refuses` |
+| CLI 以 `SystemExit` 結束時仍輸出第 6 節核對 | `test_a_rejected_backfill_call_still_reports_section_6` |
 | 核准資訊缺漏在任何連線前拒絕 | `test_writes_are_refused_before_any_access_without_explicit_approval` |
 | 第 6 節有差異即失敗 | `test_any_section_6_difference_fails_the_step` |
 | 其他載入、停止標籤、時間上限、每日餵送讓出 | `test_gate_refuses_while_any_other_order_job_is_active`、`test_other_jobs_the_stop_tag_and_the_time_budget_hold_steps_back` |
@@ -81,7 +83,7 @@ sed '1,/^---$/d' docs/evidence/runtime/ODP-DEV-ORDER-RUN-REREAD-TOOLING-261224/p
 | 步驟 23 執行中送出 SIGINT | 7.3 秒後結束，run 記為 `FAILED`，沒有停在 `RUNNING` |
 | 續跑步驟 23 | 成功 |
 
-- 最後兩列在上述 head 執行；其餘在同分支較早的 commit 執行，之後的修改是核准紀錄輸出、筆數上限與提早拒絕，由自動測試涵蓋。
+- 這次演練**沒有**在目前的 head 重做。最後兩列在 `68185e6655` 執行，其餘在更早的 commit；之後的修改由自動測試涵蓋。
 - 所有 driver 輸出都沒有本機測試用的密碼與 token。
 - GitHub 取消 job 約 10 秒後強制終止，7.3 秒接近這個時限。本機當時負載很高；若來不及記錄，依手冊的 `recover_run_id` 處理。
 
@@ -90,7 +92,7 @@ sed '1,/^---$/d' docs/evidence/runtime/ODP-DEV-ORDER-RUN-REREAD-TOOLING-261224/p
 重跑測試：
 
 ```bash
-git worktree add --detach /tmp/reread-check 68185e665500f73c285f94aa2be16678f0302359 && cd /tmp/reread-check
+git worktree add --detach /tmp/reread-check 4ec4ee360f6b8495b7b0895d02a28da5ff1b4ec7 && cd /tmp/reread-check
 git checkout origin/dev -- apps modules shared packages pipelines services models product_ops solver infra/vendor pyproject.toml uv.lock \
   tests/conftest.py tests/integration/test_order_run_settlement.py docs/evidence/runtime/ODP-DEV-ORDER-RUN-SETTLEMENT-261223
 UV_PYTHON=3.12 uv sync --frozen
@@ -105,3 +107,23 @@ UV_PYTHON=3.12 uv sync --frozen
 - Atlas 帳號是否允許 transaction。不允許時 `restore` 會失敗，且不寫入。
 - Cloud SQL Proxy 與 GCP 憑證能否維持整個 job。已知最長的 seed job 為 4 小時 37 分，所以工具以 270 分鐘為限。
 - dev 的實際內容：145 筆名單、4,190 筆 lineage、5 筆 run 能否重現、view 是否已安裝、dev 資料庫負載。
+
+## 6. 退審修正
+
+Antigravity2 於 2026-12-24T18:20:23Z 退回 `68185e6655`。修正提交為 `4ec4ee360f`，只改 driver 與測試，workflow 未改。
+
+| 退審項目 | 修正 |
+|---|---|
+| 步驟 33 復原時要求 32 天視窗，CLI 只收 31 天，但工具仍提示設定 `RECOVER_RUN_ID` | 寫入前明確拒絕，不再提示。手冊第 5 節停止方法第 4 點與第 8 節寫明這個限制 |
+| 復原寫入本身被切斷後，偵測不到也無法再復原 | 會辨識加長視窗的 run，每次復原一筆，該步驟自己的對象排最後 |
+| `parser.error` 引發的 `SystemExit` 會跳過寫後核對 | 一併攔截，照常輸出第 6 節並以失敗結束 |
+
+修正時另外發現並處理三個同類問題：
+
+- 復原的兩次重讀之間若讓出給每日餵送，續跑會被自己先前復原的 run 擋住。
+- 一般步驟在同一視窗被切斷兩次會卡住；現在用加長視窗復原。
+- 對帳失敗但沒有寫入 lineage 的重讀，以前不會被辨識為需要核准。
+
+反向確認：把 driver 換回 `68185e6655`，相關的 7 項測試全部失敗；其中逐步規劃那一項是因為舊版沒有它呼叫的函式，其餘 6 項是行為不符。
+
+**仍未解決**：步驟 33 被切斷後，在 `dev` 的 CLI 修改之前沒有復原方法。這超出本卡範圍，需另開卡。

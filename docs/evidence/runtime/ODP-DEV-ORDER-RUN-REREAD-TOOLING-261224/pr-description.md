@@ -3,7 +3,7 @@
 > 資料標示：**SIMULATED**。這是草稿文字，PR **尚未開立**；工具分支已於 2026-12-24 推送，尚未合併。dev 尚未修復。
 >
 > - base：`seed-dev-data-backfill`
-> - head：`fix/seed-dev-orders-reread-tooling-261224`，提交 `68185e665500f73c285f94aa2be16678f0302359`
+> - head：`fix/seed-dev-orders-reread-tooling-261224`，提交 `4ec4ee360f6b8495b7b0895d02a28da5ff1b4ec7`
 > - 標題：`ODP-DEV-ORDER-RUN-REREAD-TOOLING-261224: restore and reread tooling for dev orders runs`
 > - 開 PR 前：再讀回一次遠端 SHA，確認仍等於上述提交。以下為 PR 內文。
 
@@ -60,7 +60,8 @@ gh workflow run seed-dev-orders-reread.yml --repo alfloop-dev/odayplus --ref see
 
 ## 測試與限制
 
-- 17 項目標測試在本機通過，0 略過。詳見 `dev` 分支的 `docs/evidence/runtime/ODP-DEV-ORDER-RUN-REREAD-TOOLING-261224/local-verification.md`。
+- 25 項目標測試在本機通過，0 略過。詳見 `dev` 分支的 `docs/evidence/runtime/ODP-DEV-ORDER-RUN-REREAD-TOOLING-261224/README.md` 第 4 節。
+- **步驟 33 被切斷後可能無法復原**：它已是 CLI 上限的 31 天視窗。工具會在寫入前拒絕；處理方式見操作手冊第 5 節停止方法第 4 點。
 - base 為 `seed-dev-data-backfill` 的 PR 不會執行 CI，所以這組測試沒有 GitHub 結果。
 - 執行時會取用當下最新的 `dev` 程式。計畫與訂單清單有固定雜湊，`dev` 程式沒有固定版本。
 - 尚未在 GitHub runner、Atlas 或 Cloud SQL 執行。
