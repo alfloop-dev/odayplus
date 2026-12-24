@@ -438,8 +438,8 @@ def test_other_jobs_the_stop_tag_and_the_time_budget_hold_steps_back(dev: Dev, c
     dev.tags = [f"{dev.driver.STOP_TAG}-old"]
     dev.monkeypatch.setattr(dev.driver, "BUDGET_SECONDS", 60)
     held("PAUSED next_step=1 (the next step would not end", 0)
-    dev.monkeypatch.setattr(dev.driver, "MAX_STEP_ROWS", 3)
-    held("4 orders exceed 3 in one transaction", 1)
+    dev.monkeypatch.setattr(dev.driver, "BATCH_SIZE", 3)
+    held("4 orders exceed one source batch of 3", 1)
 
 
 # ------------------------------------------------------- inputs, output and workflow
@@ -563,7 +563,7 @@ def test_reviewed_plan_uses_taipei_days_and_fits_the_limits(isolated) -> None:
         isolated.STRANDED_RUNS[1], isolated.STRANDED_RUNS[2],
     ]
     for step, source in zip(plan, raw["steps"], strict=False):
-        assert 1 <= step.days <= 31 and source["estimated_rows"] <= isolated.MAX_STEP_ROWS
+        assert 1 <= step.days <= 31 and source["estimated_rows"] <= isolated.BATCH_SIZE
         assert source["estimated_rows"] * isolated.SECONDS_PER_ROW < isolated.BUDGET_SECONDS
     for start, end in isolated.proof_days(plan[-1]):
         window = BackfillWindow(start, end, "x").with_orders_business_day_key()

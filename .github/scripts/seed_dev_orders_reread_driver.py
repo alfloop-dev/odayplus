@@ -67,9 +67,6 @@ CONFIRM_PREFIX = "WRITE-DEV-SIMULATED-ORDERS"
 # A step must fit one source batch: a cursor idle for longer than 10 minutes
 # between batches is dropped by Mongo (that is what stranded d665b471).
 BATCH_SIZE = 20_000
-# One batch is one transaction holding two advisory locks per order. PostgreSQL
-# with max_connections=100 ran out of lock memory between 12,800 and 13,200.
-MAX_STEP_ROWS = 6_000
 # Observed 1.3-1.8 s per order from GitHub runners. The longest seed job that
 # kept its credentials so far ran 4h37m, so no step may be expected to end later.
 SECONDS_PER_ROW, STEP_OVERHEAD_SECONDS, BUDGET_SECONDS = 1.8, 180, 270 * 60
@@ -673,8 +670,8 @@ def reread(connect: Callable[[], Any], source: Any) -> str:
             continue
         for write in writes_for(step, state):
             rows = count_rows(source, write)
-            if step.kind != "daily_proof" and rows > MAX_STEP_ROWS:
-                raise Refused(f"{write.label}: {rows} orders exceed {MAX_STEP_ROWS} in one transaction")
+            if rows > BATCH_SIZE:
+                raise Refused(f"{write.label}: {rows} orders exceed one source batch of {BATCH_SIZE}")
             if write.settle == PROJECTED_RUN and reviewed_gap(source_gap(connect, source)):
                 raise Refused(f"{write.label}: restore the deleted source orders first")
             busy = active_runs(UNGROUPED_LOADERS)
@@ -727,11 +724,6 @@ def check(connect: Callable[[], Any], source: Any) -> str:
         planned_but_not_recorded=[
             name for step in plan for name in step.settles if name not in recorded
         ])
-    with connect() as connection:
-        limits = connection.execute(
-            "SELECT current_setting('max_connections'), current_setting('max_locks_per_transaction')"
-        ).fetchone()
-    say("DATABASE", max_connections=limits[0], max_locks_per_transaction=limits[1])
     try:
         restorable = reviewed_gap(source_gap(connect, source))
     except Refused as exc:
