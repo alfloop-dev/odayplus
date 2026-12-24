@@ -1,11 +1,13 @@
 # dev 發版映像發布失敗比對
 
-- 紀錄卡：DEV-FIX-EEFA9ACAC44D5A0C-DEV（run 51571131136）、DEV-FIX-EEFA9ACAC44D5A0C-DEV-2（run 51582577097 及其後）
+- 紀錄卡：DEV-FIX-EEFA9ACAC44D5A0C-DEV（run 51571131136）、DEV-FIX-EEFA9ACAC44D5A0C-DEV-2（run 51582577097 及其後）、DEV-FIX-EEFA9ACAC44D5A0C-DEV-4（run 51625661233）
 - 接回原卡：DEV-FIX-EEFA9ACAC44D5A0C（等待 Human/Ops 處理帳務）
 - 查證日期：2026-12-24（文中時間皆為 UTC）
 - 方法：只讀 GitHub Actions 日誌與 repo 內容。未連線雲端，未觸發或重跑 workflow，未改程式。
 
 ## 結論
+
+本節截至 2026-12-24T13:23:49Z。之後的 run 51625661233 同樣是帳務問題，見下一節。
 
 **三次映像步驟失敗都是同一種帳務拒絕，不是程式缺陷。帳務等待仍成立。**
 
@@ -14,6 +16,49 @@
 - 截至 13:23:49Z，沒有比 run 51582577097 更新的發版 run。12:28:27Z 之後帳務是否已恢復，日誌無法得知。
 
 日誌沒有說明帳務為何或何時停用，本文不推測。
+
+## run 51625661233：獨立查詢步驟首次真實執行
+
+**失敗類別是帳務停用，不是程式缺陷。** PR #2102 新增的「Look up existing release image tags in Artifact Registry」步驟依設計辨識並停止，因此 workflow 與測試都不修改。
+
+候選 `5492332f2af2ca540df0935249a6a084ad8b14a5`（PR #2102 的合併），job 159575111868，該步驟執行於 16:49:52 至 16:49:54：
+
+```text
+2026-12-24T16:49:54.0252093Z Error: Artifact Registry lookup failed for 'asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-api:release-5492332f2af2ca540df0935249a6a084ad8b14a5' (category=billing_disabled, exit=1).
+2026-12-24T16:49:54.0255920Z Error: cannot verify whether release image tag 'asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-api:release-5492332f2af2ca540df0935249a6a084ad8b14a5' exists; refusing to build.
+2026-12-24T16:49:54.0271106Z ##[error]Process completed with exit code 1.
+```
+
+- **映像與 exit 值：** 停在第一個查詢的映像 `oday-api`。`gcloud` 與步驟的 exit 值都是 1。web、worker、scheduler 尚未查詢，四個標籤是否存在仍未知。
+- **與 run 51598991962 相同：** 該 run（job 159485098563，候選 `7b331d2230`，14:07:46Z）的兩行錯誤，除時間戳與候選 SHA 外完全相同，SHA-256 都是 `674a559ef44657c4b8012df538e0d5828a3e41de9fec7d267249163b4b4401ac`。當時查詢還在映像發布步驟內，現在由獨立步驟回報。
+- **環境變數：** 專案、區域、儲存庫、四個映像名稱與 `IMAGE_TAG` 都有值，組出的映像路徑正確。
+- **登入：** 「Authenticate to Google Cloud (WIF)」與「Set up Cloud SDK」都成功，後者的日誌有 `Successfully authenticated`。
+- **查詢指令：** 日誌回顯的腳本與 PR #2102 一致。查詢函式 `resolve_image_digest` 所在的 `cloud_run_release_traffic.sh`，在兩個候選之間沒有變更。
+- **拒絕發版仍有效：** 映像發布步驟與後面的 handoff、manifest 步驟都是 skipped，沒有建置、推送或簽章。後續驗證租約、admit 與部署的 job 也都是 skipped。
+
+**判定依據與限制：** 查詢函式為避免洩漏憑證，不會印出 `gcloud` 的 stderr，所以這兩次 run 的日誌只有分類結果，沒有登錄庫的帳務原句。判定為帳務停用的依據是：
+
+1. `billing_disabled` 只在 stderr 符合帳務或帳號停用字樣時產生（該候選的 `cloud_run_release_traffic.sh:60-61`）。離線以假 `gcloud` 執行同一函式，帳務原句得到 `billing_disabled`；權限不足、登入失效、參數錯誤與找不到指令都得到其他類別。
+2. 同一專案、同一登錄庫在同日三次 `docker push` 被拒，日誌留有 `requires billing to be enabled` 的完整原句，見後文。
+
+**恢復帳務後要看的訊號：** 下一次 dev 發版的這個查詢步驟結論為 success，日誌沒有 `category=billing_disabled`，並且映像發布步驟開始執行。其後的推送、簽章、驗證與 SBOM 訊號，仍依「Human/Ops 恢復帳務後的核對訊號」。查詢步驟成功只證明標籤可以查詢，不代表映像已發布或發版已完成。
+
+重現方式：
+
+```bash
+R=alfloop-dev/odayplus
+for J in 159575111868 159485098563; do
+  gh api --allow-escape-sequences "repos/$R/actions/jobs/$J/logs" | grep -vF '[36;1m' \
+    | grep -E 'lookup failed for|cannot verify whether' > "lookup-$J.txt"
+  cat "lookup-$J.txt"
+  cut -d' ' -f2- "lookup-$J.txt" | tr -d '\r' \
+    | sed -E 's/release-[0-9a-f]{40}/release-<SHA>/' | sha256sum
+done
+gh api "repos/$R/actions/runs/51625661233/jobs" \
+  --jq '.jobs[] | "\(.name): \(.conclusion)", (.steps[] | "  \(.name): \(.conclusion)")'
+# 應無輸出
+git diff --stat 7b331d2230 5492332f2a -- product_ops/deployment/cloud_run_release_traffic.sh
+```
 
 ## 各次發版 run 的定因
 
