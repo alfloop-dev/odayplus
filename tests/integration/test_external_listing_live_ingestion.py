@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import sys
 import threading
 import time
 from collections.abc import Iterator
@@ -302,79 +301,3 @@ def test_live_adapter_rejects_fixture_replay(tmp_path) -> None:
     with pytest.raises(ListingFeedConfigurationError, match="prohibited"):
         adapter.process_feed(replay_payload=_payload())
     bundle.engine.close()
-
-
-def test_backfill_live_mode_uses_durable_canonical_repositories(
-    tmp_path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    from product_ops.external_data_backfill import main
-
-    database_path = tmp_path / "backfill.sqlite3"
-    evidence_dir = tmp_path / "evidence"
-    state = _state()
-    with _http_server(state) as endpoint:
-        monkeypatch.setenv("ODP_DEPLOY_ENV", "development")
-        monkeypatch.setenv("ODP_EXTERNAL_PROVIDER_MODE", "live")
-        monkeypatch.setenv(
-            "ODP_PRODUCTION_PROVIDER_IDS",
-            "listing.partner_feed",
-        )
-        monkeypatch.setenv("ODP_LISTING_PROVIDER_FEED_URL", endpoint)
-        monkeypatch.setenv("ODP_LISTING_PROVIDER_API_KEY", "provider-key")
-        monkeypatch.setenv("ODP_TENANT_ID", "tenant-cli")
-        monkeypatch.setenv("ODP_PERSISTENCE", "durable")
-        monkeypatch.setenv("ODP_DB_PATH", str(database_path))
-        monkeypatch.setenv("ODP_ALLOW_INSECURE_LOCAL_PROVIDER", "true")
-        monkeypatch.setattr(
-            sys,
-            "argv",
-            [
-                "external_data_backfill.py",
-                "--mode",
-                "live",
-                "--evidence-dir",
-                str(evidence_dir),
-                "--idempotency-key",
-                "cli-live-window-1",
-            ],
-        )
-        assert main() == 0
-
-    output = capsys.readouterr().out
-    assert "Ingestion Status:   success" in output
-    assert "document://external_data.listing_feed_snapshots/" in output
-    assert (evidence_dir / "ODP-EXT-002_BACKFILL_EVIDENCE.json").exists()
-
-    reopened = build_persistence(mode="durable", db_path=database_path)
-    assert len(reopened.listing_repository.list_listings()) == 1
-    reopened.engine.close()
-
-
-def test_backfill_production_live_mode_rejects_sqlite(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from product_ops.external_data_backfill import main
-
-    monkeypatch.setenv("ODP_DEPLOY_ENV", "production")
-    monkeypatch.setenv("ODP_EXTERNAL_PROVIDER_MODE", "live")
-    monkeypatch.setenv("ODP_PRODUCTION_PROVIDER_IDS", "listing.partner_feed")
-    monkeypatch.setenv(
-        "ODP_LISTING_PROVIDER_FEED_URL",
-        "https://provider.example/listings",
-    )
-    monkeypatch.setenv("ODP_LISTING_PROVIDER_API_KEY", "provider-key")
-    monkeypatch.setenv("ODP_TENANT_ID", "tenant-prod")
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "external_data_backfill.py",
-            "--mode",
-            "live",
-            "--persistence",
-            "durable",
-        ],
-    )
-    assert main() == 6

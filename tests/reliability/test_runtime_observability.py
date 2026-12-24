@@ -506,29 +506,30 @@ def test_slo_defines_recovery_objectives() -> None:
         assert "rpo" in recovery[system] and "rto" in recovery[system]
 
 
-def test_worker_and_scheduler_export_telemetry(monkeypatch: Any) -> None:
-    from apps.scheduler.oday_scheduler.main import ODayScheduler
+def test_worker_and_scheduler_export_telemetry() -> None:
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from apps.scheduler.oday_scheduler.main import STORE_OPS_MATERIALIZE_JOB_TYPE, ODayScheduler
     from apps.worker.oday_worker.main import ODayWorker
-    from modules.external_data.application.market_data_facade import (
-        CUTOVER_MODE_LEGACY_ONLY,
-        FACADE_MODE_ENV,
-    )
     from shared.infrastructure.persistence.factory import build_persistence
+    from shared.jobs.registry import JobRegistry
 
-    # The telemetry asserted below is the enqueue/execute telemetry of the
-    # legacy external-fetch job. Under the post-cutover default the tick logs
-    # a skip instead, so the mode is named rather than inherited.
-    monkeypatch.setenv(FACADE_MODE_ENV, CUTOVER_MODE_LEGACY_ONLY)
-
-    # Set up
+    # The enqueue/execute telemetry of the one recurring job. Its handler is
+    # replaced: this test is about telemetry, not about Store Ops documents.
     persistence = build_persistence(mode="memory")
+    persistence = replace(
+        persistence, store_ops_repository=SimpleNamespace(is_live=True)
+    )
+    registry = JobRegistry()
+    registry.register(STORE_OPS_MATERIALIZE_JOB_TYPE, lambda _job, _persistence: None)
     logger_sink = ListSink()
     telemetry = Telemetry(
         "test-telemetry",
         logger=StructuredLogger("test-telemetry", sink=logger_sink),
     )
 
-    worker = ODayWorker(persistence=persistence, telemetry=telemetry)
+    worker = ODayWorker(persistence=persistence, telemetry=telemetry, registry=registry)
     scheduler = ODayScheduler(persistence=persistence, telemetry=telemetry, tenant_id="tenant-test")
 
     # 1. Run scheduler once to enqueue a job

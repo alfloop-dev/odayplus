@@ -4,7 +4,7 @@ ODP-STOREOPS-MATERIALIZE-ALL-TENANTS-261201: the dev scheduler's configured
 tenant is the deploy smoke tenant, while operators read Store Ops for the
 canonical tenants in ``core.tenants``. Each tick therefore enqueues one
 materialize job per tenant in (configured tenant) UNION (active listed
-tenants). ``external-fetch`` and the native intake handoff stay single-tenant.
+tenants). The native intake handoff stays single-tenant.
 """
 
 from __future__ import annotations
@@ -16,15 +16,9 @@ from typing import Any
 import pytest
 
 from apps.scheduler.oday_scheduler.main import (
-    EXTERNAL_FETCH_JOB_TYPE,
     STORE_OPS_MATERIALIZE_JOB_TYPE,
     ODayScheduler,
     SchedulerTenantConfigurationError,
-)
-from modules.external_data.application.market_data_facade import (
-    CUTOVER_MODE_LEGACY_ONLY,
-    CUTOVER_MODE_PLATFORM_PRIMARY,
-    FACADE_MODE_ENV,
 )
 from shared.domain.models import Tenant
 from shared.infrastructure.persistence.factory import build_persistence
@@ -53,7 +47,6 @@ def _scheduler(
     *,
     live: bool = True,
     tenant_id: str | None = CONFIGURED,
-    mode: str = CUTOVER_MODE_PLATFORM_PRIMARY,
 ) -> tuple[ODayScheduler, list[Any], list[dict[str, Any]]]:
     bundle = build_persistence(mode="memory")
     overrides: dict[str, Any] = {"tenant_repository": tenant_repository}
@@ -62,7 +55,7 @@ def _scheduler(
     scheduler = ODayScheduler(
         persistence=replace(bundle, **overrides),
         tenant_id=tenant_id,
-        env={FACADE_MODE_ENV: mode},
+        env={},
     )
     enqueued: list[Any] = []
     original_enqueue = scheduler.job_queue.enqueue
@@ -193,17 +186,15 @@ def test_missing_configured_tenant_raises_before_enqueueing_anything() -> None:
     assert enqueued == []
 
 
-def test_external_fetch_stays_on_the_configured_tenant_only() -> None:
+def test_a_live_tick_enqueues_only_materialize_jobs() -> None:
+    """Fanning out over tenants must not bring back an external-source fetch."""
     scheduler, enqueued, _ = _scheduler(
-        _tenants(Tenant(tenant_id=OPERATOR, tenant_name="operator")),
-        mode=CUTOVER_MODE_LEGACY_ONLY,
+        _tenants(Tenant(tenant_id=OPERATOR, tenant_name="operator"))
     )
 
     scheduler.run_once()
 
-    fetches = [job for job in enqueued if job.job_type == EXTERNAL_FETCH_JOB_TYPE]
-    assert [job.payload["tenant_id"] for job in fetches] == [CONFIGURED]
-    assert [job.payload["tenant_id"] for job in _materialize(enqueued)] == [
-        CONFIGURED,
-        OPERATOR,
+    assert [(job.job_type, job.payload["tenant_id"]) for job in enqueued] == [
+        (STORE_OPS_MATERIALIZE_JOB_TYPE, CONFIGURED),
+        (STORE_OPS_MATERIALIZE_JOB_TYPE, OPERATOR),
     ]
