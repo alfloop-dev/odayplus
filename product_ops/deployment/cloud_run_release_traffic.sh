@@ -61,14 +61,15 @@ resolve_image_digest() {
     category="billing_disabled"
   elif grep -qiE "PERMISSION_DENIED|does not have permission|Permission '.*' denied|HTTP 403|403 Forbidden|\bforbidden\b" <<< "${stderr_text}"; then
     category="permission_denied"
-  elif grep -qiE 'UNAUTHENTICATED|Reauthentication|invalid_grant|invalid_token|credential|access_token|id_token|Bearer |active account|HTTP 401|401 Unauthorized|RefreshError' <<< "${stderr_text}"; then
-    category="authentication_failed"
-  elif grep -qiE 'network|timed out|timeout|connection (refused|reset|aborted|closed|error)|could not reach|failed to connect|name or service not known|temporary failure in name resolution|nodename nor servname|gaierror|Unable to find the server|TransportError|SSLError|EOF occurred in violation of protocol|UNAVAILABLE|DEADLINE_EXCEEDED|502 Bad Gateway|503 Service Unavailable|504 Gateway Timeout' <<< "${stderr_text}"; then
-    category="network_error"
   elif grep -qiE 'Repository .* not found|repositories/.* was not found' <<< "${stderr_text}"; then
     category="repository_not_found"
   elif grep -qiE 'Invalid Docker image|Invalid repository type|Invalid Docker string' <<< "${stderr_text}"; then
     category="invalid_image_reference"
+  elif grep -qiE 'network (is unreachable|unreachable|error|timeout|timed out)|unreachable network|timed out|timeout|connection (refused|reset|aborted|closed|error)|could not reach|failed to connect|failed to resolve|failed to establish a new connection|name or service not known|temporary failure in name resolution|nodename nor servname|gaierror|Unable to find the server|TransportError|NewConnectionError|MaxRetryError|Max retries exceeded|ConnectionError|SSLError|EOF occurred in violation of protocol|UNAVAILABLE|DEADLINE_EXCEEDED|502 Bad Gateway|503 Service Unavailable|504 Gateway Timeout' <<< "${stderr_text}"; then
+    category="network_error"
+  elif grep -qE '\bUNAUTHENTICATED\b' <<< "${stderr_text}" \
+    || grep -qiE 'Reauthentication|reauthenticating|invalid_grant|invalid_token|unauthorized_client|invalid authentication credentials|InvalidCredentialsException|Could not automatically determine credentials|does not have any valid credentials|You do not currently have an active account selected|There was a problem refreshing (your current auth tokens|auth tokens for account)|HTTP 401|401 Unauthorized|RefreshError' <<< "${stderr_text}"; then
+    category="authentication_failed"
   fi
 
   echo "Error: Artifact Registry lookup failed for '${image}' (category=${category}, exit=${gcloud_status})." >&2

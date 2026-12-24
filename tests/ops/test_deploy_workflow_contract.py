@@ -4210,6 +4210,86 @@ def test_tag_lookup_all_absent_explicitly_builds_pushes_signs_and_attests(
             id="repository_not_found",
         ),
         pytest.param(
+            {
+                "rc": 1,
+                "stderr": (
+                    "ERROR: (gcloud.artifacts.docker.images.describe) NOT_FOUND: "
+                    'Repository "projects/p/locations/asia-east1/repositories/repo" was not found. '
+                    "This command is authenticated as deployer@example.com which is the active "
+                    "account specified by the [core/account] property.\n"
+                ),
+            },
+            "repository_not_found",
+            (),
+            id="repository_not_found_with_active_account_footer",
+        ),
+        pytest.param(
+            {
+                "rc": 1,
+                "stderr": (
+                    "ERROR: (gcloud.artifacts.docker.images.describe) NOT_FOUND: "
+                    'Repository "projects/p/locations/asia-east1/repositories/repo" was not found. '
+                    "This command is authenticated as deployer@example.com using the credentials "
+                    "in /tmp/cred.json, specified by the [auth/credential_file_override] property.\n"
+                ),
+            },
+            "repository_not_found",
+            (),
+            id="repository_not_found_with_credential_file_override_footer",
+        ),
+        pytest.param(
+            {
+                "rc": 1,
+                "stderr": (
+                    "ERROR: (gcloud.artifacts.docker.images.describe) There was a problem refreshing "
+                    'your current auth tokens: HTTPSConnectionPool(host="oauth2.googleapis.com", '
+                    'port=443): Max retries exceeded with url: /token (Caused by NewConnectionError('
+                    '"<urllib3.connection.HTTPSConnection object>: Failed to establish a new '
+                    'connection: [Errno -3] Temporary failure in name resolution"))\n'
+                    "Please run:\n\n"
+                    "  $ gcloud auth login\n\n"
+                    "to obtain new credentials.\n\n"
+                    "If you have already logged in with a different account, run:\n\n"
+                    "  $ gcloud config set account ACCOUNT\n\n"
+                    "to select an already authenticated account to use.\n"
+                ),
+            },
+            "network_error",
+            (),
+            id="token_refresh_network_error",
+        ),
+        pytest.param(
+            {
+                "rc": 1,
+                "stderr": (
+                    "ERROR: (gcloud.artifacts.docker.images.describe) There was a problem refreshing "
+                    'your current auth tokens: ("invalid_grant: Token has been expired or revoked.", '
+                    '{"error": "invalid_grant"})\n'
+                    "Please run:\n\n"
+                    "  $ gcloud auth login\n\n"
+                    "to obtain new credentials.\n"
+                ),
+            },
+            "authentication_failed",
+            (),
+            id="token_refresh_invalid_grant",
+        ),
+        pytest.param(
+            {
+                "rc": 1,
+                "stderr": (
+                    "ERROR: (gcloud.artifacts.docker.images.describe) You do not currently have an "
+                    "active account selected.\n"
+                    "Please run:\n\n"
+                    "  $ gcloud auth login\n\n"
+                    "to obtain new credentials.\n"
+                ),
+            },
+            "authentication_failed",
+            (),
+            id="no_active_account",
+        ),
+        pytest.param(
             {"rc": 1, "stderr": ""},
             "unrecognized_lookup_error",
             (),
@@ -4226,6 +4306,43 @@ def test_tag_lookup_all_absent_explicitly_builds_pushes_signs_and_attests(
             "unrecognized_lookup_error",
             (),
             id="unrecognized_internal_error",
+        ),
+        pytest.param(
+            {
+                "rc": 1,
+                "stderr": (
+                    "ERROR: (gcloud.artifacts.docker.images.describe) INTERNAL: "
+                    "transient backend failure. This command is authenticated as "
+                    "deployer@example.com which is the active account specified by the "
+                    "[core/account] property.\n"
+                ),
+            },
+            "unrecognized_lookup_error",
+            (),
+            id="unrecognized_internal_error_with_active_account_footer",
+        ),
+        pytest.param(
+            {
+                "rc": 1,
+                "stderr": (
+                    _TAG_LOOKUP_NOT_FOUND_STDERR
+                    + "ERROR: (gcloud.artifacts.docker.images.describe) INTERNAL: "
+                    "secondary failure\n"
+                ),
+            },
+            "unrecognized_lookup_error",
+            (),
+            id="not_found_with_other_error_line",
+        ),
+        pytest.param(
+            {
+                "rc": 1,
+                "stdout": "unexpected-output\n",
+                "stderr": _TAG_LOOKUP_NOT_FOUND_STDERR,
+            },
+            "unrecognized_lookup_error",
+            (),
+            id="not_found_with_nonempty_stdout",
         ),
         pytest.param(
             {
