@@ -631,12 +631,13 @@ the row locks. A grant lost in between is denied, and that denial is recorded
 after the rollback. A refused command keeps its access record. The generic
 `/retries` route follows the same rule for an `assisted-listing-intake` job.
 
-**Known gap in the Operator routes.** Correct, decide, retry and promote in
-`apps/api/app/routes/operator_modules/network_listings.py` still write their access
-record inside the transaction before the check, the reverse of this order. A flag
-change at the same moment can deadlock with them. Reproduced for retry: PostgreSQL
-aborted the command, which answered 503 with nothing written. Fix this before any
-unit is activated.
+Operator correct, decide, retry, promote, merge and archive check the grant again
+inside their transaction and record it there. They lock the flag row just before
+that record, after the Intake row, so they follow the same order. The refusal still
+comes after the grant and after a receipt replay: a denied caller gets the ordinary
+denial whatever the flag says. Before this, all six deadlocked with a flag change in
+isolated PostgreSQL tests, and either the command answered 503 or the flag change
+was aborted.
 
 | V1 command | Row whose source is checked |
 |---|---|
