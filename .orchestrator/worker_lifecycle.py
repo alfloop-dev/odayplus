@@ -1560,8 +1560,26 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
         if worker.get("status") in {"waiting_approval", "suspended_approval"} and resolved and not worker.get("protected_resume_refused"):
             latest = resolved[-1]
             if latest.get("approval_id") != worker.get("last_approval_id"):
+                if process_alive and not alive:
+                    # The runner reported failure and was told to stop, but it has
+                    # not exited. Leave the decision unrecorded until it has, so
+                    # neither a resume nor a redispatch can overlap it.
+                    continue
                 worker["last_approval_id"] = latest.get("approval_id")
-                if (
+                if alive:
+                    # The approval call this process is waiting on hands it the
+                    # decision, allow or deny. Nothing is started or failed here;
+                    # the parked-status branch below returns it to running.
+                    if supersede_worker_without_execution_authority(config, state, worker):
+                        preserve_worker_worktree_once("worker_superseded:execution_authority")
+                        terminate_worker_pid(worker.get("pid"))
+                        changed = True
+                        continue
+                    if worker.get("queue_event_id") and not queue_event_moved_from_worker(state, worker):
+                        record = queue_event_record(state, worker["queue_event_id"])
+                        if record.get("status") == "manual_pending":
+                            record["status"] = "started"
+                elif (
                     latest.get("decision") == "allow"
                     and provider_uses_claude_cli(config, worker.get("provider"))
                     and not queue_event_moved_from_worker(state, worker)
@@ -1569,8 +1587,6 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
                     # This poll's assignment check read the board when the tick began.
                     if supersede_worker_without_execution_authority(config, state, worker):
                         preserve_worker_worktree_once("worker_superseded:execution_authority")
-                        if alive:
-                            terminate_worker_pid(worker.get("pid"))
                         changed = True
                         continue
                     resumed = resume_claude_worker(config, worker, provider_report, approval=latest)
@@ -1593,7 +1609,7 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
                             },
                         )
                         continue
-                if latest.get("decision") == "deny":
+                if not alive and latest.get("decision") == "deny":
                     worker["status"] = "failed"
                     worker["last_event_at"] = utc_now()
                     write_activity_log(
