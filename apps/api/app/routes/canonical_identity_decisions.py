@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import logging
 from contextlib import contextmanager
 from datetime import datetime
 from typing import Annotated, Literal
@@ -29,6 +28,7 @@ from apps.api.app.routes.canonical_match_cases import (
 from apps.api.oday_api.security.dependencies import principal_from_headers
 from modules.listing.application.intake_authorization import (
     authorize_intake_action,
+    deferred_denials,
     mask_intake,
     native_intake_authorization_resource,
 )
@@ -329,56 +329,46 @@ def _identity_errors(request):
     from modules.listing.domain.intake_states import DenialCode, DomainValidationError
 
     sink = getattr(request.app.state, "audit_log", None)
-    denials = []
 
     class AccessAudit:
         def record(self, event):
-            if event.outcome == "deny":
-                denials.append(event)
-                return event
             try:
                 return sink.record(event)
             except Exception as exc:
                 raise CanonicalAuditUnavailable("CANONICAL_IDENTITY_AUTH_AUDIT_UNAVAILABLE") from exc
 
-    request.state.canonical_identity_access_audit = AccessAudit()
-    try:
+    # The graph unit commits or rolls back inside this block. A refused command's
+    # audit must not disappear in the business rollback that it caused.
+    with deferred_denials(AccessAudit()) as access_audit:
+        request.state.canonical_identity_access_audit = access_audit
         try:
-            with _http_errors():
-                yield
-        except IdentityDeliveryUnavailable as exc:
-            raise HTTPException(503, str(exc)) from exc
-        except NativeIntakeRequesterAuthorityUnavailable as exc:
-            raise HTTPException(503, "CANONICAL_IDENTITY_CURRENT_AUTHORITY_UNAVAILABLE") from exc
-        except PermissionError as exc:
-            raise HTTPException(403, str(exc)) from exc
-        except DomainValidationError as exc:
-            status = 403 if exc.code in {DenialCode.ROLE_DENIED, DenialCode.TENANT_SCOPE_DENIED, DenialCode.SELF_REVIEW_DENIED} else 409
-            raise HTTPException(status, exc.code.value) from exc
-    except HTTPException as exc:
-        principal = getattr(request.state, "canonical_identity_principal", None)
-        if exc.status_code in {401, 403} and not denials and principal is not None:
-            # Context and segregation denials occur outside the matrix helper.
-            identity = request.path_params.get("decision_id") or request.path_params.get("match_case_id")
-            action = Action.VIEW if request.method in {"GET", "HEAD"} else Action.UPDATE
-            kind = "identity_decision" if "decision_id" in request.path_params else "match_case"
-            denials.append(build_security_event(AccessRequest(principal, action,
-                ResourceDescriptor(type=kind, resource_id=str(identity), tenant_id=principal.tenant_id),
-                Environment(source_ip=request.client.host if request.client else None,
-                    attributes={"correlation_id": request.headers.get("x-correlation-id") or "unknown"})),
-                Decision.deny(str(exc.detail), policy_id="canonical_identity")))
-        raise
-    finally:
-        # The graph unit has now committed/rolled back. A refused command's
-        # audit must not disappear in the business rollback that it caused.
-        del request.state.canonical_identity_access_audit
-        for event in denials:
             try:
-                sink.record(event)
-            except Exception:
-                # Match the existing security boundary: audit failure remains
-                # observable and can never turn a refusal into an allow.
-                logging.getLogger(__name__).exception("Canonical identity denial audit failed")
+                with _http_errors():
+                    yield
+            except IdentityDeliveryUnavailable as exc:
+                raise HTTPException(503, str(exc)) from exc
+            except NativeIntakeRequesterAuthorityUnavailable as exc:
+                raise HTTPException(503, "CANONICAL_IDENTITY_CURRENT_AUTHORITY_UNAVAILABLE") from exc
+            except PermissionError as exc:
+                raise HTTPException(403, str(exc)) from exc
+            except DomainValidationError as exc:
+                status = 403 if exc.code in {DenialCode.ROLE_DENIED, DenialCode.TENANT_SCOPE_DENIED, DenialCode.SELF_REVIEW_DENIED} else 409
+                raise HTTPException(status, exc.code.value) from exc
+        except HTTPException as exc:
+            principal = getattr(request.state, "canonical_identity_principal", None)
+            if exc.status_code in {401, 403} and not access_audit.denials and principal is not None:
+                # Context and segregation denials occur outside the matrix helper.
+                identity = request.path_params.get("decision_id") or request.path_params.get("match_case_id")
+                action = Action.VIEW if request.method in {"GET", "HEAD"} else Action.UPDATE
+                kind = "identity_decision" if "decision_id" in request.path_params else "match_case"
+                access_audit.record(build_security_event(AccessRequest(principal, action,
+                    ResourceDescriptor(type=kind, resource_id=str(identity), tenant_id=principal.tenant_id),
+                    Environment(source_ip=request.client.host if request.client else None,
+                        attributes={"correlation_id": request.headers.get("x-correlation-id") or "unknown"})),
+                    Decision.deny(str(exc.detail), policy_id="canonical_identity")))
+            raise
+        finally:
+            del request.state.canonical_identity_access_audit
 
 
 def create_canonical_identity_decisions_router(store) -> APIRouter:

@@ -15,8 +15,10 @@ the HTTP boundary. They compose through apps.api.app.routes.operator.
 from __future__ import annotations
 
 import os
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from datetime import UTC, datetime
+from functools import partial
 from typing import Annotated, Any, Literal
 
 from fastapi import (
@@ -40,6 +42,7 @@ from modules.listing.application.intake_authorization import (
     authorize_intake_action,
     can_read_listing_photo_content,
     collection_rows_are_scope_projected,
+    deferred_denials,
     has_recorded_legal_hold,
     intake_resource_in_scope,
     mask_intake,
@@ -50,6 +53,7 @@ from modules.listing.application.intake_workflow_bootstrap import IntakeWorkflow
 from modules.listing.domain.intake_states import AssignmentState
 from modules.opsboard.application.network_listings import (
     NetworkListingConflict,
+    NetworkListingFlagReadFailed,
     NetworkListingGeocodeUnavailable,
     NetworkListingNotFound,
     NetworkListingPhotoUnavailable,
@@ -462,6 +466,21 @@ def create_network_listings_sub_router(
     def active_service(request: Request) -> Any:
         return resolve_service(request, service, service_resolver)
 
+    @contextmanager
+    def command_check(authorize: Callable[..., None]) -> Iterator[Callable[..., None]]:
+        """Yield the grant check a command repeats inside its own transaction.
+
+        Enclose the whole service call: the refusal is recorded once that
+        transaction has rolled back and released its locks.
+        """
+        with deferred_denials(audit_log) as audit:
+            check = partial(authorize, audit=audit)
+            try:
+                yield check
+            except NetworkListingFlagReadFailed as exc:
+                check(exc.record, flag_read_failed=True)
+                raise
+
     def visible_rows(principal: Principal, operator_role_id: str | None,
                      snap: dict[str, Any]) -> dict[str, Any]:
         """Keep the listing and intake rows this caller may see on the Radar."""
@@ -690,31 +709,33 @@ def create_network_listings_sub_router(
             if body.expectedActorSubjectId is not None and body.expectedActorSubjectId != actor.subject_id:
                 raise NetworkListingConflict("ACTOR_CONTEXT_CONFLICT")
 
-            def authorize_current(resource: dict[str, Any]) -> None:
+            def authorize_current(resource: dict[str, Any], *, audit: Any,
+                                  flag_read_failed: bool = False) -> None:
                 authorize_intake_action(
                     principal, "merge", resource=resource,
                     risk_acknowledged=body.riskAcknowledged,
                     risk_summary=body.riskSummary,
                     first_actor_id=resource.get("proposer") or resource.get("submitter"),
                     has_legal_hold=has_recorded_legal_hold(resource),
-                    operator_role_id=operator_role_id, audit_log=audit_log,
-                    correlation_id=x_correlation_id,
+                    operator_role_id=operator_role_id, audit_log=audit,
+                    correlation_id=x_correlation_id, flag_read_failed=flag_read_failed,
                 )
 
-            result = active_service(request).merge_listing(
-                source_listing_id=listing_id,
-                target_listing_id=body.targetListingId,
-                target_if_match=body.targetIfMatch,
-                reason=body.reason or "",
-                risk_summary=body.riskSummary,
-                risk_acknowledged=body.riskAcknowledged,
-                actor_role_id=actor.role_id,
-                actor_name=actor.subject_id,
-                idempotency_key=idempotency_key,
-                correlation_id=x_correlation_id,
-                if_match=if_match,
-                authorize_existing=authorize_current,
-            )
+            with command_check(authorize_current) as check:
+                result = active_service(request).merge_listing(
+                    source_listing_id=listing_id,
+                    target_listing_id=body.targetListingId,
+                    target_if_match=body.targetIfMatch,
+                    reason=body.reason or "",
+                    risk_summary=body.riskSummary,
+                    risk_acknowledged=body.riskAcknowledged,
+                    actor_role_id=actor.role_id,
+                    actor_name=actor.subject_id,
+                    idempotency_key=idempotency_key,
+                    correlation_id=x_correlation_id,
+                    if_match=if_match,
+                    authorize_existing=check,
+                )
 
             if "source" in result:
                 result["source"] = mask_listing(principal, result["source"])
@@ -758,26 +779,28 @@ def create_network_listings_sub_router(
             if body.expectedActorSubjectId is not None and body.expectedActorSubjectId != actor.subject_id:
                 raise NetworkListingConflict("ACTOR_CONTEXT_CONFLICT")
 
-            def authorize_current(resource: dict[str, Any]) -> None:
+            def authorize_current(resource: dict[str, Any], *, audit: Any,
+                                  flag_read_failed: bool = False) -> None:
                 # Archive has retention semantics distinct from intake cancel.
                 # Its hold/terminal guards run in the listing write owner.
                 authorize_intake_action(
                     principal, "archive", resource=resource,
                     has_legal_hold=has_recorded_legal_hold(resource),
-                    operator_role_id=operator_role_id, audit_log=audit_log,
-                    correlation_id=x_correlation_id,
+                    operator_role_id=operator_role_id, audit_log=audit,
+                    correlation_id=x_correlation_id, flag_read_failed=flag_read_failed,
                 )
 
-            result = active_service(request).archive_listing(
-                listing_id=listing_id,
-                reason=body.reason or "",
-                actor_role_id=actor.role_id,
-                actor_name=actor.subject_id,
-                idempotency_key=idempotency_key,
-                correlation_id=x_correlation_id,
-                if_match=if_match,
-                authorize_existing=authorize_current,
-            )
+            with command_check(authorize_current) as check:
+                result = active_service(request).archive_listing(
+                    listing_id=listing_id,
+                    reason=body.reason or "",
+                    actor_role_id=actor.role_id,
+                    actor_name=actor.subject_id,
+                    idempotency_key=idempotency_key,
+                    correlation_id=x_correlation_id,
+                    if_match=if_match,
+                    authorize_existing=check,
+                )
 
             if "listing" in result:
                 result["listing"] = mask_listing(principal, result["listing"])
@@ -843,22 +866,23 @@ def create_network_listings_sub_router(
 
             is_async = x_async_intake == "true"
 
-            result = active_service(request).submit_intake(
-                url=body.url,
-                heat_zone_id=body.heatZoneId,
-                actor_role_id=actor.role_id,
-                actor_name=actor.subject_id,
-                idempotency_key=idempotency_key,
-                correlation_id=x_correlation_id,
-                job_queue=job_queue,
-                async_intake=is_async,
-                tenant_id=actor.tenant_id,
-                authorize_existing=lambda intake: authorize_intake_action(
-                    principal, "view", resource=intake,
-                    operator_role_id=operator_role_id, audit_log=audit_log,
+            with deferred_denials(audit_log) as audit:
+                result = active_service(request).submit_intake(
+                    url=body.url,
+                    heat_zone_id=body.heatZoneId,
+                    actor_role_id=actor.role_id,
+                    actor_name=actor.subject_id,
+                    idempotency_key=idempotency_key,
                     correlation_id=x_correlation_id,
-                ),
-            )
+                    job_queue=job_queue,
+                    async_intake=is_async,
+                    tenant_id=actor.tenant_id,
+                    authorize_existing=lambda intake: authorize_intake_action(
+                        principal, "view", resource=intake,
+                        operator_role_id=operator_role_id, audit_log=audit,
+                        correlation_id=x_correlation_id,
+                    ),
+                )
             return mask_intake(principal, result)
         except IntakeWorkflowUnavailable as exc:
             raise HTTPException(503, "INTAKE_WORKFLOW_POLICY_UNAVAILABLE") from exc
@@ -1110,7 +1134,8 @@ def create_network_listings_sub_router(
             )
             actor = operator_actor(principal)
 
-            def authorize_existing(current: dict[str, Any]) -> None:
+            def authorize_existing(current: dict[str, Any], *, audit: Any = audit_log,
+                                   flag_read_failed: bool = False) -> None:
                 authorize_intake_action(
                     principal,
                     "correct",
@@ -1121,24 +1146,25 @@ def create_network_listings_sub_router(
                     is_identity_affecting=is_identity_affecting,
                     has_legal_hold=bool(current.get("hasLegalHold") or current.get("legalHold")),
                     operator_role_id=operator_role_id,
-                    audit_log=audit_log,
-                    correlation_id=x_correlation_id,
+                    audit_log=audit,
+                    correlation_id=x_correlation_id, flag_read_failed=flag_read_failed,
                 )
 
             authorize_existing(intake)
 
-            result = active_service(request).correct_intake(
-                intake_id=intake_id,
-                fields=body.fields,
-                reason=body.reason,
-                risk_summary=body.riskSummary,
-                risk_acknowledged=body.riskAcknowledged,
-                actor_role_id=actor.role_id,
-                actor_name=actor.subject_id,
-                idempotency_key=idempotency_key,
-                correlation_id=x_correlation_id,
-                authorize_existing=authorize_existing,
-            )
+            with command_check(authorize_existing) as check:
+                result = active_service(request).correct_intake(
+                    intake_id=intake_id,
+                    fields=body.fields,
+                    reason=body.reason,
+                    risk_summary=body.riskSummary,
+                    risk_acknowledged=body.riskAcknowledged,
+                    actor_role_id=actor.role_id,
+                    actor_name=actor.subject_id,
+                    idempotency_key=idempotency_key,
+                    correlation_id=x_correlation_id,
+                    authorize_existing=check,
+                )
             return mask_intake(principal, result)
         except NetworkListingWriteUnavailable as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -1173,7 +1199,8 @@ def create_network_listings_sub_router(
             intake = active_service(request).get_intake(intake_id)
             actor = operator_actor(principal)
 
-            def authorize_existing(current: dict[str, Any]) -> None:
+            def authorize_existing(current: dict[str, Any], *, audit: Any = audit_log,
+                                   flag_read_failed: bool = False) -> None:
                 authorize_intake_action(
                     principal,
                     "decide",
@@ -1183,26 +1210,27 @@ def create_network_listings_sub_router(
                     first_actor_id=current.get("proposer") or current.get("submitter"),
                     has_legal_hold=has_recorded_legal_hold(current),
                     operator_role_id=operator_role_id,
-                    audit_log=audit_log,
-                    correlation_id=x_correlation_id,
+                    audit_log=audit,
+                    correlation_id=x_correlation_id, flag_read_failed=flag_read_failed,
                 )
 
             authorize_existing(intake)
 
-            result = active_service(request).decide_intake(
-                intake_id=intake_id,
-                action=body.action,
-                reason=body.reason,
-                risk_summary=body.riskSummary,
-                risk_acknowledged=body.riskAcknowledged,
-                actor_role_id=actor.role_id,
-                actor_name=actor.subject_id,
-                idempotency_key=idempotency_key,
-                correlation_id=x_correlation_id,
-                target_listing_id=getattr(body, "targetListingId", None),
-                authorize_existing=authorize_existing,
-                if_match=if_match,
-            )
+            with command_check(authorize_existing) as check:
+                result = active_service(request).decide_intake(
+                    intake_id=intake_id,
+                    action=body.action,
+                    reason=body.reason,
+                    risk_summary=body.riskSummary,
+                    risk_acknowledged=body.riskAcknowledged,
+                    actor_role_id=actor.role_id,
+                    actor_name=actor.subject_id,
+                    idempotency_key=idempotency_key,
+                    correlation_id=x_correlation_id,
+                    target_listing_id=getattr(body, "targetListingId", None),
+                    authorize_existing=check,
+                    if_match=if_match,
+                )
             return mask_intake(principal, result)
         except NetworkListingWriteUnavailable as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -1236,29 +1264,31 @@ def create_network_listings_sub_router(
             intake = active_service(request).get_intake(intake_id)
             actor = operator_actor(principal)
 
-            def authorize_retry(current: dict[str, Any]) -> None:
+            def authorize_retry(current: dict[str, Any], *, audit: Any = audit_log,
+                                flag_read_failed: bool = False) -> None:
                 authorize_intake_action(
                     principal,
                     "reopen_quarantine" if current.get("stage") == "QUARANTINED" else "reopen_failed",
                     resource=current,
                     operator_role_id=operator_role_id,
-                    audit_log=audit_log,
-                    correlation_id=x_correlation_id,
+                    audit_log=audit,
+                    correlation_id=x_correlation_id, flag_read_failed=flag_read_failed,
                 )
 
             authorize_retry(intake)
 
             job_queue = getattr(request.app.state, "job_queue", None)
-            result = active_service(request).retry_intake(
-                intake_id=intake_id,
-                actor_role_id=actor.role_id,
-                actor_name=actor.subject_id,
-                correlation_id=x_correlation_id,
-                job_queue=job_queue,
-                tenant_id=actor.tenant_id,
-                idempotency_key=idempotency_key,
-                authorize_existing=authorize_retry,
-            )
+            with command_check(authorize_retry) as check:
+                result = active_service(request).retry_intake(
+                    intake_id=intake_id,
+                    actor_role_id=actor.role_id,
+                    actor_name=actor.subject_id,
+                    correlation_id=x_correlation_id,
+                    job_queue=job_queue,
+                    tenant_id=actor.tenant_id,
+                    idempotency_key=idempotency_key,
+                    authorize_existing=check,
+                )
             return mask_intake(principal, result)
         except IntakeWorkflowUnavailable as exc:
             raise HTTPException(503, "INTAKE_WORKFLOW_POLICY_UNAVAILABLE") from exc
@@ -1290,7 +1320,8 @@ def create_network_listings_sub_router(
             intake = active_service(request).get_intake(intake_id)
             actor = operator_actor(principal)
 
-            def authorize_existing(current: dict[str, Any]) -> None:
+            def authorize_existing(current: dict[str, Any], *, audit: Any = audit_log,
+                                   flag_read_failed: bool = False) -> None:
                 authorize_intake_action(
                     principal,
                     "promote",
@@ -1300,23 +1331,24 @@ def create_network_listings_sub_router(
                     first_actor_id=current.get("submitter"),
                     has_legal_hold=bool(current.get("hasLegalHold") or current.get("legalHold")),
                     operator_role_id=operator_role_id,
-                    audit_log=audit_log,
-                    correlation_id=x_correlation_id,
+                    audit_log=audit,
+                    correlation_id=x_correlation_id, flag_read_failed=flag_read_failed,
                 )
 
             authorize_existing(intake)
 
-            result = active_service(request).promote_intake(
-                intake_id=intake_id,
-                reason=body.reason,
-                risk_summary=body.riskSummary,
-                risk_acknowledged=body.riskAcknowledged,
-                actor_role_id=actor.role_id,
-                actor_name=actor.subject_id,
-                idempotency_key=idempotency_key,
-                correlation_id=x_correlation_id,
-                authorize_existing=authorize_existing,
-            )
+            with command_check(authorize_existing) as check:
+                result = active_service(request).promote_intake(
+                    intake_id=intake_id,
+                    reason=body.reason,
+                    risk_summary=body.riskSummary,
+                    risk_acknowledged=body.riskAcknowledged,
+                    actor_role_id=actor.role_id,
+                    actor_name=actor.subject_id,
+                    idempotency_key=idempotency_key,
+                    correlation_id=x_correlation_id,
+                    authorize_existing=check,
+                )
 
             if "listing" in result:
                 result["listing"] = mask_listing(principal, result["listing"])
