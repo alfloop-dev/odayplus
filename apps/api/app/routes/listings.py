@@ -1987,6 +1987,24 @@ else:
             except AssistedIntakePersistenceConflict as exc:
                 raise HTTPException(409, "VERSION_CONFLICT: Assisted Intake state changed in another replica") from exc
 
+        @contextmanager
+        def recheck_audit():
+            """Collect a grant rechecked under the row locks; audit its denial after rollback.
+
+            The flag owner updates its row, then takes the durable audit chain.
+            A command holding that chain when it reads the row for its cutover
+            check would deadlock with it. The attempt is therefore audited
+            before the locks, and only a later denial is added here.
+            """
+            recheck = InMemoryAuditLog()
+            try:
+                yield recheck
+            except HTTPException:
+                for event in recheck.list_events():
+                    if event.outcome == "deny":
+                        active_audit_log.record(event)
+                raise
+
         def linked_intake(value: dict[str, Any], store: Any = None) -> dict[str, Any] | None:
             intake_id = value.get("intake_id")
             return (active if store is None else store).intakes.get(intake_id) if intake_id else None
@@ -3571,64 +3589,76 @@ else:
             ),
         ) -> JobReceipt:
             active.refresh(tenant_id)
-            initial, _ = lookup_job(request, job_id, tenant_id)
+            initial, initial_score_repository = lookup_job(request, job_id, tenant_id)
             if initial is None:
                 raise HTTPException(404, "job not found")
             if not initial.get("intake_id"):
                 raise HTTPException(409, "DEPENDENCY_CONFLICT: retry job has no linked intake")
+            operator_role_id = get_operator_role_id(request)
+            correlation_id = request.headers.get("x-correlation-id") or request.headers.get("X-Correlation-Id")
+
+            def authorize_retry(principal: Principal, intake: dict[str, Any], audit: Any) -> None:
+                authorize_intake_action(
+                    principal,
+                    "reopen_failed",
+                    resource=intake_auth_resource(intake),
+                    operator_role_id=operator_role_id,
+                    audit_log=audit,
+                    correlation_id=correlation_id,
+                )
+
+            def authorize_retained(job: dict[str, Any], score_repository: Any, audit: Any,
+                                   ) -> tuple[Principal, dict[str, Any]]:
+                """Load the job's retained Intake and check the caller's current grant on it."""
+                if job.get("tenant_id") != tenant_id:
+                    raise HTTPException(403, "TENANT_SCOPE_DENIED")
+                principal = get_principal(request)
+                intake_id = job.get("intake_id")
+                intake = (
+                    V1IntakeRepositoryAdapter(active, request.app.state).get_listing_intake(intake_id)
+                    if intake_id
+                    else None
+                )
+                if intake is None:
+                    raise HTTPException(409, "DEPENDENCY_CONFLICT: retry job has no linked intake")
+                intake_tenant = intake.get("tenantId") or intake.get("scope", {}).get("tenant_id")
+                if intake_tenant != tenant_id:
+                    raise HTTPException(403, "TENANT_SCOPE_DENIED")
+                if score_repository is not None:
+                    intake = score_job_parent(request, job, tenant_id)
+                    # This is a candidate business job. Steward parser/matcher
+                    # authority does not independently authorize score replay.
+                    if not principal.has_role(Role.SITE_REVIEWER, Role.EXECUTIVE):
+                        raise HTTPException(403, "ROLE_DENIED")
+                authorize_retry(principal, intake, audit)
+                return principal, intake
+
             native = native_intake_owner(request, tenant_id, initial["intake_id"])
+            if native is None:
+                authorize_retained(initial, initial_score_repository, active_audit_log)
             unit = (native_workflow_unit(request, tenant_id, *native) if native is not None
                     else promotion_unit(tenant_id, initial["intake_id"], initial.get("promotion_decision_id")))
-            with unit as native_context:
+            with recheck_audit() as recheck, unit as native_context:
                 validate_idempotency_key(key)
                 job, score_repository = lookup_job(request, job_id, tenant_id)
                 if job is None:
                     raise HTTPException(404, "job not found")
 
-                if job.get("tenant_id") != tenant_id:
-                    raise HTTPException(403, "TENANT_SCOPE_DENIED")
                 if native_context is not None:
                     # Native score work is retried only through the same locked
                     # normalized SQL parent/decision and the original score owner.
+                    if job.get("tenant_id") != tenant_id:
+                        raise HTTPException(403, "TENANT_SCOPE_DENIED")
                     principal, state = native_context
                     if score_repository is None or job.get("intake_id") != initial["intake_id"]:
                         raise HTTPException(409, "SCORE_JOB_BINDING_CONFLICT")
                     intake = score_job_parent(request, job, tenant_id, state)
                     if not principal.has_role(Role.SITE_REVIEWER, Role.EXECUTIVE):
                         raise HTTPException(403, "ROLE_DENIED")
+                    authorize_retry(principal, intake, active_audit_log)
                 else:
-                    principal = get_principal(request)
+                    principal, intake = authorize_retained(job, score_repository, recheck)
                 actor_id = principal.subject_id
-
-                intake_id = job.get("intake_id")
-                if native_context is None:
-                    intake = (
-                        V1IntakeRepositoryAdapter(active, request.app.state).get_listing_intake(intake_id)
-                        if intake_id
-                        else None
-                    )
-                    if intake is None:
-                        raise HTTPException(409, "DEPENDENCY_CONFLICT: retry job has no linked intake")
-                    intake_tenant = intake.get("tenantId") or intake.get("scope", {}).get("tenant_id")
-                    if intake_tenant != tenant_id:
-                        raise HTTPException(403, "TENANT_SCOPE_DENIED")
-                    if score_repository is not None:
-                        intake = score_job_parent(request, job, tenant_id)
-                        # This is a candidate business job. Steward parser/matcher
-                        # authority does not independently authorize score replay.
-                        if not principal.has_role(Role.SITE_REVIEWER, Role.EXECUTIVE):
-                            raise HTTPException(403, "ROLE_DENIED")
-                operator_role_id = get_operator_role_id(request)
-                correlation_id = request.headers.get("x-correlation-id") or request.headers.get("X-Correlation-Id")
-
-                authorize_intake_action(
-                    principal,
-                    "reopen_failed",
-                    resource=intake_auth_resource(intake) if intake is not None else None,
-                    operator_role_id=operator_role_id,
-                    audit_log=active_audit_log,
-                    correlation_id=correlation_id,
-                )
 
                 def make() -> tuple[dict[str, Any], int]:
                     if score_repository is not None:
@@ -3929,7 +3959,11 @@ else:
                 response.status_code = 202
                 response.headers["Idempotency-Replayed"] = str(was_replayed).lower()
                 return native_promotion_receipt(response, val, tenant_id)
-            with promotion_unit(tenant_id, intake_id):
+            operator_role_id = get_operator_role_id(request)
+            correlation_id = request.headers.get("x-correlation-id") or request.headers.get("X-Correlation-Id")
+
+            def authorize_retained(audit: Any) -> tuple[Principal, Any, dict[str, Any]]:
+                """Load the retained Intake and check the caller's current grant on it."""
                 intake_repository = V1IntakeRepositoryAdapter(active, request.app.state)
                 current = intake_repository.get_listing_intake(intake_id)
                 if current is None:
@@ -3939,22 +3973,21 @@ else:
                     raise HTTPException(403, "TENANT_SCOPE_DENIED")
 
                 principal = get_principal(request)
-                operator_role_id = get_operator_role_id(request)
-                correlation_id = request.headers.get("x-correlation-id") or request.headers.get("X-Correlation-Id")
-
-                resource_for_auth = intake_auth_resource(current)
-
                 authorize_intake_action(
                     principal,
                     "promote",
-                    resource=resource_for_auth,
+                    resource=intake_auth_resource(current),
                     risk_acknowledged=body.risk_acknowledged,
                     risk_summary=body.reason,
                     operator_role_id=operator_role_id,
-                    audit_log=active_audit_log,
+                    audit_log=audit,
                     correlation_id=correlation_id,
                 )
+                return principal, intake_repository, current
 
+            authorize_retained(active_audit_log)
+            with recheck_audit() as recheck, promotion_unit(tenant_id, intake_id):
+                principal, intake_repository, current = authorize_retained(recheck)
                 actor_id = principal.subject_id
 
                 def make() -> tuple[dict[str, Any], int]:

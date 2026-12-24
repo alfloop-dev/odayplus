@@ -26,6 +26,7 @@ from modules.opsboard.application.network_listings import (
 )
 from shared.auth import Role
 from shared.auth.feature_flags import FeatureFlag, FlagScope, FlagScopeBinding
+from shared.infrastructure.persistence.audit_log import DurableAuditLog
 from shared.infrastructure.persistence.document_store import SqliteDocumentStore
 from shared.infrastructure.persistence.engine import SqliteEngine
 from shared.infrastructure.persistence.feature_flags import (
@@ -1059,8 +1060,12 @@ V1_COMMANDS = [
 V1_SOURCELESS = ["submit-batch", "commit-xlsx", "decide-match", "merge", "split", "unmerge"]
 
 
-def _v1_client(bundle, **state):
-    client = workflow._client(bundle)
+def _v1_client(bundle, *, audit_log=None, **state):
+    """The V1 router with the same-engine durable audit log that main.py gives it."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(workflow.listings, "create_assisted_intake_router", partial(
+            workflow.listings.create_assisted_intake_router, audit_log=audit_log or bundle.audit_log))
+        client = workflow._client(bundle)
     client.app.state.persistence_bundle = bundle
     client.app.state.operator_intake_repository = bundle.operator_intake_repository
     client.app.state.feature_flag_registry = bundle.feature_flag_registry
@@ -1504,6 +1509,143 @@ def test_v1_write_waits_for_uncommitted_activation_then_refuses(bridge_database,
         assert refused.status_code == 409, refused.text
         assert refused.json()["detail"].startswith(RETIRED)
         assert _business_rows(bundle.engine) == before
+    finally:
+        bundle.engine.close()
+        admin.engine.close()
+
+
+# These two load their case inside a longer unit of work than the other commands.
+V1_LOCKED_COMMANDS = {"request-promotion": "PENDING_REVIEW", "retry-job": "QUEUED"}
+
+
+def _access_events(bundle, since=()):
+    """Authorization access records, read through the verified durable chain."""
+    known = {event.event_id for event in since}
+    return [event for event in bundle.audit_log.list_events()
+            if event.event_type == "security.authorization" and event.event_id not in known]
+
+
+@live
+@pytest.mark.parametrize("command", V1_LOCKED_COMMANDS)
+def test_v1_command_and_flag_disable_finish_when_they_interleave(bridge_database, monkeypatch, command):
+    """The command reads the flag row while a disable holds it and still needs the audit chain."""
+    bundle, admin = _bundle(bridge_database, monkeypatch), _bundle(bridge_database, monkeypatch)
+    at_flag, row_held = Event(), Event()
+    writer, owner = bundle.feature_flag_registry, admin.feature_flag_registry
+    read_flag, put_flag = writer.is_enabled, owner.store.compare_and_put
+
+    def read_after_disable_holds_the_row(*args, **kwargs):
+        at_flag.set()
+        assert row_held.wait(30), "Synthetic disable coordination timed out"
+        return read_flag(*args, **kwargs)
+
+    def put_then_report(*args, **kwargs):
+        stored = put_flag(*args, **kwargs)
+        row_held.set()
+        return stored
+
+    try:
+        send = _v1_command(bridge_database, bundle, _v1_client(bundle), monkeypatch, command)
+        _store_flag(owner, source="synthetic.other-source")
+        before, version, seen = _business_rows(bundle.engine), owner.read_versioned()[1], _access_events(bundle)
+        with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=2) as pool:
+            patch.setattr(writer, "is_enabled", read_after_disable_holds_the_row)
+            patch.setattr(owner.store, "compare_and_put", put_then_report)
+            write = pool.submit(send)
+            assert at_flag.wait(30)
+            change = pool.submit(
+                owner.execute, "disable", KEY, actor="synthetic-admin", correlation_id="synthetic-disable",
+                audit_log=admin.audit_log, queue=admin.job_queue)
+            # Neither side may be aborted as a deadlock victim.
+            change.result(timeout=60)
+            accepted = write.result(timeout=60)
+        assert accepted.status_code == 202, accepted.text
+        assert accepted.json()["status"] == V1_LOCKED_COMMANDS[command]
+        flags, current = owner.read_versioned()
+        assert not flags[KEY].enabled and current == version + 1
+        assert [event.outcome for event in _access_events(bundle, seen)] == ["allow"]
+        assert len(bundle.audit_log.list_events(correlation_id="synthetic-disable")) == 1
+        changed = _business_rows(bundle.engine)
+        assert changed != before
+        replayed = send()
+        assert replayed.status_code == 202 and replayed.json() == accepted.json(), replayed.text
+        assert _business_rows(bundle.engine) == changed
+    finally:
+        row_held.set()
+        bundle.engine.close()
+        admin.engine.close()
+
+
+@live
+@pytest.mark.parametrize("command", V1_LOCKED_COMMANDS)
+def test_refused_v1_command_keeps_its_access_record_and_leaves_no_orphan_worm_object(
+    bridge_database, monkeypatch, command,
+):
+    bundle = _bundle(bridge_database, monkeypatch)
+    delivered = []
+    sink = SimpleNamespace(sink_id="synthetic-worm", write_audit_event=lambda event: delivered.append(event.event_id))
+    try:
+        client = _v1_client(bundle, audit_log=DurableAuditLog(bundle.engine, worm_sink=sink))
+        send = _v1_command(bridge_database, bundle, client, monkeypatch, command)
+        _store_flag(bundle.feature_flag_registry, source=_recorded_source(bundle))
+        before, seen = _business_rows(bundle.engine), _access_events(bundle)
+        delivered.clear()
+        refused = send()
+        assert refused.status_code == 409 and refused.json()["detail"].startswith(RETIRED), refused.text
+        (access,) = _access_events(bundle, seen)
+        assert access.outcome == "allow" and delivered == [access.event_id]
+        # Replay receipts are documents, so this also proves that none was reserved.
+        assert _business_rows(bundle.engine) == before
+    finally:
+        bundle.engine.close()
+
+
+@live
+@pytest.mark.parametrize("command", V1_LOCKED_COMMANDS)
+def test_v1_grant_lost_before_the_row_lock_is_denied_and_audited(bridge_database, monkeypatch, command):
+    """The access record written before the locks is never the authority for the write."""
+    bundle, admin = _bundle(bridge_database, monkeypatch), _bundle(bridge_database, monkeypatch)
+    pending = []
+
+    class MovesCaseAfterFirstRecord(DurableAuditLog):
+        def record(self, event):
+            recorded = super().record(event)
+            if pending:
+                pending.pop()()
+            return recorded
+
+    def move_to(zone):
+        store = admin.assisted_intake_store
+        with admin.engine.transaction():
+            # A command that already holds the row must fail here, not hang.
+            admin.engine.execute("SET LOCAL lock_timeout = '5s'")
+            store.refresh(TENANT)
+            with store.transaction():
+                (row,) = store.intakes.values()
+                row["scope"]["heat_zone_id"] = zone
+                row["version"] += 1
+                store.flush()
+
+    try:
+        client = _v1_client(bundle, audit_log=MovesCaseAfterFirstRecord(bundle.engine))
+        send = _v1_command(bridge_database, bundle, client, monkeypatch, command)
+        store = bundle.assisted_intake_store
+        store.refresh(TENANT)
+        (row,) = store.intakes.values()
+        if not row["scope"].get("heat_zone_id"):
+            move_to("synthetic-original-zone")
+            store.refresh(TENANT)
+            (row,) = store.intakes.values()
+        client.headers["x-heat-zone-ids"] = row["scope"]["heat_zone_id"]
+        seen = _access_events(bundle)
+        pending.append(partial(move_to, "synthetic-moved-zone"))
+        denied = send()
+        assert denied.status_code == 403 and denied.json()["detail"] == "SCOPE_DENIED", denied.text
+        assert not pending
+        assert [event.outcome for event in _access_events(bundle, seen)] == ["allow", "deny"]
+        store.refresh(TENANT)
+        assert not store.promotions and not store.replays
+        assert all(job["status"] == "FAILED" for job in store.jobs.values())
     finally:
         bundle.engine.close()
         admin.engine.close()

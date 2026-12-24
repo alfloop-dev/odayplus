@@ -591,6 +591,13 @@ own transaction, before the first change. When the retained documents hold no
 such row and the native SQL graph does, the native owner handles the command and
 this check does not apply.
 
+Keep this lock order: the flag row first, then the durable audit chain. Flag
+administration takes them in that order, and every V1 check locks the flag row
+even while the flag is off. `requestCandidatePromotion` and `retryJob` therefore
+write the access record before their transaction and check the grant again under
+the row locks. A grant lost in between is denied, and that denial is recorded
+after the rollback. A refused command keeps its access record.
+
 | V1 command | Row whose source is checked |
 |---|---|
 | `proposeCorrection`, `cancelIntake`, `quarantineIntake`, `reopenIntake`, `assignIntake` | The Intake |
