@@ -2293,7 +2293,24 @@ jobs:
           ODP_DEV_ADMIN_DENIED_OPERATOR_ROLE: ${{ vars.ODP_DEV_ADMIN_DENIED_OPERATOR_ROLE }}
           ODP_DEV_BOOTSTRAP_ADMIN_USERNAME: ${{ vars.ODP_DEV_BOOTSTRAP_ADMIN_USERNAME }}
           ODP_DEV_BOOTSTRAP_ADMIN_PASSWORD: ${{ secrets.ODP_DEV_BOOTSTRAP_ADMIN_PASSWORD }}
+          # Outside the checkout, so no artifact upload can reach it.
+          ODP_SCHEDULER_RECOVERY_DIR: ${{ runner.temp }}/cloud-scheduler-recovery-${{ github.run_id }}-${{ github.run_attempt }}
         run: ./product_ops/deployment/deploy_cloud_run_waji.sh
+
+      # DEV-FIX-6D87A6B140C433A0: on cancellation the runner sends SIGINT, then
+      # SIGTERM after 7.5s, to this job's step shell only, and kills that shell
+      # 2.5s later. The deploy script below it can be left paused mid-release or
+      # still running. This step stops it and finishes the trigger restore from
+      # the record of this same attempt. `always()` steps still run after a
+      # cancellation, for at most five minutes in total. It also retries a
+      # restore that failed, so it precedes the dev live read-back.
+      - name: Restore Cloud Scheduler triggers after an interrupted release
+        if: ${{ always() && inputs.environment != 'staging' && steps.live-deploy.outcome != 'success' && steps.live-deploy.outcome != 'skipped' }}
+        env:
+          ODP_SCHEDULER_RECOVERY_DIR: ${{ runner.temp }}/cloud-scheduler-recovery-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          source product_ops/deployment/cloud_run_release_traffic.sh
+          finalize_release_scheduler_triggers "${ODP_SCHEDULER_RECOVERY_DIR}"
 
       # The deploy script promotes traffic before its last live gate and its
       # EXIT trap only logs a failed traffic/scheduler restore, so a failed live

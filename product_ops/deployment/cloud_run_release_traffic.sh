@@ -851,6 +851,183 @@ restore_scheduler_trigger() {
   return 0
 }
 
+# DEV-FIX-6D87A6B140C433A0: a cancelled release must not leave the triggers
+# paused. The runner signals only the step's entry shell and force-kills it
+# after 10 seconds; the deploy script below it may be cut off mid-restore or
+# keep running as an orphan. The script therefore keeps a small record in
+# SCHEDULER_RECOVERY_DIR that a later step of the same run can finish from:
+#
+#   process         PID and kernel start time of the deploy script
+#   scheduler.json  the sanitized pre-release trigger snapshots
+#   worker.json     (cloud_scheduler_trigger.py recovery refuses secrets)
+#   migration-job   the migration Job while it may be running, else empty
+#   phase           absent: no trigger was touched; pausing: triggers may be
+#                   paused or retargeted; restored / committed: settled
+#
+# Each file is replaced atomically. Without a record directory this is a no-op.
+record_release_recovery() {
+  local name="$1" value="$2"
+  [ -n "${SCHEDULER_RECOVERY_DIR:-}" ] || return 0
+  printf '%s\n' "${value}" >"${SCHEDULER_RECOVERY_DIR}/${name}.tmp" || return 1
+  mv -f "${SCHEDULER_RECOVERY_DIR}/${name}.tmp" "${SCHEDULER_RECOVERY_DIR}/${name}" || return 1
+  return 0
+}
+
+# Kernel start time of a live process; empty when it is gone. Together with the
+# PID it names one process even if the PID is reused.
+release_process_start() {
+  awk '{ sub(/.*\) /, ""); if ($1 != "Z") print $20 }' "/proc/$1/stat" 2>/dev/null || true
+}
+
+start_release_recovery_record() {
+  if [ -e "${SCHEDULER_RECOVERY_DIR}/process" ]; then
+    echo "Error: ${SCHEDULER_RECOVERY_DIR} already holds the recovery record of another release attempt." >&2
+    return 1
+  fi
+  mkdir -p "${SCHEDULER_RECOVERY_DIR}" || return 1
+  chmod 700 "${SCHEDULER_RECOVERY_DIR}" || return 1
+  record_release_recovery process "$$ $(release_process_start "$$")"
+}
+
+# Runs before the first pause. The phase is written last, so a record that says
+# `pausing` always has its snapshots.
+arm_scheduler_recovery() {
+  cp "$1" "${SCHEDULER_RECOVERY_DIR}/scheduler.json" || return 1
+  cp "$2" "${SCHEDULER_RECOVERY_DIR}/worker.json" || return 1
+  record_release_recovery migration-job "" || return 1
+  record_release_recovery phase pausing || return 1
+  echo "Scheduler trigger recovery record: ${SCHEDULER_RECOVERY_DIR}" >&2
+}
+
+# Stopping the gcloud client does not stop its Cloud Run execution, so only the
+# execution list can say that the migration ended. Two idle reads, because an
+# execution requested just before the interruption can appear after the first.
+migration_job_idle() {
+  local job="$1" attempt names
+  for attempt in 1 2; do
+    if ! names="$(unfinished_job_executions "${job}")"; then
+      echo "Error: cannot read whether migration Job '${job}' is still running." >&2
+      return 1
+    fi
+    if [ -n "${names}" ]; then
+      echo "Error: migration Job '${job}' is still running: ${names//$'\n'/, }." >&2
+      return 1
+    fi
+    [ "${attempt}" -eq 2 ] || sleep 5
+  done
+  return 0
+}
+
+# Restore every trigger/snapshot pair, or hold the triggers PAUSED while the
+# migration may still be writing. The first argument is the migration Job when
+# this release started it and has not seen it finish, else empty. A trigger that
+# did not exist before the release is always removed: that enables nothing.
+restore_scheduler_triggers() {
+  local migration_job="$1" hold=false failed=0 index exists
+  shift
+  local pairs=("$@")
+  if [ -n "${migration_job}" ]; then
+    for ((index = 1; index < ${#pairs[@]}; index += 2)); do
+      exists="$(python3 "${ODP_SCHEDULER_HELPER}" exists --description="${pairs[index]}")" || exists=unknown
+      [ "${exists}" = "false" ] || hold=true
+    done
+    if [ "${hold}" = "true" ] && migration_job_idle "${migration_job}"; then
+      hold=false
+    fi
+  fi
+  for ((index = 0; index < ${#pairs[@]}; index += 2)); do
+    exists="$(python3 "${ODP_SCHEDULER_HELPER}" exists --description="${pairs[index + 1]}")" || exists=unknown
+    if [ "${hold}" = "false" ] || [ "${exists}" = "false" ]; then
+      restore_scheduler_trigger "${pairs[index]}" "${pairs[index + 1]}" || failed=1
+      continue
+    fi
+    failed=1
+    if pause_scheduler_trigger "${pairs[index]}"; then
+      # The record is deleted with the runner, so the log carries what to restore.
+      echo "Error: trigger '${pairs[index]}' is held PAUSED and needs manual recovery once migration Job '${migration_job}' has ended. Recorded state: $(python3 "${ODP_SCHEDULER_HELPER}" field --description="${pairs[index + 1]}" --field=state), target: $(python3 "${ODP_SCHEDULER_HELPER}" field --description="${pairs[index + 1]}" --field=httpTarget.uri)." >&2
+    else
+      echo "Error: trigger '${pairs[index]}' could not be confirmed PAUSED; check it now." >&2
+    fi
+  done
+  return "${failed}"
+}
+
+# Stop a deploy script that outlived its cancelled step. SIGTERM runs its own
+# EXIT handler, which also restores API/Web traffic. Bash runs that handler only
+# after its foreground command, so a command that is merely waiting (for example
+# `gcloud run jobs execute --wait`) is ended after a grace period. The bounds
+# leave room for a full restore inside GitHub's 5-minute cancellation limit.
+stop_release_process() {
+  local dir="$1" pid="" started="" children="" waited
+  local grace="${ODP_RELEASE_STOP_GRACE_SECONDS:-20}" limit="${ODP_RELEASE_STOP_LIMIT_SECONDS:-150}"
+  read -r pid started <"${dir}/process" || return 1
+  if [[ ! "${pid}" =~ ^[1-9][0-9]*$ ]] || [[ ! "${started}" =~ ^[0-9]+$ ]]; then
+    echo "Error: the release process record in ${dir} is unreadable." >&2
+    return 1
+  fi
+  [ "$(release_process_start "${pid}")" = "${started}" ] || return 0
+  echo "The deploy script (PID ${pid}) is still running; stopping it before any restore." >&2
+  children="$(pgrep -P "${pid}" || true)"
+  kill -TERM "${pid}" 2>/dev/null || true
+  for ((waited = 0; waited < limit; waited++)); do
+    [ "$(release_process_start "${pid}")" = "${started}" ] || return 0
+    if [ "${waited}" -eq "${grace}" ] && [ -n "${children}" ]; then
+      # shellcheck disable=SC2086 # one PID per word
+      kill -TERM ${children} 2>/dev/null || true
+    fi
+    sleep 1
+  done
+  echo "The deploy script did not finish its own recovery within ${limit}s; killing it." >&2
+  kill -KILL "${pid}" 2>/dev/null || true
+  sleep 1
+  if [ "$(release_process_start "${pid}")" = "${started}" ]; then
+    echo "Error: the deploy script (PID ${pid}) cannot be stopped; no trigger was changed by this step." >&2
+    return 1
+  fi
+  return 0
+}
+
+# The closing step of an interrupted or failed release. Safe to repeat: a
+# settled record is left alone, and an unsettled one restores to the same state.
+finalize_release_scheduler_triggers() {
+  local dir="$1" phase migration_job
+  local SCHEDULER_RECOVERY_DIR="${dir}"
+  if [ ! -e "${dir}/process" ]; then
+    echo "The deploy script never started; no trigger was changed."
+    return 0
+  fi
+  stop_release_process "${dir}" || return 1
+  if [ ! -e "${dir}/phase" ]; then
+    echo "The release stopped before pausing any trigger; nothing to restore."
+    return 0
+  fi
+  phase="$(cat "${dir}/phase")" || return 1
+  case "${phase}" in
+    committed)
+      echo "The release is committed; its triggers stay on the new release."
+      return 0
+      ;;
+    restored)
+      echo "The triggers were already restored to their recorded targets and states."
+      return 0
+      ;;
+    pausing) ;;
+    *)
+      echo "Error: unknown release recovery phase '${phase}'; restore the triggers manually." >&2
+      return 1
+      ;;
+  esac
+  migration_job="$(cat "${dir}/migration-job")" || return 1
+  echo "This step restores Cloud Scheduler triggers only; check API/Web traffic separately." >&2
+  if ! restore_scheduler_triggers "${migration_job}" \
+    "${SCHEDULER_SCHEDULE_NAME}" "${dir}/scheduler.json" \
+    "${WORKER_SCHEDULE_NAME}" "${dir}/worker.json"; then
+    echo "Error: Cloud Scheduler triggers '${SCHEDULER_SCHEDULE_NAME}' and '${WORKER_SCHEDULE_NAME}' need manual recovery; do not start another release first (it would record the paused state as the original)." >&2
+    return 1
+  fi
+  record_release_recovery phase restored
+}
+
 # ODP-DEV-EGRESS-READBACK-RECOVERY-001: read the VPC egress setting back from a
 # `gcloud run jobs describe --format=json` payload on stdin and print it in its
 # canonical v2 form. gcloud returns the v1 Job shape, where the setting lives in
