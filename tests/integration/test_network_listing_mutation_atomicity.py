@@ -7,7 +7,7 @@ producer-owned revision CAS, human acceptance, or production cloud delivery.
 
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from functools import partial
 from threading import Event
 from time import monotonic, sleep
@@ -26,6 +26,7 @@ from modules.opsboard.application.network_listings import (
 )
 from shared.auth import Role
 from shared.auth.feature_flags import FeatureFlag, FlagScope, FlagScopeBinding
+from shared.infrastructure.persistence.audit_log import DurableAuditLog
 from shared.infrastructure.persistence.document_store import SqliteDocumentStore
 from shared.infrastructure.persistence.engine import SqliteEngine
 from shared.infrastructure.persistence.feature_flags import (
@@ -44,7 +45,7 @@ from shared.infrastructure.persistence.repositories import (
     DurableListingRepository,
 )
 from shared.jobs.queue import JobDeliveryState, JobStatus, NonRetryableJobError
-from tests.intake_registry_fixture import APPROVER
+from tests.intake_registry_fixture import APPROVER, MANAGER, OWNER
 from tests.integration import test_operator_intake_workflow_postgresql as workflow
 from tests.integration.test_intake_registry_calendar_postgresql import _bundle
 from tests.integration.test_operator_intake_workflow_postgresql import (
@@ -1041,3 +1042,672 @@ def test_composition_that_never_passes_a_flag_owner_is_not_wired(listing_engine,
                                              seed_fixtures=False, tenant_id=TENANT, feature_flags=None)
     with pytest.raises(network_listings.NetworkListingWriteUnavailable, match=UNAVAILABLE):
         declared_missing._refuse_cut_over_write({"sourceId": source})
+
+
+# --- V1 workflow commands: the same check, on the same retained cases ---------
+#
+# ``apps/api/app/routes/listings.py`` writes these cases without going through
+# NetworkListingService commands. Every row below is synthetic, as above.
+
+HOLD = "Synthetic approved hold"
+LONG_REASON = "Synthetic governed identity reason"
+V1_COMMANDS = [
+    "correct", "correct-identity", "assign", "claim", "transfer", "complete", "pause", "resume", "cancel",
+    "quarantine", "reopen-failed", "reopen-quarantine", "review-identity", "reverse-identity", "retry-job",
+    "request-promotion", "review-promotion",
+]
+# These record no Intake, Listing or source, so no source binding can match them.
+V1_SOURCELESS = ["submit-batch", "commit-xlsx", "decide-match", "merge", "split", "unmerge"]
+
+
+def _v1_client(bundle, *, audit_log=None, **state):
+    """The V1 router with the same-engine durable audit log that main.py gives it."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(workflow.listings, "create_assisted_intake_router", partial(
+            workflow.listings.create_assisted_intake_router, audit_log=audit_log or bundle.audit_log))
+        client = workflow._client(bundle)
+    client.app.state.persistence_bundle = bundle
+    client.app.state.operator_intake_repository = bundle.operator_intake_repository
+    client.app.state.feature_flag_registry = bundle.feature_flag_registry
+    for name, value in state.items():
+        setattr(client.app.state, name, value)
+    return client
+
+
+def _v1_headers(actor, key, version):
+    roles = {APPROVER: "data_owner,site_reviewer,expansion_user"}.get(actor)
+    return {**_headers(actor, key=key), "If-Match": f'W/"{version}"', **({"x-roles": roles} if roles else {})}
+
+
+def _recorded_source(bundle):
+    """The source stored on the one prepared Intake; the promotion fixture records its own."""
+    store = bundle.assisted_intake_store
+    store.refresh(TENANT)
+    (row,) = store.intakes.values()
+    return row["source_id"]
+
+
+def _v1_command(database, bundle, client, monkeypatch, command):
+    """Prepare one retained case and return the pending command as a callable."""
+    if command.endswith("promotion"):
+        return _v1_promotion_command(database, bundle, client, monkeypatch, command)
+    if command in V1_SOURCELESS:
+        return _v1_sourceless_command(client, command)
+    record = _seed_historical_submission(bundle, f"https://rent.591.com.tw/synthetic-v1-{command}")
+    intake_id, store = record["id"], bundle.assisted_intake_store
+
+    def edit(state, **extra):
+        store.refresh(TENANT)
+        with store.transaction():
+            row = store.intakes[intake_id]
+            row.update({"state": state, "version": row["version"] + 1, **extra})
+            store.flush()
+
+    def call(method, path, version, actor=MANAGER, *, body, setup=None):
+        def send(key=f"synthetic-v1-{command}", **changes):
+            return client.request(method, f"/api/v1{path}", json={**body, **changes},
+                                  headers=_v1_headers(actor, key, version))
+        if setup is None:
+            return send
+        response = send(f"synthetic-v1-setup-{setup}")
+        assert response.status_code in {200, 201}, response.text
+        return response.json()
+
+    risk = {"reason": "Synthetic governed reason", "risk_acknowledged": True}
+    correction = {**risk, "field_path": "floor", "corrected_value": "2F"}
+    identity = {**risk, "field_path": "address_raw", "corrected_value": "Synthetic corrected address"}
+    if command == "correct":
+        return call("POST", f"/intakes/{intake_id}/corrections", 1, body=correction)
+    if command == "correct-identity":
+        edit("NEEDS_REVIEW")
+        return call("POST", f"/intakes/{intake_id}/corrections", 2, body=identity)
+    if command == "cancel":
+        return call("POST", f"/intakes/{intake_id}/actions/cancel", 1, body={"reason": "Synthetic cancel"})
+    if command == "quarantine":
+        edit("NEEDS_REVIEW")
+        return call("POST", f"/intakes/{intake_id}/actions/quarantine", 2, body=risk)
+    if command == "reopen-quarantine":
+        edit("QUARANTINED")
+        return call("POST", f"/intakes/{intake_id}/actions/reopen", 2, body=risk)
+    if command in {"reopen-failed", "retry-job"}:
+        job_id = str(uuid4())
+        edit("FAILED", job_id=job_id)
+        with store.transaction():
+            store.jobs[job_id] = {
+                "job_id": job_id, "intake_id": intake_id, "tenant_id": TENANT, "status": "FAILED",
+                "delivery_state": "DEAD_LETTER", "checkpoint": "PARSING", "attempt": 1, "version": 1,
+                "correlation_id": str(uuid4()),
+            }
+            store.flush()
+        if command == "retry-job":
+            return call("POST", f"/jobs/{job_id}/retry", 1, body={**risk, "checkpoint": "PARSING"})
+        return call("POST", f"/intakes/{intake_id}/actions/reopen", 2, body=risk)
+    if command == "review-identity":
+        edit("NEEDS_REVIEW")
+        proposed = call("POST", f"/intakes/{intake_id}/corrections", 2, body=identity, setup="propose")
+        return call("POST", f"/identity-decisions/{proposed['correction_id']}/actions/review", 1, APPROVER,
+                    body={**risk, "decision": "APPROVE"})
+    if command == "reverse-identity":
+        decision_id = str(uuid4())
+        store.refresh(TENANT)
+        with store.transaction():
+            store.decisions[decision_id] = {
+                "decision_id": decision_id, "status": "EXECUTED", "intake_id": intake_id, "tenant_id": TENANT,
+                "resource_versions": {}, "job_id": None, "audit_event_id": str(uuid4()),
+                "correlation_id": str(uuid4()), "version": 1, "proposer": MANAGER,
+            }
+            store.flush()
+        return call("POST", f"/identity-decisions/{decision_id}/actions/reverse", 1, APPROVER, body=risk)
+
+    store.refresh(TENANT)
+    row = store.intakes[intake_id]
+    assignment_id, sla_id = row["assignment_id"], row["sla_instance_id"]
+    due_at = store.assignments[assignment_id]["due_at"]
+    if command in {"pause", "resume"}:
+        pause = {"body": {"reason": HOLD, "expected_resume_at": "2026-10-13T03:00:00Z"}}
+        path = f"/sla-instances/{sla_id}/actions/"
+        if command == "pause":
+            return call("POST", path + "pause", 1, **pause)
+        paused = call("POST", path + "pause", 1, **pause, setup="pause")
+        frozen = datetime(2026, 10, 13, 2, tzinfo=UTC)
+        monkeypatch.setattr(workflow.listings, "datetime", type("LaterClock", (datetime,), {
+            "now": classmethod(lambda cls, tz=None: frozen.astimezone(tz or UTC))}))
+        return call("POST", path + "resume", paused["version"], body={"reason": "Synthetic resume"})
+    assign = {"body": {"owner_subject_id": OWNER, "owner_role": "expansion-staff", "due_at": due_at,
+                       "reason": "Synthetic assignment"}}
+    if command == "assign":
+        return call("PUT", f"/intakes/{intake_id}/assignment", 1, **assign)
+    assigned = call("PUT", f"/intakes/{intake_id}/assignment", 1, **assign, setup="assign")
+    path = f"/assignments/{assignment_id}/actions/"
+    claim = {"body": {"reason": "Synthetic claim"}}
+    if command == "claim":
+        return call("POST", path + "claim", assigned["version"], OWNER, **claim)
+    if command == "transfer":
+        return call("POST", path + "transfer", assigned["version"], OWNER, body={
+            "target_owner_subject_id": MANAGER, "target_owner_role": "site-reviewer",
+            "handoff_note": "Synthetic verified handoff", "due_at": due_at, "reason": "Synthetic transfer",
+        })
+    assert command == "complete"
+    claimed = call("POST", path + "claim", assigned["version"], OWNER, **claim, setup="claim")
+    store.refresh(TENANT)
+    call("POST", f"/intakes/{intake_id}/actions/cancel", store.intakes[intake_id]["version"],
+         body={"reason": "Synthetic cancel"}, setup="cancel")
+    return call("POST", path + "complete", claimed["version"], OWNER, body={"reason": "Synthetic completion"})
+
+
+def _v1_promotion_command(database, bundle, client, monkeypatch, command):
+    from tests.integration import test_operator_intake_promotion_postgresql as promotion
+
+    promotion.synthetic_score_signing_key.__wrapped__(monkeypatch)
+    record, _ = promotion._ready_admitted_intake(database, bundle, client)
+    if command == "request-promotion":
+        return lambda key="synthetic-v1-promote-request": promotion._request(client, record, key=key)
+    requested = promotion._request(client, record)
+    assert requested.status_code == 202, requested.text
+    return lambda key="synthetic-v1-promote-review": promotion._review(client, requested.json(), key=key)
+
+
+def _v1_sourceless_command(client, command):
+    listing_id, other_id = str(uuid4()), str(uuid4())
+    partition = {"target_property_id": None, "source_identity_edge_ids": [str(uuid4())]}
+    risk = {"reason": LONG_REASON, "risk_acknowledged": True}
+    path, body = {
+        # The submitted source stays a claim; it is never the row's recorded source.
+        "submit-batch": ("/intake-batches", {
+            "batch_id": str(uuid4()), "method": "MANUAL", "scope": {"tenant_id": TENANT},
+            "rows": [{"address_raw": "Synthetic batch address", "source_id": INTAKE_SOURCE}]}),
+        "commit-xlsx": ("/intake-batches/xlsx/commit", {
+            "batch_id": str(uuid4()), "scope": {"tenant_id": TENANT},
+            "rows": [{"address_raw": "Synthetic sheet address", "source_id": INTAKE_SOURCE, "_row_index": 2}]}),
+        "decide-match": (f"/match-cases/{uuid4()}/decisions", {**risk, "decision_type": "CREATE"}),
+        "merge": ("/identity/merge", {**risk, "source_property_ids": [listing_id], "target_property_id": other_id}),
+        "split": ("/identity/split", {**risk, "source_property_id": listing_id, "partitions": [partition, partition]}),
+        "unmerge": ("/identity/unmerge", {
+            **risk, "original_decision_id": other_id, "replacement_edges": [partition]}),
+    }[command]
+    return lambda key=f"synthetic-v1-{command}": client.post(
+        f"/api/v1{path}", json=body, headers=_v1_headers(APPROVER, key, 1))
+
+
+@live
+@pytest.mark.parametrize("command", V1_COMMANDS)
+def test_active_flag_refuses_v1_command_before_any_write_and_other_source_still_works(
+    bridge_database, monkeypatch, command,
+):
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        send = _v1_command(bridge_database, bundle, _v1_client(bundle), monkeypatch, command)
+        source = _recorded_source(bundle)
+        _store_flag(bundle.feature_flag_registry, source=source)
+        before = _business_rows(bundle.engine)
+        refused = send()
+        assert refused.status_code == 409, refused.text
+        assert refused.json()["detail"].startswith(RETIRED)
+        assert not any(secret in refused.text for secret in (KEY, source, "flag", "synthetic-owner"))
+        assert _business_rows(bundle.engine) == before
+        # No receipt was reserved: the same key succeeds once this unit is not cut over.
+        _store_flag(bundle.feature_flag_registry, source="synthetic.other-source")
+        accepted = send()
+        assert accepted.status_code < 300, accepted.text
+        changed = _business_rows(bundle.engine)
+        assert changed != before
+        # That completed command keeps its receipt after the source moves.
+        _store_flag(bundle.feature_flag_registry, source=source)
+        replayed = send()
+        assert replayed.status_code < 300 and replayed.json() == accepted.json(), replayed.text
+        assert _business_rows(bundle.engine) == changed
+    finally:
+        bundle.engine.close()
+
+
+@live
+@pytest.mark.parametrize("command", V1_SOURCELESS)
+def test_v1_command_without_a_recorded_source_follows_the_null_source_rule(
+    bridge_database, monkeypatch, command,
+):
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        send = _v1_command(bridge_database, bundle, _v1_client(bundle), monkeypatch, command)
+        _store_flag(bundle.feature_flag_registry)
+        accepted = send()
+        # A submitted source claim never selects a binding, in either direction.
+        assert accepted.status_code < 300, accepted.text
+        bundle.engine.execute("DELETE FROM durable_documents WHERE collection = ?", (COLLECTION,))
+        before = _business_rows(bundle.engine)
+        refused = send("synthetic-v1-unreadable-owner")
+        assert refused.status_code == 503 and refused.json()["detail"] == UNAVAILABLE, refused.text
+        assert send().json() == accepted.json()  # The receipt needs no rollout policy.
+        assert _business_rows(bundle.engine) == before
+    finally:
+        bundle.engine.close()
+
+
+@live
+@pytest.mark.parametrize("state", list(INACTIVE))
+def test_inactive_flag_states_keep_the_v1_result(bridge_database, monkeypatch, state):
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        send = _v1_command(bridge_database, bundle, _v1_client(bundle), monkeypatch, "cancel")
+        if INACTIVE[state] is not None:
+            _store_flag(bundle.feature_flag_registry, **INACTIVE[state])
+        response = send()
+        assert response.status_code == 200, response.text
+        assert response.json()["to_state"] == "CANCELLED" and response.json()["version_after"] == 2
+        store = bundle.assisted_intake_store
+        store.refresh(TENANT)
+        assert [audit["action"] for audit in store.workflow_audits.values()][-1:] == ["intake.cancel"]
+    finally:
+        bundle.engine.close()
+
+
+@live
+@pytest.mark.parametrize("fault", ["missing", "declared-unavailable", "other-engine", "corrupt", "uninitialized"])
+def test_unusable_flag_owner_refuses_v1_command_as_unavailable(bridge_database, monkeypatch, fault):
+    bundle = _bundle(bridge_database, monkeypatch)
+    replica = _bundle(bridge_database, monkeypatch) if fault == "other-engine" else None
+    try:
+        owner = {"missing": None, "declared-unavailable": UnavailableFeatureFlagRegistry(),
+                 "other-engine": getattr(replica, "feature_flag_registry", None),
+                 }.get(fault, bundle.feature_flag_registry)
+        client = _v1_client(bundle, feature_flag_registry=owner)
+        send = _v1_command(bridge_database, bundle, client, monkeypatch, "quarantine")
+        store = bundle.feature_flag_registry.store
+        if fault == "corrupt":
+            store.put(COLLECTION, DOCUMENT, {"schema_version": 1, "flags": {KEY: {"enabled": False}}})
+        elif fault == "uninitialized":
+            bundle.engine.execute("DELETE FROM durable_documents WHERE collection = ?", (COLLECTION,))
+        before = _business_rows(bundle.engine)
+        response = send()
+        assert response.status_code == 503, response.text
+        assert response.json()["detail"] == UNAVAILABLE
+        assert _business_rows(bundle.engine) == before
+    finally:
+        bundle.engine.close()
+        if replica is not None:
+            replica.engine.close()
+
+
+@live
+def test_v1_approval_also_refuses_when_only_the_target_listing_source_moved(bridge_database, monkeypatch):
+    """Approval rewrites the Listing, as an Operator revise decision does; a rejection does not."""
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        send = _v1_command(bridge_database, bundle, _v1_client(bundle), monkeypatch, "review-promotion")
+        listing = bundle.listing_repository_for_tenant(TENANT).list_listings()[0]
+        store = bundle.assisted_intake_store
+        store.refresh(TENANT)
+        with store.transaction():
+            (row,) = store.intakes.values()
+            row.update({"source_id": INTAKE_SOURCE, "version": row["version"] + 1})
+            store.flush()
+        assert listing.source_id != INTAKE_SOURCE
+        _store_flag(bundle.feature_flag_registry, source=listing.source_id)
+        before = _business_rows(bundle.engine)
+        refused = send()
+        assert refused.status_code == 409 and refused.json()["detail"].startswith(RETIRED), refused.text
+        assert _business_rows(bundle.engine) == before
+    finally:
+        bundle.engine.close()
+
+
+@live
+def test_v1_promotion_request_reads_the_source_of_a_pre_bridge_operator_document(bridge_database, monkeypatch):
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        client, intake_id = _v1_client(bundle), str(uuid4())
+        bundle.operator_intake_repository_for_tenant(TENANT).save_intake({
+            "id": intake_id, "tenantId": TENANT, "stage": "READY", "version": 1, "sourceId": INTAKE_SOURCE,
+            "submittedBy": MANAGER, "submitter": MANAGER, "matchResult": None, "auditEvents": [],
+        })
+
+        def request():
+            return client.post(f"/api/v1/intakes/{intake_id}/promotion-requests", json={
+                "target_format_code": "FORMAT-B", "reason": "Synthetic legacy request",
+                "gate_snapshot_sha256": "a" * 64, "risk_acknowledged": True,
+            }, headers=_v1_headers(MANAGER, "synthetic-v1-legacy-document", 1))
+
+        before = _business_rows(bundle.engine)
+        unfenced = request()
+        _store_flag(bundle.feature_flag_registry)
+        refused = request()
+        # Without the flag this unmatched row reaches, and fails, the original gate.
+        assert unfenced.status_code in {409, 422} and RETIRED not in unfenced.text
+        assert refused.status_code == 409 and refused.json()["detail"].startswith(RETIRED), refused.text
+        assert _business_rows(bundle.engine) == before
+    finally:
+        bundle.engine.close()
+
+
+@live
+def test_v1_score_retry_of_a_retained_case_is_refused(bridge_database, monkeypatch):
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        client = _v1_client(bundle)
+        reviewed = _v1_command(bridge_database, bundle, client, monkeypatch, "review-promotion")()
+        assert reviewed.status_code == 200, reviewed.text
+        job_id = reviewed.json()["site_score_job_id"]
+
+        def retry(key):
+            return client.post(f"/api/v1/jobs/{job_id}/retry", json={
+                "checkpoint": "SCORE_QUEUED", "reason": "Synthetic score retry", "risk_acknowledged": True,
+            }, headers=_v1_headers(MANAGER, key, 1))
+
+        before = _business_rows(bundle.engine)
+        unfenced = retry("synthetic-v1-score-retry")
+        _store_flag(bundle.feature_flag_registry, source=_recorded_source(bundle))
+        refused = retry("synthetic-v1-score-retry")
+        # A queued job is not retryable anyway; the cutover refusal comes first.
+        assert unfenced.status_code == 409 and not unfenced.json()["detail"].startswith(RETIRED)
+        assert refused.status_code == 409 and refused.json()["detail"].startswith(RETIRED), refused.text
+        assert _business_rows(bundle.engine) == before
+    finally:
+        bundle.engine.close()
+
+
+@live
+def test_v1_replay_keeps_authorization_and_payload_binding_after_the_source_moves(bridge_database, monkeypatch):
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        client = _v1_client(bundle)
+        send = _v1_command(bridge_database, bundle, client, monkeypatch, "correct")
+        first = send()
+        assert first.status_code == 201, first.text
+        _store_flag(bundle.feature_flag_registry)
+        before = _business_rows(bundle.engine)
+        replay = send()
+        assert replay.status_code == 201 and replay.json() == first.json()
+        assert replay.headers["idempotency-replayed"] == "true"
+        changed = send(corrected_value="3F")
+        assert changed.status_code == 409 and not changed.json()["detail"].startswith(RETIRED)
+        fresh = send("synthetic-v1-correct-new-key")
+        assert fresh.status_code == 409 and fresh.json()["detail"].startswith(RETIRED)
+        # A receipt never outlives the caller's current resource scope.
+        denied = client.post(f"/api/v1/intakes/{first.json()['intake_id']}/corrections", json={
+            "field_path": "floor", "corrected_value": "2F", "reason": "Synthetic governed reason",
+            "risk_acknowledged": True,
+        }, headers={**_headers(tenant=OTHER_TENANT, key="synthetic-v1-correct"), "If-Match": 'W/"1"'})
+        assert denied.status_code in {403, 404}, denied.text
+        assert _business_rows(bundle.engine) == before
+    finally:
+        bundle.engine.close()
+
+
+@live
+def test_retired_v1_url_creation_is_unchanged_by_the_flag(bridge_database, monkeypatch):
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        client = _v1_client(bundle)
+
+        def submit():
+            return client.post("/api/v1/intakes/url", json={
+                "original_url": "https://example.invalid/synthetic-retired", "scope": {"tenant_id": TENANT},
+            }, headers=_headers(key="synthetic-v1-retired-url"))
+
+        before = _business_rows(bundle.engine)
+        inactive = submit()
+        _store_flag(bundle.feature_flag_registry)
+        active = submit()
+        assert inactive.status_code == active.status_code == 422
+        assert inactive.json() == active.json() and "LEGACY_URL_CREATE_RETIRED" in active.text
+        assert _business_rows(bundle.engine) == before
+    finally:
+        bundle.engine.close()
+
+
+@live
+@pytest.mark.parametrize("command", ["quarantine", "cancel"])
+def test_flag_activation_waits_for_an_admitted_v1_write_to_commit(bridge_database, monkeypatch, command):
+    # Quarantine had no command transaction of its own before this check.
+    bundle, admin = _bundle(bridge_database, monkeypatch), _bundle(bridge_database, monkeypatch)
+    admitted, release = Event(), Event()
+    store = bundle.assisted_intake_store
+    original = store.flush
+
+    def hold_before_commit():
+        original()
+        admitted.set()
+        assert release.wait(60), "Synthetic writer coordination timed out"
+
+    try:
+        send = _v1_command(bridge_database, bundle, _v1_client(bundle), monkeypatch, command)
+        with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=2) as pool:
+            patch.setattr(store, "flush", hold_before_commit)
+            try:
+                write = pool.submit(send)
+                assert admitted.wait(30)
+                change = pool.submit(_store_flag, admin.feature_flag_registry)
+                _wait_for_blocked_statement(bridge_database, "UPDATE durable_documents SET data")
+                assert not change.done() and not write.done()
+            finally:
+                release.set()
+            assert write.result(timeout=20).status_code == 200
+            change.result(timeout=20)
+        before = _business_rows(bundle.engine)
+        refused = send("synthetic-v1-after-activation")
+        assert refused.status_code == 409 and refused.json()["detail"].startswith(RETIRED)
+        assert _business_rows(bundle.engine) == before
+    finally:
+        release.set()
+        bundle.engine.close()
+        admin.engine.close()
+
+
+@live
+@pytest.mark.parametrize("command", ["reopen-failed", "cancel", "request-promotion"])
+def test_v1_write_waits_for_uncommitted_activation_then_refuses(bridge_database, monkeypatch, command):
+    bundle, admin = _bundle(bridge_database, monkeypatch), _bundle(bridge_database, monkeypatch)
+    try:
+        send = _v1_command(bridge_database, bundle, _v1_client(bundle), monkeypatch, command)
+        before, source = _business_rows(bundle.engine), _recorded_source(bundle)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with admin.engine.transaction():
+                _store_flag(admin.feature_flag_registry, source=source)
+                write = pool.submit(send)
+                _wait_for_blocked_statement(bridge_database, "FOR SHARE")
+                assert not write.done()
+            refused = write.result(timeout=20)
+        assert refused.status_code == 409, refused.text
+        assert refused.json()["detail"].startswith(RETIRED)
+        assert _business_rows(bundle.engine) == before
+    finally:
+        bundle.engine.close()
+        admin.engine.close()
+
+
+# These two load their case inside a longer unit of work than the other commands.
+V1_LOCKED_COMMANDS = {"request-promotion": "PENDING_REVIEW", "retry-job": "QUEUED"}
+
+
+def _access_events(bundle, since=()):
+    """Authorization access records, read through the verified durable chain."""
+    known = {event.event_id for event in since}
+    return [event for event in bundle.audit_log.list_events()
+            if event.event_type == "security.authorization" and event.event_id not in known]
+
+
+@live
+@pytest.mark.parametrize("command", V1_LOCKED_COMMANDS)
+def test_v1_command_and_flag_disable_finish_when_they_interleave(bridge_database, monkeypatch, command):
+    """The command reads the flag row while a disable holds it and still needs the audit chain."""
+    bundle, admin = _bundle(bridge_database, monkeypatch), _bundle(bridge_database, monkeypatch)
+    at_flag, row_held = Event(), Event()
+    writer, owner = bundle.feature_flag_registry, admin.feature_flag_registry
+    read_flag, put_flag = writer.is_enabled, owner.store.compare_and_put
+
+    def read_after_disable_holds_the_row(*args, **kwargs):
+        at_flag.set()
+        assert row_held.wait(30), "Synthetic disable coordination timed out"
+        return read_flag(*args, **kwargs)
+
+    def put_then_report(*args, **kwargs):
+        stored = put_flag(*args, **kwargs)
+        row_held.set()
+        return stored
+
+    try:
+        send = _v1_command(bridge_database, bundle, _v1_client(bundle), monkeypatch, command)
+        _store_flag(owner, source="synthetic.other-source")
+        before, version, seen = _business_rows(bundle.engine), owner.read_versioned()[1], _access_events(bundle)
+        with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=2) as pool:
+            patch.setattr(writer, "is_enabled", read_after_disable_holds_the_row)
+            patch.setattr(owner.store, "compare_and_put", put_then_report)
+            write = pool.submit(send)
+            assert at_flag.wait(30)
+            change = pool.submit(
+                owner.execute, "disable", KEY, actor="synthetic-admin", correlation_id="synthetic-disable",
+                audit_log=admin.audit_log, queue=admin.job_queue)
+            # Neither side may be aborted as a deadlock victim.
+            change.result(timeout=60)
+            accepted = write.result(timeout=60)
+        assert accepted.status_code == 202, accepted.text
+        assert accepted.json()["status"] == V1_LOCKED_COMMANDS[command]
+        flags, current = owner.read_versioned()
+        assert not flags[KEY].enabled and current == version + 1
+        assert [event.outcome for event in _access_events(bundle, seen)] == ["allow"]
+        assert len(bundle.audit_log.list_events(correlation_id="synthetic-disable")) == 1
+        changed = _business_rows(bundle.engine)
+        assert changed != before
+        replayed = send()
+        assert replayed.status_code == 202 and replayed.json() == accepted.json(), replayed.text
+        assert _business_rows(bundle.engine) == changed
+    finally:
+        row_held.set()
+        bundle.engine.close()
+        admin.engine.close()
+
+
+@live
+@pytest.mark.parametrize("command", V1_LOCKED_COMMANDS)
+def test_refused_v1_command_keeps_its_access_record_and_leaves_no_orphan_worm_object(
+    bridge_database, monkeypatch, command,
+):
+    bundle = _bundle(bridge_database, monkeypatch)
+    delivered = []
+    sink = SimpleNamespace(sink_id="synthetic-worm", write_audit_event=lambda event: delivered.append(event.event_id))
+    try:
+        client = _v1_client(bundle, audit_log=DurableAuditLog(bundle.engine, worm_sink=sink))
+        send = _v1_command(bridge_database, bundle, client, monkeypatch, command)
+        _store_flag(bundle.feature_flag_registry, source=_recorded_source(bundle))
+        before, seen = _business_rows(bundle.engine), _access_events(bundle)
+        delivered.clear()
+        refused = send()
+        assert refused.status_code == 409 and refused.json()["detail"].startswith(RETIRED), refused.text
+        (access,) = _access_events(bundle, seen)
+        assert access.outcome == "allow" and delivered == [access.event_id]
+        # Replay receipts are documents, so this also proves that none was reserved.
+        assert _business_rows(bundle.engine) == before
+    finally:
+        bundle.engine.close()
+
+
+@live
+@pytest.mark.parametrize("command", V1_LOCKED_COMMANDS)
+def test_v1_grant_lost_before_the_row_lock_is_denied_and_audited(bridge_database, monkeypatch, command):
+    """The access record written before the locks is never the authority for the write."""
+    bundle, admin = _bundle(bridge_database, monkeypatch), _bundle(bridge_database, monkeypatch)
+    pending = []
+
+    class MovesCaseAfterFirstRecord(DurableAuditLog):
+        def record(self, event):
+            recorded = super().record(event)
+            if pending:
+                pending.pop()()
+            return recorded
+
+    def move_to(zone):
+        store = admin.assisted_intake_store
+        with admin.engine.transaction():
+            # A command that already holds the row must fail here, not hang.
+            admin.engine.execute("SET LOCAL lock_timeout = '5s'")
+            store.refresh(TENANT)
+            with store.transaction():
+                (row,) = store.intakes.values()
+                row["scope"]["heat_zone_id"] = zone
+                row["version"] += 1
+                store.flush()
+
+    try:
+        client = _v1_client(bundle, audit_log=MovesCaseAfterFirstRecord(bundle.engine))
+        send = _v1_command(bridge_database, bundle, client, monkeypatch, command)
+        store = bundle.assisted_intake_store
+        store.refresh(TENANT)
+        (row,) = store.intakes.values()
+        if not row["scope"].get("heat_zone_id"):
+            move_to("synthetic-original-zone")
+            store.refresh(TENANT)
+            (row,) = store.intakes.values()
+        client.headers["x-heat-zone-ids"] = row["scope"]["heat_zone_id"]
+        seen = _access_events(bundle)
+        pending.append(partial(move_to, "synthetic-moved-zone"))
+        denied = send()
+        assert denied.status_code == 403 and denied.json()["detail"] == "SCOPE_DENIED", denied.text
+        assert not pending
+        assert [event.outcome for event in _access_events(bundle, seen)] == ["allow", "deny"]
+        store.refresh(TENANT)
+        assert not store.promotions and not store.replays
+        assert all(job["status"] == "FAILED" for job in store.jobs.values())
+    finally:
+        bundle.engine.close()
+        admin.engine.close()
+
+
+@live
+def test_native_sql_promotion_ignores_the_legacy_write_flag(intake_db, tmp_path):
+    """The recorded native source is the active unit, yet its own owner keeps writing."""
+    from tests.integration import test_operator_intake_promotion_postgresql as promotion
+
+    bundle = promotion._native_bundle(intake_db, tmp_path / "synthetic-native-fence-worm")
+    try:
+        ids = promotion._seed_native_ready_intake(intake_db)
+        client = promotion._native_route_client(bundle)
+        registry = DurableFeatureFlagRegistry(SqliteDocumentStore(bundle.engine))
+        registry.initialize_defaults()
+        _store_flag(registry, source=ids["source_id"])
+        # Even an unusable owner is irrelevant to a row the native SQL graph owns.
+        for owner in (registry, UnavailableFeatureFlagRegistry()):
+            client.app.state.feature_flag_registry = owner
+            requested = client.post(
+                f"/api/v1/intakes/{ids['intake_id']}/promotion-requests", json=promotion._NATIVE_REQUEST_BODY,
+                headers=promotion._native_route_headers(MANAGER, "synthetic-native-fence-request", if_match='W/"3"'))
+            assert requested.status_code == 202, requested.text
+        counts = promotion._native_route_counts(intake_db)
+        assert counts["promotions"] == 1 and counts["shadow_docs"] == 0
+    finally:
+        bundle.engine.close()
+
+
+@live
+def test_native_sql_workflow_command_ignores_the_legacy_write_flag(bridge_database, monkeypatch):
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        client = _v1_client(bundle, feature_flag_registry=UnavailableFeatureFlagRegistry())
+        principal = {**_headers(key="synthetic-native-fence-create")}
+        created = client.post("/api/v1/canonical-intakes", headers=principal, json={
+            "intake_method": "MANUAL", "scope": {}, "reason": "Explicit synthetic native routing"})
+        assert created.status_code == 201, created.text
+        intake_id = created.json()["intake_id"]
+        with bridge_database.connect() as conn:
+            conn.execute("SELECT set_config('app.tenant_id', %s, true)", (TENANT,))
+            version, due_at = conn.execute(
+                "SELECT i.version, a.due_at FROM intake.intakes i JOIN workflow.assignments a USING (intake_id) "
+                "WHERE i.intake_id = %s", (intake_id,)).fetchone()
+        assigned = client.put(f"/api/v1/intakes/{intake_id}/assignment", json={
+            "owner_subject_id": OWNER, "owner_role": "expansion-staff", "due_at": due_at.isoformat(),
+            "reason": "Synthetic native assignment",
+        }, headers=_v1_headers(MANAGER, "synthetic-native-fence-assign", version))
+        assert assigned.status_code == 200, assigned.text
+        bundle.assisted_intake_store.refresh(TENANT)
+        assert intake_id not in bundle.assisted_intake_store.intakes
+        assert assigned.json()["assignment_id"] not in bundle.assisted_intake_store.assignments
+    finally:
+        bundle.engine.close()
+
+
+def test_production_app_publishes_the_flag_owner_the_v1_commands_read():
+    """main.py already exposes what the V1 commands need, so it needs no change."""
+    from apps.api.oday_api.main import create_app
+
+    state = create_app().state
+    assert state.feature_flag_registry is not None
+    assert state.persistence_bundle.feature_flag_registry is state.feature_flag_registry
+    assert state.job_queue is not None
