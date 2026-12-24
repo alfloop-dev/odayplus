@@ -88,6 +88,15 @@ def _runner_reports_failure(worker: dict[str, Any] | None) -> bool:
         return False
 
 
+def _approval_is_unused(approval: dict[str, Any]) -> bool:
+    """Return whether the queue still holds this allow open for its one use."""
+    return bool(
+        approval.get("decision") == "allow"
+        and approval.get("resume_override_active")
+        and not approval.get("resume_override_consumed_at")
+    )
+
+
 def _helper_worker_runtime_assignment_is_valid(
     config: dict[str, Any],
     worker: dict[str, Any],
@@ -1162,6 +1171,45 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
                 has_pending_approval=bool(pending_by_run.get(run_id)),
             ).verified
         )
+        decided = resolved_by_run.get(run_id)
+        if decided and not process_alive:
+            # The tick read the queue before this exit was seen. Nothing can use
+            # the approval any more, so read again what became of it.
+            decided[-1] = next(
+                (
+                    item
+                    for item in load_approval_state(config).get("history", [])
+                    if item.get("approval_id") == decided[-1].get("approval_id")
+                ),
+                decided[-1],
+            )
+            if (
+                worker.get("status") in {"running", "stalled"}
+                and _approval_is_unused(decided[-1])
+                and decided[-1].get("approval_id") != worker.get("last_approval_id")
+                and not pending_by_run.get(run_id)
+                and worker_supports_approval_resume(config, worker)
+                and not queue_event_moved_from_worker(state, worker)
+                and not (
+                    is_structured_successful_worker(worker)
+                    and successful_worker_exit_outcome(
+                        worker,
+                        task_map.get(str(worker.get("task_id") or ""), {}),
+                        terminal_statuses={
+                            str(value).lower()
+                            for value in ready_dispatch_settings(config).get(
+                                "worker_terminal_statuses", ["done", "review_approved"]
+                            )
+                        },
+                        local_handoff_verified=local_handoff_verified,
+                    )
+                    != "no_progress"
+                )
+            ):
+                # It was alive when the allow landed and exited without using
+                # it. Park it again so the verdict below resumes it once.
+                worker["status"] = "suspended_approval"
+                changed = True
         if not alive and str(worker.get("status") or "").lower() == "stalled":
             current_task = task_map.get(str(worker.get("task_id") or ""), {})
             terminal_statuses = {
@@ -1567,7 +1615,10 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
                     # exited, so the settlement below can neither overlap it nor
                     # lose the one resume the approval allows.
                     continue
-                worker["last_approval_id"] = latest.get("approval_id")
+                if not (alive and _approval_is_unused(latest)):
+                    # Recording an allow rules out resuming with it, so a live
+                    # worker that has not used its allow keeps it open.
+                    worker["last_approval_id"] = latest.get("approval_id")
                 if alive:
                     # The approval call this process is waiting on hands it the
                     # decision, allow or deny. Nothing is started or failed here;
@@ -1581,6 +1632,12 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
                         record = queue_event_record(state, worker["queue_event_id"])
                         if record.get("status") == "manual_pending":
                             record["status"] = "started"
+                elif latest.get("decision") == "allow" and latest.get("resume_override_consumed_at"):
+                    # The process used this allow before it exited. Settle the
+                    # exit like that of any other running worker.
+                    worker["status"] = "running"
+                    worker["deferred_action"] = None
+                    worker["deferred_tool_use"] = None
                 elif (
                     latest.get("decision") == "allow"
                     and provider_uses_claude_cli(config, worker.get("provider"))

@@ -358,9 +358,20 @@ class WorkerSettlementPathTests(unittest.TestCase):
         return self._worker(**fields)
 
     def _poll_approval(
-        self, decision: str | None, worker: dict | None = None, *, resume=None, **settlement
+        self,
+        decision: str | None,
+        worker: dict | None = None,
+        *,
+        resume=None,
+        used: bool = False,
+        used_during_poll: bool = False,
+        **settlement,
     ) -> tuple[dict, list[dict], mock.Mock]:
-        """Poll once with the run's approval pending (`None`) or decided."""
+        """Poll once with the run's approval pending (`None`) or decided.
+
+        `used` is the queue's own record that an allow was spent;
+        `used_during_poll` spends it after the tick has read the queue.
+        """
         approval = {
             "approval_id": self.APPROVAL_ID,
             "worker_run_id": "run-1",
@@ -369,6 +380,8 @@ class WorkerSettlementPathTests(unittest.TestCase):
             "tool_input": {"command": "docker ps"},
             "status": "resolved" if decision else "pending",
             "decision": decision,
+            "resume_override_active": decision == "allow",
+            "resume_override_consumed_at": "2026-12-24T00:00:00Z" if used else None,
         }
 
         def relaunch(_config, target, _report, *, approval):
@@ -380,8 +393,12 @@ class WorkerSettlementPathTests(unittest.TestCase):
             "pending": [] if decision else [approval],
             "history": [approval] if decision else [],
         }
+        later = approvals
+        if used_during_poll:
+            later = {"pending": [], "history": [{**approval, "resume_override_consumed_at": "2026-12-24T00:00:00Z"}]}
+        reads = itertools.chain([approvals], itertools.repeat(later))
         with (
-            mock.patch.object(supervisor, "load_approval_state", return_value=approvals),
+            mock.patch.object(supervisor, "load_approval_state", side_effect=lambda *_a, **_kw: next(reads)),
             mock.patch.object(supervisor, "provider_uses_claude_cli", return_value=True),
             mock.patch.object(supervisor, "resume_claude_worker", side_effect=resume or relaunch) as resumed,
         ):
@@ -400,12 +417,16 @@ class WorkerSettlementPathTests(unittest.TestCase):
                 self.assertEqual(state["queue"]["events"]["evt-1"]["status"], "manual_pending")
 
                 for poll in (1, 2, 3):
-                    state, entries, resume = self._poll_approval(decision, state=state, pid_alive=True)
+                    # The MCP server marks an allow used once it has answered with it.
+                    state, entries, resume = self._poll_approval(
+                        decision, state=state, pid_alive=True, used=decision == "allow" and poll > 1
+                    )
                     tracked = state["workers"]["run-1"]
                     resume.assert_not_called()
                     self.assertEqual(list(state["workers"]), ["run-1"], f"poll {poll}")
                     self.assertEqual((tracked["status"], tracked["pid"]), ("running", 999999), f"poll {poll}")
-                    self.assertEqual(tracked["last_approval_id"], self.APPROVAL_ID)
+                    # An allow stays open until the queue shows it was used.
+                    self.assertEqual(tracked.get("last_approval_id"), self.APPROVAL_ID if decision == "deny" else None)
                     self.assertIsNone(tracked["deferred_action"])
                     self.assertIsNone(tracked["deferred_tool_use"])
                     self.assertEqual(state["queue"]["events"]["evt-1"]["status"], "started", f"poll {poll}")
@@ -487,6 +508,81 @@ class WorkerSettlementPathTests(unittest.TestCase):
             resume.assert_not_called()
             self.assertEqual(state["workers"]["run-1"]["status"], "running")
             self.assertNotIn("worker_resumed", [entry["type"] for entry in entries])
+
+    def _continue_live_worker(self, **overrides) -> dict:
+        """Poll a worker that is alive when its allow lands and has not used it yet."""
+        worker = self._parked_worker(deferred_tool_use=None, **overrides)
+        state = None
+        for _poll in range(2):
+            state, _entries, resume = self._poll_approval("allow", worker, state=state, pid_alive=True)
+            resume.assert_not_called()
+            self.assertEqual(state["workers"]["run-1"]["status"], "running")
+        return state
+
+    def test_worker_that_exits_before_using_its_approval_is_resumed_once(self) -> None:
+        exits = {
+            "no exit record": {},
+            "failed runner": {"runner_status": "failed", "exit_code": 1},
+            "turn ended without progress": {"runner_status": "completed", "exit_code": 0},
+            "stalled first": {"status": "stalled"},
+        }
+        for name, exit_record in exits.items():
+            with self.subTest(name):
+                state = self._continue_live_worker()
+                state["workers"]["run-1"].update(exit_record)
+                state, entries, resume = self._poll_approval("allow", state=state, pid_alive=False)
+                resume.assert_called_once()
+                self.assertEqual(resume.call_args.kwargs["approval"]["approval_id"], self.APPROVAL_ID)
+                self.assertEqual(state["workers"]["run-1"]["last_approval_id"], self.APPROVAL_ID)
+                self.assertNotIn("worker_failed", [entry["type"] for entry in entries])
+                self.assertNotIn(state["queue"]["events"]["evt-1"]["status"], {"completed", "failed", "done"})
+
+                for pid_alive in (True, True, False, False):
+                    state, entries, resume = self._poll_approval("allow", state=state, pid_alive=pid_alive)
+                    resume.assert_not_called()
+                    # The resumed session's own exit is not a lost approval.
+                    self.assertNotIn("Approval state disappeared", str(entries))
+                self.assertEqual(state["workers"]["run-1"]["status"], "failed")
+
+    def test_worker_that_exits_without_execution_authority_keeps_no_claim_on_its_unused_approval(self) -> None:
+        state, _entries, resume = self._poll_approval(
+            "allow",
+            state=self._continue_live_worker(),
+            pid_alive=False,
+            later_status_doc=self.MOVED_STATUS,
+            assignment_matches=None,
+        )
+        resume.assert_not_called()
+        self.assertEqual(state["workers"]["run-1"]["status"], "superseded")
+
+    def test_finished_worker_is_not_resumed_for_an_unused_approval(self) -> None:
+        """Its task already moved on, so its exit is settled as the completion it is."""
+        state = self._continue_live_worker()
+        state["workers"]["run-1"].update(runner_status="completed", exit_code=0)
+        with mock.patch.object(supervisor, "successful_worker_exit_outcome", return_value="lifecycle_complete"):
+            state, _entries, resume = self._poll_approval("allow", state=state, pid_alive=False)
+        resume.assert_not_called()
+        self.assertEqual(state["workers"]["run-1"]["status"], "completed")
+
+    def test_used_approval_never_resumes_an_exited_worker(self) -> None:
+        """Whichever poll sees the exit first, a spent approval settles as an ordinary exit."""
+        for use in ("used", "used_during_poll"):
+            for name, start in (
+                ("exited while parked", None),
+                ("exited while running", self._continue_live_worker),
+            ):
+                with self.subTest(name, use=use):
+                    state = start() if start else None
+                    parked = self._parked_worker(deferred_tool_use=None)
+                    state, entries, resume = self._poll_approval(
+                        "allow", parked, state=state, pid_alive=False, **{use: True}
+                    )
+                    resume.assert_not_called()
+                    self.assertEqual(state["workers"]["run-1"]["status"], "failed")
+                    self.assertEqual(state["queue"]["events"]["evt-1"]["status"], "failed")
+                    self.assertNotIn("Approval state disappeared", str(entries))
+                    state, _entries, resume = self._poll_approval("allow", state=state, pid_alive=False, used=True)
+                    resume.assert_not_called()
 
     def test_exited_worker_without_execution_authority_is_not_resumed(self) -> None:
         state, _entries, resume = self._poll_approval(
