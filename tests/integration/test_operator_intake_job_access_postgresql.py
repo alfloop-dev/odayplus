@@ -3,7 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import replace
-from threading import Event
+from threading import Barrier, Event
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -30,15 +30,18 @@ from tests.integration.test_network_listing_mutation_atomicity import (
     _break_flag_owner,
     _business_rows,
     _refused_and_recorded_once,
+    _run_until_settled,
     _store_flag,
     _wait_for_blocked_statement,
 )
+from tests.integration.test_network_listing_mutation_atomicity import _client as _wired_operator
 from tests.integration.test_operator_intake_workflow_postgresql import (
     BASE,
     _client,
     _headers,
     _seed_historical_submission,
     _snapshot,
+    _synthetic_approved_policy,
     bridge_database,
 )
 
@@ -321,8 +324,10 @@ def _run_batch(bundle, job_id):
 
 def _retryable(bundle, client, kind):
     """A failed job that its owner may retry, and the source its rows record."""
-    if kind == "assisted":
+    if kind in {"assisted", "stopped"}:
         record = _failed_submission(bundle)
+        if kind == "stopped":
+            _edit_case(bundle, record["id"], state="SUBMITTED")
         return record["jobId"], bundle.assisted_intake_store.intakes[record["id"]]["source_id"]
     response = _submit_batch(client)
     assert response.status_code == 202, response.text
@@ -405,7 +410,7 @@ def test_unreadable_flag_owner_refuses_job_retry_and_batch_submission(bridge_dat
         bundle.engine.close()
 
 
-@pytest.mark.parametrize("command", ["submit", "retry-assisted", "retry-batch"])
+@pytest.mark.parametrize("command", ["submit", "retry-assisted", "retry-stopped", "retry-batch"])
 def test_job_command_waits_for_an_uncommitted_activation_then_refuses(bridge_database, monkeypatch, command):
     bundle, admin = _bundle(bridge_database, monkeypatch), _bundle(bridge_database, monkeypatch)
     try:
@@ -484,7 +489,7 @@ def test_flag_activation_waits_for_an_admitted_batch_to_commit(bridge_database, 
         admin.engine.close()
 
 
-@pytest.mark.parametrize("command", ["retry-assisted", "retry-batch", "submit", "execute"])
+@pytest.mark.parametrize("command", ["retry-assisted", "retry-stopped", "retry-batch", "submit", "execute"])
 def test_job_command_and_flag_disable_finish_when_they_interleave(bridge_database, monkeypatch, command):
     """The flag owner locks its row, then the audit chain; no command may hold them the other way."""
     bundle, admin = _bundle(bridge_database, monkeypatch), _bundle(bridge_database, monkeypatch)
@@ -527,7 +532,7 @@ def test_job_command_and_flag_disable_finish_when_they_interleave(bridge_databas
             assert write.result(timeout=60)
         assert not owner.read_versioned()[0][KEY].enabled
         assert len(bundle.audit_log.list_events(correlation_id="synthetic-disable")) == 1
-        if command == "retry-assisted":
+        if command in {"retry-assisted", "retry-stopped"}:
             assert [event.outcome for event in _access_events(bundle, seen)] == ["allow"]
     finally:
         row_held.set()
@@ -593,7 +598,9 @@ def test_unusable_flag_owner_job_refusal_is_recorded_once(bridge_database, monke
         print(command, fault, refused.status_code, refused.text)
         assert (refused.status_code, refused.json()["detail"]) == (503, UNAVAILABLE)
         assert _business_rows(bundle.engine) == before and not _retry_audits(bundle)
-        _refused_and_recorded_once(bundle, audit_log, seen, resource)
+        denial = _refused_and_recorded_once(bundle, audit_log, seen, resource)
+        # Queueing an existing job again changes it; only a submission creates one.
+        assert denial.action == ("create" if command == "submit" else "update")
     finally:
         bundle.engine.close()
 
@@ -641,3 +648,198 @@ def test_unwritable_retry_denial_keeps_the_refusal_and_is_logged(bridge_database
     finally:
         bundle.engine.close()
         admin.engine.close()
+
+
+# --- A case whose worker was stopped before it finished can be queued again ---
+#
+# The refused worker leaves the case in its last stage, so the bound durable
+# job decides whether the existing retry command may take it.
+
+IN_FLIGHT = ["SUBMITTED", "CHECKING_IDENTITY", "CHECKING_SOURCE_POLICY", "RETRIEVING", "PARSING", "MATCHING"]
+ENTRIES = ["operator", "generic"]
+
+
+def _edit_case(bundle, intake_id, **values):
+    store = bundle.assisted_intake_store
+    store.refresh(TENANT)
+    with store.transaction():
+        row = store.intakes[intake_id]
+        row["operator_presentation"].update(values.pop("presentation", {}))
+        row.update(values)
+        row["version"] += 1
+        store.flush()
+
+
+def _stopped_submission(bundle, monkeypatch, *, stage="SUBMITTED"):
+    """The real worker dead-letters the job because the source is cut over; the flag stays active."""
+    _synthetic_approved_policy(monkeypatch)
+    record = _seed_historical_submission(bundle, "https://example.invalid/stopped", linked_job=True)
+    if stage != "SUBMITTED":
+        _edit_case(bundle, record["id"], state=stage)
+    _store_flag(bundle.feature_flag_registry)
+    executions, job = _run_until_settled(bundle, record["jobId"])
+    assert (executions, job.status, job.delivery_state) == (1, JobStatus.FAILED, JobDeliveryState.DEAD_LETTER)
+    assert _snapshot(bundle)[0][record["id"]]["state"] == stage
+    return record
+
+
+def _requeue(entry, bundle, monkeypatch, record, **flags):
+    """Send the retry command through the Operator route or the generic job route."""
+    if entry == "operator":
+        client, path = _wired_operator(monkeypatch, bundle, **flags), f"{BASE}/intake/{record['id']}/retry"
+    else:
+        client = TestClient(create_app(persistence=replace(bundle, feature_flag_registry=None) if flags else bundle))
+        path = f"/api/v1/jobs/{record['jobId']}/retries"
+    return lambda key="synthetic-requeue", headers=None: client.post(path, json={}, headers=headers or _headers(key=key))
+
+
+def _let_the_worker_finish(monkeypatch):
+    """Synthetic retrieval and match, so the unchanged worker can reach its next stage offline."""
+    from types import SimpleNamespace
+
+    from modules.external_data.application import assisted_intake, source_snapshots
+    from modules.external_data.security import assisted_listing_retrieval
+
+    monkeypatch.setattr(source_snapshots, "build_source_snapshot_service",
+                        lambda *_: SimpleNamespace(create_snapshot=lambda **_: "synthetic-snapshot"))
+    monkeypatch.setattr(assisted_listing_retrieval, "RetrievalSecurityGate", lambda **_: SimpleNamespace(
+        fetch=lambda *_args, **_kwargs: SimpleNamespace(ok=True, body=b"{}")))
+    monkeypatch.setattr(assisted_intake, "parse_snapshot", lambda _: {
+        key: {"normalizedValue": value, "correctedValue": None}
+        for key, value in {"address": "Synthetic address", "rent": 10, "areaPing": 12}.items()})
+    monkeypatch.setattr(assisted_intake, "match_listing", lambda **_: assisted_intake.MatchResult(
+        outcome="NEW", confidence=1.0, target_listing_id=None, signals=(), summary="Synthetic new listing"))
+
+
+@pytest.mark.parametrize("stage", IN_FLIGHT)
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_stopped_case_is_requeued_once_the_flag_is_off_and_the_worker_continues(
+    bridge_database, monkeypatch, entry, stage,
+):
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        record = _stopped_submission(bundle, monkeypatch, stage=stage)
+        iid, job_id = record["id"], record["jobId"]
+        before = _business_rows(bundle.engine)
+        send = _requeue(entry, bundle, monkeypatch, record)
+        moved = send()
+        print(entry, stage, "while cut over", moved.status_code, moved.text)
+        assert moved.status_code == 409 and moved.json()["detail"].startswith(RETIRED)
+        assert _business_rows(bundle.engine) == before
+        _store_flag(bundle.feature_flag_registry, enabled=False)
+        # An unrelated colleague and another tenant are still refused as before.
+        stranger, foreign = send(headers=_headers(OWNER)), send(headers=_headers(tenant=str(uuid4())))
+        assert stranger.status_code == 403 and foreign.status_code == 404, (stranger.text, foreign.text)
+        assert _business_rows(bundle.engine) == before
+        accepted = send()
+        print(entry, stage, "flag off", accepted.status_code, accepted.text[:200])
+        assert accepted.status_code == (200 if entry == "operator" else 202)
+        job, case = bundle.job_queue.get(job_id), _snapshot(bundle)[0][iid]
+        assert (job.status, job.delivery_state, job.attempts, job.error_message) == (JobStatus.QUEUED, None, 0, None)
+        assert case["state"] == "SUBMITTED"
+        assert [event["action"] for event in case["operator_presentation"]["auditEvents"]] == ["intake.retry"]
+        # The same key returns its receipt and queues nothing again.
+        queued = _business_rows(bundle.engine)
+        repeated = send()
+        assert (repeated.status_code, repeated.json()) == (accepted.status_code, accepted.json())
+        other_key = send("synthetic-requeue-again")
+        assert (other_key.status_code, other_key.json()["detail"]) == (409, "INTAKE_JOB_NOT_RETRYABLE")
+        assert _business_rows(bundle.engine) == queued
+        _let_the_worker_finish(monkeypatch)
+        executions, job = _run_until_settled(bundle, job_id)
+        assert (executions, job.status) == (1, JobStatus.SUCCEEDED), job.error_message
+        assert _snapshot(bundle)[0][iid]["state"] == "READY"
+    finally:
+        bundle.engine.close()
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_stopped_case_keeps_everything_while_the_flag_owner_is_unusable(bridge_database, monkeypatch, entry):
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        record = _stopped_submission(bundle, monkeypatch)
+        senders = [_requeue(entry, bundle, monkeypatch, record, feature_flags=None)]  # No owner composed at all.
+        senders.append(_requeue(entry, bundle, monkeypatch, record))
+        for fault, send in zip(("missing", "uninitialized"), senders, strict=True):
+            _break_flag_owner(bundle, fault)
+            before = _business_rows(bundle.engine)
+            refused = send()
+            print(entry, fault, refused.status_code, refused.text)
+            assert (refused.status_code, refused.json()["detail"]) == (503, UNAVAILABLE)
+            assert _business_rows(bundle.engine) == before
+    finally:
+        bundle.engine.close()
+
+
+@pytest.mark.parametrize("stage", ["SUBMITTED", "RETRIEVING"])
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_unfinished_case_is_not_requeued_unless_its_own_job_failed_retryably(
+    bridge_database, monkeypatch, entry, stage,
+):
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        record = _stopped_submission(bundle, monkeypatch, stage=stage)
+        _store_flag(bundle.feature_flag_registry, enabled=False)
+        iid, job_id = record["id"], record["jobId"]
+        payload = bundle.job_queue.get(job_id).payload
+        send = _requeue(entry, bundle, monkeypatch, record)
+
+        def refused(label, expected):
+            before = _business_rows(bundle.engine)
+            response = send(f"synthetic-refused-{label}")
+            print(entry, stage, label, response.status_code, response.text)
+            assert (response.status_code, response.json()["detail"]) == expected
+            assert _business_rows(bundle.engine) == before
+
+        for state in (JobStatus.QUEUED, JobStatus.RUNNING, JobStatus.SUCCEEDED, JobStatus.CANCELLED,
+                      JobStatus.PARTIAL):
+            bundle.job_queue.update_status(job_id, state)
+            refused(state.value, (409, "INTAKE_JOB_NOT_RETRYABLE"))
+        # The job must name this tenant and this case, whatever the case says.
+        unbound = (422, "INTAKE_JOB_BINDING_REQUIRED") if entry == "operator" else (404, "job not found")
+        for name in ("intake_id", "tenant_id"):
+            bundle.job_queue.update_status(job_id, JobStatus.FAILED, payload={**payload, name: str(uuid4())})
+            refused(f"foreign-{name}", unbound)
+        bundle.job_queue.update_status(job_id, JobStatus.FAILED, payload=payload)
+        _edit_case(bundle, iid, presentation={"failure": {"code": "SYNTHETIC_PERMANENT", "retryable": False}})
+        refused("permanent", (409, "INTAKE_FAILURE_NOT_RETRYABLE"))
+        # Stages a person decided keep their own commands, even with a failed job.
+        _edit_case(bundle, iid, state="CANCELLED", presentation={"failure": None})
+        refused("cancelled", (409, f"intake {iid} is in stage CANCELLED and cannot be retried"))
+        if entry == "operator":
+            _edit_case(bundle, iid, state=stage, presentation={"jobId": None})
+            refused("no-job", (409, f"intake {iid} is in stage {stage} and cannot be retried"))
+    finally:
+        bundle.engine.close()
+
+
+@pytest.mark.parametrize("keys", [("same", "same"), ("first", "second")], ids=["same-key", "different-keys"])
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_concurrent_requeues_of_a_stopped_case_apply_once(bridge_database, monkeypatch, entry, keys):
+    bundle, replica = _bundle(bridge_database, monkeypatch), _bundle(bridge_database, monkeypatch)
+    try:
+        record = _stopped_submission(bundle, monkeypatch)
+        _store_flag(bundle.feature_flag_registry, enabled=False)
+        version = bundle.job_queue.get(record["jobId"]).version
+        senders = [_requeue(entry, owner, monkeypatch, record) for owner in (bundle, replica)]
+        start = Barrier(2)
+
+        def race(send, key):
+            start.wait(30)
+            return send(f"synthetic-race-{key}")
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            answers = [pending.result(timeout=60) for pending in
+                       [pool.submit(race, send, key) for send, key in zip(senders, keys, strict=True)]]
+        accepted = [answer for answer in answers if answer.status_code < 300]
+        print(entry, keys, [(answer.status_code, answer.text[:80]) for answer in answers])
+        if keys[0] == keys[1]:
+            assert len(accepted) == 2 and accepted[0].json() == accepted[1].json()
+        else:
+            assert len(accepted) == 1 and {answer.status_code for answer in answers} - {409} == {accepted[0].status_code}
+        job, case = bundle.job_queue.get(record["jobId"]), _snapshot(bundle)[0][record["id"]]
+        assert job.status == JobStatus.QUEUED and job.version == version + 1
+        assert len(case["operator_presentation"]["auditEvents"]) == 1
+    finally:
+        bundle.engine.close()
+        replica.engine.close()
