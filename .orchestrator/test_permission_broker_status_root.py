@@ -449,7 +449,7 @@ class McpStdioTransportTests(TwoRootFixture):
     reach an approver.
     """
 
-    def _start(self, *, wait_seconds: int = 60) -> subprocess.Popen:
+    def _start(self, *, wait_seconds: int = 60, workspace: Path | None = None) -> subprocess.Popen:
         config = self._config_for(self.live_root)
         config["providers"]["claude"]["broker"]["approval_wait_seconds"] = wait_seconds
         _write_json(self.live_root / ".orchestrator" / "config.json", config)
@@ -464,6 +464,8 @@ class McpStdioTransportTests(TwoRootFixture):
             "ORCH_TASK_ID": "MCP-STDIO-TEST",
             "ORCH_AGENT_ID": "claude_slot_1",
         }
+        if workspace is not None:
+            env["ORCH_WORKSPACE_PATH"] = str(workspace)
         server = subprocess.Popen(
             [sys.executable, str(MCP_ENTRYPOINT), "--config", ".orchestrator/config.json"],
             cwd=self.control_root,
@@ -542,6 +544,12 @@ class McpStdioTransportTests(TwoRootFixture):
             pending = self._live_queue()["pending"]
             if len(pending) >= count:
                 return pending
+            if not self.lines.empty():
+                unexpected = json.loads(self.lines.get_nowait())
+                self.fail(
+                    f"MCP server answered before creating a pending approval: "
+                    f"reply={unexpected!r}, pending={pending!r}"
+                )
             time.sleep(0.05)
         self.fail(f"no pending approval reached the authoritative queue within {MCP_REPLY_SECONDS}s")
 
@@ -567,8 +575,8 @@ class McpStdioTransportTests(TwoRootFixture):
         self.assertEqual(listed["id"], "list-1")
         self.assertEqual([tool["name"] for tool in listed["result"]["tools"]], ["approval_prompt"])
 
-        safe_input = {"command": "git status", "description": "狀態"}
-        self._ask(server, 2, safe_input)
+        safe_input = {"file_path": str(self.control_root / "README.md"), "note": "狀態"}
+        self._ask(server, 2, safe_input, tool_name="Read")
         self.assertEqual(self._verdict(2), {"behavior": "allow", "updatedInput": safe_input})
 
         server.stdin.close()
@@ -625,6 +633,125 @@ class McpStdioTransportTests(TwoRootFixture):
         self.assertEqual(self._verdict(1), {"behavior": "deny", "message": "Approval timed out"})
         self._ask(server, 2, {"file_path": str(self.live_root / "outside.txt"), "content": "x"}, "Write")
         self.assertEqual(self._verdict(2)["behavior"], "deny")
+
+    def test_escalated_git_push_creates_pending_approval_and_allows_once(self) -> None:
+        control_queue = self.control_root / ".orchestrator" / "approval-queue.json"
+        control_before = control_queue.read_bytes()
+        _write_json(
+            self.live_root / ".claude" / "settings.local.json",
+            {"permissions": {"allow": [], "ask": ["Bash(git push *)"]}},
+        )
+        push_input = {
+            "command": "git push origin 68185e665500f73c285f94aa2be16678f0302359:refs/heads/fix/reread-tooling-test"
+        }
+        server = self._start()
+        self._ask(server, 1, push_input)
+        (pending,) = self._wait_pending()
+        self.assertEqual(pending["worker_run_id"], MCP_RUN_ID)
+        self.assertEqual(pending["tool_use_id"], "toolu_1")
+        self.assertEqual(pending["tool_name"], "Bash")
+        self.assertEqual(pending["tool_input_signature"], approval_tool_input_signature(push_input))
+        self.assertEqual(control_queue.read_bytes(), control_before)
+        self.assertTrue(self.lines.empty(), "nothing may be answered before a decision exists")
+
+        self._resolve_live(pending["approval_id"], "allow", "exact push only")
+        self.assertEqual(self._verdict(1), {"behavior": "allow", "updatedInput": push_input})
+        self.assertEqual(self._live_queue()["pending"], [])
+        self.assertTrue(self._live_queue()["history"][-1]["resume_override_consumed_at"])
+        live_perms = self._live_settings()["permissions"]
+        self.assertEqual(live_perms["allow"], [])
+        self.assertIn("Bash(git push *)", live_perms["ask"])
+
+        # Re-sending the exact same command must require a fresh approval.
+        self._ask(server, 2, push_input)
+        (again,) = self._wait_pending()
+        self.assertNotEqual(again["approval_id"], pending["approval_id"])
+        self.assertTrue(self.lines.empty())
+        self._resolve_live(again["approval_id"], "deny", "not again")
+        self.assertEqual(self._verdict(2), {"behavior": "deny", "message": "not again"})
+
+    def test_escalated_unlisted_and_chained_bash_commands_require_approval(self) -> None:
+        _write_json(
+            self.live_root / ".claude" / "settings.local.json",
+            {"permissions": {"allow": [], "ask": []}},
+        )
+        server = self._start()
+        cases = [
+            (1, "unlisted", {"command": "custom-unlisted-tool --apply"}, "deny", "unlisted command denied"),
+            (
+                2,
+                "and_chained",
+                {"command": 'date && git push origin feature-branch && echo "push exit=$?"'},
+                "allow",
+                "chained push allowed once",
+            ),
+            (
+                3,
+                "semicolon_chained",
+                {"command": "echo start; git push origin feature-branch"},
+                "deny",
+                "chained command denied",
+            ),
+        ]
+        for request_id, label, tool_input, decision, note in cases:
+            with self.subTest(case=label):
+                self._ask(server, request_id, tool_input)
+                (pending,) = self._wait_pending()
+                self.assertEqual(pending["tool_name"], "Bash")
+                self.assertEqual(pending["tool_use_id"], f"toolu_{request_id}")
+                self.assertEqual(pending["tool_input_signature"], approval_tool_input_signature(tool_input))
+                self.assertTrue(self.lines.empty(), "nothing may be answered before a decision exists")
+                self._resolve_live(pending["approval_id"], decision, note)
+                if decision == "allow":
+                    self.assertEqual(self._verdict(request_id), {"behavior": "allow", "updatedInput": tool_input})
+                    self.assertTrue(self._live_queue()["history"][-1]["resume_override_consumed_at"])
+                    self.assertEqual(self._live_settings()["permissions"]["allow"], [])
+                else:
+                    self.assertEqual(self._verdict(request_id), {"behavior": "deny", "message": note})
+                self.assertEqual(self._live_queue()["pending"], [])
+
+    def test_escalated_bash_timeout_returns_deny_after_creating_pending_approval(self) -> None:
+        server = self._start(wait_seconds=1)
+        push_input = {"command": "git push origin feature-branch"}
+        self._ask(server, 1, push_input)
+        (pending,) = self._wait_pending()
+        self.assertEqual(pending["tool_name"], "Bash")
+        self.assertEqual(pending["tool_input_signature"], approval_tool_input_signature(push_input))
+        self.assertEqual(self._verdict(1), {"behavior": "deny", "message": "Approval timed out"})
+
+    def test_broker_policy_deny_rejects_immediately_without_creating_pending_approval(self) -> None:
+        worktree = Path(self.tmpdir.name) / "worker-worktree"
+        worktree.mkdir()
+        server = self._start(workspace=worktree)
+        self._ask(server, 1, {"command": "git push --force origin feature-branch"}, tool_name="Bash")
+        self.assertEqual(self._verdict(1)["behavior"], "deny")
+        self.assertEqual(self._live_queue()["pending"], [])
+
+        self._ask(
+            server,
+            2,
+            {"file_path": str(self.live_root / "outside.txt"), "content": "x"},
+            tool_name="Write",
+        )
+        self.assertEqual(self._verdict(2)["behavior"], "deny")
+        self.assertEqual(self._live_queue()["pending"], [])
+
+    def test_read_only_tools_and_in_workspace_edits_keep_auto_allowing(self) -> None:
+        worktree = Path(self.tmpdir.name) / "worker-worktree"
+        worktree.mkdir()
+        server = self._start(workspace=worktree)
+        cases = [
+            (1, "Read", {"file_path": str(worktree / "README.md")}),
+            (2, "Grep", {"pattern": "approval_prompt", "path": str(worktree)}),
+            (3, "Glob", {"pattern": "**/*.py", "path": str(worktree)}),
+            (4, "Edit", {"file_path": str(worktree / "notes.md"), "old_string": "a", "new_string": "b"}),
+            (5, "Write", {"file_path": str(worktree / "docs" / "out.md"), "content": "ok"}),
+        ]
+        for request_id, tool_name, tool_input in cases:
+            with self.subTest(tool_name=tool_name):
+                self._ask(server, request_id, tool_input, tool_name=tool_name)
+                self.assertEqual(self._verdict(request_id), {"behavior": "allow", "updatedInput": tool_input})
+                self.assertEqual(self._live_queue()["pending"], [])
 
 
 if __name__ == "__main__":
