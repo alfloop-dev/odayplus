@@ -48,6 +48,23 @@ needs `actions: write` only in the dispatch job; no personal token or per-candid
 human signoff is needed. The initial automated profile is `dev-admin`: missing
 models remain unavailable and full product/production readiness is not claimed.
 
+A merge into `dev` while a release is running supersedes that release's candidate.
+Four checkpoints re-read the `dev` tip (preflight, predecessor discovery,
+admission and the last check before mutation), and the next one to run stops with:
+
+```text
+Automatic dev release refused: Candidate was superseded; the newer dev CI owns the next release.
+```
+
+The failed step can therefore be named
+`Discover the last successfully deployed dev manifest` although the predecessor
+lookup never ran.
+Read the refusal line in that step's log, not the step name: this refusal does
+not mean the predecessor is missing or that live `dev` changed. Do not rerun the
+old run, which would be refused again; the CI of the newest `dev` commit owns the
+next release. For a release to complete, no new merge may land on `dev` between
+its push and the last check before mutation.
+
 Automatic and manual dev deployments share one concurrency lane and never cancel
 an active migration. Manual and automatic builds of one release SHA share one
 immutable publication lane, so the second entrance reuses the signed images the

@@ -157,13 +157,78 @@ DENY_BASH_PATTERNS = [
     # unguarded route to it. Deny the capability rather than one spelling of it.
     re.compile(r"^gh pr close(\s|$)"),
     re.compile(r"^gh pr(?:\s|$).*?--delete-branch(?:\s|$)"),
-    re.compile(r"^gh api(?:\s|$).*?(?:-X\s+DELETE|--method\s+DELETE)(?:\s|$)"),
+    re.compile(r"^gh api(?:\s|$).*?(?:-X\s*DELETE|--method[\s=]\s*DELETE)(?:\s|$)"),
     re.compile(r"^gh repo delete(\s|$)"),
     re.compile(r"^gh release delete(\s|$)"),
     re.compile(r"^sudo(\s|$)"),
     re.compile(r"^rm -rf /\*?$"),
     re.compile(r"^chmod 777(\s|$)"),
 ]
+
+# A push that lands here starts CI/CD or changes what other tasks build on.
+# dev/main/master match delivery_toolchain/git/worker_commit.py.
+PROTECTED_PUSH_BRANCHES = {"dev", "main", "master", "seed-dev-data-backfill"}
+GIT_PUSH_DENIED_FLAGS = {
+    "--force",
+    "--force-with-lease",
+    "--mirror",
+    "--delete",
+    "--all",
+    "--branches",
+    "--tags",
+    "--prune",
+    "--atomic",
+}
+GIT_PUSH_VALUE_FLAGS = {"-o", "--push-option", "--receive-pack", "--exec", "--repo"}
+GIT_GLOBAL_VALUE_FLAGS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env"}
+GH_REPO_FLAGS = {"-R", "--repo"}
+GH_API_HIGH_IMPACT = re.compile(
+    r"/dispatches\b|/merges?$|/rerun|/git/refs\b|mergePullRequest|enablePullRequestAutoMerge|enqueuePullRequest"
+)
+GH_API_WRITE_FLAG = re.compile(r"^(?:-X|--method|-f|-F|--field|--raw-field|--input)")
+GCLOUD_VALUE_FLAGS = {
+    "--project",
+    "--region",
+    "--zone",
+    "--location",
+    "--account",
+    "--configuration",
+    "--format",
+    "--filter",
+    "--impersonate-service-account",
+    "--verbosity",
+}
+# gcloud has too many mutating verbs to list, so the read-only ones are listed
+# and the first verb decides: `services delete list` is a delete.
+GCLOUD_READ_VERB = re.compile(
+    r"^(?:(?:list|describe|get|print|search|read)(?:-[a-z-]+)?|tail|log|info|version|help|access|ls|cat|du|hash)$"
+)
+GCLOUD_CHANGE_VERB = re.compile(
+    r"^(?:deploy|submit|create|delete|update|set|unset|add|remove|execute|run|patch|replace|import|export|restore"
+    r"|enable|disable|start|stop|restart|resume|pause|cancel|cp|mv|rm|rsync|publish|pull|call|ssh|scp)(?:-[a-z-]+)?$"
+)
+
+SHELL_PLAIN_TEXT = re.compile(r"[^\\$`\"'#<>&;|()\s]+")
+SHELL_DOUBLE_QUOTED_TEXT = re.compile(r"[^\\$`\"]+")
+SHELL_REDIRECT = re.compile(r"&>>?|<<<|<<-|<<|<&|<>|<|>>|>&|>\||>")
+SHELL_QUOTED_WORD = re.compile(r"[ \t]*['\"\\]")
+SHELL_NAMES = {"bash", "sh", "zsh", "dash"}
+# These run the command given in their own arguments.
+COMMAND_WRAPPERS = {
+    "env",
+    "command",
+    "exec",
+    "nohup",
+    "nice",
+    "setsid",
+    "stdbuf",
+    "timeout",
+    "time",
+    "xargs",
+}
+WRAPPER_VALUE_FLAGS = {"-a", "-C", "-d", "-E", "-I", "-k", "-L", "-n", "-P", "-s", "-u"}
+FIND_EXEC_FLAGS = {"-exec", "-execdir", "-ok", "-okdir"}
+SHELL_KEYWORDS = {"if", "then", "elif", "else", "do", "while", "until", "!", "{", "time"}
 
 SAFE_TOOLS = {
     "Read",
@@ -336,6 +401,17 @@ def hook_payload() -> dict[str, Any]:
 
 
 def classify_command(shell_command: str) -> str:
+    # The safe patterns below only look at how the string starts, so every
+    # command it would run is checked for deny and high impact before them.
+    commands = _executed_commands(shell_command)
+    decisions = {_high_impact_decision(command) for command in commands}
+    candidates = [shell_command, *(" ".join(command) for command in commands)]
+    if "deny" in decisions or any(
+        pattern.search(candidate) for pattern in DENY_BASH_PATTERNS for candidate in candidates
+    ):
+        return "deny"
+    if "defer" in decisions:
+        return "defer"
     if _is_safe_status_sync_command(shell_command):
         return "allow"
     if _is_safe_python_one_liner(shell_command):
@@ -354,9 +430,6 @@ def classify_command(shell_command: str) -> str:
         return "allow"
     if _is_safe_workspace_mkdir_command(shell_command):
         return "allow"
-    for pattern in DENY_BASH_PATTERNS:
-        if pattern.search(shell_command):
-            return "deny"
     for pattern in SAFE_BASH_PATTERNS:
         if pattern.search(shell_command):
             return "allow"
@@ -366,6 +439,232 @@ def classify_command(shell_command: str) -> str:
     # Default: allow anything not explicitly denied or deferred.
     # settings.local.json has Bash(*) in the allow list; this aligns the broker.
     return "allow"
+
+
+def _parse_shell(text: str, index: int = 0, closer: str = "") -> tuple[list[list[str]], int]:
+    """Split shell text into the word lists of the commands it would run.
+
+    Quoting decides what is a command: an operator inside quotes, a comment, or
+    a heredoc body is data, while `$(...)` runs even inside double quotes and
+    unquoted heredocs. Substitutions stay in the surrounding word as `$()`, so a caller can tell
+    that part of the word is unknown. Redirections are dropped. Returns the
+    commands and the index after `closer`.
+    """
+    commands: list[list[str]] = []
+    nested: list[list[str]] = []
+    words: list[str] = []
+    word: str | None = None
+    redirect = ""
+    heredocs: list[tuple[str, bool, bool]] = []
+    literal_body = False
+    line_start = 0
+    depth = 0
+    in_double = False
+
+    def end_word() -> None:
+        nonlocal word, redirect
+        if word is None:
+            return
+        if redirect.startswith("<<") and redirect != "<<<":
+            heredocs.append((word, redirect == "<<-", literal_body))
+        elif not redirect:
+            words.append(word)
+        word, redirect = None, ""
+
+    def end_command() -> None:
+        nonlocal words, redirect
+        end_word()
+        redirect = ""
+        if words:
+            commands.append(words)
+        words = []
+
+    while index < len(text):
+        char = text[index]
+        plain = (SHELL_DOUBLE_QUOTED_TEXT if in_double else SHELL_PLAIN_TEXT).match(text, index)
+        if plain:
+            word = (word or "") + plain.group(0)
+            index = plain.end()
+        elif char == closer and depth == 0 and not in_double:
+            index += 1
+            break
+        elif char == "\\":
+            if text[index + 1 : index + 2] != "\n":
+                word = (word or "") + text[index + 1 : index + 2]
+            index += 2
+        elif text.startswith("$(", index) or char == "`":
+            opener = "$(" if char == "$" else "`"
+            inner, index = _parse_shell(text, index + len(opener), ")" if char == "$" else "`")
+            nested.extend(inner)
+            word = (word or "") + "$()"
+        elif char == '"':
+            in_double = not in_double
+            word = word or ""
+            index += 1
+        elif in_double:
+            word = (word or "") + char
+            index += 1
+        elif char == "'":
+            end = text.find("'", index + 1)
+            end = len(text) if end < 0 else end
+            word = (word or "") + text[index + 1 : end]
+            index = end + 1
+        elif char == "#" and word is None:
+            end = text.find("\n", index)
+            index = len(text) if end < 0 else end
+        elif char in "<>" or text.startswith("&>", index):
+            if word is not None and word.isdigit():
+                word = None
+            end_word()
+            operator = SHELL_REDIRECT.match(text, index)
+            redirect = operator.group(0) if operator else char
+            index += len(redirect)
+            literal_body = bool(SHELL_QUOTED_WORD.match(text, index))
+        elif char == "\n":
+            end_command()
+            index += 1
+            runs_input = any(Path(item).name in SHELL_NAMES for command in commands[line_start:] for item in command)
+            for delimiter, strip_tabs, literal in heredocs:
+                body: list[str] = []
+                while index < len(text):
+                    end = text.find("\n", index)
+                    end = len(text) if end < 0 else end
+                    line = text[index:end]
+                    index = end + 1
+                    if (line.lstrip("\t") if strip_tabs else line) == delimiter:
+                        break
+                    body.append(line)
+                if runs_input:
+                    nested.extend(_parse_shell("\n".join(body))[0])
+                elif not literal:
+                    # The shell expands substitutions here, as in double quotes.
+                    nested.extend(_parse_shell('"' + "\n".join(body).replace('"', "") + '"')[0])
+            heredocs = []
+            line_start = len(commands)
+        elif char in ";&|()":
+            depth += {"(": 1, ")": -1}.get(char, 0)
+            end_command()
+            index += 1
+        elif char.isspace():
+            end_word()
+            index += 1
+        else:
+            word = (word or "") + char
+            index += 1
+    end_command()
+    return commands + nested, index
+
+
+def _executed_commands(shell_command: str) -> list[list[str]]:
+    """The commands a shell string runs, without prefixes or wrappers."""
+    return [command for words in _parse_shell(shell_command)[0] for command in _unwrap_command(words)]
+
+
+def _unwrap_command(words: list[str]) -> list[list[str]]:
+    while words and (words[0] in SHELL_KEYWORDS or re.match(r"^[A-Za-z_][A-Za-z0-9_]*\+?=", words[0])):
+        words = words[1:]
+    if not words:
+        return []
+    name, args = Path(words[0]).name, words[1:]
+    if name in COMMAND_WRAPPERS and not (name == "command" and args[:1] in (["-v"], ["-V"])):
+        args = _strip_leading_flags(args, WRAPPER_VALUE_FLAGS)
+        return _unwrap_command(args[1:] if name == "timeout" else args)
+    if name == "find":
+        starts = [index + 1 for index, arg in enumerate(args) if arg in FIND_EXEC_FLAGS]
+        return [[name, *args], *(command for start in starts for command in _unwrap_command(args[start:]))]
+    if name in SHELL_NAMES:
+        flag = next((index for index, arg in enumerate(args) if re.match(r"^-[a-z]*c[a-z]*$", arg)), None)
+        if flag is not None:
+            return _executed_commands(" ".join(args[flag + 1 : flag + 2]))
+    if name == "eval":
+        return _executed_commands(" ".join(args))
+    if name == "trap":
+        return _executed_commands(" ".join(args[:1]))
+    if name == "git":
+        args = _strip_leading_flags(args, GIT_GLOBAL_VALUE_FLAGS)
+    if name == "gh":
+        args = _without_flags(args, GH_REPO_FLAGS)
+    return [[name, *args]]
+
+
+def _strip_leading_flags(args: list[str], value_flags: set[str]) -> list[str]:
+    while args and args[0].startswith("-"):
+        args = args[2:] if args[0] in value_flags else args[1:]
+    return args
+
+
+def _without_flags(args: list[str], value_flags: set[str]) -> list[str]:
+    """Drop the given flags together with their values."""
+    kept: list[str] = []
+    skip = False
+    for arg in args:
+        if skip or arg in value_flags:
+            skip = not skip
+        elif arg.split("=", 1)[0] not in value_flags:
+            kept.append(arg)
+    return kept
+
+
+def _has_short_flag(args: list[str], letters: str) -> bool:
+    return any(re.match(rf"^-[A-Za-z]*[{letters}]", arg) for arg in args)
+
+
+def _high_impact_decision(command: list[str]) -> str | None:
+    """`deny`, `defer`, or None when the command is not a high-impact one."""
+    name, args = command[0], command[1:]
+    if name == "rm":
+        recursive = "--recursive" in args or _has_short_flag(args, "rR")
+        return "defer" if recursive and ("--force" in args or _has_short_flag(args, "f")) else None
+    if name == "git":
+        return _git_push_decision(args[1:]) if args[:1] == ["push"] else None
+    if name not in {"gh", "gcloud"}:
+        return None
+    # `--help` only prints, unless it is the value of the flag before it.
+    if args[-1:] == ["--help"] and not (len(args) > 1 and args[-2].startswith("-")):
+        return None
+    if name == "gcloud":
+        path = [arg for arg in _without_flags(args, GCLOUD_VALUE_FLAGS) if not arg.startswith("-")]
+        if path[:1] in (["alpha"], ["beta"]):
+            path = path[1:]
+        for position, arg in enumerate(path):
+            if GCLOUD_READ_VERB.match(arg):
+                return None
+            # The first word is a group even when it reads like a verb: `run`, `deploy`.
+            if position and GCLOUD_CHANGE_VERB.match(arg):
+                return "defer"
+        return "defer" if path else None
+    verb = [arg for arg in args if not arg.startswith("-")][:2]
+    if verb == ["pr", "merge"]:
+        return "deny" if "--delete-branch=true" in args or _has_short_flag(args, "d") else "defer"
+    if verb in (["workflow", "run"], ["run", "rerun"]):
+        return "defer"
+    if verb[:1] == ["api"]:
+        method = next((value for flag, value in zip(args, args[1:], strict=False) if flag in {"-X", "--method"}), "")
+        reads = method.upper() == "GET" or "-XGET" in args or "--method=GET" in args
+        writes = not reads and any(GH_API_WRITE_FLAG.match(arg) for arg in args)
+        return "defer" if writes and any(GH_API_HIGH_IMPACT.search(arg) for arg in args) else None
+    return None
+
+
+def _git_push_decision(args: list[str]) -> str | None:
+    args = _without_flags(args, GIT_PUSH_VALUE_FLAGS)
+    flags = [arg for arg in args if arg.startswith("-")]
+    refspecs = [arg for arg in args if not arg.startswith("-")][1:]
+    if (
+        any(flag.split("=", 1)[0] in GIT_PUSH_DENIED_FLAGS for flag in flags)
+        or _has_short_flag(flags, "fd")
+        or any(ref.startswith("+") or re.match(r"^:.", ref) for ref in refspecs)
+    ):
+        return "deny"
+    # Without a refspec, or with HEAD, a variable or a glob, the branch depends
+    # on checkout state this broker cannot see. It may be a protected one.
+    if not refspecs:
+        return "defer"
+    for ref in refspecs:
+        target = ref.rsplit(":", 1)[-1].removeprefix("refs/").removeprefix("heads/")
+        if target in PROTECTED_PUSH_BRANCHES or target in {"", "HEAD", "@"} or re.search(r"[$*?\[{]", target):
+            return "defer"
+    return None
 
 
 def _is_safe_python_one_liner(shell_command: str) -> bool:

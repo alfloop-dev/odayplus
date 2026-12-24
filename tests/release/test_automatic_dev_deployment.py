@@ -262,6 +262,62 @@ def test_failed_github_read_cannot_claim_no_previous_release(monkeypatch, contex
     assert not Path(context["GITHUB_OUTPUT"]).exists()
 
 
+def run_checkpoint(monkeypatch, tmp_path, manifest, action, *, tip):
+    """Run one release checkpoint with every input valid; only the dev tip varies."""
+    base, lookups = fake_api(manifest), []
+
+    def read(path, **kwargs):
+        if path == "branches/dev":
+            return {**branch(), "commit": {"sha": tip}}
+        return base(path, **kwargs)
+
+    def lookup():
+        lookups.append(action)
+        return dev_manifest(SECOND_REAL_CANDIDATE_SHA), deploy_run()
+
+    monkeypatch.setattr(auto, "api", read)
+    monkeypatch.setattr(auto, "previous_deployment", lookup)
+    for name, component in manifest["components"].items():
+        monkeypatch.setenv(name.upper() + "_IMAGE", component["image"])
+    path = tmp_path / "RELEASE_MANIFEST.json"
+    path.write_text(json.dumps(manifest))
+    code = auto.main([action, "--candidate", SHA, "--environment", "dev", "--ci-run-id", "100",
+                      "--directory", str(tmp_path / "authority"), "--manifest", str(path),
+                      "--digest", manifest["manifest_digest"]])
+    return code, lookups
+
+
+@pytest.mark.parametrize("action", ["preflight", "recovery", "admit", "deploy-check"])
+def test_superseded_candidate_stops_every_checkpoint_before_predecessor_lookup(
+    monkeypatch, manifest, context, tmp_path, capsys, action
+):
+    # The CI run stays green and bound to the candidate; only dev moved on.
+    code, lookups = run_checkpoint(monkeypatch, tmp_path, manifest, action, tip="a" * 40)
+    assert code == 1
+    assert capsys.readouterr().out == (
+        "Automatic dev release refused: "
+        "Candidate was superseded; the newer dev CI owns the next release.\n")
+    assert lookups == []
+    assert not Path(context["GITHUB_OUTPUT"]).exists()
+    # Neither previous-release.json nor admission.json was written.
+    assert not (tmp_path / "authority").exists()
+
+
+@pytest.mark.parametrize("action,expected_lookups", [
+    ("preflight", ["preflight"]), ("recovery", ["recovery"]), ("admit", []), ("deploy-check", []),
+])
+def test_current_candidate_passes_every_checkpoint_with_the_same_inputs(
+    monkeypatch, manifest, context, tmp_path, action, expected_lookups
+):
+    code, lookups = run_checkpoint(monkeypatch, tmp_path, manifest, action, tip=SHA)
+    assert code == 0
+    assert lookups == expected_lookups
+    if action == "recovery":
+        assert "initial_release=false" in Path(context["GITHUB_OUTPUT"]).read_text()
+        predecessor = json.loads((tmp_path / "authority" / "previous-release.json").read_text())
+        assert predecessor["candidate_sha"] == SECOND_REAL_CANDIDATE_SHA
+
+
 def test_ci_dispatches_only_dev_and_does_not_claim_live_success(monkeypatch, context):
     monkeypatch.setenv("GITHUB_EVENT_NAME", "push")
     requests = []

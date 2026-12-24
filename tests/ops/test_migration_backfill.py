@@ -56,6 +56,7 @@ def test_migration_plan_indexes_revision_hashes_and_rollback() -> None:
         "0033",
         "0034",
         "0035",
+        "0036",
     ]
     assert len(plan.manifest_sha256) == 64
     assert all(len(step.sha256) == 64 for step in plan.steps)
@@ -626,8 +627,9 @@ def test_store_opening_lineage_ddl_is_reachable_with_companion_sql_hash() -> Non
     scripts = ScriptDirectory.from_config(Config("infra/db/migrations/alembic.ini"))
     assert scripts.get_revision("0033").down_revision == "0032"
     # 0033 stays on the single linear chain to head.
-    assert scripts.get_heads() == ["0035"]
-    assert [revision.revision for revision in scripts.iterate_revisions("head", "0032")] == ["0035", "0034", "0033"]
+    assert scripts.get_heads() == ["0036"]
+    assert [revision.revision for revision in scripts.iterate_revisions("head", "0032")] == [
+        "0036", "0035", "0034", "0033"]
 
 
 def test_native_intake_source_freshness_ddl_is_reachable_with_companion_sql_hash() -> None:
@@ -649,6 +651,26 @@ def test_native_intake_source_freshness_ddl_is_reachable_with_companion_sql_hash
         "docs/data/ODAY_PLUS_ASSISTED_LISTING_INTAKE_SOURCE_FRESHNESS_PATCH.sql").read_bytes()
 
     scripts = ScriptDirectory.from_config(Config("infra/db/migrations/alembic.ini"))
-    assert scripts.get_heads() == ["0035"]
     assert scripts.get_revision("0035").down_revision == "0034"
-    assert [revision.revision for revision in scripts.iterate_revisions("head", "0034")] == ["0035"]
+
+
+def test_intake_source_freshness_periods_are_the_single_head_with_companion_sql_hash() -> None:
+    """ODP-INTAKE-SOURCE-FRESHNESS-POLICY-261224: 0036 declares the decided periods."""
+    from hashlib import sha256
+    from pathlib import Path
+
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
+    plan = build_migration_plan(environment="dev")
+    step = next(step for step in plan.steps if step.revision == "0036")
+    assert step.path == "infra/db/migrations/versions/0036_intake_source_freshness_policy.py"
+    assets = [asset for asset in step.assets if asset.role == "sql"]
+    assert len(assets) == 1
+    assert assets[0].path == "infra/db/migrations/000042_intake_source_freshness_policy.sql"
+    assert assets[0].sha256 == sha256(Path(assets[0].path).read_bytes()).hexdigest()
+
+    scripts = ScriptDirectory.from_config(Config("infra/db/migrations/alembic.ini"))
+    assert scripts.get_heads() == ["0036"]
+    assert scripts.get_revision("0036").down_revision == "0035"
+    assert [revision.revision for revision in scripts.iterate_revisions("head", "0034")] == ["0036", "0035"]

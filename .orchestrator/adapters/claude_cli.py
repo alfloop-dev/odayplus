@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import json
 import os
+from pathlib import Path
 
 from common import (
+    ROOT,
     claude_auth_ready,
     claude_login_launchable,
     claude_model_selection_args,
     config_path,
     delivery_workspace_root,
+    load_json,
     shell_quote,
 )
 from provider_runtime import (
@@ -53,6 +57,26 @@ def _login_held_back(env: dict[str, str], *, ready: bool) -> str | None:
     if getattr(env, "login_status_unanswered", False):
         return LOGIN_STATUS_UNANSWERED
     return None
+
+
+def _broker_mcp_config(path: Path, *, approval_wait_seconds: float) -> str:
+    """The MCP config at `path` as inline JSON a waiting approval can rely on.
+
+    The CLI starts MCP servers in the worker's cwd, so the relative broker path
+    names whatever that worktree holds: nothing in another repository, an older
+    broker on an older branch. Once `--permission-prompt-tool` names the broker,
+    a broker that does not start ends the whole run with exit 1 at the first
+    prompt. The worker must therefore get the broker of the checkout launching it.
+
+    The CLI also aborts a stdio tool call after 30 silent minutes, sooner than
+    the broker stops waiting. The per-server `timeout` raises that limit, with a
+    minute to spare so that the broker's own timeout answers first.
+    """
+    document = load_json(path, default={})
+    for server in document.get("mcpServers", {}).values():
+        server["args"] = [str(ROOT / arg) if (ROOT / arg).is_file() else arg for arg in server.get("args", [])]
+        server["timeout"] = int((approval_wait_seconds + 60) * 1000)
+    return json.dumps(document)
 
 
 class ClaudeCLIAdapter(FileInboxAdapter):
@@ -202,9 +226,17 @@ class ClaudeCLIAdapter(FileInboxAdapter):
         else:
             command.extend(["--permission-mode", runtime.get("permission_mode", "acceptEdits")])
 
-        mcp_config = runtime.get("mcp_config")
-        if mcp_config:
-            command.extend(["--mcp-config", str(config_path(self.config, "claude_mcp_config"))])
+        permission_prompt_tool = runtime.get("permission_prompt_tool")
+        if runtime.get("mcp_config"):
+            mcp_config = config_path(self.config, "claude_mcp_config")
+            if permission_prompt_tool:
+                broker = provider_section(self.config, provider_id=provider_id, section="broker", default="claude")
+                mcp_config = _broker_mcp_config(
+                    mcp_config, approval_wait_seconds=float(broker.get("approval_wait_seconds", 3600))
+                )
+            command.extend(["--mcp-config", str(mcp_config)])
+        if permission_prompt_tool:
+            command.extend(["--permission-prompt-tool", permission_prompt_tool])
 
         env.update(
             {

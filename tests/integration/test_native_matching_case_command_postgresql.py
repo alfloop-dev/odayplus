@@ -1365,17 +1365,12 @@ def test_scheduler_resumes_real_parser_result_and_preserves_human_confirmation(n
 def test_scheduler_recovers_committed_case_after_exact_authentication_failure(native_scheduler, exact_service_case, monkeypatch, capsys):
     import os
 
-    from modules.external_data.application.market_data_facade import (
-        CUTOVER_MODE_PLATFORM_PRIMARY,
-        FACADE_MODE_ENV,
-    )
     from product_ops.deployment import cloud_run_job_entrypoint as entrypoint
     from shared.jobs.queue import JobStatus
 
     case, parsed, identity, _, _, _ = exact_service_case
     monkeypatch.setattr(entrypoint, "bootstrap_runtime", lambda: native_scheduler.persistence)
     monkeypatch.setenv("ODP_SCHEDULED_INGESTION_TENANT_ID", case[1]["tenant"])
-    monkeypatch.setenv(FACADE_MODE_ENV, CUTOVER_MODE_PLATFORM_PRIMARY)
     token = os.environ["ODP_NATIVE_INTAKE_IDENTITY_BEARER_TOKEN"]
     monkeypatch.setenv("ODP_NATIVE_INTAKE_IDENTITY_BEARER_TOKEN", "invalid synthetic token")
     assert entrypoint.run_scheduler() == entrypoint.EXIT_FAILED

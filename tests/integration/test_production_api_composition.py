@@ -16,10 +16,6 @@ from models.shared_ml.production_contracts import (
 )
 from models.shared_ml.production_runtime import ProductionModelRegistryError
 from modules.avm.application import AVMProductionExecutor
-from modules.external_data.application.market_data_facade import (
-    CUTOVER_MODE_LEGACY_ONLY,
-    FACADE_MODE_ENV,
-)
 from modules.forecastops.model_contract import FORECASTOPS_FEATURE_SCHEMA_ID
 from shared.infrastructure.persistence.factory import _durable_bundle, _memory_bundle
 from tests.integration._authz import EXTERNAL_DATA_HEADERS
@@ -408,10 +404,6 @@ def test_production_routes_gate_only_the_dependency_they_use(
 ) -> None:
     monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "true")
     monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
-    # The point of this case is which dependency each route gates on. That is
-    # only observable while the ingestion trigger still exists: under the
-    # post-cutover default it answers 410 before reaching the provider gate.
-    monkeypatch.setenv(FACADE_MODE_ENV, CUTOVER_MODE_LEGACY_ONLY)
     bundle = _production_backed_bundle(tmp_path / "scoped-gate.sqlite3")
     app = create_app(
         persistence=bundle,
@@ -442,15 +434,17 @@ def test_production_routes_gate_only_the_dependency_they_use(
             assert history.status_code == 200
             assert history.json() == {"items": [], "count": 0}
 
-            provider_route = client.post(
+            # A retired trigger is gone, not waiting for a provider: a 503 here
+            # would tell the caller to retry once the provider is back.
+            retired_trigger = client.post(
                 "/api/v1/external-data/ingestion-runs",
                 headers=EXTERNAL_DATA_HEADERS,
                 json={"provider_id": "listing.partner_feed"},
             )
-            assert provider_route.status_code == 503
+            assert retired_trigger.status_code == 410
             assert (
-                provider_route.json()["error"]["code"]
-                == "external_provider_unavailable"
+                retired_trigger.json()["error"]["code"]
+                == "external_fetch_decommissioned"
             )
 
             model_route = client.get("/api/v1/forecastops/timeseries")
@@ -460,12 +454,12 @@ def test_production_routes_gate_only_the_dependency_they_use(
         bundle.engine.close()
 
 
-def test_non_production_fixture_ingestion_is_unchanged(monkeypatch: Any) -> None:
+def test_non_production_deployments_have_no_fixture_ingestion_either(monkeypatch: Any) -> None:
     monkeypatch.delenv("ODP_REQUIRE_LIVE_DATA", raising=False)
     monkeypatch.setenv("ODP_PRODUCT_MODE", "test")
     monkeypatch.setenv("ODP_EXTERNAL_PROVIDER_MODE", "fixture")
-    monkeypatch.setenv(FACADE_MODE_ENV, CUTOVER_MODE_LEGACY_ONLY)
-    app = create_app(persistence=_memory_bundle())
+    bundle = _memory_bundle()
+    app = create_app(persistence=bundle)
 
     with TestClient(app) as client:
         response = client.post(
@@ -477,16 +471,5 @@ def test_non_production_fixture_ingestion_is_unchanged(monkeypatch: Any) -> None
             json={"provider_id": "listing.partner_feed"},
         )
 
-    assert response.status_code == 202
-    assert response.json()["created"] is True
-    assert response.json()["accepted_count"] == 2
-
-
-def test_external_ingestion_uses_bundle_scheduler_state_store() -> None:
-    bundle = _memory_bundle()
-
-    app = create_app(persistence=bundle)
-
-    service = app.state.external_ingestion_service
-    assert service.store is bundle.ingestion_run_store
-    assert service.scheduler.state_store is bundle.external_fetch_state_store
+    assert response.status_code == 410
+    assert bundle.ingestion_run_store.list_runs() == []

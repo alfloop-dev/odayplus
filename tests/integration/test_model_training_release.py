@@ -1511,6 +1511,7 @@ def test_temporal_validation_records_same_index_baseline_and_model_card_evidence
     card = _model_card(
         spec=spec,
         version="2026.07.24.1",
+        data_origin="SIMULATED",
         dataset_snapshot_id="ds-1",
         validation_run_id="val-1",
         temporal=report,
@@ -2034,6 +2035,7 @@ def test_survival_temporal_validation_and_training_preserve_normalized_mae_seman
         spec=spec,
         version="2026.07.24.1",
         bounds=loaded.bounds,
+        data_origin="simulated",
     )
     assert train_result.temporal_validation.passed
     # The temporal candidate and baseline use exactly the same eligible rows;
@@ -2126,6 +2128,7 @@ def test_survival_temporal_validation_and_training_preserve_normalized_mae_seman
         spec=spec,
         version="2026.07.24.2",
         bounds=mixed_loaded.bounds,
+        data_origin="simulated",
     )
     mixed_report_json = json.loads(
         json.dumps(mixed_result.temporal_validation.to_dict(), allow_nan=False)
@@ -2178,6 +2181,7 @@ def test_survival_temporal_validation_and_training_preserve_normalized_mae_seman
     ne_card = _model_card(
         spec=spec,
         version="2026.07.24.3",
+        data_origin="SIMULATED",
         dataset_snapshot_id="ds-ne",
         validation_run_id="val-ne",
         temporal=no_event_report,
@@ -2279,7 +2283,7 @@ def test_temporal_row_availability_is_shared_by_split_and_direct_validation(
             decision_policy=default_model_performance_drift_policy("tenant-modeling"),
         )
         with pytest.raises(ModelReadyDataError, match="1 available row"):
-            app.train(spec=spec, version="2026.07.24.4", bounds=loaded.bounds)
+            app.train(spec=spec, version="2026.07.24.4", bounds=loaded.bounds, data_origin="simulated")
         assert not transport.objects
 
 
@@ -2407,7 +2411,7 @@ def test_temporal_holdout_availability_rejects_future_as_of_and_known_survival_o
         decision_policy=default_model_performance_drift_policy("tenant-modeling"),
     )
     with pytest.raises(ModelReadyDataError, match="training as_of_time"):
-        future_app.train(spec=spec, version="2026.07.24.5", bounds=loaded.bounds)
+        future_app.train(spec=spec, version="2026.07.24.5", bounds=loaded.bounds, data_origin="simulated")
     assert not future_transport.objects
     assert future_repo.get_model_version(spec.model_name, "2026.07.24.5") is None
     assert future_repo.get_model_card(spec.model_name, "2026.07.24.5") is None
@@ -2467,7 +2471,7 @@ def test_temporal_holdout_availability_rejects_future_as_of_and_known_survival_o
             decision_policy=default_model_performance_drift_policy("tenant-modeling"),
         )
         with pytest.raises(ModelReadyDataError, match="survival outcome is already known"):
-            known_app.train(spec=spec, version="2026.07.24.6", bounds=loaded.bounds)
+            known_app.train(spec=spec, version="2026.07.24.6", bounds=loaded.bounds, data_origin="simulated")
         assert not known_transport.objects
         assert known_repo.get_model_version(spec.model_name, "2026.07.24.6") is None
         assert known_repo.get_model_card(spec.model_name, "2026.07.24.6") is None
@@ -2681,7 +2685,7 @@ def test_holdout_maturity_and_survival_settlement_boundaries_reject_known_outcom
         decision_policy=fc_policy,
     )
     with pytest.raises(ModelReadyDataError, match="horizon label is already mature"):
-        fc_fail_app.train(spec=relaxed_fc_spec, version="2026.07.24.7", bounds=equal_fc_loaded.bounds)
+        fc_fail_app.train(spec=relaxed_fc_spec, version="2026.07.24.7", bounds=equal_fc_loaded.bounds, data_origin="simulated")
     assert not fc_fail_transport.objects
     assert fc_fail_repo.get_model_version(fc_spec.model_name, "2026.07.24.7") is None
     assert fc_fail_repo.get_model_card(fc_spec.model_name, "2026.07.24.7") is None
@@ -2743,6 +2747,7 @@ def test_holdout_maturity_and_survival_settlement_boundaries_reject_known_outcom
         spec=relaxed_fc_spec,
         version="2026.07.24.8",
         bounds=strict_fc_loaded.bounds,
+        data_origin="simulated",
     )
     assert fc_pass_result.temporal_validation.passed
     fc_card = fc_pass_repo.get_model_card(fc_spec.model_name, "2026.07.24.8")
@@ -2863,7 +2868,7 @@ def test_holdout_maturity_and_survival_settlement_boundaries_reject_known_outcom
             decision_policy=default_model_performance_drift_policy("tenant-modeling"),
         )
         with pytest.raises(ModelReadyDataError, match="survival outcome is already known"):
-            same_day_app.train(spec=sv_spec, version="2026.07.24.9", bounds=sv_loaded.bounds)
+            same_day_app.train(spec=sv_spec, version="2026.07.24.9", bounds=sv_loaded.bounds, data_origin="simulated")
         assert not same_day_transport.objects
         assert same_day_repo.get_model_version(sv_spec.model_name, "2026.07.24.9") is None
         assert same_day_repo.get_model_card(sv_spec.model_name, "2026.07.24.9") is None
@@ -2918,7 +2923,7 @@ def test_holdout_maturity_and_survival_settlement_boundaries_reject_known_outcom
         decision_policy=default_model_performance_drift_policy("tenant-modeling"),
     )
     with pytest.raises(ModelReadyDataError, match="cannot precede observation_date"):
-        earlier_app.train(spec=sv_spec, version="2026.07.24.10", bounds=sv_loaded.bounds)
+        earlier_app.train(spec=sv_spec, version="2026.07.24.10", bounds=sv_loaded.bounds, data_origin="simulated")
     assert not earlier_transport.objects
     assert earlier_repo.get_model_version(sv_spec.model_name, "2026.07.24.10") is None
     assert earlier_repo.get_model_card(sv_spec.model_name, "2026.07.24.10") is None
@@ -2959,7 +2964,7 @@ def test_holdout_maturity_and_survival_settlement_boundaries_reject_known_outcom
         decision_policy=default_model_performance_drift_policy("tenant-modeling"),
     )
     with pytest.raises(ModelReadyDataError, match="survival outcome is already known"):
-        sv_equal_app.train(spec=sv_spec, version="2026.07.24.11", bounds=sv_loaded.bounds)
+        sv_equal_app.train(spec=sv_spec, version="2026.07.24.11", bounds=sv_loaded.bounds, data_origin="simulated")
     assert not sv_equal_transport.objects
     assert sv_equal_repo.get_model_version(sv_spec.model_name, "2026.07.24.11") is None
     assert sv_equal_repo.get_model_card(sv_spec.model_name, "2026.07.24.11") is None
@@ -3018,7 +3023,7 @@ def test_holdout_maturity_and_survival_settlement_boundaries_reject_known_outcom
         decision_policy=default_model_performance_drift_policy("tenant-modeling"),
     )
     sv_valid_result = sv_valid_app.train(
-        spec=sv_spec, version="2026.07.24.12", bounds=sv_loaded.bounds
+        spec=sv_spec, version="2026.07.24.12", bounds=sv_loaded.bounds, data_origin="simulated"
     )
     assert sv_valid_result.temporal_validation.passed
     sv_card = sv_valid_repo.get_model_card(sv_spec.model_name, "2026.07.24.12")
@@ -3420,6 +3425,7 @@ def test_non_forecast_sitescore_and_end_to_end_train_persist_traceable_evidence(
         spec=replace(forecast_spec, max_normalized_mae=2.0, min_p80_coverage=0.0),
         version="2026.07.24.2",
         bounds=loaded_forecast.bounds,
+        data_origin="simulated",
     )
     temporal_payload = next(
         json.loads(raw.decode("utf-8"))
@@ -3675,7 +3681,7 @@ def test_forecast_train_receipt_traces_dataset_baseline_candidate_and_horizons(
             actor="ml-training-operator",
             decision_policy=policy,
         )
-        result = application.train(spec=spec, version="2026.07.24.2", bounds=loaded.bounds)
+        result = application.train(spec=spec, version="2026.07.24.2", bounds=loaded.bounds, data_origin="simulated")
 
         receipt = service.repository.get_backtest_receipt(spec.model_name, "2026.07.24.2")
         assert receipt.passed
@@ -3860,7 +3866,7 @@ def test_rejected_forecast_version_leaves_reason_and_cannot_be_promoted(
             decision_policy=policy,
         )
         with pytest.raises(ModelReadyDataError) as rejected:
-            application.train(spec=spec, version=bad.version, bounds=loaded.bounds)
+            application.train(spec=spec, version=bad.version, bounds=loaded.bounds, data_origin="simulated")
         assert reason in str(rejected.value)
 
         receipt = repository.get_backtest_receipt(spec.model_name, bad.version)
@@ -3956,7 +3962,7 @@ def test_approved_policy_needs_the_baseline_interval_and_keeps_both_snapshots(
     repository = service.repository
     try:
         accepted = _policy_application(service, loaded).train(
-            spec=spec, version="3.0.0", bounds=loaded.bounds
+            spec=spec, version="3.0.0", bounds=loaded.bounds, data_origin="simulated"
         )
         passed = repository.get_backtest_receipt(spec.model_name, "3.0.0")
         assert passed.passed
@@ -3982,7 +3988,7 @@ def test_approved_policy_needs_the_baseline_interval_and_keeps_both_snapshots(
 
         with pytest.raises(ModelReadyDataError, match="missing required baseline metric"):
             _policy_application(service, loaded, regression_trainer=without_backtest).train(
-                spec=spec, version="3.0.1", bounds=loaded.bounds
+                spec=spec, version="3.0.1", bounds=loaded.bounds, data_origin="simulated"
             )
         missing = repository.get_backtest_receipt(spec.model_name, "3.0.1")
         assert missing.status is ValidationStatus.FAILED
@@ -3999,7 +4005,7 @@ def test_approved_policy_needs_the_baseline_interval_and_keeps_both_snapshots(
         )
         with pytest.raises(ModelReadyDataError, match="zero actual denominator"):
             _policy_application(service, zeroed).train(
-                spec=spec, version="3.0.2", bounds=zeroed.bounds
+                spec=spec, version="3.0.2", bounds=zeroed.bounds, data_origin="simulated"
             )
         rejected = repository.get_backtest_receipt(spec.model_name, "3.0.2")
         assert rejected.dataset_snapshot_id != accepted.dataset_snapshot_id
@@ -4113,6 +4119,7 @@ def test_same_store_id_in_two_tenants_is_never_pooled_into_one_cohort() -> None:
             spec=replace(spec, minimum_segment_rows=minimum),
             version="3.0.0",
             bounds=loaded.bounds,
+            data_origin="simulated",
         )
     evidence = service.repository.get_backtest_receipt(
         spec.model_name, "3.0.0"
@@ -4145,7 +4152,7 @@ def test_full_dataset_training_failure_replaces_the_passing_receipt() -> None:
 
     with pytest.raises(ModelReadyDataError, match="full-dataset training failed"):
         _policy_application(service, loaded, regression_trainer=ungrouped_trainer).train(
-            spec=spec, version="1.1.0", bounds=loaded.bounds
+            spec=spec, version="1.1.0", bounds=loaded.bounds, data_origin="simulated"
         )
     receipt = service.repository.get_backtest_receipt(spec.model_name, "1.1.0")
     assert receipt.status is ValidationStatus.FAILED
@@ -4214,7 +4221,7 @@ def test_released_and_rollback_versions_cannot_be_retrained(
                 load=lambda *_args: pytest.fail("a released version must not be loaded")
             )
             with pytest.raises(ModelTrainingConfigurationError, match="already released"):
-                application.train(spec=spec, version=version, bounds=loaded.bounds)
+                application.train(spec=spec, version=version, bounds=loaded.bounds, data_origin="simulated")
             assert evidence(version) == before
 
         for version in ("1.0.0", "1.1.0", "1.2.0", "1.3.0"):
@@ -4276,7 +4283,7 @@ def test_release_during_training_keeps_the_released_receipt(
 
         with pytest.raises(ModelTrainingConfigurationError, match="already released"):
             _policy_application(service, loaded, regression_trainer=release_then_fit).train(
-                spec=spec, version="1.0.0", bounds=loaded.bounds
+                spec=spec, version="1.0.0", bounds=loaded.bounds, data_origin="simulated"
             )
         assert service.repository.get_backtest_receipt(spec.model_name, "1.0.0") == approved
     finally:
@@ -4341,7 +4348,7 @@ def test_release_inside_the_pipeline_keeps_the_approved_and_rollback_evidence(
             _InterleavingTransport("validation_report", release),
         )
         with pytest.raises(ModelTrainingConfigurationError, match="already released"):
-            application.train(spec=spec, version="1.0.0", bounds=loaded.bounds)
+            application.train(spec=spec, version="1.0.0", bounds=loaded.bounds, data_origin="simulated")
         assert released == [evidence()]
         assert repository.get_backtest_receipt(spec.model_name, "1.0.0") == approved
         # The refused run left no second receipt behind, not even by its id.
@@ -4411,7 +4418,7 @@ def test_candidate_registration_excludes_a_concurrent_release(
     service.register_model_version = observed_register
     try:
         result = _policy_application(service, loaded).train(
-            spec=spec, version="1.0.0", bounds=loaded.bounds
+            spec=spec, version="1.0.0", bounds=loaded.bounds, data_origin="simulated"
         )
         assert entered_during_registration == [False]
         other_worker.join(timeout=10)
@@ -4463,7 +4470,7 @@ def test_failed_retraining_between_gate_and_release_guard_blocks_the_release(
             if not failed:
                 with pytest.raises(ModelReadyDataError, match="clean rows are below minimum 90"):
                     _policy_application(service, loaded).train(
-                        spec=spec, version="1.1.0", bounds=loaded.bounds
+                        spec=spec, version="1.1.0", bounds=loaded.bounds, data_origin="simulated"
                     )
                 failed.append(repository.get_backtest_receipt(spec.model_name, "1.1.0"))
             with guard(model_name, **kwargs) as revision:
@@ -4636,7 +4643,7 @@ def test_lost_report_never_leaves_the_previous_receipt_in_force(
             "gs://oday-model-artifacts/production", _LosingTransport(lost_kind)
         )
         with pytest.raises(ModelReadyDataError) as failed:
-            application.train(spec=spec, version="1.1.0", bounds=loaded.bounds)
+            application.train(spec=spec, version="1.1.0", bounds=loaded.bounds, data_origin="simulated")
         assert all(reason in str(failed.value) for reason in reasons)
 
         receipt = service.repository.get_backtest_receipt(spec.model_name, "1.1.0")
@@ -4686,7 +4693,7 @@ def test_full_dataset_rejection_keeps_the_temporal_evidence(
             "gs://oday-model-artifacts/production", transport
         )
         with pytest.raises(ModelReadyDataError, match="full-dataset validation failed"):
-            application.train(spec=spec, version="1.1.0", bounds=loaded.bounds)
+            application.train(spec=spec, version="1.1.0", bounds=loaded.bounds, data_origin="simulated")
 
         receipt = repository.get_backtest_receipt(spec.model_name, "1.1.0")
         assert receipt.status is ValidationStatus.FAILED
@@ -4731,7 +4738,7 @@ def test_registration_failure_does_not_leave_a_passing_receipt(
     monkeypatch.setattr(service.registry, "register_model_version", unavailable)
     with pytest.raises(ModelReadyDataError, match="candidate could not be registered"):
         _policy_application(service, loaded).train(
-            spec=spec, version="1.0.0", bounds=loaded.bounds
+            spec=spec, version="1.0.0", bounds=loaded.bounds, data_origin="simulated"
         )
     receipt = service.repository.get_backtest_receipt(spec.model_name, "1.0.0")
     assert receipt.status is ValidationStatus.FAILED
@@ -4783,7 +4790,7 @@ def test_survival_fit_failure_leaves_a_failed_receipt(
     service = LearningHubService(repository=InMemoryLearningHubRepository())
     with pytest.raises(ModelReadyDataError, match=reason):
         _policy_application(service, loaded).train(
-            spec=spec, version="1.0.0", bounds=loaded.bounds
+            spec=spec, version="1.0.0", bounds=loaded.bounds, data_origin="simulated"
         )
     receipt = service.repository.get_backtest_receipt(spec.model_name, "1.0.0")
     assert receipt.status is ValidationStatus.FAILED
@@ -4823,7 +4830,7 @@ def test_production_loader_propagates_measured_sample_quality_and_confidence(
     try:
         application = _policy_application(service, _loaded(view_rows))
         application.source = source
-        result = application.train(spec=spec, version="3.0.0", bounds=bounds)
+        result = application.train(spec=spec, version="3.0.0", bounds=bounds, data_origin="simulated")
     finally:
         engine.close()
 
@@ -4866,6 +4873,160 @@ def test_production_loader_propagates_measured_sample_quality_and_confidence(
     assert zero_prepared[0].mapping["confidence"] == 0.0
     del db_path
 
+def _simulated_training_case(model_key: str) -> tuple[Any, LoadedModelReadyRows]:
+    """Isolated generated rows of one training path that the approved policy accepts."""
+    spec = MODEL_SPECS[model_key]
+    if model_key == "forecastops":
+        return spec, _loaded(_stationary_forecast_rows())
+    # The real estimator cannot fit constant features, and the approved policy wants
+    # it to beat the training mean, so the listing age has to explain the duration.
+    rows = []
+    for index, row in enumerate(_raw_liquidity_rows()):
+        days = 1 + index * 7 % 20
+        settled = row["observation_date"] + timedelta(days=days)
+        rows.append(
+            {
+                **row,
+                "tenant_id": str(index // 2 % 2 + 1),
+                "duration_days": float(days),
+                "settlement_date": settled if row["sold"] else None,
+                "rent_per_ping": 2500.0 + index * 37 % 101,
+                "area_ping": 30.0 + index * 17 % 23,
+                "frontage_m": 5.0 + index * 7 % 5,
+                "price_to_gm": 10.0 + index * 11 % 13,
+                "listing_age_days": 15.0 + 2.0 * days,
+            }
+        )
+    return spec, replace(_loaded(rows), relation=spec.relation, query_sha256="b" * 64)
+
+
+@pytest.mark.parametrize("data_origin", ["simulated", "real"])
+@pytest.mark.parametrize("model_key", ["forecastops", "avm-liquidity"])
+def test_candidate_states_its_data_origin_on_every_training_surface(
+    model_key: str, data_origin: str
+) -> None:
+    spec, loaded = _simulated_training_case(model_key)
+    service = LearningHubService(repository=InMemoryLearningHubRepository())
+    application = _policy_application(service, loaded)
+
+    result = application.train(
+        spec=spec, version="1.0.0", bounds=loaded.bounds, data_origin=data_origin
+    )
+
+    label = data_origin.upper()
+    repository = service.repository
+    registered = repository.get_model_version(spec.model_name, "1.0.0")
+    card = repository.get_model_card(spec.model_name, "1.0.0")
+    receipt = repository.get_backtest_receipt(spec.model_name, "1.0.0")
+    snapshot_artifact, = [
+        record
+        for record in application.artifact_store.list_artifacts_for_version(
+            spec.model_name, "1.0.0"
+        )
+        if record.kind == "dataset_snapshot"
+    ]
+    assert result.to_dict()["data_origin"] == label
+    assert registered.monitoring_config["data_origin"] == label
+    assert snapshot_artifact.metadata["data_origin"] == label
+    assert receipt.passed
+    assert receipt.calibration_summary["data_origin"] == label
+    simulated_limits = [text for text in card.limitations if "SIMULATED" in text]
+    if data_origin == "simulated":
+        limit, = simulated_limits
+        assert "validated only on simulated data" in limit
+    else:
+        surfaces = [
+            result.to_dict(),
+            registered.to_dict(),
+            card.to_dict(),
+            receipt.to_dict(),
+            snapshot_artifact.to_dict(),
+        ]
+        assert "SIMULATED" not in json.dumps(surfaces, default=str).upper()
+
+
+@pytest.mark.parametrize("model_key", ["forecastops", "avm-liquidity"])
+def test_rejected_training_receipt_states_its_data_origin(model_key: str) -> None:
+    spec, loaded = _simulated_training_case(model_key)
+    service = LearningHubService(repository=InMemoryLearningHubRepository())
+    unmeasured = replace(
+        loaded, rows=({**loaded.rows[0], "data_quality_score": None}, *loaded.rows[1:])
+    )
+    for data_origin in ("simulated", "real"):
+        with pytest.raises(DatasetQualityAdmissionError):
+            _policy_application(service, unmeasured).train(
+                spec=spec, version="1.0.0", bounds=loaded.bounds, data_origin=data_origin
+            )
+        receipt = service.repository.get_backtest_receipt(spec.model_name, "1.0.0")
+        assert receipt.status is ValidationStatus.FAILED
+        assert receipt.calibration_summary["data_origin"] == data_origin.upper()
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [{}, *({"data_origin": value} for value in (None, "", "SIMULATED", "synthetic", "real "))],
+    ids=["missing", "none", "empty", "wrong-case", "unknown", "padded"],
+)
+def test_training_without_a_valid_data_origin_touches_nothing(origin: dict[str, Any]) -> None:
+    spec, loaded = _simulated_training_case("forecastops")
+
+    def untouchable(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("training must stop before any read or write")
+
+    class Untouchable:
+        __getattr__ = untouchable
+
+    application = BoundedModelTrainingRelease(
+        source=Untouchable(),
+        service=Untouchable(),
+        artifact_store=Untouchable(),
+        git_sha="abc1234",
+        actor="ml-training-operator",
+        decision_policy_repository=Untouchable(),
+    )
+    with pytest.raises((TypeError, ModelTrainingConfigurationError), match="data_origin"):
+        application.train(spec=spec, version="1.0.0", bounds=loaded.bounds, **origin)
+
+
+_TRAIN_ARGV = (
+    "train", "--model", "forecastops", "--version", "1.0.0",
+    "--start", "2026-01-01T00:00:00Z", "--end", "2026-07-01T00:00:00Z",
+)
+
+
+@pytest.mark.parametrize(
+    "origin", [(), ("--data-origin", "synthetic")], ids=["missing", "unknown"]
+)
+def test_train_cli_requires_a_valid_data_origin_before_opening_resources(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], origin: tuple[str, ...]
+) -> None:
+    _production_env(monkeypatch)
+    opened: list[Any] = []
+    with pytest.raises(SystemExit) as stopped:
+        release_main([*_TRAIN_ARGV, *origin], resource_builder=opened.append)
+    assert stopped.value.code == 2
+    assert "--data-origin" in capsys.readouterr().err
+    assert opened == []
+
+
+@pytest.mark.parametrize("data_origin", ["simulated", "real"])
+def test_train_cli_hands_over_and_prints_the_declared_data_origin(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], data_origin: str
+) -> None:
+    _, loaded = _simulated_training_case("forecastops")
+    # Built first: the isolated registry must not pick up the remote URI below.
+    service = LearningHubService(repository=InMemoryLearningHubRepository())
+    resources = SimpleNamespace(
+        application=_policy_application(service, loaded), close=lambda: None
+    )
+    _production_env(monkeypatch)
+    code = release_main(
+        [*_TRAIN_ARGV, "--data-origin", data_origin], resource_builder=lambda _settings: resources
+    )
+    output = capsys.readouterr()
+    assert code == 0, output.err
+    assert json.loads(output.out)["data_origin"] == data_origin.upper()
+
 
 @pytest.mark.parametrize("quality_field", ["data_quality_score", "confidence"])
 @pytest.mark.parametrize("invalid", [False, True], ids=["missing", "invalid"])
@@ -4885,7 +5046,7 @@ def test_preparation_failure_invalidates_previous_passed_unreleased_candidate(
         loaded = _loaded(rows)
         with pytest.raises((DatasetQualityAdmissionError, ModelReadyDataError)):
             _policy_application(service, loaded).train(
-                spec=spec, version=candidate.version, bounds=loaded.bounds,
+                spec=spec, version=candidate.version, bounds=loaded.bounds, data_origin="simulated",
             )
         failed = service.repository.get_backtest_receipt(spec.model_name, candidate.version)
         assert failed.status is ValidationStatus.FAILED
@@ -4970,7 +5131,8 @@ def test_promote_shadow_rejects_failed_retrain_and_preserves_qualified_auto_gate
         _policy_application(application.service, _loaded(rows)).train(
             spec=spec, version=failed_version, bounds=DataBounds(
                 datetime(2026, 1, 1, tzinfo=UTC), datetime(2026, 7, 1, tzinfo=UTC), 1000
-            )
+            ),
+            data_origin="simulated",
         )
     assert repository.get_backtest_receipt(spec.model_name, failed_version).status is ValidationStatus.FAILED
     approvals_before = repository.get_model_card(spec.model_name, failed_version).approvals
@@ -5045,7 +5207,7 @@ def test_missing_quality_or_confidence_stays_unknown_and_is_rejected_at_admissio
     service = LearningHubService(repository=InMemoryLearningHubRepository())
     application = _policy_application(service, loaded)
     with pytest.raises(DatasetQualityAdmissionError, match=quality_field):
-        application.train(spec=spec, version="3.1.0", bounds=loaded.bounds)
+        application.train(spec=spec, version="3.1.0", bounds=loaded.bounds, data_origin="simulated")
     assert service.repository.get_model_version(spec.model_name, "3.1.0") is None
     receipt = service.repository.get_backtest_receipt(spec.model_name, "3.1.0")
     assert receipt.status is ValidationStatus.FAILED

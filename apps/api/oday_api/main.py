@@ -11,6 +11,7 @@ import json
 import os
 import threading
 import time
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlparse
@@ -153,7 +154,6 @@ else:
         persistence: Any = None,
         external_provider_validation: Any = None,
         external_provider_connectivity_probe: Any = None,
-        external_ingestion_service: Any = None,
         market_intelligence_service: Any = None,
         market_intelligence_facade: Any = None,
         market_intelligence_transport: Any = None,
@@ -322,8 +322,6 @@ else:
                     repository=market_intelligence_repository,
                 )
 
-        from modules.external_data.application.ingestion_service import ExternalIngestionService
-
         heatzone_store_for_tenant = bundle.heatzone_store_for_tenant if bundle.is_durable else None
         heatzone_composition_repo_for_tenant = (
             bundle.heatzone_composition_repository_for_tenant if bundle.is_durable else None
@@ -339,12 +337,6 @@ else:
         )
         sitescore_decision_store_for_tenant = (
             bundle.sitescore_decision_store_for_tenant if bundle.is_durable else None
-        )
-        ingestion_service = external_ingestion_service or ExternalIngestionService(
-            store=bundle.ingestion_run_store,
-            ingestion_run_store_for_tenant=ingestion_run_store_for_tenant,
-            state_store=bundle.external_fetch_state_store,
-            audit_log=audit_log,
         )
         api = FastAPI(title="ODay Plus API", version=API_VERSION)
         api.state.feature_flag_registry = feature_flags
@@ -467,29 +459,6 @@ else:
                 if isinstance(probe, dict) and not bool(probe.get("connectivity_healthy"))
             )
             return connectivity_healthy, report, probe_errors
-
-        def require_live_external_provider() -> None:
-            if not require_live_data:
-                return
-            provider_ok, provider_report, provider_errors = provider_health()
-            if provider_ok and provider_mode == "live":
-                return
-            raise ApiError(
-                status.HTTP_503_SERVICE_UNAVAILABLE,
-                "The required production external provider is unavailable; "
-                "fixture providers are disabled.",
-                code="external_provider_unavailable",
-                next_action=("Restore an approved live provider configuration, then retry."),
-                details=[
-                    {
-                        "dependency": "external_provider",
-                        "provider_mode": provider_mode,
-                        "configuration_valid": provider_report["configuration_valid"],
-                        "connectivity_healthy": provider_report["connectivity_healthy"],
-                        "errors": list(provider_errors),
-                    }
-                ],
-            )
 
         def production_persistence_blocking_reasons(*, persistence_reachable: bool) -> list[str]:
             reasons: list[str] = []
@@ -1014,54 +983,6 @@ else:
                 )
             return active_tenant_id
 
-        def external_fetch_job_tenant(request: Request) -> str:
-            """Resolve the tenant that owns an ``external-fetch`` enqueue.
-
-            Canonical ingestion is persisted into a *renamed*, tenant-scoped
-            collection, so whatever tenant rides on the job payload decides
-            which partition the worker writes to. Trusting the caller for that
-            value let any ``integration:create`` principal direct canonical
-            ingestion into a partition it cannot read back, and the live E2E
-            gate was the first caller to trip over it: its probes enqueued
-            under the deployment's placeholder tenant, the worker persisted
-            there and reported success, and the gate's readback -- scoped to
-            the smoke principal's own tenant -- reported ``runs=0`` seconds
-            later (ODP-P10-LIVE-EXTDATA-DIAG-001 §3). The authenticated
-            principal is now the only source of the ingestion tenant, which is
-            the same rule ``forecast`` already follows.
-            """
-            from apps.api.oday_api.security.dependencies import principal_from_headers
-            from shared.auth import Action, rbac_allows
-
-            principal = principal_from_headers(request.headers)
-            if not principal.authenticated:
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail={
-                        "code": "AUTHENTICATION_REQUIRED",
-                        "message": "External fetch jobs require an authenticated principal",
-                    },
-                    headers={"WWW-Authenticate": "Bearer"},
-                )
-            if not rbac_allows(principal, "integration", Action.CREATE):
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail={
-                        "code": "EXTERNAL_FETCH_CREATE_FORBIDDEN",
-                        "message": "Principal cannot enqueue external-data ingestion jobs",
-                    },
-                )
-            active_tenant_id = str(principal.tenant_id or "").strip()
-            if not active_tenant_id:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail={
-                        "code": "TENANT_SCOPE_REQUIRED",
-                        "message": "External fetch jobs require an authenticated tenant scope",
-                    },
-                )
-            return active_tenant_id
-
         def batch_intake_job_tenant(request: Request, *, action: str) -> str:
             from apps.api.oday_api.security.dependencies import principal_from_headers
             from shared.auth import Action, rbac_allows
@@ -1197,6 +1118,13 @@ else:
             )):
                 raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
                     {"code": "RESERVED_IDEMPOTENCY_NAMESPACE"})
+            if body.job_type == "external-fetch":
+                raise HTTPException(
+                    status.HTTP_410_GONE,
+                    {"code": "external_fetch_decommissioned",
+                     "message": "External sources are no longer fetched by this API; "
+                                "external source jobs belong to oday-data-platform"},
+                )
             if body.job_type in {INTAKE_SITESCORE_JOB_TYPE, SITESCORE_EXECUTION_JOB_TYPE}:
                 raise HTTPException(
                     status.HTTP_400_BAD_REQUEST,
@@ -1221,23 +1149,6 @@ else:
                 payload = {**payload, "tenant_id": active_tenant_id}
                 idempotency_tenant_id = active_tenant_id
                 idempotency_scope = "forecast:v1"
-            elif body.job_type == "external-fetch":
-                active_tenant_id = external_fetch_job_tenant(request)
-                supplied_tenant_id = str(payload.get("tenant_id") or "").strip()
-                if supplied_tenant_id and supplied_tenant_id != active_tenant_id:
-                    raise HTTPException(
-                        status_code=status.HTTP_403_FORBIDDEN,
-                        detail={
-                            "code": "TENANT_SCOPE_MISMATCH",
-                            "message": (
-                                "External fetch job tenant does not match the "
-                                "authenticated tenant scope"
-                            ),
-                        },
-                    )
-                payload = {**payload, "tenant_id": active_tenant_id}
-                idempotency_tenant_id = active_tenant_id
-                idempotency_scope = "external-fetch:v1"
             elif body.job_type == "batch-listing-intake":
                 active_tenant_id = batch_intake_job_tenant(request, action="create")
                 supplied_tenant_id = str(payload.get("tenant_id") or "").strip()
@@ -1356,9 +1267,15 @@ else:
             # Never commit new work which this request cannot read. The
             # post-enqueue check below still authorizes the actual replay.
             _authorize_job_access(job_request, request)
-            job, created = job_queue.enqueue(
-                job_request, correlation_id=request.state.correlation_id,
-            )
+            with _batch_intake_write(
+                job_request.job_type, idempotency_tenant_id,
+                # A reserved command only replays its original job.
+                admitted=bool(queue_idempotency_key)
+                and job_queue.get_by_idempotency_key(queue_idempotency_key) is not None,
+            ):
+                job, created = job_queue.enqueue(
+                    job_request, correlation_id=request.state.correlation_id,
+                )
             # Enqueue may return an existing record. Authorize that actual
             # record exactly as GET does, including ownership and field masks.
             response_job = _authorized_job_response(job, request)
@@ -1392,6 +1309,35 @@ else:
                 "created": created,
                 "audit_event_id": audit_event.event_id,
             }
+
+        @contextmanager
+        def _batch_intake_write(job_type: str, tenant_id: str | None, *, admitted: bool = False):
+            """Admit one batch job write under the legacy Intake cutover check.
+
+            The check and the write share one SQL transaction, so an activation
+            either waits for this write or refuses it. Audit records follow after
+            it: flag administration locks its row before the audit chain.
+            """
+            if job_type != "batch-listing-intake" or admitted:
+                yield
+                return
+            from apps.worker.oday_worker.handlers import refuse_cut_over_batch_intake
+            from modules.opsboard.application.network_listings import (
+                NetworkListingWriteRetired,
+                NetworkListingWriteUnavailable,
+            )
+
+            engine = getattr(bundle, "engine", None)
+            try:
+                with engine.transaction() if engine is not None else nullcontext():
+                    refuse_cut_over_batch_intake(
+                        tenant_id, feature_flags=feature_flags, engine=engine, job_queue=job_queue,
+                    )
+                    yield
+            except NetworkListingWriteRetired as exc:
+                raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+            except NetworkListingWriteUnavailable as exc:
+                raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from exc
 
         def _authorize_job_access(
             job: Any, request: Request, *, intake_action: str = "view",
@@ -1711,6 +1657,7 @@ else:
                         NetworkListingNotFound,
                         NetworkListingPolicyError,
                         NetworkListingService,
+                        NetworkListingWriteUnavailable,
                     )
                     from modules.opsboard.application.operator_actor import operator_actor
                     from shared.infrastructure.persistence.assisted_listing_intake import (
@@ -1737,6 +1684,12 @@ else:
                         if assisted_intake_workflow_policy is not None
                         else getattr(bundle, "assisted_intake_workflow_policy", None)
                     )
+                    # The attempt is already audited above. Recording it again under
+                    # the row locks would take the audit chain before the flag row,
+                    # the reverse of flag administration, and could deadlock. Only
+                    # a denial found by the recheck is added, after the rollback.
+                    recheck = InMemoryAuditLog()
+
                     def authorize_retry(current: dict[str, Any]) -> None:
                         from modules.listing.application.intake_authorization import (
                             authorize_intake_action,
@@ -1749,7 +1702,7 @@ else:
                         authorize_intake_action(
                             principal,
                             "reopen_quarantine" if current.get("stage") == "QUARANTINED" else "reopen_failed",
-                            resource=resource, audit_log=audit_log,
+                            resource=resource, audit_log=recheck,
                             correlation_id=request.state.correlation_id,
                         )
 
@@ -1758,6 +1711,7 @@ else:
                         repository = OperatorIntakeWorkflowRepository(store, legacy, active_tenant_id, policy)
                         service = NetworkListingService(
                             intake_repository=repository, seed_fixtures=False, tenant_id=active_tenant_id,
+                            feature_flags=feature_flags, job_queue=job_queue,
                         )
                         result = service.retry_intake(
                             intake_id=intake["id"], actor_role_id=actor.role_id,
@@ -1766,6 +1720,13 @@ else:
                             idempotency_key=request.headers.get("Idempotency-Key"), job_queue=job_queue,
                             authorize_existing=authorize_retry,
                         )
+                    except HTTPException:
+                        for event in recheck.list_events():
+                            if event.outcome == "deny":
+                                audit_log.record(event)
+                        raise
+                    except NetworkListingWriteUnavailable as exc:
+                        raise HTTPException(503, str(exc)) from exc
                     except IntakeWorkflowUnavailable as exc:
                         raise HTTPException(503, "INTAKE_WORKFLOW_POLICY_UNAVAILABLE") from exc
                     except PermissionError as exc:
@@ -1961,7 +1922,7 @@ else:
             if callable(queue_commit_section):
                 get_pending_commit = getattr(job_queue, "get_pending_commit", None)
                 unresolved_fn = getattr(audit_log, "unresolved_events", None)
-                with queue_commit_section() as queue_tx:
+                with _batch_intake_write(job.job_type, active_tenant_id), queue_commit_section() as queue_tx:
                     pending_commit = (
                         get_pending_commit(job.job_id) if callable(get_pending_commit) else None
                     )
@@ -2012,14 +1973,15 @@ else:
                         audit_log.record(retry_audit_event)
             else:
                 try:
-                    job_queue.update_status(
-                        job.job_id,
-                        JobStatus.QUEUED,
-                        payload=payload,
-                        delivery_state=None,
-                        expected_version=job.version,
-                        expected_status=JobStatus.FAILED,
-                    )
+                    with _batch_intake_write(job.job_type, active_tenant_id):
+                        job_queue.update_status(
+                            job.job_id,
+                            JobStatus.QUEUED,
+                            payload=payload,
+                            delivery_state=None,
+                            expected_version=job.version,
+                            expected_status=JobStatus.FAILED,
+                        )
                 except (JobFenceRejectedError, ValueError) as exc:
                     raise HTTPException(
                         status_code=status.HTTP_409_CONFLICT,
@@ -2461,11 +2423,10 @@ else:
         mount_versioned(
             api,
             create_external_data_router(
-                ingestion_service=ingestion_service,
+                ingestion_run_store=bundle.ingestion_run_store,
                 ingestion_run_store_for_tenant=ingestion_run_store_for_tenant,
                 audit_log=audit_log,
-                require_provider=require_live_external_provider,
-                # The cutover read path (ODP-XR-CUTOVER-PREP-002) reuses the
+                # The platform read path (ODP-XR-CUTOVER-PREP-002) reuses the
                 # facade already resolved above rather than creating a second
                 # one: composition time is still the only place a transport is
                 # bound, and an unresolved binding stays `None` so the route
@@ -2906,7 +2867,6 @@ else:
         api.state.intervention_label_registry = label_registry
         api.state.operator_document_store = operator_document_store
         api.state.operator_live_repository = operator_live_repository
-        api.state.external_ingestion_service = ingestion_service
         api.state.market_intelligence_service = market_intelligence_service
         api.state.market_intelligence_facade = market_intelligence_facade
         api.state.persistence = bundle

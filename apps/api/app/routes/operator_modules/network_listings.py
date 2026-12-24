@@ -57,6 +57,7 @@ from modules.opsboard.application.network_listings import (
     NetworkListingPreconditionRequired,
     NetworkListingService,
     NetworkListingVersionUnavailable,
+    NetworkListingWriteUnavailable,
 )
 from modules.opsboard.application.network_listings import (
     search_geocode as run_geocode_search,
@@ -656,6 +657,8 @@ def create_network_listings_sub_router(
             if "candidate" in result:
                 result["candidate"] = mask_listing(principal, result["candidate"])
             return result
+        except NetworkListingWriteUnavailable as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except NetworkListingNotFound as exc:
@@ -718,6 +721,8 @@ def create_network_listings_sub_router(
             if "target" in result:
                 result["target"] = mask_listing(principal, result["target"])
             return result
+        except NetworkListingWriteUnavailable as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except NetworkListingNotFound as exc:
@@ -777,6 +782,8 @@ def create_network_listings_sub_router(
             if "listing" in result:
                 result["listing"] = mask_listing(principal, result["listing"])
             return result
+        except NetworkListingWriteUnavailable as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except NetworkListingNotFound as exc:
@@ -1133,6 +1140,8 @@ def create_network_listings_sub_router(
                 authorize_existing=authorize_existing,
             )
             return mask_intake(principal, result)
+        except NetworkListingWriteUnavailable as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except NetworkListingNotFound as exc:
@@ -1195,6 +1204,8 @@ def create_network_listings_sub_router(
                 if_match=if_match,
             )
             return mask_intake(principal, result)
+        except NetworkListingWriteUnavailable as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except NetworkListingNotFound as exc:
@@ -1251,6 +1262,8 @@ def create_network_listings_sub_router(
             return mask_intake(principal, result)
         except IntakeWorkflowUnavailable as exc:
             raise HTTPException(503, "INTAKE_WORKFLOW_POLICY_UNAVAILABLE") from exc
+        except NetworkListingWriteUnavailable as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except NetworkListingNotFound as exc:
@@ -1310,6 +1323,8 @@ def create_network_listings_sub_router(
             if "candidate" in result:
                 result["candidate"] = mask_listing(principal, result["candidate"])
             return result
+        except NetworkListingWriteUnavailable as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except NetworkListingNotFound as exc:
@@ -1406,6 +1421,8 @@ def create_network_listings_sub_router(
             if isinstance(result.get("candidate"), dict):
                 result["candidate"] = mask_listing(principal, result["candidate"])
             return result
+        except NetworkListingWriteUnavailable as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except NetworkListingNotFound as exc:

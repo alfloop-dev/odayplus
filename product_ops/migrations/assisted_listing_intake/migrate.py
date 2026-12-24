@@ -30,6 +30,16 @@ from shared.infrastructure.persistence import assisted_listing_intake as intake_
 
 logger = logging.getLogger("assisted-listing-intake-migration")
 
+# Decided 2026-12-24 for display only; migration 000042 gives the same values to
+# sources that were already registered. A source not listed here stays UNKNOWN.
+SOURCE_FRESHNESS_POLICY_VERSION = "intake-source-freshness-20261224-v1"
+SOURCE_FRESHNESS_MAX_AGE_SECONDS = {
+    "SRC-591": 604_800,
+    "SRC-RAKUYA": 604_800,
+    "SRC-HOUSEFUN": 604_800,
+    "SRC-BROKER": 1_209_600,
+}
+
 FINDING_TYPE_MAP = {
     "MISSING_EVIDENCE": "MISSING_EVIDENCE",
     "INVALID_SCOPE": "INVALID_SCOPE",
@@ -839,6 +849,15 @@ class IntakeMigrator:
             self.db_conn.rollback()
             raise
 
+    def _has_source_freshness_columns(self) -> bool:
+        """Whether 000041 ran here; if not, 000042 fills the row after it does."""
+        if self._is_sqlite():
+            return False  # The staging surrogate installs no Alembic migration.
+        return len(self._execute(
+            "SELECT attname FROM pg_attribute WHERE attrelid = to_regclass('intake.source_registry') "
+            "AND NOT attisdropped AND attname IN ('freshness_policy_version', 'freshness_max_age_seconds')"
+        )) == 2
+
     def register_sources_and_parsers(
         self,
         sources: list[tuple[str, str, str, list[str]]] | None = None,
@@ -855,24 +874,17 @@ class IntakeMigrator:
         for src_id, name, mode, hosts in target_sources:
             check_sql = "SELECT source_id FROM intake.source_registry WHERE source_id = %s"
             if not self._execute(check_sql, (src_id,)):
-                insert_sql = """
-                    INSERT INTO intake.source_registry (
-                        source_id, display_name, retrieval_mode, canonicalization_rule_version,
-                        allowed_hosts, policy_owner_subject_id, version
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s)
-                """
+                columns = ["source_id", "display_name", "retrieval_mode", "canonicalization_rule_version",
+                           "allowed_hosts", "policy_owner_subject_id", "version"]
                 hosts_val = json.dumps(hosts) if self._is_sqlite() else hosts
+                values = [src_id, name, mode, "v1.0", hosts_val, ensure_uuid("system"), 1]
+                if src_id in SOURCE_FRESHNESS_MAX_AGE_SECONDS and self._has_source_freshness_columns():
+                    columns += ["freshness_policy_version", "freshness_max_age_seconds"]
+                    values += [SOURCE_FRESHNESS_POLICY_VERSION, SOURCE_FRESHNESS_MAX_AGE_SECONDS[src_id]]
                 self._execute(
-                    insert_sql,
-                    (
-                        src_id,
-                        name,
-                        mode,
-                        "v1.0",
-                        hosts_val,
-                        ensure_uuid("system"),
-                        1,
-                    ),
+                    f"INSERT INTO intake.source_registry ({', '.join(columns)}) "  # nosec B608: fixed column names; every value is bound
+                    f"VALUES ({', '.join(['%s'] * len(columns))})",
+                    tuple(values),
                 )
 
         if not parser_release:

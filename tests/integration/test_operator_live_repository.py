@@ -18,10 +18,6 @@ from apps.api.oday_api.security.dependencies import (
     OPERATOR_CONSOLE_RESOURCE,
     require_operator_permission,
 )
-from modules.external_data.application.market_data_facade import (
-    CUTOVER_MODE_LEGACY_ONLY,
-    FACADE_MODE_ENV,
-)
 from modules.forecastops.domain.forecasting import Alert, AlertLevel
 from modules.listing.domain.models import ListingDedupKey
 from modules.opsboard.application.operator_live_repository import (
@@ -1019,10 +1015,7 @@ def test_two_tenant_isolation_prevents_foreign_record_leakage_and_false_complete
         bundle.engine.close()
 
 
-def test_canonical_writer_restart_provenance(tmp_path: Path, monkeypatch: Any) -> None:
-    # Step 3 below writes its canonical record through the legacy manual
-    # ingestion trigger, which the post-cutover default answers with 410.
-    monkeypatch.setenv(FACADE_MODE_ENV, CUTOVER_MODE_LEGACY_ONLY)
+def test_canonical_writer_restart_provenance(tmp_path: Path) -> None:
     db_path = tmp_path / "test_canonical_writer_restart.sqlite3"
     bundle1 = _durable_bundle(db_path)
     try:
@@ -1133,18 +1126,7 @@ def test_canonical_writer_restart_provenance(tmp_path: Path, monkeypatch: Any) -
             )
             assert res_hz.status_code == 202, res_hz.text
 
-            # 3. External data ingestion run
-            res_ing = client1.post(
-                "/api/v1/external-data/ingestion-runs",
-                headers=headers,
-                json={
-                    "provider_id": "listing.partner_feed",
-                    "schedule_id": "manual",
-                },
-            )
-            assert res_ing.status_code == 202, res_ing.text
-
-            # 4. SiteScore score job & decision open
+            # 3. SiteScore score job & decision open
             res_ss = client1.post(
                 "/api/v1/sitescore/score-jobs",
                 headers=headers,
@@ -1265,6 +1247,16 @@ def test_canonical_writer_restart_provenance(tmp_path: Path, monkeypatch: Any) -
             ),
         )
         bundle1.ingestion_run_store.save(unscoped_ing)
+        # Nothing writes a run any more; this is one the retired ingestion left
+        # in the tenant's own partition.
+        bundle1.ingestion_run_store_for_tenant("tenant-canonical").save(
+            replace(
+                unscoped_ing,
+                run_id="run-canonical",
+                provider_id="listing.partner_feed",
+                tenant_id="tenant-canonical",
+            )
+        )
 
         from shared.workflow.sitescore import (
             DecisionStatus,

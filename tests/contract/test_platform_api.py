@@ -159,14 +159,10 @@ def test_job_lookup_and_openapi_contract() -> None:
 def test_external_data_freshness_api_exposes_lineage_and_correlation(
     monkeypatch,
 ) -> None:
-    """The default deployment reports platform provenance, not its own.
+    """The deployment reports platform provenance, because it fetches nothing.
 
-    ODP-XR-CUTOVER-ACTIVATE-002 made ``PLATFORM_PRIMARY`` the default, so this
-    contract now describes what a consumer that fetches nothing can honestly
-    say: one row per pinned release arm, naming the published snapshot it
-    reads, with the caller's correlation id carried through. The legacy
-    ``listing.partner_feed`` provenance is asserted where the legacy arm is
-    exercised explicitly (``tests/integration/test_external_ingestion_persistence.py``).
+    One row per pinned release arm, naming the published snapshot it reads, with
+    the caller's correlation id carried through.
     """
     monkeypatch.setenv("ODP_PRODUCT_MODE", "poc")
     client = TestClient(create_app())
@@ -179,8 +175,8 @@ def test_external_data_freshness_api_exposes_lineage_and_correlation(
     assert response.status_code == 200
     body = response.json()
     assert body["correlation_id"] == "corr-fresh-api"
-    assert body["cutover"]["mode"] == "PLATFORM_PRIMARY"
-    assert body["cutover"]["legacy_external_fetch_enabled"] is False
+    # There is no mode to report and no switch back to an odayplus fetch.
+    assert set(body) == {"freshness", "availability", "correlation_id"}
     assert body["availability"] == {
         "status": "AVAILABLE",
         "reason_code": None,

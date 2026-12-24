@@ -11,17 +11,19 @@
 |---|---|
 | 工具（workflow、driver、測試，共 3 個新檔） | 分支 `fix/seed-dev-orders-reread-tooling-261224`，base 為 `seed-dev-data-backfill` 的 `9a726855a2` |
 | **須審查的確切 head** | `68185e665500f73c285f94aa2be16678f0302359` |
-| 草稿 PR 說明 | [seed-branch-pr-body.md](seed-branch-pr-body.md) |
+| 草稿 PR 說明 | [pr-description.md](pr-description.md) |
 
-工具分支的 commit 已完成，**尚未推送到 GitHub**：auto worker 執行 `git push` 未獲授權。推送後由協調者另開草稿 PR。它不修改任何既有檔案。兩個工具做成同一個 workflow 的 `restore` 與 `reread`，共用核准檢查、互斥檢查與第 6 節核對。
+工具分支**已推送**：2026-12-24T17:42:36Z 建立，17:42:52Z 以 `git ls-remote` 讀回的 SHA 等於上表的 head。推送沒有啟動任何 Actions（該分支與該 SHA 的 run 都是 0）。PR 尚未開立，由協調者另開草稿 PR。[local-verification.md](local-verification.md) 寫於推送之前，其中「尚未推送」是當時狀態。
+
+工具分支不修改任何既有檔案。兩個工具做成同一個 workflow 的 `restore` 與 `reread`，共用核准檢查、互斥檢查與第 6 節核對。
 
 協調者開草稿 PR：
 
 ```bash
-gh pr create --repo alfloop-dev/odayplus --draft --base seed-dev-data-backfill \
+sed '1,/^---$/d' docs/evidence/runtime/ODP-DEV-ORDER-RUN-REREAD-TOOLING-261224/pr-description.md | gh pr create --repo alfloop-dev/odayplus --draft --base seed-dev-data-backfill \
   --head fix/seed-dev-orders-reread-tooling-261224 \
   --title "ODP-DEV-ORDER-RUN-REREAD-TOOLING-261224: restore and reread tooling for dev orders runs" \
-  --body-file docs/evidence/runtime/ODP-DEV-ORDER-RUN-REREAD-TOOLING-261224/seed-branch-pr-body.md
+  --body-file -
 ```
 
 ## 2. 開工時重新核對

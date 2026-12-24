@@ -47,6 +47,7 @@ from models.shared_ml import (
     compute_content_digest,
 )
 from models.shared_ml.model_ready_receipt import load_model_ready_receipt
+from modules.avm.infrastructure import LifelinesLiquiditySurvivalAdapter
 from modules.learninghub import (
     LearningHubService,
     MlflowRegistryAdapter,
@@ -99,6 +100,7 @@ from tests.integration.test_model_ready_geo_views import (
     _seed_point_in_time_history,
 )
 from tests.integration.test_model_ready_geo_views import inventory_source as inventory_source
+from tests.integration.test_model_training_release import _simulated_training_case
 
 MODEL_NAME = "forecast_revenue_interval"
 SNAPSHOT_TIME = datetime(2026, 6, 27, 8, 0, tzinfo=UTC)
@@ -550,6 +552,101 @@ def test_registry_evidence_manifest_is_audit_complete(db_path) -> None:
     assert entry["artifacts"][0]["content_digest"] == compute_content_digest(
         _artifact_bytes("1.0.0")
     )
+
+
+def _data_origin_application(
+    service: LearningHubService, artifact_store: DurableArtifactStore, loaded
+) -> BoundedModelTrainingRelease:
+    return BoundedModelTrainingRelease(
+        source=SimpleNamespace(load=lambda _spec, _bounds: loaded),
+        service=service,
+        artifact_store=artifact_store,
+        git_sha="abc1234",
+        actor="ml-training-operator",
+        decision_policy=default_model_performance_drift_policy(),
+    )
+
+
+def _assert_recorded_data_origin(db_path: str, model_name: str, label: str) -> None:
+    """Reopen both stores, so nothing asserted here comes from the training process."""
+    engine, service, _ = _build_durable(db_path)
+    try:
+        remote, = service.registry._require_client().search_model_versions(
+            f"name = '{model_name}'"
+        )
+        durable = service.repository.get_model_version(model_name, "1.0.0")
+        card = service.repository.get_model_card(model_name, "1.0.0")
+    finally:
+        engine.close()
+    tagged = json.loads(remote.tags["oday.model_version.monitoring_config"])
+    assert tagged["data_origin"] == label
+    assert dict(durable.monitoring_config) == tagged
+    simulated = label == "SIMULATED"
+    assert any("SIMULATED" in text for text in card.limitations) is simulated
+    assert ("SIMULATED" in json.dumps(dict(remote.tags))) is simulated
+
+
+@pytest.mark.parametrize(
+    "origins", [("simulated", "real"), ("real", "simulated")], ids=["to-real", "to-simulated"]
+)
+@pytest.mark.parametrize("model_key", ["forecastops", "avm-liquidity"])
+def test_data_origin_label_reads_back_from_mlflow_and_follows_a_retrain(
+    db_path, monkeypatch: pytest.MonkeyPatch, model_key: str, origins: tuple[str, str]
+) -> None:
+    """MLflow tags are upserted, so a retrain must overwrite the earlier label."""
+    # The registry accepts a retrain only with the same artifact. A survival
+    # artifact embeds its fit time, so the refit reuses the first one's bytes.
+    serialize = LifelinesLiquiditySurvivalAdapter.serialize_artifact
+    serialized: list[str] = []
+
+    def first_artifact(adapter: LifelinesLiquiditySurvivalAdapter) -> str:
+        if not serialized:
+            serialized.append(serialize(adapter))
+        return serialized[0]
+
+    monkeypatch.setattr(LifelinesLiquiditySurvivalAdapter, "serialize_artifact", first_artifact)
+    spec, loaded = _simulated_training_case(model_key)
+    engine, service, artifact_store = _build_durable(db_path)
+    try:
+        application = _data_origin_application(service, artifact_store, loaded)
+        for data_origin in origins:
+            application.train(
+                spec=spec, version="1.0.0", bounds=loaded.bounds, data_origin=data_origin
+            )
+            label = data_origin.upper()
+            _assert_recorded_data_origin(db_path, spec.model_name, label)
+            assert [
+                record.metadata["data_origin"]
+                for record in artifact_store.list_artifacts_for_version(spec.model_name, "1.0.0")
+                if record.kind == "dataset_snapshot"
+            ] == [label]
+    finally:
+        engine.close()
+
+
+@pytest.mark.parametrize(
+    "origins", [("simulated", "real"), ("real", "simulated")], ids=["to-real", "to-simulated"]
+)
+def test_refused_retrain_never_relabels_the_registered_candidate(
+    db_path, origins: tuple[str, str]
+) -> None:
+    """A refit with another artifact is refused: the old artifact keeps its own label."""
+    spec, loaded = _simulated_training_case("avm-liquidity")
+    engine, service, artifact_store = _build_durable(db_path)
+    try:
+        application = _data_origin_application(service, artifact_store, loaded)
+        first, second = origins
+        application.train(spec=spec, version="1.0.0", bounds=loaded.bounds, data_origin=first)
+        with pytest.raises(ModelReadyDataError, match="immutable artifact"):
+            application.train(
+                spec=spec, version="1.0.0", bounds=loaded.bounds, data_origin=second
+            )
+        receipt = service.repository.get_backtest_receipt(spec.model_name, "1.0.0")
+        assert not receipt.passed
+        assert receipt.calibration_summary["data_origin"] == second.upper()
+    finally:
+        engine.close()
+    _assert_recorded_data_origin(db_path, spec.model_name, first.upper())
 
 
 def assert_opening_only_cohort_registry_gaps(connection, bundle, db_path: str) -> dict:

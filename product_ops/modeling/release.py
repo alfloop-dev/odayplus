@@ -87,6 +87,13 @@ from .storage import (
 )
 
 _BLOCKED_SOURCE_MARKERS = ("mock", "fixture", "synthetic", "seed")
+# What the operator declares the training rows to be. It is never inferred, and
+# the upper-case form is the label recorded with everything a run produces.
+_DATA_ORIGINS = ("real", "simulated")
+_SIMULATED_LIMITATION = (
+    "SIMULATED: trained and validated only on simulated data; "
+    "the results are not evidence of performance on real data"
+)
 _RELEASE_TYPES = {
     "shadow": ReleaseType.SHADOW,
     "canary": ReleaseType.CANARY,
@@ -148,6 +155,7 @@ class TemporalValidationReport:
 class TrainingReleaseResult:
     model_name: str
     version: str
+    data_origin: str
     dataset_snapshot_id: str
     model_artifact_uri: str
     model_artifact_sha256: str
@@ -161,6 +169,7 @@ class TrainingReleaseResult:
             "status": "registered-dev-candidate",
             "model_name": self.model_name,
             "version": self.version,
+            "data_origin": self.data_origin,
             "dataset_snapshot_id": self.dataset_snapshot_id,
             "model_artifact_uri": self.model_artifact_uri,
             "model_artifact_sha256": self.model_artifact_sha256,
@@ -177,6 +186,7 @@ class _TrainingAttempt:
 
     spec: ModelSpec
     version: str
+    data_origin: str
     snapshot_id: str
     decision_policy: DecisionPolicy
     code_version: str
@@ -291,7 +301,12 @@ class BoundedModelTrainingRelease:
         spec: ModelSpec,
         version: str,
         bounds: DataBounds,
+        data_origin: str,
     ) -> TrainingReleaseResult:
+        if data_origin not in _DATA_ORIGINS:
+            raise ModelTrainingConfigurationError(
+                f"data_origin must be one of {', '.join(_DATA_ORIGINS)}; got {data_origin!r}"
+            )
         if not version.strip():
             raise ModelTrainingConfigurationError("model version is required")
         decision_policy = self._resolve_performance_policy()
@@ -300,6 +315,7 @@ class BoundedModelTrainingRelease:
         attempt = _TrainingAttempt(
             spec=spec,
             version=version,
+            data_origin=data_origin.upper(),
             # No dataset exists yet. Never attribute a failed load to the old
             # candidate's approved snapshot or fabricate a registered snapshot.
             snapshot_id=f"unmaterialized-{uuid4()}",
@@ -410,6 +426,7 @@ class BoundedModelTrainingRelease:
                 "bounds_start": bounds.start.isoformat(),
                 "bounds_end": bounds.end.isoformat(),
                 "row_count": len(prepared),
+                "data_origin": attempt.data_origin,
             },
         )
         feature = FeaturePipelineRunner(
@@ -554,6 +571,7 @@ class BoundedModelTrainingRelease:
                 calibration_summary={
                     "metrics_basis": "temporal_holdout" if temporal else "not_evaluated",
                     "sample_quality": dict(attempt.sample_quality),
+                    "data_origin": attempt.data_origin,
                     **(
                         {"temporal_validation": _temporal_receipt_evidence(temporal)}
                         if temporal
@@ -601,6 +619,7 @@ class BoundedModelTrainingRelease:
             calibration_summary={
                 **calibration_summary,
                 "sample_quality": dict(attempt.sample_quality),
+                "data_origin": attempt.data_origin,
                 "temporal_validation": _temporal_receipt_evidence(temporal),
             },
             requested_by=self.actor,
@@ -950,6 +969,7 @@ class BoundedModelTrainingRelease:
             metrics=metrics,
             stage=ModelStage.DEV,
             monitoring_config={
+                "data_origin": attempt.data_origin,
                 "artifact_sha256": result.model_artifact.content_digest,
                 "dataset_snapshot_sha256": snapshot_artifact_sha256,
                 "temporal_validation_sha256": temporal_record.content_digest,
@@ -961,6 +981,7 @@ class BoundedModelTrainingRelease:
         card = _model_card(
             spec=spec,
             version=version,
+            data_origin=attempt.data_origin,
             dataset_snapshot_id=snapshot_id,
             validation_run_id=result.validation_run.validation_run_id,
             temporal=temporal,
@@ -971,6 +992,7 @@ class BoundedModelTrainingRelease:
         return TrainingReleaseResult(
             model_name=registered.model_name,
             version=registered.version,
+            data_origin=attempt.data_origin,
             dataset_snapshot_id=registered.dataset_snapshot_id,
             model_artifact_uri=registered.artifact_uri,
             model_artifact_sha256=result.model_artifact.content_digest,
@@ -1052,6 +1074,7 @@ class BoundedModelTrainingRelease:
             run_id=run_id,
             git_sha=self.git_sha,
             monitoring_config={
+                "data_origin": attempt.data_origin,
                 "artifact_sha256": model_record.content_digest,
                 "dataset_snapshot_sha256": snapshot_artifact_sha256,
                 "temporal_validation_sha256": temporal_record.content_digest,
@@ -1064,6 +1087,7 @@ class BoundedModelTrainingRelease:
         card = _model_card(
             spec=spec,
             version=version,
+            data_origin=attempt.data_origin,
             dataset_snapshot_id=snapshot_id,
             validation_run_id=validation.validation_run_id,
             temporal=temporal,
@@ -1074,6 +1098,7 @@ class BoundedModelTrainingRelease:
         return TrainingReleaseResult(
             model_name=registered.model_name,
             version=registered.version,
+            data_origin=attempt.data_origin,
             dataset_snapshot_id=registered.dataset_snapshot_id,
             model_artifact_uri=registered.artifact_uri,
             model_artifact_sha256=model_record.content_digest,
@@ -2581,6 +2606,7 @@ def _model_card(
     *,
     spec: ModelSpec,
     version: str,
+    data_origin: str,
     dataset_snapshot_id: str,
     validation_run_id: str,
     temporal: TemporalValidationReport,
@@ -2624,6 +2650,7 @@ def _model_card(
         limitations=(
             "Only approved canonical model-ready rows inside the bounded snapshot are represented",
             "Predictions require human review in the consuming workflow",
+            *((_SIMULATED_LIMITATION,) if data_origin == "SIMULATED" else ()),
         ),
         known_biases=("Segments below the configured minimum sample size are not promotable",),
         privacy_review="PASSED",
@@ -2762,6 +2789,12 @@ def _parser() -> argparse.ArgumentParser:
     train.add_argument("--start", required=True)
     train.add_argument("--end", required=True)
     train.add_argument("--max-rows", type=int, default=100_000)
+    train.add_argument(
+        "--data-origin",
+        choices=_DATA_ORIGINS,
+        required=True,
+        help="whether the training rows are real or simulated; recorded with the candidate",
+    )
 
     promote = subcommands.add_parser(
         "promote",
@@ -2817,6 +2850,7 @@ def main(
                         spec=spec,
                         version=args.version,
                         bounds=bounds,
+                        data_origin=args.data_origin,
                     ).to_dict(),
                     sort_keys=True,
                 )

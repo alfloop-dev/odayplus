@@ -87,10 +87,15 @@
   white-space: nowrap;
 }
 
-.tab:hover,
+.tab:hover {
+  color: #0f172a;
+}
+
+/* .tabs scrolls horizontally: keep the ring inside the tab so it is not clipped. */
 .tab:focus-visible {
   color: #0f172a;
-  outline: none;
+  outline: 2px solid #2e3a97;
+  outline-offset: -2px;
 }
 
 .tab[aria-current="page"] {
@@ -362,13 +367,19 @@
 
 .evidenceChip {
   cursor: pointer;
+  /* Native focus scrolling must also reveal the outer focus ring. */
+  scroll-margin: 4px;
 }
 
 .evidenceChip:hover,
-.evidenceChip:focus-visible,
 .evidenceChip[aria-pressed="true"] {
   border-color: #12909f;
-  outline: none;
+}
+
+.evidenceChip:focus-visible {
+  border-color: #12909f;
+  outline: 2px solid #2e3a97;
+  outline-offset: 2px;
 }
 
 .evidenceChip small {
@@ -1625,8 +1636,7 @@
 .approvalGrid .evidenceBlock h4 { margin: 0 0 6px; font-weight: 700; }
 .approvalGrid .evidenceChip,
 .approvalGrid .emptyChip { border: 0; }
-.approvalGrid .evidenceChip:hover,
-.approvalGrid .evidenceChip:focus-visible { outline: 2px solid #12909f; outline-offset: 2px; }
+.approvalGrid .evidenceChip:hover { outline: 2px solid #12909f; outline-offset: 2px; }
 .approvalGrid .evidenceDetail { margin-top: 8px; }
 .approvalGrid .referenceRow { display: block; margin-top: 8px; color: #6d4fa3; font-weight: 600; overflow-wrap: anywhere; }
 .approvalGrid .decisionBox { display: block; margin-top: 14px; border-color: #eef1f6; }

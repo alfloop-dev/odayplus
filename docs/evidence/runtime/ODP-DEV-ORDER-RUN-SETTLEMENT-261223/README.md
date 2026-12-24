@@ -10,7 +10,7 @@
 - 乾淨的舊格式 run 用現有規則重讀就能結清。另外 **5** 筆需要核准結清，比開卡時多 1 筆：`d665b471` 也需要。它失敗前已寫入 4,190 筆 lineage，現有「空失敗」規則永遠不會接受它。
 - **目前有一個前置阻擋**：`d665b471` 寫入的訂單中有 145 筆已從模擬來源刪除，內容無法重現，結清會被拒絕。先還原這 145 筆（第 4 節），否則 dev 的合格數仍是 0。
 - 每日餵送已由 #2067 改用 dev 版程式（2026-12-24 併入 `seed-dev-data-backfill`，首跑 Actions 51474367526 成功）。從 2026-12-23 這天起不再新增舊格式 run，步驟 57 的迄日不必延後。
-- 第 4、5 節的執行工具是 `seed-dev-orders-reread` workflow，在分支 `fix/seed-dev-orders-reread-tooling-261224`，**尚未合併、未執行**。證據見 `../ODP-DEV-ORDER-RUN-REREAD-TOOLING-261224/`。
+- 第 4、5 節的執行工具是 `seed-dev-orders-reread` workflow，分支 `fix/seed-dev-orders-reread-tooling-261224` 已推送，2026-12-24T17:42:52Z 讀回的遠端 SHA 為 `68185e665500f73c285f94aa2be16678f0302359`；**未合併、未執行**。本機測試結果見 [local-verification.md](../ODP-DEV-ORDER-RUN-REREAD-TOOLING-261224/local-verification.md)。
 
 ## 2. 重新核對的事實
 
@@ -75,7 +75,7 @@ WHERE l.run_id = 'd665b471-3585-43d1-bf11-b40ffe5d6292' ORDER BY 1;   -- 預期 
 
 **B. 安裝本版 view**（合約版本 `2026-12-23.1`）：走既有部署流程，或 `python -m product_ops.modeling.install_views install`。Deploy Dev 51421815999 已部署含本版的 `f0c16f8241`，但 view 是否已裝好未讀回；工具找不到核准表時會拒絕執行。
 
-**執行工具**（C、D 與第 4 節共用）。先由協調者合併工具分支。合併只會觸發離線檢查：沒有 dev environment、沒有密鑰、不連線。這次檢查同時讓 GitHub 登記 workflow，之後才能手動觸發。GitHub 文件說明「執行過一次後可用 CLI 對任何分支觸發」；`seed-dev-store-opening` 也是這樣登記（push 50615001191，之後手動 50615566198），`main` 上同樣沒有它。
+**執行工具**（C、D 與第 4 節共用）。工具分支已推送；以下指令要等它完成獨審並合併到 `seed-dev-data-backfill` 後才能用。合併只會觸發離線檢查：沒有 dev environment、沒有密鑰、不連線。這次檢查預期會讓 GitHub 登記 workflow，之後才能手動觸發。**這個 workflow 能否手動觸發尚未實測**；依據與限制見 [pr-description.md](../ODP-DEV-ORDER-RUN-REREAD-TOOLING-261224/pr-description.md)。
 
 ```bash
 run() { gh workflow run seed-dev-orders-reread.yml --repo alfloop-dev/odayplus --ref seed-dev-data-backfill "$@"; }
@@ -89,10 +89,12 @@ run -f operation=reread -f from_step=1 -f to_step=12 \
 ```
 
 - 順序：`check` → `restore` → `reread`。步驟 58 是 D 的每日證明。
-- 五項核准資訊缺一就在任何連線前失敗。工具不帶預設值，也不取觸發者。**repo 是公開的**，輸入值與 log 任何人都看得到，不要填個資、內部網址或其他敏感內容。
+- 確認字串必須完全相符：`restore` 用 `WRITE-DEV-SIMULATED-ORDERS restore`；`reread` 用 `WRITE-DEV-SIMULATED-ORDERS reread <起>-<迄>`，起迄要與 `from_step`、`to_step` 相同，單一步驟寫成 `22-22`。
+- 五項核准資訊由執行者在觸發時逐項輸入，缺一就在連線資料庫或 Mongo 前失敗。工具不帶預設值，也不取觸發者。核准時間必須含時區且不得在未來，佐證必須是 https 網址，紀錄人不得與核准人相同。`check` 只讀，不需要這些輸入。**repo 是公開的**，輸入值與 log 任何人都看得到，不要填個資、內部網址或其他敏感內容。
 - 核准結清的步驟（22、24、33、53、54）建議各自單獨觸發，讓理由對應到該 run。
 - 續跑：從結果列印的 `next_step` 開始。已完成的步驟自動略過；前面有未完成的步驟就拒絕，不能跳號。
-- 每次觸發只有一個寫入 job。預估超過 270 分鐘的步驟不會開始，結果顯示 `PAUSED next_step=N`，不算失敗。以每筆 1.8 秒估算可分為 1–12、13–20、21、22、23–26、27–42、43–57、58，合計約 27 小時；以 1.3 秒估算約 18 小時。
+- 批次大小：workflow 固定設定 `ODP_DATA_BATCH_SIZE=20000`，不必輸入。每步開始前先數來源筆數，超過 20,000 就拒絕，確保一步只用一個來源批次。
+- 每次觸發只有一個寫入 job（GitHub 時限 340 分鐘）。預估會讓 job 超過 270 分鐘的步驟不會開始，結果顯示 `PAUSED next_step=N`，不算失敗。以每筆 1.8 秒估算可分為 1–12、13–20、21、22、23–26、27–42、43–57、58，合計約 27 小時；以 1.3 秒估算約 20 小時（都含每步 3 分鐘的額外時間）。
 
 **每日餵送的安排**。工具與每日餵送、gapfill 使用同一個 concurrency group，GitHub 不會讓它們同時執行。同組只保留一個等待中的 run，較新的會取消較舊的，所以：
 
@@ -102,10 +104,10 @@ run -f operation=reread -f from_step=1 -f to_step=12 \
 
 **dev 資料庫負載**。實例是 `oday-dev-sql`，repo 紀錄為 1 vCPU、3.75 GB。
 
-- 重讀是單一連線逐筆處理，每筆 1.3–1.8 秒，本機同樣筆數約 0.04 秒，時間幾乎都在網路往返，資料庫負擔低。
-- 依任務說明，2026-12-21 的網頁逾時由盤點造成；當天的 `seed-dev-forecast-train` 50699418744 查了約 19 分鐘後取消。工具不查 Forecast view，並拒絕與該 workflow 同時執行。
+- 重讀是單一連線逐筆處理，每筆 1.3–1.8 秒，原卡在本機演練時約 0.04 秒，時間幾乎都在網路往返，資料庫負擔低。
+- 依原卡說明，2026-12-21 的網頁逾時由盤點造成；Actions 顯示當天的 `seed-dev-forecast-train` 50699418744 約 20 分鐘後被取消。工具不查 Forecast view，並拒絕與該 workflow 同時執行。
 - 工具的所有連線都設定：等鎖 60 秒、單一查詢 10 分鐘即停止，並關閉平行查詢。結清 view 每個步驟只多查一次。
-- 每筆訂單各自提交，沒有長時間 transaction；本機以 5,738 筆執行步驟 22 時，同時持有的 advisory lock 最多 2 個。
+- 每筆訂單各自提交，沒有長時間 transaction；原卡在本機以 5,738 筆演練步驟 22 時，同時持有的 advisory lock 最多 2 個。
 - 步驟 22 最久，約 2–3 小時。以上是推估，dev 的實際負載未量測；第一次執行時請觀察 dev 網頁，變慢就依下列方法停止。
 
 **停止方法**：
@@ -255,17 +257,23 @@ SELECT count(*) FILTER (WHERE is_training_eligible), count(*) FROM model_ready.f
 ## 8. 風險與未完成
 
 - **dev 未寫入、未讀回。** 5 筆 run 的內容是否能重現，只有在 dev 執行時才知道；本機測試用合成內容證明判定邏輯。
-- 還原與重讀工具尚未合併、未在 GitHub 或 dev 執行；`d665b471` 的 145 筆尚未還原。
-- **每日餵送中斷會留下看不出來的缺口（#2067 未處理）。** 它以「資料庫最新訂單日」決定從哪天開始。若在寫入訂單後、run 完成前中斷，下一次會認為那天已完成，跳過並顯示成功。訂單是逐筆提交的，所以那天**可能只有部分訂單**；那筆 run 也會一直停在 `RUNNING` 或 `FAILED`，Forecast 合格數再度變 0。餵送失敗或取消後，請執行 `check`，看 `unsettled_not_in_plan`。處理方式是核准後重讀那一天，會同時補齊訂單並結清 run（`RUNNING` 需滿 24 小時），使用該日的 UTC 視窗：
+- 還原與重讀工具已推送，但未合併、未在 GitHub 或 dev 執行；`d665b471` 的 145 筆尚未還原。
+- 工具尚未實測的項目：GitHub 上的手動觸發、concurrency 排隊與讓出、取消訊號與 job 時限；Atlas 是否允許 transaction；Cloud SQL Proxy 與 GCP 憑證能否維持整個 job；dev 的實際內容與資料庫負載。詳見 [local-verification.md](../ODP-DEV-ORDER-RUN-REREAD-TOOLING-261224/local-verification.md) 第 4 節。
+- **每日餵送中斷後，隔日會跳過那一天並顯示成功（#2067 未處理）。** 它以「資料庫最新訂單日」決定從哪天開始。若在寫入訂單後、run 完成前中斷，下一次會認為那天已完成，跳過並顯示成功。訂單是逐筆提交的，所以那天**可能只有部分訂單**；那筆 run 也會一直停在 `RUNNING` 或 `FAILED`，Forecast 合格數再度變 0。餵送失敗或取消後，請執行 `check`，看 `unsettled_not_in_plan`。處理方式是核准後重讀那一天，會同時補齊訂單並結清 run（`RUNNING` 需滿 24 小時），使用該日的 UTC 視窗：
 
   ```bash
   uv run --frozen python -m product_ops.data_platform.backfill --kind orders --no-resume \
     --start <該日>T00:00:00Z --end <次日>T00:00:00Z --partition-days 1 --max-partitions 1 \
     --settle-run <run id> <其餘 --settlement-* 參數同步驟 53>
   ```
-- **以下 workflow 不得執行，也不得修改其檔案**（除 `seed-dev-data` 外，修改會觸發執行）：
-  - `seed-dev-orders-gapfill`、`seed-dev-orders-history-chunks`、`seed-dev-orders`、`seed-dev-data`：仍用舊程式，會再產生未結清的 run。後三個不在 concurrency group 內，會與每日餵送重疊。
-  - `seed-dev-sitescore-tenant`：會再刪除剛還原的 145 筆。修改 `synthetic_source.py` 或 history-chunks 的 driver 也會觸發它。
+- **以下四個舊 workflow 不得執行**。它們仍用舊程式，會再產生未結清的 run：
+  1. `seed-dev-orders-gapfill`
+  2. `seed-dev-orders-history-chunks`
+  3. `seed-dev-orders`
+  4. `seed-dev-data`
+
+  前三個的檔案也不得修改，因為合併到 `seed-dev-data-backfill` 就會觸發執行。後三個不在每日餵送的 concurrency group 內，會與餵送重疊。
+- 另外，第 4 節還原後也不得再執行 `seed-dev-sitescore-tenant`：它會再刪除剛還原的 145 筆。修改 `synthetic_source.py` 或 history-chunks 的 driver 也會觸發它。
 - 2026-12-20 的 diagnose 在查 view 約 20 分鐘後被取消。dev 規模下的 Forecast view 時間未量測。結清 view 本身的本機量測見下表。
 - 不使用 PR #1847。
 
