@@ -94,7 +94,9 @@ def _atomic_intake_submission(method: Callable[..., Any]) -> Callable[..., Any]:
                     if authorize is None and not self._seed_fixtures and transaction is not None:
                         raise NetworkListingPolicyError("INTAKE_SCOPE_CONTEXT_REQUIRED")
                     if authorize is not None:
-                        authorize(_copy(self._listing_intake(kwargs["intake_id"])))
+                        current = _copy(self._listing_intake(kwargs["intake_id"]))
+                        self._lock_cut_over_policy()
+                        authorize(current)
                 return method(self, *args, **kwargs)
         except BaseException:
             if before is not None:
@@ -749,6 +751,20 @@ class NetworkListingService:
                 raise NetworkListingPolicyError("CANONICAL_TENANT_REQUIRED") from exc
         return value
 
+    def _lock_cut_over_policy(self) -> None:
+        """Hold the flag row before this transaction's first access record.
+
+        Flag administration updates its row and then takes the durable audit
+        chain. Authorizing inside the transaction takes that same chain, so
+        reading the flag only afterwards would deadlock with a flag change.
+        Nothing is decided or reported here: the caller's grant comes first,
+        and an unusable owner is refused by ``_refuse_cut_over_write``.
+        """
+        try:
+            self._cut_over({})
+        except NetworkListingWriteUnavailable:
+            pass
+
     def _refuse_cut_over_write(self, *records: dict[str, Any]) -> None:
         """Refuse a legacy write to any recorded row whose source has moved.
 
@@ -758,10 +774,19 @@ class NetworkListingService:
         before the first change. The tenant is this service's verified one and
         the source is the row's recorded ``sourceId``, never a request value.
         Inside the caller's transaction ``is_enabled`` holds the flag row until
-        commit, so an activation and this write cannot both succeed.
+        commit, so an activation and this write cannot both succeed. A command
+        that authorizes in that transaction already holds the row by now; see
+        ``_lock_cut_over_policy``.
         """
+        if self._cut_over(*records):
+            raise NetworkListingWriteRetired(
+                "LEGACY_INTAKE_WRITE_RETIRED: use the canonical intake workflow for this source"
+            )
+
+    def _cut_over(self, *records: dict[str, Any]) -> bool:
+        """Whether any row's source has moved, read from the bound flag owner."""
         if self._feature_flags is FLAG_OWNER_NOT_WIRED:
-            return
+            return False
         from shared.infrastructure.persistence.feature_flags import (
             FeatureFlagStoreUnavailable,
             require_durable_flag_owner,
@@ -773,17 +798,13 @@ class NetworkListingService:
             if engine is not None:
                 owner = require_durable_flag_owner(owner, engine, queue=self._job_queue)
             elif owner is None:
-                return  # A process-local fixture has no durable rollout policy.
-            retired = any(
+                return False  # A process-local fixture has no durable rollout policy.
+            return any(
                 owner.is_enabled(_CUT_OVER_FLAG, tenant_id=self._tenant_id, source_id=record.get("sourceId"))
                 for record in records
             )
         except FeatureFlagStoreUnavailable as exc:
             raise NetworkListingWriteUnavailable("INTAKE_WRITE_POLICY_UNAVAILABLE") from exc
-        if retired:
-            raise NetworkListingWriteRetired(
-                "LEGACY_INTAKE_WRITE_RETIRED: use the canonical intake workflow for this source"
-            )
 
     def refuse_cut_over_intake(self, intake_id: str) -> None:
         """Apply the same check to a stored Intake outside an Operator command."""
@@ -2358,6 +2379,7 @@ class NetworkListingService:
         if authorize_existing is None and not self._seed_fixtures:
             raise NetworkListingPolicyError("LISTING_SCOPE_CONTEXT_REQUIRED")
         if authorize_existing is not None:
+            self._lock_cut_over_policy()
             for record in records:
                 authorize_existing(_copy(record))
 

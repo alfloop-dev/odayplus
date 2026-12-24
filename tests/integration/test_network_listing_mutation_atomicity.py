@@ -7,6 +7,7 @@ producer-owned revision CAS, human acceptance, or production cloud delivery.
 
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from functools import partial
 from threading import Event
@@ -24,7 +25,8 @@ from modules.opsboard.application.network_listings import (
     NetworkListingConflict,
     NetworkListingService,
 )
-from shared.auth import Role
+from shared.audit import AuditEvent
+from shared.auth import Principal, Role, Scope
 from shared.auth.feature_flags import FeatureFlag, FlagScope, FlagScopeBinding
 from shared.infrastructure.persistence.audit_log import DurableAuditLog
 from shared.infrastructure.persistence.document_store import SqliteDocumentStore
@@ -102,14 +104,14 @@ def _wired_resolver(engine, monkeypatch, *, seed=True):
     return resolver, listings, intakes
 
 
-def _invoke(resolver, action, *, key="synthetic-atomic-once"):
+def _invoke(resolver, action, *, key="synthetic-atomic-once", authorize_existing=lambda row: None):
     args = {
         "reason": "Synthetic operator reason retained with the atomic receipt",
         "actor_name": ACTOR, "actor_role_id": "site_reviewer",
         "idempotency_key": key,
         "correlation_id": "00000000-0000-0000-0000-000000000301",
         "if_match": 'W/"7"',
-        "authorize_existing": lambda row: None,
+        "authorize_existing": authorize_existing,
     }
     if action == "merge":
         args.update(source_listing_id=SOURCE, target_listing_id=TARGET,
@@ -889,6 +891,255 @@ def test_legacy_write_waits_for_uncommitted_activation_then_refuses(bridge_datab
         admin.engine.close()
 
 
+# Flag administration updates the flag row and then takes the durable audit chain.
+# A command rechecks its grant inside its own transaction, and that access record
+# takes the same chain, so the flag row must be locked first.
+MARKERS = ["archive", "merge"]
+
+
+def _access_events(bundle, since=()):
+    """Authorization access records, read through the verified durable chain."""
+    known = {event.event_id for event in since}
+    return [event for event in bundle.audit_log.list_events()
+            if event.event_type == "security.authorization" and event.event_id not in known]
+
+
+def _move_case(admin, zone):
+    """Another replica commits a new heat zone for the only retained case."""
+    store = admin.assisted_intake_store
+    with admin.engine.transaction():
+        # A command that already holds the row must fail here, not hang.
+        admin.engine.execute("SET LOCAL lock_timeout = '5s'")
+        store.refresh(TENANT)
+        with store.transaction():
+            (row,) = store.intakes.values()
+            row["scope"]["heat_zone_id"] = zone
+            row["version"] += 1
+            store.flush()
+
+
+def _activate_with_audit(admin, source):
+    """Flag administration's own transaction and lock order, for the activation it still refuses."""
+    with admin.engine.transaction():
+        _store_flag(admin.registry, source=source)
+        admin.audit_log.record(AuditEvent(
+            event_type="feature_flag.enable", actor="synthetic-admin", action="enable",
+            resource=f"feature_flag:{KEY}", outcome="allow", correlation_id="synthetic-flag-change"))
+
+
+def _disable(admin):
+    admin.registry.execute(
+        "disable", KEY, actor="synthetic-admin", correlation_id="synthetic-flag-change",
+        audit_log=admin.audit_log, queue=admin.job_queue)
+
+
+@pytest.fixture
+def legacy_writer(request, monkeypatch):
+    """One retained command and a flag administrator, each on its own PostgreSQL engine."""
+    engines = []
+
+    def build(action):
+        if action in MARKERS:
+            from shared.infrastructure.persistence.postgresql import PostgresEngine
+
+            url = request.getfixturevalue("intake_blank_db").url()
+            engines.extend(PostgresEngine(url, validate_schema=False) for _ in range(2))
+            engine, other = engines
+            engine.execute("CREATE SCHEMA audit")
+            engine.execute("CREATE TABLE audit.audit_events (audit_event_id UUID PRIMARY KEY, "
+                           "tenant_id UUID NOT NULL, event_sha256 TEXT NOT NULL, worm_object_uri TEXT)")
+            resolver, registry, listings = _listing_resolver(engine, monkeypatch)
+            source = listings.get_listing(SOURCE).source_id
+            writer = SimpleNamespace(engine=engine, registry=registry, audit_log=DurableAuditLog(engine))
+            admin_registry = DurableFeatureFlagRegistry(SqliteDocumentStore(other))
+            admin = SimpleNamespace(engine=other, registry=admin_registry, audit_log=DurableAuditLog(other),
+                                    job_queue=DurableJobQueue(other, flags=admin_registry))
+
+            def authorize(row):
+                # The route's own policy and access record, on the locked row.
+                routes.authorize_intake_action(
+                    Principal(subject_id=ACTOR, roles=frozenset({Role.SITE_REVIEWER}),
+                              scope=Scope(tenant_id=TENANT)),
+                    action, resource={**row, "tenantId": TENANT}, risk_acknowledged=True,
+                    risk_summary="Synthetic local risk", audit_log=writer.audit_log)
+
+            def send(key="synthetic-interleaved"):
+                try:
+                    result = _invoke(resolver, action, key=key, authorize_existing=authorize)
+                except NetworkListingConflict as exc:
+                    return 409, str(exc)
+                except network_listings.NetworkListingWriteUnavailable as exc:
+                    return 503, str(exc)
+                return 200, result
+        else:
+            database = request.getfixturevalue("bridge_database")
+            _as_reviewer(database)
+            writer, admin = _bundle(database, monkeypatch), _bundle(database, monkeypatch)
+            engines.extend((writer.engine, admin.engine))
+            client, intake_id, source = _client(monkeypatch, writer), _ready_intake(writer), INTAKE_SOURCE
+            writer = SimpleNamespace(engine=writer.engine, registry=writer.feature_flag_registry,
+                                     audit_log=writer.audit_log)
+            admin = SimpleNamespace(engine=admin.engine, registry=admin.feature_flag_registry,
+                                    audit_log=admin.audit_log, job_queue=admin.job_queue)
+
+            def send(key="synthetic-interleaved"):
+                response = _command(client, action, intake_id, key=key)
+                body = response.json()
+                return response.status_code, body if response.status_code == 200 else body["detail"]
+        # An activation that refuses this source is committed by the test itself.
+        _store_flag(writer.registry, source="synthetic.other-source")
+        return SimpleNamespace(send=send, source=source, writer=writer, admin=admin)
+
+    try:
+        yield build
+    finally:
+        for engine in engines:
+            engine.close()
+
+
+def _interleave(case, monkeypatch, change):
+    """Run ``change`` once the command is about to lock the flag row, and let it take the row first."""
+    at_flag, row_held = Event(), Event()
+    read_flag, put_flag = case.writer.registry.is_enabled, case.admin.registry.store.compare_and_put
+
+    def read_after_the_change_holds_the_row(*args, **kwargs):
+        at_flag.set()
+        assert row_held.wait(30), "Synthetic flag change coordination timed out"
+        return read_flag(*args, **kwargs)
+
+    def put_then_report(*args, **kwargs):
+        stored = put_flag(*args, **kwargs)
+        row_held.set()
+        return stored
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=2) as pool:
+        patch.setattr(case.writer.registry, "is_enabled", read_after_the_change_holds_the_row)
+        patch.setattr(case.admin.registry.store, "compare_and_put", put_then_report)
+        try:
+            write = pool.submit(case.send)
+            assert at_flag.wait(30)
+            changed = pool.submit(change)
+            # Neither side may be aborted as a deadlock victim.
+            changed.result(timeout=60)
+            return write.result(timeout=60)
+        finally:
+            row_held.set()
+
+
+@live
+@pytest.mark.parametrize("action", ACTIONS + MARKERS)
+def test_legacy_command_and_flag_disable_finish_when_they_interleave(legacy_writer, monkeypatch, action):
+    case = legacy_writer(action)
+    before, seen = _business_rows(case.writer.engine), _access_events(case.writer)
+    version = case.admin.registry.read_versioned()[1]
+    status, result = _interleave(case, monkeypatch, partial(_disable, case.admin))
+    assert status == 200, result
+    flags, current = case.admin.registry.read_versioned()
+    assert not flags[KEY].enabled and current == version + 1
+    assert len(case.writer.audit_log.list_events(correlation_id="synthetic-flag-change")) == 1
+    # The Operator gate, the route's attempt, then the recheck under the locks.
+    # The resolver alone serves the markers; merge authorizes both rows it writes.
+    recorded = {"archive": 1, "merge": 2}.get(action, 3)
+    assert [event.outcome for event in _access_events(case.writer, seen)] == ["allow"] * recorded
+    changed = _business_rows(case.writer.engine)
+    assert changed != before
+    # The committed receipt, not a second write, answers the same key.
+    assert case.send() == (200, result)
+
+
+@live
+@pytest.mark.parametrize("action", ACTIONS + MARKERS)
+def test_legacy_command_is_refused_when_an_interleaved_activation_commits_first(
+    legacy_writer, monkeypatch, action,
+):
+    case = legacy_writer(action)
+    before, seen = _business_rows(case.writer.engine), _access_events(case.writer)
+    status, detail = _interleave(case, monkeypatch, partial(_activate_with_audit, case.admin, case.source))
+    assert status == 409 and detail.startswith(RETIRED), detail
+    assert _business_rows(case.writer.engine) == before
+    assert len(case.writer.audit_log.list_events(correlation_id="synthetic-flag-change")) == 1
+    # Both records made before the transaction stay; the recheck rolls back with it.
+    recorded = 0 if action in MARKERS else 2
+    assert [event.outcome for event in _access_events(case.writer, seen)] == ["allow"] * recorded
+
+
+@live
+@pytest.mark.parametrize("action", ACTIONS + MARKERS)
+def test_flag_activation_with_its_audit_completes_after_an_admitted_legacy_command(
+    request, legacy_writer, monkeypatch, action,
+):
+    case = legacy_writer(action)
+    admitted, release = Event(), Event()
+    original = NetworkListingService._save_write
+
+    def hold_before_commit(self, write, response):
+        original(self, write, response)
+        admitted.set()
+        assert release.wait(60), "Synthetic writer coordination timed out"
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=2) as pool:
+        patch.setattr(NetworkListingService, "_save_write", hold_before_commit)
+        try:
+            write = pool.submit(case.send)
+            assert admitted.wait(30)
+            change = pool.submit(_activate_with_audit, case.admin, case.source)
+            _wait_for_blocked_statement(request.getfixturevalue("intake_blank_db"), "UPDATE durable_documents SET data")
+            assert not change.done() and not write.done()
+        finally:
+            release.set()
+        assert write.result(timeout=60)[0] == 200
+        change.result(timeout=60)
+    assert case.admin.registry.read_versioned()[0][KEY].enabled
+    assert len(case.writer.audit_log.list_events(correlation_id="synthetic-flag-change")) == 1
+    before = _business_rows(case.writer.engine)
+    status, detail = case.send("synthetic-after-activation")
+    assert status == 409, detail
+    assert _business_rows(case.writer.engine) == before
+
+
+@live
+@pytest.mark.parametrize("policy", ["inactive", "active", "corrupt"])
+@pytest.mark.parametrize("action", ACTIONS)
+def test_grant_lost_before_the_locks_gets_the_same_denial_whatever_the_flag_says(
+    bridge_database, monkeypatch, action, policy,
+):
+    _as_reviewer(bridge_database)
+    bundle, admin = _bundle(bridge_database, monkeypatch), _bundle(bridge_database, monkeypatch)
+    pending = []
+
+    class MovesCaseAfterTheRouteRecord(DurableAuditLog):
+        def record(self, event):
+            recorded = super().record(event)
+            if pending and event.resource.startswith("intake/"):
+                pending.pop()()
+            return recorded
+
+    try:
+        intake_id = _ready_intake(bundle)
+        _move_case(admin, "synthetic-original-zone")
+        client = _client(monkeypatch, replace(bundle, audit_log=MovesCaseAfterTheRouteRecord(bundle.engine)))
+        client.headers["x-heat-zone-ids"] = "synthetic-original-zone"
+        if policy == "active":
+            _store_flag(bundle.feature_flag_registry)
+        elif policy == "corrupt":
+            bundle.feature_flag_registry.store.put(COLLECTION, DOCUMENT, {"schema_version": 1, "flags": {}})
+        seen = _access_events(bundle)
+        pending.append(partial(_move_case, admin, "synthetic-moved-zone"))
+        denied = _command(client, action, intake_id)
+        assert not pending
+        assert (denied.status_code, denied.json()) == (403, {"detail": "SCOPE_DENIED"})
+        # The gate and the attempt are kept; the recheck rolls back with the command.
+        assert [event.outcome for event in _access_events(bundle, seen)] == ["allow", "allow"]
+        store = bundle.assisted_intake_store
+        store.refresh(TENANT)
+        (row,) = store.intakes.values()
+        assert row["scope"]["heat_zone_id"] == "synthetic-moved-zone" and row["state"] == "READY"
+        assert not store.promotions
+    finally:
+        bundle.engine.close()
+        admin.engine.close()
+
+
 def _run_until_settled(bundle, job_id):
     from apps.worker.oday_worker.main import ODayWorker
 
@@ -1518,13 +1769,6 @@ def test_v1_write_waits_for_uncommitted_activation_then_refuses(bridge_database,
 V1_LOCKED_COMMANDS = {"request-promotion": "PENDING_REVIEW", "retry-job": "QUEUED"}
 
 
-def _access_events(bundle, since=()):
-    """Authorization access records, read through the verified durable chain."""
-    known = {event.event_id for event in since}
-    return [event for event in bundle.audit_log.list_events()
-            if event.event_type == "security.authorization" and event.event_id not in known]
-
-
 @live
 @pytest.mark.parametrize("command", V1_LOCKED_COMMANDS)
 def test_v1_command_and_flag_disable_finish_when_they_interleave(bridge_database, monkeypatch, command):
@@ -1614,18 +1858,6 @@ def test_v1_grant_lost_before_the_row_lock_is_denied_and_audited(bridge_database
                 pending.pop()()
             return recorded
 
-    def move_to(zone):
-        store = admin.assisted_intake_store
-        with admin.engine.transaction():
-            # A command that already holds the row must fail here, not hang.
-            admin.engine.execute("SET LOCAL lock_timeout = '5s'")
-            store.refresh(TENANT)
-            with store.transaction():
-                (row,) = store.intakes.values()
-                row["scope"]["heat_zone_id"] = zone
-                row["version"] += 1
-                store.flush()
-
     try:
         client = _v1_client(bundle, audit_log=MovesCaseAfterFirstRecord(bundle.engine))
         send = _v1_command(bridge_database, bundle, client, monkeypatch, command)
@@ -1633,12 +1865,12 @@ def test_v1_grant_lost_before_the_row_lock_is_denied_and_audited(bridge_database
         store.refresh(TENANT)
         (row,) = store.intakes.values()
         if not row["scope"].get("heat_zone_id"):
-            move_to("synthetic-original-zone")
+            _move_case(admin, "synthetic-original-zone")
             store.refresh(TENANT)
             (row,) = store.intakes.values()
         client.headers["x-heat-zone-ids"] = row["scope"]["heat_zone_id"]
         seen = _access_events(bundle)
-        pending.append(partial(move_to, "synthetic-moved-zone"))
+        pending.append(partial(_move_case, admin, "synthetic-moved-zone"))
         denied = send()
         assert denied.status_code == 403 and denied.json()["detail"] == "SCOPE_DENIED", denied.text
         assert not pending
