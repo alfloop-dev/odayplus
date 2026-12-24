@@ -2139,7 +2139,8 @@ else:
                                               idempotency_key=key, at=at)
                 return receipt_model(**updated).model_dump(), 200
 
-            return replay(key, body, tenant_id, principal.subject_id, operation_id, make, resource_id=resource_id)
+            return replay(key, body, tenant_id, principal.subject_id, operation_id, make,
+                          cutover=None, resource_id=resource_id)
 
         def native_intake_owner(request: Request, tenant_id: str, intake_id: str | None) -> tuple[Any, str] | None:
             """Retained Intake records keep their path; otherwise only a recorded native row selects native."""
@@ -2260,6 +2261,53 @@ else:
         def fingerprint(body: Any) -> str:
             return hashlib.sha256(json.dumps(body, sort_keys=True, default=str).encode()).hexdigest()
 
+        def refuse_cut_over_write(request: Request, tenant_id: str, *retained: dict[str, Any]) -> None:
+            """Ask the Operator writer's own cutover check about the retained rows a command writes.
+
+            NetworkListingService owns the flag, the null-source rule and both
+            errors; this only presents V1 rows in the names it reads. Callers
+            pass rows they already loaded and matched to ``tenant_id``, never a
+            request value. An empty row is a write that records no source.
+            """
+            from types import SimpleNamespace
+
+            from modules.opsboard.application.network_listings import (
+                FLAG_OWNER_NOT_WIRED,
+                NetworkListingService,
+                NetworkListingWriteRetired,
+                NetworkListingWriteUnavailable,
+            )
+            from shared.infrastructure.persistence.operator_intake_workflow import (
+                project_operator_intake,
+            )
+
+            state = request.app.state
+            bundle = getattr(state, "persistence_bundle", None)
+            # The app publishes the owner it also gives the Operator router. An
+            # app that names neither is not wired; a named but absent one is a fault.
+            owner = getattr(state, "feature_flag_registry", FLAG_OWNER_NOT_WIRED)
+            if owner is FLAG_OWNER_NOT_WIRED and bundle is not None:
+                owner = getattr(bundle, "feature_flag_registry", None)
+            rows = {
+                str(index): project_operator_intake(row, {}, {}) if row.get("intake_id") else row
+                for index, row in enumerate(retained)
+            }
+            service = NetworkListingService(
+                intake_repository=SimpleNamespace(
+                    _store=getattr(active, "_store", None), get_intake=rows.get,
+                    list_intakes=lambda: [], list_idempotency_records=lambda: [],
+                ),
+                seed_fixtures=False, tenant_id=tenant_id, feature_flags=owner,
+                job_queue=getattr(state, "job_queue", None) or getattr(bundle, "job_queue", None),
+            )
+            try:
+                for row_id in rows:
+                    service.refuse_cut_over_intake(row_id)
+            except NetworkListingWriteRetired as exc:
+                raise HTTPException(409, str(exc)) from exc
+            except NetworkListingWriteUnavailable as exc:
+                raise HTTPException(503, str(exc)) from exc
+
         def load_replay(
             key: str | None,
             body: Any,
@@ -2291,9 +2339,15 @@ else:
             operation_id: str,
             make: Any,
             *,
+            cutover: Callable[[], None] | None,
             resource_id: str | None = None,
             authorize_replay: Callable[[dict[str, Any]], None] | None = None,
         ) -> tuple[dict[str, Any], int, bool]:
+            """Return a completed receipt, or run ``make`` once and record it.
+
+            Every caller states its ``cutover`` check, so a new retained write
+            cannot omit it silently. ``None`` means no retained Intake is written.
+            """
             prior = load_replay(
                 key,
                 body,
@@ -2311,7 +2365,9 @@ else:
                 # commands include sagas that intentionally commit FAILED state
                 # before returning a non-2xx business outcome (e.g. SiteScore).
                 atomic_operations = {"submitUrlIntake", "submitIntakeBatch", "commitXlsxBatch", "assignIntake", "pauseSla", "resumeSla", "claimAssignment", "transferAssignment", "completeAssignment", "cancelIntake", "proposeCorrection", "reviewIdentityDecision"}
-                unit_of_work = active.transaction() if operation_id in atomic_operations else nullcontext()
+                # The cutover check only binds a write that shares its transaction.
+                unit_of_work = (active.transaction() if cutover is not None or operation_id in atomic_operations
+                                else nullcontext())
                 with unit_of_work:
                     # Memory requests share one locked surface; recheck after
                     # entering it so concurrent same-key submissions converge.
@@ -2320,6 +2376,8 @@ else:
                         if authorize_replay is not None:
                             authorize_replay(prior[0])
                         return prior[0], prior[1], True
+                    if cutover is not None:
+                        cutover()
                     high_risk = operation_id in {
                         "requestCandidatePromotion", "decideMatchCase", "mergeProperties", "splitProperty",
                         "unmergeProperty", "reviewPromotionDecision", "reviewIdentityDecision", "requestIdentityDecisionReversal",
@@ -2751,7 +2809,7 @@ else:
 
             val, code, was_replayed = replay(
                 key, body.model_dump(), tenant_id, actor_id, "submitUrlIntake", make,
-                authorize_replay=authorize_replay,
+                cutover=None, authorize_replay=authorize_replay,
             )
             response.status_code = 200 if was_replayed else code
             response.headers["Idempotency-Replayed"] = str(was_replayed).lower()
@@ -2846,7 +2904,11 @@ else:
                 code = 202 if accepted == len(body.rows) else 207
                 return result, code
 
-            val, code, was_replayed = replay(key, body.model_dump(), tenant_id, actor_id, "submitIntakeBatch", make)
+            val, code, was_replayed = replay(
+                key, body.model_dump(), tenant_id, actor_id, "submitIntakeBatch", make,
+                # New rows record no source.
+                cutover=lambda: refuse_cut_over_write(request, tenant_id, {}),
+            )
             response.status_code = code
             return BatchIntakeReceipt(**val)
 
@@ -3045,7 +3107,11 @@ else:
                 )
                 return receipt.to_dict(), 202
 
-            val, code, was_replayed = replay(key, body.model_dump(), tenant_id, actor_id, "commitXlsxBatch", make)
+            val, code, was_replayed = replay(
+                key, body.model_dump(), tenant_id, actor_id, "commitXlsxBatch", make,
+                # New rows record no source.
+                cutover=lambda: refuse_cut_over_write(request, tenant_id, {}),
+            )
             response.status_code = code
             response.headers["Idempotency-Replayed"] = str(was_replayed).lower()
             return XlsxCommitReceipt(**val)
@@ -3317,6 +3383,7 @@ else:
                 actor_id,
                 "proposeCorrection",
                 make,
+                cutover=lambda: refuse_cut_over_write(request, tenant_id, current),
                 resource_id=intake_id,
             )
             response.status_code = code
@@ -3468,6 +3535,7 @@ else:
                 actor_id,
                 "assignIntake",
                 make,
+                cutover=lambda: refuse_cut_over_write(request, tenant_id, current),
                 resource_id=intake_id,
             )
             response.status_code = code
@@ -3610,6 +3678,8 @@ else:
                     actor_id,
                     "retryJob",
                     make,
+                    cutover=None if native_context is not None else (
+                        lambda: refuse_cut_over_write(request, tenant_id, intake)),
                     resource_id=job_id,
                 )
                 response.status_code = code
@@ -3792,7 +3862,9 @@ else:
                 active.saved_views.append(value)
                 return value, 201
 
-            val, code, was_replayed = replay(key, body.model_dump(), tenant_id, actor_id, "createSavedView", make)
+            val, code, was_replayed = replay(
+                key, body.model_dump(), tenant_id, actor_id, "createSavedView", make, cutover=None,
+            )
             response.status_code = code
             return SavedView(**val)
 
@@ -3962,6 +4034,7 @@ else:
                     actor_id,
                     "requestCandidatePromotion",
                     make,
+                    cutover=lambda: refuse_cut_over_write(request, tenant_id, current),
                     resource_id=intake_id,
                 )
                 response.status_code = code
@@ -4193,6 +4266,8 @@ else:
                 actor_id,
                 "decideMatchCase",
                 make,
+                # This proposal names no Intake, so it has no recorded source.
+                cutover=lambda: refuse_cut_over_write(request, tenant_id, {}),
                 resource_id=match_case_id,
             )
             response.status_code = code
@@ -4250,7 +4325,11 @@ else:
                 active.decisions[did] = value
                 return value, 202
 
-            val, code, was_replayed = replay(key, body.model_dump(), tenant_id, actor_id, "mergeProperties", make)
+            val, code, was_replayed = replay(
+                key, body.model_dump(), tenant_id, actor_id, "mergeProperties", make,
+                # This proposal names no Intake, so it has no recorded source.
+                cutover=lambda: refuse_cut_over_write(request, tenant_id, {}),
+            )
             response.status_code = code
             return DecisionReceipt(**val)
 
@@ -4305,7 +4384,11 @@ else:
                 active.decisions[did] = value
                 return value, 202
 
-            val, code, was_replayed = replay(key, body.model_dump(), tenant_id, actor_id, "splitProperty", make)
+            val, code, was_replayed = replay(
+                key, body.model_dump(), tenant_id, actor_id, "splitProperty", make,
+                # This proposal names no Intake, so it has no recorded source.
+                cutover=lambda: refuse_cut_over_write(request, tenant_id, {}),
+            )
             response.status_code = code
             return DecisionReceipt(**val)
 
@@ -4360,7 +4443,11 @@ else:
                 active.decisions[did] = value
                 return value, 202
 
-            val, code, was_replayed = replay(key, body.model_dump(), tenant_id, actor_id, "unmergeProperty", make)
+            val, code, was_replayed = replay(
+                key, body.model_dump(), tenant_id, actor_id, "unmergeProperty", make,
+                # This proposal names no Intake, so it has no recorded source.
+                cutover=lambda: refuse_cut_over_write(request, tenant_id, {}),
+            )
             response.status_code = code
             return DecisionReceipt(**val)
 
@@ -4472,6 +4559,7 @@ else:
                 actor_id,
                 "cancelIntake",
                 make,
+                cutover=lambda: refuse_cut_over_write(request, tenant_id, current),
                 resource_id=intake_id,
             )
             response.status_code = 200 if was_replayed else code
@@ -4548,6 +4636,7 @@ else:
                 actor_id,
                 "quarantineIntake",
                 make,
+                cutover=lambda: refuse_cut_over_write(request, tenant_id, current),
                 resource_id=intake_id,
             )
             response.status_code = 200 if was_replayed else code
@@ -4663,6 +4752,7 @@ else:
                 actor_id,
                 "reopenIntake",
                 make,
+                cutover=lambda: refuse_cut_over_write(request, tenant_id, current),
                 resource_id=intake_id,
             )
             response.status_code = 200 if was_replayed else code
@@ -4756,6 +4846,7 @@ else:
                 actor_id,
                 "claimAssignment",
                 make,
+                cutover=lambda: refuse_cut_over_write(request, tenant_id, linked_intake(current) or {}),
                 resource_id=assignment_id,
             )
             response.status_code = 200 if was_replayed else code
@@ -4895,6 +4986,7 @@ else:
                 actor_id,
                 "transferAssignment",
                 make,
+                cutover=lambda: refuse_cut_over_write(request, tenant_id, linked_intake(current) or {}),
                 resource_id=assignment_id,
             )
             response.status_code = 200 if was_replayed else code
@@ -4988,6 +5080,7 @@ else:
                 actor_id,
                 "completeAssignment",
                 make,
+                cutover=lambda: refuse_cut_over_write(request, tenant_id, linked_intake(current) or {}),
                 resource_id=assignment_id,
             )
             response.status_code = 200 if was_replayed else code
@@ -5080,6 +5173,7 @@ else:
                 actor_id,
                 "pauseSla",
                 make,
+                cutover=lambda: refuse_cut_over_write(request, tenant_id, linked_intake(current) or {}),
                 resource_id=sla_instance_id,
             )
             response.status_code = 200 if was_replayed else code
@@ -5171,6 +5265,7 @@ else:
                 actor_id,
                 "resumeSla",
                 make,
+                cutover=lambda: refuse_cut_over_write(request, tenant_id, linked_intake(current) or {}),
                 resource_id=sla_instance_id,
             )
             response.status_code = 200 if was_replayed else code
@@ -5421,6 +5516,13 @@ else:
 
                 before_promotion = copy.deepcopy(current)
 
+                def refuse_cut_over_review() -> None:
+                    # Approval also rewrites the target Listing, so its source counts too.
+                    listing = (_repository(request).get_listing(current["listing_id"])
+                               if body.decision == ReviewDecision.APPROVE and current.get("listing_id") else None)
+                    refuse_cut_over_write(request, tenant_id, intake,
+                                          *([{"sourceId": listing.source_id}] if listing is not None else []))
+
                 def make() -> tuple[dict[str, Any], int]:
                     if current.get("status") != "PENDING_REVIEW":
                         raise HTTPException(409, "WORKFLOW_STATE_DENIED")
@@ -5493,6 +5595,7 @@ else:
                     actor_id,
                     "reviewPromotionDecision",
                     make,
+                    cutover=refuse_cut_over_review,
                     resource_id=promotion_decision_id,
                 )
             if code >= 400:
@@ -5650,6 +5753,7 @@ else:
                 actor_id,
                 "reviewIdentityDecision",
                 make,
+                cutover=lambda: refuse_cut_over_write(request, tenant_id, linked_intake(current) or {}),
                 resource_id=decision_id,
             )
             response.status_code = 200 if was_replayed else code
@@ -5722,6 +5826,7 @@ else:
                 actor_id,
                 "requestIdentityDecisionReversal",
                 make,
+                cutover=lambda: refuse_cut_over_write(request, tenant_id, linked_intake(current) or {}),
                 resource_id=decision_id,
             )
             response.status_code = code
