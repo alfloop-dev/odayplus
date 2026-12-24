@@ -66,7 +66,10 @@ sys.exit(rc)
 @pytest.fixture
 def publication(tmp_path: Path):
     jobs = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]
-    (step,) = [s for s in jobs["build"]["steps"] if s.get("id") == "publish-images"]
+    steps = [
+        s for s in jobs["build"]["steps"] if s.get("id") in ("existing-images", "publish-images")
+    ]
+    assert [s["id"] for s in steps] == ["existing-images", "publish-images"]
     tools = tmp_path / "bin"
     tools.mkdir()
     for tool in ("cosign", "docker", "gcloud", "sleep"):
@@ -102,14 +105,23 @@ def publication(tmp_path: Path):
             refs[f"{repo}:sha256-{'a' * 64}.sig"] = "sha256:" + "c" * 64
             refs[f"{repo}:sha256-{'a' * 64}.att"] = "sha256:" + "d" * 64
         Path(env["STATE"]).write_text(json.dumps({"refs": refs, "failures": 0}))
-        result = subprocess.run(
-            ["/bin/bash", "-c", step["run"]], cwd=tmp_path, env=env,
-            capture_output=True, text=True, timeout=15, check=False,
-        )
-        calls = [json.loads(line) for line in Path(env["CALLS"]).read_text().splitlines()]
         output = Path(env["GITHUB_OUTPUT"])
-        assert "private-oidc-token-never-publish" not in result.stdout + result.stderr
-        return result, calls, output.read_text() if output.exists() else ""
+        context: dict[str, str] = {}
+        for step in steps:
+            output.write_text("")
+            step_env = {k: _actions_expression(v, context) for k, v in step.get("env", {}).items()}
+            result = subprocess.run(
+                ["/bin/bash", "-c", step["run"]], cwd=tmp_path, env={**env, **step_env},
+                capture_output=True, text=True, timeout=15, check=False,
+            )
+            assert "private-oidc-token-never-publish" not in result.stdout + result.stderr
+            if result.returncode != 0:
+                break
+            for line in output.read_text().splitlines():
+                name, value = line.split("=", 1)
+                context[f"steps.{step['id']}.outputs.{name}"] = value
+        calls = [json.loads(line) for line in Path(env["CALLS"]).read_text().splitlines()]
+        return result, calls, output.read_text()
 
     return run
 

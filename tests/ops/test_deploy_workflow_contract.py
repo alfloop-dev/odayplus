@@ -3940,7 +3940,8 @@ def test_no_release_artifact_can_contain_the_scheduler_recovery_record() -> None
 
 # ---------------------------------------------------------------------------
 # DEV-FIX-5A92EA56F4C2C8D2: image-tag-lookup-error-masking regression suite.
-# Exercises the verbatim `publish-images` step from `.github/workflows/deploy-dev.yml`
+# Exercises the verbatim `existing-images` and `publish-images` steps, in workflow
+# order and joined by the workflow's own `env` wiring, from `.github/workflows/deploy-dev.yml`
 # and `build_publish_sign()` from `deploy_cloud_run_waji.sh` against the real
 # `product_ops/deployment/cloud_run_release_traffic.sh` helper with offline
 # fake `gcloud`, fake `docker`, and stub `sign_images.sh`.
@@ -4033,10 +4034,26 @@ sys.exit(0)
 """
 
 
+def _publication_steps() -> tuple[dict[str, object], dict[str, object]]:
+    steps = {s.get("id"): s for s in _release_jobs()["build"]["steps"]}
+    assert "existing-images" in steps, "the tag lookup is not a step of its own"
+    return steps["existing-images"], steps["publish-images"]
+
+
+def _step_env(step: dict[str, object], outputs: dict[str, str]) -> dict[str, str]:
+    """Resolve a step's `env` the way Actions does: an unset output is empty."""
+
+    resolved = {}
+    for name, expression in step.get("env", {}).items():
+        match = re.fullmatch(
+            r"\$\{\{ steps\.existing-images\.outputs\.(\w+) \}\}", expression
+        )
+        assert match, f"unmodelled step env {name}={expression!r}"
+        resolved[name] = outputs.get(match.group(1), "")
+    return resolved
+
+
 def _setup_publish_images_harness(tmp_path: Path):
-    step = next(
-        s for s in _release_jobs()["build"]["steps"] if s.get("id") == "publish-images"
-    )
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     for tool, body in (
@@ -4085,6 +4102,7 @@ def _setup_publish_images_harness(tmp_path: Path):
         *,
         existing_components: tuple[str, ...] = (),
         faults: dict[str, dict[str, object]] | None = None,
+        handoff: dict[str, str] | None = None,
     ) -> tuple[subprocess.CompletedProcess[str], list[dict[str, object]], str]:
         refs: dict[str, str] = {}
         digest_hex = _TAG_LOOKUP_DIGEST.split(":", 1)[1]
@@ -4097,16 +4115,27 @@ def _setup_publish_images_harness(tmp_path: Path):
             json.dumps({"refs": refs, "faults": faults or {}}), encoding="utf-8"
         )
         calls_path.write_text("", encoding="utf-8")
-        output_path.write_text("", encoding="utf-8")
-        proc = subprocess.run(
-            ["/bin/bash", "-c", step["run"]],
-            cwd=tmp_path,
-            env=base_env,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
+        outputs: dict[str, str] = {}
+        for step in _publication_steps():
+            with calls_path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps({"tool": "step", "args": [step["id"]]}) + "\n")
+            output_path.write_text("", encoding="utf-8")
+            proc = subprocess.run(
+                ["/bin/bash", "-c", step["run"]],
+                cwd=tmp_path,
+                env={**base_env, **_step_env(step, outputs)},
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            if proc.returncode != 0:
+                break
+            outputs = dict(
+                line.split("=", 1)
+                for line in output_path.read_text(encoding="utf-8").splitlines()
+            )
+            outputs.update(handoff or {})
         calls = [
             json.loads(line)
             for line in calls_path.read_text(encoding="utf-8").splitlines()
@@ -4114,22 +4143,59 @@ def _setup_publish_images_harness(tmp_path: Path):
         ]
         return proc, calls, output_path.read_text(encoding="utf-8")
 
-    return run_step, step["run"]
+    return run_step
+
+
+def _steps_run(calls: list[dict[str, object]]) -> list[str]:
+    return [c["args"][0] for c in calls if c["tool"] == "step"]
+
+
+def _release_tag_lookups(calls: list[dict[str, object]]) -> list[str]:
+    return [
+        c["args"][4]
+        for c in calls
+        if c["tool"] == "gcloud"
+        and c["args"][:4] == ["artifacts", "docker", "images", "describe"]
+        and c["args"][4].endswith(f":{_TAG_LOOKUP_TAG}")
+    ]
 
 
 def test_tag_lookup_step_removes_error_swallowing() -> None:
-    step = next(
-        s for s in _release_jobs()["build"]["steps"] if s.get("id") == "publish-images"
-    )
-    assert 'resolve_image_digest "${tagged}" || true' not in step["run"]
+    for step in _publication_steps():
+        assert 'resolve_image_digest "${tagged}" || true' not in step["run"]
+
+
+def test_tag_lookup_is_a_named_step_directly_before_the_build() -> None:
+    """A refused lookup must be readable from the failed step's name alone.
+
+    Run 51598991962 failed on `category=billing_disabled` during the lookup and
+    was reported as a failure of "Build, publish, sign, and attest".
+    """
+
+    lookup, publish = _publication_steps()
+    steps = _release_jobs()["build"]["steps"]
+    assert steps.index(publish) == steps.index(lookup) + 1
+    assert lookup["name"] == "Look up existing release image tags in Artifact Registry"
+    for step in (lookup, publish):
+        # Either key would let the build run after a refused lookup.
+        assert "if" not in step and "continue-on-error" not in step
+    for command in ("docker build", "docker push", "sign_images.sh"):
+        assert command not in lookup["run"]
+    assert "refusing to rebuild or move an existing tag" in lookup["run"]
+    assert "refusing to rebuild or move an existing tag" not in publish["run"]
 
 
 def test_tag_lookup_all_absent_explicitly_builds_pushes_signs_and_attests(
     tmp_path: Path,
 ) -> None:
-    run_step, _ = _setup_publish_images_harness(tmp_path)
+    run_step = _setup_publish_images_harness(tmp_path)
     proc, calls, output = run_step()
     assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _steps_run(calls) == ["existing-images", "publish-images"]
+    # One lookup before anything is built, then one readback after each push.
+    first_build = next(i for i, c in enumerate(calls) if c["tool"] == "docker")
+    assert len(_release_tag_lookups(calls[:first_build])) == 4
+    assert len(_release_tag_lookups(calls)) == 8
     assert len([c for c in calls if c["tool"] == "docker" and c["args"][0] == "build"]) == 4
     assert len([c for c in calls if c["tool"] == "docker" and c["args"][0] == "push"]) == 4
     for op in ("sign", "verify", "attest"):
@@ -4388,7 +4454,7 @@ def test_tag_lookup_failure_stops_without_building_or_leaking_credentials(
     expected_category: str,
     secrets: tuple[str, ...],
 ) -> None:
-    run_step, _ = _setup_publish_images_harness(tmp_path)
+    run_step = _setup_publish_images_harness(tmp_path)
     api_tagged = f"{_TAG_LOOKUP_REPO}/api:{_TAG_LOOKUP_TAG}"
     proc, calls, output = run_step(faults={api_tagged: fault})
     combined = proc.stdout + proc.stderr
@@ -4396,6 +4462,7 @@ def test_tag_lookup_failure_stops_without_building_or_leaking_credentials(
         f"expected non-zero stop on {expected_category}, got rc=0; "
         f"docker calls={[c for c in calls if c['tool'] == 'docker']}"
     )
+    assert _steps_run(calls) == ["existing-images"]
     assert not any(c["tool"] in ("docker", "sign_images.sh") for c in calls), calls
     assert api_tagged in proc.stderr, combined
     assert f"category={expected_category}" in proc.stderr, combined
@@ -4405,11 +4472,12 @@ def test_tag_lookup_failure_stops_without_building_or_leaking_credentials(
 
 
 def test_tag_lookup_complete_set_reuses_digests_and_verifies_only(tmp_path: Path) -> None:
-    run_step, _ = _setup_publish_images_harness(tmp_path)
+    run_step = _setup_publish_images_harness(tmp_path)
     proc, calls, output = run_step(
         existing_components=("api", "web", "worker", "scheduler")
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert len(_release_tag_lookups(calls)) == 4
     assert not any(c["tool"] == "docker" for c in calls)
     assert [c["args"][0] for c in calls if c["tool"] == "sign_images.sh"] == ["verify"] * 4
     for component in ("api", "web", "worker", "scheduler"):
@@ -4429,10 +4497,26 @@ def test_tag_lookup_complete_set_reuses_digests_and_verifies_only(tmp_path: Path
 def test_tag_lookup_partial_set_refuses_rebuild(
     tmp_path: Path, existing_components: tuple[str, ...]
 ) -> None:
-    run_step, _ = _setup_publish_images_harness(tmp_path)
+    run_step = _setup_publish_images_harness(tmp_path)
     proc, calls, output = run_step(existing_components=existing_components)
     assert proc.returncode != 0
+    assert _steps_run(calls) == ["existing-images"]
     assert "refusing to rebuild or move an existing tag" in proc.stderr
+    assert not any(c["tool"] in ("docker", "sign_images.sh") for c in calls)
+    assert output == ""
+
+
+@pytest.mark.parametrize("existing_count", ("", "3"))
+def test_publish_refuses_a_handoff_that_is_neither_absent_nor_complete(
+    tmp_path: Path, existing_count: str
+) -> None:
+    """A lost lookup output expands to empty; that must not read as "build"."""
+
+    run_step = _setup_publish_images_harness(tmp_path)
+    proc, calls, output = run_step(handoff={"existing_count": existing_count})
+    assert proc.returncode != 0
+    assert "refusing to build" in proc.stderr
+    assert _steps_run(calls) == ["existing-images", "publish-images"]
     assert not any(c["tool"] in ("docker", "sign_images.sh") for c in calls)
     assert output == ""
 
@@ -4440,7 +4524,7 @@ def test_tag_lookup_partial_set_refuses_rebuild(
 def test_tag_lookup_existing_then_lookup_error_stops_with_error_not_incomplete(
     tmp_path: Path,
 ) -> None:
-    run_step, _ = _setup_publish_images_harness(tmp_path)
+    run_step = _setup_publish_images_harness(tmp_path)
     web_tagged = f"{_TAG_LOOKUP_REPO}/web:{_TAG_LOOKUP_TAG}"
     proc, calls, output = run_step(
         existing_components=("api",),
@@ -4455,6 +4539,7 @@ def test_tag_lookup_existing_then_lookup_error_stops_with_error_not_incomplete(
         },
     )
     assert proc.returncode != 0
+    assert _steps_run(calls) == ["existing-images"]
     assert web_tagged in proc.stderr
     assert "category=billing_disabled" in proc.stderr
     assert "incomplete" not in proc.stderr
