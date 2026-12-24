@@ -9,9 +9,18 @@ floor/hard-rule data blocks scoring server-side.
 
 from __future__ import annotations
 
+import json
+
+import pytest
 from fastapi.testclient import TestClient
 
+from apps.api.app.routes.operator_modules import network_scoring as network_scoring_routes
 from apps.api.oday_api.main import create_app
+from modules.opsboard.application.network_scoring import (
+    NetworkScoringRuntimeUnavailable,
+    NetworkScoringService,
+)
+from shared.observability import ListSink, StructuredLogger
 
 SCORING_HEADERS = {
     "x-subject-id": "operator-expansion-manager",
@@ -176,3 +185,116 @@ def test_command_permissions_match_the_compare_write_guard() -> None:
             headers=headers,
         )
         assert write.status_code == (200 if allowed else 403), write.text
+
+
+# (service method, HTTP method, path suffix, request body, logged route name)
+UNAVAILABLE_ROUTES = [
+    pytest.param("snapshot", "GET", "", None, "get_network_scoring", id="snapshot"),
+    pytest.param(
+        "score_candidate",
+        "POST",
+        "/candidates/CS-1001/score",
+        {"actorName": "private-actor-name"},
+        "score_candidate",
+        id="score-candidate",
+    ),
+    pytest.param(
+        "score_batch",
+        "POST",
+        "/score",
+        {"actorName": "private-actor-name"},
+        "score_batch",
+        id="score-batch",
+    ),
+    pytest.param(
+        "set_compare_set",
+        "POST",
+        "/compare",
+        {"actorName": "private-actor-name", "candidateIds": ["CS-1001"]},
+        "set_compare",
+        id="compare",
+    ),
+]
+UNDERLYING_TEXT = "postgresql://user:private-password@db/oday rejected the row"
+
+
+def _request_unavailable(monkeypatch, service_method, method, suffix, body, *, code, sink):
+    def unavailable(*_args, **_kwargs):
+        raise NetworkScoringRuntimeUnavailable(UNDERLYING_TEXT, code=code)
+
+    monkeypatch.setattr(NetworkScoringService, service_method, unavailable)
+    # raising=False: without a route logger the sink simply stays empty.
+    monkeypatch.setattr(
+        network_scoring_routes, "_LOGGER", StructuredLogger("oday-api", sink=sink), raising=False
+    )
+    return _client().request(
+        method,
+        f"/api/v1/operator/network-scoring{suffix}",
+        headers={**SCORING_HEADERS, "x-correlation-id": "corr-unavailable"},
+        json=body,
+    )
+
+
+@pytest.mark.parametrize(
+    ("code", "retryable"),
+    [
+        ("SITESCORE_CANONICAL_DEPENDENCY_UNAVAILABLE", True),
+        ("SITESCORE_FEATURE_CONTRACT_INCOMPLETE", False),
+    ],
+)
+@pytest.mark.parametrize(
+    ("service_method", "method", "suffix", "body", "route"), UNAVAILABLE_ROUTES
+)
+def test_runtime_unavailable_503_logs_a_searchable_reason(
+    monkeypatch, service_method, method, suffix, body, route, code, retryable
+) -> None:
+    sink = ListSink()
+    response = _request_unavailable(
+        monkeypatch, service_method, method, suffix, body, code=code, sink=sink
+    )
+
+    assert response.status_code == 503, response.text
+    assert response.json()["detail"] == {
+        "code": code,
+        "message": UNDERLYING_TEXT,
+        "retryable": retryable,
+    }
+
+    assert len(sink.records) == 1, "503 returned without a searchable reason log"
+    entry = json.loads(sink.records[0].to_json())
+    assert entry["level"] == "WARNING"
+    assert entry["message"] == "network_scoring_unavailable"
+    assert entry["error_code"] == code
+    assert entry["correlation_id"] == "corr-unavailable"
+    assert entry["action"] == route
+    # Only the code is logged: never the exception text, body or identity.
+    rendered = json.dumps(entry)
+    for private in (UNDERLYING_TEXT, "private-password", "private-actor-name",
+                    SCORING_HEADERS["x-subject-id"]):
+        assert private not in rendered
+
+
+@pytest.mark.parametrize(
+    ("service_method", "method", "suffix", "body", "route"), UNAVAILABLE_ROUTES
+)
+def test_failing_log_sink_keeps_the_original_503(
+    monkeypatch, service_method, method, suffix, body, route
+) -> None:
+    attempts = []
+
+    def broken_sink(record) -> None:
+        attempts.append(record.action)
+        raise OSError("log stream closed")
+
+    response = _request_unavailable(
+        monkeypatch, service_method, method, suffix, body,
+        code="SITESCORE_RUNTIME_UNAVAILABLE", sink=broken_sink,
+    )
+
+    assert attempts == [route]
+    assert response.status_code == 503, response.text
+    assert response.json()["detail"] == {
+        "code": "SITESCORE_RUNTIME_UNAVAILABLE",
+        "message": UNDERLYING_TEXT,
+        "retryable": True,
+    }
