@@ -120,8 +120,11 @@ run -f operation=reread -f from_step=1 -f to_step=12 \
    gh api -X DELETE repos/alfloop-dev/odayplus/git/refs/tags/seed-dev-orders-reread-stop
    ```
 2. 立即停止：`gh run cancel <run id>`。工具會把該 run 記為 `FAILED`。沒有寫入新訂單時，從同一步驟續跑即可；否則依第 3、4 點復原。步驟 53 請改用第 1 點。
-3. 若中斷的重讀已寫入新訂單、對帳失敗，或 runner 直接消失使該 run 停在 `RUNNING`，它會擋住同一視窗。續跑時工具會拒絕並印出它的 run id；以該步驟單獨觸發並加上 `-f recover_run_id=<run id>`（`RUNNING` 需滿 24 小時）。這也是一次核准結清。
-   - 步驟 33 以外，復原本身又被切斷時做法相同：不帶 `recover_run_id` 再觸發一次，工具會印出下一個要復原的 run id。每次觸發只復原一筆，照提示重複到結果為 `RESULT: OK`。
+3. 若中斷的重讀已寫入新訂單、對帳失敗，或 runner 直接消失使該 run 停在 `RUNNING`，它會擋住同一視窗。續跑時工具會拒絕並印出它的 run id。
+   - **復原前先執行 `check` 看狀態**：輸出的 `SECTION6 now unsettled` 會列出每筆未結清 run 的 id 與狀態。先對照第 5 點；符合其中任一情況就停止，不要復原。工具印出 run id 不代表一定能復原。
+   - 不符合第 5 點時，以該步驟單獨觸發並加上 `-f recover_run_id=<run id>`（`RUNNING` 需滿 24 小時）。這也是一次核准結清。
+   - 步驟 33 以外，復原本身又被切斷時，不帶 `recover_run_id` 再觸發一次，工具會印出下一個要復原的 run id。每次觸發只復原一筆；每次都先看狀態、對照第 5 點，再照提示做，直到結果為 `RESULT: OK`。
+   - **復原結果若是 `SETTLEMENT_REFUSED`，立即停止，不要用同一個 run id 重試。** 重試不會改變結果，每次還會多一筆成功的重讀紀錄。
    - 這些步驟的復原視窗會視需要加長，每次加 1 天。步驟 22、24、54 第一次復原最長分別為 28、15、9 天，都在 31 天上限內。
 4. **步驟 33 的復原**（2026-05-01 → 06-01，已是一般上限的 31 天）。同樣單獨觸發並加上 `recover_run_id`，工具會依序做兩段：
 
@@ -140,7 +143,11 @@ run -f operation=reread -f from_step=1 -f to_step=12 \
    - 兩段各自計算時間（各約 30–45 分鐘），之間會檢查停止標籤、每日餵送與 270 分鐘上限。停在兩段之間時顯示 `PAUSED next_step=33`；**用同一個 `recover_run_id` 再觸發**，只會執行 B。
    - 復原又被切斷時，不帶 `recover_run_id` 再觸發一次，工具會印出要填的完整內容（多個 run id，以逗號分隔），整串照填即可。漏列或多列都會在寫入前拒絕。
    - 失敗且沒有寫入任何訂單時不需要復原，直接重跑步驟 33。
-5. **以下兩種情況仍無法用工具復原**。遇到時請停止，不要重試，也不要手動改資料庫；後續步驟會被擋住，Forecast 合格數維持 0，需另開卡處理。
+5. **以下四種情況無法用工具復原**。遇到時請停止，不要重試，也不要手動改資料庫；後續步驟會被擋住，Forecast 合格數維持 0，需另開卡處理。
+
+   前三種原因相同：`RECONCILIATION_FAILED` 的 run 只能由內容完全相同的重讀結清，但工具這時會用多 1 天的視窗。多出的那天若先前已載入，內容就不符，工具顯示 `SETTLEMENT_REFUSED` 與 `reproduces N of the M records`。
+   - **步驟 22、24、54 的重讀以 `RECONCILIATION_FAILED` 中斷**。依紀錄，三步多出的那天都已載入：03-11 由 `c377cdf8`、03-12 由 `05163bc3`、10-24 由 `2724c079`。照提示復原每次都會失敗，原 run 與中斷的 run 都不會結清；步驟 22 每次還要約 2–3 小時。同樣三步若停在 `FAILED` 或 `RUNNING`，仍可依第 3 點復原。
+   - **一般重讀步驟有兩筆以上中斷的重讀，且其中有 `RECONCILIATION_FAILED`**。另一筆可以復原，這一筆不行。已復原結清的那筆也算在內，但 `check` 的未結清清單不會再列出它，所以要一併看先前的執行紀錄。只有一筆中斷時，即使是 `RECONCILIATION_FAILED` 也能復原。
    - **步驟 53**：原 run `a6a6ee0e` 是 `RECONCILIATION_FAILED`，而 10-23 的訂單在它之前已由 `2724c079` 載入（紀錄推得）。復原會用 10 天視窗，因內容多出 10-23 而被拒絕，工具顯示 `SETTLEMENT_REFUSED`。本機已用相同形狀的模擬資料重現。只有重讀停在 `RUNNING`、對帳失敗，或失敗前已寫入新訂單時才會遇到。
    - **步驟 58**：同一個營業日的重讀被切斷兩次。單日證明不能加長視窗；只切斷一次仍可復原。工具會在寫入前拒絕，並顯示 `RECOVER_RUN_ID cannot recover it`。
 
@@ -282,8 +289,9 @@ SELECT count(*) FILTER (WHERE is_training_eligible), count(*) FROM model_ready.f
 - **dev 未寫入、未讀回。** 5 筆 run 的內容是否能重現，只有在 dev 執行時才知道；本機測試用合成內容證明判定邏輯。
 - 還原與重讀工具（`0b5efea821495d768531fd99d7827ddb1274bb2a`）未合併，也未在 GitHub 或 dev 執行；`d665b471` 的 145 筆尚未還原。
 - 步驟 33 被切斷後的復原只在隔離 PostgreSQL 以模擬資料驗證過，三種中斷狀態都能結清到 0 筆。**dev 上沒有執行過。**
-- **步驟 53 被切斷後可能無法復原**，會擋住步驟 54 之後的工作，見第 5 節停止方法第 5 點。它約 335 筆，以每筆 1.3–1.8 秒估算約 10–13 分鐘，建議單獨執行並全程看著。
-- 工具尚未實測的項目：GitHub 上的手動觸發、concurrency 排隊與讓出、取消訊號與 job 時限；Atlas 是否允許 transaction；Cloud SQL Proxy 與 GCP 憑證能否維持整個 job；dev 的實際內容與資料庫負載。詳見 [local-verification.md](../ODP-DEV-ORDER-RUN-REREAD-TOOLING-261224/local-verification.md) 第 4 節。
+- **有四種中斷無法用工具復原**，會擋住後續步驟，見第 5 節停止方法第 5 點：步驟 53 被切斷；步驟 22、24、54 的重讀以 `RECONCILIATION_FAILED` 中斷；一般重讀步驟有兩筆以上中斷且其中有 `RECONCILIATION_FAILED`；步驟 58 同一營業日被切斷兩次。這是工具的既有限制，本次未改。
+- 步驟 53 最容易遇到，因為停在任何狀態都可能無法復原。它約 335 筆，以每筆 1.3–1.8 秒估算約 10–13 分鐘，建議單獨執行並全程看著。
+- 工具尚未實測的項目：GitHub 上的手動觸發、concurrency 排隊與讓出、取消訊號與 job 時限；Atlas 是否允許 transaction；Cloud SQL Proxy 與 GCP 憑證能否維持整個 job；dev 的實際內容與資料庫負載。詳見 [local-verification.md](../ODP-DEV-ORDER-RUN-REREAD-TOOLING-261224/local-verification.md) 第 5 節。
 - **每日餵送中斷後，隔日會跳過那一天並顯示成功（#2067 未處理）。** 它以「資料庫最新訂單日」決定從哪天開始。若在寫入訂單後、run 完成前中斷，下一次會認為那天已完成，跳過並顯示成功。訂單是逐筆提交的，所以那天**可能只有部分訂單**；那筆 run 也會一直停在 `RUNNING` 或 `FAILED`，Forecast 合格數再度變 0。餵送失敗或取消後，請執行 `check`，看 `unsettled_not_in_plan`。處理方式是核准後重讀那一天，會同時補齊訂單並結清 run（`RUNNING` 需滿 24 小時），使用該日的 UTC 視窗：
 
   ```bash

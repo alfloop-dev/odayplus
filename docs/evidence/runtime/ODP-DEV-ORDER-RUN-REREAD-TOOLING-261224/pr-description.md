@@ -62,7 +62,11 @@ gh workflow run seed-dev-orders-reread.yml --repo alfloop-dev/odayplus --ref see
 ## 測試與限制
 
 - 33 項工具測試與 10 項結清回歸在本機通過，0 失敗、0 略過。逐項輸出與修正前對照見 `dev` 分支的 `docs/evidence/runtime/ODP-DEV-ORDER-RUN-REREAD-TOOLING-261224/local-verification.md`。
-- **步驟 53 被切斷後可能無法復原**（既有限制，本次未改）：請單獨執行，開始後不要取消。見操作手冊第 5 節停止方法第 5 點。
+- **以下中斷無法用工具復原**（既有限制，本次未改）。遇到時停止，不要重試，見操作手冊第 5 節停止方法第 5 點：
+  - 步驟 53 被切斷。請單獨執行，開始後不要取消。
+  - 步驟 22、24、54 的重讀以 `RECONCILIATION_FAILED` 中斷。
+  - 一般重讀步驟有兩筆以上中斷，且其中有 `RECONCILIATION_FAILED`。
+  - 步驟 58 同一個營業日被切斷兩次。
 - base 為 `seed-dev-data-backfill` 的 PR 不會執行 CI，所以這組測試沒有 GitHub 結果。
 - 執行時會取用當下最新的 `dev` 程式。計畫與訂單清單有固定雜湊，`dev` 程式沒有固定版本。
 - 尚未在 GitHub runner、Atlas 或 Cloud SQL 執行。

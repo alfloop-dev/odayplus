@@ -96,7 +96,23 @@ env -u INTAKE_TEST_DATABASE_URL .venv/bin/python -m pytest -rs tests/integration
 ## 5. 已知限制與無法在本機驗證的部分
 
 - **步驟 53 被切斷後可能無法復原（既有問題，本次未改）。** 它的原 run 也是 `RECONCILIATION_FAILED`，工具沿用的 10 天視窗會多出 10-23 的訂單。用相同形狀的模擬資料重現，結果為 `SETTLEMENT_REFUSED`（`reproduces 10 of the 9 records`），原 run 維持未結清。本卡要求其他步驟的行為不變，因此只記錄；需另行決定是否讓它也改用原視窗同列兩筆。
+- **步驟 22、24、54 的重讀以 `RECONCILIATION_FAILED` 中斷時無法復原（既有限制，本次未改）。** 工具改用多 1 天的視窗，而那天的訂單先前已載入，內容不符。由 Claude2 審查時發現。
+- **一般重讀步驟有兩筆以上中斷，且其中有 `RECONCILIATION_FAILED` 時，那一筆無法復原（既有限制，本次未改）。** 原因相同。
 - 步驟 58 同一個營業日被切斷兩次，仍無法復原。
+
+  上述第二、三項以工具 `0b5efea821` 加 `dev` `1ac2940012`，在隔離 PostgreSQL 用模擬資料實測（2026-12-24）。資料為 4 天視窗，次日訂單先前已載入，每次都照工具提示操作。這是一次性檢查，程式沒有加入工具測試：
+
+  | 步驟類型 | 中斷的重讀 | 結果 |
+  |---|---|---|
+  | 核准結清 | `FAILED` 或 `RUNNING` | 結清，原 run 也結清 |
+  | 核准結清 | `RECONCILIATION_FAILED` | 連續 3 次都 `SETTLEMENT_REFUSED`（`reproduces 6 of the 5 records`），每次多一筆 run；原 run 與中斷的 run 都未結清 |
+  | 核准結清 | `RECONCILIATION_FAILED` 加 `RUNNING` | `RUNNING` 結清；另一筆被拒絕，原 run 未結清 |
+  | 一般重讀 | 只有一筆 `RECONCILIATION_FAILED` | 結清 |
+  | 一般重讀 | `FAILED` 加 `RUNNING` | 兩筆都結清 |
+  | 一般重讀 | `RECONCILIATION_FAILED` 加 `RUNNING`（兩種先後順序） | `RUNNING` 結清；另一筆被拒絕 |
+  | 一般重讀 | 兩筆 `RECONCILIATION_FAILED` | 兩筆都未結清 |
+  | 每日證明 | 只有一筆 `RECONCILIATION_FAILED` | 結清 |
+
 - **GitHub 行為**：新 workflow 的登記與手動觸發、concurrency 排隊與讓出、取消訊號能否送達工具、job 時限。
 - **真正的 Mongo**：本次用記憶體替代品。Atlas 帳號是否允許 transaction 也未知。
 - **連線**：Cloud SQL Proxy 與 GCP 憑證能否維持整個 job。
