@@ -213,14 +213,24 @@ API and the new worker disagree on jobs queued after it. Such a job ends with `S
 
 **What the deploy script already does.** Before the migration,
 `product_ops/deployment/deploy_cloud_run_waji.sh` pauses the scheduler and worker
-triggers and waits for old executions to end (PR #2066). It does not stop the old
+triggers, waits for old executions to end (PR #2066), and records recovery state
+so failed or cancelled deployments can safely restore them (PR #2069). It then
+records `migration-job` while running `run_migration_compatibility_gate`
+(`execute_job "migration"` and compatibility smoke), clears `migration-job`,
+deploys the immutable API candidate (`--no-traffic`), deploys the scheduler and
+worker candidate jobs and runs one-shot candidate validation
+(`execute_job "worker" ... --max-jobs,1`), deploys the Web candidate
+(`--no-traffic`) and runs candidate smoke, promotes API/Web traffic to 100%,
+runs the live E2E gate, and only resumes the triggers and marks the release
+committed (`record_release_recovery phase committed`,
+`DEPLOYMENT_COMMITTED=true`) after live E2E passes. It does not stop the old
 API, which keeps all traffic until the candidate checks pass and can still queue
 work. The script needs no change, and the queue does not have to be empty.
 
 | Step | When | Action |
 |---|---|---|
 | 1. Pause score submission | Before the deployment starts its migration job (`execute_job "migration"`) | Tell reviewers and operators to stop every action that queues a score: approving a promotion, retrying a score job, and requesting or retrying a rescore on the network scoring page. This is an operator instruction: no switch in the deploy script enforces it. |
-| 2. Keep it paused | From the migration until the new API takes over, meaning API traffic is 100% on the new revision | Resume only after the deployment itself succeeds. The live E2E gate runs after the traffic switch, and its failure returns traffic to the old API. |
+| 2. Keep it paused | From the migration until the deployment commits with the new API serving 100% traffic (`DEPLOYMENT_COMMITTED=true`) | Resume only after the deployment reaches its commit point: API traffic is 100% on the new revision, the live E2E gate has passed, and the triggers have resumed. Any failure or workflow cancellation before that commit point triggers rollback/recovery (returning traffic and/or triggers to the old release, or holding triggers `PAUSED` if interrupted while the migration job is still running). |
 | 3. Check for failures | After the worker trigger has resumed and the queue has been processed | Run the query below for every tenant and record the result, including "0 rows". |
 | 4. Handle any rows | Before closing the check | `intake-sitescore`, `FAILED`: on the new release, an authorized reviewer retries it through `POST /api/v1/jobs/{job_id}/retry`, which repeats the admission check and stores a new hash. `sitescore-execution`: a retry is refused with `SITESCORE_REPLAY_PINNED_INPUT_CHANGED` because the request keeps its old hash, and the failed request normally also blocks a new rescore of that candidate, so escalate it. Also escalate any `DEAD_LETTER` job: it has no attempts left. |
 
@@ -237,13 +247,26 @@ WHERE job_type IN ('intake-sitescore', 'sitescore-execution')
 ROLLBACK;
 ```
 
-**Rolling back.** This includes the automatic traffic and trigger restore after a
-failed deployment. Returning to a release before PR #2052 does not remove the
-columns (the migrations are expand-only), so the old worker hashes them too. Jobs
-queued before the migration, and jobs queued by the new API, can then fail with the
-same code. Keep score submission paused, repeat step 3 after the old worker has run,
-and handle failures as in step 4 on whichever release stays in service. Rolling
-back to a release that already contains PR #2052 does not have this problem.
+**Rolling back.** This includes automatic traffic and trigger restoration after
+a failed or cancelled/interrupted deployment before `DEPLOYMENT_COMMITTED=true`
+(PR #2069). The deploy script's `EXIT` handler restores API/Web traffic and
+triggers on failure, `SIGINT`, or `SIGTERM`, and the workflow's
+`Restore Cloud Scheduler triggers after an interrupted release` step stops any
+lingering deploy script and completes trigger restoration from the recovery
+record (`finalize_release_scheduler_triggers`). If interrupted while
+`migration-job` is still running or its execution status cannot be read,
+`restore_scheduler_triggers` holds the triggers `PAUSED` and fails until an
+operator confirms migration completion and manually restores the triggers (do
+not start another release first, or it will record `PAUSED` as the original
+state). That closing step restores Cloud Scheduler triggers only; if the deploy
+script was force-killed mid-recovery, verify API/Web traffic separately per
+`docs/deployment/GCP_DEPLOY_GUIDE.md`. Returning to a release before PR #2052
+does not remove the columns (the migrations are expand-only), so the old worker
+hashes them too. Jobs queued before the migration, and jobs queued by the new
+API, can then fail with the same code. Keep score submission paused, repeat step
+3 after the old worker has run, and handle failures as in step 4 on whichever
+release stays in service. Rolling back to a release that already contains PR
+#2052 does not have this problem.
 
 **Intake installed after Alembic.** The migration job runs Alembic first and the
 Intake schema second. In a new environment 000041 and 000042 therefore find no Intake
