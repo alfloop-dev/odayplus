@@ -48,6 +48,15 @@ sed '1,/^---$/d' docs/evidence/runtime/ODP-DEV-ORDER-RUN-REREAD-TOOLING-261224/p
 
 **自動測試**，使用隔離 PostgreSQL、真正的 CLI／store／view 與記憶體版 Mongo：在上述 head 執行，17 項通過，0 skipped，0 failed。
 
+推送後以較新的 `dev` `374675f072` 重跑（2026-12-24T17:44:43Z 至 17:48:01Z，方法同 [local-verification.md](local-verification.md)，分 3 個程序並行，全部 exit 0，案例與收集清單相符）：
+
+| 測試檔 | 通過 | 失敗 | 錯誤 | 略過 |
+|---|---:|---:|---:|---:|
+| `test_seed_dev_orders_reread.py` | 17 | 0 | 0 | 0 |
+| `test_order_run_settlement.py` | 6 | 0 | 0 | 0 |
+
+離線檢查 `OPERATION=offline` 也通過：58 個步驟、145 筆訂單。
+
 | 要求 | 測試（`tests/integration/test_seed_dev_orders_reread.py`） |
 |---|---|
 | 還原：正常、重複執行 | `test_restore_inserts_exactly_the_deleted_orders_once` |
