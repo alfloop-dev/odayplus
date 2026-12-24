@@ -5,13 +5,16 @@ Enforces the role/action/resource/scope/state/field/risk matrix from docs/design
 
 from __future__ import annotations
 
+import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from copy import deepcopy
 from typing import Any
 
 from fastapi import HTTPException
 
 from modules.listing.domain.identity_graph import IdentityConflictError
-from shared.audit import build_security_event
+from shared.audit import AuditEvent, build_security_event
 from shared.auth import (
     AccessRequest,
     Action,
@@ -25,6 +28,53 @@ from shared.auth import (
     TenantAccessWaiverRegistry,
     check_tenant_isolation,
 )
+
+_LOGGER = logging.getLogger(__name__)
+
+
+class DeferredDenialAudit:
+    """The audit log for an access check made inside a business transaction.
+
+    An allowed check is written through, so it commits or rolls back with the
+    write it admitted. A denial is held, because the refusal it causes rolls the
+    transaction back.
+    """
+
+    def __init__(self, sink: Any) -> None:
+        self._sink = sink
+        self.denials: list[AuditEvent] = []
+
+    def record(self, event: AuditEvent) -> AuditEvent:
+        if event.outcome == "deny":
+            self.denials.append(event)
+            return event
+        return event if self._sink is None else self._sink.record(event)
+
+
+@contextmanager
+def deferred_denials(sink: Any) -> Iterator[DeferredDenialAudit]:
+    """Write denials held by the enclosed transaction once it has ended.
+
+    Enclose the outermost business transaction. That transaction may hold the
+    durable audit chain, so writing a denial on another connection before it
+    ends could wait on itself. A failed write is logged and never replaces the
+    refusal, which has already been decided.
+    """
+    audit = DeferredDenialAudit(sink)
+    try:
+        yield audit
+    finally:
+        for event in audit.denials if sink is not None else ():
+            try:
+                sink.record(event)
+            except Exception:
+                _LOGGER.exception(
+                    "denial audit failed; denial still enforced "
+                    "(policy_id=%s reason=%s actor=%s action=%s resource=%s correlation_id=%s)",
+                    event.metadata.get("policy_id"), event.metadata.get("reason"),
+                    event.actor, event.action, event.resource, event.correlation_id,
+                )
+
 
 LEGAL_HOLD_FIELDS = ("hasLegalHold", "legalHold", "has_legal_hold", "legal_hold")
 
@@ -209,6 +259,7 @@ def authorize_intake_action(
     collection_scope: dict[str, Any] | None = None,
     collection_rows_projected: bool = False,
     required_feature_flag: tuple[str, Any] | None = None,
+    flag_read_failed: bool = False,
 ) -> None:
     """Enforce deny-by-default assisted intake authorization and segregation.
 
@@ -233,6 +284,10 @@ def authorize_intake_action(
     owner that applies current scope/ownership before pagination and authorizes
     every returned row. It never relaxes object or CREATE checks and must not
     be copied from request data. Existing collection owners keep their default.
+
+    ``flag_read_failed`` reports that the caller could not read a rollout flag its
+    operation depends on. An otherwise allowed request is then refused as
+    unavailable; a caller without the grant still gets the ordinary denial.
     """
     def map_action_to_enum(action_str: str) -> Action:
         mapping = {
@@ -530,7 +585,8 @@ def authorize_intake_action(
     # Native rollout is an additional restriction on this same authorization
     # decision, never a substitute for current role, ownership or field scope.
     # The API composition has already bound the real same-engine flag owner.
-    if required_feature_flag is not None:
+    enabled = True
+    if required_feature_flag is not None and not flag_read_failed:
         from shared.infrastructure.persistence.feature_flags import FeatureFlagStoreUnavailable
 
         key, owner = required_feature_flag
@@ -538,11 +594,13 @@ def authorize_intake_action(
             enabled = owner.is_enabled(key, tenant_id=target_tenant,
                 source_id=resource.get("source_id") if resource is not None else None)
         except FeatureFlagStoreUnavailable:
-            _raise_and_audit(status_code=503, detail="FEATURE_FLAG_STORE_UNAVAILABLE",
-                decision=Decision.deny("FEATURE_FLAG_STORE_UNAVAILABLE", policy_id="intake_feature_flag"))
-        if not enabled:
-            _raise_and_audit(status_code=403, detail="FEATURE_FLAG_DISABLED",
-                decision=Decision.deny("FEATURE_FLAG_DISABLED", policy_id="intake_feature_flag"))
+            flag_read_failed = True
+    if flag_read_failed:
+        _raise_and_audit(status_code=503, detail="FEATURE_FLAG_STORE_UNAVAILABLE",
+            decision=Decision.deny("FEATURE_FLAG_STORE_UNAVAILABLE", policy_id="intake_feature_flag"))
+    if not enabled:
+        _raise_and_audit(status_code=403, detail="FEATURE_FLAG_DISABLED",
+            decision=Decision.deny("FEATURE_FLAG_DISABLED", policy_id="intake_feature_flag"))
 
     # Mandatory immutable audit recording for all authorized intake actions
     if audit_log is not None:
