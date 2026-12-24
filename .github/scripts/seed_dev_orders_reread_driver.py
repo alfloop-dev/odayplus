@@ -785,6 +785,10 @@ def run(operation: str) -> str:
         raise Refused(f"unknown operation {operation!r}")
     if operation != "check":
         write_approval(operation, load_plan())
+        # A restore leaves no database record, so this log line is its audit trail.
+        say("APPROVAL", confirm=_input("CONFIRM"), **{
+            name.removeprefix("SETTLEMENT_").lower(): _input(name) for name in APPROVAL_INPUTS
+        })
     _configure()
     return {"check": check, "restore": restore, "reread": reread}[operation](_connect, _source())
 

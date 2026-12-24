@@ -238,6 +238,10 @@ def test_restore_inserts_exactly_the_deleted_orders_once(dev: Dev, capsys) -> No
     code, output = dev.operate("restore", capsys)
     assert code == 0, output
     assert "restored 2 orders and read them back" in output
+    approval = json.loads(output.split("APPROVAL ", 1)[1].splitlines()[0])
+    assert approval == {"confirm": "WRITE-DEV-SIMULATED-ORDERS restore"} | {
+        name.removeprefix("SETTLEMENT_").lower(): value for name, value in APPROVAL.items()
+    }
     assert dev.plane.orders.documents == complete
     assert isinstance(dev.plane.orders.documents[dev.deleted[0]]["createdAt"], datetime)
     assert (dev.runs(), dev.plane.clocks(), dev.plane.lineage()) == before
