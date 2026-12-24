@@ -8,6 +8,10 @@ API and Web instance. The minimum must be service level: a revision-level
 Production services are owned by this entrypoint, not infra/terraform (owner
 decision 2026-11-20), so the production minimum of two warm instances is
 enforced here and an unset minimum fails closed.
+
+ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001-DEV-5: the dev API also records its 1Gi
+memory limit. The exact dev argv is pinned in ``test_first_release_no_traffic``;
+here the other environments and the other deploys are held to sending none.
 """
 
 from __future__ import annotations
@@ -17,6 +21,15 @@ import subprocess
 from pathlib import Path
 
 import pytest
+
+from tests.ops.test_first_release_no_traffic import (
+    API_SERVICE,
+    WEB_SERVICE,
+    _deploys,
+    _existing_service,
+    _expected_deploy,
+    _run,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "product_ops/deployment/deploy_cloud_run_waji.sh"
@@ -101,3 +114,37 @@ def test_candidate_smoke_timeout_outlasts_the_cold_start() -> None:
     match = re.search(r'--timeout "\$\{CANDIDATE_SMOKE_TIMEOUT_SECONDS:-(\d+)\}"', block)
     assert match is not None
     assert int(match.group(1)) >= 45
+
+
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("deploy_env", ["staging", "production"])
+def test_api_memory_is_not_sent_outside_dev(
+    tmp_path: Path, deploy_env: str, existing: bool
+) -> None:
+    services = (API_SERVICE, WEB_SERVICE)
+    state = {service: _existing_service(service) for service in services} if existing else {}
+
+    result, calls, _ = _run(
+        tmp_path,
+        state,
+        ODP_DEPLOY_ENV=deploy_env,
+        ODP_PROD_API_URL="https://api.example.test",
+        ODP_PROD_DEPLOY_URL="https://web.example.test",
+    )
+
+    assert result.returncode == 0, result.stderr
+    deploys = _deploys(calls)
+    for service in services:
+        assert deploys[service] == _expected_deploy(
+            service, existing=existing, deploy_env=deploy_env
+        )
+        assert not any(str(arg).startswith("--memory") for arg in deploys[service])
+
+
+def test_only_the_api_deploy_takes_the_memory_setting() -> None:
+    """Web and the migration, scheduler and worker jobs keep their arguments."""
+    assert TEXT.count("--memory") == 1
+    expansion = '"${API_MEMORY_ARGS[@]}"'
+    assert TEXT.count(expansion) == 1
+    start = TEXT.index('gcloud run deploy "${API_SERVICE}"')
+    assert start < TEXT.index(expansion) < TEXT.index("--quiet", start)
