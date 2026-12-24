@@ -1,5 +1,6 @@
 """The one Intake snapshot freshness rule: registry policy, observed time, DB clock."""
 
+import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -106,6 +107,33 @@ def test_api_record_refuses_a_verdict_that_disagrees_with_its_policy():
                     "max_age_seconds": None, "stale_after": None}):
         with pytest.raises(ValueError):
             CanonicalIntakeSnapshotFreshness.model_validate({**fresh, **damage})
+
+
+@pytest.mark.parametrize("source_id,days", [("SRC-591", 7), ("SRC-RAKUYA", 7), ("SRC-HOUSEFUN", 7), ("SRC-BROKER", 14)])
+def test_declared_periods_are_fresh_until_the_bound_and_stale_at_it(source_id, days):
+    from product_ops.migrations.assisted_listing_intake.migrate import (
+        SOURCE_FRESHNESS_MAX_AGE_SECONDS,
+        SOURCE_FRESHNESS_POLICY_VERSION,
+    )
+
+    max_age = SOURCE_FRESHNESS_MAX_AGE_SECONDS[source_id]
+    assert max_age == days * DAY
+    registry = source(max_age, SOURCE_FRESHNESS_POLICY_VERSION, source_id=source_id)
+    bound = NOW - timedelta(days=days)
+    assert evaluate(registry, bound + timedelta(microseconds=1), source_id=source_id).verdict == "FRESH"
+    assert evaluate(registry, bound, source_id=source_id).verdict == "STALE"
+
+
+def test_migration_and_registration_declare_the_same_periods():
+    from product_ops.migrations.assisted_listing_intake.migrate import (
+        SOURCE_FRESHNESS_MAX_AGE_SECONDS,
+        SOURCE_FRESHNESS_POLICY_VERSION,
+    )
+
+    sql = (ROOT / "infra/db/migrations/000042_intake_source_freshness_policy.sql").read_text()
+    declared = {name: int(seconds) for name, seconds in re.findall(r"\('(SRC-[A-Z0-9-]+)',\s*(\d+)\)", sql)}
+    assert declared == SOURCE_FRESHNESS_MAX_AGE_SECONDS
+    assert set(re.findall(r"'(intake-source-freshness-[^']+)'", sql)) == {SOURCE_FRESHNESS_POLICY_VERSION}
 
 
 def test_no_fixed_24_hour_rule_or_client_helper_returns():
