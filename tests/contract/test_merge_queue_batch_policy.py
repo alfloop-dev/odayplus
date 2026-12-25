@@ -723,11 +723,18 @@ def test_scenario_6_tooling_skip_stays_bounded_to_tooling_only_changes() -> None
         "product-security",
         "product-node",
     )
-    for context in (*product_lanes, "product-e2e-gate"):
+    e2e_lanes = ("product-e2e-acceptance", "product-e2e-supplemental")
+    for context in (*product_lanes, *e2e_lanes):
         assert jobs[context].get("if") == TOOLING_SKIP_IF, (
             f"job {context} carries an unexpected condition: {jobs[context].get('if')!r}"
         )
         assert jobs[context].get("needs") == ["freeze-policy", "change-scope"]
+
+    # `product-e2e-gate` aggregates the E2E lanes. It keeps the same tooling-only
+    # skip and otherwise always runs, because a check skipped behind a failed
+    # lane would count as passing in the queue.
+    assert jobs["product-e2e-gate"].get("if") == TOOLING_SKIP_IF.replace("${{ ", "${{ always() && ")
+    assert jobs["product-e2e-gate"].get("needs") == ["freeze-policy", "change-scope", *e2e_lanes]
 
     # `product` aggregates the five parallel product lanes and always runs
     # fail-closed to verify their results.

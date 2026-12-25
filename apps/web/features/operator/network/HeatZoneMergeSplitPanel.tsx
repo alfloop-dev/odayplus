@@ -217,11 +217,11 @@ export function HeatZoneMergeSplitPanel({
       )}
 
       {isLoading ? (
-        <div style={{ padding: "32px", textAlign: "center", color: "#64748b" }}>
+        <div style={{ padding: "32px", textAlign: "center", color: "#475569" }}>
           正在載入熱區合併／拆分提案數據…
         </div>
       ) : filteredProposals.length === 0 ? (
-        <div style={{ padding: "32px", textAlign: "center", color: "#64748b" }} data-testid="empty-proposals">
+        <div style={{ padding: "32px", textAlign: "center", color: "#475569" }} data-testid="empty-proposals">
           目前無符合條件的合併／拆分提案。
         </div>
       ) : (
@@ -272,10 +272,10 @@ export function HeatZoneMergeSplitPanel({
                         fontWeight: 600,
                         color:
                           prop.status === "APPROVED"
-                            ? "#16a34a"
+                            ? "#15803d"
                             : prop.status === "REJECTED"
-                            ? "#dc2626"
-                            : "#d97706",
+                            ? "#b91c1c"
+                            : "#b45309",
                       }}
                     >
                       {prop.status}
@@ -284,7 +284,7 @@ export function HeatZoneMergeSplitPanel({
                   <div style={{ marginTop: "6px", fontWeight: 700, fontSize: "13px", color: "#1e293b" }}>
                     {prop.zone_id}
                   </div>
-                  <div style={{ fontSize: "11px", color: "#64748b", marginTop: "4px" }}>
+                  <div style={{ fontSize: "11px", color: "#475569", marginTop: "4px" }}>
                     NDCG 增益: +{(prop.ndcg_gain * 100).toFixed(1)}% | 關聯度: {prop.correlation_rho.toFixed(2)}
                   </div>
                 </div>
@@ -324,7 +324,7 @@ export function HeatZoneMergeSplitPanel({
                       {activeProposal.composition_kind}
                     </span>
                   </div>
-                  <div style={{ fontSize: "12px", color: "#64748b", marginTop: "4px" }}>
+                  <div style={{ fontSize: "12px", color: "#475569", marginTop: "4px" }}>
                     提案 ID: {activeProposal.proposal_id} | 模型: {activeProposal.model_version} | 政策: {activeProposal.policy_version_id}
                   </div>
                 </div>
@@ -365,7 +365,7 @@ export function HeatZoneMergeSplitPanel({
                           padding: "6px 14px",
                           borderRadius: "6px",
                           border: "none",
-                          backgroundColor: "#16a34a",
+                          backgroundColor: "#15803d",
                           color: "#ffffff",
                           fontSize: "12px",
                           fontWeight: 700,
@@ -407,25 +407,25 @@ export function HeatZoneMergeSplitPanel({
                 }}
               >
                 <div style={{ padding: "10px", backgroundColor: "#f8fafc", borderRadius: "6px", border: "1px solid #e2e8f0" }}>
-                  <div style={{ fontSize: "11px", color: "#64748b" }}>預期 NDCG 增益</div>
-                  <div style={{ fontSize: "18px", fontWeight: 800, color: "#16a34a", marginTop: "2px" }}>
+                  <div style={{ fontSize: "11px", color: "#475569" }}>預期 NDCG 增益</div>
+                  <div style={{ fontSize: "18px", fontWeight: 800, color: "#15803d", marginTop: "2px" }}>
                     +{(activeProposal.ndcg_gain * 100).toFixed(2)}%
                   </div>
                 </div>
                 <div style={{ padding: "10px", backgroundColor: "#f8fafc", borderRadius: "6px", border: "1px solid #e2e8f0" }}>
-                  <div style={{ fontSize: "11px", color: "#64748b" }}>自相殘殺殘差縮減</div>
+                  <div style={{ fontSize: "11px", color: "#475569" }}>自相殘殺殘差縮減</div>
                   <div style={{ fontSize: "18px", fontWeight: 800, color: "#2563eb", marginTop: "2px" }}>
                     -{(activeProposal.cannibalization_variance_reduction * 100).toFixed(1)}%
                   </div>
                 </div>
                 <div style={{ padding: "10px", backgroundColor: "#f8fafc", borderRadius: "6px", border: "1px solid #e2e8f0" }}>
-                  <div style={{ fontSize: "11px", color: "#64748b" }}>實績相關係數 (ρ)</div>
+                  <div style={{ fontSize: "11px", color: "#475569" }}>實績相關係數 (ρ)</div>
                   <div style={{ fontSize: "18px", fontWeight: 800, color: "#0f172a", marginTop: "2px" }}>
                     {activeProposal.correlation_rho.toFixed(2)}
                   </div>
                 </div>
                 <div style={{ padding: "10px", backgroundColor: "#f8fafc", borderRadius: "6px", border: "1px solid #e2e8f0" }}>
-                  <div style={{ fontSize: "11px", color: "#64748b" }}>需求斷層指數</div>
+                  <div style={{ fontSize: "11px", color: "#475569" }}>需求斷層指數</div>
                   <div style={{ fontSize: "18px", fontWeight: 800, color: "#0f172a", marginTop: "2px" }}>
                     {activeProposal.disconnect_index.toFixed(2)}
                   </div>
@@ -483,7 +483,7 @@ export function HeatZoneMergeSplitPanel({
                             ))}
                           </div>
                         ))}
-                        <div style={{ color: "#64748b", fontFamily: "inherit" }}>
+                        <div style={{ color: "#475569", fontFamily: "inherit" }}>
                           核准一次即同時建立以上全部子熱區，父熱區同時退場。
                         </div>
                       </div>
@@ -495,7 +495,7 @@ export function HeatZoneMergeSplitPanel({
                     ))}
                   </ul>
                   {activeProposal.parent_zone_id && (
-                    <div style={{ marginTop: "8px", color: "#64748b" }}>
+                    <div style={{ marginTop: "8px", color: "#475569" }}>
                       父熱區 ID: <code>{activeProposal.parent_zone_id}</code>
                     </div>
                   )}
@@ -528,7 +528,7 @@ export function HeatZoneMergeSplitPanel({
                 <div style={{ marginTop: "14px", padding: "10px", backgroundColor: "#f1f5f9", borderRadius: "6px", fontSize: "12px" }}>
                   <strong>審批記錄:</strong> 由 <code>{activeProposal.approved_by}</code> 於 {activeProposal.approved_at || activeProposal.created_at} 處理。
                   {activeProposal.rejection_reason && (
-                    <div style={{ color: "#dc2626", marginTop: "4px" }}>
+                    <div style={{ color: "#b91c1c", marginTop: "4px" }}>
                       拒絕原因: {activeProposal.rejection_reason}
                     </div>
                   )}
@@ -598,7 +598,7 @@ export function HeatZoneMergeSplitPanel({
                 onClick={handleApprove}
                 disabled={actionInProgress}
                 data-testid="btn-confirm-approve"
-                style={{ padding: "8px 16px", borderRadius: "6px", border: "none", backgroundColor: "#16a34a", color: "#ffffff", fontWeight: 700, cursor: "pointer" }}
+                style={{ padding: "8px 16px", borderRadius: "6px", border: "none", backgroundColor: "#15803d", color: "#ffffff", fontWeight: 700, cursor: "pointer" }}
               >
                 {actionInProgress ? "處理中…" : "確認核准並寫入"}
               </button>

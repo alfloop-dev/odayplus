@@ -210,7 +210,7 @@ export function SiteScorePanel({
             </section>
           </div>
         ) : (
-          <div className={styles.tableWrap}>
+          <div aria-label="批次評分表，可左右捲動" className={styles.tableWrap} role="region" tabIndex={0}>
             <table className={styles.dataTable} data-testid="sitescore-batch-table">
               <thead>
                 <tr>
@@ -358,11 +358,11 @@ function ScoreReport({
 
       <div className={styles.reasonCols}>
         <section>
-          <h4>支持原因</h4>
+          <h3>支持原因</h3>
           <ul className={styles.missingList}>{card.reasons.map((reason) => <li key={reason}>{reason}</li>)}</ul>
         </section>
         <section>
-          <h4>主要風險</h4>
+          <h3>主要風險</h3>
           <ul className={styles.missingList}>{card.risks.map((risk) => <li key={risk}>{risk}</li>)}</ul>
         </section>
       </div>

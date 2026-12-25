@@ -70,6 +70,7 @@ RUNTIME_RELEASE_ARTIFACT_ALLOWLIST = (
     ".odp_data/deployment/cloud-run-jobs/migration-validation.json",
     ".odp_data/deployment/cloud-run-jobs/scheduler-validation.json",
     ".odp_data/deployment/cloud-run-jobs/worker-validation.json",
+    ".odp_data/deployment/cloud-run-jobs/acceptance-prerequisite-counts.json",
     ".odp_data/remote-staging-proof/staging-{run_id}.json",
 )
 # Public aliases make the contract easy for producer and contract-test code to

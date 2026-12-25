@@ -127,21 +127,31 @@ def test_ci_workflow_uses_unified_bootstrap_target() -> None:
     jobs = ci_yaml.get("jobs", {})
     assert "product-e2e-gate" in jobs, "product-e2e-gate job must exist in ci.yml"
 
-    steps = jobs["product-e2e-gate"].get("steps", [])
-    install_step = next((s for s in steps if s.get("name") == "Install product E2E dependencies"), None)
-    assert install_step is not None, "Install product E2E dependencies step must exist in product-e2e-gate"
-    assert install_step.get("run") == "make product-e2e-bootstrap"
+    for lane in ("product-e2e-acceptance", "product-e2e-supplemental"):
+        assert lane in jobs["product-e2e-gate"]["needs"], f"product-e2e-gate must await {lane}"
+        steps = jobs[lane].get("steps", [])
+        install_step = next((s for s in steps if s.get("name") == "Install product E2E dependencies"), None)
+        assert install_step is not None, f"Install product E2E dependencies step must exist in {lane}"
+        assert install_step.get("run") == "make product-e2e-bootstrap"
 
 
-def test_store_visual_checks_are_required_after_bootstrap_before_business_runner() -> None:
+def test_store_visual_checks_and_business_runner_are_required_after_bootstrap() -> None:
     jobs = yaml.safe_load(CI_WORKFLOW_PATH.read_text(encoding="utf-8"))["jobs"]
-    steps = jobs["product-e2e-gate"]["steps"]
+    # Separate lanes: a visual regression no longer hides the business result,
+    # and the required check refuses unless both lanes succeed.
+    assert {"product-e2e-acceptance", "product-e2e-supplemental"} <= set(jobs["product-e2e-gate"]["needs"])
+    business_steps = jobs["product-e2e-acceptance"]["steps"]
+    business_names = [step.get("name") for step in business_steps]
+    business = business_names.index("Run product E2E dev merge gate")
+    assert business_names.index("Install product E2E dependencies") < business
+    assert business_steps[business]["run"] == "make product-e2e-gate"
+    assert "if" not in business_steps[business]
+    assert not business_steps[business].get("continue-on-error", False)
+
+    steps = jobs["product-e2e-supplemental"]["steps"]
     names = [step.get("name") for step in steps]
-    bootstrap = names.index("Install product E2E dependencies")
     visual = names.index("Verify Store Ops Package 10 geometry and accessibility")
-    business = names.index("Run product E2E dev merge gate")
-    assert bootstrap < visual < business
-    assert steps[business]["run"] == "make product-e2e-gate"
+    assert names.index("Install product E2E dependencies") < visual
 
     config = "tests/visual/operator-store-ops-parity.config.ts"
     assert steps[visual]["run"] == (

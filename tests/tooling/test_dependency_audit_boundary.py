@@ -43,8 +43,9 @@ def test_ci_workflow_enforces_job_timeouts() -> None:
     assert jobs["performance-gate"].get("timeout-minutes") is not None
     assert 0 < jobs["performance-gate"]["timeout-minutes"] <= 30
 
-    assert jobs["product-e2e-gate"].get("timeout-minutes") is not None
-    assert 0 < jobs["product-e2e-gate"]["timeout-minutes"] <= 45
+    for name in ("product-e2e-gate", "product-e2e-acceptance", "product-e2e-supplemental"):
+        assert jobs[name].get("timeout-minutes") is not None
+        assert 0 < jobs[name]["timeout-minutes"] <= 45
 
 
 def test_makefile_wires_the_python_audit_gate_without_bypass() -> None:
