@@ -189,6 +189,34 @@ describe("HeatZoneMergeSplitPanel", () => {
     expect(children).toHaveTextContent("核准一次即同時建立以上全部子熱區");
   });
 
+  it("uses responsive CSS module layout classes instead of fixed inline grids and labels modal fields", () => {
+    render(
+      <HeatZoneMergeSplitPanel
+        activeRoleId="expansion-manager"
+        proposals={[sampleProposal]}
+        onApproveProposal={vi.fn()}
+        onRejectProposal={vi.fn()}
+      />
+    );
+
+    const list = screen.getByTestId("proposal-list");
+    expect(list.parentElement?.className).toContain("mergeSplitLayout");
+    expect(list.parentElement?.getAttribute("style") ?? "").not.toContain("320px");
+    const detail = screen.getByTestId("proposal-detail");
+    expect(detail.className).toContain("mergeSplitDetail");
+    expect(screen.getByTestId("btn-open-approve").parentElement?.className).toContain("mergeSplitDetailActions");
+    expect(detail.innerHTML).not.toContain("repeat(4, 1fr)");
+
+    fireEvent.click(screen.getByTestId("btn-open-approve"));
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(screen.getByLabelText(/決策附註/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+
+    fireEvent.click(screen.getByTestId("btn-open-reject"));
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(screen.getByLabelText(/拒絕理由/)).toBeInTheDocument();
+  });
+
   it("does not offer a child breakdown for a merge", () => {
     render(
       <HeatZoneMergeSplitPanel activeRoleId="expansion-manager" proposals={[sampleProposal]} />

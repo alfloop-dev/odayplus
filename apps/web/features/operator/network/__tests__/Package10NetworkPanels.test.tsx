@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { CandidatePanel } from "../CandidatePanel";
 import { ComparePanel } from "../ComparePanel";
 import { NetworkShell } from "../NetworkShell";
+import { ListingRadarPanel } from "../ListingRadarPanel";
 import { RebalancePanel } from "../RebalancePanel";
 import { SiteScorePanel } from "../SiteScorePanel";
 import { NetworkFindAreasWorkspace } from "../../NetworkFindAreasWorkspace";
@@ -395,6 +396,42 @@ describe("Package 10 Network non-intake panels", () => {
     expect(css).toContain("grid-template-columns: 180px minmax(0, 1fr) 348px");
     expect(css).toContain("grid-template-columns: 250px minmax(0, 1fr)");
     expect(css).toContain("grid-template-columns: minmax(0, 1fr) 348px");
+  });
+
+  it("renders ListingRadarPanel listingsReadFailure gate at h3 so the page keeps a single h1", () => {
+    const view = render(
+      <ListingRadarPanel
+        activeRoleId="expansion-manager"
+        listings={[]}
+        listingsReadFailure={{ kind: "server", httpStatus: 503, technicalDetail: "synthetic 503" }}
+        rows={[]}
+        sources={[]}
+      />,
+    );
+    const gate = screen.getByTestId("operator-data-unavailable");
+    expect(gate.querySelector("h1")).toBeNull();
+    expect(gate.querySelector("h3")).toBeInTheDocument();
+    view.unmount();
+  });
+
+  it("uses readable Gantt emptyClassText colour and responsive HeatZone merge-split classes", () => {
+    const ganttCss = readFileSync(
+      resolve(process.cwd(), "features/operator/network/planGanttChart.module.css"),
+      "utf8",
+    );
+    expect(ganttCss).toMatch(/\.emptyClassText \{[^}]*color: #475569;/);
+    expect(ganttCss).not.toMatch(/\.emptyClassText \{[^}]*#94a3b8/);
+
+    const css = readFileSync(
+      resolve(process.cwd(), "features/operator/networkFindAreas.module.css"),
+      "utf8",
+    );
+    expect(css).toMatch(/\.mergeSplitLayout \{\s*display: grid;\s*grid-template-columns: 320px minmax\(0, 1fr\);/);
+    expect(css).toMatch(/\.mergeSplitDetailActions \{[^}]*flex-wrap: wrap;/);
+    const mobileBlock = css.slice(css.indexOf("@media (max-width: 759px)"));
+    expect(mobileBlock).toMatch(/\.mergeSplitLayout \{\s*grid-template-columns: minmax\(0, 1fr\);/);
+    expect(mobileBlock).toMatch(/\.mergeSplitMetricsGrid \{\s*grid-template-columns: repeat\(2, minmax\(0, 1fr\)\);/);
+    expect(mobileBlock).toMatch(/\.mergeSplitDetailsGrid \{\s*grid-template-columns: minmax\(0, 1fr\);/);
   });
 
   it("keeps one base rule per stepper part and readable step marks", () => {
