@@ -4,6 +4,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { OperatorConsole, operatorBootstrapRetryPolicy } from "../OperatorConsole";
 import type { NetworkFindAreasWorkspaceProps } from "../NetworkFindAreasWorkspace";
 import "../NetworkFindAreasWorkspace";
+// The Console loads these on first use. Resolve them during collection, so no
+// findBy* deadline has to cover compiling a module for the first time.
+import "../OperatorShellCommandPalette";
+import "../OperatorShellHeaderPanels";
+import "../ShellNotificationCenter";
+import "../ShellTaskCenter";
+import "../TodayWorkspace";
+import "../network/intake/ColdIntakeDetail";
+import "../network/networkFindAreasLoader";
+import "../operatorBootstrapPayload";
+import "../operatorTaskPayload";
 
 const confirmedRefreshControl = vi.hoisted(() => ({ enabled: false, invoked: 0 }));
 let canonicalHistoryBefore: { url: string; state: unknown } | null = null;
