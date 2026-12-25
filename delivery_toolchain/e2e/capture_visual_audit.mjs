@@ -102,6 +102,57 @@ export function scrubSecrets(input, secrets = []) {
   return text;
 }
 
+export function scrubJsonSecrets(value, secrets = []) {
+  if (typeof value === "string") {
+    return scrubSecrets(value, secrets);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => scrubJsonSecrets(item, secrets));
+  }
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[scrubSecrets(k, secrets)] = scrubJsonSecrets(v, secrets);
+    }
+    return out;
+  }
+  return value;
+}
+
+function normalizePathname(pathname) {
+  return pathname.length > 1 ? pathname.replace(/\/+$/, "") : pathname;
+}
+
+export function verifySlotFinalUrl(expectedRoutePath, baseOrigin, actualUrl, secrets = []) {
+  const expected = new URL(expectedRoutePath, baseOrigin);
+  let actual;
+  try {
+    actual = new URL(actualUrl);
+  } catch {
+    throw new AuditCaptureError(
+      `Slot navigation landed on unparseable URL for ${expectedRoutePath}: ${scrubSecrets(actualUrl, secrets)}`,
+      EXIT_CAPTURE_ERROR,
+    );
+  }
+  const expectedPath = normalizePathname(expected.pathname);
+  const actualPath = normalizePathname(actual.pathname);
+  let matches = actual.origin === expected.origin && actualPath === expectedPath;
+  if (matches) {
+    for (const [key, val] of expected.searchParams.entries()) {
+      if (actual.searchParams.get(key) !== val) {
+        matches = false;
+        break;
+      }
+    }
+  }
+  if (!matches) {
+    throw new AuditCaptureError(
+      `Slot navigation landed on unexpected URL for ${expectedRoutePath}: expected ${expected.pathname}${expected.search} on ${expected.origin}, got ${scrubSecrets(actualUrl, secrets)}`,
+      EXIT_CAPTURE_ERROR,
+    );
+  }
+}
+
 export function parseArgs(argv) {
   const opts = {
     baseUrl: null,
@@ -513,7 +564,7 @@ async function fetchJsonProbe(requestCtx, url, timeoutMs, secrets) {
     const rawText = await response.text();
     if (contentType.includes("application/json") || rawText.trim().startsWith("{") || rawText.trim().startsWith("[")) {
       try {
-        body = JSON.parse(rawText);
+        body = scrubJsonSecrets(JSON.parse(rawText), secrets);
       } catch {
         body = scrubSecrets(rawText.slice(0, MAX_TEXT_BODY_CHARS), secrets);
       }
@@ -540,6 +591,20 @@ async function fetchJsonProbe(requestCtx, url, timeoutMs, secrets) {
   }
 }
 
+function normalizeIntakeCaseId(rawId, baseOrigin) {
+  if (typeof rawId !== "string") return null;
+  const caseId = rawId.trim();
+  if (!caseId || caseId === "new" || caseId.includes("/")) return null;
+  return `${baseOrigin}/intake/${encodeURIComponent(caseId)}`;
+}
+
+function isFeatureFlagDisabledResponse(status, body) {
+  if (status !== 403 || !body || typeof body !== "object" || Array.isArray(body)) {
+    return false;
+  }
+  return body.detail === "FEATURE_FLAG_DISABLED" || body.error?.code === "FEATURE_FLAG_DISABLED";
+}
+
 function normalizeIntakeLink(rawHref, baseOrigin) {
   if (typeof rawHref !== "string" || !rawHref.trim()) return null;
   let parsed;
@@ -552,8 +617,84 @@ function normalizeIntakeLink(rawHref, baseOrigin) {
   const parts = parsed.pathname.split("/").filter(Boolean);
   if (parts.length !== 2 || parts[0] !== "intake") return null;
   const caseId = decodeURIComponent(parts[1]).trim();
-  if (!caseId || caseId === "new") return null;
-  return `${baseOrigin}/intake/${encodeURIComponent(caseId)}`;
+  return normalizeIntakeCaseId(caseId, baseOrigin);
+}
+
+async function discoverIntakeCasesFromApis(
+  requestCtx,
+  baseOrigin,
+  timeoutMs,
+  secrets,
+  fixtureScan,
+  discoveredIntakeSet,
+) {
+  const sourcesSpec = [
+    { endpoint: "/api/v1/intakes?page_size=25", allowFeatureFlagDisabled: false },
+    { endpoint: "/api/v1/canonical-intakes?page_size=25", allowFeatureFlagDisabled: true },
+  ];
+  const sources = [];
+  let okCount = 0;
+
+  for (const spec of sourcesSpec) {
+    const probe = await fetchJsonProbe(
+      requestCtx,
+      `${baseOrigin}${spec.endpoint}`,
+      timeoutMs,
+      secrets,
+    );
+    if (
+      probe.status === 200 &&
+      probe.body &&
+      typeof probe.body === "object" &&
+      !Array.isArray(probe.body) &&
+      Array.isArray(probe.body.items)
+    ) {
+      okCount += 1;
+      const items = probe.body.items;
+      sources.push({
+        endpoint: spec.endpoint,
+        status: 200,
+        duration_ms: probe.durationMs,
+        state: "ok",
+        item_count: items.length,
+      });
+      const surfaceKey = `api:${spec.endpoint}`;
+      fixtureScan.scannedSurfaces += 1;
+      fixtureScan.surfaces.push(scrubSecrets(surfaceKey, secrets));
+      fixtureScan.hits.push(...scanJsonForFixtureMarkers(probe.body, surfaceKey, secrets));
+      for (const item of items) {
+        const rawId = item?.intake_id ?? item?.id ?? item?.intakeId;
+        const normalized = normalizeIntakeCaseId(rawId, baseOrigin);
+        if (normalized) discoveredIntakeSet.add(normalized);
+      }
+    } else if (
+      spec.allowFeatureFlagDisabled &&
+      isFeatureFlagDisabledResponse(probe.status, probe.body)
+    ) {
+      sources.push({
+        endpoint: spec.endpoint,
+        status: probe.status,
+        duration_ms: probe.durationMs,
+        state: "feature_flag_disabled",
+        item_count: 0,
+      });
+    } else {
+      const corrSuffix = probe.correlationId ? ` (correlation_id=${probe.correlationId})` : "";
+      throw new AuditCaptureError(
+        `Intake list discovery failed for ${spec.endpoint}: HTTP ${probe.status}${corrSuffix}`,
+        EXIT_CAPTURE_ERROR,
+      );
+    }
+  }
+
+  if (okCount === 0) {
+    throw new AuditCaptureError(
+      "Intake list discovery failed: no authoritative intake list endpoint returned HTTP 200",
+      EXIT_CAPTURE_ERROR,
+    );
+  }
+
+  return sources;
 }
 
 async function runCapture(opts, username, password) {
@@ -583,7 +724,46 @@ async function runCapture(opts, username, password) {
     });
     const page = await context.newPage();
 
-    // Step 1: Formal /login form submission (reusing tests/e2e/live/business-ui.live.ts)
+    // Step 1: Install read-only guard BEFORE login submission so landing-page
+    // writes are aborted and never reach the server. Exactly one same-origin
+    // POST /login is permitted during the formal form submit.
+    let loginPostPermitted = false;
+    let loginPostConsumed = false;
+    await context.route("**/*", async (route) => {
+      const req = route.request();
+      const method = req.method().toUpperCase();
+      if (READ_ONLY_METHODS.has(method)) {
+        await route.continue();
+        return;
+      }
+      let parsedReqUrl = null;
+      let reqPath = "";
+      try {
+        parsedReqUrl = new URL(req.url());
+        reqPath = `${parsedReqUrl.pathname}${parsedReqUrl.search}`;
+      } catch {
+        reqPath = scrubSecrets(req.url(), secrets);
+      }
+      if (
+        method === "POST" &&
+        loginPostPermitted &&
+        !loginPostConsumed &&
+        parsedReqUrl !== null &&
+        parsedReqUrl.origin === opts.baseUrl &&
+        parsedReqUrl.pathname === "/login"
+      ) {
+        loginPostConsumed = true;
+        await route.continue();
+        return;
+      }
+      blockedWriteRequests.push({
+        method,
+        path: scrubSecrets(reqPath, secrets),
+      });
+      await route.abort("blockedbyclient");
+    });
+
+    // Step 2: Formal /login form submission (reusing tests/e2e/live/business-ui.live.ts)
     const loginUrl = new URL("/login", opts.baseUrl).href;
     await page.goto(loginUrl, { waitUntil: "domcontentloaded", timeout: opts.timeoutMs });
     await page.locator('input[name="username"]').fill(username);
@@ -595,12 +775,26 @@ async function runCapture(opts, username, password) {
         timeout: opts.timeoutMs,
       })
       .catch(() => null);
-    await page.locator('button[type="submit"]').click({ timeout: opts.timeoutMs });
-    await loginNavPromise;
-    await page.waitForLoadState("load", { timeout: opts.timeoutMs }).catch(() => null);
+    loginPostPermitted = true;
+    try {
+      await page.locator('button[type="submit"]').click({ timeout: opts.timeoutMs });
+      await loginNavPromise;
+      await page.waitForLoadState("load", { timeout: opts.timeoutMs }).catch(() => null);
+      await page.waitForLoadState("networkidle", { timeout: opts.timeoutMs }).catch(() => null);
+    } finally {
+      loginPostPermitted = false;
+    }
+
+    if (blockedWriteRequests.length > 0) {
+      throw new AuditCaptureError(
+        `Read-only invariant violated: blocked ${blockedWriteRequests.length} non-GET/HEAD/OPTIONS request(s): ${JSON.stringify(blockedWriteRequests)}`,
+        EXIT_CAPTURE_ERROR,
+      );
+    }
 
     const postLoginUrl = new URL(page.url());
     if (
+      postLoginUrl.origin !== opts.baseUrl ||
       postLoginUrl.pathname === "/login" ||
       /^\/login(?:\/|\?|$)/.test(postLoginUrl.pathname + postLoginUrl.search)
     ) {
@@ -611,28 +805,6 @@ async function runCapture(opts, username, password) {
         EXIT_CAPTURE_ERROR,
       );
     }
-
-    // Step 2: Enforce strictly read-only HTTP methods after login
-    await context.route("**/*", async (route) => {
-      const req = route.request();
-      const method = req.method().toUpperCase();
-      if (READ_ONLY_METHODS.has(method)) {
-        await route.continue();
-        return;
-      }
-      let reqPath = "";
-      try {
-        const u = new URL(req.url());
-        reqPath = `${u.pathname}${u.search}`;
-      } catch {
-        reqPath = scrubSecrets(req.url(), secrets);
-      }
-      blockedWriteRequests.push({
-        method,
-        path: scrubSecrets(reqPath, secrets),
-      });
-      await route.abort("blockedbyclient");
-    });
 
     // Step 3: Server-authoritative identity check (roles never from CLI)
     const principalProbe = await fetchJsonProbe(
@@ -723,6 +895,17 @@ async function runCapture(opts, username, password) {
         : {}),
     };
     const vdc005 = deriveVdc005(releaseIdentity, opts.expectedSha);
+
+    // Step 4b: Authoritative read-only intake case discovery via API lists
+    // (real radar/listings UI renders button + router.push rows rather than <a href>).
+    const intakeDiscoverySources = await discoverIntakeCasesFromApis(
+      context.request,
+      opts.baseUrl,
+      opts.timeoutMs,
+      secrets,
+      fixtureScan,
+      discoveredIntakeSet,
+    );
 
     // Step 5: Persistent page listeners routed to active slot
     let activeSlot = null;
@@ -837,20 +1020,44 @@ async function runCapture(opts, username, password) {
       activeSlot = slotState;
       try {
         const targetUrl = new URL(routePath, opts.baseUrl).href;
+        let navResponse;
         try {
-          await page.goto(targetUrl, { waitUntil: "networkidle", timeout: opts.timeoutMs });
-        } catch {
-          await page.waitForLoadState("load", { timeout: opts.timeoutMs }).catch(() => null);
+          navResponse = await page.goto(targetUrl, {
+            waitUntil: "domcontentloaded",
+            timeout: opts.timeoutMs,
+          });
+        } catch (err) {
+          throw new AuditCaptureError(
+            `Navigation failed for ${routePath} @${viewportWidth}px: ${scrubSecrets(err?.message || String(err), secrets)}`,
+            EXIT_CAPTURE_ERROR,
+          );
         }
+        if (!navResponse) {
+          throw new AuditCaptureError(
+            `Navigation returned no document response for ${routePath} @${viewportWidth}px`,
+            EXIT_CAPTURE_ERROR,
+          );
+        }
+        await page.waitForLoadState("load", { timeout: opts.timeoutMs }).catch(() => null);
+        await page.waitForLoadState("networkidle", { timeout: opts.timeoutMs }).catch(() => null);
         if (opts.settleMs > 0) {
           await page.waitForTimeout(opts.settleMs);
         }
         await Promise.allSettled(slotState.pending);
+        verifySlotFinalUrl(routePath, opts.baseUrl, page.url(), secrets);
 
         const metrics = await page.evaluate(() => {
           const docEl = document.documentElement;
           const innerWidth = window.innerWidth;
+          const innerHeight = window.innerHeight;
           const scrollWidth = Math.ceil(docEl ? docEl.scrollWidth : innerWidth);
+          const scrollHeight = Math.ceil(
+            Math.max(
+              docEl ? docEl.scrollHeight : 0,
+              document.body ? document.body.scrollHeight : 0,
+              innerHeight,
+            ),
+          );
           const bodyText = document.body ? document.body.innerText || "" : "";
           const dataAttrs = [];
           for (const el of document.querySelectorAll(
@@ -865,7 +1072,12 @@ async function runCapture(opts, username, password) {
           const hrefs = Array.from(document.querySelectorAll("a[href]")).map(
             (anchor) => anchor.getAttribute("href") || "",
           );
-          return { innerWidth, scrollWidth, bodyText, dataAttrs, hrefs };
+          const buttonCaseIds = Array.from(
+            document.querySelectorAll('button[data-testid^="intake-row-open-"]'),
+          ).map((btn) =>
+            (btn.getAttribute("data-testid") || "").slice("intake-row-open-".length),
+          );
+          return { innerWidth, innerHeight, scrollWidth, scrollHeight, bodyText, dataAttrs, hrefs, buttonCaseIds };
         });
 
         const surface = `dom:${routePath}@${viewportWidth}`;
@@ -881,10 +1093,29 @@ async function runCapture(opts, username, password) {
             const normalized = normalizeIntakeLink(href, opts.baseUrl);
             if (normalized) discoveredIntakeSet.add(normalized);
           }
+          for (const caseId of metrics.buttonCaseIds) {
+            const normalized = normalizeIntakeCaseId(caseId, opts.baseUrl);
+            if (normalized) discoveredIntakeSet.add(normalized);
+          }
         }
 
+        const overflowPx = Math.max(0, metrics.scrollWidth - metrics.innerWidth);
         const pngPath = path.join(opts.outputDir, fileName);
-        await page.screenshot({ path: pngPath, type: "png", fullPage: true });
+        if (overflowPx > 0) {
+          await page.screenshot({
+            path: pngPath,
+            type: "png",
+            fullPage: true,
+            clip: {
+              x: 0,
+              y: 0,
+              width: viewportWidth,
+              height: Math.max(height, metrics.scrollHeight),
+            },
+          });
+        } else {
+          await page.screenshot({ path: pngPath, type: "png", fullPage: true });
+        }
         createdPngs.push(pngPath);
 
         const pngBuffer = fs.readFileSync(pngPath);
@@ -895,7 +1126,6 @@ async function runCapture(opts, username, password) {
           );
         }
         const sha256 = crypto.createHash("sha256").update(pngBuffer).digest("hex");
-        const overflowPx = Math.max(0, metrics.scrollWidth - metrics.innerWidth);
 
         slots.push({
           route_key: routeKey,
@@ -966,6 +1196,7 @@ async function runCapture(opts, username, password) {
         links: discoveredLinks,
         selected_route_path: selectedIntakeRoutePath,
         scanned_routes: [...scannedRoutes].sort(),
+        sources: intakeDiscoverySources,
       },
       slots,
       vdc: {

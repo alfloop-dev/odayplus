@@ -30,6 +30,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 import pytest
+from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[2]
 CAPTURE_SCRIPT = ROOT / "delivery_toolchain/e2e/capture_visual_audit.mjs"
@@ -77,15 +78,44 @@ class StubConfig:
     network_scoring_status: int = 200
     network_scoring_corr_id: str = SCORING_CORR_ID
     release_identity_mode: str = "ok"  # "ok" | "504" | "missing_web_sha"
+    release_identity_extra_fields: dict[str, Any] = field(default_factory=dict)
     include_intake_case: bool = False
     intake_case_id: str = "case-synth-101"
+    operator_intake_ids: list[str] | None = None
+    canonical_intake_ids: list[str] | None = None
+    operator_intakes_status: int = 200
+    canonical_intakes_status: int = 200
+    canonical_intakes_detail: str | None = None
     include_fixture_marker: bool = False
+    expire_session_after_release_identity: bool = False
+    session_expired: bool = False
+    overflow_ws: str | None = None
+    overflow_width_px: int = 1600
+    landing_write_path: str | None = None
+    route_write_ws: str | None = None
+    route_write_path: str | None = None
+    route_write_method: str = "POST"
+    delay_ws: str | None = None
+    delay_seconds: float = 0.0
+    stop_event: threading.Event = field(default_factory=threading.Event)
     requests: list[tuple[str, str]] = field(default_factory=list)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     def record(self, method: str, path: str) -> None:
         with self.lock:
             self.requests.append((method, path))
+
+    def resolved_operator_intake_ids(self) -> list[str]:
+        if self.operator_intake_ids is not None:
+            return list(self.operator_intake_ids)
+        return []
+
+    def resolved_canonical_intake_ids(self) -> list[str]:
+        if self.canonical_intake_ids is not None:
+            return list(self.canonical_intake_ids)
+        if self.include_intake_case and self.operator_intake_ids is None:
+            return [self.intake_case_id]
+        return []
 
 
 def _route_palette(route_key: str) -> tuple[str, str, str]:
@@ -104,6 +134,8 @@ def _render_operator_html(
     fetch_network_scoring: bool,
     include_intake_case: bool,
     intake_case_id: str,
+    overflow_width_px: int | None = None,
+    write_probe: tuple[str, str] | None = None,
 ) -> str:
     parsed = urlparse(route_path)
     params = parse_qs(parsed.query)
@@ -120,12 +152,30 @@ def _render_operator_html(
         heading = f"Workspace {ws}"
 
     bg, accent, label = _route_palette(key)
-    intake_link_html = ""
+    intake_row_html = ""
     if include_intake_case and ws == "network" and tab == "radar":
-        intake_link_html = (
-            f'<p><a href="/intake/{intake_case_id}" data-testid="intake-link">'
-            f"Open case {intake_case_id}</a></p>"
+        # Mirror real UI (ListingInboxIntakeView.tsx / CanonicalIntakeCasePicker.tsx):
+        # rows are buttons navigating via router.push / location.assign, never <a href="/intake/...">.
+        intake_row_html = (
+            f'<div data-testid="intake-inbox-row-{intake_case_id}">'
+            f'<button type="button" data-testid="intake-row-open-{intake_case_id}" '
+            f'onclick="window.location.assign(\'/intake/{intake_case_id}\')">'
+            f"Open case {intake_case_id}</button></div>"
         )
+    overflow_html = ""
+    if overflow_width_px is not None:
+        overflow_html = (
+            f'<div style="width: {overflow_width_px}px; height: 48px; background: #fee2e2;" '
+            f'data-testid="overflow-banner">wide overflow element</div>'
+        )
+    write_script = ""
+    if write_probe is not None:
+        write_method, write_path = write_probe
+        write_script = f"""
+<script>
+  fetch({json.dumps(write_path)}, {{ method: {json.dumps(write_method)}, body: "{{}}" }}).catch(function() {{}});
+</script>
+"""
     scoring_script = ""
     if fetch_network_scoring:
         scoring_script = """
@@ -155,7 +205,6 @@ def _render_operator_html(
       margin: 0;
       padding: 0;
       width: 100%;
-      overflow-x: hidden;
       font-family: sans-serif;
       background: #f4f6f8;
       color: #0f172a;
@@ -195,10 +244,12 @@ def _render_operator_html(
     <div class="card">
       <div class="swatch"></div>
       <p id="scoring-state">scoring ready</p>
-      {intake_link_html}
+      {intake_row_html}
     </div>
+    {overflow_html}
   </main>
   {scoring_script}
+  {write_script}
 </body>
 </html>
 """
@@ -304,6 +355,9 @@ def _make_handler(cfg: StubConfig) -> type[BaseHTTPRequestHandler]:
                 return
 
             if parsed.path == "/api/v1/platform/release-identity":
+                if cfg.expire_session_after_release_identity:
+                    with cfg.lock:
+                        cfg.session_expired = True
                 if cfg.release_identity_mode == "504":
                     self._send_json(
                         504,
@@ -319,20 +373,55 @@ def _make_handler(cfg: StubConfig) -> type[BaseHTTPRequestHandler]:
                     )
                     return
                 if cfg.release_identity_mode == "missing_web_sha":
+                    payload_ri: dict[str, Any] = {
+                        "release_sha": CANDIDATE_SHA,
+                        "release_profile": "full",
+                    }
+                    payload_ri.update(cfg.release_identity_extra_fields)
+                    self._send_json(200, payload_ri)
+                    return
+                payload_ri = {
+                    "release_sha": CANDIDATE_SHA,
+                    "web_release_sha": CANDIDATE_SHA,
+                    "release_profile": "full",
+                }
+                payload_ri.update(cfg.release_identity_extra_fields)
+                self._send_json(200, payload_ri)
+                return
+
+            if parsed.path == "/api/v1/intakes":
+                if cfg.operator_intakes_status != 200:
                     self._send_json(
-                        200,
-                        {
-                            "release_sha": CANDIDATE_SHA,
-                            "release_profile": "full",
-                        },
+                        cfg.operator_intakes_status,
+                        {"detail": "OPERATOR_INTAKES_UNAVAILABLE"},
                     )
                     return
                 self._send_json(
                     200,
                     {
-                        "release_sha": CANDIDATE_SHA,
-                        "web_release_sha": CANDIDATE_SHA,
-                        "release_profile": "full",
+                        "items": [
+                            {"intake_id": cid} for cid in cfg.resolved_operator_intake_ids()
+                        ],
+                        "next_cursor": None,
+                        "page_size": 25,
+                    },
+                )
+                return
+
+            if parsed.path == "/api/v1/canonical-intakes":
+                if cfg.canonical_intakes_status != 200:
+                    err_body: dict[str, Any] = {
+                        "detail": cfg.canonical_intakes_detail or "CANONICAL_INTAKES_UNAVAILABLE"
+                    }
+                    self._send_json(cfg.canonical_intakes_status, err_body)
+                    return
+                self._send_json(
+                    200,
+                    {
+                        "items": [
+                            {"intake_id": cid} for cid in cfg.resolved_canonical_intake_ids()
+                        ],
+                        "next_cursor": None,
                     },
                 )
                 return
@@ -355,17 +444,39 @@ def _make_handler(cfg: StubConfig) -> type[BaseHTTPRequestHandler]:
                 return
 
             if parsed.path == "/operator" or parsed.path.startswith("/intake/"):
+                with cfg.lock:
+                    expired = cfg.session_expired
+                if expired:
+                    self._redirect("/login")
+                    return
                 params = parse_qs(parsed.query)
-                is_network_tab = params.get("ws", [""])[0] == "network" and params.get(
+                ws = params.get("ws", [""])[0]
+                if cfg.delay_ws is not None and ws == cfg.delay_ws and cfg.delay_seconds > 0:
+                    if cfg.stop_event.wait(cfg.delay_seconds):
+                        return
+                is_network_tab = ws == "network" and params.get(
                     "tab", [""]
                 )[0] in {"radar", "listings"}
+                overflow_px = (
+                    cfg.overflow_width_px if cfg.overflow_ws is not None and ws == cfg.overflow_ws else None
+                )
+                write_probe: tuple[str, str] | None = None
+                if parsed.path == "/operator" and not parsed.query and cfg.landing_write_path:
+                    write_probe = ("POST", cfg.landing_write_path)
+                elif cfg.route_write_ws is not None and ws == cfg.route_write_ws and cfg.route_write_path:
+                    write_probe = (cfg.route_write_method, cfg.route_write_path)
                 html = _render_operator_html(
                     self.path,
                     fetch_network_scoring=is_network_tab,
                     include_intake_case=cfg.include_intake_case,
                     intake_case_id=cfg.intake_case_id,
+                    overflow_width_px=overflow_px,
+                    write_probe=write_probe,
                 )
-                self._send_bytes(200, html.encode("utf-8"), "text/html; charset=utf-8")
+                try:
+                    self._send_bytes(200, html.encode("utf-8"), "text/html; charset=utf-8")
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return
                 return
 
             self._send_json(404, {"error": {"code": "NOT_FOUND"}})
@@ -413,6 +524,7 @@ def run_stub_server(cfg: StubConfig) -> Iterator[str]:
     try:
         yield f"http://{host}:{port}"
     finally:
+        cfg.stop_event.set()
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
@@ -605,21 +717,23 @@ def _capture_against_stub(
     *,
     username: str = SYNTH_USERNAME,
     password: str = SYNTH_PASSWORD,
+    timeout_ms: int | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], Path]:
+    cli_args = [
+        "--expected-sha",
+        CANDIDATE_SHA,
+        "--output-dir",
+        str(out_dir),
+        "--environment",
+        SYNTH_ENV_LABEL,
+        "--settle-ms",
+        "150",
+    ]
+    if timeout_ms is not None:
+        cli_args.extend(["--timeout-ms", str(timeout_ms)])
     with run_stub_server(cfg) as base_url:
         proc = _run_node_capture(
-            [
-                "--base-url",
-                base_url,
-                "--expected-sha",
-                CANDIDATE_SHA,
-                "--output-dir",
-                str(out_dir),
-                "--environment",
-                SYNTH_ENV_LABEL,
-                "--settle-ms",
-                "150",
-            ],
+            ["--base-url", base_url, *cli_args],
             env_override={
                 "ODP_VISUAL_AUDIT_USERNAME": username,
                 "ODP_VISUAL_AUDIT_PASSWORD": password,
@@ -871,4 +985,235 @@ def test_chromium_fixture_marker_detected_and_rejected(
     receipt = json.loads(receipt_text)
     assert receipt["status"] == "automated_rejected"
     assert receipt["production_fixture_count"] >= 1
+    _assert_no_secrets_leaked(proc.stdout, proc.stderr, raw_text, receipt_text)
+
+
+# ---------------------------------------------------------------------------
+# Review regression tests ([1]-[5] and minor #2 from PR #2123 review)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.requires_live_env
+def test_chromium_intake_discovery_via_api_without_anchor_links(
+    require_chromium: None, tmp_path: Path
+) -> None:
+    rendered_html = _render_operator_html(
+        "/operator?ws=network&tab=radar",
+        fetch_network_scoring=False,
+        include_intake_case=True,
+        intake_case_id="case-op-201",
+    )
+    assert '<a href="/intake/' not in rendered_html
+    assert 'data-testid="intake-row-open-case-op-201"' in rendered_html
+
+    cfg = StubConfig(
+        include_intake_case=True,
+        intake_case_id="case-op-201",
+        operator_intake_ids=["case-op-201"],
+        canonical_intake_ids=[],
+    )
+    out_dir = tmp_path / "intake-api-discovery"
+    proc, audit_path = _capture_against_stub(cfg, out_dir)
+
+    assert proc.returncode == 0, proc.stderr
+    raw_text = audit_path.read_text(encoding="utf-8")
+    audit = json.loads(raw_text)
+    assert len(audit["discovered_intake_case"]["links"]) == 1
+    assert audit["discovered_intake_case"]["links"][0].endswith("/intake/case-op-201")
+    sources = {s["endpoint"]: s for s in audit["discovered_intake_case"]["sources"]}
+    assert sources["/api/v1/intakes?page_size=25"]["state"] == "ok"
+    assert sources["/api/v1/intakes?page_size=25"]["item_count"] == 1
+    assert sources["/api/v1/canonical-intakes?page_size=25"]["state"] == "ok"
+    assert len(audit["slots"]) == 21
+    intake_slots = [s for s in audit["slots"] if s["route_path"] == "/intake/case-op-201"]
+    assert sorted(s["width_px"] for s in intake_slots) == [390, 1024, 1440]
+    _assert_no_non_read_writes(cfg)
+
+    receipt_path = out_dir / "tier1-visual-approval-receipt.json"
+    builder_proc = _run_builder_cli(audit_path, receipt_path)
+    assert builder_proc.returncode == 0, builder_proc.stderr
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    assert receipt["status"] == "automated_approved"
+    assert receipt["na_routes"] == []
+    _assert_no_secrets_leaked(proc.stdout, proc.stderr, raw_text)
+
+
+@pytest.mark.requires_live_env
+@pytest.mark.parametrize(
+    "cfg_kwargs,expected_endpoint",
+    [
+        ({"canonical_intakes_status": 503}, "/api/v1/canonical-intakes?page_size=25"),
+        ({"operator_intakes_status": 500}, "/api/v1/intakes?page_size=25"),
+    ],
+)
+def test_chromium_intake_list_failure_does_not_emit_empty_links(
+    require_chromium: None,
+    tmp_path: Path,
+    cfg_kwargs: dict[str, Any],
+    expected_endpoint: str,
+) -> None:
+    cfg = StubConfig(**cfg_kwargs)
+    out_dir = tmp_path / "intake-list-fail"
+    proc, audit_path = _capture_against_stub(cfg, out_dir)
+
+    assert proc.returncode == 3
+    assert expected_endpoint in proc.stderr
+    assert not audit_path.exists()
+    assert not list(out_dir.glob("*.png")) if out_dir.exists() else True
+    _assert_no_secrets_leaked(proc.stdout, proc.stderr)
+
+
+@pytest.mark.requires_live_env
+def test_chromium_canonical_intakes_feature_flag_disabled_falls_back_to_operator_list(
+    require_chromium: None, tmp_path: Path
+) -> None:
+    cfg = StubConfig(
+        canonical_intakes_status=403,
+        canonical_intakes_detail="FEATURE_FLAG_DISABLED",
+        operator_intake_ids=[],
+    )
+    out_dir = tmp_path / "intake-flag-disabled"
+    proc, audit_path = _capture_against_stub(cfg, out_dir)
+
+    assert proc.returncode == 0, proc.stderr
+    audit = json.loads(audit_path.read_text(encoding="utf-8"))
+    assert audit["discovered_intake_case"]["links"] == []
+    sources = {s["endpoint"]: s for s in audit["discovered_intake_case"]["sources"]}
+    assert sources["/api/v1/intakes?page_size=25"]["state"] == "ok"
+    assert sources["/api/v1/canonical-intakes?page_size=25"]["state"] == "feature_flag_disabled"
+    _assert_no_non_read_writes(cfg)
+
+
+@pytest.mark.requires_live_env
+def test_chromium_session_expiry_redirect_to_login_fails_closed(
+    require_chromium: None, tmp_path: Path
+) -> None:
+    cfg = StubConfig(expire_session_after_release_identity=True)
+    out_dir = tmp_path / "session-expired"
+    proc, audit_path = _capture_against_stub(cfg, out_dir)
+
+    assert proc.returncode == 3
+    assert "/login" in proc.stderr
+    assert not audit_path.exists()
+    assert not list(out_dir.glob("*.png")) if out_dir.exists() else True
+    receipt_path = out_dir / "tier1-visual-approval-receipt.json"
+    builder_proc = _run_builder_cli(audit_path, receipt_path)
+    assert builder_proc.returncode == 2
+    assert not receipt_path.exists()
+    _assert_no_secrets_leaked(proc.stdout, proc.stderr)
+
+
+@pytest.mark.requires_live_env
+def test_chromium_horizontal_overflow_preserved_with_viewport_png_width(
+    require_chromium: None, tmp_path: Path
+) -> None:
+    cfg = StubConfig(overflow_ws="store", overflow_width_px=1600)
+    out_dir = tmp_path / "overflow-store"
+    proc, audit_path = _capture_against_stub(cfg, out_dir)
+
+    assert proc.returncode == 0, proc.stderr
+    raw_text = audit_path.read_text(encoding="utf-8")
+    audit = json.loads(raw_text)
+    assert len(audit["slots"]) == 18
+    store_slots = [s for s in audit["slots"] if s["route_path"] == "/operator?ws=store"]
+    assert len(store_slots) == 3
+    for slot in store_slots:
+        assert slot["has_horizontal_overflow"] is True
+        assert slot["overflow_px"] > 0
+        assert slot["png_width"] == slot["width_px"]
+        with Image.open(out_dir / slot["file_name"]) as img:
+            assert img.width == slot["width_px"]
+    _assert_no_non_read_writes(cfg)
+
+    receipt_path = out_dir / "tier1-visual-approval-receipt.json"
+    builder_proc = _run_builder_cli(audit_path, receipt_path)
+    assert builder_proc.returncode == 1, builder_proc.stderr
+    receipt_text = receipt_path.read_text(encoding="utf-8")
+    receipt = json.loads(receipt_text)
+    assert receipt["status"] == "automated_rejected"
+    assert receipt["automated_checks"]["horizontal_overflow_count"] == 3
+    assert any(
+        "/operator?ws=store" in d and "horizontal overflow" in d
+        for d in receipt["defects"]
+    )
+    _assert_no_secrets_leaked(proc.stdout, proc.stderr, raw_text, receipt_text)
+
+
+@pytest.mark.requires_live_env
+def test_chromium_blocks_write_request_on_post_login_landing_page(
+    require_chromium: None, tmp_path: Path
+) -> None:
+    cfg = StubConfig(landing_write_path="/api/v1/business-write")
+    out_dir = tmp_path / "landing-write"
+    proc, audit_path = _capture_against_stub(cfg, out_dir)
+
+    assert proc.returncode == 3
+    assert "Read-only invariant violated" in proc.stderr
+    assert "/api/v1/business-write" in proc.stderr
+    _assert_no_non_read_writes(cfg)
+    assert not audit_path.exists()
+    assert not list(out_dir.glob("*.png")) if out_dir.exists() else True
+    _assert_no_secrets_leaked(proc.stdout, proc.stderr)
+
+
+@pytest.mark.requires_live_env
+def test_chromium_blocks_write_request_on_captured_route(
+    require_chromium: None, tmp_path: Path
+) -> None:
+    cfg = StubConfig(
+        route_write_ws="growth",
+        route_write_path="/api/v1/business-write",
+        route_write_method="PUT",
+    )
+    out_dir = tmp_path / "route-write"
+    proc, audit_path = _capture_against_stub(cfg, out_dir)
+
+    assert proc.returncode == 3
+    assert "Read-only invariant violated" in proc.stderr
+    assert "/api/v1/business-write" in proc.stderr
+    _assert_no_non_read_writes(cfg)
+    assert not audit_path.exists()
+    assert not list(out_dir.glob("*.png")) if out_dir.exists() else True
+    _assert_no_secrets_leaked(proc.stdout, proc.stderr)
+
+
+@pytest.mark.requires_live_env
+def test_chromium_navigation_timeout_fails_explicitly_without_stale_page(
+    require_chromium: None, tmp_path: Path
+) -> None:
+    cfg = StubConfig(delay_ws="store", delay_seconds=5.0)
+    out_dir = tmp_path / "nav-timeout"
+    proc, audit_path = _capture_against_stub(cfg, out_dir, timeout_ms=1500)
+
+    assert proc.returncode == 3
+    assert "/operator?ws=store" in proc.stderr
+    assert "Navigation failed" in proc.stderr or "Timeout" in proc.stderr
+    assert "Execution context was destroyed" not in proc.stderr
+    assert not audit_path.exists()
+    assert not list(out_dir.glob("*.png")) if out_dir.exists() else True
+    _assert_no_secrets_leaked(proc.stdout, proc.stderr)
+
+
+@pytest.mark.requires_live_env
+def test_chromium_release_identity_json_body_scrubs_secrets(
+    require_chromium: None, tmp_path: Path
+) -> None:
+    cfg = StubConfig(
+        release_identity_extra_fields={
+            "debug_echo": f"user={SYNTH_USERNAME} pass={SYNTH_PASSWORD}",
+        }
+    )
+    out_dir = tmp_path / "ri-scrub"
+    proc, audit_path = _capture_against_stub(cfg, out_dir)
+
+    assert proc.returncode == 0, proc.stderr
+    raw_text = audit_path.read_text(encoding="utf-8")
+    audit = json.loads(raw_text)
+    assert audit["release_identity"]["body"]["debug_echo"] == "user=[REDACTED] pass=[REDACTED]"
+    _assert_no_non_read_writes(cfg)
+
+    receipt_path = out_dir / "tier1-visual-approval-receipt.json"
+    builder_proc = _run_builder_cli(audit_path, receipt_path)
+    assert builder_proc.returncode == 0, builder_proc.stderr
+    receipt_text = receipt_path.read_text(encoding="utf-8")
     _assert_no_secrets_leaked(proc.stdout, proc.stderr, raw_text, receipt_text)

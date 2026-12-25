@@ -28,10 +28,13 @@ uv run python delivery_toolchain/e2e/check_chromium_prerequisites.py
 
 安全規則：
 
-- 帳號密碼不會寫入 stdout、stderr、錯誤訊息、原始稽核 JSON 或收據 JSON。
+- 帳號密碼不會寫入 stdout、stderr、錯誤訊息、原始稽核 JSON（含遞迴遮蔽 `release_identity.body` 等 JSON 回應內容）或收據 JSON。
 - 工具明確拒絕 `--username`、`--password`、`--roles` 等命令列參數，也不接受含內嵌帳密的 `--base-url`。
-- 角色一律取自登入後的伺服器回應 `GET /api/v1/auth/principal`；若回傳角色含 `platform_admin`，工具立即拒絕（exit `4`），不進入 `/operator` 路由、不產生稽核 JSON 與截圖。
-- 登入後啟用只讀防護（僅放行 `GET`、`HEAD`、`OPTIONS`）；若出現任何寫入請求立即攔截並失敗退出。
+- 只讀防護會在送出 `/login` 表單**前**即啟用，僅放行一次同源 `POST /login` 與所有 `GET`、`HEAD`、`OPTIONS` 請求；登入落地頁載入或後續畫面擷取期間若出現任何寫入請求，會立即攔截（不送達伺服器）並失敗退出（exit `3`，不寫入檔案）。
+- 角色一律取自登入後的伺服器回應 `GET /api/v1/auth/principal`；`/login` 登入表單完成後會先導向並載入預設落地頁（例如 `/operator`），一旦讀回角色含 `platform_admin`，工具立即拒絕（exit `4`），不再探測後續端點、不擷取任何視覺路由、不產生稽核 JSON 與截圖。
+- 可讀 intake 案件探索會直接查詢唯讀清單端點（`GET /api/v1/intakes?page_size=25` 與 `GET /api/v1/canonical-intakes?page_size=25`），不再只依賴 `<a href>`；若清單讀取失敗則明確失敗退出（exit `3`），絕不記為空清單或誤發 N/A 豁免。
+- 每個畫面皆以兩階段導覽（先等待 `domcontentloaded` 取得文件回應，逾時或無回應即明確失敗退出，避免沿用前一頁內容），並核對最終網址仍屬預期 origin 與路由；若 session 失效被導回 `/login` 立即失敗退出（exit `3`）。
+- 發生橫向溢出時，全頁截圖會裁切至 viewport 寬度（確保 PNG 寬度與 viewport 一致），同時完整保留 `scroll_width`、`overflow_px` 與 `has_horizontal_overflow: true`，以便 `build_visual_approval_receipt.py` 產生 `automated_rejected` 收據。
 
 ## 執行指令
 
@@ -79,12 +82,12 @@ uv run python delivery_toolchain/e2e/build_visual_approval_receipt.py \
 主要欄位：
 
 - `expected_release_sha`：命令列傳入的 40 碼目標 SHA
-- `release_identity`：對 `GET /api/v1/platform/release-identity` 的實際 `status`、`body`、`duration_ms` 及可選 `correlation_id`
+- `release_identity`：對 `GET /api/v1/platform/release-identity` 的實際 `status`、`body`（已遞迴執行憑證遮蔽）、`duration_ms` 及可選 `correlation_id`
 - `vdc.vdc_005_version_check`：僅在 `release_identity.status == 200` 且欄位為 40 碼 hex 時填入 `api_release_sha` / `web_release_sha`，否則保持 `null`（絕不以 `expected_release_sha` 代填）
 - `business_account`：`ok`、伺服器回傳的 `username`（取自 `account_id`，若與環境變數憑證重疊則改為 SHA-256 摘要）與 `roles`
 - `bootstrap_check`：`GET /api/v1/operator/bootstrap` 的實際 `status`、`duration_ms` 與可選 `correlation_id`
 - `production_fixture_count` / `fixture_marker_hits` / `fixture_scan`：實際掃描 API JSON 與頁面 DOM 的結果並保留命中內容；若未執行任何掃描則 `production_fixture_count` 為 `null`（絕不預設填 `0`）
-- `discovered_intake_case`：`links`、`selected_route_path`、`scanned_routes`
+- `discovered_intake_case`：`links`、`selected_route_path`、`scanned_routes`、`sources`（記錄各唯讀清單端點的狀態、耗時與筆數）
 - `slots`：每個畫面的 `route_key`、`route_path`、`width_px`、`png_width`、`file_name`、`sha256`、`final_url`、`scroll_width`、`inner_width`、`overflow_px`、`has_horizontal_overflow`、`console_errors`、`http_errors`（含 `method`、`path`、`url`、`status` 與 4xx/5xx 回應攜帶的 `correlation_id`，供追查如 `network_scoring_unavailable` 之伺服器日誌）
 
 ## 測試與 CI 實跑責任
