@@ -98,7 +98,10 @@ for (const width of [1440, 1024, 390]) {
     await page.getByTestId("intake-filter-stage").selectOption("");
     // Each synthetic case has its own source, so the restored source filter must
     // leave one row; clear it to compare all three, then restore it for sharing.
+    // These two added edits wait for the step before them, so they cannot cause
+    // a lost filter themselves. The original filter steps above stay unspaced.
     const rows = page.locator('[data-testid^="intake-inbox-row-"]');
+    await expect(page).not.toHaveURL(/intakeStage=/);
     await expect(rows).toHaveCount(1);
     await page.getByTestId("intake-filter-source").fill("");
     await expect(rows).toHaveCount(3);
@@ -116,6 +119,7 @@ for (const width of [1440, 1024, 390]) {
     await page.goForward();
     await expect(page.getByTestId("intake-map-view-panel")).toBeVisible();
     await page.getByTestId("intake-view-mode-list").click();
+    await expect(page.getByTestId("intake-table")).toBeVisible();
     await page.getByTestId("intake-filter-source").fill(record.sourceId);
     await expect(rows).toHaveCount(1);
     await page.getByTestId(`intake-row-open-${record.id}`).focus();

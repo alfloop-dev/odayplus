@@ -137,6 +137,15 @@ synthetic cases and test principals. It verifies navigation at 1440, 1024, and
 retries and does not replace the fixed acceptance inventory. No CI workflow
 runs it.
 
+Known product failure: when a filter changes again before the previous
+navigation has rendered, `useIntakeInboxQuery.ts` falls back to the older
+filters and drops the click in between. The three-row check then finds one row
+because `savedView=needsReview` came back. The result depends on timing, so one
+green run does not clear it. Do not add waits between the filter steps to hide
+it. Separately, a busy host (load above the core count) can exceed the 5-second
+assertion limit while the page still shows a loading message; rerun those on an
+idle host.
+
 Local navigation evidence is not six real-role UAT, independent VDC-005
 approval, complete 40-screen visual signoff, or release authority. Formal
 approval records and live runtime evidence remain pending until their actual
