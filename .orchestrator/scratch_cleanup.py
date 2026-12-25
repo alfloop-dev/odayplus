@@ -67,10 +67,12 @@ DEFAULT_EXCLUDE: tuple[str, ...] = (
 def worker_scratch_cleanup_settings(config: dict[str, Any]) -> dict[str, Any]:
     raw = config.get("worker_scratch_cleanup")
     settings = raw if isinstance(raw, dict) else {}
+    raw_root = settings.get("root")
+    root_value = str(raw_root).strip() if raw_root is not None else ""
     return {
         # Opt-in: a test config must never sweep the host's real temp directory.
         "enabled": bool(settings.get("enabled", False)),
-        "root": str(settings.get("root") or tempfile.gettempdir()),
+        "root": root_value or tempfile.gettempdir(),
         "interval_seconds": float(settings.get("interval_seconds", 3600)),
         "idle_hours": float(settings.get("idle_hours", 24)),
         # Unsaved git work and paths named in the board or runtime state.
@@ -90,6 +92,32 @@ def run_scratch_root(config: dict[str, Any]) -> Path:
 # --- supervisor side -------------------------------------------------------
 
 
+_ACTIVE_SWEEP_PROCS: list[Any] = []
+
+
+def _reap_sweeps() -> None:
+    _ACTIVE_SWEEP_PROCS[:] = [
+        proc for proc in _ACTIVE_SWEEP_PROCS
+        if proc is not None and callable(getattr(proc, "poll", None)) and proc.poll() is None
+    ]
+
+
+def _sweep_in_progress(report_dir: Path) -> bool:
+    lock_path = report_dir / "sweep.lock"
+    if not lock_path.exists():
+        return False
+    try:
+        with lock_path.open("r+b") as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(handle, fcntl.LOCK_UN)
+            return False
+    except OSError:
+        return False
+
+
 def _report_dir(config: dict[str, Any]) -> Path:
     return run_scratch_root(config).with_name("scratch-cleanup")
 
@@ -102,16 +130,30 @@ def maintain_worker_scratch(config: dict[str, Any], state: dict[str, Any]) -> bo
     settings = worker_scratch_cleanup_settings(config)
     if not settings["enabled"]:
         return False
+    _reap_sweeps()
     record = state.setdefault("worker_scratch_cleanup", {})
+    changed = False
+    collect_error: str | None = None
+    prev_stamp = record.get("report_stamp")
+    prev_error = record.get("last_error")
     try:
         changed = _collect_report(config, record)
+        if changed:
+            record.pop("last_error", None)
+    except (KeyError, OSError, TypeError, ValueError) as exc:
+        collect_error = f"{type(exc).__name__}: {exc}"[:240]
+        record["last_error"] = collect_error
+        if record.get("report_stamp") != prev_stamp or prev_error != collect_error:
+            changed = True
+    try:
         started = parse_utc_timestamp(record.get("last_started_at"))
         interval = max(60.0, settings["interval_seconds"])
         if started is not None and (datetime.now(UTC) - started).total_seconds() < interval:
             return changed
         record["last_started_at"] = utc_now()
         _start_sweep(config, settings)
-        record.pop("last_error", None)
+        if collect_error is None:
+            record.pop("last_error", None)
     except (KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError) as exc:
         record.setdefault("last_started_at", utc_now())
         record["last_error"] = f"{type(exc).__name__}: {exc}"[:240]
@@ -126,27 +168,40 @@ def _collect_report(config: dict[str, Any], record: dict[str, Any]) -> bool:
         return False
     if record.get("report_stamp") == stamp:
         return False
-    record["report_stamp"] = stamp
-    report = json.loads(path.read_text(encoding="utf-8"))
-    record["last_report"] = report
-    if report.get("removed") or report.get("errors"):
-        write_activity_log(
-            config,
-            {
+    event: dict[str, Any] | None = None
+    try:
+        report = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(report, dict):
+            raise ValueError("last-report.json must be a JSON object")
+        if report.get("removed") or report.get("errors"):
+            event = {
                 "type": "worker_scratch_cleanup",
                 "message": (
                     f"Reclaimed {report.get('removed')} leftover scratch entries, "
                     f"{int(report.get('bytes') or 0) / (1024 ** 3):.1f} GB"
                 ),
                 **{key: report.get(key) for key in ("removed", "bytes", "kept", "errors", "truncated")},
-            },
-        )
+            }
+    except FileNotFoundError:
+        return False
+    except (TypeError, ValueError):
+        # Advance report_stamp so corrupt/unparseable reports do not retry forever.
+        record["report_stamp"] = stamp
+        raise
+    if event is not None:
+        # Only advance report_stamp after logging succeeds so transient I/O errors
+        # (e.g. disk full or read-only log) are retried once logging recovers.
+        write_activity_log(config, event)
+    record["report_stamp"] = stamp
+    record["last_report"] = report
     return True
 
 
 def _start_sweep(config: dict[str, Any], settings: dict[str, Any]) -> None:
     report_dir = _report_dir(config)
     report_dir.mkdir(parents=True, exist_ok=True)
+    if _sweep_in_progress(report_dir):
+        return
     # The supervisor's effective values, so the child cannot resolve a different
     # config than the one that decided to start it.
     request = {
@@ -158,13 +213,14 @@ def _start_sweep(config: dict[str, Any], settings: dict[str, Any]) -> None:
         "report_dir": str(report_dir),
     }
     with (report_dir / "stderr.log").open("w", encoding="utf-8") as stderr:
-        subprocess.Popen(
+        proc = subprocess.Popen(
             [sys.executable, str(Path(__file__).resolve()), "--request", json.dumps(request), "--apply"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=stderr,
             start_new_session=True,
         )
+    _ACTIVE_SWEEP_PROCS.append(proc)
 
 
 # --- sweep (child process) -------------------------------------------------
@@ -192,13 +248,16 @@ class Sweep:
         documents: Iterable[str] = (),
         apply: bool = False,
         proc: Path = Path("/proc"),
+        report_dir: Path | None = None,
     ) -> None:
         self.settings = settings
-        self.root = Path(settings["root"]).resolve()
+        self._configured_root = Path(settings["root"])
+        self.root = self._configured_root.resolve()
         self.run_root = run_root.resolve()
         self.repo_root = repo_root
         self.apply = apply
         self.proc = proc
+        self.report_dir = report_dir
         self.uid = os.getuid()
         self.deadline = time.monotonic() + settings["max_runtime_seconds"]
         # Every name is kept as "<place>/<entry>", because the two places can
@@ -230,10 +289,36 @@ class Sweep:
         names = {f"{place}/{name}" for place, _root, pattern in self._patterns for name in pattern.findall(text)}
         return names | {f"tmp/{name}" for name in self._pytest_run.findall(text)}
 
-    def busy(self) -> set[str]:
-        """Entries a live process refers to, at most 30s old."""
+    def _entry_from_path(self, raw_path: str) -> set[str]:
+        candidates = [raw_path]
+        try:
+            resolved = str(Path(raw_path).resolve(strict=False))
+        except OSError:
+            resolved = raw_path
+        if resolved != raw_path:
+            candidates.append(resolved)
+        found: set[str] = set()
+        for target in candidates:
+            for place, root, _pattern in self._patterns:
+                prefix = f"{root}/"
+                if not target.startswith(prefix):
+                    continue
+                rest = target[len(prefix):]
+                top = rest.split("/", 1)[0]
+                if not top:
+                    continue
+                # A real path, so unlike free text it may contain spaces.
+                found.add(f"{place}/{top}")
+                if place == "tmp" and "/" in rest:
+                    parts = rest.split("/", 2)
+                    if parts[0].startswith("pytest-of-") and re.fullmatch(r"pytest-\d+", parts[1]):
+                        found.add(f"tmp/{parts[0]}/{parts[1]}")
+        return found
+
+    def busy(self, *, refresh: bool = False) -> set[str]:
+        """Entries a live process refers to, at most 30s old unless refreshed."""
         taken, names = self._busy
-        if time.monotonic() - taken < 30.0:
+        if not refresh and time.monotonic() - taken < 30.0:
             return names
         names = set()
         own = str(os.getpid())
@@ -257,10 +342,7 @@ class Sweep:
                 except OSError:
                     continue
                 texts.append(target)
-                for place, root, _pattern in self._patterns:
-                    if target.startswith(f"{root}/"):
-                        # A real path, so unlike free text it may contain spaces.
-                        names.add(f"{place}/{target[len(str(root)) + 1:].split('/', 1)[0]}")
+                names |= self._entry_from_path(target)
             for text in texts:
                 names |= self._names(text)
         names |= self._registered_worktrees()
@@ -275,12 +357,13 @@ class Sweep:
         if result.returncode != 0:
             # Without the list a live worktree looks like litter. Stop.
             raise RuntimeError(f"cannot list worktrees: {result.stderr.strip()[:160]}")
-        return {
-            name
-            for line in result.stdout.splitlines()
-            if line.startswith("worktree ")
-            for name in self._names(line)
-        }
+        names: set[str] = set()
+        for line in result.stdout.splitlines():
+            if not line.startswith("worktree "):
+                continue
+            worktree_path = line.removeprefix("worktree ")
+            names |= self._entry_from_path(worktree_path) | self._names(line)
+        return names
 
     def inspect(self, path: Path, cutoff: float) -> tuple[float, int, list[Path], bool]:
         """(newest change, bytes, git entries, holds a mount), stopping at `cutoff`.
@@ -328,10 +411,11 @@ class Sweep:
                 return text.startswith("gitdir:") and outside(
                     git_entry.parent / text.partition(":")[2].strip()
                 )
-            return any(
-                outside(Path(link.read_text(encoding="utf-8", errors="replace").strip()))
-                for link in (git_entry / "worktrees").glob("*/gitdir")
-            )
+            for link in (git_entry / "worktrees").glob("*/gitdir"):
+                target_text = link.read_text(encoding="utf-8", errors="replace").strip()
+                if target_text and outside(link.parent / target_text):
+                    return True
+            return False
         except OSError:
             return True
 
@@ -376,7 +460,7 @@ class Sweep:
                 return self.keep("mentioned")
             if any(self.unsaved_git(repo.parent) for repo in repos):
                 return self.keep("unsaved_git")
-        if name in self.busy():
+        if name in self.busy(refresh=True):
             return self.keep("in_use")
         if self.apply:
             self._remove(path)
@@ -385,7 +469,22 @@ class Sweep:
                 return self.keep("failed")
         self.removed += 1
         self.bytes += size
-        self.entries.append({"name": name, "bytes": size, "idle_hours": round((now - newest) / 3600, 1)})
+        entry = {"name": name, "bytes": size, "idle_hours": round((now - newest) / 3600, 1)}
+        self.entries.append(entry)
+        self._append_log(entry)
+
+    def _append_log(self, entry: dict[str, Any]) -> None:
+        """Append and flush one audit line immediately so SIGTERM cannot erase history."""
+        if self.report_dir is None:
+            return
+        log = self.report_dir / f"{datetime.now(UTC):%Y%m%d}.jsonl"
+        line = json.dumps({"ts": utc_now(), "applied": self.apply, **entry}) + "\n"
+        try:
+            with log.open("a", encoding="utf-8") as handle:
+                handle.write(line)
+                handle.flush()
+        except OSError as exc:
+            self.errors.append(f"sweep_log: {exc}")
 
     @staticmethod
     def _remove(path: Path) -> None:
@@ -411,8 +510,16 @@ class Sweep:
         shutil.rmtree(path, onexc=retry)
 
     def _pytest_runs(self, base: Path) -> None:
+        try:
+            children = list(base.iterdir())
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            self.errors.append(f"tmp/{base.name}: {exc}")
+            self.keep("failed")
+            return
         runs = sorted(
-            (path for path in base.iterdir()
+            (path for path in children
              if re.fullmatch(r"pytest-\d+", path.name) and path.is_dir() and not path.is_symlink()),
             key=lambda path: int(path.name.partition("-")[2]),
             reverse=True,
@@ -455,6 +562,8 @@ class Sweep:
     def run(self) -> dict[str, Any]:
         # Only the temp root is an operator's choice. The run root is derived from
         # the state file, exactly as the adapters that create it derive it.
+        if not self._configured_root.is_absolute():
+            raise RuntimeError(f"scratch root must be absolute: {self._configured_root}")
         problem = _unsafe_root(self.root, [Path.home(), self.repo_root, self.run_root])
         if problem:
             raise RuntimeError(problem)
@@ -488,15 +597,15 @@ class Sweep:
         }
 
 
-def write_sweep_log(report_dir: Path, sweep: Sweep, retention_days: float) -> None:
-    """One JSON line per removed entry, so a missing file can be explained later."""
-    log = report_dir / f"{datetime.now(UTC):%Y%m%d}.jsonl"
-    with log.open("a", encoding="utf-8") as handle:
-        for entry in sweep.entries:
-            handle.write(json.dumps({"ts": utc_now(), "applied": sweep.apply, **entry}) + "\n")
+def prune_sweep_logs(report_dir: Path, retention_days: float) -> None:
+    """Remove expired daily sweep audit logs."""
     cutoff = time.time() - retention_days * 86400.0
     for old in report_dir.glob("[0-9]*.jsonl"):
-        if old.stat().st_mtime < cutoff:
+        try:
+            mtime = old.stat().st_mtime
+        except FileNotFoundError:
+            continue
+        if mtime < cutoff:
             old.unlink(missing_ok=True)
 
 
@@ -520,12 +629,14 @@ def main() -> int:
         }
     report_dir = Path(request["report_dir"]) if args.apply else None
     if report_dir:
+        report_dir.mkdir(parents=True, exist_ok=True)
         lock = (report_dir / "sweep.lock").open("w")
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return 0  # The previous sweep is still going.
     os.nice(10)
+    sweep: Sweep | None = None
     try:
         # An unreadable state would hide which runs are alive, so it is fatal.
         documents = [Path(request[key]).read_text(encoding="utf-8") for key in ("state_file", "status_file")]
@@ -536,19 +647,37 @@ def main() -> int:
             state=json.loads(documents[0]),
             documents=documents,
             apply=args.apply,
+            report_dir=report_dir,
         )
         report = sweep.run()
     except Exception as exc:
-        report = {
-            "finished_at": utc_now(), "applied": args.apply, "removed": 0, "bytes": 0,
-            "errors": [f"{type(exc).__name__}: {exc}"[:240]],
-        }
+        error_text = f"{type(exc).__name__}: {exc}"[:240]
+        if sweep is not None:
+            errors = [error_text, *sweep.errors]
+            report = {
+                "finished_at": utc_now(),
+                "applied": args.apply,
+                "removed": sweep.removed,
+                "bytes": sweep.bytes,
+                "kept": sweep.kept,
+                "truncated": sweep.truncated,
+                "error_count": len(errors),
+                "errors": errors[:10],
+            }
+        else:
+            report = {
+                "finished_at": utc_now(),
+                "applied": args.apply,
+                "removed": 0,
+                "bytes": 0,
+                "errors": [error_text],
+            }
         if report_dir:
             write_json(report_dir / "last-report.json", report)
         print(json.dumps(report), file=sys.stderr)
         return 1
     if report_dir:
-        write_sweep_log(report_dir, sweep, request["settings"]["log_retention_days"])
+        prune_sweep_logs(report_dir, request["settings"]["log_retention_days"])
         write_json(report_dir / "last-report.json", report)
     else:
         for entry in sweep.entries:

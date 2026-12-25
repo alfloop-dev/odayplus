@@ -5,10 +5,15 @@ HTTP server bound to ``127.0.0.1:0``. Test results prove only local tool
 behavior with synthetic data and never claim F11 acceptance or any tier0/tier1/
 tier2 environment approval.
 
-Unmarked unit tests run in CI jobs without Chromium (e.g. ``product-lint-unit``).
-Real-Chromium tests carry ``@pytest.mark.requires_live_env`` so Chromium-less
-lanes deselect them cleanly instead of skipping them. When Chromium tests run,
-missing Chromium fails closed via ``pytest.fail`` rather than ``pytest.skip``.
+CI runs this whole file, browser cases included, in the ``visual-audit-capture``
+run of ``orchestrator-shard``, which installs Chromium first; product-lint-unit
+ignores the file. The cases need no live environment, so they do not carry
+``requires_live_env``: that marker would deselect them from the shard.
+
+Missing Chromium fails closed via ``pytest.fail`` rather than ``pytest.skip``,
+in CI and locally alike. In GitHub Actions the run also fails if any collected
+case was skipped, deselected or did not pass (see ``_EveryCaseRan``). Locally
+that extra check stays off, so a developer may still select one case with ``-k``.
 """
 
 from __future__ import annotations
@@ -879,6 +884,61 @@ console.log("helpers-ok");
 # ---------------------------------------------------------------------------
 
 
+class _EveryCaseRan:
+    """Fail a CI session in which a case of this file was collected but not passed.
+
+    pytest exits 0 when cases are skipped or deselected, so a required check would
+    stay green without having driven the browser. An empty file already exits 5.
+    """
+
+    PLUGIN_NAME = "visual-audit-capture-every-case-ran"
+
+    def __init__(self) -> None:
+        self.expected: set[str] = set()
+        self.browser: set[str] = set()
+        self.passed: set[str] = set()
+        self.not_run: set[str] = set()
+
+    def pytest_deselected(self, items: list[pytest.Item]) -> None:
+        self.not_run.update(item.name for item in items if item.path == Path(__file__))
+
+    def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
+        path, _, name = report.nodeid.partition("::")
+        if Path(path).name != Path(__file__).name:
+            return
+        if report.skipped:
+            self.not_run.add(name)
+        elif report.when == "call" and report.passed:
+            self.passed.add(name.split("[", 1)[0])
+
+    def problems(self) -> list[str]:
+        found = [f"{name}: skipped or deselected" for name in sorted(self.not_run)]
+        found += [f"{name}: no passing run" for name in sorted(self.expected - self.passed)]
+        if not self.browser:
+            found.append("no real-Chromium case was collected")
+        return found
+
+    def pytest_sessionfinish(self, session: pytest.Session) -> None:
+        problems = self.problems()
+        if problems:
+            print("\n::error::visual audit capture cases did not all run: " + "; ".join(problems))
+            session.exitstatus = session.exitstatus or pytest.ExitCode.TESTS_FAILED
+
+
+def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
+    """Record each case while pytest collects it, before any filter can drop it."""
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        return
+    manager = metafunc.config.pluginmanager
+    guard = manager.get_plugin(_EveryCaseRan.PLUGIN_NAME)
+    if guard is None:
+        guard = _EveryCaseRan()
+        manager.register(guard, _EveryCaseRan.PLUGIN_NAME)
+    guard.expected.add(metafunc.function.__name__)
+    if "require_chromium" in metafunc.fixturenames:
+        guard.browser.add(metafunc.function.__name__)
+
+
 @pytest.fixture(scope="module")
 def require_chromium() -> None:
     ok, message = PREREQ.check_chromium_prerequisites(ROOT)
@@ -917,7 +977,6 @@ def _capture_against_stub(
     return proc, out_dir / "staging-business-visual-audit.json"
 
 
-@pytest.mark.requires_live_env
 def test_chromium_clean_run_without_intake_case_and_read_only(
     require_chromium: None, tmp_path: Path
 ) -> None:
@@ -976,7 +1035,6 @@ def test_chromium_clean_run_without_intake_case_and_read_only(
     _assert_no_secrets_leaked(proc.stdout, proc.stderr, raw_text, receipt_text)
 
 
-@pytest.mark.requires_live_env
 def test_chromium_clean_run_with_readable_intake_case(
     require_chromium: None, tmp_path: Path
 ) -> None:
@@ -1023,7 +1081,6 @@ def test_chromium_clean_run_with_readable_intake_case(
     _assert_no_secrets_leaked(proc.stdout, proc.stderr, raw_text, receipt_text)
 
 
-@pytest.mark.requires_live_env
 def test_chromium_network_scoring_503_records_console_http_and_correlation_id(
     require_chromium: None, tmp_path: Path
 ) -> None:
@@ -1059,7 +1116,6 @@ def test_chromium_network_scoring_503_records_console_http_and_correlation_id(
     _assert_no_secrets_leaked(proc.stdout, proc.stderr, raw_text, receipt_text)
 
 
-@pytest.mark.requires_live_env
 def test_chromium_release_identity_504_is_unobserved(
     require_chromium: None, tmp_path: Path
 ) -> None:
@@ -1091,7 +1147,6 @@ def test_chromium_release_identity_504_is_unobserved(
     _assert_no_secrets_leaked(proc.stdout, proc.stderr, raw_text, receipt_text)
 
 
-@pytest.mark.requires_live_env
 def test_chromium_release_identity_missing_web_sha_is_unobserved(
     require_chromium: None, tmp_path: Path
 ) -> None:
@@ -1118,7 +1173,6 @@ def test_chromium_release_identity_missing_web_sha_is_unobserved(
     _assert_no_secrets_leaked(proc.stdout, proc.stderr, raw_text, receipt_text)
 
 
-@pytest.mark.requires_live_env
 def test_chromium_login_failure_refuses_audit_and_leaks_no_secrets(
     require_chromium: None, tmp_path: Path
 ) -> None:
@@ -1136,7 +1190,6 @@ def test_chromium_login_failure_refuses_audit_and_leaks_no_secrets(
     _assert_no_secrets_leaked(proc.stdout, proc.stderr)
 
 
-@pytest.mark.requires_live_env
 def test_chromium_platform_admin_role_refuses_audit_and_skips_operator_routes(
     require_chromium: None, tmp_path: Path
 ) -> None:
@@ -1157,7 +1210,6 @@ def test_chromium_platform_admin_role_refuses_audit_and_skips_operator_routes(
     _assert_no_secrets_leaked(proc.stdout, proc.stderr)
 
 
-@pytest.mark.requires_live_env
 def test_chromium_fixture_marker_detected_and_rejected(
     require_chromium: None, tmp_path: Path
 ) -> None:
@@ -1188,7 +1240,6 @@ def test_chromium_fixture_marker_detected_and_rejected(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.requires_live_env
 def test_chromium_intake_discovery_via_api_without_anchor_links(
     require_chromium: None, tmp_path: Path
 ) -> None:
@@ -1245,7 +1296,6 @@ def test_chromium_intake_discovery_via_api_without_anchor_links(
     _assert_no_secrets_leaked(proc.stdout, proc.stderr, raw_text)
 
 
-@pytest.mark.requires_live_env
 def test_chromium_canonical_only_intake_case_fetches_canonical_detail(
     require_chromium: None, tmp_path: Path
 ) -> None:
@@ -1302,7 +1352,6 @@ def test_chromium_canonical_only_intake_case_fetches_canonical_detail(
     _assert_no_secrets_leaked(proc.stdout, proc.stderr, raw_text, receipt_text)
 
 
-@pytest.mark.requires_live_env
 @pytest.mark.parametrize(
     "operator_id,canonical_id",
     [
@@ -1372,7 +1421,6 @@ def test_chromium_both_canonical_and_operator_intake_cases_preserve_sources(
     _assert_no_secrets_leaked(proc.stdout, proc.stderr, raw_text, receipt_text)
 
 
-@pytest.mark.requires_live_env
 @pytest.mark.parametrize(
     "cfg_kwargs,expected_endpoint",
     [
@@ -1397,7 +1445,6 @@ def test_chromium_intake_list_failure_does_not_emit_empty_links(
     _assert_no_secrets_leaked(proc.stdout, proc.stderr)
 
 
-@pytest.mark.requires_live_env
 def test_chromium_canonical_intakes_feature_flag_disabled_falls_back_to_operator_list(
     require_chromium: None, tmp_path: Path
 ) -> None:
@@ -1418,7 +1465,6 @@ def test_chromium_canonical_intakes_feature_flag_disabled_falls_back_to_operator
     _assert_no_non_read_writes(cfg)
 
 
-@pytest.mark.requires_live_env
 def test_chromium_session_expiry_redirect_to_login_fails_closed(
     require_chromium: None, tmp_path: Path
 ) -> None:
@@ -1437,7 +1483,6 @@ def test_chromium_session_expiry_redirect_to_login_fails_closed(
     _assert_no_secrets_leaked(proc.stdout, proc.stderr)
 
 
-@pytest.mark.requires_live_env
 def test_chromium_horizontal_overflow_preserved_with_viewport_png_width(
     require_chromium: None, tmp_path: Path
 ) -> None:
@@ -1473,7 +1518,6 @@ def test_chromium_horizontal_overflow_preserved_with_viewport_png_width(
     _assert_no_secrets_leaked(proc.stdout, proc.stderr, raw_text, receipt_text)
 
 
-@pytest.mark.requires_live_env
 def test_chromium_blocks_write_request_on_post_login_landing_page(
     require_chromium: None, tmp_path: Path
 ) -> None:
@@ -1490,7 +1534,6 @@ def test_chromium_blocks_write_request_on_post_login_landing_page(
     _assert_no_secrets_leaked(proc.stdout, proc.stderr)
 
 
-@pytest.mark.requires_live_env
 def test_chromium_blocks_write_request_on_captured_route(
     require_chromium: None, tmp_path: Path
 ) -> None:
@@ -1511,7 +1554,6 @@ def test_chromium_blocks_write_request_on_captured_route(
     _assert_no_secrets_leaked(proc.stdout, proc.stderr)
 
 
-@pytest.mark.requires_live_env
 def test_chromium_navigation_timeout_fails_explicitly_without_stale_page(
     require_chromium: None, tmp_path: Path
 ) -> None:
@@ -1528,7 +1570,6 @@ def test_chromium_navigation_timeout_fails_explicitly_without_stale_page(
     _assert_no_secrets_leaked(proc.stdout, proc.stderr)
 
 
-@pytest.mark.requires_live_env
 def test_chromium_release_identity_json_body_scrubs_secrets(
     require_chromium: None, tmp_path: Path
 ) -> None:

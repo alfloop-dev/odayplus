@@ -180,7 +180,8 @@ jobs:
   # `pytest -m "not requires_live_env" .orchestrator delivery_toolchain scripts
   # tests/tooling infra tests/e2e/test_acceptance_coverage.py
   # tests/e2e/test_live_business_journeys.py
-  # tests/e2e/test_live_journey_evidence_coverage.py` step did.
+  # tests/e2e/test_live_journey_evidence_coverage.py
+  # tests/e2e/test_visual_audit_capture.py` step would.
   # tests/tooling/test_ci_orchestrator_parallel.py proves no file is repeated
   # or omitted and that a failed, cancelled or skipped shard fails the check.
   #
@@ -192,7 +193,8 @@ jobs:
   # rest of `.orchestrator`; `tooling` runs `tests/tooling`; `rest` runs
   # `delivery_toolchain`, the rest of `scripts`, `infra` and
   # `tests/e2e/test_acceptance_coverage.py` plus the repository-wide governance
-  # checks.
+  # checks. `visual-audit-capture` runs alone for a different reason: it is the
+  # only selection that drives a real browser, so only it installs Chromium.
   orchestrator-shard:
     name: orchestrator-shard (${{ matrix.shard }})
     needs: freeze-policy
@@ -236,6 +238,8 @@ jobs:
             tests: tests/e2e/test_live_business_journeys.py
           - shard: live-journey-evidence-coverage
             tests: tests/e2e/test_live_journey_evidence_coverage.py
+          - shard: visual-audit-capture
+            tests: tests/e2e/test_visual_audit_capture.py
     env:
       ODP_FROZEN_REVIEW_PATH: ${{ needs.freeze-policy.outputs.path }}
     steps:
@@ -462,15 +466,23 @@ jobs:
           sudo install -m 0644 .orchestrator/profiles/bwrap /etc/apparmor.d/bwrap
           sudo apparmor_parser -r /etc/apparmor.d/bwrap
 
+      # Only this shard drives a browser. Its suite fails, never skips, when
+      # Chromium is missing, so losing this step turns the shard red.
+      - name: Install Chromium for the visual audit capture suite
+        if: matrix.shard == 'visual-audit-capture'
+        run: npx playwright install --with-deps chromium
+
       # tests/tooling covers the delivery scripts themselves and infra covers
       # ephemeral staging Terraform/harness tests. They must run here: the `product`
       # job is skipped for development_tooling scope, so a tooling/infra-only change
       # would otherwise land on dev with these tests never run. The pure
-      # receipt-module unit file tests/e2e/test_acceptance_coverage.py and the
+      # receipt-module unit file tests/e2e/test_acceptance_coverage.py, the
       # two offline journey runner suites tests/e2e/test_live_business_journeys.py
-      # and tests/e2e/test_live_journey_evidence_coverage.py exercise
-      # delivery_toolchain/e2e, which that same scope admits, so they are owned
-      # here too; product-lint-unit ignores those exact files so each runs once.
+      # and tests/e2e/test_live_journey_evidence_coverage.py, and the visual
+      # audit capture suite tests/e2e/test_visual_audit_capture.py (real Chromium
+      # against a synthetic 127.0.0.1 server) exercise delivery_toolchain/e2e,
+      # which that same scope admits, so they are owned here too;
+      # product-lint-unit ignores those exact files so each runs once.
       # `test_supervisor.py` isolates `PANTHEON_STATUS_ROOT` / `ORCH_STATUS_ROOT`
       # to a fresh temp directory before importing `ai_status`. In the former
       # monolithic pytest run, an alphabetically earlier `.orchestrator` test
@@ -799,8 +811,9 @@ jobs:
       # Delivery-tooling tests have one owner: the unconditional
       # orchestrator-shard runs above, reported by the required orchestrator
       # check. Exclude that same directory and the exact
-      # receipt-module and offline journey runner files it also owns, so product
-      # changes do not execute the identical tooling cases a second time.
+      # receipt-module, offline journey runner and visual audit capture files it
+      # also owns, so product changes do not execute the identical tooling cases
+      # a second time.
       # tests/security has one owner too: the required product-security job,
       # whose `make security` runs `pytest tests/security` with no marker
       # filter, a superset of this lane's selection there. Executing it here as
@@ -813,7 +826,7 @@ jobs:
           ODP_TEST_LANE: unit
           ODP_TEST_PART: ${{ matrix.part }}
           ODP_TEST_RECEIPT: ${{ runner.temp }}/receipt.json
-        run: uv run pytest -m "not requires_live_env and not performance" --ignore=tests/tooling --ignore=tests/security --ignore=tests/e2e/test_acceptance_coverage.py --ignore=tests/e2e/test_live_business_journeys.py --ignore=tests/e2e/test_live_journey_evidence_coverage.py tests modules apps shared models -n auto
+        run: uv run pytest -m "not requires_live_env and not performance" --ignore=tests/tooling --ignore=tests/security --ignore=tests/e2e/test_acceptance_coverage.py --ignore=tests/e2e/test_live_business_journeys.py --ignore=tests/e2e/test_live_journey_evidence_coverage.py --ignore=tests/e2e/test_visual_audit_capture.py tests modules apps shared models -n auto
 
       - name: Record unit coverage and timings
         if: matrix.part != 'lint'
