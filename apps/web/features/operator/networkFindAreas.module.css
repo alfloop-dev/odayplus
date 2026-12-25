@@ -1703,7 +1703,7 @@
   flex-wrap: wrap;
   gap: 6px;
   font-size: 10px;
-  color: #4a7c86;
+  color: #135e6b;
 }
 
 .rebalanceMetadata span {
@@ -1749,13 +1749,13 @@
 .rebalanceAvmHeader span:first-child {
   font-size: 10.5px;
   font-weight: 800;
-  color: #0e7c8c;
+  color: #135e6b;
   letter-spacing: 0.05em;
 }
 
 .rebalanceAvmHeader span:last-child {
   font-size: 10px;
-  color: #4a7c86;
+  color: #135e6b;
 }
 
 .avmValueP50 {
@@ -1769,7 +1769,7 @@
 .avmValueP50::after {
   content: " P50 公允價值";
   font-size: 10px;
-  color: #4a7c86;
+  color: #135e6b;
   font-weight: 500;
   margin-left: 6px;
 }
@@ -1778,7 +1778,7 @@
   display: flex;
   gap: 14px;
   font-size: 11px;
-  color: #4a7c86;
+  color: #135e6b;
   font-family: 'IBM Plex Mono', monospace;
 }
 
@@ -1794,7 +1794,7 @@
 
 .avmReserveNote {
   font-size: 10.5px;
-  color: #4a7c86;
+  color: #135e6b;
   border-top: 1px dashed #c6e6eb;
   padding-top: 6px;
   margin-top: 2px;

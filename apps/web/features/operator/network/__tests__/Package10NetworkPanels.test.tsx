@@ -367,7 +367,7 @@ describe("Package 10 Network non-intake panels", () => {
     }
   });
 
-  it("uses the Package 10 review button colours and a readable high score", () => {
+  it("uses the Package 10 review button colours and readable score and AVM text", () => {
     const css = readFileSync(resolve(process.cwd(), "features/operator/networkFindAreas.module.css"), "utf8");
     for (const [name, background, color, border] of [
       ["btnReturn", "#ffffff", "#3a4362", "#d6dce8"],
@@ -376,6 +376,9 @@ describe("Package 10 Network non-intake panels", () => {
       expect(css.match(new RegExp(`^\\.${name} \\{`, "gm"))).toHaveLength(1);
       expect(css).toMatch(new RegExp(`\\.${name} \\{\\s*background: ${background};\\s*color: ${color};\\s*border: 1px solid ${border};`));
     }
+    // The AVM block only renders after a valuation; its captions sit on #e9f6f8.
+    expect(css).not.toContain("#4a7c86");
+    expect(css).toMatch(/\.rebalanceAvmHeader span:first-child \{[^}]*color: #135e6b;/);
     const areas = readFileSync(resolve(process.cwd(), "features/operator/network/findAreasPanel.module.css"), "utf8");
     expect(areas).toMatch(/\.bigScore\[data-tier="high"\] \{\s*color: #0b6774;/);
   });
