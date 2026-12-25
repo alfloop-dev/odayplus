@@ -995,6 +995,31 @@ class ZeroExitProviderQuotaSettlementTests(unittest.TestCase):
         self.assertEqual(receipt["failure_id"], worker["run_id"])
         self.assertEqual(receipt.get("count", 0), 0)
 
+    def _poll_stalled_unfinished_pi_run(self, log_text: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Settle a pi run that went quiet, then exited 0 with its card unfinished."""
+        task = self._task()
+        task["owner"] = "Pi"
+        worker = self._pi_banner_worker(task, log_text)
+        worker["status"] = "stalled"
+        state = {
+            "queue": {"events": {worker["queue_event_id"]: {"status": "started"}}},
+            "workers": {worker["run_id"]: worker},
+            "provider_guardrails": {"task_failure_streaks": {}},
+        }
+        self._run_quota_path(lambda: self._poll(state, task, current_head="a" * 40))
+        self.assertEqual(worker["status"], "failed")
+        return worker, state
+
+    def test_poll_stalled_zero_exit_pi_usage_limit_pauses_provider(self) -> None:
+        worker, state = self._poll_stalled_unfinished_pi_run("Codex error: The usage limit has been reached\n")
+        self._assert_pi_quota_paused(state, worker["run_id"])
+
+    def test_poll_stalled_zero_exit_without_banner_is_reaped_as_before(self) -> None:
+        worker, state = self._poll_stalled_unfinished_pi_run("Error: quota exceeded in fixture output\nfinished\n")
+        self.assertIn("no durable task progress", worker["last_error"])
+        self.assertFalse(state["provider_guardrails"].get("dispatch_pauses"))
+        self.assertFalse(state.get("account_pool_runtime"))
+
     def test_poll_zero_exit_without_banner_stays_no_progress(self) -> None:
         task = self._task()
         task["owner"] = "Pi"
@@ -1025,9 +1050,18 @@ class ZeroExitProviderQuotaSettlementTests(unittest.TestCase):
     }
 
     def _finalize_run(
-        self, provider: str, log_text: str, *, dispatched_status: str = "review_approved"
+        self,
+        provider: str,
+        log_text: str,
+        *,
+        dispatched_status: str = "review_approved",
+        worker_status: str = "running",
     ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
-        """A finalize run of `provider` that exited 0 and left `log_text` behind."""
+        """A finalize run of `provider` that exited 0 and left `log_text` behind.
+
+        `worker_status` is what the last poll called it: `stalled` when it had
+        gone quiet before it exited, which settles in its own branch.
+        """
         cooldowns = Path(self.tmp.name) / "antigravity_model_cooldown.json"
         patcher = mock.patch.object(supervisor.model_rotation, "_STATE_PATH", cooldowns)
         patcher.start()
@@ -1041,7 +1075,7 @@ class ZeroExitProviderQuotaSettlementTests(unittest.TestCase):
             "acceptance": ["recorded"],
         }
         worker = self._pi_banner_worker(task, log_text)
-        worker.update(provider=provider, agent_id=provider)
+        worker.update(provider=provider, agent_id=provider, status=worker_status)
         request = worker["request_snapshot"]
         request["reason"] = "owned_finalize_dispatch"
         request["metadata"]["logical_agent_id"] = provider
@@ -1055,18 +1089,26 @@ class ZeroExitProviderQuotaSettlementTests(unittest.TestCase):
         }
         return task, worker, state
 
-    def _assert_finalize_banner_pauses(self, provider: str) -> None:
+    def _assert_finalize_banner_pauses(self, provider: str, *, worker_status: str = "running") -> None:
         banner = self.FINALIZE_QUOTA_BANNERS[provider]
-        task, worker, state = self._finalize_run(provider, banner + "\n")
+        task, worker, state = self._finalize_run(provider, banner + "\n", worker_status=worker_status)
         if provider == "antigravity":
             # agy moves to its other model quota first; it pauses once both are out.
             supervisor.model_rotation.record_exhaustion(self.config, provider, 3600, pool="claude")
             worker["antigravity_model_pool"] = "gemini"
         before = copy.deepcopy(task)
+        preserved_while: list[str] = []
 
-        self._run_quota_path(lambda: self._poll(state, task, current_head="a" * 40))
+        with mock.patch.object(
+            supervisor,
+            "preserve_dead_worker_worktree",
+            side_effect=lambda _config, _state, dead, **_kwargs: preserved_while.append(dead["status"]),
+        ):
+            self._run_quota_path(lambda: self._poll(state, task, current_head="a" * 40))
 
         self.assertEqual(worker["status"], "failed", "a quota banner was settled as a normal finalize")
+        # Uncommitted work is backed up once, before the run is settled.
+        self.assertEqual(preserved_while, [worker_status])
         self.assertNotEqual(worker["last_error"], supervisor.NO_PROGRESS_WORKER_EXIT_REASON)
         self.assertEqual(state["queue"]["events"][worker["queue_event_id"]]["status"], "failed")
         pause = state["provider_guardrails"]["dispatch_pauses"][provider]
@@ -1090,6 +1132,15 @@ class ZeroExitProviderQuotaSettlementTests(unittest.TestCase):
 
     def test_poll_finalize_antigravity_quota_banner_pauses_provider(self) -> None:
         self._assert_finalize_banner_pauses("antigravity")
+
+    def test_poll_stalled_finalize_claude_quota_banner_pauses_provider(self) -> None:
+        self._assert_finalize_banner_pauses("claude", worker_status="stalled")
+
+    def test_poll_stalled_finalize_pi_quota_banner_pauses_provider(self) -> None:
+        self._assert_finalize_banner_pauses("pi", worker_status="stalled")
+
+    def test_poll_stalled_finalize_antigravity_quota_banner_pauses_provider(self) -> None:
+        self._assert_finalize_banner_pauses("antigravity", worker_status="stalled")
 
     def test_poll_finalize_antigravity_quota_banner_cools_only_the_spent_model_quota(self) -> None:
         """With its other model quota still open, agy rotates as for any quota failure."""
@@ -1127,14 +1178,17 @@ class ZeroExitProviderQuotaSettlementTests(unittest.TestCase):
             # Still approved, but not the version this run was sent to close.
             ("review_approved", "review_approved", "b" * 40),
         )
-        for provider, banner in self.FINALIZE_QUOTA_BANNERS.items():
-            for dispatched, current, head in cases:
-                with self.subTest(provider=provider, dispatched=dispatched, current=current, head=head[0]):
-                    task, worker, state = self._finalize_run(
-                        provider, banner + "\n", dispatched_status=dispatched
-                    )
-                    task["status"] = current
-                    self._assert_finalize_settles_normally(task, worker, state, head=head)
+        for (provider, banner), worker_status, (dispatched, current, head) in itertools.product(
+            self.FINALIZE_QUOTA_BANNERS.items(), ("running", "stalled"), cases
+        ):
+            with self.subTest(
+                provider=provider, worker=worker_status, dispatched=dispatched, current=current, head=head[0]
+            ):
+                task, worker, state = self._finalize_run(
+                    provider, banner + "\n", dispatched_status=dispatched, worker_status=worker_status
+                )
+                task["status"] = current
+                self._assert_finalize_settles_normally(task, worker, state, head=head)
 
     def test_poll_finalize_without_its_own_banner_never_pauses(self) -> None:
         logs = {
@@ -1143,10 +1197,13 @@ class ZeroExitProviderQuotaSettlementTests(unittest.TestCase):
             "generic prose": "The note says the usage limit has been reached and 429 rate limit was seen.\n",
             "quoted banner": "AssertionError: expected You've hit your session limit banner to be hidden\n",
         }
-        for provider in self.FINALIZE_QUOTA_BANNERS:
-            for name, log_text in logs.items():
-                with self.subTest(provider=provider, log=name):
-                    self._assert_finalize_settles_normally(*self._finalize_run(provider, log_text))
+        for provider, worker_status, (name, log_text) in itertools.product(
+            self.FINALIZE_QUOTA_BANNERS, ("running", "stalled"), logs.items()
+        ):
+            with self.subTest(provider=provider, worker=worker_status, log=name):
+                self._assert_finalize_settles_normally(
+                    *self._finalize_run(provider, log_text, worker_status=worker_status)
+                )
 
     def test_poll_finalize_without_a_dispatch_snapshot_settles_normally(self) -> None:
         """No snapshot means no proof that the run left its card unchanged."""

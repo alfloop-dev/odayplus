@@ -879,6 +879,38 @@ def process_queue(
         changed = True
     return changed
 
+def _zero_exit_quota_failure(
+    config: dict[str, Any],
+    worker: dict[str, Any],
+    current_task: dict[str, Any],
+    success_outcome: str | None,
+) -> str | None:
+    """The quota banner that makes this zero exit a provider failure, if any.
+
+    pi prints its usage limit and exits 0, and reading that as "no progress"
+    never paused the lane, so the task was relaunched into the same banner every
+    few minutes. A finalize run needs the same look at its log: its card was
+    already approved when it was dispatched, so "lifecycle_complete" says nothing
+    about what the run did. The fingerprint may read the remote head, so it is
+    compared only once a banner was found.
+    """
+    dispatched_task = worker_dispatch_task_snapshot(worker)
+    approved_throughout = all(
+        str(task.get("status") or "").strip().lower() == "review_approved"
+        for task in (dispatched_task, current_task)
+    )
+    if success_outcome != "no_progress" and not approved_throughout:
+        return None
+    banner = detect_zero_exit_provider_quota_banner(config, worker)
+    if (
+        banner
+        and success_outcome != "no_progress"
+        and task_progress_fingerprint(dispatched_task) != task_progress_fingerprint(current_task)
+    ):
+        return None
+    return banner
+
+
 @_entrypoint
 
 def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report: dict[str, Any] | None = None) -> bool:
@@ -1226,6 +1258,12 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
                 terminal_statuses=terminal_statuses,
                 local_handoff_verified=local_handoff_verified,
             )
+            if _zero_exit_quota_failure(config, worker, current_task, progress_outcome):
+                # Its provider ran out of quota. Settle the exit like that of
+                # any other running worker, so the pause is written below.
+                worker["status"] = "running"
+                changed = True
+        if not alive and str(worker.get("status") or "").lower() == "stalled":
             if progress_outcome in {"lifecycle_complete", "review_decided", "incremental_progress"}:
                 worker["status"] = "completed"
                 worker["progress_outcome"] = progress_outcome
@@ -1879,32 +1917,12 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
         # detection even when it has not satisfied the task postcondition yet.
         # Keep failure-scan eligibility separate from the completion outcome so
         # the no-progress path below can still record and reassign the task.
-        # The one exception is a provider quota banner: pi prints its usage
-        # limit and exits 0, and reading that as "no progress" never paused
-        # the lane, so the task was relaunched into the same banner every few
-        # minutes.
-        # A finalize run needs the same look at its log: its card was already
-        # approved when it was dispatched, so "lifecycle_complete" says nothing
-        # about what the run did. The fingerprint may read the remote head, so
-        # it is compared only once a banner was found.
-        if runner_succeeded:
-            approved_throughout = all(
-                str(task.get("status") or "").strip().lower() == "review_approved"
-                for task in (dispatched_task, current_task)
-            )
-            failure_reason = (
-                detect_zero_exit_provider_quota_banner(config, worker)
-                if success_outcome == "no_progress" or approved_throughout
-                else None
-            )
-            if (
-                failure_reason
-                and success_outcome != "no_progress"
-                and task_progress_fingerprint(dispatched_task) != task_progress_fingerprint(current_task)
-            ):
-                failure_reason = None
-        else:
-            failure_reason = detect_worker_failure(worker)
+        # The one exception is a provider quota banner.
+        failure_reason = (
+            _zero_exit_quota_failure(config, worker, current_task, success_outcome)
+            if runner_succeeded
+            else detect_worker_failure(worker)
+        )
         if failure_reason and worker.get("status") != "failed":
             failure = classify_worker_failure(config, worker, failure_reason)
             failure_summary = summarize_failure_reason(failure_reason, str(worker.get("provider") or worker.get("agent_id") or ""))
