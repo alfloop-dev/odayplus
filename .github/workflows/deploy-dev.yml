@@ -2633,7 +2633,7 @@ jobs:
           # `executions describe` / `executions list` dumps (`*-job.json`,
           # `*-execution.json`, `*-execution-list.json`). Those carry the deployed env
           # block and secret selectors verbatim and must never leave the runner. Every
-          # file named below is written by
+          # file named below except `acceptance-prerequisite-counts.json` is written by
           # `product_ops/deployment/validate_cloud_run_live_deployment.py` (or
           # `delivery_toolchain/e2e/check_live_e2e_gate.py` or
           # `delivery_toolchain/e2e/check_remote_staging_proof.py` or
@@ -2641,6 +2641,17 @@ jobs:
           # `secret_values_redacted: true`: check names, outcomes, and env-var *names*
           # only, never a bound value. `tests/ops/test_deploy_workflow_contract.py`
           # holds this list to the receipts the deploy script actually produces.
+          #
+          # `acceptance-prerequisite-counts.json` is the exception: it has no
+          # `secret_values_redacted` field. On Dev only, the migration Job
+          # (`cloud_run_job_entrypoint.py`) prints it and `deploy_cloud_run_waji.sh`
+          # copies it here from Cloud Logging. It holds counts per simulated tenant
+          # id and role name, `counted`/`unknown` statuses with an error class or
+          # readback reason, and the release SHA, environment, Job execution and
+          # time. It names no account and carries no env value or secret. The file
+          # is absent when the deployed script does not write it or never got that
+          # far; that does not fail the upload. The raw log read beside it
+          # (`acceptance-prerequisite-logs.json`) must stay off this list.
           path: |
             .odp_data/deployment/cloud-run-preflight.json
             .odp_data/deployment/cloud-run-smoke.json
@@ -2650,6 +2661,7 @@ jobs:
             .odp_data/deployment/cloud-run-jobs/migration-validation.json
             .odp_data/deployment/cloud-run-jobs/scheduler-validation.json
             .odp_data/deployment/cloud-run-jobs/worker-validation.json
+            .odp_data/deployment/cloud-run-jobs/acceptance-prerequisite-counts.json
             .odp_data/remote-staging-proof/staging-${{ github.run_id }}.json
           if-no-files-found: ignore
 
