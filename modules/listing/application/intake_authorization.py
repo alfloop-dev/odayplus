@@ -221,6 +221,13 @@ def unavailable_flag_denial(principal: Principal, action: Action, record: dict[s
                          Decision.deny(reason, policy_id="intake_feature_flag"), correlation_id)
 
 
+def intake_access_denial(principal: Principal, action: Action, record: dict[str, Any], *,
+                         reason: str, correlation_id: str | None) -> AuditEvent:
+    """The denial of a stored row refused by a rule outside ``authorize_intake_action``."""
+    return _access_event(principal, action, _access_target(record, None),
+                         Decision.deny(reason, policy_id="intake_authorization"), correlation_id)
+
+
 def intake_resource_in_scope(principal: Principal, resource: dict[str, Any]) -> bool:
     """Return whether every non-empty principal intake scope contains resource.
 

@@ -166,7 +166,7 @@ export function ListingInboxIntakeView({
       {canSubmit && busy ? <p role="status">收件操作處理中，請等待結果後再新增。</p> : null}
 
       {/* Saved View Tabs */}
-      <div style={{ display: "flex", gap: "0.5rem", margin: "0.5rem 0", flexWrap: "wrap" }}>
+      <div className={styles.inboxFilterBar}>
         {savedViewTabs.map((tab) => (
           <button
             key={tab.id}
