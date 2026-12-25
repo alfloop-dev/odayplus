@@ -606,7 +606,9 @@ describe("authenticated bootstrap persona ownership", () => {
     state.setAccount(B);
     fireEvent.click(within(summary).getByRole("button", { name: "重試原操作" }));
     await waitFor(() => expect(state.bootstrapObservations.at(-1)?.subject).toBe(B));
-    fireEvent.click(screen.getByRole("button", { name: /^Today/ }));
+    // Requesting B's bootstrap also closes A's shell; navigate only in B's own.
+    await waitFor(() => expect(screen.queryByRole("region", { name: "先前收件操作" })).not.toBeInTheDocument());
+    fireEvent.click(await screen.findByRole("button", { name: /^Today/ }));
     await screen.findByText("Account B current row");
     expect(state.writes).toHaveLength(1);
     expect(screen.queryByRole("region", { name: "先前收件操作" })).not.toBeInTheDocument();
