@@ -107,7 +107,7 @@ describe("Task Center original table/drawer and canonical owner contract", () =>
     await waitFor(() => expect(reads).toBe(3));
     await act(async () => old.resolve(response({}, 503)));
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-    expect(screen.getAllByText("Task intervention:B").length).toBeGreaterThan(0);
+    expect((await screen.findAllByText("Task intervention:B")).length).toBeGreaterThan(0);
   });
 
   it("does not adopt HTTP/JSON after the current authenticated-read pin denies it", async () => {
@@ -154,7 +154,7 @@ describe("Task Center original table/drawer and canonical owner contract", () =>
     view.rerender(<ShellTaskCenter {...props()} scopeKey="poc-epoch" allowFixtureData />);
     expect(screen.getByText(/POC：/)).toBeVisible();
     await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
-    expect(screen.getByText(/空清單不代表全部完成/)).toBeVisible();
+    expect(await screen.findByText(/空清單不代表全部完成/)).toBeVisible();
   });
 
   it("uses the actual candidate/review query contract, never a source ID guessed as an unrelated governance tab", () => {
