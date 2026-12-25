@@ -103,10 +103,10 @@ describe("Operator shared header chrome", () => {
     await waitFor(() => expect(screen.getByTitle("展店專員")).toBeInTheDocument());
     // The lock mark is visual only: names stay stable and aria-disabled carries the state.
     const nav = screen.getByRole("navigation", { name: "Operator workspaces" });
-    const locked = within(nav).getByRole("button", { name: "門市營運 Store Ops" });
+    const locked = within(nav).getByRole("button", { name: "Store Store ops" });
     expect(locked).toHaveAttribute("aria-disabled", "true");
     expect(within(locked).getByText("限")).toHaveAttribute("aria-hidden", "true");
-    expect(within(within(nav).getByRole("button", { name: "展店與店網 Network" })).queryByText("限")).toBeNull();
+    expect(within(within(nav).getByRole("button", { name: "Today Live queue" })).queryByText("限")).toBeNull();
     fireEvent.click(screen.getByTitle("展店專員"));
     fireEvent.click(await screen.findByRole("button", { name: /展店專員 Own intake work/ }));
     expect(window.sessionStorage.getItem("oday.operator.role")).toBe("expansion-staff");

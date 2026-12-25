@@ -183,6 +183,17 @@
   border-radius: 4px;
 }
 
+/*
+ * Narrowest one-row header: the mark sits inside the tab's own padding, so
+ * locked tabs keep their width and never push the actions to a second row.
+ */
+@media (min-width: 1241px) and (max-width: 1320px) {
+  .workspaceNavItem_locked .workspaceNavLabel {
+    gap: 3px;
+    margin-inline: -10px;
+  }
+}
+
 .workspaceNavItem small {
   color: #8e97be;
   font-size: 8.5px;
