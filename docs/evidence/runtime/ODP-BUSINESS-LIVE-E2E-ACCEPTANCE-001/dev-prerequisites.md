@@ -5,6 +5,7 @@
 - 盤點時間：2026-12-24T22:46Z 至 23:10Z；程式基準 `585c8443b6936abc038e7ea49baf6b36d8e655c9`
 - 更新：`ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001-DEV-9`，2026-12-25，作者 Claude，獨立審查 Antigravity2。更新了 Dev 版本（第 1 節、4.2），並以部署時的唯讀計數收據取代人工查詢（第 5 節）。其他盤點結果仍是上述時間的狀態
 - 更新：`ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001-DEV-10`，2026-12-25，作者 Claude，獨立審查 Antigravity2。讀回第一筆 Dev 計數收據（第 5.1 節），據此更新第 1、2、4、5、6、7 節。第 3、8 節與附錄 A 未改
+- 更新：`ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001-DEV-11`，2026-12-25，作者 Claude，獨立審查 Antigravity2。查明 `d4fe5181` 管理員與受邀帳號的來源（4.3），列出待邀請帳號（4.4）與各流程的前置（4.6），改寫下一步（6.1）。程式基準 `124e5caa79e542475021eecfbe4d3975c11ffdd1`；驗收程式與 `585c8443` 相比沒有變動，行號仍適用
 - 性質：**SIMULATED**。這是前置盤點與離線重現，不是驗收收據。六組流程都沒有執行，本文不代表任何一組通過。
 
 ## 1. 結論
@@ -15,16 +16,17 @@
 | --- | --- | --- |
 | Dev release 含 `585c8443` | **齊備** | Dev 已部署 `11744e76`，包含 `585c8443`；API 與 Web 自行回報的 manifest digest 仍未讀回（4.2） |
 | `e34f2117` 有啟用中的 `platform_admin` | **齊備** | 計數 6；13:05Z 部署後檢查也實際登入並讀回 |
-| `d4fe5181` 有啟用中的 `platform_admin` | **齊備** | 計數 1。帳號由誰持有、能否登入仍**未知**（4.3） |
-| 六組流程的虛構帳號 | **缺少** | `d4fe5181` 只有 1 個合格的受邀帳號（`operations_manager`）；`e34f2117` 沒有可用的匯出帳號（4.4） |
+| `d4fe5181` 有啟用中的 `platform_admin` | **齊備** | 計數 1，來源已查明（4.3）。目前由誰保管、可否用於本驗收仍**未知** |
+| 六組流程的虛構帳號 | **缺少** | `d4fe5181` 只有 1 個受邀帳號（`operations_manager`），而且是每日排程在用的帳號；`e34f2117` 沒有可用的匯出帳號（4.4） |
+| expansion、intake 主要角色的權限 | **缺少** | 只給驗收程式要求的角色會被產品權限擋下（403），邀請時要多給一個角色（4.4） |
 | 兩租戶各一筆已完成的 SiteScore 決策 | **缺少** | 兩租戶都是 0；SiteScore 模型仍停用，且沒有任務負責解除（4.5） |
 | AdLift、NetPlan 模型版本 | **未知** | 部署的程式碼版本相符，但沒有讀到 Dev 的實際執行結果 |
 
 計數來自 run `51778484049` 的收據，`recorded_at` 為 2026-12-25T12:56:55Z。這裡的 0 都是成功讀到且沒有資料，不是 `unknown`。
 
-**下一步：由 `d4fe5181` 的管理員以正式邀請補齊帳號。** 契約 §7.2 不需要修改，第 6.2 節的方案不採用。開始前，負責人要先指明誰持有該管理員帳號（6.1）。
+**下一步：請負責人回答第 6.1 節的一個問題。** 管理員帳號的來源已查明，但沒有紀錄說明目前由誰保管，也沒有紀錄明確授權用它發出本驗收的邀請。契約 §7.2 不需要修改，第 6.2 節的方案不採用。
 
-SiteScore 決策是另一個阻擋，只影響 governance，可以同時處理，已交回 Supervisor（4.5）。
+SiteScore 決策只擋 governance。其他五組不依賴它，帳號與紀錄 ID 備妥後可以先跑（4.6）。
 
 ## 2. 兩個管理員環境變數各屬哪個租戶
 
@@ -73,6 +75,8 @@ B8 audit chain ok: true
 - **B1、B2**：指定別的租戶會被拒絕（422），不留下邀請。
 - **B3 至 B7**：偽造 `X-Tenant-Id` 沒有作用，邀請和接受後的帳號都落在發出者的 `e34f2117`，包括 `platform_admin` 邀請；`d4fe5181` 始終是 0 個帳號。
 
+Dev 現有的 `d4fe5181` 管理員不是這項結論的反例：它是在 `e34f2117` 受邀建立，之後由腳本直接改資料庫的租戶欄位移過去的（4.3）。
+
 結束碼 0 不代表建立了管理員。日後任何部署步驟都必須檢查 `status` 是否為 `created`。
 
 另外執行既有測試（同樣使用隔離 PostgreSQL）：`tests/identity/test_identity_bootstrap.py` 21 項通過；`tests/security/test_dev_smoke_invitation.py` 以 `-k "exporter or general_invite or provenance_roundtrip"` 選出的 4 項通過。
@@ -91,6 +95,11 @@ B8 audit chain ok: true
 | S6 | 歷史記錄：帳號建立 run `48302753905`、`48319256058`（2026-12-09）與其程式 `21be48827:.github/scripts/seed_dev_stage3_actors_driver.py` | 2026-12-09 |
 | S8 | GitHub Actions run `51683999844`（部署 `2fcda441`，結果成功）的 artifact `runtime-release-dev-validation`（`sha256:e60d6e47c7b35ea074b791da39f33b9f6c1c7e5a1eb06c40cdff10591ae77ba0`）、`deployed-release-manifest-dev`（`sha256:c0204691a22081d264e6cd977714a316c164eb5c840decd708943bb76044add2`）與部署工作記錄 job `159775226801` | 2026-12-24T23:31Z 至 23:44Z |
 | S9 | GitHub Actions run `51778484049`（attempt 1，部署 `11744e76`，結果成功）的 artifact 與部署工作記錄 job `160092204424`。雜湊見 5.1 | 2026-12-25T12:52Z 至 13:07Z |
+| S10 | GitHub Actions run `42812756281`（workflow ID `413241368`，提交 `48c4d1a47b24bd74d95e8d55fbade4855890e435`）的程式與工作記錄。該分支已不存在，提交仍可由 GitHub API 讀取 | 2026-11-10T12:05Z |
+| S11 | run `43040029121`（`seed-dev-data`，提交 `7affee09de49b23ba875c038ea72892cd5da7c8d`）的程式與工作記錄 | 2026-11-11T14:36Z 至 14:37Z |
+| S12 | 唯讀診斷 run `48300409813`、`48322890446`（`seed-dev-forecast-train`，動作 `diagnose`）的帳號清單 | 2026-12-09T12:24Z、14:30Z |
+| S13 | 每日排程 run `44442915042`、`51707806296`（`seed-dev-orders-daily`）的工作記錄 | 2026-11-19T02:16Z、2026-12-25T02:18Z |
+| S14 | GitHub `dev` 環境的 secret 名稱與更新時間，沒有讀取內容 | 2026-12-25 |
 | S7 | 歷史收據：PR #1891 固定提交 `65db5e74` 的 `sim-six-journeys-receipt.json` | 2026-12-09 |
 
 查詢方式：`gh run download 51671565672 -n <artifact>`、`gh run view <run> --log`、`gh run list --workflow deploy-dev.yml`、`git show`、`curl`。S1 至 S3、S8 與 S9 是部署自行產生的紀錄，不是本卡登入 Dev 取得；之後若有變動，這些資料不會反映。S6、S7 只能說明當時的情況。
@@ -117,10 +126,37 @@ B8 audit chain ok: true
 | `e34f2117` | **齊備** | 計數收據：啟用中的 `platform_admin` 6 個（12:56Z）。部署後檢查以密碼登入其中一個，角色為 `auditor`、`platform_admin`；使用者清單 7 筆，身分稽核 25 筆，其中 bootstrap 事件 1 筆（S9，13:05Z） |
 | `d4fe5181` | **齊備** | 計數收據：啟用中的 `platform_admin` 1 個（12:56Z） |
 
-`d4fe5181` 的管理員還有兩點**未知**：
+**兩個帳號的來源（DEV-11 查明）**
 
-- **持有人與登入**：計數只證明帳號是啟用狀態，不證明有人知道密碼，也不證明已完成首次改密碼。
-- **來源**：該租戶唯一的合格受邀帳號是 `operations_manager`，所以這個管理員沒有完整的邀請紀錄。S6 的 10 個帳號在建立時也都沒有 `platform_admin`。它如何取得這個角色，本卡沒有查到。
+| | `d4fe5181` 的管理員 | `d4fe5181` 受邀的 `operations_manager` |
+| --- | --- | --- |
+| 帳號 | `6b52f8cf-c327-4613-964f-04cd59054cd0`；使用者名稱可對應到個人，本文不列 | `1a25ddd2-d4f6-45b7-a3a6-bc8e164f0fc3`，`dev-forecast-bot` |
+| 帳號存在 | 2026-12-09 兩次診斷都在 `d4fe5181`、啟用中，具全部 19 個角色（S12） | 同兩次診斷：`d4fe5181`、啟用中，只有 `operations_manager`，沒有限定門市（S12） |
+| 建立途徑 | 2026-11-10T12:05:22Z 由 `e34f2117` 的管理員發出正式邀請 `6bcb9358-c558-4bab-88ff-e9f7adc4b53f`，12:05:24Z 接受，帳號建立在 `e34f2117`（S10）。2026-11-11T14:37:18Z 由 seed 腳本以一條 SQL 把 `identity.accounts.tenant_id` 改為 `d4fe5181`，影響 1 筆（S11） | 正式邀請：收據把它算入已接受的邀請（S9）。發出者與時間**未知**，不是由 GitHub workflow 建立。最晚 2026-11-19T02:16:45Z 已能使用（S13） |
+| 保管角色 | 初始密碼當時存於 GitHub `dev` 環境的 secret；現在的清單已沒有這一項（S14）。首次登入得到 `PASSWORD_CHANGE_REQUIRED`，必須改密碼才能使用（S10）。改後的密碼由誰保管：**未知** | GitHub `dev` 環境的 secret `ODP_DEV_FORECAST_BOT_PASSWORD`（2026-11-19T01:45:20Z 設定），由每日排程使用；2026-12-25 仍能登入寫入（S13、S14） |
+| 可否供本驗收使用 | **未知**。見下方 | **未知**。只有供每日預測排程使用的紀錄（提交 `782b2c84`） |
+
+判讀：
+
+- **與第 3 節不矛盾。** 邀請確實落在發出者的租戶 `e34f2117`；是之後的 SQL 更新把帳號移到 `d4fe5181`。這一步不是正式途徑，腳本也沒有寫入身分稽核事件，不應再使用。
+- **收據為何沒把管理員算成受邀帳號。** 計數要求帳號與邀請同租戶（`product_ops/deployment/cloud_run_job_entrypoint.py:304`），而它的邀請仍屬於 `e34f2117`。DEV-10 寫「沒有完整的邀請紀錄」並不正確，在此更正。
+- **對應關係是推論。** 收據不含帳號 ID。兩個帳號在 2026-12-09 的租戶、角色、狀態都與收據相符，之後也沒有找到其他來源，但不能排除有人在網頁上另做變更。
+- **受邀帳號的發出者。** 邀請只能由同租戶的管理員發出，而 2026-12-09 時該租戶只有上述一位管理員，所以很可能由它發出；沒有直接紀錄。
+
+授權方面查到的依據，都不足以認定可直接使用該管理員帳號：
+
+- 建立時填寫的理由是依負責人指示，用於 Dev 的實際操作與驗收（S10）。這是當時的用途，由代理程式轉述，沒有提到本驗收。
+- 原卡轉錄的負責人決定：2026-12-01 同意在 `d4fe5181` 以模擬資料執行六組流程；2026-12-11 要求帳號一律走正式邀請、不得直接寫入身分表。兩者都沒有指定由哪個管理員帳號發出邀請，也沒有指定保管人。
+
+已查範圍與方法：
+
+| 範圍 | 方法 | 結果 |
+| --- | --- | --- |
+| 看板歸檔、目前與 55 份封存的活動紀錄 | 以租戶代號、帳號名稱、workflow 名稱搜尋 | 沒有兩個帳號的建立紀錄 |
+| `ODP-SIM-JOURNEY-INVITE-261213`（PR #1982）、PR #1985 | 讀 PR 說明與檔案清單 | 只改邀請紀錄的驗證程式與測試，沒有建立帳號 |
+| 2026-12-09 之後的 GitHub Actions | 逐一列出部署與 `seed-dev-*` 等 26 個 workflow 的執行清單，共 309 次 | 會寫入帳號的只有 S6 的 `seed-dev-stage3-actors`，最後一次是 2026-12-09T14:03Z。107 次部署的記錄沒有逐份閱讀 |
+| 2026-11-10 至 11-20 的 GitHub Actions | 列出非 `dev`／`main`／任務分支的執行 | 找到 S10、S11；沒有建立 `dev-forecast-bot` 的執行 |
+| git 歷史與所有遠端分支 | 搜尋寫入 `identity.accounts` 或呼叫邀請 API 的部署腳本 | 除產品程式與 `provision_dev_smoke.py` 外，只有 S6 與 S11 的兩支腳本 |
 
 更正：DEV-8 推論該租戶「很可能沒有」管理員，收據證明這個推論不成立。
 
@@ -143,19 +179,40 @@ B8 audit chain ok: true
 - `d4fe5181`：1 個，角色為 `operations_manager`。「角色相符」都是指這個帳號；它的門市範圍沒有核對，不等於可用。
 - `e34f2117`：5 個，角色都只有 `platform_admin`。流程帳號不得具有 `platform_admin`，所以都不能擔任 `foreign_exporter`。
 
-**仍缺的帳號。** 不同流程可以共用帳號。每個帳號只給所需角色時，還要邀請 8 個：
+**待邀請的 8 個帳號（SIMULATED）。** 不同流程可以共用帳號，同一流程內不可重複（6004）。
 
-| 租戶 | 角色 | 數量 | 用在 |
-| --- | --- | --- | --- |
-| `d4fe5181` | `pricing_manager` | 1 | growth primary；operations、expansion、intake 的 denied |
-| `d4fe5181` | `marketing_manager` | 1 | growth marketer；governance denied |
-| `d4fe5181` | `executive` | 2 | expansion primary、approver |
-| `d4fe5181` | `franchisee` | 1 | franchise primary，須綁定自己的門市 |
-| `d4fe5181` | `site_reviewer` | 1 | intake primary |
-| `d4fe5181` | `auditor` 或 `compliance_officer`，加 `site_reviewer` | 1 | governance exporter，須 `HIGHLY_RESTRICTED` 與全租戶範圍 |
-| `e34f2117` | `auditor` 或 `compliance_officer`，加 `site_reviewer` | 1 | governance foreign_exporter，條件同上 |
+| 使用者名稱（建議） | 租戶 | 角色 | 範圍 | 權限等級 | 用在 |
+| --- | --- | --- | --- | --- | --- |
+| `sim-acc-pricing-01` | `d4fe5181` | `pricing_manager` | 全租戶 | `CONFIDENTIAL` | growth primary；operations、expansion、intake 的 denied |
+| `sim-acc-marketing-01` | `d4fe5181` | `marketing_manager` | 全租戶 | `CONFIDENTIAL` | growth marketer；governance denied |
+| `sim-acc-exec-01` | `d4fe5181` | `executive`＋`expansion_user`（註 1） | 全租戶 | `CONFIDENTIAL` | expansion primary |
+| `sim-acc-exec-02` | `d4fe5181` | `executive` | 全租戶 | `CONFIDENTIAL` | expansion approver |
+| `sim-acc-franchisee-01` | `d4fe5181` | `franchisee` | `store_ids` 只含 `43c5bb03-30ac-5d75-8e5d-25144f1c06e8`（註 2） | `CONFIDENTIAL` | franchise primary |
+| `sim-acc-reviewer-01` | `d4fe5181` | `site_reviewer`＋`expansion_user`（註 1） | 全租戶 | `CONFIDENTIAL` | intake primary |
+| `sim-acc-exporter-01` | `d4fe5181` | `auditor`＋`site_reviewer` | 全租戶 | `HIGHLY_RESTRICTED` | governance exporter |
+| `sim-acc-foreign-exporter-01` | `e34f2117` | `auditor`＋`site_reviewer` | 全租戶 | `HIGHLY_RESTRICTED` | governance foreign_exporter |
 
-若現有的 `operations_manager` 帳號範圍不符或沒有人能登入，`d4fe5181` 要再加 1 個。
+「全租戶」是指品牌、區域、門市、分派區域、熱區、模組六個欄位都留空。`CONFIDENTIAL` 是邀請的預設值；匯出帳號若沒有明確填 `HIGHLY_RESTRICTED` 就會不足。匯出帳號的 `auditor` 可改為 `compliance_officer`。
+
+- **註 1：只給單一角色會被擋下。** expansion primary 要讀取並更新 `listing`（1204、1211），`executive` 兩者都沒有；intake primary 要更新 `listing`（1664），`site_reviewer` 只能讀取與建立。在驗收程式允許的角色中，只有 `expansion_user` 補得上，加上後也符合它的角色規則。這比原卡列的角色多一個，需負責人一併同意；另一個做法是修改產品權限，不在本卡範圍。
+- **註 2：** 這是 2026-12-09 的門市（S6、S12），邀請前要確認仍存在。它必須與 franchise 的 `records.store_id` 相同。
+- **角色與範圍必須一次給對。** 接受後再改角色或狀態，驗收就會判定不合格（`shared/identity/invitation_provenance.py:528`）。
+
+離線核對：以上述角色呼叫驗收程式的 `_slot_business_roles_authorized`，六組共 16 個位置全部通過；再對照 `shared/auth/rbac.py`，各步驟宣告的權限也都具備。這只檢查角色與權限，沒有連線 Dev。
+
+| 驗收程式的檢查 | 行號 | 對名單的影響 |
+| --- | --- | --- |
+| 每個位置至少具有指定角色之一，且不得有 `platform_admin` | 6703 | 所以 4.3 的管理員不能兼任流程帳號 |
+| governance 各位置互斥 | 6677 | 匯出帳號不得有 `operations_manager`／`executive`；primary 不得有稽核角色；denied 兩者都不得有 |
+| 稽核角色只准用於兩個匯出位置 | 6696 | `auditor` 不得加給其他帳號 |
+| 門市範圍 | 6814 | franchisee 必須明確限定門市；其他帳號留空即可 |
+| 登入者、租戶、角色與 scope 一致，且不能讀使用者管理 | 7336 | 帳號須先完成首次改密碼，否則回 403 |
+| 邀請與接受紀錄完整 | 6973 起 | 必須由同租戶管理員發出、本人接受 |
+
+依情況還可能需要：
+
+- **`operations_manager` 1 個**（建議 `sim-acc-opsmgr-01`）：現有的 `dev-forecast-bot` 是排程帳號，密碼在 GitHub secret 中無法讀回，也沒有供本驗收使用的紀錄。不使用它，就要另邀 1 個，用於 operations、governance 的 primary 與 growth、franchise 的 denied。
+- **`records_manager` 1 個**：intake 的來源封鎖測試需要該租戶已核准的 `intake_audit_retention` 政策。負責人 2026-12-11 同意由 SIMULATED `records_manager` 核准；是否已核准**未知**。
 
 S6 的帳號為何不合格：記錄列出 `d4fe5181` 的 10 個帳號，由腳本直接寫入 `identity.accounts`，沒有邀請事件：
 
@@ -165,6 +222,7 @@ S6 的帳號為何不合格：記錄列出 `d4fe5181` 的 10 個帳號，由腳�
 
 後續邀請要注意：
 
+- 上表的使用者名稱沒有出現在 repo 或 2026-12-09 的帳號清單，但目前的清單沒有讀到，邀請前要再核對。
 - 這 10 個使用者名稱不能重用。邀請時只要同租戶已有相同名稱或信箱，不論狀態都會被拒（`shared/identity/invitation_service.py:246-251`）。
 - `sim-auditor` 還缺 `site_reviewer` 角色，且權限等級是 `CONFIDENTIAL`；匯出帳號需要 `HIGHLY_RESTRICTED`。
 
@@ -186,7 +244,27 @@ S7 記錄 2026-12-09 的 AdLift 工作成功但報告回 404，NetPlan 求解回
 - 最接近的是 `ODP-PRODUCTION-MODEL-REGISTRY-001`（2026-12-25 查詢時為 `todo`）。負責人 2026-12-01 的決定只允許它以模擬資料訓練並登錄 DEV 候選；再往上放行要具名核准。它的驗收沒有列出解除這項停用，所以完成 DEV 候選後，SiteScore 仍會是停用。
 - 需要 Supervisor 決定：把「取得標記核准並解除 SiteScore 停用」併入該卡，或另開一張。不得直接寫入決策資料來湊數。
 
-scope 需要的其他紀錄（例如 issue、plan、scenario、intake 的 ID）不在本卡範圍，未查證。
+### 4.6 各流程是否依賴 SiteScore 決策、執行順序與仍缺的紀錄 ID
+
+只有 governance 需要已完成的 SiteScore 決策。它需要兩筆，主租戶與另一租戶各一；缺少時整組在開始前就停止（6010、6018、12252），不能只跑其中的核准部分。
+
+| 順序 | 流程 | 依賴 SiteScore 決策 | 必要紀錄（行號） | 仍缺的紀錄 ID 與其他前置 |
+| --- | --- | --- | --- | --- |
+| 1 | franchise | 否 | `store_id`（1557-1558） | 主租戶門市已知（4.4 註 2，需重新確認）；缺另一租戶的 `store_id` |
+| 2 | operations | 否 | `issue_id`（975-976） | 兩租戶的 `issue_id` |
+| 3 | growth | 否 | `plan_id`、`campaign_id`（1038-1039） | 兩租戶的 `plan_id`、主租戶的 `campaign_id`。若動作選 `approve`，計畫建立者不可是核准者（4523），須由另一位定價人員建立 |
+| 4 | intake | 否 | `intake_id`（1624-1625） | 兩租戶的 `intake_id`；`expansion_user` 角色與留存政策（4.4） |
+| 5 | expansion | 否 | `scenario_id`、`rebalance_store_id`、`modelled_class`、`unmodelled_class`（1167-1173） | 以上全部，加上另一租戶的 `scenario_id`；門市須為 `avmready`（1197）；`expansion_user` 角色；具名核准的 `approval_ref`（1181） |
+| 6 | governance | **是** | `approval_id`、`evidence_decision_id`（1402-1403，匯出時使用於 1507） | 兩租戶的 `approval_id` 與 `evidence_decision_id`；`approval_id` 須為待核准（1536）；具名核准的 `approval_ref`（1420） |
+
+順序依缺少的前置由少到多排列。可以用 `--journey` 逐組執行（15000），但六組都完成才算整體通過（12280）。
+
+關於紀錄 ID：
+
+- 2026-12-09 的 Dev 有可供尋找的資料：`d4fe5181` 有 15 間門市、3 個 NetPlan 情境、5 個 AdLift 活動設定、12 筆物件（S12）。這些是當時的數量，沒有取得可用的 ID；S7 的 issue 已處理過，也不能當成現在可用。
+- **`e34f2117` 可能沒有對應紀錄。** 2026-12-09 的 `core.stores` 沒有它的門市（S12）。跨租戶測試只看是否被拒絕（8837），不會證明該紀錄真的存在，因此 ID 要由該租戶自己的讀取結果佐證。
+- 除 governance 外，`foreign_tenant_id` 只要求是不同的租戶（5978），不一定要用 `e34f2117`。
+- S7 用作「另一租戶」的門市 `dd3f0382-bb6c-595d-991c-7472ee5290a6` 其實屬於 `d4fe5181`（S12），不能沿用。
 
 ## 5. 計數收據與仍缺少的存取
 
@@ -262,7 +340,7 @@ DEV-9 回報的缺口（產物不含這個檔案）已由 `DEV-FIX-A9229740EF95E
 
 ### 5.2 仍缺少的存取
 
-DEV-8、DEV-9 與 DEV-10 都沒有登入 Dev，也沒有使用 Dev 資料庫連線。執行主機上雖有設定好的 gcloud 登入，但那是個人帳號，沒有紀錄授權使用，因此沒有用它讀取 Dev。
+DEV-8 至 DEV-11 都沒有登入 Dev，也沒有使用 Dev 資料庫連線。執行主機上雖有設定好的 gcloud 登入，但那是個人帳號，沒有紀錄授權使用，因此沒有用它讀取 Dev。
 
 | 缺少的存取 | 影響的欄位 |
 | --- | --- |
@@ -288,21 +366,24 @@ GROUP BY 1, 2;
 
 ### 6.1 順序
 
-**唯一的下一步：由 `d4fe5181` 的管理員以正式邀請補齊 4.4 列出的帳號。** 依 5.1 的判讀，`active_platform_admins` 為 1，所以不修改契約 §7.2，跳過 6.2。
+**要請負責人回答的問題：**
 
-完整順序：
+> 是否同意由 `d4fe5181` 的管理員帳號 `6b52f8cf` 依 4.4 的名單發出邀請，並在六組 SIMULATED 實跑時用來讀取該租戶的使用者與身分稽核？若同意，請指明目前由誰保管並操作這個帳號。
 
-1. **負責人**指明誰持有 `d4fe5181` 的管理員帳號，並由持有人確認能登入。若沒有人能登入，交回負責人決定如何恢復；6.2 不適用，因為該租戶已有管理員。
-2. 該管理員邀請 7 個帳號，`e34f2117` 的管理員邀請 1 個匯出帳號（4.4）。使用新的使用者名稱，由帳號本人接受並完成首次改密碼。
-3. 下一次 Dev 部署後，從新收據的 `active_invited_accounts` 核對數量與角色。
-4. 用有效登入讀回 API 與 Web 兩端的 SHA、profile、digest（4.2）。
-5. 解除 SiteScore 停用後，在兩個租戶各以正式流程完成一筆決策（4.5）。這一步可與第 1 至 4 步同時進行。
-6. 設定第 2 節的環境變數後，由原卡安排六組實跑。
+需要詢問，是因為來源已有紀錄，但保管人與本驗收的授權都沒有（4.3）。取得答覆前不列出可直接執行的邀請步驟。若已沒有人能登入，請負責人決定如何恢復；6.2 不適用，因為該租戶已有管理員。
+
+答覆之後的順序：
+
+1. 該管理員邀請 `d4fe5181` 的 7 個帳號，`e34f2117` 的管理員邀請 1 個匯出帳號，並依 4.4 決定是否加邀 `operations_manager` 與 `records_manager`。由帳號使用者接受並完成首次改密碼。
+2. 下一次 Dev 部署後，從新收據的 `active_invited_accounts` 核對數量與角色。
+3. 用有效登入讀回 API 與 Web 兩端的 SHA、profile、digest（4.2），並取得 4.6 仍缺的紀錄 ID。
+4. 設定第 2 節的環境變數後，由原卡依 4.6 的順序安排不依賴 SiteScore 決策的五組。
+5. 解除 SiteScore 停用後，在兩個租戶各以正式流程完成一筆決策（4.5），再跑 governance。這項準備可與前面各步同時進行。
 
 | 誰可以做 | 項目 |
 | --- | --- |
 | 可自行執行 | Supervisor 為 SiteScore 停用指定負責的卡（4.5）；下一次部署後唯讀讀回新收據 |
-| 須負責人決定或本人操作 | 指明 `d4fe5181` 管理員的持有人；發出與接受邀請；登入 Dev；SiteScore 的標記核准與模型放行 |
+| 須負責人決定或本人操作 | 回答上述問題；發出與接受邀請；登入 Dev；SiteScore 的標記核准與模型放行 |
 
 ### 6.2 方案：部署期的「租戶首位管理員」模式（目前不採用，僅備查）
 
@@ -331,6 +412,8 @@ GROUP BY 1, 2;
 不採用的做法：直接寫入身分表；把預設檢查改成只看單一租戶；放寬邀請或讀取的跨租戶限制；暫時停用 `e34f2117` 的帳號以繞過檢查；放寬驗收程式的固定租戶。
 
 ## 7. 沒有做的事
+
+DEV-11 只讀取 GitHub 上的執行清單、工作記錄、PR 與 secret 名稱，以及 git 歷史和看板紀錄，並在本機離線核對角色規則。沒有登入或連線 Dev、使用主機上的個人 gcloud 登入、建立帳號、發出邀請、觸發部署或 workflow、寫入 SiteScore 決策、讀取秘密內容，也沒有修改契約 §7.2 或產品程式。
 
 DEV-10 只讀取 GitHub 上 run `51778484049` 的紀錄與產物，並更新本文。沒有登入或連線 Dev、觸發部署、重跑 CI、建立帳號、寫入決策或修改產品程式。
 
