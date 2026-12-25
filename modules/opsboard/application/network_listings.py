@@ -71,6 +71,11 @@ _LISTING_LINEAGE_FIELDS = (
 # Intake/Listing is authoritative there and this service must not write it.
 _CUT_OVER_FLAG = "assisted_intake_v1_write"
 
+# Stages an Intake job may leave behind when it stops before the case is settled.
+_UNFINISHED_JOB_STAGES = frozenset({
+    "SUBMITTED", "CHECKING_IDENTITY", "CHECKING_SOURCE_POLICY", "RETRIEVING", "PARSING", "MATCHING",
+})
+
 # A composition that never mentions a flag owner is not wired to the cutover yet
 # and keeps its original behavior. Passing an absent or unusable owner is a
 # fault instead, and refuses the write. The two must stay distinguishable.
@@ -3440,10 +3445,14 @@ class NetworkListingService:
             return write.replayed_response
         intake = self._listing_intake(intake_id)
         self._refuse_cut_over_write(intake)
-        if intake["stage"] not in {"FAILED", "READY", "NEEDS_REVIEW", "AWAITING_ASSISTED_ENTRY"}:
+        prepare_async = getattr(self._intakes, "prepare_async_submission", None)
+        # A worker stopped by the cutover leaves the case in its last stage. Only
+        # its durable job, checked below, can then tell a dead case from a running one.
+        unfinished = (prepare_async is not None and bool(intake.get("jobId"))
+                      and intake["stage"] in _UNFINISHED_JOB_STAGES)
+        if not unfinished and intake["stage"] not in {"FAILED", "READY", "NEEDS_REVIEW", "AWAITING_ASSISTED_ENTRY"}:
             raise NetworkListingConflict(f"intake {intake_id} is in stage {intake['stage']} and cannot be retried")
 
-        prepare_async = getattr(self._intakes, "prepare_async_submission", None)
         job = None
         if prepare_async is not None and intake.get("jobId"):
             prepare_async(job_queue)
@@ -3457,7 +3466,7 @@ class NetworkListingService:
             if prepare_async is not None:
                 from shared.jobs.queue import JobStatus
 
-                if job.status not in {JobStatus.FAILED, JobStatus.PARTIAL}:
+                if job.status != JobStatus.FAILED and (unfinished or job.status != JobStatus.PARTIAL):
                     raise NetworkListingConflict("INTAKE_JOB_NOT_RETRYABLE")
                 if (intake.get("failure") or {}).get("retryable") is False:
                     raise NetworkListingConflict("INTAKE_FAILURE_NOT_RETRYABLE")

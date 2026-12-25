@@ -557,9 +557,9 @@ Promotion remains separately gated by `assisted_intake_v1_promotion` after ident
 This is partial engineering integration, not a completed or approved cutover.
 `DurableFeatureFlagRegistry` still refuses to enable `assisted_intake_v1_write`
 with `INTAKE_FLAG_CONSUMER_NOT_INTEGRATED`. The HTTP and worker commands that write
-Intake cases are now wired, but wiring alone does not lift that refusal. Keep it until the commands
-with no recorded source are decided, the dead-letter recovery gap at the end of
-this section is closed, and the release authority approves the change.
+Intake cases are now wired, and a case stopped by the cutover can be queued again
+(see the end of this section). That alone does not lift the refusal. Keep it until the
+commands with no recorded source are decided and the release authority approves the change.
 
 The tenant comes from the verified service and the source from the stored row's
 `sourceId`, never from the request. The check runs after an existing receipt has
@@ -666,7 +666,8 @@ An unusable flag owner is recorded by `recorded_flag_refusals` in
 `network_listings.py`, next to the check that refuses. A new HTTP writer must run its
 check inside it. The record names the row the command was about to write. A command
 with no recorded row, such as a batch, is recorded against `listing_collection` in the
-caller's tenant.
+caller's tenant. A refused batch submission is recorded as `create` and a refused batch
+retry as `update`.
 
 These refusals leave no such denial record:
 
@@ -676,10 +677,27 @@ These refusals leave no such denial record:
   write nothing. When the API is composed without the same-engine flag owner they answer
   503 `FEATURE_FLAG_STORE_UNAVAILABLE` before any grant is decided.
 
-Still open for reads: the canonical Intake detail GET checks the grant inside its own
-SQL transaction. A corrupt or uninitialized flag is refused with 503, but the denial
-rolls back with that transaction. The list GET checks before its transaction and keeps
-the record.
+The canonical Intake GETs check the grant inside their own SQL transaction, and now use
+`deferred_denials` as well. Before this, every refusal found there lost its denial record,
+whether the cause was the flag or the caller's own grant. When the database rejected the
+flag read, the request answered 500. Measured through the routes on isolated PostgreSQL:
+
+| Read in `canonical_intakes.py` | Before | Now |
+|---|---|---|
+| Detail, `processing-evidence`, `processing-history`, parser fields, submission receipt, assisted-entry receipt | 403 or 503 without a denial record; 500 on a rejected flag read | The same 403 or 503 with one denial record; 503 on a rejected flag read |
+| List, collection check | One denial record, because it runs before the transaction | Unchanged |
+| List, a row refused after the collection was allowed | 403 without a denial record | 403 with one denial record |
+
+These reads use a fixed snapshot. If a flag change commits while one is running, the read
+cannot establish the flag, answers 503 and records one denial. The caller can repeat it.
+
+Still open in `listings.py`, found while testing the above and not changed:
+
+- `getJobReceipt` checks the grant inside its transaction. The denial is written and then
+  rolls back. `getIntakePromotionDecision`, `getPromotionDecision` and the native part of
+  `requestCandidatePromotion` have the same shape, but were only read, not tested.
+- The native part of `retryJob` loses nothing to a rollback, because it never tries to
+  write a denial: its role and scope checks answer 403 without an access record.
 
 | V1 command | Row whose source is checked |
 |---|---|
@@ -734,10 +752,32 @@ existing administration route. Legacy writes resume on their next transaction,
 and refused commands left nothing to undo. Jobs dead-lettered while the flag was
 active do not resume by themselves. List them by `LEGACY_INTAKE_WRITE_RETIRED` in
 the job error. Submit a dead-lettered batch again with a new idempotency key; it
-left no rows, and its items are not retryable. For a single case, the retry
-command accepts `FAILED`, `READY`, `NEEDS_REVIEW` or `AWAITING_ASSISTED_ENTRY`; a
-case still in `SUBMITTED` is not retryable and has no requeue command today. That
-recovery path is unfinished and must exist before any unit is activated.
+left no rows, and its items are not retryable.
+
+Queue a single case again with the existing retry command, once per case: Operator
+`POST /intake/{intake_id}/retry`, or `POST /api/v1/jobs/{job_id}/retries`. Both need the
+ordinary retry permission and an `Idempotency-Key`. The worker then starts again from the
+beginning.
+
+| Case stage | When the retry command accepts it |
+|---|---|
+| `FAILED`, `READY`, `NEEDS_REVIEW`, `AWAITING_ASSISTED_ENTRY` | As before |
+| `SUBMITTED`, `CHECKING_IDENTITY`, `CHECKING_SOURCE_POLICY`, `RETRIEVING`, `PARSING`, `MATCHING` | Only when the case has a durable job, that job names the same tenant and case, it ended as `FAILED`, and the recorded failure is not marked as not retryable |
+| Any other stage | Refused, whatever the job says |
+
+| Refusal | Result |
+|---|---|
+| The source is still cut over | 409 `LEGACY_INTAKE_WRITE_RETIRED` |
+| The flag owner is unusable | 503 `INTAKE_WRITE_POLICY_UNAVAILABLE`, or 503 `FEATURE_FLAG_STORE_UNAVAILABLE` from the Operator route when the database rejects the read |
+| The job is queued, running, succeeded, cancelled or partial | 409 `INTAKE_JOB_NOT_RETRYABLE` |
+| The failure is marked as not retryable | 409 `INTAKE_FAILURE_NOT_RETRYABLE` |
+| The job belongs to another tenant or case | Operator route 422 `INTAKE_JOB_BINDING_REQUIRED`; job route 404 |
+
+A refusal changes neither the case nor the job. The same key returns its first receipt, and
+of several keys sent together only one queues the job. Use the API for the unfinished
+stages: the Operator inbox offers retry only for `FAILED` cases, and the detail screen has
+not been tested for the others. The API path is tested on isolated PostgreSQL only.
+
 After target authority, section 5.2 applies instead and legacy writes must not be
 resumed this way.
 

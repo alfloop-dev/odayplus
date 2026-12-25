@@ -2911,3 +2911,216 @@ def test_declared_periods_are_read_as_fresh_before_and_stale_at_the_bound(canoni
     else:
         assert read == {inside: ("UNKNOWN", None), reached: ("UNKNOWN", None)}
         assert {item["freshness"]["reason_code"] for item in verdicts.values()} == {"SOURCE_FRESHNESS_POLICY_UNDEFINED"}
+
+
+# --- A refused read keeps its denial record ---
+#
+# These reads authorize inside their own SQL transaction and share its engine
+# with the durable audit log, as the production composition does.
+
+READ_FLAG = "assisted_intake_v1_read"
+FLAG_UNAVAILABLE = "FEATURE_FLAG_STORE_UNAVAILABLE"
+_READ_KEY = {"Idempotency-Key": "synthetic-denied-read-0001"}
+CANONICAL_READS = {
+    "detail": ("/{intake}", {}),
+    "evidence": ("/{intake}/processing-evidence?intake_version=1", {}),
+    "history": ("/{intake}/processing-history?intake_version=1", {}),
+    "parser-fields": ("/{intake}/parser-runs/{run}/fields?intake_version=1&parser_run_version=1", {}),
+    "submission-receipt": ("/submissions/receipt", _READ_KEY),
+    "assisted-receipt": ("/{intake}/assisted-entry-completions/receipt", _READ_KEY),
+    "list": ("", {}),
+}
+
+
+@pytest.fixture
+def audited_reads(canonical_graph, native_api, monkeypatch):
+    """The canonical GETs over one submitted Intake, and an auditor on its own connection."""
+    from shared.infrastructure.persistence.audit_log import DurableAuditLog
+    from tests.integration.test_assisted_listing_identity import independent_canonical_graph
+    from tests.integration.test_network_listing_mutation_atomicity import ObservesDenials
+
+    graph, ids, _, database = canonical_graph
+    client, caller, _ = native_api
+    created = client.post("/api/v1/canonical-intakes", json=command(), headers=_READ_KEY)
+    assert created.status_code == 201, created.text
+    intake_id = created.json()["intake_id"]
+    audit_log = client.app.state.audit_log = ObservesDenials(graph.engine)
+
+    def read(name):
+        path, headers = CANONICAL_READS[name]
+        return client.get("/api/v1/canonical-intakes" + path.format(intake=intake_id, run=uuid4()),
+                          headers={"x-correlation-id": "synthetic-denied-read", **headers})
+
+    with independent_canonical_graph(graph, database) as reopened:
+        reader = DurableAuditLog(reopened.engine)
+
+        def recorded(outcome="deny"):
+            return [event for event in reader.list_events(correlation_id="synthetic-denied-read")
+                    if event.event_type == "security.authorization" and event.outcome == outcome]
+
+        yield SimpleNamespace(graph=graph, ids=ids, caller=caller, read=read, recorded=recorded, intake_id=intake_id,
+                              audit_log=audit_log, admin=reopened, admin_audit=reader, verify=reader.verify_chain)
+
+
+def _business(case):
+    return {name: rows for name, rows in snapshot(case).items() if name not in {"documents", "delivery"}}
+
+
+def _damage_read_flag(case, monkeypatch, damage):
+    """Damage the read flag and return the refusal it must cause."""
+    from shared.infrastructure.persistence.feature_flags import COLLECTION, DOCUMENT
+
+    owner = case.graph.queue._flags
+    if damage == "corrupt":
+        raw, version = owner.store.get_versioned(COLLECTION, DOCUMENT)
+        raw["flags"][READ_FLAG]["bindings"] = None
+        assert owner.store.compare_and_put(COLLECTION, DOCUMENT, raw, expected_version=version) is not None
+    elif damage == "uninitialized":
+        case.graph.engine.execute("DELETE FROM durable_documents WHERE collection = ?", (COLLECTION,))
+    elif damage == "rejected":
+        original = owner.store.get_versioned
+
+        def rejected(collection, *args, **kwargs):
+            if collection == COLLECTION:
+                case.graph.engine.query_one("SELECT 1 / 0")
+            return original(collection, *args, **kwargs)
+
+        monkeypatch.setattr(owner.store, "get_versioned", rejected)
+    else:
+        _disable_read_flag(case)
+        return 403, "FEATURE_FLAG_DISABLED"
+    return 503, FLAG_UNAVAILABLE
+
+
+def _disable_read_flag(case):
+    case.admin.queue._flags.execute("disable", READ_FLAG, actor="synthetic-independent-admin",
+        correlation_id="synthetic-stop-native-read", audit_log=case.admin_audit)
+
+
+def _denied_once(case, response, expected, resource):
+    denials = case.recorded()
+    print(response.status_code, response.text, [(event.resource, event.metadata["reason"]) for event in denials])
+    assert (response.status_code, response.json()["detail"]) == expected
+    (denial,) = denials
+    assert denial.metadata["reason"] == expected[1] and denial.action == "view"
+    assert denial.resource == resource and denial.actor == case.ids["actor"]
+    assert denial.metadata["tenant_id"] == case.ids["tenant"]
+    assert case.audit_log.open_transactions == [False]
+    assert case.verify().ok
+
+
+@pytest.mark.parametrize("damage", ["corrupt", "uninitialized", "rejected", "disabled"])
+@pytest.mark.parametrize("name", list(CANONICAL_READS))
+def test_canonical_read_refused_by_its_flag_keeps_one_denial_record(
+    canonical_graph, audited_reads, monkeypatch, name, damage,
+):
+    expected = _damage_read_flag(audited_reads, monkeypatch, damage)
+    before = _business(canonical_graph)
+    response = audited_reads.read(name)
+    resource = ("listing_collection" if name in {"list", "submission-receipt"}
+                else f"intake/{audited_reads.intake_id}")
+    _denied_once(audited_reads, response, expected, resource)
+    assert _business(canonical_graph) == before
+
+
+@pytest.mark.parametrize("name", [name for name in CANONICAL_READS if name != "list"])
+def test_canonical_read_without_the_grant_keeps_one_denial_record(canonical_graph, audited_reads, name):
+    """The list projects scope in SQL, so a caller without the grant gets no row to refuse there."""
+    caller, ids = audited_reads.caller, audited_reads.ids
+    caller["principal"] = replace(caller["principal"],
+        scope=Scope(tenant_id=ids["tenant"], region_ids=frozenset({str(uuid4())})))
+    before = _business(canonical_graph)
+    response = audited_reads.read(name)
+    # The receipt names the Intake only after the collection check has passed.
+    _denied_once(audited_reads, response, (403, "SCOPE_DENIED"), f"intake/{audited_reads.intake_id}")
+    assert _business(canonical_graph) == before
+
+
+@pytest.mark.parametrize("name", ["list", "submission-receipt"])
+def test_canonical_row_refused_after_its_collection_was_allowed_keeps_one_denial_record(
+    canonical_graph, audited_reads, monkeypatch, name,
+):
+    """The flag is withdrawn between the collection check and the first row."""
+    owner = audited_reads.graph.queue._flags
+    is_enabled, reads = owner.is_enabled, []
+
+    def withdrawn_after_the_first_read(*args, **kwargs):
+        reads.append(args)
+        if len(reads) == 1:
+            return is_enabled(*args, **kwargs)
+        # The receipt already holds the flag row, so nobody can commit this change there.
+        return False
+
+    monkeypatch.setattr(owner, "is_enabled", withdrawn_after_the_first_read)
+    response = audited_reads.read(name)
+    assert len(reads) == 2
+    _denied_once(audited_reads, response, (403, "FEATURE_FLAG_DISABLED"), f"intake/{audited_reads.intake_id}")
+
+
+@pytest.mark.parametrize("name", [name for name in CANONICAL_READS if name != "parser-fields"])
+def test_allowed_canonical_read_keeps_its_access_records(audited_reads, name):
+    response = audited_reads.read(name)
+    assert response.status_code == 200, response.text
+    assert not audited_reads.recorded()
+    # One check per named resource; a collection adds one for itself.
+    rows = len(response.json()["items"]) if name == "list" else 1
+    assert len(audited_reads.recorded("allow")) == rows + (name in {"list", "submission-receipt"})
+
+
+def test_unwritable_canonical_read_denial_keeps_the_refusal_and_is_logged(
+    canonical_graph, native_api, audited_reads, monkeypatch, caplog,
+):
+    from tests.integration.test_network_listing_mutation_atomicity import RejectsDenials
+
+    native_api[0].app.state.audit_log = RejectsDenials(audited_reads.graph.engine)
+    expected = _damage_read_flag(audited_reads, monkeypatch, "corrupt")
+    response = audited_reads.read("detail")
+    assert (response.status_code, response.json()["detail"]) == expected
+    assert not audited_reads.recorded()
+    (logged,) = [row for row in caplog.records if "denial audit failed" in row.getMessage()]
+    assert logged.levelname == "ERROR" and logged.exc_info and FLAG_UNAVAILABLE in logged.getMessage()
+
+
+@pytest.mark.parametrize("name,denied", [("detail", False), ("detail", True), ("submission-receipt", False)])
+def test_canonical_read_and_flag_disable_finish_when_they_interleave(audited_reads, monkeypatch, name, denied):
+    """Flag administration locks the flag row, then the audit chain; a read must not hold them the other way.
+
+    A read whose snapshot is older than the change cannot establish the flag and is refused as unavailable.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    case, at_flag, row_held = audited_reads, Event(), Event()
+    if denied:
+        case.caller["principal"] = replace(case.caller["principal"], scope=Scope(
+            tenant_id=case.ids["tenant"], region_ids=frozenset({str(uuid4())})))
+    reader, owner = case.graph.queue._flags, case.admin.queue._flags
+    read_flag, put_flag = reader.is_enabled, owner.store.compare_and_put
+
+    def read_after_disable_holds_the_row(*args, **kwargs):
+        at_flag.set()
+        assert row_held.wait(30), "Synthetic disable coordination timed out"
+        return read_flag(*args, **kwargs)
+
+    def put_then_report(*args, **kwargs):
+        stored = put_flag(*args, **kwargs)
+        row_held.set()
+        return stored
+
+    monkeypatch.setattr(reader, "is_enabled", read_after_disable_holds_the_row)
+    monkeypatch.setattr(owner.store, "compare_and_put", put_then_report)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            pending = pool.submit(case.read, name)
+            # A caller outside the scope is denied before its flag is read.
+            if not denied:
+                assert at_flag.wait(30)
+            change = pool.submit(_disable_read_flag, case)
+            change.result(timeout=60)
+            response = pending.result(timeout=60)
+    finally:
+        row_held.set()
+    expected = (403, "SCOPE_DENIED") if denied else (503, FLAG_UNAVAILABLE)
+    _denied_once(case, response, expected, "listing_collection" if name == "submission-receipt"
+                 else f"intake/{case.intake_id}")
+    assert len(case.admin_audit.list_events(correlation_id="synthetic-stop-native-read")) == 1
