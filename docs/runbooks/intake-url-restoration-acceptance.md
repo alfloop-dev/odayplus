@@ -65,25 +65,77 @@ Run the focused React suite:
 npm run test --workspace=@oday-plus/web -- features/operator/network/intake
 ```
 
-Run the supplemental three-width browser proof on unused loopback ports:
+The supplemental three-width browser proof needs the repository `.venv`,
+`npm ci`, an installed Playwright Chromium, a disposable PostGIS server on
+loopback and a compiled web build. Three `next dev` servers would share one
+`.next`, so this suite always runs `next start`.
+
+Start the scratch database server. The container name, port and password are
+local synthetic values:
 
 ```sh
-OPSBOARD_PORT=35402 ODP_API_PORT=35401 \
-  ODP_API_BASE_URL=http://127.0.0.1:35401 \
+docker run -d --name intake-url-pg \
+  -e POSTGRES_USER=synthetic_browser \
+  -e POSTGRES_PASSWORD=synthetic-browser-disposable-only \
+  -e POSTGRES_DB=odp_score_browser_admin \
+  -p 127.0.0.1:25432:5432 postgis/postgis:16-3.5
+until docker exec intake-url-pg pg_isready -h 127.0.0.1 -U synthetic_browser; do sleep 1; done
+```
+
+Build the web workspace with the synthetic E2E environment. Rebuild it after
+any web source change, because the browser command does not:
+
+```sh
+ODP_DATA_BINDING_MODE=fixture ODP_DEPLOY_ENV=e2e ODP_E2E_MODE=true ODP_PRODUCT_MODE=poc \
+  NEXT_PUBLIC_ODP_DATA_BINDING_MODE=fixture NEXT_PUBLIC_ODP_DEPLOY_ENV=e2e \
+  NEXT_PUBLIC_ODP_E2E_MODE=true NEXT_PUBLIC_ODP_PRODUCT_MODE=poc \
+  npm run build --workspace=@oday-plus/web
+```
+
+Run the three widths:
+
+```sh
+ODP_INTAKE_URL_ADMIN_DATABASE_URL=postgresql://synthetic_browser:synthetic-browser-disposable-only@127.0.0.1:25432/odp_score_browser_admin \
+  OPSBOARD_PORT=25500 ODP_API_PORT=25600 \
   npx playwright test --config tests/visual/operator-intake-url.config.ts
 ```
 
-For compiled runtime proof, build the web workspace with the same explicit
-synthetic E2E environment as the config and set `ODP_INTAKE_URL_COMPILED=1`
-on the browser command. This starts `next start` rather than the development
-compiler. It does not deploy the artifact. Scroll assertions include the
-existing sticky-header `scroll-padding-top` and the container's maximum
-scroll range; the target must remain fully visible.
+| Variable | Meaning |
+| --- | --- |
+| `ODP_INTAKE_URL_ADMIN_DATABASE_URL` | Required, also for `--list`. Loopback only; the role must be able to create and drop databases. |
+| `ODP_API_PORT`, `OPSBOARD_PORT` | Base ports. The widths use base + 1 to + 3; the base port itself is used only by `operator-score-provenance.config.ts`. |
+| `ODP_SCORE_BROWSER_CONTROL_KEY` | Optional. Key for the synthetic case endpoint; defaults to the shared local value. |
+| `INTAKE_URL_EVIDENCE_DIR` | Optional. Directory for the screenshots and JSON of a completed width. |
+
+The cases come from the existing synthetic PostgreSQL source
+(`tests/support/intake_score_browser_server.py`), not from the retired
+`network-listings/intake/submit` endpoint. That source has one fixed tenant and
+no reset. Each width therefore owns a database, API and web server, and holds
+exactly three cases: `possible-match` (the `NEEDS_REVIEW` case under test),
+`assisted-entry-only` and `revision`. Request headers and the session role use
+the tenant and submitter returned with those cases.
+
+Every start drops and recreates the databases named
+`odp_score_browser_intake_url_<ODP_API_PORT>_*`, so earlier runs leave no data
+behind. Use different ports for concurrent runs. If an interrupted run leaves
+its servers alive, the next start reports the port as already used; stop those
+servers first. Remove the scratch server with `docker rm -f intake-url-pg`.
+
+`operator-score-provenance.config.ts` takes the same command and variables. It
+adds the product API and web pair on the base ports, because the provenance
+case reads as `tenant-a`, which the synthetic source does not have.
+
+The cases have no HeatZone and one source each. The links therefore carry an
+explicit empty `heatZoneId`, and the three-row check clears the source filter
+and restores it before sharing. Scroll assertions include the existing
+sticky-header `scroll-padding-top` and the container's maximum scroll range;
+the target must remain fully visible.
 
 This suite uses the actual Next UI and FastAPI intake routes with explicitly
-synthetic submissions and test principals. It verifies navigation at 1440,
-1024, and 390 pixels, including a fresh browser context. It uses one worker
-and zero retries and does not replace the fixed acceptance inventory.
+synthetic cases and test principals. It verifies navigation at 1440, 1024, and
+390 pixels, including a fresh browser context. It uses one worker and zero
+retries and does not replace the fixed acceptance inventory. No CI workflow
+runs it.
 
 Local navigation evidence is not six real-role UAT, independent VDC-005
 approval, complete 40-screen visual signoff, or release authority. Formal
