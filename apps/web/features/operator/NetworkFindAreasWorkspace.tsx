@@ -3022,6 +3022,7 @@ export function NetworkFindAreasWorkspace({
             <OperatorDataUnavailableGate
               detail={activeTabGateDetail}
               failure={activeTabGateFailure}
+              headingLevel={3}
               onRetry={() => window.location.reload()}
               status={activeTabGateState}
             />
@@ -3138,6 +3139,7 @@ export function NetworkFindAreasWorkspace({
         ) : findAreasTargetGate ? (
           <OperatorDataUnavailableGate
             failure={findAreasTargetGate.failure}
+            headingLevel={3}
             loadingDetail={findAreasTargetGate.loadingDetail}
             onRetry={findAreasTargetGate.retry ? () => window.location.reload() : undefined}
             status={findAreasTargetGate.status}

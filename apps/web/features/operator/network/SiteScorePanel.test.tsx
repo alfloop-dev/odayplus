@@ -127,6 +127,14 @@ describe("SiteScorePanel W13 readback", () => {
     expect(container).not.toHaveTextContent(CANDIDATE_ID);
   });
 
+  it("puts the reason headings directly under the tab heading level", () => {
+    render(<SiteScorePanel candidates={[]} scorecards={[baseCard()]} fallbackRows={[]} />);
+    for (const name of ["支持原因", "主要風險"]) {
+      expect(screen.getByRole("heading", { level: 3, name })).toBeInTheDocument();
+    }
+    expect(screen.queryAllByRole("heading", { level: 4 })).toHaveLength(0);
+  });
+
   it("renders per-field missing data reasons and censored base payback cleanly", () => {
     const card = baseCard({
       recommendation: "INVESTIGATE",
