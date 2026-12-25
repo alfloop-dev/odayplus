@@ -1883,12 +1883,26 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
         # limit and exits 0, and reading that as "no progress" never paused
         # the lane, so the task was relaunched into the same banner every few
         # minutes.
+        # A finalize run needs the same look at its log: its card was already
+        # approved when it was dispatched, so "lifecycle_complete" says nothing
+        # about what the run did. The fingerprint may read the remote head, so
+        # it is compared only once a banner was found.
         if runner_succeeded:
+            approved_throughout = all(
+                str(task.get("status") or "").strip().lower() == "review_approved"
+                for task in (dispatched_task, current_task)
+            )
             failure_reason = (
                 detect_zero_exit_provider_quota_banner(config, worker)
-                if success_outcome == "no_progress"
+                if success_outcome == "no_progress" or approved_throughout
                 else None
             )
+            if (
+                failure_reason
+                and success_outcome != "no_progress"
+                and task_progress_fingerprint(dispatched_task) != task_progress_fingerprint(current_task)
+            ):
+                failure_reason = None
         else:
             failure_reason = detect_worker_failure(worker)
         if failure_reason and worker.get("status") != "failed":
