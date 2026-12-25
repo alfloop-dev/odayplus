@@ -425,6 +425,38 @@ def test_upload_allowlist_excludes_raw_gcloud_dumps_and_wildcards(
     assert len(allowlisted) == len(set(allowlisted)), "duplicate entries in the upload allowlist"
 
 
+@pytest.mark.parametrize("workflow", DEPLOY_WORKFLOWS, ids=str)
+def test_upload_allowlist_carries_the_dev_acceptance_prerequisite_counts(
+    workflow: DeployWorkflow,
+) -> None:
+    """The Dev counts receipt must outlive the runner; its raw log read must not.
+
+    The path is pinned literally because the writer can land after this entry:
+    until it does the file is absent, which `if-no-files-found: ignore` allows.
+    Once the deploy script names the receipt, it has to be this same file.
+    """
+
+    job_report_dir = _job_report_dir()
+    allowlisted = _allowlisted_paths(workflow)
+    receipt = ".odp_data/deployment/cloud-run-jobs/acceptance-prerequisite-counts.json"
+
+    assert allowlisted.count(receipt) == 1, (
+        f"{workflow.workflow_name} does not upload {receipt}; it is lost with the runner"
+    )
+    written = re.findall(
+        r'local report="\$\{JOB_REPORT_DIR\}/(acceptance-[^"]+)"', _deploy_script_text()
+    )
+    assert {f"{job_report_dir}/{name}" for name in written} <= {receipt}
+
+    # Raw gcloud output beside the receipt stays on the runner.
+    raw_dumps = {
+        f"{job_report_dir}/{kind}{suffix}"
+        for kind in _captured_job_kinds()
+        for suffix in UNREDACTED_RECEIPT_SUFFIXES
+    } | {f"{job_report_dir}/acceptance-prerequisite-logs.json"}
+    assert not raw_dumps & set(allowlisted)
+
+
 def test_no_workflow_globs_into_the_deployment_report_directory() -> None:
     """The defect is a pattern, not two files: catch the next copy of it.
 
