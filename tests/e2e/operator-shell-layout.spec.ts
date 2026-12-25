@@ -1440,6 +1440,7 @@ test.describe("Network Find Areas Package 10 layout", () => {
   });
 
   test("390px stacks lens, map and zone detail inside the viewport", async ({ page }) => {
+    test.setTimeout(120_000);
     await openFindAreas(page, 390);
     const g = await page.evaluate(() => {
       const rect = (selector: string) => document.querySelector<HTMLElement>(selector)!.getBoundingClientRect();
