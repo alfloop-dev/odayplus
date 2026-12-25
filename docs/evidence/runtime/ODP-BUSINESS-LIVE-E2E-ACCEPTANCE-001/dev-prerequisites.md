@@ -263,6 +263,27 @@ DEV-9 只加入唯讀計數與讀回，並以本機隔離 PostgreSQL 測試。�
 
 沒有執行六組流程、建立 Dev 帳號、寫入 Dev、部署或觸發 workflow，也沒有修改產品程式。對 Dev 只送出 S4 的未登入讀取。第 6 節只是方案，尚未實作。六組實跑、收據獨審與具名業務驗收仍屬原卡。
 
+## 8. DEV-9 的測試結果
+
+環境：本機隔離的 PostGIS 16 容器，程式基準 `441fef2f7d7ef34c01a6be612f597ebbfaeaab37`。沒有連線 Dev，也沒有觸發部署。
+
+| 範圍 | 通過 | 失敗 | 略過 |
+| --- | --- | --- | --- |
+| 修改的兩個測試檔，加上部署 workflow、收據、egress 讀回測試 | 1253 | 0 | 0 |
+| 其中本卡新增的計數測試（含 PostgreSQL 案例） | 32 | 0 | 0 |
+| 其他會使用部署腳本或入口程式的部署、發布、契約測試 | 1902 | 12 | 22 |
+| `test_dev_smoke_provisioning.py`、`test_audit_backlog_protection.py` | 417 | 1 | 0 |
+| `test_native_matching_case_command_postgresql.py` | 3 | 96（含 94 項準備階段錯誤） | 0 |
+
+失敗都發生在主機負載偏高時：
+
+- 部署類 12 項：11 項是子程序逾時，重跑全部通過。另 1 項（`test_the_stage_passes_on_the_real_api_and_worker_with_external_fetch_retired`）的期限只有 0.05 秒，在未修改的基準上也會失敗；負載下降後，本分支與基準交錯各跑 4 次都通過。
+- `test_actual_publisher_process_bootstraps_and_delivers_only_audits`：30 秒逾時，之後本分支與基準各重跑 2 次都通過。
+- `test_native_matching_case_command_postgresql.py`：大多是 `NATIVE_…_DEADLINE_EXPIRED` 之類的期限錯誤。抽 5 項在同樣負載下比較，基準 2 通過 3 錯誤，本分支 3 通過 2 錯誤。**這個檔案沒有在本機完整通過，以同版 CI 的結果為準。**
+- 22 項略過都在 `test_conditional_oidc_deployment.py`，是原有的條件略過，與本卡無關。
+
+新增測試涵蓋：兩租戶都有管理員、只有一方有、有受邀帳號、完全沒有資料；交易內寫入被 PostgreSQL 拒絕（`ReadOnlySqlTransaction`）；連線失敗、缺表、查詢逾時、等待鎖定逾時、列級安全限制都標為 `unknown`；非 `dev` 環境不連線也不輸出；收據讀回失敗時，部署的成功與回復流程都不變。
+
 ## 附錄 A：離線重現腳本
 
 需要 Docker、Python 3.12 與專案相依套件。在 repo 根目錄執行；只能指向可丟棄的 PostgreSQL，腳本會重建 `dev8_main` 與 `dev8_control` 兩個資料庫。
