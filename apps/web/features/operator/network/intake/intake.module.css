@@ -32,8 +32,9 @@
 
 .inboxPaginationControls {
   display: flex;
-  flex: 0 1 320px;
-  width: 320px;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  min-width: min(320px, 100%);
   align-items: center;
   gap: 8px;
   max-width: 100%;
@@ -467,7 +468,13 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-  margin: 8px 0;
+  padding: 7px 14px;
+}
+
+.queue > p,
+.queue > .warnNote {
+  margin: 0;
+  padding: 7px 14px;
 }
 
 .inboxFilterSearch {
@@ -609,8 +616,16 @@
 /* --- detail dialog --- */
 .metaGrid {
   display: grid;
-  grid-template-columns: repeat(5, 1fr);
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 8px;
+}
+
+.metaGrid > div {
+  background: #ffffff;
+  border: 1px solid #e9edf4;
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+  padding: 7px 10px;
 }
 
 .metaCaption {
@@ -724,11 +739,26 @@
   border: 1px solid #eef1f6;
   border-radius: 10px;
   overflow: hidden;
+  padding: 8px 12px;
+}
+
+/* Strips with their own background or rule still reach the edges of the box. */
+.sectionBox > .sectionHead,
+.sectionBox > .srSummary,
+.sectionBox > .riskSummaryText,
+.sectionBox > .checkboxRow,
+.sectionBox .summaryRow {
+  margin-left: -12px;
+  margin-right: -12px;
+}
+
+.sectionBox > .sectionHead:first-child {
+  margin-top: -8px;
 }
 
 .sectionHead {
   background: #f8fafd;
-  padding: 7px 10px;
+  padding: 7px 12px;
   font-size: 9.5px;
   font-weight: 700;
   color: #5a6478;
@@ -1287,7 +1317,7 @@
  */
 @media (max-width: 1024px) {
   .metaGrid {
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 
   .fieldsGrid {
@@ -1314,7 +1344,7 @@
     display: none;
   }
   .metaGrid {
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   .grid2 {

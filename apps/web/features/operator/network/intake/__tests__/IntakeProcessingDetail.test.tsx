@@ -1526,6 +1526,12 @@ async function chooseInitialRecipient() {
   fireEvent.change(screen.getByTestId("native-assign-reason"), { target: { value: "Human entered routing reason" } });
 }
 
+// The buttons of a pending command are on screen, disabled, until its request has settled; a click before that is lost.
+async function clickOnceEnabled(name: string) {
+  await waitFor(() => expect(screen.getByRole("button", { name })).toBeEnabled());
+  fireEvent.click(screen.getByRole("button", { name }));
+}
+
 describe("native inline initial assignment in the original Detail and command owner", () => {
   beforeEach(() => window.sessionStorage.clear());
   it("uses the finalized directory, explicit role pair/reason and recorded schedule without a dialog", async () => {
@@ -1569,26 +1575,30 @@ describe("native inline initial assignment in the original Detail and command ow
   });
 
   it("retains only one closed reference after lost PUT, GET absence/denial cannot replace it, and retry reuses the packet", async () => {
+    let losePut!: () => void;
     const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(nativeJson(initialNativeTargets()))
-      .mockRejectedValueOnce(new TypeError("lost PUT response"))
+      .mockImplementationOnce(() => new Promise((_, reject) => { losePut = () => reject(new TypeError("lost PUT response")); }))
       .mockResolvedValueOnce(nativeJson({ observation: "NOT_OBSERVED", observed_at: "2026-10-15T10:00:00Z" }))
       .mockResolvedValueOnce(nativeJson({ detail: "revoked" }, 403))
       .mockResolvedValueOnce(nativeJson(initialNativeReceipt()));
     const context = { ...nativeContext(fetchImpl), receiptOwner: { subject: nativeId(14), tenantId: nativeId(10), roleId: "expansion-manager" } };
     render(nativeAssignmentView(unassignedNative(), context));
     await chooseInitialRecipient(); fireEvent.click(screen.getByTestId("native-assign-submit"));
-    await screen.findByRole("button", { name: "重試原操作" });
+    expect(await screen.findByRole("button", { name: "重試原操作" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "查詢原操作回執" })).toBeDisabled();
+    await waitFor(() => expect(losePut).toBeDefined());
+    losePut();
     const saved = window.sessionStorage.getItem(window.sessionStorage.key(0)!)!;
     expect(JSON.parse(saved)).toMatchObject({ kind: "workflow", action: "assign", resourceId: nativeId(1), expectedVersion: 3,
       assignmentId: nativeId(61), assignmentVersion: 7 });
     expect(saved).not.toContain("Human entered"); expect(saved).not.toContain("staff-secondary"); expect(saved).not.toContain(nativeId(13));
-    fireEvent.click(screen.getByRole("button", { name: "查詢原操作回執" }));
+    await clickOnceEnabled("查詢原操作回執");
     await screen.findByText(/這次查詢尚未觀察到原回執/);
-    fireEvent.click(screen.getByRole("button", { name: "查詢原操作回執" }));
+    await clickOnceEnabled("查詢原操作回執");
     await screen.findByText(/上次嘗試未取得可驗證回執/);
     expect(window.sessionStorage.getItem(window.sessionStorage.key(0)!)).toBe(saved);
     expect(screen.getByTestId("native-assign-submit")).toBeDisabled();
-    fireEvent.click(screen.getByRole("button", { name: "重試原操作" }));
+    await clickOnceEnabled("重試原操作");
     await screen.findByTestId("native-workflow-receipt");
     const writes = fetchImpl.mock.calls.filter(([, init]) => init?.method === "PUT");
     expect(writes).toHaveLength(2); expect(writes[0]![1]?.body).toBe(writes[1]![1]?.body);

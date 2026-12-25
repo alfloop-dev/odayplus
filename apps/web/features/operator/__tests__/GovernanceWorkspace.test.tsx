@@ -315,12 +315,17 @@ describe("GovernanceWorkspace high-risk failures", () => {
 
   it("does not report an offline fixture decision as a confirmed API write", async () => {
     vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "false");
-    stubAuthenticatedFetch(vi.fn().mockRejectedValue(new Error("Explicit offline test transport")));
+    let failSnapshot!: (error: Error) => void;
+    const firstSnapshot = new Promise<Response>((_resolve, reject) => { failSnapshot = reject; });
+    stubAuthenticatedFetch(vi.fn(() => firstSnapshot));
     const onApprove = vi.fn();
     const onDecisionConfirmed = vi.fn();
     render(<GovernanceWorkspace roleId="ops-lead" callbacks={{ onApprove }} onDecisionConfirmed={onDecisionConfirmed} />);
+    // Fixture rows render before the first snapshot settles; decision controls do not.
     await screen.findByRole("heading", { name: "Close escalated service issue" });
-    fireEvent.click(screen.getByRole("button", { name: "核准" }));
+    expect(screen.queryByRole("button", { name: "核准" })).not.toBeInTheDocument();
+    failSnapshot(new Error("Explicit offline test transport"));
+    fireEvent.click(await screen.findByRole("button", { name: "核准" }));
     await waitFor(() => expect(onApprove).toHaveBeenCalledTimes(1));
     expect(onDecisionConfirmed).not.toHaveBeenCalled();
   });
