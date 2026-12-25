@@ -41,6 +41,11 @@ ORCHESTRATOR_TEST_STEP = "Test orchestrator and infrastructure code"
 SHARD_VERIFY_STEP = "Verify every orchestrator shard succeeded"
 GOVERNANCE_SHARD_CONDITION = "matrix.shard == 'rest'"
 SANDBOX_STEP = "Install sandbox dependency"
+# The one shard that drives a real browser, and the one step it alone runs.
+CHROMIUM_SHARD_CONDITION = "matrix.shard == 'visual-audit-capture'"
+CHROMIUM_STEP = "Install Chromium for the visual audit capture suite"
+CHROMIUM_INSTALL_COMMAND = "npx playwright install --with-deps chromium"
+VISUAL_AUDIT_CAPTURE_FILE = "tests/e2e/test_visual_audit_capture.py"
 # The former single step was
 #   uv run pytest -m "not requires_live_env" .orchestrator delivery_toolchain \
 #     scripts tests/tooling infra tests/e2e/test_acceptance_coverage.py
@@ -55,6 +60,7 @@ ORCHESTRATOR_SELECTION = (
     "tests/e2e/test_acceptance_coverage.py",
     "tests/e2e/test_live_business_journeys.py",
     "tests/e2e/test_live_journey_evidence_coverage.py",
+    VISUAL_AUDIT_CAPTURE_FILE,
 )
 MAX_SHARD_TIMEOUT_MINUTES = 15
 MATRIX_REFERENCE = re.compile(r"\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}")
@@ -168,13 +174,64 @@ def test_every_shard_keeps_the_former_runner_contract(ci_workflow: dict[str, Any
     for name in (SANDBOX_STEP, ORCHESTRATOR_TEST_STEP):
         assert _named_step(job, name).get("continue-on-error", False) is False
     # Repository-wide checks read the tree rather than a test file, so one
-    # existing shard owns them and no other condition is accepted.
-    conditions = {step.get("if") for step in job["steps"] if "if" in step}
+    # existing shard owns them. The Chromium install is the single exception:
+    # that exact step, for that exact shard. No other condition is accepted.
+    browser_steps = [step for step in job["steps"] if step.get("name") == CHROMIUM_STEP]
+    assert browser_steps == [
+        {"name": CHROMIUM_STEP, "if": CHROMIUM_SHARD_CONDITION, "run": CHROMIUM_INSTALL_COMMAND}
+    ]
+    assert orchestrator_shard_argvs(jobs).get(CHROMIUM_SHARD_CONDITION.split("'")[1]) == [
+        *MARKER_FILTER, VISUAL_AUDIT_CAPTURE_FILE,
+    ]
+    order = [step.get("name") for step in job["steps"]]
+    assert order.index("Install dependencies") < order.index(CHROMIUM_STEP) < order.index(ORCHESTRATOR_TEST_STEP)
+    conditions = {step.get("if") for step in job["steps"] if "if" in step and step.get("name") != CHROMIUM_STEP}
     assert conditions == {GOVERNANCE_SHARD_CONDITION}
     assert GOVERNANCE_SHARD_CONDITION.split("'")[1] in shards
     governed = [step.get("name") for step in job["steps"] if step.get("if") == GOVERNANCE_SHARD_CONDITION]
     assert "Enforce product and development code boundaries" in governed
     assert "Lint orchestrator and infrastructure code" in governed
+
+
+@pytest.mark.parametrize("damage", [
+    "install dropped", "install moved to another shard", "install unconditional", "install softened",
+    "install replaced", "install repeated", "install after the tests",
+    "browser condition on another step", "unknown condition on another step", "test step conditional",
+    "capture file moved to another shard",
+])
+def test_runner_contract_rejects_any_other_condition(ci_workflow: dict[str, Any], damage: str) -> None:
+    """Only the Chromium step may carry the browser shard's condition, exactly as written."""
+    workflow = deepcopy(ci_workflow)
+    job = workflow["jobs"][ORCHESTRATOR_SHARD_JOB]
+    steps = job["steps"]
+    install = _named_step(job, CHROMIUM_STEP)
+    if damage == "install dropped":
+        steps.remove(install)
+    elif damage == "install moved to another shard":
+        install["if"] = GOVERNANCE_SHARD_CONDITION
+    elif damage == "install unconditional":
+        install.pop("if")
+    elif damage == "install softened":
+        install["continue-on-error"] = True
+    elif damage == "install replaced":
+        install["run"] = f"echo {CHROMIUM_INSTALL_COMMAND}"
+    elif damage == "install repeated":
+        steps.insert(steps.index(install), deepcopy(install))
+    elif damage == "install after the tests":
+        steps.remove(install)
+        steps.append(install)
+    elif damage == "browser condition on another step":
+        _named_step(job, "Lint orchestrator and infrastructure code")["if"] = CHROMIUM_SHARD_CONDITION
+    elif damage == "unknown condition on another step":
+        _named_step(job, "Check config wiring")["if"] = "matrix.shard == 'tooling'"
+    elif damage == "test step conditional":
+        _named_step(job, ORCHESTRATOR_TEST_STEP)["if"] = CHROMIUM_SHARD_CONDITION
+    else:
+        for entry in job["strategy"]["matrix"]["include"]:
+            if entry["shard"] == "visual-audit-capture":
+                entry["shard"] = "browser"
+    with pytest.raises(AssertionError):
+        test_every_shard_keeps_the_former_runner_contract(workflow)
 
 
 def test_every_shard_keeps_the_live_environment_filter(ci_workflow: dict[str, Any]) -> None:
@@ -280,6 +337,7 @@ def test_the_largest_files_run_alone(ci_workflow: dict[str, Any], synthetic_sele
         "scripts/test_ai_status.py",
         "tests/e2e/test_live_business_journeys.py",
         "tests/e2e/test_live_journey_evidence_coverage.py",
+        VISUAL_AUDIT_CAPTURE_FILE,
     ):
         assert path in alone, f"{path} must have a shard of its own"
 

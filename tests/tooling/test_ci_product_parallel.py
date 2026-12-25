@@ -42,6 +42,7 @@ from tests.tooling.test_ci_orchestrator_parallel import (
     ORCHESTRATOR_CHECK,
     ORCHESTRATOR_SHARD_JOB,
     ORCHESTRATOR_TEST_STEP,
+    VISUAL_AUDIT_CAPTURE_FILE,
     orchestrator_shard_argvs,
 )
 
@@ -170,6 +171,7 @@ PRODUCT_UNIT_COMMAND = (
     " --ignore=tests/security --ignore=tests/e2e/test_acceptance_coverage.py"
     " --ignore=tests/e2e/test_live_business_journeys.py"
     " --ignore=tests/e2e/test_live_journey_evidence_coverage.py"
+    " --ignore=tests/e2e/test_visual_audit_capture.py"
     " tests modules apps shared models -n auto"
 )
 RECEIPT_UNIT_FILE = "tests/e2e/test_acceptance_coverage.py"
@@ -177,7 +179,9 @@ LIVE_JOURNEY_UNIT_FILES = (
     "tests/e2e/test_live_business_journeys.py",
     "tests/e2e/test_live_journey_evidence_coverage.py",
 )
-ORCHESTRATOR_E2E_UNIT_FILES = (RECEIPT_UNIT_FILE, *LIVE_JOURNEY_UNIT_FILES)
+# E2E files the orchestrator shards own alone, one shard each.
+SHARD_OWNED_E2E_FILES = (*LIVE_JOURNEY_UNIT_FILES, VISUAL_AUDIT_CAPTURE_FILE)
+ORCHESTRATOR_E2E_UNIT_FILES = (RECEIPT_UNIT_FILE, *SHARD_OWNED_E2E_FILES)
 SECURITY_UNIT_FILE = "tests/security/test_security_unit.py"
 # The required product-security lane runs `make security`; this is the one
 # pytest line of that existing Makefile recipe, matched verbatim (no marker
@@ -199,7 +203,7 @@ SYNTHETIC_SELECTION_TREE = (
     "tests/tooling/test_tooling_unit.py",
     "infra/test_infra_unit.py",
     RECEIPT_UNIT_FILE,
-    *LIVE_JOURNEY_UNIT_FILES,
+    *SHARD_OWNED_E2E_FILES,
     "tests/e2e/test_other_e2e_unit.py",
     SECURITY_UNIT_FILE,
     "tests/unit/test_product_unit.py",
@@ -453,6 +457,12 @@ def test_receipt_unit_file_has_one_owner_in_tooling_and_mixed_scope(
             id="tooling-only",
         ),
         pytest.param(
+            ["delivery_toolchain/e2e/capture_visual_audit.mjs", VISUAL_AUDIT_CAPTURE_FILE],
+            "development_tooling",
+            False,
+            id="visual-capture-tooling-only",
+        ),
+        pytest.param(
             ["modules/opsboard/application/governance.py"],
             "product_or_mixed",
             True,
@@ -466,7 +476,7 @@ def test_receipt_unit_file_has_one_owner_in_tooling_and_mixed_scope(
         ),
     ],
 )
-def test_live_journey_suites_run_once_and_block_required_check_in_every_scope(
+def test_shard_owned_e2e_suites_run_once_and_block_required_check_in_every_scope(
     ci_workflow: dict[str, Any],
     tmp_path: Path,
     paths: list[str],
@@ -483,7 +493,7 @@ def test_live_journey_suites_run_once_and_block_required_check_in_every_scope(
     product_condition = str(jobs["product-lint-unit"].get("if", ""))
     assert (expected_scope != "development_tooling") is product_runs
     assert "needs.change-scope.outputs.scope != 'development_tooling'" in product_condition
-    for target in LIVE_JOURNEY_UNIT_FILES:
+    for target in SHARD_OWNED_E2E_FILES:
         owners = [shard for shard, files in shards.items() if target in files]
         assert len(owners) == 1, (target, owners)
         assert target in selected["orchestrator"]
@@ -529,6 +539,8 @@ def test_security_files_have_one_required_owner_and_no_omission(
         ("product-repeats", LIVE_JOURNEY_UNIT_FILES[0]),
         ("tooling-omits", LIVE_JOURNEY_UNIT_FILES[1]),
         ("product-repeats", LIVE_JOURNEY_UNIT_FILES[1]),
+        ("tooling-omits", VISUAL_AUDIT_CAPTURE_FILE),
+        ("product-repeats", VISUAL_AUDIT_CAPTURE_FILE),
     ],
 )
 def test_receipt_unit_selection_rejects_omission_or_duplicate_run(
