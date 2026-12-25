@@ -625,7 +625,7 @@ export function AssistedIntakeSection({
     if (result.ok) {
       retryKeys.current.delete(intent);
       applyRecord(result.value, "receipt");
-      setToast(`收件 ${intakeId} 已重試 — 先前送件內容、原始證據與人工修正已保留`);
+      setToast(`收件 ${intakeId} 已重試 — 將重新擷取並解析；完成後請重新核對人工修正`);
     } else {
       setActionError(result.error);
     }

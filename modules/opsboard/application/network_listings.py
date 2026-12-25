@@ -44,7 +44,7 @@ from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import wraps
-from typing import Any, Protocol
+from typing import Any, NamedTuple, Protocol
 
 from modules.external_data.application.assisted_intake import missing_assisted_entry_fields
 from modules.listing.application.intake_authorization import (
@@ -76,6 +76,9 @@ _CUT_OVER_FLAG = "assisted_intake_v1_write"
 _UNFINISHED_JOB_STAGES = frozenset({
     "SUBMITTED", "CHECKING_IDENTITY", "CHECKING_SOURCE_POLICY", "RETRIEVING", "PARSING", "MATCHING",
 })
+
+# Bound values per statement when a reader loads many linked jobs together.
+_JOB_READ_BATCH = 500
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -256,6 +259,17 @@ class NetworkListingNotFound(RuntimeError):
 
 class NetworkListingConflict(RuntimeError):
     """Raised when a requested mutation conflicts with current state."""
+
+
+class RetryState(NamedTuple):
+    """What a reader may know about retrying one case; None is "could not be read"."""
+
+    available: bool | None  # Whether ``retry_intake`` would take the case now.
+    failed: bool | None  # Whether it failed, by its record, stage or own job, and that job has not succeeded since.
+
+
+def _recorded_failure(intake: dict[str, Any]) -> bool:
+    return intake.get("failure") is not None or intake.get("stage") == "FAILED"
 
 
 class NetworkListingWriteRetired(NetworkListingConflict):
@@ -2799,7 +2813,7 @@ class NetworkListingService:
         raise NetworkListingNotFound(f"assisted intake record {intake_id} not found")
 
     def read_intakes(self, intake_id: str | None = None, *, selected_heat_zone_id: str | None = None,
-                     tenant_id: str | None = None) -> tuple[list[dict[str, Any]], Callable[..., dict[str, bool | None]]]:
+                     tenant_id: str | None = None) -> tuple[list[dict[str, Any]], Callable[..., dict[str, RetryState]]]:
         """One case or the list, with ``retry_availability`` of the same read.
 
         The live composition loads the whole tenant for every call to this
@@ -2809,12 +2823,23 @@ class NetworkListingService:
                 else self.list_intakes(selected_heat_zone_id, tenant_id=tenant_id))
         return rows, self.retry_availability
 
-    def _retryable_job(self, intake: dict[str, Any], tenant_id: str, job_queue: Any) -> Any | None:
+    @staticmethod
+    def _linked_job(intake: dict[str, Any], tenant_id: str, read_job: Callable[[str], Any]) -> Any:
+        """The recorded job of a case, refused unless the job names the same case and tenant."""
+        job = read_job(intake["jobId"])
+        if (job is None or job.payload.get("tenant_id") != tenant_id
+                or job.payload.get("intake_id") != intake["id"]):
+            raise NetworkListingPolicyError("INTAKE_JOB_BINDING_REQUIRED")
+        return job
+
+    def _retryable_job(self, intake: dict[str, Any], tenant_id: str, job_queue: Any,
+                       read_job: Callable[[str], Any] | None = None) -> Any | None:
         """The one rule for which case ``retry_intake`` takes; every refusal is raised.
 
         Returns the job to replay, or None for a case that has none and is
         processed again in place. It writes nothing and takes no lock, so
-        ``retry_availability`` asks the same question for the readers.
+        ``retry_availability`` asks the same question for the readers, with
+        ``read_job`` answering from the jobs it has already read together.
         """
         prepare_async = getattr(self._intakes, "prepare_async_submission", None)
         intake_id = intake["id"]
@@ -2833,10 +2858,7 @@ class NetworkListingService:
             from shared.jobs.queue import JobStatus
 
             prepare_async(job_queue)
-            job = job_queue.get(intake["jobId"])
-            if (job is None or job.payload.get("tenant_id") != tenant_id
-                    or job.payload.get("intake_id") != intake_id):
-                raise NetworkListingPolicyError("INTAKE_JOB_BINDING_REQUIRED")
+            job = self._linked_job(intake, tenant_id, read_job or job_queue.get)
             if job.status != JobStatus.FAILED and (unfinished or job.status != JobStatus.PARTIAL):
                 raise NetworkListingConflict("INTAKE_JOB_NOT_RETRYABLE")
             if (intake.get("failure") or {}).get("retryable") is False:
@@ -2853,28 +2875,79 @@ class NetworkListingService:
             raise IntakeWorkflowUnavailable("Canonical retry requires its linked durable retrieval job")
         return None
 
-    def retry_availability(self, intakes: list[dict[str, Any]], *, tenant_id: str,
-                           job_queue: Any | None = None) -> dict[str, bool | None]:
-        """Say for each given case whether ``retry_intake`` has a failed job of it to replay.
+    def _read_linked_jobs(self, intakes: list[dict[str, Any]], job_queue: Any) -> Callable[[str], Any]:
+        """Read every linked job together; the returned reader decodes one, or raises what stopped the read."""
+        self._intakes.prepare_async_submission(job_queue)
+        job_ids = sorted({intake["jobId"] for intake in intakes if intake.get("jobId")})
+        rows: dict[str, Any] = {}
+        for start in range(0, len(job_ids), _JOB_READ_BATCH):
+            batch = job_ids[start:start + _JOB_READ_BATCH]
+            marks = ", ".join("?" * len(batch))  # Only placeholders; every value is bound.
+            rows.update((row["job_id"], row) for row in job_queue._engine.query(
+                f"SELECT * FROM durable_jobs WHERE job_id IN ({marks})", tuple(batch)))  # nosec B608
+        return lambda job_id: job_queue._row_to_record(rows[job_id]) if job_id in rows else None
 
-        A reader passes only the rows it shows, as stored and not masked. A case
-        without a durable job is never offered, and None means its job could not
-        be read. The source's cutover is not consulted: that refusal is the
-        command's, which states the reason.
+    def retry_availability(self, intakes: list[dict[str, Any]], *, tenant_id: str,
+                           job_queue: Any | None = None) -> dict[str, RetryState]:
+        """Say for each given case whether ``retry_intake`` would take it now.
+
+        The rows are those of ``read_intakes``, as stored and not masked. The
+        answer joins the job rule and the source's cutover, the two refusals
+        that depend on the case. A case without a durable job is never offered,
+        and None means its job or the cutover flag could not be read. All jobs
+        are read together and each source is decided once, so the number of
+        reads does not follow the number of cases. Outside a transaction the
+        flag is read without a lock: this never waits for a flag change, and
+        the command decides again under the lock.
         """
         from modules.listing.application.intake_workflow_bootstrap import IntakeWorkflowUnavailable
+        from shared.jobs.queue import JobStatus
 
-        durable = getattr(self._intakes, "prepare_async_submission", None) is not None
-        available: dict[str, bool | None] = {}
+        if getattr(self._intakes, "prepare_async_submission", None) is None:
+            return {intake["id"]: RetryState(False, _recorded_failure(intake)) for intake in intakes}
+        try:
+            read_job = self._read_linked_jobs(intakes, job_queue)
+        except Exception as exc:
+            unread = exc
+
+            def read_job(_: str) -> Any:
+                raise unread
+        stopped: dict[Any, bool | None] = {}
+
+        def source_stopped(source_id: Any) -> bool | None:
+            if source_id not in stopped:
+                try:
+                    stopped[source_id] = self._cut_over({"sourceId": source_id})
+                except NetworkListingWriteUnavailable:
+                    _LOGGER.exception("retry availability is unknown: the cutover flag could not be read")
+                    stopped[source_id] = None
+            return stopped[source_id]
+
+        states: dict[str, RetryState] = {}
         for intake in intakes:
+            available: bool | None
+            failed: bool | None = _recorded_failure(intake)
             try:
-                available[intake["id"]] = durable and self._retryable_job(intake, tenant_id, job_queue) is not None
+                if intake.get("jobId"):
+                    # A later success leaves the earlier failure on the row.
+                    status = self._linked_job(intake, tenant_id, read_job).status
+                    failed = status == JobStatus.FAILED or (failed and status != JobStatus.SUCCEEDED)
+            except NetworkListingPolicyError:
+                pass  # Another case's job says nothing about this one.
+            except Exception:
+                failed = None
+            try:
+                available = self._retryable_job(intake, tenant_id, job_queue, read_job) is not None
             except (NetworkListingConflict, NetworkListingPolicyError, IntakeWorkflowUnavailable):
-                available[intake["id"]] = False
+                available = False
             except Exception:
                 _LOGGER.exception("retry availability is unknown (intake_id=%s)", intake["id"])
-                available[intake["id"]] = None
-        return available
+                available = None
+            if available:
+                moved = source_stopped(intake.get("sourceId"))
+                available = None if moved is None else not moved
+            states[intake["id"]] = RetryState(available, failed)
+        return states
 
     @_atomic_intake_submission
     def correct_intake(
