@@ -9,6 +9,7 @@ commits that exist nowhere else.
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import getpass
 import io
@@ -83,7 +84,7 @@ class ScratchCase(unittest.TestCase):
         (path / "file").write_text("x" * 128, encoding="utf-8")
         return path
 
-    def sweep(self, *, hours: float = 30.0, state=None, documents=(), apply=True, **settings):
+    def sweep(self, *, hours: float = 30.0, state=None, documents=(), apply=True, failures=0, **settings):
         self.offset = hours * 3600.0
         self.config["worker_scratch_cleanup"].update(settings)
         sweep = scratch.Sweep(
@@ -91,7 +92,7 @@ class ScratchCase(unittest.TestCase):
             repo_root=self.repo, run_root=self.runs, state=state or {}, documents=documents, apply=apply, proc=self.proc,
         )
         report = sweep.run()
-        self.assertEqual(report["errors"], [])
+        self.assertEqual(len(report["errors"]), failures, report["errors"])
         return report
 
 
@@ -212,6 +213,23 @@ class SweepTests(ScratchCase):
         path.chmod(0o500)
         self.sweep()
         self.assertFalse(path.exists())
+
+    def test_an_entry_that_cannot_be_removed_does_not_stop_the_sweep(self) -> None:
+        """A container leaves files of another account: the entry's own rmdir then fails."""
+        stuck, later = self.entry("stuck"), self.entry("later")
+        os.utime(stuck, (1, 1))  # The sweep starts with the oldest.
+        real = os.rmdir
+
+        def rmdir(path, *args, **kwargs):
+            if os.fspath(path) == str(stuck):
+                raise OSError(errno.ENOTEMPTY, "Directory not empty", str(stuck))
+            return real(path, *args, **kwargs)
+
+        with mock.patch.object(os, "rmdir", rmdir):
+            report = self.sweep(failures=1)
+        self.assertEqual((report["removed"], report["kept"]), (1, {"failed": 1}))
+        self.assertIn("not fully removed", report["errors"][0])
+        self.assertEqual((stuck.exists(), later.exists()), (True, False))
 
     def test_newest_pytest_runs_are_kept(self) -> None:
         base = f"pytest-of-{getpass.getuser()}"
