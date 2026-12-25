@@ -374,7 +374,7 @@ def test_scenario_2_solo_pr_bounded_wait_timeout() -> None:
     assert 0 < wait_minutes <= 360, "Wait minutes must be bounded and positive"
 
     timeout_minutes = dev_queue.get("check_response_timeout_minutes")
-    assert timeout_minutes == 90
+    assert timeout_minutes == 180
     assert wait_minutes < timeout_minutes, "Wait ceiling must be well within check timeout"
     product_db_timeout = _load_yaml(CI_WORKFLOW_PATH)["jobs"]["product-db"]["timeout-minutes"]
     assert timeout_minutes > product_db_timeout, "Allow the database job to finish and report"
