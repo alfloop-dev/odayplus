@@ -1,0 +1,874 @@
+"""Unit and real-Chromium tests for delivery_toolchain/e2e/capture_visual_audit.mjs.
+
+ALL browser scenarios run exclusively against an ephemeral local synthetic
+HTTP server bound to ``127.0.0.1:0``. Test results prove only local tool
+behavior with synthetic data and never claim F11 acceptance or any tier0/tier1/
+tier2 environment approval.
+
+Unmarked unit tests run in CI jobs without Chromium (e.g. ``product-lint-unit``).
+Real-Chromium tests carry ``@pytest.mark.requires_live_env`` so Chromium-less
+lanes deselect them cleanly instead of skipping them. When Chromium tests run,
+missing Chromium fails closed via ``pytest.fail`` rather than ``pytest.skip``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+CAPTURE_SCRIPT = ROOT / "delivery_toolchain/e2e/capture_visual_audit.mjs"
+BUILDER_SCRIPT = ROOT / "delivery_toolchain/e2e/build_visual_approval_receipt.py"
+GATE_SCRIPT = ROOT / "delivery_toolchain/e2e/check_product_grade_ci_gates.py"
+PREREQ_SCRIPT = ROOT / "delivery_toolchain/e2e/check_chromium_prerequisites.py"
+
+CANDIDATE_SHA = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+SYNTH_ENV_LABEL = "local-synthetic"
+SYNTH_USERNAME = "local-synth-login-user-9f31c2"
+SYNTH_PASSWORD = "local-synth-login-pass-7e28b4"
+SYNTH_ACCOUNT_ID = "acct-local-synth-0001"
+SYNTH_TENANT_ID = "tenant-local-synth-0001"
+SYNTH_SESSION_COOKIE = "oday_synth_session"
+SYNTH_SESSION_TOKEN = "sess-local-synth-ok-token"
+SCORING_CORR_ID = "corr-net-scoring-503-test"
+RELEASE_504_CORR_ID = "corr-release-identity-504-test"
+BUSINESS_ROLES = [
+    "operations_manager",
+    "marketing_manager",
+    "expansion_user",
+    "site_reviewer",
+    "executive",
+]
+
+
+def _load_module(name: str, path: Path) -> Any:
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+GATE = _load_module("product_grade_ci_gates_for_capture_test", GATE_SCRIPT)
+BUILDER = _load_module("build_visual_approval_receipt_for_capture_test", BUILDER_SCRIPT)
+PREREQ = _load_module("chromium_prerequisites_for_capture_test", PREREQ_SCRIPT)
+
+
+@dataclass
+class StubConfig:
+    login_should_succeed: bool = True
+    principal_roles: list[str] = field(default_factory=lambda: list(BUSINESS_ROLES))
+    account_id: str = SYNTH_ACCOUNT_ID
+    network_scoring_status: int = 200
+    network_scoring_corr_id: str = SCORING_CORR_ID
+    release_identity_mode: str = "ok"  # "ok" | "504" | "missing_web_sha"
+    include_intake_case: bool = False
+    intake_case_id: str = "case-synth-101"
+    include_fixture_marker: bool = False
+    requests: list[tuple[str, str]] = field(default_factory=list)
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def record(self, method: str, path: str) -> None:
+        with self.lock:
+            self.requests.append((method, path))
+
+
+def _route_palette(route_key: str) -> tuple[str, str, str]:
+    """Return deterministic visual styling unique per non-aliased route."""
+    canonical = "network-shared" if route_key in {"radar", "listings"} else route_key
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    bg = f"#{digest[0:2]}{digest[2:4]}{digest[4:6]}"
+    accent = f"#{digest[6:8]}{digest[8:10]}{digest[10:12]}"
+    label = "Network Surface" if canonical == "network-shared" else canonical.title()
+    return bg, accent, label
+
+
+def _render_operator_html(
+    route_path: str,
+    *,
+    fetch_network_scoring: bool,
+    include_intake_case: bool,
+    intake_case_id: str,
+) -> str:
+    parsed = urlparse(route_path)
+    params = parse_qs(parsed.query)
+    ws = params.get("ws", ["home"])[0]
+    tab = params.get("tab", [""])[0]
+    if parsed.path.startswith("/intake/"):
+        key = f"intake-{parsed.path.split('/')[2]}"
+        heading = f"Intake Case {parsed.path.split('/')[2]}"
+    elif ws == "network" and tab in {"radar", "listings"}:
+        key = tab
+        heading = "Network Overview"
+    else:
+        key = ws
+        heading = f"Workspace {ws}"
+
+    bg, accent, label = _route_palette(key)
+    intake_link_html = ""
+    if include_intake_case and ws == "network" and tab == "radar":
+        intake_link_html = (
+            f'<p><a href="/intake/{intake_case_id}" data-testid="intake-link">'
+            f"Open case {intake_case_id}</a></p>"
+        )
+    scoring_script = ""
+    if fetch_network_scoring:
+        scoring_script = """
+<script>
+  window.__scoringStatus = "loading";
+  fetch("/api/v1/operator/network-scoring")
+    .then(function(res) {
+      window.__scoringStatus = String(res.status);
+      var el = document.getElementById("scoring-state");
+      if (el) el.textContent = "scoring status " + res.status;
+      return res.text();
+    })
+    .catch(function() {
+      window.__scoringStatus = "error";
+    });
+</script>
+"""
+    return f"""<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{heading}</title>
+  <style>
+    * {{ box-sizing: border-box; }}
+    html, body {{
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      overflow-x: hidden;
+      font-family: sans-serif;
+      background: #f4f6f8;
+      color: #0f172a;
+    }}
+    header {{
+      background: {bg};
+      color: #ffffff;
+      padding: 16px;
+      border-bottom: 6px solid {accent};
+    }}
+    main {{
+      padding: 16px;
+      max-width: 100%;
+    }}
+    .card {{
+      background: #ffffff;
+      border: 2px solid {accent};
+      border-radius: 8px;
+      padding: 16px;
+      margin-bottom: 12px;
+      word-break: break-word;
+    }}
+    .swatch {{
+      height: 36px;
+      width: 100%;
+      background: linear-gradient(90deg, {bg}, {accent});
+      border-radius: 4px;
+    }}
+  </style>
+</head>
+<body>
+  <header>
+    <h1>{heading}</h1>
+    <p>{label} — Local Operator Console</p>
+  </header>
+  <main>
+    <div class="card">
+      <div class="swatch"></div>
+      <p id="scoring-state">scoring ready</p>
+      {intake_link_html}
+    </div>
+  </main>
+  {scoring_script}
+</body>
+</html>
+"""
+
+
+def _make_handler(cfg: StubConfig) -> type[BaseHTTPRequestHandler]:
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _is_authenticated(self) -> bool:
+            raw = self.headers.get("Cookie", "")
+            cookie = SimpleCookie()
+            cookie.load(raw)
+            morsel = cookie.get(SYNTH_SESSION_COOKIE)
+            return morsel is not None and morsel.value == SYNTH_SESSION_TOKEN
+
+        def _send_bytes(
+            self,
+            status: int,
+            body: bytes,
+            content_type: str,
+            extra_headers: dict[str, str] | None = None,
+        ) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            for k, v in (extra_headers or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_json(
+            self,
+            status: int,
+            payload: dict[str, Any],
+            extra_headers: dict[str, str] | None = None,
+        ) -> None:
+            data = json.dumps(payload).encode("utf-8")
+            self._send_bytes(status, data, "application/json; charset=utf-8", extra_headers)
+
+        def _redirect(self, location: str, set_cookie: str | None = None) -> None:
+            self.send_response(303)
+            self.send_header("Location", location)
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            if set_cookie:
+                self.send_header("Set-Cookie", set_cookie)
+            self.end_headers()
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            cfg.record("GET", parsed.path)
+
+            if parsed.path == "/favicon.ico":
+                self._send_bytes(204, b"", "image/x-icon")
+                return
+
+            if parsed.path == "/login":
+                err = parse_qs(parsed.query).get("error", [""])[0]
+                banner = f'<div role="alert">{err}</div>' if err else ""
+                html = f"""<!DOCTYPE html>
+<html lang="zh-Hant">
+<head><meta charset="utf-8" /><title>Login</title></head>
+<body>
+  {banner}
+  <form action="/login" method="POST">
+    <input type="text" name="username" required />
+    <input type="password" name="password" required />
+    <button type="submit">登入</button>
+  </form>
+</body>
+</html>"""
+                self._send_bytes(200, html.encode("utf-8"), "text/html; charset=utf-8")
+                return
+
+            if not self._is_authenticated():
+                self._redirect("/login")
+                return
+
+            if parsed.path == "/api/v1/auth/principal":
+                self._send_json(
+                    200,
+                    {
+                        "account_id": cfg.account_id,
+                        "tenant_id": SYNTH_TENANT_ID,
+                        "roles": list(cfg.principal_roles),
+                    },
+                )
+                return
+
+            if parsed.path == "/api/v1/operator/bootstrap":
+                payload: dict[str, Any] = {
+                    "ok": True,
+                    "workspace": "operator",
+                    "tenant_id": SYNTH_TENANT_ID,
+                }
+                if cfg.include_fixture_marker:
+                    payload["data_origin"] = "fixture"
+                    payload["source_id"] = "local-baseline-seed"
+                self._send_json(200, payload)
+                return
+
+            if parsed.path == "/api/v1/platform/release-identity":
+                if cfg.release_identity_mode == "504":
+                    self._send_json(
+                        504,
+                        {
+                            "error": {
+                                "code": "WEB_API_UPSTREAM_TIMEOUT",
+                                "summary": "upstream timed out",
+                                "retryable": True,
+                                "correlation_id": RELEASE_504_CORR_ID,
+                            }
+                        },
+                        {"X-Correlation-Id": RELEASE_504_CORR_ID},
+                    )
+                    return
+                if cfg.release_identity_mode == "missing_web_sha":
+                    self._send_json(
+                        200,
+                        {
+                            "release_sha": CANDIDATE_SHA,
+                            "release_profile": "full",
+                        },
+                    )
+                    return
+                self._send_json(
+                    200,
+                    {
+                        "release_sha": CANDIDATE_SHA,
+                        "web_release_sha": CANDIDATE_SHA,
+                        "release_profile": "full",
+                    },
+                )
+                return
+
+            if parsed.path == "/api/v1/operator/network-scoring":
+                if cfg.network_scoring_status >= 400:
+                    self._send_json(
+                        cfg.network_scoring_status,
+                        {
+                            "error": {
+                                "code": "network_scoring_unavailable",
+                                "summary": "network scoring backend unavailable",
+                                "correlation_id": cfg.network_scoring_corr_id,
+                            }
+                        },
+                        {"X-Correlation-Id": cfg.network_scoring_corr_id},
+                    )
+                    return
+                self._send_json(200, {"scores": [], "status": "ok"})
+                return
+
+            if parsed.path == "/operator" or parsed.path.startswith("/intake/"):
+                params = parse_qs(parsed.query)
+                is_network_tab = params.get("ws", [""])[0] == "network" and params.get(
+                    "tab", [""]
+                )[0] in {"radar", "listings"}
+                html = _render_operator_html(
+                    self.path,
+                    fetch_network_scoring=is_network_tab,
+                    include_intake_case=cfg.include_intake_case,
+                    intake_case_id=cfg.intake_case_id,
+                )
+                self._send_bytes(200, html.encode("utf-8"), "text/html; charset=utf-8")
+                return
+
+            self._send_json(404, {"error": {"code": "NOT_FOUND"}})
+
+        def do_POST(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            cfg.record("POST", parsed.path)
+            length = int(self.headers.get("Content-Length", "0"))
+            raw_body = self.rfile.read(length).decode("utf-8", errors="replace")
+            if parsed.path == "/login":
+                form = parse_qs(raw_body)
+                user = form.get("username", [""])[0]
+                password = form.get("password", [""])[0]
+                if cfg.login_should_succeed and user == SYNTH_USERNAME and password == SYNTH_PASSWORD:
+                    self._redirect(
+                        "/operator",
+                        set_cookie=f"{SYNTH_SESSION_COOKIE}={SYNTH_SESSION_TOKEN}; HttpOnly; Path=/",
+                    )
+                else:
+                    self._redirect("/login?error=AUTH_INVALID_CREDENTIALS")
+                return
+            self._send_json(405, {"error": {"code": "METHOD_NOT_ALLOWED"}})
+
+        def do_PUT(self) -> None:  # noqa: N802
+            cfg.record("PUT", urlparse(self.path).path)
+            self._send_json(405, {"error": {"code": "METHOD_NOT_ALLOWED"}})
+
+        def do_PATCH(self) -> None:  # noqa: N802
+            cfg.record("PATCH", urlparse(self.path).path)
+            self._send_json(405, {"error": {"code": "METHOD_NOT_ALLOWED"}})
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            cfg.record("DELETE", urlparse(self.path).path)
+            self._send_json(405, {"error": {"code": "METHOD_NOT_ALLOWED"}})
+
+    return Handler
+
+
+@contextmanager
+def run_stub_server(cfg: StubConfig) -> Iterator[str]:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(cfg))
+    host, port = server.server_address
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://{host}:{port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def _run_node_capture(
+    args: list[str],
+    *,
+    env_override: dict[str, str | None] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    if env_override is not None:
+        for key, value in env_override.items():
+            if value is None:
+                env.pop(key, None)
+            else:
+                env[key] = value
+    return subprocess.run(
+        ["node", str(CAPTURE_SCRIPT), *args],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _assert_no_secrets_leaked(*texts: str) -> None:
+    for text in texts:
+        assert SYNTH_USERNAME not in text, "login username leaked"
+        assert SYNTH_PASSWORD not in text, "login password leaked"
+
+
+def _assert_no_non_read_writes(cfg: StubConfig) -> None:
+    writes = [
+        (method, path)
+        for method, path in cfg.requests
+        if method not in {"GET", "HEAD", "OPTIONS"}
+    ]
+    assert writes == [("POST", "/login")], f"unexpected write requests sent: {writes}"
+
+
+def _run_builder_cli(audit_path: Path, output_path: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            sys.executable,
+            str(BUILDER_SCRIPT),
+            "--audit",
+            str(audit_path),
+            "--output",
+            str(output_path),
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Fast unit tests (no Chromium required)
+# ---------------------------------------------------------------------------
+
+
+def test_cli_refuses_missing_base_url_or_expected_sha(tmp_path: Path) -> None:
+    out_dir = tmp_path / "out"
+    env = {
+        "ODP_VISUAL_AUDIT_USERNAME": SYNTH_USERNAME,
+        "ODP_VISUAL_AUDIT_PASSWORD": SYNTH_PASSWORD,
+    }
+    res_no_url = _run_node_capture(
+        ["--expected-sha", CANDIDATE_SHA, "--output-dir", str(out_dir)],
+        env_override=env,
+    )
+    assert res_no_url.returncode == 2
+    assert "--base-url is required" in res_no_url.stderr
+    _assert_no_secrets_leaked(res_no_url.stdout, res_no_url.stderr)
+
+    res_no_sha = _run_node_capture(
+        ["--base-url", "http://127.0.0.1:9", "--output-dir", str(out_dir)],
+        env_override=env,
+    )
+    assert res_no_sha.returncode == 2
+    assert "--expected-sha" in res_no_sha.stderr
+    _assert_no_secrets_leaked(res_no_sha.stdout, res_no_sha.stderr)
+
+
+def test_cli_refuses_invalid_sha_and_embedded_url_credentials(tmp_path: Path) -> None:
+    out_dir = tmp_path / "out"
+    env = {
+        "ODP_VISUAL_AUDIT_USERNAME": SYNTH_USERNAME,
+        "ODP_VISUAL_AUDIT_PASSWORD": SYNTH_PASSWORD,
+    }
+    res_bad_sha = _run_node_capture(
+        ["--base-url", "http://127.0.0.1:9", "--expected-sha", "abc123", "--output-dir", str(out_dir)],
+        env_override=env,
+    )
+    assert res_bad_sha.returncode == 2
+    assert "40-character" in res_bad_sha.stderr
+
+    res_embed = _run_node_capture(
+        [
+            "--base-url",
+            f"http://{SYNTH_USERNAME}:{SYNTH_PASSWORD}@127.0.0.1:9",
+            "--expected-sha",
+            CANDIDATE_SHA,
+            "--output-dir",
+            str(out_dir),
+        ],
+        env_override=env,
+    )
+    assert res_embed.returncode == 2
+    assert "embedded credentials" in res_embed.stderr
+    _assert_no_secrets_leaked(res_embed.stdout, res_embed.stderr)
+
+
+@pytest.mark.parametrize("flag", ["--username", "--password", "--roles"])
+def test_cli_refuses_credential_and_role_flags(tmp_path: Path, flag: str) -> None:
+    res = _run_node_capture(
+        [
+            "--base-url",
+            "http://127.0.0.1:9",
+            "--expected-sha",
+            CANDIDATE_SHA,
+            "--output-dir",
+            str(tmp_path / "out"),
+            flag,
+            SYNTH_PASSWORD,
+        ],
+        env_override={
+            "ODP_VISUAL_AUDIT_USERNAME": SYNTH_USERNAME,
+            "ODP_VISUAL_AUDIT_PASSWORD": SYNTH_PASSWORD,
+        },
+    )
+    assert res.returncode == 2
+    assert "Refused flag" in res.stderr
+    _assert_no_secrets_leaked(res.stdout, res.stderr)
+
+
+def test_cli_refuses_missing_credential_env_vars(tmp_path: Path) -> None:
+    res = _run_node_capture(
+        [
+            "--base-url",
+            "http://127.0.0.1:9",
+            "--expected-sha",
+            CANDIDATE_SHA,
+            "--output-dir",
+            str(tmp_path / "out"),
+        ],
+        env_override={
+            "ODP_VISUAL_AUDIT_USERNAME": None,
+            "ODP_VISUAL_AUDIT_PASSWORD": None,
+        },
+    )
+    assert res.returncode == 2
+    assert "ODP_VISUAL_AUDIT_USERNAME" in res.stderr
+    assert "ODP_VISUAL_AUDIT_PASSWORD" in res.stderr
+
+
+def test_print_contract_matches_gate_without_duplicating_route_list() -> None:
+    res = _run_node_capture(["--print-contract"])
+    assert res.returncode == 0, res.stderr
+    contract = json.loads(res.stdout)
+    assert set(contract["routes"]) == set(GATE.REQUIRED_VISUAL_ROUTES)
+    assert set(contract["viewports"]) == set(GATE.REQUIRED_VISUAL_VIEWPORTS)
+    assert set(contract["data_dependent_routes"]) == set(GATE.DATA_DEPENDENT_VISUAL_ROUTES)
+
+    source = CAPTURE_SCRIPT.read_text(encoding="utf-8")
+    for route in GATE.REQUIRED_VISUAL_ROUTES - GATE.DATA_DEPENDENT_VISUAL_ROUTES:
+        assert f'"{route}"' not in source, f"route literal duplicated in capture script: {route}"
+    for width in GATE.REQUIRED_VISUAL_VIEWPORTS:
+        assert str(width) not in source, f"viewport literal duplicated in capture script: {width}"
+
+
+# ---------------------------------------------------------------------------
+# Real-Chromium E2E tests (fail-closed if Chromium is absent; never skipped)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def require_chromium() -> None:
+    ok, message = PREREQ.check_chromium_prerequisites(ROOT)
+    if not ok:
+        pytest.fail(f"Chromium is required for visual audit capture tests (skip forbidden):\n{message}")
+
+
+def _capture_against_stub(
+    cfg: StubConfig,
+    out_dir: Path,
+    *,
+    username: str = SYNTH_USERNAME,
+    password: str = SYNTH_PASSWORD,
+) -> tuple[subprocess.CompletedProcess[str], Path]:
+    with run_stub_server(cfg) as base_url:
+        proc = _run_node_capture(
+            [
+                "--base-url",
+                base_url,
+                "--expected-sha",
+                CANDIDATE_SHA,
+                "--output-dir",
+                str(out_dir),
+                "--environment",
+                SYNTH_ENV_LABEL,
+                "--settle-ms",
+                "150",
+            ],
+            env_override={
+                "ODP_VISUAL_AUDIT_USERNAME": username,
+                "ODP_VISUAL_AUDIT_PASSWORD": password,
+            },
+        )
+    return proc, out_dir / "staging-business-visual-audit.json"
+
+
+@pytest.mark.requires_live_env
+def test_chromium_clean_run_without_intake_case_and_read_only(
+    require_chromium: None, tmp_path: Path
+) -> None:
+    cfg = StubConfig(include_intake_case=False)
+    out_dir = tmp_path / "clean"
+    proc, audit_path = _capture_against_stub(cfg, out_dir)
+
+    assert proc.returncode == 0, proc.stderr
+    assert audit_path.is_file()
+    raw_text = audit_path.read_text(encoding="utf-8")
+    audit = json.loads(raw_text)
+
+    assert audit["environment"] == SYNTH_ENV_LABEL
+    assert audit["expected_release_sha"] == CANDIDATE_SHA
+    assert audit["read_only_enforced"] is True
+    assert audit["blocked_write_requests"] == []
+    assert audit["business_account"]["username"] == SYNTH_ACCOUNT_ID
+    assert audit["business_account"]["roles"] == BUSINESS_ROLES
+    assert audit["bootstrap_check"]["status"] == 200
+    assert audit["release_identity"]["status"] == 200
+    assert isinstance(audit["release_identity"]["duration_ms"], (int, float))
+    assert audit["production_fixture_count"] == 0
+    assert audit["fixture_scan"]["performed"] is True
+    assert audit["discovered_intake_case"]["links"] == []
+    assert len(audit["slots"]) == 18
+    for slot in audit["slots"]:
+        assert slot["console_errors"] == []
+        assert slot["http_errors"] == []
+        assert slot["has_horizontal_overflow"] is False
+        assert slot["overflow_px"] == 0
+        assert (out_dir / slot["file_name"]).is_file()
+    _assert_no_non_read_writes(cfg)
+
+    receipt_path = out_dir / "tier1-visual-approval-receipt.json"
+    builder_proc = _run_builder_cli(audit_path, receipt_path)
+    assert builder_proc.returncode == 0, builder_proc.stderr
+    receipt_text = receipt_path.read_text(encoding="utf-8")
+    receipt = json.loads(receipt_text)
+    assert receipt["status"] == "automated_approved"
+    assert receipt["na_routes"] == [
+        {
+            "route": "/intake/:intakeId",
+            "reason": "raw audit discovered_intake_case.links is empty: 0 readable intake cases",
+        }
+    ]
+    assert GATE.validate_remote_visual_approval(
+        receipt_path, expected_release_sha=CANDIDATE_SHA, tier="tier1"
+    ) == []
+    assert GATE.validate_remote_visual_approval(
+        receipt_path, expected_release_sha=CANDIDATE_SHA, tier="tier2"
+    )
+    _assert_no_secrets_leaked(proc.stdout, proc.stderr, raw_text, receipt_text)
+
+
+@pytest.mark.requires_live_env
+def test_chromium_clean_run_with_readable_intake_case(
+    require_chromium: None, tmp_path: Path
+) -> None:
+    cfg = StubConfig(include_intake_case=True, intake_case_id="case-synth-101")
+    out_dir = tmp_path / "with-intake"
+    proc, audit_path = _capture_against_stub(cfg, out_dir)
+
+    assert proc.returncode == 0, proc.stderr
+    raw_text = audit_path.read_text(encoding="utf-8")
+    audit = json.loads(raw_text)
+    assert len(audit["discovered_intake_case"]["links"]) == 1
+    assert audit["discovered_intake_case"]["links"][0].endswith("/intake/case-synth-101")
+    assert len(audit["slots"]) == 21
+    intake_slots = [s for s in audit["slots"] if s["route_path"] == "/intake/case-synth-101"]
+    assert sorted(s["width_px"] for s in intake_slots) == [390, 1024, 1440]
+    _assert_no_non_read_writes(cfg)
+
+    receipt_path = out_dir / "tier1-visual-approval-receipt.json"
+    builder_proc = _run_builder_cli(audit_path, receipt_path)
+    assert builder_proc.returncode == 0, builder_proc.stderr
+    receipt_text = receipt_path.read_text(encoding="utf-8")
+    receipt = json.loads(receipt_text)
+    assert receipt["status"] == "automated_approved"
+    assert receipt["na_routes"] == []
+    assert GATE.validate_remote_visual_approval(
+        receipt_path, expected_release_sha=CANDIDATE_SHA, tier="tier1"
+    ) == []
+    _assert_no_secrets_leaked(proc.stdout, proc.stderr, raw_text, receipt_text)
+
+
+@pytest.mark.requires_live_env
+def test_chromium_network_scoring_503_records_console_http_and_correlation_id(
+    require_chromium: None, tmp_path: Path
+) -> None:
+    cfg = StubConfig(network_scoring_status=503, network_scoring_corr_id=SCORING_CORR_ID)
+    out_dir = tmp_path / "scoring-503"
+    proc, audit_path = _capture_against_stub(cfg, out_dir)
+
+    assert proc.returncode == 0, proc.stderr
+    raw_text = audit_path.read_text(encoding="utf-8")
+    audit = json.loads(raw_text)
+    network_slots = [
+        s for s in audit["slots"] if "ws=network" in s["route_path"]
+    ]
+    assert len(network_slots) == 6
+    for slot in network_slots:
+        assert slot["console_errors"], f"missing console error for {slot['route_path']}@{slot['width_px']}"
+        assert any(
+            err["method"] == "GET"
+            and err["path"] == "/api/v1/operator/network-scoring"
+            and err["status"] == 503
+            and err.get("correlation_id") == SCORING_CORR_ID
+            for err in slot["http_errors"]
+        ), f"missing expected 503 http error entry: {slot['http_errors']}"
+    _assert_no_non_read_writes(cfg)
+
+    receipt_path = out_dir / "tier1-visual-approval-receipt.json"
+    builder_proc = _run_builder_cli(audit_path, receipt_path)
+    assert builder_proc.returncode == 1, builder_proc.stderr
+    receipt_text = receipt_path.read_text(encoding="utf-8")
+    receipt = json.loads(receipt_text)
+    assert receipt["status"] == "automated_rejected"
+    assert receipt["automated_checks"]["console_errors"] >= 6
+    _assert_no_secrets_leaked(proc.stdout, proc.stderr, raw_text, receipt_text)
+
+
+@pytest.mark.requires_live_env
+def test_chromium_release_identity_504_is_unobserved(
+    require_chromium: None, tmp_path: Path
+) -> None:
+    cfg = StubConfig(release_identity_mode="504")
+    out_dir = tmp_path / "ri-504"
+    proc, audit_path = _capture_against_stub(cfg, out_dir)
+
+    assert proc.returncode == 0, proc.stderr
+    raw_text = audit_path.read_text(encoding="utf-8")
+    audit = json.loads(raw_text)
+    assert audit["release_identity"]["status"] == 504
+    assert isinstance(audit["release_identity"]["duration_ms"], (int, float))
+    assert audit["release_identity"]["correlation_id"] == RELEASE_504_CORR_ID
+    assert audit["vdc"]["vdc_005_version_check"]["api_release_sha"] is None
+    assert audit["vdc"]["vdc_005_version_check"]["web_release_sha"] is None
+    _assert_no_non_read_writes(cfg)
+
+    receipt_path = out_dir / "tier1-visual-approval-receipt.json"
+    builder_proc = _run_builder_cli(audit_path, receipt_path)
+    assert builder_proc.returncode == 1, builder_proc.stderr
+    receipt_text = receipt_path.read_text(encoding="utf-8")
+    receipt = json.loads(receipt_text)
+    assert receipt["status"] == "automated_rejected"
+    assert receipt["api_release_sha"] is None
+    assert receipt["web_release_sha"] is None
+    assert receipt["release_identity_observation"]["http_status"] == 504
+    assert receipt["release_identity_observation"]["api_release_sha"] == "unobserved"
+    assert receipt["release_identity_observation"]["web_release_sha"] == "unobserved"
+    _assert_no_secrets_leaked(proc.stdout, proc.stderr, raw_text, receipt_text)
+
+
+@pytest.mark.requires_live_env
+def test_chromium_release_identity_missing_web_sha_is_unobserved(
+    require_chromium: None, tmp_path: Path
+) -> None:
+    cfg = StubConfig(release_identity_mode="missing_web_sha")
+    out_dir = tmp_path / "ri-missing-web"
+    proc, audit_path = _capture_against_stub(cfg, out_dir)
+
+    assert proc.returncode == 0, proc.stderr
+    raw_text = audit_path.read_text(encoding="utf-8")
+    audit = json.loads(raw_text)
+    assert audit["vdc"]["vdc_005_version_check"]["api_release_sha"] == CANDIDATE_SHA
+    assert audit["vdc"]["vdc_005_version_check"]["web_release_sha"] is None
+    _assert_no_non_read_writes(cfg)
+
+    receipt_path = out_dir / "tier1-visual-approval-receipt.json"
+    builder_proc = _run_builder_cli(audit_path, receipt_path)
+    assert builder_proc.returncode == 1, builder_proc.stderr
+    receipt_text = receipt_path.read_text(encoding="utf-8")
+    receipt = json.loads(receipt_text)
+    assert receipt["status"] == "automated_rejected"
+    assert receipt["api_release_sha"] == CANDIDATE_SHA
+    assert receipt["web_release_sha"] is None
+    assert receipt["release_identity_observation"]["web_release_sha"] == "unobserved"
+    _assert_no_secrets_leaked(proc.stdout, proc.stderr, raw_text, receipt_text)
+
+
+@pytest.mark.requires_live_env
+def test_chromium_login_failure_refuses_audit_and_leaks_no_secrets(
+    require_chromium: None, tmp_path: Path
+) -> None:
+    cfg = StubConfig(login_should_succeed=False)
+    out_dir = tmp_path / "login-fail"
+    proc, audit_path = _capture_against_stub(cfg, out_dir)
+
+    assert proc.returncode == 3
+    assert not audit_path.exists()
+    assert not list(out_dir.glob("*.png")) if out_dir.exists() else True
+    receipt_path = out_dir / "tier1-visual-approval-receipt.json"
+    builder_proc = _run_builder_cli(audit_path, receipt_path)
+    assert builder_proc.returncode == 2
+    assert not receipt_path.exists()
+    _assert_no_secrets_leaked(proc.stdout, proc.stderr)
+
+
+@pytest.mark.requires_live_env
+def test_chromium_platform_admin_role_refuses_audit_and_skips_operator_routes(
+    require_chromium: None, tmp_path: Path
+) -> None:
+    cfg = StubConfig(principal_roles=["operations_manager", "platform_admin"])
+    out_dir = tmp_path / "admin-role"
+    proc, audit_path = _capture_against_stub(cfg, out_dir)
+
+    assert proc.returncode == 4
+    assert not audit_path.exists()
+    assert not list(out_dir.glob("*.png")) if out_dir.exists() else True
+    assert ("GET", "/api/v1/auth/principal") in cfg.requests
+    principal_idx = cfg.requests.index(("GET", "/api/v1/auth/principal"))
+    assert cfg.requests[principal_idx + 1 :] == []
+    receipt_path = out_dir / "tier1-visual-approval-receipt.json"
+    builder_proc = _run_builder_cli(audit_path, receipt_path)
+    assert builder_proc.returncode == 2
+    assert not receipt_path.exists()
+    _assert_no_secrets_leaked(proc.stdout, proc.stderr)
+
+
+@pytest.mark.requires_live_env
+def test_chromium_fixture_marker_detected_and_rejected(
+    require_chromium: None, tmp_path: Path
+) -> None:
+    cfg = StubConfig(include_fixture_marker=True)
+    out_dir = tmp_path / "fixture-hit"
+    proc, audit_path = _capture_against_stub(cfg, out_dir)
+
+    assert proc.returncode == 0, proc.stderr
+    raw_text = audit_path.read_text(encoding="utf-8")
+    audit = json.loads(raw_text)
+    assert audit["production_fixture_count"] >= 1
+    assert audit["fixture_marker_hits"]
+    assert any(h.get("value") == "fixture" for h in audit["fixture_marker_hits"])
+    _assert_no_non_read_writes(cfg)
+
+    receipt_path = out_dir / "tier1-visual-approval-receipt.json"
+    builder_proc = _run_builder_cli(audit_path, receipt_path)
+    assert builder_proc.returncode == 1, builder_proc.stderr
+    receipt_text = receipt_path.read_text(encoding="utf-8")
+    receipt = json.loads(receipt_text)
+    assert receipt["status"] == "automated_rejected"
+    assert receipt["production_fixture_count"] >= 1
+    _assert_no_secrets_leaked(proc.stdout, proc.stderr, raw_text, receipt_text)
