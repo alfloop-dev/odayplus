@@ -571,6 +571,7 @@ from runtime_state import (
     replace_event_queue,
     save_runtime_state,
 )
+from scratch_cleanup import maintain_worker_scratch
 from task_archive import TaskResolver, load_archived_task
 from watch_events import (
     enqueue_runtime_events_enabled,
@@ -6041,6 +6042,7 @@ def run_once(
         trim_worker_history(state, int(config.get("supervisor", {}).get("max_worker_history", 200)))
         trim_seen_events(state, int(config.get("watcher", {}).get("max_seen_events", 2000)))
         changed = prune_orphan_worktrees(config, state, base_cache=worker_base_cache) or changed
+        changed = maintain_worker_scratch(config, state) or changed
         changed = maybe_auto_commit_archive(config, state, base_cache=worker_base_cache) or changed
         finish_loop_stage_timing(state, "retention_and_maintenance", stage_started)
 
