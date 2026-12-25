@@ -14,6 +14,7 @@ import getpass
 import io
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -378,10 +379,12 @@ class SupervisorTests(ScratchCase):
         state: dict = {}
         with mock.patch.object(scratch.subprocess, "Popen") as popen:
             self.assertTrue(scratch.maintain_worker_scratch(self.config, state))
+            self.assertNotIn("last_error", state["worker_scratch_cleanup"])
             self.assertFalse(scratch.maintain_worker_scratch(self.config, state))
             self.assertEqual(popen.call_count, 1)
             state["worker_scratch_cleanup"]["last_started_at"] = "2026-01-01T00:00:00Z"
             self.assertTrue(scratch.maintain_worker_scratch(self.config, state))
+            self.assertNotIn("last_error", state["worker_scratch_cleanup"])
         self.assertEqual(popen.call_count, 2)
 
     def test_launch_failure_is_recorded_and_not_retried_every_tick(self) -> None:
@@ -405,6 +408,7 @@ class SupervisorTests(ScratchCase):
         state: dict = {}
         with mock.patch.object(scratch.subprocess, "Popen", side_effect=launch):
             scratch.maintain_worker_scratch(self.config, state)
+        self.assertNotIn("last_error", state["worker_scratch_cleanup"])
         report_dir = self.repo / ".orchestrator/worker-runtime/scratch-cleanup"
         self.assertEqual(started[0].wait(timeout=60), 0, (report_dir / "stderr.log").read_text())
         self.assertFalse(old.exists())
@@ -412,7 +416,12 @@ class SupervisorTests(ScratchCase):
         self.assertEqual(state["worker_scratch_cleanup"]["last_report"]["removed"], 1)
         self.assertFalse(scratch.maintain_worker_scratch(self.config, state))
         self.assertIn("worker_scratch_cleanup", (self.repo / "ai-activity-log.jsonl").read_text())
-        self.assertIn("round-1", next(report_dir.glob("[0-9]*.jsonl")).read_text())
+        log_lines = [
+            line for line in next(report_dir.glob("[0-9]*.jsonl")).read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        self.assertEqual(len(log_lines), 1)
+        self.assertIn("round-1", log_lines[0])
 
     def test_every_default_is_settable_through_the_schema(self) -> None:
         schema = json.loads((THIS_DIR / "config.schema.json").read_text(encoding="utf-8"))
@@ -478,7 +487,179 @@ class SupervisorTests(ScratchCase):
         self.assertIn("git broke mid-sweep", " ".join(last_report["errors"]))
         log_files = list(report_dir.glob("[0-9]*.jsonl"))
         self.assertTrue(log_files, "expected daily sweep log to be written on mid-sweep error")
-        self.assertIn("a-first", log_files[0].read_text(encoding="utf-8"))
+        log_lines = [line for line in log_files[0].read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual(len(log_lines), 1)
+        self.assertIn("a-first", log_lines[0])
+
+    def test_activity_log_failure_does_not_block_due_sweeps_and_recovers_once(self) -> None:
+        report_dir = self.repo / ".orchestrator/worker-runtime/scratch-cleanup"
+        report_dir.mkdir(parents=True)
+        (report_dir / "last-report.json").write_text(
+            json.dumps({"removed": 1, "bytes": 1024, "kept": {}, "errors": [], "truncated": False}),
+            encoding="utf-8",
+        )
+        state: dict = {}
+        with (
+            mock.patch.object(scratch.subprocess, "Popen") as popen,
+            mock.patch.object(scratch, "write_activity_log", side_effect=PermissionError("read-only")),
+        ):
+            for cycle in range(6):
+                if cycle > 0:
+                    state["worker_scratch_cleanup"]["last_started_at"] = "2026-01-01T00:00:00Z"
+                scratch.maintain_worker_scratch(self.config, state)
+        self.assertEqual(popen.call_count, 6)
+        self.assertIn("PermissionError", state["worker_scratch_cleanup"]["last_error"])
+
+        self.assertTrue(scratch.maintain_worker_scratch(self.config, state))
+        self.assertEqual(state["worker_scratch_cleanup"]["last_report"]["removed"], 1)
+        self.assertNotIn("last_error", state["worker_scratch_cleanup"])
+        activity_lines = [
+            line for line in (self.repo / "ai-activity-log.jsonl").read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        self.assertEqual(len(activity_lines), 1)
+        self.assertIn("worker_scratch_cleanup", activity_lines[0])
+
+        self.assertFalse(scratch.maintain_worker_scratch(self.config, state))
+        activity_lines_after = [
+            line for line in (self.repo / "ai-activity-log.jsonl").read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        self.assertEqual(len(activity_lines_after), 1)
+
+    def test_corrupt_report_does_not_block_due_sweeps_or_retry_forever(self) -> None:
+        report_dir = self.repo / ".orchestrator/worker-runtime/scratch-cleanup"
+        report_dir.mkdir(parents=True)
+        corrupt_text = "{not valid json"
+        (report_dir / "last-report.json").write_text(corrupt_text, encoding="utf-8")
+        real_loads = scratch.json.loads
+        corrupt_parse_calls = 0
+
+        def counting_loads(text, *args, **kwargs):
+            nonlocal corrupt_parse_calls
+            if text == corrupt_text:
+                corrupt_parse_calls += 1
+            return real_loads(text, *args, **kwargs)
+
+        state: dict = {}
+        with (
+            mock.patch.object(scratch.subprocess, "Popen") as popen,
+            mock.patch.object(scratch.json, "loads", side_effect=counting_loads),
+        ):
+            scratch.maintain_worker_scratch(self.config, state)
+            self.assertIn("last_error", state["worker_scratch_cleanup"])
+            self.assertFalse(scratch.maintain_worker_scratch(self.config, state))
+            for _ in range(5):
+                state["worker_scratch_cleanup"]["last_started_at"] = "2026-01-01T00:00:00Z"
+                scratch.maintain_worker_scratch(self.config, state)
+                self.assertNotIn("last_error", state["worker_scratch_cleanup"])
+        self.assertEqual(popen.call_count, 6)
+        self.assertEqual(corrupt_parse_calls, 1)
+
+    def test_mid_sweep_exception_places_abort_reason_first_after_many_item_errors(self) -> None:
+        base_time = time.time() - 100
+        for idx in range(11):
+            path = self.entry(f"item-{idx:02d}")
+            os.utime(path, (base_time + idx, base_time + idx))
+        report_dir = self.repo / ".orchestrator/worker-runtime/scratch-cleanup"
+        report_dir.mkdir(parents=True)
+        self.config["worker_scratch_cleanup"].update(idle_hours=0, protected_idle_hours=0)
+        request = {
+            "settings": scratch.worker_scratch_cleanup_settings(self.config),
+            "repo_root": str(self.repo),
+            "run_scratch_root": str(self.runs),
+            "state_file": str(self.repo / ".orchestrator/state.json"),
+            "status_file": str(self.repo / "ai-status.json"),
+            "report_dir": str(report_dir),
+        }
+        real_registered = scratch.Sweep._registered_worktrees
+
+        def fail_after_ten_errors(sweep_self):
+            if len(sweep_self.errors) >= 10:
+                raise RuntimeError("cannot list worktrees: FATAL")
+            return real_registered(sweep_self)
+
+        argv = ["scratch_cleanup.py", "--request", json.dumps(request), "--apply"]
+        stderr_buf = io.StringIO()
+        with (
+            mock.patch.object(scratch.Sweep, "_remove", staticmethod(lambda _path: None)),
+            mock.patch.object(scratch.Sweep, "_registered_worktrees", fail_after_ten_errors),
+            mock.patch.object(scratch.os, "nice", lambda _inc: 0),
+            mock.patch.object(sys, "argv", argv),
+            contextlib.redirect_stderr(stderr_buf),
+        ):
+            rc = scratch.main()
+        self.assertEqual(rc, 1)
+        last_report = json.loads((report_dir / "last-report.json").read_text(encoding="utf-8"))
+        stderr_report = json.loads(stderr_buf.getvalue().splitlines()[0])
+        self.assertGreaterEqual(last_report["error_count"], 11)
+        self.assertEqual(len(last_report["errors"]), 10)
+        self.assertEqual(last_report["errors"][0], "RuntimeError: cannot list worktrees: FATAL")
+        self.assertEqual(stderr_report["errors"][0], "RuntimeError: cannot list worktrees: FATAL")
+
+    def test_sigterm_preserves_already_removed_entries_in_sweep_log(self) -> None:
+        base_time = time.time() - 200
+        names = [f"item-{idx:02d}" for idx in range(80)]
+        for idx, name in enumerate(names):
+            path = self.entry(name)
+            os.utime(path, (base_time + idx, base_time + idx))
+        report_dir = self.repo / ".orchestrator/worker-runtime/scratch-cleanup"
+        report_dir.mkdir(parents=True)
+        self.config["worker_scratch_cleanup"].update(idle_hours=0, protected_idle_hours=0)
+        request = {
+            "settings": scratch.worker_scratch_cleanup_settings(self.config),
+            "repo_root": str(self.repo),
+            "run_scratch_root": str(self.runs),
+            "state_file": str(self.repo / ".orchestrator/state.json"),
+            "status_file": str(self.repo / "ai-status.json"),
+            "report_dir": str(report_dir),
+        }
+        proc = subprocess.Popen(
+            [sys.executable, str(THIS_DIR / "scratch_cleanup.py"), "--request", json.dumps(request), "--apply"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+
+        def cleanup_proc() -> None:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            if proc.stderr is not None:
+                proc.stderr.close()
+
+        self.addCleanup(cleanup_proc)
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                break
+            deleted_count = sum(1 for name in names if not (self.root / name).exists())
+            if deleted_count >= 2:
+                break
+            time.sleep(0.01)
+        proc.terminate()
+        rc = proc.wait(timeout=15)
+        self.assertEqual(rc, -signal.SIGTERM)
+        self.assertFalse((report_dir / "last-report.json").exists())
+        deleted = {f"tmp/{name}" for name in names if not (self.root / name).exists()}
+        self.assertGreaterEqual(len(deleted), 2)
+        self.assertLess(len(deleted), len(names))
+        log_files = list(report_dir.glob("[0-9]*.jsonl"))
+        self.assertEqual(len(log_files), 1)
+        rows = [
+            json.loads(line)
+            for line in log_files[0].read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        logged_names = [row["name"] for row in rows]
+        self.assertEqual(len(logged_names), len(set(logged_names)))
+        self.assertGreaterEqual(len(logged_names), max(1, len(deleted) - 1))
+        self.assertTrue(set(logged_names).issubset(deleted))
+        for row in rows:
+            self.assertIs(row["applied"], True)
+            self.assertIn("ts", row)
+            self.assertGreater(row["bytes"], 0)
+            self.assertIn("idle_hours", row)
 
 
 if __name__ == "__main__":

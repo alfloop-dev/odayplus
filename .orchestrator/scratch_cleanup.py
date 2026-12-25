@@ -92,11 +92,14 @@ def run_scratch_root(config: dict[str, Any]) -> Path:
 # --- supervisor side -------------------------------------------------------
 
 
-_ACTIVE_SWEEP_PROCS: list[subprocess.Popen[Any]] = []
+_ACTIVE_SWEEP_PROCS: list[Any] = []
 
 
 def _reap_sweeps() -> None:
-    _ACTIVE_SWEEP_PROCS[:] = [proc for proc in _ACTIVE_SWEEP_PROCS if proc.poll() is None]
+    _ACTIVE_SWEEP_PROCS[:] = [
+        proc for proc in _ACTIVE_SWEEP_PROCS
+        if proc is not None and callable(getattr(proc, "poll", None)) and proc.poll() is None
+    ]
 
 
 def _sweep_in_progress(report_dir: Path) -> bool:
@@ -129,15 +132,28 @@ def maintain_worker_scratch(config: dict[str, Any], state: dict[str, Any]) -> bo
         return False
     _reap_sweeps()
     record = state.setdefault("worker_scratch_cleanup", {})
+    changed = False
+    collect_error: str | None = None
+    prev_stamp = record.get("report_stamp")
+    prev_error = record.get("last_error")
     try:
         changed = _collect_report(config, record)
+        if changed:
+            record.pop("last_error", None)
+    except (KeyError, OSError, TypeError, ValueError) as exc:
+        collect_error = f"{type(exc).__name__}: {exc}"[:240]
+        record["last_error"] = collect_error
+        if record.get("report_stamp") != prev_stamp or prev_error != collect_error:
+            changed = True
+    try:
         started = parse_utc_timestamp(record.get("last_started_at"))
         interval = max(60.0, settings["interval_seconds"])
         if started is not None and (datetime.now(UTC) - started).total_seconds() < interval:
             return changed
         record["last_started_at"] = utc_now()
         _start_sweep(config, settings)
-        record.pop("last_error", None)
+        if collect_error is None:
+            record.pop("last_error", None)
     except (KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError) as exc:
         record.setdefault("last_started_at", utc_now())
         record["last_error"] = f"{type(exc).__name__}: {exc}"[:240]
@@ -152,19 +168,30 @@ def _collect_report(config: dict[str, Any], record: dict[str, Any]) -> bool:
         return False
     if record.get("report_stamp") == stamp:
         return False
-    report = json.loads(path.read_text(encoding="utf-8"))
-    if report.get("removed") or report.get("errors"):
-        write_activity_log(
-            config,
-            {
+    event: dict[str, Any] | None = None
+    try:
+        report = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(report, dict):
+            raise ValueError("last-report.json must be a JSON object")
+        if report.get("removed") or report.get("errors"):
+            event = {
                 "type": "worker_scratch_cleanup",
                 "message": (
                     f"Reclaimed {report.get('removed')} leftover scratch entries, "
                     f"{int(report.get('bytes') or 0) / (1024 ** 3):.1f} GB"
                 ),
                 **{key: report.get(key) for key in ("removed", "bytes", "kept", "errors", "truncated")},
-            },
-        )
+            }
+    except FileNotFoundError:
+        return False
+    except (TypeError, ValueError):
+        # Advance report_stamp so corrupt/unparseable reports do not retry forever.
+        record["report_stamp"] = stamp
+        raise
+    if event is not None:
+        # Only advance report_stamp after logging succeeds so transient I/O errors
+        # (e.g. disk full or read-only log) are retried once logging recovers.
+        write_activity_log(config, event)
     record["report_stamp"] = stamp
     record["last_report"] = report
     return True
@@ -193,8 +220,7 @@ def _start_sweep(config: dict[str, Any], settings: dict[str, Any]) -> None:
             stderr=stderr,
             start_new_session=True,
         )
-    if isinstance(proc, subprocess.Popen):
-        _ACTIVE_SWEEP_PROCS.append(proc)
+    _ACTIVE_SWEEP_PROCS.append(proc)
 
 
 # --- sweep (child process) -------------------------------------------------
@@ -222,6 +248,7 @@ class Sweep:
         documents: Iterable[str] = (),
         apply: bool = False,
         proc: Path = Path("/proc"),
+        report_dir: Path | None = None,
     ) -> None:
         self.settings = settings
         self._configured_root = Path(settings["root"])
@@ -230,6 +257,7 @@ class Sweep:
         self.repo_root = repo_root
         self.apply = apply
         self.proc = proc
+        self.report_dir = report_dir
         self.uid = os.getuid()
         self.deadline = time.monotonic() + settings["max_runtime_seconds"]
         # Every name is kept as "<place>/<entry>", because the two places can
@@ -441,7 +469,22 @@ class Sweep:
                 return self.keep("failed")
         self.removed += 1
         self.bytes += size
-        self.entries.append({"name": name, "bytes": size, "idle_hours": round((now - newest) / 3600, 1)})
+        entry = {"name": name, "bytes": size, "idle_hours": round((now - newest) / 3600, 1)}
+        self.entries.append(entry)
+        self._append_log(entry)
+
+    def _append_log(self, entry: dict[str, Any]) -> None:
+        """Append and flush one audit line immediately so SIGTERM cannot erase history."""
+        if self.report_dir is None:
+            return
+        log = self.report_dir / f"{datetime.now(UTC):%Y%m%d}.jsonl"
+        line = json.dumps({"ts": utc_now(), "applied": self.apply, **entry}) + "\n"
+        try:
+            with log.open("a", encoding="utf-8") as handle:
+                handle.write(line)
+                handle.flush()
+        except OSError as exc:
+            self.errors.append(f"sweep_log: {exc}")
 
     @staticmethod
     def _remove(path: Path) -> None:
@@ -554,13 +597,8 @@ class Sweep:
         }
 
 
-def write_sweep_log(report_dir: Path, sweep: Sweep, retention_days: float) -> None:
-    """One JSON line per removed entry, so a missing file can be explained later."""
-    if sweep.entries:
-        log = report_dir / f"{datetime.now(UTC):%Y%m%d}.jsonl"
-        with log.open("a", encoding="utf-8") as handle:
-            for entry in sweep.entries:
-                handle.write(json.dumps({"ts": utc_now(), "applied": sweep.apply, **entry}) + "\n")
+def prune_sweep_logs(report_dir: Path, retention_days: float) -> None:
+    """Remove expired daily sweep audit logs."""
     cutoff = time.time() - retention_days * 86400.0
     for old in report_dir.glob("[0-9]*.jsonl"):
         try:
@@ -591,6 +629,7 @@ def main() -> int:
         }
     report_dir = Path(request["report_dir"]) if args.apply else None
     if report_dir:
+        report_dir.mkdir(parents=True, exist_ok=True)
         lock = (report_dir / "sweep.lock").open("w")
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -608,17 +647,13 @@ def main() -> int:
             state=json.loads(documents[0]),
             documents=documents,
             apply=args.apply,
+            report_dir=report_dir,
         )
         report = sweep.run()
     except Exception as exc:
         error_text = f"{type(exc).__name__}: {exc}"[:240]
-        if sweep is not None and report_dir and sweep.entries:
-            try:
-                write_sweep_log(report_dir, sweep, request["settings"]["log_retention_days"])
-            except OSError:
-                pass
         if sweep is not None:
-            errors = [*sweep.errors, error_text]
+            errors = [error_text, *sweep.errors]
             report = {
                 "finished_at": utc_now(),
                 "applied": args.apply,
@@ -642,7 +677,7 @@ def main() -> int:
         print(json.dumps(report), file=sys.stderr)
         return 1
     if report_dir:
-        write_sweep_log(report_dir, sweep, request["settings"]["log_retention_days"])
+        prune_sweep_logs(report_dir, request["settings"]["log_retention_days"])
         write_json(report_dir / "last-report.json", report)
     else:
         for entry in sweep.entries:
