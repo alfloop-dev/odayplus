@@ -1256,7 +1256,9 @@ def test_live_domain_state_and_idempotency_are_tenant_isolated(
                     json={"url": retained["originalUrl"]},
                 )
                 assert replay.status_code == 200, replay.text
-                assert replay.json() == detail.json()
+                # Only a read says whether the case can be retried; these have no durable job.
+                assert detail.json()["retryAvailable"] is False and "retryAvailable" not in replay.json()
+                assert {**replay.json(), "retryAvailable": False} == detail.json()
                 other = headers_b if headers is headers_a else headers_a
                 denied = client.get(
                     f"{BASE}/network-listings/intake/{retained['id']}", headers=other,

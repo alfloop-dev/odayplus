@@ -8,6 +8,7 @@ import { StateMatrix } from "./StateMatrix";
 import {
   matchLabel,
   matchTone,
+  IN_FLIGHT_STAGES,
   rowActionLabel,
   shortUrl,
   stageLabel,
@@ -56,6 +57,13 @@ export function ListingInboxIntakeView({
   const permitted = canView(activeRoleId);
   const canSubmit = canPerform("submit", activeRoleId);
   const canRetry = canPerform("retry", activeRoleId);
+  // The backend decides whether a case can be retried. In the other stages a
+  // person already has a next step, which stays the row's one action.
+  const retriesFromRow = (record: AssistedIntake) =>
+    record.retryAvailable === true && canRetry && Boolean(onRetryIntake) &&
+    (record.stage === "FAILED" || IN_FLIGHT_STAGES.includes(record.stage));
+  const nextActionLabel = (record: AssistedIntake) =>
+    retriesFromRow(record) ? "重試" : record.stage === "FAILED" ? "查看原因" : rowActionLabel(record);
 
   useEffect(() => { setIsStateMatrixOpen(false); }, [activeRoleId]);
 
@@ -478,8 +486,8 @@ export function ListingInboxIntakeView({
                     <div className={styles.inboxMetadataGroup}>
                       <span data-testid={`intake-row-masking-${record.id}`}>{record.masked === true ? "欄位已遮蔽" : record.masked === false ? "欄位未遮蔽" : "遮蔽狀態尚未提供"}</span>
                       <span data-testid={`intake-row-restriction-${record.id}`}>{record.restricted === true ? "資料受限制" : record.restricted === false ? "資料未受限制" : "資料限制尚未提供"}</span>
-                      <span>{record.failure?.retryable === true ? "可重試" : record.failure?.retryable === false ? "不可重試" : "重試狀態尚未提供"}</span>
-                      <span>{record.failure?.nextAction ?? (record.stage === "NEEDS_REVIEW" ? "待人工覆核" : rowActionLabel(record))}</span>
+                      <span>{record.retryAvailable === true ? "可重試" : record.retryAvailable === false ? "不可重試" : "重試狀態尚未提供"}</span>
+                      <span>{record.failure?.nextAction ?? (record.stage === "NEEDS_REVIEW" ? "待人工覆核" : nextActionLabel(record))}</span>
                     </div>
                   </div>
                   <button
@@ -487,7 +495,7 @@ export function ListingInboxIntakeView({
                     data-testid={`intake-row-action-${record.id}`}
                     onClick={(e) => {
                       e.stopPropagation();
-                      if (record.stage === "FAILED" && record.failure?.retryable && canRetry && onRetryIntake) onRetryIntake(record.id);
+                      if (retriesFromRow(record)) onRetryIntake?.(record.id);
                       else onOpenDetail(record.id);
                     }}
                     type="button"
@@ -495,7 +503,7 @@ export function ListingInboxIntakeView({
                   >
                     {readOnly
                       ? "開啟"
-                      : record.stage === "FAILED" && record.failure?.retryable
+                      : retriesFromRow(record)
                         ? "重試"
                         : record.stage === "NEEDS_REVIEW"
                           ? "覆核"
@@ -503,7 +511,7 @@ export function ListingInboxIntakeView({
                             ? "認領"
                             : record.stage === "AWAITING_ASSISTED_ENTRY"
                               ? "要求補正"
-                              : rowActionLabel(record)} →
+                              : nextActionLabel(record)} →
                   </button>
                 </div>
               );

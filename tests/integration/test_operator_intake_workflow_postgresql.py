@@ -383,7 +383,10 @@ def test_retained_operator_replay_reads_and_transfers_same_canonical_workflow(br
         aid, sid = record["assignmentId"], record["slaInstanceId"]
         before = _snapshot(bundle)
         replay = client.post(f"{BASE}/intake/submit", json=body, headers=headers)
-        assert replay.status_code == 200 and replay.json() == record
+        # Only a read says whether the case can be retried; this one has no durable job.
+        assert record["retryAvailable"] is False
+        assert replay.status_code == 200 and {**replay.json(), "retryAvailable": False} == record
+        assert "retryAvailable" not in replay.json()
         assert _snapshot(bundle) == before
         assert bundle.operator_intake_repository_for_tenant(TENANT).list_intakes() == []
         assert len(before[0]) == len(before[1]) == len(before[2]) == 1

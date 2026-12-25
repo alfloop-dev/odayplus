@@ -38,19 +38,20 @@ class DeferredDenialAudit:
     An allowed check is written through, so it commits or rolls back with the
     write it admitted. A denial is held, because the refusal it causes rolls the
     transaction back. ``attempt_recorded`` means the caller recorded the allowed
-    attempt before the transaction, so repeating that check adds nothing.
+    attempt before the transaction, so repeating that check adds nothing. A
+    caller that records the attempt through this same audit sets it afterwards.
     """
 
     def __init__(self, sink: Any, *, attempt_recorded: bool = False) -> None:
         self._sink = sink
-        self._attempt_recorded = attempt_recorded
+        self.attempt_recorded = attempt_recorded
         self.denials: list[AuditEvent] = []
 
     def record(self, event: AuditEvent) -> AuditEvent:
         if event.outcome == "deny":
             self.denials.append(event)
             return event
-        return event if self._sink is None or self._attempt_recorded else self._sink.record(event)
+        return event if self._sink is None or self.attempt_recorded else self._sink.record(event)
 
 
 @contextmanager
@@ -186,16 +187,33 @@ def _declared_query_scope_tenant(tenant_id: str | None) -> str | None:
     return None
 
 
+def _is_v1_intake(resource: dict[str, Any]) -> bool:
+    """Recognize a stored V1 Intake, or a reference to one, by the ID only it carries alone.
+
+    A Listing or Candidate that remembers its originating Intake has its own ID.
+    """
+    return bool(resource.get("intake_id")) and not any(
+        resource.get(name) for name in ("id", "listingId", "listing_id"))
+
+
 def _access_target(resource: dict[str, Any] | None, tenant_id: str | None) -> ResourceDescriptor:
     """Name what an access record is about: one stored object, or a declared query scope."""
     if resource is None:
         return ResourceDescriptor(type=COLLECTION_RESOURCE_TYPE, resource_id=None,
                                   tenant_id=_declared_query_scope_tenant(tenant_id))
+    v1_intake = _is_v1_intake(resource)
     return ResourceDescriptor(
-        type="intake" if ("url" in resource or "parsedFields" in resource) else "listing",
-        resource_id=resource.get("id") or resource.get("listingId") or resource.get("listing_id"),
+        type="intake" if v1_intake or "url" in resource or "parsedFields" in resource else "listing",
+        resource_id=(resource["intake_id"] if v1_intake else
+                     resource.get("id") or resource.get("listingId") or resource.get("listing_id")),
         tenant_id=_target_resource_tenant(resource),
     )
+
+
+def _refused_target(record: dict[str, Any] | None, principal: Principal) -> ResourceDescriptor:
+    """Name a refused row. A request on no stored object is a collection in the caller's tenant."""
+    target = _access_target(record, principal.tenant_id)
+    return target if target.resource_id is not None else _access_target(None, principal.tenant_id)
 
 
 def _access_event(principal: Principal, action: Action, target: ResourceDescriptor,
@@ -214,17 +232,14 @@ def unavailable_flag_denial(principal: Principal, action: Action, record: dict[s
     names no object, such as a batch that does not exist yet, is refused as a
     collection in the caller's verified tenant.
     """
-    target = _access_target(record, None)
-    if target.resource_id is None:
-        target = _access_target(None, principal.tenant_id)
-    return _access_event(principal, action, target,
+    return _access_event(principal, action, _refused_target(record, principal),
                          Decision.deny(reason, policy_id="intake_feature_flag"), correlation_id)
 
 
-def intake_access_denial(principal: Principal, action: Action, record: dict[str, Any], *,
+def intake_access_denial(principal: Principal, action: Action, record: dict[str, Any] | None, *,
                          reason: str, correlation_id: str | None) -> AuditEvent:
-    """The denial of a stored row refused by a rule outside ``authorize_intake_action``."""
-    return _access_event(principal, action, _access_target(record, None),
+    """The denial of a stored row, or of a collection, by a rule outside ``authorize_intake_action``."""
+    return _access_event(principal, action, _refused_target(record, principal),
                          Decision.deny(reason, policy_id="intake_authorization"), correlation_id)
 
 
@@ -360,7 +375,10 @@ def authorize_intake_action(
     # about which tenant was actually evaluated.
     is_collection_request = resource is None
     target = _access_target(resource, tenant_id)
-    target_tenant, res_type, res_id = target.tenant_id, target.type, target.resource_id
+    target_tenant, res_id = target.tenant_id, target.resource_id
+    # A waiver keeps matching a V1 Intake by the type it was approved against.
+    # Naming the record's kind correctly must not open or close any waiver.
+    waiver_type = "listing" if resource is not None and _is_v1_intake(resource) else target.type
     scope_subject = collection_scope if is_collection_request else resource
 
     def _raise_and_audit(status_code: int, detail: str, *, decision: Decision | None = None) -> None:
@@ -390,7 +408,7 @@ def authorize_intake_action(
     tenant_decision = check_tenant_isolation(
         principal=principal,
         resource_tenant_id=target_tenant,
-        resource_type=res_type,
+        resource_type=waiver_type,
         resource_id=res_id,
         waiver=effective_waiver,
         waiver_registry=waiver_registry,

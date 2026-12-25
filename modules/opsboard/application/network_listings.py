@@ -33,6 +33,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import logging
 import math
 import re
 import sqlite3
@@ -75,6 +76,8 @@ _CUT_OVER_FLAG = "assisted_intake_v1_write"
 _UNFINISHED_JOB_STAGES = frozenset({
     "SUBMITTED", "CHECKING_IDENTITY", "CHECKING_SOURCE_POLICY", "RETRIEVING", "PARSING", "MATCHING",
 })
+
+_LOGGER = logging.getLogger(__name__)
 
 # A composition that never mentions a flag owner is not wired to the cutover yet
 # and keeps its original behavior. Passing an absent or unusable owner is a
@@ -2795,6 +2798,84 @@ class NetworkListingService:
                 return _copy(intake)
         raise NetworkListingNotFound(f"assisted intake record {intake_id} not found")
 
+    def read_intakes(self, intake_id: str | None = None, *, selected_heat_zone_id: str | None = None,
+                     tenant_id: str | None = None) -> tuple[list[dict[str, Any]], Callable[..., dict[str, bool | None]]]:
+        """One case or the list, with ``retry_availability`` of the same read.
+
+        The live composition loads the whole tenant for every call to this
+        service. A reader that needs both would otherwise load it twice.
+        """
+        rows = ([self.get_intake(intake_id)] if intake_id is not None
+                else self.list_intakes(selected_heat_zone_id, tenant_id=tenant_id))
+        return rows, self.retry_availability
+
+    def _retryable_job(self, intake: dict[str, Any], tenant_id: str, job_queue: Any) -> Any | None:
+        """The one rule for which case ``retry_intake`` takes; every refusal is raised.
+
+        Returns the job to replay, or None for a case that has none and is
+        processed again in place. It writes nothing and takes no lock, so
+        ``retry_availability`` asks the same question for the readers.
+        """
+        prepare_async = getattr(self._intakes, "prepare_async_submission", None)
+        intake_id = intake["id"]
+        # A worker stopped by the cutover leaves the case in its last stage. Only
+        # its durable job, checked below, can then tell a dead case from a running one.
+        unfinished = (prepare_async is not None and bool(intake.get("jobId"))
+                      and intake["stage"] in _UNFINISHED_JOB_STAGES)
+        if not unfinished and intake["stage"] not in {"FAILED", "READY", "NEEDS_REVIEW", "AWAITING_ASSISTED_ENTRY"}:
+            raise NetworkListingConflict(f"intake {intake_id} is in stage {intake['stage']} and cannot be retried")
+
+        if prepare_async is None:
+            if job_queue is None or not intake.get("idempotencyKey"):
+                return None
+            return job_queue.get_by_idempotency_key(intake["idempotencyKey"])
+        if intake.get("jobId"):
+            from shared.jobs.queue import JobStatus
+
+            prepare_async(job_queue)
+            job = job_queue.get(intake["jobId"])
+            if (job is None or job.payload.get("tenant_id") != tenant_id
+                    or job.payload.get("intake_id") != intake_id):
+                raise NetworkListingPolicyError("INTAKE_JOB_BINDING_REQUIRED")
+            if job.status != JobStatus.FAILED and (unfinished or job.status != JobStatus.PARTIAL):
+                raise NetworkListingConflict("INTAKE_JOB_NOT_RETRYABLE")
+            if (intake.get("failure") or {}).get("retryable") is False:
+                raise NetworkListingConflict("INTAKE_FAILURE_NOT_RETRYABLE")
+            return job
+
+        from modules.external_data.application.assisted_intake import resolve_source_policy
+
+        if resolve_source_policy(intake["originalUrl"]).policy == "APPROVED_RETRIEVAL":
+            from modules.listing.application.intake_workflow_bootstrap import (
+                IntakeWorkflowUnavailable,
+            )
+
+            raise IntakeWorkflowUnavailable("Canonical retry requires its linked durable retrieval job")
+        return None
+
+    def retry_availability(self, intakes: list[dict[str, Any]], *, tenant_id: str,
+                           job_queue: Any | None = None) -> dict[str, bool | None]:
+        """Say for each given case whether ``retry_intake`` has a failed job of it to replay.
+
+        A reader passes only the rows it shows, as stored and not masked. A case
+        without a durable job is never offered, and None means its job could not
+        be read. The source's cutover is not consulted: that refusal is the
+        command's, which states the reason.
+        """
+        from modules.listing.application.intake_workflow_bootstrap import IntakeWorkflowUnavailable
+
+        durable = getattr(self._intakes, "prepare_async_submission", None) is not None
+        available: dict[str, bool | None] = {}
+        for intake in intakes:
+            try:
+                available[intake["id"]] = durable and self._retryable_job(intake, tenant_id, job_queue) is not None
+            except (NetworkListingConflict, NetworkListingPolicyError, IntakeWorkflowUnavailable):
+                available[intake["id"]] = False
+            except Exception:
+                _LOGGER.exception("retry availability is unknown (intake_id=%s)", intake["id"])
+                available[intake["id"]] = None
+        return available
+
     @_atomic_intake_submission
     def correct_intake(
         self,
@@ -3445,33 +3526,10 @@ class NetworkListingService:
             return write.replayed_response
         intake = self._listing_intake(intake_id)
         self._refuse_cut_over_write(intake)
-        prepare_async = getattr(self._intakes, "prepare_async_submission", None)
-        # A worker stopped by the cutover leaves the case in its last stage. Only
-        # its durable job, checked below, can then tell a dead case from a running one.
-        unfinished = (prepare_async is not None and bool(intake.get("jobId"))
-                      and intake["stage"] in _UNFINISHED_JOB_STAGES)
-        if not unfinished and intake["stage"] not in {"FAILED", "READY", "NEEDS_REVIEW", "AWAITING_ASSISTED_ENTRY"}:
-            raise NetworkListingConflict(f"intake {intake_id} is in stage {intake['stage']} and cannot be retried")
-
-        job = None
-        if prepare_async is not None and intake.get("jobId"):
-            prepare_async(job_queue)
-            job = job_queue.get(intake["jobId"])
-            if (job is None or job.payload.get("tenant_id") != tenant_id
-                    or job.payload.get("intake_id") != intake_id):
-                raise NetworkListingPolicyError("INTAKE_JOB_BINDING_REQUIRED")
-        elif prepare_async is None and job_queue is not None and intake.get("idempotencyKey"):
-            job = job_queue.get_by_idempotency_key(intake["idempotencyKey"])
+        job = self._retryable_job(intake, tenant_id, job_queue)
         if job is not None:
-            if prepare_async is not None:
-                from shared.jobs.queue import JobStatus
-
-                if job.status != JobStatus.FAILED and (unfinished or job.status != JobStatus.PARTIAL):
-                    raise NetworkListingConflict("INTAKE_JOB_NOT_RETRYABLE")
-                if (intake.get("failure") or {}).get("retryable") is False:
-                    raise NetworkListingConflict("INTAKE_FAILURE_NOT_RETRYABLE")
             intake["stage"] = "SUBMITTED"
-            if prepare_async is not None:
+            if getattr(self._intakes, "prepare_async_submission", None) is not None:
                 job_queue.replay(job.job_id, expected_version=job.version, fence_token=job.fence_token)
             else:
                 job_queue.replay(job.job_id)
@@ -3507,12 +3565,6 @@ class NetworkListingService:
         from modules.external_data.security import redact_sensitive_snapshot
 
         policy = resolve_source_policy(intake["originalUrl"])
-        if prepare_async is not None and policy.policy == "APPROVED_RETRIEVAL":
-            from modules.listing.application.intake_workflow_bootstrap import (
-                IntakeWorkflowUnavailable,
-            )
-
-            raise IntakeWorkflowUnavailable("Canonical retry requires its linked durable retrieval job")
         if policy.quarantines or policy.policy in {"POLICY_UNKNOWN", "SOURCE_BLOCKED"}:
             intake["stage"] = "QUARANTINED"
             intake["matchResult"] = {

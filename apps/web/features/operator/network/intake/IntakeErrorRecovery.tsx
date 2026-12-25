@@ -10,6 +10,8 @@ export type IntakeErrorRecoveryProps = {
   stage?: string;
   correlationId?: string | null;
   preservedInput?: Record<string, unknown> | null;
+  /** The backend's answer for this case. Without a `true`, no retry is offered. */
+  retryAvailable?: boolean | null;
   onRetry?: (overrides?: { overrideRetryBudget?: boolean; riskAcknowledged?: boolean }) => void;
   onReplayDlq?: (jobId?: string) => void;
   onCancel?: () => void;
@@ -23,6 +25,7 @@ export function IntakeErrorRecovery({
   stage = "FAILED",
   correlationId,
   preservedInput,
+  retryAvailable,
   onRetry,
   onReplayDlq,
   onCancel,
@@ -40,7 +43,13 @@ export function IntakeErrorRecovery({
     (error as any)?.message ??
     (error as IntakeApiError | undefined)?.summary ??
     "UNAVAILABLE - 後端尚未提供錯誤明細。";
-  const isRetryable = (error as any)?.retryable ?? false;
+  // The badge and the button read the same backend answer. The error's own
+  // `retryable` flag describes the failure or a refused command, not the case.
+  const retryBadge = retryAvailable === true
+    ? { label: "↺ 可自動重試 (Retryable)", background: "#fef3c7", color: "#92400e" }
+    : retryAvailable === false
+      ? { label: "🚫 不可直接重試 (Non-retryable)", background: "#fee2e2", color: "#b91c1c" }
+      : { label: "重試狀態尚未提供 (UNAVAILABLE)", background: "#f1f5f9", color: "#475569" };
   const corrId =
     (error as any)?.correlation_id ??
     (error as IntakeApiError | undefined)?.correlationId ??
@@ -117,12 +126,12 @@ export function IntakeErrorRecovery({
             fontWeight: 700,
             padding: "2px 8px",
             borderRadius: "999px",
-            background: isRetryable ? "#fef3c7" : "#fee2e2",
-            color: isRetryable ? "#92400e" : "#b91c1c",
+            background: retryBadge.background,
+            color: retryBadge.color,
           }}
           data-testid="error-retryable-badge"
         >
-          {isRetryable ? "↺ 可自動重試 (Retryable)" : "🚫 不可直接重試 (Non-retryable)"}
+          {retryBadge.label}
         </span>
       </div>
 
@@ -192,7 +201,7 @@ export function IntakeErrorRecovery({
 
       {/* Action Toolbar */}
       <div style={{ display: "flex", flexWrap: "wrap", gap: "8px", justifyContent: "flex-end" }}>
-        {onRetry && isRetryable && (
+        {onRetry && retryAvailable === true && (
           <button
             type="button"
             onClick={() => onRetry()}

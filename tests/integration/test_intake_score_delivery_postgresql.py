@@ -24,6 +24,7 @@ from shared.audit.durable_delivery import JOB_TYPE as DURABLE_AUDIT_JOB_TYPE
 from shared.jobs.queue import JobFenceRejectedError, JobStatus
 from tests.intake_registry_fixture import APPROVER, MANAGER, TENANT
 from tests.integration.test_intake_registry_calendar_postgresql import _bundle
+from tests.integration.test_network_listing_mutation_atomicity import _access_events, _v1_client
 from tests.integration.test_operator_intake_promotion_postgresql import (
     _promotion_client,
     _ready_intake,
@@ -446,7 +447,7 @@ def test_score_retry_preserves_candidate_and_rechecks_authority_and_version(brid
 
     bundle = _bundle(bridge_database, monkeypatch)
     try:
-        client = _promotion_client(bundle)
+        client = _v1_client(bundle)
         intake, _, receipt = _approved_score(bridge_database, bundle, client)
         job_id = receipt["site_score_job_id"]
         handle_intake_score(_claim(bundle, job_id), bundle, model_runtime=InvalidInputRuntime())
@@ -459,8 +460,12 @@ def test_score_retry_preserves_candidate_and_rechecks_authority_and_version(brid
         body = {"checkpoint": "SCORE_QUEUED", "reason": "The synthetic input has been repaired"}
         headers = {**_reviewer_headers("synthetic-replay-score"), "If-Match": current.headers["etag"]}
         staff = {**_headers(MANAGER, key="synthetic-staff-score-retry"), "x-roles": "expansion_user", "x-operator-role": "expansion-staff", "If-Match": current.headers["etag"]}
+        seen = _access_events(bundle)
         denied = client.post(f"/api/v1/jobs/{job_id}/retry", json=body, headers=staff)
         assert denied.status_code == 403, denied.text
+        (refusal,) = _access_events(bundle, seen)
+        assert (refusal.outcome, refusal.action, refusal.resource, refusal.metadata["reason"], refusal.actor) == (
+            "deny", "update", f"intake/{intake['id']}", "ROLE_DENIED", MANAGER)
         stale = client.post(f"/api/v1/jobs/{job_id}/retry", json=body, headers={**headers, "If-Match": 'W/"1"'})
         assert stale.status_code == 409, stale.text
         override = client.post(f"/api/v1/jobs/{job_id}/retry", json={**body, "override_retry_budget": True, "risk_acknowledged": True}, headers=headers)
@@ -531,7 +536,7 @@ def test_job_parent_scope_is_rechecked_before_read_or_replay(bridge_database, mo
     bundle = _bundle(bridge_database, monkeypatch)
     second = _bundle(bridge_database, monkeypatch)
     try:
-        client = _promotion_client(bundle)
+        client = _v1_client(bundle)
         intake, _, receipt = _approved_score(bridge_database, bundle, client)
         job_id = receipt["site_score_job_id"]
         if operation == "replay":
@@ -553,6 +558,7 @@ def test_job_parent_scope_is_rechecked_before_read_or_replay(bridge_database, mo
 
         headers = {**_reviewer_headers("synthetic-scope-score-replay"),
                    "x-heat-zone-ids": "synthetic-permitted-zone", "If-Match": f'W/"{before["version"]}"'}
+        seen = _access_events(bundle)
         with monkeypatch.context() as patch:
             patch.setattr(bundle.assisted_intake_store, "_read_locked", revoke_before_lock)
             response = (client.get(f"/api/v1/jobs/{job_id}/receipt", headers=headers)
@@ -560,6 +566,9 @@ def test_job_parent_scope_is_rechecked_before_read_or_replay(bridge_database, mo
                             f"/api/v1/jobs/{job_id}/retry",
                             json={"checkpoint": "SCORE_QUEUED", "reason": "Synthetic scope withdrawal"}, headers=headers))
         assert revoked and response.status_code == 403, response.text
+        assert [(event.outcome, event.resource) for event in _access_events(bundle, seen)] == [
+            *([("allow", f"intake/{intake['id']}")] if operation == "replay" else []),
+            ("deny", f"intake/{intake['id']}")]
         assert _physical(bridge_database, job_id) == before
         assert len(bundle.listing_repository_for_tenant(TENANT).list_candidates()) == 1
     finally:

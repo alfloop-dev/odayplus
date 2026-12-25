@@ -536,14 +536,15 @@ test.describe("Assisted Listing Intake — Package 7 product surfaces", () => {
     const failure = page.getByTestId("intake-error-recovery");
     await expect(failure).toContainText("ODP-INTAKE-RETRIEVAL-TIMEOUT");
     await expect(page.getByTestId("error-retryable-badge")).toContainText(
-      "可自動重試",
+      "不可直接重試",
     );
     await expect(failure).toContainText("建議處置");
     await expect(page.getByTestId("error-next-action")).not.toHaveText(
       "UNAVAILABLE",
     );
 
-    await expect(page.getByTestId("error-action-retry")).toBeVisible();
+    // This retained case has no durable job, so the retry command would refuse it (503).
+    await expect(page.getByTestId("error-action-retry")).toHaveCount(0);
     await page.getByTestId("error-toggle-preserved-input").click();
     await expect(page.getByTestId("error-preserved-input-json")).toContainText(scenario.original_url);
     const restored = await reloadPgIntake(page, scenario);

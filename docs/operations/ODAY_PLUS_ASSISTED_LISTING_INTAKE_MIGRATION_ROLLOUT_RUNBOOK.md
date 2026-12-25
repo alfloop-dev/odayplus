@@ -709,19 +709,67 @@ outside the scope, a caller without the role, and an account the workflow regist
 | `pauseSla`, `resumeSla` | None, never written | One |
 | The six `/receipt` observers of `assignIntake`, `claimAssignment`, `transferAssignment`, `completeAssignment`, `pauseSla` and `resumeSla` | None, never written | One |
 
-Allowed records keep their time, number and content: one for each allowed attempt on the
-five matrix entries (`requestCandidatePromotion`, `retryJob` and the three reads), none on
-the others. They commit or roll back with the transaction, so a stale version still leaves
+Allowed records keep their time and number: one for each allowed attempt on the five
+matrix entries (`requestCandidatePromotion`, `retryJob` and the three reads), none on the
+others. They commit or roll back with the transaction, so a stale version still leaves
 none. The native unit reads no rollout flag, so holding the audit chain there cannot wait
 on the flag row. Keep it that way: read a flag before the first access record.
 
+The retained part of the V1 entries now leaves the same record. One request dependency in
+`listings.py`, `retained_access`, holds the denial in `deferred_denials` and writes it after
+every transaction the entry opened. An entry names its stored row with `access.concerns`
+before its first own check, and passes `access.audit` to the shared matrix, so a request
+never leaves two denials. Statuses, codes and business data are the same. Measured through
+the routes with synthetic rows: the causes in the table on process-local rows, and a scope
+and a role refusal of every Intake command on isolated PostgreSQL. The score job causes were
+tested on PostgreSQL only:
+
+| Retained entry | Refusals raised outside the matrix, no denial record before | Now |
+|---|---|---|
+| `getIntake` | The row is in another tenant | One |
+| `proposeCorrection` | Another tenant; the case left the scope before the locks; `FIELD_MASKED` | One |
+| `assignIntake` | Another tenant; outside the scope; no role; the workflow registry refuses the actor or the target | One |
+| `cancelIntake` | Another tenant; the case left the scope before the locks | One |
+| `quarantineIntake` | Another tenant; outside the scope; no role | One |
+| `reopenIntake` | Another tenant; `SELF_REVIEW_DENIED` | One |
+| `requestCandidatePromotion`, `getIntakePromotionDecision` | Another tenant | One |
+| `getPromotionDecision` | The decision is in another tenant; its Intake is missing | One |
+| `reviewPromotionDecision` | The decision or its Intake is in another tenant; the Intake is missing; outside the scope; no role; `SELF_REVIEW_DENIED`; `TEST_CONTROL_DENIED` | One |
+| `retryJob` | The job or its Intake is in another tenant; for a score job, the caller is not an approver | One |
+| `getJobReceipt` | The job is in another tenant | One |
+| `getIdentityDecision` | The decision is in another tenant | One |
+| `reviewIdentityDecision` | The decision is in another tenant; outside the scope; no role; `SELF_REVIEW_DENIED`; `FIELD_MASKED` | One |
+| `requestIdentityDecisionReversal` | The decision is in another tenant; outside the scope | One |
+| `claimAssignment`, `transferAssignment`, `completeAssignment` | The assignment or its Intake is in another tenant; the Intake is missing; outside the scope; no role; the workflow registry refuses | One |
+| `listAssignmentTransferTargets` | The same, without the role check, which it does not have | One |
+| `pauseSla`, `resumeSla` | The SLA or its Intake is in another tenant; the Intake is missing; outside the scope; no role; the workflow registry refuses | One |
+| `previewXlsxBatch`, `commitXlsxBatch` | The submitted scope is not the caller's | One, against the collection |
+| `listSavedViews`, `createSavedView` | No role | One, against the collection |
+| Every entry behind `require_actor` | The caller has no tenant scope, or the tenant or subject is not a UUID | One, against the collection |
+
+A scope or role refusal by the shared matrix already left one record on the other entries
+and still does. `listInitialAssignmentTargets` and the six `/receipt` observers have no
+retained part; they answer 404 there. A few checks are repeated inside a command after an
+earlier one has already refused the same cause: the field mask, `SELF_REVIEW_DENIED` on an
+identity decision, and the tenant of a score job or of a promotion read through its Intake.
+No test reaches the repeats. They raise inside the same dependency, which records any 403.
+
+Access records of a V1 Intake, allowed or denied, now read `intake/<intake_id>`. Before,
+the matrix wrote `listing` without an ID, because V1 rows carry `intake_id` and not `id`.
+`_access_target` in `intake_authorization.py` decides this for every route. A Listing or
+Candidate that remembers its Intake has its own ID and keeps its own name. Records
+written before this change are not rewritten; search those by caller, time and
+correlation ID. Cross-tenant waivers still match a V1 Intake by the type `listing`, as
+they did before, so the new name neither opens nor closes a waiver.
+
 Still open in `listings.py`, not changed:
 
-- Matrix records name the kind `listing` without an ID, because V1 rows carry `intake_id`
-  and not `id`. This is true of allowed records and of the matrix's own denials. The caller,
-  time and correlation ID identify the request. Denials added by the unit name the Intake.
-- The retained part of the assignment, SLA, quarantine and review commands still answers its
-  own role and scope 403 without an access record. Only the native part is covered above.
+- Create requests, and the match, merge, split and unmerge proposals, name no stored
+  Intake. Their matrix records stay `listing` without an ID.
+- An identity decision or assignment with no linked Intake is refused as
+  `listing_collection`, without its own ID.
+- Listing import and address correction or rollback raise their own 403s without this
+  record. They are not Intake entries.
 
 | V1 command | Row whose source is checked |
 |---|---|
@@ -798,9 +846,33 @@ beginning.
 | The job belongs to another tenant or case | Operator route 422 `INTAKE_JOB_BINDING_REQUIRED`; job route 404 |
 
 A refusal changes neither the case nor the job. The same key returns its first receipt, and
-of several keys sent together only one queues the job. Use the API for the unfinished
-stages: the Operator inbox offers retry only for `FAILED` cases, and the detail screen has
-not been tested for the others. The API path is tested on isolated PostgreSQL only.
+of several keys sent together only one queues the job.
+
+The Operator inbox and detail screen offer this retry for `FAILED` and for the unfinished
+stages above. The list and detail responses carry `retryAvailable`, and the screens show
+the button from it alone within those stages. It comes from `_retryable_job` in
+`network_listings.py`, the same rule the command runs, and from the caller's own grant:
+
+| `retryAvailable` | Meaning |
+|---|---|
+| `true` | The case has a durable job that the command would queue again for this caller |
+| `false` | The command would refuse the job or the caller, or the case has no durable job |
+| `null` | The job could not be read. The API logs `retry availability is unknown`, and the screens offer no retry |
+
+The retry badge on the detail screen reads the same value: `可自動重試`, `不可直接重試`, or
+`重試狀態尚未提供` when there is no answer. It no longer reads the recorded failure's own flag.
+
+The list reads jobs only for the rows on the page it returns, and each read loads the
+tenant once for both the rows and the rule (`read_intakes`). `retryAvailable` does not
+read the cutover flag: while the source is still cut over the button can show, and pressing
+it displays the 409 above and changes neither the case nor the job. If a response is lost,
+pressing again sends the same key, so the job is queued once. After a page reload the key
+is new, and the command then answers 409 because the job is already queued. The inbox
+filter `retryable` still selects by the recorded failure, not by the job. A `FAILED` case
+without a durable job no longer shows a retry, because the command refused it with 503.
+
+This is tested with component tests and through the HTTP routes on isolated PostgreSQL
+only. It has not been run in a browser or in a shared environment.
 
 After target authority, section 5.2 applies instead and legacy writes must not be
 resumed this way.

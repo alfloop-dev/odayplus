@@ -15,7 +15,7 @@ the HTTP boundary. They compose through apps.api.app.routes.operator.
 from __future__ import annotations
 
 import os
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from functools import partial
@@ -74,7 +74,7 @@ from modules.opsboard.application.network_read_scope import (
 from modules.opsboard.application.operator_actor import operator_actor
 from shared.api.errors import ErrorResponse
 from shared.audit import InMemoryAuditLog
-from shared.auth import Action, DataClassification, Principal, Role
+from shared.auth import Action, DataClassification, Principal, Role, rbac_allows
 from shared.infrastructure.persistence.assisted_listing_intake import (
     AssistedIntakePersistenceConflict,
 )
@@ -487,6 +487,49 @@ def create_network_listings_sub_router(
                 if check is not None:
                     check(exc.record, flag_read_failed=True)
                 raise
+
+    def authorize_retry(request: Request, current: dict[str, Any], *, audit: Any,
+                        flag_read_failed: bool = False) -> None:
+        """The caller's grant on the retry of one stored case."""
+        authorize_intake_action(
+            get_principal(request),
+            "reopen_quarantine" if current.get("stage") == "QUARANTINED" else "reopen_failed",
+            resource=current,
+            operator_role_id=get_operator_role_id(request),
+            audit_log=audit,
+            correlation_id=request.headers.get("x-correlation-id"), flag_read_failed=flag_read_failed,
+        )
+
+    def read_intakes(request: Request, intake_id: str | None = None, **filters: Any) -> tuple[list[dict[str, Any]], Any]:
+        """Stored rows, with the retry rule of the same read for a caller who may write."""
+        reader = active_service(request)
+        # The same permission the write guard of the command asks for.
+        if rbac_allows(get_principal(request), "listing", Action.UPDATE):
+            return reader.read_intakes(intake_id, **filters)
+        return [reader.get_intake(intake_id)] if intake_id is not None else reader.list_intakes(**filters), None
+
+    def with_retry_availability(request: Request, availability: Callable[..., dict[str, bool | None]] | None,
+                                stored: Iterable[dict[str, Any]],
+                                shown: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Add to each shown case whether this caller's retry would be accepted now.
+
+        ``availability`` comes with the rows from ``read_intakes``; None offers nothing.
+        ``stored`` are the rows as the service returned them, because the shown
+        ones may be masked. Asking is not an attempt, so it leaves no record.
+        """
+        rows, wanted = {}, {item["id"] for item in shown}
+        for row in stored:
+            if availability is not None and row["id"] in wanted:
+                try:
+                    authorize_retry(request, row, audit=None)
+                except HTTPException:
+                    continue
+                rows[row["id"]] = row
+        available = availability(
+            list(rows.values()), tenant_id=get_principal(request).tenant_id,
+            job_queue=getattr(request.app.state, "job_queue", None),
+        ) if rows else {}
+        return [{**item, "retryAvailable": available.get(item["id"], False)} for item in shown]
 
     def visible_rows(principal: Principal, operator_role_id: str | None,
                      snap: dict[str, Any]) -> dict[str, Any]:
@@ -961,7 +1004,8 @@ def create_network_listings_sub_router(
             correlation_id=correlation_id,
             tenant_id=principal.tenant_id,
         )
-        intakes = active_service(request).list_intakes(
+        intakes, availability = read_intakes(
+            request,
             selected_heat_zone_id=selected_heat_zone_id,
             tenant_id=principal.tenant_id,
         )
@@ -986,7 +1030,7 @@ def create_network_listings_sub_router(
 
         if is_staff:
             intakes = [intake for intake in intakes if is_record_owner(principal, intake)]
-        intakes = [i for i in intakes if intake_resource_in_scope(principal, i)]
+        intakes = stored = [i for i in intakes if intake_resource_in_scope(principal, i)]
         if collection_rows_are_scope_projected(principal):
             intakes = [project_intake_record(intake) for intake in intakes]
         visible = [mask_intake(principal, intake) for intake in intakes]
@@ -1085,7 +1129,7 @@ def create_network_listings_sub_router(
             else ("partial" if any(not i.get("rawSnapshot") for i in page_items) else "complete")
         )
         return {
-            "items": page_items,
+            "items": with_retry_availability(request, availability, stored, page_items),
             "total": total,
             "page": page,
             "pageSize": page_size,
@@ -1101,7 +1145,7 @@ def create_network_listings_sub_router(
         try:
             principal = get_principal(request)
             operator_role_id = get_operator_role_id(request)
-            intake = active_service(request).get_intake(intake_id)
+            (intake,), availability = read_intakes(request, intake_id)
             correlation_id = request.headers.get("x-correlation-id") or request.headers.get(
                 "X-Correlation-Id"
             )
@@ -1113,9 +1157,8 @@ def create_network_listings_sub_router(
                 audit_log=audit_log,
                 correlation_id=correlation_id,
             )
-            if principal.has_role(Role.OPERATOR_VIEWER):
-                intake = project_intake_record(intake)
-            return mask_intake(principal, intake)
+            shown = project_intake_record(intake) if principal.has_role(Role.OPERATOR_VIEWER) else intake
+            return with_retry_availability(request, availability, [intake], [mask_intake(principal, shown)])[0]
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except NetworkListingNotFound as exc:
@@ -1268,25 +1311,12 @@ def create_network_listings_sub_router(
     ) -> dict[str, Any]:
         try:
             principal = get_principal(request)
-            operator_role_id = get_operator_role_id(request)
             intake = active_service(request).get_intake(intake_id)
             actor = operator_actor(principal)
-
-            def authorize_retry(current: dict[str, Any], *, audit: Any = audit_log,
-                                flag_read_failed: bool = False) -> None:
-                authorize_intake_action(
-                    principal,
-                    "reopen_quarantine" if current.get("stage") == "QUARANTINED" else "reopen_failed",
-                    resource=current,
-                    operator_role_id=operator_role_id,
-                    audit_log=audit,
-                    correlation_id=x_correlation_id, flag_read_failed=flag_read_failed,
-                )
-
-            authorize_retry(intake)
+            authorize_retry(request, intake, audit=audit_log)
 
             job_queue = getattr(request.app.state, "job_queue", None)
-            with command_check(request, authorize_retry) as check:
+            with command_check(request, partial(authorize_retry, request)) as check:
                 result = active_service(request).retry_intake(
                     intake_id=intake_id,
                     actor_role_id=actor.role_id,

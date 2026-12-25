@@ -162,6 +162,7 @@ describe("IntakeProcessingDetail production composition", () => {
       record={intake({
         stage: "QUARANTINED",
         correlationId: "corr-record-failure",
+        retryAvailable: false,
         failure: {
           code: "SOURCE_POLICY_BLOCKED",
           summary: "來源政策拒絕擷取",
@@ -186,6 +187,7 @@ describe("IntakeProcessingDetail production composition", () => {
     render(<IntakeProcessingDetail
       record={intake({
         stage: "FAILED",
+        retryAvailable: true,
         originalUrl: "https://www.synthetic.example/detail-50000001.html",
         canonicalUrl: "https://www.synthetic.example/detail-50000001.html",
         heatZoneId: "HZ-TPE",
@@ -208,6 +210,24 @@ describe("IntakeProcessingDetail production composition", () => {
     expect(box).toHaveTextContent("HZ-TPE");
     expect(box.textContent).not.toBe("{}");
     expect(screen.getByTestId("error-retryable-badge")).toHaveTextContent("可自動重試");
+  });
+
+  it("offers the backend's retry on a stopped case that recorded no failure", () => {
+    const onRetry = vi.fn();
+    const props = { onClose: vi.fn(), onRetry };
+    const { rerender } = render(<IntakeProcessingDetail {...props} record={intake({ stage: "PARSING", failure: null, retryAvailable: true })} />);
+    fireEvent.click(screen.getByTestId("error-action-retry"));
+    expect(onRetry).toHaveBeenCalledOnce();
+
+    rerender(<IntakeProcessingDetail {...props} canRetry={false} record={intake({ stage: "PARSING", failure: null, retryAvailable: true })} />);
+    expect(screen.queryByTestId("error-action-retry")).toBeNull();
+    // A running case shows no recovery surface at all; a failed one without the offer shows no button.
+    rerender(<IntakeProcessingDetail {...props} record={intake({ stage: "PARSING", failure: null, retryAvailable: false })} />);
+    expect(screen.queryByTestId("intake-error-recovery-section")).toBeNull();
+    rerender(<IntakeProcessingDetail {...props} record={intake({ stage: "FAILED", retryAvailable: false,
+      failure: { code: "PARSER_FAILED", summary: "解析失敗", nextAction: "RETRY", retryable: true } })} />);
+    expect(screen.getByTestId("intake-error-recovery-section")).toBeInTheDocument();
+    expect(screen.queryByTestId("error-action-retry")).toBeNull();
   });
 
   it("layers corrected field values over the durable submission context", () => {
@@ -489,6 +509,69 @@ describe("AssistedIntakeSection production container", () => {
     expect(new URLSearchParams(nav.state.search).getAll("extra")).toEqual(["a", "b"]);
     expect(new URLSearchParams(nav.state.search).get("viewMode")).toBe("map");
     expect(new URLSearchParams(nav.state.search).get("source")).toBe("shell-context");
+  });
+
+  describe("retry of a stopped case", () => {
+    const stopped = intake({ id: "IN-STOPPED", stage: "PARSING", failure: null, version: 4, retryAvailable: true });
+    const requeued = intake({ id: "IN-STOPPED", stage: "SUBMITTED", failure: null, version: 5, retryAvailable: false });
+
+    /** One stored case behind the real client; `answers` decides what each press receives. */
+    function backend(answers: Array<"lost" | "accepted" | "cut-over">) {
+      const presses: string[] = [];
+      let stored = stopped;
+      vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const path = new URL(String(input), "http://localhost").pathname;
+        if (path.endsWith("/IN-STOPPED/retry")) {
+          presses.push(new Headers(init?.headers).get("idempotency-key") ?? "");
+          const answer = answers[presses.length - 1];
+          if (answer === "cut-over") return json({ detail: "LEGACY_INTAKE_WRITE_RETIRED: synthetic reason" }, 409);
+          if (answer === "lost") throw new TypeError("synthetic lost response");
+          stored = requeued;
+          const { retryAvailable: _absent, ...receipt } = requeued;
+          return json(receipt);
+        }
+        if (path.endsWith("/intake/IN-STOPPED")) return json(stored);
+        if (path.endsWith("/promotion-decision")) return json({ code: "NOT_FOUND" }, 404);
+        return json({ items: [stored], total: 1, page: 1, pageSize: 10, counts: { needsReview: 0, awaitingEntry: 0, processing: 1, blocked: 0, ready: 0 }, evidenceState: "complete" });
+      }));
+      return presses;
+    }
+
+    it.each([
+      ["inbox", "", "intake-row-action-IN-STOPPED"],
+      ["detail", "selected=IN-STOPPED&dialog=detail", "error-action-retry"],
+    ])("reuses one key after a lost response from the %s and then reads the queued case", async (_context, query, button) => {
+      nav.reset(query);
+      const presses = backend(["lost", "accepted"]);
+      render(<AssistedIntakeSection activeRoleId="expansion-manager" activeSubjectId="subject-1" />);
+      await waitFor(() => expect(screen.getByTestId(button)).toHaveTextContent("重試"));
+      fireEvent.click(screen.getByTestId(button));
+      await waitFor(() => expect(presses).toHaveLength(1));
+      await waitFor(() => expect(screen.getAllByRole("alert").length + screen.queryAllByTestId("error-message").length).toBeGreaterThan(0));
+      await waitFor(() => expect(screen.getByTestId(button)).toBeEnabled());
+      fireEvent.click(screen.getByTestId(button));
+      await waitFor(() => expect(presses).toHaveLength(2));
+      expect(presses[0]).not.toBe("");
+      expect(presses[1]).toBe(presses[0]);
+      await waitFor(() => expect(button === "error-action-retry"
+        ? screen.queryByTestId(button) : screen.getByTestId(button).textContent?.includes("重試") || null).toBeNull());
+      expect(screen.getByTestId("intake-toast")).toHaveTextContent("重試");
+    });
+
+    it.each([
+      ["inbox", "", "intake-row-action-IN-STOPPED", "intake-inbox-action-error"],
+      ["detail", "selected=IN-STOPPED&dialog=detail", "error-action-retry", "error-message"],
+    ])("shows the backend's reason in the %s and leaves the case offered while it is cut over", async (_context, query, button, reason) => {
+      nav.reset(query);
+      const presses = backend(["cut-over"]);
+      render(<AssistedIntakeSection activeRoleId="expansion-manager" activeSubjectId="subject-1" />);
+      await waitFor(() => expect(screen.getByTestId(button)).toHaveTextContent("重試"));
+      fireEvent.click(screen.getByTestId(button));
+      await waitFor(() => expect(screen.getByTestId(reason)).toHaveTextContent("LEGACY_INTAKE_WRITE_RETIRED"));
+      expect(presses).toHaveLength(1);
+      await waitFor(() => expect(screen.getByTestId(button)).toHaveTextContent("重試"));
+      expect(screen.queryByTestId("intake-toast")).toBeNull();
+    });
   });
 
   it("discards a delayed inbox response after navigation to another filter", async () => {

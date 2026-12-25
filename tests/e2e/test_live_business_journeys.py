@@ -3835,6 +3835,54 @@ def test_runner_uses_actual_legacy_http_decision_version_and_role(fault: str, ex
         reset_bound_persistence()
 
 
+@pytest.mark.parametrize("method", ["POST", "GET"], ids=["reply", "readback"])
+@pytest.mark.parametrize("change,named", [
+    (lambda i: None, None),
+    (lambda i: i["parsedFields"]["address"].update(normalizedValue="Other road 2"), "parsedFields"),
+    (lambda i: i["parsedFields"]["rent"].update(correctedValue=99000), "parsedFields"),
+    (lambda i: i.update(originalUrl="https://other-portal.example.invalid/1"), "originalUrl"),
+    (lambda i: i.update(sourceId="other-source"), "sourceId"),
+    (lambda i: i.update(retryable=False), "retryable"),
+    (lambda i: i.pop("heatZoneId"), "heatZoneId"),
+], ids=["none", "address", "parsed", "url", "source", "field_added", "field_lost"])
+def test_only_the_read_side_retry_answer_may_differ_from_the_submission(
+    method: str, change: Callable[[dict[str, Any]], Any], named: str | None
+) -> None:
+    """Reads say ``retryAvailable`` and the decision's reply does not; nothing else may differ."""
+
+    served: list[tuple[str, bool]] = []
+
+    class ReadAnswersRetryWeb(BusinessWeb):
+        def request(self, method_: str, path: str, **kwargs: Any) -> Resp:
+            resp = deepcopy(super().request(method_, path, **kwargs))
+            base = f"/api/v1/operator/network-listings/intake/{self.intake['id']}"
+            if resp.status == 200 and path in {base, f"{base}/decide"}:
+                if method_ == "GET":
+                    resp.payload["retryAvailable"] = False
+                served.append((method_, "retryAvailable" in resp.payload))
+                if method_ == method and resp.payload["version"] == 4:
+                    change(resp.payload)
+            return resp
+
+    receipt, _, _ = run(web=ReadAnswersRetryWeb(), selection=["intake"])
+    entry = receipt["journeys"]["intake"]
+    assert set(served) == {("GET", True), ("POST", False)}
+    if named is None:
+        assert entry["status"] == "PASSED", entry["blockers"]
+        return
+    assert entry["status"] == "FAILED"
+    read = {**BusinessWeb().intake, "retryAvailable": False}
+    other = deepcopy(BusinessWeb().intake)
+    change(other)
+    assert bj.intake_submission_changes(read, other) == [named]
+    if named == "sourceId":  # the decision's own record names the source and is checked first
+        assert entry["first_failure"]["check"] == {
+            "POST": "write:decide", "GET": "readback:intake_decision_outcome"}[method]
+        return
+    assert entry["first_failure"]["check"] == "readback:intake_submission_unchanged"
+    assert entry["first_failure"]["detail"] == f"changed=['{named}']"
+
+
 # Review R1-R8: offline regressions, never live acceptance.
 @pytest.mark.parametrize("journey_id", bj.JOURNEY_IDS)
 def test_misbound_tenant_is_refused_before_any_business_write(journey_id: str) -> None:
