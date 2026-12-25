@@ -2,7 +2,7 @@
 
 本工具（`delivery_toolchain/e2e/capture_visual_audit.mjs`）用於登入目標營運後台、擷取必要路由與寬度的截圖，並產生可直接交給 `delivery_toolchain/e2e/build_visual_approval_receipt.py` 消費的原始稽核 JSON（預設檔名 `staging-business-visual-audit.json`）。
 
-- 關聯任務：`DEV-FIX-3F344776F177BD21`（工具開發與本機虛構資料驗證）
+- 關聯任務：`DEV-FIX-3F344776F177BD21`（工具開發與本機虛構資料驗證）、`DEV-FIX-DAF532629D6188AB`（CI `visual-audit-capture` 分組接線）、`DEV-FIX-8D6A3B5A1BF34458`（手冊測試指令與 CI 分組說明同步）
 - 接回主卡：`ODP-P10-REMOTE-VISUAL-APPROVAL-001`（PR `#2037` 不動；Staging 實際重拍、版本讀回、可讀 intake 案件確認、VDC-005 與正式視覺結論仍屬原卡）
 - 路由與寬度單一來源：直接自 `delivery_toolchain/e2e/check_product_grade_ci_gates.py` 讀取 `REQUIRED_VISUAL_ROUTES`、`REQUIRED_VISUAL_VIEWPORTS` 與 `DATA_DEPENDENT_VISUAL_ROUTES`，不另存第二份清單。
 
@@ -14,8 +14,8 @@
 
 ```bash
 make product-e2e-bootstrap
-# 或僅安裝既有 lockfile 與 Chromium：
-npm ci && npx playwright install chromium
+# 或依 CI visual-audit-capture 分組安裝依賴與 Chromium（含系統相依庫）：
+uv sync && npm ci && npx playwright install --with-deps chromium
 uv run python delivery_toolchain/e2e/check_chromium_prerequisites.py
 ```
 
@@ -29,7 +29,7 @@ uv run python delivery_toolchain/e2e/check_chromium_prerequisites.py
 安全規則：
 
 - 帳號密碼不會寫入 stdout、stderr、錯誤訊息、原始稽核 JSON（含遞迴遮蔽 `release_identity.body` 等 JSON 回應內容）或收據 JSON。
-- 工具明確拒絕 `--username`、`--password`、`--roles` 等命令列參數，也不接受含內嵌帳密的 `--base-url`。
+- 工具明確拒絕 `--username`、`--password`、`--user`、`--pass`、`--roles`、`--role` 等命令列參數，也不接受含內嵌帳密的 `--base-url`。
 - 只讀防護會在送出 `/login` 表單**前**即啟用，僅放行一次同源 `POST /login` 與所有 `GET`、`HEAD`、`OPTIONS` 請求；登入落地頁載入或後續畫面擷取期間若出現任何寫入請求，會立即攔截（不送達伺服器）並失敗退出（exit `3`，不寫入檔案）。
 - 角色一律取自登入後的伺服器回應 `GET /api/v1/auth/principal`；`/login` 登入表單完成後會先導向並載入預設落地頁（例如 `/operator`），一旦讀回角色含 `platform_admin`，工具立即拒絕（exit `4`），不再探測後續端點、不擷取任何視覺路由、不產生稽核 JSON 與截圖。
 - 可讀 intake 案件探索會直接查詢唯讀清單端點（`GET /api/v1/intakes?page_size=25` 與 `GET /api/v1/canonical-intakes?page_size=25`），不再只依賴 `<a href>`；若清單讀取失敗則明確失敗退出（exit `3`），絕不記為空清單或誤發 N/A 豁免。探索結果會保留案件來源：正式（`canonical`）案件以 `/intake/<id>?intakeKind=canonical` 擷取，舊版（`operator`）案件維持 `/intake/<id>`；兩者同時存在時優先選取正式案件，且 DOM 補充來源不得將正式案件降級加回無參數 `/intake/<id>` 連結。
@@ -38,7 +38,7 @@ uv run python delivery_toolchain/e2e/check_chromium_prerequisites.py
 
 ## 執行指令
 
-`--base-url` 與 `--expected-sha` 皆為必填，**不設預設遠端網址或預設版本 SHA**。
+`--base-url`、`--expected-sha` 與 `--output-dir` 皆為必填，**不設預設遠端網址或預設版本 SHA**。
 
 ```bash
 export ODP_VISUAL_AUDIT_USERNAME="<帳號>"
@@ -57,13 +57,17 @@ uv run python delivery_toolchain/e2e/build_visual_approval_receipt.py \
   --output "<輸出目錄>/tier1-visual-approval-receipt.json"
 ```
 
-可選參數：
+`capture_visual_audit.mjs` 可選參數：
 
 - `--audit-file <name>`：預設 `staging-business-visual-audit.json`（僅接受單純檔名，不得含路徑分隔符號）。
 - `--environment <label>`：記錄於 `environment` 欄位，預設 `unspecified`（本機驗證須標示為 `local-synthetic`）。
 - `--timeout-ms <int>`：預設 `30000`。
 - `--settle-ms <int>`：畫面載入後額外等待毫秒數，預設 `300`。
 - `--print-contract`：只輸出從 `check_product_grade_ci_gates.py` 載入的路由與寬度契約 JSON，不啟動瀏覽器。
+
+`build_visual_approval_receipt.py` 可選參數：
+
+- `--screenshot-dir <dir>`：截圖目錄，預設為 `--audit` 所在目錄。
 
 退出碼：
 
@@ -93,18 +97,26 @@ uv run python delivery_toolchain/e2e/build_visual_approval_receipt.py \
 ## 測試與 CI 實跑責任
 
 ```bash
-# 完整測試（含真實 Chromium 與本機虛構服務；缺少 Chromium 會直接失敗，絕不略過）
-uv run pytest -v tests/e2e/test_visual_audit_capture.py
+# 安裝依賴、本機設定與 Chromium（與 .github/workflows/ci.yml 的 visual-audit-capture 分組一致）
+uv sync
+npm ci
+make bootstrap
+npx playwright install --with-deps chromium
 
-# 無 Chromium 環境之單元測試（模擬 product-lint-unit）
-uv run pytest -v -m "not requires_live_env" tests/e2e/test_visual_audit_capture.py
+# 執行完整擷取測試（含單元測試與真實 Chromium 本機虛構 127.0.0.1 服務測試，共 30 項案例）
+uv run pytest -m "not requires_live_env" tests/e2e/test_visual_audit_capture.py
 ```
 
-CI 工作說明：
+CI 工作與執行規則（以 `.github/workflows/ci.yml` 與 `tests/e2e/test_visual_audit_capture.py` 現行實作為準）：
 
-- `product-lint-unit` 與 `orchestrator-shard` **不**安裝 Chromium，僅執行無標記的單元測試（`@pytest.mark.requires_live_env` 之 Chromium 案例會被 marker filter 排除，並非以 `skip` 偽裝通過）。
-- 負責實跑 Chromium 的 CI 工作為 **`product-e2e-gate`**（該工作已執行 `make product-e2e-bootstrap` 並安裝 Chromium）。
-- 本卡 `DEV-FIX-3F344776F177BD21` 的 `owned_paths` 不包含 `.github/workflows/ci.yml`，因此尚未在 `product-e2e-gate` 中自動新增此測試步驟；需於後續含 `.github/workflows/ci.yml` 範圍的變更接線。目前由開發者與獨立審查者在本機執行完整 Chromium 測試並附通過／失敗／略過數。
+- **負責 CI 分組**：`tests/e2e/test_visual_audit_capture.py` 由 `orchestrator-shard` 的 **`visual-audit-capture`** 分組（`orchestrator-shard (visual-audit-capture)`）實跑，結果由必要檢查 **`orchestrator`** 彙總回報。
+- **Chromium 安裝與指令**：`orchestrator-shard` 執行 `uv sync`、`npm ci`、`make bootstrap`，並僅在 `matrix.shard == 'visual-audit-capture'` 時執行 `npx playwright install --with-deps chromium`，隨後以 `uv run pytest -m "not requires_live_env" tests/e2e/test_visual_audit_capture.py` 執行整份測試檔。
+- **單一執行歸屬與 marker 規則**：本測試檔所有瀏覽器案例皆只連線本機臨時虛構服務（`127.0.0.1:0`），無需外部環境，因此不標記 `requires_live_env`（避免被 shard 的 `not requires_live_env` filter 排除）。`product-lint-unit` 透過 `--ignore=tests/e2e/test_visual_audit_capture.py` 排除該檔，確保 CI 只在 `orchestrator-shard (visual-audit-capture)` 執行一次。
+- **缺少 Chromium 時本機與 CI 的行為差異**：
+  - **本機與 CI 共通**：凡依賴 `require_chromium` fixture 的瀏覽器測試皆會先呼叫 `delivery_toolchain/e2e/check_chromium_prerequisites.py`；缺少 Node、`@playwright/test`、Chromium 或系統相依函式庫時，一律以 `pytest.fail` **直接失敗（fail-closed）**，絕不以 `pytest.skip` 略過。
+  - **CI（`GITHUB_ACTIONS=true`）**：額外啟用 `_EveryCaseRan` 守衛（於 `pytest_generate_tests` 註冊），追蹤收集到的全數案例與 `require_chromium` 瀏覽器案例；若有任何案例被略過（skipped）、被篩選排除（deselected，例如誤加 `-k`/`-m`）、未通過，或未收集到任何瀏覽器案例，`pytest_sessionfinish` 會輸出 `::error::visual audit capture cases did not all run: ...` 並強制判敗（exit code 非 0），防止失去 Chromium 安裝步驟或篩選異常時誤呈綠燈。
+  - **本機（非 `GITHUB_ACTIONS=true`）**：缺少 Chromium 時瀏覽器案例仍會因 `require_chromium` 的 `pytest.fail` 直接失敗；但 `_EveryCaseRan` 整檔完整性守衛保持關閉，因此開發者除錯時仍可用 `-k` 選跑單一案例（例如 `uv run pytest -v -k <關鍵字> tests/e2e/test_visual_audit_capture.py`），不會因未選取其餘案例而被迫失敗。
+- **既有 CI 實跑基準**：CI run `51746872684` 的 job `159971236182`（`orchestrator-shard (visual-audit-capture)`）結果為 **30 通過、0 略過**（全數僅驗證本機虛構服務下的工具行為，不代表 `F11`、`VDC-005` 或任何 `tier0`／`tier1`／`tier2` 環境通過）。
 
 ## 不可代替的人工判讀
 
@@ -117,11 +129,11 @@ CI 工作說明：
 
 ## 接回 `ODP-P10-REMOTE-VISUAL-APPROVAL-001`
 
-本卡合併後，在 `ODP-P10-REMOTE-VISUAL-APPROVAL-001` 記錄：
+`DEV-FIX-8D6A3B5A1BF34458` 合併後，在 `ODP-P10-REMOTE-VISUAL-APPROVAL-001` 記錄：
 
 - 本卡 PR 編號
 - 核准 head SHA
 - 合併至 `dev` 的 SHA
 - 上述「執行指令」供含修正的 Staging 版本重拍使用
 
-`ODP-P10-REMOTE-VISUAL-APPROVAL-001` 維持 `blocked`，PR `#2037` 不動。
+`ODP-P10-REMOTE-VISUAL-APPROVAL-001` 維持 `blocked`，PR `#2037` 不動；Staging 實際重拍、版本讀回、可讀 intake 案件確認、VDC-005 與 `F11` 正式視覺結論仍屬原卡。
