@@ -995,6 +995,31 @@ class ZeroExitProviderQuotaSettlementTests(unittest.TestCase):
         self.assertEqual(receipt["failure_id"], worker["run_id"])
         self.assertEqual(receipt.get("count", 0), 0)
 
+    def _poll_stalled_unfinished_pi_run(self, log_text: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Settle a pi run that went quiet, then exited 0 with its card unfinished."""
+        task = self._task()
+        task["owner"] = "Pi"
+        worker = self._pi_banner_worker(task, log_text)
+        worker["status"] = "stalled"
+        state = {
+            "queue": {"events": {worker["queue_event_id"]: {"status": "started"}}},
+            "workers": {worker["run_id"]: worker},
+            "provider_guardrails": {"task_failure_streaks": {}},
+        }
+        self._run_quota_path(lambda: self._poll(state, task, current_head="a" * 40))
+        self.assertEqual(worker["status"], "failed")
+        return worker, state
+
+    def test_poll_stalled_zero_exit_pi_usage_limit_pauses_provider(self) -> None:
+        worker, state = self._poll_stalled_unfinished_pi_run("Codex error: The usage limit has been reached\n")
+        self._assert_pi_quota_paused(state, worker["run_id"])
+
+    def test_poll_stalled_zero_exit_without_banner_is_reaped_as_before(self) -> None:
+        worker, state = self._poll_stalled_unfinished_pi_run("Error: quota exceeded in fixture output\nfinished\n")
+        self.assertIn("no durable task progress", worker["last_error"])
+        self.assertFalse(state["provider_guardrails"].get("dispatch_pauses"))
+        self.assertFalse(state.get("account_pool_runtime"))
+
     def test_poll_zero_exit_without_banner_stays_no_progress(self) -> None:
         task = self._task()
         task["owner"] = "Pi"
@@ -1013,6 +1038,178 @@ class ZeroExitProviderQuotaSettlementTests(unittest.TestCase):
         self.assertEqual(worker["last_error"], supervisor.NO_PROGRESS_WORKER_EXIT_REASON)
         self.assertFalse(state["provider_guardrails"].get("dispatch_pauses"))
         self.assertFalse(state.get("account_pool_runtime"))
+
+    # What each CLI really prints when its account is out of quota.
+    FINALIZE_QUOTA_BANNERS = {
+        "claude": "You've hit your session limit \u00b7 resets 5pm (UTC)",
+        "pi": "Codex error: The usage limit has been reached",
+        "antigravity": (
+            "Error: Individual quota reached. Please upgrade your subscription to "
+            "increase your limits. Resets in 2h21m32s."
+        ),
+    }
+
+    def _finalize_run(
+        self,
+        provider: str,
+        log_text: str,
+        *,
+        dispatched_status: str = "review_approved",
+        worker_status: str = "running",
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        """A finalize run of `provider` that exited 0 and left `log_text` behind.
+
+        `worker_status` is what the last poll called it: `stalled` when it had
+        gone quiet before it exited, which settles in its own branch.
+        """
+        cooldowns = Path(self.tmp.name) / "antigravity_model_cooldown.json"
+        patcher = mock.patch.object(supervisor.model_rotation, "_STATE_PATH", cooldowns)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        task = {
+            **self._task(status="review_approved", next_step="PR merged"),
+            "owner": provider.capitalize(),
+            "approved_head": "a" * 40,
+            "pr_url": "https://example.invalid/pull/1",
+            "artifacts": ["docs/a.md"],
+            "acceptance": ["recorded"],
+        }
+        worker = self._pi_banner_worker(task, log_text)
+        worker.update(provider=provider, agent_id=provider, status=worker_status)
+        request = worker["request_snapshot"]
+        request["reason"] = "owned_finalize_dispatch"
+        request["metadata"]["logical_agent_id"] = provider
+        request["metadata"]["task"].update(
+            status=dispatched_status, pr_url=task["pr_url"], artifacts=list(task["artifacts"])
+        )
+        state = {
+            "queue": {"events": {worker["queue_event_id"]: {"status": "started"}}},
+            "workers": {worker["run_id"]: worker},
+            "provider_guardrails": {"task_failure_streaks": {}},
+        }
+        return task, worker, state
+
+    def _assert_finalize_banner_pauses(self, provider: str, *, worker_status: str = "running") -> None:
+        banner = self.FINALIZE_QUOTA_BANNERS[provider]
+        task, worker, state = self._finalize_run(provider, banner + "\n", worker_status=worker_status)
+        if provider == "antigravity":
+            # agy moves to its other model quota first; it pauses once both are out.
+            supervisor.model_rotation.record_exhaustion(self.config, provider, 3600, pool="claude")
+            worker["antigravity_model_pool"] = "gemini"
+        before = copy.deepcopy(task)
+        preserved_while: list[str] = []
+
+        with mock.patch.object(
+            supervisor,
+            "preserve_dead_worker_worktree",
+            side_effect=lambda _config, _state, dead, **_kwargs: preserved_while.append(dead["status"]),
+        ):
+            self._run_quota_path(lambda: self._poll(state, task, current_head="a" * 40))
+
+        self.assertEqual(worker["status"], "failed", "a quota banner was settled as a normal finalize")
+        # Uncommitted work is backed up once, before the run is settled.
+        self.assertEqual(preserved_while, [worker_status])
+        self.assertNotEqual(worker["last_error"], supervisor.NO_PROGRESS_WORKER_EXIT_REASON)
+        self.assertEqual(state["queue"]["events"][worker["queue_event_id"]]["status"], "failed")
+        pause = state["provider_guardrails"]["dispatch_pauses"][provider]
+        self.assertEqual(pause["pause_kind"], "quota_terminal")
+        self.assertEqual(pause["worker_run_id"], worker["run_id"])
+        self.assertGreater(datetime.fromisoformat(pause["blocked_until"]), datetime.now(UTC))
+        self.assertTrue(supervisor.provider_dispatch_paused(self.config, state, provider))
+        pool = state["account_pool_runtime"][self.config["agents"][provider]["account_pool"]]
+        self.assertEqual(pool["state"], "cooldown")
+        self.assertEqual(pool["next_probe_at"], pause["blocked_until"])
+        # The outage is the provider's: it neither counts against nor edits the card.
+        streak = state["provider_guardrails"]["task_failure_streaks"][f"{task['id']}:{provider}"]
+        self.assertEqual(streak.get("count", 0), 0)
+        self.assertEqual(task, before)
+
+    def test_poll_finalize_claude_quota_banner_pauses_provider(self) -> None:
+        self._assert_finalize_banner_pauses("claude")
+
+    def test_poll_finalize_pi_quota_banner_pauses_provider(self) -> None:
+        self._assert_finalize_banner_pauses("pi")
+
+    def test_poll_finalize_antigravity_quota_banner_pauses_provider(self) -> None:
+        self._assert_finalize_banner_pauses("antigravity")
+
+    def test_poll_stalled_finalize_claude_quota_banner_pauses_provider(self) -> None:
+        self._assert_finalize_banner_pauses("claude", worker_status="stalled")
+
+    def test_poll_stalled_finalize_pi_quota_banner_pauses_provider(self) -> None:
+        self._assert_finalize_banner_pauses("pi", worker_status="stalled")
+
+    def test_poll_stalled_finalize_antigravity_quota_banner_pauses_provider(self) -> None:
+        self._assert_finalize_banner_pauses("antigravity", worker_status="stalled")
+
+    def test_poll_finalize_antigravity_quota_banner_cools_only_the_spent_model_quota(self) -> None:
+        """With its other model quota still open, agy rotates as for any quota failure."""
+        task, worker, state = self._finalize_run(
+            "antigravity", self.FINALIZE_QUOTA_BANNERS["antigravity"] + "\n"
+        )
+        worker["antigravity_model_pool"] = "gemini"
+
+        self._run_quota_path(lambda: self._poll(state, task, current_head="a" * 40))
+
+        self.assertEqual(worker["status"], "failed")
+        self.assertFalse(state["provider_guardrails"].get("dispatch_pauses"))
+        [cooldown] = supervisor.model_rotation.status("antigravity").values()
+        self.assertGreater(
+            datetime.fromisoformat(cooldown["gemini_until"]), datetime.now(UTC) + timedelta(hours=2)
+        )
+        self.assertIsNone(cooldown.get("claude_until"))
+
+    def _assert_finalize_settles_normally(
+        self, task: dict[str, Any], worker: dict[str, Any], state: dict[str, Any], *, head: str = "a" * 40
+    ) -> None:
+        self._run_quota_path(lambda: self._poll(state, task, current_head=head))
+        self.assertEqual(worker["status"], "completed")
+        self.assertEqual(worker["progress_outcome"], "lifecycle_complete")
+        self.assertEqual(state["queue"]["events"][worker["queue_event_id"]]["status"], "completed")
+        self.assertFalse(state["provider_guardrails"].get("dispatch_pauses"))
+        self.assertFalse(state.get("account_pool_runtime"))
+
+    def test_poll_run_that_advanced_its_card_completes_despite_a_banner(self) -> None:
+        cases = (
+            ("review", "review_approved", "a" * 40),
+            ("in_progress", "review_approved", "a" * 40),
+            ("in_progress", "done", "a" * 40),
+            ("review_approved", "done", "a" * 40),
+            # Still approved, but not the version this run was sent to close.
+            ("review_approved", "review_approved", "b" * 40),
+        )
+        for (provider, banner), worker_status, (dispatched, current, head) in itertools.product(
+            self.FINALIZE_QUOTA_BANNERS.items(), ("running", "stalled"), cases
+        ):
+            with self.subTest(
+                provider=provider, worker=worker_status, dispatched=dispatched, current=current, head=head[0]
+            ):
+                task, worker, state = self._finalize_run(
+                    provider, banner + "\n", dispatched_status=dispatched, worker_status=worker_status
+                )
+                task["status"] = current
+                self._assert_finalize_settles_normally(task, worker, state, head=head)
+
+    def test_poll_finalize_without_its_own_banner_never_pauses(self) -> None:
+        logs = {
+            "no banner": "PR is still open; card left at review_approved.\n",
+            "generic wording": "Error: quota exceeded in fixture output\nfinished\n",
+            "generic prose": "The note says the usage limit has been reached and 429 rate limit was seen.\n",
+            "quoted banner": "AssertionError: expected You've hit your session limit banner to be hidden\n",
+        }
+        for provider, worker_status, (name, log_text) in itertools.product(
+            self.FINALIZE_QUOTA_BANNERS, ("running", "stalled"), logs.items()
+        ):
+            with self.subTest(provider=provider, worker=worker_status, log=name):
+                self._assert_finalize_settles_normally(
+                    *self._finalize_run(provider, log_text, worker_status=worker_status)
+                )
+
+    def test_poll_finalize_without_a_dispatch_snapshot_settles_normally(self) -> None:
+        """No snapshot means no proof that the run left its card unchanged."""
+        task, worker, state = self._finalize_run("pi", self.FINALIZE_QUOTA_BANNERS["pi"] + "\n")
+        del worker["request_snapshot"]["metadata"]["task"]
+        self._assert_finalize_settles_normally(task, worker, state)
 
     def test_boot_reconciliation_zero_exit_pi_usage_limit_is_quota_not_no_progress(self) -> None:
         task = self._task()
