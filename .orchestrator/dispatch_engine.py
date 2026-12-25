@@ -3,6 +3,8 @@ from __future__ import annotations
 """Dispatch-focused logic extracted from legacy supervisor."""
 # ruff: noqa: F821
 
+import hashlib
+import json
 import re
 from collections.abc import Iterable
 from functools import cached_property
@@ -20,6 +22,7 @@ from common import (
 from dispatch_policy import (
     DEFAULT_HELPER_CLAIMABLE_STATUSES,
     REASON_HELPER_CLAIM,
+    REASON_OWNED_FINALIZE,
     ROLE_HELPER,
     ROLE_OWNER,
     dispatch_priority_reason,
@@ -2630,6 +2633,8 @@ def _unreserved_non_helper_demand(
         )
         if prio is None or prio >= 4:
             continue
+        if prio == 1 and finalize_repeat_is_held(config, effective_state, task, task_map):
+            continue
         reason = dispatch_priority_reason(prio)
         if not reason or not agent_can_take_task(
             config, agent_display, task, role=dispatch_reason_role(reason)
@@ -2748,6 +2753,10 @@ def higher_priority_ready_task_exists(
             if not _helper_dispatch_eligible(config, effective_state, task, agent_name, task_map, loads, report):
                 continue
             candidate_priority = 4
+        # A finalize the dispatcher is holding back would never take the slot, so
+        # ending a running worker for it would repeat on every poll.
+        if candidate_priority == 1 and finalize_repeat_is_held(config, effective_state, task, task_map):
+            continue
         # The other half of the dispatcher's own gate: role/provider policy,
         # disabled and sidecar-only agents. `dispatch_priority_for_task` answers
         # "is this work ready", not "may this agent be given it", and preemption
@@ -3328,6 +3337,203 @@ def worktree_block_still_matches_dispatch(
     return (datetime.now(UTC) - blocked_at).total_seconds() < retry_after_seconds
 
 
+#: Finalize runs that ended normally and left their card open, keyed by task id.
+#: Top-level runtime state, so `migrate_state` carries it across restarts.
+FINALIZE_HOLDS_KEY = "finalize_repeat_holds"
+
+#: What the card asks for. A supervisor correcting the instruction that blocks a
+#: closeout edits these, or leaves a note; either has to wake the owner at once.
+FINALIZE_DEFINITION_FIELDS = (
+    "title",
+    "summary",
+    "summary_zh",
+    "phase",
+    "acceptance",
+    "artifacts",
+    "owned_paths",
+    "forbidden_paths",
+    "source_docs",
+    "verification",
+    "assignment_note",
+    "review_notes_zh",
+    "supervisor_retry",
+)
+
+
+def finalize_conditions(task: dict[str, Any], task_map: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Everything on the board that could let another finalize run end differently.
+
+    `next`, `last_update` and the activity log are left out on purpose: the
+    worker's report and the dispatcher's own launch and recovery records land
+    there, so counting them would let a run re-arm itself by reporting that
+    nothing changed. Only a note by the reviewer, Human/Ops or the Orchestrator
+    is an instruction. The launch record is a note too, but signed as the owner.
+
+    Not `ready_dispatch_signature`: that one ignores dependencies for finalize
+    and includes the branch head, which reads as None whenever the remote cannot
+    be reached. The approved head is the version a closeout is bound to.
+    """
+    owner = normalize_agent_id(str(task.get("owner") or ""))
+    reviewer = normalize_agent_id(str(task.get("reviewer") or ""))
+    authorities = {normalize_agent_id(name) for name in runtime_ai_status.NON_WORKER_ACTORS} | {reviewer}
+    notes = task.get("note_history")
+    instruction = next(
+        (
+            note.get("event_id")
+            for note in reversed(notes if isinstance(notes, list) else [])
+            if isinstance(note, dict)
+            and normalize_agent_id(str(note.get("agent") or "")) in authorities - {owner, ""}
+        ),
+        None,
+    )
+    definition = {field: task.get(field) for field in FINALIZE_DEFINITION_FIELDS}
+    submission = task.get("review_submission")
+    submission = submission if isinstance(submission, dict) else {}
+    return {
+        "status": str(task.get("status") or "").strip().lower(),
+        "owner": owner,
+        "reviewer": reviewer,
+        "approved_head": task.get("approved_head"),
+        "pr": [task.get("pr_number"), task.get("pr_url"), *(submission.get(key) for key in ("pr_number", "remote_sha", "verified_at"))],
+        "dependencies": task_dependency_signature(task, task_map),
+        "instruction": instruction,
+        "definition": hashlib.sha256(
+            json.dumps(definition, sort_keys=True, ensure_ascii=True, default=str).encode("utf-8")
+        ).hexdigest(),
+    }
+
+
+def _finalize_hold_entry(
+    config: dict[str, Any], state: dict[str, Any], task: dict[str, Any]
+) -> dict[str, Any] | None:
+    """The hold left by this task's last finalize run, stored or not yet stored.
+
+    Only a run that ended normally leaves one. A quota banner, a signal, a
+    failure or a refused lease says nothing about whether the card can close, so
+    those keep the retry rules they already have.
+
+    The conditions are the ones the run was dispatched with, not the ones found
+    when it ended: an instruction that arrived while it was running is one it
+    may never have read.
+    """
+    task_id = str(task.get("id") or "")
+    stored = (state.get(FINALIZE_HOLDS_KEY) or {}).get(task_id)
+    stored = stored if isinstance(stored, dict) else None
+    runs = [
+        worker
+        for worker in (state.get("workers") or {}).values()
+        if isinstance(worker, dict)
+        and str(worker.get("task_id") or "") == task_id
+        and (worker.get("request_snapshot") or {}).get("reason") == REASON_OWNED_FINALIZE
+    ]
+    if not runs:
+        return stored
+    run = max(runs, key=lambda worker: (str(worker.get("started_at") or ""), str(worker.get("run_id") or "")))
+    if stored is not None and stored.get("run_id") == run.get("run_id"):
+        return stored
+    conditions = worker_dispatch_task_snapshot(run).get("finalize_conditions")
+    if (
+        run.get("status") != "completed"
+        or not isinstance(conditions, dict)
+        or not is_structured_successful_worker(run)
+        or detect_zero_exit_provider_quota_banner(config, run)
+    ):
+        return stored
+    conditions = dict(conditions)
+    pr_ci = conditions.pop("pr_ci", None)
+    unchanged = stored is not None and not stored.get("released") and stored.get("conditions") == conditions
+    now = datetime.now(UTC)
+    ended_at = parse_runtime_timestamp(str(run.get("last_event_at") or "") or None) or now
+    return {
+        "run_id": run.get("run_id"),
+        "conditions": conditions,
+        "pr_ci": pr_ci,
+        "last_at": min(ended_at, now).isoformat().replace("+00:00", "Z"),
+        "count": int(stored.get("count") or 0) + 1 if unchanged else 1,
+        "released": False,
+    }
+
+
+def finalize_repeat_is_held(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    task: dict[str, Any],
+    task_map: dict[str, dict[str, Any]],
+) -> bool:
+    """Whether waking the finalize owner now would only repeat its last run.
+
+    Same shape as `worktree_block_still_matches_dispatch`: unchanged conditions
+    suppress the wake for one retry window, never for good. The first repeat
+    waits the lease window and later ones the escalated window, which is also
+    the cap whatever the configured lease window is.
+    """
+    entry = _finalize_hold_entry(config, state, task)
+    if entry is None or entry.get("released") or entry.get("conditions") != finalize_conditions(task, task_map):
+        return False
+    last_at = parse_runtime_timestamp(str(entry.get("last_at") or "") or None)
+    if last_at is None:
+        return False
+    retry_after_seconds = ESCALATED_LEASE_BLOCK_RETRY_AFTER_SECONDS
+    if int(entry.get("count") or 0) <= 1:
+        retry_after_seconds = min(retry_after_seconds, lease_block_retry_after_seconds(config))
+    return (datetime.now(UTC) - last_at).total_seconds() < retry_after_seconds
+
+
+def _sync_finalize_holds(
+    config: dict[str, Any], state: dict[str, Any], task_map: dict[str, dict[str, Any]]
+) -> None:
+    """Persist this tick's holds and release those whose conditions moved.
+
+    A released entry stays until its card leaves the board. It remembers which
+    run it came from, so a card that changes and then changes back is not held
+    again by the same old run while that run is still in the worker history.
+    """
+    holds: dict[str, Any] = {}
+    stored = state.get(FINALIZE_HOLDS_KEY) or {}
+    for task_id, task in task_map.items():
+        entry = _finalize_hold_entry(config, state, task)
+        if entry is None:
+            continue
+        if entry.get("conditions") != finalize_conditions(task, task_map):
+            entry["released"] = True
+        holds[task_id] = entry
+        if not entry["released"] and (stored.get(task_id) or {}).get("run_id") != entry["run_id"]:
+            write_activity_log(
+                config,
+                {
+                    "type": "finalize_repeat_deferred",
+                    "task_id": task_id,
+                    "worker_run_id": entry["run_id"],
+                    "consecutive_runs": entry["count"],
+                    "message": (
+                        f"Finalize run for {task_id} ended normally and the card is still open. It is not woken "
+                        "again until an instruction, status, role, approved head, dependency, PR or CI "
+                        "changes, or the retry window ends."
+                    ),
+                },
+            )
+    if holds or stored:
+        state[FINALIZE_HOLDS_KEY] = holds
+
+
+def _release_finalize_hold_on_pr_ci(
+    state: dict[str, Any], task_id: str, pr_status: str | None, ci_status: str
+) -> None:
+    """Release a hold once GitHub reports another PR or CI state than at dispatch.
+
+    An unanswered read is not a change: treating it as one would wake the owner
+    on every network fault.
+    """
+    entry = (state.get(FINALIZE_HOLDS_KEY) or {}).get(task_id)
+    if not isinstance(entry, dict) or not pr_status or ci_status == "unknown":
+        return
+    observed = [str(pr_status).strip().upper(), ci_status]
+    if entry.get("pr_ci") is None:
+        entry["pr_ci"] = observed
+    elif entry["pr_ci"] != observed:
+        entry["released"] = True
+
+
 @_entrypoint
 def escalated_lease_block(state: dict[str, Any], task: dict[str, Any]) -> dict[str, Any] | None:
     """The lease block that has stopped this task's dispatch, if there is one."""
@@ -3380,6 +3586,8 @@ def build_dispatch_event(task: dict[str, Any], target_agent: str, reason: str, t
         if binding:
             task_payload["review_head"] = binding["remote_sha"]
             task_payload["pre_review_at"] = (runtime_ai_status.current_pre_review(task) or {}).get("at")
+    if reason == REASON_OWNED_FINALIZE:
+        task_payload["finalize_conditions"] = finalize_conditions(task, task_map)
     signature = ready_dispatch_signature(task, reason, task_map)
     return {
         "key": f"dispatcher:{target_agent}:{task.get('id')}:{reason}:{signature}",
@@ -3721,6 +3929,9 @@ def dispatch_ready_tasks(
         tasks = [task for task in status.get(tasks_path, []) if task.get(task_id_field)]
         task_map = {task.get(task_id_field): task for task in tasks}
 
+    _sync_finalize_holds(config, state, task_map)
+    finalize_pr_ci: dict[str, list[str]] = {}
+
     dispatches = 0
     deferred_task_ids: set[str] = set()
 
@@ -3982,6 +4193,7 @@ def dispatch_ready_tasks(
                             pr_status, ci_status = runtime_ai_status.task_pr_ci_status(task_id, task=task)
                         except Exception as err:
                             console_log(f"Failed to check CI status for {task_id}: {err}", quiet=SUPERVISOR_LOG_QUIET)
+                        _release_finalize_hold_on_pr_ci(state, task_id, pr_status, ci_status)
 
                         if ci_status == "pending":
                             now_ts = datetime.now(UTC).timestamp()
@@ -4094,6 +4306,9 @@ def dispatch_ready_tasks(
                             # the head the reviewer froze.
                             continue
 
+                        if finalize_repeat_is_held(config, state, task, task_map):
+                            continue
+                        finalize_pr_ci[task_id] = [str(pr_status).strip().upper(), ci_status]
                         reason = "owned_finalize_dispatch"
                         priority = 1
                     elif task_status == "in_progress" and norm_task_owner == norm_target and dependencies_satisfied(task, task_map, dependency_done_statuses):
@@ -4364,6 +4579,8 @@ def dispatch_ready_tasks(
                 continue
 
             event = build_dispatch_event(live_task, target_agent, reason, task_map)
+            if reason == REASON_OWNED_FINALIZE:
+                event["task"]["finalize_conditions"]["pr_ci"] = finalize_pr_ci.get(task_id)
             if queue_dispatch_event_safely(config, event):
                 pending_event_keys.add(event["key"])
                 pending_agents.add(agent_id)
