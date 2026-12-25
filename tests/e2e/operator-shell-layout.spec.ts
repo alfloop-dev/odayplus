@@ -1100,6 +1100,12 @@ test.describe("Operator shared header layout", () => {
         for (const testId of allRowTestIds) {
           await expect(page.getByTestId(testId)).toBeVisible({ timeout: 30_000 });
         }
+        // The workspace text also comes from three reads that settle on their own:
+        // the selected listing's history, scoring and reviews. Each element below
+        // renders only after its read succeeds, never while loading or on failure.
+        for (const testId of ["listing-value-history", "network-tab-count-4", "network-tab-count-5"]) {
+          await expect(page.getByTestId(testId)).toBeVisible({ timeout: 30_000 });
+        }
         await page.evaluate(() => document.fonts.ready);
 
         const initialUrl = new URL(page.url());
