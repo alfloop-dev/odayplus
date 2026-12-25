@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import subprocess
 import zipfile
 from pathlib import Path
@@ -365,6 +366,36 @@ def test_workflow_keeps_one_deployment_implementation_and_manual_gate():
 
 
 CI_WORKFLOW_PATH = auto.CI_WORKFLOW
+
+
+def _release_requested(condition, *, event="push", ref="refs/heads/dev", **results):
+    """Evaluate the trigger's own expression for the results GitHub would supply."""
+    values = {"github.event_name": event, "github.ref": ref}
+    for job in ("orchestrator", "product", "performance-gate", "product-e2e-gate"):
+        values[f"needs.{job}.result"] = results.get(job.replace("-", "_"), "success")
+    source = condition.strip().removeprefix("${{").removesuffix("}}")
+    source = re.sub(r"(?:github|needs)\.[\w.-]+", lambda match: repr(values[match[0]]), source)
+    source = source.replace("always()", "True").replace("&&", " and ").replace("||", " or ")
+    return eval(" ".join(source.split()), {"__builtins__": {}})
+
+
+@pytest.mark.parametrize(("facts", "requested"), [
+    ({}, True),
+    # A tooling-only change skips both gates and still releases, as before.
+    ({"performance_gate": "skipped", "product_e2e_gate": "skipped"}, True),
+    ({"product_e2e_gate": "failure"}, False),
+    ({"product_e2e_gate": "cancelled"}, False),
+    ({"product_e2e_gate": ""}, False),
+    ({"product": "skipped"}, False),
+    ({"orchestrator": "skipped"}, False),
+    ({"event": "pull_request"}, False),
+    ({"ref": "refs/heads/main"}, False),
+])
+def test_automatic_dev_release_condition_reads_the_aggregate_e2e_check(facts, requested):
+    trigger = yaml.safe_load((ROOT / CI_WORKFLOW_PATH).read_text())["jobs"]["automatic-dev-release"]
+    assert _release_requested(trigger["if"], **facts) is requested
+    # The lanes are reported by the check; the release reads only the check.
+    assert not {"product-e2e-acceptance", "product-e2e-supplemental"} & set(trigger["needs"])
 
 
 def test_signed_manual_dev_deploy_from_another_ref_is_discovered(monkeypatch, manifest, context):

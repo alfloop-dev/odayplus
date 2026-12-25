@@ -17,9 +17,14 @@ function reloginHref(): string {
   return `${LOGIN_PATH}?returnTo=${encodeURIComponent(returnTo)}`;
 }
 
+// operator.module.css sizes the gate title through its `h1` selector only; keep
+// the same look when the title is rendered at a lower level.
+const IN_PAGE_HEADING_STYLE = { fontSize: "var(--odp-font-size-xl)", margin: 0 } as const;
+
 export function OperatorDataUnavailableGate({
   detail,
   failure,
+  headingLevel = 1,
   loadingDetail,
   onRetry,
   status,
@@ -27,6 +32,8 @@ export function OperatorDataUnavailableGate({
   /** Technical detail (exception text, blocked source); never the headline. */
   detail?: string | null;
   failure?: OperatorLoadFailure | null;
+  /** 1 when the gate replaces the whole page; callers inside a page that already has its h1 pass a lower level. */
+  headingLevel?: 1 | 2 | 3;
   /** Replaces the generic loading explanation, e.g. while the API cold-starts. */
   loadingDetail?: string;
   onRetry?: () => void;
@@ -36,6 +43,7 @@ export function OperatorDataUnavailableGate({
   const failureKind = failure?.kind ?? (technicalDetail ? classifyLoadFailure(technicalDetail) : undefined);
   const message = unavailableDataMessage(status, failureKind);
   const isLoading = status === "loading";
+  const Heading = `h${headingLevel}` as const;
 
   const diagnostics = JSON.stringify({
     error_code: message.code,
@@ -65,7 +73,7 @@ export function OperatorDataUnavailableGate({
     >
       <div className={styles.dataUnavailableBody}>
         <StatusBadge tone={isLoading ? "info" : "warning"}>{message.badge}</StatusBadge>
-        <h1>{message.title}</h1>
+        <Heading style={headingLevel === 1 ? undefined : IN_PAGE_HEADING_STYLE}>{message.title}</Heading>
         <p data-testid="operator-data-unavailable-detail">
           {isLoading && loadingDetail ? loadingDetail : message.detail}
         </p>

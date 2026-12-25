@@ -35,11 +35,19 @@ export type RebalancePanelProps = {
   rows: RebalanceQueueRow[];
 };
 
+/** Text equivalent of the trend bars; the bars carry relative heights, not amounts. */
+function describeTrend(trend: number[]): string {
+  if (!trend.length) return "90 天營收趨勢：未提供";
+  return `90 天營收趨勢，相對高度由舊到新：${trend.join("、")}`;
+}
+
 const stepLabels = ["低效確認", "AVM 估值", "NetPlan 三案", "送審", "核准"];
 
 /** Shown on every plan whose lease hard constraints ran on simulated pilot data. */
 const LEASE_SIMULATED_COPY =
   "租約限制僅以模擬資料驗證（SIMULATED）；非真實資料或 live 驗證";
+
+const lightLabel: Record<string, string> = { G: "綠燈", A: "黃燈", R: "紅燈" };
 
 const lightTone: Record<string, string> = {
   G: "#2e9e63",
@@ -251,7 +259,11 @@ export function RebalancePanel({
                 <b>{row.monthlyRevenueLabel ?? "—"}</b>
                 <b>利用率 {row.utilizationLabel ?? "—"}</b>
               </span>
-              <span className={styles.rebalanceLights} aria-label="eight-week light history">
+              <span
+                aria-label={`近 8 週四燈（左舊右新）：${(row.lightHistory ?? []).map((light) => lightLabel[light] ?? "未知").join("、") || "未提供"}`}
+                className={styles.rebalanceLights}
+                role="img"
+              >
                 {(row.lightHistory ?? []).map((light, index) => (
                   <i key={`${light}-${index}`} style={{ background: lightTone[light] ?? "#98a1b3" }} />
                 ))}
@@ -271,22 +283,24 @@ export function RebalancePanel({
             <span className={styles.rebalanceStatusPill}>{selected.statusLabel}</span>
           </header>
 
-          <div className={styles.rebalanceStepper} aria-label="Rebalance workflow">
+          <ol className={styles.rebalanceStepper} aria-label="重配流程">
             {stepLabels.map((label, index) => {
               const current = workflowStep(selected.status);
               return (
-                <span
+                <li
+                  aria-current={index === current ? "step" : undefined}
                   className={styles.rebalanceStep}
                   data-active={index === current}
                   data-done={index < current}
                   key={label}
                 >
-                  <i>{index < current ? "✓" : index === current ? "•" : ""}</i>
+                  <i aria-hidden="true">{index < current ? "✓" : index === current ? "•" : ""}</i>
                   <b>{label}</b>
-                </span>
+                  {index < current ? <span className={styles.srOnly}>（已完成）</span> : null}
+                </li>
               );
             })}
-          </div>
+          </ol>
 
           <div className={styles.rebalanceSignalGrid}>
             <div>
@@ -303,7 +317,7 @@ export function RebalancePanel({
             </div>
           </div>
 
-          <div className={styles.rebalanceTrend} aria-label="90 day revenue trend">
+          <div aria-label={describeTrend(selected.trend ?? [])} className={styles.rebalanceTrend} role="img">
             {(selected.trend ?? []).map((value, index, values) => (
               <i
                 key={`${value}-${index}`}

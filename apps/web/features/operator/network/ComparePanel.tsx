@@ -40,7 +40,7 @@ export function ComparePanel({
       {hasScoringCompare ? (
         <div className={styles.compareWorkspace}>
           <section className={styles.compareMain}>
-            <div className={styles.tableWrap}>
+            <div aria-label="候選點比較表，可左右捲動" className={styles.tableWrap} role="region" tabIndex={0}>
               <table className={styles.dataTable} data-testid="network-compare-table">
                 <thead>
                   <tr>
@@ -114,7 +114,7 @@ export function ComparePanel({
           ) : null}
         </div>
       ) : fallback.columns.length ? (
-        <div className={styles.tableWrap}>
+        <div aria-label="熱區比較表，可左右捲動" className={styles.tableWrap} role="region" tabIndex={0}>
           <table className={styles.dataTable} data-testid="network-compare-table">
             <thead>
               <tr>
