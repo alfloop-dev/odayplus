@@ -320,7 +320,7 @@ export function GrowthWorkspace({
         data-source={vm.dataSource}
       >
         <header className={g.header}>
-          <div className={g.headerTitle}>營收成長</div>
+          <h1 className={g.headerTitle}>營收成長</h1>
           <div className={g.headerSub}>
             機會 → 草稿 → 核准 → 執行 → 觀察 → 成效，含分群、PriceOps 與衝突檢查
           </div>
@@ -527,7 +527,7 @@ function SegmentSection({
           <article
             key={segment.id}
             className={[g.segCard, selected?.id === segment.id ? g.segCardSelected : ""].join(" ")}
-            aria-selected={selected?.id === segment.id}
+            aria-current={selected?.id === segment.id ? "true" : undefined}
           >
             <div className={g.segTop}>
               <span className={g.segName}>{segment.name}</span>
@@ -788,7 +788,7 @@ function CampaignWorkbench({
                 key={item.id}
                 href={href({ item: item.id })}
                 className={[g.actionCard, item.id === selected?.id ? g.actionCardSelected : ""].join(" ")}
-                aria-selected={item.id === selected?.id}
+                aria-current={item.id === selected?.id ? "true" : undefined}
                 data-growth-item-id={item.id}
                 data-testid={`growth-item-${item.id}`}
                 title={item.id}

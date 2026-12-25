@@ -24,13 +24,13 @@
   margin-bottom: -4px;
 }
 
-.header h2,
+.header h1,
 .header p,
 .panelHeader h3 {
   margin: 0;
 }
 
-.header h2 {
+.header h1 {
   font-size: 18px;
   font-weight: 700;
   line-height: 1.35;
@@ -125,15 +125,6 @@
   color: #0f172a;
 }
 
-.expansionStepper {
-  display: grid;
-  gap: 10px;
-  border: 1px solid #e3e8f0;
-  border-radius: 12px;
-  background: #ffffff;
-  padding: 12px 16px;
-}
-
 .flowHeader {
   display: flex;
   align-items: center;
@@ -143,7 +134,7 @@
 
 .flowHeader span {
   flex: 0 0 auto;
-  color: #8a93a8;
+  color: #5a6478;
   font-size: 10px;
   font-weight: 800;
   letter-spacing: 0.08em;
@@ -164,7 +155,7 @@
   border: 1px solid #c6e6eb;
   border-radius: 999px;
   background: #e2f4f6;
-  color: #0e7c8c;
+  color: #135e6b;
   font-size: 11px;
   font-style: normal;
   font-weight: 800;
@@ -223,20 +214,7 @@
 .expansionStep[data-state="blocked"] {
   border-color: #e2e8f0;
   background: #f8fafc;
-  color: #7a8799;
-}
-
-.expansionStepIndex {
-  grid-area: index;
-  display: grid;
-  place-items: center;
-  width: 20px;
-  height: 20px;
-  border-radius: 999px;
-  background: #172033;
-  color: #ffffff;
-  font-size: 10px;
-  font-weight: 950;
+  color: #5a6478;
 }
 
 .expansionStepBody {
@@ -259,7 +237,7 @@
 }
 
 .expansionStepBody small {
-  color: #98a1b3;
+  color: #5a6478;
   font-size: 8.5px;
   font-weight: 700;
   letter-spacing: 0.03em;
@@ -299,7 +277,7 @@
 
 .flowChain span {
   flex: 0 0 auto;
-  color: #8a93a8;
+  color: #5a6478;
   font-size: 9.5px;
   font-weight: 800;
   letter-spacing: 0.06em;
@@ -418,7 +396,7 @@
   display: grid;
   min-height: 220px;
   place-items: center;
-  color: #64748b;
+  color: #5a6478;
   font-size: 13px;
 }
 
@@ -448,10 +426,6 @@
   .headerSummary,
   .kicker {
     overflow-wrap: anywhere;
-  }
-
-  .expansionStepper {
-    padding: 10px;
   }
 
   .expansionStepGrid {
@@ -541,7 +515,7 @@
   border: 1px solid #9ed4dc;
   border-radius: 8px;
   background: #e2f4f6;
-  color: #0e7c8c;
+  color: #135e6b;
   cursor: pointer;
   font: inherit;
   font-size: 10.5px;
@@ -611,7 +585,7 @@
 }
 
 .filterTitle {
-  color: #8a93a8;
+  color: #5a6478;
   font-size: 10px;
   font-weight: 800;
   letter-spacing: 0.08em;
@@ -683,7 +657,7 @@
 }
 
 .radarInboxHeader span {
-  color: #8a93a8;
+  color: #5a6478;
   font-family: var(--operator-font-mono, "IBM Plex Mono", ui-monospace, monospace);
   font-size: 11px;
 }
@@ -796,14 +770,14 @@
 .zoneMini {
   border-radius: 4px;
   background: #e2f4f6;
-  color: #0e7c8c !important;
+  color: #135e6b !important;
   font-size: 9.5px !important;
   font-weight: 750;
   padding: 1px 6px;
 }
 
 .radarEvidence small {
-  color: #8a93a8;
+  color: #5a6478;
   font-size: 10px;
   line-height: 1.35;
 }
@@ -821,7 +795,7 @@
 }
 
 .detailIdLine > span {
-  color: #8a93a8;
+  color: #5a6478;
   font-family: var(--operator-font-mono, "IBM Plex Mono", ui-monospace, monospace);
   font-size: 10.5px;
 }
@@ -835,7 +809,7 @@
 
 .listingDetailPanel p {
   overflow: hidden;
-  color: #8a93a8;
+  color: #5a6478;
   font-size: 10px;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1083,7 +1057,7 @@
 
 .listingDetailRows dt {
   flex: 0 0 78px;
-  color: #8a93a8;
+  color: #5a6478;
 }
 
 .listingDetailRows dd {
@@ -1161,7 +1135,7 @@
 
 .dataTable small {
   display: block;
-  color: #6b7688;
+  color: #5a6478;
   font-size: 11px;
   margin-top: 2px;
 }
@@ -1200,7 +1174,7 @@
 }
 
 .muted {
-  color: #6b7688;
+  color: #5a6478;
 }
 
 .flag,
@@ -1315,7 +1289,7 @@
 
 .scoreCardHead small {
   display: block;
-  color: #6b7688;
+  color: #5a6478;
   font-size: 11px;
 }
 
@@ -1387,7 +1361,7 @@
   font-size: 10.5px;
   text-transform: uppercase;
   letter-spacing: 0.02em;
-  color: #8a96a8;
+  color: #5a6478;
   font-weight: 700;
 }
 
@@ -1423,7 +1397,7 @@
 .missingList {
   margin: 0;
   padding-left: 16px;
-  color: #6b7688;
+  color: #5a6478;
   font-size: 11.5px;
   display: grid;
   gap: 2px;
@@ -1593,7 +1567,7 @@
   display: grid;
   justify-items: center;
   gap: 5px;
-  color: #98a1b3;
+  color: #5a6478;
   font-size: 10px;
   font-weight: 700;
   min-width: 0;
@@ -1651,7 +1625,7 @@
 }
 
 .rebalanceSignalGrid span {
-  color: #98a1b3;
+  color: #5a6478;
   font-size: 10px;
   font-weight: 800;
 }
@@ -1827,7 +1801,7 @@
 .rebalanceNetPlanHeader {
   font-size: 11px;
   font-weight: 800;
-  color: #8a93a8;
+  color: #5a6478;
   letter-spacing: 0.05em;
   text-transform: uppercase;
 }
@@ -1883,7 +1857,7 @@
 .recBadge {
   font-size: 9px;
   font-weight: 800;
-  color: #1e7f4f;
+  color: #176740;
   background: #e5f3ea;
   border-radius: 4px;
   padding: 1px 6px;
@@ -2330,7 +2304,7 @@
 
 .bandTile span {
   font-size: 10.5px;
-  color: #8a93a8;
+  color: #5a6478;
 }
 
 .bandTile strong {
@@ -2417,7 +2391,7 @@
 
 .priorityPill[data-best="true"] {
   background: #e5f3ea;
-  color: #1e7f4f;
+  color: #176740;
 }
 
 /* ---------------------------------------------------------------------------
@@ -2473,7 +2447,7 @@
 .reviewQueueId {
   font-family: var(--operator-font-mono, "IBM Plex Mono", ui-monospace, monospace);
   font-size: 10px;
-  color: #8a93a8;
+  color: #5a6478;
 }
 
 .reviewQueueName {
@@ -2489,7 +2463,7 @@
   gap: 8px;
   margin-top: 3px;
   font-size: 10px;
-  color: #8a93a8;
+  color: #5a6478;
 }
 
 .reviewQueueDue {
@@ -2557,7 +2531,7 @@
 
 .reviewMetaLabel {
   font-size: 9.5px;
-  color: #98a1b3;
+  color: #5a6478;
   font-weight: 700;
 }
 
@@ -2583,7 +2557,7 @@
 .reviewFactKey {
   width: 82px;
   flex: none;
-  color: #8a93a8;
+  color: #5a6478;
 }
 
 .reviewChips {
@@ -2596,7 +2570,7 @@
 .reviewChip {
   font-size: 10.5px;
   font-weight: 600;
-  color: #0e7c8c;
+  color: #135e6b;
   background: #e2f4f6;
   border-radius: 6px;
   padding: 3px 9px;
@@ -2619,7 +2593,7 @@
 .reviewHistoryTime {
   width: 118px;
   flex: none;
-  color: #98a1b3;
+  color: #5a6478;
   font-weight: 600;
 }
 
@@ -2884,7 +2858,7 @@
 }
 
 .tab small {
-  color: #6b7590;
+  color: #5a6478;
   font-size: 9px;
   font-weight: 550;
   letter-spacing: 0.04em;
@@ -2900,14 +2874,16 @@
 }
 
 .expansionStepper {
+  display: grid;
   gap: 10px;
-  border-color: #e3e8f0;
+  border: 1px solid #e3e8f0;
   border-radius: 12px;
+  background: #ffffff;
   padding: 12px 16px;
 }
 
 .flowHeader span {
-  color: #6e7891;
+  color: #5a6478;
   font-weight: 750;
 }
 
@@ -2953,22 +2929,29 @@
 }
 
 .expansionStepIndex {
+  display: grid;
   flex: 0 0 20px;
+  place-items: center;
   width: 20px;
   height: 20px;
   border: 1.5px solid #c0c7d8;
+  border-radius: 999px;
   background: #ffffff;
-  color: #6e7891;
+  color: #5a6478;
+  font-size: 10px;
+  font-weight: 950;
 }
 
 .expansionStep[data-state="completed"] .expansionStepIndex {
   border-color: #0e7c8c;
   background: #0e7c8c;
+  color: #ffffff;
 }
 
 .expansionStep[data-state="current"] .expansionStepIndex {
   border-color: #2e3a97;
   background: #2e3a97;
+  color: #ffffff;
 }
 
 .expansionStep[data-state="blocked"] .expansionStepIndex {
@@ -2982,7 +2965,7 @@
 }
 
 .expansionStepBody small {
-  color: #6b7590;
+  color: #5a6478;
 }
 
 .expansionStepState {
@@ -3062,8 +3045,15 @@
 }
 
 .sourceCardHead strong {
+  min-width: 0;
   color: #1c2333;
   font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.sourceCardHead .toneBadge {
+  flex: none;
+  white-space: nowrap;
 }
 
 .sourceCard p {
@@ -3123,7 +3113,7 @@
   cursor: default;
 }
 
-.candidatePipelineNote { margin: 0; color: #6e7891; font-size: 10px; line-height: 1.5; }
+.candidatePipelineNote { margin: 0; color: #5a6478; font-size: 10px; line-height: 1.5; }
 
 .pipelineFilterList button b {
   margin-left: auto;
@@ -3195,7 +3185,7 @@
 
 .candidateCardHead > span:first-child,
 .candidateSnapshot {
-  color: #6e7891;
+  color: #5a6478;
   font-family: var(--operator-font-mono, "IBM Plex Mono", ui-monospace, monospace);
   font-size: 10px;
 }
@@ -3216,7 +3206,7 @@
 
 .candidateCard p {
   overflow: hidden;
-  color: #6e7891;
+  color: #5a6478;
   font-size: 10px;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -3234,7 +3224,7 @@
 .candidateCardMeta span:first-child {
   border-radius: 4px;
   background: #e2f4f6;
-  color: #0e7c8c;
+  color: #135e6b;
   font-size: 9.5px;
   font-weight: 650;
   padding: 1px 6px;
@@ -3265,15 +3255,15 @@
 .candidateSourceLine { color: #6d4fa3; font-size: 10px; font-weight: 600; }
 .candidateDetailScore { border: 1px solid #d9dff5; background: #eef1fb; border-radius: 9px; padding: 8px 11px; color: #2e3a97; font-size: 12px; font-weight: 700; }
 .candidateGateContainer { overflow: hidden; border: 1px solid #e9edf4; border-radius: 10px; }
-.candidateGateHeader { display: flex; align-items: center; gap: 8px; background: #f8fafd; padding: 8px 12px; color: #6e7891; font-size: 10px; font-weight: 700; }
+.candidateGateHeader { display: flex; align-items: center; gap: 8px; background: #f8fafd; padding: 8px 12px; color: #5a6478; font-size: 10px; font-weight: 700; }
 .candidateGateHeader > span:last-child { margin-left: auto; color: #2e3a97; font-family: var(--operator-font-mono, "IBM Plex Mono", ui-monospace, monospace); }
 .candidateDetailFacts { display: flex; flex-direction: column; gap: 5px; margin: 0; font-size: 11px; }
 .candidateDetailFacts > div { display: flex; gap: 8px; }
-.candidateDetailFacts dt { flex: none; width: 78px; color: #6e7891; }
+.candidateDetailFacts dt { flex: none; width: 78px; color: #5a6478; }
 .candidateDetailFacts dd { min-width: 0; margin: 0; color: #3a4362; overflow-wrap: anywhere; }
-.candidateAttachmentSlot { display: flex; align-items: center; justify-content: center; height: 56px; border: 1px dashed #c9d2e0; border-radius: 8px; background: repeating-linear-gradient(45deg, #e8ecf3, #e8ecf3 8px, #eff2f8 8px, #eff2f8 16px); color: #6e7891; font-size: 9.5px; }
+.candidateAttachmentSlot { display: flex; align-items: center; justify-content: center; height: 56px; border: 1px dashed #c9d2e0; border-radius: 8px; background: repeating-linear-gradient(45deg, #e8ecf3, #e8ecf3 8px, #eff2f8 8px, #eff2f8 16px); color: #5a6478; font-size: 9.5px; }
 .candidateWorkflowActions { display: flex; flex-direction: column; gap: 6px; }
-.candidateWorkflowActions p { overflow: visible; margin: 0; color: #6e7891; font-size: 10.5px; line-height: 1.5; white-space: normal; }
+.candidateWorkflowActions p { overflow: visible; margin: 0; color: #5a6478; font-size: 10.5px; line-height: 1.5; white-space: normal; }
 .candidateSecondaryActions { display: flex; flex-direction: column; gap: 6px; margin-top: 2px; }
 .candidateSecondaryActions button { width: 100%; border: 1px solid #d6dce8; border-radius: 8px; background: #ffffff; padding: 8px 12px; color: #3a4362; font: inherit; font-size: 12px; font-weight: 600; }
 .candidateSecondaryActions button:disabled { color: #6e7891; background: #f8fafd; }
@@ -3419,7 +3409,7 @@
 }
 
 .scoreLabPicker small {
-  color: #6e7891;
+  color: #5a6478;
   font-family: var(--operator-font-mono, "IBM Plex Mono", ui-monospace, monospace);
   font-size: 10px;
 }
@@ -3491,7 +3481,7 @@
 
 .scoreReportTitle small,
 .scoreReportTitle span {
-  color: #6e7891;
+  color: #5a6478;
   font-family: var(--operator-font-mono, "IBM Plex Mono", ui-monospace, monospace);
   font-size: 9.5px;
 }
@@ -3600,7 +3590,7 @@
 }
 
 .comparePriorityList span {
-  color: #6e7891;
+  color: #5a6478;
   font-family: var(--operator-font-mono, "IBM Plex Mono", ui-monospace, monospace);
   font-size: 9.5px;
 }
@@ -4004,7 +3994,7 @@
   border-radius: 4px;
   background-color: #fffbe6;
   border: 1px solid #ffe58f;
-  color: #d46b08;
+  color: #96610b;
   font-size: 11px;
   font-weight: 600;
   margin-left: 6px;

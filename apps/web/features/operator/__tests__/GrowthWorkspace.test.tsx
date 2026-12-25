@@ -923,6 +923,20 @@ describe("GrowthWorkspace API loading", () => {
     }
     expect(screen.getByText("優惠券")).toBeInTheDocument();
     expect(screen.getAllByText("AdLift").length).toBeGreaterThan(0);
+    expect(screen.getAllByRole("heading", { level: 1 }).map((heading) => heading.textContent)).toEqual(["營收成長"]);
+  });
+
+  it.each([
+    ["action card", {}, "growth-item-table", "a[data-growth-item-id]"],
+    ["segment card", { gtab: "segments", segment: SEGMENTS[0].id }, "growth-segment-table", "article"],
+  ] as const)("exposes the selected %s with an attribute its role supports", (_kind, searchParams, listId, card) => {
+    vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "false");
+    render(<GrowthWorkspace searchParams={searchParams} apiData={{ availability: "fixture", freshness: FIXTURE_FRESHNESS,
+      fromApi: false, items: GROWTH_ITEMS, recommendations: PRICEOPS_RECOMMENDATIONS, segments: SEGMENTS }} />);
+    const list = screen.getByTestId(listId);
+    expect(list.querySelectorAll(card).length).toBeGreaterThan(1);
+    expect(list.querySelectorAll(`${card}[aria-current="true"]`)).toHaveLength(1);
+    expect(list.querySelector("[aria-selected]")).toBeNull();
   });
 
   it("renders the Package 10 PriceOps nine-column workbench", () => {

@@ -1357,12 +1357,13 @@ export function DesignStoreOpsWorkspace({
 
         <div className={styles.sourceSummary}>
           <strong>主要異常來源</strong>
-          <div className={styles.sourceBar} aria-label="Issue 來源分布">
+          <div className={styles.sourceBar} role="group" aria-label="Issue 來源分布">
             {sourceDistribution.map((source) => (
               <i
                 aria-label={`${source.label} ${source.pct}%`}
                 data-source={source.key}
                 key={source.key}
+                role="img"
                 style={{ width: `${source.pct}%` }}
               />
             ))}
@@ -1519,7 +1520,7 @@ export function DesignStoreOpsWorkspace({
             </div>
             <h2>{issue.title}</h2>
             <p>{issue.summary}</p>
-            <ol className={styles.progress}>
+            <ol className={styles.progress} aria-label="處置階段" tabIndex={0}>
               {["new", "triaged", "assigned", "inprogress", "executed", "observing", "outcomeready", "closed"].map((step, index) => {
                 const isActive = issue.status === step || 
                   (step === "new" && issue.status !== "new") ||
@@ -1640,7 +1641,7 @@ export function DesignStoreOpsWorkspace({
                     </>
                   ) : evCamera.lockedReason ? (
                     <>
-                      <strong style={{ color: "#d18700" }}>影像鎖定 • 需授權</strong>
+                      <strong style={{ color: "#96610b" }}>影像鎖定 • 需授權</strong>
                       <button className={styles.cameraTrigger} onClick={() => openIssueWorkflow("cameraPurpose")} type="button">點擊填寫調閱目的</button>
                     </>
                   ) : (
@@ -1974,7 +1975,7 @@ export function DesignStoreOpsWorkspace({
                 </p>
               ))}
               {localAuditEvents.length === 0 && (
-                <p style={{ color: "#8794aa", fontStyle: "italic" }}>目前尚無此事件的稽核日誌</p>
+                <p style={{ color: "#5a6478", fontStyle: "italic" }}>目前尚無此事件的稽核日誌</p>
               )}
             </div>
           </section>

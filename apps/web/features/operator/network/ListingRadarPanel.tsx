@@ -234,7 +234,7 @@ export function ListingRadarPanel({
               onClick={() => setFilterMode(filterMode === "selected" ? "all" : "selected")}
               type="button"
             >
-              {filterMode === "selected" ? `${selectedHeatZoneId ?? "ALL"} · ${selectedZoneLabel ?? "All zones"}` : "全部區域"}
+              {(filterMode === "selected" && [selectedHeatZoneId, selectedZoneLabel].filter(Boolean).join(" · ")) || "全部區域"}
             </button>
             <button
               className={styles.filterClearButton}
@@ -299,15 +299,15 @@ export function ListingRadarPanel({
                         <span>{rowRecommendation(row, mergeTarget)}</span>
                       </div>
                       <div className={styles.radarEvidence}>
-                        {row.isDuplicate ? <span className={styles.flag}>Dup {mergeTarget ?? ""}</span> : null}
+                        {row.isDuplicate ? <span className={styles.flag}>重複 {mergeTarget ?? ""}</span> : null}
                         {row.hardRuleFailures.length ? (
                           <span className={styles.flagRisk}>{row.hardRuleFailures.join("; ")}</span>
                         ) : null}
-                        {row.hardRuleStatus === "unmeasured" ? <span className={styles.muted}>硬規則尚未檢核</span> : !row.isDuplicate && !row.hardRuleFailures.length ? <span className={styles.muted}>Clean</span> : null}
-                        {listing?.mergedIntoId ? <small>merged into {listing.mergedIntoId}</small> : null}
+                        {row.hardRuleStatus === "unmeasured" ? <span className={styles.muted}>硬規則尚未檢核</span> : !row.isDuplicate && !row.hardRuleFailures.length ? <span className={styles.muted}>檢核通過</span> : null}
+                        {listing?.mergedIntoId ? <small>已併入 {listing.mergedIntoId}</small> : null}
                         {listing?.archivedReason ? <small>{listing.archivedReason}</small> : null}
                         <small data-testid={`listing-evidence-${row.id}`}>
-                          {evidence.length} evidence refs{evidence.length ? ` · ${evidence.join(", ")}` : ""}
+                          {evidence.length} 筆證據{evidence.length ? ` · ${evidence.join(", ")}` : ""}
                         </small>
                       </div>
                       <div className={styles.rowActions}>
@@ -359,7 +359,7 @@ export function ListingRadarPanel({
                 })}
               </div>
             ) : (
-              <div className={styles.emptyState}>No listings match the selected filter</div>
+              <div className={styles.emptyState}>沒有符合篩選條件的物件</div>
             )}
           </section>
 
@@ -427,7 +427,7 @@ export function ListingRadarPanel({
                 ) : null}
               </>
             ) : (
-              <div className={styles.emptyState}>No listing selected</div>
+              <div className={styles.emptyState}>尚未選取物件</div>
             )}
           </aside>
         </div>

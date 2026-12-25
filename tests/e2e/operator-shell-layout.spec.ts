@@ -204,10 +204,10 @@ const HOVER_AND_SELECTED = {
       underline: "2px rgba(0, 0, 0, 0)", shadow: "none", outline: "none" },
     governTabSelected: { color: "rgb(46, 58, 151)", background: "rgba(0, 0, 0, 0)", border: "rgb(46, 58, 151)", borderWidth: "0px",
       underline: "2px rgb(46, 58, 151)", shadow: "none", outline: "none" },
-    chipHover: { color: "rgb(14, 124, 140)", background: "rgb(226, 244, 246)", border: "rgb(14, 124, 140)", borderWidth: "0px",
-      underline: "0px rgb(14, 124, 140)", shadow: "none", outline: "solid" },
-    chipSelected: { color: "rgb(14, 124, 140)", background: "rgb(226, 244, 246)", border: "rgb(14, 124, 140)", borderWidth: "0px",
-      underline: "0px rgb(14, 124, 140)", shadow: "none", outline: "none" },
+    chipHover: { color: "rgb(19, 94, 107)", background: "rgb(226, 244, 246)", border: "rgb(19, 94, 107)", borderWidth: "0px",
+      underline: "0px rgb(19, 94, 107)", shadow: "none", outline: "solid" },
+    chipSelected: { color: "rgb(19, 94, 107)", background: "rgb(226, 244, 246)", border: "rgb(19, 94, 107)", borderWidth: "0px",
+      underline: "0px rgb(19, 94, 107)", shadow: "none", outline: "none" },
   },
   growth: {
     entryCardHover: { color: "rgb(28, 35, 51)", background: "rgb(255, 255, 255)", border: "rgb(185, 196, 238)", borderWidth: "1px",
@@ -255,9 +255,9 @@ async function expectHoverAndSelectedUnchanged(page: Page, workspace: RingWorksp
     observed.entryCardHover = await hovered('a[data-testid^="growth-entry-"]');
     observed.growthTabHover = await hovered('a[data-testid^="growth-tab-"]:not([aria-current])');
     observed.growthTabSelected = await appearance('a[data-testid^="growth-tab-"][aria-current="page"]');
-    observed.actionCardHover = await hovered('a[data-growth-item-id][aria-selected="false"]');
+    observed.actionCardHover = await hovered('a[data-growth-item-id]:not([aria-current])');
     await page.mouse.move(0, 0);
-    observed.actionCardSelected = await appearance('a[data-growth-item-id][aria-selected="true"]');
+    observed.actionCardSelected = await appearance('a[data-growth-item-id][aria-current="true"]');
   }
   await testInfo.attach(`hover-selected-${workspace}-${width}.json`, {
     body: JSON.stringify(observed, null, 2), contentType: "application/json",
@@ -340,6 +340,7 @@ test.describe("Operator shared header layout", () => {
       for (const [index, workspace] of expected.entries()) {
         await expect(buttons.nth(index)).toHaveAccessibleName(workspace.name);
         await expect(buttons.nth(index)).toHaveAttribute("aria-disabled", String(workspace.locked));
+        await expect(buttons.nth(index).getByText("限", { exact: true })).toHaveCount(workspace.locked ? 1 : 0);
       }
       // Real content supplies vertical scroll space; focus in the sticky nav
       // must reveal each tab without moving the document at all three widths.
@@ -780,6 +781,14 @@ test.describe("Operator shared header layout", () => {
         .map((element) => element.tagName + "." + String(element.className).slice(0, 40));
     });
     expect(clipped).toEqual([]);
+
+    // The stage strip scrolls sideways here, so the keyboard must reach and move it.
+    const stages = detail.getByRole("list", { name: "處置階段" });
+    await stages.focus();
+    await expect(stages).toBeFocused();
+    expect(await stages.evaluate((element) => element.scrollWidth > element.clientWidth && element.scrollLeft === 0)).toBe(true);
+    await page.keyboard.press("ArrowRight");
+    await expect.poll(() => stages.evaluate((element) => element.scrollLeft)).toBeGreaterThan(0);
   });
 
   test("Listing inbox filters stay on one compact row", async ({ page }, testInfo) => {
@@ -1106,6 +1115,14 @@ test.describe("Operator shared header layout", () => {
         expect(radarListingIds.length).toBeGreaterThan(0);
         const docScrollWidth = await page.evaluate(() => document.documentElement.scrollWidth);
         expect(docScrollWidth, `${routeTab} overflow at ${width}px`).toBeLessThanOrEqual(width);
+        const badgeLines = await page.locator('[aria-label="Listing sources"] article strong + span')
+          .evaluateAll((badges) => badges.map((badge) => {
+            const range = document.createRange();
+            range.selectNodeContents(badge);
+            return new Set(Array.from(range.getClientRects(), (rect) => Math.round(rect.top))).size;
+          }));
+        expect(badgeLines.length).toBeGreaterThan(0);
+        expect(new Set(badgeLines), `${routeTab} source badges stay on one line at ${width}px`).toEqual(new Set([1]));
         const workspaceText = await page.getByTestId("network-find-areas-workspace").innerText();
         const screenshot = await page.screenshot();
         const screenshotSha256 = createHash("sha256").update(screenshot).digest("hex");
@@ -1315,7 +1332,7 @@ test.describe("Network Find Areas Package 10 layout", () => {
       };
       const header = box('[data-testid="network-header"]');
       const headerParts = Array.from(
-        document.querySelectorAll<HTMLElement>('[data-testid="network-header"] > h2, [data-testid="network-header"] > p, [data-testid="network-header-stats"] > li'),
+        document.querySelectorAll<HTMLElement>('[data-testid="network-header"] > h1, [data-testid="network-header"] > p, [data-testid="network-header-stats"] > li'),
       ).map((element) => {
         const rect = element.getBoundingClientRect();
         return rect.y + rect.height / 2;

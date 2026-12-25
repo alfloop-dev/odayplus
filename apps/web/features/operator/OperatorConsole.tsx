@@ -1446,7 +1446,11 @@ export function OperatorConsole({
                   title={isLocked ? `${activeRole.label} locked` : workspace.description}
                   type="button"
                 >
-                  <span>{workspace.label}</span>
+                  <span className={styles.workspaceNavLabel}>
+                    {workspace.label}
+                    {/* aria-disabled already announces the lock; keep the tab's accessible name. */}
+                    {isLocked ? <span aria-hidden="true" className={styles.workspaceNavLock}>限</span> : null}
+                  </span>
                   <small>{workspace.description}</small>
                 </button>
               );
@@ -1603,7 +1607,7 @@ export function OperatorConsole({
         </div>
       </header>
 
-      <div className={styles.pocBanner} data-data-status={shellDataStatus}>
+      <section aria-label="資料模式" className={styles.pocBanner} data-data-status={shellDataStatus}>
         <div>
           <span aria-hidden="true" className={styles.pocBannerDot} />
           <strong>{dataModeBanner.label}</strong>
@@ -1612,7 +1616,7 @@ export function OperatorConsole({
         <button className={styles.pocBannerAction} onClick={handleReset} type="button">
           重設視角
         </button>
-      </div>
+      </section>
 
       <CanonicalIntakeCommandProvider context={canonicalIntakeReadContext} createAuthenticatedReadGuard={createAuthenticatedReadGuard}>
       {(boundCanonicalReadContext) => (
