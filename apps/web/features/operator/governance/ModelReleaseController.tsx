@@ -732,15 +732,15 @@ export function ModelReleaseController({
       {/* Drawers and Modals */}
       {/* 1. Model Card Drawer */}
       {activeDrawer === "card" && selectedVersion?.model_card ? (
-        <div style={{ background: "#111827", border: "1px solid #374151", padding: "20px", borderRadius: "8px", marginBottom: "24px" }}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "12px" }}>
+        <div data-theme="dark" style={{ background: "#111827", color: "var(--odp-color-text-primary)", border: "1px solid #374151", padding: "20px", borderRadius: "8px", marginBottom: "24px" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", flexWrap: "wrap", marginBottom: "12px" }}>
             <h3 style={{ fontSize: "16px", fontWeight: 600 }}>
               Model Card: {selectedVersion.model_name}:{selectedVersion.version}
             </h3>
             <button className={styles.secondaryButton} onClick={() => setActiveDrawer(null)}>關閉</button>
           </div>
 
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "16px", fontSize: "13px" }}>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 220px), 1fr))", gap: "16px", fontSize: "13px", overflowWrap: "anywhere" }}>
             <div>
               <p><strong>Owner:</strong> {selectedVersion.model_card.owner}</p>
               <p><strong>Risk Level:</strong> <span style={{ color: "#f87171" }}>{selectedVersion.model_card.risk_level}</span></p>
@@ -768,7 +768,7 @@ export function ModelReleaseController({
             </ul>
           </div>
 
-          <div style={{ marginTop: "16px", paddingTop: "12px", borderTop: "1px solid #374151", display: "flex", gap: "12px", alignItems: "center" }}>
+          <div style={{ marginTop: "16px", paddingTop: "12px", borderTop: "1px solid #374151", display: "flex", flexWrap: "wrap", gap: "12px", alignItems: "center" }}>
             <span style={{ fontSize: "13px", fontWeight: 600 }}>簽核處置 (Model Review Board):</span>
             <button className={styles.primaryButton} onClick={() => handleApproveCard("approved")}>
               Approve Model Card
@@ -782,14 +782,15 @@ export function ModelReleaseController({
 
       {/* 2. Validation Run Drawer */}
       {activeDrawer === "validation" && selectedVersion?.validation_run ? (
-        <div style={{ background: "#111827", border: "1px solid #374151", padding: "20px", borderRadius: "8px", marginBottom: "24px" }}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "12px" }}>
+        <div data-theme="dark" style={{ background: "#111827", color: "var(--odp-color-text-primary)", border: "1px solid #374151", padding: "20px", borderRadius: "8px", marginBottom: "24px" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", flexWrap: "wrap", marginBottom: "12px" }}>
             <h3 style={{ fontSize: "16px", fontWeight: 600 }}>
               Validation Run & Threshold Comparison: {selectedVersion.version}
             </h3>
             <button className={styles.secondaryButton} onClick={() => setActiveDrawer(null)}>關閉</button>
           </div>
 
+          <div aria-label="驗證門檻與指標比較表" role="region" style={{ overflowX: "auto" }} tabIndex={0}>
           <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "13px", marginBottom: "16px" }}>
             <thead>
               <tr style={{ borderBottom: "1px solid #374151", color: "#9ca3af" }}>
@@ -830,21 +831,22 @@ export function ModelReleaseController({
               })}
             </tbody>
           </table>
+          </div>
         </div>
       ) : null}
 
       {/* 3. Release Controller Form Drawer */}
       {activeDrawer === "release" && selectedVersion ? (
-        <div style={{ background: "#111827", border: "1px solid #374151", padding: "20px", borderRadius: "8px", marginBottom: "24px" }}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "16px" }}>
-            <h3 style={{ fontSize: "16px", fontWeight: 600, color: "#818cf8" }}>
+        <div data-theme="dark" style={{ background: "#111827", color: "var(--odp-color-text-primary)", border: "1px solid #374151", padding: "20px", borderRadius: "8px", marginBottom: "24px" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", flexWrap: "wrap", marginBottom: "16px" }}>
+            <h3 style={{ fontSize: "16px", fontWeight: 600, color: "#a5b4fc" }}>
               申請模型發布 (Release Controller) — {selectedVersion.model_name}:{selectedVersion.version}
             </h3>
             <button className={styles.secondaryButton} onClick={() => setActiveDrawer(null)}>關閉</button>
           </div>
 
           <form onSubmit={handleRequestRelease} style={{ display: "flex", flexDirection: "column", gap: "14px" }}>
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "16px" }}>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 220px), 1fr))", gap: "16px" }}>
               <div>
                 <label htmlFor="release-type-select" style={{ display: "block", fontSize: "12px", marginBottom: "4px" }}>
                   Release Type (發布類型):
@@ -883,7 +885,7 @@ export function ModelReleaseController({
 
             {renderReleaseGovernanceFields(!fixturesAllowed && releaseType === "ROLLBACK")}
 
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: "12px", marginTop: "12px" }}>
+            <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "flex-end", gap: "12px", marginTop: "12px" }}>
               <button type="button" className={styles.secondaryButton} onClick={() => setActiveDrawer(null)}>
                 取消
               </button>
@@ -1003,8 +1005,8 @@ export function ModelReleaseController({
 
       {/* Monitor Assessment Modal */}
       {activeDrawer === "monitor" ? (
-        <div style={{ background: "#111827", border: "1px solid #374151", padding: "20px", borderRadius: "8px", marginTop: "16px" }}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "12px" }}>
+        <div data-theme="dark" style={{ background: "#111827", color: "var(--odp-color-text-primary)", border: "1px solid #374151", padding: "20px", borderRadius: "8px", marginTop: "16px" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", flexWrap: "wrap", marginBottom: "12px" }}>
             <h3 style={{ fontSize: "16px", fontWeight: 600 }}>
               Release Monitor Evaluation: {monitorReleaseId}
             </h3>
@@ -1012,9 +1014,11 @@ export function ModelReleaseController({
           </div>
 
           {!fixturesAllowed && createCanonicalMonitoringReadGuard ? (
-            <CanonicalMonitoringPanel key={`${canonicalMonitoringScopeKey ?? "unbound"}:${roleId}:${monitorReleaseId}`}
-              releaseId={monitorReleaseId} roleId={roleId} scopeKey={canonicalMonitoringScopeKey}
-              createAuthenticatedReadGuard={createCanonicalMonitoringReadGuard} />
+            <div data-theme="light" style={{ background: "#ffffff", color: "#1c2333", padding: "14px", borderRadius: "6px" }}>
+              <CanonicalMonitoringPanel key={`${canonicalMonitoringScopeKey ?? "unbound"}:${roleId}:${monitorReleaseId}`}
+                releaseId={monitorReleaseId} roleId={roleId} scopeKey={canonicalMonitoringScopeKey}
+                createAuthenticatedReadGuard={createCanonicalMonitoringReadGuard} />
+            </div>
           ) : <>
           {!fixturesAllowed ? (
             <div>

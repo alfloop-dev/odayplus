@@ -435,6 +435,7 @@ export function UserRoleManagementController({
       <div style={{ display: "flex", gap: "10px", alignItems: "center", marginBottom: "12px" }}>
         <input
           type="text"
+          aria-label="搜尋使用者 ID、姓名、Email 或角色"
           placeholder="搜尋使用者 ID、姓名、Email 或角色..."
           value={searchQuery}
           onChange={(e) => setSearchQuery(e.target.value)}
@@ -615,7 +616,7 @@ export function UserRoleManagementController({
               >
                 <div style={{ display: "flex", justifyContent: "space-between", fontWeight: 600 }}>
                   <span>{log.action} · {log.resource}</span>
-                  <span style={{ color: "#64748b", fontWeight: 400 }}>{log.timestamp}</span>
+                  <span style={{ color: "#475569", fontWeight: 400 }}>{log.timestamp}</span>
                 </div>
                 <div style={{ color: "#475569", marginTop: "2px" }}>
                   操作者: <b>{log.actor}</b> · Correlation ID: {log.correlation_id || "N/A"}
@@ -649,6 +650,9 @@ export function UserRoleManagementController({
           data-testid="edit-role-modal"
         >
           <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="edit-role-modal-title"
             style={{
               background: "#ffffff",
               borderRadius: "8px",
@@ -661,15 +665,16 @@ export function UserRoleManagementController({
             }}
           >
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "14px" }}>
-              <h3 style={{ margin: 0, fontSize: "16px", color: "#0f172a" }}>
+              <h3 id="edit-role-modal-title" style={{ margin: 0, fontSize: "16px", color: "#0f172a" }}>
                 {isNewUser
                   ? "新增使用者角色"
                   : `編輯使用者權限：${selectedUser.name || selectedUser.subject_id}`}
               </h3>
               <button
                 type="button"
+                aria-label="關閉"
                 onClick={() => setIsEditModalOpen(false)}
-                style={{ background: "none", border: "none", fontSize: "18px", cursor: "pointer", color: "#64748b" }}
+                style={{ background: "none", border: "none", fontSize: "18px", cursor: "pointer", color: "#475569" }}
               >
                 ✕
               </button>
@@ -678,13 +683,14 @@ export function UserRoleManagementController({
             <form onSubmit={handleSaveUser}>
               {/* User Principal Details */}
               <div style={{ marginBottom: "14px" }}>
-                <label style={{ display: "block", fontWeight: 600, fontSize: "13px", marginBottom: "6px" }}>
+                <div style={{ display: "block", fontWeight: 600, fontSize: "13px", marginBottom: "6px" }}>
                   使用者帳號資訊 (Principal Details)
-                </label>
-                <div style={{ display: "grid", gridTemplateColumns: isNewUser ? "1fr 1fr" : "1fr 1fr 1fr", gap: "10px" }}>
+                </div>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 140px), 1fr))", gap: "10px" }}>
                   <div>
-                    <label style={{ fontSize: "11px", color: "#475569" }}>{isNewUser ? "登入名稱 (Username)" : "使用者 ID (Subject ID)"}</label>
+                    <label htmlFor="user-role-subject-id" style={{ fontSize: "11px", color: "#475569" }}>{isNewUser ? "登入名稱 (Username)" : "使用者 ID (Subject ID)"}</label>
                     <input
+                      id="user-role-subject-id"
                       type="text"
                       value={editSubjectId}
                       onChange={(e) => setEditSubjectId(e.target.value)}
@@ -703,8 +709,9 @@ export function UserRoleManagementController({
                     />
                   </div>
                   <div>
-                    <label style={{ fontSize: "11px", color: "#475569" }}>姓名 (Name)</label>
+                    <label htmlFor="user-role-name" style={{ fontSize: "11px", color: "#475569" }}>姓名 (Name)</label>
                     <input
+                      id="user-role-name"
                       type="text"
                       value={editName}
                       onChange={(e) => setEditName(e.target.value)}
@@ -714,8 +721,9 @@ export function UserRoleManagementController({
                     />
                   </div>
                   <div>
-                    <label style={{ fontSize: "11px", color: "#475569" }}>Email</label>
+                    <label htmlFor="user-role-email" style={{ fontSize: "11px", color: "#475569" }}>Email</label>
                     <input
+                      id="user-role-email"
                       type="email"
                       value={editEmail}
                       onChange={(e) => setEditEmail(e.target.value)}
@@ -728,10 +736,10 @@ export function UserRoleManagementController({
               </div>
               {/* Role Selection Checkboxes */}
               <div style={{ marginBottom: "14px" }}>
-                <label style={{ display: "block", fontWeight: 600, fontSize: "13px", marginBottom: "6px" }}>
+                <div style={{ display: "block", fontWeight: 600, fontSize: "13px", marginBottom: "6px" }}>
                   指派系統角色 (Canonical Roles)
-                </label>
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px" }}>
+                </div>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 200px), 1fr))", gap: "8px" }}>
                   {rolesList.map((role) => (
                     <label
                       key={role.role_id}
@@ -755,7 +763,7 @@ export function UserRoleManagementController({
                       />
                       <div>
                         <div style={{ fontWeight: 600, color: "#1e293b" }}>{role.label}</div>
-                        <div style={{ fontSize: "10.5px", color: "#64748b" }}>{role.description}</div>
+                        <div style={{ fontSize: "10.5px", color: "#475569" }}>{role.description}</div>
                       </div>
                     </label>
                   ))}
@@ -764,13 +772,14 @@ export function UserRoleManagementController({
 
               {/* Scope Axes */}
               <div style={{ marginBottom: "14px" }}>
-                <label style={{ display: "block", fontWeight: 600, fontSize: "13px", marginBottom: "6px" }}>
+                <div style={{ display: "block", fontWeight: 600, fontSize: "13px", marginBottom: "6px" }}>
                   資料層級與存取範圍 (Scope Axes)
-                </label>
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "10px" }}>
+                </div>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 200px), 1fr))", gap: "10px" }}>
                   <div>
-                    <label style={{ fontSize: "11px", color: "#475569" }}>Tenant ID</label>
+                    <label htmlFor="user-role-tenant-id" style={{ fontSize: "11px", color: "#475569" }}>Tenant ID</label>
                     <input
+                      id="user-role-tenant-id"
                       type="text"
                       value={editTenantId}
                       onChange={(e) => setEditTenantId(e.target.value)}
@@ -778,8 +787,9 @@ export function UserRoleManagementController({
                     />
                   </div>
                   <div>
-                    <label style={{ fontSize: "11px", color: "#475569" }}>Clearance Level</label>
+                    <label htmlFor="user-role-clearance" style={{ fontSize: "11px", color: "#475569" }}>Clearance Level</label>
                     <select
+                      id="user-role-clearance"
                       value={editClearance}
                       onChange={(e) => setEditClearance(e.target.value)}
                       style={{ width: "100%", padding: "6px", fontSize: "12px", borderRadius: "4px", border: "1px solid #cbd5e1" }}
@@ -792,8 +802,9 @@ export function UserRoleManagementController({
                     </select>
                   </div>
                   <div>
-                    <label style={{ fontSize: "11px", color: "#475569" }}>Brand IDs (逗號分隔)</label>
+                    <label htmlFor="user-role-brands" style={{ fontSize: "11px", color: "#475569" }}>Brand IDs (逗號分隔)</label>
                     <input
+                      id="user-role-brands"
                       type="text"
                       placeholder="e.g. brand-a, brand-b"
                       value={editBrands}
@@ -802,8 +813,9 @@ export function UserRoleManagementController({
                     />
                   </div>
                   <div>
-                    <label style={{ fontSize: "11px", color: "#475569" }}>Region IDs (逗號分隔)</label>
+                    <label htmlFor="user-role-regions" style={{ fontSize: "11px", color: "#475569" }}>Region IDs (逗號分隔)</label>
                     <input
+                      id="user-role-regions"
                       type="text"
                       placeholder="e.g. region-north, region-south"
                       value={editRegions}
@@ -816,10 +828,11 @@ export function UserRoleManagementController({
 
               {/* Reason for Audit Log */}
               <div style={{ marginBottom: "16px" }}>
-                <label style={{ display: "block", fontWeight: 600, fontSize: "13px", marginBottom: "4px" }}>
+                <label htmlFor="user-role-audit-reason" style={{ display: "block", fontWeight: 600, fontSize: "13px", marginBottom: "4px" }}>
                   變更原因 / 稽核備註 (Audit Reason)
                 </label>
                 <textarea
+                  id="user-role-audit-reason"
                   rows={2}
                   placeholder="請輸入權限調整原因以供 Audit Log 追蹤..."
                   value={editReason}
@@ -886,6 +899,9 @@ export function UserRoleManagementController({
           data-testid="invited-credentials-modal"
         >
           <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="invited-credentials-modal-title"
             style={{
               background: "#ffffff",
               borderRadius: "8px",
@@ -895,9 +911,9 @@ export function UserRoleManagementController({
               boxShadow: "0 25px 50px -12px rgba(0, 0, 0, 0.25)",
             }}
           >
-            <div style={{ display: "flex", alignItems: "center", gap: "8px", marginBottom: "12px", color: "#16a34a" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: "8px", marginBottom: "12px", color: "#15803d" }}>
               <span style={{ fontSize: "20px" }}>✓</span>
-              <h3 style={{ margin: 0, fontSize: "16px", color: "#0f172a" }}>邀請已建立（一次性邀請憑證）</h3>
+              <h3 id="invited-credentials-modal-title" style={{ margin: 0, fontSize: "16px", color: "#0f172a" }}>邀請已建立（一次性邀請憑證）</h3>
             </div>
             <p style={{ fontSize: "13px", color: "#475569", marginBottom: "16px", lineHeight: "1.5" }}>
               登入名稱 <strong>{invitedCredentials.username}</strong> 的帳號尚未建立。請私下交付邀請 ID 與 token；收件者於 /auth/invitations 輸入並設定密碼，首次登入仍需改密碼。憑證僅顯示一次，請勿放入 URL、日誌或公開訊息。
@@ -918,7 +934,7 @@ export function UserRoleManagementController({
               }}
             >
               <div>
-                <div style={{ fontSize: "11px", color: "#64748b", marginBottom: "2px" }}>一次性邀請 token</div>
+                <div style={{ fontSize: "11px", color: "#475569", marginBottom: "2px" }}>一次性邀請 token</div>
                 <div
                   style={{
                     fontFamily: "monospace",
@@ -962,7 +978,7 @@ export function UserRoleManagementController({
                 style={{
                   padding: "6px 12px",
                   borderRadius: "4px",
-                  background: copiedPassword ? "#16a34a" : "#2563eb",
+                  background: copiedPassword ? "#15803d" : "#2563eb",
                   color: "#ffffff",
                   border: "none",
                   fontSize: "12px",
