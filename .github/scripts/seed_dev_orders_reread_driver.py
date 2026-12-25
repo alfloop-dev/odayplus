@@ -167,7 +167,7 @@ class Step:
 
     @property
     def whole_month(self) -> bool:
-        """Its own window is already the longest one, so its recovery cannot just grow it."""
+        """Its own window is the longest ordinary one; a recovery may read a day more."""
         return self.kind == "approved_settlement" and self.days >= MAX_WINDOW_DAYS
 
 
@@ -182,7 +182,7 @@ def load_plan() -> list[Step]:
     steps = []
     for raw, (start, end) in zip(document["steps"], windows, strict=True):
         step = Step(raw["step"], raw["kind"], start, end, tuple(raw["settles"]))
-        # A recovery never grows into the window of another step.
+        # A recovery never reads the window of another step.
         steps.append(replace(step, max_days=min([
             MAX_SETTLEMENT_WINDOW_DAYS if step.whole_month else MAX_WINDOW_DAYS,
             *((other - start).days - 1 for first, other in windows if first == start and other > end),
@@ -209,12 +209,12 @@ def step_range(plan: list[Step]) -> tuple[int, int]:
 
 
 def recover_runs() -> list[str]:
-    """The cut-off rereads the approval names; only a whole-month step takes several."""
+    """The cut-off rereads the approval names, separated by commas."""
     return [run.strip() for run in _input("RECOVER_RUN_ID").split(",") if run.strip()]
 
 
 def require_settlement_support() -> None:
-    """The dev code in this tree must be able to recover a whole-month step."""
+    """The dev code in this tree must be able to recover every step."""
     from product_ops.data_platform import backfill
 
     runs = ["first", "second"]  # only parsed
@@ -225,7 +225,7 @@ def require_settlement_support() -> None:
     if lacking:
         raise Refused(
             f"the dev code in this tree does not support {' or '.join(lacking)}, so a cut-off "
-            "whole-month step could not be recovered; use dev code that contains 1ac2940012"
+            "step could not be recovered; use dev code that contains 1ac2940012"
         )
 
 
@@ -597,12 +597,12 @@ def proof_days(step: Step) -> list[tuple[datetime, datetime]]:
 
 
 def windows_of(step: Step) -> list[tuple[datetime, datetime]]:
-    """Every window a reread of this step can have; a recovery may need a longer one."""
+    """Every window a reread of this step can have; a recovery may read one day more."""
     if step.kind == "daily_proof":
         return proof_days(step)
     return [
         (step.start, step.start + timedelta(days=days))
-        for days in range(step.days, step.max_days + 1)
+        for days in (step.days, step.days + 1) if days <= step.max_days
     ]
 
 
@@ -667,133 +667,104 @@ def _vetoes(row: dict[str, Any], start: datetime, end: datetime) -> bool:
     return row["needs_approval"] and (row["window_start"], row["window_end"]) == (start, end)
 
 
-def settlement(
-    label: str, step: Step, state: State, run: str, targets: tuple[str, ...],
-    window: tuple[datetime, datetime],
-) -> Write:
-    """The reread that settles one run, one approval each.
+def settling_writes(
+    step: Step, state: State, start: datetime, end: datetime, cut: list[str]
+) -> list[Write]:
+    """The one or two rereads that settle a window's own run and its cut-off rereads.
 
-    The view accepts a reread only if it settles every run of its exact window.
-    So the window grows by a day until no other run that needs its own approval
-    shares it, or the step is refused before any write.
+    A reread only proves its window by settling every run of exactly that window,
+    and an approval only holds for the reread it was given with. So each reread
+    lists every such run, also one that an earlier reread settled. A run that is
+    alone in its window is settled by that window. Otherwise a window one day
+    longer first settles the RUNNING and FAILED rereads, and then the own window
+    settles the rest. A finished first reread is not repeated.
     """
-    start, end = window
-    while any(other != run and _vetoes(row, start, end) for other, row in state.runs.items()):
-        end += timedelta(days=1)
-    days = (end - start).days
-    if days > step.max_days:
+    label = f"step {step.number}" + (" recovery" if cut else "")
+    targets = tuple(targets_of(step, state))
+    original = targets if step.kind == "approved_settlement" else ()
+    longer = end + timedelta(days=1)
+    own = [*original, *(run for run in cut if state.runs[run]["window_end"] == end)]
+    if len(own) > 1 and (longer - start).days > step.max_days:
         raise Refused(
             f"step {step.number}: a reread was cut off and RECOVER_RUN_ID cannot recover it. "
-            f"Settling run {run} now takes a {days}-day window and this step allows {step.max_days}. "
-            "Do not retry; stop here and follow runbook section 5"
+            f"Settling {', '.join(own)} now takes a {(longer - start).days}-day window and this step "
+            f"allows {step.max_days}. Do not retry; stop here and follow runbook section 5"
         )
-    return Write(label, start, end, days, (*targets, run), (run,))
 
-
-def whole_month_writes(step: Step, state: State) -> list[Write]:
-    """The step's reread, or the two rereads that recover it after a cut-off.
-
-    First a window one day longer settles the cut-off rereads. Then the step's
-    own window settles its run, with every cut-off reread of that window listed
-    again: an approval only holds for the reread it was given with. A finished
-    first reread is not repeated. Every listed run must be named by the operator.
-    """
-    label, start, end = f"step {step.number}", step.start, step.end
-    longer = end + timedelta(days=1)
-    cut = {
-        run: row for run, row in state.runs.items()
-        if row["needs_approval"] and run not in step.settles
-        and (row["window_start"], row["window_end"]) in ((start, end), (start, longer))
-    }
-    named = recover_runs()
-    if sorted(named) != sorted(cut):
-        if not cut:
-            raise Refused(f"{label}: {named} is not a cut-off reread of this step")
-        raise Refused(
-            f"{label}: an earlier reread was cut off; set RECOVER_RUN_ID to {','.join(cut)}"
-        )
-    recent = datetime.now(UTC) - timedelta(hours=24)
-    for run, row in cut.items():
-        if row["status"] == "RUNNING" and row["started_at"] > recent:
-            raise Refused(f"{label}: {run} started less than 24 hours ago")
-
-    def write(name: str, until: datetime, settle: tuple[str, ...]) -> Write:
-        days = (until - start).days
-        if days > step.max_days or until > datetime.now(UTC):
-            raise Refused(
-                f"{name}: its {days}-day window must have ended and this step allows {step.max_days}"
-            )
+    def write(until: datetime, settle: Iterable[str]) -> Write:
+        settle = tuple(settle)
+        if until > datetime.now(UTC):
+            raise Refused(f"{label}: its window has not ended yet, retry after {until}")
         others = [
             run for run, row in state.runs.items() if run not in settle and _vetoes(row, start, until)
         ]
         if others:
-            raise Refused(f"{name}: other runs of the same window are in the way: {others}")
-        return Write(name, start, until, days, settle, settle)
+            raise Refused(f"{label}: other runs of the same window are in the way: {others}")
+        # Plain steps also name runs that need no approval.
+        return Write(label, start, until, (until - start).days,
+                     tuple(dict.fromkeys((*(() if original else targets), *settle))), settle)
 
     # A failed reconciliation is only settled by the exact content it read. The
     # extra day adds orders that were loaded before, so its own window settles it.
-    own = [run for run, row in cut.items() if row["window_end"] == end]
     first = [
-        run for run in cut if run not in state.settled
-        and not (run in own and cut[run]["status"] == "RECONCILIATION_FAILED")
+        run for run in cut if run not in state.settled and (
+            run not in own
+            or len(own) > 1 and state.runs[run]["status"] != "RECONCILIATION_FAILED"
+        )
     ]
     writes = []
     if first:
-        settle = tuple(run for run in cut if run in first or run not in own)
-        writes.append(write(f"{label} recovery, longer window", longer, settle))
-    if not {*step.settles, *own} <= state.settled:
-        name = f"{label} recovery, own window" if cut else label
-        writes.append(write(name, end, (*step.settles, *own)))
-    if not writes:
-        raise Refused(f"{label}: already complete, nothing is left to recover")
+        writes.append(write(longer, [run for run in cut if run in first or run not in own]))
+    if not set(own) <= state.settled | set(first):
+        writes.append(write(end, own))
     return writes
 
 
 def writes_for(step: Step, state: State) -> list[Write]:
+    """The step's reread, or the rereads that recover it after a cut-off.
+
+    The operator must name exactly the cut-off rereads that will be listed;
+    a run is never added to an approval on their behalf.
+    """
     label = f"step {step.number}"
     targets = tuple(targets_of(step, state))
     approved = step.kind == "approved_settlement"
     if approved and not set(targets) <= set(state.runs):
         raise Refused(f"{label}: run {targets} is not recorded in this database")
-    if step.whole_month:
-        return whole_month_writes(step, state)
-
-    def recovery(run: str) -> list[Write]:
-        row = state.runs[run]
-        window = row["window_start"], row["window_end"]
-        writes = [settlement(
-            f"{label} recovery", step, state, run, () if approved else targets, window
-        )]
-        if approved:
-            # Checked even when it has to wait, so a dead end is refused up front.
-            target = settlement(
-                f"{label} recovery", step, state, targets[0], (), (step.start, step.end)
-            )
-            # The step's own run goes last: once it is settled the step is complete.
-            writes += [target] if cut == [run] else []
-        return writes
-
-    cut = cut_off(step, state)
+    windows = [(step.start, step.end)]
+    if step.kind == "daily_proof":
+        pending = {state.runs[run]["window_start"] for run in cut_off(step, state)}
+        windows = [day for day in proof_days(step) if day[0] in pending]
+    cut: list[str] = []
+    writes: list[Write] = []
+    for start, end in windows:
+        found = [
+            run for run, row in state.runs.items()
+            if row["needs_approval"] and run not in targets and row["window_start"] == start
+            and (row["window_start"], row["window_end"]) in windows_of(step)
+        ]
+        cut += found
+        # Planned before a run is named, so a dead end is refused up front.
+        writes += settling_writes(step, state, start, end, found) if found or approved else []
     named = recover_runs()
-    if not named:
-        if cut:
-            recovery(cut[0])  # never name a run that cannot be recovered
-            raise Refused(f"{label}: an earlier reread was cut off; set RECOVER_RUN_ID to {cut[0]}")
-        if step.kind == "daily_proof":
-            first = next(day for day in proof_days(step) if day not in state.proven)[0]
-            return [Write(label, first, step.end, 1)]
-        if approved:
-            return [settlement(label, step, state, targets[0], (), (step.start, step.end))]
-        return [Write(label, step.start, step.end, step.days, targets)]
-    if len(named) > 1:
-        raise Refused(f"{label}: RECOVER_RUN_ID must name one run")
-    [recover] = named
-    if recover not in cut:
-        raise Refused(f"{label}: {recover} is not an unsettled cut-off reread of this step")
-    row = state.runs[recover]
-    if row["status"] == "RUNNING" and row["started_at"] > datetime.now(UTC) - timedelta(hours=24):
-        raise Refused(f"{label}: {recover} started less than 24 hours ago")
-    return recovery(recover)
+    if sorted(named) != sorted(cut):
+        unknown = [run for run in named if run not in cut]
+        reason = f"{unknown} is not an unsettled cut-off reread of this step" if unknown else (
+            "an earlier reread was cut off"
+        )
+        raise Refused(f"{label}: {reason}" + (f"; set RECOVER_RUN_ID to {','.join(cut)}" if cut else ""))
+    recent = datetime.now(UTC) - timedelta(hours=24)
+    for run in cut:
+        if state.runs[run]["status"] == "RUNNING" and state.runs[run]["started_at"] > recent:
+            raise Refused(f"{label}: {run} started less than 24 hours ago")
+    if writes:
+        return writes
+    if cut:
+        raise Refused(f"{label}: already complete, nothing is left to recover")
+    if step.kind == "daily_proof":
+        first = next(day for day in proof_days(step) if day not in state.proven)[0]
+        return [Write(label, first, step.end, 1)]
+    return [Write(label, step.start, step.end, step.days, targets)]
 
 
 def count_rows(source: Any, write: Write) -> int:
@@ -840,7 +811,9 @@ def reread(connect: Callable[[], Any], source: Any) -> str:
                 raise Refused(f"{write.label}: other jobs are active: {busy}")
             pause = pause_before(rows * SECONDS_PER_ROW + STEP_OVERHEAD_SECONDS, started)
             if pause:
-                return f"RESULT: PAUSED next_step={step.number} ({pause})"
+                named = recover_runs()
+                again = f"; set RECOVER_RUN_ID to {','.join(named)}" if named else ""
+                return f"RESULT: PAUSED next_step={step.number} ({pause}{again})"
             say(f"START {write.label}", kind=step.kind, start=write.start, end=write.end,
                 orders=rows, settle=write.settle)
             report(f"before {write.label}", state)
