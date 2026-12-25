@@ -1775,6 +1775,7 @@ else:
             DeferredDenialAudit,
             authorize_intake_action,
             deferred_denials,
+            intake_access_denial,
             intake_resource_in_scope,
             mask_intake,
         )
@@ -2109,24 +2110,39 @@ else:
 
         @contextmanager
         def native_workflow_unit(request: Request, tenant_id: str, repo: Any, intake_id: str):
-            """Hold the original native Graph root around the shared command and receipt."""
+            """Hold the original native Graph root around the shared command and receipt.
+
+            Every 403 raised in here leaves one denial, written once the refused
+            transaction has ended. The Intake action matrix records its own; the
+            scope, role and registry checks raise without one, so the unit does.
+            """
             from apps.api.app.routes.canonical_match_cases import (
                 _check_canonical_principal,
                 _http_errors,
             )
 
             principal = get_principal(request)
-            with _http_errors():
-                _check_canonical_principal(request, principal)
-                with repo.graph.transaction(tenant_id):
-                    active.refresh(tenant_id)
-                    state = repo.workflow_command_state(tenant_id, intake_id)
-                    native_intake = state.intakes[intake_id]
-                    if native_intake["scope"]["tenant_id"] != tenant_id:
-                        raise HTTPException(403, "TENANT_SCOPE_DENIED")
-                    require_intake_scope(principal, native_intake)
-                    state.workflow_policy = repo.workflow_policy
-                    yield principal, state
+            with deferred_denials(active_audit_log) as access_audit:
+                try:
+                    with _http_errors():
+                        _check_canonical_principal(request, principal)
+                        with repo.graph.transaction(tenant_id):
+                            active.refresh(tenant_id)
+                            state = repo.workflow_command_state(tenant_id, intake_id)
+                            native_intake = state.intakes[intake_id]
+                            if native_intake["scope"]["tenant_id"] != tenant_id:
+                                raise HTTPException(403, "TENANT_SCOPE_DENIED")
+                            require_intake_scope(principal, native_intake)
+                            state.workflow_policy = repo.workflow_policy
+                            state.access_audit = access_audit
+                            yield principal, state
+                except HTTPException as exc:
+                    if exc.status_code == 403 and not access_audit.denials:
+                        access_audit.record(intake_access_denial(
+                            principal, Action.VIEW if request.method == "GET" else Action.UPDATE,
+                            {"id": intake_id, "url": None, "tenant_id": tenant_id},
+                            reason=str(exc.detail), correlation_id=request.headers.get("x-correlation-id")))
+                    raise
 
         def native_workflow_command(request: Request, tenant_id: str, repo: Any, state: Any, principal: Principal, *,
                                     key: str, body: Any, operation_id: str, resource_id: str,
@@ -2156,7 +2172,7 @@ else:
             native_intake = state.intakes[intake_id]
             authorize_intake_action(
                 principal, action, resource=intake_auth_resource(native_intake),
-                operator_role_id=get_operator_role_id(request), audit_log=active_audit_log,
+                operator_role_id=get_operator_role_id(request), audit_log=state.access_audit,
                 correlation_id=request.headers.get("x-correlation-id"), **checks,
             )
             return native_intake
@@ -3648,7 +3664,7 @@ else:
                     intake = score_job_parent(request, job, tenant_id, state)
                     if not principal.has_role(Role.SITE_REVIEWER, Role.EXECUTIVE):
                         raise HTTPException(403, "ROLE_DENIED")
-                    authorize_retry(principal, intake, active_audit_log)
+                    authorize_retry(principal, intake, state.access_audit)
                 else:
                     principal, intake = authorize_retained(job, score_repository, recheck)
                 actor_id = principal.subject_id

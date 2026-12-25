@@ -691,13 +691,37 @@ flag read, the request answered 500. Measured through the routes on isolated Pos
 These reads use a fixed snapshot. If a flag change commits while one is running, the read
 cannot establish the flag, answers 503 and records one denial. The caller can repeat it.
 
-Still open in `listings.py`, found while testing the above and not changed:
+The native part of the V1 routes in `listings.py` had the same gap. All 20 entries below
+run in `native_workflow_unit`, which now holds the denial in `deferred_denials` and writes
+it after the refused transaction. The Intake action matrix still names its own refusal. The
+scope, role and workflow registry checks raise without a record, so the unit adds one for
+any other 403, with `view` for a GET and `update` for a command. Statuses and codes are the
+same. Measured through the routes on isolated PostgreSQL with synthetic data, for a caller
+outside the scope, a caller without the role, and an account the workflow registry refuses:
 
-- `getJobReceipt` checks the grant inside its transaction. The denial is written and then
-  rolls back. `getIntakePromotionDecision`, `getPromotionDecision` and the native part of
-  `requestCandidatePromotion` have the same shape, but were only read, not tested.
-- The native part of `retryJob` loses nothing to a rollback, because it never tries to
-  write a denial: its role and scope checks answer 403 without an access record.
+| Entry | Denial records before | Now |
+|---|---|---|
+| `getJobReceipt`, `getIntakePromotionDecision`, `getPromotionDecision` | None. An outside scope never wrote one; a missing role or ownership wrote one that rolled back | One |
+| `requestCandidatePromotion` | None, for the same two reasons | One |
+| `retryJob` | None. The scope and role checks never wrote one | One |
+| `reviewPromotionDecision`, including `SELF_REVIEW_DENIED` | None, never written | One |
+| `listInitialAssignmentTargets`, `assignIntake`, `claimAssignment`, `listAssignmentTransferTargets`, `transferAssignment`, `completeAssignment` | None, never written | One |
+| `pauseSla`, `resumeSla` | None, never written | One |
+| The six `/receipt` observers of `assignIntake`, `claimAssignment`, `transferAssignment`, `completeAssignment`, `pauseSla` and `resumeSla` | None, never written | One |
+
+Allowed records keep their time, number and content: one for each allowed attempt on the
+five matrix entries (`requestCandidatePromotion`, `retryJob` and the three reads), none on
+the others. They commit or roll back with the transaction, so a stale version still leaves
+none. The native unit reads no rollout flag, so holding the audit chain there cannot wait
+on the flag row. Keep it that way: read a flag before the first access record.
+
+Still open in `listings.py`, not changed:
+
+- Matrix records name the kind `listing` without an ID, because V1 rows carry `intake_id`
+  and not `id`. This is true of allowed records and of the matrix's own denials. The caller,
+  time and correlation ID identify the request. Denials added by the unit name the Intake.
+- The retained part of the assignment, SLA, quarantine and review commands still answers its
+  own role and scope 403 without an access record. Only the native part is covered above.
 
 | V1 command | Row whose source is checked |
 |---|---|
