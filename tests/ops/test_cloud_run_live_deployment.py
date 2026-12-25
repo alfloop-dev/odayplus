@@ -6426,6 +6426,133 @@ def _extract_shell_function(text: str, name: str) -> str:
     return text[start : text.index("\n}\n", start) + len("\n}\n")]
 
 
+_COUNTS_JOB = "oday-migration-r-dda726155a39"
+_COUNTS_RECEIPT = {
+    "schema_version": 1,
+    "receipt_kind": "acceptance_prerequisite_counts",
+    "status": "counted",
+    "release_sha": EXPECTED_SHA,
+    "environment": "dev",
+    "counts": {"active_platform_admins": {"status": "counted", "by_tenant": {"d4fe5181": 0, "e34f2117": 1}}},
+}
+
+
+def _run_acceptance_counts_readback(
+    tmp_path: Path, responses: list[object], *, deploy_env: str = "dev", execution: bool = True,
+) -> tuple[subprocess.CompletedProcess[str], dict[str, object] | None, list[str], int]:
+    """Run the deploy script's own call line; return result, report, log reads and waits."""
+    text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    [call] = re.findall(r"^capture_acceptance_prerequisite_counts \|\| .*$", text, flags=re.MULTILINE)
+    reports = tmp_path / "jobs"
+    reports.mkdir()
+    if execution:
+        (reports / "migration-execution.json").write_text(
+            json.dumps({"metadata": {"name": f"{_COUNTS_JOB}-ndb4l"}}), encoding="utf-8"
+        )
+    for number, response in enumerate(responses, start=1):
+        body = response if isinstance(response, str) else json.dumps(response)
+        (tmp_path / f"response-{number}").write_text(body, encoding="utf-8")
+    calls, sleeps = tmp_path / "calls", tmp_path / "sleeps"
+    calls.touch()
+    sleeps.touch()
+    harness = tmp_path / "harness.sh"
+    harness.write_text(
+        "set -euo pipefail\n"
+        f'ODP_DEPLOY_ENV="{deploy_env}" JOB_REPORT_DIR="{reports}" ODAY_RELEASE_SHA="{EXPECTED_SHA}"\n'
+        f'MIGRATION_CANDIDATE_JOB="{_COUNTS_JOB}" GCP_REGION="asia-east1" GCP_PROJECT="oday-plus"\n'
+        f'run_locked_python() {{ "{sys.executable}" "$@"; }}\n'
+        f'sleep() {{ echo "$1" >>"{sleeps}"; }}\n'
+        "gcloud() {\n"
+        f'  printf "%s\\n" "$*" >>"{calls}"\n'
+        f'  cat "{tmp_path}/response-$(wc -l <"{calls}")"\n'
+        "}\n"
+        + _extract_shell_function(text, "read_job_execution_logs")
+        + _extract_shell_function(text, "capture_acceptance_prerequisite_counts")
+        + f"{call}\necho DEPLOYMENT_CONTINUES\n",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        ["/bin/bash", str(harness)], cwd=ROOT, check=False, capture_output=True, text=True
+    )
+    report = reports / "acceptance-prerequisite-counts.json"
+    # The raw log dump must not stay beside the reports.
+    assert not (reports / "acceptance-prerequisite-logs.json").exists()
+    return (
+        result,
+        json.loads(report.read_text(encoding="utf-8")) if report.exists() else None,
+        calls.read_text(encoding="utf-8").splitlines(),
+        len(sleeps.read_text(encoding="utf-8").splitlines()),
+    )
+
+
+def test_acceptance_counts_are_read_back_from_the_exact_migration_execution(tmp_path: Path) -> None:
+    # Cloud Logging returns doubles, and the migration receipt beside this one.
+    logged = json.loads(json.dumps(_COUNTS_RECEIPT).replace(": 0,", ": 0.0,").replace(": 1}", ": 1.0}"))
+    migration = {"jsonPayload": {"receipt_kind": "migration", "status": "succeeded"}}
+    result, report, calls, sleeps = _run_acceptance_counts_readback(
+        tmp_path, [[migration, {"textPayload": "ordinary output"}], [{"jsonPayload": logged}, migration]]
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert report == _COUNTS_RECEIPT
+    # The deployment log carries it too: the uploaded artifact does not.
+    assert json.dumps(_COUNTS_RECEIPT, sort_keys=True) in result.stdout
+    assert "DEPLOYMENT_CONTINUES" in result.stdout
+    assert (len(calls), sleeps) == (2, 1)
+    for call in calls:
+        assert f'resource.labels.job_name="{_COUNTS_JOB}"' in call
+        assert f'execution_name"="{_COUNTS_JOB}-ndb4l"' in call
+
+
+def test_acceptance_counts_accept_a_receipt_logged_as_text(tmp_path: Path) -> None:
+    result, report, _calls, _sleeps = _run_acceptance_counts_readback(
+        tmp_path, [[{"textPayload": json.dumps(_COUNTS_RECEIPT)}]]
+    )
+    assert result.returncode == 0, result.stderr
+    assert report == _COUNTS_RECEIPT
+
+
+@pytest.mark.parametrize(
+    ("responses", "execution", "reason", "reads"),
+    [
+        ([[]] * 6, True, "receipt_not_visible", 6),
+        ([], True, "log_read_failed", 1),
+        (["not json"], True, "receipt_rejected", 1),
+        ([{"unexpected": "object"}], True, "receipt_rejected", 1),
+        ([[{"jsonPayload": _COUNTS_RECEIPT}] * 2], True, "receipt_rejected", 1),
+        ([[{"jsonPayload": {**_COUNTS_RECEIPT, "release_sha": "0" * 40}}]], True, "receipt_rejected", 1),
+        ([[{"jsonPayload": {**_COUNTS_RECEIPT, "environment": "staging"}}]], True, "receipt_rejected", 1),
+        ([], False, "execution_unreadable", 0),
+    ],
+    ids=["never-visible", "read-fails", "not-json", "not-a-list", "duplicate", "other-release",
+         "other-environment", "no-execution"],
+)
+def test_acceptance_counts_readback_failure_is_unknown_and_the_deployment_continues(
+    tmp_path: Path, responses: list[object], execution: bool, reason: str, reads: int
+) -> None:
+    result, report, calls, _sleeps = _run_acceptance_counts_readback(
+        tmp_path, responses, execution=execution
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "DEPLOYMENT_CONTINUES" in result.stdout
+    assert len(calls) == reads
+    assert report == {
+        "schema_version": 1, "receipt_kind": "acceptance_prerequisite_counts", "status": "unknown",
+        "release_sha": EXPECTED_SHA, "readback_error": reason,
+    }
+
+
+@pytest.mark.parametrize("deploy_env", ["staging", "production"])
+def test_acceptance_counts_are_not_read_back_outside_dev(tmp_path: Path, deploy_env: str) -> None:
+    result, report, calls, _sleeps = _run_acceptance_counts_readback(tmp_path, [], deploy_env=deploy_env)
+
+    assert result.returncode == 0, result.stderr
+    assert "DEPLOYMENT_CONTINUES" in result.stdout
+    assert report is None
+    assert calls == []
+
+
 def _run_capture_latest_execution(
     tmp_path: Path, *, executions: str, or_list_context: bool = False
 ) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
@@ -11336,6 +11463,32 @@ def _assert_triggers_restored(
         if trigger["state"] == "PAUSED":
             assert not _drain_positions(calls, "scheduler", "jobs", "resume", name)
     assert not any("cancel" in call for call in calls)
+
+
+@pytest.mark.parametrize("failing_probe", ["", "smoke"], ids=["release-passes", "release-rolls-back"])
+def test_unreadable_acceptance_counts_change_neither_the_release_nor_its_rollback(
+    tmp_path: Path, failing_probe: str
+) -> None:
+    """The fake cloud never returns the counts receipt, so the readback gives up."""
+    result, calls, before, after = _run_release_with_fake_cloud(
+        tmp_path, FAKE_FAILING_PROBE=failing_probe
+    )
+
+    report = json.loads(
+        (tmp_path / "reports/jobs/acceptance-prerequisite-counts.json").read_text(encoding="utf-8")
+    )
+    assert (report["status"], report["readback_error"]) == ("unknown", "receipt_not_visible")
+    [migration] = _migration_executions(calls)
+    reads = [
+        index for index in _drain_positions(calls, "logging", "read")
+        if _DRAIN_CANDIDATES["migration"] in str(calls[index])
+    ]
+    assert len(reads) == 6 and migration < reads[0]
+    if failing_probe:
+        assert result.returncode != 0
+        _assert_triggers_restored(calls, before, after)
+    else:
+        assert result.returncode == 0, result.stdout + result.stderr
 
 
 @pytest.mark.parametrize(

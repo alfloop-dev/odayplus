@@ -14,8 +14,11 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 
 from apps.api.server import bootstrap_runtime, build_scheduler, build_worker
@@ -245,6 +248,137 @@ class TrackingJobQueue:
         return getattr(self._delegate, name)
 
 
+# The two simulated tenants the six live acceptance journeys run in. Which
+# counts matter, and how to read them, is recorded in docs/evidence/runtime/
+# ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001/dev-prerequisites.md section 5.
+_ACCEPTANCE_TENANTS = (
+    "d4fe5181-da2c-5438-bd12-230036ea6f59",
+    "e34f2117-de4b-478c-82fd-13c4ef428d42",
+)
+
+
+@contextmanager
+def _read_only_transaction(database_url: str) -> Iterator[Any]:
+    """One PostgreSQL READ ONLY transaction on a connection of its own."""
+    import psycopg
+    from psycopg.rows import dict_row
+
+    from shared.infrastructure.persistence.postgresql import PostgresEngine
+
+    with psycopg.connect(database_url, connect_timeout=10, row_factory=dict_row) as connection:
+        connection.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+        connection.read_only = True
+        pool = SimpleNamespace(connection=lambda: nullcontext(connection), close=lambda: None)
+        engine = PostgresEngine(database_url, pool=pool, bootstrap=False, validate_schema=False)
+        with engine.transaction():
+            engine.execute("SET LOCAL statement_timeout = '10s'")
+            engine.execute("SET LOCAL lock_timeout = '5s'")
+            # A row-level security policy would otherwise hide rows silently
+            # and a hidden row would be counted as absent. Off makes it an error.
+            engine.execute("SET LOCAL row_security = off")
+            yield engine
+
+
+def _count_active_platform_admins(engine: Any) -> dict[str, Any]:
+    rows = engine.query(
+        "SELECT a.tenant_id, count(*) AS accounts FROM identity.accounts a "
+        "JOIN identity.account_roles r USING (account_id) "
+        "WHERE r.role = 'platform_admin' AND a.status = 'active' AND a.tenant_id::text IN (?, ?) "
+        "GROUP BY a.tenant_id",
+        _ACCEPTANCE_TENANTS,
+    )
+    counted = {row["tenant_id"]: row["accounts"] for row in rows}
+    return {"by_tenant": {tenant: counted.get(tenant, 0) for tenant in _ACCEPTANCE_TENANTS}}
+
+
+def _count_active_invited_accounts(engine: Any) -> dict[str, Any]:
+    """Active accounts with an accepted invitation and both of its audit events."""
+    from shared.auth import Role
+
+    rows = engine.query(
+        "SELECT i.tenant_id, r.role, GROUPING(r.role) AS is_total, "
+        "count(DISTINCT a.account_id) AS accounts FROM identity.invitations i "
+        "JOIN odp_runtime.durable_audit_events accepted "
+        "ON accepted.correlation_id = 'identity-invitation-' || i.invitation_id::text "
+        "AND accepted.event_type = 'identity.account.accept' AND accepted.outcome = 'success' "
+        "JOIN identity.accounts a ON a.account_id::text = accepted.actor AND a.tenant_id = i.tenant_id "
+        "LEFT JOIN identity.account_roles r ON r.account_id = a.account_id "
+        "WHERE i.accepted_at IS NOT NULL AND i.revoked_at IS NULL AND a.status = 'active' "
+        "AND i.tenant_id::text IN (?, ?) AND EXISTS ("
+        "SELECT 1 FROM odp_runtime.durable_audit_events issued "
+        "WHERE issued.correlation_id = accepted.correlation_id "
+        "AND issued.event_type = 'identity.account.invite' AND issued.outcome = 'success') "
+        "GROUP BY GROUPING SETS ((i.tenant_id), (i.tenant_id, r.role))",
+        _ACCEPTANCE_TENANTS,
+    )
+    totals = dict.fromkeys(_ACCEPTANCE_TENANTS, 0)
+    roles: dict[str, dict[str, int]] = {tenant: {} for tenant in _ACCEPTANCE_TENANTS}
+    for row in rows:
+        if row["is_total"]:
+            totals[row["tenant_id"]] = row["accounts"]
+        elif row["role"] in {role.value for role in Role}:
+            # The column is free text; only known role names may reach the receipt.
+            roles[row["tenant_id"]][row["role"]] = row["accounts"]
+    return {"by_tenant": totals, "by_role": roles}
+
+
+def _count_completed_sitescore_decisions(engine: Any) -> dict[str, Any]:
+    """Approved or rejected decisions, through the store the product reads."""
+    from shared.infrastructure.persistence.operator_domains import TenantScopedDocumentStore
+    from shared.infrastructure.persistence.postgresql import PostgresDocumentStore
+    from shared.infrastructure.persistence.repositories import DurableDecisionStore
+
+    documents = PostgresDocumentStore(engine)
+    return {
+        "by_tenant": {
+            tenant: sum(
+                decision.is_terminal
+                for decision in DurableDecisionStore(
+                    TenantScopedDocumentStore(documents, tenant)
+                ).list_decisions()
+            )
+            for tenant in _ACCEPTANCE_TENANTS
+        }
+    }
+
+
+_ACCEPTANCE_COUNTERS = {
+    "active_platform_admins": _count_active_platform_admins,
+    "active_invited_accounts": _count_active_invited_accounts,
+    "completed_sitescore_decisions": _count_completed_sitescore_decisions,
+}
+
+
+def _emit_acceptance_prerequisite_counts(database_url: str) -> None:
+    """On Dev only, report what the acceptance journeys still lack, as counts.
+
+    Runs after the migration receipt and never changes the migration result:
+    whatever cannot be read is ``unknown`` with an error class and no number,
+    so it cannot be mistaken for zero.
+    """
+    if os.environ.get("ODP_DEPLOY_ENV") != "dev":
+        return
+    counts: dict[str, dict[str, Any]] = {}
+    failure: dict[str, str] = {}
+    try:
+        with _read_only_transaction(database_url) as engine:
+            for name, count in _ACCEPTANCE_COUNTERS.items():
+                engine.execute("SAVEPOINT acceptance_count")
+                try:
+                    counts[name] = {"status": "counted", **count(engine)}
+                except Exception as exc:
+                    counts[name] = {"status": "unknown", "error_class": type(exc).__name__}
+                    engine.execute("ROLLBACK TO SAVEPOINT acceptance_count")
+    except Exception as exc:
+        failure = {"error_class": type(exc).__name__}
+    for name in _ACCEPTANCE_COUNTERS:
+        counts.setdefault(name, {"status": "unknown", **failure})
+    complete = not failure and all(item["status"] == "counted" for item in counts.values())
+    _emit_receipt(
+        "acceptance_prerequisite_counts", "counted" if complete else "unknown", counts=counts, **failure
+    )
+
+
 _MIGRATION_STAGES = ("alembic_upgrade", "assisted_intake_upgrade")
 
 
@@ -326,6 +460,7 @@ def run_migration() -> int:
         runtime_schema_verified=True,
         **({"model_ready_sql_sha256": model_ready_sha256} if model_ready_sha256 else {}),
     )
+    _emit_acceptance_prerequisite_counts(psycopg_url)
     return 0
 
 

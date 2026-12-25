@@ -318,9 +318,13 @@ def test_non_production_migration_without_session_target_is_unchanged(monkeypatc
     monkeypatch.setattr(
         entrypoint, "_verify_runtime_schema", lambda url, _outcome: calls.append("bootstrap")
     )
+    # Dev prints a second, separate receipt after this one; it has its own tests.
+    monkeypatch.setattr(
+        entrypoint, "_emit_acceptance_prerequisite_counts", lambda url: calls.append(url)
+    )
 
     assert entrypoint.run_migration() == 0
-    assert calls == ["alembic", "intake", "bootstrap"]
+    assert calls == ["alembic", "intake", "bootstrap", "postgresql://user:pass@db/oday"]
     assert json.loads(capsys.readouterr().out)["status"] == "succeeded"
 
 
@@ -796,6 +800,359 @@ def test_real_post_commit_validation_failure_reports_the_stage_as_committed(
     assert receipt["commit_unknown_stages"] == []
     with intake_blank_db.connect() as conn:
         assert conn.execute(f"SELECT count(*) FROM {ledger}").fetchone()[0] > 0
+
+
+# --- Acceptance prerequisite counts: Dev only, read-only, never a gate --------
+
+SIM_TENANT, HOME_TENANT = entrypoint._ACCEPTANCE_TENANTS
+UNRELATED_TENANT = "0b5e8f0e-9c55-4f0e-8a51-0d7f1c2a3b4c"
+COUNTERS = ("active_platform_admins", "active_invited_accounts", "completed_sitescore_decisions")
+
+
+def _stub_successful_migration(monkeypatch, url: str, deploy_env: str | None) -> None:
+    _clear_session_target(monkeypatch)
+    if deploy_env is not None:
+        monkeypatch.setenv("ODP_DEPLOY_ENV", deploy_env)
+    monkeypatch.setenv("ODAY_DATABASE_URL", url)
+    monkeypatch.setattr(entrypoint, "_now", lambda: "2026-12-25T00:00:00Z")
+    monkeypatch.setattr(
+        entrypoint, "build_migration_run",
+        lambda **_kwargs: SimpleNamespace(
+            target_revision="head", manifest_sha256="a" * 64, checksum_status="verified", returncode=0,
+        ),
+    )
+    monkeypatch.setattr(entrypoint, "_verify_runtime_schema", lambda _url, _outcome: None)
+
+
+def _migrate(capsys) -> tuple[int, list[dict]]:
+    code = entrypoint.run_migration()
+    return code, [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+
+
+def _by_tenant(sim: int, home: int) -> dict[str, int]:
+    return {SIM_TENANT: sim, HOME_TENANT: home}
+
+
+@pytest.fixture
+def acceptance_db(intake_blank_db):
+    """The migrations the counts read, plus the engine the product writes with."""
+    from shared.infrastructure.persistence.audit_log import DurableAuditLog
+    from shared.infrastructure.persistence.postgresql import PostgresEngine
+
+    with intake_blank_db.connect() as conn:
+        for name in ("000011_identity_schema", "000028_identity_invitation_acceptance_budget"):
+            conn.execute((ROOT / f"infra/db/migrations/{name}.sql").read_text(encoding="utf-8"))
+    engine = PostgresEngine(intake_blank_db.url(), bootstrap=True, validate_schema=False)
+    try:
+        yield SimpleNamespace(
+            db=intake_blank_db, url=intake_blank_db.url(), engine=engine, audit=DurableAuditLog(engine)
+        )
+    finally:
+        engine.close()
+
+
+def _account(database, tenant: str, username: str, *roles: str, status: str = "active") -> str:
+    """A directly written account: it has no invitation behind it."""
+    with database.db.connect() as conn:
+        account = conn.execute(
+            "INSERT INTO identity.accounts (tenant_id, username, email, status, created_by) "
+            "VALUES (%s, %s, %s, %s, 'test') RETURNING account_id::text",
+            (tenant, username, f"{username}@private.invalid", status),
+        ).fetchone()[0]
+        for role in roles:
+            conn.execute(
+                "INSERT INTO identity.account_roles (account_id, role, granted_by) VALUES (%s, %s, 'test')",
+                (account, role),
+            )
+    return account
+
+
+def _invite(database, tenant: str, admin: str, username: str, *roles: str, accept: bool = True) -> str | None:
+    """Issue, and normally accept, through the product's own invitation service."""
+    from shared.auth import Principal, Role, Scope
+    from shared.identity.invitation_service import InvitationService
+
+    with database.db.connect() as conn:
+        conn.execute(
+            "INSERT INTO identity.password_credentials (account_id, phc_hash) VALUES (%s, 'unused') "
+            "ON CONFLICT DO NOTHING", (admin,),
+        )
+        session = conn.execute(
+            "INSERT INTO identity.sessions (account_id, provider, idle_expires_at, absolute_expires_at) "
+            "VALUES (%s, 'local_password', now() + interval '1 hour', now() + interval '1 hour') "
+            "RETURNING session_id::text", (admin,),
+        ).fetchone()[0]
+    service = InvitationService(engine=database.engine, audit_log=database.audit)
+    issued = service.issue_account(
+        Principal(subject_id=admin, roles=frozenset({Role.PLATFORM_ADMIN}),
+                  scope=Scope(tenant_id=tenant), attributes={"sid": session}),
+        username=username, email=f"{username}@private.invalid", roles=list(roles),
+    )
+    if not accept:
+        return None
+    return service.accept(
+        invitation_id=issued.invitation_id, token=issued.token, username=username,
+        password="Independent-Count-Credential-7319",
+    ).account_id
+
+
+def _decide(database, tenant: str, decision_id: str, status: str) -> None:
+    from datetime import UTC, datetime
+
+    from shared.infrastructure.persistence.operator_domains import TenantScopedDocumentStore
+    from shared.infrastructure.persistence.postgresql import PostgresDocumentStore
+    from shared.infrastructure.persistence.repositories import DurableDecisionStore
+    from shared.workflow.sitescore import DecisionStatus, SiteScoreDecision, SiteScoreRecommendation
+
+    DurableDecisionStore(
+        TenantScopedDocumentStore(PostgresDocumentStore(database.engine), tenant)
+    ).save_decision(SiteScoreDecision(
+        decision_id=decision_id, candidate_site_id="private-candidate", report_id="private-report",
+        report_version=1, recommendation=SiteScoreRecommendation.GO, status=DecisionStatus(status),
+        policy_version="p", model_version="m", created_by="private-author",
+        created_at=datetime.now(UTC), tenant_id=tenant,
+    ))
+
+
+def _dev_counts(monkeypatch, capsys, url: str) -> dict:
+    """The second receipt of a Dev migration run; the first must be untouched."""
+    _stub_successful_migration(monkeypatch, url, "dev")
+    code, receipts = _migrate(capsys)
+    assert code == 0
+    assert [r["receipt_kind"] for r in receipts] == ["migration", "acceptance_prerequisite_counts"]
+    assert receipts[0]["status"] == "succeeded"
+    return receipts[1]
+
+
+@pytest.mark.parametrize("deploy_env", [None, "", "staging", "production", "prod", "DEV", "development"])
+def test_acceptance_counts_neither_connect_nor_print_outside_dev(monkeypatch, capsys, deploy_env) -> None:
+    import psycopg
+
+    monkeypatch.setenv("ODAY_ENV", "dev")
+    _stub_successful_migration(monkeypatch, "postgresql://user:pass@db/oday", deploy_env)
+    monkeypatch.setattr(psycopg, "connect", lambda *_a, **_k: pytest.fail("connected"))
+
+    code, receipts = _migrate(capsys)
+    assert code == 0
+    assert [r["receipt_kind"] for r in receipts] == ["migration"]
+
+
+def test_acceptance_counts_are_not_read_after_a_failed_migration(monkeypatch, capsys) -> None:
+    _stub_successful_migration(monkeypatch, "postgresql://user:pass@db/oday", "dev")
+
+    def fail(**_kwargs):
+        raise OpsPlanError("migration failed")
+
+    monkeypatch.setattr(entrypoint, "build_migration_run", fail)
+    monkeypatch.setattr(
+        entrypoint, "_emit_acceptance_prerequisite_counts", lambda _url: pytest.fail("counted")
+    )
+    code, receipts = _migrate(capsys)
+    assert code == entrypoint.EXIT_FAILED
+    assert [r["status"] for r in receipts] == ["failed"]
+
+
+def test_acceptance_counts_empty_database_is_a_counted_zero(acceptance_db, monkeypatch, capsys) -> None:
+    receipt = _dev_counts(monkeypatch, capsys, acceptance_db.url)
+
+    assert receipt["status"] == "counted"
+    assert receipt["environment"] == "dev"
+    assert receipt["counts"] == {
+        "active_platform_admins": {"status": "counted", "by_tenant": _by_tenant(0, 0)},
+        "active_invited_accounts": {
+            "status": "counted", "by_tenant": _by_tenant(0, 0),
+            "by_role": {SIM_TENANT: {}, HOME_TENANT: {}},
+        },
+        "completed_sitescore_decisions": {"status": "counted", "by_tenant": _by_tenant(0, 0)},
+    }
+
+
+@pytest.mark.parametrize("tenants", [(SIM_TENANT, HOME_TENANT), (HOME_TENANT,)], ids=["both", "home-only"])
+def test_acceptance_counts_active_platform_admins_per_tenant(
+    acceptance_db, monkeypatch, capsys, tenants,
+) -> None:
+    for tenant in tenants:
+        _account(acceptance_db, tenant, "sim-admin", "platform_admin", "auditor")
+    # None of these is an active administrator of a simulated tenant.
+    _account(acceptance_db, SIM_TENANT, "sim-former-admin", "platform_admin", status="disabled")
+    _account(acceptance_db, SIM_TENANT, "sim-ops", "operations_manager")
+    _account(acceptance_db, UNRELATED_TENANT, "other-admin", "platform_admin")
+
+    receipt = _dev_counts(monkeypatch, capsys, acceptance_db.url)
+    assert receipt["counts"]["active_platform_admins"]["by_tenant"] == _by_tenant(
+        int(SIM_TENANT in tenants), 1
+    )
+    assert receipt["counts"]["active_invited_accounts"]["by_tenant"] == _by_tenant(0, 0)
+
+
+def test_acceptance_counts_only_formally_invited_accounts_and_completed_decisions(
+    acceptance_db, monkeypatch, capsys,
+) -> None:
+    sim_admin = _account(acceptance_db, SIM_TENANT, "sim-admin", "platform_admin")
+    home_admin = _account(acceptance_db, HOME_TENANT, "home-admin", "platform_admin")
+    _invite(acceptance_db, SIM_TENANT, sim_admin, "sim-auditor", "auditor", "site_reviewer")
+    _invite(acceptance_db, SIM_TENANT, sim_admin, "sim-exec-1", "executive")
+    _invite(acceptance_db, SIM_TENANT, sim_admin, "sim-exec-2", "executive")
+    _invite(acceptance_db, HOME_TENANT, home_admin, "home-auditor", "auditor")
+    # Not counted: a pending invitation, a disabled account and seeded accounts.
+    _invite(acceptance_db, SIM_TENANT, sim_admin, "sim-pending", "executive", accept=False)
+    disabled = _invite(acceptance_db, SIM_TENANT, sim_admin, "sim-disabled", "executive")
+    _account(acceptance_db, SIM_TENANT, "sim-seeded", "executive")
+    with acceptance_db.db.connect() as conn:
+        conn.execute("UPDATE identity.accounts SET status = 'disabled' WHERE account_id = %s", (disabled,))
+        # An accepted_at written without the audited flow is not an invitation.
+        conn.execute(
+            "INSERT INTO identity.invitations (tenant_id, email, token_hash, created_by, expires_at, accepted_at) "
+            "VALUES (%s, 'sim-seeded@private.invalid', 'x', 'test', now(), now())", (SIM_TENANT,),
+        )
+    for number, status in enumerate(("APPROVED", "REJECTED", "PENDING_REVIEW", "DRAFT")):
+        _decide(acceptance_db, SIM_TENANT, f"private-decision-{number}", status)
+    _decide(acceptance_db, UNRELATED_TENANT, "private-decision-other", "APPROVED")
+
+    receipt = _dev_counts(monkeypatch, capsys, acceptance_db.url)
+    assert receipt["status"] == "counted"
+    assert receipt["counts"] == {
+        "active_platform_admins": {"status": "counted", "by_tenant": _by_tenant(1, 1)},
+        "active_invited_accounts": {
+            "status": "counted", "by_tenant": _by_tenant(3, 1),
+            "by_role": {
+                SIM_TENANT: {"auditor": 1, "site_reviewer": 1, "executive": 2},
+                HOME_TENANT: {"auditor": 1},
+            },
+        },
+        "completed_sitescore_decisions": {"status": "counted", "by_tenant": _by_tenant(2, 0)},
+    }
+    # Counts and tenant ids only: no account, mail address, decision or DSN.
+    assert set(receipt) == {
+        "schema_version", "receipt_kind", "status", "release_sha", "environment",
+        "cloud_run_execution", "cloud_run_task_index", "recorded_at", "counts",
+    }
+    rendered = json.dumps(receipt)
+    for private in ("sim-", "home-", "private", "@", "postgresql", sim_admin, home_admin, UNRELATED_TENANT):
+        assert private not in rendered
+
+
+def test_acceptance_count_transaction_cannot_write(acceptance_db) -> None:
+    import psycopg
+
+    with pytest.raises(psycopg.errors.ReadOnlySqlTransaction):
+        with entrypoint._read_only_transaction(acceptance_db.url) as engine:
+            settings = {
+                name: engine.query_one(f"SELECT current_setting('{name}') AS value")["value"]
+                for name in ("transaction_read_only", "statement_timeout", "lock_timeout", "row_security")
+            }
+            engine.execute(
+                "INSERT INTO identity.accounts (tenant_id, username, email, created_by) "
+                "VALUES (?, 'written', 'written@private.invalid', 'test')", (SIM_TENANT,),
+            )
+    assert settings == {
+        "transaction_read_only": "on", "statement_timeout": "10s", "lock_timeout": "5s", "row_security": "off",
+    }
+    with acceptance_db.db.connect() as conn:
+        assert conn.execute("SELECT count(*) FROM identity.accounts").fetchone()[0] == 0
+
+
+def test_acceptance_counts_unreachable_database_keeps_the_migration_result(monkeypatch, capsys) -> None:
+    import socket
+
+    with socket.socket() as reserved:  # bound but not listening: connections are refused
+        reserved.bind(("127.0.0.1", 0))
+        url = f"postgresql://user:hidden-pass@127.0.0.1:{reserved.getsockname()[1]}/oday"
+        _stub_successful_migration(monkeypatch, url, "staging")
+        _, [unaffected] = _migrate(capsys)
+        _stub_successful_migration(monkeypatch, url, "dev")
+        code, [migration, counts] = _migrate(capsys)
+
+    assert code == 0
+    assert migration == {**unaffected, "environment": "dev"}
+    assert counts["status"] == "unknown"
+    assert counts["error_class"] == "OperationalError"
+    assert counts["counts"] == {
+        name: {"status": "unknown", "error_class": "OperationalError"} for name in COUNTERS
+    }
+    assert "hidden-pass" not in json.dumps(counts) and "127.0.0.1" not in json.dumps(counts)
+
+
+def test_acceptance_counts_missing_table_is_unknown_for_that_count_only(
+    acceptance_db, monkeypatch, capsys,
+) -> None:
+    _account(acceptance_db, HOME_TENANT, "home-admin", "platform_admin")
+    with acceptance_db.db.connect() as conn:
+        conn.execute("DROP TABLE identity.invitations")
+
+    receipt = _dev_counts(monkeypatch, capsys, acceptance_db.url)
+    assert receipt["status"] == "unknown"
+    assert receipt["counts"]["active_invited_accounts"] == {
+        "status": "unknown", "error_class": "UndefinedTable",
+    }
+    assert receipt["counts"]["active_platform_admins"]["by_tenant"] == _by_tenant(0, 1)
+    assert receipt["counts"]["completed_sitescore_decisions"]["by_tenant"] == _by_tenant(0, 0)
+
+
+def test_acceptance_counts_timeouts_are_unknown(acceptance_db, monkeypatch, capsys) -> None:
+    def sleep(engine):
+        engine.execute("SET LOCAL statement_timeout = '200ms'")
+        engine.query("SELECT pg_sleep(30)")
+
+    monkeypatch.setitem(entrypoint._ACCEPTANCE_COUNTERS, "completed_sitescore_decisions", sleep)
+    with acceptance_db.db.connect(autocommit=False) as blocker:
+        blocker.execute("LOCK TABLE identity.account_roles IN ACCESS EXCLUSIVE MODE")
+        receipt = _dev_counts(monkeypatch, capsys, acceptance_db.url)
+
+    assert receipt["status"] == "unknown"
+    assert receipt["counts"] == {
+        "active_platform_admins": {"status": "unknown", "error_class": "LockNotAvailable"},
+        "active_invited_accounts": {"status": "unknown", "error_class": "LockNotAvailable"},
+        "completed_sitescore_decisions": {"status": "unknown", "error_class": "QueryCanceled"},
+    }
+
+
+def test_acceptance_counts_rows_hidden_by_row_level_security_are_unknown_not_zero(
+    acceptance_db, monkeypatch, capsys,
+) -> None:
+    import uuid
+    from urllib.parse import urlsplit
+
+    _account(acceptance_db, SIM_TENANT, "sim-admin", "platform_admin")
+    role = f"rls_reader_{uuid.uuid4().hex[:12]}"
+    parts = urlsplit(acceptance_db.url)
+    url = parts._replace(netloc=f"{role}:{role}@{parts.netloc.rsplit('@', 1)[-1]}").geturl()
+    with acceptance_db.db.connect() as conn:
+        conn.execute(f"CREATE ROLE {role} LOGIN PASSWORD '{role}'")
+        try:
+            conn.execute(f"GRANT USAGE ON SCHEMA identity, odp_runtime TO {role}")
+            conn.execute(f"GRANT SELECT ON ALL TABLES IN SCHEMA identity, odp_runtime TO {role}")
+            conn.execute("ALTER TABLE identity.accounts ENABLE ROW LEVEL SECURITY")
+            with acceptance_db.db.connect(user=role, password=role) as reader:
+                assert reader.execute("SELECT count(*) FROM identity.accounts").fetchone()[0] == 0
+            receipt = _dev_counts(monkeypatch, capsys, url)
+        finally:
+            conn.execute(f"DROP OWNED BY {role}")
+            conn.execute(f"DROP ROLE {role}")
+
+    assert receipt["status"] == "unknown"
+    for name in ("active_platform_admins", "active_invited_accounts"):
+        assert receipt["counts"][name] == {"status": "unknown", "error_class": "InsufficientPrivilege"}
+    assert receipt["counts"]["completed_sitescore_decisions"]["by_tenant"] == _by_tenant(0, 0)
+
+
+@_requires_postgis
+def test_real_dev_migration_reads_its_own_schema_for_the_acceptance_counts(
+    intake_blank_db, monkeypatch, capsys,
+) -> None:
+    """Nothing stubbed: the full release schema satisfies every count."""
+    _clear_session_target(monkeypatch)
+    monkeypatch.setenv("ODP_DEPLOY_ENV", "dev")
+    monkeypatch.setenv("ODAY_DATABASE_URL", intake_blank_db.url())
+
+    code, receipts = _migrate(capsys)
+    assert code == 0, receipts
+    assert [(r["receipt_kind"], r["status"]) for r in receipts] == [
+        ("migration", "succeeded"), ("acceptance_prerequisite_counts", "counted"),
+    ]
+    assert all(
+        receipts[1]["counts"][name]["by_tenant"] == _by_tenant(0, 0) for name in COUNTERS
+    )
 
 
 def test_public_egress_probe_fails_closed_on_timeout(monkeypatch, capsys) -> None:

@@ -820,6 +820,71 @@ read_job_execution_logs() {
     --project="${GCP_PROJECT}" --freshness=10m --limit=100 --format=json
 }
 
+# Dev only: copy the read-only acceptance prerequisite counts the migration Job
+# printed into the Job report directory and this log. It is a report, not a
+# gate: every failure is recorded as "unknown" and the deployment continues.
+capture_acceptance_prerequisite_counts() {
+  [ "${ODP_DEPLOY_ENV}" = "dev" ] || return 0
+  local report="${JOB_REPORT_DIR}/acceptance-prerequisite-counts.json"
+  local logs_file="${JOB_REPORT_DIR}/acceptance-prerequisite-logs.json"
+  local execution="" attempt status reason="execution_unreadable"
+  execution="$(run_locked_python -c \
+    'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["metadata"]["name"])' \
+    "${JOB_REPORT_DIR}/migration-execution.json")" || execution=""
+  # Cloud Logging may show the receipt a few seconds after the Job has ended.
+  for attempt in 1 2 3 4 5 6; do
+    [ -n "${execution}" ] || break
+    if ! read_job_execution_logs "${MIGRATION_CANDIDATE_JOB}" "${execution##*/}" >"${logs_file}"; then
+      reason="log_read_failed"
+      break
+    fi
+    status=0
+    run_locked_python - "${logs_file}" "${report}" "${ODAY_RELEASE_SHA}" <<'PY' || status=$?
+import json
+import sys
+
+
+def receipt(entry):
+    payload = entry.get("jsonPayload")
+    if payload is None:
+        try:
+            payload = json.loads(entry.get("textPayload") or "null", parse_float=whole)
+        except ValueError:
+            return None
+    kind = payload.get("receipt_kind") if isinstance(payload, dict) else None
+    return payload if kind == "acceptance_prerequisite_counts" else None
+
+
+def whole(number):  # Cloud Logging stores JSON numbers as doubles.
+    return int(float(number))
+
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    found = [item for item in map(receipt, json.load(handle, parse_float=whole)) if item]
+if not found:
+    raise SystemExit(3)
+if len(found) != 1 or found[0].get("release_sha") != sys.argv[3] or found[0].get("environment") != "dev":
+    raise SystemExit("acceptance prerequisite receipt does not match this release")
+with open(sys.argv[2], "w", encoding="utf-8") as handle:
+    handle.write(json.dumps(found[0], sort_keys=True) + "\n")
+PY
+    case "${status}" in
+      0) reason="" ;;
+      3) reason="receipt_not_visible" ;;
+      *) reason="receipt_rejected" ;;
+    esac
+    [ "${status}" -eq 3 ] && [ "${attempt}" -lt 6 ] || break
+    sleep 5
+  done
+  rm -f -- "${logs_file}"
+  if [ -n "${reason}" ]; then
+    printf '{"readback_error": "%s", "receipt_kind": "acceptance_prerequisite_counts", "release_sha": "%s", "schema_version": 1, "status": "unknown"}\n' \
+      "${reason}" "${ODAY_RELEASE_SHA}" >"${report}" || return 1
+  fi
+  echo "Acceptance prerequisite counts (${report}):"
+  cat "${report}"
+}
+
 run_private_release_smoke() {
   local phase="$1" output="$2" api_audience="$3" web_audience="$4" runtime_env="$5" correlation="$6"
   shift 6
@@ -1248,6 +1313,7 @@ UNFINISHED_MIGRATION_JOB="${MIGRATION_CANDIDATE_JOB}"
 run_migration_compatibility_gate
 UNFINISHED_MIGRATION_JOB=""
 record_release_recovery migration-job ""
+capture_acceptance_prerequisite_counts || echo "Acceptance prerequisite counts: unknown (readback failed)." >&2
 
 echo "Deploying immutable API candidate without production traffic..."
 # A first release creates the service, and Cloud Run rejects the no-traffic flag
