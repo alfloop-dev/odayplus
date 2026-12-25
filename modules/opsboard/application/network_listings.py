@@ -2798,6 +2798,17 @@ class NetworkListingService:
                 return _copy(intake)
         raise NetworkListingNotFound(f"assisted intake record {intake_id} not found")
 
+    def read_intakes(self, intake_id: str | None = None, *, selected_heat_zone_id: str | None = None,
+                     tenant_id: str | None = None) -> tuple[list[dict[str, Any]], Callable[..., dict[str, bool | None]]]:
+        """One case or the list, with ``retry_availability`` of the same read.
+
+        The live composition loads the whole tenant for every call to this
+        service. A reader that needs both would otherwise load it twice.
+        """
+        rows = ([self.get_intake(intake_id)] if intake_id is not None
+                else self.list_intakes(selected_heat_zone_id, tenant_id=tenant_id))
+        return rows, self.retry_availability
+
     def _retryable_job(self, intake: dict[str, Any], tenant_id: str, job_queue: Any) -> Any | None:
         """The one rule for which case ``retry_intake`` takes; every refusal is raised.
 

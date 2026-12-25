@@ -2567,15 +2567,23 @@ def test_inbox_reads_jobs_only_for_the_rows_on_the_page(bridge_database, monkeyp
         original = type(bundle.job_queue).get
         monkeypatch.setattr(type(bundle.job_queue), "get",
                             lambda queue, job_id: read.append(job_id) or original(queue, job_id))
+        # Loading the tenant is most of the cost of a read, so each read does it once.
+        loads, load = [], DurableTenantServiceResolver._invoke
+        monkeypatch.setattr(DurableTenantServiceResolver, "_invoke",
+                            lambda self, tenant, method, *a, **k: loads.append(method) or load(self, tenant, method, *a, **k))
+        assert client.get(f"{BASE}/intake/{records[0]['id']}", headers=_headers()).json()["retryAvailable"] is True
+        assert len(loads) == 1, loads
         offered = {}
         for page in (1, 2):
             read.clear()
+            loads.clear()
             answer = client.get(f"{BASE}/intake", headers=_headers(), params={"page": page, "pageSize": 2})
             assert answer.status_code == 200 and answer.json()["total"] == 3, answer.text
             items = answer.json()["items"]
             jobs = {record["id"]: record["jobId"] for record in records}
             print(page, len(items), len(read))
             assert sorted(read) == sorted(jobs[item["id"]] for item in items)
+            assert len(loads) == 1, loads
             offered.update({item["id"]: item.get("retryAvailable") for item in items})
         assert offered == {record["id"]: True for record in records}
     finally:

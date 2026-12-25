@@ -500,24 +500,32 @@ def create_network_listings_sub_router(
             correlation_id=request.headers.get("x-correlation-id"), flag_read_failed=flag_read_failed,
         )
 
-    def with_retry_availability(request: Request, stored: Iterable[dict[str, Any]],
+    def read_intakes(request: Request, intake_id: str | None = None, **filters: Any) -> tuple[list[dict[str, Any]], Any]:
+        """Stored rows, with the retry rule of the same read for a caller who may write."""
+        reader = active_service(request)
+        # The same permission the write guard of the command asks for.
+        if rbac_allows(get_principal(request), "listing", Action.UPDATE):
+            return reader.read_intakes(intake_id, **filters)
+        return [reader.get_intake(intake_id)] if intake_id is not None else reader.list_intakes(**filters), None
+
+    def with_retry_availability(request: Request, availability: Callable[..., dict[str, bool | None]] | None,
+                                stored: Iterable[dict[str, Any]],
                                 shown: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Add to each shown case whether this caller's retry would be accepted now.
 
+        ``availability`` comes with the rows from ``read_intakes``; None offers nothing.
         ``stored`` are the rows as the service returned them, because the shown
         ones may be masked. Asking is not an attempt, so it leaves no record.
         """
         rows, wanted = {}, {item["id"] for item in shown}
-        # The same permission the write guard of the command asks for.
-        may_write = rbac_allows(get_principal(request), "listing", Action.UPDATE)
         for row in stored:
-            if may_write and row["id"] in wanted:
+            if availability is not None and row["id"] in wanted:
                 try:
                     authorize_retry(request, row, audit=None)
                 except HTTPException:
                     continue
                 rows[row["id"]] = row
-        available = active_service(request).retry_availability(
+        available = availability(
             list(rows.values()), tenant_id=get_principal(request).tenant_id,
             job_queue=getattr(request.app.state, "job_queue", None),
         ) if rows else {}
@@ -996,7 +1004,8 @@ def create_network_listings_sub_router(
             correlation_id=correlation_id,
             tenant_id=principal.tenant_id,
         )
-        intakes = active_service(request).list_intakes(
+        intakes, availability = read_intakes(
+            request,
             selected_heat_zone_id=selected_heat_zone_id,
             tenant_id=principal.tenant_id,
         )
@@ -1120,7 +1129,7 @@ def create_network_listings_sub_router(
             else ("partial" if any(not i.get("rawSnapshot") for i in page_items) else "complete")
         )
         return {
-            "items": with_retry_availability(request, stored, page_items),
+            "items": with_retry_availability(request, availability, stored, page_items),
             "total": total,
             "page": page,
             "pageSize": page_size,
@@ -1136,7 +1145,7 @@ def create_network_listings_sub_router(
         try:
             principal = get_principal(request)
             operator_role_id = get_operator_role_id(request)
-            intake = active_service(request).get_intake(intake_id)
+            (intake,), availability = read_intakes(request, intake_id)
             correlation_id = request.headers.get("x-correlation-id") or request.headers.get(
                 "X-Correlation-Id"
             )
@@ -1149,7 +1158,7 @@ def create_network_listings_sub_router(
                 correlation_id=correlation_id,
             )
             shown = project_intake_record(intake) if principal.has_role(Role.OPERATOR_VIEWER) else intake
-            return with_retry_availability(request, [intake], [mask_intake(principal, shown)])[0]
+            return with_retry_availability(request, availability, [intake], [mask_intake(principal, shown)])[0]
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except NetworkListingNotFound as exc:
