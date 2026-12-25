@@ -101,6 +101,12 @@ describe("Operator shared header chrome", () => {
     stubAuthenticatedFetch( vi.fn().mockImplementation(async () => jsonResponse(envelope)));
     render(<OperatorConsole deploymentEnvironment="dev" searchParams={{ ws: "today" }} />);
     await waitFor(() => expect(screen.getByTitle("展店專員")).toBeInTheDocument());
+    // The lock mark is visual only: names stay stable and aria-disabled carries the state.
+    const nav = screen.getByRole("navigation", { name: "Operator workspaces" });
+    const locked = within(nav).getByRole("button", { name: "門市營運 Store Ops" });
+    expect(locked).toHaveAttribute("aria-disabled", "true");
+    expect(within(locked).getByText("限")).toHaveAttribute("aria-hidden", "true");
+    expect(within(within(nav).getByRole("button", { name: "展店與店網 Network" })).queryByText("限")).toBeNull();
     fireEvent.click(screen.getByTitle("展店專員"));
     fireEvent.click(await screen.findByRole("button", { name: /展店專員 Own intake work/ }));
     expect(window.sessionStorage.getItem("oday.operator.role")).toBe("expansion-staff");
@@ -471,6 +477,7 @@ describe("Operator shared header chrome", () => {
     // The gate exists during loading too; wait for the final error banner,
     // not merely the gate's first render, before checking its wording.
     const banner = (await screen.findByText("正式資料未就緒")).parentElement as HTMLElement;
+    expect(screen.getByRole("region", { name: "資料模式" })).toContainElement(banner);
     expect(banner).not.toHaveTextContent(/fail closed|seed|API required|loading/i);
   });
 });

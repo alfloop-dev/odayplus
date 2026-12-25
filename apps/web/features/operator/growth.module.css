@@ -19,6 +19,7 @@
 }
 
 .headerTitle {
+  margin: 0;
   font-size: 18px;
   font-weight: 700;
 }
@@ -33,7 +34,7 @@
   align-items: center;
   gap: 8px;
   margin-left: auto;
-  color: #6b7590;
+  color: #5a6478;
   font-size: 10px;
 }
 
@@ -226,7 +227,7 @@
   padding: 4px 8px;
   border-radius: 6px;
   background: #e2f4f6;
-  color: #0e7c8c;
+  color: #135e6b;
   font-size: 10.5px;
 }
 
@@ -268,7 +269,7 @@
 
 .tabNote {
   margin: 10px 0 0;
-  color: #6e7891;
+  color: #5a6478;
   font-size: 10.5px;
   line-height: 1.5;
 }
@@ -294,7 +295,7 @@
 .priceTable th {
   padding: 8px 14px;
   background: #f8fafd;
-  color: #6e7891;
+  color: #5a6478;
   font-size: 10px;
   font-weight: 700;
   text-align: left;
@@ -434,7 +435,7 @@
 .railLabel,
 .auditHeading {
   margin-bottom: 8px;
-  color: #6e7891;
+  color: #5a6478;
   font-size: 10px;
   font-weight: 700;
 }
@@ -465,9 +466,9 @@
 }
 
 .typeChipActive {
-  border-color: #b9c4ee;
-  background: #eceffb;
-  color: #2e3a97;
+  border-color: #2e3a97;
+  background: #2e3a97;
+  color: #ffffff;
 }
 
 .chipCount {
@@ -512,7 +513,7 @@
 .railRule::before {
   display: block;
   margin-bottom: 6px;
-  color: #6e7891;
+  color: #5a6478;
   content: "規則提醒";
   font-size: 10px;
   font-weight: 700;
@@ -563,7 +564,7 @@
 }
 
 .mono {
-  color: #6e7891;
+  color: #5a6478;
   font-family: var(--operator-font-mono, "IBM Plex Mono", ui-monospace, monospace);
   font-size: 10px;
 }
@@ -581,7 +582,7 @@
 
 .typeTeal {
   background: #e2f4f6;
-  color: #0e7c8c;
+  color: #135e6b;
 }
 
 .typeIndigo {
@@ -602,7 +603,7 @@
 
 .typeGreen {
   background: #e5f3ea;
-  color: #1e7f4f;
+  color: #176740;
 }
 
 .statusBadge {
@@ -640,7 +641,7 @@
 }
 
 .metricK {
-  color: #6b7590;
+  color: #5a6478;
   font-size: 9px;
   font-weight: 700;
 }
@@ -679,7 +680,7 @@
   border: 1px solid #e3e8f0;
   border-radius: 12px;
   background: #ffffff;
-  color: #6e7891;
+  color: #5a6478;
   font-size: 12.5px;
   text-align: center;
 }
@@ -810,7 +811,7 @@
 .aiLabel {
   padding: 1px 6px;
   border-radius: 4px;
-  background: #12909f;
+  background: #0e7c8c;
   color: #ffffff;
   font-size: 9px;
   font-weight: 700;
@@ -831,7 +832,7 @@
 
 .detailRowK {
   flex: none;
-  color: #6e7891;
+  color: #5a6478;
 }
 
 .detailRowV {
@@ -880,7 +881,7 @@
 
 .actionNote {
   margin: 0;
-  color: #6e7891;
+  color: #5a6478;
   font-size: 10.5px;
   line-height: 1.5;
 }
@@ -913,7 +914,7 @@
 .outcomeSuccess {
   border: 1px solid #c9e7d4;
   background: #e5f3ea;
-  color: #1e7f4f;
+  color: #176740;
 }
 
 .outcomeWarning {
@@ -1213,7 +1214,7 @@
   grid-column: 1 / -1;
   padding: 8px 12px;
   background: #f8fafd;
-  color: #6e7891;
+  color: #5a6478;
   font-size: 10px;
   font-weight: 700;
 }
@@ -1237,7 +1238,7 @@
 }
 
 .builderSummary dt {
-  color: #6e7891;
+  color: #5a6478;
   font-weight: 600;
 }
 

@@ -443,6 +443,7 @@ describe("GovernanceWorkspace high-risk failures", () => {
     for (const heading of ["申請摘要", "系統建議", "風險說明", "決策邊界"]) {
       expect(within(screen.getByRole("article", { name: "Approval detail" })).queryByRole("heading", { name: heading })).not.toBeInTheDocument();
     }
+    expect(screen.getAllByRole("heading").map((heading) => heading.tagName)).toEqual(["H1", "H2", "H3"]);
     expect(screen.getByText("關聯：SITE-LIVE-1")).toBeInTheDocument();
     expect(screen.getByLabelText(/決策理由/)).toHaveAttribute("rows", "2");
     expect(within(screen.getByRole("navigation", { name: "Governance tabs" })).getAllByRole("button")).toHaveLength(3);

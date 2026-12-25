@@ -2984,7 +2984,7 @@ export function NetworkFindAreasWorkspace({
     <section className={styles.workspace} data-screen-label="Network 展店與店網" data-testid="network-find-areas-workspace">
       {/* Package 10 S05: one row — title, flow summary, four truthful KPI chips. */}
       <header className={styles.header} data-testid="network-header">
-        <h2>展店與店網</h2>
+        <h1>展店與店網</h1>
         <p className={styles.headerSummary}>找區域 → 物件收件 → 候選點 → SiteScore → 比較 → 審核；低效門市另走重配</p>
         {isFixtureFallback ? (
           <span className={styles.fixtureChip} title="API unavailable — showing bundled fixture data">
@@ -3014,6 +3014,8 @@ export function NetworkFindAreasWorkspace({
         tabCounts={tabCounts}
         tabs={networkTabs}
       >
+        {/* Panels start at h3; name the active tab so the page never skips from h1. */}
+        <h2 className={styles.srOnly}>{networkTabs[activeTab].split(" / ")[0]}</h2>
         {!useFixtureWorkflow && <CandidateWorkflowFacts read={workflowProjection.candidateId ? nativeWorkflow?.[workflowProjection.candidateId] : undefined} />}
         {activeTabGateState ? (
           <>

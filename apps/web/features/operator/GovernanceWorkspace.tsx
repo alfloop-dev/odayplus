@@ -1285,7 +1285,7 @@ export function GovernanceWorkspace({
                     {approvalStatusLabel(selectedApproval.status)}
                   </span>
                 </div>
-                <h3 className={styles.detailTitle}>{selectedApproval.title}</h3>
+                <h2 className={styles.detailTitle}>{selectedApproval.title}</h2>
 
                 <dl className={styles.detailMeta}>
                   <div>
@@ -1303,7 +1303,7 @@ export function GovernanceWorkspace({
                 </dl>
 
                 <section className={styles.evidenceBlock} aria-label="隨附證據">
-                  <h4>隨附證據</h4>
+                  <h3>隨附證據</h3>
                   <div className={styles.evidenceChips}>
                     {(selectedApproval.evidence ?? []).map((evidence) => (
                         <button
@@ -1440,7 +1440,7 @@ export function GovernanceWorkspace({
         <section className={styles.logSection} aria-label="Decision Log">
           <div className={styles.viewHeader}>
             <div>
-              <h3>Decision Log</h3>
+              <h2>Decision Log</h2>
               <p>系統建議、最終決策與採用證據的不可分割紀錄</p>
             </div>
             <span>{localDecisions.length} 筆</span>
@@ -1492,7 +1492,7 @@ export function GovernanceWorkspace({
         <section className={styles.logSection} aria-label="Audit Trail">
           <div className={styles.viewHeader}>
             <div>
-              <h3>Audit Trail</h3>
+              <h2>Audit Trail</h2>
               <p>依時間追蹤 actor、事件、實體與 correlation ID</p>
             </div>
             <span>{filteredAuditRows.length} 筆</span>
@@ -1755,7 +1755,7 @@ export function GovernanceWorkspace({
         <section className={styles.statusSection} aria-label="System status board">
           <div className={styles.viewHeader}>
             <div>
-              <h3>系統狀態</h3>
+              <h2>系統狀態</h2>
               <p>Data Quality、模型、Connector、SLA、角色權限與 Runbook</p>
             </div>
             <span>

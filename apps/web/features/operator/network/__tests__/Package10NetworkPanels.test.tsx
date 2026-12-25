@@ -296,4 +296,14 @@ describe("Package 10 Network non-intake panels", () => {
     expect(css).toContain("grid-template-columns: 250px minmax(0, 1fr)");
     expect(css).toContain("grid-template-columns: minmax(0, 1fr) 348px");
   });
+
+  it("keeps one base rule per stepper part and readable step marks", () => {
+    const css = readFileSync(resolve(process.cwd(), "features/operator/networkFindAreas.module.css"), "utf8");
+    expect(css.match(/^\.expansionStepper \{/gm)).toHaveLength(1);
+    expect(css.match(/^\.expansionStepIndex \{/gm)).toHaveLength(1);
+    for (const state of ["completed", "current"]) {
+      expect(css).toMatch(new RegExp(`data-state="${state}"\\] \\.expansionStepIndex \\{[^}]*color: #ffffff;`));
+    }
+    expect(css).toMatch(/\.sourceCardHead \.toneBadge \{\s*flex: none;\s*white-space: nowrap;/);
+  });
 });

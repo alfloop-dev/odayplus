@@ -1357,12 +1357,13 @@ export function DesignStoreOpsWorkspace({
 
         <div className={styles.sourceSummary}>
           <strong>主要異常來源</strong>
-          <div className={styles.sourceBar} aria-label="Issue 來源分布">
+          <div className={styles.sourceBar} role="group" aria-label="Issue 來源分布">
             {sourceDistribution.map((source) => (
               <i
                 aria-label={`${source.label} ${source.pct}%`}
                 data-source={source.key}
                 key={source.key}
+                role="img"
                 style={{ width: `${source.pct}%` }}
               />
             ))}
@@ -1519,7 +1520,7 @@ export function DesignStoreOpsWorkspace({
             </div>
             <h2>{issue.title}</h2>
             <p>{issue.summary}</p>
-            <ol className={styles.progress}>
+            <ol className={styles.progress} aria-label="處置階段" tabIndex={0}>
               {["new", "triaged", "assigned", "inprogress", "executed", "observing", "outcomeready", "closed"].map((step, index) => {
                 const isActive = issue.status === step || 
                   (step === "new" && issue.status !== "new") ||

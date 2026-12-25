@@ -82,7 +82,7 @@ test.describe("ODP-OC-R4-005 Network Listing Radar", () => {
     await expect(
       page.getByTestId("network-listing-table").locator('[data-listing-id="L-2024"]'),
     ).toBeVisible({ timeout: 15_000 });
-    await expect(page.getByTestId("listing-row-L-2024")).toContainText("Clean");
+    await expect(page.getByTestId("listing-row-L-2024")).toContainText("檢核通過");
 
     // Prepare the existing candidate through the local fixture API. This is
     // setup for navigation, not evidence of production promotion approval.
@@ -187,7 +187,7 @@ test.describe("ODP-OC-R4-005 Network Listing Radar", () => {
 
     await expect(page.getByTestId("listing-merge-dialog")).toBeHidden();
     await expect(page.getByTestId("listing-row-L-2029")).toContainText(
-      "merged into L-2025",
+      "已併入 L-2025",
     );
     await expect(page.getByTestId("listing-row-L-2025")).toContainText(
       "EV-L-2029-RAW-591",
@@ -251,7 +251,7 @@ test.describe("ODP-OC-R4-005 Network Listing Radar", () => {
     await page.getByTestId("listing-merge-cancel").click();
     await expect(page.getByTestId("listing-merge-dialog")).toBeHidden();
     await expect(page.getByTestId("listing-row-L-2029")).not.toContainText(
-      "merged into",
+      "已併入",
     );
 
     // 2. Reason supplied but risk NOT acknowledged — submit is refused locally.
@@ -313,7 +313,7 @@ test.describe("ODP-OC-R4-005 Network Listing Radar", () => {
     await page.getByTestId("listing-merge-submit").click();
     await expect(page.getByTestId("listing-merge-dialog")).toBeHidden();
     await expect(page.getByTestId("listing-row-L-2029")).toContainText(
-      "merged into L-2025",
+      "已併入 L-2025",
     );
 
     // Entry point 1: the row action is gone.
@@ -468,7 +468,7 @@ test.describe("ODP-OC-R4-005 Network Listing Radar", () => {
 
     // Verify no optimistic UI updates occurred and only the single in-flight request was sent
     await expect(page.getByTestId("listing-row-L-2029")).not.toContainText(
-      "merged into",
+      "已併入",
     );
     expect(sentKeys).toHaveLength(1);
 
@@ -487,7 +487,7 @@ test.describe("ODP-OC-R4-005 Network Listing Radar", () => {
       timeout: 15_000,
     });
     await expect(page.getByTestId("listing-row-L-2029")).toContainText(
-      "merged into L-2025",
+      "已併入 L-2025",
       { timeout: 15_000 },
     );
 

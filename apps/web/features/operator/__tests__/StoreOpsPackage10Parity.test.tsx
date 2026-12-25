@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DesignStoreOpsWorkspace } from "../DesignAlignedWorkspaces";
 
@@ -29,6 +29,12 @@ describe("Package 10 Store Ops parity", () => {
     expect(screen.getByLabelText("ISS-1024 detail")).toBeInTheDocument();
     expect(screen.getByLabelText("Action rail")).toBeInTheDocument();
     expect(screen.getByText("TREND · API SNAPSHOT")).toBeInTheDocument();
+    const segments = within(screen.getByRole("group", { name: "Issue 來源分布" })).getAllByRole("img");
+    expect(segments.length).toBeGreaterThan(0);
+    for (const segment of segments) expect(segment).toHaveAccessibleName(/^\S.* \d+%$/);
+    const stages = screen.getByRole("list", { name: "處置階段" });
+    expect(within(stages).getAllByRole("listitem")).toHaveLength(8);
+    expect(stages).toHaveAttribute("tabindex", "0");
   });
 
   it("keeps source tabs in an independent bottom card and exposes metric, timeline and AI CTA", () => {
