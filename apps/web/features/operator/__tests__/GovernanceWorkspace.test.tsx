@@ -602,7 +602,7 @@ function stubConsoleGovernance(governanceSnapshot: unknown, canonicalEvidence = 
 // deadline never has to cover the whole chain. Each path must be one the stub
 // answers; a response the test holds back itself is not awaited here. `from`
 // skips calls already made, for a second round of reads after a reload or account switch.
-async function consoleReadsSettled(fetchMock: ReturnType<typeof stubConsoleGovernance>["fetchMock"], paths: string[], from = 0) {
+async function consoleReadsSettled(fetchMock: { mock: Pick<ReturnType<typeof stubConsoleGovernance>["fetchMock"]["mock"], "calls" | "results"> }, paths: string[], from = 0) {
   for (const path of paths) {
     const requested = () => fetchMock.mock.calls.findIndex(([input], index) => index >= from &&
       new URL(String(input instanceof Request ? input.url : input), "http://localhost").pathname.endsWith(path));
@@ -1440,7 +1440,7 @@ describe("Governance Data Quality external source readback", () => {
       return reply({ detail: "not routed" }, 503);
     });
     vi.stubGlobal("fetch", fetchMock);
-    return { operatorContextCalls, externalReads };
+    return { fetchMock, operatorContextCalls, externalReads };
   }
 
   const fixtureRefusedRun = (reasonCode: string) => reply({
@@ -1462,13 +1462,14 @@ describe("Governance Data Quality external source readback", () => {
     vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "false");
     nav.search = "ws=govern&tab=statusBoard";
     window.sessionStorage.setItem("oday.operator.role", "ops-lead");
-    const { operatorContextCalls, externalReads } = stubFixtureConsole({
+    const { fetchMock, operatorContextCalls, externalReads } = stubFixtureConsole({
       session: () => ({ status: 404 }),
       operatorContext: () => ({ status: 401 }),
       runs: () => fixtureRefusedRun("provider_mode_disabled"),
     });
 
     render(<OperatorConsole searchParams={{ ws: "govern", tab: "statusBoard" }} />);
+    await consoleReadsSettled(fetchMock, ["/bootstrap", "/snapshot", "/ingestion-runs", "/quarantine"]);
     const panel = await screen.findByTestId("governance-external-dq");
     await waitFor(() => expect(panel).toHaveAttribute("data-dq-state", "ready"));
     expect(screen.getByTestId("governance-external-dq-row-listing.partner_feed")).toHaveTextContent("provider_mode_disabled");
@@ -1485,7 +1486,7 @@ describe("Governance Data Quality external source readback", () => {
     window.sessionStorage.setItem("oday.operator.role", "ops-lead");
     let signedIn = false;
     const pendingAnonymousRuns: Array<(response: Response) => void> = [];
-    const { operatorContextCalls } = stubFixtureConsole({
+    const { fetchMock, operatorContextCalls } = stubFixtureConsole({
       session: () => (signedIn ? { status: 200, subject: "unit-signed-in" } : { status: 404 }),
       operatorContext: () => ({ status: 200, tenantId: "tenant-signed-in" }),
       runs: () => signedIn
@@ -1494,13 +1495,16 @@ describe("Governance Data Quality external source readback", () => {
     });
 
     render(<OperatorConsole searchParams={{ ws: "govern", tab: "statusBoard" }} />);
+    await consoleReadsSettled(fetchMock, ["/bootstrap", "/snapshot"]);
     await screen.findByTestId("governance-external-dq");
     await waitFor(() => expect(pendingAnonymousRuns.length).toBeGreaterThan(0));
     expect(operatorContextCalls).toEqual([]);
 
     signedIn = true;
+    const readsBeforeSignIn = fetchMock.mock.calls.length;
     await act(async () => { pendingAnonymousRuns[pendingAnonymousRuns.length - 1](fixtureRefusedRun("provider_mode_disabled")); });
 
+    await consoleReadsSettled(fetchMock, ["/bootstrap", "/snapshot", "/ingestion-runs", "/quarantine"], readsBeforeSignIn);
     await waitFor(() => expect(operatorContextCalls.length).toBeGreaterThan(0));
     await waitFor(() => expect(screen.getByTestId("governance-external-dq")).toHaveAttribute("data-dq-state", "ready"));
     expect(screen.getByTestId("governance-external-dq-row-listing.partner_feed")).toHaveTextContent("missing_credential");
@@ -1511,13 +1515,14 @@ describe("Governance Data Quality external source readback", () => {
     vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "false");
     nav.search = "ws=govern&tab=statusBoard";
     window.sessionStorage.setItem("oday.operator.role", "ops-lead");
-    const { operatorContextCalls, externalReads } = stubFixtureConsole({
+    const { fetchMock, operatorContextCalls, externalReads } = stubFixtureConsole({
       session: () => ({ status: 200, subject: "unit-signed-in" }),
       operatorContext: () => ({ status: 401 }),
       runs: () => fixtureRefusedRun("provider_mode_disabled"),
     });
 
     render(<OperatorConsole searchParams={{ ws: "govern", tab: "statusBoard" }} />);
+    await consoleReadsSettled(fetchMock, ["/bootstrap", "/snapshot"]);
     const panel = await screen.findByTestId("governance-external-dq");
     await waitFor(() => expect(panel).toHaveAttribute("data-dq-state", "error"));
     expect(screen.getByTestId("governance-external-dq-error")).toHaveTextContent("無法確認目前登入作用域");
