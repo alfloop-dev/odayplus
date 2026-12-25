@@ -1862,12 +1862,21 @@ jobs:
           path: performance-reports/
           if-no-files-found: warn
 
-  product-e2e-gate:
+  # The product E2E checks, split into two parallel runners. The single required
+  # check stays `product-e2e-gate`: the aggregate job below reports these lanes,
+  # so branch protection, the merge queue and automatic-dev-release keep that
+  # name. Run 51747068759 hit the 45m limit with every check in one serial job,
+  # after its checkout alone took 31m29s; the checks themselves take 19-29m.
+  #
+  # Each lane owns the one Web build its checks start: the production/live build
+  # here, the fixture/poc build in `product-e2e-supplemental`. Both builds write
+  # apps/web/.next, so a check must never start on the other lane's build.
+  product-e2e-acceptance:
     needs: [freeze-policy, change-scope]
     if: ${{ needs.change-scope.outputs.scope != 'development_tooling' }}
     runs-on: ubuntu-latest
-    # Budget covers dependency setup, all supplemental and fixed130 gates,
-    # evidence upload and cleanup; individual test/service deadlines stay unchanged.
+    # Budget covers dependency setup, the fixed130 gate, evidence upload and
+    # cleanup; individual test/service deadlines stay unchanged.
     timeout-minutes: 45
     services:
       listing-search-postgres:
@@ -1903,6 +1912,207 @@ jobs:
           # Receipt validation proves the complete evidence-only ancestry from
           # the tested source commit, which is unavailable in a depth-1 clone.
           fetch-depth: 0
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !**/tests/sources
+            !**/tests/sources/**
+            !**/test_listing_production_asset.py*
+            !**/*\\*
+            !**/*\\*/**
+            ${{ env.ODP_FROZEN_REVIEW_PATH && format('!/{0}', env.ODP_FROZEN_REVIEW_PATH) || '' }}
+            ${{ env.ODP_FROZEN_REVIEW_PATH && format('!/{0}/**', env.ODP_FROZEN_REVIEW_PATH) || '' }}
+
+      # Git path, tree and index metadata only; no denied body is ever opened.
+      # Sparse checkout only stops materialization: rename detection could still
+      # lazily fetch a tracked body, so a tracked entry at HEAD or at a commit this
+      # job compares is refused here, before anything downstream can read it.
+      # The deny is the shared protected body domain of worktree_cleanliness: the
+      # root prefix stays refused when tracked, and every embedded copy of it (or
+      # of a named asset) stays tracked but skip-worktree, absent, and identical
+      # at both compared commits, proven from index flags and lstat alone.
+      # Host Git config is excluded because hosted runners ship a global LFS
+      # filter that is unrelated to this checkout and would always be refused.
+      - name: Prove protected path stayed out of checkout
+        env:
+          GIT_CONFIG_NOSYSTEM: "1"
+          GIT_CONFIG_GLOBAL: /dev/null
+          PROTECTED_FROZEN_PATH: ${{ env.ODP_FROZEN_REVIEW_PATH }}
+        run: |
+          python3 -I - <<'PY'
+          import os
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          sys.path.append(".orchestrator")
+          import worktree_cleanliness as wc
+
+          denied = "tests/sources"
+          frozen_path = os.environ.get("PROTECTED_FROZEN_PATH")
+          frozen = wc.normalize_protected_paths([frozen_path] if frozen_path else [])
+          root = Path.cwd()
+          compare = os.environ.get("PROTECTED_COMPARE_SHAS")
+          endpoints = [] if compare is None else compare.split()
+
+
+          def git(*args):
+              return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout
+
+
+          patterns = Path(git("rev-parse", "--git-path", "info/sparse-checkout").strip()).read_text().split()
+          index = git("ls-files", "-z", "--", f":(literal){denied}").split("\0")
+          verdicts = [
+              wc.inspect_protected_git_metadata(root, "HEAD", (denied, *frozen), worktree_path=root, check_index=True),
+              *(wc.inspect_protected_git_metadata(root, sha, (denied, *frozen)) for sha in endpoints),
+          ]
+          body = wc.protected_body_checkout_refusal(root, prefixes=(denied,), require_sparse=True, frozen_paths=frozen)
+          domains = [wc.protected_body_tree_entries(root, sha, (denied,), frozen_paths=frozen) for sha in endpoints]
+          failures = [
+              label
+              for label, failed in (
+                  ("compared commits unresolved", compare is not None and (
+                      len(endpoints) != 2 or not all(re.fullmatch("[0-9a-f]{40}", sha) for sha in endpoints)
+                  )),
+                  ("sparse checkout disabled", git("config", "--get", "core.sparseCheckout").strip() != "true"),
+                  ("cone mode", git("config", "--type=bool", "--default", "false", "--get", "core.sparseCheckoutCone").strip() != "false"),
+                  ("deny patterns changed", patterns != list(wc.protected_body_sparse_patterns((denied,), frozen_paths=frozen))),
+                  ("blob filter changed", git("config", "--get", "remote.origin.partialclonefilter").strip() != "blob:none"),
+                  ("denied path in index", any(index)),
+                  ("denied path materialized", os.path.lexists(denied)),
+                  (f"protected body domain: {body}", body is not None),
+                  ("protected body domain unreadable at a compared commit", None in domains),
+                  ("protected body domain differs between compared commits", len(set(domains)) > 1),
+                  *((f"{verdict.reason}: {verdict.detail}", not verdict.ok) for verdict in verdicts),
+                  *(
+                      (f"denied path tracked at {verdict.detail}", wc._tree_entry(root, verdict.detail, denied) is not None)
+                      for verdict in verdicts
+                      if verdict.ok
+                  ),
+              )
+              if failed
+          ]
+          if failures:
+              raise SystemExit(f"Protected checkout denial failed: {failures}")
+          PY
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv python install 3.12
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install product E2E dependencies
+        run: make product-e2e-bootstrap
+
+      # A reviewed task PR must prove its current source through the complete
+      # deterministic E2E runner. It must not manufacture production release
+      # authority: a well-formed NO-GO Gate 0-6 registry is valid here, while
+      # dev -> main promotion separately requires an authentic GO decision.
+      # The original native SQL/browser fixture starts the production Web
+      # build; the fixed130 Docker POC and retained-PG origins stay separate.
+      - name: Build production Web for the native portion of the product packet
+        env:
+          ODP_PRODUCT_MODE: production
+          NEXT_PUBLIC_ODP_PRODUCT_MODE: production
+          ODP_DATA_BINDING_MODE: live
+          NEXT_PUBLIC_ODP_DATA_BINDING_MODE: live
+          ODP_E2E_MODE: "false"
+          NEXT_PUBLIC_ODP_E2E_MODE: "false"
+        run: npm run build --workspace=@oday-plus/web
+
+      - name: Run product E2E dev merge gate
+        id: product_e2e
+        env:
+          # Only this original fixture subprocess uses the same job-owned
+          # service through its existing per-test create/drop allocator.
+          INTAKE_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5438/odp_score_browser_ci
+        run: make product-e2e-gate
+
+      - name: Collect current-source product E2E evidence
+        if: always()
+        env:
+          E2E_RUNNER_OUTCOME: ${{ steps.product_e2e.outcome }}
+        run: |
+          args=()
+          if [[ "$E2E_RUNNER_OUTCOME" == "success" ]]; then
+            args+=(--expect-complete)
+          fi
+          python3 delivery_toolchain/e2e/collect_ci_product_e2e_evidence.py \
+            --output "$RUNNER_TEMP/product-e2e-evidence" "${args[@]}"
+
+      - name: Preserve product E2E execution evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          # The collector includes only traces/screenshots/context explicitly
+          # referenced by the validated current-source Playwright artifact.
+          name: product-e2e-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/product-e2e-evidence/
+          if-no-files-found: error
+          retention-days: 90
+
+      # Startup can fail before Playwright produces a source-bound receipt.
+      # Keep its explicit diagnostics separately; they grant no acceptance.
+      - name: Preserve product E2E startup diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: product-e2e-startup-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            .odp_data/e2e-diagnostics/source-identity.json
+            .odp_data/e2e-diagnostics/compose-ps.txt
+            .odp_data/e2e-diagnostics/compose-tail.log
+          if-no-files-found: warn
+          retention-days: 90
+
+  # Browser checks outside the fixed130 product receipt inventory. They feed no
+  # receipt, so this lane needs neither Git history nor the production build.
+  product-e2e-supplemental:
+    needs: [freeze-policy, change-scope]
+    if: ${{ needs.change-scope.outputs.scope != 'development_tooling' }}
+    runs-on: ubuntu-latest
+    # Budget covers dependency setup, all supplemental checks, diagnostics upload
+    # and cleanup; individual test/service deadlines stay unchanged.
+    timeout-minutes: 45
+    services:
+      listing-search-postgres:
+        image: postgis/postgis:16-3.5
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: odp_score_browser_ci
+        ports:
+          - 5438:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d odp_score_browser_ci"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      ODP_FROZEN_REVIEW_PATH: ${{ needs.freeze-policy.outputs.path }}
+    steps:
+      # Below this Git, actions/checkout silently falls back to a REST archive
+      # that ignores the sparse deny, so the runner must refuse first.
+      - name: Require sparse-capable Git before checkout
+        run: |
+          set -euo pipefail
+          reported="$(git version)"
+          # The action parses one line only; extra output sends it to the archive.
+          test "$reported" = "${reported%%$'\n'*}"
+          version="$(printf '%s\n' "$reported" | sed -n 's/^git version \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p')"
+          test -n "$version"
+          test "$(printf '2.28\n%s\n' "$version" | sort -V | head -n1)" = 2.28
+
+      - uses: actions/checkout@v4
+        with:
           sparse-checkout-cone-mode: false
           sparse-checkout: |
             /*
@@ -2123,66 +2333,136 @@ jobs:
           if-no-files-found: warn
           retention-days: 90
 
-      # A reviewed task PR must prove its current source through the complete
-      # deterministic E2E runner. It must not manufacture production release
-      # authority: a well-formed NO-GO Gate 0-6 registry is valid here, while
-      # dev -> main promotion separately requires an authentic GO decision.
-      # The original native SQL/browser fixture starts the production Web
-      # build; the fixed130 Docker POC and retained-PG origins stay separate.
-      - name: Build production Web for the native portion of the product packet
+  # The one required product E2E check. A skipped required check counts as
+  # passing, so it is skipped only for a verified tooling-only scope, exactly as
+  # before the split; `always()` makes it run and refuse when a lane failed, was
+  # cancelled, or never started because an earlier job did not succeed.
+  product-e2e-gate:
+    needs: [freeze-policy, change-scope, product-e2e-acceptance, product-e2e-supplemental]
+    if: ${{ always() && needs.change-scope.outputs.scope != 'development_tooling' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      ODP_FROZEN_REVIEW_PATH: ${{ needs.freeze-policy.outputs.path }}
+    steps:
+      # Below this Git, actions/checkout silently falls back to a REST archive
+      # that ignores the sparse deny, so the runner must refuse first.
+      - name: Require sparse-capable Git before checkout
         env:
-          ODP_PRODUCT_MODE: production
-          NEXT_PUBLIC_ODP_PRODUCT_MODE: production
-          ODP_DATA_BINDING_MODE: live
-          NEXT_PUBLIC_ODP_DATA_BINDING_MODE: live
-          ODP_E2E_MODE: "false"
-          NEXT_PUBLIC_ODP_E2E_MODE: "false"
-        run: npm run build --workspace=@oday-plus/web
-
-      - name: Run product E2E dev merge gate
-        id: product_e2e
-        env:
-          # Only this original fixture subprocess uses the same job-owned
-          # service through its existing per-test create/drop allocator.
-          INTAKE_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5438/odp_score_browser_ci
-        run: make product-e2e-gate
-
-      - name: Collect current-source product E2E evidence
-        if: always()
-        env:
-          E2E_RUNNER_OUTCOME: ${{ steps.product_e2e.outcome }}
+          FREEZE_POLICY_RESULT: ${{ needs.freeze-policy.result }}
         run: |
-          args=()
-          if [[ "$E2E_RUNNER_OUTCOME" == "success" ]]; then
-            args+=(--expect-complete)
+          set -euo pipefail
+          if [ "$FREEZE_POLICY_RESULT" != success ]; then
+            echo "::error::Frozen review checkout policy could not be determined."
+            exit 1
           fi
-          python3 delivery_toolchain/e2e/collect_ci_product_e2e_evidence.py \
-            --output "$RUNNER_TEMP/product-e2e-evidence" "${args[@]}"
+          reported="$(git version)"
+          # The action parses one line only; extra output sends it to the archive.
+          test "$reported" = "${reported%%$'\n'*}"
+          version="$(printf '%s\n' "$reported" | sed -n 's/^git version \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p')"
+          test -n "$version"
+          test "$(printf '2.28\n%s\n' "$version" | sort -V | head -n1)" = 2.28
 
-      - name: Preserve product E2E execution evidence
-        if: always()
-        uses: actions/upload-artifact@v4
+      - uses: actions/checkout@v4
         with:
-          # The collector includes only traces/screenshots/context explicitly
-          # referenced by the validated current-source Playwright artifact.
-          name: product-e2e-evidence-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/product-e2e-evidence/
-          if-no-files-found: error
-          retention-days: 90
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !**/tests/sources
+            !**/tests/sources/**
+            !**/test_listing_production_asset.py*
+            !**/*\\*
+            !**/*\\*/**
+            ${{ env.ODP_FROZEN_REVIEW_PATH && format('!/{0}', env.ODP_FROZEN_REVIEW_PATH) || '' }}
+            ${{ env.ODP_FROZEN_REVIEW_PATH && format('!/{0}/**', env.ODP_FROZEN_REVIEW_PATH) || '' }}
 
-      # Startup can fail before Playwright produces a source-bound receipt.
-      # Keep its explicit diagnostics separately; they grant no acceptance.
-      - name: Preserve product E2E startup diagnostics
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: product-e2e-startup-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            .odp_data/e2e-diagnostics/source-identity.json
-            .odp_data/e2e-diagnostics/compose-ps.txt
-            .odp_data/e2e-diagnostics/compose-tail.log
-          if-no-files-found: warn
-          retention-days: 90
+      # Git path, tree and index metadata only; no denied body is ever opened.
+      # Sparse checkout only stops materialization: rename detection could still
+      # lazily fetch a tracked body, so a tracked entry at HEAD or at a commit this
+      # job compares is refused here, before anything downstream can read it.
+      # The deny is the shared protected body domain of worktree_cleanliness: the
+      # root prefix stays refused when tracked, and every embedded copy of it (or
+      # of a named asset) stays tracked but skip-worktree, absent, and identical
+      # at both compared commits, proven from index flags and lstat alone.
+      # Host Git config is excluded because hosted runners ship a global LFS
+      # filter that is unrelated to this checkout and would always be refused.
+      - name: Prove protected path stayed out of checkout
+        env:
+          GIT_CONFIG_NOSYSTEM: "1"
+          GIT_CONFIG_GLOBAL: /dev/null
+          PROTECTED_FROZEN_PATH: ${{ env.ODP_FROZEN_REVIEW_PATH }}
+        run: |
+          python3 -I - <<'PY'
+          import os
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          sys.path.append(".orchestrator")
+          import worktree_cleanliness as wc
+
+          denied = "tests/sources"
+          frozen_path = os.environ.get("PROTECTED_FROZEN_PATH")
+          frozen = wc.normalize_protected_paths([frozen_path] if frozen_path else [])
+          root = Path.cwd()
+          compare = os.environ.get("PROTECTED_COMPARE_SHAS")
+          endpoints = [] if compare is None else compare.split()
+
+
+          def git(*args):
+              return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout
+
+
+          patterns = Path(git("rev-parse", "--git-path", "info/sparse-checkout").strip()).read_text().split()
+          index = git("ls-files", "-z", "--", f":(literal){denied}").split("\0")
+          verdicts = [
+              wc.inspect_protected_git_metadata(root, "HEAD", (denied, *frozen), worktree_path=root, check_index=True),
+              *(wc.inspect_protected_git_metadata(root, sha, (denied, *frozen)) for sha in endpoints),
+          ]
+          body = wc.protected_body_checkout_refusal(root, prefixes=(denied,), require_sparse=True, frozen_paths=frozen)
+          domains = [wc.protected_body_tree_entries(root, sha, (denied,), frozen_paths=frozen) for sha in endpoints]
+          failures = [
+              label
+              for label, failed in (
+                  ("compared commits unresolved", compare is not None and (
+                      len(endpoints) != 2 or not all(re.fullmatch("[0-9a-f]{40}", sha) for sha in endpoints)
+                  )),
+                  ("sparse checkout disabled", git("config", "--get", "core.sparseCheckout").strip() != "true"),
+                  ("cone mode", git("config", "--type=bool", "--default", "false", "--get", "core.sparseCheckoutCone").strip() != "false"),
+                  ("deny patterns changed", patterns != list(wc.protected_body_sparse_patterns((denied,), frozen_paths=frozen))),
+                  ("blob filter changed", git("config", "--get", "remote.origin.partialclonefilter").strip() != "blob:none"),
+                  ("denied path in index", any(index)),
+                  ("denied path materialized", os.path.lexists(denied)),
+                  (f"protected body domain: {body}", body is not None),
+                  ("protected body domain unreadable at a compared commit", None in domains),
+                  ("protected body domain differs between compared commits", len(set(domains)) > 1),
+                  *((f"{verdict.reason}: {verdict.detail}", not verdict.ok) for verdict in verdicts),
+                  *(
+                      (f"denied path tracked at {verdict.detail}", wc._tree_entry(root, verdict.detail, denied) is not None)
+                      for verdict in verdicts
+                      if verdict.ok
+                  ),
+              )
+              if failed
+          ]
+          if failures:
+              raise SystemExit(f"Protected checkout denial failed: {failures}")
+          PY
+
+      - name: Verify every product E2E lane succeeded
+        env:
+          ACCEPTANCE_RESULT: ${{ needs.product-e2e-acceptance.result }}
+          SUPPLEMENTAL_RESULT: ${{ needs.product-e2e-supplemental.result }}
+        run: |
+          verdict=0
+          for lane in "product-e2e-acceptance=$ACCEPTANCE_RESULT" "product-e2e-supplemental=$SUPPLEMENTAL_RESULT"; do
+            if [ "${lane#*=}" != success ]; then
+              echo "::error::${lane%%=*} did not succeed (result: ${lane#*=})."
+              verdict=1
+            fi
+          done
+          exit "$verdict"
 
   automatic-dev-release:
     name: Request automatic dev release after checks
