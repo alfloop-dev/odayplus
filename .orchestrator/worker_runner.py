@@ -93,6 +93,44 @@ def process_tree_activity(root_pid: int | None) -> dict[str, int]:
     return totals if totals["processes"] else {}
 
 
+# Workers and the supervisor share one host and one cgroup, so a test run at equal
+# priority can keep the supervisor off the CPU for minutes.
+DEFAULT_RUNNER_NICE = 10
+
+
+def lower_cpu_priority() -> dict[str, Any]:
+    """Apply ``worker_runtime.runner_nice`` to this process before it launches the CLI.
+
+    Every process the worker starts inherits the value; the supervisor, which is
+    the parent, is untouched.  0 changes nothing, and a priority that is already
+    lower is kept.  Nothing here may stop the worker from starting, so problems
+    are only reported: the result is published in the runner status file.
+    """
+
+    requested = DEFAULT_RUNNER_NICE
+    problems: list[str] = []
+    try:
+        from common import load_config
+
+        runtime = load_config().get("worker_runtime") or {}
+        requested = int(runtime.get("runner_nice", DEFAULT_RUNNER_NICE))
+    except Exception as exc:  # noqa: BLE001 - an unreadable config must not stop the worker
+        problems.append(f"config unavailable, using {DEFAULT_RUNNER_NICE}: {type(exc).__name__}: {exc}")
+    applied: int | None = None
+    try:
+        applied = os.getpriority(os.PRIO_PROCESS, 0)
+        if requested > applied:
+            os.setpriority(os.PRIO_PROCESS, 0, requested)
+            applied = os.getpriority(os.PRIO_PROCESS, 0)
+    except OSError as exc:
+        problems.append(f"nice {requested} not applied: {type(exc).__name__}: {exc}")
+    if problems:
+        # Keep the exception text out of the worker log: the supervisor scans it
+        # to classify provider failures.
+        print("worker_runner: CPU priority notice, see cpu_priority in the runner status file", file=sys.stderr)
+    return {"requested_nice": requested, "nice": applied, "message": "; ".join(problems) or None}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run an auto-worker command with heartbeat and terminal markers.")
     parser.add_argument("--run-id", required=True)
@@ -130,6 +168,7 @@ def main(argv: list[str] | None = None) -> int:
         "finished_at": None,
         "exit_code": None,
         "signal": None,
+        "cpu_priority": lower_cpu_priority(),
     }
 
     def publish(next_status: str) -> None:

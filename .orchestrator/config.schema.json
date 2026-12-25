@@ -1278,6 +1278,11 @@
         "runner_heartbeat_interval_seconds": {
           "type": "integer"
         },
+        "runner_nice": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 19
+        },
         "supersede_grace_seconds": {
           "type": "integer"
         },
