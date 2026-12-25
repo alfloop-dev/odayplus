@@ -1440,6 +1440,7 @@ test.describe("Network Find Areas Package 10 layout", () => {
   });
 
   test("390px stacks lens, map and zone detail inside the viewport", async ({ page }) => {
+    test.setTimeout(120_000);
     await openFindAreas(page, 390);
     const g = await page.evaluate(() => {
       const rect = (selector: string) => document.querySelector<HTMLElement>(selector)!.getBoundingClientRect();
@@ -1471,6 +1472,26 @@ test.describe("Network Find Areas Package 10 layout", () => {
     expect(g.mapTop).toBeGreaterThan(g.lensBottom);
     expect(g.detailTop).toBeGreaterThan(g.mapBottom);
     expect(g.trayTop).toBeGreaterThan(g.detailTop);
+
+    // The other Network tabs keep one page h1, no axe violation and no page
+    // overflow at the same width; the comparison table scrolls by keyboard.
+    for (const [tab, panelId] of [
+      ["score", "network-panel-sitescore"], ["compare", "network-panel-compare"], ["review", "network-panel-review"],
+      ["rebalance", "network-panel-rebalance"], ["composition", "heatzone-merge-split-panel"],
+    ] as const) {
+      await page.goto(`/operator?ws=network&tab=${tab}`);
+      await expect(page.getByTestId(panelId)).toBeVisible({ timeout: 30_000 });
+      await expect(page.getByRole("heading", { level: 1 })).toHaveCount(1);
+      const audit = await new AxeBuilder({ page }).analyze();
+      expect(audit.violations.map((rule) => [rule.id, rule.nodes.map((node) => node.target)]), tab).toEqual([]);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth), tab).toBeLessThanOrEqual(390);
+      if (tab === "compare") {
+        const table = page.getByRole("region", { name: /比較表/ });
+        await table.focus();
+        await page.keyboard.press("ArrowRight");
+        await expect.poll(() => table.evaluate((element) => element.scrollLeft)).toBeGreaterThan(0);
+      }
+    }
   });
 
   test("canonical native: 從網址新增物件 preserves the selected zone context and opens the formal URL form", async ({ page }) => {

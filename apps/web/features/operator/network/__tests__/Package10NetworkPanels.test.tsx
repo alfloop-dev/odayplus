@@ -1,12 +1,25 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import type { ComponentProps } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CandidatePanel } from "../CandidatePanel";
 import { ComparePanel } from "../ComparePanel";
 import { NetworkShell } from "../NetworkShell";
+import { RebalancePanel } from "../RebalancePanel";
 import { SiteScorePanel } from "../SiteScorePanel";
+import { NetworkFindAreasWorkspace } from "../../NetworkFindAreasWorkspace";
+import { NETWORK_TAB_IDS } from "../networkUrlState";
+import type { RebalanceQueueRow } from "../../networkFindAreasViewModel";
+
+vi.mock("../HeatZoneMap", () => ({ HeatZoneMap: () => <div data-testid="heat-zone-map-stub" /> }));
+const navigation = vi.hoisted(() => ({ push: vi.fn(), search: "ws=network" }));
+vi.mock("next/navigation", () => ({
+  usePathname: () => "/operator",
+  useRouter: () => ({ push: navigation.push }),
+  useSearchParams: () => new URLSearchParams(navigation.search),
+}));
 import type {
   NetworkScoringCompare,
   ScoreCard,
@@ -273,6 +286,9 @@ describe("Package 10 Network non-intake panels", () => {
     fireEvent.click(screen.getByRole("button", { name: "批次評分" }));
     expect(screen.getByTestId("sitescore-batch-table")).toHaveTextContent("82");
     expect(screen.getByTestId("sitescore-batch-table")).toHaveTextContent("76");
+    const scroller = screen.getByRole("region", { name: /批次評分表/ });
+    expect(scroller).toHaveAttribute("tabindex", "0");
+    expect(scroller).toContainElement(screen.getByTestId("sitescore-batch-table"));
   });
 
   it("keeps comparison evidence and recommendation priority in one dense workspace", () => {
@@ -281,6 +297,90 @@ describe("Package 10 Network non-intake panels", () => {
     expect(screen.getByTestId("network-compare-table")).toHaveTextContent("82 GO");
     expect(screen.getByTestId("compare-primary")).toHaveTextContent("回本期最短");
     expect(screen.getByLabelText("Candidate priority")).toHaveTextContent("#1信義松仁82");
+  });
+
+  it("names both comparison scrollers and lets the keyboard reach them", () => {
+    const scoring = render(<ComparePanel compare={compare} fallback={{ columns: [], metrics: [] }} />);
+    const candidateScroller = screen.getByRole("region", { name: /候選點比較表/ });
+    expect(candidateScroller).toHaveAttribute("tabindex", "0");
+    expect(candidateScroller).toContainElement(screen.getByTestId("network-compare-table"));
+    scoring.unmount();
+
+    render(<ComparePanel compare={null} fallback={{
+      columns: [{ zoneId: "HZ-01", label: "信義松仁", rank: 1 }],
+      metrics: [{ key: "score", label: "分數", values: [{ zoneId: "HZ-01", label: "86", isLeader: true }] }],
+    } as unknown as ComponentProps<typeof ComparePanel>["fallback"]} />);
+    const zoneScroller = screen.getByRole("region", { name: /熱區比較表/ });
+    expect(zoneScroller).toHaveAttribute("tabindex", "0");
+    expect(zoneScroller).toContainElement(screen.getByTestId("network-compare-table"));
+  });
+
+  it("exposes rebalance lights, the current step and the trend without relying on colour", () => {
+    const row: RebalanceQueueRow = {
+      id: "RB-801", storeId: "RB-801", storeName: "南港三重店", status: "avmready", statusLabel: "AVM Ready",
+      summary: "低效門市重配", tone: "watch", netPlanScenarios: [], lightHistory: ["G", "A", "R"], trend: [62, 40, 18],
+    };
+    const callbacks = { onCompleteAvm: vi.fn(), onRequestAvm: vi.fn(), onSelectScenario: vi.fn(), onSolveNetPlan: vi.fn(), onSubmitReview: vi.fn() };
+    const view = render(<RebalancePanel {...callbacks} rows={[row]} />);
+
+    expect(within(screen.getByTestId("rebalance-card-RB-801")).getByLabelText("近 8 週四燈（左舊右新）：綠燈、黃燈、紅燈"))
+      .toHaveAttribute("role", "img");
+    expect(screen.getByRole("img", { name: "90 天營收趨勢，相對高度由舊到新：62、40、18" })).toBeInTheDocument();
+    const steps = within(screen.getByRole("list", { name: "重配流程" })).getAllByRole("listitem");
+    expect(steps).toHaveLength(5);
+    expect(steps.filter((step) => step.getAttribute("aria-current") === "step")).toHaveLength(1);
+    const current = steps.findIndex((step) => step.getAttribute("aria-current") === "step");
+    expect(steps.map((step) => step.textContent!.includes("已完成"))).toEqual(steps.map((_, index) => index < current));
+
+    view.rerender(<RebalancePanel {...callbacks} rows={[{ ...row, lightHistory: undefined, trend: undefined }]} />);
+    expect(screen.getByLabelText("近 8 週四燈（左舊右新）：未提供")).toHaveAttribute("role", "img");
+    expect(screen.getByRole("img", { name: "90 天營收趨勢：未提供" })).toBeInTheDocument();
+  });
+
+  it.each([
+    ["loading", "true", () => new Promise<Response>(() => undefined)],
+    ["error", "true", async () => Response.json({ detail: "unavailable" }, { status: 503 })],
+    ["ready", "false", async () => Response.json({ detail: "unavailable" }, { status: 503 })],
+  ] as const)("keeps one page h1 while a gated Network tab is %s", async (state, productionMode, transport) => {
+    vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", productionMode);
+    vi.stubGlobal("fetch", vi.fn(transport));
+    try {
+      for (const [tab, panel] of [["areas", "network-panel-find-areas"], ["candidates", "network-panel-candidates"],
+        ["score", "network-panel-sitescore"], ["compare", "network-panel-compare"], ["review", "network-panel-review"],
+        ["rebalance", "network-panel-rebalance"], ["composition", "heatzone-merge-split-panel"]] as const) {
+        navigation.search = `ws=network&tab=${tab}`;
+        window.history.replaceState(null, "", `/operator?${navigation.search}`);
+        const view = render(<NetworkFindAreasWorkspace activeRoleId="expansion-manager" allowedTabIds={[...NETWORK_TAB_IDS]} />);
+        if (state === "ready") {
+          expect(await screen.findByTestId(panel)).toBeInTheDocument();
+          expect(screen.queryByTestId("operator-data-unavailable")).toBeNull();
+        } else {
+          await waitFor(() => expect(screen.getByTestId("operator-data-unavailable")).toHaveAttribute("data-status", state));
+          expect(within(screen.getByTestId("operator-data-unavailable")).getByRole("heading", { level: 3 })).toBeInTheDocument();
+        }
+        expect(screen.getAllByRole("heading", { level: 1 }).map((heading) => heading.textContent), tab).toEqual(["展店與店網"]);
+        view.unmount();
+      }
+    } finally {
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("uses the Package 10 review button colours and readable score and AVM text", () => {
+    const css = readFileSync(resolve(process.cwd(), "features/operator/networkFindAreas.module.css"), "utf8");
+    for (const [name, background, color, border] of [
+      ["btnReturn", "#ffffff", "#3a4362", "#d6dce8"],
+      ["btnReject", "#ffffff", "#b3261e", "#e7b7b2"],
+    ]) {
+      expect(css.match(new RegExp(`^\\.${name} \\{`, "gm"))).toHaveLength(1);
+      expect(css).toMatch(new RegExp(`\\.${name} \\{\\s*background: ${background};\\s*color: ${color};\\s*border: 1px solid ${border};`));
+    }
+    // The AVM block only renders after a valuation; its captions sit on #e9f6f8.
+    expect(css).not.toContain("#4a7c86");
+    expect(css).toMatch(/\.rebalanceAvmHeader span:first-child \{[^}]*color: #135e6b;/);
+    const areas = readFileSync(resolve(process.cwd(), "features/operator/network/findAreasPanel.module.css"), "utf8");
+    expect(areas).toMatch(/\.bigScore\[data-tier="high"\] \{\s*color: #0b6774;/);
   });
 
   it("locks the canonical desktop, tablet and mobile layout breakpoints", () => {
