@@ -1,6 +1,5 @@
 import {
   expect,
-  test,
   type Page,
 } from "@playwright/test";
 
@@ -12,9 +11,10 @@ import {
  * - Mobile layout collapse and side-by-side desktop-required banner
  * - Tablet 5-up meta grid folding
  * - Desktop side-by-side comparison view
+ * - Inbox actions inside the inbox card, and Package 10 paddings (D-11, D-12)
  */
 
-import { openPgScenario } from "./_intakeScorePg";
+import { loginNativeSession, nativeBrowserInput, openPgScenario, test } from "./_intakeScorePg";
 
 import {
   acquireOperatorBackendLock,
@@ -82,6 +82,43 @@ async function expectNoPageOverflow(
   );
 }
 
+/** The card hides its overflow, so a clipped button never widens the page. */
+async function expectInsideInbox(page: Page, testIds: string[]) {
+  const card = (await page.getByTestId("intake-inbox-view").boundingBox())!;
+  for (const testId of testIds) {
+    const button = page.getByTestId(testId);
+    await expect(button).toBeVisible();
+    const box = (await button.boundingBox())!;
+    const bounds = `${testId} ${JSON.stringify(box)} in inbox ${JSON.stringify(card)}`;
+    expect(box.x, bounds).toBeGreaterThanOrEqual(card.x);
+    expect(box.x + box.width, bounds).toBeLessThanOrEqual(card.x + card.width);
+    expect(box.y, bounds).toBeGreaterThanOrEqual(card.y);
+    expect(box.y + box.height, bounds).toBeLessThanOrEqual(card.y + card.height);
+  }
+}
+
+const INBOX_HEADER_ACTIONS = [
+  "intake-state-matrix-trigger", "intake-view-mode-list", "intake-view-mode-map", "intake-add-button",
+];
+const INBOX_PAGINATION = ["intake-page-size-select", "intake-prev-page", "intake-next-page"];
+
+async function expectInboxLayout(page: Page, viewportName: string) {
+  await expectInsideInbox(page, [...INBOX_HEADER_ACTIONS, ...INBOX_PAGINATION]);
+  for (const control of ["intake-tab-all", "intake-search-input"]) {
+    await expect(page.getByTestId(control).locator("..")).toHaveCSS("padding", "7px 14px");
+  }
+  await expectNoPageOverflow(page, viewportName, "intake-inbox-view");
+}
+
+async function expectSummaryPadding(page: Page) {
+  const summary = page.getByTestId("intake-submission-summary");
+  await expect(summary).toHaveCSS("padding", "8px 12px");
+  await expect(summary.locator("> div").first()).toHaveCSS("padding", "7px 12px");
+  const cards = summary.locator("> div").nth(1).locator("> div");
+  await expect(cards).toHaveCount(9);
+  for (const card of await cards.all()) await expect(card).toHaveCSS("padding", "7px 10px");
+}
+
 async function captureScreenshotEvidence(page: Page, filename: string) {
   if (UPDATE_SCREENSHOT_EVIDENCE) {
     await page.screenshot({
@@ -99,9 +136,24 @@ test.describe("VDC-002 Responsive Layout & Zero Overflow (390px Mobile)", () => 
   }) => {
     const { api } = await openPgScenario(page, { entry: "inbox", retainedHistory: "possible-match" });
     try {
-      await expectNoPageOverflow(page, "390px mobile inbox", "intake-inbox-view");
+      await expectInboxLayout(page, "390px mobile inbox");
       await captureScreenshotEvidence(page, "intake-390-inbox.png");
     } finally { await api.dispose(); }
+  });
+
+  // The retained composition has no password session, so its add button stays
+  // disabled. Only the native session can show that the whole button is usable.
+  test("canonical native: 390px add button is inside the inbox and opens the URL form", async ({ page }) => {
+    await loginNativeSession(page, nativeBrowserInput());
+    const addButton = page.getByTestId("intake-add-button");
+    await expect(addButton).toBeEnabled();
+    await expectInsideInbox(page, INBOX_HEADER_ACTIONS);
+    // The far edge was the clipped part.
+    const { width, height } = (await addButton.boundingBox())!;
+    await addButton.click({ position: { x: width - 4, y: height / 2 } });
+    await expect(page.getByTestId("intake-add-dialog")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(page.getByTestId("intake-add-dialog")).toBeHidden();
   });
 
   test("390px mobile viewport shows desktop-required warning on compare panel", async ({
@@ -110,6 +162,7 @@ test.describe("VDC-002 Responsive Layout & Zero Overflow (390px Mobile)", () => 
     const { api } = await openPgScenario(page, { retainedHistory: "possible-match" });
     try {
       await expect(page.getByTestId("intake-desktop-required")).toBeVisible();
+      await expectSummaryPadding(page);
       await expectNoPageOverflow(page, "390px mobile detail", "intake-detail-dialog");
       await captureScreenshotEvidence(page, "intake-390-detail.png");
     } finally { await api.dispose(); }
@@ -119,12 +172,20 @@ test.describe("VDC-002 Responsive Layout & Zero Overflow (390px Mobile)", () => 
 test.describe("VDC-002 Responsive Layout & Zero Overflow (1024px Tablet)", () => {
   test.use({ viewport: { width: 1024, height: 768 } });
 
+  test("1024px tablet viewport keeps every inbox action inside the inbox", async ({ page }) => {
+    const { api } = await openPgScenario(page, { entry: "inbox", retainedHistory: "possible-match" });
+    try {
+      await expectInboxLayout(page, "1024px tablet inbox");
+    } finally { await api.dispose(); }
+  });
+
   test("1024px tablet viewport folds 5-up meta grid and has zero horizontal overflow", async ({
     page,
   }) => {
     const { api } = await openPgScenario(page, { retainedHistory: "revision" });
     try {
       await expect(page.getByTestId("intake-submission-summary")).toBeVisible();
+      await expectSummaryPadding(page);
       await expectNoPageOverflow(page, "1024px tablet detail", "intake-detail-dialog");
       await captureScreenshotEvidence(page, "intake-1024-detail.png");
     } finally { await api.dispose(); }
@@ -134,6 +195,13 @@ test.describe("VDC-002 Responsive Layout & Zero Overflow (1024px Tablet)", () =>
 test.describe("VDC-002 Responsive Layout & Zero Overflow (1440px Desktop)", () => {
   test.use({ viewport: { width: 1440, height: 900 } });
 
+  test("1440px desktop viewport keeps every inbox action inside the inbox", async ({ page }) => {
+    const { api } = await openPgScenario(page, { entry: "inbox", retainedHistory: "possible-match" });
+    try {
+      await expectInboxLayout(page, "1440px desktop inbox");
+    } finally { await api.dispose(); }
+  });
+
   test("1440px desktop viewport displays full side-by-side comparison and zero overflow", async ({
     page,
   }) => {
@@ -141,6 +209,7 @@ test.describe("VDC-002 Responsive Layout & Zero Overflow (1440px Desktop)", () =
     try {
       await expect(page.getByTestId("intake-desktop-required")).toBeHidden();
       await expect(page.getByTestId("compare-table-grid")).toBeVisible();
+      await expectSummaryPadding(page);
       await expectNoPageOverflow(page, "1440px desktop detail", "intake-detail-dialog");
       await captureScreenshotEvidence(page, "intake-1440-detail.png");
     } finally { await api.dispose(); }
