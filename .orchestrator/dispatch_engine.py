@@ -3432,11 +3432,15 @@ def _finalize_hold_entry(
     if stored is not None and stored.get("run_id") == run.get("run_id"):
         return stored
     conditions = worker_dispatch_task_snapshot(run).get("finalize_conditions")
+    # The poll settles a zero exit on an approved card as completed without
+    # reading its log, and the banner scan refuses settled runs because it may
+    # pause a provider. This only asks what the log says, so it hands the scan
+    # the run as it was before settling, on a copy.
     if (
         run.get("status") != "completed"
         or not isinstance(conditions, dict)
         or not is_structured_successful_worker(run)
-        or detect_zero_exit_provider_quota_banner(config, run)
+        or detect_zero_exit_provider_quota_banner(config, {**run, "status": "running"})
     ):
         return stored
     conditions = dict(conditions)

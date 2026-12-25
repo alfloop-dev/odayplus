@@ -354,12 +354,34 @@ def test_interrupted_run_keeps_its_existing_retry(fleet: Fleet, outcome: dict) -
     assert not fleet.state.get("finalize_repeat_holds")
 
 
-def test_quota_banner_with_a_zero_exit_keeps_its_existing_retry(fleet: Fleet) -> None:
+QUOTA_BANNERS = {
+    "claude": "You've hit your session limit · resets 3pm (UTC)",
+    "pi": "Codex error: The usage limit has been reached.",
+    "antigravity": "Individual quota reached. Please switch to Gemini models.",
+}
+
+
+@pytest.mark.parametrize("provider", QUOTA_BANNERS)
+def test_quota_banner_with_a_zero_exit_keeps_its_existing_retry(fleet: Fleet, provider: str) -> None:
+    """The poll settles this run as completed, because the card is already approved.
+
+    So the banner is only in the log, and the run must be judged with the status
+    the poll really gives it and the detector really reading that log.
+    """
     assert fleet.tick()
-    fleet.run_worker(note=None)
-    with mock.patch.object(supervisor, "detect_zero_exit_provider_quota_banner", return_value="usage limit reached"):
-        assert fleet.tick()
+    fleet.log.write_text(QUOTA_BANNERS[provider] + "\n", encoding="utf-8")
+    run_id = fleet.run_worker(note=None, provider=provider)["run_id"]
+    assert fleet.tick(), "a run that only met its quota says nothing about the card"
     assert not fleet.state.get("finalize_repeat_holds")
+    settled = fleet.state["workers"][run_id]
+    assert (settled["status"], settled["exit_code"]) == ("completed", 0)
+
+
+def test_quota_banner_of_another_provider_does_not_lift_the_hold(fleet: Fleet) -> None:
+    assert fleet.tick()
+    fleet.log.write_text(QUOTA_BANNERS["pi"] + "\n", encoding="utf-8")
+    fleet.run_worker()
+    assert not fleet.tick(), "the same words in a Claude log are task output"
 
 
 def test_run_dispatched_before_this_rule_existed_is_not_held(fleet: Fleet) -> None:
