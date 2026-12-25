@@ -1,5 +1,7 @@
 import {
   expect,
+  test,
+  type Browser,
   type Page,
 } from "@playwright/test";
 
@@ -14,7 +16,7 @@ import {
  * - Inbox actions inside the inbox card, and Package 10 paddings (D-11, D-12)
  */
 
-import { loginNativeSession, nativeBrowserInput, openPgScenario, test } from "./_intakeScorePg";
+import { loginNativeSession, nativeBrowserInput, openPgScenario } from "./_intakeScorePg";
 
 import {
   acquireOperatorBackendLock,
@@ -82,18 +84,29 @@ async function expectNoPageOverflow(
   );
 }
 
-/** The card hides its overflow, so a clipped button never widens the page. */
+/**
+ * The card hides its overflow, so a clipped button never widens the page.
+ * All bounds come from one evaluation: content that loads above the card
+ * moves it between two separate reads.
+ */
 async function expectInsideInbox(page: Page, testIds: string[]) {
-  const card = (await page.getByTestId("intake-inbox-view").boundingBox())!;
-  for (const testId of testIds) {
-    const button = page.getByTestId(testId);
-    await expect(button).toBeVisible();
-    const box = (await button.boundingBox())!;
-    const bounds = `${testId} ${JSON.stringify(box)} in inbox ${JSON.stringify(card)}`;
-    expect(box.x, bounds).toBeGreaterThanOrEqual(card.x);
-    expect(box.x + box.width, bounds).toBeLessThanOrEqual(card.x + card.width);
-    expect(box.y, bounds).toBeGreaterThanOrEqual(card.y);
-    expect(box.y + box.height, bounds).toBeLessThanOrEqual(card.y + card.height);
+  for (const testId of testIds) await expect(page.getByTestId(testId)).toBeVisible();
+  const { card, boxes } = await page.getByTestId("intake-inbox-view").evaluate((element, ids) => {
+    const bounds = (target: Element) => {
+      const { left, right, top, bottom } = target.getBoundingClientRect();
+      return { left, right, top, bottom };
+    };
+    return {
+      card: bounds(element),
+      boxes: ids.map((id) => ({ id, ...bounds(element.querySelector(`[data-testid="${id}"]`)!) })),
+    };
+  }, testIds);
+  for (const box of boxes) {
+    const message = `${JSON.stringify(box)} in inbox ${JSON.stringify(card)}`;
+    expect(box.left, message).toBeGreaterThanOrEqual(card.left);
+    expect(box.right, message).toBeLessThanOrEqual(card.right);
+    expect(box.top, message).toBeGreaterThanOrEqual(card.top);
+    expect(box.bottom, message).toBeLessThanOrEqual(card.bottom);
   }
 }
 
@@ -108,6 +121,40 @@ async function expectInboxLayout(page: Page, viewportName: string) {
     await expect(page.getByTestId(control).locator("..")).toHaveCSS("padding", "7px 14px");
   }
   await expectNoPageOverflow(page, viewportName, "intake-inbox-view");
+}
+
+/** A page of its own: the session actor of one retained scenario never reaches the next. */
+async function expectInboxLayoutInNewPage(page: Page, viewportName: string) {
+  const inbox = await page.context().newPage();
+  const { api } = await openPgScenario(inbox, { entry: "inbox", retainedHistory: "possible-match" });
+  try {
+    await expectInboxLayout(inbox, viewportName);
+  } finally {
+    await api.dispose();
+    await inbox.close();
+  }
+}
+
+/**
+ * The retained composition has no password session, so its add button stays
+ * disabled. Only the native session can show that the whole button is usable.
+ */
+async function expectNativeAddButtonUsable(browser: Browser, viewport: { width: number; height: number }) {
+  const input = nativeBrowserInput();
+  const context = await browser.newContext({ baseURL: input.web_url, viewport });
+  try {
+    const page = await context.newPage();
+    await loginNativeSession(page, input);
+    const addButton = page.getByTestId("intake-add-button");
+    await expect(addButton).toBeEnabled();
+    await expectInsideInbox(page, INBOX_HEADER_ACTIONS);
+    // The far edge was the clipped part.
+    const { width, height } = (await addButton.boundingBox())!;
+    await addButton.click({ position: { x: width - 4, y: height / 2 } });
+    await expect(page.getByTestId("intake-add-dialog")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(page.getByTestId("intake-add-dialog")).toBeHidden();
+  } finally { await context.close(); }
 }
 
 async function expectSummaryPadding(page: Page) {
@@ -133,27 +180,15 @@ test.describe("VDC-002 Responsive Layout & Zero Overflow (390px Mobile)", () => 
 
   test("390px mobile viewport has zero horizontal overflow on intake queue", async ({
     page,
+    browser,
+    viewport,
   }) => {
     const { api } = await openPgScenario(page, { entry: "inbox", retainedHistory: "possible-match" });
     try {
       await expectInboxLayout(page, "390px mobile inbox");
       await captureScreenshotEvidence(page, "intake-390-inbox.png");
     } finally { await api.dispose(); }
-  });
-
-  // The retained composition has no password session, so its add button stays
-  // disabled. Only the native session can show that the whole button is usable.
-  test("canonical native: 390px add button is inside the inbox and opens the URL form", async ({ page }) => {
-    await loginNativeSession(page, nativeBrowserInput());
-    const addButton = page.getByTestId("intake-add-button");
-    await expect(addButton).toBeEnabled();
-    await expectInsideInbox(page, INBOX_HEADER_ACTIONS);
-    // The far edge was the clipped part.
-    const { width, height } = (await addButton.boundingBox())!;
-    await addButton.click({ position: { x: width - 4, y: height / 2 } });
-    await expect(page.getByTestId("intake-add-dialog")).toBeVisible();
-    await page.keyboard.press("Escape");
-    await expect(page.getByTestId("intake-add-dialog")).toBeHidden();
+    await expectNativeAddButtonUsable(browser, viewport!);
   });
 
   test("390px mobile viewport shows desktop-required warning on compare panel", async ({
@@ -172,13 +207,6 @@ test.describe("VDC-002 Responsive Layout & Zero Overflow (390px Mobile)", () => 
 test.describe("VDC-002 Responsive Layout & Zero Overflow (1024px Tablet)", () => {
   test.use({ viewport: { width: 1024, height: 768 } });
 
-  test("1024px tablet viewport keeps every inbox action inside the inbox", async ({ page }) => {
-    const { api } = await openPgScenario(page, { entry: "inbox", retainedHistory: "possible-match" });
-    try {
-      await expectInboxLayout(page, "1024px tablet inbox");
-    } finally { await api.dispose(); }
-  });
-
   test("1024px tablet viewport folds 5-up meta grid and has zero horizontal overflow", async ({
     page,
   }) => {
@@ -189,18 +217,12 @@ test.describe("VDC-002 Responsive Layout & Zero Overflow (1024px Tablet)", () =>
       await expectNoPageOverflow(page, "1024px tablet detail", "intake-detail-dialog");
       await captureScreenshotEvidence(page, "intake-1024-detail.png");
     } finally { await api.dispose(); }
+    await expectInboxLayoutInNewPage(page, "1024px tablet inbox");
   });
 });
 
 test.describe("VDC-002 Responsive Layout & Zero Overflow (1440px Desktop)", () => {
   test.use({ viewport: { width: 1440, height: 900 } });
-
-  test("1440px desktop viewport keeps every inbox action inside the inbox", async ({ page }) => {
-    const { api } = await openPgScenario(page, { entry: "inbox", retainedHistory: "possible-match" });
-    try {
-      await expectInboxLayout(page, "1440px desktop inbox");
-    } finally { await api.dispose(); }
-  });
 
   test("1440px desktop viewport displays full side-by-side comparison and zero overflow", async ({
     page,
@@ -213,5 +235,6 @@ test.describe("VDC-002 Responsive Layout & Zero Overflow (1440px Desktop)", () =
       await expectNoPageOverflow(page, "1440px desktop detail", "intake-detail-dialog");
       await captureScreenshotEvidence(page, "intake-1440-detail.png");
     } finally { await api.dispose(); }
+    await expectInboxLayoutInNewPage(page, "1440px desktop inbox");
   });
 });
