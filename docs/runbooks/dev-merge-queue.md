@@ -35,7 +35,7 @@ applied by `delivery_toolchain/github/apply_branch_protection.py`.
 |---|---|---|
 | `merge_method` | `MERGE` | Matches the existing closeout flow (`gh pr merge --merge`) and `dev`'s merge-commit history. Squash would rewrite the task commit and drop the `LLM-Agent` / `Task-ID` / `Reviewer` trailers the hooks enforce. |
 | `grouping_strategy` | `ALLGREEN` | Every entry's own merge commit must be green, not just the group head. At this fleet's throughput (~1.5 merges/hour) the queue is rarely deeper than two, so the extra CI is cheap and a bad entry is ejected without bisecting the group. |
-| `check_response_timeout_minutes` | `90` | The required `product` check waits for `product-db`, which can run up to 70 minutes. The extra 20 minutes covers runner startup and required status reporting. On 2026-11-23, [merge group #1750](https://github.com/alfloop-dev/odayplus/actions/runs/45135581836) finished successfully after the previous 60-minute limit had ejected it. |
+| `check_response_timeout_minutes` | `180` | The required `product` check waits for `product-db`, which can run up to 70 minutes once it has a runner. When several groups are live, jobs also wait for runners: on 2026-12-25 groups for #2130 and #2134 were ejected at 90 minutes while their jobs were still queued or running. On 2026-11-23, [merge group #1750](https://github.com/alfloop-dev/odayplus/actions/runs/45135581836) finished successfully after the previous 60-minute limit had ejected it. |
 | `max_entries_to_build` | `5` | Cap on concurrent speculative CI runs. |
 | `max_entries_to_merge` | `5` | Cap on how many PRs land in one group. |
 | `min_entries_to_merge` | `2` | Minimum PRs to accumulate before merging group when available. Enables batching for concurrent PRs to reduce merge commit churn and base branch rebase races on `dev`. |
@@ -43,6 +43,7 @@ applied by `delivery_toolchain/github/apply_branch_protection.py`.
 
 D21 confirmed the batch requirement. The `min_entries_to_merge = 2` and `min_entries_to_merge_wait_minutes = 10` parameters were first adopted by Codex as an adjustable engineering default; on 2026-10-02 they received itemized H08 sign-off (Option B) and live activation approval, and were applied to the `dev-merge-queue` ruleset and read back. Before that date the live ruleset still ran `1` / `5` minutes. See [`docs/evidence/human-decisions/ODP-MERGE-QUEUE-H08-ACTIVATION-001/README.md`](../evidence/human-decisions/ODP-MERGE-QUEUE-H08-ACTIVATION-001/README.md); live batch formation and real solo-PR hold time remain WP-35C observation items.
 The `check_response_timeout_minutes` change from `60` to `90` (`ODP-DEV-MERGE-QUEUE-CHECK-TIMEOUT-261123`) received explicit H08 approval and live activation approval from the owner (蔡尚志) on 2026-11-27 in an interactive session, with all other queue parameters unchanged. Claude transcribed that approval; it is not the owner's own signature.
+The change from `90` to `180` was approved by the user on 2026-12-25 and applied to the live ruleset (`20508144`) at 15:40Z, with every other parameter unchanged; `ODP-CI-CANCEL-SUPERSEDED-GROUP-20261225` brought `policy.json` in line afterwards. Do not run the apply script from a checkout that still says `90`: it would put the live limit back.
 They transition repository policy from single-entry baseline (`min_entries_to_merge = 1`) to conservative batching.
 Note that repository policy updates in `policy.json` (WP-35B) are distinct from live GitHub ruleset activation (WP-35C), which requires explicit operator authorization via `apply_branch_protection.py` and live solo-PR timeline receipt verification.
 See [`docs/evidence/human-decisions/ODP-MERGE-QUEUE-BATCH-DESIGN-001/implementation-handoff.md`](../evidence/human-decisions/ODP-MERGE-QUEUE-BATCH-DESIGN-001/implementation-handoff.md) and [`docs/evidence/human-decisions/ODP-MERGE-QUEUE-BATCH-IMPLEMENTATION-001/README.md`](../evidence/human-decisions/ODP-MERGE-QUEUE-BATCH-IMPLEMENTATION-001/README.md).
@@ -86,6 +87,49 @@ contexts have to report against it:
 
 If any of those stop reporting on `merge_group`, every queued PR times out and
 is ejected — a queue that blocks all merges instead of speeding them up.
+
+### Superseded groups are cancelled
+
+When an entry ahead of a PR leaves the queue, GitHub rebuilds that PR's group
+on a new base. The workflow-level `concurrency` in `ci.yml` makes the new
+group's CI run cancel the old one, which can no longer merge anything.
+
+* **Only the same PR.** The key is the group commit's message (`Merge pull
+  request #<n> from <branch>` plus the PR title). Groups of different PRs never
+  share it and keep running side by side.
+* **Never a push or a PR run.** Those use their own run id as the key, so a
+  `dev` or `main` push always finishes and `automatic-dev-release` still sees
+  its result.
+* **If the key changes, nothing is cancelled.** Editing the PR title between
+  two groups only means the old run finishes on its own.
+
+Reading a `cancelled` CI run on `gh-readonly-queue/dev/pr-<n>-<base>`:
+
+| What you see | Meaning | Action |
+|---|---|---|
+| A newer CI run exists for the same PR number | superseded; not a failure of the candidate | none; read the newer run |
+| The PR has merged | the group was replaced before the merge | none |
+| No newer CI run for that PR | cancelled by a person, a timeout or GitHub, not by this rule | find out who or what cancelled it, then treat it as a queue failure |
+
+List a PR's groups, newest first:
+
+```bash
+gh api 'repos/alfloop-dev/odayplus/actions/workflows/ci.yml/runs?event=merge_group&per_page=100' \
+  --jq '.workflow_runs[] | select(.head_branch | contains("/pr-<n>-")) | [.id, .status, .conclusion, .created_at] | @tsv'
+```
+
+* **`orchestrator`, `product` and `product-e2e-gate` show `failure` in the
+  cancelled run.** They run with `always()`, so they still report, and they
+  refuse the cancelled jobs they depend on. The new run stays `pending` until
+  they finish. In the six runs cancelled by hand on 2026-12-25 that took from
+  under 1 minute to about 11 minutes, mostly waiting for a runner.
+* **Approval is kept.** `.orchestrator/github_reconciliation.py` counts
+  `cancelled` as a failure, but records it as stale when a newer group for the
+  same approved head is pending or successful. This rule always creates the
+  newer run first. Cancelling by hand before a newer group exists does send the
+  task back to review; that happened to #2130 on 2026-12-25 at 15:42Z.
+* **Do not re-run a superseded run.** The re-run uses the same key and would
+  cancel the live group.
 
 ## Apply
 
@@ -251,6 +295,7 @@ is `false`.
 | Symptom | Likely cause | First move |
 |---|---|---|
 | A PR is ejected with `checks_timed_out` | a required context did not report before the live deadline | compare the live timeout and ejection time with the `merge_group` workflow and job timestamps. If a context never appears, check the triggers in `ci.yml` and `merge-queue-review-gate.yml` |
+| A `merge_group` CI run is `cancelled` | usually a newer group for the same PR replaced it | see "Superseded groups are cancelled" above |
 | `gh pr merge` fails with a merge-queue error | a caller is still merging directly | that caller needs the `--auto` enqueue path |
 | Queue merges nothing while PRs sit "ready to merge" | nothing is enqueueing them | check the task's `merge_route` and `next`: `blocked` / `unknown` / `stalled` say why; the dispatcher stage (`dispatch_ready_tasks`) must be running - it is skipped while watchdog safe mode, discussion planning, or a dirty control plane holds dispatch |
 | PRs still report `BEHIND` | `strict` is still on for `dev` | re-apply the policy; see "`strict` must be off on `dev`" above |
