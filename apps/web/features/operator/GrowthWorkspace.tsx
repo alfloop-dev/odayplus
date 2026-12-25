@@ -380,7 +380,7 @@ export function GrowthWorkspace({
           />
         ) : activeTab === "priceops" && sectionFailures.recommendations ? (
           <section aria-label="PriceOps recommendations" data-screen-label="Growth PriceOps" data-testid="growth-section-recommendations-unavailable">
-            <OperatorDataUnavailableGate failure={sectionFailures.recommendations} onRetry={retryGrowthLoad} status="error" />
+            <OperatorDataUnavailableGate failure={sectionFailures.recommendations} headingLevel={2} onRetry={retryGrowthLoad} status="error" />
           </section>
         ) : activeTab === "priceops" ? (
           <RecommendationSection
@@ -392,7 +392,7 @@ export function GrowthWorkspace({
           />
         ) : sectionFailures.actions ? (
           <section aria-label="Growth actions" data-testid="growth-section-actions-unavailable">
-            <OperatorDataUnavailableGate failure={sectionFailures.actions} onRetry={retryGrowthLoad} status="error" />
+            <OperatorDataUnavailableGate failure={sectionFailures.actions} headingLevel={2} onRetry={retryGrowthLoad} status="error" />
           </section>
         ) : (
           <CampaignWorkbench
@@ -600,7 +600,7 @@ function RecommendationSection({
               <th>預期營收</th>
               <th>毛利風險</th>
               <th>回滾條件</th>
-              <th aria-label="動作" />
+              <th>動作</th>
             </tr>
           </thead>
           <tbody>
