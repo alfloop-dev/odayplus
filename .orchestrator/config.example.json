@@ -84,6 +84,9 @@
     "auth_pause_seconds": 900,
     "quota_terminal_hint_max_seconds": 3600
   },
+  "worker_scratch_cleanup": {
+    "enabled": false
+  },
   "worker_worktrees": {
     "root": "/tmp/pantheon-worker-worktrees",
     "git_network_timeout_seconds": 30
