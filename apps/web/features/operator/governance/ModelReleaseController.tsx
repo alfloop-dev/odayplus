@@ -457,7 +457,7 @@ export function ModelReleaseController({
   );
 
   if (!fixturesAllowed && (apiReadContext.current !== renderContext || apiLoadState !== "ready")) {
-    return <OperatorDataUnavailableGate detail={apiLoadError} onRetry={() => loadData()} status={apiReadContext.current !== renderContext ? "loading" : toUnavailableOperatorStatus(apiLoadState)} />;
+    return <OperatorDataUnavailableGate detail={apiLoadError} headingLevel={2} onRetry={() => loadData()} status={apiReadContext.current !== renderContext ? "loading" : toUnavailableOperatorStatus(apiLoadState)} />;
   }
 
   return (
@@ -466,7 +466,9 @@ export function ModelReleaseController({
       <header className={styles.header} style={{ flexWrap: "wrap" }}>
         <div>
           <div className={styles.eyebrow}>AI Governance & Learning Hub (UX-SCR-LEARN-003 / FR-LH-003)</div>
-          <h1 className={styles.title}>Model Release Controller UI</h1>
+          <h2 className={styles.title} style={{ margin: 0, fontSize: "18px", lineHeight: 1.3, letterSpacing: 0 }}>
+            Model Release Controller UI
+          </h2>
           <p className={styles.summary}>
             模型登錄、驗證門檻、Model Card 簽核與 Backtest / Champion / Challenger / Shadow / Canary / Rollback 控制台
           </p>
@@ -481,13 +483,13 @@ export function ModelReleaseController({
 
       {/* Global Alerts */}
       {error ? (
-        <div className={styles.errorAlert} role="alert" style={{ marginBottom: "16px", padding: "12px", borderRadius: "6px", background: "rgba(220, 38, 38, 0.1)", border: "1px solid rgba(220, 38, 38, 0.4)", color: "#ef4444" }}>
+        <div className={styles.errorAlert} role="alert" style={{ marginBottom: "16px", padding: "12px", borderRadius: "6px", background: "rgba(220, 38, 38, 0.1)", border: "1px solid rgba(220, 38, 38, 0.4)", color: "#b91c1c" }}>
           <strong>錯誤 / 門檻拒絕：</strong> {error}
         </div>
       ) : null}
 
       {successMessage ? (
-        <div role="status" style={{ marginBottom: "16px", padding: "12px", borderRadius: "6px", background: "rgba(16, 185, 129, 0.1)", border: "1px solid rgba(16, 185, 129, 0.4)", color: "#10b981" }}>
+        <div role="status" style={{ marginBottom: "16px", padding: "12px", borderRadius: "6px", background: "rgba(16, 185, 129, 0.1)", border: "1px solid rgba(16, 185, 129, 0.4)", color: "#047857" }}>
           <strong>成功：</strong> {successMessage}
         </div>
       ) : null}
@@ -514,7 +516,7 @@ export function ModelReleaseController({
           ))}
         </select>
 
-        <span style={{ fontSize: "12px", color: "#9ca3af", marginLeft: "auto" }}>
+        <span style={{ fontSize: "12px", color: "#475569", marginLeft: "auto" }}>
           共 {currentModelVersions.length} 個版本
         </span>
       </div>
@@ -522,13 +524,13 @@ export function ModelReleaseController({
       {/* Version Registry & Release Controller Layout */}
       <div style={{ display: "flex", flexWrap: "wrap", gap: "20px", marginBottom: "24px" }}>
         {/* Left Column: Version History Table & Details */}
-        <div className={styles.tableWrap} style={{ flex: "1 1 360px", minWidth: 0 }}>
-          <h2 style={{ fontSize: "16px", fontWeight: 600, marginBottom: "12px" }}>
+        <div aria-label="模型版本歷史與 Stage 狀態" className={styles.tableWrap} role="region" style={{ flex: "1 1 360px", minWidth: 0 }} tabIndex={0}>
+          <h3 style={{ fontSize: "16px", fontWeight: 600, marginBottom: "12px" }}>
             模型版本歷史與 Stage 狀態
-          </h2>
+          </h3>
           <table className={styles.table} style={{ width: "100%", borderCollapse: "collapse" }}>
             <thead>
-              <tr style={{ textAlign: "left", borderBottom: "1px solid #374151", fontSize: "13px", color: "#9ca3af" }}>
+              <tr style={{ textAlign: "left", borderBottom: "1px solid #374151", fontSize: "13px", color: "#475569" }}>
                 <th style={{ padding: "8px" }}>Version</th>
                 <th style={{ padding: "8px" }}>Stage & Aliases</th>
                 <th style={{ padding: "8px" }}>Risk</th>
@@ -554,7 +556,7 @@ export function ModelReleaseController({
                     <td style={{ padding: "8px", fontWeight: 600 }}>
                       <button
                         onClick={() => setSelectedVersion(ver)}
-                        style={{ background: "none", border: "none", color: "#818cf8", cursor: "pointer", fontWeight: "bold" }}
+                        style={{ background: "none", border: "none", color: "#3730a3", cursor: "pointer", fontWeight: "bold" }}
                       >
                         {ver.version}
                       </button>
@@ -584,25 +586,25 @@ export function ModelReleaseController({
                         {ver.stage}
                       </span>
                       {ver.aliases?.map((alias) => (
-                        <span key={alias} style={{ fontSize: "11px", color: "#a7f3d0", background: "rgba(16, 185, 129, 0.2)", padding: "2px 6px", borderRadius: "3px", marginRight: "4px" }}>
+                        <span key={alias} style={{ fontSize: "11px", color: "#065f46", background: "rgba(16, 185, 129, 0.2)", padding: "2px 6px", borderRadius: "3px", marginRight: "4px" }}>
                           {alias}
                         </span>
                       ))}
                     </td>
                     <td style={{ padding: "8px" }}>
-                      <span style={{ fontWeight: 600, color: !card?.risk_level && !fixturesAllowed ? "#9ca3af" : card?.risk_level === "R4" || card?.risk_level === "R3" ? "#f87171" : "#34d399" }}>
+                      <span style={{ fontWeight: 600, color: !card?.risk_level && !fixturesAllowed ? "#334155" : card?.risk_level === "R4" || card?.risk_level === "R3" ? "#991b1b" : "#14532d" }}>
                         {card?.risk_level || (fixturesAllowed ? "R2" : "未提供")}
                       </span>
                     </td>
                     <td style={{ padding: "8px" }}>
                       {val ? (
                         val.passed === true ? (
-                          <span style={{ color: "#34d399", fontSize: "12px", fontWeight: 600 }}>✓ Passed</span>
+                          <span style={{ color: "#14532d", fontSize: "12px", fontWeight: 600 }}>✓ Passed</span>
                         ) : val.passed === false ? (
-                          <span style={{ color: "#f87171", fontSize: "12px", fontWeight: 600 }}>✗ Failed</span>
-                        ) : <span style={{ color: "#9ca3af", fontSize: "12px" }}>未提供</span>
+                          <span style={{ color: "#991b1b", fontSize: "12px", fontWeight: 600 }}>✗ Failed</span>
+                        ) : <span style={{ color: "#334155", fontSize: "12px" }}>未提供</span>
                       ) : (
-                        <span style={{ color: "#9ca3af", fontSize: "12px" }}>未對比</span>
+                        <span style={{ color: "#334155", fontSize: "12px" }}>未對比</span>
                       )}
                     </td>
                     <td style={{ padding: "8px", fontSize: "12px" }}>
@@ -656,11 +658,11 @@ export function ModelReleaseController({
         </div>
 
         {/* Right Column: Pre-Release Gate Checklist (FR-GOV-009) */}
-        <div style={{ flex: "0 1 340px", width: "100%", minWidth: 0, background: "rgba(31, 41, 55, 0.6)", padding: "16px", borderRadius: "8px", border: "1px solid #374151" }}>
+        <div style={{ flex: "0 1 340px", width: "100%", minWidth: 0, background: "#111827", color: "#f3f4f6", padding: "16px", borderRadius: "8px", border: "1px solid #374151" }}>
           <h3 style={{ fontSize: "14px", fontWeight: 600, marginBottom: "8px", color: "#f3f4f6" }}>
             發布前置 Gate Checklist (FR-GOV-009)
           </h3>
-          <p style={{ fontSize: "12px", color: "#9ca3af", marginBottom: "12px" }}>
+          <p style={{ fontSize: "12px", color: "#d1d5db", marginBottom: "12px" }}>
             對應 selected version: <strong>{selectedVersion?.version}</strong>
             {!fixturesAllowed ? <> · Release revision: <strong>{selectedVersion?.release_revision ?? "未提供"}</strong></> : null}
           </p>
@@ -940,14 +942,14 @@ export function ModelReleaseController({
       ) : null}
 
       {/* Release History & Monitor Section */}
-      <div className={styles.tableWrap} style={{ marginTop: "24px" }}>
-        <h2 style={{ fontSize: "16px", fontWeight: 600, marginBottom: "12px" }}>
+      <div aria-label="發布歷史與 24h/7d 監控窗" className={styles.tableWrap} role="region" style={{ marginTop: "24px" }} tabIndex={0}>
+        <h3 style={{ fontSize: "16px", fontWeight: 600, marginBottom: "12px" }}>
           發布歷史與 24h/7d 監控窗 (Release Audit & Monitoring)
-        </h2>
+        </h3>
 
         <table className={styles.table} style={{ width: "100%", borderCollapse: "collapse" }}>
           <thead>
-            <tr style={{ textAlign: "left", borderBottom: "1px solid #374151", fontSize: "13px", color: "#9ca3af" }}>
+            <tr style={{ textAlign: "left", borderBottom: "1px solid #374151", fontSize: "13px", color: "#475569" }}>
               <th style={{ padding: "8px" }}>Release ID</th>
               <th style={{ padding: "8px" }}>Model & Version</th>
               <th style={{ padding: "8px" }}>Type</th>
@@ -960,12 +962,12 @@ export function ModelReleaseController({
           <tbody>
             {releases.map((rel, idx) => (
               <tr key={rel.release_id ? `${rel.release_id}-${idx}` : idx} style={{ borderBottom: "1px solid #1f2937", fontSize: "13px" }}>
-                <td style={{ padding: "8px", fontWeight: 600, color: "#818cf8" }}>{rel.release_id}</td>
+                <td style={{ padding: "8px", fontWeight: 600, color: "#3730a3" }}>{rel.release_id}</td>
                 <td style={{ padding: "8px" }}>
                   {rel.model_name}:{rel.to_version || rel.version}
                 </td>
                 <td style={{ padding: "8px" }}>
-                  <span style={{ fontWeight: 600, color: rel.release_type === "FULL" ? "#c084fc" : rel.release_type === "ROLLBACK" ? "#f87171" : "#60a5fa" }}>
+                  <span style={{ fontWeight: 600, color: rel.release_type === "FULL" ? "#6b21a8" : rel.release_type === "ROLLBACK" ? "#b91c1c" : "#1d4ed8" }}>
                     {rel.release_type}
                   </span>
                 </td>
@@ -973,10 +975,10 @@ export function ModelReleaseController({
                   {rel.approved_by} / {rel.requested_by}
                 </td>
                 <td style={{ padding: "8px" }}>{rel.monitoring_window}</td>
-                <td style={{ padding: "8px", color: "#a7f3d0" }}>
+                <td style={{ padding: "8px", color: "#0f766e" }}>
                   <button
                     onClick={() => onOpenAudit && onOpenAudit(rel.audit_event_id)}
-                    style={{ background: "none", border: "none", color: "#a7f3d0", cursor: "pointer", textDecoration: "underline" }}
+                    style={{ background: "none", border: "none", color: "#0f766e", cursor: "pointer", textDecoration: "underline" }}
                   >
                     {rel.audit_event_id}
                   </button>

@@ -192,6 +192,7 @@ export function ListingRadarPanel({
       {listingsReadFailure ? (
         <OperatorDataUnavailableGate
           failure={listingsReadFailure}
+          headingLevel={3}
           onRetry={() => window.location.reload()}
           status="error"
         />

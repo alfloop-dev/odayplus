@@ -3,6 +3,7 @@ import { webcrypto } from "node:crypto";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CanonicalEvidencePanel } from "../governance/CanonicalEvidencePanel";
+import { GovernanceWorkspace } from "../GovernanceWorkspace";
 import {
   downloadCanonicalEvidence, fetchCanonicalEvidenceSources, previewCanonicalEvidence,
 } from "../governance/canonicalEvidenceApi";
@@ -57,6 +58,38 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); window.sessionStorage.clear(); });
 
 describe("ordinary canonical evidence in the original Govern export area", () => {
+  it("renders storage failure gate at h2 so GovernanceWorkspace keeps a single h1", async () => {
+    const denied = vi.spyOn(window.sessionStorage, "getItem").mockImplementation(() => {
+      throw new DOMException("Denied", "SecurityError");
+    });
+    try {
+      const standalone = render(<CanonicalEvidencePanel roleId="pm-audit" canExport />);
+      const gate = screen.getByTestId("operator-data-unavailable");
+      expect(gate.querySelector("h1")).toBeNull();
+      expect(gate.querySelector("h2")).toHaveTextContent("瀏覽器無法保存或核對操作狀態");
+      standalone.unmount();
+
+      vi.stubGlobal("fetch", vi.fn(async () => reply({
+        approvals: [], decisions: [], auditRows: [], evidencePackages: [], source: "canonical",
+        statusBoard: [{ name: "SiteScore decisions", status: "live", count: 0 }],
+        actionAuthority: { verified: true, systemRoles: ["auditor"], decide: false, exportEvidence: true },
+      })));
+      render(
+        <GovernanceWorkspace
+          roleId="ops-lead"
+          viewState={{ tab: "evidencePackage", approvalId: null, evidenceId: null, auditCategory: "all" }}
+        />,
+      );
+      expect(await screen.findByText("治理稽核")).toBeInTheDocument();
+      expect(screen.getAllByRole("heading", { level: 1 }).map((h) => h.textContent)).toEqual(["治理稽核"]);
+      const govGate = screen.getByTestId("operator-data-unavailable");
+      expect(govGate.querySelector("h1")).toBeNull();
+      expect(govGate.querySelector("h2")).toHaveTextContent("瀏覽器無法保存或核對操作狀態");
+    } finally {
+      denied.mockRestore();
+    }
+  });
+
   it("restarts only source reads when initial loading is suspended before its response settles", async () => {
     const ordinary = transport();
     let finish!: (response: Response) => void;

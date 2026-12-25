@@ -244,7 +244,7 @@ export function CanonicalEvidencePanel({ roleId, canExport, requestedDecisionId,
   const missingLabels: Record<string, string> = { outcome: "成效", execution: "候選實現", input_snapshot_references: "輸入快照參照" };
   const missing = Array.isArray(coverage.missing) ? coverage.missing.map((item) => typeof item === "string" ? missingLabels[item] ?? "未提供" : "未提供").join("、") : "未提供";
 
-  if (!hints && !suspended) return <OperatorDataUnavailableGate status="error" failure={{ kind: "storage" }} />;
+  if (!hints && !suspended) return <OperatorDataUnavailableGate status="error" failure={{ kind: "storage" }} headingLevel={2} />;
   return <section className={styles.evidencePackageGrid} aria-label="Evidence Package export">
     <div className={styles.exportPanel} style={{ minWidth: 0 }}>
       <div className={styles.exportPanelTitle}>產生 Evidence Package</div>

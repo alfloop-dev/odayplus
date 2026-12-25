@@ -3,10 +3,12 @@
  */
 
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import React from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { UserRoleManagementController } from "../UserRoleManagementController";
+import { GovernanceWorkspace } from "../GovernanceWorkspace";
+import { OperatorAdminConsole } from "../OperatorAdminConsole";
 
 /**
  * Stateful fetch stub that mirrors the real service semantics the controller
@@ -554,6 +556,73 @@ describe("UserRoleManagementController", () => {
       expect(screen.queryByTestId("invited-credentials-modal")).not.toBeInTheDocument();
     });
     expect(screen.queryByText("已複製 ✓")).not.toBeInTheDocument();
+  });
+
+  it("lowers heading level inside GovernanceWorkspace and preserves h1 in standalone OperatorAdminConsole", async () => {
+    vi.stubEnv("ODP_REQUIRE_LIVE_DATA", "true");
+    const govSnapshot = {
+      approvals: [], decisions: [], auditRows: [], evidencePackages: [], source: "canonical",
+      statusBoard: [{ name: "SiteScore decisions", status: "live", count: 0 }],
+      actionAuthority: { verified: true, systemRoles: ["platform_admin"], decide: true, exportEvidence: true },
+    };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).includes("/api/v1/operator/governance/snapshot")) {
+        return new Response(JSON.stringify(govSnapshot), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify({ detail: "unavailable" }), { status: 503 });
+    }));
+    const govError = render(
+      <GovernanceWorkspace
+        roleId="ops-lead"
+        viewState={{ tab: "userManagement", approvalId: null, evidenceId: null, auditCategory: "all" }}
+      />,
+    );
+    expect(await screen.findByText("治理稽核")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByTestId("operator-data-unavailable")).toHaveAttribute("data-status", "error"));
+    expect(screen.getAllByRole("heading", { level: 1 }).map((h) => h.textContent)).toEqual(["治理稽核"]);
+    expect(within(screen.getByTestId("operator-data-unavailable")).getByRole("heading", { level: 2 })).toBeInTheDocument();
+    govError.unmount();
+
+    // Ready state inside GovernanceWorkspace uses h2 (no h1 -> h3 skip)
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/api/v1/operator/governance/snapshot")) {
+        return new Response(JSON.stringify(govSnapshot), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (url.includes("/api/v1/operator/users/roles")) {
+        return new Response(JSON.stringify({ roles: [], count: 0 }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (url.includes("/api/v1/operator/users/audit-trail")) {
+        return new Response(JSON.stringify({ events: [], count: 0 }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify({ users: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }));
+    const govReady = render(
+      <GovernanceWorkspace
+        roleId="ops-lead"
+        viewState={{ tab: "userManagement", approvalId: null, evidenceId: null, auditCategory: "all" }}
+      />,
+    );
+    await waitFor(() => expect(screen.getByTestId("user-role-management-controller")).toBeInTheDocument());
+    expect(screen.getAllByRole("heading", { level: 1 }).map((h) => h.textContent)).toEqual(["治理稽核"]);
+    expect(screen.getByRole("heading", { level: 2, name: "User & Role 自助管理與異動稽核" })).toBeInTheDocument();
+    govReady.unmount();
+
+    // Standalone OperatorAdminConsole has no other h1, so the controller error gate keeps h1
+    let userReads = 0;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === "/api/v1/operator/users") {
+        userReads += 1;
+        return userReads === 1
+          ? new Response(JSON.stringify({ users: [] }), { status: 200, headers: { "Content-Type": "application/json" } })
+          : new Response(JSON.stringify({ detail: "unavailable" }), { status: 503 });
+      }
+      return new Response(JSON.stringify({ roles: [], events: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }));
+    render(<OperatorAdminConsole />);
+    await waitFor(() => expect(screen.getByTestId("operator-data-unavailable")).toHaveAttribute("data-status", "error"));
+    expect(within(screen.getByTestId("operator-data-unavailable")).getByRole("heading", { level: 1 })).toBeInTheDocument();
+    expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(1);
   });
 
   it("emits X-Operator-Role platform-admin and X-Roles platform_admin headers", async () => {

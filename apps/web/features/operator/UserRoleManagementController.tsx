@@ -78,11 +78,13 @@ const DEFAULT_CANONICAL_ROLES: RoleDefinition[] = [
 
 export type UserRoleManagementControllerProps = {
   currentRoleId?: string;
+  headingLevel?: 1 | 2 | 3;
   onUserRoleChange?: (user: UserRecord) => void;
 };
 
 export function UserRoleManagementController({
   currentRoleId = "platform-admin",
+  headingLevel = 1,
   onUserRoleChange,
 }: UserRoleManagementControllerProps) {
   const fixturesAllowed = operatorFixturesAllowed();
@@ -198,6 +200,7 @@ export function UserRoleManagementController({
     return (
       <OperatorDataUnavailableGate
         detail={apiLoadError}
+        headingLevel={headingLevel}
         onRetry={loadData}
         status={toUnavailableOperatorStatus(apiLoadState)}
       />
@@ -411,12 +414,14 @@ export function UserRoleManagementController({
     return found ? found.label : roleId;
   };
 
+  const SectionHeading = headingLevel === 2 ? "h2" : "h3";
+
   return (
     <div className={styles.workspace} data-testid="user-role-management-controller">
       {/* Top Banner / Summary */}
       <div className={styles.viewHeader}>
         <div>
-          <h3>User & Role 自助管理與異動稽核</h3>
+          <SectionHeading>User & Role 自助管理與異動稽核</SectionHeading>
           <p>
             依 Tenant / Brand / Region / Store / Clearance 等 Scope 控制存取權限，所有異動即時紀錄 Audit Trail
           </p>
@@ -480,7 +485,7 @@ export function UserRoleManagementController({
       </div>
 
       {/* Users Table */}
-      <div className={styles.statusCard} style={{ overflowX: "auto" }}>
+      <div aria-label="使用者與角色清單" className={styles.statusCard} role="region" style={{ overflowX: "auto" }} tabIndex={0}>
         <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "13px" }}>
           <thead>
             <tr style={{ background: "#f8fafc", borderBottom: "1px solid #e2e8f0", textAlign: "left" }}>
@@ -496,7 +501,7 @@ export function UserRoleManagementController({
               <tr key={user.subject_id} style={{ borderBottom: "1px solid #edf2f7" }} data-testid={`user-row-${user.subject_id}`}>
                 <td style={{ padding: "10px 12px" }}>
                   <div style={{ fontWeight: 600, color: "#1e293b" }}>{user.name || user.subject_id}</div>
-                  <div style={{ fontSize: "11px", color: "#64748b" }}>{user.subject_id} · {user.email || "N/A"}</div>
+                  <div style={{ fontSize: "11px", color: "#475569" }}>{user.subject_id} · {user.email || "N/A"}</div>
                 </td>
                 <td style={{ padding: "10px 12px" }}>
                   <div style={{ display: "flex", flexWrap: "wrap", gap: "4px" }}>
@@ -527,7 +532,7 @@ export function UserRoleManagementController({
                     {user.scope?.region_ids?.length ? (
                       <span> · 區域: {user.scope.region_ids.join(", ")}</span>
                     ) : null}
-                    <span style={{ display: "block", fontSize: "11px", color: "#94a3b8" }}>
+                    <span style={{ display: "block", fontSize: "11px", color: "#475569" }}>
                       Clearance: {user.scope?.clearance || "CONFIDENTIAL"}
                     </span>
                   </div>
@@ -570,7 +575,7 @@ export function UserRoleManagementController({
                         padding: "4px 10px",
                         borderRadius: "4px",
                         background: user.status === "active" ? "#fef2f2" : "#f0fdf4",
-                        color: user.status === "active" ? "#dc2626" : "#16a34a",
+                        color: user.status === "active" ? "#b91c1c" : "#15803d",
                         border: `1px solid ${user.status === "active" ? "#fca5a5" : "#86efac"}`,
                         fontSize: "12px",
                         cursor: "pointer",
@@ -591,7 +596,7 @@ export function UserRoleManagementController({
         <div className={styles.statusCardTitle}>使用者與角色權限異動稽核紀錄 (Audit Trail)</div>
         <div style={{ display: "flex", flexDirection: "column", gap: "8px", marginTop: "8px" }}>
           {auditLogs.length === 0 ? (
-            <div style={{ fontSize: "12px", color: "#64748b", fontStyle: "italic" }}>
+            <div style={{ fontSize: "12px", color: "#475569", fontStyle: "italic" }}>
               尚無異動紀錄，對使用者角色的調整將在此處呈現不可篡改的稽核軌跡。
             </div>
           ) : (
