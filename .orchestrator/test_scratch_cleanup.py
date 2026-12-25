@@ -8,7 +8,10 @@ commits that exist nowhere else.
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import getpass
+import io
 import json
 import os
 import subprocess
@@ -227,6 +230,75 @@ class SweepTests(ScratchCase):
             with self.subTest(root=root), self.assertRaises(RuntimeError):
                 self.sweep(root=root)
 
+    def test_busy_cache_is_refreshed_before_deleting(self) -> None:
+        first = self.entry("a-first")
+        second = self.entry("b-second")
+        old_time = time.time() - 10
+        os.utime(first, (old_time, old_time))
+        real_inspect = scratch.Sweep.inspect
+        calls = 0
+
+        def inspect_and_attach(sweep_self, path: Path, cutoff: float):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                proc_dir = self.proc / "9999"
+                proc_dir.mkdir(parents=True, exist_ok=True)
+                (proc_dir / "cwd").symlink_to(path)
+            return real_inspect(sweep_self, path, cutoff)
+
+        with mock.patch.object(scratch.Sweep, "inspect", inspect_and_attach):
+            report = self.sweep(hours=30)
+        self.assertEqual(report["kept"], {"in_use": 1})
+        self.assertEqual(report["removed"], 1)
+        self.assertFalse(first.exists())
+        self.assertTrue(second.exists())
+
+    def test_relative_root_is_refused_even_outside_home_and_repo(self) -> None:
+        outside = Path(self._tmp.name).resolve() / "outside"
+        victim = self.entry("victim", outside / "rel-dir")
+        old_cwd = os.getcwd()
+        os.chdir(outside)
+        self.addCleanup(os.chdir, old_cwd)
+        with self.assertRaises(RuntimeError):
+            self.sweep(root="rel-dir")
+        self.assertTrue(victim.exists())
+
+    def test_registered_worktree_with_spaces_at_depth_is_kept(self) -> None:
+        nested = self.root / "my worktrees" / "a" / "b" / "c" / "tree"
+        git(self.repo, "worktree", "add", "-q", "--detach", str(nested))
+        self.assertEqual(self.sweep(hours=9999)["removed"], 0)
+        self.assertTrue(nested.exists())
+
+    def test_relative_worktree_gitdir_keeps_origin_repo(self) -> None:
+        origin_repo = self.root / "origin-repo"
+        origin_repo.mkdir(parents=True)
+        git(origin_repo, "init", "-q", "-b", "main")
+        git(origin_repo, "commit", "-q", "--allow-empty", "-m", "seed")
+        ext_wt = self.repo.parent / "ext-wt"
+        git(origin_repo, "worktree", "add", "-q", "--detach", str(ext_wt))
+        gitdir_file = next((origin_repo / ".git/worktrees").glob("*/gitdir"))
+        gitdir_file.write_text(os.path.relpath(ext_wt / ".git", gitdir_file.parent) + "\n", encoding="utf-8")
+        self.assertEqual(self.sweep(hours=9999)["kept"], {"git_worktree": 1})
+        self.assertTrue(origin_repo.exists())
+
+    def test_missing_pytest_base_does_not_crash_sweep(self) -> None:
+        base = f"pytest-of-{getpass.getuser()}"
+        pytest_dir = self.root / base
+        self.entry(f"{base}/pytest-1")
+        other = self.entry("round-1")
+        real_iterdir = Path.iterdir
+
+        def flaky_iterdir(path: Path):
+            if path == pytest_dir:
+                raise FileNotFoundError(str(path))
+            return real_iterdir(path)
+
+        with mock.patch.object(Path, "iterdir", flaky_iterdir):
+            report = self.sweep(hours=30)
+        self.assertEqual(report["removed"], 1)
+        self.assertFalse(other.exists())
+
 
 class RunScratchTests(ScratchCase):
     def test_an_active_run_keeps_its_scratch_until_it_ends(self) -> None:
@@ -351,6 +423,62 @@ class SupervisorTests(ScratchCase):
     def test_the_supervisor_cycle_calls_it(self) -> None:
         self.assertIs(supervisor.maintain_worker_scratch, scratch.maintain_worker_scratch)
         self.assertIn("maintain_worker_scratch", supervisor.run_once.__code__.co_names)
+
+    def test_overlapping_sweep_does_not_truncate_stderr_or_fork_again(self) -> None:
+        report_dir = self.repo / ".orchestrator/worker-runtime/scratch-cleanup"
+        report_dir.mkdir(parents=True)
+        stderr_log = report_dir / "stderr.log"
+        stderr_log.write_text("running sweep stderr\n", encoding="utf-8")
+        lock_handle = (report_dir / "sweep.lock").open("w", encoding="utf-8")
+        self.addCleanup(lock_handle.close)
+        fcntl.flock(lock_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        state: dict = {}
+        with mock.patch.object(scratch.subprocess, "Popen") as popen:
+            scratch.maintain_worker_scratch(self.config, state)
+        popen.assert_not_called()
+        self.assertEqual(stderr_log.read_text(encoding="utf-8"), "running sweep stderr\n")
+
+    def test_mid_sweep_exception_preserves_removed_audit_and_counts(self) -> None:
+        first = self.entry("a-first")
+        second = self.entry("b-second")
+        old_time = time.time() - 10
+        os.utime(first, (old_time, old_time))
+        report_dir = self.repo / ".orchestrator/worker-runtime/scratch-cleanup"
+        report_dir.mkdir(parents=True)
+        self.config["worker_scratch_cleanup"].update(idle_hours=0, protected_idle_hours=0)
+        request = {
+            "settings": scratch.worker_scratch_cleanup_settings(self.config),
+            "repo_root": str(self.repo),
+            "run_scratch_root": str(self.runs),
+            "state_file": str(self.repo / ".orchestrator/state.json"),
+            "status_file": str(self.repo / "ai-status.json"),
+            "report_dir": str(report_dir),
+        }
+        real_registered = scratch.Sweep._registered_worktrees
+
+        def fail_after_first(sweep_self):
+            if not first.exists():
+                raise RuntimeError("git broke mid-sweep")
+            return real_registered(sweep_self)
+
+        argv = ["scratch_cleanup.py", "--request", json.dumps(request), "--apply"]
+        with (
+            mock.patch.object(scratch.Sweep, "_registered_worktrees", fail_after_first),
+            mock.patch.object(scratch.os, "nice", lambda _inc: 0),
+            mock.patch.object(sys, "argv", argv),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            rc = scratch.main()
+        self.assertEqual(rc, 1)
+        self.assertFalse(first.exists())
+        self.assertTrue(second.exists())
+        last_report = json.loads((report_dir / "last-report.json").read_text(encoding="utf-8"))
+        self.assertEqual(last_report["removed"], 1)
+        self.assertGreater(last_report["bytes"], 0)
+        self.assertIn("git broke mid-sweep", " ".join(last_report["errors"]))
+        log_files = list(report_dir.glob("[0-9]*.jsonl"))
+        self.assertTrue(log_files, "expected daily sweep log to be written on mid-sweep error")
+        self.assertIn("a-first", log_files[0].read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
