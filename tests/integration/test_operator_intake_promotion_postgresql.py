@@ -324,7 +324,8 @@ def test_browser_retained_review_and_failure_keep_real_guards(intake_blank_db, m
     replica = _bundle(db, monkeypatch)
     try:
         read = _promotion_client(replica).get(path, headers=headers())
-        assert read.status_code == 200 and read.json() == record
+        # Only a read says whether the case can be retried; a command's receipt does not.
+        assert read.status_code == 200 and read.json() == {**record, "retryAvailable": False}
     finally:
         replica.engine.close()
 
@@ -389,7 +390,8 @@ def test_browser_retained_assisted_entry_preserves_real_correction_without_fresh
     replica = _bundle(db, monkeypatch)
     try:
         read = _promotion_client(replica).get(path, headers=headers())
-        assert read.status_code == 200 and read.json() == record
+        # Only a read says whether the case can be retried; a command's receipt does not.
+        assert read.status_code == 200 and read.json() == {**record, "retryAvailable": False}
     finally:
         replica.engine.close()
 
