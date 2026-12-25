@@ -4,6 +4,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { OperatorConsole, operatorBootstrapRetryPolicy } from "../OperatorConsole";
 import type { NetworkFindAreasWorkspaceProps } from "../NetworkFindAreasWorkspace";
 import "../NetworkFindAreasWorkspace";
+// The Console loads these on first use. Resolve them during collection, so no
+// findBy* deadline has to cover compiling a module for the first time.
+import "../OperatorShellCommandPalette";
+import "../OperatorShellHeaderPanels";
+import "../ShellNotificationCenter";
+import "../ShellTaskCenter";
+import "../TodayWorkspace";
+import "../network/intake/ColdIntakeDetail";
+import "../network/networkFindAreasLoader";
+import "../operatorBootstrapPayload";
+import "../operatorTaskPayload";
 
 const confirmedRefreshControl = vi.hoisted(() => ({ enabled: false, invoked: 0 }));
 let canonicalHistoryBefore: { url: string; state: unknown } | null = null;
@@ -148,6 +159,48 @@ function mount(config: Config = {}) {
 }
 function bootstrapCalls(fetch: ReturnType<typeof vi.fn>) { return fetch.mock.calls.filter(([url]) => String(url) === "/api/v1/operator/bootstrap"); }
 
+// Follow one request to its response before looking for what it renders, so a
+// findBy* deadline covers only that render. `from` skips calls already made.
+async function readSettled(fetch: ReturnType<typeof mount>["fetch"], path: string, from = 0) {
+  const requested = () => fetch.mock.calls.findIndex(([input], index) => index >= from && new URL(String(input), window.location.origin).pathname === path);
+  await waitFor(() => expect(requested(), `${path} was requested`).toBeGreaterThanOrEqual(0));
+  await fetch.mock.results[requested()].value;
+}
+
+// Every issued call has answered and prompted no further one.
+async function readsIdle(fetch: ReturnType<typeof mount>["fetch"]) {
+  for (let seen = -1; seen !== fetch.mock.calls.length;) {
+    seen = fetch.mock.calls.length;
+    await act(async () => {
+      await Promise.allSettled(fetch.mock.results.map((result) => result.value));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  }
+}
+
+async function openNativeSubmission(fetch: ReturnType<typeof mount>["fetch"]) {
+  await readSettled(fetch, "/api/v1/operator/bootstrap");
+  fireEvent.click(await screen.findByTestId("network-tab-1"));
+  const open = await screen.findByRole("button", { name: "選取收件／比對案件" });
+  const readsBeforePicker = fetch.mock.calls.length;
+  fireEvent.click(open);
+  // The picker offers a new submission only once its own list has loaded.
+  await readSettled(fetch, "/api/v1/canonical-intakes", readsBeforePicker);
+  fireEvent.click(await within(await screen.findByTestId("canonical-intake-case-picker")).findByRole("button", { name: "建立正式收件（網址或人工）" }));
+}
+
+function submitNativeUrl(url: string, reason: string) {
+  const scope = screen.getByLabelText("正式收件範圍");
+  fireEvent.change(screen.getByTestId("intake-url-input"), { target: { value: url } });
+  fireEvent.change(scope, { target: { value: "0" } });
+  fireEvent.change(screen.getByLabelText("送件原因"), { target: { value: reason } });
+  // A form that refuses locally sends nothing; fail here, not on the test deadline.
+  expect(scope).toHaveValue("0");
+  expect(screen.getByTestId("intake-submit-button")).toBeEnabled();
+  fireEvent.click(screen.getByTestId("intake-submit-button"));
+  expect(screen.queryByTestId("intake-add-error")).not.toBeInTheDocument();
+}
+
 async function invokeConfirmedNetworkRefreshControl() {
   const invoked = confirmedRefreshControl.invoked;
   fireEvent.click(screen.getByRole("button", { name: "核准" }));
@@ -158,6 +211,17 @@ async function invokeConfirmedNetworkRefreshControl() {
   // Keep the real Today rows visible while the original deferred read runs.
   fireEvent.click(screen.getByRole("button", { name: /^Today/ }));
   expect(vi.mocked(fetch).mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(0);
+}
+
+// The summary keeps its retry disabled until the first attempt has settled,
+// session recheck included; a click before that is dropped. Returns where the
+// calls made by this retry start.
+async function retryOriginalCommand(fetch: ReturnType<typeof mount>["fetch"]) {
+  const summary = within(screen.getByRole("region", { name: "先前收件操作" }));
+  await waitFor(() => expect(summary.getByRole("button", { name: "重試原操作" })).toBeEnabled());
+  const callsBeforeRetry = fetch.mock.calls.length;
+  fireEvent.click(summary.getByRole("button", { name: "重試原操作" }));
+  return callsBeforeRetry;
 }
 
 // Synthetic typed transport values, not source evidence or processing proof.
@@ -196,13 +260,8 @@ async function beginCanonicalCommand(boundary: "HTTP" | "JSON" | "ERROR_JSON" | 
       }
       reading.resolve(true); return response.promise;
     } });
-  fireEvent.click(await screen.findByTestId("network-tab-1"));
-  fireEvent.click(await screen.findByRole("button", { name: "選取收件／比對案件" }));
-  fireEvent.click(await screen.findByRole("button", { name: "建立正式收件（網址或人工）" }));
-  fireEvent.change(screen.getByTestId("intake-url-input"), { target: { value: "https://source.example/console-owned-command" } });
-  fireEvent.change(screen.getByLabelText("正式收件範圍"), { target: { value: "0" } });
-  fireEvent.change(screen.getByLabelText("送件原因"), { target: { value: "保留同一個送件及查詢編號" } });
-  fireEvent.click(screen.getByTestId("intake-submit-button"));
+  await openNativeSubmission(state.fetch);
+  submitNativeUrl("https://source.example/console-owned-command", "保留同一個送件及查詢編號");
   await reading.promise;
   expect(writes).toHaveLength(1);
   return { ...state, writes, receipt, tabs, finish: async () => {
@@ -244,14 +303,12 @@ describe("authenticated bootstrap persona ownership", () => {
         const pending = json({}); pending.json = () => { started.resolve(true); return body.promise; };
         return pending;
       }, nativeIntake: () => json({ items: [], next_cursor: null }) });
-    fireEvent.click(await screen.findByTestId("network-tab-1"));
-    fireEvent.click(await screen.findByRole("button", { name: "選取收件／比對案件" }));
-    fireEvent.click(await screen.findByRole("button", { name: "建立正式收件（網址或人工）" }));
-    fireEvent.change(screen.getByTestId("intake-url-input"), { target: { value: "https://source.example/storage-boundary" } });
-    fireEvent.change(screen.getByLabelText("正式收件範圍"), { target: { value: "0" } });
-    fireEvent.change(screen.getByLabelText("送件原因"), { target: { value: "核對等待期間的真實儲存拒絕" } });
+    await openNativeSubmission(state.fetch);
+    // Opening the form re-reads the workspace. The deferred session check must
+    // be the command's own, not one left over from those reads.
+    await readsIdle(state.fetch);
     deferSession = true;
-    fireEvent.click(screen.getByTestId("intake-submit-button"));
+    submitNativeUrl("https://source.example/storage-boundary", "核對等待期間的真實儲存拒絕");
     await started.promise;
     const references = () => Object.entries(window.sessionStorage).filter(([key]) => key.startsWith("oday.canonicalIntake.receipt.v1:"));
     const saved = references(); expect(saved).toHaveLength(1);
@@ -390,7 +447,7 @@ describe("authenticated bootstrap persona ownership", () => {
     else await screen.findByText(/HTTP 403/);
     expect(state.writes).toHaveLength(1);
     expect(screen.queryByText(/原操作已收到回執/)).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "重試原操作" }));
+    await readSettled(state.fetch, "/api/v1/canonical-intakes", await retryOriginalCommand(state.fetch));
     await screen.findByText(/原操作已收到回執/);
     expect(state.writes).toHaveLength(2);
     expect(state.writes[1].body).toBe(state.writes[0].body);
@@ -512,7 +569,7 @@ describe("authenticated bootstrap persona ownership", () => {
     fireEvent.click(screen.getByRole("button", { name: /^Network/ }));
     await screen.findByTestId("network-find-areas-workspace");
     const summary = await screen.findByRole("region", { name: "先前收件操作" });
-    if (boundary === "uncertain") fireEvent.click(within(summary).getByRole("button", { name: "重試原操作" }));
+    if (boundary === "uncertain") await readSettled(fetch, "/api/v1/canonical-intakes", await retryOriginalCommand(fetch));
     await within(summary).findByText(/原操作已收到回執/);
     expect(summary).toHaveTextContent(receipt.intake_id);
     expect(writes).toHaveLength(boundary === "uncertain" ? 2 : 1);
@@ -579,9 +636,7 @@ describe("authenticated bootstrap persona ownership", () => {
       const reference = () => Object.entries(window.sessionStorage).filter(([key]) => key.startsWith("oday.canonicalIntake.receipt.v1:"));
       expect(reference()).toHaveLength(1);
       expect(reference()[0][1]).toContain(originalKey!);
-      fireEvent.click(await screen.findByTestId("network-tab-1"));
-      fireEvent.click(await screen.findByRole("button", { name: "選取收件／比對案件" }));
-      fireEvent.click(await screen.findByRole("button", { name: "建立正式收件（網址或人工）" }));
+      await openNativeSubmission(state.fetch);
       expect(screen.queryByTestId("intake-url-input")).not.toBeInTheDocument();
       expect(state.writes).toHaveLength(1);
       expect(reference()[0][1]).toContain(originalKey!);
@@ -591,11 +646,15 @@ describe("authenticated bootstrap persona ownership", () => {
   it("checks the current account before retrying the original uncertain command", async () => {
     const state = await beginCanonicalCommand("uncertain");
     await state.finish();
-    const summary = await screen.findByRole("region", { name: "先前收件操作" });
+    await screen.findByRole("region", { name: "先前收件操作" });
+    // The first attempt must settle under A; the change is for the retry to find.
+    await waitFor(() => expect(screen.getByRole("button", { name: "重試原操作" })).toBeEnabled());
     state.setAccount(B);
-    fireEvent.click(within(summary).getByRole("button", { name: "重試原操作" }));
+    await readSettled(state.fetch, "/api/v1/operator/bootstrap", await retryOriginalCommand(state.fetch));
     await waitFor(() => expect(state.bootstrapObservations.at(-1)?.subject).toBe(B));
-    fireEvent.click(screen.getByRole("button", { name: /^Today/ }));
+    // Requesting B's bootstrap also closes A's shell; navigate only in B's own.
+    await waitFor(() => expect(screen.queryByRole("region", { name: "先前收件操作" })).not.toBeInTheDocument());
+    fireEvent.click(await screen.findByRole("button", { name: /^Today/ }));
     await screen.findByText("Account B current row");
     expect(state.writes).toHaveLength(1);
     expect(screen.queryByRole("region", { name: "先前收件操作" })).not.toBeInTheDocument();
