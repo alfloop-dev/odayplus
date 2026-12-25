@@ -82,6 +82,7 @@ describe("IntakeErrorRecovery preserved input drawer", () => {
         stage="FAILED"
         error={{ code: "ODP-INTAKE-RETRIEVAL-TIMEOUT", summary: "逾時", nextAction: "RETRY", retryable: true }}
         onRetry={() => undefined}
+        retryAvailable
       />,
     );
     expect(screen.getByTestId("error-action-retry")).toBeVisible();
@@ -94,5 +95,20 @@ describe("IntakeErrorRecovery preserved input drawer", () => {
       />,
     );
     expect(screen.queryByTestId("error-action-retry")).toBeNull();
+  });
+
+  it.each([false, null, undefined])("offers no retry when the backend answers %s, whatever the failure says", (retryAvailable) => {
+    render(<IntakeErrorRecovery stage="FAILED" onRetry={() => undefined} retryAvailable={retryAvailable}
+      error={{ code: "FETCH_TIMEOUT", summary: "逾時", nextAction: "RETRY", retryable: true }} />);
+    expect(screen.queryByTestId("error-action-retry")).toBeNull();
+    if (retryAvailable === false) expect(screen.getByTestId("error-retryable-badge")).toHaveTextContent("不可直接重試");
+  });
+
+  it("keeps the offered retry beside a refusal that is itself not retryable", () => {
+    render(<IntakeErrorRecovery stage="PARSING" onRetry={() => undefined} retryAvailable
+      error={{ code: "ODP-HTTP-409", summary: "LEGACY_INTAKE_WRITE_RETIRED", nextAction: "REVIEW", retryable: false }} />);
+    expect(screen.getByTestId("error-message")).toHaveTextContent("LEGACY_INTAKE_WRITE_RETIRED");
+    expect(screen.getByTestId("error-action-retry")).toBeVisible();
+    expect(screen.getByTestId("error-retryable-badge")).toHaveTextContent("可自動重試");
   });
 });
