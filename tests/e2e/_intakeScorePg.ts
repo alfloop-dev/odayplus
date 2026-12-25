@@ -204,15 +204,39 @@ export async function openPgScenario(page: Page, options: {
 
 /** A document reload is not completion of the original async Intake read. */
 export async function reloadPgIntake(page: Page, scenario: PgScenario) {
-  const [response] = await Promise.all([
-    page.waitForResponse((candidate) => candidate.request().method() === "GET"
-      && new URL(candidate.url()).pathname === `/api/v1/operator/network-listings/intake/${scenario.intake_id}`),
-    page.reload(),
-  ]);
-  expect(response.status(), await response.text()).toBe(200);
-  const record = await response.json();
-  expect(record.id).toBe(scenario.intake_id);
-  return record;
+  // The old document keeps reading until the new one commits, and its response
+  // bodies are discarded at that commit. Adopt only a GET issued afterwards.
+  const issuedAfterReload = new Set<import("@playwright/test").Request>();
+  let answered = false, committed = false;
+  const observeResponse = (candidate: import("@playwright/test").Response) => {
+    if (candidate.request().isNavigationRequest() && candidate.frame() === page.mainFrame()) answered = true;
+  };
+  const observeCommit = (frame: import("@playwright/test").Frame) => {
+    // Next's same-document URL updates also fire this event before the reload answers.
+    if (answered && frame === page.mainFrame()) committed = true;
+  };
+  const observeRequest = (request: import("@playwright/test").Request) => {
+    if (committed) issuedAfterReload.add(request);
+  };
+  page.on("response", observeResponse);
+  page.on("framenavigated", observeCommit);
+  page.on("request", observeRequest);
+  try {
+    const [response] = await Promise.all([
+      page.waitForResponse((candidate) => issuedAfterReload.has(candidate.request())
+        && candidate.request().method() === "GET"
+        && new URL(candidate.url()).pathname === `/api/v1/operator/network-listings/intake/${scenario.intake_id}`),
+      page.reload(),
+    ]);
+    expect(response.status(), await response.text()).toBe(200);
+    const record = await response.json();
+    expect(record.id).toBe(scenario.intake_id);
+    return record;
+  } finally {
+    page.off("response", observeResponse);
+    page.off("framenavigated", observeCommit);
+    page.off("request", observeRequest);
+  }
 }
 
 /** Enter the actual Radar with a measured, durable listing; no UI route stub. */
