@@ -389,7 +389,7 @@
 }
 
 .emptyChip {
-  color: #65748b;
+  color: #5a6478;
   background: #f4f6fa;
 }
 
@@ -1142,7 +1142,7 @@
 
 .historyTimeBy {
   margin-left: auto;
-  color: #94a3b8;
+  color: #5a6478;
   font-size: 11px;
 }
 
@@ -1568,9 +1568,6 @@
 }
 
 .exportFields { border: 0; padding: 0; margin: 0; min-width: 0; display: flex; flex-direction: column; gap: 12px; }
-
-/* VDC-003: history metadata on the white export panel. */
-.exportPanel .historyTimeBy { color: #5a6478; }
 
 /* Original R7 / Package 10 default approvals: archived govVals(ap) + ap markup.
  * Scope every override to this surface; other Govern tabs retain their layout.

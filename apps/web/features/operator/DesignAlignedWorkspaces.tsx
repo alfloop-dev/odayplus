@@ -1641,7 +1641,7 @@ export function DesignStoreOpsWorkspace({
                     </>
                   ) : evCamera.lockedReason ? (
                     <>
-                      <strong style={{ color: "#d18700" }}>影像鎖定 • 需授權</strong>
+                      <strong style={{ color: "#96610b" }}>影像鎖定 • 需授權</strong>
                       <button className={styles.cameraTrigger} onClick={() => openIssueWorkflow("cameraPurpose")} type="button">點擊填寫調閱目的</button>
                     </>
                   ) : (
@@ -1975,7 +1975,7 @@ export function DesignStoreOpsWorkspace({
                 </p>
               ))}
               {localAuditEvents.length === 0 && (
-                <p style={{ color: "#8794aa", fontStyle: "italic" }}>目前尚無此事件的稽核日誌</p>
+                <p style={{ color: "#5a6478", fontStyle: "italic" }}>目前尚無此事件的稽核日誌</p>
               )}
             </div>
           </section>
