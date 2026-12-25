@@ -1,6 +1,7 @@
 """Actual manual owner roots with synthetic provider bytes; no source HTTP."""
 
 import json
+import os
 import time
 from contextlib import contextmanager
 from datetime import datetime
@@ -24,6 +25,7 @@ from modules.listing.application.native_intake_assisted_entry_leases import (
     NativeAssistedCompositeLeases,
 )
 from modules.listing.application.native_intake_assisted_entry_policy import (
+    POLICY_ENV,
     SIGNING_KEY_ENV,
 )
 from modules.listing.application.native_intake_assisted_entry_results import (
@@ -503,6 +505,229 @@ def test_default_worker_recovers_real_SQL_commit_response_loss_without_duplicate
             "AND payload->>'causation_id'=? AND event_type IN ('intake.state_changed','snapshot.manual_entry_created')",
             (assisted[2]["tenant"], receipt["request_id"]))
         assert sorted(r["event_type"] for r in rows) == ["intake.state_changed", "snapshot.manual_entry_created"]
+
+
+ACCEPTED, SETTLED = "intake.assisted_entry_attempt_accepted.v1", "intake.assisted_entry_delivery_settled.v1"
+
+
+def cancel_sql_roots(monkeypatch, action, status, *, times, then=lambda: None):
+    """Let PostgreSQL itself cancel a root that has already written its job row."""
+    original, cancelled = NativeIntakeAssistedEntryOwner._audit, []
+
+    def audit(self, intake, name, before_value, after_value, at, **evidence):
+        original(self, intake, name, before_value, after_value, at, **evidence)
+        if name == action and after_value["status"] == status and len(cancelled) < times:
+            cancelled.append(after_value["job_id"])
+            then()
+            self.engine.query_one("SELECT set_config('statement_timeout',?,true)", ("50ms",))
+            self.engine.query_one("SELECT pg_sleep(1)")
+
+    monkeypatch.setattr(NativeIntakeAssistedEntryOwner, "_audit", audit)
+    return cancelled
+
+
+def count_acceptances(monkeypatch):
+    original, calls = NativeIntakeAssistedEntryOwner._accept, []
+
+    def accept(self, *args):
+        calls.append(args)
+        return original(self, *args)
+
+    monkeypatch.setattr(NativeIntakeAssistedEntryOwner, "_accept", accept)
+    return calls
+
+
+def job_audits(case, action):
+    assisted, owner, receipt, _, _, _ = case
+    with owner.graph.transaction(assisted[2]["tenant"]):
+        return owner.engine.query_one("SELECT count(*) AS n FROM audit.audit_events WHERE tenant_id=? AND causation_id=? "
+            "AND action=?", (assisted[2]["tenant"], receipt["request_id"], action))["n"]
+
+
+def assert_one_success(case, job, *, attempt):
+    assisted, owner, receipt, provider, _, _ = case
+    assert job["status"] == "SUCCEEDED" and job["attempt"] == attempt and job["timeout_at"] == receipt["timeout_at"], job
+    assert job["payload"]["delivery_generation"] == 1 and worker_terminal(case)["result"] == job["result"]
+    assert len(provider.objects) == 1
+    with owner.graph.transaction(assisted[2]["tenant"]):
+        assert owner.engine.query_one("SELECT count(*) AS n FROM intake.source_snapshots WHERE tenant_id=? AND intake_id=?",
+            (assisted[2]["tenant"], receipt["intake_id"]))["n"] == 1
+        rows = owner.engine.query("SELECT event_type FROM workflow.outbox_events WHERE tenant_id=? "
+            "AND payload->>'causation_id'=? AND event_type IN ('intake.state_changed','snapshot.manual_entry_created')",
+            (assisted[2]["tenant"], receipt["request_id"]))
+        assert sorted(r["event_type"] for r in rows) == ["intake.state_changed", "snapshot.manual_entry_created"]
+
+
+@pytest.mark.parametrize("times", [1, 2])
+def test_default_worker_retries_a_rolled_back_acceptance_timeout_within_the_physical_budget(
+        worker_ready, monkeypatch, times):
+    _, owner, receipt, provider, _, _ = worker_ready
+    calls = count_acceptances(monkeypatch)
+    cancelled = cancel_sql_roots(monkeypatch, ACCEPTED, "RUNNING", times=times)
+    job = worker_once(worker_ready)
+    assert len(cancelled) == times
+    assert_one_success(worker_ready, job, attempt=1)
+    # Every rolled-back acceptance consumed one of the original attempts.
+    assert len(calls) == owner.queue.get(receipt["job_id"]).attempts == times + 1
+    assert [x[0] for x in provider.calls] == ["bucket", "upload", "head", "download"]
+    assert job_audits(worker_ready, ACCEPTED) == 1 and job_audits(worker_ready, SETTLED) == 0
+
+
+def test_default_worker_acceptance_timeouts_exhaust_the_original_attempt_limit(worker_ready, monkeypatch):
+    _, owner, receipt, provider, _, _ = worker_ready
+    frozen = preserved_business(worker_ready)
+    calls = count_acceptances(monkeypatch)
+    cancel_sql_roots(monkeypatch, ACCEPTED, "RUNNING", times=99)
+    job = worker_once(worker_ready)
+    physical = owner.queue.get(receipt["job_id"])
+    assert job["status"] == "FAILED" and job["attempt"] == 0 and job["last_error"]["error_class"] == "QueryCanceled"
+    assert len(calls) == physical.attempts == physical.max_retries == job["max_attempts"] == 3
+    assert physical.status == JobStatus.FAILED and physical.delivery_state == JobDeliveryState.DEAD_LETTER
+    assert provider.calls == [] and preserved_business(worker_ready) == frozen
+    assert worker_terminal(worker_ready) == {"terminal": True, "result": None}
+
+
+def test_acceptance_timeouts_and_later_retries_share_one_attempt_limit(worker_ready, monkeypatch):
+    _, owner, receipt, provider, _, _ = worker_ready
+    provider.fail_download_once = True
+    calls = count_acceptances(monkeypatch)
+    cancel_sql_roots(monkeypatch, ACCEPTED, "RUNNING", times=1)
+    job = worker_once(worker_ready)
+    assert job["status"] == "RETRYING" and job["attempt"] == 1 and owner.queue.get(receipt["job_id"]).attempts == 2
+    wait_until_due(worker_ready, job)
+    # Attempt three is the last one: a further acceptance timeout is final.
+    cancel_sql_roots(monkeypatch, ACCEPTED, "RUNNING", times=1)
+    job = worker_once(worker_ready)
+    assert job["status"] == "FAILED" and job["attempt"] == 1 and job["last_error"]["error_class"] == "QueryCanceled"
+    assert len(calls) == owner.queue.get(receipt["job_id"]).attempts == 3
+    assert worker_terminal(worker_ready) == {"terminal": True, "result": None}
+
+
+@pytest.mark.parametrize("loss", ["all_settings", "human", "source", "cancelled"])
+def test_acceptance_timeout_followed_by_an_actual_refusal_is_not_retried_further(worker_ready, monkeypatch, loss):
+    assisted, owner, receipt, provider, _, _ = worker_ready
+    original, lost = NativeIntakeAssistedEntryOwner._accept, []
+
+    def refuse_second(self, *args):
+        # Revoke between roots; an open acceptance root owns the Intake lock.
+        if lost == ["timed out"]:
+            lost.append("revoked")
+            if loss == "all_settings":
+                retire_settings(monkeypatch)
+            elif loss == "cancelled":
+                response = withdraw(assisted, receipt)
+                assert response.status_code == 200, response.text
+            else:
+                with assisted[3].connect() as conn:
+                    if loss == "human":
+                        conn.execute("DELETE FROM identity.account_roles WHERE account_id=%s", (assisted[2]["actor"],))
+                    else:
+                        conn.execute("UPDATE intake.source_registry SET assisted_entry_approval_ref=NULL,version=version+1")
+        try:
+            return original(self, *args)
+        except BaseException:
+            lost.append("refused" if lost else "timed out")
+            raise
+
+    monkeypatch.setattr(NativeIntakeAssistedEntryOwner, "_accept", refuse_second)
+    frozen = preserved_business(worker_ready)
+    cancel_sql_roots(monkeypatch, ACCEPTED, "RUNNING", times=1)
+    job = worker_once(worker_ready)
+    assert lost == ["timed out", "revoked", "refused"]
+    assert job["status"] == ("CANCELLED" if loss == "cancelled" else "FAILED") and job["attempt"] == 0
+    assert job["result"] is None and job["last_error"]["error_class"] != "QueryCanceled"
+    assert owner.queue.get(receipt["job_id"]).attempts == 2
+    assert provider.calls == [] and preserved_business(worker_ready) == frozen
+    assert worker_terminal(worker_ready) == {"terminal": True, "result": None}
+
+
+def test_acceptance_failure_other_than_a_database_transient_is_settled_at_once(worker_ready, monkeypatch):
+    _, owner, receipt, provider, _, _ = worker_ready
+    calls = count_acceptances(monkeypatch)
+
+    def broken():
+        raise RuntimeError("SYNTHETIC_ACCEPTANCE_DEFECT")
+
+    cancel_sql_roots(monkeypatch, ACCEPTED, "RUNNING", times=99, then=broken)
+    job = worker_once(worker_ready)
+    assert job["status"] == "FAILED" and job["attempt"] == 0 and job["last_error"]["error_class"] == "RuntimeError"
+    assert len(calls) == owner.queue.get(receipt["job_id"]).attempts == 1 and provider.calls == []
+
+
+@pytest.fixture
+def short_deadline(storage_ready, monkeypatch):
+    policy = json.loads(os.environ[POLICY_ENV])
+    monkeypatch.setenv(POLICY_ENV, json.dumps({**policy, "deadline_seconds": 6}))
+
+
+def test_acceptance_timeout_never_extends_the_original_deadline(short_deadline, worker_ready, monkeypatch):
+    _, owner, receipt, provider, _, _ = worker_ready
+    original, calls = NativeIntakeAssistedEntryOwner._accept, []
+
+    def expire_before_second(self, *args):
+        calls.append(args)
+        if len(calls) == 2:
+            now = datetime.fromisoformat(owner.engine.query_one("SELECT clock_timestamp() AS now")["now"])
+            time.sleep(max(0, (datetime.fromisoformat(receipt["timeout_at"]) - now).total_seconds()) + 0.03)
+        return original(self, *args)
+
+    monkeypatch.setattr(NativeIntakeAssistedEntryOwner, "_accept", expire_before_second)
+    cancel_sql_roots(monkeypatch, ACCEPTED, "RUNNING", times=1)
+    job = worker_once(worker_ready)
+    assert len(calls) == 2 and job["status"] == "FAILED" and job["attempt"] == 0
+    assert job["timeout_at"] == receipt["timeout_at"] and provider.calls == []
+    assert worker_terminal(worker_ready) == {"terminal": True, "result": None}
+
+
+def test_acceptance_proof_timeout_is_repeated_without_a_second_acceptance_record(worker_ready, monkeypatch):
+    """The read that proves the rollback runs under the same load as acceptance."""
+    _, owner, receipt, _, _, _ = worker_ready
+    original, cancelled = NativeIntakeAssistedEntryOwner._historical_locked, []
+
+    def historical(self, *args, **kwargs):
+        state = original(self, *args, **kwargs)
+        if not cancelled:
+            cancelled.append(receipt["job_id"])
+            self.engine.query_one("SELECT set_config('statement_timeout',?,true)", ("50ms",))
+            self.engine.query_one("SELECT pg_sleep(1)")
+        return state
+
+    monkeypatch.setattr(NativeIntakeAssistedEntryOwner, "_historical_locked", historical)
+    cancel_sql_roots(monkeypatch, ACCEPTED, "RUNNING", times=1)
+    job = worker_once(worker_ready)
+    assert len(cancelled) == 1
+    assert_one_success(worker_ready, job, attempt=1)
+    assert owner.queue.get(receipt["job_id"]).attempts == 2 and job_audits(worker_ready, ACCEPTED) == 1
+
+
+def test_default_worker_repeats_a_rolled_back_retry_schedule_timeout(worker_ready, monkeypatch):
+    _, owner, receipt, provider, _, _ = worker_ready
+    provider.fail_download_once = True
+    cancelled = cancel_sql_roots(monkeypatch, SETTLED, "RETRYING", times=1)
+    job = worker_once(worker_ready)
+    assert len(cancelled) == 1 and job["status"] == "RETRYING" and job["attempt"] == 1, job
+    assert job["last_error"] == {"code": "NATIVE_ASSISTED_RETRY_SCHEDULED", "error_class": "NativeIORejected"}
+    assert job_audits(worker_ready, SETTLED) == 1
+    wait_until_due(worker_ready, job)
+    assert_one_success(worker_ready, worker_once(worker_ready), attempt=2)
+    assert owner.queue.get(receipt["job_id"]).attempts == 2
+
+
+def test_default_worker_retry_schedule_timeouts_stay_bounded(worker_ready, monkeypatch):
+    _, owner, receipt, provider, _, _ = worker_ready
+    provider.fail_download_once = True
+    cancelled = cancel_sql_roots(monkeypatch, SETTLED, "RETRYING", times=99)
+    job = worker_once(worker_ready)
+    assert len(cancelled) == job["max_attempts"] == 3
+    assert job["status"] == "FAILED" and job["attempt"] == 1 and job["last_error"]["error_class"] == "QueryCanceled"
+    assert owner.queue.get(receipt["job_id"]).status == JobStatus.FAILED
+    assert worker_terminal(worker_ready) == {"terminal": True, "result": None}
+
+
+def wait_until_due(case, job):
+    owner = case[1]
+    now = datetime.fromisoformat(owner.engine.query_one("SELECT clock_timestamp() AS now")["now"])
+    time.sleep(max(0, (datetime.fromisoformat(job["next_attempt_at"]) - now).total_seconds()) + 0.03)
 
 
 def test_default_worker_retry_keeps_original_deadline_generation_and_new_attempt_key(worker_ready):
