@@ -340,7 +340,11 @@ INTAKE_FACT_FIELDS: Mapping[str, str] = {
 }
 #: All that ``decide_intake`` may change on the intake itself; the submission
 #: (parsed and corrected fields, address, source, custody) stays as it was read.
-INTAKE_DECISION_FIELDS = frozenset({"stage", "matchResult", "auditEvents", "version", "updatedAt"})
+#: ``retryAvailable`` is no stored fact: only a read adds it, so the decision's
+#: receipt never has it, and it follows the case's job and the reader's grant.
+INTAKE_DECISION_FIELDS = frozenset(
+    {"stage", "matchResult", "auditEvents", "version", "updatedAt", "retryAvailable"}
+)
 #: Listing fields the run compares but the receipt never keeps. The flag says
 #: that ``mask_listing`` withheld the URL, as ``mask_intake`` does on the intake.
 INTAKE_LISTING_SOURCE_FIELDS = (
