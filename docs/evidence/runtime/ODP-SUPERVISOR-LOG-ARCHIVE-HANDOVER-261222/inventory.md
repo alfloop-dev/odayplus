@@ -1,40 +1,70 @@
 # 舊版執行目錄活動記錄封存盤點
 
-- 本卡：`ODP-SUPERVISOR-LOG-ARCHIVE-HANDOVER-261222-DEV`，負責人 Claude，獨審 Claude2
 - 接回原卡：`ODP-SUPERVISOR-LOG-ARCHIVE-HANDOVER-261222`，對應其驗收第 1 項（先唯讀盤點）
-- 執行時間：2026-12-22T19:06:29Z 至 19:07:16Z；依獨審意見補查連結與線索：19:27:02Z
-- 現役版本：`e4d8c52d165eab13688e57c76ccfda57d2b9dd8e`；本分支起點：`713d84b345`
-- 範圍：只新增本文件。未改程式、設定、服務或現場記錄。
+- 本次：`ODP-SUPERVISOR-LOG-ARCHIVE-HANDOVER-261222-DEV-2`，負責人 Claude，獨審 Antigravity2
+- 本次執行時間：2026-12-24T23:57:00Z 至 23:58:49Z；候選版本查核：2026-12-25T00:01:29Z 至 00:01:33Z
+- 現役版本：`374675f0725af8f1dbdddc30cdeadb8b2ad448c0`；本分支起點：`441fef2f7d`
+- 前次：`ODP-SUPERVISOR-LOG-ARCHIVE-HANDOVER-261222-DEV`，2026-12-22T19:06:29Z 至 19:07:16Z，PR #2051。前次輸出見 `git show 6c5c030872:<本檔路徑>`
+- 範圍：只修改本文件。未改程式、設定、服務或現場記錄，也未改 #1950 的分支。
 
 ## 結論
 
-1. **現存的舊目錄沒有漏接的封存檔。** 72 個執行目錄中 43 個仍在，都沒有 `.orchestrator/logs/activity-log-archive`，也沒有 `.gz`、`.rotating` 殘檔或相關連結。
-2. **沒有找到「新版讀不到，而看板仍在使用」的記錄。** 看板程式只讀現用的 `ai-activity-log.jsonl`，不讀任何 `.gz`。
-3. **有 16 筆事件只留在 6 個舊目錄的本地 `ai-activity-log.jsonl`。** 看板目前不使用它們，涉及的卡片都不在現行看板上。
-4. **共用記錄本身缺一段：2026-08-27T01:54:02Z 至 08-29T04:43:02Z，約 51 小時。** 原因未知，是否與封存交接有關也未知。在現存的執行目錄中找不到這段內容，也無法排除封存已隨不存在的目錄遺失。
-5. **29 個目錄已不存在，內容標為未知。**
+1. **現存的執行目錄沒有漏接的封存檔。** 73 個執行目錄中 44 個仍在，都沒有 `.orchestrator/logs/activity-log-archive`，也沒有 `.gz`、`.rotating` 殘檔或相關連結。
+2. **沒有找到「新版讀不到，而看板仍在使用」的記錄。** 現役版本與 #1950 候選都只讀共用的 `ai-activity-log.jsonl`，不讀任何封存。
+3. **#1950 候選 `b6e73e1c` 合併後不會開始讀取封存。** 它與現役版本的記錄讀取、輪替程式相同，因此沒有「它要讀卻讀不到」的執行目錄封存。
+4. **有 16 筆事件只留在 6 個舊目錄的本地 `ai-activity-log.jsonl`，與前次相同。** 涉及的卡片都不在現行看板上。
+5. **共用記錄本身缺一段：2026-08-27T01:54:02Z 至 08-29T04:43:02Z，約 51 小時。** 原因仍未知，是否與封存交接有關也未知。在現存的執行目錄中找不到這段內容，也無法排除封存已隨不存在的目錄遺失。
+6. **29 個目錄已不存在，內容仍標為未知。**
 
-建議：原卡可用本證據結案，不加換版程式。理由只有兩點：看板不讀 `.gz`，而且沒有找到看板仍在使用的缺漏記錄。這不代表過去的換版從未遺失封存，第 4 項仍是未知。是否另外保存那 16 筆，由原卡或 Supervisor 決定。
+給原卡的建議：不加換版程式，並可解除對 `ODP-SUPERVISOR-REVIEW-RECOVERY-261214` 的相依，因為候選不讀封存，它是否合併都不影響上述結果。這不代表過去的換版從未遺失封存，第 5、6 項仍是未知。是否另外保存那 16 筆，由原卡或 Supervisor 決定。
+
+第 3 項只對 `b6e73e1c` 成立。#1950 若再更新，需重跑「候選版本查核」。
+
+## 與 12/22 結果的差異
+
+| 項目 | 12/22 | 本次 |
+|---|---|---|
+| 執行目錄 | 72 個，43 個仍在，29 個不存在 | 73 個，44 個仍在，29 個不存在 |
+| 執行目錄內的封存、殘檔、相關連結 | 無 | 無 |
+| 共用封存 | 52 份 | 54 份，原 52 份雜湊不變 |
+| 銜接點 | 52 個，1 個不同 | 54 個，仍是同 1 個不同 |
+| 只在舊目錄的事件 | 16 筆 | 同樣 16 筆，檔案雜湊不變 |
+| 51 小時缺口與 41 張卡 | 未知 | 未變，仍未知 |
+| 輪替常數 | 71 個版本相同 | 72 個版本相同 |
+| 設定檔覆寫 50 MiB 門檻 | 40 份皆無 | 42 份皆無 |
+
+### 2026-12-22T19:07:16Z 之後新增的執行目錄
+
+只有 1 個：
+
+| 目錄 | 分支建立 | 事件 | 封存目錄 | 本地獨有事件 |
+|---|---|---|---|---|
+| `/home/lupin/oday-plus-supervisor-runtime-374675f0725a`（現役） | 2026-12-24T17:27:12Z | 125 筆，17:35:22Z 至 23:56:25Z | 不存在 | 0 筆（本地 7 筆皆為版本庫內建） |
+
+- 前次的現役目錄 `e4d8c52d165e` 已換下。它的封存目錄同樣不存在，本地獨有事件為 0 筆。
+- 新增的 2 份共用封存是 `2026-12-23T1104Z` 與 `2026-12-24T2343Z`，都由 `ai_status.py` 的 5 MiB 輪替產生，且與前後銜接。
+- 其餘舊目錄的「列出項目數」增加 1 或 3，全部是 12/24 產生的 `__pycache__/*.pyc`，不是記錄或封存。
+- 輸出 B、C 中沒有時間的 4 個分支次序不固定，屬程式排序的並列情形，不是差異。
 
 ## 兩處封存不是同一份記錄
 
 | 位置 | 寫入程式 | 觸發門檻 | 現場狀態 |
 |---|---|---|---|
-| `<看板根目錄>/archive/logs/ai-activity-log.jsonl-*.gz` | `scripts/ai_status.py:2113` `maybe_rotate_activity_log` | 5 MiB，保留最後 1000 筆 | 52 份 |
+| `<看板根目錄>/archive/logs/ai-activity-log.jsonl-*.gz` | `scripts/ai_status.py:2113` `maybe_rotate_activity_log` | 5 MiB，保留最後 1000 筆 | 54 份 |
 | `<執行目錄>/.orchestrator/logs/activity-log-archive/*.jsonl.gz` | `.orchestrator/common.py:1345` `_rotate_activity_log_if_needed` | 50 MiB，整檔移走 | 現存目錄皆無 |
 
 - 兩支程式輪替同一個現用記錄，但寫到不同位置。行號以現役版本為準。
-- 盤點到的 71 個版本，輪替常數完全相同（輸出 C）。
-- 現存 40 份設定檔都沒有覆寫 50 MiB 門檻。
-- 52 份封存解壓後為 5,242,965 至 6,618,861 位元組。在這 52 份封存與現用記錄涵蓋的期間，5 MiB 的輪替每次都先發生，記錄未接近 50 MiB。缺口期間的記錄大小未知。
-- `common.py` 的 `ROOT` 由檔案實際位置算出。43 個現存目錄的實際 `ROOT` 都等於自身路徑，沒有連結轉向。
-- `/home/lupin/oday-plus-supervisor-runtime-current` 是連結，指向 `/home/lupin/oday-plus-supervisor-runtime-e4d8c52d165e`，也就是現役目錄；`readlink -f` 的結果相同（2026-12-22T19:27:02Z 查核）。它不是另一個執行目錄，所以不計入 72 個。
+- 盤點到的 72 個版本，輪替常數完全相同（輸出 C）。
+- 現存 42 份設定檔都沒有覆寫 50 MiB 門檻。
+- 54 份封存解壓後為 5,242,965 至 6,618,861 位元組。在這 54 份封存與現用記錄涵蓋的期間，5 MiB 的輪替每次都先發生，記錄未接近 50 MiB。缺口期間的記錄大小未知。
+- `common.py` 的 `ROOT` 由檔案實際位置算出。44 個現存目錄的實際 `ROOT` 都等於自身路徑，沒有連結轉向。
+- `/home/lupin/oday-plus-supervisor-runtime-current` 是連結，`readlink -f` 的結果是 `/home/lupin/oday-plus-supervisor-runtime-374675f0725a`，也就是現役目錄（2026-12-24T23:58:50Z 查核）。它不是另一個執行目錄，所以不計入 73 個。
 
 ## 如何確認沒有其他輪替
 
 `ai_status.py` 輪替後會留下最後 1000 筆，所以下一份封存的開頭應與前一份的結尾逐位元組相同。`common.py` 則會移走整個檔案，這個銜接就會斷。
 
-52 份封存加上現用記錄共有 52 個銜接點，51 個相同，1 個不同（即結論第 4 項）。第一份封存從版本庫內建的 2026-06-27 種子事件開始。
+54 份封存加上現用記錄共有 54 個銜接點，53 個相同，1 個不同（即結論第 5 項）。第一份封存從版本庫內建的 2026-06-27 種子事件開始。
 
 ### 缺少的 51 小時
 
@@ -49,17 +79,113 @@
 
 - 看板版本庫有分支 `rescue/canonical-dev-pre-recovery-20260828T0428Z`，指向 `7c96d2fe1a82`。名稱顯示看板目錄當時可能做過復原，時間落在缺口內。
 - 缺口後最早帶有執行目錄 `log_path` 的事件（2026-08-29T16:28:45Z 起，輸出 B）指向 `/tmp/odayplus-canonical-origin-dev-20260828T0428Z`，時間標記與上述分支相同。該目錄已不在。
-- 獨審 Claude2 另查過各 ref、reflog、stash 內的 `ai-activity-log.jsonl` 與 docs-site 鏡像：4 個大型 blob 都只涵蓋 2026-12-10 至 12-12，沒有缺口內容。這項是審查者的結果，本卡未重跑。
+- 前次獨審 Claude2 另查過各 ref、reflog、stash 內的 `ai-activity-log.jsonl` 與 docs-site 鏡像：4 個大型 blob 都只涵蓋 2026-12-10 至 12-12，沒有缺口內容。這項是審查者的結果，本卡未重跑。
 
 ## 看板實際讀取什麼
 
-現役版本中，下列位置都只讀現用記錄，搜尋不到讀取 `.gz` 封存的程式：
+現役版本與 #1950 候選 `b6e73e1c7c1d173d9845824f9be7aa177874c380` 的讀取點一一對應，全部只讀現用記錄：
 
-- `.orchestrator/common.py:1697`：任務簡報的近期事件，從檔尾往回最多讀 16 MiB
-- `scripts/ai_status.py:1379`：`load_logs`
-- `scripts/ai_status.py:6353`：網頁鏡像，只取檔尾
+| 用途 | 現役 `374675f0` | 候選 `b6e73e1c` | 讀取範圍 |
+|---|---|---|---|
+| 任務簡報的近期事件 | `.orchestrator/common.py:1697` | `.orchestrator/common.py:1707` | 現用記錄，從檔尾往回最多 16 MiB |
+| `load_logs` 本體 | `scripts/ai_status.py:1386` | `scripts/ai_status.py:2968` | 現用記錄全檔 |
+| 產生 `current-work.md` | `scripts/ai_status.py:6384` | `scripts/ai_status.py:8006` | 經 `load_logs` |
+| 移除證據基準的稽核 | `scripts/ai_status.py:7022` | `scripts/ai_status.py:8761` | 經 `load_logs(strict=True)` |
+| 改派時判斷舊交接 | `scripts/ai_status.py:8234` | `scripts/ai_status.py:9996` | 經 `load_logs` |
+| 網頁鏡像 | `scripts/ai_status.py:6353` | `scripts/ai_status.py:7975` | 現用記錄，只取檔尾 |
 
-現用記錄目前最早一筆是 2026-12-22T01:30:21Z。那 16 筆最晚是 2026-11-23，就算當時寫進共用記錄，現在也已輪替出去，看板同樣讀不到。
+候選中提到封存的程式只負責寫入：
+
+- `.orchestrator/common.py:1362-1376`：寫到執行目錄的 `activity-log-archive`
+- `scripts/ai_status.py:3713-3730`：寫到看板根目錄的 `archive/logs`
+- `scripts/orchestrator/rollout_supervisor_runtime.py`：沒有任何活動記錄或封存的讀寫，換版時也不交接封存
+
+候選的 `load_logs`、`maybe_rotate_activity_log`、`append_log` 與現役版本逐字相同；`common.py` 只多了停用設定鍵的處理。#1950 較早的提交曾有讀取舊封存的程式，已由 `a8fbe967e3` 移除，不在候選內。
+
+候選仍保留 `common.py` 的 50 MiB 輪替，寫入位置也未改。目前 5 MiB 的輪替會先發生；若日後不再如此，封存仍可能留在執行目錄。
+
+### 候選版本查核
+
+```bash
+C=b6e73e1c7c1d173d9845824f9be7aa177874c380
+B=374675f0725af8f1dbdddc30cdeadb8b2ad448c0
+P='gzip|\.gz|\.rotating|activity-log-archive|ACTIVITY_LOG_ARCHIVE_SUBDIR|archive" / "logs"|"activity_log"|LOG_FILE|load_logs\('
+for f in .orchestrator/common.py scripts/ai_status.py scripts/orchestrator/rollout_supervisor_runtime.py; do
+  echo "== $f 命中 $(git show $C:$f | grep -cE "$P")"; git show $C:$f | grep -nE "$P"
+done
+echo "== 候選相對現役版本新增的非測試程式行"
+git diff $(git merge-base $B $C) $C -- .orchestrator scripts ':!*test_*' | grep -E '^\+' | grep -cE "$P"
+echo "== 全部非測試 Python/Shell 中的封存用語"
+git grep -nE 'gzip\.|activity-log-archive|archive" / "logs"|jsonl\.gz|\.rotating' $C -- .orchestrator scripts delivery_toolchain ':!*test_*' | cut -d: -f2-
+```
+
+```text
+== .orchestrator/common.py 命中 10
+4:import gzip
+1343:ACTIVITY_LOG_ARCHIVE_SUBDIR = Path(".orchestrator") / "logs" / "activity-log-archive"
+1362:    archive_dir = ROOT / ACTIVITY_LOG_ARCHIVE_SUBDIR
+1365:    archive_path = archive_dir / f"{log_path.stem}-{stamp}.jsonl.gz"
+1368:        archive_path = archive_dir / f"{log_path.stem}-{stamp}-{counter}.jsonl.gz"
+1370:    rotating_path = log_path.with_suffix(log_path.suffix + ".rotating")
+1376:        with rotating_path.open("rb") as src, gzip.open(archive_path, "wb") as dst:
+1391:    log_path = config_path(config, "activity_log")
+1615:    for key in ("status_file", "current_work", "activity_log", "dashboard"):
+1707:        path = config_path(config, "activity_log")
+== scripts/ai_status.py 命中 18
+5:import gzip
+115:LOG_FILE = STATUS_ROOT / "ai-activity-log.jsonl"
+2960:def load_logs(*, strict: bool = False) -> list[dict[str, Any]]:
+2961:    if not LOG_FILE.exists():
+2968:        raw_lines = LOG_FILE.read_text(encoding="utf-8").splitlines()
+3027:                "activity_log": str(LOG_FILE),
+3698:    Returns the gzipped archive path on rotation, None when no rotation happened.
+3702:    log_path = path if path is not None else LOG_FILE
+3713:    archive_dir = log_path.parent / "archive" / "logs"
+3719:    archive_path = archive_dir / f"{log_path.name}-{timestamp}.gz"
+3730:        with gzip.open(archive_path, "wb") as dst:
+3745:    with LOG_FILE.open("a", encoding="utf-8") as handle:
+7959:        LOG_FILE,
+7975:        if source == LOG_FILE:
+8006:    logs = load_logs()
+8761:        log_entries = load_logs(strict=True)
+9996:            logs = load_logs()
+13597:        ("canonical log", LOG_FILE),
+== scripts/orchestrator/rollout_supervisor_runtime.py 命中 0
+== 候選相對現役版本新增的非測試程式行
+0
+== 全部非測試 Python/Shell 中的封存用語
+.orchestrator/common.py:1343:ACTIVITY_LOG_ARCHIVE_SUBDIR = Path(".orchestrator") / "logs" / "activity-log-archive"
+.orchestrator/common.py:1365:    archive_path = archive_dir / f"{log_path.stem}-{stamp}.jsonl.gz"
+.orchestrator/common.py:1368:        archive_path = archive_dir / f"{log_path.stem}-{stamp}-{counter}.jsonl.gz"
+.orchestrator/common.py:1370:    rotating_path = log_path.with_suffix(log_path.suffix + ".rotating")
+.orchestrator/common.py:1376:        with rotating_path.open("rb") as src, gzip.open(archive_path, "wb") as dst:
+scripts/ai_status.py:3713:    archive_dir = log_path.parent / "archive" / "logs"
+scripts/ai_status.py:3730:        with gzip.open(archive_path, "wb") as dst:
+```
+
+### 看板未結交接所需的事件
+
+改派時會用現用記錄證明未結的交接。查核時看板有 12 張卡、3 筆未結交接，所需事件都在現用記錄內。這是當時的狀態，重跑時卡號會不同。執行方式：`python3 -I handoff.py /home/lupin/odayplus`。
+
+```python
+import json, sys
+B = sys.argv[1]
+d = json.load(open(f"{B}/ai-status.json"))
+rows = [json.loads(l) for l in open(f"{B}/ai-activity-log.jsonl")]
+seen = {(e.get("task_id"), e.get("ts")) for e in rows}
+opened = [h for h in d.get("handoffs", []) if h.get("status") != "done"]
+print("看板卡片", len(d["tasks"]), "未結交接", len(opened), "現用記錄最早", rows[0]["ts"])
+for h in opened: print(h["task_id"], h["created_at"], "事件在現用記錄:", (h["task_id"], h["created_at"]) in seen)
+```
+
+```text
+看板卡片 12 未結交接 3 現用記錄最早 2026-12-24T18:56:02Z
+DEV-FIX-12E2AFB1B00D44E3 2026-12-24T22:39:24Z 事件在現用記錄: True
+ODP-P10-REMOTE-VISUAL-APPROVAL-001-DEV-9 2026-12-24T23:35:12Z 事件在現用記錄: True
+ODP-INTAKE-MIGRATION-CUTOVER-RETIRE-261221-DEV-7 2026-12-24T23:38:33Z 事件在現用記錄: True
+```
+
+現用記錄最早一筆是 2026-12-24T18:56:02Z。那 16 筆最晚是 2026-11-23，就算當時寫進共用記錄，現在也已輪替出去，兩個版本同樣讀不到。
 
 ## 只在舊目錄的 16 筆事件
 
@@ -78,10 +204,10 @@
 
 沒有單一的換版清單，因此合併兩種紀錄，並未掃描紀錄以外的目錄：
 
-- `runtime-live-*` 分支：由 `rollout_supervisor_runtime.py` 建立，共 68 個
+- `runtime-live-*` 分支：由 `rollout_supervisor_runtime.py` 建立，共 69 個
 - 共用記錄內事件的 `log_path`：當時實際執行的 `ROOT`
 
-合計 72 個：70 個版本目錄、看板根目錄，以及一個 `/tmp` 下的暫時目錄。
+合計 73 個：71 個版本目錄、看板根目錄，以及一個 `/tmp` 下的暫時目錄。
 
 ## 限制
 
@@ -287,7 +413,7 @@ print("## end", now())
 ## 完整輸出
 
 ```text
-## start 2026-12-22T19:06:29Z script_sha256 bc621f9d4d680317ca59564a37b04bec9e38ad9f6335d68862225cc5e0c808cd python 3.12.3
+## start 2026-12-24T23:57:00Z script_sha256 bc621f9d4d680317ca59564a37b04bec9e38ad9f6335d68862225cc5e0c808cd python 3.12.3
 
 ## A 共用看板記錄 (檔名|gz大小|gz sha256|解壓大小|解壓 sha256|筆數|無法解析|最早|最晚|與前一份尾端1000筆相同)
 ai-activity-log.jsonl-2026-08-20T2048Z.gz|404399|f0431c32604a4c1a6b5a46ab596b42374153714e0c3bf76795fc83dce8fd8786|5259052|cb555a2201302dd60ee4f349426537562129631bbd893de7a18b1695f1759108|10027|0|2026-06-27T05:29:06Z|2026-08-20T20:48:14Z|第一份
@@ -342,17 +468,19 @@ ai-activity-log.jsonl-2026-12-16T1627Z.gz|537235|1d0366c1031e817a021ef3524a5cc04
 ai-activity-log.jsonl-2026-12-19T2346Z.gz|356183|f104e758bec5c572ac0412d3e665e2ec953cb2e9e92bb9887900864528288c77|5243243|5922addd583c613f695e4234edde32758ecde11e771f5f81fa5f63cdeaea82e7|10530|0|2026-12-16T12:34:17Z|2026-12-19T23:46:02Z|True
 ai-activity-log.jsonl-2026-12-21T0826Z.gz|669225|31bd6b25f1c21ef21d40399f37de63f6b97b9052f65ad5ad6c6908dddd9f4baa|5242965|9403d842c448624cfc1e2178e99578b0fe61afc61bba205311fcedc123d754f7|6600|0|2026-12-19T15:05:36Z|2026-12-21T08:26:23Z|True
 ai-activity-log.jsonl-2026-12-22T0732Z.gz|821662|c7a7e747233bff6bcdda48bb12b26882f5a76fdcd46023595c0f21a767b2767b|5258133|cf906aae5f8f655bfc7ebf8604a2f5c262264cf731efa071312a70842ca5790a|5553|0|2026-12-21T03:14:54Z|2026-12-22T07:32:43Z|True
-ai-activity-log.jsonl|-|50f885bafd0750d36ca538d378101e63ef6e002449f0726b2f9261f865cc3293|3150263|50f885bafd0750d36ca538d378101e63ef6e002449f0726b2f9261f865cc3293|3521|0|2026-12-22T01:30:21Z|2026-12-22T19:06:28Z|True
-去重後筆數 368678 卡號數 1161
+ai-activity-log.jsonl-2026-12-23T1104Z.gz|726517|ee087de480d3a09bb0be8c0356cfa64b09db3e3492a85358153da7c4d96dddb5|5243695|ed8af54b41ca23a16312286d5dcf94dca57eee525e5ac5d6fdbd17d586c54a13|6088|0|2026-12-22T01:30:21Z|2026-12-23T11:04:11Z|True
+ai-activity-log.jsonl-2026-12-24T2343Z.gz|741286|f082ee5f2b91399a3549cc4b75cbbc7e7813f53d82e61d292400cdbdbba2b8ea|5244013|23a2ee2adf3d6675ba9a94575a06cc648cb3215fbac4d164b44137ee32cd8988|6567|0|2026-12-23T04:48:14Z|2026-12-24T23:42:58Z|True
+ai-activity-log.jsonl|-|16c710588e04e81330b64190ac93bc680bb89af193b59fbfc3426dd0119bc52d|1045827|16c710588e04e81330b64190ac93bc680bb89af193b59fbfc3426dd0119bc52d|1081|0|2026-12-24T18:56:02Z|2026-12-24T23:56:51Z|True
+去重後筆數 376893 卡號數 1207
 前後兩份不銜接的區間 [('2026-08-27T01:54:02Z', '2026-08-29T04:43:02Z')]
 2026-08-20 起間隔超過 60 分鐘 [('2026-08-27T01:54:02Z', '2026-08-29T04:43:02Z', 3049), ('2026-09-07T13:26:43Z', '2026-09-07T14:52:38Z', 86), ('2026-09-08T22:21:08Z', '2026-09-08T23:21:18Z', 60), ('2026-09-11T05:29:56Z', '2026-09-11T06:30:12Z', 60), ('2026-09-11T06:30:12Z', '2026-09-11T07:30:40Z', 60), ('2026-09-11T07:30:40Z', '2026-09-11T08:31:01Z', 60), ('2026-09-11T08:31:01Z', '2026-09-11T09:31:27Z', 60), ('2026-09-11T09:31:27Z', '2026-09-11T10:31:46Z', 60), ('2026-09-12T11:03:46Z', '2026-09-12T12:10:48Z', 67), ('2026-09-12T12:10:48Z', '2026-09-12T13:14:28Z', 64), ('2026-09-12T22:14:12Z', '2026-09-12T23:15:25Z', 61), ('2026-09-13T01:31:21Z', '2026-09-13T02:38:25Z', 67), ('2026-09-13T02:38:25Z', '2026-09-13T03:38:49Z', 60), ('2026-09-13T04:31:04Z', '2026-09-13T05:41:10Z', 70), ('2026-11-24T23:30:30Z', '2026-11-25T01:01:03Z', 91), ('2026-12-03T05:23:01Z', '2026-12-03T06:41:02Z', 78)]
 
 ## B 執行目錄 (路徑|版本|紀錄來源|分支建立|事件數|首筆|末筆|目錄|實際 ROOT|封存目錄|命中|列出項目數|讀取失敗|本地活動記錄: 筆數/內建檔以外/其中看板沒有)
+/home/lupin/oday-plus-supervisor-runtime-a31301a59f75|a31301a59f75af61b78b7095ff75df3c60ac4fb1|分支|-|0|-|-|實體目錄|同路徑|不存在|無|214|無|7/0/0
+/home/lupin/oday-plus-supervisor-runtime-dae3b0cc7dd8|dae3b0cc7dd8c58afe55e1a11859d88d88b19ee6|分支|-|0|-|-|不存在|-|未知|未知|0|無|-
 /home/lupin/oday-plus-supervisor-runtime-9840082623c7|9840082623c7f4c570ca1fcc1f3c39dbebf02f58|分支|-|0|-|-|不存在|-|未知|未知|0|無|-
 /home/lupin/oday-plus-supervisor-runtime-57da84e8c097|57da84e8c09746c4297cabf7121db70a6840b5c7|分支|-|0|-|-|不存在|-|未知|未知|0|無|-
-/home/lupin/oday-plus-supervisor-runtime-dae3b0cc7dd8|dae3b0cc7dd8c58afe55e1a11859d88d88b19ee6|分支|-|0|-|-|不存在|-|未知|未知|0|無|-
-/home/lupin/oday-plus-supervisor-runtime-a31301a59f75|a31301a59f75af61b78b7095ff75df3c60ac4fb1|分支|-|0|-|-|實體目錄|同路徑|不存在|無|213|無|7/0/0
-/home/lupin/odayplus|-|事件|-|1499|2026-08-17T13:20:00Z|2026-12-22T16:14:17Z|實體目錄|同路徑|不存在|無|1443|無|-
+/home/lupin/odayplus|-|事件|-|1501|2026-08-17T13:20:00Z|2026-12-24T17:27:25Z|實體目錄|同路徑|不存在|無|1447|無|-
 /home/lupin/oday-plus-supervisor-runtime-c045f5f992a5|c045f5f992a550046fc1082deb0b4fd077348b94|分支+事件|-|85|2026-08-22T15:52:27Z|2026-08-23T05:38:10Z|不存在|-|未知|未知|0|無|-
 /home/lupin/oday-plus-supervisor-runtime-74404172b9e4|74404172b9e4b60cbc1adfb2e43a6999ce020a6a|分支+事件|-|45|2026-08-23T05:59:11Z|2026-08-23T14:44:34Z|不存在|-|未知|未知|0|無|-
 /home/lupin/oday-plus-supervisor-runtime-33d506310b17|33d506310b17d650c17ceecfa45bd8938ef15119|分支+事件|-|24|2026-08-23T14:52:29Z|2026-08-23T18:25:07Z|不存在|-|未知|未知|0|無|-
@@ -370,60 +498,61 @@ ai-activity-log.jsonl|-|50f885bafd0750d36ca538d378101e63ef6e002449f0726b2f9261f8
 /home/lupin/oday-plus-supervisor-runtime-6dee9bfd811d|6dee9bfd811d32a30979010bcba1b6ae0998138b|分支+事件|-|42|2026-09-04T12:54:23Z|2026-09-05T01:46:54Z|不存在|-|未知|未知|0|無|-
 /home/lupin/oday-plus-supervisor-runtime-04e1572f802a|04e1572f802a54c2646ba678fe2975226dfbd7c4|分支+事件|-|89|2026-09-05T03:31:09Z|2026-09-06T02:16:55Z|不存在|-|未知|未知|0|無|-
 /home/lupin/oday-plus-supervisor-runtime-62dfc845925e|62dfc845925ed1b90bf06c0cbb490a0b82ed9b3a|分支+事件|-|21|2026-09-06T02:21:41Z|2026-09-06T03:17:34Z|不存在|-|未知|未知|0|無|-
-/home/lupin/oday-plus-supervisor-runtime-ba58ed672396|ba58ed6723960244d567c5314bfc200ffdf7bae8|分支+事件|-|18|2026-09-06T03:29:55Z|2026-09-06T05:58:06Z|實體目錄|同路徑|不存在|無|219|無|8/1/1
+/home/lupin/oday-plus-supervisor-runtime-ba58ed672396|ba58ed6723960244d567c5314bfc200ffdf7bae8|分支+事件|-|18|2026-09-06T03:29:55Z|2026-09-06T05:58:06Z|實體目錄|同路徑|不存在|無|220|無|8/1/1
 /home/lupin/oday-plus-supervisor-runtime-64f3b2399442|64f3b2399442e8cd7531284d1e7a3e33bcc3ca9a|分支+事件|-|556|2026-09-06T06:08:05Z|2026-09-07T05:15:59Z|不存在|-|未知|未知|0|無|-
-/home/lupin/oday-plus-supervisor-runtime-19167c10b8c6|19167c10b8c6978fb4aea934bc6a668dc926b74e|分支+事件|-|9|2026-09-07T13:17:35Z|2026-09-07T15:54:29Z|實體目錄|同路徑|不存在|無|216|無|18/11/11
+/home/lupin/oday-plus-supervisor-runtime-19167c10b8c6|19167c10b8c6978fb4aea934bc6a668dc926b74e|分支+事件|-|9|2026-09-07T13:17:35Z|2026-09-07T15:54:29Z|實體目錄|同路徑|不存在|無|217|無|18/11/11
 /home/lupin/oday-plus-supervisor-runtime-0a8befbfc0a2|bbddc6d036ec4cc7a2995a1f4322b9a777f3a9a1|分支+事件|-|34|2026-09-07T15:59:37Z|2026-09-08T06:05:16Z|不存在|-|未知|未知|0|無|-
 /home/lupin/oday-plus-supervisor-runtime-367fa6aa7e86|367fa6aa7e8627762ff33ea35b57b25a9d5d1b14|分支+事件|-|36|2026-09-08T07:03:29Z|2026-09-08T15:04:01Z|不存在|-|未知|未知|0|無|-
 /home/lupin/oday-plus-supervisor-runtime-9048161e058b|9048161e058becff5a53593a773d3c42238213fb|分支+事件|-|69|2026-09-08T15:21:40Z|2026-09-08T20:35:46Z|不存在|-|未知|未知|0|無|-
 /home/lupin/oday-plus-supervisor-runtime-ef76cf6d295c|ef76cf6d295ce7a8a470fe6e5f0eab20a0439169|分支+事件|-|112|2026-09-08T22:08:41Z|2026-09-09T16:18:18Z|不存在|-|未知|未知|0|無|-
 /home/lupin/oday-plus-supervisor-runtime-50581b3b180a|50581b3b180aedaf76fbe4aaffb3bf7e2d120050|分支+事件|-|112|2026-09-09T16:29:12Z|2026-09-10T16:37:42Z|不存在|-|未知|未知|0|無|-
-/home/lupin/oday-plus-supervisor-runtime-b66d18130f3b|b66d18130f3bac78cf5af32b1c7000933e5d931d|分支+事件|-|564|2026-09-10T16:48:26Z|2026-09-13T15:40:28Z|實體目錄|同路徑|不存在|無|776|無|8/1/1
+/home/lupin/oday-plus-supervisor-runtime-b66d18130f3b|b66d18130f3bac78cf5af32b1c7000933e5d931d|分支+事件|-|564|2026-09-10T16:48:26Z|2026-09-13T15:40:28Z|實體目錄|同路徑|不存在|無|777|無|8/1/1
 /home/lupin/oday-plus-supervisor-runtime-8beb382949f0|8beb382949f05b36d2f94353827ab20fbe24e46d|分支+事件|-|177|2026-09-13T16:00:52Z|2026-09-16T01:38:02Z|不存在|-|未知|未知|0|無|-
 /home/lupin/oday-plus-supervisor-runtime-803f3aa9dbf5|803f3aa9dbf5d8fe74879d0dd4512d03cf75d4f5|分支+事件|2026-09-16T09:07:06+00:00|56|2026-09-16T14:54:58Z|2026-09-18T02:53:33Z|不存在|-|未知|未知|0|無|-
 /home/lupin/oday-plus-supervisor-runtime-b095935e079f|b095935e079f518dcdbb3fe94db899cd76d89710|分支+事件|2026-09-18T11:27:08+00:00|165|2026-09-19T14:10:01Z|2026-09-20T02:24:27Z|不存在|-|未知|未知|0|無|-
-/home/lupin/oday-plus-supervisor-runtime-213cdd17a026|213cdd17a0261b87def427115cb31cf61c9a237a|事件|-|273|2026-09-20T02:36:20Z|2026-09-23T14:32:32Z|實體目錄|同路徑|不存在|無|511|無|7/0/0
-/home/lupin/oday-plus-supervisor-runtime-43d2fe8ca8e0|43d2fe8ca8e04b35a5049802169a01a5bc958678|分支+事件|2026-09-23T14:35:00+00:00|584|2026-09-23T14:39:42Z|2026-09-27T05:43:08Z|實體目錄|同路徑|不存在|無|744|無|7/0/0
-/home/lupin/oday-plus-supervisor-runtime-af923aa58d33|af923aa58d33da4971e09f6e87ea2d1a026f6580|分支+事件|2026-09-27T08:15:33+00:00|117|2026-09-27T08:20:48Z|2026-09-29T15:43:30Z|實體目錄|同路徑|不存在|無|368|無|7/0/0
-/home/lupin/oday-plus-supervisor-runtime-a631b8c793b2|a631b8c793b27842f28f54f663a33b4af49ee824|分支+事件|2026-09-30T00:12:39+00:00|78|2026-09-30T00:31:50Z|2026-10-02T16:29:37Z|實體目錄|同路徑|不存在|無|292|無|7/0/0
-/home/lupin/oday-plus-supervisor-runtime-6140d0ef633c|6140d0ef633cbf94522c171d9927103ab200257f|分支+事件|2026-10-02T16:30:58+00:00|94|2026-10-02T16:41:56Z|2026-10-03T14:46:05Z|實體目錄|同路徑|不存在|無|312|無|8/1/1
-/home/lupin/oday-plus-supervisor-runtime-66665090a9a3|66665090a9a329877e1a88d80883a8eca1818f09|事件|-|78|2026-10-03T14:59:47Z|2026-10-04T12:59:46Z|實體目錄|同路徑|不存在|無|278|無|7/0/0
-/home/lupin/oday-plus-supervisor-runtime-fb131cfd85dd|fb131cfd85ddbcaee6b74ba8d51fea17aac1a259|分支+事件|2026-10-04T13:00:48+00:00|344|2026-10-04T13:05:27Z|2026-10-15T01:34:16Z|實體目錄|同路徑|不存在|無|562|無|7/0/0
-/home/lupin/oday-plus-supervisor-runtime-c0c8c8226aca|c0c8c8226acaab3cbe8bb76e79f01e5e6694abb3|分支+事件|2026-10-15T01:48:16+00:00|497|2026-10-15T01:52:49Z|2026-10-25T21:57:41Z|實體目錄|同路徑|不存在|無|842|無|8/1/1
-/home/lupin/oday-plus-supervisor-runtime-f0bda65fe5b0|f0bda65fe5b085f4c890daae5f09e8d45f65e43b|分支+事件|2026-10-25T22:01:03+00:00|6|2026-10-25T22:05:21Z|2026-10-25T22:40:01Z|實體目錄|同路徑|不存在|無|213|無|7/0/0
-/home/lupin/oday-plus-supervisor-runtime-f92559a12d5b|f92559a12d5bc98e72cb0a70b5e9722ae1f2e7b3|分支+事件|2026-10-25T22:54:43+00:00|282|2026-10-25T22:57:39Z|2026-11-03T14:29:55Z|實體目錄|同路徑|不存在|無|633|無|7/0/0
-/home/lupin/oday-plus-supervisor-runtime-239d13450453|239d13450453202c9a62e67a6108ce59ff2ac58c|分支+事件|2026-11-03T14:46:51+00:00|25|2026-11-04T01:00:08Z|2026-11-06T04:50:13Z|實體目錄|同路徑|不存在|無|239|無|7/0/0
-/home/lupin/oday-plus-supervisor-runtime-c4f5771ff3e0|c4f5771ff3e047dd4c0983d52ed92ed5a65579ba|分支+事件|2026-11-06T11:20:33+00:00|21|2026-11-06T12:19:28Z|2026-11-07T07:28:33Z|實體目錄|同路徑|不存在|無|235|無|7/0/0
-/home/lupin/oday-plus-supervisor-runtime-435ca68ba14b|435ca68ba14b041f19c182c67b550fd36332cccb|分支+事件|2026-11-07T07:27:55+00:00|35|2026-11-07T07:32:17Z|2026-11-07T09:22:20Z|實體目錄|同路徑|不存在|無|195|無|7/0/0
-/home/lupin/oday-plus-supervisor-runtime-e14e8b33a88f|e14e8b33a88fb41717469d50bfbbf4581477cf69|分支+事件|2026-11-07T09:22:05+00:00|22|2026-11-07T09:35:52Z|2026-11-07T12:34:18Z|實體目錄|同路徑|不存在|無|221|無|7/0/0
-/home/lupin/oday-plus-supervisor-runtime-28881624b834|28881624b834fd711e98b29726497107485b0961|分支+事件|2026-11-07T12:38:37+00:00|390|2026-11-07T13:14:56Z|2026-11-13T05:30:16Z|實體目錄|同路徑|不存在|無|609|無|7/0/0
-/home/lupin/oday-plus-supervisor-runtime-3edcb471b156|3edcb471b156197367f3dc240c7415042f291185|分支+事件|2026-11-13T06:48:39+00:00|12|2026-11-13T07:06:44Z|2026-11-13T10:21:45Z|實體目錄|同路徑|不存在|無|225|無|7/0/0
-/home/lupin/oday-plus-supervisor-runtime-502898d3fc63|502898d3fc636cb32fa03bcbd9290b22203c68e1|分支+事件|2026-11-13T10:27:28+00:00|279|2026-11-13T10:39:05Z|2026-11-22T12:31:56Z|實體目錄|同路徑|不存在|無|620|無|7/0/0
-/home/lupin/oday-plus-supervisor-runtime-0dd5a3b43d44|0dd5a3b43d440833036b5136659578eb8471ae98|分支+事件|2026-11-22T12:33:58+00:00|66|2026-11-22T12:34:18Z|2026-11-23T13:43:53Z|實體目錄|同路徑|不存在|無|304|無|8/1/1
-/home/lupin/oday-plus-supervisor-runtime-d3fbac2bc830|d3fbac2bc830285475635e9fc7403eee159471eb|分支+事件|2026-11-23T14:35:26+00:00|393|2026-11-23T14:41:14Z|2026-11-24T08:14:41Z|實體目錄|同路徑|不存在|無|626|無|7/0/0
-/home/lupin/oday-plus-supervisor-runtime-8e5020a29bad|8e5020a29bad92300cce2fe7262e496fb31370b5|分支+事件|2026-11-24T08:17:02+00:00|373|2026-11-24T08:23:09Z|2026-12-02T05:05:34Z|實體目錄|同路徑|不存在|無|691|無|7/0/0
-/home/lupin/oday-plus-supervisor-runtime-995e41fb0ee9|995e41fb0ee90f663b458d5552f1a0cde8c57f29|分支+事件|2026-12-02T06:06:33+00:00|571|2026-12-02T07:25:55Z|2026-12-12T05:20:43Z|實體目錄|同路徑|不存在|無|983|無|7/0/0
-/home/lupin/oday-plus-supervisor-runtime-38c20080af09|38c20080af0910f7fc4571f93c3041235c61a3b6|分支+事件|2026-12-12T05:23:23+00:00|6|2026-12-12T05:27:40Z|2026-12-12T05:44:51Z|實體目錄|同路徑|不存在|無|179|無|7/0/0
-/home/lupin/oday-plus-supervisor-runtime-8a87d15798ea|8a87d15798eacdbfe22690f5b2a3eef260e9ab75|分支+事件|2026-12-12T05:52:32+00:00|7|2026-12-12T06:54:59Z|2026-12-12T11:34:26Z|實體目錄|同路徑|不存在|無|215|無|7/0/0
-/home/lupin/oday-plus-supervisor-runtime-e87b814085c2|e87b814085c2428cdd2306dfb8d39b534b451518|分支+事件|2026-12-12T11:52:15+00:00|6|2026-12-12T11:56:26Z|2026-12-12T12:48:48Z|實體目錄|同路徑|不存在|無|177|無|7/0/0
-/home/lupin/oday-plus-supervisor-runtime-56f859d4c638|56f859d4c638e9059b8950362440b49492458af0|分支+事件|2026-12-12T12:52:08+00:00|49|2026-12-12T13:26:15Z|2026-12-12T19:24:17Z|實體目錄|同路徑|不存在|無|237|無|7/0/0
-/home/lupin/oday-plus-supervisor-runtime-a4fc5a9365e1|a4fc5a9365e1da07bbb948523c98b8cc5effc9bc|分支+事件|2026-12-12T19:25:08+00:00|51|2026-12-12T19:32:03Z|2026-12-13T01:25:09Z|實體目錄|同路徑|不存在|無|275|無|7/0/0
-/home/lupin/oday-plus-supervisor-runtime-69eef24c4158|69eef24c4158b4e06b04a3d1b7eb9c212f72269f|分支+事件|2026-12-13T01:58:51+00:00|101|2026-12-13T02:02:43Z|2026-12-14T02:06:33Z|實體目錄|同路徑|不存在|無|330|無|7/0/0
-/home/lupin/oday-plus-supervisor-runtime-ca9025f9bf26|ca9025f9bf260e425388a106322a136e8ff8125b|分支+事件|2026-12-14T02:07:13+00:00|188|2026-12-14T02:09:51Z|2026-12-14T12:00:50Z|實體目錄|同路徑|不存在|無|376|無|7/0/0
-/home/lupin/oday-plus-supervisor-runtime-baa326580ee7|baa326580ee7f0f94516288109b99fc2acba3ecb|分支+事件|2026-12-14T12:06:18+00:00|764|2026-12-14T12:11:38Z|2026-12-16T14:06:41Z|實體目錄|同路徑|不存在|無|985|無|7/0/0
-/home/lupin/oday-plus-supervisor-runtime-ccb32ded0eb3|ccb32ded0eb30579b79775b3b348883c7e6206ab|分支+事件|2026-12-16T14:14:31+00:00|6|2026-12-16T14:19:15Z|2026-12-16T14:21:18Z|實體目錄|同路徑|不存在|無|208|無|7/0/0
-/home/lupin/oday-plus-supervisor-runtime-8b6b33a4e0b2|8b6b33a4e0b23d138a59e371eb82ec0929ed5288|分支+事件|2026-12-16T14:23:52+00:00|54|2026-12-16T15:01:26Z|2026-12-18T21:29:41Z|實體目錄|同路徑|不存在|無|275|無|7/0/0
-/home/lupin/oday-plus-supervisor-runtime-12a60e908f2c|12a60e908f2cd2db1ca421a062eb572e6eef794e|分支+事件|2026-12-18T22:40:45+00:00|22|2026-12-19T23:44:41Z|2026-12-20T02:17:03Z|實體目錄|同路徑|不存在|無|229|無|7/0/0
-/home/lupin/oday-plus-supervisor-runtime-0fc104797403|0fc104797403ce65dcccdd057d67f69689f1ae32|分支+事件|2026-12-20T02:33:04+00:00|40|2026-12-20T02:37:17Z|2026-12-20T11:42:31Z|實體目錄|同路徑|不存在|無|251|無|7/0/0
-/home/lupin/oday-plus-supervisor-runtime-1e1a353a11ed|1e1a353a11ed363c81ba49dbb0f7ba8f0b1ea69b|分支+事件|2026-12-20T11:58:42+00:00|329|2026-12-20T12:04:58Z|2026-12-21T15:01:49Z|實體目錄|同路徑|不存在|無|530|無|7/0/0
-/home/lupin/oday-plus-supervisor-runtime-9bae299388c8|9bae299388c8f3b3a7827be72a225082f80bd662|分支+事件|2026-12-21T15:09:27+00:00|19|2026-12-21T15:20:10Z|2026-12-21T16:02:42Z|實體目錄|同路徑|不存在|無|244|無|7/0/0
-/home/lupin/oday-plus-supervisor-runtime-855e9ed02352|855e9ed0235249d32f3210237ead7a553d38923e|分支+事件|2026-12-21T16:17:03+00:00|262|2026-12-21T16:28:09Z|2026-12-22T15:31:07Z|實體目錄|同路徑|不存在|無|466|無|7/0/0
-/home/lupin/oday-plus-supervisor-runtime-8707ca19a98b|8707ca19a98ba6b8e25c376810aa0163bc7e76d0|分支+事件|2026-12-22T15:33:34+00:00|10|2026-12-22T15:39:54Z|2026-12-22T16:11:11Z|實體目錄|同路徑|不存在|無|188|無|7/0/0
-/home/lupin/oday-plus-supervisor-runtime-e4d8c52d165e|e4d8c52d165eab13688e57c76ccfda57d2b9dd8e|分支+事件|2026-12-22T16:14:06+00:00|42|2026-12-22T16:20:01Z|2026-12-22T19:06:28Z|實體目錄|同路徑|不存在|無|234|無|7/0/0
+/home/lupin/oday-plus-supervisor-runtime-213cdd17a026|213cdd17a0261b87def427115cb31cf61c9a237a|事件|-|273|2026-09-20T02:36:20Z|2026-09-23T14:32:32Z|實體目錄|同路徑|不存在|無|512|無|7/0/0
+/home/lupin/oday-plus-supervisor-runtime-43d2fe8ca8e0|43d2fe8ca8e04b35a5049802169a01a5bc958678|分支+事件|2026-09-23T14:35:00+00:00|584|2026-09-23T14:39:42Z|2026-09-27T05:43:08Z|實體目錄|同路徑|不存在|無|745|無|7/0/0
+/home/lupin/oday-plus-supervisor-runtime-af923aa58d33|af923aa58d33da4971e09f6e87ea2d1a026f6580|分支+事件|2026-09-27T08:15:33+00:00|117|2026-09-27T08:20:48Z|2026-09-29T15:43:30Z|實體目錄|同路徑|不存在|無|369|無|7/0/0
+/home/lupin/oday-plus-supervisor-runtime-a631b8c793b2|a631b8c793b27842f28f54f663a33b4af49ee824|分支+事件|2026-09-30T00:12:39+00:00|78|2026-09-30T00:31:50Z|2026-10-02T16:29:37Z|實體目錄|同路徑|不存在|無|293|無|7/0/0
+/home/lupin/oday-plus-supervisor-runtime-6140d0ef633c|6140d0ef633cbf94522c171d9927103ab200257f|分支+事件|2026-10-02T16:30:58+00:00|94|2026-10-02T16:41:56Z|2026-10-03T14:46:05Z|實體目錄|同路徑|不存在|無|313|無|8/1/1
+/home/lupin/oday-plus-supervisor-runtime-66665090a9a3|66665090a9a329877e1a88d80883a8eca1818f09|事件|-|78|2026-10-03T14:59:47Z|2026-10-04T12:59:46Z|實體目錄|同路徑|不存在|無|279|無|7/0/0
+/home/lupin/oday-plus-supervisor-runtime-fb131cfd85dd|fb131cfd85ddbcaee6b74ba8d51fea17aac1a259|分支+事件|2026-10-04T13:00:48+00:00|344|2026-10-04T13:05:27Z|2026-10-15T01:34:16Z|實體目錄|同路徑|不存在|無|563|無|7/0/0
+/home/lupin/oday-plus-supervisor-runtime-c0c8c8226aca|c0c8c8226acaab3cbe8bb76e79f01e5e6694abb3|分支+事件|2026-10-15T01:48:16+00:00|497|2026-10-15T01:52:49Z|2026-10-25T21:57:41Z|實體目錄|同路徑|不存在|無|843|無|8/1/1
+/home/lupin/oday-plus-supervisor-runtime-f0bda65fe5b0|f0bda65fe5b085f4c890daae5f09e8d45f65e43b|分支+事件|2026-10-25T22:01:03+00:00|6|2026-10-25T22:05:21Z|2026-10-25T22:40:01Z|實體目錄|同路徑|不存在|無|214|無|7/0/0
+/home/lupin/oday-plus-supervisor-runtime-f92559a12d5b|f92559a12d5bc98e72cb0a70b5e9722ae1f2e7b3|分支+事件|2026-10-25T22:54:43+00:00|282|2026-10-25T22:57:39Z|2026-11-03T14:29:55Z|實體目錄|同路徑|不存在|無|634|無|7/0/0
+/home/lupin/oday-plus-supervisor-runtime-239d13450453|239d13450453202c9a62e67a6108ce59ff2ac58c|分支+事件|2026-11-03T14:46:51+00:00|25|2026-11-04T01:00:08Z|2026-11-06T04:50:13Z|實體目錄|同路徑|不存在|無|240|無|7/0/0
+/home/lupin/oday-plus-supervisor-runtime-c4f5771ff3e0|c4f5771ff3e047dd4c0983d52ed92ed5a65579ba|分支+事件|2026-11-06T11:20:33+00:00|21|2026-11-06T12:19:28Z|2026-11-07T07:28:33Z|實體目錄|同路徑|不存在|無|236|無|7/0/0
+/home/lupin/oday-plus-supervisor-runtime-435ca68ba14b|435ca68ba14b041f19c182c67b550fd36332cccb|分支+事件|2026-11-07T07:27:55+00:00|35|2026-11-07T07:32:17Z|2026-11-07T09:22:20Z|實體目錄|同路徑|不存在|無|198|無|7/0/0
+/home/lupin/oday-plus-supervisor-runtime-e14e8b33a88f|e14e8b33a88fb41717469d50bfbbf4581477cf69|分支+事件|2026-11-07T09:22:05+00:00|22|2026-11-07T09:35:52Z|2026-11-07T12:34:18Z|實體目錄|同路徑|不存在|無|222|無|7/0/0
+/home/lupin/oday-plus-supervisor-runtime-28881624b834|28881624b834fd711e98b29726497107485b0961|分支+事件|2026-11-07T12:38:37+00:00|390|2026-11-07T13:14:56Z|2026-11-13T05:30:16Z|實體目錄|同路徑|不存在|無|610|無|7/0/0
+/home/lupin/oday-plus-supervisor-runtime-3edcb471b156|3edcb471b156197367f3dc240c7415042f291185|分支+事件|2026-11-13T06:48:39+00:00|12|2026-11-13T07:06:44Z|2026-11-13T10:21:45Z|實體目錄|同路徑|不存在|無|226|無|7/0/0
+/home/lupin/oday-plus-supervisor-runtime-502898d3fc63|502898d3fc636cb32fa03bcbd9290b22203c68e1|分支+事件|2026-11-13T10:27:28+00:00|279|2026-11-13T10:39:05Z|2026-11-22T12:31:56Z|實體目錄|同路徑|不存在|無|621|無|7/0/0
+/home/lupin/oday-plus-supervisor-runtime-0dd5a3b43d44|0dd5a3b43d440833036b5136659578eb8471ae98|分支+事件|2026-11-22T12:33:58+00:00|66|2026-11-22T12:34:18Z|2026-11-23T13:43:53Z|實體目錄|同路徑|不存在|無|305|無|8/1/1
+/home/lupin/oday-plus-supervisor-runtime-d3fbac2bc830|d3fbac2bc830285475635e9fc7403eee159471eb|分支+事件|2026-11-23T14:35:26+00:00|393|2026-11-23T14:41:14Z|2026-11-24T08:14:41Z|實體目錄|同路徑|不存在|無|627|無|7/0/0
+/home/lupin/oday-plus-supervisor-runtime-8e5020a29bad|8e5020a29bad92300cce2fe7262e496fb31370b5|分支+事件|2026-11-24T08:17:02+00:00|373|2026-11-24T08:23:09Z|2026-12-02T05:05:34Z|實體目錄|同路徑|不存在|無|692|無|7/0/0
+/home/lupin/oday-plus-supervisor-runtime-995e41fb0ee9|995e41fb0ee90f663b458d5552f1a0cde8c57f29|分支+事件|2026-12-02T06:06:33+00:00|571|2026-12-02T07:25:55Z|2026-12-12T05:20:43Z|實體目錄|同路徑|不存在|無|984|無|7/0/0
+/home/lupin/oday-plus-supervisor-runtime-38c20080af09|38c20080af0910f7fc4571f93c3041235c61a3b6|分支+事件|2026-12-12T05:23:23+00:00|6|2026-12-12T05:27:40Z|2026-12-12T05:44:51Z|實體目錄|同路徑|不存在|無|182|無|7/0/0
+/home/lupin/oday-plus-supervisor-runtime-8a87d15798ea|8a87d15798eacdbfe22690f5b2a3eef260e9ab75|分支+事件|2026-12-12T05:52:32+00:00|7|2026-12-12T06:54:59Z|2026-12-12T11:34:26Z|實體目錄|同路徑|不存在|無|216|無|7/0/0
+/home/lupin/oday-plus-supervisor-runtime-e87b814085c2|e87b814085c2428cdd2306dfb8d39b534b451518|分支+事件|2026-12-12T11:52:15+00:00|6|2026-12-12T11:56:26Z|2026-12-12T12:48:48Z|實體目錄|同路徑|不存在|無|180|無|7/0/0
+/home/lupin/oday-plus-supervisor-runtime-56f859d4c638|56f859d4c638e9059b8950362440b49492458af0|分支+事件|2026-12-12T12:52:08+00:00|49|2026-12-12T13:26:15Z|2026-12-12T19:24:17Z|實體目錄|同路徑|不存在|無|240|無|7/0/0
+/home/lupin/oday-plus-supervisor-runtime-a4fc5a9365e1|a4fc5a9365e1da07bbb948523c98b8cc5effc9bc|分支+事件|2026-12-12T19:25:08+00:00|51|2026-12-12T19:32:03Z|2026-12-13T01:25:09Z|實體目錄|同路徑|不存在|無|276|無|7/0/0
+/home/lupin/oday-plus-supervisor-runtime-69eef24c4158|69eef24c4158b4e06b04a3d1b7eb9c212f72269f|分支+事件|2026-12-13T01:58:51+00:00|101|2026-12-13T02:02:43Z|2026-12-14T02:06:33Z|實體目錄|同路徑|不存在|無|331|無|7/0/0
+/home/lupin/oday-plus-supervisor-runtime-ca9025f9bf26|ca9025f9bf260e425388a106322a136e8ff8125b|分支+事件|2026-12-14T02:07:13+00:00|188|2026-12-14T02:09:51Z|2026-12-14T12:00:50Z|實體目錄|同路徑|不存在|無|379|無|7/0/0
+/home/lupin/oday-plus-supervisor-runtime-baa326580ee7|baa326580ee7f0f94516288109b99fc2acba3ecb|分支+事件|2026-12-14T12:06:18+00:00|764|2026-12-14T12:11:38Z|2026-12-16T14:06:41Z|實體目錄|同路徑|不存在|無|986|無|7/0/0
+/home/lupin/oday-plus-supervisor-runtime-ccb32ded0eb3|ccb32ded0eb30579b79775b3b348883c7e6206ab|分支+事件|2026-12-16T14:14:31+00:00|6|2026-12-16T14:19:15Z|2026-12-16T14:21:18Z|實體目錄|同路徑|不存在|無|209|無|7/0/0
+/home/lupin/oday-plus-supervisor-runtime-8b6b33a4e0b2|8b6b33a4e0b23d138a59e371eb82ec0929ed5288|分支+事件|2026-12-16T14:23:52+00:00|54|2026-12-16T15:01:26Z|2026-12-18T21:29:41Z|實體目錄|同路徑|不存在|無|276|無|7/0/0
+/home/lupin/oday-plus-supervisor-runtime-12a60e908f2c|12a60e908f2cd2db1ca421a062eb572e6eef794e|分支+事件|2026-12-18T22:40:45+00:00|22|2026-12-19T23:44:41Z|2026-12-20T02:17:03Z|實體目錄|同路徑|不存在|無|230|無|7/0/0
+/home/lupin/oday-plus-supervisor-runtime-0fc104797403|0fc104797403ce65dcccdd057d67f69689f1ae32|分支+事件|2026-12-20T02:33:04+00:00|40|2026-12-20T02:37:17Z|2026-12-20T11:42:31Z|實體目錄|同路徑|不存在|無|252|無|7/0/0
+/home/lupin/oday-plus-supervisor-runtime-1e1a353a11ed|1e1a353a11ed363c81ba49dbb0f7ba8f0b1ea69b|分支+事件|2026-12-20T11:58:42+00:00|329|2026-12-20T12:04:58Z|2026-12-21T15:01:49Z|實體目錄|同路徑|不存在|無|531|無|7/0/0
+/home/lupin/oday-plus-supervisor-runtime-9bae299388c8|9bae299388c8f3b3a7827be72a225082f80bd662|分支+事件|2026-12-21T15:09:27+00:00|19|2026-12-21T15:20:10Z|2026-12-21T16:02:42Z|實體目錄|同路徑|不存在|無|245|無|7/0/0
+/home/lupin/oday-plus-supervisor-runtime-855e9ed02352|855e9ed0235249d32f3210237ead7a553d38923e|分支+事件|2026-12-21T16:17:03+00:00|262|2026-12-21T16:28:09Z|2026-12-22T15:31:07Z|實體目錄|同路徑|不存在|無|467|無|7/0/0
+/home/lupin/oday-plus-supervisor-runtime-8707ca19a98b|8707ca19a98ba6b8e25c376810aa0163bc7e76d0|分支+事件|2026-12-22T15:33:34+00:00|10|2026-12-22T15:39:54Z|2026-12-22T16:11:11Z|實體目錄|同路徑|不存在|無|191|無|7/0/0
+/home/lupin/oday-plus-supervisor-runtime-e4d8c52d165e|e4d8c52d165eab13688e57c76ccfda57d2b9dd8e|分支+事件|2026-12-22T16:14:06+00:00|313|2026-12-22T16:20:01Z|2026-12-24T17:08:15Z|實體目錄|同路徑|不存在|無|577|無|7/0/0
+/home/lupin/oday-plus-supervisor-runtime-374675f0725a|374675f0725af8f1dbdddc30cdeadb8b2ad448c0|分支+事件|2026-12-24T17:27:12+00:00|125|2026-12-24T17:35:22Z|2026-12-24T23:56:25Z|實體目錄|同路徑|不存在|無|300|無|7/0/0
 
 ## C 輪替程式依版本分組 (common 目錄|common 門檻|common ROOT|ai_status 門檻|ai_status 保留筆數|ai_status 目錄|版本數|版本)
-Path(".orchestrator") / "logs" / "activity-log-archive"|50 * 1024 * 1024|ROOT / ACTIVITY_LOG_ARCHIVE_SUBDIR|int(os.environ.get("AI_STATUS_LOG_ROTATE_MAX_BYTES", str(5 * 1024 * 1024)))|int(os.environ.get("AI_STATUS_LOG_ROTATE_KEEP_LINES", "1000"))|log_path.parent / "archive" / "logs"|71|9840082623c7,57da84e8c097,dae3b0cc7dd8,a31301a59f75,c045f5f992a5,74404172b9e4,33d506310b17,5fffc84e147f,0dc5cebc90cf,8c72b54a9fb2,fe698e88d916,8e98e998868d,6d55a2207266,e74becd8cfe6,4b1dce35bb42,d38506a4ae75,9ed831d242e5,6dee9bfd811d,04e1572f802a,62dfc845925e,ba58ed672396,64f3b2399442,19167c10b8c6,bbddc6d036ec,0a8befbfc0a2,367fa6aa7e86,9048161e058b,ef76cf6d295c,50581b3b180a,b66d18130f3b,8beb382949f0,803f3aa9dbf5,b095935e079f,213cdd17a026,43d2fe8ca8e0,af923aa58d33,a631b8c793b2,6140d0ef633c,66665090a9a3,fb131cfd85dd,c0c8c8226aca,f0bda65fe5b0,f92559a12d5b,239d13450453,c4f5771ff3e0,435ca68ba14b,e14e8b33a88f,28881624b834,3edcb471b156,502898d3fc63,0dd5a3b43d44,d3fbac2bc830,8e5020a29bad,995e41fb0ee9,38c20080af09,8a87d15798ea,e87b814085c2,56f859d4c638,a4fc5a9365e1,69eef24c4158,ca9025f9bf26,baa326580ee7,ccb32ded0eb3,8b6b33a4e0b2,12a60e908f2c,0fc104797403,1e1a353a11ed,9bae299388c8,855e9ed02352,8707ca19a98b,e4d8c52d165e
-設定檔 40 份，含 activity_log_rotate_bytes 者 0
+Path(".orchestrator") / "logs" / "activity-log-archive"|50 * 1024 * 1024|ROOT / ACTIVITY_LOG_ARCHIVE_SUBDIR|int(os.environ.get("AI_STATUS_LOG_ROTATE_MAX_BYTES", str(5 * 1024 * 1024)))|int(os.environ.get("AI_STATUS_LOG_ROTATE_KEEP_LINES", "1000"))|log_path.parent / "archive" / "logs"|72|a31301a59f75,dae3b0cc7dd8,9840082623c7,57da84e8c097,c045f5f992a5,74404172b9e4,33d506310b17,5fffc84e147f,0dc5cebc90cf,8c72b54a9fb2,fe698e88d916,8e98e998868d,6d55a2207266,e74becd8cfe6,d38506a4ae75,4b1dce35bb42,9ed831d242e5,6dee9bfd811d,04e1572f802a,62dfc845925e,ba58ed672396,64f3b2399442,19167c10b8c6,bbddc6d036ec,0a8befbfc0a2,367fa6aa7e86,9048161e058b,ef76cf6d295c,50581b3b180a,b66d18130f3b,8beb382949f0,803f3aa9dbf5,b095935e079f,213cdd17a026,43d2fe8ca8e0,af923aa58d33,a631b8c793b2,6140d0ef633c,66665090a9a3,fb131cfd85dd,c0c8c8226aca,f0bda65fe5b0,f92559a12d5b,239d13450453,c4f5771ff3e0,435ca68ba14b,e14e8b33a88f,28881624b834,3edcb471b156,502898d3fc63,0dd5a3b43d44,d3fbac2bc830,8e5020a29bad,995e41fb0ee9,38c20080af09,8a87d15798ea,e87b814085c2,56f859d4c638,a4fc5a9365e1,69eef24c4158,ca9025f9bf26,baa326580ee7,ccb32ded0eb3,8b6b33a4e0b2,12a60e908f2c,0fc104797403,1e1a353a11ed,9bae299388c8,855e9ed02352,8707ca19a98b,e4d8c52d165e,374675f0725a
+設定檔 42 份，含 activity_log_rotate_bytes 者 0
 
 ## E 只存在舊目錄本地活動記錄的事件 (目錄|檔案 sha256|時間|類型|卡號|卡片現況)
 ba58ed672396|3e73b3f4e22252b002f53d93b00395c4a6a2278e8323c23065c6595f4d73d19e|2026-09-06T03:34:30Z|worker_worktree_allocated|ODP-DRIFT-DEP-REMOVE-002|已封存:done
@@ -488,9 +617,9 @@ ORCH-REVIEW-CHURN-DEFERRED-REASSIGN-001|執行記錄|看板與卡片封存皆無
 ORCH-SIDECAR-ID-BOUND-001|執行記錄|看板與卡片封存皆無
 
 ## D 盤點後
-gz 雜湊不變 True 52 份
+gz 雜湊不變 True 54 份
 舊目錄本地記錄雜湊不變 True 6 份
-現用記錄前 3150263 位元組不變 True
+現用記錄前 1045827 位元組不變 True
 新增 gz 無
-## end 2026-12-22T19:07:16Z
+## end 2026-12-24T23:58:49Z
 ```
