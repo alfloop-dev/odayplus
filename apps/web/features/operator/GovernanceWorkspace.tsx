@@ -596,11 +596,7 @@ export function GovernanceWorkspace({
         by: pkg.by,
       })),
     );
-    setSelectedApprovalId((current) =>
-      viewStateRef.current?.approvalId ?? (apiApprovals.some((approval) => approval.id === current)
-        ? current
-        : apiApprovals[0]?.id ?? ""),
-    );
+    setSelectedApprovalId((current) => approvalIdAfterRefresh(current, apiApprovals, viewStateRef.current?.approvalId));
     setApiActive(true);
     if (inspection === "seed") {
       setApiLoadState(fixturesAllowed ? "fixture" : "seed");
@@ -625,11 +621,7 @@ export function GovernanceWorkspace({
     externalApprovalsSeen.current = externalApprovalsSeen.current || Boolean(approvals);
     const nextApprovals = approvals ?? [];
     setLocalApprovals(nextApprovals);
-    setSelectedApprovalId((current) =>
-      viewStateRef.current?.approvalId ?? (nextApprovals.some((approval) => approval.id === current)
-        ? current
-        : nextApprovals[0]?.id ?? ""),
-    );
+    setSelectedApprovalId((current) => approvalIdAfterRefresh(current, nextApprovals, viewStateRef.current?.approvalId));
   }, [approvals, apiActive]);
 
   useEffect(() => {
@@ -681,13 +673,21 @@ export function GovernanceWorkspace({
     setReasonEntry({ approvalId:selectedApproval?.id ?? "", value });
   }
 
+  // The URL state is applied when it changes, not when the rows behind it are
+  // read again: a refresh must leave the user's own view alone. A change that
+  // arrives during a decision stays unapplied until the decision settles.
+  const viewStateKey = viewState
+    ? JSON.stringify([viewState.tab, viewState.approvalId, viewState.evidenceId, viewState.auditCategory])
+    : null;
+  const appliedViewStateKey = useRef<string | null>(null);
   useEffect(() => {
-    if (!viewState || decisionRunning) return;
+    if (!viewState || decisionRunning || appliedViewStateKey.current === viewStateKey) return;
+    appliedViewStateKey.current = viewStateKey;
     setActiveTab(viewState.tab);
     setSelectedApprovalId(viewState.approvalId ?? localApprovals[0]?.id ?? "");
     setSelectedEvidenceId(viewState.evidenceId ?? "");
     setAuditCategory(viewState.auditCategory);
-  }, [viewState?.tab, viewState?.approvalId, viewState?.evidenceId, viewState?.auditCategory, decisionRunning, localApprovals]);
+  }, [viewStateKey, decisionRunning]);
 
   useEffect(() => { setReasonError(""); setLastAction(""); }, [selectedApproval?.id]);
 
@@ -2128,6 +2128,12 @@ function moduleClass(value: unknown) {
           ? styles.moduleStore
           : styles.moduleGovern;
   return `${styles.moduleBadge} ${tone}`;
+}
+
+/** A still-present selection wins; a requested record that is out of scope is never replaced by another one. */
+function approvalIdAfterRefresh(current: string, approvals: GovernanceApproval[], requested?: string | null) {
+  if (approvals.some((approval) => approval.id === current)) return current;
+  return requested ?? approvals[0]?.id ?? "";
 }
 
 function auditCategoryLabel(value: unknown) {
