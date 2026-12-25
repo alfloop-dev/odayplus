@@ -1634,12 +1634,14 @@ RELEASE_SHA_INPUT = "${{ inputs.release_sha }}"
 # Nothing but this exact equality may run before the proof, so no extra read or
 # command can touch a denied body and no weakened comparison can pass.
 IDENTITY_ASSERTIONS = {
-    # Auto proves its trusted checkout equals inputs.release_sha; cleanup validates
-    # an older retained release with the workflow commit it checked out.
+    # Auto and cleanup validate with the workflow commit they checked out: auto may
+    # release a commit dev has moved past (automatic_dev preflight proves the
+    # ancestry), cleanup an older retained release.
     ("deploy-dev.yml", "release_phase"): (
         "Assert exact release SHA is checked out",
         "set -euo pipefail\n" + _head_equality_script("POLICY_SHA", "the phase policy commit"),
-        "POLICY_SHA", "${{ inputs.phase == 'cleanup' && github.sha || inputs.release_sha }}", "step",
+        "POLICY_SHA",
+        "${{ (inputs.phase == 'auto' || inputs.phase == 'cleanup') && github.sha || inputs.release_sha }}", "step",
     ),
     ("deploy-dev.yml", "build"): (
         "Assert exact release SHA is checked out",

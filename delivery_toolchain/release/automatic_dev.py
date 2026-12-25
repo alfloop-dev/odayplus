@@ -114,7 +114,20 @@ def api(path: str, **kwargs: Any) -> Any:
     return github(f"repos/{repository()}/{path}", **kwargs)
 
 
-def context_errors(env: dict[str, str], *, candidate: str, target: str) -> list[str]:
+def follows(newer: str, older: str) -> bool:
+    """GitHub proves that ``newer`` is a strict descendant of ``older``.
+
+    Diverged, reversed or unreadable histories are not proof. A failed read
+    refuses in the adapter instead of looking like a negative answer.
+    """
+    if newer == older or not all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (newer, older)):
+        return False
+    return api(f"compare/{older}...{newer}?per_page=1").get("status") == "ahead"
+
+
+def context_errors(env: dict[str, str], *, candidate: str, target: str,
+                   dispatch_follows: bool = False) -> list[str]:
+    """``dispatch_follows``: the dispatch commit is proven to descend from the candidate."""
     errors = []
     repo = env.get("GITHUB_REPOSITORY", "")
     if target != "dev":
@@ -123,20 +136,22 @@ def context_errors(env: dict[str, str], *, candidate: str, target: str) -> list[
         errors.append("Candidate must be an exact SHA.")
     if env.get("GITHUB_EVENT_NAME") != "workflow_dispatch":
         errors.append("Automatic release must use the existing workflow_dispatch path.")
-    if env.get("GITHUB_REF") != "refs/heads/dev" or env.get("GITHUB_SHA") != candidate:
-        errors.append("Release must run the exact dev dispatch commit.")
+    if (env.get("GITHUB_REF") != "refs/heads/dev"
+            or (env.get("GITHUB_SHA") != candidate and not dispatch_follows)):
+        errors.append("Release must be dispatched from dev at the candidate or a later dev commit.")
     if env.get("GITHUB_WORKFLOW_REF") != f"{repo}/{WORKFLOW}@refs/heads/dev":
         errors.append("Unexpected release workflow identity.")
     return errors
 
 
 def ci_errors(run: dict[str, Any], branch: dict[str, Any], *, candidate: str,
-              repo: str) -> list[str]:
+              repo: str, tip_follows: bool = False) -> list[str]:
+    """``tip_follows``: the dev tip is proven to descend from the candidate."""
     errors = []
     if branch.get("protected") is not True:
         errors.append("dev must be a protected branch.")
-    if branch.get("commit", {}).get("sha") != candidate:
-        errors.append("Candidate was superseded; the newer dev CI owns the next release.")
+    if branch.get("commit", {}).get("sha") != candidate and not tip_follows:
+        errors.append("Candidate is not on the dev history.")
     if (run.get("event") != "push" or run.get("head_branch") != "dev"
             or run.get("head_sha") != candidate or run.get("path") != CI_WORKFLOW
             or run.get("repository", {}).get("full_name") != repo
@@ -147,8 +162,14 @@ def ci_errors(run: dict[str, Any], branch: dict[str, Any], *, candidate: str,
     return errors
 
 
-def verify_ci(candidate: str, target: str, run_id: str, *, wait: bool = False) -> None:
-    errors = context_errors(dict(os.environ), candidate=candidate, target=target)
+def verify_ci(candidate: str, target: str, run_id: str, *, wait: bool = False) -> bool:
+    """Refuse unless the exact candidate passed dev push CI and is on dev history.
+
+    Returns whether newer dev commits exist. Such a candidate may still release,
+    but its caller must also prove it is newer than what dev already runs.
+    """
+    errors = context_errors(dict(os.environ), candidate=candidate, target=target,
+                            dispatch_follows=follows(os.environ.get("GITHUB_SHA", ""), candidate))
     if not re.fullmatch(r"[1-9][0-9]*", run_id):
         errors.append("A real triggering CI run id is required.")
     if errors:
@@ -159,9 +180,48 @@ def verify_ci(candidate: str, target: str, run_id: str, *, wait: bool = False) -
         if run.get("status") == "completed" or not wait or attempt == 30:
             break
         time.sleep(2)
-    errors = ci_errors(run, api("branches/dev"), candidate=candidate, repo=repository())
+    branch = api("branches/dev")
+    tip = str(branch.get("commit", {}).get("sha") or "")
+    errors = ci_errors(run, branch, candidate=candidate, repo=repository(),
+                       tip_follows=follows(tip, candidate))
     if errors:
         raise Refused(" ".join(errors))
+    return tip != candidate
+
+
+def refuse_older_than_deployed(candidate: str, previous: tuple[dict[str, Any], dict[str, Any]] | None) -> None:
+    """A candidate behind the dev tip may only move live dev forward."""
+    if previous is None:
+        return
+    deployed = str(previous[0]["candidate_sha"])
+    if deployed != candidate and not follows(candidate, deployed):
+        raise Refused(f"Candidate {candidate} is not newer than the deployed dev release "
+                      f"{deployed}; dev is never moved back or sideways automatically.")
+
+
+def requested_release_covering(candidate: str) -> str | None:
+    """An automatic dev release of the candidate or a newer commit that still stands.
+
+    The deploy lane keeps one running and one pending run, and a new request
+    replaces the pending one. CI can finish out of order, so a late older
+    candidate must not displace a newer pending release. Unfinished requests
+    and the newest successful one decide; failed or cancelled ones do not.
+    """
+    runs = api("actions/workflows/deploy-dev.yml/runs?event=workflow_dispatch"
+               "&per_page=100&page=1").get("workflow_runs", [])
+    succeeded = False
+    for run in runs:
+        title = str(run.get("display_title", "")).split()
+        if (run.get("path") != WORKFLOW or len(title) != 5
+                or title[:4] != ["Runtime", "Release", "dev", "auto"]):
+            continue
+        if run.get("status") == "completed":
+            if succeeded or run.get("conclusion") != "success":
+                continue
+            succeeded = True
+        if title[4] == candidate or follows(title[4], candidate):
+            return title[4]
+    return None
 
 
 def parse_iso(value: str | None) -> datetime:
@@ -722,9 +782,18 @@ def main(argv: list[str] | None = None) -> int:
             branch = api("branches/dev")
             if branch.get("protected") is not True:
                 raise Refused("dev is not protected.")
-            if branch.get("commit", {}).get("sha") != args.candidate:
-                print("Superseded CI; newer dev commit will request its own release.")
-                return 0
+            tip = str(branch.get("commit", {}).get("sha") or "")
+            if tip != args.candidate:
+                # Waiting for an unsuperseded CI starves dev while merges keep
+                # landing, so a verified commit still on dev history releases;
+                # preflight then proves it is newer than the deployed release.
+                if not follows(tip, args.candidate):
+                    raise Refused("Candidate is not on the dev history.")
+                covering = requested_release_covering(args.candidate)
+                if covering:
+                    print(f"No new release: dev release {covering} already covers this commit.")
+                    return 0
+                print(f"dev has moved on to {tip}; releasing this verified commit first.")
             api("actions/workflows/deploy-dev.yml/dispatches", data={"ref": "dev", "inputs": {
                 "phase": "auto", "environment": "dev", "release_sha": args.candidate,
                 "task_id": "ODP-DEV-LIVE-DEPLOY-EXECUTION-001", "release_profile": "dev-admin",
@@ -732,12 +801,19 @@ def main(argv: list[str] | None = None) -> int:
             }})
             print("Dev release requested; this is not a deployment success receipt.")
             return 0
-        verify_ci(args.candidate, args.environment, args.ci_run_id, wait=args.action == "preflight")
+        superseded = verify_ci(args.candidate, args.environment, args.ci_run_id,
+                               wait=args.action == "preflight")
         if args.action == "deploy-check":
+            # A rerun of only this job skips preflight, and a newer release may
+            # have deployed since, so ordering is proven again before mutation.
+            if superseded:
+                refuse_older_than_deployed(args.candidate, previous_deployment())
             return 0
         args.directory.mkdir(parents=True, exist_ok=True)
         if args.action in {"preflight", "recovery"}:
             previous = previous_deployment()
+            if superseded:
+                refuse_older_than_deployed(args.candidate, previous)
             already = previous is not None and previous[0]["candidate_sha"] == args.candidate
             if args.action == "preflight":
                 output(proceed="false" if already else "true")
