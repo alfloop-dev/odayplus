@@ -45,6 +45,8 @@ const READ_ONLY_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 const FORBIDDEN_ROLE = "platform_admin";
 const ENV_USERNAME = "ODP_VISUAL_AUDIT_USERNAME";
 const ENV_PASSWORD = "ODP_VISUAL_AUDIT_PASSWORD";
+export const INTAKE_SOURCE_OPERATOR = "operator";
+export const INTAKE_SOURCE_CANONICAL = "canonical";
 
 // Aligned with delivery_toolchain/e2e/check_live_production_data.py
 const SURROGATE_TOKEN_RE =
@@ -143,6 +145,9 @@ export function verifySlotFinalUrl(expectedRoutePath, baseOrigin, actualUrl, sec
         matches = false;
         break;
       }
+    }
+    if (matches && !expected.searchParams.has("intakeKind") && actual.searchParams.has("intakeKind")) {
+      matches = false;
     }
   }
   if (!matches) {
@@ -591,11 +596,23 @@ async function fetchJsonProbe(requestCtx, url, timeoutMs, secrets) {
   }
 }
 
-function normalizeIntakeCaseId(rawId, baseOrigin) {
+export function buildIntakeCaseEntry(rawId, source, baseOrigin, discoveredVia = "api") {
   if (typeof rawId !== "string") return null;
+  if (source !== INTAKE_SOURCE_OPERATOR && source !== INTAKE_SOURCE_CANONICAL) return null;
   const caseId = rawId.trim();
   if (!caseId || caseId === "new" || caseId.includes("/")) return null;
-  return `${baseOrigin}/intake/${encodeURIComponent(caseId)}`;
+  const encodedId = encodeURIComponent(caseId);
+  const routePath =
+    source === INTAKE_SOURCE_CANONICAL
+      ? `/intake/${encodedId}?intakeKind=canonical`
+      : `/intake/${encodedId}`;
+  return {
+    case_id: caseId,
+    source,
+    route_path: routePath,
+    link: `${baseOrigin}${routePath}`,
+    discovered_via: discoveredVia,
+  };
 }
 
 function isFeatureFlagDisabledResponse(status, body) {
@@ -605,7 +622,7 @@ function isFeatureFlagDisabledResponse(status, body) {
   return body.detail === "FEATURE_FLAG_DISABLED" || body.error?.code === "FEATURE_FLAG_DISABLED";
 }
 
-function normalizeIntakeLink(rawHref, baseOrigin) {
+export function parseDomIntakeLink(rawHref, baseOrigin) {
   if (typeof rawHref !== "string" || !rawHref.trim()) return null;
   let parsed;
   try {
@@ -616,8 +633,35 @@ function normalizeIntakeLink(rawHref, baseOrigin) {
   if (parsed.origin !== baseOrigin) return null;
   const parts = parsed.pathname.split("/").filter(Boolean);
   if (parts.length !== 2 || parts[0] !== "intake") return null;
-  const caseId = decodeURIComponent(parts[1]).trim();
-  return normalizeIntakeCaseId(caseId, baseOrigin);
+  let caseId;
+  try {
+    caseId = decodeURIComponent(parts[1]).trim();
+  } catch {
+    return null;
+  }
+  const kinds = parsed.searchParams.getAll("intakeKind");
+  let source;
+  if (kinds.length === 0) {
+    source = INTAKE_SOURCE_OPERATOR;
+  } else if (kinds.every((val) => val === INTAKE_SOURCE_CANONICAL)) {
+    source = INTAKE_SOURCE_CANONICAL;
+  } else {
+    return null;
+  }
+  return buildIntakeCaseEntry(caseId, source, baseOrigin, "dom");
+}
+
+export function selectPrimaryIntakeCase(cases) {
+  const orderedCases = [...cases].sort((a, b) => {
+    const aRank = a.source === INTAKE_SOURCE_CANONICAL ? 0 : 1;
+    const bRank = b.source === INTAKE_SOURCE_CANONICAL ? 0 : 1;
+    if (aRank !== bRank) return aRank - bRank;
+    return a.link.localeCompare(b.link);
+  });
+  return {
+    orderedCases,
+    selectedCase: orderedCases[0] ?? null,
+  };
 }
 
 async function discoverIntakeCasesFromApis(
@@ -626,11 +670,19 @@ async function discoverIntakeCasesFromApis(
   timeoutMs,
   secrets,
   fixtureScan,
-  discoveredIntakeSet,
+  intakeDiscovery,
 ) {
   const sourcesSpec = [
-    { endpoint: "/api/v1/intakes?page_size=25", allowFeatureFlagDisabled: false },
-    { endpoint: "/api/v1/canonical-intakes?page_size=25", allowFeatureFlagDisabled: true },
+    {
+      source: INTAKE_SOURCE_OPERATOR,
+      endpoint: "/api/v1/intakes?page_size=25",
+      allowFeatureFlagDisabled: false,
+    },
+    {
+      source: INTAKE_SOURCE_CANONICAL,
+      endpoint: "/api/v1/canonical-intakes?page_size=25",
+      allowFeatureFlagDisabled: true,
+    },
   ];
   const sources = [];
   let okCount = 0;
@@ -652,6 +704,7 @@ async function discoverIntakeCasesFromApis(
       okCount += 1;
       const items = probe.body.items;
       sources.push({
+        source: spec.source,
         endpoint: spec.endpoint,
         status: 200,
         duration_ms: probe.durationMs,
@@ -664,14 +717,21 @@ async function discoverIntakeCasesFromApis(
       fixtureScan.hits.push(...scanJsonForFixtureMarkers(probe.body, surfaceKey, secrets));
       for (const item of items) {
         const rawId = item?.intake_id ?? item?.id ?? item?.intakeId;
-        const normalized = normalizeIntakeCaseId(rawId, baseOrigin);
-        if (normalized) discoveredIntakeSet.add(normalized);
+        const entry = buildIntakeCaseEntry(rawId, spec.source, baseOrigin, "api");
+        if (!entry) continue;
+        if (spec.source === INTAKE_SOURCE_CANONICAL) {
+          intakeDiscovery.canonicalApiIds.add(entry.case_id);
+        } else {
+          intakeDiscovery.operatorApiIds.add(entry.case_id);
+        }
+        intakeDiscovery.casesByKey.set(`${entry.source}:${entry.case_id}`, entry);
       }
     } else if (
       spec.allowFeatureFlagDisabled &&
       isFeatureFlagDisabledResponse(probe.status, probe.body)
     ) {
       sources.push({
+        source: spec.source,
         endpoint: spec.endpoint,
         status: probe.status,
         duration_ms: probe.durationMs,
@@ -710,7 +770,12 @@ async function runCapture(opts, username, password) {
     surfaces: [],
     hits: [],
   };
-  const discoveredIntakeSet = new Set();
+  const intakeDiscovery = {
+    casesByKey: new Map(),
+    operatorApiIds: new Set(),
+    canonicalApiIds: new Set(),
+    canonicalDomIds: new Set(),
+  };
   const scannedRoutes = new Set();
   const usedFileNames = new Set();
 
@@ -904,7 +969,7 @@ async function runCapture(opts, username, password) {
       opts.timeoutMs,
       secrets,
       fixtureScan,
-      discoveredIntakeSet,
+      intakeDiscovery,
     );
 
     // Step 5: Persistent page listeners routed to active slot
@@ -1089,13 +1154,35 @@ async function runCapture(opts, username, password) {
 
         if (discoverIntake) {
           scannedRoutes.add(routePath);
+          const registerDomEntry = (entry) => {
+            if (!entry) return;
+            const key = `${entry.source}:${entry.case_id}`;
+            if (entry.source === INTAKE_SOURCE_CANONICAL) {
+              intakeDiscovery.canonicalDomIds.add(entry.case_id);
+              if (!intakeDiscovery.casesByKey.has(key)) {
+                intakeDiscovery.casesByKey.set(key, entry);
+              }
+              if (!intakeDiscovery.operatorApiIds.has(entry.case_id)) {
+                intakeDiscovery.casesByKey.delete(`${INTAKE_SOURCE_OPERATOR}:${entry.case_id}`);
+              }
+              return;
+            }
+            if (
+              (intakeDiscovery.canonicalApiIds.has(entry.case_id) ||
+                intakeDiscovery.canonicalDomIds.has(entry.case_id)) &&
+              !intakeDiscovery.operatorApiIds.has(entry.case_id)
+            ) {
+              return;
+            }
+            if (!intakeDiscovery.casesByKey.has(key)) {
+              intakeDiscovery.casesByKey.set(key, entry);
+            }
+          };
           for (const href of metrics.hrefs) {
-            const normalized = normalizeIntakeLink(href, opts.baseUrl);
-            if (normalized) discoveredIntakeSet.add(normalized);
+            registerDomEntry(parseDomIntakeLink(href, opts.baseUrl));
           }
           for (const caseId of metrics.buttonCaseIds) {
-            const normalized = normalizeIntakeCaseId(caseId, opts.baseUrl);
-            if (normalized) discoveredIntakeSet.add(normalized);
+            registerDomEntry(buildIntakeCaseEntry(caseId, INTAKE_SOURCE_OPERATOR, opts.baseUrl, "dom"));
           }
         }
 
@@ -1155,11 +1242,12 @@ async function runCapture(opts, username, password) {
     }
 
     // If a readable intake case was discovered, capture all required viewports for it
-    const discoveredLinks = [...discoveredIntakeSet].sort();
-    let selectedIntakeRoutePath = null;
-    if (discoveredLinks.length > 0 && contract.data_dependent_routes.includes("/intake/:intakeId")) {
-      const selectedUrl = new URL(discoveredLinks[0]);
-      selectedIntakeRoutePath = selectedUrl.pathname;
+    const { orderedCases, selectedCase } = selectPrimaryIntakeCase([
+      ...intakeDiscovery.casesByKey.values(),
+    ]);
+    const discoveredLinks = orderedCases.map((entry) => entry.link);
+    const selectedIntakeRoutePath = selectedCase ? selectedCase.route_path : null;
+    if (selectedIntakeRoutePath && contract.data_dependent_routes.includes("/intake/:intakeId")) {
       for (const viewportWidth of contract.viewports) {
         await captureSlot(selectedIntakeRoutePath, viewportWidth, false);
       }
@@ -1194,6 +1282,15 @@ async function runCapture(opts, username, password) {
       },
       discovered_intake_case: {
         links: discoveredLinks,
+        cases: orderedCases.map((entry) => ({
+          case_id: entry.case_id,
+          source: entry.source,
+          route_path: entry.route_path,
+          link: entry.link,
+          discovered_via: entry.discovered_via,
+        })),
+        selected_case_id: selectedCase ? selectedCase.case_id : null,
+        selected_source: selectedCase ? selectedCase.source : null,
         selected_route_path: selectedIntakeRoutePath,
         scanned_routes: [...scannedRoutes].sort(),
         sources: intakeDiscoverySources,

@@ -27,7 +27,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import pytest
 from PIL import Image
@@ -81,6 +81,7 @@ class StubConfig:
     release_identity_extra_fields: dict[str, Any] = field(default_factory=dict)
     include_intake_case: bool = False
     intake_case_id: str = "case-synth-101"
+    dom_bare_intake_href_id: str | None = None
     operator_intake_ids: list[str] | None = None
     canonical_intake_ids: list[str] | None = None
     operator_intakes_status: int = 200
@@ -134,6 +135,7 @@ def _render_operator_html(
     fetch_network_scoring: bool,
     include_intake_case: bool,
     intake_case_id: str,
+    dom_bare_intake_href_id: str | None = None,
     overflow_width_px: int | None = None,
     write_probe: tuple[str, str] | None = None,
 ) -> str:
@@ -141,9 +143,53 @@ def _render_operator_html(
     params = parse_qs(parsed.query)
     ws = params.get("ws", ["home"])[0]
     tab = params.get("tab", [""])[0]
+    intake_detail_script = ""
     if parsed.path.startswith("/intake/"):
-        key = f"intake-{parsed.path.split('/')[2]}"
-        heading = f"Intake Case {parsed.path.split('/')[2]}"
+        raw_case_id = unquote(parsed.path.split("/")[2])
+        intake_kind = params.get("intakeKind", [""])[0]
+        key = f"intake-{raw_case_id}"
+        heading = f"Intake Case {raw_case_id}"
+        if intake_kind == "canonical":
+            detail_url = f"/api/v1/canonical-intakes/{quote(raw_case_id, safe='')}"
+            intake_detail_script = f"""
+<script>
+  window.__intakeDetailStatus = "loading";
+  fetch({json.dumps(detail_url)})
+    .then(function(res) {{
+      window.__intakeDetailStatus = String(res.status);
+      var el = document.getElementById("intake-detail-state");
+      if (el) el.textContent = "detail status " + res.status;
+      return res.text();
+    }})
+    .catch(function() {{
+      window.__intakeDetailStatus = "error";
+    }});
+</script>
+"""
+        elif not intake_kind:
+            detail_url = f"/api/v1/intakes/{quote(raw_case_id, safe='')}"
+            intake_detail_script = f"""
+<script>
+  window.__intakeDetailStatus = "loading";
+  fetch({json.dumps(detail_url)})
+    .then(function(res) {{
+      window.__intakeDetailStatus = String(res.status);
+      var el = document.getElementById("intake-detail-state");
+      if (el) el.textContent = "detail status " + res.status;
+      return res.text();
+    }})
+    .catch(function() {{
+      window.__intakeDetailStatus = "error";
+    }});
+</script>
+"""
+        else:
+            intake_detail_script = """
+<script>
+  window.__intakeDetailStatus = "invalid";
+  console.error("invalid intakeKind parameter");
+</script>
+"""
     elif ws == "network" and tab in {"radar", "listings"}:
         key = tab
         heading = "Network Overview"
@@ -162,6 +208,16 @@ def _render_operator_html(
             f'onclick="window.location.assign(\'/intake/{intake_case_id}\')">'
             f"Open case {intake_case_id}</button></div>"
         )
+        if dom_bare_intake_href_id is not None:
+            intake_row_html += (
+                f'<a href="/intake/{quote(dom_bare_intake_href_id, safe="")}">'
+                f"Bare link {dom_bare_intake_href_id}</a>"
+            )
+    intake_detail_html = (
+        '<p id="intake-detail-state">loading detail</p>'
+        if parsed.path.startswith("/intake/")
+        else ""
+    )
     overflow_html = ""
     if overflow_width_px is not None:
         overflow_html = (
@@ -244,11 +300,13 @@ def _render_operator_html(
     <div class="card">
       <div class="swatch"></div>
       <p id="scoring-state">scoring ready</p>
+      {intake_detail_html}
       {intake_row_html}
     </div>
     {overflow_html}
   </main>
   {scoring_script}
+  {intake_detail_script}
   {write_script}
 </body>
 </html>
@@ -408,6 +466,26 @@ def _make_handler(cfg: StubConfig) -> type[BaseHTTPRequestHandler]:
                 )
                 return
 
+            if parsed.path.startswith("/api/v1/intakes/"):
+                case_id = unquote(parsed.path[len("/api/v1/intakes/") :])
+                if not case_id or "/" in case_id:
+                    self._send_json(404, {"detail": "INTAKE_NOT_FOUND"})
+                    return
+                if cfg.operator_intakes_status != 200:
+                    self._send_json(
+                        cfg.operator_intakes_status,
+                        {"detail": "OPERATOR_INTAKES_UNAVAILABLE"},
+                    )
+                    return
+                if case_id in cfg.resolved_operator_intake_ids():
+                    self._send_json(
+                        200,
+                        {"intake_id": case_id, "source": "operator", "status": "open"},
+                    )
+                    return
+                self._send_json(404, {"detail": "INTAKE_NOT_FOUND"})
+                return
+
             if parsed.path == "/api/v1/canonical-intakes":
                 if cfg.canonical_intakes_status != 200:
                     err_body: dict[str, Any] = {
@@ -424,6 +502,26 @@ def _make_handler(cfg: StubConfig) -> type[BaseHTTPRequestHandler]:
                         "next_cursor": None,
                     },
                 )
+                return
+
+            if parsed.path.startswith("/api/v1/canonical-intakes/"):
+                case_id = unquote(parsed.path[len("/api/v1/canonical-intakes/") :])
+                if not case_id or "/" in case_id:
+                    self._send_json(404, {"detail": "CANONICAL_INTAKE_NOT_FOUND"})
+                    return
+                if cfg.canonical_intakes_status != 200:
+                    err_body = {
+                        "detail": cfg.canonical_intakes_detail or "CANONICAL_INTAKES_UNAVAILABLE"
+                    }
+                    self._send_json(cfg.canonical_intakes_status, err_body)
+                    return
+                if case_id in cfg.resolved_canonical_intake_ids():
+                    self._send_json(
+                        200,
+                        {"intake_id": case_id, "source": "canonical", "status": "open"},
+                    )
+                    return
+                self._send_json(404, {"detail": "CANONICAL_INTAKE_NOT_FOUND"})
                 return
 
             if parsed.path == "/api/v1/operator/network-scoring":
@@ -470,6 +568,7 @@ def _make_handler(cfg: StubConfig) -> type[BaseHTTPRequestHandler]:
                     fetch_network_scoring=is_network_tab,
                     include_intake_case=cfg.include_intake_case,
                     intake_case_id=cfg.intake_case_id,
+                    dom_bare_intake_href_id=cfg.dom_bare_intake_href_id,
                     overflow_width_px=overflow_px,
                     write_probe=write_probe,
                 )
@@ -699,6 +798,82 @@ def test_print_contract_matches_gate_without_duplicating_route_list() -> None:
         assert str(width) not in source, f"viewport literal duplicated in capture script: {width}"
 
 
+def test_stub_detail_endpoints_enforce_canonical_vs_operator_separation() -> None:
+    import urllib.error
+    import urllib.request
+
+    cfg = StubConfig(
+        canonical_intake_ids=["case-canon-sep"],
+        operator_intake_ids=["case-op-sep"],
+    )
+    cookie_header = f"{SYNTH_SESSION_COOKIE}={SYNTH_SESSION_TOKEN}"
+    with run_stub_server(cfg) as base_url:
+        def _status(path: str) -> int:
+            req = urllib.request.Request(f"{base_url}{path}", headers={"Cookie": cookie_header})
+            try:
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    return resp.status
+            except urllib.error.HTTPError as exc:
+                return exc.code
+
+        assert _status("/api/v1/intakes/case-canon-sep") == 404
+        assert _status("/api/v1/canonical-intakes/case-canon-sep") == 200
+        assert _status("/api/v1/intakes/case-op-sep") == 200
+        assert _status("/api/v1/canonical-intakes/case-op-sep") == 404
+
+
+def test_intake_case_helpers_preserve_source_and_block_dom_downgrade() -> None:
+    script = f"""
+import assert from "node:assert/strict";
+import {{
+  INTAKE_SOURCE_CANONICAL,
+  INTAKE_SOURCE_OPERATOR,
+  buildIntakeCaseEntry,
+  parseDomIntakeLink,
+  selectPrimaryIntakeCase,
+  verifySlotFinalUrl,
+}} from {json.dumps(CAPTURE_SCRIPT.as_uri())};
+
+const origin = "http://127.0.0.1:4321";
+const canon = buildIntakeCaseEntry("case-z", INTAKE_SOURCE_CANONICAL, origin, "api");
+const op = buildIntakeCaseEntry("case-a", INTAKE_SOURCE_OPERATOR, origin, "api");
+assert.equal(canon.route_path, "/intake/case-z?intakeKind=canonical");
+assert.equal(canon.link, origin + "/intake/case-z?intakeKind=canonical");
+assert.equal(op.route_path, "/intake/case-a");
+assert.equal(op.link, origin + "/intake/case-a");
+assert.equal(buildIntakeCaseEntry("new", INTAKE_SOURCE_CANONICAL, origin), null);
+assert.equal(buildIntakeCaseEntry("a/b", INTAKE_SOURCE_OPERATOR, origin), null);
+assert.equal(buildIntakeCaseEntry("case-x", "invalid", origin), null);
+
+assert.equal(parseDomIntakeLink("/intake/case-z?intakeKind=canonical", origin).source, INTAKE_SOURCE_CANONICAL);
+assert.equal(parseDomIntakeLink("/intake/case-z", origin).source, INTAKE_SOURCE_OPERATOR);
+assert.equal(parseDomIntakeLink("/intake/case-z?intakeKind=bogus", origin), null);
+assert.equal(parseDomIntakeLink("/intake/case-z?intakeKind=canonical&intakeKind=bogus", origin), null);
+assert.equal(parseDomIntakeLink("https://evil.example/intake/case-z?intakeKind=canonical", origin), null);
+
+const selected = selectPrimaryIntakeCase([op, canon]);
+assert.equal(selected.selectedCase.source, INTAKE_SOURCE_CANONICAL);
+assert.equal(selected.selectedCase.case_id, "case-z");
+assert.deepEqual(selected.orderedCases.map((c) => c.case_id), ["case-z", "case-a"]);
+
+verifySlotFinalUrl("/intake/case-z?intakeKind=canonical", origin, origin + "/intake/case-z?intakeKind=canonical");
+verifySlotFinalUrl("/intake/case-a", origin, origin + "/intake/case-a");
+assert.throws(() => verifySlotFinalUrl("/intake/case-z?intakeKind=canonical", origin, origin + "/intake/case-z"));
+assert.throws(() => verifySlotFinalUrl("/intake/case-a", origin, origin + "/intake/case-a?intakeKind=canonical"));
+assert.throws(() => verifySlotFinalUrl("/intake/case-a", origin, origin + "/intake/case-a?intakeKind=invalid"));
+console.log("helpers-ok");
+"""
+    proc = subprocess.run(
+        ["node", "--input-type=module", "-e", script],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "helpers-ok" in proc.stdout
+
+
 # ---------------------------------------------------------------------------
 # Real-Chromium E2E tests (fail-closed if Chromium is absent; never skipped)
 # ---------------------------------------------------------------------------
@@ -767,6 +942,10 @@ def test_chromium_clean_run_without_intake_case_and_read_only(
     assert audit["production_fixture_count"] == 0
     assert audit["fixture_scan"]["performed"] is True
     assert audit["discovered_intake_case"]["links"] == []
+    assert audit["discovered_intake_case"]["cases"] == []
+    assert audit["discovered_intake_case"]["selected_case_id"] is None
+    assert audit["discovered_intake_case"]["selected_source"] is None
+    assert audit["discovered_intake_case"]["selected_route_path"] is None
     assert len(audit["slots"]) == 18
     for slot in audit["slots"]:
         assert slot["console_errors"] == []
@@ -801,18 +980,34 @@ def test_chromium_clean_run_without_intake_case_and_read_only(
 def test_chromium_clean_run_with_readable_intake_case(
     require_chromium: None, tmp_path: Path
 ) -> None:
-    cfg = StubConfig(include_intake_case=True, intake_case_id="case-synth-101")
+    cfg = StubConfig(
+        include_intake_case=True,
+        intake_case_id="case-synth-101",
+        dom_bare_intake_href_id="case-synth-101",
+    )
     out_dir = tmp_path / "with-intake"
     proc, audit_path = _capture_against_stub(cfg, out_dir)
 
     assert proc.returncode == 0, proc.stderr
     raw_text = audit_path.read_text(encoding="utf-8")
     audit = json.loads(raw_text)
-    assert len(audit["discovered_intake_case"]["links"]) == 1
-    assert audit["discovered_intake_case"]["links"][0].endswith("/intake/case-synth-101")
+    expected_route = "/intake/case-synth-101?intakeKind=canonical"
+    assert audit["discovered_intake_case"]["links"] == [f"{audit['base_url']}{expected_route}"]
+    assert audit["discovered_intake_case"]["selected_case_id"] == "case-synth-101"
+    assert audit["discovered_intake_case"]["selected_source"] == "canonical"
+    assert audit["discovered_intake_case"]["selected_route_path"] == expected_route
+    assert len(audit["discovered_intake_case"]["cases"]) == 1
+    assert audit["discovered_intake_case"]["cases"][0]["source"] == "canonical"
+    assert audit["discovered_intake_case"]["cases"][0]["route_path"] == expected_route
     assert len(audit["slots"]) == 21
-    intake_slots = [s for s in audit["slots"] if s["route_path"] == "/intake/case-synth-101"]
+    intake_slots = [s for s in audit["slots"] if s["route_path"] == expected_route]
     assert sorted(s["width_px"] for s in intake_slots) == [390, 1024, 1440]
+    for slot in intake_slots:
+        assert slot["final_url"].endswith(expected_route)
+        assert slot["console_errors"] == []
+        assert slot["http_errors"] == []
+    assert cfg.requests.count(("GET", "/api/v1/canonical-intakes/case-synth-101")) == 3
+    assert ("GET", "/api/v1/intakes/case-synth-101") not in cfg.requests
     _assert_no_non_read_writes(cfg)
 
     receipt_path = out_dir / "tier1-visual-approval-receipt.json"
@@ -1019,14 +1214,26 @@ def test_chromium_intake_discovery_via_api_without_anchor_links(
     raw_text = audit_path.read_text(encoding="utf-8")
     audit = json.loads(raw_text)
     assert len(audit["discovered_intake_case"]["links"]) == 1
-    assert audit["discovered_intake_case"]["links"][0].endswith("/intake/case-op-201")
+    assert audit["discovered_intake_case"]["links"][0] == f"{audit['base_url']}/intake/case-op-201"
+    assert audit["discovered_intake_case"]["selected_case_id"] == "case-op-201"
+    assert audit["discovered_intake_case"]["selected_source"] == "operator"
+    assert audit["discovered_intake_case"]["selected_route_path"] == "/intake/case-op-201"
     sources = {s["endpoint"]: s for s in audit["discovered_intake_case"]["sources"]}
+    assert sources["/api/v1/intakes?page_size=25"]["source"] == "operator"
     assert sources["/api/v1/intakes?page_size=25"]["state"] == "ok"
     assert sources["/api/v1/intakes?page_size=25"]["item_count"] == 1
+    assert sources["/api/v1/canonical-intakes?page_size=25"]["source"] == "canonical"
     assert sources["/api/v1/canonical-intakes?page_size=25"]["state"] == "ok"
     assert len(audit["slots"]) == 21
     intake_slots = [s for s in audit["slots"] if s["route_path"] == "/intake/case-op-201"]
     assert sorted(s["width_px"] for s in intake_slots) == [390, 1024, 1440]
+    for slot in intake_slots:
+        assert slot["final_url"].endswith("/intake/case-op-201")
+        assert "intakeKind" not in slot["final_url"]
+        assert slot["console_errors"] == []
+        assert slot["http_errors"] == []
+    assert cfg.requests.count(("GET", "/api/v1/intakes/case-op-201")) == 3
+    assert ("GET", "/api/v1/canonical-intakes/case-op-201") not in cfg.requests
     _assert_no_non_read_writes(cfg)
 
     receipt_path = out_dir / "tier1-visual-approval-receipt.json"
@@ -1036,6 +1243,133 @@ def test_chromium_intake_discovery_via_api_without_anchor_links(
     assert receipt["status"] == "automated_approved"
     assert receipt["na_routes"] == []
     _assert_no_secrets_leaked(proc.stdout, proc.stderr, raw_text)
+
+
+@pytest.mark.requires_live_env
+def test_chromium_canonical_only_intake_case_fetches_canonical_detail(
+    require_chromium: None, tmp_path: Path
+) -> None:
+    case_id = "case-canon-301"
+    expected_route = f"/intake/{case_id}?intakeKind=canonical"
+    cfg = StubConfig(
+        include_intake_case=True,
+        intake_case_id=case_id,
+        dom_bare_intake_href_id=case_id,
+        canonical_intake_ids=[case_id],
+        operator_intake_ids=[],
+    )
+    out_dir = tmp_path / "canonical-only"
+    proc, audit_path = _capture_against_stub(cfg, out_dir)
+
+    assert proc.returncode == 0, proc.stderr
+    raw_text = audit_path.read_text(encoding="utf-8")
+    audit = json.loads(raw_text)
+    discovery = audit["discovered_intake_case"]
+    assert discovery["links"] == [f"{audit['base_url']}{expected_route}"]
+    assert discovery["selected_case_id"] == case_id
+    assert discovery["selected_source"] == "canonical"
+    assert discovery["selected_route_path"] == expected_route
+    assert discovery["cases"] == [
+        {
+            "case_id": case_id,
+            "source": "canonical",
+            "route_path": expected_route,
+            "link": f"{audit['base_url']}{expected_route}",
+            "discovered_via": "api",
+        }
+    ]
+    assert len(audit["slots"]) == 21
+    intake_slots = [s for s in audit["slots"] if s["route_path"] == expected_route]
+    assert sorted(s["width_px"] for s in intake_slots) == [390, 1024, 1440]
+    for slot in intake_slots:
+        assert slot["final_url"].endswith(expected_route)
+        assert slot["console_errors"] == []
+        assert slot["http_errors"] == []
+    assert cfg.requests.count(("GET", f"/api/v1/canonical-intakes/{case_id}")) == 3
+    assert ("GET", f"/api/v1/intakes/{case_id}") not in cfg.requests
+    _assert_no_non_read_writes(cfg)
+
+    receipt_path = out_dir / "tier1-visual-approval-receipt.json"
+    builder_proc = _run_builder_cli(audit_path, receipt_path)
+    assert builder_proc.returncode == 0, builder_proc.stderr
+    receipt_text = receipt_path.read_text(encoding="utf-8")
+    receipt = json.loads(receipt_text)
+    assert receipt["status"] == "automated_approved"
+    assert receipt["na_routes"] == []
+    assert GATE.validate_remote_visual_approval(
+        receipt_path, expected_release_sha=CANDIDATE_SHA, tier="tier1"
+    ) == []
+    _assert_no_secrets_leaked(proc.stdout, proc.stderr, raw_text, receipt_text)
+
+
+@pytest.mark.requires_live_env
+@pytest.mark.parametrize(
+    "operator_id,canonical_id",
+    [
+        ("case-a-op-401", "case-z-canon-402"),
+        ("case-z-op-403", "case-a-canon-404"),
+    ],
+)
+def test_chromium_both_canonical_and_operator_intake_cases_preserve_sources(
+    require_chromium: None,
+    tmp_path: Path,
+    operator_id: str,
+    canonical_id: str,
+) -> None:
+    expected_canon_route = f"/intake/{canonical_id}?intakeKind=canonical"
+    expected_op_route = f"/intake/{operator_id}"
+    cfg = StubConfig(
+        include_intake_case=True,
+        intake_case_id=canonical_id,
+        dom_bare_intake_href_id=canonical_id,
+        operator_intake_ids=[operator_id],
+        canonical_intake_ids=[canonical_id],
+    )
+    out_dir = tmp_path / f"both-{operator_id}-{canonical_id}"
+    proc, audit_path = _capture_against_stub(cfg, out_dir)
+
+    assert proc.returncode == 0, proc.stderr
+    raw_text = audit_path.read_text(encoding="utf-8")
+    audit = json.loads(raw_text)
+    discovery = audit["discovered_intake_case"]
+    base_url = audit["base_url"]
+    assert discovery["links"] == [
+        f"{base_url}{expected_canon_route}",
+        f"{base_url}{expected_op_route}",
+    ]
+    assert f"{base_url}/intake/{canonical_id}" not in discovery["links"]
+    cases_by_id = {entry["case_id"]: entry for entry in discovery["cases"]}
+    assert cases_by_id[canonical_id]["source"] == "canonical"
+    assert cases_by_id[canonical_id]["route_path"] == expected_canon_route
+    assert cases_by_id[operator_id]["source"] == "operator"
+    assert cases_by_id[operator_id]["route_path"] == expected_op_route
+    assert discovery["selected_case_id"] == canonical_id
+    assert discovery["selected_source"] == "canonical"
+    assert discovery["selected_route_path"] == expected_canon_route
+
+    assert len(audit["slots"]) == 21
+    intake_slots = [s for s in audit["slots"] if s["route_path"] == expected_canon_route]
+    assert sorted(s["width_px"] for s in intake_slots) == [390, 1024, 1440]
+    for slot in intake_slots:
+        assert slot["final_url"].endswith(expected_canon_route)
+        assert slot["console_errors"] == []
+        assert slot["http_errors"] == []
+    assert cfg.requests.count(("GET", f"/api/v1/canonical-intakes/{canonical_id}")) == 3
+    assert ("GET", f"/api/v1/intakes/{canonical_id}") not in cfg.requests
+    assert ("GET", f"/api/v1/intakes/{operator_id}") not in cfg.requests
+    _assert_no_non_read_writes(cfg)
+
+    receipt_path = out_dir / "tier1-visual-approval-receipt.json"
+    builder_proc = _run_builder_cli(audit_path, receipt_path)
+    assert builder_proc.returncode == 0, builder_proc.stderr
+    receipt_text = receipt_path.read_text(encoding="utf-8")
+    receipt = json.loads(receipt_text)
+    assert receipt["status"] == "automated_approved"
+    assert receipt["na_routes"] == []
+    assert GATE.validate_remote_visual_approval(
+        receipt_path, expected_release_sha=CANDIDATE_SHA, tier="tier1"
+    ) == []
+    _assert_no_secrets_leaked(proc.stdout, proc.stderr, raw_text, receipt_text)
 
 
 @pytest.mark.requires_live_env
