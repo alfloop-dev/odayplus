@@ -1958,8 +1958,6 @@ NATIVE_ENTRIES = {
     "resumeSla": ("POST", "/sla-instances/{sla}/actions/resume", _REASON_BODY),
     "getResumeSlaReceipt": ("GET", "/sla-instances/{sla}/actions/resume/receipt", None),
 }
-# These ask the shared Intake permission matrix, which names its own refusal.
-_MATRIX_ENTRIES = {"requestCandidatePromotion", "getIntakePromotionDecision", "getPromotionDecision", "getJobReceipt"}
 
 
 @pytest.fixture
@@ -2047,8 +2045,7 @@ def test_native_entry_refused_without_a_role_keeps_one_denial(native_access, nam
     before = native_access.business()
     response = native_access.call(name, **{"x-roles": "pricing_manager"})
     denial = _refused_once(native_access, name, response, "ROLE_DENIED")
-    if name not in _MATRIX_ENTRIES:
-        assert denial.resource == f"intake/{native_access.names['intake']}"
+    assert denial.resource == f"intake/{native_access.names['intake']}"
     assert native_access.business() == before
 
 
@@ -2108,8 +2105,8 @@ def test_allowed_native_entries_keep_their_access_records(native_access):
     for name in reads:
         response = native_access.call(name)
         assert response.status_code == 200, response.text
-    # The records of an allowed attempt keep naming the listing kind, without an ID.
-    allowed = ("allow", "view", "listing", "authorized", APPROVER)
+    # The records of an allowed attempt name the Intake, exactly as a refusal does.
+    allowed = ("allow", "view", f"intake/{native_access.names['intake']}", "authorized", APPROVER)
     assert [(event.outcome, event.action, event.resource, event.metadata["reason"], event.actor)
             for event in native_access.recorded()] == [allowed] * 3
 

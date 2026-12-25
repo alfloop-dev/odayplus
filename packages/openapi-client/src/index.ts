@@ -2043,6 +2043,12 @@ export type AssistedIntake = {
   auditEvents: IntakeAuditEvent[];
   idempotencyKey?: string | null;
   failure?: IntakeFailure | null;
+  /**
+   * Whether the retry command accepts this case from this caller now. List and
+   * detail reads supply it; `null` means its job could not be read, and command
+   * receipts omit it. An active cutover is not included: the command states it.
+   */
+  retryAvailable?: boolean | null;
   version: number;
   assignmentId?: string | null;
   assignmentVersion?: number | null;

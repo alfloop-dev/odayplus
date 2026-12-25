@@ -8,7 +8,7 @@ import json
 import os
 import re
 import secrets
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
 from enum import Enum
@@ -2080,6 +2080,50 @@ else:
             except Exception as exc:
                 raise HTTPException(503, "INTAKE_WORKFLOW_POLICY_UNAVAILABLE") from exc
 
+        def record_refusal(audit: DeferredDenialAudit, request: Request, exc: HTTPException,
+                           record: dict[str, Any] | None, action: Action | None = None) -> None:
+            """Leave one denial for a 403 raised outside the Intake action matrix, which records its own."""
+            if exc.status_code == 403 and not audit.denials:
+                audit.record(intake_access_denial(
+                    get_principal(request), action or (Action.VIEW if request.method == "GET" else Action.UPDATE),
+                    record, reason=str(exc.detail), correlation_id=request.headers.get("x-correlation-id")))
+
+        class RetainedAccess:
+            """The access record of one request on a retained resource.
+
+            ``audit`` is the audit log of every check the entry makes, so the
+            matrix and the entry's own refusals share one held denial. An entry
+            names its target with ``concerns`` before its first own refusal.
+            """
+
+            def __init__(self, audit: DeferredDenialAudit) -> None:
+                self.audit = audit
+                self.target: dict[str, Any] | None = None
+                self.action: Action | None = None
+                self.named = False
+
+            def concerns(self, row: dict[str, Any] | None, action: Action | None = None) -> None:
+                """Name the stored row, by the Intake it belongs to; None is a request on no stored row."""
+                if row is not None and row.get("intake_id"):
+                    row = {name: row.get(name) for name in ("intake_id", "tenant_id", "scope")}
+                self.target, self.action, self.named = row, action, True
+
+        def retained_access(request: Request) -> Iterator[RetainedAccess]:
+            """Leave exactly one denial for a refused retained request, once its transaction has ended.
+
+            A dependency ends after the endpoint, hence after every transaction
+            the endpoint opened. A native target never names itself here: its own
+            unit records the refusal.
+            """
+            with deferred_denials(active_audit_log) as audit:
+                access = RetainedAccess(audit)
+                try:
+                    yield access
+                except HTTPException as exc:
+                    if access.named:
+                        record_refusal(audit, request, exc, access.target, access.action)
+                    raise
+
         def native_workflow_owner(request: Request, tenant_id: str, **resource: str) -> tuple[Any, str] | None:
             """Find an actual native workflow row; None keeps the retained legacy path.
 
@@ -2137,11 +2181,7 @@ else:
                             state.access_audit = access_audit
                             yield principal, state
                 except HTTPException as exc:
-                    if exc.status_code == 403 and not access_audit.denials:
-                        access_audit.record(intake_access_denial(
-                            principal, Action.VIEW if request.method == "GET" else Action.UPDATE,
-                            {"id": intake_id, "url": None, "tenant_id": tenant_id},
-                            reason=str(exc.detail), correlation_id=request.headers.get("x-correlation-id")))
+                    record_refusal(access_audit, request, exc, {"intake_id": intake_id, "tenant_id": tenant_id})
                     raise
 
         def native_workflow_command(request: Request, tenant_id: str, repo: Any, state: Any, principal: Principal, *,
@@ -2255,13 +2295,19 @@ else:
             if not principal.authenticated:
                 raise HTTPException(401, "principal not authenticated")
             tenant_id = principal.scope.tenant_id if principal.scope else None
-            if not tenant_id:
-                raise HTTPException(403, "tenant scope is required")
-            try:
-                check_uuid(principal.subject_id)
-                check_uuid(tenant_id)
-            except ValueError:
-                raise HTTPException(403, "TENANT_SCOPE_DENIED: UUID tenant and subject are required") from None
+            with deferred_denials(active_audit_log) as audit:
+                try:
+                    if not tenant_id:
+                        raise HTTPException(403, "tenant scope is required")
+                    try:
+                        check_uuid(principal.subject_id)
+                        check_uuid(tenant_id)
+                    except ValueError:
+                        raise HTTPException(
+                            403, "TENANT_SCOPE_DENIED: UUID tenant and subject are required") from None
+                except HTTPException as exc:
+                    record_refusal(audit, request, exc, None)
+                    raise
             # Dependencies and synchronous endpoints may use different pool
             # threads. Each endpoint binds this verified tenant in its own
             # execution thread before accessing the thread-local state store.
@@ -3035,6 +3081,7 @@ else:
             body: XlsxPreviewRequest,
             request: Request,
             tenant_id: str = Depends(require_actor),
+            access: RetainedAccess = Depends(retained_access),
         ) -> XlsxPreviewResponse:
             active.refresh(tenant_id)
             from modules.external_data.application.xlsx_import import (
@@ -3046,13 +3093,14 @@ else:
             correlation_id = request.headers.get("x-correlation-id") or request.headers.get("X-Correlation-Id")
 
             scope_dict = body.scope.model_dump() if body.scope else {"tenant_id": tenant_id}
+            access.concerns(None, Action.CREATE)  # A new batch has no stored row.
             require_xlsx_scope(scope_dict, tenant_id)
             authorize_intake_action(
                 principal,
                 "submit_csv",
                 resource={"scope": scope_dict},
                 operator_role_id=operator_role_id,
-                audit_log=active_audit_log,
+                audit_log=access.audit,
                 correlation_id=correlation_id,
             )
             try:
@@ -3078,6 +3126,7 @@ else:
             request: Request,
             response: Response,
             tenant_id: str = Depends(require_actor),
+            access: RetainedAccess = Depends(retained_access),
             key: IdempotencyKeyValue = Header(
                 ..., alias="Idempotency-Key", min_length=16, max_length=128,
                 pattern=r"^[A-Za-z0-9._:-]+$",
@@ -3091,13 +3140,14 @@ else:
             correlation_id = request.headers.get("x-correlation-id") or request.headers.get("X-Correlation-Id")
 
             scope_dict = body.scope.model_dump()
+            access.concerns(None, Action.CREATE)  # A new batch has no stored row.
             require_xlsx_scope(scope_dict, tenant_id)
             authorize_intake_action(
                 principal,
                 "submit_csv",
                 resource={"scope": scope_dict},
                 operator_role_id=operator_role_id,
-                audit_log=active_audit_log,
+                audit_log=access.audit,
                 correlation_id=correlation_id,
             )
 
@@ -3128,7 +3178,7 @@ else:
                     # process-local XLSX cache must not survive a failed flush.
                     idempotency_key=None,
                     actor_id=actor_id,
-                    audit_log=active_audit_log,
+                    audit_log=access.audit,
                     correlation_id=correlation_id,
                     intake_writer=persist_validated_row,
                 )
@@ -3207,11 +3257,13 @@ else:
             request: Request,
             response: Response,
             tenant_id: str = Depends(require_actor),
+            access: RetainedAccess = Depends(retained_access),
         ) -> IntakeDetail:
             active.refresh(tenant_id)
             value = active.intakes.get(intake_id)
             if value is None:
                 raise HTTPException(404, "intake not found")
+            access.concerns(value)
             if value.get("scope", {}).get("tenant_id") != tenant_id:
                 raise HTTPException(403, "TENANT_SCOPE_DENIED")
 
@@ -3226,7 +3278,7 @@ else:
                 "view",
                 resource=resource_for_auth,
                 operator_role_id=operator_role_id,
-                audit_log=active_audit_log,
+                audit_log=access.audit,
                 correlation_id=correlation_id,
             )
 
@@ -3302,6 +3354,7 @@ else:
             request: Request,
             response: Response,
             tenant_id: str = Depends(require_actor),
+            access: RetainedAccess = Depends(retained_access),
             key: IdempotencyKeyValue = Header(
                 ..., alias="Idempotency-Key", min_length=16, max_length=128,
                 pattern=r"^[A-Za-z0-9._:-]+$",
@@ -3315,6 +3368,7 @@ else:
             current = active.intakes.get(intake_id)
             if current is None:
                 raise HTTPException(404, "intake not found")
+            access.concerns(current)
             if current.get("scope", {}).get("tenant_id") != tenant_id:
                 raise HTTPException(403, "TENANT_SCOPE_DENIED")
             principal = get_principal(request)
@@ -3332,7 +3386,7 @@ else:
                 risk_summary=body.reason,
                 is_identity_affecting=is_identity_affecting,
                 operator_role_id=operator_role_id,
-                audit_log=active_audit_log,
+                audit_log=access.audit,
                 correlation_id=correlation_id,
             )
 
@@ -3472,6 +3526,7 @@ else:
             request: Request,
             response: Response,
             tenant_id: str = Depends(require_actor),
+            access: RetainedAccess = Depends(retained_access),
             key: IdempotencyKeyValue = Header(
                 ..., alias="Idempotency-Key", min_length=16, max_length=128,
                 pattern=r"^[A-Za-z0-9._:-]+$",
@@ -3538,6 +3593,7 @@ else:
                 response.status_code = code
                 response.headers["ETag"] = f'W/"{val["version"]}"'
                 return AssignmentReceipt(**val)
+            access.concerns(current)
             if current.get("scope", {}).get("tenant_id") != tenant_id:
                 raise HTTPException(403, "TENANT_SCOPE_DENIED")
 
@@ -3589,6 +3645,7 @@ else:
             request: Request,
             response: Response,
             tenant_id: str = Depends(require_actor),
+            access: RetainedAccess = Depends(retained_access),
             key: IdempotencyKeyValue = Header(
                 ..., alias="Idempotency-Key", min_length=16, max_length=128,
                 pattern=r"^[A-Za-z0-9._:-]+$",
@@ -3644,10 +3701,12 @@ else:
 
             native = native_intake_owner(request, tenant_id, initial["intake_id"])
             if native is None:
-                authorize_retained(initial, initial_score_repository, active_audit_log)
+                access.concerns(initial)
+                authorize_retained(initial, initial_score_repository, access.audit)
+                access.audit.attempt_recorded = True
             unit = (native_workflow_unit(request, tenant_id, *native) if native is not None
                     else promotion_unit(tenant_id, initial["intake_id"], initial.get("promotion_decision_id")))
-            with deferred_denials(active_audit_log, attempt_recorded=True) as recheck, unit as native_context:
+            with unit as native_context:
                 validate_idempotency_key(key)
                 job, score_repository = lookup_job(request, job_id, tenant_id)
                 if job is None:
@@ -3666,7 +3725,7 @@ else:
                         raise HTTPException(403, "ROLE_DENIED")
                     authorize_retry(principal, intake, state.access_audit)
                 else:
-                    principal, intake = authorize_retained(job, score_repository, recheck)
+                    principal, intake = authorize_retained(job, score_repository, access.audit)
                 actor_id = principal.subject_id
 
                 def make() -> tuple[dict[str, Any], int]:
@@ -3717,7 +3776,7 @@ else:
                     actor_id,
                     "retryJob",
                     make,
-                    denials=recheck,
+                    denials=access.audit,
                     cutover=None if native_context is not None else (
                         lambda audit: refuse_cut_over_write(request, tenant_id, audit, intake)),
                     resource_id=job_id,
@@ -3745,6 +3804,7 @@ else:
             request: Request,
             response: Response,
             tenant_id: str = Depends(require_actor),
+            access: RetainedAccess = Depends(retained_access),
         ) -> JobReceipt:
             active.refresh(tenant_id)
             initial, _ = lookup_job(request, job_id, tenant_id)
@@ -3764,6 +3824,7 @@ else:
                     authorize_native_intake(request, principal, state, intake["intake_id"], "view")
                 response.headers["ETag"] = f'W/"{job["version"]}"'
                 return JobReceipt(**_job_receipt_payload(job))
+            access.concerns(initial)
             with promotion_unit(tenant_id, initial["intake_id"], initial.get("promotion_decision_id")):
                 job, score_repository = lookup_job(request, job_id, tenant_id)
                 if job is None:
@@ -3782,7 +3843,7 @@ else:
                     "view",
                     resource=intake_auth_resource(intake),
                     operator_role_id=get_operator_role_id(request),
-                    audit_log=active_audit_log,
+                    audit_log=access.audit,
                     correlation_id=request.headers.get("x-correlation-id"),
                 )
                 response.headers["ETag"] = f'W/"{job["version"]}"'
@@ -3797,6 +3858,7 @@ else:
         def list_saved_views(
             request: Request,
             tenant_id: str = Depends(require_actor),
+            access: RetainedAccess = Depends(retained_access),
         ) -> list[SavedView]:
             active.refresh(tenant_id)
             principal = get_principal(request)
@@ -3810,6 +3872,7 @@ else:
             )) and not is_manager
             is_steward = principal.has_role(Role.DATA_OWNER) or operator_role_id in ("data-steward", "dataSteward")
 
+            access.concerns(None)
             if not (is_manager or is_staff or is_steward):
                 raise HTTPException(403, "ROLE_DENIED")
 
@@ -3852,6 +3915,7 @@ else:
             request: Request,
             response: Response,
             tenant_id: str = Depends(require_actor),
+            access: RetainedAccess = Depends(retained_access),
             key: IdempotencyKeyValue = Header(
                 ..., alias="Idempotency-Key", min_length=16, max_length=128,
                 pattern=r"^[A-Za-z0-9._:-]+$",
@@ -3870,6 +3934,7 @@ else:
             )) and not is_manager
             is_steward = principal.has_role(Role.DATA_OWNER) or operator_role_id in ("data-steward", "dataSteward")
 
+            access.concerns(None, Action.CREATE)
             if not (is_manager or is_staff or is_steward):
                 raise HTTPException(403, "ROLE_DENIED")
 
@@ -3938,6 +4003,7 @@ else:
             request: Request,
             response: Response,
             tenant_id: str = Depends(require_actor),
+            access: RetainedAccess = Depends(retained_access),
             key: IdempotencyKeyValue = IDEMPOTENCY_KEY_HEADER,
             if_match: IfMatchValue = IF_MATCH_HEADER,
         ) -> PromotionDecisionReceipt:
@@ -3972,12 +4038,13 @@ else:
             operator_role_id = get_operator_role_id(request)
             correlation_id = request.headers.get("x-correlation-id") or request.headers.get("X-Correlation-Id")
 
-            def authorize_retained(audit: Any) -> tuple[Principal, Any, dict[str, Any]]:
+            def authorize_retained() -> tuple[Principal, Any, dict[str, Any]]:
                 """Load the retained Intake and check the caller's current grant on it."""
                 intake_repository = V1IntakeRepositoryAdapter(active, request.app.state)
                 current = intake_repository.get_listing_intake(intake_id)
                 if current is None:
                     raise HTTPException(404, "intake not found")
+                access.concerns(current)
                 current_tenant = current.get("tenantId") or current.get("scope", {}).get("tenant_id")
                 if current_tenant != tenant_id:
                     raise HTTPException(403, "TENANT_SCOPE_DENIED")
@@ -3990,17 +4057,17 @@ else:
                     risk_acknowledged=body.risk_acknowledged,
                     risk_summary=body.reason,
                     operator_role_id=operator_role_id,
-                    audit_log=audit,
+                    audit_log=access.audit,
                     correlation_id=correlation_id,
                 )
                 return principal, intake_repository, current
 
-            authorize_retained(active_audit_log)
+            authorize_retained()
+            access.audit.attempt_recorded = True
             # The attempt is recorded before the locks: the flag owner locks its row
             # and then the audit chain, so taking the chain first could deadlock.
-            with (deferred_denials(active_audit_log, attempt_recorded=True) as recheck,
-                  promotion_unit(tenant_id, intake_id)):
-                principal, intake_repository, current = authorize_retained(recheck)
+            with promotion_unit(tenant_id, intake_id):
+                principal, intake_repository, current = authorize_retained()
                 actor_id = principal.subject_id
 
                 def make() -> tuple[dict[str, Any], int]:
@@ -4080,7 +4147,7 @@ else:
                     actor_id,
                     "requestCandidatePromotion",
                     make,
-                    denials=recheck,
+                    denials=access.audit,
                     cutover=lambda audit: refuse_cut_over_write(request, tenant_id, audit, current),
                     resource_id=intake_id,
                 )
@@ -4107,6 +4174,7 @@ else:
             request: Request,
             response: Response,
             tenant_id: str = Depends(require_actor),
+            access: RetainedAccess = Depends(retained_access),
         ) -> PromotionDecisionReceipt:
             active.refresh(tenant_id)
             intake_repository = V1IntakeRepositoryAdapter(active, request.app.state)
@@ -4121,6 +4189,7 @@ else:
                     return native_promotion_receipt(
                         response, repo.get_promotion_for_intake(tenant_id, intake_id), tenant_id,
                     )
+            access.concerns(intake)
             intake_tenant = intake.get("tenantId") or intake.get("scope", {}).get("tenant_id")
             if intake_tenant != tenant_id:
                 raise HTTPException(403, "TENANT_SCOPE_DENIED")
@@ -4130,7 +4199,7 @@ else:
                 "view",
                 resource=intake_auth_resource(intake),
                 operator_role_id=get_operator_role_id(request),
-                audit_log=active_audit_log,
+                audit_log=access.audit,
                 correlation_id=request.headers.get("x-correlation-id"),
             )
             val = V1PromotionRepositoryAdapter(
@@ -4162,6 +4231,7 @@ else:
             request: Request,
             response: Response,
             tenant_id: str = Depends(require_actor),
+            access: RetainedAccess = Depends(retained_access),
         ) -> PromotionDecisionReceipt:
             active.refresh(tenant_id)
             val = V1PromotionRepositoryAdapter(active, request.app.state).get_promotion(promotion_decision_id)
@@ -4176,6 +4246,7 @@ else:
                         response, repo.get_promotion(tenant_id, promotion_decision_id), tenant_id,
                     )
 
+            access.concerns(val)
             if val.get("tenant_id") != tenant_id:
                 raise HTTPException(403, "TENANT_SCOPE_DENIED")
 
@@ -4189,7 +4260,7 @@ else:
                 "view",
                 resource=resource,
                 operator_role_id=get_operator_role_id(request),
-                audit_log=active_audit_log,
+                audit_log=access.audit,
                 correlation_id=request.headers.get("x-correlation-id"),
             )
 
@@ -4214,12 +4285,14 @@ else:
             request: Request,
             response: Response,
             tenant_id: str = Depends(require_actor),
+            access: RetainedAccess = Depends(retained_access),
         ) -> DecisionReceipt:
             active.refresh(tenant_id)
             if decision_id not in active.decisions:
                 raise HTTPException(404, "identity decision not found")
             val = active.decisions[decision_id]
 
+            access.concerns(val)
             if val.get("tenant_id") != tenant_id:
                 raise HTTPException(403, "TENANT_SCOPE_DENIED")
 
@@ -4240,7 +4313,7 @@ else:
                 "view",
                 resource=resource,
                 operator_role_id=get_operator_role_id(request),
-                audit_log=active_audit_log,
+                audit_log=access.audit,
                 correlation_id=request.headers.get("x-correlation-id"),
             )
 
@@ -4548,6 +4621,7 @@ else:
             request: Request,
             response: Response,
             tenant_id: str = Depends(require_actor),
+            access: RetainedAccess = Depends(retained_access),
             key: IdempotencyKeyValue = IDEMPOTENCY_KEY_HEADER,
             if_match: IfMatchValue = IF_MATCH_HEADER,
         ) -> TransitionReceipt:
@@ -4556,6 +4630,7 @@ else:
             current = active.intakes.get(intake_id)
             if current is None:
                 raise HTTPException(404, "intake not found")
+            access.concerns(current)
             if current.get("scope", {}).get("tenant_id") != tenant_id:
                 raise HTTPException(403, "TENANT_SCOPE_DENIED")
 
@@ -4570,7 +4645,7 @@ else:
                 "cancel",
                 resource=resource_for_auth,
                 operator_role_id=operator_role_id,
-                audit_log=active_audit_log,
+                audit_log=access.audit,
                 correlation_id=correlation_id,
             )
 
@@ -4633,6 +4708,7 @@ else:
             request: Request,
             response: Response,
             tenant_id: str = Depends(require_actor),
+            access: RetainedAccess = Depends(retained_access),
             key: IdempotencyKeyValue = IDEMPOTENCY_KEY_HEADER,
             if_match: IfMatchValue = IF_MATCH_HEADER,
         ) -> TransitionReceipt:
@@ -4641,6 +4717,7 @@ else:
             current = active.intakes.get(intake_id)
             if current is None:
                 raise HTTPException(404, "intake not found")
+            access.concerns(current)
             if current.get("scope", {}).get("tenant_id") != tenant_id:
                 raise HTTPException(403, "TENANT_SCOPE_DENIED")
 
@@ -4710,6 +4787,7 @@ else:
             request: Request,
             response: Response,
             tenant_id: str = Depends(require_actor),
+            access: RetainedAccess = Depends(retained_access),
             key: IdempotencyKeyValue = IDEMPOTENCY_KEY_HEADER,
             if_match: IfMatchValue = IF_MATCH_HEADER,
         ) -> TransitionReceipt:
@@ -4718,6 +4796,7 @@ else:
             current = active.intakes.get(intake_id)
             if current is None:
                 raise HTTPException(404, "intake not found")
+            access.concerns(current)
             if current.get("scope", {}).get("tenant_id") != tenant_id:
                 raise HTTPException(403, "TENANT_SCOPE_DENIED")
 
@@ -4736,7 +4815,7 @@ else:
                 risk_acknowledged=body.risk_acknowledged,
                 risk_summary=body.reason,
                 operator_role_id=operator_role_id,
-                audit_log=active_audit_log,
+                audit_log=access.audit,
                 correlation_id=correlation_id,
             )
 
@@ -4826,6 +4905,7 @@ else:
             request: Request,
             response: Response,
             tenant_id: str = Depends(require_actor),
+            access: RetainedAccess = Depends(retained_access),
             key: IdempotencyKeyValue = IDEMPOTENCY_KEY_HEADER,
             if_match: IfMatchValue = IF_MATCH_HEADER,
         ) -> AssignmentReceipt:
@@ -4865,6 +4945,7 @@ else:
                 response.status_code = 200 if was_replayed else code
                 response.headers["ETag"] = f'W/"{val["version"]}"'
                 return AssignmentReceipt(**val)
+            access.concerns(current)
             assignment_tenant = current.get("tenant_id")
             if not assignment_tenant:
                 intake = active.intakes.get(current.get("intake_id", ""))
@@ -4911,6 +4992,7 @@ else:
             request: Request,
             response: Response,
             tenant_id: str = Depends(require_actor),
+            access: RetainedAccess = Depends(retained_access),
         ) -> AssignmentTransferTargetPage:
             active.refresh(tenant_id)
 
@@ -4935,6 +5017,7 @@ else:
                     result = transfer_targets(state, state.workflow_policy, working)
                 response.headers["Cache-Control"] = "no-store"
                 return AssignmentTransferTargetPage(**result)
+            access.concerns(current)
             if current.get("tenant_id") != tenant_id:
                 raise HTTPException(403, "TENANT_SCOPE_DENIED")
             principal = get_principal(request)
@@ -4963,6 +5046,7 @@ else:
             request: Request,
             response: Response,
             tenant_id: str = Depends(require_actor),
+            access: RetainedAccess = Depends(retained_access),
             key: IdempotencyKeyValue = IDEMPOTENCY_KEY_HEADER,
             if_match: IfMatchValue = IF_MATCH_HEADER,
         ) -> AssignmentReceipt:
@@ -5005,6 +5089,7 @@ else:
                 response.status_code = 200 if was_replayed else code
                 response.headers["ETag"] = f'W/"{val["version"]}"'
                 return AssignmentReceipt(**val)
+            access.concerns(current)
             assignment_tenant = current.get("tenant_id")
             if not assignment_tenant:
                 intake = active.intakes.get(current.get("intake_id", ""))
@@ -5060,6 +5145,7 @@ else:
             request: Request,
             response: Response,
             tenant_id: str = Depends(require_actor),
+            access: RetainedAccess = Depends(retained_access),
             key: IdempotencyKeyValue = IDEMPOTENCY_KEY_HEADER,
             if_match: IfMatchValue = IF_MATCH_HEADER,
         ) -> AssignmentReceipt:
@@ -5099,6 +5185,7 @@ else:
                 response.status_code = 200 if was_replayed else code
                 response.headers["ETag"] = f'W/"{val["version"]}"'
                 return AssignmentReceipt(**val)
+            access.concerns(current)
             assignment_tenant = current.get("tenant_id")
             if not assignment_tenant:
                 intake = active.intakes.get(current.get("intake_id", ""))
@@ -5154,6 +5241,7 @@ else:
             request: Request,
             response: Response,
             tenant_id: str = Depends(require_actor),
+            access: RetainedAccess = Depends(retained_access),
             key: IdempotencyKeyValue = IDEMPOTENCY_KEY_HEADER,
             if_match: IfMatchValue = IF_MATCH_HEADER,
         ) -> SlaReceipt:
@@ -5199,6 +5287,7 @@ else:
                 response.status_code = 200 if was_replayed else code
                 response.headers["ETag"] = f'W/"{val["version"]}"'
                 return SlaReceipt(**val)
+            access.concerns(current)
             if current.get("tenant_id") != tenant_id:
                 raise HTTPException(403, "TENANT_SCOPE_DENIED")
             principal = get_principal(request)
@@ -5247,6 +5336,7 @@ else:
             request: Request,
             response: Response,
             tenant_id: str = Depends(require_actor),
+            access: RetainedAccess = Depends(retained_access),
             key: IdempotencyKeyValue = IDEMPOTENCY_KEY_HEADER,
             if_match: IfMatchValue = IF_MATCH_HEADER,
         ) -> SlaReceipt:
@@ -5291,6 +5381,7 @@ else:
                 response.status_code = 200 if was_replayed else code
                 response.headers["ETag"] = f'W/"{val["version"]}"'
                 return SlaReceipt(**val)
+            access.concerns(current)
             if current.get("tenant_id") != tenant_id:
                 raise HTTPException(403, "TENANT_SCOPE_DENIED")
             principal = get_principal(request)
@@ -5480,6 +5571,7 @@ else:
             request: Request,
             response: Response,
             tenant_id: str = Depends(require_actor),
+            access: RetainedAccess = Depends(retained_access),
             key: IdempotencyKeyValue = IDEMPOTENCY_KEY_HEADER,
             if_match: IfMatchValue = IF_MATCH_HEADER,
         ) -> PromotionDecisionReceipt:
@@ -5526,8 +5618,8 @@ else:
                 response.status_code = 200
                 response.headers["Idempotency-Replayed"] = str(was_replayed).lower()
                 return native_promotion_receipt(response, val, tenant_id)
-            with (deferred_denials(active_audit_log) as denials,
-                  promotion_unit(tenant_id, initial["intake_id"], promotion_decision_id)):
+            access.concerns(initial)
+            with promotion_unit(tenant_id, initial["intake_id"], promotion_decision_id):
                 validate_idempotency_key(key)
                 current = V1PromotionRepositoryAdapter(active, request.app.state).get_promotion(promotion_decision_id)
                 if current is None:
@@ -5643,7 +5735,7 @@ else:
                     actor_id,
                     "reviewPromotionDecision",
                     make,
-                    denials=denials,
+                    denials=access.audit,
                     cutover=refuse_cut_over_review,
                     resource_id=promotion_decision_id,
                 )
@@ -5679,6 +5771,7 @@ else:
             request: Request,
             response: Response,
             tenant_id: str = Depends(require_actor),
+            access: RetainedAccess = Depends(retained_access),
             key: IdempotencyKeyValue = IDEMPOTENCY_KEY_HEADER,
             if_match: IfMatchValue = IF_MATCH_HEADER,
         ) -> DecisionReceipt:
@@ -5688,6 +5781,7 @@ else:
             if current is None:
                 raise HTTPException(404, "identity decision not found")
 
+            access.concerns(current)
             if current.get("tenant_id") != tenant_id:
                 raise HTTPException(403, "TENANT_SCOPE_DENIED")
             principal = get_principal(request)
@@ -5830,6 +5924,7 @@ else:
             request: Request,
             response: Response,
             tenant_id: str = Depends(require_actor),
+            access: RetainedAccess = Depends(retained_access),
             key: IdempotencyKeyValue = IDEMPOTENCY_KEY_HEADER,
             if_match: IfMatchValue = IF_MATCH_HEADER,
         ) -> DecisionReceipt:
@@ -5839,6 +5934,7 @@ else:
             if current is None:
                 raise HTTPException(404, "identity decision not found")
 
+            access.concerns(current)
             if current.get("tenant_id") != tenant_id:
                 raise HTTPException(403, "TENANT_SCOPE_DENIED")
             principal = get_principal(request)
@@ -5851,11 +5947,11 @@ else:
             authorize_intake_action(
                 principal,
                 "unmerge",
-                resource={"tenant_id": tenant_id},
+                resource={"tenant_id": tenant_id, "intake_id": current.get("intake_id")},
                 risk_acknowledged=body.risk_acknowledged,
                 risk_summary=body.reason,
                 operator_role_id=operator_role_id,
-                audit_log=active_audit_log,
+                audit_log=access.audit,
                 correlation_id=correlation_id,
             )
 

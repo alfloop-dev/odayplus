@@ -2534,8 +2534,9 @@ def test_retry_is_offered_only_to_a_caller_the_command_admits(bridge_database, m
         if read.status_code == 200:
             seen = _access_events(bundle)
             offered = _offers(client, record["id"], **headers)
-            # Asking whether the caller could retry is not an attempt: only the two reads are recorded.
-            assert [(event.outcome, event.action) for event in _access_events(bundle, seen)] == [("allow", "view")] * 2
+            # Asking whether the caller could retry is not an attempt: the two reads leave
+            # the four view records they left before, and nothing about a retry.
+            assert [(event.outcome, event.action) for event in _access_events(bundle, seen)] == [("allow", "view")] * 4
         else:
             offered = None
         answer = client.post(f"{BASE}/intake/{record['id']}/retry", json={}, headers=headers)
@@ -2556,7 +2557,8 @@ def test_inbox_reads_jobs_only_for_the_rows_on_the_page(bridge_database, monkeyp
     bundle = _bundle(bridge_database, monkeypatch)
     try:
         _synthetic_approved_policy(monkeypatch)
-        records = [_seed_historical_submission(bundle, f"https://example.invalid/page-{index}", linked_job=True)
+        records = [_seed_historical_submission(bundle, f"https://example.invalid/page-{index}",
+                                               key=f"synthetic-page-{index}", linked_job=True)
                    for index in range(3)]
         for record in records:
             _edit_case(bundle, record["id"], state="PARSING")

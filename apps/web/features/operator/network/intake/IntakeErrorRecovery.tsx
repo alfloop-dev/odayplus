@@ -10,6 +10,8 @@ export type IntakeErrorRecoveryProps = {
   stage?: string;
   correlationId?: string | null;
   preservedInput?: Record<string, unknown> | null;
+  /** The backend's answer for this case. Without a `true`, no retry is offered. */
+  retryAvailable?: boolean | null;
   onRetry?: (overrides?: { overrideRetryBudget?: boolean; riskAcknowledged?: boolean }) => void;
   onReplayDlq?: (jobId?: string) => void;
   onCancel?: () => void;
@@ -23,6 +25,7 @@ export function IntakeErrorRecovery({
   stage = "FAILED",
   correlationId,
   preservedInput,
+  retryAvailable,
   onRetry,
   onReplayDlq,
   onCancel,
@@ -40,7 +43,8 @@ export function IntakeErrorRecovery({
     (error as any)?.message ??
     (error as IntakeApiError | undefined)?.summary ??
     "UNAVAILABLE - 後端尚未提供錯誤明細。";
-  const isRetryable = (error as any)?.retryable ?? false;
+  // A refused command describes itself, not the case: the case's own answer wins.
+  const isRetryable = retryAvailable ?? (error as any)?.retryable ?? false;
   const corrId =
     (error as any)?.correlation_id ??
     (error as IntakeApiError | undefined)?.correlationId ??
@@ -192,7 +196,7 @@ export function IntakeErrorRecovery({
 
       {/* Action Toolbar */}
       <div style={{ display: "flex", flexWrap: "wrap", gap: "8px", justifyContent: "flex-end" }}>
-        {onRetry && isRetryable && (
+        {onRetry && retryAvailable === true && (
           <button
             type="button"
             onClick={() => onRetry()}

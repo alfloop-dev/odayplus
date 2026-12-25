@@ -240,6 +240,7 @@ export function AssistedIntakeSection({
     key: string; correlationId: string; version: number; conflict: boolean;
   }>());
   const resourceCommandPending = useRef(false);
+  const retryKeys = useRef(new Map<string, string>());
   const refreshGeneration = useRef(0);
   const correctionKeyRef = useRef<string | null>(null);
   const assistedEntryKeyRef = useRef<string | null>(null);
@@ -608,34 +609,27 @@ export function AssistedIntakeSection({
     void refresh();
   }
 
-  async function handleRetry() {
-    if (!client || !selected || busy) return;
-    setBusy(true);
-    setActionError(null);
-    const result = await intakeApi.retry(client, selected.id, activeRoleId);
-    setBusy(false);
-
-    if (!result.ok) {
-      setActionError(result.error);
-      return;
-    }
-    applyRecord(result.value, "receipt");
-    setToast("已重試擷取 — 先前送件內容與人工修正已保留");
-    void refresh();
-  }
-
-  async function handleInboxRetry(intakeId: string) {
+  /** Retry one case from the inbox or its detail. */
+  async function handleRetry(intakeId: string) {
     if (!client || busy) return;
     setBusy(true);
     setActionError(null);
-    const result = await intakeApi.retry(client, intakeId, activeRoleId);
+    // One key per case version until a receipt arrives, so pressing again after
+    // a lost response reads that receipt instead of asking for a second replay.
+    const version = records.find((record) => record.id === intakeId)?.version;
+    const intent = JSON.stringify([operatorSubjectId(activeRoleId, sessionSubjectId), activeRoleId, intakeId, version]);
+    const idempotencyKey = retryKeys.current.get(intent) ?? newIntakeActionIdempotencyKey(intakeId, "retry");
+    retryKeys.current.set(intent, idempotencyKey);
+    const result = await intakeApi.retry(client, intakeId, activeRoleId, { idempotencyKey });
     setBusy(false);
-    if (!result.ok) {
+    if (result.ok) {
+      retryKeys.current.delete(intent);
+      applyRecord(result.value, "receipt");
+      setToast(`收件 ${intakeId} 已重試 — 先前送件內容、原始證據與人工修正已保留`);
+    } else {
       setActionError(result.error);
-      return;
     }
-    applyRecord(result.value, "receipt");
-    setToast(`收件 ${intakeId} 已直接重試；原始證據與修正紀錄保留`);
+    // A refusal can also mean the case moved on; read what the backend says now.
     void refresh();
   }
 
@@ -975,13 +969,20 @@ export function AssistedIntakeSection({
         } : undefined}
         onOpenDetail={openDetail}
         onRetryLoad={() => void refresh()}
-        onRetryIntake={(intakeId) => void handleInboxRetry(intakeId)}
+        onRetryIntake={(intakeId) => void handleRetry(intakeId)}
         queryFilters={inboxFilters}
         onFilterChange={updateInboxFilters}
         pageData={pageData}
         records={records}
         selectedHeatZoneId={inboxQuery.selectedHeatZoneId}
       /> : null}
+
+      {!detailContextOpen && actionError ? (
+        <div className={styles.errorPanel} data-testid="intake-inbox-action-error" role="alert">
+          <span className={styles.errorSummary}>{actionError.code} · {actionError.summary}</span>
+          <span className={styles.errorNext}>{actionError.nextAction}</span>
+        </div>
+      ) : null}
 
       {dialog === "add" && !canPerform("submit", activeRoleId) ? <p role="alert">
         此角色無權新增正式收件，請確認登入與權限。
@@ -1056,7 +1057,7 @@ export function AssistedIntakeSection({
             setActionError(null);
             updateUrlState({ dialog: "fix", fixFieldKey: fieldKey });
           } : undefined}
-          onRetry={handleRetry}
+          onRetry={() => void handleRetry(selected.id)}
           onRefresh={handleConflictRefresh}
           record={selected}
           targetListing={resolveTargetListing(targetListings, selected.matchResult?.targetListingId)}
