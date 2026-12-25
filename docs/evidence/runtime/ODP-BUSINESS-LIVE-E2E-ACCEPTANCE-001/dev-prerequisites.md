@@ -4,6 +4,7 @@
 - 作者 Claude2；獨立審查 Antigravity2
 - 盤點時間：2026-12-24T22:46Z 至 23:10Z；程式基準 `585c8443b6936abc038e7ea49baf6b36d8e655c9`
 - 更新：`ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001-DEV-9`，2026-12-25，作者 Claude，獨立審查 Antigravity2。更新了 Dev 版本（第 1 節、4.2），並以部署時的唯讀計數收據取代人工查詢（第 5 節）。其他盤點結果仍是上述時間的狀態
+- 更新：`ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001-DEV-10`，2026-12-25，作者 Claude，獨立審查 Antigravity2。讀回第一筆 Dev 計數收據（第 5.1 節），據此更新第 1、2、4、5、6、7 節。第 3、8 節與附錄 A 未改
 - 性質：**SIMULATED**。這是前置盤點與離線重現，不是驗收收據。六組流程都沒有執行，本文不代表任何一組通過。
 
 ## 1. 結論
@@ -12,14 +13,18 @@
 
 | 前置 | 狀態 | 說明 |
 | --- | --- | --- |
-| Dev release 含 `585c8443` | **齊備** | Dev 已部署 `2fcda441`，包含 `585c8443`；Web 自行回報的版本仍未讀回（4.2） |
-| `e34f2117` 有啟用中的 `platform_admin` | **齊備** | 22:16Z 部署後檢查實際登入並讀回 |
-| `d4fe5181` 有啟用中的 `platform_admin` | **未知** | 找不到任何建立紀錄；下一次 Dev 部署的計數收據會回答（5.1） |
-| 六組流程的虛構帳號 | **缺少** | 已知 10 個帳號都是直接寫入身分表；是否另有受邀帳號未知 |
-| 兩租戶各一筆已完成的 SiteScore 決策 | **未知** | 下一次 Dev 部署的計數收據會回答（5.1）；Dev 的 SiteScore 模型目前停用 |
+| Dev release 含 `585c8443` | **齊備** | Dev 已部署 `11744e76`，包含 `585c8443`；API 與 Web 自行回報的 manifest digest 仍未讀回（4.2） |
+| `e34f2117` 有啟用中的 `platform_admin` | **齊備** | 計數 6；13:05Z 部署後檢查也實際登入並讀回 |
+| `d4fe5181` 有啟用中的 `platform_admin` | **齊備** | 計數 1。帳號由誰持有、能否登入仍**未知**（4.3） |
+| 六組流程的虛構帳號 | **缺少** | `d4fe5181` 只有 1 個合格的受邀帳號（`operations_manager`）；`e34f2117` 沒有可用的匯出帳號（4.4） |
+| 兩租戶各一筆已完成的 SiteScore 決策 | **缺少** | 兩租戶都是 0；SiteScore 模型仍停用，且沒有任務負責解除（4.5） |
 | AdLift、NetPlan 模型版本 | **未知** | 部署的程式碼版本相符，但沒有讀到 Dev 的實際執行結果 |
 
-最關鍵的缺口是 `d4fe5181` 的管理員。若確實沒有，現有的正式途徑都建立不了（第 3 節已重現），需要第 6 節的小幅修正，並由負責人先同意修改契約。
+計數來自 run `51778484049` 的收據，`recorded_at` 為 2026-12-25T12:56:55Z。這裡的 0 都是成功讀到且沒有資料，不是 `unknown`。
+
+**下一步：由 `d4fe5181` 的管理員以正式邀請補齊帳號。** 契約 §7.2 不需要修改，第 6.2 節的方案不採用。開始前，負責人要先指明誰持有該管理員帳號（6.1）。
+
+SiteScore 決策是另一個阻擋，只影響 governance，可以同時處理，已交回 Supervisor（4.5）。
 
 ## 2. 兩個管理員環境變數各屬哪個租戶
 
@@ -34,7 +39,7 @@
 
 **同名變數有衝突。** 部署流程也使用 `ODP_DEV_ADMIN_USERNAME`（`.github/workflows/deploy-dev.yml:2345`），而現行部署收據顯示它綁定的是 `e34f2117` 的管理員。直接沿用會在 6902 的租戶檢查被擋下。實跑時應只在該次執行的環境內把它設為 `d4fe5181` 的管理員，不要更改 GitHub 上供部署使用的設定。
 
-任務提到的兩份 2026-10 文件只當線索。上述 `e34f2117` 的現況來自 2026-12-24 的部署收據。
+任務提到的兩份 2026-10 文件只當線索。上述 `e34f2117` 的現況來自部署收據；2026-12-25 的部署（S9）綁定的仍是同一租戶。
 
 ## 3. 離線重現（SIMULATED，隔離 PostgreSQL）
 
@@ -85,31 +90,39 @@ B8 audit chain ok: true
 | S5 | GitHub 部署紀錄與 `deploy-dev.yml` 執行清單 | 22:57Z |
 | S6 | 歷史記錄：帳號建立 run `48302753905`、`48319256058`（2026-12-09）與其程式 `21be48827:.github/scripts/seed_dev_stage3_actors_driver.py` | 2026-12-09 |
 | S8 | GitHub Actions run `51683999844`（部署 `2fcda441`，結果成功）的 artifact `runtime-release-dev-validation`（`sha256:e60d6e47c7b35ea074b791da39f33b9f6c1c7e5a1eb06c40cdff10591ae77ba0`）、`deployed-release-manifest-dev`（`sha256:c0204691a22081d264e6cd977714a316c164eb5c840decd708943bb76044add2`）與部署工作記錄 job `159775226801` | 2026-12-24T23:31Z 至 23:44Z |
+| S9 | GitHub Actions run `51778484049`（attempt 1，部署 `11744e76`，結果成功）的 artifact 與部署工作記錄 job `160092204424`。雜湊見 5.1 | 2026-12-25T12:52Z 至 13:07Z |
 | S7 | 歷史收據：PR #1891 固定提交 `65db5e74` 的 `sim-six-journeys-receipt.json` | 2026-12-09 |
 
-查詢方式：`gh run download 51671565672 -n <artifact>`、`gh run view <run> --log`、`gh run list --workflow deploy-dev.yml`、`git show`、`curl`。S1 至 S3 與 S8 是部署自行產生的紀錄，不是本卡登入 Dev 取得；之後若有變動，這些資料不會反映。S6、S7 只能說明當時的情況。
+查詢方式：`gh run download 51671565672 -n <artifact>`、`gh run view <run> --log`、`gh run list --workflow deploy-dev.yml`、`git show`、`curl`。S1 至 S3、S8 與 S9 是部署自行產生的紀錄，不是本卡登入 Dev 取得；之後若有變動，這些資料不會反映。S6、S7 只能說明當時的情況。
 
 ### 4.2 Release identity
 
-現行版本來自 S8：
+現行版本來自 S9：
 
 | 項目 | API | Web |
 | --- | --- | --- |
-| SHA | `2fcda441918973decc735dc10afc2b58f09e8f00`；只有部署流程自己的檢查從 `/platform/version` 讀到（23:40Z、23:42Z），之後沒有再讀回 | 流量 100% 在 `oday-web-2fcda4419189-r51683999844-a1`；Web 自行回報的 SHA **未知** |
+| SHA | `11744e7689059ccd354dbd5ed90b3f426fcf6128`；只有部署流程自己的檢查從 `/platform/version` 讀到（13:03Z、13:05Z），之後沒有再讀回 | 流量 100% 在 `oday-web-11744e768905-r51778484049-a1`（13:05Z）；Web 自行回報的 SHA **未知** |
 | Profile | `dev-admin`，`valid=true`；同樣只有部署檢查讀到 | 部署設定為 `dev-admin`；Web 自行回報的值 **未知** |
 | Manifest digest | 部署值如下；API 自行回報的值 **未知** | 部署值如下；Web 自行回報的值 **未知** |
 
-- 部署的 manifest digest：`sha256:b9b8011017d2ce11bbd7d354f9af53f82866808a1d30c7b2dab8499bc5aa2a66`。以 `compute_manifest_digest` 重算，結果相同。
+- 部署的 manifest digest：`sha256:6b0507cbc3f0ad9c380369b807375318c57ec59850301d17edd1f891f9f9c31a`。以 `compute_manifest_digest` 重算，結果相同。
 - **API 與 Web 的 `/api/v1/platform/release-identity` 都還沒有讀回**，該路徑未登入時回 401（S4）。實跑前仍要從兩端讀回 SHA、profile、digest。
-- **包含 `585c8443`**：`git merge-base --is-ancestor 585c8443b6936abc038e7ea49baf6b36d8e655c9 2fcda441918973decc735dc10afc2b58f09e8f00` 結束碼 0。
-- 盤點當時的版本是 `1ac2940012129b63860e75887887815a1c7e539d`（S1 至 S3），不含 `585c8443`，已被上述部署取代。
+- **包含 `585c8443`、`42fa552b`（DEV-9 的計數收據）與 `47bfbbba`（把收據加入部署產物）**：三者對 `11744e76` 執行 `git merge-base --is-ancestor`，結束碼都是 0。
+- 先前的版本：盤點當時為 `1ac2940012129b63860e75887887815a1c7e539d`（S1 至 S3），之後為 `2fcda441918973decc735dc10afc2b58f09e8f00`（S8），都已被取代。
 
 ### 4.3 管理員
 
 | 租戶 | 狀態 | 依據 |
 | --- | --- | --- |
-| `e34f2117` | **齊備**（截至 23:42Z，S8 的檢查結果相同） | 部署後檢查以密碼登入，讀回該租戶帳號，角色為 `auditor`、`platform_admin`；使用者清單 7 筆，身分稽核 25 筆，其中 bootstrap 事件 1 筆（S1）。其餘 6 個帳號的角色與狀態未知 |
-| `d4fe5181` | **未知** | 沒有該租戶的管理員登入可用。S6 建立的 10 個帳號都沒有 `platform_admin`。正式途徑也無法在這個資料庫為它建立首位管理員（第 3 節），所以很可能沒有，但這是推論，不是讀回結果 |
+| `e34f2117` | **齊備** | 計數收據：啟用中的 `platform_admin` 6 個（12:56Z）。部署後檢查以密碼登入其中一個，角色為 `auditor`、`platform_admin`；使用者清單 7 筆，身分稽核 25 筆，其中 bootstrap 事件 1 筆（S9，13:05Z） |
+| `d4fe5181` | **齊備** | 計數收據：啟用中的 `platform_admin` 1 個（12:56Z） |
+
+`d4fe5181` 的管理員還有兩點**未知**：
+
+- **持有人與登入**：計數只證明帳號是啟用狀態，不證明有人知道密碼，也不證明已完成首次改密碼。
+- **來源**：該租戶唯一的合格受邀帳號是 `operations_manager`，所以這個管理員沒有完整的邀請紀錄。S6 的 10 個帳號在建立時也都沒有 `platform_admin`。它如何取得這個角色，本卡沒有查到。
+
+更正：DEV-8 推論該租戶「很可能沒有」管理員，收據證明這個推論不成立。
 
 ### 4.4 虛構帳號
 
@@ -117,17 +130,34 @@ B8 audit chain ok: true
 
 | 流程 | 位置與所需角色（程式行號） | 狀態 |
 | --- | --- | --- |
-| operations | primary：`operations_manager`；denied：`regional_supervisor`／`franchisee`／`pricing_manager`（970） | **缺少** |
-| growth | primary：`pricing_manager`；marketer：`marketing_manager`；denied：`marketing_manager`／`operations_manager`（1032） | **缺少** |
+| operations | primary：`operations_manager`；denied：`regional_supervisor`／`franchisee`／`pricing_manager`（970） | primary **角色相符**；denied **缺少** |
+| growth | primary：`pricing_manager`；marketer：`marketing_manager`；denied：`marketing_manager`／`operations_manager`（1032） | primary、marketer **缺少**；denied **角色相符** |
 | expansion | primary、approver：兩位不同的 `executive`；denied：`marketing_manager`／`pricing_manager`（1161） | **缺少** |
-| governance | primary：`operations_manager`／`executive`；exporter：`auditor`／`compliance_officer`；denied：`expansion_user`／`marketing_manager`（1394） | **缺少** |
-| governance | foreign_exporter：另一租戶的 `auditor`／`compliance_officer`（1397） | **未知** |
-| franchise | primary：`franchisee`；denied：`operations_manager`（1552） | **缺少** |
+| governance | primary：`operations_manager`／`executive`；exporter：`auditor`／`compliance_officer`；denied：`expansion_user`／`marketing_manager`（1394） | primary **角色相符**；exporter、denied **缺少** |
+| governance | foreign_exporter：另一租戶的 `auditor`／`compliance_officer`（1397） | **缺少** |
+| franchise | primary：`franchisee`；denied：`operations_manager`（1552） | primary **缺少**；denied **角色相符** |
 | intake | primary：`site_reviewer`；denied：`pricing_manager`／`franchisee`（1619） | **缺少** |
 
-「缺少」是指已知帳號都不合格。Dev 是否另有經邀請建立的帳號，因為讀不到使用者與稽核清單，仍屬**未知**。
+狀態依據是計數收據的 `active_invited_accounts`（S9）：
 
-已知帳號不合格的理由：S6 的記錄列出 `d4fe5181` 的 10 個帳號，由腳本直接寫入 `identity.accounts`，沒有邀請事件：
+- `d4fe5181`：1 個，角色為 `operations_manager`。「角色相符」都是指這個帳號；它的門市範圍沒有核對，不等於可用。
+- `e34f2117`：5 個，角色都只有 `platform_admin`。流程帳號不得具有 `platform_admin`，所以都不能擔任 `foreign_exporter`。
+
+**仍缺的帳號。** 不同流程可以共用帳號。每個帳號只給所需角色時，還要邀請 8 個：
+
+| 租戶 | 角色 | 數量 | 用在 |
+| --- | --- | --- | --- |
+| `d4fe5181` | `pricing_manager` | 1 | growth primary；operations、expansion、intake 的 denied |
+| `d4fe5181` | `marketing_manager` | 1 | growth marketer；governance denied |
+| `d4fe5181` | `executive` | 2 | expansion primary、approver |
+| `d4fe5181` | `franchisee` | 1 | franchise primary，須綁定自己的門市 |
+| `d4fe5181` | `site_reviewer` | 1 | intake primary |
+| `d4fe5181` | `auditor` 或 `compliance_officer`，加 `site_reviewer` | 1 | governance exporter，須 `HIGHLY_RESTRICTED` 與全租戶範圍 |
+| `e34f2117` | `auditor` 或 `compliance_officer`，加 `site_reviewer` | 1 | governance foreign_exporter，條件同上 |
+
+若現有的 `operations_manager` 帳號範圍不符或沒有人能登入，`d4fe5181` 要再加 1 個。
+
+S6 的帳號為何不合格：記錄列出 `d4fe5181` 的 10 個帳號，由腳本直接寫入 `identity.accounts`，沒有邀請事件：
 
 `sim-ops-mgr`、`sim-pricing-mgr`、`sim-expansion-user`、`sim-site-reviewer`、`sim-exec-approver`、`sim-franchisee-s1`、`sim-viewer-denied`、`sim-pricing-approver`、`sim-auditor`、`sim-exec-approver-2`
 
@@ -142,13 +172,19 @@ B8 audit chain ok: true
 
 | 項目 | 狀態 | 依據 |
 | --- | --- | --- |
-| `d4fe5181` 已完成的 SiteScore 決策 | **未知** | 需要該租戶具 `sitescore:VIEW` 的登入 |
-| `e34f2117` 已完成的 SiteScore 決策 | **未知** | 同上 |
-| SiteScore 模型 | **缺少** | `available=False`，原因 `DATA_CONTRACT_NOT_MATURE`，且沒有 production 版本（S1）。推論：若沒有既存決策，現況無法用正式評分產生新的一筆 |
-| AdLift `adlift-statsmodels-matched-did-v2`、特徵 `matched-control-view-v1` | 讀回 **未知** | 兩個值是程式常數，Dev 版本 `1ac29400` 與 `2fcda441` 的 `modules/adlift/domain/incrementality.py:18-19` 相符；沒有讀到 Dev 的 AdLift 報告 |
-| NetPlan `netplan-ortools-cp-sat-v3` | 讀回 **未知** | 程式常數，Dev 版本 `1ac29400` 與 `2fcda441` 的 `modules/netplan/application/production.py:177` 相符；沒有讀到 Dev 的求解結果 |
+| `d4fe5181` 已完成的 SiteScore 決策 | **缺少**（0 筆） | 計數收據，`counted`（S9，12:56Z） |
+| `e34f2117` 已完成的 SiteScore 決策 | **缺少**（0 筆） | 同上 |
+| SiteScore 模型 | **缺少** | `available=False`，原因 `DATA_CONTRACT_NOT_MATURE`，且沒有 production 版本（S9，13:04Z 至 13:05Z）。推論：現況無法用正式評分產生第一筆決策 |
+| AdLift `adlift-statsmodels-matched-did-v2`、特徵 `matched-control-view-v1` | 讀回 **未知** | 兩個值是程式常數，Dev 版本 `11744e76` 的 `modules/adlift/domain/incrementality.py:18-19` 相符；沒有讀到 Dev 的 AdLift 報告 |
+| NetPlan `netplan-ortools-cp-sat-v3` | 讀回 **未知** | 程式常數，Dev 版本 `11744e76` 的 `modules/netplan/application/production.py:177` 相符；沒有讀到 Dev 的求解結果 |
 
 S7 記錄 2026-12-09 的 AdLift 工作成功但報告回 404，NetPlan 求解回 500。兩者都沒有留下版本值，也不能代表現況。
+
+**SiteScore 停用由哪張卡處理：沒有卡負責解除，缺口交回 Supervisor。**
+
+- 停用寫在程式裡：`models/shared_ml/production_contracts.py` 的 `sitescore` 契約。解除條件是 `model_ready.candidate_site_view` 至少 200 筆合格標記資料，並由標記負責單位獨立核准。附帶的「0 筆」觀測值是 2026-07-25 的固定紀錄，不是這次部署的讀數。
+- 最接近的是 `ODP-PRODUCTION-MODEL-REGISTRY-001`（2026-12-25 查詢時為 `todo`）。負責人 2026-12-01 的決定只允許它以模擬資料訓練並登錄 DEV 候選；再往上放行要具名核准。它的驗收沒有列出解除這項停用，所以完成 DEV 候選後，SiteScore 仍會是停用。
+- 需要 Supervisor 決定：把「取得標記核准並解除 SiteScore 停用」併入該卡，或另開一張。不得直接寫入決策資料來湊數。
 
 scope 需要的其他紀錄（例如 issue、plan、scenario、intake 的 ID）不在本卡範圍，未查證。
 
@@ -156,7 +192,33 @@ scope 需要的其他紀錄（例如 issue、plan、scenario、intake 的 ID）�
 
 ### 5.1 部署時的唯讀計數收據
 
-Dev 部署的 migrate 工作在 migration 成功收據之後，多輸出一行 `receipt_kind` 為 `acceptance_prerequisite_counts` 的收據。只有 `ODP_DEPLOY_ENV` 剛好是 `dev` 才會查詢與輸出。**目前還沒有任何一筆 Dev 的收據**：要等包含本修改的版本部署後才會產生。
+**第一筆 Dev 收據（DEV-10 讀回）**
+
+| 項目 | 值 |
+| --- | --- |
+| Run | `51778484049`，attempt 1，`Deploy Dev`，結果成功；部署 SHA `11744e7689059ccd354dbd5ed90b3f426fcf6128` |
+| 收據所在產物 | `runtime-release-dev-validation`，`sha256:6d26c214f059db826d1c5b450962f23d1703e6d4d5b28119bef47090b2cccafe` |
+| 收據檔案 | `deployment/cloud-run-jobs/acceptance-prerequisite-counts.json`，`sha256:26225bf792c5f77e6d7347dc15cbb955da657dd4da08b5abf88d8c288d7cb09a` |
+| Manifest 產物 | `deployed-release-manifest-dev`，`sha256:feea2a2ebedb54e84941eb8eb4e7c41e8ef607b59f54dd83534ad4e8b327409e` |
+| `recorded_at` | 2026-12-25T12:56:55Z |
+| `status` | `counted`，沒有 `readback_error` |
+
+| 項目 | `status` | `d4fe5181` | `e34f2117` |
+| --- | --- | --- | --- |
+| `active_platform_admins` | `counted` | 1 | 6 |
+| `active_invited_accounts` | `counted` | 1（`operations_manager` 1） | 5（`platform_admin` 5） |
+| `completed_sitescore_decisions` | `counted` | 0 | 0 |
+
+核對結果：
+
+- 兩個產物下載後計算的雜湊，與 GitHub 記錄的相同。
+- 收據的 `release_sha` 等於 manifest 的 `candidate_sha`，`environment` 等於 manifest 的 `target_environment`（`dev`）。
+- 重算的 manifest digest 相同（4.2）。
+- 產物內有收據，所以不需要改查工作記錄。仍以下方第 1 項的指令對照，該 run 只有一筆收據，內容相同。
+
+數字是 12:56:55Z 的狀態，之後的變動不會反映。以下說明收據的格式與判讀方式。
+
+Dev 部署的 migrate 工作在 migration 成功收據之後，多輸出一行 `receipt_kind` 為 `acceptance_prerequisite_counts` 的收據。只有 `ODP_DEPLOY_ENV` 剛好是 `dev` 才會查詢與輸出。
 
 程式在 `product_ops/deployment/cloud_run_job_entrypoint.py` 的 `_emit_acceptance_prerequisite_counts`。它另開一條連線，在 `REPEATABLE READ READ ONLY` 交易內查詢，單一查詢上限 10 秒、等待鎖定上限 5 秒。查詢失敗不影響 migration 的收據與結束碼。
 
@@ -183,11 +245,11 @@ Dev 部署的 migrate 工作在 migration 成功收據之後，多輸出一行 `
 
 **部署後在哪裡讀：**
 
-1. **部署工作記錄（現在就能用）**：`Runtime Release` 該次 run 的「Deploy the admitted artifact by immutable digest」工作。指令：`gh run view <run> --log | grep '"receipt_kind": "acceptance_prerequisite_counts"'`。
-2. **Runner 上的檔案**：`.odp_data/deployment/cloud-run-jobs/acceptance-prerequisite-counts.json`。
+1. **部署工作記錄**：`Deploy Dev` 該次 run 的「Deploy the admitted artifact by immutable digest」工作。指令：`gh run view <run> --log | grep '"receipt_kind": "acceptance_prerequisite_counts"'`。
+2. **部署產物（建議）**：`gh run download <run> -n runtime-release-dev-validation`，再開啟 `deployment/cloud-run-jobs/acceptance-prerequisite-counts.json`。檔案不存在時上傳步驟不會失敗，所以缺檔不代表 0，請改查第 1 項。
 3. **Cloud Logging 原始輸出**：工作 `oday-migration-r-<release SHA 前 12 碼>`，需要專案的讀取權限。
 
-**缺口，交回 Supervisor：部署產物不含第 2 項的檔案。** `runtime-release-dev-validation` 逐一列出要上傳的檔案（`.github/workflows/deploy-dev.yml:2644-2653`），沒有這一個，所以工作結束後檔案就不在了。本卡不修改 `.github`；若要長期保存，需另外把該路徑加入清單。
+DEV-9 回報的缺口（產物不含這個檔案）已由 `DEV-FIX-A9229740EF95E0AD`（PR #2127）補上。
 
 部署腳本讀不到收據時，檔案內容會是 `status: "unknown"` 加上 `readback_error`，沒有 `counts`，部署照常繼續：
 
@@ -200,12 +262,12 @@ Dev 部署的 migrate 工作在 migration 成功收據之後，多輸出一行 `
 
 ### 5.2 仍缺少的存取
 
-DEV-8 與 DEV-9 都沒有登入 Dev，也沒有使用 Dev 資料庫連線。執行主機上雖有設定好的 gcloud 登入，但那是個人帳號，沒有紀錄授權使用，因此沒有用它讀取 Dev。
+DEV-8、DEV-9 與 DEV-10 都沒有登入 Dev，也沒有使用 Dev 資料庫連線。執行主機上雖有設定好的 gcloud 登入，但那是個人帳號，沒有紀錄授權使用，因此沒有用它讀取 Dev。
 
 | 缺少的存取 | 影響的欄位 |
 | --- | --- |
 | `d4fe5181` 管理員的唯讀登入（使用者清單、身分稽核） | 該租戶各帳號與邀請的明細（數量改由 5.1 提供） |
-| `e34f2117` 管理員的唯讀登入 | 其餘帳號的明細、`foreign_exporter` |
+| `e34f2117` 管理員的唯讀登入 | 其餘帳號的明細 |
 | 任一有效的 Dev Web 登入 | API 與 Web 自行回報的 SHA、profile、digest |
 | 兩租戶各一個具 `sitescore:VIEW` 的帳號 | 決策的 ID 與內容（數量改由 5.1 提供） |
 | `d4fe5181` 可讀 AdLift 與 NetPlan 結果的帳號 | 實際執行的模型版本 |
@@ -226,14 +288,25 @@ GROUP BY 1, 2;
 
 ### 6.1 順序
 
-1. Dev 已部署包含 `585c8443` 的 `2fcda441`。仍要讀回兩端的 SHA、profile、digest。
-2. 下一次 Dev 部署包含 DEV-9 的修改後，從 5.1 的收據確認 `d4fe5181` 是否有管理員。
-3. 若沒有，由負責人決定是否採用 6.2，因為它需要修改契約。若有，跳過 6.2。
-4. 兩租戶的管理員各自邀請本租戶的帳號，由帳號本人接受並完成首次改密碼。使用新的使用者名稱。
-5. 從同一份收據確認兩租戶各有一筆已完成的 SiteScore 決策。若沒有，須先處理 SiteScore 模型停用的問題；不得直接寫入決策資料。
+**唯一的下一步：由 `d4fe5181` 的管理員以正式邀請補齊 4.4 列出的帳號。** 依 5.1 的判讀，`active_platform_admins` 為 1，所以不修改契約 §7.2，跳過 6.2。
+
+完整順序：
+
+1. **負責人**指明誰持有 `d4fe5181` 的管理員帳號，並由持有人確認能登入。若沒有人能登入，交回負責人決定如何恢復；6.2 不適用，因為該租戶已有管理員。
+2. 該管理員邀請 7 個帳號，`e34f2117` 的管理員邀請 1 個匯出帳號（4.4）。使用新的使用者名稱，由帳號本人接受並完成首次改密碼。
+3. 下一次 Dev 部署後，從新收據的 `active_invited_accounts` 核對數量與角色。
+4. 用有效登入讀回 API 與 Web 兩端的 SHA、profile、digest（4.2）。
+5. 解除 SiteScore 停用後，在兩個租戶各以正式流程完成一筆決策（4.5）。這一步可與第 1 至 4 步同時進行。
 6. 設定第 2 節的環境變數後，由原卡安排六組實跑。
 
-### 6.2 方案：部署期的「租戶首位管理員」模式（只在確認沒有管理員時採用）
+| 誰可以做 | 項目 |
+| --- | --- |
+| 可自行執行 | Supervisor 為 SiteScore 停用指定負責的卡（4.5）；下一次部署後唯讀讀回新收據 |
+| 須負責人決定或本人操作 | 指明 `d4fe5181` 管理員的持有人；發出與接受邀請；登入 Dev；SiteScore 的標記核准與模型放行 |
+
+### 6.2 方案：部署期的「租戶首位管理員」模式（目前不採用，僅備查）
+
+2026-12-25 的收據確認 `d4fe5181` 已有管理員，因此不需要這個方案。
 
 在現有的 `shared/identity/bootstrap.py` 增加一個必須明確開啟的模式，不新增第二套流程，也不新增 HTTP 路由。
 
@@ -258,6 +331,8 @@ GROUP BY 1, 2;
 不採用的做法：直接寫入身分表；把預設檢查改成只看單一租戶；放寬邀請或讀取的跨租戶限制；暫時停用 `e34f2117` 的帳號以繞過檢查；放寬驗收程式的固定租戶。
 
 ## 7. 沒有做的事
+
+DEV-10 只讀取 GitHub 上 run `51778484049` 的紀錄與產物，並更新本文。沒有登入或連線 Dev、觸發部署、重跑 CI、建立帳號、寫入決策或修改產品程式。
 
 DEV-9 只加入唯讀計數與讀回，並以本機隔離 PostgreSQL 測試。沒有連線 Dev、觸發部署、建立管理員、修改契約 §7.2、寫入決策或啟用模型。GitHub 上的部署紀錄（S8）只有讀取。以下是 DEV-8 的範圍：
 
