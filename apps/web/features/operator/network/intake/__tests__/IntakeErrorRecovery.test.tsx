@@ -97,11 +97,16 @@ describe("IntakeErrorRecovery preserved input drawer", () => {
     expect(screen.queryByTestId("error-action-retry")).toBeNull();
   });
 
-  it.each([false, null, undefined])("offers no retry when the backend answers %s, whatever the failure says", (retryAvailable) => {
+  it.each([
+    [false, "不可直接重試"],
+    [null, "重試狀態尚未提供"],
+    [undefined, "重試狀態尚未提供"],
+  ])("offers no retry when the backend answers %s, whatever the failure says", (retryAvailable, badge) => {
     render(<IntakeErrorRecovery stage="FAILED" onRetry={() => undefined} retryAvailable={retryAvailable}
       error={{ code: "FETCH_TIMEOUT", summary: "逾時", nextAction: "RETRY", retryable: true }} />);
     expect(screen.queryByTestId("error-action-retry")).toBeNull();
-    if (retryAvailable === false) expect(screen.getByTestId("error-retryable-badge")).toHaveTextContent("不可直接重試");
+    expect(screen.getByTestId("error-retryable-badge")).toHaveTextContent(badge);
+    expect(screen.getByTestId("error-retryable-badge")).not.toHaveTextContent("可自動重試");
   });
 
   it("keeps the offered retry beside a refusal that is itself not retryable", () => {

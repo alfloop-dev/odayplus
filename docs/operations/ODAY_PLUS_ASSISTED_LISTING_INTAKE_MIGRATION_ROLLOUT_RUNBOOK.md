@@ -859,6 +859,9 @@ the button from it alone within those stages. It comes from `_retryable_job` in
 | `false` | The command would refuse the job or the caller, or the case has no durable job |
 | `null` | The job could not be read. The API logs `retry availability is unknown`, and the screens offer no retry |
 
+The retry badge on the detail screen reads the same value: `可自動重試`, `不可直接重試`, or
+`重試狀態尚未提供` when there is no answer. It no longer reads the recorded failure's own flag.
+
 The list reads jobs only for the rows on the page it returns. `retryAvailable` does not
 read the cutover flag: while the source is still cut over the button can show, and pressing
 it displays the 409 above and changes neither the case nor the job. If a response is lost,

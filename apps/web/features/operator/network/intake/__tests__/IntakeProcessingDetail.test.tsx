@@ -162,6 +162,7 @@ describe("IntakeProcessingDetail production composition", () => {
       record={intake({
         stage: "QUARANTINED",
         correlationId: "corr-record-failure",
+        retryAvailable: false,
         failure: {
           code: "SOURCE_POLICY_BLOCKED",
           summary: "來源政策拒絕擷取",
@@ -186,6 +187,7 @@ describe("IntakeProcessingDetail production composition", () => {
     render(<IntakeProcessingDetail
       record={intake({
         stage: "FAILED",
+        retryAvailable: true,
         originalUrl: "https://www.synthetic.example/detail-50000001.html",
         canonicalUrl: "https://www.synthetic.example/detail-50000001.html",
         heatZoneId: "HZ-TPE",

@@ -43,8 +43,13 @@ export function IntakeErrorRecovery({
     (error as any)?.message ??
     (error as IntakeApiError | undefined)?.summary ??
     "UNAVAILABLE - 後端尚未提供錯誤明細。";
-  // A refused command describes itself, not the case: the case's own answer wins.
-  const isRetryable = retryAvailable ?? (error as any)?.retryable ?? false;
+  // The badge and the button read the same backend answer. The error's own
+  // `retryable` flag describes the failure or a refused command, not the case.
+  const retryBadge = retryAvailable === true
+    ? { label: "↺ 可自動重試 (Retryable)", background: "#fef3c7", color: "#92400e" }
+    : retryAvailable === false
+      ? { label: "🚫 不可直接重試 (Non-retryable)", background: "#fee2e2", color: "#b91c1c" }
+      : { label: "重試狀態尚未提供 (UNAVAILABLE)", background: "#f1f5f9", color: "#475569" };
   const corrId =
     (error as any)?.correlation_id ??
     (error as IntakeApiError | undefined)?.correlationId ??
@@ -121,12 +126,12 @@ export function IntakeErrorRecovery({
             fontWeight: 700,
             padding: "2px 8px",
             borderRadius: "999px",
-            background: isRetryable ? "#fef3c7" : "#fee2e2",
-            color: isRetryable ? "#92400e" : "#b91c1c",
+            background: retryBadge.background,
+            color: retryBadge.color,
           }}
           data-testid="error-retryable-badge"
         >
-          {isRetryable ? "↺ 可自動重試 (Retryable)" : "🚫 不可直接重試 (Non-retryable)"}
+          {retryBadge.label}
         </span>
       </div>
 
