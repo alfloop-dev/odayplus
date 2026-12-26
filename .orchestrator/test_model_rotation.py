@@ -1416,6 +1416,35 @@ class SupportedModelCompatibilityTests(unittest.TestCase):
         test_same_worker_failure_rotates_only_once(self.path)
 
 
+# A reopened card is dispatchable only after Orchestrator answered that round.
+# These are the records the native `reopen` and `note` commands write
+# (scripts/ai_status.py task_command_event): the reviewer's finding is event v1
+# and Orchestrator's later note, v2, is the decision that answers it.
+DECIDED_REOPEN_FIELDS = {
+    "priority": "P2",
+    "review_reopen_count": 1,
+    "task_event_version": 2,
+    "review_reopen_history": [{
+        "event_schema_version": 1, "event_id": "a" * 32, "event_version": 1,
+        "count": 1, "at": "2026-12-01T00:00:00Z", "by": "Codex", "owner": "Antigravity5",
+        "reason": "review_finding", "category": "substantive_review", "is_churn": True,
+        "message": "Add the missing regression test",
+    }],
+    "note_history": [{
+        "event_schema_version": 1, "event_id": "b" * 32, "event_version": 2,
+        "ts": "2026-12-01T00:05:00Z", "agent": "Orchestrator", "type": "note",
+        "task_id": "ODP-TEST-ROT", "message": "Antigravity5 repairs with the regression first",
+        "decided_event": {
+            "event_schema_version": 1, "task_id": "ODP-TEST-ROT",
+            "event_id": "a" * 32, "event_version": 1,
+        },
+    }],
+}
+# Counterexample: a reopen count with no identifiable event and no recorded
+# decision is unknown history. It must stop dispatch, not be read as settled.
+UNDECIDED_REOPEN_FIELDS = {"priority": "P2", "review_reopen_count": 1}
+
+
 class CooldownLifecycleTests(unittest.TestCase):
     """Real adapter -> launch -> queue wait/resume, with no live processes."""
 
@@ -1441,7 +1470,7 @@ class CooldownLifecycleTests(unittest.TestCase):
         return task, request, event
 
     def _run_queue(self, task_fields, *, both_cooling=False, terminal_pin=False, move_owner=False,
-                   retry_parent=None, move_at=None):
+                   undecided=False, retry_parent=None, move_at=None):
         task, request, event = self._queue_context(task_fields)
         state = {"queue": {"events": {}}, "workers": {}}
         clock = [datetime.now(UTC).replace(microsecond=0)]
@@ -1489,6 +1518,20 @@ class CooldownLifecycleTests(unittest.TestCase):
             mock.patch.object(sv, "persist_task_reassignment") as reassign,
             mock.patch.object(sv, "mark_provider_dispatch_paused") as pause,
         ):
+            if undecided:
+                mr.record_exhaustion(self.config, "antigravity5", 900, pool="claude")
+                for seconds in (0, 901):
+                    clock[0] += timedelta(seconds=seconds)
+                    sv.process_queue(self.config, state, {})
+                    record = state["queue"]["events"][event["event_id"]]
+                    self.assertNotIn(record["status"], {"started", "retry_backoff"})
+                    self.assertNotIn(mr.DISPATCH_WAIT_KEY, record)
+                adapter.deliver.assert_not_called()
+                workspace.assert_not_called()
+                sync.assert_not_called()
+                self.assertEqual(state["workers"], {})
+                self.assertEqual(task["owner"], "Antigravity5")
+                return
             if terminal_pin:
                 self.settings["model_policy"] = {"high_risk_model": "claude-opus-4-6-thinking"}
                 self.assertTrue(sv.process_queue(self.config, state, {}))
@@ -1585,10 +1628,12 @@ class CooldownLifecycleTests(unittest.TestCase):
             sync.assert_called_once()
 
     def test_p0_p1_and_reopened_wait_then_resume_same_owner_exact_model(self):
-        for fields in ({"priority": "P0"}, {"priority": "P1"},
-                       {"priority": "P2", "review_reopen_count": 1}):
+        for fields in ({"priority": "P0"}, {"priority": "P1"}, DECIDED_REOPEN_FIELDS):
             with self.subTest(fields=fields):
                 self._run_queue(fields)
+
+    def test_undecided_reopen_history_never_dispatches_or_waits_for_capacity(self):
+        self._run_queue(UNDECIDED_REOPEN_FIELDS, undecided=True)
 
     def test_both_pools_cooling_wait_then_resume_high_model(self):
         self._run_queue({"priority": "P0"}, both_cooling=True)
@@ -1643,7 +1688,7 @@ class CooldownLifecycleTests(unittest.TestCase):
         self.assertEqual(parent["retry_count"], 1)
 
     def test_poll_workers_waits_without_replaying_failed_parent_then_resumes(self):
-        for fields in ({"priority": "P0"}, {"priority": "P2", "review_reopen_count": 1}):
+        for fields in ({"priority": "P0"}, DECIDED_REOPEN_FIELDS):
             with self.subTest(fields=fields):
                 self._run_retry_poll(fields)
 

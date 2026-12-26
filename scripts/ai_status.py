@@ -19,7 +19,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 COMMAND_TIMEOUT_SECONDS = 8.0
 from zoneinfo import ZoneInfo
@@ -89,7 +89,7 @@ from multi_repo_registry import (
     task_artifact_repository_ids,
     task_repository_id,
 )
-from runtime_state import enqueue_event, load_runtime_state
+from runtime_state import enqueue_event, load_event_queue, load_runtime_state
 from task_archive import (
     ARCHIVE_TASKS_DIR,
     TaskResolver,
@@ -533,6 +533,15 @@ def _continuation_nonnegative_int(value: Any) -> int:
         return 0
 
 
+def _continuation_task_event_version(task: dict[str, Any]) -> tuple[int, str | None]:
+    raw = task.get("task_event_version", 0)
+    if raw is None:
+        return 0, None
+    if type(raw) is not int or raw < 0:
+        return 0, "task_event_version is malformed"
+    return raw, None
+
+
 BLOCKER_PROSE_FIELDS = (
     "next", "waiting_for", "blocker", "blocked_by", "failure_reason",
     "last_failure_reason", "push_status",
@@ -590,62 +599,186 @@ def blocker_provenance_error(task: dict[str, Any]) -> str | None:
     return None
 
 
-def blocked_task_prose_context(task: dict[str, Any]) -> str:
-    """Return blocker prose without task/dependency identifiers, code identifiers, and paths.
+_NO_ALT_APPROVAL_FIELDS = (
+    "review_churn_reassigned_at_count",
+    "review_churn_last_reassigned_at",
+    "review_churn_previous_owner",
+)
 
-    Titles and summaries describe the work, not why a blocked task is waiting.
-    Continuation eligibility must therefore inspect only the same blocker-facing
-    fields used by Supervisor. Only a valid Human/Ops adjudication can classify
-    exact spans as resolved, historical or other-task; unclassified fields and
-    current spans retain the legacy keyword guard. This is not authorization.
-    We remove identifiers whose tokens can look
-    like hard-gate markers (for example ``...-DATASET-...``), code identifiers,
-    file paths, backtick snippets, key=value pairs, and CI job references.
-    """
-    identifiers = [str(task.get("id") or "")]
-    identifiers.extend(str(dep) for dep in (task.get("depends_on") or []))
-    classifications = {}
-    if "blocker_provenance" in task and blocker_provenance_error(task) is None:
-        classifications = task["blocker_provenance"]["fields"]
-    raw_context = " ".join(
-        "".join(segment["text"] for segment in classifications[key] if segment["kind"] == "current")
-        if key in classifications else str(task.get(key) or "")
-        for key in BLOCKER_PROSE_FIELDS
+class ReviewChurnWaitBound(NamedTuple):
+    mode: str  # "threshold" | "no_alt" | "blocker"
+    escalated_count: int = 0
+    escalated_at: str = ""
+    no_alt_count: int = 0
+    no_alt_at: str = ""
+    no_alt_owner: str = ""
+
+
+def _approval_has_no_alt_binding(approval: dict[str, Any]) -> bool:
+    return any(field in approval for field in _NO_ALT_APPROVAL_FIELDS)
+
+
+def _continuation_no_alt_wait_bound(source: dict[str, Any]) -> tuple[int, str, str] | None:
+    """Return ``(reassigned_count, last_reassigned_at, previous_owner)`` recorded by ``source``."""
+    raw_count = source.get("review_churn_reassigned_at_count")
+    if isinstance(raw_count, bool):
+        return None
+    reassigned_count = _continuation_nonnegative_int(raw_count)
+    last_reassigned_at = str(source.get("review_churn_last_reassigned_at") or "").strip()
+    previous_owner = canonical_agent_name(source.get("review_churn_previous_owner"))
+    if reassigned_count <= 0 or parse_timestamp(last_reassigned_at) is None or not previous_owner:
+        return None
+    return (reassigned_count, last_reassigned_at, previous_owner)
+
+
+def _approval_review_churn_wait_bound(approval: dict[str, Any]) -> ReviewChurnWaitBound | None:
+    """Return the review-churn wait ``approval`` itself records, never one inferred from the task."""
+    if _approval_has_no_alt_binding(approval):
+        no_alt_bound = _continuation_no_alt_wait_bound(approval)
+        if no_alt_bound is None:
+            return None
+        return ReviewChurnWaitBound(
+            mode="no_alt",
+            no_alt_count=no_alt_bound[0],
+            no_alt_at=no_alt_bound[1],
+            no_alt_owner=no_alt_bound[2],
+        )
+    raw_escalated = approval.get("review_churn_escalated_at_count")
+    if isinstance(raw_escalated, bool):
+        return None
+    escalated_count = _continuation_nonnegative_int(raw_escalated)
+    escalated_at = str(approval.get("review_churn_escalated_at") or "").strip()
+    if escalated_count > 0 or escalated_at:
+        return ReviewChurnWaitBound(
+            mode="threshold", escalated_count=escalated_count, escalated_at=escalated_at
+        )
+    if approval.get("covered_blocker_refs"):
+        return ReviewChurnWaitBound(mode="blocker")
+    return None
+
+
+def _resolve_active_review_churn_wait(
+    task: dict[str, Any],
+    *,
+    state: dict[str, Any] | None = None,
+) -> tuple[ReviewChurnWaitBound | None, str | None]:
+    """Return the active, unconsumed review-churn wait bound for ``task``."""
+    task_id = str(task.get("id") or "").strip()
+    escalated_count = _continuation_nonnegative_int(task.get("review_churn_escalated_at_count"))
+    escalated_at = str(task.get("review_churn_escalated_at") or "").strip()
+    reassigned_count = _continuation_nonnegative_int(task.get("review_churn_reassigned_at_count"))
+    last_reassigned_at = str(task.get("review_churn_last_reassigned_at") or "").strip()
+    consumed_at_raw = str(task.get("review_churn_continuation_consumed_at") or "").strip()
+    owner = canonical_agent_name(task.get("owner"))
+    previous_owner = canonical_agent_name(task.get("review_churn_previous_owner"))
+
+    has_open_review_churn_blocker = (
+        isinstance(state, dict)
+        and bool(task_id)
+        and any(
+            _is_continuation_eligible_blocker(task_id, blocker)
+            for blocker in (state.get("blockers") or [])
+        )
+    )
+    has_threshold_marker = escalated_count > 0 or bool(escalated_at)
+    has_no_alt_marker = (
+        reassigned_count > 0
+        and bool(last_reassigned_at)
+        and bool(owner)
+        and bool(previous_owner)
+        and previous_owner.casefold() == owner.casefold()
+    )
+    if not (has_threshold_marker or has_no_alt_marker or has_open_review_churn_blocker):
+        return None, "task was not escalated by review churn"
+
+    consumed_dt = parse_timestamp(consumed_at_raw) if consumed_at_raw else None
+    escalated_dt = parse_timestamp(escalated_at) if escalated_at else None
+    blocked_dt = parse_timestamp(last_reassigned_at) if last_reassigned_at else None
+
+    threshold_consumed = False
+    if has_threshold_marker:
+        if escalated_count > 0 and reassigned_count >= escalated_count:
+            threshold_consumed = True
+        elif (
+            escalated_dt is not None
+            and consumed_dt is not None
+            and consumed_dt.astimezone(UTC) >= escalated_dt.astimezone(UTC)
+            and (escalated_count == 0 or reassigned_count >= escalated_count)
+        ):
+            threshold_consumed = True
+
+    no_alt_consumed = (
+        has_no_alt_marker
+        and blocked_dt is not None
+        and consumed_dt is not None
+        and consumed_dt.astimezone(UTC) >= blocked_dt.astimezone(UTC)
     )
 
-    # 1. Strip code blocks and inline backticks
-    context = re.sub(r"```[\s\S]*?```", " ", raw_context)
-    context = re.sub(r"`[^`]*`", " ", context)
+    threshold_active = has_threshold_marker and not threshold_consumed
+    no_alt_active = has_no_alt_marker and blocked_dt is not None and not no_alt_consumed
+    if threshold_active and no_alt_active:
+        if (
+            escalated_count == 0
+            and escalated_dt is not None
+            and blocked_dt is not None
+            and blocked_dt.astimezone(UTC) > escalated_dt.astimezone(UTC)
+        ):
+            return (
+                ReviewChurnWaitBound(
+                    mode="no_alt",
+                    no_alt_count=reassigned_count,
+                    no_alt_at=last_reassigned_at,
+                    no_alt_owner=previous_owner,
+                ),
+                None,
+            )
+        return (
+            ReviewChurnWaitBound(
+                mode="threshold",
+                escalated_count=escalated_count,
+                escalated_at=escalated_at,
+            ),
+            None,
+        )
+    if threshold_active:
+        return (
+            ReviewChurnWaitBound(
+                mode="threshold",
+                escalated_count=escalated_count,
+                escalated_at=escalated_at,
+            ),
+            None,
+        )
+    if no_alt_active:
+        return (
+            ReviewChurnWaitBound(
+                mode="no_alt",
+                no_alt_count=reassigned_count,
+                no_alt_at=last_reassigned_at,
+                no_alt_owner=previous_owner,
+            ),
+            None,
+        )
+    if has_open_review_churn_blocker:
+        return ReviewChurnWaitBound(mode="blocker"), None
+    return None, "review-churn escalation has already been consumed"
 
-    # 2. Strip <key>=<value> pairs
-    context = re.sub(r"[A-Za-z0-9_.\-/]+\s*=\s*[A-Za-z0-9_.\-/]+", " ", context)
 
-    # 3. Strip paths with slashes or files with specified extensions (.py .sh .tf .yml .yaml .json)
-    context = re.sub(r"[A-Za-z0-9_.\-]*/[A-Za-z0-9_.\-/]+", " ", context)
-    context = re.sub(
-        r"\b[A-Za-z0-9_.\-]+\.(?:py|sh|tf|yml|yaml|json)\b",
-        " ",
-        context,
-        flags=re.IGNORECASE,
-    )
-
-    # 4. Strip snake_case identifiers containing underscore
-    context = re.sub(r"\b[A-Za-z0-9_]*_[A-Za-z0-9_]*\b", " ", context)
-
-    # 5. Strip job references (e.g. 'deploy 相關 job', 'build job', 'deploy job')
-    context = re.sub(
-        r"\b[A-Za-z0-9_.\-]+\s*(?:相關\s*)?job\b", " ", context, flags=re.IGNORECASE
-    )
-
-    context = context.casefold()
-    for identifier in identifiers:
-        token = identifier.strip().casefold()
-        if token:
-            context = context.replace(token, " ")
-    return context
+def _review_churn_escalation_is_active(
+    task: dict[str, Any],
+    *,
+    state: dict[str, Any] | None = None,
+) -> tuple[bool, str | None]:
+    """Return whether a task has an active, unconsumed review-churn escalation."""
+    wait_bound, error = _resolve_active_review_churn_wait(task, state=state)
+    return wait_bound is not None, error
 
 
-def continuation_approval_gate_error(task: dict[str, Any]) -> str | None:
+def continuation_approval_gate_error(
+    task: dict[str, Any],
+    *,
+    state: dict[str, Any] | None = None,
+) -> str | None:
     """Return why a task is not eligible for Human/Ops continuation.
 
     Continuation approval is deliberately narrower than a generic human gate:
@@ -683,53 +816,15 @@ def continuation_approval_gate_error(task: dict[str, Any]) -> str | None:
         provenance_error = blocker_provenance_error(task)
         if provenance_error:
             return provenance_error
-    blocker_context = blocked_task_prose_context(task)
-    try:
-        churn_reassigned_count = max(0, int(task.get("review_churn_reassigned_at_count", 0) or 0))
-    except (TypeError, ValueError):
-        churn_reassigned_count = 0
-    try:
-        churn_escalated_count = max(
-            0, int(task.get("review_churn_escalated_at_count", 0) or 0)
-        )
-    except (TypeError, ValueError):
-        churn_escalated_count = 0
-    if not (
-        task.get("review_churn_escalated_at")
-        or churn_escalated_count
-        or churn_reassigned_count
-        or "review churn" in blocker_context
-    ):
-        return "task was not escalated by review churn"
-
-    hard_gate_markers = (
-        "credential",
-        "secret",
-        "password",
-        "token",
-        "deploy",
-        "deployment",
-        "production",
-        "prod ",
-        "live-e2e",
-        "live rollout",
-        "dataset",
-        "attestation",
-        "external-data",
-        "external data",
-        "external authorization",
-        "approval required",
-        "approval gate",
-        "authorization",
-        "manual approval",
-        "human gate",
-        "operator intervention",
-        "merge queue",
-        "sign-off",
-        "signoff",
-    )
-    if any(marker in blocker_context for marker in hard_gate_markers):
-        return "task carries an independent credentials/deployment/production or human gate"
+    is_active, active_error = _review_churn_escalation_is_active(task, state=state)
+    if not is_active:
+        return active_error
+    if isinstance(state, dict):
+        task_id = str(task.get("id") or "").strip()
+        if task_id:
+            eligible_open, ineligible_open = _open_human_blockers_partition(state, task_id)
+            if (eligible_open or ineligible_open) and not eligible_open:
+                return "task has open Human/Ops blockers that are not bound to a verifiable review_churn continuation"
     return None
 
 
@@ -749,14 +844,130 @@ def continuation_approval_is_expired(
     return expires_at.astimezone(UTC) <= current.astimezone(UTC)
 
 
+def continuation_approval_is_version_superseded(
+    task: dict[str, Any],
+    approval: dict[str, Any],
+    *,
+    now: datetime | None = None,
+) -> bool:
+    """Return True only for a well-formed issued approval older than task_event_version.
+
+    Expired approvals are retired as ``expired`` rather than ``rejected``, and
+    malformed, tampered, wrong-scope, wrong-issuer, or future-version records
+    return False so they remain fail-closed.
+    """
+    if not isinstance(task, dict) or not isinstance(approval, dict):
+        return False
+    if str(approval.get("status") or "").strip().lower() != "issued":
+        return False
+    task_id = str(task.get("id") or "").strip()
+    if not task_id:
+        return False
+    if str(approval.get("task_id") or "").strip() != task_id:
+        return False
+    if str(approval.get("task_scope") or "").strip() != task_id:
+        return False
+    scope = approval.get("scope")
+    scoped_task_id = scope.get("task_id") if isinstance(scope, dict) else scope
+    if str(scoped_task_id or "").strip() != task_id:
+        return False
+    if canonical_agent_name(approval.get("issued_by")) != "Human/Ops":
+        return False
+    if not str(approval.get("approval_id") or "").strip():
+        return False
+    if not _continuation_approval_nonce_is_valid(approval.get("nonce")):
+        return False
+    reason = str(approval.get("reason") or "").strip()
+    if not reason or len(reason) > CONTINUATION_APPROVAL_MAX_REASON_LENGTH:
+        return False
+    issued_at = parse_timestamp(approval.get("issued_at"))
+    expires_at = parse_timestamp(approval.get("expires_at"))
+    if issued_at is None or expires_at is None:
+        return False
+    current = now or datetime.now(UTC)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=UTC)
+    current = current.astimezone(UTC)
+    if issued_at.astimezone(UTC) > current:
+        return False
+    if expires_at.astimezone(UTC) <= issued_at.astimezone(UTC):
+        return False
+    if expires_at.astimezone(UTC) <= current:
+        return False
+    if "task_event_version" not in approval:
+        return False
+    raw_approval_version = approval.get("task_event_version")
+    if type(raw_approval_version) is not int or raw_approval_version < 0:
+        return False
+    task_event_version, version_error = _continuation_task_event_version(task)
+    if version_error:
+        return False
+    return raw_approval_version < task_event_version
+
+
+def retire_expired_continuation_approval(
+    task: dict[str, Any],
+    *,
+    now: str,
+) -> dict[str, Any]:
+    approval = task["human_continuation_approval"]
+    expired = dict(approval)
+    expired.update(
+        {
+            "status": "expired",
+            "expired_at": now,
+            "consumed_at": None,
+            "consumed_by": None,
+            "consumption_reason": "approval expired before Supervisor consumption",
+        }
+    )
+    history = task.get("human_continuation_approval_history")
+    history = list(history) if isinstance(history, list) else []
+    history.append(expired)
+    task["human_continuation_approval_history"] = history
+    task.pop("human_continuation_approval", None)
+    return expired
+
+
+def retire_superseded_continuation_approval(
+    task: dict[str, Any],
+    *,
+    now: str,
+    reason: str,
+    rejected_by: str,
+    superseded_by_task_event_version: int | None = None,
+) -> dict[str, Any]:
+    approval = task["human_continuation_approval"]
+    rejected = dict(approval)
+    updates: dict[str, Any] = {
+        "status": "rejected",
+        "rejected_at": now,
+        "rejected_by": rejected_by,
+        "rejection_reason": reason,
+        "consumed_at": None,
+        "consumed_by": None,
+        "consumption_reason": reason,
+    }
+    if type(superseded_by_task_event_version) is int and superseded_by_task_event_version >= 0:
+        updates["superseded_by_task_event_version"] = superseded_by_task_event_version
+    rejected.update(updates)
+    history = task.get("human_continuation_approval_history")
+    history = list(history) if isinstance(history, list) else []
+    history.append(rejected)
+    task["human_continuation_approval_history"] = history
+    task.pop("human_continuation_approval", None)
+    return rejected
+
+
 def continuation_approval_validation_error(
     task: dict[str, Any],
     approval: dict[str, Any],
     *,
     now: datetime | None = None,
+    state: dict[str, Any] | None = None,
 ) -> str | None:
     """Validate the immutable facts Supervisor needs before consuming approval."""
-    gate_error = continuation_approval_gate_error(task)
+    gate_error = continuation_approval_gate_error(task, state=state)
     if gate_error:
         return gate_error
     if not isinstance(approval, dict):
@@ -784,6 +995,8 @@ def continuation_approval_validation_error(
     for epoch_field in ("review_reopen_count", "review_churn_escalated_at_count"):
         if epoch_field not in approval:
             continue
+        if isinstance(approval.get(epoch_field), bool):
+            return f"approval {epoch_field} is malformed"
         try:
             approval_epoch = max(0, int(approval.get(epoch_field) or 0))
             task_epoch = max(0, int(task.get(epoch_field) or 0))
@@ -795,6 +1008,109 @@ def continuation_approval_validation_error(
         "review_churn_escalated_at"
     ):
         return "approval review-churn escalation epoch does not match the task"
+    if "review_churn_reassigned_at_count" in approval:
+        raw_approval_reassigned = approval.get("review_churn_reassigned_at_count")
+        if isinstance(raw_approval_reassigned, bool):
+            return "approval review_churn_reassigned_at_count is malformed"
+        try:
+            approval_reassigned = max(0, int(raw_approval_reassigned or 0))
+            task_reassigned = max(0, int(task.get("review_churn_reassigned_at_count") or 0))
+        except (TypeError, ValueError):
+            return "approval review_churn_reassigned_at_count is malformed"
+        if approval_reassigned != task_reassigned:
+            return "approval review_churn_reassigned_at_count does not match the task"
+    if "review_churn_last_reassigned_at" in approval and (
+        str(approval.get("review_churn_last_reassigned_at") or "").strip()
+        != str(task.get("review_churn_last_reassigned_at") or "").strip()
+    ):
+        return "approval review_churn_last_reassigned_at does not match the task"
+    if "review_churn_previous_owner" in approval:
+        approval_prev = canonical_agent_name(approval.get("review_churn_previous_owner"))
+        task_prev = canonical_agent_name(task.get("review_churn_previous_owner"))
+        task_owner = canonical_agent_name(task.get("owner"))
+        if (
+            not approval_prev
+            or approval_prev.casefold() != task_prev.casefold()
+            or approval_prev.casefold() != task_owner.casefold()
+        ):
+            return "approval review_churn_previous_owner does not match the task"
+    for bound_field in ("task_event_version", "covered_blocker_refs", "covered_reopen_refs"):
+        if bound_field not in approval:
+            return f"approval does not bind {bound_field}; Human/Ops must issue a new approval"
+    approval_version = approval.get("task_event_version")
+    if type(approval_version) is not int or approval_version < 0:
+        return "approval task_event_version is malformed"
+    task_event_version, version_error = _continuation_task_event_version(task)
+    if version_error:
+        return f"task {version_error}"
+    if approval_version != task_event_version:
+        return "approval task_event_version does not match the task"
+    raw_covered = approval.get("covered_blocker_refs")
+    if not isinstance(raw_covered, list):
+        return "approval covered_blocker_refs is malformed"
+    if len(raw_covered) > 1:
+        return "approval covers multiple blockers; bind a single provable blocker identity or escalate to Supervisor"
+    if len(raw_covered) == 1:
+        entry = raw_covered[0]
+        if not isinstance(entry, dict):
+            return "approval covered_blocker_refs entry is malformed"
+        has_valid_v1 = (
+            entry.get("event_schema_version") == 1
+            and bool(str(entry.get("event_id") or "").strip())
+            and type(entry.get("event_version")) is int
+            and entry["event_version"] > 0
+        )
+        has_valid_legacy = (
+            isinstance(entry.get("legacy_blocker_fingerprint"), str)
+            and bool(entry["legacy_blocker_fingerprint"].strip())
+        )
+        if not (has_valid_v1 or has_valid_legacy):
+            return "approval covered_blocker_refs entry is malformed"
+        if has_valid_v1 and entry["event_version"] > approval_version:
+            return "approval covered_blocker_refs event_version exceeds task_event_version"
+    if isinstance(state, dict):
+        eligible_open, ineligible_open = _open_human_blockers_partition(state, task_id)
+        if raw_covered:
+            bound = _find_blocker_by_identity_ref(state, task_id, raw_covered[0])
+            if bound is None or not _is_continuation_eligible_blocker(task_id, bound):
+                return "approval covered_blocker_refs does not match an open verifiable review_churn blocker"
+        elif eligible_open or ineligible_open:
+            return "task has open Human/Ops blockers that are not bound to a verifiable review_churn continuation"
+    active_wait, active_error = _resolve_active_review_churn_wait(task, state=state)
+    if active_wait is None:
+        return active_error
+    has_no_alt_fields = _approval_has_no_alt_binding(approval)
+    if active_wait.mode == "no_alt":
+        if _approval_review_churn_wait_bound(approval) != active_wait:
+            return "approval review-churn wait binding does not match active candidate-exhaustion wait"
+    elif has_no_alt_fields:
+        return f"approval binds candidate-exhaustion wait instead of active {active_wait.mode} wait"
+    raw_reopens = approval.get("covered_reopen_refs")
+    if not isinstance(raw_reopens, list):
+        return "approval covered_reopen_refs is malformed"
+    if active_wait.mode == "no_alt" and not raw_covered and not raw_reopens:
+        return "approval covered_reopen_refs must bind verifiable same-round review_reopen_history evidence"
+    valid_churn_reopens = {
+        (entry["event_id"], entry["event_version"])
+        for entry in _continuation_provable_reopen_refs(
+            task,
+            task_id,
+            task_event_version=approval_version,
+            wait_bound=active_wait,
+            bound_blocker=(
+                _find_blocker_by_identity_ref(state, task_id, raw_covered[0]) if raw_covered else None
+            ),
+            has_bound_blocker_ref=bool(raw_covered),
+        )
+    }
+    for entry in raw_reopens:
+        ref = _normalized_task_event_ref(task_id, entry)
+        if ref is None or ref[2] <= 0:
+            return "approval covered_reopen_refs entry is malformed"
+        if ref[2] > approval_version:
+            return "approval covered_reopen_refs event_version exceeds task_event_version"
+        if (ref[1], ref[2]) not in valid_churn_reopens:
+            return "approval covered_reopen_refs does not match a valid substantive churn reopen"
     if canonical_agent_name(approval.get("issued_by")) != "Human/Ops":
         return "approval issuer is not Human/Ops"
     if not str(approval.get("approval_id") or "").strip():
@@ -820,6 +1136,1305 @@ def continuation_approval_validation_error(
     if expires_at.astimezone(UTC) <= current:
         return "approval has expired"
     return None
+
+
+def _timestamp_strictly_later(candidate: Any, reference: Any) -> bool:
+    left = parse_timestamp(candidate)
+    right = parse_timestamp(reference)
+    if left is None or right is None:
+        return False
+    return left.astimezone(UTC) > right.astimezone(UTC)
+
+
+def _truncate_status_description(text: str, limit: int = 140) -> str:
+    cleaned = " ".join(str(text or "").split())
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: max(0, limit - 3)].rstrip() + "..."
+
+
+def _normalized_task_event_ref(task_id: str, record: Any) -> tuple[str, str, int] | None:
+    if not task_id or not isinstance(record, dict):
+        return None
+    ref_task_id = str(record.get("task_id") or task_id).strip()
+    if ref_task_id != task_id:
+        return None
+    if record.get("event_schema_version") == 1:
+        event_id = str(record.get("event_id") or "").strip()
+        version = record.get("event_version")
+        if event_id and type(version) is int and version > 0:
+            return (task_id, event_id, version)
+    legacy_id = str(record.get("legacy_event_id") or "").strip()
+    if legacy_id.startswith("legacy:") and len(legacy_id) > len("legacy:"):
+        return (task_id, legacy_id, 0)
+    return None
+
+
+def _record_matches_task_event_ref(record: Any, ref: tuple[str, str, int] | None) -> bool:
+    if ref is None or not isinstance(record, dict):
+        return False
+    if ref[2] > 0:
+        return (
+            record.get("event_schema_version") == 1
+            and str(record.get("task_id") or "").strip() == ref[0]
+            and str(record.get("event_id") or "").strip() == ref[1]
+            and type(record.get("event_version")) is int
+            and record.get("event_version") == ref[2]
+        )
+    if ref[1].startswith("legacy:"):
+        is_v1 = (
+            record.get("event_schema_version") == 1
+            and type(record.get("event_version")) is int
+            and record.get("event_version") > 0
+        )
+        return (
+            not is_v1
+            and str(record.get("task_id") or "").strip() == ref[0]
+            and str(record.get("legacy_event_id") or "").strip() == ref[1]
+        )
+    return False
+
+
+def _legacy_task_event_id(task_id: str, kind: str, payload: dict[str, Any]) -> str:
+    canonical = json.dumps(
+        {"task_id": task_id, "kind": kind, **payload},
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return f"legacy:{hashlib.sha256(canonical.encode('utf-8')).hexdigest()[:32]}"
+
+
+def _event_ref_to_dict(ref: tuple[str, str, int]) -> dict[str, Any]:
+    if ref[2] > 0:
+        return {
+            "event_schema_version": 1,
+            "task_id": ref[0],
+            "event_id": ref[1],
+            "event_version": ref[2],
+        }
+    return {
+        "task_id": ref[0],
+        "legacy_event_id": ref[1],
+    }
+
+
+class OrchestratorDecisionCoverage(NamedTuple):
+    bound_v1_refs: frozenset[tuple[str, int]]
+    bound_legacy_ids: frozenset[str]
+
+
+def orchestrator_note_decided_ref(entry: Any, task_id: str) -> tuple[str, str, int] | None:
+    """The event an Orchestrator note decides, or None when it decides nothing.
+
+    Ordinary Orchestrator notes without decided_event never settle or cover
+    events, and a malformed or future decided_event fails closed.
+    """
+    if not isinstance(entry, dict) or canonical_agent_name(entry.get("agent")) != "Orchestrator":
+        return None
+    ver = entry.get("event_version")
+    if not (
+        entry.get("event_schema_version") == 1
+        and type(ver) is int
+        and ver > 0
+        and str(entry.get("event_id") or "").strip()
+        and str(entry.get("task_id") or task_id).strip() == task_id
+    ):
+        return None
+    ref = _normalized_task_event_ref(task_id, entry.get("decided_event"))
+    return ref if ref is not None and ref[2] < ver else None
+
+
+def task_orchestrator_decision_coverage(
+    task: dict[str, Any],
+    task_id: str,
+) -> OrchestratorDecisionCoverage:
+    refs = [
+        ref
+        for entry in task.get("note_history") or []
+        if (ref := orchestrator_note_decided_ref(entry, task_id)) is not None
+    ]
+    return OrchestratorDecisionCoverage(
+        bound_v1_refs=frozenset((ref[1], ref[2]) for ref in refs if ref[2] > 0),
+        bound_legacy_ids=frozenset(ref[1] for ref in refs if ref[2] == 0),
+    )
+
+
+def orchestrator_decision_covers_event(
+    coverage: OrchestratorDecisionCoverage,
+    *,
+    task_id: str,
+    event_id: str = "",
+    event_version: int = 0,
+    legacy_event_id: str = "",
+    event_at: str = "",
+    decision_event: dict[str, Any] | None = None,
+    reopen_count: int = 0,
+) -> bool:
+    if event_version > 0 and event_id:
+        if (event_id, event_version) in coverage.bound_v1_refs:
+            return True
+        return False
+    if legacy_event_id and legacy_event_id in coverage.bound_legacy_ids:
+        return True
+    if isinstance(decision_event, dict) and str(decision_event.get("task_id") or "").strip() == task_id:
+        handed_legacy_id = str(decision_event.get("legacy_event_id") or "").strip()
+        legacy_matches = not (legacy_event_id and handed_legacy_id) or handed_legacy_id == legacy_event_id
+        presented = (
+            legacy_matches
+            and not _timestamp_strictly_later(event_at, decision_event.get("at"))
+            and _continuation_nonnegative_int(decision_event.get("review_reopen_count")) >= reopen_count
+        )
+        if presented:
+            if (
+                decision_event.get("settled_by_event_id")
+                and handed_legacy_id
+                and handed_legacy_id in coverage.bound_legacy_ids
+            ):
+                return True
+    return False
+
+
+class TaskDecisionEvent(NamedTuple):
+    """One native note/reopen, identified the way ``task_command_event`` wrote it.
+
+    ``version`` is 0 for a record that predates (or does not carry) the event
+    contract. That is unknown history, never an adjudication. ``legacy_id``
+    gives such a record a stable identity derived only from immutable native
+    fields so its Orchestrator wait can be restored once without duplicating
+    blockers or handoffs.
+    """
+
+    kind: str
+    event_id: str
+    version: int
+    at: str
+    agent: str
+    message: str
+    legacy_id: str = ""
+
+
+def _task_event_from_entry(task_id: str, kind: str, entry: dict[str, Any]) -> TaskDecisionEvent:
+    version = entry.get("event_version")
+    event_id = str(entry.get("event_id") or "").strip()
+    native = (
+        entry.get("event_schema_version") == 1
+        and type(version) is int
+        and version > 0
+        and bool(event_id)
+        and str(entry.get("task_id") or task_id).strip() == task_id
+    )
+    return TaskDecisionEvent(
+        kind=kind,
+        event_id=event_id if native else "",
+        version=version if native else 0,
+        at=str(entry.get("ts") or entry.get("at") or entry.get("created_at") or "").strip(),
+        agent=str(entry.get("agent") or entry.get("by") or entry.get("from") or "").strip(),
+        message=str(entry.get("message") or "").strip(),
+    )
+
+
+def _is_substantive_reopen_entry(entry: dict[str, Any]) -> bool:
+    return bool(orchestrator_common.substantive_review_reopen_count({"review_reopen_history": [entry]}))
+
+
+def _dict_entries(value: Any) -> list[dict[str, Any]]:
+    return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
+
+
+def _legacy_reopen_event_for_task(
+    task: dict[str, Any],
+    task_id: str,
+    *,
+    coverage: OrchestratorDecisionCoverage | None = None,
+) -> TaskDecisionEvent | None:
+    """The reopen round no versioned event identifies, if one is still unaccounted for.
+
+    Only a recorded checkpoint for that round (a rotation or a consumed
+    continuation, or Orchestrator's own decision record) accounts for it.
+    """
+    history = _dict_entries(task.get("review_reopen_history"))
+    reopen_count = orchestrator_common.substantive_review_reopen_count(task)
+    checkpoint = _continuation_nonnegative_int(task.get("review_churn_reassigned_at_count"))
+    handled_count = checkpoint if checkpoint <= reopen_count else 0
+    decision_times = [task.get("review_churn_last_reassigned_at")]
+    decision = task.get("review_churn_supervisor_decision")
+    if isinstance(decision, dict) and canonical_agent_name(decision.get("actor")) == "Orchestrator":
+        decision_times.append(decision.get("at"))
+        decided_count = _continuation_nonnegative_int(decision.get("count"))
+        if decided_count <= reopen_count:
+            handled_count = max(handled_count, decided_count)
+
+    identified_count = max(
+        (
+            _continuation_nonnegative_int(entry.get("count"))
+            for entry in history
+            if _task_event_from_entry(task_id, "reopen", entry).version
+            and _is_substantive_reopen_entry(entry)
+        ),
+        default=0,
+    )
+    decision_event = task.get("review_churn_decision_event")
+    if (
+        isinstance(decision_event, dict)
+        and str(decision_event.get("task_id") or "").strip() == task_id
+        and str(decision_event.get("kind") or "").strip() == "reopen"
+    ):
+        de_ref = _normalized_task_event_ref(task_id, decision_event)
+        if (
+            de_ref is not None
+            and de_ref[2] > 0
+            and coverage is not None
+            and orchestrator_decision_covers_event(
+                coverage,
+                task_id=task_id,
+                event_id=de_ref[1],
+                event_version=de_ref[2],
+                decision_event=decision_event,
+                reopen_count=reopen_count,
+            )
+        ):
+            de_count = _continuation_nonnegative_int(decision_event.get("review_reopen_count"))
+            if de_count <= reopen_count:
+                identified_count = max(identified_count, de_count)
+    if reopen_count > max(handled_count, identified_count):
+        indexed_findings = [
+            (idx, entry)
+            for idx, entry in enumerate(history)
+            if _is_substantive_reopen_entry(entry)
+        ]
+        if indexed_findings:
+            finding_idx, finding = indexed_findings[-1]
+            event = _task_event_from_entry(task_id, "reopen", finding)
+            at = event.at or str(task.get("last_review_reopen_at") or "").strip()
+            legacy_id = _legacy_task_event_id(
+                task_id,
+                "reopen",
+                {
+                    "reopen_count": reopen_count,
+                    "history_index": finding_idx,
+                    "at": at,
+                    "agent": event.agent,
+                    "owner": str(finding.get("owner") or "").strip(),
+                    "reason": str(finding.get("reason") or "").strip(),
+                    "category": str(finding.get("category") or "").strip(),
+                    "message": event.message,
+                },
+            )
+            return event._replace(
+                event_id="",
+                version=0,
+                at=at,
+                message=event.message or str(task.get("next") or "").strip(),
+                legacy_id=legacy_id,
+            )
+        at = str(task.get("last_review_reopen_at") or "").strip()
+        legacy_id = _legacy_task_event_id(
+            task_id,
+            "reopen",
+            {"reopen_count": reopen_count, "at": at},
+        )
+        return TaskDecisionEvent(
+            kind="reopen",
+            event_id="",
+            version=0,
+            at=at,
+            agent="",
+            message=str(task.get("next") or "").strip(),
+            legacy_id=legacy_id,
+        )
+    if not history:
+        return None
+    latest = _task_event_from_entry(task_id, "recovery reopen", history[-1])
+    if latest.version or _is_substantive_reopen_entry(history[-1]):
+        return None
+    legacy_id = _legacy_task_event_id(
+        task_id,
+        "recovery reopen",
+        {
+            "history_index": len(history) - 1,
+            "count": _continuation_nonnegative_int(history[-1].get("count")),
+            "at": latest.at,
+            "agent": latest.agent,
+            "owner": str(history[-1].get("owner") or "").strip(),
+            "reason": str(history[-1].get("reason") or "").strip(),
+            "category": str(history[-1].get("category") or "").strip(),
+            "message": latest.message,
+        },
+    )
+    latest = latest._replace(legacy_id=legacy_id)
+    if not latest.at:
+        return None if _continuation_nonnegative_int(history[-1].get("count")) <= handled_count else latest
+    return None if any(_timestamp_strictly_later(at, latest.at) for at in decision_times) else latest
+
+
+def _is_recorded_finalize_launch(task_id: str, entry: dict[str, Any]) -> bool:
+    """Whether this note is the dispatcher's record of a finalize launch.
+
+    `command_note` writes `dispatch_event` only after finding that wake in the
+    canonical event queue. The text is fixed, so such a record cannot hide
+    something a worker wants decided. Any other note, whatever it says, waits
+    for a decision.
+    """
+    return bool(entry.get("dispatch_event")) and entry.get("message") == orchestrator_common.finalize_launch_note(
+        task_id
+    )
+
+
+def _finalize_dispatch_reference(
+    task: dict[str, Any], message: str, actor: str, event_id: str
+) -> dict[str, Any]:
+    """Prove a launch record against the queued finalize wake it claims to come from."""
+    task_id = task["id"]
+    if message != orchestrator_common.finalize_launch_note(task_id):
+        raise SystemExit("--dispatch-event records a finalize launch and cannot carry another message")
+    if task.get("status") != "review_approved" or canonical_agent_name(task.get("owner")) != actor:
+        raise SystemExit(f"{actor} has no finalize launch to record on {task_id}")
+    for event in load_event_queue(status_runtime_config()):
+        if (
+            event_id
+            and event.get("event_id") == event_id
+            and event.get("task_id") == task_id
+            and event.get("reason") == "owned_finalize_dispatch"
+            and canonical_agent_name(event.get("target_display_name") or event.get("target_agent")) == actor
+        ):
+            return {"event_id": event_id, "reason": event["reason"]}
+    raise SystemExit(f"No queued finalize dispatch {event_id!r} of {task_id} for {actor}; launch not recorded")
+
+
+def task_undecided_decision_events(
+    task: dict[str, Any] | None,
+    *,
+    state: dict[str, Any] | None = None,
+    include_legacy_reopen: bool = True,
+    include_unsettled_decision_event: bool = False,
+) -> list[TaskDecisionEvent]:
+    """Return every note/reopen (and optionally unsettled handover) lacking a valid decision."""
+    if not isinstance(task, dict):
+        return []
+    task_status = str(task.get("status") or "").strip().lower()
+    if task_status in {"done", "archived", "cancelled"}:
+        return []
+    task_id = str(task.get("id") or "").strip()
+    if not task_id:
+        return []
+
+    board = state if isinstance(state, dict) else {}
+    coverage = task_orchestrator_decision_coverage(task, task_id)
+    continuation_coverage = task_continuation_decision_coverage(task, task_id, state=board)
+    decision_event = task.get("review_churn_decision_event")
+    if not isinstance(decision_event, dict) or str(decision_event.get("task_id") or "").strip() != task_id:
+        decision_event = {}
+    reopen_count = orchestrator_common.substantive_review_reopen_count(task)
+
+    events: list[TaskDecisionEvent] = []
+    for idx, entry in enumerate(_dict_entries(task.get("note_history"))):
+        note_event = _task_event_from_entry(task_id, "note", entry)
+        if canonical_agent_name(note_event.agent) == "Orchestrator" or _is_recorded_finalize_launch(task_id, entry):
+            continue
+        if not note_event.version:
+            note_event = note_event._replace(
+                legacy_id=_legacy_task_event_id(
+                    task_id,
+                    "note",
+                    {
+                        "history_index": idx,
+                        "at": note_event.at,
+                        "agent": note_event.agent,
+                        "message": note_event.message,
+                    },
+                )
+            )
+        events.append(note_event)
+
+    for entry in _dict_entries(task.get("review_reopen_history")):
+        event = _task_event_from_entry(task_id, "reopen", entry)
+        if not event.version:
+            continue
+        events.append(event)
+
+    known_ids = {event.event_id for event in events if event.event_id}
+    for entry in _dict_entries(board.get("handoffs")):
+        if str(entry.get("task_id") or "").strip() != task_id:
+            continue
+        if canonical_agent_name(entry.get("to")) == "Orchestrator":
+            continue
+        event = _task_event_from_entry(task_id, "reopen", entry)
+        if not event.version or event.event_id in known_ids:
+            continue
+        events.append(event)
+
+    if include_legacy_reopen:
+        legacy = _legacy_reopen_event_for_task(
+            task, task_id, coverage=coverage
+        )
+        if legacy is not None:
+            events.append(legacy)
+
+    def _is_decided(event: TaskDecisionEvent) -> bool:
+        if event.kind == "reopen" and (event.event_id, event.version) in continuation_coverage:
+            return True
+        return orchestrator_decision_covers_event(
+            coverage,
+            task_id=task_id,
+            event_id=event.event_id,
+            event_version=event.version,
+            legacy_event_id=event.legacy_id,
+            event_at=event.at,
+            decision_event=decision_event,
+            reopen_count=reopen_count,
+        )
+
+    undecided = [event for event in events if not _is_decided(event)]
+    if include_unsettled_decision_event and decision_event and not decision_event.get("settled_by_event_id"):
+        de_ref = _normalized_task_event_ref(task_id, decision_event)
+        if de_ref is not None:
+            already_present = any(
+                (de_ref[2] > 0 and ev.event_id == de_ref[1] and ev.version == de_ref[2])
+                or (de_ref[2] == 0 and ev.legacy_id == de_ref[1])
+                for ev in undecided
+            )
+            if not already_present and not orchestrator_decision_covers_event(
+                coverage,
+                task_id=task_id,
+                event_id=de_ref[1] if de_ref[2] > 0 else "",
+                event_version=de_ref[2],
+                legacy_event_id=de_ref[1] if de_ref[2] == 0 else "",
+                event_at=str(decision_event.get("at") or "").strip(),
+                decision_event=decision_event,
+                reopen_count=reopen_count,
+            ):
+                undecided.append(
+                    TaskDecisionEvent(
+                        kind="decision_event",
+                        event_id=de_ref[1] if de_ref[2] > 0 else "",
+                        version=de_ref[2],
+                        at=str(decision_event.get("at") or "").strip(),
+                        agent="Orchestrator",
+                        message=str(decision_event.get("message") or "").strip(),
+                        legacy_id=de_ref[1] if de_ref[2] == 0 else "",
+                    )
+                )
+        else:
+            undecided.append(
+                TaskDecisionEvent(
+                    kind="decision_event",
+                    event_id="",
+                    version=0,
+                    at=str(decision_event.get("at") or "").strip(),
+                    agent="Orchestrator",
+                    message=str(decision_event.get("message") or "").strip(),
+                )
+            )
+    return undecided
+
+
+def task_newest_undecided_decision_event(
+    task: dict[str, Any] | None,
+    *,
+    state: dict[str, Any] | None = None,
+    include_legacy_reopen: bool = True,
+    include_unsettled_decision_event: bool = False,
+) -> TaskDecisionEvent | None:
+    undecided = task_undecided_decision_events(
+        task,
+        state=state,
+        include_legacy_reopen=include_legacy_reopen,
+        include_unsettled_decision_event=include_unsettled_decision_event,
+    )
+    return max(undecided, key=lambda event: event.version) if undecided else None
+
+
+def build_orchestrator_decision_event(
+    task: dict[str, Any],
+    event: TaskDecisionEvent,
+    *,
+    at: str,
+    task_id: str | None = None,
+    owner: str | None = None,
+    reviewer: str | None = None,
+    reopen_count: int | None = None,
+    wait_origin: str | None = None,
+) -> dict[str, Any]:
+    resolved_task_id = str(task_id or task.get("id") or "").strip()
+    resolved_owner = str(owner if owner is not None else (task.get("owner") or "")).strip()
+    resolved_reviewer = str(
+        reviewer if reviewer is not None else (task.get("reviewer") or "")
+    ).strip()
+    resolved_reopen_count = (
+        orchestrator_common.substantive_review_reopen_count(task)
+        if reopen_count is None
+        else max(0, int(reopen_count))
+    )
+    record: dict[str, Any] = {
+        "event_schema_version": 1,
+        "event_id": event.event_id,
+        "event_version": event.version,
+        "task_id": resolved_task_id,
+        "kind": event.kind,
+        "at": at,
+        "owner": resolved_owner,
+        "reviewer": resolved_reviewer,
+        "review_reopen_count": resolved_reopen_count,
+        "task_event_version": _continuation_nonnegative_int(task.get("task_event_version")),
+    }
+    if not event.version and event.legacy_id:
+        record["legacy_event_id"] = event.legacy_id
+    if wait_origin:
+        record["wait_origin"] = wait_origin
+    return record
+
+
+def task_undecided_decision_reason(
+    task: dict[str, Any] | None,
+    *,
+    state: dict[str, Any] | None = None,
+    include_legacy_reopen: bool | None = None,
+    include_unsettled_decision_event: bool = True,
+) -> str | None:
+    if not isinstance(task, dict):
+        return None
+    if include_legacy_reopen is None:
+        include_legacy_reopen = str(task.get("status") or "").strip().lower() not in {
+            "review",
+            "review_approved",
+        }
+    event = task_newest_undecided_decision_event(
+        task,
+        state=state,
+        include_legacy_reopen=include_legacy_reopen,
+        include_unsettled_decision_event=include_unsettled_decision_event,
+    )
+    if event is None:
+        return None
+    if event.kind == "decision_event":
+        return "pending Supervisor decision event"
+    if event.version > 0:
+        return f"undecided {event.kind} event v{event.version} by {event.agent or 'actor'}"
+    return f"undecided {event.kind} by {event.agent or 'actor'}"
+
+
+def _task_known_event_refs(
+    state: dict[str, Any],
+    task: dict[str, Any],
+    task_id: str,
+) -> set[tuple[str, str, int]]:
+    refs: set[tuple[str, str, int]] = set()
+    de = task.get("review_churn_decision_event")
+    if isinstance(de, dict):
+        ref = _normalized_task_event_ref(task_id, de)
+        if ref is not None:
+            refs.add(ref)
+    for idx, entry in enumerate(task.get("note_history") or []):
+        if not isinstance(entry, dict):
+            continue
+        if canonical_agent_name(entry.get("agent")) == "Orchestrator":
+            continue
+        ref = _normalized_task_event_ref(task_id, entry)
+        if ref is not None:
+            refs.add(ref)
+        else:
+            legacy_id = _legacy_task_event_id(
+                task_id,
+                "note",
+                {
+                    "history_index": idx,
+                    "at": str(entry.get("ts") or entry.get("at") or entry.get("created_at") or "").strip(),
+                    "agent": str(entry.get("agent") or entry.get("by") or entry.get("from") or "").strip(),
+                    "message": str(entry.get("message") or "").strip(),
+                },
+            )
+            refs.add((task_id, legacy_id, 0))
+    for entry in task.get("review_reopen_history") or []:
+        if not isinstance(entry, dict):
+            continue
+        ref = _normalized_task_event_ref(task_id, entry)
+        if ref is not None:
+            refs.add(ref)
+    legacy_reopen = _legacy_reopen_event_for_task(task, task_id)
+    if legacy_reopen is not None and legacy_reopen.legacy_id:
+        refs.add((task_id, legacy_reopen.legacy_id, 0))
+    for collection_key in ("handoffs", "blockers"):
+        for entry in state.get(collection_key) or []:
+            if not isinstance(entry, dict) or str(entry.get("task_id") or "").strip() != task_id:
+                continue
+            ref = _normalized_task_event_ref(task_id, entry)
+            if ref is not None:
+                refs.add(ref)
+    return refs
+
+
+def _task_undecided_events(
+    state: dict[str, Any],
+    task: dict[str, Any],
+    task_id: str,
+) -> tuple[list[tuple[str, str, int]], bool]:
+    undecided = task_undecided_decision_events(
+        task,
+        state=state,
+        include_legacy_reopen=str(task.get("status") or "").strip().lower()
+        not in {"review", "review_approved"},
+        include_unsettled_decision_event=False,
+    )
+    undecided_v1 = [
+        (task_id, ev.event_id, ev.version) for ev in undecided if ev.version > 0 and ev.event_id
+    ]
+    has_undecided_legacy = any(ev.version == 0 for ev in undecided)
+    return undecided_v1, has_undecided_legacy
+
+
+def _blocker_identity_ref(task_id: str, blocker: dict[str, Any]) -> dict[str, Any]:
+    if (
+        blocker.get("event_schema_version") == 1
+        and str(blocker.get("event_id") or "").strip()
+        and type(blocker.get("event_version")) is int
+        and blocker["event_version"] > 0
+    ):
+        return {
+            "event_schema_version": 1,
+            "event_id": str(blocker["event_id"]).strip(),
+            "event_version": blocker["event_version"],
+        }
+    fingerprint = hashlib.sha256(
+        json.dumps(
+            {
+                "task_id": task_id,
+                "owner": blocker.get("owner"),
+                "waiting_for": blocker.get("waiting_for"),
+                "kind": blocker.get("kind"),
+                "created_at": blocker.get("created_at"),
+                "message": blocker.get("message"),
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+        ).encode()
+    ).hexdigest()
+    return {"legacy_blocker_fingerprint": fingerprint}
+
+
+def _is_continuation_eligible_blocker(task_id: str, blocker: Any) -> bool:
+    if not isinstance(blocker, dict) or str(blocker.get("task_id") or "").strip() != task_id:
+        return False
+    if str(blocker.get("status") or "").strip().lower() == "resolved":
+        return False
+    if str(blocker.get("waiting_for") or "").strip().casefold() not in {"human/ops", "human", "ops"}:
+        return False
+    if task_unresolved_human_or_independent_gate_reason(blocker):
+        return False
+    kind = str(blocker.get("kind") or "").strip().casefold()
+    return kind == "review_churn"
+
+
+def _find_blocker_by_identity_ref(
+    state: dict[str, Any] | None,
+    task_id: str,
+    ref: Any,
+) -> dict[str, Any] | None:
+    """Return the unique blocker for ``task_id`` matching a single identity ref."""
+    if not isinstance(state, dict) or not task_id or not isinstance(ref, dict):
+        return None
+    is_v1 = (
+        ref.get("event_schema_version") == 1
+        and bool(str(ref.get("event_id") or "").strip())
+        and type(ref.get("event_version")) is int
+        and ref["event_version"] > 0
+    )
+    legacy_fp = ref.get("legacy_blocker_fingerprint")
+    is_legacy = isinstance(legacy_fp, str) and bool(legacy_fp.strip())
+    if is_v1 == is_legacy:
+        return None
+    target_v1 = (str(ref["event_id"]).strip(), ref["event_version"]) if is_v1 else None
+    target_fp = legacy_fp.strip() if is_legacy else None
+    matches: list[dict[str, Any]] = []
+    for blocker in state.get("blockers") or []:
+        if not isinstance(blocker, dict) or str(blocker.get("task_id") or "").strip() != task_id:
+            continue
+        identity = _blocker_identity_ref(task_id, blocker)
+        if target_v1 is not None:
+            if (
+                identity.get("event_schema_version") == 1
+                and identity.get("event_id") == target_v1[0]
+                and identity.get("event_version") == target_v1[1]
+            ):
+                matches.append(blocker)
+        elif identity.get("legacy_blocker_fingerprint") == target_fp:
+            matches.append(blocker)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _open_human_blockers_partition(
+    state: dict[str, Any],
+    task_id: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Partition open Human/Ops blockers for ``task_id`` into ``(eligible, ineligible)``."""
+    eligible: list[dict[str, Any]] = []
+    ineligible: list[dict[str, Any]] = []
+    for blocker in state.get("blockers") or []:
+        if (
+            not isinstance(blocker, dict)
+            or str(blocker.get("task_id") or "").strip() != task_id
+            or str(blocker.get("status") or "").strip().lower() == "resolved"
+            or str(blocker.get("waiting_for") or "").strip().casefold()
+            not in {"human/ops", "human", "ops"}
+        ):
+            continue
+        if _is_continuation_eligible_blocker(task_id, blocker):
+            eligible.append(blocker)
+        else:
+            ineligible.append(blocker)
+    return eligible, ineligible
+
+
+def _continuation_provable_reopen_refs(
+    task: dict[str, Any],
+    task_id: str,
+    *,
+    task_event_version: int | None,
+    wait_bound: ReviewChurnWaitBound | None,
+    bound_blocker: dict[str, Any] | None = None,
+    has_bound_blocker_ref: bool = False,
+) -> list[dict[str, Any]]:
+    """Return substantive v1 reopens provably linked to a review-churn continuation.
+
+    Supports either threshold escalation (``wait_bound.mode == "threshold"``)
+    or candidate exhaustion (``wait_bound.mode == "no_alt"`` with a
+    parseable ``no_alt_at`` timestamp and an exact same-round substantive v1
+    reopen for ``no_alt_owner``). Ordinary owner-created blockers (empty/other
+    ``kind``) or unverifiable blocker references have no verifiable linkage to
+    any reviewer reopen and therefore cover none. Never falls back to
+    ``task["review_reopen_count"]``.
+    """
+    if not task_id or wait_bound is None:
+        return []
+    if wait_bound.mode == "threshold":
+        if wait_bound.escalated_count <= 0:
+            return []
+        bound_count = wait_bound.escalated_count
+        bound_at = wait_bound.escalated_at
+        require_exact_round = False
+        expected_owner = ""
+    elif wait_bound.mode == "no_alt":
+        if wait_bound.no_alt_count <= 0 or parse_timestamp(wait_bound.no_alt_at) is None:
+            return []
+        expected_owner = canonical_agent_name(wait_bound.no_alt_owner)
+        if not expected_owner:
+            return []
+        bound_count = wait_bound.no_alt_count
+        bound_at = wait_bound.no_alt_at
+        require_exact_round = True
+    else:
+        return []
+    if has_bound_blocker_ref:
+        if not isinstance(bound_blocker, dict):
+            return []
+        if str(bound_blocker.get("kind") or "").strip().casefold() != "review_churn":
+            return []
+    if bound_at and parse_timestamp(bound_at) is None:
+        return []
+    blocker_created_at = ""
+    blocker_v1_ver: int | None = None
+    if isinstance(bound_blocker, dict):
+        blocker_created_at = str(bound_blocker.get("created_at") or "").strip()
+        if blocker_created_at and parse_timestamp(blocker_created_at) is None:
+            return []
+        if (
+            bound_blocker.get("event_schema_version") == 1
+            and type(bound_blocker.get("event_version")) is int
+            and bound_blocker["event_version"] > 0
+        ):
+            blocker_v1_ver = bound_blocker["event_version"]
+
+    covered: list[dict[str, Any]] = []
+    seen: set[tuple[str, int]] = set()
+    matched_exact_round = False
+    for entry in task.get("review_reopen_history") or []:
+        if not isinstance(entry, dict):
+            continue
+        if not _is_substantive_reopen_entry(entry):
+            continue
+        entry_count = _continuation_nonnegative_int(entry.get("count"))
+        if entry_count <= 0 or entry_count > bound_count:
+            continue
+        ref = _normalized_task_event_ref(task_id, entry)
+        if ref is None or ref[2] <= 0:
+            continue
+        if task_event_version is not None and ref[2] > task_event_version:
+            continue
+        if blocker_v1_ver is not None and ref[2] > blocker_v1_ver:
+            continue
+        entry_at = str(entry.get("at") or entry.get("ts") or entry.get("created_at") or "").strip()
+        if bound_at:
+            if parse_timestamp(entry_at) is None or _timestamp_strictly_later(entry_at, bound_at):
+                continue
+        if blocker_created_at:
+            if parse_timestamp(entry_at) is None or _timestamp_strictly_later(entry_at, blocker_created_at):
+                continue
+        if require_exact_round and entry_count == bound_count:
+            entry_owner = canonical_agent_name(entry.get("owner"))
+            if entry_owner and entry_owner.casefold() == expected_owner.casefold():
+                matched_exact_round = True
+        key = (ref[1], ref[2])
+        if key in seen:
+            continue
+        seen.add(key)
+        covered.append(
+            {
+                "event_schema_version": 1,
+                "event_id": ref[1],
+                "event_version": ref[2],
+            }
+        )
+    if require_exact_round and not matched_exact_round:
+        return []
+    return covered
+
+
+def resolve_continuation_covered_blockers(
+    state: dict[str, Any],
+    task: dict[str, Any],
+    approval: dict[str, Any],
+    *,
+    now: str,
+) -> int:
+    """Resolve only the one open Human/Ops blocker explicitly bound to ``approval``.
+
+    Never closes a blocker by matching prose, by kind alone, or because it is
+    the only one open: an unbound blocker keeps waiting for its own decision.
+    """
+    task_id = str(task.get("id") or "").strip()
+    covered = approval.get("covered_blocker_refs")
+    if not task_id or not isinstance(covered, list) or len(covered) != 1:
+        return 0
+    blocker = _find_blocker_by_identity_ref(state, task_id, covered[0])
+    if blocker is None or not _is_continuation_eligible_blocker(task_id, blocker):
+        return 0
+    blocker["status"] = "resolved"
+    blocker["resolved_at"] = now
+    blocker["resolution_ref"] = f"human_continuation_approval:{str(approval.get('approval_id') or '').strip()}"
+    return 1
+
+
+def task_continuation_decision_coverage(
+    task: dict[str, Any],
+    task_id: str,
+    *,
+    state: dict[str, Any] | None = None,
+) -> frozenset[tuple[str, int]]:
+    """Return the exact reopen events that consumed Human/Ops approvals named.
+
+    An approval covers only the ``covered_reopen_refs`` it was issued with,
+    re-proven against the task's own history. A record without them covers
+    nothing; its events are handed to Orchestrator like any undecided one.
+    """
+    registry = state.get("human_continuation_approval_nonce_registry") if isinstance(state, dict) else None
+    current_version, version_error = _continuation_task_event_version(task)
+    if version_error:
+        return frozenset()
+    covered: set[tuple[str, int]] = set()
+    for approval in _dict_entries(task.get("human_continuation_approval_history")):
+        if str(approval.get("status") or "").strip().lower() != "consumed":
+            continue
+        scope = approval.get("scope")
+        scoped_task_id = scope.get("task_id") if isinstance(scope, dict) else scope
+        if any(
+            str(value or "").strip() != task_id
+            for value in (approval.get("task_id"), approval.get("task_scope"), scoped_task_id)
+        ):
+            continue
+        if canonical_agent_name(approval.get("issued_by")) != "Human/Ops":
+            continue
+        issued_at = approval.get("issued_at")
+        consumed_at = approval.get("consumed_at")
+        if (
+            parse_timestamp(issued_at) is None
+            or parse_timestamp(consumed_at) is None
+            or _timestamp_strictly_later(issued_at, consumed_at)
+            or not _timestamp_strictly_later(approval.get("expires_at"), consumed_at)
+        ):
+            continue
+        nonce = approval.get("nonce")
+        if not _continuation_approval_nonce_is_valid(nonce):
+            continue
+        registered = registry.get(str(nonce).strip()) if isinstance(registry, dict) else None
+        if registered is not None and (
+            not isinstance(registered, dict)
+            or str(registered.get("task_id") or "").strip() != task_id
+            or registered.get("approval_id") != approval.get("approval_id")
+        ):
+            continue
+        version = approval.get("task_event_version")
+        if (
+            type(version) is not int
+            or not 0 <= version <= current_version
+            or approval.get("consumed_task_event_version") != version
+        ):
+            continue
+        blocker_refs = approval.get("covered_blocker_refs")
+        if not isinstance(blocker_refs, list) or len(blocker_refs) > 1:
+            continue
+        provable = {
+            (entry["event_id"], entry["event_version"])
+            for entry in _continuation_provable_reopen_refs(
+                task,
+                task_id,
+                task_event_version=version,
+                wait_bound=_approval_review_churn_wait_bound(approval),
+                bound_blocker=(
+                    _find_blocker_by_identity_ref(state, task_id, blocker_refs[0]) if blocker_refs else None
+                ),
+                has_bound_blocker_ref=bool(blocker_refs),
+            )
+        }
+        for entry in _dict_entries(approval.get("covered_reopen_refs")):
+            ref = _normalized_task_event_ref(task_id, entry)
+            if ref is not None and (ref[1], ref[2]) in provable:
+                covered.add((ref[1], ref[2]))
+    return frozenset(covered)
+
+
+def _waiting_for_is_non_worker(waiting_for: str) -> bool:
+    if not waiting_for:
+        return False
+    canonical_wait = canonical_agent_name(waiting_for)
+    known_names = set(KNOWN_AGENTS) | registered_agent_names()
+    return (
+        canonical_wait in NON_WORKER_ACTORS
+        or waiting_for.casefold() in {"human/ops", "human", "ops"}
+        or canonical_wait not in known_names
+    )
+
+
+def _blocker_is_ordinary_worker_blocker(
+    blocker: Any,
+    *,
+    allow_dependency_kind: bool = False,
+) -> bool:
+    """Return True only for an open blocker waiting on a registered worker without independent gates."""
+    if not isinstance(blocker, dict):
+        return False
+    if str(blocker.get("status") or "").strip().lower() == "resolved":
+        return False
+    if task_unresolved_human_or_independent_gate_reason(blocker):
+        return False
+    kind = str(blocker.get("kind") or "").strip().casefold()
+    if kind and not (allow_dependency_kind and kind == "dependency"):
+        return False
+    blocker_wait = str(blocker.get("waiting_for") or "").strip()
+    return bool(blocker_wait) and not _waiting_for_is_non_worker(blocker_wait)
+
+
+def waiting_for_is_historical_resolved_pointer(
+    task: dict[str, Any] | None,
+    state: dict[str, Any] | None,
+    *,
+    ignore_designated_review_handoff_for: str | None = None,
+) -> bool:
+    """Return True only when ``task['waiting_for']`` is strictly a stale historical pointer.
+
+    Requires readable board state, a non-blocked active review lifecycle status,
+    zero active gates/continuation approvals/open blockers/pending non-worker
+    handoffs, and at least one matching resolved blocker record for the task.
+    """
+    if not isinstance(task, dict) or not isinstance(state, dict):
+        return False
+    task_status = str(task.get("status") or "").strip().lower()
+    if task_status not in {"in_progress", "review", "review_approved"}:
+        return False
+    waiting_for = str(task.get("waiting_for") or "").strip()
+    task_id = str(task.get("id") or "").strip()
+    if not waiting_for or not task_id:
+        return False
+    if task_unresolved_human_or_independent_gate_reason(task):
+        return False
+    if task.get("human_continuation_approval") is not None:
+        return False
+
+    canonical_wait = canonical_agent_name(waiting_for)
+    folded_wait = waiting_for.casefold()
+    has_matching_resolved_blocker = False
+    for blocker in state.get("blockers") or []:
+        if not isinstance(blocker, dict) or str(blocker.get("task_id") or "").strip() != task_id:
+            continue
+        if str(blocker.get("status") or "").strip().lower() != "resolved":
+            return False
+        blocker_wait = str(blocker.get("waiting_for") or "").strip()
+        if not blocker_wait:
+            if str(blocker.get("resolved_at") or "").strip():
+                has_matching_resolved_blocker = True
+        elif (
+            canonical_agent_name(blocker_wait) == canonical_wait
+            or blocker_wait.casefold() == folded_wait
+        ):
+            has_matching_resolved_blocker = True
+    if not has_matching_resolved_blocker:
+        return False
+
+    for handoff in state.get("handoffs") or []:
+        if not isinstance(handoff, dict) or str(handoff.get("task_id") or "").strip() != task_id:
+            continue
+        if str(handoff.get("status") or "").strip().lower() in {"done", HANDOFF_SUPERSEDED}:
+            continue
+        if _handoff_is_review_finalize_handoff(task, handoff):
+            continue
+        if ignore_designated_review_handoff_for:
+            if _handoff_is_designated_reviewer_submission_handoff(
+                task,
+                handoff,
+                acting_reviewer=ignore_designated_review_handoff_for,
+            ):
+                continue
+        target = canonical_agent_name(handoff.get("to"))
+        if target in NON_WORKER_ACTORS:
+            return False
+    return True
+
+
+_REVIEW_CANDIDATE_FIELDS = (
+    "pr_number",
+    "pr_url",
+    "branch",
+    "base_branch",
+    "remote_sha",
+    "source_base",
+    "source_head",
+    "source_authors",
+    "submitted_by",
+)
+
+
+def _handoff_is_designated_reviewer_submission_handoff(
+    task: dict[str, Any] | None,
+    handoff: Any,
+    *,
+    acting_reviewer: str | None = None,
+) -> bool:
+    """Return True only for the active review-submission handoff to the task's assigned reviewer."""
+    if not isinstance(task, dict) or not isinstance(handoff, dict):
+        return False
+    if str(task.get("status") or "").strip().lower() != "review":
+        return False
+    task_id = str(task.get("id") or "").strip()
+    if not task_id or str(handoff.get("task_id") or "").strip() != task_id:
+        return False
+    if str(handoff.get("status") or "").strip().lower() != "pending":
+        return False
+    reviewer = canonical_agent_name(task.get("reviewer"))
+    if not reviewer:
+        return False
+    if acting_reviewer is not None and canonical_agent_name(acting_reviewer) != reviewer:
+        return False
+    if canonical_agent_name(handoff.get("to")) != reviewer:
+        return False
+    submission = task.get("review_submission")
+    if not isinstance(submission, dict):
+        return False
+    submitted_sha = str(submission.get("remote_sha") or "").strip()
+    pr_number = submission.get("pr_number")
+    if (
+        not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", submitted_sha)
+        or isinstance(pr_number, bool)
+        or not isinstance(pr_number, int)
+        or pr_number <= 0
+    ):
+        return False
+    owner = canonical_agent_name(task.get("owner"))
+    submitted_by = canonical_agent_name(submission.get("submitted_by"))
+    allowed_senders = {agent for agent in (owner, submitted_by) if agent}
+    handoff_from = canonical_agent_name(handoff.get("from"))
+    if not handoff_from or handoff_from not in allowed_senders or handoff_from == reviewer:
+        return False
+    if (
+        handoff.get("event_id")
+        or handoff.get("event_version") is not None
+        or handoff.get("event_schema_version") is not None
+        or bool(handoff.get("reason"))
+        or handoff.get("superseded_by_assignment")
+        or task_unresolved_human_or_independent_gate_reason(handoff)
+    ):
+        return False
+    handoff_pr = handoff.get("pr_number")
+    return (
+        handoff.get("handoff_kind") == "review_submission"
+        and str(handoff.get("submission_sha") or "").strip() == submitted_sha
+        and not isinstance(handoff_pr, bool)
+        and handoff_pr == pr_number
+    )
+
+
+def _designated_reviewer_submission_handoffs(
+    task: dict[str, Any],
+    state: dict[str, Any],
+    *,
+    acting_reviewer: str,
+) -> list[dict[str, Any]]:
+    return [
+        handoff
+        for handoff in state.get("handoffs") or []
+        if _handoff_is_designated_reviewer_submission_handoff(task, handoff, acting_reviewer=acting_reviewer)
+    ]
+
+
+def _review_submission_handoff_provenance(task: dict[str, Any]) -> dict[str, Any]:
+    submission = task.get("review_submission")
+    if not isinstance(submission, dict):
+        return {}
+    submitted_sha = str(submission.get("remote_sha") or "").strip()
+    pr_number = submission.get("pr_number")
+    if (
+        not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", submitted_sha)
+        or isinstance(pr_number, bool)
+        or not isinstance(pr_number, int)
+        or pr_number <= 0
+    ):
+        return {}
+    return {
+        "handoff_kind": "review_submission",
+        "submission_sha": submitted_sha,
+        "pr_number": pr_number,
+    }
+
+
+def _handoff_is_review_finalize_handoff(
+    task: dict[str, Any], handoff: Any, *, require_active_approval: bool = True,
+) -> bool:
+    """The independent approval's exact-candidate return to its owner, not another wait.
+
+    Transitions may settle that same delivery after changing lifecycle status;
+    this does not grant execution or release any other obligation.
+    """
+    if not isinstance(handoff, dict):
+        return False
+    if require_active_approval and task.get("status") != "review_approved":
+        return False
+    submission = task.get("review_submission")
+    if not isinstance(submission, dict):
+        return False
+    head = task.get("approved_head") if require_active_approval else task.get("last_approved_head")
+    reviewer = canonical_agent_name(task.get("reviewer"))
+    owner = canonical_agent_name(task.get("owner"))
+    pr_number = submission.get("pr_number")
+    valid_approval = bool(
+        head and re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", str(head))
+        and head == task.get("last_approved_head") == submission.get("remote_sha") == submission.get("source_head")
+        and isinstance(pr_number, int) and not isinstance(pr_number, bool) and pr_number > 0
+        and all(isinstance(submission.get(key), str) and submission[key].strip()
+                for key in ("branch", "base_branch", "pr_url", "source_base", "submitted_by"))
+        and submission.get("source_authors")
+        and reviewer and reviewer != owner
+        and reviewer == canonical_agent_name(task.get("last_approved_by"))
+        and handoff.get("task_id") == task.get("id")
+        and handoff.get("status") == "pending"
+        and canonical_agent_name(handoff.get("from")) == reviewer
+        and canonical_agent_name(handoff.get("to")) == owner
+        and not handoff.get("reason") and not handoff.get("event_id")
+        and not handoff.get("superseded_by_assignment")
+        and handoff.get("event_version") is None and handoff.get("event_schema_version") is None
+        and not task_unresolved_human_or_independent_gate_reason(handoff)
+        and all(task.get(key) == submission.get(key) for key in ("branch", "pr_number", "pr_url"))
+    )
+    if not valid_approval:
+        return False
+    return (
+        handoff.get("handoff_kind") == "review_finalize"
+        and handoff.get("review_candidate") == {key: submission.get(key) for key in _REVIEW_CANDIDATE_FIELDS}
+    )
+
+
+def task_unresolved_board_obligation_reason(
+    task: dict[str, Any] | None,
+    *,
+    state: dict[str, Any] | None = None,
+    allow_worker_blockers: bool = False,
+    allow_dependency_blockers: bool = False,
+    ignore_designated_review_handoff_for: str | None = None,
+) -> str | None:
+    """Return why a task carries an unresolved gate, continuation, blocker, wait, or handoff.
+
+    Shared by the task-review-gate hold check and mutating lifecycle commands
+    so no transition clears or bypasses an independent obligation before the
+    authorized actor resolves it.
+    """
+    if not isinstance(task, dict):
+        return None
+    task_status = str(task.get("status") or "").strip().lower()
+    if task_status in {"done", "archived", "cancelled"}:
+        return None
+    static_gate = task_unresolved_human_or_independent_gate_reason(task)
+    if static_gate:
+        return static_gate
+    if task.get("human_continuation_approval") is not None:
+        return "pending human continuation approval"
+    task_id = str(task.get("id") or "").strip()
+    has_open_ordinary_worker_blocker = False
+    if isinstance(state, dict) and task_id:
+        for blocker in state.get("blockers") or []:
+            if not isinstance(blocker, dict) or str(blocker.get("task_id") or "").strip() != task_id:
+                continue
+            if str(blocker.get("status") or "").strip().lower() == "resolved":
+                continue
+            if allow_worker_blockers and _blocker_is_ordinary_worker_blocker(
+                blocker, allow_dependency_kind=allow_dependency_blockers
+            ):
+                has_open_ordinary_worker_blocker = True
+                continue
+            return f"open blocker waiting for {blocker.get('waiting_for') or 'decision'}"
+        for handoff in state.get("handoffs") or []:
+            if not isinstance(handoff, dict) or str(handoff.get("task_id") or "").strip() != task_id:
+                continue
+            if str(handoff.get("status") or "").strip().lower() in {"done", HANDOFF_SUPERSEDED}:
+                continue
+            if _handoff_is_review_finalize_handoff(task, handoff):
+                continue
+            if ignore_designated_review_handoff_for:
+                if _handoff_is_designated_reviewer_submission_handoff(
+                    task,
+                    handoff,
+                    acting_reviewer=ignore_designated_review_handoff_for,
+                ):
+                    continue
+            target = canonical_agent_name(handoff.get("to"))
+            if target in NON_WORKER_ACTORS:
+                return f"pending handoff to {target}"
+    waiting_for = str(task.get("waiting_for") or "").strip()
+    if waiting_for and _waiting_for_is_non_worker(waiting_for):
+        if not waiting_for_is_historical_resolved_pointer(
+            task,
+            state,
+            ignore_designated_review_handoff_for=ignore_designated_review_handoff_for,
+        ):
+            return f"waiting for {canonical_agent_name(waiting_for) or waiting_for}"
+    if task_status == "blocked":
+        if not allow_worker_blockers:
+            return f"task is currently blocked (waiting for {waiting_for or 'unspecified'})"
+        if not waiting_for and not has_open_ordinary_worker_blocker:
+            return "task is currently blocked (waiting for unspecified)"
+    return None
+
+
+def task_review_gate_obligation_hold_reason(
+    task: dict[str, Any] | None,
+    *,
+    state: dict[str, Any] | None = None,
+    ignore_designated_review_handoff_for: str | None = None,
+) -> str | None:
+    """Return why a task-review-gate must remain held (never success) despite approved_head."""
+    if not isinstance(task, dict):
+        return None
+    task_status = str(task.get("status") or "").strip().lower()
+    if task_status in {"done", "archived", "cancelled"}:
+        return None
+    board_hold = task_unresolved_board_obligation_reason(
+        task,
+        state=state,
+        ignore_designated_review_handoff_for=ignore_designated_review_handoff_for,
+    )
+    if board_hold:
+        return board_hold
+    return task_undecided_decision_reason(
+        task,
+        state=state,
+        include_unsettled_decision_event=True,
+    )
 
 
 ACCEPTANCE_TIERS = frozenset({"tier0", "tier1", "tier2"})
@@ -2573,7 +4188,7 @@ def pull_request_status_for_branch(
     return primary
 
 
-_CI_STATUS_CACHE: dict[str, tuple[float, tuple[str | None, str]]] = {}
+_CI_STATUS_CACHE: dict[tuple[Any, ...], tuple[float, tuple[str | None, str]]] = {}
 _TASK_SHA_CACHE: dict[str, tuple[float, str | None]] = {}
 
 
@@ -2642,28 +4257,32 @@ def task_pr_ci_status(
     expected_base: str | None = None,
 ) -> tuple[str | None, str]:
     now = time.time()
-    strict_identity = bool(expected_head or expected_branch or expected_base)
-    if strict_identity:
-        task = loaded_task_record(task_id, task)
+    task = loaded_task_record(task_id, task)
     submission = (task or {}).get("review_submission") or {}
+    if expected_head:
+        expected_branch = expected_branch or submission.get("branch")
+        expected_base = expected_base or submission.get("base_branch")
+    strict_identity = bool(expected_head or expected_branch or expected_base)
     number = submission.get("pr_number") if strict_identity else None
     if strict_identity and (
         not number or not str(number).isdigit()
         or str((task or {}).get("pr_number") or number) != str(number)
     ):
         return None, "unknown"
+    root, repo_args, pr_number = task_pr_lookup_scope(task_id, task)
+    if repository_root is not None:
+        root = repository_root
+    # Bind both strict and legacy reads to the resolved repository and exact
+    # candidate. A task id (or repository alias) can outlive a PR or binding.
     cache_key = (
-        f"{task_id}:{repository_root}:{(task or {}).get('repository')}:{number}:"
-        f"{expected_head}:{expected_branch}:{expected_base}"
+        task_id, str(root), tuple(repo_args), number or pr_number,
+        json.dumps(submission, sort_keys=True),
+        expected_head, expected_branch, expected_base,
     )
     if max_age_seconds > 0 and cache_key in _CI_STATUS_CACHE:
         ts, val = _CI_STATUS_CACHE[cache_key]
         if now - ts < max_age_seconds:
             return val
-
-    root, repo_args, pr_number = task_pr_lookup_scope(task_id, task)
-    if repository_root is not None:
-        root = repository_root
     # The recorded PR number is exact; the branch names are the fallback for
     # records that predate it.
     selectors: list[str] = []
@@ -3969,6 +5588,9 @@ REVIEW_PROVENANCE_FIELDS = frozenset(
         "review_notes_zh",
         "pre_review",
         "review_submission",
+        "review_gate_state",
+        "merge_halt_outbox",
+        "scheduled_merge_halt",
         "last_reopened_by",
         # Native event evidence must not be forged/reset through assignment
         # metadata; only the corresponding command may advance its version.
@@ -3980,6 +5602,27 @@ REVIEW_PROVENANCE_FIELDS = frozenset(
         # work may name its successor, and only `assign` itself retires it.
         "handoff_authorization",
         "handoff_authorization_history",
+        # Decisions and one-use continuation receipts are authority, not
+        # assignment configuration. Only their native transactions write them.
+        "review_churn_decision_event",
+        "review_churn_supervisor_decision",
+        "review_churn_reassigned_at_count",
+        "review_churn_last_reassigned_at",
+        "review_churn_previous_owner",
+        "review_churn_epoch_failed_owners",
+        "review_churn_continuation_consumed_at",
+        "review_churn_continuation_consumed_by",
+        "review_churn_escalated_at",
+        "review_churn_escalated_at_count",
+        "review_reopen_count",
+        "last_review_reopen_at",
+        "last_reopened_reason",
+        "last_reopen_category",
+        "last_reopened_at",
+        "human_continuation_approval",
+        "human_continuation_approval_history",
+        "blocker_provenance",
+        "blocker_provenance_history",
     }
 )
 
@@ -4341,6 +5984,9 @@ def parse_dependency_argument(raw: str | None) -> list[str]:
     return [item.strip() for item in value.split(",") if item.strip()]
 
 
+_REVIEW_FINALIZE_DEFAULT_MESSAGE = "Review approved. Owner must finalize this task to move it from review_approved to done."
+
+
 def ensure_review_finalize_handoff(
     state: dict[str, Any],
     task: dict[str, Any],
@@ -4359,6 +6005,10 @@ def ensure_review_finalize_handoff(
             if handoff.get("task_id") == task.get("id")
             and handoff.get("to") == owner
             and handoff.get("status") not in {"done", HANDOFF_SUPERSEDED}
+            and (
+                owner not in NON_WORKER_ACTORS
+                or _handoff_is_review_finalize_handoff(task, handoff)
+            )
         ),
         None,
     )
@@ -4372,9 +6022,14 @@ def ensure_review_finalize_handoff(
             "task_id": task.get("id"),
             "from": canonical_agent_name(from_agent),
             "to": owner,
-            "message": message or "Review approved. Owner must finalize this task to move it from review_approved to done.",
+            "message": message or _REVIEW_FINALIZE_DEFAULT_MESSAGE,
             "status": "pending",
             "created_at": timestamp,
+            "handoff_kind": "review_finalize",
+            "review_candidate": {
+                key: (task.get("review_submission") or {}).get(key)
+                for key in _REVIEW_CANDIDATE_FIELDS
+            },
         }
     )
 
@@ -6387,25 +8042,83 @@ def sync_all(state: dict[str, Any]) -> None:
     sync_docs_site(state)
 
 
-def mark_blockers_resolved(state: dict[str, Any], task_id: str) -> None:
-    for blocker in state.get("blockers", []):
-        if blocker["task_id"] == task_id and blocker["status"] == "open":
-            blocker["status"] = "resolved"
-            blocker["resolved_at"] = iso_now()
+def settle_transition_worker_handoffs(
+    state: dict[str, Any],
+    task_id: str,
+    *,
+    participants: set[str] | frozenset[str],
+    timestamp: str | None = None,
+    include_other_workers: bool = False,
+    exclude: tuple[Any, ...] | list[Any] = (),
+    include_untargeted: bool = False,
+) -> None:
+    """Settle only active worker handoffs provably belonging to this transition.
+
+    Preserves non-worker obligations, superseded handoffs and excluded objects.
+    The sole non-worker delivery it may settle is the independent approval's
+    exact-candidate return to a participating owner. Unrelated third-party
+    worker handoffs stay pending unless the caller is archiving via ``supersede``
+    after the obligation guard has already rejected every non-worker obligation.
+    """
+    all_participants = {canonical_agent_name(raw) for raw in participants} - {""}
+    canonical_participants = all_participants - NON_WORKER_ACTORS
+    task = get_task(state, task_id)
+    resolved_at = timestamp or iso_now()
+    for handoff in state.get("handoffs", []) or []:
+        if not isinstance(handoff, dict) or str(handoff.get("task_id") or "").strip() != task_id:
+            continue
+        if exclude and any(handoff is item for item in exclude):
+            continue
+        handoff_status = str(handoff.get("status") or "").strip().lower()
+        if handoff_status in {"done", HANDOFF_SUPERSEDED}:
+            continue
+        if (
+            task is not None
+            and canonical_agent_name(handoff.get("to")) in all_participants
+            and _handoff_is_review_finalize_handoff(task, handoff, require_active_approval=False)
+        ):
+            handoff.update(status="done", resolved_at=resolved_at)
+            continue
+        if _is_preserved_non_worker_handoff(handoff):
+            continue
+        target = canonical_agent_name(handoff.get("to"))
+        if target in NON_WORKER_ACTORS:
+            continue
+        if not target:
+            if not include_untargeted:
+                continue
+        elif not include_other_workers and target not in canonical_participants:
+            continue
+        handoff["status"] = "done"
+        handoff["resolved_at"] = resolved_at
 
 
-def mark_handoffs_done(state: dict[str, Any], task_id: str) -> None:
-    for handoff in state.get("handoffs", []):
-        if handoff["task_id"] == task_id and handoff["status"] != "done":
-            handoff["status"] = "done"
-            handoff["resolved_at"] = iso_now()
+def resolve_worker_only_blockers(
+    state: dict[str, Any],
+    task_id: str,
+    *,
+    timestamp: str | None = None,
+    allow_dependency_kind: bool = False,
+    resolution_ref: str | None = None,
+) -> None:
+    """Resolve only open worker-targeted blockers without independent gates.
 
-
-def mark_handoffs_done_for_actor(state: dict[str, Any], task_id: str, actor: str) -> None:
-    for handoff in state.get("handoffs", []):
-        if handoff["task_id"] == task_id and handoff.get("to") == actor and handoff["status"] != "done":
-            handoff["status"] = "done"
-            handoff["resolved_at"] = iso_now()
+    Used by ``command_start`` (ordinary worker blockers only) and
+    ``command_supersede`` (ordinary and dependency worker blockers) after the
+    shared board obligation guard has already passed.
+    """
+    resolved_at = timestamp or iso_now()
+    for blocker in state.get("blockers", []) or []:
+        if not isinstance(blocker, dict) or str(blocker.get("task_id") or "").strip() != task_id:
+            continue
+        if not _blocker_is_ordinary_worker_blocker(
+            blocker, allow_dependency_kind=allow_dependency_kind
+        ):
+            continue
+        blocker["status"] = "resolved"
+        blocker["resolved_at"] = resolved_at
+        if resolution_ref:
+            blocker["resolution_ref"] = resolution_ref
 
 
 # Replaced by an assignment while its holder, or a merge_group recovery, still
@@ -6636,6 +8349,48 @@ def merge_group_recovery_publication_pending(task: dict[str, Any], handoffs: Any
     )
 
 
+def _is_preserved_non_worker_handoff(handoff: Any) -> bool:
+    if not isinstance(handoff, dict):
+        return False
+    if str(handoff.get("status") or "").strip().lower() in {"done", HANDOFF_SUPERSEDED}:
+        return False
+    return canonical_agent_name(handoff.get("to")) in NON_WORKER_ACTORS
+
+
+def _normalize_review_approved_handoffs(
+    state: dict[str, Any],
+    task: dict[str, Any],
+    pending: list[dict[str, Any]],
+) -> None:
+    owner = canonical_agent_name(task.get("owner"))
+    owner_handoffs = [
+        handoff
+        for handoff in pending
+        if canonical_agent_name(handoff.get("to")) == owner
+        and str(handoff.get("status") or "").strip().lower() != HANDOFF_SUPERSEDED
+    ]
+    preserved_non_worker = [
+        handoff for handoff in pending if _is_preserved_non_worker_handoff(handoff)
+    ]
+    for handoff in pending:
+        if (
+            str(handoff.get("status") or "").strip().lower() == HANDOFF_SUPERSEDED
+            and canonical_agent_name(handoff.get("to")) in NON_WORKER_ACTORS
+        ):
+            continue
+        if handoff not in owner_handoffs and handoff not in preserved_non_worker:
+            handoff["status"] = "done"
+            handoff["resolved_at"] = iso_now()
+    if not owner_handoffs:
+        ensure_review_finalize_handoff(
+            state,
+            task,
+            from_agent=canonical_agent_name(task.get("reviewer")),
+            timestamp=iso_now(),
+            message=task.get("next"),
+        )
+
+
 def normalize_handoffs(state: dict[str, Any]) -> None:
     task_map = {task["id"]: task for task in state["tasks"]}
     pending_by_task: dict[str, list[dict[str, Any]]] = {}
@@ -6658,40 +8413,67 @@ def normalize_handoffs(state: dict[str, Any]) -> None:
                 # recovery; they stay pending, ambiguous, and nothing is
                 # dispatched or released from them.
                 continue
-            if task_status in {"in_progress", "blocked", "done"}:
+            if task_status == "done":
+                for handoff in pending:
+                    handoff["status"] = "done"
+                    handoff["resolved_at"] = iso_now()
+                continue
+            if task_status in {"in_progress", "blocked"}:
                 # The merge_group owner-return keeps its one committed cause:
                 # the same reviewer decision is still owed once the owner's
                 # publisher has verified the merged PR.
                 if merge_group_recovery_publication_pending(task, pending):
                     continue
+                participants = {
+                    name
+                    for name in (
+                        canonical_agent_name(task.get("owner")),
+                        canonical_agent_name(task.get("reviewer")),
+                    )
+                    if name
+                }
                 for handoff in pending:
+                    if str(handoff.get("status") or "").strip().lower() == HANDOFF_SUPERSEDED:
+                        continue
+                    if _is_preserved_non_worker_handoff(handoff):
+                        continue
+                    target = canonical_agent_name(handoff.get("to"))
+                    if target and target not in participants:
+                        continue
                     handoff["status"] = "done"
                     handoff["resolved_at"] = iso_now()
                 continue
             if task_status == "review_approved":
-                owner = canonical_agent_name(task.get("owner"))
-                owner_handoffs = [
-                    handoff
-                    for handoff in pending
-                    if handoff.get("to") == owner and handoff.get("status") != HANDOFF_SUPERSEDED
-                ]
-                for handoff in pending:
-                    if handoff not in owner_handoffs:
-                        handoff["status"] = "done"
-                        handoff["resolved_at"] = iso_now()
-                if not owner_handoffs:
-                    ensure_review_finalize_handoff(
-                        state,
-                        task,
-                        from_agent=canonical_agent_name(task.get("reviewer")),
-                        timestamp=iso_now(),
-                        message=task.get("next"),
-                    )
+                _normalize_review_approved_handoffs(state, task, pending)
                 continue
 
         # A superseded handoff neither outranks the current one nor is closed by
-        # it: `assign` settles it once its holder is gone.
-        current = [handoff for handoff in pending if handoff.get("status") != HANDOFF_SUPERSEDED]
+        # it: `assign` settles it once its holder is gone. Pending non-worker
+        # decision handoffs (Orchestrator / Human/Ops) and third-party worker
+        # handoffs are likewise preserved.
+        participants = (
+            {
+                name
+                for name in (
+                    canonical_agent_name(task.get("owner")),
+                    canonical_agent_name(task.get("reviewer")),
+                )
+                if name
+            }
+            if task
+            else None
+        )
+        current = [
+            handoff
+            for handoff in pending
+            if str(handoff.get("status") or "").strip().lower() != HANDOFF_SUPERSEDED
+            and not _is_preserved_non_worker_handoff(handoff)
+            and (
+                participants is None
+                or not canonical_agent_name(handoff.get("to"))
+                or canonical_agent_name(handoff.get("to")) in participants
+            )
+        ]
         for handoff in current[:-1]:
             handoff["status"] = "done"
             handoff["resolved_at"] = iso_now()
@@ -6700,25 +8482,12 @@ def normalize_handoffs(state: dict[str, Any]) -> None:
         if task.get("status") != "review_approved":
             continue
         task_id = task.get("id")
-        owner = canonical_agent_name(task.get("owner"))
         pending = [
             handoff
             for handoff in state.get("handoffs", [])
             if handoff.get("task_id") == task_id and handoff.get("status") != "done"
         ]
-        owner_handoffs = [handoff for handoff in pending if handoff.get("to") == owner]
-        for handoff in pending:
-            if handoff not in owner_handoffs:
-                handoff["status"] = "done"
-                handoff["resolved_at"] = iso_now()
-        if not owner_handoffs:
-            ensure_review_finalize_handoff(
-                state,
-                task,
-                from_agent=canonical_agent_name(task.get("reviewer")),
-                timestamp=iso_now(),
-                message=task.get("next"),
-            )
+        _normalize_review_approved_handoffs(state, task, pending)
 
 
 _ALLOWED_OPTIONAL_PIN_CORRECTION_LOG_TYPES = frozenset(
@@ -6760,8 +8529,11 @@ _FORBIDDEN_OPTIONAL_PIN_CORRECTION_TASK_KEYS = (
     "last_approved_head",
     "review_gate_sha",
     "review_gate_target",
+    "review_gate_state",
     "review_gate_revocations",
     "status_check_outbox",
+    "merge_halt_outbox",
+    "scheduled_merge_halt",
     "status_check_delivery_history",
     "review_notes_zh",
     "review_file",
@@ -7973,19 +9745,42 @@ def _matching_review_submission_events(
     """Return `review_submission` log payloads whose recorded submission could have sent `handoff`."""
     if handoff.get("reason"):
         return []
-    return [
-        entry["submission"]
+    # A recovery publication sends no handoff of its own.
+    submitted = [
+        entry
         for entry in logs
         if isinstance(entry, dict)
         and entry.get("type") == "review_submission"
         and entry.get("task_id") == task_id
-        and entry.get("ts") == handoff.get("created_at")
-        and entry.get("agent") == handoff.get("from")
         and isinstance(entry.get("submission"), dict)
-        # A recovery publication sends no handoff of its own.
         and not entry.get("merge_group_recovery_publication")
+    ]
+    sent = [
+        entry["submission"]
+        for entry in submitted
+        if entry.get("ts") == handoff.get("created_at")
+        and entry.get("agent") == handoff.get("from")
         and entry.get("message")
         == f"Submitted PR #{entry['submission'].get('pr_number')} to {handoff.get('to')}: {handoff.get('message')}"
+    ]
+    if sent or handoff.get("handoff_kind") != "review_submission":
+        return sent
+    # `re_review` sends the same candidate again: its own event proves the delivery, the stamp which candidate.
+    if not any(
+        isinstance(entry, dict)
+        and entry.get("type") == "re_review"
+        and entry.get("task_id") == task_id
+        and entry.get("ts") == handoff.get("created_at")
+        and entry.get("agent") in {handoff.get("from"), handoff.get("to")}
+        and entry.get("message") == handoff.get("message")
+        for entry in logs
+    ):
+        return []
+    return [
+        entry["submission"]
+        for entry in submitted
+        if entry["submission"].get("remote_sha") == handoff.get("submission_sha")
+        and entry["submission"].get("pr_number") == handoff.get("pr_number")
     ]
 
 
@@ -8612,12 +10407,23 @@ def command_start(state: dict[str, Any], args: list[str]) -> None:
         raise SystemExit(f"Unknown task: {task_id}")
     if not task_actor_may_execute(task, actor):
         raise SystemExit(f"Only the owner ({task.get('owner')}) can start {task_id}")
+    obligation_reason = task_unresolved_board_obligation_reason(
+        task, state=state, allow_worker_blockers=True
+    )
+    if obligation_reason:
+        raise SystemExit(
+            f"Cannot start {task_id}: unresolved obligation ({obligation_reason}). "
+            "Resolve the obligation via its authorized actor before starting."
+        )
     timestamp = iso_now()
+    resolve_worker_only_blockers(
+        state, task_id, timestamp=timestamp, resolution_ref=f"start:{actor}"
+    )
+    task.pop("waiting_for", None)
     task["status"] = "in_progress"
     task["last_update"] = timestamp
     task["next"] = message
-    mark_handoffs_done_for_actor(state, task_id, actor)
-    mark_blockers_resolved(state, task_id)
+    settle_transition_worker_handoffs(state, task_id, participants={actor}, timestamp=timestamp)
     append_log({"ts": timestamp, "agent": actor, "type": "start", "task_id": task_id, "message": message})
 
 
@@ -8678,7 +10484,7 @@ def command_progress(state: dict[str, Any], args: list[str]) -> None:
         task.pop("merge_route", None)
     task["last_update"] = timestamp
     task["next"] = message
-    mark_handoffs_done_for_actor(state, task_id, actor)
+    settle_transition_worker_handoffs(state, task_id, participants={actor}, timestamp=timestamp)
     append_log(task_command_event(task, timestamp=timestamp, actor=actor, kind="progress", message=message))
 
 
@@ -8701,31 +10507,118 @@ def _continuation_approval_nonce_in_use(state: dict[str, Any], nonce: str) -> bo
     return False
 
 
+def _parse_continuation_target_flags(
+    args: list[str],
+) -> tuple[list[str], tuple[str, int] | None, str | None]:
+    positional: list[str] = []
+    target_event_id: str | None = None
+    target_event_version_raw: str | None = None
+    target_fingerprint: str | None = None
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg.startswith("--event-id="):
+            if target_event_id is not None:
+                raise SystemExit("Duplicate --event-id flag")
+            target_event_id = arg.split("=", 1)[1].strip()
+        elif arg == "--event-id" and i + 1 < len(args):
+            if target_event_id is not None:
+                raise SystemExit("Duplicate --event-id flag")
+            target_event_id = args[i + 1].strip()
+            i += 1
+        elif arg.startswith("--event-version="):
+            if target_event_version_raw is not None:
+                raise SystemExit("Duplicate --event-version flag")
+            target_event_version_raw = arg.split("=", 1)[1].strip()
+        elif arg == "--event-version" and i + 1 < len(args):
+            if target_event_version_raw is not None:
+                raise SystemExit("Duplicate --event-version flag")
+            target_event_version_raw = args[i + 1].strip()
+            i += 1
+        elif arg.startswith("--blocker-fingerprint="):
+            if target_fingerprint is not None:
+                raise SystemExit("Duplicate --blocker-fingerprint flag")
+            target_fingerprint = arg.split("=", 1)[1].strip()
+        elif arg == "--blocker-fingerprint" and i + 1 < len(args):
+            if target_fingerprint is not None:
+                raise SystemExit("Duplicate --blocker-fingerprint flag")
+            target_fingerprint = args[i + 1].strip()
+            i += 1
+        elif arg.startswith("--"):
+            raise SystemExit(
+                "Usage: approve_continuation <task-id> <reason> <expires-at> [nonce] "
+                "[--event-id=<id> --event-version=<int> | --blocker-fingerprint=<hex>]"
+            )
+        else:
+            positional.append(arg)
+        i += 1
+
+    has_v1 = target_event_id is not None or target_event_version_raw is not None
+    has_fp = target_fingerprint is not None
+    if has_v1 and has_fp:
+        raise SystemExit("Cannot combine --event-id/--event-version with --blocker-fingerprint")
+    target_v1: tuple[str, int] | None = None
+    if has_v1:
+        if not target_event_id or target_event_version_raw is None:
+            raise SystemExit("Both --event-id and --event-version are required when targeting a v1 blocker")
+        try:
+            target_version = int(target_event_version_raw)
+        except ValueError as exc:
+            raise SystemExit("--event-version must be a positive integer") from exc
+        if target_version <= 0:
+            raise SystemExit("--event-version must be a positive integer")
+        target_v1 = (target_event_id, target_version)
+    elif has_fp and not target_fingerprint:
+        raise SystemExit("--blocker-fingerprint must be non-empty")
+    return positional, target_v1, target_fingerprint
+
+
 def command_approve_continuation(state: dict[str, Any], args: list[str]) -> None:
     """Issue the only approval that can release a review-churn task.
 
     Usage: approve_continuation <task-id> <reason> <expires-at> [nonce]
+           [--event-id=<id> --event-version=<int> | --blocker-fingerprint=<hex>]
 
     The caller must be the declared Human/Ops actor.  A nonce is generated when
     omitted, but it is always persisted and consumed exactly once by the
     Supervisor; it is never a capability inferred from task prose or status.
     """
-    if len(args) < 3 or len(args) > 4:
+    positional, target_v1, target_fingerprint = _parse_continuation_target_flags(args)
+    if len(positional) < 3 or len(positional) > 4:
         raise SystemExit(
-            "Usage: approve_continuation <task-id> <reason> <expires-at> [nonce]"
+            "Usage: approve_continuation <task-id> <reason> <expires-at> [nonce] "
+            "[--event-id=<id> --event-version=<int> | --blocker-fingerprint=<hex>]"
         )
     actor = current_actor_validated()
     if actor != "Human/Ops":
         raise SystemExit("Only Human/Ops can issue a continuation approval")
 
-    task_id, reason, expires_value = args[:3]
+    task_id, reason, expires_value = positional[:3]
     task = get_task(state, task_id)
     if task is None:
         raise SystemExit(f"Unknown task: {task_id}")
-    gate_error = continuation_approval_gate_error(task)
+    if str(task.get("status") or "").strip().lower() != "blocked":
+        raise SystemExit(
+            f"Cannot issue continuation approval for {task_id}: task is not blocked. No approval was recorded."
+        )
+    if str(task.get("waiting_for") or "").strip().casefold() not in {"human/ops", "human", "ops"}:
+        raise SystemExit(
+            f"Cannot issue continuation approval for {task_id}: task is not waiting for Human/Ops. No approval was recorded."
+        )
+    explicit_nonce = str(positional[3]).strip() if len(positional) == 4 else ""
+    if explicit_nonce and not _continuation_approval_nonce_is_valid(explicit_nonce):
+        raise SystemExit("Continuation approval nonce is missing or malformed")
+    if explicit_nonce and _continuation_approval_nonce_in_use(state, explicit_nonce):
+        raise SystemExit("Continuation approval nonce has already been used; choose a new nonce")
+    gate_error = continuation_approval_gate_error(task, state=state)
     if gate_error:
         raise SystemExit(
             f"Cannot issue continuation approval for {task_id}: {gate_error}. No approval was recorded."
+        )
+    task_event_version, version_error = _continuation_task_event_version(task)
+    if version_error:
+        raise SystemExit(
+            f"Cannot issue continuation approval for {task_id}: {version_error}. No approval was recorded."
         )
 
     reason = str(reason or "").strip()
@@ -8740,17 +10633,113 @@ def command_approve_continuation(state: dict[str, Any], args: list[str]) -> None
             "Continuation approval expires-at must be a future timezone-aware timestamp"
         )
 
-    existing = task.get("human_continuation_approval")
-    if isinstance(existing, dict) and str(existing.get("status") or "").lower() not in {
-        "consumed",
-        "expired",
-        "rejected",
-    }:
+    open_human_blockers = [
+        blocker
+        for blocker in (state.get("blockers") or [])
+        if isinstance(blocker, dict)
+        and str(blocker.get("task_id") or "").strip() == task_id
+        and str(blocker.get("status") or "").strip().lower() != "resolved"
+        and str(blocker.get("waiting_for") or "").strip().casefold() in {"human/ops", "human", "ops"}
+    ]
+    eligible_open = [
+        blocker
+        for blocker in open_human_blockers
+        if _is_continuation_eligible_blocker(task_id, blocker)
+    ]
+    unverified_open = [
+        blocker for blocker in open_human_blockers if blocker not in eligible_open
+    ]
+    selected_blocker: dict[str, Any] | None = None
+    if target_v1 is not None:
+        target_event_id, target_version = target_v1
+        if target_version > task_event_version:
+            raise SystemExit(
+                f"Cannot issue continuation approval for {task_id}: target blocker event_version v{target_version} exceeds task_event_version v{task_event_version}. No approval was recorded."
+            )
+        matches = [
+            blocker
+            for blocker in eligible_open
+            if blocker.get("event_schema_version") == 1
+            and str(blocker.get("event_id") or "").strip() == target_event_id
+            and blocker.get("event_version") == target_version
+        ]
+        if len(matches) != 1:
+            raise SystemExit(
+                f"Cannot issue continuation approval for {task_id}: target blocker {target_event_id}:v{target_version} must match exactly one open verifiable review_churn Human/Ops blocker; escalate ambiguous or independent waits to Supervisor. No approval was recorded."
+            )
+        selected_blocker = matches[0]
+        covered_blocker_refs = [_blocker_identity_ref(task_id, selected_blocker)]
+    elif target_fingerprint is not None:
+        matches = [
+            blocker
+            for blocker in eligible_open
+            if _blocker_identity_ref(task_id, blocker).get("legacy_blocker_fingerprint") == target_fingerprint
+        ]
+        if len(matches) != 1:
+            raise SystemExit(
+                f"Cannot issue continuation approval for {task_id}: target blocker fingerprint must match exactly one open verifiable review_churn Human/Ops blocker; escalate ambiguous or independent waits to Supervisor. No approval was recorded."
+            )
+        selected_blocker = matches[0]
+        covered_blocker_refs = [_blocker_identity_ref(task_id, selected_blocker)]
+    elif len(eligible_open) == 0:
+        if unverified_open:
+            raise SystemExit(
+                f"Cannot issue continuation approval for {task_id}: {len(unverified_open)} open Human/Ops blocker(s) lack verifiable review_churn event linkage; escalate to Supervisor. No approval was recorded."
+            )
+        covered_blocker_refs = []
+    elif len(eligible_open) == 1:
+        selected_blocker = eligible_open[0]
+        sole_ref = _blocker_identity_ref(task_id, selected_blocker)
+        if (
+            sole_ref.get("event_schema_version") == 1
+            and sole_ref["event_version"] > task_event_version
+        ):
+            raise SystemExit(
+                f"Cannot issue continuation approval for {task_id}: open blocker event_version v{sole_ref['event_version']} exceeds task_event_version v{task_event_version}. No approval was recorded."
+            )
+        covered_blocker_refs = [sole_ref]
+    else:
         raise SystemExit(
-            f"Task {task_id} already has an active continuation approval; consume or expire it before issuing another"
+            f"Cannot issue continuation approval for {task_id}: {len(eligible_open)} open Human/Ops blockers exist; specify --event-id and --event-version (or --blocker-fingerprint) to bind a single blocker, or escalate to Supervisor"
         )
 
-    nonce = str(args[3]).strip() if len(args) == 4 else ""
+    existing = task.get("human_continuation_approval")
+    retire_existing_kind: str | None = None
+    if isinstance(existing, dict):
+        existing_status = str(existing.get("status") or "").strip().lower()
+        if existing_status in {"consumed", "expired", "rejected"}:
+            retire_existing_kind = "terminal"
+        elif continuation_approval_is_expired(existing, now=now):
+            retire_existing_kind = "expired"
+        elif continuation_approval_is_version_superseded(task, existing, now=now):
+            retire_existing_kind = "version_superseded"
+        else:
+            raise SystemExit(
+                f"Task {task_id} already has an active continuation approval; consume or expire it before issuing another"
+            )
+
+    active_wait, wait_error = _resolve_active_review_churn_wait(task, state=state)
+    if active_wait is None:
+        raise SystemExit(
+            f"Cannot issue continuation approval for {task_id}: {wait_error}. No approval was recorded."
+        )
+    has_bound_blocker = bool(covered_blocker_refs)
+    covered_reopen_refs = _continuation_provable_reopen_refs(
+        task,
+        task_id,
+        task_event_version=task_event_version,
+        wait_bound=active_wait,
+        bound_blocker=selected_blocker,
+        has_bound_blocker_ref=has_bound_blocker,
+    )
+    if active_wait.mode == "no_alt" and not has_bound_blocker and not covered_reopen_refs:
+        raise SystemExit(
+            f"Cannot issue continuation approval for {task_id}: candidate-exhaustion wait lacks "
+            "verifiable same-round v1 review_reopen_history evidence (cannot infer from prose or bare count). "
+            "No approval was recorded."
+        )
+
+    nonce = str(positional[3]).strip() if len(positional) == 4 else ""
     if nonce and not _continuation_approval_nonce_is_valid(nonce):
         raise SystemExit("Continuation approval nonce is missing or malformed")
     if not nonce:
@@ -8765,6 +10754,70 @@ def command_approve_continuation(state: dict[str, Any], args: list[str]) -> None
         raise SystemExit("Continuation approval nonce has already been used; choose a new nonce")
 
     timestamp = iso_now()
+    if retire_existing_kind == "terminal" and isinstance(existing, dict):
+        history = task.get("human_continuation_approval_history")
+        history = list(history) if isinstance(history, list) else []
+        history.append(dict(existing))
+        task["human_continuation_approval_history"] = history
+        task.pop("human_continuation_approval", None)
+    elif retire_existing_kind == "expired":
+        expired_existing = retire_expired_continuation_approval(task, now=timestamp)
+        append_log(
+            {
+                "ts": timestamp,
+                "agent": actor,
+                "type": "human_continuation_approval_expired",
+                "task_id": task_id,
+                "approval_id": expired_existing.get("approval_id"),
+                "task_scope": expired_existing.get("task_scope"),
+                "reason": expired_existing.get("reason"),
+                "issued_by": expired_existing.get("issued_by"),
+                "issued_at": expired_existing.get("issued_at"),
+                "expires_at": expired_existing.get("expires_at"),
+                "nonce": expired_existing.get("nonce"),
+                **(
+                    {"task_event_version": expired_existing["task_event_version"]}
+                    if "task_event_version" in expired_existing
+                    else {}
+                ),
+                "expired_at": timestamp,
+            }
+        )
+    elif retire_existing_kind == "version_superseded" and isinstance(existing, dict):
+        rejection_reason = (
+            continuation_approval_validation_error(task, existing, now=now, state=state)
+            or "approval task_event_version does not match the task"
+        )
+        rejected_existing = retire_superseded_continuation_approval(
+            task,
+            now=timestamp,
+            reason=rejection_reason,
+            rejected_by=actor,
+            superseded_by_task_event_version=task_event_version,
+        )
+        append_log(
+            {
+                "ts": timestamp,
+                "agent": actor,
+                "type": "human_continuation_approval_rejected",
+                "task_id": task_id,
+                "approval_id": rejected_existing.get("approval_id"),
+                "task_scope": rejected_existing.get("task_scope"),
+                "reason": rejection_reason,
+                "issued_by": rejected_existing.get("issued_by"),
+                "issued_at": rejected_existing.get("issued_at"),
+                "expires_at": rejected_existing.get("expires_at"),
+                "nonce": rejected_existing.get("nonce"),
+                **(
+                    {"task_event_version": rejected_existing["task_event_version"]}
+                    if "task_event_version" in rejected_existing
+                    else {}
+                ),
+                "rejected_at": timestamp,
+                "rejected_by": actor,
+                "superseded_by_task_event_version": task_event_version,
+            }
+        )
     approval = {
         "approval_id": uuid.uuid4().hex,
         "approval_type": "human_ops_continuation",
@@ -8783,6 +10836,19 @@ def command_approve_continuation(state: dict[str, Any], args: list[str]) -> None
         "review_churn_escalated_at_count": _continuation_nonnegative_int(
             task.get("review_churn_escalated_at_count")
         ),
+        **(
+            {
+                "review_churn_reassigned_at_count": active_wait.no_alt_count,
+                "review_churn_last_reassigned_at": active_wait.no_alt_at,
+                "review_churn_previous_owner": active_wait.no_alt_owner,
+            }
+            if active_wait.mode == "no_alt"
+            else {}
+        ),
+        "review_churn_escalated_at": task.get("review_churn_escalated_at"),
+        "task_event_version": task_event_version,
+        "covered_blocker_refs": covered_blocker_refs,
+        "covered_reopen_refs": covered_reopen_refs,
         "consumed_at": None,
         "consumed_by": None,
         "consumption_reason": None,
@@ -8800,6 +10866,7 @@ def command_approve_continuation(state: dict[str, Any], args: list[str]) -> None
             "type": "human_continuation_approval_issued",
             "blocker_authority_digest": approval["blocker_authority_digest"],
             "blocker_provenance_id": approval["blocker_provenance_id"],
+            "task_event_version": task_event_version,
             "task_id": task_id,
             "approval_id": approval["approval_id"],
             "task_scope": task_id,
@@ -8811,6 +10878,260 @@ def command_approve_continuation(state: dict[str, Any], args: list[str]) -> None
         }
     )
     print(json.dumps(approval, ensure_ascii=False))
+
+
+def _settle_orchestrator_decision_wait(
+    state: dict[str, Any],
+    task: dict[str, Any],
+    *,
+    event: dict[str, Any],
+    timestamp: str,
+    actor: str,
+    bound_ref: tuple[str, str, int] | None = None,
+) -> bool:
+    """Settle only the exact Orchestrator decision event addressed by a native note.
+
+    Preserves unrelated blockers, pending non-Orchestrator handoffs (including
+    normal reviewer / owner finalize handoffs), review_submission, approved_head,
+    owner, reviewer, branch, and artifacts. Never changes review/review_approved
+    status; transitions blocked -> in_progress only when zero obligations and
+    zero other undecided events remain.
+    """
+    if actor != "Orchestrator":
+        return False
+    if bound_ref is None:
+        return False
+    task_id = str(task.get("id") or "").strip()
+    decision_event = task.get("review_churn_decision_event")
+    decision_ref = _normalized_task_event_ref(task_id, decision_event)
+    if decision_ref != bound_ref:
+        # An owner may hand a decision to Orchestrator using the native blocker
+        # command, without a scheduler-generated review-churn envelope. Its
+        # exact version is the authority; never adopt a bare task wait or a
+        # different event's obligation while deciding a new note.
+        native_blockers = [
+            blocker for blocker in _dict_entries(state.get("blockers"))
+            if _record_matches_task_event_ref(blocker, bound_ref)
+            and str(blocker.get("status") or "").lower() != "resolved"
+            and canonical_agent_name(blocker.get("waiting_for")) == "Orchestrator"
+            and not str(blocker.get("kind") or "").strip()
+            and not task_unresolved_human_or_independent_gate_reason(blocker)
+        ]
+        if len(native_blockers) == 1 and bound_ref[2] > 0:
+            source = native_blockers[0]
+            decision_event = build_orchestrator_decision_event(
+                task, TaskDecisionEvent("blocker", bound_ref[1], bound_ref[2],
+                                        str(source.get("created_at") or ""),
+                                        str(source.get("owner") or ""), str(source.get("message") or "")),
+                at=timestamp, wait_origin="native_blocker",
+            )
+            task["review_churn_decision_event"] = decision_event
+            decision_ref = bound_ref
+    if not isinstance(decision_event, dict) or decision_ref is None:
+        return False
+
+    was_waiting_orch = canonical_agent_name(task.get("waiting_for")) == "Orchestrator"
+    already_settled = bool(decision_event.get("settled_by_event_id"))
+
+    if not already_settled:
+        if bound_ref != decision_ref:
+            return False
+        matching_blockers = [
+            blocker
+            for blocker in (state.get("blockers") or [])
+            if isinstance(blocker, dict)
+            and str(blocker.get("task_id") or "").strip() == task_id
+            and str(blocker.get("status") or "").strip().lower() != "resolved"
+            and canonical_agent_name(blocker.get("waiting_for")) == "Orchestrator"
+            and not str(blocker.get("kind") or "").strip()
+            and not task_unresolved_human_or_independent_gate_reason(blocker)
+            and _record_matches_task_event_ref(blocker, decision_ref)
+        ]
+        matching_handoffs = [
+            handoff
+            for handoff in (state.get("handoffs") or [])
+            if isinstance(handoff, dict)
+            and str(handoff.get("task_id") or "").strip() == task_id
+            and str(handoff.get("status") or "").strip().lower()
+            not in {"done", HANDOFF_SUPERSEDED}
+            and canonical_agent_name(handoff.get("to")) == "Orchestrator"
+            and _record_matches_task_event_ref(handoff, decision_ref)
+        ]
+        if not (matching_blockers or matching_handoffs or (
+            was_waiting_orch and decision_event.get("wait_origin") == "continuation_consume"
+        )):
+            return False
+
+        resolution_ref = f"orchestrator_decision_note:{event['event_id']}:v{event['event_version']}"
+        for blocker in matching_blockers:
+            blocker["status"] = "resolved"
+            blocker["resolved_at"] = timestamp
+            blocker["resolved_by"] = actor
+            blocker["resolution_ref"] = resolution_ref
+        for handoff in matching_handoffs:
+            handoff["status"] = "done"
+            handoff["resolved_at"] = timestamp
+            handoff["resolved_by"] = actor
+            handoff["resolution_ref"] = resolution_ref
+
+        decision_event["settled_at"] = timestamp
+        decision_event["settled_by"] = actor
+        decision_event["settled_by_event_id"] = event["event_id"]
+        decision_event["settled_by_event_version"] = event["event_version"]
+    else:
+        if not was_waiting_orch or canonical_agent_name(decision_event.get("settled_by")) != "Orchestrator":
+            return False
+        if decision_event.get("wait_retained_for_undecided") is not True:
+            return False
+
+    remaining_open_blockers = [
+        blocker
+        for blocker in (state.get("blockers") or [])
+        if isinstance(blocker, dict)
+        and str(blocker.get("task_id") or "").strip() == task_id
+        and str(blocker.get("status") or "").strip().lower() != "resolved"
+    ]
+    remaining_orch_blocker = any(
+        canonical_agent_name(blocker.get("waiting_for")) == "Orchestrator"
+        for blocker in remaining_open_blockers
+    )
+    designated_review_handoffs = _designated_reviewer_submission_handoffs(
+        task, state, acting_reviewer=canonical_agent_name(task.get("reviewer"))
+    )
+    remaining_non_worker_handoffs = [
+        handoff
+        for handoff in (state.get("handoffs") or [])
+        if isinstance(handoff, dict)
+        and str(handoff.get("task_id") or "").strip() == task_id
+        and str(handoff.get("status") or "").strip().lower()
+        not in {"done", HANDOFF_SUPERSEDED}
+        and canonical_agent_name(handoff.get("to")) in NON_WORKER_ACTORS
+        and handoff not in designated_review_handoffs
+    ]
+    remaining_orch_handoff = any(
+        canonical_agent_name(handoff.get("to")) == "Orchestrator"
+        for handoff in remaining_non_worker_handoffs
+    )
+    if already_settled and (remaining_orch_blocker or remaining_orch_handoff):
+        return False
+
+    has_static_gate = bool(task_unresolved_human_or_independent_gate_reason(task))
+    has_continuation = task.get("human_continuation_approval") is not None
+    undecided_v1, has_undecided_legacy = _task_undecided_events(state, task, task_id)
+    has_other_undecided = bool(undecided_v1) or has_undecided_legacy
+
+    if was_waiting_orch and not remaining_orch_blocker and not remaining_orch_handoff:
+        if has_other_undecided:
+            task["waiting_for"] = "Orchestrator"
+            decision_event["wait_retained_for_undecided"] = True
+        else:
+            decision_event["wait_retained_for_undecided"] = False
+            if already_settled:
+                decision_event["wait_released_at"] = timestamp
+                decision_event["wait_released_by_event_id"] = event["event_id"]
+                decision_event["wait_released_by_event_version"] = event["event_version"]
+            if remaining_open_blockers and str(remaining_open_blockers[-1].get("waiting_for") or "").strip():
+                task["waiting_for"] = str(remaining_open_blockers[-1]["waiting_for"]).strip()
+            elif remaining_non_worker_handoffs and str(remaining_non_worker_handoffs[-1].get("to") or "").strip():
+                task["waiting_for"] = str(remaining_non_worker_handoffs[-1]["to"]).strip()
+            else:
+                task.pop("waiting_for", None)
+    elif not already_settled:
+        decision_event["wait_retained_for_undecided"] = False
+
+    if str(task.get("status") or "").strip().lower() == "blocked" and was_waiting_orch:
+        if (
+            not remaining_open_blockers
+            and not remaining_non_worker_handoffs
+            and not has_static_gate
+            and not has_continuation
+            and not has_other_undecided
+            and not task.get("waiting_for")
+        ):
+            task["status"] = "in_progress"
+    return True
+
+
+def _parse_note_decision_binding_flags(
+    task_id: str,
+    task: dict[str, Any],
+    state: dict[str, Any],
+    flag_args: list[str],
+    actor: str,
+) -> tuple[str, str, int] | None:
+    if not flag_args:
+        return None
+    if actor != "Orchestrator":
+        raise SystemExit("Only Orchestrator can bind a note decision to an event")
+
+    event_id: str | None = None
+    event_version_raw: str | None = None
+    legacy_event_id: str | None = None
+    i = 0
+    while i < len(flag_args):
+        arg = flag_args[i]
+        if arg.startswith("--event-id="):
+            if event_id is not None:
+                raise SystemExit("Duplicate --event-id flag")
+            event_id = arg.split("=", 1)[1].strip()
+        elif arg == "--event-id" and i + 1 < len(flag_args):
+            if event_id is not None:
+                raise SystemExit("Duplicate --event-id flag")
+            event_id = flag_args[i + 1].strip()
+            i += 1
+        elif arg.startswith("--event-version="):
+            if event_version_raw is not None:
+                raise SystemExit("Duplicate --event-version flag")
+            event_version_raw = arg.split("=", 1)[1].strip()
+        elif arg == "--event-version" and i + 1 < len(flag_args):
+            if event_version_raw is not None:
+                raise SystemExit("Duplicate --event-version flag")
+            event_version_raw = flag_args[i + 1].strip()
+            i += 1
+        elif arg.startswith("--legacy-event-id="):
+            if legacy_event_id is not None:
+                raise SystemExit("Duplicate --legacy-event-id flag")
+            legacy_event_id = arg.split("=", 1)[1].strip()
+        elif arg == "--legacy-event-id" and i + 1 < len(flag_args):
+            if legacy_event_id is not None:
+                raise SystemExit("Duplicate --legacy-event-id flag")
+            legacy_event_id = flag_args[i + 1].strip()
+            i += 1
+        else:
+            raise SystemExit(
+                "Usage: note <task-id> <message> [--event-id=<id> --event-version=<int> | --legacy-event-id=<legacy:...> | --blocker-provenance=<JSON>]"
+            )
+        i += 1
+
+    has_v1 = event_id is not None or event_version_raw is not None
+    has_legacy = legacy_event_id is not None
+    if has_v1 and has_legacy:
+        raise SystemExit("Cannot combine --event-id/--event-version with --legacy-event-id")
+
+    if has_v1:
+        if not event_id or event_version_raw is None:
+            raise SystemExit("Both --event-id and --event-version are required when binding a v1 event")
+        try:
+            event_version = int(event_version_raw)
+        except ValueError as exc:
+            raise SystemExit("--event-version must be a positive integer") from exc
+        if event_version <= 0:
+            raise SystemExit("--event-version must be a positive integer")
+        current_ver = task.get("task_event_version", 0)
+        if type(current_ver) is not int or current_ver < 0 or event_version > current_ver:
+            raise SystemExit(
+                f"Event version v{event_version} exceeds task_event_version for {task_id}"
+            )
+        explicit_ref = (task_id, event_id, event_version)
+    else:
+        assert legacy_event_id is not None
+        if not legacy_event_id.startswith("legacy:") or len(legacy_event_id) <= len("legacy:"):
+            raise SystemExit("--legacy-event-id must start with 'legacy:' and include a non-empty identifier")
+        explicit_ref = (task_id, legacy_event_id, 0)
+
+    if explicit_ref not in _task_known_event_refs(state, task, task_id):
+        raise SystemExit(f"Unknown event reference for {task_id}; refusing to record unbound decision")
+    return explicit_ref
 
 
 def command_verify_automated(state: dict[str, Any], args: list[str]) -> None:
@@ -8891,20 +11212,20 @@ def command_note(state: dict[str, Any], args: list[str]) -> None:
     if task is None:
         raise SystemExit(f"Unknown task: {task_id}")
     timestamp = iso_now()
-    if len(args) > 2:
-        if len(args) != 3 or not args[2].startswith("--blocker-provenance="):
+    extra_args = args[2:]
+    if extra_args and any(arg.startswith("--blocker-provenance=") for arg in extra_args):
+        if len(extra_args) != 1 or not extra_args[0].startswith("--blocker-provenance="):
             raise SystemExit("Usage: note <task-id> <message> [--blocker-provenance=<JSON>]")
         if actor != "Human/Ops":
             raise SystemExit("Only Human/Ops can adjudicate blocker provenance")
         if (task.get("status") != "blocked"
                 or str(task.get("waiting_for") or "").casefold() not in {"human/ops", "human", "ops"}
-                or not (task.get("review_churn_escalated_at")
-                        or _continuation_nonnegative_int(task.get("review_churn_escalated_at_count")))):
+                or not _review_churn_escalation_is_active(task, state=state)[0]):
             raise SystemExit("Blocker provenance requires explicit review-churn Human/Ops escalation")
         if not message.strip():
             raise SystemExit("Blocker provenance requires an audit message")
         try:
-            payload = json.loads(args[2].split("=", 1)[1])
+            payload = json.loads(extra_args[0].split("=", 1)[1])
         except (ValueError, TypeError) as exc:
             raise SystemExit(f"Invalid blocker provenance JSON: {exc}") from exc
         if not isinstance(payload, dict) or set(payload) != {"context_sha256", "expires_at", "fields"}:
@@ -8923,13 +11244,31 @@ def command_note(state: dict[str, Any], args: list[str]) -> None:
         append_log(task_command_event(task, timestamp=timestamp, actor=actor,
                     kind="blocker_provenance_recorded", message=message, provenance=record))
         return
+
+    event_details: dict[str, Any] = {}
+    if len(extra_args) == 1 and extra_args[0].startswith("--dispatch-event="):
+        event_details["dispatch_event"] = _finalize_dispatch_reference(
+            task, message, actor, extra_args[0].split("=", 1)[1]
+        )
+        extra_args = []
+    explicit_ref = _parse_note_decision_binding_flags(task_id, task, state, extra_args, actor)
+    bound_ref: tuple[str, str, int] | None = explicit_ref if actor == "Orchestrator" else None
+
     history = task.setdefault("note_history", [])
     if not isinstance(history, list):
         raise SystemExit("Invalid note_history; refusing to overwrite event evidence")
-    event = task_command_event(task, timestamp=timestamp, actor=actor, kind="note", message=message)
+    if bound_ref is not None:
+        event_details["decided_event"] = _event_ref_to_dict(bound_ref)
+    event = task_command_event(
+        task, timestamp=timestamp, actor=actor, kind="note", message=message, **event_details
+    )
     history.append(deepcopy(event))
     task["last_update"] = timestamp
     task["next"] = message
+    if bound_ref is not None:
+        _settle_orchestrator_decision_wait(
+            state, task, event=event, timestamp=timestamp, actor=actor, bound_ref=bound_ref
+        )
     append_log(event)
 
 
@@ -8978,12 +11317,33 @@ def command_reopen(state: dict[str, Any], args: list[str]) -> None:
         reviewer=reviewer,
         message=message,
     )
+    obligation_reason = task_unresolved_board_obligation_reason(
+        task,
+        state=state,
+        ignore_designated_review_handoff_for=(actor if actor == reviewer else None),
+    )
+    if obligation_reason:
+        raise SystemExit(
+            f"Cannot reopen {task_id}: unresolved obligation ({obligation_reason}). "
+            "Resolve the obligation via its authorized actor before reopening."
+        )
+    designated_review_handoffs = (
+        _designated_reviewer_submission_handoffs(task, state, acting_reviewer=actor)
+        if actor == reviewer
+        else []
+    )
+    clear_historical_waiting_for = waiting_for_is_historical_resolved_pointer(
+        task,
+        state,
+        ignore_designated_review_handoff_for=(actor if actor == reviewer else None),
+    )
 
     timestamp = iso_now()
     task["status"] = "in_progress"
+    if clear_historical_waiting_for:
+        task.pop("waiting_for", None)
     task["last_update"] = timestamp
     task["next"] = message
-    task.pop("waiting_for", None)
     task.pop("approved_head", None)
     task.pop("pre_review", None)
     task.pop("merge_route", None)
@@ -8991,8 +11351,12 @@ def command_reopen(state: dict[str, Any], args: list[str]) -> None:
     task["last_reopened_reason"] = reason
     task["last_reopen_category"] = category
     task["last_reopened_at"] = timestamp
-    mark_blockers_resolved(state, task_id)
-    mark_handoffs_done(state, task_id)
+    settle_transition_worker_handoffs(
+        state, task_id, participants={owner, reviewer}, timestamp=timestamp
+    )
+    for handoff in designated_review_handoffs:
+        handoff["status"] = "done"
+        handoff["resolved_at"] = timestamp
 
     event = task_command_event(
         task, timestamp=timestamp, actor=actor, kind="reopen", message=message,
@@ -9408,6 +11772,26 @@ def command_submit_review(state: dict[str, Any], args: list[str]) -> None:
     reviewer = canonical_agent_name(task.get("reviewer"))
     if not reviewer:
         raise SystemExit(f"{task_id} has no assigned reviewer")
+    obligation_reason = task_review_gate_obligation_hold_reason(
+        task, state=state, ignore_designated_review_handoff_for=reviewer
+    )
+    if obligation_reason:
+        raise SystemExit(
+            f"Cannot submit {task_id} for review: {obligation_reason}. "
+            "Resolve the obligation via its authorized actor before submitting for review."
+        )
+    designated_review_handoffs = _designated_reviewer_submission_handoffs(
+        task, state, acting_reviewer=reviewer
+    )
+    # Prove the old approval's delivery before replacing its candidate. Once
+    # submission is overwritten it is indistinguishable from an external wait.
+    replaced_finalize_handoffs = [
+        handoff for handoff in state.get("handoffs", [])
+        if _handoff_is_review_finalize_handoff(task, handoff)
+    ]
+    clear_historical_waiting_for = waiting_for_is_historical_resolved_pointer(
+        task, state, ignore_designated_review_handoff_for=reviewer
+    )
 
     submission = review_submission_for_task(task, pr_number, actor=actor)
     # Who submitted is recorded here, at the one moment it is certain. It is the
@@ -9496,16 +11880,34 @@ def command_submit_review(state: dict[str, Any], args: list[str]) -> None:
         if current_status == "review":
             # Already in review for the same head: update submission metadata without duplicate handoffs or wiping approval
             task["review_submission"] = submission
+            changed = False
+            if clear_historical_waiting_for and task.pop("waiting_for", None) is not None:
+                changed = True
+            provenance = _review_submission_handoff_provenance(task)
+            if provenance:
+                for handoff in designated_review_handoffs:
+                    for key, value in provenance.items():
+                        if key not in handoff:
+                            handoff[key] = value
+                            changed = True
             if message and task.get("next") != message:
                 task["next"] = message
+                changed = True
+            if changed:
                 task["last_update"] = iso_now()
             return
 
     timestamp = iso_now()
+    for handoff in replaced_finalize_handoffs:
+        handoff.update(status="done", resolved_at=timestamp)
     task["status"] = "review"
+    if clear_historical_waiting_for:
+        task.pop("waiting_for", None)
     task["last_update"] = timestamp
     task["next"] = message
     task["review_submission"] = submission
+    for field in ("ci_pending_candidate", "ci_pending_since_ts", "ci_pending_since"):
+        task.pop(field, None)
     task["branch"] = submission["branch"]
     task["pr_number"] = submission["pr_number"]
     task["pr_url"] = submission["pr_url"]
@@ -9515,9 +11917,11 @@ def command_submit_review(state: dict[str, Any], args: list[str]) -> None:
         task.pop("merge_route", None)
     task.pop("handoff_seal", None)
     task.pop("helper_execution_lease", None)
-    mark_handoffs_done_for_actor(state, task_id, actor)
-    mark_blockers_resolved(state, task_id)
+    settle_transition_worker_handoffs(state, task_id, participants={actor}, timestamp=timestamp)
     if not merge_group_recovery_publication:
+        for handoff in designated_review_handoffs:
+            handoff["status"] = "done"
+            handoff["resolved_at"] = timestamp
         state.setdefault("handoffs", []).append(
             {
                 "task_id": task_id,
@@ -9526,6 +11930,7 @@ def command_submit_review(state: dict[str, Any], args: list[str]) -> None:
                 "message": message,
                 "status": "pending",
                 "created_at": timestamp,
+                **_review_submission_handoff_provenance(task),
             }
         )
     append_log(
@@ -9597,10 +12002,24 @@ def command_retarget_branch(state: dict[str, Any], args: list[str]) -> None:
             "Push it first; retargeting onto an unpublished name only moves the problem."
         )
 
+    # Capture deliveries while their old candidate is still verifiable. Only
+    # that submission's native review handoffs are superseded by this branch
+    # change; independent obligations (and missing evidence) stay pending.
+    replaced_review_handoffs = _designated_reviewer_submission_handoffs(
+        task, state, acting_reviewer=reviewer
+    ) if reviewer else []
+    replaced_review_handoffs.extend(
+        h for h in state.get("handoffs", []) if _handoff_is_review_finalize_handoff(task, h)
+    )
     # Capture legacy SHA-only grants before clearing approval during retarget.
     retain_review_gate_targets(task)
     timestamp = iso_now()
+    for handoff in replaced_review_handoffs:
+        handoff.update(status=HANDOFF_SUPERSEDED, superseded_at=timestamp,
+                       superseded_from_branch=previous, superseded_by_branch=branch)
     task["branch"] = branch
+    for field in ("ci_pending_candidate", "ci_pending_since_ts", "ci_pending_since"):
+        task.pop(field, None)
     task["last_update"] = timestamp
     task["next"] = reason
     cleared_approval = False
@@ -9646,15 +12065,38 @@ def command_handoff(state: dict[str, Any], args: list[str]) -> None:
             "Run delivery_toolchain/git/task_finalize.sh, then "
             f"AI_NAME={actor} ./scripts/ai-status.sh submit_review {task_id} <pr-number> <message>."
         )
+    owner = canonical_agent_name(task.get("owner"))
+    reviewer = canonical_agent_name(task.get("reviewer"))
+    ignore_reviewer = reviewer if (owner and reviewer and owner != reviewer) else None
+    obligation_reason = task_review_gate_obligation_hold_reason(
+        task, state=state, ignore_designated_review_handoff_for=ignore_reviewer
+    )
+    if obligation_reason:
+        raise SystemExit(
+            f"Cannot hand off {task_id} for review: unresolved obligation ({obligation_reason}). "
+            "Resolve the obligation via its authorized actor before handing off."
+        )
+    designated_review_handoffs = (
+        _designated_reviewer_submission_handoffs(task, state, acting_reviewer=reviewer)
+        if ignore_reviewer
+        else []
+    )
+    clear_historical_waiting_for = waiting_for_is_historical_resolved_pointer(
+        task, state, ignore_designated_review_handoff_for=ignore_reviewer
+    )
     timestamp = iso_now()
     task["status"] = "review"
+    if clear_historical_waiting_for:
+        task.pop("waiting_for", None)
     task["last_update"] = timestamp
     task["next"] = message
     task.pop("approved_head", None)
     task.pop("pre_review", None)
     task.pop("helper_execution_lease", None)
-    mark_handoffs_done_for_actor(state, task_id, actor)
-    mark_blockers_resolved(state, task_id)
+    settle_transition_worker_handoffs(state, task_id, participants={actor}, timestamp=timestamp)
+    for handoff in designated_review_handoffs:
+        handoff["status"] = "done"
+        handoff["resolved_at"] = timestamp
     state.setdefault("handoffs", []).append(
         {
             "task_id": task_id,
@@ -9663,6 +12105,7 @@ def command_handoff(state: dict[str, Any], args: list[str]) -> None:
             "message": message,
             "status": "pending",
             "created_at": timestamp,
+            **_review_submission_handoff_provenance(task),
         }
     )
     append_log({"ts": timestamp, "agent": actor, "type": "handoff", "task_id": task_id, "message": f"Handoff to {to_agent}: {message}"})
@@ -9681,17 +12124,44 @@ def command_re_review(state: dict[str, Any], args: list[str]) -> None:
     reviewer = canonical_agent_name(task.get("reviewer"))
     if actor not in {owner, reviewer}:
         raise SystemExit(f"Only the owner ({owner}) or reviewer ({reviewer}) can request re-review for {task_id}")
+    ignore_reviewer = reviewer if (owner and reviewer and owner != reviewer) else None
+    obligation_reason = task_review_gate_obligation_hold_reason(
+        task, state=state, ignore_designated_review_handoff_for=ignore_reviewer
+    )
+    if obligation_reason:
+        raise SystemExit(
+            f"Cannot request re-review for {task_id}: unresolved obligation ({obligation_reason}). "
+            "Resolve the obligation via its authorized actor before requesting re-review."
+        )
+    designated_review_handoffs = (
+        _designated_reviewer_submission_handoffs(task, state, acting_reviewer=reviewer)
+        if ignore_reviewer
+        else []
+    )
+    clear_historical_waiting_for = waiting_for_is_historical_resolved_pointer(
+        task, state, ignore_designated_review_handoff_for=ignore_reviewer
+    )
     timestamp = iso_now()
     task["status"] = "review"
+    if clear_historical_waiting_for:
+        task.pop("waiting_for", None)
     task["last_update"] = timestamp
     task["next"] = message
     task.pop("approved_head", None)
     task.pop("pre_review", None)
     task.pop("merge_route", None)
-    task.pop("waiting_for", None)
-    mark_blockers_resolved(state, task_id)
-    mark_handoffs_done(state, task_id)
-    if owner and reviewer and owner != reviewer:
+    settle_transition_worker_handoffs(
+        state, task_id, participants={owner, reviewer}, timestamp=timestamp
+    )
+    # A request made before first publication has no deliverable candidate.
+    # Record the request, but only verified submissions can create a review
+    # delivery (especially to a non-worker reviewer).
+    provenance = _review_submission_handoff_provenance(task)
+    submission = task.get("review_submission") or {}
+    if owner and reviewer and owner != reviewer and provenance and submission.get("branch") == task.get("branch"):
+        for handoff in designated_review_handoffs:
+            handoff["status"] = "done"
+            handoff["resolved_at"] = timestamp
         state.setdefault("handoffs", []).append(
             {
                 "task_id": task_id,
@@ -9700,6 +12170,7 @@ def command_re_review(state: dict[str, Any], args: list[str]) -> None:
                 "message": message,
                 "status": "pending",
                 "created_at": timestamp,
+                **_review_submission_handoff_provenance(task),
             }
         )
     append_log({"ts": timestamp, "agent": actor, "type": "re_review", "task_id": task_id, "message": message})
@@ -9722,7 +12193,19 @@ def command_blocker(state: dict[str, Any], args: list[str]) -> None:
     task["last_update"] = timestamp
     task["next"] = message
     task.pop("helper_execution_lease", None)
-    mark_handoffs_done_for_actor(state, task_id, actor)
+    decision_event = task.get("review_churn_decision_event")
+    if isinstance(decision_event, dict) and decision_event.get("wait_retained_for_undecided"):
+        decision_event["wait_retained_for_undecided"] = False
+    settle_transition_worker_handoffs(state, task_id, participants={actor}, timestamp=timestamp)
+    event = task_command_event(
+        task,
+        timestamp=timestamp,
+        actor=actor,
+        kind="blocker",
+        message=f"Blocked on {waiting_for}: {message}",
+        waiting_for=waiting_for,
+        blocker_message=message,
+    )
     state.setdefault("blockers", []).append(
         {
             "task_id": task_id,
@@ -9731,9 +12214,12 @@ def command_blocker(state: dict[str, Any], args: list[str]) -> None:
             "message": message,
             "status": "open",
             "created_at": timestamp,
+            "event_schema_version": event["event_schema_version"],
+            "event_id": event["event_id"],
+            "event_version": event["event_version"],
         }
     )
-    append_log({"ts": timestamp, "agent": actor, "type": "blocker", "task_id": task_id, "message": f"Blocked on {waiting_for}: {message}"})
+    append_log(event)
 
 
 def command_retarget_blocker(state: dict[str, Any], args: list[str]) -> None:
@@ -9744,8 +12230,11 @@ def command_retarget_blocker(state: dict[str, Any], args: list[str]) -> None:
     Allowed when the current waiting_for is not a usable actor reference (a
     repair), or when the caller owns the blocker (a normal reassignment). This
     keeps the command from becoming a way to silently reassign someone else's
-    valid blocker. `--index N` selects a single blocker of that task by its
-    position in `blockers[]` when the task has several.
+    valid blocker. A wait on Human/Ops, Orchestrator or CodexCoordinator is
+    that actor's decision, so only that actor hands it over: whoever filed the
+    blocker can ask for coordination with another `blocker`, never by moving
+    the wait to someone who may settle it. `--index N` selects a single blocker
+    of that task by its position in `blockers[]` when the task has several.
     """
     positional = [arg for arg in args if not arg.startswith("--")]
     if len(positional) < 3:
@@ -9774,8 +12263,9 @@ def command_retarget_blocker(state: dict[str, Any], args: list[str]) -> None:
         previous = str(blocker.get("waiting_for") or "")
         if previous == new_actor:
             continue
-        repairable = actor_reference_problem(canonical_agent_name(previous)) is not None
-        if not repairable and blocker.get("owner") != actor:
+        holder = "Human/Ops" if previous.strip().casefold() in {"human", "ops"} else canonical_agent_name(previous)
+        repairable = actor_reference_problem(holder) is not None
+        if not repairable and actor != (holder if holder in NON_WORKER_ACTORS else blocker.get("owner")):
             # Already a real agent and not ours to reassign — leave it untouched.
             continue
         blocker["waiting_for"] = new_actor
@@ -9794,7 +12284,16 @@ def command_retarget_blocker(state: dict[str, Any], args: list[str]) -> None:
     task_repaired = False
     if task is not None:
         current = str(task.get("waiting_for") or "")
-        if current and actor_reference_problem(canonical_agent_name(current)) is not None:
+        # The card names the wait of its open blockers, so it moves with the last
+        # one that leaves; otherwise the new holder's answer could not release it.
+        open_waits = [
+            blocker for blocker in state.get("blockers", [])
+            if blocker.get("task_id") == task_id and blocker.get("status") != "resolved"
+        ]
+        wait_moved = any(
+            blocker in changed and blocker.get("original_waiting_for") == current for blocker in open_waits
+        ) and not any(blocker.get("waiting_for") == current for blocker in open_waits)
+        if current and (wait_moved or actor_reference_problem(canonical_agent_name(current)) is not None):
             task["waiting_for"] = new_actor
             task["last_update"] = timestamp
             task_repaired = True
@@ -9802,7 +12301,8 @@ def command_retarget_blocker(state: dict[str, Any], args: list[str]) -> None:
     if not changed and not task_repaired:
         print(
             f"No change for {task_id}: nothing to repair, and any valid blocker "
-            f"waiting_for belongs to another owner"
+            f"waiting_for belongs to another owner or to the actor it waits for. "
+            f"File a separate blocker to ask Orchestrator for coordination"
         )
         return
 
@@ -10185,6 +12685,11 @@ def command_done_tooling(state: dict[str, Any], args: list[str]) -> None:
         raise SystemExit(f"Cannot finalize tooling task {task_id} from {task.get('status')}")
     if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", expected_head):
         raise SystemExit("Tooling closeout requires the exact immutable source SHA")
+    obligation_reason = task_review_gate_obligation_hold_reason(task, state=state)
+    if obligation_reason:
+        raise SystemExit(
+            f"Cannot finalize {task_id} to done: unresolved obligation ({obligation_reason})."
+        )
 
     # This validator is shared with merged recovery, but performs no review
     # transition: owner, branch/base, source/merge ancestry, identity and CI.
@@ -10219,6 +12724,11 @@ def command_done_tooling(state: dict[str, Any], args: list[str]) -> None:
     if scope["scope"] != "development_tooling":
         raise SystemExit("Product or mixed delivery requires the assigned product reviewer and normal done flow")
     guard_cross_repo_delivery_gate(state, task)
+    obligation_reason = task_review_gate_obligation_hold_reason(task, state=state)
+    if obligation_reason:
+        raise SystemExit(
+            f"Cannot finalize {task_id} to done: unresolved obligation ({obligation_reason})."
+        )
 
     timestamp = iso_now()
     delivery = {
@@ -10244,8 +12754,12 @@ def command_done_tooling(state: dict[str, Any], args: list[str]) -> None:
     }
     task.update(status="done", terminal_outcome="completed", last_update=timestamp, next=message, delivery=delivery)
     task.pop("waiting_for", None)
-    mark_blockers_resolved(state, task_id)
-    mark_handoffs_done(state, task_id)
+    settle_transition_worker_handoffs(
+        state,
+        task_id,
+        participants={canonical_agent_name(task.get("owner")), canonical_agent_name(task.get("reviewer"))},
+        timestamp=timestamp,
+    )
     archive_terminal_task_from_state(state, task, archived_at=timestamp)
     append_log({"ts": timestamp, "agent": actor, "type": "done_tooling", "task_id": task_id,
                 "message": message, "delivery": delivery})
@@ -10281,6 +12795,11 @@ def command_done(state: dict[str, Any], args: list[str]) -> None:
     # delivery. Evaluate all explicitly declared child/consumer PRs before any
     # closeout metadata or terminal mutation is recorded.
     guard_cross_repo_delivery_gate(state, task)
+    obligation_reason = task_review_gate_obligation_hold_reason(task, state=state)
+    if obligation_reason:
+        raise SystemExit(
+            f"Cannot finalize {task_id} to done: unresolved obligation ({obligation_reason})."
+        )
     timestamp = iso_now()
     delivery = collect_done_delivery_metadata(task, actor, approved_head=approved_head)
     # The task branch is ephemeral and GitHub may delete its remote ref as soon
@@ -10322,8 +12841,12 @@ def command_done(state: dict[str, Any], args: list[str]) -> None:
     task["next"] = message
     task["delivery"] = delivery
     task.pop("waiting_for", None)
-    mark_blockers_resolved(state, task_id)
-    mark_handoffs_done(state, task_id)
+    settle_transition_worker_handoffs(
+        state,
+        task_id,
+        participants={canonical_agent_name(task.get("owner")), canonical_agent_name(task.get("reviewer"))},
+        timestamp=timestamp,
+    )
     archive_terminal_task_from_state(state, task, archived_at=timestamp)
     append_log(
         {
@@ -10353,6 +12876,16 @@ def command_supersede(state: dict[str, Any], args: list[str]) -> None:
     # Supersede also archives a terminal record, so it cannot erase a declared
     # required-delivery obligation.
     guard_cross_repo_delivery_gate(state, task)
+    obligation_reason = task_unresolved_board_obligation_reason(
+        task,
+        state=state,
+        allow_worker_blockers=True,
+        allow_dependency_blockers=True,
+    )
+    if obligation_reason:
+        raise SystemExit(
+            f"Cannot supersede {task_id}: unresolved obligation ({obligation_reason})."
+        )
     timestamp = iso_now()
     task["status"] = "done"
     task["terminal_outcome"] = TASK_TERMINAL_SUPERSEDED
@@ -10361,8 +12894,16 @@ def command_supersede(state: dict[str, Any], args: list[str]) -> None:
     if replacement_task_id:
         task["superseded_by"] = replacement_task_id
     task.pop("waiting_for", None)
-    mark_blockers_resolved(state, task_id)
-    mark_handoffs_done(state, task_id)
+    resolve_worker_only_blockers(
+        state, task_id, timestamp=timestamp, allow_dependency_kind=True
+    )
+    settle_transition_worker_handoffs(
+        state,
+        task_id,
+        participants={owner, reviewer},
+        timestamp=timestamp,
+        include_other_workers=True,
+    )
     archive_terminal_task_from_state(state, task, archived_at=timestamp)
     append_log(
         {
@@ -10453,9 +12994,17 @@ def _record_review(state: dict[str, Any], args: list[str], *, preliminary_head: 
     # The same gate that refuses submission refuses the signature: a human or
     # independent gate raised while the task sat in review is not cleared by an
     # automated reviewer approving the head.
-    gate_reason = task_unresolved_human_or_independent_gate_reason(task)
+    gate_reason = task_review_gate_obligation_hold_reason(
+        task, state=state, ignore_designated_review_handoff_for=actor
+    )
     if gate_reason:
         raise SystemExit(f"Cannot approve task {task_id}: {gate_reason}. No approval was recorded.")
+    designated_review_handoffs = _designated_reviewer_submission_handoffs(
+        task, state, acting_reviewer=actor
+    )
+    clear_historical_waiting_for = waiting_for_is_historical_resolved_pointer(
+        task, state, ignore_designated_review_handoff_for=actor
+    )
 
     # B20: the approved head is the whole basis of the post-review freeze.
     # command_done and both supervisor dispatch gates are guarded by
@@ -10539,6 +13088,8 @@ def _record_review(state: dict[str, Any], args: list[str], *, preliminary_head: 
                              "If CI finished, re-check the result before approve or reopen.")
         timestamp = iso_now()
         task["pre_review"] = {"binding": binding, "message": message, "at": timestamp}
+        if clear_historical_waiting_for:
+            task.pop("waiting_for", None)
         task["last_update"] = timestamp
         append_log({"ts": timestamp, "agent": actor, "type": "pre_review", "task_id": task_id,
                     "head": approved_sha, "message": message})
@@ -10552,9 +13103,10 @@ def _record_review(state: dict[str, Any], args: list[str], *, preliminary_head: 
 
     timestamp = iso_now()
     task["status"] = "review_approved"
+    if clear_historical_waiting_for:
+        task.pop("waiting_for", None)
     task["last_update"] = timestamp
     task["next"] = message
-    task.pop("waiting_for", None)
     task.pop("last_reopened_by", None)
     task["approved_head"] = approved_sha
     # B21: `approved_head` is the *live* freeze and every return-to-review pops it.
@@ -10574,8 +13126,10 @@ def _record_review(state: dict[str, Any], args: list[str], *, preliminary_head: 
     if review_file:
         task["review_file"] = review_file
 
-    mark_blockers_resolved(state, task_id)
-    mark_handoffs_done_for_actor(state, task_id, actor)
+    settle_transition_worker_handoffs(state, task_id, participants={actor}, timestamp=timestamp)
+    for handoff in designated_review_handoffs:
+        handoff["status"] = "done"
+        handoff["resolved_at"] = timestamp
     ensure_review_finalize_handoff(
         state,
         task,
@@ -10587,6 +13141,14 @@ def _record_review(state: dict[str, Any], args: list[str], *, preliminary_head: 
 
 
 def command_sync(state: dict[str, Any], _args: list[str]) -> None:
+    if _args:
+        if len(_args) != 2 or _args[0] != "--review-gate-task":
+            raise SystemExit("Usage: sync [--review-gate-task <task-id>]")
+        task = get_task(state, _args[1])
+        if task is None:
+            raise SystemExit(f"Unknown task: {_args[1]}")
+        task["review_gate_reasserted_at_ts"] = datetime.now(UTC).timestamp()
+        task["review_gate_reasserted_at"] = iso_now()
     # A child PR can change on GitHub without changing the board. Refreshing
     # declarations is therefore the explicit polling path; a blocked -> ready
     # transition records a supervisor wake for the owner finalize lane.
@@ -12440,7 +15002,261 @@ def task_repository_slug_safe(task: dict[str, Any]) -> str:
     return get_repository_slug_safe()
 
 
-def task_review_status_payload(task: dict[str, Any], state_status: str) -> dict[str, str] | None:
+_ACTIVE_STATUS_BOARD_STATE: dict[str, Any] | None = None
+
+_SCHEDULED_PR_MERGE_QUERY = """
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      id
+      number
+      state
+      merged
+      headRefOid
+      isInMergeQueue
+      mergeQueueEntry { id position state }
+      autoMergeRequest { enabledAt }
+    }
+  }
+}
+"""
+
+_DEQUEUE_PR_MUTATION = """
+mutation($id: ID!) {
+  dequeuePullRequest(input: {id: $id}) {
+    mergeQueueEntry { id }
+  }
+}
+"""
+
+_DISABLE_AUTO_MERGE_MUTATION = """
+mutation($id: ID!) {
+  disablePullRequestAutoMerge(input: {pullRequestId: $id}) {
+    pullRequest {
+      id
+      autoMergeRequest { enabledAt }
+    }
+  }
+}
+"""
+
+
+def _task_pr_number(task: dict[str, Any]) -> int:
+    for candidate in (
+        task.get("pr_number"),
+        (task.get("review_submission") or {}).get("pr_number")
+        if isinstance(task.get("review_submission"), dict)
+        else None,
+        (task.get("merge_route") or {}).get("pr_number")
+        if isinstance(task.get("merge_route"), dict)
+        else None,
+    ):
+        try:
+            num = int(candidate or 0)
+        except (TypeError, ValueError):
+            continue
+        if num > 0:
+            return num
+    return 0
+
+
+def _run_graphql_json(args: list[str]) -> tuple[dict[str, Any] | None, str]:
+    cmd = [get_gh_executable(), "api", "graphql", *args]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, check=False, cwd=ROOT)
+    except Exception as exc:
+        return None, f"GraphQL request failed: {exc}"
+    if result.returncode != 0:
+        return None, (
+            f"GraphQL exited {result.returncode}: "
+            f"{result.stderr.strip() or result.stdout.strip()}"
+        )
+    try:
+        payload = json.loads(result.stdout or "{}")
+    except (ValueError, TypeError) as exc:
+        return None, f"GraphQL returned invalid JSON: {exc}"
+    if not isinstance(payload, dict):
+        return None, "GraphQL returned a non-object response"
+    if payload.get("errors"):
+        return None, f"GraphQL errors: {payload['errors']}"
+    return payload, ""
+
+
+def fetch_pr_scheduled_merge_state(repo_slug: str, pr_number: int) -> tuple[dict[str, Any] | None, str]:
+    owner, sep, name = str(repo_slug or "").partition("/")
+    if not owner or not sep or not name:
+        return None, f"Invalid repository slug: {repo_slug!r}"
+    payload, error = _run_graphql_json(
+        [
+            "-F", f"owner={owner}",
+            "-F", f"name={name}",
+            "-F", f"number={pr_number}",
+            "-f", f"query={_SCHEDULED_PR_MERGE_QUERY}",
+        ]
+    )
+    if payload is None:
+        return None, error
+    pr = ((payload.get("data") or {}).get("repository") or {}).get("pullRequest")
+    if not isinstance(pr, dict):
+        return None, f"PR #{pr_number} not found in GraphQL response"
+    if (
+        not pr.get("id")
+        or not pr.get("state")
+        or not isinstance(pr.get("merged"), bool)
+        or "isInMergeQueue" not in pr
+        or "autoMergeRequest" not in pr
+    ):
+        return None, f"PR #{pr_number} GraphQL response missing required merge fields"
+    return pr, ""
+
+
+def dequeue_pr_from_merge_queue(pr_node_id: str) -> tuple[bool, str]:
+    payload, error = _run_graphql_json(
+        [
+            "-F", f"id={pr_node_id}",
+            "-f", f"query={_DEQUEUE_PR_MUTATION}",
+        ]
+    )
+    if payload is None:
+        return False, f"dequeuePullRequest failed: {error}"
+    return True, ""
+
+
+def disable_pr_auto_merge(pr_node_id: str) -> tuple[bool, str]:
+    payload, error = _run_graphql_json(
+        [
+            "-F", f"id={pr_node_id}",
+            "-f", f"query={_DISABLE_AUTO_MERGE_MUTATION}",
+        ]
+    )
+    if payload is None:
+        return False, f"disablePullRequestAutoMerge failed: {error}"
+    return True, ""
+
+
+def enqueue_merge_halt_outbox(
+    task: dict[str, Any],
+    *,
+    repo_slug: str,
+    pr_number: int,
+    reason: str,
+    error: str,
+) -> None:
+    now = iso_now()
+    existing = task.get("merge_halt_outbox")
+    if isinstance(existing, dict) and int(existing.get("pr_number") or 0) == pr_number and existing.get("repo_slug") == repo_slug:
+        existing["approved_head"] = task.get("approved_head")
+        existing["reason"] = reason
+        existing["last_attempt_at"] = now
+        existing["attempt_count"] = int(existing.get("attempt_count", 0) or 0) + 1
+        existing["last_error"] = error
+        return
+    task["merge_halt_outbox"] = {
+        "repo_slug": repo_slug,
+        "pr_number": pr_number,
+        "approved_head": task.get("approved_head"),
+        "reason": reason,
+        "created_at": now,
+        "last_attempt_at": now,
+        "attempt_count": 1,
+        "last_error": error,
+    }
+
+
+def halt_scheduled_pr_merge(task: dict[str, Any], *, reason: str) -> bool:
+    """Dequeue or disable auto-merge on a PR when an obligation halts merging.
+
+    Preserves ``approved_head`` and ``review_submission`` so a subsequent
+    authorized decision can resume normal merge admission without re-review.
+    """
+    pr_number = _task_pr_number(task)
+    if pr_number <= 0:
+        task.pop("merge_halt_outbox", None)
+        return True
+    repo_slug = task_repository_slug_safe(task)
+    pr, error = fetch_pr_scheduled_merge_state(repo_slug, pr_number)
+    if pr is None:
+        enqueue_merge_halt_outbox(
+            task, repo_slug=repo_slug, pr_number=pr_number, reason=reason, error=error
+        )
+        task["review_gate_refresh_pending"] = True
+        return False
+
+    pr_state = str(pr.get("state") or "").upper()
+    if pr_state in {"MERGED", "CLOSED"} or pr.get("merged") is True:
+        task.pop("merge_halt_outbox", None)
+        task["scheduled_merge_halt"] = {
+            "repo_slug": repo_slug,
+            "pr_number": pr_number,
+            "approved_head": task.get("approved_head"),
+            "status": "already_terminal",
+            "pr_state": pr_state or "MERGED",
+            "reason": reason,
+            "halted_at": iso_now(),
+        }
+        return True
+
+    actions: list[str] = []
+    errors: list[str] = []
+    if bool(pr.get("isInMergeQueue")) or isinstance(pr.get("mergeQueueEntry"), dict):
+        ok, err = dequeue_pr_from_merge_queue(str(pr["id"]))
+        if ok:
+            actions.append("dequeued")
+        else:
+            errors.append(err)
+    if isinstance(pr.get("autoMergeRequest"), dict):
+        ok, err = disable_pr_auto_merge(str(pr["id"]))
+        if ok:
+            actions.append("auto_merge_disabled")
+        else:
+            errors.append(err)
+
+    if errors:
+        enqueue_merge_halt_outbox(
+            task,
+            repo_slug=repo_slug,
+            pr_number=pr_number,
+            reason=reason,
+            error="; ".join(errors),
+        )
+        task["review_gate_refresh_pending"] = True
+        return False
+
+    task.pop("merge_halt_outbox", None)
+    task.pop("merge_route", None)
+    if actions:
+        now = iso_now()
+        task["scheduled_merge_halt"] = {
+            "repo_slug": repo_slug,
+            "pr_number": pr_number,
+            "approved_head": task.get("approved_head"),
+            "actions": actions,
+            "reason": reason,
+            "halted_at": now,
+        }
+        append_log(
+            {
+                "ts": now,
+                "agent": "Orchestrator",
+                "type": "scheduled_merge_halted",
+                "task_id": task.get("id"),
+                "pr_number": pr_number,
+                "actions": actions,
+                "reason": reason,
+                "message": (
+                    f"Halted scheduled merge for PR #{pr_number} ({', '.join(actions)}): {reason}"
+                ),
+            }
+        )
+    return True
+
+
+def task_review_status_payload(
+    task: dict[str, Any],
+    state_status: str,
+    *,
+    state: dict[str, Any] | None = None,
+) -> dict[str, str] | None:
     task_id = str(task.get("id") or "")
     try:
         sha = resolve_task_sha(task_id)
@@ -12453,34 +15269,39 @@ def task_review_status_payload(task: dict[str, Any], state_status: str) -> dict[
 
     repo_slug = task_repository_slug_safe(task)
     context = "task-review-gate"
+    effective_state = state if state is not None else _ACTIVE_STATUS_BOARD_STATE
 
     if state_status == "review_approved":
         approved_head = task.get("approved_head")
+        hold_reason = task_review_gate_obligation_hold_reason(task, state=effective_state)
         if not approved_head:
             # B22: no frozen head means nothing corroborates that this commit is
             # the reviewed one, so the gate cannot claim success for it.
-            state = "pending"
+            status_state = "pending"
             description = "review_approved but no reviewer-approved head is recorded; head restoration or re-review required"
         elif not is_approved_head_satisfied(task, sha, approved_head):
-            state = "pending"
+            status_state = "pending"
             description = f"Branch HEAD ({sha[:8]}) differs from approved head ({approved_head[:8]}); re-review required"
+        elif hold_reason:
+            status_state = "pending"
+            description = _truncate_status_description(f"Held pending decision: {hold_reason}")
         else:
-            state = "success"
+            status_state = "success"
             description = f"Approved by assigned reviewer {task.get('reviewer', 'Codex')}"
     elif state_status == "review":
-        state = "pending"
+        status_state = "pending"
         description = f"Pending review by {task.get('reviewer', 'Codex')}"
     elif state_status == "done":
-        state = "success"
+        status_state = "success"
         description = "Task completed"
     else:
-        state = "failure"
+        status_state = "failure"
         description = f"Review rejected or reopened. Task status is {state_status}"
 
     return {
         "repo_slug": repo_slug,
         "sha": sha,
-        "state": state,
+        "state": status_state,
         "context": context,
         "description": description,
     }
@@ -12581,6 +15402,10 @@ def retain_review_gate_targets(task: dict[str, Any], replacement: dict[str, Any]
 def remember_confirmed_review_gate(task: dict[str, Any], payload: dict[str, Any]) -> None:
     retain_review_gate_targets(task, payload)
     task["review_gate_sha"] = str(payload["sha"])
+    if str(task.get("status") or "").strip().lower() == "review_approved":
+        task["review_gate_state"] = str(payload["state"])
+    else:
+        task.pop("review_gate_state", None)
     task["review_gate_target"] = dict(zip(
         ("repo_slug", "sha", "context"), status_check_target(payload), strict=True,
     ))
@@ -12619,81 +15444,117 @@ def reconcile_status_check_outbox(
     state: dict[str, Any], *, refresh_review_gates: bool = True,
 ) -> tuple[int, int]:
     """Retry failed payloads; a positive review gate needs fresh authority."""
+    global _ACTIVE_STATUS_BOARD_STATE
     delivered = 0
     retained = 0
-    for task in state.get("tasks", []):
-        pending = task.get("status_check_outbox")
-        if not isinstance(pending, list) or not pending:
-            continue
-        remaining: list[dict[str, Any]] = []
-        for item in pending:
-            if not isinstance(item, dict):
-                continue
-            payload = {
-                key: str(item.get(key) or "")
-                for key in ("repo_slug", "sha", "state", "context", "description")
-            }
-            if not all(payload.values()):
-                item["last_error"] = "Malformed status-check outbox payload"
-                remaining.append(item)
-                retained += 1
-                continue
-            if payload["context"] == "task-review-gate" and payload["state"] == "success":
-                # A formerly valid success is not authority after a reopen or
-                # branch change. Only sync may perform these queued HEAD reads;
-                # unrelated notes/assignments must stay free of remote probes.
-                if not refresh_review_gates:
+    previous_active_state = _ACTIVE_STATUS_BOARD_STATE
+    _ACTIVE_STATUS_BOARD_STATE = state
+    try:
+        for task in state.get("tasks", []):
+            pending = task.get("status_check_outbox")
+            if isinstance(pending, list) and pending:
+                remaining: list[dict[str, Any]] = []
+                for item in pending:
+                    if not isinstance(item, dict):
+                        continue
+                    payload = {
+                        key: str(item.get(key) or "")
+                        for key in ("repo_slug", "sha", "state", "context", "description")
+                    }
+                    if not all(payload.values()):
+                        item["last_error"] = "Malformed status-check outbox payload"
+                        remaining.append(item)
+                        retained += 1
+                        continue
+                    if payload["context"] == "task-review-gate" and payload["state"] == "success":
+                        # A formerly valid success is not authority after a reopen or
+                        # branch change. Only sync may perform these queued HEAD reads;
+                        # unrelated notes/assignments must stay free of remote probes.
+                        if not refresh_review_gates:
+                            remaining.append(item)
+                            retained += 1
+                            continue
+                        task["review_gate_refresh_pending"] = True
+                        current = task_review_status_payload(
+                            task, str(task.get("status") or ""), state=state
+                        )
+                        # A lost response may mean this exact target already has a
+                        # success at GitHub. Unknown HEAD or a different current target
+                        # must revoke the original target, not silently replace it.
+                        if current is None or status_check_target(current) != status_check_target(payload):
+                            payload = review_gate_revocation_payload(payload, str(task.get("status") or ""))
+                        else:
+                            payload = current
+                        # A failed revocation remains a revocation in the durable queue;
+                        # never leave the superseded success available for replay.
+                        item.update(payload)
+                    ok, error = post_task_review_status_payload(payload)
+                    if ok:
+                        if payload["context"] == "task-review-gate":
+                            if payload["state"] == "success":
+                                remember_confirmed_review_gate(task, payload)
+                            elif str(task.get("status") or "").strip().lower() == "review_approved":
+                                task["review_gate_state"] = str(payload["state"])
+                            else:
+                                task.pop("review_gate_state", None)
+                            # The canonical state may have changed since this exact
+                            # payload was queued. Sync must refresh even the same SHA.
+                            task["review_gate_refresh_pending"] = True
+                        delivered += 1
+                        task.setdefault("status_check_delivery_history", []).append(
+                            {
+                                **payload,
+                                "created_at": item.get("created_at"),
+                                "attempt_count": int(item.get("attempt_count", 0) or 0) + 1,
+                                "delivered_at": iso_now(),
+                            }
+                        )
+                        print(
+                            f"Reconciled status check '{payload['context']}'="
+                            f"{payload['state']} for {payload['sha'][:8]}.",
+                            file=sys.stdout,
+                        )
+                        continue
+                    item["last_error"] = error
+                    item["last_attempt_at"] = iso_now()
+                    item["attempt_count"] = int(item.get("attempt_count", 0) or 0) + 1
                     remaining.append(item)
                     retained += 1
-                    continue
-                task["review_gate_refresh_pending"] = True
-                current = task_review_status_payload(task, str(task.get("status") or ""))
-                # A lost response may mean this exact target already has a
-                # success at GitHub. Unknown HEAD or a different current target
-                # must revoke the original target, not silently replace it.
-                if current is None or status_check_target(current) != status_check_target(payload):
-                    payload = review_gate_revocation_payload(payload, str(task.get("status") or ""))
+                if remaining:
+                    task["status_check_outbox"] = remaining
                 else:
-                    payload = current
-                # A failed revocation remains a revocation in the durable queue;
-                # never leave the superseded success available for replay.
-                item.update(payload)
-            ok, error = post_task_review_status_payload(payload)
-            if ok:
-                if payload["context"] == "task-review-gate":
-                    if payload["state"] == "success":
-                        remember_confirmed_review_gate(task, payload)
-                    # The canonical state may have changed since this exact
-                    # payload was queued. Sync must refresh even the same SHA.
-                    task["review_gate_refresh_pending"] = True
-                delivered += 1
-                task.setdefault("status_check_delivery_history", []).append(
-                    {
-                        **payload,
-                        "created_at": item.get("created_at"),
-                        "attempt_count": int(item.get("attempt_count", 0) or 0) + 1,
-                        "delivered_at": iso_now(),
-                    }
-                )
-                print(
-                    f"Reconciled status check '{payload['context']}'="
-                    f"{payload['state']} for {payload['sha'][:8]}.",
-                    file=sys.stdout,
-                )
-                continue
-            item["last_error"] = error
-            item["last_attempt_at"] = iso_now()
-            item["attempt_count"] = int(item.get("attempt_count", 0) or 0) + 1
-            remaining.append(item)
-            retained += 1
-        if remaining:
-            task["status_check_outbox"] = remaining
-        else:
-            task.pop("status_check_outbox", None)
+                    task.pop("status_check_outbox", None)
+
+            if refresh_review_gates and isinstance(task.get("merge_halt_outbox"), dict):
+                task_status = str(task.get("status") or "").strip().lower()
+                if task_status == "done":
+                    task.pop("merge_halt_outbox", None)
+                elif task_status == "review_approved":
+                    hold_reason = task_review_gate_obligation_hold_reason(task, state=state)
+                    if hold_reason is None:
+                        task.pop("merge_halt_outbox", None)
+                    elif halt_scheduled_pr_merge(task, reason=hold_reason):
+                        delivered += 1
+                    else:
+                        retained += 1
+                else:
+                    outbox_reason = str(
+                        task["merge_halt_outbox"].get("reason") or f"task status is {task_status}"
+                    )
+                    if halt_scheduled_pr_merge(task, reason=outbox_reason):
+                        delivered += 1
+                    else:
+                        retained += 1
+    finally:
+        _ACTIVE_STATUS_BOARD_STATE = previous_active_state
     return delivered, retained
 
 
-def review_gate_head_drifted(task: dict[str, Any]) -> bool:
+def review_gate_head_drifted(
+    task: dict[str, Any],
+    *,
+    state: dict[str, Any] | None = None,
+) -> bool:
     """True when the branch has advanced past the commit that carries the gate.
 
     Emission used to fire only on a status transition, and nothing else in the
@@ -12711,10 +15572,19 @@ def review_gate_head_drifted(task: dict[str, Any]) -> bool:
     if not task_id:
         return False
 
-    if task.get("review_gate_refresh_pending"):
-        # A failed HEAD lookup is a durable delivery intent, even when origin
-        # recovers without moving the branch (or no gate was recorded yet).
+    if task.get("review_gate_refresh_pending") or task.get("merge_halt_outbox"):
+        # A failed HEAD lookup or pending merge halt is a durable delivery
+        # intent, even when origin recovers without moving the branch.
         return True
+
+    effective_state = state if state is not None else _ACTIVE_STATUS_BOARD_STATE
+    if str(task.get("status") or "").strip().lower() == "review_approved":
+        hold_reason = task_review_gate_obligation_hold_reason(task, state=effective_state)
+        last_state = str(task.get("review_gate_state") or "").strip().lower()
+        if hold_reason and (last_state != "pending" or bool(task.get("merge_route"))):
+            return True
+        if not hold_reason and last_state == "pending" and bool(task.get("approved_head")):
+            return True
 
     last = str(task.get("review_gate_sha") or "").strip()
     if not last:
@@ -12730,8 +15600,22 @@ def review_gate_head_drifted(task: dict[str, Any]) -> bool:
     return bool(current) and current != last
 
 
-def emit_task_review_status_check(task: dict[str, Any], state_status: str) -> None:
-    payload = task_review_status_payload(task, state_status)
+def emit_task_review_status_check(
+    task: dict[str, Any],
+    state_status: str,
+    *,
+    state: dict[str, Any] | None = None,
+) -> None:
+    effective_state = state if state is not None else _ACTIVE_STATUS_BOARD_STATE
+    hold_reason = (
+        task_review_gate_obligation_hold_reason(task, state=effective_state)
+        if state_status == "review_approved"
+        else None
+    )
+    if state_status == "review_approved" and hold_reason is None:
+        task.pop("merge_halt_outbox", None)
+
+    payload = task_review_status_payload(task, state_status, state=effective_state)
     # Failed acknowledgements do not prove failed delivery. Preserve the exact
     # repo/SHA/context of every queued success, even before any gate SHA was
     # recorded or after the task moved to a different branch/repository.
@@ -12745,8 +15629,18 @@ def emit_task_review_status_check(task: dict[str, Any], state_status: str) -> No
     }
     for target in [*task.get("review_gate_revocations", []), *confirmed_review_gate_targets(task)]:
         targets[status_check_target(target)] = target
+
+    halt_needed_reason: str | None = None
+    if state_status == "review_approved" and hold_reason is not None:
+        halt_needed_reason = hold_reason
+    elif state_status in {"blocked", "in_progress", "review"} and isinstance(task.get("merge_halt_outbox"), dict):
+        halt_needed_reason = str(task["merge_halt_outbox"].get("reason") or f"task status is {state_status}")
+
     if payload is None and not (
-        targets or task.get("review_submission") or state_status in {"review", "review_approved", "done"}
+        targets
+        or task.get("review_submission")
+        or state_status in {"review", "review_approved", "done"}
+        or halt_needed_reason is not None
     ):
         # Unpublished assignments have no grant to revoke.
         return
@@ -12761,32 +15655,45 @@ def emit_task_review_status_check(task: dict[str, Any], state_status: str) -> No
         discard_superseded_status_payloads(task, revoked)
         if not ok:
             enqueue_status_check_outbox(task, revoked, error)
+
+    gate_ok = True
     if payload is None:
         retire_review_gate_targets(task, set(targets))
-        return
-    ok, error = post_task_review_status_payload(payload)
-    discard_superseded_status_payloads(task, payload)
-    if ok:
-        # Only a freshly resolved target may acquire a positive gate.
-        remember_confirmed_review_gate(task, payload)
-        retire_review_gate_targets(task, set(targets) | {status_check_target(payload)})
+        gate_ok = False
+    else:
+        ok, error = post_task_review_status_payload(payload)
+        discard_superseded_status_payloads(task, payload)
+        if ok:
+            # Only a freshly resolved target may acquire a positive gate.
+            remember_confirmed_review_gate(task, payload)
+            retire_review_gate_targets(task, set(targets) | {status_check_target(payload)})
+            print(
+                f"Successfully emitted status check '{payload['context']}'="
+                f"{payload['state']} to GitHub API.",
+                file=sys.stdout,
+            )
+        else:
+            gate_ok = False
+            print(error, file=sys.stderr)
+            enqueue_status_check_outbox(task, payload, error)
+            retire_review_gate_targets(task, set(targets) | {status_check_target(payload)})
+            print(
+                "Warning: Status check emission failed; exact payload recorded for reconciliation.",
+                file=sys.stderr,
+            )
+
+    halt_ok = True
+    if halt_needed_reason is not None:
+        halt_ok = halt_scheduled_pr_merge(task, reason=halt_needed_reason)
+
+    if gate_ok and halt_ok:
         task.pop("review_gate_refresh_pending", None)
-        print(
-            f"Successfully emitted status check '{payload['context']}'="
-            f"{payload['state']} to GitHub API.",
-            file=sys.stdout,
-        )
-        return
-    print(error, file=sys.stderr)
-    enqueue_status_check_outbox(task, payload, error)
-    retire_review_gate_targets(task, set(targets) | {status_check_target(payload)})
-    print(
-        "Warning: Status check emission failed; exact payload recorded for reconciliation.",
-        file=sys.stderr,
-    )
+    else:
+        task["review_gate_refresh_pending"] = True
 
 
 def emit_status_checks_for_changed_tasks(state_before: dict[str, Any], state_after: dict[str, Any], command: str, args: list[str]) -> None:
+    global _ACTIVE_STATUS_BOARD_STATE
     before_statuses = {t["id"]: t for t in state_before.get("tasks", []) if "id" in t}
     after_tasks = {t["id"]: t for t in state_after.get("tasks", []) if "id" in t}
 
@@ -12815,24 +15722,62 @@ def emit_status_checks_for_changed_tasks(state_before: dict[str, Any], state_aft
         else None
     )
 
-    for task_id, after_task in after_tasks.items():
-        before_task = before_statuses.get(task_id)
-        before_status = before_task.get("status") if before_task else None
-        after_status = after_task.get("status")
+    if command == "sync" and len(args) == 2 and args[0] == "--review-gate-task":
+        target_task_id = args[1]
 
-        is_target = target_task_id and (str(task_id).upper() == str(target_task_id).upper())
-        reviewer_changed = before_task is not None and before_task.get("reviewer") != after_task.get("reviewer")
-        # Ordinary task writes hold the canonical status lock. Do not make a
-        # note or assignment wait for remote HEAD probes across the whole board;
-        # the explicit sync command owns reconciliation of unchanged tasks.
-        # Actual status changes and review-command targets still emit immediately.
-        if (
-            after_status != before_status
-            or is_target
-            or reviewer_changed
-            or (command == "sync" and review_gate_head_drifted(after_task))
-        ):
-            emit_task_review_status_check(after_task, after_status)
+    previous_active_state = _ACTIVE_STATUS_BOARD_STATE
+    _ACTIVE_STATUS_BOARD_STATE = state_after
+    try:
+        for task_id, after_task in after_tasks.items():
+            before_task = before_statuses.get(task_id)
+            before_status = before_task.get("status") if before_task else None
+            after_status = after_task.get("status")
+
+            before_hold = (
+                task_review_gate_obligation_hold_reason(before_task, state=state_before)
+                if before_task is not None and before_status == "review_approved"
+                else None
+            )
+            after_hold = (
+                task_review_gate_obligation_hold_reason(after_task, state=state_after)
+                if after_status == "review_approved"
+                else None
+            )
+            obligation_changed = (after_status == "review_approved") and (bool(before_hold) != bool(after_hold))
+            leaving_approved_with_route = (
+                before_status == "review_approved"
+                and after_status not in {"review_approved", "done"}
+                and bool((before_task or {}).get("merge_route") or after_task.get("merge_route"))
+            )
+            if leaving_approved_with_route and not isinstance(after_task.get("merge_halt_outbox"), dict):
+                pr_number = _task_pr_number(after_task) or _task_pr_number(before_task or {})
+                if pr_number > 0:
+                    enqueue_merge_halt_outbox(
+                        after_task,
+                        repo_slug=task_repository_slug_safe(after_task),
+                        pr_number=pr_number,
+                        reason=f"task left review_approved for {after_status}",
+                        error="pending scheduled merge halt",
+                    )
+
+            is_target = target_task_id and (str(task_id).upper() == str(target_task_id).upper())
+            reviewer_changed = before_task is not None and before_task.get("reviewer") != after_task.get("reviewer")
+            # Ordinary task writes hold the canonical status lock. Do not make a
+            # note or assignment wait for remote HEAD probes across the whole board;
+            # the explicit sync command owns reconciliation of unchanged tasks.
+            # Actual status changes, review-command targets, and review_approved
+            # obligation changes still emit immediately.
+            if (
+                after_status != before_status
+                or is_target
+                or reviewer_changed
+                or obligation_changed
+                or leaving_approved_with_route
+                or (command == "sync" and review_gate_head_drifted(after_task, state=state_after))
+            ):
+                emit_task_review_status_check(after_task, after_status)
+    finally:
+        _ACTIVE_STATUS_BOARD_STATE = previous_active_state
 
 
 READ_ONLY_COMMANDS = {

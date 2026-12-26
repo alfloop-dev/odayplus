@@ -1,4 +1,5 @@
 import atexit
+import copy
 import json
 import os
 import shutil
@@ -2926,6 +2927,8 @@ def test_review_dispatch_eligible_when_task_review_gate_pending_but_other_ci_gre
         return {
             "state": "OPEN",
             "headRefOid": "7" * 40,
+            "headRefName": "task/TASK-REV-GATE-PENDING-001",
+            "baseRefName": "dev",
             "statusCheckRollup": [
                 {
                     "__typename": "CheckRun",
@@ -6367,6 +6370,7 @@ def test_unproven_stall_stays_terminal_and_is_not_returned(case: str) -> None:
         "busy_unknown",
         "human_gate",
         "non_dispatchable",
+        "production_gate",
         "helper_lease",
         "self_review",
         "submission_other_head",
@@ -6388,6 +6392,8 @@ def test_proven_stall_is_not_returned_when_a_gate_holds(case: str) -> None:
         task["gate_status"] = "pending_human_signoff"
     elif case == "non_dispatchable":
         task["non_dispatchable"] = True
+    elif case == "production_gate":
+        task["production_gate"] = "pending"
     elif case == "helper_lease":
         task["helper_execution_lease"] = {
             "claimed_by": "Codex2",
@@ -6409,12 +6415,19 @@ def test_proven_stall_is_not_returned_when_a_gate_holds(case: str) -> None:
     elif case == "source_not_bound_to_head":
         task["review_submission"]["source_head"] = "a" * 40
 
-    _changed, logged, _ = _run_stalled_advance(task, **kwargs)
+    before = copy.deepcopy(task)
+    changed, logged, parent_reads = _run_stalled_advance(task, **kwargs)
 
     assert task["status"] == "review_approved"
     assert task["approved_head"] == STALL_HEAD
     assert dispatch_engine.MERGE_QUEUE_FAILED_CHECKS_RETURN_HEAD_FIELD not in task
-    assert [e["type"] for e in logged] == ["merge_route_stalled"]
+    if case in {"human_gate", "non_dispatchable", "production_gate"}:
+        # An effective obligation now stops before even probing admission;
+        # it is not an attempted merge route or a new stall advisory.
+        assert changed is False and logged == [] and parent_reads == []
+        assert task == before
+    else:
+        assert [e["type"] for e in logged] == ["merge_route_stalled"]
 
 
 def test_proven_stall_cas_conflict_stays_closed_and_writes_no_marker() -> None:

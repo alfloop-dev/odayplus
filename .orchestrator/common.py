@@ -238,7 +238,17 @@ RETIRED_CONFIG_KEYS: frozenset[str] = frozenset({"worker_tree_guard"})
 def retire_config_keys(config: Any) -> Any:
     if not isinstance(config, dict):
         return config
-    return {key: value for key, value in config.items() if key not in RETIRED_CONFIG_KEYS}
+    retired = {key: value for key, value in config.items() if key not in RETIRED_CONFIG_KEYS}
+    reassignment = retired.get("worker_reassignment")
+    if isinstance(reassignment, dict) and isinstance(reassignment.get("review_churn"), dict):
+        retired["worker_reassignment"] = {
+            **reassignment,
+            "review_churn": {
+                key: value for key, value in reassignment["review_churn"].items()
+                if key not in {"reassign_after_reopens", "require_different_account_pool", "escalate_to_human_after_reopens"}
+            },
+        }
+    return retired
 
 
 @lru_cache(maxsize=1)
@@ -1132,6 +1142,11 @@ def terminate_supervisor_processes(
                 time.sleep(0.05)
         results[pid] = not pid_is_supervisor_process(pid, repo_root)
     return results
+
+
+def finalize_launch_note(task_id: str) -> str:
+    """The one text a recorded finalize launch may carry; it asks nothing of anyone."""
+    return f"Supervisor resumed {task_id} for finalize after successful dispatch."
 
 
 def normalize_agent_id(value: str | None) -> str:

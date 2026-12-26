@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import shlex
 import shutil
 import subprocess
@@ -15,8 +16,12 @@ CRON_TAG = "# pantheon-supervisor-watchdog"
 
 
 def repo_root_from(value: str | None) -> Path:
-    raw = Path(value or ".").expanduser()
-    return raw.resolve()
+    """The root as given: a stable runtime link stays a link.
+
+    Resolved, the schedule would keep starting the version the link named at
+    installation, whatever is selected later.
+    """
+    return Path(os.path.abspath(Path(value or ".").expanduser()))
 
 
 def systemd_quote(value: Path | str) -> str:
@@ -105,8 +110,12 @@ def write_text(path: Path, content: str, *, dry_run: bool) -> None:
     path.write_text(content, encoding="utf-8")
 
 
+def systemd_unit_dir() -> Path:
+    return Path.home() / ".config" / "systemd" / "user"
+
+
 def install_systemd(repo_root: Path, *, dry_run: bool, start_now: bool) -> None:
-    unit_dir = Path.home() / ".config" / "systemd" / "user"
+    unit_dir = systemd_unit_dir()
     service_path = unit_dir / SERVICE_NAME
     timer_path = unit_dir / TIMER_NAME
     write_text(service_path, render_systemd_service(repo_root), dry_run=dry_run)
@@ -119,7 +128,7 @@ def install_systemd(repo_root: Path, *, dry_run: bool, start_now: bool) -> None:
 
 
 def uninstall_systemd(*, dry_run: bool) -> None:
-    unit_dir = Path.home() / ".config" / "systemd" / "user"
+    unit_dir = systemd_unit_dir()
     run_command(["systemctl", "--user", "disable", "--now", TIMER_NAME], dry_run=dry_run)
     for path in (unit_dir / SERVICE_NAME, unit_dir / TIMER_NAME):
         if dry_run:
@@ -135,6 +144,19 @@ def current_crontab() -> list[str]:
     if result.returncode != 0:
         return []
     return result.stdout.splitlines()
+
+
+def entries_pinned_to(repo_root: Path) -> list[str]:
+    """Installed watchdog entries that name ``repo_root`` itself, not a link to it."""
+    pinned = []
+    if shutil.which("crontab") is not None:
+        command = f"cd {shlex.quote(str(repo_root))} "
+        pinned += ["crontab" for line in current_crontab() if CRON_TAG in line and command in line]
+    service = systemd_unit_dir() / SERVICE_NAME
+    if service.is_file():
+        directory = f"WorkingDirectory={systemd_quote(repo_root)}"
+        pinned += [str(service) for line in service.read_text(encoding="utf-8").splitlines() if line.strip() == directory]
+    return pinned
 
 
 def install_cron(repo_root: Path, *, dry_run: bool) -> None:

@@ -9,6 +9,7 @@ from supervisor_watchdog_install import (
     render_cron_line,
     render_systemd_service,
     render_systemd_timer,
+    repo_root_from,
 )
 
 
@@ -45,3 +46,17 @@ def test_render_cron_line_is_idempotently_tagged() -> None:
     assert "scripts/run-supervisor-watchdog.sh --restart" in line
     assert ".orchestrator/logs/supervisor-watchdog-cron.log" in line
     assert line.endswith(CRON_TAG)
+
+
+def test_schedule_follows_the_stable_link_it_was_installed_for(tmp_path, monkeypatch) -> None:
+    release = tmp_path / "release"
+    release.mkdir()
+    link = tmp_path / "runtime-current"
+    link.symlink_to(release)
+    monkeypatch.chdir(tmp_path)
+
+    for given in (str(link), "runtime-current"):
+        root = repo_root_from(given)
+        assert root == link
+        assert f"cd {link} " in render_cron_line(root)
+        assert f"WorkingDirectory={link}\n" in render_systemd_service(root)

@@ -122,9 +122,7 @@
     ],
     "review_churn": {
       "enabled": true,
-      "reassign_after_reopens": 2,
-      "eligible_statuses": ["todo", "in_progress"],
-      "require_different_account_pool": true
+      "eligible_statuses": ["todo", "in_progress"]
     },
     "owner_fallbacks": {
       "Claude": ["Claude2", "Claude3", "Codex", "Codex2", "Codex6", "Antigravity", "Antigravity2", "Antigravity3"],

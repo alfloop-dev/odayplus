@@ -28,6 +28,7 @@ from common import (
     REOPEN_CATEGORY_CONTROL_PLANE_RECOVERY,
     REOPEN_REASON_CONTROL_PLANE_RECOVERY,
     REOPEN_REASON_WORKTREE_LEASE_MISMATCH,
+    finalize_launch_note,
 )
 
 
@@ -134,14 +135,14 @@ def write_status_snapshot_if_current(config: dict[str, Any], status: dict[str, A
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
 
 
-def sync_status_pipeline(config: dict[str, Any]) -> bool:
+def sync_status_pipeline(config: dict[str, Any], *, review_gate_task_id: str | None = None) -> bool:
     sv = _supervisor_module()
     external_sync = getattr(sv, "sync_status_pipeline", None)
     if callable(external_sync):
         external_module = getattr(external_sync, "__module__", "")
         external_name = getattr(external_sync, "__name__", "")
         if not (external_module == "supervisor" and external_name == "sync_status_pipeline"):
-            return bool(external_sync(config))
+            return bool(external_sync(config, review_gate_task_id=review_gate_task_id)) if review_gate_task_id else bool(external_sync(config))
 
     launcher, launcher_error = _resolve_status_launcher(config)
     if launcher_error:
@@ -157,7 +158,7 @@ def sync_status_pipeline(config: dict[str, Any]) -> bool:
     timeout_seconds = float(config.get("supervisor", {}).get("external_command_timeout_seconds", 30))
     try:
         result = subprocess.run(
-            [str(launcher), "sync"],
+            [str(launcher), "sync", *(["--review-gate-task", review_gate_task_id] if review_gate_task_id else [])],
             cwd=str(sv.config_path(config, "status_file").parent),
             capture_output=True,
             text=True,
@@ -311,16 +312,19 @@ def sync_dispatched_task_status(config: dict[str, Any], event: dict[str, Any]) -
 
     message = {
         REASON_OWNED_READY: f"Supervisor auto-started {task_id} after successful dispatch.",
-        REASON_OWNED_FINALIZE: f"Supervisor resumed {task_id} for finalize after successful dispatch.",
+        REASON_OWNED_FINALIZE: finalize_launch_note(task_id),
         REASON_OWNED_IN_PROGRESS: f"Supervisor re-dispatched {task_id}; task remains in progress.",
         REASON_HELPER_CLAIM: f"Supervisor started {task_id} under a bounded helper execution lease.",
     }[reason]
+    # A finalize launch leaves the card where it is, so its record is a note. It
+    # names its queue event, or it would read as an owner's report to decide on.
+    launch_source = [f"--dispatch-event={event.get('event_id') or ''}"] if reason == REASON_OWNED_FINALIZE else []
     env = _status_launcher_env(config)
     env["AI_NAME"] = target_agent
     timeout_seconds = float(config.get("supervisor", {}).get("external_command_timeout_seconds", 30))
     try:
         result = subprocess.run(
-            [str(launcher), command_name, task_id, message],
+            [str(launcher), command_name, task_id, message, *launch_source],
             cwd=str(sv.config_path(config, "status_file").parent),
             capture_output=True,
             text=True,
@@ -464,6 +468,7 @@ def reassert_approved_review_gate_if_due(
     config: dict[str, Any],
     task: dict[str, Any],
     *,
+    status: dict[str, Any] | None = None,
     now_ts: float | None = None,
 ) -> bool:
     sv = _supervisor_module()
@@ -480,9 +485,26 @@ def reassert_approved_review_gate_if_due(
     if last_ts and current_ts - last_ts < interval:
         return False
 
-    runtime_ai_status.emit_task_review_status_check(task, "review_approved")
-    task["review_gate_reasserted_at_ts"] = current_ts
-    task["review_gate_reasserted_at"] = sv.utc_now()
+    task_id = str(task.get("id") or "").strip()
+    if not task_id or not (config.get("paths") or {}).get("status_file"):
+        return False
+    # CI probes run outside the canonical lock. Never publish from their old
+    # snapshot: the existing sync transaction reloads after locking, emits from
+    # that complete board, and durably records outbox/halt results and cadence.
+    if not sync_status_pipeline(config, review_gate_task_id=task_id):
+        return False
+    try:
+        latest = sv.load_status(config)
+        latest_task = _task_index_from_status(config, latest).get(task_id)
+        if latest_task is None:
+            return False
+        if status is not None:
+            sync_status_snapshot_dict(config, status, latest)
+        else:
+            task.clear()
+            task.update(latest_task)
+    except Exception:
+        return False
     return True
 
 
@@ -561,8 +583,7 @@ def _merge_group_publication_owner_return_due(
         sv.task_is_human_gate(task)
         or bool(task.get("non_dispatchable"))
         or sv.is_human_gate_agent(task.get("owner"))
-        or sv.is_human_gate_agent(task.get("waiting_for"))
-        or runtime_ai_status.task_unresolved_human_or_independent_gate_reason(task)
+        or sv.task_has_unresolved_decision_obligation(config, task, status=status)
         or task.get("helper_execution_lease")
     ):
         return False
@@ -717,6 +738,8 @@ def repair_unsubmitted_review_tasks(
                 "Review state repaired: this is a Human/Ops input/approval gate, not a submitted code review. "
                 "It remains blocked until the accountable human evidence is supplied."
             )
+        elif sv.task_has_unresolved_decision_obligation(config, task, status=status):
+            continue
         else:
             task["status"] = "in_progress"
             task.pop("waiting_for", None)
@@ -735,10 +758,15 @@ def repair_unsubmitted_review_tasks(
         task["last_reopened_reason"] = REOPEN_REASON_CONTROL_PLANE_RECOVERY
         task["last_reopen_category"] = REOPEN_CATEGORY_CONTROL_PLANE_RECOVERY
         task["last_reopened_at"] = timestamp
-        for handoff in status.get("handoffs", ()) or []:
-            if handoff.get("task_id") == task_id and handoff.get("status") != "done":
-                handoff["status"] = "done"
-                handoff["resolved_at"] = timestamp
+        runtime_ai_status.settle_transition_worker_handoffs(
+            status,
+            task_id,
+            participants={
+                str(task.get("owner") or "").strip(),
+                str(task.get("reviewer") or "").strip(),
+            },
+            timestamp=timestamp,
+        )
         sv.write_activity_log(
             config,
             {
@@ -788,6 +816,9 @@ def reject_unsealed_worker_handoff(
         f"Owner closeout seal rejected ({reason}: {detail}). The task returned to in_progress; "
         "only the same owner may resume the recorded worktree, clean it, and resubmit the existing PR."
     )
+    has_active_wait = sv.worker_failure_policy._task_has_active_non_worker_waiting_for(
+        config, task, status=status
+    )
     task["status"] = "in_progress"
     task["last_update"] = timestamp
     task["next"] = message
@@ -806,7 +837,8 @@ def reject_unsealed_worker_handoff(
         if str(task.get("approved_head") or "").strip()
         else runtime_ai_status.merge_group_recovery_cause(task, status.get("handoffs"))
     )
-    task.pop("waiting_for", None)
+    if not has_active_wait:
+        task.pop("waiting_for", None)
     task.pop("approved_head", None)
     if recovery_cause is None:
         task.pop("merge_route", None)
@@ -814,12 +846,17 @@ def reject_unsealed_worker_handoff(
     task["last_reopened_reason"] = reopen_reason
     task["last_reopen_category"] = REOPEN_CATEGORY_CONTROL_PLANE_RECOVERY
     task["last_reopened_at"] = timestamp
-    for handoff in status.get("handoffs", []) or []:
-        if handoff is recovery_cause:
-            continue
-        if handoff.get("task_id") == task_id and handoff.get("status") != "done":
-            handoff["status"] = "done"
-            handoff["resolved_at"] = timestamp
+    runtime_ai_status.settle_transition_worker_handoffs(
+        status,
+        task_id,
+        participants={
+            str(task.get("owner") or "").strip(),
+            str(task.get("reviewer") or "").strip(),
+        },
+        timestamp=timestamp,
+        exclude=(recovery_cause,) if recovery_cause is not None else (),
+        include_untargeted=True,
+    )
     if not commit_canonical_task_transition(config, status):
         return False
     sv.write_activity_log(
@@ -846,6 +883,7 @@ def requeue_task_for_ci_repair(
     message: str,
     clear_approval: bool,
     requeued_head: str | None = None,
+    requeued_candidate: dict[str, Any] | None = None,
     now_ts: float | None = None,
     allow_conflicted_review: bool = False,
     allow_failed_ci_review: bool = False,
@@ -859,7 +897,7 @@ def requeue_task_for_ci_repair(
         or sv.task_is_human_gate(task)
         or bool(task.get("non_dispatchable"))
         or sv.is_human_gate_agent(task.get("owner"))
-        or sv.is_human_gate_agent(task.get("waiting_for"))
+        or sv.task_has_unresolved_decision_obligation(config, task, status=status)
     ):
         return False
 
@@ -888,6 +926,7 @@ def requeue_task_for_ci_repair(
     task["next"] = message
     task.pop("ci_pending_since_ts", None)
     task.pop("ci_pending_since", None)
+    task.pop("ci_pending_candidate", None)
     task["last_reopened_by"] = "Supervisor"
     task["last_reopened_reason"] = REOPEN_REASON_CONTROL_PLANE_RECOVERY
     task["last_reopen_category"] = REOPEN_CATEGORY_CONTROL_PLANE_RECOVERY
@@ -897,6 +936,8 @@ def requeue_task_for_ci_repair(
     )
     if requeued_head is not None:
         task["ci_repair_requeued_head"] = requeued_head
+    if requeued_candidate is not None:
+        task["ci_repair_requeued_candidate"] = dict(requeued_candidate)
     stale_route = None
     if clear_approval:
         task.pop("approved_head", None)
@@ -907,10 +948,17 @@ def requeue_task_for_ci_repair(
         # holding work that is no longer theirs, which is how a reviewer keeps
         # being woken for a task that is back in implementation.
         task.pop("waiting_for", None)
-        for handoff in status.get("handoffs", []) or []:
-            if handoff.get("task_id") == task_id and handoff.get("status") != "done":
-                handoff["status"] = "done"
-                handoff["resolved_at"] = task["last_update"]
+        runtime_ai_status.settle_transition_worker_handoffs(
+            status,
+            task_id,
+            participants={
+                str(task.get("owner") or "").strip(),
+                str(task.get("reviewer") or "").strip(),
+            },
+            timestamp=task["last_update"],
+        )
+    elif runtime_ai_status.waiting_for_is_historical_resolved_pointer(task, status):
+        task.pop("waiting_for", None)
     if not _supervisor_module().commit_canonical_task_transition(config, status):
         return False
     entry = (

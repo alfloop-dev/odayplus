@@ -251,6 +251,7 @@ _FAILURE_HELPER_FUNCTIONS = [
 "_settle_fenced_sibling_worker",
 "agent_auto_dispatch_block_reason",
 "agent_can_take_task",
+"task_has_unresolved_decision_obligation",
 "agent_dispatch_disabled",
 "agent_dispatch_paused",
 "agent_open_task_counts",
@@ -331,6 +332,7 @@ _FAILURE_HELPER_FUNCTIONS = [
 "worker_dispatch_task_snapshot",
 "worker_has_terminated_background_tasks",
 "BACKGROUND_TASK_TERMINATED_PATTERN",
+"blocker_auto_recovery_authorized",
 "worker_heartbeat_is_stale",
 "worker_is_review_dispatch",
 "worker_lease_expiry",
@@ -398,8 +400,10 @@ def write_status_snapshot_if_current(config: dict[str, Any], status: dict[str, A
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
 
 
-def sync_status_pipeline(config: dict[str, Any]) -> bool:
-    return status_transition.sync_status_pipeline(config)
+def sync_status_pipeline(config: dict[str, Any], *, review_gate_task_id: str | None = None) -> bool:
+    if review_gate_task_id is None:
+        return status_transition.sync_status_pipeline(config)
+    return status_transition.sync_status_pipeline(config, review_gate_task_id=review_gate_task_id)
 
 
 def sync_dispatched_task_status(config: dict[str, Any], event: dict[str, Any]) -> bool:
@@ -3862,7 +3866,7 @@ def task_actor_assignment_block_reason(
         return f"actor {name} is a dispatch slot"
     if not require_dispatch_eligibility:
         return None
-    if not agent_can_take_task(config, name, task, role=role):
+    if not agent_can_take_task(config, name, task, role=role, assignment_only=True):
         return f"actor {name} is disabled or not eligible for this task"
     pool_reason = account_pool_dispatch_block_reason(config, name, runtime_state=state)
     # A pool cooldown affects availability, not the assigned role.
@@ -4298,9 +4302,12 @@ def reassert_approved_review_gate_if_due(
     config: dict[str, Any],
     task: dict[str, Any],
     *,
+    status: dict[str, Any] | None = None,
     now_ts: float | None = None,
 ) -> bool:
-    return status_transition.reassert_approved_review_gate_if_due(config, task, now_ts=now_ts)
+    return status_transition.reassert_approved_review_gate_if_due(
+        config, task, status=status, now_ts=now_ts
+    )
 
 
 def repair_open_task_metadata(config: dict[str, Any], status: dict[str, Any]) -> bool:
@@ -4383,6 +4390,14 @@ def normalize_task_assignment_integrity(
         )
         return True
 
+    # An undecided note or reopen asks who continues as well as how. The pair on
+    # the card is the one that was handed over; replacing it here would answer
+    # part of that decision before it is made.
+    if worker_failure_policy._undecided_task_event(
+        config, task, status=status, include_unsettled_decision_event=True
+    ) is not None:
+        return False
+
     task_id = str(task.get("id") or "").strip()
     owner = str(task.get("owner") or "").strip()
     reviewer = str(task.get("reviewer") or "").strip()
@@ -4417,6 +4432,7 @@ def normalize_task_assignment_integrity(
             task=task,
             status=status,
             role="owner",
+            assignment_only=True,
             exclude_pools={agent_account_pool_id(config, reviewer)} if reviewer and not is_human_gate_agent(reviewer) else set(),
         )
         if replacement:
@@ -4447,6 +4463,7 @@ def normalize_task_assignment_integrity(
             task=task,
             status=status,
             role="reviewer",
+            assignment_only=True,
             # Every pool of the submitted work is excluded alongside the
             # current owner's. A finalizer that merged a base into another
             # account's commits is not their author, and an owner moved by an
@@ -4530,6 +4547,7 @@ def normalize_task_assignment_integrity(
         new_waiting_for=new_waiting_for,
         handoff_to=handoff_target,
         handoff_from=handoff_source,
+        status_snapshot=status,
     ):
         return False
     write_activity_log(
@@ -4546,174 +4564,6 @@ def normalize_task_assignment_integrity(
 
 def normalized_business_priority(value: Any, default: str = "P2") -> str:
     return status_transition.normalized_business_priority(value, default=default)
-
-
-# Canonical blocker prose (casefolded). A path or filename may name the
-# required deliverable itself (`waiting for dataset.csv`), so path syntax is
-# never release authority. Only two bounded reference grammars prove a path is
-# an incidental code pointer: a whole `refs=`/`ref:`/`see` clause, and the
-# location of a failure (`provider failure in scripts/deployment.py`), each
-# ending at a clause boundary.
-_CODE_REFERENCE_PATH = (
-    r"`?(?:(?:~|\.{1,2})?/[a-z0-9_.\-/]*[a-z0-9_\-]"
-    r"|[a-z0-9_.\-]+/[a-z0-9_.\-/]*[a-z0-9_\-]"
-    r"|[a-z0-9_.\-/]*[a-z0-9_\-]\.[a-z0-9]{1,8})`?"
-)
-_CODE_REFERENCE_CLAUSE_END = r"\s*(?=[;；\n]|$)"
-_CODE_REFERENCE_LABEL_CLAUSE_RE = re.compile(
-    # A label must end at a separator: `seed/dataset` and `reference.json`
-    # are artifacts, not `see`/`ref` clauses with an empty delimiter.
-    r"(?:^|(?<=[;；\n]))\s*(?:refs?|see)(?:\s*[:=]\s*|\s+)"
-    + _CODE_REFERENCE_PATH
-    + r"(?:\s*,\s*" + _CODE_REFERENCE_PATH + r")*"
-    + _CODE_REFERENCE_CLAUSE_END
-)
-_CODE_REFERENCE_FAILURE_LOCATION_RE = re.compile(
-    r"\b(failure|failures|failed|error|errors|crash|crashed|exception|traceback|timeout)"
-    r"\s+(?:in|at)\s+" + _CODE_REFERENCE_PATH + _CODE_REFERENCE_CLAUSE_END
-)
-# Only a complete routing-failure clause proves a slash compound describes
-# scheduler infrastructure rather than an awaited artifact. Anchor both ends:
-# `provider quota/worktree failure` is recoverable; `waiting for
-# provider/worktree` and `required provider/worktree failure` are not.
-_CANONICAL_ROUTING_FAILURE_CLAUSE_RE = re.compile(
-    r"(?:^|(?<=[;；\n]))\s*(?:stale\s+)?(?:provider\s+)?"
-    r"(?:provider|quota|worktree)(?:/(?:provider|quota|worktree))+\s+"
-    r"(?:failure|failures|failed|error|errors|crash|crashed|timeout)"
-    + _CODE_REFERENCE_CLAUSE_END
-)
-# Every remaining slash is ambiguous artifact evidence, including extensionless
-# relative paths whose components happen to be allowed routing words. Never
-# split these into individually allowlisted tokens. Dotted filenames likewise
-# remain unproven deliverables after explicit references have been removed.
-_CANONICAL_ARTIFACT_RE = re.compile(r"/|\w\.\w")
-
-
-def _strip_explicit_code_reference_clauses(context: str) -> str:
-    context = _CODE_REFERENCE_LABEL_CLAUSE_RE.sub(" ", context)
-    return _CODE_REFERENCE_FAILURE_LOCATION_RE.sub(lambda match: f"{match.group(1)} ", context)
-
-
-def blocked_task_prose_context(
-    task: dict[str, Any], *, canonical_gate_prose: bool = False,
-    routing_identities: set[str] | None = None,
-) -> str:
-    """Return prose without task/dependency identifiers and code references.
-
-    Canonical blocker prose is gate evidence, unlike an ordinary task note.
-    A bare slash compound (External-data/dataset, Human/Ops) is ambiguous:
-    do not erase it as a filesystem path. Only explicit paths/code references
-    may be removed there; ambiguous gate evidence must fail closed.
-
-    The gate keywords below are matched as substrings, so any task ID that
-    happens to contain one poisons every task that depends on it: a task
-    waiting on ``DPF-KRN-DATASET-001`` reads as an external-data gate purely
-    because its dependency list mentions "dataset". Dependency identity is
-    already carried structurally in ``depends_on``; strip those tokens before
-    keyword matching so only genuine prose is classified.
-    """
-    identifiers = [str(task.get("id") or "")]
-    identifiers.extend(str(dep) for dep in (task.get("depends_on") or []))
-    for agent_key in ("owner", "reviewer", "waiting_for"):
-        agent_val = str(task.get(agent_key) or "").strip()
-        if agent_val and agent_val.casefold() not in {"human", "human/ops", "ops"}:
-            identifiers.append(agent_val)
-    raw_context = " ".join(
-        str(task.get(key) or "")
-        for key in (
-            "next",
-            "waiting_for",
-            "blocker",
-            "blocked_by",
-            "failure_reason",
-            "last_failure_reason",
-            "push_status",
-        )
-    )
-
-    # Mask only complete structural identity tokens, never substrings in
-    # requirements (`Pi` inside `API`) or artifact/path components. Include
-    # path/identifier punctuation in the boundary so `Pi.json`, `src/Pi` and
-    # longer task IDs stay intact for fail-closed gate classification.
-    context = raw_context.casefold()
-    for identifier in identifiers:
-        token = identifier.strip().casefold()
-        if token:
-            context = re.sub(
-                r"(?<![\w./~+\-])" + re.escape(token) + r"(?![\w./~+\-])",
-                " ",
-                context,
-            )
-
-    # 1. Strip code blocks and inline backticks. In canonical blocker prose,
-    # Markdown quoting is not proof of code: `human approval`, `pending_human`
-    # or `docs/approval.json` may be the gate itself. Remove only the bounded
-    # explicit reference clauses, then unwrap every remaining span so
-    # hard/unknown/artifact classification still sees its content.
-    if canonical_gate_prose:
-        context = _strip_explicit_code_reference_clauses(context)
-        context = re.sub(
-            r"```([\s\S]*?)```|`([^`]*)`",
-            lambda match: f" {match.group(1) if match.group(1) is not None else match.group(2)} ",
-            context,
-        )
-    else:
-        context = re.sub(r"```[\s\S]*?```", " ", context)
-        context = re.sub(r"`[^`]*`", " ", context)
-
-    # 2. Strip <key>=<value> pairs. Canonical blocker prose keeps both sides
-    # as words: `approval=pending` is gate evidence, not a code reference.
-    if canonical_gate_prose:
-        context = re.sub(r"\s*=\s*", " ", context)
-    else:
-        context = re.sub(r"[A-Za-z0-9_.\-/]+\s*=\s*[A-Za-z0-9_.\-/]+", " ", context)
-
-    # 3. Strip filesystem paths and file references from ordinary notes only.
-    # In canonical blocker prose a path or filename may be the missing
-    # deliverable; it survives and fails closed unless step 1 proved it an
-    # explicit reference clause.
-    if not canonical_gate_prose:
-        context = re.sub(r"(?<!\S)/(?:[A-Za-z0-9_.\-]+/)*[A-Za-z0-9_.\-]*[A-Za-z0-9_\-]+", " ", context)
-        context = re.sub(r"(?:\./|\.\./)[A-Za-z0-9_.\-/]*[A-Za-z0-9_\-]+", " ", context)
-        context = re.sub(
-            r"\b[A-Za-z0-9_.\-/]*[A-Za-z0-9_\-]+\.(?:py|sh|tf|yml|yaml|json|toml|md|csv|txt|log|lock|ini|cfg)\b",
-            " ",
-            context,
-            flags=re.IGNORECASE,
-        )
-        context = re.sub(r"\b[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-/]*[A-Za-z0-9_\-]+\b", " ", context)
-
-    # Consume registered identities before splitting gate labels. Never
-    # accept fragments of an unknown id (e.g. a name plus a numbered suffix).
-    for name in sorted(routing_identities or (), key=len, reverse=True):
-        context = re.sub(
-            r"(?<![\w./~+\-])" + re.escape(name) + r"(?=$|[.,;:!?](?:\s|$)|[^\w./~+\-])",
-            " ", context,
-        )
-
-    # 4. Strip snake_case identifiers containing underscore. In canonical
-    # blocker prose a snake_case label (pending_human) may be the gate itself;
-    # split it into words so hard/unknown classification still sees it.
-    # Explicit code references were already removed above (backticks, paths).
-    if canonical_gate_prose:
-        context = context.replace("_", " ")
-    else:
-        context = re.sub(r"\b[A-Za-z0-9_]*_[A-Za-z0-9_]*\b", " ", context)
-
-    # 5. Strip job references (e.g. 'deploy 相關 job', 'build job', 'deploy job')
-    # from ordinary notes only. In canonical blocker prose an unfinished job
-    # ('deployment job pending') is the gate itself, not a code reference.
-    if not canonical_gate_prose:
-        context = re.sub(
-            r"\b[A-Za-z0-9_.\-]+\s*(?:相關\s*)?job\b", " ", context, flags=re.IGNORECASE
-        )
-
-    if canonical_gate_prose:
-        context = _CANONICAL_ROUTING_FAILURE_CLAUSE_RE.sub(
-            lambda match: match.group(0).replace("/", " "), context,
-        )
-
-    return context
 
 
 def _continuation_approval_nonce_reused(
@@ -4763,23 +4613,7 @@ def _continuation_approval_nonce_reused(
 
 
 def _expire_continuation_approval(task: dict[str, Any], *, now: str) -> dict[str, Any]:
-    approval = task["human_continuation_approval"]
-    expired = dict(approval)
-    expired.update(
-        {
-            "status": "expired",
-            "expired_at": now,
-            "consumed_at": None,
-            "consumed_by": None,
-            "consumption_reason": "approval expired before Supervisor consumption",
-        }
-    )
-    history = task.get("human_continuation_approval_history")
-    history = list(history) if isinstance(history, list) else []
-    history.append(expired)
-    task["human_continuation_approval_history"] = history
-    task.pop("human_continuation_approval", None)
-    return expired
+    return runtime_ai_status.retire_expired_continuation_approval(task, now=now)
 
 
 def consume_human_continuation_approvals(
@@ -4822,6 +4656,7 @@ def consume_human_continuation_approvals(
             task,
             approval,
             now=now_dt,
+            state=status,
         )
         nonce_reused = _continuation_approval_nonce_reused(
             status,
@@ -4829,14 +4664,33 @@ def consume_human_continuation_approvals(
             tasks_path=tasks_path,
         )
         if validation_error or nonce_reused:
+            rejection_reason = (
+                "continuation approval nonce has already been used"
+                if nonce_reused
+                else validation_error
+            )
+            if (
+                validation_error
+                and not nonce_reused
+                and runtime_ai_status.continuation_approval_is_version_superseded(
+                    task,
+                    approval,
+                    now=now_dt,
+                )
+            ):
+                rejected = runtime_ai_status.retire_superseded_continuation_approval(
+                    task,
+                    now=now,
+                    reason=rejection_reason,
+                    rejected_by="Orchestrator",
+                    superseded_by_task_event_version=task.get("task_event_version"),
+                )
+                audit_events.append(("rejected", rejected))
+                changed = True
+                continue
             # Do not mutate a malformed, unauthorized, or replayed record. The
             # task remains blocked, so a later cycle cannot turn bad state into
             # an execution capability.
-            rejection_reason = (
-                validation_error
-                if validation_error
-                else "continuation approval nonce has already been used"
-            )
             approval_id = str(approval.get("approval_id") or "").strip()
             task_id = str(task.get("id") or approval.get("task_id") or "").strip()
             dedup_key = f"{approval_id}:{task_id}:{rejection_reason}"
@@ -4860,6 +4714,10 @@ def consume_human_continuation_approvals(
             continue
 
         task_id = str(task.get("id") or "").strip()
+        # Read the wait before the checkpoints below mark it consumed.
+        consumed_wait, _ = runtime_ai_status._resolve_active_review_churn_wait(
+            task, state=status
+        )
         consumed = dict(approval)
         consumed.update(
             {
@@ -4867,6 +4725,7 @@ def consume_human_continuation_approvals(
                 "consumed_at": now,
                 "consumed_by": "Orchestrator",
                 "consumption_reason": "review-churn continuation resumed through the owner dispatch path",
+                "consumed_task_event_version": approval["task_event_version"],
             }
         )
         history = task.get("human_continuation_approval_history")
@@ -4884,40 +4743,116 @@ def consume_human_continuation_approvals(
         except (TypeError, ValueError):
             reopen_count = 0
             reassigned_count = 0
+        # Resolve only the Human/Ops blocker this approval names.
+        runtime_ai_status.resolve_continuation_covered_blockers(
+            status,
+            task,
+            consumed,
+            now=now,
+        )
+        remaining_open_blockers = [
+            blocker
+            for blocker in (status.get("blockers") or [])
+            if isinstance(blocker, dict)
+            and str(blocker.get("task_id") or "").strip() == task_id
+            and str(blocker.get("status") or "").strip().lower() != "resolved"
+        ]
+        remaining_non_worker_handoffs = [
+            handoff
+            for handoff in (status.get("handoffs") or [])
+            if isinstance(handoff, dict)
+            and str(handoff.get("task_id") or "").strip() == task_id
+            and str(handoff.get("status") or "").strip().lower()
+            not in {"done", runtime_ai_status.HANDOFF_SUPERSEDED}
+            and (
+                is_human_gate_agent(str(handoff.get("to") or ""))
+                or runtime_ai_status.canonical_agent_name(handoff.get("to"))
+                in runtime_ai_status.NON_WORKER_ACTORS
+            )
+        ]
+        has_static_gate = bool(
+            runtime_ai_status.task_unresolved_human_or_independent_gate_reason(task)
+        )
         # The existing review-churn policy uses this checkpoint to avoid
         # re-escalating the same reopen epoch on every ready-dispatch tick.
-        task["review_churn_reassigned_at_count"] = max(reassigned_count, reopen_count)
+        # Advance only to the consumed wait's own round, never past undecided
+        # reviewer reopens beyond it.
+        consumed_epoch_count = 0
+        if consumed_wait is not None:
+            if consumed_wait.mode == "threshold":
+                consumed_epoch_count = consumed_wait.escalated_count
+            elif consumed_wait.mode == "no_alt":
+                consumed_epoch_count = consumed_wait.no_alt_count
+        if consumed_epoch_count > 0:
+            task["review_churn_reassigned_at_count"] = max(reassigned_count, consumed_epoch_count)
+        remaining_undecided_event = runtime_ai_status.task_newest_undecided_decision_event(
+            task,
+            state=status,
+            include_legacy_reopen=str(task.get("status") or "").strip().lower()
+            not in {"review", "review_approved"},
+            include_unsettled_decision_event=False,
+        )
+        has_remaining_undecided = remaining_undecided_event is not None
+        if not has_remaining_undecided and consumed_epoch_count == 0:
+            task["review_churn_reassigned_at_count"] = max(reassigned_count, reopen_count)
         task["review_churn_continuation_consumed_at"] = now
         task["review_churn_continuation_consumed_by"] = consumed.get("issued_by")
-        task["status"] = "todo"
-        task.pop("waiting_for", None)
         task.pop("helper_execution_lease", None)
         task["last_update"] = now
-        task["next"] = (
-            "Human/Ops continuation approval consumed for review-churn recovery; "
-            "owner returned to the normal dispatch path."
-        )
-
-        # Churn escalation itself does not create a blocker entry. If an older
-        # record did, resolve only an explicitly review-churn blocker; leave any
-        # other Human/Ops blocker untouched so this transition cannot clear a
-        # separate credential/deployment/production gate.
-        for blocker in status.get("blockers", []) or []:
-            if not isinstance(blocker, dict) or blocker.get("task_id") != task_id:
-                continue
-            if str(blocker.get("status") or "").lower() != "open":
-                continue
-            blocker_waiting_for = str(blocker.get("waiting_for") or "").strip().casefold()
-            blocker_context = " ".join(
-                str(blocker.get(key) or "")
-                for key in ("kind", "message", "reason")
-            ).casefold()
-            if blocker_waiting_for in {"human/ops", "human", "ops"} and (
-                blocker.get("kind") == "review_churn" or "review churn" in blocker_context
+        existing_decision_event = task.get("review_churn_decision_event")
+        if (
+            remaining_open_blockers
+            or remaining_non_worker_handoffs
+            or has_static_gate
+            or has_remaining_undecided
+        ):
+            task["status"] = "blocked"
+            if remaining_open_blockers and str(remaining_open_blockers[-1].get("waiting_for") or "").strip():
+                task["waiting_for"] = str(remaining_open_blockers[-1]["waiting_for"]).strip()
+                if isinstance(existing_decision_event, dict) and existing_decision_event.get("wait_retained_for_undecided"):
+                    existing_decision_event["wait_retained_for_undecided"] = False
+            elif remaining_non_worker_handoffs and str(remaining_non_worker_handoffs[-1].get("to") or "").strip():
+                task["waiting_for"] = str(remaining_non_worker_handoffs[-1]["to"]).strip()
+                if isinstance(existing_decision_event, dict) and existing_decision_event.get("wait_retained_for_undecided"):
+                    existing_decision_event["wait_retained_for_undecided"] = False
+            elif has_static_gate:
+                task["waiting_for"] = str(task.get("waiting_for") or "Human/Ops").strip() or "Human/Ops"
+                if isinstance(existing_decision_event, dict) and existing_decision_event.get("wait_retained_for_undecided"):
+                    existing_decision_event["wait_retained_for_undecided"] = False
+            else:
+                task["waiting_for"] = "Orchestrator"
+                if remaining_undecided_event is not None:
+                    task["review_churn_decision_event"] = (
+                        runtime_ai_status.build_orchestrator_decision_event(
+                            task,
+                            remaining_undecided_event,
+                            at=now,
+                            task_id=task_id,
+                            reopen_count=reopen_count,
+                            wait_origin="continuation_consume",
+                        )
+                    )
+            if remaining_open_blockers and str(remaining_open_blockers[-1].get("message") or "").strip():
+                task["next"] = str(remaining_open_blockers[-1]["message"]).strip()
+            elif (
+                has_remaining_undecided
+                and not remaining_open_blockers
+                and not remaining_non_worker_handoffs
+                and not has_static_gate
             ):
-                blocker["status"] = "resolved"
-                blocker["resolved_at"] = now
-                blocker["resolution_ref"] = f"human_continuation_approval:{consumed['approval_id']}"
+                task["next"] = (
+                    "Human/Ops continuation approval consumed for its bound blocker; "
+                    "remaining undecided event(s) still await Orchestrator decision."
+                )
+        else:
+            task["status"] = "todo"
+            task.pop("waiting_for", None)
+            if isinstance(existing_decision_event, dict) and existing_decision_event.get("wait_retained_for_undecided"):
+                existing_decision_event["wait_retained_for_undecided"] = False
+            task["next"] = (
+                "Human/Ops continuation approval consumed for review-churn recovery; "
+                "owner returned to the normal dispatch path."
+            )
 
         audit_events.append(("consumed", consumed))
         changed = True
@@ -4935,154 +4870,56 @@ def consume_human_continuation_approvals(
                 "task_id": approval.get("task_id"),
                 "approval_id": approval.get("approval_id"),
                 "task_scope": approval.get("task_scope"),
-                "reason": approval.get("reason"),
+                "reason": (
+                    approval.get("rejection_reason") or approval.get("reason")
+                    if event_type == "rejected"
+                    else approval.get("reason")
+                ),
                 "issued_by": approval.get("issued_by"),
                 "issued_at": approval.get("issued_at"),
                 "expires_at": approval.get("expires_at"),
                 "nonce": approval.get("nonce"),
                 **(
                     {
+                        "task_event_version": approval["task_event_version"],
+                    }
+                    if "task_event_version" in approval
+                    else {}
+                ),
+                **(
+                    {
                         "consumed_at": approval.get("consumed_at"),
                         "consumed_by": approval.get("consumed_by"),
+                        **(
+                            {
+                                "consumed_task_event_version": approval["consumed_task_event_version"],
+                            }
+                            if "consumed_task_event_version" in approval
+                            else {}
+                        ),
                     }
                     if event_type == "consumed"
-                    else {"expired_at": approval.get("expired_at")}
+                    else (
+                        {
+                            "rejected_at": approval.get("rejected_at"),
+                            "rejected_by": approval.get("rejected_by"),
+                            **(
+                                {
+                                    "superseded_by_task_event_version": approval[
+                                        "superseded_by_task_event_version"
+                                    ],
+                                }
+                                if "superseded_by_task_event_version" in approval
+                                else {}
+                            ),
+                        }
+                        if event_type == "rejected"
+                        else {"expired_at": approval.get("expired_at")}
+                    )
                 ),
             },
         )
     return True
-
-
-_BLOCKER_RECOVERY_HARD_GATE_MARKERS = (
-    "human/ops", "human gate", "pending_human", "pending human", "authoritative",
-    "dataset", "attestation", "external-data", "external data", "mlflow",
-    "deploy dev", "live-e2e", "production alias", "merge queue",
-    "operator intervention", "manual approval", "requires operator",
-    "human approval", "awaiting human", "pending approval", "approval pending",
-    "awaiting approval", "approval required", "approval gate",
-    "deployment", "production", "sign-off", "signoff",
-    "credentials gate", "credential gate", "cross repo delivery",
-    "business gate", "operator approval", "operator sign-off",
-    "human sign-off", "human signoff", "manual sign-off", "manual signoff",
-)
-
-_BLOCKER_RECOVERY_ROUTING_MARKERS = (
-    "auto-reassigned", "sidecar-only", "quota", "auth", "credential", "worktree",
-    "push failure", "dispatch", "provider", "handoff", "stale",
-)
-
-_BLOCKER_RECOVERY_HARD_GATE_WORDS_RE = re.compile(
-    r"\b(human|operator|approval|signoff|sign-off|missing|unclassified|business|consent|client|external|dataset|live|raw|masked|manual|attestation|mlflow|deploy|deployment|production)\b",
-    re.IGNORECASE,
-)
-
-def _recovery_identities(config: dict[str, Any]) -> set[str]:
-    """Use complete identities registered by this dispatcher, never arbitrary numbered variants."""
-    names = set()
-    for name, agent in (config.get("agents") or {}).items():
-        if not isinstance(agent, dict):
-            continue
-        for value in (name, agent.get("id"), agent.get("display_name"), agent.get("provider")):
-            if isinstance(value, str) and value.strip() and not is_human_gate_agent(value):
-                names.add(value.strip().casefold())
-    names.update(str(name).casefold() for name in (config.get("providers") or {}) if name)
-    return {
-        name for name in names
-        if not _BLOCKER_RECOVERY_HARD_GATE_WORDS_RE.search(name.replace("_", " "))
-        and not any(marker in name.replace("_", " ") for marker in _BLOCKER_RECOVERY_HARD_GATE_MARKERS)
-    }
-
-
-_BLOCKER_RECOVERY_ALLOWED_TOKENS = {
-    # Provider & Agent terms
-    "provider", "providers", "agent", "agents", "worker", "workers", "model", "models",
-    "ai", "llm",
-    # Routing, Handoff & Dispatch terms
-    "route", "routes", "routed", "routing", "reroute", "rerouted", "rerouting",
-    "reassign", "reassigned", "reassigning", "reassignment", "reassignments",
-    "auto-reassigned", "auto-reassign", "auto", "sidecar", "sidecar-only", "mainline",
-    "guard", "guards", "dispatch", "dispatched", "dispatching", "dispatcher",
-    "dispatchable", "non-dispatchable", "handoff", "handoffs", "stale",
-    "lane", "lanes", "away", "unavailable", "owner", "owners", "ownership",
-    "reviewer", "reviewers", "review", "reviews", "reopen", "reopens", "reopened", "reopening",
-    "repeated", "automatic",
-    # Failure, Quota, Auth, Worktree terms
-    "quota", "quotas", "exhausted", "exceeded", "rate-limit", "rate-limited",
-    "ratelimit", "ratelimited", "rate", "limit", "limits", "limited", "limiting",
-    "auth", "auths", "authn", "authz", "authenticated", "authentication",
-    "credential", "credentials", "worktree", "worktrees", "workspace", "workspaces",
-    "lock", "locks", "locked", "locking", "lease", "leases", "leased",
-    "push", "pushed", "pushing", "push-failure", "fail", "fails", "failed", "failure",
-    "failures", "error", "errors", "timeout", "timeouts", "timed-out", "timed_out",
-    "timed", "out", "retry", "retrying", "retries", "recovery", "recover",
-    "recovering", "recovered", "recovers", "resume", "resuming", "resumed", "resumes",
-    "restart", "restarting", "restarted", "restarts", "disconnect", "disconnected",
-    "disconnecting", "connection", "crash", "crashed", "jam", "jammed", "stuck",
-    # Execution & Status terms
-    "process", "processes", "execution", "runtime", "environment", "boundary",
-    "interrupted", "terminated", "killed", "transient", "metadata", "correction",
-    "notification", "notifications", "note", "notes", "notice", "status", "task",
-    "tasks", "state", "code", "exit", "ordinary", "corrected", "unchanged",
-    # Code-reference labels whose explicit path value was already removed
-    "ref", "refs", "see",
-    # Waiting/status terms, not prerequisites. Dependency words are removed
-    # only in the resolver-authorized branch, never accepted as routing noise.
-    "waiting", "waits", "waited", "wait",
-    "completed", "satisfied", "resolved", "resolution", "release", "released", "releasing",
-    # Glue / Syntactic terms
-    "for", "to", "in", "on", "at", "of", "from", "with", "by", "about", "into",
-    "through", "during", "before", "after", "above", "below", "between", "under", "over",
-    "up", "down", "and", "or", "not", "no", "nor", "but", "yet", "so", "a", "an", "the",
-    "this", "that", "these", "those", "is", "are", "was", "were", "be", "been", "being",
-    "have", "has", "had", "do", "does", "did", "due", "only", "pending",
-    "needed", "required", "again", "now", "then", "here", "there", "all", "any", "both",
-    "each", "few", "more", "most", "other", "some", "such", "than", "too", "very",
-    "can", "will", "just", "should", "may", "might",
-}
-
-
-# A colon or kind label is not prerequisite-release authority. Recognize the
-# same dependency vocabulary in canonical blockers and retained task prose;
-# only a nonempty, resolver-satisfied depends_on can authorize its removal.
-_BLOCKER_RECOVERY_DEPENDENCY_WORDS_RE = re.compile(
-    r"\b(?:depend|depends|depended|dependency|dependencies|dependent|upstream|prerequisites?)\b"
-)
-_BLOCKER_RECOVERY_DEPENDENCY_PROSE_RE = re.compile(
-    r"\b(?:waiting\s+for\s+)?(?:depend|depends|depended|dependency|dependencies|dependent|upstream|prerequisites?)\b"
-    r"(?:\s+gate\b)?\s*:?"
-)
-
-
-def _prose_tokens_all_allowed(text: str) -> bool:
-    if not text or not text.strip():
-        return True
-    if _CANONICAL_ARTIFACT_RE.search(text):
-        return False
-    chunks = re.split(
-        r"[ ,;.:\-_\/&|+*~^@#$%=\(\)\[\]{}<>\"\'\`!?\s；，。：（）【】！？、—·“”‘’→]+",
-        text.casefold(),
-    )
-    for chunk in chunks:
-        if not chunk:
-            continue
-        if chunk in _BLOCKER_RECOVERY_ALLOWED_TOKENS or chunk.isdigit():
-            continue
-        return False
-    return True
-
-
-def _is_recoverable_routing_prose(prose: str) -> bool:
-    if not prose or not prose.strip():
-        return False
-    if any(marker in prose for marker in _BLOCKER_RECOVERY_HARD_GATE_MARKERS):
-        return False
-    if _BLOCKER_RECOVERY_HARD_GATE_WORDS_RE.search(prose):
-        return False
-    if re.search(r"\bgate\b", prose):
-        return False
-    if not any(marker in prose for marker in _BLOCKER_RECOVERY_ROUTING_MARKERS):
-        return False
-    return _prose_tokens_all_allowed(prose)
 
 
 def blocked_task_auto_recovery_eligible(
@@ -5092,118 +4929,90 @@ def blocked_task_auto_recovery_eligible(
     *,
     status_snapshot: dict[str, Any] | None = None,
 ) -> bool:
-    """Whether a blocked task is a released gate, not a live one.
+    """Return True only when a blocked task is released strictly by completed dependencies.
 
-    Human, external-data, deployment and operator gates remain fail-closed.
-    Two distinct blocks are recoverable: a dependency gate whose dependencies
-    have since completed, and stale routing/provider failure state.
-
-    The dependency case must be decided from ``depends_on`` via the resolver,
-    never from the blocker prose. A catalog registers a staged wave as
-    ``blocked`` with "waiting for dependencies: X" and nothing rewrites that
-    sentence when X completes, so a prose-only rule leaves every dependent
-    task blocked forever behind a dependency the resolver already reports as
-    satisfied -- a deadlock only a human can clear.
+    No blocker or task prose heuristic may authorize releasing a block. Only a
+    versioned canonical board snapshot with nonempty, resolver-satisfied
+    ``depends_on``, zero native event-bound or non-dependency blockers, zero
+    active non-worker handoffs, and no static or human/external gate qualifies.
     """
-    # A task-only map cannot prove that canonical blockers are absent. Use the
-    # dispatch pass's one versioned board for tasks, blockers and dependencies;
-    # never treat an ordinary note replacing `next` as gate-release authority.
     if not isinstance(status_snapshot, dict) or not status_snapshot.get(STATUS_WRITE_REVISION_FIELD):
         return False
     snapshot_tasks = task_index_from_status(config, status_snapshot)
-    if snapshot_tasks.get(str(task.get("id") or "")) != task:
+    task_id = str(task.get("id") or "").strip()
+    if not task_id or snapshot_tasks.get(task_id) != task:
         return False
-    task_map = snapshot_tasks
     blockers = status_snapshot.get("blockers")
     if not isinstance(blockers, list):
         return False
     if str(task.get("status") or "").strip().lower() != "blocked":
         return False
+    last_event = task.get("last_task_event")
     if (
         runtime_ai_status.task_unresolved_human_or_independent_gate_reason(task)
+        or task.get("human_continuation_approval") is not None
         or task_is_human_gate(task)
-        or is_human_gate_agent(task.get("waiting_for"))
-        or str(task.get("waiting_for") or "").strip().casefold() in {"human/ops", "human", "ops"}
         or task_is_sidecar(task)
         or bool(task.get("non_dispatchable"))
+        or (
+            isinstance(last_event, dict)
+            and str(last_event.get("type") or "").strip().lower() == "blocker"
+        )
+        or bool(str(task.get("blocker") or "").strip())
+        or bool(str(task.get("blocked_by") or "").strip())
     ):
         return False
-    declared_dependencies = [str(dep).strip() for dep in (task.get("depends_on") or []) if str(dep).strip()]
-    identities = _recovery_identities(config)
-    if task.get("waiting_for") and str(task["waiting_for"]).strip().casefold() not in identities:
+    known_workers = {item.casefold() for item in known_agent_display_names(config)}
+    waiting_for = str(task.get("waiting_for") or "").strip()
+    if waiting_for:
+        canonical_wait = runtime_ai_status.canonical_agent_name(waiting_for)
+        if (
+            is_human_gate_agent(waiting_for)
+            or waiting_for in runtime_ai_status.NON_WORKER_ACTORS
+            or canonical_wait in runtime_ai_status.NON_WORKER_ACTORS
+            or waiting_for.casefold() not in known_workers
+        ):
+            return False
+    for handoff in status_snapshot.get("handoffs") or []:
+        if not isinstance(handoff, dict) or str(handoff.get("task_id") or "").strip() != task_id:
+            continue
+        if str(handoff.get("status") or "").strip().lower() in {
+            "done",
+            runtime_ai_status.HANDOFF_SUPERSEDED,
+        }:
+            continue
+        target = str(handoff.get("to") or "").strip()
+        if (
+            is_human_gate_agent(target)
+            or runtime_ai_status.canonical_agent_name(target) in runtime_ai_status.NON_WORKER_ACTORS
+        ):
+            return False
+    declared_dependencies = [
+        str(dep).strip() for dep in (task.get("depends_on") or []) if str(dep).strip()
+    ]
+    if not declared_dependencies:
         return False
     done_statuses = {
         str(value).lower()
         for value in ready_dispatch_settings(config).get("dependency_done_statuses", ["done"])
     }
-    if not dependencies_satisfied(task, task_map, done_statuses):
-        return False
-    dependency_gate_released = bool(declared_dependencies)
-    context = blocked_task_prose_context({
-        **task,
-        "next": f"{task.get('next') or ''} {task.get('blocked_reason') or ''}",
-    }, canonical_gate_prose=True, routing_identities=identities)
-    if any(marker in context for marker in _BLOCKER_RECOVERY_HARD_GATE_MARKERS) or _BLOCKER_RECOVERY_HARD_GATE_WORDS_RE.search(context):
+    if not dependencies_satisfied(task, snapshot_tasks, done_statuses):
         return False
     for blocker in blockers:
         if not isinstance(blocker, dict):
             return False
-        if blocker.get("task_id") != task.get("id") or blocker.get("status") == "resolved":
+        if str(blocker.get("task_id") or "").strip() != task_id:
             continue
-        if blocker.get("status") != "open":
-            return False
-        if (
-            is_human_gate_agent(blocker.get("waiting_for"))
-            or (blocker.get("waiting_for") and str(blocker["waiting_for"]).strip().casefold() not in identities)
-            or runtime_ai_status.task_unresolved_human_or_independent_gate_reason(blocker)
-            or str(blocker.get("waiting_for") or "").strip().casefold() in {"human/ops", "human", "ops"}
+        if str(blocker.get("status") or "").strip().lower() == "resolved":
+            continue
+        if not blocker_auto_recovery_authorized(
+            config,
+            blocker,
+            dependencies_released=True,
+            known_worker_names=known_workers,
         ):
             return False
-        # Inspect the durable blocker, not task.next. Preserve ambiguous gate
-        # labels before the task-note sanitizer can erase them as paths.
-        blocker_context = blocked_task_prose_context({
-            **blocker,
-            "id": task.get("id"),
-            "depends_on": declared_dependencies,
-            "next": " ".join(str(blocker.get(key) or "") for key in ("kind", "message", "reason")),
-        }, canonical_gate_prose=True, routing_identities=identities)
-        # `kind` is structured classification, not a code identifier. Do not
-        # strip e.g. external_data / human_gate as snake_case prose noise.
-        blocker_kind = str(blocker.get("kind") or "").strip().casefold().replace("_", " ")
-        if (
-            blocker_kind in {"human", "human gate", "external data", "cross repo delivery"}
-            or any(marker in f"{blocker_kind} {blocker_context}" for marker in _BLOCKER_RECOVERY_HARD_GATE_MARKERS)
-            or _BLOCKER_RECOVERY_HARD_GATE_WORDS_RE.search(f"{blocker_kind} {blocker_context}")
-        ):
-            return False
-        is_dep_blocker = (
-            blocker_kind == "dependency"
-            or bool(_BLOCKER_RECOVERY_DEPENDENCY_WORDS_RE.search(blocker_context))
-        )
-        if is_dep_blocker:
-            if not dependency_gate_released:
-                return False
-            remaining_dep_prose = _BLOCKER_RECOVERY_DEPENDENCY_PROSE_RE.sub(" ", blocker_context)
-            if _CANONICAL_ARTIFACT_RE.search(remaining_dep_prose):
-                return False
-            residual = re.sub(r"[ ,;.:\-_/&|]+", " ", remaining_dep_prose).strip()
-            # A dependency-only blocker need not contain a routing marker.
-            # Hard gates were rejected above; unknown residuals still fail
-            # closed, including non-ASCII requirements and unmasked IDs.
-            if residual and not _prose_tokens_all_allowed(residual):
-                return False
-        else:
-            if not _is_recoverable_routing_prose(blocker_context):
-                return False
-    if dependency_gate_released:
-        context_after_dep = _BLOCKER_RECOVERY_DEPENDENCY_PROSE_RE.sub(" ", context)
-        if _CANONICAL_ARTIFACT_RE.search(context_after_dep):
-            return False
-        residual_context = re.sub(r"[ ,;.:\-_/&|]+", " ", context_after_dep).strip()
-        if residual_context and not _prose_tokens_all_allowed(residual_context):
-            return False
-        return True
-    return bool(context) and _is_recoverable_routing_prose(context)
+    return True
 
 
 def normalize_mainline_task_assignment(
@@ -5214,6 +5023,15 @@ def normalize_mainline_task_assignment(
     status_snapshot: dict[str, Any] | None = None,
 ) -> bool:
     if task_is_sidecar(task):
+        return False
+    if status_snapshot is None:
+        status_snapshot = load_status(config)
+    # Selection and persistence must judge the same task revision. Never load
+    # a newer board at commit time and submit a replacement chosen on this one.
+    if not isinstance(status_snapshot, dict) or not any(
+        record == task for record in status_snapshot.get("tasks", [])
+        if isinstance(record, dict)
+    ):
         return False
     settings = worker_reassignment_settings(config)
     task_id = str(task.get("id") or "").strip()
@@ -5230,17 +5048,29 @@ def normalize_mainline_task_assignment(
     reopen_blocked = blocked_task_auto_recovery_eligible(
         config, task, task_map, status_snapshot=status_snapshot,
     )
-    owner_allowed = (
-        task_status not in {"todo", "in_progress", "review_approved", "blocked"}
-        or agent_can_take_task(config, owner, task, role=ROLE_OWNER)
+    has_unresolved_decision = task_has_unresolved_decision_obligation(
+        config,
+        task,
+        status=status_snapshot,
+        allow_worker_dependency_blocker=(task_status == "blocked"),
     )
-    # A reviewer label is only executable while the task is in review.  Older
-    # task records commonly keep a coordinator/placeholder reviewer on todo
-    # work; that metadata must not trigger an unnecessary owner reassignment.
-    reviewer_allowed = (
-        task_status != "review"
-        or agent_can_take_task(config, reviewer, task, role=ROLE_REVIEWER)
-    )
+    if has_unresolved_decision:
+        if not reopen_blocked:
+            return False
+        owner_allowed = True
+        reviewer_allowed = True
+    else:
+        owner_allowed = (
+            task_status not in {"todo", "in_progress", "review_approved", "blocked"}
+            or agent_can_take_task(config, owner, task, role=ROLE_OWNER)
+        )
+        # A reviewer label is only executable while the task is in review.  Older
+        # task records commonly keep a coordinator/placeholder reviewer on todo
+        # work; that metadata must not trigger an unnecessary owner reassignment.
+        reviewer_allowed = (
+            task_status != "review"
+            or agent_can_take_task(config, reviewer, task, role=ROLE_REVIEWER)
+        )
     if owner_allowed and reviewer_allowed and not reopen_blocked:
         return False
 
@@ -5320,7 +5150,7 @@ def normalize_mainline_task_assignment(
         handoff_to=handoff_target,
         handoff_from=handoff_source,
         resolve_open_blockers=reopen_blocked,
-        status_snapshot=status_snapshot if reopen_blocked else None,
+        status_snapshot=status_snapshot,
     ):
         return False
     write_activity_log(
@@ -5412,8 +5242,7 @@ def _dispatcher_owner_execution_priority(
         return None
 
     owner = str(task.get(owner_field) or "").strip()
-    waiting_for = str(task.get("waiting_for") or "").strip()
-    if is_human_gate_agent(owner) or is_human_gate_agent(waiting_for):
+    if is_human_gate_agent(owner):
         return None
 
     if not owner or not agent_can_take_task(config, owner, task, role=ROLE_OWNER):
@@ -6188,6 +6017,32 @@ def stale_dispatch_skip_message(
             task_map,
         ):
             stale_reason = "its addressee no longer holds the task in its current status."
+        if not stale_reason:
+            target_agent = str(
+                event.get("target_display_name")
+                or display_name_for(config, str(event.get("target_agent") or ""))
+                or event.get("target_agent")
+                or ""
+            )
+            schema = config.get("schema") or {}
+            owner_field = schema.get("assignee_field", "owner")
+            reviewer_field = schema.get("reviewer_field", "reviewer")
+            norm_target = normalize_agent_id(target_agent)
+            if norm_target == normalize_agent_id(str(task.get(owner_field) or "")):
+                handoff_role: str | None = ROLE_OWNER
+            elif norm_target == normalize_agent_id(str(task.get(reviewer_field) or "")):
+                handoff_role = ROLE_REVIEWER
+            else:
+                claim = task.get("helper_execution_lease") or {}
+                if (
+                    helper_claim_is_live(claim)
+                    and normalize_agent_id(str(claim.get("claimed_by") or "")) == norm_target
+                ):
+                    handoff_role = ROLE_HELPER
+                else:
+                    handoff_role = None
+            if not agent_can_take_task(config, target_agent, task, role=handoff_role):
+                stale_reason = f"{target_agent or 'Target agent'} may no longer take this task."
         if stale_reason:
             return f"Skipped stale queued wake event for {event.get('task_id') or 'unknown task'}: {stale_reason}"
         return None
@@ -6262,6 +6117,7 @@ def requeue_task_for_ci_repair(
     message: str,
     clear_approval: bool,
     requeued_head: str | None = None,
+    requeued_candidate: dict[str, Any] | None = None,
     now_ts: float | None = None,
     allow_conflicted_review: bool = False,
     allow_failed_ci_review: bool = False,
@@ -6273,6 +6129,7 @@ def requeue_task_for_ci_repair(
         message=message,
         clear_approval=clear_approval,
         requeued_head=requeued_head,
+        requeued_candidate=requeued_candidate,
         now_ts=now_ts,
         allow_conflicted_review=allow_conflicted_review,
         allow_failed_ci_review=allow_failed_ci_review,
