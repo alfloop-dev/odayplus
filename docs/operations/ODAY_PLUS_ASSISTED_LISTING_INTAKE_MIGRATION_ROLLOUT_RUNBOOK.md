@@ -652,7 +652,7 @@ isolated PostgreSQL only. The first two rows concern those six Operator commands
 
 `deferred_denials` in `intake_authorization.py` is the only place that holds a denial
 until the outermost transaction has ended and released its locks. The Operator, V1,
-generic job and canonical identity routes all use it. Never write a denial on another
+generic job and all three canonical routers use it. Never write a denial on another
 connection while the command is open: the command may hold the audit chain. If the
 denial cannot be written, the refusal and its status stay the same and the API logs
 `denial audit failed` with the actor, action, resource and reason. That log line means
@@ -791,8 +791,50 @@ tenant. The tenant claimed in the request header is never recorded. `_repository
 records nothing, because the retained V1 entries that use it already record every 403. If
 the denial cannot be written, the 403 stands and the API logs `denial audit failed`.
 
-Not covered: the native Property checks in `canonical_identity_decisions.py` are still
-recorded as `listing/<property_id>`.
+The three native routers (`canonical_intakes.py`, `canonical_match_cases.py` and
+`canonical_identity_decisions.py`) share one projection,
+`native_intake_authorization_resource`. It copies the row's own key into `id`.
+`_access_target` now compares `id` with those keys and records the kind of the row, on
+allowed and denied checks. It never reads a type that the row or the request states:
+
+| Native row | Recorded before | Recorded now | Waiver matched by (unchanged) |
+|---|---|---|---|
+| Intake | `intake/<intake_id>` | The same | `intake` |
+| CandidateSite, with or without its legacy `listing_id` | `listing/<candidate_site_id>` | `candidate_site/<candidate_site_id>` | `listing` |
+| Listing, with or without a Property | `listing/<listing_id>` | The same | `listing` |
+| Property | `listing/<property_id>` | `property/<property_id>` | `listing` |
+
+A cross-tenant waiver therefore opens and closes exactly what it did before. A waiver
+written for `property` or `candidate_site` opens nothing. Records written before this
+change are not rewritten. To find an older Property or CandidateSite check, also search
+`listing/<id>` with that identifier.
+
+Two of the three routers also lost denials, because they wrote them inside the transaction
+that the refusal rolled back, or not at all. One wrapper, `_recorded_access` in
+`canonical_match_cases.py`, now holds them for every entry of both routers. Statuses, codes
+and business data are the same. Measured through the routes on isolated PostgreSQL with
+synthetic data, for a caller outside the scope and a caller without the role:
+
+| Entry | Denial records before | Now |
+|---|---|---|
+| Match case: read, create, receipt, property options | None, rolled back | One, against the Intake, Listing or Property that was refused |
+| `submitCanonicalIntake` | None, rolled back | One, as `create` on `listing_collection` |
+| `cancelCanonicalIntakeAuthorizationWait` | None, rolled back | One, against the Intake |
+| Source policy recheck, assisted entry completion, and the withdrawal of either | None, never written | One, against the Intake |
+| Any entry of both routers, when the caller's subject or tenant is not a UUID | None, never written | One, against `listing_collection`. The Intake in the path was never read, so it is not named |
+
+A refused command leaves only its denial. The allowed checks before it roll back with it.
+
+Known limits:
+
+- An allowed recheck, assisted entry completion or withdrawal still writes no access record.
+  Its command owner writes the business audit of the accepted command.
+- A caller who is not authenticated gets 401. The canonical identity router records it; the
+  other two do not.
+- An Intake or case in another tenant answers 404 on these routes, before any access check,
+  so it leaves no denial.
+- A CandidateSite has the region of its own Property, so a scope refusal normally stops at
+  the Property. Its own refusal was tested with the region withheld from the projection.
 
 | V1 command | Row whose source is checked |
 |---|---|

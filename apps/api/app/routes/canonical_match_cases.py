@@ -16,6 +16,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from apps.api.oday_api.security.dependencies import check_captured_principal, principal_from_headers
 from modules.listing.application.intake_authorization import (
     authorize_intake_action,
+    deferred_denials,
+    intake_access_denial,
     mask_intake,
     native_intake_authorization_resource,
 )
@@ -23,6 +25,7 @@ from modules.listing.application.intake_workflow_bootstrap import IntakeWorkflow
 from modules.listing.domain.identity_graph import IdentityConflictError, IdentityNotFoundError
 from shared.audit.backlog import AuditBacklogBlocked, AuditBacklogUnavailable, CanonicalAuditBacklog
 from shared.audit.errors import CanonicalAuditUnavailable
+from shared.auth import Action
 from shared.infrastructure.persistence.assisted_listing_intake import (
     AssistedIntakePersistenceConflict,
     AssistedIntakeSchemaError,
@@ -80,6 +83,37 @@ def _check_canonical_principal(request: Request, principal) -> None:
     except (ValueError, TypeError, AttributeError):
         raise HTTPException(403, "CANONICAL_ACTOR_AND_TENANT_REQUIRED") from None
     check_captured_principal(request, actor=actor, tenant=tenant, parse=UUID, error_prefix="CANONICAL")
+
+
+@contextmanager
+def _recorded_access(request: Request):
+    """Leave one denial for each refused request, once its transactions have ended.
+
+    Every access check of the request writes to ``canonical_access_audit``. A
+    command owner checks its caller again without an audit log, so a 403 that no
+    check recorded is recorded here, against the Intake of the path. Until the
+    caller and tenant are verified, no stored object is named.
+    """
+    with deferred_denials(getattr(request.app.state, "audit_log", None)) as audit:
+        request.state.canonical_access_audit = audit
+        request.state.canonical_principal = request.state.canonical_target = None
+        try:
+            yield
+        except HTTPException as exc:
+            principal = request.state.canonical_principal
+            if exc.status_code == 403 and not audit.denials and principal is not None:
+                audit.record(intake_access_denial(principal, Action.VIEW if request.method == "GET" else Action.UPDATE,
+                    request.state.canonical_target, reason=str(exc.detail),
+                    correlation_id=request.headers.get("x-correlation-id")))
+            raise
+
+
+def _concerns_verified_caller(request: Request, principal) -> None:
+    """Check the caller, then name the Intake of the path for a later refusal."""
+    request.state.canonical_principal = principal
+    _check_canonical_principal(request, principal)
+    if (intake_id := request.path_params.get("intake_id")) is not None:
+        request.state.canonical_target = {"intake_id": str(intake_id), "tenant_id": principal.tenant_id}
 
 
 class MatchEvidenceCandidate(BaseModel):
@@ -198,7 +232,7 @@ def create_canonical_match_case_router(store: Any) -> APIRouter:
         principal = principal_from_headers(request.headers)
         if not principal.authenticated:
             raise HTTPException(401, "principal not authenticated")
-        _check_canonical_principal(request, principal)
+        _concerns_verified_caller(request, principal)
         bundle = getattr(request.app.state, "persistence_bundle", None)
         if (bundle is None or getattr(bundle, "engine", None) is None
                 or getattr(bundle.engine, "dialect", None) != "postgresql"
@@ -215,7 +249,7 @@ def create_canonical_match_case_router(store: Any) -> APIRouter:
             resource=native_intake_authorization_resource(row, graph=repo.graph),
             risk_acknowledged=body.risk_acknowledged if body else False,
             risk_summary=body.reason if body else None,
-            audit_log=getattr(request.app.state, "audit_log", None),
+            audit_log=request.state.canonical_access_audit,
             correlation_id=request.headers.get("x-correlation-id"))
 
     def authorize_candidates(request, principal, repo, candidates):
@@ -250,7 +284,7 @@ def create_canonical_match_case_router(store: Any) -> APIRouter:
                 response_model=CanonicalMatchCasePropertyPage, responses=errors, openapi_extra=_CANONICAL_PRINCIPAL_PRECONDITIONS)
     def property_options(intake_id: UUID, request: Request, response: Response,
             cursor: UUID | None = None, page_size: int = Query(default=20, ge=1, le=25)) -> dict:
-        with _http_errors():
+        with _recorded_access(request), _http_errors():
             principal, repo = context(request)
             with repo.graph.transaction(principal.tenant_id):
                 parent = repo.graph._one("SELECT * FROM intake.intakes WHERE tenant_id=? AND intake_id=? AND deleted_at IS NULL",
@@ -275,7 +309,7 @@ def create_canonical_match_case_router(store: Any) -> APIRouter:
     @router.get("/intakes/{intake_id}/match-case", operation_id="getCanonicalMatchCase",
                 response_model=MatchCaseSummary, responses=errors, openapi_extra=_CANONICAL_PRINCIPAL_PRECONDITIONS)
     def select(intake_id: UUID, request: Request, response: Response) -> dict:
-        with _http_errors():
+        with _recorded_access(request), _http_errors():
             principal, repo = context(request)
             with repo.graph.transaction(principal.tenant_id):
                 parent = repo.graph._one("SELECT * FROM intake.intakes WHERE tenant_id=? AND intake_id=?",
@@ -301,7 +335,7 @@ def create_canonical_match_case_router(store: Any) -> APIRouter:
         key: Annotated[str, Header(alias="Idempotency-Key", min_length=16, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$")],
         if_match: Annotated[str, Header(alias="If-Match", pattern=r'^W/"[1-9][0-9]*"$')],
     ) -> dict:
-        with _http_errors():
+        with _recorded_access(request), _http_errors():
             principal, repo = context(request)
             tenant, actor = principal.tenant_id, principal.subject_id
             candidates = tuple(MatchCandidateEvidence(str(c.property_id), c.property_version, c.confidence,
@@ -355,7 +389,7 @@ def create_canonical_match_case_router(store: Any) -> APIRouter:
     def receipt(intake_id: UUID, request: Request, response: Response,
         key: Annotated[str, Header(alias="Idempotency-Key", min_length=16, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$")],
     ):
-        with _http_errors():
+        with _recorded_access(request), _http_errors():
             principal, repo = context(request)
             tenant = principal.tenant_id
             with repo.graph.transaction(tenant):

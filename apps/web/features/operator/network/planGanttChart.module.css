@@ -124,29 +124,29 @@
   border-radius: 3px;
 }
 
-/* Action Type Colors */
+/* Action Type Colors (WCAG AA >= 4.5:1 with #ffffff, including .actionMetaRow opacity 0.92) */
 .actionOpen {
-  background: #10b981;
+  background: #047857;
   color: #ffffff;
 }
 .actionKeep {
-  background: #3b82f6;
+  background: #1d4ed8;
   color: #ffffff;
 }
 .actionImprove {
-  background: #8b5cf6;
+  background: #6d28d9;
   color: #ffffff;
 }
 .actionMove {
-  background: #f59e0b;
+  background: #92400e;
   color: #ffffff;
 }
 .actionExit {
-  background: #ef4444;
+  background: #b91c1c;
   color: #ffffff;
 }
 .actionTransfer {
-  background: #06b6d4;
+  background: #0e7490;
   color: #ffffff;
 }
 
