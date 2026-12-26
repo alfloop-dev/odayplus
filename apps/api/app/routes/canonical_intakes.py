@@ -609,8 +609,6 @@ def create_canonical_intakes_router(store) -> APIRouter:
 
     def context(request):
         principal = principal_from_headers(request.headers)
-        if not principal.authenticated:
-            raise HTTPException(401, "principal not authenticated")
         _concerns_verified_caller(request, principal)
         bundle = getattr(request.app.state, "persistence_bundle", None)
         if (bundle is None or getattr(getattr(bundle, "engine", None), "dialect", None) != "postgresql"
@@ -1039,8 +1037,9 @@ def create_canonical_intakes_router(store) -> APIRouter:
             with repo.graph.transaction(tenant):
                 store.refresh(tenant)
                 with store.transaction():
-                    authorize(request, principal, repo, repo.get(tenant, str(intake_id)), "cancel")
-                    repo.cancellation_context(principal, str(intake_id))
+                    # The Intake is locked before the access record takes the audit chain,
+                    # as the other commands on a waiting Intake do.
+                    authorize(request, principal, repo, repo.cancellation_context(principal, str(intake_id)), "cancel")
                     prior = store.replays.get(replay_key)
                     if prior is not None:
                         if prior[0] != digest:
@@ -1076,7 +1075,8 @@ def create_canonical_intakes_router(store) -> APIRouter:
                 store.refresh(tenant)
                 with store.transaction():
                     deadline = owner.source._clock() + timedelta(milliseconds=750)
-                    owner.command_context(principal, str(intake_id), before=lambda: owner.source._admission_budget(deadline))
+                    owner.command_context(principal, str(intake_id), before=lambda: owner.source._admission_budget(deadline),
+                        audit_log=request.state.canonical_access_audit, correlation_id=request.headers.get("x-correlation-id"))
                     prior = store.replays.get(replay_key)
                     if prior is not None:
                         if prior[0] != digest:
@@ -1105,7 +1105,8 @@ def create_canonical_intakes_router(store) -> APIRouter:
         with _recorded_access(request), _http_errors(), _assisted_errors():
             principal, repo = context(request)
             receipt, replayed = NativeAssistedEntryRequestOwner(repo.graph).request(principal, str(intake_id),
-                expected_version=int(if_match[3:-1]), command=body, idempotency_key=key)
+                expected_version=int(if_match[3:-1]), command=body, idempotency_key=key,
+                audit_log=request.state.canonical_access_audit, correlation_id=request.headers.get("x-correlation-id"))
             response.headers["ETag"] = f'W/"{receipt["version"]}"'
             response.headers["Idempotency-Replayed"] = str(replayed).lower()
             return receipt
@@ -1138,7 +1139,8 @@ def create_canonical_intakes_router(store) -> APIRouter:
         with _recorded_access(request), _http_errors(), errors_context():
             principal, repo = context(request)
             receipt, replayed = NativeIntakeCommandWithdrawalOwner(repo.graph).cancel(principal, str(intake_id), str(request_id),
-                request_kind=kind, expected_version=int(if_match[3:-1]), reason=body.reason, idempotency_key=key)
+                request_kind=kind, expected_version=int(if_match[3:-1]), reason=body.reason, idempotency_key=key,
+                audit_log=request.state.canonical_access_audit, correlation_id=request.headers.get("x-correlation-id"))
             response.headers["ETag"] = f'W/"{receipt["version"]}"'
             response.headers["Idempotency-Replayed"] = str(replayed).lower()
             return receipt

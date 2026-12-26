@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -22,7 +23,7 @@ from modules.listing.application.native_intake_assisted_entry_request_proof impo
 )
 from modules.listing.application.native_intake_pending_commands import NativeIntakePendingCommands
 from shared.audit.errors import CanonicalAuditUnavailable
-from shared.auth import Role
+from shared.auth import Role, Scope
 from shared.jobs.queue import JobStatus
 from tests.integration.test_native_intake_assisted_entry_history_postgresql import (
     authority as authority,
@@ -798,3 +799,172 @@ def test_manual_source_revocation_is_rechecked_before_proposals_io_and_snapshot_
     assert state((start, waiting)) == before
     assert native_row(start, waiting["intake_id"])["processing_state"] == "AWAITING_ASSISTED_ENTRY"
     assert before["intake.source_snapshots"] == []
+
+
+# --- The access record of each native command ---
+#
+# The commands write to the real SQL audit log on the business engine, as the
+# production composition does. It is read back through a separate connection.
+
+NATIVE_COMMANDS = ["recheck", "assisted", "withdraw-recheck", "withdraw-assisted"]
+_ACCESS_ID = "synthetic-native-command-access"
+
+
+def _send(case, name, target, *, key="synthetic-access-command-0001", version=None, reason=None, intake_id=None):
+    """Send one native command. ``target`` is the pending request a withdrawal names."""
+    recheck, _, _, _, result, _ = case
+    kind = "source-policy-rechecks" if name.endswith("recheck") else "assisted-entry-completions"
+    path = f'/api/v1/canonical-intakes/{intake_id or result["intake_id"]}/{kind}'
+    body = {"reason": reason or "Exercise this synthetic native command"}
+    if name == "assisted":
+        body = {**BODY, **({"reason": reason} if reason else {})}
+    elif name.startswith("withdraw"):
+        path += f"/{target}/cancel"
+    return recheck[0][0][1][0].post(path, json=body, headers={"Idempotency-Key": key,
+        "If-Match": f'W/"{version or result["version"]}"', "x-correlation-id": _ACCESS_ID})
+
+
+@pytest.fixture
+def native_command(assisted, request):
+    """One command that is ready to be accepted, and the access records it leaves."""
+    from shared.infrastructure.persistence.audit_log import DurableAuditLog
+    from tests.integration.test_assisted_listing_identity import independent_canonical_graph
+    from tests.integration.test_network_listing_mutation_atomicity import ObservesDenials
+
+    name, (recheck, graph, ids, database, result, _) = request.param, assisted
+    client, caller, _ = recheck[0][0][1]
+    target = None
+    if name.startswith("withdraw"):
+        pending = _send(assisted, name.removeprefix("withdraw-"), None, key="synthetic-pending-request-0001")
+        assert pending.status_code == 202, pending.text
+        target = pending.json()["request_id"]
+    audit = client.app.state.audit_log = ObservesDenials(graph.engine)
+    with independent_canonical_graph(graph, database) as reopened:
+        reader = DurableAuditLog(reopened.engine)
+
+        def records():
+            return [event for event in reader.list_events(correlation_id=_ACCESS_ID)
+                    if event.event_type == "security.authorization"]
+
+        yield SimpleNamespace(name=name, ids=ids, other_audit=reader, caller=caller, client=client, graph=graph, database=database,
+            intake=f'intake/{result["intake_id"]}', version=result["version"], audit=audit, records=records,
+            send=lambda **options: _send(assisted, name, target, **options),
+            state=lambda: snapshot(assisted), verify=reader.verify_chain)
+
+
+every_command = pytest.mark.parametrize("native_command", NATIVE_COMMANDS, indirect=True)
+
+
+@every_command
+def test_each_allowed_attempt_keeps_one_access_record_and_a_conflict_keeps_none(native_command):
+    case, before = native_command, native_command.state()
+    stale = case.send(version=case.version + 1)
+    assert stale.status_code == 409, stale.text
+    # The allowed check rolled back with the command, so nothing claims an access that had no effect.
+    assert case.records() == [] and case.state() == before
+
+    accepted = case.send()
+    assert accepted.status_code in {200, 202} and accepted.headers["Idempotency-Replayed"] == "false", accepted.text
+    (record,) = case.records()
+    assert (record.outcome, record.action, record.resource) == ("allow", "update", case.intake)
+    assert record.actor == case.ids["actor"] and record.metadata["tenant_id"] == case.ids["tenant"]
+    after = case.state()
+    # One business audit and one event for the accepted command, and no further ones for its replay.
+    for table in ("audit.audit_events", "workflow.outbox_events"):
+        assert len(after[table]) == len(before[table]) + 1, table
+
+    replay = case.send()
+    assert replay.status_code == accepted.status_code and replay.json() == accepted.json(), replay.text
+    assert replay.headers["Idempotency-Replayed"] == "true" and case.state() == after
+    assert [(event.outcome, event.resource) for event in case.records()] == [("allow", case.intake)] * 2
+
+    changed = case.send(reason="A different synthetic command intent")
+    assert changed.status_code == 409, changed.text
+    assert len(case.records()) == 2 and case.state() == after
+    assert case.audit.open_transactions == [] and case.verify().ok
+
+
+@every_command
+@pytest.mark.parametrize("replay", [False, True])
+@pytest.mark.parametrize("cause", ["role", "sql_role", "module"])
+def test_a_refused_command_keeps_its_denial_and_no_rolled_back_allowance(native_command, cause, replay):
+    """The SQL account is checked after the verified caller was allowed."""
+    case, accepted = native_command, 0
+    if replay:
+        assert case.send().status_code in {200, 202}
+        accepted = len(case.records())
+        assert accepted == 1
+    if cause == "role":
+        case.caller["principal"] = replace(case.caller["principal"], roles=frozenset({Role.PRICING_MANAGER}))
+    else:
+        with case.database.connect() as connection:
+            connection.execute("DELETE FROM identity.account_roles WHERE account_id=%s" if cause == "sql_role" else
+                "UPDATE identity.account_scopes SET modules='[\"priceops\"]'::jsonb WHERE account_id=%s", (case.ids["actor"],))
+    before = case.state()
+    response = case.send()
+    assert response.status_code == 403, response.text
+    (denial,) = case.records()[accepted:]
+    assert (denial.outcome, denial.action, denial.resource) == ("deny", "update", case.intake)
+    assert denial.metadata["reason"] == response.json()["detail"] and denial.actor == case.ids["actor"]
+    assert case.audit.open_transactions == [False] and case.state() == before and case.verify().ok
+
+
+@every_command
+@pytest.mark.parametrize("fault", ["access", "event"])
+def test_an_audit_failure_refuses_the_command_and_leaves_no_access_record(native_command, monkeypatch, fault):
+    from tests.integration.test_canonical_intakes_postgresql import RejectsAccessRecords
+
+    case = native_command
+    if fault == "access":
+        case.client.app.state.audit_log = RejectsAccessRecords(case.graph.engine)
+    else:
+        def fail(*args, **kwargs):
+            raise CanonicalAuditUnavailable("Synthetic failure after the allowed check")
+        monkeypatch.setattr(type(case.graph), "_outbox", fail)
+    before = case.state()
+    response = case.send()
+    assert (response.status_code, response.json()["detail"]) == (503, "CANONICAL_AUDIT_UNAVAILABLE")
+    assert case.records() == [] and case.state() == before
+
+
+@every_command
+def test_anonymous_and_foreign_callers_learn_nothing_and_name_nothing(native_command):
+    case, principal, before = native_command, native_command.caller["principal"], native_command.state()
+    case.caller["principal"] = replace(principal, authenticated=False)
+    anonymous = case.send()
+    assert (anonymous.status_code, anonymous.json()) == (401, {"detail": "principal not authenticated"})
+    (denial,) = case.records()
+    # Neither the claimed account and tenant nor the unread Intake of the path is recorded.
+    assert (denial.outcome, denial.actor, denial.resource) == ("deny", "anonymous", "listing_collection")
+    assert not {case.ids["actor"], case.ids["tenant"], case.intake.split("/")[1]} & set(
+        json.dumps(denial.to_dict()).replace("/", '"').split('"'))
+
+    case.caller["principal"] = replace(principal, scope=Scope(tenant_id=str(uuid4())))
+    foreign, missing = case.send(), case.send(intake_id=str(uuid4()))
+    assert foreign.status_code == missing.status_code == 404 and foreign.json() == missing.json(), foreign.text
+    assert len(case.records()) == 1 and case.state() == before
+
+
+@every_command
+def test_a_command_waiting_for_its_intake_does_not_hold_the_audit_chain(native_command):
+    from tests.integration.test_canonical_intakes_postgresql import chain_is_free_while_waiting_for
+
+    case = native_command
+    free, response = chain_is_free_while_waiting_for(case.database, "intake.intakes",
+        "intake_id", case.intake.split("/")[1], case.send)
+    # The wait can exhaust the 750 ms command budget; that is a conflict, never a deadlock.
+    assert free and response.status_code in {200, 202, 409}, response.text
+
+
+@every_command
+def test_a_command_that_loses_the_audit_chain_race_can_be_sent_again(native_command):
+    from tests.integration.test_canonical_intakes_postgresql import LosesTheChainRace
+
+    case, before = native_command, native_command.state()
+    case.client.app.state.audit_log = LosesTheChainRace(case.graph.engine, case.other_audit)
+    lost = case.send()
+    assert lost.status_code == 409, lost.text
+    assert case.records() == [] and case.state() == before
+    case.client.app.state.audit_log = case.audit
+    assert case.send().status_code in {200, 202}
+    assert len(case.records()) == 1 and case.verify().ok

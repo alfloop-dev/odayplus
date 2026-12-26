@@ -95,18 +95,21 @@ class NativeAssistedEntryRequestOwner:
         before()
         return request_receipt(event)
 
-    def context(self, principal, intake_id, command, before):
+    def context(self, principal, intake_id, command, before, *, audit_log=None, correlation_id=None):
+        """Lock the Intake before the first check, whose record takes the audit chain."""
         before()
         intake = self.graph._one("SELECT * FROM intake.intakes WHERE tenant_id=? AND intake_id=? "
             "AND deleted_at IS NULL FOR UPDATE", (principal.tenant_id, native_intake_uuid(intake_id)))
         authorize_intake_action(principal, "correct", resource={**intake, "submitter": intake["submitter_subject_id"]},
-            is_identity_affecting=True, risk_summary=command.risk_summary, risk_acknowledged=command.risk_acknowledged)
+            is_identity_affecting=True, risk_summary=command.risk_summary, risk_acknowledged=command.risk_acknowledged,
+            audit_log=audit_log, correlation_id=correlation_id)
         current = current_native_assisted_principal(self.engine, principal.subject_id, intake,
             risk_summary=command.risk_summary, risk_acknowledged=command.risk_acknowledged, before=before)
         human_transition_role(current)
         return intake, current
 
-    def request(self, principal, intake_id, *, expected_version, command, idempotency_key):
+    def request(self, principal, intake_id, *, expected_version, command, idempotency_key,
+                audit_log=None, correlation_id=None):
         if (type(expected_version) is not int or expected_version < 1
                 or not isinstance(command, NativeAssistedEntryCommand)
                 or not isinstance(idempotency_key, str) or not _KEY.fullmatch(idempotency_key)):
@@ -115,7 +118,8 @@ class NativeAssistedEntryRequestOwner:
         request_id = self._request_id(tenant, actor, intake_id, idempotency_key)
         with self.graph.transaction(tenant):
             before = NativeIntakeCommandBudget(self.source.source)
-            intake, current = self.context(principal, intake_id, command, before)
+            intake, current = self.context(principal, intake_id, command, before,
+                audit_log=audit_log, correlation_id=correlation_id)
             policy = native_intake_assisted_entry_policy(tenant)
             # Validate availability without enqueueing a job or retaining an
             # execution token. Negative withdrawal never calls this path.

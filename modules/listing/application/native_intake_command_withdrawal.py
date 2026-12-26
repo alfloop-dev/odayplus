@@ -49,7 +49,8 @@ class NativeIntakeCommandWithdrawalOwner:
         self.source = NativeIntakeSourcePolicyOwner(graph)
         self.pending = NativeIntakePendingCommands(graph)
 
-    def cancel(self, principal, intake_id, request_id, *, request_kind, expected_version, reason, idempotency_key):
+    def cancel(self, principal, intake_id, request_id, *, request_kind, expected_version, reason, idempotency_key,
+               audit_log=None, correlation_id=None):
         if (request_kind not in LANES or type(expected_version) is not int or expected_version < 1
                 or not isinstance(reason, str) or not 3 <= len(reason.strip()) <= 4000):
             raise ValueError("NATIVE_COMMAND_WITHDRAWAL_INTENT_REQUIRED")
@@ -69,7 +70,9 @@ class NativeIntakeCommandWithdrawalOwner:
             intake = self.graph._one("SELECT * FROM intake.intakes WHERE tenant_id=? AND intake_id=? "
                 "AND deleted_at IS NULL FOR UPDATE", (tenant, intake_id))
             action = "cancel" if request_kind == "ASSISTED_ENTRY" else "recheck_source_policy"
-            authorize_intake_action(principal, action, resource={**intake, "submitter": intake["submitter_subject_id"]})
+            # Its record takes the audit chain, so the Intake lock comes first.
+            authorize_intake_action(principal, action, resource={**intake, "submitter": intake["submitter_subject_id"]},
+                audit_log=audit_log, correlation_id=correlation_id)
             current = current_native_command_withdrawal_principal(self.engine, actor, intake,
                 request_kind=request_kind, before=before)
             original = self.pending.original(tenant, intake_id, request_id, request_kind, before)
