@@ -811,7 +811,7 @@ change are not rewritten. To find an older Property or CandidateSite check, also
 
 Two of the three routers also lost denials, because they wrote them inside the transaction
 that the refusal rolled back, or not at all. One wrapper, `_recorded_access` in
-`canonical_match_cases.py`, now holds them for every entry of both routers. Statuses, codes
+`canonical_match_cases.py`, now holds them for every entry of all three routers. Statuses, codes
 and business data are the same. Measured through the routes on isolated PostgreSQL with
 synthetic data, for a caller outside the scope and a caller without the role:
 
@@ -825,14 +825,63 @@ synthetic data, for a caller outside the scope and a caller without the role:
 
 A refused command leaves only its denial. The allowed checks before it roll back with it.
 
+Every access check of the three routers, and where it runs. "In" means inside the entry's own
+SQL transaction, so the allowed record commits or rolls back with it:
+
+| Entry | Recorded checks, in order | Position |
+|---|---|---|
+| Intake list | The collection; each returned Intake | Before; in |
+| Intake detail | The Intake; its resolved Listing; that Listing's Property | In |
+| Processing evidence, processing history, parser fields, assisted entry receipt | The Intake | In |
+| Submission receipt | The collection; the Intake that the receipt names | In |
+| Submit | A create on the collection; a replay also checks the stored Intake | In |
+| Cancel an authorization wait | The Intake | In, after its row lock |
+| Source policy recheck, assisted entry completion, withdrawal of either | The Intake | In, after its row lock |
+| Property options | The Intake; each offered Property | In |
+| Match case read, create and receipt | The Intake; each candidate Listing and Property. A receipt that is not observed checks only the Intake | In, after the case and Intake locks |
+| Identity planning, propose, review, decision, proposal and review receipts | The Intake; each Property, Listing and CandidateSite of the plan. The proposal receipt checks the Intake twice | In, after the case and Intake locks. The decision read and the review receipt take none |
+| Identity job read and cancellation | The Intake | In. The cancellation locks the job, case and Intake first |
+
+A recheck, an assisted entry completion and a withdrawal check the caller twice: the verified
+caller of the request, then the current SQL account. Only the first writes an allowed record,
+so an attempt leaves one. If the second refuses, the allowed record rolls back and one denial
+remains. Measured through the routes on isolated PostgreSQL with synthetic accounts, for the
+recheck, the completion and both withdrawals:
+
+| Attempt | Before | Now |
+|---|---|---|
+| Accepted | No access record | One `update` on `intake/<intake_id>`, with one business audit and one event |
+| Same key and content again | No access record | One more access record. No business audit, event or other row changes |
+| Same key, other content; or a stale version | 409, no access record | The same |
+| Refused by the role, or by the SQL account after the first check | One denial | The same, and no allowed record |
+| A failure after the check | 503, no change | The same, and no allowed record |
+
+These answers now hold for every entry of the three routers:
+
+| Case | Answer | Record |
+|---|---|---|
+| The router receives a caller that is not authenticated | 401, with the same code as before | One denial for `anonymous` on `listing_collection`. The claimed account and tenant, and the unread resource of the path, are not named. The identity router used to name all three; the other two recorded nothing |
+| The subject or tenant is not a UUID | 403 | One denial on `listing_collection` |
+| The Intake, case or decision is in another tenant, or does not exist | 404, the same answer for both | None. Whether the row exists elsewhere is not established |
+| The access record cannot be written | 503 `CANONICAL_AUDIT_UNAVAILABLE`, no change. Before, Intake and case entries answered 500 | None |
+| The app is composed without any audit log | Unchanged: the identity router answers 503 `CANONICAL_IDENTITY_AUTH_AUDIT_UNAVAILABLE`; the Intake and case routers carry on without a record. `main.py` always composes one, so this only concerns a test or a new composition | None |
+| Another request appended to the audit chain at the same time | 409, and the caller can repeat it. The identity router used to answer 503 | None |
+
+**Lock the rows first, then take the audit chain.** An access record holds the chain until the
+transaction ends. All native commands lock the case, then the Intake, then write the first
+record. Three case entries and the cancellation of an authorization wait took the chain first,
+so two API instances could deadlock with a command that held the row. They now lock first, in
+`_case_parent` and `cancellation_context`. A match case receipt that is not observed locks
+nothing, so it answers while its command is still open. These entries read no write flag; an
+entry that reads a flag must still do so before its first record.
+
 Known limits:
 
-- An allowed recheck, assisted entry completion or withdrawal still writes no access record.
-  Its command owner writes the business audit of the accepted command.
-- A caller who is not authenticated gets 401. The canonical identity router records it; the
-  other two do not.
-- An Intake or case in another tenant answers 404 on these routes, before any access check,
-  so it leaves no denial.
+- When an `AuthenticationBoundary` is active, it rejects a bad or missing credential before the
+  router has a caller. That 401 belongs to the boundary's own authentication audit, and leaves
+  no access record here.
+- A recheck, completion or withdrawal must finish in 750 ms, which now includes waiting for the
+  audit chain. A busy chain can therefore cause a 409. The same key can be sent again.
 - A CandidateSite has the region of its own Property, so a scope refusal normally stops at
   the Property. Its own refusal was tested with the region withheld from the projection.
 
