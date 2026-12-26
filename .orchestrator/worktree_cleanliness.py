@@ -220,21 +220,183 @@ def _git_flag(cwd: Path, key: str) -> str | None:
     return proc.stdout.decode("ascii", "replace").strip()
 
 
-def _sparse_patterns(cwd: Path) -> list[str] | None:
-    located = _git_metadata(cwd, "rev-parse", "--git-path", "info/sparse-checkout")
-    if located is None or located.returncode != 0:
+_MAX_SPARSE_PATTERNS_BYTES = 1 << 20
+
+
+def _raw_git_path(cwd: Path, proc: subprocess.CompletedProcess[bytes] | None) -> Path | None:
+    """Normalize a Git-reported path relative to ``cwd`` without resolving symlinks."""
+    if proc is None or proc.returncode != 0:
         return None
-    path = Path(os.fsdecode(located.stdout.strip()))
+    raw = os.fsdecode(proc.stdout.rstrip(b"\r\n"))
+    if not raw:
+        return None
+    path = Path(raw)
     if not path.is_absolute():
         path = cwd / path
-    try:
-        # Git ignores empty lines, including the leading newline added by actions/checkout.
-        # Keep every character of nonempty patterns, including embedded spaces.
-        return [line for line in path.read_text(encoding="utf-8").split("\n") if line]
-    except FileNotFoundError:
-        return []
-    except (OSError, UnicodeDecodeError):
+    return Path(os.path.normpath(str(path)))
+
+
+def _sparse_patterns(
+    cwd: Path,
+    *,
+    prefixes: Iterable[str] | None = None,
+    frozen_paths: tuple[str, ...] = (),
+) -> list[str] | None:
+    """Read ``info/sparse-checkout`` safely using ``dir_fd`` and ``O_NOFOLLOW`` checks.
+
+    Validates repository link metadata, path structure, non-protected directory
+    location, and regular single-link file metadata before opening or reading a
+    byte. Returns ``[]`` only when ``info`` or ``info/sparse-checkout`` is
+    genuinely absent, and ``None`` for any unsafe or unreadable metadata.
+    """
+    cwd_abs = Path(os.path.abspath(cwd))
+    toplevel = _raw_git_path(cwd_abs, _git_metadata(cwd_abs, "rev-parse", "--show-toplevel"))
+    common_dir = _raw_git_path(cwd_abs, _git_metadata(cwd_abs, "rev-parse", "--git-common-dir"))
+    git_dir = _raw_git_path(cwd_abs, _git_metadata(cwd_abs, "rev-parse", "--git-dir"))
+    sparse_path = _raw_git_path(cwd_abs, _git_metadata(cwd_abs, "rev-parse", "--git-path", "info/sparse-checkout"))
+    if toplevel is None or common_dir is None or git_dir is None or sparse_path is None:
         return None
+    try:
+        dot_git = (toplevel / ".git").lstat()
+    except FileNotFoundError:
+        if not os.environ.get("GIT_DIR"):
+            return None
+    except OSError:
+        return None
+    else:
+        if stat.S_ISLNK(dot_git.st_mode):
+            return None
+        if stat.S_ISREG(dot_git.st_mode):
+            if dot_git.st_nlink != 1:
+                return None
+        elif not stat.S_ISDIR(dot_git.st_mode):
+            return None
+    try:
+        rel_git = git_dir.relative_to(common_dir)
+    except ValueError:
+        return None
+    if rel_git.parts and not (
+        len(rel_git.parts) == 2
+        and rel_git.parts[0] == "worktrees"
+        and rel_git.parts[1] not in {"", ".", ".."}
+    ):
+        return None
+    try:
+        rel_sparse = sparse_path.relative_to(git_dir)
+    except ValueError:
+        return None
+    if rel_sparse.parts != ("info", "sparse-checkout"):
+        return None
+    try:
+        real_common = Path(os.path.realpath(common_dir))
+    except (OSError, RuntimeError, ValueError):
+        return None
+    parts = real_common.parts[1:]
+    if any(
+        in_protected_body_domain("/".join(parts[i:]), prefixes, frozen_paths=frozen_paths)
+        for i in range(len(parts))
+    ):
+        return None
+    try:
+        common_stat = os.lstat(common_dir)
+    except OSError:
+        return None
+    if stat.S_ISLNK(common_stat.st_mode) or not stat.S_ISDIR(common_stat.st_mode):
+        return None
+    try:
+        dir_fd = os.open(common_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        try:
+            root_stat = os.fstat(dir_fd)
+        except OSError:
+            return None
+        if not stat.S_ISDIR(root_stat.st_mode) or (root_stat.st_dev, root_stat.st_ino) != (
+            common_stat.st_dev,
+            common_stat.st_ino,
+        ):
+            return None
+        for part in (*rel_git.parts, "info"):
+            try:
+                part_stat = os.lstat(part, dir_fd=dir_fd)
+            except FileNotFoundError:
+                return [] if part == "info" else None
+            except OSError:
+                return None
+            if stat.S_ISLNK(part_stat.st_mode) or not stat.S_ISDIR(part_stat.st_mode):
+                return None
+            try:
+                next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+            except OSError:
+                return None
+            try:
+                next_stat = os.fstat(next_fd)
+            except OSError:
+                os.close(next_fd)
+                return None
+            if not stat.S_ISDIR(next_stat.st_mode) or (next_stat.st_dev, next_stat.st_ino) != (
+                part_stat.st_dev,
+                part_stat.st_ino,
+            ):
+                os.close(next_fd)
+                return None
+            os.close(dir_fd)
+            dir_fd = next_fd
+        try:
+            pre = os.lstat("sparse-checkout", dir_fd=dir_fd)
+        except FileNotFoundError:
+            return []
+        except OSError:
+            return None
+        if (
+            stat.S_ISLNK(pre.st_mode)
+            or not stat.S_ISREG(pre.st_mode)
+            or pre.st_nlink != 1
+            or pre.st_size > _MAX_SPARSE_PATTERNS_BYTES
+        ):
+            return None
+        try:
+            fd = os.open("sparse-checkout", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+        except OSError:
+            return None
+        try:
+            try:
+                post = os.fstat(fd)
+            except OSError:
+                return None
+            if (
+                not stat.S_ISREG(post.st_mode)
+                or post.st_nlink != 1
+                or (post.st_dev, post.st_ino) != (pre.st_dev, pre.st_ino)
+                or post.st_size > _MAX_SPARSE_PATTERNS_BYTES
+            ):
+                return None
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                try:
+                    chunk = os.read(fd, 65536)
+                except OSError:
+                    return None
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > _MAX_SPARSE_PATTERNS_BYTES:
+                    return None
+                chunks.append(chunk)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dir_fd)
+    try:
+        text = b"".join(chunks).decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    # Git ignores empty lines, including the leading newline added by actions/checkout.
+    # Keep every character of nonempty patterns, including embedded spaces.
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    return [line for line in normalized.split("\n") if line]
 
 
 def install_protected_body_sparse(
@@ -269,10 +431,17 @@ def install_protected_body_sparse(
     return None
 
 
-#: The one checkout refusal a lease may answer by rebuilding the checkout
+#: The sparse exclusion refusals a lease may answer by rebuilding the checkout
 #: (``drifted_checkout_loss_refusal``): the sparse patterns no longer equal the
-#: domain's, so nothing here can be trusted to keep a body out of the next read.
+#: domain's, or sparse checkout itself was disabled while all required sparse
+#: and worktree metadata remains readable, cone mode is off, and every
+#: protected body is still absent.
 SPARSE_PATTERN_DRIFT = "protected_body_not_excluded: sparse patterns differ from the protected body domain"
+SPARSE_CHECKOUT_DISABLED = "protected_body_not_excluded: sparse checkout is not enabled"
+REBUILDABLE_SPARSE_REFUSALS: frozenset[str] = frozenset({
+    SPARSE_PATTERN_DRIFT,
+    SPARSE_CHECKOUT_DISABLED,
+})
 
 
 def protected_body_checkout_refusal(
@@ -293,7 +462,11 @@ def protected_body_checkout_refusal(
     skip-worktree and absent from disk.  Untracked names are listed without any
     exclude file, because status would open a ``.gitignore`` inside the domain;
     any untracked domain entry refuses, whatever its kind.  An unreadable
-    answer refuses; it is never read as "nothing there".
+    answer refuses; it is never read as "nothing there".  When
+    ``core.sparseCheckout`` is not ``true``, the remaining sparse metadata and
+    all protected-body checks still run so ``SPARSE_CHECKOUT_DISABLED`` is only
+    returned when cone mode is off, required metadata is readable, and every
+    protected body is absent.
 
     ``target`` is a commit about to be checked out or merged here.  Its domain
     entries, read from tree objects only, need the same exclusion already in
@@ -331,29 +504,46 @@ def protected_body_checkout_refusal(
         incoming = protected_body_tree_entries(root, target, prefixes, frozen_paths=frozen_paths)
         if incoming is None:
             return "unreadable_metadata: target tree"
+    sparse_disabled = False
     if indexed or tracked or incoming or require_sparse:
-        if _git_flag(root, "core.sparseCheckout") != "true":
-            return "protected_body_not_excluded: sparse checkout is not enabled"
-        if _git_flag(root, "core.sparseCheckoutCone") != "false":
+        sparse_enabled = _git_flag(root, "core.sparseCheckout")
+        if sparse_enabled is None:
+            return "unreadable_metadata: core.sparseCheckout"
+        sparse_disabled = sparse_enabled != "true"
+        sparse_cone = _git_flag(root, "core.sparseCheckoutCone")
+        if sparse_cone is None:
+            return "unreadable_metadata: core.sparseCheckoutCone"
+        if sparse_cone != "false":
             return "protected_body_not_excluded: sparse checkout is in cone mode"
-        patterns = _sparse_patterns(root)
+        patterns = _sparse_patterns(root, prefixes=prefixes, frozen_paths=frozen_paths)
         if patterns is None:
             return "unreadable_metadata: sparse patterns"
-        if patterns != list(protected_body_sparse_patterns(prefixes, frozen_paths=frozen_paths)):
+        if not sparse_disabled and patterns != list(protected_body_sparse_patterns(prefixes, frozen_paths=frozen_paths)):
             return SPARSE_PATTERN_DRIFT
+    body_refusal: str | None = None
     for path in sorted(set(indexed) | set(tracked)):
         stages = indexed.get(path, [])
         if not stages:
-            return f"protected_body_drift: {path} is in HEAD but not in the index"
+            if body_refusal is None:
+                body_refusal = f"protected_body_drift: {path} is in HEAD but not in the index"
+            continue
         if len(stages) != 1 or stages[0][3] != "0":
-            return f"protected_body_drift: {path} is unmerged in the index"
+            if body_refusal is None:
+                body_refusal = f"protected_body_drift: {path} is unmerged in the index"
+            continue
         tag, mode, object_id, _stage = stages[0]
         if path not in tracked:
-            return f"protected_body_drift: {path} is in the index but not in HEAD"
+            if body_refusal is None:
+                body_refusal = f"protected_body_drift: {path} is in the index but not in HEAD"
+            continue
         if (mode, object_id) != tracked[path]:
-            return f"protected_body_drift: {path} differs between HEAD and the index"
+            if body_refusal is None:
+                body_refusal = f"protected_body_drift: {path} differs between HEAD and the index"
+            continue
         if tag != "S":
-            return f"protected_body_materialized: {path} is not skip-worktree ({tag})"
+            if body_refusal is None:
+                body_refusal = f"protected_body_materialized: {path} is not skip-worktree ({tag})"
+            continue
         for candidate in [*_ancestors(path), path]:
             try:
                 metadata = (root / candidate).lstat()
@@ -362,19 +552,30 @@ def protected_body_checkout_refusal(
             except OSError:
                 return f"unreadable_metadata: worktree {candidate}"
             if candidate == path:
-                return f"protected_body_present: {path}"
+                if body_refusal is None:
+                    body_refusal = f"protected_body_present: {path}"
+                break
             if stat.S_ISLNK(metadata.st_mode):
-                return f"protected_body_present: {candidate} is a symlink above {path}"
+                if body_refusal is None:
+                    body_refusal = f"protected_body_present: {candidate} is a symlink above {path}"
+                break
             if not stat.S_ISDIR(metadata.st_mode):
                 break
     # No --exclude-standard: Git then opens no .gitignore while it lists.
     untracked = _git_metadata(root, "ls-files", "-z", "--others")
-    if untracked is None or untracked.returncode != 0:
+    # Git only warns about a directory it cannot list, so stderr is an unread answer.
+    if untracked is None or untracked.returncode != 0 or untracked.stderr:
         return "unreadable_metadata: untracked entries"
-    for record in untracked.stdout.split(b"\0"):
-        path = os.fsdecode(record)
-        if record and in_protected_body_domain(path, prefixes, frozen_paths=frozen_paths):
-            return f"protected_body_present: {path} is untracked domain content"
+    if body_refusal is None:
+        for record in untracked.stdout.split(b"\0"):
+            path = os.fsdecode(record)
+            if record and in_protected_body_domain(path, prefixes, frozen_paths=frozen_paths):
+                body_refusal = f"protected_body_present: {path} is untracked domain content"
+                break
+    if body_refusal is not None:
+        return f"{SPARSE_CHECKOUT_DISABLED}; {body_refusal}" if sparse_disabled else body_refusal
+    if sparse_disabled:
+        return SPARSE_CHECKOUT_DISABLED
     return None
 
 
@@ -651,8 +852,10 @@ def drifted_checkout_loss_refusal(
 ) -> DriftedCheckoutProof:
     """Why replacing this checkout could lose work, or the HEAD it may be replaced at.
 
-    Asked only of a checkout refused with ``SPARSE_PATTERN_DRIFT``: its sparse
-    patterns are no longer the domain's, so status, diff and every other
+    Asked only of a checkout refused with one of ``REBUILDABLE_SPARSE_REFUSALS``
+    (``SPARSE_PATTERN_DRIFT`` or ``SPARSE_CHECKOUT_DISABLED``): its sparse
+    exclusion is no longer active or no longer matches the domain's, so status,
+    diff and every other
     reader that may hash a working file stay off it.  Everything here is
     metadata -- refs, the index with its recorded ``lstat`` data, tree
     objects, untracked names and the ignore rules outside every protected

@@ -34,6 +34,8 @@ from task_archive import archive_task_path, load_archived_task
 from worktree_cleanliness import (
     ProtectedPathPolicyError,
     WorktreeInspection,
+    REBUILDABLE_SPARSE_REFUSALS,
+    SPARSE_CHECKOUT_DISABLED,
     SPARSE_PATTERN_DRIFT,
     DriftedCheckoutProof,
     context_path_protection_error,
@@ -3874,9 +3876,21 @@ def _new_worktree_lease_refusal(
     )
 
 
-#: How a reused checkout's refresh reports sparse-pattern drift: the one
-#: refusal ``_rebuild_drifted_worker_worktree`` may answer.
+#: How a reused checkout's refresh reports rebuildable sparse-exclusion
+#: failures: the refusals ``_rebuild_drifted_worker_worktree`` may answer.
 _SPARSE_DRIFT_REFUSAL = f"protected_metadata_refused: {SPARSE_PATTERN_DRIFT}"
+_SPARSE_DISABLED_REFUSAL = f"protected_metadata_refused: {SPARSE_CHECKOUT_DISABLED}"
+#: How a lease reports a checkout an interrupted rebuild left aside, still attached.
+_INTERRUPTED_REBUILD = "interrupted_drift_rebuild: the checkout was moved aside and is still attached"
+_REBUILDABLE_LEASE_REFUSALS: frozenset[str] = frozenset({
+    *(f"protected_metadata_refused: {reason}" for reason in REBUILDABLE_SPARSE_REFUSALS),
+    _INTERRUPTED_REBUILD,
+})
+
+
+def _is_rebuildable_lease_refusal(refusal: str | None) -> bool:
+    """Single classifier shared by read-only preflight and actual workspace leasing."""
+    return refusal in _REBUILDABLE_LEASE_REFUSALS
 
 
 def _processes_in_worktree(worktree_path: Path) -> tuple[str | None, str | None]:
@@ -3902,7 +3916,7 @@ def _processes_in_worktree(worktree_path: Path) -> tuple[str | None, str | None]
 def _drift_rebuild_refusal(
     config: dict[str, Any], state: dict[str, Any], target: WorkerLeaseTarget, worktree_path: Path, materialized_paths
 ) -> DriftedCheckoutProof:
-    """Why a checkout refused for sparse-pattern drift may not be rebuilt, else its HEAD.
+    """Why a checkout refused for drifted or disabled sparse exclusion may not be rebuilt, else its HEAD.
 
     Rebuilding replaces the checkout, so it is allowed only for this task's own
     managed checkout -- registered exactly at the task's path under the
@@ -3967,6 +3981,10 @@ def _drift_rebuild_refusal(
         )
         if not verdict.ok:
             return DriftedCheckoutProof(f"rebuild_refused: {verdict.reason}: {verdict.detail}")
+    frozen_paths = target.protected_paths if target.frozen_base is not None else ()
+    body_refusal = protected_body_checkout_refusal(path, frozen_paths=frozen_paths)
+    if body_refusal is not None and body_refusal not in REBUILDABLE_SPARSE_REFUSALS:
+        return DriftedCheckoutProof(f"rebuild_refused: {body_refusal}")
     lease = ((state.get("worker_worktrees") or {}).get("leases") or {}).get(target.workspace_task_id)
     lease = lease if isinstance(lease, dict) else {}
     records = lease.get("materialized_file_metadata")
@@ -3982,7 +4000,7 @@ def _drift_rebuild_refusal(
         },
         generated={"AI_COLLABORATION_GUIDE.md": _generated_collaboration_guide({}).encode("utf-8")},
         protected_paths=target.protected_paths,
-        frozen_paths=target.protected_paths if target.frozen_base is not None else (),
+        frozen_paths=frozen_paths,
     )
     if proof.refusal or not proof.head:
         return DriftedCheckoutProof(proof.refusal or "rebuild_refused: unverifiable HEAD")
@@ -3997,9 +4015,6 @@ def _drift_rebuild_refusal(
 
 #: No task's checkout can be named like this: ``_task_id_slug`` yields neither character.
 _RETAINED_MARK = ".retained_"
-
-#: How a lease reports a checkout an interrupted rebuild left aside, still attached.
-_INTERRUPTED_REBUILD = "interrupted_drift_rebuild: the checkout was moved aside and is still attached"
 
 
 def _retained_worktree_path(path: Path) -> Path:
@@ -4497,7 +4512,7 @@ def _worker_workspace_lease_refusal(
     refusal = (
         _INTERRUPTED_REBUILD if aside else _reused_worktree_lease_refusal(target, existing, base.sha, materialized_paths)
     )
-    if refusal in {_SPARSE_DRIFT_REFUSAL, _INTERRUPTED_REBUILD}:
+    if _is_rebuildable_lease_refusal(refusal):
         rebuild_refusal = _drift_rebuild_preflight(
             config, state, target, existing, base.sha, materialized_paths
         ).refusal
@@ -4769,9 +4784,9 @@ def _lease_worker_workspace(
         # A checkout a stopped rebuild left aside is never refreshed or leased
         # where it is: the rebuild it was part of is finished first.
         refresh_ok, refresh_status = (False, _INTERRUPTED_REBUILD) if aside else _refresh_existing()
-        if not refresh_ok and refresh_status in {_SPARSE_DRIFT_REFUSAL, _INTERRUPTED_REBUILD}:
-            # Drifted sparse patterns are never repaired in place; a checkout
-            # proven to hold nothing but its pushed branch tip is rebuilt.
+        if not refresh_ok and _is_rebuildable_lease_refusal(refresh_status):
+            # Drifted or disabled sparse exclusion is never repaired in place;
+            # a checkout proven to hold nothing but its pushed branch tip is rebuilt.
             rebuilt, rebuild_status, rebuild_details = _rebuild_drifted_worker_worktree(
                 config, state, target, worktree_path, base.sha, materialized_paths, registered=registered
             )

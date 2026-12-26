@@ -2,7 +2,9 @@
 from __future__ import annotations
 # ruff: noqa: I001
 
+import contextlib
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -409,6 +411,10 @@ class ProtectedBodyDomainTests(SyntheticBodyDomain, unittest.TestCase):
         self.assertIn("sparse checkout is not enabled", inspection.detail)
         self.assertFalse(inspection.handoff_clean)
         self.assertFalse([command for command in commands if "status" in command])
+        refusal = wc.protected_body_checkout_refusal(self.seed)
+        self.assertIsNotNone(refusal)
+        self.assertIn("sparse checkout is not enabled", refusal)
+        self.assertNotIn(refusal, wc.REBUILDABLE_SPARSE_REFUSALS)
 
     def test_every_weakened_exclusion_refuses(self) -> None:
         def patterns_replaced(worktree: Path) -> None:
@@ -427,16 +433,17 @@ class ProtectedBodyDomainTests(SyntheticBodyDomain, unittest.TestCase):
             (worktree / "archive/untracked/guarded/zone").symlink_to(outside, target_is_directory=True)
 
         cases = {
-            "sparse off": (lambda w: git(w, "config", "--worktree", "core.sparseCheckout", "false"), "not enabled"),
-            "cone on": (lambda w: git(w, "config", "--worktree", "core.sparseCheckoutCone", "true"), "cone mode"),
-            "patterns replaced": (patterns_replaced, "patterns differ"),
-            "skip-worktree cleared": (unflagged, "not skip-worktree"),
+            "sparse off": (lambda w: git(w, "config", "--worktree", "core.sparseCheckout", "false"), wc.SPARSE_CHECKOUT_DISABLED, True),
+            "cone on": (lambda w: git(w, "config", "--worktree", "core.sparseCheckoutCone", "true"), "cone mode", False),
+            "patterns replaced": (patterns_replaced, wc.SPARSE_PATTERN_DRIFT, True),
+            "skip-worktree cleared": (unflagged, "not skip-worktree", False),
             # Git itself clears skip-worktree from a present file when it loads
             # the index, so a recreated body is seen either way.
-            "body recreated": (recreated, f"{NESTED_COPY} is not skip-worktree"),
-            "ancestor alias": (aliased, "symlink above"),
+            "body recreated": (recreated, f"{NESTED_COPY} is not skip-worktree", False),
+            "ancestor alias": (aliased, "symlink above", False),
         }
-        for label, (damage, reason) in cases.items():
+        self.assertEqual(wc.REBUILDABLE_SPARSE_REFUSALS, frozenset({wc.SPARSE_PATTERN_DRIFT, wc.SPARSE_CHECKOUT_DISABLED}))
+        for label, (damage, reason, rebuildable) in cases.items():
             with self.subTest(label=label):
                 if self.worktree.exists():
                     git(self.seed, "worktree", "remove", "--force", str(self.worktree))
@@ -446,7 +453,287 @@ class ProtectedBodyDomainTests(SyntheticBodyDomain, unittest.TestCase):
                 refusal = wc.protected_body_checkout_refusal(worktree)
                 self.assertIsNotNone(refusal)
                 self.assertIn(reason, refusal)
+                self.assertEqual(refusal in wc.REBUILDABLE_SPARSE_REFUSALS, rebuildable)
                 self.assertEqual(inspect_worktree(worktree).kind, "protected_metadata_refused")
+
+    def test_unreadable_sparse_config_flags_fail_closed_and_are_not_rebuildable(self) -> None:
+        for key in ("core.sparseCheckout", "core.sparseCheckoutCone"):
+            with self.subTest(f"corrupt {key}"):
+                if self.worktree.exists():
+                    git(self.seed, "worktree", "remove", "--force", str(self.worktree))
+                    git(self.seed, "branch", "-D", "task/x")
+                worktree = self.prepared()
+                config_worktree = Path(git(worktree, "rev-parse", "--path-format=absolute", "--git-path", "config.worktree"))
+                with config_worktree.open("a", encoding="utf-8") as handle:
+                    handle.write(f"\n[core]\n\t{key.split('.')[1]} = notabool\n")
+                # Git refuses to load the index when sparseCheckout is not a valid bool.
+                refusal = wc.protected_body_checkout_refusal(worktree)
+                self.assertEqual(refusal, "unreadable_metadata: index")
+                self.assertNotIn(refusal, wc.REBUILDABLE_SPARSE_REFUSALS)
+                self.assertEqual(inspect_worktree(worktree).kind, "protected_metadata_refused")
+        for key in ("core.sparseCheckout", "core.sparseCheckoutCone"):
+            with self.subTest(f"mocked None for {key}"):
+                if self.worktree.exists():
+                    git(self.seed, "worktree", "remove", "--force", str(self.worktree))
+                    git(self.seed, "branch", "-D", "task/x")
+                worktree = self.prepared()
+                real_flag = wc._git_flag
+
+                def failing_flag(
+                    cwd: Path, flag: str, _target: str = key, _real=real_flag,
+                ) -> str | None:
+                    return None if flag == _target else _real(cwd, flag)
+
+                with mock.patch.object(wc, "_git_flag", side_effect=failing_flag):
+                    refusal = wc.protected_body_checkout_refusal(worktree)
+                self.assertEqual(refusal, f"unreadable_metadata: {key}")
+                self.assertNotIn(refusal, wc.REBUILDABLE_SPARSE_REFUSALS)
+
+    def test_disabled_sparse_requires_absent_bodies_and_readable_metadata(self) -> None:
+        def reset_prepared() -> Path:
+            if self.worktree.exists():
+                git(self.seed, "worktree", "remove", "--force", str(self.worktree))
+                git(self.seed, "branch", "-D", "task/x")
+            return self.prepared()
+
+        with self.subTest("git sparse-checkout disable materializes tracked H body"):
+            worktree = reset_prepared()
+            git(worktree, "sparse-checkout", "disable")
+            self.assertTrue((worktree / NESTED_COPY).is_file())
+            refusal = wc.protected_body_checkout_refusal(worktree)
+            self.assertIsNotNone(refusal)
+            self.assertIn(wc.SPARSE_CHECKOUT_DISABLED, refusal)
+            self.assertIn("protected_body_materialized", refusal)
+            self.assertNotIn(refusal, wc.REBUILDABLE_SPARSE_REFUSALS)
+
+        with self.subTest("sparse off with recreated body on disk"):
+            worktree = reset_prepared()
+            git(worktree, "config", "--worktree", "core.sparseCheckout", "false")
+            (worktree / NESTED_COPY).parent.mkdir(parents=True, exist_ok=True)
+            (worktree / NESTED_COPY).write_text("synthetic recreated\n", encoding="utf-8")
+            refusal = wc.protected_body_checkout_refusal(worktree)
+            self.assertIsNotNone(refusal)
+            self.assertIn(wc.SPARSE_CHECKOUT_DISABLED, refusal)
+            self.assertIn(NESTED_COPY, refusal)
+            self.assertNotIn(refusal, wc.REBUILDABLE_SPARSE_REFUSALS)
+
+        with self.subTest("sparse off with untracked domain content"):
+            worktree = reset_prepared()
+            git(worktree, "config", "--worktree", "core.sparseCheckout", "false")
+            extra = worktree / "guarded" / "zone" / "extra.txt"
+            extra.parent.mkdir(parents=True, exist_ok=True)
+            extra.write_text("synthetic untracked\n", encoding="utf-8")
+            refusal = wc.protected_body_checkout_refusal(worktree)
+            self.assertIsNotNone(refusal)
+            self.assertIn(wc.SPARSE_CHECKOUT_DISABLED, refusal)
+            self.assertIn("untracked domain content", refusal)
+            self.assertNotIn(refusal, wc.REBUILDABLE_SPARSE_REFUSALS)
+
+        with self.subTest("sparse off with cone mode enabled"):
+            worktree = reset_prepared()
+            git(worktree, "config", "--worktree", "core.sparseCheckout", "false")
+            git(worktree, "config", "--worktree", "core.sparseCheckoutCone", "true")
+            refusal = wc.protected_body_checkout_refusal(worktree)
+            self.assertEqual(refusal, "protected_body_not_excluded: sparse checkout is in cone mode")
+            self.assertNotIn(refusal, wc.REBUILDABLE_SPARSE_REFUSALS)
+
+        with self.subTest("sparse off with unreadable core.sparseCheckoutCone"):
+            worktree = reset_prepared()
+            git(worktree, "config", "--worktree", "core.sparseCheckout", "false")
+            real_flag = wc._git_flag
+
+            def failing_cone(cwd: Path, flag: str, _real=real_flag) -> str | None:
+                return None if flag == "core.sparseCheckoutCone" else _real(cwd, flag)
+
+            with mock.patch.object(wc, "_git_flag", side_effect=failing_cone):
+                refusal = wc.protected_body_checkout_refusal(worktree)
+            self.assertEqual(refusal, "unreadable_metadata: core.sparseCheckoutCone")
+            self.assertNotIn(refusal, wc.REBUILDABLE_SPARSE_REFUSALS)
+
+        with self.subTest("sparse off with invalid UTF-8 sparse patterns"):
+            worktree = reset_prepared()
+            git(worktree, "config", "--worktree", "core.sparseCheckout", "false")
+            sparse_file = Path(git(worktree, "rev-parse", "--path-format=absolute", "--git-path", "info/sparse-checkout"))
+            sparse_file.write_bytes(b"\xff\xfe\n")
+            refusal = wc.protected_body_checkout_refusal(worktree)
+            self.assertEqual(refusal, "unreadable_metadata: sparse patterns")
+            self.assertNotIn(refusal, wc.REBUILDABLE_SPARSE_REFUSALS)
+
+        with self.subTest("sparse off with mocked unreadable sparse patterns"):
+            worktree = reset_prepared()
+            git(worktree, "config", "--worktree", "core.sparseCheckout", "false")
+            with mock.patch.object(wc, "_sparse_patterns", return_value=None):
+                refusal = wc.protected_body_checkout_refusal(worktree)
+            self.assertEqual(refusal, "unreadable_metadata: sparse patterns")
+            self.assertNotIn(refusal, wc.REBUILDABLE_SPARSE_REFUSALS)
+
+        with self.subTest("sparse off with unreadable directory"):
+            if os.geteuid() == 0:
+                self.skipTest("root lists every directory")
+            worktree = reset_prepared()
+            git(worktree, "config", "--worktree", "core.sparseCheckout", "false")
+            hidden = worktree / "hidden"
+            hidden.mkdir()
+            (hidden / "secret.txt").write_text("hidden\n", encoding="utf-8")
+            hidden.chmod(0)
+            self.addCleanup(hidden.chmod, 0o700)
+            refusal = wc.protected_body_checkout_refusal(worktree)
+            self.assertEqual(refusal, "unreadable_metadata: untracked entries")
+            self.assertNotIn(refusal, wc.REBUILDABLE_SPARSE_REFUSALS)
+
+    def _record_all_opens(self):
+        """Record every Python open() / Path.open() / os.open() call made inside the block."""
+        py_opened: list[str] = []
+        os_opened: list[tuple[str, int | None]] = []
+        real_open = open
+        real_path_open = Path.open
+        real_os_open = os.open
+
+        def spy_open(file, *args, **kwargs):
+            py_opened.append(str(file))
+            return real_open(file, *args, **kwargs)
+
+        def spy_path_open(path_obj, *args, **kwargs):
+            py_opened.append(str(path_obj))
+            return real_path_open(path_obj, *args, **kwargs)
+
+        def spy_os_open(path, flags, *args, **kwargs):
+            os_opened.append((os.fspath(path) if not isinstance(path, int) else str(path), kwargs.get("dir_fd")))
+            return real_os_open(path, flags, *args, **kwargs)
+
+        @contextlib.contextmanager
+        def _ctx():
+            with (
+                mock.patch("builtins.open", side_effect=spy_open),
+                mock.patch.object(Path, "open", spy_path_open),
+                mock.patch("os.open", side_effect=spy_os_open),
+            ):
+                yield py_opened, os_opened
+
+        return _ctx()
+
+    def test_unsafe_sparse_patterns_metadata_refuses_without_reading_body(self) -> None:
+        def reset_prepared(sparse_enabled: bool) -> tuple[Path, Path, Path]:
+            if self.worktree.exists():
+                git(self.seed, "worktree", "remove", "--force", str(self.worktree))
+                git(self.seed, "branch", "-D", "task/x")
+            worktree = self.prepared()
+            if not sparse_enabled:
+                git(worktree, "config", "--worktree", "core.sparseCheckout", "false")
+            sparse_file = Path(git(worktree, "rev-parse", "--path-format=absolute", "--git-path", "info/sparse-checkout"))
+            return worktree, sparse_file, sparse_file.parent
+
+        for sparse_enabled in (False, True):
+            mode = "sparse=false" if not sparse_enabled else "sparse=true"
+
+            with self.subTest(f"{mode}: symlink to protected body"):
+                worktree, sparse_file, _info = reset_prepared(sparse_enabled)
+                secret = self.root / f"secret-body-{int(sparse_enabled)}.txt"
+                secret.write_text("synthetic protected body\n", encoding="utf-8")
+                sparse_file.unlink()
+                sparse_file.symlink_to(secret)
+                with self._record_all_opens() as (py_opened, os_opened):
+                    refusal = wc.protected_body_checkout_refusal(worktree)
+                self.assertEqual(refusal, "unreadable_metadata: sparse patterns")
+                self.assertNotIn(refusal, wc.REBUILDABLE_SPARSE_REFUSALS)
+                self.assertFalse(any(str(secret) in p or p.endswith("sparse-checkout") for p in py_opened))
+                self.assertFalse(any(str(secret) in p or p.endswith("sparse-checkout") for p, _fd in os_opened))
+
+            with self.subTest(f"{mode}: dangling symlink"):
+                worktree, sparse_file, _info = reset_prepared(sparse_enabled)
+                absent = worktree / NESTED_COPY
+                self.assertFalse(os.path.lexists(absent))
+                sparse_file.unlink()
+                sparse_file.symlink_to(absent)
+                with self._record_all_opens() as (py_opened, os_opened):
+                    refusal = wc.protected_body_checkout_refusal(worktree)
+                self.assertEqual(refusal, "unreadable_metadata: sparse patterns")
+                self.assertNotIn(refusal, wc.REBUILDABLE_SPARSE_REFUSALS)
+                self.assertFalse(any(p.endswith("sparse-checkout") for p in py_opened))
+                self.assertFalse(any(p.endswith("sparse-checkout") for p, _fd in os_opened))
+
+            with self.subTest(f"{mode}: hard link to protected body"):
+                worktree, sparse_file, _info = reset_prepared(sparse_enabled)
+                secret = self.root / f"hardlink-body-{int(sparse_enabled)}.txt"
+                secret.write_text("synthetic protected hardlink\n", encoding="utf-8")
+                sparse_file.unlink()
+                os.link(secret, sparse_file)
+                self.assertEqual(sparse_file.lstat().st_nlink, 2)
+                with self._record_all_opens() as (py_opened, os_opened):
+                    refusal = wc.protected_body_checkout_refusal(worktree)
+                self.assertEqual(refusal, "unreadable_metadata: sparse patterns")
+                self.assertNotIn(refusal, wc.REBUILDABLE_SPARSE_REFUSALS)
+                self.assertFalse(any(str(secret) in p or p.endswith("sparse-checkout") for p in py_opened))
+                self.assertFalse(any(str(secret) in p or p.endswith("sparse-checkout") for p, _fd in os_opened))
+
+            with self.subTest(f"{mode}: FIFO"):
+                worktree, sparse_file, _info = reset_prepared(sparse_enabled)
+                sparse_file.unlink()
+                os.mkfifo(sparse_file)
+                with self._record_all_opens() as (py_opened, os_opened):
+                    refusal = wc.protected_body_checkout_refusal(worktree)
+                self.assertEqual(refusal, "unreadable_metadata: sparse patterns")
+                self.assertNotIn(refusal, wc.REBUILDABLE_SPARSE_REFUSALS)
+                self.assertFalse(any(p.endswith("sparse-checkout") for p in py_opened))
+                self.assertFalse(any(p.endswith("sparse-checkout") for p, _fd in os_opened))
+
+            with self.subTest(f"{mode}: directory"):
+                worktree, sparse_file, _info = reset_prepared(sparse_enabled)
+                sparse_file.unlink()
+                sparse_file.mkdir()
+                with self._record_all_opens() as (py_opened, os_opened):
+                    refusal = wc.protected_body_checkout_refusal(worktree)
+                self.assertEqual(refusal, "unreadable_metadata: sparse patterns")
+                self.assertNotIn(refusal, wc.REBUILDABLE_SPARSE_REFUSALS)
+                self.assertFalse(any(p.endswith("sparse-checkout") for p in py_opened))
+                self.assertFalse(any(p.endswith("sparse-checkout") for p, _fd in os_opened))
+
+            with self.subTest(f"{mode}: info parent symlink"):
+                worktree, _sparse_file, info_dir = reset_prepared(sparse_enabled)
+                redirect = self.root / f"redirect-info-{int(sparse_enabled)}"
+                redirect.mkdir(exist_ok=True)
+                target_file = redirect / "sparse-checkout"
+                target_file.write_text("synthetic redirected protected body\n", encoding="utf-8")
+                shutil.rmtree(info_dir)
+                info_dir.symlink_to(redirect, target_is_directory=True)
+                with self._record_all_opens() as (py_opened, os_opened):
+                    refusal = wc.protected_body_checkout_refusal(worktree)
+                self.assertEqual(refusal, "unreadable_metadata: sparse patterns")
+                self.assertNotIn(refusal, wc.REBUILDABLE_SPARSE_REFUSALS)
+                self.assertFalse(any(str(redirect) in p or p.endswith("sparse-checkout") for p in py_opened))
+                self.assertFalse(any(str(redirect) in p or p.endswith("sparse-checkout") for p, _fd in os_opened))
+
+            with self.subTest(f"{mode}: info parent dangling symlink"):
+                worktree, _sparse_file, info_dir = reset_prepared(sparse_enabled)
+                shutil.rmtree(info_dir)
+                info_dir.symlink_to(self.root / f"missing-info-{int(sparse_enabled)}", target_is_directory=True)
+                with self._record_all_opens() as (py_opened, os_opened):
+                    refusal = wc.protected_body_checkout_refusal(worktree)
+                self.assertEqual(refusal, "unreadable_metadata: sparse patterns")
+                self.assertNotIn(refusal, wc.REBUILDABLE_SPARSE_REFUSALS)
+                self.assertFalse(any(p.endswith("sparse-checkout") for p in py_opened))
+                self.assertFalse(any(p.endswith("sparse-checkout") for p, _fd in os_opened))
+
+            with self.subTest(f"{mode}: worktree .git symlink"):
+                worktree, _sparse_file, _info = reset_prepared(sparse_enabled)
+                dot_git = worktree / ".git"
+                real_link = self.root / f"dotgit-target-{int(sparse_enabled)}"
+                real_link.write_bytes(dot_git.read_bytes())
+                dot_git.unlink()
+                dot_git.symlink_to(real_link)
+                with self._record_all_opens() as (py_opened, os_opened):
+                    refusal = wc.protected_body_checkout_refusal(worktree)
+                self.assertEqual(refusal, "unreadable_metadata: sparse patterns")
+                self.assertNotIn(refusal, wc.REBUILDABLE_SPARSE_REFUSALS)
+                self.assertFalse(any(p.endswith("sparse-checkout") for p in py_opened))
+                self.assertFalse(any(p.endswith("sparse-checkout") for p, _fd in os_opened))
+
+        with self.subTest("sparse=true: genuine missing info directory returns empty patterns / drift"):
+            worktree, _sparse_file, info_dir = reset_prepared(True)
+            shutil.rmtree(info_dir)
+            self.assertEqual(wc._sparse_patterns(worktree), [])
+            refusal = wc.protected_body_checkout_refusal(worktree)
+            self.assertEqual(refusal, wc.SPARSE_PATTERN_DRIFT)
 
     def test_unreadable_metadata_is_never_read_as_nothing_there(self) -> None:
         worktree = self.prepared()

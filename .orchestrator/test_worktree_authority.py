@@ -5071,5 +5071,1071 @@ class SparseDriftRebuildTests(unittest.TestCase):
                 self.assertEqual(self._registrations(self.BRANCH), [])
 
 
+class CrossRepoSparseDisabledRecoveryTests(unittest.TestCase):
+    """Cross-repo review handoff recovery when ``core.sparseCheckout`` is disabled.
+
+    Mirrors ``SparseDriftRebuildTests`` across a primary ``pantheon`` checkout
+    and a separate ``oday_data_platform`` repository whose tracked tree holds
+    protected-domain entries under ``tests/sources/``.
+    """
+
+    TASK = "XREPO-SPARSE-001"
+    BRANCH = "task/XREPO-SPARSE-001"
+    REPO_ID = "oday_data_platform"
+    REPO_SLUG = "oday-data-platform"
+    REPO_NAME = "alfloop-dev/oday-data-platform"
+    BODY = "tests/sources/test_source_acquisition_status.py"
+    ASSET = "tests/sources/test_listing_production_asset.py"
+    DISABLED_REFUSAL = worktree_cleanliness.SPARSE_CHECKOUT_DISABLED
+    body_text = "synthetic source test\n"
+    asset_text = "synthetic production asset test\n"
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="xrepo-sparse-disabled-")
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        (root / "gitconfig").write_text(
+            "[user]\n\tname = Test\n\temail = test@example.invalid\n", encoding="utf-8"
+        )
+        env = mock.patch.dict(
+            os.environ, {"GIT_CONFIG_GLOBAL": str(root / "gitconfig"), "GIT_CONFIG_NOSYSTEM": "1"}
+        )
+        env.start()
+        self.addCleanup(env.stop)
+
+        self.primary_origin, primary_seed, self.primary_checkout = (
+            root / "pantheon-origin.git",
+            root / "pantheon-seed",
+            root / "pantheon-checkout",
+        )
+        self._init_repo(
+            self.primary_origin,
+            primary_seed,
+            self.primary_checkout,
+            {"README.md": "primary\n"},
+        )
+        self.origin, xrepo_seed, self.checkout = (
+            root / "alfloop-dev" / "oday-data-platform.git",
+            root / "oday-seed",
+            root / "oday-checkout",
+        )
+        self.base = self._init_repo(
+            self.origin,
+            xrepo_seed,
+            self.checkout,
+            {
+                "README.md": "data platform\n",
+                ".gitignore": (
+                    "__pycache__/\n.pytest_cache/\n.ruff_cache/\n"
+                    "*.json.lock\n.odp_data/\n*.sqlite3\n.env\n"
+                ),
+                "pkg/mod.py": "VALUE = 1\n",
+                self.BODY: self.body_text,
+                self.ASSET: self.asset_text,
+            },
+        )
+        self.state: dict = {}
+        self.logs: list[dict] = []
+        self.record_fields: dict = {
+            "repository": self.REPO_NAME,
+            "branch": self.BRANCH,
+            "base_branch": "dev",
+        }
+        self.seeds: tuple[str, ...] | None = None
+
+    @classmethod
+    def _init_repo(cls, origin: Path, seed: Path, checkout: Path, files: dict[str, str]) -> str:
+        parent = checkout.parent
+        origin.parent.mkdir(parents=True, exist_ok=True)
+        cls._git(parent, "init", "--bare", str(origin))
+        cls._git(parent, "init", "-b", "dev", str(seed))
+        for rel, body in files.items():
+            target = seed / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(body, encoding="utf-8")
+        cls._git(seed, "add", ".")
+        cls._git(seed, "commit", "-m", "base")
+        cls._git(seed, "remote", "add", "origin", str(origin))
+        cls._git(seed, "push", "-u", "origin", "dev")
+        base_sha = cls._out(seed, "rev-parse", "HEAD")
+        cls._git(parent, "clone", "--branch", "dev", str(origin), str(checkout))
+        return base_sha
+
+    @staticmethod
+    def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["git", *args], cwd=cwd, text=True, capture_output=True, check=True)
+
+    @classmethod
+    def _out(cls, cwd: Path, *args: str) -> str:
+        return cls._git(cwd, *args).stdout.strip()
+
+    def _config(self) -> dict:
+        root = Path(self.tmp.name)
+        return {
+            "paths": {
+                "status_file": str(root / "ai-status.json"),
+                "activity_log": str(root / "activity.jsonl"),
+            },
+            "branch_workflow": {"task_branch_prefix": "task/", "dev_branch": "dev"},
+            "coordination": {
+                "repositories": {
+                    "pantheon": {
+                        "repo": None,
+                        "local_path": str(self.primary_checkout),
+                        "default_branch": "dev",
+                    },
+                    self.REPO_ID: {
+                        "repo": self.REPO_NAME,
+                        "local_path": str(self.checkout),
+                        "default_branch": "dev",
+                    },
+                }
+            },
+            "worker_worktrees": {"root": str(root / "worktrees")},
+        }
+
+    def _worktree_path(self, task_id: str | None = None, repo_slug: str | None = None) -> Path:
+        slug = repo_slug or self.REPO_SLUG
+        tid = (task_id or self.TASK).lower().replace("_", "-")
+        return Path(self.tmp.name) / "worktrees" / slug / tid
+
+    def _sparse_file(self, worktree: Path) -> Path:
+        return Path(self._out(worktree, "rev-parse", "--path-format=absolute", "--git-path", "info/sparse-checkout"))
+
+    def _config_worktree_file(self, worktree: Path) -> Path:
+        return Path(self._out(worktree, "rev-parse", "--path-format=absolute", "--git-path", "config.worktree"))
+
+    def _registrations(self, branch: str, repo_root: Path | None = None) -> list[str]:
+        records = worker_workspace._git_worktree_records(repo_root or self.checkout)
+        return [r["worktree"] for r in records if r.get("branch") == f"refs/heads/{branch}"]
+
+    def _retained(self, repo_slug: str | None = None) -> list[Path]:
+        return sorted((Path(self.tmp.name) / "worktrees" / (repo_slug or self.REPO_SLUG)).glob("*.retained_*"))
+
+    def _footprint(self, task_id: str | None = None, repo_root: Path | None = None, repo_slug: str | None = None) -> tuple:
+        repo = repo_root or self.checkout
+        records = self._out(repo, "worktree", "list", "--porcelain")
+        refs = self._out(repo, "for-each-ref")
+        worktree = self._worktree_path(task_id, repo_slug)
+        if not (worktree / ".git").exists():
+            return records, refs, None
+        git_dir = Path(self._out(worktree, "rev-parse", "--path-format=absolute", "--git-dir"))
+        files = sorted(
+            (str(path.relative_to(git_dir)), path.read_bytes())
+            for path in git_dir.rglob("*")
+            if path.is_file() and not path.is_symlink()
+        )
+        on_disk = sorted(str(path.relative_to(worktree)) for path in worktree.rglob("*"))
+        return records, refs, files, on_disk
+
+    def _lease(
+        self,
+        task_id: str | None = None,
+        *,
+        agent: str = "Claude",
+        board: str | None = None,
+        reason: str = "owned_in_progress_dispatch",
+        ask: bool = True,
+        take: bool = True,
+        record_override: dict | None = None,
+        **fields: object,
+    ) -> tuple[str | None, bool, str | None]:
+        task_id = task_id or self.TASK
+        base_record = {"id": task_id, "owner": "Antigravity", "reviewer": "Claude", **self.record_fields}
+        record = {**(record_override if record_override is not None else base_record), **fields}
+        config = self._config()
+        Path(config["paths"]["status_file"]).write_text(
+            json.dumps({"tasks": [record]}) if board is None else board, encoding="utf-8"
+        )
+        request = supervisor.DeliveryRequest(
+            agent_id=agent.lower(),
+            provider=agent.lower(),
+            delivery_mode=agent.lower(),
+            message="wake",
+            task_id=task_id,
+            reason=reason,
+            context_files=list(self.seeds or ()),
+            metadata={"task": record},
+        )
+        asked, ok, message = None, False, None
+        repo_root = (
+            self.primary_checkout
+            if record.get("repository") is None
+            else self.checkout
+        )
+        repo_slug = "pantheon" if repo_root == self.primary_checkout else self.REPO_SLUG
+        with (
+            mock.patch.object(supervisor, "materialize_worker_context_files", return_value=[])
+            if self.seeds is None
+            else contextlib.nullcontext(),
+            mock.patch.object(supervisor, "write_activity_log", side_effect=lambda _c, event: self.logs.append(event)),
+        ):
+            if ask:
+                before = self._footprint(task_id, repo_root, repo_slug)
+                state_before = json.dumps(self.state, sort_keys=True)
+                asked = worker_workspace.worker_workspace_lease_refusal(
+                    config, self.state, request, target_agent=agent
+                )
+                self.assertEqual(self._footprint(task_id, repo_root, repo_slug), before)
+                self.assertEqual(json.dumps(self.state, sort_keys=True), state_before)
+            if take:
+                ok, message = supervisor.prepare_worker_workspace(
+                    config, self.state, request, queue_event_id="event", target_agent=agent, base_cache={}
+                )
+        return asked, ok, message
+
+    def _pushed_cross_repo_checkout(self) -> tuple[Path, str]:
+        asked, ok, message = self._lease(agent="Antigravity")
+        self.assertIsNone(asked)
+        self.assertTrue(ok, message)
+        worktree = Path(self.state["worker_worktrees"]["leases"][self.TASK]["path"])
+        self.assertEqual(worktree, self._worktree_path())
+        (worktree / "deliverable.txt").write_text("cross-repo readiness\n", encoding="utf-8")
+        self._git(worktree, "add", "deliverable.txt")
+        self._git(worktree, "commit", "-m", "cross-repo candidate")
+        self._git(worktree, "push", "-u", "origin", self.BRANCH)
+        head = self._out(worktree, "rev-parse", "HEAD")
+        self.assertFalse(os.path.lexists(worktree / self.BODY))
+        self.assertFalse(os.path.lexists(worktree / self.ASSET))
+        return worktree, head
+
+    def _disable_sparse(self, worktree: Path) -> None:
+        standard = list(worktree_cleanliness.protected_body_sparse_patterns())
+        self.assertEqual(self._sparse_file(worktree).read_text(encoding="utf-8").split(), standard)
+        self._git(worktree, "config", "--worktree", "core.sparseCheckout", "false")
+        self.assertEqual(self._out(worktree, "config", "--worktree", "core.sparseCheckout"), "false")
+        self.assertEqual(self._out(worktree, "config", "--worktree", "core.sparseCheckoutCone"), "false")
+        self.assertEqual(self._sparse_file(worktree).read_text(encoding="utf-8").split(), standard)
+        self.assertFalse(os.path.lexists(worktree / self.BODY))
+        self.assertFalse(os.path.lexists(worktree / self.ASSET))
+        self.assertEqual(self._out(worktree, "ls-files", "-t", "--", self.BODY).split()[0], "S")
+        self.assertEqual(self._out(worktree, "ls-files", "-t", "--", self.ASSET).split()[0], "S")
+        self.assertEqual(
+            worktree_cleanliness.protected_body_checkout_refusal(worktree),
+            self.DISABLED_REFUSAL,
+        )
+
+    def _disable_sparse_and_materialize(self, worktree: Path) -> None:
+        standard = list(worktree_cleanliness.protected_body_sparse_patterns())
+        self.assertEqual(self._sparse_file(worktree).read_text(encoding="utf-8").split(), standard)
+        self._git(worktree, "sparse-checkout", "disable")
+        self.assertEqual(self._out(worktree, "config", "--worktree", "core.sparseCheckout"), "false")
+        self.assertTrue((worktree / self.BODY).is_file())
+        self.assertTrue((worktree / self.ASSET).is_file())
+        # Keep the index newer than working files so index-stat proof alone would accept them.
+        time.sleep(0.05)
+        self._git(worktree, "update-index", "--really-refresh")
+        refusal = worktree_cleanliness.protected_body_checkout_refusal(worktree)
+        self.assertIsNotNone(refusal)
+        self.assertIn(self.DISABLED_REFUSAL, refusal)
+        self.assertIn("protected_body_materialized", refusal)
+        self.assertNotIn(refusal, worktree_cleanliness.REBUILDABLE_SPARSE_REFUSALS)
+
+    def _assert_rebuilt(self, worktree: Path, head: str) -> None:
+        self.assertEqual(self._out(worktree, "symbolic-ref", "HEAD"), f"refs/heads/{self.BRANCH}")
+        self.assertEqual(self._out(worktree, "rev-parse", "HEAD"), head)
+        self.assertEqual(self._out(self.checkout, "rev-parse", f"refs/heads/{self.BRANCH}"), head)
+        self.assertEqual(self._out(worktree, "config", "--worktree", "core.sparseCheckout"), "true")
+        self.assertEqual(self._out(worktree, "config", "--worktree", "core.sparseCheckoutCone"), "false")
+        self.assertEqual(
+            self._sparse_file(worktree).read_text(encoding="utf-8").split(),
+            list(worktree_cleanliness.protected_body_sparse_patterns()),
+        )
+        self.assertFalse(os.path.lexists(worktree / self.BODY))
+        self.assertFalse(os.path.lexists(worktree / self.ASSET))
+        self.assertEqual(self._out(worktree, "ls-files", "-t", "--", self.BODY).split()[0], "S")
+        self.assertEqual(self._out(worktree, "ls-files", "-t", "--", self.ASSET).split()[0], "S")
+        self.assertIsNone(worktree_cleanliness.protected_body_checkout_refusal(worktree, require_sparse=True))
+        self.assertEqual((worktree / "deliverable.txt").read_text(encoding="utf-8"), "cross-repo readiness\n")
+
+    def test_clean_pushed_cross_repo_review_recovers_once_when_sparse_disabled(self) -> None:
+        worktree, head = self._pushed_cross_repo_checkout()
+        self._disable_sparse(worktree)
+        inode = worktree.stat().st_ino
+        before_patterns = worktree_cleanliness.protected_body_sparse_patterns()
+
+        for round_number in (1, 2, 3):
+            asked, ok, message = self._lease(
+                agent="Claude",
+                reason=supervisor.REASON_REVIEW_READY,
+                review_submission={"remote_sha": head},
+            )
+            self.assertIsNone(asked, f"round {round_number} preflight refused: {asked}")
+            self.assertTrue(ok, f"round {round_number} lease failed: {message}")
+            self._assert_rebuilt(worktree, head)
+
+        rebuilt = [event for event in self.logs if event.get("type") == "worker_worktree_rebuilt"]
+        self.assertEqual(len(rebuilt), 1)
+        (retained,) = self._retained()
+        self.assertEqual(retained.stat().st_ino, inode)
+        self.assertIsNone(worker_workspace._attached_branch(retained))
+        self.assertEqual(self._out(retained, "rev-parse", "HEAD"), head)
+        self.assertEqual(self._out(retained, "config", "--worktree", "core.sparseCheckout"), "false")
+        self.assertFalse(os.path.lexists(retained / self.BODY))
+        self.assertFalse(os.path.lexists(retained / self.ASSET))
+        self.assertEqual(worktree_cleanliness.protected_body_sparse_patterns(), before_patterns)
+        self.assertEqual(self._registrations(self.BRANCH), [str(worktree)])
+
+    @contextlib.contextmanager
+    def _recorded_opens(self):
+        opened: list[str] = []
+        real_open = open
+
+        def recording_open(file, *a, **kw):
+            opened.append(str(file))
+            return real_open(file, *a, **kw)
+
+        with (
+            mock.patch("builtins.open", side_effect=recording_open),
+            mock.patch("io.open", side_effect=recording_open),
+        ):
+            yield opened
+
+    def _assert_kept(
+        self,
+        worktree: Path,
+        head: str,
+        refusal: str,
+        *,
+        expect_disabled_prefix: bool = True,
+        expect_body_present: bool = False,
+        expected_body: str | None = None,
+        expected_sparse_flag: str = "false",
+        expected_branch: str | None = None,
+    ) -> None:
+        for round_number in (1, 2):
+            asked, ok, message = self._lease(
+                agent="Claude",
+                reason=supervisor.REASON_REVIEW_READY,
+                review_submission={"remote_sha": head},
+            )
+            if expect_disabled_prefix:
+                self.assertIn(self.DISABLED_REFUSAL, asked or "", f"round {round_number}: {asked}")
+            self.assertIn(refusal, asked or "", f"round {round_number}: {asked}")
+            self.assertFalse(ok, f"round {round_number}: {message}")
+            if expect_disabled_prefix:
+                self.assertIn(self.DISABLED_REFUSAL, message or "", f"round {round_number}: {message}")
+            self.assertIn(refusal, message or "", f"round {round_number}: {message}")
+        self.assertEqual(self._registrations(expected_branch or self.BRANCH), [str(worktree)])
+        self.assertEqual(self._retained(), [], "nothing was moved")
+        self.assertNotIn("worker_worktree_rebuilt", [event.get("type") for event in self.logs])
+        if expected_sparse_flag is not None:
+            self.assertEqual(self._out(worktree, "config", "--worktree", "core.sparseCheckout"), expected_sparse_flag)
+        if expect_body_present:
+            self.assertEqual(
+                (worktree / self.BODY).read_text(encoding="utf-8"),
+                self.body_text if expected_body is None else expected_body,
+            )
+
+    def test_preflight_proof_reads_no_tracked_or_protected_file_when_sparse_disabled(self) -> None:
+        worktree, head = self._pushed_cross_repo_checkout()
+        self._disable_sparse(worktree)
+        commands: list[list[str]] = []
+        stdin: list[bytes] = []
+        real_run = subprocess.run
+
+        def recording_run(args, *a, **kw):
+            commands.append([str(arg) for arg in args])
+            if isinstance(kw.get("input"), bytes | str):
+                stdin.append(kw["input"] if isinstance(kw["input"], bytes) else kw["input"].encode())
+            return real_run(args, *a, **kw)
+
+        config = self._config()
+        record = {
+            "id": self.TASK,
+            "owner": "Antigravity",
+            "reviewer": "Claude",
+            **self.record_fields,
+            "review_submission": {"remote_sha": head},
+        }
+        Path(config["paths"]["status_file"]).write_text(json.dumps({"tasks": [record]}), encoding="utf-8")
+        request = supervisor.DeliveryRequest(
+            agent_id="claude",
+            provider="claude",
+            delivery_mode="claude",
+            message="wake",
+            task_id=self.TASK,
+            reason=supervisor.REASON_REVIEW_READY,
+            metadata={"task": record},
+        )
+        target, refusal, _ = worker_workspace._resolve_worker_lease_target(
+            config, request, worker_workspace.worker_worktree_settings(config)
+        )
+        self.assertIsNone(refusal)
+        assert target is not None
+        with mock.patch("subprocess.run", side_effect=recording_run), self._recorded_opens() as opened:
+            proof = worker_workspace._drift_rebuild_preflight(
+                config, self.state, target, worktree, self.base, ()
+            )
+
+        self.assertIsNone(proof.refusal)
+        self.assertEqual(proof.head, head)
+        readers = {
+            "status", "diff", "diff-files", "diff-index", "cat-file",
+            "show", "update-index", "add", "grep", "hash-object",
+        }
+        self.assertEqual([c for c in commands if c[:1] == ["git"] and readers & set(c[1:3])], [])
+        self.assertTrue(all(b"tests/sources" not in data for data in stdin), stdin)
+        inside = [p for p in opened if p.startswith(f"{worktree}/") and not p.startswith(f"{worktree}/.git")]
+        self.assertEqual(inside, [])
+        self.assertFalse(os.path.lexists(worktree / self.BODY))
+        self.assertFalse(os.path.lexists(worktree / self.ASSET))
+
+    def test_normal_multi_repo_dispatch_coexists_with_sparse_disabled_recovery(self) -> None:
+        worktree, head = self._pushed_cross_repo_checkout()
+        self._disable_sparse(worktree)
+
+        second_xrepo = {
+            "id": "XREPO-NORMAL-002",
+            "owner": "Antigravity",
+            "reviewer": "Claude",
+            "repository": self.REPO_NAME,
+            "branch": "task/XREPO-NORMAL-002",
+            "base_branch": "dev",
+        }
+        primary_task = {
+            "id": "PRIMARY-NORMAL-003",
+            "owner": "Antigravity",
+            "reviewer": "Claude",
+            "repository": None,
+            "branch": "task/PRIMARY-NORMAL-003",
+            "base_branch": "dev",
+        }
+        first_task = {
+            "id": self.TASK,
+            "owner": "Antigravity",
+            "reviewer": "Claude",
+            **self.record_fields,
+            "review_submission": {"remote_sha": head},
+        }
+        config = self._config()
+        Path(config["paths"]["status_file"]).write_text(
+            json.dumps({"tasks": [first_task, second_xrepo, primary_task]}), encoding="utf-8"
+        )
+        with (
+            mock.patch.object(supervisor, "materialize_worker_context_files", return_value=[]),
+            mock.patch.object(supervisor, "write_activity_log", side_effect=lambda _c, event: self.logs.append(event)),
+        ):
+            for rec, agent, reason in (
+                (second_xrepo, "Antigravity", "owned_in_progress_dispatch"),
+                (primary_task, "Antigravity", "owned_in_progress_dispatch"),
+                (first_task, "Claude", supervisor.REASON_REVIEW_READY),
+            ):
+                req = supervisor.DeliveryRequest(
+                    agent_id=agent.lower(),
+                    provider=agent.lower(),
+                    delivery_mode=agent.lower(),
+                    message="wake",
+                    task_id=rec["id"],
+                    reason=reason,
+                    metadata={"task": rec},
+                )
+                self.assertIsNone(
+                    worker_workspace.worker_workspace_lease_refusal(config, self.state, req, target_agent=agent)
+                )
+                ok, msg = supervisor.prepare_worker_workspace(
+                    config, self.state, req, queue_event_id="event", target_agent=agent, base_cache={}
+                )
+                self.assertTrue(ok, f"{rec['id']}: {msg}")
+
+        self._assert_rebuilt(worktree, head)
+        wt2 = Path(self.state["worker_worktrees"]["leases"]["XREPO-NORMAL-002"]["path"])
+        wt3 = Path(self.state["worker_worktrees"]["leases"]["PRIMARY-NORMAL-003"]["path"])
+        self.assertEqual(wt2, self._worktree_path("XREPO-NORMAL-002", self.REPO_SLUG))
+        self.assertEqual(wt3, self._worktree_path("PRIMARY-NORMAL-003", "pantheon"))
+        self.assertIsNone(worktree_cleanliness.protected_body_checkout_refusal(wt2, require_sparse=True))
+        self.assertIsNone(worktree_cleanliness.protected_body_checkout_refusal(wt3, require_sparse=True))
+        self.assertEqual(len(self._retained(self.REPO_SLUG)), 1)
+        self.assertEqual(self._retained("pantheon"), [])
+
+    def test_refuses_unpushed_and_never_pushed_when_sparse_disabled(self) -> None:
+        with self.subTest("unpushed commit"):
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            (worktree / "later.txt").write_text("local only\n", encoding="utf-8")
+            self._git(worktree, "add", "later.txt")
+            self._git(worktree, "commit", "-m", "unpushed")
+            time.sleep(0.05)
+            self._git(worktree, "update-index", "--really-refresh")
+            self._assert_kept(worktree, head, f"is not the pushed origin/{self.BRANCH}")
+
+        with self.subTest("unpushed commit matching review sha"):
+            self.setUp()
+            worktree, _ = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            (worktree / "later.txt").write_text("local only\n", encoding="utf-8")
+            self._git(worktree, "add", "later.txt")
+            self._git(worktree, "commit", "-m", "unpushed")
+            local_head = self._out(worktree, "rev-parse", "HEAD")
+            time.sleep(0.05)
+            self._git(worktree, "update-index", "--really-refresh")
+            self._assert_kept(worktree, local_head, f"is not the pushed origin/{self.BRANCH}")
+
+        with self.subTest("branch never pushed"):
+            self.setUp()
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            self._git(self.checkout, "update-ref", "-d", f"refs/remotes/origin/{self.BRANCH}")
+            self._assert_kept(worktree, head, "has never been pushed")
+
+    def test_refuses_unsaved_modifications_when_sparse_disabled(self) -> None:
+        cases = {
+            "dirty tracked": (
+                lambda w: (w / "README.md").write_text("edited\n", encoding="utf-8"),
+                "tracked file README.md cannot be proven unchanged without reading it",
+            ),
+            "staged change": (
+                lambda w: ((w / "staged.txt").write_text("staged\n", encoding="utf-8"), self._git(w, "add", "staged.txt")),
+                "uncommitted index change at staged.txt",
+            ),
+            "untracked file": (
+                lambda w: (w / "wip.txt").write_text("unsaved\n", encoding="utf-8"),
+                "untracked content wip.txt",
+            ),
+            "racily clean tracked": (
+                lambda w: os.utime(w / "README.md"),
+                "tracked file README.md cannot be proven unchanged without reading it",
+            ),
+        }
+        for label, (mutate, expected) in cases.items():
+            with self.subTest(label):
+                self.setUp()
+                worktree, head = self._pushed_cross_repo_checkout()
+                self._disable_sparse(worktree)
+                mutate(worktree)
+                self._assert_kept(worktree, head, expected)
+
+    def test_refuses_protected_content_when_sparse_disabled(self) -> None:
+        with self.subTest("materialized tracked domain body via git sparse-checkout disable"):
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse_and_materialize(worktree)
+            with (
+                mock.patch.object(worker_workspace, "_rebuild_drifted_worker_worktree") as mock_rebuild,
+                self._recorded_opens() as opened,
+            ):
+                self._assert_kept(worktree, head, "protected_body_materialized")
+                mock_rebuild.assert_not_called()
+            self.assertNotIn(str(worktree / self.BODY), opened)
+            self.assertNotIn(str(worktree / self.ASSET), opened)
+            self.assertEqual((worktree / self.BODY).read_text(encoding="utf-8"), self.body_text)
+
+        with self.subTest("recreated unmodified tracked domain body"):
+            self.setUp()
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            body_path = worktree / self.BODY
+            body_path.parent.mkdir(parents=True, exist_ok=True)
+            body_path.write_text(self.body_text, encoding="utf-8")
+            with self._recorded_opens() as opened:
+                self._assert_kept(worktree, head, f"protected_body_present: {self.BODY}")
+            self.assertNotIn(str(body_path), opened)
+            self.assertEqual(body_path.read_text(encoding="utf-8"), self.body_text)
+
+        with self.subTest("recreated modified tracked domain body unopened"):
+            self.setUp()
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            edited = self.body_text + "edited\n"
+            body_path = worktree / self.BODY
+            body_path.parent.mkdir(parents=True, exist_ok=True)
+            body_path.write_text(edited, encoding="utf-8")
+            with self._recorded_opens() as opened:
+                self._assert_kept(worktree, head, f"protected_body_present: {self.BODY}")
+            self.assertNotIn(str(body_path), opened)
+            self.assertEqual(body_path.read_text(encoding="utf-8"), edited)
+
+        with self.subTest("untracked domain entry"):
+            self.setUp()
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            extra = worktree / "tests" / "sources" / "extra.txt"
+            extra.parent.mkdir(parents=True, exist_ok=True)
+            extra.write_text("protected extra\n", encoding="utf-8")
+            with self._recorded_opens() as opened:
+                self._assert_kept(worktree, head, "untracked domain content")
+            self.assertNotIn(str(extra), opened)
+
+        with self.subTest("symlink ancestor above protected domain"):
+            self.setUp()
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            outside = Path(self.tmp.name) / "outside-domain"
+            outside.mkdir(exist_ok=True)
+            alias = worktree / "tests" / "sources"
+            alias.parent.mkdir(parents=True, exist_ok=True)
+            alias.symlink_to(outside, target_is_directory=True)
+            with self._recorded_opens() as opened:
+                self._assert_kept(worktree, head, "symlink above")
+            self.assertNotIn(str(alias), opened)
+
+        with self.subTest("untracked task protected_paths entry unopened"):
+            self.setUp()
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            secret_rel = ".orchestrator/held.lock"
+            secret = worktree / secret_rel
+            secret.parent.mkdir(parents=True, exist_ok=True)
+            secret.write_bytes(b"")
+            self.record_fields = {**self.record_fields, "protected_paths": [secret_rel]}
+            with self._recorded_opens() as opened:
+                self._assert_kept(worktree, head, f"untracked protected entry {secret_rel}")
+            self.assertNotIn(str(secret), opened)
+
+    def test_refuses_unknown_identity_when_sparse_disabled(self) -> None:
+        with self.subTest("unreadable canonical board"):
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            for board in ("{ not json", json.dumps({"tasks": []})):
+                asked, ok, message = self._lease(
+                    agent="Claude",
+                    board=board,
+                    reason=supervisor.REASON_REVIEW_READY,
+                    review_submission={"remote_sha": head},
+                )
+                expected = f"canonical task record for {self.TASK} is unavailable"
+                self.assertIn(expected, asked or "")
+                self.assertFalse(ok)
+                self.assertIn(expected, message or "")
+            self.assertEqual(self._retained(), [])
+
+        with self.subTest("wrong branch"):
+            self.setUp()
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            self._git(worktree, "checkout", "-b", "task/OTHER-BRANCH")
+            self._assert_kept(
+                worktree,
+                head,
+                f"rebuild_refused: HEAD is not attached to {self.BRANCH}",
+                expected_branch="task/OTHER-BRANCH",
+            )
+
+        with self.subTest("non-managed path"):
+            self.setUp()
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            stray = Path(self.tmp.name) / "stray-checkout"
+            self._git(self.checkout, "worktree", "move", str(worktree), str(stray))
+            asked, ok, message = self._lease(
+                agent="Claude",
+                reason=supervisor.REASON_REVIEW_READY,
+                review_submission={"remote_sha": head},
+            )
+            self.assertIn(self.DISABLED_REFUSAL, asked or "")
+            self.assertIn("is not this task's managed checkout", asked or "")
+            self.assertFalse(ok)
+            self.assertIn("is not this task's managed checkout", message or "")
+            self.assertEqual(self._retained(), [])
+
+    def test_refuses_in_flight_process_and_git_locks_when_sparse_disabled(self) -> None:
+        with self.subTest("active worker"):
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            self.state["workers"] = {"claude-1": {"status": "running", "workspace_path": str(worktree)}}
+            self._assert_kept(worktree, head, "active worker claude-1 holds this checkout")
+
+        with self.subTest("live process inside checkout"):
+            self.setUp()
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], cwd=worktree)
+            self.addCleanup(proc.wait)
+            self.addCleanup(proc.kill)
+            self._assert_kept(worktree, head, f"checkout in use (pid {proc.pid} working inside it)")
+
+        with self.subTest("HEAD.lock"):
+            self.setUp()
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            Path(self._out(worktree, "rev-parse", "--path-format=absolute", "--git-path", "HEAD.lock")).touch()
+            self._assert_kept(worktree, head, "git_lock_held: HEAD.lock")
+
+        with self.subTest("index.lock"):
+            self.setUp()
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            Path(self._out(worktree, "rev-parse", "--path-format=absolute", "--git-path", "index.lock")).touch()
+            self._assert_kept(worktree, head, "the index is locked")
+
+        with self.subTest("unresolved merge"):
+            self.setUp()
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            Path(self._out(worktree, "rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD")).write_text(
+                head + "\n", encoding="utf-8"
+            )
+            self._assert_kept(worktree, head, "unresolved_git_operation", expect_disabled_prefix=False)
+
+    def test_refuses_unreadable_metadata_and_cone_mode_without_rebuilding(self) -> None:
+        with self.subTest("corrupt core.sparseCheckout config"):
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            cfg = self._config_worktree_file(worktree)
+            cfg.write_text("[core]\n\tsparseCheckout = notabool\n\tsparseCheckoutCone = false\n", encoding="utf-8")
+            # Git refuses even rev-parse inside the corrupt worktree; verify both
+            # preflight and lease fail closed without calling rebuild.
+            config = self._config()
+            record = {
+                "id": self.TASK,
+                "owner": "Antigravity",
+                "reviewer": "Claude",
+                **self.record_fields,
+                "review_submission": {"remote_sha": head},
+            }
+            Path(config["paths"]["status_file"]).write_text(json.dumps({"tasks": [record]}), encoding="utf-8")
+            req = supervisor.DeliveryRequest(
+                agent_id="claude", provider="claude", delivery_mode="claude", message="wake",
+                task_id=self.TASK, reason=supervisor.REASON_REVIEW_READY, metadata={"task": record},
+            )
+            with (
+                mock.patch.object(supervisor, "materialize_worker_context_files", return_value=[]),
+                mock.patch.object(supervisor, "write_activity_log", side_effect=lambda _c, event: self.logs.append(event)),
+            ):
+                for _ in (1, 2):
+                    asked = worker_workspace.worker_workspace_lease_refusal(config, self.state, req, target_agent="Claude")
+                    self.assertIn("not a registered worktree", asked or "")
+                    self.assertNotIn(self.DISABLED_REFUSAL, asked or "")
+                    ok, message = supervisor.prepare_worker_workspace(
+                        config, self.state, req, queue_event_id="event", target_agent="Claude", base_cache={}
+                    )
+                    self.assertFalse(ok)
+                    self.assertIn("not a registered worktree", message or "")
+                    self.assertNotIn(self.DISABLED_REFUSAL, message or "")
+            self.assertEqual(self._retained(), [])
+            self.assertNotIn("worker_worktree_rebuilt", [event.get("type") for event in self.logs])
+
+        with self.subTest("unreadable core.sparseCheckout flag"):
+            self.setUp()
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            with mock.patch.object(worktree_cleanliness, "_git_flag", return_value=None):
+                self._assert_kept(
+                    worktree,
+                    head,
+                    "unreadable_metadata: core.sparseCheckout",
+                    expect_disabled_prefix=False,
+                    expected_sparse_flag=None,
+                )
+
+        with self.subTest("unreadable core.sparseCheckoutCone flag"):
+            self.setUp()
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            real_flag = worktree_cleanliness._git_flag
+
+            def failing_cone(cwd: Path, flag: str, _real=real_flag) -> str | None:
+                return None if flag == "core.sparseCheckoutCone" else _real(cwd, flag)
+
+            with mock.patch.object(worktree_cleanliness, "_git_flag", side_effect=failing_cone):
+                self._assert_kept(
+                    worktree,
+                    head,
+                    "unreadable_metadata: core.sparseCheckoutCone",
+                    expect_disabled_prefix=False,
+                )
+
+        with self.subTest("cone mode with sparse disabled"):
+            self.setUp()
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            self._git(worktree, "config", "--worktree", "core.sparseCheckoutCone", "true")
+            self._assert_kept(
+                worktree,
+                head,
+                "protected_body_not_excluded: sparse checkout is in cone mode",
+                expect_disabled_prefix=False,
+            )
+
+        with self.subTest("invalid UTF-8 sparse patterns with sparse disabled"):
+            self.setUp()
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            self._sparse_file(worktree).write_bytes(b"\xff\xfe\n")
+            self._assert_kept(
+                worktree,
+                head,
+                "unreadable_metadata: sparse patterns",
+                expect_disabled_prefix=False,
+            )
+
+        with self.subTest("mocked unreadable sparse patterns with sparse disabled"):
+            self.setUp()
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            with mock.patch.object(worktree_cleanliness, "_sparse_patterns", return_value=None):
+                self._assert_kept(
+                    worktree,
+                    head,
+                    "unreadable_metadata: sparse patterns",
+                    expect_disabled_prefix=False,
+                )
+
+        with self.subTest("unreadable index metadata"):
+            self.setUp()
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            with mock.patch.object(worktree_cleanliness, "_index_entries_with_stat", return_value=None):
+                self._assert_kept(worktree, head, "rebuild_refused: unreadable_metadata: index")
+
+        with self.subTest("unreadable directory"):
+            if os.geteuid() == 0:
+                self.skipTest("root lists every directory")
+            self.setUp()
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            hidden = worktree / "hidden"
+            hidden.mkdir()
+            (hidden / "secret.txt").write_text("hidden\n", encoding="utf-8")
+            hidden.chmod(0)
+            self.addCleanup(hidden.chmod, 0o700)
+            self._assert_kept(
+                worktree,
+                head,
+                "unreadable_metadata: untracked entries",
+                expect_disabled_prefix=False,
+            )
+
+    @contextlib.contextmanager
+    def _recorded_all_opens(self):
+        py_opened: list[str] = []
+        os_opened: list[tuple[str, int | None]] = []
+        real_open = open
+        real_path_open = Path.open
+        real_os_open = os.open
+
+        def spy_open(file, *args, **kwargs):
+            py_opened.append(str(file))
+            return real_open(file, *args, **kwargs)
+
+        def spy_path_open(path_obj, *args, **kwargs):
+            py_opened.append(str(path_obj))
+            return real_path_open(path_obj, *args, **kwargs)
+
+        def spy_os_open(path, flags, *args, **kwargs):
+            os_opened.append((os.fspath(path) if not isinstance(path, int) else str(path), kwargs.get("dir_fd")))
+            return real_os_open(path, flags, *args, **kwargs)
+
+        with (
+            mock.patch("builtins.open", side_effect=spy_open),
+            mock.patch("io.open", side_effect=spy_open),
+            mock.patch.object(Path, "open", spy_path_open),
+            mock.patch("os.open", side_effect=spy_os_open),
+        ):
+            yield py_opened, os_opened
+
+    def _assert_refused_without_opening(
+        self,
+        worktree: Path,
+        head: str,
+        forbidden_tokens: tuple[str, ...],
+        *,
+        expect_refusal: str = "unreadable_metadata: sparse patterns",
+        expected_sparse_flag: str = "false",
+        check_retained: bool = True,
+        expected_worktree_exists: bool = True,
+    ) -> None:
+        config = self._config()
+        record = {
+            "id": self.TASK,
+            "owner": "Antigravity",
+            "reviewer": "Claude",
+            **self.record_fields,
+            "review_submission": {"remote_sha": head},
+        }
+        Path(config["paths"]["status_file"]).write_text(json.dumps({"tasks": [record]}), encoding="utf-8")
+        request = supervisor.DeliveryRequest(
+            agent_id="claude",
+            provider="claude",
+            delivery_mode="claude",
+            message="wake",
+            task_id=self.TASK,
+            reason=supervisor.REASON_REVIEW_READY,
+            metadata={"task": record},
+        )
+        with (
+            mock.patch.object(supervisor, "materialize_worker_context_files", return_value=[]),
+            mock.patch.object(supervisor, "write_activity_log", side_effect=lambda _c, event: self.logs.append(event)),
+        ):
+            for round_number in (1, 2):
+                with self._recorded_all_opens() as (py_opened, os_opened):
+                    asked = worker_workspace.worker_workspace_lease_refusal(
+                        config, self.state, request, target_agent="Claude"
+                    )
+                    ok, message = supervisor.prepare_worker_workspace(
+                        config, self.state, request, queue_event_id="event", target_agent="Claude", base_cache={}
+                    )
+                self.assertIn(expect_refusal, asked or "", f"round {round_number}: {asked}")
+                self.assertNotIn(self.DISABLED_REFUSAL, asked or "", f"round {round_number}: {asked}")
+                self.assertFalse(ok, f"round {round_number}: {message}")
+                self.assertIn(expect_refusal, message or "", f"round {round_number}: {message}")
+                self.assertNotIn(self.DISABLED_REFUSAL, message or "", f"round {round_number}: {message}")
+                for token in (*forbidden_tokens, "sparse-checkout"):
+                    self.assertFalse(
+                        any(token in path for path in py_opened),
+                        f"round {round_number}: unexpected open() on {token!r}: {py_opened}",
+                    )
+                    self.assertFalse(
+                        any(token in path for path, _fd in os_opened),
+                        f"round {round_number}: unexpected os.open() on {token!r}: {os_opened}",
+                    )
+        self.assertEqual(self._registrations(self.BRANCH), [str(worktree)])
+        if check_retained:
+            self.assertEqual(self._retained(), [], "nothing was moved")
+        self.assertEqual(worktree.exists(), expected_worktree_exists)
+        self.assertNotIn("worker_worktree_rebuilt", [event.get("type") for event in self.logs])
+        self.assertEqual(self._out(worktree, "config", "--worktree", "core.sparseCheckout"), expected_sparse_flag)
+
+    def test_refuses_unsafe_sparse_pattern_file_without_reading_protected_body(self) -> None:
+        with self.subTest("sparse=false: symlink to protected body"):
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            secret = Path(self.tmp.name) / "tests" / "sources" / "secret_body.py"
+            secret.parent.mkdir(parents=True, exist_ok=True)
+            secret.write_text("SYNTHETIC_PROTECTED_SECRET\n", encoding="utf-8")
+            sparse = self._sparse_file(worktree)
+            sparse.unlink()
+            sparse.symlink_to(secret)
+            self._assert_refused_without_opening(worktree, head, (str(secret), "secret_body.py"))
+
+        with self.subTest("sparse=true: symlink to protected body"):
+            self.setUp()
+            worktree, head = self._pushed_cross_repo_checkout()
+            secret = Path(self.tmp.name) / "tests" / "sources" / "secret_body_true.py"
+            secret.parent.mkdir(parents=True, exist_ok=True)
+            secret.write_text("SYNTHETIC_PROTECTED_SECRET_TRUE\n", encoding="utf-8")
+            sparse = self._sparse_file(worktree)
+            sparse.unlink()
+            sparse.symlink_to(secret)
+            self._assert_refused_without_opening(
+                worktree, head, (str(secret), "secret_body_true.py"), expected_sparse_flag="true"
+            )
+
+        with self.subTest("sparse=false: dangling symlink to absent protected body"):
+            self.setUp()
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            absent = worktree / self.BODY
+            self.assertFalse(os.path.lexists(absent))
+            sparse = self._sparse_file(worktree)
+            sparse.unlink()
+            sparse.symlink_to(absent)
+            self._assert_refused_without_opening(worktree, head, (self.BODY,))
+
+        with self.subTest("sparse=false: info parent symlink"):
+            self.setUp()
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            redirect = Path(self.tmp.name) / "redirect-info"
+            redirect.mkdir()
+            (redirect / "sparse-checkout").write_text("SYNTHETIC_REDIRECT_BODY\n", encoding="utf-8")
+            info_dir = self._sparse_file(worktree).parent
+            shutil.rmtree(info_dir)
+            info_dir.symlink_to(redirect, target_is_directory=True)
+            self._assert_refused_without_opening(worktree, head, (str(redirect), "redirect-info"))
+
+        with self.subTest("sparse=false: hard link to protected body"):
+            self.setUp()
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            secret = Path(self.tmp.name) / "tests" / "sources" / "hardlink_body.py"
+            secret.parent.mkdir(parents=True, exist_ok=True)
+            secret.write_text("SYNTHETIC_HARDLINK_SECRET\n", encoding="utf-8")
+            sparse = self._sparse_file(worktree)
+            sparse.unlink()
+            os.link(secret, sparse)
+            self._assert_refused_without_opening(worktree, head, (str(secret), "hardlink_body.py"))
+
+        with self.subTest("sparse=false: FIFO"):
+            self.setUp()
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            sparse = self._sparse_file(worktree)
+            sparse.unlink()
+            os.mkfifo(sparse)
+            self._assert_refused_without_opening(worktree, head, ())
+
+        with self.subTest("sparse=false: interrupted aside checkout symlink to protected body"):
+            self.setUp()
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            secret = Path(self.tmp.name) / "tests" / "sources" / "aside_secret.py"
+            secret.parent.mkdir(parents=True, exist_ok=True)
+            secret.write_text("SYNTHETIC_ASIDE_SECRET\n", encoding="utf-8")
+            sparse = self._sparse_file(worktree)
+            sparse.unlink()
+            sparse.symlink_to(secret)
+            aside = worktree.with_name(f"{worktree.name}.retained_20261226T000000000000Z")
+            self._git(self.checkout, "worktree", "move", str(worktree), str(aside))
+            self._assert_refused_without_opening(
+                aside,
+                head,
+                (str(secret), "aside_secret.py"),
+                check_retained=False,
+                expected_worktree_exists=True,
+            )
+            self.assertFalse(worktree.exists())
+            self.assertEqual(self._out(aside, "symbolic-ref", "HEAD"), f"refs/heads/{self.BRANCH}")
+
+    def test_interrupted_rebuild_on_disabled_sparse_cross_repo_checkout(self) -> None:
+        with self.subTest("clean pushed recovers once"):
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            aside = worktree.with_name(f"{worktree.name}.retained_20261226T000000000000Z")
+            self._git(self.checkout, "worktree", "move", str(worktree), str(aside))
+
+            asked, ok, message = self._lease(
+                agent="Claude",
+                reason=supervisor.REASON_REVIEW_READY,
+                review_submission={"remote_sha": head},
+            )
+            self.assertIsNone(asked)
+            self.assertTrue(ok, message)
+            self._assert_rebuilt(worktree, head)
+            self.assertIsNone(worker_workspace._attached_branch(aside))
+            self.assertEqual(self._out(aside, "rev-parse", "HEAD"), head)
+            self.assertEqual(self._out(aside, "config", "--worktree", "core.sparseCheckout"), "false")
+            self.assertFalse(os.path.lexists(aside / self.BODY))
+            self.assertFalse(os.path.lexists(aside / self.ASSET))
+
+        with self.subTest("dirty interrupted aside checkout stays refused"):
+            self.setUp()
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            (worktree / "wip.txt").write_text("unsaved\n", encoding="utf-8")
+            aside = worktree.with_name(f"{worktree.name}.retained_20261226T000000000000Z")
+            self._git(self.checkout, "worktree", "move", str(worktree), str(aside))
+
+            asked, ok, message = self._lease(
+                agent="Claude",
+                reason=supervisor.REASON_REVIEW_READY,
+                review_submission={"remote_sha": head},
+            )
+            self.assertIn("untracked content wip.txt", asked or "")
+            self.assertFalse(ok)
+            self.assertIn("untracked content wip.txt", message or "")
+            self.assertFalse(worktree.exists())
+            self.assertEqual((aside / "wip.txt").read_text(encoding="utf-8"), "unsaved\n")
+            self.assertEqual(self._out(aside, "symbolic-ref", "HEAD"), f"refs/heads/{self.BRANCH}")
+
+        with self.subTest("materialized interrupted aside checkout stays refused"):
+            self.setUp()
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse_and_materialize(worktree)
+            aside = worktree.with_name(f"{worktree.name}.retained_20261226T000000000000Z")
+            self._git(self.checkout, "worktree", "move", str(worktree), str(aside))
+
+            asked, ok, message = self._lease(
+                agent="Claude",
+                reason=supervisor.REASON_REVIEW_READY,
+                review_submission={"remote_sha": head},
+            )
+            self.assertIn("protected_body_materialized", asked or "")
+            self.assertFalse(ok)
+            self.assertIn("protected_body_materialized", message or "")
+            self.assertFalse(worktree.exists())
+            self.assertEqual((aside / self.BODY).read_text(encoding="utf-8"), self.body_text)
+            self.assertEqual(self._out(aside, "symbolic-ref", "HEAD"), f"refs/heads/{self.BRANCH}")
+
+
 if __name__ == "__main__":
     unittest.main()
