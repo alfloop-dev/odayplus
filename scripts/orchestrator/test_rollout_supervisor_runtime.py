@@ -1464,6 +1464,33 @@ class SwitchOrderRolloutTests(WatchdogRolloutHarness):
                     self.assertIsNone(shell.poll())
                     shell.kill()
 
+    def test_runs_that_can_only_partly_be_read_are_not_taken_for_gone(self) -> None:
+        """Between two programs a process shows no arguments; another account's hides its directory."""
+        wrapper = "scripts/run-supervisor-watchdog.sh"
+        real_readlink = os.readlink
+
+        def readlink(path: str | Path, **kwargs: object) -> str:
+            if Path(path).name == "cwd" and not os.path.lexists(path):
+                raise PermissionError(path)
+            return real_readlink(path, **kwargs)
+
+        for number, (label, argv, cwd, expected) in enumerate((
+            ("exec in the runtime", [], self.previous, True),
+            ("exec elsewhere", [], self.root, False),
+            ("hidden, by relative path", ["bash", wrapper], None, True),
+            ("hidden, by path into the runtime", ["bash", str(self.link / wrapper)], None, True),
+            ("hidden, by path into another runtime", ["bash", str(self.other / wrapper)], None, False),
+            ("hidden and unrelated", ["sleep", "60"], None, False),
+        )):
+            with self.subTest(label):
+                process = self.root / f"process-{number}"
+                process.mkdir()
+                (process / "cmdline").write_bytes(b"".join(part.encode() + b"\0" for part in argv))
+                if cwd is not None:
+                    (process / "cwd").symlink_to(cwd)
+                with mock.patch.object(rollout.os, "readlink", readlink):
+                    self.assertEqual(rollout.runs_one_shot(process, self.previous, self.link), expected)
+
     def test_unrelated_shell_in_the_old_runtime_neither_blocks_nor_is_stopped(self) -> None:
         self.spawn_supervisor(self.previous)
         idle = self.pause_shell("sh", "-c", f"cd {self.link} && echo ready && read -r _ && echo done")
