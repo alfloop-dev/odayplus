@@ -183,6 +183,7 @@ async function openWorkspace(page: Page, workspace: string) {
 // never Staging evidence or human visual approval.
 type RingWorkspace = "govern" | "growth";
 const RING_WIDTHS: readonly number[] = [390, 1440];
+const INVITE_MODAL_WIDTHS: readonly number[] = [390, 1024, 1440];
 const EVIDENCE_CHIP = 'section[aria-label="隨附證據"] button[aria-pressed]';
 const RING_CONTROLS: Record<RingWorkspace, ReadonlyArray<{ kind: string; selector: string }>> = {
   govern: [
@@ -308,6 +309,398 @@ async function expectKeyboardFocusRings(page: Page, workspace: RingWorkspace, wi
       ({ kind, name, outlineStyle, outlineWidth, outlineColor, minContrast, clippedBy, box }));
   // Soft: one run reports both workspaces, and any defect still fails the case.
   expect.soft(defects, `${workspace} missing, faint or clipped keyboard focus rings at ${width}px`).toEqual([]);
+}
+
+// ODP-P10-REMOTE-VISUAL-APPROVAL-001-DEV-13 reconnects here for the parent
+// ODP-P10-REMOTE-VISUAL-APPROVAL-001: local synthetic GovernanceWorkspace
+// invited-credentials modal geometry and controlled-clipboard verification
+// only; never remote evidence, F11/VDC/tier2 closure, or visual approval.
+async function expectGovernanceInvitedCredentialsModalLayout(page: Page, width: number, testInfo: TestInfo) {
+  const syntheticUsername = "synthetic-governance-operator-long-username-20261226";
+  const syntheticInvitationId = "inv-71b983f0-236b-441d-a586-bf7c6ea227d3-synthetic-handoff";
+  const syntheticExpiresAt = "2026-12-27T16:00:00Z";
+  const syntheticToken = "SynTestInvToken_0123456789_ABCDEFGHIJKLMNOP";
+  expect(syntheticToken).toMatch(/^[A-Za-z0-9_-]{43}$/);
+  const expectedClipboardText = [
+    `Invitation ID: ${syntheticInvitationId}`,
+    `Username: ${syntheticUsername}`,
+    `Token: ${syntheticToken}`,
+    `Expires: ${syntheticExpiresAt}`,
+  ].join("\n");
+
+  const usersApiPattern = /\/api\/v1\/operator\/users(\/(roles|audit-trail|invite))?(\?.*)?$/;
+  let userListReads = 0;
+  let invitePosts = 0;
+
+  await page.route(usersApiPattern, async (route) => {
+    const request = route.request();
+    const pathname = new URL(request.url()).pathname;
+    if (pathname === "/api/v1/operator/users/roles") {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          roles: [{ role_id: "operations_manager", label: "營運主管", description: "全域監控" }],
+          count: 1,
+        }),
+      });
+      return;
+    }
+    if (pathname === "/api/v1/operator/users/audit-trail") {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ events: [], count: 0 }),
+      });
+      return;
+    }
+    if (pathname === "/api/v1/operator/users/invite" && request.method() === "POST") {
+      const payload = request.postDataJSON() as Record<string, unknown>;
+      expect(payload.username).toBe(syntheticUsername);
+      expect(payload).not.toHaveProperty("initialPassword");
+      expect(payload).not.toHaveProperty("initial_password");
+      invitePosts += 1;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          status: "invited",
+          token: syntheticToken,
+          invitation_id: syntheticInvitationId,
+          expires_at: syntheticExpiresAt,
+        }),
+      });
+      return;
+    }
+    if (pathname === "/api/v1/operator/users" && request.method() === "GET") {
+      userListReads += 1;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          users: [
+            {
+              subject_id: "synthetic-ops-lead",
+              name: "營運主管",
+              email: "synthetic-ops@example.invalid",
+              roles: ["operations_manager"],
+              scope: {
+                tenant_id: "tenant-default",
+                brand_ids: ["brand-a"],
+                region_ids: ["region-north"],
+                store_ids: [],
+                clearance: "CONFIDENTIAL",
+              },
+              status: "active",
+            },
+          ],
+        }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+
+  try {
+    await page.goto("/operator?ws=govern&tab=userManagement");
+    await expect(page.getByTestId("governance-workspace")).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByTestId("user-role-management-controller")).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByTestId("user-row-synthetic-ops-lead")).toBeVisible({ timeout: 30_000 });
+
+    await page.getByTestId("add-user-button").click();
+    await page.getByTestId("edit-subject-id-input").fill(syntheticUsername);
+    await page.getByTestId("edit-name-input").fill("合成治理受邀者");
+    await page.getByTestId("edit-email-input").fill("synthetic-invitee@example.invalid");
+    await page.locator("#user-role-audit-reason").fill("隔離合成資料重現一次性邀請憑證視窗幾何回歸");
+    await page.getByTestId("save-user-roles-submit").click();
+
+    await expect(page.getByTestId("invited-credentials-modal")).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByRole("dialog", { name: "邀請已建立（一次性邀請憑證）" })).toBeVisible();
+    await page.evaluate(() => document.fonts.ready);
+
+    // Return only numeric geometry and booleans; never echo token contents.
+    const geometry = await page.evaluate(
+      ({ token, username, invitationId }) => {
+        const round = (v: number) => Math.round(v * 100) / 100;
+        const modal = document.querySelector<HTMLElement>('[data-testid="invited-credentials-modal"]');
+        const dialog = modal?.querySelector<HTMLElement>('[role="dialog"]') ?? null;
+        const tokenEl = modal?.querySelector<HTMLElement>('[data-testid="invited-password-display"]') ?? null;
+        const copyBtn = modal?.querySelector<HTMLButtonElement>('[data-testid="copy-password-button"]') ?? null;
+        const closeBtn = modal?.querySelector<HTMLButtonElement>('[data-testid="close-credentials-modal"]') ?? null;
+        const card = copyBtn?.parentElement ?? null;
+        const summary = Array.from(dialog?.querySelectorAll("p") ?? []).find((p) => p.querySelector("strong")) ?? null;
+        if (!modal || !dialog || !tokenEl || !copyBtn || !closeBtn || !card || !summary) {
+          throw new Error("invited credentials modal structure incomplete");
+        }
+
+        const vpWidth = document.documentElement.clientWidth;
+        const vpHeight = window.innerHeight;
+        const dialogRect = dialog.getBoundingClientRect();
+        const cardRect = card.getBoundingClientRect();
+        const tokenRect = tokenEl.getBoundingClientRect();
+        const copyRect = copyBtn.getBoundingClientRect();
+        const closeRect = closeBtn.getBoundingClientRect();
+
+        const boxFits = (inner: DOMRect, outer: { left: number; right: number; top: number; bottom: number }) =>
+          inner.width > 0 && inner.height > 0 &&
+          inner.left >= outer.left - 0.5 && inner.right <= outer.right + 0.5 &&
+          inner.top >= outer.top - 0.5 && inner.bottom <= outer.bottom + 0.5;
+        const vpBox = { left: 0, right: vpWidth, top: 0, bottom: vpHeight };
+        const centerHit = (el: HTMLElement, rect: DOMRect) => {
+          const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+          return hit === el || el.contains(hit);
+        };
+        const nonEmptyTextRects = (el: Element) => {
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          return Array.from(range.getClientRects()).filter((r) => r.width > 0.1 && r.height > 0.1);
+        };
+
+        const tokenTextRects = nonEmptyTextRects(tokenEl);
+        const tokenLines = new Set(tokenTextRects.map((r) => Math.round(r.top / 2))).size;
+        const summaryRects = nonEmptyTextRects(summary);
+        const summaryText = summary.textContent ?? "";
+        const tokenText = tokenEl.textContent ?? "";
+        const overlapsTokenDisplay =
+          copyRect.left < tokenRect.right - 0.5 &&
+          copyRect.right > tokenRect.left + 0.5 &&
+          copyRect.top < tokenRect.bottom - 0.5 &&
+          copyRect.bottom > tokenRect.top + 0.5;
+
+        return {
+          viewport: { width: vpWidth, height: vpHeight },
+          docScrollWidth: document.documentElement.scrollWidth,
+          dialog: {
+            left: round(dialogRect.left),
+            right: round(dialogRect.right),
+            top: round(dialogRect.top),
+            bottom: round(dialogRect.bottom),
+            width: round(dialogRect.width),
+            height: round(dialogRect.height),
+            clientWidth: dialog.clientWidth,
+            scrollWidth: dialog.scrollWidth,
+            insideViewport: boxFits(dialogRect, vpBox),
+          },
+          tokenCard: {
+            left: round(cardRect.left),
+            right: round(cardRect.right),
+            top: round(cardRect.top),
+            bottom: round(cardRect.bottom),
+            width: round(cardRect.width),
+            height: round(cardRect.height),
+            insideDialog: boxFits(cardRect, dialogRect),
+          },
+          tokenDisplay: {
+            left: round(tokenRect.left),
+            right: round(tokenRect.right),
+            top: round(tokenRect.top),
+            bottom: round(tokenRect.bottom),
+            width: round(tokenRect.width),
+            height: round(tokenRect.height),
+            lineCount: tokenLines,
+            textIntact: tokenText === token,
+            tokenLength: tokenText.length,
+            allGlyphsInsideCard: tokenTextRects.length > 0 && tokenTextRects.every((r) => boxFits(r, cardRect)),
+            allGlyphsInsideDialog: tokenTextRects.length > 0 && tokenTextRects.every((r) => boxFits(r, dialogRect)),
+            allGlyphsInsideViewport: tokenTextRects.length > 0 && tokenTextRects.every((r) => boxFits(r, vpBox)),
+          },
+          summary: {
+            usernamePresent: summaryText.includes(username),
+            invitationIdPresent: summaryText.includes(invitationId),
+            allGlyphsInsideDialog:
+              summaryRects.length > 0 &&
+              summaryRects.every((r) => r.left >= dialogRect.left - 0.5 && r.right <= dialogRect.right + 0.5),
+            allGlyphsInsideViewport:
+              summaryRects.length > 0 &&
+              summaryRects.every((r) => r.left >= -0.5 && r.right <= vpWidth + 0.5),
+          },
+          copyButton: {
+            left: round(copyRect.left),
+            right: round(copyRect.right),
+            top: round(copyRect.top),
+            bottom: round(copyRect.bottom),
+            width: round(copyRect.width),
+            height: round(copyRect.height),
+            insideCard: boxFits(copyRect, cardRect),
+            insideDialog: boxFits(copyRect, dialogRect),
+            insideViewport: boxFits(copyRect, vpBox),
+            centerHit: centerHit(copyBtn, copyRect),
+            overlapsTokenDisplay,
+          },
+          closeButton: {
+            left: round(closeRect.left),
+            right: round(closeRect.right),
+            top: round(closeRect.top),
+            bottom: round(closeRect.bottom),
+            width: round(closeRect.width),
+            height: round(closeRect.height),
+            insideDialog: boxFits(closeRect, dialogRect),
+            insideViewport: boxFits(closeRect, vpBox),
+            centerHit: centerHit(closeBtn, closeRect),
+          },
+          layoutMode: copyRect.top >= tokenRect.bottom - 0.5 ? "stacked" : "side-by-side",
+        };
+      },
+      { token: syntheticToken, username: syntheticUsername, invitationId: syntheticInvitationId },
+    );
+
+    await testInfo.attach(`governance-invite-modal-${width}.json`, {
+      body: JSON.stringify(
+        { scope: "offline-synthetic-only", notRemoteVisualApproval: true, invitePosts, geometry },
+        null,
+        2,
+      ),
+      contentType: "application/json",
+    });
+
+    expect(invitePosts).toBe(1);
+    expect(geometry.docScrollWidth, `document horizontal overflow at ${width}px`).toBeLessThanOrEqual(width);
+    expect(geometry.dialog.insideViewport, `dialog inside viewport at ${width}px`).toBe(true);
+    expect(geometry.dialog.scrollWidth, `dialog horizontal overflow at ${width}px`).toBeLessThanOrEqual(
+      geometry.dialog.clientWidth + 1,
+    );
+    expect(geometry.tokenCard.insideDialog, `token card inside dialog at ${width}px`).toBe(true);
+    expect(geometry.tokenDisplay.textIntact, `token text intact at ${width}px`).toBe(true);
+    expect(geometry.tokenDisplay.tokenLength).toBe(43);
+    expect(geometry.tokenDisplay.allGlyphsInsideCard, `token glyphs inside card at ${width}px`).toBe(true);
+    expect(geometry.tokenDisplay.allGlyphsInsideDialog, `token glyphs inside dialog at ${width}px`).toBe(true);
+    expect(geometry.tokenDisplay.allGlyphsInsideViewport, `token glyphs inside viewport at ${width}px`).toBe(true);
+    expect(geometry.summary.usernamePresent, `username visible at ${width}px`).toBe(true);
+    expect(geometry.summary.invitationIdPresent, `invitationId visible at ${width}px`).toBe(true);
+    expect(geometry.summary.allGlyphsInsideDialog, `summary glyphs inside dialog at ${width}px`).toBe(true);
+    expect(geometry.summary.allGlyphsInsideViewport, `summary glyphs inside viewport at ${width}px`).toBe(true);
+    expect(geometry.copyButton.insideCard, `copy button inside card at ${width}px`).toBe(true);
+    expect(geometry.copyButton.insideDialog, `copy button inside dialog at ${width}px`).toBe(true);
+    expect(geometry.copyButton.insideViewport, `copy button inside viewport at ${width}px`).toBe(true);
+    expect(geometry.copyButton.centerHit, `copy button center hit at ${width}px`).toBe(true);
+    expect(geometry.copyButton.overlapsTokenDisplay, `copy button overlaps token at ${width}px`).toBe(false);
+    expect(geometry.closeButton.insideDialog, `close button inside dialog at ${width}px`).toBe(true);
+    expect(geometry.closeButton.insideViewport, `close button inside viewport at ${width}px`).toBe(true);
+    expect(geometry.closeButton.centerHit, `close button center hit at ${width}px`).toBe(true);
+    if (width <= 390) {
+      expect(geometry.layoutMode, "390px token card must stack copy button below token").toBe("stacked");
+    }
+
+    const modalAxe = await new AxeBuilder({ page }).include('[data-testid="invited-credentials-modal"]').analyze();
+    expect(
+      modalAxe.violations.map((rule) => [rule.id, rule.nodes.map((node) => node.target)]),
+      `invited credentials modal axe violations at ${width}px`,
+    ).toEqual([]);
+
+    const clipboardState = await page.evaluate(() => {
+      const ownDesc = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+      const key = "__odpInviteClipboardProbe";
+      (window as unknown as Record<string, unknown>)[key] = {
+        hadOwn: Boolean(ownDesc),
+        ownDesc,
+        calls: 0,
+        matchedExpected: false,
+        capturedLength: 0,
+      };
+      return true;
+    });
+    expect(clipboardState).toBe(true);
+
+    try {
+      // 1. Controlled clipboard rejection path
+      await page.evaluate(() => {
+        Object.defineProperty(navigator, "clipboard", {
+          configurable: true,
+          value: {
+            writeText: async () => {
+              throw new Error("Synthetic clipboard denied");
+            },
+          },
+        });
+      });
+      await page.getByTestId("copy-password-button").click();
+      await expect(page.getByTestId("copy-password-error")).toBeVisible();
+      await expect(page.getByTestId("copy-password-error")).toContainText("無法複製邀請");
+      await expect(page.getByTestId("copy-password-button")).not.toHaveText("已複製 ✓");
+      const afterReject = await page.evaluate((expected) => {
+        const text = document.querySelector('[data-testid="invited-password-display"]')?.textContent ?? "";
+        const close = document.querySelector<HTMLElement>('[data-testid="close-credentials-modal"]');
+        const rect = close?.getBoundingClientRect();
+        const hit = rect ? document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2) : null;
+        return {
+          tokenIntact: text === expected,
+          docScrollWidth: document.documentElement.scrollWidth,
+          closeCenterHit: Boolean(close && (hit === close || close.contains(hit))),
+        };
+      }, syntheticToken);
+      expect(afterReject.tokenIntact).toBe(true);
+      expect(afterReject.docScrollWidth).toBeLessThanOrEqual(width);
+      expect(afterReject.closeCenterHit).toBe(true);
+
+      // 2. Controlled clipboard success path (never returns token string to Node)
+      await page.evaluate((expected) => {
+        const probe = (window as unknown as Record<string, {
+          calls: number; matchedExpected: boolean; capturedLength: number;
+        }>).__odpInviteClipboardProbe;
+        probe.calls = 0;
+        probe.matchedExpected = false;
+        probe.capturedLength = 0;
+        Object.defineProperty(navigator, "clipboard", {
+          configurable: true,
+          value: {
+            writeText: async (text: string) => {
+              probe.calls += 1;
+              probe.capturedLength = text.length;
+              probe.matchedExpected = text === expected;
+            },
+          },
+        });
+      }, expectedClipboardText);
+      await page.getByTestId("copy-password-button").click();
+      await expect(page.getByTestId("copy-password-button")).toHaveText("已複製 ✓");
+      await expect(page.getByTestId("copy-password-error")).toHaveCount(0);
+      const copyResult = await page.evaluate(() => {
+        const probe = (window as unknown as Record<string, {
+          calls: number; matchedExpected: boolean; capturedLength: number;
+        }>).__odpInviteClipboardProbe;
+        return {
+          calls: probe.calls,
+          matchedExpected: probe.matchedExpected,
+          capturedLength: probe.capturedLength,
+        };
+      });
+      expect(copyResult).toEqual({
+        calls: 1,
+        matchedExpected: true,
+        capturedLength: expectedClipboardText.length,
+      });
+
+      // 3. Close and one-time clearance path
+      const readsBeforeClose = userListReads;
+      await page.getByTestId("close-credentials-modal").click();
+      await expect(page.getByTestId("invited-credentials-modal")).toHaveCount(0);
+      await expect(page.getByTestId("invited-password-display")).toHaveCount(0);
+      expect(
+        await page.evaluate((token) => document.body.innerText.includes(token), syntheticToken),
+        "token must be cleared from DOM after closing modal",
+      ).toBe(false);
+      await expect(page.getByTestId(`user-row-${syntheticUsername}`)).toHaveCount(0);
+      await expect.poll(() => userListReads).toBeGreaterThan(readsBeforeClose);
+    } finally {
+      await page.evaluate(() => {
+        const key = "__odpInviteClipboardProbe";
+        const store = window as unknown as Record<string, {
+          hadOwn: boolean; ownDesc?: PropertyDescriptor;
+        } | undefined>;
+        const probe = store[key];
+        if (probe) {
+          if (probe.hadOwn && probe.ownDesc) {
+            Object.defineProperty(navigator, "clipboard", probe.ownDesc);
+          } else {
+            delete (navigator as unknown as Record<string, unknown>).clipboard;
+          }
+          delete store[key];
+        }
+      });
+    }
+  } finally {
+    await page.unroute(usersApiPattern);
+  }
 }
 
 // Each width loads five workspaces; a cold dev-server compile needs headroom.
@@ -601,6 +994,9 @@ test.describe("Operator shared header layout", () => {
         if (RING_WIDTHS.includes(width) && (workspace === "govern" || workspace === "growth")) {
           await expectHoverAndSelectedUnchanged(page, workspace, width, testInfo);
           await expectKeyboardFocusRings(page, workspace, width, testInfo);
+        }
+        if (INVITE_MODAL_WIDTHS.includes(width) && workspace === "govern") {
+          await expectGovernanceInvitedCredentialsModalLayout(page, width, testInfo);
         }
       }
 
