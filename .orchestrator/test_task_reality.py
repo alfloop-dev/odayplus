@@ -252,26 +252,22 @@ class BranchDriftTests(unittest.TestCase):
         self.assertEqual(task["delivery"], {"verified_head": HEAD})
 
         # 5. Remote branch disappears with a unique open replacement PR.
-        results = task_reality.reconcile_tasks(
-            [task],
-            probe=lambda _t: {
+        replacement_remote_branches = {"task/T-LIFE-V2"}
+
+        def replacement_probe(t: dict[str, object]) -> dict[str, object]:
+            return {
                 "pull_request": _pr(number=42, state="OPEN", headRefName="task/T-LIFE-V2"),
-                "branch_exists": False,
-            },
-        )
+                "branch_exists": t["branch"] in replacement_remote_branches,
+            }
+
+        results = task_reality.reconcile_tasks([task], probe=replacement_probe)
         self.assertEqual(len(results), 1)
         self.assertEqual([f["kind"] for f in results[0]["findings"]], ["branch_missing"])
         self.assertTrue(results[0]["findings"][0]["repairable"])
         self.assertEqual(results[0]["summary"], "")
         self.assertEqual(task["branch"], "task/T-LIFE-V2")
         self.assertEqual(
-            task_reality.reconcile_tasks(
-                [task],
-                probe=lambda _t: {
-                    "pull_request": _pr(number=42, state="OPEN", headRefName="task/T-LIFE-V2"),
-                    "branch_exists": True,
-                },
-            ),
+            task_reality.reconcile_tasks([task], probe=replacement_probe),
             [],
         )
 
@@ -557,20 +553,16 @@ class ScopeTests(unittest.TestCase):
         self.assertEqual(approved, snapshot)
 
         repairable = _task(id="T-REPAIR", branch="task/T-OLD", pr_number=61)
-        repaired_first = task_reality.reconcile_tasks(
-            [repairable],
-            probe=lambda _t: {
+        remote_branches = {"task/T-NEW"}
+
+        def repair_probe(task: dict[str, object]) -> dict[str, object]:
+            return {
                 "pull_request": _pr(number=61, state="OPEN", headRefName="task/T-NEW"),
-                "branch_exists": False,
-            },
-        )
-        repaired_second = task_reality.reconcile_tasks(
-            [repairable],
-            probe=lambda _t: {
-                "pull_request": _pr(number=61, state="OPEN", headRefName="task/T-NEW"),
-                "branch_exists": True,
-            },
-        )
+                "branch_exists": task["branch"] in remote_branches,
+            }
+
+        repaired_first = task_reality.reconcile_tasks([repairable], probe=repair_probe)
+        repaired_second = task_reality.reconcile_tasks([repairable], probe=repair_probe)
 
         self.assertEqual(len(repaired_first[0]["applied"]), 1)
         self.assertEqual(repairable["branch"], "task/T-NEW")
@@ -840,9 +832,10 @@ class DriverTests(unittest.TestCase):
                 return _pr(number=72, state="OPEN", headRefName="task/T-NEW")
             return None
 
+        remote_branch_set = {"task/T-REVIEW-OK", "task/T-NEW"}
         review_before = deepcopy(review_present)
         with mock.patch.object(
-            self.dispatch_engine, "_remote_branch_names", return_value={"task/T-REVIEW-OK"}
+            self.dispatch_engine, "_remote_branch_names", return_value=set(remote_branch_set)
         ) as remote_branches, mock.patch.object(
             self.dispatch_engine, "_pull_request_record", side_effect=fake_pr
         ), mock.patch.object(
@@ -875,7 +868,7 @@ class DriverTests(unittest.TestCase):
         with mock.patch.object(
             self.dispatch_engine,
             "_remote_branch_names",
-            return_value={"task/T-REVIEW-OK", "task/T-NEW"},
+            return_value=set(remote_branch_set),
         ) as remote_branches, mock.patch.object(
             self.dispatch_engine, "_pull_request_record", side_effect=fake_pr
         ), mock.patch.object(
