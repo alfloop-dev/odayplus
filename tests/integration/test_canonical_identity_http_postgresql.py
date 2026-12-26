@@ -564,3 +564,248 @@ def test_exact_receipt_read_rechecks_each_actual_parent_and_plan_target(canonica
     assert response.status_code == (401 if revocation == "anonymous" else 403), response.text
     assert "receipt" not in response.json() and "NOT_OBSERVED" not in response.text
     assert _state(canonical_graph) == before
+
+
+# --- What each native access record names ---
+#
+# These flows write to the real SQL audit log on the business engine, as the
+# production composition does, and read it back through a separate connection.
+
+@pytest.fixture
+def recorded_access(canonical_graph, identity_api):
+    from shared.infrastructure.persistence.audit_log import DurableAuditLog
+    from tests.integration.test_assisted_listing_identity import independent_canonical_graph
+    from tests.integration.test_network_listing_mutation_atomicity import ObservesDenials
+
+    graph, _, _, database = canonical_graph
+    client = identity_api[0]
+    audit = client.app.state.audit_log = ObservesDenials(graph.engine)
+    with independent_canonical_graph(graph, database) as reopened:
+        reader = DurableAuditLog(reopened.engine)
+        seen = 0
+
+        def since_last():
+            """The access records written since the previous call: outcome, action and target."""
+            nonlocal seen
+            events = [event for event in reader.list_events() if event.event_type == "security.authorization"]
+            fresh, seen = events[seen:], len(events)
+            return [(event.outcome, event.action, event.resource) for event in fresh]
+
+        yield SimpleNamespace(since_last=since_last, open_transactions=audit.open_transactions,
+                              verify=reader.verify_chain)
+
+
+def _allowed(action, *resources):
+    return {("allow", action, resource) for resource in resources}
+
+
+def test_planning_proposal_review_and_readback_record_each_actual_target(canonical_graph, identity_api, recorded_access):
+    from tests.integration.test_assisted_listing_identity import _add_candidate
+
+    graph, ids, _, _ = canonical_graph
+    client, _, _ = identity_api
+    candidate = _add_candidate(canonical_graph)
+    plan = {**_merge(canonical_graph), "candidate_reassignment_plan": [{"candidate_site_id": candidate,
+        "expected_version": 41, "disposition": "REASSIGN", "target_property_id": ids["target"]}]}
+    proposal, intake, path, _ = _proposal(canonical_graph, identity_api, plan=plan)
+    intake, source, target = f"intake/{intake}", f"property/{ids['source']}", f"property/{ids['target']}"
+    listing, candidate = f"listing/{ids['listing']}", f"candidate_site/{candidate}"
+    everything = _allowed("view", source, target, listing, candidate)
+    commands = recorded_access.since_last()
+    assert set(commands) == _allowed("update", intake) | everything, commands
+
+    planning = client.get(path.replace("/identity-decisions", "/identity-context"))
+    assert planning.status_code == 200, planning.text
+    records = recorded_access.since_last()
+    assert set(records) == _allowed("view", intake) | everything and len(records) == 5, records
+
+    client, review_path, review_body, headers = _review_request(canonical_graph, identity_api, proposal)
+    approved = client.post(review_path, json=review_body, headers=headers)
+    assert approved.status_code == 200, approved.text
+    records = recorded_access.since_last()
+    assert set(records) == _allowed("update", intake) | everything, records
+
+    delivery, registry, bundle = _claim(canonical_graph, approved.json()["job_id"])
+    registry.handle(delivery, bundle)
+    assert graph.queue.get(approved.json()["job_id"]).status == JobStatus.SUCCEEDED
+    recorded_access.since_last()
+    decision_path = review_path.removesuffix("/actions/review")
+    for readback in (decision_path, review_path + "/receipt"):
+        response = client.get(readback, headers={"Idempotency-Key": headers["Idempotency-Key"]})
+        assert response.status_code == 200, response.text
+        records = recorded_access.since_last()
+        # The worker's terminal state is read back under the same names as before it ran.
+        assert set(records) == _allowed("view", intake) | everything, records
+    assert client.get(decision_path).json()["status"] == "EXECUTED"
+    assert not recorded_access.open_transactions and recorded_access.verify().ok
+
+
+CASE_ENTRIES = {
+    "options": ("GET", "/match-case/property-options"),
+    "case": ("GET", "/match-case"),
+    "receipt": ("GET", "/match-case/receipt"),
+    "create": ("POST", "/match-case"),
+    "planning": ("GET", None),
+    "propose": ("POST", None),
+}
+
+
+@pytest.mark.parametrize("refused", ["role", "intake", "listing", "property"])
+@pytest.mark.parametrize("name", list(CASE_ENTRIES))
+def test_refused_case_and_identity_entry_keeps_one_denial_of_the_actual_target(
+    canonical_graph, identity_api, recorded_access, name, refused,
+):
+    _, ids, _, db = canonical_graph
+    client, caller, _ = identity_api
+    intake = _parent(canonical_graph)
+    body = _http_command(canonical_graph)
+    key = "synthetic-refused-case-0001"
+    created = client.post(f"/api/v1/intakes/{intake}/match-case", json=body, headers=_headers(17, key))
+    assert created.status_code == 201, created.text
+    case_id = created.json()["match_case_id"]
+    expected, reason = f"intake/{intake}", "SCOPE_DENIED"
+    if refused == "role":
+        caller["principal"] = replace(caller["principal"], roles=frozenset({Role.PLATFORM_ADMIN}))
+        reason = "ROLE_DENIED"
+    else:
+        region = str(uuid4())
+        with db.connect() as connection:
+            if refused != "intake":
+                connection.execute("UPDATE intake.intakes SET region_id=%s WHERE intake_id=%s", (region, intake))
+                # Only the refused Property stays outside; a Listing follows its own Property.
+                connection.execute("UPDATE identity.properties SET region_id=%s WHERE tenant_id=%s AND property_id<>%s",
+                    (region, ids["tenant"], ids["source" if refused == "listing" else "target"]))
+        caller["principal"] = replace(caller["principal"],
+            scope=Scope(tenant_id=ids["tenant"], region_ids=frozenset({region})))
+    recorded_access.since_last()
+    before = _state(canonical_graph)
+    method, suffix = CASE_ENTRIES[name]
+    if suffix is None:
+        path = f"/api/v1/match-cases/{case_id}/identity-" + ("context" if name == "planning" else "decisions")
+    else:
+        path = f"/api/v1/intakes/{intake}{suffix}"
+    sent = {} if method == "GET" else {"json": body if name == "create" else {"decision_type": "MERGE",
+        "plan": _merge(canonical_graph), "risk_acknowledged": True, "reason": "Synthetic refused identity proposal"}}
+    response = client.request(method, path, headers=_headers(17 if name == "create" else 2, key), **sent)
+    records = recorded_access.since_last()
+    print(name, refused, response.status_code, response.text[:200], records)
+    assert _state(canonical_graph) == before
+    if name == "options" and refused in {"listing", "property"}:
+        # The options are projected in SQL, so a Property outside the scope is never offered.
+        assert response.status_code == 200 and expected not in {row[2] for row in records if row[0] == "deny"}
+        assert {row[2] for row in records} == {f"intake/{intake}"} | {
+            f"property/{row['property_id']}" for row in response.json()["items"]}
+        return
+    assert response.status_code == 403 and response.json()["detail"] == reason, response.text
+    (denied,) = [row for row in records if row[0] == "deny"]
+    if refused in {"role", "intake"}:
+        assert denied == ("deny", "update" if method == "POST" else "view", expected)
+    elif refused == "property":
+        assert denied == ("deny", "view", f"property/{ids['target']}")
+    else:
+        # The Listing and the Property it resolves to leave the scope together; either is refused first.
+        assert denied in {("deny", "view", f"listing/{ids['listing']}"), ("deny", "view", f"property/{ids['source']}")}
+        if suffix is not None:
+            assert denied[2].startswith("listing/")
+    # The attempt that preceded the refusal rolled back with it; only the denial remains.
+    assert records == [denied]
+    assert recorded_access.open_transactions == [False] and recorded_access.verify().ok
+
+
+def test_refused_candidate_keeps_one_denial_of_the_candidate(canonical_graph, identity_api, recorded_access, monkeypatch):
+    """A Candidate shares its Property's region, so its own refusal needs an axis withheld here."""
+    from apps.api.app.routes import canonical_identity_decisions
+    from tests.integration.test_assisted_listing_identity import _add_candidate
+
+    _, ids, _, db = canonical_graph
+    client, caller, _ = identity_api
+    candidate, intake, region = _add_candidate(canonical_graph), _parent(canonical_graph), str(uuid4())
+    created = client.post(f"/api/v1/intakes/{intake}/match-case", json=_http_command(canonical_graph),
+        headers=_headers(17, "synthetic-refused-candidate-01"))
+    assert created.status_code == 201, created.text
+    with db.connect() as connection:
+        connection.execute("UPDATE intake.intakes SET region_id=%s WHERE intake_id=%s", (region, intake))
+        connection.execute("UPDATE identity.properties SET region_id=%s WHERE tenant_id=%s", (region, ids["tenant"]))
+    caller["principal"] = replace(caller["principal"],
+        scope=Scope(tenant_id=ids["tenant"], region_ids=frozenset({region})))
+    project = canonical_identity_decisions.native_intake_authorization_resource
+
+    def without_candidate_region(row, **kwargs):
+        resource = project(row, **kwargs)
+        return {**resource, "region_id": None} if "candidate_site_id" in row else resource
+
+    monkeypatch.setattr(canonical_identity_decisions, "native_intake_authorization_resource", without_candidate_region)
+    recorded_access.since_last()
+    before = _state(canonical_graph)
+    response = client.get(f"/api/v1/match-cases/{created.json()['match_case_id']}/identity-context")
+    assert (response.status_code, response.json()["detail"]) == (403, "SCOPE_DENIED")
+    assert recorded_access.since_last() == [("deny", "view", f"candidate_site/{candidate}")]
+    assert recorded_access.open_transactions == [False] and _state(canonical_graph) == before
+
+
+@pytest.mark.parametrize("method,url,source", [
+    ("URL", "https://synthetic.example.invalid/listing/1", "synthetic-feed"),
+    ("MANUAL", None, "synthetic-feed"),
+    ("MANUAL", None, None),
+    ("APPROVED_FEED", None, "synthetic-feed"),
+], ids=["url", "manual", "no-url", "source"])
+def test_every_kind_of_intake_keeps_one_case_and_one_identity_writer(
+    canonical_graph, identity_api, recorded_access, method, url, source,
+):
+    graph, ids, _, db = canonical_graph
+    client, caller, _ = identity_api
+    intake = _parent(canonical_graph)
+    with db.connect() as connection:
+        connection.execute("UPDATE intake.intakes SET intake_method=%s,original_url=%s,source_id=%s WHERE intake_id=%s",
+            (method, url, source, intake))
+    path, body = f"/api/v1/intakes/{intake}/match-case", _http_command(canonical_graph)
+    created = client.post(path, json=body, headers=_headers(17, "synthetic-one-owner-000001"))
+    assert created.status_code == 201, created.text
+    case_id = created.json()["match_case_id"]
+    assert {row for row in recorded_access.since_last() if row[1] == "update"} == _allowed("update", f"intake/{intake}")
+    before = _state(canonical_graph)
+    # Another command on the same Intake opens no second case, whichever version it names.
+    for version, key in ((17, "synthetic-one-owner-000002"), (18, "synthetic-one-owner-000003")):
+        assert client.post(path, json=body, headers=_headers(version, key)).status_code == 409
+    assert _state(canonical_graph) == before
+    selected = client.get(path)
+    assert selected.status_code == 200, selected.text
+    assert (selected.json()["match_case_id"], selected.json()["intake_id"]) == (case_id, intake)
+    proposal_path = f"/api/v1/match-cases/{case_id}/identity-decisions"
+    proposed = {"decision_type": "MERGE", "plan": _merge(canonical_graph), "risk_acknowledged": True,
+                "reason": "Synthetic proposal from this kind of Intake"}
+    proposals = []
+    for version, key in ((2, "synthetic-one-owner-000004"), (3, "synthetic-one-owner-000005")):
+        response = client.post(proposal_path, json=proposed, headers=_headers(version, key))
+        assert response.status_code == 201, response.text
+        proposals.append(response.json())
+    # A later proposal supersedes the earlier one, so only one can reach the graph writer.
+    caller["principal"] = replace(caller["principal"], subject_id=ids["reviewer"])
+
+    def approve(proposal, case_version, key):
+        return client.post(f"/api/v1/canonical-identity-decisions/{proposal['decision_id']}/actions/review",
+            json={"decision": "APPROVE", "expected_case_version": case_version, "risk_acknowledged": True,
+                  "reason": "Independent synthetic review of one proposal"}, headers=_headers(2, key))
+
+    before = _state(canonical_graph)
+    for version, key in ((3, "synthetic-one-owner-000006"), (4, "synthetic-one-owner-000007")):
+        superseded = approve(proposals[0], version, key)
+        assert superseded.status_code == 409, superseded.text
+    assert _state(canonical_graph) == before
+    approved = approve(proposals[1], 4, "synthetic-one-owner-000008")
+    assert approved.status_code == 200, approved.text
+    delivery, registry, bundle = _claim(canonical_graph, approved.json()["job_id"])
+    registry.handle(delivery, bundle)
+    with graph.transaction(ids["tenant"]):
+        cases = graph.engine.query("SELECT match_case_id FROM identity.match_cases WHERE tenant_id=? AND intake_id=?",
+            (ids["tenant"], intake))
+        executed = graph.engine.query("SELECT match_decision_id FROM identity.match_decisions WHERE tenant_id=? "
+            "AND match_case_id=? AND status='EXECUTED'", (ids["tenant"], case_id))
+    assert [row["match_case_id"] for row in cases] == [case_id]
+    assert [row["match_decision_id"] for row in executed] == [proposals[1]["decision_id"]]
+    recorded_access.since_last()
+    readback = client.get(f"/api/v1/canonical-identity-decisions/{proposals[1]['decision_id']}")
+    assert readback.status_code == 200, readback.text
+    assert (readback.json()["match_case_id"], readback.json()["status"]) == (case_id, "EXECUTED")
+    assert set(recorded_access.since_last()) == _allowed("view", f"intake/{intake}", f"property/{ids['source']}",
+        f"property/{ids['target']}", f"listing/{ids['listing']}")

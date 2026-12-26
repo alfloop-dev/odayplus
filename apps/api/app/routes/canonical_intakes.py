@@ -17,9 +17,10 @@ from apps.api.app.routes.canonical_match_cases import (
     _CANONICAL_PRINCIPAL_PRECONDITIONS,
     NativeReceiptCommitted,
     NativeReceiptNotObserved,
-    _check_canonical_principal,
+    _concerns_verified_caller,
     _http_errors,
     _receipt_observation,
+    _recorded_access,
 )
 from apps.api.oday_api.security.dependencies import principal_from_headers
 from modules.external_data.security.assisted_listing_retrieval import (
@@ -27,7 +28,6 @@ from modules.external_data.security.assisted_listing_retrieval import (
 )
 from modules.listing.application.intake_authorization import (
     authorize_intake_action,
-    deferred_denials,
     mask_intake,
     native_intake_authorization_resource,
 )
@@ -611,7 +611,7 @@ def create_canonical_intakes_router(store) -> APIRouter:
         principal = principal_from_headers(request.headers)
         if not principal.authenticated:
             raise HTTPException(401, "principal not authenticated")
-        _check_canonical_principal(request, principal)
+        _concerns_verified_caller(request, principal)
         bundle = getattr(request.app.state, "persistence_bundle", None)
         if (bundle is None or getattr(getattr(bundle, "engine", None), "dialect", None) != "postgresql"
                 or getattr(bundle, "assisted_intake_store", None) is not store
@@ -638,26 +638,17 @@ def create_canonical_intakes_router(store) -> APIRouter:
         except FeatureFlagStoreUnavailable as exc:
             raise HTTPException(503, "FEATURE_FLAG_STORE_UNAVAILABLE") from exc
 
-    @contextmanager
-    def read_transaction(request, repo, tenant):
-        """One read's SQL transaction, and the audit its access checks write to.
-
-        A refusal rolls the transaction back, so its denial is written after it.
-        """
-        with deferred_denials(getattr(request.app.state, "audit_log", None)) as audit, repo.graph.transaction(tenant):
-            yield audit
-
-    def authorize(request, principal, repo, row, action="view", *, listing_context=None, flag_owner=None, audit=None):
+    def authorize(request, principal, repo, row, action="view", *, listing_context=None, flag_owner=None):
         authorize_intake_action(principal, action,
             resource=native_intake_authorization_resource(row, graph=repo.graph, listing_context=listing_context),
-            audit_log=getattr(request.app.state, "audit_log", None) if audit is None else audit,
+            audit_log=request.state.canonical_access_audit,
             correlation_id=request.headers.get("x-correlation-id"),
             required_feature_flag=("assisted_intake_v1_read", flag_owner) if flag_owner is not None else None)
 
-    def authorize_read_collection(request, principal, flags, audit=None):
+    def authorize_read_collection(request, principal, flags):
         authorize_intake_action(principal, "view", tenant_id=principal.tenant_id,
             collection_scope={}, collection_rows_projected=True,
-            audit_log=getattr(request.app.state, "audit_log", None) if audit is None else audit,
+            audit_log=request.state.canonical_access_audit,
             correlation_id=request.headers.get("x-correlation-id"),
             required_feature_flag=("assisted_intake_v1_read", flags))
 
@@ -792,7 +783,7 @@ def create_canonical_intakes_router(store) -> APIRouter:
     def page(request: Request, processing_state: IntakeStage | None = None,
              page_size: Annotated[int, Query(ge=1, le=100)] = 25,
              cursor: Annotated[str | None, Query(max_length=2048)] = None):
-        with _http_errors():
+        with _recorded_access(request), _http_errors():
             principal, repo = context(request)
             tenant = principal.tenant_id
             flags = read_flag_owner(request, repo)
@@ -810,12 +801,12 @@ def create_canonical_intakes_router(store) -> APIRouter:
                     raise HTTPException(422, "CANONICAL_INTAKE_CURSOR_QUERY_MISMATCH")
                 position = decoded.submitted_at.isoformat(), str(decoded.intake_id)
             is_staff = principal.has_role(Role.EXPANSION_USER) and not principal.has_role(Role.SITE_REVIEWER, Role.EXECUTIVE)
-            with read_transaction(request, repo, tenant) as audit:
+            with repo.graph.transaction(tenant):
                 rows = repo.page(tenant, scope=principal.scope, owner=principal.subject_id if is_staff else None,
                                  state=processing_state.value if processing_state else None,
                                  before=position, limit=page_size + 1)
                 for row in rows:
-                    authorize(request, principal, repo, row, flag_owner=flags, audit=audit)
+                    authorize(request, principal, repo, row, flag_owner=flags)
                 selected = rows[:page_size]
                 next_cursor = None
                 if len(rows) > page_size:
@@ -830,15 +821,15 @@ def create_canonical_intakes_router(store) -> APIRouter:
                 response_model=CanonicalIntakeDetail, responses=errors, openapi_extra=_CANONICAL_PRINCIPAL_PRECONDITIONS)
     def get(intake_id: UUID, request: Request, response: Response,
             include_source: bool = False, include_history: bool = False, include_evidence: bool = False):
-        with _http_errors(), _evidence_errors():
+        with _recorded_access(request), _http_errors(), _evidence_errors():
             principal, repo = context(request)
             flags = read_flag_owner(request, repo)
-            with read_transaction(request, repo, principal.tenant_id) as audit:
+            with repo.graph.transaction(principal.tenant_id):
                 evidence_before = NativeParserCommandBudget(NativeParserSQLClock(repo.engine)) if include_evidence else None
                 if evidence_before:
                     evidence_before()
                 row = repo.get(principal.tenant_id, str(intake_id))
-                authorize(request, principal, repo, row, flag_owner=flags, audit=audit)
+                authorize(request, principal, repo, row, flag_owner=flags)
                 resolution = None
                 if row["resolved_listing_id"] is not None:
                     listing = repo.graph._one("SELECT * FROM expansion.listings WHERE tenant_id=? AND listing_id=?",
@@ -848,8 +839,8 @@ def create_canonical_intakes_router(store) -> APIRouter:
                         (principal.tenant_id, resolved["effective_property_id"]))
                     # Intake ownership grants no access to a resolved Listing
                     # or a subsequently merged Property outside current scope.
-                    authorize(request, principal, repo, listing, listing_context=(resolved, prop), flag_owner=flags, audit=audit)
-                    authorize(request, principal, repo, prop, flag_owner=flags, audit=audit)
+                    authorize(request, principal, repo, listing, listing_context=(resolved, prop), flag_owner=flags)
+                    authorize(request, principal, repo, prop, flag_owner=flags)
                     fields = []
                     if listing["current_revision_id"] is not None:
                         revision = repo.graph._one("SELECT effective_values,parser_run_id,source_snapshot_id "
@@ -914,14 +905,14 @@ def create_canonical_intakes_router(store) -> APIRouter:
         cursor: Annotated[str | None, Query(max_length=2048)] = None,
         page_size: Annotated[int, Query(ge=1, le=25)] = 25,
     ):
-        with _http_errors(), _evidence_errors():
+        with _recorded_access(request), _http_errors(), _evidence_errors():
             principal, repo = context(request)
             flags = read_flag_owner(request, repo)
-            with read_transaction(request, repo, principal.tenant_id) as audit:
+            with repo.graph.transaction(principal.tenant_id):
                 before = NativeParserCommandBudget(NativeParserSQLClock(repo.engine))
                 before()
                 row = repo.get(principal.tenant_id, str(intake_id))
-                authorize(request, principal, repo, row, flag_owner=flags, audit=audit)
+                authorize(request, principal, repo, row, flag_owner=flags)
                 page = evidence_page(principal, repo, row, intake_version, cursor, page_size, before)
                 response.headers["Cache-Control"] = "no-store"
                 return page
@@ -933,13 +924,13 @@ def create_canonical_intakes_router(store) -> APIRouter:
         cursor: Annotated[str | None, Query(max_length=2048)] = None,
         page_size: Annotated[int, Query(ge=1, le=25)] = 25,
     ):
-        with _http_errors():
+        with _recorded_access(request), _http_errors():
             principal, repo = context(request)
             flags = read_flag_owner(request, repo)
             tenant, selected_id = principal.tenant_id, str(intake_id)
-            with read_transaction(request, repo, tenant) as audit:
+            with repo.graph.transaction(tenant):
                 row = repo.get(tenant, selected_id)
-                authorize(request, principal, repo, row, flag_owner=flags, audit=audit)
+                authorize(request, principal, repo, row, flag_owner=flags)
                 value = history_page(principal, repo, row, intake_version, cursor, page_size)
                 response.headers["Cache-Control"] = "no-store"
                 response.headers["ETag"] = f'W/"{intake_version}"'
@@ -951,14 +942,14 @@ def create_canonical_intakes_router(store) -> APIRouter:
     def parser_fields(intake_id: UUID, parser_run_id: UUID, request: Request, response: Response,
         intake_version: Annotated[int, Query(ge=1)], parser_run_version: Annotated[int, Query(ge=1)],
     ):
-        with _http_errors(), _evidence_errors():
+        with _recorded_access(request), _http_errors(), _evidence_errors():
             principal, repo = context(request)
             flags = read_flag_owner(request, repo)
-            with read_transaction(request, repo, principal.tenant_id) as audit:
+            with repo.graph.transaction(principal.tenant_id):
                 before = NativeParserCommandBudget(NativeParserSQLClock(repo.engine))
                 before()
                 row = repo.get(principal.tenant_id, str(intake_id))
-                authorize(request, principal, repo, row, flag_owner=flags, audit=audit)
+                authorize(request, principal, repo, row, flag_owner=flags)
                 value = repo.parser_fields(row, str(parser_run_id), intake_version=intake_version,
                     run_version=parser_run_version, before=before)
                 value["fields"] = mask_intake(principal, {"fields": value["fields"]})["fields"]
@@ -975,17 +966,17 @@ def create_canonical_intakes_router(store) -> APIRouter:
     def submission_receipt(request: Request, response: Response,
         key: Annotated[str, Header(alias="Idempotency-Key", min_length=16, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$")],
     ):
-        with _http_errors():
+        with _recorded_access(request), _http_errors():
             principal, repo = context(request)
             flags = read_flag_owner(request, repo)
-            with read_transaction(request, repo, principal.tenant_id) as audit:
-                authorize_read_collection(request, principal, flags, audit)
+            with repo.graph.transaction(principal.tenant_id):
+                authorize_read_collection(request, principal, flags)
                 prior = store.read_command_replay(principal.tenant_id, principal.subject_id, "submitCanonicalIntake", key)
                 observed = _receipt_observation(CanonicalIntakeReceipt, prior[1] if prior else None,
                     prior[2] if prior else None, expected_status=201)
                 if isinstance(observed, NativeReceiptCommitted):
                     row = repo.get(principal.tenant_id, str(observed.receipt.intake_id))
-                    authorize(request, principal, repo, row, flag_owner=flags, audit=audit)
+                    authorize(request, principal, repo, row, flag_owner=flags)
                     if (row["submitter_subject_id"] != principal.subject_id
                             or row["intake_method"] != observed.receipt.intake_method
                             or row["correlation_id"] != str(observed.receipt.correlation_id)):
@@ -998,7 +989,7 @@ def create_canonical_intakes_router(store) -> APIRouter:
     def submit(body: SubmitCanonicalIntakeRequest, request: Request, response: Response,
         key: Annotated[str, Header(alias="Idempotency-Key", min_length=16, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$")],
     ):
-        with _http_errors():
+        with _recorded_access(request), _http_errors():
             principal, repo = context(request)
             tenant, actor = principal.tenant_id, principal.subject_id
             scope = body.scope.model_dump(mode="json")
@@ -1039,7 +1030,7 @@ def create_canonical_intakes_router(store) -> APIRouter:
         key: Annotated[str, Header(alias="Idempotency-Key", min_length=16, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$")],
         if_match: Annotated[str, Header(alias="If-Match", pattern=r'^W/"[1-9][0-9]*"$')],
     ):
-        with _http_errors():
+        with _recorded_access(request), _http_errors():
             principal, repo = context(request)
             tenant, actor = principal.tenant_id, principal.subject_id
             digest = hashlib.sha256(json.dumps({"body": body.model_dump(mode="json"), "if_match": if_match},
@@ -1074,7 +1065,7 @@ def create_canonical_intakes_router(store) -> APIRouter:
         key: Annotated[str, Header(alias="Idempotency-Key", min_length=16, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$")],
         if_match: Annotated[str, Header(alias="If-Match", pattern=r'^W/"[1-9][0-9]*"$')],
     ):
-        with _http_errors(), _recheck_errors():
+        with _recorded_access(request), _http_errors(), _recheck_errors():
             principal, repo = context(request)
             owner = NativeIntakeSourcePolicyRecheckOwner(repo.graph)
             tenant, actor = principal.tenant_id, principal.subject_id
@@ -1111,7 +1102,7 @@ def create_canonical_intakes_router(store) -> APIRouter:
         key: Annotated[str, Header(alias="Idempotency-Key", min_length=16, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$")],
         if_match: Annotated[str, Header(alias="If-Match", pattern=r'^W/"[1-9][0-9]*"$')],
     ):
-        with _http_errors(), _assisted_errors():
+        with _recorded_access(request), _http_errors(), _assisted_errors():
             principal, repo = context(request)
             receipt, replayed = NativeAssistedEntryRequestOwner(repo.graph).request(principal, str(intake_id),
                 expected_version=int(if_match[3:-1]), command=body, idempotency_key=key)
@@ -1126,15 +1117,15 @@ def create_canonical_intakes_router(store) -> APIRouter:
     def assisted_entry_receipt(intake_id: UUID, request: Request, response: Response,
         key: Annotated[str, Header(alias="Idempotency-Key", min_length=16, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$")],
     ):
-        with _http_errors(), _assisted_errors():
+        with _recorded_access(request), _http_errors(), _assisted_errors():
             principal, repo = context(request)
             flags = read_flag_owner(request, repo)
             owner = NativeAssistedEntryRequestOwner(repo.graph)
-            with read_transaction(request, repo, principal.tenant_id) as audit:
+            with repo.graph.transaction(principal.tenant_id):
                 before = NativeIntakeCommandBudget(owner.source.source)
                 before()
                 row = repo.get(principal.tenant_id, str(intake_id))
-                authorize(request, principal, repo, row, flag_owner=flags, audit=audit)
+                authorize(request, principal, repo, row, flag_owner=flags)
                 before()
                 receipt = owner.read_receipt(principal, str(intake_id), key, before=before)
                 observed = _receipt_observation(CanonicalIntakeAssistedEntryRequestReceipt, receipt, 202, expected_status=202)
@@ -1144,7 +1135,7 @@ def create_canonical_intakes_router(store) -> APIRouter:
 
     def withdraw_command(intake_id, request_id, body, request, response, key, if_match, kind):
         errors_context = _recheck_errors if kind == "SOURCE_POLICY_RECHECK" else _assisted_errors
-        with _http_errors(), errors_context():
+        with _recorded_access(request), _http_errors(), errors_context():
             principal, repo = context(request)
             receipt, replayed = NativeIntakeCommandWithdrawalOwner(repo.graph).cancel(principal, str(intake_id), str(request_id),
                 request_kind=kind, expected_version=int(if_match[3:-1]), reason=body.reason, idempotency_key=key)
