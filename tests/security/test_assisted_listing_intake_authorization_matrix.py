@@ -584,7 +584,7 @@ def test_native_parser_confidence_and_reason_follow_original_field_mask(
 V1_TENANT, V1_OTHER_TENANT = "00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000002"
 V1_MANAGER, V1_REVIEWER = "00000000-0000-0000-0000-000000000101", "00000000-0000-0000-0000-000000000102"
 INTAKE, ASSIGNMENT, SLA, JOB, PROMOTION, DECISION, CORRECTION = (
-    f"00000000-0000-0000-0000-0000000009{index:02d}" for index in range(1, 8))
+    f"00000000-0000-0000-0000-000000000a{index:02d}" for index in range(1, 8))
 CORRELATION = "00000000-0000-0000-0000-000000000990"
 RISK = {"reason": "Synthetic governed reason", "risk_acknowledged": True}
 REASON = {"reason": "Synthetic governed reason"}
@@ -872,6 +872,10 @@ def _v1_auth_row(**changes):
     ({"id": "L-104", "intake_id": INTAKE, "tenantId": V1_TENANT}, "listing/L-104"),
     ({"listing_id": "L-105", "intake_id": INTAKE, "tenant_id": V1_TENANT}, "listing/L-105"),
     ({"listing_id": "L-106", "property_id": "P-1", "tenant_id": V1_TENANT}, "listing/L-106"),
+    ({"id": "L-107", "property_id": "P-1", "candidate_site_id": "C-1", "tenantId": V1_TENANT}, "listing/L-107"),
+    # A type the resource claims for itself is never read.
+    ({"id": "L-108", "type": "property", "resource_type": "candidate_site", "kind": "intake",
+      "property_id": "P-1", "tenantId": V1_TENANT}, "listing/L-108"),
     # A proposal or a workflow row with no linked Intake is named by its own identifier.
     ({"match_case_id": "M-1", "tenant_id": V1_TENANT}, "match_case/M-1"),
     ({"property_id": "P-1", "tenant_id": V1_TENANT}, "property/P-1"),
@@ -949,6 +953,132 @@ def test_naming_the_record_opens_no_waiver_it_did_not_open_before(scope, allowed
         except HTTPException as exc:
             assert (exc.status_code, exc.detail) == (403, "TENANT_SCOPE_DENIED")
     assert opened == allowed_for
+
+
+# --- Native rows through the projection the three native routers share --------
+
+NATIVE = {name: f"00000000-0000-0000-0000-000000000a{index:02d}"
+          for index, name in enumerate(("property", "candidate", "listing", "source_listing", "intake", "region"), 1)}
+
+
+class _NativeGraph:
+    """The two reads the projection makes, over one effective Property."""
+
+    def __init__(self, tenant):
+        self.prop = {"tenant_id": tenant, "property_id": NATIVE["property"], "region_id": NATIVE["region"], "version": 3}
+
+    def _one(self, query, values):
+        assert "identity.properties" in query and values == (self.prop["tenant_id"], NATIVE["property"])
+        return self.prop
+
+    def resolve_listing(self, tenant, listing_id):
+        return {"listing_id": listing_id, "listing_version": 1, "effective_property_id": NATIVE["property"],
+                "current_property_version": 3}
+
+
+# Rows with the columns of their real tables. ``candidate_sites`` keeps a legacy ``listing_id``.
+NATIVE_ROWS = {
+    "property": ({"property_id": NATIVE["property"], "region_id": NATIVE["region"], "version": 3},
+                 f"property/{NATIVE['property']}"),
+    "candidate": ({"candidate_site_id": NATIVE["candidate"], "listing_id": None, "property_id": NATIVE["property"],
+                   "source_listing_id": NATIVE["source_listing"], "promotion_decision_id": DECISION, "version": 41},
+                  f"candidate_site/{NATIVE['candidate']}"),
+    "candidate-with-legacy-listing": (
+        {"candidate_site_id": NATIVE["candidate"], "listing_id": NATIVE["listing"], "property_id": NATIVE["property"],
+         "source_listing_id": NATIVE["source_listing"], "promotion_decision_id": DECISION, "version": 41},
+        f"candidate_site/{NATIVE['candidate']}"),
+    "listing": ({"listing_id": NATIVE["listing"], "property_id": NATIVE["property"], "source_listing_id": "provider-1",
+                 "version": 1}, f"listing/{NATIVE['listing']}"),
+    "listing-without-property": ({"listing_id": NATIVE["listing"], "property_id": None, "version": 1},
+                                 f"listing/{NATIVE['listing']}"),
+    "intake": ({"intake_id": NATIVE["intake"], "resolved_listing_id": NATIVE["listing"], "original_url": None,
+                "submitter_subject_id": V1_MANAGER, "region_id": NATIVE["region"], "version": 1},
+               f"intake/{NATIVE['intake']}"),
+}
+
+
+def _native_resource(name, tenant):
+    from modules.listing.application.intake_authorization import (
+        native_intake_authorization_resource,
+    )
+
+    return native_intake_authorization_resource({**NATIVE_ROWS[name][0], "tenant_id": tenant}, graph=_NativeGraph(tenant))
+
+
+@pytest.mark.parametrize("refusal", [None, "TENANT_SCOPE_DENIED", "SCOPE_DENIED", "ROLE_DENIED"])
+@pytest.mark.parametrize("name", list(NATIVE_ROWS))
+def test_native_projection_records_its_own_type_and_id_when_allowed_and_denied(name, refusal):
+    from fastapi import HTTPException
+
+    from modules.listing.application.intake_authorization import authorize_intake_action
+    from shared.audit import InMemoryAuditLog
+    from shared.auth import Principal, Role, Scope
+
+    tenant = V1_OTHER_TENANT if refusal == "TENANT_SCOPE_DENIED" else V1_TENANT
+    region = V1_TENANT if refusal == "SCOPE_DENIED" else NATIVE["region"]
+    role = Role.PRICING_MANAGER if refusal == "ROLE_DENIED" else Role.SITE_REVIEWER
+    principal = Principal(V1_MANAGER, roles=frozenset({role}),
+                          scope=Scope(tenant_id=V1_TENANT, region_ids=frozenset({region})))
+    audit_log, detail = InMemoryAuditLog(), None
+    try:
+        authorize_intake_action(principal, "view", _native_resource(name, tenant), audit_log=audit_log)
+    except HTTPException as exc:
+        detail = (exc.status_code, exc.detail)
+    assert detail == (None if refusal is None else (403, refusal))
+    (event,) = audit_log.list_events()
+    assert (event.outcome, event.resource) == ("allow" if refusal is None else "deny", NATIVE_ROWS[name][1])
+
+
+def test_a_raw_candidate_row_is_not_recorded_as_its_property():
+    from modules.listing.application.intake_authorization import intake_access_denial
+    from shared.auth import Action, Principal, Role, Scope
+
+    principal = Principal(V1_MANAGER, roles=frozenset({Role.SITE_REVIEWER}), scope=Scope(tenant_id=V1_TENANT))
+    row = {**NATIVE_ROWS["candidate"][0], "tenant_id": V1_TENANT}
+    denial = intake_access_denial(principal, Action.VIEW, row, reason="synthetic", correlation_id=None)
+    assert denial.resource == f"candidate_site/{NATIVE['candidate']}"
+
+
+@pytest.mark.parametrize("scope,opened", [
+    # What each waiver opened while these records still read ``listing``.
+    ({"listing"}, set(NATIVE_ROWS) - {"intake"}),
+    ({"intake"}, {"intake"}),
+    ({"property", "candidate_site", "listing_collection"}, set()),
+])
+def test_naming_a_native_target_changes_no_waiver(scope, opened):
+    from datetime import UTC, datetime, timedelta
+
+    from fastapi import HTTPException
+
+    from modules.listing.application.intake_authorization import (
+        _waiver_target,
+        authorize_intake_action,
+    )
+    from shared.audit import InMemoryAuditLog
+    from shared.auth import Principal, Role, Scope, TenantAccessWaiver, TenantAccessWaiverRegistry
+
+    registry = TenantAccessWaiverRegistry()
+    registry.register_signer("synthetic-signer")
+    waiver = TenantAccessWaiver(
+        waiver_id="SYNTHETIC-NATIVE-WAIVER", principal_id=V1_MANAGER, target_tenant_id=V1_OTHER_TENANT,
+        scope=frozenset(scope), approved_by="synthetic-signer", reason="Synthetic approved risk",
+        expires_at=datetime.now(UTC) + timedelta(days=1))
+    registry.register(waiver)
+    principal = Principal(V1_MANAGER, roles=frozenset({Role.SITE_REVIEWER}), scope=Scope(tenant_id=V1_TENANT))
+    observed = set()
+    for name, (_, expected) in NATIVE_ROWS.items():
+        resource, audit_log = _native_resource(name, V1_OTHER_TENANT), InMemoryAuditLog()
+        assert _waiver_target(resource) == ("intake" if name == "intake" else "listing", expected.partition("/")[2])
+        try:
+            authorize_intake_action(principal, "view", resource, waiver=waiver, waiver_registry=registry,
+                                    audit_log=audit_log)
+            observed.add(name)
+        except HTTPException as exc:
+            assert (exc.status_code, exc.detail) == (403, "TENANT_SCOPE_DENIED")
+        (event,) = audit_log.list_events()
+        # The record names the actual target, whichever name opened it.
+        assert (event.outcome, event.resource) == ("allow" if name in observed else "deny", expected)
+    assert observed == opened
 
 
 # --- Requests and proposals that name no stored Intake -----------------------

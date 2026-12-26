@@ -196,19 +196,28 @@ def _is_v1_intake(resource: dict[str, Any]) -> bool:
         resource.get(name) for name in ("id", "listingId", "listing_id"))
 
 
+# The key of each native table row an Intake check can concern. A CandidateSite
+# also refers to a Listing and a Property, and a Listing to a Property, so the
+# row that refers to the others comes first.
+_NATIVE_IDENTIFIERS = (
+    ("intake_id", "intake"), ("candidate_site_id", "candidate_site"), ("listing_id", "listing"),
+    ("property_id", "property"),
+)
+
 # The identifier of a row or proposal that names no Intake, the narrowest first.
 _OWN_IDENTIFIERS = (
     ("decision_id", "identity_decision"), ("sla_instance_id", "sla_instance"), ("assignment_id", "assignment"),
-    ("match_case_id", "match_case"), ("property_id", "property"),
+    ("match_case_id", "match_case"), ("candidate_site_id", "candidate_site"), ("property_id", "property"),
 )
 
 
 def _access_target(resource: dict[str, Any] | None, tenant_id: str | None) -> ResourceDescriptor:
     """Name what an access record is about: one object, or a collection.
 
-    A V1 row belongs to its Intake and is named by it. A resource that carries
-    no identifier is a request to create one, so it is made on the collection,
-    in the tenant the request declares.
+    A V1 row belongs to its Intake and is named by it. A native row is named by
+    the table key its ``id`` was projected from, never by a type it states. A
+    resource that carries no identifier is a request to create one, so it is
+    made on the collection, in the tenant the request declares.
     """
     if resource is None:
         return ResourceDescriptor(type=COLLECTION_RESOURCE_TYPE, resource_id=None,
@@ -217,7 +226,9 @@ def _access_target(resource: dict[str, Any] | None, tenant_id: str | None) -> Re
     if _is_v1_intake(resource):
         kind, identifier = "intake", resource["intake_id"]
     elif own := resource.get("id") or resource.get("listingId") or resource.get("listing_id"):
-        kind, identifier = "intake" if "url" in resource or "parsedFields" in resource else "listing", own
+        kind = ("intake" if "url" in resource or "parsedFields" in resource else
+                next((name for key, name in _NATIVE_IDENTIFIERS if resource.get(key) == own), "listing"))
+        identifier = own
     else:
         kind, identifier = next(((name, resource[key]) for key, name in _OWN_IDENTIFIERS if resource.get(key)),
                                 (kind, identifier))
@@ -299,13 +310,13 @@ def native_intake_authorization_resource(row: dict[str, Any], *, graph: Any,
 
     The native routers share this representation, including the Intake
     discriminator and concrete target ID used by security audit and waivers.
+    ``id`` repeats the row's own key, by which ``_access_target`` names its type.
     Listing region follows its actual effective Property; CandidateSite region
     follows its explicitly bound Property, without silently reassigning it.
     Other scope axes are never borrowed from the Intake or the caller.
     """
     resource = {**row, "submitter": row.get("submitter_subject_id"),
-        "id": next((row[name] for name in ("intake_id", "candidate_site_id", "listing_id", "property_id")
-                    if name in row), None)}
+        "id": next((row[name] for name, _ in _NATIVE_IDENTIFIERS if name in row), None)}
     if "intake_id" in row:
         resource["url"] = None
     elif "candidate_site_id" in row:

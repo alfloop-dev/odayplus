@@ -98,7 +98,7 @@ def test_native_detail_reads_actual_listing_resolution_without_private_fields(ca
     assert response.headers["etag"] == 'W/"1"'
     resources = {event.resource for event in client.app.state.audit_log.list_events()}
     assert "listing/" + ids["listing"] in resources
-    assert "listing/" + (ids["target"] if merged else ids["source"]) in resources
+    assert "property/" + (ids["target"] if merged else ids["source"]) in resources
 
 
 @pytest.mark.parametrize("clearance", ["PUBLIC", "CONFIDENTIAL", "HIGHLY_RESTRICTED"])

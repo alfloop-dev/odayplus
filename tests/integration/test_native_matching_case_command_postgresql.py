@@ -186,14 +186,18 @@ def matching_case(completed_parser, case_api, request):
 def test_revision_planning_authorizes_existing_native_candidate_when_legacy_listing_id_is_null(
     matching_case, canonical_graph, case_api,
 ):
+    from fastapi import HTTPException
+
     from modules.listing.application.intake_authorization import (
+        authorize_intake_action,
         intake_resource_in_scope,
         native_intake_authorization_resource,
     )
+    from shared.audit import InMemoryAuditLog
     from shared.auth import Principal, Role
     from tests.integration.test_assisted_listing_identity import _add_candidate
 
-    case, _, repo, _, _, _, _ = matching_case
+    case, parsed, repo, _, _, _, _ = matching_case
     ids, database = case[1], case[2]
     tenant = ids["tenant"]
     with database.connect() as connection:
@@ -221,6 +225,11 @@ def test_revision_planning_authorizes_existing_native_candidate_when_legacy_list
     path = f"/api/v1/match-cases/{proposed['match_case_id']}/identity-context"
     response = client.get(path)
     assert response.status_code == 200, response.text
+    # Each target read here is recorded as itself, never as a Listing.
+    recorded = {event.resource for event in client.app.state.audit_log.list_events() if event.outcome == "allow"}
+    assert {f"intake/{parsed['intake_id']}", f"property/{property_id}", f"listing/{ids['listing']}",
+            f"candidate_site/{candidate_id}"} <= recorded
+    assert not recorded & {f"listing/{property_id}", f"listing/{candidate_id}"}
     assert response.json()["candidate_sites"] == [{
         "candidate_site_id": candidate_id, "property_id": str(property_id), "version": 41, "status": "NEW",
         "target_format_code": "SYNTHETIC",
@@ -237,6 +246,12 @@ def test_revision_planning_authorizes_existing_native_candidate_when_legacy_list
         for restriction in ("region_ids", "store_ids"):
             scoped = replace(reviewer, scope=replace(reviewer.scope, **{restriction: frozenset({str(uuid4())})}))
             assert not intake_resource_in_scope(scoped, resource)
+            log = InMemoryAuditLog()
+            with pytest.raises(HTTPException) as refused:
+                authorize_intake_action(scoped, "view", resource, audit_log=log)
+            assert (refused.value.status_code, refused.value.detail) == (403, "SCOPE_DENIED")
+            assert [(event.outcome, event.resource) for event in log.list_events()] == [
+                ("deny", f"candidate_site/{candidate_id}")]
     caller["principal"] = replace(reviewer, scope=replace(reviewer.scope, tenant_id=str(uuid4())))
     assert client.get(path).status_code == 404
 
