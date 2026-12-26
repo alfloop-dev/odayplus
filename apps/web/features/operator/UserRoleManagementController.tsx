@@ -894,6 +894,8 @@ export function UserRoleManagementController({
             display: "flex",
             alignItems: "center",
             justifyContent: "center",
+            padding: "16px",
+            boxSizing: "border-box",
             zIndex: 1100,
           }}
           data-testid="invited-credentials-modal"
@@ -906,16 +908,19 @@ export function UserRoleManagementController({
               background: "#ffffff",
               borderRadius: "8px",
               width: "480px",
-              maxWidth: "90%",
-              padding: "24px",
+              maxWidth: "100%",
+              boxSizing: "border-box",
+              padding: "20px",
+              maxHeight: "90vh",
+              overflowY: "auto",
               boxShadow: "0 25px 50px -12px rgba(0, 0, 0, 0.25)",
             }}
           >
-            <div style={{ display: "flex", alignItems: "center", gap: "8px", marginBottom: "12px", color: "#15803d" }}>
+            <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "8px", marginBottom: "12px", color: "#15803d" }}>
               <span style={{ fontSize: "20px" }}>✓</span>
-              <h3 id="invited-credentials-modal-title" style={{ margin: 0, fontSize: "16px", color: "#0f172a" }}>邀請已建立（一次性邀請憑證）</h3>
+              <h3 id="invited-credentials-modal-title" style={{ margin: 0, fontSize: "16px", color: "#0f172a", minWidth: 0, overflowWrap: "anywhere" }}>邀請已建立（一次性邀請憑證）</h3>
             </div>
-            <p style={{ fontSize: "13px", color: "#475569", marginBottom: "16px", lineHeight: "1.5" }}>
+            <p style={{ fontSize: "13px", color: "#475569", marginTop: 0, marginBottom: "16px", lineHeight: "1.5", overflowWrap: "anywhere", wordBreak: "break-word" }}>
               登入名稱 <strong>{invitedCredentials.username}</strong> 的帳號尚未建立。請私下交付邀請 ID 與 token；收件者於 /auth/invitations 輸入並設定密碼，首次登入仍需改密碼。憑證僅顯示一次，請勿放入 URL、日誌或公開訊息。
               <br />系統未自動寄送邀請；收件者是否收到尚未確認。複製成功不代表已交付或接受邀請。
               <br />邀請 ID：{invitedCredentials.invitationId}<br />到期時間：{invitedCredentials.expiresAt}
@@ -928,12 +933,13 @@ export function UserRoleManagementController({
                 padding: "12px",
                 marginBottom: "16px",
                 display: "flex",
+                flexWrap: "wrap",
                 alignItems: "center",
                 justifyContent: "space-between",
                 gap: "12px",
               }}
             >
-              <div>
+              <div style={{ flex: "1 1 240px", minWidth: 0 }}>
                 <div style={{ fontSize: "11px", color: "#475569", marginBottom: "2px" }}>一次性邀請 token</div>
                 <div
                   style={{
@@ -942,6 +948,8 @@ export function UserRoleManagementController({
                     fontWeight: 700,
                     color: "#0f172a",
                     letterSpacing: "1px",
+                    overflowWrap: "anywhere",
+                    wordBreak: "break-all",
                   }}
                   data-testid="invited-password-display"
                 >
@@ -976,6 +984,9 @@ export function UserRoleManagementController({
                   }
                 }}
                 style={{
+                  flex: "0 0 auto",
+                  maxWidth: "100%",
+                  whiteSpace: "nowrap",
                   padding: "6px 12px",
                   borderRadius: "4px",
                   background: copiedPassword ? "#15803d" : "#2563eb",
@@ -991,11 +1002,11 @@ export function UserRoleManagementController({
               </button>
             </div>
             {copyPasswordError ? (
-              <p role="alert" data-testid="copy-password-error" style={{ color: "#b91c1c", fontSize: "13px" }}>
+              <p role="alert" data-testid="copy-password-error" style={{ margin: "0 0 16px", color: "#b91c1c", fontSize: "13px", overflowWrap: "anywhere" }}>
                 {copyPasswordError}
               </p>
             ) : null}
-            <div style={{ display: "flex", justifyContent: "flex-end" }}>
+            <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "flex-end", gap: "8px" }}>
               <button
                 type="button"
                 onClick={() => {
