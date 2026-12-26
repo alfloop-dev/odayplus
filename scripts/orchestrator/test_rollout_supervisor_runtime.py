@@ -25,6 +25,14 @@ import rollout_supervisor_runtime as rollout
 import supervisor_watchdog_install
 
 SHA = "1" * 40
+# The rollout must not depend on how busy the host running this test is.
+ANY_HOST = {
+    "min_disk_free_gb": 0.0,
+    "max_disk_used_percent": 100.0,
+    "min_memory_available_mb": 0,
+    "max_load_1m": 100000.0,
+    "max_active_workers": 1000,
+}
 
 
 def prepare_rollout(tmp_path: Path) -> tuple[Path, Path, Path, Path, Path, Path]:
@@ -85,78 +93,9 @@ def rollout_args(source: Path, parent: Path, link: Path, status_root: Path) -> l
         str(parent),
         "--status-root",
         str(status_root),
-        "--service",
-        "pantheon-supervisor.service",
-    ]
-
-
-def watchdog_rollout_args(source: Path, parent: Path, link: Path, status_root: Path) -> list[str]:
-    return [
-        "--source-root",
-        str(source),
-        "--runtime-link",
-        str(link),
-        "--runtime-parent",
-        str(parent),
-        "--status-root",
-        str(status_root),
         "--watchdog-pid-file",
         str(status_root / ".orchestrator" / "supervisor.pid"),
     ]
-
-
-class RolloutSupervisorRuntimeTests(unittest.TestCase):
-    def test_rollout_installs_launcher_for_stable_runtime_link(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            tmp_path = Path(tmpdir)
-            source, parent, target, _previous, link, status_root = prepare_rollout(tmp_path)
-            launcher = status_root / "scripts" / "ai-status.sh"
-            launcher.write_text("old writer\n")
-
-            with mock.patch.object(rollout, "git", fake_git), \
-                 mock.patch.object(rollout, "clean", return_value=True), \
-                 mock.patch.object(rollout.worktree_cleanliness, "shares_git_common_dir", same_repository), \
-                 mock.patch.object(supervisor_watchdog_install, "current_crontab", list), \
-                 mock.patch.object(rollout.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(returncode=0)):
-                self.assertEqual(rollout.main(rollout_args(source, parent, link, status_root)), 0)
-
-            self.assertEqual(link.resolve(), target.resolve())
-            self.assertIn(str(link / "scripts" / "ai_status.py"), launcher.read_text())
-            self.assertIn("PANTHEON_STATUS_ROOT", launcher.read_text())
-            self.assertNotIn("ORCH_CONFIG_PATH=", launcher.read_text())
-            self.assertTrue(os.access(launcher, os.X_OK))
-
-    def test_failed_restart_restores_runtime_and_launcher(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            tmp_path = Path(tmpdir)
-            source, parent, _target, previous, link, status_root = prepare_rollout(tmp_path)
-            launcher = status_root / "scripts" / "ai-status.sh"
-            launcher.write_text("old writer\n")
-            launcher.chmod(0o744)
-            # Each switch stops its outgoing service again once nothing can start it:
-            # stop previous, start selected (fails), stop selected, start previous
-            results = iter((0, 0, 1, 0, 0, 0))
-            actions: list[str] = []
-
-            def systemctl(args: list[str], **kwargs: object) -> SimpleNamespace:
-                actions.append(args[2])
-                return SimpleNamespace(returncode=next(results))
-
-            with mock.patch.object(rollout, "git", fake_git), \
-                 mock.patch.object(rollout, "clean", return_value=True), \
-                 mock.patch.object(rollout.worktree_cleanliness, "shares_git_common_dir", same_repository), \
-                 mock.patch.object(supervisor_watchdog_install, "current_crontab", list), \
-                 mock.patch.object(rollout.subprocess, "run", systemctl):
-                with self.assertRaisesRegex(
-                    SystemExit, "restored previous runtime and status launcher; previous service started",
-                ):
-                    rollout.main(rollout_args(source, parent, link, status_root))
-
-            self.assertEqual(actions, ["stop", "stop", "start"] * 2)
-
-            self.assertEqual(link.resolve(), previous.resolve())
-            self.assertEqual(launcher.read_text(), "old writer\n")
-            self.assertEqual(launcher.stat().st_mode & 0o777, 0o744)
 
 
 # Stands in for the real supervisor's startup contract only: the singleton lock,
@@ -248,12 +187,7 @@ class WatchdogRolloutHarness(unittest.TestCase):
             "max_restarts_per_hour": 6,
             "backoff_schedule_seconds": [0],
             "circuit_cooldown_seconds": 1800,
-            # The rollout must not depend on how busy the host running this test is.
-            "min_disk_free_gb": 0.0,
-            "max_disk_used_percent": 100.0,
-            "min_memory_available_mb": 0,
-            "max_load_1m": 100000.0,
-            "max_active_workers": 1000,
+            **ANY_HOST,
             **watchdog,
         }
         self.config_file.write_text(
@@ -329,7 +263,7 @@ class WatchdogRolloutHarness(unittest.TestCase):
 
     def roll_out(self, *extra: str) -> int:
         with contextlib.redirect_stdout(self.stdout):
-            return rollout.main([*watchdog_rollout_args(self.source, self.parent, self.link, self.status_root), *extra])
+            return rollout.main([*rollout_args(self.source, self.parent, self.link, self.status_root), *extra])
 
     def assert_untouched(self, old: subprocess.Popen | None, config: str, watchdog_state: str | None) -> None:
         self.assertEqual(self.link.resolve(), self.previous)
@@ -357,6 +291,9 @@ class WatchdogRolloutTests(WatchdogRolloutHarness):
 
         self.assertEqual(self.link.resolve(), self.target)
         self.assertIn(str(self.link / "scripts" / "ai_status.py"), self.launcher.read_text())
+        self.assertIn("PANTHEON_STATUS_ROOT", self.launcher.read_text())
+        self.assertNotIn("ORCH_CONFIG_PATH=", self.launcher.read_text())
+        self.assertTrue(os.access(self.launcher, os.X_OK))
         self.assertIsNotNone(old.wait(timeout=5))
         running = rollout.common.iter_supervisor_pids(self.target)
         self.assertEqual(len(running), 1)
@@ -623,6 +560,7 @@ class WatchdogRolloutTests(WatchdogRolloutHarness):
             with self.subTest(name):
                 self.install_runtime(self.target, **behaviour)
                 self.write_attempts()
+                self.launcher.chmod(0o744)
                 self.spawn_supervisor(self.previous)
 
                 with mock.patch.object(rollout, "LOADED_RUNTIME_PROOF_TIMEOUT_SECONDS", 5.0):
@@ -636,6 +574,7 @@ class WatchdogRolloutTests(WatchdogRolloutHarness):
                 self.assertEqual(self.link.resolve(), self.previous)
                 self.assertEqual(self.launcher.read_text(), "old writer\n")
                 self.assertEqual(rollout.common.iter_supervisor_pids(self.target), [])
+                self.assertEqual(self.launcher.stat().st_mode & 0o777, 0o744)
                 recovered = rollout.common.iter_supervisor_pids(self.previous)
                 self.assertEqual(len(recovered), 1)
                 # The failed start and the recovery both count against the restart budget.
@@ -2184,27 +2123,6 @@ class ConcurrentSelectionRolloutTests(SwitchOrderHarness):
         self.assertEqual(self.launcher.read_bytes(), rollout.status_launcher(self.link))
         self.assertEqual(rollout.common.iter_supervisor_pids(self.previous), [])
 
-    def test_service_stopped_for_a_selection_made_meanwhile_is_started_again(self) -> None:
-        """The unit is one for all versions: a stop can hit the start another rollout just made."""
-        for nth, before in ((1, []), (2, ["stop"]), (3, ["stop", "stop", "start"])):
-            with self.subTest(stop=nth):
-                self.start_from(self.previous)
-                # The stand-in service has no process that could keep the singleton lock for a moment.
-                self.stop_everything()
-                actions: list[str] = []
-
-                def service(args: list[str], *, nth=nth, actions=actions, **_kwargs: object) -> SimpleNamespace:
-                    if args[2] == "stop" and actions.count("stop") == nth - 1:
-                        replace_link(self.link, self.other)
-                    actions.append(args[2])
-                    return SimpleNamespace(returncode=int(actions == ["stop", "stop", "start"]))
-
-                with mock.patch.object(rollout.subprocess, "run", service), \
-                     self.assertRaisesRegex(SystemExit, "supervisor rollout abandoned"):
-                    rollout.main(rollout_args(self.source, self.parent, self.link, self.status_root))
-                self.assertEqual(actions, [*before, "stop", "start"])
-                self.assertEqual(self.link.resolve(), self.other)
-
     def test_link_that_is_only_away_is_not_a_first_installation(self) -> None:
         """Another switch had retired the link when it was read, and publishes during the wait for the lock."""
         self.start_from(None)
@@ -2263,46 +2181,6 @@ class ConcurrentSelectionRolloutTests(SwitchOrderHarness):
         self.assertIn("supervisor rollout abandoned", message)
         assert_left_alone()
 
-    def test_service_is_not_stopped_for_a_selection_made_meanwhile(self) -> None:
-        actions: list[str] = []
-
-        def systemctl(args: list[str], **_kwargs: object) -> SimpleNamespace:
-            actions.append(args[2])
-            return SimpleNamespace(returncode=1 if args[2] == "start" else 0)
-
-        def service_rollout() -> int:
-            return rollout.main(rollout_args(self.source, self.parent, self.link, self.status_root))
-
-        real_snapshot = rollout.snapshot_file
-        for stage in ("before the switch", "after publication"):
-            with self.subTest(stage):
-                self.start_from(self.previous)
-                actions.clear()
-                taken_over: list[tuple[bytes, list[str]]] = []
-
-                def take_over(taken_over=taken_over) -> None:
-                    replace_link(self.link, self.other)
-                    taken_over.append((self.launcher.read_bytes(), list(actions)))
-
-                def snapshot(path: Path, *, stage=stage, take_over=take_over) -> rollout.FileSnapshot:
-                    if stage == "before the switch":
-                        take_over()
-                    return real_snapshot(path)
-
-                def service(args: list[str], *, stage=stage, take_over=take_over, **kwargs: object) -> SimpleNamespace:
-                    completed = systemctl(args, **kwargs)
-                    if stage == "after publication" and args[2] == "start":
-                        take_over()
-                    return completed
-
-                with mock.patch.object(rollout, "snapshot_file", snapshot), \
-                     mock.patch.object(rollout.subprocess, "run", service), \
-                     self.assertRaisesRegex(SystemExit, "supervisor rollout abandoned"):
-                    service_rollout()
-                self.assertEqual(self.link.resolve(), self.other)
-                self.assertEqual([(self.launcher.read_bytes(), actions)], taken_over)
-                self.assertEqual(actions[-1:], [] if stage == "before the switch" else ["start"])
-
     def test_second_rollout_is_refused_until_the_first_has_finished(self) -> None:
         """Whatever the first is doing, up to the recovery of the version it started from."""
         fetches: list[Path] = []
@@ -2336,7 +2214,7 @@ class ConcurrentSelectionRolloutTests(SwitchOrderHarness):
                     if not refused and (stage != "link away" or not self.link.is_symlink()):
                         selection = (self.link.lstat() if self.link.is_symlink() else None, self.launcher.read_bytes())
                         with self.assertRaises(SystemExit) as caught:
-                            rollout.main(watchdog_rollout_args(self.source, self.parent, self.link, self.status_root))
+                            rollout.main(rollout_args(self.source, self.parent, self.link, self.status_root))
                         refused.append(str(caught.exception))
                         self.assertEqual(
                             (self.link.lstat() if self.link.is_symlink() else None, self.launcher.read_bytes()), selection,
@@ -2754,7 +2632,14 @@ class ProtectedRolloutPreflightTests(unittest.TestCase):
         status_root = self.root / "status"
         (status_root / "scripts").mkdir(parents=True)
         (status_root / ".orchestrator").mkdir()
-        (status_root / ".orchestrator" / "config.json").write_text("{}\n")
+        (status_root / ".orchestrator" / "config.json").write_text(json.dumps({
+            "paths": {
+                "state_file": ".orchestrator/state.json",
+                "status_file": "ai-status.json",
+                "activity_log": ".orchestrator/activity.jsonl",
+            },
+            "watchdog": ANY_HOST,
+        }) + "\n")
         (status_root / "scripts" / "ai-status.sh").write_text("old writer\n")
         short = self.target_sha[:12]
         target = parent / f"oday-plus-supervisor-runtime-{short}"

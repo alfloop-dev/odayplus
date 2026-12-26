@@ -7,10 +7,10 @@ using: a fresh worktree is prepared, inspected, then selected by replacing the
 stable runtime symlink.  If restarting the service fails, the symlink is put
 back and the previous service is restarted.
 
-On a watchdog-managed installation the watchdog's own policy decides whether a
-restart may happen at all, so it is consulted before the healthy service is
-touched, and its exit status alone never counts as recovery: only a live
-supervisor that loaded the selected code and config does.
+The watchdog's own policy decides whether a restart may happen at all, so it is
+consulted before the healthy service is touched, and its exit status alone
+never counts as recovery: only a live supervisor that loaded the selected code
+and config does.
 """
 
 from __future__ import annotations
@@ -863,9 +863,8 @@ def replace_selection(
 def restart_with_watchdog(context: WatchdogContext, target: Path, target_sha: str) -> str | None:
     """Start only the selected supervisor; worker processes remain outside its lifetime.
 
-    The watchdog is the sole process manager on cron-based installations.  It
-    reads/writes state in the canonical status root, so a rollout does not
-    introduce a systemd service alongside it.
+    The watchdog is the sole process manager.  It reads/writes state in the
+    canonical status root, so a rollout introduces no service alongside it.
     Returns why the selected runtime is not proven to be serving, or None.
     """
     try:
@@ -933,12 +932,14 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         help="authoritative live config (default: STATUS_ROOT/.orchestrator/config.json)",
     )
-    restart_group = parser.add_mutually_exclusive_group(required=True)
-    restart_group.add_argument("--service", help="systemd user service name")
-    restart_group.add_argument(
+    # The watchdog, scheduled by cron or its systemd timer, is the only start
+    # path. A unit running the supervisor itself could not be used: starting it
+    # by name starts whatever is selected by then, not what this rollout holds.
+    parser.add_argument(
         "--watchdog-pid-file",
         type=Path,
-        help="cron/watchdog installation: canonical supervisor.pid to replace",
+        required=True,
+        help="canonical supervisor.pid of the watchdog installation to replace",
     )
     parser.add_argument("--tracking-ref", default="origin/dev")
     parser.add_argument(
@@ -1008,16 +1009,14 @@ def roll_out(args: argparse.Namespace) -> int:
     protected_preflight(source, target_sha, protected, args.installed_bwrap_profile)
     if protected:
         print(f"protected_paths={','.join(protected)} sandbox_profile=matches")
-    watchdog_context: WatchdogContext | None = None
-    if args.watchdog_pid_file:
-        try:
-            watchdog_context = load_watchdog_context(
-                claim, target, status_root, live_config, args.watchdog_pid_file.expanduser().resolve()
-            )
-        except (common.ConfigError, OSError, ValueError) as exc:
-            raise SystemExit(f"refusing rollout: restart_not_admissible: unusable_config: {exc}") from exc
-        require_restart_admissible(watchdog_context, previous)
-        print("restart_admission=admissible")
+    try:
+        watchdog_context = load_watchdog_context(
+            claim, target, status_root, live_config, args.watchdog_pid_file.expanduser().resolve()
+        )
+    except (common.ConfigError, OSError, ValueError) as exc:
+        raise SystemExit(f"refusing rollout: restart_not_admissible: unusable_config: {exc}") from exc
+    require_restart_admissible(watchdog_context, previous)
+    print("restart_admission=admissible")
     try:
         require_settled_human_records(status_root)
     except RuntimeError as exc:
@@ -1057,65 +1056,20 @@ def roll_out(args: argparse.Namespace) -> int:
         require_settled_human_records(status_root)
     except RuntimeError as exc:
         raise SystemExit(f"refusing rollout: {exc}") from exc
-    if watchdog_context is not None:
-        # Preparing the worktree takes a while, and the cron watchdog keeps acting.
-        require_restart_admissible(watchdog_context, previous)
+    # Preparing the worktree takes a while, and the cron watchdog keeps acting.
+    require_restart_admissible(watchdog_context, previous)
 
     if recorded_protected_paths(status_root) != protected:
         raise SystemExit("refusing rollout: canonical protected paths changed before runtime switch")
 
     launcher_before = snapshot_file(launcher)
-    if watchdog_context is not None:
-        config = watchdog_context.config
+    config = watchdog_context.config
 
-        def stop_previous() -> str | None:
-            return stop_supervisors(previous, claim.require) if previous is not None else None
+    def stop_previous() -> str | None:
+        return stop_supervisors(previous, claim.require) if previous is not None else None
 
-        def stop_selected() -> str | None:
-            return stop_supervisors(target, claim.require)
-
-        def start_selected() -> str | None:
-            return restart_with_watchdog(watchdog_context, target, target_sha)
-
-        def start_previous() -> str:
-            return recover_previous_runtime(watchdog_context, previous)
-    else:
-        try:
-            config = load_status_config(status_root, live_config)
-        except (common.ConfigError, OSError, ValueError) as exc:
-            raise SystemExit(f"refusing rollout: unusable_config: {exc}") from exc
-
-        def systemctl(action: str) -> str | None:
-            completed = subprocess.run(["systemctl", "--user", action, args.service], text=True, check=False)
-            return f"systemctl {action} {args.service} failed" if completed.returncode else None
-
-        def stop_service(runtime: Path | None) -> str | None:
-            # The service unit is the process manager; a supervisor of the
-            # runtime started beside it would still hold the singleton.
-            failure = systemctl("stop")
-            try:
-                claim.require()
-            except SelectionLost:
-                # The unit is one for all versions, so this may have stopped what
-                # was just started for the new selection. Starting it is a no-op
-                # if not, and only ever starts what is selected.
-                if claim.link.is_symlink():
-                    systemctl("start")
-                raise
-            return failure or (stop_supervisors(runtime, claim.require) if runtime is not None else None)
-
-        def stop_previous() -> str | None:
-            return stop_service(previous)
-
-        def stop_selected() -> str | None:
-            return stop_service(target)
-
-        def start_selected() -> str | None:
-            return systemctl("start")
-
-        def start_previous() -> str:
-            failure = systemctl("start")
-            return f"previous service NOT started: {failure}" if failure else "previous service started"
+    def stop_selected() -> str | None:
+        return stop_supervisors(target, claim.require)
 
     launcher_rewound = False
 
@@ -1150,14 +1104,14 @@ def roll_out(args: argparse.Namespace) -> int:
         except Exception as exc:
             failure = f"switch raised {type(exc).__name__}: {exc}"
             claim.require()
-            recovered = start_previous()
+            recovered = recover_previous_runtime(watchdog_context, previous)
             claim.require()
             raise SystemExit(
                 f"supervisor switch failed: {failure}; previous runtime and status launcher kept; {recovered}"
             ) from exc
 
         claim.require()
-        failure = start_selected()
+        failure = restart_with_watchdog(watchdog_context, target, target_sha)
         claim.require()
         if failure is None:
             print(f"rollout complete: {link} -> {target}")
@@ -1179,7 +1133,7 @@ def roll_out(args: argparse.Namespace) -> int:
                 f"{type(exc).__name__}: {exc}"
             ) from exc
         claim.require()
-        recovered = start_previous()
+        recovered = recover_previous_runtime(watchdog_context, previous)
         claim.require()
         raise SystemExit(
             f"supervisor restart failed: {failure}; restored previous runtime and status launcher; {recovered}"
@@ -1187,7 +1141,7 @@ def roll_out(args: argparse.Namespace) -> int:
     except SelectionLost as exc:
         # Whoever selected a runtime meanwhile also starts it; the one this
         # rollout replaced is as outdated by now as the one it wanted.
-        withdrawn = withdraw_runtime(claim) if watchdog_context is not None else ""
+        withdrawn = withdraw_runtime(claim)
         if launcher_rewound and link.is_symlink() and snapshot_file(launcher) == launcher_before:
             # Every selection is served by the stable entry point, not by the one from before it.
             replace_file(launcher, status_launcher(link), 0o755)
