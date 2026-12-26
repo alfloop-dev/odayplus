@@ -17,17 +17,18 @@
 | 項目 | 結果 |
 |---|---|
 | merge_group CI `51994042162` | `success`，在 `6141dc09a9b7` 執行，30 個 job 中 29 個成功、1 個略過（含 `product-e2e-acceptance`、`product-e2e-gate` 與 `product`） |
-| push CI `51999065115` | 送審時仍為 `queued`（12/26 job 已成功、0 失敗），未計為通過，也未收錄於 `docs/evidence/runtime/ODP-STAGING-ADMISSION-P10-20261226/candidate-ci-6141dc09a9.json` |
+| push CI `51999065115` | `success`，30 個 job 全部成功（`product-api-contract` 首輪因 `actions/checkout@v4` 15 分鐘逾時遭取消，重跑失敗 job 後通過，並觸發 `Request automatic dev release after checks`） |
+| dev auto `52006027336` | `success`（`release_id=odp-6141dc09a9b7`，`release_profile=dev-admin`，dev manifest `sha256:b0b2065bed18117bac4f79d516871a6a5ac97e0984d5b5f74ddd4b6331b77def`，4 個執行 job 成功、3 個略過）；`cloud-run-preflight` `65/65`、`cloud-run-migration-compatibility` `2/2`、`cloud-run-smoke` `16/16`、`live-e2e-gate` `84/84`（0 blocker，`worker` `store-ops-materialize` 成功）、migration/worker/scheduler job 驗證各 `7/7`、`public-egress-probe` `passed`（預期 denied / `public_canary_denied`）、dev `npm audit` `passed`（0 critical / 0 high / 0 low / 1 moderate）。注意：先前的 `52002455963` 部署的是 `d31407a43f`，未納入本候選證據 |
 | staging build `51999207429` | 成功（`run_attempt=1`，`runNumber=1414`，2 個 job 成功、5 個略過），core-ops，`rollback_release` 為 `odp-23959badb6e5`，沒有部署 |
 | npm audit（build `51999207429`） | `passed`（0 critical / 0 high / 0 low / 1 moderate，低於 `high` 門檻） |
 | manifest | `sha256:2d82708dd57566f77f7a171d9d2c6f0be9f4058b4de6e432d1f061281bbd4651`（檔案 SHA256 `1dd75f1b7747b89d23e433f160a7869305482cf2bf4fa5624615014262dbb974`），與 build 成品逐位元組一致 |
 
-build 成品原檔在 `hosted-artifacts/run-51999207429/`。
+build 成品原檔在 `hosted-artifacts/run-51999207429/`；dev auto 驗證成品原檔在 `hosted-artifacts/run-52006027336/`（`docs/evidence/gates/RELEASE_MANIFEST.json` 維持綁定 staging core-ops build `51999207429` 的成品，未以 dev manifest 覆蓋）。
 
 ## Gate 狀態
 
-- gate-0：通過，依據同一 SHA 的 `merge_group` CI `51994042162`（`push` CI `51999065115` 送審時尚未完成，未計為通過）。
-- gate-2：有差異通過。使用者另行接受三項：外部來源全部關閉，來源合約與樣本資料審查不適用；core-ops 不提供模型，時點正確性檢查不適用；資料新鮮度與血緣證據延到 staging 驗證時補。
+- gate-0：通過，依據同一 SHA 的 `merge_group` CI `51994042162` 與 `push` CI `51999065115`（均 `success`）。
+- gate-2：有差異通過，依據同一 SHA 的 CI（`51994042162`、`51999065115`）與 dev auto 實機部署驗證收據（`52006027336`，`live-e2e-gate` `84/84`、0 blocker）。使用者另行接受三項差異：外部來源全部關閉，來源合約與樣本資料審查不適用；core-ops 不提供模型，時點正確性檢查不適用；資料新鮮度與血緣證據延到 staging 驗證時補。
 - gate-1、3、4、5、6：未重新驗證，維持 `blocked`。
 
 ## 部署後待補
