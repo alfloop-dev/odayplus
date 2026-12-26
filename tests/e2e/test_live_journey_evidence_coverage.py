@@ -19,6 +19,9 @@ from uuid import uuid4
 import pytest
 
 from modules.netplan.application.production import NETPLAN_PRODUCTION_SOLVER_VERSION
+from shared.auth import rbac
+from shared.auth.identity import Role
+from shared.identity.invitation_provenance import SIMULATED_BUSINESS_ROLES
 from tests.e2e import test_live_business_journeys as fixtures
 
 
@@ -10313,3 +10316,306 @@ def test_missing_foreign_issue_reaches_the_full_acceptance_gate() -> None:
     receipt, _, _ = fixtures.run(web)
     _assert_only_journey_fails(
         receipt, "operations", "read:read_foreign_issue", status="BLOCKED")
+
+
+def test_six_journey_17_slot_inventory_and_nine_invited_account_plan() -> None:
+    assert fixtures.bj.SCOPE_SCHEMA_VERSION == 2
+    assert fixtures.bj.RECEIPT_SCHEMA_VERSION == 3
+
+    slot_counts = tuple(len(fixtures.bj.JOURNEYS_BY_ID[jid].actors) for jid in fixtures.bj.JOURNEY_IDS)
+    assert slot_counts == (3, 3, 3, 4, 2, 2)
+    assert sum(slot_counts) == 17
+
+    foreign_positions = {
+        (jid, slot)
+        for jid in fixtures.bj.JOURNEY_IDS
+        for slot in fixtures.bj.JOURNEYS_BY_ID[jid].actors
+        if slot in fixtures.bj.FOREIGN_ACTOR_SLOTS
+    }
+    assert fixtures.bj.FOREIGN_ACTOR_SLOTS == frozenset({"foreign_exporter", "foreign_reader"})
+    assert foreign_positions == {
+        ("operations", "foreign_reader"),
+        ("governance", "foreign_exporter"),
+    }
+
+    home_tenant = fixtures.TENANT
+    foreign_tenant = fixtures.FOREIGN_TENANT
+    # Exact 10-account plan from dev-prerequisites.md §4.4:
+    # 1 existing/optional home operations_manager + 7 new home + 2 new foreign = 9 invited accounts.
+    accounts: dict[str, tuple[str, frozenset[str], bool]] = {
+        "sim-acc-opsmgr-01": (home_tenant, frozenset({"operations_manager"}), False),
+        "sim-acc-pricing-01": (home_tenant, frozenset({"pricing_manager"}), True),
+        "sim-acc-marketing-01": (home_tenant, frozenset({"marketing_manager"}), True),
+        "sim-acc-exec-01": (home_tenant, frozenset({"executive", "expansion_user"}), True),
+        "sim-acc-exec-02": (home_tenant, frozenset({"executive"}), True),
+        "sim-acc-franchisee-01": (home_tenant, frozenset({"franchisee"}), True),
+        "sim-acc-reviewer-01": (home_tenant, frozenset({"site_reviewer", "expansion_user"}), True),
+        "sim-acc-exporter-01": (home_tenant, frozenset({"auditor", "site_reviewer"}), True),
+        "sim-acc-foreign-exporter-01": (foreign_tenant, frozenset({"auditor", "site_reviewer"}), True),
+        "sim-acc-foreign-ops-01": (foreign_tenant, frozenset({"operations_manager"}), True),
+    }
+    assert sum(1 for _, _, invited in accounts.values() if invited) == 9
+    assert sum(1 for t, _, invited in accounts.values() if invited and t == foreign_tenant) == 2
+
+    plan: dict[str, dict[str, str]] = {
+        "operations": {
+            "primary": "sim-acc-opsmgr-01",
+            "foreign_reader": "sim-acc-foreign-ops-01",
+            "denied": "sim-acc-pricing-01",
+        },
+        "growth": {
+            "primary": "sim-acc-pricing-01",
+            "marketer": "sim-acc-marketing-01",
+            "denied": "sim-acc-opsmgr-01",
+        },
+        "expansion": {
+            "primary": "sim-acc-exec-01",
+            "approver": "sim-acc-exec-02",
+            "denied": "sim-acc-pricing-01",
+        },
+        "governance": {
+            "primary": "sim-acc-opsmgr-01",
+            "exporter": "sim-acc-exporter-01",
+            "foreign_exporter": "sim-acc-foreign-exporter-01",
+            "denied": "sim-acc-marketing-01",
+        },
+        "franchise": {
+            "primary": "sim-acc-franchisee-01",
+            "denied": "sim-acc-opsmgr-01",
+        },
+        "intake": {
+            "primary": "sim-acc-reviewer-01",
+            "denied": "sim-acc-pricing-01",
+        },
+    }
+
+    for jid, slots in plan.items():
+        spec = fixtures.bj.JOURNEYS_BY_ID[jid]
+        assert set(slots) == set(spec.actors)
+        assert len(set(slots.values())) == len(slots)
+        for slot, username in slots.items():
+            tenant, roles, _ = accounts[username]
+            assert tenant == fixtures.bj._slot_expected_tenant(home_tenant, foreign_tenant, slot)
+            assert fixtures.bj._slot_business_roles_authorized(spec, slot, roles)
+            assert not fixtures.bj._slot_business_roles_authorized(
+                spec, slot, roles | {"platform_admin"}
+            )
+            allowed_audit = fixtures.bj._slot_audit_roles(spec, slot)
+            assert roles <= SIMULATED_BUSINESS_ROLES | allowed_audit
+            perms = rbac.permissions_for(frozenset(Role(r) for r in roles))
+            steps = [
+                step
+                for step in (spec.read, *spec.writes, spec.readback, *spec.extra_reads)
+                if step.actor == slot
+            ]
+            if spec.job is not None and spec.job.actor == slot and spec.job.result_read is not None:
+                steps.append(spec.job.result_read)
+            for step in steps:
+                pairs = (
+                    [(act, step.authorization[1]) for act in step.authorization_actions.values()]
+                    if step.authorization_actions
+                    else ([step.authorization] if any(step.authorization) else [])
+                )
+                for action, resource in pairs:
+                    if resource == "listing_collection":
+                        continue
+                    assert any(p.matches(resource, rbac.Action(action)) for p in perms), (
+                        jid, slot, username, step.name, action, resource
+                    )
+
+    # Merging the two foreign slots onto one account violates shared role/audit rules,
+    # proving the 9th invited account is required rather than optional.
+    for audit_role in ("auditor", "compliance_officer"):
+        merged_roles = frozenset({"operations_manager", audit_role})
+        assert not fixtures.bj._slot_business_roles_authorized(
+            fixtures.bj.JOURNEYS_BY_ID["governance"], "foreign_exporter", merged_roles
+        )
+        assert audit_role not in fixtures.bj._slot_audit_roles(
+            fixtures.bj.JOURNEYS_BY_ID["operations"], "foreign_reader"
+        )
+
+
+def test_simulated_ten_account_shared_plan_passes_all_17_slots_while_8_account_merge_blocks() -> None:
+    shared_actors: dict[str, dict[str, str]] = {
+        "operations": {
+            "primary": "ops.manager",
+            "foreign_reader": "foreign.ops",
+            "denied": "pricing.manager",
+        },
+        "growth": {
+            "primary": "pricing.manager",
+            "marketer": "marketing.manager",
+            "denied": "ops.manager",
+        },
+        "expansion": {
+            "primary": "network.planner",
+            "approver": "network.approver",
+            "denied": "pricing.manager",
+        },
+        "governance": {
+            "primary": "ops.manager",
+            "exporter": "governance.auditor",
+            "foreign_exporter": "foreign.auditor",
+            "denied": "marketing.manager",
+        },
+        "franchise": {
+            "primary": "franchisee.owner",
+            "denied": "ops.manager",
+        },
+        "intake": {
+            "primary": "intake.manager",
+            "denied": "pricing.manager",
+        },
+    }
+    scope, env, readback = fixtures.simulated_six_journey_inputs(fixtures.DEV_ADMIN_DIGEST)
+    for jid, slots in shared_actors.items():
+        scope["journeys"][jid]["actors"] = dict(slots)
+        scope["journeys"][jid]["account_ids"] = {
+            slot: fixtures.account_id(name) for slot, name in slots.items()
+        }
+    env.update(fixtures.credential_env(shared_actors))
+
+    assert scope["schema_version"] == 2
+    receipt, _, _ = fixtures.run_simulated(scope=scope, environ=env, identity_provenance=readback)
+    assert receipt["schema_version"] == 3
+    assert receipt["scope_authorization"]["evidence_class"] == "SIMULATED"
+    assert receipt["summary"]["statuses"] == {j: "PASSED" for j in fixtures.bj.JOURNEY_IDS}
+    assert receipt["summary"]["full_acceptance_eligible"] is False
+    proof = receipt["journeys"]["operations"]["captured"]["cross_tenant_issue"]
+    assert proof["owner_read"]["status"] == 200
+    assert proof["owner_reread"]["status"] == 200
+    assert proof["refusal"]["status"] in fixtures.bj.CROSS_TENANT_ISSUE_REFUSALS
+    assert proof["refusal"]["content_paths"] == []
+    report = fixtures.gate_report(
+        receipt,
+        expected_manifest_digest=fixtures.DEV_ADMIN_DIGEST,
+        release_profile="dev-admin",
+    )
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+    # Reusing foreign.auditor (8-account attempt) or home ops.manager for operations.foreign_reader
+    # must block operations with zero writes.
+    for bad_reader in ("foreign.auditor", "ops.manager"):
+        bad_scope = deepcopy(scope)
+        bad_env = dict(env)
+        bad_scope["journeys"]["operations"]["actors"]["foreign_reader"] = bad_reader
+        bad_scope["journeys"]["operations"]["account_ids"]["foreign_reader"] = fixtures.account_id(
+            bad_reader
+        )
+        prefix = fixtures.bj.JOURNEYS_BY_ID["operations"].env_prefix("foreign_reader")
+        bad_env[f"{prefix}_USERNAME"] = bad_reader
+        bad_env[f"{prefix}_PASSWORD"] = fixtures.password_for(bad_reader)
+        bad_receipt, bad_web, _ = fixtures.run_simulated(
+            scope=bad_scope,
+            environ=bad_env,
+            selection=["operations"],
+            identity_provenance=readback,
+        )
+        fixtures.assert_simulated_blocked_without_effects(bad_receipt, bad_web, ("operations",))
+
+    # Foreign reader store scope must belong to the foreign tenant and exclude the home store.
+    scoped_scope = deepcopy(scope)
+    scoped_scope["journeys"]["operations"]["records"]["store_id"] = "ST-0412"
+    scoped_scope["journeys"]["operations"]["foreign_records"]["store_id"] = "ST-0990"
+    op_spec = fixtures.bj.JOURNEYS_BY_ID["operations"]
+    op_scope, op_blockers = fixtures.bj.journey_scope(op_spec, scoped_scope["journeys"]["operations"])
+    assert op_scope is not None and not op_blockers
+    dummy_result = fixtures.bj.JourneyResult(
+        journey_id="operations", selector=op_spec.selector
+    )
+    dummy_runner = fixtures.bj.JourneyRunner(
+        op_spec,
+        web=fixtures.BusinessWeb(),
+        web_origin=fixtures.WEB_ORIGIN,
+        scope=op_scope,
+        binding=fixtures.bj.ReleaseBinding(
+            release_sha=fixtures.SHA,
+            manifest_digest=fixtures.DEV_ADMIN_DIGEST,
+            profile="dev-admin",
+            caller_profile="",
+        ),
+        credentials={},
+        run_id="offline-store-scope-check",
+        result=dummy_result,
+    )
+    assert dummy_runner._slot_store_requirements("foreign_reader") == (
+        ("ST-0990",),
+        ("ST-0412",),
+        False,
+    )
+
+    for held_stores, expected_status in (([], "PASSED"), (["ST-0990"], "PASSED"), (["ST-0412"], "BLOCKED")):
+        foreign_rows = fixtures.simulated_identity_readback(
+            fixtures.DEV_ADMIN_DIGEST, tenant=fixtures.FOREIGN_TENANT
+        )
+        record, events, _ = fixtures._make_simulated_actor_bundle(
+            "foreign.ops",
+            ["operations_manager"],
+            store_ids=held_stores,
+            tenant_id=fixtures.FOREIGN_TENANT,
+            issuer_id=fixtures.FOREIGN_SIM_ISSUER_ID,
+        )
+        event_ids = {event["event_id"] for event in events}
+        foreign_rows = fixtures.replace(
+            foreign_rows,
+            users=[*(u for u in foreign_rows.users if u["subject_id"] != record["subject_id"]), record],
+            audit_events=[*(e for e in foreign_rows.audit_events if e["event_id"] not in event_ids), *events],
+        )
+        scoped_receipt, scoped_web, _ = fixtures.run_simulated(
+            scope=scoped_scope,
+            environ=env,
+            selection=["operations"],
+            identity_provenance=readback,
+            foreign_identity_provenance=foreign_rows,
+        )
+        assert scoped_receipt["journeys"]["operations"]["status"] == expected_status
+        if expected_status == "BLOCKED":
+            fixtures.assert_simulated_blocked_without_effects(
+                scoped_receipt, scoped_web, ("operations",)
+            )
+
+
+def test_acceptance_docs_stay_aligned_with_live_journey_definitions() -> None:
+    prereq = (
+        fixtures.ROOT
+        / "docs/evidence/runtime/ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001/dev-prerequisites.md"
+    ).read_text(encoding="utf-8")
+    design = (fixtures.ROOT / "docs/design/ODP_BUSINESS_LIVE_JOURNEYS.md").read_text(
+        encoding="utf-8"
+    )
+    readme = (fixtures.ROOT / "docs/evidence/live-business-journeys/README.md").read_text(
+        encoding="utf-8"
+    )
+
+    for text in (prereq, design, readme):
+        assert "foreign_reader" in text
+        assert "foreign_exporter" in text
+        assert "schema_version: 2" in text
+        assert "schema_version: 3" in text
+
+    assert "Scope and receipt schema are now **version 2**" not in readme
+    assert "Scope and receipt schema are now version 2" not in readme
+
+    assert "跨租戶測試只看是否被拒絕" not in prereq
+    for marker in (
+        "3+3+3+4+2+2 = 17",
+        "9 個帳號",
+        "sim-acc-foreign-ops-01",
+        "52002455963",
+        "d31407a43f850d7cafad86b2691bf27f53d34bf8",
+        "2026-12-26T20:48:58Z",
+        "DEV-11",
+        "16 位置",
+        "6b52f8cf",
+        "ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001",
+        "未核准清單",
+    ):
+        assert marker in prereq, marker
+
+    for spec in fixtures.bj.JOURNEYS:
+        assert spec.selector in design, spec.journey_id
+    for slot in fixtures.bj.ACTOR_SLOTS:
+        assert f"`{slot}`" in design, slot
+    intake_line = next(line for line in design.splitlines() if line.startswith("| intake "))
+    assert "site_reviewer" in intake_line
+    assert "expansion_user" in intake_line
