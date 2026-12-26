@@ -1,16 +1,17 @@
 # dev 訂單 run 結清：證據與操作手冊
 
 > 資料標示：**SIMULATED**。dev 的訂單全部是合成資料。
-> 狀態：**只交付程式與步驟，dev 尚未寫入**。寫入並讀回合格筆數之前，不得宣稱 dev 已修復或模型可訓練。
-> 執行需由蔡尚志或 Ops 另行核准。
+> 狀態（依 Actions 紀錄，截至 2026-12-26T21:00Z）：145 筆來源訂單已還原，**步驟 1 至 22 已完成，下一步是 23**，未結清由 92 筆降為 70 筆。**dev 尚未修復**：全部步驟完成並讀回合格筆數之前，不得宣稱 dev 已修復或模型可訓練。
+> 每次實際寫入仍須由蔡尚志或 Ops 另行核准；本手冊與已完成的步驟都不構成後續步驟的核准。
 
 ## 1. 結論
 
 - 任何一筆未結清的 orders run 都會讓 `forecast_store_days` 的 `orders_scope` 為假，因此 Forecast 合格數為 0。這條規則沒有放寬。
 - 乾淨的舊格式 run 用現有規則重讀就能結清。另外 **5** 筆需要核准結清，比開卡時多 1 筆：`d665b471` 也需要。它失敗前已寫入 4,190 筆 lineage，現有「空失敗」規則永遠不會接受它。
-- **目前有一個前置阻擋**：`d665b471` 寫入的訂單中有 145 筆已從模擬來源刪除，內容無法重現，結清會被拒絕。先還原這 145 筆（第 4 節），否則 dev 的合格數仍是 0。
+- 前置阻擋已解除：`d665b471` 寫入的訂單中有 145 筆曾從模擬來源刪除，已於 2026-12-26 還原並讀回（第 4 節），該 run 已在步驟 22 結清。
 - 每日餵送已由 #2067 改用 dev 版程式（2026-12-24 併入 `seed-dev-data-backfill`，首跑 Actions 51474367526 成功）。從 2026-12-23 這天起不再新增舊格式 run，步驟 57 的迄日不必延後。
-- 第 4、5 節的執行工具是 `seed-dev-orders-reread` workflow，提交 `a3a30d601335d9b1b9820e7f217e4304cd52c16e`，分支 `fix/seed-dev-orders-reread-same-window-recovery-261225` 已推送；**PR 尚未開立，待獨審，未合併、未執行**。合併目標 `seed-dev-data-backfill` 的 PR 不會跑 CI，本機測試結果見 [local-verification.md](../ODP-DEV-ORDER-RUN-REREAD-TOOLING-261224/local-verification.md)。
+- 第 4、5 節的執行工具是 `seed-dev-orders-reread` workflow。**目前可執行的版本**是 `a3a30d601335d9b1b9820e7f217e4304cd52c16e`，已由 #2170 於 2026-12-26T04:00:12Z 併入 `seed-dev-data-backfill`（`2a4a388bb4`）。本機測試結果見 [local-verification.md](../ODP-DEV-ORDER-RUN-REREAD-TOOLING-261224/local-verification.md)；該檔與同目錄文件寫的「PR 尚未開立」是當時狀態。
+- **新版工具尚未合併**：`7d8177d9ced7131169ce3873398eaa8bdbe9b113`（分支 `fix/seed-dev-orders-reread-daily-recovery-261227`）讓步驟 58 同一營業日被切斷多次也能復原。PR 由 Ops 開立；合併前，步驟 58 仍受第 5 節停止方法第 5 點的限制。證據見 [ODP-DEV-ORDER-DAY-RECOVERY-261227](../ODP-DEV-ORDER-DAY-RECOVERY-261227/README.md)。
 - 步驟 1 至 57 的重讀被切斷後，工具都用同一套流程復原（第 5 節停止方法第 4 點），包括先前無法復原的步驟 53、22、24，以及有多筆中斷的步驟。仍無法復原的情況見同節第 5 點。工具需要含 #2109（`1ac2940012`）的 `dev` 程式；載入的程式不支援時，工具在連線前就失敗。
 
 ## 2. 重新核對的事實
@@ -52,6 +53,8 @@
 
 ## 4. 前置：還原 `d665b471` 的 145 筆來源訂單
 
+**已於 2026-12-26 完成，不要重做**（第 5 節執行進度）。以下保留當時的步驟與依據。
+
 清單在 `d665-orders-missing-from-source.json`，`createdAt` 全在 2026-03-10。這是用產生器重播推得，數字與 log 完全吻合，但**執行前要先用唯讀查詢確認**：
 
 ```sql
@@ -74,9 +77,21 @@ WHERE l.run_id = 'd665b471-3585-43d1-bf11-b40ffe5d6292' ORDER BY 1;   -- 預期 
 
 **A. 停止新增問題**：已完成（#2067）。
 
-**B. 安裝本版 view**（合約版本 `2026-12-23.1`）：走既有部署流程，或 `python -m product_ops.modeling.install_views install`。Deploy Dev 51421815999 已部署含本版的 `f0c16f8241`，但 view 是否已裝好未讀回；工具找不到核准表時會拒絕執行。
+**B. 安裝本版 view**（合約版本 `2026-12-23.1`）：已安裝。2026-12-26T04:01Z 的 `check`（[51893933843](https://github.com/alfloop-dev/odayplus/actions/runs/51893933843)）因找不到核准表而拒絕，05:50Z 的 `check`（[51905280266](https://github.com/alfloop-dev/odayplus/actions/runs/51905280266)）已能讀取。重新安裝時走既有部署流程，或 `python -m product_ops.modeling.install_views install`。
 
-**執行工具**（C、D 與第 4 節共用）。工具分支已推送；以下指令要等它完成獨審並合併到 `seed-dev-data-backfill` 後才能用。合併只會觸發離線檢查：沒有 dev environment、沒有密鑰、不連線。這次檢查預期會讓 GitHub 登記 workflow，之後才能手動觸發。**這個 workflow 能否手動觸發尚未實測**；依據與限制見 [pr-description.md](../ODP-DEV-ORDER-RUN-REREAD-TOOLING-261224/pr-description.md)。
+**執行進度**（取自各次 Actions log，資料為 SIMULATED）。`restore` 與步驟 1 至 22 不要重做：
+
+| 操作 | Actions | 結果 | 之後未結清 |
+|---|---|---|---:|
+| `check` | [51905280266](https://github.com/alfloop-dev/odayplus/actions/runs/51905280266) | 缺 145 筆，與清單相符；`next_step` 1 | 92 |
+| `restore` | [51905651652](https://github.com/alfloop-dev/odayplus/actions/runs/51905651652) | 還原 145 筆並讀回 | 92 |
+| `reread` 1–12 | [51905996034](https://github.com/alfloop-dev/odayplus/actions/runs/51905996034) | 完成 | 80 |
+| `reread` 13–20 | [51931888879](https://github.com/alfloop-dev/odayplus/actions/runs/51931888879) | 完成 | 72 |
+| `reread` 21 | [51956941966](https://github.com/alfloop-dev/odayplus/actions/runs/51956941966) | 完成 | 71 |
+| `reread` 22 | [51973589226](https://github.com/alfloop-dev/odayplus/actions/runs/51973589226) | 完成，`d665b471` 已結清 | 70 |
+| `check` | [52007763083](https://github.com/alfloop-dev/odayplus/actions/runs/52007763083) | 步驟 1 至 22 完成；`next_step` 23；來源缺 0 筆、內容不同 0 筆 | 70 |
+
+**執行工具**（C、D 與第 4 節共用）。以下指令使用 `seed-dev-data-backfill` 上已合併的版本，已實際手動觸發成功。合併工具只會觸發離線檢查：沒有 dev environment、沒有密鑰、不連線。設計依據見 [pr-description.md](../ODP-DEV-ORDER-RUN-REREAD-TOOLING-261224/pr-description.md)。
 
 ```bash
 run() { gh workflow run seed-dev-orders-reread.yml --repo alfloop-dev/odayplus --ref seed-dev-data-backfill "$@"; }
@@ -129,7 +144,7 @@ run -f operation=reread -f from_step=1 -f to_step=12 \
    run -f operation=reread -f from_step=53 -f to_step=53 -f recover_run_id='<工具印出的整串內容>' \
      -f confirm='WRITE-DEV-SIMULATED-ORDERS reread 53-53' "${approval[@]}"
    ```
-4. **復原會做哪些重讀**。步驟 1 至 57 共用同一套規則，工具依中斷重讀的狀態決定；「加長視窗」是原視窗多 1 天：
+4. **復原會做哪些重讀**。步驟 1 至 57 共用同一套規則（步驟 58 見第 6 點），工具依中斷重讀的狀態決定；「加長視窗」是原視窗多 1 天：
 
    | 中斷的重讀 | 核准結清步驟（22、24、33、53、54） | 一般重讀步驟 |
    |---|---|---|
@@ -146,8 +161,14 @@ run -f operation=reread -f from_step=1 -f to_step=12 \
    - 失敗且沒有寫入任何訂單時不需要復原，直接重跑該步驟。
    - **復原結果若是 `SETTLEMENT_REFUSED`，立即停止，不要重試。** 重試不會改變結果，每次還會多一筆成功的重讀紀錄。
 5. **以下情況無法用工具復原**。遇到時請停止，不要重試，也不要手動改資料庫；後續步驟會被擋住，Forecast 合格數維持 0，需另開卡處理。
-   - **步驟 58**：同一個營業日的重讀被切斷兩次。每日證明不加長視窗；只切斷一次仍可復原。工具會在寫入前拒絕，並顯示 `RECOVER_RUN_ID cannot recover it`。
+   - **步驟 58，只限目前已合併的 `a3a30d6013`**：同一個營業日的重讀被切斷兩次。工具會在寫入前拒絕，並顯示 `RECOVER_RUN_ID cannot recover it`；只切斷一次仍可復原。遇到時停止，等 Ops 合併新版 `7d8177d9ce` 後依第 6 點復原，不要改用工具以外的指令。
+   - **步驟 58，新版**：已載入的訂單在來源變成其他內容時，寫入前就拒絕，並顯示 `loaded orders have other content in the source`。重讀會改變那筆訂單的時間，所以不能先重讀再判斷。
    - **內容無法重現**：中斷之後，來源訂單被刪除或改寫，或該 run 有被隔離的紀錄。結清規則會拒絕，工具顯示 `SETTLEMENT_REFUSED`；這是必要的核對，沒有放寬。
+6. **步驟 58 的復原**（新版 `7d8177d9ce` 合併後適用）。每日證明不加長視窗：不論同一天被切斷幾次、各是哪種狀態，都只重讀那一天一次，讀到結尾後同次結清列出的全部 run；任何一筆不符，整批都不結清。
+   - 先執行 `check`，再以 `from_step=58`、`to_step=58` 觸發，把工具印出的 `RECOVER_RUN_ID` 整串照填。核准理由要涵蓋列出的每一筆。
+   - 先前已結清的那一天若再被切斷，要連同先前的 run 一起列出，因為每筆核准只對當次重讀有效。
+   - 有多天需要復原時，一次列出所有天的 run，每天各重讀一次。若停在兩天之間，`PAUSED` 訊息印出的仍是原本整串；直接照填會在寫入前被拒絕，並印出剩下那幾天的正確內容，改填該內容即可。
+   - 結果是 `PAUSED next_step=58 (recovered; ...)` 時，清空 `recover_run_id` 再觸發一次，補完其餘各天。
 
 **C. 依序執行下表。** 必須由舊到新，因為重讀會讓資料的可用時間變成重讀當天，Forecast 訓練會排除在預測起點當時已成熟的 label。`9903ec60` 排在五月各週之後。任何一步不是成功就停止。
 
@@ -284,11 +305,11 @@ SELECT count(*) FILTER (WHERE is_training_eligible), count(*) FROM model_ready.f
 
 ## 8. 風險與未完成
 
-- **dev 未寫入、未讀回。** 5 筆 run 的內容是否能重現，只有在 dev 執行時才知道；本機測試用合成內容證明判定邏輯。
-- 還原與重讀工具（`a3a30d601335d9b1b9820e7f217e4304cd52c16e`）未合併，也未在 GitHub 或 dev 執行；`d665b471` 的 145 筆尚未還原。
-- 中斷後的復原只在隔離 PostgreSQL 以模擬資料驗證過：步驟 22、24、33、53、54 同形的案例與一般重讀步驟，三種中斷狀態都能結清到 0 筆。**dev 上沒有執行過。**
-- 仍無法用工具復原的情況見第 5 節停止方法第 5 點：步驟 58 同一營業日被切斷兩次，以及內容無法重現。
-- 工具尚未實測的項目：GitHub 上的手動觸發、concurrency 排隊與讓出、取消訊號與 job 時限；Atlas 是否允許 transaction；Cloud SQL Proxy 與 GCP 憑證能否維持整個 job；dev 的實際內容與資料庫負載。詳見 [local-verification.md](../ODP-DEV-ORDER-RUN-REREAD-TOOLING-261224/local-verification.md) 第 5 節。
+- **dev 只完成步驟 1 至 22。** 5 筆 run 中只有 `d665b471` 已在 dev 重現並結清；其餘 4 筆（步驟 24、33、53、54）能否重現，執行時才知道。Forecast 合格筆數未讀回。
+- 新版工具 `7d8177d9ced7131169ce3873398eaa8bdbe9b113` 只有離線驗證，未合併，也未在 GitHub 或 dev 執行。合併前步驟 58 的限制不變，見 [ODP-DEV-ORDER-DAY-RECOVERY-261227](../ODP-DEV-ORDER-DAY-RECOVERY-261227/README.md)。
+- 中斷後的復原只在隔離 PostgreSQL 以模擬資料驗證過：步驟 22、24、33、53、54 同形的案例與一般重讀步驟，三種中斷狀態都能結清到 0 筆；新版另外驗證了步驟 58。**dev 上沒有執行過復原。**
+- 仍無法用工具復原的情況見第 5 節停止方法第 5 點：步驟 58 同一營業日被切斷兩次（新版合併後解除），以及內容無法重現。
+- 已在 dev 實際跑過：手動觸發、以 Mongo transaction 還原，以及約 4 小時 3 分的單次 job（步驟 1 至 12）。尚未實測：concurrency 排隊與讓出、取消訊號、接近 270 分鐘上限的 job，以及 dev 資料庫負載。原始清單見 [local-verification.md](../ODP-DEV-ORDER-RUN-REREAD-TOOLING-261224/local-verification.md) 第 5 節。
 - **每日餵送中斷後，隔日會跳過那一天並顯示成功（#2067 未處理）。** 它以「資料庫最新訂單日」決定從哪天開始。若在寫入訂單後、run 完成前中斷，下一次會認為那天已完成，跳過並顯示成功。訂單是逐筆提交的，所以那天**可能只有部分訂單**；那筆 run 也會一直停在 `RUNNING` 或 `FAILED`，Forecast 合格數再度變 0。餵送失敗或取消後，請執行 `check`，看 `unsettled_not_in_plan`。處理方式是核准後重讀那一天，會同時補齊訂單並結清 run（`RUNNING` 需滿 24 小時），使用該日的 UTC 視窗：
 
   ```bash
