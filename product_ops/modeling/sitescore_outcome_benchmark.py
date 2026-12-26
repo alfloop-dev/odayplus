@@ -1,6 +1,5 @@
 import argparse
 import json
-import math
 import os
 import sys
 from collections.abc import Sequence
@@ -10,9 +9,13 @@ from typing import Any
 
 from models.sitescore import opening_outcome as _opening_outcome
 from models.sitescore.opening_outcome import (
+    ACTIVATION_THRESHOLD,
+    MAX_MAE_THRESHOLD,
+    MIN_COVERAGE_THRESHOLD,
     build_discovery_inventory_sql,
     build_sitescore_gate2_receipt,
     build_sitescore_opening_outcome_model_card,
+    evaluate_sitescore_gate2_receipt_for_report,
     evaluate_sitescore_opening_outcome_benchmark,
 )
 
@@ -80,45 +83,52 @@ def run_benchmark_from_inventory(
 def write_evidence_markdown(
     receipt: dict[str, Any],
     output_path: Path,
+    *,
+    dataset_manifest: Sequence[dict[str, Any]] | None = None,
 ) -> None:
     """Write human-readable markdown evidence document for Gate 2 receipt."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    status = receipt.get("gate_status", "UNKNOWN")
-    summary = receipt.get("benchmark_summary", {})
-    handback = receipt.get("handback", {})
-    observed_at = receipt.get("observed_at", "")
-    provenance = receipt.get("provenance", summary.get("provenance", "unknown"))
-    integrity_sha = receipt.get("integrity", {}).get("content_sha256", "")
-
-    labels_status = 'PASS' if summary.get('mature_label_count', 0) >= 200 else 'FAIL (GOVERNED_DISABLED)'
-    pred_cov_status = 'PASS' if summary.get('prediction_coverage_ratio', 0.0) >= 0.70 else 'FAIL'
-    bounds_cov_status = 'PASS' if summary.get('interval_bounds_coverage_ratio', 0.0) >= 0.70 else 'FAIL'
-    m6_cov_status = 'PASS' if summary.get('m6_coverage_ratio', 0.0) >= 0.70 else 'FAIL'
-    m12_cov_status = 'PASS' if summary.get('m12_coverage_ratio', 0.0) >= 0.70 else 'FAIL'
-    p80_cov_status = 'PASS' if summary.get('p80_coverage', 0.0) >= 0.70 else 'FAIL'
-
-    norm_mae = summary.get('normalized_mae', 999.0)
-    mae_pass = summary.get('is_gate2_passed', False) or (
-        summary.get('mature_label_count', 0) >= 200
-        and summary.get('prediction_coverage_ratio', 0.0) >= 0.70
-        and summary.get('interval_bounds_coverage_ratio', 0.0) >= 0.70
-        and math.isfinite(norm_mae)
-        and norm_mae <= summary.get('max_mae_threshold', 0.25)
+    summary = receipt.get("benchmark_summary", {}) if isinstance(receipt, dict) else {}
+    handback = receipt.get("handback", {}) if isinstance(receipt, dict) else {}
+    observed_at = receipt.get("observed_at", "") if isinstance(receipt, dict) else ""
+    provenance = (
+        receipt.get("provenance", summary.get("provenance", "unknown"))
+        if isinstance(receipt, dict) and isinstance(summary, dict)
+        else "unknown"
     )
-    mae_status = 'PASS' if mae_pass else 'FAIL (GOVERNED_DISABLED)'
+    integrity_sha = (
+        receipt.get("integrity", {}).get("content_sha256", "")
+        if isinstance(receipt, dict) and isinstance(receipt.get("integrity"), dict)
+        else ""
+    )
+
+    report_eval = evaluate_sitescore_gate2_receipt_for_report(
+        receipt,
+        dataset_manifest=dataset_manifest,
+    )
 
     lines = [
         "# Gate 2 Receipt: SiteScore Opening Outcome Calibration Benchmark (ODP-PLAN-SITESCORE-OUTCOME-001)",
         "",
         "- **Task ID**: `ODP-PLAN-SITESCORE-OUTCOME-001`",
         f"- **Observed At**: `{observed_at}`",
-        f"- **Gate Status**: `{status}`",
-        f"- **Data Provenance**: `{provenance}`",
-        f"- **Is Governed Disabled**: `{receipt.get('is_governed_disabled', False)}`",
-        f"- **Integrity Content SHA256**: `{integrity_sha}`",
+        f"- **Gate Status**: `{report_eval.effective_gate_status}`",
     ]
-    if receipt.get("db_error"):
+    if report_eval.declared_gate_status != report_eval.effective_gate_status:
+        lines.append(f"- **Declared Gate Status (Rejected)**: `{report_eval.declared_gate_status}`")
+    lines.extend([
+        f"- **Data Provenance**: `{provenance}`",
+        f"- **Is Governed Disabled**: `{report_eval.effective_is_governed_disabled}`",
+        f"- **Integrity Content SHA256**: `{integrity_sha}`",
+    ])
+    if not report_eval.is_evidence_trusted:
+        lines.append("- **Evidence Verification**: `UNTRUSTED`")
+        if report_eval.trust_errors:
+            lines.append("- **Evidence Verification Errors**:")
+            for err in report_eval.trust_errors:
+                lines.append(f"  - {err}")
+    if isinstance(receipt, dict) and receipt.get("db_error"):
         lines.append(f"- **Database Error**: `{receipt['db_error']}`")
 
     lines.extend([
@@ -127,19 +137,24 @@ def write_evidence_markdown(
         "",
         "| Metric | Observed | Threshold / Required | Status |",
         "| --- | --- | --- | --- |",
-        f"| Mature Labels | {summary.get('mature_label_count', 0)} | >= {summary.get('activation_threshold', 200)} | {labels_status} |",
-        f"| Matched Predictions | {summary.get('matched_prediction_count', 0)} | N/A | INFO |",
-        f"| Prediction Coverage | {summary.get('prediction_coverage_ratio', 0.0):.1%} | >= {summary.get('min_coverage_threshold', 0.70):.1%} | {pred_cov_status} |",
-        f"| Interval Bounds Coverage | {summary.get('interval_bounds_coverage_ratio', 0.0):.1%} | >= {summary.get('min_coverage_threshold', 0.70):.1%} | {bounds_cov_status} |",
-        f"| M6 Horizon Coverage | {summary.get('m6_coverage_ratio', 0.0):.1%} | >= {summary.get('min_coverage_threshold', 0.70):.1%} | {m6_cov_status} |",
-        f"| M12 Horizon Coverage | {summary.get('m12_coverage_ratio', 0.0):.1%} | >= {summary.get('min_coverage_threshold', 0.70):.1%} | {m12_cov_status} |",
-        f"| P80 Coverage Ratio | {summary.get('p80_coverage', 0.0):.1%} | >= {summary.get('min_coverage_threshold', 0.70):.1%} | {p80_cov_status} |",
-        f"| Normalized MAE | {norm_mae:.3f} | <= {summary.get('max_mae_threshold', 0.25):.3f} | {mae_status} |",
+        f"| Mature Labels | {report_eval.mature_labels.observed} | >= {ACTIVATION_THRESHOLD} | {report_eval.mature_labels.status} |",
+        f"| Matched Predictions | {report_eval.matched_predictions.observed} | N/A | {report_eval.matched_predictions.status} |",
+        f"| Prediction Coverage (90d) | {report_eval.prediction_coverage_90d.observed} | >= {MIN_COVERAGE_THRESHOLD:.1%} | {report_eval.prediction_coverage_90d.status} |",
+        f"| M6 Prediction Coverage | {report_eval.m6_prediction_coverage.observed} | >= {MIN_COVERAGE_THRESHOLD:.1%} | {report_eval.m6_prediction_coverage.status} |",
+        f"| M12 Prediction Coverage | {report_eval.m12_prediction_coverage.observed} | >= {MIN_COVERAGE_THRESHOLD:.1%} | {report_eval.m12_prediction_coverage.status} |",
+        f"| Interval Bounds Coverage | {report_eval.interval_bounds_coverage.observed} | >= {MIN_COVERAGE_THRESHOLD:.1%} | {report_eval.interval_bounds_coverage.status} |",
+        f"| M6 Horizon Coverage | {report_eval.m6_horizon_coverage.observed} | >= {MIN_COVERAGE_THRESHOLD:.1%} | {report_eval.m6_horizon_coverage.status} |",
+        f"| M12 Horizon Coverage | {report_eval.m12_horizon_coverage.observed} | >= {MIN_COVERAGE_THRESHOLD:.1%} | {report_eval.m12_horizon_coverage.status} |",
+        f"| P80 Coverage Ratio | {report_eval.p80_coverage.observed} | >= {MIN_COVERAGE_THRESHOLD:.1%} | {report_eval.p80_coverage.status} |",
+        f"| Normalized MAE (90d) | {report_eval.normalized_mae_90d.observed} | <= {MAX_MAE_THRESHOLD:.3f} | {report_eval.normalized_mae_90d.status} |",
+        f"| M6 Normalized MAE | {report_eval.m6_normalized_mae.observed} | <= {MAX_MAE_THRESHOLD:.3f} | {report_eval.m6_normalized_mae.status} |",
+        f"| M12 Normalized MAE | {report_eval.m12_normalized_mae.observed} | <= {MAX_MAE_THRESHOLD:.3f} | {report_eval.m12_normalized_mae.status} |",
+        f"| Normalized MAE Summary | {report_eval.normalized_mae_summary.observed} | all horizons <= {MAX_MAE_THRESHOLD:.3f} | {report_eval.normalized_mae_summary.status} |",
         "",
         "## Handback & Governance Receipt",
         "",
-        f"- **Handback Required**: `{handback.get('handback_required', False)}`",
-        f"- **Reason Code**: `{handback.get('reason_code', '')}`",
+        f"- **Handback Required**: `{report_eval.effective_handback_required}`",
+        f"- **Reason Code**: `{report_eval.effective_reason_code}`",
     ])
 
     if handback.get("backfill_owner"):

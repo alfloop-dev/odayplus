@@ -5643,3 +5643,360 @@ def test_governed_binding_ignores_unverified_caller_horizon_predictions_on_shrun
     assert receipt_h3["gate_status"] == "REJECTED_GOVERNED_DISABLED"
     assert verif_h3.is_valid is True, verif_h3.errors
     assert verif_h3.reason_code == "RECEIPT_VALIDATED"
+
+
+def _parse_markdown_report(content: str) -> tuple[dict[str, str], dict[str, tuple[str, str, str]]]:
+    """Parse header key-value bullets and table rows from write_evidence_markdown output."""
+    headers: dict[str, str] = {}
+    rows: dict[str, tuple[str, str, str]] = {}
+    for line in content.splitlines():
+        if line.startswith("- **") and "**: `" in line and line.endswith("`"):
+            key, val = line[4:-1].split("**: `", 1)
+            headers[key] = val
+        elif line.startswith("| ") and not line.startswith("| Metric ") and not line.startswith("| ---"):
+            parts = [part.strip() for part in line.strip("|").split("|")]
+            if len(parts) == 4:
+                rows[parts[0]] = (parts[1], parts[2], parts[3])
+    return headers, rows
+
+
+def _build_horizon_threshold_fixture(
+    horizon: str,
+    predicted: float,
+    *,
+    count: int = 200,
+    provenance: str = "authenticated_governed_records",
+    include_bounds: bool = True,
+    m6_mature_limit: int | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any], SiteScoreOpeningOutcomeBenchmarkResult]:
+    from tests.models.test_sitescore_prediction_source import _generate_valid_prediction_records
+
+    observed_at = _NO_MANIFEST_OBSERVED_AT.isoformat().replace("+00:00", "Z")
+    young = (_NO_MANIFEST_OBSERVED_AT.date() - timedelta(days=120)).isoformat()
+    lineage = {
+        "dataset_snapshot_id": "sitescore-snapshot-2026-07-31-v1",
+        "model_version": "candidate-site-view-v2",
+        "artifact_lineage_id": "sitescore-artifact-sha256-v1",
+    }
+    records = _generate_valid_prediction_records(count, **lineage, include_outcomes=True)
+    if m6_mature_limit is None:
+        records[0].update(store_age_days=120, m6_days=120, m12_days=120, opened_on=young, prediction_as_of=young)
+    else:
+        for idx, rec in enumerate(records):
+            if idx >= m6_mature_limit:
+                rec.update(store_age_days=120, m6_days=120, m12_days=120, opened_on=young, prediction_as_of=young)
+    for index, record in enumerate(records):
+        record.update(realized_90d_net_revenue=100, predicted_revenue=95, p50=95, p10=90, p90=110)
+        if horizon == "90d":
+            record.update(
+                realized_90d_net_revenue=10000, predicted_revenue=predicted, p50=predicted, p10=9000, p90=13500,
+            )
+        else:
+            record[f"realized_{horizon}_net_revenue"] = 10000
+            record[f"predicted_{horizon}_revenue"] = 10000 if (m6_mature_limit is None and index == 0) else predicted
+        if not include_bounds:
+            record["p10"] = None
+            record["p90"] = None
+    source = build_sitescore_prediction_source_receipt(records, **lineage, observed_at=observed_at)
+    result = evaluate_sitescore_opening_outcome_benchmark(
+        records,
+        prediction_receipt=source,
+        provenance=provenance,
+        **lineage,
+        observed_at=observed_at,
+    )
+    return records, source, result
+
+
+@pytest.mark.parametrize("horizon", ["90d", "m6", "m12"])
+@pytest.mark.parametrize(
+    ("predicted", "passed", "expected_exact"),
+    [
+        (12500.00, True, None),
+        (12500.01, False, "250001/1000000"),
+        (12501.00, False, "2501/10000"),
+        (13000.00, False, None),
+    ],
+)
+def test_markdown_report_horizon_mae_matrix_matches_exact_verdict(
+    tmp_path,
+    monkeypatch,
+    horizon,
+    predicted,
+    passed,
+    expected_exact,
+):
+    """Report rows and summary must match exact per-horizon MAE verdict with and without manifest."""
+    _freeze_verifier_clock(monkeypatch, _NO_MANIFEST_OBSERVED_AT)
+    records, source, result = _build_horizon_threshold_fixture(horizon, predicted)
+    assert result.is_gate2_passed is passed
+    assert result.reason_code == ("GATE2_CRITERIA_MET" if passed else "NORMALIZED_MAE_EXCEEDED")
+
+    label_by_horizon = {
+        "90d": "Normalized MAE (90d)",
+        "m6": "M6 Normalized MAE",
+        "m12": "M12 Normalized MAE",
+    }
+    cases = (
+        ("with_manifest", result, records),
+        ("no_manifest_fresh", result, None),
+        ("no_manifest_without_digests", _without_digests(result), None),
+    )
+    for case_name, candidate, manifest in cases:
+        receipt, _ = _json_receipt(candidate, source)
+        out = tmp_path / f"{horizon}_{predicted}_{case_name}.md"
+        write_evidence_markdown(receipt, out, dataset_manifest=manifest)
+        headers, rows = _parse_markdown_report(out.read_text(encoding="utf-8"))
+
+        assert headers["Gate Status"] == ("PASSED" if passed else "REJECTED_GOVERNED_DISABLED")
+        assert headers["Reason Code"] == ("GATE2_CRITERIA_MET" if passed else "NORMALIZED_MAE_EXCEEDED")
+        assert headers["Is Governed Disabled"] == str(not passed)
+        assert headers["Handback Required"] == str(not passed)
+        assert "Evidence Verification" not in headers
+
+        for h_key, row_label in label_by_horizon.items():
+            obs_text, thresh_text, status_text = rows[row_label]
+            assert thresh_text == "<= 0.250"
+            if h_key == horizon:
+                assert status_text == ("PASS" if passed else "FAIL")
+                if expected_exact is not None:
+                    assert f"exact: {expected_exact} > 0.250" in obs_text
+                elif predicted == 13000.00:
+                    assert obs_text == "0.300"
+                else:
+                    assert obs_text == "0.250"
+            else:
+                assert status_text == "PASS"
+
+        summary_obs, _, summary_status = rows["Normalized MAE Summary"]
+        expected_summary_obs = ", ".join(
+            f"{tag}={'PASS' if (h_key != horizon or passed) else 'FAIL'}"
+            for h_key, tag in (("90d", "90d"), ("m6", "M6"), ("m12", "M12"))
+        )
+        assert summary_obs == expected_summary_obs
+        assert summary_status == ("PASS" if passed else "FAIL (GOVERNED_DISABLED)")
+
+
+def test_markdown_report_other_gate2_failures_do_not_distort_valid_mae(tmp_path, monkeypatch):
+    _freeze_verifier_clock(monkeypatch, _NO_MANIFEST_OBSERVED_AT)
+
+    # 1. Unauthenticated provenance: Gate 2 rejected, valid per-horizon MAEs stay PASS.
+    rec_unauth, src_unauth, res_unauth = _build_horizon_threshold_fixture(
+        "90d", 12500.00, provenance="provided_records",
+    )
+    assert res_unauth.reason_code == "UNAUTHENTICATED_PROVENANCE"
+    receipt_unauth, _ = _json_receipt(res_unauth, src_unauth)
+    out_unauth = tmp_path / "unauth.md"
+    write_evidence_markdown(receipt_unauth, out_unauth, dataset_manifest=rec_unauth)
+    headers, rows = _parse_markdown_report(out_unauth.read_text(encoding="utf-8"))
+    assert headers["Gate Status"] == "REJECTED_GOVERNED_DISABLED"
+    assert headers["Reason Code"] == "UNAUTHENTICATED_PROVENANCE"
+    for label in ("Normalized MAE (90d)", "M6 Normalized MAE", "M12 Normalized MAE", "Normalized MAE Summary"):
+        assert rows[label][2] == "PASS"
+
+    # 2. Fewer than 200 mature labels: Mature Labels fails, valid MAEs stay PASS.
+    rec_small, src_small, res_small = _build_horizon_threshold_fixture("90d", 12500.00, count=50)
+    assert res_small.reason_code == "MATURE_LABELS_BELOW_THRESHOLD"
+    receipt_small, _ = _json_receipt(res_small, src_small)
+    out_small = tmp_path / "small.md"
+    write_evidence_markdown(receipt_small, out_small, dataset_manifest=rec_small)
+    headers, rows = _parse_markdown_report(out_small.read_text(encoding="utf-8"))
+    assert headers["Gate Status"] == "REJECTED_GOVERNED_DISABLED"
+    assert headers["Reason Code"] == "MATURE_LABELS_BELOW_THRESHOLD"
+    assert rows["Mature Labels"][2] == "FAIL (GOVERNED_DISABLED)"
+    for label in ("Normalized MAE (90d)", "M6 Normalized MAE", "M12 Normalized MAE", "Normalized MAE Summary"):
+        assert rows[label][2] == "PASS"
+
+    # 3. Missing interval bounds: bounds & P80 fail, lineage fails closed, valid MAEs stay PASS.
+    rec_nobounds, src_nobounds, res_nobounds = _build_horizon_threshold_fixture(
+        "90d", 12500.00, include_bounds=False,
+    )
+    assert res_nobounds.reason_code == "MISSING_GOVERNED_LINEAGE"
+    receipt_nobounds, _ = _json_receipt(res_nobounds, src_nobounds)
+    out_nobounds = tmp_path / "nobounds.md"
+    write_evidence_markdown(receipt_nobounds, out_nobounds, dataset_manifest=rec_nobounds)
+    headers, rows = _parse_markdown_report(out_nobounds.read_text(encoding="utf-8"))
+    assert headers["Gate Status"] == "REJECTED_GOVERNED_DISABLED"
+    assert headers["Reason Code"] == "MISSING_GOVERNED_LINEAGE"
+    assert rows["Interval Bounds Coverage"][2] == "FAIL"
+    assert rows["P80 Coverage Ratio"][2] == "FAIL"
+    for label in ("Normalized MAE (90d)", "M6 Normalized MAE", "M12 Normalized MAE", "Normalized MAE Summary"):
+        assert rows[label][2] == "PASS"
+
+    # 4. Low M6/M12 horizon coverage (100/200 = 50%): horizon coverage fails, valid MAEs & pred coverage stay PASS.
+    rec_lowcov, src_lowcov, res_lowcov = _build_horizon_threshold_fixture(
+        "m6", 12500.00, m6_mature_limit=100,
+    )
+    assert res_lowcov.reason_code == "M6_M12_COVERAGE_INSUFFICIENT"
+    receipt_lowcov, _ = _json_receipt(res_lowcov, src_lowcov)
+    out_lowcov = tmp_path / "lowcov.md"
+    write_evidence_markdown(receipt_lowcov, out_lowcov, dataset_manifest=rec_lowcov)
+    headers, rows = _parse_markdown_report(out_lowcov.read_text(encoding="utf-8"))
+    assert headers["Gate Status"] == "REJECTED_GOVERNED_DISABLED"
+    assert headers["Reason Code"] == "M6_M12_COVERAGE_INSUFFICIENT"
+    assert rows["M6 Horizon Coverage"][2] == "FAIL"
+    assert rows["M12 Horizon Coverage"][2] == "FAIL"
+    assert rows["M6 Prediction Coverage"][2] == "PASS"
+    assert rows["M12 Prediction Coverage"][2] == "PASS"
+    for label in ("Normalized MAE (90d)", "M6 Normalized MAE", "M12 Normalized MAE", "Normalized MAE Summary"):
+        assert rows[label][2] == "PASS"
+
+
+def test_markdown_report_no_mature_samples_and_no_matches_never_pass(tmp_path, monkeypatch):
+    _freeze_verifier_clock(monkeypatch, _NO_MANIFEST_OBSERVED_AT)
+    observed_at = _NO_MANIFEST_OBSERVED_AT.isoformat().replace("+00:00", "Z")
+
+    # 1. Empty inventory: no mature samples anywhere -> UNVERIFIED (NO_MATURE_LABELS).
+    empty_res = run_benchmark_from_inventory(records=[], observed_at=observed_at)
+    empty_receipt, _ = _json_receipt(empty_res)
+    out_empty = tmp_path / "empty.md"
+    write_evidence_markdown(empty_receipt, out_empty)
+    headers, rows = _parse_markdown_report(out_empty.read_text(encoding="utf-8"))
+    assert headers["Gate Status"] == "REJECTED_GOVERNED_DISABLED"
+    assert headers["Reason Code"] == "NO_SOURCE_INVENTORY"
+    for label in (
+        "M6 Prediction Coverage",
+        "M12 Prediction Coverage",
+        "Normalized MAE (90d)",
+        "M6 Normalized MAE",
+        "M12 Normalized MAE",
+        "Normalized MAE Summary",
+    ):
+        assert rows[label][2] == "UNVERIFIED (NO_MATURE_LABELS)"
+
+    # 2. 90d-only mature (200 stores aged 120d): 90d MAE PASS, M6/M12 & summary UNVERIFIED (NO_MATURE_LABELS).
+    young = (_NO_MANIFEST_OBSERVED_AT.date() - timedelta(days=120)).isoformat()
+    records_90d = _generate_candidate_records(200, revenue=10000.0, pred_revenue=12500.0, include_m6_m12_realized=False)
+    for rec in records_90d:
+        rec.update(opened_on=young, store_age_days=120, m6_days=120, m12_days=120, **{"90d_days": 90})
+    res_90d = evaluate_sitescore_opening_outcome_benchmark(records_90d, provenance="provided_records", observed_at=observed_at)
+    assert (res_90d.mature_label_count, res_90d.m6_mature_count, res_90d.m12_mature_count) == (200, 0, 0)
+    receipt_90d, _ = _json_receipt(res_90d)
+    out_90d = tmp_path / "only_90d.md"
+    write_evidence_markdown(receipt_90d, out_90d)
+    _, rows = _parse_markdown_report(out_90d.read_text(encoding="utf-8"))
+    assert rows["Normalized MAE (90d)"][2] == "PASS"
+    for label in (
+        "M6 Prediction Coverage",
+        "M12 Prediction Coverage",
+        "M6 Normalized MAE",
+        "M12 Normalized MAE",
+        "Normalized MAE Summary",
+    ):
+        assert rows[label][2] == "UNVERIFIED (NO_MATURE_LABELS)"
+    assert rows["Normalized MAE Summary"][0] == "90d=PASS, M6=UNVERIFIED, M12=UNVERIFIED"
+
+    # 3. 200 mature with 0 matched predictions -> UNVERIFIED (NO_MATCHED_PREDICTIONS).
+    records_unmatched = _generate_candidate_records(200, revenue=10000.0, pred_revenue=None, include_m6_m12_realized=True)
+    for rec in records_unmatched:
+        rec["predicted_revenue"] = None
+        rec["predicted_m6_revenue"] = None
+        rec["predicted_m12_revenue"] = None
+    res_unmatched = evaluate_sitescore_opening_outcome_benchmark(
+        records_unmatched, provenance="provided_records", observed_at=observed_at,
+    )
+    assert res_unmatched.mature_label_count == 200
+    assert res_unmatched.matched_prediction_count == 0
+    receipt_unmatched, _ = _json_receipt(res_unmatched)
+    out_unmatched = tmp_path / "no_matches.md"
+    write_evidence_markdown(receipt_unmatched, out_unmatched)
+    _, rows = _parse_markdown_report(out_unmatched.read_text(encoding="utf-8"))
+    for label in ("Normalized MAE (90d)", "M6 Normalized MAE", "M12 Normalized MAE", "Normalized MAE Summary"):
+        assert rows[label][2] == "UNVERIFIED (NO_MATCHED_PREDICTIONS)"
+
+
+def test_markdown_report_missing_or_untrusted_evidence_never_passes(tmp_path, monkeypatch):
+    _freeze_verifier_clock(monkeypatch, _NO_MANIFEST_OBSERVED_AT)
+
+    # 1. Legacy receipt missing exact_mae_evidence (0.25 passing data).
+    pass_records, pass_source, pass_result = _build_horizon_threshold_fixture("90d", 12500.00)
+    pass_receipt, pass_card = _json_receipt(pass_result, pass_source)
+    legacy_pass = copy.deepcopy(pass_receipt)
+    del legacy_pass["benchmark_summary"]["exact_mae_evidence"]
+    legacy_pass["integrity"]["content_sha256"] = compute_gate2_receipt_sha256(legacy_pass)
+
+    # Without manifest: missing exact evidence cannot show PASS and rejects declared PASSED.
+    out_legacy_no_manifest = tmp_path / "legacy_pass_no_manifest.md"
+    write_evidence_markdown(legacy_pass, out_legacy_no_manifest)
+    headers, rows = _parse_markdown_report(out_legacy_no_manifest.read_text(encoding="utf-8"))
+    assert headers["Gate Status"] == "REJECTED_GOVERNED_DISABLED"
+    assert headers["Declared Gate Status (Rejected)"] == "PASSED"
+    assert headers["Reason Code"] == "INSUFFICIENT_EXACT_EVIDENCE"
+    assert headers["Evidence Verification"] == "UNTRUSTED"
+    for label in ("Normalized MAE (90d)", "M6 Normalized MAE", "M12 Normalized MAE", "Normalized MAE Summary"):
+        assert rows[label][2] == "UNVERIFIED (MISSING_EXACT_EVIDENCE)"
+
+    # With manifest: exact evidence is reconstructed -> 0.25 PASS, 0.250001 FAIL.
+    out_legacy_with_manifest = tmp_path / "legacy_pass_with_manifest.md"
+    write_evidence_markdown(legacy_pass, out_legacy_with_manifest, dataset_manifest=pass_records)
+    headers, rows = _parse_markdown_report(out_legacy_with_manifest.read_text(encoding="utf-8"))
+    assert headers["Gate Status"] == "PASSED"
+    assert "Evidence Verification" not in headers
+    assert rows["Normalized MAE (90d)"][2] == "PASS"
+
+    fail_records, fail_source, fail_result = _build_horizon_threshold_fixture("90d", 12500.01)
+    fail_receipt, fail_card = _json_receipt(fail_result, fail_source)
+    legacy_fail = copy.deepcopy(fail_receipt)
+    del legacy_fail["benchmark_summary"]["exact_mae_evidence"]
+    legacy_fail["integrity"]["content_sha256"] = compute_gate2_receipt_sha256(legacy_fail)
+    out_legacy_fail_manifest = tmp_path / "legacy_fail_with_manifest.md"
+    write_evidence_markdown(legacy_fail, out_legacy_fail_manifest, dataset_manifest=fail_records)
+    headers, rows = _parse_markdown_report(out_legacy_fail_manifest.read_text(encoding="utf-8"))
+    assert headers["Gate Status"] == "REJECTED_GOVERNED_DISABLED"
+    assert rows["Normalized MAE (90d)"][2] == "FAIL"
+    assert "exact: 250001/1000000 > 0.250" in rows["Normalized MAE (90d)"][0]
+
+    drifted_manifest = copy.deepcopy(pass_records)
+    drifted_manifest[0]["realized_90d_net_revenue"] = 10001.0
+
+    # 2. Malformed, drifted, broken-integrity, tampered-threshold, or drifted-manifest receipts -> UNTRUSTED.
+    tamper_cases: list[tuple[str, dict[str, Any], list[dict[str, Any]] | None]] = [
+        ("malformed_empty", _tampered(pass_receipt, pass_card, {("exact_mae_evidence",): {}})[0], None),
+        (
+            "malformed_sum",
+            _tampered(pass_receipt, pass_card, {("exact_mae_evidence", "matched_90d", "abs_error_sum"): "800.0"})[0],
+            None,
+        ),
+        (
+            "drifted_evidence",
+            _tampered(pass_receipt, pass_card, {("exact_mae_evidence", "m6", "abs_error_sum"): "1"})[0],
+            None,
+        ),
+        (
+            "tampered_threshold",
+            _tampered(fail_receipt, fail_card, {("max_mae_threshold",): 0.99})[0],
+            None,
+        ),
+        (
+            "drifted_manifest",
+            pass_receipt,
+            drifted_manifest,
+        ),
+    ]
+    broken_hash = copy.deepcopy(pass_receipt)
+    broken_hash["integrity"]["content_sha256"] = "0" * 64
+    tamper_cases.append(("broken_hash", broken_hash, None))
+
+    for name, bad_receipt, manifest in tamper_cases:
+        out_bad = tmp_path / f"bad_{name}.md"
+        write_evidence_markdown(bad_receipt, out_bad, dataset_manifest=manifest)
+        headers, rows = _parse_markdown_report(out_bad.read_text(encoding="utf-8"))
+        assert headers["Gate Status"] == "REJECTED_GOVERNED_DISABLED", name
+        assert headers["Reason Code"] == "UNTRUSTED_EVIDENCE", name
+        assert headers["Evidence Verification"] == "UNTRUSTED", name
+        for label in ("Normalized MAE (90d)", "M6 Normalized MAE", "M12 Normalized MAE", "Normalized MAE Summary"):
+            assert rows[label][2] == "UNVERIFIED (UNTRUSTED_EVIDENCE)", (name, label)
+
+    # 3. Forged PASSED verdict on 0.250001 failing receipt must still show FAIL and UNTRUSTED.
+    forged_receipt, _ = _forge_active_governed_receipt(fail_receipt, fail_card)
+    for suffix, manifest in (("no_manifest", None), ("with_manifest", fail_records)):
+        out_forged = tmp_path / f"forged_{suffix}.md"
+        write_evidence_markdown(forged_receipt, out_forged, dataset_manifest=manifest)
+        headers, rows = _parse_markdown_report(out_forged.read_text(encoding="utf-8"))
+        assert headers["Gate Status"] == "REJECTED_GOVERNED_DISABLED"
+        assert headers["Declared Gate Status (Rejected)"] == "PASSED"
+        assert headers["Reason Code"] == "NORMALIZED_MAE_EXCEEDED"
+        assert headers["Evidence Verification"] == "UNTRUSTED"
+        assert rows["Normalized MAE (90d)"][2] == "FAIL"
+        assert "exact: 250001/1000000 > 0.250" in rows["Normalized MAE (90d)"][0]
+        assert rows["Normalized MAE Summary"][2] == "FAIL (GOVERNED_DISABLED)"
