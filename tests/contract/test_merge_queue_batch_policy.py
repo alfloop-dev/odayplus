@@ -29,8 +29,10 @@ import importlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -152,8 +154,17 @@ def flag(name):
     return argv[argv.index(name) + 1] if name in argv else None
 
 
+def in_order(name, default):
+    """The next answer scripted for this read; the last one repeats."""
+    with open(log_path, encoding="utf-8") as handle:
+        earlier = sum(json.loads(line) == {"call": "read", "name": name} for line in handle)
+    record({"call": "read", "name": name})
+    answers = fixture["sequences"].get(name, [default])
+    return answers[min(earlier, len(answers) - 1)]
+
+
 if argv[:1] == ["api"] and "/branches/" in argv[1]:
-    print(json.dumps(fixture["base_branch"]))
+    print(json.dumps(in_order("branch", fixture["base_branch"])))
     sys.exit(0)
 
 if argv[:1] == ["api"] and "/git/commits/" in argv[1]:
@@ -164,13 +175,13 @@ if argv[:1] == ["api"] and "/git/commits/" in argv[1]:
 
 if argv[:1] == ["api"] and argv[1].split("?")[0].endswith("/pulls"):
     sha = argv[1].split("/commits/", 1)[1].split("/", 1)[0]
-    print(json.dumps([fixture["associated_prs"].get(sha, [])]))
+    print(json.dumps([in_order("pulls:" + sha, fixture["associated_prs"].get(sha, []))]))
     sys.exit(0)
 
 if argv[:1] == ["api"] and "/pulls/" in argv[1]:
     number = argv[1].rsplit("/", 1)[-1]
     record({"call": "pr_view", "pr": number})
-    head = fixture["pr_heads"].get(number)
+    head = in_order("pr:" + number, fixture["pr_heads"].get(number))
     if head is None:
         sys.stderr.write("gh stub: no such PR: %s\n" % number)
         sys.exit(1)
@@ -205,6 +216,24 @@ sys.stderr.write("gh stub: unhandled invocation: %r\n" % (argv,))
 sys.exit(3)
 '''
 
+# The policy script reaches Python on stdin. Running it verbatim with only its
+# clock replaced keeps the waits observable without spending them.
+PYTHON_STUB = r'''#!/usr/bin/env bash
+if [ "$*" != "-I -" ]; then exec @PYTHON@ "$@"; fi
+{ cat <<'CLOCK'
+import json as _json, sys as _sys, time as _time
+_real_sleep = _time.sleep
+def _sleep(seconds):
+    # subprocess polls with short sleeps of its own; only the script's waits count.
+    if _sys._getframe(1).f_globals.get("__name__") != "__main__":
+        return _real_sleep(seconds)
+    with open(@CALLS@, "a", encoding="utf-8") as handle:
+        handle.write(_json.dumps({"call": "sleep", "seconds": seconds}) + "\n")
+_time.sleep = _sleep
+CLOCK
+cat; } | @PYTHON@ -I -
+'''
+
 
 def _run_review_gate(
     tmp_path: Path,
@@ -220,10 +249,13 @@ def _run_review_gate(
     event_name: str = "merge_group",
     omit_earlier_pr: bool = False,
     earlier_single_parent: bool = False,
+    adjust: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], list[dict[str, Any]]]:
     """Execute the review gate's real shell with a stubbed `gh`.
 
-    Returns the finished process and the ordered list of `gh` calls it made.
+    ``adjust`` edits the stub's fixture last; its ``sequences`` entry scripts
+    successive answers to one read. Returns the finished process and the ordered
+    list of `gh` calls and waits it made.
     """
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -239,7 +271,7 @@ def _run_review_gate(
     merged = event_name == "push"
     fixture = {"pr_heads": pr_heads, "statuses": statuses, "source_repo": source_repo, "source_branch": source_branch,
                "base_branch": {"name": "dev", "protected": True, "commit": {"sha": protected_tip}},
-               "commit_parents": {group_head: [queue_base, last_head]}, "associated_prs": {}}
+               "commit_parents": {group_head: [queue_base, last_head]}, "associated_prs": {}, "sequences": {}}
     for num, repo_name, branch, candidate, commit in [
         (1284, source_repo, source_branch, last_head, group_head),
         (1283, earlier_repo, earlier_branch, earlier_head, queue_base),
@@ -258,10 +290,19 @@ def _run_review_gate(
         if not earlier_single_parent:
             parents.append(earlier_head)
         fixture["commit_parents"][queue_base] = parents
+    if adjust:
+        adjust(fixture)
     fixture_path = tmp_path / "fixture.json"
     fixture_path.write_text(json.dumps(fixture), encoding="utf-8")
     calls_path = tmp_path / "calls.jsonl"
     calls_path.write_text("", encoding="utf-8")
+    python_stub = bin_dir / "python3"
+    python_stub.write_text(
+        PYTHON_STUB.replace("@PYTHON@", shlex.quote(shutil.which("python3") or "python3"))
+        .replace("@CALLS@", repr(str(calls_path))),
+        encoding="utf-8",
+    )
+    python_stub.chmod(0o755)
 
     env = dict(os.environ)
     env["PATH"] = f"{bin_dir}{os.pathsep}{env['PATH']}"
@@ -289,6 +330,7 @@ def _run_review_gate(
                GITHUB_REF_PROTECTED="true", GITHUB_SHA=group_head)
     selection = _load_yaml(FROZEN_REVIEW_POLICY_PATH)["jobs"]["select"]["steps"][0]["run"]
     selected = subprocess.run(["bash", "-c", selection], env=env, cwd=tmp_path, capture_output=True, text=True)
+    print(selected.stdout, selected.stderr)  # Shown by pytest when a case fails.
     values = dict(line.split("=", 1) for line in outputs.read_text().splitlines()) if selected.returncode == 0 else {}
     env.update(PR_NUMBER=values.get("pr_number", ""), PR_HEAD=values.get("pr_head", ""))
 
@@ -582,6 +624,152 @@ def test_protected_dev_push_refuses_unattributed_single_parent(tmp_path: Path) -
     )
     assert process.returncode == 1
     assert (tmp_path / "outputs").read_text() == ""
+
+
+# ----------------------------------------------------------------------------
+# A group ahead merges while this group's range is being read
+#
+# Seen on 2026-12-26 in run 51874284381: PR #2158 merged at 01:02:09 while the
+# walk for PR #2155 was under way, and the lookup matched no PR at 01:02:10.
+# ----------------------------------------------------------------------------
+
+EARLIER_HEAD = "9" * 40
+EARLIER_MERGE = "f" * 40  # Also the queued group's base commit.
+OLD_TIP = "a" * 40
+EARLIER_READ = f"pulls:{EARLIER_HEAD}"
+FROZEN_EARLIER_BRANCH = "task/ODP-SITESCORE-ATTEMPT-RETRY-CONVERGENCE-261203"
+BINDING_REFUSAL = "Cannot bind every commit to a unique PR for frozen checkout"
+
+
+def _earlier_pr(**changes: Any) -> dict[str, Any]:
+    """PR #1283 as listed once its merge is fully recorded, plus ``changes``."""
+    return {
+        "number": 1283, "state": "closed", "merged_at": "2026-12-26T01:02:09Z",
+        "merge_commit_sha": EARLIER_MERGE,
+        "base": {"repo": {"full_name": "alfloop-dev/odayplus"}, "ref": "dev"},
+        "head": {"repo": {"full_name": "alfloop-dev/odayplus"}, "ref": FROZEN_EARLIER_BRANCH, "sha": EARLIER_HEAD},
+    } | changes
+
+
+def _tip(sha: str, *, protected: bool = True) -> dict[str, Any]:
+    return {"name": "dev", "protected": protected, "commit": {"sha": sha}}
+
+
+# Every shape in which a just-merged PR can match nothing.
+UNBOUND = {
+    "closed-not-yet-merged": [_earlier_pr(merged_at=None, merge_commit_sha="7" * 40)],
+    "merged-with-old-test-merge": [_earlier_pr(merge_commit_sha="7" * 40)],
+    "not-listed": [],
+}
+
+
+def _run_race(
+    tmp_path: Path, event_name: str = "merge_group", *,
+    parents: dict[str, list[str]] | None = None, **sequences: list[Any],
+) -> tuple[subprocess.CompletedProcess[str], list[dict[str, Any]], list[int], list[str]]:
+    def adjust(fixture: dict[str, Any]) -> None:
+        fixture["sequences"] = sequences
+        fixture["commit_parents"].update(parents or {})
+
+    process, calls = _run_review_gate(
+        tmp_path, head_ref=QUEUE_REF, pr_heads={"1284": PR_HEAD_SHA},
+        statuses={PR_HEAD_SHA: [{"context": "task-review-gate", "state": "success"}]},
+        earlier_branch=FROZEN_EARLIER_BRANCH, event_name=event_name, adjust=adjust,
+    )
+    waits = [call["seconds"] for call in calls if call["call"] == "sleep"]
+    reads = [call["name"] for call in calls if call["call"] == "read"]
+    return process, calls, waits, reads
+
+
+@pytest.mark.parametrize("unbound", UNBOUND.values(), ids=UNBOUND)
+@pytest.mark.parametrize("tip_moves", [True, False], ids=["tip-moved", "tip-unchanged"])
+def test_upstream_merge_during_the_walk_is_read_again(
+    tmp_path: Path, unbound: list[dict[str, Any]], tip_moves: bool,
+) -> None:
+    process, calls, waits, reads = _run_race(tmp_path, **{
+        "branch": [_tip(OLD_TIP), _tip(EARLIER_MERGE if tip_moves else OLD_TIP)],
+        EARLIER_READ: [unbound, [_earlier_pr()]],
+    })
+
+    assert process.returncode == 0, process.stdout + process.stderr
+    assert waits == [5]
+    outputs = (tmp_path / "outputs").read_text().splitlines()
+    # The range is recomputed: once the earlier PR is in dev it is out of scope.
+    frozen_path = "" if tip_moves else ".orchestrator/test_supervisor.py"
+    assert outputs == [f"path={frozen_path}", "pr_number=1284", f"pr_head={PR_HEAD_SHA}"]
+    assert reads.count(EARLIER_READ) == (1 if tip_moves else 2)
+    # Nothing carries over from the first pass, the group's own PR included.
+    assert [reads.count(name) for name in ("pr:1284", "branch", f"pulls:{PR_HEAD_SHA}")] == [2, 2, 2]
+    assert len(_posted(calls, "success")) == 1
+
+
+@pytest.mark.parametrize("unbound", UNBOUND.values(), ids=UNBOUND)
+def test_pr_that_never_binds_is_refused_after_bounded_reads(
+    tmp_path: Path, unbound: list[dict[str, Any]],
+) -> None:
+    process, calls, waits, reads = _run_race(tmp_path, **{EARLIER_READ: [unbound]})
+
+    assert process.returncode == 1
+    assert (tmp_path / "outputs").read_text() == ""
+    assert _posted(calls, "success") == []
+    assert waits == [5, 10, 15]
+    assert reads.count("branch") == reads.count(EARLIER_READ) == 4
+    # Leaves most of the job's own timeout for the reads themselves.
+    job = _load_yaml(FROZEN_REVIEW_POLICY_PATH)["jobs"]["select"]
+    assert job["timeout-minutes"] == 3
+    assert sum(waits) <= 30
+
+
+# What must be refused on sight, whether on the first read or on a later one.
+REFUSED_ON_SIGHT: dict[str, dict[str, Any]] = {
+    "two-prs": {EARLIER_READ: [_earlier_pr(state="open"), _earlier_pr(number=1282, state="open")]},
+    "other-head": {EARLIER_READ: [_earlier_pr(head=_earlier_pr()["head"] | {"sha": OLD_HEAD_SHA})]},
+    "other-base": {EARLIER_READ: [_earlier_pr(base=_earlier_pr()["base"] | {"ref": "main"})]},
+    "unprotected-tip": {"branch": _tip(OLD_TIP, protected=False)},
+    "group-pr-head-moved": {"pr:1284": NEW_HEAD_SHA},
+}
+
+
+@pytest.mark.parametrize("after_a_reread", [False, True], ids=["first-read", "second-read"])
+@pytest.mark.parametrize("bad", REFUSED_ON_SIGHT.values(), ids=REFUSED_ON_SIGHT)
+def test_identity_mismatch_is_refused_without_reading_again(
+    tmp_path: Path, bad: dict[str, Any], after_a_reread: bool,
+) -> None:
+    good = {"branch": _tip(OLD_TIP), "pr:1284": PR_HEAD_SHA, EARLIER_READ: UNBOUND["closed-not-yet-merged"]}
+    # On the second pass everything else is in order, so only `bad` can refuse.
+    settled = good | {EARLIER_READ: [_earlier_pr()]}
+    sequences = {name: [good[name]] * after_a_reread + [(settled | bad)[name]] for name in good}
+
+    process, calls, waits, reads = _run_race(tmp_path, **sequences)
+
+    assert process.returncode == 1
+    assert (tmp_path / "outputs").read_text() == ""
+    assert _posted(calls, "success") == []
+    assert waits == [5] * after_a_reread
+    assert reads.count("pr:1284") == 1 + after_a_reread
+
+
+@pytest.mark.parametrize("parents", [
+    {GROUP_SHA: ["8" * 40, PR_HEAD_SHA]},
+    {EARLIER_MERGE: [OLD_TIP]},
+], ids=["other-queue-base", "single-parent"])
+def test_unexpected_topology_is_refused_without_reading_again(
+    tmp_path: Path, parents: dict[str, list[str]],
+) -> None:
+    process, _, waits, _ = _run_race(tmp_path, parents=parents)
+    assert process.returncode == 1
+    assert (tmp_path / "outputs").read_text() == ""
+    assert waits == []
+
+
+def test_push_still_refuses_an_unbound_pr_on_the_first_read(tmp_path: Path) -> None:
+    process, _, waits, _ = _run_race(
+        tmp_path, "push", **{f"pulls:{EARLIER_MERGE}": [UNBOUND["not-listed"], [_earlier_pr()]]},
+    )
+    assert process.returncode == 1
+    assert BINDING_REFUSAL in process.stderr
+    assert (tmp_path / "outputs").read_text() == ""
+    assert waits == []
 
 
 def test_scenario_4_changed_head_cannot_reuse_the_previous_approval(
