@@ -31,8 +31,12 @@ def run_benchmark_from_inventory(
     prediction_receipt: dict[str, Any] | None = None,
     *,
     observed_at: str | datetime | None = None,
+    fetched_rows: list[dict[str, Any]] | None = None,
 ) -> Any:
-    """Load inventory records or evaluate provided candidate site records."""
+    """Load inventory records or evaluate provided candidate site records.
+
+    ``fetched_rows`` receives the evaluated database rows so the caller can verify a receipt against them.
+    """
     if records is not None:
         provenance = "provided_records" if records else "no_source"
         return evaluate_sitescore_opening_outcome_benchmark(
@@ -56,13 +60,16 @@ def run_benchmark_from_inventory(
                 cur.execute(query)
                 columns = [column.name for column in cur.description]
                 fetched = [dict(zip(columns, row, strict=True)) for row in cur.fetchall()]
-                return evaluate_sitescore_opening_outcome_benchmark(
+                result = evaluate_sitescore_opening_outcome_benchmark(
                     fetched,
                     prediction_receipt=prediction_receipt,
                     provenance="pg16_query",
                     observed_at=effective_observed_at,
                     discovery_inventory_query=query,
                 )
+                if fetched_rows is not None:
+                    fetched_rows.extend(fetched)
+                return result
         except Exception as exc:
             print(f"Notice: PostgreSQL inventory query failed ({exc}); failing closed.", file=sys.stderr)
             return evaluate_sitescore_opening_outcome_benchmark(
@@ -84,77 +91,83 @@ def write_evidence_markdown(
     receipt: dict[str, Any],
     output_path: Path,
     *,
+    model_card: Any = None,
     dataset_manifest: Sequence[dict[str, Any]] | None = None,
 ) -> None:
     """Write human-readable markdown evidence document for Gate 2 receipt."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    summary = receipt.get("benchmark_summary", {}) if isinstance(receipt, dict) else {}
-    handback = receipt.get("handback", {}) if isinstance(receipt, dict) else {}
-    observed_at = receipt.get("observed_at", "") if isinstance(receipt, dict) else ""
-    provenance = (
-        receipt.get("provenance", summary.get("provenance", "unknown"))
-        if isinstance(receipt, dict) and isinstance(summary, dict)
-        else "unknown"
-    )
-    integrity_sha = (
-        receipt.get("integrity", {}).get("content_sha256", "")
-        if isinstance(receipt, dict) and isinstance(receipt.get("integrity"), dict)
-        else ""
+    report = evaluate_sitescore_gate2_receipt_for_report(
+        receipt, model_card_artifact=model_card, dataset_manifest=dataset_manifest,
     )
 
-    report_eval = evaluate_sitescore_gate2_receipt_for_report(
-        receipt,
-        dataset_manifest=dataset_manifest,
-    )
+    def _section(parent: Any, key: str) -> dict[str, Any]:
+        value = parent.get(key) if isinstance(parent, dict) else None
+        return value if isinstance(value, dict) else {}
+
+    # A rejected receipt may hold anything here; it must still produce a report.
+    receipt = receipt if isinstance(receipt, dict) else {}
+    summary = _section(receipt, "benchmark_summary")
+    handback = _section(receipt, "handback")
 
     lines = [
         "# Gate 2 Receipt: SiteScore Opening Outcome Calibration Benchmark (ODP-PLAN-SITESCORE-OUTCOME-001)",
         "",
         "- **Task ID**: `ODP-PLAN-SITESCORE-OUTCOME-001`",
-        f"- **Observed At**: `{observed_at}`",
-        f"- **Gate Status**: `{report_eval.effective_gate_status}`",
+        f"- **Observed At**: `{receipt.get('observed_at', '')}`",
+        f"- **Gate Status**: `{report.gate_status}`",
     ]
-    if report_eval.declared_gate_status != report_eval.effective_gate_status:
-        lines.append(f"- **Declared Gate Status (Rejected)**: `{report_eval.declared_gate_status}`")
+    if report.declared_gate_status != report.gate_status:
+        lines.append(f"- **Declared Gate Status (Rejected)**: `{report.declared_gate_status}`")
     lines.extend([
-        f"- **Data Provenance**: `{provenance}`",
-        f"- **Is Governed Disabled**: `{report_eval.effective_is_governed_disabled}`",
-        f"- **Integrity Content SHA256**: `{integrity_sha}`",
+        f"- **Data Provenance**: `{receipt.get('provenance', summary.get('provenance', 'unknown'))}`",
+        f"- **Is Governed Disabled**: `{not report.is_gate2_passed}`",
+        f"- **Integrity Content SHA256**: `{_section(receipt, 'integrity').get('content_sha256', '')}`",
     ])
-    if not report_eval.is_evidence_trusted:
+    if report.errors:
         lines.append("- **Evidence Verification**: `UNTRUSTED`")
-        if report_eval.trust_errors:
-            lines.append("- **Evidence Verification Errors**:")
-            for err in report_eval.trust_errors:
-                lines.append(f"  - {err}")
-    if isinstance(receipt, dict) and receipt.get("db_error"):
+        lines.append("- **Evidence Verification Errors**:")
+        lines.extend(f"  - {error}" for error in report.errors)
+    if report.unconfirmed:
+        lines.append("- **Not Confirmed (artifact not supplied to this report)**:")
+        lines.extend(f"  - {note}" for note in report.unconfirmed)
+    if receipt.get("db_error"):
         lines.append(f"- **Database Error**: `{receipt['db_error']}`")
 
+    min_coverage = f">= {MIN_COVERAGE_THRESHOLD:.1%}"
+    max_mae = f"<= {MAX_MAE_THRESHOLD:.3f}"
     lines.extend([
         "",
         "## Benchmark Inventory & Coverage Summary",
         "",
         "| Metric | Observed | Threshold / Required | Status |",
         "| --- | --- | --- | --- |",
-        f"| Mature Labels | {report_eval.mature_labels.observed} | >= {ACTIVATION_THRESHOLD} | {report_eval.mature_labels.status} |",
-        f"| Matched Predictions | {report_eval.matched_predictions.observed} | N/A | {report_eval.matched_predictions.status} |",
-        f"| Prediction Coverage (90d) | {report_eval.prediction_coverage_90d.observed} | >= {MIN_COVERAGE_THRESHOLD:.1%} | {report_eval.prediction_coverage_90d.status} |",
-        f"| M6 Prediction Coverage | {report_eval.m6_prediction_coverage.observed} | >= {MIN_COVERAGE_THRESHOLD:.1%} | {report_eval.m6_prediction_coverage.status} |",
-        f"| M12 Prediction Coverage | {report_eval.m12_prediction_coverage.observed} | >= {MIN_COVERAGE_THRESHOLD:.1%} | {report_eval.m12_prediction_coverage.status} |",
-        f"| Interval Bounds Coverage | {report_eval.interval_bounds_coverage.observed} | >= {MIN_COVERAGE_THRESHOLD:.1%} | {report_eval.interval_bounds_coverage.status} |",
-        f"| M6 Horizon Coverage | {report_eval.m6_horizon_coverage.observed} | >= {MIN_COVERAGE_THRESHOLD:.1%} | {report_eval.m6_horizon_coverage.status} |",
-        f"| M12 Horizon Coverage | {report_eval.m12_horizon_coverage.observed} | >= {MIN_COVERAGE_THRESHOLD:.1%} | {report_eval.m12_horizon_coverage.status} |",
-        f"| P80 Coverage Ratio | {report_eval.p80_coverage.observed} | >= {MIN_COVERAGE_THRESHOLD:.1%} | {report_eval.p80_coverage.status} |",
-        f"| Normalized MAE (90d) | {report_eval.normalized_mae_90d.observed} | <= {MAX_MAE_THRESHOLD:.3f} | {report_eval.normalized_mae_90d.status} |",
-        f"| M6 Normalized MAE | {report_eval.m6_normalized_mae.observed} | <= {MAX_MAE_THRESHOLD:.3f} | {report_eval.m6_normalized_mae.status} |",
-        f"| M12 Normalized MAE | {report_eval.m12_normalized_mae.observed} | <= {MAX_MAE_THRESHOLD:.3f} | {report_eval.m12_normalized_mae.status} |",
-        f"| Normalized MAE Summary | {report_eval.normalized_mae_summary.observed} | all horizons <= {MAX_MAE_THRESHOLD:.3f} | {report_eval.normalized_mae_summary.status} |",
+    ])
+    for label, required, name in (
+        ("Mature Labels", f">= {ACTIVATION_THRESHOLD}", "mature_label_count"),
+        ("Matched Predictions", "N/A", "matched_prediction_count"),
+        ("Prediction Coverage (90d)", min_coverage, "prediction_coverage_ratio"),
+        ("M6 Prediction Coverage", min_coverage, "m6_prediction_coverage_ratio"),
+        ("M12 Prediction Coverage", min_coverage, "m12_prediction_coverage_ratio"),
+        ("Interval Bounds Coverage", min_coverage, "interval_bounds_coverage_ratio"),
+        ("M6 Horizon Coverage", min_coverage, "m6_coverage_ratio"),
+        ("M12 Horizon Coverage", min_coverage, "m12_coverage_ratio"),
+        ("P80 Coverage Ratio", min_coverage, "p80_coverage"),
+        ("Normalized MAE (90d)", max_mae, "normalized_mae"),
+        ("M6 Normalized MAE", max_mae, "m6_normalized_mae"),
+        ("M12 Normalized MAE", max_mae, "m12_normalized_mae"),
+        ("Normalized MAE Summary", f"all horizons {max_mae}", "mae_summary"),
+    ):
+        item = report.items[name]
+        lines.append(f"| {label} | {item.observed} | {required} | {item.status} |")
+    lines.extend([
+        "",
+        "This report restates the receipt's Gate 2 evidence. It does not approve or activate a model.",
         "",
         "## Handback & Governance Receipt",
         "",
-        f"- **Handback Required**: `{report_eval.effective_handback_required}`",
-        f"- **Reason Code**: `{report_eval.effective_reason_code}`",
+        f"- **Handback Required**: `{not report.is_gate2_passed}`",
+        f"- **Reason Code**: `{report.reason_code}`",
     ])
 
     if handback.get("backfill_owner"):
@@ -168,7 +181,7 @@ def write_evidence_markdown(
     if "backfill_receipt_required" in handback:
         lines.append(f"- **Backfill Receipt Required**: `{handback['backfill_receipt_required']}`")
 
-    if handback.get("reasons"):
+    if isinstance(handback.get("reasons"), (list, tuple)) and handback["reasons"]:
         lines.append("- **Audit Reasons**:")
         for r in handback["reasons"]:
             lines.append(f"  - {r}")
@@ -228,7 +241,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     db_url = args.db_url or os.getenv("ODAY_DATABASE_URL") or os.getenv("ODP_DATABASE_URL")
-    benchmark_result = run_benchmark_from_inventory(db_url=db_url, observed_at=args.observed_at)
+    inventory_rows: list[dict[str, Any]] = []
+    benchmark_result = run_benchmark_from_inventory(
+        db_url=db_url, observed_at=args.observed_at, fetched_rows=inventory_rows,
+    )
 
     model_card = build_sitescore_opening_outcome_model_card(
         benchmark_result,
@@ -257,7 +273,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         encoding="utf-8",
     )
 
-    write_evidence_markdown(receipt, args.output_evidence)
+    write_evidence_markdown(
+        receipt,
+        args.output_evidence,
+        model_card=model_card_dict,
+        dataset_manifest=inventory_rows or None,
+    )
 
     print(f"Generated Gate 2 Receipt: {args.output_receipt}")
     print(f"Generated Model Card: {args.output_model_card}")

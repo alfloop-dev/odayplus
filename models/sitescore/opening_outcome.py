@@ -2089,6 +2089,22 @@ def _rejected_receipt(errors: Sequence[str]) -> Gate2ReceiptVerificationResult:
     return Gate2ReceiptVerificationResult(False, reason, tuple(errors))
 
 
+@dataclass
+class _Gate2ReceiptDerivation:
+    """What the verifier re-derived on its way to a verdict, so the report never derives it again."""
+
+    # Errors raised only because the caller withheld an artifact, not because the receipt is wrong.
+    unconfirmed: list[str] = field(default_factory=list)
+    # Prediction-source failures; the thresholds already reject these receipts as ungoverned lineage.
+    lineage_errors: list[str] = field(default_factory=list)
+    # Errors found before the thresholds were evaluated: the figures themselves are not trustworthy.
+    evidence_errors: tuple[str, ...] = ()
+    thresholds: _Gate2ThresholdEvaluation | None = None
+    exact_mae_evidence: _ExactMaeEvidence | None = None
+    counts: dict[str, int | None] = field(default_factory=dict)
+    ratios: dict[str, float | Fraction | None] = field(default_factory=dict)
+
+
 def verify_sitescore_gate2_receipt(
     receipt: dict[str, Any],
     *,
@@ -2096,6 +2112,21 @@ def verify_sitescore_gate2_receipt(
     dataset_manifest: Sequence[dict[str, Any]] | None = None,
 ) -> Gate2ReceiptVerificationResult:
     """Fail-closed verifier for Gate 2 receipt content, duplicate drift, and integrity (Fix for B1-B3)."""
+    return _verify_gate2_receipt(
+        receipt,
+        model_card_artifact=model_card_artifact,
+        dataset_manifest=dataset_manifest,
+        derivation=_Gate2ReceiptDerivation(),
+    )
+
+
+def _verify_gate2_receipt(
+    receipt: dict[str, Any],
+    *,
+    model_card_artifact: dict[str, Any] | ModelCard | None,
+    dataset_manifest: Sequence[dict[str, Any]] | None,
+    derivation: _Gate2ReceiptDerivation,
+) -> Gate2ReceiptVerificationResult:
     HEX64_PATTERN = r"^[0-9a-f]{64}$"
     errors: list[str] = []
 
@@ -2105,6 +2136,7 @@ def verify_sitescore_gate2_receipt(
     # B1 requirement: model_card_artifact is MANDATORY for receipt verification!
     if model_card_artifact is None:
         errors.append("Missing required model_card_artifact for receipt verification; model card artifact must be provided and substantiated")
+        derivation.unconfirmed.append(errors[-1])
         mc_dict: dict[str, Any] | None = None
     else:
         mc_dict = model_card_artifact.to_dict() if hasattr(model_card_artifact, "to_dict") else model_card_artifact
@@ -2152,10 +2184,10 @@ def verify_sitescore_gate2_receipt(
 
         # Helper type assertions that reject booleans and non-numeric types
         def _check_strict_int(val: Any, name: str) -> int | None:
-            parsed = _is_strict_int(val)
-            if parsed is None:
+            if isinstance(val, bool) or not isinstance(val, int):
                 errors.append(f"Field {name} must be an integer (got {type(val).__name__}: {val!r})")
-            return parsed
+                return None
+            return val
 
         def _check_strict_float(val: Any, name: str) -> float | None:
             if isinstance(val, bool) or not isinstance(val, (int, float)):
@@ -2168,10 +2200,10 @@ def verify_sitescore_gate2_receipt(
             return f
 
         def _check_strict_bool(val: Any, name: str) -> bool | None:
-            parsed = _is_strict_bool(val)
-            if parsed is None:
+            if not isinstance(val, bool):
                 errors.append(f"Field {name} must be a boolean (got {type(val).__name__}: {val!r})")
-            return parsed
+                return None
+            return val
 
         # Closed key set checks for all dictionaries to reject arbitrary or renamed synthetic metric fields (B3)
         REQUIRED_RECEIPT_KEYS = {
@@ -2521,16 +2553,12 @@ def verify_sitescore_gate2_receipt(
             errors.append(_INSUFFICIENT_EVIDENCE_ERROR)
 
         has_mature_population = any(count is not None and count > 0 for count in (mat, m6_mat, m12_mat))
-        if not has_mature_population or (dataset_manifest is None and not lineage_governed):
-            if sum_pop_dig != "UNAVAILABLE":
-                errors.append(f"mature_population_digest must be 'UNAVAILABLE' when dataset snapshot is UNVERIFIED and no authoritative dataset manifest is provided (got {sum_pop_dig!r})")
-            if sum_agg_dig != "UNAVAILABLE":
-                errors.append(f"population_aggregate_digest must be 'UNAVAILABLE' when dataset snapshot is UNVERIFIED and no authoritative dataset manifest is provided (got {sum_agg_dig!r})")
-        elif mat is not None:
+        def _population_digest_errors() -> list[str]:
+            digest_errors: list[str] = []
             if not isinstance(sum_pop_dig, str) or not re.fullmatch(HEX64_PATTERN, sum_pop_dig):
-                errors.append(f"Invalid mature_population_digest format: {sum_pop_dig!r}")
+                digest_errors.append(f"Invalid mature_population_digest format: {sum_pop_dig!r}")
             if not isinstance(sum_agg_dig, str) or not re.fullmatch(HEX64_PATTERN, sum_agg_dig):
-                errors.append(f"Invalid population_aggregate_digest format: {sum_agg_dig!r}")
+                digest_errors.append(f"Invalid population_aggregate_digest format: {sum_agg_dig!r}")
             if (
                 sum_pop_dig is not None
                 and sum_rev_sum is not None
@@ -2542,7 +2570,20 @@ def verify_sitescore_gate2_receipt(
                     sum_pop_dig, mat, match_cnt, sum_rev_sum, sum_matched_mean_y, sum_unmatched_mean_y
                 )
                 if sum_agg_dig != exp_agg_dig:
-                    errors.append(f"population_aggregate_digest mismatch: declared {sum_agg_dig!r}, re-derived {exp_agg_dig!r}")
+                    digest_errors.append(f"population_aggregate_digest mismatch: declared {sum_agg_dig!r}, re-derived {exp_agg_dig!r}")
+            return digest_errors
+
+        if not has_mature_population or (dataset_manifest is None and not lineage_governed):
+            unavailable_errors: list[str] = []
+            if sum_pop_dig != "UNAVAILABLE":
+                unavailable_errors.append(f"mature_population_digest must be 'UNAVAILABLE' when dataset snapshot is UNVERIFIED and no authoritative dataset manifest is provided (got {sum_pop_dig!r})")
+            if sum_agg_dig != "UNAVAILABLE":
+                unavailable_errors.append(f"population_aggregate_digest must be 'UNAVAILABLE' when dataset snapshot is UNVERIFIED and no authoritative dataset manifest is provided (got {sum_agg_dig!r})")
+            errors.extend(unavailable_errors)
+            if has_mature_population and mat is not None and not _population_digest_errors():
+                derivation.unconfirmed.extend(unavailable_errors)
+        elif mat is not None:
+            errors.extend(_population_digest_errors())
 
         # B3: Strict type checking and drift validation for matched_mean_y, unmatched_mean_y, realized_revenue_sum, and mean_realized_revenue
         sum_matched_mean_y = _check_strict_float(summary.get("matched_mean_y"), "benchmark_summary.matched_mean_y")
@@ -2784,10 +2825,18 @@ def verify_sitescore_gate2_receipt(
 
         # Re-derive ratios from numerators and denominator
         def _is_rounded_ratio_feasible(h_mat: int, mat_cnt: int, elg_cnt: int, target_cov: float) -> bool:
-            _, feasible = _resolve_feasible_horizon_coverage_exact(
-                h_mat, mat_cnt, elg_cnt, target_cov, Fraction(0),
-            )
-            return feasible
+            lo = max(0, h_mat - (elg_cnt - mat_cnt))
+            hi = min(h_mat, mat_cnt)
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                val = round(mid / mat_cnt, 4)
+                if val == target_cov:
+                    return True
+                if val < target_cov:
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            return False
 
         if mat is not None and mat > 0:
             if m6_mat is not None and m6_cov is not None:
@@ -3390,6 +3439,8 @@ def verify_sitescore_gate2_receipt(
                 if not verif_res.is_valid and claims_source:
                     for err in verif_res.errors:
                         errors.append(f"Prediction source verification failed: {err}")
+                        if not lineage_governed:
+                            derivation.lineage_errors.append(errors[-1])
             elif summary.get("prediction_source_verified") is True or (summary.get("is_gate2_passed") is True and mc_dict is not None and mc_dict.get("release_status") == "DEV"):
                 lineage_governed = True
 
@@ -3514,30 +3565,51 @@ def verify_sitescore_gate2_receipt(
             if p80_cov is not None
             else None
         )
-        if exact_evidence is None:
-            # The verdict cannot be re-derived, so do not report the declared one as contradicted.
-            return _rejected_receipt(errors)
+        def _exact_horizon_pred_cov(metrics: _ExactMaeMetrics | None, h_mat: int | None) -> Fraction | None:
+            if metrics is None or h_mat is None:
+                return None
+            return Fraction(metrics.count, h_mat) if h_mat > 0 else Fraction(0)
 
+        exact_90d = exact_evidence.matched_90d if exact_evidence is not None else None
+        exact_m6 = exact_evidence.m6 if exact_evidence is not None else None
+        exact_m12 = exact_evidence.m12 if exact_evidence is not None else None
+        ratios: dict[str, float | Fraction | None] = {
+            "prediction_coverage_ratio": exact_pred_cov,
+            "m6_prediction_coverage_ratio": _exact_horizon_pred_cov(exact_m6, m6_mat),
+            "m12_prediction_coverage_ratio": _exact_horizon_pred_cov(exact_m12, m12_mat),
+            "m6_coverage_ratio": exact_m6_cov,
+            "m12_coverage_ratio": exact_m12_cov,
+            "interval_bounds_coverage_ratio": exact_bounds_cov,
+            "p80_coverage": exact_p80_cov,
+            "normalized_mae": exact_90d.normalized_mae_exact if exact_90d is not None else None,
+            "m6_normalized_mae": exact_m6.normalized_mae_exact if exact_m6 is not None else None,
+            "m12_normalized_mae": exact_m12.normalized_mae_exact if exact_m12 is not None else None,
+        }
         gate2_eval = _evaluate_gate2_thresholds(
             provenance=rec_prov,
             lineage_governed=lineage_governed,
             mature_label_count=mat,
             m6_mature_count=m6_mat,
             m12_mature_count=m12_mat,
-            prediction_coverage_ratio=exact_pred_cov,
-            m6_prediction_coverage_ratio=_exact_horizon_pred_cov(exact_evidence.m6, m6_mat),
-            m12_prediction_coverage_ratio=_exact_horizon_pred_cov(exact_evidence.m12, m12_mat),
-            m6_coverage_ratio=exact_m6_cov,
-            m12_coverage_ratio=exact_m12_cov,
-            interval_bounds_coverage_ratio=exact_bounds_cov,
-            p80_coverage=exact_p80_cov,
-            normalized_mae=exact_evidence.matched_90d.normalized_mae_exact,
-            m6_normalized_mae=exact_evidence.m6.normalized_mae_exact,
-            m12_normalized_mae=exact_evidence.m12.normalized_mae_exact,
+            **ratios,
             activation_threshold=act_thresh_val,
             min_coverage_threshold=min_cov_thresh_val,
             max_mae_threshold=max_mae_thresh_val,
         )
+        derivation.evidence_errors = tuple(errors)
+        derivation.exact_mae_evidence = exact_evidence
+        derivation.counts = {
+            "mature_label_count": mat,
+            "m6_mature_count": m6_mat,
+            "m12_mature_count": m12_mat,
+            "matched_prediction_count": match_cnt,
+        }
+        derivation.ratios = ratios
+        derivation.thresholds = gate2_eval
+        if exact_evidence is None:
+            # The verdict cannot be re-derived, so do not report the declared one as contradicted.
+            return _rejected_receipt(errors)
+
         expected_gate2_passed = gate2_eval.gate2_passed
         expected_reason_code = gate2_eval.reason_code
 
@@ -3612,681 +3684,180 @@ def verify_sitescore_gate2_receipt(
     return Gate2ReceiptVerificationResult(True, "RECEIPT_VALIDATED", ())
 
 
-_ALLOWED_GOVERNED_PROVENANCES = (
-    "authenticated_governed_records",
-    "pg16_query",
-    "pg16_prediction_query",
-    "authenticated_prediction_registry",
-)
-
-
-def _is_strict_int(val: Any) -> int | None:
-    if isinstance(val, bool) or not isinstance(val, int):
-        return None
-    return val
-
-
-def _is_strict_float(val: Any) -> float | None:
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
-        return None
-    f = float(val)
-    return f if math.isfinite(f) else None
-
-
-def _is_strict_bool(val: Any) -> bool | None:
-    return val if isinstance(val, bool) else None
-
-
-def _exact_horizon_pred_cov(metrics: _ExactMaeMetrics, h_mat: int | None) -> Fraction | None:
-    if h_mat is None:
-        return None
-    return Fraction(metrics.count, h_mat) if h_mat > 0 else Fraction(0)
-
-
-def _resolve_feasible_horizon_coverage_exact(
-    h_mat: int,
-    mat: int,
-    elg: int,
-    declared_cov: float,
-    min_cov_exact: Fraction,
-) -> tuple[Fraction | None, bool]:
-    """Return (exact_ratio_if_decidable, is_feasible) for a horizon coverage ratio against mat/elg bounds."""
-    if mat == 0:
-        return (Fraction(0), True) if declared_cov == 0.0 else (None, False)
-    if elg == mat:
-        if declared_cov != round(h_mat / mat, 4):
-            return (None, False)
-        return (Fraction(h_mat, mat), True)
-
-    lo = max(0, h_mat - (elg - mat))
-    hi = min(h_mat, mat)
-    if lo > hi:
-        return (None, False)
-
-    # round(k / mat, 4) is non-decreasing in k; binary-search exact feasible range [k_min, k_max].
-    left, right = lo, hi
-    while left < right:
-        mid = (left + right) // 2
-        if round(mid / mat, 4) < declared_cov:
-            left = mid + 1
-        else:
-            right = mid
-    k_min = left
-    if round(k_min / mat, 4) != declared_cov:
-        return (None, False)
-
-    left, right = k_min, hi
-    while left < right:
-        mid = (left + right + 1) // 2
-        if round(mid / mat, 4) > declared_cov:
-            right = mid - 1
-        else:
-            left = mid
-    k_max = left
-
-    if Fraction(k_min, mat) >= min_cov_exact:
-        return (Fraction(k_min, mat), True)
-    if Fraction(k_max, mat) < min_cov_exact:
-        return (Fraction(k_max, mat), True)
-    # Rounding spans the threshold boundary ambiguously without a manifest.
-    return (None, True)
-
-
-def _format_exact_mae_observed(exact: Fraction, max_mae_exact: Fraction) -> str:
-    base = f"{float(exact):.3f}"
-    if exact > max_mae_exact and Fraction(Decimal(base)) <= max_mae_exact:
-        return f"{base} (exact: {exact} > {float(max_mae_exact):.3f})"
-    return base
-
-
-def _format_exact_cov_observed(exact: Fraction, min_cov_exact: Fraction) -> str:
-    base = f"{float(exact):.1%}"
-    if exact < min_cov_exact and Fraction(Decimal(base.rstrip("%"))) / 100 >= min_cov_exact:
-        return f"{base} (exact: {exact} < {float(min_cov_exact):.1%})"
-    return base
-
-
 @dataclass(frozen=True)
 class Gate2ReportItemVerdict:
-    """Single-item verdict for Gate 2 Markdown reporting."""
+    """One reported figure; ``passed`` is None when no trustworthy verdict exists."""
 
     status: str
     observed: str
-    passed: bool | None
+    passed: bool | None = None
 
 
 @dataclass(frozen=True)
 class Gate2ReportEvaluation:
-    """Unified exact Gate 2 evaluation backing Markdown evidence reports."""
+    """Gate 2 verdicts for the Markdown report, taken from the receipt verifier's own derivation."""
 
-    effective_gate_status: str
-    effective_is_governed_disabled: bool
-    effective_handback_required: bool
-    effective_reason_code: str
+    gate_status: str
     declared_gate_status: str
-    declared_reason_code: str
-    is_evidence_trusted: bool
-    trust_errors: tuple[str, ...]
-    mature_labels: Gate2ReportItemVerdict
-    matched_predictions: Gate2ReportItemVerdict
-    prediction_coverage_90d: Gate2ReportItemVerdict
-    m6_prediction_coverage: Gate2ReportItemVerdict
-    m12_prediction_coverage: Gate2ReportItemVerdict
-    interval_bounds_coverage: Gate2ReportItemVerdict
-    m6_horizon_coverage: Gate2ReportItemVerdict
-    m12_horizon_coverage: Gate2ReportItemVerdict
-    p80_coverage: Gate2ReportItemVerdict
-    normalized_mae_90d: Gate2ReportItemVerdict
-    m6_normalized_mae: Gate2ReportItemVerdict
-    m12_normalized_mae: Gate2ReportItemVerdict
-    normalized_mae_summary: Gate2ReportItemVerdict
+    reason_code: str
+    errors: tuple[str, ...]
+    unconfirmed: tuple[str, ...]
+    items: dict[str, Gate2ReportItemVerdict]
+
+    @property
+    def is_gate2_passed(self) -> bool:
+        return self.gate_status == "PASSED"
 
 
-def _untrusted_report_evaluation(
-    *,
-    declared_gate_status: str,
-    declared_reason_code: str,
-    trust_errors: Sequence[str],
-    effective_reason_code: str = "UNTRUSTED_EVIDENCE",
-) -> Gate2ReportEvaluation:
-    unverified = Gate2ReportItemVerdict("UNVERIFIED (UNTRUSTED_EVIDENCE)", "UNVERIFIED", None)
-    info_unverified = Gate2ReportItemVerdict("INFO", "UNVERIFIED", None)
-    return Gate2ReportEvaluation(
-        effective_gate_status="REJECTED_GOVERNED_DISABLED",
-        effective_is_governed_disabled=True,
-        effective_handback_required=True,
-        effective_reason_code=effective_reason_code,
-        declared_gate_status=declared_gate_status,
-        declared_reason_code=declared_reason_code,
-        is_evidence_trusted=False,
-        trust_errors=tuple(trust_errors),
-        mature_labels=unverified,
-        matched_predictions=info_unverified,
-        prediction_coverage_90d=unverified,
-        m6_prediction_coverage=unverified,
-        m12_prediction_coverage=unverified,
-        interval_bounds_coverage=unverified,
-        m6_horizon_coverage=unverified,
-        m12_horizon_coverage=unverified,
-        p80_coverage=unverified,
-        normalized_mae_90d=unverified,
-        m6_normalized_mae=unverified,
-        m12_normalized_mae=unverified,
-        normalized_mae_summary=unverified,
-    )
+_REPORT_COVERAGE_ITEMS = (
+    "prediction_coverage_ratio",
+    "m6_prediction_coverage_ratio",
+    "m12_prediction_coverage_ratio",
+    "interval_bounds_coverage_ratio",
+    "m6_coverage_ratio",
+    "m12_coverage_ratio",
+    "p80_coverage",
+)
+_REPORT_MAE_ITEMS = ("normalized_mae", "m6_normalized_mae", "m12_normalized_mae")
 
 
 def evaluate_sitescore_gate2_receipt_for_report(
-    receipt: Mapping[str, Any],
+    receipt: dict[str, Any],
     *,
+    model_card_artifact: dict[str, Any] | ModelCard | None = None,
     dataset_manifest: Sequence[dict[str, Any]] | None = None,
 ) -> Gate2ReportEvaluation:
-    """Evaluate a Gate 2 receipt strictly from exact evidence and _evaluate_gate2_thresholds for reporting."""
-    if not isinstance(receipt, Mapping):
-        return _untrusted_report_evaluation(
-            declared_gate_status="UNKNOWN",
-            declared_reason_code="",
-            trust_errors=("Receipt must be a mapping",),
+    """Verify a receipt with the Gate 2 verifier and lay out its exact per-item verdicts.
+
+    This only reports. It never activates a model, and artifacts the caller withheld are listed
+    as unconfirmed rather than treated as proof either way.
+    """
+    derivation = _Gate2ReceiptDerivation()
+    verification = _verify_gate2_receipt(
+        receipt,
+        model_card_artifact=model_card_artifact,
+        dataset_manifest=dataset_manifest,
+        derivation=derivation,
+    )
+    unconfirmed = tuple(derivation.unconfirmed)
+    errors = tuple(e for e in verification.errors if e not in unconfirmed)
+    declared_status = str(receipt.get("gate_status", "UNKNOWN")) if isinstance(receipt, dict) else "UNKNOWN"
+    evaluation = derivation.thresholds
+    evidence = derivation.exact_mae_evidence
+
+    # These leave the figures intact: they only withhold a verdict that the thresholds reject anyway.
+    non_metric_errors = {*unconfirmed, *derivation.lineage_errors, _INSUFFICIENT_EVIDENCE_ERROR}
+    if evaluation is None or any(e not in non_metric_errors for e in derivation.evidence_errors):
+        untrusted = Gate2ReportItemVerdict("UNVERIFIED (UNTRUSTED_EVIDENCE)", "UNVERIFIED")
+        item_names = ("mature_label_count", *_REPORT_COVERAGE_ITEMS, *_REPORT_MAE_ITEMS, "mae_summary")
+        return Gate2ReportEvaluation(
+            gate_status="REJECTED_GOVERNED_DISABLED",
+            declared_gate_status=declared_status,
+            reason_code="UNTRUSTED_EVIDENCE",
+            errors=errors,
+            unconfirmed=unconfirmed,
+            items={
+                **dict.fromkeys(item_names, untrusted),
+                "matched_prediction_count": Gate2ReportItemVerdict("INFO", "UNVERIFIED"),
+            },
         )
 
-    declared_gate_status = str(receipt.get("gate_status", "UNKNOWN"))
-    summary = receipt.get("benchmark_summary")
-    handback = receipt.get("handback")
-    declared_reason_code = str(handback.get("reason_code", "")) if isinstance(handback, dict) else ""
+    gate2_passed = declared_status == "PASSED" and evaluation.gate2_passed and not errors
+    counts, ratios = derivation.counts, derivation.ratios
+    min_cov_exact = Fraction(Decimal(str(MIN_COVERAGE_THRESHOLD)))
+    max_mae_exact = Fraction(Decimal(str(MAX_MAE_THRESHOLD)))
+    missing = Gate2ReportItemVerdict("UNVERIFIED (MISSING_EXACT_EVIDENCE)", "UNVERIFIED")
+    no_mature = Gate2ReportItemVerdict("UNVERIFIED (NO_MATURE_LABELS)", "N/A (0 mature)")
 
-    trust_errors: list[str] = []
-    if not isinstance(summary, dict):
-        return _untrusted_report_evaluation(
-            declared_gate_status=declared_gate_status,
-            declared_reason_code=declared_reason_code,
-            trust_errors=("benchmark_summary must be a dictionary",),
-        )
-    if not isinstance(handback, dict):
-        return _untrusted_report_evaluation(
-            declared_gate_status=declared_gate_status,
-            declared_reason_code=declared_reason_code,
-            trust_errors=("handback must be a dictionary",),
-        )
+    def _coverage(name: str, passed: bool) -> Gate2ReportItemVerdict:
+        horizon = name.split("_")[0]
+        if name.endswith("_prediction_coverage_ratio") and counts[f"{horizon}_mature_count"] == 0:
+            return no_mature
+        exact = _to_exact_decimal_fraction(ratios[name])
+        if exact is None:
+            return missing
+        mature = counts["mature_label_count"] or 0
+        if not isinstance(ratios[name], Fraction) and exact == min_cov_exact and not gate2_passed:
+            # Only the rounded ratio is known. It decides the item unless a count just below the
+            # threshold would round to the same figure; a verified PASSED receipt settles that.
+            below = math.ceil(min_cov_exact * mature) - 1
+            if below >= 0 and mature and round(below / mature, 4) >= MIN_COVERAGE_THRESHOLD:
+                return Gate2ReportItemVerdict("UNVERIFIED (ROUNDED_COVERAGE)", f"{float(exact):.1%} (rounded)")
+        observed = f"{float(exact):.1%}"
+        if not passed and Fraction(Decimal(observed.rstrip("%"))) / 100 >= min_cov_exact:
+            observed += f" (exact: {exact} < {MIN_COVERAGE_THRESHOLD:.1%})"
+        return Gate2ReportItemVerdict("PASS" if passed else "FAIL", observed, passed)
 
-    # 1. Integrity envelope and cross-field consistency.
-    integrity = receipt.get("integrity")
-    if not isinstance(integrity, dict) or not integrity.get("content_sha256"):
-        trust_errors.append("Missing integrity.content_sha256")
+    def _mae(metrics: _ExactMaeMetrics | None, mature: int | None, passed: bool) -> Gate2ReportItemVerdict:
+        if mature == 0:
+            return no_mature
+        if metrics is None:
+            return missing
+        if metrics.count == 0:
+            return Gate2ReportItemVerdict("UNVERIFIED (NO_MATCHED_PREDICTIONS)", "N/A (0 matched)")
+        exact = metrics.normalized_mae_exact
+        observed = f"{float(exact):.3f}"
+        if not passed and Fraction(Decimal(observed)) <= max_mae_exact:
+            observed += f" (exact: {exact} > {MAX_MAE_THRESHOLD:.3f})"
+        return Gate2ReportItemVerdict("PASS" if passed else "FAIL", observed, passed)
+
+    coverage_passed = (
+        evaluation.pred_90d_passed,
+        evaluation.m6_pred_cov_passed,
+        evaluation.m12_pred_cov_passed,
+        evaluation.bounds_cov_passed,
+        evaluation.m6_cov_passed,
+        evaluation.m12_cov_passed,
+        evaluation.p80_cov_passed,
+    )
+    items = {
+        "mature_label_count": Gate2ReportItemVerdict(
+            "PASS" if evaluation.labels_sufficient else "FAIL (GOVERNED_DISABLED)",
+            str(counts["mature_label_count"]),
+            evaluation.labels_sufficient,
+        ),
+        "matched_prediction_count": Gate2ReportItemVerdict("INFO", str(counts["matched_prediction_count"])),
+        **{
+            name: _coverage(name, passed)
+            for name, passed in zip(_REPORT_COVERAGE_ITEMS, coverage_passed, strict=True)
+        },
+        "normalized_mae": _mae(
+            evidence.matched_90d if evidence else None, counts["mature_label_count"], evaluation.mae_90d_passed,
+        ),
+        "m6_normalized_mae": _mae(
+            evidence.m6 if evidence else None, counts["m6_mature_count"], evaluation.m6_mae_passed,
+        ),
+        "m12_normalized_mae": _mae(
+            evidence.m12 if evidence else None, counts["m12_mature_count"], evaluation.m12_mae_passed,
+        ),
+    }
+    mae_items = [items[name] for name in _REPORT_MAE_ITEMS]
+    if any(item.passed is False for item in mae_items):
+        mae_status, mae_passed = "FAIL (GOVERNED_DISABLED)", False
+    elif all(item.passed for item in mae_items):
+        mae_status, mae_passed = "PASS", True
     else:
-        try:
-            expected_sha = compute_gate2_receipt_sha256(dict(receipt))
-            if integrity["content_sha256"] != expected_sha:
-                trust_errors.append(
-                    f"Integrity hash mismatch: declared {integrity['content_sha256']}, recomputed {expected_sha}"
-                )
-        except Exception as exc:
-            trust_errors.append(f"Integrity hash computation failed: {exc}")
-
-    handback_in_summary = summary.get("handback_payload")
-    if not isinstance(handback_in_summary, dict) or handback != handback_in_summary:
-        trust_errors.append("benchmark_summary.handback_payload drifts from handback")
-
-    art_hashes = receipt.get("artifact_hashes")
-    if isinstance(art_hashes, dict) and "handback_hash" in art_hashes:
-        try:
-            expected_hb_hash = compute_handback_sha256(handback)
-        except Exception as exc:
-            trust_errors.append(f"Handback hash computation failed: {exc}")
-        else:
-            if art_hashes.get("handback_hash") != expected_hb_hash:
-                trust_errors.append("artifact_hashes.handback_hash mismatch")
-            if isinstance(integrity, dict) and integrity.get("handback_hash") != art_hashes.get("handback_hash"):
-                trust_errors.append("integrity.handback_hash drifts from artifact_hashes.handback_hash")
-
-    rec_prov = receipt.get("provenance")
-    sum_prov = summary.get("provenance")
-    hb_prov = handback.get("provenance")
-    if rec_prov != sum_prov or (hb_prov is not None and hb_prov != rec_prov):
-        trust_errors.append("Provenance drifts across receipt, benchmark_summary, and handback")
-
-    # Always evaluate against governed constants; reject tampered thresholds.
-    act_thresh = _is_strict_int(summary.get("activation_threshold"))
-    if act_thresh is None or act_thresh != ACTIVATION_THRESHOLD:
-        trust_errors.append(
-            f"benchmark_summary.activation_threshold ({summary.get('activation_threshold')!r}) drifts from governed constant ({ACTIVATION_THRESHOLD})"
-        )
-    min_cov_thresh = _is_strict_float(summary.get("min_coverage_threshold"))
-    if min_cov_thresh is None or min_cov_thresh != MIN_COVERAGE_THRESHOLD:
-        trust_errors.append(
-            f"benchmark_summary.min_coverage_threshold ({summary.get('min_coverage_threshold')!r}) drifts from governed constant ({MIN_COVERAGE_THRESHOLD})"
-        )
-    max_mae_thresh = _is_strict_float(summary.get("max_mae_threshold"))
-    if max_mae_thresh is None or max_mae_thresh != MAX_MAE_THRESHOLD:
-        trust_errors.append(
-            f"benchmark_summary.max_mae_threshold ({summary.get('max_mae_threshold')!r}) drifts from governed constant ({MAX_MAE_THRESHOLD})"
-        )
-
-    # 2. Strict count & ratio validation.
-    count_keys = (
-        "observed_count",
-        "eligible_count",
-        "mature_label_count",
-        "matched_prediction_count",
-        "m6_mature_count",
-        "m12_mature_count",
-        "interval_bounds_count",
-        "in_p80_count",
-    )
-    counts: dict[str, int] = {}
-    for key in count_keys:
-        val = _is_strict_int(summary.get(key))
-        if val is None or val < 0:
-            trust_errors.append(f"Invalid benchmark_summary.{key}: {summary.get(key)!r}")
-        else:
-            counts[key] = val
-            hb_val = _is_strict_int(handback.get(key))
-            if hb_val is None or hb_val != val:
-                trust_errors.append(f"handback.{key} ({handback.get(key)!r}) drifts from summary.{key} ({val})")
-
-    obs = counts.get("observed_count")
-    elg = counts.get("eligible_count")
-    mat = counts.get("mature_label_count")
-    match_cnt = counts.get("matched_prediction_count")
-    m6_mat = counts.get("m6_mature_count")
-    m12_mat = counts.get("m12_mature_count")
-    bounds_cnt = counts.get("interval_bounds_count")
-    p80_cnt = counts.get("in_p80_count")
-
-    if obs is not None and elg is not None and elg > obs:
-        trust_errors.append(f"eligible_count ({elg}) exceeds observed_count ({obs})")
-    if elg is not None and mat is not None and mat > elg:
-        trust_errors.append(f"mature_label_count ({mat}) exceeds eligible_count ({elg})")
-    if mat is not None and match_cnt is not None and match_cnt > mat:
-        trust_errors.append(f"matched_prediction_count ({match_cnt}) exceeds mature_label_count ({mat})")
-    if elg is not None and m6_mat is not None and m6_mat > elg:
-        trust_errors.append(f"m6_mature_count ({m6_mat}) exceeds eligible_count ({elg})")
-    if elg is not None and m12_mat is not None and m12_mat > elg:
-        trust_errors.append(f"m12_mature_count ({m12_mat}) exceeds eligible_count ({elg})")
-    if match_cnt is not None and bounds_cnt is not None and bounds_cnt > match_cnt:
-        trust_errors.append(f"interval_bounds_count ({bounds_cnt}) exceeds matched_prediction_count ({match_cnt})")
-    if mat is not None and bounds_cnt is not None and bounds_cnt > mat:
-        trust_errors.append(f"interval_bounds_count ({bounds_cnt}) exceeds mature_label_count ({mat})")
-    if bounds_cnt is not None and p80_cnt is not None and p80_cnt > bounds_cnt:
-        trust_errors.append(f"in_p80_count ({p80_cnt}) exceeds interval_bounds_count ({bounds_cnt})")
-    if mat is not None and p80_cnt is not None and p80_cnt > mat:
-        trust_errors.append(f"in_p80_count ({p80_cnt}) exceeds mature_label_count ({mat})")
-
-    ratio_keys = (
-        "prediction_coverage_ratio",
-        "interval_bounds_coverage_ratio",
-        "m6_coverage_ratio",
-        "m12_coverage_ratio",
-        "p80_coverage",
-    )
-    ratios: dict[str, float] = {}
-    for key in ratio_keys:
-        val = _is_strict_float(summary.get(key))
-        if val is None or not (0.0 <= val <= 1.0):
-            trust_errors.append(f"Invalid benchmark_summary.{key}: {summary.get(key)!r}")
-        else:
-            ratios[key] = val
-    norm_mae_declared = _is_strict_float(summary.get("normalized_mae"))
-    if norm_mae_declared is None or norm_mae_declared < 0.0:
-        trust_errors.append(f"Invalid benchmark_summary.normalized_mae: {summary.get('normalized_mae')!r}")
-
-    min_cov_exact = _to_exact_decimal_fraction(MIN_COVERAGE_THRESHOLD)
-    max_mae_exact = _to_exact_decimal_fraction(MAX_MAE_THRESHOLD)
-    assert min_cov_exact is not None and max_mae_exact is not None
-
-    exact_m6_cov: Fraction | None = None
-    exact_m12_cov: Fraction | None = None
-    if mat is not None:
-        if mat > 0:
-            for r_key, num in (
-                ("prediction_coverage_ratio", match_cnt),
-                ("interval_bounds_coverage_ratio", bounds_cnt),
-                ("p80_coverage", p80_cnt),
-            ):
-                if num is not None and r_key in ratios and ratios[r_key] != round(num / mat, 4):
-                    trust_errors.append(f"{r_key} ({ratios[r_key]}) drifts from re-derived ({round(num / mat, 4)})")
-        else:
-            for r_key in ratio_keys:
-                if r_key in ratios and ratios[r_key] != 0.0:
-                    trust_errors.append(f"{r_key} ({ratios[r_key]}) must be 0.0 when mature_label_count is 0")
-
-        if dataset_manifest is None and elg is not None:
-            if m6_mat is not None and "m6_coverage_ratio" in ratios:
-                exact_m6_cov, m6_feas = _resolve_feasible_horizon_coverage_exact(
-                    m6_mat, mat, elg, ratios["m6_coverage_ratio"], min_cov_exact,
-                )
-                if not m6_feas:
-                    trust_errors.append(
-                        f"m6_coverage_ratio ({ratios['m6_coverage_ratio']}) is infeasible for m6_mature_count ({m6_mat}), mature_label_count ({mat}), eligible_count ({elg})"
-                    )
-            if m12_mat is not None and "m12_coverage_ratio" in ratios:
-                exact_m12_cov, m12_feas = _resolve_feasible_horizon_coverage_exact(
-                    m12_mat, mat, elg, ratios["m12_coverage_ratio"], min_cov_exact,
-                )
-                if not m12_feas:
-                    trust_errors.append(
-                        f"m12_coverage_ratio ({ratios['m12_coverage_ratio']}) is infeasible for m12_mature_count ({m12_mat}), mature_label_count ({mat}), eligible_count ({elg})"
-                    )
-
-    # 3. Resolve exact evidence (manifest vs no-manifest).
-    exp_bench: SiteScoreOpeningOutcomeBenchmarkResult | None = None
-    exact_evidence: _ExactMaeEvidence | None = None
-    if dataset_manifest is not None:
-        try:
-            exp_bench = evaluate_sitescore_opening_outcome_benchmark(
-                records=dataset_manifest,
-                prediction_receipt=receipt.get("prediction_receipt"),
-                observed_at=receipt.get("observed_at") or summary.get("observed_at"),
-                provenance=str(sum_prov or "provided_records"),
-                dataset_snapshot_id=summary.get("dataset_snapshot_id"),
-                model_version=summary.get("model_version"),
-                artifact_lineage_id=summary.get("artifact_lineage_id"),
-            )
-        except Exception as exc:
-            trust_errors.append(f"Authoritative dataset manifest evaluation failed: {exc}")
-        else:
-            if summary.get("mature_population_digest") != exp_bench.mature_population_digest:
-                trust_errors.append("mature_population_digest drifts from authoritative dataset manifest")
-            if summary.get("population_aggregate_digest") != exp_bench.population_aggregate_digest:
-                trust_errors.append("population_aggregate_digest drifts from authoritative dataset manifest")
-            for key in count_keys:
-                if counts.get(key) != getattr(exp_bench, key):
-                    trust_errors.append(
-                        f"summary.{key} ({counts.get(key)}) drifts from authoritative dataset manifest ({getattr(exp_bench, key)})"
-                    )
-            exp_metrics = exp_bench._serialized_metrics()
-            for key in (*ratio_keys, "normalized_mae"):
-                if summary.get(key) != exp_metrics[key]:
-                    trust_errors.append(
-                        f"summary.{key} ({summary.get(key)!r}) drifts from authoritative dataset manifest ({exp_metrics[key]!r})"
-                    )
-            if summary.get("prediction_source_verified") is not exp_bench.prediction_source_verified:
-                trust_errors.append("summary.prediction_source_verified drifts from authoritative dataset manifest")
-            if summary.get("calibration_summary") != exp_bench.calibration_summary:
-                trust_errors.append("summary.calibration_summary drifts from authoritative dataset manifest")
-            if summary.get("segment_metrics") != list(exp_bench.segment_metrics):
-                trust_errors.append("summary.segment_metrics drifts from authoritative dataset manifest")
-            if "exact_mae_evidence" in summary and summary["exact_mae_evidence"] != exp_bench.to_dict().get("exact_mae_evidence"):
-                trust_errors.append("summary.exact_mae_evidence drifts from authoritative dataset manifest")
-            if not trust_errors:
-                exact_evidence = exp_bench._exact_mae_evidence
-                exact_m6_cov = exp_bench._m6_coverage_ratio_exact
-                exact_m12_cov = exp_bench._m12_coverage_ratio_exact
-    else:
-        calibration = summary.get("calibration_summary")
-        if "exact_mae_evidence" in summary:
-            try:
-                parsed_evidence = _ExactMaeEvidence.from_payload(summary["exact_mae_evidence"])
-            except ValueError as exc:
-                trust_errors.append(f"Invalid benchmark_summary.exact_mae_evidence: {exc}")
-            else:
-                evidence_drifts: list[str] = []
-                if mat is not None:
-                    evidence_drifts.extend(parsed_evidence.display_drifts(summary, mat))
-                for h_name, h_metrics, h_mat in (
-                    ("m6", parsed_evidence.m6, m6_mat),
-                    ("m12", parsed_evidence.m12, m12_mat),
-                ):
-                    if h_mat is not None:
-                        if h_metrics.count > h_mat:
-                            evidence_drifts.append(
-                                f"exact_mae_evidence.{h_name}.matched_count ({h_metrics.count}) exceeds {h_name}_mature_count ({h_mat})"
-                            )
-                        elif isinstance(calibration, dict):
-                            cov_key = f"{h_name}_prediction_coverage_ratio"
-                            if cov_key in calibration:
-                                cal_cov = _is_strict_float(calibration.get(cov_key))
-                                expected_cal_cov = round(h_metrics.count / h_mat, 4) if h_mat > 0 else 0.0
-                                if cal_cov is None or cal_cov != expected_cal_cov:
-                                    evidence_drifts.append(
-                                        f"summary.calibration_summary.{cov_key} ({calibration.get(cov_key)!r}) drifts from exact_mae_evidence ({expected_cal_cov!r})"
-                                    )
-                if evidence_drifts:
-                    trust_errors.extend(evidence_drifts)
-                else:
-                    exact_evidence = parsed_evidence
-        elif mat == 0 and m6_mat == 0 and m12_mat == 0:
-            no_matches = _ExactMaeMetrics(0, Fraction(0), Fraction(0))
-            exact_evidence = _ExactMaeEvidence(no_matches, no_matches, no_matches, Fraction(0), {})
-
-    # 4. Determine governed lineage.
-    if dataset_manifest is not None and exp_bench is not None:
-        lineage_governed = exp_bench.is_lineage_governed
-    else:
-        pred_hash_sum = summary.get("prediction_receipt_hash")
-        lineage_governed = (
-            rec_prov in _ALLOWED_GOVERNED_PROVENANCES
-            and summary.get("prediction_source_verified") is True
-            and _is_valid_sha256_hex(pred_hash_sum)
-        )
-        if declared_gate_status == "PASSED":
-            pred_hash_art = art_hashes.get("prediction_receipt_hash") if isinstance(art_hashes, dict) else None
-            pred_hash_int = integrity.get("prediction_receipt_hash") if isinstance(integrity, dict) else None
-            if (
-                not _is_valid_sha256_hex(pred_hash_art)
-                or pred_hash_art != pred_hash_int
-                or pred_hash_art != pred_hash_sum
-            ):
-                trust_errors.append("prediction_receipt_hash binding mismatch on PASSED receipt")
-
-    if trust_errors or mat is None or match_cnt is None or m6_mat is None or m12_mat is None or bounds_cnt is None or p80_cnt is None:
-        return _untrusted_report_evaluation(
-            declared_gate_status=declared_gate_status,
-            declared_reason_code=declared_reason_code,
-            trust_errors=trust_errors or ("Missing required benchmark counts",),
-        )
-
-    # 5. Compute exact ratios & evaluate via _evaluate_gate2_thresholds.
-    exact_pred_cov = Fraction(match_cnt, mat) if mat > 0 else Fraction(0)
-    exact_bounds_cov = Fraction(bounds_cnt, mat) if mat > 0 else Fraction(0)
-    exact_p80_cov = Fraction(p80_cnt, mat) if mat > 0 else Fraction(0)
-
-    def _fallback_horizon_pred_cov(h_name: str, h_mat: int) -> Fraction | None:
-        if h_mat == 0:
-            return Fraction(0)
-        cal = summary.get("calibration_summary")
-        if not isinstance(cal, dict):
-            return None
-        cnt = _is_strict_int(cal.get(f"{h_name}_matched_prediction_count"))
-        if cnt is None or cnt < 0 or cnt > h_mat:
-            return None
-        cov_key = f"{h_name}_prediction_coverage_ratio"
-        if cov_key in cal:
-            cal_cov = _is_strict_float(cal.get(cov_key))
-            if cal_cov is None or cal_cov != round(cnt / h_mat, 4):
-                return None
-        return Fraction(cnt, h_mat)
-
-    if exact_evidence is not None:
-        exact_m6_pred_cov = _exact_horizon_pred_cov(exact_evidence.m6, m6_mat)
-        exact_m12_pred_cov = _exact_horizon_pred_cov(exact_evidence.m12, m12_mat)
-        exact_90d_mae = exact_evidence.matched_90d.normalized_mae_exact
-        exact_m6_mae = exact_evidence.m6.normalized_mae_exact
-        exact_m12_mae = exact_evidence.m12.normalized_mae_exact
-    else:
-        exact_m6_pred_cov = _fallback_horizon_pred_cov("m6", m6_mat)
-        exact_m12_pred_cov = _fallback_horizon_pred_cov("m12", m12_mat)
-        exact_90d_mae = None
-        exact_m6_mae = None
-        exact_m12_mae = None
-
-    gate2_eval = _evaluate_gate2_thresholds(
-        provenance=rec_prov if isinstance(rec_prov, str) else None,
-        lineage_governed=lineage_governed,
-        mature_label_count=mat,
-        m6_mature_count=m6_mat,
-        m12_mature_count=m12_mat,
-        prediction_coverage_ratio=exact_pred_cov,
-        m6_prediction_coverage_ratio=exact_m6_pred_cov,
-        m12_prediction_coverage_ratio=exact_m12_pred_cov,
-        m6_coverage_ratio=exact_m6_cov,
-        m12_coverage_ratio=exact_m12_cov,
-        interval_bounds_coverage_ratio=exact_bounds_cov,
-        p80_coverage=exact_p80_cov,
-        normalized_mae=exact_90d_mae,
-        m6_normalized_mae=exact_m6_mae,
-        m12_normalized_mae=exact_m12_mae,
-        activation_threshold=ACTIVATION_THRESHOLD,
-        min_coverage_threshold=MIN_COVERAGE_THRESHOLD,
-        max_mae_threshold=MAX_MAE_THRESHOLD,
+        mae_status, mae_passed = next(item.status for item in mae_items if item.passed is None), None
+    items["mae_summary"] = Gate2ReportItemVerdict(
+        mae_status,
+        ", ".join(
+            f"{label}={item.status.split()[0]}" for label, item in zip(("90d", "M6", "M12"), mae_items, strict=True)
+        ),
+        mae_passed,
     )
 
-    def _horizon_pred_cov_verdict(h_mat: int, exact_ratio: Fraction | None, passed: bool) -> Gate2ReportItemVerdict:
-        if h_mat == 0:
-            return Gate2ReportItemVerdict("UNVERIFIED (NO_MATURE_LABELS)", "N/A (0 mature)", None)
-        if exact_ratio is None:
-            return Gate2ReportItemVerdict("UNVERIFIED (MISSING_EXACT_EVIDENCE)", "UNVERIFIED", None)
-        return Gate2ReportItemVerdict(
-            "PASS" if passed else "FAIL",
-            _format_exact_cov_observed(exact_ratio, min_cov_exact),
-            passed,
-        )
-
-    def _horizon_cov_verdict(exact_ratio: Fraction | None, passed: bool) -> Gate2ReportItemVerdict:
-        if exact_ratio is None:
-            return Gate2ReportItemVerdict("UNVERIFIED (MISSING_EXACT_EVIDENCE)", "UNVERIFIED", None)
-        return Gate2ReportItemVerdict(
-            "PASS" if passed else "FAIL",
-            _format_exact_cov_observed(exact_ratio, min_cov_exact),
-            passed,
-        )
-
-    def _horizon_mae_verdict(
-        h_mat: int,
-        h_metrics: _ExactMaeMetrics | None,
-        passed: bool,
-    ) -> Gate2ReportItemVerdict:
-        if h_mat == 0:
-            return Gate2ReportItemVerdict("UNVERIFIED (NO_MATURE_LABELS)", "N/A (0 mature)", None)
-        if h_metrics is None:
-            return Gate2ReportItemVerdict("UNVERIFIED (MISSING_EXACT_EVIDENCE)", "UNVERIFIED", None)
-        if h_metrics.count == 0:
-            return Gate2ReportItemVerdict("UNVERIFIED (NO_MATCHED_PREDICTIONS)", "N/A (0 matched)", None)
-        return Gate2ReportItemVerdict(
-            "PASS" if passed else "FAIL",
-            _format_exact_mae_observed(h_metrics.normalized_mae_exact, max_mae_exact),
-            passed,
-        )
-
-    mae_90d_verdict = _horizon_mae_verdict(
-        mat,
-        exact_evidence.matched_90d if exact_evidence is not None else None,
-        gate2_eval.mae_90d_passed,
-    )
-    m6_mae_verdict = _horizon_mae_verdict(
-        m6_mat,
-        exact_evidence.m6 if exact_evidence is not None else None,
-        gate2_eval.m6_mae_passed,
-    )
-    m12_mae_verdict = _horizon_mae_verdict(
-        m12_mat,
-        exact_evidence.m12 if exact_evidence is not None else None,
-        gate2_eval.m12_mae_passed,
-    )
-
-    def _short_tag(v: Gate2ReportItemVerdict) -> str:
-        if v.passed is True:
-            return "PASS"
-        if v.passed is False:
-            return "FAIL"
-        return "UNVERIFIED"
-
-    mae_items = (mae_90d_verdict, m6_mae_verdict, m12_mae_verdict)
-    mae_summary_obs = f"90d={_short_tag(mae_90d_verdict)}, M6={_short_tag(m6_mae_verdict)}, M12={_short_tag(m12_mae_verdict)}"
-    if any(v.passed is False for v in mae_items):
-        mae_summary_verdict = Gate2ReportItemVerdict("FAIL (GOVERNED_DISABLED)", mae_summary_obs, False)
-    elif all(v.passed is True for v in mae_items):
-        mae_summary_verdict = Gate2ReportItemVerdict("PASS", mae_summary_obs, True)
-    else:
-        priority = (
-            "UNVERIFIED (UNTRUSTED_EVIDENCE)",
-            "UNVERIFIED (MISSING_EXACT_EVIDENCE)",
-            "UNVERIFIED (NO_MATURE_LABELS)",
-            "UNVERIFIED (NO_MATCHED_PREDICTIONS)",
-        )
-        chosen = next((s for s in priority if any(v.status == s for v in mae_items)), "UNVERIFIED (MISSING_EXACT_EVIDENCE)")
-        mae_summary_verdict = Gate2ReportItemVerdict(chosen, mae_summary_obs, None)
-
-    # 6. Overall verdict reconciliation against declared receipt fields.
-    non_mae_passed = (
-        lineage_governed
-        and gate2_eval.labels_sufficient
-        and gate2_eval.coverage_passed
-        and gate2_eval.bounds_cov_passed
-    )
-    effective_passed = gate2_eval.gate2_passed and (exact_evidence is not None) and (mae_summary_verdict.passed is True)
-    effective_gate_status = "PASSED" if effective_passed else "REJECTED_GOVERNED_DISABLED"
-    effective_is_governed_disabled = not effective_passed
-    effective_handback_required = not effective_passed
-    if exact_evidence is None and non_mae_passed:
-        effective_reason_code = "INSUFFICIENT_EXACT_EVIDENCE"
-    else:
-        effective_reason_code = gate2_eval.reason_code
-
-    verdict_errors: list[str] = []
-    if declared_gate_status != effective_gate_status:
-        verdict_errors.append(
-            f"gate_status mismatch: declared {declared_gate_status!r}, re-derived {effective_gate_status!r}"
-        )
-    if receipt.get("is_governed_disabled") is not effective_is_governed_disabled:
-        verdict_errors.append(
-            f"is_governed_disabled mismatch: declared {receipt.get('is_governed_disabled')!r}, re-derived {effective_is_governed_disabled!r}"
-        )
-    if summary.get("is_gate2_passed") is not effective_passed:
-        verdict_errors.append(
-            f"is_gate2_passed mismatch: declared {summary.get('is_gate2_passed')!r}, re-derived {effective_passed!r}"
-        )
-    expected_sum_status = "ACTIVE" if effective_passed else "GOVERNED_DISABLED"
-    if summary.get("status") != expected_sum_status:
-        verdict_errors.append(
-            f"summary.status mismatch: declared {summary.get('status')!r}, re-derived {expected_sum_status!r}"
-        )
-    if summary.get("reason_code") != effective_reason_code:
-        verdict_errors.append(
-            f"summary.reason_code mismatch: declared {summary.get('reason_code')!r}, re-derived {effective_reason_code!r}"
-        )
-    if declared_reason_code != effective_reason_code:
-        verdict_errors.append(
-            f"handback.reason_code mismatch: declared {declared_reason_code!r}, re-derived {effective_reason_code!r}"
-        )
-
+    reason_code = evaluation.reason_code
+    if evidence is None and reason_code in {"PREDICTION_EVIDENCE_MISSING", "NORMALIZED_MAE_EXCEEDED"}:
+        reason_code = "INSUFFICIENT_EXACT_EVIDENCE"
+    elif evaluation.gate2_passed and not gate2_passed:
+        reason_code = "UNTRUSTED_EVIDENCE"
     return Gate2ReportEvaluation(
-        effective_gate_status=effective_gate_status,
-        effective_is_governed_disabled=effective_is_governed_disabled,
-        effective_handback_required=effective_handback_required,
-        effective_reason_code=effective_reason_code,
-        declared_gate_status=declared_gate_status,
-        declared_reason_code=declared_reason_code,
-        is_evidence_trusted=not verdict_errors,
-        trust_errors=tuple(verdict_errors),
-        mature_labels=Gate2ReportItemVerdict(
-            "PASS" if gate2_eval.labels_sufficient else "FAIL (GOVERNED_DISABLED)",
-            str(mat),
-            gate2_eval.labels_sufficient,
-        ),
-        matched_predictions=Gate2ReportItemVerdict("INFO", str(match_cnt), None),
-        prediction_coverage_90d=Gate2ReportItemVerdict(
-            "PASS" if gate2_eval.pred_90d_passed else "FAIL",
-            _format_exact_cov_observed(exact_pred_cov, min_cov_exact),
-            gate2_eval.pred_90d_passed,
-        ),
-        m6_prediction_coverage=_horizon_pred_cov_verdict(m6_mat, exact_m6_pred_cov, gate2_eval.m6_pred_cov_passed),
-        m12_prediction_coverage=_horizon_pred_cov_verdict(m12_mat, exact_m12_pred_cov, gate2_eval.m12_pred_cov_passed),
-        interval_bounds_coverage=Gate2ReportItemVerdict(
-            "PASS" if gate2_eval.bounds_cov_passed else "FAIL",
-            _format_exact_cov_observed(exact_bounds_cov, min_cov_exact),
-            gate2_eval.bounds_cov_passed,
-        ),
-        m6_horizon_coverage=_horizon_cov_verdict(exact_m6_cov, gate2_eval.m6_cov_passed),
-        m12_horizon_coverage=_horizon_cov_verdict(exact_m12_cov, gate2_eval.m12_cov_passed),
-        p80_coverage=Gate2ReportItemVerdict(
-            "PASS" if gate2_eval.p80_cov_passed else "FAIL",
-            _format_exact_cov_observed(exact_p80_cov, min_cov_exact),
-            gate2_eval.p80_cov_passed,
-        ),
-        normalized_mae_90d=mae_90d_verdict,
-        m6_normalized_mae=m6_mae_verdict,
-        m12_normalized_mae=m12_mae_verdict,
-        normalized_mae_summary=mae_summary_verdict,
+        gate_status="PASSED" if gate2_passed else "REJECTED_GOVERNED_DISABLED",
+        declared_gate_status=declared_status,
+        reason_code=reason_code,
+        errors=errors,
+        unconfirmed=unconfirmed,
+        items=items,
     )
 
 
@@ -4301,13 +3872,11 @@ __all__ = [
     "build_discovery_inventory_sql",
     "SiteScoreOpeningOutcomeBenchmarkResult",
     "Gate2ReceiptVerificationResult",
-    "Gate2ReportItemVerdict",
-    "Gate2ReportEvaluation",
     "normalize_candidate_site_inventory_row",
     "evaluate_sitescore_opening_outcome_benchmark",
-    "evaluate_sitescore_gate2_receipt_for_report",
     "build_sitescore_opening_outcome_model_card",
     "build_sitescore_gate2_receipt",
+    "evaluate_sitescore_gate2_receipt_for_report",
     "verify_sitescore_gate2_receipt",
     "compute_gate2_receipt_sha256",
     "compute_handback_sha256",
