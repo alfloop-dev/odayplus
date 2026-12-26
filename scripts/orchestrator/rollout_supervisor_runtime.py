@@ -19,8 +19,10 @@ import argparse
 import contextlib
 import fcntl
 import hashlib
+import itertools
 import json
 import os
+import re
 import shlex
 import stat
 import subprocess
@@ -33,11 +35,14 @@ from pathlib import Path
 from typing import IO, Any
 
 ORCHESTRATOR_DIR = Path(__file__).resolve().parents[2] / ".orchestrator"
-if str(ORCHESTRATOR_DIR) not in sys.path:
-    sys.path.insert(0, str(ORCHESTRATOR_DIR))
+SCRIPTS_DIR = Path(__file__).resolve().parents[1]
+for module_dir in (SCRIPTS_DIR, ORCHESTRATOR_DIR):
+    if str(module_dir) not in sys.path:
+        sys.path.insert(0, str(module_dir))
 
 import common  # noqa: E402
 import supervisor_watchdog  # noqa: E402
+import supervisor_watchdog_install  # noqa: E402
 import worktree_cleanliness  # noqa: E402
 
 BWRAP_PROFILE_ARTIFACT = ".orchestrator/profiles/bwrap"
@@ -48,9 +53,11 @@ SWITCH_LOCK_TIMEOUT_SECONDS = 60.0
 SWITCH_LOCK_RETRY_SECONDS = 0.1
 # Watchdog runs and status commands are one-shot; one that outlives this is not going to finish.
 WATCHDOG_EXIT_TIMEOUT_SECONDS = 60.0
-# The watchdog itself, its wrapper, and the installed cron wrapper around both.
-WATCHDOG_SCRIPT_PREFIXES = ("supervisor_watchdog", "run-supervisor-watchdog")
-STATUS_SCRIPT_PREFIXES = ("ai_status.py",)
+# The watchdog itself, its wrapper, the installed cron wrapper around both, and
+# the status writer with its launcher.
+ONE_SHOT_SCRIPT_PREFIXES = ("supervisor_watchdog", "run-supervisor-watchdog", "ai_status.py", "ai-status.sh")
+SHELLS = frozenset({"sh", "bash", "dash", "ksh", "zsh"})
+SHELL_SCRIPT_READ_LIMIT = 1 << 20
 HUMAN_ACTORS = frozenset({"human/ops", "human", "ops"})
 # Proof needs one completed loop of the new process, which took 31s on the live
 # fleet on 2026-11-06 and grows with the amount of work queued.
@@ -450,44 +457,67 @@ def stop_supervisors(runtime: Path) -> str | None:
     return f"supervisors of {runtime} did not stop: {remaining}" if remaining else None
 
 
-def script_pids(prefixes: tuple[str, ...], runtime: Path, retired_link: Path | None) -> list[int]:
-    """Live runs of the named scripts of ``runtime``, whether started by path or stable link.
+def shell_words(proc_dir: Path, argv: list[str]) -> list[str]:
+    """Every word of the command text or script file that a shell was started to run."""
+    if not argv or Path(argv[0]).name.lstrip("-") not in SHELLS:
+        return []
+    texts = argv[1:]
+    # A shell keeps the script it reads open: bash on 255, dash and zsh from 10 up.
+    for descriptor in ("255", "10"):
+        script = proc_dir / "fd" / descriptor
+        with contextlib.suppress(OSError):
+            if script.is_file():
+                with script.open(encoding="utf-8", errors="ignore") as handle:
+                    texts.append(handle.read(SHELL_SCRIPT_READ_LIMIT))
+    return [word for text in texts for word in re.split(r"[^\w./+~@%-]+", text) if word]
 
-    A path through ``retired_link`` no longer resolves, but whatever was started
-    through it was started while it still named ``runtime``.
+
+def runs_one_shot(proc_dir: Path, runtime: Path, retired_link: Path | None) -> bool:
+    """Whether this process runs, or was started to run, a one-shot script of ``runtime``."""
+
+    def named(words: list[str]) -> list[Path]:
+        return [Path(word) for word in words if Path(word).name.startswith(ONE_SHOT_SCRIPT_PREFIXES)]
+
+    argv = [part.decode(errors="ignore") for part in (proc_dir / "cmdline").read_bytes().split(b"\0") if part]
+    words = shell_words(proc_dir, argv)
+    scripts = named(argv)
+    if argv and not scripts and not named(words):
+        return False
+    try:
+        cwd = Path(os.readlink(proc_dir / "cwd"))
+    except PermissionError:
+        # Another account's run: only a path that leads elsewhere clears it.
+        return any(not script.is_absolute() or script.resolve().is_relative_to(runtime) for script in scripts)
+    if cwd.is_relative_to(runtime):
+        # The working directory outlives the link: a scheduled shell already in
+        # it starts the old script by relative path, however late it goes on.
+        # Without any argument it is a process between two programs (exec).
+        return True
+    if any(command == "cd" and Path(place) == runtime for command, place in itertools.pairwise(words)):
+        return True
+    return any(
+        (cwd / script).resolve().is_relative_to(runtime)
+        or (retired_link is not None and (cwd / script).is_relative_to(retired_link))
+        for script in scripts
+    )
+
+
+def one_shot_pids(runtime: Path, retired_link: Path | None = None) -> list[int]:
+    """Watchdog runs and status commands of ``runtime``, from the shell that is about to start one.
+
+    Both write canonical records without the supervisor lock. A path through
+    ``retired_link`` no longer resolves, but whatever was started through it was
+    started while it still named ``runtime``. A shell that merely stands in
+    ``runtime`` and names no such script is not one of them.
     """
     matches: list[int] = []
     for proc_dir in Path("/proc").iterdir():
         if not proc_dir.name.isdigit() or int(proc_dir.name) == os.getpid():
             continue
-        try:
-            argv = [part.decode(errors="ignore") for part in (proc_dir / "cmdline").read_bytes().split(b"\0") if part]
-        except OSError:
-            continue
-        # The interpreter's script argument, not any process that mentions it.
-        script = next((Path(part) for part in argv[:3] if Path(part).name.startswith(prefixes)), None)
-        if script is None:
-            continue
-        try:
-            cwd = (proc_dir / "cwd").resolve(strict=True)
-        except OSError:
-            cwd = None
-        if (
-            cwd == runtime
-            or (script.is_absolute() and script.resolve().is_relative_to(runtime))
-            or (retired_link is not None and script.is_relative_to(retired_link))
-        ):
-            matches.append(int(proc_dir.name))
+        with contextlib.suppress(OSError):  # it exited meanwhile
+            if runs_one_shot(proc_dir, runtime, retired_link):
+                matches.append(int(proc_dir.name))
     return sorted(matches)
-
-
-def watchdog_pids(runtime: Path, retired_link: Path | None = None) -> list[int]:
-    return script_pids(WATCHDOG_SCRIPT_PREFIXES, runtime, retired_link)
-
-
-def one_shot_pids(runtime: Path, retired_link: Path | None = None) -> list[int]:
-    """Watchdog runs and status commands; both write canonical records without the supervisor lock."""
-    return sorted(watchdog_pids(runtime, retired_link) + script_pids(STATUS_SCRIPT_PREFIXES, runtime, retired_link))
 
 
 def wait_for_one_shot_exit(runtime: Path) -> None:
@@ -507,10 +537,12 @@ def retire_runtime_link(link: Path, runtime: Path) -> None:
 
     Cron and the status launcher start runs through the link, so an exit seen
     while it still names the old version proves nothing about the next moment.
-    With the link gone no further one can start, and the check after that is
-    final. It must come before the status write lock is taken: a status command
-    that has started but not yet entered its transaction would otherwise wait
-    for the rollout and write the old version's records right after the switch.
+    With the link gone no shell can enter ``runtime`` any more, and the check
+    after that is final: it also finds the shells that entered it before and
+    have yet to start their run. It must come before the status write lock is
+    taken: a status command that has started but not yet entered its transaction
+    would otherwise wait for the rollout and write the old version's records
+    right after the switch.
     The link is put back while a run that slipped in finishes: other status
     commands fail, writing nothing, for as long as it is missing.
     """
@@ -640,6 +672,36 @@ def switch_lock(config: dict[str, Any], stop_users: Callable[[], str | None]) ->
         handle.close()
 
 
+def replace_selection(
+    config: dict[str, Any],
+    status_root: Path,
+    link: Path,
+    outgoing: Path | None,
+    *,
+    stop_outgoing: Callable[[], str | None],
+    publish: Callable[[], None],
+    keep: Callable[[], None],
+) -> None:
+    """Replace ``outgoing``, forwards or in a rollback, in the one order that is safe.
+
+    Under one hold of the singleton lock: stop its supervisor, retire its entry
+    point and confirm that its watchdog runs and status commands have exited,
+    let the status transactions still open commit, and only then ``publish``
+    inside one status write lock. If any of it cannot be confirmed, ``keep``
+    puts the outgoing selection back. Only after both locks are released can a
+    version start, and only the selected one is reachable by then.
+    """
+    with switch_lock(config, stop_outgoing), status_write_gate(status_root) as shut_out_status_writes:
+        try:
+            if outgoing is not None:
+                retire_runtime_link(link, outgoing)
+            shut_out_status_writes()
+            publish()
+        except BaseException:
+            keep()
+            raise
+
+
 def restart_with_watchdog(context: WatchdogContext, target: Path, target_sha: str) -> str | None:
     """Start only the selected supervisor; worker processes remain outside its lifetime.
 
@@ -765,6 +827,14 @@ def main(argv: list[str] | None = None) -> int:
     except RuntimeError as exc:
         raise SystemExit(f"refusing rollout: {exc}") from exc
     print("human_records=settled")
+    replaces = previous is not None and previous != target
+    if replaces:
+        pinned = supervisor_watchdog_install.entries_pinned_to(previous)
+        if pinned:
+            raise SystemExit(
+                f"refusing rollout: watchdog schedule names {previous} itself and would keep starting it; "
+                f"reinstall it with --repo {link}: " + "; ".join(pinned)
+            )
     if args.dry_run:
         return 0
 
@@ -845,27 +915,21 @@ def main(argv: list[str] | None = None) -> int:
         restore_link(link, previous)
         restore_file(launcher, launcher_before)
 
-    # Fixed order under one hold of the singleton lock: stop the previous
-    # version, retire its entry point and confirm its watchdog runs and status
-    # commands have exited, let the status transactions still open commit, and
-    # then read the board, publish the stable entry points or put them back
-    # inside one status write lock. Only after both locks are released can any
-    # version start, and only the selected one is reachable by then.
-    replaces = previous is not None and previous != target
+    def select_target() -> None:
+        # Install the stable entry point before changing the runtime symlink so
+        # every status writer follows the same code plane.
+        replace_file(launcher, status_launcher(link), 0o755)
+        point_link(link, target)
+
+    def publish_target() -> None:
+        require_settled_human_records(status_root)
+        select_target()
+
     try:
-        with switch_lock(config, stop_previous), status_write_gate(status_root) as shut_out_status_writes:
-            try:
-                if replaces:
-                    retire_runtime_link(link, previous)
-                shut_out_status_writes()
-                require_settled_human_records(status_root)
-                # Install the stable entry point before changing the runtime
-                # symlink so every status writer follows the same code plane.
-                replace_file(launcher, status_launcher(link), 0o755)
-                point_link(link, target)
-            except BaseException:
-                restore_selection()
-                raise
+        replace_selection(
+            config, status_root, link, previous if replaces else None,
+            stop_outgoing=stop_previous, publish=publish_target, keep=restore_selection,
+        )
     except Exception as exc:
         failure = f"switch raised {type(exc).__name__}: {exc}"
         raise SystemExit(
@@ -877,13 +941,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"rollout complete: {link} -> {target}")
         return 0
 
-    # Roll back in the reverse order: stop the selected version's users and
-    # take both locks, restore the selection, and only then start the previous
-    # version.
+    # Only after the selected version is gone in the same way does the previous
+    # one become reachable again.
     try:
-        with switch_lock(config, stop_selected), status_write_gate(status_root) as shut_out_status_writes:
-            shut_out_status_writes()
-            restore_selection()
+        replace_selection(
+            config, status_root, link, target if previous != target else None,
+            stop_outgoing=stop_selected, publish=restore_selection, keep=select_target,
+        )
     except Exception as exc:
         raise SystemExit(
             f"supervisor restart failed: {failure}; rollback NOT done, selected runtime left in place: "

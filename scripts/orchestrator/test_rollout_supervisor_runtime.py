@@ -13,12 +13,14 @@ import sys
 import tempfile
 import time
 import unittest
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 import rollout_supervisor_runtime as rollout
+import supervisor_watchdog_install
 
 SHA = "1" * 40
 
@@ -105,6 +107,7 @@ class RolloutSupervisorRuntimeTests(unittest.TestCase):
             with mock.patch.object(rollout, "git", fake_git), \
                  mock.patch.object(rollout, "clean", return_value=True), \
                  mock.patch.object(rollout.worktree_cleanliness, "shares_git_common_dir", same_repository), \
+                 mock.patch.object(supervisor_watchdog_install, "current_crontab", list), \
                  mock.patch.object(rollout.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(returncode=0)):
                 self.assertEqual(rollout.main(rollout_args(source, parent, link, status_root)), 0)
 
@@ -132,6 +135,7 @@ class RolloutSupervisorRuntimeTests(unittest.TestCase):
             with mock.patch.object(rollout, "git", fake_git), \
                  mock.patch.object(rollout, "clean", return_value=True), \
                  mock.patch.object(rollout.worktree_cleanliness, "shares_git_common_dir", same_repository), \
+                 mock.patch.object(supervisor_watchdog_install, "current_crontab", list), \
                  mock.patch.object(rollout.subprocess, "run", systemctl):
                 with self.assertRaisesRegex(
                     SystemExit, "restored previous runtime and status launcher; previous service started",
@@ -198,6 +202,7 @@ class WatchdogRolloutHarness(unittest.TestCase):
         self.launcher = self.status_root / "scripts" / "ai-status.sh"
         self.launcher.write_text("old writer\n")
         self.other = self.root / "other-runtime"
+        self.crontab: list[str] = []
         self.write_config()
         for runtime in (self.previous, self.target, self.other):
             self.install_runtime(runtime)
@@ -207,6 +212,9 @@ class WatchdogRolloutHarness(unittest.TestCase):
             mock.patch.object(rollout, "git", fake_git),
             mock.patch.object(rollout, "clean", return_value=True),
             mock.patch.object(rollout.worktree_cleanliness, "shares_git_common_dir", same_repository),
+            # The host's own schedule never decides a test.
+            mock.patch.object(supervisor_watchdog_install, "current_crontab", lambda: self.crontab),
+            mock.patch.object(supervisor_watchdog_install, "systemd_unit_dir", lambda: self.root / "units"),
             mock.patch.object(rollout, "LOADED_RUNTIME_PROOF_POLL_SECONDS", 0.05),
             mock.patch.object(rollout, "LOADED_RUNTIME_PROOF_TIMEOUT_SECONDS", 20.0),
         ):
@@ -1160,10 +1168,10 @@ class SwitchOrderRolloutTests(WatchdogRolloutHarness):
         self.addCleanup(reap)
         deadline = time.monotonic() + 10.0
         # Listed as a process before it has opened its script, it would only fail on a retired link.
-        while not running.exists() or process.pid not in rollout.watchdog_pids(self.previous):
+        while not running.exists() or process.pid not in rollout.one_shot_pids(self.previous):
             self.assertLess(time.monotonic(), deadline, "old watchdog not recognised")
             time.sleep(0.02)
-        self.assertEqual(rollout.watchdog_pids(self.target), [])
+        self.assertEqual(rollout.one_shot_pids(self.target), [])
         return process
 
     def test_running_old_watchdog_exits_before_the_selection_is_published(self) -> None:
@@ -1274,6 +1282,217 @@ class SwitchOrderRolloutTests(WatchdogRolloutHarness):
         self.assertEqual(self.link.resolve(), self.previous)
         self.assertEqual(self.launcher.read_text(), "old writer\n")
         self.assertNotIn(self.target, self.started())
+
+    def cron_command(self) -> str:
+        """What cron hands to ``sh -c``, from the entry the installer writes for the stable link."""
+        return supervisor_watchdog_install.render_cron_line(self.link).split(maxsplit=5)[5]
+
+    def pause_shell(self, *command: str, cwd: Path | None = None) -> subprocess.Popen[str]:
+        """Start a shell that says it is ready and goes on only after a line on its stdin."""
+        shell = subprocess.Popen(
+            command, cwd=cwd or self.root, env=rollout.watchdog_env(self.status_root, self.config_file),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        )
+
+        def reap() -> None:
+            shell.kill()
+            shell.communicate()
+
+        self.addCleanup(reap)
+        self.assertEqual(shell.stdout.readline(), "ready\n")
+        return shell
+
+    def pause_cron_after_cd(self) -> subprocess.Popen[str]:
+        change_directory, launch = self.cron_command().split(" && ", 1)
+        return self.pause_shell("sh", "-c", f"{change_directory} && echo ready && read -r _ && {launch}")
+
+    def record_watchdog_starts(self) -> Callable[[], list[Path]]:
+        """Have both wrappers note which runtime they start a watchdog of."""
+        record = self.status_root / "watchdog-starts.txt"
+        for runtime in (self.previous, self.target):
+            wrapper = runtime / "scripts" / "run-supervisor-watchdog.sh"
+            shebang, body = wrapper.read_text().split("\n", 1)
+            wrapper.write_text(f"{shebang}\necho {runtime} >> {record}\n{body}")
+        return lambda: [Path(line) for line in record.read_text().splitlines()] if record.exists() else []
+
+    def metric_count(self) -> int:
+        metrics = self.orchestrator / "watchdog-metrics.jsonl"
+        return len(metrics.read_text().splitlines()) if metrics.exists() else 0
+
+    def test_cron_shell_already_in_the_outgoing_runtime_finishes_before_the_switch(self) -> None:
+        """Cron has done its ``cd`` and not yet started the wrapper, forwards and in a rollback."""
+        self.write_config(max_restarts_per_window=100, max_restarts_per_hour=100)
+        watchdog_starts = self.record_watchdog_starts()
+        real_retire, real_restart = rollout.retire_runtime_link, rollout.restart_with_watchdog
+        for direction, outgoing, selected in (
+            ("switch", self.previous, self.target), ("rollback", self.target, self.previous),
+        ):
+            with self.subTest(direction):
+                if self.link.resolve() != self.previous:
+                    rollout.stop_supervisors(self.target)
+                    rollout.point_link(self.link, self.previous)
+                if not rollout.common.iter_supervisor_pids(self.previous):
+                    self.spawn_supervisor(self.previous)
+                crons = [self.pause_cron_after_cd()] if direction == "switch" else []
+                retiring: list[Path] = []
+                released: list[int] = []
+                at_publication: list[tuple[int | None, int]] = []
+
+                def restart(*args: object, crons=crons, direction=direction) -> str | None:
+                    failure = real_restart(*args)
+                    if direction == "rollback":
+                        crons.append(self.pause_cron_after_cd())
+                        return "injected failure after start"
+                    return failure
+
+                def retire(link: Path, runtime: Path, *, retiring=retiring) -> None:
+                    retiring.append(runtime)
+                    real_retire(link, runtime)
+
+                def wait(
+                    seconds: float, *, crons=crons, outgoing=outgoing, retiring=retiring, released=released,
+                ) -> None:
+                    # The rollout is waiting for this very shell; only now does it go on.
+                    if retiring[-1:] == [outgoing] and not released:
+                        self.assertIn(crons[0].pid, rollout.one_shot_pids(outgoing, self.link))
+                        released.append(crons[0].pid)
+                        crons[0].stdin.write("\n")
+                        crons[0].stdin.flush()
+                    time.sleep(seconds)
+
+                real_point = rollout.point_link
+
+                def point(
+                    link: Path, runtime: Path, *, crons=crons, selected=selected, at_publication=at_publication,
+                    real_point=real_point, retiring=retiring, outgoing=outgoing,
+                ) -> None:
+                    if runtime == selected and retiring[-1:] == [outgoing]:
+                        at_publication.append((crons[0].poll(), len(watchdog_starts())))
+                    real_point(link, runtime)
+
+                clock = SimpleNamespace(monotonic=time.monotonic, sleep=wait)
+                with mock.patch.object(rollout, "time", clock), \
+                     mock.patch.object(rollout, "retire_runtime_link", retire), \
+                     mock.patch.object(rollout, "point_link", point), \
+                     mock.patch.object(rollout, "restart_with_watchdog", restart):
+                    if direction == "switch":
+                        self.assertEqual(self.roll_out(), 0)
+                    else:
+                        with self.assertRaisesRegex(SystemExit, "injected failure.*previous supervisor verified"):
+                            self.roll_out()
+
+                self.assertEqual(self.link.resolve(), selected)
+                ((cron_exit, starts_at_publication),) = at_publication
+                self.assertEqual(cron_exit, 0)
+                self.assertEqual(watchdog_starts()[starts_at_publication - 1], outgoing)
+                # Nothing of the outgoing version starts after that, and a new cron run writes once.
+                self.assertNotIn(outgoing, watchdog_starts()[starts_at_publication:])
+                before = self.metric_count()
+                fresh = subprocess.run(
+                    ["sh", "-c", self.cron_command()],
+                    env=rollout.watchdog_env(self.status_root, self.config_file), timeout=20, check=False,
+                )
+                self.assertEqual((fresh.returncode, self.metric_count() - before), (0, 1))
+                self.assertEqual(watchdog_starts()[-1], selected)
+
+    def test_cron_shell_that_never_goes_on_keeps_the_outgoing_selection(self) -> None:
+        self.write_config(max_restarts_per_window=100, max_restarts_per_hour=100)
+        self.spawn_supervisor(self.previous)
+        shell = self.pause_cron_after_cd()
+        with mock.patch.object(rollout, "WATCHDOG_EXIT_TIMEOUT_SECONDS", 0.5), self.assertRaisesRegex(
+            SystemExit, rf"did not exit: \[{shell.pid}\].*previous supervisor verified",
+        ):
+            self.roll_out()
+        self.assertIsNone(shell.poll())
+        self.assertEqual(self.link.resolve(), self.previous)
+        self.assertEqual(self.launcher.read_text(), "old writer\n")
+        self.assertNotIn(self.target, self.started())
+        # Released, it runs the version that was kept.
+        before = self.metric_count()
+        shell.communicate("\n", timeout=20)
+        self.assertEqual((shell.returncode, self.metric_count() - before), (0, 1))
+
+        real_restart = rollout.restart_with_watchdog
+        shells: list[subprocess.Popen[str]] = []
+
+        def started_then_fails(*args: object) -> str | None:
+            self.assertIsNone(real_restart(*args))
+            shells.append(self.pause_cron_after_cd())
+            return "injected failure after start"
+
+        with mock.patch.object(rollout, "WATCHDOG_EXIT_TIMEOUT_SECONDS", 0.5), \
+             mock.patch.object(rollout, "restart_with_watchdog", started_then_fails), \
+             self.assertRaises(SystemExit) as caught:
+            self.roll_out()
+        self.assertIn("rollback NOT done, selected runtime left in place", str(caught.exception))
+        self.assertIn(f"did not exit: [{shells[0].pid}]", str(caught.exception))
+        self.assertIsNone(shells[0].poll())
+        self.assertEqual(self.link.resolve(), self.target)
+        self.assertEqual(self.launcher.read_bytes(), rollout.status_launcher(self.link))
+
+    def test_pending_entries_are_told_from_unrelated_shells(self) -> None:
+        wrapper = self.root / "installed-watchdog-entry.sh"
+        wrapper.write_text(
+            f"cd {self.link}\necho ready\nread -r _\nexec bash scripts/run-supervisor-watchdog.sh --restart\n"
+        )
+        pause = "echo ready && read -r _ && "
+        launch = "bash scripts/run-supervisor-watchdog.sh --restart"
+        pending = {
+            "cron": ("sh", "-c", f"cd {self.link} && {pause}{launch}"),
+            "cron under bash": ("bash", "-c", f"cd {self.link} && {pause}{launch}"),
+            "installed wrapper of any name": ("bash", str(wrapper)),
+            "installed wrapper under sh": ("sh", str(wrapper)),
+            "wrapper from inside scripts": ("bash", "-c", f"cd {self.link}/scripts && {pause}./run-supervisor-watchdog.sh"),
+            "watchdog by path": ("sh", "-c", f"cd {self.link} && {pause}python3 .orchestrator/supervisor_watchdog.py"),
+            "status launcher": ("sh", "-c", f"cd {self.link} && {pause}scripts/ai-status.sh show CARD-1"),
+            "status writer": ("sh", "-c", f"cd {self.link} && {pause}python3 scripts/ai_status.py show CARD-1"),
+            "about to enter the old runtime by name": ("sh", "-c", f"{pause}cd {self.previous} && {launch}"),
+        }
+        unrelated = {
+            "idle shell standing in the runtime": ("sh", "-c", f"cd {self.link} && {pause}true"),
+            "schedule that has not entered yet": ("sh", "-c", f"{pause}cd {self.link} && {launch}"),
+            "watchdog of another runtime": ("sh", "-c", f"cd {self.other} && {pause}{launch}"),
+        }
+        for expected, commands in ((True, pending), (False, unrelated)):
+            for label, command in commands.items():
+                with self.subTest(label):
+                    shell = self.pause_shell(*command)
+                    self.assertEqual(shell.pid in rollout.one_shot_pids(self.previous), expected)
+                    self.link.unlink()
+                    self.assertEqual(shell.pid in rollout.one_shot_pids(self.previous, self.link), expected)
+                    self.link.symlink_to(self.previous)
+                    self.assertIsNone(shell.poll())
+                    shell.kill()
+
+    def test_unrelated_shell_in_the_old_runtime_neither_blocks_nor_is_stopped(self) -> None:
+        self.spawn_supervisor(self.previous)
+        idle = self.pause_shell("sh", "-c", f"cd {self.link} && echo ready && read -r _ && echo done")
+        with mock.patch.object(rollout, "WATCHDOG_EXIT_TIMEOUT_SECONDS", 2.0):
+            self.assertEqual(self.roll_out(), 0)
+        self.assertIsNone(idle.poll())
+        self.assertEqual(idle.communicate("\n", timeout=10)[0], "done\n")
+
+    def test_schedule_pinned_to_the_previous_runtime_refuses(self) -> None:
+        """It names the version instead of the link, so retiring the link would not stop it."""
+        old = self.spawn_supervisor(self.previous)
+        units = self.root / "units"
+        units.mkdir()
+        service = units / supervisor_watchdog_install.SERVICE_NAME
+        for root, refused in ((self.previous, True), (self.link, False)):
+            for method in ("cron", "systemd"):
+                with self.subTest(method, root=root.name), \
+                     mock.patch.object(supervisor_watchdog_install.shutil, "which", return_value="/usr/bin/crontab"):
+                    self.crontab = [supervisor_watchdog_install.render_cron_line(root)] if method == "cron" else []
+                    service.write_text(
+                        supervisor_watchdog_install.render_systemd_service(root) if method == "systemd" else ""
+                    )
+                    if not refused:
+                        self.assertEqual(self.roll_out("--dry-run"), 0)
+                        continue
+                    for extra in ((), ("--dry-run",)):
+                        with self.assertRaisesRegex(SystemExit, "refusing rollout: watchdog schedule names .*previous"):
+                            self.roll_out(*extra)
+                        self.assert_untouched(old, self.config_file.read_text(), None)
 
     def test_watchdog_after_the_previous_version_stopped_restarts_only_that_version(self) -> None:
         real_stop = rollout.stop_supervisors
