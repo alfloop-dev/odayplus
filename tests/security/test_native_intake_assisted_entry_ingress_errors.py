@@ -72,16 +72,20 @@ def test_actual_withdrawal_route_uses_its_command_family_error_codes(monkeypatch
     from starlette.datastructures import Headers
 
     from apps.api.app.routes import canonical_intakes as routes
+    from shared.audit import InMemoryAuditLog
+    from shared.auth import Principal, Scope
 
     tenant = "11111111-1111-4111-8111-111111111111"
     actor = "22222222-2222-4222-8222-222222222222"
-    monkeypatch.setattr(routes, "principal_from_headers", lambda _: SimpleNamespace(
-        authenticated=True, tenant_id=tenant, subject_id=actor))
+    monkeypatch.setattr(routes, "principal_from_headers", lambda _: Principal(
+        actor, frozenset(), Scope(tenant_id=tenant)))
     engine = SimpleNamespace(dialect="postgresql")
     store = SimpleNamespace(_engine=engine)
     bundle = SimpleNamespace(engine=engine, assisted_intake_store=store,
         canonical_intakes=lambda: SimpleNamespace(graph=object()))
-    request = SimpleNamespace(headers=Headers(), app=SimpleNamespace(state=SimpleNamespace(persistence_bundle=bundle)))
+    audit_log = InMemoryAuditLog()
+    request = SimpleNamespace(headers=Headers(), method="POST", path_params={"intake_id": tenant}, state=SimpleNamespace(),
+        app=SimpleNamespace(state=SimpleNamespace(persistence_bundle=bundle, audit_log=audit_log)))
     calls = []
 
     def cancel(*_, **kwargs):
@@ -96,6 +100,9 @@ def test_actual_withdrawal_route_uses_its_command_family_error_codes(monkeypatch
             Response(), "synthetic-withdrawal-key", 'W/"7"')
     assert calls == [kind]
     assert (raised.value.status_code, raised.value.detail) == (status, prefix + suffix)
+    # Only a refusal is a denial; a conflict is not.
+    assert [(event.outcome, event.resource) for event in audit_log.list_events()] == (
+        [("deny", f"intake/{tenant}")] if status == 403 else [])
 
 
 @pytest.mark.parametrize("driver_error", [errors.SerializationFailure, errors.DeadlockDetected,

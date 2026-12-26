@@ -418,9 +418,9 @@ def test_case_access_denial_audit_identifies_the_actual_native_target(canonical_
             connection.execute("UPDATE identity.properties SET region_id=NULL WHERE property_id=%s", (ids["target"],))
         caller["principal"] = replace(caller["principal"],
             scope=Scope(tenant_id=ids["tenant"], region_ids=frozenset({region})))
-        # Properties use the existing listing permission matrix; the concrete
-        # target ID must still survive its resource projection and denial.
-        expected_resource, expected_reason = f"listing/{ids['target']}", "SCOPE_DENIED"
+        # Properties use the existing listing permission matrix; the record
+        # still names the concrete Property that was refused.
+        expected_resource, expected_reason = f"property/{ids['target']}", "SCOPE_DENIED"
     before = _snapshot(canonical_graph)
     correlation = str(uuid4())
     response = getattr(client, method)(path, headers={**headers, "x-correlation-id": correlation},
