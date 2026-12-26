@@ -1605,7 +1605,14 @@ class ProtectedWorktreeLifecycleTests(unittest.TestCase):
                 raise PermissionError("denied")
             return real_scandir(target)
 
+        def deny_untracked_scandir(target="."):
+            if isinstance(target, int):  # the untracked scan lists through directory handles
+                raise PermissionError("denied")
+            return real_scandir(target)
+
         with mock.patch.object(worker_workspace.os, "scandir", side_effect=PermissionError("denied")):
+            self.assertIn("unreadable_metadata: git directory", refuse() or "")
+        with mock.patch.object(worker_workspace.os, "scandir", side_effect=deny_untracked_scandir):
             self.assertIn("unreadable_metadata: untracked entries", refuse() or "")
         with mock.patch.object(worker_workspace.os, "scandir", side_effect=deny_target_scandir):
             self.assertIn("unreadable_metadata: worktree", refuse() or "")
