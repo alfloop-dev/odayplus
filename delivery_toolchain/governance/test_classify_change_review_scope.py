@@ -1,6 +1,32 @@
 from __future__ import annotations
 
+import shlex
+
+import pytest
+import yaml
+
 from delivery_toolchain.governance import classify_change_review_scope as scope
+
+CI_JOBS = yaml.safe_load((scope.ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))["jobs"]
+PRODUCT_ONLY = "${{ needs.change-scope.outputs.scope != 'development_tooling' }}"
+
+
+def orchestrator_shard_files(prefix: str) -> list[str]:
+    """Paths under ``prefix`` that the always-running orchestrator shards select."""
+    return sorted(
+        argument
+        for shard in CI_JOBS["orchestrator-shard"]["strategy"]["matrix"]["include"]
+        for argument in shlex.split(shard["tests"])
+        if argument.startswith(prefix)
+    )
+
+
+def repository_files(directory: str) -> list[str]:
+    return sorted(
+        path.relative_to(scope.ROOT).as_posix()
+        for path in (scope.ROOT / directory).rglob("*")
+        if path.is_file() and "__pycache__" not in path.parts
+    )
 
 
 def manifest_fixture() -> dict:
@@ -143,3 +169,58 @@ def test_review_gate_fails_closed_on_empty_or_missing_high_risk_rules() -> None:
     no_rules = scope.classify_review_gate(["apps/web/app/page.tsx"], manifest_fixture())
     assert no_rules["review_gate_mode"] == "high_risk_product"
     assert no_rules["high_risk_paths"] == ["apps/web/app/page.tsx"]
+
+
+def test_e2e_tooling_paths_are_exactly_the_files_the_orchestrator_shards_run() -> None:
+    """A tooling-only change skips every product lane, so only shard-owned files may qualify."""
+    manifest = scope.load_manifest()
+    shard_files = orchestrator_shard_files("tests/e2e/")
+    assert CI_JOBS["orchestrator-shard"].get("if") is None
+    assert shard_files and len(shard_files) == len(set(shard_files))
+
+    tooling = [
+        path for path in repository_files("tests/e2e") if scope.is_development_tooling_path(path, manifest)
+    ]
+
+    assert tooling == shard_files
+    assert scope.classify_paths(shard_files, manifest)["scope"] == "development_tooling"
+    for path in shard_files:
+        assert scope.classify_paths([path], manifest)["scope"] == "development_tooling"
+
+
+@pytest.mark.parametrize(
+    "paths",
+    [
+        pytest.param(["tests/e2e/_intakeScorePg.ts"], id="shared-helper"),
+        pytest.param(["tests/e2e/operator-growth.spec.ts"], id="one-spec"),
+        pytest.param(["tests/e2e/not-yet-written.spec.ts"], id="new-spec"),
+        pytest.param(["tests/e2e/test_release_target.py"], id="product-lane-python"),
+        pytest.param([".orchestrator/common.py", "tests/e2e/operator-growth.spec.ts"], id="spec-and-tooling"),
+        pytest.param(
+            ["tests/e2e/operator-growth.spec.ts", "tests/e2e/test_visual_audit_capture.py"],
+            id="spec-and-shard-file",
+        ),
+    ],
+)
+def test_browser_test_changes_run_the_product_e2e_lanes(paths: list[str]) -> None:
+    result = scope.classify_review_gate(paths, scope.load_manifest())
+
+    assert result["scope"] == "product_or_mixed"
+    # Not a tooling delivery any more, so `done_tooling` cannot close it unreviewed.
+    assert result["review_gate_mode"] == "ci_verified_dev"
+    for lane in ("product-e2e-acceptance", "product-e2e-supplemental", "product-lint-unit"):
+        assert CI_JOBS[lane]["if"] == PRODUCT_ONLY
+    assert "needs.change-scope.outputs.scope != 'development_tooling'" in CI_JOBS["product-e2e-gate"]["if"]
+
+
+def test_security_tests_run_the_product_security_lane_that_owns_them() -> None:
+    """Only `make security`, in a lane tooling scope skips, executes tests/security."""
+    manifest = scope.load_manifest()
+    assert orchestrator_shard_files("tests/security") == []
+    assert CI_JOBS["product-security"]["if"] == PRODUCT_ONLY
+
+    paths = repository_files("tests/security")
+
+    assert "tests/security/test_rbac_abac.py" in paths
+    for path in paths:
+        assert scope.classify_paths([path], manifest)["scope"] == "product_or_mixed"
