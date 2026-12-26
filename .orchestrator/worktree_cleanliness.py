@@ -220,21 +220,183 @@ def _git_flag(cwd: Path, key: str) -> str | None:
     return proc.stdout.decode("ascii", "replace").strip()
 
 
-def _sparse_patterns(cwd: Path) -> list[str] | None:
-    located = _git_metadata(cwd, "rev-parse", "--git-path", "info/sparse-checkout")
-    if located is None or located.returncode != 0:
+_MAX_SPARSE_PATTERNS_BYTES = 1 << 20
+
+
+def _raw_git_path(cwd: Path, proc: subprocess.CompletedProcess[bytes] | None) -> Path | None:
+    """Normalize a Git-reported path relative to ``cwd`` without resolving symlinks."""
+    if proc is None or proc.returncode != 0:
         return None
-    path = Path(os.fsdecode(located.stdout.strip()))
+    raw = os.fsdecode(proc.stdout.rstrip(b"\r\n"))
+    if not raw:
+        return None
+    path = Path(raw)
     if not path.is_absolute():
         path = cwd / path
-    try:
-        # Git ignores empty lines, including the leading newline added by actions/checkout.
-        # Keep every character of nonempty patterns, including embedded spaces.
-        return [line for line in path.read_text(encoding="utf-8").split("\n") if line]
-    except FileNotFoundError:
-        return []
-    except (OSError, UnicodeDecodeError):
+    return Path(os.path.normpath(str(path)))
+
+
+def _sparse_patterns(
+    cwd: Path,
+    *,
+    prefixes: Iterable[str] | None = None,
+    frozen_paths: tuple[str, ...] = (),
+) -> list[str] | None:
+    """Read ``info/sparse-checkout`` safely using ``dir_fd`` and ``O_NOFOLLOW`` checks.
+
+    Validates repository link metadata, path structure, non-protected directory
+    location, and regular single-link file metadata before opening or reading a
+    byte. Returns ``[]`` only when ``info`` or ``info/sparse-checkout`` is
+    genuinely absent, and ``None`` for any unsafe or unreadable metadata.
+    """
+    cwd_abs = Path(os.path.abspath(cwd))
+    toplevel = _raw_git_path(cwd_abs, _git_metadata(cwd_abs, "rev-parse", "--show-toplevel"))
+    common_dir = _raw_git_path(cwd_abs, _git_metadata(cwd_abs, "rev-parse", "--git-common-dir"))
+    git_dir = _raw_git_path(cwd_abs, _git_metadata(cwd_abs, "rev-parse", "--git-dir"))
+    sparse_path = _raw_git_path(cwd_abs, _git_metadata(cwd_abs, "rev-parse", "--git-path", "info/sparse-checkout"))
+    if toplevel is None or common_dir is None or git_dir is None or sparse_path is None:
         return None
+    try:
+        dot_git = (toplevel / ".git").lstat()
+    except FileNotFoundError:
+        if not os.environ.get("GIT_DIR"):
+            return None
+    except OSError:
+        return None
+    else:
+        if stat.S_ISLNK(dot_git.st_mode):
+            return None
+        if stat.S_ISREG(dot_git.st_mode):
+            if dot_git.st_nlink != 1:
+                return None
+        elif not stat.S_ISDIR(dot_git.st_mode):
+            return None
+    try:
+        rel_git = git_dir.relative_to(common_dir)
+    except ValueError:
+        return None
+    if rel_git.parts and not (
+        len(rel_git.parts) == 2
+        and rel_git.parts[0] == "worktrees"
+        and rel_git.parts[1] not in {"", ".", ".."}
+    ):
+        return None
+    try:
+        rel_sparse = sparse_path.relative_to(git_dir)
+    except ValueError:
+        return None
+    if rel_sparse.parts != ("info", "sparse-checkout"):
+        return None
+    try:
+        real_common = Path(os.path.realpath(common_dir))
+    except (OSError, RuntimeError, ValueError):
+        return None
+    parts = real_common.parts[1:]
+    if any(
+        in_protected_body_domain("/".join(parts[i:]), prefixes, frozen_paths=frozen_paths)
+        for i in range(len(parts))
+    ):
+        return None
+    try:
+        common_stat = os.lstat(common_dir)
+    except OSError:
+        return None
+    if stat.S_ISLNK(common_stat.st_mode) or not stat.S_ISDIR(common_stat.st_mode):
+        return None
+    try:
+        dir_fd = os.open(common_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        try:
+            root_stat = os.fstat(dir_fd)
+        except OSError:
+            return None
+        if not stat.S_ISDIR(root_stat.st_mode) or (root_stat.st_dev, root_stat.st_ino) != (
+            common_stat.st_dev,
+            common_stat.st_ino,
+        ):
+            return None
+        for part in (*rel_git.parts, "info"):
+            try:
+                part_stat = os.lstat(part, dir_fd=dir_fd)
+            except FileNotFoundError:
+                return [] if part == "info" else None
+            except OSError:
+                return None
+            if stat.S_ISLNK(part_stat.st_mode) or not stat.S_ISDIR(part_stat.st_mode):
+                return None
+            try:
+                next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+            except OSError:
+                return None
+            try:
+                next_stat = os.fstat(next_fd)
+            except OSError:
+                os.close(next_fd)
+                return None
+            if not stat.S_ISDIR(next_stat.st_mode) or (next_stat.st_dev, next_stat.st_ino) != (
+                part_stat.st_dev,
+                part_stat.st_ino,
+            ):
+                os.close(next_fd)
+                return None
+            os.close(dir_fd)
+            dir_fd = next_fd
+        try:
+            pre = os.lstat("sparse-checkout", dir_fd=dir_fd)
+        except FileNotFoundError:
+            return []
+        except OSError:
+            return None
+        if (
+            stat.S_ISLNK(pre.st_mode)
+            or not stat.S_ISREG(pre.st_mode)
+            or pre.st_nlink != 1
+            or pre.st_size > _MAX_SPARSE_PATTERNS_BYTES
+        ):
+            return None
+        try:
+            fd = os.open("sparse-checkout", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+        except OSError:
+            return None
+        try:
+            try:
+                post = os.fstat(fd)
+            except OSError:
+                return None
+            if (
+                not stat.S_ISREG(post.st_mode)
+                or post.st_nlink != 1
+                or (post.st_dev, post.st_ino) != (pre.st_dev, pre.st_ino)
+                or post.st_size > _MAX_SPARSE_PATTERNS_BYTES
+            ):
+                return None
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                try:
+                    chunk = os.read(fd, 65536)
+                except OSError:
+                    return None
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > _MAX_SPARSE_PATTERNS_BYTES:
+                    return None
+                chunks.append(chunk)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dir_fd)
+    try:
+        text = b"".join(chunks).decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    # Git ignores empty lines, including the leading newline added by actions/checkout.
+    # Keep every character of nonempty patterns, including embedded spaces.
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    return [line for line in normalized.split("\n") if line]
 
 
 def install_protected_body_sparse(
@@ -353,7 +515,7 @@ def protected_body_checkout_refusal(
             return "unreadable_metadata: core.sparseCheckoutCone"
         if sparse_cone != "false":
             return "protected_body_not_excluded: sparse checkout is in cone mode"
-        patterns = _sparse_patterns(root)
+        patterns = _sparse_patterns(root, prefixes=prefixes, frozen_paths=frozen_paths)
         if patterns is None:
             return "unreadable_metadata: sparse patterns"
         if not sparse_disabled and patterns != list(protected_body_sparse_patterns(prefixes, frozen_paths=frozen_paths)):

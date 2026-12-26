@@ -5895,6 +5895,187 @@ class CrossRepoSparseDisabledRecoveryTests(unittest.TestCase):
                 expect_disabled_prefix=False,
             )
 
+    @contextlib.contextmanager
+    def _recorded_all_opens(self):
+        py_opened: list[str] = []
+        os_opened: list[tuple[str, int | None]] = []
+        real_open = open
+        real_path_open = Path.open
+        real_os_open = os.open
+
+        def spy_open(file, *args, **kwargs):
+            py_opened.append(str(file))
+            return real_open(file, *args, **kwargs)
+
+        def spy_path_open(path_obj, *args, **kwargs):
+            py_opened.append(str(path_obj))
+            return real_path_open(path_obj, *args, **kwargs)
+
+        def spy_os_open(path, flags, *args, **kwargs):
+            os_opened.append((os.fspath(path) if not isinstance(path, int) else str(path), kwargs.get("dir_fd")))
+            return real_os_open(path, flags, *args, **kwargs)
+
+        with (
+            mock.patch("builtins.open", side_effect=spy_open),
+            mock.patch("io.open", side_effect=spy_open),
+            mock.patch.object(Path, "open", spy_path_open),
+            mock.patch("os.open", side_effect=spy_os_open),
+        ):
+            yield py_opened, os_opened
+
+    def _assert_refused_without_opening(
+        self,
+        worktree: Path,
+        head: str,
+        forbidden_tokens: tuple[str, ...],
+        *,
+        expect_refusal: str = "unreadable_metadata: sparse patterns",
+        expected_sparse_flag: str = "false",
+        check_retained: bool = True,
+        expected_worktree_exists: bool = True,
+    ) -> None:
+        config = self._config()
+        record = {
+            "id": self.TASK,
+            "owner": "Antigravity",
+            "reviewer": "Claude",
+            **self.record_fields,
+            "review_submission": {"remote_sha": head},
+        }
+        Path(config["paths"]["status_file"]).write_text(json.dumps({"tasks": [record]}), encoding="utf-8")
+        request = supervisor.DeliveryRequest(
+            agent_id="claude",
+            provider="claude",
+            delivery_mode="claude",
+            message="wake",
+            task_id=self.TASK,
+            reason=supervisor.REASON_REVIEW_READY,
+            metadata={"task": record},
+        )
+        with (
+            mock.patch.object(supervisor, "materialize_worker_context_files", return_value=[]),
+            mock.patch.object(supervisor, "write_activity_log", side_effect=lambda _c, event: self.logs.append(event)),
+        ):
+            for round_number in (1, 2):
+                with self._recorded_all_opens() as (py_opened, os_opened):
+                    asked = worker_workspace.worker_workspace_lease_refusal(
+                        config, self.state, request, target_agent="Claude"
+                    )
+                    ok, message = supervisor.prepare_worker_workspace(
+                        config, self.state, request, queue_event_id="event", target_agent="Claude", base_cache={}
+                    )
+                self.assertIn(expect_refusal, asked or "", f"round {round_number}: {asked}")
+                self.assertNotIn(self.DISABLED_REFUSAL, asked or "", f"round {round_number}: {asked}")
+                self.assertFalse(ok, f"round {round_number}: {message}")
+                self.assertIn(expect_refusal, message or "", f"round {round_number}: {message}")
+                self.assertNotIn(self.DISABLED_REFUSAL, message or "", f"round {round_number}: {message}")
+                for token in (*forbidden_tokens, "sparse-checkout"):
+                    self.assertFalse(
+                        any(token in path for path in py_opened),
+                        f"round {round_number}: unexpected open() on {token!r}: {py_opened}",
+                    )
+                    self.assertFalse(
+                        any(token in path for path, _fd in os_opened),
+                        f"round {round_number}: unexpected os.open() on {token!r}: {os_opened}",
+                    )
+        self.assertEqual(self._registrations(self.BRANCH), [str(worktree)])
+        if check_retained:
+            self.assertEqual(self._retained(), [], "nothing was moved")
+        self.assertEqual(worktree.exists(), expected_worktree_exists)
+        self.assertNotIn("worker_worktree_rebuilt", [event.get("type") for event in self.logs])
+        self.assertEqual(self._out(worktree, "config", "--worktree", "core.sparseCheckout"), expected_sparse_flag)
+
+    def test_refuses_unsafe_sparse_pattern_file_without_reading_protected_body(self) -> None:
+        with self.subTest("sparse=false: symlink to protected body"):
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            secret = Path(self.tmp.name) / "tests" / "sources" / "secret_body.py"
+            secret.parent.mkdir(parents=True, exist_ok=True)
+            secret.write_text("SYNTHETIC_PROTECTED_SECRET\n", encoding="utf-8")
+            sparse = self._sparse_file(worktree)
+            sparse.unlink()
+            sparse.symlink_to(secret)
+            self._assert_refused_without_opening(worktree, head, (str(secret), "secret_body.py"))
+
+        with self.subTest("sparse=true: symlink to protected body"):
+            self.setUp()
+            worktree, head = self._pushed_cross_repo_checkout()
+            secret = Path(self.tmp.name) / "tests" / "sources" / "secret_body_true.py"
+            secret.parent.mkdir(parents=True, exist_ok=True)
+            secret.write_text("SYNTHETIC_PROTECTED_SECRET_TRUE\n", encoding="utf-8")
+            sparse = self._sparse_file(worktree)
+            sparse.unlink()
+            sparse.symlink_to(secret)
+            self._assert_refused_without_opening(
+                worktree, head, (str(secret), "secret_body_true.py"), expected_sparse_flag="true"
+            )
+
+        with self.subTest("sparse=false: dangling symlink to absent protected body"):
+            self.setUp()
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            absent = worktree / self.BODY
+            self.assertFalse(os.path.lexists(absent))
+            sparse = self._sparse_file(worktree)
+            sparse.unlink()
+            sparse.symlink_to(absent)
+            self._assert_refused_without_opening(worktree, head, (self.BODY,))
+
+        with self.subTest("sparse=false: info parent symlink"):
+            self.setUp()
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            redirect = Path(self.tmp.name) / "redirect-info"
+            redirect.mkdir()
+            (redirect / "sparse-checkout").write_text("SYNTHETIC_REDIRECT_BODY\n", encoding="utf-8")
+            info_dir = self._sparse_file(worktree).parent
+            shutil.rmtree(info_dir)
+            info_dir.symlink_to(redirect, target_is_directory=True)
+            self._assert_refused_without_opening(worktree, head, (str(redirect), "redirect-info"))
+
+        with self.subTest("sparse=false: hard link to protected body"):
+            self.setUp()
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            secret = Path(self.tmp.name) / "tests" / "sources" / "hardlink_body.py"
+            secret.parent.mkdir(parents=True, exist_ok=True)
+            secret.write_text("SYNTHETIC_HARDLINK_SECRET\n", encoding="utf-8")
+            sparse = self._sparse_file(worktree)
+            sparse.unlink()
+            os.link(secret, sparse)
+            self._assert_refused_without_opening(worktree, head, (str(secret), "hardlink_body.py"))
+
+        with self.subTest("sparse=false: FIFO"):
+            self.setUp()
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            sparse = self._sparse_file(worktree)
+            sparse.unlink()
+            os.mkfifo(sparse)
+            self._assert_refused_without_opening(worktree, head, ())
+
+        with self.subTest("sparse=false: interrupted aside checkout symlink to protected body"):
+            self.setUp()
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            secret = Path(self.tmp.name) / "tests" / "sources" / "aside_secret.py"
+            secret.parent.mkdir(parents=True, exist_ok=True)
+            secret.write_text("SYNTHETIC_ASIDE_SECRET\n", encoding="utf-8")
+            sparse = self._sparse_file(worktree)
+            sparse.unlink()
+            sparse.symlink_to(secret)
+            aside = worktree.with_name(f"{worktree.name}.retained_20261226T000000000000Z")
+            self._git(self.checkout, "worktree", "move", str(worktree), str(aside))
+            self._assert_refused_without_opening(
+                aside,
+                head,
+                (str(secret), "aside_secret.py"),
+                check_retained=False,
+                expected_worktree_exists=True,
+            )
+            self.assertFalse(worktree.exists())
+            self.assertEqual(self._out(aside, "symbolic-ref", "HEAD"), f"refs/heads/{self.BRANCH}")
+
     def test_interrupted_rebuild_on_disabled_sparse_cross_repo_checkout(self) -> None:
         with self.subTest("clean pushed recovers once"):
             worktree, head = self._pushed_cross_repo_checkout()
