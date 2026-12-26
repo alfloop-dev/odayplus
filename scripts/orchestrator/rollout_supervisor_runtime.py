@@ -29,7 +29,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Any
@@ -305,6 +305,8 @@ class WatchdogContext:
     env: dict[str, str]
     config: dict[str, Any]
     settings: dict[str, Any]
+    # Every supervisor this rollout had started: its runtime and restart attempt.
+    starts: list[tuple[Path, dict[str, Any]]] = field(default_factory=list)
 
 
 def load_status_config(status_root: Path, config_file: Path) -> dict[str, Any]:
@@ -525,32 +527,33 @@ def run_watchdog_and_prove(context: WatchdogContext, runtime: Path, code_sha: st
     failure = watchdog_decision_failure(decision)
     if failure:
         return failure
+    new_pid, attempt = decision["new_pid"], decision.get("attempt")
+    if new_pid is not None:
+        context.starts.append((runtime, attempt or {"new_pid": new_pid}))
     try:
-        return wait_for_loaded_runtime(context, runtime, code_sha, digest, decision["new_pid"])
+        return wait_for_loaded_runtime(context, runtime, code_sha, digest, new_pid)
     finally:
-        if decision["new_pid"] is not None:
-            settle_restart(context, runtime, decision)
-
-
-def settle_restart(context: WatchdogContext, runtime: Path, decision: dict[str, Any]) -> None:
-    """Charge a start to the shared restart budget only if its selection outlived it.
-
-    Otherwise whoever took over could be refused its own start for it. A version
-    from before the watchdog left this to the rollout has charged it already, and
-    names no ``attempt``; that charge is taken back in the same way.
-    """
-    attempt = decision.get("attempt")
-    with watchdog_judging_from(runtime):
-        try:
-            context.claim.require()
-            if attempt is not None:
+        # Charged only once it is settled: whoever takes over meanwhile finds the budget unspent.
+        context.claim.require()
+        if attempt is not None:
+            with watchdog_judging_from(runtime):
                 supervisor_watchdog.charge_restart(context.config, context.settings, attempt)
-                context.claim.require()
-        except SelectionLost:
-            supervisor_watchdog.refund_restart(
-                context.config, context.settings, attempt or {"new_pid": decision["new_pid"]},
-            )
-            raise
+
+
+def refund_starts(context: WatchdogContext) -> str:
+    """Take back every start of this rollout, once it is abandoned, from the restart state it shares.
+
+    Whoever selected something else could otherwise be refused its own start for
+    one of them. That includes a start that failed before the selection was lost,
+    and one charged by a version that does not leave the charge to the rollout.
+    """
+    try:
+        for runtime, start in context.starts:
+            with watchdog_judging_from(runtime):
+                supervisor_watchdog.refund_restart(context.config, context.settings, start)
+    except Exception as exc:
+        return f"; its starts may still count against the restart budget: {type(exc).__name__}: {exc}"
+    return ""
 
 
 def stop_supervisors(runtime: Path, confirm: Callable[[], None]) -> str | None:
@@ -1141,7 +1144,8 @@ def roll_out(args: argparse.Namespace) -> int:
     except SelectionLost as exc:
         # Whoever selected a runtime meanwhile also starts it; the one this
         # rollout replaced is as outdated by now as the one it wanted.
-        withdrawn = withdraw_runtime(claim)
+        refunded = refund_starts(watchdog_context)
+        withdrawn = withdraw_runtime(claim) + refunded
         if launcher_rewound and link.is_symlink() and snapshot_file(launcher) == launcher_before:
             # Every selection is served by the stable entry point, not by the one from before it.
             replace_file(launcher, status_launcher(link), 0o755)

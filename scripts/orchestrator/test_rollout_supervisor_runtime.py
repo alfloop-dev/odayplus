@@ -1697,14 +1697,17 @@ class ConcurrentSelectionRolloutTests(SwitchOrderHarness):
 
         That is every version up to this one: it stops what is selected,
         replaces the launcher and the link, and has a watchdog start the rest.
+        Here the link comes first, so that a rollout running beside this cannot
+        find its supervisor gone while the selection is still its own.
         Without ``stops`` it had read the link earlier and does not know what is
         selected now. ``moved`` allows for the link having been put back, ``reports``
         for a watchdog run already under way to record what it did.
         """
-        if stops and self.link.is_symlink():
-            self.assertNotIn(False, rollout.common.terminate_supervisor_processes(self.link.resolve()).values())
+        selected = self.link.resolve() if stops and self.link.is_symlink() else None
         self.launcher.write_text(f"writer of {runtime.name}\n")
         replace_link(self.link, runtime)
+        if selected is not None:
+            self.assertNotIn(False, rollout.common.terminate_supervisor_processes(selected).values())
         processes = [self.spawn_supervisor(runtime)] if starts else []
         # A scheduled run of the new selection is still busy, as in review round 48.
         busy = self.root / f"busy-{runtime.name}" / "supervisor_watchdog.py"
@@ -2014,6 +2017,8 @@ class ConcurrentSelectionRolloutTests(SwitchOrderHarness):
         for case, owner, name, source in (
             ("before the charge", rollout, "wait_for_loaded_runtime", current),
             ("while it is charged", rollout.supervisor_watchdog, "charge_restart", current),
+            # It was settled, whether proven or failed, and the rollout went on.
+            ("after the charge", rollout, "restart_with_watchdog", current),
             # A version from before this charges the start itself.
             ("already charged", rollout, "wait_for_loaded_runtime", current.replace(bound, "    bound = False\n")),
         ):
