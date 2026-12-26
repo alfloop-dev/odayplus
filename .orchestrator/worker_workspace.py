@@ -3981,6 +3981,10 @@ def _drift_rebuild_refusal(
         )
         if not verdict.ok:
             return DriftedCheckoutProof(f"rebuild_refused: {verdict.reason}: {verdict.detail}")
+    frozen_paths = target.protected_paths if target.frozen_base is not None else ()
+    body_refusal = protected_body_checkout_refusal(path, frozen_paths=frozen_paths)
+    if body_refusal is not None and body_refusal not in REBUILDABLE_SPARSE_REFUSALS:
+        return DriftedCheckoutProof(f"rebuild_refused: {body_refusal}")
     lease = ((state.get("worker_worktrees") or {}).get("leases") or {}).get(target.workspace_task_id)
     lease = lease if isinstance(lease, dict) else {}
     records = lease.get("materialized_file_metadata")
@@ -3996,7 +4000,7 @@ def _drift_rebuild_refusal(
         },
         generated={"AI_COLLABORATION_GUIDE.md": _generated_collaboration_guide({}).encode("utf-8")},
         protected_paths=target.protected_paths,
-        frozen_paths=target.protected_paths if target.frozen_base is not None else (),
+        frozen_paths=frozen_paths,
     )
     if proof.refusal or not proof.head:
         return DriftedCheckoutProof(proof.refusal or "rebuild_refused: unverifiable HEAD")

@@ -271,8 +271,9 @@ def install_protected_body_sparse(
 
 #: The sparse exclusion refusals a lease may answer by rebuilding the checkout
 #: (``drifted_checkout_loss_refusal``): the sparse patterns no longer equal the
-#: domain's, or sparse checkout itself was disabled, so nothing here can be
-#: trusted to keep a body out of the next read.
+#: domain's, or sparse checkout itself was disabled while all required sparse
+#: and worktree metadata remains readable, cone mode is off, and every
+#: protected body is still absent.
 SPARSE_PATTERN_DRIFT = "protected_body_not_excluded: sparse patterns differ from the protected body domain"
 SPARSE_CHECKOUT_DISABLED = "protected_body_not_excluded: sparse checkout is not enabled"
 REBUILDABLE_SPARSE_REFUSALS: frozenset[str] = frozenset({
@@ -299,7 +300,11 @@ def protected_body_checkout_refusal(
     skip-worktree and absent from disk.  Untracked names are listed without any
     exclude file, because status would open a ``.gitignore`` inside the domain;
     any untracked domain entry refuses, whatever its kind.  An unreadable
-    answer refuses; it is never read as "nothing there".
+    answer refuses; it is never read as "nothing there".  When
+    ``core.sparseCheckout`` is not ``true``, the remaining sparse metadata and
+    all protected-body checks still run so ``SPARSE_CHECKOUT_DISABLED`` is only
+    returned when cone mode is off, required metadata is readable, and every
+    protected body is absent.
 
     ``target`` is a commit about to be checked out or merged here.  Its domain
     entries, read from tree objects only, need the same exclusion already in
@@ -337,12 +342,12 @@ def protected_body_checkout_refusal(
         incoming = protected_body_tree_entries(root, target, prefixes, frozen_paths=frozen_paths)
         if incoming is None:
             return "unreadable_metadata: target tree"
+    sparse_disabled = False
     if indexed or tracked or incoming or require_sparse:
         sparse_enabled = _git_flag(root, "core.sparseCheckout")
         if sparse_enabled is None:
             return "unreadable_metadata: core.sparseCheckout"
-        if sparse_enabled != "true":
-            return SPARSE_CHECKOUT_DISABLED
+        sparse_disabled = sparse_enabled != "true"
         sparse_cone = _git_flag(root, "core.sparseCheckoutCone")
         if sparse_cone is None:
             return "unreadable_metadata: core.sparseCheckoutCone"
@@ -351,21 +356,32 @@ def protected_body_checkout_refusal(
         patterns = _sparse_patterns(root)
         if patterns is None:
             return "unreadable_metadata: sparse patterns"
-        if patterns != list(protected_body_sparse_patterns(prefixes, frozen_paths=frozen_paths)):
+        if not sparse_disabled and patterns != list(protected_body_sparse_patterns(prefixes, frozen_paths=frozen_paths)):
             return SPARSE_PATTERN_DRIFT
+    body_refusal: str | None = None
     for path in sorted(set(indexed) | set(tracked)):
         stages = indexed.get(path, [])
         if not stages:
-            return f"protected_body_drift: {path} is in HEAD but not in the index"
+            if body_refusal is None:
+                body_refusal = f"protected_body_drift: {path} is in HEAD but not in the index"
+            continue
         if len(stages) != 1 or stages[0][3] != "0":
-            return f"protected_body_drift: {path} is unmerged in the index"
+            if body_refusal is None:
+                body_refusal = f"protected_body_drift: {path} is unmerged in the index"
+            continue
         tag, mode, object_id, _stage = stages[0]
         if path not in tracked:
-            return f"protected_body_drift: {path} is in the index but not in HEAD"
+            if body_refusal is None:
+                body_refusal = f"protected_body_drift: {path} is in the index but not in HEAD"
+            continue
         if (mode, object_id) != tracked[path]:
-            return f"protected_body_drift: {path} differs between HEAD and the index"
+            if body_refusal is None:
+                body_refusal = f"protected_body_drift: {path} differs between HEAD and the index"
+            continue
         if tag != "S":
-            return f"protected_body_materialized: {path} is not skip-worktree ({tag})"
+            if body_refusal is None:
+                body_refusal = f"protected_body_materialized: {path} is not skip-worktree ({tag})"
+            continue
         for candidate in [*_ancestors(path), path]:
             try:
                 metadata = (root / candidate).lstat()
@@ -374,19 +390,30 @@ def protected_body_checkout_refusal(
             except OSError:
                 return f"unreadable_metadata: worktree {candidate}"
             if candidate == path:
-                return f"protected_body_present: {path}"
+                if body_refusal is None:
+                    body_refusal = f"protected_body_present: {path}"
+                break
             if stat.S_ISLNK(metadata.st_mode):
-                return f"protected_body_present: {candidate} is a symlink above {path}"
+                if body_refusal is None:
+                    body_refusal = f"protected_body_present: {candidate} is a symlink above {path}"
+                break
             if not stat.S_ISDIR(metadata.st_mode):
                 break
     # No --exclude-standard: Git then opens no .gitignore while it lists.
     untracked = _git_metadata(root, "ls-files", "-z", "--others")
-    if untracked is None or untracked.returncode != 0:
+    # Git only warns about a directory it cannot list, so stderr is an unread answer.
+    if untracked is None or untracked.returncode != 0 or untracked.stderr:
         return "unreadable_metadata: untracked entries"
-    for record in untracked.stdout.split(b"\0"):
-        path = os.fsdecode(record)
-        if record and in_protected_body_domain(path, prefixes, frozen_paths=frozen_paths):
-            return f"protected_body_present: {path} is untracked domain content"
+    if body_refusal is None:
+        for record in untracked.stdout.split(b"\0"):
+            path = os.fsdecode(record)
+            if record and in_protected_body_domain(path, prefixes, frozen_paths=frozen_paths):
+                body_refusal = f"protected_body_present: {path} is untracked domain content"
+                break
+    if body_refusal is not None:
+        return f"{SPARSE_CHECKOUT_DISABLED}; {body_refusal}" if sparse_disabled else body_refusal
+    if sparse_disabled:
+        return SPARSE_CHECKOUT_DISABLED
     return None
 
 

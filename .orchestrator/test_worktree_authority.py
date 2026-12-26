@@ -5302,17 +5302,34 @@ class CrossRepoSparseDisabledRecoveryTests(unittest.TestCase):
     def _disable_sparse(self, worktree: Path) -> None:
         standard = list(worktree_cleanliness.protected_body_sparse_patterns())
         self.assertEqual(self._sparse_file(worktree).read_text(encoding="utf-8").split(), standard)
-        self._git(worktree, "sparse-checkout", "disable")
+        self._git(worktree, "config", "--worktree", "core.sparseCheckout", "false")
         self.assertEqual(self._out(worktree, "config", "--worktree", "core.sparseCheckout"), "false")
-        self.assertTrue((worktree / self.BODY).is_file())
-        self.assertTrue((worktree / self.ASSET).is_file())
-        # Keep the index newer than working files, matching real post-checkout activity.
-        time.sleep(0.05)
-        self._git(worktree, "update-index", "--really-refresh")
+        self.assertEqual(self._out(worktree, "config", "--worktree", "core.sparseCheckoutCone"), "false")
+        self.assertEqual(self._sparse_file(worktree).read_text(encoding="utf-8").split(), standard)
+        self.assertFalse(os.path.lexists(worktree / self.BODY))
+        self.assertFalse(os.path.lexists(worktree / self.ASSET))
+        self.assertEqual(self._out(worktree, "ls-files", "-t", "--", self.BODY).split()[0], "S")
+        self.assertEqual(self._out(worktree, "ls-files", "-t", "--", self.ASSET).split()[0], "S")
         self.assertEqual(
             worktree_cleanliness.protected_body_checkout_refusal(worktree),
             self.DISABLED_REFUSAL,
         )
+
+    def _disable_sparse_and_materialize(self, worktree: Path) -> None:
+        standard = list(worktree_cleanliness.protected_body_sparse_patterns())
+        self.assertEqual(self._sparse_file(worktree).read_text(encoding="utf-8").split(), standard)
+        self._git(worktree, "sparse-checkout", "disable")
+        self.assertEqual(self._out(worktree, "config", "--worktree", "core.sparseCheckout"), "false")
+        self.assertTrue((worktree / self.BODY).is_file())
+        self.assertTrue((worktree / self.ASSET).is_file())
+        # Keep the index newer than working files so index-stat proof alone would accept them.
+        time.sleep(0.05)
+        self._git(worktree, "update-index", "--really-refresh")
+        refusal = worktree_cleanliness.protected_body_checkout_refusal(worktree)
+        self.assertIsNotNone(refusal)
+        self.assertIn(self.DISABLED_REFUSAL, refusal)
+        self.assertIn("protected_body_materialized", refusal)
+        self.assertNotIn(refusal, worktree_cleanliness.REBUILDABLE_SPARSE_REFUSALS)
 
     def _assert_rebuilt(self, worktree: Path, head: str) -> None:
         self.assertEqual(self._out(worktree, "symbolic-ref", "HEAD"), f"refs/heads/{self.BRANCH}")
@@ -5354,7 +5371,8 @@ class CrossRepoSparseDisabledRecoveryTests(unittest.TestCase):
         self.assertIsNone(worker_workspace._attached_branch(retained))
         self.assertEqual(self._out(retained, "rev-parse", "HEAD"), head)
         self.assertEqual(self._out(retained, "config", "--worktree", "core.sparseCheckout"), "false")
-        self.assertTrue((retained / self.BODY).is_file())
+        self.assertFalse(os.path.lexists(retained / self.BODY))
+        self.assertFalse(os.path.lexists(retained / self.ASSET))
         self.assertEqual(worktree_cleanliness.protected_body_sparse_patterns(), before_patterns)
         self.assertEqual(self._registrations(self.BRANCH), [str(worktree)])
 
@@ -5380,7 +5398,7 @@ class CrossRepoSparseDisabledRecoveryTests(unittest.TestCase):
         refusal: str,
         *,
         expect_disabled_prefix: bool = True,
-        expect_body_present: bool = True,
+        expect_body_present: bool = False,
         expected_body: str | None = None,
         expected_sparse_flag: str = "false",
         expected_branch: str | None = None,
@@ -5460,7 +5478,8 @@ class CrossRepoSparseDisabledRecoveryTests(unittest.TestCase):
         self.assertTrue(all(b"tests/sources" not in data for data in stdin), stdin)
         inside = [p for p in opened if p.startswith(f"{worktree}/") and not p.startswith(f"{worktree}/.git")]
         self.assertEqual(inside, [])
-        self.assertTrue((worktree / self.BODY).is_file())
+        self.assertFalse(os.path.lexists(worktree / self.BODY))
+        self.assertFalse(os.path.lexists(worktree / self.ASSET))
 
     def test_normal_multi_repo_dispatch_coexists_with_sparse_disabled_recovery(self) -> None:
         worktree, head = self._pushed_cross_repo_checkout()
@@ -5587,30 +5606,67 @@ class CrossRepoSparseDisabledRecoveryTests(unittest.TestCase):
                 self._assert_kept(worktree, head, expected)
 
     def test_refuses_protected_content_when_sparse_disabled(self) -> None:
-        with self.subTest("untracked domain entry"):
+        with self.subTest("materialized tracked domain body via git sparse-checkout disable"):
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse_and_materialize(worktree)
+            with (
+                mock.patch.object(worker_workspace, "_rebuild_drifted_worker_worktree") as mock_rebuild,
+                self._recorded_opens() as opened,
+            ):
+                self._assert_kept(worktree, head, "protected_body_materialized")
+                mock_rebuild.assert_not_called()
+            self.assertNotIn(str(worktree / self.BODY), opened)
+            self.assertNotIn(str(worktree / self.ASSET), opened)
+            self.assertEqual((worktree / self.BODY).read_text(encoding="utf-8"), self.body_text)
+
+        with self.subTest("recreated unmodified tracked domain body"):
+            self.setUp()
             worktree, head = self._pushed_cross_repo_checkout()
             self._disable_sparse(worktree)
-            extra = worktree / "tests" / "sources" / "extra.txt"
-            extra.write_text("protected extra\n", encoding="utf-8")
+            body_path = worktree / self.BODY
+            body_path.parent.mkdir(parents=True, exist_ok=True)
+            body_path.write_text(self.body_text, encoding="utf-8")
             with self._recorded_opens() as opened:
-                self._assert_kept(worktree, head, "untracked protected-domain entry tests/sources/extra.txt")
-            self.assertNotIn(str(extra), opened)
+                self._assert_kept(worktree, head, f"protected_body_present: {self.BODY}")
+            self.assertNotIn(str(body_path), opened)
+            self.assertEqual(body_path.read_text(encoding="utf-8"), self.body_text)
 
-        with self.subTest("modified tracked domain body unopened"):
+        with self.subTest("recreated modified tracked domain body unopened"):
             self.setUp()
             worktree, head = self._pushed_cross_repo_checkout()
             self._disable_sparse(worktree)
             edited = self.body_text + "edited\n"
-            (worktree / self.BODY).write_text(edited, encoding="utf-8")
+            body_path = worktree / self.BODY
+            body_path.parent.mkdir(parents=True, exist_ok=True)
+            body_path.write_text(edited, encoding="utf-8")
             with self._recorded_opens() as opened:
-                self._assert_kept(
-                    worktree,
-                    head,
-                    f"protected body {self.BODY} cannot be proven unchanged",
-                    expect_body_present=False,
-                )
-            self.assertNotIn(str(worktree / self.BODY), opened)
-            self.assertEqual((worktree / self.BODY).read_text(encoding="utf-8"), edited)
+                self._assert_kept(worktree, head, f"protected_body_present: {self.BODY}")
+            self.assertNotIn(str(body_path), opened)
+            self.assertEqual(body_path.read_text(encoding="utf-8"), edited)
+
+        with self.subTest("untracked domain entry"):
+            self.setUp()
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            extra = worktree / "tests" / "sources" / "extra.txt"
+            extra.parent.mkdir(parents=True, exist_ok=True)
+            extra.write_text("protected extra\n", encoding="utf-8")
+            with self._recorded_opens() as opened:
+                self._assert_kept(worktree, head, "untracked domain content")
+            self.assertNotIn(str(extra), opened)
+
+        with self.subTest("symlink ancestor above protected domain"):
+            self.setUp()
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            outside = Path(self.tmp.name) / "outside-domain"
+            outside.mkdir(exist_ok=True)
+            alias = worktree / "tests" / "sources"
+            alias.parent.mkdir(parents=True, exist_ok=True)
+            alias.symlink_to(outside, target_is_directory=True)
+            with self._recorded_opens() as opened:
+                self._assert_kept(worktree, head, "symlink above")
+            self.assertNotIn(str(alias), opened)
 
         with self.subTest("untracked task protected_paths entry unopened"):
             self.setUp()
@@ -5761,19 +5817,58 @@ class CrossRepoSparseDisabledRecoveryTests(unittest.TestCase):
                     expected_sparse_flag=None,
                 )
 
-        with self.subTest("cone mode"):
+        with self.subTest("unreadable core.sparseCheckoutCone flag"):
             self.setUp()
             worktree, head = self._pushed_cross_repo_checkout()
             self._disable_sparse(worktree)
-            self._git(worktree, "config", "--worktree", "core.sparseCheckout", "true")
+            real_flag = worktree_cleanliness._git_flag
+
+            def failing_cone(cwd: Path, flag: str, _real=real_flag) -> str | None:
+                return None if flag == "core.sparseCheckoutCone" else _real(cwd, flag)
+
+            with mock.patch.object(worktree_cleanliness, "_git_flag", side_effect=failing_cone):
+                self._assert_kept(
+                    worktree,
+                    head,
+                    "unreadable_metadata: core.sparseCheckoutCone",
+                    expect_disabled_prefix=False,
+                )
+
+        with self.subTest("cone mode with sparse disabled"):
+            self.setUp()
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
             self._git(worktree, "config", "--worktree", "core.sparseCheckoutCone", "true")
             self._assert_kept(
                 worktree,
                 head,
                 "protected_body_not_excluded: sparse checkout is in cone mode",
                 expect_disabled_prefix=False,
-                expected_sparse_flag="true",
             )
+
+        with self.subTest("invalid UTF-8 sparse patterns with sparse disabled"):
+            self.setUp()
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            self._sparse_file(worktree).write_bytes(b"\xff\xfe\n")
+            self._assert_kept(
+                worktree,
+                head,
+                "unreadable_metadata: sparse patterns",
+                expect_disabled_prefix=False,
+            )
+
+        with self.subTest("mocked unreadable sparse patterns with sparse disabled"):
+            self.setUp()
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            with mock.patch.object(worktree_cleanliness, "_sparse_patterns", return_value=None):
+                self._assert_kept(
+                    worktree,
+                    head,
+                    "unreadable_metadata: sparse patterns",
+                    expect_disabled_prefix=False,
+                )
 
         with self.subTest("unreadable index metadata"):
             self.setUp()
@@ -5793,7 +5888,12 @@ class CrossRepoSparseDisabledRecoveryTests(unittest.TestCase):
             (hidden / "secret.txt").write_text("hidden\n", encoding="utf-8")
             hidden.chmod(0)
             self.addCleanup(hidden.chmod, 0o700)
-            self._assert_kept(worktree, head, "unreadable_metadata: untracked entries")
+            self._assert_kept(
+                worktree,
+                head,
+                "unreadable_metadata: untracked entries",
+                expect_disabled_prefix=False,
+            )
 
     def test_interrupted_rebuild_on_disabled_sparse_cross_repo_checkout(self) -> None:
         with self.subTest("clean pushed recovers once"):
@@ -5813,6 +5913,8 @@ class CrossRepoSparseDisabledRecoveryTests(unittest.TestCase):
             self.assertIsNone(worker_workspace._attached_branch(aside))
             self.assertEqual(self._out(aside, "rev-parse", "HEAD"), head)
             self.assertEqual(self._out(aside, "config", "--worktree", "core.sparseCheckout"), "false")
+            self.assertFalse(os.path.lexists(aside / self.BODY))
+            self.assertFalse(os.path.lexists(aside / self.ASSET))
 
         with self.subTest("dirty interrupted aside checkout stays refused"):
             self.setUp()
@@ -5832,6 +5934,25 @@ class CrossRepoSparseDisabledRecoveryTests(unittest.TestCase):
             self.assertIn("untracked content wip.txt", message or "")
             self.assertFalse(worktree.exists())
             self.assertEqual((aside / "wip.txt").read_text(encoding="utf-8"), "unsaved\n")
+            self.assertEqual(self._out(aside, "symbolic-ref", "HEAD"), f"refs/heads/{self.BRANCH}")
+
+        with self.subTest("materialized interrupted aside checkout stays refused"):
+            self.setUp()
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse_and_materialize(worktree)
+            aside = worktree.with_name(f"{worktree.name}.retained_20261226T000000000000Z")
+            self._git(self.checkout, "worktree", "move", str(worktree), str(aside))
+
+            asked, ok, message = self._lease(
+                agent="Claude",
+                reason=supervisor.REASON_REVIEW_READY,
+                review_submission={"remote_sha": head},
+            )
+            self.assertIn("protected_body_materialized", asked or "")
+            self.assertFalse(ok)
+            self.assertIn("protected_body_materialized", message or "")
+            self.assertFalse(worktree.exists())
+            self.assertEqual((aside / self.BODY).read_text(encoding="utf-8"), self.body_text)
             self.assertEqual(self._out(aside, "symbolic-ref", "HEAD"), f"refs/heads/{self.BRANCH}")
 
 
