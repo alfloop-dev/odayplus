@@ -101,6 +101,51 @@ def point_link(link: Path, target: Path) -> None:
     os.replace(temporary, link)
 
 
+class SelectionLost(RuntimeError):
+    """Someone else selected a runtime since this rollout last read or wrote the link."""
+
+
+class SelectionClaim:
+    """The runtime selection this rollout read, and the only way it changes it.
+
+    ``rollout_turn`` keeps two rollouts of this version apart. An operator, or a
+    rollout of a version without that lock, can still replace the link at any
+    moment; the selection is then theirs. Nothing decided on the earlier one may
+    be carried out any more: not the stop, not the switch and not the recovery.
+    The link itself is compared, not only the runtime it names, so selecting the
+    same runtime again counts as a new selection.
+    """
+
+    def __init__(self, link: Path) -> None:
+        self.link = link
+        self.seen = self._read()
+
+    def _read(self) -> tuple[int, int, str] | None:
+        try:
+            entry = self.link.lstat()
+            return entry.st_ino, entry.st_mtime_ns, os.readlink(self.link)
+        except FileNotFoundError:
+            return None
+
+    def require(self) -> None:
+        found = self._read()
+        if found != self.seen:
+            raise SelectionLost(
+                f"{self.link} was changed by someone else: this rollout left it at "
+                f"{self.seen[2] if self.seen else 'none'}, it now names {found[2] if found else 'none'}"
+            )
+
+    def select(self, runtime: Path | None) -> None:
+        self.require()
+        if runtime is None:
+            self.link.unlink(missing_ok=True)
+        else:
+            point_link(self.link, runtime)
+        self.seen = self._read()
+        if (self.seen[2] if self.seen else None) != (str(runtime) if runtime else None):
+            raise SelectionLost(f"{self.link} was changed by someone else while it was being replaced")
+
+
 @dataclass(frozen=True)
 class FileSnapshot:
     exists: bool
@@ -212,13 +257,6 @@ def add_runtime_worktree(
     )
     if refusal:
         raise RuntimeError(f"runtime worktree materialized protected body domain: {refusal}")
-
-
-def restore_link(link: Path, previous: Path | None) -> None:
-    if previous is None:
-        link.unlink(missing_ok=True)
-    else:
-        point_link(link, previous)
 
 
 def watchdog_env(status_root: Path, config_file: Path) -> dict[str, str]:
@@ -534,7 +572,7 @@ def wait_for_one_shot_exit(runtime: Path) -> None:
         time.sleep(SWITCH_LOCK_RETRY_SECONDS)
 
 
-def retire_runtime_link(link: Path, runtime: Path) -> None:
+def retire_runtime_link(claim: SelectionClaim, runtime: Path) -> None:
     """Take the stable entry away and confirm that no one-shot run of ``runtime`` is left.
 
     Cron and the status launcher start runs through the link, so an exit seen
@@ -551,11 +589,11 @@ def retire_runtime_link(link: Path, runtime: Path) -> None:
     deadline = time.monotonic() + WATCHDOG_EXIT_TIMEOUT_SECONDS
     while True:
         wait_for_one_shot_exit(runtime)
-        link.unlink()
-        pids = one_shot_pids(runtime, link)
+        claim.select(None)
+        pids = one_shot_pids(runtime, claim.link)
         if not pids:
             return
-        point_link(link, runtime)
+        claim.select(runtime)
         if time.monotonic() >= deadline:
             raise RuntimeError(f"watchdog or status runs of {runtime} did not exit: {pids}")
 
@@ -622,6 +660,32 @@ def try_lock(handle: IO[str]) -> bool:
 
 
 @contextlib.contextmanager
+def rollout_turn(status_root: Path) -> Iterator[None]:
+    """Let one rollout of this installation run at a time, from its first reading to its recovery.
+
+    The singleton lock cannot do this: it has to be free while the selected
+    version starts, and a failed start is only rolled back after that. Another
+    rollout is refused rather than queued, because what it resolved and checked
+    would be out of date by its turn. The directory itself is locked, so
+    nothing is left behind.
+    """
+    try:
+        descriptor = os.open(status_root, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError as exc:
+        raise SystemExit(f"status root is not usable: {exc}") from exc
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit(
+                f"refusing rollout: another rollout of {status_root} is under way; nothing was changed"
+            ) from None
+        yield
+    finally:
+        os.close(descriptor)
+
+
+@contextlib.contextmanager
 def status_write_gate(status_root: Path) -> Iterator[Callable[[], None]]:
     """Yield the call that shuts out every canonical status transaction until exit.
 
@@ -645,7 +709,9 @@ def status_write_gate(status_root: Path) -> Iterator[Callable[[], None]]:
 
 
 @contextlib.contextmanager
-def switch_lock(config: dict[str, Any], stop_users: Callable[[], str | None]) -> Iterator[None]:
+def switch_lock(
+    config: dict[str, Any], claim: SelectionClaim, stop_users: Callable[[], str | None],
+) -> Iterator[None]:
     """Hold the supervisor singleton lock while the selection changes.
 
     It is the lock every supervisor version takes at startup and the one the
@@ -653,7 +719,7 @@ def switch_lock(config: dict[str, Any], stop_users: Callable[[], str | None]) ->
     cannot free it and so starts no version, and a version started any other
     way exits at once.  ``stop_users`` stops whichever version may hold it;
     it is repeated if a watchdog started that version again before the lock
-    was taken.
+    was taken. It only ever acts on the selection that ``claim`` still holds.
     """
     path = common.supervisor_lock_path(config)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -661,6 +727,7 @@ def switch_lock(config: dict[str, Any], stop_users: Callable[[], str | None]) ->
     try:
         deadline = time.monotonic() + SWITCH_LOCK_TIMEOUT_SECONDS
         while True:
+            claim.require()
             failure = stop_users()
             if failure:
                 raise RuntimeError(failure)
@@ -677,7 +744,7 @@ def switch_lock(config: dict[str, Any], stop_users: Callable[[], str | None]) ->
 def replace_selection(
     config: dict[str, Any],
     status_root: Path,
-    link: Path,
+    claim: SelectionClaim,
     outgoing: Path | None,
     *,
     stop_outgoing: Callable[[], str | None],
@@ -691,13 +758,15 @@ def replace_selection(
     stop any supervisor such a run still started, let the status transactions
     still open commit, and only then ``publish`` inside one status write lock.
     If any of it cannot be confirmed, ``keep`` puts the outgoing selection back.
+    If the selection is no longer the one ``claim`` holds, it is left as it is.
     Only after both locks are released can a version start, and only the
     selected one is reachable by then.
     """
-    with switch_lock(config, stop_outgoing), status_write_gate(status_root) as shut_out_status_writes:
+    with switch_lock(config, claim, stop_outgoing), status_write_gate(status_root) as shut_out_status_writes:
         try:
+            claim.require()
             if outgoing is not None:
-                retire_runtime_link(link, outgoing)
+                retire_runtime_link(claim, outgoing)
                 # A watchdog run that found the singleton free leaves a detached
                 # supervisor behind, which would take the lock once it is
                 # released. Nothing can start another one now; a child still
@@ -707,7 +776,10 @@ def replace_selection(
                 if failure:
                     raise RuntimeError(failure)
             shut_out_status_writes()
+            claim.require()
             publish()
+        except SelectionLost:
+            raise
         except BaseException:
             keep()
             raise
@@ -771,7 +843,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
+    if args.dry_run:
+        return roll_out(args)
+    with rollout_turn(args.status_root.expanduser().resolve()):
+        return roll_out(args)
 
+
+def roll_out(args: argparse.Namespace) -> int:
     source = args.source_root.resolve()
     # Do not resolve the link itself: resolving follows the current runtime and
     # would replace its directory path rather than the stable symlink.
@@ -814,7 +892,8 @@ def main(argv: list[str] | None = None) -> int:
     short = target_sha[:12]
     target = parent / f"oday-plus-supervisor-runtime-{short}"
     branch = f"runtime-live-{short}"
-    previous = link.resolve() if link.is_symlink() else None
+    claim = SelectionClaim(link)
+    previous = link.resolve() if claim.seen else None
     print(f"target={target} sha={target_sha} branch={branch}")
     print(f"previous={previous if previous else 'none'}")
     print(f"status_launcher={launcher} writer={link / 'scripts' / 'ai_status.py'}")
@@ -923,50 +1002,70 @@ def main(argv: list[str] | None = None) -> int:
             return f"previous service NOT started: {failure}" if failure else "previous service started"
 
     def restore_selection() -> None:
-        restore_link(link, previous)
+        claim.select(previous)
         restore_file(launcher, launcher_before)
 
     def select_target() -> None:
         # Install the stable entry point before changing the runtime symlink so
         # every status writer follows the same code plane.
+        claim.require()
         replace_file(launcher, status_launcher(link), 0o755)
-        point_link(link, target)
+        claim.select(target)
 
     def publish_target() -> None:
         require_settled_human_records(status_root)
         select_target()
 
+    failure: str | None = None
     try:
-        replace_selection(
-            config, status_root, link, previous if replaces else None,
-            stop_outgoing=stop_previous, publish=publish_target, keep=restore_selection,
-        )
-    except Exception as exc:
-        failure = f"switch raised {type(exc).__name__}: {exc}"
+        try:
+            replace_selection(
+                config, status_root, claim, previous if replaces else None,
+                stop_outgoing=stop_previous, publish=publish_target, keep=restore_selection,
+            )
+        except SelectionLost:
+            raise
+        except Exception as exc:
+            failure = f"switch raised {type(exc).__name__}: {exc}"
+            claim.require()
+            raise SystemExit(
+                f"supervisor switch failed: {failure}; previous runtime and status launcher kept; {start_previous()}"
+            ) from exc
+
+        claim.require()
+        failure = start_selected()
+        claim.require()
+        if failure is None:
+            print(f"rollout complete: {link} -> {target}")
+            return 0
+
+        # Only after the selected version is gone in the same way does the previous
+        # one become reachable again.
+        try:
+            replace_selection(
+                config, status_root, claim, target if previous != target else None,
+                stop_outgoing=stop_selected, publish=restore_selection, keep=select_target,
+            )
+        except SelectionLost:
+            raise
+        except Exception as exc:
+            claim.require()
+            raise SystemExit(
+                f"supervisor restart failed: {failure}; rollback NOT done, selected runtime left in place: "
+                f"{type(exc).__name__}: {exc}"
+            ) from exc
+        claim.require()
         raise SystemExit(
-            f"supervisor switch failed: {failure}; previous runtime and status launcher kept; {start_previous()}"
+            f"supervisor restart failed: {failure}; restored previous runtime and status launcher; {start_previous()}"
+        )
+    except SelectionLost as exc:
+        # Whoever selected a runtime meanwhile also starts it; the one this
+        # rollout replaced is as outdated by now as the one it wanted.
+        raise SystemExit(
+            f"supervisor rollout abandoned: {exc}; that selection was left as it is and nothing was started for it"
+            + (f"; before that: {failure}" if failure else "")
         ) from exc
 
-    failure = start_selected()
-    if failure is None:
-        print(f"rollout complete: {link} -> {target}")
-        return 0
-
-    # Only after the selected version is gone in the same way does the previous
-    # one become reachable again.
-    try:
-        replace_selection(
-            config, status_root, link, target if previous != target else None,
-            stop_outgoing=stop_selected, publish=restore_selection, keep=select_target,
-        )
-    except Exception as exc:
-        raise SystemExit(
-            f"supervisor restart failed: {failure}; rollback NOT done, selected runtime left in place: "
-            f"{type(exc).__name__}: {exc}"
-        ) from exc
-    raise SystemExit(
-        f"supervisor restart failed: {failure}; restored previous runtime and status launcher; {start_previous()}"
-    )
 
 if __name__ == "__main__":
     raise SystemExit(main())

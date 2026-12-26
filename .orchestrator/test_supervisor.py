@@ -19275,6 +19275,59 @@ class WorkerReassignmentTests(unittest.TestCase):
             self.assertIsNone(saved.get("helper_execution_lease"))
             self.assertEqual(saved["owner"], "Antigravity")
 
+    def test_cards_at_different_counts_share_a_board_and_each_round_hands_over_and_resumes_once(self) -> None:
+        """Whatever the count; a restart or a repeated decision adds neither a handover nor a dispatch."""
+        counts = {"EVENT-1": 1, "EVENT-5": 5, "EVENT-48": 48}
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            config, path, _state = self._enter_event_harness(stack, Path(directory))
+            board = json.loads(path.read_text())
+            (template,) = board["tasks"]
+            # Different owners, so that one lane being busy never explains a missing dispatch.
+            board["tasks"] = [
+                {**template, "id": task_id, "branch": f"task/{task_id}", "owner": owner, "review_reopen_count": count - 1}
+                for (task_id, count), owner in zip(counts.items(), ("Antigravity", "Codex", "Pi"), strict=True)
+            ]
+            path.write_text(json.dumps(board))
+            rounds = {}
+            for task_id, count in counts.items():
+                saved = self._native("Claude", "reopen", task_id, f"finding on {task_id}", "--reason=review_finding")
+                task = next(item for item in saved["tasks"] if item["id"] == task_id)
+                rounds[task_id] = task["review_reopen_history"][-1]
+                self.assertEqual(rounds[task_id]["count"], count)
+
+            def restarted_ticks() -> list[str]:
+                """Each tick by a Supervisor that has just started, with only the files to go by."""
+                for _ in range(3):
+                    self._tick(config, {"workers": {}, "queue": {"events": {}}}, times=1)
+                return [event["task_id"] for event in supervisor.load_event_queue(config)]
+
+            def handovers() -> list[tuple[str, str]]:
+                return sorted(
+                    (entry["task_id"], entry["event_id"])
+                    for entry in json.loads(path.read_text())["handoffs"] if entry["to"] == "Orchestrator"
+                )
+
+            once_each = sorted((task_id, event["event_id"]) for task_id, event in rounds.items())
+            self.assertEqual(restarted_ticks(), [])
+            self.assertEqual(handovers(), once_each)
+
+            decided: list[str] = []
+            for task_id, event in rounds.items():
+                decided.append(task_id)
+                decision = (
+                    "Orchestrator", "note", task_id, f"plan for {task_id}",
+                    f"--event-id={event['event_id']}", f"--event-version={event['event_version']}",
+                )
+                saved = self._native(*decision)
+                self.assertEqual(
+                    {task["id"]: task["status"] for task in saved["tasks"]},
+                    {other: "in_progress" if other in decided else "blocked" for other in counts},
+                )
+                self.assertEqual(restarted_ticks(), decided)
+                self._native(*decision)
+                self.assertEqual(restarted_ticks(), decided)
+                self.assertEqual(handovers(), once_each)
+
     def test_consecutive_orchestrator_decisions_without_tick_recover_once(self) -> None:
         """PR #1950 round-23 #1: deciding v1 then v2 with zero ticks between recovers once."""
         with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
