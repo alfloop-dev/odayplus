@@ -42,6 +42,14 @@ STAGING_TENANT_B = "00000000-0000-0000-0000-0000000000b2"
 APPROVED_BUCKET = "taiwan-snapshots"
 DRILL_ACTOR = "release-harness (ODP-INTAKE-RELEASE-001)"
 SHADOW_NOT_EXECUTED_TARGET = "production_shadow_window_7d_or_10k_rows"
+SHADOW_NOT_EXECUTED_ENTRY: dict[str, Any] = {
+    "target": SHADOW_NOT_EXECUTED_TARGET,
+    "reason": (
+        "Requires the live staging/production tenant window; drill volume "
+        "proves the measurement machinery and invariants only."
+    ),
+    "release_gate": True,
+}
 SHADOW_BLOCK_SIZE = 6
 SHADOW_ISOLATION_PROBE_COUNT = 3
 SHADOW_SOURCE_POLICY_PROBE_COUNT = 3
@@ -101,16 +109,27 @@ def _expected_shadow_unique_snapshots(volume: int) -> int:
 
 
 def _extract_not_executed_targets(source: Any) -> list[dict[str, Any]]:
-    if not isinstance(source, dict):
-        return []
-    raw_targets = source.get("not_executed_targets")
-    if not isinstance(raw_targets, list):
-        return []
-    return [
-        dict(entry)
-        for entry in raw_targets
-        if isinstance(entry, dict) and isinstance(entry.get("target"), str) and entry["target"]
-    ]
+    targets: list[dict[str, Any]] = []
+    seen_targets: set[str] = set()
+    has_shadow_window_gate = False
+    raw_targets = source.get("not_executed_targets") if isinstance(source, dict) else None
+    if isinstance(raw_targets, list):
+        for entry in raw_targets:
+            if not isinstance(entry, dict):
+                continue
+            target = entry.get("target")
+            if not isinstance(target, str) or not target:
+                continue
+            if target == SHADOW_NOT_EXECUTED_TARGET:
+                if entry.get("release_gate") is not True:
+                    continue
+                has_shadow_window_gate = True
+            if target not in seen_targets:
+                seen_targets.add(target)
+                targets.append(dict(entry))
+    if not has_shadow_window_gate:
+        targets.append(dict(SHADOW_NOT_EXECUTED_ENTRY))
+    return targets
 
 
 def _shadow_sample_spec(index: int) -> tuple[str, dict[str, Any]]:
@@ -1005,19 +1024,37 @@ def run_shadow_drill(config: ReleaseConfig, workdir: Path, *, volume: int = 24) 
             e for e in workflow.emitted_events if "promotion" in e["event_type"] or "candidate" in e["event_type"]
         ]
         promotions = len(promotion_events)
-        ambiguous_intake_ids = [
+        expected_ambiguous_intake_ids = [
             f"IN-SHADOW-{index:04d}"
             for index in range(volume)
-            if target_match_results.get(f"IN-SHADOW-{index:04d}") is not None
-            and target_match_results[f"IN-SHADOW-{index:04d}"].outcome == "POSSIBLE_MATCH"
+            if (index % SHADOW_BLOCK_SIZE) == SHADOW_BLOCK_SIZE - 1
         ]
+        expected_ambiguous_set = set(expected_ambiguous_intake_ids)
         events_by_intake: dict[str, list[dict[str, Any]]] = {}
         for event in workflow.emitted_events:
             events_by_intake.setdefault(event["intake_id"], []).append(event)
+        unexpected_possible_match_ids = sorted(
+            {
+                f"IN-SHADOW-{index:04d}"
+                for index in range(volume)
+                if f"IN-SHADOW-{index:04d}" not in expected_ambiguous_set
+                and (
+                    (
+                        target_match_results.get(f"IN-SHADOW-{index:04d}") is not None
+                        and target_match_results[f"IN-SHADOW-{index:04d}"].outcome == "POSSIBLE_MATCH"
+                    )
+                    or any(
+                        ev["event_type"] == "match.review_required.v1"
+                        for ev in events_by_intake.get(f"IN-SHADOW-{index:04d}", [])
+                    )
+                )
+            }
+        )
         auto_merged_intake_ids: set[str] = set()
         ambiguous_review_routed = 0
-        for intake_id in ambiguous_intake_ids:
+        for intake_id in expected_ambiguous_intake_ids:
             intake = workflow.repository.get_by_id(intake_id)
+            match_res = target_match_results.get(intake_id)
             events = events_by_intake.get(intake_id, [])
             saw_review_required = False
             review_has_candidates = False
@@ -1057,6 +1094,8 @@ def run_shadow_drill(config: ReleaseConfig, workdir: Path, *, volume: int = 24) 
             if (
                 intake is not None
                 and intake.stage == IntakeStage.NEEDS_REVIEW
+                and match_res is not None
+                and match_res.outcome == "POSSIBLE_MATCH"
                 and saw_review_required
                 and review_has_candidates
                 and not saw_decided_or_resolved
@@ -1068,7 +1107,7 @@ def run_shadow_drill(config: ReleaseConfig, workdir: Path, *, volume: int = 24) 
                 and (event.get("payload") or {}).get("outcome") == "AUTO_MERGE"
             ):
                 auto_merged_intake_ids.add(event["intake_id"])
-        ambiguous_group_count = len(ambiguous_intake_ids)
+        ambiguous_group_count = len(expected_ambiguous_intake_ids)
         auto_merges_count = len(auto_merged_intake_ids)
         if ambiguous_group_count == 0:
             auto_merges: int | None = None
@@ -1079,6 +1118,7 @@ def run_shadow_drill(config: ReleaseConfig, workdir: Path, *, volume: int = 24) 
             checks["ambiguous_auto_merges"] = (
                 auto_merges_count <= accept["ambiguous_auto_merges"]
                 and ambiguous_review_routed == ambiguous_group_count
+                and not unexpected_possible_match_ids
             )
         if volume == 0:
             promotions_metric: int | None = None
@@ -1141,6 +1181,7 @@ def run_shadow_drill(config: ReleaseConfig, workdir: Path, *, volume: int = 24) 
             "unmeasured_metrics": unmeasured_metrics,
             "duplicate_mismatches": duplicate_mismatches,
             "field_parity_mismatches": field_parity_mismatches,
+            "unexpected_possible_match_intakes": unexpected_possible_match_ids,
             "acceptance": accept,
             "checks": checks,
             "audit_chain_valid": bool(chain.ok),
@@ -1154,13 +1195,7 @@ def run_shadow_drill(config: ReleaseConfig, workdir: Path, *, volume: int = 24) 
                 "orphans": rec_orphans,
             },
             "p95_pipeline_seconds": latencies[p95_index] if latencies else None,
-            "not_executed_targets": [
-                {
-                    "target": SHADOW_NOT_EXECUTED_TARGET,
-                    "reason": "Requires the live staging/production tenant window; drill volume proves the measurement machinery and invariants only.",
-                    "release_gate": True,
-                }
-            ],
+            "not_executed_targets": [dict(SHADOW_NOT_EXECUTED_ENTRY)],
             "passed": bool(checks) and all(checks.values()) and not unmeasured_metrics,
         }
     finally:
@@ -1211,6 +1246,12 @@ def validate_shadow_drill_result(shadow_result: Any, config: ReleaseConfig) -> t
     )
     if not has_window_gate:
         errors.append(f"not_executed_targets must retain release gate {SHADOW_NOT_EXECUTED_TARGET!r}")
+
+    unexpected_possible_matches = shadow_result.get("unexpected_possible_match_intakes")
+    if not isinstance(unexpected_possible_matches, list) or unexpected_possible_matches:
+        errors.append(
+            f"unexpected_possible_match_intakes must be empty list, got {unexpected_possible_matches!r}"
+        )
 
     ambiguous_routed = shadow_result.get("ambiguous_groups_routed_to_review")
     if not _is_strict_int(ambiguous_routed) or ambiguous_routed < 1:

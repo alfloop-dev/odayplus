@@ -569,6 +569,93 @@ def test_shadow_drill_rejects_ambiguous_bypassed_as_new(
     assert errors
 
 
+@pytest.mark.parametrize("misclassified_outcome", ["EXACT_DUPLICATE", "REVISION", "NEW"])
+def test_shadow_drill_rejects_partial_matcher_misclassification_of_ambiguous_sample(
+    config, tmp_path: Path, monkeypatch, misclassified_outcome: str
+) -> None:
+    from modules.external_data.application import assisted_intake
+
+    original_match = assisted_intake.match_listing
+
+    def faulty_match(**kwargs):
+        if kwargs.get("canonical_url") == "https://591.com.tw/shadow-0002-ambig.html":
+            if misclassified_outcome in ("EXACT_DUPLICATE", "REVISION"):
+                return assisted_intake.MatchResult(
+                    outcome=misclassified_outcome,
+                    confidence=0.99,
+                    target_listing_id="L-SHADOW-0004",
+                    signals=(),
+                    summary=f"injected {misclassified_outcome}",
+                    candidate_listing_ids=("L-SHADOW-0004",),
+                )
+            return assisted_intake.MatchResult(
+                outcome="NEW",
+                confidence=0.1,
+                target_listing_id=None,
+                signals=(),
+                summary="injected NEW",
+                candidate_listing_ids=(),
+            )
+        return original_match(**kwargs)
+
+    monkeypatch.setattr(assisted_intake, "match_listing", faulty_match)
+    result = drills.run_shadow_drill(
+        config, tmp_path / f"partial-misclass-{misclassified_outcome}", volume=24
+    )
+    assert result["passed"] is False
+    assert result["checks"]["ambiguous_auto_merges"] is False
+    assert result["ambiguous_groups_routed_to_review"] == 3
+    expected_auto_merges = 1 if misclassified_outcome in ("EXACT_DUPLICATE", "REVISION") else 0
+    assert result["metrics"]["ambiguous_auto_merges"] == expected_auto_merges
+    assert result["metric_denominators"]["ambiguous_auto_merges"] == {
+        "numerator": expected_auto_merges,
+        "denominator": 4,
+        "routed_to_review": 3,
+        "measured": True,
+    }
+    ok, errors = drills.validate_shadow_drill_result(result, config)
+    assert ok is False
+    assert errors
+
+
+@pytest.mark.parametrize(
+    "volume,target_url,expected_intake_id",
+    [
+        (12, "https://591.com.tw/shadow-0002.html", "IN-SHADOW-0004"),
+        (7, "https://591.com.tw/shadow-0003.html", "IN-SHADOW-0006"),
+    ],
+)
+def test_shadow_drill_rejects_unexpected_possible_match_on_non_ambiguous_row(
+    config, tmp_path: Path, monkeypatch, volume: int, target_url: str, expected_intake_id: str
+) -> None:
+    from modules.external_data.application import assisted_intake
+
+    original_match = assisted_intake.match_listing
+
+    def faulty_match(**kwargs):
+        if kwargs.get("canonical_url") == target_url:
+            return assisted_intake.MatchResult(
+                outcome="POSSIBLE_MATCH",
+                confidence=0.65,
+                target_listing_id="L-SHADOW-0000",
+                signals=(),
+                summary="injected unexpected POSSIBLE_MATCH",
+                candidate_listing_ids=("L-SHADOW-0000",),
+            )
+        return original_match(**kwargs)
+
+    monkeypatch.setattr(assisted_intake, "match_listing", faulty_match)
+    result = drills.run_shadow_drill(
+        config, tmp_path / f"unexpected-pm-{expected_intake_id}", volume=volume
+    )
+    assert result["passed"] is False
+    assert result["checks"]["ambiguous_auto_merges"] is False
+    assert expected_intake_id in result["unexpected_possible_match_intakes"]
+    ok, errors = drills.validate_shadow_drill_result(result, config)
+    assert ok is False
+    assert errors
+
+
 @pytest.mark.parametrize("field,bad_value", [
     ("address", "新北市板橋區文化路99號"),
     ("rent", 99999.0),
@@ -1441,6 +1528,11 @@ def test_shadow_validation_rejects_legacy_stub_and_forged_receipts(
         assert canary["gate_facts"]["shadow_acceptance_met"] is False, label
         assert canary["passed"] is False, label
         assert canary["shadow_validation_errors"], label
+        assert any(
+            entry.get("target") == drills.SHADOW_NOT_EXECUTED_TARGET
+            and entry.get("release_gate") is True
+            for entry in canary["not_executed_targets"]
+        ), label
 
         prior = _prior_passing(passing_shadow)
         prior["shadow"] = candidate
@@ -1449,6 +1541,11 @@ def test_shadow_validation_rejects_legacy_stub_and_forged_receipts(
         assert "shadow" in cutover["failed_drills"], label
         assert cutover["passed"] is False, label
         assert cutover["cutover_authorized"] is False, label
+        assert any(
+            entry.get("target") == drills.SHADOW_NOT_EXECUTED_TARGET
+            and entry.get("release_gate") is True
+            for entry in cutover["not_executed_targets"]
+        ), label
 
 
 def test_run_cli_rejects_old_incomplete_and_malformed_shadow_receipts(
@@ -1471,21 +1568,43 @@ def test_run_cli_rejects_old_incomplete_and_malformed_shadow_receipts(
         "snapshot_reconciliation": {"reconciled": None, "missing": None, "corrupt": None, "orphans": None},
         "passed": True,
     }
+    tampered_gate = copy.deepcopy(old_receipt)
+    tampered_gate["not_executed_targets"] = [
+        {"target": drills.SHADOW_NOT_EXECUTED_TARGET, "release_gate": False}
+    ]
+    shadow_path = out_dir / "shadow.json"
     for label, raw in (
+        ("missing", None),
         ("old_format", json.dumps(old_receipt)),
         ("malformed_json", "{not-valid-json"),
         ("non_object", json.dumps([1, 2, 3])),
+        ("tampered_release_gate_false", json.dumps(tampered_gate)),
     ):
-        (out_dir / "shadow.json").write_text(raw, encoding="utf-8")
-        canary_rc = release_run.main(
-            ["--phase", "canary", "--output-dir", str(out_dir), "--work-dir", str(work_dir / label / "c")]
-        )
-        assert canary_rc == 1, label
-        cutover_rc = release_run.main(
-            ["--phase", "cutover", "--output-dir", str(out_dir), "--work-dir", str(work_dir / label / "k")]
-        )
-        assert cutover_rc == 1, label
-        capsys.readouterr()
+        if raw is None:
+            if shadow_path.exists():
+                shadow_path.unlink()
+        else:
+            shadow_path.write_text(raw, encoding="utf-8")
+
+        for phase, suffix, saved_name in (("canary", "c", "canary.json"), ("cutover", "k", "cutover.json")):
+            rc = release_run.main(
+                ["--phase", phase, "--output-dir", str(out_dir), "--work-dir", str(work_dir / label / suffix)]
+            )
+            captured = capsys.readouterr()
+            assert rc == 1, f"{label}/{phase}"
+            summary = json.loads(captured.out)
+            assert summary["passed"] is False, f"{label}/{phase}"
+            summary_targets = {entry["target"]: entry for entry in summary["not_executed_targets"]}
+            assert "live_staging_and_production_canary" in summary_targets, f"{label}/{phase}"
+            assert (
+                summary_targets[drills.SHADOW_NOT_EXECUTED_TARGET]["release_gate"] is True
+            ), f"{label}/{phase}"
+
+            saved = json.loads((out_dir / saved_name).read_text(encoding="utf-8"))
+            saved_targets = {entry["target"]: entry for entry in saved["not_executed_targets"]}
+            assert (
+                saved_targets[drills.SHADOW_NOT_EXECUTED_TARGET]["release_gate"] is True
+            ), f"{label}/{phase}"
 
 
 def test_run_cli_shadow_phase_preserves_surrogate_and_window_gate(
@@ -1539,6 +1658,8 @@ def test_run_cli_shadow_phase_preserves_surrogate_and_window_gate(
         "audit_rows_removed",
         "outbox_rows_removed",
         "snapshot_denom_contradicts_reconciliation",
+        "unexpected_possible_match_removed",
+        "unexpected_possible_match_non_empty",
     ],
 )
 def test_validate_shadow_drill_result_rejects_volume24_tampering(
@@ -1594,6 +1715,10 @@ def test_validate_shadow_drill_result_rejects_volume24_tampering(
         snap_denom = mutated["metric_denominators"]["snapshot_checksum_reconciliation_rate"]
         snap_denom["missing"] = 5
         snap_denom["corrupt"] = 3
+    elif case == "unexpected_possible_match_removed":
+        mutated.pop("unexpected_possible_match_intakes")
+    elif case == "unexpected_possible_match_non_empty":
+        mutated["unexpected_possible_match_intakes"] = ["IN-SHADOW-0004"]
 
     ok, errors = drills.validate_shadow_drill_result(mutated, config)
     assert ok is False, case

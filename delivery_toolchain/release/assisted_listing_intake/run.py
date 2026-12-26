@@ -425,9 +425,20 @@ def main(argv: list[str] | None = None) -> int:
             if not isinstance(entry, dict):
                 continue
             target = entry.get("target")
+            if (
+                target == drills.SHADOW_NOT_EXECUTED_TARGET
+                and entry.get("release_gate") is not True
+            ):
+                continue
             if isinstance(target, str) and target and target not in seen_targets:
                 seen_targets.add(target)
                 not_executed.append(entry)
+    if (
+        any(phase in results for phase in ("shadow", "canary", "cutover"))
+        and drills.SHADOW_NOT_EXECUTED_TARGET not in seen_targets
+    ):
+        seen_targets.add(drills.SHADOW_NOT_EXECUTED_TARGET)
+        not_executed.append(dict(drills.SHADOW_NOT_EXECUTED_ENTRY))
     summary = {
         "task": "ODP-INTAKE-RELEASE-001",
         "design_ref": "ODP-SD-INTAKE-001 v0.2.1",
