@@ -355,14 +355,15 @@ def create_canonical_identity_decisions_router(store) -> APIRouter:
 
     def context(request):
         principal = principal_from_headers(request.headers)
-        _concerns_verified_caller(request, principal, unauthenticated="AUTHENTICATION_REQUIRED",
-            unaudited="CANONICAL_IDENTITY_AUTH_AUDIT_UNAVAILABLE")
+        _concerns_verified_caller(request, principal, unauthenticated="AUTHENTICATION_REQUIRED")
         bundle = getattr(request.app.state, "persistence_bundle", None)
         if (bundle is None or getattr(bundle, "engine", None) is None
                 or getattr(bundle.engine, "dialect", None) != "postgresql"
                 or getattr(bundle, "assisted_intake_store", None) is not store
                 or getattr(store, "_engine", None) is not bundle.engine):
             raise HTTPException(503, "CANONICAL_IDENTITY_STORAGE_UNAVAILABLE")
+        if getattr(request.app.state, "audit_log", None) is None:
+            raise HTTPException(503, "CANONICAL_IDENTITY_AUTH_AUDIT_UNAVAILABLE")
         try:
             return principal, bundle.canonical_identity_decisions()
         except (ValueError, RuntimeError) as exc:

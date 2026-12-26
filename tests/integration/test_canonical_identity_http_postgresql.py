@@ -595,7 +595,7 @@ def recorded_access(canonical_graph, identity_api):
             return [(event.outcome, event.action, event.resource) for event in fresh]
 
         yield SimpleNamespace(since_last=since_last, open_transactions=audit.open_transactions,
-                              verify=reader.verify_chain)
+                              verify=reader.verify_chain, reader=reader)
 
 
 def _allowed(action, *resources):
@@ -898,8 +898,11 @@ def test_no_case_or_identity_entry_reveals_or_records_an_unverified_target(canon
     assert recorded_access.since_last() == [] and _state(canonical_graph) == before
 
 
-@pytest.mark.parametrize("store", ["rejecting", "missing"])
-@pytest.mark.parametrize("name", list(ENTRY_METHODS))
+@pytest.mark.parametrize("name,store", [
+    *[(name, "rejecting") for name in ENTRY_METHODS],
+    # The identity router also refuses to start without an audit log.
+    *[(name, "missing") for name in ENTRY_METHODS if name not in {"options", "case", "receipt", "create"}],
+])
 def test_no_case_or_identity_entry_answers_when_its_access_cannot_be_recorded(
     canonical_graph, every_entry, recorded_access, name, store,
 ):
@@ -938,3 +941,17 @@ def test_unlocked_receipt_answers_while_its_first_command_is_still_open(canonica
         assert response.status_code == 200 and response.json()["observation"] == "NOT_OBSERVED", response.text
         open_command.rollback()
     assert recorded_access.since_last() == [("allow", "view", f"intake/{intake}")]
+
+
+@pytest.mark.parametrize("name", list(ENTRY_METHODS))
+def test_a_case_or_identity_entry_that_loses_the_audit_chain_race_is_a_conflict(
+    canonical_graph, every_entry, recorded_access, name,
+):
+    from tests.integration.test_canonical_intakes_postgresql import LosesTheChainRace
+
+    case = every_entry
+    case.caller["principal"], before = case.as_owner_of(name), _state(canonical_graph)
+    case.client.app.state.audit_log = LosesTheChainRace(canonical_graph[0].engine, recorded_access.reader)
+    response = case.send(name)
+    assert (response.status_code, response.json()["detail"]) == (409, "CANONICAL_MATCH_CASE_CONCURRENT_CHANGE")
+    assert recorded_access.since_last() == [] and _state(canonical_graph) == before

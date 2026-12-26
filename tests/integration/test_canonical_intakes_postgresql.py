@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 
 from apps.api.app.routes import canonical_intakes
 from apps.api.app.routes.listings import create_assisted_intake_router
-from shared.audit import InMemoryAuditLog
+from shared.audit import AuditEvent, InMemoryAuditLog
 from shared.audit.errors import CanonicalAuditUnavailable
 from shared.auth import Principal, Role, Scope
 from shared.domain.events import validate_event
@@ -2926,6 +2926,19 @@ class RejectsAccessRecords(DurableAuditLog):
         self._engine.query_one("SELECT 1 / 0")
 
 
+class LosesTheChainRace(DurableAuditLog):
+    """Another API instance appends to the chain after the request took its snapshot."""
+
+    def __init__(self, engine, other):
+        super().__init__(engine)
+        self.other = other
+
+    def record(self, event):
+        self.other.record(AuditEvent("synthetic.concurrent", "synthetic-other-instance", "append", "synthetic", "allow",
+                                     "synthetic-concurrent-append"))
+        return super().record(event)
+
+
 def chain_is_free_while_waiting_for(database, table, key, value, send):
     """Hold one row, send a request that needs it, and report whether it already holds the audit chain.
 
@@ -3314,12 +3327,11 @@ def test_foreign_caller_is_refused_and_recorded_in_its_own_verified_tenant(audit
     assert audited_reads.ids["tenant"] not in json.dumps(denial.to_dict())
 
 
-@pytest.mark.parametrize("store", ["rejecting", "missing"])
 @pytest.mark.parametrize("name", [*[name for name in CANONICAL_READS if name != "parser-fields"], "submit"])
 def test_canonical_request_whose_access_cannot_be_recorded_is_unavailable(
-    canonical_graph, native_api, audited_reads, audited_commands, name, store,
+    canonical_graph, native_api, audited_reads, audited_commands, name,
 ):
-    native_api[0].app.state.audit_log = RejectsAccessRecords(audited_reads.graph.engine) if store == "rejecting" else None
+    native_api[0].app.state.audit_log = RejectsAccessRecords(audited_reads.graph.engine)
     before = _business(canonical_graph)
     response = audited_reads.read(name) if name in CANONICAL_READS else audited_commands(name)
     assert (response.status_code, response.json()["detail"]) == (503, "CANONICAL_AUDIT_UNAVAILABLE")
@@ -3358,3 +3370,20 @@ def test_cancellation_waiting_for_its_intake_does_not_hold_the_audit_chain(canon
     free, response = chain_is_free_while_waiting_for(canonical_graph[3], "intake.intakes", "intake_id",
         audited_reads.intake_id, lambda: audited_commands("cancel"))
     assert free and response.status_code == 409, response.text
+
+
+@pytest.mark.parametrize("name", ["detail", "history", "submission-receipt", "submit"])
+def test_canonical_request_that_loses_the_chain_race_is_a_repeatable_conflict(
+    canonical_graph, native_api, audited_reads, audited_commands, name,
+):
+    state, original = native_api[0].app.state, audited_reads.audit_log
+    state.audit_log = LosesTheChainRace(audited_reads.graph.engine, audited_reads.admin_audit)
+    before = _business(canonical_graph)
+    send = audited_reads.read if name in CANONICAL_READS else audited_commands
+    lost = send(name)
+    assert lost.status_code == 409, lost.text
+    assert not audited_reads.recorded("allow") and not audited_reads.recorded()
+    assert _business(canonical_graph) == before
+    state.audit_log = original
+    assert send(name).status_code == (200 if name in CANONICAL_READS else 201)
+    assert audited_reads.verify().ok

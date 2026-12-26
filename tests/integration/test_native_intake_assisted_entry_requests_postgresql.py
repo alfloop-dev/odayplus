@@ -846,7 +846,7 @@ def native_command(assisted, request):
             return [event for event in reader.list_events(correlation_id=_ACCESS_ID)
                     if event.event_type == "security.authorization"]
 
-        yield SimpleNamespace(name=name, ids=ids, caller=caller, client=client, graph=graph, database=database,
+        yield SimpleNamespace(name=name, ids=ids, other_audit=reader, caller=caller, client=client, graph=graph, database=database,
             intake=f'intake/{result["intake_id"]}', version=result["version"], audit=audit, records=records,
             send=lambda **options: _send(assisted, name, target, **options),
             state=lambda: snapshot(assisted), verify=reader.verify_chain)
@@ -954,3 +954,17 @@ def test_a_command_waiting_for_its_intake_does_not_hold_the_audit_chain(native_c
         "intake_id", case.intake.split("/")[1], case.send)
     # The wait can exhaust the 750 ms command budget; that is a conflict, never a deadlock.
     assert free and response.status_code in {200, 202, 409}, response.text
+
+
+@every_command
+def test_a_command_that_loses_the_audit_chain_race_can_be_sent_again(native_command):
+    from tests.integration.test_canonical_intakes_postgresql import LosesTheChainRace
+
+    case, before = native_command, native_command.state()
+    case.client.app.state.audit_log = LosesTheChainRace(case.graph.engine, case.other_audit)
+    lost = case.send()
+    assert lost.status_code == 409, lost.text
+    assert case.records() == [] and case.state() == before
+    case.client.app.state.audit_log = case.audit
+    assert case.send().status_code in {200, 202}
+    assert len(case.records()) == 1 and case.verify().ok

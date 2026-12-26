@@ -120,18 +120,18 @@ def _recorded_access(request: Request):
         try:
             yield
         except HTTPException as exc:
-            principal = request.state.canonical_principal
+            principal, client = request.state.canonical_principal, getattr(request, "client", None)
             if exc.status_code in {401, 403} and not audit.denials and principal is not None:
                 audit.record(intake_access_denial(principal if principal.authenticated else ANONYMOUS,
                     Action.VIEW if request.method == "GET" else Action.UPDATE,
                     request.state.canonical_target, reason=str(exc.detail),
                     correlation_id=request.headers.get("x-correlation-id"),
-                    source_ip=request.client.host if request.client else None))
+                    source_ip=client.host if client else None))
             raise
 
 
-def _concerns_verified_caller(request: Request, principal, *, unauthenticated: str = "principal not authenticated",
-                              unaudited: str = "CANONICAL_AUDIT_UNAVAILABLE") -> None:
+def _concerns_verified_caller(request: Request, principal, *,
+                              unauthenticated: str = "principal not authenticated") -> None:
     """Check the caller, then name the resource of the path for a later refusal."""
     request.state.canonical_principal = principal
     if not principal.authenticated:
@@ -140,8 +140,6 @@ def _concerns_verified_caller(request: Request, principal, *, unauthenticated: s
     key = next((name for name in ("intake_id", "decision_id", "match_case_id") if name in request.path_params), None)
     if key is not None:
         request.state.canonical_target = {key: str(request.path_params[key]), "tenant_id": principal.tenant_id}
-    if getattr(request.app.state, "audit_log", None) is None:
-        raise HTTPException(503, unaudited)
 
 
 def _case_parent(repo, tenant: str, intake_id: str, *, command: bool = False) -> dict:
