@@ -1,0 +1,1209 @@
+"""Restore and reread SIMULATED orders through the real CLI, store and views.
+
+Runs against the tree the workflow builds: this branch overlaid with dev code
+(see "Use dev data-platform code" in seed-dev-orders-reread.yml) plus dev's
+tests/conftest.py and tests/integration/test_order_run_settlement.py, whose
+simulated plane is reused. An isolated PostgreSQL holds the real schema and
+views; a small in-memory collection stands in for the sample Mongo.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import itertools
+import json
+import signal
+import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+from apps.data_platform.contracts import BackfillWindow
+from apps.data_platform.source import MongoSource
+from product_ops.data_platform import backfill
+from tests.integration import test_order_run_settlement as settlement
+from tests.integration.test_order_run_settlement import (
+    FAILED,
+    LEGACY,
+    _at,
+    _failed_reconciliation,
+    _running,
+    _window,
+)
+
+ROOT = Path(__file__).resolve().parents[2]
+DRIVER = ROOT / ".github/scripts/seed_dev_orders_reread_driver.py"
+WORKFLOW = ROOT / ".github/workflows/seed-dev-orders-reread.yml"
+PLACE = "ODP-DEMO-SITESCORE-001-STORE-001"
+SECRET = "SIMULATED p@ss"
+RAW_DB_URL = "postgresql://simulated:SIMULATED%20p%40ss@10.0.0.9/oday"
+APPROVAL = {
+    "SETTLEMENT_APPROVED_BY": "approver",
+    "SETTLEMENT_APPROVED_AT": "2026-01-01T10:00:00+08:00",
+    "SETTLEMENT_REASON": "SIMULATED: this run can never succeed",
+    "SETTLEMENT_EVIDENCE": "https://example.invalid/approvals/1",
+    "SETTLEMENT_RECORDED_BY": "operator",
+}
+
+
+class _Session:
+    def __init__(self, orders: _Orders) -> None:
+        self.orders = orders
+
+    def __enter__(self) -> _Session:
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        return None
+
+    def with_transaction(self, callback: Any) -> None:
+        before = dict(self.orders.documents)
+        try:
+            callback(self)
+        except BaseException:
+            self.orders.documents = before
+            raise
+
+
+class _Orders(settlement._Orders):
+    """Adds what the restore and the row count use."""
+
+    def find(self, query: dict[str, Any], *args: Any, **kwargs: Any) -> Any:
+        if "_id" not in query:
+            return super().find(query, *args, **kwargs)
+        self._rows = [dict(self.documents[key]) for key in query["_id"]["$in"] if key in self.documents]
+        return self
+
+    def count_documents(self, query: dict[str, Any]) -> int:
+        return len(list(self.find(query)))
+
+    def insert_many(self, documents: list[dict[str, Any]], *, ordered: bool, session: Any) -> None:
+        for document in documents:
+            if document["_id"] in self.documents:
+                raise RuntimeError(f"duplicate key {document['_id']}")
+            self.documents[document["_id"]] = dict(document)
+
+
+class _Database(dict):
+    @property
+    def client(self) -> Any:
+        return self
+
+    def start_session(self) -> _Session:
+        return _Session(self["orders"])
+
+
+class _RawLoader(settlement._RawLoader):
+    """Keeps the stored document, and can fail in the middle of a run."""
+
+    failure: BaseException | None = None
+
+    def load(self, source_kind: Any, envelopes: Any) -> Any:
+        if self.failure is not None:
+            raise self.failure
+        result = super().load(source_kind, envelopes)
+        with self._connect() as connection:
+            for envelope in envelopes:
+                connection.execute(
+                    "UPDATE fongniao_raw.raw_orders SET source_document = %s::jsonb "
+                    "WHERE source_snapshot_id = %s",
+                    (json.dumps(envelope.source_document), envelope.source_snapshot_id),
+                )
+        return result
+
+
+@pytest.fixture
+def driver(monkeypatch) -> Any:
+    spec = importlib.util.spec_from_file_location("seed_dev_orders_reread_driver", DRIVER)
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    spec.loader.exec_module(module)
+    for name in (*APPROVAL, "CONFIRM", "FROM_STEP", "TO_STEP", "RECOVER_RUN_ID", "OPERATION"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("RAW_DB_URL", RAW_DB_URL)
+    monkeypatch.setenv("GITHUB_RUN_ID", "1")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "example/simulated")
+    handlers = {name: signal.getsignal(name) for name in (signal.SIGINT, signal.SIGTERM)}
+    yield module
+    for name, handler in handlers.items():
+        signal.signal(name, handler)
+
+
+class Dev:
+    """A small dev: two legacy runs, one projected failure and a four-step plan."""
+
+    def __init__(self, driver: Any, database: Any, monkeypatch: Any, evidence: Path) -> None:
+        monkeypatch.setattr(settlement, "MERCHANT", driver.MERCHANT)
+        monkeypatch.setattr(settlement, "PLACE", PLACE)
+        monkeypatch.setattr(settlement, "_Orders", _Orders)
+        monkeypatch.setattr(settlement, "_RawLoader", _RawLoader)
+        monkeypatch.setattr(settlement, "CORE_SCHEMA", settlement.CORE_SCHEMA + (
+            "ALTER TABLE fongniao_raw.raw_orders ADD COLUMN source_document JSONB;"
+        ))
+        self.driver, self.monkeypatch, self.evidence = driver, monkeypatch, evidence
+        self.plane = plane = settlement.Plane(database, monkeypatch)
+        self.source = MongoSource(plane.config, database=_Database(orders=plane.orders))
+        self.active: dict[str, list[dict[str, Any]]] = {}
+        self.tags: list[str] = []
+        self.ids = [self._order(offset) for offset in range(12)]
+        self.first = plane.historical_run(_window(0, 3), days_ago=12, **LEGACY)
+        self.failed = plane.historical_run(_window(4, 8), days_ago=10, limit=3, **FAILED)
+        self.last = plane.historical_run(_window(8, 11), days_ago=9, **LEGACY)
+        self.deleted = self.ids[5:7]
+        for name, value in {
+            "PROJECTED_RUN": self.failed, "PROJECTED_RECORDS": 3, "STRANDED_RUNS": (self.failed,),
+            "EVIDENCE_DIR": evidence, "_configure": lambda: None, "_connect": plane.connect,
+            "_source": lambda: self.source, "_github": self.github,
+        }.items():
+            monkeypatch.setattr(driver, name, value)
+
+        def step(number: int, kind: str, first: int, end: int, settles: str) -> dict[str, Any]:
+            return {"step": number, "kind": kind, "start": str(_at(first).date()),
+                    "end": str(_at(end).date()), "settles": [settles]}
+
+        self.publish("reread-plan.json", {
+            "steps": [
+                step(1, "reread", 0, 4, "2026-01-01__2026-01-04"),
+                step(2, "approved_settlement", 4, 8, self.failed),
+                step(3, "reread", 8, 12, "2026-01-09__2026-01-12"),
+            ],
+            "day_proofs": [{"kind": "daily_proof", "start": "2026-01-09T16:00:00Z",
+                            "end": "2026-01-11T16:00:00Z"}],
+        })
+        self.publish("d665-orders-missing-from-source.json",
+                     {"run_id": self.failed, "source_ids": self.deleted})
+
+    def _order(self, offset: int, number: int = 1) -> str:
+        order = f"{PLACE}-ORD-{_at(offset):%Y%m%d}-{number}"
+        self.plane.orders.documents[order] = {
+            "_id": order, "id": order, "orderId": order, "merchant": {"_id": self.driver.MERCHANT},
+            "place": {"_id": PLACE}, "state": "TRADE_SUCCESS", "amount": 100.0 + offset / 4,
+            "currency": "TWD", "payment": {"payGateway": "linepay", "currency": "TWD"},
+            "createdAt": _at(offset, 2), "updatedAt": _at(offset, 3),
+        }
+        return order
+
+    def publish(self, name: str, document: dict[str, Any]) -> None:
+        payload = json.dumps(document).encode()
+        (self.evidence / name).write_bytes(payload)
+        self.monkeypatch.setitem(self.driver.PINNED, name, hashlib.sha256(payload).hexdigest())
+
+    def github(self, path: str) -> Any:
+        if path.startswith("git/"):
+            return [{"ref": f"refs/tags/{tag}"} for tag in self.tags]
+        return {"workflow_runs": self.active.get(path.split("/")[2], [])}
+
+    def delete_source(self) -> None:
+        for order in self.deleted:
+            del self.plane.orders.documents[order]
+
+    def runs(self) -> list[tuple[Any, ...]]:
+        return self.plane.sql(
+            "SELECT run_id::text, status FROM data_plane.ingestion_runs ORDER BY started_at"
+        )
+
+    def operate(self, operation: str, capsys: Any, scope: str = "", **inputs: str) -> tuple[int, str]:
+        first, _, last = scope.partition("-")
+        confirm = f"WRITE-DEV-SIMULATED-ORDERS {operation} {scope}".strip()
+        values = APPROVAL | {"CONFIRM": confirm, "FROM_STEP": first, "TO_STEP": last} | inputs
+        return invoke(self.driver, self.monkeypatch, capsys, operation, values)
+
+
+def invoke(
+    driver: Any, monkeypatch: Any, capsys: Any, operation: str, values: dict[str, str]
+) -> tuple[int, str]:
+    capsys.readouterr()
+    with monkeypatch.context() as patch:
+        for name, value in ({"OPERATION": operation, "RECOVER_RUN_ID": ""} | values).items():
+            patch.setenv(name, value)
+        patch.setattr(sys, "stdout", sys.stdout)
+        patch.setattr(sys, "stderr", sys.stderr)
+        code = driver.main()
+    captured = capsys.readouterr()
+    return code, captured.out + captured.err
+
+
+@pytest.fixture
+def dev(driver, intake_blank_db, monkeypatch, tmp_path) -> Dev:
+    return Dev(driver, intake_blank_db, monkeypatch, tmp_path)
+
+
+# ------------------------------------------------------------------------ restore
+
+
+def test_restore_inserts_exactly_the_deleted_orders_once(dev: Dev, capsys) -> None:
+    complete = dict(dev.plane.orders.documents)
+    dev.delete_source()
+    remaining = dict(dev.plane.orders.documents)
+    code, output = dev.operate("check", capsys)
+    assert code == 0 and "source orders to restore" in output
+    assert dev.plane.orders.documents == remaining
+
+    before = dev.runs(), dev.plane.clocks(), dev.plane.lineage()
+    code, output = dev.operate("restore", capsys)
+    assert code == 0, output
+    assert "restored 2 orders and read them back" in output
+    approval = json.loads(output.split("APPROVAL ", 1)[1].splitlines()[0])
+    assert approval == {"confirm": "WRITE-DEV-SIMULATED-ORDERS restore"} | {
+        name.removeprefix("SETTLEMENT_").lower(): value for name, value in APPROVAL.items()
+    }
+    assert dev.plane.orders.documents == complete
+    assert isinstance(dev.plane.orders.documents[dev.deleted[0]]["createdAt"], datetime)
+    assert (dev.runs(), dev.plane.clocks(), dev.plane.lineage()) == before
+    for part in ("unsettled", "original_runs", "order_clocks", "approvals"):
+        assert f"SECTION6 before restore {part}" in output
+        assert f"SECTION6 after restore {part}" in output
+
+    code, output = dev.operate("restore", capsys)
+    assert code == 0 and "already restored; nothing written" in output
+    assert dev.plane.orders.documents == complete
+
+
+def test_restore_writes_nothing_when_any_precondition_differs(dev: Dev, capsys) -> None:
+    dev.delete_source()
+    remaining = dict(dev.plane.orders.documents)
+
+    def refused(message: str) -> None:
+        code, output = dev.operate("restore", capsys)
+        assert code == 1 and message in output, output
+        assert dev.plane.orders.documents == remaining
+
+    # One more order of the run is gone than was reviewed, then one fewer.
+    extra = remaining.pop(dev.ids[4])
+    del dev.plane.orders.documents[dev.ids[4]]
+    refused("not the reviewed list: 3 missing")
+    remaining[dev.ids[4]] = dev.plane.orders.documents[dev.ids[4]] = extra
+    dev.publish("d665-orders-missing-from-source.json",
+                {"run_id": dev.failed, "source_ids": [*dev.deleted, dev.ids[9]]})
+    refused("not the reviewed list: 2 missing")
+    dev.publish("d665-orders-missing-from-source.json",
+                {"run_id": dev.failed, "source_ids": dev.deleted})
+    (dev.evidence / "d665-orders-missing-from-source.json").write_text("{}")
+    refused("not the reviewed version")
+    dev.publish("d665-orders-missing-from-source.json",
+                {"run_id": dev.failed, "source_ids": dev.deleted})
+
+    # One of the two stored documents no longer reproduces its content hash.
+    change = (
+        "UPDATE fongniao_raw.raw_orders SET source_document = "
+        "jsonb_set(source_document, %s::text[], %s::jsonb) WHERE source_document->>'_id' = %s"
+    )
+    dev.plane.sql(change, ["amount"], "1", dev.deleted[1])
+    refused("does not reproduce its recorded content_sha256")
+    dev.plane.sql(change, ["merchant", "_id"], '"ODP-DEMO-FONGNIAO-001"', dev.deleted[1])
+    refused("does not belong to the simulated merchant")
+    # An order still present in the source has other content than the run read.
+    kept = dev.plane.orders.documents[dev.ids[4]]
+    remaining[dev.ids[4]] = dev.plane.orders.documents[dev.ids[4]] = kept | {"amount": 1.0}
+    dev.plane.sql(change, ["merchant", "_id"], json.dumps(dev.driver.MERCHANT), dev.deleted[1])
+    dev.plane.sql(change, ["amount"], "101.5", dev.deleted[1])
+    refused("source orders differ from the run")
+
+
+# ------------------------------------------------------------------------- reread
+
+
+def test_plan_runs_in_order_resumes_and_skips_completed_steps(dev: Dev, capsys) -> None:
+    plane = dev.plane
+    original, clocks = plane.runs(dev.failed), plane.clocks()
+    assert plane.unsettled() == {dev.first, dev.failed, dev.last}
+    code, output = dev.operate("reread", capsys, "2-3")
+    assert code == 1 and "start at step 1" in output
+
+    dev.delete_source()
+    code, output = dev.operate("reread", capsys, "1-3")
+    assert code == 1 and "restore the deleted source orders first" in output
+    assert plane.unsettled() == {dev.failed, dev.last}  # step 1 done, step 2 never started
+    assert dev.operate("restore", capsys)[0] == 0
+
+    code, output = dev.operate("reread", capsys, "1-2")
+    assert code == 0, output
+    assert 'SKIP step 1 {"reason": "already complete"}' in output
+    assert "START step 1" not in output and "DONE step 2" in output
+    assert plane.unsettled() == {dev.last}
+    assert plane.approvals() == [(dev.failed,)]
+
+    code, output = dev.operate("reread", capsys, "3-4")
+    assert code == 0, output
+    assert output.index("DONE step 3") < output.index("START step 4")
+    assert "GEOGRAPHIC DAYS" in output
+    assert plane.unsettled() == set()
+    # Taipei business days, never the UTC day windows that share a legacy label.
+    assert plane.sql(
+        "SELECT partition_key, window_start FROM data_plane.ingestion_runs "
+        "WHERE partition_key LIKE '%%@%%' ORDER BY 1", *(),
+    ) == [(f"2026-01-{day}@Asia/Taipei", datetime(2026, 1, day - 1, 16, tzinfo=UTC))
+          for day in (10, 11)]
+    assert plane.runs(dev.failed) == original
+    assert {key: value for key, value in plane.clocks().items() if key in clocks} == clocks
+
+    finished = dev.runs()
+    code, output = dev.operate("reread", capsys, "1-4")
+    assert code == 0 and "START" not in output
+    assert dev.runs() == finished
+    code, output = dev.operate("check", capsys)
+    assert code == 0 and '"complete": [1, 2, 3, 4], "next_step": null' in output
+
+
+@pytest.mark.parametrize(
+    ("failure", "result"),
+    [(ConnectionError(f"lost {RAW_DB_URL} for {SECRET}"), "RESULT: FAILED"),
+     (KeyboardInterrupt(), "RESULT: CANCELLED")],
+    ids=["error", "cancelled"],
+)
+def test_a_failed_step_stops_the_plan_and_can_be_resumed(dev: Dev, capsys, failure, result) -> None:
+    loader = dev.plane.runner._raw_loader
+    assert dev.operate("reread", capsys, "1-1")[0] == 0
+    loader.failure = failure
+    code, output = dev.operate("reread", capsys, "2-4")
+    assert code == 1 and result in output
+    assert "START step 3" not in output
+    assert SECRET not in output and "SIMULATED%20p" not in output and "10.0.0.9" not in output
+    assert dev.runs()[-1][1] == "FAILED"
+    assert dev.plane.approvals() == []
+
+    loader.failure = None
+    code, output = dev.operate("reread", capsys, "2-4")
+    assert code == 0, output
+    assert dev.plane.unsettled() == set()
+
+
+@contextmanager
+def _runner_lost(dev: Dev, *, load: int = 1) -> Iterator[None]:
+    """The runner vanishes in the given load: nothing can mark its run as failed."""
+    loader, calls = dev.plane.runner._raw_loader, itertools.count(1)
+    real = loader.load
+
+    def vanishing(*args: Any) -> Any:
+        if next(calls) == load:
+            raise ConnectionError("runner lost")
+        return real(*args)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(dev.plane.store, "fail_run", lambda *_args, **_kwargs: None)
+        patch.setattr(loader, "load", vanishing)
+        yield
+
+
+def _age(dev: Dev, run: str) -> None:
+    dev.plane.sql(
+        "UPDATE data_plane.ingestion_runs SET started_at = started_at - interval '25 hours' "
+        "WHERE run_id = %s", run,
+    )
+
+
+def _killed(dev: Dev, start: datetime, end: datetime) -> str:
+    """A reread of one window whose runner vanished, more than a day ago."""
+    known = {run for run, _ in dev.runs()}
+    with _runner_lost(dev), pytest.raises(ConnectionError):
+        backfill.main([
+            "--kind", "orders", "--no-resume", "--start", start.isoformat(), "--end", end.isoformat(),
+            "--partition-days", str((end - start).days), "--max-partitions", "1",
+        ])
+    [run] = {run for run, _ in dev.runs()} - known
+    return run
+
+
+def _hint(output: str) -> str:
+    """The complete RECOVER_RUN_ID the tool printed, used exactly as it is."""
+    return output.split("set RECOVER_RUN_ID to ", 1)[1].splitlines()[0].rstrip(")")
+
+
+def _follow_the_hints(dev: Dev, capsys: Any, scope: str) -> list[str]:
+    """Do what the tool prints until the step is done; return the runs it named."""
+    named: list[str] = []
+    while True:
+        code, output = dev.operate("reread", capsys, scope)
+        if code == 0:
+            assert "RESULT: OK" in output
+            return named
+        hint = _hint(output)
+        assert not set(hint.split(",")) & set(named), output
+        named += hint.split(",")
+        code, output = dev.operate("reread", capsys, scope, RECOVER_RUN_ID=hint)
+        assert code == 0, output
+
+
+@pytest.mark.parametrize(("step", "window"), [(1, (0, 4)), (2, (4, 8))], ids=["plain", "approved"])
+def test_a_killed_reread_needs_an_approved_recovery(dev: Dev, capsys, step, window) -> None:
+    if step == 2:
+        assert dev.operate("reread", capsys, "1-1")[0] == 0
+    killed = _killed(dev, *map(_at, window))
+    scope = f"{step}-{step}"
+    code, output = dev.operate("reread", capsys, scope)
+    assert code == 1 and "started in the last 24 hours" in output
+    _age(dev, killed)
+    code, output = dev.operate("reread", capsys, scope)
+    assert code == 1 and f"set RECOVER_RUN_ID to {killed}" in output
+    code, output = dev.operate("reread", capsys, scope, RECOVER_RUN_ID=dev.last)
+    assert code == 1 and "not an unsettled cut-off reread of this step" in output
+
+    code, output = dev.operate("reread", capsys, scope, RECOVER_RUN_ID=killed)
+    assert code == 0, output
+    assert killed not in dev.plane.unsettled()
+    assert {row[0] for row in dev.plane.approvals()} == {killed} | ({dev.failed} if step == 2 else set())
+    code, output = dev.operate("reread", capsys, f"{step}-4")
+    assert code == 0 and f"SKIP step {step}" in output
+    assert dev.plane.unsettled() == set()
+
+
+@pytest.mark.parametrize("load", [1, 2], ids=["cut-off-run", "own-run"])
+def test_a_recovery_that_is_killed_itself_can_be_recovered(dev: Dev, capsys, load) -> None:
+    """An approved step recovers with two rereads; the runner vanishes in either."""
+    assert dev.operate("reread", capsys, "1-1")[0] == 0
+    first = _killed(dev, _at(4), _at(8))
+    _age(dev, first)
+    known = {run for run, _ in dev.runs()}
+    with _runner_lost(dev, load=load):
+        code, output = dev.operate("reread", capsys, "2-2", RECOVER_RUN_ID=first)
+    assert code == 1 and "step 2 recovery failed; no later step was started" in output
+    [second] = {run for run, status in dev.runs() if status == "RUNNING"} - known
+    _age(dev, second)
+
+    assert set(_follow_the_hints(dev, capsys, "2-2")) == {first, second}
+    assert dev.plane.unsettled() == {dev.last}
+    code, output = dev.operate("reread", capsys, "2-4")
+    assert code == 0 and "SKIP step 2" in output, output
+    assert dev.plane.unsettled() == set()
+
+
+def test_a_recovery_that_pauses_halfway_continues_with_the_same_recover_run_id(dev: Dev, capsys) -> None:
+    assert dev.operate("reread", capsys, "1-1")[0] == 0
+    killed = _killed(dev, _at(4), _at(8))
+    _age(dev, killed)
+    pauses = iter([None, "the daily feed is waiting"])
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(dev.driver, "pause_before", lambda *_args: next(pauses))
+        code, output = dev.operate("reread", capsys, "2-2", RECOVER_RUN_ID=killed)
+    assert code == 0 and "PAUSED next_step=2" in output
+    assert _hint(output) == killed
+    assert dev.plane.unsettled() == {dev.failed, dev.last}
+    # The second reread lists the cut-off run again, so it has to be named again.
+    halfway = dev.runs()
+    code, output = dev.operate("reread", capsys, "2-2")
+    assert code == 1 and _hint(output) == killed, output
+    assert dev.runs() == halfway
+    code, output = dev.operate("reread", capsys, "2-2", RECOVER_RUN_ID=killed)
+    assert code == 0 and "RESULT: OK" in output, output
+    assert dev.plane.unsettled() == {dev.last}
+
+
+def test_a_plain_step_killed_twice_can_be_recovered(dev: Dev, capsys) -> None:
+    killed = [_killed(dev, _at(0), _at(4)) for _ in range(2)]
+    for run in killed:
+        _age(dev, run)
+    assert set(_follow_the_hints(dev, capsys, "1-1")) == set(killed)
+    code, output = dev.operate("reread", capsys, "1-4")
+    assert code == 0 and "SKIP step 1" in output, output
+    assert dev.plane.unsettled() == set()
+
+
+def test_a_proof_day_killed_twice_is_refused_before_any_write(dev: Dev, capsys) -> None:
+    assert dev.operate("reread", capsys, "1-3")[0] == 0
+    day = _at(8, 16), _at(9, 16)
+    killed = _killed(dev, *day)
+    _age(dev, killed)
+    assert _follow_the_hints(dev, capsys, "4-4") == [killed]  # once is recoverable
+    dev.plane.sql("DELETE FROM model_ready.order_run_settlement_approvals WHERE run_id = %s", killed)
+    again = _killed(dev, *day)
+    _age(dev, again)
+    before = dev.runs()
+    for recover in ("", killed, again, f"{killed},{again}"):
+        code, output = dev.operate("reread", capsys, "4-4", RECOVER_RUN_ID=recover)
+        assert code == 1 and "takes a 2-day window and this step allows 1" in output, output
+    assert dev.runs() == before
+
+
+def test_a_proof_day_that_failed_reconciliation_is_only_recoverable_once(dev: Dev, capsys) -> None:
+    """The refusal of a day cut off twice does not depend on how its rereads ended."""
+    assert dev.operate("reread", capsys, "1-3")[0] == 0
+    days = [(_at(8, 16), _at(9, 16)), (_at(9, 16), _at(10, 16))]
+    cut = [
+        _cut_off(dev, "RECONCILIATION_FAILED", day, late=late)
+        for day, late in zip(days, (9, 10), strict=True)
+    ]
+    assert _follow_the_hints(dev, capsys, "4-4") == cut  # one on each of two days
+    assert dev.plane.unsettled() == set()
+    again = [_cut_off(dev, "RECONCILIATION_FAILED", days[0], late=9) for _ in range(2)]
+    before, approvals = dev.runs(), dev.plane.approvals()
+    for recover in ("", cut[0], ",".join(again), ",".join([cut[0], *again])):
+        code, output = dev.operate("reread", capsys, "4-4", RECOVER_RUN_ID=recover)
+        assert code == 1 and "takes a 2-day window and this step allows 1" in output, output
+    assert dev.runs() == before and dev.plane.approvals() == approvals
+
+
+MONTH = "4-4"
+
+
+def _whole_month(dev: Dev, capsys: Any) -> str:
+    """The shape of step 33, after steps 1-3: 31 days, and the day after is already loaded."""
+    for offset in range(12, 33):
+        dev._order(offset)
+    dev.plane.historical_run(_window(28, 33), days_ago=9)
+    stranded = _failed_reconciliation(dev.plane, _window(0, 31), valid=0, days_ago=8)
+    dev.monkeypatch.setattr(dev.driver, "STRANDED_RUNS", (dev.failed, stranded))
+    document = json.loads((dev.evidence / "reread-plan.json").read_text())
+    document["steps"].append({"step": 4, "kind": "approved_settlement", "start": "2026-01-01",
+                              "end": "2026-02-01", "settles": [stranded]})
+    dev.publish("reread-plan.json", document)
+    code, output = dev.operate("reread", capsys, "1-3")
+    assert code == 0, output
+    assert dev.plane.unsettled() == {stranded}
+    return stranded
+
+
+@contextmanager
+def _reread_ends(dev: Dev, state: str, *, load: int = 1) -> Iterator[None]:
+    """The given reread of this block projects its orders and then ends in this state."""
+    store, calls = dev.plane.store, itertools.count(1)
+    reconcile = store.reconcile
+
+    def interrupted(*args: Any, **kwargs: Any) -> Any:
+        if next(calls) != load:
+            return reconcile(*args, **kwargs)
+        if state == "RECONCILIATION_FAILED":
+            result = reconcile(*args, **kwargs)
+            return replace(result, raw_count=result.raw_count + 1)
+        raise ConnectionError("lost")
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(store, "reconcile", interrupted)
+        if state == "RUNNING":
+            patch.setattr(store, "fail_run", lambda *_args, **_kwargs: None)
+        yield
+
+
+def _cut_off(
+    dev: Dev, state: str, window: tuple[datetime, datetime] = (_at(0), _at(31)), *, late: int = 5
+) -> str:
+    """A reread of the window that projected a new order and ended in this state."""
+    order = dev._order(late, number=len(dev.plane.orders.documents) + 1)
+    known, (start, end) = {run for run, _ in dev.runs()}, window
+    with _reread_ends(dev, state), pytest.raises((ConnectionError, RuntimeError)):
+        backfill.main([
+            "--kind", "orders", "--no-resume", "--start", start.isoformat(), "--end", end.isoformat(),
+            "--partition-days", str((end - start).days), "--max-partitions", "1",
+        ])
+    [(run, status)] = [row for row in dev.runs() if row[0] not in known]
+    assert status == state
+    assert (order, run) in dev.plane.sql("SELECT source_id, run_id::text FROM data_plane.canonical_lineage")
+    return run
+
+
+def _days_read(dev: Dev, before: list[tuple[Any, ...]], first: int = 0) -> list[int]:
+    """The window length of every run recorded since, oldest first."""
+    rows = dev.plane.sql(
+        "SELECT run_id::text, window_start, window_end FROM data_plane.ingestion_runs ORDER BY started_at"
+    )
+    known = {run for run, _ in before}
+    assert all(start == _at(first) for run, start, _ in rows if run not in known)
+    return [(end - start).days for run, start, end in rows if run not in known]
+
+
+@pytest.mark.parametrize("state", ["RUNNING", "FAILED", "RECONCILIATION_FAILED"])
+def test_a_cut_off_whole_month_step_is_recovered(dev: Dev, capsys, state) -> None:
+    plane = dev.plane
+    stranded = _whole_month(dev, capsys)
+    cut = _cut_off(dev, state)
+    recorded = plane.approvals()
+
+    def refused(message: str, **inputs: str) -> None:
+        before = dev.runs()
+        code, output = dev.operate("reread", capsys, MONTH, **inputs)
+        assert code == 1 and message in output, output
+        assert "START" not in output
+        assert dev.runs() == before and plane.approvals() == recorded
+
+    if state == "RUNNING":
+        refused("started in the last 24 hours", RECOVER_RUN_ID=cut)
+        _age(dev, cut)
+    refused(f"set RECOVER_RUN_ID to {cut}")
+    refused(f"set RECOVER_RUN_ID to {cut}", RECOVER_RUN_ID=stranded)
+    refused(f"set RECOVER_RUN_ID to {cut}", RECOVER_RUN_ID=f"{cut},{stranded}")
+    for name in APPROVAL:
+        refused(f"missing approval inputs: {name}", RECOVER_RUN_ID=cut, **{name: ""})
+    # The CLI itself keeps the limit the tool relies on.
+    before = dev.runs()
+    for name, value in APPROVAL.items():
+        dev.monkeypatch.setenv(name, value)
+    with pytest.raises(ValueError, match="between 1 and 32"):
+        backfill.main(dev.driver.Write("x", _at(0), _at(33), 33, settle=(cut,)).argv())
+    assert dev.runs() == before and plane.approvals() == recorded
+
+    originals, clocks = plane.runs(dev.failed, stranded, cut), plane.clocks()
+    code, output = dev.operate("reread", capsys, MONTH, RECOVER_RUN_ID=cut)
+    assert code == 0 and "RESULT: OK" in output, output
+    assert plane.unsettled() == set()
+    added = sorted(run for run, in plane.approvals())
+    # The longer window contains the day after, whose orders were loaded before
+    # the cut-off reread: a failed reconciliation is only reproduced by its own.
+    if state == "RECONCILIATION_FAILED":
+        assert _days_read(dev, before) == [31]
+        assert added == sorted([dev.failed, stranded, cut])
+    else:
+        assert _days_read(dev, before) == [32, 31]
+        assert added == sorted([dev.failed, stranded, cut, cut])
+    assert plane.runs(dev.failed, stranded, cut) == originals
+    assert {key: value for key, value in plane.clocks().items() if key in clocks} == clocks
+    finished = dev.runs()
+    code, output = dev.operate("reread", capsys, MONTH)
+    assert code == 0 and "SKIP step 4" in output
+    code, output = dev.operate("reread", capsys, MONTH, RECOVER_RUN_ID=cut)
+    assert code == 1 and "nothing is left to recover" in output
+    assert dev.runs() == finished
+
+
+def test_a_whole_month_recovery_yields_between_its_rereads_and_continues(dev: Dev, capsys) -> None:
+    stranded = _whole_month(dev, capsys)
+    cut = _cut_off(dev, "FAILED")
+    before = dev.runs()
+    main = backfill.main
+
+    def stop_after(argv: Any) -> int:
+        dev.tags = [dev.driver.STOP_TAG]
+        return main(argv)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(backfill, "main", stop_after)
+        code, output = dev.operate("reread", capsys, MONTH, RECOVER_RUN_ID=cut)
+    assert code == 0 and "PAUSED next_step=4 (stop tag" in output, output
+    assert _days_read(dev, before) == [32] and dev.plane.unsettled() == {stranded}
+
+    halfway = dev.runs()
+
+    def held(message: str, code: int = 0, **inputs: str) -> None:
+        actual, output = dev.operate("reread", capsys, MONTH, **({"RECOVER_RUN_ID": cut} | inputs))
+        assert actual == code and message in output, output
+        assert dev.runs() == halfway
+
+    dev.tags, dev.active = [], {"seed-dev-orders-daily.yml": [{"id": 2, "status": "pending"}]}
+    held("PAUSED next_step=4 (the daily feed is waiting")
+    dev.active = {}
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(dev.driver, "BUDGET_SECONDS", 60)
+        held("PAUSED next_step=4 (the next step would not end")
+    # The second reread lists the cut-off run again, so it has to be named again.
+    held(f"set RECOVER_RUN_ID to {cut}", 1, RECOVER_RUN_ID="")
+
+    code, output = dev.operate("reread", capsys, MONTH, RECOVER_RUN_ID=cut)
+    assert code == 0 and "RESULT: OK" in output, output
+    assert _days_read(dev, before) == [32, 31]
+    assert dev.plane.unsettled() == set()
+
+
+@pytest.mark.parametrize("load", [1, 2], ids=["longer-window", "own-window"])
+def test_a_whole_month_recovery_killed_itself_can_be_recovered(dev: Dev, capsys, load) -> None:
+    _whole_month(dev, capsys)
+    cut = _cut_off(dev, "FAILED")
+    known = {run for run, _ in dev.runs()}
+    with _runner_lost(dev, load=load):
+        code, output = dev.operate("reread", capsys, MONTH, RECOVER_RUN_ID=cut)
+    assert code == 1 and "failed; no later step was started" in output
+    [again] = {run for run, status in dev.runs() if status == "RUNNING"} - known
+    _age(dev, again)
+
+    before = dev.runs()
+    code, output = dev.operate("reread", capsys, MONTH, RECOVER_RUN_ID=cut)
+    assert code == 1 and dev.runs() == before
+    named = output.split("set RECOVER_RUN_ID to ", 1)[1].splitlines()[0].rstrip(")")
+    assert set(named.split(",")) == {cut, again}
+    code, output = dev.operate("reread", capsys, MONTH, RECOVER_RUN_ID=named)
+    assert code == 0 and "RESULT: OK" in output, output
+    assert _days_read(dev, before) == [32, 31]
+    assert dev.plane.unsettled() == set()
+
+
+def test_a_whole_month_step_that_failed_empty_is_just_run_again(dev: Dev, capsys) -> None:
+    stranded = _whole_month(dev, capsys)
+    loader = dev.plane.runner._raw_loader
+    loader.failure = ConnectionError("lost")
+    assert dev.operate("reread", capsys, MONTH)[0] == 1
+    loader.failure = None
+    assert dev.runs()[-1][1] == "FAILED"
+    before = dev.runs()
+    code, output = dev.operate("reread", capsys, MONTH)
+    assert code == 0, output
+    assert _days_read(dev, before) == [31]
+    assert sorted(dev.plane.approvals()) == sorted([(dev.failed,), (stranded,)])
+    assert dev.plane.unsettled() == set()
+
+
+def _refused_without_a_write(dev: Dev, capsys: Any, scope: str, cut: list[str], other: str) -> None:
+    """A missing or an extra run, or no approval, stops the tool before any write."""
+    before, recorded = dev.runs(), dev.plane.approvals()
+    wrong = [cut[:-1], cut[1:], [*cut, other], [*cut, cut[0]]]
+    for names in (",".join(runs) for runs in wrong):
+        code, output = dev.operate("reread", capsys, scope, RECOVER_RUN_ID=names)
+        assert code == 1 and sorted(_hint(output).split(",")) == sorted(cut), output
+        assert "START" not in output
+    for name in APPROVAL:
+        code, output = dev.operate(
+            "reread", capsys, scope, **{"RECOVER_RUN_ID": ",".join(cut), name: ""}
+        )
+        assert code == 1 and f"missing approval inputs: {name}" in output, output
+    assert dev.runs() == before and dev.plane.approvals() == recorded
+
+
+def _approved_step(dev: Dev, capsys: Any, shape: str) -> str:
+    """Step 4 of the plan, days 5-10, in the shape of a step of the real plan.
+
+    The day after its window was loaded before its own run, as it was in dev.
+    """
+    plane, window = dev.plane, _window(5, 11)
+    plane.historical_run(_window(11, 12), days_ago=9)
+    if shape == "53":
+        run = _failed_reconciliation(plane, window, valid=1, days_ago=8)
+    elif shape == "22":
+        run = plane.historical_run(window, days_ago=8, limit=3, **FAILED)
+    elif shape == "24":
+        run = _running(plane, window, limit=3, days_ago=8)
+    else:  # 54: recorded without a window, under a label that ends a day earlier
+        run = _running(plane, window, limit=3, days_ago=8, partition_key="2026-01-06__2026-01-11", **LEGACY)
+    dev.monkeypatch.setattr(dev.driver, "STRANDED_RUNS", (dev.failed, run))
+    document = json.loads((dev.evidence / "reread-plan.json").read_text())
+    document["steps"].append({"step": 4, "kind": "approved_settlement", "start": "2026-01-06",
+                              "end": "2026-01-12", "settles": [run]})
+    dev.publish("reread-plan.json", document)
+    code, output = dev.operate("reread", capsys, "1-3")
+    assert code == 0, output
+    assert plane.unsettled() == {run}
+    return run
+
+
+@pytest.mark.parametrize("state", ["RUNNING", "FAILED", "RECONCILIATION_FAILED"])
+@pytest.mark.parametrize("shape", ["22", "24", "53", "54"])
+def test_a_cut_off_approved_step_is_recovered(dev: Dev, capsys, shape, state) -> None:
+    plane, window = dev.plane, (_at(5), _at(11))
+    original = _approved_step(dev, capsys, shape)
+    cut = _cut_off(dev, state, window, late=6)
+    if state == "RUNNING":
+        _age(dev, cut)
+    _refused_without_a_write(dev, capsys, "4-4", [cut], original)
+    before, kept, clocks = dev.runs(), plane.runs(dev.failed, original, cut), plane.clocks()
+    recorded = plane.approvals()
+    assert _follow_the_hints(dev, capsys, "4-4") == [cut]
+    assert plane.unsettled() == set()
+    exact = state == "RECONCILIATION_FAILED"
+    assert _days_read(dev, before, 5) == ([6] if exact else [7, 6])
+    assert sorted(plane.approvals()) == sorted(
+        [*recorded, (original,), (cut,), *([] if exact else [(cut,)])]
+    )
+    assert plane.runs(dev.failed, original, cut) == kept
+    assert {key: value for key, value in plane.clocks().items() if key in clocks} == clocks
+
+
+SEVERAL = [
+    ("RECONCILIATION_FAILED", "RUNNING"),
+    ("RUNNING", "RECONCILIATION_FAILED"),
+    ("RECONCILIATION_FAILED", "FAILED"),
+    ("FAILED", "RECONCILIATION_FAILED"),
+    ("RECONCILIATION_FAILED", "RECONCILIATION_FAILED"),
+    ("RECONCILIATION_FAILED", "RUNNING", "RECONCILIATION_FAILED"),
+    ("FAILED", "RUNNING"),
+]
+
+
+@pytest.mark.parametrize("kind", ["plain", "approved"])
+@pytest.mark.parametrize("states", SEVERAL, ids="+".join)
+def test_a_step_cut_off_several_times_is_recovered(dev: Dev, capsys, kind, states) -> None:
+    """Every reread found new orders; the day after the window was loaded before."""
+    plain = kind == "plain"
+    window, scope, late = ((_at(0), _at(4)), "1-1", 1) if plain else ((_at(5), _at(11)), "4-4", 6)
+    original = None if plain else _approved_step(dev, capsys, "53")
+    others = dev.plane.unsettled() - {original, dev.first}
+    cut = []
+    for state in states:
+        cut.append(_cut_off(dev, state, window, late=late))
+        if state == "RUNNING":
+            _age(dev, cut[-1])
+    _refused_without_a_write(dev, capsys, scope, cut, dev.failed)
+    before, clocks = dev.runs(), dev.plane.clocks()
+    assert set(_follow_the_hints(dev, capsys, scope)) == set(cut)
+    assert dev.plane.unsettled() == others
+    own = (window[1] - window[0]).days
+    failed_only = set(states) == {"RECONCILIATION_FAILED"}
+    settled_by_the_longer = plain and "RECONCILIATION_FAILED" not in states
+    assert _days_read(dev, before, 0 if plain else 5) == [
+        *([] if failed_only else [own + 1]), *([] if settled_by_the_longer else [own])
+    ]
+    assert {key: value for key, value in dev.plane.clocks().items() if key in clocks} == clocks
+
+
+@pytest.mark.parametrize("load", [1, 2], ids=["longer-window", "own-window"])
+@pytest.mark.parametrize("state", ["RUNNING", "FAILED", "RECONCILIATION_FAILED"])
+@pytest.mark.parametrize("kind", ["plain", "approved", "month"])
+def test_a_recovery_cut_off_in_any_state_can_be_recovered(dev: Dev, capsys, kind, state, load) -> None:
+    window, scope, late, first = {
+        "plain": ((_at(0), _at(4)), "1-1", 1, 0),
+        "approved": ((_at(5), _at(11)), "4-4", 6, 5),
+        "month": ((_at(0), _at(31)), MONTH, 5, 0),
+    }[kind]
+    if kind == "month":
+        _whole_month(dev, capsys)
+    elif kind == "approved":
+        _approved_step(dev, capsys, "53")
+    others = {dev.failed, dev.last} if kind == "plain" else set()
+    # A plain step only needs both rereads when a failed reconciliation is among them.
+    states = ("RECONCILIATION_FAILED", "FAILED") if kind == "plain" else ("FAILED",)
+    cut = [_cut_off(dev, before, window, late=late) for before in states]
+    known, calls, main = {run for run, _ in dev.runs()}, itertools.count(1), backfill.main
+
+    def new_orders_first(argv: Any) -> int:
+        # An interrupted reread that found nothing new would not need an approval.
+        if next(calls) == load:
+            dev._order(late, number=99)
+            if load == 1:
+                dev._order((window[1] - _at(0)).days, number=99)  # only in the longer window
+        return main(argv)
+
+    with _reread_ends(dev, state, load=load), pytest.MonkeyPatch.context() as patch:
+        patch.setattr(backfill, "main", new_orders_first)
+        code, output = dev.operate("reread", capsys, scope, RECOVER_RUN_ID=",".join(cut))
+    assert code == 1 and "failed; no later step was started" in output, output
+    again = [run for run, status in dev.runs() if run not in known and status != "SUCCEEDED"]
+    assert len(again) == 1
+    if state == "RUNNING":
+        _age(dev, again[0])
+    _refused_without_a_write(dev, capsys, scope, [*cut, *again], dev.failed)
+    before = dev.runs()
+    assert set(_follow_the_hints(dev, capsys, scope)) == {*cut, *again}
+    assert dev.plane.unsettled() == others
+    days = (window[1] - window[0]).days
+    # A first reread that finished is not repeated unless it left a new one to settle.
+    exact = load == 2 and state == "RECONCILIATION_FAILED"
+    assert _days_read(dev, before, first) == ([days] if exact else [days + 1, days])
+
+
+def test_a_rejected_backfill_call_still_reports_section_6(dev: Dev, capsys) -> None:
+    before = dev.runs()
+
+    def rejected(_argv: Any) -> int:
+        raise SystemExit(2)  # what argparse does for an argument it refuses
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(backfill, "main", rejected)
+        code, output = dev.operate("reread", capsys, "1-3")
+    assert code == 1 and "step 1 failed; no later step was started" in output
+    assert '"failure": "SystemExit: 2"' in output
+    assert "SECTION6 after step 1 unsettled" in output and "SECTION6 diff step 1" in output
+    assert "START step 2" not in output and dev.runs() == before
+
+
+def test_a_cancelled_reread_that_projected_new_orders_needs_recovery(dev: Dev, capsys) -> None:
+    assert dev.operate("reread", capsys, "1-2")[0] == 0
+    with pytest.MonkeyPatch.context() as patch:
+        def cancelled(*_args: Any) -> Any:
+            raise KeyboardInterrupt
+
+        patch.setattr(dev.plane.store, "reconcile", cancelled)
+        code, output = dev.operate("reread", capsys, "3-3")
+        assert code == 1 and "RESULT: CANCELLED" in output
+    failed, status = dev.runs()[-1]
+    assert status == "FAILED"
+    runs = dev.runs()
+    code, output = dev.operate("reread", capsys, "3-3")
+    assert code == 1 and f"set RECOVER_RUN_ID to {failed}" in output
+    assert dev.runs() == runs
+    code, output = dev.operate("reread", capsys, "3-3", RECOVER_RUN_ID=failed)
+    assert code == 0, output
+    assert dev.plane.unsettled() == set()
+
+
+def test_any_section_6_difference_fails_the_step(dev: Dev, capsys) -> None:
+    load = dev.plane.runner._raw_loader.load
+
+    def tampering(*args: Any) -> Any:
+        dev.plane.sql("UPDATE core.transactions SET ingested_at = now() WHERE source_transaction_id = %s",
+                      dev.ids[9])
+        dev.plane.sql("UPDATE data_plane.ingestion_runs SET error_message = 'x' WHERE run_id = %s",
+                      dev.failed)
+        return load(*args)
+
+    dev.plane.runner._raw_loader.load = tampering
+    code, output = dev.operate("reread", capsys, "1-3")
+    assert code == 1 and "step 1 failed; no later step was started" in output
+    diff = json.loads(output.split("SECTION6 diff step 1 ", 1)[1].splitlines()[0])
+    assert {name: entry["count"] for name, entry in diff.items()} == {
+        "new_unsettled_runs": 0, "targets_still_unsettled": 0, "original_runs_changed": 1,
+        "order_clocks_changed": 1, "approvals_changed": 0,
+    }
+
+
+def test_other_jobs_the_stop_tag_and_the_time_budget_hold_steps_back(dev: Dev, capsys) -> None:
+    before = dev.runs()
+
+    def held(message: str, code: int) -> None:
+        actual, output = dev.operate("reread", capsys, "1-3")
+        assert actual == code and message in output, output
+        assert dev.runs() == before
+
+    waiting = {"id": 2, "status": "pending"}
+    dev.active = {"seed-dev-orders-daily.yml": [waiting, {"id": 3, "status": "completed"}]}
+    held("PAUSED next_step=1 (the daily feed is waiting", 0)
+    dev.active = {"seed-dev-orders-history-chunks.yml": [waiting]}
+    held("other jobs are active", 1)
+    dev.active, dev.tags = {}, [dev.driver.STOP_TAG]
+    held("PAUSED next_step=1 (stop tag", 0)
+    dev.tags = [f"{dev.driver.STOP_TAG}-old"]
+    dev.monkeypatch.setattr(dev.driver, "BUDGET_SECONDS", 60)
+    held("PAUSED next_step=1 (the next step would not end", 0)
+    dev.monkeypatch.setattr(dev.driver, "BATCH_SIZE", 3)
+    held("4 orders exceed one source batch of 3", 1)
+
+
+# ------------------------------------------------------- inputs, output and workflow
+
+
+@pytest.fixture
+def isolated(driver, monkeypatch) -> Any:
+    """Any connection attempt fails the test; the real pinned files are used."""
+    def forbidden(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("connected before the inputs were checked")
+
+    for name in ("_connect", "_source", "_github", "_configure"):
+        monkeypatch.setattr(driver, name, forbidden)
+    monkeypatch.setattr(driver, "EVIDENCE_DIR", ROOT / driver.EVIDENCE_DIR)
+    return driver
+
+
+@pytest.mark.parametrize("operation", ["restore", "reread", "gate"])
+def test_writes_are_refused_before_any_access_without_explicit_approval(
+    isolated, monkeypatch, capsys, operation
+) -> None:
+    valid = APPROVAL | {
+        "REQUESTED_OPERATION": "reread", "FROM_STEP": "1", "TO_STEP": "2",
+        "CONFIRM": "WRITE-DEV-SIMULATED-ORDERS " + ("restore" if operation == "restore" else "reread 1-2"),
+    }
+
+    def output(**changes: str) -> str:
+        code, text = invoke(isolated, monkeypatch, capsys, operation, valid | changes)
+        assert code == 1
+        return text
+
+    for name in APPROVAL:
+        assert f"missing approval inputs: {name}" in output(**{name: " "})
+    assert "CONFIRM must be exactly" in output(CONFIRM="yes")
+    assert "https URL" in output(SETTLEMENT_EVIDENCE="approved in chat")
+    assert "timezone aware" in output(SETTLEMENT_APPROVED_AT="2026-01-01T10:00:00")
+    assert "in the future" in output(SETTLEMENT_APPROVED_AT="2999-01-01T10:00:00Z")
+    assert "other than its recorder" in output(SETTLEMENT_RECORDED_BY=" Approver ")
+    if operation != "restore":
+        assert "plan steps 1..58" in output(TO_STEP="59")
+        assert "exactly one step" in output(RECOVER_RUN_ID=isolated.PROJECTED_RUN)
+    # Complete inputs get past the check, to the first access.
+    assert "connected before" in output()
+
+
+def test_dev_code_that_cannot_recover_a_whole_month_is_refused_before_any_access(
+    isolated, monkeypatch, capsys
+) -> None:
+    valid = APPROVAL | {"REQUESTED_OPERATION": "reread", "FROM_STEP": "33", "TO_STEP": "33",
+                        "CONFIRM": "WRITE-DEV-SIMULATED-ORDERS reread 33-33"}
+
+    def output(operation: str) -> str:
+        code, text = invoke(isolated, monkeypatch, capsys, operation, valid)
+        assert code == 1
+        return text
+
+    assert "connected before" in output("reread")
+    build = backfill.build_parser
+
+    def single() -> Any:
+        parser = build()
+        for action in parser._actions:
+            if action.dest == "settle_run":
+                action.__class__ = type(parser._option_string_actions["--start"])  # keeps the last
+        return parser
+
+    for operation in ("gate", "reread"):
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(backfill, "build_parser", single)
+            text = output(operation)
+            assert "does not support a repeated --settle-run" in text and "connected" not in text
+        with pytest.MonkeyPatch.context() as patch:
+            patch.delattr(backfill, "MAX_SETTLEMENT_PARTITION_DAYS")
+            text = output(operation)
+            assert "does not support a 32-day settlement window" in text and "connected" not in text
+
+
+def test_section_6_accepts_only_the_approvals_of_this_reread(driver) -> None:
+    def state(*approvals: tuple[str, str]) -> Any:
+        return driver.State(runs={}, settled=frozenset(), proven=frozenset(), originals={}, clocks={},
+                            approvals={key: ("x",) for key in approvals})
+
+    def changed(after: Any, *approved: str) -> list[Any]:
+        return driver.differences(state(("a", "1")), after, approved=approved)["approvals_changed"]
+
+    assert not changed(state(("a", "1"), ("a", "2"), ("b", "2")), "b", "a")
+    assert changed(state(("a", "1"), ("a", "2")), "a", "b")
+    assert changed(state(("a", "1"), ("a", "2"), ("b", "2"), ("c", "2")), "a", "b")
+    assert changed(state(("a", "1"), ("a", "2")))
+    assert changed(state(("a", "2")), "a")
+
+
+def test_gate_refuses_while_any_other_order_job_is_active(isolated, monkeypatch, capsys) -> None:
+    active: dict[str, list[dict[str, Any]]] = {}
+
+    def github(path: str) -> Any:
+        return [] if path.startswith("git/") else {"workflow_runs": active.get(path.split("/")[2], [])}
+
+    monkeypatch.setattr(isolated, "_github", github)
+    values = {"REQUESTED_OPERATION": "check"}
+    own = isolated.OWN_WORKFLOW
+    active[own] = [{"id": 1, "status": "in_progress"}]  # this very run
+    assert invoke(isolated, monkeypatch, capsys, "gate", values)[0] == 0
+    for workflow in (*isolated.GROUPED_LOADERS, *isolated.UNGROUPED_LOADERS, own):
+        assert (ROOT / ".github/workflows" / workflow).is_file()
+        active = {workflow: [{"id": 2, "status": "pending"}]}
+        code, output = invoke(isolated, monkeypatch, capsys, "gate", values)
+        assert code == 1 and workflow in output
+
+
+def test_configuration_and_redaction(driver, monkeypatch) -> None:
+    import os
+
+    monkeypatch.setattr(os, "environ", dict(os.environ) | {
+        "CLOUD_SQL_INSTANCE": "simulated:region:dev",
+        "ODP_DATA_MONGO_URI": "mongodb+srv://seed:m0ngo%21@cluster.example.invalid/x",
+    })
+    driver._configure()
+    assert os.environ["ODP_DATA_BATCH_SIZE"] == "20000"
+    text = driver.redact(
+        f"{os.environ['ODP_DATA_POSTGRES_DSN']} {RAW_DB_URL} {SECRET} "
+        f"{os.environ['ODP_DATA_MONGO_URI']} m0ngo! mongodb://a:b@h/x step 1"
+    )
+    for secret in (SECRET, "SIMULATED%20p", "m0ngo", "cluster.example", "a:b"):
+        assert secret not in text
+    assert text.endswith("step 1")
+
+
+def test_merging_registers_the_workflow_without_reaching_dev() -> None:
+    added = {str(path.relative_to(ROOT)) for path in (DRIVER, WORKFLOW, Path(__file__))}
+    for path in (ROOT / ".github/workflows").glob("*.yml"):
+        document = yaml.safe_load(path.read_text())
+        push = (document[True] or {}).get("push") if isinstance(document[True], dict) else None
+        if path == WORKFLOW or not push or "seed-dev-data-backfill" not in push.get("branches", []):
+            continue
+        assert push["paths"] and not added & set(push["paths"]), path.name
+
+    text = WORKFLOW.read_text()
+    document = yaml.safe_load(text)
+    jobs = document["jobs"]
+    on_push = [name for name, job in jobs.items() if "workflow_dispatch" not in job.get("if", "")
+               and "needs" not in job]
+    assert on_push == ["offline-check"]
+    offline = json.dumps(jobs["offline-check"])
+    assert not any(word in offline for word in ("environment", "secrets.", "vars.", "gcloud", "id-token"))
+    assert document["permissions"] == {"contents": "read"}
+    assert jobs["run"]["needs"] == "gate" and jobs["run"]["environment"] == "dev"
+    daily = yaml.safe_load((WORKFLOW.parent / "seed-dev-orders-daily.yml").read_text())
+    assert daily["concurrency"] == {"group": "seed-dev-orders-daily", "cancel-in-progress": False}
+    assert jobs["run"]["concurrency"] == {
+        "group": "${{ needs.gate.result == 'success' && 'seed-dev-orders-daily' || "
+                 "format('seed-dev-orders-reread-skipped-{0}', github.run_id) }}",
+        "cancel-in-progress": False,
+    }
+    assert "concurrency" not in jobs["gate"] and "concurrency" not in document
+    inputs = document[True]["workflow_dispatch"]["inputs"]
+    assert [name for name, value in inputs.items() if "default" in value] == ["operation"]
+    assert inputs["operation"]["default"] == "check"
+    assert "actor" not in text and jobs["run"]["env"]["ODP_DATA_BATCH_SIZE"] == "20000"
+
+
+def test_reviewed_plan_uses_taipei_days_and_fits_the_limits(isolated) -> None:
+    plan = isolated.load_plan()
+    raw = json.loads((isolated.EVIDENCE_DIR / "reread-plan.json").read_text())
+    assert len(plan) == 58 and len(isolated.missing_orders()) == 145
+    assert [step.settles[0] for step in plan if step.kind == "approved_settlement"] == [
+        isolated.PROJECTED_RUN, isolated.STRANDED_RUNS[3], isolated.STRANDED_RUNS[0],
+        isolated.STRANDED_RUNS[1], isolated.STRANDED_RUNS[2],
+    ]
+    for step, source in zip(plan, raw["steps"], strict=False):
+        assert 1 <= step.days <= 31 and source["estimated_rows"] <= isolated.BATCH_SIZE
+        assert source["estimated_rows"] * isolated.SECONDS_PER_ROW < isolated.BUDGET_SECONDS
+    for start, end in isolated.proof_days(plan[-1]):
+        window = BackfillWindow(start, end, "x").with_orders_business_day_key()
+        assert window.partition_key.endswith("@Asia/Taipei")
+        assert end - start == timedelta(days=1)
+
+
+def test_every_reviewed_step_plans_a_recovery_the_cli_accepts_or_refuses(isolated, monkeypatch) -> None:
+    """Each step of the real plan against the recorded dev runs, cut off once or twice."""
+    recorded = json.loads((isolated.EVIDENCE_DIR / "dev-orders-runs.json").read_text())["runs"]
+    started = datetime(2026, 11, 1, tzinfo=UTC)
+
+    def row(status: str, key: str, window: tuple[Any, Any]) -> dict[str, Any]:
+        return dict(zip(
+            ("status", "partition_key", "window_start", "window_end", "started_at", "needs_approval"),
+            (status, key, *window, started, status != "SUCCEEDED"), strict=True,
+        ))
+
+    plan = isolated.load_plan()
+    own_window = {step.settles[0]: (step.start, step.end) for step in plan
+                  if step.kind == "approved_settlement"}
+    runs = {
+        run["run_id"] or f"unknown-{number}": row(
+            run["status"], run["partition_key"],
+            own_window.get(run["run_id"], (_at(0), _at(0, 1))) if run["recorded_window"] else (None, None),
+        ) for number, run in enumerate(recorded)
+    }
+    for name, value in APPROVAL.items():
+        monkeypatch.setenv(name, value)
+
+    def outcome(step: Any, cuts: int, status: str = "RUNNING") -> list[int] | str:
+        window = isolated.windows_of(step)[0]
+        cut = {f"cut-{number}": row(status, "x", window) for number in range(cuts)}
+        state = isolated.State(runs=runs | cut, settled=frozenset(), proven=frozenset(),
+                               originals={}, clocks={}, approvals={})
+        assert isolated.cut_off(step, state) == list(cut)
+        monkeypatch.setenv("RECOVER_RUN_ID", ",".join(cut))
+        try:
+            writes = isolated.writes_for(step, state)
+        except isolated.Refused as exc:
+            return str(exc)
+        for write in writes:
+            args = backfill.build_parser().parse_args(write.argv())
+            windows = backfill._windows(
+                backfill._instant(args.start), backfill._instant(args.end),
+                partition_days=args.partition_days, max_partitions=args.max_partitions,
+                max_partition_days=(
+                    backfill.MAX_SETTLEMENT_PARTITION_DAYS if write.settle else backfill.MAX_PARTITION_DAYS
+                ),
+            )
+            assert windows[0].start == write.start and windows[-1].end == write.end
+            assert not write.settle or len(windows) == 1
+        return [(write.end - write.start).days for write in writes]
+
+    refused = {}
+    for step in plan:
+        assert outcome(step, 0) == [step.days]
+        once, twice = outcome(step, 1), outcome(step, 2)
+        refused |= {(step.number, cuts): result for cuts, result in ((1, once), (2, twice))
+                    if isinstance(result, str)}
+        if step.kind == "approved_settlement" and step.number != 33:
+            assert once == twice == [step.days + 1, step.days] and max(once) <= isolated.MAX_WINDOW_DAYS
+        elif step.kind == "reread":
+            assert once == [step.days] and twice == [step.days + 1]
+        exact = outcome(step, 1, "RECONCILIATION_FAILED"), outcome(step, 2, "RECONCILIATION_FAILED")
+        assert exact[0] == [step.days if step.number != 58 else 1]
+        if step.number != 58:
+            assert exact[1] == [step.days]
+        else:
+            assert "allows 1" in exact[1]
+    assert set(refused) == {(58, 2)}
+    assert [step.number for step in plan if step.whole_month] == [33]
+    month = plan[32]
+    assert (month.start, month.end) == (datetime(2026, 5, 1, tzinfo=UTC), datetime(2026, 6, 1, tzinfo=UTC))
+    assert month.settles == ("9903ec60-76d5-464c-a939-b1ea1b45dd3b",)
+    assert outcome(month, 1) == outcome(month, 2) == [32, 31]
+    assert outcome(month, 1, "RECONCILIATION_FAILED") == [31]
+    # One day more than a month would need a 33-day window, which nothing may read.
+    longer = replace(month, end=month.end + timedelta(days=1))
+    assert "33-day window" in outcome(longer, 1) and "allows 32" in outcome(longer, 1)
