@@ -1,23 +1,24 @@
 # ODP-STAGING-ADMISSION-P10-20261226
 
-本目錄保存 F11 遠端視覺驗收用候選 `d6145c31476698976a11b8b9dafd443a4d921770` 進入 staging 的查核證據。授權只限 staging，不含 production。本目錄不代表已部署。
+本目錄保存 F11 遠端視覺驗收用候選 `4a0586951a61a4c943096c878eb1b8d278c3df30` 進入 staging 的查核證據。授權只限 staging，不含 production。本目錄不代表已部署。
 
 ## 候選
 
-- 含 #2171、#2163、#2168、#2082（四個合併提交都是候選的祖先）。
-- 原候選 `b8eac0bf333f`（build `51924313272`）沒有採用：dev 之後併入 #2172、#2174 的產品改動與 #2176 的 `AGENTS.md`，`check_candidate_ancestry` 會拒絕。
+- 含 #2171、#2163、#2168、#2082 與 #2175（五個合併提交都是候選的祖先）。
+- `b8eac0bf333f`（build `51924313272`）已失效：dev 之後併入 #2172、#2174 的產品改動與 #2176 的 `AGENTS.md`，`check_candidate_ancestry` 會拒絕。#2177 的綁定證據保留在 `ODP-STAGING-ADMISSION-B8EAC0BF33-P10/`。
+- `d6145c314766`（build `51940365609`）已失效：#2175 併入 dev，改動 `PlanGanttChart.tsx`、`planGanttChart.module.css` 與 `operator-shell-layout.spec.ts`。該綁定只存在於本分支的 `fae12b2ca5`，沒有併入 dev。
 - 綁定後若再有非證據類改動併入 dev，本候選同樣會失效，必須重建。
 
 ## 查核結果
 
 | 項目 | 結果 |
 |---|---|
-| merge_group CI `51934664427` | `success`，在 `d6145c314766` 執行，29 個 job 成功、1 個略過 |
-| push CI `51940187550` | 記錄當時（2026-12-26T11:39Z）仍在執行，未計為通過 |
-| staging build `51940365609` | 成功，core-ops，`rollback_release` 為 `odp-23959badb6e5`，沒有部署 |
-| manifest | `sha256:3352c9a4b808aee0ca8bcc4fd5ea0fbcf9fe5fbf2c7dcd6300b66350a21d1a4b`，與 build 成品逐位元組一致 |
+| merge_group CI `51945110284` | `success`，在 `4a0586951a61` 執行，29 個 job 成功、1 個略過 |
+| push CI `51949335546` | 記錄當時（2026-12-26T13:14:07Z）仍在執行，未計為通過 |
+| staging build `51950732487` | 成功，core-ops，`rollback_release` 為 `odp-23959badb6e5`，沒有部署 |
+| manifest | `sha256:bbbf6e373e5ebc4b1b806955011943980b6df898c529ceb9997455767a1951c7`，與 build 成品逐位元組一致 |
 
-build 成品原檔在 `hosted-artifacts/run-51940365609/`。
+build 成品原檔在 `hosted-artifacts/run-51950732487/`。
 
 ## Gate 狀態
 
