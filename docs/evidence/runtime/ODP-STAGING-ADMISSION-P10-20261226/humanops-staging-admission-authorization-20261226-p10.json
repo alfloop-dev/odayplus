@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "record_kind": "humanops-runtime-release-staging-admission-authorization",
+  "status": "approved",
+  "is_approval": true,
+  "task_id": "ODP-STAGING-ADMISSION-P10-20261226",
+  "approved_by": "Human/Ops",
+  "approver_github": "ajoe734",
+  "approval_id": "HUMANOPS-STAGING-ADMISSION-20261226-P10-REBUILD",
+  "candidate_sha": "d6145c31476698976a11b8b9dafd443a4d921770",
+  "manifest_digest": "sha256:3352c9a4b808aee0ca8bcc4fd5ea0fbcf9fe5fbf2c7dcd6300b66350a21d1a4b",
+  "manifest_run_id": "51940365609",
+  "target_environment": "staging",
+  "release_profile": "core-ops",
+  "approved_at": "2026-12-26T10:38:52Z",
+  "authorization_basis": {
+    "instruction": "使用者（GitHub ajoe734）2026-12-26 指示：同意把 F11 遠端視覺驗收用的新版部署到 staging，由使用者本人在 GitHub 的 staging 環境按核准。",
+    "recorded_in": "task card ODP-STAGING-ADMISSION-P10-20261226 summary, assigned 2026-12-26T10:38:52Z",
+    "approved_at_note": "approved_at 是指示登錄到任務卡的時間，不是另一次簽核。",
+    "candidate_note": "指示登錄時的候選是 b8eac0bf333f；同一張卡規定 dev 出現產品差異時改用最新 dev 提交重建，本候選依此產生。",
+    "earlier_approvals_used": [],
+    "environment_approval": "GitHub staging 環境核准尚未發生，只能由使用者本人按。"
+  },
+  "data_gate_deviation": {
+    "accepted_by_instruction": false,
+    "separate_acceptance": "2026-12-26 使用者在對話中明確同意三項差異以「有差異通過」處理，由 Claude 互動工作階段轉述，記於任務卡 ODP-STAGING-ADMISSION-P10-20261226 的 2026-12-26T10:58:57Z 紀錄（event fced6799d5ae4677bcb8421cf7ca93fa）；只限本卡以最新 dev 重建的 staging core-ops 候選，不含 production；第 (3) 項是延後到 staging 驗證補齊，不是免除",
+    "note": "部署指示沒有提到 Data Gate 差異；差異三項由使用者另行接受。"
+  },
+  "hard_stops_preserved": [
+    "production is out of scope: database, services, secret versions and lease records untouched",
+    "existing staging resources are not cleaned up"
+  ]
+}
