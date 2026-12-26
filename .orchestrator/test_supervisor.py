@@ -15654,20 +15654,29 @@ class PruneOrphanWorktreesTests(unittest.TestCase):
             "resolve_worker_base",
             return_value=(mock.Mock(sha="a" * 40, remote_ref="origin/dev"), None),
         )
+        import worktree_cleanliness
+
+        self._untracked_scan_patcher = mock.patch.object(
+            worktree_cleanliness,
+            "_scan_untracked_worktree",
+            return_value=worktree_cleanliness._UntrackedScan([], []),
+        )
         self._registry_patcher.start()
         self._base_patcher.start()
+        self._untracked_scan_patcher.start()
         self.addCleanup(self._registry_patcher.stop)
         self.addCleanup(self._base_patcher.stop)
+        self.addCleanup(self._untracked_scan_patcher.stop)
 
     # The shared protected body domain proof that precedes status
     # (worktree_cleanliness.protected_body_checkout_refusal), answered with
-    # metadata of a checkout holding no domain entry: an index, a HEAD tree and
-    # an untracked listing.  Exact commands, run in the worktree, bytes only.
+    # metadata of a checkout holding no domain entry: an index and a HEAD tree.
+    # Untracked traversal is stubbed above because these tests fake Path.exists.
+    # Exact commands, run in the worktree, bytes only.
     _DOMAIN_METADATA = {
         ("git", "ls-files", "-z", "-t", "--stage"): b"",
         ("git", "rev-parse", "--verify", "--quiet", "HEAD^{commit}"): b"a" * 40 + b"\n",
         ("git", "ls-tree", "-r", "-z", "--full-tree", "a" * 40): b"",
-        ("git", "ls-files", "-z", "--others"): b"",
     }
 
     def _stub_subprocess_run(self, results):

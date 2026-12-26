@@ -1598,7 +1598,16 @@ class ProtectedWorktreeLifecycleTests(unittest.TestCase):
                 self.assertIn("unreadable_metadata: index", refuse() or "")
         worktree_cleanliness.plan_protected_execution(worktree, PROTECTED)
         self.assertIsNone(refuse())
+        real_scandir = os.scandir
+
+        def deny_target_scandir(target="."):
+            if isinstance(target, Path) and target == worktree / PROTECTED[0]:
+                raise PermissionError("denied")
+            return real_scandir(target)
+
         with mock.patch.object(worker_workspace.os, "scandir", side_effect=PermissionError("denied")):
+            self.assertIn("unreadable_metadata: untracked entries", refuse() or "")
+        with mock.patch.object(worker_workspace.os, "scandir", side_effect=deny_target_scandir):
             self.assertIn("unreadable_metadata: worktree", refuse() or "")
         (worktree / "guarded").chmod(0)
         try:
@@ -6406,6 +6415,155 @@ class CrossRepoSparseDisabledRecoveryTests(unittest.TestCase):
             )
             self.assertFalse(worktree.exists())
             self.assertEqual(self._out(aside, "symbolic-ref", "HEAD"), f"refs/heads/{self.BRANCH}")
+
+    def _init_clean_cross_repo_checkout(self, *, sparse_enabled: bool) -> tuple[Path, str]:
+        self.setUp()
+        root = Path(self.tmp.name)
+        shutil.rmtree(self.origin)
+        shutil.rmtree(self.checkout)
+        clean_seed = root / "clean-oday-seed"
+        self.base = self._init_repo(
+            self.origin,
+            clean_seed,
+            self.checkout,
+            {
+                "README.md": "clean data platform\n",
+                "pkg/mod.py": "VALUE = 1\n",
+            },
+        )
+        asked, ok, message = self._lease(agent="Antigravity")
+        self.assertIsNone(asked)
+        self.assertTrue(ok, message)
+        worktree = Path(self.state["worker_worktrees"]["leases"][self.TASK]["path"])
+        self.assertEqual(worktree, self._worktree_path())
+        (worktree / "deliverable.txt").write_text("clean cross-repo candidate\n", encoding="utf-8")
+        self._git(worktree, "add", "deliverable.txt")
+        self._git(worktree, "commit", "-m", "clean cross-repo candidate")
+        self._git(worktree, "push", "-u", "origin", self.BRANCH)
+        head = self._out(worktree, "rev-parse", "HEAD")
+        if not sparse_enabled:
+            self._git(worktree, "config", "--worktree", "core.sparseCheckout", "false")
+        head_paths = [p for p in self._out(worktree, "ls-tree", "-r", "--name-only", "HEAD").splitlines() if p]
+        index_paths = [p for p in self._out(worktree, "ls-files").splitlines() if p]
+        self.assertEqual([p for p in head_paths if worktree_cleanliness.in_protected_body_domain(p)], [])
+        self.assertEqual([p for p in index_paths if worktree_cleanliness.in_protected_body_domain(p)], [])
+        return worktree, head
+
+    def test_refuses_untracked_nested_git_without_tracked_protected_entries(self) -> None:
+        """Both lease entrypoints refuse untracked nested .git before any open even with zero tracked domain entries."""
+        for sparse_enabled in (False, True):
+            mode = "sparse=false" if not sparse_enabled else "sparse=true"
+            expected_sparse_flag = "false" if not sparse_enabled else "true"
+
+            with self.subTest(f"{mode}: tests/sources/.git regular file"):
+                worktree, head = self._init_clean_cross_repo_checkout(sparse_enabled=sparse_enabled)
+                target = worktree / "tests" / "sources" / ".git"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("SYNTHETIC_PROTECTED_GITFILE\n", encoding="utf-8")
+                self._assert_refused_without_kernel_or_git_scan(
+                    worktree,
+                    head,
+                    [target],
+                    expect_refusal="protected_body_present",
+                    expected_sparse_flag=expected_sparse_flag,
+                )
+
+            with self.subTest(f"{mode}: tests/sources/.git symlink to protected body"):
+                worktree, head = self._init_clean_cross_repo_checkout(sparse_enabled=sparse_enabled)
+                secret = Path(self.tmp.name) / "clean-nested-symlink-secret.txt"
+                secret.write_text("SYNTHETIC_SYMLINK_SECRET\n", encoding="utf-8")
+                target = worktree / "tests" / "sources" / ".git"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.symlink_to(secret)
+                self._assert_refused_without_kernel_or_git_scan(
+                    worktree,
+                    head,
+                    [secret],
+                    expect_refusal="protected_body_present",
+                    expected_sparse_flag=expected_sparse_flag,
+                )
+
+            with self.subTest(f"{mode}: tests/sources/.git hard link to protected body"):
+                worktree, head = self._init_clean_cross_repo_checkout(sparse_enabled=sparse_enabled)
+                secret = Path(self.tmp.name) / "clean-nested-hardlink-secret.txt"
+                secret.write_text("SYNTHETIC_HARDLINK_SECRET\n", encoding="utf-8")
+                target = worktree / "tests" / "sources" / ".git"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                os.link(secret, target)
+                self._assert_refused_without_kernel_or_git_scan(
+                    worktree,
+                    head,
+                    [secret, target],
+                    expect_refusal="protected_body_present",
+                    expected_sparse_flag=expected_sparse_flag,
+                )
+
+            with self.subTest(f"{mode}: tests/sources/.git FIFO"):
+                worktree, head = self._init_clean_cross_repo_checkout(sparse_enabled=sparse_enabled)
+                target = worktree / "tests" / "sources" / ".git"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                os.mkfifo(target)
+                self._assert_refused_without_kernel_or_git_scan(
+                    worktree,
+                    head,
+                    [target],
+                    expect_refusal="protected_body_present",
+                    expected_sparse_flag=expected_sparse_flag,
+                )
+
+            with self.subTest(f"{mode}: other/tests/sources/.git regular file"):
+                worktree, head = self._init_clean_cross_repo_checkout(sparse_enabled=sparse_enabled)
+                target = worktree / "other" / "tests" / "sources" / ".git"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("SYNTHETIC_OTHER_DOMAIN_GITFILE\n", encoding="utf-8")
+                self._assert_refused_without_kernel_or_git_scan(
+                    worktree,
+                    head,
+                    [target],
+                    expect_refusal="protected_body_present",
+                    expected_sparse_flag=expected_sparse_flag,
+                )
+
+            with self.subTest(f"{mode}: other/nested/.git regular file"):
+                worktree, head = self._init_clean_cross_repo_checkout(sparse_enabled=sparse_enabled)
+                target = worktree / "other" / "nested" / ".git"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("SYNTHETIC_OUTSIDE_DOMAIN_GITFILE\n", encoding="utf-8")
+                self._assert_refused_without_kernel_or_git_scan(
+                    worktree,
+                    head,
+                    [target],
+                    expect_refusal="unreadable_metadata: untracked entries",
+                    expected_sparse_flag=expected_sparse_flag,
+                )
+
+            with self.subTest(f"{mode}: other/nested/.git symlink to protected body"):
+                worktree, head = self._init_clean_cross_repo_checkout(sparse_enabled=sparse_enabled)
+                secret = Path(self.tmp.name) / "clean-outside-symlink-secret.txt"
+                secret.write_text("SYNTHETIC_OUTSIDE_SYMLINK\n", encoding="utf-8")
+                target = worktree / "other" / "nested" / ".git"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.symlink_to(secret)
+                self._assert_refused_without_kernel_or_git_scan(
+                    worktree,
+                    head,
+                    [secret],
+                    expect_refusal="unreadable_metadata: untracked entries",
+                    expected_sparse_flag=expected_sparse_flag,
+                )
+
+            with self.subTest(f"{mode}: other/nested/.git FIFO"):
+                worktree, head = self._init_clean_cross_repo_checkout(sparse_enabled=sparse_enabled)
+                target = worktree / "other" / "nested" / ".git"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                os.mkfifo(target)
+                self._assert_refused_without_kernel_or_git_scan(
+                    worktree,
+                    head,
+                    [target],
+                    expect_refusal="unreadable_metadata: untracked entries",
+                    expected_sparse_flag=expected_sparse_flag,
+                )
 
 
 if __name__ == "__main__":

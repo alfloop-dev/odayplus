@@ -619,8 +619,7 @@ def protected_body_checkout_refusal(
         if incoming is None:
             return "unreadable_metadata: target tree"
     sparse_disabled = False
-    sparse_protected = bool(indexed or tracked or incoming or require_sparse)
-    if sparse_protected:
+    if indexed or tracked or incoming or require_sparse:
         sparse_enabled = _git_flag(root, "core.sparseCheckout")
         if sparse_enabled is None:
             return "unreadable_metadata: core.sparseCheckout"
@@ -676,37 +675,23 @@ def protected_body_checkout_refusal(
                 break
             if not stat.S_ISDIR(metadata.st_mode):
                 break
-    if sparse_protected:
-        # Walk via dir_fd/lstat instead of ``git ls-files --others`` so no nested
-        # ``.git`` file or ``.gitignore`` is ever opened by a Git subprocess.
-        scan = _scan_untracked_worktree(
-            root,
-            all_indexed,
-            submodule_paths=submodule_paths,
-            descend_nested_repos=True,
-        )
-        if scan is None:
-            return "unreadable_metadata: untracked entries"
-        if body_refusal is None:
-            for path in scan.entries:
-                if in_protected_body_domain(path, prefixes, frozen_paths=frozen_paths):
-                    body_refusal = f"protected_body_present: {path} is untracked domain content"
-                    break
-        if body_refusal is None and scan.unsafe_nested_git:
-            return "unreadable_metadata: untracked entries"
-    else:
-        # Non-domain checkout with no tracked/indexed/incoming domain entries and
-        # require_sparse=False: keep origin/dev's Git listing contract (relied on
-        # by PruneOrphanWorktreesTests in .orchestrator/test_supervisor.py).
-        untracked = _git_metadata(root, "ls-files", "-z", "--others")
-        if untracked is None or untracked.returncode != 0 or untracked.stderr:
-            return "unreadable_metadata: untracked entries"
-        if body_refusal is None:
-            for record in untracked.stdout.split(b"\0"):
-                path = os.fsdecode(record)
-                if record and in_protected_body_domain(path, prefixes, frozen_paths=frozen_paths):
-                    body_refusal = f"protected_body_present: {path} is untracked domain content"
-                    break
+    # Walk via dir_fd/lstat instead of ``git ls-files --others`` so no nested
+    # ``.git`` file or ``.gitignore`` is ever opened by a Git subprocess.
+    scan = _scan_untracked_worktree(
+        root,
+        all_indexed,
+        submodule_paths=submodule_paths,
+        descend_nested_repos=True,
+    )
+    if scan is None:
+        return "unreadable_metadata: untracked entries"
+    if body_refusal is None:
+        for path in scan.entries:
+            if in_protected_body_domain(path, prefixes, frozen_paths=frozen_paths):
+                body_refusal = f"protected_body_present: {path} is untracked domain content"
+                break
+    if body_refusal is None and scan.unsafe_nested_git:
+        return "unreadable_metadata: untracked entries"
     if body_refusal is not None:
         return f"{SPARSE_CHECKOUT_DISABLED}; {body_refusal}" if sparse_disabled else body_refusal
     if sparse_disabled:

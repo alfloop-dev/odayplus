@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import os
+import re
 import select
 import shutil
 import struct
@@ -954,6 +955,110 @@ class ProtectedBodyDomainTests(SyntheticBodyDomain, unittest.TestCase):
                 self.assertFalse(any(str(target) in o for o, _fd in os_opened), os_opened)
                 self.assertEqual([cmd for cmd in commands if "--others" in cmd], [])
                 self.assertEqual([cmd for cmd in commands if "status" in cmd], [])
+
+    def test_untracked_nested_git_files_refuse_without_tracked_protected_entries(self) -> None:
+        """Unconditional lstat scan refuses untracked nested .git even with zero tracked domain entries."""
+        def make_clean_worktree(label: str, sparse_enabled: bool) -> Path:
+            slug = re.sub(r"[^a-zA-Z0-9]+", "-", label).strip("-").lower()
+            seed = self.root / f"clean-seed-{slug}"
+            worktree = self.root / f"clean-wt-{slug}"
+            seed.mkdir()
+            git(seed, "init", "-q", "-b", "main")
+            (seed / "README.md").write_text("clean repo\n", encoding="utf-8")
+            git(seed, "add", "README.md")
+            git(seed, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init")
+            commit = git(seed, "rev-parse", "HEAD")
+            git(seed, "worktree", "add", "--quiet", "--no-checkout", "-b", "task/clean", str(worktree), commit)
+            self.assertIsNone(wc.install_protected_body_sparse(worktree))
+            git(worktree, "read-tree", "--reset", "-u", commit)
+            if not sparse_enabled:
+                git(worktree, "config", "--worktree", "core.sparseCheckout", "false")
+            head_paths = [p for p in git(worktree, "ls-tree", "-r", "--name-only", "HEAD").splitlines() if p]
+            index_paths = [p for p in git(worktree, "ls-files").splitlines() if p]
+            self.assertEqual([p for p in head_paths if wc.in_protected_body_domain(p)], [])
+            self.assertEqual([p for p in index_paths if wc.in_protected_body_domain(p)], [])
+            return worktree
+
+        def assert_no_git_scan_or_open(worktree: Path, watched: list[Path], expected: str) -> None:
+            with (
+                self._watch_kernel_file_opens(watched) as events,
+                self._record_all_opens() as (py_opened, os_opened),
+                self._record_subprocess_runs() as commands,
+            ):
+                refusal = wc.protected_body_checkout_refusal(worktree, require_sparse=False)
+            self.assertIsNotNone(refusal)
+            self.assertIn(expected, refusal)
+            self.assertNotIn(refusal, wc.REBUILDABLE_SPARSE_REFUSALS)
+            self.assertEqual(events, [], f"unexpected kernel open/read events: {events}")
+            self.assertFalse(any(str(p) in o for p in watched for o in py_opened), py_opened)
+            self.assertFalse(any(str(p) in o for p in watched for o, _fd in os_opened), os_opened)
+            self.assertEqual([cmd for cmd in commands if "--others" in cmd], [])
+            self.assertEqual([cmd for cmd in commands if "status" in cmd], [])
+
+        for sparse_enabled in (False, True):
+            mode = "sparse=false" if not sparse_enabled else "sparse=true"
+
+            with self.subTest(f"{mode}: guarded/zone/.git regular file"):
+                worktree = make_clean_worktree(f"{mode}-domain-reg", sparse_enabled)
+                target = worktree / "guarded" / "zone" / ".git"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("SYNTHETIC_PROTECTED_GITFILE\n", encoding="utf-8")
+                assert_no_git_scan_or_open(worktree, [target], "protected_body_present")
+
+            with self.subTest(f"{mode}: guarded/zone/.git symlink to protected body"):
+                worktree = make_clean_worktree(f"{mode}-domain-sym", sparse_enabled)
+                secret = self.root / f"clean-domain-sym-secret-{int(sparse_enabled)}.txt"
+                secret.write_text("SYNTHETIC_SYMLINK_SECRET\n", encoding="utf-8")
+                target = worktree / "guarded" / "zone" / ".git"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.symlink_to(secret)
+                assert_no_git_scan_or_open(worktree, [secret], "protected_body_present")
+
+            with self.subTest(f"{mode}: guarded/zone/.git hard link to protected body"):
+                worktree = make_clean_worktree(f"{mode}-domain-hl", sparse_enabled)
+                secret = self.root / f"clean-domain-hl-secret-{int(sparse_enabled)}.txt"
+                secret.write_text("SYNTHETIC_HARDLINK_SECRET\n", encoding="utf-8")
+                target = worktree / "guarded" / "zone" / ".git"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                os.link(secret, target)
+                assert_no_git_scan_or_open(worktree, [secret, target], "protected_body_present")
+
+            with self.subTest(f"{mode}: guarded/zone/.git FIFO"):
+                worktree = make_clean_worktree(f"{mode}-domain-fifo", sparse_enabled)
+                target = worktree / "guarded" / "zone" / ".git"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                os.mkfifo(target)
+                assert_no_git_scan_or_open(worktree, [target], "protected_body_present")
+
+            with self.subTest(f"{mode}: other/guarded/zone/.git regular file"):
+                worktree = make_clean_worktree(f"{mode}-nested-domain-reg", sparse_enabled)
+                target = worktree / "other" / "guarded" / "zone" / ".git"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("SYNTHETIC_NESTED_DOMAIN_GITFILE\n", encoding="utf-8")
+                assert_no_git_scan_or_open(worktree, [target], "protected_body_present")
+
+            with self.subTest(f"{mode}: other/nested/.git regular file"):
+                worktree = make_clean_worktree(f"{mode}-outside-reg", sparse_enabled)
+                target = worktree / "other" / "nested" / ".git"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("SYNTHETIC_OUTSIDE_DOMAIN_GITFILE\n", encoding="utf-8")
+                assert_no_git_scan_or_open(worktree, [target], "unreadable_metadata: untracked entries")
+
+            with self.subTest(f"{mode}: other/nested/.git symlink to protected body"):
+                worktree = make_clean_worktree(f"{mode}-outside-sym", sparse_enabled)
+                secret = self.root / f"clean-outside-sym-secret-{int(sparse_enabled)}.txt"
+                secret.write_text("SYNTHETIC_OUTSIDE_SYMLINK\n", encoding="utf-8")
+                target = worktree / "other" / "nested" / ".git"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.symlink_to(secret)
+                assert_no_git_scan_or_open(worktree, [secret], "unreadable_metadata: untracked entries")
+
+            with self.subTest(f"{mode}: other/nested/.git FIFO"):
+                worktree = make_clean_worktree(f"{mode}-outside-fifo", sparse_enabled)
+                target = worktree / "other" / "nested" / ".git"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                os.mkfifo(target)
+                assert_no_git_scan_or_open(worktree, [target], "unreadable_metadata: untracked entries")
 
     def test_unreadable_metadata_is_never_read_as_nothing_there(self) -> None:
         worktree = self.prepared()
