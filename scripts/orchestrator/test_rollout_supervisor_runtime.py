@@ -1005,6 +1005,65 @@ class SwitchOrderRolloutTests(WatchdogRolloutHarness):
         self.assertEqual(published, [(0, False)])
         self.assertEqual(self.link.resolve(), self.target)
 
+    def test_nothing_of_the_old_version_writes_while_the_link_is_retired(self) -> None:
+        """The installed status writer and cron entry, before, during and after the switch."""
+        writes = self.status_root / "writes.txt"
+        metrics = self.orchestrator / "watchdog-metrics.jsonl"
+        for runtime in (self.previous, self.target):
+            (runtime / "scripts" / "ai_status.py").write_text(
+                f"with open({str(writes)!r}, 'a') as handle:\n    handle.write({runtime.name + chr(10)!r})\n"
+            )
+
+        def write_status() -> int:
+            return subprocess.run(["bash", str(self.launcher)], stderr=subprocess.DEVNULL, check=False).returncode
+
+        def cron() -> int:
+            command = (
+                f"cd {self.link} && exec bash scripts/run-supervisor-watchdog.sh --config {self.config_file} --restart --json"
+            )
+            return subprocess.run(
+                ["bash", "-c", command], env=rollout.watchdog_env(self.status_root, self.config_file),
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            ).returncode
+
+        def recorded() -> tuple[str, str]:
+            return tuple(path.read_text() if path.exists() else "" for path in (writes, metrics))
+
+        real_replace = rollout.replace_file
+        for outcome, serving in (("fails", self.previous), ("published", self.target)):
+            with self.subTest(outcome=outcome):
+                self.launcher.write_bytes(rollout.status_launcher(self.link))
+                if not rollout.common.iter_supervisor_pids(self.previous):
+                    self.spawn_supervisor(self.previous)
+                # Both entries do write through the link while it names the old version.
+                before = recorded()
+                self.assertEqual((write_status(), cron()), (0, 0))
+                during = recorded()
+                self.assertEqual(during[0], before[0] + self.previous.name + "\n")
+                self.assertGreater(len(during[1]), len(before[1]))
+                attempts: list[tuple[bool, bool, bool]] = []
+
+                def publish(path: Path, content: bytes, mode: int, *, outcome=outcome, during=during, attempts=attempts) -> None:
+                    # A rollback writes the launcher too, but only after the link is back.
+                    if not attempts:
+                        attempts.append((write_status() != 0, cron() != 0, recorded() == during))
+                        if outcome == "fails":
+                            raise OSError("injected publication failure")
+                    real_replace(path, content, mode)
+
+                with mock.patch.object(rollout, "replace_file", publish):
+                    if outcome == "fails":
+                        with self.assertRaisesRegex(SystemExit, "injected publication failure.*previous supervisor verified"):
+                            self.roll_out()
+                    else:
+                        self.assertEqual(self.roll_out(), 0)
+                self.assertEqual(attempts, [(True, True, True)])
+
+                # Whichever version was kept or selected is the one that writes again.
+                self.assertEqual(self.link.resolve(), serving)
+                self.assertEqual(write_status(), 0)
+                self.assertEqual(writes.read_text(), during[0] + serving.name + "\n")
+
     def test_old_watchdog_that_never_exits_keeps_the_previous_version(self) -> None:
         self.spawn_supervisor(self.previous)
         watchdog = self.spawn_old_watchdog(600)
