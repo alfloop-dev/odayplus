@@ -1460,12 +1460,30 @@ async function expectGanttContrastAndAriaStructure(page: Page, testInfo: TestInf
     };
   };
 
+  const waitForGanttTransitions = async () => {
+    await page.mouse.move(0, 0);
+    await page.evaluate(async () => {
+      const root = document.querySelector('[data-testid="netplan-gantt-chart"]');
+      if (!root) return;
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      );
+      await Promise.all(
+        root
+          .getAnimations({ subtree: true })
+          .map((animation) => animation.finished.catch(() => undefined)),
+      );
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    });
+  };
+
   try {
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.evaluate(() => sessionStorage.setItem("oday.operator.role", "expansion-manager"));
     await page.goto("/operator?ws=network&tab=rebalance");
     await expect(page.getByTestId("netplan-gantt-chart")).toBeVisible({ timeout: 30_000 });
     await expect(page.getByTestId("gantt-unmodelled-classes")).toContainText("無未建模限制 (全部已建模)");
+    await waitForGanttTransitions();
 
     // 1. Empty-actions .emptyClassText contrast
     const emptyContrastAxe = await new AxeBuilder({ page })
@@ -1482,6 +1500,7 @@ async function expectGanttContrastAndAriaStructure(page: Page, testInfo: TestInf
     // 2. Switch to non-empty 6-action scenario
     await page.getByTestId("rebalance-scenario-SCENARIO-FULL-ACTIONS").click();
     await expect(page.locator('[data-testid^="gantt-bar-"]')).toHaveCount(6, { timeout: 15_000 });
+    await waitForGanttTransitions();
 
     const ariaStructure = await page.evaluate(() => {
       const root = document.querySelector('[data-testid="netplan-gantt-chart"]')!;
@@ -1551,24 +1570,6 @@ async function expectGanttContrastAndAriaStructure(page: Page, testInfo: TestInf
       expect(bar.metaContrast, `${bar.action} meta contrast`).toBeGreaterThanOrEqual(4.5);
     }
 
-    const waitForGanttTransitions = async () => {
-      await page.mouse.move(0, 0);
-      await page.evaluate(async () => {
-        const root = document.querySelector('[data-testid="netplan-gantt-chart"]');
-        if (!root) return;
-        await new Promise<void>((resolve) =>
-          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
-        );
-        await Promise.all(
-          root
-            .getAnimations({ subtree: true })
-            .map((animation) => animation.finished.catch(() => undefined)),
-        );
-        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-      });
-    };
-
-    await waitForGanttTransitions();
     const ganttAxe1440 = await new AxeBuilder({ page })
       .include('[data-testid="netplan-gantt-chart"]')
       .analyze();
