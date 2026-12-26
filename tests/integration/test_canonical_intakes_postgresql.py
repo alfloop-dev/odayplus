@@ -13,12 +13,13 @@ from fastapi.testclient import TestClient
 
 from apps.api.app.routes import canonical_intakes
 from apps.api.app.routes.listings import create_assisted_intake_router
-from shared.audit import InMemoryAuditLog
+from shared.audit import AuditEvent, InMemoryAuditLog
 from shared.audit.errors import CanonicalAuditUnavailable
 from shared.auth import Principal, Role, Scope
 from shared.domain.events import validate_event
 from shared.infrastructure.persistence import PostgresDocumentStore
 from shared.infrastructure.persistence.assisted_listing_intake import DurableAssistedIntakeStore
+from shared.infrastructure.persistence.audit_log import DurableAuditLog
 from shared.infrastructure.persistence.factory import PersistenceBundle
 from tests.intake_workflow_fixture import SyntheticIntakeWorkflowPolicy
 from tests.integration.test_assisted_listing_identity import canonical_graph as canonical_graph
@@ -2918,6 +2919,50 @@ def test_declared_periods_are_read_as_fresh_before_and_stale_at_the_bound(canoni
 # These reads authorize inside their own SQL transaction and share its engine
 # with the durable audit log, as the production composition does.
 
+class RejectsAccessRecords(DurableAuditLog):
+    """An audit store whose database refuses every record inside the caller's transaction."""
+
+    def record(self, event):
+        self._engine.query_one("SELECT 1 / 0")
+
+
+class LosesTheChainRace(DurableAuditLog):
+    """Another API instance appends to the chain after the request took its snapshot."""
+
+    def __init__(self, engine, other):
+        super().__init__(engine)
+        self.other = other
+
+    def record(self, event):
+        self.other.record(AuditEvent("synthetic.concurrent", "synthetic-other-instance", "append", "synthetic", "allow",
+                                     "synthetic-concurrent-append"))
+        return super().record(event)
+
+
+def chain_is_free_while_waiting_for(database, table, key, value, send):
+    """Hold one row, send a request that needs it, and report whether it already holds the audit chain.
+
+    A request that takes the chain before its rows can deadlock with one that does the reverse.
+    """
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=1) as pool, database.connect(autocommit=False) as holder, (
+            database.connect()) as observer:
+        assert holder.execute(f"SELECT 1 FROM {table} WHERE {key}=%s FOR UPDATE", (value,)).fetchone()
+        blocker, pending, free = holder.info.backend_pid, pool.submit(send), None
+        until = time.monotonic() + 20
+        while time.monotonic() < until and not pending.done():
+            if observer.execute("SELECT 1 FROM pg_stat_activity WHERE %s=ANY(pg_blocking_pids(pid))", (blocker,)).fetchone():
+                free = observer.execute("SELECT pg_try_advisory_xact_lock(hashtextextended('durable-audit-chain', 0))").fetchone()
+                break
+            time.sleep(0.005)
+        holder.rollback()
+        response = pending.result(timeout=60)
+    assert free is not None, f"The request never waited for {table}: {response.status_code} {response.text}"
+    return (free[0] if isinstance(free, tuple) else next(iter(free.values()))), response
+
+
 READ_FLAG = "assisted_intake_v1_read"
 FLAG_UNAVAILABLE = "FEATURE_FLAG_STORE_UNAVAILABLE"
 _READ_KEY = {"Idempotency-Key": "synthetic-denied-read-0001"}
@@ -2999,7 +3044,6 @@ def _disable_read_flag(case):
 
 def _denied_once(case, response, expected, resource):
     denials = case.recorded()
-    print(response.status_code, response.text, [(event.resource, event.metadata["reason"]) for event in denials])
     assert (response.status_code, response.json()["detail"]) == expected
     (denial,) = denials
     assert denial.metadata["reason"] == expected[1] and denial.action == "view"
@@ -3166,7 +3210,6 @@ def test_refused_canonical_command_keeps_one_denial_record(canonical_graph, audi
     before = _business(canonical_graph)
     response = audited_commands(name)
     denials = audited_reads.recorded()
-    print(name, response.status_code, response.text, [(event.action, event.resource) for event in denials])
     assert response.status_code == 403, response.text
     (denial,) = denials
     # A submission names no stored object yet, so it is refused as a collection.
@@ -3232,3 +3275,115 @@ def test_resolved_detail_records_the_intake_listing_and_property_apart(canonical
         _denied_once(case, response, (403, "SCOPE_DENIED"), f"listing/{ids['listing']}")
         assert not case.recorded("allow")
     assert _business(canonical_graph) == before
+
+
+@pytest.mark.parametrize("name", [*CANONICAL_READS, *CANONICAL_COMMANDS])
+def test_anonymous_canonical_request_is_recorded_without_its_claims(canonical_graph, audited_reads, audited_commands, name):
+    caller, ids = audited_reads.caller, audited_reads.ids
+    caller["principal"] = replace(caller["principal"], authenticated=False)
+    before = _business(canonical_graph)
+    response = audited_reads.read(name) if name in CANONICAL_READS else audited_commands(name)
+    assert (response.status_code, response.json()) == (401, {"detail": "principal not authenticated"})
+    (denial,) = audited_reads.recorded()
+    assert (denial.actor, denial.resource) == ("anonymous", "listing_collection")
+    assert denial.action == ("view" if name in CANONICAL_READS else "update")
+    assert denial.metadata["reason"] == "principal not authenticated"
+    recorded = json.dumps(denial.to_dict())
+    assert not any(value in recorded for value in (ids["actor"], ids["tenant"], audited_reads.intake_id))
+    assert audited_reads.audit_log.open_transactions == [False]
+    assert _business(canonical_graph) == before
+
+
+@pytest.mark.parametrize("name", [name for name in (*CANONICAL_READS, *CANONICAL_COMMANDS)
+                                  if name not in {"list", "submission-receipt", "submit"}])
+def test_foreign_intake_is_answered_like_a_missing_one_and_is_not_recorded(
+    canonical_graph, audited_reads, audited_commands, name,
+):
+    caller = audited_reads.caller
+    before = _business(canonical_graph)
+    send = audited_reads.read if name in CANONICAL_READS else audited_commands
+    caller["principal"] = replace(caller["principal"], roles=frozenset({Role.DATA_OWNER}), scope=Scope(tenant_id=str(uuid4())))
+    foreign = send(name)
+    with canonical_graph[3].connect() as connection:
+        connection.execute("UPDATE intake.intakes SET deleted_at=clock_timestamp() WHERE intake_id=%s", (audited_reads.intake_id,))
+    missing = send(name)
+    assert foreign.status_code == missing.status_code == 404 and foreign.json() == missing.json(), foreign.text
+    assert audited_reads.intake_id not in foreign.text
+    assert not audited_reads.recorded() and not audited_reads.recorded("allow")
+    with canonical_graph[3].connect() as connection:
+        connection.execute("UPDATE intake.intakes SET deleted_at=NULL WHERE intake_id=%s", (audited_reads.intake_id,))
+    assert _business(canonical_graph) == before
+
+
+@pytest.mark.parametrize("name", ["list", "submission-receipt"])
+def test_foreign_caller_is_refused_and_recorded_in_its_own_verified_tenant(audited_reads, name):
+    """The read flag is enrolled for each tenant, and this one is not."""
+    caller, foreign = audited_reads.caller, str(uuid4())
+    caller["principal"] = replace(caller["principal"], scope=Scope(tenant_id=foreign))
+    response = audited_reads.read(name)
+    assert (response.status_code, response.json()) == (403, {"detail": "FEATURE_FLAG_DISABLED"})
+    (denial,) = audited_reads.recorded()
+    assert denial.resource == "listing_collection" and denial.metadata["tenant_id"] == foreign
+    assert audited_reads.ids["tenant"] not in json.dumps(denial.to_dict())
+
+
+@pytest.mark.parametrize("name", [*[name for name in CANONICAL_READS if name != "parser-fields"], "submit"])
+def test_canonical_request_whose_access_cannot_be_recorded_is_unavailable(
+    canonical_graph, native_api, audited_reads, audited_commands, name,
+):
+    native_api[0].app.state.audit_log = RejectsAccessRecords(audited_reads.graph.engine)
+    before = _business(canonical_graph)
+    response = audited_reads.read(name) if name in CANONICAL_READS else audited_commands(name)
+    assert (response.status_code, response.json()["detail"]) == (503, "CANONICAL_AUDIT_UNAVAILABLE")
+    assert audited_reads.intake_id not in response.text and not audited_reads.recorded("allow")
+    assert _business(canonical_graph) == before
+
+
+@pytest.mark.parametrize("name", ["submit", "cancel"])
+def test_rejected_canonical_command_keeps_no_allowed_record(canonical_graph, audited_reads, audited_commands, monkeypatch, name):
+    """A new Intake is not waiting for an authorization, so its cancellation is a conflict."""
+    if name == "submit":
+        def fail(*args, **kwargs):
+            raise CanonicalAuditUnavailable("Synthetic failure after the allowed check")
+        monkeypatch.setattr(audited_reads.graph.audit_sink, "persist", fail)
+    before = _business(canonical_graph)
+    response = audited_commands(name)
+    assert response.status_code == (503 if name == "submit" else 409), response.text
+    assert not audited_reads.recorded("allow") and not audited_reads.recorded()
+    assert _business(canonical_graph) == before
+
+
+def test_submission_and_its_replay_each_keep_their_access_records(canonical_graph, audited_reads, audited_commands):
+    first = audited_commands("submit")
+    assert first.status_code == 201, first.text
+    assert [(event.action, event.resource) for event in audited_reads.recorded("allow")] == [("create", "listing_collection")]
+    before = _business(canonical_graph)
+    replay = audited_commands("submit")
+    assert replay.json() == first.json() and replay.headers["Idempotency-Replayed"] == "true"
+    # The replay also proves current access to the stored Intake that it names.
+    assert [(event.action, event.resource) for event in audited_reads.recorded("allow")[1:]] == [
+        ("create", "listing_collection"), ("view", f"intake/{first.json()['intake_id']}")]
+    assert _business(canonical_graph) == before
+
+
+def test_cancellation_waiting_for_its_intake_does_not_hold_the_audit_chain(canonical_graph, audited_reads, audited_commands):
+    free, response = chain_is_free_while_waiting_for(canonical_graph[3], "intake.intakes", "intake_id",
+        audited_reads.intake_id, lambda: audited_commands("cancel"))
+    assert free and response.status_code == 409, response.text
+
+
+@pytest.mark.parametrize("name", ["detail", "history", "submission-receipt", "submit"])
+def test_canonical_request_that_loses_the_chain_race_is_a_repeatable_conflict(
+    canonical_graph, native_api, audited_reads, audited_commands, name,
+):
+    state, original = native_api[0].app.state, audited_reads.audit_log
+    state.audit_log = LosesTheChainRace(audited_reads.graph.engine, audited_reads.admin_audit)
+    before = _business(canonical_graph)
+    send = audited_reads.read if name in CANONICAL_READS else audited_commands
+    lost = send(name)
+    assert lost.status_code == 409, lost.text
+    assert not audited_reads.recorded("allow") and not audited_reads.recorded()
+    assert _business(canonical_graph) == before
+    state.audit_log = original
+    assert send(name).status_code == (200 if name in CANONICAL_READS else 201)
+    assert audited_reads.verify().ok

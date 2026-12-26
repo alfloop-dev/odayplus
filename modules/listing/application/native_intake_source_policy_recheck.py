@@ -107,12 +107,18 @@ class NativeIntakeSourcePolicyRecheckOwner:
     def _authority(self, subject, intake, before):
         return current_native_recheck_principal(self.engine, subject, intake, before=before)
 
-    def command_context(self, principal, intake_id: str, *, before) -> dict:
+    def command_context(self, principal, intake_id: str, *, before, audit_log=None, correlation_id=None) -> dict:
+        """Lock the Intake, then check the verified caller and its current SQL account.
+
+        ``audit_log`` records the first check, once per attempt. It takes the audit
+        chain, so the Intake lock comes before it.
+        """
         before()
         intake = self.graph._one("SELECT * FROM intake.intakes WHERE tenant_id=? AND intake_id=? "
             "AND deleted_at IS NULL FOR UPDATE", (principal.tenant_id, _uuid(intake_id)))
         authorize_intake_action(principal, "recheck_source_policy",
-            resource={**intake, "submitter": intake["submitter_subject_id"]})
+            resource={**intake, "submitter": intake["submitter_subject_id"]},
+            audit_log=audit_log, correlation_id=correlation_id)
         self._authority(principal.subject_id, intake, before)
         return intake
 
