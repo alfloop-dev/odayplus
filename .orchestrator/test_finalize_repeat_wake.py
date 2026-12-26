@@ -21,10 +21,11 @@ from unittest import mock
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
+import ai_status  # noqa: E402
 import common  # noqa: E402
 import supervisor  # noqa: E402
-import ai_status  # noqa: E402  (supervisor puts scripts/ on the path)
 
 dispatch_engine = supervisor.dispatch_engine
 status_transition = supervisor.status_transition
