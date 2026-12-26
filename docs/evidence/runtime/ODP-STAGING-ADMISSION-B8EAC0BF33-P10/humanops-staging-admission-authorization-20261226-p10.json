@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "record_kind": "humanops-runtime-release-staging-admission-authorization",
+  "status": "approved",
+  "is_approval": true,
+  "task_id": "ODP-STAGING-ADMISSION-B8EAC0BF33-P10",
+  "parent_task_id": "ODP-P10-REMOTE-VISUAL-APPROVAL-001",
+  "approved_by": "Human/Ops",
+  "approval_id": "HUMANOPS-STAGING-ADMISSION-20261226-P10",
+  "candidate_sha": "b8eac0bf333f00b11abf455da650d0730013d0b3",
+  "manifest_digest": "sha256:e4df8890ed810bfbd0dfd1406fdb584925e26891b49e684b101463825d53a80b",
+  "manifest_run_id": "51924313272",
+  "target_environment": "staging",
+  "release_profile": "core-ops",
+  "approved_at": "2026-12-26T10:33:28Z",
+  "authorization_basis": {
+    "owner_directive": "2026-12-26 owner 蔡尚志 explicitly instructed '都處理好' in Antigravity conversation 872c31da-5be0-4d61-a710-726819fda6a0 to complete staging admission and proceed with staging deployment rehearsal for odp-b8eac0bf333f.",
+    "conversation_id": "872c31da-5be0-4d61-a710-726819fda6a0",
+    "context": "Candidate b8eac0bf333f00b11abf455da650d0730013d0b3 (odp-b8eac0bf333f) includes #2171 (DEV-14), #2163 (DEV-10), #2168 (DEV-13), and #2082 (DEV-8). Exact merge_group CI 51916401801, merge queue review gate 51916401783, push CI 51919941789, and Dev auto deploy 51923428723 all succeeded on b8eac0bf333f00b11abf455da650d0730013d0b3. Runtime Release staging build 51924313272 sealed immutable core-ops manifest sha256:e4df8890ed810bfbd0dfd1406fdb584925e26891b49e684b101463825d53a80b with rollback_release bound to odp-23959badb6e5. GitHub staging environment required_reviewers approval remains strictly enforced.",
+    "hard_stops_preserved": [
+      "Old production DB oday, user oday_app, and secret versions 1/2 untouched",
+      "Old staging odp-9de70f949915 untouched (no cleanup of odp-9de70f949915)",
+      "Prior incident evidence, historical receipts, and all existing production GCS lease records preserved untouched",
+      "GitHub staging environment required_reviewers gate is NOT bypassed"
+    ]
+  }
+}
