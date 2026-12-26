@@ -1,30 +1,30 @@
 {
-  "candidate_sha": "b8eac0bf333f00b11abf455da650d0730013d0b3",
+  "candidate_sha": "13040874404653e0bdf9848657f0d51b02527e8e",
   "components": {
     "api": {
-      "image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-staging-api@sha256:620e9067d8eafc042e29928c8fce771fb14edc96306266711bb2ff928b49126f"
+      "image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-staging-api@sha256:97a6d186f367f84f50a7a4a636533a5dfd2b5f4c2569dc84352c767c413d53c0"
     },
     "migration": {
-      "image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-staging-worker@sha256:c37657a462399b5696eee834313e16f0d1eeddbfdb2b65e90e32fc63cad72967",
+      "image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-staging-worker@sha256:dcbaa1d514e337c95a7c6516d190f21e35db636b309b049e41138c79b5ce4367",
       "shares_image_with": "worker"
     },
     "scheduler": {
-      "image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-staging-scheduler@sha256:346c65215079eb949ad4323d256622dce8e7a7ece75d39d0ecb964984bab5638"
+      "image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-staging-scheduler@sha256:f3c85736c51bf702f4bd72ccf1b500ceab50c9a1ea9eece83f2584d62724bdaa"
     },
     "web": {
-      "image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-staging-web@sha256:ad0cded70472dfa014ff856f39562289745ead8b1466b74af1923c80350225d8"
+      "image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-staging-web@sha256:3a1b0eef1971a21a79eadf0a5eec5b0f657e02e8a3aa70ec53f0a7f2f0b32e36"
     },
     "worker": {
-      "image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-staging-worker@sha256:c37657a462399b5696eee834313e16f0d1eeddbfdb2b65e90e32fc63cad72967"
+      "image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-staging-worker@sha256:dcbaa1d514e337c95a7c6516d190f21e35db636b309b049e41138c79b5ce4367"
     }
   },
-  "created_at": "2026-12-26T07:36:00+00:00",
-  "created_by_workflow": "github://alfloop-dev/odayplus/.github/workflows/deploy-dev.yml@b8eac0bf333f00b11abf455da650d0730013d0b3",
+  "created_at": "2026-12-26T15:57:35+00:00",
+  "created_by_workflow": "github://alfloop-dev/odayplus/.github/workflows/deploy-dev.yml@13040874404653e0bdf9848657f0d51b02527e8e",
   "data_contract_digest": "sha256:e9ac71896527d5a659419050988087caa69a44ac8ea9fa4dae079cb8ed282094",
   "external_sources_expected_enabled": [],
-  "manifest_digest": "sha256:e4df8890ed810bfbd0dfd1406fdb584925e26891b49e684b101463825d53a80b",
+  "manifest_digest": "sha256:25180a4d308806481c78711bcdcdade86c5974af2edc7a4c250c4b9795536d4d",
   "migration_digest": "sha256:40e86bc586f86416a4f7a3470ddaba162cd538f8e4e93f3f91cc51f0c6d6cfc7",
-  "release_id": "odp-b8eac0bf333f",
+  "release_id": "odp-130408744046",
   "release_profile": {
     "model_readiness": "not_claimed",
     "name": "core-ops",
@@ -58,22 +58,22 @@
     }
   },
   "sbom_refs": [
-    "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-staging-api@sha256:f58cf214acd7bf74919a2c5f3362f4d1537c08c97aa9996ad59de0083bce6d44",
-    "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-staging-scheduler@sha256:8cbf44ecb6286c7b86237816bb941850f36f364c742ae00f983bab9beb2600b2",
-    "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-staging-web@sha256:1e1b6e93780799b9be7c3eba29cb7271a7d957dc731c167b742c2ad5f1e178f8",
-    "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-staging-worker@sha256:550d7d3841b7f90a65d39b71010809650688425c77dbd0fc8d59b31417be4054"
+    "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-staging-api@sha256:79afbbf5e31049bcdcc6322f4de6507a90d2c38cdbb463465089784ea6c5f101",
+    "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-staging-scheduler@sha256:cc260028bd507482379da31974e8d349598f512a169ea633e20e8e77c4e3edaa",
+    "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-staging-web@sha256:dfde06f59c9b934bf4c0b62240c45370a61e85ef32fb81b0be6f630307a965eb",
+    "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-staging-worker@sha256:11e4d3e686b5575640a485c6a761f1740017fc9a6fbe40dd38ac741ae20bb597"
   ],
   "schema_version": 2,
   "signature_refs": [
-    "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-staging-api@sha256:c1d7010f0dc77a95e6fa0da95080930a4aa7b8f64ed4ba28f4120b9db21598b8",
-    "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-staging-scheduler@sha256:4d919e2ae7c197af9dfc322c3a18898aca756528f9a7b28d98ba9ecc1b7c7435",
-    "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-staging-web@sha256:eb83c30c02a6391afa10dec8fc7f5bb0ef80baab58c414dadd342fe287f48e11",
-    "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-staging-worker@sha256:3b2db1b9b83e1bacf7faf0026356256c4a790ffb1a4b1ec89e56c882a8980565"
+    "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-staging-api@sha256:cd5c6dabc2b6cbfb8f8ac5c9c254d8230b10236c21cda7ceb0931000b93b76be",
+    "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-staging-scheduler@sha256:9f5729535b85aa583e8693654d1852e5938cad871866acd4299f3263e7840964",
+    "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-staging-web@sha256:4df99a00d7e0b49df0737b2dd28e6c2db02c0f9deed48e5c4d705dd700a13113",
+    "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-staging-worker@sha256:1a4119c69824c86e27f43bb01c16984ee5372c8c11451c744fe8e30cf85189d7"
   ],
   "source_policy_digest": "sha256:a1db5266a96174ebd995d97f71ad526980bf8c8e6248e459479722f71a03a037",
   "sources_off_attestation": {
     "all_sources_disabled": true,
-    "binding_digest": "sha256:d06a8a8ad01442a6514efe15ccd60762dcc33034f8a55bbf60755a486aa2ca05",
+    "binding_digest": "sha256:685e1187cc23116f64ea1415f4fa543862cd5ebfe90261d1e4c12b861fee04ff",
     "egress_evidence": {
       "cloud_run_egress": "ALL_TRAFFIC",
       "contract_digest": "sha256:e65c673c2c1739b0dcc242f8e9915e343388e8dcc4681f0933fb106625768671",
