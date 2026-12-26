@@ -9,16 +9,25 @@ from datetime import UTC, datetime
 import pytest
 
 from models.model_ready.contracts import MODEL_SPECS, ModelTrainingConfigurationError
-from models.model_ready.storage import PostgresModelReadySource
-from models.shared_ml import model_ready_receipt, production_contracts
+from models.model_ready.storage import GcsArtifactStore, PostgresModelReadySource
+from models.shared_ml import (
+    ModelAlias,
+    compute_content_digest,
+    model_ready_receipt,
+    production_contracts,
+)
 from models.shared_ml.model_ready_receipt import (
     ModelReadyReceiptError,
     compute_receipt_sha256,
     load_model_ready_receipt,
 )
+from modules.learninghub import LearningHubService
 from product_ops.modeling.model_ready_receipt import build_receipt, write_receipt
 from product_ops.modeling.release import BoundedModelTrainingRelease
 from product_ops.modeling.storage import ModelReadyInventory
+from tests.integration._learninghub_fixtures import prepare_candidate
+from tests.integration._model_publish_flag_fixture import enable_model_publish
+from tests.integration.test_model_training_release import FakeGcsTransport, FakeQueryClient
 
 SITESCORE = MODEL_SPECS["sitescore"]
 
@@ -151,6 +160,21 @@ def _release(source: _InventorySource) -> BoundedModelTrainingRelease:
     )
 
 
+def _release_approval(**changes) -> dict[str, object]:
+    return {
+        "approval_id": "SIMULATED-approval",
+        "model_name": SITESCORE.model_name,
+        "model_version": "sim-1",
+        "decision": "approved",
+        "approver": "simulated-reviewer",
+        "role": "model-review-board",
+        "approved_at": "2026-01-01T00:00:00Z",
+        "release_type": "full",
+        "reason": "SIMULATED",
+        **changes,
+    }
+
+
 @pytest.mark.parametrize(
     ("overrides", "minimum_rows_satisfied", "trainable"),
     [
@@ -220,22 +244,78 @@ def test_receipt_count_never_enables_sitescore(count, tmp_path, monkeypatch) -> 
 def test_200_simulated_labels_do_not_replace_release_approval(changes, message) -> None:
     release = _release(_sitescore_source(200))
     assert release.inventory(SITESCORE)["trainable"] is True
-    approval = {} if changes is None else {
-        "approval_id": "SIMULATED-approval",
-        "model_name": SITESCORE.model_name,
-        "model_version": "sim-1",
-        "decision": "approved",
-        "approver": "simulated-reviewer",
-        "role": "model-review-board",
-        "approved_at": "2026-01-01T00:00:00Z",
-        "release_type": "full",
-        "reason": "SIMULATED",
-        **changes,
-    }
+    approval = {} if changes is None else _release_approval(**changes)
     with pytest.raises(ModelTrainingConfigurationError, match=message):
         release.promote(
             spec=SITESCORE, version="sim-1", approval_payload=approval, rollback_target=None
         )
+
+
+def test_complete_simulated_release_evidence_leaves_sitescore_disabled(
+    tmp_path, monkeypatch
+) -> None:
+    """Every release gate passes in an isolated registry; only that registry changes."""
+    source = _sitescore_source(200)
+    transport = FakeGcsTransport()
+    service = LearningHubService()
+    enable_model_publish(service, tenant_id="SIMULATED-tenant")
+    release = BoundedModelTrainingRelease(
+        source=source,
+        service=service,
+        artifact_store=GcsArtifactStore("gs://oday-artifacts/models", transport),
+        git_sha="abc1234",
+        actor="requester",
+    )
+    assert release.inventory(SITESCORE)["trainable"] is True
+    name, repository = SITESCORE.model_name, service.repository
+    for version in ("sim-1", "sim-2"):
+        candidate = prepare_candidate(service, version, model_name=name)
+        # Store the bytes that the shared candidate fixture already points at.
+        bucket, _, key = candidate.artifact_uri.removeprefix("gs://").partition("/")
+        digest = compute_content_digest(version.encode())
+        transport.upload(
+            bucket=bucket,
+            key=key,
+            data=version.encode(),
+            content_type="application/octet-stream",
+            metadata={"sha256": digest},
+        )
+        card = repository.get_model_card(name, version)
+        service.register_model_version(
+            model_version=candidate._replace(monitoring_config={"artifact_sha256": digest}),
+            model_card=card,
+            validation_run=repository.get_validation_run(card.validation_run_id),
+        )
+
+    def promote(version, rollback_target, **changes):
+        return release.promote(
+            spec=SITESCORE,
+            version=version,
+            approval_payload=_release_approval(
+                **{"approval_id": f"SIMULATED-{version}", "model_version": version, **changes}
+            ),
+            rollback_target=rollback_target,
+        )
+
+    # sim-1 is released first, so sim-2 has an approved version to roll back to.
+    assert promote("sim-1", "sim-1")["status"] == "promoted"
+    # With every other piece in place, sim-1's approval still cannot release sim-2.
+    with pytest.raises(ModelTrainingConfigurationError, match="does not bind"):
+        promote("sim-2", "sim-1", model_version="sim-1")
+    with pytest.raises(ModelTrainingConfigurationError, match="existing approved rollback target"):
+        promote("sim-2", None)
+    assert repository.get_alias(name, ModelAlias.PRODUCTION).version == "sim-1"
+
+    promoted = promote("sim-2", "sim-1")
+    assert (promoted["status"], promoted["release_type"]) == ("promoted", "FULL")
+    assert (promoted["version"], promoted["rollback_target"]) == ("sim-2", "sim-1")
+    assert repository.get_alias(name, ModelAlias.PRODUCTION).version == "sim-2"
+    assert repository.get_alias(name, ModelAlias.PREVIOUS_PRODUCTION).version == "sim-1"
+
+    contracts = _compose_contracts(_load(_simulated_receipt(source=source), tmp_path), monkeypatch)
+    for registry in (contracts, production_contracts):
+        assert "sitescore" in registry.governed_disabled_services()
+        assert "sitescore" not in registry.production_model_names()
 
 
 @pytest.mark.parametrize("auto_seeded", [True, None, 0, "false"])
@@ -291,3 +371,35 @@ def test_other_view_version_is_recorded_as_found_with_unread_zero_counts() -> No
     capability = _simulated_receipt(source=source)["capabilities"]["sitescore"]
     assert capability["view_version"] == "SIMULATED-other-version" != SITESCORE.expected_view_version
     assert (capability["eligible_count"], capability["observed_count"]) == (0, 0)
+
+
+def test_receipt_and_inventory_cannot_tell_view_installations_apart() -> None:
+    """The version string survives SQL changes; the installed SQL digest is not output."""
+
+    class _InstalledClient(FakeQueryClient):
+        installer_sha256 = ""
+
+        def query_one(self, sql, params=()):
+            row = super().query_one(sql, params)
+            if row and "installer_sha256" in row:
+                row["installer_sha256"] = self.installer_sha256
+            return row
+
+    outputs = []
+    for digest in ("a" * 64, "c" * 64):
+        client = _InstalledClient(
+            columns=SITESCORE.required_columns,
+            rows=[{"data_quality_score": 1.0, "confidence": 1.0}] * 200,
+            contract_version=SITESCORE.expected_view_version,
+        )
+        client.installer_sha256 = digest
+        source = PostgresModelReadySource(client)
+        item = _release(source).inventory(SITESCORE)
+        capability = _simulated_receipt(source=source)["capabilities"]["sitescore"]
+        # The fields a reviewer can compare when both come from one snapshot.
+        assert capability["view_version"] == item["contract_version"]
+        assert capability["eligible_count"] == item["eligible_row_count"] == 200
+        assert capability["observed_count"] == item["labeled_row_count"] == 200
+        assert digest not in json.dumps([item, capability])
+        outputs.append((item, capability))
+    assert outputs[0] == outputs[1]
