@@ -28,6 +28,7 @@ from common import (
     REOPEN_CATEGORY_CONTROL_PLANE_RECOVERY,
     REOPEN_REASON_CONTROL_PLANE_RECOVERY,
     REOPEN_REASON_WORKTREE_LEASE_MISMATCH,
+    finalize_launch_note,
 )
 
 
@@ -311,16 +312,19 @@ def sync_dispatched_task_status(config: dict[str, Any], event: dict[str, Any]) -
 
     message = {
         REASON_OWNED_READY: f"Supervisor auto-started {task_id} after successful dispatch.",
-        REASON_OWNED_FINALIZE: f"Supervisor resumed {task_id} for finalize after successful dispatch.",
+        REASON_OWNED_FINALIZE: finalize_launch_note(task_id),
         REASON_OWNED_IN_PROGRESS: f"Supervisor re-dispatched {task_id}; task remains in progress.",
         REASON_HELPER_CLAIM: f"Supervisor started {task_id} under a bounded helper execution lease.",
     }[reason]
+    # A finalize launch leaves the card where it is, so its record is a note. It
+    # names its queue event, or it would read as an owner's report to decide on.
+    launch_source = [f"--dispatch-event={event.get('event_id') or ''}"] if reason == REASON_OWNED_FINALIZE else []
     env = _status_launcher_env(config)
     env["AI_NAME"] = target_agent
     timeout_seconds = float(config.get("supervisor", {}).get("external_command_timeout_seconds", 30))
     try:
         result = subprocess.run(
-            [str(launcher), command_name, task_id, message],
+            [str(launcher), command_name, task_id, message, *launch_source],
             cwd=str(sv.config_path(config, "status_file").parent),
             capture_output=True,
             text=True,

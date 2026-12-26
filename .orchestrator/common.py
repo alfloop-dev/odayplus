@@ -1144,6 +1144,11 @@ def terminate_supervisor_processes(
     return results
 
 
+def finalize_launch_note(task_id: str) -> str:
+    """The one text a recorded finalize launch may carry; it asks nothing of anyone."""
+    return f"Supervisor resumed {task_id} for finalize after successful dispatch."
+
+
 def normalize_agent_id(value: str | None) -> str:
     if not value:
         return ""

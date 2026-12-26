@@ -832,6 +832,13 @@ class HumanRecordPreflightTests(WatchdogRolloutHarness):
         "pending handoff": (
             human_card(status="blocked"), [{"task_id": "CARD-1", "to": "Human/Ops", "status": "pending"}],
         ),
+        # `assign` replaced the reviewer but kept the handoff: its merge_group recovery is still open.
+        "handoff kept by an open recovery": (human_card(status="review"), [{
+            "task_id": "CARD-1", "to": "Human/Ops", "status": "superseded", "reason": "merge_group_failure",
+            "superseded_by_assignment": {
+                "role": "reviewer", "replaced_by": "Codex", "by": "Orchestrator", "source": "merge_group_failure",
+            },
+        }]),
     }
     ADMITTED = {
         "ordinary review": (human_card(status="review"), []),
@@ -842,6 +849,7 @@ class HumanRecordPreflightTests(WatchdogRolloutHarness):
         ), []),
         "settled handoffs": (human_card(), [
             {"task_id": "CARD-1", "to": "Human/Ops", "status": "done"},
+            {"task_id": "CARD-1", "to": "Human/Ops", "status": "superseded", "superseded_by_branch": "task/CARD-1"},
             {"task_id": "CARD-1", "to": "Codex", "status": "pending"},
         ]),
         "finished card": (
@@ -935,12 +943,17 @@ class SwitchOrderRolloutTests(WatchdogRolloutHarness):
                 time.sleep(0.02)
         return decision
 
-    def spawn_old_watchdog(self, seconds: float) -> subprocess.Popen[bytes]:
+    def spawn_old_watchdog(self, seconds: float, *, through_link: bool = False) -> subprocess.Popen[bytes]:
         """A scheduled run of the previous runtime that is still busy."""
-        script = self.root / "busy" / "supervisor_watchdog.py"
+        script = (self.previous / "scripts" if through_link else self.root / "busy") / "supervisor_watchdog.py"
         script.parent.mkdir(exist_ok=True)
         script.write_text(f"import time\ntime.sleep({seconds})\n")
-        process = subprocess.Popen([sys.executable, str(script)], cwd=self.previous)
+        # Named by the link alone, it can be recognised only through that path.
+        process = (
+            subprocess.Popen([sys.executable, str(self.link / "scripts" / script.name)], cwd=self.root)
+            if through_link
+            else subprocess.Popen([sys.executable, str(script)], cwd=self.previous)
+        )
 
         def reap() -> None:
             process.kill()
@@ -968,24 +981,29 @@ class SwitchOrderRolloutTests(WatchdogRolloutHarness):
             self.assertEqual(self.roll_out(), 0)
         self.assertEqual(exits, [0])
 
-    def test_old_watchdog_started_just_before_publication_exits_before_the_new_version_starts(self) -> None:
+    def test_old_watchdog_started_after_the_first_check_exits_before_publication(self) -> None:
+        """Cron starts it through the link, so only a check made without the link is final."""
         self.spawn_supervisor(self.previous)
-        real_point = rollout.point_link
-        real_start = rollout.restart_with_watchdog
+        real_wait, real_replace = rollout.wait_for_watchdog_exit, rollout.replace_file
         watchdogs: list[subprocess.Popen[bytes]] = []
-        exits: list[int | None] = []
+        published: list[tuple[int | None, bool]] = []
 
-        def point(link: Path, target: Path) -> None:
-            watchdogs.append(self.spawn_old_watchdog(2))
-            real_point(link, target)
+        def wait_then_cron(runtime: Path) -> None:
+            real_wait(runtime)
+            if not watchdogs:
+                watchdogs.append(self.spawn_old_watchdog(2, through_link=True))
 
-        def start(*args: object) -> str | None:
-            exits.append(watchdogs[0].poll())
-            return real_start(*args)
+        def publish_writer(path: Path, content: bytes, mode: int) -> None:
+            """The first of the two published entries; the link follows it."""
+            published.append((watchdogs[0].poll(), self.link.is_symlink()))
+            real_replace(path, content, mode)
 
-        with mock.patch.object(rollout, "point_link", point), mock.patch.object(rollout, "restart_with_watchdog", start):
+        with mock.patch.object(rollout, "wait_for_watchdog_exit", wait_then_cron), \
+             mock.patch.object(rollout, "replace_file", publish_writer):
             self.assertEqual(self.roll_out(), 0)
-        self.assertEqual(exits, [0])
+        # The link was gone as well, so cron could not start one more in between.
+        self.assertEqual(published, [(0, False)])
+        self.assertEqual(self.link.resolve(), self.target)
 
     def test_old_watchdog_that_never_exits_keeps_the_previous_version(self) -> None:
         self.spawn_supervisor(self.previous)

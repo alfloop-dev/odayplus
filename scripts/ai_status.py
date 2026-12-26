@@ -89,7 +89,7 @@ from multi_repo_registry import (
     task_artifact_repository_ids,
     task_repository_id,
 )
-from runtime_state import enqueue_event, load_runtime_state
+from runtime_state import enqueue_event, load_event_queue, load_runtime_state
 from task_archive import (
     ARCHIVE_TASKS_DIR,
     TaskResolver,
@@ -1469,6 +1469,40 @@ def _legacy_reopen_event_for_task(
     return None if any(_timestamp_strictly_later(at, latest.at) for at in decision_times) else latest
 
 
+def _is_recorded_finalize_launch(task_id: str, entry: dict[str, Any]) -> bool:
+    """Whether this note is the dispatcher's record of a finalize launch.
+
+    `command_note` writes `dispatch_event` only after finding that wake in the
+    canonical event queue. The text is fixed, so such a record cannot hide
+    something a worker wants decided. Any other note, whatever it says, waits
+    for a decision.
+    """
+    return bool(entry.get("dispatch_event")) and entry.get("message") == orchestrator_common.finalize_launch_note(
+        task_id
+    )
+
+
+def _finalize_dispatch_reference(
+    task: dict[str, Any], message: str, actor: str, event_id: str
+) -> dict[str, Any]:
+    """Prove a launch record against the queued finalize wake it claims to come from."""
+    task_id = task["id"]
+    if message != orchestrator_common.finalize_launch_note(task_id):
+        raise SystemExit("--dispatch-event records a finalize launch and cannot carry another message")
+    if task.get("status") != "review_approved" or canonical_agent_name(task.get("owner")) != actor:
+        raise SystemExit(f"{actor} has no finalize launch to record on {task_id}")
+    for event in load_event_queue(status_runtime_config()):
+        if (
+            event_id
+            and event.get("event_id") == event_id
+            and event.get("task_id") == task_id
+            and event.get("reason") == "owned_finalize_dispatch"
+            and canonical_agent_name(event.get("target_display_name") or event.get("target_agent")) == actor
+        ):
+            return {"event_id": event_id, "reason": event["reason"]}
+    raise SystemExit(f"No queued finalize dispatch {event_id!r} of {task_id} for {actor}; launch not recorded")
+
+
 def task_undecided_decision_events(
     task: dict[str, Any] | None,
     *,
@@ -1497,7 +1531,7 @@ def task_undecided_decision_events(
     events: list[TaskDecisionEvent] = []
     for idx, entry in enumerate(_dict_entries(task.get("note_history"))):
         note_event = _task_event_from_entry(task_id, "note", entry)
-        if canonical_agent_name(note_event.agent) == "Orchestrator":
+        if canonical_agent_name(note_event.agent) == "Orchestrator" or _is_recorded_finalize_launch(task_id, entry):
             continue
         if not note_event.version:
             note_event = note_event._replace(
@@ -11212,13 +11246,18 @@ def command_note(state: dict[str, Any], args: list[str]) -> None:
                     kind="blocker_provenance_recorded", message=message, provenance=record))
         return
 
+    event_details: dict[str, Any] = {}
+    if len(extra_args) == 1 and extra_args[0].startswith("--dispatch-event="):
+        event_details["dispatch_event"] = _finalize_dispatch_reference(
+            task, message, actor, extra_args[0].split("=", 1)[1]
+        )
+        extra_args = []
     explicit_ref = _parse_note_decision_binding_flags(task_id, task, state, extra_args, actor)
     bound_ref: tuple[str, str, int] | None = explicit_ref if actor == "Orchestrator" else None
 
     history = task.setdefault("note_history", [])
     if not isinstance(history, list):
         raise SystemExit("Invalid note_history; refusing to overwrite event evidence")
-    event_details: dict[str, Any] = {}
     if bound_ref is not None:
         event_details["decided_event"] = _event_ref_to_dict(bound_ref)
     event = task_command_event(

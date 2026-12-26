@@ -48,7 +48,8 @@ SWITCH_LOCK_TIMEOUT_SECONDS = 60.0
 SWITCH_LOCK_RETRY_SECONDS = 0.1
 # A cron watchdog run is one-shot; one that outlives this is not going to finish.
 WATCHDOG_EXIT_TIMEOUT_SECONDS = 60.0
-WATCHDOG_SCRIPTS = frozenset({"supervisor_watchdog.py", "run-supervisor-watchdog.sh"})
+# The watchdog itself, its wrapper, and the installed cron wrapper around both.
+WATCHDOG_SCRIPT_PREFIXES = ("supervisor_watchdog", "run-supervisor-watchdog")
 HUMAN_ACTORS = frozenset({"human/ops", "human", "ops"})
 # Proof needs one completed loop of the new process, which took 31s on the live
 # fleet on 2026-11-06 and grows with the amount of work queued.
@@ -448,8 +449,12 @@ def stop_supervisors(runtime: Path) -> str | None:
     return f"supervisors of {runtime} did not stop: {remaining}" if remaining else None
 
 
-def watchdog_pids(runtime: Path) -> list[int]:
-    """Live watchdog runs serving ``runtime``, whether started by path or stable link."""
+def watchdog_pids(runtime: Path, retired_link: Path | None = None) -> list[int]:
+    """Live watchdog runs serving ``runtime``, whether started by path or stable link.
+
+    A path through ``retired_link`` no longer resolves, but whatever was started
+    through it was started while it still named ``runtime``.
+    """
     matches: list[int] = []
     for proc_dir in Path("/proc").iterdir():
         if not proc_dir.name.isdigit() or int(proc_dir.name) == os.getpid():
@@ -459,14 +464,18 @@ def watchdog_pids(runtime: Path) -> list[int]:
         except OSError:
             continue
         # The interpreter's script argument, not any process that mentions it.
-        script = next((Path(part) for part in argv[:3] if Path(part).name in WATCHDOG_SCRIPTS), None)
+        script = next((Path(part) for part in argv[:3] if Path(part).name.startswith(WATCHDOG_SCRIPT_PREFIXES)), None)
         if script is None:
             continue
         try:
             cwd = (proc_dir / "cwd").resolve(strict=True)
         except OSError:
             cwd = None
-        if cwd == runtime or (script.is_absolute() and script.resolve().is_relative_to(runtime)):
+        if (
+            cwd == runtime
+            or (script.is_absolute() and script.resolve().is_relative_to(runtime))
+            or (retired_link is not None and script.is_relative_to(retired_link))
+        ):
             matches.append(int(proc_dir.name))
     return sorted(matches)
 
@@ -481,6 +490,27 @@ def wait_for_watchdog_exit(runtime: Path) -> None:
         if time.monotonic() >= deadline:
             raise RuntimeError(f"watchdogs of {runtime} did not exit: {pids}")
         time.sleep(SWITCH_LOCK_RETRY_SECONDS)
+
+
+def retire_runtime_link(link: Path, runtime: Path) -> None:
+    """Take the stable entry away and confirm that no watchdog of ``runtime`` is left.
+
+    Cron starts watchdogs through the link, so an exit seen while it still names
+    the old version proves nothing about the next moment. With the link gone no
+    further one can start, and the check after that is final. The link is put
+    back while a run that slipped in finishes: status commands use it too, and
+    they fail, writing nothing, for as long as it is missing.
+    """
+    deadline = time.monotonic() + WATCHDOG_EXIT_TIMEOUT_SECONDS
+    while True:
+        wait_for_watchdog_exit(runtime)
+        link.unlink()
+        pids = watchdog_pids(runtime, link)
+        if not pids:
+            return
+        point_link(link, runtime)
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"watchdogs of {runtime} did not exit: {pids}")
 
 
 def unsettled_human_records(status_root: Path) -> list[str]:
@@ -517,11 +547,13 @@ def unsettled_human_records(status_root: Path) -> list[str]:
                 found.append(f"{task_id}: unconsumed continuation approval")
         for handoff in handoffs:
             task_id = str(handoff.get("task_id"))
-            if (
-                task_id in tasks
-                and handoff.get("status") not in {"done", "superseded"}
-                and human(handoff.get("to"))
-            ):
+            # `assign` keeps a replaced handoff as superseded while a live holder
+            # or a merge_group recovery still needs it; only a branch retarget
+            # supersedes one for good.
+            settled = handoff.get("status") == "done" or (
+                handoff.get("status") == "superseded" and handoff.get("superseded_by_branch")
+            )
+            if task_id in tasks and not settled and human(handoff.get("to")):
                 found.append(f"{task_id}: unsettled handoff to Human/Ops")
         return found
     except (OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
@@ -772,24 +804,21 @@ def main(argv: list[str] | None = None) -> int:
         restore_file(launcher, launcher_before)
 
     # Fixed order under one hold of the singleton lock: stop the previous
-    # version, confirm its watchdog runs have exited, read the board nobody of
-    # that version writes any more, then publish the stable entry points. Only
-    # after the lock is released can any version start, and only the selected
-    # one is reachable by then.
+    # version, retire its entry point and confirm its watchdog runs have exited,
+    # read the board nobody of that version writes any more, and only then
+    # publish the stable entry points. Only after the lock is released can any
+    # version start, and only the selected one is reachable by then.
     replaces = previous is not None and previous != target
     try:
         with switch_lock(config, stop_previous):
-            if replaces:
-                wait_for_watchdog_exit(previous)
-            require_settled_human_records(status_root)
             try:
+                if replaces:
+                    retire_runtime_link(link, previous)
+                require_settled_human_records(status_root)
                 # Install the stable entry point before changing the runtime
                 # symlink so every status writer follows the same code plane.
                 replace_file(launcher, status_launcher(link), 0o755)
                 point_link(link, target)
-                # Cron may have started one more through the link before it moved.
-                if replaces:
-                    wait_for_watchdog_exit(previous)
             except BaseException:
                 restore_selection()
                 raise

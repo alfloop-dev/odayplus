@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import copy
 import json
+import os
+import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -20,9 +22,12 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import common  # noqa: E402
 import supervisor  # noqa: E402
+import ai_status  # noqa: E402  (supervisor puts scripts/ on the path)
 
 dispatch_engine = supervisor.dispatch_engine
+status_transition = supervisor.status_transition
 
 TASK_ID = "DEV-FIX-REPEAT-001"
 HEAD = "1111111122222222333333334444444455555555"
@@ -83,15 +88,38 @@ class Fleet:
     def task(self) -> dict:
         return self.board["tasks"][0]
 
-    def note(self, agent: str, message: str) -> None:
-        """What `ai-status.sh note` leaves on the card."""
-        version = len(self.task["note_history"]) + 1
-        now = supervisor.utc_now()
-        self.task["note_history"].append(
-            {"event_id": f"note-{version}", "event_version": version, "ts": now,
-             "agent": agent, "type": "note", "task_id": TASK_ID, "message": message}
-        )
-        self.task.update(next=message, last_update=now)
+    def note(self, agent: str, message: str, *flags: str) -> dict:
+        """`ai-status.sh note`, by its own writer."""
+        with (
+            mock.patch.dict(os.environ, {"AI_NAME": agent}),
+            mock.patch.object(ai_status, "LOG_FILE", self.root / "notes.jsonl"),
+            mock.patch.object(ai_status, "status_runtime_config", return_value=self.config),
+        ):
+            ai_status.command_note(self.board, [TASK_ID, message, *flags])
+        return self.task["note_history"][-1]
+
+    def decide(self, note: dict, message: str = "decided; go on") -> None:
+        """The Orchestrator's decision on one note."""
+        self.note("Orchestrator", message, f"--event-id={note['event_id']}", f"--event-version={note['event_version']}")
+
+    def record_launch(self, event: dict) -> bool:
+        """The dispatcher's own launch record, through its real entry and writer."""
+        launcher = self.root / "scripts" / "ai-status.sh"
+        launcher.parent.mkdir(exist_ok=True)
+        launcher.touch(mode=0o700)
+        paths = {**self.config["paths"], "status_file": str(self.root / "ai-status.json")}
+
+        def launch(argv: list[str], *, env: dict, **_kwargs) -> subprocess.CompletedProcess:
+            assert argv[1:3] == ["note", TASK_ID]
+            self.note(env["AI_NAME"], *argv[3:])
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with (
+            mock.patch.object(supervisor, "load_status", side_effect=lambda *_a, **_k: copy.deepcopy(self.board)),
+            mock.patch.object(supervisor, "resolve_task_progress_head", return_value=HEAD),
+            mock.patch.object(status_transition.subprocess, "run", side_effect=launch),
+        ):
+            return status_transition.sync_dispatched_task_status({**self.config, "paths": paths}, event)
 
     def _commit(self, _config: dict, status: dict, **_kwargs) -> bool:
         """The dispatcher's own board writes land on this board, not on a real one."""
@@ -135,7 +163,7 @@ class Fleet:
         self.state = supervisor.load_runtime_state(self.config)
         supervisor.save_runtime_state(self.config, self.state)
 
-    def run_worker(self, *, note: str | None = "still blocked on the tool PR number", **outcome) -> dict:
+    def run_worker(self, **outcome) -> dict:
         """Launch the queued wake and let its process end; the next tick settles it."""
         [event] = self.events()
         self.runs += 1
@@ -157,10 +185,7 @@ class Fleet:
             "status": "completed" if settled else "started", "attempt_count": 1, "run_id": run_id,
             "lease_owner": run_id, "last_attempt_at": supervisor.utc_now(),
         }
-        # The dispatcher's own launch record, then the worker's own report.
-        self.note("Claude", f"Supervisor resumed {TASK_ID} for finalize after successful dispatch.")
-        if note:
-            self.note("Claude", note)
+        assert self.record_launch(event)
         return worker
 
 
@@ -221,7 +246,10 @@ def test_a_long_configured_lease_window_cannot_stop_retries(fleet: Fleet) -> Non
 @pytest.mark.parametrize("author", ["Orchestrator", "Human/Ops", "Claude2"])
 def test_new_instruction_wakes_on_the_next_tick(fleet: Fleet, author: str) -> None:
     _held(fleet)
-    fleet.note(author, "close without the tool PR number")
+    note = fleet.note(author, "close without the tool PR number")
+    if author != "Orchestrator":
+        assert not fleet.tick(), "a note nobody has decided on yet starts no run"
+        fleet.decide(note)
     assert fleet.tick()
     fleet.run_worker()
     assert not fleet.tick(), "the instruction was read by that run; it is not new any more"
@@ -229,10 +257,57 @@ def test_new_instruction_wakes_on_the_next_tick(fleet: Fleet, author: str) -> No
 
 def test_instruction_left_while_the_worker_runs_is_not_lost(fleet: Fleet) -> None:
     assert fleet.tick()
-    fleet.run_worker(note=None)
+    fleet.run_worker()
     fleet.note("Orchestrator", "the tool PR is #9")
-    fleet.note("Claude", "still blocked on the tool PR number")
     assert fleet.tick()
+
+
+def test_the_launch_record_of_a_finished_run_does_not_stop_the_retry(fleet: Fleet) -> None:
+    """The dispatcher signs it as the owner; it must not wait for a decision like an owner's report."""
+    _held(fleet)
+    fleet.restart()
+    _age_hold(fleet, 1810)
+    assert fleet.tick()
+    assert ai_status.task_undecided_decision_events(fleet.task, state=fleet.board) == []
+    assert not [entry for entry in fleet.board.get("handoffs", []) if entry["to"] == "Orchestrator"]
+    fleet.restart()
+    assert not fleet.tick()
+    assert len(fleet.events()) == 1
+
+
+@pytest.mark.parametrize("message", ["still blocked on the tool PR number", common.finalize_launch_note(TASK_ID)])
+def test_worker_note_waits_for_one_decision_then_wakes_once(fleet: Fleet, message: str) -> None:
+    """Also when it copies the launch text: only the recorded source tells them apart."""
+    fleet.board["_status_write_revision"] = "initial"  # as on a real board; the handover needs it
+    assert fleet.tick()
+    fleet.run_worker()
+    note = fleet.note("Claude", message)
+    for _ in range(2):
+        assert not fleet.tick()
+        fleet.restart()
+    [handoff] = [entry for entry in fleet.board["handoffs"] if entry["to"] == "Orchestrator"]
+    assert handoff["event_id"] == note["event_id"]
+    fleet.decide(note)
+    assert fleet.tick()
+    fleet.restart()
+    assert not fleet.tick()
+
+
+def test_a_launch_record_needs_the_queued_wake_and_its_fixed_text(fleet: Fleet) -> None:
+    assert fleet.tick()
+    [event] = fleet.events()
+    text = common.finalize_launch_note(TASK_ID)
+    for agent, message, source in (
+        ("Claude", text, "evt-unknown"),
+        ("Claude", text, ""),
+        ("Claude", "human sign-off still required", event["event_id"]),
+        ("Claude2", text, event["event_id"]),
+    ):
+        with pytest.raises(SystemExit):
+            fleet.note(agent, message, f"--dispatch-event={source}")
+    assert fleet.task["note_history"] == []
+    assert fleet.record_launch(event)
+    assert fleet.task["note_history"][0]["dispatch_event"]["event_id"] == event["event_id"]
 
 
 @pytest.mark.parametrize(
@@ -306,7 +381,6 @@ def test_worker_reports_and_dispatcher_records_do_not_move_the_deadline(fleet: F
     _held(fleet)
     deadline = fleet.state["finalize_repeat_holds"][TASK_ID]["last_at"]
     fleet.note("Claude", "nothing changed")
-    fleet.note("Claude", f"Supervisor resumed {TASK_ID} for finalize after successful dispatch.")
     fleet.task.update(next="CI status is unresolved (unknown)", last_update=supervisor.utc_now())
     for _ in range(3):
         assert not fleet.tick()
@@ -349,7 +423,7 @@ def test_run_settled_just_before_a_restart_still_holds(fleet: Fleet) -> None:
 )
 def test_interrupted_run_keeps_its_existing_retry(fleet: Fleet, outcome: dict) -> None:
     assert fleet.tick()
-    fleet.run_worker(note=None, **outcome)
+    fleet.run_worker(**outcome)
     assert fleet.tick()
     assert not fleet.state.get("finalize_repeat_holds")
 
@@ -373,7 +447,7 @@ def test_quota_banner_with_a_zero_exit_pauses_the_provider_and_holds_nothing(fle
     fleet.config["paths"]["evidence_dir"] = str(fleet.root / "evidence")
     assert fleet.tick()
     fleet.log.write_text(QUOTA_BANNERS[provider] + "\n", encoding="utf-8")
-    run_id = fleet.run_worker(note=None, provider=provider)["run_id"]
+    run_id = fleet.run_worker(provider=provider)["run_id"]
     assert not fleet.tick(), "the card was woken into a provider that is out of quota"
     assert not fleet.state.get("finalize_repeat_holds")
     settled = fleet.state["workers"][run_id]
