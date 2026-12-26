@@ -296,10 +296,23 @@ def _seed_round_43_misrepaired_board(
     with_benign_followup: bool = True,
     repair_handoff_status: str = "done",
     include_repair_handoff: bool = True,
+    include_supersede_deferred: bool = False,
+    worker_close_event_type: str = "worker_superseded",
 ) -> None:
     _seed_round_43_management_wait(config, status, status_path, log_path)
     task = status["tasks"][0]
 
+    if include_supersede_deferred:
+        _append_log(
+            log_path,
+            {
+                "ts": "2026-12-26T10:25:33Z",
+                "agent": "Orchestrator",
+                "type": "worker_supersede_deferred",
+                "task_id": TASK_ID,
+                "message": "Deferred supersede: worker is still alive with a fresh heartbeat",
+            },
+        )
     _append_log(
         log_path,
         {
@@ -320,14 +333,19 @@ def _seed_round_43_misrepaired_board(
             "message": "No uncommitted work preserved",
         },
     )
+    close_message = (
+        "Background worker process exited after recording meaningful incremental progress; canonical task state is unchanged."
+        if worker_close_event_type == "worker_progress_recorded"
+        else "Worker superseded"
+    )
     _append_log(
         log_path,
         {
             "ts": "2026-12-26T10:26:56Z",
             "agent": "Orchestrator",
-            "type": "worker_superseded",
+            "type": worker_close_event_type,
             "task_id": TASK_ID,
-            "message": "Worker superseded",
+            "message": close_message,
         },
     )
 
@@ -516,6 +534,54 @@ def test_mismatched_management_wait_recovers_idempotently_across_ticks_and_resta
     assert _read_queue(queue_path) == []
 
 
+@pytest.mark.parametrize(
+    "worker_close_event_type,include_supersede_deferred",
+    [
+        ("worker_progress_recorded", True),
+        ("worker_superseded", True),
+        ("worker_progress_recorded", False),
+    ],
+)
+def test_mismatched_management_wait_recovers_with_real_worker_lifecycle_tail(
+    board,
+    worker_close_event_type: str,
+    include_supersede_deferred: bool,
+) -> None:
+    config, status, status_path, log_path, queue_path = board
+    _seed_round_43_misrepaired_board(
+        config,
+        status,
+        status_path,
+        log_path,
+        with_benign_followup=True,
+        include_supersede_deferred=include_supersede_deferred,
+        worker_close_event_type=worker_close_event_type,
+    )
+    initial_blockers = deepcopy(status["blockers"])
+    initial_handoffs = deepcopy(status["handoffs"])
+
+    state = {"workers": {}, "queue": {"events": {}}}
+    assert _run_dispatch(config, state) is True
+
+    recovered = _read_json(status_path)
+    recovered_task = recovered["tasks"][0]
+    assert recovered_task["status"] == "blocked"
+    assert recovered_task["waiting_for"] == "Orchestrator"
+    assert recovered["blockers"] == initial_blockers
+    assert recovered["handoffs"] == initial_handoffs
+    assert len([e for e in _read_log(log_path) if e.get("type") == "task_assignment_waiting_for_restored"]) == 1
+    assert _read_queue(queue_path) == []
+
+    rev_after_recovery = recovered["_status_write_revision"]
+    assert _run_dispatch(config, state) is False
+    assert _run_dispatch(config, {"workers": {}, "queue": {"events": {}}}) is False
+    after_idle = _read_json(status_path)
+    assert after_idle["_status_write_revision"] == rev_after_recovery
+    assert after_idle["tasks"][0]["waiting_for"] == "Orchestrator"
+    assert len([e for e in _read_log(log_path) if e.get("type") == "task_assignment_waiting_for_restored"]) == 1
+    assert _read_queue(queue_path) == []
+
+
 def test_management_decision_resumes_recovered_task_and_dispatches_once(board) -> None:
     config, status, status_path, log_path, queue_path = board
     _seed_round_43_misrepaired_board(config, status, status_path, log_path)
@@ -607,6 +673,8 @@ def test_concurrent_status_revision_change_rejects_recovery(board) -> None:
         "mismatched_task_event_version_last_event",
         "stale_task_event_version_vs_log",
         "human_gate_task",
+        "unknown_log_event_after_blocker",
+        "human_allowlisted_event_after_blocker",
     ],
 )
 def test_fail_closed_when_recovery_evidence_is_conflicting_human_approved_or_incomplete(
@@ -778,6 +846,28 @@ def test_fail_closed_when_recovery_evidence_is_conflicting_human_approved_or_inc
         task["task_event_version"] -= 1
     elif case == "human_gate_task":
         task["task_class"] = "human_gate"
+    elif case == "unknown_log_event_after_blocker":
+        _append_log(
+            log_path,
+            {
+                "ts": "2026-12-26T10:25:33Z",
+                "agent": "Orchestrator",
+                "type": "unknown_lifecycle_event",
+                "task_id": TASK_ID,
+                "message": "Unrecognized native event",
+            },
+        )
+    elif case == "human_allowlisted_event_after_blocker":
+        _append_log(
+            log_path,
+            {
+                "ts": "2026-12-26T10:25:33Z",
+                "agent": "Human/Ops",
+                "type": "worker_supersede_deferred",
+                "task_id": TASK_ID,
+                "message": "Human actor on allowlisted type",
+            },
+        )
     else:
         raise AssertionError(f"Unhandled case: {case}")
 
