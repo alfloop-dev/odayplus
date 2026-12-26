@@ -3385,6 +3385,8 @@ def finalize_conditions(task: dict[str, Any], task_map: dict[str, dict[str, Any]
     there, so counting them would let a run re-arm itself by reporting that
     nothing changed. Only a note by the reviewer, Human/Ops or the Orchestrator
     is an instruction. The launch record is a note too, but signed as the owner.
+    One event is decided once: a later decision on the same event has a new note
+    ID but is not a new instruction, however many were decided in between.
 
     Not `ready_dispatch_signature`: that one ignores dependencies for finalize
     and includes the branch head, which reads as None whenever the remote cannot
@@ -3393,16 +3395,22 @@ def finalize_conditions(task: dict[str, Any], task_map: dict[str, dict[str, Any]
     owner = normalize_agent_id(str(task.get("owner") or ""))
     reviewer = normalize_agent_id(str(task.get("reviewer") or ""))
     authorities = {normalize_agent_id(name) for name in runtime_ai_status.NON_WORKER_ACTORS} | {reviewer}
+    task_id = str(task.get("id") or "").strip()
     notes = task.get("note_history")
-    instruction = next(
-        (
-            note.get("event_id")
-            for note in reversed(notes if isinstance(notes, list) else [])
-            if isinstance(note, dict)
-            and normalize_agent_id(str(note.get("agent") or "")) in authorities - {owner, ""}
-        ),
-        None,
-    )
+    instruction = None
+    decided: set[tuple[str, str, int]] = set()
+    for note in notes if isinstance(notes, list) else []:
+        if (
+            not isinstance(note, dict)
+            or normalize_agent_id(str(note.get("agent") or "")) not in authorities - {owner, ""}
+        ):
+            continue
+        source = runtime_ai_status.orchestrator_note_decided_ref(note, task_id)
+        if source is not None:
+            if source in decided:
+                continue
+            decided.add(source)
+        instruction = note.get("event_id")
     definition = {field: task.get(field) for field in FINALIZE_DEFINITION_FIELDS}
     submission = task.get("review_submission")
     submission = submission if isinstance(submission, dict) else {}

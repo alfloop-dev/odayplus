@@ -294,6 +294,76 @@ def test_worker_note_waits_for_one_decision_then_wakes_once(fleet: Fleet, messag
     assert not fleet.tick()
 
 
+def _finish_run(fleet: Fleet) -> None:
+    """The woken worker ends, the Supervisor restarts, and the card is held."""
+    fleet.run_worker()
+    assert not fleet.tick()
+    fleet.restart()
+    assert not fleet.tick() and fleet.events() == []
+
+
+def _repeat_decision(fleet: Fleet, source: dict, message: str) -> None:
+    """Sent again before and after a reload, it starts nothing."""
+    for _ in range(2):
+        fleet.decide(source, message)
+        assert not fleet.tick() and fleet.events() == [], "one decision restored dispatch twice"
+        fleet.restart()
+        assert not fleet.tick() and fleet.events() == []
+
+
+def test_a_repeated_decision_does_not_wake_again_but_each_new_event_does(fleet: Fleet) -> None:
+    fleet.board["_status_write_revision"] = "initial"
+    assert fleet.tick()
+    fleet.run_worker()
+    sources = []
+    for report in ("still blocked on the tool PR number", "the tool PR is not merged"):
+        source = fleet.note("Claude", report)
+        assert not fleet.tick() and fleet.events() == [], "an undecided event starts no run"
+        fleet.decide(source, "use #9 and finish")
+        assert fleet.tick(), "a new event may be decided and wakes the owner once"
+        _finish_run(fleet)
+        sources.append(source)
+        # Also the older decision, once another event has been decided after it.
+        for decided in sources:
+            _repeat_decision(fleet, decided, "use #9 and finish")
+    fleet.note("Orchestrator", "the tool PR is #10")
+    assert fleet.tick(), "an instruction of its own still wakes"
+
+
+def test_a_repeated_decision_on_a_review_finding_does_not_wake_the_later_closeout(fleet: Fleet) -> None:
+    fleet.board["_status_write_revision"] = "initial"
+    fleet.task.update(status="review", review_reopen_count=2)
+    with (
+        mock.patch.dict(os.environ, {"AI_NAME": "Claude2"}),
+        mock.patch.object(ai_status, "LOG_FILE", fleet.root / "notes.jsonl"),
+    ):
+        ai_status.command_reopen(fleet.board, [TASK_ID, "regression missing", "--reason=review_finding"])
+    finding = fleet.task["review_reopen_history"][-1]
+    assert finding["is_churn"] and finding["count"] == 3
+    assert not fleet.tick() and fleet.events() == []
+    assert fleet.task["status"] == "blocked"
+    fleet.decide(finding, "repair the regression")
+    assert fleet.task["status"] == "in_progress"
+
+    # The repair was approved and merged.
+    fleet.task.update(status="review_approved", approved_head=HEAD, next="PR merged")
+    assert fleet.tick()
+    _finish_run(fleet)
+    _repeat_decision(fleet, finding, "repair the regression")
+
+
+def test_a_repeated_decision_during_the_run_does_not_wake_after_it(fleet: Fleet) -> None:
+    fleet.board["_status_write_revision"] = "initial"
+    _held(fleet)
+    source = fleet.note("Claude", "still blocked on the tool PR number")
+    assert not fleet.tick()
+    fleet.decide(source)
+    assert fleet.tick()
+    fleet.run_worker()
+    fleet.decide(source)
+    assert not fleet.tick()
+
+
 def test_a_launch_record_needs_the_queued_wake_and_its_fixed_text(fleet: Fleet) -> None:
     assert fleet.tick()
     [event] = fleet.events()

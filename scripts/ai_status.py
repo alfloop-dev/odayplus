@@ -1224,40 +1224,39 @@ class OrchestratorDecisionCoverage(NamedTuple):
     bound_legacy_ids: frozenset[str]
 
 
+def orchestrator_note_decided_ref(entry: Any, task_id: str) -> tuple[str, str, int] | None:
+    """The event an Orchestrator note decides, or None when it decides nothing.
+
+    Ordinary Orchestrator notes without decided_event never settle or cover
+    events, and a malformed or future decided_event fails closed.
+    """
+    if not isinstance(entry, dict) or canonical_agent_name(entry.get("agent")) != "Orchestrator":
+        return None
+    ver = entry.get("event_version")
+    if not (
+        entry.get("event_schema_version") == 1
+        and type(ver) is int
+        and ver > 0
+        and str(entry.get("event_id") or "").strip()
+        and str(entry.get("task_id") or task_id).strip() == task_id
+    ):
+        return None
+    ref = _normalized_task_event_ref(task_id, entry.get("decided_event"))
+    return ref if ref is not None and ref[2] < ver else None
+
+
 def task_orchestrator_decision_coverage(
     task: dict[str, Any],
     task_id: str,
 ) -> OrchestratorDecisionCoverage:
-    bound_v1_refs: set[tuple[str, int]] = set()
-    bound_legacy_ids: set[str] = set()
-
-    for entry in task.get("note_history") or []:
-        if not isinstance(entry, dict):
-            continue
-        if canonical_agent_name(entry.get("agent")) != "Orchestrator":
-            continue
-        ver = entry.get("event_version")
-        event_id = str(entry.get("event_id") or "").strip()
-        if not (
-            entry.get("event_schema_version") == 1
-            and type(ver) is int
-            and ver > 0
-            and event_id
-            and str(entry.get("task_id") or task_id).strip() == task_id
-        ):
-            continue
-        if "decided_event" in entry:
-            ref = _normalized_task_event_ref(task_id, entry.get("decided_event"))
-            if ref is not None and ref[2] > 0 and ref[2] < ver:
-                bound_v1_refs.add((ref[1], ref[2]))
-            elif ref is not None and ref[2] == 0 and ref[1].startswith("legacy:"):
-                bound_legacy_ids.add(ref[1])
-            # Malformed or future decided_event fails closed.
-        # Ordinary Orchestrator notes without decided_event never settle or cover events.
-
+    refs = [
+        ref
+        for entry in task.get("note_history") or []
+        if (ref := orchestrator_note_decided_ref(entry, task_id)) is not None
+    ]
     return OrchestratorDecisionCoverage(
-        bound_v1_refs=frozenset(bound_v1_refs),
-        bound_legacy_ids=frozenset(bound_legacy_ids),
+        bound_v1_refs=frozenset((ref[1], ref[2]) for ref in refs if ref[2] > 0),
+        bound_legacy_ids=frozenset(ref[1] for ref in refs if ref[2] == 0),
     )
 
 
