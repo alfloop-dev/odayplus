@@ -1,9 +1,9 @@
 {
   "schema_version": "2.0.0",
   "registry_id": "ODP-RELEASE-GATE-REGISTRY",
-  "task_id": "ODP-STAGING-ADMISSION-F2A97F430-1783",
-  "generated_at": "2026-12-08",
-  "description": "Rebind staging admission to #1783 B-path core-ops rolling-update candidate f2a97f4308908d14b8d3217841381b8abeb0e7b0 (PR #1873 migration 0033 + PR #1870 watch_window zero-count distribution p95 & LB OIDC Cloud Scheduler API probe fix on top of live odp-23959badb6e5; Runtime Release staging build 47982790380, core-ops manifest sha256:8f6e042f04c02de4aada8bf2ec09ea61bd34cb3678296bad1878af5d2f7d9063 with rollback_release bound to odp-23959badb6e5) at the dev-verified staging admission boundary. Exact push CI 47979225161 and merge_group CI 47973305656 passed cleanly across all 7 product lanes and orchestrator. Old production DB oday, old user oday_app, old staging odp-9de70f949915, and all existing GCS lease records remain preserved untouched.",
+  "task_id": "ODP-STAGING-ADMISSION-B8EAC0BF33-P10",
+  "generated_at": "2026-12-26",
+  "description": "Rebind staging admission to P10 core-ops candidate b8eac0bf333f00b11abf455da650d0730013d0b3 (odp-b8eac0bf333f, includes #2171 DEV-14, #2163 DEV-10, #2168 DEV-13, #2082 DEV-8; Runtime Release staging build 51924313272, core-ops manifest sha256:e4df8890ed810bfbd0dfd1406fdb584925e26891b49e684b101463825d53a80b with rollback_release bound to odp-23959badb6e5) at the dev-verified staging admission boundary. Exact push CI 51919941789, merge_group CI 51916401801, merge queue review gate 51916401783, and Dev auto deploy 51923428723 passed cleanly. Old production DB oday, old user oday_app, old staging odp-9de70f949915, and all existing GCS lease records remain preserved untouched.",
   "migration": {
     "from_schema_version": "1.0.0",
     "source_registry_id": "ODP-RELEASE-GATE-REGISTRY",
@@ -12,21 +12,21 @@
     "re_attestation_required": true
   },
   "release": {
-    "candidate_sha": "f2a97f4308908d14b8d3217841381b8abeb0e7b0",
+    "candidate_sha": "b8eac0bf333f00b11abf455da650d0730013d0b3",
     "candidate_ref": "refs/heads/dev",
     "manifest_ref": "docs/evidence/gates/RELEASE_MANIFEST.json",
-    "manifest_digest": "sha256:8f6e042f04c02de4aada8bf2ec09ea61bd34cb3678296bad1878af5d2f7d9063",
+    "manifest_digest": "sha256:e4df8890ed810bfbd0dfd1406fdb584925e26891b49e684b101463825d53a80b",
     "stage": "dev-verified",
     "environment": "dev",
     "admission_target": "staging",
     "decision": "go",
     "decision_owner": "Human/Ops",
-    "decision_date": "2026-12-08",
-    "decision_note": "GO for staging admission only under HUMANOPS-STAGING-ADMISSION-20261208B-R1783 (owner 蔡尚志 standing #1783 B-path authorization & Option A rolling-update approval): candidate f2a97f4308908d14b8d3217841381b8abeb0e7b0 (PR #1873 + PR #1870), core-ops staging manifest sha256:8f6e042f04c02de4aada8bf2ec09ea61bd34cb3678296bad1878af5d2f7d9063 (rollback_release bound to live odp-23959badb6e5), build 47982790380, push CI 47979225161, merge_group CI 47973305656. Authorizes ephemeral staging rehearsal for odp-f2a97f430890.",
+    "decision_date": "2026-12-26",
+    "decision_note": "GO for staging admission only under HUMANOPS-STAGING-ADMISSION-20261226-P10 (owner 蔡尚志 instruction '都處理好' in Antigravity conversation 872c31da-5be0-4d61-a710-726819fda6a0): candidate b8eac0bf333f00b11abf455da650d0730013d0b3, core-ops staging manifest sha256:e4df8890ed810bfbd0dfd1406fdb584925e26891b49e684b101463825d53a80b (rollback_release bound to odp-23959badb6e5), build 51924313272, push CI 51919941789, merge_group CI 51916401801, Dev deploy 51923428723. Authorizes ephemeral staging rehearsal for odp-b8eac0bf333f; GitHub staging environment required_reviewers approval remains enforced.",
     "human_signoff": {
-      "approver": "Human/Ops (owner 蔡尚志, standing #1783 B-path authorization + Option A rolling-update approval in Antigravity conversation 22399345-f387-4dca-9438-6dcf570c24ea)",
-      "date": "2026-12-08",
-      "approval_id": "HUMANOPS-STAGING-ADMISSION-20261208B-R1783"
+      "approver": "Human/Ops (owner 蔡尚志, '都處理好' in Antigravity conversation 872c31da-5be0-4d61-a710-726819fda6a0)",
+      "date": "2026-12-26",
+      "approval_id": "HUMANOPS-STAGING-ADMISSION-20261226-P10"
     }
   },
   "gates": [
@@ -38,8 +38,8 @@
       "owner": "Codex2",
       "reviewer": "Claude",
       "status": "passed",
-      "status_date": "2026-12-08",
-      "release_sha": "f2a97f4308908d14b8d3217841381b8abeb0e7b0",
+      "status_date": "2026-12-26",
+      "release_sha": "b8eac0bf333f00b11abf455da650d0730013d0b3",
       "stage": "candidate-built",
       "environment": "dev",
       "admission_target": "dev",
@@ -69,6 +69,19 @@
       ],
       "receipts": [
         {
+          "receipt_id": "gate-0-b8eac0bf333f-ci",
+          "release_sha": "b8eac0bf333f00b11abf455da650d0730013d0b3",
+          "result": "pass",
+          "recorded_at": "2026-12-26T10:39:00Z",
+          "recorded_by": "Antigravity (exact candidate CI reconciliation)",
+          "artifact": "docs/evidence/runtime/ODP-STAGING-ADMISSION-B8EAC0BF33-P10/candidate-ci-b8eac0bf33.json",
+          "gate_name": "Code Gate",
+          "summary": "Exact push CI 51919941789, merge_group CI 51916401801, merge queue review gate 51916401783, and Dev auto deploy 51923428723 on b8eac0bf333f00b11abf455da650d0730013d0b3 all succeeded across all lanes; Runtime Release staging build 51924313272 produced immutable core-ops digests."
+        }
+      ],
+      "blockers": [],
+      "historical_receipts": [
+        {
           "receipt_id": "gate-0-f2a97f430890-ci",
           "release_sha": "f2a97f4308908d14b8d3217841381b8abeb0e7b0",
           "result": "pass",
@@ -76,11 +89,9 @@
           "recorded_by": "Antigravity (exact candidate CI reconciliation)",
           "artifact": "docs/evidence/runtime/ODP-STAGING-ADMISSION-F2A97F430-1783/candidate-ci-f2a97f430.json",
           "gate_name": "Code Gate",
-          "summary": "Exact push CI 47979225161 and merge_group CI 47973305656 on f2a97f4308908d14b8d3217841381b8abeb0e7b0 both ran and succeeded across all lanes; Runtime Release staging build 47982790380 produced immutable core-ops digests."
-        }
-      ],
-      "blockers": [],
-      "historical_receipts": [
+          "summary": "Exact push CI 47979225161 and merge_group CI 47973305656 on f2a97f4308908d14b8d3217841381b8abeb0e7b0 both ran and succeeded across all lanes; Runtime Release staging build 47982790380 produced immutable core-ops digests.",
+          "superseded_by_candidate": "b8eac0bf333f00b11abf455da650d0730013d0b3"
+        },
         {
           "receipt_id": "gate-0-cac8ec6a3ba8-ci",
           "release_sha": "cac8ec6a3ba8e225c375e9f58e6c3b350e07ba61",
@@ -339,8 +350,8 @@
       "owner": "Claude",
       "reviewer": "Codex2",
       "status": "blocked",
-      "status_date": "2026-12-08",
-      "release_sha": "f2a97f4308908d14b8d3217841381b8abeb0e7b0",
+      "status_date": "2026-12-26",
+      "release_sha": "b8eac0bf333f00b11abf455da650d0730013d0b3",
       "stage": "candidate-built",
       "environment": "dev",
       "admission_target": "dev",
@@ -450,8 +461,8 @@
       "owner": "Codex2",
       "reviewer": "Claude",
       "status": "passed-with-deviation",
-      "status_date": "2026-12-08",
-      "release_sha": "f2a97f4308908d14b8d3217841381b8abeb0e7b0",
+      "status_date": "2026-12-26",
+      "release_sha": "b8eac0bf333f00b11abf455da650d0730013d0b3",
       "stage": "dev-verified",
       "environment": "dev",
       "admission_target": "staging",
@@ -487,6 +498,19 @@
       ],
       "receipts": [
         {
+          "receipt_id": "gate-2-b8eac0bf333f-20261226",
+          "release_sha": "b8eac0bf333f00b11abf455da650d0730013d0b3",
+          "result": "pass",
+          "recorded_at": "2026-12-26T10:39:00Z",
+          "recorded_by": "Antigravity (per-job CI reconciliation; Human/Ops staging admission authorization)",
+          "artifact": "docs/evidence/runtime/ODP-STAGING-ADMISSION-B8EAC0BF33-P10/candidate-ci-b8eac0bf33.json",
+          "gate_name": "Data Gate",
+          "summary": "product-db, product-lint-unit, and product-e2e-gate passed directly on b8eac0bf333f00b11abf455da650d0730013d0b3 (push CI 51919941789, merge_group CI 51916401801). Remaining data-plane checks remain covered under the approved core-ops staging deviation."
+        }
+      ],
+      "blockers": [],
+      "historical_receipts": [
+        {
           "receipt_id": "gate-2-f2a97f430890-20261208",
           "release_sha": "f2a97f4308908d14b8d3217841381b8abeb0e7b0",
           "result": "pass",
@@ -494,11 +518,9 @@
           "recorded_by": "Antigravity (per-job CI reconciliation; Human/Ops #1783 B-path staging authorization)",
           "artifact": "docs/evidence/runtime/ODP-STAGING-ADMISSION-F2A97F430-1783/candidate-ci-f2a97f430.json",
           "gate_name": "Data Gate",
-          "summary": "product-db (including Alembic 0033), product-lint-unit, and product-e2e-gate passed directly on f2a97f4308908d14b8d3217841381b8abeb0e7b0 (push CI 47979225161, merge_group CI 47973305656). Remaining data-plane checks remain covered under the approved core-ops staging deviation."
-        }
-      ],
-      "blockers": [],
-      "historical_receipts": [
+          "summary": "product-db (including Alembic 0033), product-lint-unit, and product-e2e-gate passed directly on f2a97f4308908d14b8d3217841381b8abeb0e7b0 (push CI 47979225161, merge_group CI 47973305656). Remaining data-plane checks remain covered under the approved core-ops staging deviation.",
+          "superseded_by_candidate": "b8eac0bf333f00b11abf455da650d0730013d0b3"
+        },
         {
           "receipt_id": "gate-2-cac8ec6a3ba8-20261208",
           "release_sha": "cac8ec6a3ba8e225c375e9f58e6c3b350e07ba61",
@@ -691,8 +713,8 @@
       "owner": "Codex2",
       "reviewer": "Antigravity2",
       "status": "blocked",
-      "status_date": "2026-12-08",
-      "release_sha": "f2a97f4308908d14b8d3217841381b8abeb0e7b0",
+      "status_date": "2026-12-26",
+      "release_sha": "b8eac0bf333f00b11abf455da650d0730013d0b3",
       "stage": "staging-verified",
       "environment": "staging",
       "admission_target": "production",
@@ -723,7 +745,7 @@
       ],
       "receipts": [],
       "blockers": [
-        "No Model and Evaluation Gate receipt is bound to f2a97f4308908d14b8d3217841381b8abeb0e7b0; ephemeral staging rehearsal pending."
+        "No Model and Evaluation Gate receipt is bound to b8eac0bf333f00b11abf455da650d0730013d0b3; ephemeral staging rehearsal pending."
       ],
       "historical_receipts": [
         {
@@ -769,8 +791,8 @@
       "owner": "Claude",
       "reviewer": "Antigravity2",
       "status": "blocked",
-      "status_date": "2026-12-08",
-      "release_sha": "f2a97f4308908d14b8d3217841381b8abeb0e7b0",
+      "status_date": "2026-12-26",
+      "release_sha": "b8eac0bf333f00b11abf455da650d0730013d0b3",
       "stage": "candidate-built",
       "environment": "dev",
       "admission_target": "dev",
@@ -806,7 +828,7 @@
       ],
       "receipts": [],
       "blockers": [
-        "The H01/dev-only npm deviation was accepted for dev candidate be095f9f4 only (HUMANOPS-DEV-ADMISSION-20261117B, receipt gate-4-be095f9f405f-20261117). Candidate f2a97f430890 needs a fresh Human/Ops disposition (HD-07) before this gate clears; product-security passed directly on f2a97f430890 (push CI 47979225161, merge_group CI 47973305656) and staging build 47982790380 npm audit passed with 0 findings, but neither replaces that disposition."
+        "The H01/dev-only npm deviation was accepted for dev candidate be095f9f4 only (HUMANOPS-DEV-ADMISSION-20261117B, receipt gate-4-be095f9f405f-20261117). Candidate b8eac0bf333f needs a fresh Human/Ops disposition (HD-07) before this gate clears; product-security passed directly on b8eac0bf333f (push CI 51919941789, merge_group CI 51916401801) and staging build 51924313272 npm audit passed with 0 high/critical findings (1 moderate below threshold), but neither replaces that disposition."
       ],
       "historical_receipts": [
         {
@@ -848,8 +870,8 @@
       "owner": "Codex2",
       "reviewer": "Human/Ops",
       "status": "blocked",
-      "status_date": "2026-12-08",
-      "release_sha": "f2a97f4308908d14b8d3217841381b8abeb0e7b0",
+      "status_date": "2026-12-26",
+      "release_sha": "b8eac0bf333f00b11abf455da650d0730013d0b3",
       "stage": "staging-verified",
       "environment": "staging",
       "admission_target": "production",
@@ -884,7 +906,7 @@
       ],
       "receipts": [],
       "blockers": [
-        "No E2E, Performance and UAT Gate receipt is bound to f2a97f4308908d14b8d3217841381b8abeb0e7b0; ephemeral staging rehearsal pending."
+        "No E2E, Performance and UAT Gate receipt is bound to b8eac0bf333f00b11abf455da650d0730013d0b3; ephemeral staging rehearsal pending."
       ],
       "historical_receipts": [
         {
@@ -930,8 +952,8 @@
       "owner": "Claude",
       "reviewer": "Human/Ops",
       "status": "blocked",
-      "status_date": "2026-12-08",
-      "release_sha": "f2a97f4308908d14b8d3217841381b8abeb0e7b0",
+      "status_date": "2026-12-26",
+      "release_sha": "b8eac0bf333f00b11abf455da650d0730013d0b3",
       "stage": "staging-verified",
       "environment": "staging",
       "admission_target": "production",
@@ -983,7 +1005,7 @@
       ],
       "receipts": [],
       "blockers": [
-        "No Ops, Release and Audit Gate receipt is bound to f2a97f4308908d14b8d3217841381b8abeb0e7b0; production admission awaits f2a97f430890 ephemeral staging rehearsal."
+        "No Ops, Release and Audit Gate receipt is bound to b8eac0bf333f00b11abf455da650d0730013d0b3; production admission awaits b8eac0bf333f ephemeral staging rehearsal."
       ],
       "historical_receipts": [
         {
@@ -1023,35 +1045,41 @@
     }
   ],
   "candidate_rebind": {
-    "task_id": "ODP-STAGING-ADMISSION-CAC8EC6A3-1783",
-    "from_candidate_sha": "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
-    "to_candidate_sha": "cac8ec6a3ba8e225c375e9f58e6c3b350e07ba61",
-    "from_manifest_digest": "sha256:db712a6c87071b8983304ebc2872a33aa55e557e96cd9735ba931fd0c4fbe882",
-    "to_manifest_digest": "sha256:447a387f4b4682740768c9602ce705daf6914a0b5f27757e26076b77e0b922d1",
+    "task_id": "ODP-STAGING-ADMISSION-B8EAC0BF33-P10",
+    "from_candidate_sha": "f2a97f4308908d14b8d3217841381b8abeb0e7b0",
+    "to_candidate_sha": "b8eac0bf333f00b11abf455da650d0730013d0b3",
+    "from_manifest_digest": "sha256:8f6e042f04c02de4aada8bf2ec09ea61bd34cb3678296bad1878af5d2f7d9063",
+    "to_manifest_digest": "sha256:e4df8890ed810bfbd0dfd1406fdb584925e26891b49e684b101463825d53a80b",
     "re_attestation_required": true,
-    "reason": "Rebind from 23959badb6e5d6b0d02c22cb2e61c63a6baeab6b to cac8ec6a3ba8e225c375e9f58e6c3b350e07ba61 to include PR #1870 (ODP-PROD-WATCH-AND-API-PROBE-1783: fix watch_window zero-count distribution p95 and replace blocked .run.app API uptime check with LB OIDC Cloud Scheduler probe). Exact merge_group CI 47945947493 succeeded across all 11 active jobs (all 7 product lanes, zero scope skips); Runtime Release staging build 47954084663 sealed sha256:447a387f4b4682740768c9602ce705daf6914a0b5f27757e26076b77e0b922d1 with rollback_release bound to odp-23959badb6e5. Post-merge push CI 47953574810 was still in_progress at evidence recording time and is tracked truthfully as an observation rather than claimed complete.",
+    "reason": "Rebind from f2a97f4308908d14b8d3217841381b8abeb0e7b0 to b8eac0bf333f00b11abf455da650d0730013d0b3 for ODP-P10-REMOTE-VISUAL-APPROVAL-001 ephemeral staging deployment rehearsal (investigate network-scoring 503, release-identity 504, and re-capture F11). Exact push CI 51919941789, merge_group CI 51916401801, merge queue review gate 51916401783, and Dev auto deploy 51923428723 all succeeded. Runtime Release staging build 51924313272 sealed sha256:e4df8890ed810bfbd0dfd1406fdb584925e26891b49e684b101463825d53a80b with rollback_release bound to odp-23959badb6e5.",
     "build_run": {
       "workflow": "Runtime Release",
-      "run_id": 47954084663,
-      "run_url": "https://github.com/alfloop-dev/odayplus/actions/runs/47954084663",
+      "run_id": 51924313272,
+      "run_url": "https://github.com/alfloop-dev/odayplus/actions/runs/51924313272",
       "event": "workflow_dispatch",
       "phase": "build",
       "environment": "staging",
       "release_profile": "core-ops",
       "conclusion": "success",
-      "release_sha_input": "cac8ec6a3ba8e225c375e9f58e6c3b350e07ba61",
+      "release_sha_input": "b8eac0bf333f00b11abf455da650d0730013d0b3",
       "deploy_jobs": "skipped; no lease supplied, nothing deployed",
-      "evidence": "docs/evidence/runtime/ODP-STAGING-ADMISSION-CAC8EC6A3-1783/hosted-artifacts/run-47954084663"
+      "evidence": "docs/evidence/runtime/ODP-STAGING-ADMISSION-B8EAC0BF33-P10"
     },
     "candidate_ci_runs": [
-      47945947493
+      51919941789,
+      51916401801,
+      51916401783,
+      51923428723
     ],
-    "candidate_ci_evidence": "docs/evidence/runtime/ODP-STAGING-ADMISSION-CAC8EC6A3-1783/candidate-ci-cac8ec6a3.json",
+    "candidate_ci_evidence": "docs/evidence/runtime/ODP-STAGING-ADMISSION-B8EAC0BF33-P10/candidate-ci-b8eac0bf33.json",
     "candidate_ci_artifacts": [
-      "docs/evidence/runtime/ODP-STAGING-ADMISSION-CAC8EC6A3-1783/hosted-artifacts/run-47945947493/artifacts-manifest.json"
+      "docs/evidence/runtime/ODP-STAGING-ADMISSION-B8EAC0BF33-P10/runtime-release-images.json",
+      "docs/evidence/runtime/ODP-STAGING-ADMISSION-B8EAC0BF33-P10/npm-audit-receipt.json",
+      "docs/evidence/runtime/ODP-STAGING-ADMISSION-B8EAC0BF33-P10/release-environment-receipt.json",
+      "docs/evidence/runtime/ODP-STAGING-ADMISSION-B8EAC0BF33-P10/release-phase-receipt.json"
     ],
-    "approval_id": "HUMANOPS-STAGING-ADMISSION-20261208-R1783",
-    "approval_evidence": "docs/evidence/runtime/ODP-STAGING-ADMISSION-CAC8EC6A3-1783/humanops-staging-admission-authorization-20261208-r1783.json",
+    "approval_id": "HUMANOPS-STAGING-ADMISSION-20261226-P10",
+    "approval_evidence": "docs/evidence/runtime/ODP-STAGING-ADMISSION-B8EAC0BF33-P10/humanops-staging-admission-authorization-20261226-p10.json",
     "approval_status": "approved"
   }
 }
