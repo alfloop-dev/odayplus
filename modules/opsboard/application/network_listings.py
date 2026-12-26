@@ -2929,7 +2929,7 @@ class NetworkListingService:
             failed: bool | None = _recorded_failure(intake)
             try:
                 if intake.get("jobId"):
-                    # A later success leaves the earlier failure on the row.
+                    # Rows settled before ``accept_parsed_fields`` may still hold the earlier failure.
                     status = self._linked_job(intake, tenant_id, read_job).status
                     failed = status == JobStatus.FAILED or (failed and status != JobStatus.SUCCEEDED)
             except NetworkListingPolicyError:
@@ -3578,6 +3578,28 @@ class NetworkListingService:
         self._save_write(write, intake)
         return _copy(intake)
 
+    @staticmethod
+    def accept_parsed_fields(intake: dict[str, Any], parsed: dict[str, dict[str, Any]]) -> dict[str, Any]:
+        """Take a new parse of the source into a case and return the values to check and match.
+
+        The synchronous retry and the durable worker both apply this rule. A
+        person's correction and its reason outlast the new parse, also for a
+        field the source no longer has. The recorded failure was a retrieval
+        that has now succeeded, so it goes too. Nothing is saved here: a caller
+        whose matching fails keeps the stored failure.
+        """
+        from modules.external_data.application.assisted_intake import effective_fields
+
+        fields = dict(parsed)
+        for key, cell in (intake.get("parsedFields") or {}).items():
+            if cell.get("correctedValue") is not None:
+                source = parsed.get(key) or {**cell, "sourceValue": None, "normalizedValue": None}
+                fields[key] = {**source, "correctedValue": cell["correctedValue"],
+                               "correctionReason": cell.get("correctionReason")}
+        intake["parsedFields"] = fields
+        intake.pop("failure", None)
+        return effective_fields(fields)
+
     @_atomic_intake_submission
     def retry_intake(
         self,
@@ -3630,7 +3652,6 @@ class NetworkListingService:
         from modules.external_data.application.assisted_intake import (
             RetrievalFailure,
             content_fingerprint,
-            effective_fields,
             match_listing,
             parse_snapshot,
             resolve_source_policy,
@@ -3742,19 +3763,7 @@ class NetworkListingService:
             intake["snapshotId"] = retrieval.snapshot_id
             intake["capturedAt"] = retrieval.captured_at
 
-            preserved_corrections = {
-                k: (v.get("correctedValue"), v.get("correctionReason"))
-                for k, v in intake["parsedFields"].items()
-                if v.get("correctedValue") is not None
-            }
-
-            intake["parsedFields"] = parse_snapshot(retrieval)
-            for k, (c_val, c_reason) in preserved_corrections.items():
-                if k in intake["parsedFields"]:
-                    intake["parsedFields"][k]["correctedValue"] = c_val
-                    intake["parsedFields"][k]["correctionReason"] = c_reason
-
-            effective_vals = effective_fields(intake["parsedFields"])
+            effective_vals = self.accept_parsed_fields(intake, parse_snapshot(retrieval))
 
             if not missing_assisted_entry_fields(effective_vals):
                 intake["stage"] = "MATCHING"

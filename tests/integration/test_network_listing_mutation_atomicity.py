@@ -50,7 +50,12 @@ from shared.infrastructure.persistence.repositories import (
     DurableDecisionStore,
     DurableListingRepository,
 )
-from shared.jobs.queue import JobDeliveryState, JobStatus, NonRetryableJobError
+from shared.jobs.queue import (
+    JobDeliveryState,
+    JobFenceRejectedError,
+    JobStatus,
+    NonRetryableJobError,
+)
 from tests.intake_registry_fixture import APPROVER, MANAGER, OWNER
 from tests.integration import test_operator_intake_workflow_postgresql as workflow
 from tests.integration.test_intake_registry_calendar_postgresql import _bundle
@@ -2657,7 +2662,7 @@ def test_retry_filter_uses_the_same_answer_as_the_rows(bridge_database, monkeypa
             running={"state": "PARSING", "status": JobStatus.RUNNING},
             normal={"state": "NEEDS_REVIEW", "status": JobStatus.SUCCEEDED},
             finished={"state": "READY", "status": JobStatus.SUCCEEDED},
-            # A retry that succeeded leaves the earlier failure on the row.
+            # A row whose retry succeeded before the worker cleared the earlier failure.
             recovered={"state": "READY", "status": JobStatus.SUCCEEDED, "failure": AGAIN},
         )
         _store_flag(bundle.feature_flag_registry, source=moved)
@@ -2737,6 +2742,211 @@ def test_corrected_case_keeps_its_failed_job_and_can_be_retried(bridge_database,
         accepted = _command(client, "retry", record["id"])
         assert accepted.status_code == 200 and accepted.json()["stage"] == "SUBMITTED", accepted.text
         assert _offers(client, record["id"]) == (False, False)
+    finally:
+        bundle.engine.close()
+
+
+# --- What a retry does with a person's correction, through the real command and worker ----
+
+HUMAN = {"address": "新北市新莊區人工路 9 號 1F"}
+SOURCE_PAGE = {"source_listing_id": "synthetic-1", "address_raw": "新北市新莊區來源路 30 號 1F", "rent_amount": 45000,
+               "area_ping": 16.0, "floor": "1F", "listing_type": "店面", "confidence": 0.92}
+
+
+def _synthetic_source(monkeypatch):
+    """A source whose ``answer`` is a page or an outage code. Parsing and matching stay real."""
+    from apps.worker.assisted_listing_intake import worker
+    from modules.external_data.application import assisted_intake, source_snapshots
+    from modules.external_data.security import assisted_listing_retrieval
+
+    source = SimpleNamespace(answer="FIRST-OUTAGE", matched=[], while_matching=None)
+
+    def fetch(*_args, **_kwargs):
+        if isinstance(source.answer, str):
+            return SimpleNamespace(ok=False, failure=assisted_intake.RetrievalFailure(
+                code=source.answer, summary="Synthetic outage", next_action="Synthetic next action", retryable=True))
+        return SimpleNamespace(ok=True, body=json.dumps(source.answer).encode())
+
+    match = assisted_intake.match_listing
+
+    def matching(**facts):
+        source.matched.append(facts["values"])
+        meanwhile, source.while_matching = source.while_matching, None
+        if meanwhile is not None:
+            meanwhile()
+        return match(**facts)
+
+    _synthetic_approved_policy(monkeypatch)
+    monkeypatch.setattr(assisted_intake, "match_listing", matching)
+    monkeypatch.setattr(source_snapshots, "build_source_snapshot_service",
+                        lambda *_: SimpleNamespace(create_snapshot=lambda **_: "synthetic-snapshot"))
+    monkeypatch.setattr(assisted_listing_retrieval, "RetrievalSecurityGate", lambda **_: SimpleNamespace(fetch=fetch))
+    monkeypatch.setattr(worker, "time", SimpleNamespace(monotonic=monotonic, sleep=lambda _: None))
+    return source
+
+
+def _failed_then_corrected(bundle, source, client, **fields):
+    """The real worker gives up on the source, and a person then enters what they know."""
+    record = _seed_historical_submission(bundle, "https://example.invalid/corrected", linked_job=True)
+    _, job = _run_until_settled(bundle, record["jobId"])
+    assert job.status == JobStatus.FAILED
+    corrected = _command(client, "correct", record["id"], fields=fields)
+    assert corrected.status_code == 200, corrected.text
+    assert corrected.json()["failure"]["code"] == "FIRST-OUTAGE"
+    source.matched.clear()
+    return record
+
+
+def _case(client, intake_id):
+    answer = client.get(f"{BASE}/intake/{intake_id}", headers=_headers())
+    assert answer.status_code == 200, answer.text
+    return answer.json()
+
+
+def _corrections(case):
+    return {name: (cell["correctedValue"], cell["correctionReason"])
+            for name, cell in case["parsedFields"].items() if cell.get("correctedValue") is not None}
+
+
+def _by_hand(fields):
+    return {name: (value, "Synthetic governed reason") for name, value in fields.items()}
+
+
+@live
+@pytest.mark.parametrize("page,fields,stage", [
+    (SOURCE_PAGE, HUMAN, "READY"),
+    # The page still lacks the rent, so the case waits for a person instead of being matched.
+    ({**SOURCE_PAGE, "rent_amount": None}, HUMAN, "AWAITING_ASSISTED_ENTRY"),
+    # Only the correction completes the required fields.
+    ({**SOURCE_PAGE, "rent_amount": None}, {**HUMAN, "rent": 47000}, "READY"),
+    # The page has no such field at all, so the parser returns no cell for it.
+    (SOURCE_PAGE, {**HUMAN, "propertyId": "synthetic-property"}, "READY"),
+], ids=["complete", "missing", "completed-by-hand", "not-on-the-page"])
+def test_retry_keeps_the_correction_and_clears_the_settled_failure(bridge_database, monkeypatch, page, fields, stage):
+    source, bundle = _synthetic_source(monkeypatch), _bundle(bridge_database, monkeypatch)
+    try:
+        client = _client(monkeypatch, bundle)
+        record = _failed_then_corrected(bundle, source, client, **fields)
+        source.answer = page
+        assert _command(client, "retry", record["id"]).status_code == 200
+        executions, job = _run_until_settled(bundle, record["jobId"])
+        case = _case(client, record["id"])
+        print(executions, job.status, case["stage"], case.get("failure"), _corrections(case), source.matched)
+        assert (executions, job.status) == (1, JobStatus.SUCCEEDED)
+        assert _corrections(case) == _by_hand(fields)
+        # The new page is still shown beside the correction, never instead of it.
+        assert case["parsedFields"]["address"]["sourceValue"] == page["address_raw"]
+        assert (case["stage"], case.get("failure")) == (stage, None)
+        assert [{name: values.get(name) for name in fields} for values in source.matched] == (
+            [fields] if stage == "READY" else [])
+        assert _offers(client, record["id"]) == (False, False)
+        assert _filtered(client, {"case": record}, False) == {}
+    finally:
+        bundle.engine.close()
+
+
+@live
+def test_retry_that_fails_again_keeps_the_latest_failure_and_the_correction(bridge_database, monkeypatch):
+    source, bundle = _synthetic_source(monkeypatch), _bundle(bridge_database, monkeypatch)
+    try:
+        client = _client(monkeypatch, bundle)
+        record = _failed_then_corrected(bundle, source, client, **HUMAN)
+        source.answer = "SECOND-OUTAGE"
+        assert _command(client, "retry", record["id"], key="synthetic-second").status_code == 200
+        # The earlier failure stays until this run has an answer of its own.
+        assert _case(client, record["id"])["failure"]["code"] == "FIRST-OUTAGE"
+        _, job = _run_until_settled(bundle, record["jobId"])
+        case = _case(client, record["id"])
+        print(job.status, case["stage"], case["failure"], _corrections(case))
+        assert (job.status, case["stage"], case["failure"]["code"]) == (JobStatus.FAILED, "FAILED", "SECOND-OUTAGE")
+        assert _corrections(case) == _by_hand(HUMAN)
+        assert _offers(client, record["id"]) == (True, True)
+        assert _filtered(client, {"case": record}, True) == {"case": True}
+
+        source.answer = SOURCE_PAGE
+        accepted = _command(client, "retry", record["id"], key="synthetic-third")
+        assert accepted.status_code == 200, accepted.text
+        _run_until_settled(bundle, record["jobId"])
+        settled = _case(client, record["id"])
+        assert (settled["stage"], settled.get("failure")) == ("READY", None)
+        assert _corrections(settled) == _by_hand(HUMAN)
+        # Pressing again returns the receipt, and a new press finds a job that has succeeded.
+        rows = _business_rows(bundle.engine)
+        assert _command(client, "retry", record["id"], key="synthetic-third").json() == accepted.json()
+        assert _command(client, "retry", record["id"], key="synthetic-fourth").status_code == 409
+        assert _business_rows(bundle.engine)["durable_jobs"] == rows["durable_jobs"]
+        assert _case(client, record["id"]) == settled
+    finally:
+        bundle.engine.close()
+
+
+@live
+@pytest.mark.parametrize("kept_in", ["canonical", "legacy"])
+def test_correction_made_while_the_worker_matches_is_not_overwritten(bridge_database, monkeypatch, kept_in):
+    source, bundle = _synthetic_source(monkeypatch), _bundle(bridge_database, monkeypatch)
+    later = {"address": "新北市新莊區後來路 5 號 1F"}
+    try:
+        client = _client(monkeypatch, bundle)
+        record = _failed_then_corrected(bundle, source, client, **HUMAN)
+        if kept_in == "legacy":
+            _keep_in_legacy_store(bundle, record["id"])
+        assert _command(client, "retry", record["id"]).status_code == 200
+        source.answer, answers = SOURCE_PAGE, []
+        source.while_matching = lambda: answers.append(
+            _command(client, "correct", record["id"], key="synthetic-later", fields=later))
+        executions, job = _run_until_settled(bundle, record["jobId"])
+        case = _case(client, record["id"])
+        print(kept_in, answers[0].status_code, executions, job.status, case["stage"], _corrections(case))
+        assert answers[0].status_code == 200, answers[0].text
+        # The overtaken result is refused; the next delivery reads the later correction.
+        assert (executions, job.status) == (2, JobStatus.SUCCEEDED)
+        assert _corrections(case) == _by_hand(later)
+        assert source.matched[-1]["address"] == later["address"]
+        assert (case["stage"], case.get("failure")) == ("READY", None)
+    finally:
+        bundle.engine.close()
+
+
+def _keep_in_legacy_store(bundle, intake_id):
+    """Move one case to the store that predates the canonical one, which has no version check of its own."""
+    legacy = bundle.operator_intake_repository_for_tenant(TENANT)
+    legacy.save_intake(deepcopy(_snapshot_row(bundle, intake_id)["operator_presentation"]))
+    deleted = bundle.engine.execute("DELETE FROM durable_documents WHERE collection = ? AND doc_id = ?",
+                                    ("operator.assisted_intakes", f"{TENANT}:{intake_id}"))
+    assert deleted.rowcount == 1
+
+
+def _snapshot_row(bundle, intake_id):
+    return workflow._snapshot(bundle)[0][intake_id]
+
+
+@live
+@pytest.mark.parametrize("change,error", [
+    ("cut-over", NonRetryableJobError), ("fence", JobFenceRejectedError), ("tenant", Exception)])
+def test_refused_worker_leaves_the_corrected_case_and_its_failure(bridge_database, monkeypatch, change, error):
+    from apps.worker.assisted_listing_intake.worker import handle_assisted_listing_intake
+
+    source, bundle = _synthetic_source(monkeypatch), _bundle(bridge_database, monkeypatch)
+    try:
+        client = _client(monkeypatch, bundle)
+        record = _failed_then_corrected(bundle, source, client, **HUMAN)
+        assert _command(client, "retry", record["id"]).status_code == 200
+        source.answer = SOURCE_PAGE
+        job = _claim_intake_job(bundle, record["jobId"])
+        before = workflow._snapshot(bundle)
+        if change == "cut-over":
+            source.while_matching = lambda: _store_flag(bundle.feature_flag_registry)
+        elif change == "fence":
+            source.while_matching = lambda: bundle.engine.execute(
+                "UPDATE durable_jobs SET fence_token = fence_token + 1 WHERE job_id = ?", (job.job_id,))
+        else:
+            job = replace(job, payload={**job.payload, "tenant_id": OTHER_TENANT})
+        with pytest.raises(error) as refused:
+            handle_assisted_listing_intake(job, bundle)
+        print(change, type(refused.value).__name__, refused.value)
+        assert workflow._snapshot(bundle) == before
+        case = _snapshot_row(bundle, record["id"])["operator_presentation"]
+        assert _corrections(case) == _by_hand(HUMAN) and case["failure"]["code"] == "FIRST-OUTAGE"
     finally:
         bundle.engine.close()
 

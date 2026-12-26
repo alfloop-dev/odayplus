@@ -875,10 +875,20 @@ of several keys sent together only one queues the job.
 correction moves the case on and leaves its job alone. The command then accepts the retry.
 It would accept a `PARTIAL` job in these stages too, but only batch jobs end that way.
 
-**Known gap: such a retry discards the corrected values.** The durable worker replaces the
-parsed fields when it finishes and does not carry `correctedValue` over. The correction
-stays in the audit trail only. Check the case again after the retry. The worker also leaves
-the earlier failure on a case that then succeeds.
+The retry reads the source again and keeps the corrections. `accept_parsed_fields` in
+`network_listings.py` is the one rule for this, used by the synchronous retry and by the
+`assisted-listing-intake` worker. It runs before the required-field check and matching, so
+both use the corrected values:
+
+| After the retry | What the case holds |
+|---|---|
+| A field a person corrected | `correctedValue` and `correctionReason` as they were, beside the values of the new page. If the new page has no such field, the correction stays and `sourceValue` and `normalizedValue` are empty |
+| The source answered and the case was matched, or still lacks a required field | The new stage, and no `failure` |
+| The source failed again | `FAILED` with the latest `failure`; the corrections stay |
+| The save is refused: cutover, lost job lease, or a change made meanwhile | The stored case as it was. After a change made meanwhile, the worker's next attempt reads that change |
+
+A case whose retry succeeded before this rule existed may still show the earlier failure and
+lack the corrected values. Nothing repairs those rows; the correction is in the audit trail.
 
 The list and detail responses carry `retryAvailable`. The inbox text, its buttons, the
 detail screen and the inbox filter all use this one answer. `retry_availability` in
