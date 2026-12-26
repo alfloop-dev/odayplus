@@ -77,7 +77,21 @@ def _write(output_dir: Path, name: str, payload: dict[str, Any]) -> None:
 def _load_existing(output_dir: Path, name: str) -> dict[str, Any] | None:
     path = output_dir / f"{name}.json"
     if path.is_file():
-        return json.loads(path.read_text(encoding="utf-8"))
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            return {
+                "passed": False,
+                "invalid_receipt": True,
+                "error": f"malformed existing {name}.json: {exc}",
+            }
+        if not isinstance(data, dict):
+            return {
+                "passed": False,
+                "invalid_receipt": True,
+                "error": f"malformed existing {name}.json: expected JSON object",
+            }
+        return data
     return None
 
 
@@ -112,6 +126,10 @@ def run_cutover_gate(
     *,
     fresh_phase_names: set[str] | None = None,
 ) -> dict[str, Any]:
+    from delivery_toolchain.release.assisted_listing_intake.drills import (
+        _extract_not_executed_targets,
+        validate_shadow_drill_result,
+    )
     from delivery_toolchain.release.assisted_listing_intake.gates import (
         check_feature_flags,
     )
@@ -120,11 +138,15 @@ def run_cutover_gate(
     flags = check_feature_flags(config)
     live = check_live_runtime_evidence(config)
 
+    shadow_result = phase_results.get("shadow")
+    shadow_valid, shadow_errors = validate_shadow_drill_result(shadow_result, config)
     drill_gates = {
-        name: bool(result.get("passed"))
+        name: (shadow_valid if name == "shadow" else bool(result.get("passed")))
         for name, result in phase_results.items()
         if name not in ("cutover",)
     }
+    if "shadow" not in drill_gates:
+        drill_gates["shadow"] = shadow_valid
     failed_drills = [name for name, ok in drill_gates.items() if not ok]
     required_fresh_phases = {
         "readiness",
@@ -193,8 +215,12 @@ def run_cutover_gate(
     )
     if premature_flags:
         blocked_reasons.append(f"production flags enabled prematurely: {premature_flags}")
+    if not shadow_valid:
+        blocked_reasons.append(f"shadow evidence invalid or incomplete: {shadow_errors}")
     if failed_drills:
         blocked_reasons.append(f"failed drill phases: {failed_drills}")
+
+    shadow_not_executed = _extract_not_executed_targets(shadow_result)
 
     cutover_blocked = bool(blocked_reasons)
     cutover_authorized = not cutover_blocked
@@ -212,6 +238,8 @@ def run_cutover_gate(
         "blocked_reasons": blocked_reasons,
         "drill_gates": drill_gates,
         "failed_drills": failed_drills,
+        "shadow_validation_errors": shadow_errors,
+        "not_executed_targets": shadow_not_executed,
         "fresh_phase_evidence": {
             "required": sorted(required_fresh_phases),
             "present": sorted(fresh_phases),
@@ -319,6 +347,14 @@ def main(argv: list[str] | None = None) -> int:
                         file=sys.stderr,
                     )
                     return 2
+                for dep_name, dep_result in (("killswitch", killswitch), ("migration", migration)):
+                    if dep_result.get("invalid_receipt"):
+                        print(
+                            f"restore drill cannot use invalid {dep_name} receipt: "
+                            f"{dep_result.get('error', 'malformed receipt')}",
+                            file=sys.stderr,
+                        )
+                        return 2
                 results["restore"] = drills.run_restore_drill(
                     work_dir / "restore", killswitch_result=killswitch, migration_result=migration
                 )
@@ -358,9 +394,17 @@ def main(argv: list[str] | None = None) -> int:
             scratch_ctx.cleanup()
 
     live = check_live_runtime_evidence(config)
-    failed = [name for name, result in results.items() if not result.get("passed")]
-    not_executed = []
+    phase_status: dict[str, bool] = {}
+    for name, result in results.items():
+        if name == "shadow":
+            phase_status[name] = drills.validate_shadow_drill_result(result, config)[0]
+        else:
+            phase_status[name] = bool(result.get("passed"))
+    failed = [name for name, ok in phase_status.items() if not ok]
+    not_executed: list[dict[str, Any]] = []
+    seen_targets: set[str] = set()
     if not live["recorded"]:
+        seen_targets.add("live_staging_and_production_canary")
         not_executed.append(
             {
                 "target": "live_staging_and_production_canary",
@@ -373,12 +417,34 @@ def main(argv: list[str] | None = None) -> int:
                 "release_gate": True,
             }
         )
+    for result in results.values():
+        phase_targets = result.get("not_executed_targets")
+        if not isinstance(phase_targets, list):
+            continue
+        for entry in phase_targets:
+            if not isinstance(entry, dict):
+                continue
+            target = entry.get("target")
+            if (
+                target == drills.SHADOW_NOT_EXECUTED_TARGET
+                and entry.get("release_gate") is not True
+            ):
+                continue
+            if isinstance(target, str) and target and target not in seen_targets:
+                seen_targets.add(target)
+                not_executed.append(entry)
+    if (
+        any(phase in results for phase in ("shadow", "canary", "cutover"))
+        and drills.SHADOW_NOT_EXECUTED_TARGET not in seen_targets
+    ):
+        seen_targets.add(drills.SHADOW_NOT_EXECUTED_TARGET)
+        not_executed.append(dict(drills.SHADOW_NOT_EXECUTED_ENTRY))
     summary = {
         "task": "ODP-INTAKE-RELEASE-001",
         "design_ref": "ODP-SD-INTAKE-001 v0.2.1",
         "generated_at": _now(),
         "phases_run": list(results),
-        "phase_status": {name: bool(result.get("passed")) for name, result in results.items()},
+        "phase_status": phase_status,
         "failed_phases": failed,
         "cutover_blocked": results.get("cutover", {}).get("cutover_blocked"),
         "cutover_authorized": results.get("cutover", {}).get("cutover_authorized"),
@@ -387,6 +453,9 @@ def main(argv: list[str] | None = None) -> int:
         "not_executed_targets": not_executed,
         "passed": not failed,
     }
+    if "shadow" in results:
+        summary["shadow_environment"] = results["shadow"].get("environment")
+        summary["shadow_unmeasured_metrics"] = results["shadow"].get("unmeasured_metrics", [])
     if args.phase == "all":
         _write(output_dir, "release-drill-report", summary)
     print(json.dumps(summary, indent=2, sort_keys=True))
