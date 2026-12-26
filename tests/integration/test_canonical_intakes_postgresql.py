@@ -3124,3 +3124,111 @@ def test_canonical_read_and_flag_disable_finish_when_they_interleave(audited_rea
     _denied_once(case, response, expected, "listing_collection" if name == "submission-receipt"
                  else f"intake/{case.intake_id}")
     assert len(case.admin_audit.list_events(correlation_id="synthetic-stop-native-read")) == 1
+
+
+@pytest.fixture
+def audited_commands(audited_reads, native_api):
+    """The canonical commands over the same submitted Intake and durable audit log."""
+    client, intake = native_api[0], audited_reads.intake_id
+    withdrawal = {"reason": "Withdraw this synthetic pending command"}
+    commands = {
+        "submit": ("", command(), None),
+        "cancel": (f"/{intake}/cancel", {"reason": "Cancel this synthetic wait"}, 1),
+        "recheck": (f"/{intake}/source-policy-rechecks", {"reason": "Recheck this synthetic source"}, 1),
+        "assisted": (f"/{intake}/assisted-entry-completions", {
+            "fields": {"address": "Synthetic human address 8", "rent": 43210, "areaPing": 42.5},
+            "reason": "Record explicit synthetic human proposals", "risk_acknowledged": True,
+            "risk_summary": "Initial proposals need later independent review"}, 1),
+        "withdraw-assisted": (f"/{intake}/assisted-entry-completions/{uuid4()}/cancel", withdrawal, 1),
+        "withdraw-recheck": (f"/{intake}/source-policy-rechecks/{uuid4()}/cancel", withdrawal, 1),
+    }
+
+    def send(name, *, key="synthetic-refused-command-0001"):
+        path, body, version = commands[name]
+        headers = {"x-correlation-id": "synthetic-denied-read", "Idempotency-Key": key}
+        if version is not None:
+            headers["If-Match"] = f'W/"{version}"'
+        return client.post("/api/v1/canonical-intakes" + path, json=body, headers=headers)
+
+    return send
+
+
+CANONICAL_COMMANDS = ["submit", "cancel", "recheck", "assisted", "withdraw-assisted", "withdraw-recheck"]
+
+
+@pytest.mark.parametrize("cause", ["scope", "role"])
+@pytest.mark.parametrize("name", CANONICAL_COMMANDS)
+def test_refused_canonical_command_keeps_one_denial_record(canonical_graph, audited_reads, audited_commands, name, cause):
+    caller, ids = audited_reads.caller, audited_reads.ids
+    scope = Scope(tenant_id=ids["tenant"], region_ids=frozenset({str(uuid4())}))
+    caller["principal"] = (replace(caller["principal"], scope=scope) if cause == "scope"
+                           else replace(caller["principal"], roles=frozenset({Role.PRICING_MANAGER})))
+    before = _business(canonical_graph)
+    response = audited_commands(name)
+    denials = audited_reads.recorded()
+    print(name, response.status_code, response.text, [(event.action, event.resource) for event in denials])
+    assert response.status_code == 403, response.text
+    (denial,) = denials
+    # A submission names no stored object yet, so it is refused as a collection.
+    assert (denial.action, denial.resource) == (("create", "listing_collection") if name == "submit"
+                                                else ("update", f"intake/{audited_reads.intake_id}"))
+    assert denial.metadata["reason"] == response.json()["detail"] and denial.actor == ids["actor"]
+    assert denial.metadata["tenant_id"] == ids["tenant"] and not audited_reads.recorded("allow")
+    assert audited_reads.audit_log.open_transactions == [False]
+    assert audited_reads.verify().ok and _business(canonical_graph) == before
+
+
+@pytest.mark.parametrize("name", ["list", "detail", "submit", "cancel"])
+def test_canonical_caller_without_a_verified_tenant_is_refused_as_a_collection(
+    canonical_graph, audited_reads, audited_commands, name,
+):
+    """No Intake is named: nothing in the path was read under a verified tenant."""
+    caller = audited_reads.caller
+    caller["principal"] = replace(caller["principal"], scope=Scope(tenant_id="synthetic-not-a-uuid"))
+    before = _business(canonical_graph)
+    response = audited_reads.read(name) if name in CANONICAL_READS else audited_commands(name)
+    assert (response.status_code, response.json()["detail"]) == (403, "CANONICAL_ACTOR_AND_TENANT_REQUIRED")
+    (denial,) = audited_reads.recorded()
+    assert denial.resource == "listing_collection" and denial.action == (
+        "view" if name in CANONICAL_READS else "update")
+    assert denial.metadata["reason"] == "CANONICAL_ACTOR_AND_TENANT_REQUIRED"
+    assert _business(canonical_graph) == before
+
+
+@pytest.mark.parametrize("name", ["submit", "cancel"])
+def test_unwritable_canonical_command_denial_keeps_the_refusal(audited_reads, audited_commands, native_api, caplog, name):
+    from tests.integration.test_network_listing_mutation_atomicity import RejectsDenials
+
+    native_api[0].app.state.audit_log = RejectsDenials(audited_reads.graph.engine)
+    caller = audited_reads.caller
+    caller["principal"] = replace(caller["principal"], roles=frozenset({Role.PRICING_MANAGER}))
+    response = audited_commands(name)
+    assert (response.status_code, response.json()["detail"]) == (403, "ROLE_DENIED")
+    assert not audited_reads.recorded()
+    (logged,) = [row for row in caplog.records if "denial audit failed" in row.getMessage()]
+    assert "ROLE_DENIED" in logged.getMessage()
+
+
+@pytest.mark.parametrize("refused", [None, "listing"])
+def test_resolved_detail_records_the_intake_listing_and_property_apart(canonical_graph, audited_reads, refused):
+    case, ids = audited_reads, audited_reads.ids
+    region = str(uuid4())
+    with canonical_graph[3].connect() as connection:
+        connection.execute("UPDATE intake.intakes SET resolved_listing_id=%s,region_id=%s WHERE intake_id=%s",
+            (ids["listing"], region, case.intake_id))
+        if refused is None:
+            connection.execute("UPDATE identity.properties SET region_id=%s WHERE tenant_id=%s", (region, ids["tenant"]))
+    case.caller["principal"] = replace(case.caller["principal"], roles=frozenset({Role.SITE_REVIEWER}),
+        scope=Scope(tenant_id=ids["tenant"], region_ids=frozenset({region})))
+    before = _business(canonical_graph)
+    response = case.read("detail")
+    if refused is None:
+        assert response.status_code == 200, response.text
+        assert response.json()["resolution"]["effective_property_id"] == ids["source"]
+        assert [event.resource for event in case.recorded("allow")] == [
+            f"intake/{case.intake_id}", f"listing/{ids['listing']}", f"property/{ids['source']}"]
+        assert not case.recorded()
+    else:
+        _denied_once(case, response, (403, "SCOPE_DENIED"), f"listing/{ids['listing']}")
+        assert not case.recorded("allow")
+    assert _business(canonical_graph) == before

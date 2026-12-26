@@ -1,7 +1,7 @@
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_INBOX_FILTERS, INBOX_FILTER_KEYS } from "../inboxUrlState";
-import { useIntakeInboxQuery } from "../useIntakeInboxQuery";
+import { useIntakeInboxQuery, type IntakeInboxFilterState } from "../useIntakeInboxQuery";
 
 afterEach(cleanup);
 describe("intake URL navigation ownership", () => {
@@ -77,5 +77,74 @@ describe("intake URL navigation ownership", () => {
     expect(push).not.toHaveBeenCalled();
     rerender({ search: "back" });
     expect(result.current.filters.search).toBe("back"); push.mockRestore();
+  });
+
+  // The Next router renders each navigation later than the click that asked for
+  // it. Every request is kept so a case decides when, and whether, it renders.
+  function lateRouter(initial: Partial<IntakeInboxFilterState> = {}) {
+    const requested: IntakeInboxFilterState[] = [];
+    const onChange = (next: IntakeInboxFilterState) => { requested.push(next); };
+    const hook = renderHook(({ filters }) => useIntakeInboxQuery({ filters, onChange }),
+      { initialProps: { filters: { ...DEFAULT_INBOX_FILTERS, ...initial } } });
+    return { requested, result: hook.result,
+      render: (filters: Partial<IntakeInboxFilterState>) => hook.rerender({ filters: { ...DEFAULT_INBOX_FILTERS, ...filters } }) };
+  }
+
+  it("keeps every controlled click when an earlier navigation renders late", () => {
+    const { requested, result, render } = lateRouter({ page: 4 });
+    act(() => result.current.updateFilters({ savedView: "blocked" }));
+    act(() => result.current.updateFilters({ intakeMethod: "URL" }));
+    render(requested[0]);
+    expect(result.current.filters).toMatchObject({ savedView: "blocked", intakeMethod: "" });
+    act(() => result.current.updateFilters({ slaState: "OVERDUE" }));
+    render(requested[1]);
+    act(() => result.current.toggleSort("dueAt"));
+    expect(requested[3]).toMatchObject({ savedView: "blocked", intakeMethod: "URL", slaState: "OVERDUE", sortBy: "dueAt", page: 1 });
+    render(requested[3]);
+    expect(result.current.filters).toEqual(requested[3]);
+  });
+
+  it("does not bring back filters cleared by reset when an earlier navigation renders late", () => {
+    const { requested, result, render } = lateRouter({ viewMode: "map" });
+    act(() => result.current.updateFilters({ search: "台北" }));
+    act(() => result.current.resetFilters());
+    render(requested[0]);
+    act(() => result.current.updateFilters({ savedView: "blocked" }));
+    expect(requested[2]).toMatchObject({ search: "", heatZoneId: "", viewMode: "map", savedView: "blocked" });
+  });
+
+  it("follows a controlled navigation it did not request, even with clicks still waiting", () => {
+    const { requested, result, render } = lateRouter();
+    act(() => result.current.updateFilters({ savedView: "blocked" }));
+    act(() => result.current.updateFilters({ intakeMethod: "URL" }));
+    render({ search: "elsewhere" });
+    act(() => result.current.updateFilters({ slaState: "OVERDUE" }));
+    expect(requested[2]).toMatchObject({ search: "elsewhere", savedView: "all", intakeMethod: "", slaState: "OVERDUE" });
+  });
+
+  it("follows Back to filters it requested earlier once those navigations have rendered", () => {
+    const { requested, result, render } = lateRouter();
+    act(() => result.current.updateFilters({ search: "a" }));
+    act(() => result.current.updateFilters({ search: "ab" }));
+    render(requested[0]);
+    render(requested[1]);
+    render(requested[0]);
+    act(() => result.current.updateFilters({ savedView: "blocked" }));
+    expect(requested[2]).toMatchObject({ search: "a", savedView: "blocked" });
+  });
+
+  it("drops controlled clicks abandoned by browser history navigation", () => {
+    const { requested, result, render } = lateRouter({ search: "a" });
+    act(() => result.current.updateFilters({ search: "ab" }));
+    // Back to another entry with the same filters: nothing new is rendered.
+    act(() => { window.dispatchEvent(new PopStateEvent("popstate")); });
+    act(() => result.current.updateFilters({ savedView: "blocked" }));
+    expect(requested[1]).toMatchObject({ search: "a", savedView: "blocked" });
+    // Back to filters whose own navigation was replaced before it rendered.
+    act(() => result.current.updateFilters({ search: "a", savedView: "all" }));
+    act(() => { window.dispatchEvent(new PopStateEvent("popstate")); });
+    render(requested[1]);
+    act(() => result.current.updateFilters({ intakeMethod: "URL" }));
+    expect(requested[3]).toMatchObject({ search: "a", savedView: "blocked", intakeMethod: "URL" });
   });
 });
