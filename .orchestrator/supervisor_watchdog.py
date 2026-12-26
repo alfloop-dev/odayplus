@@ -35,7 +35,7 @@ from common import (
     write_activity_log,
     write_json,
 )
-from runtime_state import ACTIVE_WORKER_STATUSES, save_runtime_state
+from runtime_state import ACTIVE_WORKER_STATUSES, runtime_state_transaction_lock, save_runtime_state
 
 
 def resolve_repo_path(value: str | Path | None, default: str) -> Path:
@@ -343,6 +343,34 @@ def enter_watchdog_safe_mode(config: dict[str, Any], runtime_state: dict[str, An
     save_runtime_state(config, runtime_state)
 
 
+def charge_restart(config: dict[str, Any], settings: dict[str, Any], attempt: dict[str, Any]) -> None:
+    """Count a start made for a rollout, which the watchdog itself left uncounted."""
+    state = load_watchdog_state(config, settings)
+    state["restart_attempts"].append(attempt)
+    save_watchdog_state(config, state, settings)
+
+
+def refund_restart(config: dict[str, Any], settings: dict[str, Any], start: dict[str, Any]) -> None:
+    """Leave nothing of a start whose selection was lost to whoever took over: no attempt, no safe mode.
+
+    ``start`` names at least its ``new_pid``. The safe mode a start enters
+    carries the time of its attempt.
+    """
+    state = load_watchdog_state(config, settings)
+    charged = [attempt for attempt in state["restart_attempts"] if attempt.get("new_pid") == start["new_pid"]]
+    if charged:
+        state["restart_attempts"] = [attempt for attempt in state["restart_attempts"] if attempt not in charged]
+        save_watchdog_state(config, state, settings)
+    started_at = {attempt.get("at") for attempt in (start, *charged)} - {None}
+    path = config_path(config, "state_file")
+    with runtime_state_transaction_lock(path):
+        runtime_state = load_json(path, default={})
+        watchdog = runtime_state.get("watchdog") or {}
+        if watchdog.get("safe_mode_started_at") in started_at:
+            watchdog.update(safe_mode_until=None, safe_mode_reason=None, safe_mode_started_at=None)
+            write_json(path, runtime_state)
+
+
 def start_supervisor(config: dict[str, Any], settings: dict[str, Any], now: datetime) -> tuple[int, Path]:
     log_dir = config_path(config, "state_file").parent / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -412,6 +440,10 @@ def run_watchdog(config: dict[str, Any], *, restart: bool = False, dry_run: bool
     new_pid: int | None = None
     log_path: Path | None = None
     stopped: dict[int, bool] = {}
+    # A run bound to a selection leaves the shared restart state to its rollout:
+    # only that can tell, once the start is settled, whether it still counts.
+    bound = RUNTIME_SELECTION_ENV_VAR in os.environ
+    attempt: dict[str, Any] | None = None
 
     if not settings.get("enabled", True):
         decision = "observe_only"
@@ -437,7 +469,7 @@ def run_watchdog(config: dict[str, Any], *, restart: bool = False, dry_run: bool
         elif dry_run:
             decision = "restart_supervisor"
             reason = f"dry_run:{health.get('reason')}"
-        elif alive and RUNTIME_SELECTION_ENV_VAR in os.environ:
+        elif alive and bound:
             # The rollout stopped what it replaces before it ran this, so what
             # is alive by now was started by someone else and is theirs to stop.
             decision = "suppress_restart"
@@ -461,17 +493,16 @@ def run_watchdog(config: dict[str, Any], *, restart: bool = False, dry_run: bool
             else:
                 decision = "suppress_restart"
                 reason = f"old_supervisor_not_stopped:{reason}"
-            attempts.append(
-                {
-                    "at": isoformat_utc(now),
-                    "reason": reason,
-                    "old_pid": pid,
-                    "new_pid": new_pid,
-                    "stopped_pids": sorted(stopped),
-                    "log_path": str(log_path) if log_path else None,
-                }
-            )
-            watchdog_state["restart_attempts"] = attempts
+            attempt = {
+                "at": isoformat_utc(now),
+                "reason": reason,
+                "old_pid": pid,
+                "new_pid": new_pid,
+                "stopped_pids": sorted(stopped),
+                "log_path": str(log_path) if log_path else None,
+            }
+            if not bound:
+                attempts.append(attempt)
             for old_pid, was_stopped in stopped.items():
                 if was_stopped:
                     write_activity_log(
@@ -498,7 +529,8 @@ def run_watchdog(config: dict[str, Any], *, restart: bool = False, dry_run: bool
     result["lock_held"] = lock_held
     result["stopped_pids"] = sorted(stopped)
     watchdog_state["last_decision"] = result
-    save_watchdog_state(config, watchdog_state, settings)
+    if not bound:
+        save_watchdog_state(config, watchdog_state, settings)
     append_watchdog_metric(
         config,
         {
@@ -520,6 +552,8 @@ def run_watchdog(config: dict[str, Any], *, restart: bool = False, dry_run: bool
             **result,
         },
     )
+    if bound:
+        result["attempt"] = attempt
     return result
 
 

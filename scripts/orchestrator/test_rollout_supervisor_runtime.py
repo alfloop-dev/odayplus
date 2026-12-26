@@ -318,6 +318,15 @@ class WatchdogRolloutHarness(unittest.TestCase):
         ]
         self.watchdog_state.write_text(json.dumps({"restart_attempts": attempts, **fields}) + "\n")
 
+    def charged(self) -> list[int]:
+        """The starts the shared restart budget counts."""
+        if not self.watchdog_state.exists():
+            return []
+        return [attempt["new_pid"] for attempt in json.loads(self.watchdog_state.read_text())["restart_attempts"]]
+
+    def safe_mode(self) -> object:
+        return json.loads(self.state_file.read_text()).get("watchdog", {}).get("safe_mode_until")
+
     def roll_out(self, *extra: str) -> int:
         with contextlib.redirect_stdout(self.stdout):
             return rollout.main([*watchdog_rollout_args(self.source, self.parent, self.link, self.status_root), *extra])
@@ -627,7 +636,10 @@ class WatchdogRolloutTests(WatchdogRolloutHarness):
                 self.assertEqual(self.link.resolve(), self.previous)
                 self.assertEqual(self.launcher.read_text(), "old writer\n")
                 self.assertEqual(rollout.common.iter_supervisor_pids(self.target), [])
-                self.assertEqual(len(rollout.common.iter_supervisor_pids(self.previous)), 1)
+                recovered = rollout.common.iter_supervisor_pids(self.previous)
+                self.assertEqual(len(recovered), 1)
+                # The failed start and the recovery both count against the restart budget.
+                self.assertEqual([pid in recovered for pid in self.charged()], [False, True])
                 self.stop_everything()
 
     def test_wrong_config_digest_is_not_proof(self) -> None:
@@ -746,7 +758,7 @@ class WatchdogRolloutTests(WatchdogRolloutHarness):
         self.assertIsNone(old.poll())
         self.assertEqual(self.link.resolve(), self.previous)
         self.assertEqual(rollout.common.iter_supervisor_pids(self.target), [])
-        self.assertEqual(json.loads(self.watchdog_state.read_text())["restart_attempts"], [])
+        self.assertEqual(self.charged(), [])
 
     def test_budget_spent_while_preparing_refuses_before_the_switch(self) -> None:
         old = self.spawn_supervisor(self.previous)
@@ -945,8 +957,8 @@ class HumanRecordPreflightTests(WatchdogRolloutHarness):
         self.write_board(human_card(), [])
         real_stop = rollout.stop_supervisors
 
-        def stop_after_late_write(runtime: Path) -> str | None:
-            failure = real_stop(runtime)
+        def stop_after_late_write(runtime: Path, confirm: Callable[[], None]) -> str | None:
+            failure = real_stop(runtime, confirm)
             self.write_board(*self.REFUSED["pending handoff"])
             return failure
 
@@ -1000,7 +1012,7 @@ class HumanRecordPreflightTests(WatchdogRolloutHarness):
         ):
             with self.subTest(stage=stage, old_version=old_version, outcome=outcome):
                 if self.link.resolve() != self.previous:
-                    rollout.stop_supervisors(self.target)
+                    rollout.common.terminate_supervisor_processes(self.target)
                     replace_link(self.link, self.previous)
                 self.write_board(human_card(), [])
                 if not rollout.common.iter_supervisor_pids(self.previous):
@@ -1260,8 +1272,8 @@ class SwitchOrderRolloutTests(SwitchOrderHarness):
         watchdogs: list[subprocess.Popen[bytes]] = []
         published: list[tuple[int | None, bool]] = []
 
-        def wait_then_cron(runtime: Path) -> None:
-            real_wait(runtime)
+        def wait_then_cron(runtime: Path, confirm: Callable[[], None]) -> None:
+            real_wait(runtime, confirm)
             if not watchdogs:
                 watchdogs.append(self.spawn_old_watchdog(2, through_link=True))
 
@@ -1358,7 +1370,7 @@ class SwitchOrderRolloutTests(SwitchOrderHarness):
         ):
             with self.subTest(direction):
                 if self.link.resolve() != self.previous:
-                    rollout.stop_supervisors(self.target)
+                    rollout.common.terminate_supervisor_processes(self.target)
                     replace_link(self.link, self.previous)
                 if not rollout.common.iter_supervisor_pids(self.previous):
                     self.spawn_supervisor(self.previous)
@@ -1556,8 +1568,8 @@ class SwitchOrderRolloutTests(SwitchOrderHarness):
         real_stop = rollout.stop_supervisors
         decisions: list[dict[str, object]] = []
 
-        def stop_then_watchdog(runtime: Path) -> str | None:
-            failure = real_stop(runtime)
+        def stop_then_watchdog(runtime: Path, confirm: Callable[[], None]) -> str | None:
+            failure = real_stop(runtime, confirm)
             if runtime == self.previous and not decisions:
                 decisions.append(self.fire_watchdog())
             return failure
@@ -1586,7 +1598,7 @@ class SwitchOrderRolloutTests(SwitchOrderHarness):
         ):
             with self.subTest(direction):
                 if self.link.resolve() != self.previous:
-                    rollout.stop_supervisors(self.target)
+                    rollout.common.terminate_supervisor_processes(self.target)
                     replace_link(self.link, self.previous)
                 if not rollout.common.iter_supervisor_pids(self.previous):
                     self.spawn_supervisor(self.previous)
@@ -1595,9 +1607,10 @@ class SwitchOrderRolloutTests(SwitchOrderHarness):
                 at_publication: list[tuple[dict[str, object], list[int]]] = []
 
                 def stop(
-                    runtime: Path, *, outgoing=outgoing, late=late, decided=decided, go_on=go_on, before_lock=before_lock,
+                    runtime: Path, confirm: Callable[[], None], *,
+                    outgoing=outgoing, late=late, decided=decided, go_on=go_on, before_lock=before_lock,
                 ) -> str | None:
-                    failure = real_stop(runtime)
+                    failure = real_stop(runtime, confirm)
                     if runtime == outgoing and not late:
                         # Held only from here on: the version itself has started normally.
                         watchdog = runtime / ".orchestrator" / "supervisor_watchdog.py"
@@ -1671,8 +1684,8 @@ class SwitchOrderRolloutTests(SwitchOrderHarness):
             real_retire(link, runtime)
             retired.append(runtime)
 
-        def stop(runtime: Path) -> str | None:
-            return real_stop(runtime) or (f"supervisors of {runtime} did not stop: [1]" if retired else None)
+        def stop(runtime: Path, confirm: Callable[[], None]) -> str | None:
+            return real_stop(runtime, confirm) or (f"supervisors of {runtime} did not stop: [1]" if retired else None)
 
         with mock.patch.object(rollout, "retire_runtime_link", retire), \
              mock.patch.object(rollout, "stop_supervisors", stop), \
@@ -1748,7 +1761,7 @@ class ConcurrentSelectionRolloutTests(SwitchOrderHarness):
         for a watchdog run already under way to record what it did.
         """
         if stops and self.link.is_symlink():
-            self.assertIsNone(rollout.stop_supervisors(self.link.resolve()))
+            self.assertNotIn(False, rollout.common.terminate_supervisor_processes(self.link.resolve()).values())
         self.launcher.write_text(f"writer of {runtime.name}\n")
         replace_link(self.link, runtime)
         processes = [self.spawn_supervisor(runtime)] if starts else []
@@ -1969,6 +1982,13 @@ class ConcurrentSelectionRolloutTests(SwitchOrderHarness):
         name = f"{direction}-{stage}-{starts}".replace(" ", "-").replace(",", "")
         runtime = self.target if direction in {"switch", "reload"} else self.previous
         self.start_from(self.target if direction == "reload" else self.previous)
+        # A single charge left behind would keep C from being started.
+        self.write_config(max_restarts_per_window=1)
+        self.write_attempts()
+        # Nor is the safe mode left by an earlier start of C taken for one of this rollout.
+        state = json.loads(self.state_file.read_text())
+        state.pop("watchdog", None)
+        self.state_file.write_text(json.dumps(state))
         for installed in (self.previous, self.target):
             self.install_runtime(installed, starts=str(self.starts))
         checks: list[Callable[[], None]] = []
@@ -2019,6 +2039,8 @@ class ConcurrentSelectionRolloutTests(SwitchOrderHarness):
         self.assertNotIn("previous supervisor", message)
         self.assertNotIn("rollout complete", self.stdout.getvalue())
         self.assertEqual(rollout.common.iter_supervisor_pids(runtime), [])
+        self.assertEqual(self.charged(), [])
+        self.assertIsNone(self.safe_mode())
         checks[0]()
 
     def overtake_every_stage(self, direction: str, *stages: str) -> None:
@@ -2040,14 +2062,99 @@ class ConcurrentSelectionRolloutTests(SwitchOrderHarness):
         for direction in ("reload", "kept"):
             self.overtake_every_stage(direction, "supervisor before the lock", "supervisor serves, not proven")
 
+    def test_start_is_not_charged_to_a_selection_made_meanwhile(self) -> None:
+        """Round 51: C could not be started, because the start that lost to it had used up the budget."""
+        watchdog = self.target / ".orchestrator" / "supervisor_watchdog.py"
+        current = watchdog.read_text()
+        bound = "    bound = RUNTIME_SELECTION_ENV_VAR in os.environ\n"
+        self.assertEqual(current.count(bound), 1)
+        self.write_config(max_restarts_per_window=1)
+        for case, owner, name, source in (
+            ("before the charge", rollout, "wait_for_loaded_runtime", current),
+            ("while it is charged", rollout.supervisor_watchdog, "charge_restart", current),
+            # A version from before this charges the start itself.
+            ("already charged", rollout, "wait_for_loaded_runtime", current.replace(bound, "    bound = False\n")),
+        ):
+            with self.subTest(case):
+                watchdog.write_text(source)
+                self.write_attempts()
+                self.start_from(self.previous)
+                real = getattr(owner, name)
+                checks: list[Callable[[], None]] = []
+
+                def overtaken(*args: object, real=real, checks=checks) -> object:
+                    result = real(*args)
+                    self.assertIsNotNone(self.safe_mode())
+                    checks.append(self.select_elsewhere(self.other, starts=False, stops=False))
+                    return result
+
+                with mock.patch.object(owner, name, overtaken), \
+                     self.assertRaisesRegex(SystemExit, "supervisor rollout abandoned"):
+                    self.roll_out()
+                self.assertEqual(self.charged(), [])
+                self.assertIsNone(self.safe_mode())
+                checks[0]()
+
+    def test_directory_selected_again_while_it_is_stopped_keeps_its_new_supervisor(self) -> None:
+        """Round 51: supervisors are found by directory, which the later selection of it shares."""
+        real_stop = rollout.stop_supervisors
+        real_terminate = rollout.common.terminate_supervisor_processes
+        real_restart = rollout.restart_with_watchdog
+        for (phase, runtime, nth), boundary in itertools.product(
+            (("switch", self.previous, 1), ("rollback", self.target, 1),
+             ("withdrawal", self.target, 1), ("withdrawal", self.target, 2)),
+            ("before they are listed", "after the last check"),
+        ):
+            with self.subTest(phase=phase, stop=nth, boundary=boundary):
+                self.start_from(self.previous)
+                calls: list[Path] = []
+                checks: list[Callable[[], None]] = []
+
+                def select_again(
+                    stopping: Path, *, phase=phase, runtime=runtime, nth=nth, calls=calls, checks=checks,
+                ) -> None:
+                    if stopping != runtime or (phase == "withdrawal" and self.link.resolve() != self.other):
+                        return
+                    calls.append(stopping)
+                    if len(calls) == nth:
+                        real_terminate(runtime)
+                        checks.append(self.select_elsewhere(runtime, stops=False))
+
+                def stop(
+                    stopping: Path, confirm: Callable[[], None], *, boundary=boundary, select_again=select_again,
+                ) -> str | None:
+                    if boundary == "before they are listed":
+                        select_again(stopping)
+                    return real_stop(stopping, confirm)
+
+                def terminate(
+                    stopping: Path, *, boundary=boundary, select_again=select_again, **kwargs: object,
+                ) -> dict[int, bool]:
+                    if boundary == "after the last check":
+                        select_again(stopping)
+                    return real_terminate(stopping, **kwargs)
+
+                def restart(*args: object, phase=phase) -> str | None:
+                    failure = real_restart(*args)
+                    if phase == "withdrawal":
+                        self.select_elsewhere(self.other, starts=False, stops=False)
+                    return failure or "injected failure after start"
+
+                with mock.patch.object(rollout, "stop_supervisors", stop), \
+                     mock.patch.object(rollout.common, "terminate_supervisor_processes", terminate), \
+                     mock.patch.object(rollout, "restart_with_watchdog", restart), \
+                     self.assertRaisesRegex(SystemExit, "supervisor rollout abandoned"):
+                    self.roll_out()
+                checks[0]()
+
     def test_version_selected_again_while_it_is_withdrawn_is_left_running(self) -> None:
         self.start_from(self.previous)
         real_wait = rollout.wait_for_one_shot_exit
         checks: list[Callable[[], None]] = []
 
-        def selected_again(runtime: Path) -> None:
+        def selected_again(runtime: Path, confirm: Callable[[], None]) -> None:
             if self.link.resolve() != self.other:
-                return real_wait(runtime)
+                return real_wait(runtime, confirm)
             self.assertEqual(rollout.common.iter_supervisor_pids(self.target), [])
             checks.append(self.select_elsewhere(self.target))
 

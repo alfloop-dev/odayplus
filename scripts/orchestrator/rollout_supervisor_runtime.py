@@ -525,12 +525,46 @@ def run_watchdog_and_prove(context: WatchdogContext, runtime: Path, code_sha: st
     failure = watchdog_decision_failure(decision)
     if failure:
         return failure
-    return wait_for_loaded_runtime(context, runtime, code_sha, digest, decision["new_pid"])
+    try:
+        return wait_for_loaded_runtime(context, runtime, code_sha, digest, decision["new_pid"])
+    finally:
+        if decision["new_pid"] is not None:
+            settle_restart(context, runtime, decision)
 
 
-def stop_supervisors(runtime: Path) -> str | None:
-    """Stop through the one identity-checked stop path; None once none of ``runtime``'s remain."""
-    stopped = common.terminate_supervisor_processes(runtime, term_grace_seconds=SUPERVISOR_STOP_GRACE_SECONDS)
+def settle_restart(context: WatchdogContext, runtime: Path, decision: dict[str, Any]) -> None:
+    """Charge a start to the shared restart budget only if its selection outlived it.
+
+    Otherwise whoever took over could be refused its own start for it. A version
+    from before the watchdog left this to the rollout has charged it already, and
+    names no ``attempt``; that charge is taken back in the same way.
+    """
+    attempt = decision.get("attempt")
+    with watchdog_judging_from(runtime):
+        try:
+            context.claim.require()
+            if attempt is not None:
+                supervisor_watchdog.charge_restart(context.config, context.settings, attempt)
+                context.claim.require()
+        except SelectionLost:
+            supervisor_watchdog.refund_restart(
+                context.config, context.settings, attempt or {"new_pid": decision["new_pid"]},
+            )
+            raise
+
+
+def stop_supervisors(runtime: Path, confirm: Callable[[], None]) -> str | None:
+    """Stop the supervisors ``runtime`` has now, through the one identity-checked stop path.
+
+    ``confirm`` raises if they are no longer this rollout's to stop. It is asked
+    after they are listed, and nothing else is signalled: one that starts later,
+    for a selection of the same directory made meanwhile, is not among them.
+    """
+    found = common.iter_supervisor_pids(runtime)
+    confirm()
+    stopped = common.terminate_supervisor_processes(
+        runtime, only=found, term_grace_seconds=SUPERVISOR_STOP_GRACE_SECONDS,
+    )
     remaining = sorted(pid for pid, was_stopped in stopped.items() if not was_stopped)
     return f"supervisors of {runtime} did not stop: {remaining}" if remaining else None
 
@@ -598,13 +632,16 @@ def one_shot_pids(runtime: Path, retired_link: Path | None = None) -> list[int]:
     return sorted(matches)
 
 
-def wait_for_one_shot_exit(runtime: Path) -> None:
+def wait_for_one_shot_exit(runtime: Path, confirm: Callable[[], None]) -> None:
     """Confirm no one-shot run of ``runtime`` is left; it may still write old-format records.
 
     A run is not signalled: it can be in the middle of a state or log write.
+    ``confirm`` raises once the wait is no longer this rollout's: the runs may
+    then belong to a later selection of the same directory.
     """
     deadline = time.monotonic() + WATCHDOG_EXIT_TIMEOUT_SECONDS
     while pids := one_shot_pids(runtime):
+        confirm()
         if time.monotonic() >= deadline:
             raise RuntimeError(f"watchdog or status runs of {runtime} did not exit: {pids}")
         time.sleep(SWITCH_LOCK_RETRY_SECONDS)
@@ -626,7 +663,7 @@ def retire_runtime_link(claim: SelectionClaim, runtime: Path) -> None:
     """
     deadline = time.monotonic() + WATCHDOG_EXIT_TIMEOUT_SECONDS
     while True:
-        wait_for_one_shot_exit(runtime)
+        wait_for_one_shot_exit(runtime, claim.require)
         claim.select(None)
         pids = one_shot_pids(runtime, claim.link)
         if not pids:
@@ -809,7 +846,7 @@ def replace_selection(
                 # supervisor behind, which would take the lock once it is
                 # released. Nothing can start another one now; a child still
                 # between two programs is waited for until it can be recognized.
-                wait_for_one_shot_exit(outgoing)
+                wait_for_one_shot_exit(outgoing, claim.require)
                 failure = stop_outgoing()
                 if failure:
                     raise RuntimeError(failure)
@@ -848,14 +885,19 @@ def withdraw_runtime(claim: SelectionClaim) -> str:
     runtime = claim.introduced
     if runtime is None or claim.link.resolve() == runtime:
         return ""
+
+    def still_unselected() -> None:
+        if claim.link.resolve() == runtime:
+            raise SelectionLost(f"{runtime.name} was selected again meanwhile")
+
     try:
-        failure = stop_supervisors(runtime)
+        failure = stop_supervisors(runtime, still_unselected)
         if failure is None:
             # A watchdog run started while it was selected can still start it once more.
-            wait_for_one_shot_exit(runtime)
-            if claim.link.resolve() == runtime:
-                return f"; {runtime.name} was selected again meanwhile"
-            failure = stop_supervisors(runtime)
+            wait_for_one_shot_exit(runtime, still_unselected)
+            failure = stop_supervisors(runtime, still_unselected)
+    except SelectionLost as exc:
+        return f"; {exc}"
     except Exception as exc:
         failure = f"{type(exc).__name__}: {exc}"
     return f"; {runtime.name} NOT confirmed stopped: {failure}" if failure else f"; {runtime.name} was stopped again"
@@ -1027,10 +1069,10 @@ def roll_out(args: argparse.Namespace) -> int:
         config = watchdog_context.config
 
         def stop_previous() -> str | None:
-            return stop_supervisors(previous) if previous is not None else None
+            return stop_supervisors(previous, claim.require) if previous is not None else None
 
         def stop_selected() -> str | None:
-            return stop_supervisors(target)
+            return stop_supervisors(target, claim.require)
 
         def start_selected() -> str | None:
             return restart_with_watchdog(watchdog_context, target, target_sha)
@@ -1060,7 +1102,7 @@ def roll_out(args: argparse.Namespace) -> int:
                 if claim.link.is_symlink():
                     systemctl("start")
                 raise
-            return failure or (stop_supervisors(runtime) if runtime is not None else None)
+            return failure or (stop_supervisors(runtime, claim.require) if runtime is not None else None)
 
         def stop_previous() -> str | None:
             return stop_service(previous)

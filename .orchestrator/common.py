@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from copy import deepcopy
 from datetime import UTC, datetime
 from functools import lru_cache
@@ -1148,6 +1148,7 @@ def terminate_supervisor_processes(
     repo_root: Path,
     *,
     exclude_pid: int | None = None,
+    only: Collection[int] | None = None,
     term_grace_seconds: float = 2.0,
     kill_grace_seconds: float = 1.0,
 ) -> dict[int, bool]:
@@ -1156,12 +1157,13 @@ def terminate_supervisor_processes(
     This is the one stop path for supervisors: the singleton winner uses it to
     clear stragglers and the watchdog uses it to replace a heartbeat-stale one
     that still holds the lock.  Identity is re-verified before each signal, so a
-    pid that exits and is recycled mid-shutdown is never signalled.  Returns
+    pid that exits and is recycled mid-shutdown is never signalled.  ``only``
+    leaves alone whatever started after the caller listed them.  Returns
     ``{pid: stopped}`` for every supervisor that was signalled.
     """
     results: dict[int, bool] = {}
     for pid in iter_supervisor_pids(repo_root):
-        if pid == exclude_pid:
+        if pid == exclude_pid or (only is not None and pid not in only):
             continue
         try:
             os.kill(pid, signal.SIGTERM)

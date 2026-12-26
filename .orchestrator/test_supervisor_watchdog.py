@@ -234,6 +234,36 @@ class SupervisorWatchdogTests(unittest.TestCase):
                 self.assertEqual(result["restart_count_window"], 0)
                 self.assertEqual(self.state_file.read_bytes(), before)
 
+    def test_start_bound_to_a_selection_is_left_to_its_rollout_to_charge(self) -> None:
+        """The rollout charges it once it is settled, or takes back whatever it left behind."""
+        settings = supervisor_watchdog.watchdog_settings(self.config)
+        cron = {"at": supervisor_watchdog.utc_now(), "reason": "pid_not_alive", "new_pid": 7}
+        supervisor_watchdog.charge_restart(self.config, settings, cron)
+        before = (self.root / "watchdog-state.json").read_bytes()
+        with mock.patch.dict(os.environ, {common.RUNTIME_SELECTION_ENV_VAR: self.select(common.ROOT)}), \
+             mock.patch.object(supervisor_watchdog, "resource_snapshot", return_value=self.ok_resource()), \
+             mock.patch.object(supervisor_watchdog, "budget_suppression_reason", return_value=None), \
+             mock.patch.object(supervisor_watchdog, "start_supervisor", return_value=(999, self.root / "r.log")):
+            result = supervisor_watchdog.run_watchdog(self.config, restart=True)
+        self.assertEqual((result["decision"], result["attempt"]["new_pid"]), ("restart_supervisor", 999))
+        self.assertEqual((self.root / "watchdog-state.json").read_bytes(), before)
+
+        def attempts() -> list[object]:
+            return supervisor_watchdog.load_watchdog_state(self.config, settings)["restart_attempts"]
+
+        def safe_mode() -> object:
+            return json.loads(self.state_file.read_text())["watchdog"]["safe_mode_until"]
+
+        self.assertIsNotNone(safe_mode())
+        supervisor_watchdog.charge_restart(self.config, settings, result["attempt"])
+        self.assertEqual(attempts(), [cron, result["attempt"]])
+        supervisor_watchdog.refund_restart(self.config, settings, {"new_pid": 998})
+        self.assertEqual(attempts(), [cron, result["attempt"]])
+        self.assertIsNotNone(safe_mode())
+        supervisor_watchdog.refund_restart(self.config, settings, {"new_pid": 999})
+        self.assertEqual(attempts(), [cron])
+        self.assertIsNone(safe_mode())
+
     def test_run_for_a_lost_selection_exits_before_it_reads_or_records_anything(self) -> None:
         lost = self.select(common.ROOT)
         self.select(common.ROOT)
