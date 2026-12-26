@@ -156,22 +156,70 @@ python3 scripts/orchestrator/rollout_supervisor_runtime.py \
   --source-root /path/to/clean-origin-dev-worktree \
   --runtime-link /home/lupin/oday-plus-supervisor-runtime-current \
   --runtime-parent /home/lupin \
-  --status-root /home/lupin/oday-plus-supervisor-live \
-  --service pantheon-supervisor.service
-```
-
-若現場唯一的 process manager 是既有 watchdog cron（沒有 supervisor systemd unit），
-不要再安裝一套重疊 service；改讓同一個 rollout primitive 只替換 supervisor PID，
-並由 stable runtime link 立即執行 watchdog：
-
-```bash
-python3 scripts/orchestrator/rollout_supervisor_runtime.py \
-  --source-root /path/to/clean-origin-dev-worktree \
-  --runtime-link /home/lupin/oday-plus-supervisor-runtime-current \
-  --runtime-parent /home/lupin \
   --status-root /home/lupin/odayplus \
   --watchdog-pid-file /home/lupin/odayplus/.orchestrator/supervisor.pid
 ```
+
+watchdog 是唯一的啟動路徑，由 cron 或 `scripts/supervisor_watchdog_install.py` 安裝的
+systemd timer 排程。rollout 只替換 supervisor PID，並立即執行所選 runtime 自己的 watchdog。
+它不會安裝、修改、停用或移除任何 unit 或排程。
+
+**相容性改變。** `--service` 已移除，`--watchdog-pid-file` 改為必填。沿用 `--service`、
+兩個選項並用或兩者都沒給，都會在讀取任何狀態之前以 exit 2 結束。移除的原因是
+`pantheon-supervisor.service` 直接執行 supervisor，並經 stable symlink 啟動：`systemctl start`
+執行的是當下被選中的版本，無法綁定到某一次 rollout。下方 §9 是當時的歷史記錄。
+
+**執行前先核對舊安裝。** 以下指令只讀取，user 與 system 兩處都要看：
+
+```bash
+systemctl --user cat pantheon-supervisor.service
+systemctl --user is-active pantheon-supervisor.service
+systemctl cat pantheon-supervisor.service
+systemctl is-active pantheon-supervisor.service
+crontab -l | grep pantheon-supervisor-watchdog
+systemctl --user cat pantheon-supervisor-watchdog.service pantheon-supervisor-watchdog.timer
+```
+
+| 結果 | 處理 |
+|---|---|
+| 兩處都沒有舊 unit，且 watchdog 已由 cron 或 timer 排程 | 可以繼續，先加 `--dry-run` 執行一次 |
+| 任一處有舊 unit，不論是否 active | 不要執行 rollout。工具不會偵測這個 unit；若它設為 `Restart=always`，會在 rollout 停掉 supervisor 後自行拉起當下選中的版本，不受這次 rollout 控制 |
+| 沒有 watchdog 排程 | 不要執行 rollout。rollout 只執行一次 watchdog，之後沒有人會重啟停掉的 supervisor |
+
+後兩種情況把上述輸出記在卡片上，交由該主機的負責人決定。本文件不授權停用、移除或安裝
+任何服務或排程。
+
+**回退條件。**
+
+- 上述核對未通過，或 rollout 在切換前拒絕：現用版本與啟動方式不變，沒有東西需要回退。
+- 主機必須保留舊 unit：不支援，維持現用版本。不要改用舊版 rollout 工具繞過，它的 `--service`
+  啟動沒有綁定選版。要恢復這個選項，須另以 PR 處理並重新審查。
+- 切換後啟動失敗：工具會嘗試換回前一版的 symlink 與 status launcher，再以前一版自己的
+  watchdog 啟動。結果以最後的訊息為準：`previous supervisor verified` 才是已恢復；
+  `previous supervisor NOT verified`、`rollback NOT done`、`NOT confirmed stopped` 都要人工確認
+  實際執行的版本。前一版若早於選版綁定，它的啟動無法事先綁定，只能事後停止。
+
+**選版被別人改掉時。** rollout 比對的是 symlink 本身，不只是它指向的目錄，所以別人重新選回
+同一個目錄也算新的選版。rollout 發現後會放棄（`supervisor rollout abandoned`），保留對方的
+選版，不啟動前一版，並嘗試停止它自己引入、但已不再被選中的版本。每次停止都是先列出程序、
+再核對選版，之後只對列出的程序送訊號。限制如下：
+
+- 核對與送訊號之間仍有間隔。若別人恰在此時重新選回同一個目錄，並沿用已列出的舊程序，
+  該程序仍可能被停止。這個風險無法完全排除，因此換版期間不要手動改 symlink，也不要同時
+  執行舊版 rollout 工具。
+- 被停止的程序由之後的 watchdog 排程重新啟動。那次啟動仍受重啟預算、退避時間與資源門檻
+  限制，不保證在下一分鐘恢復。看到 `abandoned` 後，請確認選中的版本確實在執行。
+
+**重啟預算。** rollout 與 watchdog 排程共用 `watchdog.state_file`，預設每 900 秒最多 2 次、
+每小時最多 4 次，並有退避時間。此路徑若設為相對路徑，每個 runtime 目錄各有一份；rollout
+切換前會同時檢查前一版與新版的紀錄。
+
+- rollout 的啟動在結果確定、且選版仍屬於它時才計入，失敗的啟動也會計入。啟動失敗再啟動
+  前一版共計 2 次，可能用完 900 秒內的額度；下一次 rollout 會以 `restart_not_admissible`
+  拒絕，排程也可能暫不重啟。請等額度恢復，不要修改 state 檔。
+- 失去選版時，rollout 會收回它自己的啟動次數與對應的 safe mode。收回失敗時訊息會註明
+  `its starts may still count against the restart budget`，此時對方的啟動可能因此被拒絕。
+- rollout 在結果確定前被強制終止時，那次啟動不會計入。
 
 此指令拒絕 dirty source、非 `origin/dev` 的 source HEAD、dirty target、detached target
 與落後目標 ref。它也會原子更新 canonical status root 的 `scripts/ai-status.sh`，使所有
