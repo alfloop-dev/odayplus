@@ -6278,7 +6278,9 @@ class _MisnamedDecisionWeb(fixtures.BusinessWeb):
 def _route(journey_id: str, step: Any) -> str:
     entry = fixtures.scope_document()["journeys"][journey_id]
     return fixtures.bj.render(
-        step.path, {"record": entry["records"], "write": entry["writes"]}, quote=True
+        step.path,
+        {"record": entry["records"], "foreign": entry["foreign_records"], "write": entry["writes"]},
+        quote=True,
     ).split("?")[0]
 
 
