@@ -6210,6 +6210,7 @@ def test_runner_authorizations_are_what_the_product_records() -> None:
             actions = sorted(spec.writes_allowed.get(step.name, {""}))
             for action in actions:
                 variables = {"record": scope[spec.journey_id]["records"],
+                             "foreign": scope[spec.journey_id]["foreign_records"],
                              "write": {step.name: {"action": action}}}
                 # expansion_user adds the listing grants some single roles lack.
                 roles = ",".join([*sorted(spec.actor_roles[step.actor]), "expansion_user"])
@@ -6223,7 +6224,7 @@ def test_runner_authorizations_are_what_the_product_records() -> None:
         if "approver" in spec.granted_actors:
             assert spec.readback.path == spec.read.path
             assert spec.readback.authorization == spec.read.authorization
-    assert len(seen) == 6 + 10 + 10  # reads, extra reads, writes
+    assert len(seen) == 6 + 11 + 10  # reads, extra reads, writes
 
 
 def test_policy_probe_authorization_is_what_the_product_records() -> None:
@@ -6277,7 +6278,9 @@ class _MisnamedDecisionWeb(fixtures.BusinessWeb):
 def _route(journey_id: str, step: Any) -> str:
     entry = fixtures.scope_document()["journeys"][journey_id]
     return fixtures.bj.render(
-        step.path, {"record": entry["records"], "write": entry["writes"]}, quote=True
+        step.path,
+        {"record": entry["records"], "foreign": entry["foreign_records"], "write": entry["writes"]},
+        quote=True,
     ).split("?")[0]
 
 
@@ -10206,3 +10209,107 @@ def test_governance_gate_bidirectional_decision_isolation_and_unapproved_fields(
             else:
                 bad_n["journeys"]["governance"]["captured"][cap_key][count_key] = bad_count
             _resealed_refusal(bad_n, "governance")
+
+
+def _isolation(entry: dict[str, Any]) -> dict[str, Any]:
+    return entry["captured"]["cross_tenant_issue"]
+
+
+@pytest.mark.parametrize("tamper", [
+    pytest.param(lambda e: e["captured"].pop("cross_tenant_issue"), id="no-proof"),
+    pytest.param(lambda e: e["captured"].update(cross_tenant_issue=[]), id="proof-not-an-object"),
+    *(
+        pytest.param(lambda e, n=name: _isolation(e).pop(n), id=f"no-{name}")
+        for name in ("owner_read", "refusal", "owner_reread")
+    ),
+    *(
+        pytest.param(lambda e, n=name, k=key, v=value: _isolation(e)[n].update({k: v}),
+                     id=f"{name}-{key}-{index}")
+        for name in ("owner_read", "owner_reread")
+        for index, (key, value) in enumerate([
+            ("status", 404), ("status", True), ("status", "200"),
+            ("record_id", "SO-ISS-9902"), ("record_id", "SO-ISS-1001"), ("record_id", None),
+            ("tenant_id", fixtures.TENANT), ("tenant_id", None),
+            ("store_id", None), ("store_id", "ST-0991"),
+            ("correlation_id", ""), ("correlation_id", "corr-invented-by-tampering "),
+        ])
+        # A reread correlation nobody else used contradicts nothing in the receipt.
+        if (name, value) != ("owner_reread", "corr-invented-by-tampering ")
+    ),
+    *(
+        pytest.param(lambda e, k=key, v=value: _isolation(e)["refusal"].update({k: v}),
+                     id=f"refusal-{key}-{index}")
+        for index, (key, value) in enumerate([
+            ("status", 200), ("status", 422), ("status", 401), ("status", "404"), ("status", None),
+            ("body_read", False), ("body_read", 1),
+            ("content_paths", ["$.issue"]), ("content_paths", None), ("correlation_id", None),
+        ])
+    ),
+    pytest.param(
+        lambda e: _isolation(e)["owner_reread"].update(
+            correlation_id=_isolation(e)["owner_read"]["correlation_id"]),
+        id="one-owner-read-twice",
+    ),
+    pytest.param(
+        lambda e: _isolation(e)["refusal"].update(
+            correlation_id=e["correlation_ids"]["transition"]),
+        id="refusal-is-the-write",
+    ),
+    pytest.param(lambda e: e["scope"]["foreign_records"].update(issue_id="SO-ISS-9902"),
+                 id="scope-names-another-issue"),
+    pytest.param(lambda e: e["scope"]["foreign_records"].update(store_id="ST-0991"),
+                 id="scope-names-another-store"),
+    pytest.param(lambda e: e["scope"].update(foreign_tenant_id=str(uuid4())),
+                 id="scope-names-another-tenant"),
+    pytest.param(lambda e: e["actor"]["verified_grants"].pop("foreign_reader"), id="no-grant"),
+    pytest.param(
+        lambda e: e["actor"]["verified_grants"]["foreign_reader"].update(
+            tenant_id=fixtures.TENANT),
+        id="grant-of-the-home-tenant",
+    ),
+    pytest.param(
+        lambda e: e["actor"]["verified_business_roles"].update(foreign_reader=["auditor"]),
+        id="reader-without-the-role",
+    ),
+    pytest.param(lambda e: e["negative_probes"].update(cross_tenant_denied=False), id="probe-false"),
+    pytest.param(
+        lambda e: e.update(checks=[
+            row for row in e["checks"] if row["name"] != "read:foreign_issue_binding"]),
+        id="no-binding-check",
+    ),
+])
+def test_resealed_operations_isolation_evidence_tamper_is_blocked(tamper: Any) -> None:
+    receipt, _, _ = fixtures.run()
+    _assert_full(receipt)
+    tamper(receipt["journeys"]["operations"])
+    _resealed_refusal(receipt, "operations")
+
+
+def test_operations_receipt_resting_on_the_refusal_alone_is_blocked() -> None:
+    """The receipt of a run before this proof existed: a 404, a true probe, no owner read."""
+    receipt, _, _ = fixtures.run()
+    entry = receipt["journeys"]["operations"]
+    entry["captured"].pop("cross_tenant_issue")
+    for holder in (entry["actor"]["subjects"], entry["actor"]["account_ids"],
+                   entry["actor"]["verified_business_roles"], entry["actor"]["verified_grants"],
+                   entry["scope"]["actors"], entry["scope"]["account_ids"]):
+        holder.pop("foreign_reader")
+    entry["checks"] = [
+        row for row in entry["checks"]
+        if "foreign_reader" not in row["name"] and "foreign_issue" not in row["name"]
+    ]
+    assert entry["negative_probes"]["cross_tenant_denied"] is True
+    _resealed_refusal(receipt, "operations")
+    assert any(
+        "cross-tenant issue isolation not proven" in problem
+        for problem in fixtures.bj.journey_receipt_problems(
+            fixtures.bj.JOURNEYS_BY_ID["operations"], entry)
+    )
+
+
+def test_missing_foreign_issue_reaches_the_full_acceptance_gate() -> None:
+    web = fixtures.BusinessWeb()
+    web.foreign_issue = None
+    receipt, _, _ = fixtures.run(web)
+    _assert_only_journey_fails(
+        receipt, "operations", "read:read_foreign_issue", status="BLOCKED")

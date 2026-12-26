@@ -3421,6 +3421,65 @@ gcloud() {
 '''
 
 
+# Runs the fake gcloud but stops it while the file it is saving is open and still
+# empty. Arguments: a file to create at that point, a file to wait for, the command.
+_HELD_WRITE_RUNNER = r'''
+import runpy, sys, time
+from pathlib import Path
+opened, finish = Path(sys.argv[1]), Path(sys.argv[2])
+def held_write_text(self, text, *args, **kwargs):
+    with self.open("w") as stream:
+        opened.touch()
+        while not finish.exists():
+            time.sleep(0.01)
+        return stream.write(text)
+Path.write_text = held_write_text
+sys.argv = sys.argv[3:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+'''
+
+
+def test_fake_gcloud_never_shows_another_process_a_half_saved_state(tmp_path: Path) -> None:
+    """A killed release leaves a gcloud that saves while the closing step reads."""
+    snapshot = tmp_path / "scheduler.json"
+    snapshot.write_text(json.dumps(
+        {"name": "projects/p/locations/r/jobs/worker-trigger", "state": "ENABLED"}
+    ))
+    cloud_env, state_path, _ = _scheduler_restore_spy(tmp_path, snapshot)
+    env = {**os.environ, **cloud_env}
+    gcloud = cloud_env["ODP_TEST_GCLOUD_BIN"]
+    before = state_path.read_text()
+    opened, finish = tmp_path / "opened", tmp_path / "finish"
+
+    def described() -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [gcloud, "scheduler", "jobs", "describe", "worker-trigger"],
+            env=env, check=False, capture_output=True, text=True,
+        )
+
+    writer = subprocess.Popen(
+        [sys.executable, "-c", _HELD_WRITE_RUNNER, str(opened), str(finish),
+         gcloud, "scheduler", "jobs", "pause", "worker-trigger"], env=env,
+    )
+    try:
+        while not opened.exists():
+            assert writer.poll() is None, "the fake gcloud ended without a held save"
+            time.sleep(0.01)
+        during, during_text = described(), state_path.read_text()
+    finally:
+        finish.touch()
+        status = writer.wait(timeout=60)
+
+    assert during.returncode == 0, during.stderr
+    assert json.loads(during.stdout)["state"] == "ENABLED"
+    assert during_text == before
+    assert status == 0
+    after = described()
+    assert after.returncode == 0, after.stderr
+    assert json.loads(after.stdout)["state"] == "PAUSED"
+    assert list(tmp_path.glob(f"{state_path.name}*")) == [state_path]
+
+
 def test_scheduler_trigger_restore_uses_recorded_target_and_schedule(
     tmp_path: Path,
 ) -> None:

@@ -238,6 +238,7 @@ export function NetworkMarketIntelligencePanel({
           <OperatorDataUnavailableGate
             detail="無法讀取 Market Intelligence 市場覆蓋資料；請確認資料平台連線與權限。"
             failure={coverageFailure}
+            headingLevel={3}
             status="error"
           />
         </div>
@@ -290,6 +291,7 @@ export function NetworkMarketIntelligencePanel({
           <OperatorDataUnavailableGate
             detail={`無法讀取候選點 ${effectiveSiteId} 的市場佐證。`}
             failure={evidenceFailure}
+            headingLevel={3}
             status="error"
           />
         </div>
@@ -328,6 +330,7 @@ export function NetworkMarketIntelligencePanel({
           <OperatorDataUnavailableGate
             detail="無法讀取候選點市場比較資料。"
             failure={compareFailure}
+            headingLevel={3}
             status="error"
           />
         </div>

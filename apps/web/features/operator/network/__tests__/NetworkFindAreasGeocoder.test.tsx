@@ -857,4 +857,31 @@ describe("Find Areas geocoder wiring (W11 / UX-SCR-EXP-001)", () => {
       expect(screen.queryByTestId("market-explorer-empty")).toBeNull();
     });
   });
+
+  it("keeps a single page h1 and renders h3 on all three Market Intelligence error gates", async () => {
+    navigation.search = "ws=network&tab=areas&panel=market-intelligence&site_id=CS-1001&site_ids=CS-1001,CS-1002";
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/market-intelligence/")) {
+        return Response.json({ detail: { code: "MI_UNAVAILABLE" } }, { status: 503 });
+      }
+      if (url.includes("/api/v1/operator/network-listings")) {
+        return Response.json(makeSnapshot([]));
+      }
+      return Response.json({}, { status: 503 });
+    });
+
+    renderFindAreas("expansion-manager", fetchMock as unknown as typeof fetch);
+    await waitFor(() => {
+      expect(screen.getByTestId("market-explorer-error")).toBeInTheDocument();
+      expect(screen.getByTestId("site-dossier-error")).toBeInTheDocument();
+      expect(screen.getByTestId("candidate-compare-error")).toBeInTheDocument();
+    });
+    expect(screen.getAllByRole("heading", { level: 1 }).map((h) => h.textContent)).toEqual(["展店與店網"]);
+    for (const id of ["market-explorer-error", "site-dossier-error", "candidate-compare-error"]) {
+      const gate = screen.getByTestId(id).querySelector('[data-testid="operator-data-unavailable"]');
+      expect(gate?.querySelector("h1"), id).toBeNull();
+      expect(gate?.querySelector("h3"), id).toBeInTheDocument();
+    }
+  });
 });

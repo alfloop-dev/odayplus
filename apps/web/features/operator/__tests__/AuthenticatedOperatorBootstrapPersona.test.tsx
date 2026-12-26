@@ -167,14 +167,20 @@ async function readSettled(fetch: ReturnType<typeof mount>["fetch"], path: strin
   await fetch.mock.results[requested()].value;
 }
 
-// Every issued call has answered and prompted no further one.
-async function readsIdle(fetch: ReturnType<typeof mount>["fetch"]) {
-  for (let seen = -1; seen !== fetch.mock.calls.length;) {
-    seen = fetch.mock.calls.length;
-    await act(async () => {
-      await Promise.allSettled(fetch.mock.results.map((result) => result.value));
-      await new Promise((resolve) => setTimeout(resolve, 0));
+// What a chain of reads renders. Each wait covers one step, the element or the
+// next read, so no findBy* deadline has to cover the session checks in a row.
+async function findAfterReads(fetch: ReturnType<typeof mount>["fetch"], find: () => HTMLElement | null) {
+  const unanswered = () => fetch.mock.results.filter((_, index) => fetch.mock.settledResults[index].type === "incomplete").map((result) => result.value);
+  for (;;) {
+    // Keep the reads seen here: they may all answer before the next line runs,
+    // and a race over none never ends.
+    const { found, reads } = await waitFor(() => {
+      const step = { found: find(), reads: unanswered() };
+      expect(step.found !== null || step.reads.length > 0, `${find} or a further read`).toBe(true);
+      return step;
     });
+    if (found) return found;
+    await act(async () => { await Promise.race(reads); });
   }
 }
 
@@ -291,38 +297,57 @@ describe("authenticated bootstrap persona ownership", () => {
   });
 
   it.each(["HTTP", "JSON"] as const)("does not send the captured native command when actual storage is denied during session %s", async (boundary) => {
-    const response = deferred<Response>(), body = deferred<unknown>(), started = deferred<boolean>();
-    let deferSession = false;
+    const response = deferred<Response>(), body = deferred<unknown>(), started = deferred<boolean>(), workspace = deferred<void>();
+    let submitting = false;
     const session = { subject: A, expiresAt: Math.floor(Date.now() / 1000) + 3600 };
-    const state = mount({ workspace: "network", canonicalTabs: ["areas", "radar"],
-      canonicalNetwork: () => json(canonicalNetworkSnapshot("Storage wait boundary")),
-      sessionRead: () => {
-        if (!deferSession) return json(session);
-        deferSession = false;
-        if (boundary === "HTTP") { started.resolve(true); return response.promise; }
-        const pending = json({}); pending.json = () => { started.resolve(true); return body.promise; };
-        return pending;
-      }, nativeIntake: () => json({ items: [], next_cursor: null }) });
-    await openNativeSubmission(state.fetch);
-    // Opening the form re-reads the workspace. The deferred session check must
-    // be the command's own, not one left over from those reads.
-    await readsIdle(state.fetch);
-    deferSession = true;
-    submitNativeUrl("https://source.example/storage-boundary", "核對等待期間的真實儲存拒絕");
-    await started.promise;
+    // As in a browser, reading the body here does not go through text().
+    // happy-dom's json() does, which adds session checks of its own.
+    const answerWith = (read: () => Promise<unknown>) => { const answer = json({}); answer.json = read; return answer; };
     const references = () => Object.entries(window.sessionStorage).filter(([key]) => key.startsWith("oday.canonicalIntake.receipt.v1:"));
+    // The form's own URL. Clicking through to it, as the other cases
+    // do, renders and re-reads the workspace several times more.
+    const form = { ws: "network", tab: "radar", intakeKind: "canonical", dialog: "add" };
+    const state = mount({ initialHref: "/operator?" + new URLSearchParams(form), initialSearchParams: form, canonicalTabs: ["areas", "radar"],
+      canonicalNetwork: () => json(canonicalNetworkSnapshot("Storage wait boundary")),
+      // The workspace reads alongside the form. Its checks wait while the
+      // command runs, or one could notice the denial first and stop it.
+      sessionRead: async () => { if (submitting) await workspace.promise; return json(session); },
+      nativeIntake: () => answerWith(async () => ({ items: [], next_cursor: null })) });
+    await findAfterReads(state.fetch, () => screen.queryByTestId("intake-url-input"));
+    // The command saves its reference and checks the session in one synchronous
+    // step, so the first check after that save is its own.
+    const answer = state.fetch.getMockImplementation()!;
+    let held = false;
+    submitting = true;
+    state.fetch.mockImplementation(async (input, init) => {
+      if (held || String(input) !== "/auth/session" || references().length === 0) return answer(input, init);
+      held = true;
+      if (boundary === "HTTP") { started.resolve(true); return response.promise; }
+      return answerWith(() => { started.resolve(true); return body.promise; });
+    });
+    submitNativeUrl("https://source.example/storage-boundary", "核對等待期間的真實儲存拒絕");
+    expect(held, "the submission issued its own session check").toBe(true);
+    await started.promise;
+    // A workspace check answered before the submission reaches its next one.
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
     const saved = references(); expect(saved).toHaveLength(1);
     const denied = vi.spyOn(window.sessionStorage, "getItem").mockImplementation(() => {
       throw new DOMException("Denied", "SecurityError");
     });
     try {
-      await act(async () => { if (boundary === "HTTP") response.resolve(json(session)); else body.resolve(session); });
+      // The command finishes its check before act renders anything, because a
+      // render also notices the denial.
+      await act(async () => {
+        if (boundary === "HTTP") response.resolve(answerWith(async () => session)); else body.resolve(session);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
       await screen.findByText("瀏覽器無法保存或核對操作狀態");
       expect(state.fetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(0);
       denied.mockRestore();
       expect(references()).toEqual(saved);
+      submitting = false; workspace.resolve();
       fireEvent.click(screen.getByRole("button", { name: "重新載入" }));
-      await screen.findByTestId("network-find-areas-workspace");
+      await findAfterReads(state.fetch, () => screen.queryByTestId("network-find-areas-workspace"));
       expect(references()).toEqual(saved);
       expect(state.fetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(0);
     } finally { denied.mockRestore(); }

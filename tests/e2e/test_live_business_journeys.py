@@ -114,6 +114,7 @@ ACCOUNTS: dict[str, frozenset[str]] = {
     # operations
     "ops.manager": frozenset({"operations_manager"}),
     "field.supervisor": frozenset({"regional_supervisor"}),
+    "foreign.ops": frozenset({"operations_manager"}),
     # growth
     "pricing.manager": frozenset({"pricing_manager"}),
     "marketing.manager": frozenset({"marketing_manager"}),
@@ -143,6 +144,7 @@ ACCOUNTS: dict[str, frozenset[str]] = {
 }
 
 ACCOUNT_TENANTS: dict[str, str] = {
+    "foreign.ops": FOREIGN_TENANT,
     "foreign.auditor": FOREIGN_TENANT,
     "foreign.admin": FOREIGN_TENANT,
 }
@@ -154,7 +156,11 @@ def tenant_of(username: str) -> str:
 
 #: journey -> slot -> account (the scope authorizes exactly these).
 ACTORS: dict[str, dict[str, str]] = {
-    "operations": {"primary": "ops.manager", "denied": "field.supervisor"},
+    "operations": {
+        "primary": "ops.manager",
+        "foreign_reader": "foreign.ops",
+        "denied": "field.supervisor",
+    },
     "growth": {
         "primary": "pricing.manager",
         "marketer": "marketing.manager",
@@ -343,6 +349,14 @@ class BusinessWeb:
             "outcomeReviews": [],
             "replyReviews": [],
             "history": [{"status": "new", "at": "2026-10-07T09:00:00Z"}],
+        }
+        #: The other tenant's own issue (isolated fictional data), or None for no such record.
+        self.foreign_issue: dict[str, Any] | None = {
+            **deepcopy(self.issue),
+            "id": "SO-ISS-9901",
+            "storeId": "ST-0990",
+            "tenantId": FOREIGN_TENANT,
+            "title": "Offline other-tenant issue",
         }
         self.plan = {
             "plan_id": "PLN-2001",
@@ -814,10 +828,15 @@ class BusinessWeb:
 
         # operations ---------------------------------------------------------
         def read_issue(ctx: Ctx) -> Resp:
-            issue_id = ctx.match.group(1)
-            if issue_id == self.issue["id"] or "operations" in self.cross_tenant_leak:
-                return Resp(200, {"issue": self.issue})
-            return Resp(404, {"error": {"code": "NOT_FOUND"}})
+            # Like the real tenant-scoped get_issue: another tenant's issue and one that
+            # never existed are the same 404.
+            for issue in (self.issue, self.foreign_issue):
+                if issue is not None and issue["id"] == ctx.match.group(1) and (
+                    issue["tenantId"] == tenant_of(ctx.actor)
+                    or "operations" in self.cross_tenant_leak
+                ):
+                    return Resp(200, {"issue": issue})
+            return Resp(404, {"detail": f"issue not found: {ctx.match.group(1)}"})
 
         def transition(ctx: Ctx) -> Resp:
             if ctx.headers.get("x-operator-role") != "ops-lead":
@@ -2843,6 +2862,252 @@ def test_served_foreign_tenant_record_fails_tenant_isolation(journey_id: str) ->
     assert receipt["journeys"][journey_id]["status"] == "FAILED"
     assert blockers(receipt, journey_id) == {"negative:cross_tenant_denied": "tenant-isolation"}
     assert receipt["journeys"][journey_id]["negative_probes"]["cross_tenant_denied"] is False
+
+
+# -- operations: the refused foreign issue must exist in its own tenant -------
+# Every tenant, account and issue below is isolated fictional data served by the
+# offline double; none of it is remote business acceptance.
+
+FOREIGN_ISSUE_PATH = "/api/v1/operator/store-ops/issues/SO-ISS-9901"
+
+
+class ForeignIssueWeb(BusinessWeb):
+    """Alter what ``actor`` is served for the foreign issue from its ``nth`` read on."""
+
+    def __init__(self, actor: str, reply: Callable[[Resp], Resp], *, nth: int = 1) -> None:
+        super().__init__()
+        self.target, self.reply, self.nth, self.reads = actor, reply, nth, 0
+
+    def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+        response = super().request(method, path, **kwargs)
+        if self.calls[-1] == ("GET", FOREIGN_ISSUE_PATH, self.target):
+            self.reads += 1
+            if self.reads >= self.nth:
+                return self.reply(response)
+        return response
+
+
+def _issue_reply(**values: Any) -> Callable[[Resp], Resp]:
+    return lambda resp: Resp(200, {"issue": {**resp.payload["issue"], **values}})
+
+
+def test_foreign_issue_that_does_not_exist_is_refused_but_proves_no_isolation() -> None:
+    web = BusinessWeb()
+    web.foreign_issue = None
+    # The home tenant is refused exactly as for a real foreign issue: this status is all
+    # the probe used to look at, so this run used to pass.
+    home = web.request(
+        "GET", FOREIGN_ISSUE_PATH, authenticated=False, follow_redirects=False,
+        headers={"cookie": "odp_session=sess-ops.manager"},
+    )
+    assert home.status == 404 and home.status in bj.CROSS_TENANT_REFUSALS
+
+    receipt, web, _ = run(web, selection=["operations"])
+    entry = receipt["journeys"]["operations"]
+    assert entry["status"] == "BLOCKED"
+    assert blockers(receipt, "operations") == {"read:read_foreign_issue": "business-data"}
+    assert entry["negative_probes"] == {} and "cross_tenant_issue" not in entry["captured"]
+    _zero_writes(receipt, web, "operations")
+
+
+def test_foreign_issue_is_read_by_its_owner_around_the_refusal() -> None:
+    receipt, web, _ = run(selection=["operations"])
+    entry = receipt["journeys"]["operations"]
+    assert entry["status"] == "PASSED", entry["blockers"]
+    assert [who for _, path, who in web.calls if path == FOREIGN_ISSUE_PATH] == [
+        "foreign.ops", "ops.manager", "foreign.ops",
+    ]
+    proof = entry["captured"]["cross_tenant_issue"]
+    for name in ("owner_read", "owner_reread"):
+        assert {k: v for k, v in proof[name].items() if k != "correlation_id"} == {
+            "status": 200, "record_id": "SO-ISS-9901", "tenant_id": FOREIGN_TENANT,
+            "store_id": "ST-0990",
+        }
+    refusal = proof["refusal"]
+    assert (refusal["status"], refusal["body_read"], refusal["content_paths"]) == (404, True, [])
+    assert len({view["correlation_id"] for view in proof.values()}) == 3
+    grant = entry["actor"]["verified_grants"]["foreign_reader"]
+    assert grant["correlation_id"] == proof["owner_read"]["correlation_id"]
+    assert (grant["tenant_id"], grant["account_ref"]) == (FOREIGN_TENANT, account_id("foreign.ops"))
+    # The owner only reads; it never writes in either tenant.
+    assert not [call for call in web.business_writes if call[2] == "foreign.ops"]
+
+
+@pytest.mark.parametrize("reply,check", [
+    pytest.param(lambda r: Resp(404, {"detail": "issue not found"}), "read:read_foreign_issue",
+                 id="absent"),
+    pytest.param(lambda r: Resp(403, {"detail": "forbidden"}), "read:read_foreign_issue",
+                 id="owner-unauthorized"),
+    pytest.param(lambda r: Resp(200, {}), "read:read_foreign_issue", id="empty"),
+    pytest.param(_issue_reply(tenantId=None), "read:read_foreign_issue", id="no-tenant"),
+    pytest.param(_issue_reply(storeId=""), "read:read_foreign_issue", id="no-store"),
+    pytest.param(_issue_reply(title="seed-issue"), "read:read_foreign_issue", id="not-live"),
+    pytest.param(_issue_reply(id="SO-ISS-9902"), "read:foreign_issue_binding", id="other-issue"),
+    pytest.param(_issue_reply(tenantId=TENANT), "read:foreign_issue_binding", id="home-tenant"),
+    pytest.param(_issue_reply(tenantId=str(uuid4())), "read:foreign_issue_binding",
+                 id="third-tenant"),
+    pytest.param(_issue_reply(storeId=["ST-0990"]), "read:foreign_issue_binding",
+                 id="malformed-store"),
+])
+def test_foreign_issue_its_owner_cannot_confirm_blocks_before_any_write(
+    reply: Callable[[Resp], Resp], check: str
+) -> None:
+    receipt, web, _ = run(ForeignIssueWeb("foreign.ops", reply), selection=["operations"])
+    assert receipt["journeys"]["operations"]["status"] != "PASSED"
+    assert set(blockers(receipt, "operations")) == {check}
+    _zero_writes(receipt, web, "operations")
+    assert ("GET", FOREIGN_ISSUE_PATH, "ops.manager") not in web.calls
+
+
+@pytest.mark.parametrize("store_id,passed", [("ST-0990", True), ("ST-0991", False)])
+def test_foreign_issue_must_belong_to_the_scoped_foreign_store(store_id: str, passed: bool) -> None:
+    scopes = journey_scopes()
+    scopes["operations"]["foreign_records"]["store_id"] = store_id
+    receipt, web, _ = run(
+        selection=["operations"], scope=scope_document(operations=scopes["operations"])
+    )
+    assert (receipt["journeys"]["operations"]["status"] == "PASSED") is passed
+    if not passed:
+        assert blockers(receipt, "operations") == {"read:foreign_issue_binding": "business-data"}
+        _zero_writes(receipt, web, "operations")
+
+
+@pytest.mark.parametrize("reply", [
+    pytest.param(lambda r: Resp(404, {"detail": "issue not found"}), id="vanished"),
+    pytest.param(_issue_reply(id="SO-ISS-9902"), id="other-issue"),
+    pytest.param(_issue_reply(tenantId=TENANT), id="moved-tenant"),
+    pytest.param(_issue_reply(storeId="ST-0991"), id="moved-store"),
+])
+def test_foreign_issue_that_changes_identity_around_the_refusal_proves_nothing(
+    reply: Callable[[Resp], Resp]
+) -> None:
+    receipt, web, _ = run(ForeignIssueWeb("foreign.ops", reply, nth=2), selection=["operations"])
+    entry = receipt["journeys"]["operations"]
+    assert entry["status"] == "BLOCKED"
+    assert blockers(receipt, "operations") == {"negative:cross_tenant_denied": "business-data"}
+    assert entry["negative_probes"] == {"cross_tenant_denied": False}
+    _zero_writes(receipt, web, "operations")
+
+
+@pytest.mark.parametrize("reply", [
+    pytest.param(lambda r: Resp(404, {"detail": "no", "issue": {"id": "SO-ISS-9901"}}),
+                 id="issue-in-404"),
+    pytest.param(lambda r: Resp(403, {"error": {"context": [{"ownerName": "Someone"}]}}),
+                 id="nested-field"),
+    pytest.param(lambda r: Resp(404, {"detail": "SO-ISS-9901 belongs to ST-0990"}),
+                 id="store-in-text"),
+    pytest.param(lambda r: Resp(403, {"detail": f"owned by {FOREIGN_TENANT}"}),
+                 id="tenant-in-text"),
+    pytest.param(lambda r: Resp(404, {"detail": "Offline other-tenant issue"}),
+                 id="title-in-text"),
+    pytest.param(lambda r: Resp(404, {}), id="unreadable-body"),
+    pytest.param(lambda r: Resp(401, {"detail": "unauthenticated"}), id="signed-out"),
+    pytest.param(lambda r: Resp(422, {"detail": "invalid"}), id="not-a-refusal"),
+    pytest.param(lambda r: Resp(503, {"detail": "unavailable"}), id="unavailable"),
+    pytest.param(lambda r: Resp(0, {}, error="connection reset"), id="transport-error"),
+])
+def test_foreign_issue_refusal_must_be_explicit_and_without_content(
+    reply: Callable[[Resp], Resp]
+) -> None:
+    receipt, web, _ = run(ForeignIssueWeb("ops.manager", reply), selection=["operations"])
+    entry = receipt["journeys"]["operations"]
+    assert entry["status"] == "FAILED"
+    assert blockers(receipt, "operations") == {"negative:cross_tenant_denied": "tenant-isolation"}
+    assert entry["negative_probes"] == {"cross_tenant_denied": False}
+    _zero_writes(receipt, web, "operations")
+
+
+def test_real_api_refusal_of_an_issue_is_readable_and_carries_no_content() -> None:
+    from fastapi.testclient import TestClient
+
+    from apps.api.oday_api.main import create_app
+
+    refused = TestClient(create_app(), raise_server_exceptions=False).get(
+        FOREIGN_ISSUE_PATH,
+        headers={"x-subject-id": account_id("ops.manager"), "x-roles": "operations_manager",
+                 "x-tenant-id": "tenant-a", "x-operator-role": "ops-lead"},
+    )
+    issue = BusinessWeb().foreign_issue
+    assert bj.cross_tenant_issue_refusal_problems({
+        "correlation_id": "corr", "status": refused.status_code,
+        "body_read": bool(refused.json()),
+        "content_paths": bj.store_ops_issue_content_paths(refused.json(), issue),
+    }) == []
+    assert "SO-ISS-9901" in refused.text
+
+
+@pytest.mark.parametrize("fault,dependency", [
+    ("no-actor", "scope-authorization"), ("no-account", "scope-authorization"),
+    ("no-credential", "business-credential"), ("home-account", "scope-authorization"),
+])
+def test_foreign_reader_missing_from_the_admission_blocks_before_any_request(
+    fault: str, dependency: str
+) -> None:
+    entry, env = journey_scopes()["operations"], credential_env()
+    prefix = bj.JOURNEYS_BY_ID["operations"].env_prefix("foreign_reader")
+    assert prefix == "ODP_LIVE_JOURNEY_OPERATIONS_FOREIGN_READER"
+    if fault == "no-actor":
+        entry["actors"].pop("foreign_reader")
+    elif fault == "no-account":
+        entry["account_ids"].pop("foreign_reader")
+    elif fault == "no-credential":
+        env.pop(f"{prefix}_PASSWORD")
+    else:
+        # The primary cannot vouch for the other tenant's record itself.
+        entry["actors"]["foreign_reader"] = "ops.manager"
+        entry["account_ids"]["foreign_reader"] = account_id("ops.manager")
+        env[f"{prefix}_USERNAME"] = "ops.manager"
+        env[f"{prefix}_PASSWORD"] = password_for("ops.manager")
+    receipt, web, _ = run(
+        selection=["operations"], scope=scope_document(operations=entry), environ=env
+    )
+    assert receipt["journeys"]["operations"]["status"] == "BLOCKED"
+    assert set(blockers(receipt, "operations").values()) == {dependency}
+    assert web.calls == []
+
+
+@pytest.mark.parametrize("fault", ["home-tenant", "platform-admin", "other-role"])
+def test_foreign_reader_must_be_an_operations_manager_of_the_foreign_tenant(
+    fault: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    web = BusinessWeb()
+    if fault == "home-tenant":
+        monkeypatch.setitem(ACCOUNT_TENANTS, "foreign.ops", TENANT)
+    elif fault == "platform-admin":
+        web.admins.add("foreign.ops")
+    else:
+        web.account_roles["foreign.ops"] = frozenset({"marketing_manager"})
+    receipt, web, _ = run(web, selection=["operations"])
+    assert receipt["journeys"]["operations"]["status"] == "BLOCKED"
+    assert blockers(receipt, "operations") == {
+        "actor:foreign_reader_authoritative_roles": "business-role"
+    }
+    _zero_writes(receipt, web, "operations")
+    assert not [call for call in web.calls if call[1] == FOREIGN_ISSUE_PATH]
+
+
+@pytest.mark.parametrize("fault,check", [
+    ("no-decision", "grant:foreign_reader_served_decision"),
+    ("denied-decision", "grant:foreign_reader_served_decision"),
+    ("other-account", "grant:foreign_reader_tenant_binding"),
+])
+def test_foreign_reader_permission_must_be_a_served_decision(fault: str, check: str) -> None:
+    class DecisionWeb(BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            start = len(self.audit)
+            response = super().request(method, path, **kwargs)
+            if self.calls[-1] == ("GET", FOREIGN_ISSUE_PATH, "foreign.ops"):
+                if fault == "no-decision":
+                    del self.audit[start:]
+                for row in self.audit[start:]:
+                    row.update({"outcome": "deny"} if fault == "denied-decision"
+                               else {"actor": account_id("foreign.auditor")})
+            return response
+
+    receipt, web, _ = run(DecisionWeb(), selection=["operations"])
+    assert receipt["journeys"]["operations"]["status"] == "BLOCKED"
+    assert set(blockers(receipt, "operations")) == {check}
+    _zero_writes(receipt, web, "operations")
 
 
 @pytest.mark.parametrize("journey_id", bj.JOURNEY_IDS)
@@ -8522,7 +8787,7 @@ def test_simulated_dev_admin_release_executes_through_the_live_runner() -> None:
         assert row["release_identity"]["manifest_digest"] == DEV_ADMIN_DIGEST
         for slot in bj.JOURNEYS_BY_ID[jid].actors:
             entry = row["actor"]["invitation_provenance"][slot]
-            foreign = slot == "foreign_exporter"
+            foreign = slot in bj.FOREIGN_ACTOR_SLOTS
             assert entry["status"] == "VERIFIED"
             assert entry["tenant_id"] == (FOREIGN_TENANT if foreign else TENANT)
             assert entry["evidence_class"] == bj.EVIDENCE_SIMULATED
@@ -8538,8 +8803,8 @@ def test_simulated_dev_admin_release_executes_through_the_live_runner() -> None:
         ("GET", bj.RELEASE_IDENTITY_PATH),
     ]
     assert [(m, p) for m, p, who in web.calls if who == "dev.admin"] == reads * 6
-    # The foreign administrator is used by governance alone.
-    assert [(m, p) for m, p, who in web.calls if who == "foreign.admin"] == reads
+    # The foreign administrator is used by operations and governance alone.
+    assert [(m, p) for m, p, who in web.calls if who == "foreign.admin"] == reads * 2
     for name in ("dev.admin", "foreign.admin"):
         assert password_for(name) not in json.dumps(receipt)
 
@@ -9082,19 +9347,75 @@ def test_simulated_missing_foreign_administrator_names_the_variables_not_their_v
     for name in removed:
         env.pop(name)
     receipt, web, _ = run_simulated(environ=env)
-    # Only governance has an account in the foreign tenant.
+    # Only operations and governance have an account in the foreign tenant.
+    needing = ("operations", "governance")
     assert receipt["summary"]["statuses"] == {
-        j: "BLOCKED" if j == "governance" else "PASSED" for j in bj.JOURNEY_IDS
+        j: "BLOCKED" if j in needing else "PASSED" for j in bj.JOURNEY_IDS
     }
-    assert_simulated_blocked_without_effects(receipt, web, ("governance",))
-    (blocker,) = [b for b in receipt["journeys"]["governance"]["blockers"]
-                  if b["check"] == "foreign_identity_reader:credential"]
-    assert blocker["detail"] == f"missing {'/'.join(removed)}"
+    assert_simulated_blocked_without_effects(receipt, web, needing)
+    for jid in needing:
+        (blocker,) = [b for b in receipt["journeys"][jid]["blockers"]
+                      if b["check"] == "foreign_identity_reader:credential"]
+        assert blocker["detail"] == f"missing {'/'.join(removed)}"
     assert password_for("foreign.admin") not in json.dumps(receipt)
     assert not [c for c in web.calls if c[2] == "foreign.admin"]
     # The home tenant's read never stands in for the missing one.
     assert _governance_entry(receipt, "foreign_exporter")["status"] == "UNVERIFIED"
     assert _governance_entry(receipt, "exporter")["status"] == "VERIFIED"
+
+
+@pytest.mark.parametrize("fault,failure", [
+    ("no_accept", "accept_event_missing"), ("no_account", "identity_record_missing"),
+    ("audit_role", "disallowed_business_role"),
+])
+def test_simulated_foreign_reader_needs_its_own_tenants_invitation(
+    fault: str, failure: str
+) -> None:
+    account = account_id("foreign.ops")
+    rows = simulated_identity_readback(
+        DEV_ADMIN_DIGEST, tenant=FOREIGN_TENANT,
+        roles={"foreign.ops": frozenset({"operations_manager", "auditor"})}
+        if fault == "audit_role" else None,
+    )
+    if fault == "no_accept":
+        rows = replace(rows, audit_events=[
+            e for e in rows.audit_events if e["metadata"].get("account_id") != account])
+    elif fault == "no_account":
+        rows = replace(rows, users=[u for u in rows.users if u["subject_id"] != account])
+    receipt, web, _ = run_simulated(selection=["operations"], foreign_identity_provenance=rows)
+    assert_simulated_blocked_without_effects(receipt, web, ("operations",))
+    assert web.business_writes == []
+    entries = receipt["journeys"]["operations"]["actor"]["invitation_provenance"]
+    assert {slot: e["status"] for slot, e in entries.items()} == {
+        "primary": "VERIFIED", "foreign_reader": "FAILED", "denied": "VERIFIED"}
+    assert failure in entries["foreign_reader"]["failures"]
+
+
+@pytest.mark.parametrize("held,verified", [
+    ([], True), (["ST-0990"], True), (["ST-0412", "ST-0990"], False), (["ST-0991"], False),
+])
+def test_simulated_foreign_reader_store_scope_is_its_own_tenants(
+    held: list[str], verified: bool
+) -> None:
+    scope, _, _ = simulated_six_journey_inputs(DEV_ADMIN_DIGEST)
+    scope["journeys"]["operations"]["records"]["store_id"] = "ST-0412"
+    scope["journeys"]["operations"]["foreign_records"]["store_id"] = "ST-0990"
+    rows = simulated_identity_readback(DEV_ADMIN_DIGEST, tenant=FOREIGN_TENANT)
+    record, events, _ = _make_simulated_actor_bundle(
+        "foreign.ops", ["operations_manager"], store_ids=held, tenant_id=FOREIGN_TENANT,
+        issuer_id=FOREIGN_SIM_ISSUER_ID,
+    )
+    ids = {event["event_id"] for event in events}
+    rows = replace(
+        rows,
+        users=[*(u for u in rows.users if u["subject_id"] != record["subject_id"]), record],
+        audit_events=[*(e for e in rows.audit_events if e["event_id"] not in ids), *events],
+    )
+    receipt, _, _ = run_simulated(
+        scope=scope, selection=["operations"], foreign_identity_provenance=rows)
+    entry = receipt["journeys"]["operations"]["actor"]["invitation_provenance"]["foreign_reader"]
+    assert (entry["status"] == "VERIFIED") is verified, entry
+    assert (receipt["journeys"]["operations"]["status"] == "PASSED") is verified
 
 
 def test_simulated_swapped_tenant_administrators_are_refused_with_zero_writes() -> None:

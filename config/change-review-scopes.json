@@ -12,8 +12,6 @@
       "docs/evidence/runtime/",
       "infra/terraform/",
       "support/sidecars/",
-      "tests/e2e/",
-      "tests/security/",
       "tests/tooling/"
     ],
     "include_paths": [
@@ -25,7 +23,11 @@
       "scripts/test_ai_status.py",
       "scripts/supervisor_runtime_health.py",
       "scripts/supervisor_watchdog_install.py",
-      "scripts/test_supervisor_watchdog_install.py"
+      "scripts/test_supervisor_watchdog_install.py",
+      "tests/e2e/test_acceptance_coverage.py",
+      "tests/e2e/test_live_business_journeys.py",
+      "tests/e2e/test_live_journey_evidence_coverage.py",
+      "tests/e2e/test_visual_audit_capture.py"
     ],
     "include_path_prefixes": [
       "scripts/orchestrator/"

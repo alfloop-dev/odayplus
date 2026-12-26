@@ -52,7 +52,10 @@ Every journey shares one fail-closed skeleton:
    writes and zero worker/provider triggers; the receipt counts say so.
 2. **Negative probes.** A foreign-tenant record must be refused, and a real
    account holding a role *without* the permission (``denied`` actor) must be
-   refused the journey's first write while the record stays unchanged.
+   refused the journey's first write while the record stays unchanged. For
+   ``operations`` a refusal alone proves nothing, because an issue that does not
+   exist is answered with the same 404: the owning tenant's own operations manager
+   (``foreign_reader``) must be served that very issue before and after the refusal.
 3. **Write -> durable readback -> audit / terminal outcome.** Each write has
    its own correlation id; the readback must show the same record in a
    different state; the audit log must hold an event for every write; async
@@ -76,8 +79,8 @@ its own deployment is ``dev`` (``apps/api/oday_api/runtime_mode.py``). Only
 ``SIMULATED_TENANT_ID`` is accepted. Every actor's tenant, roles, invitation and
 acceptance are read back through the deployed identity API and judged by
 ``shared.identity.invitation_provenance`` before any write is armed. The platform
-administrator that performs those reads can never fill a business slot. Governance
-also has an exporter in the foreign tenant: only that tenant's own administrator
+administrator that performs those reads can never fill a business slot. Governance and
+operations also have an account in the foreign tenant: only that tenant's own administrator
 (``ODP_DEV_FOREIGN_ADMIN_USERNAME`` / ``ODP_DEV_FOREIGN_ADMIN_PASSWORD``) may read that
 account back, and neither administrator's rows are ever used for the other tenant. Labels,
 scope claims and environment variables supply none of these facts. LIVE still
@@ -170,6 +173,8 @@ DENIED_STATUSES = frozenset({401, 403})
 #: tenant" as "not found"; it is never accepted for the actor's own record.
 CROSS_TENANT_REFUSALS = frozenset({403, 404, 422})
 CROSS_TENANT_EXPORT_REFUSALS = frozenset({403, 404})
+#: ``get_issue`` answers another tenant's issue with 404 and a refused scope with 403.
+CROSS_TENANT_ISSUE_REFUSALS = frozenset({403, 404})
 AUTH_PATHS = frozenset({"/login", "/auth/logout", "/auth/session"})
 #: The platform user-administration surface. A business actor must be refused
 #: here; an account served it holds platform administration grants and may
@@ -512,14 +517,18 @@ STORE_OPS_REPLY_REVIEW_SUBMISSION_FIELDS: frozenset[str] = frozenset(
     {"channel", "decision", "draftReply", "reviewerNote", "publishAfterApproval"}
 )
 #: Actor slots a journey may use. ``denied`` is always required.
-ACTOR_SLOTS = ("primary", "approver", "marketer", "exporter", "foreign_exporter", "denied")
+ACTOR_SLOTS = (
+    "primary", "approver", "marketer", "exporter", "foreign_exporter", "foreign_reader", "denied"
+)
+#: Slots filled by an account of the foreign tenant.
+FOREIGN_ACTOR_SLOTS = frozenset({"foreign_exporter", "foreign_reader"})
 
 
 def _slot_expected_tenant(
     tenant_id: str | None, foreign_tenant_id: str | None, slot: str
 ) -> str | None:
     """Return the authorized tenant UUID for ``slot``."""
-    return foreign_tenant_id if slot == "foreign_exporter" else tenant_id
+    return foreign_tenant_id if slot in FOREIGN_ACTOR_SLOTS else tenant_id
 
 #: Keys a receipt must never carry, at any depth.
 FORBIDDEN_RECEIPT_KEYS = frozenset(
@@ -973,6 +982,7 @@ JOURNEYS: tuple[JourneySpec, ...] = (
         selector="/operator?ws=store",
         actor_roles={
             "primary": frozenset({"operations_manager"}),
+            "foreign_reader": frozenset({"operations_manager"}),
             "denied": frozenset({"regional_supervisor", "franchisee", "pricing_manager"}),
         },
         operator_role="ops-lead",
@@ -1011,6 +1021,17 @@ JOURNEYS: tuple[JourneySpec, ...] = (
         ),
         cross_tenant=Step(
             "foreign_issue", "GET", f"{V1}/operator/store-ops/issues/{{foreign.issue_id}}"
+        ),
+        # The owning tenant reads the same issue, so the refusal is of a record that exists.
+        extra_reads=(
+            Step(
+                "read_foreign_issue",
+                "GET",
+                f"{V1}/operator/store-ops/issues/{{foreign.issue_id}}",
+                actor="foreign_reader",
+                required=("issue.id", "issue.tenantId", "issue.storeId"),
+                authorization=("view", "operator_console"),
+            ),
         ),
         record_id_path="issue.id",
         record_key="issue_id",
@@ -2739,6 +2760,116 @@ def _franchise_reports_in_scope(
         if row.get("storeId") != store_id or _canonical_uuid(row.get("subjectId")) != expected_subject:
             return False
     return True
+
+
+#: Fields only the issue itself carries; a refusal that has one has served content.
+STORE_OPS_ISSUE_CONTENT_KEYS = frozenset({
+    "issue", "tenantId", "storeId", "severity", "ownerRoleId", "ownerName", "slaDueAt",
+    "relatedGrowthId", "workflowRecords", "outcomeReviews", "replyReviews",
+})
+
+
+def store_ops_issue_content_paths(
+    value: Any, issue: Mapping[str, Any], path: str = "$"
+) -> list[str]:
+    """Where ``value`` serves content of ``issue``. Its id is the caller's own input."""
+
+    if isinstance(value, dict):
+        return [
+            found
+            for key, child in value.items()
+            for found in (
+                [f"{path}.{key}"] if key in STORE_OPS_ISSUE_CONTENT_KEYS
+                else store_ops_issue_content_paths(child, issue, f"{path}.{key}")
+            )
+        ]
+    if isinstance(value, list):
+        return [
+            found
+            for index, child in enumerate(value)
+            for found in store_ops_issue_content_paths(child, issue, f"{path}[{index}]")
+        ]
+    held = [issue.get(key) for key in ("tenantId", "storeId", "title")]
+    return (
+        [path]
+        if isinstance(value, str) and any(_nonempty_str(item) and item in value for item in held)
+        else []
+    )
+
+
+def foreign_issue_view(response: Response, correlation_id: str) -> dict[str, Any]:
+    """What the owning tenant was served for the foreign issue, as receipt evidence."""
+
+    issue = _as_dict(response.payload.get("issue")) if not response.failed else {}
+    return {
+        "correlation_id": correlation_id,
+        "status": response.status,
+        "record_id": issue.get("id"),
+        "tenant_id": issue.get("tenantId"),
+        "store_id": issue.get("storeId"),
+    }
+
+
+def foreign_issue_view_problems(
+    view: Any, *, foreign: Mapping[str, str], foreign_tenant_id: str | None
+) -> list[str]:
+    """Why ``view`` is not the owning tenant's own read of the authorized foreign issue."""
+
+    view = _as_dict(view)
+    problems: list[str] = []
+    if type(view.get("status")) is not int or view["status"] != 200:
+        problems.append(f"status={view.get('status')!r}")
+    if not _nonempty_str(view.get("correlation_id")):
+        problems.append("correlation_id missing")
+    if not _nonempty_str(foreign.get("issue_id")) or view.get("record_id") != foreign["issue_id"]:
+        problems.append(f"issue.id={view.get('record_id')!r} (expected {foreign.get('issue_id')!r})")
+    if foreign_tenant_id is None or _canonical_uuid(view.get("tenant_id")) != foreign_tenant_id:
+        problems.append(f"issue.tenantId={view.get('tenant_id')!r} (expected {foreign_tenant_id!r})")
+    if not _nonempty_str(view.get("store_id")) or (
+        "store_id" in foreign and view["store_id"] != foreign["store_id"]
+    ):
+        problems.append(
+            f"issue.storeId={view.get('store_id')!r} (expected {foreign.get('store_id', 'any')!r})"
+        )
+    return problems
+
+
+def cross_tenant_issue_refusal_problems(refusal: Any) -> list[str]:
+    """Why ``refusal`` is not a content-free refusal of the foreign issue."""
+
+    refusal = _as_dict(refusal)
+    problems: list[str] = []
+    status = refusal.get("status")
+    if type(status) is not int or status not in CROSS_TENANT_ISSUE_REFUSALS:
+        problems.append(f"status={status!r} (expected 403/404)")
+    # The client drops a body that is no JSON object, so what it held is unknown. The API
+    # always explains its refusal; a bare 404 may not even be the API's.
+    if refusal.get("body_read") is not True:
+        problems.append("refusal body missing or unreadable")
+    if refusal.get("content_paths") != []:
+        problems.append(f"record content served at {refusal.get('content_paths')!r}")
+    if not _nonempty_str(refusal.get("correlation_id")):
+        problems.append("correlation_id missing")
+    return problems
+
+
+def cross_tenant_issue_owner_problems(
+    proof: Any, *, foreign: Mapping[str, str], foreign_tenant_id: str | None
+) -> list[str]:
+    """Why ``proof`` does not show the refused issue existing before and after the refusal."""
+
+    proof = _as_dict(proof)
+    before, after = _as_dict(proof.get("owner_read")), _as_dict(proof.get("owner_reread"))
+    problems = [
+        f"{name}: {problem}"
+        for name, view in (("owner_read", before), ("owner_reread", after))
+        for problem in foreign_issue_view_problems(
+            view, foreign=foreign, foreign_tenant_id=foreign_tenant_id
+        )
+    ]
+    if before.get("store_id") != after.get("store_id"):
+        problems.append("the two owner reads name different stores")
+    return problems
 
 
 def grant_step(spec: JourneySpec, slot: str) -> Step:
@@ -5532,6 +5663,12 @@ def audit_identities(entry: Mapping[str, Any]) -> list[tuple[str, Any]]:
         *(_as_dict(read).get("correlation_id") for read in reads),
         *_as_dict(entry.get("correlation_ids")).values(),
         *extra_gov_correlations,
+        # The first owner read is already here as the foreign reader's grant.
+        *(
+            _as_dict(_as_dict(captured["cross_tenant_issue"]).get(name)).get("correlation_id")
+            for name in ("refusal", "owner_reread")
+            if "cross_tenant_issue" in captured
+        ),
         # The canonical intake may record its event under its own correlation.
         *([native] if _present(native) and native != policy.get("correlation_id") else []),
     ]
@@ -6797,6 +6934,9 @@ class JourneyRunner:
         #: How the AdLift POST answered, with ADLIFT_POST_REPORT_FIELDS if it
         #: answered with the report itself.
         self._adlift_post: dict[str, Any] = {}
+        #: operations: the foreign issue as its own tenant was served it, and that evidence.
+        self._foreign_issue: dict[str, Any] = {}
+        self._foreign_issue_view: dict[str, Any] = {}
 
     def _ensure_actor_summary(self) -> None:
         if not self.result.actor:
@@ -6820,6 +6960,13 @@ class JourneyRunner:
         required: list[str] = []
         forbidden: list[str] = []
         explicit = False
+        if slot == "foreign_reader":
+            # Its own store is the foreign one, and the home store is the one it may not hold.
+            return (
+                tuple(filter(None, [self.scope.foreign.get("store_id")])),
+                tuple(filter(None, [self.scope.records.get("store_id")])),
+                False,
+            )
         foreign_store = self.scope.foreign.get("store_id")
         if _nonempty_str(foreign_store):
             forbidden.append(foreign_store.strip())
@@ -6994,7 +7141,7 @@ class JourneyRunner:
             expected_slot_tenant = _slot_expected_tenant(
                 self.scope.tenant_id, self.scope.foreign_tenant_id, slot
             )
-            readback = foreign_readback_input if slot == "foreign_exporter" else readback_input
+            readback = foreign_readback_input if slot in FOREIGN_ACTOR_SLOTS else readback_input
             errors = (
                 ["identity readback from the deployed identity API is unavailable"]
                 if readback is None
@@ -7040,7 +7187,7 @@ class JourneyRunner:
             required_roles, forbidden_roles = _slot_business_role_requirements(self.spec, slot)
 
             foreign_slot_tenant = (
-                self.scope.tenant_id if slot == "foreign_exporter" else self.scope.foreign_tenant_id
+                self.scope.tenant_id if slot in FOREIGN_ACTOR_SLOTS else self.scope.foreign_tenant_id
             )
             check = _verify_business_invitation_provenance(
                 record,
@@ -7729,6 +7876,21 @@ class JourneyRunner:
             )
             self.result.captured["governance_entity_ref"] = self.captured["governance_entity_ref"]
         if self.spec.journey_id == "operations":
+            owner_response, owner_correlation = extra_responses["read_foreign_issue"]
+            self._foreign_issue = copy.deepcopy(_as_dict(owner_response.payload.get("issue")))
+            self._foreign_issue_view = foreign_issue_view(owner_response, owner_correlation)
+            foreign_problems = foreign_issue_view_problems(
+                self._foreign_issue_view,
+                foreign=self.scope.foreign,
+                foreign_tenant_id=self.scope.foreign_tenant_id,
+            )
+            if not self.result.check(
+                not foreign_problems,
+                "read:foreign_issue_binding",
+                "bound" if not foreign_problems else f"mismatched={foreign_problems}",
+                "business-data",
+            ):
+                return None
             write = _as_dict(self.scope.writes.get("transition"))
             action, body = str(write.get("action")), _as_dict(write.get("body"))
             if "storeId" in body:
@@ -8839,6 +9001,8 @@ class JourneyRunner:
     # -- negative probes --------------------------------------------------
 
     def probe_cross_tenant(self) -> bool:
+        if self.spec.journey_id == "operations":
+            return self._probe_cross_tenant_issue()
         response, _ = self.send(self.spec.cross_tenant, label="cross-tenant")
         refused = not response.failed and response.status in CROSS_TENANT_REFUSALS
         self.result.negative_probes["cross_tenant_denied"] = refused
@@ -8847,6 +9011,46 @@ class JourneyRunner:
             "negative:cross_tenant_denied",
             _failure_detail(response, expected="403/404/422 for a foreign-tenant record"),
             "tenant-isolation",
+        )
+
+    def _probe_cross_tenant_issue(self) -> bool:
+        """The home tenant is refused an issue its own tenant is served before and after."""
+
+        response, correlation_id = self.send(self.spec.cross_tenant, label="cross-tenant")
+        reread, reread_correlation = self.send(
+            grant_step(self.spec, "foreign_reader"), label="foreign-owner-reread"
+        )
+        proof = {
+            "owner_read": dict(self._foreign_issue_view),
+            "refusal": {
+                "correlation_id": correlation_id,
+                "status": response.status,
+                "body_read": bool(response.payload),
+                "content_paths": store_ops_issue_content_paths(
+                    response.payload, self._foreign_issue
+                ),
+            },
+            "owner_reread": foreign_issue_view(reread, reread_correlation),
+        }
+        self.result.captured["cross_tenant_issue"] = proof
+        not_refused = cross_tenant_issue_refusal_problems(proof["refusal"])
+        if response.failed:
+            not_refused.append(_failure_detail(response))
+        not_owned = cross_tenant_issue_owner_problems(
+            proof,
+            foreign=self.scope.foreign,
+            foreign_tenant_id=self.scope.foreign_tenant_id,
+        )
+        proven = not not_refused and not not_owned
+        self.result.negative_probes["cross_tenant_denied"] = proven
+        return self.result.check(
+            proven,
+            "negative:cross_tenant_denied",
+            f"status={response.status}, issue served to its own tenant before and after"
+            if proven
+            else f"refusal={not_refused} ownerReads={not_owned}",
+            # Without a leak, an issue that vanished leaves the isolation unproven, not broken.
+            "tenant-isolation" if not_refused else "business-data",
         )
 
     @staticmethod
@@ -11844,7 +12048,7 @@ class JourneyRunner:
             and not self.verify_business_invitation_provenance(
                 self.read_identity_provenance(),
                 self.read_identity_provenance(foreign=True)
-                if "foreign_exporter" in self.spec.actors
+                if not FOREIGN_ACTOR_SLOTS.isdisjoint(self.spec.actors)
                 else None,
             )
         ):
@@ -12806,7 +13010,7 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
         scope_actors,
         scope_account_ids,
         records,
-        _scope_foreign,
+        scope_foreign,
         scope_approval_ref,
         scope_blockers,
     ) = _validate_scope_identity(spec, scope)
@@ -13005,6 +13209,20 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
         ):
             problems.append("durable intake target listing source evidence missing or different")
     if spec.journey_id == "operations":
+        isolation = _as_dict(captures.get("cross_tenant_issue"))
+        owner_grant = _as_dict(_as_dict(actor.get("verified_grants")).get("foreign_reader"))
+        isolation_problems = [
+            *cross_tenant_issue_refusal_problems(isolation.get("refusal")),
+            *cross_tenant_issue_owner_problems(
+                isolation, foreign=scope_foreign, foreign_tenant_id=scope_foreign_tenant
+            ),
+        ]
+        if _as_dict(isolation.get("owner_read")).get("correlation_id") != owner_grant.get(
+            "correlation_id"
+        ):
+            isolation_problems.append("owner_read is not the foreign reader's granted read")
+        if isolation_problems:
+            problems.append(f"cross-tenant issue isolation not proven: {isolation_problems[:4]}")
         before_state, after_state = _as_dict(before.get("state")), _as_dict(after.get("state"))
         action = _as_dict(scope.get("authorized_actions")).get("transition")
         body = outcomes.get("transition_body")
@@ -14583,6 +14801,7 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
         if spec.journey_id == "operations":
             required_checks.extend(
                 [
+                    "read:foreign_issue_binding",
                     "read:transition_admission",
                     "write:transition:review_record",
                     "readback:transition_outcome",

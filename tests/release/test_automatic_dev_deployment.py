@@ -270,6 +270,8 @@ def run_checkpoint(monkeypatch, tmp_path, manifest, action, *, tip):
     def read(path, **kwargs):
         if path == "branches/dev":
             return {**branch(), "commit": {"sha": tip}}
+        if path == f"compare/{SHA}...{tip}?per_page=1":
+            return {"status": "diverged"}
         return base(path, **kwargs)
 
     def lookup():
@@ -289,15 +291,15 @@ def run_checkpoint(monkeypatch, tmp_path, manifest, action, *, tip):
 
 
 @pytest.mark.parametrize("action", ["preflight", "recovery", "admit", "deploy-check"])
-def test_superseded_candidate_stops_every_checkpoint_before_predecessor_lookup(
+def test_candidate_off_dev_history_stops_every_checkpoint_before_predecessor_lookup(
     monkeypatch, manifest, context, tmp_path, capsys, action
 ):
-    # The CI run stays green and bound to the candidate; only dev moved on.
+    # The CI run stays green and bound to the candidate, but dev does not contain it.
     code, lookups = run_checkpoint(monkeypatch, tmp_path, manifest, action, tip="a" * 40)
     assert code == 1
     assert capsys.readouterr().out == (
         "Automatic dev release refused: "
-        "Candidate was superseded; the newer dev CI owns the next release.\n")
+        "Candidate is not on the dev history.\n")
     assert lookups == []
     assert not Path(context["GITHUB_OUTPUT"]).exists()
     # Neither previous-release.json nor admission.json was written.
@@ -629,6 +631,7 @@ def test_latest_successful_run_missing_artifact_refuses_without_fallback_to_olde
         auto.previous_deployment()
 
     # 2. Recovery refuses explicitly, never binding older Run 101 as rollback
+    monkeypatch.setenv("GITHUB_SHA", sha3)
     assert auto.main(["recovery", "--candidate", sha3, "--environment", "dev",
                       "--ci-run-id", "100", "--directory", str(tmp_path)]) == 1
     assert not Path(context["GITHUB_OUTPUT"]).exists()

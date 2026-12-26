@@ -1747,7 +1747,7 @@ export function GovernanceWorkspace({
 
       {activeTab === "userManagement" ? (
         <section aria-label="User and Role Management">
-          <UserRoleManagementController currentRoleId={roleId ?? role} />
+          <UserRoleManagementController currentRoleId={roleId ?? role} headingLevel={2} />
         </section>
       ) : null}
 

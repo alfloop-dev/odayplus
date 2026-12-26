@@ -3,10 +3,12 @@
  */
 
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import React from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { UserRoleManagementController } from "../UserRoleManagementController";
+import { GovernanceWorkspace } from "../GovernanceWorkspace";
+import { OperatorAdminConsole } from "../OperatorAdminConsole";
 
 /**
  * Stateful fetch stub that mirrors the real service semantics the controller
@@ -554,6 +556,138 @@ describe("UserRoleManagementController", () => {
       expect(screen.queryByTestId("invited-credentials-modal")).not.toBeInTheDocument();
     });
     expect(screen.queryByText("已複製 ✓")).not.toBeInTheDocument();
+  });
+
+  it("lowers heading level inside GovernanceWorkspace and preserves h1 in standalone OperatorAdminConsole", async () => {
+    vi.stubEnv("ODP_REQUIRE_LIVE_DATA", "true");
+    const govSnapshot = {
+      approvals: [], decisions: [], auditRows: [], evidencePackages: [], source: "canonical",
+      statusBoard: [{ name: "SiteScore decisions", status: "live", count: 0 }],
+      actionAuthority: { verified: true, systemRoles: ["platform_admin"], decide: true, exportEvidence: true },
+    };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).includes("/api/v1/operator/governance/snapshot")) {
+        return new Response(JSON.stringify(govSnapshot), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify({ detail: "unavailable" }), { status: 503 });
+    }));
+    const govError = render(
+      <GovernanceWorkspace
+        roleId="ops-lead"
+        viewState={{ tab: "userManagement", approvalId: null, evidenceId: null, auditCategory: "all" }}
+      />,
+    );
+    expect(await screen.findByText("治理稽核")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByTestId("operator-data-unavailable")).toHaveAttribute("data-status", "error"));
+    expect(screen.getAllByRole("heading", { level: 1 }).map((h) => h.textContent)).toEqual(["治理稽核"]);
+    expect(within(screen.getByTestId("operator-data-unavailable")).getByRole("heading", { level: 2 })).toBeInTheDocument();
+    govError.unmount();
+
+    // Ready state inside GovernanceWorkspace uses h2 (no h1 -> h3 skip)
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/api/v1/operator/governance/snapshot")) {
+        return new Response(JSON.stringify(govSnapshot), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (url.includes("/api/v1/operator/users/roles")) {
+        return new Response(JSON.stringify({ roles: [], count: 0 }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (url.includes("/api/v1/operator/users/audit-trail")) {
+        return new Response(JSON.stringify({ events: [], count: 0 }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify({ users: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }));
+    const govReady = render(
+      <GovernanceWorkspace
+        roleId="ops-lead"
+        viewState={{ tab: "userManagement", approvalId: null, evidenceId: null, auditCategory: "all" }}
+      />,
+    );
+    await waitFor(() => expect(screen.getByTestId("user-role-management-controller")).toBeInTheDocument());
+    expect(screen.getAllByRole("heading", { level: 1 }).map((h) => h.textContent)).toEqual(["治理稽核"]);
+    expect(screen.getByRole("heading", { level: 2, name: "User & Role 自助管理與異動稽核" })).toBeInTheDocument();
+    govReady.unmount();
+
+    // Standalone OperatorAdminConsole has no other h1, so the controller error gate keeps h1
+    let userReads = 0;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === "/api/v1/operator/users") {
+        userReads += 1;
+        return userReads === 1
+          ? new Response(JSON.stringify({ users: [] }), { status: 200, headers: { "Content-Type": "application/json" } })
+          : new Response(JSON.stringify({ detail: "unavailable" }), { status: 503 });
+      }
+      return new Response(JSON.stringify({ roles: [], events: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }));
+    render(<OperatorAdminConsole />);
+    await waitFor(() => expect(screen.getByTestId("operator-data-unavailable")).toHaveAttribute("data-status", "error"));
+    expect(within(screen.getByTestId("operator-data-unavailable")).getByRole("heading", { level: 1 })).toBeInTheDocument();
+    expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(1);
+  });
+
+  it("associates accessible labels, dialog roles, and AA contrast colors in add, edit, and invited modals", async () => {
+    const stub = stubStatefulFetch([{
+      subject_id: "ops-lead",
+      email: "ops-lead@odayplus.com",
+      name: "營運主管",
+      roles: ["operations_manager"],
+      scope: { tenant_id: "tenant-default", brand_ids: ["brand-a"], region_ids: ["region-north"], store_ids: [], clearance: "CONFIDENTIAL" },
+      status: "active",
+    }]);
+    const normalFetch = stub.mock.getMockImplementation()!;
+    stub.mock.mockImplementation((url: string, options?: any) => {
+      if (url.includes("/api/v1/operator/users/audit-trail")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            events: [{ event_id: "evt-1", action: "role_update", resource: "ops-lead", actor: "admin", timestamp: "2026-12-25T10:00:00Z" }],
+            count: 1,
+          }),
+        });
+      }
+      return normalFetch(url, options);
+    });
+
+    render(<UserRoleManagementController currentRoleId="platform-admin" />);
+    await screen.findByTestId("user-row-ops-lead");
+
+    // Search input and audit timestamp contrast
+    expect(screen.getByLabelText("搜尋使用者 ID、姓名、Email 或角色")).toBe(screen.getByTestId("user-search-input"));
+    expect(screen.getByText("2026-12-25T10:00:00Z").style.color).toBe("#475569");
+
+    // Add modal labels, dialog semantics, close button, and role description contrast
+    fireEvent.click(screen.getByTestId("add-user-button"));
+    const addDialog = screen.getByRole("dialog", { name: "新增使用者角色" });
+    expect(addDialog).toHaveAttribute("aria-modal", "true");
+    expect(within(addDialog).getByLabelText("登入名稱 (Username)")).toBeInTheDocument();
+    expect(within(addDialog).getByLabelText("姓名 (Name)")).toBeInTheDocument();
+    expect(within(addDialog).getByLabelText("Email")).toBeInTheDocument();
+    expect(within(addDialog).getByLabelText("Tenant ID")).toHaveValue("tenant-default");
+    expect(within(addDialog).getByRole("combobox", { name: "Clearance Level" })).toHaveValue("CONFIDENTIAL");
+    expect(within(addDialog).getByLabelText("Brand IDs (逗號分隔)")).toBeInTheDocument();
+    expect(within(addDialog).getByLabelText("Region IDs (逗號分隔)")).toBeInTheDocument();
+    expect(within(addDialog).getByLabelText("變更原因 / 稽核備註 (Audit Reason)")).toBeInTheDocument();
+    expect(within(addDialog).getByText("全域監控").style.color).toBe("#475569");
+    fireEvent.click(within(addDialog).getByRole("button", { name: "關閉" }));
+    expect(screen.queryByTestId("edit-role-modal")).not.toBeInTheDocument();
+
+    // Edit modal labels & dialog semantics
+    fireEvent.click(screen.getByTestId("edit-user-ops-lead"));
+    const editDialog = screen.getByRole("dialog", { name: "編輯使用者權限：營運主管" });
+    expect(within(editDialog).getByLabelText("使用者 ID (Subject ID)")).toBeDisabled();
+    expect(within(editDialog).getByLabelText("Tenant ID")).toHaveValue("tenant-default");
+    expect(within(editDialog).getByRole("combobox", { name: "Clearance Level" })).toHaveValue("CONFIDENTIAL");
+    fireEvent.click(within(editDialog).getByRole("button", { name: "關閉" }));
+
+    // Invited credentials modal dialog semantics & AA contrast colors
+    fireEvent.click(screen.getByTestId("add-user-button"));
+    fireEvent.change(screen.getByTestId("edit-subject-id-input"), { target: { value: "invited-a11y" } });
+    fireEvent.change(screen.getByTestId("edit-email-input"), { target: { value: "invited-a11y@example.invalid" } });
+    fireEvent.change(screen.getByLabelText("變更原因 / 稽核備註 (Audit Reason)"), { target: { value: "無障礙對比與標籤驗證" } });
+    fireEvent.click(screen.getByTestId("save-user-roles-submit"));
+    const invitedDialog = await screen.findByRole("dialog", { name: "邀請已建立（一次性邀請憑證）" });
+    expect(within(invitedDialog).getByText("一次性邀請 token").style.color).toBe("#475569");
+    expect(within(invitedDialog).getByText("✓").parentElement?.style.color).toBe("#15803d");
   });
 
   it("emits X-Operator-Role platform-admin and X-Roles platform_admin headers", async () => {
