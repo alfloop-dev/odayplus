@@ -127,6 +127,7 @@ def run_cutover_gate(
     fresh_phase_names: set[str] | None = None,
 ) -> dict[str, Any]:
     from delivery_toolchain.release.assisted_listing_intake.drills import (
+        _extract_not_executed_targets,
         validate_shadow_drill_result,
     )
     from delivery_toolchain.release.assisted_listing_intake.gates import (
@@ -219,13 +220,7 @@ def run_cutover_gate(
     if failed_drills:
         blocked_reasons.append(f"failed drill phases: {failed_drills}")
 
-    shadow_not_executed = []
-    if isinstance(shadow_result, dict) and isinstance(shadow_result.get("not_executed_targets"), list):
-        shadow_not_executed = [
-            entry
-            for entry in shadow_result["not_executed_targets"]
-            if isinstance(entry, dict) and entry.get("target")
-        ]
+    shadow_not_executed = _extract_not_executed_targets(shadow_result)
 
     cutover_blocked = bool(blocked_reasons)
     cutover_authorized = not cutover_blocked
@@ -352,6 +347,14 @@ def main(argv: list[str] | None = None) -> int:
                         file=sys.stderr,
                     )
                     return 2
+                for dep_name, dep_result in (("killswitch", killswitch), ("migration", migration)):
+                    if dep_result.get("invalid_receipt"):
+                        print(
+                            f"restore drill cannot use invalid {dep_name} receipt: "
+                            f"{dep_result.get('error', 'malformed receipt')}",
+                            file=sys.stderr,
+                        )
+                        return 2
                 results["restore"] = drills.run_restore_drill(
                     work_dir / "restore", killswitch_result=killswitch, migration_result=migration
                 )

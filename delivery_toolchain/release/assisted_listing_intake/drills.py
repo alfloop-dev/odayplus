@@ -42,6 +42,12 @@ STAGING_TENANT_B = "00000000-0000-0000-0000-0000000000b2"
 APPROVED_BUCKET = "taiwan-snapshots"
 DRILL_ACTOR = "release-harness (ODP-INTAKE-RELEASE-001)"
 SHADOW_NOT_EXECUTED_TARGET = "production_shadow_window_7d_or_10k_rows"
+SHADOW_BLOCK_SIZE = 6
+SHADOW_ISOLATION_PROBE_COUNT = 3
+SHADOW_SOURCE_POLICY_PROBE_COUNT = 3
+SHADOW_AUTO_MERGE_OUTCOMES = frozenset(
+    {"EXACT_DUPLICATE", "REVISION", "AUTO_MERGE", "DUPLICATE", "MERGE"}
+)
 SHADOW_MATERIAL_FIELDS = ("address", "rent", "areaPing")
 SHADOW_REQUIRED_CHECK_KEYS = (
     "tenant_scope_isolation_pass_rate",
@@ -81,20 +87,71 @@ def _is_finite_number(value: Any) -> bool:
     )
 
 
-def _shadow_raw_payload(index: int) -> dict[str, Any]:
-    pair_index = index // 2
-    return {
-        "source_listing_id": f"s591-shadow-{pair_index:04d}",
-        "address_raw": f" 臺北市信義區松仁路 {pair_index} 號 1F ",
-        "rent_amount": 50000 + pair_index,
-        "currency": "TWD",
-        "area_ping": 18.0 + (pair_index % 5),
-        "floor": "1F",
-        "listing_type": "店面",
-        "listing_status": "active",
-        "confidence": 0.94,
-        "snapshot_id": f"SNAP-SHADOW-{pair_index:04d}",
-    }
+def _expected_shadow_duplicate_pairs(volume: int) -> int:
+    full_blocks, rem = divmod(volume, SHADOW_BLOCK_SIZE)
+    return full_blocks * 2 + min(rem // 2, 2)
+
+
+def _expected_shadow_ambiguous_groups(volume: int) -> int:
+    return volume // SHADOW_BLOCK_SIZE
+
+
+def _expected_shadow_unique_snapshots(volume: int) -> int:
+    return volume - _expected_shadow_duplicate_pairs(volume)
+
+
+def _extract_not_executed_targets(source: Any) -> list[dict[str, Any]]:
+    if not isinstance(source, dict):
+        return []
+    raw_targets = source.get("not_executed_targets")
+    if not isinstance(raw_targets, list):
+        return []
+    return [
+        dict(entry)
+        for entry in raw_targets
+        if isinstance(entry, dict) and isinstance(entry.get("target"), str) and entry["target"]
+    ]
+
+
+def _shadow_sample_spec(index: int) -> tuple[str, dict[str, Any]]:
+    block, slot = divmod(index, SHADOW_BLOCK_SIZE)
+    pair_index = block * 3 + (slot // 2)
+    area_ping = 18.0 + round((pair_index % 120) * 0.5, 1)
+    base_rent = 50000 + pair_index
+    if slot == 5:
+        # Ambiguous match against slot 4: same normalized address, area, and
+        # listing type (score 0.40 + 0.15 + 0.10 = 0.65 >= 0.45) with a
+        # different provider listing ID, canonical URL, floor, and rent.
+        return (
+            f"https://591.com.tw/shadow-{pair_index:04d}-ambig.html",
+            {
+                "source_listing_id": f"s591-shadow-{pair_index:04d}-ambig",
+                "address_raw": f" 臺北市信義區松仁路 {pair_index} 號 2F ",
+                "rent_amount": base_rent + 1000,
+                "currency": "TWD",
+                "area_ping": area_ping,
+                "floor": "2F",
+                "listing_type": "店面",
+                "listing_status": "active",
+                "confidence": 0.94,
+                "snapshot_id": f"SNAP-SHADOW-{pair_index:04d}-AMBIG",
+            },
+        )
+    return (
+        f"https://591.com.tw/shadow-{pair_index:04d}.html",
+        {
+            "source_listing_id": f"s591-shadow-{pair_index:04d}",
+            "address_raw": f" 臺北市信義區松仁路 {pair_index} 號 1F ",
+            "rent_amount": base_rent,
+            "currency": "TWD",
+            "area_ping": area_ping,
+            "floor": "1F",
+            "listing_type": "店面",
+            "listing_status": "active",
+            "confidence": 0.94,
+            "snapshot_id": f"SNAP-SHADOW-{pair_index:04d}",
+        },
+    )
 
 
 def _now() -> str:
@@ -448,10 +505,8 @@ def run_shadow_drill(config: ReleaseConfig, workdir: Path, *, volume: int = 24) 
 
         for index in range(volume):
             intake_id = f"IN-SHADOW-{index:04d}"
-            pair_index = index // 2
             original_url = f"https://591.com.tw/shadow-{index}.html"
-            canonical_url = f"https://591.com.tw/shadow-{pair_index}.html"
-            raw_payload = _shadow_raw_payload(index)
+            canonical_url, raw_payload = _shadow_sample_spec(index)
             raw_records.append(raw_payload)
             raw = json.dumps(raw_payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
 
@@ -548,12 +603,17 @@ def run_shadow_drill(config: ReleaseConfig, workdir: Path, *, volume: int = 24) 
                 )
 
             workflow.complete_parsing(intake_id, f"PR-{index:04d}", parser_ctx)
-            if index % 6 == 5:
-                # Ambiguous group: must route to human review, never auto-merge.
-                workflow.route_review_from_matching(intake_id, [f"L-A-{index}", f"L-B-{index}"], matcher_ctx)
-                ambiguous_review_routed += 1
+            if match_res.outcome == "POSSIBLE_MATCH":
+                candidates = (
+                    list(match_res.candidate_listing_ids)
+                    if match_res.candidate_listing_ids
+                    else ([match_res.target_listing_id] if match_res.target_listing_id else [])
+                )
+                final_intake = workflow.route_review_from_matching(intake_id, candidates, matcher_ctx)
             else:
-                workflow.resolve_match(intake_id, "NEW", None, reviewer_ctx)
+                final_intake = workflow.resolve_match(
+                    intake_id, match_res.outcome, match_res.target_listing_id, reviewer_ctx
+                )
             latencies.append(time.perf_counter() - begun)
             audit("shadow_pipeline_completed", f"intake/{intake_id}", f"corr-shadow-{index}")
             outbox_event = DomainEvent(
@@ -561,7 +621,7 @@ def run_shadow_drill(config: ReleaseConfig, workdir: Path, *, volume: int = 24) 
                 payload={
                     "intake_id": _drill_uuid(intake_id),
                     "from_state": "MATCHING",
-                    "to_state": "READY",
+                    "to_state": final_intake.stage.value,
                     "transition_id": _drill_uuid(f"tr-{intake_id}"),
                     "reason_code": "SHADOW_DRILL",
                     "version": 1,
@@ -618,6 +678,8 @@ def run_shadow_drill(config: ReleaseConfig, workdir: Path, *, volume: int = 24) 
         pair_total = 0
         duplicate_mismatches: list[dict[str, Any]] = []
         for index in range(0, volume - 1, 2):
+            if (index % SHADOW_BLOCK_SIZE) == 4:
+                continue
             pair_total += 1
             first_id = f"IN-SHADOW-{index:04d}"
             second_id = f"IN-SHADOW-{index + 1:04d}"
@@ -645,7 +707,8 @@ def run_shadow_drill(config: ReleaseConfig, workdir: Path, *, volume: int = 24) 
                         "target_outcome": [target_first_outcome, target_second_outcome],
                     }
                 )
-        unpaired_rows = volume - pair_total * 2
+        ambiguous_group_rows = _expected_shadow_ambiguous_groups(volume) * 2
+        unpaired_rows = volume - pair_total * 2 - ambiguous_group_rows
         if pair_total == 0:
             duplicate_agreement: float | None = None
             unmeasured_metrics.append("exact_duplicate_agreement")
@@ -657,6 +720,7 @@ def run_shadow_drill(config: ReleaseConfig, workdir: Path, *, volume: int = 24) 
             "numerator": agreements,
             "denominator": pair_total,
             "unpaired_rows": unpaired_rows,
+            "ambiguous_group_rows": ambiguous_group_rows,
             "measured": pair_total > 0,
         }
 
@@ -724,7 +788,7 @@ def run_shadow_drill(config: ReleaseConfig, workdir: Path, *, volume: int = 24) 
 
         # Metric: unknown/blocked sources fail closed (only typed policy denial counts).
         fail_closed_hits = 0
-        fail_closed_total = 3
+        fail_closed_total = SHADOW_SOURCE_POLICY_PROBE_COUNT
         if snapshots.check_source_policy(STAGING_TENANT_A, "SRC-UNKNOWN") == "POLICY_UNKNOWN":
             fail_closed_hits += 1
         for probe_id, probe_source, expected_policy, probe_url in (
@@ -763,7 +827,7 @@ def run_shadow_drill(config: ReleaseConfig, workdir: Path, *, volume: int = 24) 
         # Metric: tenant/scope isolation (only tenant-prefix ResidencyDeniedError counts;
         # unexpected exceptions propagate rather than masquerading as isolation success).
         isolation_hits = 0
-        isolation_total = 3
+        isolation_total = SHADOW_ISOLATION_PROBE_COUNT
         isolation_unmeasured = 0
         sample_snapshot = next(iter(snapshot_ids.values()), None)
         sample_record = None
@@ -941,24 +1005,95 @@ def run_shadow_drill(config: ReleaseConfig, workdir: Path, *, volume: int = 24) 
             e for e in workflow.emitted_events if "promotion" in e["event_type"] or "candidate" in e["event_type"]
         ]
         promotions = len(promotion_events)
-        auto_merge_events = [
-            e
-            for e in workflow.emitted_events
-            if e["event_type"] == "match.decided.v1" and e["payload"].get("outcome") == "AUTO_MERGE"
+        ambiguous_intake_ids = [
+            f"IN-SHADOW-{index:04d}"
+            for index in range(volume)
+            if target_match_results.get(f"IN-SHADOW-{index:04d}") is not None
+            and target_match_results[f"IN-SHADOW-{index:04d}"].outcome == "POSSIBLE_MATCH"
         ]
-        auto_merges = len(auto_merge_events)
-        if volume == 0:
+        events_by_intake: dict[str, list[dict[str, Any]]] = {}
+        for event in workflow.emitted_events:
+            events_by_intake.setdefault(event["intake_id"], []).append(event)
+        auto_merged_intake_ids: set[str] = set()
+        ambiguous_review_routed = 0
+        for intake_id in ambiguous_intake_ids:
+            intake = workflow.repository.get_by_id(intake_id)
+            events = events_by_intake.get(intake_id, [])
+            saw_review_required = False
+            review_has_candidates = False
+            auto_merged = False
+            saw_decided_or_resolved = False
+            for event in events:
+                event_type = event["event_type"]
+                payload = event.get("payload") or {}
+                if event_type == "match.review_required.v1":
+                    saw_review_required = True
+                    candidates = payload.get("candidates")
+                    if isinstance(candidates, list) and candidates:
+                        review_has_candidates = True
+                elif event_type == "match.decided.v1":
+                    saw_decided_or_resolved = True
+                    if not saw_review_required and (
+                        bool(payload.get("target_listing_id"))
+                        or payload.get("outcome") in SHADOW_AUTO_MERGE_OUTCOMES
+                    ):
+                        auto_merged = True
+                elif event_type == "intake.resolved.v1":
+                    saw_decided_or_resolved = True
+                    if not saw_review_required and payload.get("outcome") == "EXACT_MATCH":
+                        auto_merged = True
+            if (
+                not saw_review_required
+                and intake is not None
+                and intake.stage == IntakeStage.READY
+                and (
+                    bool(intake.evidence.get("target_listing_id"))
+                    or intake.evidence.get("match_outcome") in SHADOW_AUTO_MERGE_OUTCOMES
+                )
+            ):
+                auto_merged = True
+            if auto_merged:
+                auto_merged_intake_ids.add(intake_id)
+            if (
+                intake is not None
+                and intake.stage == IntakeStage.NEEDS_REVIEW
+                and saw_review_required
+                and review_has_candidates
+                and not saw_decided_or_resolved
+            ):
+                ambiguous_review_routed += 1
+        for event in workflow.emitted_events:
+            if (
+                event["event_type"] == "match.decided.v1"
+                and (event.get("payload") or {}).get("outcome") == "AUTO_MERGE"
+            ):
+                auto_merged_intake_ids.add(event["intake_id"])
+        ambiguous_group_count = len(ambiguous_intake_ids)
+        auto_merges_count = len(auto_merged_intake_ids)
+        if ambiguous_group_count == 0:
+            auto_merges: int | None = None
             unmeasured_metrics.append("ambiguous_auto_merges")
-            unmeasured_metrics.append("automatic_candidate_promotions")
             checks["ambiguous_auto_merges"] = False
+        else:
+            auto_merges = auto_merges_count
+            checks["ambiguous_auto_merges"] = (
+                auto_merges_count <= accept["ambiguous_auto_merges"]
+                and ambiguous_review_routed == ambiguous_group_count
+            )
+        if volume == 0:
+            promotions_metric: int | None = None
+            unmeasured_metrics.append("automatic_candidate_promotions")
             checks["automatic_candidate_promotions"] = False
         else:
-            checks["ambiguous_auto_merges"] = auto_merges <= accept["ambiguous_auto_merges"]
-            checks["automatic_candidate_promotions"] = promotions <= accept["automatic_candidate_promotions"]
+            promotions_metric = promotions
+            checks["automatic_candidate_promotions"] = (
+                promotions <= accept["automatic_candidate_promotions"]
+            )
         metric_denominators["ambiguous_auto_merges"] = {
-            "numerator": auto_merges,
-            "denominator": volume,
-            "measured": volume > 0,
+            "numerator": auto_merges_count,
+            "denominator": ambiguous_group_count,
+            "routed_to_review": ambiguous_review_routed,
+            "measured": ambiguous_group_count > 0,
         }
         metric_denominators["automatic_candidate_promotions"] = {
             "numerator": promotions,
@@ -983,7 +1118,7 @@ def run_shadow_drill(config: ReleaseConfig, workdir: Path, *, volume: int = 24) 
             "tenant_scope_isolation_pass_rate": isolation_rate,
             "unknown_blocked_sources_fail_closed_rate": fail_closed_rate,
             "ambiguous_auto_merges": auto_merges,
-            "automatic_candidate_promotions": promotions,
+            "automatic_candidate_promotions": promotions_metric,
             "exact_duplicate_agreement": duplicate_agreement,
             "material_field_parity": field_parity,
             "snapshot_checksum_reconciliation_rate": checksum_rate,
@@ -1053,9 +1188,15 @@ def validate_shadow_drill_result(shadow_result: Any, config: ReleaseConfig) -> t
         errors.append("shadow result passed must be True")
 
     volume = shadow_result.get("volume")
-    volume_valid = _is_strict_int(volume) and volume >= 2
+    volume_valid = _is_strict_int(volume) and volume >= SHADOW_BLOCK_SIZE
     if not volume_valid:
-        errors.append("volume must be an integer >= 2 to measure duplicate pairs")
+        errors.append(
+            f"volume must be an integer >= {SHADOW_BLOCK_SIZE} to measure duplicate pairs and ambiguous groups"
+        )
+    expected_pairs = _expected_shadow_duplicate_pairs(volume) if volume_valid else None
+    expected_ambiguous = _expected_shadow_ambiguous_groups(volume) if volume_valid else None
+    expected_snapshots = _expected_shadow_unique_snapshots(volume) if volume_valid else None
+    expected_unpaired = (volume % 2) if volume_valid else None
 
     unmeasured = shadow_result.get("unmeasured_metrics")
     if not isinstance(unmeasured, list) or unmeasured:
@@ -1070,6 +1211,14 @@ def validate_shadow_drill_result(shadow_result: Any, config: ReleaseConfig) -> t
     )
     if not has_window_gate:
         errors.append(f"not_executed_targets must retain release gate {SHADOW_NOT_EXECUTED_TARGET!r}")
+
+    ambiguous_routed = shadow_result.get("ambiguous_groups_routed_to_review")
+    if not _is_strict_int(ambiguous_routed) or ambiguous_routed < 1:
+        errors.append("ambiguous_groups_routed_to_review must be int >= 1")
+    elif volume_valid and ambiguous_routed != expected_ambiguous:
+        errors.append(
+            f"ambiguous_groups_routed_to_review={ambiguous_routed} must equal expected {expected_ambiguous}"
+        )
 
     denoms = shadow_result.get("metric_denominators")
     if not isinstance(denoms, dict):
@@ -1090,6 +1239,8 @@ def validate_shadow_drill_result(shadow_result: Any, config: ReleaseConfig) -> t
                 ext = entry.get("extra")
                 if not (_is_strict_int(exp) and exp >= 1):
                     errors.append(f"metric_denominators[{key!r}].expected must be int >= 1")
+                elif volume_valid and exp != volume:
+                    errors.append(f"metric_denominators[{key!r}].expected must equal volume")
                 if not (_is_strict_int(act) and _is_strict_int(exp) and act == exp):
                     errors.append(f"metric_denominators[{key!r}].actual must equal expected")
                 if not _is_strict_int(miss) or miss != 0:
@@ -1103,23 +1254,57 @@ def validate_shadow_drill_result(shadow_result: Any, config: ReleaseConfig) -> t
                     errors.append(f"metric_denominators[{key!r}].numerator must be int >= 0")
                 if not (_is_strict_int(den) and den >= 1):
                     errors.append(f"metric_denominators[{key!r}].denominator must be int >= 1")
-                if key not in ("ambiguous_auto_merges", "automatic_candidate_promotions"):
+                if key == "ambiguous_auto_merges":
+                    if volume_valid and _is_strict_int(den) and den != expected_ambiguous:
+                        errors.append(
+                            f"metric_denominators[{key!r}].denominator must equal expected ambiguous groups {expected_ambiguous}"
+                        )
                     if _is_strict_int(num) and _is_strict_int(den) and num > den:
                         errors.append(f"metric_denominators[{key!r}].numerator exceeds denominator")
-                elif volume_valid and _is_strict_int(den) and den != volume:
-                    errors.append(f"metric_denominators[{key!r}].denominator must equal volume")
+                    routed = entry.get("routed_to_review")
+                    if not _is_strict_int(routed) or routed < 1:
+                        errors.append(f"metric_denominators[{key!r}].routed_to_review must be int >= 1")
+                    elif volume_valid and routed != expected_ambiguous:
+                        errors.append(
+                            f"metric_denominators[{key!r}].routed_to_review must equal expected ambiguous groups {expected_ambiguous}"
+                        )
+                    if _is_strict_int(routed) and _is_strict_int(ambiguous_routed) and routed != ambiguous_routed:
+                        errors.append(
+                            f"metric_denominators[{key!r}].routed_to_review disagrees with ambiguous_groups_routed_to_review"
+                        )
+                elif key == "automatic_candidate_promotions":
+                    if volume_valid and _is_strict_int(den) and den != volume:
+                        errors.append(f"metric_denominators[{key!r}].denominator must equal volume")
+                else:
+                    if _is_strict_int(num) and _is_strict_int(den) and num > den:
+                        errors.append(f"metric_denominators[{key!r}].numerator exceeds denominator")
 
         dup_denom = denoms.get("exact_duplicate_agreement")
         if isinstance(dup_denom, dict) and volume_valid:
             den = dup_denom.get("denominator")
             unpaired = dup_denom.get("unpaired_rows")
-            if not (
+            ambig_rows = dup_denom.get("ambiguous_group_rows")
+            if not (_is_strict_int(den) and den == expected_pairs):
+                errors.append(
+                    f"exact_duplicate_agreement denominator must equal expected pairs {expected_pairs}"
+                )
+            if not (_is_strict_int(unpaired) and unpaired == expected_unpaired):
+                errors.append(
+                    f"exact_duplicate_agreement unpaired_rows must equal {expected_unpaired}"
+                )
+            if not (_is_strict_int(ambig_rows) and ambig_rows == expected_ambiguous * 2):
+                errors.append(
+                    f"exact_duplicate_agreement ambiguous_group_rows must equal {expected_ambiguous * 2}"
+                )
+            if (
                 _is_strict_int(den)
                 and _is_strict_int(unpaired)
-                and unpaired >= 0
-                and den * 2 + unpaired == volume
+                and _is_strict_int(ambig_rows)
+                and den * 2 + ambig_rows + unpaired != volume
             ):
-                errors.append("exact_duplicate_agreement denominator/unpaired_rows inconsistent with volume")
+                errors.append(
+                    "exact_duplicate_agreement denominator/ambiguous_group_rows/unpaired_rows inconsistent with volume"
+                )
 
         parity_denom = denoms.get("material_field_parity")
         if isinstance(parity_denom, dict) and volume_valid:
@@ -1132,8 +1317,51 @@ def validate_shadow_drill_result(shadow_result: Any, config: ReleaseConfig) -> t
 
         iso_denom = denoms.get("tenant_scope_isolation_pass_rate")
         if isinstance(iso_denom, dict):
+            if not (
+                _is_strict_int(iso_denom.get("denominator"))
+                and iso_denom["denominator"] == SHADOW_ISOLATION_PROBE_COUNT
+            ):
+                errors.append(
+                    f"tenant_scope_isolation_pass_rate denominator must equal {SHADOW_ISOLATION_PROBE_COUNT}"
+                )
             if not (_is_strict_int(iso_denom.get("unmeasured_probes")) and iso_denom["unmeasured_probes"] == 0):
                 errors.append("tenant_scope_isolation_pass_rate unmeasured_probes must be 0")
+
+        src_denom = denoms.get("unknown_blocked_sources_fail_closed_rate")
+        if isinstance(src_denom, dict):
+            if not (
+                _is_strict_int(src_denom.get("denominator"))
+                and src_denom["denominator"] == SHADOW_SOURCE_POLICY_PROBE_COUNT
+            ):
+                errors.append(
+                    f"unknown_blocked_sources_fail_closed_rate denominator must equal {SHADOW_SOURCE_POLICY_PROBE_COUNT}"
+                )
+
+    duplicate_mismatches = shadow_result.get("duplicate_mismatches")
+    if not isinstance(duplicate_mismatches, list):
+        errors.append("duplicate_mismatches must be a list")
+    else:
+        dup_denom = denoms.get("exact_duplicate_agreement")
+        if (
+            isinstance(dup_denom, dict)
+            and _is_strict_int(dup_denom.get("numerator"))
+            and _is_strict_int(dup_denom.get("denominator"))
+            and len(duplicate_mismatches) != dup_denom["denominator"] - dup_denom["numerator"]
+        ):
+            errors.append("duplicate_mismatches count disagrees with exact_duplicate_agreement counts")
+
+    field_parity_mismatches = shadow_result.get("field_parity_mismatches")
+    if not isinstance(field_parity_mismatches, list):
+        errors.append("field_parity_mismatches must be a list")
+    else:
+        parity_denom = denoms.get("material_field_parity")
+        if (
+            isinstance(parity_denom, dict)
+            and _is_strict_int(parity_denom.get("numerator"))
+            and _is_strict_int(parity_denom.get("denominator"))
+            and len(field_parity_mismatches) != parity_denom["denominator"] - parity_denom["numerator"]
+        ):
+            errors.append("field_parity_mismatches count disagrees with material_field_parity counts")
 
     snap_rec = shadow_result.get("snapshot_reconciliation")
     if not isinstance(snap_rec, dict):
@@ -1144,14 +1372,33 @@ def validate_shadow_drill_result(shadow_result: Any, config: ReleaseConfig) -> t
                 errors.append(f"snapshot_reconciliation[{key!r}] must be an integer")
         if _is_strict_int(snap_rec.get("reconciled")) and snap_rec["reconciled"] < 1:
             errors.append("snapshot_reconciliation.reconciled must be >= 1")
+        elif volume_valid and _is_strict_int(snap_rec.get("reconciled")) and snap_rec["reconciled"] != expected_snapshots:
+            errors.append(
+                f"snapshot_reconciliation.reconciled must equal expected unique snapshots {expected_snapshots}"
+            )
         snap_denom = denoms.get("snapshot_checksum_reconciliation_rate")
-        if (
-            isinstance(snap_denom, dict)
-            and _is_strict_int(snap_denom.get("denominator"))
-            and _is_strict_int(snap_rec.get("reconciled"))
-            and snap_rec["reconciled"] != snap_denom["denominator"]
-        ):
-            errors.append("snapshot_reconciliation.reconciled must match snapshot denominator")
+        if isinstance(snap_denom, dict):
+            if volume_valid and (
+                not _is_strict_int(snap_denom.get("denominator"))
+                or snap_denom["denominator"] != expected_snapshots
+            ):
+                errors.append(
+                    f"snapshot_checksum_reconciliation_rate denominator must equal expected unique snapshots {expected_snapshots}"
+                )
+            for key in ("reconciled", "missing", "corrupt", "orphans"):
+                denom_val = snap_denom.get(key)
+                if not _is_strict_int(denom_val):
+                    errors.append(f"metric_denominators['snapshot_checksum_reconciliation_rate'][{key!r}] must be an integer")
+                elif _is_strict_int(snap_rec.get(key)) and denom_val != snap_rec[key]:
+                    errors.append(
+                        f"metric_denominators['snapshot_checksum_reconciliation_rate'][{key!r}] disagrees with snapshot_reconciliation"
+                    )
+            if (
+                _is_strict_int(snap_denom.get("denominator"))
+                and _is_strict_int(snap_rec.get("reconciled"))
+                and snap_rec["reconciled"] != snap_denom["denominator"]
+            ):
+                errors.append("snapshot_reconciliation.reconciled must match snapshot denominator")
         for key in ("missing", "corrupt", "orphans"):
             if _is_strict_int(snap_rec.get(key)) and snap_rec[key] != 0:
                 errors.append(f"snapshot_reconciliation[{key!r}] must be 0")
@@ -1183,12 +1430,18 @@ def validate_shadow_drill_result(shadow_result: Any, config: ReleaseConfig) -> t
             ext = rec.get("extra")
             if not (_is_strict_int(exp) and exp >= 1):
                 errors.append(f"audit_outbox_reconciliation[{side!r}].expected must be int >= 1")
+            elif volume_valid and exp != volume:
+                errors.append(f"audit_outbox_reconciliation[{side!r}].expected must equal volume")
             if not (_is_strict_int(act) and _is_strict_int(exp) and act == exp):
                 errors.append(f"audit_outbox_reconciliation[{side!r}].actual must equal expected")
             if not _is_strict_int(miss) or miss != 0:
                 errors.append(f"audit_outbox_reconciliation[{side!r}].missing must be 0")
             if not _is_strict_int(ext) or ext != 0:
                 errors.append(f"audit_outbox_reconciliation[{side!r}].extra must be 0")
+            for id_key in ("missing_ids", "extra_ids"):
+                ids = rec.get(id_key)
+                if not isinstance(ids, list) or ids:
+                    errors.append(f"audit_outbox_reconciliation[{side!r}].{id_key} must be empty list")
             denom_entry = denoms.get(denom_key)
             if isinstance(denom_entry, dict) and (
                 denom_entry.get("expected") != exp
@@ -1198,8 +1451,8 @@ def validate_shadow_drill_result(shadow_result: Any, config: ReleaseConfig) -> t
             ):
                 errors.append(f"audit_outbox_reconciliation[{side!r}] disagrees with metric_denominators[{denom_key!r}]")
             top_count = shadow_result.get(count_key)
-            if top_count is not None and top_count != act:
-                errors.append(f"{count_key} disagrees with audit_outbox_reconciliation[{side!r}].actual")
+            if not _is_strict_int(top_count) or top_count != act:
+                errors.append(f"{count_key} must be an integer matching audit_outbox_reconciliation[{side!r}].actual")
 
     metrics = shadow_result.get("metrics")
     if not isinstance(metrics, dict):
@@ -2167,6 +2420,7 @@ def run_write_canary(
         "finished_at": _now(),
         "gate_facts": gate_facts,
         "shadow_validation_errors": shadow_validation_errors,
+        "not_executed_targets": _extract_not_executed_targets(shadow_result),
         "units": units_report,
         "live_evidence_recorded": live_recorded,
         "live_evidence_digest": live.get("evidence_digest"),
