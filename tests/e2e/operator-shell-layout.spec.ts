@@ -895,43 +895,27 @@ async function expectHeatZoneCompositionLayout(page: Page, width: number, testIn
   }
 }
 
-async function expectHeadingHierarchyOnErrorAndReadyStates(page: Page, testInfo: TestInfo) {
-  const results: Array<{ label: string; h1Count: number; headingOrderViolations: number; note?: string }> = [];
-  const assertSingleH1AndHeadingOrder = async (label: string) => {
+async function expectFixtureModeHeadingHierarchy(page: Page, testInfo: TestInfo) {
+  const results: Array<{ label: string; h1Count: number; headingOrderViolations: number; gateCount?: number }> = [];
+  const assertSingleH1AndHeadingOrder = async (label: string, gateCount?: number) => {
     await expect(page.getByRole("heading", { level: 1 }), label).toHaveCount(1);
     const axe = await new AxeBuilder({ page }).withRules(["heading-order"]).analyze();
     expect(
       axe.violations.map((rule) => [rule.id, rule.nodes.map((node) => node.target)]),
       label,
     ).toEqual([]);
-    results.push({ label, h1Count: 1, headingOrderViolations: axe.violations.length });
+    results.push({
+      label,
+      h1Count: 1,
+      headingOrderViolations: axe.violations.length,
+      ...(gateCount !== undefined ? { gateCount } : {}),
+    });
   };
 
   await page.setViewportSize({ width: 1440, height: 900 });
+  await page.evaluate(() => sessionStorage.setItem("oday.operator.role", "expansion-manager"));
 
-  // 1. Radar 503
-  const radarPattern = /\/api\/v1\/operator\/network-listings(\?.*)?$/;
-  await page.route(radarPattern, async (route) => {
-    if (route.request().method() === "GET") {
-      await route.fulfill({
-        status: 503,
-        contentType: "application/json",
-        body: JSON.stringify({ error: { code: "service_unavailable", message: "synthetic 503" } }),
-      });
-      return;
-    }
-    await route.continue();
-  });
-  try {
-    await page.evaluate(() => sessionStorage.setItem("oday.operator.role", "expansion-manager"));
-    await page.goto("/operator?ws=network&tab=radar");
-    await expect(page.getByTestId("network-panel-listings")).toBeVisible({ timeout: 30_000 });
-    await assertSingleH1AndHeadingOrder("radar-503");
-  } finally {
-    await page.unroute(radarPattern);
-  }
-
-  // 2. Market Intelligence 503 (all 3 sub-panels)
+  // 1. Market Intelligence 503 (all 3 sub-panels render operator-data-unavailable even in fixture mode)
   const miPattern = /\/api\/v1\/market-intelligence\//;
   await page.route(miPattern, async (route) => {
     await route.fulfill({
@@ -945,14 +929,14 @@ async function expectHeadingHierarchyOnErrorAndReadyStates(page: Page, testInfo:
     await expect(page.getByTestId("market-explorer-error")).toBeVisible({ timeout: 30_000 });
     await expect(page.getByTestId("site-dossier-error")).toBeVisible({ timeout: 30_000 });
     await expect(page.getByTestId("candidate-compare-error")).toBeVisible({ timeout: 30_000 });
-    await assertSingleH1AndHeadingOrder("market-intelligence-503");
+    await expect(page.getByTestId("operator-data-unavailable")).toHaveCount(3);
+    await assertSingleH1AndHeadingOrder("market-intelligence-503", 3);
   } finally {
     await page.unroute(miPattern);
   }
 
-  // 3. Learning Hub 503 & 200 + Rollback drawer
+  // 2. Learning Hub 200 + Rollback drawer
   const learningHubPattern = /\/api\/v1\/learninghub\/(models|releases)(\?.*)?$/;
-  let learningHubStatus = 503;
   const syntheticModels = [
     {
       model_name: "forecast_revenue_interval",
@@ -1058,14 +1042,6 @@ async function expectHeadingHierarchyOnErrorAndReadyStates(page: Page, testInfo:
   ];
   await page.route(learningHubPattern, async (route) => {
     const pathname = new URL(route.request().url()).pathname;
-    if (learningHubStatus === 503) {
-      await route.fulfill({
-        status: 503,
-        contentType: "application/json",
-        body: JSON.stringify({ detail: "synthetic learninghub 503" }),
-      });
-      return;
-    }
     if (pathname.endsWith("/models")) {
       await route.fulfill({
         status: 200,
@@ -1083,14 +1059,6 @@ async function expectHeadingHierarchyOnErrorAndReadyStates(page: Page, testInfo:
   try {
     await page.evaluate(() => sessionStorage.setItem("oday.operator.role", "ops-lead"));
     await page.goto("/operator?ws=govern&tab=learningHub");
-    await expect(page.getByTestId("governance-workspace")).toBeVisible({ timeout: 30_000 });
-    await expect(
-      page.locator('[data-testid="model-release-controller"], [data-testid="operator-data-unavailable"]').first(),
-    ).toBeVisible({ timeout: 30_000 });
-    await assertSingleH1AndHeadingOrder("learningHub-503");
-
-    learningHubStatus = 200;
-    await page.goto("/operator?ws=govern&tab=learningHub");
     await expect(page.getByTestId("model-release-controller")).toBeVisible({ timeout: 30_000 });
     await assertSingleH1AndHeadingOrder("learningHub-200");
 
@@ -1101,20 +1069,10 @@ async function expectHeadingHierarchyOnErrorAndReadyStates(page: Page, testInfo:
     await page.unroute(learningHubPattern);
   }
 
-  // 4. User Management 503 & 200
+  // 3. User Management 200
   const usersPattern = /\/api\/v1\/operator\/users(\/(roles|audit-trail))?(\?.*)?$/;
-  let usersMode: "503" | "200" | "admin-probe-200-then-503" = "503";
-  let adminUserListReads = 0;
   await page.route(usersPattern, async (route) => {
     const pathname = new URL(route.request().url()).pathname;
-    if (usersMode === "503") {
-      await route.fulfill({
-        status: 503,
-        contentType: "application/json",
-        body: JSON.stringify({ detail: "synthetic users 503" }),
-      });
-      return;
-    }
     if (pathname === "/api/v1/operator/users/roles") {
       await route.fulfill({
         status: 200,
@@ -1131,23 +1089,6 @@ async function expectHeadingHierarchyOnErrorAndReadyStates(page: Page, testInfo:
         status: 200,
         contentType: "application/json",
         body: JSON.stringify({ events: [], count: 0 }),
-      });
-      return;
-    }
-    if (usersMode === "admin-probe-200-then-503") {
-      adminUserListReads += 1;
-      if (adminUserListReads === 1) {
-        await route.fulfill({
-          status: 200,
-          contentType: "application/json",
-          body: JSON.stringify({ users: [], count: 0 }),
-        });
-        return;
-      }
-      await route.fulfill({
-        status: 503,
-        contentType: "application/json",
-        body: JSON.stringify({ detail: "synthetic controller 503" }),
       });
       return;
     }
@@ -1171,54 +1112,179 @@ async function expectHeadingHierarchyOnErrorAndReadyStates(page: Page, testInfo:
   });
   try {
     await page.goto("/operator?ws=govern&tab=userManagement");
-    await expect(page.getByTestId("governance-workspace")).toBeVisible({ timeout: 30_000 });
-    await expect(
-      page.locator('[data-testid="user-role-management-controller"], [data-testid="operator-data-unavailable"]').first(),
-    ).toBeVisible({ timeout: 30_000 });
-    await assertSingleH1AndHeadingOrder("userManagement-503");
-
-    usersMode = "200";
-    await page.goto("/operator?ws=govern&tab=userManagement");
     await expect(page.getByTestId("user-role-management-controller")).toBeVisible({ timeout: 30_000 });
     await assertSingleH1AndHeadingOrder("userManagement-200");
-
-    // 5. Admin console probe 200 -> controller 503
-    usersMode = "admin-probe-200-then-503";
-    adminUserListReads = 0;
-    await page.goto("/operator?view=admin");
-    await expect(page.getByTestId("operator-admin-console")).toBeVisible({ timeout: 30_000 });
-    await expect(
-      page.locator('[data-testid="operator-data-unavailable"], [data-testid="user-role-management-controller"]').first(),
-    ).toBeVisible({ timeout: 30_000 });
-    const hasGate = await page.getByTestId("operator-data-unavailable").isVisible();
-    if (hasGate) {
-      await expect(page.getByTestId("operator-data-unavailable").getByRole("heading", { level: 1 })).toHaveCount(1);
-      await assertSingleH1AndHeadingOrder("admin-console-503-gate");
-    } else {
-      const h1Count = await page.getByRole("heading", { level: 1 }).count();
-      expect(h1Count, "admin console h1 count in E2E fixture mode").toBeLessThanOrEqual(1);
-      const axe = await new AxeBuilder({ page })
-        .include('[data-testid="operator-admin-console"]')
-        .withRules(["heading-order"])
-        .analyze();
-      expect(
-        axe.violations.map((rule) => [rule.id, rule.nodes.map((node) => node.target)]),
-        "admin-console-503-fixture-mode",
-      ).toEqual([]);
-      results.push({
-        label: "admin-console-503-fixture-mode",
-        h1Count,
-        headingOrderViolations: axe.violations.length,
-        note: "E2E fixturesAllowed=true skips error gate; production h1 gate covered in UserRoleManagementController.test.tsx",
-      });
-    }
   } finally {
     await page.unroute(usersPattern);
   }
 
   await testInfo.attach("heading-hierarchy-states.json", {
     body: JSON.stringify(
-      { scope: "offline-synthetic-only", notRemoteVisualApproval: true, results },
+      { scope: "offline-synthetic-fixture-only", notRemoteVisualApproval: true, results },
+      null,
+      2,
+    ),
+    contentType: "application/json",
+  });
+}
+
+async function expectNonFixtureErrorGateHeadings(page: Page, testInfo: TestInfo) {
+  const results: Array<{
+    label: string;
+    gateCount: number;
+    gateHeadingLevel: 1 | 2 | 3;
+    h1Count: number;
+    headingOrderViolations: number;
+  }> = [];
+
+  const assertErrorGateHeadingHierarchy = async (
+    label: string,
+    expectedGateHeadingLevel: 1 | 2 | 3,
+    gateContainer: string,
+  ) => {
+    const gate = page.locator(gateContainer).getByTestId("operator-data-unavailable");
+    await expect(gate, `${label}: operator-data-unavailable must be visible`).toBeVisible({ timeout: 30_000 });
+    await expect(gate, `${label}: gate data-status must be error`).toHaveAttribute("data-status", "error");
+    await expect(
+      gate.getByRole("heading", { level: expectedGateHeadingLevel }),
+      `${label}: gate must render h${expectedGateHeadingLevel}`,
+    ).toHaveCount(1);
+    await expect(page.getByRole("heading", { level: 1 }), `${label}: page must have exactly one h1`).toHaveCount(1);
+    const axe = await new AxeBuilder({ page }).withRules(["heading-order"]).analyze();
+    expect(
+      axe.violations.map((rule) => [rule.id, rule.nodes.map((node) => node.target)]),
+      `${label}: heading-order violations`,
+    ).toEqual([]);
+    results.push({
+      label,
+      gateCount: await page.getByTestId("operator-data-unavailable").count(),
+      gateHeadingLevel: expectedGateHeadingLevel,
+      h1Count: await page.getByRole("heading", { level: 1 }).count(),
+      headingOrderViolations: axe.violations.length,
+    });
+  };
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+
+  // 1. Radar 503 (non-fixture mode renders ListingRadarPanel gate at h3)
+  const radarPattern = /\/api\/v1\/operator\/network-listings(\?.*)?$/;
+  let radar503Hits = 0;
+  await page.route(radarPattern, async (route) => {
+    if (route.request().method() === "GET") {
+      radar503Hits += 1;
+      await route.fulfill({
+        status: 503,
+        contentType: "application/json",
+        body: JSON.stringify({ error: { code: "service_unavailable", message: "synthetic 503" } }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+  try {
+    await page.goto("/operator?ws=network&tab=radar");
+    await expect(page.getByTestId("network-panel-listings")).toBeVisible({ timeout: 30_000 });
+    await assertErrorGateHeadingHierarchy("radar-503", 3, '[data-testid="network-panel-listings"]');
+    expect(radar503Hits).toBeGreaterThanOrEqual(1);
+  } finally {
+    await page.unroute(radarPattern);
+  }
+
+  // 2. Learning Hub 503 (non-fixture mode renders ModelReleaseController gate at h2)
+  const learningHubPattern = /\/api\/v1\/learninghub\/(models|releases)(\?.*)?$/;
+  let learningHub503Hits = 0;
+  await page.route(learningHubPattern, async (route) => {
+    learningHub503Hits += 1;
+    await route.fulfill({
+      status: 503,
+      contentType: "application/json",
+      body: JSON.stringify({ detail: "synthetic learninghub 503" }),
+    });
+  });
+  try {
+    await page.goto("/operator?ws=govern&tab=learningHub");
+    await expect(page.getByTestId("governance-workspace")).toBeVisible({ timeout: 30_000 });
+    await assertErrorGateHeadingHierarchy("learningHub-503", 2, '[data-testid="governance-workspace"]');
+    expect(learningHub503Hits).toBeGreaterThanOrEqual(1);
+  } finally {
+    await page.unroute(learningHubPattern);
+  }
+
+  // 3. User Management 503 (h2) and 4. Admin Console probe 200 -> controller 503 (h1)
+  const usersPattern = /\/api\/v1\/operator\/users(\/(roles|audit-trail))?(\?.*)?$/;
+  let usersMode: "govern-503" | "admin-probe-200-then-503" = "govern-503";
+  let governUsers503Hits = 0;
+  let adminProbe200Hits = 0;
+  let adminController503Hits = 0;
+  await page.route(usersPattern, async (route) => {
+    const pathname = new URL(route.request().url()).pathname;
+    if (pathname === "/api/v1/operator/users/roles") {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          roles: [{ role_id: "operations_manager", label: "營運主管", description: "全域監控" }],
+          count: 1,
+        }),
+      });
+      return;
+    }
+    if (pathname === "/api/v1/operator/users/audit-trail") {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ events: [], count: 0 }),
+      });
+      return;
+    }
+    if (pathname === "/api/v1/operator/users") {
+      if (usersMode === "govern-503") {
+        governUsers503Hits += 1;
+        await route.fulfill({
+          status: 503,
+          contentType: "application/json",
+          body: JSON.stringify({ detail: "synthetic users 503" }),
+        });
+        return;
+      }
+      if (!route.request().headers()["x-operator-role"]) {
+        adminProbe200Hits += 1;
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ users: [], count: 0 }),
+        });
+        return;
+      }
+      adminController503Hits += 1;
+      await route.fulfill({
+        status: 503,
+        contentType: "application/json",
+        body: JSON.stringify({ detail: "synthetic admin controller 503" }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+  try {
+    await page.goto("/operator?ws=govern&tab=userManagement");
+    await expect(page.getByTestId("governance-workspace")).toBeVisible({ timeout: 30_000 });
+    await assertErrorGateHeadingHierarchy("userManagement-503", 2, '[data-testid="governance-workspace"]');
+    expect(governUsers503Hits).toBeGreaterThanOrEqual(1);
+
+    usersMode = "admin-probe-200-then-503";
+    await page.goto("/operator?view=admin");
+    await expect(page.getByTestId("operator-admin-console")).toBeVisible({ timeout: 30_000 });
+    await assertErrorGateHeadingHierarchy("admin-console-503", 1, '[data-testid="operator-admin-console"]');
+    expect(adminProbe200Hits).toBeGreaterThanOrEqual(1);
+    expect(adminController503Hits).toBeGreaterThanOrEqual(1);
+  } finally {
+    await page.unroute(usersPattern);
+  }
+
+  await testInfo.attach("non-fixture-error-gate-headings.json", {
+    body: JSON.stringify(
+      { scope: "non-fixture-production-mode-synthetic-503", notRemoteVisualApproval: true, results },
       null,
       2,
     ),
@@ -2505,8 +2571,7 @@ test.describe("Operator shared header layout", () => {
     await expect(page.getByTestId("operator-topbar-inner")).toBeVisible();
     await expect(page.locator('[data-testid="operator-console"] > main')).not.toBeEmpty();
 
-    await expectHeadingHierarchyOnErrorAndReadyStates(page, testInfo);
-    await expectGanttContrastAndAriaStructure(page, testInfo);
+    await expectFixtureModeHeadingHierarchy(page, testInfo);
   });
 });
 
@@ -2667,7 +2732,7 @@ test.describe("Network Find Areas Package 10 layout", () => {
     });
   });
 
-  test("map draws the offline basemap under a lens caption without developer strings", async ({ page }) => {
+  test("map draws the offline basemap under a lens caption without developer strings", async ({ page }, testInfo) => {
     await openFindAreas(page, 1440);
     const status = page.getByTestId("heat-zone-map-status");
     await expect(status).toHaveText(/^HeatZone Lens：需求熱度 · /, { timeout: 30_000 });
@@ -2686,6 +2751,8 @@ test.describe("Network Find Areas Package 10 layout", () => {
     await page.getByRole("button", { name: "資料信心" }).click();
     await expect(status).toHaveText(/^HeatZone Lens：資料信心 · /);
     await expect(page.getByText("依「資料信心」排序")).toBeVisible();
+
+    await expectGanttContrastAndAriaStructure(page, testInfo);
   });
 
   test("390px stacks lens, map and zone detail inside the viewport", async ({ page }) => {
@@ -2743,7 +2810,7 @@ test.describe("Network Find Areas Package 10 layout", () => {
     }
   });
 
-  test("canonical native: 從網址新增物件 preserves the selected zone context and opens the formal URL form", async ({ page }) => {
+  test("canonical native: 從網址新增物件 preserves the selected zone context and opens the formal URL form", async ({ page }, testInfo) => {
     const input = nativeBrowserInput();
     expect(input.find_areas_zone_ids).toHaveLength(2);
     expect(input.fresh_urls.find_areas).toBeTruthy();
@@ -2792,5 +2859,7 @@ test.describe("Network Find Areas Package 10 layout", () => {
     await expect(page.getByTestId("intake-detail-id")).toHaveText(receipt.intake_id);
     await expect(page.getByTestId("intake-detail-stage")).toHaveText("已送出");
     expect(new URL(page.url()).searchParams.get("heatZoneId")).toBe(selected);
+
+    await expectNonFixtureErrorGateHeadings(page, testInfo);
   });
 });
