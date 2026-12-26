@@ -14,6 +14,7 @@ import tempfile
 import unittest
 from contextlib import ExitStack
 from datetime import UTC, datetime, timedelta
+from itertools import product
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -455,20 +456,36 @@ class WorkerFailurePolicyAuthorityTests(unittest.TestCase):
         )
 
     def test_claude_weekly_limit_poll_fences_only_its_account_with_capped_probe(self) -> None:
-        banner = "You've hit your weekly limit · resets Dec 14, 12pm (UTC)"
-        result = {
-            "type": "result", "is_error": True, "api_error_origin": "first_party",
-            "api_error_status": 429, "api_error": "usage_limit_reached", "result": banner,
-        }
-        now = datetime(2026, 12, 11, 23, 45, 23, tzinfo=UTC)
+        weekly = "You've hit your weekly limit · resets "
+        session = "You've hit your session limit · resets "
+        # The same reset instant written in either named zone must fence the
+        # account identically: capped when far away, exact when within the cap.
+        far = datetime(2026, 12, 25, 23, 45, 23, tzinfo=UTC)
+        near = datetime(2026, 12, 26, 21, 45, 23, tzinfo=UTC)
+        reset = "2026-12-26T22:11:00Z"
+        cases = [(weekly + "Dec 14, 12pm (UTC)", datetime(2026, 12, 11, 23, 45, 23, tzinfo=UTC),
+                  "2026-12-14T12:00:00Z", True, "2026-12-12T00:45:23Z")]
+        for banner in (
+            weekly + "Dec 26, 10:11pm (UTC)",
+            weekly + "Dec 27, 6:11am (Asia/Taipei)",
+            session + "10:11pm (UTC)",
+            session + "6:11am (Asia/Taipei)",
+        ):
+            cases += [(banner, far, reset, True, "2026-12-26T00:45:23Z"), (banner, near, reset, False, reset)]
 
         class Clock(datetime):
             @classmethod
             def now(cls, tz=None):
                 return now.astimezone(tz)
 
-        for provider, pool_id in (("claude", "claude_main"), ("claude2", "claude_lupin")):
-            with self.subTest(provider=provider):
+        for (provider, pool_id), (banner, now, hint_until, capped, blocked_until) in product(
+            (("claude", "claude_main"), ("claude2", "claude_lupin")), cases,
+        ):
+            with self.subTest(provider=provider, banner=banner, now=now):
+                result = {
+                    "type": "result", "is_error": True, "api_error_origin": "first_party",
+                    "api_error_status": 429, "api_error": "usage_limit_reached", "result": banner,
+                }
                 tmpdir, worker = self._make_worker_log(json.dumps(result))
                 self.addCleanup(tmpdir.cleanup)
                 worker.update(provider=provider, agent_id=provider, mode="claude_cli",
@@ -512,9 +529,9 @@ class WorkerFailurePolicyAuthorityTests(unittest.TestCase):
                         state, worker, banner, failure_kind="quota_terminal"), 0)
                     pause = supervisor.current_provider_dispatch_pause(state, provider, config)
                     self.assertEqual(pause["failure_kind"], "quota_terminal")
-                    self.assertEqual(pause["hint_blocked_until"], "2026-12-14T12:00:00Z")
-                    self.assertTrue(pause["hint_capped"])
-                    self.assertEqual(pause["blocked_until"], "2026-12-12T00:45:23Z")
+                    self.assertEqual(pause["hint_blocked_until"], hint_until)
+                    self.assertIs(pause["hint_capped"], capped)
+                    self.assertEqual(pause["blocked_until"], blocked_until)
                     self.assertEqual(state["account_pool_runtime"][pool_id]["next_probe_at"], pause["blocked_until"])
                     self.assertEqual(supervisor.account_pool_effective_concurrency(config, state, provider), 0)
                     other = "claude2" if provider == "claude" else "claude"
@@ -548,6 +565,11 @@ class WorkerFailurePolicyAuthorityTests(unittest.TestCase):
 
     def test_quota_dated_resets_preserve_session_codex_and_stale_hints(self) -> None:
         now = datetime(2026, 12, 11, 23, tzinfo=UTC)
+        reset = datetime(2026, 12, 26, 22, 11, tzinfo=UTC)
+        # Already the 26th in Taipei; both clock times below have passed today.
+        rolled = datetime(2026, 12, 25, 23, 45, 23, tzinfo=UTC)
+        # Still the 26th in UTC but the 27th in Taipei; neither has passed.
+        split = datetime(2026, 12, 26, 20, tzinfo=UTC)
         for reason, base, expected in (
             ("You've hit your session limit · resets 5pm (UTC)", now, datetime(2026, 12, 12, 17, tzinfo=UTC)),
             ("Try again at Dec 14, 2026 12pm UTC", now, datetime(2026, 12, 14, 12, tzinfo=UTC)),
@@ -557,9 +579,42 @@ class WorkerFailurePolicyAuthorityTests(unittest.TestCase):
             ("resets Dec 10, 12pm (UTC)", now, datetime(2026, 12, 10, 12, tzinfo=UTC)),
             ("resets Dec 32, 12pm (UTC)", now, None),
             ("resets Dec 14, 25:00 (UTC)", now, None),
+            ("Try again at Dec 26th, 2026 10:11 PM (UTC)", rolled, reset),
+            ("Try again at Dec 27th, 2026 6:11 AM (Asia/Taipei)", rolled, reset),
+            ("resets Dec 26, 10:11pm (UTC)", rolled, reset),
+            ("resets Dec 27, 6:11am (Asia/Taipei)", rolled, reset),
+            ("resets 10:11pm (UTC)", rolled, reset),
+            ("resets 6:11am (Asia/Taipei)", rolled, reset),
+            ("resets 10:11pm (UTC)", split, reset),
+            ("resets 6:11am (Asia/Taipei)", split, reset),
+            ("resets 10:11pm (UTC)", reset, reset + timedelta(days=1)),
+            ("resets 6:11am (Asia/Taipei)", reset, reset + timedelta(days=1)),
         ):
-            with self.subTest(reason=reason):
+            with self.subTest(reason=reason, base=base):
                 self.assertEqual(supervisor.parse_quota_retry_hint(reason, now=base), expected)
+
+    def test_explicit_quota_reset_zone_ignores_the_host_timezone(self) -> None:
+        """Rerun the explicit-zone cases in a child process per host timezone."""
+        # The child sets TZ for itself only, and proves it took effect.
+        program = (
+            "import sys, time, unittest\n"
+            "if time.strftime('%z') != sys.argv[1]: sys.exit('host timezone not applied: ' + time.strftime('%z'))\n"
+            "unittest.main(module='test_worker_failure_policy', argv=['host-timezone', *sys.argv[2:]])\n"
+        )
+        cases = [f"{type(self).__name__}.{name}" for name in (
+            "test_quota_dated_resets_preserve_session_codex_and_stale_hints",
+            "test_claude_weekly_limit_reset_at_year_boundary",
+            "test_claude_weekly_limit_poll_fences_only_its_account_with_capped_probe",
+        )]
+        for host_tz, offset in (("UTC", "+0000"), ("Asia/Taipei", "+0800")):
+            with self.subTest(host_tz=host_tz):
+                child = subprocess.run(
+                    [sys.executable, "-c", program, offset, *cases],
+                    cwd=THIS_DIR, env={**os.environ, "TZ": host_tz},
+                    capture_output=True, text=True, timeout=120,
+                )
+                self.assertEqual(child.returncode, 0, child.stdout + child.stderr)
+                self.assertIn(f"Ran {len(cases)} tests", child.stderr)
 
     def test_real_copilot_no_quota_classified_as_quota_terminal(self) -> None:
         """Real Copilot no quota error must classify as quota_terminal."""

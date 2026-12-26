@@ -66,9 +66,20 @@ class _JobResultRepository(DurableSiteScoreRepository):
         existing = self.get_report(self.report_id)
         version = (existing.report_version if existing is not None
                    else self._store.count_in_group(self._C, self._candidate_id) + 1)
+        doc_updates: dict[str, Any] = {}
+        feas = getattr(report, "feasibility_assessment", None)
+        if isinstance(feas, dict):
+            doc_updates["feasibility_assessment"] = {**deepcopy(feas), "document_id": self._id("feasibility")}
+        econ = getattr(report, "economics_assessment", None)
+        if isinstance(econ, dict) and "document_id" in econ:
+            doc_updates["economics_assessment"] = {**deepcopy(econ), "document_id": self._id("economics")}
+        v3 = getattr(report, "sitescore_v3_assessment", None)
+        if isinstance(v3, dict):
+            doc_updates["sitescore_v3_assessment"] = {**deepcopy(v3), "document_id": self._id("sitescore-v3")}
         saved = replace(
             report, report_id=self.report_id, report_version=version,
             sitescore_run_id=self.sitescore_run_id,
+            **doc_updates,
         )
         self._put_once(
             self._C, self.report_id, saved,
@@ -163,14 +174,26 @@ def handle_intake_score(
             if hasattr(persistence, "brand_transfer_resolver")
             else None
         )
+        format_registry = (
+            persistence.format_registry()
+            if hasattr(persistence, "format_registry")
+            else None
+        )
         service = SiteScoreReportService(
             repository=reports, model_runtime=runtime,
             require_production_model=True, runtime_mode="production",
             brand_transfer_resolver=brand_transfer_resolver,
+            format_registry=format_registry,
+        )
+        decision_contexts = (
+            {attempt.candidate_site_id: attempt.decision_context}
+            if attempt.decision_context is not None
+            else None
         )
         execution = service.infer_candidates(
             attempt.features, prediction_origin_time=attempt.prediction_origin_time,
             scored_at=attempt.scored_at,
+            decision_contexts=decision_contexts,
         )
         if (len(execution.reports) != 1
                 or execution.reports[0].candidate_site_id != attempt.candidate_site_id
@@ -225,7 +248,7 @@ def handle_intake_score(
         candidate.recommendation = report.recommendation.value
         candidate.model_version = report.model_version
         listing_repository.save_candidate(candidate)
-        return {
+        receipt = {
             "report_id": report.report_id,
             "report_version": report.report_version,
             "sitescore_run_id": report.sitescore_run_id,
@@ -233,6 +256,9 @@ def handle_intake_score(
             "model_version": report.model_version,
             "model_lineage": execution.model_inference.to_audit_metadata(),
         }
+        if getattr(report, "decision_provenance", None) is not None:
+            receipt["decision_provenance"] = deepcopy(report.decision_provenance)
+        return receipt
 
     def persist() -> dict[str, Any]:
         if production_authority is None or fresh:

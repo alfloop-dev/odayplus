@@ -5,19 +5,43 @@ legacy marker's SQL transaction boundary, not physical identity execution,
 producer-owned revision CAS, human acceptance, or production cloud delivery.
 """
 
+import json
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from copy import deepcopy
+from dataclasses import replace
+from datetime import UTC, date, datetime, timedelta
+from functools import partial
 from threading import Event
+from time import monotonic, sleep
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 from fastapi import HTTPException
+from fastapi.testclient import TestClient
 
 from apps.api.app.routes.operator import create_operator_router
 from apps.api.app.routes.operator_modules import network_listings as routes
-from modules.opsboard.application.network_listings import NetworkListingService
+from apps.api.app.routes.operator_modules.live_service import DurableTenantServiceResolver
+from modules.opsboard.application import network_listings
+from modules.opsboard.application.network_listings import (
+    NetworkListingConflict,
+    NetworkListingService,
+)
+from shared.audit import AuditEvent
+from shared.auth import Principal, Role, Scope
+from shared.auth.feature_flags import FeatureFlag, FlagScope, FlagScopeBinding
+from shared.infrastructure.persistence.audit_log import DurableAuditLog
 from shared.infrastructure.persistence.document_store import SqliteDocumentStore
 from shared.infrastructure.persistence.engine import SqliteEngine
+from shared.infrastructure.persistence.feature_flags import (
+    COLLECTION,
+    DOCUMENT,
+    DurableFeatureFlagRegistry,
+    UnavailableFeatureFlagRegistry,
+)
+from shared.infrastructure.persistence.job_queue import DurableJobQueue
 from shared.infrastructure.persistence.operator_domains import TenantScopedDocumentStore
 from shared.infrastructure.persistence.operator_network_listings import (
     DurableAssistedIntakeRepository,
@@ -25,6 +49,25 @@ from shared.infrastructure.persistence.operator_network_listings import (
 from shared.infrastructure.persistence.repositories import (
     DurableDecisionStore,
     DurableListingRepository,
+)
+from shared.jobs.queue import (
+    JobDeliveryState,
+    JobFenceRejectedError,
+    JobStatus,
+    NonRetryableJobError,
+)
+from tests.intake_registry_fixture import APPROVER, MANAGER, OWNER
+from tests.integration import test_operator_intake_workflow_postgresql as workflow
+from tests.integration.test_intake_registry_calendar_postgresql import _bundle
+from tests.integration.test_operator_intake_workflow_postgresql import (
+    BASE,
+    _claim_intake_job,
+    _headers,
+    _seed_historical_submission,
+    _synthetic_approved_policy,
+)
+from tests.integration.test_operator_intake_workflow_postgresql import (
+    bridge_database as bridge_database,
 )
 from tests.unit.test_network_listing_mutation_safety import ACTOR, SOURCE, TARGET, TENANT, _service
 
@@ -70,14 +113,14 @@ def _wired_resolver(engine, monkeypatch, *, seed=True):
     return resolver, listings, intakes
 
 
-def _invoke(resolver, action, *, key="synthetic-atomic-once"):
+def _invoke(resolver, action, *, key="synthetic-atomic-once", authorize_existing=lambda row: None):
     args = {
         "reason": "Synthetic operator reason retained with the atomic receipt",
         "actor_name": ACTOR, "actor_role_id": "site_reviewer",
         "idempotency_key": key,
         "correlation_id": "00000000-0000-0000-0000-000000000301",
         "if_match": 'W/"7"',
-        "authorize_existing": lambda row: None,
+        "authorize_existing": authorize_existing,
     }
     if action == "merge":
         args.update(source_listing_id=SOURCE, target_listing_id=TARGET,
@@ -559,3 +602,2534 @@ def test_actual_new_manual_listing_initializes_its_recorded_creation_scope(listi
     assert listing_id not in original_ids and listings.get_listing(listing_id) is not None
     saved = intakes.get_listing_metadata(listing_id)
     assert saved["tenantId"] == TENANT and saved["heatZoneId"] == intake["heatZoneId"]
+
+
+# --- Legacy writes stop where ``assisted_intake_v1_write`` is active ----------
+#
+# Every flag row, identity and Intake below is synthetic and lives in a throwaway
+# database. The administrative command still refuses to enable this flag, so the
+# rows are stored through the registry's own encoder and CAS write; nothing here
+# activates, approves or qualifies a real cutover.
+
+KEY = "assisted_intake_v1_write"
+INTAKE_SOURCE = "synthetic.retained-source"  # Recorded on every seeded Intake row.
+OTHER_TENANT = "00000000-0000-0000-0000-000000000002"
+RETIRED = "LEGACY_INTAKE_WRITE_RETIRED"
+UNAVAILABLE = "INTAKE_WRITE_POLICY_UNAVAILABLE"
+live = pytest.mark.requires_live_env
+
+
+def _store_flag(registry, *, tenant=TENANT, source=INTAKE_SOURCE, enabled=True, expires_on=None):
+    flags, version = registry.read_versioned()
+    flags[KEY] = FeatureFlag(
+        key=KEY, owner="synthetic-owner", enabled=enabled, high_risk=True,
+        scope=FlagScope.TENANT_SOURCE, bindings=(FlagScopeBinding(tenant, source),),
+        approved_by=frozenset({"synthetic-a", "synthetic-b"}), expires_on=expires_on,
+    )
+    assert registry.store.compare_and_put(
+        COLLECTION, DOCUMENT, registry._encode(flags), expected_version=version) is not None
+
+
+INACTIVE = {
+    "absent": None,
+    "disabled": {"enabled": False},
+    "expired": {"expires_on": date.today() - timedelta(days=1)},
+    "other-tenant": {"tenant": OTHER_TENANT},
+    "other-source": {"source": "synthetic.other-source"},
+}
+
+
+def _client(monkeypatch, bundle, **flags):
+    """The production router composition, with the flag owner main.py passes."""
+    flags = flags or {"feature_flags": bundle.feature_flag_registry}
+    with monkeypatch.context() as patch:
+        patch.setattr(workflow, "create_operator_router",
+                      partial(create_operator_router, job_queue=bundle.job_queue, **flags))
+        return workflow._client(bundle)
+
+
+def _break_flag_owner(bundle, fault, monkeypatch=None):
+    """Make the policy unusable the way ``fault`` names; "missing" is composed without an owner instead."""
+    if fault == "rejected":
+        _fail_flag_read(monkeypatch, bundle, read=1)
+    elif fault == "corrupt":
+        bundle.feature_flag_registry.store.put(
+            COLLECTION, DOCUMENT, {"schema_version": 1, "flags": {KEY: {"enabled": False}}})
+    elif fault == "uninitialized":
+        bundle.engine.execute("DELETE FROM durable_documents WHERE collection = ?", (COLLECTION,))
+
+
+FAULTS = ["missing", "corrupt", "uninitialized"]
+
+
+class RejectsDenials(DurableAuditLog):
+    """An audit store whose database refuses every denial record."""
+
+    def record(self, event):
+        if event.outcome == "deny":
+            self._engine.query_one("SELECT 1 / 0")
+        return super().record(event)
+
+
+class ObservesDenials(DurableAuditLog):
+    """Notes whether the writer still had a transaction open when a denial was recorded."""
+
+    def __init__(self, engine):
+        super().__init__(engine)
+        self.open_transactions = []
+
+    def record(self, event):
+        if event.outcome == "deny":
+            self.open_transactions.append(_in_transaction(self._engine))
+        return super().record(event)
+
+
+def _business_rows(engine):
+    """Every business row a legacy command can touch.
+
+    The route's authorization access log is a separate record of the attempt and
+    is deliberately not part of this business comparison.
+    """
+    documents = [dict(row) for row in engine.query("SELECT * FROM durable_documents ORDER BY collection, doc_id")
+                 if row["collection"] != COLLECTION]
+    if getattr(engine, "dialect", None) != "postgresql":
+        return documents
+    return {
+        "documents": documents,
+        **{table: [dict(row) for row in engine.query(f"SELECT * FROM {table} ORDER BY 1")]
+           for table in ("durable_jobs", "outbox_events", "audit.audit_events")
+           if engine.query_one("SELECT to_regclass(?) AS name", (table,))["name"]},
+    }
+
+
+def _as_reviewer(database):
+    with database.connect() as conn:
+        for role in (Role.SITE_REVIEWER, Role.EXPANSION_USER):
+            conn.execute("INSERT INTO identity.account_roles(account_id,role,granted_by) VALUES (%s,%s,%s)",
+                         (APPROVER, role.value, "isolated-synthetic-test"))
+
+
+def _ready_intake(bundle):
+    """Retained Operator work already matched to a recorded legacy Listing."""
+    record = _seed_historical_submission(bundle, "https://rent.591.com.tw/synthetic-fence")
+    service = NetworkListingService(
+        listing_repository=bundle.listing_repository_for_tenant(TENANT),
+        intake_repository=bundle.operator_intake_repository_for_tenant(TENANT),
+        initial_state=NetworkListingService(tenant_id=TENANT).export_state(),
+        seed_fixtures=False, tenant_id=TENANT,
+    )
+    listing_id = str(uuid4())
+    service._state["listings"] = [{
+        "id": listing_id, "addressId": str(uuid4()), "tenantId": TENANT, "sourceId": INTAKE_SOURCE,
+        "sourceListingId": "synthetic-1", "heatZoneId": None, "address": "Synthetic measured address",
+        "status": "watching", "rentPerMonth": 54000.0, "areaPing": 22.0, "floor": "1F",
+        "frontageMeters": 5, "hardRuleFailures": [], "sourceEvidence": [],
+        # Explicit synthetic lineage and geocode evidence for the promotion gate.
+        "property_id": str(uuid4()), "listing_obs_id": str(uuid4()),
+        "geocodeConfidence": 0.95, "h3Index": "8929a1d4d67ffff", "listingConfidence": 0.9,
+    }]
+    service._sync_listing_to_repo(listing_id, initialize_scope=True)
+    store = bundle.assisted_intake_store
+    store.refresh(TENANT)
+    with store.transaction():
+        row = store.intakes[record["id"]]
+        row["state"] = "READY"
+        row["version"] += 1
+        row["operator_presentation"]["matchResult"] = {
+            "outcome": "REVISION", "confidence": None, "targetListingId": listing_id,
+        }
+        store.flush()
+    return record["id"]
+
+
+def _command(client, action, intake_id, *, key=None, version=2, **body):
+    risk = {"reason": "Synthetic governed reason", "riskSummary": "Synthetic local risk", "riskAcknowledged": True}
+    payload = {
+        "correct": {"fields": {"floor": "2F"}, **risk},
+        "decide": {"action": "reject", **risk},
+        "retry": {},
+        "promote": risk,
+    }[action]
+    headers = _headers(key=key or f"synthetic-fence-{action}")
+    if action == "decide":
+        # A distinct reviewer preserves the existing segregation-of-duty rule.
+        headers = {**_headers(APPROVER, key=headers["Idempotency-Key"]), "If-Match": f'W/"{version}"',
+                   "x-roles": "site_reviewer,expansion_user", "x-operator-role": "expansion-manager"}
+    return client.post(f"{BASE}/intake/{intake_id}/{action}", json={**payload, **body}, headers=headers)
+
+
+ACTIONS = ["correct", "decide", "retry", "promote"]
+
+
+@live
+@pytest.mark.parametrize("action", ACTIONS)
+def test_active_flag_refuses_legacy_command_before_any_write_and_other_source_still_works(
+    bridge_database, monkeypatch, action,
+):
+    _as_reviewer(bridge_database)
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        client = _client(monkeypatch, bundle)
+        intake_id = _ready_intake(bundle)
+        _store_flag(bundle.feature_flag_registry)
+        before = _business_rows(bundle.engine)
+        refused = _command(client, action, intake_id)
+        assert refused.status_code == 409, refused.text
+        assert refused.json()["detail"].startswith(RETIRED)
+        # The stable code explains the refusal without disclosing rollout state.
+        assert not any(secret in refused.text for secret in (KEY, INTAKE_SOURCE, "flag", "synthetic-owner"))
+        assert _business_rows(bundle.engine) == before
+        # No receipt was reserved: the same key succeeds once this unit is not cut over.
+        _store_flag(bundle.feature_flag_registry, source="synthetic.other-source")
+        accepted = _command(client, action, intake_id)
+        assert accepted.status_code == 200, accepted.text
+        assert _business_rows(bundle.engine) != before
+    finally:
+        bundle.engine.close()
+
+
+@live
+@pytest.mark.parametrize("state", list(INACTIVE))
+def test_inactive_flag_states_keep_the_unfenced_result(bridge_database, monkeypatch, state):
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        intake_id = _ready_intake(bundle)
+        if INACTIVE[state] is not None:
+            _store_flag(bundle.feature_flag_registry, **INACTIVE[state])
+        response = _command(_client(monkeypatch, bundle), "correct", intake_id)
+        assert response.status_code == 200, response.text
+        assert response.json()["version"] == 3
+        assert response.json()["parsedFields"]["floor"]["correctedValue"] == "2F"
+    finally:
+        bundle.engine.close()
+
+
+@live
+@pytest.mark.parametrize("fault", ["missing", "declared-unavailable", "other-engine", "corrupt", "uninitialized"])
+def test_unusable_flag_owner_is_unavailable_and_never_reads_as_disabled(bridge_database, monkeypatch, fault):
+    bundle = _bundle(bridge_database, monkeypatch)
+    replica = _bundle(bridge_database, monkeypatch) if fault == "other-engine" else None
+    try:
+        owner = {"missing": None, "declared-unavailable": UnavailableFeatureFlagRegistry(),
+                 "other-engine": getattr(replica, "feature_flag_registry", None),
+                 }.get(fault, bundle.feature_flag_registry)
+        client = _client(monkeypatch, bundle, feature_flags=owner)
+        intake_id = _ready_intake(bundle)
+        store = bundle.feature_flag_registry.store
+        if fault == "corrupt":
+            store.put(COLLECTION, DOCUMENT, {"schema_version": 1, "flags": {KEY: {"enabled": False}}})
+        elif fault == "uninitialized":
+            bundle.engine.execute("DELETE FROM durable_documents WHERE collection = ?", (COLLECTION,))
+        before = _business_rows(bundle.engine)
+        response = _command(client, "correct", intake_id)
+        assert response.status_code == 503, response.text
+        assert response.json()["detail"] == UNAVAILABLE
+        assert _business_rows(bundle.engine) == before
+    finally:
+        bundle.engine.close()
+        if replica is not None:
+            replica.engine.close()
+
+
+@live
+def test_completed_command_still_replays_its_receipt_under_current_authorization(bridge_database, monkeypatch):
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        client = _client(monkeypatch, bundle)
+        intake_id = _ready_intake(bundle)
+        first = _command(client, "correct", intake_id)
+        assert first.status_code == 200, first.text
+        _store_flag(bundle.feature_flag_registry)
+        before = _business_rows(bundle.engine)
+        replay = _command(client, "correct", intake_id)
+        assert replay.status_code == 200 and replay.json() == first.json()
+        changed = _command(client, "correct", intake_id, fields={"floor": "3F"})
+        assert changed.status_code == 409 and changed.json()["detail"] == "IDEMPOTENCY_CONFLICT"
+        fresh = _command(client, "correct", intake_id, key="synthetic-fence-new-key")
+        assert fresh.status_code == 409 and fresh.json()["detail"].startswith(RETIRED)
+        # A receipt never outlives the caller's current resource scope.
+        denied = client.post(f"{BASE}/intake/{intake_id}/correct", json={
+            "fields": {"floor": "2F"}, "reason": "Synthetic governed reason",
+            "riskSummary": "Synthetic local risk", "riskAcknowledged": True,
+        }, headers=_headers(tenant=OTHER_TENANT, key="synthetic-fence-correct"))
+        assert denied.status_code in {403, 404}, denied.text
+        after = _business_rows(bundle.engine)
+        # The resolver re-saves its rebuilt read projection on every replay.
+        for rows in (before, after):
+            rows["documents"] = [row for row in rows["documents"]
+                                 if not row["collection"].startswith("operator.live_domain_state.")]
+        assert after == before
+    finally:
+        bundle.engine.close()
+
+
+def _wait_for_blocked_statement(database, fragment):
+    """Observe the actual PostgreSQL lock wait from an independent connection."""
+    deadline = monotonic() + 20
+    with database.connect() as conn:
+        while monotonic() < deadline:
+            if conn.execute(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+                "AND cardinality(pg_blocking_pids(pid)) > 0 AND wait_event_type = 'Lock' AND query LIKE %s",
+                (f"%{fragment}%",),
+            ).fetchone()[0]:
+                return
+            sleep(0.05)
+    raise AssertionError(f"No statement waited on the flag row: {fragment}")
+
+
+@live
+def test_flag_activation_waits_for_an_admitted_legacy_write_to_commit(bridge_database, monkeypatch):
+    bundle, admin = _bundle(bridge_database, monkeypatch), _bundle(bridge_database, monkeypatch)
+    admitted, release = Event(), Event()
+    original = NetworkListingService._save_write
+
+    def hold_before_commit(self, write, response):
+        original(self, write, response)
+        admitted.set()
+        assert release.wait(60), "Synthetic writer coordination timed out"
+
+    try:
+        client = _client(monkeypatch, bundle)
+        intake_id = _ready_intake(bundle)
+        with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=2) as pool:
+            patch.setattr(NetworkListingService, "_save_write", hold_before_commit)
+            try:
+                write = pool.submit(_command, client, "correct", intake_id)
+                assert admitted.wait(30)
+                change = pool.submit(_store_flag, admin.feature_flag_registry)
+                _wait_for_blocked_statement(bridge_database, "UPDATE durable_documents SET data")
+                assert not change.done() and not write.done()
+            finally:
+                release.set()
+            assert write.result(timeout=20).status_code == 200
+            change.result(timeout=20)
+        before = _business_rows(bundle.engine)
+        refused = _command(client, "correct", intake_id, key="synthetic-after-activation")
+        assert refused.status_code == 409 and refused.json()["detail"].startswith(RETIRED)
+        assert _business_rows(bundle.engine) == before
+    finally:
+        release.set()
+        bundle.engine.close()
+        admin.engine.close()
+
+
+@live
+def test_legacy_write_waits_for_uncommitted_activation_then_refuses(bridge_database, monkeypatch):
+    bundle, admin = _bundle(bridge_database, monkeypatch), _bundle(bridge_database, monkeypatch)
+    try:
+        client = _client(monkeypatch, bundle)
+        intake_id = _ready_intake(bundle)
+        before = _business_rows(bundle.engine)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with admin.engine.transaction():
+                _store_flag(admin.feature_flag_registry)
+                write = pool.submit(_command, client, "correct", intake_id)
+                _wait_for_blocked_statement(bridge_database, "FOR SHARE")
+                assert not write.done()
+            refused = write.result(timeout=20)
+        assert refused.status_code == 409, refused.text
+        assert refused.json()["detail"].startswith(RETIRED)
+        assert _business_rows(bundle.engine) == before
+    finally:
+        bundle.engine.close()
+        admin.engine.close()
+
+
+# Flag administration updates the flag row and then takes the durable audit chain.
+# A command rechecks its grant inside its own transaction, and that access record
+# takes the same chain, so the flag row must be locked first.
+MARKERS = ["archive", "merge"]
+
+
+def _access_events(bundle, since=()):
+    """Authorization access records, read through the verified durable chain."""
+    known = {event.event_id for event in since}
+    return [event for event in bundle.audit_log.list_events()
+            if event.event_type == "security.authorization" and event.event_id not in known]
+
+
+def _move_case(admin, zone):
+    """Another replica commits a new heat zone for the only retained case."""
+    store = admin.assisted_intake_store
+    with admin.engine.transaction():
+        # A command that already holds the row must fail here, not hang.
+        admin.engine.execute("SET LOCAL lock_timeout = '5s'")
+        store.refresh(TENANT)
+        with store.transaction():
+            (row,) = store.intakes.values()
+            row["scope"]["heat_zone_id"] = zone
+            row["version"] += 1
+            store.flush()
+
+
+def _activate_with_audit(admin, source):
+    """Flag administration's own transaction and lock order, for the activation it still refuses."""
+    with admin.engine.transaction():
+        _store_flag(admin.registry, source=source)
+        admin.audit_log.record(AuditEvent(
+            event_type="feature_flag.enable", actor="synthetic-admin", action="enable",
+            resource=f"feature_flag:{KEY}", outcome="allow", correlation_id="synthetic-flag-change"))
+
+
+def _disable(admin):
+    admin.registry.execute(
+        "disable", KEY, actor="synthetic-admin", correlation_id="synthetic-flag-change",
+        audit_log=admin.audit_log, queue=admin.job_queue)
+
+
+@pytest.fixture
+def legacy_writer(request, monkeypatch):
+    """One retained command and a flag administrator, each on its own PostgreSQL engine."""
+    engines = []
+
+    def build(action):
+        if action in MARKERS:
+            from shared.infrastructure.persistence.postgresql import PostgresEngine
+
+            url = request.getfixturevalue("intake_blank_db").url()
+            engines.extend(PostgresEngine(url, validate_schema=False) for _ in range(2))
+            engine, other = engines
+            engine.execute("CREATE SCHEMA audit")
+            engine.execute("CREATE TABLE audit.audit_events (audit_event_id UUID PRIMARY KEY, "
+                           "tenant_id UUID NOT NULL, event_sha256 TEXT NOT NULL, worm_object_uri TEXT)")
+            resolver, registry, listings = _listing_resolver(engine, monkeypatch)
+            source = listings.get_listing(SOURCE).source_id
+            writer = SimpleNamespace(engine=engine, registry=registry, audit_log=DurableAuditLog(engine))
+            admin_registry = DurableFeatureFlagRegistry(SqliteDocumentStore(other))
+            admin = SimpleNamespace(engine=other, registry=admin_registry, audit_log=DurableAuditLog(other),
+                                    job_queue=DurableJobQueue(other, flags=admin_registry))
+
+            def authorize(row):
+                # The route's own policy and access record, on the locked row.
+                routes.authorize_intake_action(
+                    Principal(subject_id=ACTOR, roles=frozenset({Role.SITE_REVIEWER}),
+                              scope=Scope(tenant_id=TENANT)),
+                    action, resource={**row, "tenantId": TENANT}, risk_acknowledged=True,
+                    risk_summary="Synthetic local risk", audit_log=writer.audit_log)
+
+            def send(key="synthetic-interleaved"):
+                try:
+                    result = _invoke(resolver, action, key=key, authorize_existing=authorize)
+                except NetworkListingConflict as exc:
+                    return 409, str(exc)
+                except network_listings.NetworkListingWriteUnavailable as exc:
+                    return 503, str(exc)
+                return 200, result
+        else:
+            database = request.getfixturevalue("bridge_database")
+            _as_reviewer(database)
+            writer, admin = _bundle(database, monkeypatch), _bundle(database, monkeypatch)
+            engines.extend((writer.engine, admin.engine))
+            client, intake_id, source = _client(monkeypatch, writer), _ready_intake(writer), INTAKE_SOURCE
+            writer = SimpleNamespace(engine=writer.engine, registry=writer.feature_flag_registry,
+                                     audit_log=writer.audit_log)
+            admin = SimpleNamespace(engine=admin.engine, registry=admin.feature_flag_registry,
+                                    audit_log=admin.audit_log, job_queue=admin.job_queue)
+
+            def send(key="synthetic-interleaved"):
+                response = _command(client, action, intake_id, key=key)
+                body = response.json()
+                return response.status_code, body if response.status_code == 200 else body["detail"]
+        # An activation that refuses this source is committed by the test itself.
+        _store_flag(writer.registry, source="synthetic.other-source")
+        return SimpleNamespace(send=send, source=source, writer=writer, admin=admin)
+
+    try:
+        yield build
+    finally:
+        for engine in engines:
+            engine.close()
+
+
+def _interleave(case, monkeypatch, change):
+    """Run ``change`` once the command is about to lock the flag row, and let it take the row first."""
+    at_flag, row_held = Event(), Event()
+    read_flag, put_flag = case.writer.registry.is_enabled, case.admin.registry.store.compare_and_put
+
+    def read_after_the_change_holds_the_row(*args, **kwargs):
+        at_flag.set()
+        assert row_held.wait(30), "Synthetic flag change coordination timed out"
+        return read_flag(*args, **kwargs)
+
+    def put_then_report(*args, **kwargs):
+        stored = put_flag(*args, **kwargs)
+        row_held.set()
+        return stored
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=2) as pool:
+        patch.setattr(case.writer.registry, "is_enabled", read_after_the_change_holds_the_row)
+        patch.setattr(case.admin.registry.store, "compare_and_put", put_then_report)
+        try:
+            write = pool.submit(case.send)
+            assert at_flag.wait(30)
+            changed = pool.submit(change)
+            # Neither side may be aborted as a deadlock victim.
+            changed.result(timeout=60)
+            return write.result(timeout=60)
+        finally:
+            row_held.set()
+
+
+@live
+@pytest.mark.parametrize("action", ACTIONS + MARKERS)
+def test_legacy_command_and_flag_disable_finish_when_they_interleave(legacy_writer, monkeypatch, action):
+    case = legacy_writer(action)
+    before, seen = _business_rows(case.writer.engine), _access_events(case.writer)
+    version = case.admin.registry.read_versioned()[1]
+    status, result = _interleave(case, monkeypatch, partial(_disable, case.admin))
+    assert status == 200, result
+    flags, current = case.admin.registry.read_versioned()
+    assert not flags[KEY].enabled and current == version + 1
+    assert len(case.writer.audit_log.list_events(correlation_id="synthetic-flag-change")) == 1
+    # The Operator gate, the route's attempt, then the recheck under the locks.
+    # The resolver alone serves the markers; merge authorizes both rows it writes.
+    recorded = {"archive": 1, "merge": 2}.get(action, 3)
+    assert [event.outcome for event in _access_events(case.writer, seen)] == ["allow"] * recorded
+    changed = _business_rows(case.writer.engine)
+    assert changed != before
+    # The committed receipt, not a second write, answers the same key.
+    assert case.send() == (200, result)
+
+
+@live
+@pytest.mark.parametrize("action", ACTIONS + MARKERS)
+def test_legacy_command_is_refused_when_an_interleaved_activation_commits_first(
+    legacy_writer, monkeypatch, action,
+):
+    case = legacy_writer(action)
+    before, seen = _business_rows(case.writer.engine), _access_events(case.writer)
+    status, detail = _interleave(case, monkeypatch, partial(_activate_with_audit, case.admin, case.source))
+    assert status == 409 and detail.startswith(RETIRED), detail
+    assert _business_rows(case.writer.engine) == before
+    assert len(case.writer.audit_log.list_events(correlation_id="synthetic-flag-change")) == 1
+    # Both records made before the transaction stay; the recheck rolls back with it.
+    recorded = 0 if action in MARKERS else 2
+    assert [event.outcome for event in _access_events(case.writer, seen)] == ["allow"] * recorded
+
+
+@live
+@pytest.mark.parametrize("action", ACTIONS + MARKERS)
+def test_flag_activation_with_its_audit_completes_after_an_admitted_legacy_command(
+    request, legacy_writer, monkeypatch, action,
+):
+    case = legacy_writer(action)
+    admitted, release = Event(), Event()
+    original = NetworkListingService._save_write
+
+    def hold_before_commit(self, write, response):
+        original(self, write, response)
+        admitted.set()
+        assert release.wait(60), "Synthetic writer coordination timed out"
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=2) as pool:
+        patch.setattr(NetworkListingService, "_save_write", hold_before_commit)
+        try:
+            write = pool.submit(case.send)
+            assert admitted.wait(30)
+            change = pool.submit(_activate_with_audit, case.admin, case.source)
+            _wait_for_blocked_statement(request.getfixturevalue("intake_blank_db"), "UPDATE durable_documents SET data")
+            assert not change.done() and not write.done()
+        finally:
+            release.set()
+        assert write.result(timeout=60)[0] == 200
+        change.result(timeout=60)
+    assert case.admin.registry.read_versioned()[0][KEY].enabled
+    assert len(case.writer.audit_log.list_events(correlation_id="synthetic-flag-change")) == 1
+    before = _business_rows(case.writer.engine)
+    status, detail = case.send("synthetic-after-activation")
+    assert status == 409, detail
+    assert _business_rows(case.writer.engine) == before
+
+
+@live
+@pytest.mark.parametrize("policy", ["inactive", "active", "corrupt"])
+@pytest.mark.parametrize("action", ACTIONS)
+def test_grant_lost_before_the_locks_gets_the_same_denial_whatever_the_flag_says(
+    bridge_database, monkeypatch, action, policy,
+):
+    _as_reviewer(bridge_database)
+    bundle, admin = _bundle(bridge_database, monkeypatch), _bundle(bridge_database, monkeypatch)
+    pending = []
+
+    class MovesCaseAfterTheRouteRecord(DurableAuditLog):
+        def record(self, event):
+            recorded = super().record(event)
+            if pending and event.resource.startswith("intake/"):
+                pending.pop()()
+            return recorded
+
+    try:
+        intake_id = _ready_intake(bundle)
+        _move_case(admin, "synthetic-original-zone")
+        client = _client(monkeypatch, replace(bundle, audit_log=MovesCaseAfterTheRouteRecord(bundle.engine)))
+        client.headers["x-heat-zone-ids"] = "synthetic-original-zone"
+        if policy == "active":
+            _store_flag(bundle.feature_flag_registry)
+        elif policy == "corrupt":
+            bundle.feature_flag_registry.store.put(COLLECTION, DOCUMENT, {"schema_version": 1, "flags": {}})
+        seen = _access_events(bundle)
+        pending.append(partial(_move_case, admin, "synthetic-moved-zone"))
+        denied = _command(client, action, intake_id)
+        assert not pending
+        assert (denied.status_code, denied.json()) == (403, {"detail": "SCOPE_DENIED"})
+        # The gate, the attempt, and the recheck's denial recorded after the rollback.
+        assert [event.outcome for event in _access_events(bundle, seen)] == ["allow", "allow", "deny"]
+        store = bundle.assisted_intake_store
+        store.refresh(TENANT)
+        (row,) = store.intakes.values()
+        assert row["scope"]["heat_zone_id"] == "synthetic-moved-zone" and row["state"] == "READY"
+        assert not store.promotions
+    finally:
+        bundle.engine.close()
+        admin.engine.close()
+
+
+# Refusals decided inside the command's own transaction, through the Operator HTTP
+# routes. The route has already checked and recorded the grant; what the command finds
+# later must refuse it without leaving any business write, and must stay on record.
+COMMANDS = ACTIONS + MARKERS
+ORIGINAL_ZONE, MOVED_ZONE = "synthetic-original-zone", "synthetic-moved-zone"
+STORE_UNAVAILABLE = "FEATURE_FLAG_STORE_UNAVAILABLE"
+
+
+# These two decide their grant once, before the transaction.
+SINGLE_CHECK = ["convert", "adopt"]
+
+
+def _single_check_case(bundle, monkeypatch, action, *, audit_log=None, **flags):
+    """A Listing conversion, or a new geocode for the Candidate an earlier adoption created."""
+    composed = replace(bundle, audit_log=audit_log(bundle.engine)) if audit_log else bundle
+    address = "新北市新莊區興德路100號"
+    point = {"latitude": 25.036, "longitude": 121.45, "precision": "rooftop"}
+    monkeypatch.setattr(routes, "approved_geocode_provider", lambda: lambda *_: {"results": [{
+        **point, "confidence": 0.96, "provider_id": "geocode.primary_api",
+        "provider_request_id": "synthetic-geocode-1", "admin_city": "新北市", "admin_district": "新莊區"}]})
+    client = TestClient(_client(monkeypatch, composed, **flags).app, raise_server_exceptions=False)
+    if action == "convert":
+        listings = bundle.listing_repository_for_tenant(TENANT)
+        for row in _service().export_state()["listings"]:
+            listings.save_listing(*_service()._dict_to_listing(row))
+            bundle.operator_intake_repository_for_tenant(TENANT).save_listing_metadata(row["id"], row)
+        listing_id, path = SOURCE, f"/listings/{SOURCE}/convert"
+        body = {"riskSummary": "Synthetic local risk", "riskAcknowledged": True}
+    else:
+        path = "/geocode/adopt"
+        body = {"action": "candidate_selected", "addressRaw": address, "heatZoneId": "HZ-SYNTHETIC",
+                "riskSummary": "Synthetic local risk",
+                "selected": {**point, "provider": "geocode.primary_api", "providerRequestId": "synthetic-geocode-1"}}
+        for step, payload in (("search", {"address": address}), ("adopt", body)):
+            prepared = client.post(f"{BASE}/geocode/{step}", json=payload,
+                                   headers=_headers(key=f"synthetic-geocode-{step}"))
+            assert prepared.status_code == 200, prepared.text
+        listing_id = prepared.json()["listing"]["id"]
+        body["candidateId"] = prepared.json()["candidate"]["id"]
+
+    def send(key="synthetic-refused-in-transaction"):
+        return client.post(f"{BASE}{path}", json=body, headers=_headers(key=key))
+
+    return SimpleNamespace(send=send, client=client, resource=f"listing/{listing_id}", audit_log=composed.audit_log)
+
+
+@pytest.fixture
+def operator_case(bridge_database, monkeypatch):
+    """One Operator command over HTTP, with another replica that can move its grant."""
+    _as_reviewer(bridge_database)
+    bundle, admin = _bundle(bridge_database, monkeypatch), _bundle(bridge_database, monkeypatch)
+
+    def build(action, *, audit_log=None, **flags):
+        if action in SINGLE_CHECK:
+            return _single_check_case(bundle, monkeypatch, action, audit_log=audit_log, **flags)
+        if action in MARKERS:
+            rows = {row["id"]: row for row in _service().export_state()["listings"]}
+            listings = bundle.listing_repository_for_tenant(TENANT)
+            for row in rows.values():
+                row["heatZoneId"] = ORIGINAL_ZONE
+                listings.save_listing(*_service()._dict_to_listing(row))
+                bundle.operator_intake_repository_for_tenant(TENANT).save_listing_metadata(row["id"], row)
+            # Merge authorizes the source first, so only its second check is refused.
+            moved = TARGET if action == "merge" else SOURCE
+            path, resource = f"/listings/{SOURCE}/{action}", f"listing/{moved}"
+            body = {"reason": "Synthetic governed reason"}
+            if action == "merge":
+                body.update(targetListingId=TARGET, targetIfMatch='W/"11"',
+                            riskSummary="Synthetic local risk", riskAcknowledged=True)
+
+            def move_grant():
+                admin.operator_intake_repository_for_tenant(TENANT).save_listing_metadata(
+                    moved, {**rows[moved], "heatZoneId": MOVED_ZONE})
+        else:
+            intake_id = _ready_intake(bundle)
+            _move_case(admin, ORIGINAL_ZONE)
+            resource, move_grant = f"intake/{intake_id}", partial(_move_case, admin, MOVED_ZONE)
+        composed = replace(bundle, audit_log=audit_log(bundle.engine)) if audit_log else bundle
+        client = TestClient(_client(monkeypatch, composed, **flags).app, raise_server_exceptions=False)
+        client.headers["x-heat-zone-ids"] = ORIGINAL_ZONE
+
+        def send(key="synthetic-refused-in-transaction"):
+            if action in MARKERS:
+                return client.post(f"{BASE}{path}", json=body, headers={**_headers(key=key), "If-Match": 'W/"7"'})
+            return _command(client, action, intake_id, key=key, version=3)  # Recording the zone added one.
+
+        return SimpleNamespace(send=send, client=client, resource=resource, move_grant=move_grant,
+                               audit_log=composed.audit_log)
+
+    try:
+        yield SimpleNamespace(build=build, bundle=bundle, admin=admin)
+    finally:
+        bundle.engine.close()
+        admin.engine.close()
+
+
+def _in_transaction(engine):
+    return getattr(engine._local, "connection", None) is not None
+
+
+def _before_the_transaction(monkeypatch, change):
+    """Run ``change`` after the route's own check and before the command takes any lock."""
+    pending, original = [change], DurableTenantServiceResolver._mutation_transaction
+
+    @contextmanager
+    def changed_first(self, tenant_id, method_name):
+        if pending and method_name in self._mutating_methods:
+            pending.pop()()
+        with original(self, tenant_id, method_name):
+            yield
+
+    monkeypatch.setattr(DurableTenantServiceResolver, "_mutation_transaction", changed_first)
+    return pending
+
+
+def _fail_flag_read(monkeypatch, bundle, *, read):
+    """PostgreSQL itself rejects the command's n-th flag read and aborts its transaction."""
+    store, reads = bundle.feature_flag_registry.store, []
+    original = store.get_versioned
+
+    def rejected(collection, *args, **kwargs):
+        if collection == COLLECTION and _in_transaction(bundle.engine):
+            reads.append(collection)
+            if len(reads) == read:
+                bundle.engine.query_one("SELECT 1 / 0")
+        return original(collection, *args, **kwargs)
+
+    monkeypatch.setattr(store, "get_versioned", rejected)
+    return reads
+
+
+@live
+@pytest.mark.parametrize("action", COMMANDS)
+def test_grant_lost_after_the_route_check_is_denied_and_recorded_once(operator_case, monkeypatch, action):
+    bundle = operator_case.bundle
+    case = operator_case.build(action, audit_log=ObservesDenials)
+    snapshot, seen = {}, _access_events(bundle)
+
+    def lose_the_grant():
+        case.move_grant()
+        snapshot["rows"] = _business_rows(bundle.engine)
+
+    pending = _before_the_transaction(monkeypatch, lose_the_grant)
+    denied = case.send()
+    events = _access_events(bundle, seen)
+    print(action, denied.status_code, denied.text, [(event.outcome, event.resource) for event in events])
+    assert not pending
+    assert (denied.status_code, denied.json()) == (403, {"detail": "SCOPE_DENIED"})
+    assert _business_rows(bundle.engine) == snapshot["rows"]
+    (denial,) = [event for event in events if event.outcome == "deny"]
+    assert (denial.resource, denial.metadata["reason"]) == (case.resource, "SCOPE_DENIED")
+    assert events[-1] == denial and denial.actor in {MANAGER, APPROVER}
+    # The command's locks, including the audit chain, are released before this write.
+    assert case.audit_log.open_transactions == [False]
+    assert bundle.audit_log.verify_chain().ok
+
+
+@live
+@pytest.mark.parametrize("read", [1, 2], ids=["lock", "check"])
+@pytest.mark.parametrize("action", COMMANDS)
+def test_sql_error_while_reading_the_flag_is_unavailable_and_recorded_once(
+    operator_case, monkeypatch, action, read,
+):
+    bundle, case = operator_case.bundle, operator_case.build(action)
+    before, seen = _business_rows(bundle.engine), _access_events(bundle)
+    with monkeypatch.context() as patch:
+        reads = _fail_flag_read(patch, bundle, read=read)
+        refused = case.send()
+    events = _access_events(bundle, seen)
+    print(action, read, refused.status_code, refused.text, [(event.outcome, event.resource) for event in events])
+    assert len(reads) == read
+    assert (refused.status_code, refused.json()) == (503, {"detail": STORE_UNAVAILABLE})
+    assert _business_rows(bundle.engine) == before
+    (denial,) = [event for event in events if event.outcome == "deny"]
+    assert (denial.metadata["reason"], denial.metadata["policy_id"]) == (STORE_UNAVAILABLE, "intake_feature_flag")
+    # No receipt was reserved: the same key works once the store is readable again.
+    accepted = case.send()
+    assert accepted.status_code == 200, accepted.text
+
+
+@live
+def test_flag_row_lock_timeout_is_unavailable_and_recorded_once(operator_case, monkeypatch):
+    """The same refusal when the flag statement itself fails, not a statement beside it."""
+    bundle, admin, case = operator_case.bundle, operator_case.admin, operator_case.build("correct")
+    before, seen = _business_rows(bundle.engine), _access_events(bundle)
+    store = bundle.feature_flag_registry.store
+    original = store.get_versioned
+
+    def impatient(collection, *args, **kwargs):
+        if collection == COLLECTION and _in_transaction(bundle.engine):
+            bundle.engine.execute("SET LOCAL lock_timeout = '200ms'")
+        return original(collection, *args, **kwargs)
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=1) as pool:
+        patch.setattr(store, "get_versioned", impatient)
+        with admin.engine.transaction():
+            _store_flag(admin.feature_flag_registry, source="synthetic.other-source")
+            refused = pool.submit(case.send).result(timeout=30)
+    assert (refused.status_code, refused.json()) == (503, {"detail": STORE_UNAVAILABLE})
+    assert _business_rows(bundle.engine) == before
+    assert [event.outcome for event in _access_events(bundle, seen)] == ["allow", "allow", "deny"]
+
+
+@live
+@pytest.mark.parametrize("action", ["correct", "archive"])
+def test_lost_grant_stays_the_answer_when_the_flag_read_also_fails(operator_case, monkeypatch, action):
+    bundle, case = operator_case.bundle, operator_case.build(action)
+    seen = _access_events(bundle)
+    _before_the_transaction(monkeypatch, case.move_grant)
+    _fail_flag_read(monkeypatch, bundle, read=1)
+    denied = case.send()
+    assert (denied.status_code, denied.json()) == (403, {"detail": "SCOPE_DENIED"})
+    assert [event.metadata["reason"] for event in _access_events(bundle, seen)
+            if event.outcome == "deny"] == ["SCOPE_DENIED"]
+
+
+@live
+@pytest.mark.parametrize("cause", ["grant", "flag", "owner"])
+@pytest.mark.parametrize("action", ["correct", "merge"])
+def test_unwritable_denial_record_keeps_the_refusal_and_is_logged(
+    operator_case, monkeypatch, caplog, action, cause,
+):
+    bundle, case = operator_case.bundle, operator_case.build(action, audit_log=RejectsDenials)
+    seen, snapshot = _access_events(bundle), {}
+
+    def change():
+        if cause == "grant":
+            case.move_grant()
+        elif cause == "owner":
+            _break_flag_owner(bundle, "uninitialized")
+        snapshot["rows"] = _business_rows(bundle.engine)
+
+    _before_the_transaction(monkeypatch, change)
+    if cause == "flag":
+        _fail_flag_read(monkeypatch, bundle, read=1)
+    refused = case.send()
+    expected = {"grant": (403, "SCOPE_DENIED"), "flag": (503, STORE_UNAVAILABLE), "owner": (503, UNAVAILABLE)}[cause]
+    assert (refused.status_code, refused.json()["detail"]) == expected
+    assert _business_rows(bundle.engine) == snapshot["rows"]
+    assert "deny" not in [event.outcome for event in _access_events(bundle, seen)]
+    (logged,) = [row for row in caplog.records if "denial audit failed" in row.getMessage()]
+    assert logged.levelname == "ERROR" and logged.exc_info and expected[1] in logged.getMessage()
+
+
+def _refused_and_recorded_once(bundle, audit_log, seen, resource):
+    """The grant was given, so the unreadable policy is the only denial, written after the rollback."""
+    events = _access_events(bundle, seen)
+    print([(event.outcome, event.resource, event.metadata["reason"]) for event in events])
+    (denial,) = [event for event in events if event.outcome == "deny"]
+    assert events[-1] == denial and denial.resource == resource
+    assert (denial.metadata["reason"], denial.metadata["policy_id"]) == (UNAVAILABLE, "intake_feature_flag")
+    assert denial.metadata["tenant_id"] == TENANT and denial.actor in {MANAGER, APPROVER, OWNER}
+    assert audit_log.open_transactions == [False]
+    assert bundle.audit_log.verify_chain().ok
+    return denial
+
+
+@live
+@pytest.mark.parametrize("action,fault", [
+    *((action, fault) for action in COMMANDS + SINGLE_CHECK for fault in FAULTS),
+    # The other commands decide their grant again after a rejected read; see above.
+    *((action, "rejected") for action in SINGLE_CHECK),
+])
+def test_unusable_flag_owner_refusal_is_recorded_once(operator_case, monkeypatch, action, fault):
+    bundle = operator_case.bundle
+    case = operator_case.build(
+        action, audit_log=ObservesDenials, **({"feature_flags": None} if fault == "missing" else {}))
+    _break_flag_owner(bundle, fault, monkeypatch)
+    before, seen = _business_rows(bundle.engine), _access_events(bundle)
+    refused = case.send()
+    print(action, fault, refused.status_code, refused.text)
+    assert (refused.status_code, refused.json()) == (503, {"detail": UNAVAILABLE})
+    assert _business_rows(bundle.engine) == before
+    # A merge is refused for the Listing the command names, not for its target.
+    resource = f"listing/{SOURCE}" if action == "merge" else case.resource
+    _refused_and_recorded_once(bundle, case.audit_log, seen, resource)
+
+
+@live
+@pytest.mark.parametrize("action", COMMANDS)
+def test_allowed_record_commits_with_the_business_write(operator_case, monkeypatch, action):
+    bundle, admin, case = operator_case.bundle, operator_case.admin, operator_case.build(action)
+    seen, uncommitted = _access_events(bundle), []
+    original = NetworkListingService._save_write
+
+    def observe(self, write, response):
+        original(self, write, response)
+        # The command sees its own record; another connection does not see it yet.
+        uncommitted.append(len(_access_events(bundle, seen)) - len(_access_events(admin, seen)))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(NetworkListingService, "_save_write", observe)
+        accepted = case.send()
+    assert accepted.status_code == 200, accepted.text
+    assert uncommitted == [2 if action == "merge" else 1]
+    events = _access_events(admin, seen)
+    assert {event.outcome for event in events} == {"allow"}
+    assert bundle.audit_log.verify_chain().ok
+
+
+@live
+def test_denied_submission_replay_is_recorded_once(operator_case, monkeypatch):
+    """The replay of a retired submission makes its only resource check in the transaction."""
+    bundle, case = operator_case.bundle, operator_case.build("archive")
+    url = "https://rent.591.com.tw/synthetic-replay"
+    record = _seed_historical_submission(bundle, url, heat_zone_id=ORIGINAL_ZONE)
+    _move_case(operator_case.admin, MOVED_ZONE)
+    before, seen = _business_rows(bundle.engine), _access_events(bundle)
+    denied = case.client.post(f"{BASE}/intake/submit", headers=_headers(),
+                              json={"url": url, "heatZoneId": ORIGINAL_ZONE})
+    assert (denied.status_code, denied.json()) == (403, {"detail": "SCOPE_DENIED"}), denied.text
+    assert _business_rows(bundle.engine) == before
+    (denial,) = [event for event in _access_events(bundle, seen) if event.outcome == "deny"]
+    assert denial.resource == f"intake/{record['id']}"
+
+
+def _run_until_settled(bundle, job_id):
+    from apps.worker.oday_worker.main import ODayWorker
+
+    # Only the Intake handler runs; unrelated synthetic delivery rows are parked.
+    bundle.engine.execute("UPDATE durable_jobs SET status = ? WHERE job_id <> ? AND status = ?",
+                          (JobStatus.CANCELLED.value, job_id, JobStatus.QUEUED.value))
+    worker = ODayWorker(persistence=bundle, worker_id="synthetic-fence-worker")
+    executions = 0
+    while bundle.job_queue.get(job_id).status == JobStatus.QUEUED:
+        executions += 1
+        assert executions <= 10, "The refused job formed a retry storm"
+        assert worker.run_once()
+    return executions, bundle.job_queue.get(job_id)
+
+
+@live
+def test_worker_dead_letters_a_cut_over_job_once_without_touching_the_case(bridge_database, monkeypatch):
+    _synthetic_approved_policy(monkeypatch)
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        record = _seed_historical_submission(bundle, "https://example.invalid/cut-over", linked_job=True)
+        _store_flag(bundle.feature_flag_registry)
+        before = workflow._snapshot(bundle)
+        executions, job = _run_until_settled(bundle, record["jobId"])
+        assert executions == 1
+        assert job.status == JobStatus.FAILED and job.delivery_state == JobDeliveryState.DEAD_LETTER
+        assert job.error_message.startswith(RETIRED)
+        assert "stage_attempts" not in job.payload  # Refused before the first stage.
+        assert workflow._snapshot(bundle) == before
+        # The Operator retry cannot requeue that job into the same refusal.
+        store = bundle.assisted_intake_store
+        with store.transaction():
+            store.intakes[record["id"]]["state"] = "FAILED"
+            store.intakes[record["id"]]["version"] += 1
+            store.flush()
+        rows = _business_rows(bundle.engine)
+        refused = _command(_client(monkeypatch, bundle), "retry", record["id"])
+        assert refused.status_code == 409 and refused.json()["detail"].startswith(RETIRED)
+        assert _business_rows(bundle.engine) == rows
+    finally:
+        bundle.engine.close()
+
+
+@live
+def test_worker_with_unusable_flag_owner_retries_within_the_existing_bound(bridge_database, monkeypatch):
+    _synthetic_approved_policy(monkeypatch)
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        record = _seed_historical_submission(bundle, "https://example.invalid/no-owner", linked_job=True)
+        bundle.engine.execute("DELETE FROM durable_documents WHERE collection = ?", (COLLECTION,))
+        before = workflow._snapshot(bundle)
+        executions, job = _run_until_settled(bundle, record["jobId"])
+        # An unavailable owner may recover, unlike a source that has moved.
+        assert executions == 4
+        assert job.status == JobStatus.FAILED and job.delivery_state == JobDeliveryState.DEAD_LETTER
+        assert job.error_message == UNAVAILABLE
+        assert workflow._snapshot(bundle) == before
+    finally:
+        bundle.engine.close()
+
+
+@live
+def test_worker_result_is_refused_when_the_source_moves_during_processing(bridge_database, monkeypatch):
+    from apps.worker.assisted_listing_intake.worker import handle_assisted_listing_intake
+    from modules.external_data.application import assisted_intake, source_snapshots
+    from modules.external_data.security import assisted_listing_retrieval
+
+    _synthetic_approved_policy(monkeypatch)
+    monkeypatch.setattr(source_snapshots, "build_source_snapshot_service",
+                        lambda *_: SimpleNamespace(create_snapshot=lambda **_: "synthetic-snapshot"))
+    monkeypatch.setattr(assisted_listing_retrieval, "RetrievalSecurityGate", lambda **_: SimpleNamespace(
+        fetch=lambda *_args, **_kwargs: SimpleNamespace(ok=True, body=b"{}"),
+    ))
+    monkeypatch.setattr(assisted_intake, "parse_snapshot", lambda _: {
+        key: {"normalizedValue": value, "correctedValue": None}
+        for key, value in {"address": "Synthetic address", "rent": 10, "areaPing": 12}.items()
+    })
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        record = _seed_historical_submission(bundle, "https://example.invalid/mid-run", linked_job=True)
+        job = _claim_intake_job(bundle, record["jobId"])
+        before = workflow._snapshot(bundle)
+
+        def match(**_):
+            _store_flag(bundle.feature_flag_registry)
+            return assisted_intake.MatchResult(
+                outcome="NEW", confidence=1.0, target_listing_id=None, signals=(), summary="Synthetic new listing",
+            )
+
+        monkeypatch.setattr(assisted_intake, "match_listing", match)
+        with pytest.raises(NonRetryableJobError, match=RETIRED):
+            handle_assisted_listing_intake(job, bundle)
+        assert workflow._snapshot(bundle) == before
+    finally:
+        bundle.engine.close()
+
+
+# Legacy Listing rows: the same writer, the same tenant/source unit.
+
+
+def _listing_resolver(engine, monkeypatch, *, seed=True, **flags):
+    registry = DurableFeatureFlagRegistry(SqliteDocumentStore(engine))
+    registry.initialize_defaults()
+    queue = DurableJobQueue(engine, flags=registry)
+    with monkeypatch.context() as patch:
+        patch.setattr(f"{__name__}.create_operator_router", partial(
+            create_operator_router, job_queue=queue, **(flags or {"feature_flags": registry})))
+        resolver, listings, _ = _wired_resolver(engine, monkeypatch, seed=seed)
+    return resolver, registry, listings
+
+
+@pytest.mark.parametrize("action", ["archive", "merge"])
+def test_active_flag_refuses_legacy_listing_marker_before_any_write(listing_engine, monkeypatch, action):
+    resolver, registry, listings = _listing_resolver(listing_engine, monkeypatch)
+    # Merge writes both rows, so the target's source alone also refuses it.
+    row = listings.get_listing(TARGET if action == "merge" else SOURCE)
+    _store_flag(registry, source=row.source_id)
+    before = _business_rows(listing_engine)
+    with pytest.raises(NetworkListingConflict, match=RETIRED):
+        _invoke(resolver, action)
+    assert _business_rows(listing_engine) == before
+    _store_flag(registry, source="synthetic.other-source")
+    assert _invoke(resolver, action)["auditEvent"]["action"] == f"listing.{action}"
+
+
+def test_active_flag_refuses_convert_before_any_write(listing_engine, monkeypatch):
+    resolver, registry, listings = _listing_resolver(listing_engine, monkeypatch)
+    _store_flag(registry, source=listings.get_listing(SOURCE).source_id)
+    before = _business_rows(listing_engine)
+    with pytest.raises(NetworkListingConflict, match=RETIRED):
+        resolver._invoke(
+            TENANT, "convert_listing", listing_id=SOURCE, actor_role_id="site_reviewer",
+            actor_name=APPROVER, idempotency_key="synthetic-fence-convert", correlation_id=str(uuid4()),
+        )
+    assert _business_rows(listing_engine) == before
+
+
+def test_composition_that_never_passes_a_flag_owner_is_not_wired(listing_engine, monkeypatch):
+    """handlers.py and main.py build the service this way until their own card."""
+    resolver, registry, listings = _listing_resolver(listing_engine, monkeypatch)
+    source = listings.get_listing(SOURCE).source_id
+    _store_flag(registry, source=source)
+    fenced = resolver._factory(resolver._repository.load(TENANT), TENANT)
+    unwired = NetworkListingService(listing_repository=listings, intake_repository=fenced._intakes,
+                                    seed_fixtures=False, tenant_id=TENANT)
+    unwired._refuse_cut_over_write({"sourceId": source})
+    with pytest.raises(NetworkListingConflict, match=RETIRED):
+        fenced._refuse_cut_over_write({"sourceId": source})
+    # An owner that was passed but is absent is a fault, not an unwired caller.
+    declared_missing = NetworkListingService(listing_repository=listings, intake_repository=fenced._intakes,
+                                             seed_fixtures=False, tenant_id=TENANT, feature_flags=None)
+    with pytest.raises(network_listings.NetworkListingWriteUnavailable, match=UNAVAILABLE):
+        declared_missing._refuse_cut_over_write({"sourceId": source})
+
+
+# --- V1 workflow commands: the same check, on the same retained cases ---------
+#
+# ``apps/api/app/routes/listings.py`` writes these cases without going through
+# NetworkListingService commands. Every row below is synthetic, as above.
+
+HOLD = "Synthetic approved hold"
+LONG_REASON = "Synthetic governed identity reason"
+V1_COMMANDS = [
+    "correct", "correct-identity", "assign", "claim", "transfer", "complete", "pause", "resume", "cancel",
+    "quarantine", "reopen-failed", "reopen-quarantine", "review-identity", "reverse-identity", "retry-job",
+    "request-promotion", "review-promotion",
+]
+# These record no Intake, Listing or source, so no source binding can match them.
+V1_SOURCELESS = ["submit-batch", "commit-xlsx", "decide-match", "merge", "split", "unmerge"]
+
+
+def _v1_client(bundle, *, audit_log=None, **state):
+    """The V1 router with the same-engine durable audit log that main.py gives it."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(workflow.listings, "create_assisted_intake_router", partial(
+            workflow.listings.create_assisted_intake_router, audit_log=audit_log or bundle.audit_log))
+        client = workflow._client(bundle)
+    client.app.state.persistence_bundle = bundle
+    client.app.state.operator_intake_repository = bundle.operator_intake_repository
+    client.app.state.feature_flag_registry = bundle.feature_flag_registry
+    for name, value in state.items():
+        setattr(client.app.state, name, value)
+    return client
+
+
+def _v1_headers(actor, key, version):
+    roles = {APPROVER: "data_owner,site_reviewer,expansion_user"}.get(actor)
+    return {**_headers(actor, key=key), "If-Match": f'W/"{version}"', **({"x-roles": roles} if roles else {})}
+
+
+def _recorded_source(bundle):
+    """The source stored on the one prepared Intake; the promotion fixture records its own."""
+    store = bundle.assisted_intake_store
+    store.refresh(TENANT)
+    (row,) = store.intakes.values()
+    return row["source_id"]
+
+
+def _v1_command(database, bundle, client, monkeypatch, command):
+    """Prepare one retained case and return the pending command as a callable."""
+    if command.endswith("promotion"):
+        return _v1_promotion_command(database, bundle, client, monkeypatch, command)
+    if command in V1_SOURCELESS:
+        return _v1_sourceless_command(client, command)
+    record = _seed_historical_submission(bundle, f"https://rent.591.com.tw/synthetic-v1-{command}")
+    intake_id, store = record["id"], bundle.assisted_intake_store
+
+    def edit(state, **extra):
+        store.refresh(TENANT)
+        with store.transaction():
+            row = store.intakes[intake_id]
+            row.update({"state": state, "version": row["version"] + 1, **extra})
+            store.flush()
+
+    def call(method, path, version, actor=MANAGER, *, body, setup=None):
+        def send(key=f"synthetic-v1-{command}", **changes):
+            return client.request(method, f"/api/v1{path}", json={**body, **changes},
+                                  headers=_v1_headers(actor, key, version))
+        if setup is None:
+            return send
+        response = send(f"synthetic-v1-setup-{setup}")
+        assert response.status_code in {200, 201}, response.text
+        return response.json()
+
+    risk = {"reason": "Synthetic governed reason", "risk_acknowledged": True}
+    correction = {**risk, "field_path": "floor", "corrected_value": "2F"}
+    identity = {**risk, "field_path": "address_raw", "corrected_value": "Synthetic corrected address"}
+    if command == "correct":
+        return call("POST", f"/intakes/{intake_id}/corrections", 1, body=correction)
+    if command == "correct-identity":
+        edit("NEEDS_REVIEW")
+        return call("POST", f"/intakes/{intake_id}/corrections", 2, body=identity)
+    if command == "cancel":
+        return call("POST", f"/intakes/{intake_id}/actions/cancel", 1, body={"reason": "Synthetic cancel"})
+    if command == "quarantine":
+        edit("NEEDS_REVIEW")
+        return call("POST", f"/intakes/{intake_id}/actions/quarantine", 2, body=risk)
+    if command == "reopen-quarantine":
+        edit("QUARANTINED")
+        return call("POST", f"/intakes/{intake_id}/actions/reopen", 2, body=risk)
+    if command in {"reopen-failed", "retry-job"}:
+        job_id = str(uuid4())
+        edit("FAILED", job_id=job_id)
+        with store.transaction():
+            store.jobs[job_id] = {
+                "job_id": job_id, "intake_id": intake_id, "tenant_id": TENANT, "status": "FAILED",
+                "delivery_state": "DEAD_LETTER", "checkpoint": "PARSING", "attempt": 1, "version": 1,
+                "correlation_id": str(uuid4()),
+            }
+            store.flush()
+        if command == "retry-job":
+            return call("POST", f"/jobs/{job_id}/retry", 1, body={**risk, "checkpoint": "PARSING"})
+        return call("POST", f"/intakes/{intake_id}/actions/reopen", 2, body=risk)
+    if command == "review-identity":
+        edit("NEEDS_REVIEW")
+        proposed = call("POST", f"/intakes/{intake_id}/corrections", 2, body=identity, setup="propose")
+        return call("POST", f"/identity-decisions/{proposed['correction_id']}/actions/review", 1, APPROVER,
+                    body={**risk, "decision": "APPROVE"})
+    if command == "reverse-identity":
+        decision_id = str(uuid4())
+        store.refresh(TENANT)
+        with store.transaction():
+            store.decisions[decision_id] = {
+                "decision_id": decision_id, "status": "EXECUTED", "intake_id": intake_id, "tenant_id": TENANT,
+                "resource_versions": {}, "job_id": None, "audit_event_id": str(uuid4()),
+                "correlation_id": str(uuid4()), "version": 1, "proposer": MANAGER,
+            }
+            store.flush()
+        return call("POST", f"/identity-decisions/{decision_id}/actions/reverse", 1, APPROVER, body=risk)
+
+    store.refresh(TENANT)
+    row = store.intakes[intake_id]
+    assignment_id, sla_id = row["assignment_id"], row["sla_instance_id"]
+    due_at = store.assignments[assignment_id]["due_at"]
+    if command in {"pause", "resume"}:
+        pause = {"body": {"reason": HOLD, "expected_resume_at": "2026-10-13T03:00:00Z"}}
+        path = f"/sla-instances/{sla_id}/actions/"
+        if command == "pause":
+            return call("POST", path + "pause", 1, **pause)
+        paused = call("POST", path + "pause", 1, **pause, setup="pause")
+        frozen = datetime(2026, 10, 13, 2, tzinfo=UTC)
+        monkeypatch.setattr(workflow.listings, "datetime", type("LaterClock", (datetime,), {
+            "now": classmethod(lambda cls, tz=None: frozen.astimezone(tz or UTC))}))
+        return call("POST", path + "resume", paused["version"], body={"reason": "Synthetic resume"})
+    assign = {"body": {"owner_subject_id": OWNER, "owner_role": "expansion-staff", "due_at": due_at,
+                       "reason": "Synthetic assignment"}}
+    if command == "assign":
+        return call("PUT", f"/intakes/{intake_id}/assignment", 1, **assign)
+    assigned = call("PUT", f"/intakes/{intake_id}/assignment", 1, **assign, setup="assign")
+    path = f"/assignments/{assignment_id}/actions/"
+    claim = {"body": {"reason": "Synthetic claim"}}
+    if command == "claim":
+        return call("POST", path + "claim", assigned["version"], OWNER, **claim)
+    if command == "transfer":
+        return call("POST", path + "transfer", assigned["version"], OWNER, body={
+            "target_owner_subject_id": MANAGER, "target_owner_role": "site-reviewer",
+            "handoff_note": "Synthetic verified handoff", "due_at": due_at, "reason": "Synthetic transfer",
+        })
+    assert command == "complete"
+    claimed = call("POST", path + "claim", assigned["version"], OWNER, **claim, setup="claim")
+    store.refresh(TENANT)
+    call("POST", f"/intakes/{intake_id}/actions/cancel", store.intakes[intake_id]["version"],
+         body={"reason": "Synthetic cancel"}, setup="cancel")
+    return call("POST", path + "complete", claimed["version"], OWNER, body={"reason": "Synthetic completion"})
+
+
+def _v1_promotion_command(database, bundle, client, monkeypatch, command):
+    from tests.integration import test_operator_intake_promotion_postgresql as promotion
+
+    promotion.synthetic_score_signing_key.__wrapped__(monkeypatch)
+    record, _ = promotion._ready_admitted_intake(database, bundle, client)
+    if command == "request-promotion":
+        return lambda key="synthetic-v1-promote-request": promotion._request(client, record, key=key)
+    requested = promotion._request(client, record)
+    assert requested.status_code == 202, requested.text
+    return lambda key="synthetic-v1-promote-review": promotion._review(client, requested.json(), key=key)
+
+
+def _v1_sourceless_command(client, command):
+    listing_id, other_id, case_id = str(uuid4()), str(uuid4()), str(uuid4())
+    partition = {"target_property_id": None, "source_identity_edge_ids": [str(uuid4())]}
+    risk = {"reason": LONG_REASON, "risk_acknowledged": True}
+    path, body = {
+        # The submitted source stays a claim; it is never the row's recorded source.
+        "submit-batch": ("/intake-batches", {
+            "batch_id": str(uuid4()), "method": "MANUAL", "scope": {"tenant_id": TENANT},
+            "rows": [{"address_raw": "Synthetic batch address", "source_id": INTAKE_SOURCE}]}),
+        "commit-xlsx": ("/intake-batches/xlsx/commit", {
+            "batch_id": str(uuid4()), "scope": {"tenant_id": TENANT},
+            "rows": [{"address_raw": "Synthetic sheet address", "source_id": INTAKE_SOURCE, "_row_index": 2}]}),
+        "decide-match": (f"/match-cases/{case_id}/decisions", {**risk, "decision_type": "CREATE"}),
+        "merge": ("/identity/merge", {**risk, "source_property_ids": [listing_id], "target_property_id": other_id}),
+        "split": ("/identity/split", {**risk, "source_property_id": listing_id, "partitions": [partition, partition]}),
+        "unmerge": ("/identity/unmerge", {
+            **risk, "original_decision_id": other_id, "replacement_edges": [partition]}),
+    }[command]
+    def send(key=f"synthetic-v1-{command}"):
+        return client.post(f"/api/v1{path}", json=body, headers=_v1_headers(APPROVER, key, 1))
+
+    send.target = {"decide-match": f"match_case/{case_id}", "merge": f"property/{other_id}",
+                   "split": f"property/{listing_id}", "unmerge": f"identity_decision/{other_id}",
+                   }.get(command, "listing_collection")
+    return send
+
+
+@live
+@pytest.mark.parametrize("command", V1_COMMANDS)
+def test_active_flag_refuses_v1_command_before_any_write_and_other_source_still_works(
+    bridge_database, monkeypatch, command,
+):
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        send = _v1_command(bridge_database, bundle, _v1_client(bundle), monkeypatch, command)
+        source = _recorded_source(bundle)
+        _store_flag(bundle.feature_flag_registry, source=source)
+        before = _business_rows(bundle.engine)
+        refused = send()
+        assert refused.status_code == 409, refused.text
+        assert refused.json()["detail"].startswith(RETIRED)
+        assert not any(secret in refused.text for secret in (KEY, source, "flag", "synthetic-owner"))
+        assert _business_rows(bundle.engine) == before
+        # No receipt was reserved: the same key succeeds once this unit is not cut over.
+        _store_flag(bundle.feature_flag_registry, source="synthetic.other-source")
+        accepted = send()
+        assert accepted.status_code < 300, accepted.text
+        changed = _business_rows(bundle.engine)
+        assert changed != before
+        # That completed command keeps its receipt after the source moves.
+        _store_flag(bundle.feature_flag_registry, source=source)
+        replayed = send()
+        assert replayed.status_code < 300 and replayed.json() == accepted.json(), replayed.text
+        assert _business_rows(bundle.engine) == changed
+    finally:
+        bundle.engine.close()
+
+
+@live
+@pytest.mark.parametrize("command", V1_SOURCELESS)
+def test_v1_command_without_a_recorded_source_follows_the_null_source_rule(
+    bridge_database, monkeypatch, command,
+):
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        send = _v1_command(bridge_database, bundle, _v1_client(bundle), monkeypatch, command)
+        _store_flag(bundle.feature_flag_registry)
+        accepted = send()
+        # A submitted source claim never selects a binding, in either direction.
+        assert accepted.status_code < 300, accepted.text
+        bundle.engine.execute("DELETE FROM durable_documents WHERE collection = ?", (COLLECTION,))
+        before = _business_rows(bundle.engine)
+        refused = send("synthetic-v1-unreadable-owner")
+        assert refused.status_code == 503 and refused.json()["detail"] == UNAVAILABLE, refused.text
+        assert send().json() == accepted.json()  # The receipt needs no rollout policy.
+        assert _business_rows(bundle.engine) == before
+    finally:
+        bundle.engine.close()
+
+
+@live
+@pytest.mark.parametrize("state", list(INACTIVE))
+def test_inactive_flag_states_keep_the_v1_result(bridge_database, monkeypatch, state):
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        send = _v1_command(bridge_database, bundle, _v1_client(bundle), monkeypatch, "cancel")
+        if INACTIVE[state] is not None:
+            _store_flag(bundle.feature_flag_registry, **INACTIVE[state])
+        response = send()
+        assert response.status_code == 200, response.text
+        assert response.json()["to_state"] == "CANCELLED" and response.json()["version_after"] == 2
+        store = bundle.assisted_intake_store
+        store.refresh(TENANT)
+        assert [audit["action"] for audit in store.workflow_audits.values()][-1:] == ["intake.cancel"]
+    finally:
+        bundle.engine.close()
+
+
+@live
+@pytest.mark.parametrize("fault", ["missing", "declared-unavailable", "other-engine", "corrupt", "uninitialized"])
+def test_unusable_flag_owner_refuses_v1_command_as_unavailable(bridge_database, monkeypatch, fault):
+    bundle = _bundle(bridge_database, monkeypatch)
+    replica = _bundle(bridge_database, monkeypatch) if fault == "other-engine" else None
+    try:
+        owner = {"missing": None, "declared-unavailable": UnavailableFeatureFlagRegistry(),
+                 "other-engine": getattr(replica, "feature_flag_registry", None),
+                 }.get(fault, bundle.feature_flag_registry)
+        client = _v1_client(bundle, feature_flag_registry=owner)
+        send = _v1_command(bridge_database, bundle, client, monkeypatch, "quarantine")
+        store = bundle.feature_flag_registry.store
+        if fault == "corrupt":
+            store.put(COLLECTION, DOCUMENT, {"schema_version": 1, "flags": {KEY: {"enabled": False}}})
+        elif fault == "uninitialized":
+            bundle.engine.execute("DELETE FROM durable_documents WHERE collection = ?", (COLLECTION,))
+        before = _business_rows(bundle.engine)
+        response = send()
+        assert response.status_code == 503, response.text
+        assert response.json()["detail"] == UNAVAILABLE
+        assert _business_rows(bundle.engine) == before
+    finally:
+        bundle.engine.close()
+        if replica is not None:
+            replica.engine.close()
+
+
+@live
+@pytest.mark.parametrize("command,fault", [
+    *((command, "uninitialized") for command in V1_COMMANDS + V1_SOURCELESS),
+    # One command that owns its transaction, and the three that load their case in a longer one.
+    *((command, fault) for command in ("quarantine", "request-promotion", "review-promotion", "retry-job")
+      for fault in ("missing", "corrupt", "rejected")),
+])
+def test_v1_unusable_flag_owner_refusal_is_recorded_once(bridge_database, monkeypatch, command, fault):
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        audit_log = ObservesDenials(bundle.engine)
+        client = _v1_client(bundle, audit_log=audit_log)
+        send = _v1_command(bridge_database, bundle, client, monkeypatch, command)
+        if fault == "missing":
+            client.app.state.feature_flag_registry = None
+        _break_flag_owner(bundle, fault, monkeypatch)
+        before, seen = _business_rows(bundle.engine), _access_events(bundle)
+        refused = send()
+        print(command, fault, refused.status_code, refused.text)
+        assert (refused.status_code, refused.json()["detail"]) == (503, UNAVAILABLE)
+        assert _business_rows(bundle.engine) == before
+        if command in V1_COMMANDS:
+            (intake_id,) = bundle.assisted_intake_store.intakes
+            resource = f"intake/{intake_id}"
+        else:
+            # A proposal names what it asks to change; a new batch has no identifier yet.
+            resource = send.target
+        denial = _refused_and_recorded_once(bundle, audit_log, seen, resource)
+        if command in V1_SOURCELESS:
+            assert {event.resource for event in _access_events(bundle, seen)} == {resource}
+        assert denial.action == ("create" if command in {"submit-batch", "commit-xlsx"} else "update")
+    finally:
+        bundle.engine.close()
+
+
+@live
+def test_v1_approval_also_refuses_when_only_the_target_listing_source_moved(bridge_database, monkeypatch):
+    """Approval rewrites the Listing, as an Operator revise decision does; a rejection does not."""
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        send = _v1_command(bridge_database, bundle, _v1_client(bundle), monkeypatch, "review-promotion")
+        listing = bundle.listing_repository_for_tenant(TENANT).list_listings()[0]
+        store = bundle.assisted_intake_store
+        store.refresh(TENANT)
+        with store.transaction():
+            (row,) = store.intakes.values()
+            row.update({"source_id": INTAKE_SOURCE, "version": row["version"] + 1})
+            store.flush()
+        assert listing.source_id != INTAKE_SOURCE
+        _store_flag(bundle.feature_flag_registry, source=listing.source_id)
+        before = _business_rows(bundle.engine)
+        refused = send()
+        assert refused.status_code == 409 and refused.json()["detail"].startswith(RETIRED), refused.text
+        assert _business_rows(bundle.engine) == before
+    finally:
+        bundle.engine.close()
+
+
+@live
+def test_v1_promotion_request_reads_the_source_of_a_pre_bridge_operator_document(bridge_database, monkeypatch):
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        client, intake_id = _v1_client(bundle), str(uuid4())
+        bundle.operator_intake_repository_for_tenant(TENANT).save_intake({
+            "id": intake_id, "tenantId": TENANT, "stage": "READY", "version": 1, "sourceId": INTAKE_SOURCE,
+            "submittedBy": MANAGER, "submitter": MANAGER, "matchResult": None, "auditEvents": [],
+        })
+
+        def request():
+            return client.post(f"/api/v1/intakes/{intake_id}/promotion-requests", json={
+                "target_format_code": "FORMAT-B", "reason": "Synthetic legacy request",
+                "gate_snapshot_sha256": "a" * 64, "risk_acknowledged": True,
+            }, headers=_v1_headers(MANAGER, "synthetic-v1-legacy-document", 1))
+
+        before = _business_rows(bundle.engine)
+        unfenced = request()
+        _store_flag(bundle.feature_flag_registry)
+        refused = request()
+        # Without the flag this unmatched row reaches, and fails, the original gate.
+        assert unfenced.status_code in {409, 422} and RETIRED not in unfenced.text
+        assert refused.status_code == 409 and refused.json()["detail"].startswith(RETIRED), refused.text
+        assert _business_rows(bundle.engine) == before
+    finally:
+        bundle.engine.close()
+
+
+@live
+def test_v1_score_retry_of_a_retained_case_is_refused(bridge_database, monkeypatch):
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        client = _v1_client(bundle)
+        reviewed = _v1_command(bridge_database, bundle, client, monkeypatch, "review-promotion")()
+        assert reviewed.status_code == 200, reviewed.text
+        job_id = reviewed.json()["site_score_job_id"]
+
+        def retry(key):
+            return client.post(f"/api/v1/jobs/{job_id}/retry", json={
+                "checkpoint": "SCORE_QUEUED", "reason": "Synthetic score retry", "risk_acknowledged": True,
+            }, headers=_v1_headers(MANAGER, key, 1))
+
+        before = _business_rows(bundle.engine)
+        unfenced = retry("synthetic-v1-score-retry")
+        _store_flag(bundle.feature_flag_registry, source=_recorded_source(bundle))
+        refused = retry("synthetic-v1-score-retry")
+        # A queued job is not retryable anyway; the cutover refusal comes first.
+        assert unfenced.status_code == 409 and not unfenced.json()["detail"].startswith(RETIRED)
+        assert refused.status_code == 409 and refused.json()["detail"].startswith(RETIRED), refused.text
+        assert _business_rows(bundle.engine) == before
+    finally:
+        bundle.engine.close()
+
+
+@live
+def test_v1_replay_keeps_authorization_and_payload_binding_after_the_source_moves(bridge_database, monkeypatch):
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        client = _v1_client(bundle)
+        send = _v1_command(bridge_database, bundle, client, monkeypatch, "correct")
+        first = send()
+        assert first.status_code == 201, first.text
+        _store_flag(bundle.feature_flag_registry)
+        before = _business_rows(bundle.engine)
+        replay = send()
+        assert replay.status_code == 201 and replay.json() == first.json()
+        assert replay.headers["idempotency-replayed"] == "true"
+        changed = send(corrected_value="3F")
+        assert changed.status_code == 409 and not changed.json()["detail"].startswith(RETIRED)
+        fresh = send("synthetic-v1-correct-new-key")
+        assert fresh.status_code == 409 and fresh.json()["detail"].startswith(RETIRED)
+        # A receipt never outlives the caller's current resource scope.
+        denied = client.post(f"/api/v1/intakes/{first.json()['intake_id']}/corrections", json={
+            "field_path": "floor", "corrected_value": "2F", "reason": "Synthetic governed reason",
+            "risk_acknowledged": True,
+        }, headers={**_headers(tenant=OTHER_TENANT, key="synthetic-v1-correct"), "If-Match": 'W/"1"'})
+        assert denied.status_code in {403, 404}, denied.text
+        assert _business_rows(bundle.engine) == before
+    finally:
+        bundle.engine.close()
+
+
+@live
+def test_retired_v1_url_creation_is_unchanged_by_the_flag(bridge_database, monkeypatch):
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        client = _v1_client(bundle)
+
+        def submit():
+            return client.post("/api/v1/intakes/url", json={
+                "original_url": "https://example.invalid/synthetic-retired", "scope": {"tenant_id": TENANT},
+            }, headers=_headers(key="synthetic-v1-retired-url"))
+
+        before = _business_rows(bundle.engine)
+        inactive = submit()
+        _store_flag(bundle.feature_flag_registry)
+        active = submit()
+        assert inactive.status_code == active.status_code == 422
+        assert inactive.json() == active.json() and "LEGACY_URL_CREATE_RETIRED" in active.text
+        assert _business_rows(bundle.engine) == before
+    finally:
+        bundle.engine.close()
+
+
+@live
+@pytest.mark.parametrize("command", ["quarantine", "cancel"])
+def test_flag_activation_waits_for_an_admitted_v1_write_to_commit(bridge_database, monkeypatch, command):
+    # Quarantine had no command transaction of its own before this check.
+    bundle, admin = _bundle(bridge_database, monkeypatch), _bundle(bridge_database, monkeypatch)
+    admitted, release = Event(), Event()
+    store = bundle.assisted_intake_store
+    original = store.flush
+
+    def hold_before_commit():
+        original()
+        admitted.set()
+        assert release.wait(60), "Synthetic writer coordination timed out"
+
+    try:
+        send = _v1_command(bridge_database, bundle, _v1_client(bundle), monkeypatch, command)
+        with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=2) as pool:
+            patch.setattr(store, "flush", hold_before_commit)
+            try:
+                write = pool.submit(send)
+                assert admitted.wait(30)
+                change = pool.submit(_store_flag, admin.feature_flag_registry)
+                _wait_for_blocked_statement(bridge_database, "UPDATE durable_documents SET data")
+                assert not change.done() and not write.done()
+            finally:
+                release.set()
+            assert write.result(timeout=20).status_code == 200
+            change.result(timeout=20)
+        before = _business_rows(bundle.engine)
+        refused = send("synthetic-v1-after-activation")
+        assert refused.status_code == 409 and refused.json()["detail"].startswith(RETIRED)
+        assert _business_rows(bundle.engine) == before
+    finally:
+        release.set()
+        bundle.engine.close()
+        admin.engine.close()
+
+
+@live
+@pytest.mark.parametrize("command", ["reopen-failed", "cancel", "request-promotion"])
+def test_v1_write_waits_for_uncommitted_activation_then_refuses(bridge_database, monkeypatch, command):
+    bundle, admin = _bundle(bridge_database, monkeypatch), _bundle(bridge_database, monkeypatch)
+    try:
+        send = _v1_command(bridge_database, bundle, _v1_client(bundle), monkeypatch, command)
+        before, source = _business_rows(bundle.engine), _recorded_source(bundle)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with admin.engine.transaction():
+                _store_flag(admin.feature_flag_registry, source=source)
+                write = pool.submit(send)
+                _wait_for_blocked_statement(bridge_database, "FOR SHARE")
+                assert not write.done()
+            refused = write.result(timeout=20)
+        assert refused.status_code == 409, refused.text
+        assert refused.json()["detail"].startswith(RETIRED)
+        assert _business_rows(bundle.engine) == before
+    finally:
+        bundle.engine.close()
+        admin.engine.close()
+
+
+# These two load their case inside a longer unit of work than the other commands.
+V1_LOCKED_COMMANDS = {"request-promotion": "PENDING_REVIEW", "retry-job": "QUEUED"}
+
+
+@live
+@pytest.mark.parametrize("command", V1_LOCKED_COMMANDS)
+def test_v1_command_and_flag_disable_finish_when_they_interleave(bridge_database, monkeypatch, command):
+    """The command reads the flag row while a disable holds it and still needs the audit chain."""
+    bundle, admin = _bundle(bridge_database, monkeypatch), _bundle(bridge_database, monkeypatch)
+    at_flag, row_held = Event(), Event()
+    writer, owner = bundle.feature_flag_registry, admin.feature_flag_registry
+    read_flag, put_flag = writer.is_enabled, owner.store.compare_and_put
+
+    def read_after_disable_holds_the_row(*args, **kwargs):
+        at_flag.set()
+        assert row_held.wait(30), "Synthetic disable coordination timed out"
+        return read_flag(*args, **kwargs)
+
+    def put_then_report(*args, **kwargs):
+        stored = put_flag(*args, **kwargs)
+        row_held.set()
+        return stored
+
+    try:
+        send = _v1_command(bridge_database, bundle, _v1_client(bundle), monkeypatch, command)
+        _store_flag(owner, source="synthetic.other-source")
+        before, version, seen = _business_rows(bundle.engine), owner.read_versioned()[1], _access_events(bundle)
+        with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=2) as pool:
+            patch.setattr(writer, "is_enabled", read_after_disable_holds_the_row)
+            patch.setattr(owner.store, "compare_and_put", put_then_report)
+            write = pool.submit(send)
+            assert at_flag.wait(30)
+            change = pool.submit(
+                owner.execute, "disable", KEY, actor="synthetic-admin", correlation_id="synthetic-disable",
+                audit_log=admin.audit_log, queue=admin.job_queue)
+            # Neither side may be aborted as a deadlock victim.
+            change.result(timeout=60)
+            accepted = write.result(timeout=60)
+        assert accepted.status_code == 202, accepted.text
+        assert accepted.json()["status"] == V1_LOCKED_COMMANDS[command]
+        flags, current = owner.read_versioned()
+        assert not flags[KEY].enabled and current == version + 1
+        assert [event.outcome for event in _access_events(bundle, seen)] == ["allow"]
+        assert len(bundle.audit_log.list_events(correlation_id="synthetic-disable")) == 1
+        changed = _business_rows(bundle.engine)
+        assert changed != before
+        replayed = send()
+        assert replayed.status_code == 202 and replayed.json() == accepted.json(), replayed.text
+        assert _business_rows(bundle.engine) == changed
+    finally:
+        row_held.set()
+        bundle.engine.close()
+        admin.engine.close()
+
+
+@live
+@pytest.mark.parametrize("command", V1_LOCKED_COMMANDS)
+def test_refused_v1_command_keeps_its_access_record_and_leaves_no_orphan_worm_object(
+    bridge_database, monkeypatch, command,
+):
+    bundle = _bundle(bridge_database, monkeypatch)
+    delivered = []
+    sink = SimpleNamespace(sink_id="synthetic-worm", write_audit_event=lambda event: delivered.append(event.event_id))
+    try:
+        client = _v1_client(bundle, audit_log=DurableAuditLog(bundle.engine, worm_sink=sink))
+        send = _v1_command(bridge_database, bundle, client, monkeypatch, command)
+        _store_flag(bundle.feature_flag_registry, source=_recorded_source(bundle))
+        before, seen = _business_rows(bundle.engine), _access_events(bundle)
+        delivered.clear()
+        refused = send()
+        assert refused.status_code == 409 and refused.json()["detail"].startswith(RETIRED), refused.text
+        (access,) = _access_events(bundle, seen)
+        assert access.outcome == "allow" and delivered == [access.event_id]
+        # Replay receipts are documents, so this also proves that none was reserved.
+        assert _business_rows(bundle.engine) == before
+    finally:
+        bundle.engine.close()
+
+
+@live
+@pytest.mark.parametrize("command", V1_LOCKED_COMMANDS)
+def test_v1_grant_lost_before_the_row_lock_is_denied_and_audited(bridge_database, monkeypatch, command):
+    """The access record written before the locks is never the authority for the write."""
+    bundle, admin = _bundle(bridge_database, monkeypatch), _bundle(bridge_database, monkeypatch)
+    pending = []
+
+    class MovesCaseAfterFirstRecord(DurableAuditLog):
+        def record(self, event):
+            recorded = super().record(event)
+            if pending:
+                pending.pop()()
+            return recorded
+
+    try:
+        client = _v1_client(bundle, audit_log=MovesCaseAfterFirstRecord(bundle.engine))
+        send = _v1_command(bridge_database, bundle, client, monkeypatch, command)
+        store = bundle.assisted_intake_store
+        store.refresh(TENANT)
+        (row,) = store.intakes.values()
+        if not row["scope"].get("heat_zone_id"):
+            _move_case(admin, "synthetic-original-zone")
+            store.refresh(TENANT)
+            (row,) = store.intakes.values()
+        client.headers["x-heat-zone-ids"] = row["scope"]["heat_zone_id"]
+        seen = _access_events(bundle)
+        pending.append(partial(_move_case, admin, "synthetic-moved-zone"))
+        denied = send()
+        assert denied.status_code == 403 and denied.json()["detail"] == "SCOPE_DENIED", denied.text
+        assert not pending
+        assert [event.outcome for event in _access_events(bundle, seen)] == ["allow", "deny"]
+        store.refresh(TENANT)
+        assert not store.promotions and not store.replays
+        assert all(job["status"] == "FAILED" for job in store.jobs.values())
+    finally:
+        bundle.engine.close()
+        admin.engine.close()
+
+
+@live
+@pytest.mark.parametrize("cause", ["grant", "owner"])
+@pytest.mark.parametrize("command", V1_LOCKED_COMMANDS)
+def test_v1_unwritable_denial_record_keeps_the_refusal_and_is_logged(
+    bridge_database, monkeypatch, caplog, command, cause,
+):
+    bundle, admin = _bundle(bridge_database, monkeypatch), _bundle(bridge_database, monkeypatch)
+    pending, snapshot = [], {}
+
+    class ChangesAfterTheAttempt(RejectsDenials):
+        def record(self, event):
+            recorded = super().record(event)
+            if pending:
+                pending.pop()()
+                snapshot["rows"] = _business_rows(admin.engine)
+            return recorded
+
+    try:
+        client = _v1_client(bundle, audit_log=ChangesAfterTheAttempt(bundle.engine))
+        send = _v1_command(bridge_database, bundle, client, monkeypatch, command)
+        _move_case(admin, ORIGINAL_ZONE)
+        client.headers["x-heat-zone-ids"] = ORIGINAL_ZONE
+        client._transport.raise_server_exceptions = False
+        seen = _access_events(bundle)
+        pending.append(partial(_move_case, admin, MOVED_ZONE) if cause == "grant"
+                       else partial(_break_flag_owner, admin, "uninitialized"))
+        refused = send()
+        print("V1", command, cause, refused.status_code, refused.text)
+        assert not pending
+        expected = (403, "SCOPE_DENIED") if cause == "grant" else (503, UNAVAILABLE)
+        assert refused.status_code == expected[0], refused.text
+        assert refused.json()["detail"] == expected[1]
+        assert _business_rows(bundle.engine) == snapshot["rows"]
+        # Nothing claims a denial record that the store refused.
+        assert [event.outcome for event in _access_events(bundle, seen)] == ["allow"]
+        (logged,) = [row for row in caplog.records if "denial audit failed" in row.getMessage()]
+        assert logged.levelname == "ERROR" and logged.exc_info and expected[1] in logged.getMessage()
+    finally:
+        bundle.engine.close()
+        admin.engine.close()
+
+
+@live
+def test_native_sql_promotion_ignores_the_legacy_write_flag(intake_db, tmp_path):
+    """The recorded native source is the active unit, yet its own owner keeps writing."""
+    from tests.integration import test_operator_intake_promotion_postgresql as promotion
+
+    bundle = promotion._native_bundle(intake_db, tmp_path / "synthetic-native-fence-worm")
+    try:
+        ids = promotion._seed_native_ready_intake(intake_db)
+        client = promotion._native_route_client(bundle)
+        registry = DurableFeatureFlagRegistry(SqliteDocumentStore(bundle.engine))
+        registry.initialize_defaults()
+        _store_flag(registry, source=ids["source_id"])
+        # Even an unusable owner is irrelevant to a row the native SQL graph owns.
+        for owner in (registry, UnavailableFeatureFlagRegistry()):
+            client.app.state.feature_flag_registry = owner
+            requested = client.post(
+                f"/api/v1/intakes/{ids['intake_id']}/promotion-requests", json=promotion._NATIVE_REQUEST_BODY,
+                headers=promotion._native_route_headers(MANAGER, "synthetic-native-fence-request", if_match='W/"3"'))
+            assert requested.status_code == 202, requested.text
+        counts = promotion._native_route_counts(intake_db)
+        assert counts["promotions"] == 1 and counts["shadow_docs"] == 0
+    finally:
+        bundle.engine.close()
+
+
+@live
+def test_native_sql_workflow_command_ignores_the_legacy_write_flag(bridge_database, monkeypatch):
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        client = _v1_client(bundle, feature_flag_registry=UnavailableFeatureFlagRegistry())
+        principal = {**_headers(key="synthetic-native-fence-create")}
+        created = client.post("/api/v1/canonical-intakes", headers=principal, json={
+            "intake_method": "MANUAL", "scope": {}, "reason": "Explicit synthetic native routing"})
+        assert created.status_code == 201, created.text
+        intake_id = created.json()["intake_id"]
+        with bridge_database.connect() as conn:
+            conn.execute("SELECT set_config('app.tenant_id', %s, true)", (TENANT,))
+            version, due_at = conn.execute(
+                "SELECT i.version, a.due_at FROM intake.intakes i JOIN workflow.assignments a USING (intake_id) "
+                "WHERE i.intake_id = %s", (intake_id,)).fetchone()
+        assigned = client.put(f"/api/v1/intakes/{intake_id}/assignment", json={
+            "owner_subject_id": OWNER, "owner_role": "expansion-staff", "due_at": due_at.isoformat(),
+            "reason": "Synthetic native assignment",
+        }, headers=_v1_headers(MANAGER, "synthetic-native-fence-assign", version))
+        assert assigned.status_code == 200, assigned.text
+        bundle.assisted_intake_store.refresh(TENANT)
+        assert intake_id not in bundle.assisted_intake_store.intakes
+        assert assigned.json()["assignment_id"] not in bundle.assisted_intake_store.assignments
+    finally:
+        bundle.engine.close()
+
+
+def test_production_app_publishes_the_flag_owner_the_v1_commands_read():
+    """main.py already exposes what the V1 commands need, so it needs no change."""
+    from apps.api.oday_api.main import create_app
+
+    state = create_app().state
+    assert state.feature_flag_registry is not None
+    assert state.persistence_bundle.feature_flag_registry is state.feature_flag_registry
+    assert state.job_queue is not None
+
+
+# --- The inbox and the detail offer exactly the retry the command accepts ------
+#
+# ``retryAvailable`` is a read of the rule inside ``retry_intake``. Each case is
+# synthetic; the worker, queue and both routes are the production ones.
+
+STAGES = ["SUBMITTED", "CHECKING_IDENTITY", "CHECKING_SOURCE_POLICY", "RETRIEVING", "PARSING", "MATCHING",
+          "FAILED", "READY", "NEEDS_REVIEW", "AWAITING_ASSISTED_ENTRY", "QUARANTINED", "CANCELLED"]
+
+
+def _offers(client, intake_id, **headers):
+    """What the inbox row and the detail say about retrying one case."""
+    headers = {**_headers(), **headers}
+    inbox = client.get(f"{BASE}/intake", headers=headers)
+    detail = client.get(f"{BASE}/intake/{intake_id}", headers=headers)
+    assert inbox.status_code == detail.status_code == 200, (inbox.text, detail.text)
+    (row,) = [item for item in inbox.json()["items"] if item["id"] == intake_id]
+    return row.get("retryAvailable", "absent"), detail.json().get("retryAvailable", "absent")
+
+
+def _set_job_status(bundle, job_id, status):
+    bundle.engine.execute("UPDATE durable_jobs SET status = ? WHERE job_id = ?", (status.value, job_id))
+
+
+@live
+@pytest.mark.parametrize("stage", STAGES[:6])
+def test_stopped_case_is_offered_for_retry_and_reads_back_requeued(bridge_database, monkeypatch, stage):
+    from tests.integration.test_operator_intake_job_access_postgresql import _stopped_submission
+
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        record = _stopped_submission(bundle, monkeypatch, stage=stage)
+        client, intake_id = _client(monkeypatch, bundle), record["id"]
+        # The source is still cut over: nothing is offered, and the command still refuses by itself.
+        offered = _offers(client, intake_id)
+        print(stage, "offered while cut over", offered)
+        assert offered == (False, False)
+        before = _business_rows(bundle.engine)
+        refused = _command(client, "retry", intake_id)
+        assert refused.status_code == 409 and refused.json()["detail"].startswith(RETIRED), refused.text
+        assert _business_rows(bundle.engine) == before
+
+        _store_flag(bundle.feature_flag_registry, source="synthetic.other-source")
+        assert _offers(client, intake_id) == (True, True)
+        accepted = _command(client, "retry", intake_id)
+        assert accepted.status_code == 200, accepted.text
+        assert accepted.json()["stage"] == "SUBMITTED"
+        job = bundle.job_queue.get(record["jobId"])
+        assert job.status == JobStatus.QUEUED
+        detail = client.get(f"{BASE}/intake/{intake_id}", headers=_headers()).json()
+        assert (detail["stage"], detail["version"]) == ("SUBMITTED", accepted.json()["version"])
+        assert _offers(client, intake_id) == (False, False)
+
+        # Pressing again after a lost response returns the receipt; a new press finds a queued job.
+        assert _command(client, "retry", intake_id).json() == accepted.json()
+        assert bundle.job_queue.get(record["jobId"]).to_dict() == job.to_dict()
+        again = _command(client, "retry", intake_id, key="synthetic-second-press")
+        assert again.status_code == 409, again.text
+        assert bundle.job_queue.get(record["jobId"]).to_dict() == job.to_dict()
+    finally:
+        bundle.engine.close()
+
+
+@live
+@pytest.mark.parametrize("failure", ["unrecorded", "retryable", "final"])
+def test_offered_retry_is_the_one_the_command_accepts(bridge_database, monkeypatch, failure):
+    """Every stage and job status is asked twice: what the readers say, then what the command does."""
+    from tests.integration.test_operator_intake_job_access_postgresql import _edit_case
+
+    recorded = {"unrecorded": None, "retryable": {"code": "SYNTHETIC", "retryable": True},
+                "final": {"code": "SYNTHETIC", "retryable": False}}[failure]
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        _synthetic_approved_policy(monkeypatch)
+        record = _seed_historical_submission(bundle, "https://example.invalid/parity", linked_job=True)
+        client, intake_id, job_id = _client(monkeypatch, bundle), record["id"], record["jobId"]
+        disagreements, accepted = [], set()
+        for stage in STAGES:
+            for status in JobStatus:
+                _edit_case(bundle, intake_id, state=stage, presentation={"failure": recorded})
+                _set_job_status(bundle, job_id, status)
+                offered = _offers(client, intake_id)
+                answer = _command(client, "retry", intake_id, key=f"synthetic-parity-{stage}-{status.value}")
+                assert answer.status_code in {200, 409}, answer.text
+                if answer.status_code == 200:
+                    accepted.add((stage, status))
+                if offered != ((answer.status_code == 200),) * 2:
+                    disagreements.append((stage, status.value, offered, answer.status_code))
+        print(failure, "accepted", sorted((stage, status.value) for stage, status in accepted))
+        assert not disagreements
+        # A queued, running, finished or cancelled job is never accepted; an unfinished stage needs FAILED.
+        assert {status for _, status in accepted} <= {JobStatus.FAILED, JobStatus.PARTIAL}
+        assert {status for stage, status in accepted if stage in STAGES[:6]} <= {JobStatus.FAILED}
+        assert bool(accepted) == (failure != "final")
+    finally:
+        bundle.engine.close()
+
+
+@live
+@pytest.mark.parametrize("fault", ["missing", "foreign-intake", "foreign-tenant", "unlinked", "unreadable"])
+def test_case_whose_job_cannot_be_read_is_never_offered(bridge_database, monkeypatch, fault):
+    from tests.integration.test_operator_intake_job_access_postgresql import _edit_case
+
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        _synthetic_approved_policy(monkeypatch)
+        record = _seed_historical_submission(bundle, "https://example.invalid/unreadable", linked_job=True)
+        intake_id, job_id = record["id"], record["jobId"]
+        _edit_case(bundle, intake_id, state="FAILED", presentation={
+            "failure": {"code": "SYNTHETIC", "retryable": True}})
+        _set_job_status(bundle, job_id, JobStatus.FAILED)
+        assert _offers(_client(monkeypatch, bundle), intake_id) == (True, True)
+        if fault == "missing":
+            bundle.engine.execute("DELETE FROM durable_jobs WHERE job_id = ?", (job_id,))
+        elif fault == "unlinked":
+            _edit_case(bundle, intake_id, presentation={"jobId": None}, job_id=None)
+        elif fault == "unreadable":
+            bundle.engine.execute("ALTER TABLE durable_jobs RENAME TO synthetic_queue_outage")
+        else:
+            name = "intake_id" if fault == "foreign-intake" else "tenant_id"
+            payload = {**bundle.job_queue.get(job_id).payload, name: OTHER_TENANT}
+            bundle.engine.execute("UPDATE durable_jobs SET payload_json = ? WHERE job_id = ?", (json.dumps(payload), job_id))
+        offered = _offers(_client(monkeypatch, bundle), intake_id)
+        print(fault, offered)
+        # An outage says "unknown"; every other fault is a refusal the command gives too.
+        assert offered == ((None, None) if fault == "unreadable" else (False, False))
+    finally:
+        bundle.engine.close()
+
+
+@live
+@pytest.mark.parametrize("who,headers", [
+    ("manager", {}),
+    ("owner", {"x-roles": "expansion_user", "x-operator-role": "expansion-staff"}),
+    # The matrix would admit this role, but the command's write guard does not.
+    ("reviewer-without-write", {"x-roles": "site_reviewer"}),
+    ("steward", {"x-roles": "data_owner", "x-operator-role": "data-steward"}),
+    ("auditor", {"x-roles": "auditor", "x-operator-role": "pm-audit"}),
+    ("privacy", {"x-roles": "finance_legal", "x-operator-role": "privacy-officer"}),
+])
+def test_retry_is_offered_only_to_a_caller_the_command_admits(bridge_database, monkeypatch, who, headers):
+    from tests.integration.test_operator_intake_job_access_postgresql import _edit_case
+
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        _synthetic_approved_policy(monkeypatch)
+        record = _seed_historical_submission(bundle, "https://example.invalid/roles", linked_job=True)
+        _edit_case(bundle, record["id"], state="FAILED")
+        _set_job_status(bundle, record["jobId"], JobStatus.FAILED)
+        client, headers = _client(monkeypatch, bundle), {**_headers(), **headers}
+        read = client.get(f"{BASE}/intake/{record['id']}", headers=headers)
+        if read.status_code == 200:
+            seen = _access_events(bundle)
+            offered = _offers(client, record["id"], **headers)
+            # Asking whether the caller could retry is not an attempt: the two reads leave
+            # the four view records they left before, and nothing about a retry.
+            assert [(event.outcome, event.action) for event in _access_events(bundle, seen)] == [("allow", "view")] * 4
+        else:
+            offered = None
+        answer = client.post(f"{BASE}/intake/{record['id']}/retry", json={}, headers=headers)
+        print(who, read.status_code, offered, answer.status_code, answer.text[:120])
+        assert answer.status_code in {200, 403}, answer.text
+        if offered is not None:
+            assert offered == ((answer.status_code == 200),) * 2
+        assert (who in {"manager", "owner"}) <= (offered == (True, True))
+        assert offered is not None or who not in {"manager", "owner", "auditor"}
+    finally:
+        bundle.engine.close()
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _default_app_is_built():
+    """Importing the API builds its local app, which a test that has already selected PostgreSQL would refuse."""
+    import apps.api.oday_api.main  # noqa: F401
+
+
+def _cases(bundle, monkeypatch, **cases):
+    """Seed one linked case per name from ``state``, ``status``, ``failure``, ``source`` and presentation."""
+    from tests.integration.test_operator_intake_job_access_postgresql import _edit_case
+
+    _synthetic_approved_policy(monkeypatch)
+    records = {}
+    for name, facts in cases.items():
+        facts = {"state": "FAILED", "status": JobStatus.FAILED, "failure": None, "source": INTAKE_SOURCE, **facts}
+        record = records[name] = _seed_historical_submission(
+            bundle, f"https://example.invalid/{name}", key=f"synthetic-{name}", linked_job=True)
+        _edit_case(bundle, record["id"], state=facts["state"], source_id=facts["source"], presentation={
+            "failure": facts["failure"], **facts.get("presentation", {})})
+        _set_job_status(bundle, record["jobId"], facts["status"])
+    return records
+
+
+def _filtered(client, records, retryable, **headers):
+    """The names a filter lists, its total, and what each listed row says about retrying."""
+    answer = client.get(f"{BASE}/intake", headers={**_headers(), **headers},
+                        params={"pageSize": 100, **({} if retryable is None else {"retryable": retryable})})
+    assert answer.status_code == 200, answer.text
+    names = {record["id"]: name for name, record in records.items()}
+    items = {names[item["id"]]: item["retryAvailable"] for item in answer.json()["items"]}
+    assert answer.json()["total"] == len(items)
+    return items
+
+
+AGAIN = {"code": "SYNTHETIC", "nextAction": "Synthetic next action", "retryable": True}
+FINAL = {**AGAIN, "retryable": False}
+
+
+@live
+@pytest.mark.parametrize("fault", ["missing", "corrupt", "uninitialized", "rejected"])
+def test_retry_is_unknown_while_the_cutover_flag_cannot_be_read(bridge_database, monkeypatch, fault):
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        records = _cases(bundle, monkeypatch, stopped={"state": "PARSING"}, failed={"failure": AGAIN})
+        client = _client(monkeypatch, bundle, feature_flags=None if fault == "missing" else bundle.feature_flag_registry)
+        if fault == "rejected":
+            original = bundle.feature_flag_registry.store.get_versioned
+            monkeypatch.setattr(bundle.feature_flag_registry.store, "get_versioned", lambda collection, *a, **k: (
+                bundle.engine.query_one("SELECT 1 / 0") if collection == COLLECTION else original(collection, *a, **k)))
+        else:
+            _break_flag_owner(bundle, fault)
+        before = _business_rows(bundle.engine)
+        for name, record in records.items():
+            offered = _offers(client, record["id"])
+            print(fault, name, offered)
+            assert offered == (None, None)
+            refused = _command(client, "retry", record["id"])
+            assert refused.status_code == 503, refused.text
+        # An unknown answer belongs to neither side of the filter.
+        assert (_filtered(client, records, True), _filtered(client, records, False)) == ({}, {})
+        assert _business_rows(bundle.engine) == before
+    finally:
+        bundle.engine.close()
+
+
+@live
+@pytest.mark.parametrize("change,status,detail", [("cut-over", 409, RETIRED), ("unreadable", 503, UNAVAILABLE)])
+def test_command_still_refuses_when_the_cutover_changes_after_the_read(
+    bridge_database, monkeypatch, change, status, detail,
+):
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        record = _cases(bundle, monkeypatch, failed={"failure": AGAIN})["failed"]
+        client = _client(monkeypatch, bundle)
+        assert _offers(client, record["id"]) == (True, True)
+        if change == "cut-over":
+            _store_flag(bundle.feature_flag_registry)
+        else:
+            _break_flag_owner(bundle, "corrupt")
+        before = _business_rows(bundle.engine)
+        refused = _command(client, "retry", record["id"])
+        print(change, refused.status_code, refused.text)
+        assert refused.status_code == status and refused.json()["detail"].startswith(detail), refused.text
+        assert _business_rows(bundle.engine) == before
+        assert _offers(client, record["id"]) == ((False, False) if change == "cut-over" else (None, None))
+    finally:
+        bundle.engine.close()
+
+
+@live
+def test_retry_filter_uses_the_same_answer_as_the_rows(bridge_database, monkeypatch):
+    bundle = _bundle(bridge_database, monkeypatch)
+    moved = "synthetic.moved-source"
+    try:
+        records = _cases(
+            bundle, monkeypatch,
+            failed={"failure": AGAIN}, stopped={"state": "PARSING"},
+            reviewed={"state": "NEEDS_REVIEW", "failure": AGAIN}, ready={"state": "READY", "failure": AGAIN},
+            # Failed, and the command would refuse each of these now.
+            final={"failure": FINAL}, moved={"failure": AGAIN, "source": moved},
+            moved_unrecorded={"state": "PARSING", "source": moved},
+            requeued={"state": "SUBMITTED", "status": JobStatus.QUEUED, "failure": AGAIN},
+            # Nothing failed here, so neither side may list them.
+            running={"state": "PARSING", "status": JobStatus.RUNNING},
+            normal={"state": "NEEDS_REVIEW", "status": JobStatus.SUCCEEDED},
+            finished={"state": "READY", "status": JobStatus.SUCCEEDED},
+            # A row whose retry succeeded before the worker cleared the earlier failure.
+            recovered={"state": "READY", "status": JobStatus.SUCCEEDED, "failure": AGAIN},
+        )
+        _store_flag(bundle.feature_flag_registry, source=moved)
+        client = _client(monkeypatch, bundle)
+        everything = _filtered(client, records, None)
+        yes, no = _filtered(client, records, True), _filtered(client, records, False)
+        print("retryable", sorted(yes), "not retryable", sorted(no))
+        assert yes == dict.fromkeys(("failed", "stopped", "reviewed", "ready"), True)
+        assert no == dict.fromkeys(("final", "moved", "moved_unrecorded", "requeued"), False)
+        assert everything == {name: name in yes for name in records}
+        # The command agrees with every row; the refused ones are asked first.
+        for name in sorted(records, key=lambda name: everything[name]):
+            answer = _command(client, "retry", records[name]["id"], key=f"synthetic-filter-{name}")
+            assert (answer.status_code == 200) == everything[name], (name, answer.text)
+    finally:
+        bundle.engine.close()
+
+
+@live
+def test_case_with_an_unreadable_job_is_on_neither_side_of_the_retry_filter(bridge_database, monkeypatch):
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        records = _cases(bundle, monkeypatch, failed={"failure": AGAIN}, broken={"failure": AGAIN})
+        bundle.engine.execute("UPDATE durable_jobs SET payload_json = ? WHERE job_id = ?",
+                              (json.dumps("synthetic-not-an-object"), records["broken"]["jobId"]))
+        client = _client(monkeypatch, bundle)
+        assert _filtered(client, records, None) == {"failed": True, "broken": None}
+        assert (_filtered(client, records, True), _filtered(client, records, False)) == ({"failed": True}, {})
+    finally:
+        bundle.engine.close()
+
+
+@live
+def test_retry_filter_does_not_reveal_a_withheld_failure_or_job(bridge_database, monkeypatch):
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        records = _cases(
+            bundle, monkeypatch, seen={"state": "NEEDS_REVIEW", "failure": FINAL},
+            stopped={"state": "PARSING"}, normal={"state": "PARSING", "status": JobStatus.RUNNING},
+            withheld={"state": "NEEDS_REVIEW", "failure": FINAL, "presentation": {"failure_masked": True}},
+            withheld_again={"state": "NEEDS_REVIEW", "failure": AGAIN, "presentation": {"failure_masked": True}},
+        )
+        client = _client(monkeypatch, bundle)
+        assert _filtered(client, records, True) == {"stopped": True}
+        assert _filtered(client, records, False) == {"seen": False}
+        # A reader who may not retry learns only what the rows already show, not that a job stopped.
+        auditor = {"x-roles": "auditor", "x-operator-role": "pm-audit"}
+        assert _filtered(client, records, None, **auditor) == dict.fromkeys(records, False)
+        assert _filtered(client, records, True, **auditor) == {}
+        assert _filtered(client, records, False, **auditor) == {"seen": False}
+    finally:
+        bundle.engine.close()
+
+
+@live
+@pytest.mark.parametrize("recorded", ["complete", "ambiguous"])
+def test_corrected_case_keeps_its_failed_job_and_can_be_retried(bridge_database, monkeypatch, recorded):
+    """READY and NEEDS_REVIEW do coexist with a FAILED job: a person corrected the case the job gave up on."""
+    from modules.external_data.application import assisted_intake
+
+    outcome = "NEW" if recorded == "complete" else "POSSIBLE_MATCH"
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        record = _cases(bundle, monkeypatch, failed={"failure": AGAIN})["failed"]
+        monkeypatch.setattr(assisted_intake, "match_listing", lambda **_: assisted_intake.MatchResult(
+            outcome=outcome, confidence=0.5, target_listing_id=None, signals=(), summary="Synthetic match"))
+        client = _client(monkeypatch, bundle)
+        corrected = _command(client, "correct", record["id"], fields={
+            "address": "Synthetic corrected address", "rent": 10, "areaPing": 12, "floor": "1F", "listingType": "店面",
+            "providerListingId": "synthetic-1"})
+        assert corrected.status_code == 200, corrected.text
+        stage, job = corrected.json()["stage"], bundle.job_queue.get(record["jobId"])
+        offered = _offers(client, record["id"])
+        print(recorded, stage, job.status, offered)
+        assert (stage, job.status) == ({"NEW": "READY"}.get(outcome, "NEEDS_REVIEW"), JobStatus.FAILED)
+        assert offered == (True, True)
+        accepted = _command(client, "retry", record["id"])
+        assert accepted.status_code == 200 and accepted.json()["stage"] == "SUBMITTED", accepted.text
+        assert _offers(client, record["id"]) == (False, False)
+    finally:
+        bundle.engine.close()
+
+
+# --- What a retry does with a person's correction, through the real command and worker ----
+
+HUMAN = {"address": "新北市新莊區人工路 9 號 1F"}
+SOURCE_PAGE = {"source_listing_id": "synthetic-1", "address_raw": "新北市新莊區來源路 30 號 1F", "rent_amount": 45000,
+               "area_ping": 16.0, "floor": "1F", "listing_type": "店面", "confidence": 0.92}
+
+
+def _synthetic_source(monkeypatch):
+    """A source whose ``answer`` is a page or an outage code. Parsing and matching stay real."""
+    from apps.worker.assisted_listing_intake import worker
+    from modules.external_data.application import assisted_intake, source_snapshots
+    from modules.external_data.security import assisted_listing_retrieval
+
+    source = SimpleNamespace(answer="FIRST-OUTAGE", matched=[], while_matching=None)
+
+    def fetch(*_args, **_kwargs):
+        if isinstance(source.answer, str):
+            return SimpleNamespace(ok=False, failure=assisted_intake.RetrievalFailure(
+                code=source.answer, summary="Synthetic outage", next_action="Synthetic next action", retryable=True))
+        return SimpleNamespace(ok=True, body=json.dumps(source.answer).encode())
+
+    match = assisted_intake.match_listing
+
+    def matching(**facts):
+        source.matched.append(facts["values"])
+        meanwhile, source.while_matching = source.while_matching, None
+        if meanwhile is not None:
+            meanwhile()
+        return match(**facts)
+
+    _synthetic_approved_policy(monkeypatch)
+    monkeypatch.setattr(assisted_intake, "match_listing", matching)
+    monkeypatch.setattr(source_snapshots, "build_source_snapshot_service",
+                        lambda *_: SimpleNamespace(create_snapshot=lambda **_: "synthetic-snapshot"))
+    monkeypatch.setattr(assisted_listing_retrieval, "RetrievalSecurityGate", lambda **_: SimpleNamespace(fetch=fetch))
+    monkeypatch.setattr(worker, "time", SimpleNamespace(monotonic=monotonic, sleep=lambda _: None))
+    return source
+
+
+def _failed_then_corrected(bundle, source, client, **fields):
+    """The real worker gives up on the source, and a person then enters what they know."""
+    record = _seed_historical_submission(bundle, "https://example.invalid/corrected", linked_job=True)
+    _, job = _run_until_settled(bundle, record["jobId"])
+    assert job.status == JobStatus.FAILED
+    corrected = _command(client, "correct", record["id"], fields=fields)
+    assert corrected.status_code == 200, corrected.text
+    assert corrected.json()["failure"]["code"] == "FIRST-OUTAGE"
+    source.matched.clear()
+    return record
+
+
+def _case(client, intake_id):
+    answer = client.get(f"{BASE}/intake/{intake_id}", headers=_headers())
+    assert answer.status_code == 200, answer.text
+    return answer.json()
+
+
+def _corrections(case):
+    return {name: (cell["correctedValue"], cell["correctionReason"])
+            for name, cell in case["parsedFields"].items() if cell.get("correctedValue") is not None}
+
+
+def _by_hand(fields):
+    return {name: (value, "Synthetic governed reason") for name, value in fields.items()}
+
+
+@live
+@pytest.mark.parametrize("page,fields,stage", [
+    (SOURCE_PAGE, HUMAN, "READY"),
+    # The page still lacks the rent, so the case waits for a person instead of being matched.
+    ({**SOURCE_PAGE, "rent_amount": None}, HUMAN, "AWAITING_ASSISTED_ENTRY"),
+    # Only the correction completes the required fields.
+    ({**SOURCE_PAGE, "rent_amount": None}, {**HUMAN, "rent": 47000}, "READY"),
+    # The page has no such field at all, so the parser returns no cell for it.
+    (SOURCE_PAGE, {**HUMAN, "propertyId": "synthetic-property"}, "READY"),
+], ids=["complete", "missing", "completed-by-hand", "not-on-the-page"])
+def test_retry_keeps_the_correction_and_clears_the_settled_failure(bridge_database, monkeypatch, page, fields, stage):
+    source, bundle = _synthetic_source(monkeypatch), _bundle(bridge_database, monkeypatch)
+    try:
+        client = _client(monkeypatch, bundle)
+        record = _failed_then_corrected(bundle, source, client, **fields)
+        source.answer = page
+        assert _command(client, "retry", record["id"]).status_code == 200
+        executions, job = _run_until_settled(bundle, record["jobId"])
+        case = _case(client, record["id"])
+        print(executions, job.status, case["stage"], case.get("failure"), _corrections(case), source.matched)
+        assert (executions, job.status) == (1, JobStatus.SUCCEEDED)
+        assert _corrections(case) == _by_hand(fields)
+        # The new page is still shown beside the correction, never instead of it.
+        assert case["parsedFields"]["address"]["sourceValue"] == page["address_raw"]
+        assert (case["stage"], case.get("failure")) == (stage, None)
+        assert [{name: values.get(name) for name in fields} for values in source.matched] == (
+            [fields] if stage == "READY" else [])
+        assert _offers(client, record["id"]) == (False, False)
+        assert _filtered(client, {"case": record}, False) == {}
+    finally:
+        bundle.engine.close()
+
+
+@live
+def test_retry_that_fails_again_keeps_the_latest_failure_and_the_correction(bridge_database, monkeypatch):
+    source, bundle = _synthetic_source(monkeypatch), _bundle(bridge_database, monkeypatch)
+    try:
+        client = _client(monkeypatch, bundle)
+        record = _failed_then_corrected(bundle, source, client, **HUMAN)
+        source.answer = "SECOND-OUTAGE"
+        assert _command(client, "retry", record["id"], key="synthetic-second").status_code == 200
+        # The earlier failure stays until this run has an answer of its own.
+        assert _case(client, record["id"])["failure"]["code"] == "FIRST-OUTAGE"
+        _, job = _run_until_settled(bundle, record["jobId"])
+        case = _case(client, record["id"])
+        print(job.status, case["stage"], case["failure"], _corrections(case))
+        assert (job.status, case["stage"], case["failure"]["code"]) == (JobStatus.FAILED, "FAILED", "SECOND-OUTAGE")
+        assert _corrections(case) == _by_hand(HUMAN)
+        assert _offers(client, record["id"]) == (True, True)
+        assert _filtered(client, {"case": record}, True) == {"case": True}
+
+        source.answer = SOURCE_PAGE
+        accepted = _command(client, "retry", record["id"], key="synthetic-third")
+        assert accepted.status_code == 200, accepted.text
+        _run_until_settled(bundle, record["jobId"])
+        settled = _case(client, record["id"])
+        assert (settled["stage"], settled.get("failure")) == ("READY", None)
+        assert _corrections(settled) == _by_hand(HUMAN)
+        # Pressing again returns the receipt, and a new press finds a job that has succeeded.
+        rows = _business_rows(bundle.engine)
+        assert _command(client, "retry", record["id"], key="synthetic-third").json() == accepted.json()
+        assert _command(client, "retry", record["id"], key="synthetic-fourth").status_code == 409
+        assert _business_rows(bundle.engine)["durable_jobs"] == rows["durable_jobs"]
+        assert _case(client, record["id"]) == settled
+    finally:
+        bundle.engine.close()
+
+
+@live
+@pytest.mark.parametrize("kept_in", ["canonical", "legacy"])
+def test_correction_made_while_the_worker_matches_is_not_overwritten(bridge_database, monkeypatch, kept_in):
+    source, bundle = _synthetic_source(monkeypatch), _bundle(bridge_database, monkeypatch)
+    later = {"address": "新北市新莊區後來路 5 號 1F"}
+    try:
+        client = _client(monkeypatch, bundle)
+        record = _failed_then_corrected(bundle, source, client, **HUMAN)
+        if kept_in == "legacy":
+            _keep_in_legacy_store(bundle, record["id"])
+        assert _command(client, "retry", record["id"]).status_code == 200
+        source.answer, answers = SOURCE_PAGE, []
+        source.while_matching = lambda: answers.append(
+            _command(client, "correct", record["id"], key="synthetic-later", fields=later))
+        executions, job = _run_until_settled(bundle, record["jobId"])
+        case = _case(client, record["id"])
+        print(kept_in, answers[0].status_code, executions, job.status, case["stage"], _corrections(case))
+        assert answers[0].status_code == 200, answers[0].text
+        # The overtaken result is refused; the next delivery reads the later correction.
+        assert (executions, job.status) == (2, JobStatus.SUCCEEDED)
+        assert _corrections(case) == _by_hand(later)
+        assert source.matched[-1]["address"] == later["address"]
+        assert (case["stage"], case.get("failure")) == ("READY", None)
+    finally:
+        bundle.engine.close()
+
+
+def _keep_in_legacy_store(bundle, intake_id):
+    """Move one case to the store that predates the canonical one, which has no version check of its own."""
+    legacy = bundle.operator_intake_repository_for_tenant(TENANT)
+    legacy.save_intake(deepcopy(_snapshot_row(bundle, intake_id)["operator_presentation"]))
+    deleted = bundle.engine.execute("DELETE FROM durable_documents WHERE collection = ? AND doc_id = ?",
+                                    ("operator.assisted_intakes", f"{TENANT}:{intake_id}"))
+    assert deleted.rowcount == 1
+
+
+def _snapshot_row(bundle, intake_id):
+    return workflow._snapshot(bundle)[0][intake_id]
+
+
+@live
+@pytest.mark.parametrize("change,error", [
+    ("cut-over", NonRetryableJobError), ("fence", JobFenceRejectedError), ("tenant", Exception)])
+def test_refused_worker_leaves_the_corrected_case_and_its_failure(bridge_database, monkeypatch, change, error):
+    from apps.worker.assisted_listing_intake.worker import handle_assisted_listing_intake
+
+    source, bundle = _synthetic_source(monkeypatch), _bundle(bridge_database, monkeypatch)
+    try:
+        client = _client(monkeypatch, bundle)
+        record = _failed_then_corrected(bundle, source, client, **HUMAN)
+        assert _command(client, "retry", record["id"]).status_code == 200
+        source.answer = SOURCE_PAGE
+        job = _claim_intake_job(bundle, record["jobId"])
+        before = workflow._snapshot(bundle)
+        if change == "cut-over":
+            source.while_matching = lambda: _store_flag(bundle.feature_flag_registry)
+        elif change == "fence":
+            source.while_matching = lambda: bundle.engine.execute(
+                "UPDATE durable_jobs SET fence_token = fence_token + 1 WHERE job_id = ?", (job.job_id,))
+        else:
+            job = replace(job, payload={**job.payload, "tenant_id": OTHER_TENANT})
+        with pytest.raises(error) as refused:
+            handle_assisted_listing_intake(job, bundle)
+        print(change, type(refused.value).__name__, refused.value)
+        assert workflow._snapshot(bundle) == before
+        case = _snapshot_row(bundle, record["id"])["operator_presentation"]
+        assert _corrections(case) == _by_hand(HUMAN) and case["failure"]["code"] == "FIRST-OUTAGE"
+    finally:
+        bundle.engine.close()
+
+
+def _statements(bundle, monkeypatch):
+    """Every statement this engine sends, in order."""
+    sent = []
+    for name in ("query", "query_one", "execute"):
+        original = getattr(type(bundle.engine), name)
+        monkeypatch.setattr(type(bundle.engine), name, lambda engine, sql, *a, _original=original, **k: (
+            sent.append((sql, a)) or _original(engine, sql, *a, **k)))
+    return sent
+
+
+def _reads(sent):
+    flags = [sql for sql, values in sent if "durable_documents" in sql and COLLECTION in str(values)]
+    return len(flags), len([sql for sql, _ in sent if "durable_jobs" in sql])
+
+
+@live
+def test_inbox_read_count_does_not_grow_with_the_number_of_cases(bridge_database, monkeypatch):
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        client, records, measured = _client(monkeypatch, bundle), {}, {}
+        # Loading the tenant is most of the cost of a read, so each read does it once.
+        loads, load = [], DurableTenantServiceResolver._invoke
+        monkeypatch.setattr(DurableTenantServiceResolver, "_invoke",
+                            lambda self, tenant, method, *a, **k: loads.append(method) or load(self, tenant, method, *a, **k))
+        for size in (2, 8):
+            records.update(_cases(bundle, monkeypatch, **{
+                f"case{index}": {"state": "PARSING", "source": f"synthetic.source-{index % 2}"}
+                for index in range(len(records), size)}))
+            for name, params in {"list": {}, "page": {"pageSize": 1, "page": 2}, "true": {"retryable": True},
+                                 "false": {"retryable": False}}.items():
+                loads.clear()
+                with monkeypatch.context() as patch:
+                    sent = _statements(bundle, patch)
+                    answer = client.get(f"{BASE}/intake", headers=_headers(), params={"pageSize": 100, **params})
+                assert answer.status_code == 200, answer.text
+                assert answer.json()["total"] == (0 if name == "false" else size)
+                assert all(item["retryAvailable"] is True for item in answer.json()["items"])
+                assert len(loads) == 1, loads
+                measured[size, name] = _reads(sent)
+        print("cases, request -> (flag reads, job reads)", measured)
+        for name in ("list", "page", "true", "false"):
+            assert measured[8, name] == measured[2, name]
+        # One read per source, and one for every linked job together.
+        assert measured[8, "list"] == measured[8, "true"] == (2, 1) and measured[8, "page"] == (1, 1)
+    finally:
+        bundle.engine.close()
+
+
+@live
+def test_retry_reads_never_wait_on_or_block_a_flag_change(bridge_database, monkeypatch):
+    bundle, admin = _bundle(bridge_database, monkeypatch), _bundle(bridge_database, monkeypatch)
+    try:
+        record = _cases(bundle, monkeypatch, failed={"failure": AGAIN})["failed"]
+        client = _client(monkeypatch, bundle)
+        with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=1) as pool:
+            sent = _statements(bundle, patch)
+            with admin.engine.transaction():
+                _store_flag(admin.feature_flag_registry)  # Holds the flag row, uncommitted.
+                during = pool.submit(_offers, client, record["id"]).result(timeout=20)
+        assert during == (True, True)
+        flag_reads = [sql for sql, values in sent if COLLECTION in str(values)]
+        assert flag_reads and not any(lock in sql for sql in flag_reads for lock in ("FOR SHARE", "FOR UPDATE"))
+        assert _offers(client, record["id"]) == (False, False)
+    finally:
+        bundle.engine.close()
+        admin.engine.close()
+
+
+# --- A retained V1 refusal is recorded once, after its transaction has ended ----
+
+def _as_caller(monkeypatch, **changes):
+    """Send the prepared command as a caller with other headers; its setup already ran."""
+    from tests.integration import test_operator_intake_promotion_postgresql as promotion
+
+    v1_headers, plain, reviewer = _v1_headers, promotion._headers, promotion._reviewer_headers
+    monkeypatch.setitem(globals(), "_v1_headers", lambda *args: {**v1_headers(*args), **changes})
+    monkeypatch.setattr(promotion, "_headers", lambda *args, **kwargs: {**plain(*args, **kwargs), **changes})
+    monkeypatch.setattr(promotion, "_reviewer_headers", lambda *args: {**reviewer(*args), **changes})
+
+
+def _only_intake(bundle):
+    store = bundle.assisted_intake_store
+    store.refresh(TENANT)
+    (intake_id,) = store.intakes
+    return intake_id
+
+
+@live
+@pytest.mark.parametrize("cause,changes,reason", [
+    ("scope", {"x-heat-zone-ids": "synthetic-other-zone"}, "SCOPE_DENIED"),
+    ("role", {"x-roles": "pricing_manager", "x-operator-role": "none"}, "ROLE_DENIED"),
+])
+@pytest.mark.parametrize("command", V1_COMMANDS)
+def test_retained_v1_refusal_is_recorded_once_after_the_rollback(
+    bridge_database, monkeypatch, command, cause, changes, reason,
+):
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        audit_log = ObservesDenials(bundle.engine)
+        send = _v1_command(bridge_database, bundle, _v1_client(bundle, audit_log=audit_log), monkeypatch, command)
+        intake_id = _only_intake(bundle)
+        with monkeypatch.context() as patch:
+            _as_caller(patch, **changes)
+            before, seen = _business_rows(bundle.engine), _access_events(bundle)
+            refused = send()
+            events = _access_events(bundle, seen)
+            print(command, cause, refused.status_code, refused.text,
+                  [(event.outcome, event.action, event.resource, event.metadata["reason"]) for event in events])
+            assert (refused.status_code, refused.json()["detail"]) == (403, reason)
+            (denial,) = events
+            assert (denial.outcome, denial.action, denial.resource) == ("deny", "update", f"intake/{intake_id}")
+            assert denial.metadata["reason"] == reason and denial.metadata["tenant_id"] == TENANT
+            assert audit_log.open_transactions == [False] and bundle.audit_log.verify_chain().ok
+            assert _business_rows(bundle.engine) == before
+        # The refusal reserved nothing: the admitted caller's command still runs, and replays, once.
+        accepted = send()
+        assert accepted.status_code < 300, accepted.text
+        changed = _business_rows(bundle.engine)
+        assert send().json() == accepted.json()
+        assert _business_rows(bundle.engine) == changed
+        assert [event.outcome for event in _access_events(bundle, seen)].count("deny") == 1
+        assert {event.resource for event in _access_events(bundle, seen)} == {f"intake/{intake_id}"}
+    finally:
+        bundle.engine.close()
+
+
+@live
+@pytest.mark.parametrize("roles,outcome", [("site_reviewer", "allow"), ("pricing_manager", "deny")])
+def test_retained_job_receipt_access_survives_its_read_transaction(bridge_database, monkeypatch, roles, outcome):
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        audit_log = ObservesDenials(bundle.engine)
+        client = _v1_client(bundle, audit_log=audit_log)
+        _v1_command(bridge_database, bundle, client, monkeypatch, "retry-job")
+        (job_id,) = bundle.assisted_intake_store.jobs
+        before, seen = _business_rows(bundle.engine), _access_events(bundle)
+        answer = client.get(f"/api/v1/jobs/{job_id}/receipt", headers={**_headers(), "x-roles": roles})
+        assert answer.status_code == (200 if outcome == "allow" else 403), answer.text
+        events = _access_events(bundle, seen)
+        print(roles, answer.status_code, [(event.outcome, event.resource) for event in events])
+        assert [(event.outcome, event.action, event.resource) for event in events] == [
+            (outcome, "view", f"intake/{_only_intake(bundle)}")]
+        assert audit_log.open_transactions == ([False] if outcome == "deny" else [])
+        assert _business_rows(bundle.engine) == before
+    finally:
+        bundle.engine.close()
+
+
+@live
+@pytest.mark.parametrize("command", ["quarantine", "claim", "retry-job", "review-promotion"])
+def test_retained_v1_refusal_and_flag_change_finish_when_they_interleave(bridge_database, monkeypatch, command):
+    """A flag change holding its row needs the audit chain; the refused command must hold neither when it writes."""
+    bundle, admin = _bundle(bridge_database, monkeypatch), _bundle(bridge_database, monkeypatch)
+    reached, changed = Event(), Event()
+
+    class WaitsForTheFlagChange(DurableAuditLog):
+        def record(self, event):
+            if event.outcome == "deny" and not reached.is_set():
+                reached.set()
+                assert changed.wait(20), "The flag change waited on the refused command"
+            return super().record(event)
+
+    try:
+        client = _v1_client(bundle, audit_log=WaitsForTheFlagChange(bundle.engine))
+        send = _v1_command(bridge_database, bundle, client, monkeypatch, command)
+        _store_flag(bundle.feature_flag_registry, source="synthetic.other-source")
+        seen = _access_events(bundle)
+        _as_caller(monkeypatch, **{"x-roles": "pricing_manager", "x-operator-role": "none"})
+        with ThreadPoolExecutor(1) as pool:
+            pending = pool.submit(send)
+            assert reached.wait(20), "The refusal was not recorded"
+            _disable(SimpleNamespace(registry=admin.feature_flag_registry, audit_log=admin.audit_log,
+                                     job_queue=admin.job_queue))
+            changed.set()
+            refused = pending.result(timeout=30)
+        assert refused.status_code == 403, refused.text
+        assert [event.outcome for event in _access_events(bundle, seen)] == ["deny"]
+        assert not bundle.feature_flag_registry.read_versioned()[0][KEY].enabled
+    finally:
+        changed.set()
+        bundle.engine.close()
+        admin.engine.close()

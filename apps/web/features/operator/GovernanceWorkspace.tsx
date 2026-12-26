@@ -596,11 +596,7 @@ export function GovernanceWorkspace({
         by: pkg.by,
       })),
     );
-    setSelectedApprovalId((current) =>
-      viewStateRef.current?.approvalId ?? (apiApprovals.some((approval) => approval.id === current)
-        ? current
-        : apiApprovals[0]?.id ?? ""),
-    );
+    setSelectedApprovalId((current) => approvalIdAfterRefresh(current, apiApprovals, viewStateRef.current?.approvalId));
     setApiActive(true);
     if (inspection === "seed") {
       setApiLoadState(fixturesAllowed ? "fixture" : "seed");
@@ -625,11 +621,7 @@ export function GovernanceWorkspace({
     externalApprovalsSeen.current = externalApprovalsSeen.current || Boolean(approvals);
     const nextApprovals = approvals ?? [];
     setLocalApprovals(nextApprovals);
-    setSelectedApprovalId((current) =>
-      viewStateRef.current?.approvalId ?? (nextApprovals.some((approval) => approval.id === current)
-        ? current
-        : nextApprovals[0]?.id ?? ""),
-    );
+    setSelectedApprovalId((current) => approvalIdAfterRefresh(current, nextApprovals, viewStateRef.current?.approvalId));
   }, [approvals, apiActive]);
 
   useEffect(() => {
@@ -681,13 +673,21 @@ export function GovernanceWorkspace({
     setReasonEntry({ approvalId:selectedApproval?.id ?? "", value });
   }
 
+  // The URL state is applied when it changes, not when the rows behind it are
+  // read again: a refresh must leave the user's own view alone. A change that
+  // arrives during a decision stays unapplied until the decision settles.
+  const viewStateKey = viewState
+    ? JSON.stringify([viewState.tab, viewState.approvalId, viewState.evidenceId, viewState.auditCategory])
+    : null;
+  const appliedViewStateKey = useRef<string | null>(null);
   useEffect(() => {
-    if (!viewState || decisionRunning) return;
+    if (!viewState || decisionRunning || appliedViewStateKey.current === viewStateKey) return;
+    appliedViewStateKey.current = viewStateKey;
     setActiveTab(viewState.tab);
     setSelectedApprovalId(viewState.approvalId ?? localApprovals[0]?.id ?? "");
     setSelectedEvidenceId(viewState.evidenceId ?? "");
     setAuditCategory(viewState.auditCategory);
-  }, [viewState?.tab, viewState?.approvalId, viewState?.evidenceId, viewState?.auditCategory, decisionRunning, localApprovals]);
+  }, [viewStateKey, decisionRunning]);
 
   useEffect(() => { setReasonError(""); setLastAction(""); }, [selectedApproval?.id]);
 
@@ -1285,7 +1285,7 @@ export function GovernanceWorkspace({
                     {approvalStatusLabel(selectedApproval.status)}
                   </span>
                 </div>
-                <h3 className={styles.detailTitle}>{selectedApproval.title}</h3>
+                <h2 className={styles.detailTitle}>{selectedApproval.title}</h2>
 
                 <dl className={styles.detailMeta}>
                   <div>
@@ -1303,7 +1303,7 @@ export function GovernanceWorkspace({
                 </dl>
 
                 <section className={styles.evidenceBlock} aria-label="隨附證據">
-                  <h4>隨附證據</h4>
+                  <h3>隨附證據</h3>
                   <div className={styles.evidenceChips}>
                     {(selectedApproval.evidence ?? []).map((evidence) => (
                         <button
@@ -1440,7 +1440,7 @@ export function GovernanceWorkspace({
         <section className={styles.logSection} aria-label="Decision Log">
           <div className={styles.viewHeader}>
             <div>
-              <h3>Decision Log</h3>
+              <h2>Decision Log</h2>
               <p>系統建議、最終決策與採用證據的不可分割紀錄</p>
             </div>
             <span>{localDecisions.length} 筆</span>
@@ -1492,7 +1492,7 @@ export function GovernanceWorkspace({
         <section className={styles.logSection} aria-label="Audit Trail">
           <div className={styles.viewHeader}>
             <div>
-              <h3>Audit Trail</h3>
+              <h2>Audit Trail</h2>
               <p>依時間追蹤 actor、事件、實體與 correlation ID</p>
             </div>
             <span>{filteredAuditRows.length} 筆</span>
@@ -1747,7 +1747,7 @@ export function GovernanceWorkspace({
 
       {activeTab === "userManagement" ? (
         <section aria-label="User and Role Management">
-          <UserRoleManagementController currentRoleId={roleId ?? role} />
+          <UserRoleManagementController currentRoleId={roleId ?? role} headingLevel={2} />
         </section>
       ) : null}
 
@@ -1755,7 +1755,7 @@ export function GovernanceWorkspace({
         <section className={styles.statusSection} aria-label="System status board">
           <div className={styles.viewHeader}>
             <div>
-              <h3>系統狀態</h3>
+              <h2>系統狀態</h2>
               <p>Data Quality、模型、Connector、SLA、角色權限與 Runbook</p>
             </div>
             <span>
@@ -2128,6 +2128,12 @@ function moduleClass(value: unknown) {
           ? styles.moduleStore
           : styles.moduleGovern;
   return `${styles.moduleBadge} ${tone}`;
+}
+
+/** A still-present selection wins; a requested record that is out of scope is never replaced by another one. */
+function approvalIdAfterRefresh(current: string, approvals: GovernanceApproval[], requested?: string | null) {
+  if (approvals.some((approval) => approval.id === current)) return current;
+  return requested ?? approvals[0]?.id ?? "";
 }
 
 function auditCategoryLabel(value: unknown) {

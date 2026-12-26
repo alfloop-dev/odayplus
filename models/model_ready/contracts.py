@@ -121,6 +121,8 @@ class ModelSpec:
             "feature_snapshot_time",
             "prediction_origin_time",
             "source_snapshot_ids",
+            "data_quality_score",
+            "confidence",
             "is_training_eligible",
         )
         optional_event = (self.event_column,) if self.event_column else ()
@@ -167,7 +169,9 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         key="forecastops",
         model_name=PRODUCTION_MODEL_CONTRACTS["forecastops"].model_name or "",
         relation="model_ready.forecast_training_view",
-        expected_view_version=FORECASTOPS_FEATURE_SCHEMA_ID,
+        # Installed SQL contract, versioned apart from the model feature schema:
+        # v3 reports unmeasured confidence as NULL; the features did not change.
+        expected_view_version="forecast-training-view-v3",
         kind=ModelKind.REGRESSION,
         algorithm="lightgbm_regressor",
         label_name=FORECASTOPS_LABEL_NAME,
@@ -237,7 +241,8 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         key="listing_property_avm",
         model_name="listing_property_avm",
         relation="model_ready.listing_property_valuation_view",
-        expected_view_version="listing-property-valuation-view-v1",
+        # v2 reports unmeasured quality/confidence as NULL; features unchanged.
+        expected_view_version="listing-property-valuation-view-v2",
         kind=ModelKind.REGRESSION,
         algorithm="lightgbm_quantile",
         label_name="realized_transaction_price",

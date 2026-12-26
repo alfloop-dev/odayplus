@@ -36,7 +36,37 @@ from modules.opsboard.application.network_scoring import (
     NetworkScoringRuntimeUnavailable,
     NetworkScoringService,
 )
-from shared.auth import Role
+from shared.auth import Action, Role
+from shared.auth.rbac import rbac_allows
+from shared.observability import StructuredLogger
+
+_LOGGER = StructuredLogger("oday-api")
+
+
+def runtime_unavailable_http_error(
+    exc: NetworkScoringRuntimeUnavailable, request: Request, *, route: str
+) -> HTTPException:
+    """Log why scoring is unavailable, then build the 503 the caller raises.
+
+    Only ``exc.code`` is logged: the message can carry underlying exception
+    text (``SITESCORE_FEATURE_CONTRACT_INCOMPLETE``).
+    """
+    try:
+        _LOGGER.warning(
+            "network_scoring_unavailable",
+            correlation_id=getattr(request.state, "correlation_id", None) or "unknown",
+            resource="network-scoring",
+            action=route,
+            result="error",
+            error_code=exc.code,
+        )
+    except Exception:
+        # A failing log sink must not turn the 503 into a 500.
+        pass
+    return HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail=exc.to_detail(),
+    )
 
 
 def execution_http_error(exc: Exception) -> HTTPException:
@@ -135,12 +165,14 @@ def create_network_scoring_sub_router(
                     principal=principal,
                     scope_snapshot=(read_scope_snapshot_fn(request) if read_scope_snapshot_fn else {}),
                 )
-            return resolve_service(request, service, service_resolver).snapshot(**kwargs)
+            snapshot = resolve_service(request, service, service_resolver).snapshot(**kwargs)
+            # Advisory projection of the write guard's own RBAC grant, so the
+            # console can stay read-only. Every POST still checks the guard.
+            return {**snapshot, "commandPermissions": {
+                "execute": rbac_allows(principal, "sitescore", Action.EXECUTE),
+            }}
         except NetworkScoringRuntimeUnavailable as exc:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=exc.to_detail(),
-            ) from exc
+            raise runtime_unavailable_http_error(exc, request, route="get_network_scoring") from exc
 
     @router.post(
         "/reset",
@@ -205,10 +237,7 @@ def create_network_scoring_sub_router(
                 detail={"message": str(exc), "missing": exc.missing},
             ) from exc
         except NetworkScoringRuntimeUnavailable as exc:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=exc.to_detail(),
-            ) from exc
+            raise runtime_unavailable_http_error(exc, request, route="score_candidate") from exc
 
     def execution_owner(request: Request):
         owner = execution_service if execution_service is not None else (service._execution_service if service_resolver is None else None)
@@ -276,10 +305,7 @@ def create_network_scoring_sub_router(
         except NetworkScoringNotFound as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
         except NetworkScoringRuntimeUnavailable as exc:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=exc.to_detail(),
-            ) from exc
+            raise runtime_unavailable_http_error(exc, request, route="score_batch") from exc
 
     @router.post("/compare", dependencies=[Depends(require_write_permission_fn)])
     def set_compare(
@@ -297,10 +323,7 @@ def create_network_scoring_sub_router(
         except NetworkScoringNotFound as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
         except NetworkScoringRuntimeUnavailable as exc:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=exc.to_detail(),
-            ) from exc
+            raise runtime_unavailable_http_error(exc, request, route="set_compare") from exc
 
     return router
 

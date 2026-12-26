@@ -320,7 +320,7 @@ export function GrowthWorkspace({
         data-source={vm.dataSource}
       >
         <header className={g.header}>
-          <div className={g.headerTitle}>營收成長</div>
+          <h1 className={g.headerTitle}>營收成長</h1>
           <div className={g.headerSub}>
             機會 → 草稿 → 核准 → 執行 → 觀察 → 成效，含分群、PriceOps 與衝突檢查
           </div>
@@ -380,7 +380,7 @@ export function GrowthWorkspace({
           />
         ) : activeTab === "priceops" && sectionFailures.recommendations ? (
           <section aria-label="PriceOps recommendations" data-screen-label="Growth PriceOps" data-testid="growth-section-recommendations-unavailable">
-            <OperatorDataUnavailableGate failure={sectionFailures.recommendations} onRetry={retryGrowthLoad} status="error" />
+            <OperatorDataUnavailableGate failure={sectionFailures.recommendations} headingLevel={2} onRetry={retryGrowthLoad} status="error" />
           </section>
         ) : activeTab === "priceops" ? (
           <RecommendationSection
@@ -392,7 +392,7 @@ export function GrowthWorkspace({
           />
         ) : sectionFailures.actions ? (
           <section aria-label="Growth actions" data-testid="growth-section-actions-unavailable">
-            <OperatorDataUnavailableGate failure={sectionFailures.actions} onRetry={retryGrowthLoad} status="error" />
+            <OperatorDataUnavailableGate failure={sectionFailures.actions} headingLevel={2} onRetry={retryGrowthLoad} status="error" />
           </section>
         ) : (
           <CampaignWorkbench
@@ -527,7 +527,7 @@ function SegmentSection({
           <article
             key={segment.id}
             className={[g.segCard, selected?.id === segment.id ? g.segCardSelected : ""].join(" ")}
-            aria-selected={selected?.id === segment.id}
+            aria-current={selected?.id === segment.id ? "true" : undefined}
           >
             <div className={g.segTop}>
               <span className={g.segName}>{segment.name}</span>
@@ -600,7 +600,7 @@ function RecommendationSection({
               <th>預期營收</th>
               <th>毛利風險</th>
               <th>回滾條件</th>
-              <th aria-label="動作" />
+              <th>動作</th>
             </tr>
           </thead>
           <tbody>
@@ -788,7 +788,7 @@ function CampaignWorkbench({
                 key={item.id}
                 href={href({ item: item.id })}
                 className={[g.actionCard, item.id === selected?.id ? g.actionCardSelected : ""].join(" ")}
-                aria-selected={item.id === selected?.id}
+                aria-current={item.id === selected?.id ? "true" : undefined}
                 data-growth-item-id={item.id}
                 data-testid={`growth-item-${item.id}`}
                 title={item.id}

@@ -49,6 +49,21 @@ describe("HeatZoneMergeSplitPanel", () => {
   it("renders empty state when no proposals exist", () => {
     render(<HeatZoneMergeSplitPanel activeRoleId="expansion-manager" proposals={[]} />);
     expect(screen.getByTestId("empty-proposals")).toBeInTheDocument();
+    // 6.88:1 on the #f2f4f8 workspace; the previous #64748b was 4.32:1.
+    expect(screen.getByTestId("empty-proposals")).toHaveStyle({ color: "#475569" });
+  });
+
+  it("keeps every proposal status readable on the selected row and in the decision record", () => {
+    const row = (id: string, status: HeatZoneProposal["status"], extra: Partial<HeatZoneProposal> = {}) =>
+      ({ ...sampleProposal, proposal_id: id, status, ...extra });
+    render(<HeatZoneMergeSplitPanel activeRoleId="expansion-manager" proposals={[
+      row("p-1", "REJECTED", { approved_by: "qa", rejection_reason: "測試拒絕" }), row("p-2", "APPROVED"), row("p-3", "PROPOSED"),
+    ]} />);
+    // 5.95, 4.61 and 4.61 on the selected row background #eff6ff.
+    for (const [status, color] of [["REJECTED", "#b91c1c"], ["APPROVED", "#15803d"], ["PROPOSED", "#b45309"]]) {
+      expect(screen.getAllByText(status).find((element) => element.tagName === "SPAN")).toHaveStyle({ color });
+    }
+    expect(screen.getByText(/拒絕原因: 測試拒絕/)).toHaveStyle({ color: "#b91c1c" });
   });
 
   it("renders proposal details, metrics, and handles preview action", async () => {
@@ -172,6 +187,34 @@ describe("HeatZoneMergeSplitPanel", () => {
     expect(children).toHaveTextContent("cell-a");
     expect(children).toHaveTextContent("cell-c");
     expect(children).toHaveTextContent("核准一次即同時建立以上全部子熱區");
+  });
+
+  it("uses responsive CSS module layout classes instead of fixed inline grids and labels modal fields", () => {
+    render(
+      <HeatZoneMergeSplitPanel
+        activeRoleId="expansion-manager"
+        proposals={[sampleProposal]}
+        onApproveProposal={vi.fn()}
+        onRejectProposal={vi.fn()}
+      />
+    );
+
+    const list = screen.getByTestId("proposal-list");
+    expect(list.parentElement?.className).toContain("mergeSplitLayout");
+    expect(list.parentElement?.getAttribute("style") ?? "").not.toContain("320px");
+    const detail = screen.getByTestId("proposal-detail");
+    expect(detail.className).toContain("mergeSplitDetail");
+    expect(screen.getByTestId("btn-open-approve").parentElement?.className).toContain("mergeSplitDetailActions");
+    expect(detail.innerHTML).not.toContain("repeat(4, 1fr)");
+
+    fireEvent.click(screen.getByTestId("btn-open-approve"));
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(screen.getByLabelText(/決策附註/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+
+    fireEvent.click(screen.getByTestId("btn-open-reject"));
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(screen.getByLabelText(/拒絕理由/)).toBeInTheDocument();
   });
 
   it("does not offer a child breakdown for a merge", () => {

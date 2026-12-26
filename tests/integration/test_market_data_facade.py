@@ -11,14 +11,15 @@ Acceptance Criteria:
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
+from collections.abc import Sequence
 from dataclasses import fields, replace
 from typing import Any
 
 import pytest
 
 from modules.external_data.application.market_data_facade import (
-    CUTOVER_MODE_PLATFORM_PRIMARY,
-    DEFAULT_CUTOVER_MODE,
     FACADE_CONTRACT,
     FACADE_VERSION,
     MarketDataAuthorizationError,
@@ -26,17 +27,27 @@ from modules.external_data.application.market_data_facade import (
     MarketDataFacadeError,
     MarketDataNotFoundError,
     MarketDataValidationError,
-    legacy_external_fetch_enabled,
 )
 from modules.external_data.infrastructure.data_platform_client import (
     _DOMAIN_SUPPORT_FIELDS,
     DataPlatformClient,
     DataPlatformClientError,
+    DataPlatformConnectionError,
     DataPlatformDocumentNotFoundError,
     DataPlatformIntegrityError,
     DataPlatformTenantConflictError,
     DataPlatformValidationError,
     InMemoryDataPlatformTransport,
+)
+from modules.external_data.infrastructure.published_product_store import (
+    PublishedProductStoreTransport,
+)
+from modules.market_intelligence_api.application.auth import (
+    MarketIntelligenceNotFoundError,
+    MarketIntelligenceValidationError,
+)
+from modules.market_intelligence_api.infrastructure.repositories import (
+    DataPlatformMarketIntelligenceRepository,
 )
 from packages.oday_data_contracts_client.models import (
     EMGIPlatformFoundationConfig,
@@ -757,6 +768,646 @@ def test_client_works_with_custom_transport_protocol(sample_site_context_payload
     ctx = custom_client.get_site_market_context("site-taipei-001", period_grain=PeriodGrain.MONTHLY, period_key="2026-08")
     assert isinstance(ctx, SiteMarketContext)
     assert ctx.identity.site_id == "site-taipei-001"
+
+
+# ---------------------------------------------------------------------------
+# Durable publication store (platform DurableProductPublisher layout)
+# ---------------------------------------------------------------------------
+
+_SMC = "emgi.site-market-context.v1"
+
+
+def _publish(
+    root: Any,
+    doc: dict[str, Any],
+    *,
+    version: int = 1,
+    status: str = "active",
+    tenant_id: str | None = "tenant-alpha",
+    snapshot_id: str = "snap-2026-08-a",
+    logical_key: str = "site-taipei-001:2026-08",
+    contract_id: str = _SMC,
+    period_key: str | None = "2026-08",
+    raw: bytes | None = None,
+    entries: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Write one version the way the platform writer lays it out on disk."""
+    store = root / "published_products"
+    body = raw if raw is not None else json.dumps(doc, sort_keys=True).encode("utf-8")
+    sha = hashlib.sha256(body).hexdigest()
+    scope = "scope.platform.public"
+    doc_path = (
+        store / "documents" / contract_id / f"{tenant_id}__{scope}"
+        / logical_key.replace(":", "_") / f"v{version}" / f"{sha}.json"
+    )
+    doc_path.parent.mkdir(parents=True, exist_ok=True)
+    doc_path.write_bytes(body)
+    entry = {
+        "contract_id": contract_id,
+        "logical_key": logical_key,
+        "document_id": doc.get("document_id", "doc"),
+        "version": version,
+        "snapshot_id": snapshot_id,
+        "lineage_id": f"lineage-{snapshot_id}",
+        "document_sha256": sha,
+        "document_size_bytes": len(body),
+        # The writer records an absolute URI of its own host.
+        "document_uri": f"file:///writer-host/var/object_store/published_products/documents/"
+        f"{doc_path.relative_to(store / 'documents').as_posix()}",
+        "manifest_id": f"manifest-{version}",
+        "manifest_digest": "0" * 64,
+        "manifest_uri": "file:///writer-host/manifest.json",
+        "component_count": 0,
+        "published_at": "2026-08-14T00:00:00Z",
+        "period_key": period_key,
+        "period_grain": "MONTHLY",
+        "scope_principal_id": scope,
+        "tenant_id": tenant_id,
+        "status": status,
+    }
+    index_path = store / "index" / f"{contract_id}.json"
+    index_path.parent.mkdir(parents=True, exist_ok=True)
+    versions = entries if entries is not None else []
+    versions.append(entry)
+    index_path.write_text(json.dumps({"contract_id": contract_id, "versions": versions}), encoding="utf-8")
+    return entry
+
+
+def _store_facade(root: Any) -> MarketDataFacade:
+    # A fresh transport and client per call: nothing survives in process memory.
+    return MarketDataFacade(
+        client=DataPlatformClient(transport=PublishedProductStoreTransport(root)),
+        enforce_auth=True,
+    )
+
+
+def _read_site_context(root: Any, principal: Principal) -> SiteMarketContext:
+    return _store_facade(root).get_site_market_context(
+        "site-taipei-001",
+        period_grain=PeriodGrain.MONTHLY,
+        period_key="2026-08",
+        tenant_id="tenant-alpha",
+        principal=principal,
+    )
+
+
+def test_published_store_reads_back_same_release_after_restart(
+    tmp_path, sample_site_context_payload, expansion_principal
+):
+    entry = _publish(tmp_path, sample_site_context_payload)
+
+    first = _read_site_context(tmp_path, expansion_principal)
+    restarted = _read_site_context(tmp_path, expansion_principal)
+
+    assert first == restarted
+    assert restarted.identity.site_id == "site-taipei-001"
+    served = PublishedProductStoreTransport(tmp_path).active_entries(_SMC)
+    assert [(e["snapshot_id"], e["version"], e["document_sha256"]) for e in served] == [
+        (entry["snapshot_id"], 1, entry["document_sha256"])
+    ]
+    doc = PublishedProductStoreTransport(tmp_path).fetch_document(
+        _SMC, params={"site_id": "site-taipei-001", "tenant_id": "tenant-alpha"}
+    )
+    assert doc is not None
+    assert hashlib.sha256(json.dumps(doc, sort_keys=True).encode()).hexdigest() == entry[
+        "document_sha256"
+    ]
+
+
+def test_published_store_serves_only_the_active_version(
+    tmp_path, sample_site_context_payload, expansion_principal
+):
+    old = copy.deepcopy(sample_site_context_payload)
+    old["document_id"] = "smc-doc-old"
+    entries: list[dict[str, Any]] = []
+    _publish(tmp_path, old, status="superseded", snapshot_id="snap-old", entries=entries)
+    _publish(tmp_path, sample_site_context_payload, version=2, entries=entries)
+
+    served = PublishedProductStoreTransport(tmp_path).active_entries(_SMC)
+    assert [(e["version"], e["snapshot_id"]) for e in served] == [(2, "snap-2026-08-a")]
+    assert _read_site_context(tmp_path, expansion_principal).identity.site_id == "site-taipei-001"
+
+
+@pytest.mark.parametrize("status", ["retracted", "suspended", "superseded"])
+def test_published_store_rejects_withdrawn_or_expired_versions(
+    tmp_path, sample_site_context_payload, expansion_principal, status
+):
+    _publish(tmp_path, sample_site_context_payload, status=status)
+    with pytest.raises(MarketDataNotFoundError):
+        _read_site_context(tmp_path, expansion_principal)
+
+
+def test_published_store_rejects_wrong_tenant(
+    tmp_path, sample_site_context_payload, expansion_principal, foreign_tenant_principal
+):
+    _publish(tmp_path, sample_site_context_payload)
+    with pytest.raises(MarketDataAuthorizationError):
+        _read_site_context(tmp_path, foreign_tenant_principal)
+
+    mislabelled = tmp_path / "mislabelled"
+    _publish(mislabelled, sample_site_context_payload, tenant_id="tenant-beta")
+    with pytest.raises(DataPlatformTenantConflictError) as conflict:
+        PublishedProductStoreTransport(mislabelled).fetch_document(
+            _SMC, params={"site_id": "site-taipei-001", "tenant_id": "tenant-beta"}
+        )
+    assert "tenant-alpha" not in f"{conflict.value} {conflict.value.details}"
+    with pytest.raises(MarketDataNotFoundError):
+        _read_site_context(mislabelled, expansion_principal)
+
+
+def test_published_store_keeps_tenants_sharing_a_logical_key_apart(
+    tmp_path, sample_site_context_payload, expansion_principal
+):
+    """The writer numbers a logical key's versions separately for every tenant."""
+    entries: list[dict[str, Any]] = []
+    _publish(tmp_path, sample_site_context_payload, entries=entries)
+    other = copy.deepcopy(sample_site_context_payload)
+    other["tenant_id"] = "tenant-beta"
+    foreign = _publish(tmp_path, other, tenant_id="tenant-beta", entries=entries)
+
+    assert _read_site_context(tmp_path, expansion_principal).identity.site_id == "site-taipei-001"
+    store = PublishedProductStoreTransport(tmp_path)
+    for tenant in ("tenant-alpha", "tenant-beta"):
+        doc = store.fetch_document(_SMC, params={"site_id": "site-taipei-001", "tenant_id": tenant})
+        assert doc is not None and doc["tenant_id"] == tenant
+    assert store.fetch_document(_SMC, params={"tenant_id": "tenant-gamma"}) is None
+
+    # Another tenant's damaged publication neither blocks nor informs this one.
+    documents = tmp_path / "published_products" / "documents"
+    (documents / foreign["document_uri"].split("/published_products/documents/", 1)[1]).unlink()
+    assert _read_site_context(tmp_path, expansion_principal).identity.site_id == "site-taipei-001"
+    with pytest.raises(DataPlatformIntegrityError):
+        store.fetch_document(_SMC, params={"tenant_id": "tenant-beta"})
+
+
+def test_published_store_does_not_answer_another_period(
+    tmp_path, sample_site_context_payload, expansion_principal
+):
+    _publish(tmp_path, sample_site_context_payload)
+    with pytest.raises(MarketDataNotFoundError):
+        _store_facade(tmp_path).get_site_market_context(
+            "site-taipei-001",
+            period_grain=PeriodGrain.MONTHLY,
+            period_key="2026-09",
+            tenant_id="tenant-alpha",
+            principal=expansion_principal,
+        )
+
+
+def _site_context_for(payload: dict[str, Any], period: str) -> dict[str, Any]:
+    doc = copy.deepcopy(payload)
+    doc.update(document_id=f"smc.{period}", period_key=period)
+    doc["contexts"][0]["period_key"] = period
+    return doc
+
+
+def _publish_periods(root: Any, payload: dict[str, Any], *periods: tuple[str, str]) -> None:
+    entries: list[dict[str, Any]] = []
+    for period, status in periods:
+        _publish(
+            root,
+            _site_context_for(payload, period),
+            logical_key=f"smc.{period}",
+            period_key=period,
+            status=status,
+            entries=entries,
+        )
+
+
+def _default_period(root: Any, principal: Principal) -> str:
+    return _store_facade(root).get_site_market_context(
+        "site-taipei-001", tenant_id="tenant-alpha", principal=principal
+    ).period_key
+
+
+def test_published_store_defaults_to_the_newest_period_not_the_last_published(
+    tmp_path, sample_site_context_payload, expansion_principal
+):
+    _publish_periods(
+        tmp_path,
+        sample_site_context_payload,
+        ("2026-06", "active"),
+        ("2026-08", "active"),
+        ("2026-07", "active"),
+    )
+    assert _default_period(tmp_path, expansion_principal) == "2026-08"
+
+    # A withdrawn period is not served, by default or by name.
+    withdrawn = tmp_path / "withdrawn"
+    _publish_periods(
+        withdrawn, sample_site_context_payload, ("2026-07", "active"), ("2026-08", "retracted")
+    )
+    assert _default_period(withdrawn, expansion_principal) == "2026-07"
+    with pytest.raises(MarketDataNotFoundError):
+        _read_site_context(withdrawn, expansion_principal)
+
+
+def test_published_store_never_replaces_a_damaged_newest_period_with_an_older_one(
+    tmp_path, sample_site_context_payload, expansion_principal
+):
+    _publish_periods(
+        tmp_path, sample_site_context_payload, ("2026-07", "active"), ("2026-08", "active")
+    )
+    [newest] = (tmp_path / "published_products" / "documents").glob("**/smc.2026-08/**/*.json")
+    newest.unlink()
+    with pytest.raises(MarketDataFacadeError) as refused:
+        _default_period(tmp_path, expansion_principal)
+    assert not isinstance(refused.value, MarketDataNotFoundError)
+
+
+def test_published_store_does_not_guess_between_periods_it_cannot_order(
+    tmp_path, sample_site_context_payload, expansion_principal
+):
+    entries: list[dict[str, Any]] = []
+    for period, stated in (("2026-07", "2026-07"), ("2026-08", None)):
+        _publish(
+            tmp_path,
+            _site_context_for(sample_site_context_payload, period),
+            logical_key=f"smc.{period}",
+            period_key=stated,
+            entries=entries,
+        )
+    with pytest.raises(MarketDataValidationError):
+        _default_period(tmp_path, expansion_principal)
+    assert _read_site_context(tmp_path, expansion_principal).period_key == "2026-08"
+
+
+def _site_in_period(
+    payload: dict[str, Any], site_id: str, period: str, population: float
+) -> dict[str, Any]:
+    doc = _site_context_for(payload, period)
+    doc["document_id"] = f"smc.{site_id}.{period}"
+    context = doc["contexts"][0]
+    context["context_id"] = f"smc-ctx-{site_id}-{period}"
+    context["identity"]["site_id"] = site_id
+    context["demand"]["total_population"] = population
+    return doc
+
+
+def _publish_site_periods(
+    root: Any, payload: dict[str, Any], *published: tuple[str, str, float]
+) -> None:
+    entries: list[dict[str, Any]] = []
+    for site_id, period, population in published:
+        _publish(
+            root,
+            _site_in_period(payload, site_id, period, population),
+            logical_key=f"{site_id}:{period}",
+            period_key=period,
+            entries=entries,
+        )
+
+
+#: Site A is published for two periods, site B only for the older one (the
+#: reviewed case: A in 2026-10 and 2026-11, B in 2026-10 only).
+_A_NEWER_THAN_B = (
+    ("site-a", "2026-07", 41000.0),
+    ("site-a", "2026-08", 51000.0),
+    ("site-b", "2026-07", 35000.0),
+)
+
+
+def _compare_in_store(
+    root: Any, principal: Principal, site_ids: Sequence[str], *, period_key: str | None = None
+):
+    from modules.market_intelligence_api.application.service import MarketIntelligenceService
+    from modules.market_intelligence_api.domain.models import CandidateCompareRequest
+
+    service = MarketIntelligenceService(facade=_store_facade(root), enforce_auth=True)
+    return service.compare_candidates(
+        CandidateCompareRequest(
+            site_ids=list(site_ids),
+            period_grain="MONTHLY",
+            period_key=period_key,
+            tenant_id="tenant-alpha",
+        ),
+        principal=principal,
+    )
+
+
+def test_published_store_default_period_is_the_publications_not_the_items(
+    tmp_path, sample_site_context_payload, expansion_principal
+):
+    _publish_site_periods(tmp_path, sample_site_context_payload, *_A_NEWER_THAN_B)
+    facade = _store_facade(tmp_path)
+
+    def read(site_id: str, **period: str) -> SiteMarketContext:
+        return facade.get_site_market_context(
+            site_id, tenant_id="tenant-alpha", principal=expansion_principal, **period
+        )
+
+    assert read("site-a").period_key == "2026-08"
+    # Site B is not answered from an older month in place of the current one.
+    with pytest.raises(MarketDataNotFoundError):
+        read("site-b")
+    # Both periods stay valid when named.
+    for site_id in ("site-a", "site-b"):
+        assert read(site_id, period_key="2026-07").period_key == "2026-07"
+
+
+@pytest.mark.parametrize("order", [("site-a", "site-b"), ("site-b", "site-a")])
+def test_compare_never_ranks_candidates_of_different_periods_together(
+    tmp_path, sample_site_context_payload, expansion_principal, order
+):
+    _publish_site_periods(tmp_path, sample_site_context_payload, *_A_NEWER_THAN_B)
+
+    result = _compare_in_store(tmp_path, expansion_principal, order)
+
+    assert result.period_key == "2026-08"
+    assert {c.site_id: c.period_key for c in result.candidates} == {
+        "site-a": "2026-08",
+        "site-b": "2026-08",
+    }
+    by_id = {c.site_id: c for c in result.candidates}
+    assert by_id["site-a"].population == 51000.0
+    assert by_id["site-b"].overall_readiness == "unavailable"
+    assert by_id["site-b"].population is None
+    assert by_id["site-b"].reasons == [
+        "Site context not published for site_id=site-b in period 2026-08; "
+        "not comparable with the other candidates"
+    ]
+    demand = result.domain_comparisons["demand"]
+    assert demand.values_by_candidate == {"site-a": 51000.0, "site-b": None}
+    assert demand.missing_candidate_ids == ["site-b"]
+    assert result.best_in_class["demand"] == "site-a"
+    assert result.to_dict()["period_key"] == "2026-08"
+
+
+def test_compare_in_a_named_period_reads_every_candidate_in_it(
+    tmp_path, sample_site_context_payload, expansion_principal
+):
+    _publish_site_periods(tmp_path, sample_site_context_payload, *_A_NEWER_THAN_B)
+
+    result = _compare_in_store(
+        tmp_path, expansion_principal, ["site-a", "site-b"], period_key="2026-07"
+    )
+    assert result.period_key == "2026-07"
+    assert {c.site_id: (c.period_key, c.population) for c in result.candidates} == {
+        "site-a": ("2026-07", 41000.0),
+        "site-b": ("2026-07", 35000.0),
+    }
+    assert result.best_in_class["demand"] == "site-a"
+    assert all(not c.reasons for c in result.candidates)
+
+    # A period nobody publishes ranks nobody, and says so for each candidate.
+    empty = _compare_in_store(
+        tmp_path, expansion_principal, ["site-a", "site-b"], period_key="2026-09"
+    )
+    assert empty.period_key == "2026-09"
+    assert empty.best_in_class["demand"] is None
+    assert [c.reasons for c in empty.candidates] == [
+        [
+            f"Site context not published for site_id={site} in period 2026-09; "
+            "not comparable with the other candidates"
+        ]
+        for site in ("site-a", "site-b")
+    ]
+
+
+def test_compare_with_a_single_published_period_ranks_every_candidate(
+    tmp_path, sample_site_context_payload, expansion_principal
+):
+    _publish_site_periods(
+        tmp_path,
+        sample_site_context_payload,
+        ("site-a", "2026-08", 51000.0),
+        ("site-b", "2026-08", 35000.0),
+    )
+
+    result = _compare_in_store(tmp_path, expansion_principal, ["site-b", "site-a"])
+
+    assert result.period_key == "2026-08"
+    assert result.domain_comparisons["demand"].values_by_candidate == {
+        "site-a": 51000.0,
+        "site-b": 35000.0,
+    }
+    assert result.best_in_class["demand"] == "site-a"
+
+
+def test_compare_still_refuses_two_publications_of_one_candidate_in_its_period(
+    tmp_path, sample_site_context_payload, expansion_principal
+):
+    _publish_site_periods(
+        tmp_path,
+        sample_site_context_payload,
+        ("site-a", "2026-08", 51000.0),
+        ("site-b", "2026-08", 35000.0),
+    )
+    rival = _site_in_period(sample_site_context_payload, "site-a", "2026-08", 99000.0)
+    rival["document_id"] = "smc.site-a.rival"
+    index = json.loads(
+        (tmp_path / "published_products" / "index" / f"{_SMC}.json").read_text(encoding="utf-8")
+    )
+    _publish(
+        tmp_path, rival, logical_key="site-a:rival", period_key="2026-08", entries=index["versions"]
+    )
+
+    for period_key in (None, "2026-08"):
+        with pytest.raises(MarketIntelligenceValidationError) as refused:
+            _compare_in_store(
+                tmp_path, expansion_principal, ["site-a", "site-b"], period_key=period_key
+            )
+        assert "contexts:ambiguous_target" in refused.value.details["integrity_violations"]
+
+
+def test_published_store_rejects_a_ledger_period_its_document_contradicts(
+    tmp_path, sample_site_context_payload
+):
+    _publish(tmp_path, sample_site_context_payload, period_key="2026-09")
+    with pytest.raises(DataPlatformIntegrityError) as conflict:
+        PublishedProductStoreTransport(tmp_path).fetch_document(_SMC)
+    assert conflict.value.details["integrity_violations"] == ["period_key:conflict"]
+
+
+def _gap_document(period: str, **changes: Any) -> dict[str, Any]:
+    # As the platform publishes it: the contract declares no tenant field.
+    return {
+        "contract_version": "emgi.data-gap.v1",
+        "generated_at": f"{period}-28T00:00:00Z",
+        "surface_id": f"surf.platform.{period}",
+        "metadata": {"period_key": period},
+        "gaps": [
+            {
+                "contract_version": "emgi.data-gap.v1",
+                "gap_id": f"gap.open_poi.{period}.stale",
+                "gap_kind": "stale",
+                "blocking": False,
+                "dataset_id": "ds.open_poi",
+                "detail": "Cell is stale",
+                "detected_at": f"{period}-28T00:00:00Z",
+                "domain": "platform",
+                "reason_code": "stale_beyond_sla",
+                "remediation": "await_scheduled_refresh",
+                "scope_principal_id": "scope.platform.public",
+                "surface_id": f"surf.platform.{period}",
+            }
+        ],
+        **changes,
+    }
+
+
+def _store_repository(root: Any) -> DataPlatformMarketIntelligenceRepository:
+    return DataPlatformMarketIntelligenceRepository(_store_facade(root))
+
+
+@pytest.mark.parametrize("periods", [("2026-08",), ("2026-07", "2026-08")])
+def test_published_store_lists_gaps_for_the_tenant_the_ledger_names(tmp_path, periods):
+    entries: list[dict[str, Any]] = []
+    for tenant in ("tenant-alpha", "tenant-beta"):
+        for period in periods:
+            _publish(
+                tmp_path,
+                _gap_document(period),
+                contract_id="emgi.data-gap.v1",
+                logical_key=f"gaps.platform.{period}",
+                period_key=period,
+                tenant_id=tenant,
+                entries=entries,
+            )
+
+    repository = _store_repository(tmp_path)
+    assert [gap.gap_id for gap in repository.list_data_gaps(tenant_id="tenant-alpha")] == [
+        f"gap.open_poi.{period}.stale" for period in periods
+    ]
+    assert repository.list_data_gaps(tenant_id="tenant-gamma") == []
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"contract_version": "emgi.data-gap.v2"},
+        {"generated_at": "not-a-time"},
+        {"surface_id": "surf.platform.other"},
+        {"gaps": [{"gap_id": "incomplete"}]},
+    ],
+)
+def test_published_store_checks_every_gap_document_it_splits(tmp_path, changes):
+    entries: list[dict[str, Any]] = []
+    for period, doc in (
+        ("2026-07", _gap_document("2026-07", **changes)),
+        ("2026-08", _gap_document("2026-08")),
+    ):
+        _publish(
+            tmp_path,
+            doc,
+            contract_id="emgi.data-gap.v1",
+            logical_key=f"gaps.platform.{period}",
+            period_key=period,
+            entries=entries,
+        )
+    with pytest.raises(MarketIntelligenceValidationError):
+        _store_repository(tmp_path).list_data_gaps(tenant_id="tenant-alpha")
+
+
+def test_published_store_lists_every_active_acquisition_plan(tmp_path):
+    entries: list[dict[str, Any]] = []
+    for period, tenant, status in (
+        ("2026-06", "tenant-alpha", "retracted"),
+        ("2026-07", "tenant-alpha", "active"),
+        ("2026-08", "tenant-alpha", "active"),
+        ("2026-08", "tenant-beta", "active"),
+    ):
+        plan = {
+            "plan_id": f"acq.plan.{period}",
+            "plan_version": 1,
+            "site_context_id": f"site-context.{period}",
+            "coverage_surface_id": f"surf.platform.{period}",
+            "effective_as_of": f"{period}-28T00:00:00Z",
+            "knowledge_as_of": f"{period}-28T00:00:00Z",
+            "status": "proposed",
+            "experiments": [],
+            "gaps": [],
+            "metadata": {"tenant_id": tenant},
+            "policy": {},
+        }
+        _publish(
+            tmp_path,
+            plan,
+            contract_id="emgi.data-acquisition-plan.v1",
+            logical_key=plan["plan_id"],
+            period_key=period,
+            tenant_id=tenant,
+            status=status,
+            entries=entries,
+        )
+
+    repository = _store_repository(tmp_path)
+    plans = repository.list_acquisition_plans(tenant_id="tenant-alpha")
+    assert [plan.plan_id for plan in plans] == ["acq.plan.2026-07", "acq.plan.2026-08"]
+    plan = repository.get_acquisition_plan("acq.plan.2026-08", tenant_id="tenant-alpha")
+    assert plan.site_context_id == "site-context.2026-08"
+    with pytest.raises(MarketIntelligenceNotFoundError):
+        repository.get_acquisition_plan("acq.plan.2026-06", tenant_id="tenant-alpha")
+
+
+def test_published_store_rejects_wrong_contract_version(
+    tmp_path, sample_site_context_payload, expansion_principal
+):
+    doc = copy.deepcopy(sample_site_context_payload)
+    doc["contract_version"] = "emgi.site-market-context.v2"
+    _publish(tmp_path, doc)
+    with pytest.raises((MarketDataValidationError, MarketDataFacadeError)):
+        _read_site_context(tmp_path, expansion_principal)
+
+
+def test_published_store_rejects_corrupted_bytes(
+    tmp_path, sample_site_context_payload, expansion_principal
+):
+    entry = _publish(tmp_path, sample_site_context_payload)
+    store = tmp_path / "published_products" / "documents"
+    doc_path = store / entry["document_uri"].split("/published_products/documents/", 1)[1]
+    doc_path.write_bytes(doc_path.read_bytes().replace(b"tenant-alpha", b"tenant-alphA"))
+
+    with pytest.raises(DataPlatformIntegrityError):
+        PublishedProductStoreTransport(tmp_path).fetch_document(_SMC)
+    with pytest.raises(MarketDataFacadeError):
+        _read_site_context(tmp_path, expansion_principal)
+
+
+def test_published_store_rejects_missing_bytes_and_unsafe_uri(
+    tmp_path, sample_site_context_payload
+):
+    entry = _publish(tmp_path, sample_site_context_payload)
+    escaped = dict(entry, document_uri="file:///x/published_products/documents/../../etc/passwd")
+    index_path = tmp_path / "published_products" / "index" / f"{_SMC}.json"
+    index_path.write_text(json.dumps({"contract_id": _SMC, "versions": [escaped]}))
+    with pytest.raises(DataPlatformIntegrityError):
+        PublishedProductStoreTransport(tmp_path).fetch_document(_SMC)
+
+    missing = dict(entry, document_uri=entry["document_uri"].replace(".json", "-gone.json"))
+    index_path.write_text(json.dumps({"contract_id": _SMC, "versions": [missing]}))
+    with pytest.raises(DataPlatformIntegrityError):
+        PublishedProductStoreTransport(tmp_path).fetch_document(_SMC)
+
+
+def test_published_store_rejects_ambiguous_or_corrupt_ledger(
+    tmp_path, sample_site_context_payload
+):
+    entries: list[dict[str, Any]] = []
+    _publish(tmp_path, sample_site_context_payload, entries=entries)
+    _publish(tmp_path, sample_site_context_payload, version=2, entries=entries)
+    with pytest.raises(DataPlatformIntegrityError):
+        PublishedProductStoreTransport(tmp_path).fetch_document(_SMC)
+
+    index_path = tmp_path / "published_products" / "index" / f"{_SMC}.json"
+    index_path.write_text("{not json")
+    with pytest.raises(DataPlatformIntegrityError):
+        PublishedProductStoreTransport(tmp_path).query_records(_SMC)
+
+
+def test_published_store_unreachable_is_a_transport_failure(tmp_path, expansion_principal):
+    with pytest.raises(DataPlatformConnectionError):
+        PublishedProductStoreTransport(tmp_path / "unmounted").fetch_document(_SMC)
+    with pytest.raises(MarketDataFacadeError):
+        _read_site_context(tmp_path / "unmounted", expansion_principal)
+
+
+def test_published_store_binding_comes_from_platform_publish_env(tmp_path):
+    assert PublishedProductStoreTransport.from_environment({}) is None
+    bound = PublishedProductStoreTransport.from_environment(
+        {"ODAY_PUBLISHED_PRODUCTS_ROOT": str(tmp_path), "ODAY_PUBLISHED_PRODUCTS_PREFIX": "/p/"}
+    )
+    assert bound is not None and bound.store_dir == tmp_path / "p"
 
 
 # ===========================================================================
@@ -1705,7 +2356,7 @@ def test_readback_release_digest_drift_degrades_health_and_snapshot(monkeypatch,
     assert health["status"] == "degraded"
     assert "product release digest drift" in health["error"]
 
-    snapshot = facade.get_platform_snapshot(env={})
+    snapshot = facade.get_platform_snapshot()
     assert snapshot["status"] == "degraded"
     assert snapshot["freshness"] == []
     assert snapshot["writes"] == 0
@@ -2284,9 +2935,7 @@ def test_readback_preserves_non_usable_states_and_sources_off_default(
     assert cov.coverage.is_complete is False
     assert cov.coverage.state.value == "source_error"
 
-    assert DEFAULT_CUTOVER_MODE == CUTOVER_MODE_PLATFORM_PRIMARY
-    assert legacy_external_fetch_enabled({}) is False
-    snapshot = facade.get_platform_snapshot(env={})
+    snapshot = facade.get_platform_snapshot()
     assert snapshot["status"] == "healthy"
     assert snapshot["writes"] == 0
 

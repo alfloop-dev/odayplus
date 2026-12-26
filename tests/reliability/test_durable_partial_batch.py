@@ -18,11 +18,13 @@ Covers:
    drain guard and inspection (no legacy writer, no silent redo/deletion/tampering).
 7. Auth, tenant isolation, multi-axis scope, stable intake IDs, row completeness/stage
    derivation, heartbeat coordination, response masking, and idempotency replay.
+8. Legacy write cutover: submission, execution, retry and undecided WORM recovery refuse
+   where ``assisted_intake_v1_write`` is active and keep their behavior everywhere else.
 """
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
@@ -35,6 +37,7 @@ from apps.api.oday_api.main import create_app
 from apps.worker.oday_worker.handlers import (
     BATCH_LISTING_INTAKE_EXECUTION_MODE,
     BATCH_LISTING_INTAKE_JOB_TYPE,
+    BATCH_LISTING_INTAKE_SOURCE_ID,
     LEGACY_PRE_CUTOVER_DRAIN_CODE,
     _default_batch_listing_item_executor,
     batch_listing_intake_id,
@@ -43,7 +46,13 @@ from apps.worker.oday_worker.handlers import (
 )
 from apps.worker.oday_worker.main import ODayWorker
 from modules.opsboard.application.network_listings import InMemoryAssistedIntakeRepository
+from shared.auth.feature_flags import FeatureFlag, FlagScope, FlagScopeBinding
 from shared.infrastructure.persistence.factory import _durable_bundle, _memory_bundle
+from shared.infrastructure.persistence.feature_flags import (
+    COLLECTION,
+    DOCUMENT,
+    UnavailableFeatureFlagRegistry,
+)
 from shared.infrastructure.persistence.job_queue import JobFenceRejectedError
 from shared.infrastructure.persistence.job_receipts import (
     DurableJobReceipt,
@@ -3262,3 +3271,332 @@ def test_foreground_legacy_namespace_replay_preserves_separate_tenants(db_path, 
     finally:
         if getattr(bundle, "engine", None) is not None:
             bundle.engine.close()
+
+
+# ==============================================================================
+# TEST 8: A batch or its retry never writes where ``assisted_intake_v1_write`` is active
+# ==============================================================================
+#
+# Every flag below is synthetic. The administrative command still refuses to
+# enable this one, so the rows are stored through the registry itself; nothing
+# here activates, approves or qualifies a real cutover.
+CUTOVER_KEY = "assisted_intake_v1_write"
+CUTOVER_TENANT = "00000000-0000-0000-0000-000000000001"
+OTHER_TENANT = "00000000-0000-0000-0000-000000000002"
+CUTOVER_SUBMITTER = "00000000-0000-0000-0000-000000000101"
+RETIRED = "LEGACY_INTAKE_WRITE_RETIRED"
+UNAVAILABLE = "INTAKE_WRITE_POLICY_UNAVAILABLE"
+CUTOVER_HEADERS = _auth_headers(CUTOVER_TENANT, subject=CUTOVER_SUBMITTER)
+
+
+def _store_cutover(bundle, *, tenant=CUTOVER_TENANT, source=BATCH_LISTING_INTAKE_SOURCE_ID,
+                   enabled=True, expires_on=None) -> None:
+    flag = FeatureFlag(
+        key=CUTOVER_KEY, owner="synthetic-owner", enabled=enabled, high_risk=True,
+        scope=FlagScope.TENANT_SOURCE, bindings=(FlagScopeBinding(tenant, source),),
+        approved_by=frozenset({"synthetic-a", "synthetic-b"}), expires_on=expires_on,
+    )
+    registry = bundle.feature_flag_registry
+    if not bundle.is_durable:
+        registry.register(flag)
+        return
+    flags, version = registry.read_versioned()
+    flags[CUTOVER_KEY] = flag
+    assert registry.store.compare_and_put(
+        COLLECTION, DOCUMENT, registry._encode(flags), expected_version=version) is not None
+
+
+@pytest.fixture(params=["memory", "durable"])
+def cutover_bundle(request, db_path):
+    bundle = _memory_bundle_with_intake_repo() if request.param == "memory" else _durable_bundle(db_path)
+    yield bundle
+    if bundle.engine is not None:
+        bundle.engine.close()
+
+
+def _cutover_client(bundle):
+    return TestClient(create_app(job_queue=bundle.job_queue, audit_log=bundle.audit_log, persistence=bundle))
+
+
+def _batch_worker(bundle):
+    return ODayWorker(persistence=bundle, registry=build_default_registry(), heartbeat_interval_seconds=60.0)
+
+
+def _submit_batch(client, *, headers=None, key="synthetic-batch", **payload):
+    items = [{"item_id": f"row-{n}", "address_raw": f"Synthetic batch address {n}"} for n in (1, 2)]
+    return client.post("/api/v1/jobs", headers={**(headers or CUTOVER_HEADERS), "Idempotency-Key": key}, json={
+        "job_type": BATCH_LISTING_INTAKE_JOB_TYPE, "payload": {"items": items, **payload},
+    })
+
+
+def _landed(bundle, tenant=CUTOVER_TENANT):
+    repository = (bundle.operator_intake_repository_for_tenant(tenant) if bundle.is_durable
+                  else bundle.operator_intake_repository)
+    return [row["id"] for row in repository.list_intakes() if row["tenantId"] == tenant]
+
+
+def _jobs(bundle):
+    if bundle.is_durable:
+        return [dict(row) for row in bundle.engine.query("SELECT * FROM durable_jobs ORDER BY job_id")]
+    return [job.to_dict() for job in bundle.job_queue._jobs.values()]
+
+
+def _run_until_settled(worker, bundle, job_id) -> int:
+    executions = 0
+    while bundle.job_queue.get(job_id).status == JobStatus.QUEUED:
+        executions += 1
+        assert executions <= 10, "The refused batch formed a retry storm"
+        assert worker.run_once()
+    return executions
+
+
+def _dead_lettered_batch(bundle, client) -> str:
+    """A batch whose items all failed retryably, so only the cutover can refuse its retry."""
+    response = _submit_batch(client)
+    assert response.status_code == 202, response.text
+    job_id = response.json()["job_id"]
+    with patch("apps.worker.oday_worker.handlers._default_batch_listing_item_executor",
+               side_effect=TimeoutError("synthetic transient timeout")):
+        _run_until_settled(_batch_worker(bundle), bundle, job_id)
+    assert bundle.job_queue.get(job_id).status == JobStatus.FAILED
+    return job_id
+
+
+def test_8_cut_over_batch_submission_is_refused_without_a_job(cutover_bundle) -> None:
+    bundle, client = cutover_bundle, _cutover_client(cutover_bundle)
+    accepted = _submit_batch(client, key="synthetic-before-cutover")
+    assert accepted.status_code == 202, accepted.text
+    _store_cutover(bundle)
+    before = _jobs(bundle)
+    refused = _submit_batch(client, key="synthetic-after-cutover")
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"].startswith(RETIRED)
+    assert _jobs(bundle) == before
+    # The earlier command keeps its receipt; replaying it reserves nothing new.
+    replayed = _submit_batch(client, key="synthetic-before-cutover")
+    assert replayed.status_code == 202 and replayed.json()["created"] is False, replayed.text
+    assert replayed.json()["job_id"] == accepted.json()["job_id"]
+    assert _jobs(bundle) == before
+    # The binding names one tenant; another tenant's batches are untouched.
+    other = _submit_batch(client, headers=_auth_headers(OTHER_TENANT, subject=CUTOVER_SUBMITTER))
+    assert other.status_code == 202, other.text
+    assert _run_until_settled(_batch_worker(bundle), bundle, other.json()["job_id"]) >= 1
+    assert len(_landed(bundle, OTHER_TENANT)) == 2
+
+
+def test_8_authorization_still_precedes_the_cutover_answer(cutover_bundle) -> None:
+    bundle, client = cutover_bundle, _cutover_client(cutover_bundle)
+    job_id = _dead_lettered_batch(bundle, client)
+    _store_cutover(bundle)
+    before = _jobs(bundle)
+    auditor = _auth_headers(CUTOVER_TENANT, role="auditor", subject="synthetic-auditor")
+    foreign = _auth_headers(OTHER_TENANT, subject=CUTOVER_SUBMITTER)
+    colleague = _auth_headers(CUTOVER_TENANT, subject="00000000-0000-0000-0000-000000000102")
+    anonymous = client.post("/api/v1/jobs", json={"job_type": BATCH_LISTING_INTAKE_JOB_TYPE, "payload": {}})
+    assert anonymous.status_code == 401
+    assert _submit_batch(client, headers=auditor).status_code == 403
+    assert _submit_batch(client, headers=foreign, tenant_id=CUTOVER_TENANT).status_code == 403
+    for headers, expected in ((None, 401), (auditor, 403), (colleague, 403), (foreign, 404)):
+        denied = client.post(f"/api/v1/jobs/{job_id}/retries", headers=headers)
+        assert denied.status_code == expected, denied.text
+        assert RETIRED not in denied.text
+    assert _jobs(bundle) == before
+
+
+def test_8_batch_queued_before_the_cutover_dead_letters_once_without_rows(cutover_bundle) -> None:
+    bundle, client = cutover_bundle, _cutover_client(cutover_bundle)
+    job_id = _submit_batch(client).json()["job_id"]
+    _store_cutover(bundle)
+    assert _run_until_settled(_batch_worker(bundle), bundle, job_id) == 1
+    job = bundle.job_queue.get(job_id)
+    assert job.status == JobStatus.FAILED and job.delivery_state == JobDeliveryState.DEAD_LETTER
+    assert job.error_message.startswith(RETIRED)
+    receipt = DurableJobReceipt.from_dict(job.payload["receipt"])
+    assert receipt.status == "FAILED" and receipt.summary.succeeded_count == 0
+    assert {(item.error.code, item.error.retryable, item.result_ref) for item in receipt.items} == {
+        (RETIRED, False, None)}
+    assert _landed(bundle) == [] and _completion_audits(bundle) == []
+
+
+@pytest.mark.parametrize("after_item", ["row-1", "row-2"])
+def test_8_batch_admitted_before_the_cutover_is_rechecked_before_it_commits(after_item) -> None:
+    """Without SQL nothing holds the flag, so the batch must look again and undo its rows.
+
+    After ``row-1`` the next row's own check refuses. After ``row-2`` only the
+    check before the commit is left. PostgreSQL holds the flag row instead; see
+    ``test_operator_intake_job_access_postgresql.py``.
+    """
+    bundle = _memory_bundle_with_intake_repo()
+    job_id = _submit_batch(_cutover_client(bundle)).json()["job_id"]
+
+    def land_then_cut_over(item, tenant, persistence, **context):
+        landed = _default_batch_listing_item_executor(item, tenant, persistence, **context)
+        if item["item_id"] == after_item:
+            assert _landed(bundle)
+            _store_cutover(bundle)
+        return landed
+
+    with patch("apps.worker.oday_worker.handlers._default_batch_listing_item_executor",
+               side_effect=land_then_cut_over):
+        assert _run_until_settled(_batch_worker(bundle), bundle, job_id) == 1
+    job = bundle.job_queue.get(job_id)
+    assert job.status == JobStatus.FAILED and job.delivery_state == JobDeliveryState.DEAD_LETTER
+    assert job.error_message.startswith(RETIRED)
+    assert _landed(bundle) == [] and _completion_audits(bundle) == []
+
+
+def test_8_cut_over_batch_retry_changes_nothing_until_the_flag_is_off(cutover_bundle) -> None:
+    bundle, client = cutover_bundle, _cutover_client(cutover_bundle)
+    job_id = _dead_lettered_batch(bundle, client)
+    _store_cutover(bundle)
+    before, audits = _jobs(bundle), len(bundle.audit_log.list_events())
+    refused = client.post(f"/api/v1/jobs/{job_id}/retries", headers=CUTOVER_HEADERS)
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"].startswith(RETIRED)
+    assert _jobs(bundle) == before and _landed(bundle) == []
+    assert len(bundle.audit_log.list_events()) == audits
+    _store_cutover(bundle, enabled=False)
+    retried = client.post(f"/api/v1/jobs/{job_id}/retries", headers=CUTOVER_HEADERS)
+    assert retried.status_code == 202, retried.text
+    assert _run_until_settled(_batch_worker(bundle), bundle, job_id) == 1
+    assert bundle.job_queue.get(job_id).status == JobStatus.SUCCEEDED and len(_landed(bundle)) == 2
+
+
+@pytest.mark.parametrize("state", [
+    {"enabled": False}, {"expires_on": date.today() - timedelta(days=1)},
+    {"tenant": OTHER_TENANT}, {"source": "synthetic.other-source"},
+], ids=["disabled", "expired", "other-tenant", "other-source"])
+def test_8_inactive_flag_states_keep_submission_execution_and_retry(cutover_bundle, state) -> None:
+    bundle, client = cutover_bundle, _cutover_client(cutover_bundle)
+    _store_cutover(bundle, **state)
+    job_id = _dead_lettered_batch(bundle, client)
+    retried = client.post(f"/api/v1/jobs/{job_id}/retries", headers=CUTOVER_HEADERS)
+    assert retried.status_code == 202, retried.text
+    assert retried.json() == {
+        "job_id": job_id, "status": "queued", "retry_scope": "FAILED_ONLY", "retried_items_count": 2,
+    }
+    assert _run_until_settled(_batch_worker(bundle), bundle, job_id) == 1
+    assert bundle.job_queue.get(job_id).status == JobStatus.SUCCEEDED
+    assert len(_landed(bundle)) == 2 and len(_completion_audits(bundle)) == 1
+
+
+def test_8_unreadable_flag_owner_refuses_batch_writes_and_recovers(db_path) -> None:
+    bundle = _durable_bundle(db_path)
+    try:
+        client = _cutover_client(bundle)
+        failed = _dead_lettered_batch(bundle, client)
+        queued = _submit_batch(client, key="synthetic-queued").json()["job_id"]
+        bundle.engine.execute("DELETE FROM durable_documents WHERE collection = ?", (COLLECTION,))
+        before = _jobs(bundle)
+        refusals = (_submit_batch(client, key="synthetic-new"),
+                    client.post(f"/api/v1/jobs/{failed}/retries", headers=CUTOVER_HEADERS))
+        for refused in refusals:
+            assert refused.status_code == 503 and refused.json()["detail"] == UNAVAILABLE, refused.text
+        assert _jobs(bundle) == before
+        # An owner may come back, so the job keeps the ordinary bounded retries.
+        assert _run_until_settled(_batch_worker(bundle), bundle, queued) == 4
+        job = bundle.job_queue.get(queued)
+        assert job.status == JobStatus.FAILED and job.error_message == UNAVAILABLE
+        assert _landed(bundle) == [] and _completion_audits(bundle) == []
+        bundle.feature_flag_registry.initialize_defaults()
+        retried = client.post(f"/api/v1/jobs/{queued}/retries", headers=CUTOVER_HEADERS)
+        assert retried.status_code == 202, retried.text
+        assert _run_until_settled(_batch_worker(bundle), bundle, queued) == 1
+        assert len(_landed(bundle)) == 2
+    finally:
+        bundle.engine.close()
+
+
+def _unresolved_batch(tmp_path, *, written: bool, attempts: int):
+    """A batch whose completion audit has no confirmed WORM outcome yet."""
+    from dataclasses import replace
+
+    from shared.audit.worm import AuditWormSinkError, LocalAppendOnlyWormSink
+
+    sink = LocalAppendOnlyWormSink(tmp_path / "audit-worm")
+    bundle = replace(_memory_bundle(worm_sink=sink), operator_intake_repository=InMemoryAssistedIntakeRepository())
+    client, worker = _cutover_client(bundle), _batch_worker(bundle)
+    job_id = _submit_batch(client).json()["job_id"]
+    real_write, real_lookup = sink.write_audit_event, sink.lookup_audit_event
+
+    def lose_response(event):
+        if event.event_type != "batch.listing_intake.completed":
+            return real_write(event)
+        if written:
+            real_write(event)
+        raise AuditWormSinkError("synthetic lost response")
+
+    def fail_readback(event):
+        if event.job_id == job_id:
+            raise AuditWormSinkError("synthetic readback outage")
+        return real_lookup(event)
+
+    with patch.object(sink, "write_audit_event", side_effect=lose_response), patch.object(
+        sink, "lookup_audit_event", side_effect=fail_readback,
+    ):
+        for _ in range(attempts):
+            assert worker.run_once() is True
+    (event,) = bundle.audit_log.unresolved_events()
+    assert _landed(bundle) == [] and bundle.job_queue.get_pending_commit(job_id) is not None
+    return bundle, client, worker, sink, job_id, event
+
+
+def test_8_pending_batch_already_in_worm_completes_once_after_the_cutover(tmp_path) -> None:
+    """The immutable success was decided before the cutover; dropping its rows would contradict it."""
+    bundle, _, worker, sink, job_id, event = _unresolved_batch(tmp_path, written=True, attempts=1)
+    _store_cutover(bundle)
+    with patch.object(sink, "write_audit_event", side_effect=AssertionError("must not write a second event")):
+        assert worker.run_once() is True
+    assert bundle.job_queue.get(job_id).status == JobStatus.SUCCEEDED
+    assert len(_landed(bundle)) == 2
+    assert [row.event_id for row in _completion_audits(bundle)] == [event.event_id]
+    assert bundle.job_queue.get_pending_commit(job_id) is None and bundle.audit_log.unresolved_events() == ()
+    assert worker.run_once() is False
+
+
+def test_8_pending_batch_absent_from_worm_is_refused_after_the_cutover(tmp_path) -> None:
+    bundle, client, worker, sink, job_id, event = _unresolved_batch(tmp_path, written=False, attempts=1)
+    _store_cutover(bundle)
+    with patch.object(sink, "write_audit_event", side_effect=AssertionError("must not record a new success")):
+        assert worker.run_once() is True
+    job = bundle.job_queue.get(job_id)
+    assert job.status == JobStatus.FAILED and job.delivery_state == JobDeliveryState.DEAD_LETTER
+    assert job.error_message.startswith(RETIRED)
+    assert {item["error"]["code"] for item in job.payload["receipt"]["items"]} == {RETIRED}
+    assert _landed(bundle) == [] and _completion_audits(bundle) == []
+    assert sink.lookup_audit_event(event) is None
+    # Nothing is left undecided, so later audits are no longer blocked.
+    assert bundle.job_queue.get_pending_commit(job_id) is None and bundle.audit_log.unresolved_events() == ()
+    assert _submit_batch(client, headers=_auth_headers(OTHER_TENANT, subject=CUTOVER_SUBMITTER)).status_code == 202
+    assert bundle.audit_log.verify_chain().ok is True
+
+
+def test_8_unreadable_flag_owner_leaves_a_pending_batch_undecided(tmp_path) -> None:
+    from dataclasses import replace
+
+    bundle, _, _, _, job_id, event = _unresolved_batch(tmp_path, written=True, attempts=1)
+    pending = bundle.job_queue.get_pending_commit(job_id)
+    blind = replace(bundle, feature_flag_registry=UnavailableFeatureFlagRegistry())
+    assert _batch_worker(blind).run_once() is True
+    job = bundle.job_queue.get(job_id)
+    assert job.status == JobStatus.QUEUED and job.error_message == UNAVAILABLE
+    assert bundle.job_queue.get_pending_commit(job_id) == pending
+    assert bundle.audit_log.unresolved_events() == (event,) and _landed(bundle) == []
+    assert _batch_worker(bundle).run_once() is True
+    assert bundle.job_queue.get(job_id).status == JobStatus.SUCCEEDED and len(_landed(bundle)) == 2
+
+
+def test_8_refused_retry_keeps_a_dead_lettered_pending_batch_recoverable(tmp_path) -> None:
+    bundle, client, worker, _, job_id, event = _unresolved_batch(tmp_path, written=True, attempts=4)
+    assert bundle.job_queue.get(job_id).status == JobStatus.FAILED
+    _store_cutover(bundle)
+    before, pending = _jobs(bundle), bundle.job_queue.get_pending_commit(job_id)
+    refused = client.post(f"/api/v1/jobs/{job_id}/retries", headers=CUTOVER_HEADERS)
+    assert refused.status_code == 409 and refused.json()["detail"].startswith(RETIRED), refused.text
+    assert _jobs(bundle) == before and bundle.job_queue.get_pending_commit(job_id) == pending
+    assert bundle.audit_log.unresolved_events() == (event,)
+    _store_cutover(bundle, enabled=False)
+    assert client.post(f"/api/v1/jobs/{job_id}/retries", headers=CUTOVER_HEADERS).status_code == 202
+    assert worker.run_once() is True
+    assert bundle.job_queue.get(job_id).status == JobStatus.SUCCEEDED and len(_landed(bundle)) == 2
+    assert [row.event_id for row in _completion_audits(bundle)] == [event.event_id]

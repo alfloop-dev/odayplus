@@ -3,12 +3,16 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { DataStatusBadge, Table, type TableColumnSpec } from "@oday-plus/ui";
 import { Button, StatusBadge } from "./components";
+import { provenanceText } from "./avm/avmDealRoomClient";
 import { operatorSecurityHeaders } from "./operatorSecurityHeaders";
 import {
-  isObservedWindow, observedCalculation, operationalDimensionSpec, readCurrentForecast, recordedQualityAtRun,
-  visibleForecastCsv,
-  type ForecastBand, type ForecastReadGuardFactory, type ForecastReadResult, type ObservedCalculation,
-  type ObservedSourceEvent, type RecordedForecast,
+  downloadRecordedForecastReport, isObservedWindow, observedCalculation, operationalDimensionSpec,
+  readCurrentForecast, recordedQualityAtRun,
+  recordedRootCause, visibleForecastCsv,
+  type ForecastBand, type ForecastReadGuardFactory, type ForecastReadResult, type ForecastReportFormat,
+  type ObservedCalculation, type ObservedSourceEvent, type RecordedForecast, type RootCauseEvidenceRole,
+  type RootCauseJudgement,
+  type RootCauseUnavailableReason,
 } from "./storeOpsForecastClient";
 import styles from "./designAligned.module.css";
 
@@ -19,6 +23,19 @@ type Props = {
 const money = new Intl.NumberFormat("zh-TW", { maximumFractionDigits: 2 });
 const amount = (value: number | null) => value === null ? "未提供" : money.format(value);
 const percent = (value: number) => Number.isFinite(value * 100) ? `${amount(value * 100)}%` : `${value}（比例）`;
+// The heuristic index is shown as a plain number, never as a percentage, so it
+// cannot read as a probability; an unobserved value shows its reason, not 0.
+const turningPointText = (forecast: RecordedForecast) => {
+  const index = forecast.turningPointIndex;
+  const probability = forecast.turningPointCalibratedProbability;
+  const indexText = index.value === null ? `未觀測（${index.unobservedReason}）`
+    : `${amount(index.value)}（未校準啟發式指標，不是機率）`;
+  const probabilityText = probability.value === null
+    ? `未提供（${probability.calibrationStatus === "calibrated" ? "已校準" : "未校準"}；${probability.unobservedReason}）`
+    : `${percent(probability.value)}（已校準機率）`;
+  return `轉折啟發式指標：${indexText}；轉折校準機率：${probabilityText}；事件 ${index.eventDefinition.eventVersion}，`
+    + `標籤成熟窗 ${index.labelMaturityWindowDays / 7} 週（成熟於 ${index.labelMaturesAt}）`;
+};
 const quantity = (value: number | null, unit: string) => value === null ? "未提供"
   : unit === "ratio" ? percent(value) : amount(value);
 
@@ -185,6 +202,59 @@ export function StoreOpsForecastQuality({ read }: { read: ForecastRead }) {
   </div>;
 }
 
+const rootCauseUnavailable: Record<RootCauseUnavailableReason, string> = {
+  ROOT_CAUSE_CANDIDATE_UNPRODUCED: "尚未產生根因判定；不代表沒有原因。",
+  ROOT_CAUSE_EVIDENCE_UNAVAILABLE: "根因證據來源目前無法讀取或不在授權範圍；各原因維持未知。",
+  ROOT_CAUSE_SOURCE_MISMATCH: "根因判定與目前顯示的預測來源無法核對，因此不顯示。",
+};
+const judgementState: Record<RootCauseJudgement["state"], { label: string; tone: "warning" | "neutral" }> = {
+  supported: { label: "有支持證據", tone: "warning" },
+  contradicted: { label: "有反例證據", tone: "neutral" },
+  unknown: { label: "未知（證據不足或衝突）", tone: "neutral" },
+};
+const evidenceRole: Record<RootCauseEvidenceRole, string> = {
+  supporting: "支持", contradicting: "反例", source_event: "原始事件",
+  pending_execution: "規劃中（未記錄執行）",
+  excluded_unassessed: "排除（未評估）", excluded_stale: "排除（過期）",
+};
+
+/** Stage C rules over recorded sources; each family shows its basis and limits. */
+export function StoreOpsForecastRootCause({ forecast }: { forecast: RecordedForecast }) {
+  const root = recordedRootCause(forecast);
+  if (root.state !== "assessed") return <section data-testid="forecast-root-cause-unavailable" aria-label="根因判定">
+    <h5>根因判定</h5>
+    <p role="status">{rootCauseUnavailable[root.reason]}</p>
+  </section>;
+  return <section data-testid="forecast-root-cause-assessed" aria-label="根因判定">
+    <h5>根因判定（規則判定，非因果估計）</h5>
+    <p role="status">依已記錄的預測、營運維度與事件來源逐項判定；未估計因果效果，也未驗證準確度。相似趨勢或相關性不視為原因。</p>
+    <dl>
+      <dt>判定方法／版本</dt><dd>{root.methodId}／{root.methodVersion}</dd>
+      <dt>觀測窗</dt><dd>{root.observationWindow.start} 至 {root.observationWindow.end}</dd>
+      <dt>預測起點</dt><dd>{root.predictionOriginTime}</dd>
+      <dt>證據／來源雜湊</dt><dd>{root.evidenceId}／{root.sourceSha256}</dd>
+    </dl>
+    <ul>
+      {root.judgements.map(row => <li key={row.category} data-testid={`root-cause-${row.category}`}>
+        <StatusBadge tone={judgementState[row.state].tone}>{row.category}：{judgementState[row.state].label}</StatusBadge>
+        <p>{row.rationale}（{row.reasonCode}）</p>
+        {row.evidence.length > 0 ? <ul aria-label={`${row.category} 依據`}>
+          {row.evidence.map(ref => <li key={`${ref.role}:${ref.sourceKind}:${ref.sourceId}:${ref.sourceVersion}`}>
+            {evidenceRole[ref.role]}：{ref.sourceKind} {ref.sourceId}（版本 {ref.sourceVersion}）；記錄於 {ref.recordedAt}；觀測 {ref.observedStart} 至 {ref.observedEnd}
+          </li>)}
+        </ul> : <p>未引用任何已記錄來源。</p>}
+        {row.limitations.length > 0 ? <p>限制：{row.limitations.join("；")}</p> : null}
+        {Object.keys(row.calculation).length > 0 ? <details>
+          <summary>計算</summary>
+          <dl>{Object.entries(row.calculation).map(([key, value]) => <div key={key}>
+            <dt>{key}</dt><dd>{value === null ? "未提供" : String(value)}</dd>
+          </div>)}</dl>
+        </details> : null}
+      </li>)}
+    </ul>
+  </section>;
+}
+
 export function StoreOpsForecastSection(props: Props) {
   const read = useStoreOpsForecastRead(props);
   return <StoreOpsForecastView read={read} storeId={props.storeId} />;
@@ -208,7 +278,11 @@ export function StoreOpsForecastView({ read, storeId, showQuality = true }: { re
   const numerator = forecast ? (forecast.metricNumerator ?? forecast.actualRevenue) : 0;
   const denominator = forecast ? (forecast.metricDenominator ?? forecast.siteScoreBaselineP50) : null;
   const metricVal = forecast ? (forecast.metricValue ?? forecast.siteScoreGapRatio) : 0;
-  const dataProvenance = forecast?.dataProvenance ?? forecast?.producerBinding?.dataProvenance ?? "未提供";
+  const claimed = forecast?.dataProvenance ?? forecast?.producerBinding?.dataProvenance ?? null;
+  const classified = forecast?.sourceClassification?.businessData ?? "未提供";
+  // The server's classification leads; a differing submitted word is only a claim.
+  const dataProvenance = claimed === null || claimed === classified
+    ? classified : `${classified}；來源自述 ${claimed}，未經伺服器核對`;
   const sourceEventIds = forecast?.sourceEventIds ?? forecast?.producerBinding?.sourceEventIds ?? [];
   const observationColumns: TableColumnSpec<{ id: string }>[] = [
     { id: "windowStart", header: "觀測窗起", render: () => observationWindow?.start ?? "未提供" },
@@ -249,6 +323,33 @@ export function StoreOpsForecastView({ read, storeId, showQuality = true }: { re
     }
   };
 
+  const exportVerified = async (format: ForecastReportFormat) => {
+    if (!forecast || exporting || context.current !== contextKey) return;
+    const epoch = generation.current;
+    const current = () => epoch === generation.current && context.current === contextKey;
+    const guard = sourceGuard.current;
+    setExportError(false);
+    setExporting(true);
+    let url: string | null = null;
+    try {
+      const report = await downloadRecordedForecastReport({
+        issueId: `ISS-FC-${forecast.alertId}`,
+        storeId,
+        forecast,
+        format,
+        headers: operatorSecurityHeaders(JSON.parse(contextKey)[3] as string),
+        guard: guard ? async () => current() && await guard() : undefined,
+      });
+      if (!current()) return;
+      url = URL.createObjectURL(report.blob);
+      const link = document.createElement("a"); link.href = url; link.download = report.filename; link.click();
+    } catch { if (current()) setExportError(true); }
+    finally {
+      if (url !== null) URL.revokeObjectURL(url);
+      if (current()) setExporting(false);
+    }
+  };
+
   return <div className={styles.forecastChartSection} role="tabpanel" id="store-evidence-panel"
     aria-labelledby="store-evidence-tab-forecastOps" tabIndex={0} data-testid={forecast ? "store-forecast-recorded" : "store-forecast-unavailable"}>
     <h4 id={title}>{heading}</h4>
@@ -263,10 +364,10 @@ export function StoreOpsForecastView({ read, storeId, showQuality = true }: { re
           <p>計算方式：{spec.formulaLabel}；來源型態：{dataProvenance}{forecast.modelBinding === null ? "（未訓練模型）" : ""}。</p>
         </> : spec?.key === "unit_cost" ? <>
           <p>實際單位費用：{amount(numerator)} {unit}；基準單位費用：{amount(denominator)} {unit}。</p>
-          <p>相對基準偏離：{percent(metricVal)}；計算方式：{spec.formulaLabel}{forecast.modelBinding !== null ? `；軌跡：${forecast.trajectoryClass}；轉折機率：${percent(forecast.turningPointProbability)}` : `；來源型態：${dataProvenance}（未訓練模型）`}。</p>
+          <p>相對基準偏離：{percent(metricVal)}；計算方式：{spec.formulaLabel}{forecast.modelBinding !== null ? `；軌跡：${forecast.trajectoryClass}；${turningPointText(forecast)}` : `；來源型態：${dataProvenance}（未訓練模型）`}。</p>
         </> : <>
           <p>實際營收：{amount(forecast.actualRevenue)}；SiteScore P50 基準：{amount(forecast.siteScoreBaselineP50)}（{unit}）。</p>
-          <p>軌跡：{forecast.trajectoryClass}；相對基準差距：{percent(forecast.siteScoreGapRatio)}；轉折機率：{percent(forecast.turningPointProbability)}。</p>
+          <p>軌跡：{forecast.trajectoryClass}；相對基準差距：{percent(forecast.siteScoreGapRatio)}；<span data-testid="forecast-turning-point">{turningPointText(forecast)}</span>。</p>
         </>}
         {spec ? <>
           <p role="status">營運維度：{spec.label}（{spec.key}）；觀測量單位：{spec.unit}；比較值單位：{spec.metricValueUnit}；觀測窗：{spec.window}；分母：{spec.denominatorLabel}。</p>
@@ -286,7 +387,13 @@ export function StoreOpsForecastView({ read, storeId, showQuality = true }: { re
         <Button size="sm" disabled={exporting} onClick={() => void exportVisible()}>
           {observed ? "匯出目前顯示的觀測 CSV" : "匯出目前顯示的預測 CSV"}
         </Button>
+        {(["json", "csv", "pdf"] as const).map(format => (
+          <Button key={format} size="sm" disabled={exporting} onClick={() => void exportVerified(format)}>
+            下載已驗證報告 {format.toUpperCase()}
+          </Button>
+        ))}
         {exportError ? <p role="alert">匯出未完成，請重試。</p> : null}
+        <StoreOpsForecastRootCause forecast={forecast} />
         <details>
           <summary>版本與來源</summary>
           <dl>
@@ -307,12 +414,16 @@ export function StoreOpsForecastView({ read, storeId, showQuality = true }: { re
             </> : forecast.producerBinding ? <>
               <dt>計算來源</dt><dd>{forecast.producerBinding.producerKind}（{forecast.producerBinding.engine}）</dd>
               <dt>產生器／版本</dt><dd>{forecast.producerBinding.producerName}／{forecast.producerBinding.producerVersion}</dd>
-              <dt>資料來源型態</dt><dd>{dataProvenance}</dd>
+              <dt>來源自述（未核對）</dt><dd>{claimed ?? "未提供"}</dd>
               <dt>模型訓練狀態</dt><dd>未訓練模型（規則計算）</dd>
               <dt>原始事件</dt><dd>{sourceEventIds.join("、")}</dd>
             </> : null}
             <dt>特徵版本</dt><dd>{forecast.featureVersion}</dd>
             <dt>告警政策</dt><dd>{forecast.policy.id}／{forecast.policy.version}／{forecast.policy.versionId}</dd>
+            <dt>資料來源分類（與報告相同）</dt>
+            <dd data-testid="forecast-source-classification">
+              {forecast.sourceClassification ? provenanceText(forecast.sourceClassification) : "未提供"}
+            </dd>
             <dt>來源快照</dt><dd>{forecast.sourceSnapshotIds.join("、")}</dd>
           </dl>
         </details>

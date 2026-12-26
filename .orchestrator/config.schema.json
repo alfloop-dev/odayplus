@@ -1267,11 +1267,68 @@
         "runner_heartbeat_interval_seconds": {
           "type": "integer"
         },
+        "runner_nice": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 19
+        },
         "supersede_grace_seconds": {
           "type": "integer"
         },
         "worker_lease_seconds": {
           "type": "integer"
+        }
+      },
+      "additionalProperties": false
+    },
+    "worker_scratch_cleanup": {
+      "type": "object",
+      "description": "Periodic removal of idle per-run scratch directories and worker leftovers in the temp directory.",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Default false."
+        },
+        "root": {
+          "type": "string",
+          "description": "Temp directory swept beside worker-runtime/scratch. Defaults to the system temp directory."
+        },
+        "interval_seconds": {
+          "type": "number",
+          "minimum": 60,
+          "description": "Seconds between sweeps (default 3600, at least 60)."
+        },
+        "idle_hours": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Remove an entry nothing changed for this long (default 24)."
+        },
+        "protected_idle_hours": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Same, for unsaved git work and paths named in the board or runtime state (default 72)."
+        },
+        "pytest_keep_runs": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Newest pytest run directories always kept (default 3)."
+        },
+        "max_runtime_seconds": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Stop a sweep after this long; the next one continues (default 1800)."
+        },
+        "log_retention_days": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Keep the daily lists of removed entries this long (default 14)."
+        },
+        "exclude": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Additional glob patterns for temp entries that are never removed."
         }
       },
       "additionalProperties": false

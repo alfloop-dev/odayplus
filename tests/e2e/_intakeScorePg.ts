@@ -202,13 +202,47 @@ export async function openPgScenario(page: Page, options: {
   return { api, scenario };
 }
 
+/**
+ * Reload once and return, in the given order, the response to the first GET the
+ * new document issued for each exact path. Callers keep their own status, body
+ * and identity assertions.
+ */
+export async function reloadAndRead(page: Page, paths: readonly string[]) {
+  // The old document keeps reading until the new one commits, and its response
+  // bodies are discarded at that commit. Adopt only a GET issued afterwards.
+  const issuedAfterReload = new Set<import("@playwright/test").Request>();
+  let answered = false, committed = false;
+  const observeResponse = (candidate: import("@playwright/test").Response) => {
+    if (candidate.request().isNavigationRequest() && candidate.frame() === page.mainFrame()) answered = true;
+  };
+  const observeCommit = (frame: import("@playwright/test").Frame) => {
+    // Next's same-document URL updates also fire this event before the reload answers.
+    if (answered && frame === page.mainFrame()) committed = true;
+  };
+  const observeRequest = (request: import("@playwright/test").Request) => {
+    if (committed) issuedAfterReload.add(request);
+  };
+  page.on("response", observeResponse);
+  page.on("framenavigated", observeCommit);
+  page.on("request", observeRequest);
+  try {
+    const reads = Promise.all(paths.map((path) => page.waitForResponse((candidate) =>
+      issuedAfterReload.has(candidate.request()) && candidate.request().method() === "GET"
+        && new URL(candidate.url()).pathname === path)));
+    const [responses] = await Promise.all([reads, page.reload()]);
+    return responses;
+  } finally {
+    page.off("response", observeResponse);
+    page.off("framenavigated", observeCommit);
+    page.off("request", observeRequest);
+  }
+}
+
+export const pgIntakePath = (scenario: PgScenario) => `/api/v1/operator/network-listings/intake/${scenario.intake_id}`;
+
 /** A document reload is not completion of the original async Intake read. */
 export async function reloadPgIntake(page: Page, scenario: PgScenario) {
-  const [response] = await Promise.all([
-    page.waitForResponse((candidate) => candidate.request().method() === "GET"
-      && new URL(candidate.url()).pathname === `/api/v1/operator/network-listings/intake/${scenario.intake_id}`),
-    page.reload(),
-  ]);
+  const [response] = await reloadAndRead(page, [pgIntakePath(scenario)]);
   expect(response.status(), await response.text()).toBe(200);
   const record = await response.json();
   expect(record.id).toBe(scenario.intake_id);

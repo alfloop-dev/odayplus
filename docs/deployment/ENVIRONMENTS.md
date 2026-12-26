@@ -31,7 +31,7 @@ blue-green rollout, and Supervisor/Auto Worker task DAG are defined in
 
 The system uses a single CI/CD release workflow entrypoint (`.github/workflows/deploy-dev.yml`, named `Runtime Release`) to orchestrate releases across all environments:
 
-1. **Release authority**: Automatic dev uses the standing policy in `delivery_toolchain/release/automatic_dev.py`: actual successful same-repository push CI for the exact current protected dev commit, plus the same-run built manifest and all four immutable images passing existing manifest/profile/sources-off validators. This policy cannot admit staging or production. Manual releases retain `check_runtime_admission.py`, the signed Supervisor lease and staged registry. Staging and production also wait for required human environment reviewers.
+1. **Release authority**: Automatic dev uses the standing policy in `delivery_toolchain/release/automatic_dev.py`: actual successful same-repository push CI for the exact protected dev commit (still on dev history and, once dev has moved on, newer than the deployed release), plus the same-run built manifest and all four immutable images passing existing manifest/profile/sources-off validators. This policy cannot admit staging or production. Manual releases retain `check_runtime_admission.py`, the signed Supervisor lease and staged registry. Staging and production also wait for required human environment reviewers.
 2. **Build Once**: The first dispatch leaves the four optional image handoff inputs empty, so a dedicated `build` job runs secret scanning, SAST (Bandit), SBOM generation, and container image builds/Cosign signing once. It resolves the pushed tags to four immutable digests and publishes them as the cross-environment handoff. Staging and production dispatches pass all four `repo/service@sha256:...` values, skip the build job, and reuse the exact same images.
 3. **Deploy by Digest**:
    - **`dev`**: Deploys immutable digests, executes migrations, runs live preflight, Cloud Run Job validations, and live E2E gate.
@@ -43,10 +43,30 @@ The system uses a single CI/CD release workflow entrypoint (`.github/workflows/d
 CI's final `automatic-dev-release` job dispatches the existing Runtime Release
 with `phase=auto`, `environment=dev`, the exact commit and triggering CI run ID.
 The release waits for that CI run to finish and independently checks its identity
-and conclusion. PR, fork, failed and superseded CI cannot deploy. `GITHUB_TOKEN`
+and conclusion. PR, fork and failed CI cannot deploy. `GITHUB_TOKEN`
 needs `actions: write` only in the dispatch job; no personal token or per-candidate
 human signoff is needed. The initial automated profile is `dev-admin`: missing
 models remain unavailable and full product/production readiness is not claimed.
+
+A merge into `dev` while CI or a release is running does not stop that commit's
+release. A commit that dev has moved past still releases when GitHub's compare
+API proves both that it is on `dev` history and that it is newer than the
+deployed release; the newer commit releases afterwards from its own CI. Four
+checkpoints re-read CI, branch protection and `dev` history (preflight,
+predecessor discovery, admission and the last check before mutation). The
+deployed release is compared at preflight, at predecessor discovery and, because
+rerunning only a failed deploy job skips those two, again before mutation:
+
+```text
+Automatic dev release refused: Candidate <sha> is not newer than the deployed dev release <sha>; dev is never moved back or sideways automatically.
+Automatic dev release refused: Candidate is not on the dev history.
+```
+
+Neither refusal changes live `dev`, and rerunning the old run is refused again.
+CI can finish out of order, and the lane keeps only one pending run, so a late
+older CI requests nothing while a release of the same or a newer commit is
+unfinished or was the last success (`No new release: dev release <sha> already
+covers this commit.`).
 
 Automatic and manual dev deployments share one concurrency lane and never cancel
 an active migration. Manual and automatic builds of one release SHA share one

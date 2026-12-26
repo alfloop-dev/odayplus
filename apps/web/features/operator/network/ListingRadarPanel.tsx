@@ -18,6 +18,8 @@ import { intakePathSelection, parseUrlState } from "./intake/urlState";
 import { MERGE_DENIED_NOTE, canMergeListing } from "./listingPermissions";
 import { resolveListingAction, type ListingWriteContext } from "./listingActions";
 import { resolveListingNavigation, type ListingNavigation, type ListingNavigationTarget } from "./listingNavigation";
+import type { ListingHistoryReader } from "./listingHistoryClient";
+import { ListingHistoryDetail } from "./ListingPhotoHistory";
 
 type NetworkListingDetail = Listing & {
   archivedReason?: string;
@@ -55,6 +57,7 @@ export function ListingRadarPanel({
   activeRoleId,
   busyListingId,
   canonicalIntakeReadContext,
+  historyReader,
   intakeKind,
   intakeDetailOpen = false,
   listings,
@@ -74,6 +77,8 @@ export function ListingRadarPanel({
   activeRoleId: OperatorRoleId;
   busyListingId?: string | null;
   canonicalIntakeReadContext?: CanonicalIntakeReadContext;
+  /** Session-bound reader of the selected listing's photos and update history. */
+  historyReader?: ListingHistoryReader | null;
   intakeKind?: IntakeUrlState["intakeKind"];
   /**
    * True while the canonical intake detail owns the page. Package 10 puts the
@@ -187,6 +192,7 @@ export function ListingRadarPanel({
       {listingsReadFailure ? (
         <OperatorDataUnavailableGate
           failure={listingsReadFailure}
+          headingLevel={3}
           onRetry={() => window.location.reload()}
           status="error"
         />
@@ -229,7 +235,7 @@ export function ListingRadarPanel({
               onClick={() => setFilterMode(filterMode === "selected" ? "all" : "selected")}
               type="button"
             >
-              {filterMode === "selected" ? `${selectedHeatZoneId ?? "ALL"} · ${selectedZoneLabel ?? "All zones"}` : "全部區域"}
+              {(filterMode === "selected" && [selectedHeatZoneId, selectedZoneLabel].filter(Boolean).join(" · ")) || "全部區域"}
             </button>
             <button
               className={styles.filterClearButton}
@@ -294,15 +300,15 @@ export function ListingRadarPanel({
                         <span>{rowRecommendation(row, mergeTarget)}</span>
                       </div>
                       <div className={styles.radarEvidence}>
-                        {row.isDuplicate ? <span className={styles.flag}>Dup {mergeTarget ?? ""}</span> : null}
+                        {row.isDuplicate ? <span className={styles.flag}>重複 {mergeTarget ?? ""}</span> : null}
                         {row.hardRuleFailures.length ? (
                           <span className={styles.flagRisk}>{row.hardRuleFailures.join("; ")}</span>
                         ) : null}
-                        {row.hardRuleStatus === "unmeasured" ? <span className={styles.muted}>硬規則尚未檢核</span> : !row.isDuplicate && !row.hardRuleFailures.length ? <span className={styles.muted}>Clean</span> : null}
-                        {listing?.mergedIntoId ? <small>merged into {listing.mergedIntoId}</small> : null}
+                        {row.hardRuleStatus === "unmeasured" ? <span className={styles.muted}>硬規則尚未檢核</span> : !row.isDuplicate && !row.hardRuleFailures.length ? <span className={styles.muted}>檢核通過</span> : null}
+                        {listing?.mergedIntoId ? <small>已併入 {listing.mergedIntoId}</small> : null}
                         {listing?.archivedReason ? <small>{listing.archivedReason}</small> : null}
                         <small data-testid={`listing-evidence-${row.id}`}>
-                          {evidence.length} evidence refs{evidence.length ? ` · ${evidence.join(", ")}` : ""}
+                          {evidence.length} 筆證據{evidence.length ? ` · ${evidence.join(", ")}` : ""}
                         </small>
                       </div>
                       <div className={styles.rowActions}>
@@ -354,7 +360,7 @@ export function ListingRadarPanel({
                 })}
               </div>
             ) : (
-              <div className={styles.emptyState}>No listings match the selected filter</div>
+              <div className={styles.emptyState}>沒有符合篩選條件的物件</div>
             )}
           </section>
 
@@ -368,7 +374,7 @@ export function ListingRadarPanel({
                   <h3>{listingTitle(selectedRow)}</h3>
                   <p>{selectedRow.sourceName} · {selectedListing?.sourceUrl ?? "source evidence retained"}</p>
                 </div>
-                <div className={styles.listingPhotoPlaceholder}>物件照片 placeholder</div>
+                <ListingHistoryDetail listingId={selectedRow.id} reader={historyReader} />
                 <dl className={styles.listingDetailRows}>
                   <DetailRow label="正規化地址">{selectedRow.address}</DetailRow>
                   <DetailRow label="租金／坪數">{selectedRow.rentLabel} · {selectedRow.areaPing} ping</DetailRow>
@@ -422,7 +428,7 @@ export function ListingRadarPanel({
                 ) : null}
               </>
             ) : (
-              <div className={styles.emptyState}>No listing selected</div>
+              <div className={styles.emptyState}>尚未選取物件</div>
             )}
           </aside>
         </div>

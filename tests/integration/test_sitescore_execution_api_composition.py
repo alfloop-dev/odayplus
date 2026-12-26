@@ -391,3 +391,184 @@ def test_retained_report_unknown_identity_does_not_release_numeric_rows(canonica
             assert response.json()["detail"] == expected
             assert "items" not in response.json() and "versions" not in response.json()
     assert _pg_business_rows(canonical_bundle) == before
+
+
+@pytest.mark.requires_live_env
+def test_saved_wired_report_exposes_v3_feasibility_economics_via_sitescore_get_endpoints(canonical_bundle, monkeypatch):
+    tenant, actor, candidate, _, _ = _saved_sql_read_domain(canonical_bundle)[0]
+    repository = canonical_bundle._scoped_repository("sitescore_repository", tenant)
+    legacy = repository.latest(candidate)
+    wired = repository.save_report(
+        replace(
+            legacy,
+            feasibility_assessment={
+                "contract_id": "odayplus.physical-feasibility.v1",
+                "contract_version": "1.0.0",
+                "document_id": "feas-doc-api-1",
+                "site_id": candidate,
+                "decision": {"recommendation": "FEASIBLE", "reasons": []},
+                "metadata": {
+                    "policy_version": "physical-feasibility-gate-v3",
+                    "approved_survey_ids": ["survey-api-1"],
+                    "binding_recommendation_allowed": True,
+                    "source_market_context_id": "ctx-api-1",
+                    "source_market_context_sha256": "a" * 64,
+                },
+            },
+            economics_assessment={
+                "contract_id": "odayplus.site-economics.v1",
+                "contract_version": "1.0.0",
+                "engine_version": "site-economics-simulator-v1.2.0",
+                "document_id": "econ-doc-api-1",
+                "status": "available",
+                "format_code": "ODAY_G2",
+                "format_version": "2.0.0-engineering",
+                "assumption_version": "ODAY_G2@2.0.0-engineering:synthetic",
+                "decision": {"recommendation": "GO", "reasons": ["positive_npv"], "risk_flags": []},
+                "metrics": {
+                    "levered_npv": 1_250_000.0,
+                    "unlevered_npv": 950_000.0,
+                    "levered_irr": 0.24,
+                    "simple_payback": {"payback_months": 24.5, "is_censored": False},
+                    "average_monthly_ebitda": 120_000.0,
+                    "total_initial_cash_outlay": 2_900_000.0,
+                },
+            },
+            sitescore_v3_assessment={
+                "contract_id": "odayplus.sitescore-v3.v1",
+                "contract_version": "1.0.0",
+                "document_id": "v3-doc-api-1",
+                "manifest_id": "mf-api-1",
+                "source_market_context_sha256": "a" * 64,
+                "assessment": {
+                    "availability": "AVAILABLE",
+                    "readiness": "READY",
+                    "decision": "GO",
+                    "components": {
+                        "demand_score": 0.8,
+                        "format_score": 0.9,
+                        "ramp_score": 0.85,
+                        "cannibalization_score": 0.1,
+                        "economics_score": 0.95,
+                        "policy_score": 1.0,
+                    },
+                    "reasons": [],
+                },
+            },
+            decision_provenance={
+                "tenant_id": tenant,
+                "manifest_id": "mf-api-1",
+                "market_context_sha256": "a" * 64,
+                "approved_survey_ids": ["survey-api-1"],
+                "assumption_version": "ODAY_G2@2.0.0-engineering:synthetic",
+            },
+            missing_data_reasons=(),
+        )
+    )
+    app = create_app(persistence=canonical_bundle, external_provider_validation=SimpleNamespace(ok=True, errors=(), mode="live"))
+    headers = _signed_sql_headers(canonical_bundle, monkeypatch)(tenant, actor)
+    with TestClient(app) as client:
+        listed = client.get("/api/v1/sitescore/reports", headers=headers)
+        assert listed.status_code == 200, listed.text
+        item = listed.json()["items"][0]
+        assert item["sitescoreV3"]["decision"] == "GO"
+        assert item["feasibility"]["recommendation"] == "FEASIBLE"
+        assert item["economics"]["status"] == "available"
+        assert item["decisionProvenance"]["manifest_id"] == "mf-api-1"
+        assert item["missingDataReasons"] == []
+
+        history = client.get(f"/api/v1/sitescore/reports/{candidate}", headers=headers)
+        assert history.status_code == 200, history.text
+        versions = history.json()["versions"]
+        assert len(versions) == 3
+        assert "sitescore_v3_assessment" not in versions[0]
+        assert versions[-1] == wired.to_dict()
+        assert versions[-1]["sitescore_v3_assessment"]["document_id"] == "v3-doc-api-1"
+        assert versions[-1]["economics_assessment"]["metrics"]["levered_npv"] == 1_250_000.0
+        assert versions[-1]["feasibility_assessment"]["metadata"]["approved_survey_ids"] == ["survey-api-1"]
+
+
+def test_build_persistence_shares_env_wired_facade_and_format_registry(tmp_path, monkeypatch):
+    import json
+
+    from apps.api.oday_api.main import create_app
+    from shared.infrastructure.persistence.factory import (
+        MARKET_DATA_DOCUMENTS_PATH_ENV,
+        TARGET_FORMAT_REGISTRY_PATH_ENV,
+        build_persistence,
+    )
+    from tests.site_economics_fixtures import synthetic_g2_format
+
+    # Unconfigured env leaves market_data_facade None (preserves fail-closed readiness gate).
+    monkeypatch.delenv(MARKET_DATA_DOCUMENTS_PATH_ENV, raising=False)
+    monkeypatch.delenv(TARGET_FORMAT_REGISTRY_PATH_ENV, raising=False)
+    unconfigured = build_persistence(mode="memory")
+    assert unconfigured.market_data_facade is None
+    assert unconfigured.target_format_registry is None
+
+    # Configured env wires shared MarketDataFacade and TargetFormatRegistry through build_persistence.
+    docs_dir = tmp_path / "market_data"
+    docs_dir.mkdir()
+    formats_path = tmp_path / "formats.json"
+    formats_path.write_text(
+        json.dumps([synthetic_g2_format().to_dict()]),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv(MARKET_DATA_DOCUMENTS_PATH_ENV, str(docs_dir))
+    monkeypatch.setenv(TARGET_FORMAT_REGISTRY_PATH_ENV, str(formats_path))
+    monkeypatch.delenv("ODP_REQUIRE_LIVE_DATA", raising=False)
+
+    bundle = build_persistence(mode="durable", db_path=tmp_path / "env-wired.sqlite3")
+    try:
+        assert bundle.market_data_facade is not None
+        assert bundle.market_data_facade.auth_engine.audit_log is bundle.audit_log
+        assert bundle.target_format_registry is not None
+        assert bundle.format_registry().get("ODAY_G2").format_version == "2.0.0-engineering"
+
+        app = create_app(
+            persistence=bundle,
+            external_provider_validation=SimpleNamespace(ok=True, errors=(), mode="live"),
+        )
+        assert app.state.market_intelligence_service is not None
+        assert app.state.market_intelligence_service.repository.facade is bundle.market_data_facade
+    finally:
+        bundle.engine.close()
+
+
+@pytest.mark.parametrize("file_order", ["original_first", "rerelease_first"])
+def test_file_backed_market_documents_reject_conflicting_duplicate_ids_in_any_order(tmp_path, file_order):
+    """File order never chooses between two releases sharing contract and document ID."""
+    import json
+    from copy import deepcopy
+
+    from modules.external_data.infrastructure.data_platform_client import (
+        DataPlatformClient,
+        DataPlatformValidationError,
+    )
+    from shared.infrastructure.persistence.factory import _FileBackedDataPlatformTransport
+    from tests.integration.test_sitescore_execution_postgresql import _released_market_context_doc
+
+    site, tenant = "site-duplicate-release", "tenant-duplicate-release"
+    original = _released_market_context_doc(site, tenant, manifest_id="mf-duplicate")
+    rereleased = deepcopy(original)
+    rereleased["generated_at"] = "2026-12-22T00:00:00Z"
+    rereleased["contexts"][0]["identity"]["metadata"]["zoning"] = "residential_only"
+    assert rereleased["document_id"] == original["document_id"]
+    first, second = (original, rereleased) if file_order == "original_first" else (rereleased, original)
+
+    identical = tmp_path / "identical"
+    identical.mkdir()
+    (identical / "a.json").write_text(json.dumps(original), encoding="utf-8")
+    (identical / "b.json").write_text(json.dumps({"documents": [original]}), encoding="utf-8")
+    same = DataPlatformClient(transport=_FileBackedDataPlatformTransport(identical))
+    assert same.get_site_market_context_document(site_id=site, tenant_id=tenant).document_id == original["document_id"]
+
+    conflicting = tmp_path / "conflicting"
+    conflicting.mkdir()
+    (conflicting / "a.json").write_text(json.dumps(first), encoding="utf-8")
+    (conflicting / "b.json").write_text(json.dumps(second), encoding="utf-8")
+    client = DataPlatformClient(transport=_FileBackedDataPlatformTransport(conflicting))
+    for lookup in ({"site_id": site, "tenant_id": tenant}, {"document_id": original["document_id"]}):
+        with pytest.raises(DataPlatformValidationError) as denied:
+            client.get_site_market_context_document(**lookup)
+        assert "document:ambiguous_target" in denied.value.details["integrity_violations"]

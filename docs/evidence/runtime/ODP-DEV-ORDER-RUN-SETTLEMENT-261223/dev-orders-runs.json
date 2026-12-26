@@ -1,0 +1,2842 @@
+{
+ "data_label": "SIMULATED",
+ "observed_through": "2026-12-23T02:17Z",
+ "source": "GitHub Actions logs; not a live database read",
+ "runs": [
+  {
+   "run_id": null,
+   "partition_key": "2026-05-01__2026-05-08",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 0,
+   "started_at": "2026-11-11T12:16:06Z",
+   "source": "actions/runs/43018462413 (derived: job cancelled before its receipt)"
+  },
+  {
+   "run_id": null,
+   "partition_key": "2026-05-08__2026-05-15",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 30,
+   "started_at": "2026-11-11T12:16:06Z",
+   "source": "actions/runs/43018462413 (derived: job cancelled before its receipt)"
+  },
+  {
+   "run_id": null,
+   "partition_key": "2026-05-15__2026-05-22",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 210,
+   "started_at": "2026-11-11T12:16:06Z",
+   "source": "actions/runs/43018462413 (derived: job cancelled before its receipt)"
+  },
+  {
+   "run_id": null,
+   "partition_key": "2026-05-22__2026-05-29",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 210,
+   "started_at": "2026-11-11T12:16:06Z",
+   "source": "actions/runs/43018462413 (derived: job cancelled before its receipt)"
+  },
+  {
+   "run_id": null,
+   "partition_key": "2026-05-29__2026-06-05",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 210,
+   "started_at": "2026-11-11T12:16:06Z",
+   "source": "actions/runs/43018462413 (derived: job cancelled before its receipt)"
+  },
+  {
+   "run_id": null,
+   "partition_key": "2026-06-05__2026-06-12",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 210,
+   "started_at": "2026-11-11T12:16:06Z",
+   "source": "actions/runs/43018462413 (derived: job cancelled before its receipt)"
+  },
+  {
+   "run_id": null,
+   "partition_key": "2026-06-12__2026-06-19",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 210,
+   "started_at": "2026-11-11T12:16:06Z",
+   "source": "actions/runs/43018462413 (derived: job cancelled before its receipt)"
+  },
+  {
+   "run_id": null,
+   "partition_key": "2026-06-19__2026-06-26",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 210,
+   "started_at": "2026-11-11T12:16:06Z",
+   "source": "actions/runs/43018462413 (derived: job cancelled before its receipt)"
+  },
+  {
+   "run_id": null,
+   "partition_key": "2026-06-26__2026-07-03",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 210,
+   "started_at": "2026-11-11T12:16:06Z",
+   "source": "actions/runs/43018462413 (derived: job cancelled before its receipt)"
+  },
+  {
+   "run_id": null,
+   "partition_key": "2026-07-03__2026-07-10",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 210,
+   "started_at": "2026-11-11T12:16:06Z",
+   "source": "actions/runs/43018462413 (derived: job cancelled before its receipt)"
+  },
+  {
+   "run_id": null,
+   "partition_key": "2026-07-10__2026-07-17",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 210,
+   "started_at": "2026-11-11T12:16:06Z",
+   "source": "actions/runs/43018462413 (derived: job cancelled before its receipt)"
+  },
+  {
+   "run_id": null,
+   "partition_key": "2026-07-17__2026-07-24",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 210,
+   "started_at": "2026-11-11T12:16:06Z",
+   "source": "actions/runs/43018462413 (derived: job cancelled before its receipt)"
+  },
+  {
+   "run_id": null,
+   "partition_key": "2026-07-24__2026-07-31",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 210,
+   "started_at": "2026-11-11T12:16:06Z",
+   "source": "actions/runs/43018462413 (derived: job cancelled before its receipt)"
+  },
+  {
+   "run_id": null,
+   "partition_key": "2026-07-31__2026-08-07",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 210,
+   "started_at": "2026-11-11T12:16:06Z",
+   "source": "actions/runs/43018462413 (derived: job cancelled before its receipt)"
+  },
+  {
+   "run_id": null,
+   "partition_key": "2026-08-07__2026-08-14",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 210,
+   "started_at": "2026-11-11T12:16:06Z",
+   "source": "actions/runs/43018462413 (derived: job cancelled before its receipt)"
+  },
+  {
+   "run_id": null,
+   "partition_key": "2026-08-14__2026-08-21",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 210,
+   "started_at": "2026-11-11T12:16:06Z",
+   "source": "actions/runs/43018462413 (derived: job cancelled before its receipt)"
+  },
+  {
+   "run_id": null,
+   "partition_key": "2026-08-21__2026-08-28",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 210,
+   "started_at": "2026-11-11T12:16:06Z",
+   "source": "actions/runs/43018462413 (derived: job cancelled before its receipt)"
+  },
+  {
+   "run_id": null,
+   "partition_key": "2026-08-28__2026-09-04",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 210,
+   "started_at": "2026-11-11T12:16:06Z",
+   "source": "actions/runs/43018462413 (derived: job cancelled before its receipt)"
+  },
+  {
+   "run_id": null,
+   "partition_key": "2026-09-04__2026-09-11",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 210,
+   "started_at": "2026-11-11T12:16:06Z",
+   "source": "actions/runs/43018462413 (derived: job cancelled before its receipt)"
+  },
+  {
+   "run_id": null,
+   "partition_key": "2026-09-11__2026-09-18",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 210,
+   "started_at": "2026-11-11T12:16:06Z",
+   "source": "actions/runs/43018462413 (derived: job cancelled before its receipt)"
+  },
+  {
+   "run_id": null,
+   "partition_key": "2026-09-18__2026-09-25",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 210,
+   "started_at": "2026-11-11T12:16:06Z",
+   "source": "actions/runs/43018462413 (derived: job cancelled before its receipt)"
+  },
+  {
+   "run_id": null,
+   "partition_key": "2026-09-25__2026-10-02",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 210,
+   "started_at": "2026-11-11T12:16:06Z",
+   "source": "actions/runs/43018462413 (derived: job cancelled before its receipt)"
+  },
+  {
+   "run_id": null,
+   "partition_key": "2026-10-02__2026-10-09",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 210,
+   "started_at": "2026-11-11T12:16:06Z",
+   "source": "actions/runs/43018462413 (derived: job cancelled before its receipt)"
+  },
+  {
+   "run_id": null,
+   "partition_key": "2026-10-09__2026-10-16",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 210,
+   "started_at": "2026-11-11T12:16:06Z",
+   "source": "actions/runs/43018462413 (derived: job cancelled before its receipt)"
+  },
+  {
+   "run_id": "4d1e4c36-fa3d-47fa-806c-c932117e5a8b",
+   "partition_key": "2026-10-16__2026-10-23",
+   "recorded_window": false,
+   "status": "RUNNING",
+   "processed": 0,
+   "started_at": "2026-11-11T13:55:02Z",
+   "source": "actions/runs/43018462413"
+  },
+  {
+   "run_id": "9903ec60-76d5-464c-a939-b1ea1b45dd3b",
+   "partition_key": "2026-05-01__2026-06-01",
+   "recorded_window": false,
+   "status": "RECONCILIATION_FAILED",
+   "processed": 540,
+   "started_at": "2026-11-11T14:15:18Z",
+   "source": "actions/runs/43036475386"
+  },
+  {
+   "run_id": "2724c079-c41a-4a66-a510-59a73d78ec9e",
+   "partition_key": "2026-10-23__2026-11-11",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 570,
+   "started_at": "2026-11-12T05:14:23Z",
+   "source": "actions/runs/43159933187"
+  },
+  {
+   "run_id": "3607abae-a245-45c0-a7cf-48a5c57bde33",
+   "partition_key": "2026-11-11__2026-11-12",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 30,
+   "started_at": "2026-11-12T13:30:15Z",
+   "source": "actions/runs/43227664552"
+  },
+  {
+   "run_id": "26386858-c53b-402d-9cc3-c702df1c073a",
+   "partition_key": "2026-01-14__2026-02-03",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 600,
+   "started_at": "2026-11-12T14:34:11Z",
+   "source": "actions/runs/43238322787"
+  },
+  {
+   "run_id": "532ec447-73fa-40c3-89ed-59267cb890fd",
+   "partition_key": "2026-02-03__2026-02-23",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 600,
+   "started_at": "2026-11-12T14:47:16Z",
+   "source": "actions/runs/43238322787"
+  },
+  {
+   "run_id": "aa61e526-9944-46d2-be7d-5dbbe3d63184",
+   "partition_key": "2026-02-23__2026-03-15",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 600,
+   "started_at": "2026-11-12T15:00:18Z",
+   "source": "actions/runs/43238322787"
+  },
+  {
+   "run_id": "50551924-d3f1-4292-ade5-c45dab923c24",
+   "partition_key": "2026-03-15__2026-04-04",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 600,
+   "started_at": "2026-11-12T15:13:20Z",
+   "source": "actions/runs/43238322787"
+  },
+  {
+   "run_id": "99d28e6a-ba14-4d99-aa24-f13fe63d121f",
+   "partition_key": "2026-04-04__2026-04-24",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 600,
+   "started_at": "2026-11-12T15:26:25Z",
+   "source": "actions/runs/43238322787"
+  },
+  {
+   "run_id": "2d4a1e6f-c46f-4d14-b3bb-c4a6a329f88c",
+   "partition_key": "2026-04-24__2026-05-14",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 600,
+   "started_at": "2026-11-12T15:39:26Z",
+   "source": "actions/runs/43238322787"
+  },
+  {
+   "run_id": "943337df-b5e2-4171-a6e3-43300b882892",
+   "partition_key": "2025-09-15__2025-10-05",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 538,
+   "started_at": "2026-11-13T10:47:58Z",
+   "source": "actions/runs/43411718480"
+  },
+  {
+   "run_id": "17677803-f125-4e50-8c23-7be470b65397",
+   "partition_key": "2025-10-05__2025-10-25",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 547,
+   "started_at": "2026-11-13T11:04:26Z",
+   "source": "actions/runs/43411718480"
+  },
+  {
+   "run_id": "b34a97ea-72e9-4160-b6c1-d6ecb70411ec",
+   "partition_key": "2025-10-25__2025-11-14",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 579,
+   "started_at": "2026-11-13T11:21:05Z",
+   "source": "actions/runs/43411718480"
+  },
+  {
+   "run_id": "7635d43b-d8bf-4542-8a65-0a468692e9c4",
+   "partition_key": "2025-11-14__2025-12-04",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 610,
+   "started_at": "2026-11-13T11:38:35Z",
+   "source": "actions/runs/43411718480"
+  },
+  {
+   "run_id": "44d16a97-678a-4bac-9848-c3c5cc371c48",
+   "partition_key": "2025-12-04__2025-12-24",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 682,
+   "started_at": "2026-11-13T11:57:01Z",
+   "source": "actions/runs/43411718480"
+  },
+  {
+   "run_id": "1ea89ef8-2665-4cf8-a8e8-f16917cef933",
+   "partition_key": "2025-12-24__2026-01-13",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 719,
+   "started_at": "2026-11-13T12:17:27Z",
+   "source": "actions/runs/43411718480"
+  },
+  {
+   "run_id": "e4a53968-b44d-41d7-be62-faa0a1b86c0b",
+   "partition_key": "2026-01-13__2026-01-14",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 37,
+   "started_at": "2026-11-13T12:39:12Z",
+   "source": "actions/runs/43411718480"
+  },
+  {
+   "run_id": "80a4b772-6880-4276-89ce-638587775df4",
+   "partition_key": "2026-11-12__2026-11-13",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 33,
+   "started_at": "2026-11-13T15:13:12Z",
+   "source": "actions/runs/43450203312"
+  },
+  {
+   "run_id": "8eb73f36-14b3-41c6-b03a-48e511fd4f32",
+   "partition_key": "2024-09-15__2024-10-12",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 320,
+   "started_at": "2026-11-13T22:40:42Z",
+   "source": "actions/runs/43521062245"
+  },
+  {
+   "run_id": "855c8dca-1a30-4ca2-92ce-27a7c94e5f80",
+   "partition_key": "2024-10-12__2024-11-08",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 338,
+   "started_at": "2026-11-13T22:49:47Z",
+   "source": "actions/runs/43521062245"
+  },
+  {
+   "run_id": "7e6e4882-fcbf-4df2-bbc6-27d5410cf91f",
+   "partition_key": "2024-11-08__2024-12-05",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 399,
+   "started_at": "2026-11-13T22:59:16Z",
+   "source": "actions/runs/43521062245"
+  },
+  {
+   "run_id": "497a5678-2eee-42f0-ba7e-3ae0fc4293f1",
+   "partition_key": "2024-12-05__2025-01-01",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 476,
+   "started_at": "2026-11-13T23:10:26Z",
+   "source": "actions/runs/43521062245"
+  },
+  {
+   "run_id": "071f4df0-30f4-4a57-81e7-c5d99e533686",
+   "partition_key": "2025-01-01__2025-01-28",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 529,
+   "started_at": "2026-11-13T23:23:38Z",
+   "source": "actions/runs/43521062245"
+  },
+  {
+   "run_id": "9c7e5007-2ecc-4e4c-9c78-5b003f6fad73",
+   "partition_key": "2025-01-28__2025-02-24",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 667,
+   "started_at": "2026-11-13T23:38:16Z",
+   "source": "actions/runs/43521062245"
+  },
+  {
+   "run_id": "8244f810-2652-4697-b614-5186ceed3da8",
+   "partition_key": "2025-02-24__2025-03-23",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 688,
+   "started_at": "2026-11-13T23:56:35Z",
+   "source": "actions/runs/43521062245"
+  },
+  {
+   "run_id": "fc63a33d-760b-4ac9-aa5f-06b86fcdfeb1",
+   "partition_key": "2025-03-23__2025-04-19",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 788,
+   "started_at": "2026-11-14T00:15:29Z",
+   "source": "actions/runs/43521062245"
+  },
+  {
+   "run_id": "8cd263f4-47bf-458e-a968-be3972e69e4d",
+   "partition_key": "2025-04-19__2025-05-16",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 805,
+   "started_at": "2026-11-14T00:37:00Z",
+   "source": "actions/runs/43521062245"
+  },
+  {
+   "run_id": "6a88254e-dd5a-445f-a321-2d3fb752415e",
+   "partition_key": "2025-05-16__2025-06-12",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 810,
+   "started_at": "2026-11-14T00:59:01Z",
+   "source": "actions/runs/43521062245"
+  },
+  {
+   "run_id": "8c31a348-c6f0-4e5c-8aa6-a2f9bd65a638",
+   "partition_key": "2025-06-12__2025-07-09",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 807,
+   "started_at": "2026-11-14T01:21:30Z",
+   "source": "actions/runs/43521062245"
+  },
+  {
+   "run_id": "278f4c4d-f305-4b3a-b0ce-26f1dfb02693",
+   "partition_key": "2025-07-09__2025-08-05",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 758,
+   "started_at": "2026-11-14T01:43:51Z",
+   "source": "actions/runs/43521062245"
+  },
+  {
+   "run_id": "6b7cbb03-79ba-4c06-8298-27102b377747",
+   "partition_key": "2025-08-05__2025-09-01",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 741,
+   "started_at": "2026-11-14T02:04:54Z",
+   "source": "actions/runs/43521062245"
+  },
+  {
+   "run_id": "5b9c050c-70ec-48ee-b592-e8d964f64a59",
+   "partition_key": "2025-09-01__2025-09-15",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 375,
+   "started_at": "2026-11-14T02:25:11Z",
+   "source": "actions/runs/43521062245"
+  },
+  {
+   "run_id": "e28a5d34-3cd4-495c-85fe-c249820c6abe",
+   "partition_key": "2026-11-13__2026-11-15",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 71,
+   "started_at": "2026-11-15T09:42:55Z",
+   "source": "actions/runs/43699983239"
+  },
+  {
+   "run_id": "a6a6ee0e-7a60-42d8-abe3-b4311658496d",
+   "partition_key": "2026-10-14__2026-10-23",
+   "recorded_window": false,
+   "status": "RECONCILIATION_FAILED",
+   "processed": 335,
+   "started_at": "2026-11-15T10:59:17Z",
+   "source": "actions/runs/43706615923"
+  },
+  {
+   "run_id": "4c5d6df6-b8c7-4a52-ad1c-9f965779acd8",
+   "partition_key": "2026-11-15__2026-11-17",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 70,
+   "started_at": "2026-11-17T12:24:48Z",
+   "source": "actions/runs/44082745064"
+  },
+  {
+   "run_id": "ae84360d-0292-4ae5-9356-92639637a0f6",
+   "partition_key": "2026-11-17__2026-11-18",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 34,
+   "started_at": "2026-11-18T23:27:28Z",
+   "source": "actions/runs/44420764752"
+  },
+  {
+   "run_id": "1f607cc2-58d5-431b-8030-34e4f38b06a5",
+   "partition_key": "2026-11-18__2026-11-19",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 33,
+   "started_at": "2026-11-19T01:50:42Z",
+   "source": "actions/runs/44439823301"
+  },
+  {
+   "run_id": "451f9442-603a-4c0f-93e9-424b3e13ecb6",
+   "partition_key": "2026-11-19__2026-11-20",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 34,
+   "started_at": "2026-11-20T02:15:52Z",
+   "source": "actions/runs/44659422793"
+  },
+  {
+   "run_id": "ce698937-f77d-4893-a3b2-f689857a29e3",
+   "partition_key": "2026-11-20__2026-11-21",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 35,
+   "started_at": "2026-11-21T02:15:57Z",
+   "source": "actions/runs/44854826975"
+  },
+  {
+   "run_id": "999fd33e-9b6f-43e5-ab19-a912df20f687",
+   "partition_key": "2026-11-21__2026-11-22",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 40,
+   "started_at": "2026-11-22T02:16:04Z",
+   "source": "actions/runs/44975199774"
+  },
+  {
+   "run_id": "027a9a5d-556e-4b0e-bbe8-98959b835320",
+   "partition_key": "2026-11-22__2026-11-23",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 42,
+   "started_at": "2026-11-23T02:16:21Z",
+   "source": "actions/runs/45099111000"
+  },
+  {
+   "run_id": "f3ca2508-b94d-4157-b792-b61852167db0",
+   "partition_key": "2026-11-23__2026-11-24",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 35,
+   "started_at": "2026-11-24T02:15:55Z",
+   "source": "actions/runs/45310981192"
+  },
+  {
+   "run_id": "153e0d85-7c5d-42b1-af3e-5fbb9f8d494c",
+   "partition_key": "2026-11-24__2026-11-25",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 33,
+   "started_at": "2026-11-25T02:15:53Z",
+   "source": "actions/runs/45531587588"
+  },
+  {
+   "run_id": "3b3d61b4-ab97-411f-ac33-781967a4ce99",
+   "partition_key": "2026-11-25__2026-11-26",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 35,
+   "started_at": "2026-11-26T02:15:58Z",
+   "source": "actions/runs/45741147297"
+  },
+  {
+   "run_id": "35b53823-cdbb-4b89-8f85-ee1fd2aeed02",
+   "partition_key": "2026-11-26__2026-11-28",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 68,
+   "started_at": "2026-11-28T02:15:53Z",
+   "source": "actions/runs/46097125506"
+  },
+  {
+   "run_id": "a8962aa6-2a06-40c9-99ba-c56aa04e3dd1",
+   "partition_key": "2026-11-28__2026-11-29",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 45,
+   "started_at": "2026-11-29T02:15:58Z",
+   "source": "actions/runs/46214904487"
+  },
+  {
+   "run_id": "3842256f-1376-4f32-a25d-ebc561dab9df",
+   "partition_key": "2026-11-29__2026-11-30",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 43,
+   "started_at": "2026-11-30T02:16:00Z",
+   "source": "actions/runs/46339701105"
+  },
+  {
+   "run_id": "3751f169-d16a-41dd-bfe1-7dfada1b029f",
+   "partition_key": "2026-11-30__2026-12-01",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 35,
+   "started_at": "2026-12-01T02:15:58Z",
+   "source": "actions/runs/46559630407"
+  },
+  {
+   "run_id": "238fe548-7a1d-4481-be6a-0e67de71d020",
+   "partition_key": "2026-12-01__2026-12-02",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 35,
+   "started_at": "2026-12-02T02:15:59Z",
+   "source": "actions/runs/46793601680"
+  },
+  {
+   "run_id": "79571e00-897d-4c76-b7ba-1c659f166942",
+   "partition_key": "2026-12-02__2026-12-03",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 36,
+   "started_at": "2026-12-03T02:16:35Z",
+   "source": "actions/runs/47018181849"
+  },
+  {
+   "run_id": "4a0338c2-16d0-4b94-98be-e303bbe41058",
+   "partition_key": "2026-12-03__2026-12-04",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 34,
+   "started_at": "2026-12-04T02:16:02Z",
+   "source": "actions/runs/47250109303"
+  },
+  {
+   "run_id": "2f8f970d-3660-4740-845d-1469a24006dd",
+   "partition_key": "2026-12-04__2026-12-05",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 36,
+   "started_at": "2026-12-05T02:15:57Z",
+   "source": "actions/runs/47466376703"
+  },
+  {
+   "run_id": "eb0088c1-4329-412a-9559-d8f18c77cc8f",
+   "partition_key": "2026-12-05__2026-12-06",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 43,
+   "started_at": "2026-12-06T02:15:55Z",
+   "source": "actions/runs/47597238790"
+  },
+  {
+   "run_id": "91a0f46b-604b-4d3f-b1ab-e6f8095ba22d",
+   "partition_key": "2026-12-06__2026-12-07",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 40,
+   "started_at": "2026-12-07T02:15:56Z",
+   "source": "actions/runs/47734312495"
+  },
+  {
+   "run_id": "6582def9-86e7-4b47-93ce-7efba450fc21",
+   "partition_key": "2026-12-07__2026-12-08",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 33,
+   "started_at": "2026-12-08T02:15:59Z",
+   "source": "actions/runs/47969263047"
+  },
+  {
+   "run_id": "797752a0-8990-4bcc-ad32-01e48259d20a",
+   "partition_key": "2026-12-08__2026-12-09",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 35,
+   "started_at": "2026-12-09T02:16:05Z",
+   "source": "actions/runs/48211534071"
+  },
+  {
+   "run_id": "4bbc02c0-d0c4-4663-9f1e-db8c823f1875",
+   "partition_key": "2025-12-20__2026-01-16",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 2043,
+   "started_at": "2026-12-09T03:54:21Z",
+   "source": "actions/runs/48221187283"
+  },
+  {
+   "run_id": "f490348e-512a-4262-96fe-962d994f0501",
+   "partition_key": "2026-01-16__2026-02-12",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 3804,
+   "started_at": "2026-12-09T04:41:59Z",
+   "source": "actions/runs/48221187283"
+  },
+  {
+   "run_id": "d665b471-3585-43d1-bf11-b40ffe5d6292",
+   "partition_key": "2026-02-12__2026-03-11",
+   "recorded_window": true,
+   "status": "FAILED",
+   "processed": 0,
+   "started_at": "2026-12-09T06:10:20Z",
+   "source": "actions/runs/48221187283"
+  },
+  {
+   "run_id": "1bc00d02-b0a9-4218-836a-5cda4037a762",
+   "partition_key": "2026-02-12__2026-02-26",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 2792,
+   "started_at": "2026-12-09T08:33:24Z",
+   "source": "actions/runs/48261658064"
+  },
+  {
+   "run_id": "80c261e1-7dc6-49e8-b42d-6314527d5c56",
+   "partition_key": "2026-02-26__2026-03-12",
+   "recorded_window": true,
+   "status": "RUNNING",
+   "processed": 0,
+   "started_at": "2026-12-09T10:06:33Z",
+   "source": "actions/runs/48261658064"
+  },
+  {
+   "run_id": "da73c63d-f467-4a83-a315-145392a6c9cd",
+   "partition_key": "2026-03-10__2026-03-11",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 40,
+   "started_at": "2026-12-09T14:56:34Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "c377cdf8-6ad4-4a8c-a897-06e950774592",
+   "partition_key": "2026-03-11__2026-03-12",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 40,
+   "started_at": "2026-12-09T14:57:51Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "05163bc3-4cfe-4479-bb0e-bf9454479346",
+   "partition_key": "2026-03-12__2026-03-13",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 39,
+   "started_at": "2026-12-09T14:59:06Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "c9bbeea8-bad9-4002-be2e-429ac157c40f",
+   "partition_key": "2026-03-13__2026-03-14",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 41,
+   "started_at": "2026-12-09T15:00:19Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "57b070b4-5201-43b5-b0aa-c95979767475",
+   "partition_key": "2026-03-14__2026-03-15",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 42,
+   "started_at": "2026-12-09T15:01:36Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "ce8a20b9-3eb9-435c-94a5-eed85035c16e",
+   "partition_key": "2026-03-15__2026-03-16",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 43,
+   "started_at": "2026-12-09T15:02:54Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "7c943ab6-8c2a-4a2e-a089-55ba8717acac",
+   "partition_key": "2026-03-16__2026-03-17",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 42,
+   "started_at": "2026-12-09T15:04:13Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "c510634e-c84b-45b0-9d10-cf6b278aedbb",
+   "partition_key": "2026-03-17__2026-03-18",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 39,
+   "started_at": "2026-12-09T15:05:30Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "d571981a-cf25-4689-b502-0eb7ace83bdb",
+   "partition_key": "2026-03-18__2026-03-19",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 42,
+   "started_at": "2026-12-09T15:06:44Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "1db0f7ef-8f8e-4882-8889-f93ddbbaf6ae",
+   "partition_key": "2026-03-19__2026-03-20",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 41,
+   "started_at": "2026-12-09T15:08:01Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "8531af3a-329f-46cb-a12c-7702dd09011a",
+   "partition_key": "2026-03-20__2026-03-21",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 40,
+   "started_at": "2026-12-09T15:09:17Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "e85668ca-f46e-48b4-a891-207fef47daa2",
+   "partition_key": "2026-03-21__2026-03-22",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 43,
+   "started_at": "2026-12-09T15:10:32Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "07ff7f15-a249-4c16-828a-9ecf3e52b949",
+   "partition_key": "2026-03-22__2026-03-23",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 42,
+   "started_at": "2026-12-09T15:11:51Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "256f1815-f26b-468c-ac06-4ae7f199e9c7",
+   "partition_key": "2026-03-23__2026-03-24",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 40,
+   "started_at": "2026-12-09T15:13:10Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "cef4fa62-238e-48f5-98a2-3be262a08b71",
+   "partition_key": "2026-03-24__2026-03-25",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 43,
+   "started_at": "2026-12-09T15:14:30Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "a53688cd-d331-4f90-9a6d-fd87d03195ae",
+   "partition_key": "2026-03-25__2026-03-26",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 40,
+   "started_at": "2026-12-09T15:15:50Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "30ac5041-8416-4c9d-be30-485059d434d3",
+   "partition_key": "2026-03-26__2026-03-27",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 41,
+   "started_at": "2026-12-09T15:17:04Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "ff2565f8-5797-47f4-a351-1be3d8025c52",
+   "partition_key": "2026-03-27__2026-03-28",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 43,
+   "started_at": "2026-12-09T15:18:21Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "899322ca-c9ea-4b63-b6dd-a2804cf2c8dc",
+   "partition_key": "2026-03-28__2026-03-29",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 41,
+   "started_at": "2026-12-09T15:19:40Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "68666cae-6a17-4c8b-8ad0-2614b3548042",
+   "partition_key": "2026-03-29__2026-03-30",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 43,
+   "started_at": "2026-12-09T15:20:56Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "2cacabdd-ae3e-4bfe-a34d-582b7336fc01",
+   "partition_key": "2026-03-30__2026-03-31",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 42,
+   "started_at": "2026-12-09T15:22:16Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "801462bf-0246-45ab-aa01-e839c07b3271",
+   "partition_key": "2026-03-31__2026-04-01",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 40,
+   "started_at": "2026-12-09T15:23:34Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "32124c1a-b624-4bbc-b0db-095d8a7292f3",
+   "partition_key": "2026-04-01__2026-04-02",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 43,
+   "started_at": "2026-12-09T15:24:48Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "545047a4-a802-4a87-a666-0a67c7e30db5",
+   "partition_key": "2026-04-02__2026-04-03",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 41,
+   "started_at": "2026-12-09T15:26:07Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "6013959e-145e-4dda-8e4c-4e7d2d71ccc8",
+   "partition_key": "2026-04-03__2026-04-04",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 42,
+   "started_at": "2026-12-09T15:27:24Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "f7010f12-fe1d-4f36-b10d-8778ee22392b",
+   "partition_key": "2026-04-04__2026-04-05",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 44,
+   "started_at": "2026-12-09T15:28:41Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "399c914a-473b-454c-b498-42694e57e102",
+   "partition_key": "2026-04-05__2026-04-06",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 42,
+   "started_at": "2026-12-09T15:30:03Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "e0c137a5-cc70-4a31-b0cc-44863116b9dd",
+   "partition_key": "2026-04-06__2026-04-07",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 41,
+   "started_at": "2026-12-09T15:31:20Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "38c2bb3c-7b17-4ca4-a95f-0371953983ee",
+   "partition_key": "2026-04-07__2026-04-08",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 44,
+   "started_at": "2026-12-09T15:32:43Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "55d1f270-7041-4f54-83af-c2093bff33a6",
+   "partition_key": "2026-04-08__2026-04-09",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 41,
+   "started_at": "2026-12-09T15:34:04Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "bf28de63-f84f-420c-982c-1cdbabea517f",
+   "partition_key": "2026-04-09__2026-04-10",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 42,
+   "started_at": "2026-12-09T15:35:20Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "698f0c90-7b95-4da9-815e-f9a35ff6544a",
+   "partition_key": "2026-04-10__2026-04-11",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 43,
+   "started_at": "2026-12-09T15:36:38Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "8a16d950-1b30-4f9c-a73c-2271d1c1cf97",
+   "partition_key": "2026-04-11__2026-04-12",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 43,
+   "started_at": "2026-12-09T15:37:57Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "ab76121b-3ac9-4c1d-a126-3df3a26ae246",
+   "partition_key": "2026-04-12__2026-04-13",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 44,
+   "started_at": "2026-12-09T15:39:16Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "0ee79a55-1f37-460c-b4f9-5c621cb8bd59",
+   "partition_key": "2026-04-13__2026-04-14",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 43,
+   "started_at": "2026-12-09T15:40:38Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "d2a8d03a-22b2-4607-8277-16607f1532e0",
+   "partition_key": "2026-04-14__2026-04-15",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 41,
+   "started_at": "2026-12-09T15:41:56Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "70a27736-288d-45fb-87a6-4b4c4a60a1dd",
+   "partition_key": "2026-04-15__2026-04-16",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 44,
+   "started_at": "2026-12-09T15:43:12Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "38a0786a-0bfe-4021-a567-52a4b0f727f9",
+   "partition_key": "2026-04-16__2026-04-17",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 42,
+   "started_at": "2026-12-09T15:44:33Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "dd98207f-ede9-4648-bb46-4b01a4f4a2db",
+   "partition_key": "2026-04-17__2026-04-18",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 42,
+   "started_at": "2026-12-09T15:45:50Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "cc4cf1ea-4694-4dc9-a92c-553371a68415",
+   "partition_key": "2026-04-18__2026-04-19",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 42,
+   "started_at": "2026-12-09T15:47:08Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "2e0f636f-1977-410b-af65-9f872fc736c3",
+   "partition_key": "2026-04-19__2026-04-20",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 45,
+   "started_at": "2026-12-09T15:48:27Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "f14a5e0f-1f14-42fc-aeac-b970800976e4",
+   "partition_key": "2026-04-20__2026-04-21",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 42,
+   "started_at": "2026-12-09T15:49:49Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "79e016b7-2382-49e5-b00d-11df815ad4d4",
+   "partition_key": "2026-04-21__2026-04-22",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 44,
+   "started_at": "2026-12-09T15:51:13Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "d2ac58db-89f5-44a1-a2b7-ca19bf33be31",
+   "partition_key": "2026-04-22__2026-04-23",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 42,
+   "started_at": "2026-12-09T15:52:34Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "888db07e-1dfa-43f3-863b-c2e916d5b6a5",
+   "partition_key": "2026-04-23__2026-04-24",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 42,
+   "started_at": "2026-12-09T15:53:52Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "73c7c30a-bda1-4b85-abd1-ca1bcc600e7a",
+   "partition_key": "2026-04-24__2026-04-25",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 44,
+   "started_at": "2026-12-09T15:55:10Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "26acddee-8381-443b-89d7-1a8aa9c7e9a1",
+   "partition_key": "2026-04-25__2026-04-26",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 44,
+   "started_at": "2026-12-09T15:56:32Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "7b465724-1183-4125-98aa-fd6bab8df5cf",
+   "partition_key": "2026-04-26__2026-04-27",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 43,
+   "started_at": "2026-12-09T15:57:52Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "c10d3025-afbd-44bd-a9c0-6a9d33ca9c5f",
+   "partition_key": "2026-04-27__2026-04-28",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 44,
+   "started_at": "2026-12-09T15:59:12Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "d3f138dd-5920-4e96-b158-9e8dfc5a9dec",
+   "partition_key": "2026-04-28__2026-04-29",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 42,
+   "started_at": "2026-12-09T16:00:33Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "d872ffd1-8cfa-4183-9335-9f3fe359de42",
+   "partition_key": "2026-04-29__2026-04-30",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 44,
+   "started_at": "2026-12-09T16:01:51Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "fb653921-a08a-4564-8baa-a4e3b44f84da",
+   "partition_key": "2026-04-30__2026-05-01",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 42,
+   "started_at": "2026-12-09T16:03:12Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "d385d50e-55e9-46ce-af1a-99c6bb1cff89",
+   "partition_key": "2026-05-01__2026-05-02",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 42,
+   "started_at": "2026-12-09T16:04:30Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "14df2b8e-914a-487a-a099-128de699985a",
+   "partition_key": "2026-05-02__2026-05-03",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 43,
+   "started_at": "2026-12-09T16:05:47Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "994ac5cf-d4e7-4012-8034-f5604b8ec62f",
+   "partition_key": "2026-05-03__2026-05-04",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 44,
+   "started_at": "2026-12-09T16:07:07Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "f77e0fe1-ec9b-4d7d-a7d4-7d9188aa6538",
+   "partition_key": "2026-05-04__2026-05-05",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 43,
+   "started_at": "2026-12-09T16:08:28Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "3d0878a9-aca7-4c80-9dac-369408281dcd",
+   "partition_key": "2026-05-05__2026-05-06",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 46,
+   "started_at": "2026-12-09T16:09:52Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "37672d3d-35b7-4140-bf1f-d3e0bca6169a",
+   "partition_key": "2026-05-06__2026-05-07",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 42,
+   "started_at": "2026-12-09T16:11:16Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "3827d2b3-70ef-4bbc-801d-fbb7470442d0",
+   "partition_key": "2026-05-07__2026-05-08",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 43,
+   "started_at": "2026-12-09T16:12:33Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "3e3baf3e-7661-443b-8a03-4080e02e3ab4",
+   "partition_key": "2026-05-08__2026-05-09",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 46,
+   "started_at": "2026-12-09T16:13:53Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "c39e0aa7-d738-4d34-974c-defafee41298",
+   "partition_key": "2026-05-09__2026-05-10",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 45,
+   "started_at": "2026-12-09T16:15:16Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "8485984a-8b73-49be-972e-1eb6f541c54d",
+   "partition_key": "2026-05-10__2026-05-11",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 45,
+   "started_at": "2026-12-09T16:16:38Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "48d143b7-bf07-4a08-8b72-b00b3b065081",
+   "partition_key": "2026-05-11__2026-05-12",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 44,
+   "started_at": "2026-12-09T16:18:01Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "c722e92f-6a56-4669-be91-630305f87bab",
+   "partition_key": "2026-05-12__2026-05-13",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 43,
+   "started_at": "2026-12-09T16:19:21Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "380c1e0c-8bc2-404e-bd9a-d84f4279bf1a",
+   "partition_key": "2026-05-13__2026-05-14",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 43,
+   "started_at": "2026-12-09T16:20:41Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "65e383b0-ba78-4e8a-ac77-a8b6645f2b08",
+   "partition_key": "2026-05-14__2026-05-15",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 44,
+   "started_at": "2026-12-09T16:22:01Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "fe48d227-406a-4b90-ada6-f663d5bf9b3c",
+   "partition_key": "2026-05-15__2026-05-16",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 42,
+   "started_at": "2026-12-09T16:23:22Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "4a07e29f-a236-4e9f-9f71-8cc58c6985ce",
+   "partition_key": "2026-05-16__2026-05-17",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 43,
+   "started_at": "2026-12-09T16:24:39Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "e70a18c8-391a-4ef0-bac7-111e6c11d2bc",
+   "partition_key": "2026-05-17__2026-05-18",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 44,
+   "started_at": "2026-12-09T16:25:59Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "dc85c7d6-972f-4ef7-a773-32f26d26cd9b",
+   "partition_key": "2026-05-18__2026-05-19",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 44,
+   "started_at": "2026-12-09T16:27:20Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "bc9b436b-344d-4516-8979-1ace68b7c0ac",
+   "partition_key": "2026-05-19__2026-05-20",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 47,
+   "started_at": "2026-12-09T16:28:46Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "49882d56-2c32-42dc-ae26-3892856cd279",
+   "partition_key": "2026-05-20__2026-05-21",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 42,
+   "started_at": "2026-12-09T16:30:11Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "ad6da8e8-31f0-42c8-975c-0c39a360e69f",
+   "partition_key": "2026-05-21__2026-05-22",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 44,
+   "started_at": "2026-12-09T16:31:29Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "ef14634c-0ad2-4e2d-9325-f0ea967f69b2",
+   "partition_key": "2026-05-22__2026-05-23",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 47,
+   "started_at": "2026-12-09T16:32:49Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "53f1ad4d-1a77-49d7-afca-70f5f136174d",
+   "partition_key": "2026-05-23__2026-05-24",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 45,
+   "started_at": "2026-12-09T16:34:15Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "e2ea54c8-e5cc-4355-bcbd-67d1d47f9674",
+   "partition_key": "2026-05-24__2026-05-25",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 44,
+   "started_at": "2026-12-09T16:35:37Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "52d91dbb-381f-4389-bed9-25e1d6f22bcb",
+   "partition_key": "2026-05-25__2026-05-26",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 45,
+   "started_at": "2026-12-09T16:36:57Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "94aec412-fc8b-4053-8205-d5c80310670b",
+   "partition_key": "2026-05-26__2026-05-27",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 44,
+   "started_at": "2026-12-09T16:38:20Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "721e5fe4-9c91-4780-bb55-6204f17846a0",
+   "partition_key": "2026-05-27__2026-05-28",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 44,
+   "started_at": "2026-12-09T16:39:40Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "3d52fcc3-9e6a-4880-8c52-16142141c2e2",
+   "partition_key": "2026-05-28__2026-05-29",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 44,
+   "started_at": "2026-12-09T16:41:01Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "31dbf53e-7d11-43ae-9231-638d91982f8e",
+   "partition_key": "2026-05-29__2026-05-30",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 43,
+   "started_at": "2026-12-09T16:42:22Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "3f19b44d-8b6d-47c1-8ea4-011a1d02d4e0",
+   "partition_key": "2026-05-30__2026-05-31",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 45,
+   "started_at": "2026-12-09T16:43:41Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "1ff21c5c-d0ec-40f4-9974-1f0e16572e23",
+   "partition_key": "2026-05-31__2026-06-01",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 43,
+   "started_at": "2026-12-09T16:45:03Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "1cf1d4c5-d103-468d-9e3a-c845fc8f940c",
+   "partition_key": "2026-06-01__2026-06-02",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 46,
+   "started_at": "2026-12-09T16:46:22Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "4997c631-16d5-407a-8a4d-5f8eca855347",
+   "partition_key": "2026-06-02__2026-06-03",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 46,
+   "started_at": "2026-12-09T16:47:52Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "3928eef8-dd52-49d0-b28f-7a1c31dbdc64",
+   "partition_key": "2026-06-03__2026-06-04",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 43,
+   "started_at": "2026-12-09T16:49:15Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "a4f25a23-a239-45d9-ac93-6d739449cc10",
+   "partition_key": "2026-06-04__2026-06-05",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 45,
+   "started_at": "2026-12-09T16:50:34Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "7944f4cc-d74e-4069-9f28-0f06e2b60827",
+   "partition_key": "2026-06-05__2026-06-06",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 46,
+   "started_at": "2026-12-09T16:51:56Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "3f216715-c9c5-4e8c-bce3-b0add3712967",
+   "partition_key": "2026-06-06__2026-06-07",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 46,
+   "started_at": "2026-12-09T16:53:20Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "192ea679-b086-4aa0-8729-f6bb57158cf8",
+   "partition_key": "2026-06-07__2026-06-08",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 44,
+   "started_at": "2026-12-09T16:54:43Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "1cdfb618-2949-4553-a7cf-ef9fca82aa23",
+   "partition_key": "2026-06-08__2026-06-09",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 45,
+   "started_at": "2026-12-09T16:56:03Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "2c8dff1c-3410-419d-a0cc-ac0b63915e4f",
+   "partition_key": "2026-06-09__2026-06-10",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 44,
+   "started_at": "2026-12-09T16:57:26Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "4f06a90a-e949-4808-b9a1-c0b912ad64bf",
+   "partition_key": "2026-06-10__2026-06-11",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 44,
+   "started_at": "2026-12-09T16:58:46Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "98d567bf-93dd-4453-b308-a8e611b1a1ba",
+   "partition_key": "2026-06-11__2026-06-12",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 44,
+   "started_at": "2026-12-09T17:00:07Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "83fe2b33-405c-4f3a-9931-201ccac1f5de",
+   "partition_key": "2026-06-12__2026-06-13",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 43,
+   "started_at": "2026-12-09T17:01:27Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "50d8bb1f-4b6e-48cf-8526-2d4f3fbe26e7",
+   "partition_key": "2026-06-13__2026-06-14",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 45,
+   "started_at": "2026-12-09T17:02:47Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "7e400801-3dab-4632-9826-1551eec9fe37",
+   "partition_key": "2026-06-14__2026-06-15",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 45,
+   "started_at": "2026-12-09T17:04:08Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "f07823a5-c75d-4adb-83c4-5e1133ca146a",
+   "partition_key": "2026-06-15__2026-06-16",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 45,
+   "started_at": "2026-12-09T17:05:30Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "3441f492-846f-4cad-a3f2-a6100ee366e9",
+   "partition_key": "2026-06-16__2026-06-17",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 45,
+   "started_at": "2026-12-09T17:06:58Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "641df0aa-e86c-4a87-b611-68071965bf90",
+   "partition_key": "2026-06-17__2026-06-18",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 43,
+   "started_at": "2026-12-09T17:08:20Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "32dd6c7d-8c25-499a-96f7-644f17f15344",
+   "partition_key": "2026-06-18__2026-06-19",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 45,
+   "started_at": "2026-12-09T17:09:39Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "c37e8a92-67f4-4be8-8d84-779bd9d143d6",
+   "partition_key": "2026-06-19__2026-06-20",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 45,
+   "started_at": "2026-12-09T17:11:01Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "e5b8eb2e-ecbd-4976-b694-d6609aa22fa0",
+   "partition_key": "2026-06-20__2026-06-21",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 45,
+   "started_at": "2026-12-09T17:12:24Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "a59a62f4-67a6-42ba-bca2-9c8f080e768d",
+   "partition_key": "2026-06-21__2026-06-22",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 44,
+   "started_at": "2026-12-09T17:13:46Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "aac246c0-8ecc-4a4f-9b6f-7cc68a06b81f",
+   "partition_key": "2026-06-22__2026-06-23",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 44,
+   "started_at": "2026-12-09T17:15:06Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "0db67eb5-da44-4aca-bebc-fb3f72984690",
+   "partition_key": "2026-06-23__2026-06-24",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 44,
+   "started_at": "2026-12-09T17:16:28Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "c6ea1ccc-5fbc-485a-a9c8-8af0b6d9fd1a",
+   "partition_key": "2026-06-24__2026-06-25",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 45,
+   "started_at": "2026-12-09T17:17:49Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "61c614c1-1858-4334-8754-f01931fd859e",
+   "partition_key": "2026-06-25__2026-06-26",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 43,
+   "started_at": "2026-12-09T17:19:11Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "636492be-b27d-4160-9b53-d966332c1c63",
+   "partition_key": "2026-06-26__2026-06-27",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 43,
+   "started_at": "2026-12-09T17:20:30Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "c1ed9543-3182-47d6-9507-7ddd4ff0a831",
+   "partition_key": "2026-06-27__2026-06-28",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 46,
+   "started_at": "2026-12-09T17:21:50Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "671224c1-696b-4140-918c-a0c4f851a4fb",
+   "partition_key": "2026-06-28__2026-06-29",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 43,
+   "started_at": "2026-12-09T17:23:13Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "901d70de-772a-4bfd-81ad-2d6ec857f2cf",
+   "partition_key": "2026-06-29__2026-06-30",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 44,
+   "started_at": "2026-12-09T17:24:33Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "88ab53b8-74c2-48c1-867f-58c4c00f7484",
+   "partition_key": "2026-06-30__2026-07-01",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 44,
+   "started_at": "2026-12-09T17:25:59Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "27916f41-d00f-4c6e-b563-aaf07daaa4d0",
+   "partition_key": "2026-07-01__2026-07-02",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 43,
+   "started_at": "2026-12-09T17:27:20Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "3608edae-c32e-4707-8d77-1567c968ae59",
+   "partition_key": "2026-07-02__2026-07-03",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 46,
+   "started_at": "2026-12-09T17:28:39Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "3ad4d903-e6b5-407b-b198-1a7576245d94",
+   "partition_key": "2026-07-03__2026-07-04",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 45,
+   "started_at": "2026-12-09T17:30:03Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "f1d9d439-9583-4f51-bbd8-5d676a1eade8",
+   "partition_key": "2026-07-04__2026-07-05",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 46,
+   "started_at": "2026-12-09T17:31:25Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "9ab93a28-8b66-4a75-938d-e3b109720e29",
+   "partition_key": "2026-07-05__2026-07-06",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 44,
+   "started_at": "2026-12-09T17:32:48Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "a4e8d080-e773-4c85-8f57-5ac2466ca64c",
+   "partition_key": "2026-07-06__2026-07-07",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 44,
+   "started_at": "2026-12-09T17:34:09Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "81ef841d-7c4f-4e75-877d-9b5947ddc23d",
+   "partition_key": "2026-07-07__2026-07-08",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 44,
+   "started_at": "2026-12-09T17:35:29Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "10a28727-0f44-46c7-97f1-b3f93e5cc7c7",
+   "partition_key": "2026-07-08__2026-07-09",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 45,
+   "started_at": "2026-12-09T17:36:50Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "ed1cc8c3-5fe0-4628-9a5e-35a3828c3cdd",
+   "partition_key": "2026-07-09__2026-07-10",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 44,
+   "started_at": "2026-12-09T17:38:12Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "b43b73a3-808b-495f-8973-fdfc2816cb8a",
+   "partition_key": "2026-07-10__2026-07-11",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 43,
+   "started_at": "2026-12-09T17:39:33Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "ea5d6a0b-d50e-48f7-893d-af9cba5b5cdd",
+   "partition_key": "2026-07-11__2026-07-12",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 46,
+   "started_at": "2026-12-09T17:40:52Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "b1bc9f0d-0876-4e44-94a5-26e0d3ff8c48",
+   "partition_key": "2026-07-12__2026-07-13",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 44,
+   "started_at": "2026-12-09T17:42:16Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "65e72162-eb33-40f7-8e1f-0811849d4345",
+   "partition_key": "2026-07-13__2026-07-14",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 45,
+   "started_at": "2026-12-09T17:43:36Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "affcd8af-452a-4b02-a0e8-9f22da52ba2f",
+   "partition_key": "2026-07-14__2026-07-15",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 43,
+   "started_at": "2026-12-09T17:45:04Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "4d6d7c93-2aa3-4ea9-8ebb-9c2c20aa5567",
+   "partition_key": "2026-07-15__2026-07-16",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 43,
+   "started_at": "2026-12-09T17:46:24Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "96f698d7-c52f-491d-8af4-348b5ce7c04c",
+   "partition_key": "2026-07-16__2026-07-17",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 43,
+   "started_at": "2026-12-09T17:47:43Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "3d2732a8-23e7-4ba0-aee4-ead14780e862",
+   "partition_key": "2026-07-17__2026-07-18",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 44,
+   "started_at": "2026-12-09T17:49:02Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "ad94bfec-4e7d-4ead-9f94-e57324f82229",
+   "partition_key": "2026-07-18__2026-07-19",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 42,
+   "started_at": "2026-12-09T17:50:23Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "d345aa93-7dfc-4761-9411-cb03684aaffe",
+   "partition_key": "2026-07-19__2026-07-20",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 42,
+   "started_at": "2026-12-09T17:51:40Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "d1e36ca7-8638-4eb1-97ef-5f583a16ee02",
+   "partition_key": "2026-07-20__2026-07-21",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 43,
+   "started_at": "2026-12-09T17:52:58Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "93d7e52e-55b3-4950-aa15-0dc7294878d8",
+   "partition_key": "2026-07-21__2026-07-22",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 41,
+   "started_at": "2026-12-09T17:54:17Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "32203134-ca76-48d7-8aac-b7022f0c1cb3",
+   "partition_key": "2026-07-22__2026-07-23",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 43,
+   "started_at": "2026-12-09T17:55:32Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "f0418b50-5759-4748-9784-494f4713464c",
+   "partition_key": "2026-07-23__2026-07-24",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 42,
+   "started_at": "2026-12-09T17:56:52Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "80bf890d-132d-4ac7-a1b0-6c0c5d78d75d",
+   "partition_key": "2026-07-24__2026-07-25",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 41,
+   "started_at": "2026-12-09T17:58:09Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "78f2a01b-48bf-4570-9f1b-622f95849d90",
+   "partition_key": "2026-07-25__2026-07-26",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 45,
+   "started_at": "2026-12-09T17:59:25Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "fda3f96e-bb71-407c-ad22-94ea6960056a",
+   "partition_key": "2026-07-26__2026-07-27",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 41,
+   "started_at": "2026-12-09T18:00:47Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "2cc6cb60-164e-4877-8e25-48311a827671",
+   "partition_key": "2026-07-27__2026-07-28",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 42,
+   "started_at": "2026-12-09T18:02:03Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "ca36f599-229f-41c6-9637-8b29317408d0",
+   "partition_key": "2026-07-28__2026-07-29",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 42,
+   "started_at": "2026-12-09T18:03:27Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "48d4ef3c-5460-47a4-92ce-960dd0a50053",
+   "partition_key": "2026-07-29__2026-07-30",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 40,
+   "started_at": "2026-12-09T18:04:45Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "0a9144d8-a055-4a98-bf76-c09aa7589d89",
+   "partition_key": "2026-07-30__2026-07-31",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 41,
+   "started_at": "2026-12-09T18:05:59Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "f96a24b0-f555-4566-953a-1c7dcac1779f",
+   "partition_key": "2026-07-31__2026-08-01",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 41,
+   "started_at": "2026-12-09T18:07:15Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "66db45db-61f9-4730-ad03-672c80fafc66",
+   "partition_key": "2026-08-01__2026-08-02",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 38,
+   "started_at": "2026-12-09T18:08:31Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "bc43b56c-5208-4081-9ace-85785bff5d7f",
+   "partition_key": "2026-08-02__2026-08-03",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 41,
+   "started_at": "2026-12-09T18:09:43Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "e71c0ce3-5276-4ee1-8bc9-5be1252508ca",
+   "partition_key": "2026-08-03__2026-08-04",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 41,
+   "started_at": "2026-12-09T18:10:59Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "97c03ce5-3cb8-4b1a-93ca-48dc08e37358",
+   "partition_key": "2026-08-04__2026-08-05",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 38,
+   "started_at": "2026-12-09T18:12:15Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "6b794acc-2c7c-4a76-8e18-1f2e91d80ce3",
+   "partition_key": "2026-08-05__2026-08-06",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 42,
+   "started_at": "2026-12-09T18:13:27Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "020eb3b3-5549-400c-81d1-63b914997de5",
+   "partition_key": "2026-08-06__2026-08-07",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 39,
+   "started_at": "2026-12-09T18:14:44Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "9c642f81-4eac-4fd4-b258-f7d63d2ed90a",
+   "partition_key": "2026-08-07__2026-08-08",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 39,
+   "started_at": "2026-12-09T18:15:57Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "8402e5ab-8246-414e-959c-9286b9c7b1c6",
+   "partition_key": "2026-08-08__2026-08-09",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 43,
+   "started_at": "2026-12-09T18:17:10Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "1de5e87e-ecea-4a5d-9742-1112092ec026",
+   "partition_key": "2026-08-09__2026-08-10",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 39,
+   "started_at": "2026-12-09T18:18:29Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "794e0e47-ba8d-41f0-91de-5d83f220f8e2",
+   "partition_key": "2026-08-10__2026-08-11",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 40,
+   "started_at": "2026-12-09T18:19:42Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "0c8b9795-1fc6-4568-8285-e0a542f367db",
+   "partition_key": "2026-08-11__2026-08-12",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 40,
+   "started_at": "2026-12-09T18:21:03Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "7595a6a4-800e-4b48-9e9e-dac1b0a7ea56",
+   "partition_key": "2026-08-12__2026-08-13",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 38,
+   "started_at": "2026-12-09T18:22:17Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "f0aa2e2c-0fcc-4fbc-adc6-bc28827c6c90",
+   "partition_key": "2026-08-13__2026-08-14",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 39,
+   "started_at": "2026-12-09T18:23:29Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "aec109e1-26a6-47fc-a428-55c47370c958",
+   "partition_key": "2026-08-14__2026-08-15",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 39,
+   "started_at": "2026-12-09T18:24:42Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "14e1a643-9f3b-4465-ab1e-3f9491a598aa",
+   "partition_key": "2026-08-15__2026-08-16",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 36,
+   "started_at": "2026-12-09T18:25:55Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "5b0f58e2-532d-4ca7-98d4-7247a41a599e",
+   "partition_key": "2026-08-16__2026-08-17",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 39,
+   "started_at": "2026-12-09T18:27:04Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "1318bae1-c8f0-4c02-ab97-c576a42693af",
+   "partition_key": "2026-08-17__2026-08-18",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 39,
+   "started_at": "2026-12-09T18:28:16Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "a6173623-dcaf-4d3c-8d6e-b0a56341d615",
+   "partition_key": "2026-08-18__2026-08-19",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 36,
+   "started_at": "2026-12-09T18:29:30Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "47e8cae2-9b23-4bd1-8592-c575b4246a66",
+   "partition_key": "2026-08-19__2026-08-20",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 40,
+   "started_at": "2026-12-09T18:30:38Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "69867785-0aeb-4fe2-b4a6-96508b1508c2",
+   "partition_key": "2026-08-20__2026-08-21",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 37,
+   "started_at": "2026-12-09T18:31:53Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "890e767c-1950-4a29-b248-f937bdae753f",
+   "partition_key": "2026-08-21__2026-08-22",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 37,
+   "started_at": "2026-12-09T18:33:04Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "8587f0ed-ee80-4fc7-8af2-d2591e8d9e33",
+   "partition_key": "2026-08-22__2026-08-23",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 41,
+   "started_at": "2026-12-09T18:34:14Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "7cb93353-bad3-4e61-8902-658146ccd2d8",
+   "partition_key": "2026-08-23__2026-08-24",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 37,
+   "started_at": "2026-12-09T18:35:30Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "9d04433c-f66a-4458-8480-c9879d00e309",
+   "partition_key": "2026-08-24__2026-08-25",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 37,
+   "started_at": "2026-12-09T18:36:40Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "9bbebe55-4119-4f4b-a927-d03053901106",
+   "partition_key": "2026-08-25__2026-08-26",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 38,
+   "started_at": "2026-12-09T18:37:56Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "48eef629-8e2b-446c-bce3-7a8822d0ba79",
+   "partition_key": "2026-08-26__2026-08-27",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 37,
+   "started_at": "2026-12-09T18:39:08Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "dbf264d3-ca8b-4734-bbc1-308aaa4a42e2",
+   "partition_key": "2026-08-27__2026-08-28",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 36,
+   "started_at": "2026-12-09T18:40:18Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "46c766b2-f104-48e4-89eb-967db6899487",
+   "partition_key": "2026-08-28__2026-08-29",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 37,
+   "started_at": "2026-12-09T18:41:27Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "88d3ad14-8beb-48de-a851-b2715ffc25a6",
+   "partition_key": "2026-08-29__2026-08-30",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 35,
+   "started_at": "2026-12-09T18:42:37Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "4c5c5fe6-1f45-4b32-b0ac-112b22097b05",
+   "partition_key": "2026-08-30__2026-08-31",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 36,
+   "started_at": "2026-12-09T18:43:44Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "6e01e38a-a58a-4e4c-ad09-64bf6f3f2d7b",
+   "partition_key": "2026-08-31__2026-09-01",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 38,
+   "started_at": "2026-12-09T18:44:53Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "f98caf35-be17-4c6e-8f65-53deadb3d3f9",
+   "partition_key": "2026-09-01__2026-09-02",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 34,
+   "started_at": "2026-12-09T18:46:04Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "ffe9cfef-5258-4ba9-9161-6821327b7905",
+   "partition_key": "2026-09-02__2026-09-03",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 37,
+   "started_at": "2026-12-09T18:47:10Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "b0a088cf-7c40-46b1-88ea-9f1b5b035ee9",
+   "partition_key": "2026-09-03__2026-09-04",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 37,
+   "started_at": "2026-12-09T18:48:20Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "e24f4d57-7d63-43d5-821f-31076e1d60c1",
+   "partition_key": "2026-09-04__2026-09-05",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 35,
+   "started_at": "2026-12-09T18:49:30Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "686194de-a3aa-4f47-9c0a-0f379c189bdd",
+   "partition_key": "2026-09-05__2026-09-06",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 38,
+   "started_at": "2026-12-09T18:50:37Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "76282df0-9952-4bce-8a3d-35870f0560a9",
+   "partition_key": "2026-09-06__2026-09-07",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 37,
+   "started_at": "2026-12-09T18:51:49Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "f639f544-72fa-4bce-9b7b-cc60dfd9c4bc",
+   "partition_key": "2026-09-07__2026-09-08",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 34,
+   "started_at": "2026-12-09T18:52:58Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "30956d9d-aef1-4388-9491-ccda0507fee5",
+   "partition_key": "2026-09-08__2026-09-09",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 37,
+   "started_at": "2026-12-09T18:54:10Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "ed5ab1bc-dd46-4c9e-a7df-aecb41a69ec4",
+   "partition_key": "2026-09-09__2026-09-10",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 35,
+   "started_at": "2026-12-09T18:55:20Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "f6d88968-26c6-4fa7-a035-80e594e3a525",
+   "partition_key": "2026-09-10__2026-09-11",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 33,
+   "started_at": "2026-12-09T18:56:27Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "b67a9a63-2bd8-4522-ae3b-bbb96f35f888",
+   "partition_key": "2026-09-11__2026-09-12",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 36,
+   "started_at": "2026-12-09T18:57:31Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "0e45ff5c-d1e0-463e-9ed5-94f8faf6901a",
+   "partition_key": "2026-09-12__2026-09-13",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 33,
+   "started_at": "2026-12-09T18:58:39Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "387af192-63bb-494a-ac5a-478a8a41a802",
+   "partition_key": "2026-09-13__2026-09-14",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 33,
+   "started_at": "2026-12-09T18:59:43Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "ab6d04b1-2263-482e-b186-745d19d9f005",
+   "partition_key": "2026-09-14__2026-09-15",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 36,
+   "started_at": "2026-12-09T19:00:47Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "0d2c5f41-caec-42ba-98bb-b5a3ecc59444",
+   "partition_key": "2026-09-15__2026-09-16",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 32,
+   "started_at": "2026-12-09T19:01:55Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "37dc3a17-1d73-461a-8a8b-97704be636f1",
+   "partition_key": "2026-09-16__2026-09-17",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 35,
+   "started_at": "2026-12-09T19:02:57Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "936cb20d-d77d-407b-ae94-6dd12f06bfdf",
+   "partition_key": "2026-09-17__2026-09-18",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 34,
+   "started_at": "2026-12-09T19:04:04Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "3e0f56ff-88e0-477e-a852-7ea8e4f41431",
+   "partition_key": "2026-09-18__2026-09-19",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 33,
+   "started_at": "2026-12-09T19:05:10Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "69251bd6-b768-4bec-b02c-c8ea2664cf9e",
+   "partition_key": "2026-09-19__2026-09-20",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 36,
+   "started_at": "2026-12-09T19:06:13Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "94c5274b-04f6-44c2-aa01-46326ead1e23",
+   "partition_key": "2026-09-20__2026-09-21",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 35,
+   "started_at": "2026-12-09T19:07:22Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "779820b9-52fc-481c-8c91-1cbc55de1779",
+   "partition_key": "2026-09-21__2026-09-22",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 33,
+   "started_at": "2026-12-09T19:08:29Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "cf5623e0-421f-4485-900e-5a5d024f6fa1",
+   "partition_key": "2026-09-22__2026-09-23",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 34,
+   "started_at": "2026-12-09T19:09:38Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "d7658176-6f26-4e0b-ba60-1b274537913c",
+   "partition_key": "2026-09-23__2026-09-24",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 33,
+   "started_at": "2026-12-09T19:10:44Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "e67ce28a-886c-404c-8a87-773dcac056dc",
+   "partition_key": "2026-09-24__2026-09-25",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 32,
+   "started_at": "2026-12-09T19:11:48Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "f0bf0d13-5773-49ae-8e2b-09967575d836",
+   "partition_key": "2026-09-25__2026-09-26",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 33,
+   "started_at": "2026-12-09T19:12:50Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "830b3fef-0cd0-4518-911f-cbc413dc6479",
+   "partition_key": "2026-09-26__2026-09-27",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 31,
+   "started_at": "2026-12-09T19:13:54Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "435e4d0d-3a6b-44a3-8609-33347a81578b",
+   "partition_key": "2026-09-27__2026-09-28",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 32,
+   "started_at": "2026-12-09T19:14:55Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "0bbb458e-70ad-468e-9ecd-810a4e52bd61",
+   "partition_key": "2026-09-28__2026-09-29",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 33,
+   "started_at": "2026-12-09T19:15:57Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "9e76ca6f-4e59-443d-9301-000654c1fe99",
+   "partition_key": "2026-09-29__2026-09-30",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 31,
+   "started_at": "2026-12-09T19:17:01Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "0726feb3-69d7-41cc-b660-78e207ac61c6",
+   "partition_key": "2026-09-30__2026-10-01",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 32,
+   "started_at": "2026-12-09T19:18:02Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "68c8571f-4871-4576-8da9-cea734b5a038",
+   "partition_key": "2026-10-01__2026-10-02",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 32,
+   "started_at": "2026-12-09T19:19:05Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "1e13fc76-77a9-4a7b-a5d3-1b0e39b5dab9",
+   "partition_key": "2026-10-02__2026-10-03",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 32,
+   "started_at": "2026-12-09T19:20:07Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "ea0cca60-c579-4d24-a7b6-ee938dbdd2b7",
+   "partition_key": "2026-10-03__2026-10-04",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 33,
+   "started_at": "2026-12-09T19:21:09Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "ada06be5-8484-4331-b37e-ea22861d0481",
+   "partition_key": "2026-10-04__2026-10-05",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 33,
+   "started_at": "2026-12-09T19:22:13Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "cabf0276-46b3-4762-a347-3911a689cc12",
+   "partition_key": "2026-10-05__2026-10-06",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 32,
+   "started_at": "2026-12-09T19:23:17Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "9dac1b6a-17e1-49b1-9778-3db15bccd7c1",
+   "partition_key": "2026-10-06__2026-10-07",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 31,
+   "started_at": "2026-12-09T19:24:25Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "c6e4dae7-c392-4006-b0b1-60d68accd88d",
+   "partition_key": "2026-10-07__2026-10-08",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 32,
+   "started_at": "2026-12-09T19:25:26Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "33d6b34c-0c4b-4461-a1f1-4d6633022cf1",
+   "partition_key": "2026-10-08__2026-10-09",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 30,
+   "started_at": "2026-12-09T19:26:28Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "5450a901-c9bc-4107-91dc-bd5a238544f3",
+   "partition_key": "2026-10-09__2026-10-10",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 30,
+   "started_at": "2026-12-09T19:27:27Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "6699e157-e0a3-40ae-896c-ec5c8438be2d",
+   "partition_key": "2026-10-10__2026-10-11",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 30,
+   "started_at": "2026-12-09T19:28:27Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "be6b73a0-a809-4b84-ab99-b22ec8d9fdf9",
+   "partition_key": "2026-10-11__2026-10-12",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 30,
+   "started_at": "2026-12-09T19:29:26Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "e6538180-a8a7-484b-a694-0ec472c8dc12",
+   "partition_key": "2026-10-12__2026-10-13",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 30,
+   "started_at": "2026-12-09T19:30:26Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "578141f9-35b8-4458-a936-558c5624b1d3",
+   "partition_key": "2026-10-13__2026-10-14",
+   "recorded_window": true,
+   "status": "SUCCEEDED",
+   "processed": 30,
+   "started_at": "2026-12-09T19:31:25Z",
+   "source": "actions/runs/48317366724"
+  },
+  {
+   "run_id": "ab45b36b-8c36-4f92-aa78-a2da11ff225e",
+   "partition_key": "2026-12-09__2026-12-12",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 106,
+   "started_at": "2026-12-12T10:14:51Z",
+   "source": "actions/runs/48961984914"
+  },
+  {
+   "run_id": "bccf57bc-43e5-41bd-a176-895598b3ebd7",
+   "partition_key": "2026-12-12__2026-12-13",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 43,
+   "started_at": "2026-12-13T02:15:59Z",
+   "source": "actions/runs/49055348769"
+  },
+  {
+   "run_id": "c212bf85-45c9-4b8b-ba78-681a0dbb9d6b",
+   "partition_key": "2026-12-13__2026-12-14",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 44,
+   "started_at": "2026-12-14T02:15:57Z",
+   "source": "actions/runs/49197121590"
+  },
+  {
+   "run_id": "d40904a4-16cb-4b7f-a25b-bb05735c61d3",
+   "partition_key": "2026-12-14__2026-12-15",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 38,
+   "started_at": "2026-12-15T02:15:56Z",
+   "source": "actions/runs/49445159984"
+  },
+  {
+   "run_id": "b21b98e2-8671-4e21-bf22-a0a7b7afae61",
+   "partition_key": "2026-12-15__2026-12-16",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 36,
+   "started_at": "2026-12-16T02:16:01Z",
+   "source": "actions/runs/49699829907"
+  },
+  {
+   "run_id": "45050341-412f-4440-85f7-01557cef2e3d",
+   "partition_key": "2026-12-16__2026-12-17",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 35,
+   "started_at": "2026-12-17T02:15:53Z",
+   "source": "actions/runs/49957655259"
+  },
+  {
+   "run_id": "4e51efa3-b459-4f7b-a3f7-9c8efcbd013f",
+   "partition_key": "2026-12-17__2026-12-18",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 36,
+   "started_at": "2026-12-18T02:15:55Z",
+   "source": "actions/runs/50207844543"
+  },
+  {
+   "run_id": "cf64f176-56d8-4d0b-98fb-150c22feb2c4",
+   "partition_key": "2026-12-18__2026-12-19",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 35,
+   "started_at": "2026-12-19T02:15:53Z",
+   "source": "actions/runs/50430403627"
+  },
+  {
+   "run_id": "3be5ac58-018e-4f37-a923-8667cdb68440",
+   "partition_key": "2026-12-19__2026-12-20",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 44,
+   "started_at": "2026-12-20T02:15:59Z",
+   "source": "actions/runs/50569291531"
+  },
+  {
+   "run_id": "884356b4-28ea-405e-8867-1477f8b89803",
+   "partition_key": "2026-12-20__2026-12-21",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 45,
+   "started_at": "2026-12-21T02:16:01Z",
+   "source": "actions/runs/50712940463"
+  },
+  {
+   "run_id": "b7ebf471-b0a7-4e01-83f9-259d3ea2a6da",
+   "partition_key": "2026-12-21__2026-12-22",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 38,
+   "started_at": "2026-12-22T02:16:01Z",
+   "source": "actions/runs/50952133330"
+  },
+  {
+   "run_id": "701359bf-97bb-4de5-b3d2-ad7ae8890d99",
+   "partition_key": "2026-12-22__2026-12-23",
+   "recorded_window": false,
+   "status": "SUCCEEDED",
+   "processed": 37,
+   "started_at": "2026-12-23T02:15:54Z",
+   "source": "actions/runs/51226174242"
+  }
+ ]
+}

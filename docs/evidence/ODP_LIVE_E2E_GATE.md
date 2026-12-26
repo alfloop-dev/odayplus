@@ -3,9 +3,9 @@
 `delivery_toolchain/e2e/check_live_e2e_gate.py` is the post-deployment proof that the
 **promoted release actually works as a product**: an operator can authenticate,
 the runtime is bound to live PostgreSQL / GCS / providers, every required MLflow
-`production` alias resolves, real source rows carry complete lineage, the worker
-drains durable work to a terminal success, and the audit receipt survives the
-request that produced it.
+`production` alias resolves, the worker drains durable work to a terminal
+success, the audit receipt survives the request that produced it, and the
+release fetches no external source itself.
 
 ## Where it sits
 
@@ -74,21 +74,24 @@ release SHA.
    the geocode probe POSTs an address and range-validates the returned
    coordinates. The aggregate `connectivityHealthy` boolean alone cannot carry a
    broken provider — a missing probe entry blocks.
-6. **Real source rows and lineage** — `GET /api/v1/external-data/ingestion-runs`
-   must have a succeeded run for every **snapshot-schedulable** required
-   provider id, with `accepted + quarantined == total`, `total > 0`, one lineage
-   row per source record, accepted lineage matching the accepted count, complete
-   provenance on every row, and a canonical snapshot binding. See
-   *Required ≠ schedulable* below for why the requirement is not the full
-   required set.
-7. **Worker and durable audit receipts** — the gate enqueues a real
-   `external-fetch` job through `POST /api/v1/jobs` with an `Idempotency-Key`,
+6. **Retained ingestion history, and no new fetch** —
+   `GET /api/v1/external-data/ingestion-runs` must be readable in either
+   provider mode and must hold no run carrying this gate's correlation id. It is
+   read after the worker probe has run. An empty history passes: nothing writes a
+   run any more (see *No ingestion run is demanded*). When external providers are
+   disabled, `/readiness` must also prove that they are.
+7. **Worker and durable audit receipts** — in every provider mode the gate
+   reads its own tenant from `GET /api/v1/auth/principal` (`worker:probe_tenant`;
+   a missing tenant, or one that differs from `--operator-tenant`, blocks before
+   anything is enqueued), then enqueues a real `store-ops-materialize` job for
+   that tenant through `POST /api/v1/jobs` with an `Idempotency-Key`,
    replays it (which must return the same `job_id` with `created=false`),
    optionally triggers the worker Cloud Run Job, then polls
    `GET /api/v1/jobs/{job_id}` until the job reaches `succeeded`. It then reads
    `GET /api/v1/audit/events?correlation_id=...` back and requires the
    `job.enqueue` receipt for that job, the `idempotent_replay` receipt, and a
-   hash-chained integrity envelope.
+   hash-chained integrity envelope. This probe needs no external provider and is
+   the only job the gate enqueues.
 8. **No surrogates anywhere** — every response body is scanned with the marker
    vocabulary owned by `check_live_production_data.py` (imported, not copied, so
    the two gates cannot drift). A `fixture`, `mock`, `synthetic`, `seed`,
@@ -144,6 +147,7 @@ bearer token, and the routes it calls do not share one role
 | `GET /api/v1/operator/bootstrap` | `operator_console:view` | `operations_manager`, `regional_supervisor`, `expansion_user`, … |
 | `GET /api/v1/learninghub/models` | `model:view` | `model_owner`, `release_owner` |
 | `GET /api/v1/external-data/ingestion-runs` | `integration:view` | `data_owner` |
+| `GET /api/v1/auth/principal` | any authenticated principal; it must carry a tenant | any |
 | `GET /api/v1/audit/events` | `audit:view` | `data_owner`, `model_owner`, `operations_manager`, … |
 
 So `ODP_OPERATOR_SMOKE_BEARER_TOKEN` must be issued to a principal holding
@@ -190,105 +194,51 @@ the declared data mode from `modes`/`details` (readiness) **or** `meta`
 (envelope). The surrogate spellings (`fixture`, `r4-seed`) and the degraded
 spelling (`unavailable`) still block.
 
-## Required ≠ schedulable (why the ingestion-run set is narrower)
+## No ingestion run is demanded
 
-Being *required in live mode* and being *able to produce an ingestion run* are
-two different facts. Conflating them made an earlier revision of this gate
-unpassable against a healthy deployment, so the distinction is now explicit.
+odayplus no longer fetches external sources
+(ODP-LEGACY-EXTERNAL-CUTOVER-RETIRE-261221). The scheduler enqueues no fetch,
+`POST /api/v1/external-data/ingestion-runs` and an `external-fetch` job on
+`POST /api/v1/jobs` answer 410, and an `external-fetch` job still in a queue
+dead-letters on its first attempt. Source jobs belong to `oday-data-platform`.
 
-`ExternalIngestionService` is the only writer of the queryable
-`IngestionRunRecord`s that `GET /api/v1/external-data/ingestion-runs` serves; it
-persists them to `PersistenceBundle.ingestion_run_store`
-(`external_data.ingestion_runs`). It composes `ExternalFetchScheduler.run_once`,
-which owns window idempotency and the watermark and writes only
-`external_data.fetch_runs`.
+The gate used to enqueue one `external-fetch` job per required snapshot provider
+in live mode and then demand a succeeded run with matching row counts, lineage
+and snapshot ids. No deployment can produce such a run now, so those checks
+(`worker:ingestion_probe:*` and `data:<provider>:*`) are gone. An older run is
+history, not evidence about the release under test, and is not judged.
 
-That distinction used to be a hole: `handle_external_fetch` drove
-`ExternalFetchScheduler` directly, so the deployed path
-(Cloud Scheduler → `external-fetch` job → worker) advanced watermarks without
-ever writing an ingestion run. The only writer reachable in a deployed
-environment was the manual `POST /external-data/ingestion-runs`, which means this
-gate's ingestion-run assertions could not pass on any environment where nobody
-had POSTed by hand. `handle_external_fetch` now goes through
-`ExternalIngestionService.run_scheduled`, so the scheduled path and the manual
-path write the same record to the same store.
+What still blocks:
 
-One cost this rerouting inherits: `ExternalIngestionService.__init__` calls
-`_rehydrate()`, which reads every persisted run (`list_all`) to re-seed the
-scheduler's watermark state, so the worker now pays that scan once per
-`external-fetch` job instead of the API paying it once per process. The store's
-scan-based lookups (`_rehydrate`, `get_by_window_key`, `get_by_api_key`) are
-pre-existing and shared with the manual POST path; narrowing them is a separate
-change to `DurableIngestionRunStore`, not to this wiring.
+| Fact | Check |
+| --- | --- |
+| Every required provider answers an authenticated, schema-valid probe | `runtime:provider_probe:<provider_id>` |
+| The required set contains at least one provider that publishes a dataset, not only a lookup | `config:snapshot_providers` |
+| Every required provider id is known to the registry | `config:provider_registry_known` |
+| Configured and runtime provider mode agree | `runtime:provider_mode_alignment`, `worker:provider_mode_alignment` |
+| The worker takes the gate's own job to `succeeded` | `worker:*` |
+| The audit receipts for that job are durable | `audit:*` |
+| The run history is readable and holds no run of this gate | `data:ingestion_runs` |
+| No surrogate value in the history | `data:no_surrogate_markers` |
 
-The rerouting also changes what the product E2E stack observes, and that is the
-point. `infra/docker/docker-compose.e2e.yml` runs a worker container that drives
-both `ODayScheduler` and `ODayWorker`, so its `external-fetch` job now persists a
-real `IngestionRunRecord` for `listing.partner_feed`. `GET /external-data/freshness`
-serves a hardcoded fixture entry (`snap-expansion-20260628-0100`, echoing the
-*reader's* correlation id) only while the store is empty, so that fallback used
-to be the only thing the expansion spec ever saw. It now sees the ingested
-snapshot (`listing-2026-06-26`) instead — whichever one, decided by container
-start-up timing. `delivery_toolchain/e2e/seed_product_e2e_data.py` therefore waits for
-`availability.source == "persisted"` before Playwright starts, and
-`tests/e2e/e2e-expansion-product.spec.ts` asserts that persisted evidence and
-cross-checks it against the ingestion run that produced it. If the scheduled
-worker path stops writing ingestion runs, seeding fails with that diagnosis
-rather than silently reverting to the fixture.
+This gate does not prove that a replacement source is producing data. At the
+time of the retirement the data-platform collector had not enabled its sources;
+see `docs/design/emgi/v0.4.1/LEGACY_EXTERNAL_DATA_DISPOSITION.yaml`.
 
-`run_once` refuses any provider whose registry category is outside
-`scheduled_fetch._SCHEDULABLE_CATEGORIES` (`listing`, `poi`, `admin_boundary`)
-with `provider_not_schedulable`:
-
-| Required provider | Category | Ingestion run possible? | Liveness proven by |
-| --- | --- | --- | --- |
-| `admin_boundary.official_dataset` | `admin_boundary` | yes | persisted run **and** readiness probe |
-| `poi.commercial_api` | `poi` | yes | persisted run **and** readiness probe |
-| `geocode.primary_api` | `geocode` | **no** | readiness probe (real POST + coordinate validation) |
-
-`geocode.primary_api` is an address-lookup enrichment source, not a snapshot
-schedule, so a `SUCCEEDED` geocode ingestion run cannot exist in *any*
-environment. Requiring one would fail-close the gate on every deploy — and
-because the gate runs under `set -e` before `DEPLOYMENT_COMMITTED=true`, that
-would promote and then roll back every release.
-
-Consequences encoded in the gate:
-
-- The gate produces the evidence it asserts. `_check_worker_and_audit` runs
-  **before** `_check_source_data` and enqueues one `external-fetch` job per
-  entry in `config.snapshot_provider_ids` (the lifecycle/idempotency/audit
-  assertions ride on `config.probe_provider_id`; the rest are asserted terminal
-  via `worker:ingestion_probe:<provider_id>`). Only then does the gate read
-  `GET /api/v1/external-data/ingestion-runs` back. The deployed Cloud Scheduler
-  cron only ever enqueues `listing.partner_feed`
-  (`apps/scheduler/oday_scheduler/main.py`), so without this the required
-  snapshot providers would have no run on a fresh deployment.
-- `CloudRunWorkerDriver` is constructed with
-  `max_jobs = len(snapshot_provider_ids) + 4`, so the single drain can clear
-  every job the gate enqueued plus anything the cron queued meanwhile.
-- `_check_source_data` iterates `config.snapshot_provider_ids`, not
-  `required_provider_ids`.
-- `config:snapshot_providers` blocks if the required set contains *no*
-  schedulable provider, so the run assertions can never pass vacuously.
-- The `external-fetch` worker probe picks its provider from the schedulable
-  subset explicitly (`config:worker_probe_provider`); the old
-  `required_provider_ids[0]` default only worked by alphabetical luck.
-- `PROVIDER_CATEGORIES` / `SNAPSHOT_SCHEDULABLE_CATEGORIES` mirror the runtime
-  registry (pinned, not imported, because a release gate must not import runtime
-  code from the artefact it is judging). `config:provider_registry_known` blocks
-  on an unclassified required id, and the anti-drift suite binds both constants
-  back to `provider_registry()` × `_SCHEDULABLE_CATEGORIES`.
+`PROVIDER_CATEGORIES` mirrors the runtime registry. It is pinned, not imported,
+because a release gate must not import runtime code from the artefact it is
+judging. `SNAPSHOT_SOURCE_CATEGORIES` is the gate's own split of those
+categories.
 
 ### Accepted operational side effect
 
-The worker probe enqueues a real `external-fetch` job under
-`schedule_id=live-e2e-gate`. `last_success_watermark` is keyed by `provider_id`
-only, so a successful probe advances the watermark for the probed provider and
-the next scheduled run for it starts from the gate's window. That is correct
-incremental-fetch semantics rather than data loss — but it does mean each deploy
-consumes one real fetch window for that provider, which is the price of a
-genuinely non-mock gate. Point `--worker-probe-provider` at a different
-schedulable provider if that window is contended.
+The worker probe enqueues a real `store-ops-materialize` job for the smoke
+principal's tenant. That tenant is the deployment's scheduled tenant, for which
+the scheduler enqueues the same job on every tick. The job only re-projects
+canonical data and writes nothing when the state is already current, so the probe
+adds one extra idempotent refresh.
+
+No provider mode enqueues a fetch.
 
 ### Known latent defect in a neighbouring gate (not fixed here)
 
@@ -313,35 +263,31 @@ carries anti-drift contract tests bound to the runtime itself:
 
 - the origin kind emitted by `OperatorLiveRepository`, the `meta.dataMode` key
   the operator envelope writes, every API path the gate calls, the
-  `external-fetch` job type registration in
+  `store-ops-materialize` job type registration in
   `apps/worker/oday_worker/handlers.py`, the audit integrity envelope in
   `shared/audit/events.py`, and the `/login?returnTo=` redirect in
   `apps/web/src/middleware.ts`;
-- `PROVIDER_CATEGORIES` == `{p.provider_id: p.category for p in provider_registry()}`
-  and `SNAPSHOT_SCHEDULABLE_CATEGORIES` == `_SCHEDULABLE_CATEGORIES`, plus
-  `DEFAULT_REQUIRED_PROVIDER_IDS` == `REQUIRED_PRODUCTION_PROVIDER_IDS`;
-- a **behavioural** binding that calls the real scheduler guard and asserts it
-  raises `provider_not_schedulable` for every provider the gate exempts from the
-  ingestion-run requirement, and accepts every provider it does require a run
-  for — so the exemption can never drift into an excuse;
+- `PROVIDER_CATEGORIES` == `{p.provider_id: p.category for p in provider_registry()}`,
+  every `SNAPSHOT_SOURCE_CATEGORIES` entry is a category that registry still has,
+  and `DEFAULT_REQUIRED_PROVIDER_IDS` == `REQUIRED_PRODUCTION_PROVIDER_IDS`;
 - the probe-evidence checks are run against a **real** `/readiness` response
   from a booted `create_app()` with a stubbed connectivity probe, so a key
   rename in `ProviderProbeEvidence.to_dict` or in the readiness handler fails
   the suite instead of passing against a hand-written fixture;
-- `ingestion_payload()` derives its provider list from the runtime registry
-  rather than from the gate's constants, so a fixture cannot fabricate a
-  `SUCCEEDED` run the runtime is structurally incapable of producing.
+- the worker lifecycle is also run against the real API, durable queue and worker
+  entrypoint, where the only job on the queue is the gate's own probe.
 
-Each of these was verified by fault injection: re-introducing the original
-defect (requiring an ingestion run for every required provider) turns the
-happy-path test red, as does renaming `probeEvidence` in the readiness handler,
-mis-classifying `geocode.primary_api` in the pinned registry mirror, moving the
-URL resolution back into the gate's argv, and restoring the silent web-check
-skip.
+The checks kept after the fetch was retired each have a counterexample: every
+required provider's probe is broken in turn while the history holds a good run
+for it, the history is made unreadable, given a run with this gate's correlation
+id, or given a surrogate value in both provider modes, and the worker and audit
+receipts are broken one at a time. The fake job endpoint rejects any job type
+other than the worker probe, so no test passes while the gate asks for a fetch.
 
 ## Verification record
 
-Run on `task/ODP-LIVE-E2E-001` before review handoff:
+Run on `task/ODP-LIVE-E2E-001` before review handoff. This is the record of that
+task, not of later changes:
 
 ```
 uv run pytest tests/e2e/test_live_e2e_gate.py tests/ops/test_cloud_run_live_deployment.py -q
@@ -354,18 +300,3 @@ uv run ruff check delivery_toolchain/e2e/check_live_e2e_gate.py \
 git diff --check origin/dev...HEAD
 # clean
 ```
-
-The `Required ≠ schedulable` claim was also confirmed directly against the
-runtime rather than only through the suite's doubles:
-
-```
-uv run python -c "from modules.external_data.connectors.provider_registry import provider_registry; \
-from modules.external_data.workers.scheduled_fetch import _SCHEDULABLE_CATEGORIES; \
-print([(p.provider_id, p.category in _SCHEDULABLE_CATEGORIES) for p in provider_registry()])"
-```
-
-which reports `geocode.primary_api` and `competitor.manual_source` as the only
-non-schedulable providers. Of the required set, the snapshot subset is
-`admin_boundary.official_dataset` and `poi.commercial_api` — non-empty, so the
-ingestion-run assertions cannot pass vacuously — and `geocode.primary_api` is
-the single exemption, carried by `runtime:provider_probe:*`.

@@ -20,6 +20,7 @@ from modules.listing.application.native_intake_assisted_entry_policy import (
 from modules.listing.application.native_intake_assisted_entry_runtime import (
     NativeIntakeAssistedEntryRuntime,
 )
+from shared.jobs.queue import JobFenceRejectedError
 
 
 class Leases:
@@ -78,3 +79,29 @@ def test_cleanup_outage_or_unreaped_child_cannot_be_claimed_as_closed_work(settl
         runtime._settle(delivery, leases, NativeIORejected("SYNTHETIC_TEMPORARY_IO_FAILURE", status=503),
             io=SimpleNamespace(terminal_attempted=False, cleanup_known_unreferenced=cleanup))
     assert raised.value is error and calls == []
+
+
+class SyntheticQueryCanceled(Exception):
+    sqlstate = "57014"
+
+
+@pytest.mark.parametrize(("refusal", "expected"), [(PermissionError("SYNTHETIC_ACCOUNT_DISABLED"), 1),
+    (JobFenceRejectedError("SYNTHETIC_RETRY_REFUSED"), 1), (SyntheticQueryCanceled(), 3)])
+def test_only_an_aborted_schedule_root_is_repeated_not_a_refusal_raised_while_handling_one(
+        settlement_case, monkeypatch, refusal, expected):
+    runtime, calls, leases, _ = settlement_case
+    prepared = []
+
+    def prepare(*_, **__):
+        prepared.append(refusal)
+        raise refusal
+
+    monkeypatch.setattr(runtime_module, "prepare_assisted_retry", prepare)
+    monkeypatch.setattr(runtime, "_retry_prepared", lambda _: False)
+    delivery = SimpleNamespace(max_retries=3)
+    try:
+        raise SyntheticQueryCanceled
+    except SyntheticQueryCanceled as error:
+        # The refusal's implicit __context__ is this transient error.
+        assert runtime._settle(delivery, leases, error, io=None) == "owned-negative-attempted"
+    assert len(prepared) == expected and calls == [(delivery, refusal, leases.business_fence, leases)]

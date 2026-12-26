@@ -162,6 +162,7 @@ describe("IntakeProcessingDetail production composition", () => {
       record={intake({
         stage: "QUARANTINED",
         correlationId: "corr-record-failure",
+        retryAvailable: false,
         failure: {
           code: "SOURCE_POLICY_BLOCKED",
           summary: "來源政策拒絕擷取",
@@ -186,6 +187,7 @@ describe("IntakeProcessingDetail production composition", () => {
     render(<IntakeProcessingDetail
       record={intake({
         stage: "FAILED",
+        retryAvailable: true,
         originalUrl: "https://www.synthetic.example/detail-50000001.html",
         canonicalUrl: "https://www.synthetic.example/detail-50000001.html",
         heatZoneId: "HZ-TPE",
@@ -208,6 +210,24 @@ describe("IntakeProcessingDetail production composition", () => {
     expect(box).toHaveTextContent("HZ-TPE");
     expect(box.textContent).not.toBe("{}");
     expect(screen.getByTestId("error-retryable-badge")).toHaveTextContent("可自動重試");
+  });
+
+  it("offers the backend's retry on a stopped case that recorded no failure", () => {
+    const onRetry = vi.fn();
+    const props = { onClose: vi.fn(), onRetry };
+    const { rerender } = render(<IntakeProcessingDetail {...props} record={intake({ stage: "PARSING", failure: null, retryAvailable: true })} />);
+    fireEvent.click(screen.getByTestId("error-action-retry"));
+    expect(onRetry).toHaveBeenCalledOnce();
+
+    rerender(<IntakeProcessingDetail {...props} canRetry={false} record={intake({ stage: "PARSING", failure: null, retryAvailable: true })} />);
+    expect(screen.queryByTestId("error-action-retry")).toBeNull();
+    // A running case shows no recovery surface at all; a failed one without the offer shows no button.
+    rerender(<IntakeProcessingDetail {...props} record={intake({ stage: "PARSING", failure: null, retryAvailable: false })} />);
+    expect(screen.queryByTestId("intake-error-recovery-section")).toBeNull();
+    rerender(<IntakeProcessingDetail {...props} record={intake({ stage: "FAILED", retryAvailable: false,
+      failure: { code: "PARSER_FAILED", summary: "解析失敗", nextAction: "RETRY", retryable: true } })} />);
+    expect(screen.getByTestId("intake-error-recovery-section")).toBeInTheDocument();
+    expect(screen.queryByTestId("error-action-retry")).toBeNull();
   });
 
   it("layers corrected field values over the durable submission context", () => {
@@ -489,6 +509,69 @@ describe("AssistedIntakeSection production container", () => {
     expect(new URLSearchParams(nav.state.search).getAll("extra")).toEqual(["a", "b"]);
     expect(new URLSearchParams(nav.state.search).get("viewMode")).toBe("map");
     expect(new URLSearchParams(nav.state.search).get("source")).toBe("shell-context");
+  });
+
+  describe("retry of a stopped case", () => {
+    const stopped = intake({ id: "IN-STOPPED", stage: "PARSING", failure: null, version: 4, retryAvailable: true });
+    const requeued = intake({ id: "IN-STOPPED", stage: "SUBMITTED", failure: null, version: 5, retryAvailable: false });
+
+    /** One stored case behind the real client; `answers` decides what each press receives. */
+    function backend(answers: Array<"lost" | "accepted" | "cut-over">) {
+      const presses: string[] = [];
+      let stored = stopped;
+      vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const path = new URL(String(input), "http://localhost").pathname;
+        if (path.endsWith("/IN-STOPPED/retry")) {
+          presses.push(new Headers(init?.headers).get("idempotency-key") ?? "");
+          const answer = answers[presses.length - 1];
+          if (answer === "cut-over") return json({ detail: "LEGACY_INTAKE_WRITE_RETIRED: synthetic reason" }, 409);
+          if (answer === "lost") throw new TypeError("synthetic lost response");
+          stored = requeued;
+          const { retryAvailable: _absent, ...receipt } = requeued;
+          return json(receipt);
+        }
+        if (path.endsWith("/intake/IN-STOPPED")) return json(stored);
+        if (path.endsWith("/promotion-decision")) return json({ code: "NOT_FOUND" }, 404);
+        return json({ items: [stored], total: 1, page: 1, pageSize: 10, counts: { needsReview: 0, awaitingEntry: 0, processing: 1, blocked: 0, ready: 0 }, evidenceState: "complete" });
+      }));
+      return presses;
+    }
+
+    it.each([
+      ["inbox", "", "intake-row-action-IN-STOPPED"],
+      ["detail", "selected=IN-STOPPED&dialog=detail", "error-action-retry"],
+    ])("reuses one key after a lost response from the %s and then reads the queued case", async (_context, query, button) => {
+      nav.reset(query);
+      const presses = backend(["lost", "accepted"]);
+      render(<AssistedIntakeSection activeRoleId="expansion-manager" activeSubjectId="subject-1" />);
+      await waitFor(() => expect(screen.getByTestId(button)).toHaveTextContent("重試"));
+      fireEvent.click(screen.getByTestId(button));
+      await waitFor(() => expect(presses).toHaveLength(1));
+      await waitFor(() => expect(screen.getAllByRole("alert").length + screen.queryAllByTestId("error-message").length).toBeGreaterThan(0));
+      await waitFor(() => expect(screen.getByTestId(button)).toBeEnabled());
+      fireEvent.click(screen.getByTestId(button));
+      await waitFor(() => expect(presses).toHaveLength(2));
+      expect(presses[0]).not.toBe("");
+      expect(presses[1]).toBe(presses[0]);
+      await waitFor(() => expect(button === "error-action-retry"
+        ? screen.queryByTestId(button) : screen.getByTestId(button).textContent?.includes("重試") || null).toBeNull());
+      expect(screen.getByTestId("intake-toast")).toHaveTextContent("重試");
+    });
+
+    it.each([
+      ["inbox", "", "intake-row-action-IN-STOPPED", "intake-inbox-action-error"],
+      ["detail", "selected=IN-STOPPED&dialog=detail", "error-action-retry", "error-message"],
+    ])("shows the backend's reason in the %s and leaves the case offered while it is cut over", async (_context, query, button, reason) => {
+      nav.reset(query);
+      const presses = backend(["cut-over"]);
+      render(<AssistedIntakeSection activeRoleId="expansion-manager" activeSubjectId="subject-1" />);
+      await waitFor(() => expect(screen.getByTestId(button)).toHaveTextContent("重試"));
+      fireEvent.click(screen.getByTestId(button));
+      await waitFor(() => expect(screen.getByTestId(reason)).toHaveTextContent("LEGACY_INTAKE_WRITE_RETIRED"));
+      expect(presses).toHaveLength(1);
+      await waitFor(() => expect(screen.getByTestId(button)).toHaveTextContent("重試"));
+      expect(screen.queryByTestId("intake-toast")).toBeNull();
+    });
   });
 
   it("discards a delayed inbox response after navigation to another filter", async () => {
@@ -1526,6 +1609,12 @@ async function chooseInitialRecipient() {
   fireEvent.change(screen.getByTestId("native-assign-reason"), { target: { value: "Human entered routing reason" } });
 }
 
+// The buttons of a pending command are on screen, disabled, until its request has settled; a click before that is lost.
+async function clickOnceEnabled(name: string) {
+  await waitFor(() => expect(screen.getByRole("button", { name })).toBeEnabled());
+  fireEvent.click(screen.getByRole("button", { name }));
+}
+
 describe("native inline initial assignment in the original Detail and command owner", () => {
   beforeEach(() => window.sessionStorage.clear());
   it("uses the finalized directory, explicit role pair/reason and recorded schedule without a dialog", async () => {
@@ -1569,26 +1658,30 @@ describe("native inline initial assignment in the original Detail and command ow
   });
 
   it("retains only one closed reference after lost PUT, GET absence/denial cannot replace it, and retry reuses the packet", async () => {
+    let losePut!: () => void;
     const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(nativeJson(initialNativeTargets()))
-      .mockRejectedValueOnce(new TypeError("lost PUT response"))
+      .mockImplementationOnce(() => new Promise((_, reject) => { losePut = () => reject(new TypeError("lost PUT response")); }))
       .mockResolvedValueOnce(nativeJson({ observation: "NOT_OBSERVED", observed_at: "2026-10-15T10:00:00Z" }))
       .mockResolvedValueOnce(nativeJson({ detail: "revoked" }, 403))
       .mockResolvedValueOnce(nativeJson(initialNativeReceipt()));
     const context = { ...nativeContext(fetchImpl), receiptOwner: { subject: nativeId(14), tenantId: nativeId(10), roleId: "expansion-manager" } };
     render(nativeAssignmentView(unassignedNative(), context));
     await chooseInitialRecipient(); fireEvent.click(screen.getByTestId("native-assign-submit"));
-    await screen.findByRole("button", { name: "重試原操作" });
+    expect(await screen.findByRole("button", { name: "重試原操作" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "查詢原操作回執" })).toBeDisabled();
+    await waitFor(() => expect(losePut).toBeDefined());
+    losePut();
     const saved = window.sessionStorage.getItem(window.sessionStorage.key(0)!)!;
     expect(JSON.parse(saved)).toMatchObject({ kind: "workflow", action: "assign", resourceId: nativeId(1), expectedVersion: 3,
       assignmentId: nativeId(61), assignmentVersion: 7 });
     expect(saved).not.toContain("Human entered"); expect(saved).not.toContain("staff-secondary"); expect(saved).not.toContain(nativeId(13));
-    fireEvent.click(screen.getByRole("button", { name: "查詢原操作回執" }));
+    await clickOnceEnabled("查詢原操作回執");
     await screen.findByText(/這次查詢尚未觀察到原回執/);
-    fireEvent.click(screen.getByRole("button", { name: "查詢原操作回執" }));
+    await clickOnceEnabled("查詢原操作回執");
     await screen.findByText(/上次嘗試未取得可驗證回執/);
     expect(window.sessionStorage.getItem(window.sessionStorage.key(0)!)).toBe(saved);
     expect(screen.getByTestId("native-assign-submit")).toBeDisabled();
-    fireEvent.click(screen.getByRole("button", { name: "重試原操作" }));
+    await clickOnceEnabled("重試原操作");
     await screen.findByTestId("native-workflow-receipt");
     const writes = fetchImpl.mock.calls.filter(([, init]) => init?.method === "PUT");
     expect(writes).toHaveLength(2); expect(writes[0]![1]?.body).toBe(writes[1]![1]?.body);
@@ -1824,7 +1917,9 @@ function nativeEvidence(n = 1, marker = "application/x-synthetic-first"): Canoni
       source_snapshot_id: nativeId(700 + n), intake_id: parent.intake_id, source_id: "synthetic-source", content_sha256: "a".repeat(64),
       media_type: marker, byte_length: 4, captured_at: "2026-10-15T08:00:00Z", observed_at: "2026-10-15T08:00:00Z",
       stored_at: "2026-10-15T08:00:00Z", capture_method: "MANUAL_ENTRY", version: 1, retention_class: "STANDARD", purge_after: null,
-      legal_hold: false, object_generation: null, residency_mode: "TW_ONLY" } }] };
+      legal_hold: false, object_generation: null, residency_mode: "TW_ONLY" }, freshness: { verdict: "UNKNOWN", reason_code: "SOURCE_FRESHNESS_POLICY_UNDEFINED",
+      rule_version: "native-source-freshness-v1", basis: "observed_at", basis_at: "2026-10-15T08:00:00Z", stale_after: null,
+      policy_version: null, max_age_seconds: null, source_policy_version: 1 } }] };
   return parent;
 }
 function nativeParserEvidencePage(parent: CanonicalIntakeDetail, marker = "synthetic-next-parser"): CanonicalIntakeEvidencePage {
@@ -1911,6 +2006,85 @@ describe("native saved evidence inside the original source section", () => {
     expect(await screen.findByRole("alert")).toBeInTheDocument();
     expect(screen.queryByText("application/x-synthetic-first")).toBeNull();
     expect(screen.queryByText("目前沒有已保存的快照或解析紀錄。")).toBeNull();
+  });
+});
+
+describe("snapshot freshness shows the API verdict and nothing else", () => {
+  type Freshness = Extract<CanonicalIntakeEvidencePage["items"][number], { kind: "SNAPSHOT" }>["freshness"];
+  const observed = "2026-10-15T08:00:00Z";
+  const decided = (verdict: "FRESH" | "STALE", policy_version: string, max_age_seconds: number, stale_after: string): Freshness => ({
+    verdict, reason_code: verdict === "FRESH" ? "WITHIN_MAX_AGE" : "MAX_AGE_EXCEEDED", rule_version: "native-source-freshness-v1",
+    basis: "observed_at", basis_at: observed, stale_after, policy_version, max_age_seconds, source_policy_version: 4 });
+  const unknown = (reason_code: Freshness["reason_code"], change: Partial<Freshness> = {}): Freshness => ({ verdict: "UNKNOWN",
+    reason_code, rule_version: "native-source-freshness-v1", basis: "observed_at", basis_at: observed, stale_after: null,
+    policy_version: null, max_age_seconds: null, source_policy_version: 4, ...change });
+  const judged = (freshness: Freshness, n = 1, readAt = "2026-10-15T10:00:00Z") => {
+    const parent = nativeEvidence(n), page = parent.processing_evidence!, item = page.items[0]!;
+    if (item.kind !== "SNAPSHOT") throw new Error("Expected snapshot fixture");
+    item.freshness = freshness; page.observed_at = readAt;
+    return parent;
+  };
+  const shown = () => screen.getByTestId("snapshot-freshness");
+  const detail = (canonical: CanonicalIntakeDetail, readContext: CanonicalIntakeReadContext) => <IntakeProcessingDetail
+    canonical={canonical} matchCase={null} intakeId={canonical.intake_id} detailHref={`/intake/${canonical.intake_id}`}
+    readContext={readContext} onClose={vi.fn()} onRefresh={vi.fn()}>{null}</IntakeProcessingDetail>;
+
+  // The same observation read two hours later: each source's own cadence decides.
+  it.each([
+    [decided("STALE", "hourly-v1", 3600, "2026-10-15T09:00:00Z"), "已過期 STALE", "已超過來源政策的有效時間", ["2026-10-15T09:00:00Z", "hourly-v1"]],
+    [decided("FRESH", "weekly-v2", 604800, "2026-10-22T08:00:00Z"), "未過期 FRESH", "仍在來源政策的有效時間內", ["2026-10-22T08:00:00Z", "weekly-v2"]],
+    [unknown("SOURCE_FRESHNESS_POLICY_UNDEFINED"), "無法判定 UNKNOWN", "來源尚未設定新鮮度政策", []],
+    [unknown("SOURCE_FRESHNESS_POLICY_INVALID"), "無法判定 UNKNOWN", "來源的新鮮度政策內容無效", []],
+    [unknown("SOURCE_FRESHNESS_POLICY_UNAVAILABLE", { source_policy_version: null }), "無法判定 UNKNOWN", "無法讀取來源的新鮮度政策", []],
+    [unknown("SNAPSHOT_OBSERVATION_TIME_INVALID", { basis_at: null, source_policy_version: null }), "無法判定 UNKNOWN", "快照的觀察時間無效", []],
+    [unknown("SNAPSHOT_OBSERVATION_TIME_IN_FUTURE", { source_policy_version: null }), "無法判定 UNKNOWN", "快照的觀察時間晚於讀取時間", []],
+  ] as const)("shows verdict, basis and policy version in the processing detail: %j", (freshness, label, reason, facts) => {
+    render(detail(judged(freshness), nativeContext()));
+    expect(shown()).toHaveTextContent(label);
+    expect(shown()).toHaveTextContent(reason);
+    for (const fact of ["2026-10-15T10:00:00Z", "native-source-freshness-v1", ...facts]) expect(shown()).toHaveTextContent(fact);
+    expect(within(shown()).getByText("時間依據（觀察時間）").parentElement).toHaveTextContent(freshness.basis_at ?? "UNAVAILABLE");
+    expect(within(shown()).getByText("新鮮度政策版本").parentElement).toHaveTextContent(freshness.policy_version ?? "UNAVAILABLE");
+    expect(within(shown()).getByText("有效至").parentElement).toHaveTextContent(freshness.stale_after ?? "UNAVAILABLE");
+  });
+
+  it("never turns a saved verdict stale from the browser clock", () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date("2036-01-01T00:00:00Z") });
+    try {
+      render(<EvidencePanel canonical={judged(decided("FRESH", "hourly-v1", 3600, "2026-10-15T09:00:00Z"), 1, observed)} context={nativeContext()} />);
+      expect(shown()).toHaveTextContent("未過期 FRESH");
+      expect(within(shown()).getByText("判定時間").parentElement).toHaveTextContent(observed);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("replaces the verdict on reload and on an account change without keeping the earlier one", () => {
+    const context = nativeContext();
+    const { rerender } = render(detail(judged(decided("FRESH", "weekly-v2", 604800, "2026-10-22T08:00:00Z")), context));
+    expect(shown()).toHaveTextContent("weekly-v2");
+    rerender(detail(judged(decided("STALE", "hourly-v3", 3600, "2026-10-15T09:00:00Z")), context));
+    expect(shown()).toHaveTextContent("已過期 STALE");
+    expect(shown()).toHaveTextContent("hourly-v3");
+    expect(shown()).not.toHaveTextContent(/FRESH|weekly-v2/);
+    rerender(detail(judged(unknown("SOURCE_FRESHNESS_POLICY_UNDEFINED"), 2), { ...nativeContext(), contextKey: "current-actor-B" }));
+    expect(shown()).toHaveTextContent("無法判定 UNKNOWN");
+    expect(shown()).not.toHaveTextContent(/STALE|hourly-v3/);
+  });
+
+  it("gives an older and a newer snapshot their own verdict and none to a parser run", async () => {
+    const parent = judged(decided("STALE", "hourly-v1", 3600, "2026-10-15T09:00:00Z")), page = parent.processing_evidence!;
+    const old = page.items[0]!;
+    if (old.kind !== "SNAPSHOT") throw new Error("Expected snapshot fixture");
+    page.items.push({ ...old, metadata: { ...old.metadata, source_snapshot_id: nativeId(799), version: 2 },
+      freshness: decided("FRESH", "hourly-v1", 3600, "2026-10-15T11:00:00Z") });
+    const context = nativeContext(vi.fn<typeof fetch>().mockResolvedValue(nativeJson(nativeParserEvidencePage(parent))));
+    render(<EvidencePanel canonical={parent} context={context} />);
+    const verdict = (id: string) => within(screen.getByText(id).closest("article")!).getByTestId("snapshot-freshness");
+    expect(verdict(nativeId(701))).toHaveTextContent("已過期 STALE");
+    expect(verdict(nativeId(799))).toHaveTextContent("未過期 FRESH");
+    fireEvent.click(screen.getByRole("button", { name: "較後的快照與解析紀錄" }));
+    expect(screen.queryByTestId("snapshot-freshness")).toBeNull();
+    expect(await screen.findByText("synthetic-next-parser")).toBeInTheDocument();
+    expect(screen.queryByTestId("snapshot-freshness")).toBeNull();
   });
 });
 

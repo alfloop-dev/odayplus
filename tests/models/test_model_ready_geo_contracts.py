@@ -127,7 +127,26 @@ def test_forecast_sql_requires_eof_proven_partitions_for_target_and_prior_days()
     assert "FROM closed_order_segments AS predecessor\n    INNER JOIN closed_order_segments AS successor" in body
     assert "reread.resumed_from IS NULL" in body
     assert "AND reread.resumed_from = chunk.resumed_from" in body
-    assert "WHERE chunk.started_at <= chunk.finished_at" in body
+    assert "AND chunk.started_at <= chunk.finished_at" in body
+    # Only an approval that still matches the run and a clean full reread may
+    # admit a run which never succeeded; it feeds the one settlement relation.
+    approved = body.split("approved_order_runs AS (", 1)[1].split("order_run_settlement AS (", 1)[0]
+    assert "FROM model_ready.order_run_settlement_approvals AS approval" in approved
+    assert "INNER JOIN clean_order_runs AS completion" in approved
+    assert "approval.revoked_at IS NULL" in approved
+    assert "chunk.quarantined_count = 0" in approved
+    assert "SELECT unnest(approval.reread_snapshot_ids)" in approved
+    assert "chunk.source_checksum = approval.reproduced_source_checksum" in approved
+    # Approvals are their own arm: the unapproved path never joins them, and one
+    # scope rule judges both. Geo views consult it only for unsuccessful runs.
+    recoverable = body.split("recoverable_order_runs AS (", 1)[1].split("order_run_settlement AS (", 1)[0]
+    assert recoverable.count("UNION ALL\n    SELECT * FROM approved_order_runs") == 1
+    assert body.count("approved_order_runs") == 2
+    assert sql.count(
+        "AND ingestion.status <> 'SUCCEEDED'\n                            AND ingestion.run_id IN ("
+    ) == 2
+    assert "settled_order_runs AS MATERIALIZED" not in sql
+    assert sql.count("FROM model_ready.order_run_settlement_approvals") == 1
     assert "chunk.finished_at < reread.started_at" in body
     assert "failed_lineage.run_id = chunk.run_id" in body
     assert "failed_quarantine.run_id = chunk.run_id" in body
@@ -213,7 +232,7 @@ def test_forecast_sql_requires_eof_proven_partitions_for_target_and_prior_days()
     assert "split_part(completion.partition_key, '__'" not in body
     # A per-chunk completion flag would reject legitimately resumed partitions.
     assert "bool_and(ingestion.partition_complete" not in body
-    assert "'forecast-training-view-v2'::text AS view_version" in training_view
+    assert "'forecast-training-view-v3'::text AS view_version" in training_view
 
 
 def test_sitescore_sql_has_fixed_mature_horizon_and_strict_prior_features() -> None:
@@ -325,11 +344,16 @@ def test_heatzone_sql_has_forward_cell_label_and_no_feature_leakage() -> None:
 
 def test_listing_property_valuation_view_sql_contract() -> None:
     sql = MODEL_READY_SQL_PATH.read_text(encoding="utf-8")
-    assert "CREATE OR REPLACE VIEW model_ready.listing_property_valuation_view" in sql
-    assert "1.0::double precision AS data_quality_score" in sql
-    assert "1.0::double precision AS confidence" in sql
-    assert "license_id = 'government-open-data-license-v1'" in sql
-    assert "ingestion_status = 'SUCCEEDED'" in sql
+    body = sql.split(
+        "CREATE OR REPLACE VIEW model_ready.listing_property_valuation_view AS", 1
+    )[1].split("$listing_property_view$", 1)[0]
+    assert "'listing-property-valuation-view-v2'::text AS view_version" in body
+    assert "NULL::double precision AS data_quality_score" in body
+    assert "NULL::double precision AS confidence" in body
+    assert "1.0::double precision AS data_quality_score" not in body
+    assert "1.0::double precision AS confidence" not in body
+    assert "license_id = 'government-open-data-license-v1'" in body
+    assert "ingestion_status = 'SUCCEEDED'" in body
 
 
 def test_supported_geo_contracts_are_active_only_after_views_are_declared() -> None:

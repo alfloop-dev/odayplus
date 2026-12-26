@@ -22,6 +22,9 @@ from shared.infrastructure.persistence.assisted_listing_intake import DurableAss
 from shared.infrastructure.persistence.factory import PersistenceBundle
 from tests.intake_workflow_fixture import SyntheticIntakeWorkflowPolicy
 from tests.integration.test_assisted_listing_identity import canonical_graph as canonical_graph
+from tests.integration.test_operator_intake_workflow_postgresql import (
+    bridge_database as bridge_database,
+)
 
 pytestmark = pytest.mark.requires_live_env
 
@@ -2476,3 +2479,648 @@ def test_native_completion_rollback_and_backpressure_preserve_atomicity_and_same
         assert retried.status_code == 200, retried.text
         assert retried.json()["status"] == "COMPLETED"
         assert bundle.canonical_identity_graph().audit_sink.writer.verify_chain(ids["tenant"]).ok
+
+
+FRESHNESS_PATCH = "infra/db/migrations/000041_native_intake_source_freshness.sql"
+DECLARED_PERIODS_PATCH = "infra/db/migrations/000042_intake_source_freshness_policy.sql"
+# The owner's 2026-12-24 decision, restated here so a changed migration fails.
+DECLARED_PERIODS = {"SRC-591": 604_800, "SRC-RAKUYA": 604_800, "SRC-HOUSEFUN": 604_800, "SRC-BROKER": 1_209_600}
+FRESHNESS_COLUMNS = {"freshness_policy_version", "freshness_max_age_seconds"}
+
+
+def _apply_sql_file(db, path):
+    from pathlib import Path
+
+    with db.connect() as connection:
+        connection.execute((Path(__file__).resolve().parents[2] / path).read_text())
+
+
+def _apply_freshness_patch(db):
+    _apply_sql_file(db, FRESHNESS_PATCH)
+
+
+def _apply_declared_periods(db):
+    _apply_sql_file(db, DECLARED_PERIODS_PATCH)
+
+
+def _registry(db):
+    with db.connect() as connection:
+        return dict(connection.execute("SELECT source_id,to_jsonb(r) FROM intake.source_registry r").fetchall())
+
+
+def _register_authorized_source(db, source_id, **values):
+    """A synthetic row with every authorization column set, so any change shows."""
+    row = {"source_id": source_id, "display_name": "Synthetic " + source_id, "allowed_hosts": ["example.invalid"],
+           "canonicalization_rule_version": "synthetic-v1", "retrieval_mode": "APPROVED_RETRIEVAL",
+           "legal_approval_ref": "synthetic-legal", "license_approval_ref": "synthetic-license",
+           "policy_owner_subject_id": str(uuid4()), "review_expires_at": "2027-06-30T00:00:00+00:00",
+           "requests_per_minute": 3, "concurrent_requests": 2, "kill_switch": False, "production_enabled": True,
+           "version": 7, "created_at": "2026-07-01T00:00:00+00:00", "updated_at": "2026-07-02T00:00:00+00:00", **values}
+    with db.connect() as connection:
+        connection.execute(f"INSERT INTO intake.source_registry ({','.join(row)}) "
+            f"VALUES ({','.join(['%s'] * len(row))})", tuple(row.values()))
+
+
+def _without_freshness(registry):
+    return {source: {key: value for key, value in row.items() if key not in FRESHNESS_COLUMNS}
+            for source, row in registry.items()}
+
+
+def _set_freshness_policy(db, policy, max_age):
+    with db.connect() as connection:
+        connection.execute("UPDATE intake.source_registry SET freshness_policy_version=%s,freshness_max_age_seconds=%s,"
+            "version=version+1 WHERE source_id='synthetic-feed'", (policy, max_age))
+
+
+def _age_snapshot(db, snapshot_id, age):
+    # Move the whole recorded observation back; stored_at stays at or after observed_at.
+    with db.connect() as connection:
+        connection.execute("UPDATE intake.source_snapshots SET captured_at=captured_at-%s,observed_at=observed_at-%s "
+            "WHERE source_snapshot_id=%s", (age, age, snapshot_id))
+
+
+def _snapshot_freshness(client, intake_id):
+    response = client.get(f"/api/v1/canonical-intakes/{intake_id}", params={"include_evidence": "true"})
+    assert response.status_code == 200, response.text
+    page = response.json()["processing_evidence"]
+    verdicts = {item["metadata"]["source_snapshot_id"]: item for item in page["items"] if item["kind"] == "SNAPSHOT"}
+    assert all("freshness" not in item for item in page["items"] if item["kind"] == "PARSER_RUN")
+    return page, verdicts
+
+
+def test_processing_evidence_freshness_is_one_server_verdict_from_the_source_policy(canonical_graph, native_api):
+    _, _, _, db = canonical_graph
+    client, _, _ = native_api
+    receipt, snapshots, _, _ = _retained_processing_evidence(canonical_graph, native_api, 2)
+    old, new = snapshots
+    _age_snapshot(db, old, timedelta(days=2))
+
+    # Without the registry patch nothing can be judged, and no default age applies.
+    _, verdicts = _snapshot_freshness(client, receipt["intake_id"])
+    assert {v["freshness"]["reason_code"] for v in verdicts.values()} == {"SOURCE_FRESHNESS_POLICY_UNAVAILABLE"}
+    assert {v["freshness"]["verdict"] for v in verdicts.values()} == {"UNKNOWN"}
+
+    _apply_freshness_patch(db)
+    _, verdicts = _snapshot_freshness(client, receipt["intake_id"])
+    for item in verdicts.values():
+        assert item["freshness"] | {"basis_at": None} == {
+            "verdict": "UNKNOWN", "reason_code": "SOURCE_FRESHNESS_POLICY_UNDEFINED",
+            "rule_version": "native-source-freshness-v1", "basis": "observed_at", "basis_at": None,
+            "stale_after": None, "policy_version": None, "max_age_seconds": None, "source_policy_version": 1}
+        assert item["freshness"]["basis_at"] == item["metadata"]["observed_at"]
+
+    # Daily cadence: the old snapshot is stale, the newly saved one is fresh;
+    # neither inherits the other's verdict.
+    _set_freshness_policy(db, "daily-listing-v1", 86_400)
+    page, verdicts = _snapshot_freshness(client, receipt["intake_id"])
+    assert verdicts[old]["freshness"]["verdict"] == "STALE"
+    assert verdicts[old]["freshness"]["reason_code"] == "MAX_AGE_EXCEEDED"
+    assert verdicts[new]["freshness"]["verdict"] == "FRESH"
+    for item in verdicts.values():
+        freshness = item["freshness"]
+        assert (freshness["policy_version"], freshness["max_age_seconds"], freshness["source_policy_version"]) == (
+            "daily-listing-v1", 86_400, 2)
+        assert datetime.fromisoformat(freshness["stale_after"]) == (
+            datetime.fromisoformat(item["metadata"]["observed_at"]) + timedelta(days=1))
+        assert (freshness["verdict"] == "FRESH") == (
+            datetime.fromisoformat(page["observed_at"]) < datetime.fromisoformat(freshness["stale_after"]))
+
+    # A weekly source keeps the same two-day-old snapshot fresh; a reload
+    # reads the current policy version instead of the previous verdict.
+    _set_freshness_policy(db, "weekly-listing-v1", 7 * 86_400)
+    _, verdicts = _snapshot_freshness(client, receipt["intake_id"])
+    assert {key: v["freshness"]["verdict"] for key, v in verdicts.items()} == {old: "FRESH", new: "FRESH"}
+    assert {v["freshness"]["source_policy_version"] for v in verdicts.values()} == {3}
+
+    # Hourly cadence: the new snapshot ages out once it is two hours old.
+    _set_freshness_policy(db, "hourly-listing-v1", 3600)
+    _age_snapshot(db, new, timedelta(hours=2))
+    _, verdicts = _snapshot_freshness(client, receipt["intake_id"])
+    assert {key: v["freshness"]["verdict"] for key, v in verdicts.items()} == {old: "STALE", new: "STALE"}
+
+    # The paged evidence endpoint returns the same verdicts.
+    paged = client.get(f'/api/v1/canonical-intakes/{receipt["intake_id"]}/processing-evidence',
+        params={"intake_version": receipt["version"]})
+    assert paged.status_code == 200, paged.text
+    assert {item["metadata"]["source_snapshot_id"]: item["freshness"]["verdict"]
+            for item in paged.json()["items"] if item["kind"] == "SNAPSHOT"} == {old: "STALE", new: "STALE"}
+
+
+def test_processing_evidence_freshness_refuses_wrong_times_and_undeclared_policies(canonical_graph, native_api):
+    import psycopg
+
+    _, _, _, db = canonical_graph
+    client, _, _ = native_api
+    _apply_freshness_patch(db)
+    _set_freshness_policy(db, "monthly-listing-v1", 30 * 86_400)
+    receipt, snapshots, _, _ = _retained_processing_evidence(canonical_graph, native_api)
+    with db.connect() as connection:
+        connection.execute("UPDATE intake.source_snapshots SET observed_at=stored_at+interval '1 minute' "
+            "WHERE source_snapshot_id=%s", (snapshots[0],))
+    _, verdicts = _snapshot_freshness(client, receipt["intake_id"])
+    assert verdicts[snapshots[0]]["freshness"] | {"basis_at": None} == {
+        "verdict": "UNKNOWN", "reason_code": "SNAPSHOT_OBSERVATION_TIME_INVALID",
+        "rule_version": "native-source-freshness-v1", "basis": "observed_at", "basis_at": None,
+        "stale_after": None, "policy_version": None, "max_age_seconds": None, "source_policy_version": None}
+
+    # Partial, blank or non-positive policies cannot be saved, and the patch
+    # is rerunnable without granting any source a maximum age.
+    for policy, max_age in ((None, 3600), ("hourly-v1", None), (" ", 3600), ("hourly-v1", 0), ("hourly-v1", -1)):
+        with pytest.raises(psycopg.errors.CheckViolation), db.connect() as connection:
+            connection.execute("UPDATE intake.source_registry SET freshness_policy_version=%s,"
+                "freshness_max_age_seconds=%s WHERE source_id='synthetic-feed'", (policy, max_age))
+    _set_freshness_policy(db, None, None)
+    _apply_freshness_patch(db)
+    with db.connect() as connection:
+        assert connection.execute("SELECT count(*) FROM intake.source_registry WHERE freshness_policy_version "
+            "IS NOT NULL OR freshness_max_age_seconds IS NOT NULL").fetchone() == (0,)
+
+
+def test_processing_evidence_freshness_follows_the_reading_account(canonical_graph, native_api):
+    _, _, _, db = canonical_graph
+    client, caller, _ = native_api
+    _apply_freshness_patch(db)
+    _set_freshness_policy(db, "daily-listing-v1", 86_400)
+    first = caller["principal"]
+    mine, my_snapshots, _, _ = _retained_processing_evidence(canonical_graph, native_api)
+    caller["principal"] = replace(first, subject_id=str(uuid4()))
+    theirs, their_snapshots, _, _ = _retained_processing_evidence(canonical_graph, native_api)
+    _age_snapshot(db, their_snapshots[0], timedelta(days=3))
+
+    _, verdicts = _snapshot_freshness(client, theirs["intake_id"])
+    assert {key: v["freshness"]["verdict"] for key, v in verdicts.items()} == {their_snapshots[0]: "STALE"}
+    # The switched account cannot read, or inherit, the other account's verdict.
+    denied = client.get(f'/api/v1/canonical-intakes/{mine["intake_id"]}', params={"include_evidence": "true"})
+    assert denied.status_code == 403 and "freshness" not in denied.text
+    caller["principal"] = replace(first, scope=Scope(tenant_id=str(uuid4())))
+    foreign = client.get(f'/api/v1/canonical-intakes/{mine["intake_id"]}', params={"include_evidence": "true"})
+    assert foreign.status_code == 404 and "freshness" not in foreign.text
+
+    caller["principal"] = first
+    _, verdicts = _snapshot_freshness(client, mine["intake_id"])
+    assert {key: v["freshness"]["verdict"] for key, v in verdicts.items()} == {my_snapshots[0]: "FRESH"}
+
+
+def _rename_source(db, old, new):
+    """Move a synthetic source's rows to a real registry id before anything pins them."""
+    with db.connect() as connection:
+        connection.execute("INSERT INTO intake.source_registry SELECT (jsonb_populate_record(r,"
+            "jsonb_build_object('source_id',%s::text))).* FROM intake.source_registry r WHERE source_id=%s", (new, old))
+        for table in ("intake.parser_releases", "intake.intakes", "intake.source_snapshots", "expansion.listings"):
+            connection.execute(f"UPDATE {table} SET source_id=%s WHERE source_id=%s", (new, old))
+        connection.execute("DELETE FROM intake.source_registry WHERE source_id=%s", (old,))
+
+
+@pytest.fixture(params=["legacy", "native"])
+def queued_score(request, tmp_path, monkeypatch):
+    """One approved score, queued on a registry that predates the freshness patch.
+
+    The legacy score belongs to SRC-591 and the native one to SRC-BROKER, so the
+    declared periods really land on the registry row each score has pinned.
+    """
+    from tests.integration import test_intake_score_delivery_postgresql as delivery
+    from tests.integration import test_operator_intake_promotion_postgresql as promotion
+
+    legacy_listing, seed_native = promotion.Listing, promotion._seed_native_ready_intake
+
+    def seed_broker_intake(db, **kwargs):
+        ids = seed_native(db, **kwargs)
+        _rename_source(db, ids["source_id"], "SRC-BROKER")
+        return {**ids, "source_id": "SRC-BROKER"}
+
+    monkeypatch.setattr(promotion, "Listing", lambda **kwargs: legacy_listing(**{**kwargs, "source_id": "SRC-591"}))
+    monkeypatch.setattr(promotion, "_seed_native_ready_intake", seed_broker_intake)
+
+    # Deliberately non-secret, local synthetic material; never production config.
+    monkeypatch.setenv("ODP_INTAKE_SCORE_ATTEMPT_SIGNING_KEY", "synthetic-local-score-freshness-test-key")
+    monkeypatch.setenv("ODP_INTAKE_SCORE_RETRY_POLICY_JSON", json.dumps({
+        "policy_id": "synthetic-local-score-retry-v1", "version": 1,
+        "max_attempts": 5, "backoff_seconds": [10, 30, 120, 600]}))
+    if request.param == "legacy":
+        db = request.getfixturevalue("bridge_database")
+        bundle, claim = delivery._bundle(db, monkeypatch), delivery._claim
+    else:
+        db = request.getfixturevalue("intake_db")
+        bundle, claim = promotion._native_bundle(db, tmp_path / "synthetic-freshness-worm"), promotion._claim_native_score_job
+    try:
+        with db.connect() as connection:
+            assert connection.execute("SELECT count(*) FROM information_schema.columns WHERE table_schema='intake' "
+                "AND table_name='source_registry' AND column_name LIKE 'freshness%'").fetchone() == (0,)
+        if request.param == "legacy":
+            _, _, receipt = delivery._approved_score(db, bundle, delivery._promotion_client(bundle), retrieved=True)
+        else:
+            _, receipt = delivery._approve_native_score(db, bundle, retrieved=True)
+        job_id = receipt["site_score_job_id"]
+        yield SimpleNamespace(db=db, bundle=bundle, claim=lambda: claim(bundle, job_id),
+            job=lambda: delivery._physical(db, job_id))
+    finally:
+        bundle.engine.close()
+
+
+def _update_registry(score, assignment, *values):
+    source_id = score.job()["payload"]["admission"]["source_id"]
+    with score.db.connect() as connection:
+        changed = connection.execute(f"UPDATE intake.source_registry SET {assignment} WHERE source_id=%s",
+            (*values, source_id))
+        assert changed.rowcount == 1
+
+
+@pytest.mark.parametrize("timing", ["queued", "during_inference"])
+@pytest.mark.parametrize("change", ["migration", "policy", "declared_periods", "both_migrations"])
+def test_freshness_patch_and_policy_do_not_invalidate_scores_in_flight(queued_score, change, timing):
+    from modules.sitescore.application.intake_score_worker import handle_intake_score
+    from modules.sitescore.tests.test_sitescore_production_runtime import RecordingRuntime
+
+    source_id = queued_score.job()["payload"]["admission"]["source_id"]
+
+    def apply_change():
+        if change in {"migration", "both_migrations"}:
+            _apply_freshness_patch(queued_score.db)
+        if change in {"declared_periods", "both_migrations"}:
+            _apply_declared_periods(queued_score.db)
+            assert _registry(queued_score.db)[source_id]["freshness_max_age_seconds"] == DECLARED_PERIODS[source_id]
+        if change == "policy":
+            _update_registry(queued_score, "freshness_policy_version=%s,freshness_max_age_seconds=%s",
+                "daily-listing-v1", 86_400)
+
+    class ChangingRuntime(RecordingRuntime):
+        def infer(self, **kwargs):
+            result = super().infer(**kwargs)
+            if timing == "during_inference":
+                apply_change()
+            return result
+
+    if change in {"policy", "declared_periods"}:
+        _apply_freshness_patch(queued_score.db)
+    if timing == "queued":
+        apply_change()
+    runtime = ChangingRuntime()
+    handle_intake_score(queued_score.claim(), queued_score.bundle, model_runtime=runtime)
+    current = queued_score.job()
+    assert (current["status"], current["last_error"], len(runtime.calls)) == ("SUCCEEDED", None, 1)
+
+
+@pytest.mark.parametrize("assignment,value", [
+    ("legal_approval_ref=%s", "synthetic-replaced-legal"),
+    ("license_approval_ref=%s", "synthetic-replaced-license"),
+    ("allowed_hosts=%s", ["replaced.example.invalid"]),
+])
+def test_other_registry_changes_without_a_version_still_refuse_queued_scores(queued_score, assignment, value):
+    from modules.sitescore.application.intake_score_worker import handle_intake_score
+    from modules.sitescore.tests.test_sitescore_production_runtime import RecordingRuntime
+
+    _apply_freshness_patch(queued_score.db)
+    _update_registry(queued_score, assignment, value)
+    runtime = RecordingRuntime()
+    handle_intake_score(queued_score.claim(), queued_score.bundle, model_runtime=runtime)
+    current = queued_score.job()
+    assert current["status"] == "FAILED" and runtime.calls == []
+    assert "SITESCORE_ADMISSION_CHANGED" in json.dumps(current["last_error"])
+
+
+def _alembic_at_0035_with_intake(db):
+    """An environment that already runs 000041, reached through the real Alembic chain."""
+    from shared.infrastructure.persistence.assisted_listing_intake import apply_upgrade_to_database
+    from tests.integration.test_store_opening_backfill import _alembic_upgrade
+
+    _alembic_upgrade(db, "0034")
+    apply_upgrade_to_database(db.url())
+    _alembic_upgrade(db, "0035")
+
+
+def test_declared_periods_reach_only_the_decided_sources_through_alembic(intake_blank_db):
+    from tests.integration.test_store_opening_backfill import _alembic_upgrade
+
+    db = intake_blank_db
+    _alembic_at_0035_with_intake(db)
+    undeclared = ("SRC-AGGREGATOR", "SRC-SYNTHETIC", "SRC-UNLISTED")
+    for source_id in (*DECLARED_PERIODS, *undeclared):
+        _register_authorized_source(db, source_id)
+    before = _registry(db)
+    assert all(row[column] is None for row in before.values() for column in FRESHNESS_COLUMNS)
+
+    _alembic_upgrade(db, "head")
+    after = _registry(db)
+    assert {source: row["freshness_max_age_seconds"] for source, row in after.items()} == {
+        **DECLARED_PERIODS, **dict.fromkeys(undeclared)}
+    assert all(after[source]["freshness_policy_version"].strip() for source in DECLARED_PERIODS)
+    assert all(after[source]["freshness_policy_version"] is None for source in undeclared)
+    # version, approvals, expiry, switches and timestamps are the queued scores' pins.
+    assert _without_freshness(after) == _without_freshness(before)
+
+    _apply_declared_periods(db)
+    assert _registry(db) == after
+
+
+def test_declared_periods_keep_existing_policies_and_add_no_source(intake_db):
+    _apply_freshness_patch(intake_db)
+    _apply_declared_periods(intake_db)
+    assert _registry(intake_db) == {}
+
+    _register_authorized_source(intake_db, "SRC-591", freshness_policy_version="owner-later-v2",
+                                freshness_max_age_seconds=3600)
+    _register_authorized_source(intake_db, "SRC-BROKER")
+    before = _registry(intake_db)
+    for _ in range(2):
+        _apply_declared_periods(intake_db)
+        after = _registry(intake_db)
+        assert set(after) == {"SRC-591", "SRC-BROKER"} and after["SRC-591"] == before["SRC-591"]
+        assert after["SRC-BROKER"]["freshness_max_age_seconds"] == 1_209_600
+        assert _without_freshness(after) == _without_freshness(before)
+
+
+def test_declared_periods_skip_an_absent_context_and_refuse_a_partial_one(intake_blank_db):
+    import psycopg
+
+    from shared.infrastructure.persistence.assisted_listing_intake import apply_upgrade_to_database
+
+    _apply_declared_periods(intake_blank_db)
+    with intake_blank_db.connect() as connection:
+        assert connection.execute("SELECT to_regnamespace('intake')").fetchone() == (None,)
+        connection.execute("CREATE SCHEMA intake")
+        connection.execute("CREATE TABLE intake.source_registry (source_id text PRIMARY KEY)")
+    with pytest.raises(psycopg.errors.ObjectNotInPrerequisiteState, match="partially installed"):
+        _apply_declared_periods(intake_blank_db)
+    with intake_blank_db.connect() as connection:
+        connection.execute("DROP SCHEMA intake CASCADE")
+
+    # Installed, but 000041 never ran on it: say so instead of silently skipping.
+    apply_upgrade_to_database(intake_blank_db.url())
+    with pytest.raises(psycopg.errors.ObjectNotInPrerequisiteState, match="000041"):
+        _apply_declared_periods(intake_blank_db)
+    _apply_freshness_patch(intake_blank_db)
+    _apply_declared_periods(intake_blank_db)
+
+
+def test_newly_registered_sources_get_the_declared_periods(intake_db):
+    from product_ops.migrations.assisted_listing_intake.migrate import IntakeMigrator
+
+    def register(sources=None):
+        connection = intake_db.connect()
+        try:
+            IntakeMigrator(connection).register_sources_and_parsers(sources=sources)
+            connection.commit()
+        finally:
+            connection.close()
+
+    def periods():
+        return {source: (row["freshness_max_age_seconds"], row["version"]) for source, row in _registry(intake_db).items()}
+
+    # Before 000041 the registry has no policy columns; 000042 fills these rows later.
+    register([("SRC-591", "Synthetic", "APPROVED_RETRIEVAL", ["591.com.tw"])])
+    assert not FRESHNESS_COLUMNS & set(_registry(intake_db)["SRC-591"])
+    _apply_freshness_patch(intake_db)
+    # Registration only inserts: an existing row keeps what the migration or owner gave it.
+    register()
+    assert periods() == {"SRC-591": (None, 1), "SRC-BROKER": (1_209_600, 1)}
+    with intake_db.connect() as connection:
+        connection.execute("DELETE FROM intake.source_registry")
+
+    register()
+    assert periods() == {"SRC-591": (604_800, 1), "SRC-BROKER": (1_209_600, 1)}
+    register([(source, "Synthetic", "ASSISTED_ENTRY_ONLY", []) for source in ("SRC-RAKUYA", "SRC-HOUSEFUN", "SRC-SYNTHETIC")])
+    assert periods() == {**{source: (seconds, 1) for source, seconds in DECLARED_PERIODS.items()}, "SRC-SYNTHETIC": (None, 1)}
+    registered = _registry(intake_db)
+    assert registered["SRC-SYNTHETIC"]["freshness_policy_version"] is None
+
+    # Same values and policy version as the migration gives to existing rows.
+    with intake_db.connect() as connection:
+        connection.execute("UPDATE intake.source_registry SET freshness_policy_version=NULL,freshness_max_age_seconds=NULL")
+    _apply_declared_periods(intake_db)
+    assert _registry(intake_db) == registered
+
+
+@pytest.mark.parametrize("source_id", ["SRC-591", "SRC-BROKER", "SRC-SYNTHETIC"])
+def test_declared_periods_are_read_as_fresh_before_and_stale_at_the_bound(canonical_graph, native_api, source_id):
+    _, _, _, db = canonical_graph
+    client, _, _ = native_api
+    receipt, (inside, reached), _, _ = _retained_processing_evidence(canonical_graph, native_api, 2)
+    _rename_source(db, "synthetic-feed", source_id)
+    _apply_freshness_patch(db)
+    _apply_declared_periods(db)
+    period = timedelta(seconds=DECLARED_PERIODS.get(source_id, 604_800))
+    _age_snapshot(db, inside, period - timedelta(hours=1))
+    _age_snapshot(db, reached, period)
+
+    _, verdicts = _snapshot_freshness(client, receipt["intake_id"])
+    read = {key: (item["freshness"]["verdict"], item["freshness"]["max_age_seconds"]) for key, item in verdicts.items()}
+    if source_id in DECLARED_PERIODS:
+        seconds = DECLARED_PERIODS[source_id]
+        assert read == {inside: ("FRESH", seconds), reached: ("STALE", seconds)}
+        assert all(item["freshness"]["policy_version"].strip() for item in verdicts.values())
+    else:
+        assert read == {inside: ("UNKNOWN", None), reached: ("UNKNOWN", None)}
+        assert {item["freshness"]["reason_code"] for item in verdicts.values()} == {"SOURCE_FRESHNESS_POLICY_UNDEFINED"}
+
+
+# --- A refused read keeps its denial record ---
+#
+# These reads authorize inside their own SQL transaction and share its engine
+# with the durable audit log, as the production composition does.
+
+READ_FLAG = "assisted_intake_v1_read"
+FLAG_UNAVAILABLE = "FEATURE_FLAG_STORE_UNAVAILABLE"
+_READ_KEY = {"Idempotency-Key": "synthetic-denied-read-0001"}
+CANONICAL_READS = {
+    "detail": ("/{intake}", {}),
+    "evidence": ("/{intake}/processing-evidence?intake_version=1", {}),
+    "history": ("/{intake}/processing-history?intake_version=1", {}),
+    "parser-fields": ("/{intake}/parser-runs/{run}/fields?intake_version=1&parser_run_version=1", {}),
+    "submission-receipt": ("/submissions/receipt", _READ_KEY),
+    "assisted-receipt": ("/{intake}/assisted-entry-completions/receipt", _READ_KEY),
+    "list": ("", {}),
+}
+
+
+@pytest.fixture
+def audited_reads(canonical_graph, native_api, monkeypatch):
+    """The canonical GETs over one submitted Intake, and an auditor on its own connection."""
+    from shared.infrastructure.persistence.audit_log import DurableAuditLog
+    from tests.integration.test_assisted_listing_identity import independent_canonical_graph
+    from tests.integration.test_network_listing_mutation_atomicity import ObservesDenials
+
+    graph, ids, _, database = canonical_graph
+    client, caller, _ = native_api
+    created = client.post("/api/v1/canonical-intakes", json=command(), headers=_READ_KEY)
+    assert created.status_code == 201, created.text
+    intake_id = created.json()["intake_id"]
+    audit_log = client.app.state.audit_log = ObservesDenials(graph.engine)
+
+    def read(name):
+        path, headers = CANONICAL_READS[name]
+        return client.get("/api/v1/canonical-intakes" + path.format(intake=intake_id, run=uuid4()),
+                          headers={"x-correlation-id": "synthetic-denied-read", **headers})
+
+    with independent_canonical_graph(graph, database) as reopened:
+        reader = DurableAuditLog(reopened.engine)
+
+        def recorded(outcome="deny"):
+            return [event for event in reader.list_events(correlation_id="synthetic-denied-read")
+                    if event.event_type == "security.authorization" and event.outcome == outcome]
+
+        yield SimpleNamespace(graph=graph, ids=ids, caller=caller, read=read, recorded=recorded, intake_id=intake_id,
+                              audit_log=audit_log, admin=reopened, admin_audit=reader, verify=reader.verify_chain)
+
+
+def _business(case):
+    return {name: rows for name, rows in snapshot(case).items() if name not in {"documents", "delivery"}}
+
+
+def _damage_read_flag(case, monkeypatch, damage):
+    """Damage the read flag and return the refusal it must cause."""
+    from shared.infrastructure.persistence.feature_flags import COLLECTION, DOCUMENT
+
+    owner = case.graph.queue._flags
+    if damage == "corrupt":
+        raw, version = owner.store.get_versioned(COLLECTION, DOCUMENT)
+        raw["flags"][READ_FLAG]["bindings"] = None
+        assert owner.store.compare_and_put(COLLECTION, DOCUMENT, raw, expected_version=version) is not None
+    elif damage == "uninitialized":
+        case.graph.engine.execute("DELETE FROM durable_documents WHERE collection = ?", (COLLECTION,))
+    elif damage == "rejected":
+        original = owner.store.get_versioned
+
+        def rejected(collection, *args, **kwargs):
+            if collection == COLLECTION:
+                case.graph.engine.query_one("SELECT 1 / 0")
+            return original(collection, *args, **kwargs)
+
+        monkeypatch.setattr(owner.store, "get_versioned", rejected)
+    else:
+        _disable_read_flag(case)
+        return 403, "FEATURE_FLAG_DISABLED"
+    return 503, FLAG_UNAVAILABLE
+
+
+def _disable_read_flag(case):
+    case.admin.queue._flags.execute("disable", READ_FLAG, actor="synthetic-independent-admin",
+        correlation_id="synthetic-stop-native-read", audit_log=case.admin_audit)
+
+
+def _denied_once(case, response, expected, resource):
+    denials = case.recorded()
+    print(response.status_code, response.text, [(event.resource, event.metadata["reason"]) for event in denials])
+    assert (response.status_code, response.json()["detail"]) == expected
+    (denial,) = denials
+    assert denial.metadata["reason"] == expected[1] and denial.action == "view"
+    assert denial.resource == resource and denial.actor == case.ids["actor"]
+    assert denial.metadata["tenant_id"] == case.ids["tenant"]
+    assert case.audit_log.open_transactions == [False]
+    assert case.verify().ok
+
+
+@pytest.mark.parametrize("damage", ["corrupt", "uninitialized", "rejected", "disabled"])
+@pytest.mark.parametrize("name", list(CANONICAL_READS))
+def test_canonical_read_refused_by_its_flag_keeps_one_denial_record(
+    canonical_graph, audited_reads, monkeypatch, name, damage,
+):
+    expected = _damage_read_flag(audited_reads, monkeypatch, damage)
+    before = _business(canonical_graph)
+    response = audited_reads.read(name)
+    resource = ("listing_collection" if name in {"list", "submission-receipt"}
+                else f"intake/{audited_reads.intake_id}")
+    _denied_once(audited_reads, response, expected, resource)
+    assert _business(canonical_graph) == before
+
+
+@pytest.mark.parametrize("name", [name for name in CANONICAL_READS if name != "list"])
+def test_canonical_read_without_the_grant_keeps_one_denial_record(canonical_graph, audited_reads, name):
+    """The list projects scope in SQL, so a caller without the grant gets no row to refuse there."""
+    caller, ids = audited_reads.caller, audited_reads.ids
+    caller["principal"] = replace(caller["principal"],
+        scope=Scope(tenant_id=ids["tenant"], region_ids=frozenset({str(uuid4())})))
+    before = _business(canonical_graph)
+    response = audited_reads.read(name)
+    # The receipt names the Intake only after the collection check has passed.
+    _denied_once(audited_reads, response, (403, "SCOPE_DENIED"), f"intake/{audited_reads.intake_id}")
+    assert _business(canonical_graph) == before
+
+
+@pytest.mark.parametrize("name", ["list", "submission-receipt"])
+def test_canonical_row_refused_after_its_collection_was_allowed_keeps_one_denial_record(
+    canonical_graph, audited_reads, monkeypatch, name,
+):
+    """The flag is withdrawn between the collection check and the first row."""
+    owner = audited_reads.graph.queue._flags
+    is_enabled, reads = owner.is_enabled, []
+
+    def withdrawn_after_the_first_read(*args, **kwargs):
+        reads.append(args)
+        if len(reads) == 1:
+            return is_enabled(*args, **kwargs)
+        # The receipt already holds the flag row, so nobody can commit this change there.
+        return False
+
+    monkeypatch.setattr(owner, "is_enabled", withdrawn_after_the_first_read)
+    response = audited_reads.read(name)
+    assert len(reads) == 2
+    _denied_once(audited_reads, response, (403, "FEATURE_FLAG_DISABLED"), f"intake/{audited_reads.intake_id}")
+
+
+@pytest.mark.parametrize("name", [name for name in CANONICAL_READS if name != "parser-fields"])
+def test_allowed_canonical_read_keeps_its_access_records(audited_reads, name):
+    response = audited_reads.read(name)
+    assert response.status_code == 200, response.text
+    assert not audited_reads.recorded()
+    # One check per named resource; a collection adds one for itself.
+    rows = len(response.json()["items"]) if name == "list" else 1
+    assert len(audited_reads.recorded("allow")) == rows + (name in {"list", "submission-receipt"})
+
+
+def test_unwritable_canonical_read_denial_keeps_the_refusal_and_is_logged(
+    canonical_graph, native_api, audited_reads, monkeypatch, caplog,
+):
+    from tests.integration.test_network_listing_mutation_atomicity import RejectsDenials
+
+    native_api[0].app.state.audit_log = RejectsDenials(audited_reads.graph.engine)
+    expected = _damage_read_flag(audited_reads, monkeypatch, "corrupt")
+    response = audited_reads.read("detail")
+    assert (response.status_code, response.json()["detail"]) == expected
+    assert not audited_reads.recorded()
+    (logged,) = [row for row in caplog.records if "denial audit failed" in row.getMessage()]
+    assert logged.levelname == "ERROR" and logged.exc_info and FLAG_UNAVAILABLE in logged.getMessage()
+
+
+@pytest.mark.parametrize("name,denied", [("detail", False), ("detail", True), ("submission-receipt", False)])
+def test_canonical_read_and_flag_disable_finish_when_they_interleave(audited_reads, monkeypatch, name, denied):
+    """Flag administration locks the flag row, then the audit chain; a read must not hold them the other way.
+
+    A read whose snapshot is older than the change cannot establish the flag and is refused as unavailable.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    case, at_flag, row_held = audited_reads, Event(), Event()
+    if denied:
+        case.caller["principal"] = replace(case.caller["principal"], scope=Scope(
+            tenant_id=case.ids["tenant"], region_ids=frozenset({str(uuid4())})))
+    reader, owner = case.graph.queue._flags, case.admin.queue._flags
+    read_flag, put_flag = reader.is_enabled, owner.store.compare_and_put
+
+    def read_after_disable_holds_the_row(*args, **kwargs):
+        at_flag.set()
+        assert row_held.wait(30), "Synthetic disable coordination timed out"
+        return read_flag(*args, **kwargs)
+
+    def put_then_report(*args, **kwargs):
+        stored = put_flag(*args, **kwargs)
+        row_held.set()
+        return stored
+
+    monkeypatch.setattr(reader, "is_enabled", read_after_disable_holds_the_row)
+    monkeypatch.setattr(owner.store, "compare_and_put", put_then_report)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            pending = pool.submit(case.read, name)
+            # A caller outside the scope is denied before its flag is read.
+            if not denied:
+                assert at_flag.wait(30)
+            change = pool.submit(_disable_read_flag, case)
+            change.result(timeout=60)
+            response = pending.result(timeout=60)
+    finally:
+        row_held.set()
+    expected = (403, "SCOPE_DENIED") if denied else (503, FLAG_UNAVAILABLE)
+    _denied_once(case, response, expected, "listing_collection" if name == "submission-receipt"
+                 else f"intake/{case.intake_id}")
+    assert len(case.admin_audit.list_events(correlation_id="synthetic-stop-native-read")) == 1

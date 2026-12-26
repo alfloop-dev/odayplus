@@ -545,6 +545,8 @@ describe("GrowthWorkspace API loading", () => {
       render(<GrowthWorkspace searchParams={{ item: "straddled-action" }} />);
       const section = await screen.findByTestId("growth-section-actions-unavailable");
       expect(within(section).getByTestId("operator-data-unavailable")).toHaveAttribute("data-failure-kind", "unknown");
+      expect(within(section).getByRole("heading", { level: 2 })).toBeInTheDocument();
+      expect(screen.getAllByRole("heading", { level: 1 }).map((heading) => heading.textContent)).toEqual(["營收成長"]);
       expect(within(section).getByTestId("operator-data-unavailable-correlation")).toHaveTextContent("corr-actions-straddled");
       expect(within(section).getByTestId("operator-data-unavailable-technical"))
         .toHaveTextContent("growth actions returned 200 rows outside the visible segments");
@@ -575,6 +577,8 @@ describe("GrowthWorkspace API loading", () => {
     cleanup();
     render(<GrowthWorkspace searchParams={{ gtab: "priceops", draft: "priceops-rec:other-plan:other-item" }} />);
     const recommendations = await screen.findByTestId("growth-section-recommendations-unavailable");
+    expect(within(recommendations).getByRole("heading", { level: 2 })).toBeInTheDocument();
+    expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(1);
     expect(within(recommendations).getByTestId("operator-data-unavailable-technical"))
       .toHaveTextContent("growth recommendations returned 200 rows outside the visible segments");
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
@@ -923,6 +927,20 @@ describe("GrowthWorkspace API loading", () => {
     }
     expect(screen.getByText("優惠券")).toBeInTheDocument();
     expect(screen.getAllByText("AdLift").length).toBeGreaterThan(0);
+    expect(screen.getAllByRole("heading", { level: 1 }).map((heading) => heading.textContent)).toEqual(["營收成長"]);
+  });
+
+  it.each([
+    ["action card", {}, "growth-item-table", "a[data-growth-item-id]"],
+    ["segment card", { gtab: "segments", segment: SEGMENTS[0].id }, "growth-segment-table", "article"],
+  ] as const)("exposes the selected %s with an attribute its role supports", (_kind, searchParams, listId, card) => {
+    vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "false");
+    render(<GrowthWorkspace searchParams={searchParams} apiData={{ availability: "fixture", freshness: FIXTURE_FRESHNESS,
+      fromApi: false, items: GROWTH_ITEMS, recommendations: PRICEOPS_RECOMMENDATIONS, segments: SEGMENTS }} />);
+    const list = screen.getByTestId(listId);
+    expect(list.querySelectorAll(card).length).toBeGreaterThan(1);
+    expect(list.querySelectorAll(`${card}[aria-current="true"]`)).toHaveLength(1);
+    expect(list.querySelector("[aria-selected]")).toBeNull();
   });
 
   it("renders the Package 10 PriceOps nine-column workbench", () => {
@@ -953,8 +971,9 @@ describe("GrowthWorkspace API loading", () => {
       "預期營收",
       "毛利風險",
       "回滾條件",
+      "動作",
     ]) {
-      expect(within(table).getByRole("columnheader", { name: heading })).toBeInTheDocument();
+      expect(within(table).getByRole("columnheader", { name: heading })).toHaveTextContent(heading);
     }
     expect(within(table).getAllByText("建立定價草稿")).toHaveLength(3);
   });

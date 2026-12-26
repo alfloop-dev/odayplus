@@ -11,6 +11,7 @@ durable repositories/recorder against the same on-disk SQLite file.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import sys
@@ -24,13 +25,18 @@ from uuid import UUID, uuid5
 
 import pytest
 
-from models.model_ready.contracts import MODEL_SPECS, DataBounds
+from models.model_ready.contracts import (
+    MODEL_SPECS,
+    DataBounds,
+    ModelTrainingConfigurationError,
+)
 from models.model_ready.storage import ModelReadyDataError, PostgresModelReadySource
-from modules.learninghub.domain import PointInTimeViolation
+from modules.learninghub.domain import DatasetQualityAdmissionError, PointInTimeViolation
+from modules.learninghub.domain.dataset_snapshot import model_ready_record_from_mapping
 from modules.learninghub.infrastructure import InMemoryLearningHubRepository
 from product_ops.modeling.forecast_training import expand_forecast_horizon_rows
-from product_ops.modeling.install_views import ModelReadyViewInstaller
-from product_ops.modeling.release import prepare_model_rows
+from product_ops.modeling.install_views import MODEL_READY_SQL_PATH, ModelReadyViewInstaller
+from product_ops.modeling.release import _content_snapshot_id, _snapshot_payload, prepare_model_rows
 from shared.infrastructure.persistence.document_store import SqliteDocumentStore
 from shared.infrastructure.persistence.engine import SqliteEngine
 from shared.infrastructure.persistence.model_ready import (
@@ -344,6 +350,7 @@ def _install_forecast_canonical_schema(connection: Any) -> None:
             partition_complete BOOLEAN NOT NULL,
             resumed_from TEXT,
             final_cursor TEXT,
+            source_checksum TEXT,
             window_start TIMESTAMPTZ,
             window_end TIMESTAMPTZ,
             started_at TIMESTAMPTZ NOT NULL,
@@ -900,7 +907,10 @@ def test_postgresql_forecast_24w_vs_180d_counterexample_segment_and_snapshot_ide
                 training_rows=tr_map,
             )
             inv = source.inventory(spec)
-            assert inv.ready is True
+            # Loadable, but the canonical view measures no confidence.
+            assert inv.loadable is True
+            assert inv.ready is False
+            assert inv.quality_measured_row_count == 0
             loaded = source.load(spec, bounds)
             expanded = expand_forecast_horizon_rows(loaded.rows)
             readback._verify_24w_contiguous_windows(loaded.rows, expanded)
@@ -920,8 +930,14 @@ def test_postgresql_forecast_24w_vs_180d_counterexample_segment_and_snapshot_ide
                     DurableLearningHubRepository(doc_store),
                     DocumentStoreLineageRecorder(doc_store),
                 )
+                raw_snapshot_rows = [r.mapping for r in prepared]
+                assert all(row["confidence"] is None for row in raw_snapshot_rows)
+                with pytest.raises(DatasetQualityAdmissionError, match="confidence"):
+                    materializer.materialize(raw_snapshot_rows, run_id=run_id)
+                # Idempotency below uses explicit measured-confidence fixture
+                # rows; the canonical view above has no such measurement.
                 mat = materializer.materialize(
-                    [r.mapping for r in prepared],
+                    [{**row, "confidence": 0.8} for row in raw_snapshot_rows],
                     run_id=run_id,
                     require_training_eligible=True,
                     materialized_at=snapshot_as_of,
@@ -1054,6 +1070,418 @@ def test_postgresql_forecast_24w_vs_180d_counterexample_segment_and_snapshot_ide
             )
             with pytest.raises(ModelReadyDataError, match="TEST_BLOCKED"):
                 source.load(spec, bounds)
+
+
+_SUPERSEDED_VIEW_VERSIONS = {
+    "forecastops": ("forecast-training-view-v3", "forecast-training-view-v2"),
+    "listing_property_avm": (
+        "listing-property-valuation-view-v2",
+        "listing-property-valuation-view-v1",
+    ),
+}
+
+
+def _install_view_projection(
+    client: _PsycopgClient, *, score: str, versions: dict[str, tuple[str, str]] | None = None
+) -> None:
+    """Install the canonical SQL with a constant where it now reports unknown."""
+    sql = MODEL_READY_SQL_PATH.read_text(encoding="utf-8")
+    for column, occurrences in (("confidence", 2), ("data_quality_score", 1)):
+        unknown = f"NULL::double precision AS {column}"
+        assert sql.count(unknown) == occurrences
+        sql = sql.replace(unknown, f"{score}::double precision AS {column}")
+    for current, superseded in (versions or {}).values():
+        assert sql.count(f"'{current}'") == 2
+        sql = sql.replace(f"'{current}'", f"'{superseded}'")
+    client.execute(sql)
+    client.execute(
+        "UPDATE model_ready.view_contracts SET installer_sha256 = ?",
+        (hashlib.sha256(sql.encode()).hexdigest(),),
+    )
+
+
+@pytest.mark.requires_live_env
+def test_postgresql_quality_projection_preserves_unknown_through_loader_and_snapshot(intake_blank_db) -> None:
+    """Source qualification is not a measurement of confidence or AVM quality."""
+    with intake_blank_db.connect() as connection:
+        _install_forecast_canonical_schema(connection)
+        # Minimal official-sale inputs, matching the columns the canonical view consumes.
+        connection.execute("""
+            CREATE SCHEMA external_data;
+            CREATE TABLE external_data.real_estate_ingestion_runs AS SELECT
+                'official-run'::text AS run_id, '25119'::text AS dataset_id,
+                'tw_moi_lvr_land_a'::text AS source_id,
+                'government-open-data-license-v1'::text AS license_id,
+                'official-v1'::text AS parser_version, repeat('a', 64)::text AS schema_sha256,
+                ('tw_moi_lvr_land_a:sha256:' || repeat('b', 64))::text AS source_snapshot_id,
+                '2026-06-01T00:00:00Z'::timestamptz AS fetched_at, 'SUCCEEDED'::text AS status;
+            CREATE TABLE external_data.real_estate_transactions AS SELECT
+                'official-run'::text AS last_seen_run_id, 'sale-1'::text AS transaction_id,
+                'tw_moi_lvr_land_a'::text AS source_id, 'taipei-2026'::text AS authority_partition,
+                'record-1'::text AS source_record_id, 'variant-1'::text AS source_variant_id,
+                2000 AS completion_year, 1 AS completion_month,
+                '2000-01-01'::date AS completion_date, '2026-05-01'::date AS transaction_date,
+                NULL::boolean AS has_elevator, 'Taipei'::text AS municipality,
+                'Xinyi'::text AS district, 'land-and-building'::text AS transaction_target,
+                10000000::numeric AS total_price_twd, 20::numeric AS land_area_sqm,
+                80::numeric AS building_area_sqm, 2 AS room_count, 1 AS hall_count,
+                1 AS bathroom_count, 'apartment'::text AS building_type,
+                'residential'::text AS main_use, 'concrete'::text AS main_material,
+                NULL::numeric AS parking_area_sqm;
+        """)
+        tenant, store = _uuid("tenant:quality"), _uuid("store:quality")
+        connection.execute(
+            "INSERT INTO core.stores (store_id, tenant_id, store_format_code, opened_on) "
+            "VALUES (%s, %s, 'laundry', '2025-01-01')", (store, tenant),
+        )
+        start = date(2026, 1, 1)
+        for offset in range(70):
+            day = start + timedelta(days=offset)
+            run = _insert_settled_utc_order_run(connection, day, name_prefix="quality")
+            _insert_store_txn(connection, tenant_id=tenant, store_id=store, run_id=run,
+                              day=day, label=f"quality-{offset}", net_amount=100.0)
+        client = _PsycopgClient(connection)
+        source = PostgresModelReadySource(client)
+        bounds = DataBounds(_utc_at(start), datetime(2026, 7, 1, tzinfo=UTC), 1000)
+        keys = ("forecastops", "listing_property_avm")
+
+        # An installation that predates this contract still reports 1.0 as if it
+        # were measured. The loader must refuse it until the views are reinstalled.
+        _install_view_projection(client, score="1.0", versions=_SUPERSEDED_VIEW_VERSIONS)
+        for key in keys:
+            spec = MODEL_SPECS[key]
+            _, superseded = _SUPERSEDED_VIEW_VERSIONS[key]
+            assert client.query(
+                f"SELECT DISTINCT view_version, confidence FROM {spec.relation} "
+                "WHERE is_training_eligible"
+            ) == [{"view_version": superseded, "confidence": 1.0}]
+            stale = source.inventory(spec)
+            assert stale.contract_version == superseded
+            assert stale.blocked_reason == "MODEL_READY_CONTRACT_VERSION_MISMATCH"
+            assert not stale.loadable and not stale.ready
+            with pytest.raises(ModelReadyDataError, match="CONTRACT_VERSION_MISMATCH"):
+                source.load(spec, bounds)
+            # Relabelling only the registry row does not admit the old view body.
+            with connection.transaction(force_rollback=True):
+                client.execute(
+                    "UPDATE model_ready.view_contracts SET view_version = ? WHERE relation_name = ?",
+                    (spec.expected_view_version, spec.relation),
+                )
+                assert source.inventory(spec).total_row_count == 0
+                with pytest.raises(ModelReadyDataError, match="not trainable"):
+                    source.load(spec, bounds)
+
+        # A source that did measure zero stays zero and counts as measured.
+        with connection.transaction(force_rollback=True):
+            _install_view_projection(client, score="0.0")
+            for key in keys:
+                spec = MODEL_SPECS[key]
+                zero = source.inventory(spec)
+                assert zero.ready and zero.blocked_reason is None
+                assert zero.quality_measured_row_count == zero.labeled_row_count > 0
+                assert {row["confidence"] for row in source.load(spec, bounds).rows} == {0.0}
+
+        ModelReadyViewInstaller(client).install()
+        for key in keys:
+            unknown = source.inventory(MODEL_SPECS[key])
+            assert unknown.contract_version == MODEL_SPECS[key].expected_view_version
+            assert unknown.loadable and unknown.labeled_row_count > 0
+            assert unknown.quality_measured_row_count == 0
+            assert not unknown.ready
+            assert unknown.blocked_reason == "MODEL_READY_QUALITY_UNMEASURED"
+        for key, unknown_fields in (
+            ("forecastops", ("confidence",)),
+            ("listing_property_avm", ("data_quality_score", "confidence")),
+        ):
+            spec = MODEL_SPECS[key]
+            loaded = source.load(spec, bounds)
+            assert loaded.rows
+            for field in unknown_fields:
+                assert {row[field] for row in loaded.rows} == {None}
+            prepared = prepare_model_rows(spec, loaded)
+            materializer = DatasetSnapshotMaterializer(InMemoryLearningHubRepository())
+            records = [model_ready_record_from_mapping(row.mapping) for row in prepared]
+            for field in unknown_fields:
+                assert {getattr(record, field) for record in records} == {None}
+            with pytest.raises(DatasetQualityAdmissionError, match="missing quality fields"):
+                materializer.materialize(records, run_id=f"unknown-{key}")
+            # Explicitly measured fixture scores exercise the same loader's output
+            # mapping, not evidence that the official source measured these values.
+            for measured in (0.0, 0.25):
+                measured_loaded = replace(loaded, rows=tuple(
+                    {**row, **{field: measured for field in unknown_fields}} for row in loaded.rows
+                ))
+                measured_prepared = prepare_model_rows(spec, measured_loaded)
+                measured_mappings = [row.mapping for row in measured_prepared]
+                measured_snapshot = materializer.materialize(
+                    measured_mappings,
+                    dataset_snapshot_id=_content_snapshot_id(_snapshot_payload(measured_mappings)),
+                    run_id=f"measured-{key}-{measured}",
+                ).snapshot
+                for field in unknown_fields:
+                    assert {getattr(record, field) for record in measured_snapshot.records} == {measured}
+
+
+def _install_inventory_relation(client: _PsycopgClient, spec: Any, *, sleep_seconds: float) -> None:
+    """One labeled row behind a view that takes ``sleep_seconds`` to read."""
+    values = {
+        "view_name": f"'{spec.relation.split('.')[1]}'::text",
+        "view_version": f"'{spec.expected_view_version}'::text",
+        "is_training_eligible": "TRUE",
+        "source_snapshot_ids": "ARRAY['snapshot-1']::text[]",
+        spec.temporal_column: "DATE '2026-01-01'",
+        spec.label_column: "100::double precision",
+    }
+    columns = ", ".join(
+        f"{values.get(name, 'NULL::text')} AS {name}" for name in spec.required_columns
+    )
+    client.execute(
+        "CREATE SCHEMA IF NOT EXISTS model_ready; "
+        "CREATE TABLE IF NOT EXISTS model_ready.view_contracts (relation_name text, "
+        "view_version text, contract_state text, training_enabled boolean, "
+        "blocked_reason text, installer_sha256 text); "
+        "TRUNCATE model_ready.view_contracts; "
+        f"CREATE OR REPLACE VIEW {spec.relation} AS SELECT {columns} "
+        f"FROM (SELECT pg_sleep({sleep_seconds}) OFFSET 0) AS slow"
+    )
+    client.execute(
+        "INSERT INTO model_ready.view_contracts VALUES (?, ?, 'ACTIVE', TRUE, NULL, ?)",
+        (spec.relation, spec.expected_view_version, "a" * 64),
+    )
+
+
+def _statement_timeout(client: Any) -> str:
+    return client.query_one("SELECT current_setting('statement_timeout') AS value")["value"]
+
+
+@pytest.mark.requires_live_env
+def test_postgresql_inventory_timeout_fails_and_leaves_connection_settings_alone(
+    intake_blank_db,
+) -> None:
+    spec = MODEL_SPECS["forecastops"]
+    with intake_blank_db.connect() as connection:
+        client = _PsycopgClient(connection)
+        client.execute("SET statement_timeout = '45s'")
+        bounded = PostgresModelReadySource(client, inventory_timeout_ms=200)
+
+        # A timed-out statistics query is a failure, never a zero-row inventory,
+        # and the loader inherits the same refusal.
+        _install_inventory_relation(client, spec, sleep_seconds=30)
+        with pytest.raises(ModelReadyDataError, match="MODEL_READY_INVENTORY_TIMEOUT"):
+            bounded.inventory(spec)
+        assert _statement_timeout(client) == "45s"
+        bounds = DataBounds(_utc_at(date(2026, 1, 1)), _utc_at(date(2026, 2, 1)), 10)
+        with pytest.raises(ModelReadyDataError, match="MODEL_READY_INVENTORY_TIMEOUT"):
+            bounded.load(spec, bounds)
+        with client.transaction():
+            with pytest.raises(ModelReadyDataError, match="MODEL_READY_INVENTORY_TIMEOUT"):
+                bounded.inventory(spec)
+            assert _statement_timeout(client) == "45s"
+
+        # A caller's stricter limit is not loosened by the default ceiling.
+        client.execute("SET statement_timeout = '150ms'")
+        with pytest.raises(ModelReadyDataError, match="MODEL_READY_INVENTORY_TIMEOUT"):
+            PostgresModelReadySource(client).inventory(spec)
+        assert _statement_timeout(client) == "150ms"
+
+        # Success inside a caller-owned transaction also restores the setting,
+        # and the limit does not reach the caller's later statements.
+        client.execute("SET statement_timeout = 0")
+        _install_inventory_relation(client, spec, sleep_seconds=0)
+        with client.transaction():
+            assert bounded.inventory(spec).total_row_count == 1
+            assert _statement_timeout(client) == "0"
+            client.query("SELECT pg_sleep(0.4)")
+
+        # Any other database error keeps its own identity.
+        client.execute(
+            f"CREATE OR REPLACE VIEW {spec.relation} AS "
+            + client.query_one("SELECT pg_get_viewdef(?::regclass) AS body", (spec.relation,))[
+                "body"
+            ].rstrip("; ")
+            + " WHERE 1 / (random() * 0)::integer = 1"
+        )
+        with pytest.raises(Exception, match="division by zero") as failure:
+            bounded.inventory(spec)
+        assert not isinstance(failure.value, ModelReadyDataError)
+
+
+@pytest.mark.requires_live_env
+def test_postgresql_engine_inventory_is_bounded_and_returns_a_clean_pooled_connection(
+    intake_blank_db,
+) -> None:
+    """The production engine opens one transaction per call unless they are bound."""
+    from psycopg.conninfo import make_conninfo
+    from psycopg.rows import dict_row
+    from psycopg_pool import ConnectionPool
+
+    from shared.infrastructure.persistence import postgresql
+
+    spec = MODEL_SPECS["forecastops"]
+    with intake_blank_db.connect() as connection:
+        _install_inventory_relation(_PsycopgClient(connection), spec, sleep_seconds=30)
+    pool = ConnectionPool(
+        make_conninfo(**{**intake_blank_db.server.admin_params, "dbname": intake_blank_db.dbname}),
+        min_size=1, max_size=1, kwargs={"row_factory": dict_row}, open=True,
+    )
+    engine = postgresql.PostgresEngine(
+        "postgresql://isolated@127.0.0.1/isolated",
+        pool=pool, bootstrap=False, validate_schema=False,
+    )
+    try:
+        with pytest.raises(ModelReadyDataError, match="MODEL_READY_INVENTORY_TIMEOUT"):
+            PostgresModelReadySource(engine, inventory_timeout_ms=200).inventory(spec)
+        assert _statement_timeout(engine) == "0"
+    finally:
+        pool.close()
+
+
+@pytest.mark.parametrize("limit", (0, -1))
+def test_inventory_timeout_cannot_be_disabled(limit: int) -> None:
+    with pytest.raises(ModelTrainingConfigurationError, match="must be positive"):
+        PostgresModelReadySource(object(), inventory_timeout_ms=limit)  # type: ignore[arg-type]
+
+
+def _install_forecast_view_over_store_days(client: _PsycopgClient) -> None:
+    """The shipped view body over a plain table, so every input state is reachable."""
+    sql = MODEL_READY_SQL_PATH.read_text(encoding="utf-8")
+    start = sql.index("CREATE OR REPLACE VIEW model_ready.forecast_training_view AS")
+    body = sql[start : sql.index("COMMENT ON VIEW model_ready.forecast_training_view", start)]
+    client.execute(
+        "CREATE SCHEMA model_ready; "
+        "CREATE TABLE model_ready.view_contracts (relation_name text, view_version text, "
+        "contract_state text, training_enabled boolean, blocked_reason text, installer_sha256 text); "
+        "CREATE TABLE model_ready.forecast_store_days (calendar_timezone text, tenant_id uuid, "
+        "store_id uuid, business_date date, daily_net_revenue double precision, "
+        "source_snapshot_ids text[], lineage_complete boolean, source_run_complete boolean, "
+        "source_scope_settled boolean, label_maturity_time timestamptz, "
+        "data_quality_score double precision); " + body
+    )
+    spec = MODEL_SPECS["forecastops"]
+    client.execute(
+        "INSERT INTO model_ready.view_contracts VALUES (?, ?, 'ACTIVE', TRUE, NULL, ?)",
+        (spec.relation, spec.expected_view_version, "a" * 64),
+    )
+
+
+def _expected_forecast_row(days: dict[date, dict[str, Any]], day: date) -> dict[str, Any]:
+    """The 28-day lookback contract, stated by calendar date for one store."""
+    target = days[day]
+    prior = [days[at] for back in range(28, 0, -1) if (at := day - timedelta(days=back)) in days]
+    week = [days[at] for back in range(7, 0, -1) if (at := day - timedelta(days=back)) in days]
+
+    def mean(rows: list[dict[str, Any]]) -> float | None:
+        return sum(row["revenue"] for row in rows) / len(rows) if rows else None
+
+    lag_1 = days.get(day - timedelta(days=1), {}).get("revenue")
+    lag_7 = days.get(day - timedelta(days=7), {}).get("revenue")
+    complete = [row for row in prior if row["lineage"] and row["run"]]
+    snapshots = sorted({value for row in (*prior, target) for value in row["snapshots"] or ()})
+    prior_maturity = max((row["mature"] for row in prior), default=None)
+    checks = (
+        target["lineage"], target["run"], target["settled"],
+        bool(snapshots) or None,  # cardinality(NULL) is unknown, not zero
+        len(prior) == 28, len(complete) == 28, lag_1 is not None, lag_7 is not None,
+    )
+    return {
+        "revenue_lag_1": lag_1,
+        "revenue_lag_7": lag_7,
+        "rolling_mean_7": mean(week),
+        "rolling_mean_28": mean(prior),
+        "source_snapshot_ids": snapshots or None,
+        "prior_feature_maturity_time": prior_maturity,
+        "feature_snapshot_time": max(filter(None, (target["mature"], prior_maturity))),
+        "is_training_eligible": False if False in checks else None if None in checks else True,
+    }
+
+
+@pytest.mark.requires_live_env
+def test_postgresql_forecast_lookback_is_calendar_exact_and_reads_its_source_once(
+    intake_blank_db,
+) -> None:
+    start = date(2026, 1, 1)
+    tenant, other_tenant = _uuid("tenant:lookback"), _uuid("tenant:lookback-other")
+    # Each store is 70 days with one kind of defect; the overrides name the day.
+    defects: dict[tuple[UUID, UUID], dict[int, dict[str, Any] | None]] = {
+        (tenant, _uuid("store:clean")): {},
+        # Same store id in another tenant must not lend its history.
+        (other_tenant, _uuid("store:clean")): {day: None for day in range(40)},
+        # One missing day, two isolated days, and a hole wider than the window.
+        (tenant, _uuid("store:sparse")): {
+            day: None for day in (5, 36, *range(38, 69)) if day != 45
+        },
+        (tenant, _uuid("store:incomplete")): {30: {"run": False}, 31: {"lineage": False, "snapshots": None}},
+        (tenant, _uuid("store:unknown")): {35: {"run": None}, 69: {"run": None}},
+        (tenant, _uuid("store:unsettled")): {day: {"settled": False} for day in range(70)},
+        (tenant, _uuid("store:no-lineage")): {day: {"snapshots": None} for day in range(70)},
+    }
+    history: dict[tuple[UUID, UUID], dict[date, dict[str, Any]]] = {}
+    for index, (key, overrides) in enumerate(defects.items()):
+        history[key] = {
+            start + timedelta(days=day): {
+                "revenue": float(1000 * index + day * day % 101),
+                # Shared across neighbours and repeated, so only distinct ids survive.
+                "snapshots": [str(_uuid(f"snap:{index}:{part}")) for part in (day, f"week-{day // 7}")],
+                "lineage": True, "run": True, "settled": True,
+                # Not monotonic in date: the latest prior maturity is not always yesterday's.
+                "mature": _utc_at(start + timedelta(days=day + 1), (day * 7) % 24),
+                **(overrides.get(day) or {}),
+            }
+            for day in range(70)
+            if overrides.get(day, {}) is not None
+        }
+    spec = MODEL_SPECS["forecastops"]
+    with intake_blank_db.connect() as connection:
+        client = _PsycopgClient(connection)
+        _install_forecast_view_over_store_days(client)
+        for (tenant_id, store_id), days in history.items():
+            for day, row in days.items():
+                for zone, revenue in (("UTC", row["revenue"]), ("Asia/Taipei", -1.0)):
+                    client.execute(
+                        "INSERT INTO model_ready.forecast_store_days "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1.0)",
+                        (zone, tenant_id, store_id, day, revenue, row["snapshots"],
+                         row["lineage"], row["run"], row["settled"], row["mature"]),
+                    )
+        expected = {
+            (*key, day): _expected_forecast_row(days, day)
+            for key, days in history.items() for day in days
+        }
+        actual = client.query(f"SELECT * FROM {spec.relation}")
+        assert len(actual) == len(expected)
+        for row in actual:
+            want = expected[row["tenant_id"], row["store_id"], row["date"]]
+            assert {name: row[name] for name in want} == want, row["entity_id"]
+
+        verdicts = [row["is_training_eligible"] for row in expected.values()]
+        statements: list[tuple[str, tuple[Any, ...]]] = []
+        query_one = client.query_one
+        client.query_one = lambda sql, params=(): (  # type: ignore[method-assign]
+            statements.append((sql, params)) or query_one(sql, params)
+        )
+        inventory = PostgresModelReadySource(client).inventory(spec)
+        assert inventory.total_row_count == len(verdicts)
+        assert inventory.eligible_row_count == verdicts.count(True) > 0
+        assert inventory.ineligible_row_count == verdicts.count(False) > 0
+        assert inventory.unknown_eligibility_row_count == verdicts.count(None) > 0
+
+        # The inventory needs every row's verdict, so its cost is the view's
+        # lookback. No stored or materialized history may be re-read per row.
+        [(sql, params)] = [item for item in statements if spec.relation in item[0]]
+        plan = client.query_one("EXPLAIN (ANALYZE, FORMAT JSON) " + sql, params)["QUERY PLAN"][0]
+
+        def nodes(node: dict[str, Any]):
+            yield node
+            for child in node.get("Plans", ()):
+                yield from nodes(child)
+
+        scans = [
+            (node.get("Relation Name") or node["CTE Name"], node["Actual Loops"])
+            for node in nodes(plan["Plan"])
+            if "Relation Name" in node or "CTE Name" in node
+        ]
+        assert [scan for scan in scans if scan[0] == "forecast_store_days"] == [("forecast_store_days", 1)]
+        assert {loops for _, loops in scans} == {1}
 
 
 def test_classifier_refuses_transactions_without_an_explained_reason() -> None:
@@ -1236,6 +1664,10 @@ def test_canonical_store_keeps_availability_only_for_exact_transaction_replays(
 
     migrations = Path(__file__).resolve().parents[2] / "infra/db/migrations"
     with intake_blank_db.connect() as connection:
+        if not connection.execute(
+            "SELECT 1 FROM pg_available_extensions WHERE name = 'postgis'"
+        ).fetchone():
+            pytest.skip("Full canonical migrations require PostGIS; bundled pgserver lacks it")
         for name in (
             "000001_baseline_canonical_schema.sql",
             "000002_data_domain_canonical_entities.sql",
@@ -1365,11 +1797,28 @@ def test_readback_cli_full_replay_on_isolated_postgresql(
     The second pass is a full ``--no-resume`` replay of the same batch. It must
     re-project every record and still reproduce the same dataset_snapshot_id with
     one lineage record. If the source content really changed in between, the same
-    command must report a non-idempotent rerun and exit non-zero.
+    command must report a non-idempotent rerun and exit non-zero. Snapshot
+    idempotency uses an explicit confidence fixture, not a canonical measurement;
+    the unmodified PostgreSQL path's missing-quality rejection is tested above.
     """
     import psycopg
 
+    from product_ops.modeling import release as modeling_release
+
+    with intake_pg_server.connect(intake_pg_server.admin_params["dbname"]) as connection:
+        if not connection.execute(
+            "SELECT 1 FROM pg_available_extensions WHERE name = 'postgis'"
+        ).fetchone():
+            pytest.skip("Readback CLI canonical migrations require PostGIS; bundled pgserver lacks it")
     readback = _load_readback()
+    real_prepare = modeling_release.prepare_model_rows
+
+    def prepare_with_measured_confidence_fixture(spec, loaded):
+        prepared = real_prepare(spec, loaded)
+        assert all(row.mapping["confidence"] is None for row in prepared)
+        return tuple(replace(row, mapping={**row.mapping, "confidence": 0.8}) for row in prepared)
+
+    monkeypatch.setattr(modeling_release, "prepare_model_rows", prepare_with_measured_confidence_fixture)
     admin_dsn = psycopg.conninfo.make_conninfo(**intake_pg_server.admin_params)
     common = ["--admin-dsn", admin_dsn, "--stores", "2", "--order-days", "120"]
 

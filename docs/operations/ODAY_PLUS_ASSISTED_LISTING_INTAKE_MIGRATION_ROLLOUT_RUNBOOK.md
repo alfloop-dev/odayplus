@@ -32,6 +32,7 @@ following owners are maintained; the migration phases below govern their cutover
 | Native handoff and recovery | Existing `ODayScheduler.run_once` calls parser admission, `CanonicalMatchCaseRepository.match_partition` (also used by the parser CLI), and `NativeIntakeIdentityOwner.confirm_exact_partition`; canonical states and receipts retain progress |
 | Scoped rollout policy and administration | `FeatureFlag` in `shared/auth/feature_flags.py` holds exact tenant or tenant/source units; `DurableFeatureFlagRegistry` retains one global CAS/audit owner. The existing admin routes register, configure scope, approve and enable that same record. Scope changes and explicit disable invalidate prior confirmation versions; they never reuse old approvals. Inside an existing same-engine business transaction, `is_enabled` protects the policy read through that transaction's commit or rollback. Outside that boundary it remains a preflight read; it cannot make a later external saga atomic. |
 | Release governance configuration | `modules/listing/application/intake_release_governance.py` is the shared owner of the existing governed YAML loader and release-authority/live-evidence checks, moved from the release-only config module. Runtime activation and the existing release harness use this same implementation; neither writes approvals. |
+| Legacy write refusal | `NetworkListingService._refuse_cut_over_write` is the only check; the V1 commands in `listings.py`, and batch submission, retry and execution through `refuse_cut_over_batch_intake` in `handlers.py`, call it through `refuse_cut_over_intake`. It reads `assisted_intake_v1_write` from the existing same-engine flag owner and refuses while the flag is **active**, the opposite of `require_operation_feature_flag`. Section 4 Phase 5 lists which writers are wired; the cutover is not complete. |
 | Native target reads | The canonical Intake detail, processing-history and processing-evidence GETs bind the same-engine flag owner/queue and pass `assisted_intake_v1_read` into the existing `authorize_intake_action` decision. Verified tenant eligibility is additional to current role/ownership/field scope. Missing/corrupt owner is unavailable; missing enrollment is disabled. This read flag does not select a writer or gate submission. |
 
 The native parser can reach `MATCHING`. The canonical case and decision API now
@@ -550,6 +551,389 @@ Tenant/source rollout units:
 `assisted_intake_v1_write` makes target Intake/Listing authoritative. Legacy writes are disabled for that tenant/source; do not use indefinite dual-write. A temporary change-data capture/compatibility projection may feed legacy readers, but only target is authoritative.
 
 Promotion remains separately gated by `assisted_intake_v1_promotion` after identity/review UAT.
+
+#### Legacy writer wiring status
+
+This is partial engineering integration, not a completed or approved cutover.
+`DurableFeatureFlagRegistry` still refuses to enable `assisted_intake_v1_write`
+with `INTAKE_FLAG_CONSUMER_NOT_INTEGRATED`. The HTTP and worker commands that write
+Intake cases are now wired, and a case stopped by the cutover can be queued again
+(see the end of this section). That alone does not lift the refusal. Keep it until the
+commands with no recorded source are decided and the release authority approves the change.
+
+The tenant comes from the verified service and the source from the stored row's
+`sourceId`, never from the request. The check runs after an existing receipt has
+been replayed and before the first change. Inside the business transaction the
+flag row stays locked until commit, so an activation either waits for an admitted
+legacy write or makes the next one refuse.
+
+| Condition | Result |
+|---|---|
+| Active for the tenant and source | 409 `LEGACY_INTAKE_WRITE_RETIRED`; no Intake, Listing, job, business audit or receipt change. The route's authorization access log still records the attempt. |
+| Absent, disabled, expired, or bound to another tenant or source | Original legacy behavior |
+| Flag owner missing, corrupt, uninitialized or on another SQL engine | 503 `INTAKE_WRITE_POLICY_UNAVAILABLE`; no change. An HTTP command records one denial with that reason |
+| The database rejects the flag read, for example an SQL error or a lock timeout | No change, and an HTTP command records one denial. Operator correct, decide, retry, promote, merge and archive answer 503 `FEATURE_FLAG_STORE_UNAVAILABLE`. Other writers keep 503 `INTAKE_WRITE_POLICY_UNAVAILABLE` |
+| Completed command repeated with the same key | Original receipt, under current authorization |
+
+| Legacy writer | Status | Notes |
+|---|---|---|
+| Operator correct, decide, retry, promote | Wired | A revise or duplicate decision also checks its target Listing's source |
+| Operator convert, merge, archive | Wired | They write Listing rows, which this flag makes target-authoritative. Merge checks both rows |
+| Operator geocode adoption onto an existing Candidate | Wired | It rewrites the linked Listing and address |
+| `assisted-listing-intake` worker | Wired | Checked before the first stage and again in each save transaction. A moved source is dead-lettered once; an unavailable owner uses the existing three-retry limit. The case keeps its last stage |
+| Batch submission, `POST /api/v1/jobs` with `batch-listing-intake`, in `apps/api/oday_api/main.py` | Wired | Source is always `SRC-BATCH-IMPORT`, never the payload. Checked after authentication, tenant and per-row scope, in one transaction with the job insert. A key that already reserved a job replays that job |
+| Batch execution, `handle_batch_listing_intake` in `apps/worker/oday_worker/handlers.py` | Wired | Checked before the first row, per row, and again before the commit; see below |
+| Job retry, `POST /api/v1/jobs/{job_id}/retries` in `apps/api/oday_api/main.py` | Wired | A different route from the V1 `/retry` below. An `assisted-listing-intake` job uses its Intake's recorded source, a batch job uses `SRC-BATCH-IMPORT`. Refused before the job, its payload, the Intake or the retry audit changes. Other job types are not retryable here |
+| Operator URL submit | No new writes | Creation is already retired; it only replays receipts |
+| V1 workflow commands in `apps/api/app/routes/listings.py` | Wired | Listed command by command in the next table |
+| Local Operator composition (`require_live_data=False`) | Not wired | Fixture use only; it has no verified tenant to match |
+| Candidate review result, geocode search receipts, geocode adoption that creates a Candidate | Outside this flag | Review state belongs to Network Review, and the geocoder is not an Intake source |
+| Test-only reset | Outside this flag | Mounted only behind the test reset gate |
+
+Batch execution:
+
+- A batch queued before the cutover and run after it is dead-lettered on its first
+  attempt with `LEGACY_INTAKE_WRITE_RETIRED`. No row, completion audit or partial
+  receipt remains, and every item is marked not retryable.
+- On PostgreSQL the first check holds the flag row until the commit. An activation
+  waits for an admitted batch, and a batch that starts later is refused.
+- An unavailable flag owner uses the existing three retries. Its items stay
+  retryable, so the retry command works once the owner is readable again.
+- A batch with legacy checkpoints or landed rows is still sent to drain
+  (`LEGACY_PRE_CUTOVER_BATCH_DRAIN_REQUIRED`) before this check is reached.
+
+The in-memory composition has no SQL transaction, so it checks once more just
+before the completion audit goes to WORM. That write decides the outcome. If its
+result is unknown, the batch stays pending and the next attempt settles it:
+
+| Completion event in WORM | Source cut over since | Result |
+|---|---|---|
+| Present | Yes or no | The batch was admitted before the cutover. Its rows and that same event land exactly once |
+| Proven absent | No | The event is written and the batch completes |
+| Proven absent | Yes | No event and no rows. The pending state is cleared and the job is dead-lettered |
+| Still unreadable | Yes or no | Stays pending; nothing is written |
+
+An unavailable flag owner also leaves the pending state unchanged. If such a batch
+is already dead-lettered when the source moves, the retry command is refused like
+any other, and the pending state is kept. Disabling the flag and retrying then
+completes it once. PostgreSQL has no such state: rows, job status and the audit
+outbox commit together.
+
+V1 commands in `apps/api/app/routes/listings.py`. The check runs in the command's
+own transaction, before the first change. When the retained documents hold no
+such row and the native SQL graph does, the native owner handles the command and
+this check does not apply.
+
+Keep this lock order: the flag row first, then the durable audit chain. Flag
+administration takes them in that order, and every V1 check locks the flag row
+even while the flag is off. `requestCandidatePromotion` and `retryJob` therefore
+write the access record before their transaction and check the grant again under
+the row locks. A grant lost in between is denied, and that denial is recorded
+after the rollback. A refused command keeps its access record. The generic
+`/retries` route follows the same rule for an `assisted-listing-intake` job.
+
+Operator correct, decide, retry, promote, merge and archive check the grant again
+inside their transaction and record it there. They lock the flag row just before
+that record, after the Intake row, so they follow the same order. The refusal still
+comes after the grant and after a receipt replay: a denied caller gets the ordinary
+denial whatever the flag says. Before this, all six deadlocked with a flag change in
+isolated PostgreSQL tests, and either the command answered 503 or the flag change
+was aborted.
+
+These audit gaps are closed in engineering, tested through the HTTP routes on
+isolated PostgreSQL only. The first two rows concern those six Operator commands:
+
+| Gap | Before | Now |
+|---|---|---|
+| The grant is lost after the route's check and before the locks | 403, but the denial rolled back with the command | 403, no business change, and one denial record written after the rollback |
+| The database rejects a flag read inside the transaction | 500 on the first read, because PostgreSQL accepts nothing more in that transaction; 503 without a denial record on the second | 503 `FEATURE_FLAG_STORE_UNAVAILABLE`, no business change, and one denial record. A caller without the grant still gets the ordinary 403 |
+| The denial found under the locks by `requestCandidatePromotion`, `retryJob` or the generic `/retries` route cannot be written | 500 instead of the 403 | The 403 stays, no business change, and the API logs the failure |
+| The flag owner is missing, corrupt or uninitialized, on any wired HTTP writer | 503 without a denial record | The same 503 with one denial record |
+
+`deferred_denials` in `intake_authorization.py` is the only place that holds a denial
+until the outermost transaction has ended and released its locks. The Operator, V1,
+generic job and canonical identity routes all use it. Never write a denial on another
+connection while the command is open: the command may hold the audit chain. If the
+denial cannot be written, the refusal and its status stay the same and the API logs
+`denial audit failed` with the actor, action, resource and reason. That log line means
+no denial record exists.
+
+Allowed records still commit with the business write. `requestCandidatePromotion`,
+`retryJob` and the generic `/retries` route recorded their attempt before the
+transaction, so their repeated check adds a record only when it denies.
+
+An unusable flag owner is recorded by `recorded_flag_refusals` in
+`network_listings.py`, next to the check that refuses. A new HTTP writer must run its
+check inside it. The record names the row the command was about to write. A command
+with no recorded row, such as a batch, is recorded against `listing_collection` in the
+caller's tenant. A refused batch submission is recorded as `create` and a refused batch
+retry as `update`.
+
+These refusals leave no such denial record:
+
+- The two workers have no caller to deny. The job records its error and retry state.
+- The canonical identity routes do not read this flag.
+- The canonical Intake GETs depend on `assisted_intake_v1_read`, not on this flag, and
+  write nothing. When the API is composed without the same-engine flag owner they answer
+  503 `FEATURE_FLAG_STORE_UNAVAILABLE` before any grant is decided.
+
+The canonical Intake GETs check the grant inside their own SQL transaction, and now use
+`deferred_denials` as well. Before this, every refusal found there lost its denial record,
+whether the cause was the flag or the caller's own grant. When the database rejected the
+flag read, the request answered 500. Measured through the routes on isolated PostgreSQL:
+
+| Read in `canonical_intakes.py` | Before | Now |
+|---|---|---|
+| Detail, `processing-evidence`, `processing-history`, parser fields, submission receipt, assisted-entry receipt | 403 or 503 without a denial record; 500 on a rejected flag read | The same 403 or 503 with one denial record; 503 on a rejected flag read |
+| List, collection check | One denial record, because it runs before the transaction | Unchanged |
+| List, a row refused after the collection was allowed | 403 without a denial record | 403 with one denial record |
+
+These reads use a fixed snapshot. If a flag change commits while one is running, the read
+cannot establish the flag, answers 503 and records one denial. The caller can repeat it.
+
+The native part of the V1 routes in `listings.py` had the same gap. All 20 entries below
+run in `native_workflow_unit`, which now holds the denial in `deferred_denials` and writes
+it after the refused transaction. The Intake action matrix still names its own refusal. The
+scope, role and workflow registry checks raise without a record, so the unit adds one for
+any other 403, with `view` for a GET and `update` for a command. Statuses and codes are the
+same. Measured through the routes on isolated PostgreSQL with synthetic data, for a caller
+outside the scope, a caller without the role, and an account the workflow registry refuses:
+
+| Entry | Denial records before | Now |
+|---|---|---|
+| `getJobReceipt`, `getIntakePromotionDecision`, `getPromotionDecision` | None. An outside scope never wrote one; a missing role or ownership wrote one that rolled back | One |
+| `requestCandidatePromotion` | None, for the same two reasons | One |
+| `retryJob` | None. The scope and role checks never wrote one | One |
+| `reviewPromotionDecision`, including `SELF_REVIEW_DENIED` | None, never written | One |
+| `listInitialAssignmentTargets`, `assignIntake`, `claimAssignment`, `listAssignmentTransferTargets`, `transferAssignment`, `completeAssignment` | None, never written | One |
+| `pauseSla`, `resumeSla` | None, never written | One |
+| The six `/receipt` observers of `assignIntake`, `claimAssignment`, `transferAssignment`, `completeAssignment`, `pauseSla` and `resumeSla` | None, never written | One |
+
+Allowed records keep their time and number: one for each allowed attempt on the five
+matrix entries (`requestCandidatePromotion`, `retryJob` and the three reads), none on the
+others. They commit or roll back with the transaction, so a stale version still leaves
+none. The native unit reads no rollout flag, so holding the audit chain there cannot wait
+on the flag row. Keep it that way: read a flag before the first access record.
+
+The retained part of the V1 entries now leaves the same record. One request dependency in
+`listings.py`, `retained_access`, holds the denial in `deferred_denials` and writes it after
+every transaction the entry opened. An entry names its stored row with `access.concerns`
+before its first own check, and passes `access.audit` to the shared matrix, so a request
+never leaves two denials. Statuses, codes and business data are the same. Measured through
+the routes with synthetic rows: the causes in the table on process-local rows, and a scope
+and a role refusal of every Intake command on isolated PostgreSQL. The score job causes were
+tested on PostgreSQL only:
+
+| Retained entry | Refusals raised outside the matrix, no denial record before | Now |
+|---|---|---|
+| `getIntake` | The row is in another tenant | One |
+| `proposeCorrection` | Another tenant; the case left the scope before the locks; `FIELD_MASKED` | One |
+| `assignIntake` | Another tenant; outside the scope; no role; the workflow registry refuses the actor or the target | One |
+| `cancelIntake` | Another tenant; the case left the scope before the locks | One |
+| `quarantineIntake` | Another tenant; outside the scope; no role | One |
+| `reopenIntake` | Another tenant; `SELF_REVIEW_DENIED` | One |
+| `requestCandidatePromotion`, `getIntakePromotionDecision` | Another tenant | One |
+| `getPromotionDecision` | The decision is in another tenant; its Intake is missing | One |
+| `reviewPromotionDecision` | The decision or its Intake is in another tenant; the Intake is missing; outside the scope; no role; `SELF_REVIEW_DENIED`; `TEST_CONTROL_DENIED` | One |
+| `retryJob` | The job or its Intake is in another tenant; for a score job, the caller is not an approver | One |
+| `getJobReceipt` | The job is in another tenant | One |
+| `getIdentityDecision` | The decision is in another tenant | One |
+| `reviewIdentityDecision` | The decision is in another tenant; outside the scope; no role; `SELF_REVIEW_DENIED`; `FIELD_MASKED` | One |
+| `requestIdentityDecisionReversal` | The decision is in another tenant; outside the scope | One |
+| `claimAssignment`, `transferAssignment`, `completeAssignment` | The assignment or its Intake is in another tenant; the Intake is missing; outside the scope; no role; the workflow registry refuses | One |
+| `listAssignmentTransferTargets` | The same, without the role check, which it does not have | One |
+| `pauseSla`, `resumeSla` | The SLA or its Intake is in another tenant; the Intake is missing; outside the scope; no role; the workflow registry refuses | One |
+| `previewXlsxBatch`, `commitXlsxBatch` | The submitted scope is not the caller's | One, against the collection |
+| `listSavedViews`, `createSavedView` | No role | One, against the collection |
+| Every entry behind `require_actor` | The caller has no tenant scope, or the tenant or subject is not a UUID | One, against the collection |
+
+A scope or role refusal by the shared matrix already left one record on the other entries
+and still does. `listInitialAssignmentTargets` and the six `/receipt` observers have no
+retained part; they answer 404 there. A few checks are repeated inside a command after an
+earlier one has already refused the same cause: the field mask, `SELF_REVIEW_DENIED` on an
+identity decision, and the tenant of a score job or of a promotion read through its Intake.
+No test reaches the repeats. They raise inside the same dependency, which records any 403.
+
+Access records of a V1 Intake, allowed or denied, now read `intake/<intake_id>`. Before,
+the matrix wrote `listing` without an ID, because V1 rows carry `intake_id` and not `id`.
+`_access_target` in `intake_authorization.py` decides this for every route. A Listing or
+Candidate that remembers its Intake has its own ID and keeps its own name. Records
+written before this change are not rewritten; search those by caller, time and
+correlation ID. Cross-tenant waivers still match a V1 Intake by the type `listing`, as
+they did before, so the new name neither opens nor closes a waiver.
+
+A row or request that belongs to no stored Intake is named by what it does concern, on
+allowed and denied records and when the flag owner is unusable:
+
+| Request | Recorded target |
+|---|---|
+| `decideMatchCase` | `match_case/<match_case_id>` |
+| `mergeProperties` | `property/<target_property_id>` |
+| `splitProperty` | `property/<source_property_id>` |
+| `unmergeProperty` | `identity_decision/<original_decision_id>` |
+| An identity decision, assignment or SLA with no linked Intake | `identity_decision/<id>`, `assignment/<id>` or `sla_instance/<id>` |
+| `submitUrlIntake`, `submitIntakeBatch`, `previewXlsxBatch`, `commitXlsxBatch`, and any other create request | `listing_collection`. Nothing is stored yet, so there is no identifier |
+
+A merge names only its target Property; the source Properties are in the proposal.
+`_waiver_target` keeps every cross-tenant waiver matching by the older type and ID, so
+these names do not open or close one either.
+
+Listing import, candidates, and address correction or rollback are not Intake entries, but
+each of their own 403s now leaves one denial too:
+
+| Entry | Refusal | Recorded by |
+|---|---|---|
+| `POST /listings/import`, `POST /listings/import-jobs`, `GET /listings/candidates` | No verified principal; no verified tenant; the tenant header does not match | `_listing_repository`, against `listing_collection` |
+| Address correction, rollback | The caller has no tenant; the address or correction has no tenant, or is in another one | The address checks, as before, against `address_location/<address_id>` |
+
+The three repository refusals record the verified caller and tenant, or `anonymous` and no
+tenant. The tenant claimed in the request header is never recorded. `_repository` itself
+records nothing, because the retained V1 entries that use it already record every 403. If
+the denial cannot be written, the 403 stands and the API logs `denial audit failed`.
+
+Not covered: the native Property checks in `canonical_identity_decisions.py` are still
+recorded as `listing/<property_id>`.
+
+| V1 command | Row whose source is checked |
+|---|---|
+| `proposeCorrection`, `cancelIntake`, `quarantineIntake`, `reopenIntake`, `assignIntake` | The Intake |
+| `claimAssignment`, `transferAssignment`, `completeAssignment`, `pauseSla`, `resumeSla` | The Intake linked to the Assignment or SLA |
+| `requestCandidatePromotion` | The Intake, including an older Operator document |
+| `reviewPromotionDecision` | The Intake. An approval also checks the target Listing, because it rewrites that row |
+| `reviewIdentityDecision`, `requestIdentityDecisionReversal` | The Intake linked to the decision. A decision with no linked Intake has no source |
+| `retryJob` (`POST /api/v1/jobs/{job_id}/retry`), including score jobs | The Intake linked to the job |
+| `submitIntakeBatch`, `commitXlsxBatch` | None. The rows record no source; a submitted `source_id` is only the submitter's claim |
+| `decideMatchCase`, `mergeProperties`, `splitProperty`, `unmergeProperty` | None. These proposals name no Intake |
+| `submitUrlIntake` | Not checked. Creation is retired (`LEGACY_URL_CREATE_RETIRED`); it only replays receipts |
+| `createSavedView`, `previewXlsxBatch` | Not checked. They write no Intake, Promotion, Assignment or SLA |
+| Listing import and address correction or rollback | Not checked. They write Listing or address rows, not Intake cases. Whether they must also stop at cutover is undecided |
+
+**Commands with no recorded source are not stopped by a tenant/source binding.**
+They refuse only when the flag owner is unavailable. Do not activate a unit on
+the assumption that they stop. Each remaining gap needs a Data owner decision:
+
+| Command | Entry point in `listings.py` | Remaining gap |
+|---|---|---|
+| `submitIntakeBatch` | `submit_batch` | New rows keep no source, so they stay writable after a cutover. The submitted `source_id` is only a claim |
+| `commitXlsxBatch` | `commit_xlsx_batch` | Same as above |
+| Later V1 commands on those rows | The Intake, Assignment, SLA and promotion commands above | They read the row's null source and are admitted |
+| `decideMatchCase` | `decide_match_case` | The proposal names no Intake or source |
+| `mergeProperties`, `splitProperty`, `unmergeProperty` | `merge_properties`, `split_property`, `unmerge_property` | The proposal names properties, which may combine several sources. Which source decides is undefined |
+| `reviewIdentityDecision`, `requestIdentityDecisionReversal` | The routes with those operation IDs | Checked only when the decision is linked to an Intake. A decision from the proposals above is not |
+| `POST /api/v1/jobs` batch | `main.py`, not `listings.py` | The check works, but `SRC-BATCH-IMPORT` covers every provider. Binding a real provider does not stop its batch rows |
+
+The V1 router reads the flag owner that `main.py` publishes as
+`app.state.feature_flag_registry`, or the persistence bundle's when that is not
+set. An app that sets neither is not wired. The local non-PostgreSQL composition
+reads the same policy but has no shared SQL transaction, so it does not prove
+concurrency.
+
+Source identifiers are compared exactly; no alias table exists. These stored
+values do not identify a source in `intake.source_registry`, so a binding for the
+real source does not stop legacy writes to them:
+
+| Stored `sourceId` | Origin | Effect |
+|---|---|---|
+| `SRC-591`, `SRC-RAKUYA`, `SRC-HOUSEFUN`, `SRC-AGGREGATOR`, `SRC-SYNTHETIC` | Code registry in `assisted_intake.py` | Matches only if the governed registry row uses the same text. The staging migrator registers only `SRC-591` and `SRC-BROKER` by default, and no live registry was read, so equality is unproven |
+| `SRC-BATCH-IMPORT` | Every batch import row | One value covers all providers; the row's own source is not recorded here |
+| `SRC-UNKNOWN` | Unregistered hosts | Different real sources share one value |
+| Null or missing | V1 batch submissions, V1 match, merge, split and unmerge proposals, and some older rows | Never matches a binding |
+| `geocode.primary_api` | Listings created by geocode adoption | Names the geocoder, not the listing's source |
+
+Resolve these with the Data owner before any unit is bound. Do not infer a mapping.
+
+Rollback of this check, before target authority: disable the flag through the
+existing administration route. Legacy writes resume on their next transaction,
+and refused commands left nothing to undo. Jobs dead-lettered while the flag was
+active do not resume by themselves. List them by `LEGACY_INTAKE_WRITE_RETIRED` in
+the job error. Submit a dead-lettered batch again with a new idempotency key; it
+left no rows, and its items are not retryable.
+
+Queue a single case again with the existing retry command, once per case: Operator
+`POST /intake/{intake_id}/retry`, or `POST /api/v1/jobs/{job_id}/retries`. Both need the
+ordinary retry permission and an `Idempotency-Key`. The worker then starts again from the
+beginning.
+
+| Case stage | When the retry command accepts it |
+|---|---|
+| `FAILED`, `READY`, `NEEDS_REVIEW`, `AWAITING_ASSISTED_ENTRY` | As before |
+| `SUBMITTED`, `CHECKING_IDENTITY`, `CHECKING_SOURCE_POLICY`, `RETRIEVING`, `PARSING`, `MATCHING` | Only when the case has a durable job, that job names the same tenant and case, it ended as `FAILED`, and the recorded failure is not marked as not retryable |
+| Any other stage | Refused, whatever the job says |
+
+| Refusal | Result |
+|---|---|
+| The source is still cut over | 409 `LEGACY_INTAKE_WRITE_RETIRED` |
+| The flag owner is unusable | 503 `INTAKE_WRITE_POLICY_UNAVAILABLE`, or 503 `FEATURE_FLAG_STORE_UNAVAILABLE` from the Operator route when the database rejects the read |
+| The job is queued, running, succeeded, cancelled or partial | 409 `INTAKE_JOB_NOT_RETRYABLE` |
+| The failure is marked as not retryable | 409 `INTAKE_FAILURE_NOT_RETRYABLE` |
+| The job belongs to another tenant or case | Operator route 422 `INTAKE_JOB_BINDING_REQUIRED`; job route 404 |
+
+A refusal changes neither the case nor the job. The same key returns its first receipt, and
+of several keys sent together only one queues the job.
+
+`READY`, `NEEDS_REVIEW` and `AWAITING_ASSISTED_ENTRY` do coexist with a `FAILED` job: a
+correction moves the case on and leaves its job alone. The command then accepts the retry.
+It would accept a `PARTIAL` job in these stages too, but only batch jobs end that way.
+
+The retry reads the source again and keeps the corrections. `accept_parsed_fields` in
+`network_listings.py` is the one rule for this, used by the synchronous retry and by the
+`assisted-listing-intake` worker. It runs before the required-field check and matching, so
+both use the corrected values:
+
+| After the retry | What the case holds |
+|---|---|
+| A field a person corrected | `correctedValue` and `correctionReason` as they were, beside the values of the new page. If the new page has no such field, the correction stays and `sourceValue` and `normalizedValue` are empty |
+| The source answered and the case was matched, or still lacks a required field | The new stage, and no `failure` |
+| The source failed again | `FAILED` with the latest `failure`; the corrections stay |
+| The save is refused: cutover, lost job lease, or a change made meanwhile | The stored case as it was. After a change made meanwhile, the worker's next attempt reads that change |
+
+A case whose retry succeeded before this rule existed may still show the earlier failure and
+lack the corrected values. Nothing repairs those rows; the correction is in the audit trail.
+
+The list and detail responses carry `retryAvailable`. The inbox text, its buttons, the
+detail screen and the inbox filter all use this one answer. `retry_availability` in
+`network_listings.py` computes it from the rules the command runs, `_retryable_job` and
+`_cut_over`, and from the caller's own grant:
+
+| `retryAvailable` | Meaning |
+|---|---|
+| `true` | The command would queue the case's durable job again for this caller now |
+| `false` | The source is cut over, the command would refuse the job or the caller, or the case has no durable job |
+| `null` | The job or the cutover flag could not be read. The API logs `retry availability is unknown`, and the screens offer no retry |
+
+For `FAILED` and the unfinished stages the retry is the row's main button. In the other
+stages the person's next step, such as `覆核`, stays the main button and `重試` is a second
+one. The badge on the detail screen reads `可自動重試`, `不可直接重試`, or `重試狀態尚未提供`.
+
+| Inbox filter `retryable` | Lists |
+|---|---|
+| `true` (可重試) | Cases whose `retryAvailable` is `true` |
+| `false` (不可重試) | Cases that failed, by their recorded failure, stage or job, and whose `retryAvailable` is `false` |
+| On neither side | Cases that did not fail, or whose job has succeeded since; an unreadable job or flag; a case whose failure is masked for this caller |
+
+A normal case is therefore not listed under 不可重試, although its own row shows that text.
+A caller without the retry grant gets nothing from `true`, and from `false` only cases whose
+failure or `FAILED` stage the row already shows; a stopped job is not revealed.
+
+The answer is a snapshot, and the command decides again. If the source is cut over after the
+page was read, pressing the button answers 409 or 503 as above and changes neither the case
+nor the job. The read opens no transaction, so it takes no lock on the flag row: it neither
+waits for a flag change nor blocks one.
+
+Each read loads the tenant once (`read_intakes`), reads the linked jobs together, 500 per
+statement, and reads the flag once per distinct source. Without the filter only the rows of
+the page are asked about; with it, every row the other filters kept. The number of flag and
+job reads does not grow with each case.
+
+If a response is lost, pressing again sends the same key, so the job is queued once. After a
+page reload the key is new, and the command then answers 409 because the job is already
+queued.
+
+This is tested with component tests and through the HTTP routes on isolated PostgreSQL
+only. It has not been run in a browser or in a shared environment.
+
+After target authority, section 5.2 applies instead and legacy writes must not be
+resumed this way.
 
 ### Phase 6 — Event and promotion enablement
 

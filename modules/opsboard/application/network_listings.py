@@ -33,20 +33,32 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import logging
 import math
+import re
+import sqlite3
+import unicodedata
 import uuid
-from collections.abc import Callable
-from contextlib import AbstractContextManager, nullcontext
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import wraps
-from typing import Any, Protocol
+from typing import Any, NamedTuple, Protocol
 
 from modules.external_data.application.assisted_intake import missing_assisted_entry_fields
 from modules.listing.application.intake_authorization import (
     LEGAL_HOLD_FIELDS,
+    DeferredDenialAudit,
     recorded_legal_hold_state,
+    unavailable_flag_denial,
 )
+from modules.listing.application.listing_photos import (
+    ListingPhotoAccessDenied,
+    ListingPhotoReadModel,
+    PersistedListingRecords,
+)
+from shared.auth import Action, Principal
 
 # These bindings are recorded by the property/observation pipeline. The
 # operator adapter carries them through writes; it never derives new IDs.
@@ -54,6 +66,26 @@ _LISTING_LINEAGE_FIELDS = (
     "property_id", "propertyId", "platform_property_id",
     "listing_obs_id", "listingObsId", "platform_observation_id",
 )
+
+
+# Runbook Phase 5: while this flag is active for a tenant/source unit the target
+# Intake/Listing is authoritative there and this service must not write it.
+_CUT_OVER_FLAG = "assisted_intake_v1_write"
+
+# Stages an Intake job may leave behind when it stops before the case is settled.
+_UNFINISHED_JOB_STAGES = frozenset({
+    "SUBMITTED", "CHECKING_IDENTITY", "CHECKING_SOURCE_POLICY", "RETRIEVING", "PARSING", "MATCHING",
+})
+
+# Bound values per statement when a reader loads many linked jobs together.
+_JOB_READ_BATCH = 500
+
+_LOGGER = logging.getLogger(__name__)
+
+# A composition that never mentions a flag owner is not wired to the cutover yet
+# and keeps its original behavior. Passing an absent or unusable owner is a
+# fault instead, and refuses the write. The two must stay distinguishable.
+FLAG_OWNER_NOT_WIRED: Any = object()
 
 
 def _atomic_intake_submission(method: Callable[..., Any]) -> Callable[..., Any]:
@@ -76,7 +108,9 @@ def _atomic_intake_submission(method: Callable[..., Any]) -> Callable[..., Any]:
                     if authorize is None and not self._seed_fixtures and transaction is not None:
                         raise NetworkListingPolicyError("INTAKE_SCOPE_CONTEXT_REQUIRED")
                     if authorize is not None:
-                        authorize(_copy(self._listing_intake(kwargs["intake_id"])))
+                        current = _copy(self._listing_intake(kwargs["intake_id"]))
+                        self._lock_cut_over_policy(current)
+                        authorize(current)
                 return method(self, *args, **kwargs)
         except BaseException:
             if before is not None:
@@ -227,6 +261,57 @@ class NetworkListingConflict(RuntimeError):
     """Raised when a requested mutation conflicts with current state."""
 
 
+class RetryState(NamedTuple):
+    """What a reader may know about retrying one case; None is "could not be read"."""
+
+    available: bool | None  # Whether ``retry_intake`` would take the case now.
+    failed: bool | None  # Whether it failed, by its record, stage or own job, and that job has not succeeded since.
+
+
+def _recorded_failure(intake: dict[str, Any]) -> bool:
+    return intake.get("failure") is not None or intake.get("stage") == "FAILED"
+
+
+class NetworkListingWriteRetired(NetworkListingConflict):
+    """The target owns this tenant/source; the legacy write was not applied."""
+
+
+class NetworkListingWriteUnavailable(RuntimeError):
+    """Whether the legacy writer still owns this source cannot be established.
+
+    ``record`` is the stored row the command was about to write.
+    """
+
+    def __init__(self, message: str, record: dict[str, Any]) -> None:
+        super().__init__(message)
+        self.record = record
+
+
+class NetworkListingFlagReadFailed(NetworkListingWriteUnavailable):
+    """The database rejected the flag read, so the command's transaction is lost.
+
+    An Operator command decides the row's refusal again once that has ended.
+    """
+
+
+@contextmanager
+def recorded_flag_refusals(audit: DeferredDenialAudit, principal: Principal, action: Action, *,
+                           correlation_id: str | None) -> Iterator[None]:
+    """Record the denial of a command refused because its flag owner is unusable.
+
+    Every Intake writer refuses through ``_refuse_cut_over_write``, so this is
+    the only place that turns that refusal into an access record. ``audit``
+    comes from the ``deferred_denials`` around the outermost transaction: the
+    command still holds locks here, and its rollback would take the record away.
+    """
+    try:
+        yield
+    except NetworkListingWriteUnavailable as exc:
+        audit.record(unavailable_flag_denial(
+            principal, action, exc.record, reason=str(exc), correlation_id=correlation_id))
+        raise
+
+
 class NetworkListingPolicyError(RuntimeError):
     """Raised when a mutation violates the network intake policy."""
 
@@ -237,6 +322,131 @@ class NetworkListingPreconditionRequired(NetworkListingPolicyError):
 
 class NetworkListingVersionUnavailable(NetworkListingPolicyError):
     """The resource producer has not published an authoritative version."""
+
+
+class NetworkListingGeocodeUnavailable(RuntimeError):
+    """Raised when no approved geocode provider is configured."""
+
+
+class NetworkListingPhotoUnavailable(RuntimeError):
+    """The recorded photo could not be read back as the image it names."""
+
+
+# A photo is served whole through the API, so its size is bounded up front.
+LISTING_PHOTO_MAX_BYTES = 10 * 1024 * 1024
+
+
+def _image_media_type(content: bytes) -> str | None:
+    if content.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if content.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if content[:4] == b"RIFF" and content[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+_UNTRUSTED_GEOCODE_PROVIDERS = frozenset({
+    "",
+    "unknown",
+    "unconfigured",
+    "mock",
+    "fixture",
+    "local",
+    "fallback",
+    "estimated",
+    "unresolved",
+})
+_GEOCODE_PRECISE_TIERS = frozenset({"rooftop", "street", "interpolated"})
+_GEOCODE_SEARCH_ROLES = frozenset({
+    "expansionManager",
+    "expansion-manager",
+    "expansion_user",
+    "auditPm",
+    "pm-audit",
+    "auditor",
+    "compliance_officer",
+    "siteReviewer",
+    "site_reviewer",
+    "executive",
+    "data_owner",
+})
+_GEOCODE_ADOPT_ROLES = frozenset({
+    "expansionManager",
+    "expansion-manager",
+    "expansion_user",
+    "siteReviewer",
+    "site_reviewer",
+    "executive",
+    "data_owner",
+})
+_GEOCODE_ADDRESS_PREFIX_RE = re.compile(r"^(?:\d{3,6}|台灣|中華民國|[\s,])+")
+_GEOCODE_LOW_CONFIDENCE_THRESHOLD = 0.7
+_GEOCODE_MIN_QUERY_LENGTH = 4
+_GEOCODE_MIN_REVIEW_REASON_LENGTH = 10
+
+
+def _normalize_geocode_address(raw: str) -> str:
+    from modules.external_data.geo.pipeline import normalize_address
+
+    return normalize_address(raw or "").normalized_address
+
+
+def _geocode_admin_levels(row: Mapping[str, Any]) -> tuple[str, str]:
+    """City and district the provider itself stated for one result.
+
+    Falls back to the provider's own formatted address, never to the address
+    that was searched: that would make an unstated level look like a match.
+    """
+    from modules.external_data.geo.pipeline import normalize_address
+
+    def text(*names: str) -> str:
+        value = next((row[n] for n in names if isinstance(row.get(n), str) and row[n].strip()), "")
+        return unicodedata.normalize("NFKC", value).replace("臺", "台").strip()
+
+    # Postal code and country are not part of the city name.
+    stated = normalize_address(_GEOCODE_ADDRESS_PREFIX_RE.sub("", text("formatted_address")))
+    return text("city", "admin_city") or stated.city, text("district", "admin_district") or stated.district
+
+
+def _geocode_admin_check(address: str, city: str, district: str) -> str:
+    """Compare admin levels by the ingestion pipeline's own rule.
+
+    ``unverified`` means no level could be compared. As in the pipeline that is
+    not a mismatch, but it is recorded instead of being reported as a match.
+    """
+    from modules.external_data.geo.pipeline import GeocodeCandidate, GeoPipeline, normalize_address
+
+    searched = normalize_address(address)
+    result = GeocodeCandidate(0.0, 0.0, "", 0.0, "", admin_city=city, admin_district=district)
+    if not GeoPipeline._admin_matches(searched, result):
+        return "mismatch"
+    compared = (searched.city and city) or (searched.district and district)
+    return "matched" if compared else "unverified"
+
+
+def _geocode_result_key(
+    *, tenant_id: str, address: str, provider: str, provider_request_id: str,
+    latitude: float, longitude: float,
+) -> str:
+    """Identity of one search result issued to one tenant for one address."""
+    encoded = json.dumps(
+        [tenant_id, _normalize_geocode_address(address), provider, provider_request_id,
+         latitude, longitude],
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def _derive_h3_res_9(latitude: float, longitude: float, fallback: str | None = None) -> str:
+    try:
+        import h3
+
+        return str(h3.latlng_to_cell(latitude, longitude, 9))
+    except Exception:
+        if isinstance(fallback, str) and fallback.strip():
+            return fallback.strip()
+        return ""
 
 
 def _require_acknowledged_risk(
@@ -516,10 +726,14 @@ class NetworkListingService:
         tenant_id: str | None = None,
         high_risk_write_guard: Callable[[str], None] | None = None,
         review_decision_repository: Any | None = None,
+        feature_flags: Any = FLAG_OWNER_NOT_WIRED,
+        job_queue: Any | None = None,
     ) -> None:
         self._seed_fixtures = seed_fixtures
         self._high_risk_write_guard = high_risk_write_guard
         self._review_decision_repository = review_decision_repository
+        self._feature_flags = feature_flags
+        self._job_queue = job_queue
         self._tenant_id = tenant_id.strip() if tenant_id and tenant_id.strip() else None
         self._listing_repository = listing_repository
         self._intakes: AssistedIntakeRepository = (
@@ -593,6 +807,74 @@ class NetworkListingService:
             except ValueError as exc:
                 raise NetworkListingPolicyError("CANONICAL_TENANT_REQUIRED") from exc
         return value
+
+    def _lock_cut_over_policy(self, record: dict[str, Any]) -> None:
+        """Hold the flag row before this transaction's first access record.
+
+        Flag administration updates its row and then takes the durable audit
+        chain. Authorizing inside the transaction takes that same chain, so
+        reading the flag only afterwards would deadlock with a flag change.
+        Nothing is decided or reported here: the caller's grant comes first,
+        and an unusable owner is refused by ``_refuse_cut_over_write``. A read
+        the database rejected ends the command, because PostgreSQL accepts no
+        further statement in that transaction, not even the access record.
+        """
+        try:
+            self._cut_over(record)
+        except NetworkListingFlagReadFailed:
+            raise
+        except NetworkListingWriteUnavailable:
+            pass
+
+    def _refuse_cut_over_write(self, *records: dict[str, Any]) -> None:
+        """Refuse a legacy write to any recorded row whose source has moved.
+
+        An active flag means *stop* here, the opposite of
+        ``require_operation_feature_flag``. Callers pass the stored rows they
+        are about to write, after a completed receipt has been replayed and
+        before the first change. The tenant is this service's verified one and
+        the source is the row's recorded ``sourceId``, never a request value.
+        Inside the caller's transaction ``is_enabled`` holds the flag row until
+        commit, so an activation and this write cannot both succeed. A command
+        that authorizes in that transaction already holds the row by now; see
+        ``_lock_cut_over_policy``.
+        """
+        if self._cut_over(*records):
+            raise NetworkListingWriteRetired(
+                "LEGACY_INTAKE_WRITE_RETIRED: use the canonical intake workflow for this source"
+            )
+
+    def _cut_over(self, *records: dict[str, Any]) -> bool:
+        """Whether any row's source has moved, read from the bound flag owner."""
+        if self._feature_flags is FLAG_OWNER_NOT_WIRED:
+            return False
+        from shared.infrastructure.persistence.feature_flags import (
+            FeatureFlagStoreUnavailable,
+            require_durable_flag_owner,
+        )
+
+        owner = self._feature_flags
+        engine = getattr(getattr(self._intakes, "_store", None), "engine", None)
+        try:
+            if engine is not None:
+                owner = require_durable_flag_owner(owner, engine, queue=self._job_queue)
+            elif owner is None:
+                return False  # A process-local fixture has no durable rollout policy.
+            return any(
+                owner.is_enabled(_CUT_OVER_FLAG, tenant_id=self._tenant_id, source_id=record.get("sourceId"))
+                for record in records
+            )
+        except FeatureFlagStoreUnavailable as exc:
+            # The registry chains the driver's error; every psycopg error has ``sqlstate``.
+            rejected = isinstance(exc.__cause__, sqlite3.Error) or hasattr(exc.__cause__, "sqlstate")
+            refusal = NetworkListingFlagReadFailed if rejected else NetworkListingWriteUnavailable
+            raise refusal("INTAKE_WRITE_POLICY_UNAVAILABLE", _copy(records[0])) from exc
+
+    def refuse_cut_over_intake(self, intake_id: str) -> None:
+        """Apply the same check to a stored Intake outside an Operator command."""
+        stored = self._intakes.get_intake(intake_id)
+        if stored is not None:
+            self._refuse_cut_over_write(stored)
 
     def _prepare_write(self, action: str, key: str | None, actor: str,
                        request_value: dict[str, Any], correlation_id: str | None) -> OperatorWrite:
@@ -972,8 +1254,17 @@ class NetworkListingService:
             "latitude": cand.address.latitude,
             "longitude": cand.address.longitude,
             "geocodeConfidence": cand.address.geocode_confidence,
+            "geocodePrecision": cand.address.geocode_precision,
+            "geocodeVersion": getattr(cand.address, "revision", 1),
             "h3Index": cand.address.h3_res_9 or None,
         })
+        provenance = meta.get("geocodeProvenance") if isinstance(meta, dict) else None
+        if (
+            cand.address.latitude is not None
+            and cand.address.longitude is not None
+            and isinstance(provenance, dict)
+        ):
+            res["geocodeProvenance"] = _copy(provenance)
         return res
 
     def _dict_to_candidate(self, d: dict[str, Any]) -> Any:
@@ -1136,6 +1427,8 @@ class NetworkListingService:
                     "missingData": candidate.get("missingData"),
                     "reviewId": candidate.get("reviewId"),
                 }
+                if isinstance(candidate.get("geocodeProvenance"), dict):
+                    meta["geocodeProvenance"] = _copy(candidate["geocodeProvenance"])
                 self._save_candidate_metadata(candidate_id, meta)
 
     def _load_intakes(self) -> None:
@@ -1286,6 +1579,7 @@ class NetworkListingService:
             self._load_listings()
             self._load_candidates()
         listing = self._listing(listing_id)
+        self._refuse_cut_over_write(listing)
         failures = listing.get("hardRuleFailures")
         if not isinstance(failures, list) or not all(isinstance(item, str) for item in failures):
             raise NetworkListingPolicyError("HARD_RULE_EVIDENCE_REQUIRED: recorded hard-rule verdict is required")
@@ -1399,6 +1693,736 @@ class NetworkListingService:
         self._save_write(write, result)
         return result
 
+    def _saved_geocoded_address_record(self, normalized_address: str) -> str | None:
+        """Return the canonical record that already saves this address's coordinates."""
+        if not self._seed_fixtures:
+            self._load_listings()
+            self._load_candidates()
+        visible_tenant = self._tenant_id or "tenant-a"
+        for kind in ("candidates", "listings"):
+            for row in self._state[kind]:
+                if row.get("tenantId", visible_tenant) != visible_tenant:
+                    continue
+                lat, lng = row.get("latitude"), row.get("longitude")
+                if not all(
+                    isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+                    for v in (lat, lng)
+                ):
+                    continue
+                provenance = row.get("geocodeProvenance")
+                saved = [row.get("address")]
+                if isinstance(provenance, dict):
+                    saved.append(provenance.get("addressRaw"))
+                if any(
+                    isinstance(value, str)
+                    and value.strip()
+                    and _normalize_geocode_address(value) == normalized_address
+                    for value in saved
+                ):
+                    return str(row.get("id") or kind)
+        return None
+
+    def _geocode_search_actor(self, actor_role_id: str, actor_name: str | None) -> str:
+        if actor_role_id not in _GEOCODE_SEARCH_ROLES:
+            raise PermissionError(f"role {actor_role_id!r} is not allowed to search addresses")
+        if not isinstance(actor_name, str) or not actor_name.strip():
+            raise NetworkListingPolicyError("AUTHENTICATED_ACTOR_REQUIRED")
+        if not self._seed_fixtures:
+            try:
+                actor_name = str(uuid.UUID(actor_name))
+                uuid.UUID(self._tenant_id or "")
+            except ValueError as exc:
+                raise NetworkListingPolicyError("CANONICAL_ACTOR_TENANT_REQUIRED") from exc
+        return actor_name
+
+    def admit_geocode_search(
+        self, *, address: str, actor_role_id: str, actor_name: str | None
+    ) -> dict[str, Any]:
+        """Decide, without writing, whether this address may buy a lookup."""
+        self._geocode_search_actor(actor_role_id, actor_name)
+        trimmed = (address or "").strip()
+        if len(trimmed) < _GEOCODE_MIN_QUERY_LENGTH:
+            raise NetworkListingPolicyError(
+                f"GEOCODE_QUERY_INVALID: address must be at least {_GEOCODE_MIN_QUERY_LENGTH} characters"
+            )
+        # #1418: a billable lookup is only for an address the tenant has not
+        # already saved. Decide that from canonical state, never from a change
+        # kind or previous address the caller sends.
+        return {
+            "address": trimmed,
+            "savedRecordId": self._saved_geocoded_address_record(_normalize_geocode_address(trimmed)),
+        }
+
+    @_atomic_intake_submission
+    def record_geocode_search_rejection(
+        self,
+        *,
+        address: str,
+        reason: str,
+        actor_role_id: str,
+        actor_name: str | None,
+        correlation_id: str,
+    ) -> dict[str, Any]:
+        """Record a search that was refused or failed and so issued nothing."""
+        return self._audit(
+            action="geocode.search_rejected",
+            target_id=correlation_id,
+            actor_role_id=actor_role_id,
+            actor_name=self._geocode_search_actor(actor_role_id, actor_name),
+            correlation_id=correlation_id,
+            metadata={"addressRaw": address, "reason": reason, "tenantId": self._tenant_id},
+        )
+
+    @_atomic_intake_submission
+    def record_geocode_search(
+        self,
+        *,
+        address: str,
+        raw_payload: dict[str, Any],
+        actor_role_id: str,
+        actor_name: str | None,
+        correlation_id: str,
+    ) -> dict[str, Any]:
+        """Issue the admissible rows of one completed lookup and audit it."""
+        actor_name = self._geocode_search_actor(actor_role_id, actor_name)
+        trimmed = address
+        corr_id = correlation_id
+        raw_rows: list[Any]
+        if isinstance(raw_payload.get("results"), list):
+            raw_rows = raw_payload["results"]
+        elif isinstance(raw_payload.get("result"), dict):
+            raw_rows = [raw_payload["result"]]
+        else:
+            raw_rows = []
+
+        fallback_request_id = str(raw_payload.get("request_id") or corr_id).strip()
+        fallback_observed_at = str(raw_payload.get("observed_at") or _now()).strip()
+        fallback_provider = str(raw_payload.get("upstream") or "").strip()
+
+        valid_rows: list[dict[str, Any]] = []
+        rejected_count = 0
+        for row in raw_rows:
+            if not isinstance(row, dict):
+                rejected_count += 1
+                continue
+            lat = row.get("latitude") if "latitude" in row else row.get("lat")
+            lng = row.get("longitude") if "longitude" in row else (row.get("lng") if "lng" in row else row.get("lon"))
+            if (
+                not isinstance(lat, (int, float))
+                or isinstance(lat, bool)
+                or not isinstance(lng, (int, float))
+                or isinstance(lng, bool)
+                or not math.isfinite(lat)
+                or not math.isfinite(lng)
+                or not (-90.0 <= float(lat) <= 90.0)
+                or not (-180.0 <= float(lng) <= 180.0)
+            ):
+                rejected_count += 1
+                continue
+            provider_id = str(row.get("provider_id") or row.get("provider") or fallback_provider).strip()
+            if provider_id.lower() in _UNTRUSTED_GEOCODE_PROVIDERS:
+                rejected_count += 1
+                continue
+            row_copy = _copy(row)
+            row_copy["latitude"] = float(lat)
+            row_copy["longitude"] = float(lng)
+            row_copy["provider_id"] = provider_id
+            row_copy["provider_request_id"] = str(
+                row.get("provider_request_id") or row.get("request_id") or fallback_request_id
+            ).strip()
+            row_copy["observed_at"] = str(row.get("observed_at") or fallback_observed_at).strip()
+            # The console assesses the same admin levels adoption will check.
+            admin_city, admin_district = _geocode_admin_levels(row)
+            row_copy["admin_city"], row_copy["admin_district"] = admin_city, admin_district
+            valid_rows.append(row_copy)
+            # Adoption only accepts results this service issued, and reads their
+            # quality facts from here instead of trusting the browser's copy.
+            row_confidence = row.get("confidence")
+            issued_key = _geocode_result_key(
+                tenant_id=self._tenant_id or "tenant-a",
+                address=trimmed,
+                provider=provider_id,
+                provider_request_id=row_copy["provider_request_id"],
+                latitude=row_copy["latitude"],
+                longitude=row_copy["longitude"],
+            )
+            self._save_idempotency(
+                "geocode_search_result",
+                issued_key,
+                {
+                    "precision": str(row.get("precision") or row.get("geocode_precision") or "").strip(),
+                    "confidence": (
+                        float(row_confidence)
+                        if isinstance(row_confidence, (int, float))
+                        and not isinstance(row_confidence, bool)
+                        and math.isfinite(row_confidence)
+                        else None
+                    ),
+                    "observedAt": row_copy["observed_at"],
+                    "adminCity": admin_city,
+                    "adminDistrict": admin_district,
+                    "formattedAddress": str(row.get("formatted_address") or "").strip(),
+                    "searchCorrelationId": corr_id,
+                },
+                actor_subject_id=actor_name,
+                request_sha256=issued_key,
+            )
+
+        self._audit(
+            action="geocode.search",
+            target_id=corr_id,
+            actor_role_id=actor_role_id,
+            actor_name=actor_name,
+            correlation_id=corr_id,
+            metadata={
+                "addressRaw": trimmed,
+                "billingGuard": "address_not_saved",
+                "resultCount": len(valid_rows),
+                "rejectedRowCount": rejected_count,
+                "tenantId": self._tenant_id,
+            },
+        )
+        return {
+            "results": valid_rows,
+            "rejectedRowCount": rejected_count,
+            "request_id": fallback_request_id,
+            "observed_at": fallback_observed_at,
+            "correlationId": corr_id,
+        }
+
+    @_atomic_intake_submission
+    def adopt_geocode(
+        self,
+        *,
+        action: str,
+        address_raw: str,
+        heat_zone_id: str | None = None,
+        candidate_id: str | None = None,
+        selected: dict[str, Any] | None = None,
+        flags: list[str] | None = None,
+        requirement: str = "auto_selectable",
+        review_reason: str | None = None,
+        review_acknowledged: bool = False,
+        risk_summary: str = "",
+        actor_role_id: str,
+        actor_name: str | None,
+        idempotency_key: str | None,
+        correlation_id: str | None,
+        expected_version: int | None = None,
+    ) -> dict[str, Any]:
+        if actor_role_id not in _GEOCODE_ADOPT_ROLES:
+            raise PermissionError(f"role {actor_role_id!r} is not allowed to adopt geocode coordinates")
+        actor_name = self._require_actor(actor_name, actor_role_id)
+
+        if action not in {"candidate_selected", "low_confidence_override", "search_rejected"}:
+            raise NetworkListingPolicyError(f"INVALID_GEOCODE_ACTION: {action!r}")
+
+        trimmed_address = (address_raw or "").strip()
+        if not trimmed_address:
+            raise NetworkListingPolicyError("GEOCODE_ADDRESS_REQUIRED")
+
+        norm_flags = [str(f).strip() for f in (flags or []) if str(f).strip()]
+        trimmed_reason = (review_reason or "").strip()
+        trimmed_risk = (risk_summary or "").strip()
+        trimmed_zone = (heat_zone_id or "").strip() or None
+        trimmed_candidate_id = (candidate_id or "").strip() or None
+
+        # The fingerprint names the adoption, not the attempt: a browser retry
+        # rebuilds its audit timestamps, and the service never stores the
+        # caller's observedAt (it reads the issued search result instead).
+        fingerprint = {
+            "action": action,
+            "addressRaw": trimmed_address,
+            "heatZoneId": trimmed_zone,
+            "candidateId": trimmed_candidate_id,
+            "selected": (
+                {key: value for key, value in selected.items() if key != "observedAt"}
+                if isinstance(selected, dict)
+                else selected
+            ),
+            "flags": norm_flags,
+            "requirement": requirement,
+            "reviewReason": trimmed_reason or None,
+            "reviewAcknowledged": bool(review_acknowledged),
+            "riskSummary": trimmed_risk,
+            "expectedVersion": expected_version,
+        }
+        write = self._prepare_write(
+            "adopt_geocode", idempotency_key, actor_name, fingerprint, correlation_id
+        )
+        if write.replayed_response is not None:
+            return {**write.replayed_response, "replayed": True}
+
+        occurred_at = _now()
+        corr_id = (correlation_id or "").strip() or f"corr-geocode-{uuid.uuid4().hex[:12]}"
+
+        if action == "search_rejected":
+            if selected is not None:
+                raise NetworkListingPolicyError("GEOCODE_REJECTION_CANNOT_CARRY_COORDINATES")
+            if len(trimmed_reason) < _GEOCODE_MIN_REVIEW_REASON_LENGTH:
+                raise NetworkListingPolicyError(
+                    f"GEOCODE_REVIEW_REQUIRED: rejection reason must be at least {_GEOCODE_MIN_REVIEW_REASON_LENGTH} characters"
+                )
+            receipt = {
+                "action": "search_rejected",
+                "addressRaw": trimmed_address,
+                "formattedAddress": "",
+                "provider": "",
+                "providerRequestId": "",
+                "precision": "",
+                "confidence": None,
+                "observedAt": occurred_at,
+                "adoptedAt": occurred_at,
+                "adoptedBy": actor_name,
+                "actorRoleId": actor_role_id,
+                "flags": norm_flags,
+                "requirement": "explicit_review_required",
+                "reviewReason": trimmed_reason,
+                "reviewAcknowledged": True,
+                "riskSummary": trimmed_risk,
+                "correlationId": corr_id,
+                "version": 0,
+                "manualOverride": False,
+            }
+            audit = self._audit(
+                action="geocode.search_rejected",
+                target_id=trimmed_candidate_id or trimmed_zone or corr_id,
+                actor_role_id=actor_role_id,
+                actor_name=actor_name,
+                correlation_id=corr_id,
+                metadata={"addressRaw": trimmed_address, "reason": trimmed_reason},
+            )
+            result = {
+                "status": "rejected",
+                "created": False,
+                "candidate": None,
+                "listing": None,
+                "geocodeReceipt": receipt,
+                "version": 0,
+                "auditEvent": audit,
+                "correlationId": corr_id,
+                "replayed": False,
+            }
+            self._save_write(write, result)
+            return result
+
+        # Validate selected candidate source & coordinates (fail closed).
+        if not isinstance(selected, dict):
+            raise NetworkListingPolicyError("GEOCODE_SOURCE_REQUIRED: selected candidate payload is required")
+        lat = selected.get("latitude")
+        lng = selected.get("longitude")
+        if (
+            not isinstance(lat, (int, float))
+            or isinstance(lat, bool)
+            or not isinstance(lng, (int, float))
+            or isinstance(lng, bool)
+            or not math.isfinite(lat)
+            or not math.isfinite(lng)
+            or not (-90.0 <= float(lat) <= 90.0)
+            or not (-180.0 <= float(lng) <= 180.0)
+        ):
+            raise NetworkListingPolicyError("GEOCODE_SOURCE_REQUIRED: finite latitude and longitude are required")
+        latitude = float(lat)
+        longitude = float(lng)
+
+        provider = str(selected.get("provider") or "").strip()
+        provider_request_id = str(selected.get("providerRequestId") or "").strip()
+        if not provider or provider.lower() in _UNTRUSTED_GEOCODE_PROVIDERS:
+            raise NetworkListingPolicyError("GEOCODE_SOURCE_REQUIRED: trusted geocode provider is required")
+        if not provider_request_id:
+            raise NetworkListingPolicyError("GEOCODE_SOURCE_REQUIRED: providerRequestId is required")
+        issued = self._idempotency_cache.get((
+            "geocode_search_result",
+            _geocode_result_key(
+                tenant_id=self._tenant_id or "tenant-a",
+                address=trimmed_address,
+                provider=provider,
+                provider_request_id=provider_request_id,
+                latitude=latitude,
+                longitude=longitude,
+            ),
+        ))
+        if issued is None:
+            raise NetworkListingPolicyError(
+                "GEOCODE_SOURCE_REQUIRED: coordinates were not issued by a geocode search for this address"
+            )
+        precision = issued["precision"]
+        confidence: float | None = issued["confidence"]
+        if not precision:
+            raise NetworkListingPolicyError("GEOCODE_SOURCE_REQUIRED: geocode precision is required")
+
+        from modules.external_data.geo.pipeline import coordinates_in_market, normalize_address
+
+        # Results issued before admin levels were kept have none to compare.
+        admin_city = str(issued.get("adminCity") or "")
+        admin_district = str(issued.get("adminDistrict") or "")
+        admin_check = _geocode_admin_check(trimmed_address, admin_city, admin_district)
+        if admin_check == "mismatch" and "admin_mismatch" not in norm_flags:
+            norm_flags = [*norm_flags, "admin_mismatch"]
+        searched_admin = normalize_address(trimmed_address)
+
+        needs_review = (
+            action == "low_confidence_override"
+            or requirement == "explicit_review_required"
+            or bool(norm_flags)
+            or confidence is None
+            or confidence < _GEOCODE_LOW_CONFIDENCE_THRESHOLD
+            or precision.lower() not in _GEOCODE_PRECISE_TIERS
+            or not coordinates_in_market(latitude, longitude)
+        )
+        if needs_review:
+            if not review_acknowledged or len(trimmed_reason) < _GEOCODE_MIN_REVIEW_REASON_LENGTH or not trimmed_risk:
+                raise NetworkListingPolicyError(
+                    "GEOCODE_REVIEW_REQUIRED: explicit acknowledgement, risk summary, and review reason (>=10 chars) are required"
+                )
+
+        if not self._seed_fixtures:
+            self._load_listings()
+            self._load_candidates()
+
+        visible_tenant = self._tenant_id or "tenant-a"
+        # The provider's own text from the issued result, not the browser's copy.
+        formatted_address = str(issued.get("formattedAddress") or trimmed_address).strip()
+        observed_at = issued["observedAt"]
+        h3_res_9 = _derive_h3_res_9(latitude, longitude, selected.get("h3Index"))
+        manual_override = action == "low_confidence_override" or needs_review
+
+        from modules.listing.domain.models import (
+            CandidateSiteDraft,
+            ListingDedupKey,
+            ListingPipelineStatus,
+        )
+        from shared.domain.models import AddressLocation, CandidateSite, Listing
+
+        existing_candidate: dict[str, Any] | None = None
+        if trimmed_candidate_id is not None:
+            for item in self._state["candidates"]:
+                if item.get("id") == trimmed_candidate_id and (
+                    self._tenant_id is None
+                    or item.get("tenantId") == visible_tenant
+                    or any(
+                        lst.get("id") == item.get("listingId") and lst.get("tenantId") == visible_tenant
+                        for lst in self._state["listings"]
+                    )
+                ):
+                    existing_candidate = item
+                    break
+            if existing_candidate is None:
+                raise NetworkListingNotFound(f"candidate {trimmed_candidate_id} not found")
+            current_version = int(existing_candidate.get("geocodeVersion") or 1)
+            if expected_version is not None and current_version != expected_version:
+                raise NetworkListingConflict(
+                    f"GEOCODE_VERSION_CONFLICT: expected version {expected_version}, got {current_version}"
+                )
+            next_version = current_version + 1
+            created = False
+            target_candidate_id = trimmed_candidate_id
+            target_listing_id = str(existing_candidate.get("listingId") or "")
+            target_zone_id = trimmed_zone or str(existing_candidate.get("heatZoneId") or "")
+            existing_listing = self._listing(target_listing_id)
+            self._refuse_cut_over_write(existing_listing)
+            address_id = str(existing_listing.get("addressId") or f"ADDR-{target_listing_id}")
+            prev_addr = self._repo_address(address_id)
+            normalized_addr = _normalize_geocode_address(formatted_address)
+            addr_obj = AddressLocation(
+                address_id=address_id,
+                raw_address=trimmed_address,
+                normalized_address=normalized_addr,
+                city=admin_city or searched_admin.city,
+                district=admin_district or searched_admin.district,
+                village=getattr(prev_addr, "village", "") if prev_addr else "",
+                road=getattr(prev_addr, "road", "") if prev_addr else "",
+                latitude=latitude,
+                longitude=longitude,
+                geocode_precision=precision,
+                geocode_confidence=confidence,
+                h3_res_8=getattr(prev_addr, "h3_res_8", "") if prev_addr else "",
+                h3_res_9=h3_res_9,
+                h3_res_10=getattr(prev_addr, "h3_res_10", "") if prev_addr else "",
+                manual_override_flag=manual_override,
+                tenant_id=visible_tenant,
+                revision=next_version,
+            )
+            listing_dict = {
+                **existing_listing,
+                "address": formatted_address,
+                "latitude": latitude,
+                "longitude": longitude,
+                "geocodeConfidence": confidence,
+                "geocodePrecision": precision,
+                "h3Index": h3_res_9 or None,
+                "tenantId": visible_tenant,
+            }
+            provenance = {
+                "action": action,
+                "addressRaw": trimmed_address,
+                "formattedAddress": formatted_address,
+                "adminCity": admin_city,
+                "adminDistrict": admin_district,
+                "adminCheck": admin_check,
+                "provider": provider,
+                "providerRequestId": provider_request_id,
+                "precision": precision,
+                "confidence": confidence,
+                "observedAt": observed_at,
+                "adoptedAt": occurred_at,
+                "adoptedBy": actor_name,
+                "actorRoleId": actor_role_id,
+                "flags": norm_flags,
+                "requirement": "explicit_review_required" if needs_review else "auto_selectable",
+                "reviewReason": trimmed_reason if needs_review else None,
+                "reviewAcknowledged": bool(review_acknowledged),
+                "riskSummary": trimmed_risk,
+                "correlationId": corr_id,
+                "version": next_version,
+                "manualOverride": manual_override,
+            }
+            candidate_dict = {
+                **existing_candidate,
+                "address": formatted_address,
+                "heatZoneId": target_zone_id,
+                "latitude": latitude,
+                "longitude": longitude,
+                "geocodeConfidence": confidence,
+                "geocodePrecision": precision,
+                "geocodeVersion": next_version,
+                "h3Index": h3_res_9 or None,
+                "geocodeProvenance": provenance,
+            }
+            if self._listing_repository is not None:
+                lst_obj, _, key_obj = self._dict_to_listing(listing_dict)
+                key_obj = ListingDedupKey(
+                    source_id=lst_obj.source_id,
+                    source_listing_id=lst_obj.source_listing_id,
+                    normalized_address=addr_obj.normalized_address,
+                    rent_amount=lst_obj.rent_amount,
+                    area_ping=lst_obj.area_ping,
+                )
+                self._listing_repository.save_listing(lst_obj, addr_obj, key_obj)
+                previous = self._listing_repository.get_candidate(target_candidate_id)
+                if previous is not None:
+                    cand_obj = replace(previous, address=addr_obj, heat_zone_id=target_zone_id)
+                else:
+                    cand_obj = replace(self._dict_to_candidate(candidate_dict), address=addr_obj)
+                self._listing_repository.save_candidate(cand_obj)
+                self._save_listing_metadata(target_listing_id, {"tenantId": visible_tenant, "heatZoneId": target_zone_id})
+                self._save_candidate_metadata(target_candidate_id, {"geocodeProvenance": provenance})
+            for idx, row in enumerate(self._state["listings"]):
+                if row.get("id") == target_listing_id:
+                    self._state["listings"][idx] = listing_dict
+                    break
+            for idx, row in enumerate(self._state["candidates"]):
+                if row.get("id") == target_candidate_id:
+                    self._state["candidates"][idx] = candidate_dict
+                    break
+        else:
+            if not trimmed_zone:
+                raise NetworkListingPolicyError("GEOCODE_HEAT_ZONE_REQUIRED: heatZoneId is required to create a candidate")
+            created = True
+            next_version = 1
+            suffix = uuid.uuid4().hex[:10]
+            target_listing_id = f"L-GEO-{suffix}"
+            target_candidate_id = f"CS-GEO-{suffix}"
+            address_id = f"ADDR-GEO-{suffix}"
+            target_zone_id = trimmed_zone
+            normalized_addr = _normalize_geocode_address(formatted_address)
+            addr_obj = AddressLocation(
+                address_id=address_id,
+                raw_address=trimmed_address,
+                normalized_address=normalized_addr,
+                city=admin_city or searched_admin.city,
+                district=admin_district or searched_admin.district,
+                latitude=latitude,
+                longitude=longitude,
+                geocode_precision=precision,
+                geocode_confidence=confidence,
+                h3_res_9=h3_res_9,
+                manual_override_flag=manual_override,
+                tenant_id=visible_tenant,
+                revision=next_version,
+            )
+            listing_dict = {
+                "id": target_listing_id,
+                "addressId": address_id,
+                "tenantId": visible_tenant,
+                "sourceId": provider,
+                "sourceListingId": provider_request_id,
+                "heatZoneId": target_zone_id,
+                "address": formatted_address,
+                "status": "candidate",
+                "rentPerMonth": 0.0,
+                "areaPing": 0.0,
+                "floor": "",
+                "frontageMeters": None,
+                "listingConfidence": None,
+                "listingConfidenceProvenance": None,
+                "geocodeConfidence": confidence,
+                "geocodePrecision": precision,
+                "latitude": latitude,
+                "longitude": longitude,
+                "h3Index": h3_res_9 or None,
+                "hardRuleFailures": None,
+                "candidateId": target_candidate_id,
+                "convertedAt": occurred_at,
+                "sourceEvidence": [f"EV-{target_listing_id}-geocode"],
+                "firstSeenAt": observed_at,
+            }
+            provenance = {
+                "action": action,
+                "addressRaw": trimmed_address,
+                "formattedAddress": formatted_address,
+                "adminCity": admin_city,
+                "adminDistrict": admin_district,
+                "adminCheck": admin_check,
+                "provider": provider,
+                "providerRequestId": provider_request_id,
+                "precision": precision,
+                "confidence": confidence,
+                "observedAt": observed_at,
+                "adoptedAt": occurred_at,
+                "adoptedBy": actor_name,
+                "actorRoleId": actor_role_id,
+                "flags": norm_flags,
+                "requirement": "explicit_review_required" if needs_review else "auto_selectable",
+                "reviewReason": trimmed_reason if needs_review else None,
+                "reviewAcknowledged": bool(review_acknowledged),
+                "riskSummary": trimmed_risk,
+                "correlationId": corr_id,
+                "version": next_version,
+                "manualOverride": manual_override,
+            }
+            unmeasured_flags = ["HARD_RULE_UNMEASURED", "RENT_UNMEASURED", "AREA_UNMEASURED"]
+            candidate_dict = {
+                "id": target_candidate_id,
+                "tenantId": visible_tenant,
+                "listingId": target_listing_id,
+                "heatZoneId": target_zone_id,
+                "title": formatted_address,
+                "address": formatted_address,
+                "status": "missingdata",
+                "score": None,
+                "recommendation": None,
+                "modelVersion": None,
+                "datasetSnapshotId": None,
+                "reviewId": None,
+                "missingData": list(unmeasured_flags),
+                "feasibilityFlags": list(unmeasured_flags),
+                "latitude": latitude,
+                "longitude": longitude,
+                "geocodeConfidence": confidence,
+                "geocodePrecision": precision,
+                "geocodeVersion": next_version,
+                "h3Index": h3_res_9 or None,
+                "geocodeProvenance": provenance,
+            }
+            if self._listing_repository is not None:
+                lst_obj = Listing(
+                    listing_id=target_listing_id,
+                    source_listing_id=provider_request_id,
+                    source_id=provider,
+                    address_id=address_id,
+                    listing_status="candidate",
+                    rent_amount=0.0,
+                    area_ping=0.0,
+                    floor="",
+                    frontage_m=0.0,
+                    confidence=None,
+                    snapshot_id="",
+                    tenant_id=visible_tenant,
+                )
+                key_obj = ListingDedupKey(
+                    source_id=provider,
+                    source_listing_id=provider_request_id,
+                    normalized_address=normalized_addr,
+                    rent_amount=0.0,
+                    area_ping=0.0,
+                )
+                self._listing_repository.save_listing(lst_obj, addr_obj, key_obj)
+                cand_site = CandidateSite(
+                    candidate_site_id=target_candidate_id,
+                    listing_id=target_listing_id,
+                    address_id=address_id,
+                    target_format_code="",
+                    site_status="missingdata",
+                )
+                cand_obj = CandidateSiteDraft(
+                    listing=lst_obj,
+                    address=addr_obj,
+                    candidate_site=cand_site,
+                    feasibility_flags=tuple(unmeasured_flags),
+                    heat_zone_id=target_zone_id,
+                    listing_source=provider,
+                    status=ListingPipelineStatus.CANDIDATE,
+                    score=None,
+                    recommendation=None,
+                    model_version=None,
+                    dataset_snapshot_id=None,
+                    review_id=None,
+                )
+                self._listing_repository.save_candidate(cand_obj)
+                self._save_listing_metadata(
+                    target_listing_id,
+                    {
+                        "tenantId": visible_tenant,
+                        "status": "candidate",
+                        "heatZoneId": target_zone_id,
+                        "frontageMeters": None,
+                        "hardRuleFailures": None,
+                        "candidateId": target_candidate_id,
+                        "convertedAt": occurred_at,
+                        "sourceEvidence": [f"EV-{target_listing_id}-geocode"],
+                        "firstSeenAt": observed_at,
+                    },
+                    initialize_scope=True,
+                )
+                self._save_candidate_metadata(
+                    target_candidate_id,
+                    {
+                        "title": formatted_address,
+                        "score": None,
+                        "recommendation": None,
+                        "modelVersion": None,
+                        "datasetSnapshotId": None,
+                        "missingData": list(unmeasured_flags),
+                        "reviewId": None,
+                        "geocodeProvenance": provenance,
+                    },
+                )
+            self._state["listings"].append(listing_dict)
+            self._state["candidates"].append(candidate_dict)
+
+        audit = self._audit(
+            action="geocode.adopt",
+            target_id=target_candidate_id,
+            actor_role_id=actor_role_id,
+            actor_name=actor_name,
+            correlation_id=corr_id,
+            metadata={
+                "listingId": target_listing_id,
+                "heatZoneId": target_zone_id,
+                "provider": provider,
+                "providerRequestId": provider_request_id,
+                "precision": precision,
+                "confidence": confidence,
+                "version": next_version,
+                "created": created,
+                "manualOverride": manual_override,
+            },
+        )
+        result = {
+            "status": "adopted",
+            "created": created,
+            "candidate": _copy(candidate_dict),
+            "listing": _copy(listing_dict),
+            "geocodeReceipt": _copy(provenance),
+            "version": next_version,
+            "auditEvent": audit,
+            "correlationId": corr_id,
+            "replayed": False,
+        }
+        self._save_write(write, result)
+        return result
+
     def _action_listing(self, listing_id: str) -> dict[str, Any]:
         records = self._state.get("listings")
         if not isinstance(records, list) or any(not isinstance(row, dict) for row in records):
@@ -1419,6 +2443,7 @@ class NetworkListingService:
         if authorize_existing is None and not self._seed_fixtures:
             raise NetworkListingPolicyError("LISTING_SCOPE_CONTEXT_REQUIRED")
         if authorize_existing is not None:
+            self._lock_cut_over_policy(records[0])
             for record in records:
                 authorize_existing(_copy(record))
 
@@ -1560,6 +2585,8 @@ class NetworkListingService:
         if write.replayed_response is not None:
             return write.replayed_response
 
+        self._refuse_cut_over_write(source, target)
+
         # Same-key replay has already returned its receipt; a new request
         # preserves the established terminal explanation without another write.
         merged_into = source.get("mergedIntoId")
@@ -1681,6 +2708,7 @@ class NetworkListingService:
         if write.replayed_response is not None:
             return write.replayed_response
 
+        self._refuse_cut_over_write(listing)
         self._check_listing_revision(listing, if_match)
         self._guard_listing_retention(listing)
         before_status = listing.get("status")
@@ -1784,6 +2812,143 @@ class NetworkListingService:
                 return _copy(intake)
         raise NetworkListingNotFound(f"assisted intake record {intake_id} not found")
 
+    def read_intakes(self, intake_id: str | None = None, *, selected_heat_zone_id: str | None = None,
+                     tenant_id: str | None = None) -> tuple[list[dict[str, Any]], Callable[..., dict[str, RetryState]]]:
+        """One case or the list, with ``retry_availability`` of the same read.
+
+        The live composition loads the whole tenant for every call to this
+        service. A reader that needs both would otherwise load it twice.
+        """
+        rows = ([self.get_intake(intake_id)] if intake_id is not None
+                else self.list_intakes(selected_heat_zone_id, tenant_id=tenant_id))
+        return rows, self.retry_availability
+
+    @staticmethod
+    def _linked_job(intake: dict[str, Any], tenant_id: str, read_job: Callable[[str], Any]) -> Any:
+        """The recorded job of a case, refused unless the job names the same case and tenant."""
+        job = read_job(intake["jobId"])
+        if (job is None or job.payload.get("tenant_id") != tenant_id
+                or job.payload.get("intake_id") != intake["id"]):
+            raise NetworkListingPolicyError("INTAKE_JOB_BINDING_REQUIRED")
+        return job
+
+    def _retryable_job(self, intake: dict[str, Any], tenant_id: str, job_queue: Any,
+                       read_job: Callable[[str], Any] | None = None) -> Any | None:
+        """The one rule for which case ``retry_intake`` takes; every refusal is raised.
+
+        Returns the job to replay, or None for a case that has none and is
+        processed again in place. It writes nothing and takes no lock, so
+        ``retry_availability`` asks the same question for the readers, with
+        ``read_job`` answering from the jobs it has already read together.
+        """
+        prepare_async = getattr(self._intakes, "prepare_async_submission", None)
+        intake_id = intake["id"]
+        # A worker stopped by the cutover leaves the case in its last stage. Only
+        # its durable job, checked below, can then tell a dead case from a running one.
+        unfinished = (prepare_async is not None and bool(intake.get("jobId"))
+                      and intake["stage"] in _UNFINISHED_JOB_STAGES)
+        if not unfinished and intake["stage"] not in {"FAILED", "READY", "NEEDS_REVIEW", "AWAITING_ASSISTED_ENTRY"}:
+            raise NetworkListingConflict(f"intake {intake_id} is in stage {intake['stage']} and cannot be retried")
+
+        if prepare_async is None:
+            if job_queue is None or not intake.get("idempotencyKey"):
+                return None
+            return job_queue.get_by_idempotency_key(intake["idempotencyKey"])
+        if intake.get("jobId"):
+            from shared.jobs.queue import JobStatus
+
+            prepare_async(job_queue)
+            job = self._linked_job(intake, tenant_id, read_job or job_queue.get)
+            if job.status != JobStatus.FAILED and (unfinished or job.status != JobStatus.PARTIAL):
+                raise NetworkListingConflict("INTAKE_JOB_NOT_RETRYABLE")
+            if (intake.get("failure") or {}).get("retryable") is False:
+                raise NetworkListingConflict("INTAKE_FAILURE_NOT_RETRYABLE")
+            return job
+
+        from modules.external_data.application.assisted_intake import resolve_source_policy
+
+        if resolve_source_policy(intake["originalUrl"]).policy == "APPROVED_RETRIEVAL":
+            from modules.listing.application.intake_workflow_bootstrap import (
+                IntakeWorkflowUnavailable,
+            )
+
+            raise IntakeWorkflowUnavailable("Canonical retry requires its linked durable retrieval job")
+        return None
+
+    def _read_linked_jobs(self, intakes: list[dict[str, Any]], job_queue: Any) -> Callable[[str], Any]:
+        """Read every linked job together; the returned reader decodes one, or raises what stopped the read."""
+        self._intakes.prepare_async_submission(job_queue)
+        job_ids = sorted({intake["jobId"] for intake in intakes if intake.get("jobId")})
+        rows: dict[str, Any] = {}
+        for start in range(0, len(job_ids), _JOB_READ_BATCH):
+            batch = job_ids[start:start + _JOB_READ_BATCH]
+            marks = ", ".join("?" * len(batch))  # Only placeholders; every value is bound.
+            rows.update((row["job_id"], row) for row in job_queue._engine.query(
+                f"SELECT * FROM durable_jobs WHERE job_id IN ({marks})", tuple(batch)))  # nosec B608
+        return lambda job_id: job_queue._row_to_record(rows[job_id]) if job_id in rows else None
+
+    def retry_availability(self, intakes: list[dict[str, Any]], *, tenant_id: str,
+                           job_queue: Any | None = None) -> dict[str, RetryState]:
+        """Say for each given case whether ``retry_intake`` would take it now.
+
+        The rows are those of ``read_intakes``, as stored and not masked. The
+        answer joins the job rule and the source's cutover, the two refusals
+        that depend on the case. A case without a durable job is never offered,
+        and None means its job or the cutover flag could not be read. All jobs
+        are read together and each source is decided once, so the number of
+        reads does not follow the number of cases. Outside a transaction the
+        flag is read without a lock: this never waits for a flag change, and
+        the command decides again under the lock.
+        """
+        from modules.listing.application.intake_workflow_bootstrap import IntakeWorkflowUnavailable
+        from shared.jobs.queue import JobStatus
+
+        if getattr(self._intakes, "prepare_async_submission", None) is None:
+            return {intake["id"]: RetryState(False, _recorded_failure(intake)) for intake in intakes}
+        try:
+            read_job = self._read_linked_jobs(intakes, job_queue)
+        except Exception as exc:
+            unread = exc
+
+            def read_job(_: str) -> Any:
+                raise unread
+        stopped: dict[Any, bool | None] = {}
+
+        def source_stopped(source_id: Any) -> bool | None:
+            if source_id not in stopped:
+                try:
+                    stopped[source_id] = self._cut_over({"sourceId": source_id})
+                except NetworkListingWriteUnavailable:
+                    _LOGGER.exception("retry availability is unknown: the cutover flag could not be read")
+                    stopped[source_id] = None
+            return stopped[source_id]
+
+        states: dict[str, RetryState] = {}
+        for intake in intakes:
+            available: bool | None
+            failed: bool | None = _recorded_failure(intake)
+            try:
+                if intake.get("jobId"):
+                    # Rows settled before ``accept_parsed_fields`` may still hold the earlier failure.
+                    status = self._linked_job(intake, tenant_id, read_job).status
+                    failed = status == JobStatus.FAILED or (failed and status != JobStatus.SUCCEEDED)
+            except NetworkListingPolicyError:
+                pass  # Another case's job says nothing about this one.
+            except Exception:
+                failed = None
+            try:
+                available = self._retryable_job(intake, tenant_id, job_queue, read_job) is not None
+            except (NetworkListingConflict, NetworkListingPolicyError, IntakeWorkflowUnavailable):
+                available = False
+            except Exception:
+                _LOGGER.exception("retry availability is unknown (intake_id=%s)", intake["id"])
+                available = None
+            if available:
+                moved = source_stopped(intake.get("sourceId"))
+                available = None if moved is None else not moved
+            states[intake["id"]] = RetryState(available, failed)
+        return states
+
     @_atomic_intake_submission
     def correct_intake(
         self,
@@ -1822,6 +2987,7 @@ class NetworkListingService:
         )
 
         intake = self._listing_intake(intake_id)
+        self._refuse_cut_over_write(intake)
 
         from modules.external_data.application.assisted_intake import (
             IDENTITY_FIELDS,
@@ -1984,6 +3150,9 @@ class NetworkListingService:
             # Crash replay / idempotency: reuse the existing intake without destructive
             # upsert, preserving any operator corrections and current stage.
             return _copy(existing)
+
+        # A new row has no stored record yet; the server-owned caller names its source.
+        self._refuse_cut_over_write({"sourceId": source_id})
 
         def _resolve_scope(camel_key: str, snake_key: str) -> Any:
             has_camel = camel_key in row and row[camel_key] is not None
@@ -2173,6 +3342,8 @@ class NetworkListingService:
                                     request_value, correlation_id)
         if write.replayed_response is not None:
             return write.replayed_response
+        # A revise/duplicate decision also writes its target Listing.
+        self._refuse_cut_over_write(intake, *targets)
         if not (self._seed_fixtures and if_match is None):
             if if_match is None:
                 raise NetworkListingPreconditionRequired("PRECONDITION_REQUIRED")
@@ -2407,6 +3578,28 @@ class NetworkListingService:
         self._save_write(write, intake)
         return _copy(intake)
 
+    @staticmethod
+    def accept_parsed_fields(intake: dict[str, Any], parsed: dict[str, dict[str, Any]]) -> dict[str, Any]:
+        """Take a new parse of the source into a case and return the values to check and match.
+
+        The synchronous retry and the durable worker both apply this rule. A
+        person's correction and its reason outlast the new parse, also for a
+        field the source no longer has. The recorded failure was a retrieval
+        that has now succeeded, so it goes too. Nothing is saved here: a caller
+        whose matching fails keeps the stored failure.
+        """
+        from modules.external_data.application.assisted_intake import effective_fields
+
+        fields = dict(parsed)
+        for key, cell in (intake.get("parsedFields") or {}).items():
+            if cell.get("correctedValue") is not None:
+                source = parsed.get(key) or {**cell, "sourceValue": None, "normalizedValue": None}
+                fields[key] = {**source, "correctedValue": cell["correctedValue"],
+                               "correctionReason": cell.get("correctionReason")}
+        intake["parsedFields"] = fields
+        intake.pop("failure", None)
+        return effective_fields(fields)
+
     @_atomic_intake_submission
     def retry_intake(
         self,
@@ -2427,29 +3620,11 @@ class NetworkListingService:
         if write.replayed_response is not None:
             return write.replayed_response
         intake = self._listing_intake(intake_id)
-        if intake["stage"] not in {"FAILED", "READY", "NEEDS_REVIEW", "AWAITING_ASSISTED_ENTRY"}:
-            raise NetworkListingConflict(f"intake {intake_id} is in stage {intake['stage']} and cannot be retried")
-
-        prepare_async = getattr(self._intakes, "prepare_async_submission", None)
-        job = None
-        if prepare_async is not None and intake.get("jobId"):
-            prepare_async(job_queue)
-            job = job_queue.get(intake["jobId"])
-            if (job is None or job.payload.get("tenant_id") != tenant_id
-                    or job.payload.get("intake_id") != intake_id):
-                raise NetworkListingPolicyError("INTAKE_JOB_BINDING_REQUIRED")
-        elif prepare_async is None and job_queue is not None and intake.get("idempotencyKey"):
-            job = job_queue.get_by_idempotency_key(intake["idempotencyKey"])
+        self._refuse_cut_over_write(intake)
+        job = self._retryable_job(intake, tenant_id, job_queue)
         if job is not None:
-            if prepare_async is not None:
-                from shared.jobs.queue import JobStatus
-
-                if job.status not in {JobStatus.FAILED, JobStatus.PARTIAL}:
-                    raise NetworkListingConflict("INTAKE_JOB_NOT_RETRYABLE")
-                if (intake.get("failure") or {}).get("retryable") is False:
-                    raise NetworkListingConflict("INTAKE_FAILURE_NOT_RETRYABLE")
             intake["stage"] = "SUBMITTED"
-            if prepare_async is not None:
+            if getattr(self._intakes, "prepare_async_submission", None) is not None:
                 job_queue.replay(job.job_id, expected_version=job.version, fence_token=job.fence_token)
             else:
                 job_queue.replay(job.job_id)
@@ -2477,7 +3652,6 @@ class NetworkListingService:
         from modules.external_data.application.assisted_intake import (
             RetrievalFailure,
             content_fingerprint,
-            effective_fields,
             match_listing,
             parse_snapshot,
             resolve_source_policy,
@@ -2485,12 +3659,6 @@ class NetworkListingService:
         from modules.external_data.security import redact_sensitive_snapshot
 
         policy = resolve_source_policy(intake["originalUrl"])
-        if prepare_async is not None and policy.policy == "APPROVED_RETRIEVAL":
-            from modules.listing.application.intake_workflow_bootstrap import (
-                IntakeWorkflowUnavailable,
-            )
-
-            raise IntakeWorkflowUnavailable("Canonical retry requires its linked durable retrieval job")
         if policy.quarantines or policy.policy in {"POLICY_UNKNOWN", "SOURCE_BLOCKED"}:
             intake["stage"] = "QUARANTINED"
             intake["matchResult"] = {
@@ -2595,19 +3763,7 @@ class NetworkListingService:
             intake["snapshotId"] = retrieval.snapshot_id
             intake["capturedAt"] = retrieval.captured_at
 
-            preserved_corrections = {
-                k: (v.get("correctedValue"), v.get("correctionReason"))
-                for k, v in intake["parsedFields"].items()
-                if v.get("correctedValue") is not None
-            }
-
-            intake["parsedFields"] = parse_snapshot(retrieval)
-            for k, (c_val, c_reason) in preserved_corrections.items():
-                if k in intake["parsedFields"]:
-                    intake["parsedFields"][k]["correctedValue"] = c_val
-                    intake["parsedFields"][k]["correctionReason"] = c_reason
-
-            effective_vals = effective_fields(intake["parsedFields"])
+            effective_vals = self.accept_parsed_fields(intake, parse_snapshot(retrieval))
 
             if not missing_assisted_entry_fields(effective_vals):
                 intake["stage"] = "MATCHING"
@@ -2712,6 +3868,8 @@ class NetworkListingService:
             return None
 
     def save_intake(self, intake: dict[str, Any]) -> None:
+        # The stored row, not the caller's working copy, names the source.
+        self.refuse_cut_over_intake(intake["id"])
         self._save_intake(intake)
 
     @_atomic_intake_submission
@@ -2757,6 +3915,7 @@ class NetworkListingService:
         )
 
         intake = self._listing_intake(intake_id)
+        self._refuse_cut_over_write(intake)
         target_listing_id = intake["matchResult"].get("targetListingId")
         if not target_listing_id:
             raise NetworkListingConflict("intake must be resolved to a listing before promotion")
@@ -2891,6 +4050,76 @@ class NetworkListingService:
             if listing.get("id") == listing_id:
                 return listing
         raise NetworkListingNotFound(f"listing {listing_id} not found")
+
+    def _listing_photos(self, principal: Principal, listing_id: str) -> tuple[ListingPhotoReadModel, str]:
+        listing = self._listing(listing_id)
+        tenant_id = str(listing.get("tenantId") or self._tenant_id or "")
+        if principal.tenant_id != tenant_id or (self._tenant_id and tenant_id != self._tenant_id):
+            # Another tenant's listing is reported exactly like a missing one.
+            raise NetworkListingNotFound(f"listing {listing_id} not found")
+        native = getattr(self._listing_repository, "native_listing_history", None)
+        return ListingPhotoReadModel(PersistedListingRecords(
+            tenant_id, listing_id,
+            native=(lambda: native(listing_id)) if native is not None else (lambda: None),
+            intakes=self._state.get("assistedIntakes") or [],
+            # The audit list is kept newest first.
+            audit_events=list(reversed(self._state.get("auditEvents") or [])),
+        )), tenant_id
+
+    def listing_history(self, *, principal: Principal, listing_id: str) -> dict[str, Any]:
+        """Read one listing's photo status and published value history."""
+        model, tenant_id = self._listing_photos(principal, listing_id)
+        try:
+            history = model.history(principal, tenant_id, listing_id)
+            return {
+                "tenantId": tenant_id,
+                "listingId": listing_id,
+                "photos": {
+                    "current": model.current(principal, tenant_id, listing_id).to_dict(),
+                    "history": [state.to_dict() for state in history],
+                },
+                "versions": [row.to_dict() for row in model.versions(principal, tenant_id, listing_id)],
+            }
+        except ListingPhotoAccessDenied as exc:
+            raise NetworkListingNotFound(f"listing {listing_id} not found") from exc
+        except ValueError as exc:
+            raise NetworkListingVersionUnavailable("LISTING_HISTORY_UNAVAILABLE") from exc
+
+    def listing_photo_content(
+        self, *, principal: Principal, listing_id: str, content_sha256: str,
+    ) -> dict[str, Any]:
+        """Read back one currently usable photo from the tenant's object store.
+
+        Rejected, invalidated and superseded photos are not served. The object
+        store enforces the tenant prefix and residency of the recorded URI.
+        """
+        model, tenant_id = self._listing_photos(principal, listing_id)
+        try:
+            current = model.current(principal, tenant_id, listing_id)
+        except ListingPhotoAccessDenied as exc:
+            raise NetworkListingNotFound(f"listing {listing_id} not found") from exc
+        except ValueError as exc:
+            raise NetworkListingVersionUnavailable("LISTING_HISTORY_UNAVAILABLE") from exc
+        photo = next((item for item in current.photos if item.content_sha256 == content_sha256), None)
+        if photo is None:
+            raise NetworkListingNotFound("LISTING_PHOTO_NOT_FOUND")
+        store = self._get_snapshot_service().object_store
+        try:
+            head = store.head_object(tenant_id, photo.object_uri)
+            if not 0 < int(head["size"]) <= LISTING_PHOTO_MAX_BYTES:
+                raise NetworkListingPhotoUnavailable("LISTING_PHOTO_SIZE_UNSUPPORTED")
+            content = store.download_object(tenant_id, photo.object_uri, generation=head["generation"])
+        except (FileNotFoundError, ValueError) as exc:
+            # Missing, malformed, or outside this tenant's prefix/residency.
+            raise NetworkListingNotFound("LISTING_PHOTO_NOT_FOUND") from exc
+        except OSError as exc:
+            raise NetworkListingPhotoUnavailable("LISTING_PHOTO_STORE_UNAVAILABLE") from exc
+        if hashlib.sha256(content).hexdigest() != content_sha256:
+            raise NetworkListingPhotoUnavailable("LISTING_PHOTO_CONTENT_MISMATCH")
+        media_type = _image_media_type(content)
+        if media_type is None:
+            raise NetworkListingPhotoUnavailable("LISTING_PHOTO_TYPE_UNSUPPORTED")
+        return {"data": content, "mediaType": media_type, "sha256": content_sha256}
 
     def _candidate_for_listing(self, listing_id: str) -> dict[str, Any] | None:
         return next(
@@ -3046,6 +4275,56 @@ class NetworkListingService:
                 "summary": "Reasoned review is available after scoring gate." if candidate_created else "No candidate review packet yet.",
             },
         ]
+
+
+def search_geocode(
+    service: Any,
+    *,
+    address: str,
+    actor_role_id: str,
+    actor_name: str | None,
+    correlation_id: str | None,
+    geocode_provider: Callable[[str, str], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Admit, look up, then record one address search.
+
+    ``service`` is a ``NetworkListingService`` or the tenant proxy of the live
+    resolver. The proxy locks the tenant for each method call, so the billable
+    HTTP lookup sits between two calls: no tenant lock or database transaction
+    is held while the provider answers.
+    """
+    actor = {"actor_role_id": actor_role_id, "actor_name": actor_name}
+    admitted = service.admit_geocode_search(address=address, **actor)
+    trimmed = admitted["address"]
+    corr_id = (correlation_id or "").strip() or f"corr-geocode-{uuid.uuid4().hex[:12]}"
+
+    def reject(error: RuntimeError) -> RuntimeError:
+        service.record_geocode_search_rejection(
+            address=trimmed, reason=str(error), correlation_id=corr_id, **actor
+        )
+        return error
+
+    if admitted["savedRecordId"] is not None:
+        raise reject(NetworkListingPolicyError(
+            "GEOCODE_BILLING_GUARD_UNCHANGED_ADDRESS: address is unchanged after "
+            f"normalization; {admitted['savedRecordId']} already saves its coordinates (#1418)"
+        ))
+    if geocode_provider is None:
+        raise reject(NetworkListingGeocodeUnavailable(
+            "ODP-GEOCODER-UNCONFIGURED: no approved geocode provider is configured"
+        ))
+    try:
+        raw_payload = geocode_provider(trimmed, corr_id)
+    except NetworkListingGeocodeUnavailable as exc:
+        reject(exc)
+        raise
+    if not isinstance(raw_payload, dict):
+        raise reject(NetworkListingGeocodeUnavailable(
+            "ODP-GEOCODER-MALFORMED: provider returned an invalid payload"
+        ))
+    return service.record_geocode_search(
+        address=trimmed, raw_payload=raw_payload, correlation_id=corr_id, **actor
+    )
 
 
 __all__ = [

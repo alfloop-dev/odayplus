@@ -13,19 +13,29 @@ workflow text alone cannot see control flow: a ``fail()`` whose ``exit 1`` was
 deleted, or a gate that consulted a stale head, still contains every string a
 grep would look for. Running the script makes those changes fail here.
 
+The superseded-group tests evaluate the ``concurrency`` expressions checked in
+to ``ci.yml`` with the shared Actions evaluator, and drive the real merge_group
+reconciler for what a cancelled run does to an approval.
+
 Nothing in this file observes GitHub's live merge queue. Batch formation,
 accumulation-timer start points, and live candidate ejection are WP-35C live
-acceptance items and are not claimed by any test below.
+acceptance items and are not claimed by any test below. Neither is GitHub's own
+cancellation of a superseded run.
 """
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
+import re
+import shlex
 import shutil
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import pytest
 import yaml
@@ -40,6 +50,7 @@ from delivery_toolchain.governance.classify_change_review_scope import (
     classify_paths,
     load_manifest,
 )
+from tests.contract.test_runtime_release_workflow import _actions_expression
 
 ROOT = Path(__file__).resolve().parents[2]
 POLICY_PATH = ROOT / ".github/branch-protection/policy.json"
@@ -143,8 +154,17 @@ def flag(name):
     return argv[argv.index(name) + 1] if name in argv else None
 
 
+def in_order(name, default):
+    """The next answer scripted for this read; the last one repeats."""
+    with open(log_path, encoding="utf-8") as handle:
+        earlier = sum(json.loads(line) == {"call": "read", "name": name} for line in handle)
+    record({"call": "read", "name": name})
+    answers = fixture["sequences"].get(name, [default])
+    return answers[min(earlier, len(answers) - 1)]
+
+
 if argv[:1] == ["api"] and "/branches/" in argv[1]:
-    print(json.dumps(fixture["base_branch"]))
+    print(json.dumps(in_order("branch", fixture["base_branch"])))
     sys.exit(0)
 
 if argv[:1] == ["api"] and "/git/commits/" in argv[1]:
@@ -155,13 +175,13 @@ if argv[:1] == ["api"] and "/git/commits/" in argv[1]:
 
 if argv[:1] == ["api"] and argv[1].split("?")[0].endswith("/pulls"):
     sha = argv[1].split("/commits/", 1)[1].split("/", 1)[0]
-    print(json.dumps([fixture["associated_prs"].get(sha, [])]))
+    print(json.dumps([in_order("pulls:" + sha, fixture["associated_prs"].get(sha, []))]))
     sys.exit(0)
 
 if argv[:1] == ["api"] and "/pulls/" in argv[1]:
     number = argv[1].rsplit("/", 1)[-1]
     record({"call": "pr_view", "pr": number})
-    head = fixture["pr_heads"].get(number)
+    head = in_order("pr:" + number, fixture["pr_heads"].get(number))
     if head is None:
         sys.stderr.write("gh stub: no such PR: %s\n" % number)
         sys.exit(1)
@@ -196,6 +216,24 @@ sys.stderr.write("gh stub: unhandled invocation: %r\n" % (argv,))
 sys.exit(3)
 '''
 
+# The policy script reaches Python on stdin. Running it verbatim with only its
+# clock replaced keeps the waits observable without spending them.
+PYTHON_STUB = r'''#!/usr/bin/env bash
+if [ "$*" != "-I -" ]; then exec @PYTHON@ "$@"; fi
+{ cat <<'CLOCK'
+import json as _json, sys as _sys, time as _time
+_real_sleep = _time.sleep
+def _sleep(seconds):
+    # subprocess polls with short sleeps of its own; only the script's waits count.
+    if _sys._getframe(1).f_globals.get("__name__") != "__main__":
+        return _real_sleep(seconds)
+    with open(@CALLS@, "a", encoding="utf-8") as handle:
+        handle.write(_json.dumps({"call": "sleep", "seconds": seconds}) + "\n")
+_time.sleep = _sleep
+CLOCK
+cat; } | @PYTHON@ -I -
+'''
+
 
 def _run_review_gate(
     tmp_path: Path,
@@ -211,10 +249,13 @@ def _run_review_gate(
     event_name: str = "merge_group",
     omit_earlier_pr: bool = False,
     earlier_single_parent: bool = False,
+    adjust: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], list[dict[str, Any]]]:
     """Execute the review gate's real shell with a stubbed `gh`.
 
-    Returns the finished process and the ordered list of `gh` calls it made.
+    ``adjust`` edits the stub's fixture last; its ``sequences`` entry scripts
+    successive answers to one read. Returns the finished process and the ordered
+    list of `gh` calls and waits it made.
     """
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -230,7 +271,7 @@ def _run_review_gate(
     merged = event_name == "push"
     fixture = {"pr_heads": pr_heads, "statuses": statuses, "source_repo": source_repo, "source_branch": source_branch,
                "base_branch": {"name": "dev", "protected": True, "commit": {"sha": protected_tip}},
-               "commit_parents": {group_head: [queue_base, last_head]}, "associated_prs": {}}
+               "commit_parents": {group_head: [queue_base, last_head]}, "associated_prs": {}, "sequences": {}}
     for num, repo_name, branch, candidate, commit in [
         (1284, source_repo, source_branch, last_head, group_head),
         (1283, earlier_repo, earlier_branch, earlier_head, queue_base),
@@ -249,10 +290,19 @@ def _run_review_gate(
         if not earlier_single_parent:
             parents.append(earlier_head)
         fixture["commit_parents"][queue_base] = parents
+    if adjust:
+        adjust(fixture)
     fixture_path = tmp_path / "fixture.json"
     fixture_path.write_text(json.dumps(fixture), encoding="utf-8")
     calls_path = tmp_path / "calls.jsonl"
     calls_path.write_text("", encoding="utf-8")
+    python_stub = bin_dir / "python3"
+    python_stub.write_text(
+        PYTHON_STUB.replace("@PYTHON@", shlex.quote(shutil.which("python3") or "python3"))
+        .replace("@CALLS@", repr(str(calls_path))),
+        encoding="utf-8",
+    )
+    python_stub.chmod(0o755)
 
     env = dict(os.environ)
     env["PATH"] = f"{bin_dir}{os.pathsep}{env['PATH']}"
@@ -280,6 +330,7 @@ def _run_review_gate(
                GITHUB_REF_PROTECTED="true", GITHUB_SHA=group_head)
     selection = _load_yaml(FROZEN_REVIEW_POLICY_PATH)["jobs"]["select"]["steps"][0]["run"]
     selected = subprocess.run(["bash", "-c", selection], env=env, cwd=tmp_path, capture_output=True, text=True)
+    print(selected.stdout, selected.stderr)  # Shown by pytest when a case fails.
     values = dict(line.split("=", 1) for line in outputs.read_text().splitlines()) if selected.returncode == 0 else {}
     env.update(PR_NUMBER=values.get("pr_number", ""), PR_HEAD=values.get("pr_head", ""))
 
@@ -374,7 +425,7 @@ def test_scenario_2_solo_pr_bounded_wait_timeout() -> None:
     assert 0 < wait_minutes <= 360, "Wait minutes must be bounded and positive"
 
     timeout_minutes = dev_queue.get("check_response_timeout_minutes")
-    assert timeout_minutes == 90
+    assert timeout_minutes == 180
     assert wait_minutes < timeout_minutes, "Wait ceiling must be well within check timeout"
     product_db_timeout = _load_yaml(CI_WORKFLOW_PATH)["jobs"]["product-db"]["timeout-minutes"]
     assert timeout_minutes > product_db_timeout, "Allow the database job to finish and report"
@@ -575,6 +626,152 @@ def test_protected_dev_push_refuses_unattributed_single_parent(tmp_path: Path) -
     assert (tmp_path / "outputs").read_text() == ""
 
 
+# ----------------------------------------------------------------------------
+# A group ahead merges while this group's range is being read
+#
+# Seen on 2026-12-26 in run 51874284381: PR #2158 merged at 01:02:09 while the
+# walk for PR #2155 was under way, and the lookup matched no PR at 01:02:10.
+# ----------------------------------------------------------------------------
+
+EARLIER_HEAD = "9" * 40
+EARLIER_MERGE = "f" * 40  # Also the queued group's base commit.
+OLD_TIP = "a" * 40
+EARLIER_READ = f"pulls:{EARLIER_HEAD}"
+FROZEN_EARLIER_BRANCH = "task/ODP-SITESCORE-ATTEMPT-RETRY-CONVERGENCE-261203"
+BINDING_REFUSAL = "Cannot bind every commit to a unique PR for frozen checkout"
+
+
+def _earlier_pr(**changes: Any) -> dict[str, Any]:
+    """PR #1283 as listed once its merge is fully recorded, plus ``changes``."""
+    return {
+        "number": 1283, "state": "closed", "merged_at": "2026-12-26T01:02:09Z",
+        "merge_commit_sha": EARLIER_MERGE,
+        "base": {"repo": {"full_name": "alfloop-dev/odayplus"}, "ref": "dev"},
+        "head": {"repo": {"full_name": "alfloop-dev/odayplus"}, "ref": FROZEN_EARLIER_BRANCH, "sha": EARLIER_HEAD},
+    } | changes
+
+
+def _tip(sha: str, *, protected: bool = True) -> dict[str, Any]:
+    return {"name": "dev", "protected": protected, "commit": {"sha": sha}}
+
+
+# Every shape in which a just-merged PR can match nothing.
+UNBOUND = {
+    "closed-not-yet-merged": [_earlier_pr(merged_at=None, merge_commit_sha="7" * 40)],
+    "merged-with-old-test-merge": [_earlier_pr(merge_commit_sha="7" * 40)],
+    "not-listed": [],
+}
+
+
+def _run_race(
+    tmp_path: Path, event_name: str = "merge_group", *,
+    parents: dict[str, list[str]] | None = None, **sequences: list[Any],
+) -> tuple[subprocess.CompletedProcess[str], list[dict[str, Any]], list[int], list[str]]:
+    def adjust(fixture: dict[str, Any]) -> None:
+        fixture["sequences"] = sequences
+        fixture["commit_parents"].update(parents or {})
+
+    process, calls = _run_review_gate(
+        tmp_path, head_ref=QUEUE_REF, pr_heads={"1284": PR_HEAD_SHA},
+        statuses={PR_HEAD_SHA: [{"context": "task-review-gate", "state": "success"}]},
+        earlier_branch=FROZEN_EARLIER_BRANCH, event_name=event_name, adjust=adjust,
+    )
+    waits = [call["seconds"] for call in calls if call["call"] == "sleep"]
+    reads = [call["name"] for call in calls if call["call"] == "read"]
+    return process, calls, waits, reads
+
+
+@pytest.mark.parametrize("unbound", UNBOUND.values(), ids=UNBOUND)
+@pytest.mark.parametrize("tip_moves", [True, False], ids=["tip-moved", "tip-unchanged"])
+def test_upstream_merge_during_the_walk_is_read_again(
+    tmp_path: Path, unbound: list[dict[str, Any]], tip_moves: bool,
+) -> None:
+    process, calls, waits, reads = _run_race(tmp_path, **{
+        "branch": [_tip(OLD_TIP), _tip(EARLIER_MERGE if tip_moves else OLD_TIP)],
+        EARLIER_READ: [unbound, [_earlier_pr()]],
+    })
+
+    assert process.returncode == 0, process.stdout + process.stderr
+    assert waits == [5]
+    outputs = (tmp_path / "outputs").read_text().splitlines()
+    # The range is recomputed: once the earlier PR is in dev it is out of scope.
+    frozen_path = "" if tip_moves else ".orchestrator/test_supervisor.py"
+    assert outputs == [f"path={frozen_path}", "pr_number=1284", f"pr_head={PR_HEAD_SHA}"]
+    assert reads.count(EARLIER_READ) == (1 if tip_moves else 2)
+    # Nothing carries over from the first pass, the group's own PR included.
+    assert [reads.count(name) for name in ("pr:1284", "branch", f"pulls:{PR_HEAD_SHA}")] == [2, 2, 2]
+    assert len(_posted(calls, "success")) == 1
+
+
+@pytest.mark.parametrize("unbound", UNBOUND.values(), ids=UNBOUND)
+def test_pr_that_never_binds_is_refused_after_bounded_reads(
+    tmp_path: Path, unbound: list[dict[str, Any]],
+) -> None:
+    process, calls, waits, reads = _run_race(tmp_path, **{EARLIER_READ: [unbound]})
+
+    assert process.returncode == 1
+    assert (tmp_path / "outputs").read_text() == ""
+    assert _posted(calls, "success") == []
+    assert waits == [5, 10, 15]
+    assert reads.count("branch") == reads.count(EARLIER_READ) == 4
+    # Leaves most of the job's own timeout for the reads themselves.
+    job = _load_yaml(FROZEN_REVIEW_POLICY_PATH)["jobs"]["select"]
+    assert job["timeout-minutes"] == 3
+    assert sum(waits) <= 30
+
+
+# What must be refused on sight, whether on the first read or on a later one.
+REFUSED_ON_SIGHT: dict[str, dict[str, Any]] = {
+    "two-prs": {EARLIER_READ: [_earlier_pr(state="open"), _earlier_pr(number=1282, state="open")]},
+    "other-head": {EARLIER_READ: [_earlier_pr(head=_earlier_pr()["head"] | {"sha": OLD_HEAD_SHA})]},
+    "other-base": {EARLIER_READ: [_earlier_pr(base=_earlier_pr()["base"] | {"ref": "main"})]},
+    "unprotected-tip": {"branch": _tip(OLD_TIP, protected=False)},
+    "group-pr-head-moved": {"pr:1284": NEW_HEAD_SHA},
+}
+
+
+@pytest.mark.parametrize("after_a_reread", [False, True], ids=["first-read", "second-read"])
+@pytest.mark.parametrize("bad", REFUSED_ON_SIGHT.values(), ids=REFUSED_ON_SIGHT)
+def test_identity_mismatch_is_refused_without_reading_again(
+    tmp_path: Path, bad: dict[str, Any], after_a_reread: bool,
+) -> None:
+    good = {"branch": _tip(OLD_TIP), "pr:1284": PR_HEAD_SHA, EARLIER_READ: UNBOUND["closed-not-yet-merged"]}
+    # On the second pass everything else is in order, so only `bad` can refuse.
+    settled = good | {EARLIER_READ: [_earlier_pr()]}
+    sequences = {name: [good[name]] * after_a_reread + [(settled | bad)[name]] for name in good}
+
+    process, calls, waits, reads = _run_race(tmp_path, **sequences)
+
+    assert process.returncode == 1
+    assert (tmp_path / "outputs").read_text() == ""
+    assert _posted(calls, "success") == []
+    assert waits == [5] * after_a_reread
+    assert reads.count("pr:1284") == 1 + after_a_reread
+
+
+@pytest.mark.parametrize("parents", [
+    {GROUP_SHA: ["8" * 40, PR_HEAD_SHA]},
+    {EARLIER_MERGE: [OLD_TIP]},
+], ids=["other-queue-base", "single-parent"])
+def test_unexpected_topology_is_refused_without_reading_again(
+    tmp_path: Path, parents: dict[str, list[str]],
+) -> None:
+    process, _, waits, _ = _run_race(tmp_path, parents=parents)
+    assert process.returncode == 1
+    assert (tmp_path / "outputs").read_text() == ""
+    assert waits == []
+
+
+def test_push_still_refuses_an_unbound_pr_on_the_first_read(tmp_path: Path) -> None:
+    process, _, waits, _ = _run_race(
+        tmp_path, "push", **{f"pulls:{EARLIER_MERGE}": [UNBOUND["not-listed"], [_earlier_pr()]]},
+    )
+    assert process.returncode == 1
+    assert BINDING_REFUSAL in process.stderr
+    assert (tmp_path / "outputs").read_text() == ""
+    assert waits == []
+
+
 def test_scenario_4_changed_head_cannot_reuse_the_previous_approval(
     tmp_path: Path,
 ) -> None:
@@ -723,11 +920,18 @@ def test_scenario_6_tooling_skip_stays_bounded_to_tooling_only_changes() -> None
         "product-security",
         "product-node",
     )
-    for context in (*product_lanes, "product-e2e-gate"):
+    e2e_lanes = ("product-e2e-acceptance", "product-e2e-supplemental")
+    for context in (*product_lanes, *e2e_lanes):
         assert jobs[context].get("if") == TOOLING_SKIP_IF, (
             f"job {context} carries an unexpected condition: {jobs[context].get('if')!r}"
         )
         assert jobs[context].get("needs") == ["freeze-policy", "change-scope"]
+
+    # `product-e2e-gate` aggregates the E2E lanes. It keeps the same tooling-only
+    # skip and otherwise always runs, because a check skipped behind a failed
+    # lane would count as passing in the queue.
+    assert jobs["product-e2e-gate"].get("if") == TOOLING_SKIP_IF.replace("${{ ", "${{ always() && ")
+    assert jobs["product-e2e-gate"].get("needs") == ["freeze-policy", "change-scope", *e2e_lanes]
 
     # `product` aggregates the five parallel product lanes and always runs
     # fail-closed to verify their results.
@@ -851,3 +1055,165 @@ def test_dev_merge_queue_strict_invariants() -> None:
 
     assert dev_payload["required_status_checks"]["strict"] is False
     assert main_payload["required_status_checks"]["strict"] is True
+
+
+# ==============================================================================
+# A rebuilt group cancels its PR's older CI run, and nothing else
+# ==============================================================================
+
+_STARTS_WITH = re.compile(r"startsWith\((?P<name>[\w.]+), '(?P<prefix>[^']*)'\)")
+
+
+def _evaluate(expression: str, context: dict[str, str]) -> Any:
+    """Resolve ``startsWith`` calls, then use the shared evaluator."""
+    context = dict(context)
+
+    def resolve(match: re.Match[str]) -> str:
+        name = f"starts_with_{len(context)}"
+        value = context[match["name"]].casefold()
+        context[name] = value.startswith(match["prefix"].casefold())
+        return name
+
+    return _actions_expression(_STARTS_WITH.sub(resolve, expression), context)
+
+
+def _concurrency(event: str, run_id: str, message: str = "") -> tuple[str, bool]:
+    """(group, cancel-in-progress) the checked-in workflow gives one run."""
+    context = {
+        "github.event_name": event,
+        "github.run_id": run_id,
+        # Actions reads a field the event does not have as an empty string.
+        "github.event.merge_group.head_commit.message": message,
+    }
+    declared = _load_yaml(CI_WORKFLOW_PATH)["concurrency"]
+    template = re.fullmatch(r"([^$]*)(\$\{\{.*\}\})", declared["group"])
+    assert template, declared["group"]
+    group = template[1] + str(_evaluate(template[2], context))
+    # GitHub compares group names without case.
+    return group.casefold(), _evaluate(declared["cancel-in-progress"], context)
+
+
+def _message(number: int, branch: str = "task/ODP-A", title: str = "[ReviewBus] ODP-A 標題") -> str:
+    return f"Merge pull request #{number} from alfloop-dev/{branch}\n\n{title}"
+
+
+def test_rebuilt_group_of_the_same_pr_cancels_the_older_run() -> None:
+    older, _ = _concurrency("merge_group", "101", _message(2140))
+    newer, cancels = _concurrency("merge_group", "102", _message(2140))
+    assert newer == older
+    assert cancels is True
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        _message(2144),
+        # One number is a prefix of the other.
+        _message(21401),
+        _message(214),
+        # Same branch and title, for example a reopened PR.
+        _message(2141),
+    ],
+)
+def test_groups_of_different_prs_never_share_a_key(other: str) -> None:
+    assert (
+        _concurrency("merge_group", "101", _message(2140))[0]
+        != _concurrency("merge_group", "102", other)[0]
+    )
+
+
+@pytest.mark.parametrize("message", ["", "[ReviewBus] same title", "Merge branch 'dev'"])
+def test_group_message_that_names_no_pr_cancels_nothing(message: str) -> None:
+    first, _ = _concurrency("merge_group", "101", message)
+    second, _ = _concurrency("merge_group", "102", message)
+    assert first != second
+
+
+@pytest.mark.parametrize("event", ["push", "pull_request"])
+def test_push_and_pull_request_runs_are_never_cancelled(event: str) -> None:
+    # A push of a merge commit carries the very message a merge group had.
+    runs = [
+        _concurrency(event, "101", _message(2140)),
+        _concurrency(event, "102", _message(2140)),
+        _concurrency("merge_group", "103", _message(2140)),
+    ]
+    assert len({group for group, _ in runs}) == 3
+    assert [cancels for _, cancels in runs[:2]] == [False, False]
+
+
+def test_only_the_workflow_level_rule_can_cancel() -> None:
+    assert [name for name, job in _load_yaml(CI_WORKFLOW_PATH)["jobs"].items() if "concurrency" in job] == []
+
+
+# ----------------------------------------------------------------------------
+# What the reconciler makes of the cancelled run
+# ----------------------------------------------------------------------------
+
+
+@pytest.fixture
+def reconciler(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """The reconciler's own test case: its board, runs and GitHub stub."""
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    monkeypatch.syspath_prepend(str(ROOT / ".orchestrator"))
+    case = importlib.import_module("test_github_bus").MergeGroupReconciliationTests()
+    case.setUp()
+    return case
+
+
+def _reconcile(case: Any, runs: list[dict[str, Any]], commits: dict[str, Any]) -> list[dict[str, Any]]:
+    reconciliation = importlib.import_module("github_reconciliation")
+    with (
+        mock.patch("github_bus.gh_json", side_effect=case._gh(runs=runs, commits=commits)),
+        mock.patch("github_reconciliation.write_activity_log") as log,
+        mock.patch("status_transition.commit_canonical_task_transition", return_value=True),
+        mock.patch("github_reconciliation.runtime_ai_status.emit_task_review_status_check"),
+    ):
+        reconciliation.reconcile_merge_group_runs(
+            case.config, case.bus_state, case.status, "o/r", runs
+        )
+    return [call.args[1] for call in log.call_args_list]
+
+
+# `pending` is the state concurrency holds the new run in while the old one ends.
+@pytest.mark.parametrize("new_state", ["pending", "queued", "in_progress"])
+def test_approval_survives_when_the_newer_group_started_first(reconciler: Any, new_state: str) -> None:
+    cancelled = reconciler._failure_run(conclusion="cancelled")
+    newer = reconciler._newer_run(status=new_state)
+    commits = {reconciler.GROUP_HEAD_NEW: reconciler._group_enrolling_approved_head()}
+
+    entries = _reconcile(reconciler, [cancelled, newer], commits)
+
+    assert reconciler.task["status"] == "review_approved"
+    assert reconciler.task["approved_head"] == reconciler.APPROVED_HEAD
+    assert reconciler.status["handoffs"] == []
+    assert [(e["type"], e["reason"]) for e in entries] == [
+        ("merge_group_failure_stale", "pending_group")
+    ]
+
+
+def test_approval_survives_two_rebuilds_in_a_row(reconciler: Any) -> None:
+    middle_head = "5ca1ab1e" + "0" * 32
+    first = reconciler._failure_run(conclusion="cancelled")
+    second = reconciler._failure_run(
+        id=34003900000,
+        conclusion="cancelled",
+        head_sha=middle_head,
+        created_at="2026-09-06T01:27:00Z",
+        run_started_at="2026-09-06T01:27:00Z",
+    )
+    newest = reconciler._newer_run(status="pending")
+    enrolled = reconciler._group_enrolling_approved_head()
+    commits = {reconciler.GROUP_HEAD_NEW: enrolled, middle_head: enrolled}
+
+    entries = _reconcile(reconciler, [newest, second, first], commits)
+
+    assert reconciler.task["status"] == "review_approved"
+    assert reconciler.status["handoffs"] == []
+    assert [e["superseded_by_run_id"] for e in entries] == [newest["id"], newest["id"]]
+
+
+def test_cancelled_group_without_a_newer_one_still_returns_to_review(reconciler: Any) -> None:
+    """PR #2130 on 2026-12-25: cancelled by hand before any newer group existed."""
+    _reconcile(reconciler, [reconciler._failure_run(conclusion="cancelled")], {})
+    assert reconciler.task["status"] == "review"
+    assert len(reconciler.status["handoffs"]) == 1

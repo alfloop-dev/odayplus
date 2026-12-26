@@ -1,22 +1,37 @@
 """Request-scoped consumer of the original AVM finance/DataRoom writers.
 
-This is not an inference fallback or an attachment provider. The export is the
-actual retained, masked DataRoom JSON; it never claims to contain source files.
+This is not an inference fallback or an attachment provider. Report formats
+use the actual retained, masked DataRoom JSON, never fresh model calculations
+or invented source files.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
+import re
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict
+from datetime import UTC, datetime
 from typing import Any
+from uuid import uuid4
 
 from fastapi import HTTPException
 from fastapi.encoders import jsonable_encoder
 
+from modules.avm.application.attachments import (
+    ALLOWED_ATTACHMENT_CONTENT_TYPES,
+    ALLOWED_CHECKLIST_DOCUMENT_IDS,
+    MAX_ATTACHMENT_BYTES,
+    AVMAttachmentConflictError,
+    AVMAttachmentIntegrityError,
+    AVMAttachmentProviderUnavailable,
+    sanitize_attachment_filename,
+)
 from modules.avm.application.valuation import AVMError, AVMReviewRequiredFailure, AVMService
 from modules.avm.domain import DataRoom, NormalizedMargin, ValuationCase, ValuationReport
+from modules.opsboard.audit.application.report_provenance import classify_report_provenance
 from shared.audit.events import AuditEvent
 from shared.audit.integrity import AuditIntegrityError
 from shared.audit.policy import build_security_event
@@ -50,10 +65,11 @@ def source_hash(value: Any) -> str:
 class ScopedAVMDealRoom:
     _RECEIPTS = "avm.dealroom.command_receipts"
     _EXPORTS = "avm.dealroom.json_exports"
+    _ATTACHMENTS = "avm.dealroom.attachments"
 
     def __init__(self, *, principal, repository, stores, brands, audit_log, queue, correlation_id,
                  production_executor=None, depreciation_version_pin=None, rollback_receipt=None,
-                 force_production=False):
+                 force_production=False, attachment_provider=None):
         self.principal = principal
         self.repository = repository
         self.documents = getattr(repository, "_store", None)
@@ -61,6 +77,7 @@ class ScopedAVMDealRoom:
         self.stores, self.brands = stores, brands
         self.audit, self.queue = audit_log, queue
         self.correlation_id = correlation_id
+        self.attachment_provider = attachment_provider
         if not principal.authenticated or not principal.tenant_id:
             raise HTTPException(401, "AUTHENTICATED_ACTOR_REQUIRED")
         if (not isinstance(repository, DurableAVMRepository)
@@ -317,8 +334,18 @@ class ScopedAVMDealRoom:
                 "equipment_fair_value", "working_capital", "lease_liability", "source_snapshot_ids",
                 "comparable_multiples", "liquidity_discount", "evidence_status", "included_lenses",
                 "reserve_formula", "asking_formula", "mode"}
+            depreciation_fields = {"basis", "in_service_date", "effective_date", "elapsed_months",
+                "useful_life_months", "residual_value_ratio", "residual", "accumulated_depreciation",
+                "equipment_value_after_depreciation", "method", "version", "negative_elapsed_clamped"}
             for lens in selected["lenses"]:
-                lens["evidence"] = {key: value for key, value in lens["evidence"].items() if key in evidence_fields}
+                raw_evidence = lens["evidence"]
+                sanitized = {key: value for key, value in raw_evidence.items() if key in evidence_fields}
+                if lens.get("lens") == "asset" and isinstance(raw_evidence.get("depreciation"), dict):
+                    sanitized["depreciation"] = {
+                        key: value for key, value in raw_evidence["depreciation"].items()
+                        if key in depreciation_fields
+                    }
+                lens["evidence"] = sanitized
             if not sensitive:
                 selected["reserve_price"] = selected["asking_price"] = None
                 if selected["finance_approval"]:
@@ -343,10 +370,26 @@ class ScopedAVMDealRoom:
         for row in exports:
             artifact = retained.get(row["export_id"])
             row["artifact"] = ({"exportId": artifact["exportId"], "sha256": artifact["sha256"], "bytes": artifact["bytes"],
-                                 "filename": artifact["filename"], "mediaType": "application/json"} if artifact else None)
+                                 "filename": artifact["filename"], "mediaType": "application/json",
+                                 # What that retained file says, not today's reading of the case.
+                                 "dataProvenance": artifact.get("dataProvenance")} if artifact else None)
+        now = datetime.now(UTC)
+        attachments = [
+            self._attachment_public_view(row, now=now)
+            for row in sorted(
+                self.documents.list_by_group(self._ATTACHMENTS, case_id),
+                key=lambda item: (item.get("documentId", ""), item.get("version", 0), item.get("fileId", "")),
+            )
+            if isinstance(row, dict)
+        ]
         result = {"context": self.context(), "expectedVersion": version,
             "case": {key: value["case"][key] for key in ("case_id", "store_id", "status", "created_by", "created_at", "status_history")},
             "sourceSnapshotIds": list(case.valuation_input.source_snapshot_ids), "normalizedMargin": value["normalizedMargin"],
+            # Snapshot ids are typed by the case creator and the native case
+            # records no producer provenance, so none is passed as recorded.
+            "dataProvenance": classify_report_provenance(
+                source_snapshot_ids=case.valuation_input.source_snapshot_ids,
+                unrecorded_reason_code="AVM_SOURCE_DATA_PROVENANCE_NOT_RECORDED"),
             "creatorVerification": creator_proof,
             "financeVerification": finance_proof,
             "report": report_view(latest) if verified_report else None,
@@ -359,7 +402,10 @@ class ScopedAVMDealRoom:
                 "value": rbac_allows(self.principal, "avm", Action.CREATE) and case.status.value in {"DATA_READY", "REVIEW_REQUIRED"},
                 "build": finance_proof["verified"] and rbac_allows(self.principal, "avm", Action.CREATE) and case.status.value in {"APPROVED", "DATAROOM_READY"},
                 "export": finance_proof["verified"] and rbac_allows(self.principal, "avm", Action.EXPORT) and case.status.value == "DATAROOM_READY"},
-            "attachmentProvider": {"available": False, "reasonCode": "AVM_SOURCE_DOCUMENT_BYTES_NOT_PROVIDED"}}
+            "attachmentProvider": ({"available": True, "reasonCode": None}
+                if self.attachment_provider is not None
+                else {"available": False, "reasonCode": "AVM_SOURCE_DOCUMENT_BYTES_NOT_PROVIDED"}),
+            "attachments": attachments}
         canonical_json(result)
         return result
 
@@ -443,11 +489,34 @@ class ScopedAVMDealRoom:
                 after = self._projection(case_id)
                 artifact = None
                 if operation == "export":
+                    report_data = after["report"]
+                    valuation_assumptions = {
+                        "normalizedMargin": after["normalizedMargin"],
+                        "depreciationVersion": report_data["depreciation_version"] if report_data else None,
+                        "depreciationApplied": report_data["depreciation_applied"] if report_data else None,
+                        "lensAssumptions": [
+                            {"lens": lens["lens"], "method": lens["method"], "evidence": lens["evidence"]}
+                            for lens in (report_data["lenses"] if report_data else [])
+                        ],
+                    }
                     content = canonical_json({"format": "avm-dataroom-json-v1", "exportId": identity,
-                        "case": after["case"], "report": after["report"], "dataRoom": after["dataRoom"],
-                        "sourceSnapshotIds": after["sourceSnapshotIds"], "sourceDocumentBytesIncluded": False})
+                        "case": after["case"], "report": report_data, "dataRoom": after["dataRoom"],
+                        "sourceSnapshotIds": after["sourceSnapshotIds"],
+                        "sourceDocumentBytesIncluded": False,
+                        "dataProvenance": after["dataProvenance"],
+                        "valuationAssumptions": valuation_assumptions,
+                        "cashFlowSchedule": {"status": "unavailable",
+                            "reasonCode": "AVM_CASH_FLOW_SCHEDULE_NOT_RECORDED", "periods": []},
+                        "sensitivityAnalysis": {"status": "unavailable",
+                            "reasonCode": "AVM_SENSITIVITY_SCENARIOS_NOT_RECORDED", "scenarios": []},
+                        "attachments": after["attachments"],
+                        "limitations": ["Source document bytes are not embedded in the report; download individually by fileId/version when the attachment provider is available.",
+                            "DataRoom completeness describes checklist references, not source file availability.",
+                            "Cash-flow schedule and sensitivity scenarios are not recorded in this report.",
+                            "Model execution mode does not establish SIMULATED or external observed data provenance."]})
                     artifact = {"exportId": identity, "caseId": case_id, "content": content,
-                        "sha256": hashlib.sha256(content).hexdigest(), "bytes": len(content), "filename": f"{identity}.json"}
+                        "sha256": hashlib.sha256(content).hexdigest(), "bytes": len(content), "filename": f"{identity}.json",
+                        "dataProvenance": after["dataProvenance"]}
                 event_type = {"approve": "avm.finance_approved.v1", "build": "avm.dataroom_ready.v1", "export": "avm.dataroom_exported.v1",
                               "normalize": "avm.normalized.v1", "value": "avm.valued.v1"}[operation]
                 event = self.audit.record(AuditEvent(event_type=event_type, actor=self.principal.subject_id,
@@ -472,7 +541,12 @@ class ScopedAVMDealRoom:
                 return {"detail": self._projection(case_id), "receipt": receipt, "idempotentReplay": False}
         raise denial
 
-    def export_content(self, case_id, export_id):
+    def export_content(self, case_id, export_id, *, format="json"):
+        from modules.avm.application.report_export import render_avm_report
+        from modules.opsboard.audit.application.evidence_artifact import EvidenceArtifactUnavailable
+
+        if format not in {"json", "csv", "pdf"}:
+            raise HTTPException(422, "AVM_REPORT_FORMAT_UNSUPPORTED")
         self._authorize(self._raw_case(case_id), Action.EXPORT, hide=True)
         denial = None
         with self._transaction(case_id):
@@ -481,7 +555,24 @@ class ScopedAVMDealRoom:
             except HTTPException as exc:
                 denial = exc
             if denial is None:
-                return self._retained_export(case_id, export_id)
+                item = self._retained_export(case_id, export_id)
+                try:
+                    artifact = render_avm_report(item["content"], format)
+                except (EvidenceArtifactUnavailable, ValueError, ImportError, OSError) as exc:
+                    raise HTTPException(503, "AVM_REPORT_FORMAT_UNAVAILABLE") from exc
+                event = self.audit.record(AuditEvent(event_type="avm.dataroom_downloaded.v1",
+                    actor=self.principal.subject_id, action="export", resource=f"avm/cases/{case_id}",
+                    outcome="response_generated", correlation_id=self.correlation_id,
+                    metadata={"tenant_id": self.principal.tenant_id, "export_id": export_id,
+                        "export_audit_event_id": item["auditEventId"], "format": format,
+                        "canonical_json_sha256": item["sha256"], "artifact_sha256": artifact.sha256,
+                        "artifact_bytes": len(artifact.content), "external_acknowledged": False}))
+                # Recheck current canonical scope before returning any bytes.
+                self._authorize(self._raw_case(case_id), Action.EXPORT, hide=True)
+                return {"exportId": export_id, "content": artifact.content, "sha256": artifact.sha256,
+                    "canonicalSha256": item["sha256"], "bytes": len(artifact.content),
+                    "filename": f"{export_id}.{format}", "mediaType": artifact.media_type,
+                    "auditEventId": event.event_id}
         raise denial
 
     def _retained_export(self, case_id, export_id):
@@ -529,3 +620,398 @@ class ScopedAVMDealRoom:
                 or original_exports[0].get("correlation_id") != event.correlation_id):
             raise HTTPException(503, "AVM_EXPORT_SOURCE_UNAVAILABLE")
         return item
+
+    def _attachment_public_view(self, record: dict[str, Any], *, now: datetime | None = None) -> dict[str, Any]:
+        current_time = now or datetime.now(UTC)
+        revoked_at = record.get("revokedAt")
+        expires_at = record.get("expiresAt")
+        if revoked_at:
+            status = "revoked"
+        elif expires_at and datetime.fromisoformat(expires_at) <= current_time:
+            status = "expired"
+        elif self.attachment_provider is None:
+            status = "provider_unavailable"
+        else:
+            status = "available"
+        return {
+            "fileId": record["fileId"],
+            "documentId": record["documentId"],
+            "version": record["version"],
+            "filename": record["filename"],
+            "contentType": record["contentType"],
+            "sizeBytes": record["sizeBytes"],
+            "sha256": record["sha256"],
+            "uploadedBy": record["uploadedBy"],
+            "uploadedAt": record["uploadedAt"],
+            "expiresAt": expires_at,
+            "revokedAt": revoked_at,
+            "revokedBy": record.get("revokedBy"),
+            "revokedReason": record.get("revokedReason"),
+            "status": status,
+        }
+
+    def upload_attachment(self, case_id: str, *, document_id: str, filename: str, content_type: str,
+                          data_base64: str, reason: str, expires_at: str | None,
+                          expected_version: str, idempotency_key: str) -> dict[str, Any]:
+        self._authorize(self._raw_case(case_id), Action.CREATE)
+        if self.attachment_provider is None:
+            raise HTTPException(503, "AVM_ATTACHMENT_PROVIDER_UNAVAILABLE")
+        if document_id not in ALLOWED_CHECKLIST_DOCUMENT_IDS:
+            raise HTTPException(422, "AVM_ATTACHMENT_DOCUMENT_ID_INVALID")
+        if content_type not in ALLOWED_ATTACHMENT_CONTENT_TYPES:
+            raise HTTPException(422, "AVM_ATTACHMENT_CONTENT_TYPE_INVALID")
+        if not isinstance(reason, str) or not reason.strip():
+            raise HTTPException(422, "AVM_ATTACHMENT_REASON_REQUIRED")
+        if not isinstance(expected_version, str) or not re.fullmatch(r"[a-f0-9]{64}", expected_version):
+            raise HTTPException(422, "AVM_ATTACHMENT_VERSION_INVALID")
+        try:
+            safe_name = sanitize_attachment_filename(filename)
+        except ValueError as exc:
+            raise HTTPException(422, "AVM_ATTACHMENT_FILENAME_INVALID") from exc
+        try:
+            data = base64.b64decode(data_base64, validate=True)
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(422, "AVM_ATTACHMENT_BASE64_INVALID") from exc
+        if not (1 <= len(data) <= MAX_ATTACHMENT_BYTES):
+            raise HTTPException(422, "AVM_ATTACHMENT_SIZE_INVALID")
+        normalized_expires_at: str | None = None
+        if expires_at is not None:
+            if not isinstance(expires_at, str) or not expires_at.strip():
+                raise HTTPException(422, "AVM_ATTACHMENT_EXPIRY_INVALID")
+            try:
+                parsed_expiry = datetime.fromisoformat(expires_at.strip().replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise HTTPException(422, "AVM_ATTACHMENT_EXPIRY_INVALID") from exc
+            if parsed_expiry.tzinfo is None or parsed_expiry.utcoffset() is None:
+                raise HTTPException(422, "AVM_ATTACHMENT_EXPIRY_INVALID")
+            parsed_expiry = parsed_expiry.astimezone(UTC)
+            if parsed_expiry <= datetime.now(UTC):
+                raise HTTPException(422, "AVM_ATTACHMENT_EXPIRY_INVALID")
+            normalized_expires_at = parsed_expiry.isoformat()
+
+        trimmed_reason = reason.strip()
+        sha256 = hashlib.sha256(data).hexdigest()
+        request_hash = source_hash({
+            "caseId": case_id,
+            "documentId": document_id,
+            "filename": safe_name,
+            "contentType": content_type,
+            "sha256": sha256,
+            "sizeBytes": len(data),
+            "expiresAt": normalized_expires_at,
+            "reason": trimmed_reason,
+            "expectedVersion": expected_version,
+        })
+        receipt_key = source_hash([self.principal.subject_id, "upload_attachment", idempotency_key])
+        denial = None
+        with self._transaction(case_id):
+            try:
+                self._authorize(self._raw_case(case_id), Action.CREATE)
+            except HTTPException as exc:
+                denial = exc
+            if denial is None:
+                before = self._projection(case_id)
+                previous = self.documents.get(self._RECEIPTS, receipt_key)
+                if previous is not None:
+                    if previous["requestHash"] != request_hash:
+                        raise HTTPException(409, "AVM_IDEMPOTENCY_CONFLICT")
+                    saved = self.documents.get(self._ATTACHMENTS, previous["receipt"]["sourceId"])
+                    return {
+                        "detail": before,
+                        "attachment": self._attachment_public_view(saved) if isinstance(saved, dict) else None,
+                        "receipt": previous["receipt"],
+                        "idempotentReplay": True,
+                    }
+                if before["expectedVersion"] != expected_version:
+                    raise HTTPException(409, "AVM_VERSION_CONFLICT")
+                existing_versions = [
+                    row.get("version", 0)
+                    for row in self.documents.list_by_group(self._ATTACHMENTS, case_id)
+                    if isinstance(row, dict) and row.get("documentId") == document_id
+                ]
+                version = max(existing_versions, default=0) + 1
+                file_id = f"avm-att-{uuid4()}"
+                try:
+                    object_uri, object_generation = self.attachment_provider.put_verified(
+                        tenant_id=self.principal.tenant_id,
+                        case_id=case_id,
+                        file_id=file_id,
+                        version=version,
+                        data=data,
+                        content_type=content_type,
+                    )
+                except AVMAttachmentConflictError as exc:
+                    raise HTTPException(409, "AVM_ATTACHMENT_OBJECT_CONFLICT") from exc
+                except (AVMAttachmentProviderUnavailable, AVMAttachmentIntegrityError) as exc:
+                    raise HTTPException(503, str(exc)) from exc
+                now_iso = datetime.now(UTC).isoformat()
+                event = self.audit.record(AuditEvent(
+                    event_type="avm.attachment_uploaded.v1",
+                    actor=self.principal.subject_id,
+                    action="upload_attachment",
+                    resource=f"avm/cases/{case_id}/attachments/{file_id}",
+                    outcome="recorded",
+                    correlation_id=self.correlation_id,
+                    metadata={
+                        "tenant_id": self.principal.tenant_id,
+                        "store_id": before["case"]["store_id"],
+                        "case_id": case_id,
+                        "file_id": file_id,
+                        "document_id": document_id,
+                        "version": version,
+                        "filename": safe_name,
+                        "content_type": content_type,
+                        "size_bytes": len(data),
+                        "sha256": sha256,
+                        "object_uri": object_uri,
+                        "object_generation": object_generation,
+                        "expires_at": normalized_expires_at,
+                        "reason": trimmed_reason,
+                        "authenticated_principal": self._current_credential_binding(),
+                    },
+                ))
+                record = {
+                    "fileId": file_id,
+                    "caseId": case_id,
+                    "tenantId": self.principal.tenant_id,
+                    "documentId": document_id,
+                    "version": version,
+                    "filename": safe_name,
+                    "contentType": content_type,
+                    "sizeBytes": len(data),
+                    "sha256": sha256,
+                    "objectUri": object_uri,
+                    "objectGeneration": object_generation,
+                    "uploadedBy": self.principal.subject_id,
+                    "uploadedAt": now_iso,
+                    "expiresAt": normalized_expires_at,
+                    "revokedAt": None,
+                    "revokedBy": None,
+                    "revokedReason": None,
+                    "uploadAuditEventId": event.event_id,
+                    "revokeAuditEventId": None,
+                }
+                self.documents.put(self._ATTACHMENTS, file_id, record, group_key=case_id)
+                receipt = {
+                    "sourceId": file_id,
+                    "operation": "upload_attachment",
+                    "actor": self.principal.subject_id,
+                    "auditEventId": event.event_id,
+                    "correlationId": self.correlation_id,
+                    "artifact": None,
+                    "deliveryStatus": "pending" if getattr(self.audit, "_worm_sink", None) is not None else "not_configured",
+                }
+                if not self.documents.put_if_absent(self._RECEIPTS, receipt_key, {"requestHash": request_hash, "receipt": receipt}):
+                    raise HTTPException(409, "AVM_IDEMPOTENCY_CONFLICT")
+                return {
+                    "detail": self._projection(case_id),
+                    "attachment": self._attachment_public_view(record),
+                    "receipt": receipt,
+                    "idempotentReplay": False,
+                }
+        raise denial
+
+    def revoke_attachment(self, case_id: str, file_id: str, *, reason: str,
+                          expected_version: str, idempotency_key: str) -> dict[str, Any]:
+        self._authorize(self._raw_case(case_id), Action.CREATE)
+        if not isinstance(reason, str) or not reason.strip():
+            raise HTTPException(422, "AVM_ATTACHMENT_REASON_REQUIRED")
+        if not isinstance(expected_version, str) or not re.fullmatch(r"[a-f0-9]{64}", expected_version):
+            raise HTTPException(422, "AVM_ATTACHMENT_VERSION_INVALID")
+        trimmed_reason = reason.strip()
+        request_hash = source_hash({
+            "caseId": case_id,
+            "fileId": file_id,
+            "reason": trimmed_reason,
+            "expectedVersion": expected_version,
+        })
+        receipt_key = source_hash([self.principal.subject_id, "revoke_attachment", idempotency_key])
+        denial = None
+        with self._transaction(case_id):
+            try:
+                self._authorize(self._raw_case(case_id), Action.CREATE)
+            except HTTPException as exc:
+                denial = exc
+            if denial is None:
+                before = self._projection(case_id)
+                previous = self.documents.get(self._RECEIPTS, receipt_key)
+                if previous is not None:
+                    if previous["requestHash"] != request_hash:
+                        raise HTTPException(409, "AVM_IDEMPOTENCY_CONFLICT")
+                    saved = self.documents.get(self._ATTACHMENTS, file_id)
+                    return {
+                        "detail": before,
+                        "attachment": self._attachment_public_view(saved) if isinstance(saved, dict) else None,
+                        "receipt": previous["receipt"],
+                        "idempotentReplay": True,
+                    }
+                if before["expectedVersion"] != expected_version:
+                    raise HTTPException(409, "AVM_VERSION_CONFLICT")
+                record = self.documents.get(self._ATTACHMENTS, file_id)
+                if not isinstance(record, dict) or record.get("caseId") != case_id or record.get("fileId") != file_id:
+                    raise HTTPException(404, "AVM_ATTACHMENT_NOT_FOUND")
+                if record.get("revokedAt") is not None:
+                    raise HTTPException(409, "AVM_ATTACHMENT_ALREADY_REVOKED")
+                event = self.audit.record(AuditEvent(
+                    event_type="avm.attachment_revoked.v1",
+                    actor=self.principal.subject_id,
+                    action="revoke_attachment",
+                    resource=f"avm/cases/{case_id}/attachments/{file_id}",
+                    outcome="recorded",
+                    correlation_id=self.correlation_id,
+                    metadata={
+                        "tenant_id": self.principal.tenant_id,
+                        "store_id": before["case"]["store_id"],
+                        "case_id": case_id,
+                        "file_id": file_id,
+                        "document_id": record["documentId"],
+                        "version": record["version"],
+                        "sha256": record["sha256"],
+                        "reason": trimmed_reason,
+                        "authenticated_principal": self._current_credential_binding(),
+                    },
+                ))
+                updated = {
+                    **record,
+                    "revokedAt": datetime.now(UTC).isoformat(),
+                    "revokedBy": self.principal.subject_id,
+                    "revokedReason": trimmed_reason,
+                    "revokeAuditEventId": event.event_id,
+                }
+                self.documents.put(self._ATTACHMENTS, file_id, updated, group_key=case_id)
+                receipt = {
+                    "sourceId": file_id,
+                    "operation": "revoke_attachment",
+                    "actor": self.principal.subject_id,
+                    "auditEventId": event.event_id,
+                    "correlationId": self.correlation_id,
+                    "artifact": None,
+                    "deliveryStatus": "pending" if getattr(self.audit, "_worm_sink", None) is not None else "not_configured",
+                }
+                if not self.documents.put_if_absent(self._RECEIPTS, receipt_key, {"requestHash": request_hash, "receipt": receipt}):
+                    raise HTTPException(409, "AVM_IDEMPOTENCY_CONFLICT")
+                return {
+                    "detail": self._projection(case_id),
+                    "attachment": self._attachment_public_view(updated),
+                    "receipt": receipt,
+                    "idempotentReplay": False,
+                }
+        raise denial
+
+    def download_attachment(self, case_id: str, file_id: str, *, version: int | None = None) -> dict[str, Any]:
+        self._authorize(self._raw_case(case_id), Action.EXPORT, hide=True)
+        denial = None
+        with self._transaction(case_id):
+            try:
+                self._authorize(self._raw_case(case_id), Action.EXPORT, hide=True)
+            except HTTPException as exc:
+                denial = exc
+            if denial is None:
+                if self.attachment_provider is None:
+                    raise HTTPException(503, "AVM_ATTACHMENT_PROVIDER_UNAVAILABLE")
+                record = self.documents.get(self._ATTACHMENTS, file_id)
+                if (
+                    not isinstance(record, dict)
+                    or record.get("caseId") != case_id
+                    or record.get("fileId") != file_id
+                    or (version is not None and record.get("version") != version)
+                ):
+                    raise HTTPException(404, "AVM_ATTACHMENT_NOT_FOUND")
+                upload_audit_id = record.get("uploadAuditEventId")
+                if not isinstance(upload_audit_id, str) or not upload_audit_id.strip():
+                    raise HTTPException(503, "AVM_ATTACHMENT_INTEGRITY_UNAVAILABLE")
+                try:
+                    upload_event = self.audit.get_event(upload_audit_id, tenant_id=self.principal.tenant_id)
+                except AuditIntegrityError as exc:
+                    raise HTTPException(503, "AVM_ATTACHMENT_INTEGRITY_UNAVAILABLE") from exc
+                if (
+                    upload_event is None
+                    or upload_event.event_type != "avm.attachment_uploaded.v1"
+                    or upload_event.resource != f"avm/cases/{case_id}/attachments/{file_id}"
+                    or upload_event.metadata.get("file_id") != file_id
+                    or upload_event.metadata.get("version") != record.get("version")
+                    or upload_event.metadata.get("sha256") != record.get("sha256")
+                    or upload_event.metadata.get("object_uri") != record.get("objectUri")
+                    or upload_event.metadata.get("object_generation") != record.get("objectGeneration")
+                ):
+                    raise HTTPException(503, "AVM_ATTACHMENT_INTEGRITY_UNAVAILABLE")
+                if record.get("revokedAt") is not None:
+                    self.audit.record(AuditEvent(
+                        event_type="avm.attachment_download_denied.v1",
+                        actor=self.principal.subject_id,
+                        action="export",
+                        resource=f"avm/cases/{case_id}/attachments/{file_id}",
+                        outcome="denied",
+                        correlation_id=self.correlation_id,
+                        metadata={
+                            "tenant_id": self.principal.tenant_id,
+                            "case_id": case_id,
+                            "file_id": file_id,
+                            "version": record["version"],
+                            "reason": "AVM_ATTACHMENT_REVOKED",
+                        },
+                    ))
+                    denial = HTTPException(410, "AVM_ATTACHMENT_REVOKED")
+                elif record.get("expiresAt") is not None and datetime.fromisoformat(record["expiresAt"]) <= datetime.now(UTC):
+                    self.audit.record(AuditEvent(
+                        event_type="avm.attachment_download_denied.v1",
+                        actor=self.principal.subject_id,
+                        action="export",
+                        resource=f"avm/cases/{case_id}/attachments/{file_id}",
+                        outcome="denied",
+                        correlation_id=self.correlation_id,
+                        metadata={
+                            "tenant_id": self.principal.tenant_id,
+                            "case_id": case_id,
+                            "file_id": file_id,
+                            "version": record["version"],
+                            "reason": "AVM_ATTACHMENT_EXPIRED",
+                        },
+                    ))
+                    denial = HTTPException(410, "AVM_ATTACHMENT_EXPIRED")
+                else:
+                    try:
+                        data = self.attachment_provider.read_verified(
+                            tenant_id=self.principal.tenant_id,
+                            case_id=case_id,
+                            file_id=file_id,
+                            version=record["version"],
+                            object_uri=record["objectUri"],
+                            object_generation=record["objectGeneration"],
+                            sha256=record["sha256"],
+                            size_bytes=record["sizeBytes"],
+                        )
+                    except (AVMAttachmentIntegrityError, AVMAttachmentProviderUnavailable) as exc:
+                        raise HTTPException(503, "AVM_ATTACHMENT_INTEGRITY_UNAVAILABLE") from exc
+                    event = self.audit.record(AuditEvent(
+                        event_type="avm.attachment_downloaded.v1",
+                        actor=self.principal.subject_id,
+                        action="export",
+                        resource=f"avm/cases/{case_id}/attachments/{file_id}",
+                        outcome="response_generated",
+                        correlation_id=self.correlation_id,
+                        metadata={
+                            "tenant_id": self.principal.tenant_id,
+                            "case_id": case_id,
+                            "file_id": file_id,
+                            "document_id": record["documentId"],
+                            "version": record["version"],
+                            "sha256": record["sha256"],
+                            "size_bytes": len(data),
+                            "upload_audit_event_id": upload_audit_id,
+                            "external_acknowledged": False,
+                        },
+                    ))
+                    # Recheck current canonical scope before returning any bytes.
+                    self._authorize(self._raw_case(case_id), Action.EXPORT, hide=True)
+                    return {
+                        "fileId": file_id,
+                        "version": record["version"],
+                        "filename": record["filename"],
+                        "contentType": record["contentType"],
+                        "sha256": record["sha256"],
+                        "bytes": len(data),
+                        "content": data,
+                        "auditEventId": event.event_id,
+                    }
+        raise denial

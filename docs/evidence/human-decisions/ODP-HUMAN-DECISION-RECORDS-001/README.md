@@ -46,6 +46,7 @@ D12 記錄為 *Fail closed on missing, expired, unreadable, scope/hash mismatch*
 | [`2026-09-18-dev-toolchain-vulnerability-risk-acceptance.md`](2026-09-18-dev-toolchain-vulnerability-risk-acceptance.md) | 2026-09-18 | 開發工具鏈 3 個漏洞（js-yaml high、vitest／@vitest/mocker moderate）範圍限定風險接受 | `dc0eb370b29e50f2fc916e008bdab3d08e0a3ddc` 的 `npm audit --json` |
 | [`2026-12-22-lightgbm-cve-2026-92786-risk-acceptance.md`](2026-12-22-lightgbm-cve-2026-92786-risk-acceptance.md) | 2026-12-22 | lightgbm 4.7.0 CVE-2026-92786（GHSA-fhjh-xqqj-cjf5）有期限風險接受，到期 2027-01-05（Asia/Taipei）；由 `delivery_toolchain/security/pip_audit_gate.py` 的 `ACCEPTED_RISKS` 執行 | `d5d423cfa8` 的 `make dependency-audit` |
 | [`2026-12-22-pillow-cve-2026-137940-risk-acceptance.md`](2026-12-22-pillow-cve-2026-137940-risk-acceptance.md) | 2026-12-22 | pillow 13.0.0 CVE-2026-137940（GHSA-rr9w-vmjp-9cg9）有期限風險接受，到期 2027-01-05（Asia/Taipei）；與 lightgbm 那筆同為 `ACCEPTED_RISKS` 的兩筆之一 | `d5d423cfa8` 的 `make dependency-audit` |
+| [`2026-12-24-intake-source-freshness-policy.md`](2026-12-24-intake-source-freshness-policy.md) | 2026-12-24 | Intake 來源新鮮度期限：591、樂屋網、好房網 7 天，仲介確認 14 天，其他來源不設定；屬業務判斷，沒有來源更新頻率的文件依據，只供顯示、之後可調整；非數位簽署，不構成正式環境 GO | `origin/dev` @ `f0c16f8241` |
 | [`2026-09-17-h07-cdc-and-retention-decisions.md`](2026-09-17-h07-cdc-and-retention-decisions.md) | 2026-09-17 | H07 的五項 CDC／保存期裁決 | — |
 
 ## 與既有紀錄的關係

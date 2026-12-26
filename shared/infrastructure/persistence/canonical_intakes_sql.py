@@ -520,6 +520,33 @@ def load_native_listing_bundle(
     }
 
 
+def load_native_listing_history(engine: Any, tenant: str, listing_id: str) -> dict[str, Any]:
+    """Read every published revision and applied correction of one SQL listing."""
+    clean_tenant = _ensure_tenant_context(engine, tenant)
+    revisions = engine.query(
+        "SELECT tenant_id,listing_id,listing_revision_id,revision_no,revision_kind,source_snapshot_id,"
+        "parser_run_id,effective_values::text AS effective_values,created_at FROM expansion.listing_revisions "
+        "WHERE tenant_id=? AND listing_id=? ORDER BY revision_no",
+        (clean_tenant, listing_id),
+    )
+    corrections = engine.query(
+        "SELECT tenant_id,listing_id,correction_id,field_path,field_classification,"
+        "corrected_value::text AS corrected_value,after_effective_value::text AS after_effective_value,status,source_snapshot_id,parser_run_id,reviewed_at FROM intake.human_corrections "
+        "WHERE tenant_id=? AND listing_id=? AND status='APPLIED' AND reviewed_at IS NOT NULL "
+        "ORDER BY reviewed_at,created_at,correction_id",
+        (clean_tenant, listing_id),
+    )
+    # The engine hands back JSONB objects as text but scalars already decoded, so
+    # the queries ask for JSON text and every value is decoded exactly once.
+    return {
+        "revisions": [{**row, "effective_values": json.loads(row["effective_values"])} for row in revisions],
+        "corrections": [
+            {**row, **{name: json.loads(row[name]) for name in ("corrected_value", "after_effective_value")}}
+            for row in corrections
+        ],
+    }
+
+
 def _recorded_source_policy_version(engine: Any, tenant: str, intake_id: str) -> int | None:
     row = engine.query_one(
         "SELECT source_policy_version FROM intake.intake_stage_transitions "
@@ -1229,6 +1256,27 @@ class CanonicalIntakeRepository:
             records.sort(key=lambda item: (_time(item["recorded_at"]), 0 if item["kind"] == "SNAPSHOT" else 1,
                 item["metadata"]["source_snapshot_id" if item["kind"] == "SNAPSHOT" else "parser_run_id"]), reverse=backward)
             return records[:limit]
+
+    def source_freshness_policy(self, tenant: str, source_id: str) -> dict | None:
+        """Read the evidence source's current registry policy, or None if absent.
+
+        The whole row is projected so a database without the freshness patch
+        reads as an unavailable policy instead of an error or a default age.
+        """
+        from modules.listing.application.native_intake_source_freshness import (
+            SOURCE_FRESHNESS_POLICY_FIELDS,
+        )
+
+        with self.graph.transaction(tenant):
+            row = self.engine.query_one(
+                "SELECT to_jsonb(s) AS source FROM intake.source_registry s WHERE s.source_id=?", (source_id,))
+        if row is None:
+            return None
+        source = row["source"]
+        source = json.loads(source) if isinstance(source, str) else source
+        if not isinstance(source, dict):
+            raise ValueError("Recorded source policy is unavailable")
+        return {key: source[key] for key in ("source_id", "version", *SOURCE_FRESHNESS_POLICY_FIELDS) if key in source}
 
     def parser_fields(self, intake, run_id, *, intake_version, run_version, before):
         """Read the selected actual run through its original complete proof.

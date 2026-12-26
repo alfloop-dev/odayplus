@@ -315,6 +315,20 @@ PUBLIC_EGRESS_PROBE_REPORT="${PUBLIC_EGRESS_PROBE_REPORT:-.odp_data/deployment/p
 JOB_REPORT_DIR="${JOB_REPORT_DIR:-.odp_data/deployment/cloud-run-jobs}"
 source product_ops/deployment/cloud_run_release_traffic.sh
 
+# A cancelled release exits through the same EXIT handler as a failed one, with
+# the signal's status. Bash runs these traps after its foreground command, which
+# can outlast the runner's 10-second kill, so the workflow's closing step can
+# finish the trigger restore from the record kept here (see
+# record_release_recovery). It starts before the preflight, so that step can
+# also stop a script that outlived its cancelled step this early.
+trap 'exit 130' INT
+trap 'exit 143' TERM
+SCHEDULER_RECOVERY_SCRATCH=""
+SCHEDULER_RECOVERY_DIR="${ODP_SCHEDULER_RECOVERY_DIR:-}"
+if [ -n "${SCHEDULER_RECOVERY_DIR}" ]; then
+  start_release_recovery_record
+fi
+
 # #1783 contract §2-§4: production binds the pinned database secret to one
 # read-back database_target (instance incl. createTime, database, DB user,
 # numeric secret version), refuses competing Cloud Run / DB-user writers, and
@@ -503,6 +517,13 @@ echo "  Scheduler Job:    ${SCHEDULER_JOB}"
 echo "  Runtime Mode:     live / production / PostgreSQL"
 echo "----------------------------------------------"
 
+# Outside the workflow the recovery record is a private temporary directory,
+# removed on exit unless the triggers are left unsettled.
+if [ -z "${SCHEDULER_RECOVERY_DIR}" ]; then
+  SCHEDULER_RECOVERY_SCRATCH="$(mktemp -d)"
+  SCHEDULER_RECOVERY_DIR="${SCHEDULER_RECOVERY_SCRATCH}"
+  start_release_recovery_record
+fi
 API_ENV_FILE="$(mktemp)"
 WEB_ENV_FILE="$(mktemp)"
 API_TRAFFIC_SNAPSHOT="$(mktemp)"
@@ -531,6 +552,8 @@ handle_deployment_exit() {
   local status=$?
   local rollback_status=0
   local recovery_mode="unknown"
+  # A second signal must not cut the recovery short.
+  trap '' INT TERM
   trap - EXIT
   set +e
   if [ "${status}" -ne 0 ] \
@@ -567,12 +590,13 @@ handle_deployment_exit() {
     fi
     if [ "${SCHEDULER_ROLLBACK_ARMED}" = "true" ]; then
       echo "Restoring the recorded Cloud Scheduler trigger targets." >&2
-      restore_scheduler_trigger \
-        "${SCHEDULER_SCHEDULE_NAME}" \
-        "${SCHEDULER_TRIGGER_SNAPSHOT}" || rollback_status=$?
-      restore_scheduler_trigger \
-        "${WORKER_SCHEDULE_NAME}" \
-        "${WORKER_TRIGGER_SNAPSHOT}" || rollback_status=$?
+      if restore_scheduler_triggers "${UNFINISHED_MIGRATION_JOB:-}" \
+        "${SCHEDULER_SCHEDULE_NAME}" "${SCHEDULER_TRIGGER_SNAPSHOT}" \
+        "${WORKER_SCHEDULE_NAME}" "${WORKER_TRIGGER_SNAPSHOT}"; then
+        record_release_recovery phase restored
+      else
+        rollback_status=1
+      fi
       if [ "${rollback_status}" -ne 0 ]; then
         echo "Error: one or more Cloud Scheduler trigger restores failed." >&2
       fi
@@ -584,6 +608,13 @@ handle_deployment_exit() {
   fi
   if [ -n "${PRIVATE_SMOKE_SCRATCH:-}" ]; then
     rm -rf -- "${PRIVATE_SMOKE_SCRATCH}"
+  fi
+  if [ -n "${SCHEDULER_RECOVERY_SCRATCH:-}" ]; then
+    if [ "$(cat "${SCHEDULER_RECOVERY_SCRATCH}/phase" 2>/dev/null)" = "pausing" ]; then
+      echo "Error: triggers are not settled; the recovery record is kept in ${SCHEDULER_RECOVERY_SCRATCH}." >&2
+    else
+      rm -rf -- "${SCHEDULER_RECOVERY_SCRATCH}"
+    fi
   fi
   cleanup
   exit "${status}"
@@ -652,6 +683,10 @@ keys = [
     "ODP_AUTH_SUBJECT_ROLE_BINDINGS",
     "ODP_SCHEDULED_INGESTION_TENANT_ID",
     "ODP_TENANT_ID",
+    # Where the API reads published data products (see
+    # API_PUBLISHED_PRODUCTS_ARGS). The Jobs share this file but read neither.
+    "ODAY_PUBLISHED_PRODUCTS_ROOT",
+    "ODAY_PUBLISHED_PRODUCTS_PREFIX",
 ]
 payload = {key: os.environ[key] for key in keys if key in os.environ}
 # Keep the local issuer contract explicit in the API manifest. The plain
@@ -783,6 +818,71 @@ read_job_execution_logs() {
   gcloud logging read \
     "resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"${job}\" AND resource.labels.location=\"${GCP_REGION}\" AND labels.\"run.googleapis.com/execution_name\"=\"${execution}\"" \
     --project="${GCP_PROJECT}" --freshness=10m --limit=100 --format=json
+}
+
+# Dev only: copy the read-only acceptance prerequisite counts the migration Job
+# printed into the Job report directory and this log. It is a report, not a
+# gate: every failure is recorded as "unknown" and the deployment continues.
+capture_acceptance_prerequisite_counts() {
+  [ "${ODP_DEPLOY_ENV}" = "dev" ] || return 0
+  local report="${JOB_REPORT_DIR}/acceptance-prerequisite-counts.json"
+  local logs_file="${JOB_REPORT_DIR}/acceptance-prerequisite-logs.json"
+  local execution="" attempt status reason="execution_unreadable"
+  execution="$(run_locked_python -c \
+    'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["metadata"]["name"])' \
+    "${JOB_REPORT_DIR}/migration-execution.json")" || execution=""
+  # Cloud Logging may show the receipt a few seconds after the Job has ended.
+  for attempt in 1 2 3 4 5 6; do
+    [ -n "${execution}" ] || break
+    if ! read_job_execution_logs "${MIGRATION_CANDIDATE_JOB}" "${execution##*/}" >"${logs_file}"; then
+      reason="log_read_failed"
+      break
+    fi
+    status=0
+    run_locked_python - "${logs_file}" "${report}" "${ODAY_RELEASE_SHA}" <<'PY' || status=$?
+import json
+import sys
+
+
+def receipt(entry):
+    payload = entry.get("jsonPayload")
+    if payload is None:
+        try:
+            payload = json.loads(entry.get("textPayload") or "null", parse_float=whole)
+        except ValueError:
+            return None
+    kind = payload.get("receipt_kind") if isinstance(payload, dict) else None
+    return payload if kind == "acceptance_prerequisite_counts" else None
+
+
+def whole(number):  # Cloud Logging stores JSON numbers as doubles.
+    return int(float(number))
+
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    found = [item for item in map(receipt, json.load(handle, parse_float=whole)) if item]
+if not found:
+    raise SystemExit(3)
+if len(found) != 1 or found[0].get("release_sha") != sys.argv[3] or found[0].get("environment") != "dev":
+    raise SystemExit("acceptance prerequisite receipt does not match this release")
+with open(sys.argv[2], "w", encoding="utf-8") as handle:
+    handle.write(json.dumps(found[0], sort_keys=True) + "\n")
+PY
+    case "${status}" in
+      0) reason="" ;;
+      3) reason="receipt_not_visible" ;;
+      *) reason="receipt_rejected" ;;
+    esac
+    [ "${status}" -eq 3 ] && [ "${attempt}" -lt 6 ] || break
+    sleep 5
+  done
+  rm -f -- "${logs_file}"
+  if [ -n "${reason}" ]; then
+    printf '{"readback_error": "%s", "receipt_kind": "acceptance_prerequisite_counts", "release_sha": "%s", "schema_version": 1, "status": "unknown"}\n' \
+      "${reason}" "${ODAY_RELEASE_SHA}" >"${report}" || return 1
+  fi
+  echo "Acceptance prerequisite counts (${report}):"
+  cat "${report}"
 }
 
 run_private_release_smoke() {
@@ -1096,6 +1196,25 @@ assert_candidate_unused "${API_TRAFFIC_SNAPSHOT}" "${API_REVISION_TAG}" "${API_S
 assert_candidate_unused "${WEB_TRAFFIC_SNAPSHOT}" "${WEB_REVISION_TAG}" "${WEB_SERVICE}-${REVISION_SUFFIX}"
 capture_scheduler_trigger "${SCHEDULER_SCHEDULE_NAME}" "${SCHEDULER_TRIGGER_SNAPSHOT}" with-job-binding
 capture_scheduler_trigger "${WORKER_SCHEDULE_NAME}" "${WORKER_TRIGGER_SNAPSHOT}" with-job-binding
+# The API reads the data platform's publication store through a read-only
+# Cloud Storage mount at ODAY_PUBLISHED_PRODUCTS_ROOT. The preflight has already
+# refused a partial binding, so the bucket alone says whether one is configured.
+# Cloud Run carries volumes over from the previous revision; clearing them first
+# leaves exactly this mount after a changed path or bucket, and none once the
+# binding is removed. The API uses no other volume (secrets arrive as env).
+# metadata-cache-ttl-secs=0: Cloud Storage FUSE otherwise caches object metadata
+# for 60 seconds, which would delay seeing a retracted publication.
+API_PUBLISHED_PRODUCTS_ARGS=()
+if [ -n "${ODAY_PUBLISHED_PRODUCTS_BUCKET:-}" ]; then
+  API_PUBLISHED_PRODUCTS_ARGS=(
+    --clear-volume-mounts
+    --clear-volumes
+    "--add-volume=name=published-products,type=cloud-storage,bucket=${ODAY_PUBLISHED_PRODUCTS_BUCKET},readonly=true,mount-options=metadata-cache-ttl-secs=0"
+    "--add-volume-mount=volume=published-products,mount-path=${ODAY_PUBLISHED_PRODUCTS_ROOT}"
+  )
+elif grep -qF '"gcsfuse.run.googleapis.com"' "${API_TRAFFIC_SNAPSHOT}"; then
+  API_PUBLISHED_PRODUCTS_ARGS=(--clear-volume-mounts --clear-volumes)
+fi
 OLD_API_URL="$(service_snapshot_url "${API_TRAFFIC_SNAPSHOT}")"
 OLD_WEB_URL="$(service_snapshot_url "${WEB_TRAFFIC_SNAPSHOT}")"
 ROLLBACK_ARMED=true
@@ -1166,7 +1285,35 @@ run_migration_compatibility_gate() {
       "${probes[@]}" --correlation-id "${correlation}" --output "${MIGRATION_COMPAT_REPORT}"
   fi
 }
+
+# The old scheduler and worker must not touch the database while it migrates.
+# Both snapshots are recorded and ROLLBACK_ARMED is set, so from here any
+# failure restores each trigger to its recorded target and state (a trigger
+# that was PAUSED stays PAUSED). The triggers then stay paused until this
+# release passes its live gate.
+#
+# Wait bound: an execution ends after at most task-timeout x (1 + max-retries).
+# The worker job this script deploys sets the longer one, 900s x 4 = 3600s (the
+# scheduler's is 600s x 1), plus 300s for container starts between attempts.
+# Past the bound the release fails before the migration job runs.
+OLD_EXECUTION_WAIT_SECONDS=3900
+OLD_EXECUTION_POLL_SECONDS=30
+echo "Pausing the scheduler and worker triggers before the migration..."
+arm_scheduler_recovery "${SCHEDULER_TRIGGER_SNAPSHOT}" "${WORKER_TRIGGER_SNAPSHOT}"
+SCHEDULER_ROLLBACK_ARMED=true
+pause_scheduler_trigger "${SCHEDULER_SCHEDULE_NAME}"
+pause_scheduler_trigger "${WORKER_SCHEDULE_NAME}"
+wait_for_trigger_jobs_idle "${OLD_EXECUTION_WAIT_SECONDS}" "${OLD_EXECUTION_POLL_SECONDS}" \
+  "${SCHEDULER_SCHEDULE_NAME}" "${SCHEDULER_TRIGGER_SNAPSHOT}" \
+  "${WORKER_SCHEDULE_NAME}" "${WORKER_TRIGGER_SNAPSHOT}"
+# From here until the gate passes, a restore must first prove that the migration
+# execution has ended.
+record_release_recovery migration-job "${MIGRATION_CANDIDATE_JOB}"
+UNFINISHED_MIGRATION_JOB="${MIGRATION_CANDIDATE_JOB}"
 run_migration_compatibility_gate
+UNFINISHED_MIGRATION_JOB=""
+record_release_recovery migration-job ""
+capture_acceptance_prerequisite_counts || echo "Acceptance prerequisite counts: unknown (readback failed)." >&2
 
 echo "Deploying immutable API candidate without production traffic..."
 # A first release creates the service, and Cloud Run rejects the no-traffic flag
@@ -1179,6 +1326,14 @@ API_TRAFFIC_ARGS=()
 if [ "${API_SERVICE_PRESENCE}" = "present" ]; then
   API_TRAFFIC_ARGS=(--no-traffic)
 fi
+# The dev API ran out of memory at Cloud Run's 512Mi default (OOM and 504s on
+# 2026-12-21) and was raised to 1Gi by hand; record it so a release keeps it.
+# Other environments send no memory setting: an existing service keeps its own
+# and a new one gets the Cloud Run default.
+API_MEMORY_ARGS=()
+if [ "${ODP_DEPLOY_ENV}" = "dev" ]; then
+  API_MEMORY_ARGS=(--memory=1Gi)
+fi
 gcloud run deploy "${API_SERVICE}" \
   --image="${API_IMAGE}" \
   --region="${GCP_REGION}" \
@@ -1189,12 +1344,14 @@ gcloud run deploy "${API_SERVICE}" \
   --add-cloudsql-instances="${GCP_CLOUD_SQL_INSTANCE}" \
   --env-vars-file="${API_ENV_FILE}" \
   --set-secrets="${API_SERVICE_SECRET_BINDINGS}" \
+  "${API_PUBLISHED_PRODUCTS_ARGS[@]}" \
   "${PROD_API_AUDIENCE_ARGS[@]}" \
   --labels="oday-release-sha=${ODAY_RELEASE_SHA},oday-data-binding=live" \
   --revision-suffix="${REVISION_SUFFIX}" \
   "${CLOUD_RUN_NETWORK_ARGS[@]}" \
   "${PROD_INGRESS_ARGS[@]}" \
   --tag="${API_REVISION_TAG}" \
+  "${API_MEMORY_ARGS[@]}" \
   "${API_TRAFFIC_ARGS[@]}" \
   --no-allow-unauthenticated \
   --quiet
@@ -1215,6 +1372,10 @@ if [ "${ODP_DEPLOY_ENV}" = "production" ]; then
 else
   prepare_private_api_transport "${API_SERVICE}" "${API_SERVICE_AUDIENCE}" "${PROD_API_EXTRA_INVOKERS[@]}"
 fi
+# Hold what Cloud Run recorded to the binding requested, before the candidate is
+# used for anything: read-only, the configured bucket, mounted where the API reads.
+run_locked_python product_ops/deployment/validate_cloud_run_live_deployment.py published-products-binding \
+  --service-description="${API_CANDIDATE_DESCRIPTION}"
 
 echo "Deploying immutable scheduler candidate Cloud Run Job..."
 gcloud run jobs deploy "${SCHEDULER_CANDIDATE_JOB}" \
@@ -1270,9 +1431,6 @@ fi
 # same-minute scheduler idempotency replay may legitimately leave no new work.
 # Wrapper exit codes make retry-queued work retryable by Cloud Run and make
 # FAILED/CANCELLED/DLQ non-zero.
-SCHEDULER_ROLLBACK_ARMED=true
-pause_scheduler_trigger "${SCHEDULER_SCHEDULE_NAME}"
-pause_scheduler_trigger "${WORKER_SCHEDULE_NAME}"
 execute_job "scheduler" "${SCHEDULER_CANDIDATE_JOB}"
 execute_job "worker" "${WORKER_CANDIDATE_JOB}" \
   --args="product_ops/deployment/cloud_run_job_entrypoint.py,worker,--max-jobs,1"
@@ -1584,6 +1742,10 @@ for resume_mode in verify-only resume; do
     "${ODP_CLOUD_SCHEDULER_SERVICE_ACCOUNT}" "${WORKER_TRIGGER_SNAPSHOT}" \
     "${ODAY_RELEASE_SHA}" worker "${JOB_REPORT_DIR}/worker-validation.json" "${ODP_NEW_SCHEDULER_STATE:-PAUSED}" "${resume_mode}"
 done
+# The commit point. Signals are ignored from here, and the record is written
+# first, so neither the EXIT handler nor the closing step undoes this release.
+trap '' INT TERM
+record_release_recovery phase committed
 DEPLOYMENT_COMMITTED=true
 
 echo "=== Cloud Run deployment passed all live-data gates ==="

@@ -27,7 +27,7 @@ import {
 } from "./PromotionReviewPanel";
 import type { ScoreReplayInput } from "./SiteScoreJobStatus";
 import {
-  decisionOptions, matchLabel, matchTone, policyLabel, policyTone, stageLabel, stageTone, type IntakeDecisionKind,
+  IN_FLIGHT_STAGES, decisionOptions, matchLabel, matchTone, policyLabel, policyTone, stageLabel, stageTone, type IntakeDecisionKind,
 } from "./intakeTypes";
 import styles from "./intake.module.css";
 
@@ -398,8 +398,10 @@ function AssistedIntakeSections(props: AssistedIntakeProcessingDetailProps) {
       ? record.failure ?? null
       : null;
   const recoveryError = error ?? recordFailure;
+  const stoppedBeforeFinishing = record.retryAvailable === true && IN_FLIGHT_STAGES.includes(record.stage);
   const hasRecoveryState =
     Boolean(recoveryError) ||
+    stoppedBeforeFinishing ||
     record.stage === "FAILED" ||
     record.stage === "QUARANTINED" ||
     jobs.some((job) => job.delivery_state === "DEAD_LETTER" || job.status === "FAILED");
@@ -453,7 +455,8 @@ function AssistedIntakeSections(props: AssistedIntakeProcessingDetailProps) {
 
       {hasRecoveryState ? <section data-intake-section="error" data-testid="intake-error-recovery-section">
         <IntakeErrorRecovery error={recoveryError} stage={record.stage} correlationId={record.correlationId}
-          preservedInput={preservedInput} onRetry={canRetry ? onRetry : undefined} onReplayDlq={onReplayDlq}
+          preservedInput={preservedInput} onRetry={canRetry ? onRetry : undefined}
+          retryAvailable={record.retryAvailable} onReplayDlq={onReplayDlq}
           onCancel={onCancel} onOverride={onOverride}
           onCorrectInput={onOpenFix ? () => onOpenFix(Object.keys(record.parsedFields ?? {})[0] ?? "address_raw") : undefined} />
       </section> : null}

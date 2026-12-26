@@ -242,8 +242,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           # Auto policy code comes from the workflow's own dev commit, never an
-          # unchecked candidate supplied by a dispatcher. The next step proves
-          # that candidate equals this trusted checkout before running Python.
+          # unchecked candidate supplied by a dispatcher. dev may already be
+          # past that candidate, so automatic_dev preflight proves that this
+          # commit contains it; every later job checks out the candidate itself.
           # Cleanup also validates with the workflow's own commit: release_sha
           # names an older retained release whose tree predates this phase.
           ref: ${{ (inputs.phase == 'auto' || inputs.phase == 'cleanup') && github.sha || inputs.release_sha }}
@@ -261,9 +262,9 @@ jobs:
 
       - name: Assert exact release SHA is checked out
         env:
-          # Auto still compares the trusted checkout with inputs.release_sha;
-          # cleanup compares it with the workflow commit it checked out.
-          POLICY_SHA: ${{ inputs.phase == 'cleanup' && github.sha || inputs.release_sha }}
+          # Auto and cleanup compare with the workflow commit they checked out;
+          # the other phases compare with inputs.release_sha.
+          POLICY_SHA: ${{ (inputs.phase == 'auto' || inputs.phase == 'cleanup') && github.sha || inputs.release_sha }}
         run: |
           set -euo pipefail
           head_sha="$(git rev-parse HEAD)"
@@ -728,12 +729,75 @@ jobs:
       - name: Install Cosign
         uses: sigstore/cosign-installer@v3
 
+      # Its own step so a refused lookup (billing, permission, network) fails here
+      # by name, before anything is built, instead of reading as a build or
+      # signing failure. The publish step consumes these outputs and never asks
+      # the registry again whether a release tag exists.
+      - name: Look up existing release image tags in Artifact Registry
+        id: existing-images
+        run: |
+          set -euo pipefail
+          REPO_PATH="${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT}/${GCP_AR_REPO}"
+
+          source product_ops/deployment/cloud_run_release_traffic.sh
+
+          api_tagged="${REPO_PATH}/${API_SERVICE}:${IMAGE_TAG}"
+          web_tagged="${REPO_PATH}/${WEB_SERVICE}:${IMAGE_TAG}"
+          worker_tagged="${REPO_PATH}/${WORKER_JOB}:${IMAGE_TAG}"
+          scheduler_tagged="${REPO_PATH}/${SCHEDULER_JOB}:${IMAGE_TAG}"
+
+          declare -A resolved=()
+          existing_count=0
+          for entry in "api=${api_tagged}" "web=${web_tagged}" "worker=${worker_tagged}" "scheduler=${scheduler_tagged}"; do
+            name="${entry%%=*}"
+            tagged="${entry#*=}"
+            found=""
+            lookup_status=0
+            if found="$(resolve_image_digest "${tagged}")"; then
+              if [[ ! "${found}" =~ ^[^[:space:]]+@sha256:[0-9a-f]{64}$ ]]; then
+                echo "Error: Artifact Registry lookup for '${tagged}' returned an invalid digest reference; refusing to build." >&2
+                exit 1
+              fi
+              resolved["${name}"]="${found}"
+              existing_count=$((existing_count + 1))
+            else
+              lookup_status=$?
+              if [ "${lookup_status}" -ne 3 ]; then
+                echo "Error: cannot verify whether release image tag '${tagged}' exists; refusing to build." >&2
+                exit "${lookup_status}"
+              fi
+            fi
+          done
+
+          if [ "${existing_count}" -ne 0 ] && [ "${existing_count}" -ne 4 ]; then
+            echo "Error: release image tag set is incomplete; refusing to rebuild or move an existing tag." >&2
+            exit 1
+          fi
+
+          {
+            printf 'existing_count=%s\n' "${existing_count}"
+            for entry in "api=${api_tagged}" "web=${web_tagged}" "worker=${worker_tagged}" "scheduler=${scheduler_tagged}"; do
+              name="${entry%%=*}"
+              printf '%s_tagged=%s\n' "${name}" "${entry#*=}"
+              printf '%s_image=%s\n' "${name}" "${resolved[${name}]:-}"
+            done
+          } >> "${GITHUB_OUTPUT}"
+
       - name: Build, publish, sign, and attest immutable container images
         id: publish-images
+        env:
+          EXISTING_COUNT: ${{ steps.existing-images.outputs.existing_count }}
+          API_TAGGED: ${{ steps.existing-images.outputs.api_tagged }}
+          WEB_TAGGED: ${{ steps.existing-images.outputs.web_tagged }}
+          WORKER_TAGGED: ${{ steps.existing-images.outputs.worker_tagged }}
+          SCHEDULER_TAGGED: ${{ steps.existing-images.outputs.scheduler_tagged }}
+          EXISTING_API_IMAGE: ${{ steps.existing-images.outputs.api_image }}
+          EXISTING_WEB_IMAGE: ${{ steps.existing-images.outputs.web_image }}
+          EXISTING_WORKER_IMAGE: ${{ steps.existing-images.outputs.worker_image }}
+          EXISTING_SCHEDULER_IMAGE: ${{ steps.existing-images.outputs.scheduler_image }}
         run: |
           set -euo pipefail
           REGISTRY_HOST="${GCP_REGION}-docker.pkg.dev"
-          REPO_PATH="${REGISTRY_HOST}/${GCP_PROJECT}/${GCP_AR_REPO}"
           gcloud auth configure-docker "${REGISTRY_HOST}" --quiet
 
           source product_ops/deployment/cloud_run_release_traffic.sh
@@ -753,38 +817,23 @@ jobs:
             resolve_image_digest "${repo}:sha256-${hex}.${suffix}"
           }
 
-          api_tagged="${REPO_PATH}/${API_SERVICE}:${IMAGE_TAG}"
-          web_tagged="${REPO_PATH}/${WEB_SERVICE}:${IMAGE_TAG}"
-          worker_tagged="${REPO_PATH}/${WORKER_JOB}:${IMAGE_TAG}"
-          scheduler_tagged="${REPO_PATH}/${SCHEDULER_JOB}:${IMAGE_TAG}"
-
           declare -A resolved=()
-          existing_count=0
-          for entry in "api=${api_tagged}" "web=${web_tagged}" "worker=${worker_tagged}" "scheduler=${scheduler_tagged}"; do
-            name="${entry%%=*}"
-            tagged="${entry#*=}"
-            found="$(resolve_image_digest "${tagged}" || true)"
-            if [ -n "${found}" ]; then
-              resolved["${name}"]="${found}"
-              existing_count=$((existing_count + 1))
-            fi
-          done
-
-          if [ "${existing_count}" -ne 0 ] && [ "${existing_count}" -ne 4 ]; then
-            echo "Error: release image tag set is incomplete; refusing to rebuild or move an existing tag." >&2
-            exit 1
-          fi
-
-          if [ "${existing_count}" -eq 4 ]; then
+          if [ "${EXISTING_COUNT}" = "4" ]; then
             # Re-running this phase must reproduce the first run's handoff. Verify
             # what is already published; do not sign or attest again, because a
             # second attestation would change the attestation digest and with it
             # the manifest digest an issued lease is bound to.
             echo "Immutable images already exist for ${ODAY_RELEASE_SHA}; reusing their digests."
+            resolved=(
+              [api]="${EXISTING_API_IMAGE}"
+              [web]="${EXISTING_WEB_IMAGE}"
+              [worker]="${EXISTING_WORKER_IMAGE}"
+              [scheduler]="${EXISTING_SCHEDULER_IMAGE}"
+            )
             for name in api web worker scheduler; do
               CI=true ./delivery_toolchain/security/sign_images.sh verify "${resolved[${name}]}"
             done
-          else
+          elif [ "${EXISTING_COUNT}" = "0" ]; then
             build_publish_sign_attest() {
               local name="$1"
               local tagged="$2"
@@ -804,7 +853,10 @@ jobs:
                 .
               docker push "${tagged}"
               local digest_ref
-              digest_ref="$(resolve_image_digest "${tagged}")"
+              digest_ref="$(resolve_image_digest "${tagged}")" || {
+                echo "Error: cannot resolve pushed release image '${tagged}' to an immutable digest." >&2
+                return 1
+              }
               # Sign and verify the same immutable reference used at runtime.
               CI=true ./delivery_toolchain/security/sign_images.sh sign "${digest_ref}"
               CI=true ./delivery_toolchain/security/sign_images.sh verify "${digest_ref}"
@@ -812,10 +864,14 @@ jobs:
               resolved["${name}"]="${digest_ref}"
             }
 
-            build_publish_sign_attest api "${api_tagged}" infra/docker/api.Dockerfile
-            build_publish_sign_attest worker "${worker_tagged}" infra/docker/worker.Dockerfile
-            build_publish_sign_attest scheduler "${scheduler_tagged}" infra/docker/scheduler.Dockerfile
-            build_publish_sign_attest web "${web_tagged}" infra/docker/web.Dockerfile
+            build_publish_sign_attest api "${API_TAGGED}" infra/docker/api.Dockerfile
+            build_publish_sign_attest worker "${WORKER_TAGGED}" infra/docker/worker.Dockerfile
+            build_publish_sign_attest scheduler "${SCHEDULER_TAGGED}" infra/docker/scheduler.Dockerfile
+            build_publish_sign_attest web "${WEB_TAGGED}" infra/docker/web.Dockerfile
+          else
+            # A lost step output expands to empty, which is not "no tags exist".
+            echo "Error: release image tag lookup handed over neither an absent nor a complete tag set; refusing to build." >&2
+            exit 1
           fi
 
           signature_refs=()
@@ -1745,6 +1801,12 @@ jobs:
       ODP_SCHEDULER_CRON: ${{ vars.ODP_SCHEDULER_CRON }}
       ODP_SCHEDULER_TIME_ZONE: ${{ vars.ODP_SCHEDULER_TIME_ZONE }}
       ODP_SNAPSHOT_BUCKET: ${{ vars.ODP_SNAPSHOT_BUCKET }}
+      # Read-only mount of the data platform's publication store into the API.
+      # Set all three or none: unset keeps market intelligence at 503, and the
+      # preflight refuses a partial binding.
+      ODAY_PUBLISHED_PRODUCTS_BUCKET: ${{ vars.ODAY_PUBLISHED_PRODUCTS_BUCKET }}
+      ODAY_PUBLISHED_PRODUCTS_PREFIX: ${{ vars.ODAY_PUBLISHED_PRODUCTS_PREFIX }}
+      ODAY_PUBLISHED_PRODUCTS_ROOT: ${{ vars.ODAY_PUBLISHED_PRODUCTS_ROOT }}
       ODP_AUDIT_WORM_SINK_URI: ${{ vars.ODP_AUDIT_WORM_SINK_URI }}
       ODP_AUDIT_WORM_WRITER_SERVICE_ACCOUNT: ${{ vars.ODP_AUDIT_WORM_WRITER_SERVICE_ACCOUNT }}
       ODP_AUDIT_WORM_RECOVERY_SERVICE_ACCOUNT: ${{ vars.ODP_AUDIT_WORM_RECOVERY_SERVICE_ACCOUNT }}
@@ -2032,7 +2094,7 @@ jobs:
       - name: Install Cosign
         uses: sigstore/cosign-installer@v3
 
-      - name: Refuse a superseded automatic dev candidate before mutation
+      - name: Re-prove the automatic dev candidate before mutation
         if: ${{ inputs.phase == 'auto' }}
         env:
           GH_TOKEN: ${{ github.token }}
@@ -2287,7 +2349,24 @@ jobs:
           ODP_DEV_ADMIN_DENIED_OPERATOR_ROLE: ${{ vars.ODP_DEV_ADMIN_DENIED_OPERATOR_ROLE }}
           ODP_DEV_BOOTSTRAP_ADMIN_USERNAME: ${{ vars.ODP_DEV_BOOTSTRAP_ADMIN_USERNAME }}
           ODP_DEV_BOOTSTRAP_ADMIN_PASSWORD: ${{ secrets.ODP_DEV_BOOTSTRAP_ADMIN_PASSWORD }}
+          # Outside the checkout, so no artifact upload can reach it.
+          ODP_SCHEDULER_RECOVERY_DIR: ${{ runner.temp }}/cloud-scheduler-recovery-${{ github.run_id }}-${{ github.run_attempt }}
         run: ./product_ops/deployment/deploy_cloud_run_waji.sh
+
+      # DEV-FIX-6D87A6B140C433A0: on cancellation the runner sends SIGINT, then
+      # SIGTERM after 7.5s, to this job's step shell only, and kills that shell
+      # 2.5s later. The deploy script below it can be left paused mid-release or
+      # still running. This step stops it and finishes the trigger restore from
+      # the record of this same attempt. `always()` steps still run after a
+      # cancellation, for at most five minutes in total. It also retries a
+      # restore that failed, so it precedes the dev live read-back.
+      - name: Restore Cloud Scheduler triggers after an interrupted release
+        if: ${{ always() && inputs.environment != 'staging' && steps.live-deploy.outcome != 'success' && steps.live-deploy.outcome != 'skipped' }}
+        env:
+          ODP_SCHEDULER_RECOVERY_DIR: ${{ runner.temp }}/cloud-scheduler-recovery-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          source product_ops/deployment/cloud_run_release_traffic.sh
+          finalize_release_scheduler_triggers "${ODP_SCHEDULER_RECOVERY_DIR}"
 
       # The deploy script promotes traffic before its last live gate and its
       # EXIT trap only logs a failed traffic/scheduler restore, so a failed live
@@ -2555,7 +2634,7 @@ jobs:
           # `executions describe` / `executions list` dumps (`*-job.json`,
           # `*-execution.json`, `*-execution-list.json`). Those carry the deployed env
           # block and secret selectors verbatim and must never leave the runner. Every
-          # file named below is written by
+          # file named below except `acceptance-prerequisite-counts.json` is written by
           # `product_ops/deployment/validate_cloud_run_live_deployment.py` (or
           # `delivery_toolchain/e2e/check_live_e2e_gate.py` or
           # `delivery_toolchain/e2e/check_remote_staging_proof.py` or
@@ -2563,6 +2642,17 @@ jobs:
           # `secret_values_redacted: true`: check names, outcomes, and env-var *names*
           # only, never a bound value. `tests/ops/test_deploy_workflow_contract.py`
           # holds this list to the receipts the deploy script actually produces.
+          #
+          # `acceptance-prerequisite-counts.json` is the exception: it has no
+          # `secret_values_redacted` field. On Dev only, the migration Job
+          # (`cloud_run_job_entrypoint.py`) prints it and `deploy_cloud_run_waji.sh`
+          # copies it here from Cloud Logging. It holds counts per simulated tenant
+          # id and role name, `counted`/`unknown` statuses with an error class or
+          # readback reason, and the release SHA, environment, Job execution and
+          # time. It names no account and carries no env value or secret. The file
+          # is absent when the deployed script does not write it or never got that
+          # far; that does not fail the upload. The raw log read beside it
+          # (`acceptance-prerequisite-logs.json`) must stay off this list.
           path: |
             .odp_data/deployment/cloud-run-preflight.json
             .odp_data/deployment/cloud-run-smoke.json
@@ -2572,6 +2662,7 @@ jobs:
             .odp_data/deployment/cloud-run-jobs/migration-validation.json
             .odp_data/deployment/cloud-run-jobs/scheduler-validation.json
             .odp_data/deployment/cloud-run-jobs/worker-validation.json
+            .odp_data/deployment/cloud-run-jobs/acceptance-prerequisite-counts.json
             .odp_data/remote-staging-proof/staging-${{ github.run_id }}.json
           if-no-files-found: ignore
 

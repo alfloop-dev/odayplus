@@ -8,10 +8,6 @@ import { webSessionCookieName } from "../../lib/auth/session";
 import { OperatorAdminConsole } from "../../../features/operator/OperatorAdminConsole";
 import { OperatorConsole } from "../../../features/operator/OperatorConsole";
 import { OperatorPasswordChange } from "../../../features/operator/OperatorPasswordChange";
-import {
-  MarketIntelligencePanel,
-  shouldShowMarketIntelligence,
-} from "../../features/market-intelligence";
 
 export const metadata: Metadata = {
   title: "Operator Console | Oday Plus",
@@ -35,12 +31,19 @@ export default async function OperatorPage({ searchParams }: PageProps) {
   }
   if (params.view === "password") return <OperatorPasswordChange />;
 
+  // Legacy Market Intelligence deep links converge into the single Network
+  // workspace inside OperatorConsole — never mount a second panel outside it.
+  const panelValue = Array.isArray(params.panel) ? params.panel[0] : params.panel;
+  const wsValue = Array.isArray(params.ws) ? params.ws[0] : params.ws;
+  const normalizedParams =
+    panelValue === "market-intelligence" && !wsValue
+      ? { ...params, ws: "network" }
+      : params;
+
   return (
-    <>
-      <OperatorConsole deploymentEnvironment={readDeploymentEnvironment()} searchParams={params} />
-      {shouldShowMarketIntelligence(params) ? (
-        <MarketIntelligencePanel searchParams={params} />
-      ) : null}
-    </>
+    <OperatorConsole
+      deploymentEnvironment={readDeploymentEnvironment()}
+      searchParams={normalizedParams}
+    />
   );
 }

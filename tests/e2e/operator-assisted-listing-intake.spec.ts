@@ -10,7 +10,7 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { AssignmentReceipt, InitialAssignmentTargetPage, CanonicalIdentityReceipt, CanonicalIntakeAssistedEntryRequestReceipt, CanonicalIntakeReceipt, MatchCaseReceipt } from "@oday-plus/openapi-client";
 
-import { test, createPgNavigationControl, loginNativeSession, nativeBrowserInput, openNativeIntakeList, openPgRadar, openPgScenario, PG_WEB, reloadPgIntake, submitNativeURL, type PgScenario } from "./_intakeScorePg";
+import { test, createPgNavigationControl, loginNativeSession, nativeBrowserInput, openNativeIntakeList, openPgRadar, openPgScenario, pgIntakePath, PG_WEB, reloadAndRead, reloadPgIntake, submitNativeURL, type PgScenario } from "./_intakeScorePg";
 
 import {
   acquireOperatorBackendLock,
@@ -163,10 +163,7 @@ async function recoverNativeCommandResponse<R extends { audit_event_id: string; 
   }
   await options.beforeReload?.(receipt, capturedKey);
   const exactPath = options.receiptPath ?? commandPath + "/receipt";
-  const restored = page.waitForResponse((response) => response.request().method() === "GET"
-    && new URL(response.url()).pathname === exactPath);
-  await page.reload();
-  let observedReceipt = await restored;
+  let [observedReceipt] = await reloadAndRead(page, [exactPath]);
   const initialReceiptStatus = observedReceipt.status();
   if (initialReceiptStatus === 409 && options.waitForReadyOnConflict) {
     expect(await observedReceipt.json()).toEqual({ detail: "CANONICAL_MATCH_CASE_CONCURRENT_CHANGE" });
@@ -1130,14 +1127,13 @@ test("canonical 4: independent reviewer completes promotion with durable Candida
     // The Intake GET, promotion lookup and job GET are separate protected
     // reads. A document load (or just the Intake response) proves none of
     // the later hydration. Bind all three without retrying any refusal.
-    const [promotionRead, jobRead, restored] = await Promise.all([
-      page.waitForResponse((response) => response.request().method() === "GET"
-        && new URL(response.url()).pathname === `/api/v1/intakes/${scenario.intake_id}/promotion-decision`),
-      page.waitForResponse((response) => response.request().method() === "GET"
-        && new URL(response.url()).pathname === `/api/v1/jobs/${receipt.site_score_job_id}/receipt`),
-      reloadPgIntake(page, scenario),
+    const [intakeRead, promotionRead, jobRead] = await reloadAndRead(page, [
+      pgIntakePath(scenario),
+      `/api/v1/intakes/${scenario.intake_id}/promotion-decision`,
+      `/api/v1/jobs/${receipt.site_score_job_id}/receipt`,
     ]);
-    expect(restored.id).toBe(scenario.intake_id);
+    expect(intakeRead.status(), await intakeRead.text()).toBe(200);
+    expect((await intakeRead.json()).id).toBe(scenario.intake_id);
     expect(promotionRead.status(), await promotionRead.text()).toBe(200);
     expect(await promotionRead.json()).toMatchObject({ promotion_decision_id: receipt.promotion_decision_id,
       candidate_site_id: receipt.candidate_site_id, site_score_job_id: receipt.site_score_job_id, status: "COMPLETED" });
@@ -1349,13 +1345,14 @@ test("retained retryable retrieval failure exposes code, correlation, recovery a
   const failure = page.getByTestId("intake-error-recovery");
   await expect(failure).toContainText("ODP-INTAKE-RETRIEVAL-TIMEOUT");
   await expect(page.getByTestId("error-retryable-badge")).toContainText(
-    "可自動重試",
+    "不可直接重試",
   );
   await expect(page.getByTestId("error-correlation-id")).not.toHaveText("—");
   await expect(page.getByTestId("error-correlation-id")).not.toHaveText(
     "UNAVAILABLE",
   );
-  await expect(page.getByTestId("error-action-retry")).toBeVisible();
+  // This retained case has no durable job, so the retry command would refuse it (503).
+  await expect(page.getByTestId("error-action-retry")).toHaveCount(0);
   await page.getByTestId("error-toggle-preserved-input").click();
   await expect(page.getByTestId("error-preserved-input-json")).toContainText(scenario.original_url);
   const restored = await reloadPgIntake(page, scenario);

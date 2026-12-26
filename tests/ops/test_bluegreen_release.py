@@ -556,7 +556,10 @@ def save():
             retry.pop("retryCount")
         if retry.get("maxRetryDuration") == "0s":
             retry.pop("maxRetryDuration")
-    path.write_text(json.dumps(data))
+    # Another gcloud may be reading: replace the file, never empty it in place.
+    partial = path.with_name(f"{path.name}.{os.getpid()}")
+    partial.write_text(json.dumps(data))
+    os.replace(partial, path)
 def flag(name, default=None):
     prefix = "--" + name + "="
     return next((arg[len(prefix):] for arg in args if arg.startswith(prefix)), default)

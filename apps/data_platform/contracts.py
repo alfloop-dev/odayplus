@@ -87,6 +87,28 @@ class BackfillWindow:
 
 
 @dataclass(frozen=True)
+class OrderRunSettlementApproval:
+    """Who approved settling one stranded orders run, why, and on what evidence."""
+
+    run_id: str
+    reason: str
+    evidence_ref: str
+    approved_by: str
+    approved_at: datetime
+    recorded_by: str
+
+    def __post_init__(self) -> None:
+        UUID(self.run_id)
+        for field_name in ("reason", "evidence_ref", "approved_by", "recorded_by"):
+            if not getattr(self, field_name).strip():
+                raise ValueError(f"{field_name} is required")
+        if self.approved_at.tzinfo is None:
+            raise ValueError("approved_at must be timezone aware")
+        if self.approved_by.strip().lower() == self.recorded_by.strip().lower():
+            raise ValueError("A settlement must be approved by someone other than its recorder")
+
+
+@dataclass(frozen=True)
 class SourceEnvelope:
     source_kind: SourceKind
     source_id: str

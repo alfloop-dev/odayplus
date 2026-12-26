@@ -6,6 +6,11 @@ import { OperatorConsole } from "../OperatorConsole";
 import { normalizeGovernanceApprovals, normalizeGovernanceStatusBoard } from "../governance/governanceEnvelope";
 import { readGovernanceViewState, type GovernanceViewState } from "../governance/governanceUrlState";
 import { catalog, previewValue, reply, selection, source } from "./fixtures/canonicalEvidenceResponses";
+// The Console loads these on first use. Resolve them during collection, so no
+// findBy* deadline has to cover compiling a module for the first time.
+import "../issueFixtures";
+import "../network/intake/useCanonicalIntakeCommand";
+import "../operatorBootstrapPayload";
 
 // Preserve the existing protected-read premise while the shell now rechecks
 // the canonical session. This is unit transport data, not a grant/principal.
@@ -315,12 +320,17 @@ describe("GovernanceWorkspace high-risk failures", () => {
 
   it("does not report an offline fixture decision as a confirmed API write", async () => {
     vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "false");
-    stubAuthenticatedFetch(vi.fn().mockRejectedValue(new Error("Explicit offline test transport")));
+    let failSnapshot!: (error: Error) => void;
+    const firstSnapshot = new Promise<Response>((_resolve, reject) => { failSnapshot = reject; });
+    stubAuthenticatedFetch(vi.fn(() => firstSnapshot));
     const onApprove = vi.fn();
     const onDecisionConfirmed = vi.fn();
     render(<GovernanceWorkspace roleId="ops-lead" callbacks={{ onApprove }} onDecisionConfirmed={onDecisionConfirmed} />);
+    // Fixture rows render before the first snapshot settles; decision controls do not.
     await screen.findByRole("heading", { name: "Close escalated service issue" });
-    fireEvent.click(screen.getByRole("button", { name: "核准" }));
+    expect(screen.queryByRole("button", { name: "核准" })).not.toBeInTheDocument();
+    failSnapshot(new Error("Explicit offline test transport"));
+    fireEvent.click(await screen.findByRole("button", { name: "核准" }));
     await waitFor(() => expect(onApprove).toHaveBeenCalledTimes(1));
     expect(onDecisionConfirmed).not.toHaveBeenCalled();
   });
@@ -443,6 +453,7 @@ describe("GovernanceWorkspace high-risk failures", () => {
     for (const heading of ["申請摘要", "系統建議", "風險說明", "決策邊界"]) {
       expect(within(screen.getByRole("article", { name: "Approval detail" })).queryByRole("heading", { name: heading })).not.toBeInTheDocument();
     }
+    expect(screen.getAllByRole("heading").map((heading) => heading.tagName)).toEqual(["H1", "H2", "H3"]);
     expect(screen.getByText("關聯：SITE-LIVE-1")).toBeInTheDocument();
     expect(screen.getByLabelText(/決策理由/)).toHaveAttribute("rows", "2");
     expect(within(screen.getByRole("navigation", { name: "Governance tabs" })).getAllByRole("button")).toHaveLength(3);
@@ -463,16 +474,19 @@ describe("GovernanceWorkspace high-risk failures", () => {
 
   it("requires a durable reason before return or reject", async () => {
     vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "true");
-    const fetchMock = vi.fn().mockResolvedValue(
-      new Response(JSON.stringify(decidingSnapshot), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      }),
-    );
+    let deliverSnapshot!: (response: Response) => void;
+    const fetchMock = vi.fn(() => new Promise<Response>((resolve) => { deliverSnapshot = resolve; }));
     stubAuthenticatedFetch( fetchMock);
 
     render(<GovernanceWorkspace roleId="ops-lead" />);
-    await screen.findByTestId("governance-workspace");
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    expect(screen.queryByRole("button", { name: "退回修改" })).not.toBeInTheDocument();
+    // The commit that first shows the pending approval also schedules the effect
+    // that resets the reason error for a newly selected approval. Deliver the
+    // rows inside act so that effect has run before the reviewer clicks.
+    await act(async () => deliverSnapshot(Response.json(decidingSnapshot)));
+    expect(screen.getByRole("heading", { name: snapshot.approvals[0].title })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "退回修改" })).toBeEnabled();
 
     fireEvent.click(screen.getByRole("button", { name: "退回修改" }));
 
@@ -583,6 +597,20 @@ function stubConsoleGovernance(governanceSnapshot: unknown, canonicalEvidence = 
   return { fetchMock, writes };
 }
 
+// The Console reads in sequence (bootstrap, then the snapshot, then the panel's
+// own sources). Follow the actual responses in that order, so one findBy*
+// deadline never has to cover the whole chain. Each path must be one the stub
+// answers; a response the test holds back itself is not awaited here. `from`
+// skips calls already made, for a second round of reads after a reload or account switch.
+async function consoleReadsSettled(fetchMock: { mock: Pick<ReturnType<typeof stubConsoleGovernance>["fetchMock"]["mock"], "calls" | "results"> }, paths: string[], from = 0) {
+  for (const path of paths) {
+    const requested = () => fetchMock.mock.calls.findIndex(([input], index) => index >= from &&
+      new URL(String(input instanceof Request ? input.url : input), "http://localhost").pathname.endsWith(path));
+    await waitFor(() => expect(requested(), `${path} was requested`).toBeGreaterThanOrEqual(0));
+    await fetchMock.mock.results[requested()].value;
+  }
+}
+
 describe("Governance decision authority in the production Operator Console mount", () => {
   beforeEach(() => {
     window.sessionStorage.clear();
@@ -609,6 +637,7 @@ describe("Governance decision authority in the production Operator Console mount
       if (recovering && url.pathname.endsWith("/snapshot")) return new Promise<Response>((resolve) => { finishSnapshot = resolve; });
     });
     render(<OperatorConsole searchParams={{ ws: "govern", tab: "evidencePackage" }} />);
+    await consoleReadsSettled(fetchMock, ["/bootstrap", "/snapshot", "/sources"]);
     await screen.findByRole("option", { name: /candidate-engineering/ });
     const reason = screen.getByLabelText("匯出理由");
     fireEvent.change(screen.getByLabelText("決策來源（SiteScore）"), { target: { value: source.decision_id } });
@@ -631,12 +660,15 @@ describe("Governance decision authority in the production Operator Console mount
       fireEvent.click(screen.getByRole("button", { name: "重新載入" }));
       expect(exportWrites()).toHaveLength(1);
       denied.mockRestore(); recovering = true;
+      const readsBeforeRecovery = fetchMock.mock.calls.length;
       fireEvent.click(screen.getByRole("button", { name: "重新載入" }));
+      await consoleReadsSettled(fetchMock, ["/bootstrap"], readsBeforeRecovery);
       await waitFor(() => expect(finishSnapshot).toBeTypeOf("function"));
       expect(reason).toBeInTheDocument(); expect(reason).not.toBeVisible();
       expect(screen.getByTestId("governance-export-button")).toBeDisabled();
       expect(exportWrites()).toHaveLength(1);
       await act(async () => { finishSnapshot(reply(decidingSnapshot)); });
+      await consoleReadsSettled(fetchMock, ["/sources"], readsBeforeRecovery);
       await waitFor(() => expect(screen.getByTestId("governance-export-button")).toBeEnabled());
       expect(screen.getByLabelText("匯出理由")).toBe(reason);
       expect(reason).toHaveValue(selection.reason); expect(reason).toBeVisible();
@@ -661,6 +693,7 @@ describe("Governance decision authority in the production Operator Console mount
         return new Promise<Response>((resolve) => { finishBootstrap = resolve; });
     }, () => ({ subject: actor, expiresAt: Math.floor(Date.now() / 1000) + 3600 }));
     render(<OperatorConsole searchParams={{ ws: "govern", tab: "evidencePackage" }} />);
+    await consoleReadsSettled(fetchMock, ["/bootstrap", "/snapshot", "/sources"]);
     await screen.findByRole("option", { name: /candidate-engineering/ });
     fireEvent.change(screen.getByLabelText("決策來源（SiteScore）"), { target: { value: source.decision_id } });
     const oldReason = screen.getByLabelText("匯出理由");
@@ -738,7 +771,7 @@ describe("Governance decision authority in the production Operator Console mount
   });
 
   it("presents decision controls for a server-verified decision actor", async () => {
-    stubConsoleGovernance(decidingSnapshot, true);
+    const { fetchMock } = stubConsoleGovernance(decidingSnapshot, true);
 
     const view = render(<OperatorConsole searchParams={{ ws: "govern" }} />);
 
@@ -752,6 +785,7 @@ describe("Governance decision authority in the production Operator Console mount
     view.rerender(<OperatorConsole searchParams={{ ws: "govern", tab: "evidencePackage" }} />);
     await screen.findByTestId("governance-export-button");
     fireEvent.click(screen.getByTestId("governance-tab-evidencePackage"));
+    await consoleReadsSettled(fetchMock, ["/sources"]);
     await screen.findByRole("option", { name: /candidate-engineering/ });
     fireEvent.change(screen.getByLabelText("決策來源（SiteScore）"), { target: { value: source.decision_id } });
     fireEvent.change(screen.getByLabelText("匯出理由"), { target: { value: selection.reason } });
@@ -884,6 +918,7 @@ describe("Governance native owner review handoff", () => {
     nav.search = "ws=govern"; vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "true");
     const { fetchMock, writes } = stubConsoleGovernance({ ...decidingSnapshot, source: "canonical", approvals: [signedSiteScore] });
     render(<OperatorConsole searchParams={{ ws: "govern" }} />);
+    await consoleReadsSettled(fetchMock, ["/bootstrap", "/snapshot"]);
     await screen.findByRole("heading", { name: signedSiteScore.title });
     const before = window.location.href;
     fireEvent.click(screen.getByRole("button", { name: /^開啟完整審查$/ }));
@@ -1214,7 +1249,7 @@ describe("Governance Data Quality external source readback", () => {
     let finishAccountARefresh!: (response: Response) => void;
     let accountAReads = 0;
 
-    stubConsoleGovernance(
+    const { fetchMock } = stubConsoleGovernance(
       canonicalStatusSnapshot,
       false,
       (url) => {
@@ -1256,6 +1291,7 @@ describe("Governance Data Quality external source readback", () => {
     );
 
     render(<OperatorConsole searchParams={{ ws: "govern", tab: "statusBoard" }} />);
+    await consoleReadsSettled(fetchMock, ["/bootstrap", "/snapshot", "/ingestion-runs", "/quarantine"]);
 
     const rowA = await screen.findByTestId("governance-external-dq-row-listing.partner_feed");
     expect(rowA).toHaveTextContent("missing_credential");
@@ -1265,6 +1301,7 @@ describe("Governance Data Quality external source readback", () => {
     await waitFor(() => expect(finishAccountARefresh).toBeTypeOf("function"));
 
     actor = "unit-account-B";
+    const readsUnderAccountA = fetchMock.mock.calls.length;
     await act(async () => {
       finishAccountARefresh(
         reply({
@@ -1286,6 +1323,7 @@ describe("Governance Data Quality external source readback", () => {
       );
     });
 
+    await consoleReadsSettled(fetchMock, ["/bootstrap", "/snapshot", "/ingestion-runs", "/quarantine"], readsUnderAccountA);
     await waitFor(() =>
       expect(screen.getByTestId("governance-external-dq")).toHaveAttribute(
         "data-dq-state",
@@ -1318,7 +1356,7 @@ describe("Governance Data Quality external source readback", () => {
       count: 1,
     });
 
-    stubConsoleGovernance(
+    const { fetchMock } = stubConsoleGovernance(
       canonicalStatusSnapshot,
       false,
       (url) => {
@@ -1336,6 +1374,7 @@ describe("Governance Data Quality external source readback", () => {
     );
 
     render(<OperatorConsole searchParams={{ ws: "govern", tab: "statusBoard" }} />);
+    await consoleReadsSettled(fetchMock, ["/bootstrap", "/snapshot"]);
     const panel = await screen.findByTestId("governance-external-dq");
     await waitFor(() => expect(pendingRuns.length).toBeGreaterThan(0));
 
@@ -1401,7 +1440,7 @@ describe("Governance Data Quality external source readback", () => {
       return reply({ detail: "not routed" }, 503);
     });
     vi.stubGlobal("fetch", fetchMock);
-    return { operatorContextCalls, externalReads };
+    return { fetchMock, operatorContextCalls, externalReads };
   }
 
   const fixtureRefusedRun = (reasonCode: string) => reply({
@@ -1423,13 +1462,14 @@ describe("Governance Data Quality external source readback", () => {
     vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "false");
     nav.search = "ws=govern&tab=statusBoard";
     window.sessionStorage.setItem("oday.operator.role", "ops-lead");
-    const { operatorContextCalls, externalReads } = stubFixtureConsole({
+    const { fetchMock, operatorContextCalls, externalReads } = stubFixtureConsole({
       session: () => ({ status: 404 }),
       operatorContext: () => ({ status: 401 }),
       runs: () => fixtureRefusedRun("provider_mode_disabled"),
     });
 
     render(<OperatorConsole searchParams={{ ws: "govern", tab: "statusBoard" }} />);
+    await consoleReadsSettled(fetchMock, ["/bootstrap", "/snapshot", "/ingestion-runs", "/quarantine"]);
     const panel = await screen.findByTestId("governance-external-dq");
     await waitFor(() => expect(panel).toHaveAttribute("data-dq-state", "ready"));
     expect(screen.getByTestId("governance-external-dq-row-listing.partner_feed")).toHaveTextContent("provider_mode_disabled");
@@ -1446,7 +1486,7 @@ describe("Governance Data Quality external source readback", () => {
     window.sessionStorage.setItem("oday.operator.role", "ops-lead");
     let signedIn = false;
     const pendingAnonymousRuns: Array<(response: Response) => void> = [];
-    const { operatorContextCalls } = stubFixtureConsole({
+    const { fetchMock, operatorContextCalls } = stubFixtureConsole({
       session: () => (signedIn ? { status: 200, subject: "unit-signed-in" } : { status: 404 }),
       operatorContext: () => ({ status: 200, tenantId: "tenant-signed-in" }),
       runs: () => signedIn
@@ -1455,13 +1495,16 @@ describe("Governance Data Quality external source readback", () => {
     });
 
     render(<OperatorConsole searchParams={{ ws: "govern", tab: "statusBoard" }} />);
+    await consoleReadsSettled(fetchMock, ["/bootstrap", "/snapshot"]);
     await screen.findByTestId("governance-external-dq");
     await waitFor(() => expect(pendingAnonymousRuns.length).toBeGreaterThan(0));
     expect(operatorContextCalls).toEqual([]);
 
     signedIn = true;
+    const readsBeforeSignIn = fetchMock.mock.calls.length;
     await act(async () => { pendingAnonymousRuns[pendingAnonymousRuns.length - 1](fixtureRefusedRun("provider_mode_disabled")); });
 
+    await consoleReadsSettled(fetchMock, ["/bootstrap", "/snapshot", "/ingestion-runs", "/quarantine"], readsBeforeSignIn);
     await waitFor(() => expect(operatorContextCalls.length).toBeGreaterThan(0));
     await waitFor(() => expect(screen.getByTestId("governance-external-dq")).toHaveAttribute("data-dq-state", "ready"));
     expect(screen.getByTestId("governance-external-dq-row-listing.partner_feed")).toHaveTextContent("missing_credential");
@@ -1472,13 +1515,14 @@ describe("Governance Data Quality external source readback", () => {
     vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "false");
     nav.search = "ws=govern&tab=statusBoard";
     window.sessionStorage.setItem("oday.operator.role", "ops-lead");
-    const { operatorContextCalls, externalReads } = stubFixtureConsole({
+    const { fetchMock, operatorContextCalls, externalReads } = stubFixtureConsole({
       session: () => ({ status: 200, subject: "unit-signed-in" }),
       operatorContext: () => ({ status: 401 }),
       runs: () => fixtureRefusedRun("provider_mode_disabled"),
     });
 
     render(<OperatorConsole searchParams={{ ws: "govern", tab: "statusBoard" }} />);
+    await consoleReadsSettled(fetchMock, ["/bootstrap", "/snapshot"]);
     const panel = await screen.findByTestId("governance-external-dq");
     await waitFor(() => expect(panel).toHaveAttribute("data-dq-state", "error"));
     expect(screen.getByTestId("governance-external-dq-error")).toHaveTextContent("無法確認目前登入作用域");

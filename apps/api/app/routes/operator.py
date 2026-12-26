@@ -40,6 +40,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, s
 from pydantic import BaseModel
 
 from modules.opsboard.application.growth import GrowthService
+from modules.opsboard.application.network_listings import FLAG_OWNER_NOT_WIRED
 from modules.opsboard.application.operator_live_repository import (
     OPERATOR_DATA_UNAVAILABLE_MESSAGE,
     OperatorLiveRepositoryError,
@@ -120,7 +121,7 @@ def create_operator_router(
     audit_log: InMemoryAuditLog | None = None,
     document_store: Any | None = None,
     job_queue: Any | None = None,
-    feature_flags: Any | None = None,
+    feature_flags: Any = FLAG_OWNER_NOT_WIRED,
     state_service: OperatorStateService | None = None,
     growth_service: GrowthService | None = None,
     listing_repository: Any | None = None,
@@ -138,6 +139,7 @@ def create_operator_router(
     avm_production_executor: Any | None = None,
     avm_depreciation_version_pin: str | None = None,
     avm_rollback_receipt: DepreciationRollbackReceipt | None = None,
+    avm_attachment_provider: Any | None = None,
     netplan_production_executor: Any | None = None,
     netplan_policy_repository: Any | None = None,
     netplan_approval_verifier: Any | None = None,
@@ -197,6 +199,11 @@ def create_operator_router(
         Principal,
         ResourceDescriptor,
     )
+
+    # Only the legacy listing writer tells "never wired" from "wired but absent".
+    listing_write_flags = feature_flags
+    if feature_flags is FLAG_OWNER_NOT_WIRED:
+        feature_flags = None
 
     active_audit_log = audit_log or InMemoryAuditLog()
     authz_engine = build_engine(audit_log=active_audit_log)
@@ -359,6 +366,7 @@ def create_operator_router(
             production_executor=avm_production_executor,
             depreciation_version_pin=avm_depreciation_version_pin, rollback_receipt=avm_rollback_receipt,
             force_production=effective_require_live_data or live_data_required(),
+            attachment_provider=avm_attachment_provider,
         )
 
     router.include_router(create_avm_dealroom_router(
@@ -378,6 +386,7 @@ def create_operator_router(
     from apps.api.app.routes.operator_modules.growth import create_growth_sub_router
     from apps.api.app.routes.operator_modules.issues import create_issues_sub_router
     from apps.api.app.routes.operator_modules.network_listings import (
+        approved_geocode_provider,
         create_network_listings_sub_router,
     )
     from apps.api.app.routes.operator_modules.network_rebalance import (
@@ -946,6 +955,8 @@ def create_operator_router(
                 seed_fixtures=allow_test_reset,
                 tenant_id=tenant_id,
                 high_risk_write_guard=listing_write_guard,
+                feature_flags=listing_write_flags,
+                job_queue=job_queue,
                 review_decision_repository=require_tenant_repository(
                     sitescore_decision_repository_for_tenant, "sitescore_decision_repository", tenant_id,
                 ),
@@ -962,6 +973,11 @@ def create_operator_router(
                 "decide_intake",
                 "retry_intake",
                 "promote_intake",
+                "adopt_geocode",
+                # The search's own HTTP lookup runs between proxy calls, outside
+                # the tenant lock; only these short writes are transactional.
+                "record_geocode_search",
+                "record_geocode_search_rejection",
             },
         )
         from modules.listing.application.candidate_score_context import CandidateScoreContextReader
@@ -1399,6 +1415,7 @@ def create_operator_router(
                 audit_log=active_audit_log,
                 service_resolver=listing_resolver,
                 heat_zone_reader=canonical_heat_zone_source,
+                geocode_provider=approved_geocode_provider(),
                 allow_reset=allow_test_reset,
             )
         )
@@ -1618,6 +1635,7 @@ def create_operator_router(
                 "listing", Action.UPDATE, engine=authz_engine
             ),
             audit_log=active_audit_log,
+            geocode_provider=approved_geocode_provider(),
         )
     )
 

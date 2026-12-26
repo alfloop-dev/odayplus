@@ -5,13 +5,16 @@ Enforces the role/action/resource/scope/state/field/risk matrix from docs/design
 
 from __future__ import annotations
 
+import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from copy import deepcopy
 from typing import Any
 
 from fastapi import HTTPException
 
 from modules.listing.domain.identity_graph import IdentityConflictError
-from shared.audit import build_security_event
+from shared.audit import AuditEvent, build_security_event
 from shared.auth import (
     AccessRequest,
     Action,
@@ -25,6 +28,56 @@ from shared.auth import (
     TenantAccessWaiverRegistry,
     check_tenant_isolation,
 )
+
+_LOGGER = logging.getLogger(__name__)
+
+
+class DeferredDenialAudit:
+    """The audit log for an access check made inside a business transaction.
+
+    An allowed check is written through, so it commits or rolls back with the
+    write it admitted. A denial is held, because the refusal it causes rolls the
+    transaction back. ``attempt_recorded`` means the caller recorded the allowed
+    attempt before the transaction, so repeating that check adds nothing. A
+    caller that records the attempt through this same audit sets it afterwards.
+    """
+
+    def __init__(self, sink: Any, *, attempt_recorded: bool = False) -> None:
+        self._sink = sink
+        self.attempt_recorded = attempt_recorded
+        self.denials: list[AuditEvent] = []
+
+    def record(self, event: AuditEvent) -> AuditEvent:
+        if event.outcome == "deny":
+            self.denials.append(event)
+            return event
+        return event if self._sink is None or self.attempt_recorded else self._sink.record(event)
+
+
+@contextmanager
+def deferred_denials(sink: Any, *, attempt_recorded: bool = False) -> Iterator[DeferredDenialAudit]:
+    """Write denials held by the enclosed transaction once it has ended.
+
+    Enclose the outermost business transaction. That transaction may hold the
+    durable audit chain, so writing a denial on another connection before it
+    ends could wait on itself. A failed write is logged and never replaces the
+    refusal, which has already been decided.
+    """
+    audit = DeferredDenialAudit(sink, attempt_recorded=attempt_recorded)
+    try:
+        yield audit
+    finally:
+        for event in audit.denials if sink is not None else ():
+            try:
+                sink.record(event)
+            except Exception:
+                _LOGGER.exception(
+                    "denial audit failed; denial still enforced "
+                    "(policy_id=%s reason=%s actor=%s action=%s resource=%s correlation_id=%s)",
+                    event.metadata.get("policy_id"), event.metadata.get("reason"),
+                    event.actor, event.action, event.resource, event.correlation_id,
+                )
+
 
 LEGAL_HOLD_FIELDS = ("hasLegalHold", "legalHold", "has_legal_hold", "legal_hold")
 
@@ -134,6 +187,91 @@ def _declared_query_scope_tenant(tenant_id: str | None) -> str | None:
     return None
 
 
+def _is_v1_intake(resource: dict[str, Any]) -> bool:
+    """Recognize a stored V1 Intake, or a reference to one, by the ID only it carries alone.
+
+    A Listing or Candidate that remembers its originating Intake has its own ID.
+    """
+    return bool(resource.get("intake_id")) and not any(
+        resource.get(name) for name in ("id", "listingId", "listing_id"))
+
+
+# The identifier of a row or proposal that names no Intake, the narrowest first.
+_OWN_IDENTIFIERS = (
+    ("decision_id", "identity_decision"), ("sla_instance_id", "sla_instance"), ("assignment_id", "assignment"),
+    ("match_case_id", "match_case"), ("property_id", "property"),
+)
+
+
+def _access_target(resource: dict[str, Any] | None, tenant_id: str | None) -> ResourceDescriptor:
+    """Name what an access record is about: one object, or a collection.
+
+    A V1 row belongs to its Intake and is named by it. A resource that carries
+    no identifier is a request to create one, so it is made on the collection,
+    in the tenant the request declares.
+    """
+    if resource is None:
+        return ResourceDescriptor(type=COLLECTION_RESOURCE_TYPE, resource_id=None,
+                                  tenant_id=_declared_query_scope_tenant(tenant_id))
+    kind, identifier = COLLECTION_RESOURCE_TYPE, None
+    if _is_v1_intake(resource):
+        kind, identifier = "intake", resource["intake_id"]
+    elif own := resource.get("id") or resource.get("listingId") or resource.get("listing_id"):
+        kind, identifier = "intake" if "url" in resource or "parsedFields" in resource else "listing", own
+    else:
+        kind, identifier = next(((name, resource[key]) for key, name in _OWN_IDENTIFIERS if resource.get(key)),
+                                (kind, identifier))
+    return ResourceDescriptor(type=kind, resource_id=identifier, tenant_id=_target_resource_tenant(resource))
+
+
+def _waiver_target(resource: dict[str, Any] | None) -> tuple[str, Any]:
+    """The type and ID a cross-tenant waiver is matched by.
+
+    Waivers were approved against these names. Recording the actual kind of a
+    target must not open or close any of them, so a kind that came later keeps
+    the name it was matched by before, and still has no ID of its own.
+    """
+    if resource is None:
+        return COLLECTION_RESOURCE_TYPE, None
+    if _is_v1_intake(resource):
+        return "listing", resource["intake_id"]
+    return ("intake" if "url" in resource or "parsedFields" in resource else "listing",
+            resource.get("id") or resource.get("listingId") or resource.get("listing_id"))
+
+
+def _refused_target(record: dict[str, Any] | None, principal: Principal) -> ResourceDescriptor:
+    """Name a refused row. A request on no stored object is a collection in the caller's tenant."""
+    target = _access_target(record, principal.tenant_id)
+    return target if target.resource_id is not None else _access_target(None, principal.tenant_id)
+
+
+def _access_event(principal: Principal, action: Action, target: ResourceDescriptor,
+                  decision: Decision, correlation_id: str | None) -> AuditEvent:
+    return build_security_event(AccessRequest(
+        principal=principal, action=action, resource=target,
+        environment=Environment(source_ip=None, attributes={"correlation_id": correlation_id or "unknown"}),
+    ), decision)
+
+
+def unavailable_flag_denial(principal: Principal, action: Action, record: dict[str, Any], *,
+                            reason: str, correlation_id: str | None) -> AuditEvent:
+    """The denial of a granted command whose rollout flag cannot be established.
+
+    ``record`` is the stored row the command was about to write. A row that
+    names no object, such as a batch that does not exist yet, is refused as a
+    collection in the caller's verified tenant.
+    """
+    return _access_event(principal, action, _refused_target(record, principal),
+                         Decision.deny(reason, policy_id="intake_feature_flag"), correlation_id)
+
+
+def intake_access_denial(principal: Principal, action: Action, record: dict[str, Any] | None, *,
+                         reason: str, correlation_id: str | None) -> AuditEvent:
+    """The denial of a stored row, or of a collection, by a rule outside ``authorize_intake_action``."""
+    return _access_event(principal, action, _refused_target(record, principal),
+                         Decision.deny(reason, policy_id="intake_authorization"), correlation_id)
+
+
 def intake_resource_in_scope(principal: Principal, resource: dict[str, Any]) -> bool:
     """Return whether every non-empty principal intake scope contains resource.
 
@@ -209,6 +347,7 @@ def authorize_intake_action(
     collection_scope: dict[str, Any] | None = None,
     collection_rows_projected: bool = False,
     required_feature_flag: tuple[str, Any] | None = None,
+    flag_read_failed: bool = False,
 ) -> None:
     """Enforce deny-by-default assisted intake authorization and segregation.
 
@@ -233,6 +372,10 @@ def authorize_intake_action(
     owner that applies current scope/ownership before pagination and authorizes
     every returned row. It never relaxes object or CREATE checks and must not
     be copied from request data. Existing collection owners keep their default.
+
+    ``flag_read_failed`` reports that the caller could not read a rollout flag its
+    operation depends on. An otherwise allowed request is then refused as
+    unavailable; a caller without the grant still gets the ordinary denial.
     """
     def map_action_to_enum(action_str: str) -> Action:
         mapping = {
@@ -260,40 +403,18 @@ def authorize_intake_action(
     # that the allow path, the deny path, and the audit trail can never disagree
     # about which tenant was actually evaluated.
     is_collection_request = resource is None
-    if is_collection_request:
-        target_tenant = _declared_query_scope_tenant(tenant_id)
-        res_type = COLLECTION_RESOURCE_TYPE
-        res_id = None
-        scope_subject = collection_scope
-    else:
-        target_tenant = _target_resource_tenant(resource)
-        res_type = "intake" if ("url" in resource or "parsedFields" in resource) else "listing"
-        res_id = resource.get("id") or resource.get("listingId") or resource.get("listing_id")
-        scope_subject = resource
+    target = _access_target(resource, tenant_id)
+    target_tenant = target.tenant_id
+    waiver_type, waiver_id = _waiver_target(resource)
+    scope_subject = collection_scope if is_collection_request else resource
 
     def _raise_and_audit(status_code: int, detail: str, *, decision: Decision | None = None) -> None:
         if audit_log is not None:
-            action_enum = map_action_to_enum(action)
-            desc = ResourceDescriptor(
-                type=res_type,
-                resource_id=res_id,
-                tenant_id=target_tenant,
-            )
-            access = AccessRequest(
-                principal=principal,
-                action=action_enum,
-                resource=desc,
-                environment=Environment(
-                    source_ip=None,
-                    attributes={"correlation_id": correlation_id or "unknown"}
-                ),
-            )
             dec = decision or Decision.deny(
                 reason=detail,
                 policy_id="intake_authorization",
             )
-            event = build_security_event(access, dec)
-            audit_log.record(event)
+            audit_log.record(_access_event(principal, map_action_to_enum(action), target, dec, correlation_id))
         raise HTTPException(status_code=status_code, detail=detail)
 
     # 1. Authenticated check
@@ -314,8 +435,8 @@ def authorize_intake_action(
     tenant_decision = check_tenant_isolation(
         principal=principal,
         resource_tenant_id=target_tenant,
-        resource_type=res_type,
-        resource_id=res_id,
+        resource_type=waiver_type,
+        resource_id=waiver_id,
         waiver=effective_waiver,
         waiver_registry=waiver_registry,
     )
@@ -530,7 +651,8 @@ def authorize_intake_action(
     # Native rollout is an additional restriction on this same authorization
     # decision, never a substitute for current role, ownership or field scope.
     # The API composition has already bound the real same-engine flag owner.
-    if required_feature_flag is not None:
+    enabled = True
+    if required_feature_flag is not None and not flag_read_failed:
         from shared.infrastructure.persistence.feature_flags import FeatureFlagStoreUnavailable
 
         key, owner = required_feature_flag
@@ -538,35 +660,22 @@ def authorize_intake_action(
             enabled = owner.is_enabled(key, tenant_id=target_tenant,
                 source_id=resource.get("source_id") if resource is not None else None)
         except FeatureFlagStoreUnavailable:
-            _raise_and_audit(status_code=503, detail="FEATURE_FLAG_STORE_UNAVAILABLE",
-                decision=Decision.deny("FEATURE_FLAG_STORE_UNAVAILABLE", policy_id="intake_feature_flag"))
-        if not enabled:
-            _raise_and_audit(status_code=403, detail="FEATURE_FLAG_DISABLED",
-                decision=Decision.deny("FEATURE_FLAG_DISABLED", policy_id="intake_feature_flag"))
+            flag_read_failed = True
+    if flag_read_failed:
+        _raise_and_audit(status_code=503, detail="FEATURE_FLAG_STORE_UNAVAILABLE",
+            decision=Decision.deny("FEATURE_FLAG_STORE_UNAVAILABLE", policy_id="intake_feature_flag"))
+    if not enabled:
+        _raise_and_audit(status_code=403, detail="FEATURE_FLAG_DISABLED",
+            decision=Decision.deny("FEATURE_FLAG_DISABLED", policy_id="intake_feature_flag"))
 
     # Mandatory immutable audit recording for all authorized intake actions
     if audit_log is not None:
-        action_enum = map_action_to_enum(action)
-        desc = ResourceDescriptor(
-            type=res_type,
-            resource_id=res_id,
-            tenant_id=target_tenant,
-        )
-        access = AccessRequest(
-            principal=principal,
-            action=action_enum,
-            resource=desc,
-            environment=Environment(
-                source_ip=None,
-                attributes={"correlation_id": correlation_id or "unknown"},
-            ),
-        )
         decision = (
             tenant_decision
             if "cross_tenant_waiver" in tenant_decision.obligations
             else Decision.allow("authorized")
         )
-        audit_log.record(build_security_event(access, decision))
+        audit_log.record(_access_event(principal, map_action_to_enum(action), target, decision, correlation_id))
 
 
 
@@ -596,6 +705,31 @@ def mask_listing(principal: Principal, listing: dict[str, Any]) -> dict[str, Any
                 masked[f"{field}_mask_reason_code"] = "FIELD_MASKED"
 
     return masked
+
+
+def mask_listing_history(principal: Principal, history: dict[str, Any]) -> dict[str, Any]:
+    """Apply the ``mask_listing`` classes to a listing's photo and value history.
+
+    A photo reference is source evidence, like ``rawSnapshot``.
+    """
+    clearance = principal.scope.clearance if principal.authenticated else DataClassification.PUBLIC
+    if clearance >= DataClassification.CONFIDENTIAL:
+        return history
+    states = [history["photos"]["current"], *history["photos"]["history"]]
+    states = [{**state, "photos": [{**photo, "objectUri": None} for photo in state["photos"]]} for state in states]
+    versions = history["versions"]
+    if clearance < DataClassification.INTERNAL:
+        versions = [{**version, "changes": [
+            {**change, "before": None, "after": None, "masked": True}
+            if change["field"] in ("address", "rent", "areaPing", "floor") else change
+            for change in version["changes"]
+        ]} for version in versions]
+    return {**history, "photos": {"current": states[0], "history": states[1:]}, "versions": versions}
+
+
+def can_read_listing_photo_content(principal: Principal) -> bool:
+    """Photo bytes carry the same class as the reference ``mask_listing_history`` withholds."""
+    return principal.authenticated and principal.scope.clearance >= DataClassification.CONFIDENTIAL
 
 
 def mask_intake(principal: Principal, intake: dict[str, Any]) -> dict[str, Any]:
@@ -652,12 +786,12 @@ def mask_intake(principal: Principal, intake: dict[str, Any]) -> dict[str, Any]:
 
             # Decide if this field is sensitive based on its name
             # INTERNAL: address, rent, areaPing, floor
-            # CONFIDENTIAL: coordinates, rawSnapshot, brokerCompany, contactEmail
+            # CONFIDENTIAL: coordinates, rawSnapshot, brokerCompany, contactEmail, photos
             # RESTRICTED: contactPhone, brokerEmail, privateNotes
             field_class = DataClassification.PUBLIC
             if key in ("address", "rent", "areaPing", "floor"):
                 field_class = DataClassification.INTERNAL
-            elif key in ("coordinates", "rawSnapshot", "brokerCompany", "contactEmail"):
+            elif key in ("coordinates", "rawSnapshot", "brokerCompany", "contactEmail", "photos"):
                 field_class = DataClassification.CONFIDENTIAL
             elif key in ("contactPhone", "brokerEmail", "privateNotes"):
                 field_class = DataClassification.RESTRICTED

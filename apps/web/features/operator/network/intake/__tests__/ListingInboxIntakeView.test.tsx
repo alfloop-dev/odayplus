@@ -397,6 +397,7 @@ describe("ListingInboxIntakeView", () => {
       id: "IN-FAIL",
       stage: "FAILED",
       failure: { code: "FETCH_TIMEOUT", summary: "timeout", nextAction: "retry", retryable: true },
+      retryAvailable: true,
     });
     render(
       <ListingInboxIntakeView
@@ -415,6 +416,68 @@ describe("ListingInboxIntakeView", () => {
     fireEvent.click(screen.getByTestId("intake-row-action-IN-FAIL"));
     expect(onRetryIntake).toHaveBeenCalledWith("IN-FAIL");
     expect(mockOnOpenDetail).not.toHaveBeenCalled();
+  });
+
+  const failure = { code: "FETCH_TIMEOUT", summary: "timeout", nextAction: "retry", retryable: true };
+  function renderRow(record: AssistedIntake, activeRoleId: React.ComponentProps<typeof ListingInboxIntakeView>["activeRoleId"] = "expansion-manager") {
+    const onRetryIntake = vi.fn();
+    render(<ListingInboxIntakeView activeRoleId={activeRoleId} busy={false} loadState="ready"
+      onAddRequested={mockOnAddRequested} onOpenDetail={mockOnOpenDetail} onRetryIntake={onRetryIntake} records={[record]} />);
+    const action = screen.getByTestId(`intake-row-action-${record.id}`);
+    return { action, onRetryIntake, row: screen.getByTestId(`intake-inbox-row-${record.id}`) };
+  }
+
+  it.each(["SUBMITTED", "CHECKING_IDENTITY", "CHECKING_SOURCE_POLICY", "RETRIEVING", "PARSING", "MATCHING", "FAILED"] as const)(
+    "retries a stopped case in %s when the backend offers it", (stage) => {
+      const { action, onRetryIntake, row } = renderRow(intake({ id: "IN-STOPPED", stage, failure: null, retryAvailable: true }));
+      expect(row).toHaveTextContent("可重試");
+      expect(action).toHaveTextContent("重試");
+      fireEvent.click(action);
+      expect(onRetryIntake).toHaveBeenCalledExactlyOnceWith("IN-STOPPED");
+      expect(mockOnOpenDetail).not.toHaveBeenCalled();
+    });
+
+  it.each([false, null, undefined])("opens the detail instead when the backend answers %s", (retryAvailable) => {
+    const { action, onRetryIntake, row } = renderRow(intake({ id: "IN-FAIL", stage: "FAILED", failure, retryAvailable }));
+    expect(action).not.toHaveTextContent("重試");
+    expect(row).toHaveTextContent(retryAvailable === false ? "不可重試" : "重試狀態尚未提供");
+    fireEvent.click(action);
+    expect(onRetryIntake).not.toHaveBeenCalled();
+    expect(mockOnOpenDetail).toHaveBeenCalledWith("IN-FAIL");
+  });
+
+  it("shows no retry to a role without the retry permission", () => {
+    const { action, onRetryIntake } = renderRow(intake({ id: "IN-FAIL", stage: "FAILED", failure, retryAvailable: true }), "pm-audit");
+    expect(action).not.toHaveTextContent("重試");
+    fireEvent.click(action);
+    expect(onRetryIntake).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["NEEDS_REVIEW", "覆核"], ["READY", "確認"], ["AWAITING_ASSISTED_ENTRY", "要求補正"],
+  ] as const)("keeps the next step of a %s case first and offers the retry beside it", (stage, label) => {
+    const { action, onRetryIntake, row } = renderRow(intake({ id: "IN-REVIEW", stage, owner: "synthetic-owner", failure, retryAvailable: true }));
+    expect(row).toHaveTextContent("可重試");
+    expect(action).toHaveTextContent(label);
+    fireEvent.click(action);
+    expect(mockOnOpenDetail).toHaveBeenCalledExactlyOnceWith("IN-REVIEW");
+    expect(onRetryIntake).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId("intake-row-retry-IN-REVIEW"));
+    expect(onRetryIntake).toHaveBeenCalledExactlyOnceWith("IN-REVIEW");
+    expect(mockOnOpenDetail).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([false, null, undefined])("offers no retry beside the review when the backend answers %s", (retryAvailable) => {
+    const { action } = renderRow(intake({ id: "IN-REVIEW", stage: "NEEDS_REVIEW", failure, retryAvailable }));
+    expect(action).toHaveTextContent("覆核");
+    expect(screen.queryByTestId("intake-row-retry-IN-REVIEW")).not.toBeInTheDocument();
+  });
+
+  it("offers one retry only: a failed case has no second button, and a role without the permission has none", () => {
+    renderRow(intake({ id: "IN-FAIL", stage: "FAILED", failure, retryAvailable: true }));
+    expect(screen.queryByTestId("intake-row-retry-IN-FAIL")).not.toBeInTheDocument();
+    renderRow(intake({ id: "IN-REVIEW", stage: "NEEDS_REVIEW", failure, retryAvailable: true }), "pm-audit");
+    expect(screen.queryByTestId("intake-row-retry-IN-REVIEW")).not.toBeInTheDocument();
   });
 
   it("renders permission denied note for unauthorized role", () => {

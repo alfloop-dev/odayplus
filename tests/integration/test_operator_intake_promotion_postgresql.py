@@ -324,7 +324,8 @@ def test_browser_retained_review_and_failure_keep_real_guards(intake_blank_db, m
     replica = _bundle(db, monkeypatch)
     try:
         read = _promotion_client(replica).get(path, headers=headers())
-        assert read.status_code == 200 and read.json() == record
+        # Only a read says whether the case can be retried; a command's receipt does not.
+        assert read.status_code == 200 and read.json() == {**record, "retryAvailable": False}
     finally:
         replica.engine.close()
 
@@ -389,7 +390,8 @@ def test_browser_retained_assisted_entry_preserves_real_correction_without_fresh
     replica = _bundle(db, monkeypatch)
     try:
         read = _promotion_client(replica).get(path, headers=headers())
-        assert read.status_code == 200 and read.json() == record
+        # Only a read says whether the case can be retried; a command's receipt does not.
+        assert read.status_code == 200 and read.json() == {**record, "retryAvailable": False}
     finally:
         replica.engine.close()
 
@@ -1717,7 +1719,7 @@ def test_native_sql_completion_rejects_stale_foreign_and_failed_producer_evidenc
         reopened.engine.close()
 
 
-def _native_route_client(bundle):
+def _native_route_client(bundle, audit_log=None):
     """Compose the original /api/v1 assisted-intake router over the native SQL bundle."""
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
@@ -1727,7 +1729,7 @@ def _native_route_client(bundle):
     app = FastAPI()
     app.state.persistence_bundle = bundle
     app.include_router(listings.create_assisted_intake_router(
-        bundle.assisted_intake_store, workflow_policy=bundle.assisted_intake_workflow_policy,
+        bundle.assisted_intake_store, audit_log=audit_log, workflow_policy=bundle.assisted_intake_workflow_policy,
     ), prefix="/api/v1")
     return TestClient(app)
 
@@ -1921,3 +1923,283 @@ def test_native_sql_promotion_routes_deny_without_document_fallback(intake_db, t
             TENANT, proposed.json()["promotion_decision_id"])["status"] == "PENDING_REVIEW"
     finally:
         bundle.engine.close()
+
+
+# --- Access records of the V1 entries that run in the native workflow unit ----
+#
+# Every row, account and score below is synthetic and lives in a throwaway database.
+
+_DENIED = "00000000-0000-0000-0000-0000000000d8"
+_ASSIGN_BODY = {"owner_subject_id": APPROVER, "owner_role": "expansion_user", "due_at": "2099-01-01T00:00:00Z",
+                "reason": "Synthetic native assignment"}
+_REASON_BODY = {"reason": "Synthetic native command"}
+# name -> (method, path, body)
+NATIVE_ENTRIES = {
+    "listInitialAssignmentTargets": ("GET", "/intakes/{intake}/assignment/targets", None),
+    "assignIntake": ("PUT", "/intakes/{intake}/assignment", _ASSIGN_BODY),
+    "getAssignIntakeReceipt": ("GET", "/intakes/{intake}/assignment/receipt", None),
+    "requestCandidatePromotion": ("POST", "/intakes/{intake}/promotion-requests", _NATIVE_REQUEST_BODY),
+    "getIntakePromotionDecision": ("GET", "/intakes/{intake}/promotion-decision", None),
+    "getPromotionDecision": ("GET", "/promotion-decisions/{promotion}", None),
+    "reviewPromotionDecision": ("POST", "/promotion-decisions/{promotion}/actions/review", _NATIVE_REVIEW_BODY),
+    "getJobReceipt": ("GET", "/jobs/{job}/receipt", None),
+    "retryJob": ("POST", "/jobs/{job}/retry", {
+        "checkpoint": "SCORE_QUEUED", "reason": "Synthetic repaired native input", "risk_acknowledged": True}),
+    "claimAssignment": ("POST", "/assignments/{assignment}/actions/claim", _REASON_BODY),
+    "getClaimAssignmentReceipt": ("GET", "/assignments/{assignment}/actions/claim/receipt", None),
+    "listAssignmentTransferTargets": ("GET", "/assignments/{assignment}/transfer-targets", None),
+    "transferAssignment": ("POST", "/assignments/{assignment}/actions/transfer", {
+        "target_owner_subject_id": APPROVER, "target_owner_role": "expansion_user",
+        "handoff_note": "Synthetic native handoff", "reason": "Synthetic native transfer"}),
+    "getTransferAssignmentReceipt": ("GET", "/assignments/{assignment}/actions/transfer/receipt", None),
+    "completeAssignment": ("POST", "/assignments/{assignment}/actions/complete", _REASON_BODY),
+    "getCompleteAssignmentReceipt": ("GET", "/assignments/{assignment}/actions/complete/receipt", None),
+    "pauseSla": ("POST", "/sla-instances/{sla}/actions/pause", {
+        "reason": "Synthetic approved hold", "expected_resume_at": "2099-01-01T00:00:00Z"}),
+    "getPauseSlaReceipt": ("GET", "/sla-instances/{sla}/actions/pause/receipt", None),
+    "resumeSla": ("POST", "/sla-instances/{sla}/actions/resume", _REASON_BODY),
+    "getResumeSlaReceipt": ("GET", "/sla-instances/{sla}/actions/resume/receipt", None),
+}
+
+
+@pytest.fixture
+def native_access(intake_db, tmp_path):
+    """One approved native decision with a queued score, and an auditor on its own connection."""
+    from types import SimpleNamespace
+
+    from shared.infrastructure.persistence.audit_log import DurableAuditLog
+    from shared.infrastructure.persistence.postgresql import PostgresEngine
+    from tests.integration.test_intake_score_delivery_postgresql import _approve_native_score
+    from tests.integration.test_network_listing_mutation_atomicity import ObservesDenials
+
+    bundle = _native_bundle(intake_db, tmp_path / "synthetic-native-access-worm")
+    other = PostgresEngine(intake_db.url(), bootstrap=False, validate_schema=False)
+    try:
+        ids, decision = _approve_native_score(intake_db, bundle)
+        with intake_db.connect() as conn:
+            conn.execute("SELECT set_config('app.tenant_id', %s, true)", (TENANT,))
+            workflow = conn.execute("SELECT assignment_id, sla_instance_id FROM workflow.sla_instances "
+                                    "WHERE intake_id=%s", (ids["intake_id"],)).fetchone()
+        names = {"intake": ids["intake_id"], "promotion": decision["promotion_decision_id"],
+                 "job": decision["site_score_job_id"], "assignment": str(workflow[0]), "sla": str(workflow[1])}
+        audit_log = ObservesDenials(bundle.engine)
+        client = _native_route_client(bundle, audit_log)
+        auditor = DurableAuditLog(other)
+
+        def call(name, actor=APPROVER, *, key="synthetic-native-access-key", version=1, body=None, **headers):
+            method, path, default = NATIVE_ENTRIES[name]
+            return client.request(method, "/api/v1" + path.format(**names), json=body or default, headers={
+                **_native_route_headers(actor, key, if_match=f'W/"{version}"'),
+                "x-correlation-id": _DENIED, **headers})
+
+        def recorded():
+            return [event for event in auditor.list_events(correlation_id=_DENIED)
+                    if event.event_type == "security.authorization"]
+
+        def business():
+            tables = ("durable_documents", "outbox_events", "durable_jobs", "audit.audit_events", "intake.intakes",
+                      "workflow.assignments", "workflow.assignment_transitions", "workflow.sla_instances",
+                      "workflow.sla_transitions", "workflow.sla_pause_intervals", "workflow.jobs",
+                      "workflow.outbox_events", "expansion.promotion_decisions", "expansion.candidate_sites")
+            with other.transaction():
+                other.query_one("SELECT set_config('app.tenant_id', ?, true)", (TENANT,))
+                present = [table for table in tables
+                           if other.query_one("SELECT to_regclass(?) AS name", (table,))["name"]]
+                assert len(present) >= 11, present
+                return {table: [dict(row) for row in other.query(f"SELECT * FROM {table} ORDER BY 1, 2")]
+                        for table in present}
+
+        yield SimpleNamespace(bundle=bundle, db=intake_db, ids=ids, names=names, client=client, call=call,
+                              audit_log=audit_log, auditor=auditor, other=other, recorded=recorded, business=business)
+    finally:
+        other.close()
+        bundle.engine.close()
+
+
+def _refused_once(case, name, response, reason, actor=APPROVER):
+    events = case.recorded()
+    print(name, response.status_code, response.text,
+          [(event.outcome, event.action, event.resource, event.metadata["reason"]) for event in events])
+    assert (response.status_code, response.json()["detail"]) == (403, reason)
+    (denial,) = events
+    assert denial.outcome == "deny" and denial.metadata["reason"] == reason and denial.actor == actor
+    assert denial.action == ("view" if NATIVE_ENTRIES[name][0] == "GET" else "update")
+    assert denial.metadata["tenant_id"] == TENANT and denial.metadata["policy_id"] == "intake_authorization"
+    # The record is written after the transaction it refuses, never inside it.
+    assert case.audit_log.open_transactions == [False]
+    assert case.auditor.verify_chain().ok
+    return denial
+
+
+@pytest.mark.parametrize("name", list(NATIVE_ENTRIES))
+def test_native_entry_refused_outside_the_callers_scope_keeps_one_denial(native_access, name):
+    """The unit itself refuses a restricted caller, before any entry asks for a role."""
+    before = native_access.business()
+    response = native_access.call(name, **{"x-region-ids": str(uuid4())})
+    denial = _refused_once(native_access, name, response, "SCOPE_DENIED")
+    assert denial.resource == f"intake/{native_access.names['intake']}"
+    assert native_access.business() == before
+
+
+# Transfer targets ask only the workflow registry, which the next test covers.
+@pytest.mark.parametrize("name", [name for name in NATIVE_ENTRIES if name != "listAssignmentTransferTargets"])
+def test_native_entry_refused_without_a_role_keeps_one_denial(native_access, name):
+    before = native_access.business()
+    response = native_access.call(name, **{"x-roles": "pricing_manager"})
+    denial = _refused_once(native_access, name, response, "ROLE_DENIED")
+    assert denial.resource == f"intake/{native_access.names['intake']}"
+    assert native_access.business() == before
+
+
+@pytest.mark.parametrize("name", [name for name in NATIVE_ENTRIES
+                                  if "ssign" in name or "Sla" in name])
+def test_native_entry_refused_by_the_workflow_registry_keeps_one_denial(native_access, monkeypatch, name):
+    """The caller holds the role, but the registry no longer lists the account."""
+    def withdrawn(*_args, **_kwargs):
+        raise PermissionError("Synthetic registry grant was withdrawn")
+
+    policy = type(native_access.bundle.assisted_intake_workflow_policy)
+    for check in ("authorize_sla_actor", "resolve_assignment", "list_initial_assignment_targets"):
+        monkeypatch.setattr(policy, check, withdrawn, raising=False)
+    before = native_access.business()
+    response = native_access.call(name)
+    reason = {"assignIntake": "ASSIGNMENT_SCOPE_DENIED", "listInitialAssignmentTargets": "ASSIGNMENT_SCOPE_DENIED",
+              "listAssignmentTransferTargets": "OWNERSHIP_REQUIRED"}.get(name, "ROLE_DENIED")
+    denial = _refused_once(native_access, name, response, reason)
+    assert denial.resource == f"intake/{native_access.names['intake']}"
+    assert native_access.business() == before
+
+
+@pytest.mark.parametrize("name", ["getJobReceipt", "getIntakePromotionDecision", "getPromotionDecision"])
+def test_native_read_refused_to_a_non_owner_keeps_one_denial(native_access, name):
+    before = native_access.business()
+    response = native_access.call(name, **{"x-roles": "expansion_user"})
+    _refused_once(native_access, name, response, "OWNERSHIP_REQUIRED")
+    assert native_access.business() == before
+
+
+def test_native_self_review_refusal_keeps_one_denial(intake_db, native_access):
+    pending = _seed_native_ready_intake(intake_db, h3_index="8929a1d4d6bffff")
+    proposed = native_access.bundle.canonical_intakes().request_promotion(
+        TENANT, MANAGER, intake_id=pending["intake_id"], expected_intake_version=3, target_format_code="ODAY_G2",
+        reason="Synthetic pending request", gate_snapshot_sha256="a" * 64,
+        idempotency_key="synthetic-native-pending-request")
+    native_access.names["promotion"] = proposed["promotion_decision_id"]
+    before = native_access.business()
+    response = native_access.call("reviewPromotionDecision", MANAGER, version=proposed["version"])
+    denial = _refused_once(native_access, "reviewPromotionDecision", response, "SELF_REVIEW_DENIED", MANAGER)
+    assert denial.resource == f"intake/{pending['intake_id']}"
+    assert native_access.business() == before
+
+
+def test_native_refusal_that_is_not_a_permission_adds_no_denial(native_access):
+    """A stale version is a conflict: the allowed attempt rolls back with it, as before."""
+    before = native_access.business()
+    assert native_access.call("claimAssignment", MANAGER, version=9).status_code == 409
+    assert native_access.call("retryJob", version=9).status_code == 409
+    assert native_access.recorded() == []
+    assert native_access.business() == before
+
+
+def test_allowed_native_entries_keep_their_access_records(native_access):
+    """The matrix entries record each allowed attempt once; the others record none, now as before."""
+    reads = ["getJobReceipt", "getIntakePromotionDecision", "getPromotionDecision"]
+    for name in reads:
+        response = native_access.call(name)
+        assert response.status_code == 200, response.text
+    # The records of an allowed attempt name the Intake, exactly as a refusal does.
+    allowed = ("allow", "view", f"intake/{native_access.names['intake']}", "authorized", APPROVER)
+    assert [(event.outcome, event.action, event.resource, event.metadata["reason"], event.actor)
+            for event in native_access.recorded()] == [allowed] * 3
+
+    paused = native_access.call("pauseSla", key="synthetic-native-allowed-pause")
+    assert paused.status_code == 200, paused.text
+    after = native_access.business()
+    again = native_access.call("pauseSla", key="synthetic-native-allowed-pause")
+    assert again.status_code == 200 and again.json() == paused.json(), again.text
+    assert native_access.business() == after
+    receipt = native_access.call("getPauseSlaReceipt", key="synthetic-native-allowed-pause")
+    assert receipt.status_code == 200, receipt.text
+    assert len(native_access.recorded()) == 3
+
+
+def test_replayed_native_promotion_request_adds_no_business_audit(intake_db, native_access):
+    """Each allowed attempt is recorded once, as before; the replay writes no second business audit."""
+    ids = _seed_native_ready_intake(intake_db, h3_index="8929a1d4d6bffff")
+    native_access.names["intake"] = ids["intake_id"]
+    first = native_access.call("requestCandidatePromotion", MANAGER, version=3)
+    assert first.status_code == 202, first.text
+    after = native_access.business()
+    again = native_access.call("requestCandidatePromotion", MANAGER, version=3)
+    assert again.status_code == 202 and again.json() == first.json(), again.text
+    assert again.headers["idempotency-replayed"] == "true"
+    assert native_access.business() == after
+    assert [(event.outcome, event.action) for event in native_access.recorded()] == [("allow", "update")] * 2
+
+
+def test_unwritable_native_denial_keeps_the_refusal_and_is_logged(native_access, caplog):
+    from tests.integration.test_network_listing_mutation_atomicity import RejectsDenials
+
+    native_access.client = _native_route_client(native_access.bundle, RejectsDenials(native_access.bundle.engine))
+    response = native_access.client.get(
+        "/api/v1" + NATIVE_ENTRIES["getJobReceipt"][1].format(**native_access.names),
+        headers={**_native_route_headers(APPROVER, "synthetic-native-unwritable", roles="pricing_manager"),
+                 "x-correlation-id": _DENIED})
+    assert (response.status_code, response.json()["detail"]) == (403, "ROLE_DENIED")
+    assert native_access.recorded() == []
+    (logged,) = [row for row in caplog.records if "denial audit failed" in row.getMessage()]
+    assert logged.levelname == "ERROR" and logged.exc_info and "ROLE_DENIED" in logged.getMessage()
+
+
+@pytest.mark.parametrize("name,roles,outcome", [
+    ("getJobReceipt", "site_reviewer", "allow"),
+    ("getJobReceipt", "pricing_manager", "deny"),
+    ("claimAssignment", "pricing_manager", "deny"),
+])
+def test_native_entry_and_flag_change_finish_when_they_interleave(native_access, monkeypatch, name, roles, outcome):
+    """Flag administration locks its row, then the audit chain; a native entry must not wait on that row.
+
+    The entry stops where it writes its access record: an allowed record holds the audit chain inside the
+    transaction, a denial is written after it. The change then takes the flag row and needs the same chain.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from shared.infrastructure.persistence.feature_flags import DurableFeatureFlagRegistry
+    from shared.infrastructure.persistence.postgresql import PostgresDocumentStore
+    from tests.intake_workflow_fixture import seed_synthetic_intake_read_flag
+
+    case, key = native_access, "assisted_intake_v1_read"
+    admin = DurableFeatureFlagRegistry(PostgresDocumentStore(case.other))
+    admin.initialize_defaults()
+    seed_synthetic_intake_read_flag(admin, TENANT)
+    recorded, row_held = Event(), Event()
+    record, put_flag = case.audit_log.record, admin.store.compare_and_put
+
+    def record_then_wait(event):
+        stored = record(event) if event.outcome == "allow" else None
+        recorded.set()
+        assert row_held.wait(30), "Synthetic flag coordination timed out"
+        return stored or record(event)
+
+    def put_then_report(*args, **kwargs):
+        stored = put_flag(*args, **kwargs)
+        row_held.set()
+        return stored
+
+    monkeypatch.setattr(case.audit_log, "record", record_then_wait)
+    monkeypatch.setattr(admin.store, "compare_and_put", put_then_report)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            pending = pool.submit(case.call, name, **{"x-roles": roles})
+            assert recorded.wait(30), "The entry wrote no access record"
+            change = pool.submit(admin.execute, "disable", key, actor="synthetic-independent-admin",
+                                 correlation_id="synthetic-native-flag-change", audit_log=case.auditor)
+            change.result(timeout=60)
+            response = pending.result(timeout=60)
+    finally:
+        row_held.set()
+    assert response.status_code == (200 if outcome == "allow" else 403), response.text
+    assert [event.outcome for event in case.recorded()] == [outcome]
+    assert len(case.auditor.list_events(correlation_id="synthetic-native-flag-change")) == 1
+    assert case.auditor.verify_chain().ok

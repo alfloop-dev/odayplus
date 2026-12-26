@@ -169,7 +169,7 @@ export function HeatZoneMergeSplitPanel({
 
   return (
     <div className={styles.panel} data-testid="heatzone-merge-split-panel">
-      <div className={styles.panelHeader}>
+      <div className={`${styles.panelHeader} ${styles.mergeSplitPanelHeader}`}>
         <div>
           <span className={styles.kicker}>空間治理</span>
           <h3 style={{ margin: "4px 0" }}>熱區合併／拆分提案審批 (Merge & Split Governance)</h3>
@@ -217,26 +217,17 @@ export function HeatZoneMergeSplitPanel({
       )}
 
       {isLoading ? (
-        <div style={{ padding: "32px", textAlign: "center", color: "#64748b" }}>
+        <div style={{ padding: "32px", textAlign: "center", color: "#475569" }}>
           正在載入熱區合併／拆分提案數據…
         </div>
       ) : filteredProposals.length === 0 ? (
-        <div style={{ padding: "32px", textAlign: "center", color: "#64748b" }} data-testid="empty-proposals">
+        <div style={{ padding: "32px", textAlign: "center", color: "#475569" }} data-testid="empty-proposals">
           目前無符合條件的合併／拆分提案。
         </div>
       ) : (
-        <div style={{ display: "grid", gridTemplateColumns: "320px 1fr", gap: "16px", marginTop: "12px" }}>
+        <div className={styles.mergeSplitLayout}>
           {/* Proposal List */}
-          <div
-            style={{
-              border: "1px solid #e2e8f0",
-              borderRadius: "8px",
-              overflowY: "auto",
-              maxHeight: "560px",
-              backgroundColor: "#ffffff",
-            }}
-            data-testid="proposal-list"
-          >
+          <div className={styles.mergeSplitList} data-testid="proposal-list">
             {filteredProposals.map((prop) => {
               const isSelected = activeProposal?.proposal_id === prop.proposal_id;
               const isMerged = prop.composition_kind === "MERGED";
@@ -272,10 +263,10 @@ export function HeatZoneMergeSplitPanel({
                         fontWeight: 600,
                         color:
                           prop.status === "APPROVED"
-                            ? "#16a34a"
+                            ? "#15803d"
                             : prop.status === "REJECTED"
-                            ? "#dc2626"
-                            : "#d97706",
+                            ? "#b91c1c"
+                            : "#b45309",
                       }}
                     >
                       {prop.status}
@@ -284,7 +275,7 @@ export function HeatZoneMergeSplitPanel({
                   <div style={{ marginTop: "6px", fontWeight: 700, fontSize: "13px", color: "#1e293b" }}>
                     {prop.zone_id}
                   </div>
-                  <div style={{ fontSize: "11px", color: "#64748b", marginTop: "4px" }}>
+                  <div style={{ fontSize: "11px", color: "#475569", marginTop: "4px" }}>
                     NDCG 增益: +{(prop.ndcg_gain * 100).toFixed(1)}% | 關聯度: {prop.correlation_rho.toFixed(2)}
                   </div>
                 </div>
@@ -294,18 +285,10 @@ export function HeatZoneMergeSplitPanel({
 
           {/* Proposal Detail & Preview */}
           {activeProposal && (
-            <div
-              style={{
-                border: "1px solid #e2e8f0",
-                borderRadius: "8px",
-                padding: "16px",
-                backgroundColor: "#ffffff",
-              }}
-              data-testid="proposal-detail"
-            >
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
-                <div>
-                  <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
+            <div className={styles.mergeSplitDetail} data-testid="proposal-detail">
+              <div className={styles.mergeSplitDetailHeader}>
+                <div className={styles.mergeSplitDetailHeading}>
+                  <div className={styles.mergeSplitDetailTitleRow}>
                     <h4 style={{ margin: 0, fontSize: "16px", color: "#0f172a" }}>
                       {activeProposal.zone_id}
                     </h4>
@@ -324,12 +307,12 @@ export function HeatZoneMergeSplitPanel({
                       {activeProposal.composition_kind}
                     </span>
                   </div>
-                  <div style={{ fontSize: "12px", color: "#64748b", marginTop: "4px" }}>
+                  <div className={styles.mergeSplitDetailMeta}>
                     提案 ID: {activeProposal.proposal_id} | 模型: {activeProposal.model_version} | 政策: {activeProposal.policy_version_id}
                   </div>
                 </div>
 
-                <div style={{ display: "flex", gap: "8px" }}>
+                <div className={styles.mergeSplitDetailActions}>
                   <button
                     type="button"
                     onClick={handlePreview}
@@ -365,7 +348,7 @@ export function HeatZoneMergeSplitPanel({
                           padding: "6px 14px",
                           borderRadius: "6px",
                           border: "none",
-                          backgroundColor: "#16a34a",
+                          backgroundColor: "#15803d",
                           color: "#ffffff",
                           fontSize: "12px",
                           fontWeight: 700,
@@ -398,34 +381,27 @@ export function HeatZoneMergeSplitPanel({
               </div>
 
               {/* Metrics Cards */}
-              <div
-                style={{
-                  display: "grid",
-                  gridTemplateColumns: "repeat(4, 1fr)",
-                  gap: "10px",
-                  margin: "16px 0",
-                }}
-              >
+              <div className={styles.mergeSplitMetricsGrid}>
                 <div style={{ padding: "10px", backgroundColor: "#f8fafc", borderRadius: "6px", border: "1px solid #e2e8f0" }}>
-                  <div style={{ fontSize: "11px", color: "#64748b" }}>預期 NDCG 增益</div>
-                  <div style={{ fontSize: "18px", fontWeight: 800, color: "#16a34a", marginTop: "2px" }}>
+                  <div style={{ fontSize: "11px", color: "#475569" }}>預期 NDCG 增益</div>
+                  <div style={{ fontSize: "18px", fontWeight: 800, color: "#15803d", marginTop: "2px" }}>
                     +{(activeProposal.ndcg_gain * 100).toFixed(2)}%
                   </div>
                 </div>
                 <div style={{ padding: "10px", backgroundColor: "#f8fafc", borderRadius: "6px", border: "1px solid #e2e8f0" }}>
-                  <div style={{ fontSize: "11px", color: "#64748b" }}>自相殘殺殘差縮減</div>
+                  <div style={{ fontSize: "11px", color: "#475569" }}>自相殘殺殘差縮減</div>
                   <div style={{ fontSize: "18px", fontWeight: 800, color: "#2563eb", marginTop: "2px" }}>
                     -{(activeProposal.cannibalization_variance_reduction * 100).toFixed(1)}%
                   </div>
                 </div>
                 <div style={{ padding: "10px", backgroundColor: "#f8fafc", borderRadius: "6px", border: "1px solid #e2e8f0" }}>
-                  <div style={{ fontSize: "11px", color: "#64748b" }}>實績相關係數 (ρ)</div>
+                  <div style={{ fontSize: "11px", color: "#475569" }}>實績相關係數 (ρ)</div>
                   <div style={{ fontSize: "18px", fontWeight: 800, color: "#0f172a", marginTop: "2px" }}>
                     {activeProposal.correlation_rho.toFixed(2)}
                   </div>
                 </div>
                 <div style={{ padding: "10px", backgroundColor: "#f8fafc", borderRadius: "6px", border: "1px solid #e2e8f0" }}>
-                  <div style={{ fontSize: "11px", color: "#64748b" }}>需求斷層指數</div>
+                  <div style={{ fontSize: "11px", color: "#475569" }}>需求斷層指數</div>
                   <div style={{ fontSize: "18px", fontWeight: 800, color: "#0f172a", marginTop: "2px" }}>
                     {activeProposal.disconnect_index.toFixed(2)}
                   </div>
@@ -433,7 +409,7 @@ export function HeatZoneMergeSplitPanel({
               </div>
 
               {/* Details & Reasons */}
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "12px", fontSize: "12px" }}>
+              <div className={styles.mergeSplitDetailsGrid}>
                 <div>
                   <h5 style={{ margin: "0 0 6px 0", color: "#475569" }}>涵蓋 H3 單元成員 ({activeProposal.member_cell_ids.length})</h5>
                   <div
@@ -483,7 +459,7 @@ export function HeatZoneMergeSplitPanel({
                             ))}
                           </div>
                         ))}
-                        <div style={{ color: "#64748b", fontFamily: "inherit" }}>
+                        <div style={{ color: "#475569", fontFamily: "inherit" }}>
                           核准一次即同時建立以上全部子熱區，父熱區同時退場。
                         </div>
                       </div>
@@ -495,7 +471,7 @@ export function HeatZoneMergeSplitPanel({
                     ))}
                   </ul>
                   {activeProposal.parent_zone_id && (
-                    <div style={{ marginTop: "8px", color: "#64748b" }}>
+                    <div style={{ marginTop: "8px", color: "#475569" }}>
                       父熱區 ID: <code>{activeProposal.parent_zone_id}</code>
                     </div>
                   )}
@@ -528,7 +504,7 @@ export function HeatZoneMergeSplitPanel({
                 <div style={{ marginTop: "14px", padding: "10px", backgroundColor: "#f1f5f9", borderRadius: "6px", fontSize: "12px" }}>
                   <strong>審批記錄:</strong> 由 <code>{activeProposal.approved_by}</code> 於 {activeProposal.approved_at || activeProposal.created_at} 處理。
                   {activeProposal.rejection_reason && (
-                    <div style={{ color: "#dc2626", marginTop: "4px" }}>
+                    <div style={{ color: "#b91c1c", marginTop: "4px" }}>
                       拒絕原因: {activeProposal.rejection_reason}
                     </div>
                   )}
@@ -542,49 +518,35 @@ export function HeatZoneMergeSplitPanel({
       {/* Approve Modal */}
       {showApproveModal && (
         <div
+          className={styles.mergeSplitModalOverlay}
           data-testid="approve-modal"
-          style={{
-            position: "fixed",
-            top: 0,
-            left: 0,
-            right: 0,
-            bottom: 0,
-            backgroundColor: "rgba(0,0,0,0.5)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            zIndex: 1000,
-          }}
         >
           <div
-            style={{
-              backgroundColor: "#ffffff",
-              borderRadius: "8px",
-              padding: "24px",
-              width: "480px",
-              maxWidth: "90%",
-              boxShadow: "0 20px 25px -5px rgba(0, 0, 0, 0.1)",
-            }}
+            aria-labelledby="heatzone-approve-modal-title"
+            aria-modal="true"
+            className={styles.mergeSplitModalCard}
+            role="dialog"
           >
-            <h4 style={{ margin: "0 0 12px 0", fontSize: "16px", color: "#0f172a" }}>
+            <h4 id="heatzone-approve-modal-title" style={{ margin: "0 0 12px 0", fontSize: "16px", color: "#0f172a" }}>
               確認核准熱區拓撲提案
             </h4>
             <p style={{ fontSize: "13px", color: "#475569", margin: "0 0 16px 0" }}>
               核准將寫入 <code>expansion.heatzone_composition</code> Append-Only 歷史，並將現有衝突活躍關聯自動軟性回滾 (Soft-Rollback)。
             </p>
             <div style={{ marginBottom: "16px" }}>
-              <label style={{ display: "block", fontSize: "12px", fontWeight: 700, marginBottom: "6px", color: "#334155" }}>
+              <label htmlFor="heatzone-approve-notes" style={{ display: "block", fontSize: "12px", fontWeight: 700, marginBottom: "6px", color: "#334155" }}>
                 決策附註 / Override 說明 (選填)
               </label>
               <textarea
+                className={styles.mergeSplitModalTextarea}
+                id="heatzone-approve-notes"
                 rows={3}
                 value={operatorNotes}
                 onChange={(e) => setOperatorNotes(e.target.value)}
                 placeholder="例如：依 Q3 實績吸收率確認合併..."
-                style={{ width: "100%", padding: "8px", borderRadius: "6px", border: "1px solid #cbd5e1", fontSize: "13px" }}
               />
             </div>
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: "8px" }}>
+            <div className={styles.mergeSplitModalActions}>
               <button
                 type="button"
                 onClick={() => setShowApproveModal(false)}
@@ -598,7 +560,7 @@ export function HeatZoneMergeSplitPanel({
                 onClick={handleApprove}
                 disabled={actionInProgress}
                 data-testid="btn-confirm-approve"
-                style={{ padding: "8px 16px", borderRadius: "6px", border: "none", backgroundColor: "#16a34a", color: "#ffffff", fontWeight: 700, cursor: "pointer" }}
+                style={{ padding: "8px 16px", borderRadius: "6px", border: "none", backgroundColor: "#15803d", color: "#ffffff", fontWeight: 700, cursor: "pointer" }}
               >
                 {actionInProgress ? "處理中…" : "確認核准並寫入"}
               </button>
@@ -610,49 +572,35 @@ export function HeatZoneMergeSplitPanel({
       {/* Reject Modal */}
       {showRejectModal && (
         <div
+          className={styles.mergeSplitModalOverlay}
           data-testid="reject-modal"
-          style={{
-            position: "fixed",
-            top: 0,
-            left: 0,
-            right: 0,
-            bottom: 0,
-            backgroundColor: "rgba(0,0,0,0.5)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            zIndex: 1000,
-          }}
         >
           <div
-            style={{
-              backgroundColor: "#ffffff",
-              borderRadius: "8px",
-              padding: "24px",
-              width: "480px",
-              maxWidth: "90%",
-              boxShadow: "0 20px 25px -5px rgba(0, 0, 0, 0.1)",
-            }}
+            aria-labelledby="heatzone-reject-modal-title"
+            aria-modal="true"
+            className={styles.mergeSplitModalCard}
+            role="dialog"
           >
-            <h4 style={{ margin: "0 0 12px 0", fontSize: "16px", color: "#0f172a" }}>
+            <h4 id="heatzone-reject-modal-title" style={{ margin: "0 0 12px 0", fontSize: "16px", color: "#0f172a" }}>
               拒絕熱區拓撲提案
             </h4>
             <p style={{ fontSize: "13px", color: "#475569", margin: "0 0 16px 0" }}>
               請輸入拒絕理由。拒絕記錄將寫入審計軌跡以供合規與覆盤。
             </p>
             <div style={{ marginBottom: "16px" }}>
-              <label style={{ display: "block", fontSize: "12px", fontWeight: 700, marginBottom: "6px", color: "#334155" }}>
+              <label htmlFor="heatzone-reject-reason" style={{ display: "block", fontSize: "12px", fontWeight: 700, marginBottom: "6px", color: "#334155" }}>
                 拒絕理由 (必填) *
               </label>
               <textarea
+                className={styles.mergeSplitModalTextarea}
+                id="heatzone-reject-reason"
                 rows={3}
                 value={rejectionReason}
                 onChange={(e) => setRejectionReason(e.target.value)}
                 placeholder="例如：行政區邊界不連續或待商圈重評估..."
-                style={{ width: "100%", padding: "8px", borderRadius: "6px", border: "1px solid #cbd5e1", fontSize: "13px" }}
               />
             </div>
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: "8px" }}>
+            <div className={styles.mergeSplitModalActions}>
               <button
                 type="button"
                 onClick={() => setShowRejectModal(false)}

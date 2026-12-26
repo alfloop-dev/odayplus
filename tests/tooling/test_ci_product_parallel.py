@@ -42,6 +42,7 @@ from tests.tooling.test_ci_orchestrator_parallel import (
     ORCHESTRATOR_CHECK,
     ORCHESTRATOR_SHARD_JOB,
     ORCHESTRATOR_TEST_STEP,
+    VISUAL_AUDIT_CAPTURE_FILE,
     orchestrator_shard_argvs,
 )
 
@@ -170,6 +171,7 @@ PRODUCT_UNIT_COMMAND = (
     " --ignore=tests/security --ignore=tests/e2e/test_acceptance_coverage.py"
     " --ignore=tests/e2e/test_live_business_journeys.py"
     " --ignore=tests/e2e/test_live_journey_evidence_coverage.py"
+    " --ignore=tests/e2e/test_visual_audit_capture.py"
     " tests modules apps shared models -n auto"
 )
 RECEIPT_UNIT_FILE = "tests/e2e/test_acceptance_coverage.py"
@@ -177,7 +179,9 @@ LIVE_JOURNEY_UNIT_FILES = (
     "tests/e2e/test_live_business_journeys.py",
     "tests/e2e/test_live_journey_evidence_coverage.py",
 )
-ORCHESTRATOR_E2E_UNIT_FILES = (RECEIPT_UNIT_FILE, *LIVE_JOURNEY_UNIT_FILES)
+# E2E files the orchestrator shards own alone, one shard each.
+SHARD_OWNED_E2E_FILES = (*LIVE_JOURNEY_UNIT_FILES, VISUAL_AUDIT_CAPTURE_FILE)
+ORCHESTRATOR_E2E_UNIT_FILES = (RECEIPT_UNIT_FILE, *SHARD_OWNED_E2E_FILES)
 SECURITY_UNIT_FILE = "tests/security/test_security_unit.py"
 # The required product-security lane runs `make security`; this is the one
 # pytest line of that existing Makefile recipe, matched verbatim (no marker
@@ -199,7 +203,7 @@ SYNTHETIC_SELECTION_TREE = (
     "tests/tooling/test_tooling_unit.py",
     "infra/test_infra_unit.py",
     RECEIPT_UNIT_FILE,
-    *LIVE_JOURNEY_UNIT_FILES,
+    *SHARD_OWNED_E2E_FILES,
     "tests/e2e/test_other_e2e_unit.py",
     SECURITY_UNIT_FILE,
     "tests/unit/test_product_unit.py",
@@ -453,6 +457,12 @@ def test_receipt_unit_file_has_one_owner_in_tooling_and_mixed_scope(
             id="tooling-only",
         ),
         pytest.param(
+            ["delivery_toolchain/e2e/capture_visual_audit.mjs", VISUAL_AUDIT_CAPTURE_FILE],
+            "development_tooling",
+            False,
+            id="visual-capture-tooling-only",
+        ),
+        pytest.param(
             ["modules/opsboard/application/governance.py"],
             "product_or_mixed",
             True,
@@ -466,7 +476,7 @@ def test_receipt_unit_file_has_one_owner_in_tooling_and_mixed_scope(
         ),
     ],
 )
-def test_live_journey_suites_run_once_and_block_required_check_in_every_scope(
+def test_shard_owned_e2e_suites_run_once_and_block_required_check_in_every_scope(
     ci_workflow: dict[str, Any],
     tmp_path: Path,
     paths: list[str],
@@ -483,7 +493,7 @@ def test_live_journey_suites_run_once_and_block_required_check_in_every_scope(
     product_condition = str(jobs["product-lint-unit"].get("if", ""))
     assert (expected_scope != "development_tooling") is product_runs
     assert "needs.change-scope.outputs.scope != 'development_tooling'" in product_condition
-    for target in LIVE_JOURNEY_UNIT_FILES:
+    for target in SHARD_OWNED_E2E_FILES:
         owners = [shard for shard, files in shards.items() if target in files]
         assert len(owners) == 1, (target, owners)
         assert target in selected["orchestrator"]
@@ -529,6 +539,8 @@ def test_security_files_have_one_required_owner_and_no_omission(
         ("product-repeats", LIVE_JOURNEY_UNIT_FILES[0]),
         ("tooling-omits", LIVE_JOURNEY_UNIT_FILES[1]),
         ("product-repeats", LIVE_JOURNEY_UNIT_FILES[1]),
+        ("tooling-omits", VISUAL_AUDIT_CAPTURE_FILE),
+        ("product-repeats", VISUAL_AUDIT_CAPTURE_FILE),
     ],
 )
 def test_receipt_unit_selection_rejects_omission_or_duplicate_run(
@@ -1283,7 +1295,8 @@ def test_verify_change_review_scope_for_contract_test_deliverable() -> None:
 
 def test_quarterly_password_browser_is_a_required_isolated_supplement() -> None:
     workflow = yaml.safe_load(CI_WORKFLOW_PATH.read_text())
-    steps = workflow["jobs"]["product-e2e-gate"]["steps"]
+    assert E2E_SUPPLEMENTAL_LANE in workflow["jobs"][E2E_CHECK]["needs"]
+    steps = workflow["jobs"][E2E_SUPPLEMENTAL_LANE]["steps"]
     by_name = {step.get("name"): step for step in steps}
     name = "Verify area planning drafts with password session and PostgreSQL"
     quarter = by_name[name]
@@ -1300,11 +1313,258 @@ def test_quarterly_password_browser_is_a_required_isolated_supplement() -> None:
     order = [step.get("name") for step in steps]
     assert order.index("Build personal listing search supplemental fixture") < order.index(name)
     assert order.index("Verify personal listing search with canonical API and PostgreSQL") < order.index(name)
-    assert order.index(name) < order.index("Run product E2E dev merge gate")
     diagnostics = by_name["Preserve supplemental area planning3 diagnostics"]
     assert diagnostics["if"] == "always()"
     assert diagnostics["with"]["retention-days"] == 90
     assert diagnostics["with"]["path"] == "${{ runner.temp }}/product-e2e-supplemental/area-planning3/"
+
+
+# --- product E2E lanes behind the one required check ---------------------------
+
+E2E_CHECK = "product-e2e-gate"
+E2E_ACCEPTANCE_LANE = "product-e2e-acceptance"
+E2E_SUPPLEMENTAL_LANE = "product-e2e-supplemental"
+E2E_LANES = (E2E_ACCEPTANCE_LANE, E2E_SUPPLEMENTAL_LANE)
+E2E_VERDICT_STEP = "Verify every product E2E lane succeeded"
+E2E_LANE_IF = "${{ needs.change-scope.outputs.scope != 'development_tooling' }}"
+E2E_CHECK_IF = "${{ always() && needs.change-scope.outputs.scope != 'development_tooling' }}"
+E2E_BOOTSTRAP_STEP = "Install product E2E dependencies"
+WEB_BUILD_COMMAND = "npm run build --workspace=@oday-plus/web"
+E2E_FIXTURE_BUILD = "Build personal listing search supplemental fixture"
+E2E_PRODUCTION_BUILD = "Build production Web for the native portion of the product packet"
+# Every step the former single serial job ran after its bootstrap, by owning
+# lane, in order. Moving a check means moving it here; none may be dropped.
+E2E_LANE_STEPS = {
+    E2E_SUPPLEMENTAL_LANE: [
+        "Verify Store Ops Package 10 geometry and accessibility",
+        "Preserve supplemental geometry45 Playwright diagnostics",
+        "Verify Governance long-record geometry at 390 and 1024",
+        "Preserve supplemental Governance visual2 Playwright diagnostics",
+        E2E_FIXTURE_BUILD,
+        "Verify personal listing search with canonical API and PostgreSQL",
+        "Preserve supplemental personal listing search3 diagnostics",
+        "Verify area planning drafts with password session and PostgreSQL",
+        "Preserve supplemental area planning3 diagnostics",
+    ],
+    E2E_ACCEPTANCE_LANE: [
+        E2E_PRODUCTION_BUILD,
+        "Run product E2E dev merge gate",
+        "Collect current-source product E2E evidence",
+        "Preserve product E2E execution evidence",
+        "Preserve product E2E startup diagnostics",
+    ],
+}
+# What each check executes, so a renamed or emptied step cannot stand in for it.
+E2E_CHECK_COMMANDS = {
+    "--config tests/visual/operator-store-ops-parity.config.ts": E2E_SUPPLEMENTAL_LANE,
+    "--config tests/visual/operator-governance-long-records.config.ts": E2E_SUPPLEMENTAL_LANE,
+    "--config tests/visual/operator-personal-listing-search.config.ts": E2E_SUPPLEMENTAL_LANE,
+    "--config tests/visual/operator-area-planning-draft.config.ts": E2E_SUPPLEMENTAL_LANE,
+    "make product-e2e-gate": E2E_ACCEPTANCE_LANE,
+    "delivery_toolchain/e2e/collect_ci_product_e2e_evidence.py": E2E_ACCEPTANCE_LANE,
+}
+E2E_ARTIFACT_PATHS = {
+    "product-e2e-supplemental-geometry45": "${{ runner.temp }}/product-e2e-supplemental/geometry45/",
+    "product-e2e-supplemental-governance-visual2": "${{ runner.temp }}/product-e2e-supplemental/governance-visual2/",
+    "product-e2e-supplemental-personal-search3": "${{ runner.temp }}/product-e2e-supplemental/personal-search3/",
+    "product-e2e-supplemental-area-planning3": "${{ runner.temp }}/product-e2e-supplemental/area-planning3/",
+    "product-e2e-evidence": "${{ runner.temp }}/product-e2e-evidence/",
+    "product-e2e-startup": (
+        ".odp_data/e2e-diagnostics/source-identity.json\n"
+        ".odp_data/e2e-diagnostics/compose-ps.txt\n"
+        ".odp_data/e2e-diagnostics/compose-tail.log\n"
+    ),
+}
+
+
+def assert_e2e_check_reports_every_lane(jobs: dict[str, Any]) -> None:
+    check = jobs[E2E_CHECK]
+    # Without always() a failed lane would leave the check skipped, and a
+    # skipped required check counts as passing.
+    assert check.get("if") == E2E_CHECK_IF
+    assert check.get("needs") == ["freeze-policy", "change-scope", *E2E_LANES]
+    assert check.get("continue-on-error", False) is False
+    assert "strategy" not in check and "name" not in check, "the required check must be one job with one name"
+    verdict = check["steps"][-1]
+    assert set(verdict) == {"name", "env", "run"}, "the verdict may not be skipped or softened"
+    assert verdict["name"] == E2E_VERDICT_STEP
+    assert sorted(verdict["env"].values()) == sorted(f"${{{{ needs.{lane}.result }}}}" for lane in E2E_LANES)
+    for lane in E2E_LANES:
+        job = jobs[lane]
+        assert job.get("if") == E2E_LANE_IF
+        assert job.get("needs") == ["freeze-policy", "change-scope"]
+        assert job.get("continue-on-error", False) is False
+        assert "strategy" not in job
+        assert 0 < job["timeout-minutes"] <= 45
+
+
+def run_e2e_verdict(jobs: dict[str, Any], results: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    """Execute the check's own script with the results GitHub would substitute."""
+    verdict = jobs[E2E_CHECK]["steps"][-1]
+    env = {key: value for key, value in os.environ.items() if key not in verdict["env"]}
+    for key, expression in verdict["env"].items():
+        lane = re.fullmatch(r"\$\{\{ needs\.([a-z0-9-]+)\.result \}\}", expression).group(1)
+        # GitHub substitutes an empty string for a lane absent from `needs`.
+        env[key] = results.get(lane, "")
+    return subprocess.run(["bash", "-e", "-c", verdict["run"]], env=env, capture_output=True, text=True, check=False)
+
+
+def e2e_check_result(jobs: dict[str, Any], scope: str, results: dict[str, str]) -> str:
+    """The result GitHub records for the check, given the scope output and lane results."""
+    assert_e2e_check_reports_every_lane(jobs)
+    if scope == "development_tooling":
+        return "skipped"
+    return "success" if run_e2e_verdict(jobs, results).returncode == 0 else "failure"
+
+
+def test_e2e_check_always_reports_every_lane(ci_workflow: dict[str, Any]) -> None:
+    assert_e2e_check_reports_every_lane(ci_workflow["jobs"])
+    policy = json.loads((ROOT / ".github/branch-protection/policy.json").read_text())
+    assert E2E_CHECK in policy["required_status_checks"]
+    assert not set(E2E_LANES) & set(policy["required_status_checks"])
+
+
+@pytest.mark.parametrize("lane", E2E_LANES)
+@pytest.mark.parametrize("result", ["failure", "cancelled", "skipped", "", "Success", "neutral"])
+def test_e2e_check_fails_unless_every_lane_succeeded(ci_workflow: dict[str, Any], lane: str, result: str) -> None:
+    jobs = ci_workflow["jobs"]
+    passing = dict.fromkeys(E2E_LANES, "success")
+    assert run_e2e_verdict(jobs, passing).returncode == 0
+    completed = run_e2e_verdict(jobs, {**passing, lane: result})
+    assert completed.returncode == 1, completed.stdout + completed.stderr
+    # The report names the lane at fault and no other.
+    assert re.findall(r"::error::(\S+)", completed.stdout) == [lane]
+    assert run_e2e_verdict(jobs, dict.fromkeys(E2E_LANES, result)).returncode == 1
+
+
+@pytest.mark.parametrize(("paths", "scope"), [
+    pytest.param([".github/workflows/ci.yml", ".orchestrator/common.py"], "development_tooling", id="tooling-only"),
+    pytest.param(["modules/adlift/domain/incrementality.py"], "product_or_mixed", id="product"),
+    pytest.param([".orchestrator/common.py", "modules/adlift/domain/incrementality.py"], "product_or_mixed", id="mixed"),
+])
+def test_e2e_check_follows_the_change_scope(ci_workflow: dict[str, Any], paths: list[str], scope: str) -> None:
+    """Classify real paths with the production manifest, then follow lanes and check."""
+    jobs = ci_workflow["jobs"]
+    assert classify_paths(paths, load_manifest())["scope"] == scope
+    ran = {lane: runs_in_scope(jobs[lane]["if"], scope) for lane in E2E_LANES}
+    if scope == "development_tooling":
+        assert not any(ran.values())
+        assert e2e_check_result(jobs, scope, dict.fromkeys(E2E_LANES, "skipped")) == "skipped"
+        return
+    assert all(ran.values())
+    assert e2e_check_result(jobs, scope, dict.fromkeys(E2E_LANES, "success")) == "success"
+    for result in ("failure", "cancelled", "skipped"):
+        for lane in E2E_LANES:
+            assert e2e_check_result(jobs, scope, {**dict.fromkeys(E2E_LANES, "success"), lane: result}) == "failure"
+
+
+def test_e2e_check_fails_when_the_scope_was_never_decided(ci_workflow: dict[str, Any]) -> None:
+    """A failed classifier has no output and skips the lanes; that is not a tooling skip."""
+    assert e2e_check_result(ci_workflow["jobs"], "", dict.fromkeys(E2E_LANES, "skipped")) == "failure"
+
+
+@pytest.mark.parametrize(("label", "mutate"), [
+    ("always dropped", lambda jobs: jobs[E2E_CHECK].update({"if": E2E_LANE_IF})),
+    ("skipped in every scope", lambda jobs: jobs[E2E_CHECK].update({"if": "false"})),
+    ("lane not awaited", lambda jobs: jobs[E2E_CHECK]["needs"].remove(E2E_SUPPLEMENTAL_LANE)),
+    ("lane result unread", lambda jobs: jobs[E2E_CHECK]["steps"][-1]["env"].popitem()),
+    ("verdict softened", lambda jobs: jobs[E2E_CHECK]["steps"][-1].update({"continue-on-error": True})),
+    ("verdict skipped", lambda jobs: jobs[E2E_CHECK]["steps"][-1].update({"if": "success()"})),
+    ("check failure ignored", lambda jobs: jobs[E2E_CHECK].update({"continue-on-error": True})),
+    ("lane failure ignored", lambda jobs: jobs[E2E_ACCEPTANCE_LANE].update({"continue-on-error": True})),
+    ("lane condition narrowed", lambda jobs: jobs[E2E_SUPPLEMENTAL_LANE].update({"if": "github.event_name == 'push'"})),
+    ("lane budget raised", lambda jobs: jobs[E2E_ACCEPTANCE_LANE].update({"timeout-minutes": 46})),
+])
+def test_e2e_check_rejects_each_weakening(ci_workflow: dict[str, Any], label: str, mutate: Any) -> None:
+    jobs = deepcopy(ci_workflow["jobs"])
+    mutate(jobs)
+    with pytest.raises(AssertionError):
+        assert_e2e_check_reports_every_lane(jobs)
+
+
+def assert_e2e_checks_run_exactly_once(jobs: dict[str, Any]) -> None:
+    for lane, expected in E2E_LANE_STEPS.items():
+        names = [step.get("name") for step in jobs[lane]["steps"]]
+        # The lane is its bootstrap and then exactly these steps.
+        assert names[names.index(E2E_BOOTSTRAP_STEP) + 1:] == expected, lane
+        for step in jobs[lane]["steps"]:
+            assert step.get("continue-on-error", False) is False, step.get("name")
+            if str(step.get("name")).startswith(("Verify ", "Build ", "Run ")):
+                assert "if" not in step, step.get("name")
+            if str(step.get("name")).startswith(("Preserve ", "Collect ")):
+                assert step.get("if") == "always()", step.get("name")
+    for command, owner in E2E_CHECK_COMMANDS.items():
+        owners = [
+            job_name
+            for job_name, job in jobs.items()
+            for step in job.get("steps", [])
+            for _ in range(str(step.get("run") or "").count(command))
+        ]
+        assert owners == [owner], f"{command}: {owners}"
+
+
+def test_e2e_checks_run_exactly_once_across_the_lanes(ci_workflow: dict[str, Any]) -> None:
+    assert_e2e_checks_run_exactly_once(ci_workflow["jobs"])
+
+
+@pytest.mark.parametrize(("label", "mutate"), [
+    ("check dropped", lambda jobs: jobs[E2E_SUPPLEMENTAL_LANE]["steps"].pop(7)),
+    ("diagnostics dropped", lambda jobs: jobs[E2E_SUPPLEMENTAL_LANE]["steps"].pop()),
+    ("check repeated in the other lane", lambda jobs: jobs[E2E_ACCEPTANCE_LANE]["steps"].append(
+        deepcopy(jobs[E2E_SUPPLEMENTAL_LANE]["steps"][7]))),
+    ("gate repeated in the check", lambda jobs: jobs[E2E_CHECK]["steps"].insert(3, {"run": "make product-e2e-gate"})),
+    ("check emptied", lambda jobs: jobs[E2E_SUPPLEMENTAL_LANE]["steps"][7].update(run="true")),
+    ("check tolerated", lambda jobs: jobs[E2E_ACCEPTANCE_LANE]["steps"][8].update({"continue-on-error": True})),
+    ("check made conditional", lambda jobs: jobs[E2E_SUPPLEMENTAL_LANE]["steps"][9].update({"if": "failure()"})),
+])
+def test_e2e_check_ownership_rejects_omission_or_duplicate(
+    ci_workflow: dict[str, Any], label: str, mutate: Any,
+) -> None:
+    jobs = deepcopy(ci_workflow["jobs"])
+    mutate(jobs)
+    with pytest.raises(AssertionError):
+        assert_e2e_checks_run_exactly_once(jobs)
+
+
+def test_each_e2e_lane_owns_its_database_browser_and_web_build(ci_workflow: dict[str, Any]) -> None:
+    jobs = ci_workflow["jobs"]
+    for lane in E2E_LANES:
+        # Both lanes hold a check that opens this address, so both start it.
+        service = jobs[lane]["services"]["listing-search-postgres"]
+        assert service["image"] == "postgis/postgis:16-3.5"
+        assert service["ports"] == ["5438:5432"]
+        users = [step["name"] for step in jobs[lane]["steps"] if "127.0.0.1:5438" in str(step.get("env"))]
+        assert users, lane
+        bootstrap = next(step for step in jobs[lane]["steps"] if step.get("name") == E2E_BOOTSTRAP_STEP)
+        assert bootstrap["run"] == "make product-e2e-bootstrap"
+
+    # One build per lane, directly ahead of the first check that starts it: both
+    # builds write apps/web/.next, so the last build in a lane is what is served.
+    for lane, build_name, consumer, mode, binding in (
+        (E2E_SUPPLEMENTAL_LANE, E2E_FIXTURE_BUILD,
+         "Verify personal listing search with canonical API and PostgreSQL", "poc", "fixture"),
+        (E2E_ACCEPTANCE_LANE, E2E_PRODUCTION_BUILD, "Run product E2E dev merge gate", "production", "live"),
+    ):
+        steps = jobs[lane]["steps"]
+        build, = [step for step in steps if step.get("run") == WEB_BUILD_COMMAND]
+        assert build["name"] == build_name
+        assert steps[steps.index(build) + 1]["name"] == consumer
+        for prefix in ("", "NEXT_PUBLIC_"):
+            assert build["env"][f"{prefix}ODP_PRODUCT_MODE"] == mode
+            assert build["env"][f"{prefix}ODP_DATA_BINDING_MODE"] == binding
+
+
+def test_e2e_artifacts_keep_their_names_paths_and_single_owner(ci_workflow: dict[str, Any]) -> None:
+    uploads: dict[str, str] = {}
+    for lane in (*E2E_LANES, E2E_CHECK):
+        for step in ci_workflow["jobs"][lane]["steps"]:
+            if "actions/upload-artifact" not in str(step.get("uses", "")):
+                continue
+            name = step["with"]["name"].removesuffix("-${{ github.run_id }}-${{ github.run_attempt }}")
+            assert name != step["with"]["name"] and name not in uploads
+            assert step["with"]["retention-days"] == 90
+            uploads[name] = step["with"]["path"]
+    assert uploads == E2E_ARTIFACT_PATHS
 
 
 # --- protected checkout denial on every existing workflow checkout -------------
@@ -1312,18 +1572,18 @@ def test_quarterly_password_browser_is_a_required_isolated_supplement() -> None:
 # Every existing workflow that checks out this repository, and how many times.
 PROTECTED_CHECKOUT_WORKFLOWS = {
     "assisted-intake-design-validation.yml": 1,
-    "ci.yml": 12,
+    "ci.yml": 14,
     "deploy-dev.yml": 7,
     "emgi-consumer-boundary.yml": 1,
     "merge-queue-review-gate.yml": 1,
     "promote-dev-to-main.yml": 1,
     "tooling-scope-review-gate.yml": 1,
 }
-PROTECTED_CHECKOUT_TOTAL = 24
+PROTECTED_CHECKOUT_TOTAL = 26
 # Jobs whose gates diff, walk or prove ancestry; a shallow clone would silently weaken them.
 FULL_HISTORY_JOBS = {
     "assisted-intake-design-validation.yml": {"validate-contract-package"},
-    "ci.yml": {"change-scope", "product-lint-unit", "product-db", "product-api-contract", "product-e2e-gate"},
+    "ci.yml": {"change-scope", "product-lint-unit", "product-db", "product-api-contract", "product-e2e-acceptance"},
     "deploy-dev.yml": {"release_phase", "build", "admission", "automatic_admission", "deploy", "staging_closeout", "staging_retained_cleanup"},
     "emgi-consumer-boundary.yml": {"boundary"},
     "merge-queue-review-gate.yml": {"review-gate"},
@@ -1374,12 +1634,14 @@ RELEASE_SHA_INPUT = "${{ inputs.release_sha }}"
 # Nothing but this exact equality may run before the proof, so no extra read or
 # command can touch a denied body and no weakened comparison can pass.
 IDENTITY_ASSERTIONS = {
-    # Auto proves its trusted checkout equals inputs.release_sha; cleanup validates
-    # an older retained release with the workflow commit it checked out.
+    # Auto and cleanup validate with the workflow commit they checked out: auto may
+    # release a commit dev has moved past (automatic_dev preflight proves the
+    # ancestry), cleanup an older retained release.
     ("deploy-dev.yml", "release_phase"): (
         "Assert exact release SHA is checked out",
         "set -euo pipefail\n" + _head_equality_script("POLICY_SHA", "the phase policy commit"),
-        "POLICY_SHA", "${{ inputs.phase == 'cleanup' && github.sha || inputs.release_sha }}", "step",
+        "POLICY_SHA",
+        "${{ (inputs.phase == 'auto' || inputs.phase == 'cleanup') && github.sha || inputs.release_sha }}", "step",
     ),
     ("deploy-dev.yml", "build"): (
         "Assert exact release SHA is checked out",
@@ -1574,7 +1836,7 @@ def protected_checkout_violations(name: str, workflow: dict[str, Any]) -> list[s
         violations.extend(_inherited_execution_violations(here, workflow, job))
         if checkout["uses"] != "actions/checkout@v4":
             violations.append(f"{here}: checkout version changed: {checkout['uses']}")
-        always_ci = name == "ci.yml" and job_name in {ORCHESTRATOR_CHECK, "product", "automatic-dev-release"}
+        always_ci = name == "ci.yml" and job_name in {ORCHESTRATOR_CHECK, "product", E2E_CHECK, "automatic-dev-release"}
         job_preflight = preflight_run
         preflight_keys = {"name", "run"}
         if always_ci:
@@ -1847,7 +2109,11 @@ def _mutated_job(name: str, job: str, mutate: Any) -> list[str]:
         ("intake ref injected", "assisted-intake-design-validation.yml", "validate-contract-package",
          lambda s: s[1]["with"].update({"ref": "main"})),
         ("ci lane deny omitted", "ci.yml", "product-db", lambda s: s[1]["with"].pop("sparse-checkout")),
-        ("ci lane history lost", "ci.yml", "product-e2e-gate", lambda s: s[1]["with"].pop("fetch-depth")),
+        ("ci lane history lost", "ci.yml", E2E_ACCEPTANCE_LANE, lambda s: s[1]["with"].pop("fetch-depth")),
+        ("e2e supplement deny omitted", "ci.yml", E2E_SUPPLEMENTAL_LANE, lambda s: s[1]["with"].pop("sparse-checkout")),
+        ("e2e supplement proof removed", "ci.yml", E2E_SUPPLEMENTAL_LANE, lambda s: s.pop(2)),
+        ("e2e check ignores policy result", "ci.yml", E2E_CHECK, lambda s: s[0].pop("env")),
+        ("e2e check proof removed", "ci.yml", E2E_CHECK, lambda s: s.pop(2)),
         ("ci shard deny omitted", "ci.yml", ORCHESTRATOR_SHARD_JOB, lambda s: s[1]["with"].pop("sparse-checkout")),
         ("ci shard freeze history lost", "ci.yml", ORCHESTRATOR_SHARD_JOB, lambda s: s[1]["with"].pop("fetch-depth")),
         ("ci check ignores policy result", "ci.yml", ORCHESTRATOR_CHECK, lambda s: s[0].pop("env")),

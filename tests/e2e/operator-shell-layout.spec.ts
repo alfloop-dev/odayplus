@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import AxeBuilder from "@axe-core/playwright";
-import { expect, type Page } from "@playwright/test";
+import { expect, type Page, type TestInfo } from "@playwright/test";
 import { test, loginNativeSession, nativeBrowserInput, submitNativeURL } from "./_intakeScorePg";
 import { openOperatorWorkspace } from "./_operatorPersona";
 import type { OperatorHeatZone } from "../../apps/web/features/operator/types";
@@ -112,10 +112,595 @@ function measureWorkspaceFocusInDocument(element: Element) {
   };
 }
 
+// Shared measurement of the keyboard focus ring on the active element. Reads
+// the painted ring box, not the control box: a ring outside a scroll container
+// is clipped even when the control itself is fully visible.
+// Self-contained because Playwright serializes it into the browser.
+function measureFocusRingInDocument() {
+  const element = document.activeElement as HTMLElement;
+  const style = getComputedStyle(element);
+  const outlineWidth = parseFloat(style.outlineWidth);
+  const reach = outlineWidth + parseFloat(style.outlineOffset);
+  const box = element.getBoundingClientRect();
+  const ring = { left: box.left - reach, top: box.top - reach, right: box.right + reach, bottom: box.bottom + reach };
+  const clippedBy: string[] = [];
+  const clip = (name: string, area: { left: number; top: number; right: number; bottom: number }) => {
+    if (ring.left < area.left - 0.5 || ring.top < area.top - 0.5
+      || ring.right > area.right + 0.5 || ring.bottom > area.bottom + 0.5) clippedBy.push(name);
+  };
+  clip("viewport", { left: 0, top: 0, right: document.documentElement.clientWidth, bottom: innerHeight });
+  const header = document.querySelector('[data-screen-label="Top Navigation"]')!.getBoundingClientRect();
+  if (ring.top < header.bottom - 0.5) clippedBy.push("sticky header");
+  for (let node = element.parentElement; node && node !== document.body; node = node.parentElement) {
+    const overflow = getComputedStyle(node);
+    if (overflow.overflowX === "visible" && overflow.overflowY === "visible") continue;
+    const outer = node.getBoundingClientRect();
+    const left = outer.left + node.clientLeft;
+    const top = outer.top + node.clientTop;
+    clip(node.getAttribute("aria-label") ?? node.getAttribute("data-testid") ?? node.tagName,
+      { left, top, right: left + node.clientWidth, bottom: top + node.clientHeight });
+  }
+  const parse = (color: string) => {
+    const [r, g, b, a = 1] = color.match(/[\d.]+/g)!.map(Number);
+    return [r, g, b, a];
+  };
+  // Composite background colours from the page up; controls here have no
+  // background images, so this is the colour painted beside the ring.
+  const background = (node: Element | null): number[] => {
+    if (!node) return [255, 255, 255];
+    const below = background(node.parentElement);
+    const [r, g, b, a] = parse(getComputedStyle(node).backgroundColor);
+    return [r, g, b].map((channel, index) => channel * a + below[index] * (1 - a));
+  };
+  const luminance = (rgb: number[]) => {
+    const [r, g, b] = rgb.map((channel) => channel / 255)
+      .map((channel) => (channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const contrast = (first: number[], second: number[]) => {
+    const [light, dark] = [luminance(first), luminance(second)].sort((a, b) => b - a);
+    return (light + 0.05) / (dark + 0.05);
+  };
+  const outline = parse(style.outlineColor);
+  return {
+    focusVisible: element.matches(":focus-visible"),
+    outlineStyle: style.outlineStyle, outlineWidth, outlineColor: style.outlineColor, outlineAlpha: outline[3],
+    outlineOffset: style.outlineOffset,
+    box: { left: box.left, top: box.top, right: box.right, bottom: box.bottom }, ring, clippedBy,
+    // The ring touches the control on one side and its surroundings on the other.
+    minContrast: Math.min(contrast(outline, background(element)), contrast(outline, background(element.parentElement))),
+  };
+}
+
 async function openWorkspace(page: Page, workspace: string) {
   await openOperatorWorkspace(page, workspace);
   await expect(page.getByTestId("operator-topbar-inner")).toBeVisible();
   await expect(page.locator('[data-testid="operator-console"] > main')).not.toBeEmpty();
+}
+
+// ODP-P10-REMOTE-VISUAL-APPROVAL-001-DEV-7 reconnects here for the parent
+// ODP-P10-REMOTE-VISUAL-APPROVAL-001: local synthetic keyboard evidence only,
+// never Staging evidence or human visual approval.
+type RingWorkspace = "govern" | "growth";
+const RING_WIDTHS: readonly number[] = [390, 1440];
+const INVITE_MODAL_WIDTHS: readonly number[] = [390, 1024, 1440];
+const EVIDENCE_CHIP = 'section[aria-label="隨附證據"] button[aria-pressed]';
+const RING_CONTROLS: Record<RingWorkspace, ReadonlyArray<{ kind: string; selector: string }>> = {
+  govern: [
+    { kind: "tab", selector: '[data-testid^="governance-tab-"]' },
+    { kind: "evidenceChip", selector: EVIDENCE_CHIP },
+  ],
+  growth: [
+    { kind: "entryCard", selector: 'a[data-testid^="growth-entry-"]' },
+    { kind: "tab", selector: 'a[data-testid^="growth-tab-"]' },
+    { kind: "actionCard", selector: "a[data-growth-item-id]" },
+  ],
+};
+
+// Computed values recorded from the stylesheet before the focus rings were
+// split out: separating :focus-visible must not restyle hover or selection.
+const HOVER_AND_SELECTED = {
+  govern: {
+    governTabHover: { color: "rgb(15, 23, 42)", background: "rgba(0, 0, 0, 0)", border: "rgb(15, 23, 42)", borderWidth: "0px",
+      underline: "2px rgba(0, 0, 0, 0)", shadow: "none", outline: "none" },
+    governTabSelected: { color: "rgb(46, 58, 151)", background: "rgba(0, 0, 0, 0)", border: "rgb(46, 58, 151)", borderWidth: "0px",
+      underline: "2px rgb(46, 58, 151)", shadow: "none", outline: "none" },
+    chipHover: { color: "rgb(19, 94, 107)", background: "rgb(226, 244, 246)", border: "rgb(19, 94, 107)", borderWidth: "0px",
+      underline: "0px rgb(19, 94, 107)", shadow: "none", outline: "solid" },
+    chipSelected: { color: "rgb(19, 94, 107)", background: "rgb(226, 244, 246)", border: "rgb(19, 94, 107)", borderWidth: "0px",
+      underline: "0px rgb(19, 94, 107)", shadow: "none", outline: "none" },
+  },
+  growth: {
+    entryCardHover: { color: "rgb(28, 35, 51)", background: "rgb(255, 255, 255)", border: "rgb(185, 196, 238)", borderWidth: "1px",
+      underline: "1px rgb(185, 196, 238)", shadow: "rgba(18, 24, 58, 0.07) 0px 4px 14px 0px", outline: "none" },
+    growthTabHover: { color: "rgb(46, 58, 151)", background: "rgba(0, 0, 0, 0)", border: "rgb(46, 58, 151)", borderWidth: "0px",
+      underline: "2px rgba(0, 0, 0, 0)", shadow: "none", outline: "none" },
+    growthTabSelected: { color: "rgb(46, 58, 151)", background: "rgba(0, 0, 0, 0)", border: "rgb(46, 58, 151)", borderWidth: "0px",
+      underline: "2px rgb(46, 58, 151)", shadow: "none", outline: "none" },
+    actionCardHover: { color: "rgb(28, 35, 51)", background: "rgb(255, 255, 255)", border: "rgb(185, 196, 238)", borderWidth: "1px",
+      underline: "1px rgb(185, 196, 238)", shadow: "none", outline: "none" },
+    actionCardSelected: { color: "rgb(28, 35, 51)", background: "rgb(241, 244, 253)", border: "rgb(185, 196, 238)", borderWidth: "1px",
+      underline: "1px rgb(185, 196, 238)", shadow: "none", outline: "none" },
+  },
+};
+
+async function expectHoverAndSelectedUnchanged(page: Page, workspace: RingWorkspace, width: number, testInfo: TestInfo) {
+  // The synthetic data must supply every control: absence is a failure, not a pass.
+  for (const { selector } of RING_CONTROLS[workspace]) {
+    await expect(page.locator(selector).first()).toBeVisible({ timeout: 30_000 });
+  }
+  const appearance = (selector: string) => page.locator(selector).first().evaluate((element) => {
+    const style = getComputedStyle(element);
+    return { color: style.color, background: style.backgroundColor, border: style.borderTopColor,
+      borderWidth: style.borderTopWidth, underline: `${style.borderBottomWidth} ${style.borderBottomColor}`,
+      shadow: style.boxShadow, outline: style.outlineStyle };
+  });
+  const hovered = async (selector: string) => {
+    await page.locator(selector).first().hover();
+    // Entry cards transition over 120ms; finish running transitions first.
+    await page.locator(selector).first().evaluate((element) =>
+      Promise.all(element.getAnimations().map((animation) => animation.finished)));
+    return appearance(selector);
+  };
+  const observed: Record<string, Awaited<ReturnType<typeof appearance>>> = {};
+  if (workspace === "govern") {
+    observed.governTabHover = await hovered('[data-testid^="governance-tab-"]:not([aria-current])');
+    observed.governTabSelected = await appearance('[data-testid^="governance-tab-"][aria-current="page"]');
+    observed.chipHover = await hovered(EVIDENCE_CHIP);
+    await page.locator(EVIDENCE_CHIP).first().click();
+    await page.mouse.move(0, 0);
+    const selected = 'section[aria-label="隨附證據"] button[aria-pressed="true"]';
+    await expect(page.locator(selected)).toHaveCount(1);
+    observed.chipSelected = await appearance(selected);
+  } else {
+    observed.entryCardHover = await hovered('a[data-testid^="growth-entry-"]');
+    observed.growthTabHover = await hovered('a[data-testid^="growth-tab-"]:not([aria-current])');
+    observed.growthTabSelected = await appearance('a[data-testid^="growth-tab-"][aria-current="page"]');
+    observed.actionCardHover = await hovered('a[data-growth-item-id]:not([aria-current])');
+    await page.mouse.move(0, 0);
+    observed.actionCardSelected = await appearance('a[data-growth-item-id][aria-current="true"]');
+  }
+  await testInfo.attach(`hover-selected-${workspace}-${width}.json`, {
+    body: JSON.stringify(observed, null, 2), contentType: "application/json",
+  });
+  expect(observed, `${workspace} hover and selected appearance at ${width}px`).toEqual(HOVER_AND_SELECTED[workspace]);
+}
+
+async function expectKeyboardFocusRings(page: Page, workspace: RingWorkspace, width: number, testInfo: TestInfo) {
+  const controls = RING_CONTROLS[workspace];
+  await page.evaluate(() => document.fonts.ready);
+  const expected: Record<string, number> = {};
+  for (const { kind, selector } of controls) expected[kind] = await page.locator(selector).count();
+  const total = Object.values(expected).reduce((sum, count) => sum + count, 0);
+
+  // Only the starting point is set by script; every measured control is
+  // reached with a real Tab key press.
+  await page.getByRole("textbox", { name: "Global search" }).focus();
+  const measured: Array<{ kind: string; name: string } & ReturnType<typeof measureFocusRingInDocument>> = [];
+  for (let press = 0; press < 120 && measured.length < total; press++) {
+    await page.keyboard.press("Tab");
+    // Let native focus scrolling and style transitions settle.
+    await page.evaluate(() => new Promise<void>((resolve) => {
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+    }));
+    const reached = await page.evaluate((targets) => {
+      const active = document.activeElement;
+      const target = targets.find(({ selector }) => active?.matches(selector));
+      return target ? { kind: target.kind, name: active!.textContent!.trim().slice(0, 40) } : null;
+    }, controls);
+    if (!reached) continue;
+    measured.push({ ...reached, ...await page.evaluate(measureFocusRingInDocument) });
+    if (measured.filter(({ kind }) => kind === reached.kind).length === 1) {
+      await testInfo.attach(`focus-ring-${workspace}-${reached.kind}-${width}`, {
+        body: await page.screenshot(), contentType: "image/png",
+      });
+    }
+  }
+  await testInfo.attach(`focus-ring-${workspace}-${width}.json`, {
+    body: JSON.stringify({ expected, measured }, null, 2), contentType: "application/json",
+  });
+  const reachedCounts = Object.fromEntries(controls.map(({ kind }) =>
+    [kind, measured.filter((entry) => entry.kind === kind).length]));
+  expect(reachedCounts, "every control must be reachable with Tab").toEqual(expected);
+  const defects = measured.filter((entry) => !(entry.focusVisible && entry.outlineStyle === "solid"
+    && entry.outlineWidth >= 2 && entry.outlineColor === "rgb(46, 58, 151)"
+    && entry.minContrast >= 3 && entry.clippedBy.length === 0))
+    .map(({ kind, name, outlineStyle, outlineWidth, outlineColor, minContrast, clippedBy, box }) =>
+      ({ kind, name, outlineStyle, outlineWidth, outlineColor, minContrast, clippedBy, box }));
+  // Soft: one run reports both workspaces, and any defect still fails the case.
+  expect.soft(defects, `${workspace} missing, faint or clipped keyboard focus rings at ${width}px`).toEqual([]);
+}
+
+// ODP-P10-REMOTE-VISUAL-APPROVAL-001-DEV-13 reconnects here for the parent
+// ODP-P10-REMOTE-VISUAL-APPROVAL-001: local synthetic GovernanceWorkspace
+// invited-credentials modal geometry and controlled-clipboard verification
+// only; never remote evidence, F11/VDC/tier2 closure, or visual approval.
+async function expectGovernanceInvitedCredentialsModalLayout(page: Page, width: number, testInfo: TestInfo) {
+  const syntheticUsername = "synthetic-governance-operator-long-username-20261226";
+  const syntheticInvitationId = "inv-71b983f0-236b-441d-a586-bf7c6ea227d3-synthetic-handoff";
+  const syntheticExpiresAt = "2026-12-27T16:00:00Z";
+  const syntheticToken = "SynTestInvToken_0123456789_ABCDEFGHIJKLMNOP";
+  expect(syntheticToken).toMatch(/^[A-Za-z0-9_-]{43}$/);
+  const expectedClipboardText = [
+    `Invitation ID: ${syntheticInvitationId}`,
+    `Username: ${syntheticUsername}`,
+    `Token: ${syntheticToken}`,
+    `Expires: ${syntheticExpiresAt}`,
+  ].join("\n");
+
+  const usersApiPattern = /\/api\/v1\/operator\/users(\/(roles|audit-trail|invite))?(\?.*)?$/;
+  let userListReads = 0;
+  let invitePosts = 0;
+
+  await page.route(usersApiPattern, async (route) => {
+    const request = route.request();
+    const pathname = new URL(request.url()).pathname;
+    if (pathname === "/api/v1/operator/users/roles") {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          roles: [{ role_id: "operations_manager", label: "營運主管", description: "全域監控" }],
+          count: 1,
+        }),
+      });
+      return;
+    }
+    if (pathname === "/api/v1/operator/users/audit-trail") {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ events: [], count: 0 }),
+      });
+      return;
+    }
+    if (pathname === "/api/v1/operator/users/invite" && request.method() === "POST") {
+      const payload = request.postDataJSON() as Record<string, unknown>;
+      expect(payload.username).toBe(syntheticUsername);
+      expect(payload).not.toHaveProperty("initialPassword");
+      expect(payload).not.toHaveProperty("initial_password");
+      invitePosts += 1;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          status: "invited",
+          token: syntheticToken,
+          invitation_id: syntheticInvitationId,
+          expires_at: syntheticExpiresAt,
+        }),
+      });
+      return;
+    }
+    if (pathname === "/api/v1/operator/users" && request.method() === "GET") {
+      userListReads += 1;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          users: [
+            {
+              subject_id: "synthetic-ops-lead",
+              name: "營運主管",
+              email: "synthetic-ops@example.invalid",
+              roles: ["operations_manager"],
+              scope: {
+                tenant_id: "tenant-default",
+                brand_ids: ["brand-a"],
+                region_ids: ["region-north"],
+                store_ids: [],
+                clearance: "CONFIDENTIAL",
+              },
+              status: "active",
+            },
+          ],
+        }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+
+  try {
+    await page.goto("/operator?ws=govern&tab=userManagement");
+    await expect(page.getByTestId("governance-workspace")).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByTestId("user-role-management-controller")).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByTestId("user-row-synthetic-ops-lead")).toBeVisible({ timeout: 30_000 });
+
+    await page.getByTestId("add-user-button").click();
+    await page.getByTestId("edit-subject-id-input").fill(syntheticUsername);
+    await page.getByTestId("edit-name-input").fill("合成治理受邀者");
+    await page.getByTestId("edit-email-input").fill("synthetic-invitee@example.invalid");
+    await page.locator("#user-role-audit-reason").fill("隔離合成資料重現一次性邀請憑證視窗幾何回歸");
+    await page.getByTestId("save-user-roles-submit").click();
+
+    await expect(page.getByTestId("invited-credentials-modal")).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByRole("dialog", { name: "邀請已建立（一次性邀請憑證）" })).toBeVisible();
+    await page.evaluate(() => document.fonts.ready);
+
+    // Return only numeric geometry and booleans; never echo token contents.
+    const geometry = await page.evaluate(
+      ({ token, username, invitationId }) => {
+        const round = (v: number) => Math.round(v * 100) / 100;
+        const modal = document.querySelector<HTMLElement>('[data-testid="invited-credentials-modal"]');
+        const dialog = modal?.querySelector<HTMLElement>('[role="dialog"]') ?? null;
+        const tokenEl = modal?.querySelector<HTMLElement>('[data-testid="invited-password-display"]') ?? null;
+        const copyBtn = modal?.querySelector<HTMLButtonElement>('[data-testid="copy-password-button"]') ?? null;
+        const closeBtn = modal?.querySelector<HTMLButtonElement>('[data-testid="close-credentials-modal"]') ?? null;
+        const card = copyBtn?.parentElement ?? null;
+        const summary = Array.from(dialog?.querySelectorAll("p") ?? []).find((p) => p.querySelector("strong")) ?? null;
+        if (!modal || !dialog || !tokenEl || !copyBtn || !closeBtn || !card || !summary) {
+          throw new Error("invited credentials modal structure incomplete");
+        }
+
+        const vpWidth = document.documentElement.clientWidth;
+        const vpHeight = window.innerHeight;
+        const dialogRect = dialog.getBoundingClientRect();
+        const cardRect = card.getBoundingClientRect();
+        const tokenRect = tokenEl.getBoundingClientRect();
+        const copyRect = copyBtn.getBoundingClientRect();
+        const closeRect = closeBtn.getBoundingClientRect();
+
+        const boxFits = (inner: DOMRect, outer: { left: number; right: number; top: number; bottom: number }) =>
+          inner.width > 0 && inner.height > 0 &&
+          inner.left >= outer.left - 0.5 && inner.right <= outer.right + 0.5 &&
+          inner.top >= outer.top - 0.5 && inner.bottom <= outer.bottom + 0.5;
+        const vpBox = { left: 0, right: vpWidth, top: 0, bottom: vpHeight };
+        const centerHit = (el: HTMLElement, rect: DOMRect) => {
+          const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+          return hit === el || el.contains(hit);
+        };
+        const nonEmptyTextRects = (el: Element) => {
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          return Array.from(range.getClientRects()).filter((r) => r.width > 0.1 && r.height > 0.1);
+        };
+
+        const tokenTextRects = nonEmptyTextRects(tokenEl);
+        const tokenLines = new Set(tokenTextRects.map((r) => Math.round(r.top / 2))).size;
+        const summaryRects = nonEmptyTextRects(summary);
+        const summaryText = summary.textContent ?? "";
+        const tokenText = tokenEl.textContent ?? "";
+        const overlapsTokenDisplay =
+          copyRect.left < tokenRect.right - 0.5 &&
+          copyRect.right > tokenRect.left + 0.5 &&
+          copyRect.top < tokenRect.bottom - 0.5 &&
+          copyRect.bottom > tokenRect.top + 0.5;
+
+        return {
+          viewport: { width: vpWidth, height: vpHeight },
+          docScrollWidth: document.documentElement.scrollWidth,
+          dialog: {
+            left: round(dialogRect.left),
+            right: round(dialogRect.right),
+            top: round(dialogRect.top),
+            bottom: round(dialogRect.bottom),
+            width: round(dialogRect.width),
+            height: round(dialogRect.height),
+            clientWidth: dialog.clientWidth,
+            scrollWidth: dialog.scrollWidth,
+            insideViewport: boxFits(dialogRect, vpBox),
+          },
+          tokenCard: {
+            left: round(cardRect.left),
+            right: round(cardRect.right),
+            top: round(cardRect.top),
+            bottom: round(cardRect.bottom),
+            width: round(cardRect.width),
+            height: round(cardRect.height),
+            insideDialog: boxFits(cardRect, dialogRect),
+          },
+          tokenDisplay: {
+            left: round(tokenRect.left),
+            right: round(tokenRect.right),
+            top: round(tokenRect.top),
+            bottom: round(tokenRect.bottom),
+            width: round(tokenRect.width),
+            height: round(tokenRect.height),
+            lineCount: tokenLines,
+            textIntact: tokenText === token,
+            tokenLength: tokenText.length,
+            allGlyphsInsideCard: tokenTextRects.length > 0 && tokenTextRects.every((r) => boxFits(r, cardRect)),
+            allGlyphsInsideDialog: tokenTextRects.length > 0 && tokenTextRects.every((r) => boxFits(r, dialogRect)),
+            allGlyphsInsideViewport: tokenTextRects.length > 0 && tokenTextRects.every((r) => boxFits(r, vpBox)),
+          },
+          summary: {
+            usernamePresent: summaryText.includes(username),
+            invitationIdPresent: summaryText.includes(invitationId),
+            allGlyphsInsideDialog:
+              summaryRects.length > 0 &&
+              summaryRects.every((r) => r.left >= dialogRect.left - 0.5 && r.right <= dialogRect.right + 0.5),
+            allGlyphsInsideViewport:
+              summaryRects.length > 0 &&
+              summaryRects.every((r) => r.left >= -0.5 && r.right <= vpWidth + 0.5),
+          },
+          copyButton: {
+            left: round(copyRect.left),
+            right: round(copyRect.right),
+            top: round(copyRect.top),
+            bottom: round(copyRect.bottom),
+            width: round(copyRect.width),
+            height: round(copyRect.height),
+            insideCard: boxFits(copyRect, cardRect),
+            insideDialog: boxFits(copyRect, dialogRect),
+            insideViewport: boxFits(copyRect, vpBox),
+            centerHit: centerHit(copyBtn, copyRect),
+            overlapsTokenDisplay,
+          },
+          closeButton: {
+            left: round(closeRect.left),
+            right: round(closeRect.right),
+            top: round(closeRect.top),
+            bottom: round(closeRect.bottom),
+            width: round(closeRect.width),
+            height: round(closeRect.height),
+            insideDialog: boxFits(closeRect, dialogRect),
+            insideViewport: boxFits(closeRect, vpBox),
+            centerHit: centerHit(closeBtn, closeRect),
+          },
+          layoutMode: copyRect.top >= tokenRect.bottom - 0.5 ? "stacked" : "side-by-side",
+        };
+      },
+      { token: syntheticToken, username: syntheticUsername, invitationId: syntheticInvitationId },
+    );
+
+    await testInfo.attach(`governance-invite-modal-${width}.json`, {
+      body: JSON.stringify(
+        { scope: "offline-synthetic-only", notRemoteVisualApproval: true, invitePosts, geometry },
+        null,
+        2,
+      ),
+      contentType: "application/json",
+    });
+
+    expect(invitePosts).toBe(1);
+    expect(geometry.docScrollWidth, `document horizontal overflow at ${width}px`).toBeLessThanOrEqual(width);
+    expect(geometry.dialog.insideViewport, `dialog inside viewport at ${width}px`).toBe(true);
+    expect(geometry.dialog.scrollWidth, `dialog horizontal overflow at ${width}px`).toBeLessThanOrEqual(
+      geometry.dialog.clientWidth + 1,
+    );
+    expect(geometry.tokenCard.insideDialog, `token card inside dialog at ${width}px`).toBe(true);
+    expect(geometry.tokenDisplay.textIntact, `token text intact at ${width}px`).toBe(true);
+    expect(geometry.tokenDisplay.tokenLength).toBe(43);
+    expect(geometry.tokenDisplay.allGlyphsInsideCard, `token glyphs inside card at ${width}px`).toBe(true);
+    expect(geometry.tokenDisplay.allGlyphsInsideDialog, `token glyphs inside dialog at ${width}px`).toBe(true);
+    expect(geometry.tokenDisplay.allGlyphsInsideViewport, `token glyphs inside viewport at ${width}px`).toBe(true);
+    expect(geometry.summary.usernamePresent, `username visible at ${width}px`).toBe(true);
+    expect(geometry.summary.invitationIdPresent, `invitationId visible at ${width}px`).toBe(true);
+    expect(geometry.summary.allGlyphsInsideDialog, `summary glyphs inside dialog at ${width}px`).toBe(true);
+    expect(geometry.summary.allGlyphsInsideViewport, `summary glyphs inside viewport at ${width}px`).toBe(true);
+    expect(geometry.copyButton.insideCard, `copy button inside card at ${width}px`).toBe(true);
+    expect(geometry.copyButton.insideDialog, `copy button inside dialog at ${width}px`).toBe(true);
+    expect(geometry.copyButton.insideViewport, `copy button inside viewport at ${width}px`).toBe(true);
+    expect(geometry.copyButton.centerHit, `copy button center hit at ${width}px`).toBe(true);
+    expect(geometry.copyButton.overlapsTokenDisplay, `copy button overlaps token at ${width}px`).toBe(false);
+    expect(geometry.closeButton.insideDialog, `close button inside dialog at ${width}px`).toBe(true);
+    expect(geometry.closeButton.insideViewport, `close button inside viewport at ${width}px`).toBe(true);
+    expect(geometry.closeButton.centerHit, `close button center hit at ${width}px`).toBe(true);
+    if (width <= 390) {
+      expect(geometry.layoutMode, "390px token card must stack copy button below token").toBe("stacked");
+    }
+
+    const modalAxe = await new AxeBuilder({ page }).include('[data-testid="invited-credentials-modal"]').analyze();
+    expect(
+      modalAxe.violations.map((rule) => [rule.id, rule.nodes.map((node) => node.target)]),
+      `invited credentials modal axe violations at ${width}px`,
+    ).toEqual([]);
+
+    const clipboardState = await page.evaluate(() => {
+      const ownDesc = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+      const key = "__odpInviteClipboardProbe";
+      (window as unknown as Record<string, unknown>)[key] = {
+        hadOwn: Boolean(ownDesc),
+        ownDesc,
+        calls: 0,
+        matchedExpected: false,
+        capturedLength: 0,
+      };
+      return true;
+    });
+    expect(clipboardState).toBe(true);
+
+    try {
+      // 1. Controlled clipboard rejection path
+      await page.evaluate(() => {
+        Object.defineProperty(navigator, "clipboard", {
+          configurable: true,
+          value: {
+            writeText: async () => {
+              throw new Error("Synthetic clipboard denied");
+            },
+          },
+        });
+      });
+      await page.getByTestId("copy-password-button").click();
+      await expect(page.getByTestId("copy-password-error")).toBeVisible();
+      await expect(page.getByTestId("copy-password-error")).toContainText("無法複製邀請");
+      await expect(page.getByTestId("copy-password-button")).not.toHaveText("已複製 ✓");
+      const afterReject = await page.evaluate((expected) => {
+        const text = document.querySelector('[data-testid="invited-password-display"]')?.textContent ?? "";
+        const close = document.querySelector<HTMLElement>('[data-testid="close-credentials-modal"]');
+        const rect = close?.getBoundingClientRect();
+        const hit = rect ? document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2) : null;
+        return {
+          tokenIntact: text === expected,
+          docScrollWidth: document.documentElement.scrollWidth,
+          closeCenterHit: Boolean(close && (hit === close || close.contains(hit))),
+        };
+      }, syntheticToken);
+      expect(afterReject.tokenIntact).toBe(true);
+      expect(afterReject.docScrollWidth).toBeLessThanOrEqual(width);
+      expect(afterReject.closeCenterHit).toBe(true);
+
+      // 2. Controlled clipboard success path (never returns token string to Node)
+      await page.evaluate((expected) => {
+        const probe = (window as unknown as Record<string, {
+          calls: number; matchedExpected: boolean; capturedLength: number;
+        }>).__odpInviteClipboardProbe;
+        probe.calls = 0;
+        probe.matchedExpected = false;
+        probe.capturedLength = 0;
+        Object.defineProperty(navigator, "clipboard", {
+          configurable: true,
+          value: {
+            writeText: async (text: string) => {
+              probe.calls += 1;
+              probe.capturedLength = text.length;
+              probe.matchedExpected = text === expected;
+            },
+          },
+        });
+      }, expectedClipboardText);
+      await page.getByTestId("copy-password-button").click();
+      await expect(page.getByTestId("copy-password-button")).toHaveText("已複製 ✓");
+      await expect(page.getByTestId("copy-password-error")).toHaveCount(0);
+      const copyResult = await page.evaluate(() => {
+        const probe = (window as unknown as Record<string, {
+          calls: number; matchedExpected: boolean; capturedLength: number;
+        }>).__odpInviteClipboardProbe;
+        return {
+          calls: probe.calls,
+          matchedExpected: probe.matchedExpected,
+          capturedLength: probe.capturedLength,
+        };
+      });
+      expect(copyResult).toEqual({
+        calls: 1,
+        matchedExpected: true,
+        capturedLength: expectedClipboardText.length,
+      });
+
+      // 3. Close and one-time clearance path
+      const readsBeforeClose = userListReads;
+      await page.getByTestId("close-credentials-modal").click();
+      await expect(page.getByTestId("invited-credentials-modal")).toHaveCount(0);
+      await expect(page.getByTestId("invited-password-display")).toHaveCount(0);
+      expect(
+        await page.evaluate((token) => document.body.innerText.includes(token), syntheticToken),
+        "token must be cleared from DOM after closing modal",
+      ).toBe(false);
+      await expect(page.getByTestId(`user-row-${syntheticUsername}`)).toHaveCount(0);
+      await expect.poll(() => userListReads).toBeGreaterThan(readsBeforeClose);
+    } finally {
+      await page.evaluate(() => {
+        const key = "__odpInviteClipboardProbe";
+        const store = window as unknown as Record<string, {
+          hadOwn: boolean; ownDesc?: PropertyDescriptor;
+        } | undefined>;
+        const probe = store[key];
+        if (probe) {
+          if (probe.hadOwn && probe.ownDesc) {
+            Object.defineProperty(navigator, "clipboard", probe.ownDesc);
+          } else {
+            delete (navigator as unknown as Record<string, unknown>).clipboard;
+          }
+          delete store[key];
+        }
+      });
+    }
+  } finally {
+    await page.unroute(usersApiPattern);
+  }
 }
 
 // Each width loads five workspaces; a cold dev-server compile needs headroom.
@@ -148,6 +733,7 @@ test.describe("Operator shared header layout", () => {
       for (const [index, workspace] of expected.entries()) {
         await expect(buttons.nth(index)).toHaveAccessibleName(workspace.name);
         await expect(buttons.nth(index)).toHaveAttribute("aria-disabled", String(workspace.locked));
+        await expect(buttons.nth(index).getByText("限", { exact: true })).toHaveCount(workspace.locked ? 1 : 0);
       }
       // Real content supplies vertical scroll space; focus in the sticky nav
       // must reveal each tab without moving the document at all three widths.
@@ -388,7 +974,7 @@ test.describe("Operator shared header layout", () => {
   }
 
   for (const width of WIDTHS) {
-    test(`header geometry is identical across workspaces at ${width}px`, async ({ page }) => {
+    test(`header geometry is identical across workspaces at ${width}px`, async ({ page }, testInfo) => {
       await page.setViewportSize({ width, height: 900 });
       const measured: Record<string, HeaderGeometry> = {};
 
@@ -404,6 +990,14 @@ test.describe("Operator shared header layout", () => {
         expect(geometry.innerBoxSizing).toBe("border-box");
         expect(geometry.badgeFontSize).toBe("9.5px");
         expect(geometry.badgeHeight).toBeLessThanOrEqual(22);
+        // Extends this width case instead of adding to the pinned case inventory.
+        if (RING_WIDTHS.includes(width) && (workspace === "govern" || workspace === "growth")) {
+          await expectHoverAndSelectedUnchanged(page, workspace, width, testInfo);
+          await expectKeyboardFocusRings(page, workspace, width, testInfo);
+        }
+        if (INVITE_MODAL_WIDTHS.includes(width) && workspace === "govern") {
+          await expectGovernanceInvitedCredentialsModalLayout(page, width, testInfo);
+        }
       }
 
       const reference = measured.today;
@@ -583,6 +1177,14 @@ test.describe("Operator shared header layout", () => {
         .map((element) => element.tagName + "." + String(element.className).slice(0, 40));
     });
     expect(clipped).toEqual([]);
+
+    // The stage strip scrolls sideways here, so the keyboard must reach and move it.
+    const stages = detail.getByRole("list", { name: "處置階段" });
+    await stages.focus();
+    await expect(stages).toBeFocused();
+    expect(await stages.evaluate((element) => element.scrollWidth > element.clientWidth && element.scrollLeft === 0)).toBe(true);
+    await page.keyboard.press("ArrowRight");
+    await expect.poll(() => stages.evaluate((element) => element.scrollLeft)).toBeGreaterThan(0);
   });
 
   test("Listing inbox filters stay on one compact row", async ({ page }, testInfo) => {
@@ -894,6 +1496,12 @@ test.describe("Operator shared header layout", () => {
         for (const testId of allRowTestIds) {
           await expect(page.getByTestId(testId)).toBeVisible({ timeout: 30_000 });
         }
+        // The workspace text also comes from three reads that settle on their own:
+        // the selected listing's history, scoring and reviews. Each element below
+        // renders only after its read succeeds, never while loading or on failure.
+        for (const testId of ["listing-value-history", "network-tab-count-4", "network-tab-count-5"]) {
+          await expect(page.getByTestId(testId)).toBeVisible({ timeout: 30_000 });
+        }
         await page.evaluate(() => document.fonts.ready);
 
         const initialUrl = new URL(page.url());
@@ -909,6 +1517,14 @@ test.describe("Operator shared header layout", () => {
         expect(radarListingIds.length).toBeGreaterThan(0);
         const docScrollWidth = await page.evaluate(() => document.documentElement.scrollWidth);
         expect(docScrollWidth, `${routeTab} overflow at ${width}px`).toBeLessThanOrEqual(width);
+        const badgeLines = await page.locator('[aria-label="Listing sources"] article strong + span')
+          .evaluateAll((badges) => badges.map((badge) => {
+            const range = document.createRange();
+            range.selectNodeContents(badge);
+            return new Set(Array.from(range.getClientRects(), (rect) => Math.round(rect.top))).size;
+          }));
+        expect(badgeLines.length).toBeGreaterThan(0);
+        expect(new Set(badgeLines), `${routeTab} source badges stay on one line at ${width}px`).toEqual(new Set([1]));
         const workspaceText = await page.getByTestId("network-find-areas-workspace").innerText();
         const screenshot = await page.screenshot();
         const screenshotSha256 = createHash("sha256").update(screenshot).digest("hex");
@@ -1118,7 +1734,7 @@ test.describe("Network Find Areas Package 10 layout", () => {
       };
       const header = box('[data-testid="network-header"]');
       const headerParts = Array.from(
-        document.querySelectorAll<HTMLElement>('[data-testid="network-header"] > h2, [data-testid="network-header"] > p, [data-testid="network-header-stats"] > li'),
+        document.querySelectorAll<HTMLElement>('[data-testid="network-header"] > h1, [data-testid="network-header"] > p, [data-testid="network-header-stats"] > li'),
       ).map((element) => {
         const rect = element.getBoundingClientRect();
         return rect.y + rect.height / 2;
@@ -1226,6 +1842,7 @@ test.describe("Network Find Areas Package 10 layout", () => {
   });
 
   test("390px stacks lens, map and zone detail inside the viewport", async ({ page }) => {
+    test.setTimeout(120_000);
     await openFindAreas(page, 390);
     const g = await page.evaluate(() => {
       const rect = (selector: string) => document.querySelector<HTMLElement>(selector)!.getBoundingClientRect();
@@ -1257,6 +1874,26 @@ test.describe("Network Find Areas Package 10 layout", () => {
     expect(g.mapTop).toBeGreaterThan(g.lensBottom);
     expect(g.detailTop).toBeGreaterThan(g.mapBottom);
     expect(g.trayTop).toBeGreaterThan(g.detailTop);
+
+    // The other Network tabs keep one page h1, no axe violation and no page
+    // overflow at the same width; the comparison table scrolls by keyboard.
+    for (const [tab, panelId] of [
+      ["score", "network-panel-sitescore"], ["compare", "network-panel-compare"], ["review", "network-panel-review"],
+      ["rebalance", "network-panel-rebalance"], ["composition", "heatzone-merge-split-panel"],
+    ] as const) {
+      await page.goto(`/operator?ws=network&tab=${tab}`);
+      await expect(page.getByTestId(panelId)).toBeVisible({ timeout: 30_000 });
+      await expect(page.getByRole("heading", { level: 1 })).toHaveCount(1);
+      const audit = await new AxeBuilder({ page }).analyze();
+      expect(audit.violations.map((rule) => [rule.id, rule.nodes.map((node) => node.target)]), tab).toEqual([]);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth), tab).toBeLessThanOrEqual(390);
+      if (tab === "compare") {
+        const table = page.getByRole("region", { name: /比較表/ });
+        await table.focus();
+        await page.keyboard.press("ArrowRight");
+        await expect.poll(() => table.evaluate((element) => element.scrollLeft)).toBeGreaterThan(0);
+      }
+    }
   });
 
   test("canonical native: 從網址新增物件 preserves the selected zone context and opens the formal URL form", async ({ page }) => {

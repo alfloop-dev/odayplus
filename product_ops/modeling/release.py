@@ -43,6 +43,7 @@ from modules.avm.infrastructure import LifelinesLiquiditySurvivalAdapter
 from modules.forecastops.model_contract import FORECASTOPS_HORIZON_WEEKS
 from modules.learninghub import (
     BacktestReceipt,
+    DatasetQualityAdmissionError,
     LearningHubService,
     MlflowRegistryAdapter,
     ModelReleaseDecision,
@@ -86,6 +87,13 @@ from .storage import (
 )
 
 _BLOCKED_SOURCE_MARKERS = ("mock", "fixture", "synthetic", "seed")
+# What the operator declares the training rows to be. It is never inferred, and
+# the upper-case form is the label recorded with everything a run produces.
+_DATA_ORIGINS = ("real", "simulated")
+_SIMULATED_LIMITATION = (
+    "SIMULATED: trained and validated only on simulated data; "
+    "the results are not evidence of performance on real data"
+)
 _RELEASE_TYPES = {
     "shadow": ReleaseType.SHADOW,
     "canary": ReleaseType.CANARY,
@@ -147,6 +155,7 @@ class TemporalValidationReport:
 class TrainingReleaseResult:
     model_name: str
     version: str
+    data_origin: str
     dataset_snapshot_id: str
     model_artifact_uri: str
     model_artifact_sha256: str
@@ -160,6 +169,7 @@ class TrainingReleaseResult:
             "status": "registered-dev-candidate",
             "model_name": self.model_name,
             "version": self.version,
+            "data_origin": self.data_origin,
             "dataset_snapshot_id": self.dataset_snapshot_id,
             "model_artifact_uri": self.model_artifact_uri,
             "model_artifact_sha256": self.model_artifact_sha256,
@@ -176,6 +186,7 @@ class _TrainingAttempt:
 
     spec: ModelSpec
     version: str
+    data_origin: str
     snapshot_id: str
     decision_policy: DecisionPolicy
     code_version: str
@@ -278,7 +289,10 @@ class BoundedModelTrainingRelease:
                 "validation": max(1, int(spec.minimum_rows * 0.20)),
                 "test": max(1, spec.minimum_rows - int(spec.minimum_rows * 0.80)),
             },
-            "trainable": inventory.ready and inventory.labeled_row_count >= spec.minimum_rows,
+            "trainable": (
+                inventory.ready
+                and (inventory.quality_measured_row_count or 0) >= spec.minimum_rows
+            ),
         }
 
     def train(
@@ -287,33 +301,47 @@ class BoundedModelTrainingRelease:
         spec: ModelSpec,
         version: str,
         bounds: DataBounds,
+        data_origin: str,
     ) -> TrainingReleaseResult:
+        if data_origin not in _DATA_ORIGINS:
+            raise ModelTrainingConfigurationError(
+                f"data_origin must be one of {', '.join(_DATA_ORIGINS)}; got {data_origin!r}"
+            )
         if not version.strip():
             raise ModelTrainingConfigurationError("model version is required")
         decision_policy = self._resolve_performance_policy()
         self._assert_version_unreleased(spec.model_name, version)
-        loaded = self.source.load(spec, bounds)
-        prepared = prepare_model_rows(spec, loaded)
-        # The snapshot is bound before validation so a rejected candidate still
-        # leaves a receipt that names the exact dataset it was rejected on.
-        snapshot_rows = [row.mapping for row in prepared]
-        snapshot_payload = _snapshot_payload(snapshot_rows)
-        snapshot = self.service.register_dataset_snapshot(
-            snapshot_rows,
-            dataset_snapshot_id=_content_snapshot_id(snapshot_payload),
-            require_training_eligible=True,
-        )
         previous = self.service.repository.get_backtest_receipt(spec.model_name, version)
         attempt = _TrainingAttempt(
             spec=spec,
             version=version,
-            snapshot_id=snapshot.dataset_snapshot_id,
+            data_origin=data_origin.upper(),
+            # No dataset exists yet. Never attribute a failed load to the old
+            # candidate's approved snapshot or fabricate a registered snapshot.
+            snapshot_id=f"unmaterialized-{uuid4()}",
             decision_policy=decision_policy,
             code_version=self.git_sha or "unversioned-dev",
             previous_receipt_id=previous.receipt_id if previous else None,
-            sample_quality=_sample_quality_evidence(loaded.rows),
+            sample_quality=_sample_quality_evidence(()),
+            rule_name="backtest:dataset_preparation",
+            failure="dataset preparation failed",
         )
         try:
+            loaded = self.source.load(spec, bounds)
+            attempt.sample_quality = _sample_quality_evidence(loaded.rows)
+            attempt.snapshot_id = _content_snapshot_id(_snapshot_payload(loaded.rows))
+            prepared = prepare_model_rows(spec, loaded)
+            snapshot_rows = [row.mapping for row in prepared]
+            snapshot_payload = _snapshot_payload(snapshot_rows)
+            # Bind even a rejected admission to its exact attempted content.
+            attempt.snapshot_id = _content_snapshot_id(snapshot_payload)
+            self.service.register_dataset_snapshot(
+                snapshot_rows,
+                dataset_snapshot_id=attempt.snapshot_id,
+                require_training_eligible=True,
+            )
+            attempt.rule_name = "backtest:temporal_validation"
+            attempt.failure = "temporal validation could not be evaluated"
             return self._train_candidate(
                 attempt,
                 loaded=loaded,
@@ -328,7 +356,9 @@ class BoundedModelTrainingRelease:
                 raise
             # Before scoring, a ModelReadyDataError already states the data
             # problem. Afterwards the artifact store raises it as well.
-            explained = attempt.temporal is None and isinstance(exc, ModelReadyDataError)
+            explained = attempt.temporal is None and isinstance(
+                exc, (ModelReadyDataError, DatasetQualityAdmissionError)
+            )
             rejection = self._record_rejection(
                 attempt,
                 str(exc)
@@ -396,6 +426,7 @@ class BoundedModelTrainingRelease:
                 "bounds_start": bounds.start.isoformat(),
                 "bounds_end": bounds.end.isoformat(),
                 "row_count": len(prepared),
+                "data_origin": attempt.data_origin,
             },
         )
         feature = FeaturePipelineRunner(
@@ -468,7 +499,7 @@ class BoundedModelTrainingRelease:
         self, model_version: ModelVersion, card: ModelCard, validation: ValidationRun
     ) -> ModelVersion:
         """Replace the candidate unless it was released in the meantime."""
-        with self.service.repository.release_recovery_guard(model_version.model_name):
+        with self.service.registration_guard(model_version.model_name):
             self._assert_version_unreleased(model_version.model_name, model_version.version)
             return self.service.register_model_version(
                 model_version=model_version,
@@ -540,6 +571,7 @@ class BoundedModelTrainingRelease:
                 calibration_summary={
                     "metrics_basis": "temporal_holdout" if temporal else "not_evaluated",
                     "sample_quality": dict(attempt.sample_quality),
+                    "data_origin": attempt.data_origin,
                     **(
                         {"temporal_validation": _temporal_receipt_evidence(temporal)}
                         if temporal
@@ -587,6 +619,7 @@ class BoundedModelTrainingRelease:
             calibration_summary={
                 **calibration_summary,
                 "sample_quality": dict(attempt.sample_quality),
+                "data_origin": attempt.data_origin,
                 "temporal_validation": _temporal_receipt_evidence(temporal),
             },
             requested_by=self.actor,
@@ -712,6 +745,21 @@ class BoundedModelTrainingRelease:
         if validation is None or not validation.passed:
             raise ModelTrainingConfigurationError(
                 "promotion requires a persisted passing validation run"
+            )
+        self.service._assert_validation_binding(
+            model_version=model_version,
+            model_card=model_card,
+            validation_run=validation,
+        )
+        if release_type in {ReleaseType.FULL, ReleaseType.CANARY} or (
+            release_type is ReleaseType.SHADOW
+            and self.service.repository.get_backtest_receipt(spec.model_name, version) is not None
+        ):
+            self.service._assert_backtest_gate(
+                model_version=model_version,
+                model_card=model_card,
+                validation_run=validation,
+                release_type=release_type,
             )
         model_artifact_sha256 = str(model_version.monitoring_config.get("artifact_sha256") or "")
         if not model_artifact_sha256 or not self.artifact_store.verify_uri(
@@ -921,6 +969,7 @@ class BoundedModelTrainingRelease:
             metrics=metrics,
             stage=ModelStage.DEV,
             monitoring_config={
+                "data_origin": attempt.data_origin,
                 "artifact_sha256": result.model_artifact.content_digest,
                 "dataset_snapshot_sha256": snapshot_artifact_sha256,
                 "temporal_validation_sha256": temporal_record.content_digest,
@@ -932,6 +981,7 @@ class BoundedModelTrainingRelease:
         card = _model_card(
             spec=spec,
             version=version,
+            data_origin=attempt.data_origin,
             dataset_snapshot_id=snapshot_id,
             validation_run_id=result.validation_run.validation_run_id,
             temporal=temporal,
@@ -942,6 +992,7 @@ class BoundedModelTrainingRelease:
         return TrainingReleaseResult(
             model_name=registered.model_name,
             version=registered.version,
+            data_origin=attempt.data_origin,
             dataset_snapshot_id=registered.dataset_snapshot_id,
             model_artifact_uri=registered.artifact_uri,
             model_artifact_sha256=result.model_artifact.content_digest,
@@ -1023,6 +1074,7 @@ class BoundedModelTrainingRelease:
             run_id=run_id,
             git_sha=self.git_sha,
             monitoring_config={
+                "data_origin": attempt.data_origin,
                 "artifact_sha256": model_record.content_digest,
                 "dataset_snapshot_sha256": snapshot_artifact_sha256,
                 "temporal_validation_sha256": temporal_record.content_digest,
@@ -1035,6 +1087,7 @@ class BoundedModelTrainingRelease:
         card = _model_card(
             spec=spec,
             version=version,
+            data_origin=attempt.data_origin,
             dataset_snapshot_id=snapshot_id,
             validation_run_id=validation.validation_run_id,
             temporal=temporal,
@@ -1045,6 +1098,7 @@ class BoundedModelTrainingRelease:
         return TrainingReleaseResult(
             model_name=registered.model_name,
             version=registered.version,
+            data_origin=attempt.data_origin,
             dataset_snapshot_id=registered.dataset_snapshot_id,
             model_artifact_uri=registered.artifact_uri,
             model_artifact_sha256=model_record.content_digest,
@@ -1244,8 +1298,16 @@ def prepare_model_rows(
             "feature_snapshot_time": feature_snapshot_time,
             "prediction_origin_time": prediction_origin_time,
             "source_snapshot_ids": list(source_snapshot_ids),
-            "data_quality_score": float(raw.get("data_quality_score", 1.0)),
-            "confidence": float(raw.get("confidence", 1.0)),
+            "data_quality_score": _optional_quality_score(
+                raw.get("data_quality_score"),
+                field_name="data_quality_score",
+                model_key=spec.key,
+            ),
+            "confidence": _optional_quality_score(
+                raw.get("confidence"),
+                field_name="confidence",
+                model_key=spec.key,
+            ),
             "is_training_eligible": True,
             "is_scoring_eligible": bool(raw.get("is_scoring_eligible", True)),
             "exclusion_reason": "",
@@ -2231,33 +2293,85 @@ def _apply_performance_policy(
     )
 
 
+def _optional_quality_score(
+    value: Any,
+    *,
+    field_name: str,
+    model_key: str,
+) -> float | None:
+    """Return a finite measured quality score, keeping missing/blank unknown."""
+    if value in (None, ""):
+        return None
+    if isinstance(value, bool):
+        raise ModelReadyDataError(
+            f"{model_key}: {field_name} must be a finite numeric score"
+        )
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ModelReadyDataError(
+            f"{model_key}: {field_name} must be a finite numeric score"
+        ) from exc
+    if not math.isfinite(parsed):
+        raise ModelReadyDataError(
+            f"{model_key}: {field_name} must be a finite numeric score"
+        )
+    return parsed
+
+
+def _measured_scores(rows: Sequence[Mapping[str, Any]], field_name: str) -> list[float]:
+    scores: list[float] = []
+    for row in rows:
+        value = row.get(field_name)
+        if value in (None, "") or isinstance(value, bool):
+            continue
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(parsed):
+            scores.append(parsed)
+    return scores
+
+
+def _unavailable_reason(
+    rows: Sequence[Mapping[str, Any]],
+    field_name: str,
+    measured_count: int,
+) -> str | None:
+    if measured_count == len(rows):
+        return None
+    if any(field_name in row for row in rows):
+        return f"{field_name}_missing_on_some_rows"
+    return f"{field_name}_not_selected_by_model_ready_source"
+
+
 def _sample_quality_evidence(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """Summarize the sample quality the loader delivered, never a model score.
 
-    ``PostgresModelReadySource.load`` selects ``ModelSpec.required_columns``,
-    which omits ``data_quality_score``, so production rows count as unmeasured
-    even though the Forecast view exposes the column. The value the dataset
-    snapshot carries for an unmeasured row is a default, not an observation.
+    ``ModelSpec.required_columns`` selects ``data_quality_score`` and
+    ``confidence`` from the model-ready source. Unmeasured rows remain unknown
+    (``None``) and are never replaced with a default ``1.0``.
     """
-    measured = [
-        float(row["data_quality_score"])
-        for row in rows
-        if row.get("data_quality_score") is not None
-    ]
-    unavailable_reason = None
-    if len(measured) < len(rows):
-        unavailable_reason = (
-            "data_quality_score_missing_on_some_rows"
-            if any("data_quality_score" in row for row in rows)
-            else "data_quality_score_not_selected_by_model_ready_source"
-        )
+    measured_quality = _measured_scores(rows, "data_quality_score")
+    measured_confidence = _measured_scores(rows, "confidence")
     return {
         "source_field": "data_quality_score",
         "row_count": len(rows),
-        "measured_row_count": len(measured),
-        "unmeasured_row_count": len(rows) - len(measured),
-        "minimum_measured_score": min(measured) if measured else None,
-        "unavailable_reason": unavailable_reason,
+        "measured_row_count": len(measured_quality),
+        "unmeasured_row_count": len(rows) - len(measured_quality),
+        "minimum_measured_score": min(measured_quality) if measured_quality else None,
+        "unavailable_reason": _unavailable_reason(
+            rows, "data_quality_score", len(measured_quality)
+        ),
+        "confidence_measured_row_count": len(measured_confidence),
+        "confidence_unmeasured_row_count": len(rows) - len(measured_confidence),
+        "minimum_measured_confidence": (
+            min(measured_confidence) if measured_confidence else None
+        ),
+        "confidence_unavailable_reason": _unavailable_reason(
+            rows, "confidence", len(measured_confidence)
+        ),
     }
 
 
@@ -2492,6 +2606,7 @@ def _model_card(
     *,
     spec: ModelSpec,
     version: str,
+    data_origin: str,
     dataset_snapshot_id: str,
     validation_run_id: str,
     temporal: TemporalValidationReport,
@@ -2535,6 +2650,7 @@ def _model_card(
         limitations=(
             "Only approved canonical model-ready rows inside the bounded snapshot are represented",
             "Predictions require human review in the consuming workflow",
+            *((_SIMULATED_LIMITATION,) if data_origin == "SIMULATED" else ()),
         ),
         known_biases=("Segments below the configured minimum sample size are not promotable",),
         privacy_review="PASSED",
@@ -2673,6 +2789,12 @@ def _parser() -> argparse.ArgumentParser:
     train.add_argument("--start", required=True)
     train.add_argument("--end", required=True)
     train.add_argument("--max-rows", type=int, default=100_000)
+    train.add_argument(
+        "--data-origin",
+        choices=_DATA_ORIGINS,
+        required=True,
+        help="whether the training rows are real or simulated; recorded with the candidate",
+    )
 
     promote = subcommands.add_parser(
         "promote",
@@ -2728,6 +2850,7 @@ def main(
                         spec=spec,
                         version=args.version,
                         bounds=bounds,
+                        data_origin=args.data_origin,
                     ).to_dict(),
                     sort_keys=True,
                 )

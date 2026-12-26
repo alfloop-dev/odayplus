@@ -24,13 +24,13 @@
   margin-bottom: -4px;
 }
 
-.header h2,
+.header h1,
 .header p,
 .panelHeader h3 {
   margin: 0;
 }
 
-.header h2 {
+.header h1 {
   font-size: 18px;
   font-weight: 700;
   line-height: 1.35;
@@ -125,15 +125,6 @@
   color: #0f172a;
 }
 
-.expansionStepper {
-  display: grid;
-  gap: 10px;
-  border: 1px solid #e3e8f0;
-  border-radius: 12px;
-  background: #ffffff;
-  padding: 12px 16px;
-}
-
 .flowHeader {
   display: flex;
   align-items: center;
@@ -143,7 +134,7 @@
 
 .flowHeader span {
   flex: 0 0 auto;
-  color: #8a93a8;
+  color: #5a6478;
   font-size: 10px;
   font-weight: 800;
   letter-spacing: 0.08em;
@@ -164,7 +155,7 @@
   border: 1px solid #c6e6eb;
   border-radius: 999px;
   background: #e2f4f6;
-  color: #0e7c8c;
+  color: #135e6b;
   font-size: 11px;
   font-style: normal;
   font-weight: 800;
@@ -223,20 +214,7 @@
 .expansionStep[data-state="blocked"] {
   border-color: #e2e8f0;
   background: #f8fafc;
-  color: #7a8799;
-}
-
-.expansionStepIndex {
-  grid-area: index;
-  display: grid;
-  place-items: center;
-  width: 20px;
-  height: 20px;
-  border-radius: 999px;
-  background: #172033;
-  color: #ffffff;
-  font-size: 10px;
-  font-weight: 950;
+  color: #5a6478;
 }
 
 .expansionStepBody {
@@ -259,7 +237,7 @@
 }
 
 .expansionStepBody small {
-  color: #98a1b3;
+  color: #5a6478;
   font-size: 8.5px;
   font-weight: 700;
   letter-spacing: 0.03em;
@@ -299,7 +277,7 @@
 
 .flowChain span {
   flex: 0 0 auto;
-  color: #8a93a8;
+  color: #5a6478;
   font-size: 9.5px;
   font-weight: 800;
   letter-spacing: 0.06em;
@@ -418,7 +396,7 @@
   display: grid;
   min-height: 220px;
   place-items: center;
-  color: #64748b;
+  color: #5a6478;
   font-size: 13px;
 }
 
@@ -448,10 +426,6 @@
   .headerSummary,
   .kicker {
     overflow-wrap: anywhere;
-  }
-
-  .expansionStepper {
-    padding: 10px;
   }
 
   .expansionStepGrid {
@@ -541,7 +515,7 @@
   border: 1px solid #9ed4dc;
   border-radius: 8px;
   background: #e2f4f6;
-  color: #0e7c8c;
+  color: #135e6b;
   cursor: pointer;
   font: inherit;
   font-size: 10.5px;
@@ -588,6 +562,11 @@
   background: #ffffff;
 }
 
+.tableWrap:focus-visible {
+  outline: 2px solid #2e3a97;
+  outline-offset: 2px;
+}
+
 .radarLayout {
   display: grid;
   grid-template-columns: 180px minmax(0, 1fr) 348px;
@@ -611,7 +590,7 @@
 }
 
 .filterTitle {
-  color: #8a93a8;
+  color: #5a6478;
   font-size: 10px;
   font-weight: 800;
   letter-spacing: 0.08em;
@@ -683,7 +662,7 @@
 }
 
 .radarInboxHeader span {
-  color: #8a93a8;
+  color: #5a6478;
   font-family: var(--operator-font-mono, "IBM Plex Mono", ui-monospace, monospace);
   font-size: 11px;
 }
@@ -796,14 +775,14 @@
 .zoneMini {
   border-radius: 4px;
   background: #e2f4f6;
-  color: #0e7c8c !important;
+  color: #135e6b !important;
   font-size: 9.5px !important;
   font-weight: 750;
   padding: 1px 6px;
 }
 
 .radarEvidence small {
-  color: #8a93a8;
+  color: #5a6478;
   font-size: 10px;
   line-height: 1.35;
 }
@@ -821,7 +800,7 @@
 }
 
 .detailIdLine > span {
-  color: #8a93a8;
+  color: #5a6478;
   font-family: var(--operator-font-mono, "IBM Plex Mono", ui-monospace, monospace);
   font-size: 10.5px;
 }
@@ -835,21 +814,238 @@
 
 .listingDetailPanel p {
   overflow: hidden;
-  color: #8a93a8;
+  color: #5a6478;
   font-size: 10px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.listingPhotoPlaceholder {
+.listingPhotoSection {
   display: grid;
-  place-items: center;
-  height: 86px;
-  border: 1px dashed #c9d2e0;
+  gap: 8px;
+  min-width: 0;
+  border: 1px solid #d9e1ee;
   border-radius: 9px;
-  background: repeating-linear-gradient(45deg, #e8ecf3, #e8ecf3 8px, #eff2f8 8px, #eff2f8 16px);
-  color: #8a93a8;
+  background: #f8fafc;
+  padding: 10px 11px;
+}
+
+.listingPhotoCurrent {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+
+.listingPhotoHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.listingPhotoTitle,
+.listingPhotoHistoryTitle {
+  margin: 0;
+  color: #3a4362;
+  font-size: 11px;
+  font-weight: 800;
+}
+
+.listingPhotoStatusBadge {
+  display: inline-block;
+  flex: 0 0 auto;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 800;
+  padding: 1px 8px;
+}
+
+.listingPhotoStatusBadge[data-photo-status="HAS_PHOTO"] {
+  border-color: #a7f3d0;
+  background: #ecfdf5;
+  color: #047857;
+}
+
+.listingPhotoStatusBadge[data-photo-status="NO_PHOTO"] {
+  border-color: #cbd5e1;
+  background: #f1f5f9;
+  color: #475569;
+}
+
+.listingPhotoStatusBadge[data-photo-status="REJECTED"] {
+  border-color: #fecaca;
+  background: #fef2f2;
+  color: #b91c1c;
+}
+
+.listingPhotoStatusBadge[data-photo-status="INVALIDATED"] {
+  border-color: #fde68a;
+  background: #fffbeb;
+  color: #b45309;
+}
+
+.listingPhotoStatusBadge[data-photo-status="UNAVAILABLE"] {
+  border-style: dashed;
+  border-color: #cbd5e1;
+  background: #f8fafc;
+  color: #64748b;
+}
+
+.listingPhotoStatusBadge[data-photo-status="MISMATCH"] {
+  border-color: #fca5a5;
+  background: #fef2f2;
+  color: #991b1b;
+}
+
+.listingPhotoReason {
+  min-width: 0;
+  color: #334155;
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.listingPhotoMeta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: #64748b;
+  font-size: 10px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.listingPhotoVersionKind {
+  display: inline-block;
+  flex: 0 0 auto;
+  border: 1px solid #d6dce8;
+  border-radius: 5px;
+  background: #ffffff;
+  color: #2e3a97;
+  font-size: 9.5px;
+  font-weight: 800;
+  padding: 1px 5px;
+}
+
+.listingPhotoVersionIds {
+  min-width: 0;
+  color: #475569;
   font-family: var(--operator-font-mono, "IBM Plex Mono", ui-monospace, monospace);
+  font-size: 9.5px;
+  overflow-wrap: anywhere;
+}
+
+.listingPhotoImage {
+  display: block;
+  flex: 1 0 100%;
+  width: 100%;
+  max-height: 220px;
+  border-radius: 6px;
+  background: #eef2f8;
+  object-fit: contain;
+}
+
+.listingPhotoRefs {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.listingPhotoRefItem {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  min-width: 0;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  background: #ffffff;
+  padding: 4px 6px;
+  font-size: 9.5px;
+  line-height: 1.35;
+}
+
+.listingPhotoUri {
+  min-width: 0;
+  color: #1e293b;
+  font-family: var(--operator-font-mono, "IBM Plex Mono", ui-monospace, monospace);
+  font-size: 9.5px;
+  overflow-wrap: anywhere;
+}
+
+.listingPhotoDigest {
+  color: #64748b;
+  font-family: var(--operator-font-mono, "IBM Plex Mono", ui-monospace, monospace);
+  font-size: 9.5px;
+}
+
+.listingPhotoDisposition {
+  border-radius: 4px;
+  background: #eef2f8;
+  color: #45536b;
+  font-size: 9px;
+  font-weight: 700;
+  padding: 0 4px;
+}
+
+.listingPhotoMuted {
+  color: #64748b;
+  font-size: 10px;
+}
+
+.listingPhotoNotice {
+  min-width: 0;
+  border: 1px dashed #cbd5e1;
+  border-radius: 6px;
+  background: #ffffff;
+  color: #64748b;
+  font-size: 10.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  padding: 6px 8px;
+}
+
+.listingPhotoHistorySection {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  border-top: 1px solid #e2e8f0;
+  padding-top: 8px;
+}
+
+.listingPhotoHistoryList {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.listingPhotoHistoryItem {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  border: 1px solid #e2e8f0;
+  border-radius: 7px;
+  background: #ffffff;
+  padding: 6px 8px;
+}
+
+.listingPhotoHistoryHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  color: #64748b;
   font-size: 10px;
 }
 
@@ -866,7 +1062,7 @@
 
 .listingDetailRows dt {
   flex: 0 0 78px;
-  color: #8a93a8;
+  color: #5a6478;
 }
 
 .listingDetailRows dd {
@@ -944,7 +1140,7 @@
 
 .dataTable small {
   display: block;
-  color: #6b7688;
+  color: #5a6478;
   font-size: 11px;
   margin-top: 2px;
 }
@@ -983,7 +1179,7 @@
 }
 
 .muted {
-  color: #6b7688;
+  color: #5a6478;
 }
 
 .flag,
@@ -1098,7 +1294,7 @@
 
 .scoreCardHead small {
   display: block;
-  color: #6b7688;
+  color: #5a6478;
   font-size: 11px;
 }
 
@@ -1170,7 +1366,7 @@
   font-size: 10.5px;
   text-transform: uppercase;
   letter-spacing: 0.02em;
-  color: #8a96a8;
+  color: #5a6478;
   font-weight: 700;
 }
 
@@ -1206,7 +1402,7 @@
 .missingList {
   margin: 0;
   padding-left: 16px;
-  color: #6b7688;
+  color: #5a6478;
   font-size: 11.5px;
   display: grid;
   gap: 2px;
@@ -1367,6 +1563,9 @@
 
 .rebalanceStepper {
   display: grid;
+  margin: 0;
+  padding: 0;
+  list-style: none;
   grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 6px;
   position: relative;
@@ -1376,7 +1575,7 @@
   display: grid;
   justify-items: center;
   gap: 5px;
-  color: #98a1b3;
+  color: #5a6478;
   font-size: 10px;
   font-weight: 700;
   min-width: 0;
@@ -1434,7 +1633,7 @@
 }
 
 .rebalanceSignalGrid span {
-  color: #98a1b3;
+  color: #5a6478;
   font-size: 10px;
   font-weight: 800;
 }
@@ -1504,7 +1703,7 @@
   flex-wrap: wrap;
   gap: 6px;
   font-size: 10px;
-  color: #4a7c86;
+  color: #135e6b;
 }
 
 .rebalanceMetadata span {
@@ -1550,13 +1749,13 @@
 .rebalanceAvmHeader span:first-child {
   font-size: 10.5px;
   font-weight: 800;
-  color: #0e7c8c;
+  color: #135e6b;
   letter-spacing: 0.05em;
 }
 
 .rebalanceAvmHeader span:last-child {
   font-size: 10px;
-  color: #4a7c86;
+  color: #135e6b;
 }
 
 .avmValueP50 {
@@ -1570,7 +1769,7 @@
 .avmValueP50::after {
   content: " P50 公允價值";
   font-size: 10px;
-  color: #4a7c86;
+  color: #135e6b;
   font-weight: 500;
   margin-left: 6px;
 }
@@ -1579,7 +1778,7 @@
   display: flex;
   gap: 14px;
   font-size: 11px;
-  color: #4a7c86;
+  color: #135e6b;
   font-family: 'IBM Plex Mono', monospace;
 }
 
@@ -1595,7 +1794,7 @@
 
 .avmReserveNote {
   font-size: 10.5px;
-  color: #4a7c86;
+  color: #135e6b;
   border-top: 1px dashed #c6e6eb;
   padding-top: 6px;
   margin-top: 2px;
@@ -1610,7 +1809,7 @@
 .rebalanceNetPlanHeader {
   font-size: 11px;
   font-weight: 800;
-  color: #8a93a8;
+  color: #5a6478;
   letter-spacing: 0.05em;
   text-transform: uppercase;
 }
@@ -1666,7 +1865,7 @@
 .recBadge {
   font-size: 9px;
   font-weight: 800;
-  color: #1e7f4f;
+  color: #176740;
   background: #e5f3ea;
   border-radius: 4px;
   padding: 1px 6px;
@@ -1936,47 +2135,6 @@
   margin-top: 8px;
 }
 
-.btnApprove,
-.btnReturn,
-.btnReject {
-  flex: 1;
-  font-size: 11.5px;
-  font-weight: 800;
-  border-radius: 6px;
-  padding: 6px 10px;
-  cursor: pointer;
-  border: 1px solid transparent;
-  transition: all 0.2s ease;
-  text-align: center;
-}
-
-.btnApprove {
-  background: #10b981;
-  color: #ffffff;
-}
-
-.btnApprove:hover {
-  background: #059669;
-}
-
-.btnReturn {
-  background: #f59e0b;
-  color: #ffffff;
-}
-
-.btnReturn:hover {
-  background: #d97706;
-}
-
-.btnReject {
-  background: #ef4444;
-  color: #ffffff;
-}
-
-.btnReject:hover {
-  background: #dc2626;
-}
-
 @media (max-width: 980px) {
   .radarToolbar {
     align-items: flex-start;
@@ -2113,7 +2271,7 @@
 
 .bandTile span {
   font-size: 10.5px;
-  color: #8a93a8;
+  color: #5a6478;
 }
 
 .bandTile strong {
@@ -2135,7 +2293,7 @@
   margin: 10px 0;
 }
 
-.reasonCols h4 {
+.reasonCols h3 {
   font-size: 12px;
   margin: 0 0 4px;
 }
@@ -2200,7 +2358,7 @@
 
 .priorityPill[data-best="true"] {
   background: #e5f3ea;
-  color: #1e7f4f;
+  color: #176740;
 }
 
 /* ---------------------------------------------------------------------------
@@ -2256,7 +2414,7 @@
 .reviewQueueId {
   font-family: var(--operator-font-mono, "IBM Plex Mono", ui-monospace, monospace);
   font-size: 10px;
-  color: #8a93a8;
+  color: #5a6478;
 }
 
 .reviewQueueName {
@@ -2272,7 +2430,7 @@
   gap: 8px;
   margin-top: 3px;
   font-size: 10px;
-  color: #8a93a8;
+  color: #5a6478;
 }
 
 .reviewQueueDue {
@@ -2340,7 +2498,7 @@
 
 .reviewMetaLabel {
   font-size: 9.5px;
-  color: #98a1b3;
+  color: #5a6478;
   font-weight: 700;
 }
 
@@ -2366,7 +2524,7 @@
 .reviewFactKey {
   width: 82px;
   flex: none;
-  color: #8a93a8;
+  color: #5a6478;
 }
 
 .reviewChips {
@@ -2379,7 +2537,7 @@
 .reviewChip {
   font-size: 10.5px;
   font-weight: 600;
-  color: #0e7c8c;
+  color: #135e6b;
   background: #e2f4f6;
   border-radius: 6px;
   padding: 3px 9px;
@@ -2402,7 +2560,7 @@
 .reviewHistoryTime {
   width: 118px;
   flex: none;
-  color: #98a1b3;
+  color: #5a6478;
   font-weight: 600;
 }
 
@@ -2472,6 +2630,18 @@
   background: #ffffff;
   color: #96610b;
   border: 1px solid #e4c88a;
+}
+
+.btnReturn {
+  background: #ffffff;
+  color: #3a4362;
+  border: 1px solid #d6dce8;
+}
+
+.btnReject {
+  background: #ffffff;
+  color: #b3261e;
+  border: 1px solid #e7b7b2;
 }
 
 .reviewRoleNote {
@@ -2667,7 +2837,7 @@
 }
 
 .tab small {
-  color: #6b7590;
+  color: #5a6478;
   font-size: 9px;
   font-weight: 550;
   letter-spacing: 0.04em;
@@ -2683,14 +2853,16 @@
 }
 
 .expansionStepper {
+  display: grid;
   gap: 10px;
-  border-color: #e3e8f0;
+  border: 1px solid #e3e8f0;
   border-radius: 12px;
+  background: #ffffff;
   padding: 12px 16px;
 }
 
 .flowHeader span {
-  color: #6e7891;
+  color: #5a6478;
   font-weight: 750;
 }
 
@@ -2736,22 +2908,29 @@
 }
 
 .expansionStepIndex {
+  display: grid;
   flex: 0 0 20px;
+  place-items: center;
   width: 20px;
   height: 20px;
   border: 1.5px solid #c0c7d8;
+  border-radius: 999px;
   background: #ffffff;
-  color: #6e7891;
+  color: #5a6478;
+  font-size: 10px;
+  font-weight: 950;
 }
 
 .expansionStep[data-state="completed"] .expansionStepIndex {
   border-color: #0e7c8c;
   background: #0e7c8c;
+  color: #ffffff;
 }
 
 .expansionStep[data-state="current"] .expansionStepIndex {
   border-color: #2e3a97;
   background: #2e3a97;
+  color: #ffffff;
 }
 
 .expansionStep[data-state="blocked"] .expansionStepIndex {
@@ -2765,7 +2944,7 @@
 }
 
 .expansionStepBody small {
-  color: #6b7590;
+  color: #5a6478;
 }
 
 .expansionStepState {
@@ -2845,8 +3024,15 @@
 }
 
 .sourceCardHead strong {
+  min-width: 0;
   color: #1c2333;
   font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.sourceCardHead .toneBadge {
+  flex: none;
+  white-space: nowrap;
 }
 
 .sourceCard p {
@@ -2906,7 +3092,7 @@
   cursor: default;
 }
 
-.candidatePipelineNote { margin: 0; color: #6e7891; font-size: 10px; line-height: 1.5; }
+.candidatePipelineNote { margin: 0; color: #5a6478; font-size: 10px; line-height: 1.5; }
 
 .pipelineFilterList button b {
   margin-left: auto;
@@ -2978,7 +3164,7 @@
 
 .candidateCardHead > span:first-child,
 .candidateSnapshot {
-  color: #6e7891;
+  color: #5a6478;
   font-family: var(--operator-font-mono, "IBM Plex Mono", ui-monospace, monospace);
   font-size: 10px;
 }
@@ -2999,7 +3185,7 @@
 
 .candidateCard p {
   overflow: hidden;
-  color: #6e7891;
+  color: #5a6478;
   font-size: 10px;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -3017,7 +3203,7 @@
 .candidateCardMeta span:first-child {
   border-radius: 4px;
   background: #e2f4f6;
-  color: #0e7c8c;
+  color: #135e6b;
   font-size: 9.5px;
   font-weight: 650;
   padding: 1px 6px;
@@ -3048,15 +3234,15 @@
 .candidateSourceLine { color: #6d4fa3; font-size: 10px; font-weight: 600; }
 .candidateDetailScore { border: 1px solid #d9dff5; background: #eef1fb; border-radius: 9px; padding: 8px 11px; color: #2e3a97; font-size: 12px; font-weight: 700; }
 .candidateGateContainer { overflow: hidden; border: 1px solid #e9edf4; border-radius: 10px; }
-.candidateGateHeader { display: flex; align-items: center; gap: 8px; background: #f8fafd; padding: 8px 12px; color: #6e7891; font-size: 10px; font-weight: 700; }
+.candidateGateHeader { display: flex; align-items: center; gap: 8px; background: #f8fafd; padding: 8px 12px; color: #5a6478; font-size: 10px; font-weight: 700; }
 .candidateGateHeader > span:last-child { margin-left: auto; color: #2e3a97; font-family: var(--operator-font-mono, "IBM Plex Mono", ui-monospace, monospace); }
 .candidateDetailFacts { display: flex; flex-direction: column; gap: 5px; margin: 0; font-size: 11px; }
 .candidateDetailFacts > div { display: flex; gap: 8px; }
-.candidateDetailFacts dt { flex: none; width: 78px; color: #6e7891; }
+.candidateDetailFacts dt { flex: none; width: 78px; color: #5a6478; }
 .candidateDetailFacts dd { min-width: 0; margin: 0; color: #3a4362; overflow-wrap: anywhere; }
-.candidateAttachmentSlot { display: flex; align-items: center; justify-content: center; height: 56px; border: 1px dashed #c9d2e0; border-radius: 8px; background: repeating-linear-gradient(45deg, #e8ecf3, #e8ecf3 8px, #eff2f8 8px, #eff2f8 16px); color: #6e7891; font-size: 9.5px; }
+.candidateAttachmentSlot { display: flex; align-items: center; justify-content: center; height: 56px; border: 1px dashed #c9d2e0; border-radius: 8px; background: repeating-linear-gradient(45deg, #e8ecf3, #e8ecf3 8px, #eff2f8 8px, #eff2f8 16px); color: #5a6478; font-size: 9.5px; }
 .candidateWorkflowActions { display: flex; flex-direction: column; gap: 6px; }
-.candidateWorkflowActions p { overflow: visible; margin: 0; color: #6e7891; font-size: 10.5px; line-height: 1.5; white-space: normal; }
+.candidateWorkflowActions p { overflow: visible; margin: 0; color: #5a6478; font-size: 10.5px; line-height: 1.5; white-space: normal; }
 .candidateSecondaryActions { display: flex; flex-direction: column; gap: 6px; margin-top: 2px; }
 .candidateSecondaryActions button { width: 100%; border: 1px solid #d6dce8; border-radius: 8px; background: #ffffff; padding: 8px 12px; color: #3a4362; font: inherit; font-size: 12px; font-weight: 600; }
 .candidateSecondaryActions button:disabled { color: #6e7891; background: #f8fafd; }
@@ -3202,7 +3388,7 @@
 }
 
 .scoreLabPicker small {
-  color: #6e7891;
+  color: #5a6478;
   font-family: var(--operator-font-mono, "IBM Plex Mono", ui-monospace, monospace);
   font-size: 10px;
 }
@@ -3274,7 +3460,7 @@
 
 .scoreReportTitle small,
 .scoreReportTitle span {
-  color: #6e7891;
+  color: #5a6478;
   font-family: var(--operator-font-mono, "IBM Plex Mono", ui-monospace, monospace);
   font-size: 9.5px;
 }
@@ -3383,7 +3569,7 @@
 }
 
 .comparePriorityList span {
-  color: #6e7891;
+  color: #5a6478;
   font-family: var(--operator-font-mono, "IBM Plex Mono", ui-monospace, monospace);
   font-size: 9.5px;
 }
@@ -3436,6 +3622,128 @@
 .reviewDialogFieldLabelWarn + .reviewDialogInput {
   border-color: #e4c88a;
   background: #fffdf6;
+}
+
+.mergeSplitPanelHeader {
+  flex-wrap: wrap;
+}
+
+.mergeSplitLayout {
+  display: grid;
+  grid-template-columns: 320px minmax(0, 1fr);
+  gap: 16px;
+  margin-top: 12px;
+}
+
+.mergeSplitList {
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  overflow-y: auto;
+  max-height: 560px;
+  background-color: #ffffff;
+  min-width: 0;
+}
+
+.mergeSplitDetail {
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  padding: 16px;
+  background-color: #ffffff;
+  min-width: 0;
+}
+
+.mergeSplitDetailHeader {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.mergeSplitDetailHeading {
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.mergeSplitDetailTitleRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  min-width: 0;
+}
+
+.mergeSplitDetailMeta {
+  font-size: 12px;
+  color: #475569;
+  margin-top: 4px;
+  overflow-wrap: anywhere;
+}
+
+.mergeSplitDetailActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.mergeSplitMetricsGrid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin: 16px 0;
+}
+
+.mergeSplitDetailsGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  font-size: 12px;
+}
+
+.mergeSplitDetailsGrid > div {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.mergeSplitModalOverlay {
+  position: fixed;
+  inset: 0;
+  background-color: rgba(0, 0, 0, 0.5);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  box-sizing: border-box;
+  z-index: 1000;
+}
+
+.mergeSplitModalCard {
+  background-color: #ffffff;
+  border-radius: 8px;
+  padding: 24px;
+  width: 100%;
+  max-width: 480px;
+  max-height: calc(100vh - 32px);
+  overflow-y: auto;
+  box-sizing: border-box;
+  box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.1);
+}
+
+.mergeSplitModalTextarea {
+  width: 100%;
+  padding: 8px;
+  border-radius: 6px;
+  border: 1px solid #cbd5e1;
+  font-size: 13px;
+  box-sizing: border-box;
+}
+
+.mergeSplitModalActions {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 @media (min-width: 1160px) {
@@ -3765,6 +4073,39 @@
     max-width: 100%;
   }
 
+  .mergeSplitLayout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .mergeSplitDetail {
+    padding: 12px;
+  }
+
+  .mergeSplitDetailHeader {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .mergeSplitDetailHeading {
+    flex: 0 1 auto;
+  }
+
+  .mergeSplitDetailActions {
+    width: 100%;
+  }
+
+  .mergeSplitMetricsGrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .mergeSplitDetailsGrid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .mergeSplitModalCard {
+    padding: 16px;
+  }
+
 }
 
 .staleBadge {
@@ -3787,7 +4128,7 @@
   border-radius: 4px;
   background-color: #fffbe6;
   border: 1px solid #ffe58f;
-  color: #d46b08;
+  color: #96610b;
   font-size: 11px;
   font-weight: 600;
   margin-left: 6px;

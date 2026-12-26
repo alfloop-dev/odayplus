@@ -95,7 +95,7 @@
 
 .kpiCard p {
   margin: 8px 0 0;
-  color: #8190a8;
+  color: #5a6478;
   font-size: 12px;
 }
 
@@ -134,7 +134,7 @@
 }
 
 .panelHeader span {
-  color: #8190a8;
+  color: #5a6478;
   font-size: 12px;
 }
 
@@ -201,7 +201,7 @@
 .rowMain small,
 .storeTopline small,
 .issueId {
-  color: #8794aa;
+  color: #5a6478;
   font-size: 12px;
   font-weight: 850;
 }
@@ -242,12 +242,12 @@
 
 .rowState em,
 .storeTopline em {
-  color: #a56200;
+  color: #96610b;
   background: #fff3d7;
 }
 
 .rowOwner small {
-  color: #8794aa;
+  color: #5a6478;
   font-size: 11px;
 }
 
@@ -277,7 +277,7 @@
 .decisionItem span {
   display: flex;
   gap: 8px;
-  color: #8794aa;
+  color: #5a6478;
   font-size: 12px;
 }
 
@@ -335,7 +335,7 @@
 
 .riskList span {
   grid-column: 2;
-  color: #7b879b;
+  color: #5a6478;
   font-size: 12px;
 }
 
@@ -353,7 +353,7 @@
 
 .auditMini time {
   margin-right: 8px;
-  color: #8794aa;
+  color: #5a6478;
 }
 
 .storeHeader {
@@ -486,7 +486,7 @@
 }
 
 .fullLightCard small {
-  color: #6e7891;
+  color: #5a6478;
   font-size: 9.5px;
   font-weight: 650;
 }
@@ -501,7 +501,7 @@
 
 .sourceSummary > strong,
 .storeTrend > strong {
-  color: #6e7891;
+  color: #5a6478;
   font-size: 9.5px;
   font-weight: 750;
   letter-spacing: 0.06em;
@@ -591,7 +591,7 @@
 .quickFilterBar > strong,
 .filterLabel {
   flex: none;
-  color: #6e7891;
+  color: #5a6478;
   font-size: 9.5px;
   font-weight: 750;
   letter-spacing: 0.06em;
@@ -634,7 +634,7 @@
 .clearFilter {
   padding-right: 3px;
   padding-left: 3px;
-  color: #6e7891;
+  color: #5a6478;
   border-color: transparent;
   border-radius: 0;
   text-decoration: underline;
@@ -780,7 +780,7 @@
 }
 
 .storeTopline b[data-tone="warn"] {
-  color: #a56200;
+  color: #96610b;
   background: #fff3d7;
 }
 
@@ -806,14 +806,14 @@
 
 .queueMeta small {
   margin-left: auto;
-  color: #6e7891;
+  color: #5a6478;
   font-size: 10px;
   font-weight: 650;
 }
 
 .queueEmpty {
   padding: 28px 16px;
-  color: #6e7891;
+  color: #5a6478;
   font-size: 12px;
   text-align: center;
 }
@@ -852,7 +852,7 @@
 }
 
 .issueHeroTopline > small {
-  color: #6e7891;
+  color: #5a6478;
   font-size: 11px;
   text-align: right;
 }
@@ -896,7 +896,7 @@
   display: grid;
   justify-items: center;
   gap: 6px;
-  color: #9aa7ba;
+  color: #5a6478;
   font-size: 11px;
 }
 
@@ -1000,7 +1000,7 @@
 }
 
 .sectionTitle span {
-  color: #007c8c;
+  color: #135e6b;
   background: #dcf7fb;
 }
 
@@ -1287,7 +1287,7 @@
 .moreActions { padding: 0 14px; font-size: 12px; color: #25359a; }
 .moreActions summary { cursor: pointer; }
 .storeDetail p, .eventTimeline span { overflow-wrap: anywhere; }
-.storeWorkspace button:focus-visible, .moreActions summary:focus-visible { outline: 2px solid #2e3a97; outline-offset: 2px; }
+.storeWorkspace button:focus-visible, .moreActions summary:focus-visible, .progress:focus-visible { outline: 2px solid #2e3a97; outline-offset: 2px; }
 
 .actionRail {
   display: grid;
@@ -1304,7 +1304,7 @@
   display: flex;
   justify-content: space-between;
   margin: 0 0 12px;
-  color: #8794aa;
+  color: #5a6478;
   font-size: 12px;
   letter-spacing: 0.08em;
 }
@@ -1327,7 +1327,7 @@
 }
 
 .actionRail dt {
-  color: #8794aa;
+  color: #5a6478;
   font-size: 12px;
   font-weight: 850;
 }

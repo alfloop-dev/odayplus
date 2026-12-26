@@ -104,3 +104,61 @@ def test_existing_async_intake_worker_happy_path(db_path) -> None:
 
     finally:
         bundle.engine.close()
+
+
+REASON = "Synthetic governed reason"
+SOURCE_URL = "https://www.synthetic.example/detail-77120345.html"
+
+
+def _corrected_after_failure(intake_id: str, **changes) -> dict:
+    """A case whose retrieval failed before a person corrected it; both parts are on the stored row."""
+    return {
+        "id": intake_id, "tenantId": "tenant-a", "originalUrl": SOURCE_URL, "canonicalUrl": SOURCE_URL,
+        "sourceId": "synthetic", "intakeMethod": "URL", "stage": "FAILED", "version": 3,
+        "matchResult": None, "auditEvents": [],
+        "failure": {"code": "SYNTHETIC-OUTAGE", "retryable": True},
+        "parsedFields": {name: {"key": name, "label": name, "sourceValue": "old page", "normalizedValue": "old page",
+                                "correctedValue": value, "correctionReason": REASON, "identity": True}
+                         for name, value in {"address": "人工更正路 9 號", "propertyId": "synthetic-property"}.items()},
+        **changes,
+    }
+
+
+def test_synchronous_retry_applies_the_same_rule_as_the_worker() -> None:
+    from modules.opsboard.application.network_listings import (
+        InMemoryAssistedIntakeRepository,
+        NetworkListingService,
+    )
+
+    repository = InMemoryAssistedIntakeRepository()
+    repository.save_intake(_corrected_after_failure("IN-SYNC"))
+    retried = NetworkListingService(intake_repository=repository).retry_intake(
+        intake_id="IN-SYNC", actor_role_id="expansionManager", actor_name="synthetic-manager",
+        correlation_id="corr-sync", tenant_id="tenant-a",
+    )
+    assert retried["stage"] == "READY" and "failure" not in retried
+    address, unlisted = retried["parsedFields"]["address"], retried["parsedFields"]["propertyId"]
+    assert (address["correctedValue"], address["correctionReason"]) == ("人工更正路 9 號", REASON)
+    assert address["sourceValue"] == "新北市新莊區興德路 30 號 1F"
+    # The page has no property id: the correction stays, without the old page's values.
+    assert (unlisted["correctedValue"], unlisted["correctionReason"]) == ("synthetic-property", REASON)
+    assert unlisted["sourceValue"] is None and unlisted["normalizedValue"] is None
+
+
+def test_worker_that_settles_a_case_as_a_duplicate_clears_its_failure(db_path) -> None:
+    from apps.worker.assisted_listing_intake.worker import handle_assisted_listing_intake
+
+    bundle = _durable_bundle(db_path)
+    try:
+        repository = DurableAssistedIntakeRepository(SqliteDocumentStore(bundle.engine))
+        before = _corrected_after_failure("IN-AGAIN", stage="SUBMITTED")
+        repository.save_intake(before)
+        repository.save_intake({**_corrected_after_failure("IN-SETTLED", stage="READY"), "failure": None})
+        bundle.job_queue.enqueue(JobRequest(job_type="assisted-listing-intake", payload={
+            "intake_id": "IN-AGAIN", "url": SOURCE_URL, "tenant_id": "tenant-a"}), correlation_id="corr-duplicate")
+        handle_assisted_listing_intake(bundle.job_queue.claim_next(worker_id="test-worker"), bundle)
+        after = repository.get_intake("IN-AGAIN")
+        assert (after["stage"], after["matchResult"]["targetListingId"]) == ("READY", "IN-SETTLED")
+        assert "failure" not in after and after["parsedFields"] == before["parsedFields"]
+    finally:
+        bundle.engine.close()

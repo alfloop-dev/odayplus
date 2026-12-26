@@ -52,7 +52,10 @@ Every journey shares one fail-closed skeleton:
    writes and zero worker/provider triggers; the receipt counts say so.
 2. **Negative probes.** A foreign-tenant record must be refused, and a real
    account holding a role *without* the permission (``denied`` actor) must be
-   refused the journey's first write while the record stays unchanged.
+   refused the journey's first write while the record stays unchanged. For
+   ``operations`` a refusal alone proves nothing, because an issue that does not
+   exist is answered with the same 404: the owning tenant's own operations manager
+   (``foreign_reader``) must be served that very issue before and after the refusal.
 3. **Write -> durable readback -> audit / terminal outcome.** Each write has
    its own correlation id; the readback must show the same record in a
    different state; the audit log must hold an event for every write; async
@@ -68,15 +71,20 @@ execution belongs to ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001 once its admission
 actually exists. Offline regressions live in
 ``tests/e2e/test_live_business_journeys.py`` and are not live acceptance.
 
-``--evidence-class SIMULATED`` requests diagnostic evidence, not admission.
-SIMULATED execution is currently BLOCKED before any network/UI activity: this
-runner has no trusted isolated-environment or approved simulation-tenant readback.
-``shared.identity.invitation_provenance`` preserves the pure-admin predicate while
-providing business-role invitation, acceptance, principal, tenant, and store-scope
-verification, wired into ``JourneyRunner`` for SIMULATED per-journey diagnostics
-when authenticated same-version readbacks are supplied. Scope labels and
-caller-supplied assertions cannot supply those facts. LIVE behavior and
-dev-admin refusal remain unchanged. SIMULATED can never claim full acceptance.
+``--evidence-class SIMULATED`` runs the same journeys in the controlled Dev
+simulation tenant. It is a bounded permission to execute, never admission: the
+sealed manifest must be ``dev-admin``, the served API and Web identity must match
+it exactly, and the API must report the profile as valid, which it only does when
+its own deployment is ``dev`` (``apps/api/oday_api/runtime_mode.py``). Only
+``SIMULATED_TENANT_ID`` is accepted. Every actor's tenant, roles, invitation and
+acceptance are read back through the deployed identity API and judged by
+``shared.identity.invitation_provenance`` before any write is armed. The platform
+administrator that performs those reads can never fill a business slot. Governance and
+operations also have an account in the foreign tenant: only that tenant's own administrator
+(``ODP_DEV_FOREIGN_ADMIN_USERNAME`` / ``ODP_DEV_FOREIGN_ADMIN_PASSWORD``) may read that
+account back, and neither administrator's rows are ever used for the other tenant. Labels,
+scope claims and environment variables supply none of these facts. LIVE still
+needs the ``full`` profile, and SIMULATED can never claim full acceptance.
 
 Secrets come from named environment variables and are never written: no
 password, bearer token, cookie or session value appears in the receipt.
@@ -106,6 +114,9 @@ from uuid import UUID, uuid4
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+from shared.identity.invitation_provenance import (  # noqa: E402
+    SIMULATED_AUDIT_ROLES,
+)
 from shared.identity.invitation_provenance import (  # noqa: E402
     verify_business_invitation_provenance as _verify_business_invitation_provenance,
 )
@@ -162,6 +173,8 @@ DENIED_STATUSES = frozenset({401, 403})
 #: tenant" as "not found"; it is never accepted for the actor's own record.
 CROSS_TENANT_REFUSALS = frozenset({403, 404, 422})
 CROSS_TENANT_EXPORT_REFUSALS = frozenset({403, 404})
+#: ``get_issue`` answers another tenant's issue with 404 and a refused scope with 403.
+CROSS_TENANT_ISSUE_REFUSALS = frozenset({403, 404})
 AUTH_PATHS = frozenset({"/login", "/auth/logout", "/auth/session"})
 #: The platform user-administration surface. A business actor must be refused
 #: here; an account served it holds platform administration grants and may
@@ -169,6 +182,17 @@ AUTH_PATHS = frozenset({"/login", "/auth/logout", "/auth/session"})
 USER_ADMIN_PROBE_PATH = "/api/v1/operator/users"
 PRINCIPAL_PATH = "/api/v1/auth/principal"
 RELEASE_IDENTITY_PATH = "/api/v1/platform/release-identity"
+IDENTITY_AUDIT_PATH = "/api/v1/operator/users/audit-trail"
+
+#: The one tenant a SIMULATED run may touch (the controlled Dev simulation tenant).
+SIMULATED_TENANT_ID = "d4fe5181-da2c-5438-bd12-230036ea6f59"
+#: The dev-admin account ``check_live_e2e_gate.py`` already signs in with. A
+#: SIMULATED run uses it only to read users and their identity audit trail.
+IDENTITY_READER_USERNAME_ENV = "ODP_DEV_ADMIN_USERNAME"
+IDENTITY_READER_PASSWORD_ENV = "ODP_DEV_ADMIN_PASSWORD"
+#: The foreign tenant's own administrator, read-only and only for the slots of that tenant.
+FOREIGN_IDENTITY_READER_USERNAME_ENV = "ODP_DEV_FOREIGN_ADMIN_USERNAME"
+FOREIGN_IDENTITY_READER_PASSWORD_ENV = "ODP_DEV_FOREIGN_ADMIN_PASSWORD"
 PRICEOPS_AUDIT_EVENTS = {
     "submit": "priceops.submitted.v1",
     "approve": "priceops.approved.v1",
@@ -321,7 +345,11 @@ INTAKE_FACT_FIELDS: Mapping[str, str] = {
 }
 #: All that ``decide_intake`` may change on the intake itself; the submission
 #: (parsed and corrected fields, address, source, custody) stays as it was read.
-INTAKE_DECISION_FIELDS = frozenset({"stage", "matchResult", "auditEvents", "version", "updatedAt"})
+#: ``retryAvailable`` is no stored fact: only a read adds it, so the decision's
+#: receipt never has it, and it follows the case's job and the reader's grant.
+INTAKE_DECISION_FIELDS = frozenset(
+    {"stage", "matchResult", "auditEvents", "version", "updatedAt", "retryAvailable"}
+)
 #: Listing fields the run compares but the receipt never keeps. The flag says
 #: that ``mask_listing`` withheld the URL, as ``mask_intake`` does on the intake.
 INTAKE_LISTING_SOURCE_FIELDS = (
@@ -489,14 +517,18 @@ STORE_OPS_REPLY_REVIEW_SUBMISSION_FIELDS: frozenset[str] = frozenset(
     {"channel", "decision", "draftReply", "reviewerNote", "publishAfterApproval"}
 )
 #: Actor slots a journey may use. ``denied`` is always required.
-ACTOR_SLOTS = ("primary", "approver", "marketer", "exporter", "foreign_exporter", "denied")
+ACTOR_SLOTS = (
+    "primary", "approver", "marketer", "exporter", "foreign_exporter", "foreign_reader", "denied"
+)
+#: Slots filled by an account of the foreign tenant.
+FOREIGN_ACTOR_SLOTS = frozenset({"foreign_exporter", "foreign_reader"})
 
 
 def _slot_expected_tenant(
     tenant_id: str | None, foreign_tenant_id: str | None, slot: str
 ) -> str | None:
     """Return the authorized tenant UUID for ``slot``."""
-    return foreign_tenant_id if slot == "foreign_exporter" else tenant_id
+    return foreign_tenant_id if slot in FOREIGN_ACTOR_SLOTS else tenant_id
 
 #: Keys a receipt must never carry, at any depth.
 FORBIDDEN_RECEIPT_KEYS = frozenset(
@@ -950,6 +982,7 @@ JOURNEYS: tuple[JourneySpec, ...] = (
         selector="/operator?ws=store",
         actor_roles={
             "primary": frozenset({"operations_manager"}),
+            "foreign_reader": frozenset({"operations_manager"}),
             "denied": frozenset({"regional_supervisor", "franchisee", "pricing_manager"}),
         },
         operator_role="ops-lead",
@@ -988,6 +1021,17 @@ JOURNEYS: tuple[JourneySpec, ...] = (
         ),
         cross_tenant=Step(
             "foreign_issue", "GET", f"{V1}/operator/store-ops/issues/{{foreign.issue_id}}"
+        ),
+        # The owning tenant reads the same issue, so the refusal is of a record that exists.
+        extra_reads=(
+            Step(
+                "read_foreign_issue",
+                "GET",
+                f"{V1}/operator/store-ops/issues/{{foreign.issue_id}}",
+                actor="foreign_reader",
+                required=("issue.id", "issue.tenantId", "issue.storeId"),
+                authorization=("view", "operator_console"),
+            ),
         ),
         record_id_path="issue.id",
         record_key="issue_id",
@@ -1355,8 +1399,8 @@ JOURNEYS: tuple[JourneySpec, ...] = (
     #   (GET /audit/evidence/exports, GET /audit/evidence/sources,
     #   GET /audit/evidence/ledger, POST /audit/evidence/export, durable
     #   audit.evidence_export.v1 in GET /audit/events).
-    # Explicit prerequisites (no RBAC relaxation, SIMULATED_BUSINESS_ROLES
-    # unchanged so SIMULATED provenance still fails closed on exporter):
+    # Explicit prerequisites (no RBAC relaxation; SIMULATED provenance admits the
+    # audit roles for the two exporter slots only, see _slot_audit_roles):
     # - Completed same-tenant SiteScore decision (records.evidence_decision_id)
     #   and foreign-tenant decision (foreign.evidence_decision_id).
     # - Independent exporter actor (distinct from primary/denied, non-admin)
@@ -1364,6 +1408,10 @@ JOURNEYS: tuple[JourneySpec, ...] = (
     #   operator_console:VIEW, sitescore:VIEW, HIGHLY_RESTRICTED clearance, and
     #   tenant-wide candidate ABAC scope on the canonical SiteScore evidence owner
     #   (required so GET /audit/evidence/ledger proves complete observer coverage).
+    #   In shared/auth/rbac.py auditor grants audit:EXPORT and operator_console:VIEW
+    #   but no sitescore:VIEW, and compliance_officer grants audit:EXPORT only, so
+    #   neither suffices alone: site_reviewer adds both VIEW grants. It holds no
+    #   intervention:APPROVE, so it cannot take the governance decision.
     JourneySpec(
         journey_id="governance",
         title="Business approval decision and canonical audit evidence export (not user administration)",
@@ -1692,7 +1740,7 @@ JOURNEYS: tuple[JourneySpec, ...] = (
                 worker_trigger=True,
                 expect=frozenset({201}),
                 required=("intake_id", "transition_id", "audit_event_id", "outbox_event_id", "correlation_id"),
-                authorization=("create", "listing"),
+                authorization=("create", "listing_collection"),
             ),
             quarantine_stage="QUARANTINED",
             blocked_policies=frozenset({"SOURCE_BLOCKED", "POLICY_UNKNOWN"}),
@@ -2712,6 +2760,116 @@ def _franchise_reports_in_scope(
         if row.get("storeId") != store_id or _canonical_uuid(row.get("subjectId")) != expected_subject:
             return False
     return True
+
+
+#: Fields only the issue itself carries; a refusal that has one has served content.
+STORE_OPS_ISSUE_CONTENT_KEYS = frozenset({
+    "issue", "tenantId", "storeId", "severity", "ownerRoleId", "ownerName", "slaDueAt",
+    "relatedGrowthId", "workflowRecords", "outcomeReviews", "replyReviews",
+})
+
+
+def store_ops_issue_content_paths(
+    value: Any, issue: Mapping[str, Any], path: str = "$"
+) -> list[str]:
+    """Where ``value`` serves content of ``issue``. Its id is the caller's own input."""
+
+    if isinstance(value, dict):
+        return [
+            found
+            for key, child in value.items()
+            for found in (
+                [f"{path}.{key}"] if key in STORE_OPS_ISSUE_CONTENT_KEYS
+                else store_ops_issue_content_paths(child, issue, f"{path}.{key}")
+            )
+        ]
+    if isinstance(value, list):
+        return [
+            found
+            for index, child in enumerate(value)
+            for found in store_ops_issue_content_paths(child, issue, f"{path}[{index}]")
+        ]
+    held = [issue.get(key) for key in ("tenantId", "storeId", "title")]
+    return (
+        [path]
+        if isinstance(value, str) and any(_nonempty_str(item) and item in value for item in held)
+        else []
+    )
+
+
+def foreign_issue_view(response: Response, correlation_id: str) -> dict[str, Any]:
+    """What the owning tenant was served for the foreign issue, as receipt evidence."""
+
+    issue = _as_dict(response.payload.get("issue")) if not response.failed else {}
+    return {
+        "correlation_id": correlation_id,
+        "status": response.status,
+        "record_id": issue.get("id"),
+        "tenant_id": issue.get("tenantId"),
+        "store_id": issue.get("storeId"),
+    }
+
+
+def foreign_issue_view_problems(
+    view: Any, *, foreign: Mapping[str, str], foreign_tenant_id: str | None
+) -> list[str]:
+    """Why ``view`` is not the owning tenant's own read of the authorized foreign issue."""
+
+    view = _as_dict(view)
+    problems: list[str] = []
+    if type(view.get("status")) is not int or view["status"] != 200:
+        problems.append(f"status={view.get('status')!r}")
+    if not _nonempty_str(view.get("correlation_id")):
+        problems.append("correlation_id missing")
+    if not _nonempty_str(foreign.get("issue_id")) or view.get("record_id") != foreign["issue_id"]:
+        problems.append(f"issue.id={view.get('record_id')!r} (expected {foreign.get('issue_id')!r})")
+    if foreign_tenant_id is None or _canonical_uuid(view.get("tenant_id")) != foreign_tenant_id:
+        problems.append(f"issue.tenantId={view.get('tenant_id')!r} (expected {foreign_tenant_id!r})")
+    if not _nonempty_str(view.get("store_id")) or (
+        "store_id" in foreign and view["store_id"] != foreign["store_id"]
+    ):
+        problems.append(
+            f"issue.storeId={view.get('store_id')!r} (expected {foreign.get('store_id', 'any')!r})"
+        )
+    return problems
+
+
+def cross_tenant_issue_refusal_problems(refusal: Any) -> list[str]:
+    """Why ``refusal`` is not a content-free refusal of the foreign issue."""
+
+    refusal = _as_dict(refusal)
+    problems: list[str] = []
+    status = refusal.get("status")
+    if type(status) is not int or status not in CROSS_TENANT_ISSUE_REFUSALS:
+        problems.append(f"status={status!r} (expected 403/404)")
+    # The client drops a body that is no JSON object, so what it held is unknown. The API
+    # always explains its refusal; a bare 404 may not even be the API's.
+    if refusal.get("body_read") is not True:
+        problems.append("refusal body missing or unreadable")
+    if refusal.get("content_paths") != []:
+        problems.append(f"record content served at {refusal.get('content_paths')!r}")
+    if not _nonempty_str(refusal.get("correlation_id")):
+        problems.append("correlation_id missing")
+    return problems
+
+
+def cross_tenant_issue_owner_problems(
+    proof: Any, *, foreign: Mapping[str, str], foreign_tenant_id: str | None
+) -> list[str]:
+    """Why ``proof`` does not show the refused issue existing before and after the refusal."""
+
+    proof = _as_dict(proof)
+    before, after = _as_dict(proof.get("owner_read")), _as_dict(proof.get("owner_reread"))
+    problems = [
+        f"{name}: {problem}"
+        for name, view in (("owner_read", before), ("owner_reread", after))
+        for problem in foreign_issue_view_problems(
+            view, foreign=foreign, foreign_tenant_id=foreign_tenant_id
+        )
+    ]
+    if before.get("store_id") != after.get("store_id"):
+        problems.append("the two owner reads name different stores")
+    return problems
 
 
 def grant_step(spec: JourneySpec, slot: str) -> Step:
@@ -5505,6 +5663,12 @@ def audit_identities(entry: Mapping[str, Any]) -> list[tuple[str, Any]]:
         *(_as_dict(read).get("correlation_id") for read in reads),
         *_as_dict(entry.get("correlation_ids")).values(),
         *extra_gov_correlations,
+        # The first owner read is already here as the foreign reader's grant.
+        *(
+            _as_dict(_as_dict(captured["cross_tenant_issue"]).get(name)).get("correlation_id")
+            for name in ("refusal", "owner_reread")
+            if "cross_tenant_issue" in captured
+        ),
         # The canonical intake may record its event under its own correlation.
         *([native] if _present(native) and native != policy.get("correlation_id") else []),
     ]
@@ -5630,6 +5794,12 @@ class ReleaseBinding:
     @property
     def full_admitted(self) -> bool:
         return self.valid and self.profile == RELEASE_PROFILE_FULL
+
+    def execution_admitted(self, evidence_class: str) -> bool:
+        """May this class of run execute? For SIMULATED this is never acceptance."""
+        if evidence_class == EVIDENCE_SIMULATED:
+            return self.valid and self.profile == RELEASE_PROFILE_DEV_ADMIN
+        return self.full_admitted
 
     @property
     def caller_override_refused(self) -> bool:
@@ -5884,7 +6054,8 @@ def parse_scope(
     errors: list[str] = []
     # Old full scopes predate this label. A SIMULATED collection requires an
     # explicit matching scope; a LIVE caller cannot relabel that authorization.
-    # This metadata is not proof of isolation, tenant approval or invitations.
+    # This metadata is not proof of isolation, tenant or invitations; those are
+    # read back from the deployed release.
     scope_class = _scope_evidence_class(document)
     if scope_class is None:
         errors.append("scope evidence_class must be LIVE or SIMULATED")
@@ -6425,6 +6596,22 @@ class Credential:
         return bool(self.username) and bool(self.password)
 
 
+def _identity_reader_envs(foreign: bool) -> tuple[str, str]:
+    if foreign:
+        return FOREIGN_IDENTITY_READER_USERNAME_ENV, FOREIGN_IDENTITY_READER_PASSWORD_ENV
+    return IDENTITY_READER_USERNAME_ENV, IDENTITY_READER_PASSWORD_ENV
+
+
+def identity_reader_from_env(
+    environ: Mapping[str, str], *, foreign: bool = False
+) -> Credential:
+    username_env, password_env = _identity_reader_envs(foreign)
+    return Credential(
+        username=environ.get(username_env, "").strip(),
+        password=environ.get(password_env, ""),
+    )
+
+
 def credential_from_env(spec: JourneySpec, actor: str, environ: Mapping[str, str]) -> Credential:
     prefix = spec.env_prefix(actor)
     return Credential(
@@ -6647,6 +6834,13 @@ def _slot_business_role_requirements(
     return required, forbidden
 
 
+def _slot_audit_roles(spec: JourneySpec, slot: str) -> frozenset[str]:
+    """Audit roles SIMULATED provenance admits for ``slot``: the governance exporters only."""
+    if spec.journey_id == "governance" and slot in {"exporter", "foreign_exporter"}:
+        return spec.actor_roles.get(slot, frozenset()) & SIMULATED_AUDIT_ROLES
+    return frozenset()
+
+
 def _slot_business_roles_authorized(
     spec: JourneySpec, slot: str, roles: Collection[str]
 ) -> bool:
@@ -6662,7 +6856,7 @@ def _slot_business_roles_authorized(
 
 @dataclass(frozen=True)
 class IdentityProvenanceReadback:
-    """Authenticated same-version identity/audit/principal readbacks for SIMULATED checks."""
+    """One tenant's authenticated identity/audit/principal readback for SIMULATED checks."""
 
     release_sha: str
     manifest_digest: str
@@ -6671,23 +6865,6 @@ class IdentityProvenanceReadback:
     users: Sequence[Mapping[str, Any]]
     audit_events: Sequence[Mapping[str, Any]]
     principals: Mapping[str, Mapping[str, Any]]
-
-
-class _NoNetworkHttp:
-    """Fails closed if any SIMULATED diagnostic attempts an HTTP request."""
-
-    def request(
-        self,
-        method: str,
-        path: str,
-        *,
-        authenticated: bool = True,
-        body: Mapping[str, Any] | None = None,
-        headers: Mapping[str, str] | None = None,
-        follow_redirects: bool = True,
-    ) -> Response:
-        del authenticated, body, headers, follow_redirects
-        raise PreflightViolation(f"SIMULATED diagnostic attempted unexpected HTTP call: {method} {path}")
 
 
 class JourneyRunner:
@@ -6710,14 +6887,20 @@ class JourneyRunner:
         poll_interval_seconds: float = 10.0,
         ui_driver: UiDriver | None = None,
         earlier_identities: Collection[tuple[str, str]] = (),
-        identity_provenance: IdentityProvenanceReadback | None = None,
+        evidence_class: str = EVIDENCE_LIVE,
+        identity_reader: Credential | None = None,
+        foreign_identity_reader: Credential | None = None,
         seen_invitation_bindings: dict[tuple[str, str], str] | None = None,
     ) -> None:
         self.spec = spec
         self.scope = scope
         #: Audit identities the journeys before this one already rest on.
         self.earlier_identities = earlier_identities
-        self.identity_provenance = identity_provenance
+        self.evidence_class = evidence_class
+        #: SIMULATED only: the administrator account that reads identity records.
+        self.identity_reader = identity_reader
+        #: SIMULATED only: the same, for the foreign tenant's own records.
+        self.foreign_identity_reader = foreign_identity_reader
         self.seen_invitation_bindings = (
             seen_invitation_bindings if seen_invitation_bindings is not None else {}
         )
@@ -6728,6 +6911,8 @@ class JourneyRunner:
         self.http = LedgerHttp(web, result.ledger)
         self.origin = web_origin
         self.cookies: dict[str, dict[str, str]] = {}
+        #: account UUID -> the principal the API served for that signed-in actor.
+        self.principals: dict[str, dict[str, Any]] = {}
         self.captured: dict[str, Any] = {}
         self.monotonic = monotonic
         self.sleep = sleep
@@ -6749,6 +6934,9 @@ class JourneyRunner:
         #: How the AdLift POST answered, with ADLIFT_POST_REPORT_FIELDS if it
         #: answered with the report itself.
         self._adlift_post: dict[str, Any] = {}
+        #: operations: the foreign issue as its own tenant was served it, and that evidence.
+        self._foreign_issue: dict[str, Any] = {}
+        self._foreign_issue_view: dict[str, Any] = {}
 
     def _ensure_actor_summary(self) -> None:
         if not self.result.actor:
@@ -6772,6 +6960,13 @@ class JourneyRunner:
         required: list[str] = []
         forbidden: list[str] = []
         explicit = False
+        if slot == "foreign_reader":
+            # Its own store is the foreign one, and the home store is the one it may not hold.
+            return (
+                tuple(filter(None, [self.scope.foreign.get("store_id")])),
+                tuple(filter(None, [self.scope.records.get("store_id")])),
+                False,
+            )
         foreign_store = self.scope.foreign.get("store_id")
         if _nonempty_str(foreign_store):
             forbidden.append(foreign_store.strip())
@@ -6807,89 +7002,169 @@ class JourneyRunner:
             explicit,
         )
 
-    def verify_business_invitation_provenance(
-        self,
-        readback: IdentityProvenanceReadback | None = None,
-        *,
-        record_preflight_checks: bool = True,
-    ) -> bool:
-        """Verify all journey business actors against authenticated invite/accept/principal reads."""
-        self._ensure_actor_summary()
-        readback_input = readback if readback is not None else self.identity_provenance
-        provenance_summary = self.result.actor.setdefault("invitation_provenance", {})
+    def read_identity_provenance(
+        self, *, foreign: bool = False
+    ) -> IdentityProvenanceReadback | None:
+        """Read one tenant's own identity records as that tenant's administrator.
 
-        if readback_input is None:
-            for slot in self.spec.actors:
-                provenance_summary[slot] = {
-                    "status": "UNVERIFIED",
-                    "evidence_class": EVIDENCE_SIMULATED,
-                    "account_id": self.scope.account_ids.get(slot),
-                    "username": self.scope.actors.get(slot),
-                    "missing_evidence": list(INVITATION_UNAVAILABLE_MISSING_EVIDENCE),
-                    "responsible_owner": SIMULATED_ACCEPTANCE_OWNER,
-                }
-            if record_preflight_checks:
-                self.result.check(
-                    False,
-                    "preflight:business_invitation",
-                    "business-role invitation/acceptance readback is unavailable; "
-                    "shared.identity.invitation_provenance supports pure administrators only for "
-                    "unauthenticated callers; provide authenticated same-version readbacks",
-                    "business-role",
-                )
-                self.result.check(
-                    False,
-                    "preflight:business_store_scope",
-                    "trusted invited business-actor tenant/store-scope readback is unavailable",
-                    "scope-authorization",
-                )
-            return False
+        Release and tenant come from what the deployment served in this
+        administrator's own session, never from the scope or the other tenant's
+        read, so the comparison in ``verify_business_invitation_provenance`` is
+        between independent sources.
+        """
+        reader = self.foreign_identity_reader if foreign else self.identity_reader
+        label = "foreign_identity_reader" if foreign else "identity_reader"
+        expected_tenant = self.scope.foreign_tenant_id if foreign else self.scope.tenant_id
+        username_env, password_env = _identity_reader_envs(foreign)
+        missing = [
+            name
+            for name, value in (
+                (username_env, reader.username if reader is not None else ""),
+                (password_env, reader.password if reader is not None else ""),
+            )
+            if not value
+        ]
+        if not self.result.check(
+            not missing,
+            f"{label}:credential",
+            f"missing {'/'.join(missing)}" if missing else f"{username_env}/{password_env} are set",
+            "business-credential",
+        ):
+            return None
+        assert reader is not None
+        signed_in, cookies, detail = self._password_login(reader, "/operator?view=admin")
+        if not self.result.check(
+            signed_in, f"{label}:password_login", detail, "business-credential"
+        ):
+            return None
+        session = self._session_get("/auth/session", cookies)
+        principal = self._session_get(PRINCIPAL_PATH, cookies)
+        account = _canonical_uuid(principal.payload.get("account_id"))
+        tenant = _canonical_uuid(principal.payload.get("tenant_id"))
+        roles = principal.payload.get("roles")
+        if not self.result.check(
+            not session.failed
+            and session.status == 200
+            and not principal.failed
+            and principal.status == 200
+            and account is not None
+            and session.payload.get("subject") == account
+            and tenant is not None
+            and tenant == expected_tenant
+            and isinstance(roles, list)
+            and "platform_admin" in roles
+            and account not in self.scope.account_ids.values(),
+            f"{label}:principal",
+            f"session={session.status} principal={principal.status} (expected a platform "
+            f"administrator of tenant {expected_tenant} that fills no journey slot)",
+            "business-role",
+        ):
+            return None
+        users = self._session_get(USER_ADMIN_PROBE_PATH, cookies)
+        trail = self._session_get(IDENTITY_AUDIT_PATH, cookies)
+        user_rows = users.payload.get("users")
+        event_rows = trail.payload.get("events")
+        if not self.result.check(
+            not users.failed
+            and users.status == 200
+            and _object_rows(user_rows)
+            and not trail.failed
+            and trail.status == 200
+            and _object_rows(event_rows),
+            f"{label}:readback",
+            f"users={users.status} auditTrail={trail.status}",
+            "business-role",
+        ):
+            return None
+        identity = self._session_get(RELEASE_IDENTITY_PATH, cookies)
+        served = (
+            served_release_identity(identity.payload)
+            if not identity.failed and identity.status == 200
+            else {}
+        )
+        return IdentityProvenanceReadback(
+            release_sha=served.get("release_sha", ""),
+            manifest_digest=served.get("manifest_digest", ""),
+            evidence_class=self.evidence_class,
+            tenant_id=str(tenant),
+            users=user_rows,
+            audit_events=event_rows,
+            principals=dict(self.principals),
+        )
 
-        version_errors: list[str] = []
-        if readback_input.evidence_class != EVIDENCE_SIMULATED:
-            version_errors.append(
-                f"evidence_class={readback_input.evidence_class!r} (expected {EVIDENCE_SIMULATED!r})"
+    def _identity_readback_errors(
+        self, readback: IdentityProvenanceReadback, expected_tenant: str | None
+    ) -> list[str]:
+        """Why ``readback`` is not ``expected_tenant``'s own read of the admitted release."""
+        errors: list[str] = []
+        if readback.evidence_class != EVIDENCE_SIMULATED:
+            errors.append(
+                f"evidence_class={readback.evidence_class!r} (expected {EVIDENCE_SIMULATED!r})"
             )
         if (
-            not isinstance(readback_input.release_sha, str)
-            or readback_input.release_sha.strip().lower() != self.binding.release_sha
+            not isinstance(readback.release_sha, str)
+            or readback.release_sha.strip().lower() != self.binding.release_sha
         ):
-            version_errors.append("release_sha differs from admitted release")
-        if readback_input.manifest_digest != self.binding.manifest_digest:
-            version_errors.append("manifest_digest differs from admitted release")
-        readback_tenant = _canonical_uuid(readback_input.tenant_id)
-        if readback_tenant is None or readback_tenant != self.scope.tenant_id:
-            version_errors.append("tenant_id differs from authorized SIMULATED tenant")
-        elif readback_tenant == self.scope.foreign_tenant_id:
-            version_errors.append("tenant_id matches foreign_tenant_id")
+            errors.append("release_sha differs from admitted release")
+        if readback.manifest_digest != self.binding.manifest_digest:
+            errors.append("manifest_digest differs from admitted release")
+        if expected_tenant is None or _canonical_uuid(readback.tenant_id) != expected_tenant:
+            errors.append("tenant_id differs from the tenant this readback must cover")
+        # Both administration reads filter by tenant, so one other row means a mixed read.
+        if any(
+            _canonical_uuid(_as_dict(user.get("scope")).get("tenant_id")) != expected_tenant
+            for user in readback.users
+        ) or any(
+            _canonical_uuid(_as_dict(event.get("metadata")).get("tenant_id")) != expected_tenant
+            for event in readback.audit_events
+        ):
+            errors.append("rows of another tenant are mixed into this readback")
+        return errors
 
-        if version_errors:
-            detail = "; ".join(version_errors)
-            for slot in self.spec.actors:
-                provenance_summary[slot] = {
-                    "status": "UNVERIFIED",
-                    "evidence_class": EVIDENCE_SIMULATED,
-                    "account_id": self.scope.account_ids.get(slot),
-                    "username": self.scope.actors.get(slot),
-                    "failures": ["same_version_readback_mismatch"],
-                    "missing_evidence": list(INVITATION_UNAVAILABLE_MISSING_EVIDENCE),
-                    "responsible_owner": SIMULATED_ACCEPTANCE_OWNER,
-                }
-            self.result.check(False, "preflight:business_invitation", detail, "business-role")
-            self.result.check(False, "preflight:business_store_scope", detail, "scope-authorization")
-            return False
-
+    def verify_business_invitation_provenance(
+        self,
+        readback_input: IdentityProvenanceReadback | None,
+        foreign_readback_input: IdentityProvenanceReadback | None = None,
+    ) -> bool:
+        """Verify every journey actor against its own tenant's invite/accept/principal reads."""
+        self._ensure_actor_summary()
+        provenance_summary = self.result.actor.setdefault("invitation_provenance", {})
         all_invitation_ok = True
         all_store_scope_ok = True
         failed_invitation_slots: list[str] = []
         failed_store_slots: list[str] = []
+        readback_problems: list[str] = []
 
         for slot in self.spec.actors:
             expected_account_id = self.scope.account_ids[slot]
             expected_username = self.scope.actors[slot]
+            expected_slot_tenant = _slot_expected_tenant(
+                self.scope.tenant_id, self.scope.foreign_tenant_id, slot
+            )
+            readback = foreign_readback_input if slot in FOREIGN_ACTOR_SLOTS else readback_input
+            errors = (
+                ["identity readback from the deployed identity API is unavailable"]
+                if readback is None
+                else self._identity_readback_errors(readback, expected_slot_tenant)
+            )
+            if readback is None or errors:
+                provenance_summary[slot] = {
+                    "status": "UNVERIFIED",
+                    "evidence_class": EVIDENCE_SIMULATED,
+                    "account_id": expected_account_id,
+                    "username": expected_username,
+                    **({} if readback is None else {"failures": ["same_version_readback_mismatch"]}),
+                    "missing_evidence": list(INVITATION_UNAVAILABLE_MISSING_EVIDENCE),
+                    "responsible_owner": SIMULATED_ACCEPTANCE_OWNER,
+                }
+                all_invitation_ok = all_store_scope_ok = False
+                failed_invitation_slots.append(slot)
+                failed_store_slots.append(slot)
+                readback_problems.append(f"tenant {expected_slot_tenant}: {'; '.join(errors)}")
+                continue
             matched_users = [
                 user
-                for user in readback_input.users
+                for user in readback.users
                 if isinstance(user, Mapping)
                 and (
                     user.get("subject_id") == expected_account_id
@@ -6902,8 +7177,8 @@ class JourneyRunner:
             duplicate_record = len(matched_users) > 1
             record = matched_users[0] if len(matched_users) == 1 else None
             principal = (
-                readback_input.principals.get(expected_account_id)
-                if isinstance(readback_input.principals, Mapping)
+                readback.principals.get(expected_account_id)
+                if isinstance(readback.principals, Mapping)
                 else None
             )
             if not isinstance(principal, Mapping):
@@ -6911,15 +7186,12 @@ class JourneyRunner:
             required_stores, forbidden_stores, explicit_store = self._slot_store_requirements(slot)
             required_roles, forbidden_roles = _slot_business_role_requirements(self.spec, slot)
 
-            expected_slot_tenant = _slot_expected_tenant(
-                self.scope.tenant_id, self.scope.foreign_tenant_id, slot
-            )
             foreign_slot_tenant = (
-                self.scope.tenant_id if slot == "foreign_exporter" else self.scope.foreign_tenant_id
+                self.scope.tenant_id if slot in FOREIGN_ACTOR_SLOTS else self.scope.foreign_tenant_id
             )
             check = _verify_business_invitation_provenance(
                 record,
-                readback_input.audit_events,
+                readback.audit_events,
                 principal=principal,
                 expected_tenant_id=expected_slot_tenant,
                 foreign_tenant_id=foreign_slot_tenant,
@@ -6927,6 +7199,7 @@ class JourneyRunner:
                 expected_username=expected_username,
                 required_any_roles=required_roles,
                 forbidden_roles=forbidden_roles,
+                allowed_audit_roles=_slot_audit_roles(self.spec, slot),
                 required_store_ids=required_stores,
                 forbidden_store_ids=forbidden_stores,
                 require_explicit_store_scope=explicit_store,
@@ -7028,6 +7301,7 @@ class JourneyRunner:
                     failed_entry["missing_evidence"] = ["denied_role_not_in_journey_spec"]
                 provenance_summary[slot] = failed_entry
 
+        readback_detail = "".join(f"; {p}" for p in dict.fromkeys(readback_problems))
         self.result.check(
             all_invitation_ok,
             "preflight:business_invitation",
@@ -7035,6 +7309,7 @@ class JourneyRunner:
                 f"verified SIMULATED invitation/acceptance/principal provenance for {list(self.spec.actors)}"
                 if all_invitation_ok
                 else f"failed business invitation provenance for slots={failed_invitation_slots}"
+                f"{readback_detail}"
             ),
             "business-role",
         )
@@ -7045,6 +7320,7 @@ class JourneyRunner:
                 f"verified SIMULATED tenant/store scope for {list(self.spec.actors)}"
                 if all_store_scope_ok
                 else f"failed business tenant/store scope for slots={failed_store_slots}"
+                f"{readback_detail}"
             ),
             "scope-authorization",
         )
@@ -7176,9 +7452,10 @@ class JourneyRunner:
 
     # -- preflight --------------------------------------------------------
 
-    def sign_in(self, actor: str) -> bool:
-        credential = self.credentials[actor]
-        expected_account_id = self.scope.account_ids[actor]
+    def _password_login(
+        self, credential: Credential, return_to: str
+    ) -> tuple[bool, dict[str, str], str]:
+        """Sign in through the Web password form: ``(ok, cookies, detail)``."""
         login = self.http.request(
             "POST",
             "/login",
@@ -7186,7 +7463,7 @@ class JourneyRunner:
             body={
                 "username": credential.username,
                 "password": credential.password,
-                "returnTo": self.spec.selector,
+                "returnTo": return_to,
             },
         )
         cookies = {name: value for name, value in login.cookies.items() if value}
@@ -7197,19 +7474,27 @@ class JourneyRunner:
             and login.payload.get("subject") == credential.username
             and bool(cookies)
         )
+        detail = f"status={login.status} sessionCookie={'issued' if cookies else 'missing'}"
+        return signed_in, cookies, detail
+
+    def _session_get(self, path: str, cookies: Mapping[str, str]) -> Response:
+        return self.http.request(
+            "GET",
+            path,
+            headers={"accept": "application/json", "cookie": _cookie_header(cookies)},
+        )
+
+    def sign_in(self, actor: str) -> bool:
+        expected_account_id = self.scope.account_ids[actor]
+        signed_in, cookies, detail = self._password_login(
+            self.credentials[actor], self.spec.selector
+        )
         if not self.result.check(
-            signed_in,
-            f"session:{actor}_password_login",
-            f"status={login.status} sessionCookie={'issued' if cookies else 'missing'}",
-            "business-credential",
+            signed_in, f"session:{actor}_password_login", detail, "business-credential"
         ):
             return False
         self.cookies[actor] = cookies
-        session = self.http.request(
-            "GET",
-            "/auth/session",
-            headers={"accept": "application/json", "cookie": _cookie_header(cookies)},
-        )
+        session = self._session_get("/auth/session", cookies)
         # /auth/session names the server-side account UUID, never the username.
         if not self.result.check(
             not session.failed
@@ -7220,11 +7505,7 @@ class JourneyRunner:
             "business-credential",
         ):
             return False
-        principal = self.http.request(
-            "GET",
-            PRINCIPAL_PATH,
-            headers={"accept": "application/json", "cookie": _cookie_header(cookies)},
-        )
+        principal = self._session_get(PRINCIPAL_PATH, cookies)
         roles = principal.payload.get("roles")
         role_values = (
             set(roles)
@@ -7245,12 +7526,9 @@ class JourneyRunner:
             "business-role",
         ):
             return False
+        self.principals[expected_account_id] = copy.deepcopy(principal.payload)
         self.result.actor["verified_business_roles"][actor] = sorted(role_values)
-        probe = self.http.request(
-            "GET",
-            USER_ADMIN_PROBE_PATH,
-            headers={"accept": "application/json", "cookie": _cookie_header(cookies)},
-        )
+        probe = self._session_get(USER_ADMIN_PROBE_PATH, cookies)
         return self.result.check(
             not probe.failed and probe.status in DENIED_STATUSES,
             f"actor:{actor}_not_platform_admin",
@@ -7598,6 +7876,21 @@ class JourneyRunner:
             )
             self.result.captured["governance_entity_ref"] = self.captured["governance_entity_ref"]
         if self.spec.journey_id == "operations":
+            owner_response, owner_correlation = extra_responses["read_foreign_issue"]
+            self._foreign_issue = copy.deepcopy(_as_dict(owner_response.payload.get("issue")))
+            self._foreign_issue_view = foreign_issue_view(owner_response, owner_correlation)
+            foreign_problems = foreign_issue_view_problems(
+                self._foreign_issue_view,
+                foreign=self.scope.foreign,
+                foreign_tenant_id=self.scope.foreign_tenant_id,
+            )
+            if not self.result.check(
+                not foreign_problems,
+                "read:foreign_issue_binding",
+                "bound" if not foreign_problems else f"mismatched={foreign_problems}",
+                "business-data",
+            ):
+                return None
             write = _as_dict(self.scope.writes.get("transition"))
             action, body = str(write.get("action")), _as_dict(write.get("body"))
             if "storeId" in body:
@@ -8708,6 +9001,8 @@ class JourneyRunner:
     # -- negative probes --------------------------------------------------
 
     def probe_cross_tenant(self) -> bool:
+        if self.spec.journey_id == "operations":
+            return self._probe_cross_tenant_issue()
         response, _ = self.send(self.spec.cross_tenant, label="cross-tenant")
         refused = not response.failed and response.status in CROSS_TENANT_REFUSALS
         self.result.negative_probes["cross_tenant_denied"] = refused
@@ -8716,6 +9011,46 @@ class JourneyRunner:
             "negative:cross_tenant_denied",
             _failure_detail(response, expected="403/404/422 for a foreign-tenant record"),
             "tenant-isolation",
+        )
+
+    def _probe_cross_tenant_issue(self) -> bool:
+        """The home tenant is refused an issue its own tenant is served before and after."""
+
+        response, correlation_id = self.send(self.spec.cross_tenant, label="cross-tenant")
+        reread, reread_correlation = self.send(
+            grant_step(self.spec, "foreign_reader"), label="foreign-owner-reread"
+        )
+        proof = {
+            "owner_read": dict(self._foreign_issue_view),
+            "refusal": {
+                "correlation_id": correlation_id,
+                "status": response.status,
+                "body_read": bool(response.payload),
+                "content_paths": store_ops_issue_content_paths(
+                    response.payload, self._foreign_issue
+                ),
+            },
+            "owner_reread": foreign_issue_view(reread, reread_correlation),
+        }
+        self.result.captured["cross_tenant_issue"] = proof
+        not_refused = cross_tenant_issue_refusal_problems(proof["refusal"])
+        if response.failed:
+            not_refused.append(_failure_detail(response))
+        not_owned = cross_tenant_issue_owner_problems(
+            proof,
+            foreign=self.scope.foreign,
+            foreign_tenant_id=self.scope.foreign_tenant_id,
+        )
+        proven = not not_refused and not not_owned
+        self.result.negative_probes["cross_tenant_denied"] = proven
+        return self.result.check(
+            proven,
+            "negative:cross_tenant_denied",
+            f"status={response.status}, issue served to its own tenant before and after"
+            if proven
+            else f"refusal={not_refused} ownerReads={not_owned}",
+            # Without a leak, an issue that vanished leaves the isolation unproven, not broken.
+            "tenant-isolation" if not_refused else "business-data",
         )
 
     @staticmethod
@@ -11708,6 +12043,16 @@ class JourneyRunner:
             or f"status={response.status}", "release",
         ):
             return
+        if (
+            self.evidence_class == EVIDENCE_SIMULATED
+            and not self.verify_business_invitation_provenance(
+                self.read_identity_provenance(),
+                self.read_identity_provenance(foreign=True)
+                if not FOREIGN_ACTOR_SLOTS.isdisjoint(self.spec.actors)
+                else None,
+            )
+        ):
+            return
         payload = self.read_record()
         if payload is None:
             return
@@ -11957,13 +12302,22 @@ def run_journeys(
     job_deadline_seconds: float = 600.0,
     poll_interval_seconds: float = 10.0,
     ui_driver: UiDriver | None = None,
-    identity_provenance: IdentityProvenanceReadback | None = None,
 ) -> dict[str, Any]:
     """Run the selected journeys and return the sealed receipt."""
 
     run_id = run_id or f"journey-{binding.release_sha[:12] or 'unbound'}-{uuid4().hex[:8]}"
     specs, unknown = select_journeys(selection)
+    simulated = evidence_class == EVIDENCE_SIMULATED
+    identity_reader = identity_reader_from_env(environ) if simulated else None
+    foreign_identity_reader = (
+        identity_reader_from_env(environ, foreign=True) if simulated else None
+    )
     redact = _redactor(
+        *(
+            reader.password
+            for reader in (identity_reader, foreign_identity_reader)
+            if reader is not None
+        ),
         *(
             credential_from_env(spec, slot, environ).password
             for spec in JOURNEYS
@@ -12010,52 +12364,27 @@ def run_journeys(
         )
     for error in binding.errors:
         shared.append(("release:manifest_binding", "release", error))
-    admitted = binding.full_admitted
+    admitted = binding.execution_admitted(evidence_class)
     api_identity: dict[str, Any] | None = None
     scope_journeys: dict[str, Any] = {}
     scope_header: dict[str, Any] = {}
-    scope_errors: list[str] = []
-    if admitted:
+    if admitted or binding.full_admitted:
         scope_journeys, scope_header, scope_errors = parse_scope(
             scope_document, binding=binding, evidence_class=evidence_class
         )
         shared.extend(("scope:authorization", "scope-authorization", e) for e in scope_errors)
-        if evidence_class == EVIDENCE_SIMULATED:
-            # No trusted readback is wired for isolated runtime or tenant approval.
-            # Never let a full manifest plus a relabelled scope arm JourneyRunner
-            # writes. Keep missing boundaries visible; never trust uploaded claims
-            # or weaken shared.identity.invitation_provenance's admin predicate.
-            shared.extend([
-                ("preflight:simulated_isolation", "release",
-                 "trusted isolated simulation-environment readback is unavailable"),
-                ("preflight:simulated_tenant", "scope-authorization",
-                 "trusted approval readback for the bounded SIMULATED tenant is unavailable"),
-            ])
-            if identity_provenance is None:
-                shared.extend([
-                    ("preflight:business_invitation", "business-role",
-                     "business-role invitation/acceptance readback is unavailable; "
-                     "shared.identity.invitation_provenance supports pure administrators only "
-                     "without authenticated business-actor readback; supply readbacks to diagnose"),
-                    ("preflight:business_store_scope", "scope-authorization",
-                     "trusted invited business-actor tenant/store-scope readback is unavailable"),
-                ])
-        if not shared and evidence_class != EVIDENCE_SIMULATED:
+        if not admitted:
+            # A full release may serve any environment, so it proves no isolation.
+            shared.append((
+                "preflight:simulated_isolation", "release",
+                f"sealed release profile {binding.profile!r} is not confined to Dev; SIMULATED "
+                f"may only execute on a {RELEASE_PROFILE_DEV_ADMIN!r} release",
+            ))
+        if not shared:
             runtime_failures, api_identity = runtime_preflight(api, binding)
             shared.extend(runtime_failures)
-        if web is None and evidence_class != EVIDENCE_SIMULATED:
+        if web is None:
             shared.append(("web:origin", "web", f"no usable deployed Web origin ({WEB_URL_ENV})"))
-
-    top_level_binding_valid = (
-        admitted
-        and valid_evidence_class
-        and command_evidence_class(command) == evidence_class
-        and cmd_sha_matches
-        and cmd_digest_matches
-        and not unknown
-        and command_selected_journeys(command) == [spec.journey_id for spec in specs]
-        and not scope_errors
-    )
 
     results: list[JourneyResult] = []
     earlier_identities: set[tuple[str, str]] = set()
@@ -12063,7 +12392,7 @@ def run_journeys(
     for spec in specs:
         result = JourneyResult(journey_id=spec.journey_id, selector=spec.selector)
         results.append(result)
-        if binding.valid and not admitted:
+        if binding.valid and not admitted and not binding.full_admitted:
             result.check(
                 False,
                 "preflight:release_profile_admission",
@@ -12082,7 +12411,7 @@ def run_journeys(
             continue
         for name, dependency, detail in shared:
             result.check(False, name, detail, dependency)
-        if result.blockers and not (evidence_class == EVIDENCE_SIMULATED and top_level_binding_valid):
+        if result.blockers:
             result.settle()
             continue
         raw_entry = scope_journeys.get(spec.journey_id)
@@ -12121,43 +12450,13 @@ def run_journeys(
                 )
         if scope is not None:
             result.scope = scope.as_receipt()
-        if evidence_class == EVIDENCE_SIMULATED:
-            if scope is not None:
-                JourneyRunner(
-                    spec,
-                    web=_NoNetworkHttp(),
-                    web_origin=web_origin,
-                    scope=scope,
-                    binding=binding,
-                    credentials=credentials,
-                    run_id=run_id,
-                    result=result,
-                    monotonic=monotonic,
-                    sleep=sleep,
-                    job_deadline_seconds=job_deadline_seconds,
-                    poll_interval_seconds=poll_interval_seconds,
-                    ui_driver=ui_driver,
-                    earlier_identities=earlier_identities,
-                    identity_provenance=identity_provenance,
-                    seen_invitation_bindings=seen_invitation_bindings,
-                ).verify_business_invitation_provenance(
-                    record_preflight_checks=(identity_provenance is not None)
-                )
-            elif identity_provenance is not None:
+            if simulated:
                 result.check(
-                    False,
-                    "preflight:business_invitation",
-                    "journey scope invalid; cannot verify business invitation provenance",
-                    "business-role",
-                )
-                result.check(
-                    False,
-                    "preflight:business_store_scope",
-                    "journey scope invalid; cannot verify business tenant/store scope",
+                    scope.tenant_id == SIMULATED_TENANT_ID,
+                    "preflight:simulated_tenant",
+                    f"tenant_id={scope.tenant_id} (SIMULATED may only use {SIMULATED_TENANT_ID})",
                     "scope-authorization",
                 )
-            result.settle()
-            continue
         if result.blockers or scope is None or web is None:
             result.settle()
             continue
@@ -12176,6 +12475,10 @@ def run_journeys(
             poll_interval_seconds=poll_interval_seconds,
             ui_driver=ui_driver,
             earlier_identities=earlier_identities,
+            evidence_class=evidence_class,
+            identity_reader=identity_reader,
+            foreign_identity_reader=foreign_identity_reader,
+            seen_invitation_bindings=seen_invitation_bindings,
         )
         runner.run()
         # An export refused at the end is not saved, but its ids still cannot prove a later write.
@@ -12707,7 +13010,7 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
         scope_actors,
         scope_account_ids,
         records,
-        _scope_foreign,
+        scope_foreign,
         scope_approval_ref,
         scope_blockers,
     ) = _validate_scope_identity(spec, scope)
@@ -12906,6 +13209,20 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
         ):
             problems.append("durable intake target listing source evidence missing or different")
     if spec.journey_id == "operations":
+        isolation = _as_dict(captures.get("cross_tenant_issue"))
+        owner_grant = _as_dict(_as_dict(actor.get("verified_grants")).get("foreign_reader"))
+        isolation_problems = [
+            *cross_tenant_issue_refusal_problems(isolation.get("refusal")),
+            *cross_tenant_issue_owner_problems(
+                isolation, foreign=scope_foreign, foreign_tenant_id=scope_foreign_tenant
+            ),
+        ]
+        if _as_dict(isolation.get("owner_read")).get("correlation_id") != owner_grant.get(
+            "correlation_id"
+        ):
+            isolation_problems.append("owner_read is not the foreign reader's granted read")
+        if isolation_problems:
+            problems.append(f"cross-tenant issue isolation not proven: {isolation_problems[:4]}")
         before_state, after_state = _as_dict(before.get("state")), _as_dict(after.get("state"))
         action = _as_dict(scope.get("authorized_actions")).get("transition")
         body = outcomes.get("transition_body")
@@ -14484,6 +14801,7 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
         if spec.journey_id == "operations":
             required_checks.extend(
                 [
+                    "read:foreign_issue_binding",
                     "read:transition_admission",
                     "write:transition:review_record",
                     "readback:transition_outcome",
@@ -14912,7 +15230,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--timeout", type=float, default=20.0)
     parser.add_argument(
         "--evidence-class", choices=EVIDENCE_CLASSES, default=EVIDENCE_LIVE,
-        help="Evidence label only; SIMULATED never grants admission or full acceptance.",
+        help="LIVE needs a full-profile release. SIMULATED runs only on a dev-admin release in "
+        "the simulation tenant and never grants full acceptance.",
     )
     parser.add_argument("--output", type=Path, default=None)
     parser.add_argument(

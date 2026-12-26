@@ -1836,7 +1836,20 @@ class DurableLearningHubRepository:
     # -- validation runs --------------------------------------------------
 
     def save_validation_run(self, validation_run: ValidationRun) -> ValidationRun:
-        with self.release_recovery_guard(validation_run.model_name):
+        from modules.learninghub.infrastructure.repositories import (
+            assert_validation_run_binding,
+            validation_runs_match,
+        )
+
+        with self.validation_run_guard(validation_run.model_name, validation_run.validation_run_id):
+            if self._store.put_if_absent(
+                self._VALIDATIONS, validation_run.validation_run_id, validation_run
+            ):
+                return validation_run
+            existing = self.get_validation_run(validation_run.validation_run_id)
+            assert_validation_run_binding(existing, validation_run)
+            if existing is not None and validation_runs_match(existing, validation_run):
+                return existing
             self._store.put(self._VALIDATIONS, validation_run.validation_run_id, validation_run)
             return validation_run
 
@@ -2270,6 +2283,19 @@ class DurableLearningHubRepository:
                 engine.query_one(
                     "SELECT pg_advisory_xact_lock(hashtextextended(?, 0)) AS locked",
                     (f"{self._BACKTEST_RECEIPTS_BY_ID}:{receipt_id}",),
+                )
+            yield
+
+    @contextmanager
+    def validation_run_guard(self, model_name: str, validation_run_id: str) -> Iterator[None]:
+        """Hold the model writer key, then the validation-run ID shared by all models."""
+
+        engine = self._store.engine
+        with self.release_recovery_guard(model_name):
+            if getattr(engine, "dialect", None) == "postgresql":
+                engine.query_one(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(?, 0)) AS locked",
+                    (f"{self._VALIDATIONS}:{validation_run_id}",),
                 )
             yield
 
@@ -2779,6 +2805,19 @@ class DurableArtifactStore:
 
     def list_artifacts_for_version(self, model_name: str, version: str) -> list[ArtifactRecord]:
         return [record for record in self.list_artifacts(model_name) if record.version == version]
+
+    def restore_artifact(self, artifact_id: str, record: ArtifactRecord | None) -> None:
+        if record is None:
+            self._store.engine.execute(
+                "DELETE FROM durable_documents WHERE collection = ? AND doc_id = ?",
+                (self._RECORDS, artifact_id),
+            )
+            return
+        if record.artifact_id != artifact_id or self._store.get(
+            self._BLOBS, record.content_digest
+        ) is None:
+            raise ValueError(f"artifact {artifact_id!r} cannot be restored to {record.uri!r}")
+        self._store.put(self._RECORDS, artifact_id, record, group_key=record.model_name)
 
     def verify(self, artifact_id: str) -> bool:
         record = self.get_artifact(artifact_id)
@@ -6150,6 +6189,22 @@ class DurableListingRepository:
                     )
                     return bundle["domain_listing"]
         return self._store.get(self._LISTINGS, listing_id)
+
+    def native_listing_history(self, listing_id: str) -> dict[str, Any] | None:
+        """Return a listing's SQL revisions and corrections, or ``None`` when SQL does not own it."""
+        native_tenant = self.native_sql_tenant()
+        if native_tenant is None:
+            return None
+        from shared.infrastructure.persistence.canonical_intakes_sql import (
+            is_native_sql_owned,
+            load_native_listing_history,
+        )
+
+        engine = self._store.engine
+        with engine.lock, engine.transaction():
+            if not is_native_sql_owned(engine, native_tenant, listing_id=listing_id):
+                return None
+            return load_native_listing_history(engine, native_tenant, listing_id)
 
     def get_address(self, address_id: str) -> AddressLocation | None:
         native_tenant = self.native_sql_tenant()

@@ -21,6 +21,23 @@ export const API_VERSION = "0.1.0";
 
 
 
+/** AVMAttachmentRevokeCommand */
+export type AVMAttachmentRevokeCommand = {
+  expectedVersion: string;
+  reason: string;
+};
+
+/** AVMAttachmentUploadCommand */
+export type AVMAttachmentUploadCommand = {
+  contentType: string;
+  dataBase64: string;
+  documentId: string;
+  expectedVersion: string;
+  expiresAt?: string | null;
+  filename: string;
+  reason: string;
+};
+
 /** AVMCasePayload */
 export type AVMCasePayload = {
   asset_book_value: number;
@@ -700,6 +717,23 @@ export type CanonicalIntakeResolution = {
   property_version: number;
 };
 
+/** One snapshot's age under its source's current registry policy.
+
+Evaluated at the page's database ``observed_at``. UNKNOWN covers an absent,
+undefined or invalid policy and invalid or future observation times. This
+grants or revokes no source action. */
+export type CanonicalIntakeSnapshotFreshness = {
+  basis: "observed_at";
+  basis_at: string | null;
+  max_age_seconds: number | null;
+  policy_version: string | null;
+  reason_code: "WITHIN_MAX_AGE" | "MAX_AGE_EXCEEDED" | "SOURCE_FRESHNESS_POLICY_UNDEFINED" | "SOURCE_FRESHNESS_POLICY_INVALID" | "SOURCE_FRESHNESS_POLICY_UNAVAILABLE" | "SNAPSHOT_OBSERVATION_TIME_INVALID" | "SNAPSHOT_OBSERVATION_TIME_IN_FUTURE";
+  rule_version: "native-source-freshness-v1";
+  source_policy_version: number | null;
+  stale_after: string | null;
+  verdict: "FRESH" | "STALE" | "UNKNOWN";
+};
+
 /** CanonicalIntakeSnapshotMetadata */
 export type CanonicalIntakeSnapshotMetadata = {
   byte_length: number;
@@ -722,6 +756,7 @@ export type CanonicalIntakeSnapshotMetadata = {
 
 /** CanonicalIntakeSnapshotRecord */
 export type CanonicalIntakeSnapshotRecord = {
+  freshness: CanonicalIntakeSnapshotFreshness;
   kind: "SNAPSHOT";
   metadata: CanonicalIntakeSnapshotMetadata;
   recorded_at: string;
@@ -1423,6 +1458,42 @@ export type FranchiseeReportRequest = {
   storeId?: string | null;
 };
 
+/** GeocodeAdoptPayload */
+export type GeocodeAdoptPayload = {
+  action: "candidate_selected" | "low_confidence_override" | "search_rejected";
+  addressRaw: string;
+  candidateId?: string | null;
+  expectedVersion?: number | null;
+  flags?: string[];
+  heatZoneId?: string | null;
+  requirement?: "auto_selectable" | "explicit_review_required";
+  reviewAcknowledged?: boolean;
+  reviewReason?: string | null;
+  riskSummary?: string;
+  selected?: GeocodeSelectedPayload | null;
+};
+
+/** GeocodeSearchPayload */
+export type GeocodeSearchPayload = {
+  address: string;
+  addressChangeKind?: "create" | "modify" | "unchanged";
+  heatZoneId?: string | null;
+  previousAddress?: string | null;
+};
+
+/** GeocodeSelectedPayload */
+export type GeocodeSelectedPayload = {
+  confidence?: number | null;
+  formattedAddress?: string;
+  h3Index?: string | null;
+  latitude: number;
+  longitude: number;
+  observedAt?: string | null;
+  precision: string;
+  provider: string;
+  providerRequestId: string;
+};
+
 /** HTTPValidationError */
 export type HTTPValidationError = {
   detail?: ValidationError[];
@@ -1814,6 +1885,34 @@ export type ListingConfirmation = {
   risk_acknowledged: true;
 };
 
+/** ListingFieldChangeResponse */
+export type ListingFieldChangeResponse = {
+  after?: string | number | null;
+  before?: string | number | null;
+  correctionRef?: string | null;
+  field: string;
+  masked?: boolean;
+};
+
+/** Photo status and published changes of one listing, oldest first. */
+export type ListingHistoryResponse = {
+  listingId: string;
+  photos: ListingPhotoRecordResponse;
+  tenantId: string;
+  versions: ListingVersionResponse[];
+};
+
+/** The existing record behind one history entry. */
+export type ListingHistoryVersionRef = {
+  auditEventId?: string | null;
+  correctionId?: string | null;
+  kind: "SOURCE_SNAPSHOT" | "PUBLISHED_REVISION" | "MANUAL_CORRECTION" | "LISTING_STATUS";
+  listingRevisionId?: string | null;
+  parserRunId?: string | null;
+  revisionNo?: number | null;
+  sourceSnapshotId?: string | null;
+};
+
 /** ListingImportPayload */
 export type ListingImportPayload = {
   records?: Record<string, unknown>[];
@@ -1829,6 +1928,33 @@ export type ListingInputBinding = {
   parser_run_id: string;
   parser_run_version: number;
   source_snapshot_id: string;
+};
+
+/** ListingPhotoRecordResponse */
+export type ListingPhotoRecordResponse = {
+  current: ListingPhotoStateResponse;
+  history: ListingPhotoStateResponse[];
+};
+
+/** ListingPhotoReference */
+export type ListingPhotoReference = {
+  contentSha256: string;
+  disposition: "USABLE" | "REJECTED" | "INVALIDATED";
+  /** Null when the caller's clearance does not cover photo sources. */
+  objectUri: string | null;
+  reason?: string | null;
+};
+
+/** ListingPhotoStateResponse */
+export type ListingPhotoStateResponse = {
+  label: string;
+  listingId: string;
+  photos: ListingPhotoReference[];
+  reason?: string | null;
+  recordedAt?: string | null;
+  status: "HAS_PHOTO" | "NO_PHOTO" | "REJECTED" | "INVALIDATED";
+  tenantId: string;
+  version?: ListingHistoryVersionRef | null;
 };
 
 /** ListingPlan */
@@ -1893,6 +2019,15 @@ export type ListingSearchResultsResponse = {
 
 /** ListingState */
 export type ListingState = "ACTIVE" | "REMOVED" | "EXPIRED" | "STALE" | "QUARANTINED" | "ARCHIVED";
+
+/** ListingVersionResponse */
+export type ListingVersionResponse = {
+  changeKind: string;
+  changes: ListingFieldChangeResponse[];
+  recordedAt: string;
+  unavailableReason?: string | null;
+  version: ListingHistoryVersionRef;
+};
 
 /** ManualIntakeRow */
 export type ManualIntakeRow = {
@@ -3552,6 +3687,9 @@ export const API_PATHS = {
   "/api/v1/operator/avm/cases": ["GET", "POST"],
   "/api/v1/operator/avm/cases/{case_id}": ["GET"],
   "/api/v1/operator/avm/cases/{case_id}/dataroom": ["POST"],
+  "/api/v1/operator/avm/cases/{case_id}/dataroom/attachments": ["POST"],
+  "/api/v1/operator/avm/cases/{case_id}/dataroom/attachments/{file_id}": ["GET"],
+  "/api/v1/operator/avm/cases/{case_id}/dataroom/attachments/{file_id}/revoke": ["POST"],
   "/api/v1/operator/avm/cases/{case_id}/dataroom/exports": ["POST"],
   "/api/v1/operator/avm/cases/{case_id}/dataroom/exports/{export_id}": ["GET"],
   "/api/v1/operator/avm/cases/{case_id}/finance-approval": ["POST"],
@@ -3583,6 +3721,8 @@ export const API_PATHS = {
   "/api/v1/operator/issues/{issue_id}/{action_type}": ["POST"],
   "/api/v1/operator/network-listings": ["GET"],
   "/api/v1/operator/network-listings/": ["GET"],
+  "/api/v1/operator/network-listings/geocode/adopt": ["POST"],
+  "/api/v1/operator/network-listings/geocode/search": ["POST"],
   "/api/v1/operator/network-listings/intake": ["GET"],
   "/api/v1/operator/network-listings/intake/submit": ["POST"],
   "/api/v1/operator/network-listings/intake/{intake_id}": ["GET"],
@@ -3592,7 +3732,9 @@ export const API_PATHS = {
   "/api/v1/operator/network-listings/intake/{intake_id}/retry": ["POST"],
   "/api/v1/operator/network-listings/listings/{listing_id}/archive": ["POST"],
   "/api/v1/operator/network-listings/listings/{listing_id}/convert": ["POST"],
+  "/api/v1/operator/network-listings/listings/{listing_id}/history": ["GET"],
   "/api/v1/operator/network-listings/listings/{listing_id}/merge": ["POST"],
+  "/api/v1/operator/network-listings/listings/{listing_id}/photos/{content_sha256}": ["GET"],
   "/api/v1/operator/network-listings/reset": ["POST"],
   "/api/v1/operator/network-listings/searches": ["GET", "POST"],
   "/api/v1/operator/network-listings/searches/{identity}": ["DELETE", "GET", "PUT"],
@@ -3652,6 +3794,7 @@ export const API_PATHS = {
   "/api/v1/operator/store-ops/issues/{issue_id}/attachments/{attachment_id}/download": ["GET"],
   "/api/v1/operator/store-ops/issues/{issue_id}/camera-purpose": ["POST"],
   "/api/v1/operator/store-ops/issues/{issue_id}/evidence": ["GET"],
+  "/api/v1/operator/store-ops/issues/{issue_id}/forecast/report": ["GET"],
   "/api/v1/operator/store-ops/issues/{issue_id}/{action_type}": ["POST"],
   "/api/v1/operator/store-ops/summary": ["GET"],
   "/api/v1/operator/today": ["GET"],

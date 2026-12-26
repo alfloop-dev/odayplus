@@ -237,6 +237,58 @@ python -m product_ops.data_platform.backfill \
   --allow-device-log
 ```
 
+### Settling a stranded orders run
+
+An orders run left `RUNNING`, failed after projecting, or failed reconciliation
+can never qualify by itself, and rerunning does not move its lineage. Add
+`--settle-run <run-id>` and every `--settlement-*` option to a `--no-resume`,
+single-window orders backfill. The complete reread must contain everything the
+run projected (and reproduce its recorded checksum after a reconciliation
+failure); the approval is then recorded in
+`model_ready.order_run_settlement_approvals`. The run and its lineage are never
+changed, and `model_ready.order_run_settlements` remains the only judge.
+`--revoke-settlement <run-id>` withdraws every active approval of that run.
+
+A reread proves its window only once it settles every run recorded for exactly
+that window. When more than one of them needs an approval, repeat `--settle-run`
+for each run the approver named:
+
+```bash
+python -m product_ops.data_platform.backfill \
+  --kind orders --no-resume \
+  --start 2026-03-01T00:00:00Z --end 2026-04-01T00:00:00Z \
+  --partition-days 31 --max-partitions 1 \
+  --settle-run <original-run-id> --settle-run <interrupted-reread-run-id> \
+  --settlement-reason "<why these runs can never succeed>" \
+  --settlement-evidence "<url or path>" \
+  --settlement-approved-by "<approver>" \
+  --settlement-approved-at "<ISO-8601 time>" \
+  --settlement-recorded-by "<operator, not the approver>"
+```
+
+Every listed run passes the same checks and gets its own approval record, in one
+transaction: if any is refused, none is recorded. Runs are never added for the
+approver; a refusal by the view names the unlisted runs of the window that still
+need settling.
+
+This single settlement window may span 32 days, so that an interrupted reread of
+a 31-day month can also be settled by a covering window of its own. Every other
+backfill stays at 31 days per partition.
+
+The `ODP_BACKFILL_RECEIPT=` line reports one settled run as the object
+`settlement`. Several runs are reported instead as the list `settlements`, in
+the order given, each entry with the same fields:
+
+```json
+{"settlements": [{"run_id": "...", "completion_run_id": "...",
+  "run_status": "RECONCILIATION_FAILED", "projected_records_reread": 0,
+  "reproduced_source_checksum": "...", "settled_at": "..."}]}
+```
+
+`reproduced_source_checksum` is null unless the run failed reconciliation. A
+refusal has neither key: `status` is `SETTLEMENT_REFUSED`, `settlement_error`
+gives the reason, and the exit code is 1.
+
 ## Live-Provider Geography Backfill
 
 `python -m apps.data_platform.geography_backfill run` geocodes every current

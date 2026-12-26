@@ -29,7 +29,15 @@ from modules.forecastops.domain import (
     FORECASTOPS_FEATURE_SCHEMA_ID,
     FORECASTOPS_MODEL_FEATURES,
     ForecastInput,
+    ForecastOpsError,
     StoreDayObservation,
+)
+from modules.forecastops.domain.forecasting import (
+    TURNING_POINT_HEURISTIC_INDEX,
+    TURNING_POINT_NO_CALIBRATED_MODEL,
+    TURNING_POINT_UNCALIBRATED,
+    _forecast_one,
+    build_turning_point_outputs,
 )
 from modules.forecastops.model_contract import FORECASTOPS_LABEL_NAME
 from modules.learninghub import LearningHubService
@@ -50,16 +58,24 @@ from product_ops.modeling.storage import LoadedModelReadyRows, ModelReadyDataErr
 NOW = datetime(2026, 7, 24, 10, 0, tzinfo=UTC)
 
 
+@pytest.mark.parametrize(
+    "training_view_version",
+    ("forecast-training-view-v2", MODEL_SPECS["forecastops"].expected_view_version),
+    ids=("registered-before-view-upgrade", "current-view"),
+)
 def test_forecast_training_artifact_loads_and_scores_through_runtime(
-    tmp_path: Path,
+    tmp_path: Path, training_view_version: str,
 ) -> None:
+    """The installed view version is not the feature schema a model is bound to."""
     spec = MODEL_SPECS["forecastops"]
+    assert spec.expected_view_version != spec.feature_schema_version
     service = LearningHubService()
     artifacts = InMemoryArtifactStore()
     snapshot = service.register_dataset_snapshot(
-        _forecast_training_records(),
+        _forecast_training_records(view_version=training_view_version),
         dataset_snapshot_id="forecast-training-view-live-20260724",
     )
+    assert snapshot.view_versions == {"forecast_training_view": training_view_version}
     feature_artifact = FeaturePipelineRunner(
         repository=service.repository,
         artifact_store=artifacts,
@@ -141,6 +157,50 @@ def test_forecast_training_artifact_loads_and_scores_through_runtime(
     assert engine.last_inference.binding.feature_schema_version == (FORECASTOPS_FEATURE_SCHEMA_ID)
     for band in result.bands.values():
         assert 0 <= band.p10 <= band.p50 <= band.p90
+
+    # The turning-point outputs of a registered-model forecast are bound to the
+    # same output version as its bands: engine, model, training dataset and the
+    # input snapshots. The registered estimator has no calibrated turning-point
+    # model, so only the uncalibrated heuristic index carries a value.
+    output = _forecast_one(
+        _live_forecast_input(),
+        prediction_origin_time=NOW,
+        scored_at=NOW,
+        prediction_run_id="forecast-run-turning-point-binding",
+        engine=engine,
+    )
+    binding = output.output_binding
+    assert binding.engine_name == output.engine_name == result.engine_name
+    assert binding.model_name == spec.model_name
+    assert binding.model_version == f"{spec.model_name}:2026.07.24-contract"
+    assert binding.training_dataset_snapshot_id == snapshot.dataset_snapshot_id
+    index = output.turning_point_index
+    probability = output.turning_point_calibrated_probability
+    assert index.binding == probability.binding == binding
+    assert index.output_kind == TURNING_POINT_HEURISTIC_INDEX
+    assert index.calibration_status == TURNING_POINT_UNCALIBRATED
+    assert index.value is not None and index.unobserved_reason is None
+    assert index.label_maturity_window_days == output.horizon_days
+    assert index.label_matures_at == NOW + timedelta(days=output.horizon_days)
+    assert index.denominator["observation_count"] == 35
+    assert probability.value is None
+    assert probability.unobserved_reason == TURNING_POINT_NO_CALIBRATED_MODEL
+    payload = output.to_dict()
+    assert "turning_point_probability" not in payload
+    assert payload["turning_point_index"]["forecast_output_binding"] == binding.to_dict()
+
+    # A turning point from another model version cannot be bound to these bands.
+    foreign_index, foreign_probability = build_turning_point_outputs(
+        replace(binding, model_version=f"{spec.model_name}:another-version"),
+        observations=_live_forecast_input().observations,
+    )
+    with pytest.raises(ForecastOpsError, match="different forecast output version"):
+        replace(output, turning_point_index=foreign_index)
+    with pytest.raises(ForecastOpsError, match="different forecast output version"):
+        replace(output, turning_point_calibrated_probability=foreign_probability)
+    # Nor can it survive a silent swap of the training dataset under the same output.
+    with pytest.raises(ForecastOpsError, match="different forecast output version"):
+        replace(output, model_metadata={**output.model_metadata, "dataset_snapshot_id": "other"})
 
 
 def test_forecast_runtime_fails_closed_before_inference_without_live_contract() -> None:
@@ -587,13 +647,13 @@ class _UnexpectedRuntime:
         raise AssertionError("runtime must not be called for invalid live inputs")
 
 
-def _forecast_training_records() -> list[dict[str, object]]:
+def _forecast_training_records(*, view_version: str) -> list[dict[str, object]]:
     rows = expand_forecast_horizon_rows(_forecast_daily_rows(days=210))
     training_as_of_time = max(row["label_maturity_time"] for row in rows)
     return [
         {
             "view_name": "forecast_training_view",
-            "view_version": FORECASTOPS_FEATURE_SCHEMA_ID,
+            "view_version": view_version,
             "entity_id": row["entity_id"],
             "feature_snapshot_time": row["feature_snapshot_time"].isoformat(),
             "prediction_origin_time": row["prediction_origin_time"].isoformat(),
@@ -635,7 +695,7 @@ def _forecast_daily_rows(
         records.append(
             {
                 "view_name": "forecast_training_view",
-                "view_version": FORECASTOPS_FEATURE_SCHEMA_ID,
+                "view_version": MODEL_SPECS["forecastops"].expected_view_version,
                 "entity_id": f"{tenant_id}:{store_id}:{business_date}",
                 "date": business_date,
                 "feature_snapshot_time": feature_snapshot_time,

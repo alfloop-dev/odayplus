@@ -13,6 +13,7 @@ from modules.listing.application.intake_workflow_bootstrap import IntakeWorkflow
 from modules.opsboard.application.network_listings import (
     InMemoryAssistedIntakeRepository,
     NetworkListingService,
+    RetryState,
 )
 from shared.auth import Action, DataClassification, Principal, Role, Scope
 from shared.infrastructure.persistence.assisted_listing_intake import (
@@ -82,7 +83,9 @@ def _query(inbox, params=None, headers=None):
     ({"assignedAreaId": "area-a"}, ["IN-A", "IN-B", "IN-C"]),
     ({"masked": True}, ["IN-A"]), ({"masked": False}, ["IN-B", "IN-C"]),
     ({"restricted": True}, ["IN-A"]), ({"restricted": False}, ["IN-B"]),
-    ({"retryable": True}, ["IN-A"]), ({"retryable": False}, ["IN-B"]),
+    # This reader may not retry, so both visible failures are on the False side
+    # whatever the failure says about itself; IN-C never failed and is on neither.
+    ({"retryable": True}, []), ({"retryable": False}, ["IN-A", "IN-B"]),
 ])
 def test_each_required_filter_uses_visible_authoritative_fields(inbox, query, expected):
     result = _query(inbox, {**query, "sortBy": "id", "sortOrder": "asc"})
@@ -96,13 +99,37 @@ def test_filter_combination_and_pagination_run_after_scope_and_mask(inbox):
         "sourceId": "source-one", "submittedBy": "actor-a", "ownerId": "owner-a",
         "assignmentStatus": "CLAIMED", "assignedAreaId": "area-a", "selectedHeatZoneId": "HZ-01",
         "intakeStage": "NEEDS_REVIEW", "slaState": "RUNNING", "masked": True,
-        "restricted": True, "retryable": True, "updatedFrom": "2026-10-13T19:00:00+08:00",
+        "restricted": True, "retryable": False, "updatedFrom": "2026-10-13T19:00:00+08:00",
         "updatedTo": "2026-10-13T11:00:00Z", "page": 1, "pageSize": 1,
     })
     assert result["total"] == 1 and result["items"][0]["id"] == "IN-A"
+    assert result["items"][0]["retryAvailable"] is False
     assert result["items"][0]["parsedFields"]["contactPhone"]["sourceValue"] is None
     later = _query(inbox, {"page": 2, "pageSize": 1, "sourceId": "source-two"})
     assert later["total"] == 1 and later["items"] == []
+
+
+def test_withheld_failure_is_on_neither_side_of_the_retry_filter(inbox):
+    inbox[1][0]["fields"] = [{"field_path": "failure", "classification": "RESTRICTED", "effective": "synthetic"}]
+    assert _query(inbox, {"retryable": True})["total"] == 0
+    assert [row["id"] for row in _query(inbox, {"retryable": False})["items"]] == ["IN-B"]
+
+
+@pytest.mark.parametrize("available,failed,yes,no", [
+    (True, True, ["IN-A"], []), (False, True, [], ["IN-A"]), (False, False, [], []),
+    # The job or the cutover flag could not be read, so nothing is known about the case.
+    (None, True, [], []), (False, None, [], []),
+])
+def test_filter_follows_the_answer_shown_to_a_caller_who_may_retry(inbox, monkeypatch, available, failed, yes, no):
+    monkeypatch.setattr(inbox[2], "retry_availability", lambda rows, **_: {
+        row["id"]: RetryState(available, failed) for row in rows})
+    manager = {**HEADERS, "x-roles": "site_reviewer,expansion_user", "x-operator-role": "expansion-manager"}
+    rows = {row["id"]: row["retryAvailable"] for row in _query(inbox, headers=manager)["items"]}
+    assert rows["IN-A"] is available
+    for retryable, expected in ((True, yes), (False, no)):
+        result = _query(inbox, {"sourceId": "source-one", "intakeStage": "NEEDS_REVIEW", "retryable": retryable},
+                        headers=manager)
+        assert [row["id"] for row in result["items"]] == expected and result["total"] == len(expected)
 
 
 def test_unassigned_is_a_canonical_read_state_and_unknown_assignment_state_is_rejected(inbox):

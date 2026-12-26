@@ -710,4 +710,127 @@ describe("ModelReleaseController production data admission", () => {
     expect(screen.queryByText(/發布監控政策未提供/)).not.toBeInTheDocument();
   });
 
+  it("keeps one page h1 and non-skipping headings inside GovernanceWorkspace in error and ready states", async () => {
+    const govSnapshot = {
+      approvals: [], decisions: [], auditRows: [], evidencePackages: [], source: "canonical",
+      statusBoard: [{ name: "SiteScore decisions", status: "live", count: 0 }],
+      actionAuthority: { verified: true, systemRoles: ["operations_manager"], decide: true, exportEvidence: true },
+    };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).includes("/api/v1/operator/governance/snapshot")) {
+        return new Response(JSON.stringify(govSnapshot), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify({ items: [] }), { status: 503 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const errorView = render(
+      <GovernanceWorkspace
+        roleId="ops-lead"
+        viewState={{ tab: "learningHub", approvalId: null, evidenceId: null, auditCategory: "all" }}
+      />,
+    );
+    expect(await screen.findByText("治理稽核")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByTestId("operator-data-unavailable")).toHaveAttribute("data-status", "error"));
+    expect(screen.getAllByRole("heading", { level: 1 }).map((h) => h.textContent)).toEqual(["治理稽核"]);
+    expect(within(screen.getByTestId("operator-data-unavailable")).getByRole("heading", { level: 2 })).toBeInTheDocument();
+    errorView.unmount();
+
+    const model = registeredModel();
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/api/v1/operator/governance/snapshot")) {
+        return new Response(JSON.stringify(govSnapshot), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      const body = url.includes("/releases") ? { items: [] } : { items: [model], count: 1 };
+      return new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+    }));
+    render(
+      <GovernanceWorkspace
+        roleId="ops-lead"
+        viewState={{ tab: "learningHub", approvalId: null, evidenceId: null, auditCategory: "all" }}
+      />,
+    );
+    expect(await screen.findByTestId("model-release-controller")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Rollback Console/i }));
+
+    const headings = Array.from(document.querySelectorAll("h1,h2,h3,h4,h5,h6")).map((el) => Number(el.tagName.slice(1)));
+    expect(headings.filter((level) => level === 1)).toHaveLength(1);
+    expect(screen.getByRole("heading", { level: 2, name: "Model Release Controller UI" })).toBeInTheDocument();
+    for (let i = 1; i < headings.length; i += 1) {
+      expect(headings[i]).toBeLessThanOrEqual(headings[i - 1] + 1);
+    }
+    expect(screen.getByRole("heading", { level: 4, name: /現行線上版本/ })).toBeInTheDocument();
+    for (const region of screen.getAllByRole("region")) {
+      if (region.className.includes("tableWrap")) {
+        expect(region).toHaveAttribute("tabindex", "0");
+      }
+    }
+  });
+
+  it("renders all five dark drawers with data-theme=dark, primary text token, and focusable validation table", async () => {
+    vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "false");
+    const model = registeredModel();
+    stubReads({ items: [model], count: 1 }, {
+      items: [{ release_id: "owned-release-1", model_name: model.model_name, to_version: model.version, release_type: "FULL", approved_by: "reviewer", requested_by: "requester", monitoring_window: "7d", audit_event_id: "aud-1" }],
+    });
+    render(<ModelReleaseController roleId="ops-lead" />);
+    await waitFor(() => expect(screen.getAllByText("owned-version-1").length).toBeGreaterThan(0));
+
+    const assertDarkDrawer = (headingEl: HTMLElement) => {
+      const drawer = headingEl.closest("div[data-theme='dark']") as HTMLElement | null;
+      expect(drawer).not.toBeNull();
+      expect(drawer?.style.color).toBe("var(--odp-color-text-primary)");
+      return drawer!;
+    };
+
+    fireEvent.click(screen.getByRole("button", { name: "Model Card" }));
+    assertDarkDrawer(screen.getByRole("heading", { level: 3, name: /Model Card:/ }));
+    fireEvent.click(screen.getByRole("button", { name: "關閉" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Validation" }));
+    const validationDrawer = assertDarkDrawer(screen.getByRole("heading", { level: 3, name: /Validation Run & Threshold Comparison:/ }));
+    const validationRegion = within(validationDrawer).getByRole("region", { name: "驗證門檻與指標比較表" });
+    expect(validationRegion).toHaveAttribute("tabindex", "0");
+    fireEvent.click(screen.getByRole("button", { name: "關閉" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "發布" }));
+    assertDarkDrawer(screen.getByRole("heading", { level: 3, name: /申請模型發布/ }));
+    fireEvent.click(screen.getByRole("button", { name: "關閉" }));
+
+    fireEvent.click(screen.getByRole("button", { name: /Rollback Console/i }));
+    assertDarkDrawer(screen.getByRole("heading", { level: 3, name: /Rollback Console/ }));
+    fireEvent.click(screen.getByRole("button", { name: "關閉" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "評估 Guardrails" }));
+    assertDarkDrawer(screen.getByRole("heading", { level: 3, name: /Release Monitor Evaluation: owned-release-1/ }));
+  });
+
+  it("wraps CanonicalMonitoringPanel in a light surface inside the dark monitor drawer in production mode", async () => {
+    const model = registeredModel();
+    stubReads({ items: [model], count: 1 }, {
+      items: [{ release_id: "owned-release-prod", model_name: model.model_name, to_version: model.version, release_type: "FULL", approved_by: "reviewer", requested_by: "requester", monitoring_window: "7d", audit_event_id: "aud-prod" }],
+    });
+    const guardFactory = vi.fn(() => async () => true);
+    render(
+      <ModelReleaseController
+        roleId="ops-lead"
+        canonicalMonitoringScopeKey="scope-a"
+        createCanonicalMonitoringReadGuard={guardFactory}
+      />,
+    );
+    await waitFor(() => expect(screen.getAllByText("owned-version-1").length).toBeGreaterThan(0));
+
+    fireEvent.click(screen.getByRole("button", { name: "評估 Guardrails" }));
+    const heading = screen.getByRole("heading", { level: 3, name: /Release Monitor Evaluation: owned-release-prod/ });
+    const drawer = heading.closest("div[data-theme='dark']") as HTMLElement | null;
+    expect(drawer).not.toBeNull();
+    expect(drawer?.style.color).toBe("var(--odp-color-text-primary)");
+
+    const canonicalPanel = await screen.findByTestId("canonical-release-monitoring");
+    const lightWrapper = canonicalPanel.closest("div[data-theme='light']") as HTMLElement | null;
+    expect(lightWrapper).not.toBeNull();
+    expect(lightWrapper?.style.background).toBe("#ffffff");
+    expect(drawer?.contains(lightWrapper)).toBe(true);
+  });
+
 });

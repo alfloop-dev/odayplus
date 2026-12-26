@@ -162,27 +162,18 @@ DEFAULT_REQUIRED_PROVIDER_IDS = (
     "poi.commercial_api",
 )
 
-# Being *required in live mode* and being *able to produce an ingestion run* are
-# two different facts, and conflating them is how this gate can demand evidence
-# the runtime is structurally incapable of emitting.
+# odayplus fetches no external source, so no provider can produce an ingestion
+# run in any environment and this gate demands none. Provider liveness is proven
+# on the surface that exercises the providers: ``/readiness`` ->
+# ``details.provider.probeEvidence`` carries one authenticated probe per required
+# provider.
 #
-# Only providers whose registry category is snapshot-schedulable ever reach
-# ``ExternalFetchScheduler.run_once`` -- the single writer of ingestion runs,
-# behind both ``handle_external_fetch`` and ``POST /external-data/ingestion-runs``.
-# Everything else (geocode is an address-lookup enrichment source, competitor is
-# manual attestation) raises ``provider_not_schedulable``, so a ``SUCCEEDED``
-# ingestion run for it cannot exist in *any* healthy environment.
-#
-# Liveness for those providers is therefore proven on the surface that actually
-# exercises them: ``/readiness`` -> ``details.provider.probeEvidence``, whose
-# geocode probe issues a real authenticated POST and validates the returned
-# coordinates. That probe runs for every required provider, so the snapshot
-# providers are covered by it *and* by their persisted ingestion run.
-#
-# Both maps mirror ``provider_registry()`` and
-# ``scheduled_fetch._SCHEDULABLE_CATEGORIES``; they are pinned rather than
-# imported for the reason above, and tests/e2e/test_live_e2e_gate.py binds them
-# back to the runtime so an unmirrored registry change fails the anti-drift suite.
+# PROVIDER_CATEGORIES mirrors ``provider_registry()``; it is pinned rather than
+# imported for the reason above, and tests/e2e/test_live_e2e_gate.py binds it back
+# to the runtime so an unmirrored registry change fails the anti-drift suite.
+# SNAPSHOT_SOURCE_CATEGORIES is this gate's own split of those categories: sources
+# that publish a dataset, as opposed to an address lookup (geocode) or a manual
+# attestation. A live release must require at least one of them.
 PROVIDER_CATEGORIES: Mapping[str, str] = {
     "listing.partner_feed": "listing",
     "poi.commercial_api": "poi",
@@ -191,7 +182,7 @@ PROVIDER_CATEGORIES: Mapping[str, str] = {
     "competitor.manual_source": "competitor_manual",
     "store_opening_authority": "store_opening_authority",
 }
-SNAPSHOT_SCHEDULABLE_CATEGORIES = frozenset({"listing", "poi", "admin_boundary"})
+SNAPSHOT_SOURCE_CATEGORIES = frozenset({"listing", "poi", "admin_boundary"})
 
 # models.shared_ml.production_contracts.PRODUCTION_MODEL_CONTRACTS, pinned here
 # for the same reason. A service whose MLflow ``production`` alias is missing
@@ -240,13 +231,10 @@ _GOVERNED_DISABLED_TEXT_FIELDS = (
 )
 PRODUCTION_ALIAS = "production"
 
-WORKER_PROBE_JOB_TYPE = "external-fetch"
-DISABLED_WORKER_PROBE_PROVIDER_ID = "listing.partner_feed"
-#: Mirrors ``scheduled_fetch.PROVIDER_MODE_DISABLED_REASON_CODE``. This gate is
-#: a standalone script that runs against a deployed release without importing
-#: the application, so the shared contract is the string itself; the value is
-#: pinned by tests/e2e/test_live_e2e_gate.py against the module constant.
-PROVIDER_MODE_DISABLED_REASON_CODE = "provider_mode_disabled"
+#: The worker lifecycle probe (enqueue, replay, drain, terminal state, audit) in
+#: every provider mode. The scheduler already runs this idempotent job for the
+#: same tenant, and it needs no external provider.
+WORKER_PROBE_JOB_TYPE = "store-ops-materialize"
 
 DEPENDENCY_ACTIONS: Mapping[str, str] = {
     "config": (
@@ -283,8 +271,9 @@ DEPENDENCY_ACTIONS: Mapping[str, str] = {
         "alias at them (MLFLOW_TRACKING_URI registry)."
     ),
     "external-data": (
-        "Run a real ingestion for the required providers; the deployed release "
-        "has no populated, lineage-complete ingestion run to serve."
+        "Restore GET /external-data/ingestion-runs so the retained history is "
+        "readable. If a run carries this gate's correlation id, the deployed "
+        "release still fetches external sources: deploy one that does not."
     ),
     "worker": (
         "Restore the worker runtime: the Cloud Run worker job and its Cloud "
@@ -383,7 +372,6 @@ class GateConfig:
     operator_tenant: str = ""
     required_provider_ids: tuple[str, ...] = DEFAULT_REQUIRED_PROVIDER_IDS
     external_provider_mode: str = "live"
-    worker_probe_provider_id: str = ""
     worker_deadline_seconds: float = 600.0
     poll_interval_seconds: float = 10.0
     timeout: float = 20.0
@@ -447,40 +435,23 @@ class GateConfig:
 
     @property
     def snapshot_provider_ids(self) -> tuple[str, ...]:
-        """Required providers that can actually produce a persisted ingestion run."""
+        """Required providers that publish a dataset."""
 
         return tuple(
             provider_id
             for provider_id in self.required_provider_ids
-            if PROVIDER_CATEGORIES.get(provider_id) in SNAPSHOT_SCHEDULABLE_CATEGORIES
+            if PROVIDER_CATEGORIES.get(provider_id) in SNAPSHOT_SOURCE_CATEGORIES
         )
 
     @property
     def enrichment_provider_ids(self) -> tuple[str, ...]:
-        """Required providers proven only by the live readiness probe."""
+        """Required providers that are a lookup or an attestation, not a dataset."""
 
         return tuple(
             provider_id
             for provider_id in self.required_provider_ids
             if provider_id not in self.snapshot_provider_ids
         )
-
-    @property
-    def probe_provider_id(self) -> str:
-        # The worker probe enqueues an ``external-fetch`` job, so the provider it
-        # names must be snapshot-schedulable. Defaulting to
-        # ``required_provider_ids[0]`` only ever worked by alphabetical luck.
-        if self.worker_probe_provider_id:
-            return self.worker_probe_provider_id
-        snapshot = self.snapshot_provider_ids
-        if snapshot:
-            return snapshot[0]
-        if self.external_provider_mode.strip().lower() == "disabled":
-            # The disabled-mode probe is deliberately a known, schedulable
-            # provider name. The worker records a BLOCKED receipt before any
-            # factory/credential access; it is not an activation request.
-            return DISABLED_WORKER_PROBE_PROVIDER_ID
-        return ""
 
 
 @dataclass
@@ -984,28 +955,15 @@ def validate_config(config: GateConfig) -> list[CheckResult]:
         ),
         "config",
     )
-    # Without at least one snapshot-schedulable provider the ingestion-run
-    # assertions would iterate an empty set and pass vacuously.
+    # A live release that requires only a lookup such as geocode has no data
+    # source behind it.
     _check(
         checks,
         providers_disabled or bool(config.snapshot_provider_ids),
         "config:snapshot_providers",
         "skipped while external providers are disabled"
         if providers_disabled
-        else (",".join(config.snapshot_provider_ids) or "no required provider can produce an ingestion run"),
-        "config",
-    )
-    _check(
-        checks,
-        providers_disabled
-        or (bool(config.probe_provider_id) and config.probe_provider_id in config.snapshot_provider_ids),
-        "config:worker_probe_provider",
-        "skipped while external providers are disabled"
-        if providers_disabled
-        else (
-            f"probeProvider={config.probe_provider_id or '<missing>'} "
-            f"schedulable={','.join(config.snapshot_provider_ids) or 'none'}"
-        ),
+        else (",".join(config.snapshot_provider_ids) or "no required provider publishes a dataset"),
         "config",
     )
     # The gate compares this against the runtime's self-reported
@@ -1466,8 +1424,8 @@ def _check_provider_probe_evidence(
     one entry per required provider, each recording whether an authenticated
     request reached the upstream and returned a schema-valid payload. For
     ``geocode.primary_api`` that probe is a real POST whose response coordinates
-    are range-validated, which is the only surface that can prove geocode
-    liveness -- geocode can never appear in the ingestion-run history.
+    are range-validated. This is the only surface that proves provider liveness;
+    the ingestion-run history holds no new run for any provider.
 
     Freshness is intentionally not asserted against the gate runner's clock:
     ``/readiness`` recomputes any probe older than
@@ -2716,29 +2674,21 @@ def _check_dev_admin_session(
     operations.append("html_form_login_and_revocation")
 
 
-def _latest_run_by_provider(items: Sequence[Any]) -> dict[str, dict[str, Any]]:
-    latest: dict[str, dict[str, Any]] = {}
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        provider_id = str(item.get("provider_id") or "")
-        if not provider_id:
-            continue
-        current = latest.get(provider_id)
-        if current is None or str(item.get("completed_at") or "") >= str(
-            current.get("completed_at") or ""
-        ):
-            latest[provider_id] = item
-    return latest
-
-
 def _check_source_data(
     response: HttpResponse,
     *,
     config: GateConfig,
     provider: Mapping[str, Any],
+    correlation_id: str,
     checks: list[CheckResult],
 ) -> None:
+    """Assert the retained run history is readable and this gate fetched nothing.
+
+    odayplus no longer fetches external sources, so an older run, whatever its
+    state, is history rather than evidence for this release, and an empty history
+    is valid in either provider mode.
+    """
+
     if response.failed or response.status != 200:
         _check(
             checks,
@@ -2750,124 +2700,27 @@ def _check_source_data(
         return
 
     items = response.payload.get("items")
+    readable = isinstance(items, list) and all(isinstance(item, dict) for item in items)
     items = items if isinstance(items, list) else []
-
-    if not config.required_provider_ids:
-        disabled = _disabled_provider_runtime_confirmed(config, provider)
-        blocked = [
-            item
-            for item in items
-            if isinstance(item, dict)
-            and item.get("provider_id") == config.probe_provider_id
-            and str(item.get("status") or "").upper() == "FAILED"
-            and str(item.get("data_status") or "").upper() == "BLOCKED"
-            and not item.get("raw_snapshot_id")
-            and not item.get("canonical_snapshot_id")
-            and any(
-                isinstance(alert, dict)
-                and alert.get("reason_code") == PROVIDER_MODE_DISABLED_REASON_CODE
-                for alert in (item.get("alerts") or [])
-            )
-        ]
-        _check(
-            checks,
-            disabled and bool(blocked),
-            "data:ingestion_runs",
-            (
-                "disabled provider receipt is blocked with no snapshot written"
-                if disabled and blocked
-                else (
-                    f"runtime provider disabled={disabled} "
-                    f"blockedReceipts={len(blocked)} items={len(items)}"
-                )
-            ),
-            "external-data",
-        )
-        # The disabled branch still runs ``data:no_surrogate_markers``: a
-        # consumer-only release must prove the ingestion-run history it serves
-        # carries no placeholder/surrogate values, exactly like a live one.
-        _check_no_surrogate_markers(response, checks=checks)
-        return
-
+    fetched = [
+        item
+        for item in items
+        if isinstance(item, dict) and item.get("correlation_id") == correlation_id
+    ]
+    # Without a required provider the release claims consumer-only mode, and the
+    # runtime must confirm it. A live release's providers are asserted one by one
+    # by ``runtime:provider_probe:*``.
+    disabled = _disabled_provider_runtime_confirmed(config, provider)
     _check(
         checks,
-        bool(items),
+        (bool(config.required_provider_ids) or disabled) and readable and not fetched,
         "data:ingestion_runs",
-        f"runs={len(items)}",
+        (
+            f"runtime provider disabled={disabled} historyReadable={readable} "
+            f"runsForThisGate={len(fetched)} items={len(items)}"
+        ),
         "external-data",
     )
-
-    latest = _latest_run_by_provider(items)
-    # Only snapshot-schedulable providers can have an ingestion run at all; the
-    # enrichment providers in the required set are proven by
-    # ``runtime:provider_probe:*`` instead. See PROVIDER_CATEGORIES.
-    for provider_id in config.snapshot_provider_ids:
-        run = latest.get(provider_id)
-        if run is None:
-            _check(
-                checks,
-                False,
-                f"data:{provider_id}:run_exists",
-                "no persisted ingestion run for a required live provider",
-                "external-data",
-            )
-            continue
-        _check(
-            checks,
-            str(run.get("status") or "").upper() in {"SUCCEEDED", "COMPLETED"},
-            f"data:{provider_id}:status",
-            f"status={run.get('status') or '<missing>'}",
-            "external-data",
-        )
-
-        total = int(run.get("total_count") or 0)
-        accepted = int(run.get("accepted_count") or 0)
-        quarantined = int(run.get("quarantined_count") or 0)
-        _check(
-            checks,
-            total > 0 and accepted > 0 and accepted + quarantined == total,
-            f"data:{provider_id}:row_counts",
-            f"total={total} accepted={accepted} quarantined={quarantined}",
-            "external-data",
-        )
-
-        lineage = run.get("lineage")
-        lineage = [row for row in lineage if isinstance(row, dict)] if isinstance(lineage, list) else []
-        accepted_lineage = [row for row in lineage if row.get("accepted") is True]
-        complete_lineage = all(
-            bool(row.get("contract_id"))
-            and bool(row.get("source_system"))
-            and bool(row.get("source_record_id"))
-            and bool(row.get("canonical_target"))
-            for row in lineage
-        )
-        _check(
-            checks,
-            len(lineage) == total
-            and len(accepted_lineage) == accepted
-            and complete_lineage,
-            f"data:{provider_id}:lineage",
-            (
-                f"lineageRows={len(lineage)} expected={total} "
-                f"acceptedLineage={len(accepted_lineage)} expectedAccepted={accepted} "
-                f"provenanceComplete={complete_lineage}"
-            ),
-            "external-data",
-        )
-
-        snapshot_ids = run.get("source_snapshot_ids")
-        snapshot_ids = snapshot_ids if isinstance(snapshot_ids, list) else []
-        _check(
-            checks,
-            bool(snapshot_ids) and bool(run.get("canonical_snapshot_id")),
-            f"data:{provider_id}:snapshot_binding",
-            (
-                f"sourceSnapshots={len(snapshot_ids)} "
-                f"canonicalSnapshot={run.get('canonical_snapshot_id') or '<missing>'}"
-            ),
-            "object-store",
-        )
-
     _check_no_surrogate_markers(response, checks=checks)
 
 
@@ -2887,41 +2740,63 @@ def _check_no_surrogate_markers(
 
 
 def _enqueue_body(
-    config: GateConfig, idempotency_key: str, *, provider_id: str = ""
+    job_type: str, payload: Mapping[str, Any], idempotency_key: str
 ) -> dict[str, Any]:
-    """Build the probe enqueue body.
-
-    The tenant is deliberately *not* guessed from the deployment environment.
-    A probe that writes under one tenant while the gate reads back under the
-    operator credential's own tenant is invisible: the worker reports success
-    and ``data:*`` reports zero runs, which is exactly the split diagnosed in
-    ODP-P10-LIVE-EXTDATA-DIAG-001. ``POST /api/v1/jobs`` now binds the
-    ingestion tenant to the authenticated principal, so omitting the field
-    makes the probe write wherever this same credential reads. An explicit
-    ``--operator-tenant`` is still sent, so a stale override fails loudly with
-    ``TENANT_SCOPE_MISMATCH`` instead of silently writing somewhere unreadable.
-    """
-    payload: dict[str, Any] = {
-        "provider_id": provider_id or config.probe_provider_id,
-        "schedule_id": "live-e2e-gate",
-    }
-    if config.operator_tenant:
-        payload["tenant_id"] = config.operator_tenant
     return {
-        "job_type": WORKER_PROBE_JOB_TYPE,
-        "payload": payload,
+        "job_type": job_type,
+        "payload": dict(payload),
         "idempotency_key": idempotency_key,
     }
 
 
+def _resolve_probe_tenant(
+    http: HttpClient, config: GateConfig, *, checks: list[CheckResult]
+) -> str:
+    """Read the tenant the gate's own credential is bound to; ``""`` when refused.
+
+    The tenant is never guessed from the deployment environment: a probe that
+    writes under one tenant while the gate reads back under another is invisible
+    (ODP-P10-LIVE-EXTDATA-DIAG-001). The same client that enqueues asks the API
+    which tenant it is verified for. An explicit ``--operator-tenant`` must agree,
+    so a stale override fails here instead of writing somewhere unreadable.
+    """
+
+    principal = http.request("GET", "/api/v1/auth/principal")
+    served = (not principal.failed) and principal.status == 200
+    value = principal.payload.get("tenant_id") if served else None
+    tenant_id = value if isinstance(value, str) and value.strip() else ""
+    matches = not config.operator_tenant or tenant_id == config.operator_tenant
+    ok = bool(tenant_id) and matches
+    if ok:
+        detail = "tenant resolved from the authenticated principal"
+    elif not served:
+        detail = _failure_detail(principal, expected="200")
+    elif not tenant_id:
+        detail = "authenticated principal carries no tenant"
+    else:
+        detail = "authenticated principal tenant differs from the configured operator tenant"
+    _check(
+        checks,
+        ok,
+        "worker:probe_tenant",
+        detail if ok else f"{detail}; worker probe was not dispatched",
+        "auth" if served else _dependency_for(principal, "api-runtime"),
+    )
+    return tenant_id if ok else ""
+
+
 def _matches_worker_probe(
-    job: Mapping[str, Any], job_id: str, correlation_id: str, expected_payload: Mapping[str, Any],
+    job: Mapping[str, Any],
+    job_id: str,
+    correlation_id: str,
+    expected_job_type: str,
+    expected_payload: Mapping[str, Any],
 ) -> bool:
-    """Bind enqueue and status receipts to the same authorized ingestion operation."""
+    """Bind enqueue and status receipts to the same authorized operation."""
     payload = _as_dict(job.get("payload"))
     return bool(
         job_id and job.get("job_id") == job_id
-        and job.get("job_type") == WORKER_PROBE_JOB_TYPE
+        and job.get("job_type") == expected_job_type
         and job.get("correlation_id") == correlation_id
         and isinstance(expected_payload.get("tenant_id"), str) and expected_payload["tenant_id"].strip()
         and all(payload.get(key) == value for key, value in expected_payload.items())
@@ -2933,6 +2808,7 @@ def _await_terminal_status(
     http: HttpClient,
     job_id: str,
     correlation_id: str,
+    expected_job_type: str,
     expected_payload: Mapping[str, Any],
     deadline: float,
     on_unclaimed: Callable[[float], bool] | None,
@@ -2952,7 +2828,9 @@ def _await_terminal_status(
         if polled.failed or polled.status != 200:
             last_detail = polled.error or f"status={polled.status}"
         else:
-            if not _matches_worker_probe(polled.payload, job_id, correlation_id, expected_payload):
+            if not _matches_worker_probe(
+                polled.payload, job_id, correlation_id, expected_job_type, expected_payload
+            ):
                 return "unverified", "job readback identity mismatch"
             status_value = str(polled.payload.get("status") or "").lower()
             attempts = polled.payload.get("attempts")
@@ -3003,8 +2881,8 @@ def _check_worker_and_audit(
         report["worker"] = {"skipped": False, "dispatched": False}
         return
 
-    providers_disabled = _disabled_provider_runtime_confirmed(config, provider)
-    if not config.required_provider_ids and not providers_disabled:
+    providers_live = configured_provider_mode == "live" and bool(config.required_provider_ids)
+    if not providers_live and not _disabled_provider_runtime_confirmed(config, provider):
         _check(
             checks,
             False,
@@ -3015,8 +2893,14 @@ def _check_worker_and_audit(
         report["worker"] = {"skipped": False, "dispatched": False}
         return
 
+    tenant_id = _resolve_probe_tenant(http, config, checks=checks)
+    if not tenant_id:
+        report["worker"] = {"skipped": False, "dispatched": False}
+        return
+
     idempotency_key = f"live-e2e-{config.expected_sha[:12]}-{correlation_id}"
-    body = _enqueue_body(config, idempotency_key)
+    probe_payload = {"tenant_id": tenant_id}
+    body = _enqueue_body(WORKER_PROBE_JOB_TYPE, probe_payload, idempotency_key)
     headers = {"idempotency-key": idempotency_key}
 
     enqueue = http.request("POST", "/api/v1/jobs", body=body, headers=headers)
@@ -3032,10 +2916,6 @@ def _check_worker_and_audit(
 
     job_id = str(enqueue.payload.get("job_id") or "")
     job = _as_dict(enqueue.payload.get("job"))
-    # When the caller omits the tenant, POST binds it to its authenticated
-    # principal. Pin that value for replay, all sibling probes and status reads.
-    probe_payload = dict(body["payload"])
-    probe_payload.setdefault("tenant_id", _as_dict(job.get("payload")).get("tenant_id"))
     audit_event_id = str(enqueue.payload.get("audit_event_id") or "")
     report["worker"] = {
         "job_id": job_id,
@@ -3043,7 +2923,9 @@ def _check_worker_and_audit(
         "idempotency_key_configured": bool(idempotency_key),
     }
     valid_enqueue = (
-        _matches_worker_probe(job, job_id, correlation_id, probe_payload)
+        _matches_worker_probe(
+            job, job_id, correlation_id, WORKER_PROBE_JOB_TYPE, probe_payload
+        )
         and str(job.get("status") or "").lower() in ACCEPTED_ENQUEUE_STATUSES
         and bool(audit_event_id)
     )
@@ -3066,7 +2948,13 @@ def _check_worker_and_audit(
         and replay.status == 202
         and str(replay.payload.get("job_id") or "") == job_id
         and replay.payload.get("created") is False
-        and _matches_worker_probe(_as_dict(replay.payload.get("job")), job_id, correlation_id, probe_payload)
+        and _matches_worker_probe(
+            _as_dict(replay.payload.get("job")),
+            job_id,
+            correlation_id,
+            WORKER_PROBE_JOB_TYPE,
+            probe_payload,
+        )
     )
     _check(
         checks, valid_replay,
@@ -3085,50 +2973,6 @@ def _check_worker_and_audit(
     if not valid_replay:
         return
 
-    # Every required snapshot provider needs a persisted ingestion run, and the
-    # scheduled worker path is the only thing that writes one in a deployed
-    # environment (the Cloud Scheduler cron only enqueues
-    # ``listing.partner_feed``). So the gate enqueues the same ``external-fetch``
-    # job for the remaining snapshot providers here, before draining the queue,
-    # instead of demanding history that nobody would have produced. This is what
-    # makes ``_check_source_data`` assert real live ingestion rather than a
-    # manual POST somebody had to remember.
-    secondary_jobs: list[tuple[str, str]] = []
-    for provider_id in config.snapshot_provider_ids:
-        if provider_id == config.probe_provider_id:
-            continue
-        provider_key = f"{idempotency_key}-{provider_id}"
-        response = http.request(
-            "POST",
-            "/api/v1/jobs",
-            body=_enqueue_body(config, provider_key, provider_id=provider_id),
-            headers={"idempotency-key": provider_key},
-        )
-        if response.failed or response.status != 202:
-            _check(
-                checks,
-                False,
-                f"worker:ingestion_probe:{provider_id}",
-                _failure_detail(response, expected="202"),
-                "worker",
-            )
-            continue
-        provider_job_id = str(response.payload.get("job_id") or "")
-        provider_job = _as_dict(response.payload.get("job"))
-        if (provider_job_id == job_id
-                or any(other_id == provider_job_id for _, other_id in secondary_jobs)
-                or not _matches_worker_probe(provider_job, provider_job_id, correlation_id,
-                                             {**probe_payload, "provider_id": provider_id})):
-            _check(
-                checks,
-                False,
-                f"worker:ingestion_probe:{provider_id}",
-                "enqueue returned a missing, duplicate, or mismatched job identity",
-                "worker",
-            )
-            continue
-        secondary_jobs.append((provider_id, provider_job_id))
-
     deadline = monotonic() + config.worker_deadline_seconds
     # Only an explicitly configured driver provides the bounded execution operation.
     # Existing scheduler and custom one-shot drivers retain the original drain contract.
@@ -3139,15 +2983,9 @@ def _check_worker_and_audit(
         drained, drain_detail = worker_driver.drain()
     _check(checks, drained, "worker:drain_trigger", drain_detail, "worker")
 
-    # Across all probes, permit one more batch at the same existing size. The
-    # scheduled-only path never starts a Cloud Run execution.
-    extra_batch_available = drained and callable(bounded_drain)
-
+    # Permit one more batch at the same existing size. The scheduled-only path
+    # never starts a Cloud Run execution.
     def drain_unclaimed(remaining: float) -> bool:
-        nonlocal extra_batch_available
-        if not extra_batch_available:
-            return True
-        extra_batch_available = False
         ok, detail = bounded_drain(remaining)
         _check(checks, ok, "worker:backlog_drain_trigger", detail, "worker")
         return ok
@@ -3156,46 +2994,25 @@ def _check_worker_and_audit(
         http=http,
         job_id=job_id,
         correlation_id=correlation_id,
+        expected_job_type=WORKER_PROBE_JOB_TYPE,
         expected_payload=probe_payload,
         deadline=deadline,
-        on_unclaimed=drain_unclaimed if extra_batch_available else None,
+        on_unclaimed=drain_unclaimed if drained and callable(bounded_drain) else None,
         config=config,
         monotonic=monotonic,
         sleep=sleep,
     )
 
-    terminal_check = "worker:terminal_disabled" if providers_disabled else "worker:terminal_success"
     _check(
         checks,
         status_value == "succeeded",
-        terminal_check,
+        "worker:terminal_success",
         f"{last_detail} deadline={config.worker_deadline_seconds}s",
         "worker",
     )
     if isinstance(report.get("worker"), dict):
         report["worker"]["terminal_status"] = status_value or None
         report["worker"]["expected_terminal_status"] = "succeeded"
-        report["worker"]["ingestion_probe_provider_ids"] = list(config.snapshot_provider_ids)
-
-    for provider_id, provider_job_id in secondary_jobs:
-        provider_status, provider_detail = _await_terminal_status(
-            http=http,
-            job_id=provider_job_id,
-            correlation_id=correlation_id,
-            expected_payload={**probe_payload, "provider_id": provider_id},
-            deadline=deadline,
-            on_unclaimed=drain_unclaimed if extra_batch_available else None,
-            config=config,
-            monotonic=monotonic,
-            sleep=sleep,
-        )
-        _check(
-            checks,
-            provider_status == "succeeded",
-            f"worker:ingestion_probe:{provider_id}",
-            f"{provider_detail} deadline={config.worker_deadline_seconds}s",
-            "worker",
-        )
 
     events_response = http.request(
         "GET",
@@ -3299,7 +3116,6 @@ def evaluate_gate(
             "required_provider_ids": list(config.required_provider_ids),
             "snapshot_provider_ids": list(config.snapshot_provider_ids),
             "enrichment_provider_ids": list(config.enrichment_provider_ids),
-            "worker_probe_provider_id": config.probe_provider_id,
             "external_provider_mode": config.external_provider_mode,
             "release_profile": config.release_profile,
             "dev_admin_account_configured": bool(
@@ -3353,11 +3169,8 @@ def evaluate_gate(
             )
         else:
             _check_model_lineage(models_response, checks=checks)
-        # Worker first, then source data: the worker probe is what drives real
-        # ingestion for every required snapshot provider through the deployed
-        # scheduled path, and the ingestion runs it persists are exactly what
-        # ``_check_source_data`` reads back. Reading the history first meant the
-        # gate asserted evidence that only a manual POST could ever have created.
+        # Worker first, then source data: the history must be read after this
+        # gate's own job ran, or it could not show that the job fetched nothing.
         _check_worker_and_audit(
             http=http,
             config=config,
@@ -3373,6 +3186,7 @@ def evaluate_gate(
             http.request("GET", "/api/v1/external-data/ingestion-runs?limit=100"),
             config=config,
             provider=runtime_provider,
+            correlation_id=correlation_id,
             checks=checks,
         )
         if config.password_journey:
@@ -3557,17 +3371,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="append",
         default=None,
         help=(
-            "Provider id required in live mode (repeatable). Snapshot-schedulable "
-            "ids must also have a populated ingestion run; enrichment ids are "
-            "proven by the readiness connectivity probe."
-        ),
-    )
-    parser.add_argument(
-        "--worker-probe-provider",
-        default="",
-        help=(
-            "Provider the external-fetch worker probe enqueues. Must be "
-            "snapshot-schedulable; defaults to the first schedulable required id."
+            "Provider id required in live mode (repeatable), proven by the "
+            "readiness connectivity probe."
         ),
     )
     parser.add_argument("--worker-job", default="")
@@ -3663,7 +3468,6 @@ def main(argv: list[str] | None = None) -> int:
         operator_tenant=args.operator_tenant.strip(),
         required_provider_ids=_required_providers(args),
         external_provider_mode=os.environ.get("ODP_EXTERNAL_PROVIDER_MODE", "live").strip().lower(),
-        worker_probe_provider_id=args.worker_probe_provider.strip(),
         worker_deadline_seconds=args.worker_deadline_seconds,
         poll_interval_seconds=args.poll_interval_seconds,
         timeout=args.timeout,
@@ -3705,10 +3509,9 @@ def main(argv: list[str] | None = None) -> int:
             job=args.worker_job,
             region=args.gcp_region,
             project=args.gcp_project,
-            # One drain must be able to clear every job the gate enqueues: the
-            # lifecycle probe plus one ingestion probe per snapshot provider,
-            # with headroom for anything the scheduler queued meanwhile.
-            max_jobs=len(config.snapshot_provider_ids) + 4,
+            # The lifecycle probe is the only job the gate enqueues; the rest is
+            # headroom for anything the scheduler queued meanwhile.
+            max_jobs=4,
             timeout=max(config.worker_deadline_seconds, 60.0),
         )
     else:

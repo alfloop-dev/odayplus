@@ -82,6 +82,33 @@ async function openMerge() {
   fireEvent.click(screen.getByTestId("listing-merge-risk-ack"));
 }
 
+describe("actual Workspace listing history read", () => {
+  it("reads the selected listing's history and re-reads it after an accepted write", async () => {
+    const photo = { tenantId: CURRENT_ACTOR, listingId: "", status: "INVALIDATED", label: "失效", reason: "SOURCE_IMAGE_EXPIRED",
+      version: null, recordedAt: null, photos: [] };
+    const answers = wire(), base = answers.getMockImplementation()!;
+    answers.mockImplementation(async (url, init) => {
+      const id = /listings\/([^/]+)\/history$/.exec(String(url))?.[1];
+      const current = { ...photo, listingId: id };
+      return id ? json({ tenantId: CURRENT_ACTOR, listingId: id, photos: { current, history: [current] }, versions: [] }) : base(url, init);
+    });
+    const reads = () => answers.mock.calls.map(([url]) => String(url)).filter((url) => url.endsWith("/history"));
+    render(<NetworkFindAreasWorkspace activeRoleId="expansion-manager" />);
+
+    fireEvent.click(await screen.findByTestId(`listing-row-${archived.id}`));
+    await waitFor(() => expect(screen.getByTestId("listing-photo-status")).toHaveTextContent("失效"));
+    expect(reads().at(-1)).toBe(`/api/v1/operator/network-listings/listings/${archived.id}/history`);
+    const before = reads().length;
+
+    fireEvent.click(screen.getByTestId(`archive-${archived.id}`));
+    fireEvent.change(screen.getByTestId("listing-archive-reason"), { target: { value: "Actual entered archive reason" } });
+    fireEvent.click(screen.getByTestId("listing-archive-submit"));
+    await waitFor(() => expect(screen.queryByTestId("listing-archive-dialog")).not.toBeInTheDocument());
+    await waitFor(() => expect(reads().length).toBeGreaterThan(before));
+    expect(reads().at(-1)).toContain(archived.id);
+  });
+});
+
 describe("actual Workspace confirmation write lifetime", () => {
   it("preserves explicit nonproduction fixture API merge and archive confirmation without inventing versions", async () => {
     vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "false");

@@ -1,3 +1,5 @@
+import type { RootCauseCategory } from "@oday-plus/domain-types";
+import { isDataProvenance, type DataProvenance } from "./avm/avmDealRoomClient";
 import { payloadContainsSeedData } from "./operatorDataMode";
 import type { OperationalDimensionDefinition, OperationalDimensionKey } from "./types";
 
@@ -129,6 +131,24 @@ export type RecommendationAtAlert = { state: "recorded"; reason: null; data: {
   policy: { id: string; version: string; versionId: string }; createdAt: string;
   handoffStatus: "proposed" | "dispatched"; actionIds: SavedForecastAction[];
 } } | { state: "unavailable"; reason: "RECORDED_RECOMMENDATION_UNAVAILABLE"; data: null };
+/** Stage C: versioned rules over recorded sources; no causal effect size or validated accuracy. */
+export type RootCauseEvidenceRole = (typeof ROOT_CAUSE_EVIDENCE_ROLES)[number];
+export type RootCauseEvidenceRef = {
+  role: RootCauseEvidenceRole; sourceKind: string; sourceId: string; sourceVersion: string;
+  recordedAt: string; observedStart: string; observedEnd: string;
+};
+export type RootCauseJudgement = {
+  category: RootCauseCategory; state: "supported" | "contradicted" | "unknown"; reasonCode: string;
+  rationale: string; calculation: Record<string, unknown>; evidence: RootCauseEvidenceRef[]; limitations: string[];
+};
+export type RootCauseUnavailableReason = "ROOT_CAUSE_CANDIDATE_UNPRODUCED" | "ROOT_CAUSE_EVIDENCE_UNAVAILABLE"
+  | "ROOT_CAUSE_SOURCE_MISMATCH";
+export type RootCauseAtForecast = { state: "unavailable"; reason: RootCauseUnavailableReason;
+  causeCandidate: null; evidenceStrength: null; dataConfidence: null }
+  | { state: "assessed"; reason: null; assessmentId: string; methodId: string; methodVersion: string;
+    parameterSha256: string; evidenceId: string; sourceSha256: string; predictionOriginTime: string;
+    observationWindow: { start: string; end: string }; causalEffectEstimated: false; accuracyValidated: false;
+    judgements: RootCauseJudgement[] };
 export type RecordedProducerBinding = {
   producerKind: "operational_event_rule";
   engine: string;
@@ -139,6 +159,34 @@ export type RecordedProducerBinding = {
   sourceEventIds: string[];
   calculationDetails?: Record<string, unknown>;
 };
+/**
+ * One turning-point output. A heuristic index is always uncalibrated and is
+ * never a probability; a calibrated probability carries a value only when
+ * calibrated. `value === null` means not observed (see `unobservedReason`),
+ * never zero. `binding` names the one output version it belongs to.
+ */
+export type TurningPointOutput = {
+  outputKind: "heuristic_index" | "calibrated_probability";
+  value: number | null;
+  calibrationStatus: "calibrated" | "uncalibrated";
+  unobservedReason: string | null;
+  method: string | null;
+  eventDefinition: {
+    eventId: string; eventVersion: string; horizonDays: number; direction: string;
+    minChangeRatio: number; description: string;
+  };
+  labelMaturityWindowDays: number; labelMaturesAt: string;
+  denominator: { kind: string; value: number | null; observationCount: number | null };
+  calibrationLimitations: string[];
+  /** Present only for a calibrated output; its labels matured at or before `asOf`. */
+  calibrationEvidence: { datasetId: string; method: string; reliabilityMetric: string;
+    reliabilityValue: number; labelMaturedThrough: string } | null;
+  asOf: string; asOfSource: string;
+  binding: {
+    forecastOutputId: string; predictionRunId: string; engineName: string; modelName: string;
+    modelVersion: string; trainingDatasetSnapshotId: string | null; inputDatasetFingerprint: string;
+  };
+};
 /** The real span an event-rule value was observed over; never a forecast horizon. */
 export type ObservationWindow = { window: string; start: string | null; end: string | null };
 export type RecordedForecast = {
@@ -147,16 +195,18 @@ export type RecordedForecast = {
   /** "observed_window" values carry no P10/P50/P90 horizons: `bands` is empty. */
   valueKind?: "forecast" | "observed_window"; observationWindow?: ObservationWindow | null;
   bands: ForecastBand[]; actualRevenue: number; siteScoreBaselineP50: number | null;
-  siteScoreGapRatio: number; trajectoryClass: string; turningPointProbability: number;
+  siteScoreGapRatio: number; trajectoryClass: string;
+  turningPointIndex: TurningPointOutput; turningPointCalibratedProbability: TurningPointOutput;
   metricValue?: number | null; metricNumerator?: number | null; metricDenominator?: number | null;
-  sourceEventIds?: string[]; dataProvenance?: string | null; modelTrained?: boolean;
+  /** `dataProvenance` is the word submitted with the source; only `sourceClassification` is the server's own. */
+  sourceEventIds?: string[]; dataProvenance?: string | null; sourceClassification?: DataProvenance;
+  modelTrained?: boolean;
   calculationDetails?: Record<string, unknown>;
   predictionOriginTime: string; scoredAt: string; featureVersion: string; sourceSnapshotIds: string[];
   dataQualityScore: number | null; dataStalenessDays: number | null;
   featureSnapshotTime?: string; qualityAtRun?: QualityAtRun;
   alertAtRun?: AlertAtRun; recommendationAtAlert?: RecommendationAtAlert;
-  rootCause?: { state: "unavailable"; reason: "ROOT_CAUSE_CANDIDATE_UNPRODUCED";
-    causeCandidate: null; evidenceStrength: null; dataConfidence: null };
+  rootCause?: RootCauseAtForecast;
   modelBinding: RecordedModelBinding | null;
   producerBinding?: RecordedProducerBinding | null;
   policy: { id: string; version: string; versionId: string };
@@ -209,6 +259,73 @@ function isEventProducerBinding(value: unknown): value is RecordedProducerBindin
     && Array.isArray(value.sourceEventIds) && value.sourceEventIds.length > 0
     && value.sourceEventIds.every(text)
     && (value.calculationDetails === undefined || object(value.calculationDetails));
+}
+
+const sameTime = (left: string, right: string) => Date.parse(left) === Date.parse(right);
+const turningPointBindingKeys = [
+  "forecastOutputId", "predictionRunId", "engineName", "modelName", "modelVersion",
+  "trainingDatasetSnapshotId", "inputDatasetFingerprint",
+] as const;
+
+function isTurningPoint(
+  value: unknown, kind: TurningPointOutput["outputKind"], forecast: Record<string, unknown>,
+): value is TurningPointOutput {
+  if (!object(value) || value.outputKind !== kind) return false;
+  const calibrated = value.calibrationStatus === "calibrated";
+  if (!calibrated && value.calibrationStatus !== "uncalibrated") return false;
+  // A heuristic can never claim calibration; an uncalibrated output can never be a probability.
+  if (kind === "heuristic_index" && calibrated) return false;
+  if (kind === "calibrated_probability" && !calibrated && value.value !== null) return false;
+  // Unobserved is null with a reason, never 0.
+  if (value.value === null ? !text(value.unobservedReason) : value.unobservedReason !== null) return false;
+  if (value.value !== null && !(finite(value.value) && value.value >= 0 && value.value <= 1)) return false;
+  if (!nullableText(value.method)) return false;
+  const event = value.eventDefinition;
+  const denominator = value.denominator;
+  const binding = value.binding;
+  if (!object(event) || !["eventId", "eventVersion", "direction", "description"].every(key => text(event[key]))
+    || !finite(event.minChangeRatio) || event.horizonDays !== value.labelMaturityWindowDays) return false;
+  if (!finite(value.labelMaturityWindowDays) || !Number.isInteger(value.labelMaturityWindowDays)
+    || value.labelMaturityWindowDays <= 0) return false;
+  if (!awareTime(value.asOf) || !awareTime(value.labelMaturesAt) || !text(value.asOfSource)
+    || !text(forecast.predictionOriginTime) || !sameTime(value.asOf, forecast.predictionOriginTime)
+    || Date.parse(value.labelMaturesAt) - Date.parse(value.asOf) !== value.labelMaturityWindowDays * 86_400_000) return false;
+  if (!object(denominator) || !text(denominator.kind) || !nullableFinite(denominator.value)
+    || !nullableFinite(denominator.observationCount)) return false;
+  if (!Array.isArray(value.calibrationLimitations) || !value.calibrationLimitations.every(text)
+    || (!calibrated && value.calibrationLimitations.length === 0)) return false;
+  // The name alone is no evidence: calibrated needs matured labels and a recorded reliability.
+  const evidence = value.calibrationEvidence;
+  if (!calibrated ? evidence !== null : !object(evidence)
+    || !["datasetId", "method", "reliabilityMetric"].every(key => text(evidence[key]))
+    || !finite(evidence.reliabilityValue) || !awareTime(evidence.labelMaturedThrough)
+    || Date.parse(evidence.labelMaturedThrough) > Date.parse(value.asOf)
+    || !finite(denominator.value) || denominator.value <= 0) return false;
+  // Bound to this exact output version: same output, run, engine, model and data.
+  return object(binding)
+    && ["forecastOutputId", "predictionRunId", "engineName", "modelName", "modelVersion", "inputDatasetFingerprint"]
+      .every(key => text(binding[key]))
+    && nullableText(binding.trainingDatasetSnapshotId)
+    && binding.forecastOutputId === forecast.forecastOutputId
+    && binding.predictionRunId === forecast.predictionRunId;
+}
+
+function turningPointsBound(value: Record<string, unknown>): boolean {
+  const index = value.turningPointIndex;
+  const probability = value.turningPointCalibratedProbability;
+  if (!isTurningPoint(index, "heuristic_index", value)
+    || !isTurningPoint(probability, "calibrated_probability", value)) return false;
+  if (!turningPointBindingKeys.every(key => index.binding[key] === probability.binding[key])) return false;
+  const model = value.modelBinding;
+  if (isModelBinding(model)) {
+    return index.binding.modelVersion === model.model_id && index.binding.modelName === model.model_name
+      && index.binding.engineName === model.model_engine
+      && index.binding.trainingDatasetSnapshotId === model.dataset_snapshot_id;
+  }
+  const producer = value.producerBinding;
+  return isEventProducerBinding(producer)
+    && index.binding.modelVersion === producer.producerVersion
+    && index.binding.modelName === producer.producerName && index.binding.engineName === producer.engine;
 }
 
 function isObservationWindow(value: unknown, window: string): value is ObservationWindow {
@@ -344,12 +461,14 @@ function isRecordedForecast(value: unknown): value is RecordedForecast {
   if (value.metricDenominator !== undefined && !nullableFinite(value.metricDenominator)) return false;
   if (value.sourceEventIds !== undefined && !(Array.isArray(value.sourceEventIds) && value.sourceEventIds.every(text))) return false;
   if (value.dataProvenance !== undefined && !nullableText(value.dataProvenance)) return false;
+  if (value.sourceClassification !== undefined && !isDataProvenance(value.sourceClassification)) return false;
   if (value.modelTrained !== undefined && typeof value.modelTrained !== "boolean") return false;
   if (value.calculationDetails !== undefined && !object(value.calculationDetails)) return false;
   const policy = value.policy;
   return ["alertId", "forecastOutputId", "predictionRunId", "trajectoryClass", "featureVersion"].every(key => text(value[key]))
     && finite(value.forecastVersion) && Number.isInteger(value.forecastVersion) && value.forecastVersion > 0
-    && ["actualRevenue", "siteScoreGapRatio", "turningPointProbability"].every(key => finite(value[key]))
+    && ["actualRevenue", "siteScoreGapRatio"].every(key => finite(value[key]))
+    && turningPointsBound(value)
     && nullableFinite(value.siteScoreBaselineP50) && nullableFinite(value.dataQualityScore)
     && (value.dataStalenessDays === null || finite(value.dataStalenessDays)
       && Number.isInteger(value.dataStalenessDays) && value.dataStalenessDays >= 0)
@@ -444,6 +563,59 @@ export function recordedRecommendationAtAlert(forecast: RecordedForecast): Recom
   } };
 }
 
+/** The judged families, in the server method's order (modules/forecastops/domain/root_cause.py). */
+export const ROOT_CAUSE_CATEGORIES: readonly RootCauseCategory[] = [
+  "Revenue Residual", "Store-age Ramp", "Seasonality", "Equipment Availability", "Cost Unit",
+  "Customer Experience", "Price", "Ad", "Promotion", "Competitor", "External Shock",
+];
+/** The server's CAUSE_EVIDENCE_ROLES; a contract test keeps both lists equal. */
+export const ROOT_CAUSE_EVIDENCE_ROLES = [
+  "supporting", "contradicting", "source_event", "pending_execution", "excluded_unassessed", "excluded_stale",
+] as const;
+const sha256Hex = (value: unknown) => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+
+function isRootCauseEvidence(value: unknown): value is RootCauseEvidenceRef {
+  return object(value) && ROOT_CAUSE_EVIDENCE_ROLES.some(role => role === value.role)
+    && ["sourceKind", "sourceId", "sourceVersion"].every(key => text(value[key]))
+    && ["recordedAt", "observedStart", "observedEnd"].every(key => awareTime(value[key]))
+    && Date.parse(value.observedStart as string) <= Date.parse(value.observedEnd as string);
+}
+
+function isRootCauseJudgement(value: unknown, category: RootCauseCategory): value is RootCauseJudgement {
+  if (!object(value) || value.category !== category || !text(value.reasonCode) || !text(value.rationale)
+    || !object(value.calculation) || !Array.isArray(value.evidence) || !value.evidence.every(isRootCauseEvidence)
+    || !Array.isArray(value.limitations) || !value.limitations.every(text)) return false;
+  const cited = value.evidence.some(ref => ref.role === "supporting" || ref.role === "contradicting");
+  // A supported or contradicted family must cite the recorded source it read.
+  return value.state === "unknown" || ((value.state === "supported" || value.state === "contradicted") && cited);
+}
+
+/** Show a Stage C judgement only of this exact Forecast; never infer one. */
+export function recordedRootCause(forecast: RecordedForecast): RootCauseAtForecast {
+  const unavailable = (reason: RootCauseUnavailableReason): RootCauseAtForecast => ({
+    state: "unavailable", reason, causeCandidate: null, evidenceStrength: null, dataConfidence: null });
+  const wire: unknown = forecast.rootCause;
+  if (!object(wire)) return unavailable("ROOT_CAUSE_CANDIDATE_UNPRODUCED");
+  if (wire.state === "unavailable") {
+    return wire.reason === "ROOT_CAUSE_EVIDENCE_UNAVAILABLE" || wire.reason === "ROOT_CAUSE_SOURCE_MISMATCH"
+      ? unavailable(wire.reason) : unavailable("ROOT_CAUSE_CANDIDATE_UNPRODUCED");
+  }
+  const window = wire.observationWindow;
+  if (wire.state !== "assessed" || wire.reason !== null
+    || !["assessmentId", "methodId", "methodVersion", "evidenceId"].every(key => text(wire[key]))
+    || !sha256Hex(wire.parameterSha256) || !sha256Hex(wire.sourceSha256)
+    || !awareTime(wire.predictionOriginTime)
+    || Date.parse(wire.predictionOriginTime) !== Date.parse(forecast.predictionOriginTime)
+    || !object(window) || !awareTime(window.start) || !awareTime(window.end)
+    || Date.parse(window.start) > Date.parse(window.end)
+    || wire.causalEffectEstimated !== false || wire.accuracyValidated !== false
+    || !Array.isArray(wire.judgements) || wire.judgements.length !== ROOT_CAUSE_CATEGORIES.length
+    || !wire.judgements.every((row, index) => isRootCauseJudgement(row, ROOT_CAUSE_CATEGORIES[index]))) {
+    return unavailable("ROOT_CAUSE_SOURCE_MISMATCH");
+  }
+  return wire as RootCauseAtForecast;
+}
+
 export function parseCurrentForecast(
   value: unknown, issueId: string, storeId: string,
 ): ForecastReadResult {
@@ -499,6 +671,17 @@ function csvCell(value: string | number | null): string {
   return '"' + safe.replaceAll('"', '""') + '"';
 }
 
+/** Same column names and values as the server's report CSV, so the two files cannot disagree. */
+const provenanceColumns = [
+  "data_provenance_business", "data_provenance_external", "data_provenance_basis", "data_provenance_reason",
+  "data_provenance_recorded",
+] as const;
+function provenanceCells(forecast: RecordedForecast): (string | null)[] {
+  const source = forecast.sourceClassification;
+  return [source?.businessData ?? null, source?.externalData ?? null, source?.classificationBasis ?? null,
+    source?.reasonCode ?? null, forecast.dataProvenance ?? forecast.producerBinding?.dataProvenance ?? null];
+}
+
 /** Only the four displayed rows and their displayed source identities. */
 export function visibleForecastCsv(forecast: RecordedForecast, storeId: string): string {
   const quality = recordedQualityAtRun(forecast);
@@ -520,7 +703,7 @@ export function visibleForecastCsv(forecast: RecordedForecast, storeId: string):
       "numerator_label", "numerator_unit", "denominator_label", "denominator_unit", "observed_unit",
       "forecast_output_id", "prediction_run_id", "feature_version", "policy_version_id",
       "prediction_origin_time", "scored_at", "source_snapshot_ids", "source_event_ids",
-      "data_provenance", "model_trained", "data_quality_score", "data_staleness_days",
+      ...provenanceColumns, "model_trained", "data_quality_score", "data_staleness_days",
       "producer_kind", "producer_name", "producer_version", "producer_engine",
       "feature_snapshot_time", "quality_guard_state_at_run", "quality_evaluated_at", "quality_max_staleness_days",
       "quality_violated_at_run", "quality_on_violation", "actual_alert_level_at_run",
@@ -553,7 +736,8 @@ export function visibleForecastCsv(forecast: RecordedForecast, storeId: string):
       prediction_origin_time: forecast.predictionOriginTime, scored_at: forecast.scoredAt,
       source_snapshot_ids: forecast.sourceSnapshotIds.join(";"),
       source_event_ids: (forecast.sourceEventIds ?? producer?.sourceEventIds ?? []).join(";"),
-      data_provenance: forecast.dataProvenance ?? producer?.dataProvenance ?? null, model_trained: "false",
+      ...Object.fromEntries(provenanceCells(forecast).map((value, index) => [provenanceColumns[index], value])),
+      model_trained: "false",
       data_quality_score: forecast.dataQualityScore, data_staleness_days: forecast.dataStalenessDays,
       producer_kind: producer?.producerKind ?? null, producer_name: producer?.producerName ?? null,
       producer_version: producer?.producerVersion ?? null, producer_engine: producer?.engine ?? null,
@@ -589,7 +773,6 @@ export function visibleForecastCsv(forecast: RecordedForecast, storeId: string):
     const metricNumerator = forecast.metricNumerator ?? forecast.actualRevenue;
     const metricDenominator = forecast.metricDenominator ?? forecast.siteScoreBaselineP50;
     const sourceEventIds = forecast.sourceEventIds ?? producer?.sourceEventIds ?? [];
-    const dataProvenance = forecast.dataProvenance ?? producer?.dataProvenance ?? null;
     const modelTrained = forecast.modelTrained ?? (model !== null);
     const rows: (string | number | null)[][] = [[
       "store_id", "horizon_weeks", "p10", "p50", "p90",
@@ -598,7 +781,7 @@ export function visibleForecastCsv(forecast: RecordedForecast, storeId: string):
       "metric_value_unit", "forecast_unit", "target_metric", "dimension_label", "light_dimension", "observation_window",
       "forecast_output_id", "prediction_run_id", "feature_version", "policy_version_id",
       "prediction_origin_time", "scored_at", "source_snapshot_ids", "source_event_ids",
-      "data_provenance", "model_trained", "data_quality_score", "data_staleness_days",
+      ...provenanceColumns, "model_trained", "data_quality_score", "data_staleness_days",
       "producer_kind", "producer_name", "producer_version",
       "model_id", "model_name", "model_version", "model_stage", "model_engine",
       "artifact_sha256", "dataset_snapshot_id", "feature_schema_version", "label_version", "registry_version",
@@ -615,7 +798,7 @@ export function visibleForecastCsv(forecast: RecordedForecast, storeId: string):
       forecast.forecastOutputId, forecast.predictionRunId, forecast.featureVersion, forecast.policy.versionId,
       forecast.predictionOriginTime, forecast.scoredAt,
       forecast.sourceSnapshotIds.join(";"), sourceEventIds.join(";"),
-      dataProvenance, String(modelTrained), forecast.dataQualityScore, forecast.dataStalenessDays,
+      ...provenanceCells(forecast), String(modelTrained), forecast.dataQualityScore, forecast.dataStalenessDays,
       producer?.producerKind ?? null, producer?.producerName ?? null, producer?.producerVersion ?? null,
       model?.model_id ?? null, model?.model_name ?? null, model?.model_version ?? null,
       model?.model_stage ?? null, model?.model_engine ?? producer?.engine ?? null,
@@ -628,22 +811,33 @@ export function visibleForecastCsv(forecast: RecordedForecast, storeId: string):
     ])];
     return "\uFEFF" + rows.map(row => row.map(csvCell).join(",")).join("\r\n") + "\r\n";
   }
+  const turningIndex = forecast.turningPointIndex;
+  const turningProbability = forecast.turningPointCalibratedProbability;
   const rows: (string | number | null)[][] = [[
     "store_id", "horizon_weeks", "p10", "p50", "p90", "actual_revenue", "sitescore_baseline_p50",
     "forecast_output_id", "prediction_run_id", "model_id", "model_version", "feature_version",
     "policy_version_id", "prediction_origin_time", "scored_at", "source_snapshot_ids",
-    "trajectory_class", "sitescore_gap_ratio", "turning_point_probability", "data_quality_score", "data_staleness_days",
+    "trajectory_class", "sitescore_gap_ratio",
+    "turning_point_heuristic_index", "turning_point_heuristic_index_calibration_status",
+    "turning_point_heuristic_index_unobserved_reason", "turning_point_calibrated_probability",
+    "turning_point_calibration_status", "turning_point_calibrated_probability_unobserved_reason",
+    "turning_point_event_version", "turning_point_label_matures_at",
+    "data_quality_score", "data_staleness_days",
     "model_name", "model_stage", "model_engine", "artifact_sha256", "dataset_snapshot_id", "feature_schema_version", "label_version", "registry_version",
     "feature_snapshot_time", "quality_guard_state_at_run", "quality_evaluated_at", "quality_max_staleness_days",
     "quality_violated_at_run", "quality_on_violation", "actual_alert_level_at_run", "threshold_alert_level_at_run", "alert_reason_code",
     "target_metric", "dimension_label", "light_dimension", "forecast_unit", "denominator_label", "observation_window",
-    "metric_value_unit",
+    "metric_value_unit", ...provenanceColumns,
   ], ...forecast.bands.map(band => [
     storeId, band.horizonWeeks, band.p10, band.p50, band.p90, forecast.actualRevenue, forecast.siteScoreBaselineP50,
     forecast.forecastOutputId, forecast.predictionRunId, model?.model_id ?? null, model?.model_version ?? null,
     forecast.featureVersion, forecast.policy.versionId, forecast.predictionOriginTime, forecast.scoredAt,
     forecast.sourceSnapshotIds.join(";"),
-    forecast.trajectoryClass, forecast.siteScoreGapRatio, forecast.turningPointProbability, forecast.dataQualityScore, forecast.dataStalenessDays,
+    forecast.trajectoryClass, forecast.siteScoreGapRatio,
+    turningIndex.value, turningIndex.calibrationStatus, turningIndex.unobservedReason,
+    turningProbability.value, turningProbability.calibrationStatus, turningProbability.unobservedReason,
+    turningIndex.eventDefinition.eventVersion, turningIndex.labelMaturesAt,
+    forecast.dataQualityScore, forecast.dataStalenessDays,
     model?.model_name ?? null, model?.model_stage ?? null, model?.model_engine ?? null,
     model?.artifact_sha256 ?? null, model?.dataset_snapshot_id ?? null, model?.feature_schema_version ?? null,
     model?.label_version ?? null, model?.registry_version ?? null,
@@ -653,7 +847,57 @@ export function visibleForecastCsv(forecast: RecordedForecast, storeId: string):
     saved?.thresholdAlertLevel ?? null, saved?.alertReasonCode ?? null,
     forecast.targetMetric, spec?.label ?? null, spec?.lightDimension ?? null,
     spec?.unit ?? null, spec?.denominatorLabel ?? null, spec?.window ?? null,
-    spec?.metricValueUnit ?? null,
+    spec?.metricValueUnit ?? null, ...provenanceCells(forecast),
   ])];
   return "\uFEFF" + rows.map(row => row.map(csvCell).join(",")).join("\r\n") + "\r\n";
+}
+
+export type ForecastReportFormat = "json" | "csv" | "pdf";
+
+export async function downloadRecordedForecastReport({
+  issueId, storeId, forecast, format, headers, guard, fetcher = fetch,
+}: {
+  issueId: string; storeId: string; forecast: RecordedForecast; format: ForecastReportFormat;
+  headers: Record<string, string>; guard?: () => Promise<boolean>; fetcher?: typeof fetch;
+}): Promise<{ blob: Blob; filename: string; sha256: string }> {
+  if (!guard || !["json", "csv", "pdf"].includes(format)) {
+    throw new Error("目前登入者未取得已驗證的預測報告匯出權限。");
+  }
+  const current = async () => {
+    try { return await guard(); }
+    catch { return false; }
+  };
+  if (!await current()) throw new Error("登入身分或授權範圍已變更，請重新核對來源。");
+  const query = new URLSearchParams({
+    format,
+    expected_output_id: forecast.forecastOutputId,
+    expected_forecast_version: String(forecast.forecastVersion),
+  });
+  const response = await fetcher(
+    `/api/v1/operator/store-ops/issues/${encodeURIComponent(issueId)}/forecast/report?${query.toString()}`,
+    { method: "GET", cache: "no-store", credentials: "same-origin", headers },
+  );
+  if (!await current()) throw new Error("登入身分或授權範圍已變更，請重新核對來源。");
+  if (!response.ok) throw new Error(`預測報告下載未完成（HTTP ${response.status}）。`);
+  const bytes = await response.arrayBuffer();
+  if (!await current()) throw new Error("登入身分或授權範圍已變更，請重新核對來源。");
+  const sha256 = Array.from(
+    new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)),
+    v => v.toString(16).padStart(2, "0"),
+  ).join("");
+  if (!await current()) throw new Error("登入身分或授權範圍已變更，請重新核對來源。");
+  const expectedMedia = { json: "application/json", csv: "text/csv", pdf: "application/pdf" }[format];
+  const etag = response.headers.get("ETag") ?? "";
+  if (bytes.byteLength < 1
+    || response.headers.get("X-Content-SHA256") !== sha256
+    || !new RegExp(`^"${sha256}:[a-f0-9]{64}"$`).test(etag)
+    || response.headers.get("Content-Type")?.split(";")[0] !== expectedMedia) {
+    throw new Error("預測報告雜湊或格式無法核對。");
+  }
+  const safeStore = storeId.replace(/[^a-zA-Z0-9_.-]/g, "_");
+  return {
+    blob: new Blob([bytes], { type: expectedMedia }),
+    filename: `forecast-${safeStore}-v${forecast.forecastVersion}.${format}`,
+    sha256,
+  };
 }

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import {
@@ -62,7 +62,24 @@ import { useCandidateScoreJobs } from "./network/useCandidateScoreJobs";
 import { CandidateWorkflowFacts } from "./network/CandidateWorkflowFacts";
 import { projectCandidateNativeWorkflow, resolveCandidateReviewTarget } from "./network/candidateNativeWorkflowProjection";
 import { hasNetworkListingsRenderShape, hasNetworkScoringRenderShape, hasCanonicalScoreSession, hasScoreExecutionContext, hasScoreExecutionReceipt, scoreExecutionCommandReceiptMatches, hasVerifiedCurrentScoreAdmission, readId, readObject } from "./network/networkReadValidation";
-import { FindAreasPanel } from "./network/FindAreasPanel";
+import { FindAreasPanel, type PersistedGeocodeCandidateView } from "./network/FindAreasPanel";
+import {
+  CANONICAL_GEOCODE_SEARCH_PATH,
+  adoptGeocodeCandidate,
+  geocodeAdoptionIdentity,
+  newGeocodeAdoptIdempotencyKey,
+  searchAddress,
+  type CandidateAssessment,
+  type GeocodeAuditEvent,
+  type GeocodeCandidate,
+  type GeocodeProvenanceRecord,
+  type GeocoderApiError,
+} from "./network/geocoder";
+import { NetworkMarketIntelligencePanel } from "../../src/features/market-intelligence/NetworkMarketIntelligencePanel";
+import {
+  parseMarketIntelligenceParams,
+  serializeMarketIntelligenceParams,
+} from "../../src/features/market-intelligence/bffClient";
 import type { ListingSearchDialogProps } from "./network/ListingSearchDialog";
 import type { AreaPlanningDraftDialogProps } from "./network/AreaPlanningDraftDialog";
 import { canPerform as canPerformIntake } from "./network/intake/intakePermissions";
@@ -70,6 +87,7 @@ import type { RebalancePanelProps } from "./network/RebalancePanel";
 import { createNetPlanBuilderApi } from "./network/netplanBuilderClient";
 import { createSurveyAssignmentApi, type SurveyTarget } from "./network/surveyAssignmentClient";
 import { createSurveyEvidenceApi } from "./network/surveyEvidenceClient";
+import { createListingHistoryReader } from "./network/listingHistoryClient";
 import { SurveyAssignmentDialog } from "./network/SurveyAssignmentDialog";
 import { parseHeatZoneSelection } from "./network/heatZoneNavigation";
 import {
@@ -718,7 +736,10 @@ export function NetworkFindAreasWorkspace({
   if (navigationLocation.current.key !== navigationLocationKey) {
     navigationLocation.current = { ...navigationLocation.current, key: navigationLocationKey, version: navigationLocation.current.version + 1 };
   }
-  useEffect(() => {
+  // Layout effect: a child's passive effects run before this component's own,
+  // so a passive flag would still read "unmounted" when a mounting child panel
+  // captures its read guard, and that refused read is never reissued.
+  useLayoutEffect(() => {
     navigationLocation.current.mounted = true;
     return () => {
       navigationLocation.current.mounted = false;
@@ -1151,6 +1172,94 @@ export function NetworkFindAreasWorkspace({
   // copy would retain the previous principal's rows for an extra render.
   const localSiteReviews = siteReviewsEffective;
   const localCandidates = candidates;
+
+  // Canonical geocoder adoption state, strictly cleared when tenant/account/role changes.
+  const [geocodeStateContextKey, setGeocodeStateContextKey] = useState(navigationContextKey);
+  const [geocodeSubmitting, setGeocodeSubmitting] = useState(false);
+  const [geocodePersistError, setGeocodePersistError] = useState<GeocoderApiError | null>(null);
+  const [geocodeRejectionReceipt, setGeocodeRejectionReceipt] = useState<GeocodeProvenanceRecord | null>(null);
+  const [selectedFindAreasCandidateId, setSelectedFindAreasCandidateId] = useState<string | null>(null);
+  const geocodeAttemptRef = useRef<{ contextKey: string; fingerprint: string; key: string } | null>(null);
+  // The adoption saved in this context. Its key is cleared on success, so a
+  // repeat confirm would mint a new key and a second candidate; refuse it.
+  const geocodeAdoptedRef = useRef<{ contextKey: string; identity: string } | null>(null);
+  const [geocodeAdoptedIdentity, setGeocodeAdoptedIdentity] = useState<string | null>(null);
+  useEffect(() => {
+    if (geocodeStateContextKey !== navigationContextKey) {
+      setGeocodeStateContextKey(navigationContextKey);
+      setGeocodeSubmitting(false);
+      setGeocodePersistError(null);
+      setGeocodeRejectionReceipt(null);
+      setSelectedFindAreasCandidateId(null);
+      geocodeAttemptRef.current = null;
+      geocodeAdoptedRef.current = null;
+      setGeocodeAdoptedIdentity(null);
+    }
+  }, [geocodeStateContextKey, navigationContextKey]);
+  const geocodeContextChanged = geocodeStateContextKey !== navigationContextKey;
+
+  const persistedGeocodeCandidates = useMemo<PersistedGeocodeCandidateView[]>(() => {
+    return localCandidates.flatMap((item) => {
+      const candidate = item as Candidate & {
+        geocodeVersion?: number;
+        geocodeProvenance?: GeocodeProvenanceRecord;
+      };
+      if (
+        typeof candidate.latitude !== "number"
+        || !Number.isFinite(candidate.latitude)
+        || typeof candidate.longitude !== "number"
+        || !Number.isFinite(candidate.longitude)
+        || !candidate.geocodeProvenance
+        || typeof candidate.geocodeProvenance !== "object"
+      ) {
+        return [];
+      }
+      return [{
+        candidateId: candidate.id,
+        heatZoneId: candidate.heatZoneId,
+        address: candidate.address,
+        latitude: candidate.latitude,
+        longitude: candidate.longitude,
+        version:
+          typeof candidate.geocodeVersion === "number" && Number.isInteger(candidate.geocodeVersion)
+            ? candidate.geocodeVersion
+            : candidate.geocodeProvenance.version || 1,
+        provenance: candidate.geocodeProvenance,
+      }];
+    });
+  }, [localCandidates]);
+
+  const searchParamsString = searchParams.toString();
+  const marketIntelligenceState = useMemo(
+    () => parseMarketIntelligenceParams(new URLSearchParams(searchParamsString)),
+    [searchParamsString],
+  );
+  const marketIntelligenceActive = searchParams.get("panel") === "market-intelligence";
+
+  const switchFindAreasView = useCallback((nextView: "map" | "market-intelligence", extra?: {
+    h3_index?: string | null;
+    heatZoneId?: string | null;
+  }) => {
+    const nextParams = serializeMarketIntelligenceParams(
+      new URLSearchParams(searchParams.toString()),
+      {
+        panel: nextView === "market-intelligence" ? "market-intelligence" : null,
+        ...(extra && "h3_index" in extra ? { h3_index: extra.h3_index ?? null } : {}),
+      },
+    );
+    nextParams.set("ws", "network");
+    if (extra?.heatZoneId) {
+      nextParams.set("heatZone", extra.heatZoneId);
+      nextParams.set("entity", extra.heatZoneId);
+    }
+    const href = buildNetworkTabHref(
+      pathname,
+      0,
+      nextParams,
+      typeof window === "undefined" ? "" : window.location.hash,
+    );
+    router.push(href, { scroll: false });
+  }, [pathname, router, searchParams]);
 
   const effectiveLens = activeLens ?? localLens;
   // An explicit valid request is the original selectedHeatZoneId argument; a
@@ -1721,6 +1830,15 @@ export function NetworkFindAreasWorkspace({
         return;
       }
       if (retry) {
+        // The server confirmed this request's sources were re-released: it can never be
+        // retried. Drop it and stop; the next confirmation submits a new score below.
+        const superseded = context.supersededExecutionRequest;
+        if (!context.activeExecutionRequest && hasScoreExecutionReceipt(superseded)
+          && superseded.candidateSiteId === candidateId && superseded.executionRequestId === retry.executionRequestId) {
+          setScoreExecution(null);
+          setScoreExecutionError("來源已換版，先前失敗的評分工作不能再重試。請確認後再次送出重新評分；已保存報告仍可查閱。");
+          return;
+        }
         const current = context.activeExecutionRequest;
         if (!current || current.executionRequestId !== retry.executionRequestId || current.jobId !== retry.jobId
           || current.status !== retry.status || current.actualVersion !== retry.actualVersion || current.jobVersion !== retry.jobVersion
@@ -1856,6 +1974,33 @@ export function NetworkFindAreasWorkspace({
     await postScoringAction("compare", { candidateIds: next }, candidateId, `r4-006-compare-${candidateId}`);
   }
 
+  // Compare shows the canonical compare set. A Market Intelligence or receipt
+  // hand-off, a refresh, or a deep link names its candidates in `site_ids`;
+  // apply them once per context through the same compare selection write.
+  const compareSiteIdsKey = activeTab === 4 ? marketIntelligenceState.siteIds.join(",") : "";
+  const compareSelectionSyncRef = useRef<string | null>(null);
+  // A retained snapshot of the previous account proves nothing about this one.
+  const currentCompareSetKey = scoringNavigationGeneration === navigationContext.current.generation
+    ? scoringSnapshot?.compareSet?.join(",") ?? null : null;
+  const compareSelectionDiffers = Boolean(compareSiteIdsKey)
+    && currentCompareSetKey !== null && currentCompareSetKey !== compareSiteIdsKey;
+  // Only the server's answer for the signed-in principal allows the write; the
+  // URL keeps its candidates either way.
+  const canExecuteScoring = scoringSnapshot?.commandPermissions?.execute === true;
+  useEffect(() => {
+    if (!compareSelectionDiffers || !canExecuteScoring) return;
+    const attempt = `${navigationContextKey}|${compareSiteIdsKey}`;
+    if (compareSelectionSyncRef.current === attempt) return;
+    compareSelectionSyncRef.current = attempt;
+    void postScoringAction(
+      "compare",
+      { candidateIds: compareSiteIdsKey.split(",") },
+      null,
+      `r4-006-compare-set-${compareSiteIdsKey}`,
+    );
+    // postScoringAction is a render-scoped helper; the keys above decide when to run.
+  }, [canExecuteScoring, compareSelectionDiffers, compareSiteIdsKey, navigationContextKey]);
+
   async function reloadRebalanceSnapshot() {
     const generation = navigationContext.current.generation;
     const read = await fetchNetworkRebalanceSnapshot(activeRoleId, snapshotReadGuard(), fetchImpl);
@@ -1886,6 +2031,17 @@ export function NetworkFindAreasWorkspace({
       if (current() && !fixturesAllowed) setSurveyRequest({ target, targetName, api, tab });
     } };
   }, [NETWORK_OPERATOR_HEADERS, navigationContextKey, navigationLocationKey, fixturesAllowed]);
+
+  // Rebuilt with every accepted Network snapshot, so a refresh, decision or
+  // permission change re-reads the selected listing instead of keeping its photos.
+  const listingHistoryReader = useMemo(() => {
+    if (networkSnapshot?.source !== "api") return null;
+    const context = navigationContext.current;
+    const locationVersion = navigationLocation.current.version;
+    return createListingHistoryReader(NETWORK_OPERATOR_HEADERS, () =>
+      context === navigationContext.current && locationVersion === navigationLocation.current.version
+        && navigationLocation.current.mounted ? snapshotReadGuard() : async () => false, fetchImpl);
+  }, [NETWORK_OPERATOR_HEADERS, navigationContextKey, navigationLocationKey, networkSnapshot, fetchImpl]);
 
   const netPlanBuilderApi = useMemo(() => {
     const context = navigationContext.current;
@@ -2143,9 +2299,9 @@ export function NetworkFindAreasWorkspace({
     const generation = navigationContext.current.generation;
     const sequence = ++networkReadSequence.current;
     const read = await fetchNetworkSnapshot(effectiveSelectedId, effectiveLens, activeRoleId, snapshotReadGuard(), fetchImpl);
-    if ("superseded" in read) return;
+    if ("superseded" in read) return false;
     if (!navigationLocation.current.mounted || sequence !== networkReadSequence.current
-      || navigationContextKey !== navigationContext.current.key || generation !== navigationContext.current.generation) return;
+      || navigationContextKey !== navigationContext.current.key || generation !== navigationContext.current.generation) return false;
     setNetworkNavigationGeneration(generation);
     if (read.ok) {
       const inspection = inspectNetworkListingsSnapshot(read.snapshot);
@@ -2154,12 +2310,120 @@ export function NetworkFindAreasWorkspace({
       setNetworkLoadState(inspection);
       setNetworkApiError(null);
       setNetworkLoadFailure(null);
+      return true;
     } else {
       setNetworkSnapshot(null);
       setNetworkLoadFailure(read.failure);
       setNetworkLoadState("error");
+      return false;
     }
   }
+
+  const handleGeocoderSearch = useCallback<typeof searchAddress>(
+    (query, deps) => searchAddress(query, {
+      ...deps,
+      endpointUrl: CANONICAL_GEOCODE_SEARCH_PATH,
+      fetchImpl,
+      headers: { ...NETWORK_OPERATOR_HEADERS, ...(deps?.headers ?? {}) },
+      heatZoneId: selectedZone?.id ?? (effectiveSelectedId || null),
+    }),
+    [NETWORK_OPERATOR_HEADERS, effectiveSelectedId, fetchImpl, selectedZone?.id],
+  );
+
+  const persistGeocodeAudit = useCallback(async (audit: GeocodeAuditEvent) => {
+    const capturedContextKey = navigationContext.current.key;
+    const heatZoneId = selectedZone?.id ?? (effectiveSelectedId || null);
+    const adoptionIdentity = audit.selected
+      ? geocodeAdoptionIdentity({ ...audit.selected, addressRaw: audit.addressRaw })
+      : null;
+    if (
+      adoptionIdentity
+      && geocodeAdoptedRef.current?.contextKey === capturedContextKey
+      && geocodeAdoptedRef.current.identity === adoptionIdentity
+    ) return;
+    const fingerprint = JSON.stringify([
+      audit.action,
+      audit.addressRaw,
+      audit.candidateId,
+      audit.selected,
+      audit.flags,
+      audit.requirement,
+      audit.reviewReason,
+      audit.reviewAcknowledged,
+      heatZoneId,
+    ]);
+    let idempotencyKey: string;
+    if (
+      geocodeAttemptRef.current
+      && geocodeAttemptRef.current.contextKey === capturedContextKey
+      && geocodeAttemptRef.current.fingerprint === fingerprint
+    ) {
+      idempotencyKey = geocodeAttemptRef.current.key;
+    } else {
+      idempotencyKey = newGeocodeAdoptIdempotencyKey(heatZoneId ?? audit.action);
+      geocodeAttemptRef.current = { contextKey: capturedContextKey, fingerprint, key: idempotencyKey };
+    }
+
+    setGeocodeSubmitting(true);
+    setGeocodePersistError(null);
+    const result = await adoptGeocodeCandidate(
+      { audit, heatZoneId, idempotencyKey },
+      { fetchImpl, headers: NETWORK_OPERATOR_HEADERS, sessionGuard: snapshotReadGuard(false) },
+    );
+    if (!navigationLocation.current.mounted || capturedContextKey !== navigationContext.current.key) return;
+    if ("superseded" in result) {
+      setGeocodeSubmitting(false);
+      return;
+    }
+    if (!result.ok) {
+      setGeocodePersistError(result.error);
+      setGeocodeSubmitting(false);
+      return;
+    }
+
+    geocodeAttemptRef.current = null;
+    if (adoptionIdentity && result.value.status === "adopted") {
+      geocodeAdoptedRef.current = { contextKey: capturedContextKey, identity: adoptionIdentity };
+      setGeocodeAdoptedIdentity(adoptionIdentity);
+    }
+    if (result.value.status === "rejected") {
+      setGeocodeRejectionReceipt(result.value.geocodeReceipt);
+      setGeocodeSubmitting(false);
+      return;
+    }
+
+    setGeocodeRejectionReceipt(null);
+    const refreshed = await reloadNetworkSnapshot();
+    if (!navigationLocation.current.mounted || capturedContextKey !== navigationContext.current.key) return;
+    if (!refreshed) {
+      setGeocodePersistError({
+        status: 0,
+        code: "ODP-GEOCODER-READBACK-FAILED",
+        summary: "座標已送出保存，但重新讀回最新候選點失敗。",
+        nextAction: "請重新整理頁面確認已保存的座標與來源。",
+        correlationId: result.value.correlationId || audit.correlationId || null,
+        occurredAt: new Date().toISOString(),
+        retryable: true,
+      });
+    }
+    setGeocodeSubmitting(false);
+  }, [NETWORK_OPERATOR_HEADERS, effectiveSelectedId, fetchImpl, selectedZone?.id, snapshotReadGuard]);
+
+  const handleAdoptGeocode = useCallback((selection: {
+    candidate: GeocodeCandidate;
+    assessment: CandidateAssessment;
+    audit: GeocodeAuditEvent;
+  }) => {
+    void persistGeocodeAudit(selection.audit);
+  }, [persistGeocodeAudit]);
+
+  const handleRejectGeocode = useCallback((audit: GeocodeAuditEvent) => {
+    void persistGeocodeAudit(audit);
+  }, [persistGeocodeAudit]);
+
+  const handleCancelGeocodeSelection = useCallback(() => {
+    setGeocodePersistError(null);
+  }, []);
 
   const navigationByListing = new Map((networkSnapshot?.listings ?? []).map((listing) => [
     listing.id,
@@ -2633,6 +2897,7 @@ export function NetworkFindAreasWorkspace({
       activeRoleId={activeRoleId}
       busyListingId={busyListingId}
       canonicalIntakeReadContext={nativeCommandContext ?? undefined}
+      historyReader={listingHistoryReader}
       intakeKind={parseUrlState(searchParams).intakeKind}
       intakeDetailOpen={intakeDetailOpen}
       listings={listingsEffective}
@@ -2719,7 +2984,7 @@ export function NetworkFindAreasWorkspace({
     <section className={styles.workspace} data-screen-label="Network 展店與店網" data-testid="network-find-areas-workspace">
       {/* Package 10 S05: one row — title, flow summary, four truthful KPI chips. */}
       <header className={styles.header} data-testid="network-header">
-        <h2>展店與店網</h2>
+        <h1>展店與店網</h1>
         <p className={styles.headerSummary}>找區域 → 物件收件 → 候選點 → SiteScore → 比較 → 審核；低效門市另走重配</p>
         {isFixtureFallback ? (
           <span className={styles.fixtureChip} title="API unavailable — showing bundled fixture data">
@@ -2749,12 +3014,15 @@ export function NetworkFindAreasWorkspace({
         tabCounts={tabCounts}
         tabs={networkTabs}
       >
+        {/* Panels start at h3; name the active tab so the page never skips from h1. */}
+        <h2 className={styles.srOnly}>{networkTabs[activeTab].split(" / ")[0]}</h2>
         {!useFixtureWorkflow && <CandidateWorkflowFacts read={workflowProjection.candidateId ? nativeWorkflow?.[workflowProjection.candidateId] : undefined} />}
         {activeTabGateState ? (
           <>
             <OperatorDataUnavailableGate
               detail={activeTabGateDetail}
               failure={activeTabGateFailure}
+              headingLevel={3}
               onRetry={() => window.location.reload()}
               status={activeTabGateState}
             />
@@ -2805,10 +3073,18 @@ export function NetworkFindAreasWorkspace({
             selectionError={workflowSelectionError}
           />
         ) : activeTab === 4 ? (
-          <ComparePanel
-            compare={scoringSnapshot?.compare ?? null}
-            fallback={fixturesAllowed ? viewModel.compare : { columns: [], metrics: [] }}
-          />
+          <>
+            {compareSelectionDiffers && !canExecuteScoring ? (
+              <div className={styles.emptyState} data-testid="network-compare-read-only" role="status">
+                唯讀：目前帳號沒有評分執行權限，連結指定的候選點（{compareSiteIdsKey.split(",").join("、")}）未套用到比較清單。
+                下方為已保存的比較結果；連結內容已保留，可交由具權限的同仁開啟。
+              </div>
+            ) : null}
+            <ComparePanel
+              compare={scoringSnapshot?.compare ?? null}
+              fallback={fixturesAllowed ? viewModel.compare : { columns: [], metrics: [] }}
+            />
+          </>
         ) : activeTab === 5 ? (
           <ReviewPanel
             key={reviewIntentEpoch}
@@ -2863,12 +3139,14 @@ export function NetworkFindAreasWorkspace({
         ) : findAreasTargetGate ? (
           <OperatorDataUnavailableGate
             failure={findAreasTargetGate.failure}
+            headingLevel={3}
             loadingDetail={findAreasTargetGate.loadingDetail}
             onRetry={findAreasTargetGate.retry ? () => window.location.reload() : undefined}
             status={findAreasTargetGate.status}
           />
         ) : (
           <FindAreasPanel
+            activeFindAreasView={marketIntelligenceActive ? "market-intelligence" : "map"}
             activeRoleId={activeRoleId}
             canAddListing={canAddListingFromSelectedZone}
             fixturesAllowed={fixturesAllowed}
@@ -2879,6 +3157,72 @@ export function NetworkFindAreasWorkspace({
             heatZones={heatZones}
             listings={listingsEffective}
             candidates={localCandidates}
+            geocoderConfigured
+            geocoderSearchImpl={handleGeocoderSearch}
+            geocodePersistError={geocodeContextChanged ? null : geocodePersistError}
+            geocodeSubmitting={geocodeContextChanged ? false : geocodeSubmitting}
+            geocodeAdoptedIdentity={geocodeContextChanged ? null : geocodeAdoptedIdentity}
+            persistedGeocodeCandidates={persistedGeocodeCandidates}
+            persistedRejectionReceipt={geocodeContextChanged ? null : geocodeRejectionReceipt}
+            selectedCandidateId={
+              workflowCandidateId
+              ?? (geocodeContextChanged ? null : selectedFindAreasCandidateId)
+              ?? marketIntelligenceState.siteId
+              ?? null
+            }
+            onAdoptGeocode={handleAdoptGeocode}
+            onRejectGeocode={handleRejectGeocode}
+            onCancelGeocodeSelection={handleCancelGeocodeSelection}
+            onSelectCandidate={(candidateId) => {
+              setSelectedFindAreasCandidateId(candidateId);
+              changeActiveTab(0, { site_id: candidateId });
+            }}
+            onOpenCandidateWorkflow={(candidateId, targetTab) => changeActiveTab(
+              targetTab === "compare" ? 4 : 2,
+              {
+                [CANDIDATE_SELECTION_PARAM]: candidateId,
+                site_id: candidateId,
+                // Add to the canonical compare set rather than to a Market-only list.
+                ...(targetTab === "compare" ? { site_ids: Array.from(new Set([...(scoringSnapshot?.compareSet ?? []), candidateId])).join(",") } : {}),
+              },
+            )}
+            onChangeFindAreasView={(nextView) => switchFindAreasView(nextView)}
+            marketIntelligenceSlot={
+              activeTab === 0 && marketIntelligenceActive && allowedTabIndices.includes(0) ? (
+                <NetworkMarketIntelligencePanel
+                  activeRoleId={activeRoleId}
+                  candidates={localCandidates}
+                  contextKey={navigationContextKey}
+                  createReadGuard={() => snapshotReadGuard(false)}
+                  fetchImpl={fetchImpl}
+                  filters={marketIntelligenceState.filters}
+                  heatZones={heatZones}
+                  onOpenCandidate={(candidateId) => changeActiveTab(2, {
+                    [CANDIDATE_SELECTION_PARAM]: candidateId,
+                    site_id: candidateId,
+                  })}
+                  onOpenCompare={(candidateIds) => changeActiveTab(4, {
+                    site_ids: candidateIds.join(","),
+                    ...(candidateIds[0] ? { [CANDIDATE_SELECTION_PARAM]: candidateIds[0] } : {}),
+                  })}
+                  onSelectZone={(zoneOrH3) => {
+                    const matched = heatZones.find(
+                      (z) => z.id === zoneOrH3 || z.recordedMap?.h3 === zoneOrH3,
+                    );
+                    if (matched) setLocalSelectedId(matched.id);
+                    switchFindAreasView("map", {
+                      h3_index: matched?.recordedMap?.h3 ?? zoneOrH3,
+                      heatZoneId: matched?.id ?? null,
+                    });
+                  }}
+                  onSwitchToMap={() => switchFindAreasView("map")}
+                  selectedCandidateId={workflowCandidateId}
+                  selectedZoneId={selectedZone?.id ?? null}
+                  siteId={marketIntelligenceState.siteId}
+                  siteIds={marketIntelligenceState.siteIds}
+                />
+              ) : null
+            }
             onSelectZone={selectHeatZone}
             onOpenSurvey={fixturesAllowed ? undefined : (id) => {
               if (selectedZone?.id === id) surveyBinding.open({ kind: "HEAT_ZONE", id }, selectedZone.label, activeTab);

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Protocol, runtime_checkable
@@ -20,6 +21,11 @@ from .contracts import (
 )
 
 _IDENTIFIER = re.compile(r"^[a-z_][a-z0-9_]*$")
+
+# Ceiling for one model's inventory statistics statement. The whole healthy Dev
+# inventory took 131 seconds, so a single statement beyond this is not healthy.
+INVENTORY_STATEMENT_TIMEOUT_MS = 180_000
+_QUERY_CANCELED = "57014"
 
 
 class ModelReadyDataError(RuntimeError):
@@ -54,9 +60,13 @@ class ModelReadyInventory:
     ineligible_row_count: int | None = None
     unknown_eligibility_row_count: int | None = None
     eligible_unlabeled_row_count: int | None = None
+    # Labeled eligible rows whose data_quality_score and confidence were both
+    # measured (a measured 0 counts). Snapshot admission refuses every other row.
+    quality_measured_row_count: int | None = None
 
     @property
-    def ready(self) -> bool:
+    def loadable(self) -> bool:
+        """The relation can be read; unmeasured rows still load as unknown."""
         return (
             self.contract_registry_exists
             and self.contract_trainable
@@ -65,6 +75,10 @@ class ModelReadyInventory:
             and self.eligible_row_count > 0
             and self.labeled_row_count > 0
         )
+
+    @property
+    def ready(self) -> bool:
+        return self.loadable and bool(self.quality_measured_row_count)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -90,6 +104,7 @@ class ModelReadyInventory:
             "ineligible_row_count": self.ineligible_row_count,
             "unknown_eligibility_row_count": self.unknown_eligibility_row_count,
             "eligible_unlabeled_row_count": self.eligible_unlabeled_row_count,
+            "quality_measured_row_count": self.quality_measured_row_count,
             "ready": self.ready,
         }
 
@@ -119,6 +134,13 @@ class QueryClient(Protocol):
 
 
 @runtime_checkable
+class TransactionalQueryClient(QueryClient, Protocol):
+    """A client that can bind several statements to one database transaction."""
+
+    def transaction(self) -> AbstractContextManager[Any]: ...
+
+
+@runtime_checkable
 class ModelReadySource(Protocol):
     def inventory(self, spec: ModelSpec) -> ModelReadyInventory: ...
 
@@ -126,8 +148,16 @@ class ModelReadySource(Protocol):
 
 
 class PostgresModelReadySource:
-    def __init__(self, client: QueryClient) -> None:
+    def __init__(
+        self,
+        client: QueryClient,
+        *,
+        inventory_timeout_ms: int = INVENTORY_STATEMENT_TIMEOUT_MS,
+    ) -> None:
+        if inventory_timeout_ms <= 0:  # PostgreSQL reads 0 as "no limit".
+            raise ModelTrainingConfigurationError("inventory_timeout_ms must be positive")
         self.client = client
+        self.inventory_timeout_ms = inventory_timeout_ms
 
     @classmethod
     def from_database_url(cls, database_url: str) -> PostgresModelReadySource:
@@ -238,11 +268,14 @@ class PostgresModelReadySource:
             else "NULL::text AS tenant_id"
         )
         stats = (
-            self.client.query_one(
+            self._query_inventory_stats(
+                spec,
                 f"WITH scoped AS MATERIALIZED ("
                 f"SELECT {spec.temporal_column} AS observed_at, {tenant_projection}, "
                 f"entity_id, source_snapshot_ids, is_training_eligible, "
-                f"{spec.label_column} IS NOT NULL AS has_label "
+                f"{spec.label_column} IS NOT NULL AS has_label, "
+                f"data_quality_score IS NOT NULL AND confidence IS NOT NULL "
+                f"AS has_quality "
                 f"FROM {spec.relation} "
                 f"WHERE view_name = ? AND view_version = ?"
                 f"), scoped_stats AS ("
@@ -251,7 +284,9 @@ class PostgresModelReadySource:
                 f"count(*) FILTER (WHERE is_training_eligible IS FALSE) AS ineligible_count, "
                 f"count(*) FILTER (WHERE is_training_eligible IS NULL) AS unknown_eligibility_count, "
                 f"count(*) FILTER (WHERE is_training_eligible IS TRUE AND NOT has_label) "
-                f"AS eligible_unlabeled_count FROM scoped"
+                f"AS eligible_unlabeled_count, "
+                f"count(*) FILTER (WHERE is_training_eligible IS TRUE AND has_label "
+                f"AND has_quality) AS quality_measured_count FROM scoped"
                 f"), eligible AS ("
                 f"SELECT observed_at, tenant_id, source_snapshot_ids, ntile(5) OVER ("
                 f"ORDER BY observed_at, entity_id) AS temporal_fifth "
@@ -273,18 +308,26 @@ class PostgresModelReadySource:
             )
             or {}
         )
+        labeled_count = int(stats.get("labeled_count") or 0)
+        quality_measured_count = (
+            int(stats["quality_measured_count"]) if "quality_measured_count" in stats else None
+        )
         return ModelReadyInventory(
             model_key=spec.key,
             relation=spec.relation,
             contract_registry_exists=True,
             contract_version=contract_version,
             contract_trainable=True,
-            blocked_reason=None,
+            blocked_reason=(
+                "MODEL_READY_QUALITY_UNMEASURED"
+                if labeled_count and quality_measured_count == 0
+                else None
+            ),
             relation_exists=True,
             available_columns=columns,
             missing_columns=(),
             eligible_row_count=int(stats.get("eligible_count") or 0),
-            labeled_row_count=int(stats.get("labeled_count") or 0),
+            labeled_row_count=labeled_count,
             temporal_min=_text_timestamp(stats.get("temporal_min")),
             temporal_max=_text_timestamp(stats.get("temporal_max")),
             train_row_count=int(stats.get("train_count") or 0),
@@ -300,11 +343,55 @@ class PostgresModelReadySource:
             eligible_unlabeled_row_count=(
                 int(stats["eligible_unlabeled_count"]) if "eligible_unlabeled_count" in stats else None
             ),
+            quality_measured_row_count=quality_measured_count,
+        )
+
+    def _query_inventory_stats(
+        self,
+        spec: ModelSpec,
+        sql: str,
+        params: tuple[Any, ...],
+    ) -> dict[str, Any] | None:
+        """Run the statistics statement under a transaction-local time limit.
+
+        Every PostgreSQL client is transactional; only in-memory stand-ins, which
+        have no server-side statement to cancel, take the direct path.
+        """
+        client = self.client
+        if not isinstance(client, TransactionalQueryClient):
+            return client.query_one(sql, params)
+        try:
+            with client.transaction():
+                row = client.query_one(
+                    "SELECT setting FROM pg_settings WHERE name = 'statement_timeout'"
+                )
+                if row is None:
+                    raise ModelReadyDataError(f"{spec.key}: statement_timeout is unreadable")
+                previous = int(row["setting"])
+                # A stricter limit already set by the caller stays in force.
+                limit = min(previous or self.inventory_timeout_ms, self.inventory_timeout_ms)
+                self._set_statement_timeout(limit)
+                stats = client.query_one(sql, params)
+                # This may be nested in a caller's transaction, where a local
+                # setting would outlive this block. Failures roll it back.
+                self._set_statement_timeout(previous)
+                return stats
+        except Exception as exc:
+            if getattr(exc, "sqlstate", None) != _QUERY_CANCELED:
+                raise
+            raise ModelReadyDataError(
+                f"{spec.key}: MODEL_READY_INVENTORY_TIMEOUT; the {spec.relation} inventory "
+                f"was cancelled (ceiling {self.inventory_timeout_ms} ms) and no counts are known"
+            ) from exc
+
+    def _set_statement_timeout(self, milliseconds: int) -> None:
+        self.client.query_one(
+            "SELECT set_config('statement_timeout', ?, true)", (str(milliseconds),)
         )
 
     def load(self, spec: ModelSpec, bounds: DataBounds) -> LoadedModelReadyRows:
         inventory = self.inventory(spec)
-        if not inventory.ready:
+        if not inventory.loadable:
             missing = ", ".join(inventory.missing_columns) or "eligible labeled rows"
             reason = inventory.blocked_reason or f"missing {missing}"
             raise ModelReadyDataError(
@@ -553,6 +640,17 @@ class GcsArtifactStore:
     ) -> list[ArtifactRecord]:
         return [record for record in self.list_artifacts(model_name) if record.version == version]
 
+    def restore_artifact(self, artifact_id: str, record: ArtifactRecord | None) -> None:
+        if record is None:
+            self._records.pop(artifact_id, None)
+            return
+        if (
+            record.artifact_id != artifact_id
+            or not self.verify_uri(record.uri, record.content_digest)
+        ):
+            raise ValueError(f"artifact {artifact_id!r} cannot be restored to {record.uri!r}")
+        self._records[artifact_id] = record
+
     def verify(self, artifact_id: str) -> bool:
         record = self.get_artifact(artifact_id)
         if record is None:
@@ -640,6 +738,7 @@ def _blob_to_object(bucket: str, key: str, blob: Any) -> GcsObject:
 
 
 __all__ = [
+    "INVENTORY_STATEMENT_TIMEOUT_MS",
     "GcsArtifactStore",
     "GcsObject",
     "GcsTransport",

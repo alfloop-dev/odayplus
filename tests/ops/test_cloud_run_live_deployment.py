@@ -6,7 +6,10 @@ import inspect
 import json
 import os
 import re
+import shutil
+import signal
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -2852,9 +2855,15 @@ def test_deploy_script_preflights_before_build_and_uses_secret_references() -> N
     web_cut = text.index('promote_service_traffic "${WEB_SERVICE}"')
     committed = text.index("DEPLOYMENT_COMMITTED=true")
     assert migration_gate < candidate_smoke < api_cut < web_cut < committed
-    assert text.index('pause_scheduler_trigger "${SCHEDULER_SCHEDULE_NAME}"') < text.index(
-        'execute_job "scheduler" "${SCHEDULER_CANDIDATE_JOB}"'
-    )
+    # One pause per trigger, after the rollback trap is armed and before the
+    # migration gate (DEV-FIX-3FB6A5909C6DFD6D).
+    armed = text.index("\nROLLBACK_ARMED=true\n")
+    scheduler_armed = text.index("\nSCHEDULER_ROLLBACK_ARMED=true\n")
+    for name in ("SCHEDULER", "WORKER"):
+        pause = f'pause_scheduler_trigger "${{{name}_SCHEDULE_NAME}}"'
+        assert text.count(pause) == 1
+        assert armed < scheduler_armed < text.index(pause) < text.index("\nwait_for_trigger_jobs_idle ")
+    assert text.index("\nwait_for_trigger_jobs_idle ") < migration_gate
     assert text.index('--output "${LIVE_E2E_REPORT}"') < text.index(
         'resume_scheduler_trigger "${SCHEDULER_SCHEDULE_NAME}"'
     ) < committed
@@ -3410,6 +3419,65 @@ gcloud() {
   ODP_TEST_GCLOUD_PURPOSE="${FUNCNAME[*]}" "$ODP_TEST_GCLOUD_BIN" "$@"
 }
 '''
+
+
+# Runs the fake gcloud but stops it while the file it is saving is open and still
+# empty. Arguments: a file to create at that point, a file to wait for, the command.
+_HELD_WRITE_RUNNER = r'''
+import runpy, sys, time
+from pathlib import Path
+opened, finish = Path(sys.argv[1]), Path(sys.argv[2])
+def held_write_text(self, text, *args, **kwargs):
+    with self.open("w") as stream:
+        opened.touch()
+        while not finish.exists():
+            time.sleep(0.01)
+        return stream.write(text)
+Path.write_text = held_write_text
+sys.argv = sys.argv[3:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+'''
+
+
+def test_fake_gcloud_never_shows_another_process_a_half_saved_state(tmp_path: Path) -> None:
+    """A killed release leaves a gcloud that saves while the closing step reads."""
+    snapshot = tmp_path / "scheduler.json"
+    snapshot.write_text(json.dumps(
+        {"name": "projects/p/locations/r/jobs/worker-trigger", "state": "ENABLED"}
+    ))
+    cloud_env, state_path, _ = _scheduler_restore_spy(tmp_path, snapshot)
+    env = {**os.environ, **cloud_env}
+    gcloud = cloud_env["ODP_TEST_GCLOUD_BIN"]
+    before = state_path.read_text()
+    opened, finish = tmp_path / "opened", tmp_path / "finish"
+
+    def described() -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [gcloud, "scheduler", "jobs", "describe", "worker-trigger"],
+            env=env, check=False, capture_output=True, text=True,
+        )
+
+    writer = subprocess.Popen(
+        [sys.executable, "-c", _HELD_WRITE_RUNNER, str(opened), str(finish),
+         gcloud, "scheduler", "jobs", "pause", "worker-trigger"], env=env,
+    )
+    try:
+        while not opened.exists():
+            assert writer.poll() is None, "the fake gcloud ended without a held save"
+            time.sleep(0.01)
+        during, during_text = described(), state_path.read_text()
+    finally:
+        finish.touch()
+        status = writer.wait(timeout=60)
+
+    assert during.returncode == 0, during.stderr
+    assert json.loads(during.stdout)["state"] == "ENABLED"
+    assert during_text == before
+    assert status == 0
+    after = described()
+    assert after.returncode == 0, after.stderr
+    assert json.loads(after.stdout)["state"] == "PAUSED"
+    assert list(tmp_path.glob(f"{state_path.name}*")) == [state_path]
 
 
 def test_scheduler_trigger_restore_uses_recorded_target_and_schedule(
@@ -6415,6 +6483,133 @@ def test_resolve_latest_execution_cli_prints_name_and_exits_nonzero_when_unprova
 def _extract_shell_function(text: str, name: str) -> str:
     start = text.index(f"{name}() {{")
     return text[start : text.index("\n}\n", start) + len("\n}\n")]
+
+
+_COUNTS_JOB = "oday-migration-r-dda726155a39"
+_COUNTS_RECEIPT = {
+    "schema_version": 1,
+    "receipt_kind": "acceptance_prerequisite_counts",
+    "status": "counted",
+    "release_sha": EXPECTED_SHA,
+    "environment": "dev",
+    "counts": {"active_platform_admins": {"status": "counted", "by_tenant": {"d4fe5181": 0, "e34f2117": 1}}},
+}
+
+
+def _run_acceptance_counts_readback(
+    tmp_path: Path, responses: list[object], *, deploy_env: str = "dev", execution: bool = True,
+) -> tuple[subprocess.CompletedProcess[str], dict[str, object] | None, list[str], int]:
+    """Run the deploy script's own call line; return result, report, log reads and waits."""
+    text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    [call] = re.findall(r"^capture_acceptance_prerequisite_counts \|\| .*$", text, flags=re.MULTILINE)
+    reports = tmp_path / "jobs"
+    reports.mkdir()
+    if execution:
+        (reports / "migration-execution.json").write_text(
+            json.dumps({"metadata": {"name": f"{_COUNTS_JOB}-ndb4l"}}), encoding="utf-8"
+        )
+    for number, response in enumerate(responses, start=1):
+        body = response if isinstance(response, str) else json.dumps(response)
+        (tmp_path / f"response-{number}").write_text(body, encoding="utf-8")
+    calls, sleeps = tmp_path / "calls", tmp_path / "sleeps"
+    calls.touch()
+    sleeps.touch()
+    harness = tmp_path / "harness.sh"
+    harness.write_text(
+        "set -euo pipefail\n"
+        f'ODP_DEPLOY_ENV="{deploy_env}" JOB_REPORT_DIR="{reports}" ODAY_RELEASE_SHA="{EXPECTED_SHA}"\n'
+        f'MIGRATION_CANDIDATE_JOB="{_COUNTS_JOB}" GCP_REGION="asia-east1" GCP_PROJECT="oday-plus"\n'
+        f'run_locked_python() {{ "{sys.executable}" "$@"; }}\n'
+        f'sleep() {{ echo "$1" >>"{sleeps}"; }}\n'
+        "gcloud() {\n"
+        f'  printf "%s\\n" "$*" >>"{calls}"\n'
+        f'  cat "{tmp_path}/response-$(wc -l <"{calls}")"\n'
+        "}\n"
+        + _extract_shell_function(text, "read_job_execution_logs")
+        + _extract_shell_function(text, "capture_acceptance_prerequisite_counts")
+        + f"{call}\necho DEPLOYMENT_CONTINUES\n",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        ["/bin/bash", str(harness)], cwd=ROOT, check=False, capture_output=True, text=True
+    )
+    report = reports / "acceptance-prerequisite-counts.json"
+    # The raw log dump must not stay beside the reports.
+    assert not (reports / "acceptance-prerequisite-logs.json").exists()
+    return (
+        result,
+        json.loads(report.read_text(encoding="utf-8")) if report.exists() else None,
+        calls.read_text(encoding="utf-8").splitlines(),
+        len(sleeps.read_text(encoding="utf-8").splitlines()),
+    )
+
+
+def test_acceptance_counts_are_read_back_from_the_exact_migration_execution(tmp_path: Path) -> None:
+    # Cloud Logging returns doubles, and the migration receipt beside this one.
+    logged = json.loads(json.dumps(_COUNTS_RECEIPT).replace(": 0,", ": 0.0,").replace(": 1}", ": 1.0}"))
+    migration = {"jsonPayload": {"receipt_kind": "migration", "status": "succeeded"}}
+    result, report, calls, sleeps = _run_acceptance_counts_readback(
+        tmp_path, [[migration, {"textPayload": "ordinary output"}], [{"jsonPayload": logged}, migration]]
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert report == _COUNTS_RECEIPT
+    # The deployment log carries it too: the uploaded artifact does not.
+    assert json.dumps(_COUNTS_RECEIPT, sort_keys=True) in result.stdout
+    assert "DEPLOYMENT_CONTINUES" in result.stdout
+    assert (len(calls), sleeps) == (2, 1)
+    for call in calls:
+        assert f'resource.labels.job_name="{_COUNTS_JOB}"' in call
+        assert f'execution_name"="{_COUNTS_JOB}-ndb4l"' in call
+
+
+def test_acceptance_counts_accept_a_receipt_logged_as_text(tmp_path: Path) -> None:
+    result, report, _calls, _sleeps = _run_acceptance_counts_readback(
+        tmp_path, [[{"textPayload": json.dumps(_COUNTS_RECEIPT)}]]
+    )
+    assert result.returncode == 0, result.stderr
+    assert report == _COUNTS_RECEIPT
+
+
+@pytest.mark.parametrize(
+    ("responses", "execution", "reason", "reads"),
+    [
+        ([[]] * 6, True, "receipt_not_visible", 6),
+        ([], True, "log_read_failed", 1),
+        (["not json"], True, "receipt_rejected", 1),
+        ([{"unexpected": "object"}], True, "receipt_rejected", 1),
+        ([[{"jsonPayload": _COUNTS_RECEIPT}] * 2], True, "receipt_rejected", 1),
+        ([[{"jsonPayload": {**_COUNTS_RECEIPT, "release_sha": "0" * 40}}]], True, "receipt_rejected", 1),
+        ([[{"jsonPayload": {**_COUNTS_RECEIPT, "environment": "staging"}}]], True, "receipt_rejected", 1),
+        ([], False, "execution_unreadable", 0),
+    ],
+    ids=["never-visible", "read-fails", "not-json", "not-a-list", "duplicate", "other-release",
+         "other-environment", "no-execution"],
+)
+def test_acceptance_counts_readback_failure_is_unknown_and_the_deployment_continues(
+    tmp_path: Path, responses: list[object], execution: bool, reason: str, reads: int
+) -> None:
+    result, report, calls, _sleeps = _run_acceptance_counts_readback(
+        tmp_path, responses, execution=execution
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "DEPLOYMENT_CONTINUES" in result.stdout
+    assert len(calls) == reads
+    assert report == {
+        "schema_version": 1, "receipt_kind": "acceptance_prerequisite_counts", "status": "unknown",
+        "release_sha": EXPECTED_SHA, "readback_error": reason,
+    }
+
+
+@pytest.mark.parametrize("deploy_env", ["staging", "production"])
+def test_acceptance_counts_are_not_read_back_outside_dev(tmp_path: Path, deploy_env: str) -> None:
+    result, report, calls, _sleeps = _run_acceptance_counts_readback(tmp_path, [], deploy_env=deploy_env)
+
+    assert result.returncode == 0, result.stderr
+    assert "DEPLOYMENT_CONTINUES" in result.stdout
+    assert report is None
+    assert calls == []
 
 
 def _run_capture_latest_execution(
@@ -10643,3 +10838,1214 @@ def test_non_production_deploy_projects_no_expected_database(tmp_path: Path) -> 
     assert len(api_env) == 1
     assert "ODAY_EXPECTED_DATABASE" not in api_env[0]
     assert "ODAY_EXPECTED_DB_USER" not in api_env[0]
+
+
+# --------------------------------------------------------------------------
+# Published data product binding (ODP-EMGI-DATA-PLATFORM-TRANSPORT-261221)
+#
+# The API reads the data platform's publication store from
+# ODAY_PUBLISHED_PRODUCTS_ROOT. The release entrypoint has to carry that value
+# to the API and mount the store there read-only, or the deployed API stays at
+# MARKET_INTELLIGENCE_PRODUCTION_BINDING_REQUIRED however the platform publishes.
+# --------------------------------------------------------------------------
+
+_PUBLISHED_PRODUCTS = {
+    "ODAY_PUBLISHED_PRODUCTS_BUCKET": "platform-publications",
+    "ODAY_PUBLISHED_PRODUCTS_PREFIX": "emgi/published",
+    "ODAY_PUBLISHED_PRODUCTS_ROOT": "/mnt/publications",
+}
+_NO_PUBLISHED_PRODUCTS = dict.fromkeys(_PUBLISHED_PRODUCTS, "")
+_PUBLISHED_PRODUCTS_CHECK = "config:published_products_binding"
+
+# Records the API service the way `gcloud run deploy` does: the environment file
+# replaces the runtime environment, volumes and mounts carry over from the
+# previous revision unless cleared, and clearing happens before adding.
+_PUBLISHED_PRODUCTS_FAKE_GCLOUD = r'''
+import json, os, sys
+from pathlib import Path
+state = Path(os.environ["FAKE_SERVICE"])
+args = sys.argv[1:]
+def flags(name):
+    return [a.split("=", 1)[1] for a in args if a.startswith(name + "=")]
+def fields(value):
+    return dict(item.split("=", 1) for item in value.split(","))
+service = json.loads(state.read_text())
+if args[:3] == ["run", "services", "describe"]:
+    print(service["metadata"]["name"] if flags("--format") != ["json"] else json.dumps(service))
+elif args[:2] == ["run", "deploy"]:
+    spec = service["spec"]["template"]["spec"]
+    container = spec["containers"][0]
+    runtime = json.loads(Path(flags("--env-vars-file")[0]).read_text())
+    container["env"] = [{"name": k, "value": v} for k, v in runtime.items()]
+    if "--clear-volume-mounts" in args:
+        container["volumeMounts"] = []
+    if "--clear-volumes" in args:
+        spec["volumes"] = []
+    for volume in map(fields, flags("--add-volume")):
+        assert volume["type"] == "cloud-storage"
+        csi = {"driver": "gcsfuse.run.googleapis.com",
+               "volumeAttributes": {"bucketName": volume["bucket"],
+                                    "mountOptions": volume.get("mount-options", "")}}
+        if volume.get("readonly") == "true" and not os.environ.get("FAKE_DROPS_READ_ONLY"):
+            csi["readOnly"] = True
+        spec["volumes"].append({"name": volume["name"], "csi": csi})
+    for mount in map(fields, flags("--add-volume-mount")):
+        container["volumeMounts"].append({"name": mount["volume"], "mountPath": mount["mount-path"]})
+    revision = service["metadata"]["name"] + "-" + flags("--revision-suffix")[0]
+    service["status"]["traffic"].append(
+        {"revisionName": revision, "tag": flags("--tag")[0], "url": "https://candidate.example.test"})
+    state.write_text(json.dumps(service))
+else:
+    sys.exit("unexpected gcloud command: " + " ".join(args))
+'''
+
+
+def _api_service(**binding: object) -> dict[str, object]:
+    """A deployed API service, by default with nothing mounted."""
+    return {
+        "metadata": {"name": "oday-api"},
+        "spec": {
+            "template": {
+                "spec": {
+                    "containers": [{"env": [], "volumeMounts": binding.get("mounts", [])}],
+                    "volumes": binding.get("volumes", []),
+                }
+            }
+        },
+        "status": {
+            "url": "https://service.example.test",
+            "traffic": [{"revisionName": "oday-api-previous", "percent": 100}],
+        },
+    }
+
+
+def _published_volume(name: str = "published-products", **csi: object) -> dict[str, object]:
+    return {
+        "name": name,
+        "csi": {
+            "driver": "gcsfuse.run.googleapis.com",
+            "readOnly": True,
+            "volumeAttributes": {
+                "bucketName": "platform-publications",
+                "mountOptions": "metadata-cache-ttl-secs=0",
+            },
+            **csi,
+        },
+    }
+
+
+def _deploy_api_with_published_products(
+    tmp_path: Path,
+    binding: dict[str, str],
+    *,
+    previous: dict[str, object] | None = None,
+    **extra: str,
+) -> tuple[subprocess.CompletedProcess[str], dict[str, object]]:
+    """Run the entrypoint's own API environment and API deploy steps."""
+    text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+
+    def segment(start_marker: str, end_marker: str) -> str:
+        start = text.index(start_marker)
+        return text[start : text.index(end_marker, start)]
+
+    # Absent from a script that never mounts the store.
+    mount_args = (
+        segment("API_PUBLISHED_PRODUCTS_ARGS=()", "OLD_API_URL=")
+        if "API_PUBLISHED_PRODUCTS_ARGS=()" in text
+        else ""
+    )
+    steps = (
+        segment('ODP_DATABASE_TARGET_REPORT="${DATABASE_TARGET_SOURCE}"', "gcloud auth configure-docker")
+        + mount_args
+        + segment(
+            'echo "Deploying immutable API candidate',
+            'echo "Deploying immutable scheduler candidate',
+        )
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake = tmp_path / "fake_gcloud.py"
+    fake.write_text(_PUBLISHED_PRODUCTS_FAKE_GCLOUD, encoding="utf-8")
+    (bin_dir / "gcloud").write_text(f'#!/bin/sh\nexec "{sys.executable}" "{fake}" "$@"\n')
+    (bin_dir / "gcloud").chmod(0o755)
+    service, snapshot = tmp_path / "service.json", tmp_path / "snapshot.json"
+    for path in (service, snapshot):
+        path.write_text(json.dumps(previous or _api_service()), encoding="utf-8")
+    harness = f"""set -euo pipefail
+source "{TRAFFIC_SHELL_HELPER}"
+run_locked_python() {{ "{sys.executable}" "$@"; }}
+prepare_private_api_transport() {{ :; }}
+CLOUD_RUN_NETWORK_ARGS=() PROD_API_AUDIENCE_ARGS=() PROD_API_EXTRA_INVOKERS=() PROD_INGRESS_ARGS=()
+DATABASE_TARGET_SOURCE=""
+"""
+    result = subprocess.run(
+        ["bash", "-c", harness + steps + '\necho "API_STEP_PASSED"\n'],
+        cwd=ROOT,
+        env={
+            **os.environ,
+            **complete_env(),
+            **binding,
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "FAKE_SERVICE": str(service),
+            "API_TRAFFIC_SNAPSHOT": str(snapshot),
+            "API_ENV_FILE": str(tmp_path / "api-env.json"),
+            "API_CANDIDATE_DESCRIPTION": str(tmp_path / "candidate.json"),
+            "API_SERVICE": "oday-api",
+            "API_IMAGE": "registry/api@sha256:" + "a" * 64,
+            "API_SERVICE_SECRET_BINDINGS": "ODAY_DATABASE_URL=db-url:latest",
+            "REVISION_SUFFIX": "aaaaaaaaaaaa-r1-a1",
+            "API_REVISION_TAG": "candidate-aaaaaaaaaaaaaaaa",
+            **extra,
+        },
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    return result, json.loads(service.read_text(encoding="utf-8"))
+
+
+def _api_runtime(service: dict[str, object]) -> tuple[dict[str, str], list, list]:
+    spec = service["spec"]["template"]["spec"]
+    container = spec["containers"][0]
+    env = {item["name"]: item["value"] for item in container["env"]}
+    return env, container["volumeMounts"], spec["volumes"]
+
+
+def test_published_products_binding_reaches_the_api_as_a_read_only_mount(tmp_path: Path) -> None:
+    from modules.external_data.infrastructure.published_product_store import (
+        PublishedProductStoreTransport,
+    )
+
+    result, service = _deploy_api_with_published_products(tmp_path, _PUBLISHED_PRODUCTS)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "API_STEP_PASSED" in result.stdout
+    env, mounts, volumes = _api_runtime(service)
+    # What the deployed API itself resolves from its environment is the mount.
+    transport = PublishedProductStoreTransport.from_environment(env)
+    assert transport is not None, "the deployed API has no publication root"
+    assert transport.store_dir == Path("/mnt/publications/emgi/published")
+    assert [mount["mountPath"] for mount in mounts] == ["/mnt/publications"]
+    assert [volume["name"] for volume in volumes] == [mounts[0]["name"]]
+    assert volumes[0]["csi"]["readOnly"] is True
+    assert volumes[0]["csi"]["volumeAttributes"] == {
+        "bucketName": "platform-publications",
+        "mountOptions": "metadata-cache-ttl-secs=0",
+    }
+    assert "ODAY_PUBLISHED_PRODUCTS_BUCKET" not in env
+
+
+def test_unset_published_products_binding_leaves_the_api_unbound(tmp_path: Path) -> None:
+    from modules.external_data.infrastructure.published_product_store import (
+        PublishedProductStoreTransport,
+    )
+
+    result, service = _deploy_api_with_published_products(tmp_path, _NO_PUBLISHED_PRODUCTS)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    env, mounts, volumes = _api_runtime(service)
+    assert PublishedProductStoreTransport.from_environment(env) is None
+    assert mounts == volumes == []
+
+
+@pytest.mark.parametrize("binding", [_PUBLISHED_PRODUCTS, _NO_PUBLISHED_PRODUCTS])
+def test_published_products_mount_does_not_outlive_its_configuration(
+    tmp_path: Path, binding: dict[str, str]
+) -> None:
+    previous = _api_service(
+        mounts=[{"name": "published-products", "mountPath": "/mnt/old"}],
+        volumes=[_published_volume(volumeAttributes={"bucketName": "old-publications"})],
+    )
+
+    result, service = _deploy_api_with_published_products(tmp_path, binding, previous=previous)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    _, mounts, volumes = _api_runtime(service)
+    root = binding["ODAY_PUBLISHED_PRODUCTS_ROOT"]
+    assert [mount["mountPath"] for mount in mounts] == ([root] if root else [])
+    assert len(volumes) == len(mounts)
+    assert "old-publications" not in json.dumps(volumes)
+
+
+def test_release_stops_when_cloud_run_records_a_writable_published_products_mount(
+    tmp_path: Path,
+) -> None:
+    result, _ = _deploy_api_with_published_products(
+        tmp_path, _PUBLISHED_PRODUCTS, FAKE_DROPS_READ_ONLY="1"
+    )
+
+    assert result.returncode == 1
+    assert "API_STEP_PASSED" not in result.stdout
+    assert "published-products:read_only" in result.stdout
+
+
+def _partial_published_products(name: str, *, others_set: bool) -> dict[str, str]:
+    if others_set:
+        return {**_PUBLISHED_PRODUCTS, name: ""}
+    return {**_NO_PUBLISHED_PRODUCTS, name: _PUBLISHED_PRODUCTS[name]}
+
+
+@pytest.mark.parametrize("name", sorted(_PUBLISHED_PRODUCTS))
+@pytest.mark.parametrize("others_set", [True, False], ids=["one-missing", "only-one-set"])
+def test_preflight_names_what_a_partial_published_products_binding_lacks(
+    name: str, others_set: bool
+) -> None:
+    binding = _partial_published_products(name, others_set=others_set)
+    check = validator.published_products_config_check(binding)
+
+    assert check.ok is False
+    absent = [key for key, value in binding.items() if not value]
+    assert check.detail == "partially configured; missing " + ", ".join(absent)
+
+
+def test_release_entrypoint_refuses_a_partial_published_products_binding(tmp_path: Path) -> None:
+    missing = "ODAY_PUBLISHED_PRODUCTS_BUCKET"
+    result, calls, root = _run_production_deploy_with_fake_cloud(
+        tmp_path,
+        _dt_responses(),
+        ODP_DEPLOY_ENV="dev",
+        **_partial_published_products(missing, others_set=True),
+    )
+
+    assert result.returncode == 1, result.stderr
+    assert calls == [], "refused before any gcloud call"
+    report = json.loads((root / "preflight.json").read_text(encoding="utf-8"))
+    failed = {check["name"]: check["detail"] for check in report["checks"] if not check["ok"]}
+    assert failed == {_PUBLISHED_PRODUCTS_CHECK: f"partially configured; missing {missing}"}
+
+
+@pytest.mark.parametrize("binding", [_PUBLISHED_PRODUCTS, _NO_PUBLISHED_PRODUCTS])
+def test_release_entrypoint_admits_a_whole_or_absent_published_products_binding(
+    tmp_path: Path, binding: dict[str, str]
+) -> None:
+    result, _, root = _run_production_deploy_with_fake_cloud(
+        tmp_path, _dt_responses(), ODP_DEPLOY_ENV="dev", **binding
+    )
+
+    assert "DT_FAKE_GCLOUD_STOP" in result.stderr, result.stdout + result.stderr
+    report = json.loads((root / "preflight.json").read_text(encoding="utf-8"))
+    checks = {check["name"]: check for check in report["checks"]}
+    assert checks[_PUBLISHED_PRODUCTS_CHECK]["ok"] is True
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("ODAY_PUBLISHED_PRODUCTS_BUCKET", "gs://platform-publications"),
+        ("ODAY_PUBLISHED_PRODUCTS_BUCKET", "platform-publications,readonly=false"),
+        ("ODAY_PUBLISHED_PRODUCTS_BUCKET", " "),
+        ("ODAY_PUBLISHED_PRODUCTS_BUCKET", "changeme"),
+        ("ODAY_PUBLISHED_PRODUCTS_PREFIX", "/emgi"),
+        ("ODAY_PUBLISHED_PRODUCTS_PREFIX", "emgi/../other"),
+        ("ODAY_PUBLISHED_PRODUCTS_ROOT", "mnt/publications"),
+        ("ODAY_PUBLISHED_PRODUCTS_ROOT", "/"),
+        ("ODAY_PUBLISHED_PRODUCTS_ROOT", "/mnt/publications/"),
+        ("ODAY_PUBLISHED_PRODUCTS_ROOT", "/mnt/../proc"),
+        ("ODAY_PUBLISHED_PRODUCTS_ROOT", "/proc/publications"),
+        ("ODAY_PUBLISHED_PRODUCTS_ROOT", "/app"),
+    ],
+)
+def test_preflight_names_an_unusable_published_products_value(name: str, value: str) -> None:
+    check = validator.published_products_config_check({**_PUBLISHED_PRODUCTS, name: value})
+
+    assert check.ok is False
+    assert check.detail.startswith(f"unusable {name};")
+
+
+def _bound_api_service() -> dict[str, object]:
+    service = _api_service(
+        mounts=[{"name": "published-products", "mountPath": "/mnt/publications"}],
+        volumes=[_published_volume()],
+    )
+    service["spec"]["template"]["spec"]["containers"][0]["env"] = [
+        {"name": name, "value": _PUBLISHED_PRODUCTS[name]}
+        for name in ("ODAY_PUBLISHED_PRODUCTS_ROOT", "ODAY_PUBLISHED_PRODUCTS_PREFIX")
+    ]
+    return service
+
+
+def _published_products_failures(
+    service: dict[str, object], binding: dict[str, str] = _PUBLISHED_PRODUCTS
+) -> list[str]:
+    checks = validator.published_products_binding_checks(env=binding, service_description=service)
+    return [check.name for check in checks if not check.ok]
+
+
+def test_deployment_validator_accepts_the_requested_published_products_binding() -> None:
+    assert _published_products_failures(_bound_api_service()) == []
+    assert _published_products_failures(_api_service(), _NO_PUBLISHED_PRODUCTS) == []
+
+
+@pytest.mark.parametrize(
+    ("change", "failure"),
+    [
+        (lambda s, c: s["volumes"][0]["csi"].pop("readOnly"), "read_only"),
+        (lambda s, c: s["volumes"][0]["csi"].update(readOnly=False), "read_only"),
+        (lambda s, c: s["volumes"][0]["csi"].update(readOnly="true"), "read_only"),
+        (lambda s, c: c["volumeMounts"][0].update(mountPath="/mnt/elsewhere"), "mount"),
+        (lambda s, c: c["volumeMounts"].clear(), "mount"),
+        (lambda s, c: c["env"][0].update(value="/mnt/elsewhere"), "env:ODAY_PUBLISHED_PRODUCTS_ROOT"),
+        (lambda s, c: c["env"].pop(0), "env:ODAY_PUBLISHED_PRODUCTS_ROOT"),
+        (lambda s, c: c["env"][1].update(value="other"), "env:ODAY_PUBLISHED_PRODUCTS_PREFIX"),
+        (
+            lambda s, c: s["volumes"][0]["csi"]["volumeAttributes"].update(bucketName="other"),
+            "bucket",
+        ),
+        (
+            lambda s, c: s["volumes"][0]["csi"]["volumeAttributes"].pop("mountOptions"),
+            "metadata_ttl",
+        ),
+        (
+            lambda s, c: s["volumes"][0]["csi"]["volumeAttributes"].update(
+                mountOptions="metadata-cache-ttl-secs=60"
+            ),
+            "metadata_ttl",
+        ),
+        (lambda s, c: s["containers"].append({}), "service"),
+    ],
+)
+def test_deployment_validator_refuses_a_drifted_published_products_binding(
+    change, failure: str
+) -> None:
+    service = _bound_api_service()
+    spec = service["spec"]["template"]["spec"]
+    change(spec, spec["containers"][0])
+
+    assert _published_products_failures(service) == [f"published-products:{failure}"]
+
+
+def test_deployment_validator_refuses_an_unrequested_published_products_binding() -> None:
+    assert _published_products_failures(_bound_api_service(), _NO_PUBLISHED_PRODUCTS) == [
+        "published-products:env:ODAY_PUBLISHED_PRODUCTS_ROOT",
+        "published-products:env:ODAY_PUBLISHED_PRODUCTS_PREFIX",
+        "published-products:unmounted",
+    ]
+
+
+def test_deployment_validator_refuses_a_store_still_mounted_after_the_binding_is_removed() -> None:
+    # The environment is cleared as requested, but the store is still attached.
+    leftover = _api_service(
+        mounts=[{"name": "published-products", "mountPath": "/mnt/publications"}],
+        volumes=[_published_volume()],
+    )
+    assert _published_products_failures(leftover, _NO_PUBLISHED_PRODUCTS) == [
+        "published-products:unmounted"
+    ]
+    # A volume without its mount is still a residue of the binding.
+    leftover["spec"]["template"]["spec"]["containers"][0]["volumeMounts"] = []
+    assert _published_products_failures(leftover, _NO_PUBLISHED_PRODUCTS) == [
+        "published-products:unmounted"
+    ]
+
+
+def test_release_stops_when_cloud_run_keeps_the_store_after_the_binding_is_removed(
+    tmp_path: Path,
+) -> None:
+    # The entrypoint only clears volumes when its snapshot shows a store; a
+    # snapshot that misses one must not let the candidate through.
+    previous = _api_service(
+        mounts=[{"name": "published-products", "mountPath": "/mnt/old"}],
+        volumes=[_published_volume()],
+    )
+    stale_snapshot = tmp_path / "stale-snapshot.json"
+    stale_snapshot.write_text(json.dumps(_api_service()), encoding="utf-8")
+    result, _ = _deploy_api_with_published_products(
+        tmp_path,
+        _NO_PUBLISHED_PRODUCTS,
+        previous=previous,
+        API_TRAFFIC_SNAPSHOT=str(stale_snapshot),
+    )
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "API_STEP_PASSED" not in result.stdout
+    assert "published-products:unmounted" in result.stdout
+
+
+def test_published_products_names_are_the_ones_the_api_and_workflow_use() -> None:
+    from modules.external_data.infrastructure import published_product_store as store
+
+    assert validator.PUBLISHED_PRODUCTS_ROOT_ENV == store.PUBLISHED_PRODUCTS_ROOT_ENV
+    assert validator.PUBLISHED_PRODUCTS_PREFIX_ENV == store.PUBLISHED_PRODUCTS_PREFIX_ENV
+    workflow = (ROOT / ".github/workflows/deploy-dev.yml").read_text(encoding="utf-8")
+    deploy_job = workflow[workflow.index("\n  deploy:\n") :]
+    deploy_job_env = deploy_job[: deploy_job.index("\n    steps:\n")]
+    for name in _PUBLISHED_PRODUCTS:
+        # No default: the location is only ever the environment's own variable.
+        assert f"\n      {name}: ${{{{ vars.{name} }}}}\n" in deploy_job_env
+
+
+# --------------------------------------------------------------------------
+# DEV-FIX-3FB6A5909C6DFD6D: the old scheduler and worker must be paused and
+# drained before the migration Job runs. These tests execute the whole release
+# script. Only the external tools are doubled: a stateful gcloud, curl, and a
+# `uv` that runs the real validators except for the minute-long repository
+# preflight and the probes that need a served release. `sleep` advances bash's own SECONDS clock instead of waiting.
+# --------------------------------------------------------------------------
+
+_DRAIN_FAKE_GCLOUD_COMMANDS = r'''
+for block in json.loads(os.environ.get("FAKE_BLOCKS", "[]")):
+    reached = Path(block["reached"])
+    if " ".join(args).startswith(block["command"]) and not reached.exists():
+        import time
+        reached.write_text(str(os.getpid()))
+        time.sleep(block["seconds"])
+def job_of(row):
+    return row["metadata"]["labels"]["run.googleapis.com/job"]
+def absent_service(name):
+    print(f"ERROR: (gcloud.run.services.describe) Cannot find service [{name}]", file=sys.stderr)
+    sys.exit(1)
+if args[:2] == ["auth", "configure-docker"] or "add-iam-policy-binding" in args:
+    pass
+elif args[:2] == ["auth", "print-identity-token"]:
+    print("token-for:" + flag("audiences"))
+elif args[:2] == ["logging", "read"]:
+    print(json.dumps([{"textPayload": json.dumps(data["probe_receipt"])}]))
+elif args[:3] == ["run", "jobs", "deploy"]:
+    env = [{"name": pair.split("=", 1)[0], "valueFrom": {"secretKeyRef": {
+        "name": pair.split("=", 1)[1].split(":")[0], "key": pair.rsplit(":", 1)[1]}}}
+        for pair in flag("set-secrets").split(",")]
+    data["jobs"][args[3]] = {
+        "metadata": {"name": args[3], "labels": dict(item.split("=", 1) for item in flag("labels").split(","))},
+        "spec": {"template": {
+            "metadata": {"annotations": {"run.googleapis.com/vpc-access-egress": flag("vpc-egress")}},
+            "spec": {"template": {"spec": {"containers": [
+                {"image": flag("image"), "args": flag("args").split(","), "env": env}]}}}}},
+    }
+    save()
+elif args[:3] == ["run", "jobs", "execute"]:
+    with Path(os.environ["RELEASE_CLOUD_LOG"]).open("a") as stream:
+        stream.write(json.dumps(["trigger-states", args[3],
+            {name: trigger["state"] for name, trigger in data["triggers"].items()}]) + "\n")
+    serial = len(data["executions"])
+    name = f"{args[3]}-x{serial}"
+    data["executions"][name] = {
+        "metadata": {"name": name, "labels": {"run.googleapis.com/job": args[3]},
+                     "creationTimestamp": f"2026-12-23T00:00:{serial:02d}Z"},
+        "spec": {"template": {"spec": {"containers": [{"image":
+            data["jobs"][args[3]]["spec"]["template"]["spec"]["template"]["spec"]["containers"][0]["image"]}]}}},
+        "status": {"succeededCount": 1, "completionTime": "2026-12-23T00:01:00Z",
+                   "conditions": [{"type": "Completed", "status": "True"}]},
+    }
+    save()
+elif args[:4] == ["run", "jobs", "executions", "list"]:
+    if flag("job") in control.get("list_fault", []):
+        print("ERROR: (gcloud.run.jobs.executions.list) UNAVAILABLE", file=sys.stderr)
+        sys.exit(1)
+    rows = [row for row in data["executions"].values() if job_of(row) == flag("job")]
+    # How many executions are running at each successive read; the last repeats.
+    running = control.get("running", {}).get(flag("job"), [0])
+    for index in range(running[0]):
+        rows.append({"metadata": {"name": f"{flag('job')}-running{index}",
+                                  "labels": {"run.googleapis.com/job": flag("job")}},
+                     "status": {"runningCount": 1, "conditions": [{"type": "Completed", "status": "Unknown"}]}})
+    if len(running) > 1:
+        running.pop(0)
+        save()
+    print(json.dumps(rows))
+elif args[:3] == ["run", "jobs", "list"]:
+    name = flag("filter").split("metadata.name=", 1)[1]
+    if name in data["jobs"]:
+        print(name)
+elif args[:3] == ["run", "jobs", "delete"]:
+    del data["jobs"][args[3]]
+    save()
+elif args[:3] == ["run", "services", "describe"] and args[3] not in data["services"]:
+    absent_service(args[3])
+elif args[:3] == ["run", "services", "describe"] and flag("format") != "json":
+    print(args[3])
+elif args[:2] == ["run", "deploy"]:
+    revision = args[2] + "-" + flag("revision-suffix")
+    service = data["services"].setdefault(args[2], {
+        "metadata": {"name": args[2]},
+        "status": {"url": f"https://{args[2]}.run.app", "traffic": [{"revisionName": revision, "percent": 100}]},
+    })
+    service["status"]["traffic"].append(
+        {"revisionName": revision, "tag": flag("tag"), "url": f"https://{flag('tag')}---{args[2]}.run.app"})
+    save()
+elif args[:3] == ["run", "services", "update"]:
+    pass
+el'''
+
+_DRAIN_FAKE_UV = r'''
+import json, os, sys
+args = [arg for arg in sys.argv[1:] if arg not in ("run", "--frozen")][1:]
+probe = next((name for name in ("preflight", "compatibility-smoke", "smoke", "published-products-binding",
+    "delivery_toolchain/e2e/check_live_e2e_gate.py") if name in args[:2]), None)
+if probe is None:
+    os.execv(sys.executable, [sys.executable, *args])
+with open(os.environ["RELEASE_CLOUD_LOG"], "a") as stream:
+    stream.write(json.dumps(["probe", probe]) + "\n")
+sys.exit(1 if os.environ.get("FAKE_FAILING_PROBE") == probe else 0)
+'''
+
+# Private services refuse anonymous callers and admit a transport token; a
+# service opened to allUsers admits everyone.
+_DRAIN_FAKE_CURL = r'''
+import os, sys
+from pathlib import Path
+service = sys.argv[-1].split("://", 1)[1].split("---")[-1].split(".run.app")[0]
+opened = any(f'"{service}"' in line and "--member=allUsers" in line
+             for line in Path(os.environ["RELEASE_CLOUD_LOG"]).read_text().splitlines())
+print("200" if opened or any(arg.startswith("@") for arg in sys.argv) else "403", end="")
+'''
+
+_DRAIN_OLD_JOBS = {"scheduler": "scheduler-old", "worker": "worker-old"}
+_DRAIN_CANDIDATES = {
+    kind: f"oday-{kind}-r-{EXPECTED_SHA[:12]}" for kind in ("migration", "scheduler", "worker")
+}
+_DRAIN_WAIT_SECONDS = 3900
+
+
+def _run_release_with_fake_cloud(
+    tmp_path: Path,
+    *,
+    states: dict[str, str] | None = None,
+    first_release: bool = False,
+    control: dict[str, object] | None = None,
+    run=subprocess.run,
+    **extra: str,
+) -> tuple[subprocess.CompletedProcess[str], list[list[object]], dict[str, dict], dict[str, dict]]:
+    """Run deploy_cloud_run_waji.sh; return result, call log, and the cloud before and after."""
+    from product_ops.deployment.release_manifest import (
+        SOURCES_OFF_RUNTIME_PROBE_REASON,
+        SOURCES_OFF_RUNTIME_PROBE_RESULT,
+        compute_sources_off_probe_receipt_content_digest,
+    )
+    from tests.ops.test_bluegreen_release import FAKE_RELEASE_GCLOUD, _job, _trigger
+
+    states = states or {"scheduler": "ENABLED", "worker": "ENABLED"}
+    cloud: dict[str, dict] = {
+        "jobs": {}, "triggers": {}, "services": {}, "executions": {}, "control": control or {},
+        "probe_receipt": {
+            "schema_version": 1, "receipt_kind": "public_egress_probe", "secret_values_redacted": True,
+            "candidate_sha": EXPECTED_SHA, "manifest_digest": _SOURCES_OFF_MANIFEST_DIGEST,
+            "job": _DRAIN_CANDIDATES["worker"], "probe_url": "https://example.com/", "expected": "denied",
+            "vpc_egress": "ALL_TRAFFIC", "result": SOURCES_OFF_RUNTIME_PROBE_RESULT,
+            "reason": SOURCES_OFF_RUNTIME_PROBE_REASON, "execution": "succeeded",
+            "recorded_at": "2026-12-23T00:00:00Z",
+            "receipt_content_digest": compute_sources_off_probe_receipt_content_digest(),
+        },
+    }
+    if not first_release:
+        for kind, job in _DRAIN_OLD_JOBS.items():
+            cloud["jobs"][job] = _job(kind, job, old=True)
+            cloud["triggers"][f"{kind}-trigger"] = _trigger(kind, states[kind])
+        for name in ("oday-api", "oday-web"):
+            cloud["services"][name] = {
+                "metadata": {"name": name},
+                "status": {"url": f"https://{name}.run.app",
+                           "traffic": [{"revisionName": f"{name}-old", "percent": 100}]},
+            }
+    state_path, log_path = tmp_path / "cloud.json", tmp_path / "calls.jsonl"
+    state_path.write_text(json.dumps(cloud), encoding="utf-8")
+    first_branch = 'if args[:4] == ["artifacts", "docker", "images", "describe"]:'
+    assert FAKE_RELEASE_GCLOUD.count(first_branch) == 1
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name, body in (
+        ("gcloud", FAKE_RELEASE_GCLOUD.replace(first_branch, _DRAIN_FAKE_GCLOUD_COMMANDS.lstrip() + first_branch)),
+        ("uv", _DRAIN_FAKE_UV),
+        ("curl", _DRAIN_FAKE_CURL),
+        ("docker", "raise SystemExit('unexpected docker call')\n"),
+    ):
+        source = tmp_path / f"fake_{name}.py"
+        source.write_text(body, encoding="utf-8")
+        (bin_dir / name).write_text(f'#!/bin/sh\nexec "{sys.executable}" "{source}" "$@"\n', encoding="utf-8")
+        (bin_dir / name).chmod(0o755)
+    clock = tmp_path / "clock.sh"
+    clock.write_text(
+        'sleep() { local seconds=$(($1 * ${FAKE_CLOCK_SPEED:-1})); SECONDS=$((SECONDS + seconds));\n'
+        '  printf \'["sleep", %s]\\n\' "${seconds}" >> "${RELEASE_CLOUD_LOG}"; }\n',
+        encoding="utf-8",
+    )
+    reports = tmp_path / "reports"
+    result = run(
+        ["/bin/bash", str(DEPLOY_SCRIPT)],
+        cwd=ROOT,
+        env={
+            **{key: value for key, value in os.environ.items() if not key.startswith("GITHUB_")},
+            **complete_env(),
+            **_direct_vpc_sources_off_env(),
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "BASH_ENV": str(clock),
+            "RELEASE_CLOUD_STATE": str(state_path),
+            "RELEASE_CLOUD_LOG": str(log_path),
+            "GCP_PROJECT": "p",
+            "GCP_REGION": "r",
+            "GCP_AR_REPO": "oday",
+            "API_SERVICE": "oday-api",
+            "WEB_SERVICE": "oday-web",
+            "ODP_WEB_BASE_URL": "https://oday-web.run.app",
+            "MIGRATION_JOB": "oday-migration",
+            "WORKER_JOB": "oday-worker",
+            "SCHEDULER_JOB": "oday-scheduler",
+            "WORKER_SCHEDULE_NAME": "worker-trigger",
+            "SCHEDULER_SCHEDULE_NAME": "scheduler-trigger",
+            "ODP_CLOUD_SCHEDULER_SERVICE_ACCOUNT": "scheduler@example.test",
+            "ODP_OPERATOR_SMOKE_SERVICE_ACCOUNT": "smoke@example.test",
+            "ODP_WORKER_CRON": "*/5 * * * *",
+            "ODP_SCHEDULER_CRON": "0 * * * *",
+            "ODP_SCHEDULER_TIME_ZONE": "Asia/Taipei",
+            "ODP_DEPLOY_BY_DIGEST": "true",
+            **{f"{name}_IMAGE": f"registry/{name.lower()}@sha256:{digit * 64}"
+               for name, digit in (("API", "1"), ("WEB", "2"), ("WORKER", "3"), ("SCHEDULER", "4"))},
+            "PREFLIGHT_REPORT": str(reports / "preflight.json"),
+            "SMOKE_REPORT": str(reports / "smoke.json"),
+            "MIGRATION_COMPAT_REPORT": str(reports / "compat.json"),
+            "LIVE_E2E_REPORT": str(reports / "live.json"),
+            "PUBLIC_EGRESS_PROBE_REPORT": str(reports / "egress.json"),
+            "JOB_REPORT_DIR": str(reports / "jobs"),
+            **extra,
+        },
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    calls = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+    return result, calls, cloud, json.loads(state_path.read_text(encoding="utf-8"))
+
+
+def _drain_positions(calls: list[list[object]], *prefix: object) -> list[int]:
+    return [index for index, call in enumerate(calls) if call[: len(prefix)] == list(prefix)]
+
+
+def _migration_executions(calls: list[list[object]]) -> list[int]:
+    return _drain_positions(calls, "run", "jobs", "execute", _DRAIN_CANDIDATES["migration"])
+
+
+def _assert_triggers_restored(
+    calls: list[list[object]], before: dict[str, dict], after: dict[str, dict]
+) -> None:
+    """Targets, settings and ENABLED/PAUSED state all match the pre-release cloud."""
+    assert after["triggers"] == before["triggers"]
+    for name, trigger in before["triggers"].items():
+        if trigger["state"] == "PAUSED":
+            assert not _drain_positions(calls, "scheduler", "jobs", "resume", name)
+    assert not any("cancel" in call for call in calls)
+
+
+@pytest.mark.parametrize("failing_probe", ["", "smoke"], ids=["release-passes", "release-rolls-back"])
+def test_unreadable_acceptance_counts_change_neither_the_release_nor_its_rollback(
+    tmp_path: Path, failing_probe: str
+) -> None:
+    """The fake cloud never returns the counts receipt, so the readback gives up."""
+    result, calls, before, after = _run_release_with_fake_cloud(
+        tmp_path, FAKE_FAILING_PROBE=failing_probe
+    )
+
+    report = json.loads(
+        (tmp_path / "reports/jobs/acceptance-prerequisite-counts.json").read_text(encoding="utf-8")
+    )
+    assert (report["status"], report["readback_error"]) == ("unknown", "receipt_not_visible")
+    [migration] = _migration_executions(calls)
+    reads = [
+        index for index in _drain_positions(calls, "logging", "read")
+        if _DRAIN_CANDIDATES["migration"] in str(calls[index])
+    ]
+    assert len(reads) == 6 and migration < reads[0]
+    if failing_probe:
+        assert result.returncode != 0
+        _assert_triggers_restored(calls, before, after)
+    else:
+        assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    ("states", "running"),
+    [
+        ({"scheduler": "PAUSED", "worker": "ENABLED"}, {"worker-old": [2, 1, 0], "scheduler-old": [1, 0]}),
+        # The trigger fired right before its pause: the first read is still empty.
+        ({"scheduler": "ENABLED", "worker": "PAUSED"}, {"scheduler-old": [0, 1, 0]}),
+    ],
+    ids=["scheduler-was-paused", "worker-was-paused-late-execution"],
+)
+def test_release_pauses_triggers_and_drains_old_jobs_before_the_migration(
+    tmp_path: Path, states: dict[str, str], running: dict[str, list[int]]
+) -> None:
+    result, calls, _, after = _run_release_with_fake_cloud(
+        tmp_path, states=states, control={"running": running},
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    [migration] = _migration_executions(calls)
+    # The double records every trigger's state at the moment a Job executes.
+    assert calls[migration + 1] == [
+        "trigger-states", _DRAIN_CANDIDATES["migration"],
+        {"scheduler-trigger": "PAUSED", "worker-trigger": "PAUSED"},
+    ]
+    pauses, drained = [], []
+    for kind, state in states.items():
+        trigger, old_job = f"{kind}-trigger", _DRAIN_OLD_JOBS[kind]
+        paused = [i for i in _drain_positions(calls, "scheduler", "jobs", "pause", trigger) if i < migration]
+        assert len(paused) == (1 if state == "ENABLED" else 0)
+        described = _drain_positions(calls, "scheduler", "jobs", "describe", trigger)
+        # Snapshot first; the PAUSED readback follows the pause.
+        assert described[0] < min(paused, default=migration)
+        reads = [i for i in _drain_positions(calls, "run", "jobs", "executions", "list", f"--job={old_job}")]
+        assert max(i for i in described if i < migration) < reads[0]
+        assert max(paused, default=0) < reads[0] and reads[-1] < migration
+        pauses += paused
+        drained.append(len(reads))
+        # The release ends on the new Job in the state the trigger started in.
+        assert after["triggers"][trigger]["state"] == state
+        assert f"/jobs/{_DRAIN_CANDIDATES[kind]}:run" in after["triggers"][trigger]["httpTarget"]["uri"]
+        assert bool(_drain_positions(calls, "scheduler", "jobs", "resume", trigger)) is (state == "ENABLED")
+    # The last running execution is seen on the second read; the migration then
+    # still needs two consecutive reads with both jobs idle.
+    assert drained == [4, 4]
+    for job, counts in running.items():
+        names = ", ".join(f"{job}-running{index}" for index in range(max(counts)))
+        assert f" {job}: {names};" in result.stderr
+    assert not any("cancel" in call for call in calls)
+
+
+def test_release_stops_before_the_migration_when_an_old_execution_outlives_the_wait(tmp_path: Path) -> None:
+    result, calls, before, after = _run_release_with_fake_cloud(
+        tmp_path, states={"scheduler": "PAUSED", "worker": "ENABLED"},
+        control={"running": {"worker-old": [1]}}, FAKE_CLOCK_SPEED="10",
+    )
+
+    assert result.returncode != 0
+    assert f"still running after {_DRAIN_WAIT_SECONDS}s: worker-old: worker-old-running0;" in result.stderr
+    assert _migration_executions(calls) == []
+    waited = sum(call[1] for call in calls if call[0] == "sleep")
+    # At most one (here tenfold) poll interval past the bound.
+    assert _DRAIN_WAIT_SECONDS - 300 <= waited <= _DRAIN_WAIT_SECONDS + 300
+    _assert_triggers_restored(calls, before, after)
+
+
+def test_release_stops_before_the_migration_when_old_executions_cannot_be_read(tmp_path: Path) -> None:
+    result, calls, before, after = _run_release_with_fake_cloud(
+        tmp_path, control={"list_fault": ["worker-old"]},
+    )
+
+    assert result.returncode != 0
+    assert "cannot read the executions of previous Cloud Run Job 'worker-old'" in result.stderr
+    assert _migration_executions(calls) == []
+    _assert_triggers_restored(calls, before, after)
+
+
+@pytest.mark.parametrize(
+    ("listing", "expected"),
+    [
+        ([], ""),
+        # v1 and v2 rows; a failed execution has stopped just like a successful one.
+        ([{"metadata": {"name": "a", "labels": {"run.googleapis.com/job": "worker-old"}},
+           "status": {"failedCount": 1, "completionTime": "2026-12-23T00:00:00Z"}},
+          {"metadata": {"name": "b", "labels": {"run.googleapis.com/job": "worker-old"}}, "status": {}},
+          {"name": "projects/p/locations/r/jobs/worker-old/executions/c", "job": "worker-old"},
+          {"name": "d", "job": "worker-old", "completionTime": "2026-12-23T00:00:00Z"}], "b\nc\n"),
+        ("not json", None),
+        ({"items": []}, None),
+        (["worker-old-x"], None),
+        ([{"metadata": {"name": "x", "labels": {"run.googleapis.com/job": "another-job"}}}], None),
+        ([{"job": "worker-old", "status": {}}], None),
+    ],
+    ids=["none", "mixed", "not-json", "not-a-list", "not-an-object", "foreign-job", "unnamed"],
+)
+def test_unfinished_executions_are_read_exactly_or_refused(
+    tmp_path: Path, listing: object, expected: str | None
+) -> None:
+    payload = tmp_path / "executions.json"
+    payload.write_text(listing if isinstance(listing, str) else json.dumps(listing), encoding="utf-8")
+    result = subprocess.run(
+        ["bash", "-c", f'source "{TRAFFIC_SHELL_HELPER}"\ngcloud() {{ cat "{payload}"; }}\n'
+                       "unfinished_job_executions worker-old"],
+        cwd=ROOT, env={**os.environ, "GCP_PROJECT": "p", "GCP_REGION": "r"},
+        check=False, capture_output=True, text=True,
+    )
+
+    assert result.stdout == (expected or "")
+    if expected is None:
+        assert result.returncode != 0
+        assert "worker-old" in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+
+
+def test_release_stops_before_the_migration_when_a_trigger_does_not_read_back_paused(tmp_path: Path) -> None:
+    result, calls, before, after = _run_release_with_fake_cloud(tmp_path, control={"ignore_pause": True})
+
+    assert result.returncode != 0
+    assert _migration_executions(calls) == []
+    assert after["triggers"] == before["triggers"]
+
+
+@pytest.mark.parametrize(
+    ("control", "extra", "reached"),
+    [
+        ({"fail_once": f"run jobs execute {_DRAIN_CANDIDATES['migration']}"}, {},
+         ("run", "jobs", "execute", _DRAIN_CANDIDATES["migration"])),
+        ({}, {"FAKE_FAILING_PROBE": "compatibility-smoke"}, ("probe", "compatibility-smoke")),
+        ({"fail_once": "run deploy oday-api"}, {}, ("run", "deploy", "oday-api")),
+        ({"fail_once": f"run jobs execute {_DRAIN_CANDIDATES['worker']}"}, {},
+         ("run", "jobs", "execute", _DRAIN_CANDIDATES["worker"])),
+    ],
+    ids=["migration", "compatibility", "api-candidate", "egress-probe"],
+)
+def test_failure_after_the_pause_restores_the_recorded_triggers(
+    tmp_path: Path, control: dict[str, object], extra: dict[str, str], reached: tuple[str, ...]
+) -> None:
+    result, calls, before, after = _run_release_with_fake_cloud(
+        tmp_path, states={"scheduler": "PAUSED", "worker": "ENABLED"}, control=control, **extra,
+    )
+
+    assert result.returncode != 0
+    # The run got to the stage under test and stopped there.
+    [failed] = _drain_positions(calls, *reached)
+    paused = _drain_positions(calls, "scheduler", "jobs", "pause", "worker-trigger")
+    assert paused[0] < failed
+    assert not _drain_positions(calls, "run", "deploy", "oday-web")
+    assert "trigger restores failed" not in result.stderr
+    [resumed] = _drain_positions(calls, "scheduler", "jobs", "resume", "worker-trigger")
+    assert failed < resumed
+    _assert_triggers_restored(calls, before, after)
+
+
+def test_first_release_has_nothing_to_pause_or_drain(tmp_path: Path) -> None:
+    result, calls, _, after = _run_release_with_fake_cloud(tmp_path, first_release=True)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "there is no old execution to wait for" in result.stderr
+    [migration] = _migration_executions(calls)
+    assert not [i for i in _drain_positions(calls, "scheduler", "jobs", "pause") if i < migration]
+    assert not [i for i in _drain_positions(calls, "run", "jobs", "executions", "list") if i < migration]
+    # New triggers are created for the new Jobs and stay paused by default.
+    assert {name: trigger["state"] for name, trigger in after["triggers"].items()} == {
+        "scheduler-trigger": "PAUSED", "worker-trigger": "PAUSED",
+    }
+
+
+def test_old_execution_wait_covers_the_deployed_jobs_and_fits_the_workflow() -> None:
+    text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+
+    def longest_execution(job: str) -> int:
+        start = text.index(f'gcloud run jobs deploy "${{{job}_CANDIDATE_JOB}}"')
+        block = text[start : text.index("--quiet", start)]
+        retries = int(re.search(r"--max-retries=(\d+)", block).group(1))
+        return int(re.search(r"--task-timeout=(\d+)s", block).group(1)) * (1 + retries)
+
+    worker, scheduler, migration = (longest_execution(job) for job in ("WORKER", "SCHEDULER", "MIGRATION"))
+    wait = int(re.search(r"^OLD_EXECUTION_WAIT_SECONDS=(\d+)$", text, re.MULTILINE).group(1))
+    assert wait == _DRAIN_WAIT_SECONDS
+    assert max(worker, scheduler) < wait <= max(worker, scheduler) + 600
+
+    # The live step's worst case: the drain, the migration, both one-shot Jobs,
+    # the egress probe (which runs on the worker Job) and, in production, two
+    # 20-minute private smoke Jobs. A job without its own limit gets GitHub's.
+    workflow = (ROOT / ".github/workflows/deploy-dev.yml").read_text(encoding="utf-8")
+    deploy_job = workflow[workflow.index("\n  deploy:\n") : workflow.index("\n  staging_closeout:\n")]
+    limit = re.search(r"^    timeout-minutes: (\d+)$", deploy_job, re.MULTILINE)
+    limit_seconds = int(limit.group(1)) * 60 if limit else 360 * 60
+    assert wait + migration + scheduler + 2 * worker + 2 * 1200 < limit_seconds
+
+
+# --------------------------------------------------------------------------
+# DEV-FIX-6D87A6B140C433A0: a cancelled release must not leave the triggers
+# paused. The runner signals only the step's shell and kills it after 10s, so
+# these tests signal or kill the real deploy script while the fake gcloud holds
+# it at a chosen command, then run the real closing step of the workflow.
+# --------------------------------------------------------------------------
+
+_AT_DRAIN = "run jobs executions list --job=worker-old"
+_AT_MIGRATION = f"run jobs execute {_DRAIN_CANDIDATES['migration']}"
+_CLOSING_STEP = "Restore Cloud Scheduler triggers after an interrupted release"
+_MIXED_STATES = {"scheduler": "PAUSED", "worker": "ENABLED"}
+
+
+def _deploy_job_step(name: str) -> dict:
+    import yaml
+
+    workflow = yaml.safe_load((ROOT / ".github/workflows/deploy-dev.yml").read_text(encoding="utf-8"))
+    [step] = [step for step in workflow["jobs"]["deploy"]["steps"] if step.get("name") == name]
+    return step
+
+
+class _InterruptedRelease:
+    """One release attempt: run it, interrupt it at a command, then close it."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.tmp_path = tmp_path
+        self.record = tmp_path / "recovery"
+        self.env: dict[str, str] = {}
+        self.blocks: list[dict[str, object]] = []
+
+    def _step_command(self, name: str) -> list[str]:
+        """GitHub runs a step as `bash -e <file>`."""
+        script = self.tmp_path / "step.sh"
+        script.write_text(_deploy_job_step(name)["run"] + "\n", encoding="utf-8")
+        return ["/bin/bash", "-e", str(script)]
+
+    def _wait_for(self, process: subprocess.Popen, index: int) -> None:
+        reached = Path(str(self.blocks[index]["reached"]))
+        while not reached.exists():
+            assert process.poll() is None, (self.tmp_path / "stderr").read_text()
+            time.sleep(0.05)
+
+    def run(self, interrupt, *commands: tuple[str, float], as_step: bool = False, **kwargs):
+        self.blocks = [
+            {"command": command, "seconds": seconds, "reached": str(self.tmp_path / f"reached-{index}")}
+            for index, (command, seconds) in enumerate(commands)
+        ]
+
+        def run(command, *, cwd, env, **_):
+            self.env = env
+            if as_step:
+                command = self._step_command("Deploy Cloud Run by immutable digest")
+            # Files, not pipes: a surviving child must not hold this test open.
+            with (self.tmp_path / "stdout").open("w") as out, (self.tmp_path / "stderr").open("w") as err:
+                process = subprocess.Popen(command, cwd=cwd, env=env, stdout=out, stderr=err)
+                interrupt(process, lambda index: self._wait_for(process, index))
+                status = process.wait(timeout=600)
+            return subprocess.CompletedProcess(
+                command, status, (self.tmp_path / "stdout").read_text(), (self.tmp_path / "stderr").read_text()
+            )
+
+        return _run_release_with_fake_cloud(
+            self.tmp_path, run=run, FAKE_BLOCKS=json.dumps(self.blocks),
+            ODP_SCHEDULER_RECOVERY_DIR=str(self.record), **kwargs,
+        )
+
+    def close(self) -> tuple[subprocess.CompletedProcess[str], list[list[object]]]:
+        """Run the workflow's closing step; return its result and its cloud calls."""
+        seen = len(self.calls())
+        env = {key: value for key, value in self.env.items() if key not in ("BASH_ENV", "FAKE_BLOCKS")}
+        result = subprocess.run(
+            self._step_command(_CLOSING_STEP), cwd=ROOT, env=env, check=False, capture_output=True, text=True,
+        )
+        return result, self.calls()[seen:]
+
+    def calls(self) -> list[list[object]]:
+        return [json.loads(line) for line in (self.tmp_path / "calls.jsonl").read_text().splitlines()]
+
+    def cloud(self) -> dict[str, dict]:
+        return json.loads((self.tmp_path / "cloud.json").read_text())
+
+    def set_control(self, **control: object) -> None:
+        (self.tmp_path / "cloud.json").write_text(json.dumps({**self.cloud(), "control": control}))
+
+    def phase(self) -> str:
+        return (self.record / "phase").read_text().strip()
+
+    def script_is_running(self) -> bool:
+        pid, started = (self.record / "process").read_text().split()
+        try:
+            fields = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
+        except (FileNotFoundError, ProcessLookupError):
+            return False
+        return fields[0] != "Z" and fields[19] == started
+
+
+def _trigger_states(cloud: dict[str, dict]) -> dict[str, str]:
+    return {name: trigger["state"] for name, trigger in cloud["triggers"].items()}
+
+
+def _kill_at(index: int = 0):
+    def interrupt(process, wait_for) -> None:
+        wait_for(index)
+        process.kill()
+
+    return interrupt
+
+
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM], ids=["sigint", "sigterm"])
+@pytest.mark.parametrize("command", [_AT_DRAIN, _AT_MIGRATION], ids=["drain", "migration"])
+def test_a_signalled_release_restores_the_triggers_and_keeps_the_signal_status(
+    tmp_path: Path, command: str, signum: signal.Signals
+) -> None:
+    release = _InterruptedRelease(tmp_path)
+
+    def interrupt(process, wait_for) -> None:
+        wait_for(0)
+        assert _trigger_states(release.cloud()) == {"scheduler-trigger": "PAUSED", "worker-trigger": "PAUSED"}
+        process.send_signal(signum)
+
+    result, calls, before, after = release.run(interrupt, (command, 1.0), states=_MIXED_STATES)
+
+    assert result.returncode == 128 + signum, result.stderr
+    _assert_triggers_restored(calls, before, after)
+    assert not _drain_positions(calls, "run", "deploy")
+    assert release.phase() == "restored"
+
+    closed, more = release.close()
+    assert closed.returncode == 0, closed.stderr
+    assert more == []
+
+
+def test_a_killed_release_is_finished_by_the_closing_step_and_closing_twice_changes_nothing(
+    tmp_path: Path,
+) -> None:
+    release = _InterruptedRelease(tmp_path)
+    update = "scheduler jobs update http worker-trigger"
+
+    def interrupt(process, wait_for) -> None:
+        wait_for(0)
+        process.send_signal(signal.SIGINT)
+        wait_for(1)  # The script is restoring; the runner's patience ends here.
+        process.kill()
+
+    result, _, before, cut_off = release.run(
+        interrupt, (_AT_MIGRATION, 0.5), (update, 1.0), states=_MIXED_STATES,
+    )
+    assert result.returncode == -signal.SIGKILL
+    assert _trigger_states(cut_off)["worker-trigger"] == "PAUSED"
+    assert release.phase() == "pausing"
+
+    closed, _ = release.close()
+    assert closed.returncode == 0, closed.stderr
+    assert release.cloud()["triggers"] == before["triggers"]
+    assert not _drain_positions(release.calls(), "scheduler", "jobs", "resume", "scheduler-trigger")
+
+    # Once settled nothing is touched; even without that mark the result is the same.
+    closed, more = release.close()
+    assert (closed.returncode, more) == (0, [])
+    (release.record / "phase").write_text("pausing\n")
+    closed, _ = release.close()
+    assert closed.returncode == 0, closed.stderr
+    assert release.cloud()["triggers"] == before["triggers"]
+
+
+def test_the_closing_step_stops_a_script_that_outlived_its_cancelled_step(tmp_path: Path) -> None:
+    release = _InterruptedRelease(tmp_path)
+
+    def cancel(process, wait_for) -> None:
+        # The runner's sequence: only the step's shell gets the signals.
+        wait_for(0)
+        process.send_signal(signal.SIGINT)
+        time.sleep(0.5)
+        assert process.poll() is None
+        process.send_signal(signal.SIGTERM)
+
+    # The command would hold the script far longer than the cancellation allows.
+    result, _, before, _ = release.run(
+        cancel, (_AT_MIGRATION, 300.0), as_step=True, states=_MIXED_STATES,
+        ODP_RELEASE_STOP_GRACE_SECONDS="1",
+    )
+    assert result.returncode == -signal.SIGTERM
+    assert release.script_is_running()
+
+    closed, _ = release.close()
+
+    assert closed.returncode == 0, closed.stderr
+    assert "is still running; stopping it" in closed.stderr
+    assert not release.script_is_running()
+    assert release.phase() == "restored"
+    after, calls = release.cloud(), release.calls()
+    _assert_triggers_restored(calls, before, after)
+    # The script's own handler ran, so the traffic is back as well.
+    assert _drain_positions(calls, "run", "services", "update-traffic", "oday-api")
+    assert not _drain_positions(calls, "run", "deploy")
+
+
+@pytest.mark.parametrize(
+    ("control", "reason"),
+    [
+        ({"running": {_DRAIN_CANDIDATES["migration"]: [1]}}, "is still running: oday-migration"),
+        ({"list_fault": [_DRAIN_CANDIDATES["migration"]]}, "cannot read whether migration Job"),
+    ],
+    ids=["running", "unreadable"],
+)
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGKILL], ids=["handler", "closing-step"])
+def test_triggers_stay_paused_until_the_migration_is_known_to_have_ended(
+    tmp_path: Path, control: dict[str, object], reason: str, signum: signal.Signals
+) -> None:
+    release = _InterruptedRelease(tmp_path)
+
+    def interrupt(process, wait_for) -> None:
+        wait_for(0)
+        process.send_signal(signum)
+
+    result, _, before, _ = release.run(interrupt, (_AT_MIGRATION, 0.5), states=_MIXED_STATES, control=control)
+    assert result.returncode == (143 if signum == signal.SIGTERM else -signal.SIGKILL)
+    closed, _ = release.close()
+
+    assert closed.returncode != 0
+    for stderr in [closed.stderr] + ([result.stderr] if signum == signal.SIGTERM else []):
+        assert reason in stderr
+        for trigger in ("scheduler-trigger", "worker-trigger"):
+            assert f"trigger '{trigger}' is held PAUSED and needs manual recovery" in stderr
+    for kind, state in _MIXED_STATES.items():
+        assert f"Recorded state: {state}, target: {before['triggers'][kind + '-trigger']['httpTarget']['uri']}." in closed.stderr
+    assert "do not start another release first" in closed.stderr
+    assert _trigger_states(release.cloud()) == {"scheduler-trigger": "PAUSED", "worker-trigger": "PAUSED"}
+    assert not _drain_positions(release.calls(), "scheduler", "jobs", "resume")
+    assert release.phase() == "pausing"
+
+    # Once the migration has ended the same record still restores the triggers.
+    release.set_control()
+    closed, _ = release.close()
+    assert closed.returncode == 0, closed.stderr
+    assert release.cloud()["triggers"] == before["triggers"]
+
+
+def test_the_closing_step_leaves_a_committed_release_on_its_new_targets(tmp_path: Path) -> None:
+    release = _InterruptedRelease(tmp_path)
+    result, _, _, after = release.run(lambda process, wait_for: None, states=_MIXED_STATES)
+    assert result.returncode == 0, result.stderr
+    assert release.phase() == "committed"
+
+    closed, calls = release.close()
+
+    assert (closed.returncode, calls) == (0, []), closed.stderr
+    assert release.cloud() == after
+    for kind, state in _MIXED_STATES.items():
+        assert after["triggers"][f"{kind}-trigger"]["state"] == state
+        assert _DRAIN_CANDIDATES[kind] in after["triggers"][f"{kind}-trigger"]["httpTarget"]["uri"]
+
+
+def test_a_killed_first_release_leaves_no_trigger_even_while_its_migration_runs(tmp_path: Path) -> None:
+    release = _InterruptedRelease(tmp_path)
+    release.run(
+        _kill_at(), (_AT_MIGRATION, 0.5), first_release=True,
+        control={"running": {_DRAIN_CANDIDATES["migration"]: [1]}},
+    )
+
+    closed, _ = release.close()
+
+    assert closed.returncode == 0, closed.stderr
+    assert release.cloud()["triggers"] == {}
+
+
+def test_the_closing_step_ignores_a_release_that_never_paused_a_trigger(tmp_path: Path) -> None:
+    release = _InterruptedRelease(tmp_path)
+    _, _, before, _ = release.run(_kill_at(), ("run jobs deploy oday-migration", 0.5))
+    closed, calls = release.close()
+    assert (closed.returncode, calls) == (0, []), closed.stderr
+    assert "nothing to restore" in closed.stdout
+    assert release.cloud()["triggers"] == before["triggers"]
+
+    shutil.rmtree(release.record)
+    closed, calls = release.close()
+    assert (closed.returncode, calls) == (0, []), closed.stderr
+    assert "never started" in closed.stdout
+
+
+def test_the_recovery_record_is_private_and_holds_only_restorable_trigger_settings(tmp_path: Path) -> None:
+    release = _InterruptedRelease(tmp_path)
+    release.run(_kill_at(), (_AT_MIGRATION, 0.5), ODP_DEV_ADMIN_PASSWORD="not-for-the-record")
+
+    assert stat.S_IMODE(release.record.stat().st_mode) == 0o700
+    assert {path.name for path in release.record.iterdir()} == {
+        "process", "phase", "migration-job", "scheduler.json", "worker.json",
+    }
+    for kind in ("scheduler", "worker"):
+        snapshot = json.loads((release.record / f"{kind}.json").read_text())
+        assert set(snapshot) <= {
+            "name", "exists", "schedule", "timeZone", "state", "httpTarget", "retryConfig",
+            "attemptDeadline", "description", "jobBinding",
+        }
+    for path in release.record.iterdir():
+        text = path.read_text()
+        assert "not-for-the-record" not in text and "secretKeyRef" not in text and "Bearer" not in text
+
+
+def test_a_local_release_keeps_its_recovery_record_only_while_triggers_are_unsettled(tmp_path: Path) -> None:
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    result, _, _, _ = _run_release_with_fake_cloud(
+        tmp_path, control={"list_fault": [_DRAIN_CANDIDATES["migration"]]},
+        TMPDIR=str(scratch), ODP_SCHEDULER_RECOVERY_DIR="",
+    )
+    assert result.returncode != 0
+    [record] = [path.parent for path in scratch.glob("*/phase")]
+    assert f"the recovery record is kept in {record}" in result.stderr

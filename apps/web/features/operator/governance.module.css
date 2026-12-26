@@ -16,12 +16,12 @@
 .header h1,
 .header p,
 .queueHeader h3,
-.viewHeader h3,
+.viewHeader h2,
 .viewHeader p,
 .panelHeader h3,
 .detailHeader h3,
 .summaryGrid h4,
-.evidenceBlock h4 {
+.evidenceBlock h3 {
   margin: 0;
 }
 
@@ -87,10 +87,15 @@
   white-space: nowrap;
 }
 
-.tab:hover,
+.tab:hover {
+  color: #0f172a;
+}
+
+/* .tabs scrolls horizontally: keep the ring inside the tab so it is not clipped. */
 .tab:focus-visible {
   color: #0f172a;
-  outline: none;
+  outline: 2px solid #2e3a97;
+  outline-offset: -2px;
 }
 
 .tab[aria-current="page"] {
@@ -130,7 +135,7 @@
 }
 
 .queueHeader h3,
-.viewHeader h3 {
+.viewHeader h2 {
   color: #1c2333;
   font-size: 13px;
 }
@@ -138,7 +143,7 @@
 .queueHeader span,
 .viewHeader > span,
 .viewHeader p {
-  color: #6b7590;
+  color: #5a6478;
   font-size: 10.5px;
 }
 
@@ -229,7 +234,7 @@
 }
 
 .approvalId {
-  color: #6e7891;
+  color: #5a6478;
   font-family: var(--operator-font-mono, "IBM Plex Mono", ui-monospace, monospace);
   font-size: 10px;
   overflow: hidden;
@@ -308,7 +313,7 @@
 }
 
 .summaryGrid h4,
-.evidenceBlock h4 {
+.evidenceBlock h3 {
   color: #6b7590;
   font-size: 9.5px;
   letter-spacing: 0;
@@ -353,7 +358,7 @@
   border: 1px solid transparent;
   border-radius: 6px;
   background: #e2f4f6;
-  color: #0e7c8c;
+  color: #135e6b;
   font: inherit;
   font-size: 10.5px;
   font-weight: 600;
@@ -362,13 +367,19 @@
 
 .evidenceChip {
   cursor: pointer;
+  /* Native focus scrolling must also reveal the outer focus ring. */
+  scroll-margin: 4px;
 }
 
 .evidenceChip:hover,
-.evidenceChip:focus-visible,
 .evidenceChip[aria-pressed="true"] {
   border-color: #12909f;
-  outline: none;
+}
+
+.evidenceChip:focus-visible {
+  border-color: #12909f;
+  outline: 2px solid #2e3a97;
+  outline-offset: 2px;
 }
 
 .evidenceChip small {
@@ -378,7 +389,7 @@
 }
 
 .emptyChip {
-  color: #65748b;
+  color: #5a6478;
   background: #f4f6fa;
 }
 
@@ -663,7 +674,7 @@
 
 .moduleGrowth {
   background: #e2f4f6;
-  color: #0e7c8c;
+  color: #135e6b;
 }
 
 .moduleNetwork {
@@ -786,7 +797,7 @@
 }
 
 .decisionCompare span {
-  color: #6b7590;
+  color: #5a6478;
   font-size: 9.5px;
   font-weight: 700;
 }
@@ -884,7 +895,7 @@
 
 .auditEvent p {
   margin: 1px 0 0;
-  color: #6e7891;
+  color: #5a6478;
   font-size: 10.5px;
 }
 
@@ -1084,7 +1095,7 @@
 }
 
 .downloadButton {
-  background: #12909f;
+  background: #0e7c8c;
   color: #ffffff;
   border: none;
   border-radius: 6px;
@@ -1131,7 +1142,7 @@
 
 .historyTimeBy {
   margin-left: auto;
-  color: #94a3b8;
+  color: #5a6478;
   font-size: 11px;
 }
 
@@ -1558,9 +1569,6 @@
 
 .exportFields { border: 0; padding: 0; margin: 0; min-width: 0; display: flex; flex-direction: column; gap: 12px; }
 
-/* VDC-003: history metadata on the white export panel. */
-.exportPanel .historyTimeBy { color: #5a6478; }
-
 /* Original R7 / Package 10 default approvals: archived govVals(ap) + ap markup.
  * Scope every override to this surface; other Govern tabs retain their layout.
  * Small-screen stacking keeps the existing no-document-overflow requirement;
@@ -1605,7 +1613,7 @@
   line-height: normal;
 }
 .approvalGrid .badge { background: #eef1f5; color: #5a6472; }
-.approvalGrid .badgeGood { background: #e5f3ea; color: #1e7f4f; }
+.approvalGrid .badgeGood { background: #e5f3ea; color: #176740; }
 .approvalGrid .badgeWarn { background: #fbf1dd; color: #96610b; }
 .approvalGrid .badgeDanger { background: #fbe9e7; color: #b3261e; }
 .approvalGrid .moduleStore { background: #eceffb; color: #2e3a97; }
@@ -1622,11 +1630,10 @@
 .approvalGrid .detailMeta dd { white-space: normal; overflow: visible; overflow-wrap: anywhere; }
 .approvalGrid .detailMeta .sla { color: #96610b; }
 .approvalGrid .evidenceBlock { display: block; margin-top: 12px; }
-.approvalGrid .evidenceBlock h4 { margin: 0 0 6px; font-weight: 700; }
+.approvalGrid .evidenceBlock h3 { margin: 0 0 6px; font-weight: 700; }
 .approvalGrid .evidenceChip,
 .approvalGrid .emptyChip { border: 0; }
-.approvalGrid .evidenceChip:hover,
-.approvalGrid .evidenceChip:focus-visible { outline: 2px solid #12909f; outline-offset: 2px; }
+.approvalGrid .evidenceChip:hover { outline: 2px solid #12909f; outline-offset: 2px; }
 .approvalGrid .evidenceDetail { margin-top: 8px; }
 .approvalGrid .referenceRow { display: block; margin-top: 8px; color: #6d4fa3; font-weight: 600; overflow-wrap: anywhere; }
 .approvalGrid .decisionBox { display: block; margin-top: 14px; border-color: #eef1f6; }

@@ -4,11 +4,13 @@ import argparse
 import json
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
+from uuid import UUID
 
 from apps.data_platform.config import DataPlaneConfig
-from apps.data_platform.contracts import BackfillWindow, SourceKind
+from apps.data_platform.contracts import BackfillWindow, OrderRunSettlementApproval, SourceKind
 from apps.data_platform.pipeline import DataPlaneRunner
 from apps.data_platform.selection import read_limit_for
+from apps.data_platform.store import OrderRunSettlementError, PsycopgCanonicalStore
 
 _LOAD_ORDER = {
     SourceKind.MERCHANT: 10,
@@ -28,6 +30,10 @@ _LOAD_ORDER = {
     SourceKind.MEMBER: 90,
 }
 BACKFILL_RECEIPT_PREFIX = "ODP_BACKFILL_RECEIPT="
+MAX_PARTITION_DAYS = 31
+# A whole-month reread that was itself cut off needs a covering window that is
+# not its own, so an approved settlement may read one day more than a month.
+MAX_SETTLEMENT_PARTITION_DAYS = 32
 
 
 def _instant(value: str) -> datetime:
@@ -43,9 +49,10 @@ def _windows(
     *,
     partition_days: int,
     max_partitions: int,
+    max_partition_days: int = MAX_PARTITION_DAYS,
 ) -> list[BackfillWindow]:
-    if not 1 <= partition_days <= 31:
-        raise ValueError("--partition-days must be between 1 and 31")
+    if not 1 <= partition_days <= max_partition_days:
+        raise ValueError(f"--partition-days must be between 1 and {max_partition_days}")
     windows: list[BackfillWindow] = []
     cursor = start
     while cursor < end:
@@ -65,7 +72,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--kind",
         action="append",
-        required=True,
         choices=[value.value for value in SourceKind],
     )
     parser.add_argument(
@@ -73,8 +79,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Explicitly permit bounded device_log reads and minimized raw evidence",
     )
-    parser.add_argument("--start", required=True, help="Inclusive ISO-8601 timestamp")
-    parser.add_argument("--end", required=True, help="Exclusive ISO-8601 timestamp")
+    parser.add_argument("--start", help="Inclusive ISO-8601 timestamp")
+    parser.add_argument("--end", help="Exclusive ISO-8601 timestamp")
     parser.add_argument("--partition-days", type=int, default=1)
     parser.add_argument("--max-partitions", type=int, default=31)
     parser.add_argument("--max-records", type=int)
@@ -84,18 +90,89 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Explicitly permit bounded trade reads; never removes date/read limits",
     )
+    settlement = parser.add_argument_group(
+        "stranded orders run settlement",
+        "Settle runs that can never succeed with the full reread of this same "
+        "invocation, or revoke an earlier settlement. Every action is recorded.",
+    )
+    target = settlement.add_mutually_exclusive_group()
+    target.add_argument(
+        "--settle-run",
+        action="append",
+        metavar="RUN_ID",
+        help="Repeat for every run the approval names; all are settled by this reread, or none",
+    )
+    target.add_argument("--revoke-settlement", metavar="RUN_ID")
+    settlement.add_argument("--settlement-reason")
+    settlement.add_argument("--settlement-evidence", help="URL or path of the supporting evidence")
+    settlement.add_argument("--settlement-approved-by")
+    settlement.add_argument("--settlement-approved-at", help="ISO-8601 approval timestamp")
+    settlement.add_argument("--settlement-recorded-by", help="Operator; must differ from the approver")
     return parser
 
 
+def _settlement(
+    parser: argparse.ArgumentParser, args: argparse.Namespace
+) -> list[OrderRunSettlementApproval]:
+    """Validate the settlement options before any source or database access."""
+    if args.revoke_settlement:
+        if args.kind or args.start or args.end:
+            parser.error("--revoke-settlement does not read the source")
+        if not (args.settlement_reason and args.settlement_recorded_by):
+            parser.error("--revoke-settlement requires --settlement-reason and --settlement-recorded-by")
+        return []
+    if not (args.kind and args.start and args.end):
+        parser.error("the following arguments are required: --kind, --start, --end")
+    if not args.settle_run:
+        return []
+    if not (
+        args.settlement_reason and args.settlement_evidence and args.settlement_approved_by
+        and args.settlement_approved_at and args.settlement_recorded_by
+    ):
+        parser.error("--settle-run requires every --settlement-* option")
+    if args.kind != [SourceKind.ORDERS.value] or not args.no_resume:
+        parser.error("--settle-run requires exactly --kind orders and --no-resume")
+    try:
+        approvals = [
+            OrderRunSettlementApproval(
+                run_id=run_id,
+                reason=args.settlement_reason,
+                evidence_ref=args.settlement_evidence,
+                approved_by=args.settlement_approved_by,
+                approved_at=_instant(args.settlement_approved_at),
+                recorded_by=args.settlement_recorded_by,
+            )
+            for run_id in args.settle_run
+        ]
+    except ValueError as exc:
+        parser.error(str(exc))
+    if len({UUID(approval.run_id) for approval in approvals}) != len(approvals):
+        parser.error("--settle-run names the same run more than once")
+    return approvals
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    approvals = _settlement(parser, args)
+    if args.revoke_settlement:
+        count = PsycopgCanonicalStore(DataPlaneConfig.from_env()).revoke_order_run_settlement(
+            args.revoke_settlement,
+            revoked_by=args.settlement_recorded_by,
+            reason=args.settlement_reason,
+        )
+        print(f"REVOKED {count} settlement approval(s) of run {args.revoke_settlement}", flush=True)
+        return 0
     start, end = _instant(args.start), _instant(args.end)
     windows = _windows(
         start,
         end,
         partition_days=args.partition_days,
         max_partitions=args.max_partitions,
+        max_partition_days=MAX_SETTLEMENT_PARTITION_DAYS if approvals else MAX_PARTITION_DAYS,
     )
+    if approvals and len(windows) != 1:
+        parser.error("--settle-run requires one window: set --partition-days to the whole range")
     kinds = sorted(
         {SourceKind(value) for value in args.kind},
         key=_LOAD_ORDER.__getitem__,
@@ -124,12 +201,24 @@ def main(argv: Sequence[str] | None = None) -> int:
                 limit=limit,
             )
             results.append(summary.as_dict())
-    payload = {
+    payload: dict[str, object] = {
         "status": "SUCCEEDED",
         "source_database": "fongniao_prod",
         "load_order": [value.value for value in kinds],
         "runs": results,
     }
+    if approvals:
+        # The clean reread above stays recorded even when its evidence does not
+        # settle the runs, so report both outcomes.
+        try:
+            settled = runner.settle_order_run(approvals, str(results[0]["run_id"]))
+            if len(settled) == 1:
+                payload["settlement"] = settled[0]
+            else:
+                payload["settlements"] = settled
+        except OrderRunSettlementError as exc:
+            payload["status"] = "SETTLEMENT_REFUSED"
+            payload["settlement_error"] = str(exc)
     print(
         BACKFILL_RECEIPT_PREFIX
         + json.dumps(
@@ -140,7 +229,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ),
         flush=True,
     )
-    return 0
+    return 0 if payload["status"] == "SUCCEEDED" else 1
 
 
 if __name__ == "__main__":  # pragma: no cover

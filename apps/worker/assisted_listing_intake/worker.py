@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
 from typing import Any
 
@@ -10,9 +11,13 @@ from modules.notifications import NotificationService, get_notification_adapter
 from modules.opsboard.application.network_listings import (
     InMemoryAssistedIntakeRepository,
     NetworkListingService,
+    NetworkListingWriteRetired,
 )
 from shared.audit.events import AuditEvent
 from shared.domain.events import DomainEvent
+from shared.infrastructure.persistence.assisted_listing_intake import (
+    AssistedIntakePersistenceConflict,
+)
 from shared.infrastructure.persistence.document_store import SqliteDocumentStore
 from shared.infrastructure.persistence.factory import PersistenceBundle
 from shared.infrastructure.persistence.job_queue import JobFenceRejectedError
@@ -119,15 +124,34 @@ def handle_assisted_listing_intake(job: JobRecord, persistence: PersistenceBundl
         intake_repository=intake_repo,
         seed_fixtures=canonical_store is None,
         tenant_id=tenant_id,
+        feature_flags=getattr(persistence, "feature_flag_registry", None),
+        job_queue=persistence.job_queue,
     )
+
+    @contextmanager
+    def dead_letter_when_cut_over():
+        # The target now owns this source, so no attempt of this job can ever
+        # publish. An unavailable flag owner keeps the ordinary bounded retry.
+        try:
+            yield
+        except NetworkListingWriteRetired as exc:
+            raise NonRetryableJobError(str(exc)) from exc
 
     def save_progress(intake):
         def save():
+            # The canonical store refuses an overtaken version by itself; the
+            # older stores do not, and would drop a correction made meanwhile.
+            stored = intake_repo.get_intake(intake["id"])
+            if stored is not None and stored.get("version", 0) != intake.get("version", 0):
+                raise AssistedIntakePersistenceConflict("Intake changed while the worker was processing it")
             intake["version"] = intake.get("version", 0) + 1
-            service.save_intake(intake)
+            with dead_letter_when_cut_over():
+                service.save_intake(intake)
 
         if canonical_store is None:
-            save()
+            # The cutover check and the write it admits share one transaction.
+            with persistence.engine.transaction() if persistence.is_durable else nullcontext():
+                save()
             return
         # A stale worker can be first to save an otherwise unchanged Intake.
         # Intake CAS alone does not establish ownership of its executing job.
@@ -157,6 +181,11 @@ def handle_assisted_listing_intake(job: JobRecord, persistence: PersistenceBundl
 
     if not intake_id or not url:
         raise ValueError("Intake job payload missing intake_id or url")
+
+    # Stop before any stage, retrieval or snapshot. Each save checks again,
+    # because the source can move while this job is running.
+    with dead_letter_when_cut_over():
+        service.refuse_cut_over_intake(intake_id)
 
     # Fencing and version tracking
     expected_version = job.version
@@ -425,6 +454,7 @@ def handle_assisted_listing_intake(job: JobRecord, persistence: PersistenceBundl
                 "confidence": 1.0,
                 "targetListingId": existing.get("id"),
             }
+            intake.pop("failure", None)  # The case is settled without another retrieval.
             save_progress(intake)
             return
 
@@ -555,18 +585,14 @@ def handle_assisted_listing_intake(job: JobRecord, persistence: PersistenceBundl
         parsed_fields = run_stage("PARSING", do_parsing)
 
         # Check required fields
-        from modules.external_data.application.assisted_intake import (
-            effective_fields,
-            missing_assisted_entry_fields,
-        )
+        from modules.external_data.application.assisted_intake import missing_assisted_entry_fields
 
-        effective_vals = effective_fields(parsed_fields)
         intake = service.get_intake(intake_id)
+        effective_vals = service.accept_parsed_fields(intake, parsed_fields)
         intake["rawSnapshot"] = raw_snapshot
         intake["snapshotId"] = snapshot_id
         intake["capturedAt"] = captured_at
         intake["lastObservedAt"] = observed_at
-        intake["parsedFields"] = parsed_fields
 
         if missing_assisted_entry_fields(effective_vals):
             intake["stage"] = "AWAITING_ASSISTED_ENTRY"

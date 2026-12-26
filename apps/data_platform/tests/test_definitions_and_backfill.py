@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -204,3 +204,69 @@ def test_backfill_range_is_partition_bounded() -> None:
             partition_days=1,
             max_partitions=31,
         )
+
+
+@pytest.mark.parametrize(
+    ("days", "partition_days", "options", "refusal"),
+    [
+        (31, 31, [], None),
+        (32, 32, [], "between 1 and 31"),
+        (32, 32, ["--no-resume"], "between 1 and 31"),
+        (31, 31, ["--no-resume", "--settle-run"], None),
+        (32, 32, ["--no-resume", "--settle-run"], None),
+        (33, 33, ["--no-resume", "--settle-run"], "between 1 and 32"),
+        (33, 32, ["--no-resume", "--settle-run"], "one window"),
+        (64, 32, ["--no-resume", "--settle-run"], "one window"),
+        (32, 32, ["--settle-run"], "--no-resume"),
+        (32, 32, ["--no-resume", "--settle-run", "--kind=place"], "exactly --kind orders"),
+    ],
+)
+def test_only_an_approved_settlement_may_read_one_32_day_window(
+    monkeypatch, capsys, days: int, partition_days: int, options: list[str], refusal: str | None
+) -> None:
+    runner = Mock(spec=DataPlaneRunner)
+    runner.run_partition.return_value.as_dict.return_value = {"run_id": "SIMULATED-reread"}
+    runner.settle_order_run.return_value = [{"run_id": "SIMULATED"}]
+    from_env = Mock(return_value=runner)
+    config = Mock(return_value=SimpleNamespace(max_records_per_run=1_000))
+    monkeypatch.setattr(DataPlaneRunner, "from_env", from_env)
+    monkeypatch.setattr(DataPlaneConfig, "from_env", config)
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    if "--settle-run" in options:
+        at = options.index("--settle-run") + 1
+        options = [
+            *options[:at], "00000000-0000-4000-8000-000000000001", *options[at:],
+            "--settlement-reason", "SIMULATED", "--settlement-evidence", "SIMULATED",
+            "--settlement-approved-by", "approver", "--settlement-approved-at", "2026-03-10",
+            "--settlement-recorded-by", "operator",
+        ]
+    argv = [
+        "--kind", "orders", "--start", start.isoformat(),
+        "--end", (start + timedelta(days=days)).isoformat(),
+        "--partition-days", str(partition_days), *options,
+    ]
+    if refusal is None:
+        assert main(argv) == 0
+        (_, window), _ = runner.run_partition.call_args
+        assert runner.run_partition.call_count == 1
+        assert window.end - window.start == timedelta(days=days)
+        assert runner.settle_order_run.called is ("--settle-run" in options)
+        return
+    with pytest.raises((SystemExit, ValueError)) as refused:
+        main(argv)
+    assert refusal in f"{refused.value} {capsys.readouterr().err}"
+    # Refused before the source or the database is even configured.
+    config.assert_not_called()
+    from_env.assert_not_called()
+
+
+@pytest.mark.parametrize("kind", ["trade", "device_log"])
+def test_large_sources_keep_their_one_day_partitions(monkeypatch, kind: str) -> None:
+    from_env = Mock()
+    monkeypatch.setattr(DataPlaneRunner, "from_env", from_env)
+    with pytest.raises(SystemExit, match="one-day partitions"):
+        main([
+            "--kind", kind, "--start", "2026-01-01", "--end", "2026-01-03",
+            "--partition-days", "2", f"--allow-{kind.replace('_', '-')}",
+        ])
+    from_env.assert_not_called()

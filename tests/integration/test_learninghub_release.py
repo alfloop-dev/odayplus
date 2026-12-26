@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from threading import Barrier
 from unittest.mock import patch
+from uuid import uuid4
 
 import pytest
 
@@ -17,6 +19,7 @@ from models.shared_ml import (
 )
 from modules.learninghub import (
     InMemoryLearningHubRepository,
+    LearningHubConflictError,
     LearningHubError,
     LearningHubReleaseFenced,
     LearningHubService,
@@ -37,11 +40,18 @@ from shared.infrastructure.persistence import (
     SqliteDocumentStore,
     SqliteEngine,
 )
+from shared.infrastructure.persistence.postgresql import PostgresEngine
+from tests.integration._learninghub_fixtures import (
+    DEFAULT_MODEL_NAME,
+)
 from tests.integration._learninghub_fixtures import (
     dataset_rows as _rows,
 )
 from tests.integration._learninghub_fixtures import (
     model_card as _model_card,
+)
+from tests.integration._learninghub_fixtures import (
+    model_performance_policy_for_model as _policy_for_model,
 )
 from tests.integration._learninghub_fixtures import (
     model_version as _model_version,
@@ -1174,10 +1184,16 @@ def test_durable_release_revision_rolls_back_on_failure_and_survives_restart(
         reopened_engine.close()
 
 
-def _release_full(service: LearningHubService, *, version: str, rollback_target: str):
+def _release_full(
+    service: LearningHubService,
+    *,
+    version: str,
+    rollback_target: str,
+    model_name: str = "forecast_revenue_interval",
+):
     return _request_release(
         service,
-        model_name="forecast_revenue_interval",
+        model_name=model_name,
         version=version,
         release_type=ReleaseType.FULL,
         reason="promote validated champion",
@@ -1626,7 +1642,10 @@ def test_release_fails_closed_when_required_governance_tags_are_not_projected(
     assert repository.get_model_version(v2.model_name, v2.version).stage is ModelStage.DEV
 
 
-def _release_api_client(repository: InMemoryLearningHubRepository, registry, *, publish_enabled=False):
+def _release_api_client(
+    repository: InMemoryLearningHubRepository, registry, *, publish_enabled=False,
+    artifact_store=None,
+):
     from fastapi import FastAPI, Request
     from fastapi.testclient import TestClient
 
@@ -1652,6 +1671,7 @@ def _release_api_client(repository: InMemoryLearningHubRepository, registry, *, 
             repository=repository,
             registry=registry,
             audit_log=InMemoryAuditLog(),
+            artifact_store=artifact_store,
             feature_flags=owner, job_queue=queue,
         )
     )
@@ -2207,3 +2227,1366 @@ def test_monitor_http_real_numeric_zero_and_optional_baseline_keep_trusted_actor
     assert events[0].correlation_id == "corr-monitor-raw-wire"
     assert repository.get_release_decision(decision.release_id) == decision
     assert repository.get_alias(decision.model_name, ModelAlias.PRODUCTION) is None
+
+
+def test_register_model_version_rejects_mismatched_card_and_validation_identity() -> None:
+    from shared.auth import Role
+    from tests.integration._authz import auth_headers
+
+    repository = InMemoryLearningHubRepository()
+    registry = MlflowRegistryAdapter(repository)
+    service = LearningHubService(
+        repository=repository,
+        registry=registry,
+        audit_log=InMemoryAuditLog(),
+    )
+    snapshot = service.register_dataset_snapshot(_rows(), dataset_snapshot_id="shared-snap-reg")
+    other_snapshot = service.register_dataset_snapshot(
+        _rows(), dataset_snapshot_id="other-snap-reg"
+    )
+    thresholds = (MetricThreshold("w4_smape", max_value=0.12),)
+    candidate = _model_version("2.0.0", snapshot.dataset_snapshot_id)
+    valid_run = service.validate_candidate(
+        model_name=candidate.model_name,
+        model_version=candidate.version,
+        dataset_snapshot_id=snapshot.dataset_snapshot_id,
+        metrics={"w4_smape": 0.10, "p80_coverage": 0.82},
+        baseline_metrics={"w4_smape": 0.15, "p80_coverage": 0.78},
+        thresholds=thresholds,
+    )
+    wrong_model_run = service.validate_candidate(
+        model_name="other_model_name",
+        model_version=candidate.version,
+        dataset_snapshot_id=snapshot.dataset_snapshot_id,
+        metrics={"w4_smape": 0.10, "p80_coverage": 0.82},
+        baseline_metrics={"w4_smape": 0.15, "p80_coverage": 0.78},
+        thresholds=thresholds,
+    )
+    wrong_version_run = service.validate_candidate(
+        model_name=candidate.model_name,
+        model_version="9.9.9",
+        dataset_snapshot_id=snapshot.dataset_snapshot_id,
+        metrics={"w4_smape": 0.10, "p80_coverage": 0.82},
+        baseline_metrics={"w4_smape": 0.15, "p80_coverage": 0.78},
+        thresholds=thresholds,
+    )
+    wrong_snapshot_run = service.validate_candidate(
+        model_name=candidate.model_name,
+        model_version=candidate.version,
+        dataset_snapshot_id=other_snapshot.dataset_snapshot_id,
+        metrics={"w4_smape": 0.10, "p80_coverage": 0.82},
+        baseline_metrics={"w4_smape": 0.15, "p80_coverage": 0.78},
+        thresholds=thresholds,
+    )
+    valid_card = _model_card(
+        candidate.version,
+        snapshot.dataset_snapshot_id,
+        valid_run.validation_run_id,
+    )
+
+    cases = [
+        (
+            replace(valid_card, validation_run_id=wrong_model_run.validation_run_id),
+            wrong_model_run,
+            "validation run model name",
+        ),
+        (
+            replace(valid_card, validation_run_id=wrong_version_run.validation_run_id),
+            wrong_version_run,
+            "validation run version",
+        ),
+        (
+            replace(valid_card, validation_run_id=wrong_snapshot_run.validation_run_id),
+            wrong_snapshot_run,
+            "validation run dataset does not match model version",
+        ),
+        (
+            replace(valid_card, model_name="other_model_name"),
+            valid_run,
+            "model card model name",
+        ),
+        (
+            replace(valid_card, model_version="9.9.9"),
+            valid_run,
+            "model card version",
+        ),
+        (
+            replace(valid_card, dataset_snapshot_id=other_snapshot.dataset_snapshot_id),
+            valid_run,
+            "model card dataset does not match model version",
+        ),
+        (
+            replace(valid_card, validation_run_id="vr-mismatch"),
+            valid_run,
+            "model card validation run does not match",
+        ),
+    ]
+    for bad_card, bad_run, expected_error in cases:
+        with pytest.raises(LearningHubError, match=expected_error):
+            service.register_model_version(
+                model_version=candidate,
+                model_card=bad_card,
+                validation_run=bad_run,
+            )
+        assert repository.get_model_version(candidate.model_name, candidate.version) is None
+        assert repository.get_model_card(candidate.model_name, candidate.version) is None
+
+    client = _release_api_client(repository, registry)
+    response = client.get(
+        f"/learninghub/models/{candidate.model_name}",
+        headers=auth_headers(Role.MODEL_OWNER, subject="ml-owner"),
+    )
+    assert response.status_code == 200
+    assert response.json()["versions"] == []
+
+
+@pytest.mark.parametrize(
+    "release_type",
+    [ReleaseType.SHADOW, ReleaseType.CANARY, ReleaseType.FULL],
+)
+@pytest.mark.parametrize(
+    "mismatch_kind,error_pattern",
+    [
+        ("validation_model_name", "validation run model name"),
+        ("validation_model_version", "validation run version"),
+        ("validation_snapshot", "validation run dataset does not match model version"),
+        ("card_model_name", "model card model name"),
+        ("card_model_version", "model card version"),
+        ("card_snapshot", "model card dataset does not match model version"),
+    ],
+)
+def test_release_gate_rejects_mismatched_validation_and_card_after_restart(
+    tmp_path,
+    release_type: ReleaseType,
+    mismatch_kind: str,
+    error_pattern: str,
+) -> None:
+    from shared.auth import Role
+    from tests.integration._authz import auth_headers
+
+    db_path = tmp_path / "validation-binding.db"
+    engine = SqliteEngine(str(db_path))
+    try:
+        repository = DurableLearningHubRepository(SqliteDocumentStore(engine))
+        registry = MlflowRegistryAdapter(repository)
+        service = LearningHubService(
+            repository=repository,
+            registry=registry,
+            audit_log=DurableAuditLog(engine),
+        )
+        enable_model_publish(service, tenant_id="tenant-modeling")
+        v1 = _prepare_candidate(service, "1.0.0")
+        v2 = _prepare_candidate(service, "1.1.0")
+        other_snapshot = service.register_dataset_snapshot(
+            _rows(), dataset_snapshot_id="other-snap-gate"
+        )
+        card_v1 = repository.get_model_card(v1.model_name, v1.version)
+        val_v1 = repository.get_validation_run(card_v1.validation_run_id)
+        val_v2 = repository.get_validation_run(
+            repository.get_model_card(v2.model_name, v2.version).validation_run_id
+        )
+
+        # Put a valid passing validation run on the SAME dataset snapshot under a different model.
+        if mismatch_kind == "validation_model_name":
+            foreign = replace(
+                val_v1,
+                validation_run_id="vr-foreign-model",
+                model_name="other_model_name",
+            )
+            repository.save_validation_run(foreign)
+            repository.save_model_card(
+                replace(card_v1, validation_run_id=foreign.validation_run_id)
+            )
+        elif mismatch_kind == "validation_model_version":
+            repository.save_model_card(
+                replace(card_v1, validation_run_id=val_v2.validation_run_id)
+            )
+        elif mismatch_kind == "validation_snapshot":
+            other_run = replace(
+                val_v1,
+                validation_run_id="vr-other-snapshot",
+                dataset_snapshot_id=other_snapshot.dataset_snapshot_id,
+            )
+            repository.save_validation_run(other_run)
+            repository.save_model_card(
+                replace(card_v1, validation_run_id=other_run.validation_run_id)
+            )
+        elif mismatch_kind == "card_model_name":
+            repository._store.put(
+                repository._CARDS,
+                f"{v1.model_name}:{v1.version}",
+                replace(card_v1, model_name="other_model_name"),
+                group_key=v1.model_name,
+            )
+        elif mismatch_kind == "card_model_version":
+            repository._store.put(
+                repository._CARDS,
+                f"{v1.model_name}:{v1.version}",
+                replace(card_v1, model_version="9.9.9"),
+                group_key=v1.model_name,
+            )
+        elif mismatch_kind == "card_snapshot":
+            repository.save_model_card(
+                replace(card_v1, dataset_snapshot_id=other_snapshot.dataset_snapshot_id)
+            )
+    finally:
+        engine.close()
+
+    reopened = SqliteEngine(str(db_path))
+    try:
+        repository = DurableLearningHubRepository(SqliteDocumentStore(reopened))
+        registry = MlflowRegistryAdapter(repository)
+        service = LearningHubService(
+            repository=repository,
+            registry=registry,
+            audit_log=DurableAuditLog(reopened),
+        )
+        with pytest.raises(LearningHubError, match=error_pattern):
+            _request_release(
+                service,
+                model_name=v1.model_name,
+                version=v1.version,
+                release_type=release_type,
+                reason="must reject mismatched validation/card identity",
+                approval_id=f"approval-mismatch-{release_type.value}-{mismatch_kind}",
+                rollback_target=v1.version,
+                monitoring_window="48h",
+                success_criteria=("binding matches",),
+                fail_criteria=("binding mismatch accepted",),
+            )
+        assert repository.get_release_revision(v1.model_name) == 0
+        assert repository.list_release_sagas(v1.model_name) == []
+        for alias in ModelAlias:
+            assert repository.get_alias(v1.model_name, alias) is None
+
+        client = _release_api_client(repository, registry)
+        response = client.get(
+            f"/learninghub/models/{v1.model_name}",
+            headers=auth_headers(Role.MODEL_OWNER, subject="ml-owner"),
+        )
+        assert response.status_code == 200
+        by_version = {item["version"]: item for item in response.json()["versions"]}
+        assert "validation_run" not in by_version[v1.version]
+        assert by_version[v2.version]["validation_run"]["validation_run_id"] == val_v2.validation_run_id
+    finally:
+        reopened.close()
+
+
+@pytest.mark.parametrize("field,value", [("model_name", "other-model"), ("model_version", "9.9.9")])
+@pytest.mark.parametrize("phase", ["stage", "alias"])
+@pytest.mark.parametrize("release_type", [ReleaseType.SHADOW, ReleaseType.CANARY, ReleaseType.FULL])
+def test_release_rechecks_validation_binding_at_each_effect_boundary(
+    monkeypatch, field: str, value: str, phase: str, release_type: ReleaseType,
+) -> None:
+    from shared.auth import Role
+    from tests.integration._authz import auth_headers
+
+    repository = InMemoryLearningHubRepository()
+    registry = MlflowRegistryAdapter(repository)
+    service = LearningHubService(repository=repository, registry=registry)
+    enable_model_publish(service, tenant_id="tenant-modeling")
+    previous = _prepare_candidate(service, "1.0.0")
+    _release_full(service, version=previous.version, rollback_target=previous.version)
+    candidate = _prepare_candidate(service, "1.1.0")
+    card = repository.get_model_card(candidate.model_name, candidate.version)
+    validation = repository.get_validation_run(card.validation_run_id)
+    save_saga = service._save_saga
+
+    def replace_validation_after_gate(saga, **changes):
+        saved = save_saga(saga, **changes)
+        if ((phase == "stage" and "attempt" in changes)
+            or (phase == "alias" and changes.get("state") is ReleaseSagaState.MODEL_STATE_APPLIED)):
+            # Bypass repository binding check to simulate legacy storage corruption
+            # and prove the saga still re-verifies binding at each effect boundary.
+            repository._validation_runs[validation.validation_run_id] = replace(
+                validation, **{field: value}
+            )
+        return saved
+
+    monkeypatch.setattr(service, "_save_saga", replace_validation_after_gate)
+    with pytest.raises(LearningHubError, match="compensated") as error:
+        _request_release(
+            service, model_name=candidate.model_name, version=candidate.version,
+            release_type=release_type, reason="binding must be checked at each write boundary",
+            approval_id=f"replace-run-{phase}-{field}", rollback_target=previous.version,
+            monitoring_window="24h", success_criteria=("same validation",),
+            fail_criteria=("foreign validation",),
+        )
+    assert "validation run" in str(error.value.__cause__)
+    assert repository.get_model_version(candidate.model_name, candidate.version).stage is ModelStage.DEV
+    for alias in (ModelAlias.PRODUCTION, ModelAlias.CHAMPION):
+        assert repository.get_alias(candidate.model_name, alias).version == previous.version
+        assert registry.get_by_alias(model_name=candidate.model_name, alias=alias).version == previous.version
+    assert repository.get_alias(candidate.model_name, ModelAlias.SHADOW) is None
+    assert repository.get_alias(candidate.model_name, ModelAlias.CANARY) is None
+    response = _release_api_client(repository, registry).get(
+        f"/learninghub/models/{candidate.model_name}",
+        headers=auth_headers(Role.MODEL_OWNER, subject="ml-owner"),
+    )
+    assert response.status_code == 200
+    by_version = {item["version"]: item for item in response.json()["versions"]}
+    assert "validation_run" not in by_version[candidate.version]
+    assert by_version[previous.version]["validation_run"]["model_version"] == previous.version
+
+
+@pytest.mark.parametrize(
+    "release_type,role,approver,expected",
+    [
+        ("SHADOW", "automated-validation-gate", "ml-owner", 201),
+        ("SHADOW", "model-review-board", "ml-owner", 403),
+        ("SHADOW", "model-owner", "ml-owner", 422),
+        ("CANARY", "automated-validation-gate", "ml-owner", 403),
+        ("FULL", "automated-validation-gate", "ml-owner", 403),
+        ("ROLLBACK", "automated-validation-gate", "ml-owner", 403),
+        ("CANARY", "automated-validation-gate", "reviewer-a", 422),
+        ("FULL", "automated-validation-gate", "reviewer-a", 422),
+        ("CANARY", "model-review-board", "reviewer-a", 201),
+        ("FULL", "model-risk-owner", "reviewer-a", 201),
+    ],
+)
+def test_release_api_uses_recorded_approval_policy(
+    release_type: str, role: str, approver: str, expected: int,
+) -> None:
+    from shared.auth import Role
+    from tests.integration._authz import auth_headers
+
+    repository = InMemoryLearningHubRepository()
+    registry = MlflowRegistryAdapter(repository)
+    service = LearningHubService(repository=repository, registry=registry)
+    candidate = _prepare_candidate(service, "1.0.0")
+    card = repository.get_model_card(candidate.model_name, candidate.version)
+    repository.save_model_card(replace(card, approvals=(ModelCardApproval(approver=approver, role=role),)))
+    client = _release_api_client(repository, registry, publish_enabled=True)
+    headers = auth_headers(Role.MODEL_OWNER, subject="ml-owner")
+    body = _release_body(release_type=release_type, approved_by=approver)
+    spoofed = client.post("/learninghub/releases", json={**body, "requested_by": "other-actor"}, headers=headers)
+    assert spoofed.status_code == 403
+    assert spoofed.json()["detail"]["code"] == "UNTRUSTED_RELEASE_ACTOR"
+    response = client.post("/learninghub/releases", json=body, headers=headers)
+    assert response.status_code == expected, response.text
+    if expected == 201:
+        assert response.json()["requested_by"] == "ml-owner"
+        assert response.json()["approved_by"] == approver
+    elif expected == 403:
+        assert response.json()["detail"]["code"] == "MODEL_RELEASE_SELF_REVIEW"
+    else:
+        assert "governance role" in response.json()["detail"]
+    if expected != 201:
+        assert repository.get_release_revision(candidate.model_name) == 0
+        assert all(repository.get_alias(candidate.model_name, alias) is None for alias in ModelAlias)
+
+
+def test_request_release_shadow_automated_gate_vs_tier2_governance_boundary() -> None:
+    repository = InMemoryLearningHubRepository()
+    registry = MlflowRegistryAdapter(repository)
+    service = LearningHubService(
+        repository=repository,
+        registry=registry,
+        audit_log=InMemoryAuditLog(),
+    )
+    enable_model_publish(service, tenant_id="tenant-modeling")
+    candidate = _prepare_candidate(service, "1.0.0")
+    card = repository.get_model_card(candidate.model_name, candidate.version)
+    repository.save_model_card(
+        replace(
+            card,
+            approvals=(
+                ModelCardApproval(
+                    approver="ml-owner",
+                    role="automated-validation-gate",
+                ),
+            ),
+        )
+    )
+
+    for prod_type in (ReleaseType.CANARY, ReleaseType.FULL):
+        with pytest.raises(LearningHubError, match="self-review is prohibited"):
+            _request_release(
+                service,
+                model_name=candidate.model_name,
+                version=candidate.version,
+                release_type=prod_type,
+                reason="automated gate must not self-approve prod",
+                approval_id=f"approval-auto-deny-{prod_type.value}",
+                rollback_target=candidate.version,
+                monitoring_window="48h",
+                success_criteria=("ok",),
+                fail_criteria=("fail",),
+                requested_by="ml-owner",
+                approved_by="ml-owner",
+            )
+        with pytest.raises(LearningHubError, match="governance role"):
+            _request_release(
+                service,
+                model_name=candidate.model_name,
+                version=candidate.version,
+                release_type=prod_type,
+                reason="automated gate must not approve prod even with distinct requester",
+                approval_id=f"approval-auto-role-deny-{prod_type.value}",
+                rollback_target=candidate.version,
+                monitoring_window="48h",
+                success_criteria=("ok",),
+                fail_criteria=("fail",),
+                requested_by="other-operator",
+                approved_by="ml-owner",
+            )
+
+    decision = _request_release(
+        service,
+        model_name=candidate.model_name,
+        version=candidate.version,
+        release_type=ReleaseType.SHADOW,
+        reason="tier 1 shadow automated validation gate",
+        approval_id="approval-auto-shadow-ok",
+        rollback_target=None,
+        monitoring_window="24h",
+        success_criteria=("shadow ok",),
+        fail_criteria=("shadow fail",),
+        requested_by="ml-owner",
+        approved_by="ml-owner",
+    )
+    assert decision.release_type is ReleaseType.SHADOW
+    assert repository.get_alias(candidate.model_name, ModelAlias.SHADOW).version == candidate.version
+
+
+def _patient_sqlite_engine(path) -> SqliteEngine:
+    """Wait for the other connection's whole registration, MLflow writes included.
+
+    SQLite gives up on a held write lock after five seconds, which a loaded host
+    can exceed. These cases check that writers serialize, not how fast they are;
+    PostgreSQL waits on its advisory key without that limit.
+    """
+    engine = SqliteEngine(str(path))
+    engine.execute("PRAGMA busy_timeout=120000")
+    return engine
+
+
+@pytest.mark.parametrize("durable", [False, True], ids=["in-memory", "durable-sqlite"])
+@pytest.mark.parametrize("rebind_field", ["model_name", "model_version", "dataset_snapshot_id"])
+def test_register_atomically_rejects_global_validation_run_id_rebind_and_keeps_original(
+    tmp_path, durable: bool, rebind_field: str,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from modules.learninghub.infrastructure.repositories import LearningHubReleaseConflict
+    from shared.auth import Role
+    from tests.integration._authz import auth_headers
+
+    db_path = tmp_path / f"val-rebind-{rebind_field}.db"
+    engine_a = _patient_sqlite_engine(db_path) if durable else None
+    engine_b = _patient_sqlite_engine(db_path) if durable else None
+    try:
+        repo_a = (
+            DurableLearningHubRepository(SqliteDocumentStore(engine_a))
+            if durable
+            else InMemoryLearningHubRepository()
+        )
+        repo_b = (
+            DurableLearningHubRepository(SqliteDocumentStore(engine_b))
+            if durable
+            else repo_a
+        )
+        audit_a = DurableAuditLog(engine_a) if durable else InMemoryAuditLog()
+        audit_b = DurableAuditLog(engine_b) if durable else audit_a
+        service_a = LearningHubService(
+            repository=repo_a, registry=MlflowRegistryAdapter(repo_a), audit_log=audit_a
+        )
+        service_b = (
+            LearningHubService(
+                repository=repo_b, registry=MlflowRegistryAdapter(repo_b), audit_log=audit_b
+            )
+            if durable
+            else service_a
+        )
+        enable_model_publish(service_a, tenant_id="tenant-modeling")
+        snap_a = service_a.register_dataset_snapshot(_rows(), dataset_snapshot_id="snap-bind-a")
+        snap_b = service_a.register_dataset_snapshot(_rows(), dataset_snapshot_id="snap-bind-b")
+        original = _prepare_candidate(service_a, "1.0.0")
+        _release_full(service_a, version=original.version, rollback_target=original.version)
+        orig_card = repo_a.get_model_card(original.model_name, original.version)
+        orig_val = repo_a.get_validation_run(orig_card.validation_run_id)
+        shared_run_id = orig_val.validation_run_id
+
+        # Identical replay is idempotent and does not disturb original version or aliases.
+        replayed = service_a.register_model_version(
+            model_version=repo_a.get_model_version(original.model_name, original.version),
+            model_card=orig_card,
+            validation_run=orig_val,
+        )
+        assert replayed.version == original.version
+
+        # Same identity with mutated evidence is rejected at register_model_version.
+        with pytest.raises(LearningHubConflictError, match="different evidence"):
+            service_a.register_model_version(
+                model_version=original,
+                model_card=orig_card,
+                validation_run=replace(orig_val, metrics={"w4_smape": 0.01}),
+            )
+
+        # Build a conflicting (ModelVersion, ModelCard, ValidationRun) sharing validation_run_id.
+        if rebind_field == "model_name":
+            conflict_model_name = "other_bound_model"
+            conflict_version = original.version
+            conflict_snap = original.dataset_snapshot_id
+        elif rebind_field == "model_version":
+            conflict_model_name = original.model_name
+            conflict_version = "9.9.9"
+            conflict_snap = original.dataset_snapshot_id
+        else:
+            conflict_model_name = original.model_name
+            conflict_version = "2.0.0"
+            conflict_snap = snap_b.dataset_snapshot_id
+        del snap_a
+
+        conflict_mv = _model_version(conflict_version, conflict_snap)._replace(
+            model_name=conflict_model_name
+        )
+        conflict_val = replace(
+            orig_val,
+            validation_run_id=shared_run_id,
+            model_name=conflict_model_name,
+            model_version=conflict_version,
+            dataset_snapshot_id=conflict_snap,
+        )
+        conflict_card = replace(
+            orig_card,
+            model_name=conflict_model_name,
+            model_version=conflict_version,
+            dataset_snapshot_id=conflict_snap,
+            validation_run_id=shared_run_id,
+        )
+
+        # Direct repository save rejects cross-identity rebind atomically.
+        with pytest.raises(LearningHubReleaseConflict, match="already bound to"):
+            repo_b.save_validation_run(conflict_val)
+
+        # Concurrent register attempts serialize; conflicting candidate is rejected before writes.
+        def try_register_conflict() -> str:
+            try:
+                service_b.register_model_version(
+                    model_version=conflict_mv,
+                    model_card=conflict_card,
+                    validation_run=conflict_val,
+                )
+                return "accepted"
+            except LearningHubConflictError:
+                return "rejected"
+
+        def try_replay_original() -> str:
+            service_a.register_model_version(
+                model_version=repo_a.get_model_version(original.model_name, original.version),
+                model_card=orig_card,
+                validation_run=orig_val,
+            )
+            return "replayed"
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_conflict = pool.submit(try_register_conflict)
+            f_replay = pool.submit(try_replay_original)
+            assert f_conflict.result() == "rejected"
+            assert f_replay.result() == "replayed"
+
+        assert repo_a.get_validation_run(shared_run_id) == orig_val
+        assert repo_a.get_model_version(conflict_model_name, conflict_version) is None
+        assert repo_a.get_model_card(conflict_model_name, conflict_version) is None
+        assert repo_a.get_alias(original.model_name, ModelAlias.PRODUCTION).version == original.version
+        assert repo_a.get_alias(original.model_name, ModelAlias.CHAMPION).version == original.version
+
+        client = _release_api_client(repo_a, service_a.registry)
+        headers = auth_headers(Role.MODEL_OWNER, subject="ml-owner")
+        detail = client.get(f"/learninghub/models/{original.model_name}", headers=headers)
+        assert detail.status_code == 200
+        versions = {item["version"]: item for item in detail.json()["versions"]}
+        assert list(versions.keys()) == [original.version]
+        assert versions[original.version]["validation_run"]["validation_run_id"] == shared_run_id
+        assert versions[original.version]["validation_run"]["model_name"] == original.model_name
+        assert versions[original.version]["validation_run"]["model_version"] == original.version
+        assert versions[original.version]["validation_run"]["dataset_snapshot_id"] == original.dataset_snapshot_id
+
+        listed = client.get("/learninghub/models", headers=headers)
+        assert listed.status_code == 200
+        assert [item["model_name"] for item in listed.json()["items"]] == [original.model_name]
+    finally:
+        if engine_a is not None:
+            engine_a.close()
+        if engine_b is not None:
+            engine_b.close()
+
+
+def test_concurrent_first_register_same_validation_run_id_allows_only_one_owner(tmp_path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    db_path = tmp_path / "concurrent-val-id.db"
+    engine_a = _patient_sqlite_engine(db_path)
+    engine_b = _patient_sqlite_engine(db_path)
+    try:
+        repo_a = DurableLearningHubRepository(SqliteDocumentStore(engine_a))
+        repo_b = DurableLearningHubRepository(SqliteDocumentStore(engine_b))
+        service_a = LearningHubService(
+            repository=repo_a,
+            registry=MlflowRegistryAdapter(repo_a),
+            audit_log=DurableAuditLog(engine_a),
+        )
+        service_b = LearningHubService(
+            repository=repo_b,
+            registry=MlflowRegistryAdapter(repo_b),
+            audit_log=DurableAuditLog(engine_b),
+        )
+        snap = service_a.register_dataset_snapshot(_rows(), dataset_snapshot_id="shared-race-snap")
+        shared_id = "vr-global-race-001"
+        base_run = service_a.validate_candidate(
+            model_name="model_alpha",
+            model_version="1.0.0",
+            dataset_snapshot_id=snap.dataset_snapshot_id,
+            metrics={"w4_smape": 0.10, "p80_coverage": 0.82},
+            baseline_metrics={"w4_smape": 0.15, "p80_coverage": 0.78},
+            thresholds=(MetricThreshold("w4_smape", max_value=0.12),),
+        )
+        run_a = replace(base_run, validation_run_id=shared_id, model_name="model_alpha")
+        run_b = replace(base_run, validation_run_id=shared_id, model_name="model_beta")
+        mv_a = _model_version("1.0.0", snap.dataset_snapshot_id)._replace(model_name="model_alpha")
+        mv_b = _model_version("1.0.0", snap.dataset_snapshot_id)._replace(model_name="model_beta")
+        card_a = _model_card("1.0.0", snap.dataset_snapshot_id, shared_id, model_name="model_alpha")
+        card_b = _model_card("1.0.0", snap.dataset_snapshot_id, shared_id, model_name="model_beta")
+
+        def register_one(service, mv, card, run) -> str:
+            try:
+                service.register_model_version(
+                    model_version=mv, model_card=card, validation_run=run
+                )
+                return f"ok:{mv.model_name}"
+            except LearningHubConflictError:
+                return f"conflict:{mv.model_name}"
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fa = pool.submit(register_one, service_a, mv_a, card_a, run_a)
+            fb = pool.submit(register_one, service_b, mv_b, card_b, run_b)
+            results = sorted((fa.result(), fb.result()))
+
+        assert (results == ["conflict:model_beta", "ok:model_alpha"]) or (
+            results == ["conflict:model_alpha", "ok:model_beta"]
+        )
+        winner = "model_alpha" if "ok:model_alpha" in results else "model_beta"
+        loser = "model_beta" if winner == "model_alpha" else "model_alpha"
+        assert repo_a.get_validation_run(shared_id).model_name == winner
+        assert repo_a.get_model_version(winner, "1.0.0") is not None
+        assert repo_a.get_model_version(loser, "1.0.0") is None
+        assert repo_a.get_model_card(loser, "1.0.0") is None
+    finally:
+        engine_a.close()
+        engine_b.close()
+
+
+@pytest.mark.parametrize("durable", [False, True], ids=["in-memory", "durable-sqlite"])
+@pytest.mark.parametrize("release_type", [ReleaseType.SHADOW, ReleaseType.CANARY, ReleaseType.FULL])
+def test_release_compensates_when_named_approval_revoked_after_stage_with_other_approval_present(
+    tmp_path, monkeypatch, durable: bool, release_type: ReleaseType,
+) -> None:
+    from shared.auth import Role
+    from tests.integration._authz import auth_headers
+
+    db_path = tmp_path / f"saga-revoke-{release_type.value}.db"
+    engine = SqliteEngine(str(db_path)) if durable else None
+    engine_b = SqliteEngine(str(db_path)) if durable else None
+    try:
+        repository = (
+            DurableLearningHubRepository(SqliteDocumentStore(engine))
+            if durable
+            else InMemoryLearningHubRepository()
+        )
+        registry = MlflowRegistryAdapter(repository)
+        audit_log = DurableAuditLog(engine) if durable else InMemoryAuditLog()
+        service = LearningHubService(
+            repository=repository, registry=registry, audit_log=audit_log
+        )
+        enable_model_publish(service, tenant_id="tenant-modeling")
+        previous = _prepare_candidate(service, "1.0.0")
+        _release_full(service, version=previous.version, rollback_target=previous.version)
+        candidate = _prepare_candidate(service, "1.1.0")
+        card = repository.get_model_card(candidate.model_name, candidate.version)
+        repository.save_model_card(
+            replace(
+                card,
+                approvals=(
+                    ModelCardApproval(approver="reviewer-a", role="model-review-board"),
+                    ModelCardApproval(approver="reviewer-b", role="model-risk-owner"),
+                ),
+            )
+        )
+        if durable:
+            # Use a separate SQLite connection to simulate concurrent revocation
+            # between _release_effects steps without self-deadlocking on engine.lock.
+            repo_b = DurableLearningHubRepository(SqliteDocumentStore(engine_b))
+            client = _release_api_client(repo_b, MlflowRegistryAdapter(repo_b))
+        else:
+            client = _release_api_client(repository, registry)
+        save_saga = service._save_saga
+        revoked = False
+
+        def revoke_named_approval_after_stage(saga, **changes):
+            nonlocal revoked
+            saved = save_saga(saga, **changes)
+            if not revoked and changes.get("state") is ReleaseSagaState.MODEL_STATE_APPLIED:
+                revoked = True
+                resp = client.post(
+                    f"/learninghub/models/{candidate.model_name}/versions/{candidate.version}/approval",
+                    json={"decision": "rejected"},
+                    headers=auth_headers(Role.RELEASE_OWNER, subject="reviewer-a"),
+                )
+                assert resp.status_code == 200, resp.text
+                updated_card = repository.get_model_card(candidate.model_name, candidate.version)
+                # Another approver remains approved, proving is_approved alone is insufficient.
+                assert updated_card.is_approved is True
+            return saved
+
+        monkeypatch.setattr(service, "_save_saga", revoke_named_approval_after_stage)
+        with pytest.raises(LearningHubError, match="compensated") as exc_info:
+            _request_release(
+                service,
+                model_name=candidate.model_name,
+                version=candidate.version,
+                release_type=release_type,
+                reason="named approval revoked after stage",
+                approval_id=f"approval-revoke-{release_type.value}",
+                rollback_target=previous.version,
+                monitoring_window="24h",
+                success_criteria=("ok",),
+                fail_criteria=("revoked",),
+                requested_by="ml-owner",
+                approved_by="reviewer-a",
+            )
+        assert revoked is True
+        assert "reviewer-a" in str(exc_info.value.__cause__)
+        sagas = repository.list_release_sagas(candidate.model_name)
+        assert sagas[-1].state is ReleaseSagaState.COMPENSATED
+        assert repository.get_release_decision(sagas[-1].release_id) is None
+        assert repository.get_model_version(candidate.model_name, candidate.version).stage is ModelStage.DEV
+        assert repository.get_alias(candidate.model_name, ModelAlias.PRODUCTION).version == previous.version
+        assert registry.get_by_alias(model_name=candidate.model_name, alias=ModelAlias.PRODUCTION).version == previous.version
+        assert repository.get_alias(candidate.model_name, ModelAlias.SHADOW) is None
+        assert repository.get_alias(candidate.model_name, ModelAlias.CANARY) is None
+    finally:
+        if engine is not None:
+            engine.close()
+        if engine_b is not None:
+            engine_b.close()
+
+
+@pytest.mark.parametrize("release_type", [ReleaseType.SHADOW, ReleaseType.CANARY, ReleaseType.FULL])
+def test_release_compensates_when_card_checksum_changes_after_stage(
+    monkeypatch, release_type: ReleaseType,
+) -> None:
+    repository = InMemoryLearningHubRepository()
+    registry = MlflowRegistryAdapter(repository)
+    service = LearningHubService(repository=repository, registry=registry)
+    enable_model_publish(service, tenant_id="tenant-modeling")
+    previous = _prepare_candidate(service, "1.0.0")
+    _release_full(service, version=previous.version, rollback_target=previous.version)
+    candidate = _prepare_candidate(service, "1.1.0")
+    card = repository.get_model_card(candidate.model_name, candidate.version)
+    save_saga = service._save_saga
+
+    def mutate_card_after_stage(saga, **changes):
+        saved = save_saga(saga, **changes)
+        if changes.get("state") is ReleaseSagaState.MODEL_STATE_APPLIED:
+            # Keep approvals intact so only card checksum detects the drift.
+            repository.save_model_card(
+                replace(card, intended_use="tampered after model state applied")
+            )
+        return saved
+
+    monkeypatch.setattr(service, "_save_saga", mutate_card_after_stage)
+    with pytest.raises(LearningHubError, match="compensated") as exc_info:
+        _request_release(
+            service,
+            model_name=candidate.model_name,
+            version=candidate.version,
+            release_type=release_type,
+            reason="card checksum drift after stage",
+            approval_id=f"approval-checksum-{release_type.value}",
+            rollback_target=previous.version,
+            monitoring_window="24h",
+            success_criteria=("ok",),
+            fail_criteria=("drift",),
+        )
+    assert "changed" in str(exc_info.value.__cause__)
+    assert repository.list_release_sagas(candidate.model_name)[-1].state is ReleaseSagaState.COMPENSATED
+    assert repository.get_model_version(candidate.model_name, candidate.version).stage is ModelStage.DEV
+    assert repository.get_alias(candidate.model_name, ModelAlias.PRODUCTION).version == previous.version
+    assert repository.get_alias(candidate.model_name, ModelAlias.SHADOW) is None
+    assert repository.get_alias(candidate.model_name, ModelAlias.CANARY) is None
+
+
+_REGISTRY_BACKENDS = [
+    "in-memory",
+    "durable-sqlite",
+    pytest.param(
+        "postgresql",
+        marks=pytest.mark.skipif(
+            not os.environ.get("INTAKE_TEST_DATABASE_URL"),
+            reason="INTAKE_TEST_DATABASE_URL is not configured",
+        ),
+    ),
+]
+
+
+def _registry_backend(backend: str, tmp_path, monkeypatch):
+    """Return (engine, repository, artifact store, model name) for one backend."""
+    from models.shared_ml import InMemoryArtifactStore
+    from shared.infrastructure.persistence.repositories import DurableArtifactStore
+
+    if backend == "in-memory":
+        return None, InMemoryLearningHubRepository(), InMemoryArtifactStore(), DEFAULT_MODEL_NAME
+    if backend == "durable-sqlite":
+        engine, name = SqliteEngine(str(tmp_path / "registry.db")), DEFAULT_MODEL_NAME
+    else:
+        # PostgreSQL has no local path to place the default tracking store by, and
+        # a shared test database keeps the models of earlier runs.
+        monkeypatch.setenv("MLFLOW_TRACKING_URI", f"sqlite:///{tmp_path / 'mlflow.db'}")
+        engine, name = (
+            PostgresEngine(
+                os.environ["INTAKE_TEST_DATABASE_URL"],
+                bootstrap=True, validate_schema=False, min_pool_size=1, max_pool_size=2,
+            ),
+            f"{DEFAULT_MODEL_NAME}_{uuid4().hex}",
+        )
+    store = SqliteDocumentStore(engine)
+    return engine, DurableLearningHubRepository(store), DurableArtifactStore(store), name
+
+
+def _registered_state(repository, registry, client, headers, model_name: str, version: str) -> dict:
+    """Everything an operator or the runtime reads back about one registered version."""
+    card = repository.get_model_card(model_name, version)
+    evidence = client.get(f"/learninghub/models/{model_name}/evidence", headers=headers)
+    detail = client.get(f"/learninghub/models/{model_name}", headers=headers)
+    assert (evidence.status_code, detail.status_code) == (200, 200)
+    manifest = evidence.json()
+    manifest.pop("generated_at")
+    return {
+        "version": repository.get_model_version(model_name, version),
+        "remote": registry._to_domain(registry._require_model_version(model_name, version)),
+        "card": card,
+        "run": repository.get_validation_run(card.validation_run_id),
+        "aliases": {
+            alias: (
+                getattr(repository.get_alias(model_name, alias), "version", None),
+                getattr(registry.get_by_alias(model_name=model_name, alias=alias), "version", None),
+            )
+            for alias in ModelAlias
+        },
+        "detail": detail.json(),
+        "evidence": manifest,
+        "runtime": _runtime_admission(registry, model_name),
+    }
+
+
+def _runtime_admission(registry, model_name: str) -> object:
+    """What the production runtime admits for the model's production alias."""
+    from models.shared_ml.production_runtime import MlflowProductionModelRuntime
+
+    runtime = MlflowProductionModelRuntime(
+        tracking_uri=registry.tracking_uri, client=registry.client,
+        model_names={"learninghub": model_name},
+    )
+    production = registry.get_by_alias(model_name=model_name, alias=ModelAlias.PRODUCTION)
+    if production is None:
+        return None
+    # Test models lack production lineage, so compare what the runtime reads
+    # from the registry along with its verdict on it.
+    remote = registry.client.get_model_version_by_alias(model_name, ModelAlias.PRODUCTION.value)
+    read = {
+        "model_version": production.version,
+        "registry_version": str(remote.version),
+        "stage": remote.current_stage,
+        "tags": dict(remote.tags),
+        "aliases": sorted(remote.aliases),
+    }
+    try:
+        read["admission"] = runtime.read_admission(
+            service="learninghub",
+            expected_feature_schema_version=production.feature_schema_version,
+        )
+    except Exception as exc:
+        read["admission"] = ("refused", type(exc).__name__, str(exc))
+    return read
+
+
+@pytest.mark.parametrize("backend", _REGISTRY_BACKENDS)
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "artifact-lineage", "run-lineage", "remote-write", "card-write", "sql-error",
+        "sql-after-remote-version", "sql-after-remote-alias", "commit-failure",
+    ],
+)
+def test_failed_reregistration_keeps_the_registered_version_and_its_evidence(
+    tmp_path, monkeypatch, backend: str, failure: str,
+) -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from apps.api.app.routes.learninghub import create_learninghub_router
+    from shared.auth import Role
+    from tests.integration._authz import auth_headers
+
+    engine, repository, artifacts, name = _registry_backend(backend, tmp_path, monkeypatch)
+    if failure in {"sql-error", "commit-failure"} and engine is None:
+        pytest.skip("only a SQL backend can fail a statement inside its transaction")
+    try:
+        registry = MlflowRegistryAdapter(repository)
+        service = LearningHubService(
+            repository=repository, registry=registry, artifact_store=artifacts,
+            audit_log=DurableAuditLog(engine) if engine is not None else InMemoryAuditLog(),
+        )
+        enable_model_publish(service, tenant_id="tenant-modeling")
+        version = _prepare_candidate(
+            service, "1.0.0", model_name=name, decision_policy=_policy_for_model(name)
+        ).version
+        _release_full(service, version=version, rollback_target=version, model_name=name)
+        app = FastAPI()
+        app.include_router(create_learninghub_router(
+            repository=repository, registry=registry, artifact_store=artifacts))
+        client = TestClient(app)
+        headers = auth_headers(Role.MODEL_OWNER, subject="ml-owner")
+        before = _registered_state(repository, registry, client, headers, name, version)
+        assert before["detail"]["versions"][0]["validation_run"]["passed"] is True
+        assert before["runtime"]["model_version"] == version
+
+        # A new snapshot, run and card that agree with each other.
+        snapshot = service.register_dataset_snapshot(_rows(), dataset_snapshot_id=f"{name}-replacement")
+        run = replace(
+            before["run"],
+            validation_run_id=f"vr-{name}-replacement",
+            dataset_snapshot_id=snapshot.dataset_snapshot_id,
+        )
+        replacement = before["version"]._replace(dataset_snapshot_id=snapshot.dataset_snapshot_id)
+        card = replace(
+            before["card"],
+            dataset_snapshot_id=snapshot.dataset_snapshot_id,
+            validation_run_id=run.validation_run_id,
+        )
+        expected = {
+            "artifact-lineage": "immutable artifact lineage",
+            "run-lineage": "immutable run lineage",
+            "remote-write": "injected remote failure",
+            "card-write": "injected card failure",
+            "sql-error": "no_such_relation",
+            "sql-after-remote-version": "no_such_relation|injected durable failure",
+            "sql-after-remote-alias": "no_such_relation|injected durable failure",
+            "commit-failure": "duplicate key|FOREIGN KEY constraint failed",
+        }[failure]
+        remote_effects = {
+            "remote-write", "sql-after-remote-version", "sql-after-remote-alias", "commit-failure",
+        }
+        remote_writes: list[str] = []
+        inner_completed = False
+        write_tags = registry._write_model_version_tags
+
+        def assert_remote_mutated() -> None:
+            remote_mv = registry._require_model_version(name, version)
+            assert remote_mv.tags.get(registry._tag("dataset_snapshot_id")) == snapshot.dataset_snapshot_id
+            assert remote_mv.current_stage == "Staging"
+            assert registry.get_by_alias(model_name=name, alias=ModelAlias.SHADOW).version == version
+
+        if failure == "artifact-lineage":
+            replacement = replacement._replace(artifact_uri="s3://models/other-artifact")
+        elif failure == "run-lineage":
+            replacement = replacement._replace(run_id="another-training-run")
+        elif failure == "remote-write":
+            transition = registry._transition_mlflow_stage
+
+            def fail_once(*args, **kwargs):
+                monkeypatch.setattr(registry, "_transition_mlflow_stage", transition)
+                raise RuntimeError(expected)
+
+            monkeypatch.setattr(registry, "_transition_mlflow_stage", fail_once)
+        elif failure in {"sql-after-remote-version", "sql-after-remote-alias"}:
+            # MLflow already carries the new tags, stage and an extra alias when
+            # the durable write fails; PostgreSQL then aborts the transaction.
+            assert before["version"].stage is ModelStage.PRODUCTION
+            replacement = replacement._replace(
+                stage=ModelStage.SHADOW,
+                aliases=replacement.aliases | {ModelAlias.SHADOW},
+            )
+            method = "save_model_version" if failure.endswith("version") else "set_alias"
+            durable_write = getattr(repository, method)
+
+            def fail_durable_once(*args, **kwargs):
+                monkeypatch.setattr(repository, method, durable_write)
+                assert_remote_mutated()
+                if engine is not None:
+                    engine.execute("INSERT INTO no_such_relation VALUES (1)")
+                raise RuntimeError("injected durable failure")
+
+            monkeypatch.setattr(repository, method, fail_durable_once)
+        elif failure == "commit-failure":
+            # MLflow already carries the new tags, stage and an extra alias and
+            # register_model_version returns cleanly; the outer database COMMIT
+            # then fails on a deferred constraint violation.
+            assert before["version"].stage is ModelStage.PRODUCTION
+            replacement = replacement._replace(
+                stage=ModelStage.SHADOW,
+                aliases=replacement.aliases | {ModelAlias.SHADOW},
+            )
+            register_remote = registry.register_model_version
+
+            def register_then_fail_commit(*args, **kwargs):
+                nonlocal inner_completed
+                result = register_remote(*args, **kwargs)
+                assert_remote_mutated()
+                inner_completed = True
+                if getattr(engine, "dialect", None) == "postgresql":
+                    engine.execute(
+                        "CREATE TEMP TABLE _test_commit_fail "
+                        "(k INT PRIMARY KEY DEFERRABLE INITIALLY DEFERRED) ON COMMIT DROP"
+                    )
+                    engine.execute("INSERT INTO _test_commit_fail VALUES (1), (1)")
+                else:
+                    engine.execute("PRAGMA defer_foreign_keys = ON")
+                    engine.execute("CREATE TEMP TABLE _test_commit_fail_p (id INT PRIMARY KEY)")
+                    engine.execute(
+                        "CREATE TEMP TABLE _test_commit_fail_c "
+                        "(pid INT REFERENCES _test_commit_fail_p(id))"
+                    )
+                    engine.execute("INSERT INTO _test_commit_fail_c VALUES (999)")
+                return result
+
+            monkeypatch.setattr(registry, "register_model_version", register_then_fail_commit)
+        else:
+            save_card = repository.save_model_card
+
+            def fail_card_once(value):
+                monkeypatch.setattr(repository, "save_model_card", save_card)
+                if failure == "sql-error":
+                    engine.execute("INSERT INTO no_such_relation VALUES (1)")
+                raise RuntimeError(expected)
+
+            monkeypatch.setattr(repository, "save_model_card", fail_card_once)
+
+        def record_tags(*args, **kwargs):
+            remote_writes.append("tags")
+            return write_tags(*args, **kwargs)
+
+        monkeypatch.setattr(registry, "_write_model_version_tags", record_tags)
+        with pytest.raises(Exception, match=expected):
+            service.register_model_version(
+                model_version=replacement, model_card=card, validation_run=run
+            )
+
+        # Lineage and card refusals stop before MLflow; the rest leave remote
+        # writes that are undone only after the transaction has ended.
+        if failure == "commit-failure":
+            assert inner_completed is True
+        assert bool(remote_writes) is (failure in remote_effects)
+        assert repository.get_validation_run(run.validation_run_id) is None
+        assert _registered_state(repository, registry, client, headers, name, version) == before
+    finally:
+        if engine is not None:
+            engine.close()
+
+
+@pytest.mark.parametrize("backend", _REGISTRY_BACKENDS)
+@pytest.mark.parametrize("artifact_kind", ["model", "other"], ids=["existing-slot", "new-slot"])
+def test_registration_api_refusal_keeps_model_artifact_detail_and_evidence(
+    tmp_path, monkeypatch, backend: str, artifact_kind: str,
+) -> None:
+    from shared.auth import Role
+    from tests.integration._authz import auth_headers
+
+    engine, repository, artifacts, name = _registry_backend(backend, tmp_path, monkeypatch)
+    try:
+        registry = MlflowRegistryAdapter(repository)
+        service = LearningHubService(
+            repository=repository, registry=registry, artifact_store=artifacts,
+            audit_log=InMemoryAuditLog(),
+        )
+        for snapshot_id in ("api-original", "api-replacement"):
+            service.register_dataset_snapshot(_rows(), dataset_snapshot_id=f"{name}-{snapshot_id}")
+        client = _release_api_client(repository, registry, artifact_store=artifacts)
+        headers = auth_headers(Role.MODEL_OWNER, subject="ml-owner")
+        path = f"/learninghub/models/{name}/versions"
+        created = client.post(
+            path, json=_registration_body(f"{name}-api-original"), headers=headers
+        )
+        assert created.status_code == 201
+        before = _registered_state(repository, registry, client, headers, name, "2.0.0")
+        slot = f"{name}/2.0.0/{artifact_kind}"
+        slot_before = artifacts.get_artifact(slot)
+        assert (slot_before is not None) is (artifact_kind == "model")
+
+        refused = client.post(
+            path,
+            json={
+                **_registration_body(f"{name}-api-replacement"),
+                "artifact_content": "another-model",
+                "artifact_kind": artifact_kind,
+            },
+            headers=headers,
+        )
+
+        assert refused.status_code == 422
+        assert "immutable artifact lineage" in refused.json()["detail"]
+        assert artifacts.get_artifact(slot) == slot_before
+        after = _registered_state(repository, registry, client, headers, name, "2.0.0")
+        assert after == before
+        entry = after["evidence"]["versions"][0]
+        assert entry["validation_run_id"] == created.json()["validation"]["validation_run_id"]
+        assert entry["artifact_uri"] in {artifact["uri"] for artifact in entry["artifacts"]}
+    finally:
+        if engine is not None:
+            engine.close()
+
+
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "durable-sqlite",
+        pytest.param(
+            "postgresql",
+            marks=pytest.mark.skipif(
+                not os.environ.get("INTAKE_TEST_DATABASE_URL"),
+                reason="INTAKE_TEST_DATABASE_URL is not configured",
+            ),
+        ),
+    ],
+)
+def test_durable_artifact_store_restore_artifact_reverts_slots_and_created_at(
+    tmp_path, monkeypatch, backend: str,
+) -> None:
+    from shared.auth import Role
+    from tests.integration._authz import auth_headers
+
+    engine, repository, artifacts, name = _registry_backend(backend, tmp_path, monkeypatch)
+    try:
+        registry = MlflowRegistryAdapter(repository)
+        service = LearningHubService(
+            repository=repository, registry=registry, artifact_store=artifacts,
+            audit_log=InMemoryAuditLog(),
+        )
+        service.register_dataset_snapshot(_rows(), dataset_snapshot_id=f"{name}-restore-snap")
+        client = _release_api_client(repository, registry, artifact_store=artifacts)
+        headers = auth_headers(Role.MODEL_OWNER, subject="ml-owner")
+        created = client.post(
+            f"/learninghub/models/{name}/versions",
+            json=_registration_body(f"{name}-restore-snap"),
+            headers=headers,
+        )
+        assert created.status_code == 201
+        before = _registered_state(repository, registry, client, headers, name, "2.0.0")
+        existing_slot = f"{name}/2.0.0/model"
+        new_slot = f"{name}/2.0.0/other"
+        slot_before = artifacts.get_artifact(existing_slot)
+        assert slot_before is not None
+        assert artifacts.get_artifact(new_slot) is None
+
+        artifacts.put_artifact(
+            model_name=name, version="2.0.0", kind="model", data=b"overwritten-model"
+        )
+        artifacts.put_artifact(
+            model_name=name, version="2.0.0", kind="other", data=b"new-slot-bytes"
+        )
+        assert artifacts.get_artifact(existing_slot) != slot_before
+        assert artifacts.get_artifact(new_slot) is not None
+
+        artifacts.restore_artifact(existing_slot, slot_before)
+        artifacts.restore_artifact(new_slot, None)
+        assert artifacts.get_artifact(existing_slot) == slot_before
+        assert artifacts.get_artifact(new_slot) is None
+        assert _registered_state(repository, registry, client, headers, name, "2.0.0") == before
+    finally:
+        if engine is not None:
+            engine.close()
+
+
+@pytest.mark.parametrize("backend", _REGISTRY_BACKENDS)
+def test_rollback_refuses_backtest_receipt_replaced_between_intent_and_first_stage(
+    tmp_path, monkeypatch, backend: str,
+) -> None:
+    engine, repository, _, name = _registry_backend(backend, tmp_path, monkeypatch)
+    try:
+        registry = MlflowRegistryAdapter(repository)
+        service = LearningHubService(
+            repository=repository, registry=registry,
+            audit_log=DurableAuditLog(engine) if engine is not None else InMemoryAuditLog(),
+        )
+        enable_model_publish(service, tenant_id="tenant-modeling")
+        target = _prepare_candidate(
+            service, "1.0.0", model_name=name, decision_policy=_policy_for_model(name)
+        )
+        _release_full(
+            service, version=target.version, rollback_target=target.version, model_name=name
+        )
+        current = _prepare_candidate(
+            service, "1.1.0", model_name=name, decision_policy=_policy_for_model(name)
+        )
+        _release_full(
+            service, version=current.version, rollback_target=target.version, model_name=name
+        )
+        newer_receipt_id = f"bt-newer-{name}"
+        before = {v: repository.get_model_version(name, v) for v in (target.version, current.version)}
+        original_receipt = repository.get_backtest_receipt(name, target.version)
+        execute = service._execute_release_saga
+        replace_receipt = True
+
+        def execute_after_intent(saga):
+            assert repository.get_release_saga(saga.release_id).state is ReleaseSagaState.INTENT_RECORDED
+            assert saga.decision.backtest_receipt_id == original_receipt.receipt_id
+            if replace_receipt:
+                service.register_backtest_receipt(
+                    replace(original_receipt, receipt_id=newer_receipt_id, audit_event_id=None)
+                )
+            return execute(saga)
+
+        monkeypatch.setattr(service, "_execute_release_saga", execute_after_intent)
+
+        def rollback(approval_id: str) -> ModelReleaseDecision:
+            return _request_release(
+                service, model_name=name, version=current.version,
+                release_type=ReleaseType.ROLLBACK, reason="return to previous production",
+                approval_id=approval_id, rollback_target=target.version,
+                monitoring_window="immediate", success_criteria=("previous model serves",),
+                fail_criteria=("receipt changed",),
+            )
+
+        with pytest.raises(LearningHubError, match="compensated") as exc_info:
+            rollback("rollback-raced")
+
+        assert "backtest receipt bound to release decision" in str(exc_info.value.__cause__)
+        saga = repository.list_release_sagas(name)[-1]
+        assert saga.state is ReleaseSagaState.COMPENSATED
+        assert repository.get_release_decision(saga.release_id) is None
+        assert {v: repository.get_model_version(name, v) for v in before} == before
+        for alias, expected in (
+            (ModelAlias.PRODUCTION, current.version),
+            (ModelAlias.CHAMPION, current.version),
+            (ModelAlias.PREVIOUS_PRODUCTION, target.version),
+        ):
+            assert repository.get_alias(name, alias).version == expected
+            assert registry.get_by_alias(model_name=name, alias=alias).version == expected
+
+        # A new rollback records the newer receipt and carries that same one everywhere.
+        original_receipt = repository.get_backtest_receipt(name, target.version)
+        replace_receipt = False
+        decision = rollback("rollback-retried")
+        restored = repository.get_alias(name, ModelAlias.PRODUCTION)
+        assert restored.version == target.version
+        assert restored.artifact_uri == target.artifact_uri
+        assert decision.backtest_receipt_id == newer_receipt_id
+        assert restored.monitoring_config["backtest_receipt_id"] == newer_receipt_id
+    finally:
+        if engine is not None:
+            engine.close()
+
+
+@pytest.mark.parametrize("backend", _REGISTRY_BACKENDS)
+@pytest.mark.parametrize(
+    "defect",
+    ["failed", "wrong-snapshot", "wrong-code-version", "wrong-policy"],
+)
+def test_rollback_refuses_a_target_whose_latest_receipt_failed_before_intent(
+    tmp_path, monkeypatch, backend: str, defect: str,
+) -> None:
+    from models.shared_ml import ValidationStatus
+
+    engine, repository, _, name = _registry_backend(backend, tmp_path, monkeypatch)
+    try:
+        registry = MlflowRegistryAdapter(repository)
+        service = LearningHubService(
+            repository=repository, registry=registry,
+            audit_log=DurableAuditLog(engine) if engine is not None else InMemoryAuditLog(),
+        )
+        enable_model_publish(service, tenant_id="tenant-modeling")
+        target = _prepare_candidate(
+            service, "1.0.0", model_name=name, decision_policy=_policy_for_model(name)
+        )
+        _release_full(
+            service, version=target.version, rollback_target=target.version, model_name=name
+        )
+        current = _prepare_candidate(
+            service, "1.1.0", model_name=name, decision_policy=_policy_for_model(name)
+        )
+        _release_full(
+            service, version=current.version, rollback_target=target.version, model_name=name
+        )
+        # The target keeps its PASSED validation run and approved card, but its
+        # latest backtest receipt is invalid before anyone asks for the rollback.
+        passed = repository.get_backtest_receipt(name, target.version)
+        overrides, expected_message = {
+            "failed": ({"status": ValidationStatus.FAILED}, "backtest gate failed"),
+            "wrong-snapshot": (
+                {"dataset_snapshot_id": "other-snapshot"},
+                "stale backtest receipt.*dataset snapshot",
+            ),
+            "wrong-code-version": (
+                {"code_version": "0" * 40},
+                "stale backtest receipt.*code version",
+            ),
+            "wrong-policy": (
+                {"decision_policy_version_id": "other-policy-v9"},
+                "stale backtest receipt.*decision policy",
+            ),
+        }[defect]
+        invalid = service.register_backtest_receipt(
+            replace(
+                passed,
+                receipt_id=f"bt-{defect}-{name}",
+                audit_event_id=None,
+                **overrides,
+            )
+        )
+        assert repository.get_backtest_receipt(name, target.version) == invalid
+        before = {v: repository.get_model_version(name, v) for v in (target.version, current.version)}
+        revision_before = repository.get_release_revision(name)
+        sagas_before = len(repository.list_release_sagas(name))
+        runtime_before = _runtime_admission(registry, name)
+        assert runtime_before["model_version"] == current.version
+
+        with pytest.raises(LearningHubError, match=expected_message):
+            _request_release(
+                service, model_name=name, version=current.version,
+                release_type=ReleaseType.ROLLBACK, reason="return to previous production",
+                approval_id=f"rollback-{defect}-receipt", rollback_target=target.version,
+                monitoring_window="immediate", success_criteria=("previous model serves",),
+                fail_criteria=("receipt invalid",),
+            )
+
+        assert repository.get_release_revision(name) == revision_before
+        assert len(repository.list_release_sagas(name)) == sagas_before
+        assert {v: repository.get_model_version(name, v) for v in before} == before
+        for alias, expected in (
+            (ModelAlias.PRODUCTION, current.version),
+            (ModelAlias.CHAMPION, current.version),
+            (ModelAlias.PREVIOUS_PRODUCTION, target.version),
+        ):
+            assert repository.get_alias(name, alias).version == expected
+            assert registry.get_by_alias(model_name=name, alias=alias).version == expected
+        assert _runtime_admission(registry, name) == runtime_before
+    finally:
+        if engine is not None:
+            engine.close()
+
+
+def test_validation_runs_match_uses_the_shared_evidence_value_rules() -> None:
+    from decimal import Decimal
+
+    from modules.learninghub.infrastructure.repositories import validation_runs_match
+
+    service = LearningHubService(repository=InMemoryLearningHubRepository())
+    candidate = _prepare_candidate(service, "1.0.0")
+    card = service.repository.get_model_card(candidate.model_name, candidate.version)
+    run = service.repository.get_validation_run(card.validation_run_id)
+
+    def pair(left, right) -> bool:
+        return validation_runs_match(
+            replace(run, metrics={"m": left}), replace(run, metrics={"m": right})
+        )
+
+    assert validation_runs_match(run, replace(run))
+    assert pair(float("nan"), float("nan"))
+    assert pair(1, 1.0) and pair(0.5, Decimal("0.5"))
+    assert not pair(True, 1.0)
+    assert not pair(0.0, None)
+    assert not pair(float("nan"), float("inf"))
+    assert pair((1, 2), (1, 2)) and not pair((1, 2), [1, 2])
+    assert not validation_runs_match(run, replace(run, model_version="9.9.9"))
+    assert not validation_runs_match(run, replace(run, validation_run_id="vr-other"))

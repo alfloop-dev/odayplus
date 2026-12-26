@@ -76,6 +76,41 @@ The deployment pipeline is configured via GitHub Environment Variables and Secre
 | `ODP_STAGING_KMS_KEY_ID` | Environment (`staging`) | Customer Managed Encryption Key (CMEK) resource ID for staging data protection. | `projects/.../locations/asia-east1/keyRings/.../cryptoKeys/...` |
 | `ODP_STAGING_DEPLOYER_SERVICE_ACCOUNT` | Environment (`staging`) | Deployer service account email for staging foundation Terraform execution. | `github-deployer@odayplus-runtime-20260825.iam.gserviceaccount.com` |
 
+#### Published data product binding (API, optional)
+
+The API reads the data platform's published EMGI data products from a Cloud
+Storage bucket that `deploy_cloud_run_waji.sh` mounts read-only into the API
+service. The deployment knows no default location: take all three values from
+the data platform's own publication configuration.
+
+| Variable Name | Scope | Description |
+|---|---|---|
+| `ODAY_PUBLISHED_PRODUCTS_BUCKET` | Environment | Bare name of the bucket the platform publishes to (no `gs://`). |
+| `ODAY_PUBLISHED_PRODUCTS_PREFIX` | Environment | Object prefix inside that bucket under which `index/` and `documents/` live, without leading or trailing slash. |
+| `ODAY_PUBLISHED_PRODUCTS_ROOT` | Environment | Absolute mount path in the API container. Also the runtime variable the API reads. Not under `/dev`, `/proc`, `/sys`, `/app` or `/cloudsql`. |
+
+- **None set**: nothing is mounted, and market intelligence keeps answering
+  `503 MARKET_INTELLIGENCE_PRODUCTION_BINDING_REQUIRED`. Unsetting all three
+  after a bound release removes the mount at the next deployment.
+- **Some set, or a value unusable**: the preflight fails with
+  `config:published_products_binding` and names the variables, before any build
+  or Cloud Run change.
+- **All set**: after the API candidate is deployed, the
+  `published-products-binding` check reads the service back and stops the
+  release unless the configured bucket is mounted read-only at exactly the path
+  the API was given.
+
+Prerequisites this pipeline does not create or verify: the runtime service
+account (`ODP_CLOUD_RUN_RUNTIME_SERVICE_ACCOUNT`) needs
+`roles/storage.objectViewer` on the bucket, and the platform must publish under
+the ODay tenant ID. Without bucket access Cloud Run cannot mount the volume, so
+the API candidate does not start and the release fails.
+
+The mount disables Cloud Storage FUSE metadata caching
+(`metadata-cache-ttl-secs=0`), because its 60-second default would delay seeing
+a retracted publication. `staging` is created by `staging_lifecycle.py`, not by
+this script, and does not mount the store.
+
 #### Authentication mode resolution
 
 `ODP_AUTH_MODE` is the single input that decides whether OIDC is deployed. The
@@ -229,6 +264,54 @@ In accordance with Rollout Plan §16, Auto-Workers must **fail-closed** and not 
    - Verify API authenticated health checks with release-scoped least-privilege identity.
    - Verify Web operator console loads and authentication flows succeed.
    - Redacted JSON validation receipts are published as workflow artifacts (`runtime-release-${environment}-validation`).
+
+### 5.1 Migration 前的排程暫停與舊執行等待（`dev`、`production`）
+
+`deploy_cloud_run_waji.sh` 在既有環境依下列順序執行，避免舊版 scheduler／worker 在 migration 期間讀寫資料庫：
+
+1. 記錄 API／Web 流量與兩個 Cloud Scheduler 觸發器的快照（目標、設定、`ENABLED`／`PAUSED` 狀態），並啟用失敗還原。
+2. 部署 migration candidate Job（只建立，不執行）。
+3. 暫停 scheduler 與 worker 觸發器，讀回 `PAUSED` 才繼續。
+4. 從快照取得觸發器原本指向的 Job，等待其執行中的 execution 結束。須連續兩次（間隔 30 秒）都查無執行中的 execution，以涵蓋暫停前一刻才觸發的執行。
+5. 執行 migration 與相容性檢查，接著部署 API、scheduler、worker candidate，執行 egress probe 與 one-shot Jobs。
+6. 發布驗證全部通過後，觸發器改指新 Job，並回到原本的 `ENABLED` 或 `PAUSED` 狀態。
+
+首次部署沒有觸發器，第 3、4 步直接通過。
+
+- **等待上限 3900 秒**：一次 execution 最長為 `task-timeout ×（1 + max-retries）`。worker Job 是 900 秒 × 4 = 3600 秒，scheduler Job 是 600 秒，兩者同時等待，取較長者再加 300 秒容器啟動時間。調整 Job 的 timeout 或重試次數時，必須同步調整 `OLD_EXECUTION_WAIT_SECONDS`。
+- **逾時或查詢失敗**：不執行 migration，以非零狀態結束，並依快照還原觸發器。流程不會取消執行中的 execution，也不要求工作佇列為空。
+- **暫停後任一步驟失敗**：依快照還原觸發器的目標與狀態；原本就是 `PAUSED` 的觸發器不會被啟用。
+
+**對操作的影響**
+
+- 觸發器的暫停期間涵蓋舊執行等待、migration、candidate 部署與驗證，比先前更長。這段期間不會有定時的排程與 worker 執行，工作會留在佇列中，待新版觸發器恢復後處理。有長時間執行的舊 worker 時，單是等待就可能超過一小時。
+- 舊版 API 在切換流量前仍持續服務，**仍可能送入新工作**。暫停觸發器只會停止定時執行，不會停止入列，因此 migration 仍必須與舊版 API 相容，由相容性檢查把關。
+- **暫停期間取消 workflow 會自動還原觸發器**，但這次發版不會完成，處理方式見下方「取消或中斷後的還原」。
+- GitHub 部署 job 沒有另設時限，適用預設的 360 分鐘，足以容納上述等待。`provision_dev_smoke.py` 的前景 rollout 上限則是 7200 秒，若舊執行等到接近上限，剩餘時間可能不足；請先確認沒有長時間執行的舊 worker 再啟動。
+
+**取消或中斷後的還原**
+
+GitHub 取消時只對步驟最外層的 shell 送 SIGINT，7.5 秒後送 SIGTERM，再過 2.5 秒強制終止；底下的部署腳本可能只還原到一半，也可能仍在執行。取消後的收尾步驟合計最多 5 分鐘。因此還原分兩層，共用同一套還原函式：
+
+1. 部署腳本收到 SIGINT／SIGTERM 時，以 130／143 結束，並執行與一般失敗相同的還原（API／Web 流量、觸發器、首次部署清理）。
+2. `Restore Cloud Scheduler triggers after an interrupted release` 步驟在部署步驟失敗或取消後執行。它先停止仍在執行的部署腳本，再依同一次執行的紀錄補完觸發器還原。已提交或已還原的發版不會再變更，重複執行結果相同。
+
+紀錄放在 runner 暫存目錄（`ODP_SCHEDULER_RECOVERY_DIR`），內容是觸發器快照、migration Job 名稱、部署腳本的程序識別與目前階段；不含憑證，也不會上傳為 artifact。
+
+還原前若 migration 已開始但未確認完成，會先查它的 execution。**仍在執行或查不到狀態時，觸發器維持 `PAUSED`，步驟以失敗結束**，並列出需人工處理的觸發器。這時請依序處理：
+
+1. 確認 migration Job 的 execution 已結束。
+2. 依該次執行開始前的狀態還原觸發器的目標與狀態；原本是 `PAUSED` 的不要啟用。該步驟的 log 會印出每個觸發器原本的狀態與目標；runner 上的紀錄會隨 job 結束刪除。production 另有 `production-bluegreen-prerelease-state-*` artifact 保存完整快照。
+3. 還原後才可再次發版。否則下一次發版會把 `PAUSED` 記錄成原始狀態，成功後也不會啟用觸發器。
+
+收尾步驟只處理觸發器。部署腳本若遭強制終止而未完成自己的還原，請另外確認 API／Web 流量。runner 本身失聯時兩層都不會執行，也需依上述步驟人工處理。
+
+在 GitHub 以外執行腳本時沒有收尾步驟，紀錄會寫入腳本輸出的暫存目錄，觸發器未還原時會保留。以相同環境變數執行下列命令即可補完：
+
+```bash
+source product_ops/deployment/cloud_run_release_traffic.sh
+finalize_release_scheduler_triggers <紀錄目錄>
+```
 
 Staging 的 Terraform state 與 recovery bundle 必須使用嚴格隔離的受保護 GCS bucket：
 - **Terraform state backend**：必須使用專屬受保護 GCS bucket（`ODP_STAGING_TERRAFORM_STATE_BUCKET`），prefix 固定包含完整 release id（`oday-plus/ephemeral-staging/<release_id>`）；state 內含 generated credentials，僅供 Terraform state/lock 使用，禁止寫入 recovery sidecar 或其他非 state 物件。
