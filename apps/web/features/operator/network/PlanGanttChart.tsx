@@ -578,30 +578,34 @@ export function PlanGanttChart({
           ) : (
             <div
               className={styles.ganttTableContainer}
+              role="grid"
+              aria-label={`${scenarioName} 季度甘特圖`}
               style={{ "--gantt-cols": quarters.length } as React.CSSProperties}
             >
               {/* Quarters Header Row */}
-              <div
-                className={styles.ganttHeaderGrid}
-                data-testid="gantt-quarters-header"
-                role="row"
-              >
-                <div className={styles.entityHeaderCell}>規劃實體 (Planning Entity)</div>
-                {quarters.map((q) => (
-                  <div
-                    key={q}
-                    className={styles.quarterHeaderCell}
-                    data-testid={`gantt-quarter-${q}`}
-                    role="columnheader"
-                  >
-                    <strong>{q}</strong>
-                    <small>季度規劃</small>
-                  </div>
-                ))}
+              <div role="rowgroup">
+                <div
+                  className={styles.ganttHeaderGrid}
+                  data-testid="gantt-quarters-header"
+                  role="row"
+                >
+                  <div className={styles.entityHeaderCell} role="columnheader">規劃實體 (Planning Entity)</div>
+                  {quarters.map((q) => (
+                    <div
+                      key={q}
+                      className={styles.quarterHeaderCell}
+                      data-testid={`gantt-quarter-${q}`}
+                      role="columnheader"
+                    >
+                      <strong>{q}</strong>
+                      <small>季度規劃</small>
+                    </div>
+                  ))}
+                </div>
               </div>
 
               {/* Rows and Actions Grid */}
-              <div className={styles.ganttRowsContainer}>
+              <div className={styles.ganttRowsContainer} role="rowgroup">
                 {/* SVG Overlay for ODP-FR-NET-002 Temporal Dependency Lines */}
                 {resolvedDependencies.length > 0 && (
                   <svg
@@ -674,6 +678,7 @@ export function PlanGanttChart({
                       className={styles.entityLabelCell}
                       data-entity-id={entity.id}
                       data-testid={`gantt-row-header-${entity.id}`}
+                      role="rowheader"
                       title={entity.id}
                     >
                       <span className={styles.entitySubText}>
@@ -690,6 +695,7 @@ export function PlanGanttChart({
                             key={q}
                             className={styles.ganttCell}
                             data-testid={`gantt-cell-${entity.id}-${q}`}
+                            role="gridcell"
                           />
                         );
                       }
@@ -709,6 +715,7 @@ export function PlanGanttChart({
                           key={q}
                           className={styles.ganttCell}
                           data-testid={`gantt-cell-${entity.id}-${q}`}
+                          role="gridcell"
                         >
                           <div
                             className={`${styles.actionBar} ${ACTION_COLOR_CLASSES[actionType] || styles.actionKeep} ${isBinding ? styles.actionBarBinding : ""}`}
@@ -716,6 +723,12 @@ export function PlanGanttChart({
                             data-is-binding={String(isBinding)}
                             data-testid={`gantt-bar-${entity.id}-${q}`}
                             onClick={() => onActionClick?.(actionItem)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                onActionClick?.(actionItem);
+                              }
+                            }}
                             role="button"
                             tabIndex={0}
                             aria-label={`${entity.id} 在 ${q} 執行 ${actionType} 行動${isBinding ? " (Binding Constraint)" : ""}`}
@@ -750,7 +763,13 @@ export function PlanGanttChart({
 
       {/* Equivalent Table View (Full Data Parity) */}
       {activeView === "table" && (
-        <div className={styles.tableViewWrapper} data-testid="gantt-equivalent-table">
+        <div
+          className={styles.tableViewWrapper}
+          data-testid="gantt-equivalent-table"
+          role="region"
+          aria-label="NetPlan 季度行動等價表格捲動區"
+          tabIndex={0}
+        >
           <table className={styles.equivalentTable} role="table" aria-label="NetPlan 季度行動等價表格">
             <thead>
               <tr>
@@ -809,7 +828,7 @@ export function PlanGanttChart({
                           前置: {item.dependencies.join(", ")}
                         </span>
                       ) : (
-                        <span style={{ color: "#94a3b8" }}>—</span>
+                        <span style={{ color: "#475569" }}>—</span>
                       )}
                     </td>
                     <td>
@@ -818,7 +837,7 @@ export function PlanGanttChart({
                           ⚠️ {item.bindingReasons.length > 0 ? item.bindingReasons.join(", ") : "Binding Constraint"}
                         </span>
                       ) : (
-                        <span style={{ color: "#10b981", fontSize: "11px" }}>✓ 無衝突</span>
+                        <span style={{ color: "#047857", fontSize: "11px" }}>✓ 無衝突</span>
                       )}
                     </td>
                   </tr>
