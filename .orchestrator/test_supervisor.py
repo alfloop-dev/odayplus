@@ -13609,6 +13609,32 @@ class WorkerReassignmentTests(unittest.TestCase):
             self.assertEqual(decided["tasks"][0]["status"], "in_progress")
             self.assertEqual(self._tick(config, state), [("antigravity", "owned_in_progress_dispatch")])
 
+    def test_pending_decision_is_not_an_unavailable_actor_and_role_repair_does_not_release_it(self) -> None:
+        for command in (
+            ("blocker", "Select repair plan", "Orchestrator"),
+            ("note", "Engineering update awaiting a decision"),
+        ):
+            with self.subTest(command=command[0]), tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+                config, path, state = self._enter_event_harness(stack, Path(directory), status="in_progress")
+                board = self._native("Antigravity", command[0], "EVENT-1", *command[1:])
+                self.assertEqual(self._tick(config, state), [])
+                task = json.loads(path.read_text())["tasks"][0]
+                for lane, role in (("Antigravity", "owner"), ("Claude", "reviewer")):
+                    self.assertFalse(supervisor.agent_can_take_task(config, lane, task, role=role))
+                self.assertEqual(supervisor.task_assignment_integrity_issues(config, state, task), [])
+
+                # A reviewer that really is disabled is still repaired, without
+                # answering the decision or making the card dispatchable.
+                config["agents"]["claude"]["enabled"] = False
+                self.assertEqual(self._tick(config, state), [])
+                board = json.loads(path.read_text())
+                task = board["tasks"][0]
+                self.assertEqual(task["owner"], "Antigravity")
+                self.assertNotIn(task["reviewer"], {"Claude", "Antigravity"})
+                self.assertEqual((task["status"], task["waiting_for"]), ("blocked", "Orchestrator"))
+                self.assertEqual([b["waiting_for"] for b in board["blockers"] if b["status"] == "open"], ["Orchestrator"])
+                self.assertTrue(supervisor.task_has_unresolved_decision_obligation(config, task, status=board))
+
     def test_role_repair_cas_uses_the_selection_snapshot(self) -> None:
         native_sync = ai_status.sync_all
         for entrypoint in ("integrity", "mainline"):

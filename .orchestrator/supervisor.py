@@ -3866,7 +3866,7 @@ def task_actor_assignment_block_reason(
         return f"actor {name} is a dispatch slot"
     if not require_dispatch_eligibility:
         return None
-    if not agent_can_take_task(config, name, task, role=role):
+    if not agent_can_take_task(config, name, task, role=role, assignment_only=True):
         return f"actor {name} is disabled or not eligible for this task"
     pool_reason = account_pool_dispatch_block_reason(config, name, runtime_state=state)
     # A pool cooldown affects availability, not the assigned role.
@@ -4424,6 +4424,7 @@ def normalize_task_assignment_integrity(
             task=task,
             status=status,
             role="owner",
+            assignment_only=True,
             exclude_pools={agent_account_pool_id(config, reviewer)} if reviewer and not is_human_gate_agent(reviewer) else set(),
         )
         if replacement:
@@ -4454,6 +4455,7 @@ def normalize_task_assignment_integrity(
             task=task,
             status=status,
             role="reviewer",
+            assignment_only=True,
             # Every pool of the submitted work is excluded alongside the
             # current owner's. A finalizer that merged a base into another
             # account's commits is not their author, and an owner moved by an

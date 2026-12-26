@@ -2348,7 +2348,7 @@ def get_agent_reassignment_candidates(
             key = _registered_actor_id(config, value)
             name = registered.get(key)
             if (name and key != current and name not in eligible and not is_human_gate_agent(name)
-                    and agent_can_take_task(config, name, task, role="reviewer")):
+                    and agent_can_take_task(config, name, task, role="reviewer", assignment_only=True)):
                 eligible.append(name)
         return eligible
 
@@ -2617,6 +2617,7 @@ def agent_can_take_task(
     *,
     role: str | None = None,
     status: dict[str, Any] | None = None,
+    assignment_only: bool = False,
 ) -> bool:
     name = str(agent_name or "").strip()
     if not name:
@@ -2644,7 +2645,13 @@ def agent_can_take_task(
     # claims, and quota failover. A non-dispatchable or human-gate task, or any
     # unresolved board wait or undecided event, must never become executable
     # merely because an automated lane is idle.
-    if task_has_unresolved_decision_obligation(
+    #
+    # `assignment_only` asks whether the actor may hold the role at all. A card
+    # waiting for a decision still has a valid owner and reviewer: the wait
+    # stops dispatch, and must not be audited as an unavailable actor.
+    if task_is_human_gate(task) or bool(task.get("non_dispatchable")):
+        return False
+    if not assignment_only and task_has_unresolved_decision_obligation(
         config,
         task,
         status=status,
@@ -3077,6 +3084,7 @@ def first_viable_agent(
     balance_load: bool = True,
     role: str = "owner",
     exclude_pools: set[str] | None = None,
+    assignment_only: bool = False,
 ) -> str | None:
     known = known_agent_display_names(config)
     seen: set[str] = set()
@@ -3104,6 +3112,7 @@ def first_viable_agent(
                 task,
                 role=role,
                 status=status,
+                assignment_only=assignment_only,
             ):
                 continue
             # The pool exclusions above are the caller's; whether this name may
