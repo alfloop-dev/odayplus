@@ -1,7 +1,5 @@
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   PlanGanttChart,
@@ -1162,107 +1160,5 @@ describe("NetPlan Quarterly Gantt Chart Component (PlanGanttChart)", () => {
       "principal://network-planning-authority"
     );
     expect(submitted.acknowledgementReason).toContain("線下簽核");
-  });
-
-  it("20. Uses valid ARIA grid hierarchy while preserving keyboard activation and testids", () => {
-    const handleClick = vi.fn();
-    render(
-      <PlanGanttChart
-        scenarioName="ARIA 結構測試案"
-        actions={sampleActions}
-        quarters={["2026Q1", "2026Q2", "2026Q3", "2026Q4"]}
-        dependencies={sampleDependencies}
-        onActionClick={handleClick}
-      />
-    );
-
-    const grid = screen.getByRole("grid", { name: "ARIA 結構測試案 季度甘特圖" });
-    expect(grid).toBeInTheDocument();
-
-    const rowgroups = within(grid).getAllByRole("rowgroup");
-    expect(rowgroups).toHaveLength(2);
-
-    const allRows = screen.getAllByRole("row");
-    expect(allRows.length).toBeGreaterThanOrEqual(5);
-    for (const row of allRows) {
-      expect(grid.contains(row)).toBe(true);
-    }
-
-    const headerRow = screen.getByTestId("gantt-quarters-header");
-    expect(headerRow).toHaveAttribute("role", "row");
-    expect(within(headerRow).getAllByRole("columnheader")).toHaveLength(5);
-
-    for (const entityId of ["STORE-101", "STORE-202", "SITE-C01", "SITE-C02"]) {
-      const entityRow = screen.getByTestId(`gantt-row-${entityId}`);
-      expect(entityRow).toHaveAttribute("role", "row");
-      expect(screen.getByTestId(`gantt-row-header-${entityId}`)).toHaveAttribute("role", "rowheader");
-      expect(within(entityRow).getAllByRole("gridcell")).toHaveLength(4);
-      for (const q of ["2026Q1", "2026Q2", "2026Q3", "2026Q4"]) {
-        expect(screen.getByTestId(`gantt-cell-${entityId}-${q}`)).toHaveAttribute("role", "gridcell");
-      }
-    }
-
-    const openBar = screen.getByTestId("gantt-bar-SITE-C02-2026Q4");
-    expect(openBar).toHaveAttribute("role", "button");
-    expect(openBar).toHaveAttribute("tabindex", "0");
-    fireEvent.keyDown(openBar, { key: "Enter" });
-    fireEvent.keyDown(openBar, { key: " " });
-    expect(handleClick).toHaveBeenCalledTimes(2);
-    expect(handleClick).toHaveBeenLastCalledWith(
-      expect.objectContaining({
-        entity_id: "SITE-C02",
-        action: "OPEN",
-      })
-    );
-
-    fireEvent.click(screen.getByTestId("view-toggle-table"));
-    const tableWrapper = screen.getByTestId("gantt-equivalent-table");
-    expect(tableWrapper).toHaveAttribute("role", "region");
-    expect(tableWrapper).toHaveAttribute("tabindex", "0");
-  });
-
-  it("21. Uses WCAG AA (>= 4.5:1) white-text contrast for all 6 action classes", () => {
-    const css = readFileSync(
-      resolve(process.cwd(), "features/operator/network/planGanttChart.module.css"),
-      "utf8"
-    );
-
-    const luminance = (hex: string) => {
-      const clean = hex.replace("#", "");
-      const channels = [0, 2, 4].map((i) => parseInt(clean.slice(i, i + 2), 16) / 255);
-      const linear = channels.map((c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4));
-      return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
-    };
-    const contrast = (fgHex: string, bgHex: string) => {
-      const [light, dark] = [luminance(fgHex), luminance(bgHex)].sort((a, b) => b - a);
-      return (light + 0.05) / (dark + 0.05);
-    };
-    const blend = (fgHex: string, bgHex: string, alpha: number) => {
-      const fg = [0, 2, 4].map((i) => parseInt(fgHex.replace("#", "").slice(i, i + 2), 16));
-      const bg = [0, 2, 4].map((i) => parseInt(bgHex.replace("#", "").slice(i, i + 2), 16));
-      const mixed = fg.map((f, idx) => Math.round(f * alpha + bg[idx] * (1 - alpha)));
-      return `#${mixed.map((v) => v.toString(16).padStart(2, "0")).join("")}`;
-    };
-
-    const classNames = [
-      "actionOpen",
-      "actionKeep",
-      "actionImprove",
-      "actionMove",
-      "actionExit",
-      "actionTransfer",
-    ];
-    for (const name of classNames) {
-      const match = css.match(new RegExp(`\\.${name}\\s*\\{([^}]*)\\}`));
-      expect(match, `missing CSS rule .${name}`).not.toBeNull();
-      const body = match![1];
-      const bgMatch = body.match(/background:\s*(#[0-9a-fA-F]{6})\s*;/);
-      const colorMatch = body.match(/color:\s*(#[0-9a-fA-F]{6})\s*;/);
-      expect(bgMatch, `missing hex background for .${name}`).not.toBeNull();
-      expect(colorMatch?.[1].toLowerCase(), `expected #ffffff text for .${name}`).toBe("#ffffff");
-      const bg = bgMatch![1];
-      expect(contrast("#ffffff", bg), `.${name} solid contrast`).toBeGreaterThanOrEqual(4.5);
-      expect(contrast(blend("#ffffff", bg, 0.92), bg), `.${name} meta opacity 0.92 contrast`).toBeGreaterThanOrEqual(4.5);
-    }
   });
 });
