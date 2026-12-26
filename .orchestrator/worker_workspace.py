@@ -3035,6 +3035,11 @@ def _generated_collaboration_guide(config: dict[str, Any]) -> str:
             "  reopen counts as churn. Always pass `--reason` when reopening for recovery,",
             "  or the recovery is charged to the owner as if it were a review rejection.",
             "",
+            "## Cross-project hosts (`ssh`)",
+            "- Before using `ssh` to access another project host, read `AGENTS.md` (「其他專案的主機」).",
+            "- Other project hosts are read-only (只能讀取); if another project needs a change,",
+            "  check its board first and open a card on its board instead of modifying anything directly.",
+            "",
         ]
     )
 
