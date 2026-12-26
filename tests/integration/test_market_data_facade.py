@@ -897,6 +897,65 @@ def test_published_store_rejects_withdrawn_or_expired_versions(
         _read_site_context(tmp_path, expansion_principal)
 
 
+@pytest.mark.parametrize("withdraw_status", ["suspended", "retracted"])
+def test_same_snapshot_gap_readiness_becomes_unavailable_after_withdraw(
+    tmp_path, sample_site_context_payload, expansion_principal, withdraw_status
+):
+    """ODP-EMGI-PROVIDER-ACCEPTANCE-261227: compose existing consumer owners.
+
+    Synthetic local publication, NOT a DPF capture or cross-host trace. Unlike
+    the individual store and ranking tests, keep one client/service alive from
+    published gap readback through ledger withdrawal, then restart it too.
+    """
+    from modules.market_intelligence_api.application.service import MarketIntelligenceService
+    from modules.market_intelligence_api.domain.models import CandidateCompareRequest
+
+    snapshot_id = "snap-offline-consumer-acceptance"
+    doc = copy.deepcopy(sample_site_context_payload)
+    doc["metadata"] = {"snapshot_id": snapshot_id}
+    context = doc["contexts"][0]
+    context["rent"] = {"status": "unavailable", "unavailable_reason": "SOURCE_NOT_ACQUIRED"}
+    context["coverage"].update(
+        overall_readiness="usable_with_gaps", has_gaps=True, domain_coverage={"RENT": "withheld"}
+    )
+    entry = _publish(tmp_path, doc, snapshot_id=snapshot_id)
+    facade = _store_facade(tmp_path)
+    scope = {"tenant_id": "tenant-alpha", "principal": expansion_principal}
+    request = CandidateCompareRequest(
+        site_ids=["site-taipei-001"], period_grain="MONTHLY", period_key="2026-08",
+        tenant_id="tenant-alpha",
+    )
+    service = MarketIntelligenceService(facade=facade, enforce_auth=True)
+
+    for reader in (facade, _store_facade(tmp_path)):
+        served = reader.get_site_market_context_document("smc-doc-test-001", **scope)
+        assert served.metadata["snapshot_id"] == entry["snapshot_id"] == snapshot_id
+        assert served.contexts[0].source_support.source_dataset_ids == ["ds-1"]
+        assert served.contexts[0].rent.unavailable_reason == "SOURCE_NOT_ACQUIRED"
+    before = service.compare_candidates(request, principal=expansion_principal)
+    assert before.readiness_breakdown == {"site-taipei-001": "usable_with_gaps"}
+    assert before.domain_comparisons["rent"].values_by_candidate == {"site-taipei-001": None}
+    assert before.best_in_class["rent"] is None
+
+    # Model only the publisher's ledger transition, not its policy/trace owner.
+    index_path = tmp_path / "published_products" / "index" / f"{_SMC}.json"
+    ledger = json.loads(index_path.read_text(encoding="utf-8"))
+    ledger["versions"][0]["status"] = withdraw_status
+    index_path.write_text(json.dumps(ledger), encoding="utf-8")
+    documents = tmp_path / "published_products" / "documents"
+    document_path = documents / entry["document_uri"].split("/published_products/documents/", 1)[1]
+    assert hashlib.sha256(document_path.read_bytes()).hexdigest() == entry["document_sha256"]
+
+    for reader in (facade, _store_facade(tmp_path)):
+        with pytest.raises(MarketDataNotFoundError):
+            reader.get_site_market_context_document("smc-doc-test-001", **scope)
+    for comparison in (service, MarketIntelligenceService(facade=_store_facade(tmp_path), enforce_auth=True)):
+        after = comparison.compare_candidates(request, principal=expansion_principal)
+        assert after.readiness_breakdown == {"site-taipei-001": "unavailable"}
+        assert all(value is None for value in after.best_in_class.values())
+        assert after.domain_comparisons["rent"].values_by_candidate == {"site-taipei-001": None}
+
+
 def test_published_store_rejects_wrong_tenant(
     tmp_path, sample_site_context_payload, expansion_principal, foreign_tenant_principal
 ):

@@ -1,0 +1,415 @@
+{
+  "task_id": "ODP-EMGI-PROVIDER-ACCEPTANCE-261227",
+  "readback_at": "2026-12-26T22:13:12.653356+00:00",
+  "evidence_kind": "PINNED_REPOSITORY_READBACK_NOT_RUNTIME",
+  "consumer": {
+    "repository": "alfloop-dev/odayplus",
+    "base_sha": "6141dc09a9b758f7840e0c635aa567a7a59ed7d6",
+    "merged_pr": 2185,
+    "approved_head_sha": "48970a84236aba990485ee463dc2079ae5fa9500"
+  },
+  "producer": {
+    "repository": "alfloop-dev/oday-data-platform",
+    "merged_pr": 95,
+    "approved_head_sha": "2b4eee1882495fd68c5b0355afbe05c1cb4e8df2",
+    "merge_sha": "bfe3736fdcc0a9e5ad31d6262d9f56e01f9342a7",
+    "artifact_path": "docs/evidence/runtime/DPF-EMGI-CROSS-HOST-READINESS-261227/cross-host-readiness-audit.json",
+    "artifact_sha256": "628654d5656fd97e5baa11dcf87aed0c51024c884b7abd07367c2f938a43952b",
+    "artifact_size_bytes": 87841,
+    "readback_command": "gh api 'repos/alfloop-dev/oday-data-platform/contents/docs/evidence/runtime/DPF-EMGI-CROSS-HOST-READINESS-261227/cross-host-readiness-audit.json?ref=bfe3736fdcc0a9e5ad31d6262d9f56e01f9342a7' --jq '.content' | base64 -d",
+    "audit_base_sha": "7cfa9ce2d4e38ec9f69651d0da92185ce8526da4",
+    "audit_evaluated_at": "2026-12-27T00:00:00Z",
+    "sources_enabled": false,
+    "live_acceptance_passed": false,
+    "live_evidence_status": "PENDING_AUTHORIZATION"
+  },
+  "existing_approval_readback": {
+    "url": "https://github.com/alfloop-dev/odayplus/issues/1418",
+    "issue_state": "OPEN",
+    "reference": "HUMAN-OSS-LEGAL-APPROVAL-001/source-data-approval-20261006",
+    "receipt_sha256": "2119dc6f74335d3a1884e0a0dfda6db61171df0542c46371c1719c26204d83c7",
+    "matches_producer_receipt": true,
+    "issued_at": "2026-10-06T02:34:41Z",
+    "review_at": "2027-10-06T00:00:00Z",
+    "expires_at": "2028-10-06T00:00:00Z",
+    "scope": "Same existing ALLOW_WITH_OBLIGATIONS receipt; no new approval requested or inferred. Body digest readback does not attest absence of revocation comments or fulfill obligations."
+  },
+  "sources": [
+    {
+      "source_id": "cwa",
+      "label": "CWA",
+      "task_id": "DPF-SRC-CWA-EVENTS-001",
+      "source_class": "government_api",
+      "acquisition_state": "NOT_ACQUIRED",
+      "enabled": false,
+      "disposition": "ALLOW_WITH_OBLIGATIONS",
+      "activation_status_manual": "BLOCKED_OBLIGATIONS",
+      "activation_status_automatic": "BLOCKED_OBLIGATIONS"
+    },
+    {
+      "source_id": "market_events",
+      "label": "MARKET_EVENTS",
+      "task_id": "DPF-SRC-CWA-EVENTS-001",
+      "source_class": "government_api",
+      "acquisition_state": "NO_REAL_ENDPOINT",
+      "enabled": false,
+      "disposition": "ALLOW_WITH_OBLIGATIONS",
+      "activation_status_manual": "BLOCKED_OBLIGATIONS",
+      "activation_status_automatic": "BLOCKED_OBLIGATIONS"
+    },
+    {
+      "source_id": "tdx",
+      "label": "TDX",
+      "task_id": "DPF-SRC-OSM-TDX-001",
+      "source_class": "government_api",
+      "acquisition_state": "NOT_ACQUIRED",
+      "enabled": false,
+      "disposition": "ALLOW_WITH_OBLIGATIONS",
+      "activation_status_manual": "BLOCKED_OBLIGATIONS",
+      "activation_status_automatic": "BLOCKED_OBLIGATIONS"
+    },
+    {
+      "source_id": "osm",
+      "label": "OSM",
+      "task_id": "DPF-SRC-OSM-TDX-001",
+      "source_class": "open_dataset",
+      "acquisition_state": "NOT_ACQUIRED",
+      "enabled": false,
+      "disposition": "ALLOW_WITH_OBLIGATIONS",
+      "activation_status_manual": "BLOCKED_OBLIGATIONS",
+      "activation_status_automatic": "BLOCKED_OBLIGATIONS"
+    },
+    {
+      "source_id": "mof_business",
+      "label": "MOF",
+      "task_id": "DPF-SRC-MOF-MOI-001",
+      "source_class": "government_api",
+      "acquisition_state": "NOT_ACQUIRED",
+      "enabled": false,
+      "disposition": "ALLOW_WITH_OBLIGATIONS",
+      "activation_status_manual": "BLOCKED_OBLIGATIONS",
+      "activation_status_automatic": "BLOCKED_OBLIGATIONS"
+    },
+    {
+      "source_id": "moi_rental",
+      "label": "MOI_RENTAL",
+      "task_id": "DPF-SRC-MOF-MOI-001",
+      "source_class": "government_api",
+      "acquisition_state": "NOT_ACQUIRED",
+      "enabled": false,
+      "disposition": "ALLOW_WITH_OBLIGATIONS",
+      "activation_status_manual": "BLOCKED_OBLIGATIONS",
+      "activation_status_automatic": "BLOCKED_OBLIGATIONS"
+    },
+    {
+      "source_id": "ris_population",
+      "label": "RIS",
+      "task_id": "DPF-SRC-RIS-NLSC-001",
+      "source_class": "government_api",
+      "acquisition_state": "NOT_ACQUIRED",
+      "enabled": false,
+      "disposition": "ALLOW_WITH_OBLIGATIONS",
+      "activation_status_manual": "BLOCKED_OBLIGATIONS",
+      "activation_status_automatic": "BLOCKED_OBLIGATIONS"
+    },
+    {
+      "source_id": "nlsc_boundary",
+      "label": "NLSC",
+      "task_id": "DPF-SRC-RIS-NLSC-001",
+      "source_class": "government_api",
+      "acquisition_state": "NOT_ACQUIRED",
+      "enabled": false,
+      "disposition": "ALLOW_WITH_OBLIGATIONS",
+      "activation_status_manual": "BLOCKED_OBLIGATIONS",
+      "activation_status_automatic": "BLOCKED_OBLIGATIONS"
+    },
+    {
+      "source_id": "overture",
+      "label": "OVERTURE",
+      "task_id": "DPF-SRC-POI-001",
+      "source_class": "open_dataset",
+      "acquisition_state": "NOT_ACQUIRED",
+      "enabled": false,
+      "disposition": "ALLOW_WITH_OBLIGATIONS",
+      "activation_status_manual": "BLOCKED_OBLIGATIONS",
+      "activation_status_automatic": "BLOCKED_OBLIGATIONS"
+    },
+    {
+      "source_id": "foursquare",
+      "label": "FOURSQUARE",
+      "task_id": "DPF-SRC-POI-001",
+      "source_class": "open_dataset",
+      "acquisition_state": "NOT_ACQUIRED",
+      "enabled": false,
+      "disposition": "ALLOW_WITH_OBLIGATIONS",
+      "activation_status_manual": "BLOCKED_OBLIGATIONS",
+      "activation_status_automatic": "BLOCKED_OBLIGATIONS"
+    },
+    {
+      "source_id": "brand_locators",
+      "label": "BRAND_STORE_LOCATOR",
+      "task_id": "DPF-SRC-POI-001",
+      "source_class": "approved_http_browser",
+      "acquisition_state": "NO_REAL_ENDPOINT",
+      "enabled": false,
+      "disposition": "ALLOW_WITH_OBLIGATIONS",
+      "activation_status_manual": "BLOCKED_OBLIGATIONS",
+      "activation_status_automatic": "BLOCKED_OBLIGATIONS"
+    },
+    {
+      "source_id": "tgos",
+      "label": "TGOS",
+      "task_id": "DPF-SRC-TGOS-001",
+      "source_class": "government_api",
+      "acquisition_state": "NOT_ACQUIRED",
+      "enabled": false,
+      "disposition": "ALLOW_WITH_OBLIGATIONS",
+      "activation_status_manual": "BLOCKED_OBLIGATIONS",
+      "activation_status_automatic": "BLOCKED_OBLIGATIONS"
+    },
+    {
+      "source_id": "google_places_verifier",
+      "label": "GOOGLE_PLACES",
+      "task_id": "DPF-SRC-POI-001",
+      "source_class": "candidate_verifier_no_raw",
+      "acquisition_state": "NOT_ACQUIRED",
+      "enabled": false,
+      "disposition": "ALLOW_WITH_OBLIGATIONS",
+      "activation_status_manual": "BLOCKED_OBLIGATIONS",
+      "activation_status_automatic": "BLOCKED_OBLIGATIONS"
+    },
+    {
+      "source_id": "listings",
+      "label": "LISTINGS",
+      "task_id": "DPF-SRC-LISTING-001",
+      "source_class": "approved_http_browser",
+      "acquisition_state": "NOT_ACQUIRED",
+      "enabled": false,
+      "disposition": "ALLOW_WITH_OBLIGATIONS",
+      "activation_status_manual": "BLOCKED_OBLIGATIONS",
+      "activation_status_automatic": "BLOCKED_OBLIGATIONS"
+    },
+    {
+      "source_id": "mobility",
+      "label": "MOBILITY",
+      "task_id": "DPF-SRC-MOBILITY-001",
+      "source_class": "government_api",
+      "acquisition_state": "NOT_ACQUIRED",
+      "enabled": false,
+      "disposition": "ALLOW_WITH_OBLIGATIONS",
+      "activation_status_manual": "BLOCKED_OBLIGATIONS",
+      "activation_status_automatic": "BLOCKED_OBLIGATIONS"
+    },
+    {
+      "source_id": "survey",
+      "label": "SURVEY",
+      "task_id": "DPF-SRC-SURVEY-001",
+      "source_class": "first_party",
+      "acquisition_state": "NOT_ACQUIRED",
+      "enabled": false,
+      "disposition": "ALLOW_WITH_OBLIGATIONS",
+      "activation_status_manual": "BLOCKED_OBLIGATIONS",
+      "activation_status_automatic": "BLOCKED_OBLIGATIONS"
+    }
+  ],
+  "three_source_classes": [
+    {
+      "class": "government_api",
+      "examples": [
+        "CWA",
+        "TDX"
+      ],
+      "mapped_source_ids": [
+        "cwa",
+        "tdx",
+        "market_events",
+        "mof_business",
+        "moi_rental",
+        "ris_population",
+        "nlsc_boundary",
+        "tgos",
+        "mobility"
+      ],
+      "status": "PENDING_AUTHORIZATION",
+      "offline_publishable_lanes": [
+        "tdx_parking"
+      ],
+      "live_capture_verified": false,
+      "cross_host_readback_verified": false,
+      "gaps": [
+        "無實際政府 API 採集收據（主機、job-scoped 憑證、預算、retention 皆缺）",
+        "CWA 紀錄僅帶 affected_counties，Site Context 與 coverage 讀取 affected_regions（not_site_scoped）",
+        "RIS 官方總數尚未對帳，維持 partial（無法發布）",
+        "MARKET_EVENTS 無真實 DNS endpoint；其餘政府來源與 TDX 其他資料集未接 Collector normalizer",
+        "#1418 附帶義務（OGDL 出處、分類遮蔽、配額限制等）尚未全部落實"
+      ]
+    },
+    {
+      "class": "open_dataset",
+      "examples": [
+        "OSM",
+        "OVERTURE"
+      ],
+      "mapped_source_ids": [
+        "osm",
+        "overture",
+        "foursquare"
+      ],
+      "status": "PENDING_AUTHORIZATION",
+      "offline_publishable_lanes": [],
+      "live_capture_verified": false,
+      "cross_host_readback_verified": false,
+      "gaps": [
+        "無實際開放資料集下載與 cloud retention 收據",
+        "OSM、OVERTURE、FOURSQUARE 皆未接 Collector normalizer（normalizer_unwired）",
+        "ODbL share-alike / CDLA-Permissive / Apache-2.0 NOTICE 與欄位分類遮蔽義務未完全落實"
+      ]
+    },
+    {
+      "class": "approved_http_browser",
+      "examples": [
+        "BRAND_STORE_LOCATOR",
+        "LISTINGS"
+      ],
+      "mapped_source_ids": [
+        "brand_locators",
+        "listings"
+      ],
+      "status": "PENDING_AUTHORIZATION",
+      "offline_publishable_lanes": [],
+      "live_capture_verified": false,
+      "cross_host_readback_verified": false,
+      "gaps": [
+        "無實際 HTTP/browser 擷取、獨立主機或 cloud retention 收據",
+        "BRAND_STORE_LOCATOR 預設 bucket 回 NoSuchBucket，尚無具名品牌官方入口與 robots.txt 檢查",
+        "LISTINGS 591 未准入，尚待核准商用店面 channel 與分頁/異動規則",
+        "皆未接 Collector normalizer（normalizer_unwired）"
+      ]
+    }
+  ],
+  "independent_host_and_cross_host_requirements": [
+    {
+      "id": "independent_collector_host",
+      "status": "PENDING_AUTHORIZATION",
+      "requirement_zh": "獨立 Collector 主機准入與實機身分驗證",
+      "gap_zh": "RuntimeIdentity.evidence_class 目前僅接受 OFFLINE_UNIT；GKE daemon 部署不構成獨立主機證據。",
+      "reentry_point": "src/oday_data_platform/external/collector/runtime/models.py"
+    },
+    {
+      "id": "governed_cloud_retention_and_product_store",
+      "status": "PENDING_AUTHORIZATION",
+      "requirement_zh": "具 object generation 的雲端 governed retention 與 product object store",
+      "gap_zh": "非 isolated 模式（isolated=False）會拒絕 ISOLATED_OFFLINE 留存與未落實義務的來源；目前僅有本機目錄測試。",
+      "reentry_point": "src/oday_data_platform/external/collector/publication/service.py"
+    },
+    {
+      "id": "emgi_authority_and_registry_wiring",
+      "status": "PENDING_AUTHORIZATION",
+      "requirement_zh": "EMGI 控制平面 HTTPS 端點與 PublicationAuthority registry 實作接線",
+      "gap_zh": "EmgiControlChannel 與 PublicationAuthority 尚無實際部署的 EMGI registry 整合，測試僅使用記憶體 double。",
+      "reentry_point": "src/oday_data_platform/external/collector/publication/policy.py"
+    },
+    {
+      "id": "cross_host_odayplus_consumer_readback",
+      "status": "PENDING_AUTHORIZATION",
+      "requirement_zh": "已部署 alfloop-dev/odayplus 由另一主機透過既有 facade 與 pinned client 讀回並附審計身分",
+      "gap_zh": "本倉測試僅以同機 DurableProductPublisher.fetch_document 模擬查詢，缺乏跨主機 deployed consumer 讀回證據。",
+      "reentry_point": "alfloop-dev/odayplus: modules/external_data/application/market_data_facade.py (odayplus.data-platform-product-client.v1)"
+    },
+    {
+      "id": "real_oday_screen_to_source_trace",
+      "status": "PENDING_AUTHORIZATION",
+      "requirement_zh": "真實 ODay 畫面以 metadata.snapshot_id 經 CollectorPublication.trace 反查來源、job、bytes、retention 與發布版本",
+      "gap_zh": "缺乏實際 ODay 畫面截圖/API 回應與對應 snapshot_id 之跨主機 trace 收據。",
+      "reentry_point": "docs/runbooks/emgi-collector-handoff.md"
+    },
+    {
+      "id": "live_stop_revocation_and_withdraw_verification",
+      "status": "OFFLINE_VERIFIED_LIVE_PENDING",
+      "requirement_zh": "真實部署上的停用、撤銷與 withdraw（含停用後仍可讀、撤回後不可讀及拒絕讀取）",
+      "gap_zh": "離線回歸已覆蓋停用後 ledger 仍可讀與 withdraw 後 3 產品皆不可讀；實際跨主機部署演練尚未執行。",
+      "reentry_point": "tests/collector/test_publication.py"
+    },
+    {
+      "id": "named_business_uat_and_go",
+      "status": "PENDING_AUTHORIZATION",
+      "requirement_zh": "具名人類業務 UAT 與 GO 簽核",
+      "gap_zh": "AI 代理不得代替真人核准或發動實際收費、發布與部署。",
+      "reentry_point": "docs/runbooks/emgi-collector-handoff.md"
+    }
+  ],
+  "live_acceptance_gates": {
+    "real_acquisition_evidence_present": false,
+    "three_source_classes_live_verified": false,
+    "independent_host_admitted": false,
+    "cross_host_readback_evidence_present": false,
+    "real_screen_trace_evidence_present": false,
+    "live_stop_withdraw_verified": false,
+    "named_uat_and_go_approved": false
+  },
+  "pending_external_admissions": [
+    {
+      "item_id": "ADM-HOST-01",
+      "scope": "W32",
+      "required_authority": "Ops / Infrastructure Owner",
+      "gap_zh": "獨立 Collector 主機、OS/容器隔離、受控 egress 與服務身分准入（目前 RuntimeIdentity 僅允許 OFFLINE_UNIT）。",
+      "reentry_point": "src/oday_data_platform/external/collector/runtime/models.py"
+    },
+    {
+      "item_id": "ADM-CREDS-01",
+      "scope": "W08 / #1418",
+      "required_authority": "Security / Source Owner",
+      "gap_zh": "需憑證來源（CWA、TDX、TGOS、GOOGLE_PLACES 等）的 job-scoped 短效憑證投射、預算上限與 GCP 帳單控管。",
+      "reentry_point": "src/oday_data_platform/external/policy/activation.py"
+    },
+    {
+      "item_id": "ADM-OBLIGATIONS-01",
+      "scope": "W08 / W32 / #1418",
+      "required_authority": "Legal / Data Governance / Source Owners",
+      "gap_zh": "落實 #1418 附帶義務：OGDL/ODbL/CDLA/Apache-2.0 出處與 NOTICE、ODbL share-alike 閘門、src/ 欄位分類遮蔽與配額強制。",
+      "reentry_point": "src/oday_data_platform/external/policy/activation.py"
+    },
+    {
+      "item_id": "ADM-STORAGE-01",
+      "scope": "W32",
+      "required_authority": "Ops / Platform Owner",
+      "gap_zh": "雲端 governed retention 與 product object store（啟用 object generation）及非 isolated 模式驗證。",
+      "reentry_point": "src/oday_data_platform/external/collector/publication/service.py"
+    },
+    {
+      "item_id": "ADM-SOURCES-GAP-01",
+      "scope": "W08",
+      "required_authority": "Product / Source Owners",
+      "gap_zh": "補齊具名公告來源（market_events）、品牌官方入口與 robots.txt（brand_locators）、核准商用店面 channel（listings，591 未准入）、現場調查提交前端（survey）。",
+      "reentry_point": "src/oday_data_platform/external/sources/acquisition_status.py"
+    },
+    {
+      "item_id": "ADM-NORMALIZER-01",
+      "scope": "W08 / W32",
+      "required_authority": "DPF-SRC / Site Context Owners",
+      "gap_zh": "補齊 12 個未接線來源與 TDX 其他資料集的 Collector normalizer；修正 CWA affected_counties/affected_regions 欄位對齊與 Site Context 停車資料 transit_stops_count=0 問題；RIS 官方總數對帳；支援多來源合併 import manifest（解決 would_drop_sources）。",
+      "reentry_point": "src/oday_data_platform/external/collector/intake/normalize.py"
+    },
+    {
+      "item_id": "ADM-CROSS-HOST-01",
+      "scope": "W32",
+      "required_authority": "ODay Plus / Platform Owners",
+      "gap_zh": "EMGI registry authority 整合、已部署 alfloop-dev/odayplus 跨主機讀回、真實畫面 metadata.snapshot_id trace、實機 stop/withdraw 演練。",
+      "reentry_point": "docs/runbooks/emgi-collector-handoff.md"
+    },
+    {
+      "item_id": "ADM-UAT-GO-01",
+      "scope": "W08 / W32 / #1418",
+      "required_authority": "Named Human Approver",
+      "gap_zh": "三類實際來源、跨主機讀回與實機 stop/withdraw 完成後的具名業務 UAT 與 GO 核准。",
+      "reentry_point": "docs/runbooks/emgi-collector-handoff.md"
+    }
+  ],
+  "consumer_result": {
+    "sources_enabled": false,
+    "live_acceptance_passed": false,
+    "deployed_cross_host_readback_verified": false,
+    "actual_dpf_snapshot_imported": false,
+    "reason": "Producer audit and offline producer tests are available, not an exported publication/trace bundle. The consumer lifecycle test uses explicitly synthetic local documents. No live snapshot, deployed screen trace, map evidence, source activation or human GO is inferred."
+  }
+}
