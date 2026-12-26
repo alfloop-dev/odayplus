@@ -762,14 +762,37 @@ written before this change are not rewritten; search those by caller, time and
 correlation ID. Cross-tenant waivers still match a V1 Intake by the type `listing`, as
 they did before, so the new name neither opens nor closes a waiver.
 
-Still open in `listings.py`, not changed:
+A row or request that belongs to no stored Intake is named by what it does concern, on
+allowed and denied records and when the flag owner is unusable:
 
-- Create requests, and the match, merge, split and unmerge proposals, name no stored
-  Intake. Their matrix records stay `listing` without an ID.
-- An identity decision or assignment with no linked Intake is refused as
-  `listing_collection`, without its own ID.
-- Listing import and address correction or rollback raise their own 403s without this
-  record. They are not Intake entries.
+| Request | Recorded target |
+|---|---|
+| `decideMatchCase` | `match_case/<match_case_id>` |
+| `mergeProperties` | `property/<target_property_id>` |
+| `splitProperty` | `property/<source_property_id>` |
+| `unmergeProperty` | `identity_decision/<original_decision_id>` |
+| An identity decision, assignment or SLA with no linked Intake | `identity_decision/<id>`, `assignment/<id>` or `sla_instance/<id>` |
+| `submitUrlIntake`, `submitIntakeBatch`, `previewXlsxBatch`, `commitXlsxBatch`, and any other create request | `listing_collection`. Nothing is stored yet, so there is no identifier |
+
+A merge names only its target Property; the source Properties are in the proposal.
+`_waiver_target` keeps every cross-tenant waiver matching by the older type and ID, so
+these names do not open or close one either.
+
+Listing import, candidates, and address correction or rollback are not Intake entries, but
+each of their own 403s now leaves one denial too:
+
+| Entry | Refusal | Recorded by |
+|---|---|---|
+| `POST /listings/import`, `POST /listings/import-jobs`, `GET /listings/candidates` | No verified principal; no verified tenant; the tenant header does not match | `_listing_repository`, against `listing_collection` |
+| Address correction, rollback | The caller has no tenant; the address or correction has no tenant, or is in another one | The address checks, as before, against `address_location/<address_id>` |
+
+The three repository refusals record the verified caller and tenant, or `anonymous` and no
+tenant. The tenant claimed in the request header is never recorded. `_repository` itself
+records nothing, because the retained V1 entries that use it already record every 403. If
+the denial cannot be written, the 403 stands and the API logs `denial audit failed`.
+
+Not covered: the native Property checks in `canonical_identity_decisions.py` are still
+recorded as `listing/<property_id>`.
 
 | V1 command | Row whose source is checked |
 |---|---|
@@ -848,28 +871,63 @@ beginning.
 A refusal changes neither the case nor the job. The same key returns its first receipt, and
 of several keys sent together only one queues the job.
 
-The Operator inbox and detail screen offer this retry for `FAILED` and for the unfinished
-stages above. The list and detail responses carry `retryAvailable`, and the screens show
-the button from it alone within those stages. It comes from `_retryable_job` in
-`network_listings.py`, the same rule the command runs, and from the caller's own grant:
+`READY`, `NEEDS_REVIEW` and `AWAITING_ASSISTED_ENTRY` do coexist with a `FAILED` job: a
+correction moves the case on and leaves its job alone. The command then accepts the retry.
+It would accept a `PARTIAL` job in these stages too, but only batch jobs end that way.
+
+The retry reads the source again and keeps the corrections. `accept_parsed_fields` in
+`network_listings.py` is the one rule for this, used by the synchronous retry and by the
+`assisted-listing-intake` worker. It runs before the required-field check and matching, so
+both use the corrected values:
+
+| After the retry | What the case holds |
+|---|---|
+| A field a person corrected | `correctedValue` and `correctionReason` as they were, beside the values of the new page. If the new page has no such field, the correction stays and `sourceValue` and `normalizedValue` are empty |
+| The source answered and the case was matched, or still lacks a required field | The new stage, and no `failure` |
+| The source failed again | `FAILED` with the latest `failure`; the corrections stay |
+| The save is refused: cutover, lost job lease, or a change made meanwhile | The stored case as it was. After a change made meanwhile, the worker's next attempt reads that change |
+
+A case whose retry succeeded before this rule existed may still show the earlier failure and
+lack the corrected values. Nothing repairs those rows; the correction is in the audit trail.
+
+The list and detail responses carry `retryAvailable`. The inbox text, its buttons, the
+detail screen and the inbox filter all use this one answer. `retry_availability` in
+`network_listings.py` computes it from the rules the command runs, `_retryable_job` and
+`_cut_over`, and from the caller's own grant:
 
 | `retryAvailable` | Meaning |
 |---|---|
-| `true` | The case has a durable job that the command would queue again for this caller |
-| `false` | The command would refuse the job or the caller, or the case has no durable job |
-| `null` | The job could not be read. The API logs `retry availability is unknown`, and the screens offer no retry |
+| `true` | The command would queue the case's durable job again for this caller now |
+| `false` | The source is cut over, the command would refuse the job or the caller, or the case has no durable job |
+| `null` | The job or the cutover flag could not be read. The API logs `retry availability is unknown`, and the screens offer no retry |
 
-The retry badge on the detail screen reads the same value: `可自動重試`, `不可直接重試`, or
-`重試狀態尚未提供` when there is no answer. It no longer reads the recorded failure's own flag.
+For `FAILED` and the unfinished stages the retry is the row's main button. In the other
+stages the person's next step, such as `覆核`, stays the main button and `重試` is a second
+one. The badge on the detail screen reads `可自動重試`, `不可直接重試`, or `重試狀態尚未提供`.
 
-The list reads jobs only for the rows on the page it returns, and each read loads the
-tenant once for both the rows and the rule (`read_intakes`). `retryAvailable` does not
-read the cutover flag: while the source is still cut over the button can show, and pressing
-it displays the 409 above and changes neither the case nor the job. If a response is lost,
-pressing again sends the same key, so the job is queued once. After a page reload the key
-is new, and the command then answers 409 because the job is already queued. The inbox
-filter `retryable` still selects by the recorded failure, not by the job. A `FAILED` case
-without a durable job no longer shows a retry, because the command refused it with 503.
+| Inbox filter `retryable` | Lists |
+|---|---|
+| `true` (可重試) | Cases whose `retryAvailable` is `true` |
+| `false` (不可重試) | Cases that failed, by their recorded failure, stage or job, and whose `retryAvailable` is `false` |
+| On neither side | Cases that did not fail, or whose job has succeeded since; an unreadable job or flag; a case whose failure is masked for this caller |
+
+A normal case is therefore not listed under 不可重試, although its own row shows that text.
+A caller without the retry grant gets nothing from `true`, and from `false` only cases whose
+failure or `FAILED` stage the row already shows; a stopped job is not revealed.
+
+The answer is a snapshot, and the command decides again. If the source is cut over after the
+page was read, pressing the button answers 409 or 503 as above and changes neither the case
+nor the job. The read opens no transaction, so it takes no lock on the flag row: it neither
+waits for a flag change nor blocks one.
+
+Each read loads the tenant once (`read_intakes`), reads the linked jobs together, 500 per
+statement, and reads the flag once per distinct source. Without the filter only the rows of
+the page are asked about; with it, every row the other filters kept. The number of flag and
+job reads does not grow with each case.
+
+If a response is lost, pressing again sends the same key, so the job is queued once. After a
+page reload the key is new, and the command then answers 409 because the job is already
+queued.
 
 This is tested with component tests and through the HTTP routes on isolated PostgreSQL
 only. It has not been run in a browser or in a shared environment.

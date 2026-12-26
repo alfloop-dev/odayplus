@@ -196,18 +196,47 @@ def _is_v1_intake(resource: dict[str, Any]) -> bool:
         resource.get(name) for name in ("id", "listingId", "listing_id"))
 
 
+# The identifier of a row or proposal that names no Intake, the narrowest first.
+_OWN_IDENTIFIERS = (
+    ("decision_id", "identity_decision"), ("sla_instance_id", "sla_instance"), ("assignment_id", "assignment"),
+    ("match_case_id", "match_case"), ("property_id", "property"),
+)
+
+
 def _access_target(resource: dict[str, Any] | None, tenant_id: str | None) -> ResourceDescriptor:
-    """Name what an access record is about: one stored object, or a declared query scope."""
+    """Name what an access record is about: one object, or a collection.
+
+    A V1 row belongs to its Intake and is named by it. A resource that carries
+    no identifier is a request to create one, so it is made on the collection,
+    in the tenant the request declares.
+    """
     if resource is None:
         return ResourceDescriptor(type=COLLECTION_RESOURCE_TYPE, resource_id=None,
                                   tenant_id=_declared_query_scope_tenant(tenant_id))
-    v1_intake = _is_v1_intake(resource)
-    return ResourceDescriptor(
-        type="intake" if v1_intake or "url" in resource or "parsedFields" in resource else "listing",
-        resource_id=(resource["intake_id"] if v1_intake else
-                     resource.get("id") or resource.get("listingId") or resource.get("listing_id")),
-        tenant_id=_target_resource_tenant(resource),
-    )
+    kind, identifier = COLLECTION_RESOURCE_TYPE, None
+    if _is_v1_intake(resource):
+        kind, identifier = "intake", resource["intake_id"]
+    elif own := resource.get("id") or resource.get("listingId") or resource.get("listing_id"):
+        kind, identifier = "intake" if "url" in resource or "parsedFields" in resource else "listing", own
+    else:
+        kind, identifier = next(((name, resource[key]) for key, name in _OWN_IDENTIFIERS if resource.get(key)),
+                                (kind, identifier))
+    return ResourceDescriptor(type=kind, resource_id=identifier, tenant_id=_target_resource_tenant(resource))
+
+
+def _waiver_target(resource: dict[str, Any] | None) -> tuple[str, Any]:
+    """The type and ID a cross-tenant waiver is matched by.
+
+    Waivers were approved against these names. Recording the actual kind of a
+    target must not open or close any of them, so a kind that came later keeps
+    the name it was matched by before, and still has no ID of its own.
+    """
+    if resource is None:
+        return COLLECTION_RESOURCE_TYPE, None
+    if _is_v1_intake(resource):
+        return "listing", resource["intake_id"]
+    return ("intake" if "url" in resource or "parsedFields" in resource else "listing",
+            resource.get("id") or resource.get("listingId") or resource.get("listing_id"))
 
 
 def _refused_target(record: dict[str, Any] | None, principal: Principal) -> ResourceDescriptor:
@@ -375,10 +404,8 @@ def authorize_intake_action(
     # about which tenant was actually evaluated.
     is_collection_request = resource is None
     target = _access_target(resource, tenant_id)
-    target_tenant, res_id = target.tenant_id, target.resource_id
-    # A waiver keeps matching a V1 Intake by the type it was approved against.
-    # Naming the record's kind correctly must not open or close any waiver.
-    waiver_type = "listing" if resource is not None and _is_v1_intake(resource) else target.type
+    target_tenant = target.tenant_id
+    waiver_type, waiver_id = _waiver_target(resource)
     scope_subject = collection_scope if is_collection_request else resource
 
     def _raise_and_audit(status_code: int, detail: str, *, decision: Decision | None = None) -> None:
@@ -409,7 +436,7 @@ def authorize_intake_action(
         principal=principal,
         resource_tenant_id=target_tenant,
         resource_type=waiver_type,
-        resource_id=res_id,
+        resource_id=waiver_id,
         waiver=effective_waiver,
         waiver_registry=waiver_registry,
     )

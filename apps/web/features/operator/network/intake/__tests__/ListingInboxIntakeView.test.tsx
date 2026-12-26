@@ -453,11 +453,31 @@ describe("ListingInboxIntakeView", () => {
     expect(onRetryIntake).not.toHaveBeenCalled();
   });
 
-  it("keeps the person's next step first when a reviewed case could also be retried", () => {
-    const { action, onRetryIntake } = renderRow(intake({ id: "IN-REVIEW", stage: "NEEDS_REVIEW", retryAvailable: true }));
-    expect(action).toHaveTextContent("覆核");
+  it.each([
+    ["NEEDS_REVIEW", "覆核"], ["READY", "確認"], ["AWAITING_ASSISTED_ENTRY", "要求補正"],
+  ] as const)("keeps the next step of a %s case first and offers the retry beside it", (stage, label) => {
+    const { action, onRetryIntake, row } = renderRow(intake({ id: "IN-REVIEW", stage, owner: "synthetic-owner", failure, retryAvailable: true }));
+    expect(row).toHaveTextContent("可重試");
+    expect(action).toHaveTextContent(label);
     fireEvent.click(action);
+    expect(mockOnOpenDetail).toHaveBeenCalledExactlyOnceWith("IN-REVIEW");
     expect(onRetryIntake).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId("intake-row-retry-IN-REVIEW"));
+    expect(onRetryIntake).toHaveBeenCalledExactlyOnceWith("IN-REVIEW");
+    expect(mockOnOpenDetail).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([false, null, undefined])("offers no retry beside the review when the backend answers %s", (retryAvailable) => {
+    const { action } = renderRow(intake({ id: "IN-REVIEW", stage: "NEEDS_REVIEW", failure, retryAvailable }));
+    expect(action).toHaveTextContent("覆核");
+    expect(screen.queryByTestId("intake-row-retry-IN-REVIEW")).not.toBeInTheDocument();
+  });
+
+  it("offers one retry only: a failed case has no second button, and a role without the permission has none", () => {
+    renderRow(intake({ id: "IN-FAIL", stage: "FAILED", failure, retryAvailable: true }));
+    expect(screen.queryByTestId("intake-row-retry-IN-FAIL")).not.toBeInTheDocument();
+    renderRow(intake({ id: "IN-REVIEW", stage: "NEEDS_REVIEW", failure, retryAvailable: true }), "pm-audit");
+    expect(screen.queryByTestId("intake-row-retry-IN-REVIEW")).not.toBeInTheDocument();
   });
 
   it("renders permission denied note for unauthorized role", () => {

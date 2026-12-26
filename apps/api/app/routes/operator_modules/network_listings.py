@@ -62,6 +62,7 @@ from modules.opsboard.application.network_listings import (
     NetworkListingService,
     NetworkListingVersionUnavailable,
     NetworkListingWriteUnavailable,
+    RetryState,
     recorded_flag_refusals,
 )
 from modules.opsboard.application.network_listings import (
@@ -81,14 +82,15 @@ from shared.infrastructure.persistence.assisted_listing_intake import (
 from shared.jobs.queue import JobFenceRejectedError
 
 
+def _inbox_value_withheld(item: dict[str, Any], key: str) -> bool:
+    return (item.get(f"{key}_masked") is True or key in (item.get("masked_fields") or [])
+            or any(field.get("field_path") == key and field.get("masked") is True
+                   for field in (item.get("fields") or []) if isinstance(field, dict)))
+
+
 def _visible_inbox_value(item: dict[str, Any], key: str) -> Any:
     """Filtering/search must not make a withheld value observable through membership."""
-    if item.get(f"{key}_masked") is True or key in (item.get("masked_fields") or []):
-        return None
-    if any(field.get("field_path") == key and field.get("masked") is True
-           for field in (item.get("fields") or []) if isinstance(field, dict)):
-        return None
-    return item.get(key)
+    return None if _inbox_value_withheld(item, key) else item.get(key)
 
 
 def _inbox_instant(value: Any) -> datetime | None:
@@ -508,28 +510,46 @@ def create_network_listings_sub_router(
             return reader.read_intakes(intake_id, **filters)
         return [reader.get_intake(intake_id)] if intake_id is not None else reader.list_intakes(**filters), None
 
-    def with_retry_availability(request: Request, availability: Callable[..., dict[str, bool | None]] | None,
-                                stored: Iterable[dict[str, Any]],
-                                shown: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Add to each shown case whether this caller's retry would be accepted now.
+    def retry_states(request: Request, availability: Callable[..., dict[str, RetryState]] | None,
+                     stored: Iterable[dict[str, Any]], shown: list[dict[str, Any]]) -> dict[str, RetryState]:
+        """Whether this caller's retry of each shown case would be accepted now.
 
         ``availability`` comes with the rows from ``read_intakes``; None offers nothing.
         ``stored`` are the rows as the service returned them, because the shown
-        ones may be masked. Asking is not an attempt, so it leaves no record.
+        ones may be masked. Asking is not an attempt, so it leaves no record. A
+        case this caller may not retry has no entry, whatever its job says.
         """
-        rows, wanted = {}, {item["id"] for item in shown}
+        rows, wanted = [], {item["id"] for item in shown}
         for row in stored:
             if availability is not None and row["id"] in wanted:
                 try:
                     authorize_retry(request, row, audit=None)
                 except HTTPException:
                     continue
-                rows[row["id"]] = row
-        available = availability(
-            list(rows.values()), tenant_id=get_principal(request).tenant_id,
+                rows.append(row)
+        return availability(
+            rows, tenant_id=get_principal(request).tenant_id,
             job_queue=getattr(request.app.state, "job_queue", None),
         ) if rows else {}
-        return [{**item, "retryAvailable": available.get(item["id"], False)} for item in shown]
+
+    def with_retry_availability(states: dict[str, RetryState], shown: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Add the one answer the row text, the retry button and the filter share."""
+        return [{**item, "retryAvailable": states[item["id"]].available if item["id"] in states else False}
+                for item in shown]
+
+    def on_retry_side(item: dict[str, Any], state: RetryState | None, retryable: bool) -> bool:
+        """Whether the ``retryable`` filter lists a case, by the answer its row shows.
+
+        True lists what can be retried now. False lists only cases that failed
+        and cannot be. An unreadable job or flag, and a withheld failure, put a
+        case on neither side. A caller who may not retry has no ``state`` and
+        is told only of the failure the row itself shows.
+        """
+        if _inbox_value_withheld(item, "failure"):
+            return False
+        if state is None:
+            state = RetryState(False, item.get("failure") is not None or item.get("stage") == "FAILED")
+        return state.available is True if retryable else state.available is False and state.failed is True
 
     def visible_rows(principal: Principal, operator_role_id: str | None,
                      snap: dict[str, Any]) -> dict[str, Any]:
@@ -1092,11 +1112,6 @@ def create_network_listings_sub_router(
         for key, expected in (("masked", masked), ("restricted", restricted)):
             if expected is not None:
                 visible = [i for i in visible if i.get(key) is expected]
-        if retryable is not None:
-            visible = [i for i in visible
-                       if _visible_inbox_value(i, "failure") is not None
-                       and isinstance(i["failure"], dict)
-                       and i["failure"].get("retryable") is retryable]
         if search:
             needle = search.casefold()
             visible = [
@@ -1107,6 +1122,11 @@ def create_network_listings_sub_router(
                     for k in ("id", "canonicalUrl", "sourceId", "submitter", "owner", "submittedBy", "ownerSubjectId")
                 )
             ]
+        states: dict[str, RetryState] = {}
+        if retryable is not None:
+            # Last, so only the rows every other filter kept are asked about.
+            states = retry_states(request, availability, stored, visible)
+            visible = [i for i in visible if on_retry_side(i, states.get(i["id"]), retryable)]
         sort_key = sort_by if sort_by in {
             "id", "stage", "sourceId", "updatedAt", "submittedAt", "lastObservedAt", "dueAt",
         } else "updatedAt"
@@ -1123,13 +1143,15 @@ def create_network_listings_sub_router(
         total = len(visible)
         start = (page - 1) * page_size
         page_items = visible[start : start + page_size]
+        if retryable is None:
+            states = retry_states(request, availability, stored, page_items)
         evidence_state = (
             "degraded"
             if any(i.get("failure") for i in page_items)
             else ("partial" if any(not i.get("rawSnapshot") for i in page_items) else "complete")
         )
         return {
-            "items": with_retry_availability(request, availability, stored, page_items),
+            "items": with_retry_availability(states, page_items),
             "total": total,
             "page": page,
             "pageSize": page_size,
@@ -1158,7 +1180,8 @@ def create_network_listings_sub_router(
                 correlation_id=correlation_id,
             )
             shown = project_intake_record(intake) if principal.has_role(Role.OPERATOR_VIEWER) else intake
-            return with_retry_availability(request, availability, [intake], [mask_intake(principal, shown)])[0]
+            masked = [mask_intake(principal, shown)]
+            return with_retry_availability(retry_states(request, availability, [intake], masked), masked)[0]
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except NetworkListingNotFound as exc:

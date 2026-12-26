@@ -292,7 +292,7 @@ GUARDS: tuple[tuple[str, str, str, str], ...] = (
     ("POST", r".*/operator/shell/franchisee/reports", "create", "franchisee_portal"),
     ("GET", r".*/operator/network-listings(?:/intake/[^/]+)?", "view", "listing"),
     ("POST", r".*/operator/network-listings/intake/[^/]+/decide", "update", "listing"),
-    ("POST", r".*/canonical-intakes", "create", "listing"),
+    ("POST", r".*/canonical-intakes", "create", "listing_collection"),
     ("GET", r".*/canonical-intakes/[^/]+", "view", "intake"),
 )
 

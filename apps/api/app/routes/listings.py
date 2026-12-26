@@ -788,7 +788,9 @@ else:
             build_engine,
             require_permission,
         )
+        from modules.listing.application.intake_authorization import COLLECTION_RESOURCE_TYPE
         from shared.auth import (
+            ANONYMOUS,
             AccessRequest,
             Action,
             Decision,
@@ -923,6 +925,30 @@ else:
                 _record_denial(authz_engine, access, decision)
                 _raise_forbidden(decision)
 
+        def _listing_repository(request: Request, action: Action) -> Any:
+            """The caller's repository; a refused tenant scope leaves one denial, like the address entries.
+
+            Recorded here and not in ``_repository``, whose retained V1 callers
+            already record every 403 of their request. The record holds only what
+            was verified: the tenant a request header claims is what was refused.
+            """
+            try:
+                return _repository(request, bound_repository)
+            except HTTPException as exc:
+                if exc.status_code == status.HTTP_403_FORBIDDEN:
+                    principal = getattr(request.state, "operator_principal", None) or ANONYMOUS
+                    _record_denial(authz_engine, AccessRequest(
+                        principal=principal,
+                        action=action,
+                        resource=ResourceDescriptor(
+                            type=COLLECTION_RESOURCE_TYPE, resource_id=None, tenant_id=principal.tenant_id),
+                        environment=Environment(
+                            source_ip=request.client.host if request.client else None,
+                            attributes={"correlation_id": request.headers.get("x-correlation-id", "unknown")},
+                        ),
+                    ), Decision.deny(str(exc.detail), policy_id="tenant.isolation"))
+                raise
+
         router = APIRouter(prefix="/listings", tags=["listings"])
 
         @router.post(
@@ -936,7 +962,7 @@ else:
             dependencies=[Depends(require_permission("listing", Action.CREATE, engine=authz_engine))],
         )
         def import_listings(body: ListingImportPayload, request: Request) -> dict[str, Any]:
-            repository = _repository(request, bound_repository)
+            repository = _listing_repository(request, Action.CREATE)
             result = ListingPipeline(
                 repository=repository, geo_pipeline=_geo_pipeline(request)
             ).import_records(
@@ -950,7 +976,7 @@ else:
             dependencies=[Depends(require_permission("listing", Action.VIEW, engine=authz_engine))],
         )
         def list_candidate_sites(request: Request) -> dict[str, Any]:
-            repository = _repository(request, bound_repository)
+            repository = _listing_repository(request, Action.VIEW)
             return {
                 "candidates": [
                     candidate.to_card_dict() for candidate in repository.list_candidates()
@@ -1993,6 +2019,11 @@ else:
         def linked_intake(value: dict[str, Any], store: Any = None) -> dict[str, Any] | None:
             intake_id = value.get("intake_id")
             return (active if store is None else store).intakes.get(intake_id) if intake_id else None
+
+        def written_row(value: dict[str, Any]) -> dict[str, Any]:
+            """The Intake a workflow command writes; without one, only what names the workflow row itself."""
+            return linked_intake(value) or {name: value[name] for name in (
+                "tenant_id", "decision_id", "sla_instance_id", "assignment_id") if name in value}
 
         def require_workflow_resource_scope(principal: Principal, value: dict[str, Any], store: Any = None) -> None:
             # Authorize against the authoritative linked Intake, not a less
@@ -4302,6 +4333,7 @@ else:
                 intake_auth_resource(intake)
                 if intake is not None
                 else {
+                    "decision_id": decision_id,
                     "tenant_id": tenant_id,
                     "scope": val.get("scope", {}),
                     "owner": val.get("proposer"),
@@ -4348,10 +4380,12 @@ else:
             operator_role_id = get_operator_role_id(request)
             correlation_id = request.headers.get("x-correlation-id") or request.headers.get("X-Correlation-Id")
 
+            # The record names what the proposal asks to change.
+            proposed = {"tenant_id": tenant_id, "match_case_id": match_case_id}
             authorize_intake_action(
                 principal,
                 "decide",
-                resource={"tenant_id": tenant_id},
+                resource=proposed,
                 risk_acknowledged=body.risk_acknowledged,
                 risk_summary=body.reason,
                 operator_role_id=operator_role_id,
@@ -4387,7 +4421,7 @@ else:
                 "decideMatchCase",
                 make,
                 # This proposal names no Intake, so it has no recorded source.
-                cutover=lambda audit: refuse_cut_over_write(request, tenant_id, audit, {}),
+                cutover=lambda audit: refuse_cut_over_write(request, tenant_id, audit, proposed),
                 resource_id=match_case_id,
             )
             response.status_code = code
@@ -4414,10 +4448,12 @@ else:
             operator_role_id = get_operator_role_id(request)
             correlation_id = request.headers.get("x-correlation-id") or request.headers.get("X-Correlation-Id")
 
+            # The record names what the proposal asks to change.
+            proposed = {"tenant_id": tenant_id, "property_id": body.target_property_id}
             authorize_intake_action(
                 principal,
                 "merge",
-                resource={"tenant_id": tenant_id},
+                resource=proposed,
                 risk_acknowledged=body.risk_acknowledged or False,
                 risk_summary=body.reason,
                 operator_role_id=operator_role_id,
@@ -4448,7 +4484,7 @@ else:
             val, code, was_replayed = replay(
                 key, body.model_dump(), tenant_id, actor_id, "mergeProperties", make,
                 # This proposal names no Intake, so it has no recorded source.
-                cutover=lambda audit: refuse_cut_over_write(request, tenant_id, audit, {}),
+                cutover=lambda audit: refuse_cut_over_write(request, tenant_id, audit, proposed),
             )
             response.status_code = code
             return DecisionReceipt(**val)
@@ -4473,10 +4509,12 @@ else:
             operator_role_id = get_operator_role_id(request)
             correlation_id = request.headers.get("x-correlation-id") or request.headers.get("X-Correlation-Id")
 
+            # The record names what the proposal asks to change.
+            proposed = {"tenant_id": tenant_id, "property_id": body.source_property_id}
             authorize_intake_action(
                 principal,
                 "split",
-                resource={"tenant_id": tenant_id},
+                resource=proposed,
                 risk_acknowledged=body.risk_acknowledged or False,
                 risk_summary=body.reason,
                 operator_role_id=operator_role_id,
@@ -4507,7 +4545,7 @@ else:
             val, code, was_replayed = replay(
                 key, body.model_dump(), tenant_id, actor_id, "splitProperty", make,
                 # This proposal names no Intake, so it has no recorded source.
-                cutover=lambda audit: refuse_cut_over_write(request, tenant_id, audit, {}),
+                cutover=lambda audit: refuse_cut_over_write(request, tenant_id, audit, proposed),
             )
             response.status_code = code
             return DecisionReceipt(**val)
@@ -4532,10 +4570,12 @@ else:
             operator_role_id = get_operator_role_id(request)
             correlation_id = request.headers.get("x-correlation-id") or request.headers.get("X-Correlation-Id")
 
+            # The record names what the proposal asks to change.
+            proposed = {"tenant_id": tenant_id, "decision_id": body.original_decision_id}
             authorize_intake_action(
                 principal,
                 "unmerge",
-                resource={"tenant_id": tenant_id},
+                resource=proposed,
                 risk_acknowledged=body.risk_acknowledged or False,
                 risk_summary=body.reason,
                 operator_role_id=operator_role_id,
@@ -4566,7 +4606,7 @@ else:
             val, code, was_replayed = replay(
                 key, body.model_dump(), tenant_id, actor_id, "unmergeProperty", make,
                 # This proposal names no Intake, so it has no recorded source.
-                cutover=lambda audit: refuse_cut_over_write(request, tenant_id, audit, {}),
+                cutover=lambda audit: refuse_cut_over_write(request, tenant_id, audit, proposed),
             )
             response.status_code = code
             return DecisionReceipt(**val)
@@ -4974,7 +5014,7 @@ else:
                 actor_id,
                 "claimAssignment",
                 make,
-                cutover=lambda audit: refuse_cut_over_write(request, tenant_id, audit, linked_intake(current) or {}),
+                cutover=lambda audit: refuse_cut_over_write(request, tenant_id, audit, written_row(current)),
                 resource_id=assignment_id,
             )
             response.status_code = 200 if was_replayed else code
@@ -5118,7 +5158,7 @@ else:
                 actor_id,
                 "transferAssignment",
                 make,
-                cutover=lambda audit: refuse_cut_over_write(request, tenant_id, audit, linked_intake(current) or {}),
+                cutover=lambda audit: refuse_cut_over_write(request, tenant_id, audit, written_row(current)),
                 resource_id=assignment_id,
             )
             response.status_code = 200 if was_replayed else code
@@ -5214,7 +5254,7 @@ else:
                 actor_id,
                 "completeAssignment",
                 make,
-                cutover=lambda audit: refuse_cut_over_write(request, tenant_id, audit, linked_intake(current) or {}),
+                cutover=lambda audit: refuse_cut_over_write(request, tenant_id, audit, written_row(current)),
                 resource_id=assignment_id,
             )
             response.status_code = 200 if was_replayed else code
@@ -5309,7 +5349,7 @@ else:
                 actor_id,
                 "pauseSla",
                 make,
-                cutover=lambda audit: refuse_cut_over_write(request, tenant_id, audit, linked_intake(current) or {}),
+                cutover=lambda audit: refuse_cut_over_write(request, tenant_id, audit, written_row(current)),
                 resource_id=sla_instance_id,
             )
             response.status_code = 200 if was_replayed else code
@@ -5403,7 +5443,7 @@ else:
                 actor_id,
                 "resumeSla",
                 make,
-                cutover=lambda audit: refuse_cut_over_write(request, tenant_id, audit, linked_intake(current) or {}),
+                cutover=lambda audit: refuse_cut_over_write(request, tenant_id, audit, written_row(current)),
                 resource_id=sla_instance_id,
             )
             response.status_code = 200 if was_replayed else code
@@ -5896,7 +5936,7 @@ else:
                 actor_id,
                 "reviewIdentityDecision",
                 make,
-                cutover=lambda audit: refuse_cut_over_write(request, tenant_id, audit, linked_intake(current) or {}),
+                cutover=lambda audit: refuse_cut_over_write(request, tenant_id, audit, written_row(current)),
                 resource_id=decision_id,
             )
             response.status_code = 200 if was_replayed else code
@@ -5947,7 +5987,7 @@ else:
             authorize_intake_action(
                 principal,
                 "unmerge",
-                resource={"tenant_id": tenant_id, "intake_id": current.get("intake_id")},
+                resource={"tenant_id": tenant_id, "intake_id": current.get("intake_id"), "decision_id": decision_id},
                 risk_acknowledged=body.risk_acknowledged,
                 risk_summary=body.reason,
                 operator_role_id=operator_role_id,
@@ -5971,7 +6011,7 @@ else:
                 actor_id,
                 "requestIdentityDecisionReversal",
                 make,
-                cutover=lambda audit: refuse_cut_over_write(request, tenant_id, audit, linked_intake(current) or {}),
+                cutover=lambda audit: refuse_cut_over_write(request, tenant_id, audit, written_row(current)),
                 resource_id=decision_id,
             )
             response.status_code = code

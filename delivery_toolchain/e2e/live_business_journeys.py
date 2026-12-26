@@ -1740,7 +1740,7 @@ JOURNEYS: tuple[JourneySpec, ...] = (
                 worker_trigger=True,
                 expect=frozenset({201}),
                 required=("intake_id", "transition_id", "audit_event_id", "outbox_event_id", "correlation_id"),
-                authorization=("create", "listing"),
+                authorization=("create", "listing_collection"),
             ),
             quarantine_stage="QUARANTINED",
             blocked_policies=frozenset({"SOURCE_BLOCKED", "POLICY_UNKNOWN"}),

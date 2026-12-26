@@ -871,6 +871,18 @@ def _v1_auth_row(**changes):
     # A Listing or Candidate that remembers the Intake it came from is still itself.
     ({"id": "L-104", "intake_id": INTAKE, "tenantId": V1_TENANT}, "listing/L-104"),
     ({"listing_id": "L-105", "intake_id": INTAKE, "tenant_id": V1_TENANT}, "listing/L-105"),
+    ({"listing_id": "L-106", "property_id": "P-1", "tenant_id": V1_TENANT}, "listing/L-106"),
+    # A proposal or a workflow row with no linked Intake is named by its own identifier.
+    ({"match_case_id": "M-1", "tenant_id": V1_TENANT}, "match_case/M-1"),
+    ({"property_id": "P-1", "tenant_id": V1_TENANT}, "property/P-1"),
+    ({"decision_id": DECISION, "intake_id": None, "job_id": JOB, "tenant_id": V1_TENANT},
+     f"identity_decision/{DECISION}"),
+    ({"assignment_id": ASSIGNMENT, "tenant_id": V1_TENANT}, f"assignment/{ASSIGNMENT}"),
+    ({"sla_instance_id": SLA, "assignment_id": ASSIGNMENT, "tenant_id": V1_TENANT}, f"sla_instance/{SLA}"),
+    ({"decision_id": DECISION, "intake_id": INTAKE, "tenant_id": V1_TENANT}, f"intake/{INTAKE}"),
+    # A create request has no identifier yet, whatever it submits.
+    ({"scope": {"tenant_id": V1_TENANT}}, "listing_collection"),
+    ({"url": "https://example.invalid", "tenant_id": V1_TENANT}, "listing_collection"),
     (None, "listing_collection"),
 ])
 @pytest.mark.parametrize("roles,outcome", [({"site_reviewer"}, "allow"), ({"pricing_manager"}, "deny")])
@@ -895,13 +907,14 @@ def test_access_record_names_the_kind_and_id_of_its_target(resource, expected, r
 
 @pytest.mark.parametrize("scope,allowed_for", [
     # What each waiver opened before the record of a V1 Intake named its kind.
-    ({"listing"}, {"v1", "listing"}),
-    ({"intake"}, {"operator"}),
-    ({"listing", "intake"}, {"v1", "listing", "operator"}),
+    ({"listing"}, {"v1", "listing", "create", "proposal", "standalone"}),
+    ({"intake"}, {"operator", "create-url"}),
+    ({"listing", "intake"}, {"v1", "listing", "operator", "create", "create-url", "proposal", "standalone"}),
     ({"listing_collection"}, {"collection"}),
+    ({"match_case", "property", "identity_decision", "assignment"}, set()),
     ({"synthetic-other"}, set()),
 ])
-def test_naming_a_v1_intake_opens_no_waiver_it_did_not_open_before(scope, allowed_for):
+def test_naming_the_record_opens_no_waiver_it_did_not_open_before(scope, allowed_for):
     from datetime import UTC, datetime, timedelta
 
     from fastapi import HTTPException
@@ -921,6 +934,10 @@ def test_naming_a_v1_intake_opens_no_waiver_it_did_not_open_before(scope, allowe
         "v1": _v1_auth_row(tenant_id=V1_OTHER_TENANT, scope={"tenant_id": V1_OTHER_TENANT}),
         "operator": {"id": INTAKE, "url": None, "tenantId": V1_OTHER_TENANT},
         "listing": {"id": "L-102", "tenantId": V1_OTHER_TENANT},
+        "create": {"scope": {"tenant_id": V1_OTHER_TENANT}},
+        "create-url": {"url": "https://example.invalid", "tenant_id": V1_OTHER_TENANT},
+        "proposal": {"match_case_id": "M-1", "tenant_id": V1_OTHER_TENANT},
+        "standalone": {"decision_id": DECISION, "tenant_id": V1_OTHER_TENANT},
         "collection": None,
     }
     opened = set()
@@ -932,3 +949,206 @@ def test_naming_a_v1_intake_opens_no_waiver_it_did_not_open_before(scope, allowe
         except HTTPException as exc:
             assert (exc.status_code, exc.detail) == (403, "TENANT_SCOPE_DENIED")
     assert opened == allowed_for
+
+
+# --- Requests and proposals that name no stored Intake -----------------------
+
+PROPERTY, OTHER_PROPERTY, MATCH_CASE = (f"00000000-0000-0000-0000-0000000008{index:02d}" for index in range(1, 4))
+_PARTITION = {"target_property_id": None, "source_identity_edge_ids": [OTHER_PROPERTY]}
+_LONG_RISK = {**RISK, "reason": "Synthetic governed reason, long enough"}
+_SCOPE = {"tenant_id": V1_TENANT}
+V1_REQUESTS = {
+    "submitUrlIntake": ("/intakes/url", {"original_url": "https://example.invalid/synthetic", "scope": _SCOPE},
+                        "listing_collection", "create"),
+    "submitIntakeBatch": ("/intake-batches", {"batch_id": MATCH_CASE, "method": "MANUAL", "scope": _SCOPE,
+                                              "rows": [{"address_raw": "Synthetic address"}]},
+                          "listing_collection", "create"),
+    "previewXlsxBatch": ("/intake-batches/xlsx/preview", {"file_base64": "", "scope": _SCOPE},
+                         "listing_collection", "create"),
+    "commitXlsxBatch": ("/intake-batches/xlsx/commit", {"batch_id": MATCH_CASE, "scope": _SCOPE, "rows": []},
+                        "listing_collection", "create"),
+    "decideMatchCase": (f"/match-cases/{MATCH_CASE}/decisions", {**_LONG_RISK, "decision_type": "CREATE"},
+                        f"match_case/{MATCH_CASE}", "update"),
+    "mergeProperties": ("/identity/merge", {**_LONG_RISK, "source_property_ids": [PROPERTY],
+                                            "target_property_id": OTHER_PROPERTY},
+                        f"property/{OTHER_PROPERTY}", "update"),
+    "splitProperty": ("/identity/split", {**_LONG_RISK, "source_property_id": PROPERTY,
+                                          "partitions": [_PARTITION, _PARTITION]},
+                      f"property/{PROPERTY}", "update"),
+    "unmergeProperty": ("/identity/unmerge", {**_LONG_RISK, "original_decision_id": DECISION,
+                                              "replacement_edges": [_PARTITION]},
+                        f"identity_decision/{DECISION}", "update"),
+}
+
+
+@pytest.mark.parametrize("roles,outcome", [("site_reviewer,expansion_user", "allow"), ("pricing_manager", "deny")])
+@pytest.mark.parametrize("name", list(V1_REQUESTS))
+def test_request_on_no_stored_intake_records_its_actual_target(monkeypatch, name, roles, outcome):
+    case = _RetainedCase("getIntake", monkeypatch)
+    path, body, target, action = V1_REQUESTS[name]
+    before = _state(case.store)
+    response = case.client.post(f"/api/v1{path}", json=body, headers={
+        "x-subject-id": V1_MANAGER, "x-tenant-id": V1_TENANT, "x-roles": roles, "x-correlation-id": CORRELATION,
+        "Idempotency-Key": f"synthetic-{name}-key", "If-Match": 'W/"1"'})
+    events = case.access()
+    print(name, outcome, response.status_code, response.text[:120],
+          [(event.outcome, event.action, event.resource) for event in events])
+    (event,) = events
+    assert (event.outcome, event.resource, event.action) == (outcome, target, action)
+    assert (event.actor, event.correlation_id, event.metadata["tenant_id"]) == (V1_MANAGER, CORRELATION, V1_TENANT)
+    if outcome == "deny":
+        assert (response.status_code, response.json()["detail"]) == (403, "ROLE_DENIED")
+        assert _state(case.store) == before
+    else:
+        assert response.status_code != 403, response.text
+
+
+@pytest.mark.parametrize("name,cause,reason", [
+    *((name, cause, reason) for name in ("getIdentityDecision", "reviewIdentityDecision",
+                                         "requestIdentityDecisionReversal")
+      for cause, reason in (("foreign-row", "TENANT_SCOPE_DENIED"), ("role", "ROLE_DENIED"))),
+    *((name, "foreign-row", "TENANT_SCOPE_DENIED") for name in _ON_ASSIGNMENT + _ON_SLA),
+    *((name, "role", "ROLE_DENIED") for name in ("claimAssignment", "transferAssignment", "completeAssignment")),
+])
+def test_refused_row_without_an_intake_is_recorded_by_its_own_identifier(monkeypatch, name, cause, reason):
+    case = _RetainedCase(name, monkeypatch)
+    row, target = {
+        "decision": (case.decision, f"identity_decision/{DECISION}"),
+        "assignment": (case.assignment, f"assignment/{ASSIGNMENT}"), "sla": (case.sla, f"sla_instance/{SLA}"),
+    }["assignment" if name in _ON_ASSIGNMENT else "sla" if name in _ON_SLA else "decision"]
+    row["intake_id"] = None
+    case.refuse(cause)
+    before = _state(case.store)
+    response = case.call()
+    events = case.access()
+    print(name, cause, response.status_code, response.text, [(event.outcome, event.resource) for event in events])
+    assert response.status_code == 403 and reason in response.json()["detail"], response.text
+    (denial,) = events
+    assert (denial.outcome, denial.resource, denial.actor) == ("deny", target, V1_MANAGER)
+    assert denial.metadata["tenant_id"] == (V1_OTHER_TENANT if cause == "foreign-row" else V1_TENANT)
+    assert _state(case.store) == before
+
+
+# --- Listing import and address correction or rollback ------------------------
+
+ADDRESS = "00000000-0000-0000-0000-000000000701"
+CLAIMED = "synthetic-claimed-tenant"
+_CHANGE = {"reason": "Synthetic correction reason", "latitude": 25.0}
+LISTING_ENTRIES = {
+    "import": ("POST", "/listings/import", {"source_id": "synthetic", "records": []}, "create"),
+    "import-jobs": ("POST", "/listings/import-jobs", {"source_id": "synthetic", "records": []}, "create"),
+    "candidates": ("GET", "/listings/candidates", None, "view"),
+    "correct": ("POST", f"/listings/addresses/{ADDRESS}/corrections", _CHANGE, "update"),
+    "rollback": ("POST", f"/listings/addresses/{ADDRESS}/corrections/{CORRECTION}/rollback",
+                 {"reason": "Synthetic rollback reason"}, "update"),
+}
+
+
+def _listing_case(monkeypatch, *, audit_log=None, verified=None):
+    """The Listing router; ``verified`` replaces the principal the authentication boundary would return."""
+    from fastapi import FastAPI
+
+    from apps.api.app.routes import listings
+    from apps.api.oday_api.security import dependencies
+    from modules.listing import InMemoryListingRepository
+    from shared.audit import InMemoryAuditLog
+    from shared.domain.models import AddressLocation
+    from shared.infrastructure.persistence.repositories import (
+        InMemoryAddressLocationRepository,
+        InMemoryManualCorrectionRepository,
+    )
+
+    audit_log = audit_log or InMemoryAuditLog()
+    corrections = InMemoryManualCorrectionRepository()
+    addresses = InMemoryAddressLocationRepository(_corrections=corrections)
+    addresses.save_address(AddressLocation(
+        address_id=ADDRESS, raw_address="Synthetic address", tenant_id=V1_OTHER_TENANT, revision=1,
+        latitude=24.0, longitude=121.0))
+    if verified is not None:
+        monkeypatch.setattr(dependencies, "principal_from_headers", lambda *_args, **_kwargs: verified)
+    app = FastAPI()
+    app.include_router(listings.create_listings_router(
+        audit_log=audit_log, repository=InMemoryListingRepository(), address_repository=addresses,
+        correction_repository=corrections))
+    return TestClient(app, raise_server_exceptions=False), audit_log, addresses
+
+
+def _caller(tenant):
+    from shared.auth import Principal, Role, Scope
+
+    return Principal(V1_MANAGER, roles=frozenset({Role.EXPANSION_USER, Role.SITE_REVIEWER}), scope=Scope(tenant_id=tenant))
+
+
+LISTING_REFUSALS = [
+    *((name, "unscoped", "Missing verified tenant scope") for name in ("import", "import-jobs", "candidates")),
+    *((name, "claimed", "Tenant header does not match") for name in ("import", "import-jobs", "candidates")),
+    *((name, "unscoped", "Tenant scope is required") for name in ("correct", "rollback")),
+    *((name, "foreign", "Cross-tenant modification forbidden") for name in ("correct", "rollback")),
+]
+
+
+@pytest.mark.parametrize("name,cause,reason", LISTING_REFUSALS)
+def test_listing_entry_refusal_is_recorded_once_without_the_claimed_tenant(monkeypatch, name, cause, reason):
+    tenant = None if cause == "unscoped" else V1_TENANT
+    client, audit_log, addresses = _listing_case(monkeypatch, verified=_caller(tenant))
+    before = addresses.get_address(ADDRESS)
+    method, path, body, action = LISTING_ENTRIES[name]
+    headers = {"x-correlation-id": CORRELATION, **({} if cause == "foreign" else {"x-tenant-id": CLAIMED})}
+    response = client.request(method, path, json=body, headers=headers)
+    denials = [event for event in audit_log.list_events() if event.outcome == "deny"]
+    print(name, cause, response.status_code, response.text,
+          [(event.action, event.resource, event.metadata["tenant_id"]) for event in denials])
+    assert response.status_code == 403 and reason in response.json()["detail"], response.text
+    (denial,) = denials
+    target = f"address_location/{ADDRESS}" if name in {"correct", "rollback"} else "listing_collection"
+    assert (denial.action, denial.resource, denial.actor) == (action, target, V1_MANAGER)
+    assert (denial.metadata["tenant_id"] or None, denial.correlation_id) == (tenant, CORRELATION)
+    assert denial.metadata["reason"] == response.json()["detail"]
+    # The claim may not reach any record of this request, allowed or denied.
+    assert not any(CLAIMED in str(event) for event in audit_log.list_events())
+    assert addresses.get_address(ADDRESS) == before
+
+
+def test_listing_entry_without_a_verified_principal_is_recorded_as_anonymous(monkeypatch):
+    """The role guard always sets the principal, so only a composition fault can reach this refusal."""
+    from fastapi import Request
+
+    from apps.api.app.routes import listings
+    from apps.api.oday_api.security import dependencies
+
+    client, audit_log, _ = _listing_case(monkeypatch, verified=_caller(V1_TENANT))
+    original = listings._repository
+
+    def forgets_the_principal(request: Request, *args):
+        request.state.operator_principal = None
+        with monkeypatch.context() as patch:
+            patch.setattr(dependencies, "principal_from_headers", lambda *_: (_ for _ in ()).throw(ValueError()))
+            return original(request, *args)
+
+    monkeypatch.setattr(listings, "_repository", forgets_the_principal)
+    response = client.post("/listings/import", json=LISTING_ENTRIES["import"][2], headers={"x-tenant-id": CLAIMED})
+    denials = [event for event in audit_log.list_events() if event.outcome == "deny"]
+    print(response.status_code, response.text, [(event.actor, event.metadata) for event in denials])
+    assert response.status_code == 403 and "Missing verified principal" in response.json()["detail"]
+    (denial,) = denials
+    assert (denial.actor, denial.resource, denial.metadata["tenant_id"]) == ("anonymous", "listing_collection", None)
+
+
+@pytest.mark.parametrize("name,cause", [("import", "unscoped"), ("import", "claimed"), ("correct", "foreign"),
+                                        ("rollback", "unscoped")])
+def test_unwritable_listing_entry_denial_keeps_the_refusal(monkeypatch, caplog, name, cause):
+    from shared.audit import InMemoryAuditLog
+
+    class RefusesDenials(InMemoryAuditLog):
+        def record(self, event):
+            if event.outcome == "deny":
+                raise RuntimeError("synthetic audit outage")
+            return super().record(event)
+
+    client, _, _ = _listing_case(monkeypatch, audit_log=RefusesDenials(),
+                                 verified=_caller(None if cause == "unscoped" else V1_TENANT))
+    method, path, body, _ = LISTING_ENTRIES[name]
+    response = client.request(method, path, json=body, headers={} if cause == "foreign" else {"x-tenant-id": CLAIMED})
+    assert response.status_code == 403 and "TENANT_SCOPE_DENIED" in response.json()["detail"], response.text
+    (logged,) = [row for row in caplog.records if "denial audit failed" in row.getMessage()]
+    assert "TENANT_SCOPE_DENIED" in logged.getMessage()

@@ -15,6 +15,9 @@ from modules.opsboard.application.network_listings import (
 )
 from shared.audit.events import AuditEvent
 from shared.domain.events import DomainEvent
+from shared.infrastructure.persistence.assisted_listing_intake import (
+    AssistedIntakePersistenceConflict,
+)
 from shared.infrastructure.persistence.document_store import SqliteDocumentStore
 from shared.infrastructure.persistence.factory import PersistenceBundle
 from shared.infrastructure.persistence.job_queue import JobFenceRejectedError
@@ -136,6 +139,11 @@ def handle_assisted_listing_intake(job: JobRecord, persistence: PersistenceBundl
 
     def save_progress(intake):
         def save():
+            # The canonical store refuses an overtaken version by itself; the
+            # older stores do not, and would drop a correction made meanwhile.
+            stored = intake_repo.get_intake(intake["id"])
+            if stored is not None and stored.get("version", 0) != intake.get("version", 0):
+                raise AssistedIntakePersistenceConflict("Intake changed while the worker was processing it")
             intake["version"] = intake.get("version", 0) + 1
             with dead_letter_when_cut_over():
                 service.save_intake(intake)
@@ -446,6 +454,7 @@ def handle_assisted_listing_intake(job: JobRecord, persistence: PersistenceBundl
                 "confidence": 1.0,
                 "targetListingId": existing.get("id"),
             }
+            intake.pop("failure", None)  # The case is settled without another retrieval.
             save_progress(intake)
             return
 
@@ -576,18 +585,14 @@ def handle_assisted_listing_intake(job: JobRecord, persistence: PersistenceBundl
         parsed_fields = run_stage("PARSING", do_parsing)
 
         # Check required fields
-        from modules.external_data.application.assisted_intake import (
-            effective_fields,
-            missing_assisted_entry_fields,
-        )
+        from modules.external_data.application.assisted_intake import missing_assisted_entry_fields
 
-        effective_vals = effective_fields(parsed_fields)
         intake = service.get_intake(intake_id)
+        effective_vals = service.accept_parsed_fields(intake, parsed_fields)
         intake["rawSnapshot"] = raw_snapshot
         intake["snapshotId"] = snapshot_id
         intake["capturedAt"] = captured_at
         intake["lastObservedAt"] = observed_at
-        intake["parsedFields"] = parsed_fields
 
         if missing_assisted_entry_fields(effective_vals):
             intake["stage"] = "AWAITING_ASSISTED_ENTRY"
