@@ -202,8 +202,12 @@ export async function openPgScenario(page: Page, options: {
   return { api, scenario };
 }
 
-/** A document reload is not completion of the original async Intake read. */
-export async function reloadPgIntake(page: Page, scenario: PgScenario) {
+/**
+ * Reload once and return, in the given order, the response to the first GET the
+ * new document issued for each exact path. Callers keep their own status, body
+ * and identity assertions.
+ */
+export async function reloadAndRead(page: Page, paths: readonly string[]) {
   // The old document keeps reading until the new one commits, and its response
   // bodies are discarded at that commit. Adopt only a GET issued afterwards.
   const issuedAfterReload = new Set<import("@playwright/test").Request>();
@@ -222,21 +226,27 @@ export async function reloadPgIntake(page: Page, scenario: PgScenario) {
   page.on("framenavigated", observeCommit);
   page.on("request", observeRequest);
   try {
-    const [response] = await Promise.all([
-      page.waitForResponse((candidate) => issuedAfterReload.has(candidate.request())
-        && candidate.request().method() === "GET"
-        && new URL(candidate.url()).pathname === `/api/v1/operator/network-listings/intake/${scenario.intake_id}`),
-      page.reload(),
-    ]);
-    expect(response.status(), await response.text()).toBe(200);
-    const record = await response.json();
-    expect(record.id).toBe(scenario.intake_id);
-    return record;
+    const reads = Promise.all(paths.map((path) => page.waitForResponse((candidate) =>
+      issuedAfterReload.has(candidate.request()) && candidate.request().method() === "GET"
+        && new URL(candidate.url()).pathname === path)));
+    const [responses] = await Promise.all([reads, page.reload()]);
+    return responses;
   } finally {
     page.off("response", observeResponse);
     page.off("framenavigated", observeCommit);
     page.off("request", observeRequest);
   }
+}
+
+export const pgIntakePath = (scenario: PgScenario) => `/api/v1/operator/network-listings/intake/${scenario.intake_id}`;
+
+/** A document reload is not completion of the original async Intake read. */
+export async function reloadPgIntake(page: Page, scenario: PgScenario) {
+  const [response] = await reloadAndRead(page, [pgIntakePath(scenario)]);
+  expect(response.status(), await response.text()).toBe(200);
+  const record = await response.json();
+  expect(record.id).toBe(scenario.intake_id);
+  return record;
 }
 
 /** Enter the actual Radar with a measured, durable listing; no UI route stub. */
