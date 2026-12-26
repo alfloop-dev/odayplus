@@ -288,7 +288,8 @@
       "name": "CI",
       "status": "completed",
       "updatedAt": "2026-12-26T19:44:25Z",
-      "url": "https://github.com/alfloop-dev/odayplus/actions/runs/51994042162"
+      "url": "https://github.com/alfloop-dev/odayplus/actions/runs/51994042162",
+      "attempt": 1
     },
     {
       "conclusion": "success",
@@ -571,8 +572,25 @@
       ],
       "name": "CI",
       "status": "completed",
-      "updatedAt": "2026-12-26T20:43:42Z",
-      "url": "https://github.com/alfloop-dev/odayplus/actions/runs/51999065115"
+      "updatedAt": "2026-12-26T20:43:43Z",
+      "url": "https://github.com/alfloop-dev/odayplus/actions/runs/51999065115",
+      "attempt": 2,
+      "previousAttempts": [
+        {
+          "attempt": 1,
+          "status": "completed",
+          "conclusion": "cancelled",
+          "updatedAt": "2026-12-26T20:41:03Z",
+          "jobs": {
+            "success": 27,
+            "cancelled": 1,
+            "failure": 1,
+            "skipped": 1
+          },
+          "cause": "product-api-contract was cancelled in actions/checkout@v4 on the 15 minute timeout; the product aggregate failed as a result",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/51999065115/attempts/1"
+        }
+      ]
     },
     {
       "conclusion": "success",
@@ -649,7 +667,8 @@
       "name": "Runtime Release staging build 6141dc09a9b758f7840e0c635aa567a7a59ed7d6",
       "status": "completed",
       "updatedAt": "2026-12-26T19:59:55Z",
-      "url": "https://github.com/alfloop-dev/odayplus/actions/runs/51999207429"
+      "url": "https://github.com/alfloop-dev/odayplus/actions/runs/51999207429",
+      "attempt": 1
     },
     {
       "conclusion": "success",
@@ -726,7 +745,10 @@
       "name": "Runtime Release dev auto 6141dc09a9b758f7840e0c635aa567a7a59ed7d6",
       "status": "completed",
       "updatedAt": "2026-12-26T21:34:51Z",
-      "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52006027336"
+      "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52006027336",
+      "attempt": 1
     }
-  ]
+  ],
+  "amended_at": "2026-12-26T22:46:00Z",
+  "amended_by": "Claude (GitHub Actions API readback of run attempts; job results unchanged)"
 }
