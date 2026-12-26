@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { DEFAULT_INBOX_FILTERS, INBOX_FILTER_KEYS, parseInboxUrlState, serializeInboxUrlState, type IntakeInboxFilterState } from "./inboxUrlState";
 export type { IntakeInboxFilterState, SavedViewType, ViewMode } from "./inboxUrlState";
 
@@ -16,13 +16,29 @@ export function useIntakeInboxQuery(controlled?: ControlledQuery) {
   const [local, setLocal] = useState(currentFilters);
   const filters = controlled?.filters ?? local;
   const signature = JSON.stringify(filters);
-  const previous = useRef(signature);
+  const rendered = useRef({ filters, signature });
+  // The newest requested filters; the next change always builds on these.
   const current = useRef(filters);
-  if (previous.current !== signature) { current.current = filters; previous.current = signature; }
+  // Requests that have not rendered yet, oldest first. The router may render
+  // them late or skip some, so an older one must not replace a newer one.
+  const pending = useRef<string[]>([]);
+  // Only a committed render counts: an interrupted navigation render does not.
+  useLayoutEffect(() => {
+    if (rendered.current.signature === signature) return;
+    rendered.current = { filters, signature };
+    const request = pending.current.indexOf(signature);
+    if (request >= 0) { pending.current = pending.current.slice(request + 1); return; }
+    pending.current = [];
+    current.current = filters;
+  }, [filters, signature]);
 
   useEffect(() => {
-    if (isControlled) return;
-    const restore = () => { const value = currentFilters(); current.current = value; setLocal(value); };
+    const restore = () => {
+      // Browser history abandons requests that have not rendered.
+      pending.current = [];
+      if (isControlled) { current.current = rendered.current.filters; return; }
+      const value = currentFilters(); current.current = value; setLocal(value);
+    };
     window.addEventListener("popstate", restore);
     window.addEventListener("hashchange", restore);
     return () => { window.removeEventListener("popstate", restore); window.removeEventListener("hashchange", restore); };
@@ -30,6 +46,7 @@ export function useIntakeInboxQuery(controlled?: ControlledQuery) {
 
   const commit = useCallback((next: IntakeInboxFilterState) => {
     current.current = next;
+    pending.current.push(JSON.stringify(next));
     if (controlled) { controlled.onChange(next); return; }
     setLocal(next);
     const params = serializeInboxUrlState(next, new URLSearchParams(window.location.search));
