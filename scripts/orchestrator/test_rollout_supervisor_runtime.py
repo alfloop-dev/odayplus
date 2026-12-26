@@ -1446,6 +1446,7 @@ class SwitchOrderRolloutTests(WatchdogRolloutHarness):
             "wrapper from inside scripts": ("bash", "-c", f"cd {self.link}/scripts && {pause}./run-supervisor-watchdog.sh"),
             "watchdog by path": ("sh", "-c", f"cd {self.link} && {pause}python3 .orchestrator/supervisor_watchdog.py"),
             "supervisor wrapper": ("sh", "-c", f"cd {self.link} && {pause}bash scripts/run-supervisor.sh"),
+            "supervisor by path": ("bash", "-c", f"cd {self.link} && {pause}python3 -u .orchestrator/supervisor.py"),
             "status launcher": ("sh", "-c", f"cd {self.link} && {pause}scripts/ai-status.sh show CARD-1"),
             "status writer": ("sh", "-c", f"cd {self.link} && {pause}python3 scripts/ai_status.py show CARD-1"),
             "about to enter the old runtime by name": ("sh", "-c", f"{pause}cd {self.previous} && {launch}"),
@@ -1659,6 +1660,22 @@ class SwitchOrderRolloutTests(WatchdogRolloutHarness):
         self.assertEqual(self.link.resolve(), self.previous)
         self.assertEqual(self.launcher.read_text(), "old writer\n")
         self.assertNotIn(self.target, self.started())
+
+        # The rollback stops the selected version the same way, and keeps it as well.
+        def retire_target(link: Path, runtime: Path) -> None:
+            real_retire(link, runtime)
+            if runtime == self.target:
+                retired.append(runtime)
+
+        retired.clear()
+        with mock.patch.object(rollout, "retire_runtime_link", retire_target), \
+             mock.patch.object(rollout, "stop_supervisors", stop), \
+             mock.patch.object(rollout, "restart_with_watchdog", return_value="injected start failure"), \
+             self.assertRaisesRegex(SystemExit, r"rollback NOT done, selected runtime left.*did not stop: \[1\]"):
+            self.roll_out()
+        self.assertEqual(retired, [self.target])
+        self.assertEqual(self.link.resolve(), self.target)
+        self.assertEqual(self.launcher.read_bytes(), rollout.status_launcher(self.link))
 
     def test_watchdog_while_the_selection_changes_starts_no_version(self) -> None:
         """Neither at publication nor during the rollback of a failed start."""

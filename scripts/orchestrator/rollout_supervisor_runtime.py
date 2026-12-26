@@ -56,6 +56,8 @@ WATCHDOG_EXIT_TIMEOUT_SECONDS = 60.0
 # The watchdog itself, the wrappers that start it or a supervisor, the installed
 # cron wrapper around them, and the status writer with its launcher.
 ONE_SHOT_SCRIPT_PREFIXES = ("supervisor_watchdog", "run-supervisor", "ai_status.py", "ai-status.sh")
+# A shell may also be about to start the supervisor itself. One already running is stopped, not waited for.
+PENDING_SCRIPT_PREFIXES = (*ONE_SHOT_SCRIPT_PREFIXES, common.SUPERVISOR_SCRIPT_NAME)
 SHELLS = frozenset({"sh", "bash", "dash", "ksh", "zsh"})
 SHELL_SCRIPT_READ_LIMIT = 1 << 20
 HUMAN_ACTORS = frozenset({"human/ops", "human", "ops"})
@@ -481,7 +483,7 @@ def runs_one_shot(proc_dir: Path, runtime: Path, retired_link: Path | None) -> b
     argv = [part.decode(errors="ignore") for part in (proc_dir / "cmdline").read_bytes().split(b"\0") if part]
     words = shell_words(proc_dir, argv)
     scripts = named(argv)
-    if argv and not scripts and not named(words):
+    if argv and not scripts and not any(Path(word).name.startswith(PENDING_SCRIPT_PREFIXES) for word in words):
         return False
     try:
         cwd = Path(os.readlink(proc_dir / "cwd"))
@@ -687,9 +689,10 @@ def replace_selection(
     Under one hold of the singleton lock: stop its supervisor, retire its entry
     point and confirm that its watchdog runs and status commands have exited,
     stop any supervisor such a run still started, let the status transactions
-    still open commit, and only then ``publish`` inside one status write lock. If any of it cannot be confirmed, ``keep``
-    puts the outgoing selection back. Only after both locks are released can a
-    version start, and only the selected one is reachable by then.
+    still open commit, and only then ``publish`` inside one status write lock.
+    If any of it cannot be confirmed, ``keep`` puts the outgoing selection back.
+    Only after both locks are released can a version start, and only the
+    selected one is reachable by then.
     """
     with switch_lock(config, stop_outgoing), status_write_gate(status_root) as shut_out_status_writes:
         try:
