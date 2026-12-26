@@ -5,10 +5,10 @@
   "scope": "build",
   "environment": "staging",
   "github_environment": "staging-build",
-  "release_sha": "13040874404653e0bdf9848657f0d51b02527e8e",
+  "release_sha": "6141dc09a9b758f7840e0c635aa567a7a59ed7d6",
   "task_id": "ODP-STAGING-ADMISSION-P10-20261226",
   "admitted": true,
-  "checked_at": "2026-12-26T17:19:05+00:00",
+  "checked_at": "2026-12-26T19:51:11+00:00",
   "variables_resolved": {
     "GCP_WORKLOAD_IDENTITY_PROVIDER": true,
     "GCP_SERVICE_ACCOUNT": true,

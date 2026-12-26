@@ -1,5 +1,5 @@
 {
-  "candidate_sha": "13040874404653e0bdf9848657f0d51b02527e8e",
+  "candidate_sha": "6141dc09a9b758f7840e0c635aa567a7a59ed7d6",
   "counts": {
     "critical": 0,
     "high": 0,
@@ -13,7 +13,7 @@
   "omit_dev": true,
   "outcome_kind": "report",
   "receipt_kind": "npm_audit",
-  "recorded_at": "2026-12-26T17:19:50Z",
+  "recorded_at": "2026-12-26T19:51:40Z",
   "result": "pass",
   "schema_version": 1,
   "secret_values_redacted": true,
