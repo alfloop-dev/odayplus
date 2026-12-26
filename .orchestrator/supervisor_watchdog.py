@@ -17,6 +17,7 @@ if str(THIS_DIR) not in sys.path:
     sys.path.insert(0, str(THIS_DIR))
 
 from common import (
+    RUNTIME_SELECTION_ENV_VAR,
     append_jsonl,
     authoritative_status_root,
     config_path,
@@ -26,6 +27,7 @@ from common import (
     load_json,
     parse_utc_timestamp,
     pid_is_supervisor_process,
+    runtime_selection_refusal,
     supervisor_lock_path,
     supervisor_pid_path,
     terminate_supervisor_processes,
@@ -435,6 +437,14 @@ def run_watchdog(config: dict[str, Any], *, restart: bool = False, dry_run: bool
         elif dry_run:
             decision = "restart_supervisor"
             reason = f"dry_run:{health.get('reason')}"
+        elif alive and RUNTIME_SELECTION_ENV_VAR in os.environ:
+            # The rollout stopped what it replaces before it ran this, so what
+            # is alive by now was started by someone else and is theirs to stop.
+            decision = "suppress_restart"
+            reason = f"supervisor_started_elsewhere:{health.get('reason')}"
+        elif selection_lost := runtime_selection_refusal():
+            decision = "suppress_restart"
+            reason = f"selection_lost:{selection_lost}"
         else:
             decision = "restart_supervisor"
             reason = str(health.get("reason") or "unhealthy")
@@ -528,6 +538,11 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+    refusal = runtime_selection_refusal()
+    if refusal:
+        # Before anything is read or recorded: the state is the other selection's.
+        print(f"watchdog refused: {refusal}", file=sys.stderr)
+        return os.EX_TEMPFAIL
     status_root = authoritative_status_root()
     config = (
         load_config_for_status_root(status_root)

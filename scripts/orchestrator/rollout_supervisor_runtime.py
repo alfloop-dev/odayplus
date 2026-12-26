@@ -65,10 +65,6 @@ HUMAN_ACTORS = frozenset({"human/ops", "human", "ops"})
 # fleet on 2026-11-06 and grows with the amount of work queued.
 LOADED_RUNTIME_PROOF_TIMEOUT_SECONDS = 300.0
 LOADED_RUNTIME_PROOF_POLL_SECONDS = 1.0
-START_IF_SELECTED = (
-    '[ "$(readlink -f -- "$1")" = "$2" ] || { echo "$1 no longer selects $2" >&2; exit 75; }; '
-    'exec bash "$1/scripts/run-supervisor-watchdog.sh" "${@:3}"'
-)
 
 
 def run(args: list[str], *, cwd: Path, check: bool = True) -> str:
@@ -102,24 +98,13 @@ class SelectionLost(RuntimeError):
     """Someone else selected a runtime since this rollout last read or wrote the link."""
 
 
-LinkIdentity = tuple[int, int, str]
-
-
-def link_identity(link: Path) -> LinkIdentity | None:
-    try:
-        entry = link.lstat()
-        return entry.st_ino, entry.st_mtime_ns, os.readlink(link)
-    except FileNotFoundError:
-        return None
-
-
-def point_link(link: Path, target: Path) -> LinkIdentity:
+def point_link(link: Path, target: Path) -> common.LinkIdentity:
     """Publish ``link`` where none is, in one step that never replaces one; return what was published."""
     temporary = link.with_name(f".{link.name}.next-{os.getpid()}")
     temporary.unlink(missing_ok=True)
     temporary.symlink_to(target)
     try:
-        published = link_identity(temporary)
+        published = common.link_identity(temporary)
         os.link(temporary, link, follow_symlinks=False)
     except FileExistsError:
         raise SelectionLost(f"{link} was selected by someone else before it could name {target}") from None
@@ -129,7 +114,7 @@ def point_link(link: Path, target: Path) -> LinkIdentity:
     return published
 
 
-def take_link(link: Path, expected: LinkIdentity) -> None:
+def take_link(link: Path, expected: common.LinkIdentity) -> None:
     """Take ``link`` away if it is still ``expected``.
 
     Comparing first and removing afterwards would remove whatever was selected in
@@ -141,7 +126,7 @@ def take_link(link: Path, expected: LinkIdentity) -> None:
         os.rename(link, aside)
     except FileNotFoundError:
         raise SelectionLost(f"{link} was taken away by someone else") from None
-    taken = link_identity(aside)
+    taken = common.link_identity(aside)
     if taken != expected:
         with contextlib.suppress(FileExistsError):
             os.symlink(os.readlink(aside), link)
@@ -164,12 +149,12 @@ class SelectionClaim:
 
     def __init__(self, link: Path) -> None:
         self.link = link
-        self.seen = link_identity(link)
-        # The runtime this rollout last made reachable itself.
-        self.published: Path | None = None
+        self.seen = common.link_identity(link)
+        # The runtime this rollout last made reachable or started itself.
+        self.introduced: Path | None = None
 
     def require(self) -> None:
-        found = link_identity(self.link)
+        found = common.link_identity(self.link)
         if found != self.seen:
             raise SelectionLost(
                 f"{self.link} was changed by someone else: this rollout left it at "
@@ -184,7 +169,7 @@ class SelectionClaim:
         if runtime is not None:
             if self.seen is None:
                 self.seen = point_link(self.link, runtime)
-            self.published = runtime
+            self.introduced = runtime
 
 
 @dataclass(frozen=True)
@@ -311,9 +296,9 @@ def watchdog_env(status_root: Path, config_file: Path) -> dict[str, str]:
 
 @dataclass(frozen=True)
 class WatchdogContext:
-    """The config and policy the watchdog process of this rollout will act on."""
+    """The selection, config and policy the watchdog process of this rollout will act on."""
 
-    runtime_link: Path
+    claim: SelectionClaim
     target: Path
     config_file: Path
     pid_file: Path
@@ -337,11 +322,13 @@ def load_status_config(status_root: Path, config_file: Path) -> dict[str, Any]:
         os.environ.update(saved)
 
 
-def load_watchdog_context(runtime_link: Path, target: Path, status_root: Path, config_file: Path, pid_file: Path) -> WatchdogContext:
+def load_watchdog_context(
+    claim: SelectionClaim, target: Path, status_root: Path, config_file: Path, pid_file: Path,
+) -> WatchdogContext:
     env = watchdog_env(status_root, config_file)
     config = load_status_config(status_root, config_file)
     settings = supervisor_watchdog.watchdog_settings(config)
-    return WatchdogContext(runtime_link, target, config_file, pid_file, env, config, settings)
+    return WatchdogContext(claim, target, config_file, pid_file, env, config, settings)
 
 
 @contextlib.contextmanager
@@ -489,6 +476,7 @@ def wait_for_loaded_runtime(context: WatchdogContext, runtime: Path, code_sha: s
         pid = running[0]
     deadline = time.monotonic() + LOADED_RUNTIME_PROOF_TIMEOUT_SECONDS
     while True:
+        context.claim.require()
         failure = loaded_runtime_failure(context, runtime, code_sha, digest, pid)
         if failure is None:
             print(f"supervisor_proven pid={pid} runtime={runtime} code={code_sha} config={digest}")
@@ -501,26 +489,27 @@ def wait_for_loaded_runtime(context: WatchdogContext, runtime: Path, code_sha: s
 
 
 def run_watchdog_and_prove(context: WatchdogContext, runtime: Path, code_sha: str) -> str | None:
-    """Run the one process manager from the stable link; None once ``runtime`` is proven.
+    """Run the one process manager of ``runtime``; None once ``runtime`` is proven.
 
-    Through the link only the selected version can start, and the shell that
-    starts it first checks that this is still ``runtime``.
+    It runs from the runtime itself: through the link it would start whatever is
+    selected by then. That ``runtime`` still is, the watchdog checks before it
+    does anything, and the supervisor once it holds the singleton lock. A version
+    from before that check can only be stopped again (``withdraw_runtime``).
     """
+    context.claim.require()
+    context.claim.introduced = runtime
+    selection = common.runtime_selection_token(context.claim.link, context.claim.seen)
     result = subprocess.run(
         [
             "bash",
-            "-c",
-            START_IF_SELECTED,
-            "bash",
-            str(context.runtime_link),
-            str(runtime),
+            str(runtime / "scripts" / "run-supervisor-watchdog.sh"),
             "--config",
             str(context.config_file),
             "--restart",
             "--json",
         ],
-        cwd=context.runtime_link,
-        env=context.env,
+        cwd=runtime,
+        env={**context.env, common.RUNTIME_SELECTION_ENV_VAR: selection},
         stdout=subprocess.PIPE,
         text=True,
         check=False,
@@ -838,23 +827,25 @@ def restart_with_watchdog(context: WatchdogContext, target: Path, target_sha: st
     """Start only the selected supervisor; worker processes remain outside its lifetime.
 
     The watchdog is the sole process manager on cron-based installations.  It
-    starts from the stable runtime link and reads/writes state in the canonical
-    status root, so a rollout does not introduce a systemd service alongside it.
+    reads/writes state in the canonical status root, so a rollout does not
+    introduce a systemd service alongside it.
     Returns why the selected runtime is not proven to be serving, or None.
     """
     try:
         return run_watchdog_and_prove(context, target, target_sha)
+    except SelectionLost:
+        raise
     except Exception as exc:
         return f"restart raised {type(exc).__name__}: {exc}"
 
 
 def withdraw_runtime(claim: SelectionClaim) -> str:
-    """Stop the version this rollout had published once someone else selected another one.
+    """Stop the version this rollout had introduced once someone else selected another one.
 
     Whoever did may have read the link before this rollout changed it, and then
     neither knows nor stops that version, whose supervisor keeps the singleton.
     """
-    runtime = claim.published
+    runtime = claim.introduced
     if runtime is None or claim.link.resolve() == runtime:
         return ""
     try:
@@ -862,6 +853,8 @@ def withdraw_runtime(claim: SelectionClaim) -> str:
         if failure is None:
             # A watchdog run started while it was selected can still start it once more.
             wait_for_one_shot_exit(runtime)
+            if claim.link.resolve() == runtime:
+                return f"; {runtime.name} was selected again meanwhile"
             failure = stop_supervisors(runtime)
     except Exception as exc:
         failure = f"{type(exc).__name__}: {exc}"
@@ -875,6 +868,8 @@ def recover_previous_runtime(context: WatchdogContext, previous_runtime: Path | 
     try:
         previous_sha = git(previous_runtime, "rev-parse", "HEAD")
         failure = run_watchdog_and_prove(context, previous_runtime, previous_sha)
+    except SelectionLost:
+        raise
     except Exception as exc:
         return f"previous supervisor NOT verified: {type(exc).__name__}: {exc}"
     return f"previous supervisor NOT verified: {failure}" if failure else "previous supervisor verified"
@@ -975,7 +970,7 @@ def roll_out(args: argparse.Namespace) -> int:
     if args.watchdog_pid_file:
         try:
             watchdog_context = load_watchdog_context(
-                link, target, status_root, live_config, args.watchdog_pid_file.expanduser().resolve()
+                claim, target, status_root, live_config, args.watchdog_pid_file.expanduser().resolve()
             )
         except (common.ConfigError, OSError, ValueError) as exc:
             raise SystemExit(f"refusing rollout: restart_not_admissible: unusable_config: {exc}") from exc

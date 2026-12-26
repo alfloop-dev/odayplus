@@ -26467,6 +26467,52 @@ class SupervisorHeartbeatWarningSemanticsTests(unittest.TestCase):
             poll_interval=600.0,
         )
 
+    def test_main_serves_only_the_selection_it_was_started_for(self) -> None:
+        """Judged once the singleton lock is held and before anything shared is touched."""
+        config = load_test_config()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            link = Path(tmpdir) / "runtime-current"
+
+            def select() -> str:
+                link.unlink(missing_ok=True)
+                link.symlink_to(supervisor.THIS_DIR.parent)
+                return common.runtime_selection_token(link, common.link_identity(link))
+
+            lost = select()
+            current = select()
+            for token, serves in ((lost, False), (current, True)):
+                calls = mock.Mock()
+                calls.acquire_singleton_lock.return_value = True
+
+                def once(*_args: object, **_kwargs: object) -> bool:
+                    # Workers inherit this environment and are bound to no selection.
+                    self.assertNotIn(common.RUNTIME_SELECTION_ENV_VAR, os.environ)
+                    return False
+
+                calls.run_once.side_effect = once
+                with (
+                    self.subTest(serves=serves),
+                    mock.patch.dict(os.environ, {common.RUNTIME_SELECTION_ENV_VAR: token}),
+                    mock.patch.object(sys, "argv", ["supervisor.py", "--no-watch", "--once"]),
+                    mock.patch.object(supervisor, "resolve_path", return_value=Path(tmpdir) / "config.json"),
+                    mock.patch.object(supervisor, "authoritative_status_root", return_value=None),
+                    mock.patch.object(supervisor, "load_config", return_value=config),
+                    mock.patch.object(supervisor, "acquire_singleton_lock", calls.acquire_singleton_lock),
+                    mock.patch.object(supervisor, "terminate_other_supervisors", calls.terminate_other_supervisors),
+                    mock.patch.object(supervisor.atexit, "register", calls.register),
+                    mock.patch.object(supervisor, "install_termination_logging", calls.install_termination_logging),
+                    mock.patch.object(supervisor, "write_supervisor_pid", calls.write_supervisor_pid),
+                    mock.patch.object(supervisor, "bootstrap_supervisor_runtime_state", calls.bootstrap),
+                    mock.patch.object(supervisor, "console_log"),
+                    mock.patch.object(supervisor, "run_once", calls.run_once),
+                ):
+                    self.assertEqual(supervisor.main(), 0 if serves else os.EX_TEMPFAIL)
+                names = [entry[0] for entry in calls.mock_calls]
+                self.assertEqual(names[0], "acquire_singleton_lock")
+                self.assertEqual("run_once" in names, serves)
+                if not serves:
+                    self.assertEqual(names, ["acquire_singleton_lock"])
+
     def test_main_wires_cli_poll_interval_to_once_run(self) -> None:
         config = load_test_config()
         with (

@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from collections.abc import Callable
@@ -159,7 +160,9 @@ class RolloutSupervisorRuntimeTests(unittest.TestCase):
 
 
 # Stands in for the real supervisor's startup contract only: the singleton lock,
-# the pid file and what one completed loop stamps into the runtime state.  The
+# the selection it was started for (common.py is real; test_supervisor.py holds
+# main() to the same order), the pid file and what one completed loop stamps
+# into the runtime state.  The
 # watchdog, its budget state and the process identity checks around it are real.
 FAKE_SUPERVISOR = """\
 import fcntl, hashlib, json, os, pathlib, sys, time
@@ -173,6 +176,11 @@ try:
     fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
 except OSError:
     sys.exit(0)
+if "ORCH_RUNTIME_SELECTION" in os.environ:
+    sys.path.insert(0, ".orchestrator")
+    import common
+    if common.runtime_selection_refusal():
+        sys.exit(75)
 (orchestrator / "supervisor.pid").write_text(f"{os.getpid()}\\n")
 if behaviour.get("starts"):
     with open(behaviour["starts"], "a") as handle:
@@ -352,11 +360,7 @@ class WatchdogRolloutTests(WatchdogRolloutHarness):
             [
                 [
                     "bash",
-                    "-c",
-                    rollout.START_IF_SELECTED,
-                    "bash",
-                    str(self.link),
-                    str(self.target),
+                    str(self.target / "scripts" / "run-supervisor-watchdog.sh"),
                     "--config",
                     str(self.config_file),
                     "--restart",
@@ -797,7 +801,8 @@ class WatchdogRolloutTests(WatchdogRolloutHarness):
         """The proof reads the fields the stand-in writes; hold both to the real writer."""
         import supervisor
 
-        context = rollout.load_watchdog_context(self.link, self.target, self.status_root, self.config_file, self.pid_file)
+        claim = rollout.SelectionClaim(self.link)
+        context = rollout.load_watchdog_context(claim, self.target, self.status_root, self.config_file, self.pid_file)
         pid = os.getpid()
         now = rollout.common.utc_now()
         state: dict[str, object] = {}
@@ -1135,7 +1140,7 @@ class SwitchOrderHarness(WatchdogRolloutHarness):
     def setUp(self) -> None:
         super().setUp()
         self.starts = self.status_root / "starts.txt"
-        for runtime in (self.previous, self.target):
+        for runtime in (self.previous, self.target, self.other):
             behaviour_file = runtime / ".orchestrator" / "fake-supervisor.json"
             behaviour = json.loads(behaviour_file.read_text())
             behaviour["starts"] = str(self.starts)
@@ -1143,6 +1148,12 @@ class SwitchOrderHarness(WatchdogRolloutHarness):
 
     def started(self) -> list[Path]:
         return [Path(line) for line in self.starts.read_text().splitlines()] if self.starts.exists() else []
+
+    def wait_for(self, path: Path) -> None:
+        deadline = time.monotonic() + 20.0
+        while not path.exists():
+            self.assertLess(time.monotonic(), deadline, f"{path.name} not reached")
+            time.sleep(0.02)
 
     def fire_watchdog(self) -> dict[str, object]:
         """One scheduled run, exactly as the installed cron entry makes it."""
@@ -1651,12 +1662,6 @@ class SwitchOrderRolloutTests(SwitchOrderHarness):
                 self.assertEqual(len(rollout.common.iter_supervisor_pids(selected)), 1)
                 self.install_runtime(outgoing)
 
-    def wait_for(self, path: Path) -> None:
-        deadline = time.monotonic() + 20.0
-        while not path.exists():
-            self.assertLess(time.monotonic(), deadline, f"{path.name} not reached")
-            time.sleep(0.02)
-
     def test_late_supervisor_that_will_not_stop_keeps_the_outgoing_selection(self) -> None:
         self.spawn_supervisor(self.previous)
         real_stop, real_retire = rollout.stop_supervisors, rollout.retire_runtime_link
@@ -1732,14 +1737,15 @@ class ConcurrentSelectionRolloutTests(SwitchOrderHarness):
         self.write_config(max_restarts_per_window=100, max_restarts_per_hour=100)
 
     def select_elsewhere(
-        self, runtime: Path, *, starts: bool = True, stops: bool = True, moved: bool = False,
+        self, runtime: Path, *, starts: bool = True, stops: bool = True, moved: bool = False, reports: bool = False,
     ) -> Callable[[], None]:
         """Select ``runtime`` as a rollout without the turn lock does, and return the check that it was left alone.
 
         That is every version up to this one: it stops what is selected,
         replaces the launcher and the link, and has a watchdog start the rest.
         Without ``stops`` it had read the link earlier and does not know what is
-        selected now. ``moved`` allows for the link having been put back.
+        selected now. ``moved`` allows for the link having been put back, ``reports``
+        for a watchdog run already under way to record what it did.
         """
         if stops and self.link.is_symlink():
             self.assertIsNone(rollout.stop_supervisors(self.link.resolve()))
@@ -1759,7 +1765,7 @@ class ConcurrentSelectionRolloutTests(SwitchOrderHarness):
             return (
                 (None if moved else (entry.st_ino, entry.st_mtime_ns), os.readlink(self.link)),
                 self.launcher.read_bytes(), self.launcher.stat().st_mtime_ns,
-                self.started(), self.metric_count(), [process.poll() for process in processes],
+                self.started(), None if reports else self.metric_count(), [process.poll() for process in processes],
             )
 
         before = state()
@@ -1923,13 +1929,133 @@ class ConcurrentSelectionRolloutTests(SwitchOrderHarness):
         checks: list[Callable[[], None]] = []
 
         def select_then_run(args: list[str], **kwargs: object) -> object:
-            if not checks and rollout.START_IF_SELECTED in args:
+            if not checks and str(self.target / "scripts" / "run-supervisor-watchdog.sh") in args:
                 checks.append(self.select_elsewhere(self.other, starts=False))
             return real_run(args, **kwargs)
 
         with mock.patch.object(rollout.subprocess, "run", select_then_run), \
              self.assertRaisesRegex(SystemExit, "supervisor rollout abandoned.*watchdog exited 75"):
             self.roll_out()
+        checks[0]()
+
+    # Where a start can be overtaken: file, the line it is held before.
+    START_STAGES = {
+        "shell before the watchdog": ("scripts/run-supervisor-watchdog.sh", "exec python3 "),
+        "watchdog has checked": (".orchestrator/supervisor_watchdog.py", "    result = run_watchdog("),
+        "watchdog has decided": (".orchestrator/supervisor_watchdog.py", "                new_pid, log_path = start_supervisor("),
+        "supervisor before the lock": (".orchestrator/supervisor.py", "lock = open("),
+        "supervisor holds the lock": (".orchestrator/supervisor.py", 'if "ORCH_RUNTIME_SELECTION" in os.environ:'),
+        "supervisor serves, not proven": (".orchestrator/supervisor.py", "now = time.strftime("),
+    }
+
+    def hold_start(self, runtime: Path, stage: str, name: str) -> tuple[Path, Path]:
+        """Have the next start of ``runtime`` stop at ``stage``, touch the first path and wait for the second."""
+        reached, go_on = self.root / f"{name}-reached", self.root / f"{name}-go-on"
+        relative, line = self.START_STAGES[stage]
+        script = runtime / relative
+        source = script.read_text()
+        self.assertEqual(source.count("\n" + line), 1)
+        indent = line[: len(line) - len(line.lstrip())]
+        pause = (
+            f"touch {reached}; while [ ! -e {go_on} ]; do sleep 0.02; done\n" if script.suffix == ".sh" else
+            f"{indent}import pathlib as held, time as clock\n{indent}held.Path({str(reached)!r}).touch()\n"
+            f"{indent}while not held.Path({str(go_on)!r}).exists(): clock.sleep(0.02)\n"
+        )
+        script.write_text(source.replace("\n" + line, "\n" + pause + line))
+        return reached, go_on
+
+    def assert_overtaken_start_leaves_no_trace(self, direction: str, stage: str, *, starts: bool) -> None:
+        """C is selected while the start this rollout asked for is held at ``stage``."""
+        name = f"{direction}-{stage}-{starts}".replace(" ", "-").replace(",", "")
+        runtime = self.target if direction in {"switch", "reload"} else self.previous
+        self.start_from(self.target if direction == "reload" else self.previous)
+        for installed in (self.previous, self.target):
+            self.install_runtime(installed, starts=str(self.starts))
+        checks: list[Callable[[], None]] = []
+        errors: list[BaseException] = []
+        overtaking: list[threading.Thread] = []
+
+        def hold() -> None:
+            reached, go_on = self.hold_start(runtime, stage, name)
+
+            def overtake() -> None:
+                try:
+                    self.wait_for(reached)
+                    checks.append(self.select_elsewhere(
+                        self.other, starts=starts, reports=stage != "shell before the watchdog",
+                        # A supervisor in service has to go before C's can start.
+                        stops=starts and stage == "supervisor serves, not proven",
+                    ))
+                except BaseException as exc:
+                    errors.append(exc)
+                finally:
+                    go_on.touch()
+
+            overtaking.append(threading.Thread(target=overtake))
+            overtaking[0].start()
+
+        def fail_then_hold(*_args: object) -> str:
+            hold()
+            return "injected start failure"
+
+        def fail_to_retire(*_args: object) -> None:
+            hold()
+            raise RuntimeError("injected switch failure")
+
+        if direction == "recovery":
+            injected = mock.patch.object(rollout, "restart_with_watchdog", fail_then_hold)
+        elif direction == "kept":
+            injected = mock.patch.object(rollout, "retire_runtime_link", fail_to_retire)
+        else:
+            hold()
+            injected = contextlib.nullcontext()
+        with injected, self.assertRaises(SystemExit) as caught:
+            self.roll_out()
+        overtaking[0].join(timeout=30)
+        self.assertEqual(errors, [])
+        message = str(caught.exception)
+        self.assertIn("supervisor rollout abandoned", message)
+        self.assertIn(f"{runtime.name} was stopped again", message)
+        self.assertNotIn("previous supervisor", message)
+        self.assertNotIn("rollout complete", self.stdout.getvalue())
+        self.assertEqual(rollout.common.iter_supervisor_pids(runtime), [])
+        checks[0]()
+
+    def overtake_every_stage(self, direction: str, *stages: str) -> None:
+        for stage in stages or self.START_STAGES:
+            for starts in (False, True):
+                if starts and stage == "supervisor holds the lock":
+                    continue  # Nothing else can start while it is held.
+                with self.subTest(direction, stage=stage, other_started=starts):
+                    self.assert_overtaken_start_leaves_no_trace(direction, stage, starts=starts)
+
+    def test_start_overtaken_by_another_selection_neither_starts_it_nor_stays(self) -> None:
+        """Round 50: the check had passed, and the watchdog of whatever the link named by then ran."""
+        self.overtake_every_stage("switch")
+
+    def test_recovery_overtaken_by_another_selection_neither_starts_it_nor_stays(self) -> None:
+        self.overtake_every_stage("recovery")
+
+    def test_other_starts_overtaken_by_another_selection_neither_start_it_nor_stay(self) -> None:
+        for direction in ("reload", "kept"):
+            self.overtake_every_stage(direction, "supervisor before the lock", "supervisor serves, not proven")
+
+    def test_version_selected_again_while_it_is_withdrawn_is_left_running(self) -> None:
+        self.start_from(self.previous)
+        real_wait = rollout.wait_for_one_shot_exit
+        checks: list[Callable[[], None]] = []
+
+        def selected_again(runtime: Path) -> None:
+            if self.link.resolve() != self.other:
+                return real_wait(runtime)
+            self.assertEqual(rollout.common.iter_supervisor_pids(self.target), [])
+            checks.append(self.select_elsewhere(self.target))
+
+        with mock.patch.object(rollout, "wait_for_one_shot_exit", selected_again):
+            message, _ = self.roll_out_while(
+                "restart_with_watchdog", partial(self.select_elsewhere, self.other, starts=False, stops=False),
+            )
+        self.assertIn(f"{self.target.name} was selected again meanwhile", message)
         checks[0]()
 
     def test_selection_made_after_the_rollback_keeps_the_stable_launcher(self) -> None:

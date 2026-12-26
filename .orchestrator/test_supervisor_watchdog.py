@@ -202,6 +202,53 @@ class SupervisorWatchdogTests(unittest.TestCase):
         self.assertEqual(result["reason"], "missing_pid")
         self.assertFalse(result["lock_held"])
 
+    def select(self, runtime: Path) -> str:
+        """Select ``runtime`` anew and return what a rollout tells the start it then asks for."""
+        link = self.root / "runtime-current"
+        link.unlink(missing_ok=True)
+        link.symlink_to(runtime)
+        return common.runtime_selection_token(link, common.link_identity(link))
+
+    def test_start_bound_to_a_selection_spends_nothing_once_it_is_not_its_own(self) -> None:
+        """No stop, no start, no restart attempt and no safe mode at the cost of whoever took over."""
+        self.write_state({"supervisor": {"last_heartbeat_at": "2026-01-01T00:00:00Z"}})
+        before = self.state_file.read_bytes()
+        mine = self.select(common.ROOT)
+        for case, token, lock_held, expected in (
+            ("another start is alive", lambda: mine, True, "supervisor_started_elsewhere:stale_heartbeat"),
+            ("selected again", lambda: (self.select(common.ROOT), mine)[1], False, "selection_lost:"),
+            ("unusable", lambda: "{}", False, "selection_lost:unusable"),
+            ("of another checkout", lambda: self.select(self.root), False, "selection_lost:"),
+        ):
+            with self.subTest(case), \
+                 mock.patch.dict(os.environ, {common.RUNTIME_SELECTION_ENV_VAR: token()}), \
+                 mock.patch.object(supervisor_watchdog, "resource_snapshot", return_value=self.ok_resource()), \
+                 mock.patch.object(supervisor_watchdog, "supervisor_lock_held", return_value=lock_held), \
+                 mock.patch.object(supervisor_watchdog, "stop_live_supervisor") as stop, \
+                 mock.patch.object(supervisor_watchdog, "start_supervisor") as start:
+                result = supervisor_watchdog.run_watchdog(self.config, restart=True)
+                self.assertEqual(result["decision"], "suppress_restart")
+                self.assertTrue(result["reason"].startswith(expected), result["reason"])
+                stop.assert_not_called()
+                start.assert_not_called()
+                self.assertEqual(result["restart_count_window"], 0)
+                self.assertEqual(self.state_file.read_bytes(), before)
+
+    def test_run_for_a_lost_selection_exits_before_it_reads_or_records_anything(self) -> None:
+        lost = self.select(common.ROOT)
+        self.select(common.ROOT)
+        for token, runs in ((lost, False), (self.select(common.ROOT), True)):
+            with self.subTest(runs=runs), \
+                 mock.patch.dict(os.environ, {common.RUNTIME_SELECTION_ENV_VAR: token}), \
+                 mock.patch.object(sys, "argv", ["supervisor_watchdog.py", "--restart"]), \
+                 mock.patch.object(supervisor_watchdog, "authoritative_status_root", return_value=None) as root, \
+                 mock.patch.object(supervisor_watchdog, "load_config", return_value=self.config), \
+                 mock.patch.object(
+                     supervisor_watchdog, "run_watchdog", return_value={"decision": "observe_only", "reason": "test"},
+                 ) as run:
+                self.assertEqual(supervisor_watchdog.main(), 0 if runs else os.EX_TEMPFAIL)
+                self.assertEqual((root.called, run.called), (runs, runs))
+
     def test_safe_mode_uses_canonical_runtime_state_writer(self) -> None:
         runtime_state = {"workers": {"worker-1": {"status": "running"}}}
         now = datetime.now(UTC)

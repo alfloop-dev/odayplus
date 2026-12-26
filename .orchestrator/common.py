@@ -50,6 +50,8 @@ CONFIG_PATH_ENV_VAR = "ORCH_CONFIG_PATH"
 LEGACY_CONFIG_PATH_ENV_VAR = "PANTHEON_CONFIG_PATH"
 STATUS_ROOT_ENV_VAR = "ORCH_STATUS_ROOT"
 LEGACY_STATUS_ROOT_ENV_VAR = "PANTHEON_STATUS_ROOT"
+# Set by a rollout for the watchdog it runs, and so for the supervisor that starts.
+RUNTIME_SELECTION_ENV_VAR = "ORCH_RUNTIME_SELECTION"
 PLANNING_STATE_PATH = ORCHESTRATOR_DIR / "planning-state.json"
 DEFAULT_PLANNING_SHARED_FILES = [
     ROOT / "docs" / "02-architecture" / "consensus" / "phase1" / "README.md",
@@ -1050,6 +1052,42 @@ def supervisor_pid_path(config: dict[str, Any]) -> Path:
 
 def supervisor_lock_path(config: dict[str, Any]) -> Path:
     return config_path(config, "state_file").parent / "supervisor.lock"
+
+
+LinkIdentity = tuple[int, int, str]
+
+
+def link_identity(link: Path) -> LinkIdentity | None:
+    """What tells one publication of ``link`` from the next, even of the same runtime."""
+    try:
+        entry = link.lstat()
+        return entry.st_ino, entry.st_mtime_ns, os.readlink(link)
+    except FileNotFoundError:
+        return None
+
+
+def runtime_selection_token(link: Path, identity: LinkIdentity | None) -> str:
+    return json.dumps({"link": os.path.abspath(link), "identity": identity})
+
+
+def runtime_selection_refusal() -> str | None:
+    """Why a start asked for by a rollout is no longer that rollout's to make, or None.
+
+    The rollout names the publication of the runtime link it starts this
+    checkout for. Once the link is another one, whoever published that decides
+    what runs. A start nobody bound to a selection, as from cron, is not judged.
+    """
+    token = os.environ.get(RUNTIME_SELECTION_ENV_VAR)
+    if token is None:
+        return None
+    try:
+        selection = json.loads(token)
+        link, expected = Path(selection["link"]), tuple(selection["identity"])
+    except (ValueError, TypeError, KeyError) as exc:
+        return f"unusable {RUNTIME_SELECTION_ENV_VAR}: {type(exc).__name__}: {exc}"
+    if link_identity(link) != expected or link.resolve() != ROOT:
+        return f"{link} is no longer the selection {ROOT} was to be started for"
+    return None
 
 
 def cmdline_is_supervisor_process(parts: list[str]) -> bool:

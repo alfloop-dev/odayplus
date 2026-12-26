@@ -80,6 +80,8 @@ from common import (
     PROVIDER_LAUNCHER_MISSING_PATTERN,
     relpath,
     resolve_path,
+    runtime_selection_refusal,
+    RUNTIME_SELECTION_ENV_VAR,
     selected_shared_files,
     shell_quote,
     spawn_background_process,
@@ -6467,6 +6469,14 @@ def main() -> int:
             quiet=args.quiet,
         )
         return 0
+    # Judged under the lock, as the last step before anything shared is touched:
+    # however late this process got here, it serves only the selection it was
+    # started for. From then on the rollout that started it watches the link.
+    refusal = runtime_selection_refusal()
+    if refusal:
+        console_log(f"supervisor refused: {refusal}", quiet=args.quiet)
+        return os.EX_TEMPFAIL
+    os.environ.pop(RUNTIME_SELECTION_ENV_VAR, None)  # not for the workers
     terminate_other_supervisors(config)
     atexit.register(clear_supervisor_pid, config)
     install_termination_logging(config)
