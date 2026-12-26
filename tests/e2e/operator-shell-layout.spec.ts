@@ -1551,6 +1551,24 @@ async function expectGanttContrastAndAriaStructure(page: Page, testInfo: TestInf
       expect(bar.metaContrast, `${bar.action} meta contrast`).toBeGreaterThanOrEqual(4.5);
     }
 
+    const waitForGanttTransitions = async () => {
+      await page.mouse.move(0, 0);
+      await page.evaluate(async () => {
+        const root = document.querySelector('[data-testid="netplan-gantt-chart"]');
+        if (!root) return;
+        await new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+        );
+        await Promise.all(
+          root
+            .getAnimations({ subtree: true })
+            .map((animation) => animation.finished.catch(() => undefined)),
+        );
+        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      });
+    };
+
+    await waitForGanttTransitions();
     const ganttAxe1440 = await new AxeBuilder({ page })
       .include('[data-testid="netplan-gantt-chart"]')
       .analyze();
@@ -1560,7 +1578,9 @@ async function expectGanttContrastAndAriaStructure(page: Page, testInfo: TestInf
     ).toEqual([]);
 
     await page.getByTestId("view-toggle-table").click();
+    await expect(page.getByTestId("view-toggle-table")).toHaveAttribute("aria-pressed", "true");
     await expect(page.getByTestId("gantt-equivalent-table")).toBeVisible();
+    await waitForGanttTransitions();
     const tableAxe1440 = await new AxeBuilder({ page })
       .include('[data-testid="netplan-gantt-chart"]')
       .analyze();
@@ -1570,7 +1590,10 @@ async function expectGanttContrastAndAriaStructure(page: Page, testInfo: TestInf
     ).toEqual([]);
 
     await page.getByTestId("view-toggle-gantt").click();
+    await expect(page.getByTestId("view-toggle-gantt")).toHaveAttribute("aria-pressed", "true");
+    await expect(page.getByTestId("gantt-view-container")).toBeVisible();
     await page.setViewportSize({ width: 390, height: 844 });
+    await waitForGanttTransitions();
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
     const ganttAxe390 = await new AxeBuilder({ page })
       .include('[data-testid="netplan-gantt-chart"]')
@@ -1581,7 +1604,9 @@ async function expectGanttContrastAndAriaStructure(page: Page, testInfo: TestInf
     ).toEqual([]);
 
     await page.getByTestId("view-toggle-table").click();
+    await expect(page.getByTestId("view-toggle-table")).toHaveAttribute("aria-pressed", "true");
     await expect(page.getByTestId("gantt-equivalent-table")).toBeVisible();
+    await waitForGanttTransitions();
     const tableAxe390 = await new AxeBuilder({ page })
       .include('[data-testid="netplan-gantt-chart"]')
       .analyze();
