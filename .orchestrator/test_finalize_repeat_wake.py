@@ -362,19 +362,37 @@ QUOTA_BANNERS = {
 
 
 @pytest.mark.parametrize("provider", QUOTA_BANNERS)
-def test_quota_banner_with_a_zero_exit_keeps_its_existing_retry(fleet: Fleet, provider: str) -> None:
-    """The poll settles this run as completed, because the card is already approved.
+def test_quota_banner_with_a_zero_exit_pauses_the_provider_and_holds_nothing(fleet: Fleet, provider: str) -> None:
+    """The poll settles this run as a quota failure and pauses its provider.
 
-    So the banner is only in the log, and the run must be judged with the status
-    the poll really gives it and the detector really reading that log.
+    The run says nothing about whether the card can close, so it leaves no hold:
+    the card waits for the provider and for the Supervisor's retry, then is woken
+    once.
     """
+    # The failure is written down as evidence; keep that out of the checkout.
+    fleet.config["paths"]["evidence_dir"] = str(fleet.root / "evidence")
     assert fleet.tick()
     fleet.log.write_text(QUOTA_BANNERS[provider] + "\n", encoding="utf-8")
     run_id = fleet.run_worker(note=None, provider=provider)["run_id"]
-    assert fleet.tick(), "a run that only met its quota says nothing about the card"
+    assert not fleet.tick(), "the card was woken into a provider that is out of quota"
     assert not fleet.state.get("finalize_repeat_holds")
     settled = fleet.state["workers"][run_id]
-    assert (settled["status"], settled["exit_code"]) == ("completed", 0)
+    assert (settled["status"], settled["exit_code"]) == ("failed", 0)
+    pause = fleet.state["provider_guardrails"]["dispatch_pauses"][provider]
+    assert (pause["pause_kind"], pause["worker_run_id"]) == ("quota_terminal", run_id)
+    assert datetime.fromisoformat(pause["blocked_until"]) > datetime.now(UTC)
+
+    # The Supervisor allows the retry, then the pause runs out: one new wake. The
+    # account of the run that failed carries the same deadline as the pause.
+    fleet.task["supervisor_retry"] = run_id
+    assert not fleet.tick(), "the retry does not cut the pause short"
+    pool = fleet.state["account_pool_runtime"]["claude"]
+    pause = fleet.state["provider_guardrails"]["dispatch_pauses"][provider]
+    assert pool["next_probe_at"] == pause["blocked_until"]
+    pool["next_probe_at"] = pause["blocked_until"] = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
+    assert fleet.tick()
+    assert not fleet.tick(), "the queued retry must not be duplicated"
+    assert not fleet.state.get("finalize_repeat_holds")
 
 
 def test_quota_banner_of_another_provider_does_not_lift_the_hold(fleet: Fleet) -> None:

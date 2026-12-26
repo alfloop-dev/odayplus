@@ -13,6 +13,23 @@ on:
   merge_group:
     types: [checks_requested]
 
+# The queue rebuilds a PR's group whenever an entry ahead of it leaves, and the
+# old group's run would otherwise keep its runners until it finishes. A newer
+# group for the same PR cancels it. A PR has one queue entry, so its older
+# group is always dead; groups of different PRs are live at the same time and
+# must never share a key.
+#
+# The key is the group commit's message, "Merge pull request #<n> from
+# <branch>" plus the PR title: expressions cannot cut the PR number out of
+# `head_ref` (`.../pr-<n>-<base sha>`). It is the same for every rebuild of one
+# PR and names the PR, so two PRs cannot share it. Any other message shape, and
+# every push and pull_request run, falls back to the unique run id and shares a
+# group with nothing: automatic-dev-release needs each `dev` push to finish.
+concurrency:
+  # Quoted: a bare ` #` would start a YAML comment and cut the expression short.
+  group: "ci-${{ github.event_name == 'merge_group' && startsWith(github.event.merge_group.head_commit.message, 'Merge pull request #') && github.event.merge_group.head_commit.message || github.run_id }}"
+  cancel-in-progress: ${{ github.event_name == 'merge_group' }}
+
 jobs:
   freeze-policy:
     permissions:
