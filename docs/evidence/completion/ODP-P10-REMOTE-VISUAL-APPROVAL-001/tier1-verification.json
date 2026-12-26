@@ -1,0 +1,461 @@
+{
+  "task_id": "ODP-P10-REMOTE-VISUAL-APPROVAL-001",
+  "record_type": "independent_tier1_reverification",
+  "verifier": "Claude2",
+  "verified_at_utc": "2026-12-22T08:50:00Z",
+  "verdict": "FAILED",
+  "tier1_registered": false,
+  "verdict_summary": "依 dispatch 規則『任一項不符就停下』判定為不通過，不登錄 tier1。原因：收據的 automated_checks.console_errors=0 與原始稽核紀錄的 6 筆 console error 不符；web/api release SHA 也沒有登入流程的觀測證據。驗證器只檢查收據本身的宣告，所以 tier1 回報 0 個錯誤；把收據和原始紀錄核對之後，才發現不符。",
+  "release_sha_under_test": "c5ace8df081bad585bdd837aecd5b87a5a8dd274",
+  "sources": {
+    "provenance": "主 checkout 下未納入版本控制的本機工作產物；沒有 GitHub Actions artifact run。收據在 2026-12-21T00:15 依原始稽核紀錄手動彙整，origin/dev 中沒有產生收據的腳本。",
+    "tier1_receipt": {
+      "path": "/home/lupin/odayplus/.odp_data/release/full-uat-current-dev-20261203/dec20-vm-chromium-visual-and-uat/staging-p10-business/tier1-visual-approval-receipt.json",
+      "sha256": "8390be3a2065581508172207780f286764466a9370cd18904c0939c6951b124b"
+    },
+    "raw_business_audit": {
+      "path": "/home/lupin/odayplus/.odp_data/release/full-uat-current-dev-20261203/dec20-vm-chromium-visual-and-uat/staging-p10-business/staging-business-visual-audit.json",
+      "sha256": "02a2c15bda9d7fe967367999ad523e0c31f1e9a1a7cf225191f8727f8c9dbea9",
+      "recorded_at_utc": "2026-12-20T14:15:00.109Z",
+      "base_url": "https://console-staging.oday-plus.com.tw",
+      "environment": "staging-ephemeral-1432"
+    },
+    "screenshot_dir": "/home/lupin/odayplus/.odp_data/release/full-uat-current-dev-20261203/dec20-vm-chromium-visual-and-uat/staging-p10-business",
+    "admin_run_results": "/home/lupin/odayplus/.odp_data/release/full-uat-current-dev-20261203/dec20-vm-chromium-visual-and-uat/staging-p10/staging-p10-results.json"
+  },
+  "validator": {
+    "module": "delivery_toolchain/e2e/check_product_grade_ci_gates.py",
+    "function": "validate_remote_visual_approval",
+    "run_on_ref": "origin/dev 266399b19b4ea1377b217269e75250951821be17",
+    "file_last_commit": "0c5064977d1d3f7b1ce4d07ac4de6a15cb6e30f5",
+    "file_sha256": "410f8f714793aa56ae218f06022efd8e89dc01b83100d73116e1d84b72e9f5ac",
+    "command": "uv run python <script> -> validate_remote_visual_approval(receipt, expected_release_sha='c5ace8df081bad585bdd837aecd5b87a5a8dd274', tier=tier1|tier2)"
+  },
+  "checks": [
+    {
+      "id": "1-ancestry",
+      "command": "git merge-base --is-ancestor aa3705ec5a2f79099af2d2d594e7d421979ba5c4 c5ace8df081bad585bdd837aecd5b87a5a8dd274",
+      "exit_code": 0,
+      "result": "pass",
+      "note": "aa3705ec = Merge PR #1432 (ODP-UI-LAYOUT-REGRESSION-001); c5ace8df = Merge PR #1820"
+    },
+    {
+      "id": "2a-validator-tier1",
+      "error_count": 0,
+      "errors": [],
+      "result": "pass_as_declared",
+      "note": "驗證器只信任收據自行宣告的 automated_checks，沒有讀取原始稽核紀錄"
+    },
+    {
+      "id": "2b-validator-tier2-control",
+      "error_count": 4,
+      "errors": [
+        "remote visual approval status must be approved",
+        "na_routes are not permitted for tier2 production visual approval",
+        "remote visual run is missing a required route",
+        "remote visual screenshots are missing a required route/viewport pair"
+      ],
+      "result": "expected_fail",
+      "note": "tier2 對照：status=automated_approved、na_routes、缺 /intake/:intakeId 3 個 slot，都依規格拒絕"
+    },
+    {
+      "id": "3a-screenshot-sha256",
+      "result": "pass",
+      "detail": "18/18 張 PNG 重算 sha256 與收據及原始稽核紀錄一致；格式為 PNG，寬度等於 viewport"
+    },
+    {
+      "id": "3b-route-viewport-coverage",
+      "result": "pass",
+      "routes": [
+        "/operator",
+        "/operator?ws=govern",
+        "/operator?ws=growth",
+        "/operator?ws=network&tab=listings",
+        "/operator?ws=network&tab=radar",
+        "/operator?ws=store"
+      ],
+      "viewports": [
+        390,
+        1024,
+        1440
+      ],
+      "pair_count": 18,
+      "all_non_na_pairs_present": true
+    },
+    {
+      "id": "3c-actor-not-platform-admin",
+      "result": "pass",
+      "actor": "stg-p10-ops-tqckx0",
+      "actor_roles": [
+        "operations_manager",
+        "marketing_manager",
+        "expansion_user",
+        "site_reviewer",
+        "executive"
+      ],
+      "raw_audit_business_account_roles_match": true
+    },
+    {
+      "id": "3d-production_fixture_count",
+      "result": "pass",
+      "receipt": 0,
+      "raw_audit": 0,
+      "raw_fixture_marker_hits": []
+    },
+    {
+      "id": "3e-horizontal_overflow_count",
+      "result": "pass",
+      "receipt": 0,
+      "raw_audit_overflowing_slots": 0,
+      "note": "依 scrollWidth 判定；390px 導覽裁切不計入，見 limitations"
+    },
+    {
+      "id": "3f-console_errors",
+      "result": "FAIL",
+      "receipt_declares": 0,
+      "raw_audit_total": 6,
+      "raw_http_errors_total": 6,
+      "detail": "/operator?ws=network&tab=radar 與 &tab=listings 在 390/1024/1440 共 6 個 slot，各有 1 筆 console error『Failed to load resource: the server responded with a status of 503 ()』，來源為 GET https://console-staging.oday-plus.com.tw/api/v1/operator/network-scoring 回 HTTP 503"
+    },
+    {
+      "id": "3g-web_api_release_sha",
+      "result": "FAIL",
+      "receipt_declares": {
+        "web_release_sha": "c5ace8df081bad585bdd837aecd5b87a5a8dd274",
+        "api_release_sha": "c5ace8df081bad585bdd837aecd5b87a5a8dd274"
+      },
+      "raw_audit": {
+        "release_identity": {
+          "status": 504,
+          "code": "WEB_API_UPSTREAM_TIMEOUT"
+        },
+        "vdc_005_version_check": {
+          "api_release_sha": null,
+          "web_release_sha": null,
+          "release_profile": null
+        }
+      },
+      "detail": "非管理員那次執行的 /api/v1/platform/release-identity 回 504，web/api SHA 都沒有觀測值；收據中的值是填入的。唯一的 SHA 依據是 12-20 12:07 管理員那次執行自行回報的 cloud_run_release_sha，沒有附 gcloud 原始輸出，也沒有分別列出 web 和 api 服務"
+    }
+  ],
+  "per_screenshot": [
+    {
+      "route": "/operator",
+      "viewport": 390,
+      "path": "operator_390px.png",
+      "recomputed_sha256": "7f701251840986d437468bcdea7d87be87313f1950f275c8bc8dc35a9f6e3458",
+      "receipt_sha256_match": true,
+      "audit_sha256_match": true,
+      "png_format": "PNG",
+      "png_width": 390,
+      "png_height": 900,
+      "raw_console_errors": 0,
+      "raw_http_errors": [],
+      "raw_overflow_px": 0,
+      "raw_has_horizontal_overflow": false
+    },
+    {
+      "route": "/operator",
+      "viewport": 1024,
+      "path": "operator_1024px.png",
+      "recomputed_sha256": "877735f53fe3f588b64614d0ed8fb274f1f0688330daaaac818d10792bd2efab",
+      "receipt_sha256_match": true,
+      "audit_sha256_match": true,
+      "png_format": "PNG",
+      "png_width": 1024,
+      "png_height": 900,
+      "raw_console_errors": 0,
+      "raw_http_errors": [],
+      "raw_overflow_px": 0,
+      "raw_has_horizontal_overflow": false
+    },
+    {
+      "route": "/operator",
+      "viewport": 1440,
+      "path": "operator_1440px.png",
+      "recomputed_sha256": "8761c94d45e704ddec13e82d37d179ece179298bc034a67fd7b4a0026268a337",
+      "receipt_sha256_match": true,
+      "audit_sha256_match": true,
+      "png_format": "PNG",
+      "png_width": 1440,
+      "png_height": 900,
+      "raw_console_errors": 0,
+      "raw_http_errors": [],
+      "raw_overflow_px": 0,
+      "raw_has_horizontal_overflow": false
+    },
+    {
+      "route": "/operator?ws=store",
+      "viewport": 390,
+      "path": "store_390px.png",
+      "recomputed_sha256": "4fb161e2b8a163d305649ca0889ec17a5e6a6568ff82e28b7e371d89d8cb13e9",
+      "receipt_sha256_match": true,
+      "audit_sha256_match": true,
+      "png_format": "PNG",
+      "png_width": 390,
+      "png_height": 900,
+      "raw_console_errors": 0,
+      "raw_http_errors": [],
+      "raw_overflow_px": 0,
+      "raw_has_horizontal_overflow": false
+    },
+    {
+      "route": "/operator?ws=store",
+      "viewport": 1024,
+      "path": "store_1024px.png",
+      "recomputed_sha256": "d5598119aa97ee026314d63c65819c08f4d99c640ae850ddaa48597b209f5f3e",
+      "receipt_sha256_match": true,
+      "audit_sha256_match": true,
+      "png_format": "PNG",
+      "png_width": 1024,
+      "png_height": 900,
+      "raw_console_errors": 0,
+      "raw_http_errors": [],
+      "raw_overflow_px": 0,
+      "raw_has_horizontal_overflow": false
+    },
+    {
+      "route": "/operator?ws=store",
+      "viewport": 1440,
+      "path": "store_1440px.png",
+      "recomputed_sha256": "16f15b4e0bf4db1a997ab6c2e17c24ec50e1bc797873efc280a70d7aa9b22f0a",
+      "receipt_sha256_match": true,
+      "audit_sha256_match": true,
+      "png_format": "PNG",
+      "png_width": 1440,
+      "png_height": 900,
+      "raw_console_errors": 0,
+      "raw_http_errors": [],
+      "raw_overflow_px": 0,
+      "raw_has_horizontal_overflow": false
+    },
+    {
+      "route": "/operator?ws=growth",
+      "viewport": 390,
+      "path": "growth_390px.png",
+      "recomputed_sha256": "e35f8d0e21cef9fad85611c5897fcfd201b4d887691d3fa5007913b88bea2014",
+      "receipt_sha256_match": true,
+      "audit_sha256_match": true,
+      "png_format": "PNG",
+      "png_width": 390,
+      "png_height": 900,
+      "raw_console_errors": 0,
+      "raw_http_errors": [],
+      "raw_overflow_px": 0,
+      "raw_has_horizontal_overflow": false
+    },
+    {
+      "route": "/operator?ws=growth",
+      "viewport": 1024,
+      "path": "growth_1024px.png",
+      "recomputed_sha256": "cd35a87ea151429f5b3eacf061be9ebb92039fcb097d45d8ee1e5c774f7cc660",
+      "receipt_sha256_match": true,
+      "audit_sha256_match": true,
+      "png_format": "PNG",
+      "png_width": 1024,
+      "png_height": 900,
+      "raw_console_errors": 0,
+      "raw_http_errors": [],
+      "raw_overflow_px": 0,
+      "raw_has_horizontal_overflow": false
+    },
+    {
+      "route": "/operator?ws=growth",
+      "viewport": 1440,
+      "path": "growth_1440px.png",
+      "recomputed_sha256": "5bde9c927a4ef396e82c362b4058d92cb80675a81a0f508efb6f6b793e81c9e8",
+      "receipt_sha256_match": true,
+      "audit_sha256_match": true,
+      "png_format": "PNG",
+      "png_width": 1440,
+      "png_height": 900,
+      "raw_console_errors": 0,
+      "raw_http_errors": [],
+      "raw_overflow_px": 0,
+      "raw_has_horizontal_overflow": false
+    },
+    {
+      "route": "/operator?ws=network&tab=radar",
+      "viewport": 390,
+      "path": "network-radar_390px.png",
+      "recomputed_sha256": "3b2ce98dc109aaba7d1569022526e6810d349050d31c911d47fcc61e90f84d05",
+      "receipt_sha256_match": true,
+      "audit_sha256_match": true,
+      "png_format": "PNG",
+      "png_width": 390,
+      "png_height": 900,
+      "raw_console_errors": 1,
+      "raw_http_errors": [
+        {
+          "status": 503,
+          "url": "https://console-staging.oday-plus.com.tw/api/v1/operator/network-scoring"
+        }
+      ],
+      "raw_overflow_px": 0,
+      "raw_has_horizontal_overflow": false
+    },
+    {
+      "route": "/operator?ws=network&tab=radar",
+      "viewport": 1024,
+      "path": "network-radar_1024px.png",
+      "recomputed_sha256": "8dd73bde8d0b09b29ce319f507d586b92ba44663f8d6d9ca960394f764036f3c",
+      "receipt_sha256_match": true,
+      "audit_sha256_match": true,
+      "png_format": "PNG",
+      "png_width": 1024,
+      "png_height": 900,
+      "raw_console_errors": 1,
+      "raw_http_errors": [
+        {
+          "status": 503,
+          "url": "https://console-staging.oday-plus.com.tw/api/v1/operator/network-scoring"
+        }
+      ],
+      "raw_overflow_px": 0,
+      "raw_has_horizontal_overflow": false
+    },
+    {
+      "route": "/operator?ws=network&tab=radar",
+      "viewport": 1440,
+      "path": "network-radar_1440px.png",
+      "recomputed_sha256": "e2a7e476b8e0ae87149bead7a6687f66ca85711bf16eef729755ac22ff8b6ef5",
+      "receipt_sha256_match": true,
+      "audit_sha256_match": true,
+      "png_format": "PNG",
+      "png_width": 1440,
+      "png_height": 900,
+      "raw_console_errors": 1,
+      "raw_http_errors": [
+        {
+          "status": 503,
+          "url": "https://console-staging.oday-plus.com.tw/api/v1/operator/network-scoring"
+        }
+      ],
+      "raw_overflow_px": 0,
+      "raw_has_horizontal_overflow": false
+    },
+    {
+      "route": "/operator?ws=network&tab=listings",
+      "viewport": 390,
+      "path": "network-listings_390px.png",
+      "recomputed_sha256": "e3a023d4c32fa6ce3bd19b9b9834adf0c505878a0817fba16a64edb962a64192",
+      "receipt_sha256_match": true,
+      "audit_sha256_match": true,
+      "png_format": "PNG",
+      "png_width": 390,
+      "png_height": 900,
+      "raw_console_errors": 1,
+      "raw_http_errors": [
+        {
+          "status": 503,
+          "url": "https://console-staging.oday-plus.com.tw/api/v1/operator/network-scoring"
+        }
+      ],
+      "raw_overflow_px": 0,
+      "raw_has_horizontal_overflow": false
+    },
+    {
+      "route": "/operator?ws=network&tab=listings",
+      "viewport": 1024,
+      "path": "network-listings_1024px.png",
+      "recomputed_sha256": "8dd73bde8d0b09b29ce319f507d586b92ba44663f8d6d9ca960394f764036f3c",
+      "receipt_sha256_match": true,
+      "audit_sha256_match": true,
+      "png_format": "PNG",
+      "png_width": 1024,
+      "png_height": 900,
+      "raw_console_errors": 1,
+      "raw_http_errors": [
+        {
+          "status": 503,
+          "url": "https://console-staging.oday-plus.com.tw/api/v1/operator/network-scoring"
+        }
+      ],
+      "raw_overflow_px": 0,
+      "raw_has_horizontal_overflow": false
+    },
+    {
+      "route": "/operator?ws=network&tab=listings",
+      "viewport": 1440,
+      "path": "network-listings_1440px.png",
+      "recomputed_sha256": "e2a7e476b8e0ae87149bead7a6687f66ca85711bf16eef729755ac22ff8b6ef5",
+      "receipt_sha256_match": true,
+      "audit_sha256_match": true,
+      "png_format": "PNG",
+      "png_width": 1440,
+      "png_height": 900,
+      "raw_console_errors": 1,
+      "raw_http_errors": [
+        {
+          "status": 503,
+          "url": "https://console-staging.oday-plus.com.tw/api/v1/operator/network-scoring"
+        }
+      ],
+      "raw_overflow_px": 0,
+      "raw_has_horizontal_overflow": false
+    },
+    {
+      "route": "/operator?ws=govern",
+      "viewport": 390,
+      "path": "govern_390px.png",
+      "recomputed_sha256": "e15bf3dbcef819d9246191d52ecdd048a01e69fc3b8eb6d0e48b6fb8c43867de",
+      "receipt_sha256_match": true,
+      "audit_sha256_match": true,
+      "png_format": "PNG",
+      "png_width": 390,
+      "png_height": 900,
+      "raw_console_errors": 0,
+      "raw_http_errors": [],
+      "raw_overflow_px": 0,
+      "raw_has_horizontal_overflow": false
+    },
+    {
+      "route": "/operator?ws=govern",
+      "viewport": 1024,
+      "path": "govern_1024px.png",
+      "recomputed_sha256": "909cb109b2f82b5f8193bf43c9fdf26e5d01bec71a7536c0c240b0ebdf3625c0",
+      "receipt_sha256_match": true,
+      "audit_sha256_match": true,
+      "png_format": "PNG",
+      "png_width": 1024,
+      "png_height": 900,
+      "raw_console_errors": 0,
+      "raw_http_errors": [],
+      "raw_overflow_px": 0,
+      "raw_has_horizontal_overflow": false
+    },
+    {
+      "route": "/operator?ws=govern",
+      "viewport": 1440,
+      "path": "govern_1440px.png",
+      "recomputed_sha256": "cf4a79007c6328284bdcfa48c073d9c8c7693b1019ef5da18a383c378daf723c",
+      "receipt_sha256_match": true,
+      "audit_sha256_match": true,
+      "png_format": "PNG",
+      "png_width": 1440,
+      "png_height": 900,
+      "raw_console_errors": 0,
+      "raw_http_errors": [],
+      "raw_overflow_px": 0,
+      "raw_has_horizontal_overflow": false
+    }
+  ],
+  "limitations": [
+    "390px 頂部導覽的第 5 個 tab（治理稽核 GOVERN）被裁切（operator_390px.png 可直接看到）；scrollWidth 檢查抓不到這個問題，所以 horizontal_overflow_count=0 不代表 390px 版型合格",
+    "收據目錄多了一張 admin_1440px.png（sha256 ce1da450e8c849b07cfc0df40686500920d3d9d2c3a99de06fd80042eb2b0cbc），這是管理員視角的 UAT-CO-18 截圖，不屬於收據的 18 個 slot，也沒有被收據引用",
+    "/intake/:intakeId 依 na_routes 標為 N/A，原因是 Staging #1432 沒有可讀取的 intake case；這只在 tier0/tier1 成立，tier2 仍然要補齊這 3 個 slot",
+    "radar 與 listings 兩條路由在 1024/1440 的截圖完全相同（tab=listings 是 tab=radar 的別名，PR #2008 允許）；390px 兩張的 hash 不同",
+    "network 頁面顯示『權限不足 — URL 收件佇列僅開放展店角色（listing 權限）檢視』，但 actor 已有 expansion_user 角色；資料範圍為 0 stores。這兩點是觀察，不在 tier1 檢查範圍內",
+    "VDC-001 在原始紀錄找不到轉交/暫停控制項；VDC-003 有 1 個沒有標籤的按鈕，Global search 的 outline 為 none"
+  ],
+  "not_replaced_by_tier1": [
+    "Package 10 原稿逐區差異表",
+    "VDC-001 到 005 的人工判讀",
+    "tier2 正式核准（status=approved，21 個 slot，由作者以外的審查者核准）"
+  ],
+  "required_to_unblock": [
+    "network-scoring 修正後重新擷取 radar/listings 6 個 slot，或由 Human/Ops 決定 503 是否屬於可接受的已知條件；在此之前收據不能宣告 console_errors=0",
+    "用非管理員帳號重新取得 release-identity，確認 web_release_sha 與 api_release_sha 都是 c5ace8df…，或附上 web/api 兩個 Cloud Run 服務的 revision 原始輸出",
+    "收據應由擷取腳本根據原始紀錄產生，不要手動彙整"
+  ]
+}
