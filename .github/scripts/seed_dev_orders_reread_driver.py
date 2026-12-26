@@ -678,13 +678,17 @@ def settling_writes(
     alone in its window is settled by that window. Otherwise a window one day
     longer first settles the RUNNING and FAILED rereads, and then the own window
     settles the rest. A finished first reread is not repeated.
+
+    A day proof never reads a longer window: one reread of that day lists every
+    cut-off reread of it, however they ended, and settles all of them or none.
     """
     label = f"step {step.number}" + (" recovery" if cut else "")
     targets = tuple(targets_of(step, state))
     original = targets if step.kind == "approved_settlement" else ()
     longer = end + timedelta(days=1)
     own = [*original, *(run for run in cut if state.runs[run]["window_end"] == end)]
-    if len(own) > 1 and (longer - start).days > step.max_days:
+    one_reread = len(own) == 1 or step.kind == "daily_proof"
+    if not one_reread and (longer - start).days > step.max_days:
         raise Refused(
             f"step {step.number}: a reread was cut off and RECOVER_RUN_ID cannot recover it. "
             f"Settling {', '.join(own)} now takes a {(longer - start).days}-day window and this step "
@@ -709,7 +713,7 @@ def settling_writes(
     first = [
         run for run in cut if run not in state.settled and (
             run not in own
-            or len(own) > 1 and state.runs[run]["status"] != "RECONCILIATION_FAILED"
+            or not one_reread and state.runs[run]["status"] != "RECONCILIATION_FAILED"
         )
     ]
     writes = []
@@ -773,6 +777,31 @@ def count_rows(source: Any, write: Write) -> int:
     return source.count(SourceKind.ORDERS, BackfillWindow(write.start, write.end, "count"))
 
 
+def changed_orders(connect: Callable[[], Any], source: Any, write: Write) -> list[str]:
+    """Loaded orders of this window that the source now has with other content.
+
+    Rereading such an order advances its clock, whatever the settlement decides.
+    """
+    from apps.data_platform.contracts import BackfillWindow, SourceKind
+
+    current = {
+        envelope.source_id: envelope.source_snapshot_id
+        for envelope in source.iter_envelopes(
+            SourceKind.ORDERS, BackfillWindow(write.start, write.end, "compare"),
+            run_id=PROJECTED_RUN, resume_after=None, limit=BATCH_SIZE,
+        )
+    }
+    with connect() as connection, connection.transaction():
+        connection.execute("SET TRANSACTION READ ONLY")
+        loaded = connection.execute(
+            "SELECT l.source_id, l.source_snapshot_id::text FROM data_plane.canonical_lineage AS l "
+            "INNER JOIN data_plane.transaction_authority AS a ON a.transaction_id = l.canonical_id "
+            "AND a.source_snapshot_id = l.source_snapshot_id "
+            "WHERE l.source_kind = 'orders' AND l.source_id = ANY(%s) ORDER BY 1", (list(current),),
+        ).fetchall()
+    return [order for order, snapshot in loaded if current[order] != snapshot]
+
+
 def pause_before(estimate: float, started: float) -> str | None:
     """Between steps is the only place to stop without leaving a failed run."""
     if stop_requested():
@@ -806,6 +835,13 @@ def reread(connect: Callable[[], Any], source: Any) -> str:
                 raise Refused(f"{write.label}: {rows} orders exceed one source batch of {BATCH_SIZE}")
             if PROJECTED_RUN in write.settle and reviewed_gap(source_gap(connect, source)):
                 raise Refused(f"{write.label}: restore the deleted source orders first")
+            if step.kind == "daily_proof" and write.settle:
+                changed = changed_orders(connect, source, write)
+                if changed:
+                    raise Refused(
+                        f"{write.label}: {len(changed)} loaded orders have other content in the source, "
+                        f"nothing written: {changed[:5]}"
+                    )
             busy = active_runs(UNGROUPED_LOADERS)
             if busy:
                 raise Refused(f"{write.label}: other jobs are active: {busy}")

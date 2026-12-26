@@ -505,38 +505,197 @@ def test_a_plain_step_killed_twice_can_be_recovered(dev: Dev, capsys) -> None:
     assert dev.plane.unsettled() == set()
 
 
-def test_a_proof_day_killed_twice_is_refused_before_any_write(dev: Dev, capsys) -> None:
-    assert dev.operate("reread", capsys, "1-3")[0] == 0
-    day = _at(8, 16), _at(9, 16)
-    killed = _killed(dev, *day)
-    _age(dev, killed)
-    assert _follow_the_hints(dev, capsys, "4-4") == [killed]  # once is recoverable
-    dev.plane.sql("DELETE FROM model_ready.order_run_settlement_approvals WHERE run_id = %s", killed)
-    again = _killed(dev, *day)
-    _age(dev, again)
-    before = dev.runs()
-    for recover in ("", killed, again, f"{killed},{again}"):
-        code, output = dev.operate("reread", capsys, "4-4", RECOVER_RUN_ID=recover)
-        assert code == 1 and "takes a 2-day window and this step allows 1" in output, output
-    assert dev.runs() == before
+PROOF_DAYS = [(_at(8, 16), _at(9, 16)), (_at(9, 16), _at(10, 16))]
+STATES = ("RUNNING", "FAILED", "RECONCILIATION_FAILED")
 
 
-def test_a_proof_day_that_failed_reconciliation_is_only_recoverable_once(dev: Dev, capsys) -> None:
-    """The refusal of a day cut off twice does not depend on how its rereads ended."""
-    assert dev.operate("reread", capsys, "1-3")[0] == 0
-    days = [(_at(8, 16), _at(9, 16)), (_at(9, 16), _at(10, 16))]
-    cut = [
-        _cut_off(dev, "RECONCILIATION_FAILED", day, late=late)
-        for day, late in zip(days, (9, 10), strict=True)
-    ]
-    assert _follow_the_hints(dev, capsys, "4-4") == cut  # one on each of two days
+def _cut_off_day(dev: Dev, *states: str, day: int = 0) -> list[str]:
+    """Rereads of one proof day that each found a new order and ended in these states."""
+    cut = []
+    for state in states:
+        cut.append(_cut_off(dev, state, PROOF_DAYS[day], late=9 + day))
+        if state == "RUNNING":
+            _age(dev, cut[-1])
+    return cut
+
+
+def _one_reread_of_the_day(dev: Dev, before: list[tuple[Any, ...]], cut: list[str], day: int = 0) -> None:
+    """Exactly one new run: a complete read of this day alone, which settled every listed run."""
+    known = [run for run, _ in before]
+    [(reread, *rest)] = dev.plane.sql(
+        "SELECT run_id::text, window_start, window_end, partition_key, status, reconciled, "
+        "partition_complete, resumed_from FROM data_plane.ingestion_runs "
+        "WHERE NOT run_id = ANY(%s::uuid[]) AND window_start = %s", known, PROOF_DAYS[day][0],
+    )
+    label = f"2026-01-{10 + day}@Asia/Taipei"
+    assert rest == [*PROOF_DAYS[day], label, "SUCCEEDED", True, True, None]
+    assert sorted(dev.plane.sql(
+        "SELECT run_id::text FROM model_ready.order_run_settlement_approvals "
+        "WHERE completion_run_id = %s", reread,
+    )) == sorted((run,) for run in cut)
+    assert dev.plane.sql(
+        "SELECT count(*) FROM model_ready.order_run_settlements WHERE eof_run_id = %s "
+        "AND run_id = ANY(%s::uuid[])", reread, [*cut, reread],
+    ) == [(len(cut) + 1,)]
+
+
+def _recover_the_day(dev: Dev, capsys: Any, cut: list[str]) -> None:
+    """Follow the hint once: one reread settles the whole list and changes nothing else."""
+    _refused_without_a_write(dev, capsys, "4-4", cut, dev.failed)
+    before, kept, clocks = dev.runs(), dev.plane.runs(dev.failed, *cut), dev.plane.clocks()
+    recorded = dev.plane.approvals()
+    code, output = dev.operate("reread", capsys, "4-4")
+    assert code == 1 and dev.runs() == before
+    code, output = dev.operate("reread", capsys, "4-4", RECOVER_RUN_ID=_hint(output))
+    assert code == 0 and output.count("START step 4") == 1, output
+    assert len(dev.runs()) == len(before) + 1
+    _one_reread_of_the_day(dev, before, cut)
+    assert sorted(dev.plane.approvals()) == sorted([*recorded, *((run,) for run in cut)])
     assert dev.plane.unsettled() == set()
-    again = [_cut_off(dev, "RECONCILIATION_FAILED", days[0], late=9) for _ in range(2)]
-    before, approvals = dev.runs(), dev.plane.approvals()
-    for recover in ("", cut[0], ",".join(again), ",".join([cut[0], *again])):
-        code, output = dev.operate("reread", capsys, "4-4", RECOVER_RUN_ID=recover)
-        assert code == 1 and "takes a 2-day window and this step allows 1" in output, output
-    assert dev.runs() == before and dev.plane.approvals() == approvals
+    assert dev.plane.runs(dev.failed, *cut) == kept
+    assert {key: value for key, value in dev.plane.clocks().items() if key in clocks} == clocks
+
+
+@pytest.mark.parametrize(
+    "states",
+    [*itertools.product(STATES, repeat=2), STATES, (*reversed(STATES), "RECONCILIATION_FAILED")],
+    ids="+".join,
+)
+def test_a_proof_day_cut_off_several_times_takes_one_reread_of_that_day(dev: Dev, capsys, states) -> None:
+    assert dev.operate("reread", capsys, "1-3")[0] == 0
+    _recover_the_day(dev, capsys, _cut_off_day(dev, *states))
+    code, output = dev.operate("reread", capsys, "4-4")  # the other day
+    assert code == 0 and "RESULT: OK" in output, output
+    code, output = dev.operate("reread", capsys, "4-4")
+    assert code == 0 and "SKIP step 4" in output
+
+
+@pytest.mark.parametrize("state", STATES)
+def test_a_settled_proof_day_that_is_cut_off_again_lists_every_run_again(dev: Dev, capsys, state) -> None:
+    assert dev.operate("reread", capsys, "1-3")[0] == 0
+    cut = _cut_off_day(dev, "FAILED", "RECONCILIATION_FAILED")
+    _recover_the_day(dev, capsys, cut)
+    again = _cut_off_day(dev, state)
+    # An approval only holds for its own reread, so the new run reopens the day.
+    assert {*cut, *again} <= dev.plane.unsettled()
+    _recover_the_day(dev, capsys, [*cut, *again])
+
+
+@pytest.mark.parametrize("state", STATES)
+def test_a_proof_day_recovery_that_is_cut_off_itself_can_be_recovered(dev: Dev, capsys, state) -> None:
+    assert dev.operate("reread", capsys, "1-3")[0] == 0
+    cut = _cut_off_day(dev, "RUNNING", "RECONCILIATION_FAILED")
+    known, recorded = {run for run, _ in dev.runs()}, dev.plane.approvals()
+    dev._order(9, number=99)  # an interrupted reread that found nothing new needs no approval
+    with _reread_ends(dev, state):
+        code, output = dev.operate("reread", capsys, "4-4", RECOVER_RUN_ID=",".join(cut))
+    assert code == 1 and "failed; no later step was started" in output, output
+    assert dev.plane.approvals() == recorded
+    [again] = {run for run, _ in dev.runs()} - known
+    if state == "RUNNING":
+        _age(dev, again)
+    _recover_the_day(dev, capsys, [*cut, again])
+
+
+def test_two_proof_days_cut_off_twice_take_one_reread_each(dev: Dev, capsys) -> None:
+    assert dev.operate("reread", capsys, "1-3")[0] == 0
+    first = _cut_off_day(dev, "RUNNING", "RECONCILIATION_FAILED")
+    second = _cut_off_day(dev, "RECONCILIATION_FAILED", "FAILED", day=1)
+    _refused_without_a_write(dev, capsys, "4-4", [*first, *second], dev.failed)
+    before = dev.runs()
+    for one_day in (first, second):
+        code, output = dev.operate("reread", capsys, "4-4", RECOVER_RUN_ID=",".join(one_day))
+        assert code == 1 and set(_hint(output).split(",")) == {*first, *second}, output
+    assert dev.runs() == before
+    code, output = dev.operate("reread", capsys, "4-4", RECOVER_RUN_ID=_hint(output))
+    assert code == 0 and "RESULT: OK" in output, output
+    assert len(dev.runs()) == len(before) + 2
+    _one_reread_of_the_day(dev, before, first)
+    _one_reread_of_the_day(dev, before, second, day=1)
+    assert dev.plane.unsettled() == set()
+
+
+def test_a_recovery_that_pauses_between_two_proof_days_continues(dev: Dev, capsys) -> None:
+    assert dev.operate("reread", capsys, "1-3")[0] == 0
+    first = _cut_off_day(dev, "RUNNING", "FAILED")
+    second = _cut_off_day(dev, "FAILED", "RUNNING", day=1)
+    before, pauses = dev.runs(), iter([None, "the daily feed is waiting"])
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(dev.driver, "pause_before", lambda *_args: next(pauses))
+        code, output = dev.operate("reread", capsys, "4-4", RECOVER_RUN_ID=",".join([*first, *second]))
+    assert code == 0 and "PAUSED next_step=4" in output, output
+    _one_reread_of_the_day(dev, before, first)
+    # The first day is done, so its runs may not be named again.
+    halfway = dev.runs()
+    code, output = dev.operate("reread", capsys, "4-4", RECOVER_RUN_ID=",".join([*first, *second]))
+    assert code == 1 and sorted(_hint(output).split(",")) == sorted(second), output
+    assert dev.runs() == halfway
+    code, output = dev.operate("reread", capsys, "4-4", RECOVER_RUN_ID=_hint(output))
+    assert code == 0 and "RESULT: OK" in output, output
+    _one_reread_of_the_day(dev, halfway, second, day=1)
+    assert len(dev.runs()) == len(before) + 2 and dev.plane.unsettled() == set()
+
+
+def test_a_proof_day_with_a_recent_running_reread_waits(dev: Dev, capsys) -> None:
+    assert dev.operate("reread", capsys, "1-3")[0] == 0
+    cut = [*_cut_off_day(dev, "FAILED"), _cut_off(dev, "RUNNING", PROOF_DAYS[0], late=9)]
+    before, clocks = dev.runs(), dev.plane.clocks()
+    for named in ("", ",".join(cut)):
+        code, output = dev.operate("reread", capsys, "4-4", RECOVER_RUN_ID=named)
+        assert code == 1 and "started in the last 24 hours" in output and "START" not in output, output
+    assert dev.runs() == before and dev.plane.clocks() == clocks and dev.plane.approvals() == [(dev.failed,)]
+    _age(dev, cut[1])
+    _recover_the_day(dev, capsys, cut)
+
+
+@pytest.mark.parametrize(
+    "problem", ["deleted", "changed", "changed-earlier-order", "quarantined", "not-reproduced"]
+)
+def test_a_proof_day_whose_runs_are_not_reproduced_stays_unsettled(dev: Dev, capsys, problem) -> None:
+    """All listed runs are settled or none, and the refusal moves no order clock."""
+    assert dev.operate("reread", capsys, "1-3")[0] == 0
+    cut = _cut_off_day(dev, "FAILED", "RECONCILIATION_FAILED")
+    documents = dev.plane.orders.documents
+    [(order,)] = dev.plane.sql(
+        "SELECT source_id FROM data_plane.canonical_lineage WHERE run_id = %s", cut[0]
+    )
+    if problem == "changed-earlier-order":
+        order = dev.ids[9]  # loaded by step 3, so no listed run projected it
+    kept = documents[order]
+    checksum = "UPDATE data_plane.ingestion_runs SET source_checksum = %s WHERE run_id = %s"
+    [(recorded,)] = dev.plane.sql(
+        "SELECT source_checksum FROM data_plane.ingestion_runs WHERE run_id = %s", cut[1]
+    )
+    if problem == "deleted":
+        del documents[order]
+    elif problem.startswith("changed"):
+        documents[order] = kept | {"amount": 1.0}
+    elif problem == "quarantined":
+        dev.plane.sql(
+            "INSERT INTO data_plane.quarantined_records (source_snapshot_id, source_kind, source_id, "
+            "content_sha256, run_id, partition_key, reason_code, reason_detail) VALUES "
+            "(gen_random_uuid(), 'orders', 'order-x', 'x', %s, 'k', 'INVALID_AMOUNT', 'SIMULATED')", cut[0],
+        )
+    else:
+        dev.plane.sql(checksum, "f" * 64, cut[1])
+
+    before, clocks, approvals = dev.runs(), dev.plane.clocks(), dev.plane.approvals()
+    code, output = dev.operate("reread", capsys, "4-4", RECOVER_RUN_ID=",".join(cut))
+    if problem.startswith("changed"):  # rereading it would advance its clock
+        assert code == 1 and "1 loaded orders have other content in the source" in output, output
+        assert order in output and "START" not in output and dev.runs() == before
+    else:
+        assert code == 1 and "SETTLEMENT_REFUSED" in output, output
+        assert "failed; no later step was started" in output
+        assert len(dev.runs()) == len(before) + 1
+    assert dev.plane.approvals() == approvals and set(cut) <= dev.plane.unsettled()
+    assert dev.plane.clocks() == clocks
+
+    # Once the content is back, the same list is settled by one more reread.
+    documents[order] = kept
+    dev.plane.sql("DELETE FROM data_plane.quarantined_records WHERE run_id = %s", cut[0])
+    dev.plane.sql(checksum, recorded, cut[1])
+    _recover_the_day(dev, capsys, cut)
 
 
 MONTH = "4-4"
@@ -1191,13 +1350,11 @@ def test_every_reviewed_step_plans_a_recovery_the_cli_accepts_or_refuses(isolate
             assert once == twice == [step.days + 1, step.days] and max(once) <= isolated.MAX_WINDOW_DAYS
         elif step.kind == "reread":
             assert once == [step.days] and twice == [step.days + 1]
-        exact = outcome(step, 1, "RECONCILIATION_FAILED"), outcome(step, 2, "RECONCILIATION_FAILED")
-        assert exact[0] == [step.days if step.number != 58 else 1]
-        if step.number != 58:
-            assert exact[1] == [step.days]
         else:
-            assert "allows 1" in exact[1]
-    assert set(refused) == {(58, 2)}
+            assert step.number == 33 or once == twice == [1]  # the day proofs
+        exact = outcome(step, 1, "RECONCILIATION_FAILED"), outcome(step, 2, "RECONCILIATION_FAILED")
+        assert exact[0] == exact[1] == [step.days if step.number != 58 else 1]
+    assert not refused
     assert [step.number for step in plan if step.whole_month] == [33]
     month = plan[32]
     assert (month.start, month.end) == (datetime(2026, 5, 1, tzinfo=UTC), datetime(2026, 6, 1, tzinfo=UTC))
