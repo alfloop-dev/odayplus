@@ -53,9 +53,9 @@ SWITCH_LOCK_TIMEOUT_SECONDS = 60.0
 SWITCH_LOCK_RETRY_SECONDS = 0.1
 # Watchdog runs and status commands are one-shot; one that outlives this is not going to finish.
 WATCHDOG_EXIT_TIMEOUT_SECONDS = 60.0
-# The watchdog itself, its wrapper, the installed cron wrapper around both, and
-# the status writer with its launcher.
-ONE_SHOT_SCRIPT_PREFIXES = ("supervisor_watchdog", "run-supervisor-watchdog", "ai_status.py", "ai-status.sh")
+# The watchdog itself, the wrappers that start it or a supervisor, the installed
+# cron wrapper around them, and the status writer with its launcher.
+ONE_SHOT_SCRIPT_PREFIXES = ("supervisor_watchdog", "run-supervisor", "ai_status.py", "ai-status.sh")
 SHELLS = frozenset({"sh", "bash", "dash", "ksh", "zsh"})
 SHELL_SCRIPT_READ_LIMIT = 1 << 20
 HUMAN_ACTORS = frozenset({"human/ops", "human", "ops"})
@@ -686,8 +686,8 @@ def replace_selection(
 
     Under one hold of the singleton lock: stop its supervisor, retire its entry
     point and confirm that its watchdog runs and status commands have exited,
-    let the status transactions still open commit, and only then ``publish``
-    inside one status write lock. If any of it cannot be confirmed, ``keep``
+    stop any supervisor such a run still started, let the status transactions
+    still open commit, and only then ``publish`` inside one status write lock. If any of it cannot be confirmed, ``keep``
     puts the outgoing selection back. Only after both locks are released can a
     version start, and only the selected one is reachable by then.
     """
@@ -695,6 +695,14 @@ def replace_selection(
         try:
             if outgoing is not None:
                 retire_runtime_link(link, outgoing)
+                # A watchdog run that found the singleton free leaves a detached
+                # supervisor behind, which would take the lock once it is
+                # released. Nothing can start another one now; a child still
+                # between two programs is waited for until it can be recognized.
+                wait_for_one_shot_exit(outgoing)
+                failure = stop_outgoing()
+                if failure:
+                    raise RuntimeError(failure)
             shut_out_status_writes()
             publish()
         except BaseException:

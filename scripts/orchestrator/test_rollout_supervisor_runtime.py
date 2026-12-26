@@ -124,8 +124,9 @@ class RolloutSupervisorRuntimeTests(unittest.TestCase):
             launcher = status_root / "scripts" / "ai-status.sh"
             launcher.write_text("old writer\n")
             launcher.chmod(0o744)
+            # Each switch stops its outgoing service again once nothing can start it:
             # stop previous, start selected (fails), stop selected, start previous
-            results = iter((0, 1, 0, 0))
+            results = iter((0, 0, 1, 0, 0, 0))
             actions: list[str] = []
 
             def systemctl(args: list[str], **kwargs: object) -> SimpleNamespace:
@@ -142,7 +143,7 @@ class RolloutSupervisorRuntimeTests(unittest.TestCase):
                 ):
                     rollout.main(rollout_args(source, parent, link, status_root))
 
-            self.assertEqual(actions, ["stop", "start", "stop", "start"])
+            self.assertEqual(actions, ["stop", "stop", "start"] * 2)
 
             self.assertEqual(link.resolve(), previous.resolve())
             self.assertEqual(launcher.read_text(), "old writer\n")
@@ -1444,6 +1445,7 @@ class SwitchOrderRolloutTests(WatchdogRolloutHarness):
             "installed wrapper under sh": ("sh", str(wrapper)),
             "wrapper from inside scripts": ("bash", "-c", f"cd {self.link}/scripts && {pause}./run-supervisor-watchdog.sh"),
             "watchdog by path": ("sh", "-c", f"cd {self.link} && {pause}python3 .orchestrator/supervisor_watchdog.py"),
+            "supervisor wrapper": ("sh", "-c", f"cd {self.link} && {pause}bash scripts/run-supervisor.sh"),
             "status launcher": ("sh", "-c", f"cd {self.link} && {pause}scripts/ai-status.sh show CARD-1"),
             "status writer": ("sh", "-c", f"cd {self.link} && {pause}python3 scripts/ai_status.py show CARD-1"),
             "about to enter the old runtime by name": ("sh", "-c", f"{pause}cd {self.previous} && {launch}"),
@@ -1543,6 +1545,120 @@ class SwitchOrderRolloutTests(WatchdogRolloutHarness):
         self.assertEqual(self.started(), [self.previous, self.previous, self.target])
         self.assertEqual(rollout.common.iter_supervisor_pids(self.previous), [])
         self.assertEqual(len(rollout.common.iter_supervisor_pids(self.target)), 1)
+
+    def test_supervisor_started_late_by_an_old_watchdog_is_gone_before_publication(self) -> None:
+        """The run saw the singleton free; its detached child has not reached the lock yet."""
+        self.write_config(max_restarts_per_window=100, max_restarts_per_hour=100)
+        real_stop, real_retire = rollout.stop_supervisors, rollout.retire_runtime_link
+        real_point, real_restart = rollout.point_link, rollout.restart_with_watchdog
+        start = "                new_pid, log_path = start_supervisor(config, settings, now)\n"
+        for direction, outgoing, selected in (
+            ("switch", self.previous, self.target), ("rollback", self.target, self.previous),
+        ):
+            with self.subTest(direction):
+                if self.link.resolve() != self.previous:
+                    rollout.stop_supervisors(self.target)
+                    rollout.point_link(self.link, self.previous)
+                if not rollout.common.iter_supervisor_pids(self.previous):
+                    self.spawn_supervisor(self.previous)
+                decided, go_on, before_lock = (self.root / f"{direction}-{name}" for name in ("decided", "go-on", "child"))
+                late: list[subprocess.Popen[str]] = []
+                at_publication: list[tuple[dict[str, object], list[int]]] = []
+
+                def stop(
+                    runtime: Path, *, outgoing=outgoing, late=late, decided=decided, go_on=go_on, before_lock=before_lock,
+                ) -> str | None:
+                    failure = real_stop(runtime)
+                    if runtime == outgoing and not late:
+                        # Held only from here on: the version itself has started normally.
+                        watchdog = runtime / ".orchestrator" / "supervisor_watchdog.py"
+                        source = watchdog.read_text()
+                        self.assertEqual(source.count(start), 1)
+                        watchdog.write_text(source.replace(start, (
+                            f"                Path({str(decided)!r}).touch()\n"
+                            f"                while not Path({str(go_on)!r}).exists():\n"
+                            "                    __import__('time').sleep(0.02)\n" + start
+                        )))
+                        supervisor = runtime / ".orchestrator" / "supervisor.py"
+                        supervisor.write_text(
+                            f"import pathlib, time\npathlib.Path({str(before_lock)!r}).touch()\ntime.sleep(60)\n"
+                            + supervisor.read_text()
+                        )
+                        late.append(subprocess.Popen(
+                            ["bash", "scripts/run-supervisor-watchdog.sh",
+                             "--config", str(self.config_file), "--restart", "--json"],
+                            cwd=self.link, env=rollout.watchdog_env(self.status_root, self.config_file),
+                            stdout=subprocess.PIPE, text=True,
+                        ))
+                        self.addCleanup(late[0].communicate)
+                        self.addCleanup(late[0].kill)
+                        self.wait_for(decided)
+                    return failure
+
+                def retire(link: Path, runtime: Path, *, outgoing=outgoing, go_on=go_on, before_lock=before_lock) -> None:
+                    if runtime == outgoing:
+                        go_on.touch()
+                        self.wait_for(before_lock)
+                    real_retire(link, runtime)
+
+                def point(
+                    link: Path, runtime: Path, *,
+                    outgoing=outgoing, selected=selected, late=late, at_publication=at_publication,
+                ) -> None:
+                    if runtime == selected and late:
+                        decision = json.loads(late[0].communicate(timeout=20)[0])
+                        at_publication.append((decision, rollout.common.iter_supervisor_pids(outgoing)))
+                    real_point(link, runtime)
+
+                def restart(*args: object, direction=direction) -> str | None:
+                    failure = real_restart(*args)
+                    return failure if direction == "switch" else "injected failure after start"
+
+                with mock.patch.object(rollout, "stop_supervisors", stop), \
+                     mock.patch.object(rollout, "retire_runtime_link", retire), \
+                     mock.patch.object(rollout, "point_link", point), \
+                     mock.patch.object(rollout, "restart_with_watchdog", restart):
+                    if direction == "switch":
+                        self.assertEqual(self.roll_out(), 0)
+                    else:
+                        with self.assertRaisesRegex(SystemExit, "injected failure.*previous supervisor verified"):
+                            self.roll_out()
+
+                ((decision, running),) = at_publication
+                self.assertEqual((decision["decision"], decision["lock_held"]), ("restart_supervisor", False))
+                self.assertIsNotNone(decision["new_pid"])
+                self.assertEqual(running, [])
+                self.assertFalse(rollout.common.pid_is_supervisor_process(decision["new_pid"], outgoing))
+                self.assertEqual(self.link.resolve(), selected)
+                self.assertEqual(len(rollout.common.iter_supervisor_pids(selected)), 1)
+                self.install_runtime(outgoing)
+
+    def wait_for(self, path: Path) -> None:
+        deadline = time.monotonic() + 20.0
+        while not path.exists():
+            self.assertLess(time.monotonic(), deadline, f"{path.name} not reached")
+            time.sleep(0.02)
+
+    def test_late_supervisor_that_will_not_stop_keeps_the_outgoing_selection(self) -> None:
+        self.spawn_supervisor(self.previous)
+        real_stop, real_retire = rollout.stop_supervisors, rollout.retire_runtime_link
+        retired: list[Path] = []
+
+        def retire(link: Path, runtime: Path) -> None:
+            real_retire(link, runtime)
+            retired.append(runtime)
+
+        def stop(runtime: Path) -> str | None:
+            return real_stop(runtime) or (f"supervisors of {runtime} did not stop: [1]" if retired else None)
+
+        with mock.patch.object(rollout, "retire_runtime_link", retire), \
+             mock.patch.object(rollout, "stop_supervisors", stop), \
+             self.assertRaisesRegex(SystemExit, r"did not stop: \[1\]; previous.*kept; previous supervisor verified"):
+            self.roll_out()
+        self.assertEqual(retired, [self.previous])
+        self.assertEqual(self.link.resolve(), self.previous)
+        self.assertEqual(self.launcher.read_text(), "old writer\n")
+        self.assertNotIn(self.target, self.started())
 
     def test_watchdog_while_the_selection_changes_starts_no_version(self) -> None:
         """Neither at publication nor during the rollback of a failed start."""

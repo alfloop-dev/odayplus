@@ -12230,8 +12230,11 @@ def command_retarget_blocker(state: dict[str, Any], args: list[str]) -> None:
     Allowed when the current waiting_for is not a usable actor reference (a
     repair), or when the caller owns the blocker (a normal reassignment). This
     keeps the command from becoming a way to silently reassign someone else's
-    valid blocker. `--index N` selects a single blocker of that task by its
-    position in `blockers[]` when the task has several.
+    valid blocker. A wait on Human/Ops, Orchestrator or CodexCoordinator is
+    that actor's decision, so only that actor hands it over: whoever filed the
+    blocker can ask for coordination with another `blocker`, never by moving
+    the wait to someone who may settle it. `--index N` selects a single blocker
+    of that task by its position in `blockers[]` when the task has several.
     """
     positional = [arg for arg in args if not arg.startswith("--")]
     if len(positional) < 3:
@@ -12260,8 +12263,9 @@ def command_retarget_blocker(state: dict[str, Any], args: list[str]) -> None:
         previous = str(blocker.get("waiting_for") or "")
         if previous == new_actor:
             continue
-        repairable = actor_reference_problem(canonical_agent_name(previous)) is not None
-        if not repairable and blocker.get("owner") != actor:
+        holder = "Human/Ops" if previous.strip().casefold() in {"human", "ops"} else canonical_agent_name(previous)
+        repairable = actor_reference_problem(holder) is not None
+        if not repairable and actor != (holder if holder in NON_WORKER_ACTORS else blocker.get("owner")):
             # Already a real agent and not ours to reassign — leave it untouched.
             continue
         blocker["waiting_for"] = new_actor
@@ -12280,7 +12284,16 @@ def command_retarget_blocker(state: dict[str, Any], args: list[str]) -> None:
     task_repaired = False
     if task is not None:
         current = str(task.get("waiting_for") or "")
-        if current and actor_reference_problem(canonical_agent_name(current)) is not None:
+        # The card names the wait of its open blockers, so it moves with the last
+        # one that leaves; otherwise the new holder's answer could not release it.
+        open_waits = [
+            blocker for blocker in state.get("blockers", [])
+            if blocker.get("task_id") == task_id and blocker.get("status") != "resolved"
+        ]
+        wait_moved = any(
+            blocker in changed and blocker.get("original_waiting_for") == current for blocker in open_waits
+        ) and not any(blocker.get("waiting_for") == current for blocker in open_waits)
+        if current and (wait_moved or actor_reference_problem(canonical_agent_name(current)) is not None):
             task["waiting_for"] = new_actor
             task["last_update"] = timestamp
             task_repaired = True
@@ -12288,7 +12301,8 @@ def command_retarget_blocker(state: dict[str, Any], args: list[str]) -> None:
     if not changed and not task_repaired:
         print(
             f"No change for {task_id}: nothing to repair, and any valid blocker "
-            f"waiting_for belongs to another owner"
+            f"waiting_for belongs to another owner or to the actor it waits for. "
+            f"File a separate blocker to ask Orchestrator for coordination"
         )
         return
 

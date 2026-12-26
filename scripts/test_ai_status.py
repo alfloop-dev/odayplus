@@ -19816,6 +19816,85 @@ class IndependentObligationTransitionGuardTests(unittest.TestCase):
             ai_status.command_blocker(state, ["ODP-OBL-001", "Manual wait", "Human/Ops"])
         self.assertFalse(task["review_churn_decision_event"]["wait_retained_for_undecided"])
 
+    def test_only_the_awaited_decider_hands_its_wait_over(self) -> None:
+        """Asking for coordination leaves Human/Ops the authority; its own handover does not."""
+        task_id = "ODP-OBL-001"
+
+        def invoke(state: dict[str, Any], actor: str, command: Any, *args: str) -> None:
+            with (
+                mock.patch.dict(os.environ, {"AI_NAME": actor}, clear=False),
+                mock.patch.object(ai_status, "append_log"),
+                mock.patch("sys.stdout", new_callable=io.StringIO),
+            ):
+                command(state, [task_id, *args])
+
+        def decide(state: dict[str, Any], record: dict[str, Any]) -> None:
+            invoke(
+                state, "Orchestrator", ai_status.command_note, "Decision",
+                f"--event-id={record['event_id']}", f"--event-version={record['event_version']}",
+            )
+
+        def waiting_card(*waits: str) -> tuple[dict[str, Any], dict[str, Any]]:
+            state = self._base_state(task_overrides={"task_event_version": 0, "review_reopen_count": 0})
+            invoke(state, "Claude", ai_status.command_reopen, "Review finding", "--reason=review_finding")
+            decide(state, state["tasks"][0]["review_reopen_history"][0])
+            for wait in waits:
+                invoke(state, "Codex", ai_status.command_blocker, f"Wait on {wait}", wait)
+            return state, state["tasks"][0]
+
+        def held(state: dict[str, Any]) -> str | None:
+            return ai_status.task_review_gate_obligation_hold_reason(state["tasks"][0], state=state)
+
+        # Neither whoever filed the wait nor Orchestrator can make it Orchestrator's to settle.
+        for actor in ("Codex", "Claude", "Orchestrator"):
+            for spelling in ("Human/Ops", "human", "OPS"):
+                with self.subTest(coordination_asked_by=actor, spelling=spelling):
+                    state, task = waiting_card("Human/Ops", "Orchestrator")
+                    consent, engineering = state["blockers"]
+                    consent["waiting_for"] = spelling
+                    before = copy.deepcopy(consent)
+                    invoke(
+                        state, actor, ai_status.command_retarget_blocker, "Orchestrator", "Ask to triage", "--index=0"
+                    )
+                    decide(state, engineering)
+                    self.assertEqual(engineering["status"], "resolved")
+                    decide(state, consent)
+                    self.assertEqual(consent, before)
+                    self.assertEqual((task["status"], task["waiting_for"]), ("blocked", spelling))
+                    self.assertEqual(held(state), f"open blocker waiting for {spelling}")
+                    with self.assertRaisesRegex(SystemExit, "open blocker waiting for"):
+                        invoke(state, "Codex", ai_status.command_start, "Resume")
+
+        # Human/Ops answers and passes the same event on: it is decided once, and only then released.
+        state, task = waiting_card("Human/Ops")
+        (consent,) = state["blockers"]
+        event = (consent["event_id"], consent["event_version"])
+        invoke(state, "Human/Ops", ai_status.command_retarget_blocker, "Orchestrator", "Client consent received")
+        self.assertEqual((consent["event_id"], consent["event_version"]), event)
+        self.assertEqual((consent["original_waiting_for"], consent["retargeted_by"]), ("Human/Ops", "Human/Ops"))
+        self.assertEqual((task["status"], task["waiting_for"]), ("blocked", "Orchestrator"))
+        self.assertEqual(held(state), "open blocker waiting for Orchestrator")
+        decide(state, consent)
+        self.assertEqual((consent["status"], consent["resolved_by"]), ("resolved", "Orchestrator"))
+        self.assertEqual((task["status"], task.get("waiting_for"), held(state)), ("in_progress", None, None))
+
+        # Handing one of two waits over releases neither the other nor the card.
+        state, task = waiting_card("Human/Ops", "Human/Ops")
+        answered, unanswered = state["blockers"]
+        invoke(state, "Human/Ops", ai_status.command_retarget_blocker, "Orchestrator", "First answer", "--index=0")
+        self.assertEqual(task["waiting_for"], "Human/Ops")
+        decide(state, answered)
+        self.assertEqual((answered["status"], unanswered["status"]), ("resolved", "open"))
+        self.assertEqual((task["status"], task["waiting_for"]), ("blocked", "Human/Ops"))
+        self.assertEqual(held(state), "open blocker waiting for Human/Ops")
+
+        # An undecided Orchestrator wait cannot be turned into an ordinary worker wait either.
+        state, task = waiting_card("Orchestrator")
+        invoke(state, "Codex", ai_status.command_retarget_blocker, "Codex", "Take it back")
+        self.assertEqual(state["blockers"][0]["waiting_for"], "Orchestrator")
+        with self.assertRaisesRegex(SystemExit, "open blocker waiting for Orchestrator"):
+            invoke(state, "Codex", ai_status.command_start, "Resume")
+
     def test_build_orchestrator_decision_event_and_continuation_consume_settle(self) -> None:
         t1 = "2026-12-20T01:00:00Z"
         t2 = "2026-12-20T01:01:00Z"
