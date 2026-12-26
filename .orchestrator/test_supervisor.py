@@ -25189,6 +25189,54 @@ class GitHubBusReopenReasonTests(unittest.TestCase):
         self.assertIn("git show origin/dev:<path>", guide)
         self.assertIn("PANTHEON_STATUS_ROOT", guide)
 
+    def test_seeded_collaboration_guide_documents_cross_project_host_rule(self) -> None:
+        """Guide must point workers to AGENTS.md before sshing to other project hosts."""
+        guide = worker_workspace._generated_collaboration_guide({})
+        for token in (
+            "ssh",
+            "AGENTS.md",
+            "其他專案的主機",
+            "只能讀取",
+            "read-only",
+            "board",
+            "card",
+        ):
+            self.assertIn(token, guide)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_p = Path(tmpdir)
+            repo_root = tmp_p / "repo"
+            subprocess.run(["git", "init", str(repo_root)], capture_output=True, check=True)
+            subprocess.run(["git", "config", "user.name", "TestUser"], cwd=repo_root, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo_root, check=True)
+            (repo_root / "ai-status.json").write_text("{}", encoding="utf-8")
+            (repo_root / "README.md").write_text("hello\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo_root, check=True)
+            subprocess.run(["git", "commit", "-m", "initial"], cwd=repo_root, check=True)
+            subprocess.run(["git", "checkout", "-b", "dev"], cwd=repo_root, check=True)
+            wt_path = tmp_p / "wt"
+            subprocess.run(
+                ["git", "worktree", "add", "-b", "task/HOST-RULE-001", str(wt_path), "dev"],
+                cwd=repo_root,
+                capture_output=True,
+                check=True,
+            )
+
+            config = {"paths": {"status_file": str(repo_root / "ai-status.json")}}
+            request = supervisor.DeliveryRequest(
+                agent_id="codex",
+                provider="codex",
+                delivery_mode="codex",
+                message="wake",
+                task_id="HOST-RULE-001",
+                reason="owned_in_progress_dispatch",
+                context_files=["AI_COLLABORATION_GUIDE.md"],
+            )
+
+            materialized = supervisor.materialize_worker_context_files(config, request, wt_path)
+            self.assertIn("AI_COLLABORATION_GUIDE.md", materialized)
+            self.assertEqual((wt_path / "AI_COLLABORATION_GUIDE.md").read_text(encoding="utf-8"), guide)
+
     def test_run_ai_status_forwards_extra_args(self) -> None:
         recorded: dict[str, Any] = {}
 
