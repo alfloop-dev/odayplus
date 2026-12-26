@@ -65,6 +65,10 @@ HUMAN_ACTORS = frozenset({"human/ops", "human", "ops"})
 # fleet on 2026-11-06 and grows with the amount of work queued.
 LOADED_RUNTIME_PROOF_TIMEOUT_SECONDS = 300.0
 LOADED_RUNTIME_PROOF_POLL_SECONDS = 1.0
+START_IF_SELECTED = (
+    '[ "$(readlink -f -- "$1")" = "$2" ] || { echo "$1 no longer selects $2" >&2; exit 75; }; '
+    'exec bash "$1/scripts/run-supervisor-watchdog.sh" "${@:3}"'
+)
 
 
 def run(args: list[str], *, cwd: Path, check: bool = True) -> str:
@@ -94,15 +98,56 @@ def clean(repo: Path, *, frozen_paths: tuple[str, ...] = ()) -> bool:
     return not git(repo, "status", "--porcelain", "--untracked-files=no")
 
 
-def point_link(link: Path, target: Path) -> None:
+class SelectionLost(RuntimeError):
+    """Someone else selected a runtime since this rollout last read or wrote the link."""
+
+
+LinkIdentity = tuple[int, int, str]
+
+
+def link_identity(link: Path) -> LinkIdentity | None:
+    try:
+        entry = link.lstat()
+        return entry.st_ino, entry.st_mtime_ns, os.readlink(link)
+    except FileNotFoundError:
+        return None
+
+
+def point_link(link: Path, target: Path) -> LinkIdentity:
+    """Publish ``link`` where none is, in one step that never replaces one; return what was published."""
     temporary = link.with_name(f".{link.name}.next-{os.getpid()}")
     temporary.unlink(missing_ok=True)
     temporary.symlink_to(target)
-    os.replace(temporary, link)
+    try:
+        published = link_identity(temporary)
+        os.link(temporary, link, follow_symlinks=False)
+    except FileExistsError:
+        raise SelectionLost(f"{link} was selected by someone else before it could name {target}") from None
+    finally:
+        temporary.unlink()
+    assert published is not None
+    return published
 
 
-class SelectionLost(RuntimeError):
-    """Someone else selected a runtime since this rollout last read or wrote the link."""
+def take_link(link: Path, expected: LinkIdentity) -> None:
+    """Take ``link`` away if it is still ``expected``.
+
+    Comparing first and removing afterwards would remove whatever was selected in
+    between. So the link is moved aside, which is one step whatever it names, and
+    judged there. Someone else's goes back, unless yet another took its place.
+    """
+    aside = link.with_name(f".{link.name}.retired-{os.getpid()}")
+    try:
+        os.rename(link, aside)
+    except FileNotFoundError:
+        raise SelectionLost(f"{link} was taken away by someone else") from None
+    taken = link_identity(aside)
+    if taken != expected:
+        with contextlib.suppress(FileExistsError):
+            os.symlink(os.readlink(aside), link)
+    aside.unlink()
+    if taken != expected:
+        raise SelectionLost(f"{link} was changed by someone else while it was being retired")
 
 
 class SelectionClaim:
@@ -113,22 +158,18 @@ class SelectionClaim:
     moment; the selection is then theirs. Nothing decided on the earlier one may
     be carried out any more: not the stop, not the switch and not the recovery.
     The link itself is compared, not only the runtime it names, so selecting the
-    same runtime again counts as a new selection.
+    same runtime again counts as a new selection. ``require`` only tells early;
+    what keeps a selection made after it is that no change here can hit one.
     """
 
     def __init__(self, link: Path) -> None:
         self.link = link
-        self.seen = self._read()
-
-    def _read(self) -> tuple[int, int, str] | None:
-        try:
-            entry = self.link.lstat()
-            return entry.st_ino, entry.st_mtime_ns, os.readlink(self.link)
-        except FileNotFoundError:
-            return None
+        self.seen = link_identity(link)
+        # The runtime this rollout last made reachable itself.
+        self.published: Path | None = None
 
     def require(self) -> None:
-        found = self._read()
+        found = link_identity(self.link)
         if found != self.seen:
             raise SelectionLost(
                 f"{self.link} was changed by someone else: this rollout left it at "
@@ -137,13 +178,13 @@ class SelectionClaim:
 
     def select(self, runtime: Path | None) -> None:
         self.require()
-        if runtime is None:
-            self.link.unlink(missing_ok=True)
-        else:
-            point_link(self.link, runtime)
-        self.seen = self._read()
-        if (self.seen[2] if self.seen else None) != (str(runtime) if runtime else None):
-            raise SelectionLost(f"{self.link} was changed by someone else while it was being replaced")
+        if self.seen is not None and (runtime is None or self.seen[2] != str(runtime)):
+            take_link(self.link, self.seen)
+            self.seen = None
+        if runtime is not None:
+            if self.seen is None:
+                self.seen = point_link(self.link, runtime)
+            self.published = runtime
 
 
 @dataclass(frozen=True)
@@ -460,11 +501,19 @@ def wait_for_loaded_runtime(context: WatchdogContext, runtime: Path, code_sha: s
 
 
 def run_watchdog_and_prove(context: WatchdogContext, runtime: Path, code_sha: str) -> str | None:
-    """Run the one process manager from the stable link; None once ``runtime`` is proven."""
+    """Run the one process manager from the stable link; None once ``runtime`` is proven.
+
+    Through the link only the selected version can start, and the shell that
+    starts it first checks that this is still ``runtime``.
+    """
     result = subprocess.run(
         [
             "bash",
-            str(context.runtime_link / "scripts" / "run-supervisor-watchdog.sh"),
+            "-c",
+            START_IF_SELECTED,
+            "bash",
+            str(context.runtime_link),
+            str(runtime),
             "--config",
             str(context.config_file),
             "--restart",
@@ -799,6 +848,26 @@ def restart_with_watchdog(context: WatchdogContext, target: Path, target_sha: st
         return f"restart raised {type(exc).__name__}: {exc}"
 
 
+def withdraw_runtime(claim: SelectionClaim) -> str:
+    """Stop the version this rollout had published once someone else selected another one.
+
+    Whoever did may have read the link before this rollout changed it, and then
+    neither knows nor stops that version, whose supervisor keeps the singleton.
+    """
+    runtime = claim.published
+    if runtime is None or claim.link.resolve() == runtime:
+        return ""
+    try:
+        failure = stop_supervisors(runtime)
+        if failure is None:
+            # A watchdog run started while it was selected can still start it once more.
+            wait_for_one_shot_exit(runtime)
+            failure = stop_supervisors(runtime)
+    except Exception as exc:
+        failure = f"{type(exc).__name__}: {exc}"
+    return f"; {runtime.name} NOT confirmed stopped: {failure}" if failure else f"; {runtime.name} was stopped again"
+
+
 def recover_previous_runtime(context: WatchdogContext, previous_runtime: Path | None) -> str:
     """Start and report what actually serves after the selection was restored."""
     if previous_runtime is None:
@@ -986,7 +1055,17 @@ def roll_out(args: argparse.Namespace) -> int:
         def stop_service(runtime: Path | None) -> str | None:
             # The service unit is the process manager; a supervisor of the
             # runtime started beside it would still hold the singleton.
-            return systemctl("stop") or (stop_supervisors(runtime) if runtime is not None else None)
+            failure = systemctl("stop")
+            try:
+                claim.require()
+            except SelectionLost:
+                # The unit is one for all versions, so this may have stopped what
+                # was just started for the new selection. Starting it is a no-op
+                # if not, and only ever starts what is selected.
+                if claim.link.is_symlink():
+                    systemctl("start")
+                raise
+            return failure or (stop_supervisors(runtime) if runtime is not None else None)
 
         def stop_previous() -> str | None:
             return stop_service(previous)
@@ -1001,14 +1080,20 @@ def roll_out(args: argparse.Namespace) -> int:
             failure = systemctl("start")
             return f"previous service NOT started: {failure}" if failure else "previous service started"
 
+    launcher_rewound = False
+
     def restore_selection() -> None:
+        nonlocal launcher_rewound
         claim.select(previous)
+        launcher_rewound = True
         restore_file(launcher, launcher_before)
 
     def select_target() -> None:
         # Install the stable entry point before changing the runtime symlink so
         # every status writer follows the same code plane.
+        nonlocal launcher_rewound
         claim.require()
+        launcher_rewound = False
         replace_file(launcher, status_launcher(link), 0o755)
         claim.select(target)
 
@@ -1028,8 +1113,10 @@ def roll_out(args: argparse.Namespace) -> int:
         except Exception as exc:
             failure = f"switch raised {type(exc).__name__}: {exc}"
             claim.require()
+            recovered = start_previous()
+            claim.require()
             raise SystemExit(
-                f"supervisor switch failed: {failure}; previous runtime and status launcher kept; {start_previous()}"
+                f"supervisor switch failed: {failure}; previous runtime and status launcher kept; {recovered}"
             ) from exc
 
         claim.require()
@@ -1055,14 +1142,20 @@ def roll_out(args: argparse.Namespace) -> int:
                 f"{type(exc).__name__}: {exc}"
             ) from exc
         claim.require()
+        recovered = start_previous()
+        claim.require()
         raise SystemExit(
-            f"supervisor restart failed: {failure}; restored previous runtime and status launcher; {start_previous()}"
+            f"supervisor restart failed: {failure}; restored previous runtime and status launcher; {recovered}"
         )
     except SelectionLost as exc:
         # Whoever selected a runtime meanwhile also starts it; the one this
         # rollout replaced is as outdated by now as the one it wanted.
+        withdrawn = withdraw_runtime(claim) if watchdog_context is not None else ""
+        if launcher_rewound and link.is_symlink() and snapshot_file(launcher) == launcher_before:
+            # Every selection is served by the stable entry point, not by the one from before it.
+            replace_file(launcher, status_launcher(link), 0o755)
         raise SystemExit(
-            f"supervisor rollout abandoned: {exc}; that selection was left as it is and nothing was started for it"
+            f"supervisor rollout abandoned: {exc}; that selection was left as it is{withdrawn}"
             + (f"; before that: {failure}" if failure else "")
         ) from exc
 

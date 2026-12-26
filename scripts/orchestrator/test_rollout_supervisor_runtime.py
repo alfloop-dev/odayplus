@@ -67,6 +67,13 @@ def same_repository(source: Path, target: Path) -> bool:
     return True
 
 
+def replace_link(link: Path, runtime: Path) -> None:
+    """Select ``runtime`` whatever is selected, as an operator or an older rollout does."""
+    temporary = link.with_name("elsewhere")
+    temporary.symlink_to(runtime)
+    os.replace(temporary, link)
+
+
 def rollout_args(source: Path, parent: Path, link: Path, status_root: Path) -> list[str]:
     return [
         "--source-root",
@@ -345,7 +352,11 @@ class WatchdogRolloutTests(WatchdogRolloutHarness):
             [
                 [
                     "bash",
-                    str(self.link / "scripts" / "run-supervisor-watchdog.sh"),
+                    "-c",
+                    rollout.START_IF_SELECTED,
+                    "bash",
+                    str(self.link),
+                    str(self.target),
                     "--config",
                     str(self.config_file),
                     "--restart",
@@ -985,7 +996,7 @@ class HumanRecordPreflightTests(WatchdogRolloutHarness):
             with self.subTest(stage=stage, old_version=old_version, outcome=outcome):
                 if self.link.resolve() != self.previous:
                     rollout.stop_supervisors(self.target)
-                    rollout.point_link(self.link, self.previous)
+                    replace_link(self.link, self.previous)
                 self.write_board(human_card(), [])
                 if not rollout.common.iter_supervisor_pids(self.previous):
                     self.spawn_supervisor(self.previous)
@@ -1223,9 +1234,9 @@ class SwitchOrderRolloutTests(SwitchOrderHarness):
         real_point = rollout.point_link
         exits: list[int | None] = []
 
-        def point(link: Path, target: Path) -> None:
+        def point(link: Path, target: Path) -> object:
             exits.append(watchdog.poll())
-            real_point(link, target)
+            return real_point(link, target)
 
         with mock.patch.object(rollout, "point_link", point):
             self.assertEqual(self.roll_out(), 0)
@@ -1337,7 +1348,7 @@ class SwitchOrderRolloutTests(SwitchOrderHarness):
             with self.subTest(direction):
                 if self.link.resolve() != self.previous:
                     rollout.stop_supervisors(self.target)
-                    rollout.point_link(self.link, self.previous)
+                    replace_link(self.link, self.previous)
                 if not rollout.common.iter_supervisor_pids(self.previous):
                     self.spawn_supervisor(self.previous)
                 crons = [self.pause_cron_after_cd()] if direction == "switch" else []
@@ -1372,10 +1383,10 @@ class SwitchOrderRolloutTests(SwitchOrderHarness):
                 def point(
                     link: Path, runtime: Path, *, crons=crons, selected=selected, at_publication=at_publication,
                     real_point=real_point, retiring=retiring, outgoing=outgoing,
-                ) -> None:
+                ) -> object:
                     if runtime == selected and retiring[-1:] == [outgoing]:
                         at_publication.append((crons[0].poll(), len(watchdog_starts())))
-                    real_point(link, runtime)
+                    return real_point(link, runtime)
 
                 clock = SimpleNamespace(monotonic=time.monotonic, sleep=wait)
                 with mock.patch.object(rollout, "time", clock), \
@@ -1565,7 +1576,7 @@ class SwitchOrderRolloutTests(SwitchOrderHarness):
             with self.subTest(direction):
                 if self.link.resolve() != self.previous:
                     rollout.stop_supervisors(self.target)
-                    rollout.point_link(self.link, self.previous)
+                    replace_link(self.link, self.previous)
                 if not rollout.common.iter_supervisor_pids(self.previous):
                     self.spawn_supervisor(self.previous)
                 decided, go_on, before_lock = (self.root / f"{direction}-{name}" for name in ("decided", "go-on", "child"))
@@ -1611,11 +1622,11 @@ class SwitchOrderRolloutTests(SwitchOrderHarness):
                 def point(
                     link: Path, runtime: Path, *,
                     outgoing=outgoing, selected=selected, late=late, at_publication=at_publication,
-                ) -> None:
+                ) -> object:
                     if runtime == selected and late:
                         decision = json.loads(late[0].communicate(timeout=20)[0])
                         at_publication.append((decision, rollout.common.iter_supervisor_pids(outgoing)))
-                    real_point(link, runtime)
+                    return real_point(link, runtime)
 
                 def restart(*args: object, direction=direction) -> str | None:
                     failure = real_restart(*args)
@@ -1688,11 +1699,12 @@ class SwitchOrderRolloutTests(SwitchOrderHarness):
         real_point = rollout.point_link
         decisions: list[dict[str, object]] = []
 
-        def point_then_watchdog(link: Path, target: Path) -> None:
-            real_point(link, target)
+        def point_then_watchdog(link: Path, target: Path) -> object:
+            published = real_point(link, target)
             decisions.append(self.fire_watchdog())
             self.assertEqual(rollout.common.iter_supervisor_pids(self.previous), [])
             self.assertEqual(rollout.common.iter_supervisor_pids(self.target), [])
+            return published
 
         self.spawn_supervisor(self.previous)
         real_restart = rollout.restart_with_watchdog
@@ -1719,18 +1731,20 @@ class ConcurrentSelectionRolloutTests(SwitchOrderHarness):
         super().setUp()
         self.write_config(max_restarts_per_window=100, max_restarts_per_hour=100)
 
-    def select_elsewhere(self, runtime: Path, *, starts: bool = True) -> Callable[[], None]:
+    def select_elsewhere(
+        self, runtime: Path, *, starts: bool = True, stops: bool = True, moved: bool = False,
+    ) -> Callable[[], None]:
         """Select ``runtime`` as a rollout without the turn lock does, and return the check that it was left alone.
 
         That is every version up to this one: it stops what is selected,
         replaces the launcher and the link, and has a watchdog start the rest.
+        Without ``stops`` it had read the link earlier and does not know what is
+        selected now. ``moved`` allows for the link having been put back.
         """
-        if self.link.is_symlink():
+        if stops and self.link.is_symlink():
             self.assertIsNone(rollout.stop_supervisors(self.link.resolve()))
         self.launcher.write_text(f"writer of {runtime.name}\n")
-        temporary = self.link.with_name("elsewhere")
-        temporary.symlink_to(runtime)
-        os.replace(temporary, self.link)
+        replace_link(self.link, runtime)
         processes = [self.spawn_supervisor(runtime)] if starts else []
         # A scheduled run of the new selection is still busy, as in review round 48.
         busy = self.root / f"busy-{runtime.name}" / "supervisor_watchdog.py"
@@ -1743,7 +1757,7 @@ class ConcurrentSelectionRolloutTests(SwitchOrderHarness):
         def state() -> tuple[object, ...]:
             entry = self.link.lstat()
             return (
-                (entry.st_ino, entry.st_mtime_ns, os.readlink(self.link)),
+                (None if moved else (entry.st_ino, entry.st_mtime_ns), os.readlink(self.link)),
                 self.launcher.read_bytes(), self.launcher.stat().st_mtime_ns,
                 self.started(), self.metric_count(), [process.poll() for process in processes],
             )
@@ -1836,6 +1850,128 @@ class ConcurrentSelectionRolloutTests(SwitchOrderHarness):
                 self.assertNotIn("previous supervisor", message)
                 assert_left_alone()
 
+    def test_selection_made_between_the_last_check_and_the_change_is_kept(self) -> None:
+        """Round 49: an older rollout, which takes no lock, published C right before A was unlinked."""
+        for case, call, nth, elsewhere in (
+            ("retiring", "rename", 1, self.other),
+            ("retiring, the same version again", "rename", 1, self.previous),
+            ("publishing", "link", 1, self.other),
+            ("publishing, the same version", "link", 1, self.target),
+            ("retiring in the rollback", "rename", 2, self.other),
+            ("publishing in the rollback", "link", 2, self.other),
+        ):
+            with self.subTest(case):
+                self.start_from(self.previous)
+                started = self.started()
+                real = getattr(os, call)
+                changes: list[object] = []
+                checks: list[Callable[[], None]] = []
+
+                def at_the_change(
+                    *args: object, case=case, call=call, nth=nth, elsewhere=elsewhere, real=real,
+                    changes=changes, checks=checks, **kwargs: object,
+                ) -> object:
+                    if self.link in args:
+                        changes.append(args)
+                        if len(changes) == nth:
+                            # The rollout holds the singleton lock, so nothing can be started yet.
+                            checks.append(self.select_elsewhere(elsewhere, starts=False, moved=call == "rename"))
+                    return real(*args, **kwargs)
+
+                with mock.patch.object(rollout, "restart_with_watchdog", return_value="injected start failure"), \
+                     mock.patch.object(os, call, at_the_change), self.assertRaises(SystemExit) as caught:
+                    self.roll_out()
+                message = str(caught.exception)
+                self.assertIn("supervisor rollout abandoned", message)
+                self.assertNotIn("previous supervisor", message)
+                self.assertEqual("injected start failure" in message, nth == 2)
+                self.assertEqual(self.started(), started)
+                checks[0]()
+                self.assertEqual([entry.name for entry in self.link.parent.glob(f".{self.link.name}.*")], [])
+
+    def test_version_started_by_this_rollout_does_not_outlive_its_selection(self) -> None:
+        """An older rollout that had read A stops only A, so B, or A once restored, would keep the singleton."""
+        for case, name, failure, started in (
+            ("after the start", "restart_with_watchdog", None, self.target),
+            ("after a failed start", "restart_with_watchdog", "injected failure after start", self.target),
+            ("after the recovery", "recover_previous_runtime", None, self.previous),
+        ):
+            with self.subTest(case):
+                self.start_from(self.previous)
+                recovering = name == "recover_previous_runtime"
+                real_restart = rollout.restart_with_watchdog
+
+                def fails(*args: object, real_restart=real_restart) -> str:
+                    self.assertIsNone(real_restart(*args))
+                    return "injected failure after start"
+
+                def select(started=started) -> Callable[[], None]:
+                    self.assertEqual(len(rollout.common.iter_supervisor_pids(started)), 1)
+                    return self.select_elsewhere(self.other, starts=False, stops=False)
+
+                failing = mock.patch.object(rollout, "restart_with_watchdog", fails)
+                with failing if recovering else contextlib.nullcontext():
+                    message, assert_left_alone = self.roll_out_while(name, select, result=failure)
+                self.assertIn("supervisor rollout abandoned", message)
+                self.assertIn(f"{started.name} was stopped again", message)
+                assert_left_alone()
+
+    def test_start_is_refused_once_something_else_is_selected(self) -> None:
+        """The selection changes after the last check of the rollout and before its watchdog runs."""
+        self.start_from(self.previous)
+        real_run = subprocess.run
+        checks: list[Callable[[], None]] = []
+
+        def select_then_run(args: list[str], **kwargs: object) -> object:
+            if not checks and rollout.START_IF_SELECTED in args:
+                checks.append(self.select_elsewhere(self.other, starts=False))
+            return real_run(args, **kwargs)
+
+        with mock.patch.object(rollout.subprocess, "run", select_then_run), \
+             self.assertRaisesRegex(SystemExit, "supervisor rollout abandoned.*watchdog exited 75"):
+            self.roll_out()
+        checks[0]()
+
+    def test_selection_made_after_the_rollback_keeps_the_stable_launcher(self) -> None:
+        """An older rollout replaces the launcher first; the rollback may come before its link follows."""
+        self.start_from(self.previous)
+        real_recover = rollout.recover_previous_runtime
+
+        def recover_then_link(*args: object) -> str:
+            self.assertEqual(self.launcher.read_text(), "old writer\n")
+            recovered = real_recover(*args)
+            replace_link(self.link, self.other)
+            return recovered
+
+        with mock.patch.object(rollout, "restart_with_watchdog", return_value="injected start failure"), \
+             mock.patch.object(rollout, "recover_previous_runtime", recover_then_link), \
+             self.assertRaisesRegex(SystemExit, "supervisor rollout abandoned"):
+            self.roll_out()
+        self.assertEqual(self.link.resolve(), self.other)
+        self.assertEqual(self.launcher.read_bytes(), rollout.status_launcher(self.link))
+        self.assertEqual(rollout.common.iter_supervisor_pids(self.previous), [])
+
+    def test_service_stopped_for_a_selection_made_meanwhile_is_started_again(self) -> None:
+        """The unit is one for all versions: a stop can hit the start another rollout just made."""
+        for nth, before in ((1, []), (2, ["stop"]), (3, ["stop", "stop", "start"])):
+            with self.subTest(stop=nth):
+                self.start_from(self.previous)
+                # The stand-in service has no process that could keep the singleton lock for a moment.
+                self.stop_everything()
+                actions: list[str] = []
+
+                def service(args: list[str], *, nth=nth, actions=actions, **_kwargs: object) -> SimpleNamespace:
+                    if args[2] == "stop" and actions.count("stop") == nth - 1:
+                        replace_link(self.link, self.other)
+                    actions.append(args[2])
+                    return SimpleNamespace(returncode=int(actions == ["stop", "stop", "start"]))
+
+                with mock.patch.object(rollout.subprocess, "run", service), \
+                     self.assertRaisesRegex(SystemExit, "supervisor rollout abandoned"):
+                    rollout.main(rollout_args(self.source, self.parent, self.link, self.status_root))
+                self.assertEqual(actions, [*before, "stop", "start"])
+                self.assertEqual(self.link.resolve(), self.other)
+
     def test_link_that_is_only_away_is_not_a_first_installation(self) -> None:
         """Another switch had retired the link when it was read, and publishes during the wait for the lock."""
         self.start_from(None)
@@ -1912,7 +2048,7 @@ class ConcurrentSelectionRolloutTests(SwitchOrderHarness):
                 taken_over: list[tuple[bytes, list[str]]] = []
 
                 def take_over(taken_over=taken_over) -> None:
-                    rollout.point_link(self.link, self.other)
+                    replace_link(self.link, self.other)
                     taken_over.append((self.launcher.read_bytes(), list(actions)))
 
                 def snapshot(path: Path, *, stage=stage, take_over=take_over) -> rollout.FileSnapshot:
