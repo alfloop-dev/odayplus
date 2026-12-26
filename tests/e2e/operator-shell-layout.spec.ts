@@ -1292,6 +1292,286 @@ async function expectNonFixtureErrorGateHeadings(page: Page, testInfo: TestInfo)
   });
 }
 
+type GanttToggleButtonMetric = {
+  testId: "view-toggle-gantt" | "view-toggle-table";
+  ariaPressed: string | null;
+  color: string;
+  background: string;
+  effectiveBackground: string;
+  contrast: number;
+};
+
+type GanttToggleTransitionSample = {
+  ms: number;
+  gantt: GanttToggleButtonMetric;
+  table: GanttToggleButtonMetric;
+};
+
+async function measureGanttViewToggleState(page: Page): Promise<{
+  gantt: GanttToggleButtonMetric;
+  table: GanttToggleButtonMetric;
+  animationCount: number;
+  animationNames: string[];
+}> {
+  return page.evaluate(() => {
+    const parseRgba = (raw: string): [number, number, number, number] => {
+      const nums = raw.match(/[\d.]+/g);
+      if (!nums || nums.length < 3) throw new Error(`unexpected color ${raw}`);
+      return [
+        Number(nums[0]),
+        Number(nums[1]),
+        Number(nums[2]),
+        nums.length >= 4 ? Number(nums[3]) : 1,
+      ];
+    };
+    const composite = (
+      fg: [number, number, number, number],
+      bg: [number, number, number],
+    ): [number, number, number] => [
+      Math.round(fg[0] * fg[3] + bg[0] * (1 - fg[3])),
+      Math.round(fg[1] * fg[3] + bg[1] * (1 - fg[3])),
+      Math.round(fg[2] * fg[3] + bg[2] * (1 - fg[3])),
+    ];
+    const resolveEffectiveBg = (el: HTMLElement): [number, number, number] => {
+      const layers: Array<[number, number, number, number]> = [];
+      let cur: HTMLElement | null = el;
+      while (cur) {
+        const bg = parseRgba(getComputedStyle(cur).backgroundColor);
+        if (bg[3] > 0) {
+          layers.push(bg);
+          if (bg[3] >= 1) break;
+        }
+        cur = cur.parentElement;
+      }
+      let base: [number, number, number] = [255, 255, 255];
+      for (let i = layers.length - 1; i >= 0; i -= 1) {
+        base = composite(layers[i], base);
+      }
+      return base;
+    };
+    const lum = (rgb: [number, number, number]) => {
+      const [r, g, b] = rgb.map((ch) => {
+        const v = ch / 255;
+        return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+      });
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+    const cr = (c1: [number, number, number], c2: [number, number, number]) => {
+      const [light, dark] = [lum(c1), lum(c2)].sort((a, b) => b - a);
+      return Math.round(((light + 0.05) / (dark + 0.05)) * 100) / 100;
+    };
+    const readButton = (testId: "view-toggle-gantt" | "view-toggle-table"): GanttToggleButtonMetric => {
+      const el = document.querySelector<HTMLElement>(`[data-testid="${testId}"]`);
+      if (!el) throw new Error(`missing [data-testid="${testId}"]`);
+      const style = getComputedStyle(el);
+      const effectiveBg = resolveEffectiveBg(el);
+      const effectiveFg = composite(parseRgba(style.color), effectiveBg);
+      return {
+        testId,
+        ariaPressed: el.getAttribute("aria-pressed"),
+        color: style.color,
+        background: style.backgroundColor,
+        effectiveBackground: `rgb(${effectiveBg[0]}, ${effectiveBg[1]}, ${effectiveBg[2]})`,
+        contrast: cr(effectiveFg, effectiveBg),
+      };
+    };
+    const group = document.querySelector(
+      '[data-testid="netplan-gantt-chart"] [role="group"][aria-label="檢視模式切換"]',
+    );
+    const animations = group ? group.getAnimations({ subtree: true }) : [];
+    return {
+      gantt: readButton("view-toggle-gantt"),
+      table: readButton("view-toggle-table"),
+      animationCount: animations.length,
+      animationNames: animations.map((anim) =>
+        "transitionProperty" in anim
+          ? String((anim as CSSTransition).transitionProperty)
+          : String((anim as CSSAnimation).animationName ?? anim.id ?? "animation"),
+      ),
+    };
+  });
+}
+
+async function assertGanttViewToggleTransitionFree(
+  page: Page,
+  target: "gantt" | "table",
+  trigger: "click" | { keyboard: "Enter" | "Space" },
+  label: string,
+): Promise<{
+  target: "gantt" | "table";
+  trigger: string;
+  animationCount: number;
+  animationNames: string[];
+  gantt: GanttToggleButtonMetric;
+  table: GanttToggleButtonMetric;
+  midTransitionSamples: GanttToggleTransitionSample[];
+}> {
+  const other = target === "table" ? "gantt" : "table";
+  const targetBtn = page.getByTestId(`view-toggle-${target}`);
+  const otherBtn = page.getByTestId(`view-toggle-${other}`);
+  const expectedContainer =
+    target === "table" ? "gantt-equivalent-table" : "gantt-view-container";
+
+  if (trigger === "click") {
+    await targetBtn.click();
+  } else {
+    await targetBtn.focus();
+    await page.keyboard.press(trigger.keyboard);
+  }
+
+  await expect(targetBtn, `${label}: ${target} aria-pressed`).toHaveAttribute("aria-pressed", "true");
+  await expect(otherBtn, `${label}: ${other} aria-pressed`).toHaveAttribute("aria-pressed", "false");
+
+  // Sample immediately with zero transition wait. If any CSS transition or
+  // animation starts on the toggle group, pause it and scrub through the
+  // full 0..150ms curve (and run axe color-contrast at 40ms) so a mid-frame
+  // contrast regression fails deterministically instead of hiding behind settling.
+  const midProbe = await page.evaluate(() => {
+    const parseRgba = (raw: string): [number, number, number, number] => {
+      const nums = raw.match(/[\d.]+/g);
+      if (!nums || nums.length < 3) throw new Error(`unexpected color ${raw}`);
+      return [
+        Number(nums[0]),
+        Number(nums[1]),
+        Number(nums[2]),
+        nums.length >= 4 ? Number(nums[3]) : 1,
+      ];
+    };
+    const composite = (
+      fg: [number, number, number, number],
+      bg: [number, number, number],
+    ): [number, number, number] => [
+      Math.round(fg[0] * fg[3] + bg[0] * (1 - fg[3])),
+      Math.round(fg[1] * fg[3] + bg[1] * (1 - fg[3])),
+      Math.round(fg[2] * fg[3] + bg[2] * (1 - fg[3])),
+    ];
+    const resolveEffectiveBg = (el: HTMLElement): [number, number, number] => {
+      const layers: Array<[number, number, number, number]> = [];
+      let cur: HTMLElement | null = el;
+      while (cur) {
+        const bg = parseRgba(getComputedStyle(cur).backgroundColor);
+        if (bg[3] > 0) {
+          layers.push(bg);
+          if (bg[3] >= 1) break;
+        }
+        cur = cur.parentElement;
+      }
+      let base: [number, number, number] = [255, 255, 255];
+      for (let i = layers.length - 1; i >= 0; i -= 1) {
+        base = composite(layers[i], base);
+      }
+      return base;
+    };
+    const lum = (rgb: [number, number, number]) => {
+      const [r, g, b] = rgb.map((ch) => {
+        const v = ch / 255;
+        return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+      });
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+    const cr = (c1: [number, number, number], c2: [number, number, number]) => {
+      const [light, dark] = [lum(c1), lum(c2)].sort((a, b) => b - a);
+      return Math.round(((light + 0.05) / (dark + 0.05)) * 100) / 100;
+    };
+    const readButton = (testId: "view-toggle-gantt" | "view-toggle-table"): GanttToggleButtonMetric => {
+      const el = document.querySelector<HTMLElement>(`[data-testid="${testId}"]`);
+      if (!el) throw new Error(`missing [data-testid="${testId}"]`);
+      const style = getComputedStyle(el);
+      const effectiveBg = resolveEffectiveBg(el);
+      const effectiveFg = composite(parseRgba(style.color), effectiveBg);
+      return {
+        testId,
+        ariaPressed: el.getAttribute("aria-pressed"),
+        color: style.color,
+        background: style.backgroundColor,
+        effectiveBackground: `rgb(${effectiveBg[0]}, ${effectiveBg[1]}, ${effectiveBg[2]})`,
+        contrast: cr(effectiveFg, effectiveBg),
+      };
+    };
+    const group = document.querySelector(
+      '[data-testid="netplan-gantt-chart"] [role="group"][aria-label="檢視模式切換"]',
+    );
+    const animations = group ? group.getAnimations({ subtree: true }) : [];
+    const animationNames = animations.map((anim) =>
+      "transitionProperty" in anim
+        ? String((anim as CSSTransition).transitionProperty)
+        : String((anim as CSSAnimation).animationName ?? anim.id ?? "animation"),
+    );
+    const samples: GanttToggleTransitionSample[] = [];
+    if (animations.length > 0) {
+      for (const anim of animations) anim.pause();
+      for (const ms of [0, 20, 40, 60, 90, 120, 150]) {
+        for (const anim of animations) anim.currentTime = ms;
+        samples.push({
+          ms,
+          gantt: readButton("view-toggle-gantt"),
+          table: readButton("view-toggle-table"),
+        });
+      }
+      for (const anim of animations) anim.currentTime = 40;
+    }
+    return {
+      animationCount: animations.length,
+      animationNames,
+      samples,
+      gantt: readButton("view-toggle-gantt"),
+      table: readButton("view-toggle-table"),
+    };
+  });
+
+  if (midProbe.animationCount > 0) {
+    try {
+      const midFrameAxe = await new AxeBuilder({ page })
+        .include('[data-testid="netplan-gantt-chart"]')
+        .withRules(["color-contrast"])
+        .analyze();
+      expect(
+        midFrameAxe.violations.map((rule) => [rule.id, rule.nodes.map((node) => node.target)]),
+        `${label}: mid-transition (40ms) color-contrast`,
+      ).toEqual([]);
+    } finally {
+      await page.evaluate(() => {
+        const group = document.querySelector(
+          '[data-testid="netplan-gantt-chart"] [role="group"][aria-label="檢視模式切換"]',
+        );
+        for (const anim of group?.getAnimations({ subtree: true }) ?? []) {
+          anim.finish();
+        }
+      });
+    }
+  }
+
+  expect(
+    midProbe.animationCount,
+    `${label}: toggle buttons must not animate (${midProbe.animationNames.join(", ")})`,
+  ).toBe(0);
+  for (const sample of midProbe.samples) {
+    expect(sample.gantt.contrast, `${label}: gantt contrast at ${sample.ms}ms`).toBeGreaterThanOrEqual(4.5);
+    expect(sample.table.contrast, `${label}: table contrast at ${sample.ms}ms`).toBeGreaterThanOrEqual(4.5);
+  }
+  expect(midProbe.gantt.contrast, `${label}: gantt contrast`).toBeGreaterThanOrEqual(4.5);
+  expect(midProbe.table.contrast, `${label}: table contrast`).toBeGreaterThanOrEqual(4.5);
+  await expect(page.getByTestId(expectedContainer), `${label}: ${expectedContainer} visible`).toBeVisible();
+
+  const immediateAxe = await new AxeBuilder({ page })
+    .include('[data-testid="netplan-gantt-chart"]')
+    .analyze();
+  expect(
+    immediateAxe.violations.map((rule) => [rule.id, rule.nodes.map((node) => node.target)]),
+    `${label}: immediate full axe`,
+  ).toEqual([]);
+
+  return {
+    target,
+    trigger: trigger === "click" ? "click" : `keyboard:${trigger.keyboard}`,
+    animationCount: midProbe.animationCount,
+    animationNames: midProbe.animationNames,
+    gantt: midProbe.gantt,
+    table: midProbe.table,
+    midTransitionSamples: midProbe.samples,
+  };
+}
+
 async function expectGanttContrastAndAriaStructure(page: Page, testInfo: TestInfo) {
   const allConstraintClasses = [
     "CAPITAL",
@@ -1460,32 +1740,15 @@ async function expectGanttContrastAndAriaStructure(page: Page, testInfo: TestInf
     };
   };
 
-  const waitForGanttTransitions = async () => {
-    await page.mouse.move(0, 0);
-    await page.evaluate(async () => {
-      const root = document.querySelector('[data-testid="netplan-gantt-chart"]');
-      if (!root) return;
-      await new Promise<void>((resolve) =>
-        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
-      );
-      await Promise.all(
-        root
-          .getAnimations({ subtree: true })
-          .map((animation) => animation.finished.catch(() => undefined)),
-      );
-      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-    });
-  };
-
   try {
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.evaluate(() => sessionStorage.setItem("oday.operator.role", "expansion-manager"));
     await page.goto("/operator?ws=network&tab=rebalance");
     await expect(page.getByTestId("netplan-gantt-chart")).toBeVisible({ timeout: 30_000 });
     await expect(page.getByTestId("gantt-unmodelled-classes")).toContainText("無未建模限制 (全部已建模)");
-    await waitForGanttTransitions();
+    await page.mouse.move(0, 0);
 
-    // 1. Empty-actions .emptyClassText contrast
+    // 1. Empty-actions .emptyClassText contrast and immediate toggle button contrast
     const emptyContrastAxe = await new AxeBuilder({ page })
       .include('[data-testid="netplan-gantt-chart"]')
       .withRules(["color-contrast"])
@@ -1497,10 +1760,17 @@ async function expectGanttContrastAndAriaStructure(page: Page, testInfo: TestInf
     const emptyMetric = await page.evaluate(measureContrastHelper);
     expect(emptyMetric.contrastOnWhite, "gantt .emptyClassText contrast on #ffffff").toBeGreaterThanOrEqual(4.5);
 
+    const initialToggle1440 = await measureGanttViewToggleState(page);
+    expect(initialToggle1440.gantt.ariaPressed).toBe("true");
+    expect(initialToggle1440.table.ariaPressed).toBe("false");
+    expect(initialToggle1440.animationCount, "initial 1440px toggle animations").toBe(0);
+    expect(initialToggle1440.gantt.contrast, "initial 1440px gantt toggle contrast").toBeGreaterThanOrEqual(4.5);
+    expect(initialToggle1440.table.contrast, "initial 1440px table toggle contrast").toBeGreaterThanOrEqual(4.5);
+
     // 2. Switch to non-empty 6-action scenario
     await page.getByTestId("rebalance-scenario-SCENARIO-FULL-ACTIONS").click();
     await expect(page.locator('[data-testid^="gantt-bar-"]')).toHaveCount(6, { timeout: 15_000 });
-    await waitForGanttTransitions();
+    await page.mouse.move(0, 0);
 
     const ariaStructure = await page.evaluate(() => {
       const root = document.querySelector('[data-testid="netplan-gantt-chart"]')!;
@@ -1578,24 +1848,27 @@ async function expectGanttContrastAndAriaStructure(page: Page, testInfo: TestInf
       "gantt full axe 1440px",
     ).toEqual([]);
 
-    await page.getByTestId("view-toggle-table").click();
-    await expect(page.getByTestId("view-toggle-table")).toHaveAttribute("aria-pressed", "true");
-    await expect(page.getByTestId("gantt-equivalent-table")).toBeVisible();
-    await waitForGanttTransitions();
-    const tableAxe1440 = await new AxeBuilder({ page })
-      .include('[data-testid="netplan-gantt-chart"]')
-      .analyze();
-    expect(
-      tableAxe1440.violations.map((rule) => [rule.id, rule.nodes.map((node) => node.target)]),
-      "gantt table axe 1440px",
-    ).toEqual([]);
+    const toTable1440 = await assertGanttViewToggleTransitionFree(
+      page,
+      "table",
+      "click",
+      "1440px gantt->table (click)",
+    );
+    const toGantt1440 = await assertGanttViewToggleTransitionFree(
+      page,
+      "gantt",
+      { keyboard: "Enter" },
+      "1440px table->gantt (Enter)",
+    );
 
-    await page.getByTestId("view-toggle-gantt").click();
-    await expect(page.getByTestId("view-toggle-gantt")).toHaveAttribute("aria-pressed", "true");
-    await expect(page.getByTestId("gantt-view-container")).toBeVisible();
     await page.setViewportSize({ width: 390, height: 844 });
-    await waitForGanttTransitions();
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+    const initialToggle390 = await measureGanttViewToggleState(page);
+    expect(initialToggle390.gantt.ariaPressed).toBe("true");
+    expect(initialToggle390.table.ariaPressed).toBe("false");
+    expect(initialToggle390.animationCount, "initial 390px toggle animations").toBe(0);
+    expect(initialToggle390.gantt.contrast, "initial 390px gantt toggle contrast").toBeGreaterThanOrEqual(4.5);
+    expect(initialToggle390.table.contrast, "initial 390px table toggle contrast").toBeGreaterThanOrEqual(4.5);
     const ganttAxe390 = await new AxeBuilder({ page })
       .include('[data-testid="netplan-gantt-chart"]')
       .analyze();
@@ -1604,17 +1877,18 @@ async function expectGanttContrastAndAriaStructure(page: Page, testInfo: TestInf
       "gantt full axe 390px",
     ).toEqual([]);
 
-    await page.getByTestId("view-toggle-table").click();
-    await expect(page.getByTestId("view-toggle-table")).toHaveAttribute("aria-pressed", "true");
-    await expect(page.getByTestId("gantt-equivalent-table")).toBeVisible();
-    await waitForGanttTransitions();
-    const tableAxe390 = await new AxeBuilder({ page })
-      .include('[data-testid="netplan-gantt-chart"]')
-      .analyze();
-    expect(
-      tableAxe390.violations.map((rule) => [rule.id, rule.nodes.map((node) => node.target)]),
-      "gantt table axe 390px",
-    ).toEqual([]);
+    const toTable390 = await assertGanttViewToggleTransitionFree(
+      page,
+      "table",
+      "click",
+      "390px gantt->table (click)",
+    );
+    const toGantt390 = await assertGanttViewToggleTransitionFree(
+      page,
+      "gantt",
+      { keyboard: "Space" },
+      "390px table->gantt (Space)",
+    );
 
     await testInfo.attach("gantt-aria-and-contrast.json", {
       body: JSON.stringify(
@@ -1624,6 +1898,14 @@ async function expectGanttContrastAndAriaStructure(page: Page, testInfo: TestInf
           emptyMetric,
           ariaStructure,
           barContrasts,
+          viewToggleContrasts: {
+            initial1440: initialToggle1440,
+            toTable1440,
+            toGantt1440,
+            initial390: initialToggle390,
+            toTable390,
+            toGantt390,
+          },
         },
         null,
         2,
@@ -2827,6 +3109,33 @@ test.describe("Network Find Areas Package 10 layout", () => {
       const audit = await new AxeBuilder({ page }).analyze();
       expect(audit.violations.map((rule) => [rule.id, rule.nodes.map((node) => node.target)]), tab).toEqual([]);
       expect(await page.evaluate(() => document.documentElement.scrollWidth), tab).toBeLessThanOrEqual(390);
+      if (tab === "rebalance") {
+        await expect(page.getByTestId("netplan-gantt-chart")).toBeVisible({ timeout: 30_000 });
+        const initialRebalanceToggle = await measureGanttViewToggleState(page);
+        expect(initialRebalanceToggle.gantt.ariaPressed).toBe("true");
+        expect(initialRebalanceToggle.table.ariaPressed).toBe("false");
+        expect(initialRebalanceToggle.animationCount, "390px rebalance initial toggle animations").toBe(0);
+        expect(initialRebalanceToggle.gantt.contrast, "390px rebalance initial gantt toggle contrast").toBeGreaterThanOrEqual(4.5);
+        expect(initialRebalanceToggle.table.contrast, "390px rebalance initial table toggle contrast").toBeGreaterThanOrEqual(4.5);
+        const mountedRebalanceAudit = await new AxeBuilder({ page }).analyze();
+        expect(
+          mountedRebalanceAudit.violations.map((rule) => [rule.id, rule.nodes.map((node) => node.target)]),
+          "rebalance (gantt mounted)",
+        ).toEqual([]);
+        await assertGanttViewToggleTransitionFree(
+          page,
+          "table",
+          "click",
+          "390px seeded rebalance gantt->table (click)",
+        );
+        await assertGanttViewToggleTransitionFree(
+          page,
+          "gantt",
+          { keyboard: "Enter" },
+          "390px seeded rebalance table->gantt (Enter)",
+        );
+        expect(await page.evaluate(() => document.documentElement.scrollWidth), "rebalance post-toggle").toBeLessThanOrEqual(390);
+      }
       if (tab === "compare") {
         const table = page.getByRole("region", { name: /比較表/ });
         await table.focus();
@@ -2834,6 +3143,24 @@ test.describe("Network Find Areas Package 10 layout", () => {
         await expect.poll(() => table.evaluate((element) => element.scrollLeft)).toBeGreaterThan(0);
       }
     }
+
+    // Re-enter rebalance at 390px to prove cold/repeat navigation paints
+    // both toggle buttons at >= 4.5:1 immediately with zero axe violations.
+    await page.goto("/operator?ws=network&tab=rebalance");
+    await expect(page.getByTestId("network-panel-rebalance")).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByTestId("netplan-gantt-chart")).toBeVisible({ timeout: 30_000 });
+    const reentryAudit = await new AxeBuilder({ page }).analyze();
+    expect(
+      reentryAudit.violations.map((rule) => [rule.id, rule.nodes.map((node) => node.target)]),
+      "rebalance re-entry 390px",
+    ).toEqual([]);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth), "rebalance re-entry 390px").toBeLessThanOrEqual(390);
+    const reentryToggle = await measureGanttViewToggleState(page);
+    expect(reentryToggle.gantt.ariaPressed).toBe("true");
+    expect(reentryToggle.table.ariaPressed).toBe("false");
+    expect(reentryToggle.animationCount, "390px rebalance re-entry toggle animations").toBe(0);
+    expect(reentryToggle.gantt.contrast, "390px rebalance re-entry gantt toggle contrast").toBeGreaterThanOrEqual(4.5);
+    expect(reentryToggle.table.contrast, "390px rebalance re-entry table toggle contrast").toBeGreaterThanOrEqual(4.5);
   });
 
   test("canonical native: 從網址新增物件 preserves the selected zone context and opens the formal URL form", async ({ page }, testInfo) => {
