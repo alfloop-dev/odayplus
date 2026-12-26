@@ -63,6 +63,7 @@ SHADOW_REQUIRED_CHECK_KEYS = (
     "ambiguous_auto_merges",
     "automatic_candidate_promotions",
     "exact_duplicate_agreement",
+    "non_duplicate_identity_outcomes",
     "material_field_parity",
     "snapshot_checksum_reconciliation_rate",
     "audit_outbox_loss",
@@ -72,6 +73,7 @@ SHADOW_REQUIRED_CHECK_KEYS = (
 )
 SHADOW_REQUIRED_DENOMINATOR_KEYS = (
     "exact_duplicate_agreement",
+    "non_duplicate_identity_outcomes",
     "material_field_parity",
     "unknown_blocked_sources_fail_closed_rate",
     "tenant_scope_isolation_pass_rate",
@@ -106,6 +108,51 @@ def _expected_shadow_ambiguous_groups(volume: int) -> int:
 
 def _expected_shadow_unique_snapshots(volume: int) -> int:
     return volume - _expected_shadow_duplicate_pairs(volume)
+
+
+def _expected_shadow_duplicate_pair_indices(volume: int) -> list[int]:
+    return [
+        index
+        for index in range(0, volume - 1, 2)
+        if (index % SHADOW_BLOCK_SIZE) != 4
+    ]
+
+
+def _expected_shadow_ambiguous_indices(volume: int) -> list[int]:
+    return [
+        index
+        for index in range(volume)
+        if (index % SHADOW_BLOCK_SIZE) == SHADOW_BLOCK_SIZE - 1
+    ]
+
+
+def _expected_shadow_standalone_new_specs(volume: int) -> list[tuple[int, str]]:
+    specs: list[tuple[int, str]] = []
+    for index in range(volume):
+        slot = index % SHADOW_BLOCK_SIZE
+        if slot == 4:
+            specs.append((index, "ambiguous_base" if index + 1 < volume else "unpaired"))
+        elif slot in (0, 2) and index + 1 >= volume:
+            specs.append((index, "unpaired"))
+    return specs
+
+
+def _match_result_candidates(match_res: Any) -> list[str]:
+    if match_res is None:
+        return []
+    if match_res.candidate_listing_ids:
+        return list(match_res.candidate_listing_ids)
+    if match_res.target_listing_id:
+        return [match_res.target_listing_id]
+    return []
+
+
+def _is_nonempty_str_list(value: Any) -> bool:
+    return (
+        isinstance(value, list)
+        and bool(value)
+        and all(isinstance(item, str) and bool(item) for item in value)
+    )
 
 
 def _extract_not_executed_targets(source: Any) -> list[dict[str, Any]]:
@@ -623,11 +670,7 @@ def run_shadow_drill(config: ReleaseConfig, workdir: Path, *, volume: int = 24) 
 
             workflow.complete_parsing(intake_id, f"PR-{index:04d}", parser_ctx)
             if match_res.outcome == "POSSIBLE_MATCH":
-                candidates = (
-                    list(match_res.candidate_listing_ids)
-                    if match_res.candidate_listing_ids
-                    else ([match_res.target_listing_id] if match_res.target_listing_id else [])
-                )
+                candidates = _match_result_candidates(match_res)
                 final_intake = workflow.route_review_from_matching(intake_id, candidates, matcher_ctx)
             else:
                 final_intake = workflow.resolve_match(
@@ -696,26 +739,68 @@ def run_shadow_drill(config: ReleaseConfig, workdir: Path, *, volume: int = 24) 
         agreements = 0
         pair_total = 0
         duplicate_mismatches: list[dict[str, Any]] = []
-        for index in range(0, volume - 1, 2):
-            if (index % SHADOW_BLOCK_SIZE) == 4:
-                continue
+        duplicate_pair_evidence: list[dict[str, Any]] = []
+        for index in _expected_shadow_duplicate_pair_indices(volume):
             pair_total += 1
             first_id = f"IN-SHADOW-{index:04d}"
             second_id = f"IN-SHADOW-{index + 1:04d}"
+            expected_target_id = f"L-SHADOW-{index:04d}"
             snap_match = snapshot_ids.get(first_id) == snapshot_ids.get(second_id) and snapshot_ids.get(first_id) is not None
             legacy_first_dup = legacy_duplicates.get(first_id)
             legacy_second_dup = legacy_duplicates.get(second_id)
             target_first = target_match_results.get(first_id)
             target_second = target_match_results.get(second_id)
             target_first_outcome = target_first.outcome if target_first is not None else None
+            target_first_target = target_first.target_listing_id if target_first is not None else None
             target_second_outcome = target_second.outcome if target_second is not None else None
-            if (
+            target_second_target = target_second.target_listing_id if target_second is not None else None
+            saved_first = workflow.repository.get_by_id(first_id)
+            saved_second = workflow.repository.get_by_id(second_id)
+            saved_first_stage = saved_first.stage.value if saved_first is not None else None
+            saved_first_outcome = saved_first.evidence.get("match_outcome") if saved_first is not None else None
+            saved_first_target = saved_first.evidence.get("target_listing_id") if saved_first is not None else None
+            saved_second_stage = saved_second.stage.value if saved_second is not None else None
+            saved_second_outcome = saved_second.evidence.get("match_outcome") if saved_second is not None else None
+            saved_second_target = saved_second.evidence.get("target_listing_id") if saved_second is not None else None
+            first_evidence = {
+                "matcher_outcome": target_first_outcome,
+                "matcher_target_listing_id": target_first_target,
+                "saved_stage": saved_first_stage,
+                "saved_outcome": saved_first_outcome,
+                "saved_target_listing_id": saved_first_target,
+            }
+            second_evidence = {
+                "matcher_outcome": target_second_outcome,
+                "matcher_target_listing_id": target_second_target,
+                "saved_stage": saved_second_stage,
+                "saved_outcome": saved_second_outcome,
+                "saved_target_listing_id": saved_second_target,
+            }
+            pair_agreed = (
                 snap_match
                 and legacy_first_dup is False
                 and legacy_second_dup is True
                 and target_first_outcome == "NEW"
+                and target_first_target is None
+                and saved_first_stage == IntakeStage.READY.value
+                and saved_first_outcome == "NEW"
+                and saved_first_target is None
                 and target_second_outcome == "EXACT_DUPLICATE"
-            ):
+                and target_second_target == expected_target_id
+                and saved_second_stage == IntakeStage.READY.value
+                and saved_second_outcome == "EXACT_DUPLICATE"
+                and saved_second_target == expected_target_id
+            )
+            duplicate_pair_evidence.append(
+                {
+                    "pair": [first_id, second_id],
+                    "expected_target_listing_id": expected_target_id,
+                    "first": first_evidence,
+                    "second": second_evidence,
+                    "agreed": pair_agreed,
+                }
+            )
+            if pair_agreed:
                 agreements += 1
             else:
                 duplicate_mismatches.append(
@@ -723,7 +808,26 @@ def run_shadow_drill(config: ReleaseConfig, workdir: Path, *, volume: int = 24) 
                         "pair": [first_id, second_id],
                         "snapshot_match": snap_match,
                         "legacy_duplicate": [legacy_first_dup, legacy_second_dup],
+                        "expected_target_listing_id": expected_target_id,
+                        "actual_matcher_target_listing_id": [target_first_target, target_second_target],
+                        "actual_saved_target_listing_id": [saved_first_target, saved_second_target],
                         "target_outcome": [target_first_outcome, target_second_outcome],
+                        "expected": {
+                            "first": {
+                                "stage": IntakeStage.READY.value,
+                                "outcome": "NEW",
+                                "target_listing_id": None,
+                            },
+                            "second": {
+                                "stage": IntakeStage.READY.value,
+                                "outcome": "EXACT_DUPLICATE",
+                                "target_listing_id": expected_target_id,
+                            },
+                        },
+                        "actual": {
+                            "first": first_evidence,
+                            "second": second_evidence,
+                        },
                     }
                 )
         ambiguous_group_rows = _expected_shadow_ambiguous_groups(volume) * 2
@@ -1024,10 +1128,9 @@ def run_shadow_drill(config: ReleaseConfig, workdir: Path, *, volume: int = 24) 
             e for e in workflow.emitted_events if "promotion" in e["event_type"] or "candidate" in e["event_type"]
         ]
         promotions = len(promotion_events)
+        expected_ambiguous_indices = _expected_shadow_ambiguous_indices(volume)
         expected_ambiguous_intake_ids = [
-            f"IN-SHADOW-{index:04d}"
-            for index in range(volume)
-            if (index % SHADOW_BLOCK_SIZE) == SHADOW_BLOCK_SIZE - 1
+            f"IN-SHADOW-{index:04d}" for index in expected_ambiguous_indices
         ]
         expected_ambiguous_set = set(expected_ambiguous_intake_ids)
         events_by_intake: dict[str, list[dict[str, Any]]] = {}
@@ -1052,12 +1155,23 @@ def run_shadow_drill(config: ReleaseConfig, workdir: Path, *, volume: int = 24) 
         )
         auto_merged_intake_ids: set[str] = set()
         ambiguous_review_routed = 0
-        for intake_id in expected_ambiguous_intake_ids:
+        ambiguous_group_evidence: list[dict[str, Any]] = []
+        for index in expected_ambiguous_indices:
+            intake_id = f"IN-SHADOW-{index:04d}"
+            expected_candidate_id = f"L-SHADOW-{index - 1:04d}"
             intake = workflow.repository.get_by_id(intake_id)
             match_res = target_match_results.get(intake_id)
+            matcher_outcome = match_res.outcome if match_res is not None else None
+            matcher_candidates = _match_result_candidates(match_res)
+            raw_saved_candidates = intake.evidence.get("match_candidates") if intake is not None else None
+            saved_candidates = list(raw_saved_candidates) if isinstance(raw_saved_candidates, list) else None
+            saved_stage = intake.stage.value if intake is not None else None
+            saved_outcome = intake.evidence.get("match_outcome") if intake is not None else None
+            saved_target = intake.evidence.get("target_listing_id") if intake is not None else None
             events = events_by_intake.get(intake_id, [])
             saw_review_required = False
-            review_has_candidates = False
+            review_has_expected_candidate = False
+            event_candidates: list[Any] | None = None
             auto_merged = False
             saw_decided_or_resolved = False
             for event in events:
@@ -1066,8 +1180,11 @@ def run_shadow_drill(config: ReleaseConfig, workdir: Path, *, volume: int = 24) 
                 if event_type == "match.review_required.v1":
                     saw_review_required = True
                     candidates = payload.get("candidates")
-                    if isinstance(candidates, list) and candidates:
-                        review_has_candidates = True
+                    event_candidates = list(candidates) if isinstance(candidates, list) else None
+                    review_has_expected_candidate = (
+                        _is_nonempty_str_list(candidates)
+                        and expected_candidate_id in candidates
+                    )
                 elif event_type == "match.decided.v1":
                     saw_decided_or_resolved = True
                     if not saw_review_required and (
@@ -1091,16 +1208,38 @@ def run_shadow_drill(config: ReleaseConfig, workdir: Path, *, volume: int = 24) 
                 auto_merged = True
             if auto_merged:
                 auto_merged_intake_ids.add(intake_id)
-            if (
+            routed_to_review = (
                 intake is not None
                 and intake.stage == IntakeStage.NEEDS_REVIEW
                 and match_res is not None
                 and match_res.outcome == "POSSIBLE_MATCH"
+                and _is_nonempty_str_list(matcher_candidates)
+                and expected_candidate_id in matcher_candidates
+                and _is_nonempty_str_list(saved_candidates)
+                and expected_candidate_id in saved_candidates
                 and saw_review_required
-                and review_has_candidates
+                and review_has_expected_candidate
                 and not saw_decided_or_resolved
-            ):
+                and not auto_merged
+                and saved_outcome is None
+                and saved_target is None
+            )
+            if routed_to_review:
                 ambiguous_review_routed += 1
+            ambiguous_group_evidence.append(
+                {
+                    "intake_id": intake_id,
+                    "expected_candidate_listing_id": expected_candidate_id,
+                    "matcher_outcome": matcher_outcome,
+                    "matcher_candidates": matcher_candidates,
+                    "saved_stage": saved_stage,
+                    "saved_candidates": saved_candidates,
+                    "event_candidates": event_candidates,
+                    "saved_outcome": saved_outcome,
+                    "saved_target_listing_id": saved_target,
+                    "routed_to_review": routed_to_review,
+                }
+            )
         for event in workflow.emitted_events:
             if (
                 event["event_type"] == "match.decided.v1"
@@ -1120,6 +1259,87 @@ def run_shadow_drill(config: ReleaseConfig, workdir: Path, *, volume: int = 24) 
                 and ambiguous_review_routed == ambiguous_group_count
                 and not unexpected_possible_match_ids
             )
+
+        # Verify standalone NEW rows (slot 4 ambiguous bases and unpaired rows).
+        standalone_new_specs = _expected_shadow_standalone_new_specs(volume)
+        standalone_new_ok = 0
+        ambiguous_base_count = 0
+        unpaired_standalone_count = 0
+        standalone_new_evidence: list[dict[str, Any]] = []
+        non_duplicate_identity_mismatches: list[dict[str, Any]] = []
+        for index, role in standalone_new_specs:
+            if role == "ambiguous_base":
+                ambiguous_base_count += 1
+            else:
+                unpaired_standalone_count += 1
+            intake_id = f"IN-SHADOW-{index:04d}"
+            match_res = target_match_results.get(intake_id)
+            matcher_outcome = match_res.outcome if match_res is not None else None
+            matcher_target = match_res.target_listing_id if match_res is not None else None
+            intake = workflow.repository.get_by_id(intake_id)
+            saved_stage = intake.stage.value if intake is not None else None
+            saved_outcome = intake.evidence.get("match_outcome") if intake is not None else None
+            saved_target = intake.evidence.get("target_listing_id") if intake is not None else None
+            legacy_dup = legacy_duplicates.get(intake_id)
+            matched_expected = (
+                matcher_outcome == "NEW"
+                and matcher_target is None
+                and saved_stage == IntakeStage.READY.value
+                and saved_outcome == "NEW"
+                and saved_target is None
+                and legacy_dup is False
+            )
+            evidence_entry = {
+                "intake_id": intake_id,
+                "role": role,
+                "matcher_outcome": matcher_outcome,
+                "matcher_target_listing_id": matcher_target,
+                "saved_stage": saved_stage,
+                "saved_outcome": saved_outcome,
+                "saved_target_listing_id": saved_target,
+                "matched_expected": matched_expected,
+            }
+            standalone_new_evidence.append(evidence_entry)
+            if matched_expected:
+                standalone_new_ok += 1
+            else:
+                non_duplicate_identity_mismatches.append(
+                    {
+                        "intake_id": intake_id,
+                        "role": role,
+                        "expected": {
+                            "stage": IntakeStage.READY.value,
+                            "outcome": "NEW",
+                            "target_listing_id": None,
+                            "legacy_duplicate": False,
+                        },
+                        "actual": {
+                            "matcher_outcome": matcher_outcome,
+                            "matcher_target_listing_id": matcher_target,
+                            "saved_stage": saved_stage,
+                            "saved_outcome": saved_outcome,
+                            "saved_target_listing_id": saved_target,
+                            "legacy_duplicate": legacy_dup,
+                        },
+                    }
+                )
+        standalone_new_total = len(standalone_new_specs)
+        if standalone_new_total == 0:
+            unmeasured_metrics.append("non_duplicate_identity_outcomes")
+            checks["non_duplicate_identity_outcomes"] = False
+        else:
+            checks["non_duplicate_identity_outcomes"] = (
+                standalone_new_ok == standalone_new_total
+                and not non_duplicate_identity_mismatches
+            )
+        metric_denominators["non_duplicate_identity_outcomes"] = {
+            "numerator": standalone_new_ok,
+            "denominator": standalone_new_total,
+            "ambiguous_base_rows": ambiguous_base_count,
+            "unpaired_rows": unpaired_standalone_count,
+            "measured": standalone_new_total > 0,
+        }
+
         if volume == 0:
             promotions_metric: int | None = None
             unmeasured_metrics.append("automatic_candidate_promotions")
@@ -1180,8 +1400,14 @@ def run_shadow_drill(config: ReleaseConfig, workdir: Path, *, volume: int = 24) 
             "metric_denominators": metric_denominators,
             "unmeasured_metrics": unmeasured_metrics,
             "duplicate_mismatches": duplicate_mismatches,
+            "non_duplicate_identity_mismatches": non_duplicate_identity_mismatches,
             "field_parity_mismatches": field_parity_mismatches,
             "unexpected_possible_match_intakes": unexpected_possible_match_ids,
+            "identity_evidence": {
+                "duplicate_pairs": duplicate_pair_evidence,
+                "ambiguous_groups": ambiguous_group_evidence,
+                "standalone_new_intakes": standalone_new_evidence,
+            },
             "acceptance": accept,
             "checks": checks,
             "audit_chain_valid": bool(chain.ok),
@@ -1572,6 +1798,229 @@ def validate_shadow_drill_result(shadow_result: Any, config: ReleaseConfig) -> t
         for key in SHADOW_REQUIRED_CHECK_KEYS:
             if checks.get(key) is not True:
                 errors.append(f"checks[{key!r}] must be True")
+
+    expected_dup_indices = _expected_shadow_duplicate_pair_indices(volume) if volume_valid else []
+    expected_ambig_indices = _expected_shadow_ambiguous_indices(volume) if volume_valid else []
+    expected_standalone_specs = _expected_shadow_standalone_new_specs(volume) if volume_valid else []
+    expected_standalone_total = len(expected_standalone_specs)
+
+    standalone_denom = denoms.get("non_duplicate_identity_outcomes")
+    if isinstance(standalone_denom, dict) and volume_valid:
+        if not (
+            _is_strict_int(standalone_denom.get("denominator"))
+            and standalone_denom["denominator"] == expected_standalone_total
+        ):
+            errors.append(
+                f"non_duplicate_identity_outcomes denominator must equal {expected_standalone_total}"
+            )
+        if not (
+            _is_strict_int(standalone_denom.get("numerator"))
+            and standalone_denom["numerator"] == expected_standalone_total
+        ):
+            errors.append(
+                f"non_duplicate_identity_outcomes numerator must equal {expected_standalone_total}"
+            )
+        if not (
+            _is_strict_int(standalone_denom.get("ambiguous_base_rows"))
+            and standalone_denom["ambiguous_base_rows"] == expected_ambiguous
+        ):
+            errors.append(
+                f"non_duplicate_identity_outcomes ambiguous_base_rows must equal {expected_ambiguous}"
+            )
+        if not (
+            _is_strict_int(standalone_denom.get("unpaired_rows"))
+            and standalone_denom["unpaired_rows"] == expected_unpaired
+        ):
+            errors.append(
+                f"non_duplicate_identity_outcomes unpaired_rows must equal {expected_unpaired}"
+            )
+
+    non_dup_mismatches = shadow_result.get("non_duplicate_identity_mismatches")
+    if not isinstance(non_dup_mismatches, list):
+        errors.append("non_duplicate_identity_mismatches must be a list")
+    else:
+        if non_dup_mismatches:
+            errors.append(
+                f"non_duplicate_identity_mismatches must be empty list, got {non_dup_mismatches!r}"
+            )
+        if (
+            isinstance(standalone_denom, dict)
+            and _is_strict_int(standalone_denom.get("numerator"))
+            and _is_strict_int(standalone_denom.get("denominator"))
+            and len(non_dup_mismatches) != standalone_denom["denominator"] - standalone_denom["numerator"]
+        ):
+            errors.append(
+                "non_duplicate_identity_mismatches count disagrees with non_duplicate_identity_outcomes counts"
+            )
+
+    identity_evidence = shadow_result.get("identity_evidence")
+    if not isinstance(identity_evidence, dict):
+        errors.append("identity_evidence must be a mapping")
+    else:
+        dup_ev = identity_evidence.get("duplicate_pairs")
+        if not isinstance(dup_ev, list):
+            errors.append("identity_evidence['duplicate_pairs'] must be a list")
+        elif volume_valid:
+            if len(dup_ev) != expected_pairs:
+                errors.append(
+                    f"identity_evidence['duplicate_pairs'] length must equal expected pairs {expected_pairs}"
+                )
+            else:
+                verified_agreed = 0
+                for idx, entry in zip(expected_dup_indices, dup_ev, strict=True):
+                    if not isinstance(entry, dict):
+                        errors.append(f"duplicate_pairs evidence for index {idx} must be a mapping")
+                        continue
+                    first_id = f"IN-SHADOW-{idx:04d}"
+                    second_id = f"IN-SHADOW-{idx + 1:04d}"
+                    expected_target = f"L-SHADOW-{idx:04d}"
+                    if entry.get("pair") != [first_id, second_id]:
+                        errors.append(
+                            f"duplicate_pairs pair mismatch: expected {[first_id, second_id]}, got {entry.get('pair')!r}"
+                        )
+                    if entry.get("expected_target_listing_id") != expected_target:
+                        errors.append(
+                            f"duplicate_pairs expected_target_listing_id mismatch for {second_id}: "
+                            f"expected {expected_target!r}, got {entry.get('expected_target_listing_id')!r}"
+                        )
+                    first = entry.get("first")
+                    second = entry.get("second")
+                    agreed = entry.get("agreed")
+                    if not isinstance(first, dict) or not isinstance(second, dict):
+                        errors.append(f"duplicate_pairs first/second evidence must be mappings for {first_id}/{second_id}")
+                        continue
+                    if not isinstance(agreed, bool):
+                        errors.append(f"duplicate_pairs agreed must be bool for {first_id}/{second_id}")
+                        continue
+                    pair_valid = (
+                        first.get("matcher_outcome") == "NEW"
+                        and first.get("matcher_target_listing_id") is None
+                        and first.get("saved_stage") == IntakeStage.READY.value
+                        and first.get("saved_outcome") == "NEW"
+                        and first.get("saved_target_listing_id") is None
+                        and second.get("matcher_outcome") == "EXACT_DUPLICATE"
+                        and second.get("matcher_target_listing_id") == expected_target
+                        and second.get("saved_stage") == IntakeStage.READY.value
+                        and second.get("saved_outcome") == "EXACT_DUPLICATE"
+                        and second.get("saved_target_listing_id") == expected_target
+                    )
+                    if agreed and not pair_valid:
+                        errors.append(
+                            f"duplicate_pairs evidence contradicts agreed=True for {first_id}/{second_id}"
+                        )
+                    if agreed and pair_valid:
+                        verified_agreed += 1
+                dup_denom = denoms.get("exact_duplicate_agreement")
+                if (
+                    isinstance(dup_denom, dict)
+                    and _is_strict_int(dup_denom.get("numerator"))
+                    and verified_agreed != dup_denom["numerator"]
+                ):
+                    errors.append(
+                        f"identity_evidence['duplicate_pairs'] verified count {verified_agreed} "
+                        f"disagrees with exact_duplicate_agreement numerator {dup_denom['numerator']}"
+                    )
+
+        ambig_ev = identity_evidence.get("ambiguous_groups")
+        if not isinstance(ambig_ev, list):
+            errors.append("identity_evidence['ambiguous_groups'] must be a list")
+        elif volume_valid:
+            if len(ambig_ev) != expected_ambiguous:
+                errors.append(
+                    f"identity_evidence['ambiguous_groups'] length must equal expected {expected_ambiguous}"
+                )
+            else:
+                verified_routed = 0
+                for idx, entry in zip(expected_ambig_indices, ambig_ev, strict=True):
+                    if not isinstance(entry, dict):
+                        errors.append(f"ambiguous_groups evidence for index {idx} must be a mapping")
+                        continue
+                    intake_id = f"IN-SHADOW-{idx:04d}"
+                    expected_cand = f"L-SHADOW-{idx - 1:04d}"
+                    matcher_cands = entry.get("matcher_candidates")
+                    saved_cands = entry.get("saved_candidates")
+                    event_cands = entry.get("event_candidates")
+                    entry_valid = (
+                        entry.get("intake_id") == intake_id
+                        and entry.get("expected_candidate_listing_id") == expected_cand
+                        and entry.get("matcher_outcome") == "POSSIBLE_MATCH"
+                        and entry.get("saved_stage") == IntakeStage.NEEDS_REVIEW.value
+                        and entry.get("saved_outcome") is None
+                        and entry.get("saved_target_listing_id") is None
+                        and entry.get("routed_to_review") is True
+                        and _is_nonempty_str_list(matcher_cands)
+                        and expected_cand in matcher_cands
+                        and _is_nonempty_str_list(saved_cands)
+                        and expected_cand in saved_cands
+                        and _is_nonempty_str_list(event_cands)
+                        and expected_cand in event_cands
+                    )
+                    if not entry_valid:
+                        errors.append(
+                            f"ambiguous_groups evidence invalid for {intake_id} (expected candidate {expected_cand!r})"
+                        )
+                    else:
+                        verified_routed += 1
+                if _is_strict_int(ambiguous_routed) and verified_routed != ambiguous_routed:
+                    errors.append(
+                        f"identity_evidence['ambiguous_groups'] verified count {verified_routed} "
+                        f"disagrees with ambiguous_groups_routed_to_review {ambiguous_routed}"
+                    )
+                if verified_routed != expected_ambiguous:
+                    errors.append(
+                        f"identity_evidence['ambiguous_groups'] verified count {verified_routed} "
+                        f"must equal expected {expected_ambiguous}"
+                    )
+
+        standalone_ev = identity_evidence.get("standalone_new_intakes")
+        if not isinstance(standalone_ev, list):
+            errors.append("identity_evidence['standalone_new_intakes'] must be a list")
+        elif volume_valid:
+            if len(standalone_ev) != expected_standalone_total:
+                errors.append(
+                    f"identity_evidence['standalone_new_intakes'] length must equal expected {expected_standalone_total}"
+                )
+            else:
+                verified_standalone = 0
+                for (idx, expected_role), entry in zip(
+                    expected_standalone_specs, standalone_ev, strict=True
+                ):
+                    if not isinstance(entry, dict):
+                        errors.append(
+                            f"standalone_new_intakes evidence for index {idx} must be a mapping"
+                        )
+                        continue
+                    intake_id = f"IN-SHADOW-{idx:04d}"
+                    entry_valid = (
+                        entry.get("intake_id") == intake_id
+                        and entry.get("role") == expected_role
+                        and entry.get("matcher_outcome") == "NEW"
+                        and entry.get("matcher_target_listing_id") is None
+                        and entry.get("saved_stage") == IntakeStage.READY.value
+                        and entry.get("saved_outcome") == "NEW"
+                        and entry.get("saved_target_listing_id") is None
+                        and entry.get("matched_expected") is True
+                    )
+                    if not entry_valid:
+                        errors.append(
+                            f"standalone_new_intakes evidence invalid for {intake_id} ({expected_role})"
+                        )
+                    else:
+                        verified_standalone += 1
+                if (
+                    isinstance(standalone_denom, dict)
+                    and _is_strict_int(standalone_denom.get("numerator"))
+                    and verified_standalone != standalone_denom["numerator"]
+                ):
+                    errors.append(
+                        f"identity_evidence['standalone_new_intakes'] verified count {verified_standalone} "
+                        f"disagrees with non_duplicate_identity_outcomes numerator {standalone_denom['numerator']}"
+                    )
+                if verified_standalone != expected_standalone_total:
+                    errors.append(
+                        f"identity_evidence['standalone_new_intakes'] verified count {verified_standalone} "
+                        f"must equal expected {expected_standalone_total}"
+                    )
 
     return not errors, errors
 
