@@ -444,6 +444,114 @@ REBUILDABLE_SPARSE_REFUSALS: frozenset[str] = frozenset({
 })
 
 
+class _UntrackedScan(NamedTuple):
+    """Untracked entries found without spawning Git or opening any file."""
+
+    entries: list[str]
+    unsafe_nested_git: list[str]
+
+
+def _scan_untracked_worktree(
+    root: Path,
+    indexed_paths: set[str] | frozenset[str],
+    *,
+    submodule_paths: set[str] | frozenset[str] = frozenset(),
+    descend_nested_repos: bool = False,
+) -> _UntrackedScan | None:
+    """List untracked worktree entries using ``dir_fd`` and ``lstat`` only.
+
+    Git 2.43.0 probes untracked directories for nested repositories during
+    ``git ls-files --others`` by opening and reading ``.git`` files even when
+    ``--exclude-standard`` is omitted.  Walking the directory tree directly
+    avoids opening any file (including nested ``.git`` entries) and never
+    follows symlinks.  Returns ``None`` on any unreadable or unsafe directory
+    metadata so callers fail closed.
+    """
+    try:
+        root_stat = os.lstat(root)
+    except OSError:
+        return None
+    if stat.S_ISLNK(root_stat.st_mode) or not stat.S_ISDIR(root_stat.st_mode):
+        return None
+    try:
+        root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    untracked: list[str] = []
+    unsafe_nested_git: list[str] = []
+
+    def _walk(rel_dir: str, dir_fd: int) -> bool:
+        try:
+            with os.scandir(dir_fd) as it:
+                names = sorted(entry.name for entry in it)
+        except OSError:
+            return False
+        if rel_dir and ".git" in names:
+            try:
+                git_stat = os.lstat(".git", dir_fd=dir_fd)
+            except OSError:
+                return False
+            untracked.append(f"{rel_dir}/")
+            if not stat.S_ISDIR(git_stat.st_mode):
+                unsafe_nested_git.append(f"{rel_dir}/.git")
+            if not descend_nested_repos:
+                return True
+        for name in names:
+            if name == ".git":
+                continue
+            rel_path = f"{rel_dir}/{name}" if rel_dir else name
+            try:
+                entry_stat = os.lstat(name, dir_fd=dir_fd)
+            except OSError:
+                return False
+            if stat.S_ISDIR(entry_stat.st_mode):
+                if rel_path in submodule_paths:
+                    continue
+                try:
+                    child_fd = os.open(
+                        name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd
+                    )
+                except OSError:
+                    return False
+                try:
+                    try:
+                        child_stat = os.fstat(child_fd)
+                    except OSError:
+                        return False
+                    if not stat.S_ISDIR(child_stat.st_mode) or (
+                        child_stat.st_dev,
+                        child_stat.st_ino,
+                    ) != (entry_stat.st_dev, entry_stat.st_ino):
+                        return False
+                    if not _walk(rel_path, child_fd):
+                        return False
+                finally:
+                    os.close(child_fd)
+            elif rel_path not in indexed_paths or rel_path in submodule_paths:
+                untracked.append(rel_path)
+        return True
+
+    try:
+        try:
+            opened_stat = os.fstat(root_fd)
+        except OSError:
+            return None
+        if not stat.S_ISDIR(opened_stat.st_mode) or (
+            opened_stat.st_dev,
+            opened_stat.st_ino,
+        ) != (root_stat.st_dev, root_stat.st_ino):
+            return None
+        try:
+            ok = _walk("", root_fd)
+        except RecursionError:
+            return None
+        if not ok:
+            return None
+    finally:
+        os.close(root_fd)
+    return _UntrackedScan(entries=sorted(untracked), unsafe_nested_git=sorted(unsafe_nested_git))
+
+
 def protected_body_checkout_refusal(
     worktree_path: Path | str,
     *,
@@ -459,14 +567,15 @@ def protected_body_checkout_refusal(
     tracks a domain entry (or ``require_sparse`` is set), the worktree must
     carry exactly the domain's sparse patterns, HEAD and the index must record
     the same (mode, object) at every domain path, and every such entry must be
-    skip-worktree and absent from disk.  Untracked names are listed without any
-    exclude file, because status would open a ``.gitignore`` inside the domain;
-    any untracked domain entry refuses, whatever its kind.  An unreadable
-    answer refuses; it is never read as "nothing there".  When
-    ``core.sparseCheckout`` is not ``true``, the remaining sparse metadata and
-    all protected-body checks still run so ``SPARSE_CHECKOUT_DISABLED`` is only
-    returned when cone mode is off, required metadata is readable, and every
-    protected body is absent.
+    skip-worktree and absent from disk.  Untracked entries are scanned via
+    ``dir_fd``/``lstat`` without spawning ``git ls-files --others`` or opening
+    any file (including nested ``.git`` files or ``.gitignore``); any untracked
+    domain entry refuses, whatever its kind, and non-directory nested ``.git``
+    entries refuse as unreadable metadata.  An unreadable answer refuses; it
+    is never read as "nothing there".  When ``core.sparseCheckout`` is not
+    ``true``, the remaining sparse metadata and all protected-body checks
+    still run so ``SPARSE_CHECKOUT_DISABLED`` is only returned when cone mode
+    is off, required metadata is readable, and every protected body is absent.
 
     ``target`` is a commit about to be checked out or merged here.  Its domain
     entries, read from tree objects only, need the same exclusion already in
@@ -478,6 +587,8 @@ def protected_body_checkout_refusal(
     listed = _git_metadata(root, "ls-files", "-z", "-t", "--stage")
     if listed is None or listed.returncode != 0:
         return "unreadable_metadata: index"
+    all_indexed: set[str] = set()
+    submodule_paths: set[str] = set()
     indexed: dict[str, list[tuple[str, str, str, str]]] = {}
     for record in listed.stdout.split(b"\0"):
         if not record:
@@ -487,8 +598,11 @@ def protected_body_checkout_refusal(
         if len(fields) != 4:
             return "unreadable_metadata: index"
         path = os.fsdecode(name)
+        tag, mode, object_id, stage = fields
+        all_indexed.add(path)
+        if mode == "160000":
+            submodule_paths.add(path)
         if in_protected_body_domain(path, prefixes, frozen_paths=frozen_paths):
-            tag, mode, object_id, stage = fields
             indexed.setdefault(path, []).append((tag, mode, object_id, stage))
     tracked: dict[str, tuple[str, str]] = {}
     born = _git_metadata(root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
@@ -561,17 +675,23 @@ def protected_body_checkout_refusal(
                 break
             if not stat.S_ISDIR(metadata.st_mode):
                 break
-    # No --exclude-standard: Git then opens no .gitignore while it lists.
-    untracked = _git_metadata(root, "ls-files", "-z", "--others")
-    # Git only warns about a directory it cannot list, so stderr is an unread answer.
-    if untracked is None or untracked.returncode != 0 or untracked.stderr:
+    # Walk via dir_fd/lstat instead of ``git ls-files --others`` so no nested
+    # ``.git`` file or ``.gitignore`` is ever opened by a Git subprocess.
+    scan = _scan_untracked_worktree(
+        root,
+        all_indexed,
+        submodule_paths=submodule_paths,
+        descend_nested_repos=True,
+    )
+    if scan is None:
         return "unreadable_metadata: untracked entries"
     if body_refusal is None:
-        for record in untracked.stdout.split(b"\0"):
-            path = os.fsdecode(record)
-            if record and in_protected_body_domain(path, prefixes, frozen_paths=frozen_paths):
+        for path in scan.entries:
+            if in_protected_body_domain(path, prefixes, frozen_paths=frozen_paths):
                 body_refusal = f"protected_body_present: {path} is untracked domain content"
                 break
+    if body_refusal is None and scan.unsafe_nested_git:
+        return "unreadable_metadata: untracked entries"
     if body_refusal is not None:
         return f"{SPARSE_CHECKOUT_DISABLED}; {body_refusal}" if sparse_disabled else body_refusal
     if sparse_disabled:
@@ -962,21 +1082,20 @@ def drifted_checkout_loss_refusal(
     if set(tracked) - seen:
         return DriftedCheckoutProof(f"rebuild_refused: uncommitted removal of {sorted(set(tracked) - seen)[0]}")
 
-    # No --exclude-standard: listing opens no ignore file at all, and every
-    # name is listed, so a domain entry inside an untracked directory is seen.
-    others = _git_metadata(root, "ls-files", "-z", "--others")
-    # Git only warns about a directory it cannot list, so a warning is an unread answer.
-    if others is None or others.returncode != 0 or others.stderr:
+    # Walk via dir_fd/lstat instead of ``git ls-files --others`` so no nested
+    # ``.git`` file or ``.gitignore`` is ever opened by a Git subprocess.
+    scan = _scan_untracked_worktree(root, seen, descend_nested_repos=False)
+    if scan is None:
         return DriftedCheckoutProof("rebuild_refused: unreadable_metadata: untracked entries")
-    untracked = [os.fsdecode(record) for record in others.stdout.split(b"\0") if record]
+    untracked = scan.entries
     for path in untracked:
-        if path.endswith("/"):
-            # A repository of its own: Git lists none of its names, so none can be judged.
-            return DriftedCheckoutProof(f"rebuild_refused: nested repository {path} is not listed name by name")
         if in_domain(path):
             return DriftedCheckoutProof(f"rebuild_refused: untracked protected-domain entry {path}")
         if protected_path_conflict(path, protected_paths):
             return DriftedCheckoutProof(f"rebuild_refused: untracked protected entry {path}")
+        if path.endswith("/"):
+            # A repository of its own: Git lists none of its names, so none can be judged.
+            return DriftedCheckoutProof(f"rebuild_refused: nested repository {path} is not listed name by name")
     seeds = normalize_materialized_paths(materialized_paths) | normalize_materialized_paths(seed_records or ())
     generated = generated or {}
     written = [path for path in untracked if path in seeds or path in generated]

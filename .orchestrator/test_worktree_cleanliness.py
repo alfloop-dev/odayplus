@@ -3,11 +3,15 @@ from __future__ import annotations
 # ruff: noqa: I001
 
 import contextlib
+import ctypes
 import os
+import select
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -735,6 +739,222 @@ class ProtectedBodyDomainTests(SyntheticBodyDomain, unittest.TestCase):
             refusal = wc.protected_body_checkout_refusal(worktree)
             self.assertEqual(refusal, wc.SPARSE_PATTERN_DRIFT)
 
+    @contextlib.contextmanager
+    def _watch_kernel_file_opens(self, paths: tuple[Path, ...] | list[Path]):
+        """Observe kernel IN_OPEN/IN_ACCESS events across Python and child processes."""
+        if sys.platform != "linux":
+            self.skipTest("inotify kernel file-access checks require Linux")
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        in_access = 0x00000001
+        in_open = 0x00000020
+        ifd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+        if ifd < 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+        wd_to_path: dict[int, str] = {}
+        events: list[tuple[str, int]] = []
+        try:
+            for path in paths:
+                wd = libc.inotify_add_watch(ifd, os.fsencode(path), in_open | in_access)
+                if wd < 0:
+                    err = ctypes.get_errno()
+                    raise OSError(err, f"inotify_add_watch failed for {path}: {os.strerror(err)}")
+                wd_to_path[wd] = str(path)
+            yield events
+        finally:
+            try:
+                while True:
+                    ready, _, _ = select.select([ifd], [], [], 0.0)
+                    if not ready:
+                        break
+                    try:
+                        data = os.read(ifd, 65536)
+                    except BlockingIOError:
+                        break
+                    if not data:
+                        break
+                    offset = 0
+                    while offset + 16 <= len(data):
+                        wd, mask, _cookie, length = struct.unpack_from("iIII", data, offset)
+                        offset += 16 + length
+                        if wd in wd_to_path:
+                            events.append((wd_to_path[wd], mask))
+            finally:
+                os.close(ifd)
+
+    def _record_subprocess_runs(self):
+        commands: list[list[str]] = []
+        real_run = subprocess.run
+
+        def spy_run(args, *a, **kw):
+            commands.append([str(part) for part in args])
+            return real_run(args, *a, **kw)
+
+        @contextlib.contextmanager
+        def _ctx():
+            with mock.patch.object(wc.subprocess, "run", side_effect=spy_run):
+                yield commands
+
+        return _ctx()
+
+    def test_untracked_nested_git_files_refuse_without_git_subprocess_opens(self) -> None:
+        def reset_prepared(sparse_enabled: bool) -> Path:
+            if self.worktree.exists():
+                git(self.seed, "worktree", "remove", "--force", str(self.worktree))
+                git(self.seed, "branch", "-D", "task/x")
+            worktree = self.prepared()
+            if not sparse_enabled:
+                git(worktree, "config", "--worktree", "core.sparseCheckout", "false")
+            return worktree
+
+        # Control check: prove raw `git ls-files -z --others` in this Git
+        # version actually opens and reads an untracked protected `.git` file.
+        with self.subTest("control: raw git ls-files --others opens protected .git"):
+            control = self.root / "control-git-others"
+            control.mkdir()
+            git(control, "init", "-q")
+            (control / "README.md").write_text("control\n", encoding="utf-8")
+            git(control, "add", "README.md")
+            git(control, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init")
+            dot_git = control / "guarded" / "zone" / ".git"
+            dot_git.parent.mkdir(parents=True, exist_ok=True)
+            dot_git.write_text("SYNTHETIC_CONTROL_SECRET\n", encoding="utf-8")
+            with self._watch_kernel_file_opens([dot_git]) as events:
+                subprocess.run(
+                    ["git", "ls-files", "-z", "--others"], cwd=control, capture_output=True, check=True
+                )
+            self.assertTrue(events, "expected git ls-files --others to open guarded/zone/.git")
+
+        def assert_no_git_scan_or_open(worktree: Path, watched: list[Path], expected: str) -> None:
+            with (
+                self._watch_kernel_file_opens(watched) as events,
+                self._record_all_opens() as (py_opened, os_opened),
+                self._record_subprocess_runs() as commands,
+            ):
+                refusal = wc.protected_body_checkout_refusal(worktree)
+            self.assertIsNotNone(refusal)
+            self.assertIn(expected, refusal)
+            self.assertNotIn(refusal, wc.REBUILDABLE_SPARSE_REFUSALS)
+            self.assertEqual(events, [], f"unexpected kernel open/read events: {events}")
+            self.assertFalse(any(str(p) in o for p in watched for o in py_opened), py_opened)
+            self.assertFalse(any(str(p) in o for p in watched for o, _fd in os_opened), os_opened)
+            self.assertEqual([cmd for cmd in commands if "--others" in cmd], [])
+            self.assertEqual([cmd for cmd in commands if "status" in cmd], [])
+
+        for sparse_enabled in (False, True):
+            mode = "sparse=false" if not sparse_enabled else "sparse=true"
+
+            with self.subTest(f"{mode}: guarded/zone/.git regular file"):
+                worktree = reset_prepared(sparse_enabled)
+                target = worktree / "guarded" / "zone" / ".git"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("SYNTHETIC_PROTECTED_GITFILE\n", encoding="utf-8")
+                assert_no_git_scan_or_open(worktree, [target], "protected_body_present")
+
+            with self.subTest(f"{mode}: guarded/zone/.git symlink to protected body"):
+                worktree = reset_prepared(sparse_enabled)
+                secret = self.root / f"nested-symlink-secret-{int(sparse_enabled)}.txt"
+                secret.write_text("SYNTHETIC_SYMLINK_SECRET\n", encoding="utf-8")
+                target = worktree / "guarded" / "zone" / ".git"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.symlink_to(secret)
+                assert_no_git_scan_or_open(worktree, [secret], "protected_body_present")
+
+            with self.subTest(f"{mode}: guarded/zone/.git hard link to protected body"):
+                worktree = reset_prepared(sparse_enabled)
+                secret = self.root / f"nested-hardlink-secret-{int(sparse_enabled)}.txt"
+                secret.write_text("SYNTHETIC_HARDLINK_SECRET\n", encoding="utf-8")
+                target = worktree / "guarded" / "zone" / ".git"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                os.link(secret, target)
+                assert_no_git_scan_or_open(worktree, [secret, target], "protected_body_present")
+
+            with self.subTest(f"{mode}: guarded/zone/.git FIFO"):
+                worktree = reset_prepared(sparse_enabled)
+                target = worktree / "guarded" / "zone" / ".git"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                os.mkfifo(target)
+                assert_no_git_scan_or_open(worktree, [target], "protected_body_present")
+
+            with self.subTest(f"{mode}: other/guarded/zone/.git regular file"):
+                worktree = reset_prepared(sparse_enabled)
+                target = worktree / "other" / "guarded" / "zone" / ".git"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("SYNTHETIC_NESTED_DOMAIN_GITFILE\n", encoding="utf-8")
+                assert_no_git_scan_or_open(worktree, [target], "protected_body_present")
+
+            with self.subTest(f"{mode}: other/nested/.git regular file"):
+                worktree = reset_prepared(sparse_enabled)
+                target = worktree / "other" / "nested" / ".git"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("SYNTHETIC_OUTSIDE_DOMAIN_GITFILE\n", encoding="utf-8")
+                assert_no_git_scan_or_open(worktree, [target], "unreadable_metadata: untracked entries")
+
+            with self.subTest(f"{mode}: other/nested/.git symlink to protected body"):
+                worktree = reset_prepared(sparse_enabled)
+                secret = self.root / f"outside-symlink-secret-{int(sparse_enabled)}.txt"
+                secret.write_text("SYNTHETIC_OUTSIDE_SYMLINK\n", encoding="utf-8")
+                target = worktree / "other" / "nested" / ".git"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.symlink_to(secret)
+                assert_no_git_scan_or_open(worktree, [secret], "unreadable_metadata: untracked entries")
+
+            with self.subTest(f"{mode}: other/nested/.git hard link to protected body"):
+                worktree = reset_prepared(sparse_enabled)
+                secret = self.root / f"outside-hardlink-secret-{int(sparse_enabled)}.txt"
+                secret.write_text("SYNTHETIC_OUTSIDE_HARDLINK\n", encoding="utf-8")
+                target = worktree / "other" / "nested" / ".git"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                os.link(secret, target)
+                assert_no_git_scan_or_open(worktree, [secret, target], "unreadable_metadata: untracked entries")
+
+            with self.subTest(f"{mode}: other/nested/.git FIFO"):
+                worktree = reset_prepared(sparse_enabled)
+                target = worktree / "other" / "nested" / ".git"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                os.mkfifo(target)
+                assert_no_git_scan_or_open(worktree, [target], "unreadable_metadata: untracked entries")
+
+            with self.subTest(f"{mode}: other/nested git dir containing guarded/zone/secret.txt"):
+                worktree = reset_prepared(sparse_enabled)
+                nested = worktree / "other" / "nested"
+                nested.mkdir(parents=True, exist_ok=True)
+                git(nested, "init", "-q")
+                secret = nested / "guarded" / "zone" / "secret.txt"
+                secret.parent.mkdir(parents=True, exist_ok=True)
+                secret.write_text("SYNTHETIC_INSIDE_NESTED_REPO\n", encoding="utf-8")
+                assert_no_git_scan_or_open(worktree, [secret], "protected_body_present")
+
+        for kind in ("regular", "fifo"):
+            with self.subTest(f"drifted_checkout_loss_refusal: guarded/zone/.git ({kind})"):
+                worktree = reset_prepared(True)
+                sparse_file = Path(
+                    git(worktree, "rev-parse", "--path-format=absolute", "--git-path", "info/sparse-checkout")
+                )
+                sparse_file.write_text("/*\n", encoding="utf-8")
+                git(worktree, "update-ref", "refs/remotes/origin/task/x", self.commit)
+                time.sleep(0.05)
+                git(worktree, "update-index", "--really-refresh")
+                target = worktree / "guarded" / "zone" / ".git"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if kind == "regular":
+                    target.write_text("SYNTHETIC_DRIFT_GITFILE\n", encoding="utf-8")
+                else:
+                    os.mkfifo(target)
+                with (
+                    self._watch_kernel_file_opens([target]) as events,
+                    self._record_all_opens() as (py_opened, os_opened),
+                    self._record_subprocess_runs() as commands,
+                ):
+                    proof = wc.drifted_checkout_loss_refusal(worktree, "task/x")
+                self.assertIsNotNone(proof.refusal)
+                self.assertIn("untracked protected-domain entry guarded/zone/", proof.refusal)
+                self.assertEqual(events, [], f"unexpected kernel open/read events: {events}")
+                self.assertFalse(any(str(target) in o for o in py_opened), py_opened)
+                self.assertFalse(any(str(target) in o for o, _fd in os_opened), os_opened)
+                self.assertEqual([cmd for cmd in commands if "--others" in cmd], [])
+                self.assertEqual([cmd for cmd in commands if "status" in cmd], [])
+
     def test_unreadable_metadata_is_never_read_as_nothing_there(self) -> None:
         worktree = self.prepared()
         with mock.patch.object(wc, "_git_metadata", return_value=None):
@@ -791,9 +1011,7 @@ class ProtectedBodyDomainTests(SyntheticBodyDomain, unittest.TestCase):
                 self.assertFalse(inspection.handoff_clean)
                 self.assertEqual(inspection.fingerprint, "")
                 self.assertFalse([command for command in commands if "status" in command])
-                listings = [command for command in commands if "--others" in command]
-                self.assertEqual(len(listings), 1)
-                self.assertFalse([flag for flag in listings[0] if flag.startswith("--exclude")])
+                self.assertEqual([command for command in commands if "--others" in command], [])
                 self.assertFalse(any("guarded/zone" in name or SYNTHETIC_NAME in name for name in opened))
                 self.assertTrue((worktree / dirt).is_file(), "refusal never deletes the dirt")
                 self.assertFalse(wc.is_reusable_dirt_entry("??", dirt, None, frozenset({dirt})))

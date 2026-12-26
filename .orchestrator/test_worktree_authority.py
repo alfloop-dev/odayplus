@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
 import errno
 import hashlib
 import json
 import os
 import re
+import select
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -1595,7 +1598,16 @@ class ProtectedWorktreeLifecycleTests(unittest.TestCase):
                 self.assertIn("unreadable_metadata: index", refuse() or "")
         worktree_cleanliness.plan_protected_execution(worktree, PROTECTED)
         self.assertIsNone(refuse())
+        real_scandir = os.scandir
+
+        def deny_target_scandir(target="."):
+            if isinstance(target, Path) and target == worktree / PROTECTED[0]:
+                raise PermissionError("denied")
+            return real_scandir(target)
+
         with mock.patch.object(worker_workspace.os, "scandir", side_effect=PermissionError("denied")):
+            self.assertIn("unreadable_metadata: untracked entries", refuse() or "")
+        with mock.patch.object(worker_workspace.os, "scandir", side_effect=deny_target_scandir):
             self.assertIn("unreadable_metadata: worktree", refuse() or "")
         (worktree / "guarded").chmod(0)
         try:
@@ -6134,6 +6146,274 @@ class CrossRepoSparseDisabledRecoveryTests(unittest.TestCase):
             self.assertIn("protected_body_materialized", message or "")
             self.assertFalse(worktree.exists())
             self.assertEqual((aside / self.BODY).read_text(encoding="utf-8"), self.body_text)
+            self.assertEqual(self._out(aside, "symbolic-ref", "HEAD"), f"refs/heads/{self.BRANCH}")
+
+    @contextlib.contextmanager
+    def _watch_kernel_file_opens(self, paths: tuple[Path, ...] | list[Path]):
+        """Observe kernel IN_OPEN/IN_ACCESS events across Python and child processes."""
+        if sys.platform != "linux":
+            self.skipTest("inotify kernel file-access checks require Linux")
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        in_access = 0x00000001
+        in_open = 0x00000020
+        ifd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+        if ifd < 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+        wd_to_path: dict[int, str] = {}
+        events: list[tuple[str, int]] = []
+        try:
+            for path in paths:
+                wd = libc.inotify_add_watch(ifd, os.fsencode(path), in_open | in_access)
+                if wd < 0:
+                    err = ctypes.get_errno()
+                    raise OSError(err, f"inotify_add_watch failed for {path}: {os.strerror(err)}")
+                wd_to_path[wd] = str(path)
+            yield events
+        finally:
+            try:
+                while True:
+                    ready, _, _ = select.select([ifd], [], [], 0.0)
+                    if not ready:
+                        break
+                    try:
+                        data = os.read(ifd, 65536)
+                    except BlockingIOError:
+                        break
+                    if not data:
+                        break
+                    offset = 0
+                    while offset + 16 <= len(data):
+                        wd, mask, _cookie, length = struct.unpack_from("iIII", data, offset)
+                        offset += 16 + length
+                        if wd in wd_to_path:
+                            events.append((wd_to_path[wd], mask))
+            finally:
+                os.close(ifd)
+
+    def _assert_refused_without_kernel_or_git_scan(
+        self,
+        worktree: Path,
+        head: str,
+        watched: list[Path],
+        *,
+        expect_refusal: str,
+        expected_sparse_flag: str = "false",
+        check_retained: bool = True,
+        expected_worktree_exists: bool = True,
+    ) -> None:
+        config = self._config()
+        record = {
+            "id": self.TASK,
+            "owner": "Antigravity",
+            "reviewer": "Claude",
+            **self.record_fields,
+            "review_submission": {"remote_sha": head},
+        }
+        Path(config["paths"]["status_file"]).write_text(json.dumps({"tasks": [record]}), encoding="utf-8")
+        request = supervisor.DeliveryRequest(
+            agent_id="claude",
+            provider="claude",
+            delivery_mode="claude",
+            message="wake",
+            task_id=self.TASK,
+            reason=supervisor.REASON_REVIEW_READY,
+            metadata={"task": record},
+        )
+        commands: list[list[str]] = []
+        real_run = subprocess.run
+
+        def spy_run(args, *a, **kw):
+            commands.append([str(part) for part in args])
+            return real_run(args, *a, **kw)
+
+        with (
+            mock.patch.object(supervisor, "materialize_worker_context_files", return_value=[]),
+            mock.patch.object(supervisor, "write_activity_log", side_effect=lambda _c, event: self.logs.append(event)),
+            mock.patch.object(worktree_cleanliness.subprocess, "run", side_effect=spy_run),
+        ):
+            for round_number in (1, 2):
+                commands.clear()
+                with (
+                    self._watch_kernel_file_opens(watched) as events,
+                    self._recorded_all_opens() as (py_opened, os_opened),
+                ):
+                    asked = worker_workspace.worker_workspace_lease_refusal(
+                        config, self.state, request, target_agent="Claude"
+                    )
+                    ok, message = supervisor.prepare_worker_workspace(
+                        config, self.state, request, queue_event_id="event", target_agent="Claude", base_cache={}
+                    )
+                self.assertIn(expect_refusal, asked or "", f"round {round_number}: {asked}")
+                self.assertFalse(ok, f"round {round_number}: {message}")
+                self.assertIn(expect_refusal, message or "", f"round {round_number}: {message}")
+                if expected_sparse_flag == "false":
+                    self.assertNotEqual(asked, self.DISABLED_REFUSAL, f"round {round_number}: {asked}")
+                self.assertEqual(events, [], f"round {round_number}: unexpected kernel opens: {events}")
+                for target in watched:
+                    self.assertFalse(
+                        any(str(target) in path for path in py_opened),
+                        f"round {round_number}: unexpected open() on {target}: {py_opened}",
+                    )
+                    self.assertFalse(
+                        any(str(target) in path for path, _fd in os_opened),
+                        f"round {round_number}: unexpected os.open() on {target}: {os_opened}",
+                    )
+                self.assertEqual(
+                    [cmd for cmd in commands if "--others" in cmd],
+                    [],
+                    f"round {round_number}: unexpected git --others: {commands}",
+                )
+                self.assertEqual(
+                    [cmd for cmd in commands if "status" in cmd],
+                    [],
+                    f"round {round_number}: unexpected git status: {commands}",
+                )
+        self.assertEqual(self._registrations(self.BRANCH), [str(worktree)])
+        if check_retained:
+            self.assertEqual(self._retained(), [], "nothing was moved")
+        self.assertEqual(worktree.exists(), expected_worktree_exists)
+        self.assertNotIn("worker_worktree_rebuilt", [event.get("type") for event in self.logs])
+        self.assertEqual(self._out(worktree, "config", "--worktree", "core.sparseCheckout"), expected_sparse_flag)
+
+    def test_refuses_untracked_nested_git_without_subprocess_or_python_opens(self) -> None:
+        with self.subTest("control: raw git ls-files --others opens tests/sources/.git"):
+            control = Path(self.tmp.name) / "control-git-others"
+            control.mkdir()
+            self._git(control, "init", "-q")
+            (control / "README.md").write_text("control\n", encoding="utf-8")
+            self._git(control, "add", "README.md")
+            self._git(control, "commit", "-q", "-m", "init")
+            dot_git = control / "tests" / "sources" / ".git"
+            dot_git.parent.mkdir(parents=True, exist_ok=True)
+            dot_git.write_text("SYNTHETIC_CONTROL_SECRET\n", encoding="utf-8")
+            with self._watch_kernel_file_opens([dot_git]) as events:
+                subprocess.run(
+                    ["git", "ls-files", "-z", "--others"], cwd=control, capture_output=True, check=True
+                )
+            self.assertTrue(events, "expected git ls-files --others to open tests/sources/.git")
+
+        with self.subTest("sparse=false: tests/sources/.git regular file"):
+            self.setUp()
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            target = worktree / "tests" / "sources" / ".git"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("SYNTHETIC_PROTECTED_GITFILE\n", encoding="utf-8")
+            self._assert_refused_without_kernel_or_git_scan(
+                worktree, head, [target], expect_refusal="protected_body_present"
+            )
+
+        with self.subTest("sparse=false: tests/sources/.git symlink to protected body"):
+            self.setUp()
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            secret = Path(self.tmp.name) / "nested-symlink-secret.txt"
+            secret.write_text("SYNTHETIC_SYMLINK_SECRET\n", encoding="utf-8")
+            target = worktree / "tests" / "sources" / ".git"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.symlink_to(secret)
+            self._assert_refused_without_kernel_or_git_scan(
+                worktree, head, [secret], expect_refusal="protected_body_present"
+            )
+
+        with self.subTest("sparse=false: tests/sources/.git hard link to protected body"):
+            self.setUp()
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            secret = Path(self.tmp.name) / "nested-hardlink-secret.txt"
+            secret.write_text("SYNTHETIC_HARDLINK_SECRET\n", encoding="utf-8")
+            target = worktree / "tests" / "sources" / ".git"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.link(secret, target)
+            self._assert_refused_without_kernel_or_git_scan(
+                worktree, head, [secret, target], expect_refusal="protected_body_present"
+            )
+
+        with self.subTest("sparse=false: tests/sources/.git FIFO"):
+            self.setUp()
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            target = worktree / "tests" / "sources" / ".git"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.mkfifo(target)
+            self._assert_refused_without_kernel_or_git_scan(
+                worktree, head, [target], expect_refusal="protected_body_present"
+            )
+
+        with self.subTest("sparse=false: other/tests/sources/.git regular file"):
+            self.setUp()
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            target = worktree / "other" / "tests" / "sources" / ".git"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("SYNTHETIC_OTHER_DOMAIN_GITFILE\n", encoding="utf-8")
+            self._assert_refused_without_kernel_or_git_scan(
+                worktree, head, [target], expect_refusal="protected_body_present"
+            )
+
+        with self.subTest("sparse=false: other/nested/.git symlink to protected body"):
+            self.setUp()
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            secret = Path(self.tmp.name) / "outside-symlink-secret.txt"
+            secret.write_text("SYNTHETIC_OUTSIDE_SYMLINK\n", encoding="utf-8")
+            target = worktree / "other" / "nested" / ".git"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.symlink_to(secret)
+            self._assert_refused_without_kernel_or_git_scan(
+                worktree, head, [secret], expect_refusal="unreadable_metadata: untracked entries"
+            )
+
+        with self.subTest("sparse=false: other/nested/.git FIFO"):
+            self.setUp()
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            target = worktree / "other" / "nested" / ".git"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.mkfifo(target)
+            self._assert_refused_without_kernel_or_git_scan(
+                worktree, head, [target], expect_refusal="unreadable_metadata: untracked entries"
+            )
+
+        for kind in ("regular", "fifo"):
+            with self.subTest(f"SPARSE_PATTERN_DRIFT: tests/sources/.git ({kind})"):
+                self.setUp()
+                worktree, head = self._pushed_cross_repo_checkout()
+                self._sparse_file(worktree).write_text("/*\n", encoding="utf-8")
+                target = worktree / "tests" / "sources" / ".git"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if kind == "regular":
+                    target.write_text("SYNTHETIC_DRIFT_GITFILE\n", encoding="utf-8")
+                else:
+                    os.mkfifo(target)
+                self._assert_refused_without_kernel_or_git_scan(
+                    worktree,
+                    head,
+                    [target],
+                    expect_refusal="rebuild_refused: untracked protected-domain entry tests/sources/",
+                    expected_sparse_flag="true",
+                )
+
+        with self.subTest("sparse=false: interrupted aside checkout tests/sources/.git"):
+            self.setUp()
+            worktree, head = self._pushed_cross_repo_checkout()
+            self._disable_sparse(worktree)
+            target = worktree / "tests" / "sources" / ".git"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("SYNTHETIC_ASIDE_GITFILE\n", encoding="utf-8")
+            aside = worktree.with_name(f"{worktree.name}.retained_20261226T000000000000Z")
+            self._git(self.checkout, "worktree", "move", str(worktree), str(aside))
+            aside_target = aside / "tests" / "sources" / ".git"
+            self._assert_refused_without_kernel_or_git_scan(
+                aside,
+                head,
+                [aside_target],
+                expect_refusal="protected_body_present",
+                check_retained=False,
+                expected_worktree_exists=True,
+            )
+            self.assertFalse(worktree.exists())
             self.assertEqual(self._out(aside, "symbolic-ref", "HEAD"), f"refs/heads/{self.BRANCH}")
 
 
