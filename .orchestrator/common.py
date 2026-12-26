@@ -1158,12 +1158,12 @@ def terminate_supervisor_processes(
     clear stragglers and the watchdog uses it to replace a heartbeat-stale one
     that still holds the lock.  Identity is re-verified before each signal, so a
     pid that exits and is recycled mid-shutdown is never signalled.  ``only``
-    leaves alone whatever started after the caller listed them.  Returns
+    are the ones the caller listed earlier; what started since is left alone.  Returns
     ``{pid: stopped}`` for every supervisor that was signalled.
     """
     results: dict[int, bool] = {}
-    for pid in iter_supervisor_pids(repo_root):
-        if pid == exclude_pid or (only is not None and pid not in only):
+    for pid in iter_supervisor_pids(repo_root) if only is None else only:
+        if pid == exclude_pid or not pid_is_supervisor_process(pid, repo_root):
             continue
         try:
             os.kill(pid, signal.SIGTERM)

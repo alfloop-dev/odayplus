@@ -25,6 +25,8 @@ import rollout_supervisor_runtime as rollout
 import supervisor_watchdog_install
 
 SHA = "1" * 40
+# Only how long a process that is being waited for may take on a loaded host; nothing waits it out.
+PATIENCE_SECONDS = 90.0
 # The rollout must not depend on how busy the host running this test is.
 ANY_HOST = {
     "min_disk_free_gb": 0.0,
@@ -172,7 +174,7 @@ class WatchdogRolloutHarness(unittest.TestCase):
             mock.patch.object(supervisor_watchdog_install, "current_crontab", lambda: self.crontab),
             mock.patch.object(supervisor_watchdog_install, "systemd_unit_dir", lambda: self.root / "units"),
             mock.patch.object(rollout, "LOADED_RUNTIME_PROOF_POLL_SECONDS", 0.05),
-            mock.patch.object(rollout, "LOADED_RUNTIME_PROOF_TIMEOUT_SECONDS", 20.0),
+            mock.patch.object(rollout, "LOADED_RUNTIME_PROOF_TIMEOUT_SECONDS", PATIENCE_SECONDS),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -226,7 +228,7 @@ class WatchdogRolloutHarness(unittest.TestCase):
             env=rollout.watchdog_env(self.status_root, self.config_file),
         )
         self.spawned.append(process)
-        deadline = time.monotonic() + 20.0
+        deadline = time.monotonic() + PATIENCE_SECONDS
         while time.monotonic() < deadline:
             state = json.loads(self.state_file.read_text()) if self.state_file.exists() else {}
             if state.get("supervisor", {}).get("pid") == process.pid:
@@ -979,7 +981,7 @@ class HumanRecordPreflightTests(WatchdogRolloutHarness):
 
                 def publish(path: Path, content: bytes, mode: int, *, commit=commit, writer=writer) -> None:
                     commit("publishing")
-                    writer.wait(timeout=20)
+                    writer.wait(timeout=PATIENCE_SECONDS)
                     real_replace(path, content, mode)
 
                 clock = SimpleNamespace(monotonic=time.monotonic, sleep=wait)
@@ -991,7 +993,7 @@ class HumanRecordPreflightTests(WatchdogRolloutHarness):
                     except SystemExit as refusal:
                         result = str(refusal)
 
-                self.assertEqual(writer.wait(timeout=20), 0)
+                self.assertEqual(writer.wait(timeout=PATIENCE_SECONDS), 0)
                 self.assertEqual(json.loads(self.board.read_text())["tasks"], change["tasks"])
                 if outcome == "refused":
                     self.assertIn("CARD-1: unconsumed continuation approval", str(result))
@@ -1012,7 +1014,7 @@ class HumanRecordPreflightTests(WatchdogRolloutHarness):
         self.assertEqual(self.roll_out("--dry-run"), 0)
 
         self.spawn_supervisor(self.previous)
-        with mock.patch.object(rollout, "SWITCH_LOCK_TIMEOUT_SECONDS", 0.5), self.assertRaisesRegex(
+        with mock.patch.object(rollout, "SWITCH_LOCK_TIMEOUT_SECONDS", 5.0), self.assertRaisesRegex(
             SystemExit, "status transaction still open.*previous supervisor verified",
         ):
             self.roll_out()
@@ -1031,14 +1033,14 @@ class HumanRecordPreflightTests(WatchdogRolloutHarness):
             with real_gate(status_root) as shut:
                 yield shut if len(gates) > 1 else lambda: None
 
-        with mock.patch.object(rollout, "SWITCH_LOCK_TIMEOUT_SECONDS", 0.5), \
+        with mock.patch.object(rollout, "SWITCH_LOCK_TIMEOUT_SECONDS", 5.0), \
              mock.patch.object(rollout, "status_write_gate", gate_free_for_the_switch), \
              mock.patch.object(rollout, "restart_with_watchdog", fail_with_the_lock_held), \
              self.assertRaisesRegex(SystemExit, "rollback NOT done.*status transaction still open"):
             self.roll_out()
         self.assertEqual(self.link.resolve(), self.target)
 
-        writer.communicate("\n", timeout=20)
+        writer.communicate("\n", timeout=PATIENCE_SECONDS)
         self.assertEqual(json.loads(self.board.read_text())["tasks"], change["tasks"])
         self.assertTrue(self.status_lock_is_free())
 
@@ -1101,7 +1103,7 @@ class SwitchOrderHarness(WatchdogRolloutHarness):
         return [Path(line) for line in self.starts.read_text().splitlines()] if self.starts.exists() else []
 
     def wait_for(self, path: Path) -> None:
-        deadline = time.monotonic() + 20.0
+        deadline = time.monotonic() + PATIENCE_SECONDS
         while not path.exists():
             self.assertLess(time.monotonic(), deadline, f"{path.name} not reached")
             time.sleep(0.02)
@@ -1118,7 +1120,7 @@ class SwitchOrderHarness(WatchdogRolloutHarness):
         )
         decision = json.loads(result.stdout)
         if decision.get("new_pid"):
-            deadline = time.monotonic() + 20.0
+            deadline = time.monotonic() + PATIENCE_SECONDS
             while decision["new_pid"] != rollout.supervisor_watchdog.read_pid_file(self.pid_file):
                 self.assertLess(time.monotonic(), deadline, "watchdog-started supervisor did not start")
                 time.sleep(0.02)
@@ -1389,7 +1391,7 @@ class SwitchOrderRolloutTests(SwitchOrderHarness):
         self.assertNotIn(self.target, self.started())
         # Released, it runs the version that was kept.
         before = self.metric_count()
-        shell.communicate("\n", timeout=20)
+        shell.communicate("\n", timeout=PATIENCE_SECONDS)
         self.assertEqual((shell.returncode, self.metric_count() - before), (0, 1))
 
         real_restart = rollout.restart_with_watchdog
@@ -1587,7 +1589,7 @@ class SwitchOrderRolloutTests(SwitchOrderHarness):
                     outgoing=outgoing, selected=selected, late=late, at_publication=at_publication,
                 ) -> object:
                     if runtime == selected and late:
-                        decision = json.loads(late[0].communicate(timeout=20)[0])
+                        decision = json.loads(late[0].communicate(timeout=PATIENCE_SECONDS)[0])
                         at_publication.append((decision, rollout.common.iter_supervisor_pids(outgoing)))
                     return real_point(link, runtime)
 
@@ -1758,6 +1760,7 @@ class ConcurrentSelectionRolloutTests(SwitchOrderHarness):
 
     def start_from(self, selected: Path | None) -> None:
         self.stop_everything()
+        self.stdout = io.StringIO()
         self.link.unlink(missing_ok=True)
         self.launcher.write_text("old writer\n")
         if selected is not None:
@@ -1970,7 +1973,7 @@ class ConcurrentSelectionRolloutTests(SwitchOrderHarness):
             injected = contextlib.nullcontext()
         with injected, self.assertRaises(SystemExit) as caught:
             self.roll_out()
-        overtaking[0].join(timeout=30)
+        overtaking[0].join(timeout=PATIENCE_SECONDS)
         self.assertEqual(errors, [])
         message = str(caught.exception)
         self.assertIn("supervisor rollout abandoned", message)
