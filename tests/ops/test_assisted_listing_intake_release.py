@@ -9,6 +9,7 @@ canary ladder blocking, and the governed cutover gate.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import shutil
@@ -38,6 +39,22 @@ from modules.listing.application.intake_release_governance import (
 @pytest.fixture(scope="module")
 def config():
     return load_release_config()
+
+
+@pytest.fixture(scope="module")
+def passing_shadow(config, tmp_path_factory) -> dict:
+    return drills.run_shadow_drill(
+        config, tmp_path_factory.mktemp("passing-shadow"), volume=12
+    )
+
+
+def _prior_passing(passing_shadow: dict) -> dict[str, dict]:
+    prior = {
+        name: {"passed": True}
+        for name in ("readiness", "migration", "killswitch", "restore", "canary", "uat")
+    }
+    prior["shadow"] = copy.deepcopy(passing_shadow)
+    return prior
 
 
 @pytest.fixture()
@@ -271,16 +288,643 @@ def test_migration_drill_malformed_history_fails_closed(tmp_path, monkeypatch, f
 def test_shadow_drill_meets_acceptance(config, tmp_path: Path) -> None:
     result = drills.run_shadow_drill(config, tmp_path / "shadow", volume=12)
     assert result["passed"] is True, result["checks"]
+    assert result["environment"] == "staging-surrogate"
+    assert result["unmeasured_metrics"] == []
+    assert result["duplicate_mismatches"] == []
+    assert result["non_duplicate_identity_mismatches"] == []
+    assert result["field_parity_mismatches"] == []
+    identity_ev = result["identity_evidence"]
+    assert len(identity_ev["duplicate_pairs"]) == 4
+    assert all(p["agreed"] is True for p in identity_ev["duplicate_pairs"])
+    assert len(identity_ev["ambiguous_groups"]) == 2
+    assert all(g["routed_to_review"] is True for g in identity_ev["ambiguous_groups"])
+    assert len(identity_ev["standalone_new_intakes"]) == 2
+    assert all(s["matched_expected"] is True for s in identity_ev["standalone_new_intakes"])
     metrics = result["metrics"]
     assert metrics["ambiguous_auto_merges"] == 0
     assert metrics["automatic_candidate_promotions"] == 0
     assert metrics["tenant_scope_isolation_pass_rate"] == 1.0
     assert metrics["unknown_blocked_sources_fail_closed_rate"] == 1.0
+    assert metrics["exact_duplicate_agreement"] == 1.0
+    assert metrics["material_field_parity"] == 1.0
     assert metrics["snapshot_checksum_reconciliation_rate"] == 1.0
     assert metrics["audit_outbox_loss"] == 0
+    assert metrics["audit_missing"] == 0
+    assert metrics["audit_extra"] == 0
+    assert metrics["outbox_missing"] == 0
+    assert metrics["outbox_extra"] == 0
+    assert metrics["blocking_findings"] == 0
     assert result["audit_chain_valid"] is True
+    assert result["snapshot_reconciliation"] == {
+        "reconciled": 8,
+        "missing": 0,
+        "corrupt": 0,
+        "orphans": 0,
+    }
+    assert result["ambiguous_groups_routed_to_review"] == 2
+    denoms = result["metric_denominators"]
+    assert denoms["exact_duplicate_agreement"] == {
+        "numerator": 4,
+        "denominator": 4,
+        "unpaired_rows": 0,
+        "ambiguous_group_rows": 4,
+        "measured": True,
+    }
+    assert denoms["non_duplicate_identity_outcomes"] == {
+        "numerator": 2,
+        "denominator": 2,
+        "ambiguous_base_rows": 2,
+        "unpaired_rows": 0,
+        "measured": True,
+    }
+    assert denoms["ambiguous_auto_merges"] == {
+        "numerator": 0,
+        "denominator": 2,
+        "routed_to_review": 2,
+        "measured": True,
+    }
+    assert denoms["material_field_parity"] == {
+        "numerator": 12,
+        "denominator": 12,
+        "compared": 12,
+        "uncomparable": 0,
+        "measured": True,
+    }
+    assert denoms["tenant_scope_isolation_pass_rate"] == {
+        "numerator": 3,
+        "denominator": 3,
+        "unmeasured_probes": 0,
+        "measured": True,
+    }
+    assert denoms["unknown_blocked_sources_fail_closed_rate"] == {
+        "numerator": 3,
+        "denominator": 3,
+        "measured": True,
+    }
+    assert result["audit_outbox_reconciliation"]["audit"]["expected"] == 12
+    assert result["audit_outbox_reconciliation"]["audit"]["actual"] == 12
+    assert result["audit_outbox_reconciliation"]["audit"]["passed"] is True
+    assert result["audit_outbox_reconciliation"]["outbox"]["expected"] == 12
+    assert result["audit_outbox_reconciliation"]["outbox"]["actual"] == 12
+    assert result["audit_outbox_reconciliation"]["outbox"]["passed"] is True
     # honesty marker: production 7d/10k window remains a release gate
+    assert result["not_executed_targets"][0]["target"] == "production_shadow_window_7d_or_10k_rows"
     assert result["not_executed_targets"][0]["release_gate"] is True
+    ok, errors = drills.validate_shadow_drill_result(result, config)
+    assert ok is True, errors
+
+
+def test_shadow_drill_zero_volume_fails_unmeasured(config, tmp_path: Path) -> None:
+    result = drills.run_shadow_drill(config, tmp_path / "shadow-zero", volume=0)
+    assert result["passed"] is False
+    assert result["environment"] == "staging-surrogate"
+    assert result["volume"] == 0
+    for key in (
+        "exact_duplicate_agreement",
+        "non_duplicate_identity_outcomes",
+        "material_field_parity",
+        "tenant_scope_isolation_pass_rate",
+        "snapshot_checksum_reconciliation_rate",
+        "audit_outbox_loss",
+        "ambiguous_auto_merges",
+        "automatic_candidate_promotions",
+    ):
+        assert key in result["unmeasured_metrics"]
+        assert result["checks"][key] is False
+    assert result["metrics"]["exact_duplicate_agreement"] is None
+    assert result["metrics"]["material_field_parity"] is None
+    assert result["metrics"]["tenant_scope_isolation_pass_rate"] is None
+    assert result["metrics"]["snapshot_checksum_reconciliation_rate"] is None
+    assert result["metrics"]["audit_outbox_loss"] is None
+    assert result["metric_denominators"]["exact_duplicate_agreement"]["denominator"] == 0
+    assert result["metric_denominators"]["material_field_parity"]["denominator"] == 0
+    assert result["metric_denominators"]["snapshot_checksum_reconciliation_rate"]["denominator"] == 0
+    assert result["not_executed_targets"][0]["target"] == "production_shadow_window_7d_or_10k_rows"
+    assert result["not_executed_targets"][0]["release_gate"] is True
+
+
+def test_shadow_drill_single_sample_fails_zero_pairs(config, tmp_path: Path) -> None:
+    result = drills.run_shadow_drill(config, tmp_path / "shadow-one", volume=1)
+    assert result["passed"] is False
+    assert result["metrics"]["exact_duplicate_agreement"] is None
+    assert "exact_duplicate_agreement" in result["unmeasured_metrics"]
+    assert "ambiguous_auto_merges" in result["unmeasured_metrics"]
+    assert result["checks"]["exact_duplicate_agreement"] is False
+    assert result["checks"]["ambiguous_auto_merges"] is False
+    assert result["metric_denominators"]["exact_duplicate_agreement"] == {
+        "numerator": 0,
+        "denominator": 0,
+        "unpaired_rows": 1,
+        "ambiguous_group_rows": 0,
+        "measured": False,
+    }
+    assert result["metric_denominators"]["material_field_parity"] == {
+        "numerator": 1,
+        "denominator": 1,
+        "compared": 1,
+        "uncomparable": 0,
+        "measured": True,
+    }
+    assert result["snapshot_reconciliation"] == {
+        "reconciled": 1,
+        "missing": 0,
+        "corrupt": 0,
+        "orphans": 0,
+    }
+    assert result["audit_outbox_reconciliation"]["audit"]["actual"] == 1
+    assert result["audit_outbox_reconciliation"]["outbox"]["actual"] == 1
+    ok, errors = drills.validate_shadow_drill_result(result, config)
+    assert ok is False
+    assert errors
+
+
+def test_shadow_drill_odd_sample_records_unpaired_row_and_passes(config, tmp_path: Path) -> None:
+    result = drills.run_shadow_drill(config, tmp_path / "shadow-seven", volume=7)
+    assert result["passed"] is True, result["checks"]
+    assert result["ambiguous_groups_routed_to_review"] == 1
+    assert result["metric_denominators"]["exact_duplicate_agreement"] == {
+        "numerator": 2,
+        "denominator": 2,
+        "unpaired_rows": 1,
+        "ambiguous_group_rows": 2,
+        "measured": True,
+    }
+    assert result["metric_denominators"]["non_duplicate_identity_outcomes"] == {
+        "numerator": 2,
+        "denominator": 2,
+        "ambiguous_base_rows": 1,
+        "unpaired_rows": 1,
+        "measured": True,
+    }
+    assert result["non_duplicate_identity_mismatches"] == []
+    assert [e["role"] for e in result["identity_evidence"]["standalone_new_intakes"]] == [
+        "ambiguous_base",
+        "unpaired",
+    ]
+    assert result["metric_denominators"]["ambiguous_auto_merges"] == {
+        "numerator": 0,
+        "denominator": 1,
+        "routed_to_review": 1,
+        "measured": True,
+    }
+    assert result["metric_denominators"]["material_field_parity"] == {
+        "numerator": 7,
+        "denominator": 7,
+        "compared": 7,
+        "uncomparable": 0,
+        "measured": True,
+    }
+    assert result["snapshot_reconciliation"] == {
+        "reconciled": 5,
+        "missing": 0,
+        "corrupt": 0,
+        "orphans": 0,
+    }
+    assert result["audit_outbox_reconciliation"]["audit"]["actual"] == 7
+    assert result["audit_outbox_reconciliation"]["outbox"]["actual"] == 7
+    ok, errors = drills.validate_shadow_drill_result(result, config)
+    assert ok is True, errors
+
+
+@pytest.mark.parametrize("volume", [2, 3, 4, 5])
+def test_shadow_drill_without_ambiguous_group_fails_unmeasured(
+    config, tmp_path: Path, volume: int
+) -> None:
+    result = drills.run_shadow_drill(config, tmp_path / f"shadow-{volume}", volume=volume)
+    assert result["ambiguous_groups_routed_to_review"] == 0
+    assert "ambiguous_auto_merges" in result["unmeasured_metrics"]
+    assert result["metrics"]["ambiguous_auto_merges"] is None
+    assert result["metric_denominators"]["ambiguous_auto_merges"] == {
+        "numerator": 0,
+        "denominator": 0,
+        "routed_to_review": 0,
+        "measured": False,
+    }
+    assert result["checks"]["ambiguous_auto_merges"] is False
+    assert result["passed"] is False
+    ok, errors = drills.validate_shadow_drill_result(result, config)
+    assert ok is False
+    assert errors
+
+
+def test_shadow_drill_ambiguous_rows_use_real_match_listing_and_corpus_ids(
+    config, tmp_path: Path, monkeypatch
+) -> None:
+    from modules.external_data.application import assisted_intake
+
+    observed_outcomes: list[tuple[str, str | None]] = []
+    original_match = assisted_intake.match_listing
+
+    def spy_match(**kwargs):
+        res = original_match(**kwargs)
+        if res.outcome == "POSSIBLE_MATCH":
+            observed_outcomes.append((res.outcome, res.target_listing_id))
+        return res
+
+    review_calls: list[tuple[str, list[str]]] = []
+    original_route = drills.IntakeWorkflowService.route_review_from_matching
+
+    def spy_route(self, intake_id, candidates, context):
+        review_calls.append((intake_id, list(candidates)))
+        return original_route(self, intake_id, candidates, context)
+
+    monkeypatch.setattr(assisted_intake, "match_listing", spy_match)
+    monkeypatch.setattr(drills.IntakeWorkflowService, "route_review_from_matching", spy_route)
+
+    result = drills.run_shadow_drill(config, tmp_path / "ambig-real", volume=12)
+    assert result["passed"] is True, result["checks"]
+    assert observed_outcomes == [
+        ("POSSIBLE_MATCH", "L-SHADOW-0004"),
+        ("POSSIBLE_MATCH", "L-SHADOW-0010"),
+    ]
+    assert review_calls == [
+        ("IN-SHADOW-0005", ["L-SHADOW-0004"]),
+        ("IN-SHADOW-0011", ["L-SHADOW-0010"]),
+    ]
+    assert result["ambiguous_groups_routed_to_review"] == 2
+    assert result["metrics"]["ambiguous_auto_merges"] == 0
+
+
+@pytest.mark.parametrize("bypass_outcome", ["EXACT_DUPLICATE", "REVISION"])
+def test_shadow_drill_detects_ambiguous_auto_merge_via_resolve_match(
+    config, tmp_path: Path, monkeypatch, bypass_outcome: str
+) -> None:
+    def bypass_route(self, intake_id, candidates, context):
+        reviewer_ctx = drills._svc_context(
+            drills.STAGING_TENANT_A,
+            f"bypass-{intake_id}",
+            role="EXPANSION_MANAGER",
+            actor_id="synthetic-reviewer",
+        )
+        return self.resolve_match(intake_id, bypass_outcome, candidates[0], reviewer_ctx)
+
+    monkeypatch.setattr(drills.IntakeWorkflowService, "route_review_from_matching", bypass_route)
+    result = drills.run_shadow_drill(config, tmp_path / f"bypass-{bypass_outcome}", volume=12)
+    assert result["metrics"]["ambiguous_auto_merges"] == 2
+    assert result["ambiguous_groups_routed_to_review"] == 0
+    assert result["metric_denominators"]["ambiguous_auto_merges"] == {
+        "numerator": 2,
+        "denominator": 2,
+        "routed_to_review": 0,
+        "measured": True,
+    }
+    assert result["checks"]["ambiguous_auto_merges"] is False
+    assert result["passed"] is False
+    ok, errors = drills.validate_shadow_drill_result(result, config)
+    assert ok is False
+    assert errors
+
+
+def test_shadow_drill_rejects_ambiguous_bypassed_as_new(
+    config, tmp_path: Path, monkeypatch
+) -> None:
+    def bypass_route_new(self, intake_id, candidates, context):
+        reviewer_ctx = drills._svc_context(
+            drills.STAGING_TENANT_A,
+            f"bypass-new-{intake_id}",
+            role="EXPANSION_MANAGER",
+            actor_id="synthetic-reviewer",
+        )
+        return self.resolve_match(intake_id, "NEW", None, reviewer_ctx)
+
+    monkeypatch.setattr(drills.IntakeWorkflowService, "route_review_from_matching", bypass_route_new)
+    result = drills.run_shadow_drill(config, tmp_path / "bypass-new", volume=12)
+    assert result["ambiguous_groups_routed_to_review"] == 0
+    assert result["checks"]["ambiguous_auto_merges"] is False
+    assert result["passed"] is False
+    ok, errors = drills.validate_shadow_drill_result(result, config)
+    assert ok is False
+    assert errors
+
+
+@pytest.mark.parametrize("misclassified_outcome", ["EXACT_DUPLICATE", "REVISION", "NEW"])
+def test_shadow_drill_rejects_partial_matcher_misclassification_of_ambiguous_sample(
+    config, tmp_path: Path, monkeypatch, misclassified_outcome: str
+) -> None:
+    from modules.external_data.application import assisted_intake
+
+    original_match = assisted_intake.match_listing
+
+    def faulty_match(**kwargs):
+        if kwargs.get("canonical_url") == "https://591.com.tw/shadow-0002-ambig.html":
+            if misclassified_outcome in ("EXACT_DUPLICATE", "REVISION"):
+                return assisted_intake.MatchResult(
+                    outcome=misclassified_outcome,
+                    confidence=0.99,
+                    target_listing_id="L-SHADOW-0004",
+                    signals=(),
+                    summary=f"injected {misclassified_outcome}",
+                    candidate_listing_ids=("L-SHADOW-0004",),
+                )
+            return assisted_intake.MatchResult(
+                outcome="NEW",
+                confidence=0.1,
+                target_listing_id=None,
+                signals=(),
+                summary="injected NEW",
+                candidate_listing_ids=(),
+            )
+        return original_match(**kwargs)
+
+    monkeypatch.setattr(assisted_intake, "match_listing", faulty_match)
+    result = drills.run_shadow_drill(
+        config, tmp_path / f"partial-misclass-{misclassified_outcome}", volume=24
+    )
+    assert result["passed"] is False
+    assert result["checks"]["ambiguous_auto_merges"] is False
+    assert result["ambiguous_groups_routed_to_review"] == 3
+    expected_auto_merges = 1 if misclassified_outcome in ("EXACT_DUPLICATE", "REVISION") else 0
+    assert result["metrics"]["ambiguous_auto_merges"] == expected_auto_merges
+    assert result["metric_denominators"]["ambiguous_auto_merges"] == {
+        "numerator": expected_auto_merges,
+        "denominator": 4,
+        "routed_to_review": 3,
+        "measured": True,
+    }
+    ok, errors = drills.validate_shadow_drill_result(result, config)
+    assert ok is False
+    assert errors
+
+
+@pytest.mark.parametrize(
+    "volume,target_url,expected_intake_id",
+    [
+        (12, "https://591.com.tw/shadow-0002.html", "IN-SHADOW-0004"),
+        (7, "https://591.com.tw/shadow-0003.html", "IN-SHADOW-0006"),
+    ],
+)
+def test_shadow_drill_rejects_unexpected_possible_match_on_non_ambiguous_row(
+    config, tmp_path: Path, monkeypatch, volume: int, target_url: str, expected_intake_id: str
+) -> None:
+    from modules.external_data.application import assisted_intake
+
+    original_match = assisted_intake.match_listing
+
+    def faulty_match(**kwargs):
+        if kwargs.get("canonical_url") == target_url:
+            return assisted_intake.MatchResult(
+                outcome="POSSIBLE_MATCH",
+                confidence=0.65,
+                target_listing_id="L-SHADOW-0000",
+                signals=(),
+                summary="injected unexpected POSSIBLE_MATCH",
+                candidate_listing_ids=("L-SHADOW-0000",),
+            )
+        return original_match(**kwargs)
+
+    monkeypatch.setattr(assisted_intake, "match_listing", faulty_match)
+    result = drills.run_shadow_drill(
+        config, tmp_path / f"unexpected-pm-{expected_intake_id}", volume=volume
+    )
+    assert result["passed"] is False
+    assert result["checks"]["ambiguous_auto_merges"] is False
+    assert expected_intake_id in result["unexpected_possible_match_intakes"]
+    ok, errors = drills.validate_shadow_drill_result(result, config)
+    assert ok is False
+    assert errors
+
+
+@pytest.mark.parametrize("field,bad_value", [
+    ("address", "新北市板橋區文化路99號"),
+    ("rent", 99999.0),
+])
+def test_shadow_drill_detects_single_side_field_deviation(
+    config, tmp_path: Path, monkeypatch, field: str, bad_value
+) -> None:
+    from modules.external_data.application import assisted_intake
+
+    original_parse = assisted_intake.parse_snapshot
+    calls = {"count": 0}
+
+    def skewed_parse(retrieval):
+        parsed = original_parse(retrieval)
+        calls["count"] += 1
+        if calls["count"] == 4:
+            parsed[field]["normalizedValue"] = bad_value
+        return parsed
+
+    monkeypatch.setattr(assisted_intake, "parse_snapshot", skewed_parse)
+    result = drills.run_shadow_drill(config, tmp_path / f"skew-{field}", volume=12)
+    assert result["passed"] is False
+    assert result["checks"]["material_field_parity"] is False
+    assert result["metrics"]["material_field_parity"] == pytest.approx(11 / 12)
+    assert result["metric_denominators"]["material_field_parity"]["numerator"] == 11
+    assert result["metric_denominators"]["material_field_parity"]["denominator"] == 12
+    assert len(result["field_parity_mismatches"]) == 1
+    assert field in result["field_parity_mismatches"][0]["diffs"]
+
+
+def test_shadow_drill_rejects_uncomparable_missing_fields(
+    config, tmp_path: Path, monkeypatch
+) -> None:
+    from modules.listing.application import pipeline
+
+    original_import = pipeline.ListingPipeline.import_records
+
+    def uncomparable_import(self, records, *, source_id=None, imported_at=None):
+        res = original_import(self, records, source_id=source_id, imported_at=imported_at)
+        items = list(res.records)
+        items[0] = pipeline.ListingPipelineRecord(
+            source_record=items[0].source_record,
+            status=pipeline.ListingPipelineStatus.RAW,
+            listing=None,
+            address=None,
+        )
+        return pipeline.ListingImportResult(
+            records=tuple(items),
+            imported_at=res.imported_at,
+            source_system=res.source_system,
+            snapshot_id=res.snapshot_id,
+        )
+
+    monkeypatch.setattr(pipeline.ListingPipeline, "import_records", uncomparable_import)
+    result = drills.run_shadow_drill(config, tmp_path / "uncomparable", volume=6)
+    assert result["passed"] is False
+    assert result["checks"]["material_field_parity"] is False
+    assert result["metric_denominators"]["material_field_parity"]["uncomparable"] == 1
+    assert result["metric_denominators"]["material_field_parity"]["compared"] == 5
+    assert result["field_parity_mismatches"][0]["reason"] == "missing_comparable_fields"
+
+
+def test_shadow_drill_propagates_non_auth_isolation_exception(
+    config, tmp_path: Path, monkeypatch
+) -> None:
+    from shared.infrastructure.object_store.client import InMemoryObjectStore
+
+    original_upload = InMemoryObjectStore.upload_object
+
+    def broken_upload(self, tenant_id, bucket, key, data, content_type, if_generation_match=0):
+        if tenant_id == drills.STAGING_TENANT_B:
+            raise RuntimeError("unexpected storage outage")
+        return original_upload(
+            self, tenant_id, bucket, key, data, content_type, if_generation_match=if_generation_match
+        )
+
+    monkeypatch.setattr(InMemoryObjectStore, "upload_object", broken_upload)
+    with pytest.raises(RuntimeError, match="unexpected storage outage"):
+        drills.run_shadow_drill(config, tmp_path / "iso-runtime-err", volume=6)
+
+
+@pytest.mark.parametrize("mode", ["wrong_reason", "silent_allow"])
+def test_shadow_drill_rejects_non_tenant_isolation_outcome(
+    config, tmp_path: Path, monkeypatch, mode: str
+) -> None:
+    from shared.infrastructure.object_store.client import (
+        InMemoryObjectStore,
+        ResidencyDeniedError,
+    )
+
+    original_upload = InMemoryObjectStore.upload_object
+
+    def flawed_upload(self, tenant_id, bucket, key, data, content_type, if_generation_match=0):
+        if tenant_id == drills.STAGING_TENANT_B:
+            if mode == "wrong_reason":
+                raise ResidencyDeniedError("RESIDENCY_DENIED: Bucket 'bad' is not allowed")
+            return f"gs://{bucket}/{key}", 1
+        return original_upload(
+            self, tenant_id, bucket, key, data, content_type, if_generation_match=if_generation_match
+        )
+
+    monkeypatch.setattr(InMemoryObjectStore, "upload_object", flawed_upload)
+    result = drills.run_shadow_drill(config, tmp_path / f"iso-{mode}", volume=6)
+    assert result["passed"] is False
+    assert result["checks"]["tenant_scope_isolation_pass_rate"] is False
+    assert result["metrics"]["tenant_scope_isolation_pass_rate"] == pytest.approx(2 / 3)
+
+
+def test_shadow_drill_propagates_non_policy_source_exception(
+    config, tmp_path: Path, monkeypatch
+) -> None:
+    from modules.external_data.application.source_snapshots import SourceSnapshotService
+
+    original_create = SourceSnapshotService.create_snapshot
+
+    def broken_create(self, **kwargs):
+        if kwargs.get("source_id") == "SRC-BLOCKED":
+            raise RuntimeError("unexpected policy backend crash")
+        return original_create(self, **kwargs)
+
+    monkeypatch.setattr(SourceSnapshotService, "create_snapshot", broken_create)
+    with pytest.raises(RuntimeError, match="unexpected policy backend crash"):
+        drills.run_shadow_drill(config, tmp_path / "src-runtime-err", volume=6)
+
+
+@pytest.mark.parametrize("case", ["audit_missing_outbox_extra", "audit_extra_outbox_missing", "outbox_extra_only"])
+def test_shadow_drill_reconciles_audit_and_outbox_independently(
+    config, tmp_path: Path, monkeypatch, case: str
+) -> None:
+    from shared.audit.events import AuditEvent
+    from shared.domain.events import DomainEvent
+    from shared.infrastructure.persistence import factory as persistence_factory
+
+    original_build = persistence_factory.build_persistence
+
+    def skewed_build(*args, **kwargs):
+        bundle = original_build(*args, **kwargs)
+        orig_list = bundle.audit_log.list_events
+        orig_outbox = bundle.outbox_repository.get_unpublished_events
+
+        def fake_audit_list(*a, **kw):
+            events = list(orig_list(*a, **kw))
+            if case == "audit_missing_outbox_extra" and events:
+                return events[1:]
+            if case == "audit_extra_outbox_missing":
+                extra = AuditEvent(
+                    event_type="intake.shadow.extra",
+                    actor="rogue",
+                    action="extra",
+                    resource="intake/extra",
+                    outcome="SUCCESS",
+                    correlation_id="corr-extra",
+                )
+                return [*events, extra]
+            return events
+
+        def fake_outbox_list(*a, **kw):
+            events = list(orig_outbox(*a, **kw))
+            if case == "audit_extra_outbox_missing" and events:
+                return events[1:]
+            if case in ("audit_missing_outbox_extra", "outbox_extra_only"):
+                extra = DomainEvent(
+                    event_type="intake.state_changed",
+                    payload={"extra": True},
+                    tenant_id=drills.STAGING_TENANT_A,
+                    aggregate_type="intake",
+                    aggregate_id=drills._drill_uuid("extra-outbox"),
+                    aggregate_version=1,
+                    partition_key=drills.STAGING_TENANT_A,
+                    correlation_id=drills._drill_uuid("corr-extra-outbox"),
+                    producer="listing_intake_service",
+                    schema_ref="#/payloads/IntakeStateChangedV1",
+                )
+                return [*events, extra]
+            return events
+
+        monkeypatch.setattr(bundle.audit_log, "list_events", fake_audit_list)
+        monkeypatch.setattr(bundle.outbox_repository, "get_unpublished_events", fake_outbox_list)
+        return bundle
+
+    monkeypatch.setattr(persistence_factory, "build_persistence", skewed_build)
+    result = drills.run_shadow_drill(config, tmp_path / f"ao-{case}", volume=6)
+    assert result["passed"] is False
+    assert result["checks"]["audit_outbox_loss"] is False
+    reconc = result["audit_outbox_reconciliation"]
+    if case == "audit_missing_outbox_extra":
+        assert reconc["audit"]["missing"] == 1
+        assert reconc["outbox"]["extra"] == 1
+        assert result["metrics"]["audit_outbox_loss"] == 1
+        assert result["checks"]["audit_reconciliation"] is False
+        assert result["checks"]["outbox_reconciliation"] is False
+    elif case == "audit_extra_outbox_missing":
+        assert reconc["audit"]["extra"] == 1
+        assert reconc["outbox"]["missing"] == 1
+        assert result["metrics"]["audit_outbox_loss"] == 1
+        assert result["checks"]["audit_reconciliation"] is False
+        assert result["checks"]["outbox_reconciliation"] is False
+    else:
+        assert reconc["audit"]["missing"] == 0 and reconc["audit"]["extra"] == 0
+        assert reconc["outbox"]["missing"] == 0 and reconc["outbox"]["extra"] == 1
+        assert result["checks"]["audit_reconciliation"] is True
+        assert result["checks"]["outbox_reconciliation"] is False
+
+
+@pytest.mark.parametrize("anomaly", ["corrupt", "missing", "orphan"])
+def test_shadow_drill_detects_snapshot_anomalies(
+    config, tmp_path: Path, monkeypatch, anomaly: str
+) -> None:
+    from modules.external_data.application.source_snapshots import SourceSnapshotService
+
+    original_reconcile = SourceSnapshotService.reconcile_snapshots
+
+    def anomalous_reconcile(self, tenant_id, bucket, context=None):
+        bucket_objs = self.object_store._objects.get(bucket, {})
+        first_key = next(iter(sorted(bucket_objs)))
+        if anomaly == "corrupt":
+            bucket_objs[first_key]["data"] = b'{"corrupted": true}'
+        elif anomaly == "missing":
+            del bucket_objs[first_key]
+        else:
+            bucket_objs[f"tenants/{tenant_id}/snapshots/orphan/raw"] = {
+                "data": b"orphan",
+                "generation": 1,
+                "content_type": "text/plain",
+                "sha256": hashlib.sha256(b"orphan").hexdigest(),
+            }
+        return original_reconcile(self, tenant_id, bucket, context=context)
+
+    monkeypatch.setattr(SourceSnapshotService, "reconcile_snapshots", anomalous_reconcile)
+    result = drills.run_shadow_drill(config, tmp_path / f"snap-{anomaly}", volume=6)
+    assert result["passed"] is False
+    assert result["checks"]["snapshot_checksum_reconciliation_rate"] is False
+    snap = result["snapshot_reconciliation"]
+    if anomaly == "corrupt":
+        assert snap["corrupt"] >= 1
+        assert result["metrics"]["blocking_findings"] >= 1
+    elif anomaly == "missing":
+        assert snap["missing"] >= 1
+        assert result["metrics"]["blocking_findings"] >= 1
+    else:
+        assert snap["orphans"] == 1
 
 
 def test_killswitch_and_restore_drills(config, tmp_path: Path) -> None:
@@ -332,8 +976,8 @@ def test_restore_detects_tampered_copy(config, tmp_path: Path) -> None:
     assert restore["unresolved_differences"] >= 1
 
 
-def test_write_canary_ladder_blocks_production_units(config, tmp_path: Path) -> None:
-    shadow = {"passed": True}
+def test_write_canary_ladder_blocks_production_units(config, passing_shadow: dict, tmp_path: Path) -> None:
+    shadow = copy.deepcopy(passing_shadow)
     migration = {"blocking_findings": 0}
     killswitch = {"kill_switch_verified": True}
     authority = check_release_authority(config)
@@ -346,6 +990,12 @@ def test_write_canary_ladder_blocks_production_units(config, tmp_path: Path) -> 
         authority_report=authority,
     )
     assert result["passed"] is True
+    assert result["shadow_validation_errors"] == []
+    assert any(
+        entry.get("target") == drills.SHADOW_NOT_EXECUTED_TARGET
+        and entry.get("release_gate") is True
+        for entry in result["not_executed_targets"]
+    )
     executed = [u for u in result["units"] if u.get("executed")]
     blocked = [u for u in result["units"] if u.get("blocked")]
     assert [u["unit"] for u in executed] == [1, 2]
@@ -353,13 +1003,13 @@ def test_write_canary_ladder_blocks_production_units(config, tmp_path: Path) -> 
     assert [u["unit"] for u in blocked] == [3, 4, 5, 6, 7]
 
 
-def test_write_canary_halts_without_killswitch_proof(config, tmp_path: Path) -> None:
+def test_write_canary_halts_without_killswitch_proof(config, passing_shadow: dict, tmp_path: Path) -> None:
     """Unit 2's entry gate requires the kill-switch drill to have passed."""
     authority = check_release_authority(config)
     result = drills.run_write_canary(
         config,
         tmp_path / "canary",
-        shadow_result={"passed": True},
+        shadow_result=copy.deepcopy(passing_shadow),
         migration_result={"blocking_findings": 0},
         killswitch_result={"kill_switch_verified": False},
         authority_report=authority,
@@ -542,7 +1192,9 @@ def test_live_evidence_digest_accepts_yaml_timestamps(infra_copy: Path) -> None:
     assert len(report["evidence_digest"]) == 64
 
 
-def test_canary_blocked_with_approvals_but_no_live_evidence(infra_copy: Path, tmp_path: Path) -> None:
+def test_canary_blocked_with_approvals_but_no_live_evidence(
+    infra_copy: Path, passing_shadow: dict, tmp_path: Path
+) -> None:
     """All §12 rows approved but no live evidence: unit 3 must stay blocked."""
     _approve_all_authority(infra_copy)
     cfg = load_release_config(infra_copy)
@@ -551,7 +1203,7 @@ def test_canary_blocked_with_approvals_but_no_live_evidence(infra_copy: Path, tm
     result = drills.run_write_canary(
         cfg,
         tmp_path / "canary",
-        shadow_result={"passed": True},
+        shadow_result=copy.deepcopy(passing_shadow),
         migration_result={"blocking_findings": 0},
         killswitch_result={"kill_switch_verified": True},
         authority_report=authority,
@@ -563,14 +1215,16 @@ def test_canary_blocked_with_approvals_but_no_live_evidence(infra_copy: Path, tm
     assert result["passed"] is True  # consistent fail-closed state
 
 
-def test_canary_blocked_with_live_evidence_but_pending_approvals(infra_copy: Path, tmp_path: Path) -> None:
+def test_canary_blocked_with_live_evidence_but_pending_approvals(
+    infra_copy: Path, passing_shadow: dict, tmp_path: Path
+) -> None:
     """Live evidence recorded but §12 pending: unit 3 must stay blocked."""
     _record_live_evidence(infra_copy)
     cfg = load_release_config(infra_copy)
     result = drills.run_write_canary(
         cfg,
         tmp_path / "canary",
-        shadow_result={"passed": True},
+        shadow_result=copy.deepcopy(passing_shadow),
         migration_result={"blocking_findings": 0},
         killswitch_result={"kill_switch_verified": True},
         authority_report=check_release_authority(cfg),
@@ -582,7 +1236,9 @@ def test_canary_blocked_with_live_evidence_but_pending_approvals(infra_copy: Pat
     assert result["passed"] is True
 
 
-def test_canary_unit3_cleared_when_exact_gates_pass(infra_copy: Path, tmp_path: Path) -> None:
+def test_canary_unit3_cleared_when_exact_gates_pass(
+    infra_copy: Path, passing_shadow: dict, tmp_path: Path
+) -> None:
     """Approvals + live evidence (no live unit results yet): unit 3 is CLEARED
     for live execution, never executed on a surrogate; units 4-7 wait on it."""
     _approve_all_authority(infra_copy)
@@ -591,7 +1247,7 @@ def test_canary_unit3_cleared_when_exact_gates_pass(infra_copy: Path, tmp_path: 
     result = drills.run_write_canary(
         cfg,
         tmp_path / "canary",
-        shadow_result={"passed": True},
+        shadow_result=copy.deepcopy(passing_shadow),
         migration_result={"blocking_findings": 0},
         killswitch_result={"kill_switch_verified": True},
         authority_report=check_release_authority(cfg),
@@ -608,7 +1264,9 @@ def test_canary_unit3_cleared_when_exact_gates_pass(infra_copy: Path, tmp_path: 
     assert result["passed"] is True
 
 
-def test_canary_full_ladder_transitions_on_recorded_live_results(infra_copy: Path, tmp_path: Path) -> None:
+def test_canary_full_ladder_transitions_on_recorded_live_results(
+    infra_copy: Path, passing_shadow: dict, tmp_path: Path
+) -> None:
     """Approved + live evidence + recorded live unit results: the whole
     ladder transitions — and still no production unit executes locally."""
     _approve_all_authority(infra_copy)
@@ -617,7 +1275,7 @@ def test_canary_full_ladder_transitions_on_recorded_live_results(infra_copy: Pat
     result = drills.run_write_canary(
         cfg,
         tmp_path / "canary",
-        shadow_result={"passed": True},
+        shadow_result=copy.deepcopy(passing_shadow),
         migration_result={"blocking_findings": 0},
         killswitch_result={"kill_switch_verified": True},
         authority_report=check_release_authority(cfg),
@@ -633,7 +1291,9 @@ def test_canary_full_ladder_transitions_on_recorded_live_results(infra_copy: Pat
     assert result["passed"] is True
 
 
-def test_canary_recorded_live_failure_fails_ladder(infra_copy: Path, tmp_path: Path) -> None:
+def test_canary_recorded_live_failure_fails_ladder(
+    infra_copy: Path, passing_shadow: dict, tmp_path: Path
+) -> None:
     """A live-recorded unit failure halts the ladder and fails the drill."""
     _approve_all_authority(infra_copy)
     _record_live_evidence(
@@ -643,7 +1303,7 @@ def test_canary_recorded_live_failure_fails_ladder(infra_copy: Path, tmp_path: P
     result = drills.run_write_canary(
         cfg,
         tmp_path / "canary",
-        shadow_result={"passed": True},
+        shadow_result=copy.deepcopy(passing_shadow),
         migration_result={"blocking_findings": 0},
         killswitch_result={"kill_switch_verified": True},
         authority_report=check_release_authority(cfg),
@@ -659,12 +1319,14 @@ def test_canary_recorded_live_failure_fails_ladder(infra_copy: Path, tmp_path: P
     assert result["passed"] is False
 
 
-def test_cutover_blocked_without_live_evidence_even_when_approved(infra_copy: Path, tmp_path: Path) -> None:
+def test_cutover_blocked_without_live_evidence_even_when_approved(
+    infra_copy: Path, passing_shadow: dict, tmp_path: Path
+) -> None:
     from delivery_toolchain.release.assisted_listing_intake.run import run_cutover_gate
 
     _approve_all_authority(infra_copy)
     cfg = load_release_config(infra_copy)
-    prior = {name: {"passed": True} for name in ("readiness", "migration", "shadow", "killswitch", "restore", "canary", "uat")}
+    prior = _prior_passing(passing_shadow)
     result = run_cutover_gate(cfg, tmp_path, prior, fresh_phase_names=set(prior))
     assert result["cutover_blocked"] is True
     assert result["cutover_authorized"] is False
@@ -673,18 +1335,20 @@ def test_cutover_blocked_without_live_evidence_even_when_approved(infra_copy: Pa
     assert result["passed"] is True  # fail-closed state, no drift
 
 
-def test_cutover_authorized_when_approvals_and_live_evidence_recorded(infra_copy: Path, tmp_path: Path) -> None:
+def test_cutover_authorized_when_approvals_and_live_evidence_recorded(
+    infra_copy: Path, passing_shadow: dict, tmp_path: Path
+) -> None:
     """Cutover unblocks only after approvals and the full live ladder."""
     from delivery_toolchain.release.assisted_listing_intake.run import run_cutover_gate
 
     _approve_all_authority(infra_copy)
     _record_live_evidence(infra_copy, canary_units=[_live_unit(u) for u in (3, 4, 5, 6, 7)])
     cfg = load_release_config(infra_copy)
-    prior = {name: {"passed": True} for name in ("readiness", "migration", "shadow", "killswitch", "restore", "canary", "uat")}
+    prior = _prior_passing(passing_shadow)
     prior["canary"] = drills.run_write_canary(
         cfg,
         tmp_path / "canary",
-        shadow_result={"passed": True},
+        shadow_result=copy.deepcopy(passing_shadow),
         migration_result={"blocking_findings": 0},
         killswitch_result={"kill_switch_verified": True},
         authority_report=check_release_authority(cfg),
@@ -705,7 +1369,7 @@ def test_cutover_authorized_when_approvals_and_live_evidence_recorded(infra_copy
 
 
 def test_cutover_rejects_forged_cached_canary_summary(
-    infra_copy: Path, tmp_path: Path
+    infra_copy: Path, passing_shadow: dict, tmp_path: Path
 ) -> None:
     from delivery_toolchain.release.assisted_listing_intake.run import run_cutover_gate
 
@@ -715,10 +1379,7 @@ def test_cutover_rejects_forged_cached_canary_summary(
     )
     cfg = load_release_config(infra_copy)
     live = check_live_runtime_evidence(cfg)
-    prior = {
-        name: {"passed": True}
-        for name in ("readiness", "migration", "shadow", "killswitch", "restore", "uat")
-    }
+    prior = _prior_passing(passing_shadow)
     prior["canary"] = {
         "passed": True,
         "production_ladder_complete": True,
@@ -736,7 +1397,7 @@ def test_cutover_rejects_forged_cached_canary_summary(
 
 
 def test_cutover_blocks_until_all_live_canary_results_are_recorded(
-    infra_copy: Path, tmp_path: Path
+    infra_copy: Path, passing_shadow: dict, tmp_path: Path
 ) -> None:
     from delivery_toolchain.release.assisted_listing_intake.run import run_cutover_gate
 
@@ -746,16 +1407,13 @@ def test_cutover_blocks_until_all_live_canary_results_are_recorded(
     canary = drills.run_write_canary(
         cfg,
         tmp_path / "canary",
-        shadow_result={"passed": True},
+        shadow_result=copy.deepcopy(passing_shadow),
         migration_result={"blocking_findings": 0},
         killswitch_result={"kill_switch_verified": True},
         authority_report=check_release_authority(cfg),
         live_evidence_report=check_live_runtime_evidence(cfg),
     )
-    prior = {
-        name: {"passed": True}
-        for name in ("readiness", "migration", "shadow", "killswitch", "restore", "uat")
-    }
+    prior = _prior_passing(passing_shadow)
     forged_canary = dict(canary)
     forged_canary["production_ladder_complete"] = True
     prior["canary"] = forged_canary
@@ -768,7 +1426,9 @@ def test_cutover_blocks_until_all_live_canary_results_are_recorded(
     assert result["passed"] is True
 
 
-def test_cutover_rejects_stale_canary_evidence(infra_copy: Path, tmp_path: Path) -> None:
+def test_cutover_rejects_stale_canary_evidence(
+    infra_copy: Path, passing_shadow: dict, tmp_path: Path
+) -> None:
     from delivery_toolchain.release.assisted_listing_intake.run import run_cutover_gate
 
     _approve_all_authority(infra_copy)
@@ -777,7 +1437,7 @@ def test_cutover_rejects_stale_canary_evidence(infra_copy: Path, tmp_path: Path)
     stale_canary = drills.run_write_canary(
         original_cfg,
         tmp_path / "canary",
-        shadow_result={"passed": True},
+        shadow_result=copy.deepcopy(passing_shadow),
         migration_result={"blocking_findings": 0},
         killswitch_result={"kill_switch_verified": True},
         authority_report=check_release_authority(original_cfg),
@@ -789,10 +1449,7 @@ def test_cutover_rejects_stale_canary_evidence(infra_copy: Path, tmp_path: Path)
     evidence["evidence_ref"] = "gs://odp-release-evidence/intake-v1/live/re-attested/"
     evidence_path.write_text(yaml.safe_dump(evidence))
     current_cfg = load_release_config(infra_copy)
-    prior = {
-        name: {"passed": True}
-        for name in ("readiness", "migration", "shadow", "killswitch", "restore", "uat")
-    }
+    prior = _prior_passing(passing_shadow)
     prior["canary"] = stale_canary
     result = run_cutover_gate(
         current_cfg, tmp_path, prior, fresh_phase_names=set(prior)
@@ -803,7 +1460,7 @@ def test_cutover_rejects_stale_canary_evidence(infra_copy: Path, tmp_path: Path)
 
 
 def test_cutover_blocks_when_live_error_budget_is_exhausted(
-    infra_copy: Path, tmp_path: Path
+    infra_copy: Path, passing_shadow: dict, tmp_path: Path
 ) -> None:
     from delivery_toolchain.release.assisted_listing_intake.run import run_cutover_gate
 
@@ -817,16 +1474,13 @@ def test_cutover_blocks_when_live_error_budget_is_exhausted(
     canary = drills.run_write_canary(
         cfg,
         tmp_path / "canary",
-        shadow_result={"passed": True},
+        shadow_result=copy.deepcopy(passing_shadow),
         migration_result={"blocking_findings": 0},
         killswitch_result={"kill_switch_verified": True},
         authority_report=check_release_authority(cfg),
         live_evidence_report=check_live_runtime_evidence(cfg),
     )
-    prior = {
-        name: {"passed": True}
-        for name in ("readiness", "migration", "shadow", "killswitch", "restore", "uat")
-    }
+    prior = _prior_passing(passing_shadow)
     forged_canary = dict(canary)
     forged_canary["production_ladder_complete"] = True
     prior["canary"] = forged_canary
@@ -839,10 +1493,10 @@ def test_cutover_blocks_when_live_error_budget_is_exhausted(
     assert any("production canary register incomplete" in reason for reason in result["blocked_reasons"])
 
 
-def test_cutover_gate_blocks_while_pending(config, tmp_path: Path) -> None:
+def test_cutover_gate_blocks_while_pending(config, passing_shadow: dict, tmp_path: Path) -> None:
     from delivery_toolchain.release.assisted_listing_intake.run import run_cutover_gate
 
-    prior = {name: {"passed": True} for name in ("readiness", "migration", "shadow", "killswitch", "restore", "canary", "uat")}
+    prior = _prior_passing(passing_shadow)
     result = run_cutover_gate(
         config, tmp_path, prior, fresh_phase_names=set(prior)
     )
@@ -857,6 +1511,633 @@ def test_cutover_gate_blocks_while_pending(config, tmp_path: Path) -> None:
     )
     assert result["passed"] is False
     assert "restore" in result["failed_drills"]
+
+
+def test_shadow_validation_rejects_legacy_stub_and_forged_receipts(
+    config, passing_shadow: dict, tmp_path: Path
+) -> None:
+    from delivery_toolchain.release.assisted_listing_intake.run import run_cutover_gate
+
+    old_format = {
+        "drill": "shadow_processing",
+        "environment": "staging-surrogate",
+        "volume": 24,
+        "metrics": {"exact_duplicate_agreement": 1.0},
+        "checks": {"exact_duplicate_agreement": True},
+        "audit_chain_valid": True,
+        "snapshot_reconciliation": {"reconciled": None, "missing": None, "corrupt": None, "orphans": None},
+        "not_executed_targets": [{"target": "production_shadow_window_7d_or_10k_rows", "release_gate": True}],
+        "passed": True,
+    }
+    no_window = copy.deepcopy(passing_shadow)
+    no_window["not_executed_targets"] = []
+    single_forged = copy.deepcopy(passing_shadow)
+    single_forged["volume"] = 1
+    single_forged["passed"] = True
+
+    for label, candidate in (
+        ("stub", {"passed": True}),
+        ("old_format", old_format),
+        ("no_window", no_window),
+        ("single_forged", single_forged),
+    ):
+        ok, errors = drills.validate_shadow_drill_result(candidate, config)
+        assert ok is False, label
+        assert errors, label
+
+        canary = drills.run_write_canary(
+            config,
+            tmp_path / f"canary-{label}",
+            shadow_result=candidate,
+            migration_result={"blocking_findings": 0},
+            killswitch_result={"kill_switch_verified": True},
+            authority_report=check_release_authority(config),
+        )
+        assert canary["gate_facts"]["shadow_acceptance_met"] is False, label
+        assert canary["passed"] is False, label
+        assert canary["shadow_validation_errors"], label
+        assert any(
+            entry.get("target") == drills.SHADOW_NOT_EXECUTED_TARGET
+            and entry.get("release_gate") is True
+            for entry in canary["not_executed_targets"]
+        ), label
+
+        prior = _prior_passing(passing_shadow)
+        prior["shadow"] = candidate
+        cutover = run_cutover_gate(config, tmp_path / f"cutover-{label}", prior, fresh_phase_names=set(prior))
+        assert cutover["drill_gates"]["shadow"] is False, label
+        assert "shadow" in cutover["failed_drills"], label
+        assert cutover["passed"] is False, label
+        assert cutover["cutover_authorized"] is False, label
+        assert any(
+            entry.get("target") == drills.SHADOW_NOT_EXECUTED_TARGET
+            and entry.get("release_gate") is True
+            for entry in cutover["not_executed_targets"]
+        ), label
+
+
+def test_run_cli_rejects_old_incomplete_and_malformed_shadow_receipts(
+    tmp_path: Path, capsys
+) -> None:
+    from delivery_toolchain.release.assisted_listing_intake import run as release_run
+
+    out_dir = tmp_path / "out"
+    work_dir = tmp_path / "work"
+    out_dir.mkdir(parents=True)
+
+    # Seed valid sibling receipts so only shadow.json is defective.
+    for name in ("readiness", "migration", "killswitch", "restore", "canary", "uat"):
+        (out_dir / f"{name}.json").write_text(json.dumps({"passed": True}), encoding="utf-8")
+
+    old_receipt = {
+        "drill": "shadow_processing",
+        "environment": "staging-surrogate",
+        "volume": 24,
+        "snapshot_reconciliation": {"reconciled": None, "missing": None, "corrupt": None, "orphans": None},
+        "passed": True,
+    }
+    tampered_gate = copy.deepcopy(old_receipt)
+    tampered_gate["not_executed_targets"] = [
+        {"target": drills.SHADOW_NOT_EXECUTED_TARGET, "release_gate": False}
+    ]
+    shadow_path = out_dir / "shadow.json"
+    for label, raw in (
+        ("missing", None),
+        ("old_format", json.dumps(old_receipt)),
+        ("malformed_json", "{not-valid-json"),
+        ("non_object", json.dumps([1, 2, 3])),
+        ("tampered_release_gate_false", json.dumps(tampered_gate)),
+    ):
+        if raw is None:
+            if shadow_path.exists():
+                shadow_path.unlink()
+        else:
+            shadow_path.write_text(raw, encoding="utf-8")
+
+        for phase, suffix, saved_name in (("canary", "c", "canary.json"), ("cutover", "k", "cutover.json")):
+            rc = release_run.main(
+                ["--phase", phase, "--output-dir", str(out_dir), "--work-dir", str(work_dir / label / suffix)]
+            )
+            captured = capsys.readouterr()
+            assert rc == 1, f"{label}/{phase}"
+            summary = json.loads(captured.out)
+            assert summary["passed"] is False, f"{label}/{phase}"
+            summary_targets = {entry["target"]: entry for entry in summary["not_executed_targets"]}
+            assert "live_staging_and_production_canary" in summary_targets, f"{label}/{phase}"
+            assert (
+                summary_targets[drills.SHADOW_NOT_EXECUTED_TARGET]["release_gate"] is True
+            ), f"{label}/{phase}"
+
+            saved = json.loads((out_dir / saved_name).read_text(encoding="utf-8"))
+            saved_targets = {entry["target"]: entry for entry in saved["not_executed_targets"]}
+            assert (
+                saved_targets[drills.SHADOW_NOT_EXECUTED_TARGET]["release_gate"] is True
+            ), f"{label}/{phase}"
+
+
+def test_run_cli_shadow_phase_preserves_surrogate_and_window_gate(
+    tmp_path: Path, capsys
+) -> None:
+    from delivery_toolchain.release.assisted_listing_intake import run as release_run
+
+    out_dir = tmp_path / "out"
+    work_dir = tmp_path / "work"
+    rc = release_run.main(
+        ["--phase", "shadow", "--output-dir", str(out_dir), "--work-dir", str(work_dir)]
+    )
+    captured = capsys.readouterr()
+    assert rc == 0, captured.err
+    summary = json.loads(captured.out)
+    assert summary["passed"] is True
+    assert summary["phase_status"]["shadow"] is True
+    assert summary["production_ready"] is False
+    assert summary["shadow_environment"] == "staging-surrogate"
+    assert summary["shadow_unmeasured_metrics"] == []
+    assert any(
+        t.get("target") == "production_shadow_window_7d_or_10k_rows" and t.get("release_gate") is True
+        for t in summary["not_executed_targets"]
+    )
+    saved = json.loads((out_dir / "shadow.json").read_text(encoding="utf-8"))
+    assert saved["environment"] == "staging-surrogate"
+    assert saved["snapshot_reconciliation"] == {
+        "reconciled": 16,
+        "missing": 0,
+        "corrupt": 0,
+        "orphans": 0,
+    }
+    assert saved["metric_denominators"]["exact_duplicate_agreement"]["denominator"] == 8
+    assert saved["metric_denominators"]["ambiguous_auto_merges"]["denominator"] == 4
+    assert saved["ambiguous_groups_routed_to_review"] == 4
+    assert saved["metric_denominators"]["material_field_parity"]["denominator"] == 24
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "audit_outbox_shrunk_to_one",
+        "duplicate_pairs_shrunk_with_unpaired",
+        "snapshot_reconciled_shrunk_to_one",
+        "isolation_denominator_shrunk",
+        "source_policy_denominator_shrunk",
+        "ambiguous_routed_zero",
+        "ambiguous_routed_removed",
+        "duplicate_mismatches_non_empty",
+        "field_parity_mismatches_non_empty",
+        "audit_rows_removed",
+        "outbox_rows_removed",
+        "snapshot_denom_contradicts_reconciliation",
+        "unexpected_possible_match_removed",
+        "unexpected_possible_match_non_empty",
+        "identity_evidence_removed",
+        "identity_evidence_dup_target_nope",
+        "identity_evidence_dup_saved_target_other",
+        "identity_evidence_dup_saved_outcome_new",
+        "identity_evidence_first_saved_duplicate",
+        "identity_evidence_ambig_candidate_nope",
+        "identity_evidence_standalone_wrong_outcome",
+        "non_duplicate_mismatches_non_empty",
+    ],
+)
+def test_validate_shadow_drill_result_rejects_volume24_tampering(
+    config, tmp_path_factory, case: str
+) -> None:
+    base = drills.run_shadow_drill(config, tmp_path_factory.mktemp(f"val-{case}"), volume=24)
+    ok, errors = drills.validate_shadow_drill_result(base, config)
+    assert ok is True, errors
+
+    mutated = copy.deepcopy(base)
+    if case == "audit_outbox_shrunk_to_one":
+        mutated["audit_rows"] = 1
+        mutated["outbox_rows_retained"] = 1
+        for side, denom_key in (
+            ("audit", "audit_reconciliation"),
+            ("outbox", "outbox_reconciliation"),
+        ):
+            mutated["audit_outbox_reconciliation"][side]["expected"] = 1
+            mutated["audit_outbox_reconciliation"][side]["actual"] = 1
+            mutated["metric_denominators"][denom_key]["expected"] = 1
+            mutated["metric_denominators"][denom_key]["actual"] = 1
+    elif case == "duplicate_pairs_shrunk_with_unpaired":
+        mutated["metric_denominators"]["exact_duplicate_agreement"]["numerator"] = 1
+        mutated["metric_denominators"]["exact_duplicate_agreement"]["denominator"] = 1
+        mutated["metric_denominators"]["exact_duplicate_agreement"]["unpaired_rows"] = 22
+    elif case == "snapshot_reconciled_shrunk_to_one":
+        mutated["snapshot_reconciliation"]["reconciled"] = 1
+        snap_denom = mutated["metric_denominators"]["snapshot_checksum_reconciliation_rate"]
+        snap_denom["numerator"] = 1
+        snap_denom["denominator"] = 1
+        snap_denom["reconciled"] = 1
+    elif case == "isolation_denominator_shrunk":
+        iso_denom = mutated["metric_denominators"]["tenant_scope_isolation_pass_rate"]
+        iso_denom["numerator"] = 1
+        iso_denom["denominator"] = 1
+    elif case == "source_policy_denominator_shrunk":
+        src_denom = mutated["metric_denominators"]["unknown_blocked_sources_fail_closed_rate"]
+        src_denom["numerator"] = 1
+        src_denom["denominator"] = 1
+    elif case == "ambiguous_routed_zero":
+        mutated["ambiguous_groups_routed_to_review"] = 0
+    elif case == "ambiguous_routed_removed":
+        mutated.pop("ambiguous_groups_routed_to_review")
+    elif case == "duplicate_mismatches_non_empty":
+        mutated["duplicate_mismatches"] = [{"pair": ["IN-SHADOW-0000", "IN-SHADOW-0001"]}]
+    elif case == "field_parity_mismatches_non_empty":
+        mutated["field_parity_mismatches"] = [{"intake_id": "IN-SHADOW-0000", "diffs": {"rent": {}}}]
+    elif case == "audit_rows_removed":
+        mutated.pop("audit_rows")
+    elif case == "outbox_rows_removed":
+        mutated.pop("outbox_rows_retained")
+    elif case == "snapshot_denom_contradicts_reconciliation":
+        snap_denom = mutated["metric_denominators"]["snapshot_checksum_reconciliation_rate"]
+        snap_denom["missing"] = 5
+        snap_denom["corrupt"] = 3
+    elif case == "unexpected_possible_match_removed":
+        mutated.pop("unexpected_possible_match_intakes")
+    elif case == "unexpected_possible_match_non_empty":
+        mutated["unexpected_possible_match_intakes"] = ["IN-SHADOW-0004"]
+    elif case == "identity_evidence_removed":
+        mutated.pop("identity_evidence")
+    elif case == "identity_evidence_dup_target_nope":
+        mutated["identity_evidence"]["duplicate_pairs"][0]["second"]["matcher_target_listing_id"] = "L-NOPE"
+    elif case == "identity_evidence_dup_saved_target_other":
+        mutated["identity_evidence"]["duplicate_pairs"][0]["second"]["saved_target_listing_id"] = "L-OTHER"
+    elif case == "identity_evidence_dup_saved_outcome_new":
+        mutated["identity_evidence"]["duplicate_pairs"][0]["second"]["saved_outcome"] = "NEW"
+        mutated["identity_evidence"]["duplicate_pairs"][0]["second"]["saved_target_listing_id"] = None
+    elif case == "identity_evidence_first_saved_duplicate":
+        mutated["identity_evidence"]["duplicate_pairs"][0]["first"]["saved_outcome"] = "EXACT_DUPLICATE"
+        mutated["identity_evidence"]["duplicate_pairs"][0]["first"]["saved_target_listing_id"] = "L-SHADOW-0000"
+    elif case == "identity_evidence_ambig_candidate_nope":
+        ambig = mutated["identity_evidence"]["ambiguous_groups"][0]
+        ambig["matcher_candidates"] = ["L-NOPE"]
+        ambig["saved_candidates"] = ["L-NOPE"]
+        ambig["event_candidates"] = ["L-NOPE"]
+    elif case == "identity_evidence_standalone_wrong_outcome":
+        standalone = mutated["identity_evidence"]["standalone_new_intakes"][0]
+        standalone["saved_outcome"] = "EXACT_DUPLICATE"
+        standalone["saved_target_listing_id"] = "L-SHADOW-0000"
+    elif case == "non_duplicate_mismatches_non_empty":
+        mutated["non_duplicate_identity_mismatches"] = [{"intake_id": "IN-SHADOW-0004"}]
+
+    ok, errors = drills.validate_shadow_drill_result(mutated, config)
+    assert ok is False, case
+    assert errors, case
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["single_pair_wrong_target", "all_pairs_same_target", "target_none"],
+)
+def test_shadow_drill_rejects_wrong_duplicate_target_from_matcher(
+    config, tmp_path: Path, monkeypatch, case: str
+) -> None:
+    from modules.external_data.application import assisted_intake
+
+    original_match = assisted_intake.match_listing
+
+    def faulty_match(**kwargs):
+        res = original_match(**kwargs)
+        if res.outcome != "EXACT_DUPLICATE":
+            return res
+        if case == "single_pair_wrong_target":
+            if kwargs.get("canonical_url") == "https://591.com.tw/shadow-0001.html":
+                return assisted_intake.MatchResult(
+                    outcome="EXACT_DUPLICATE",
+                    confidence=1.0,
+                    target_listing_id="L-SHADOW-0000",
+                    signals=res.signals,
+                    summary="injected wrong duplicate target",
+                )
+            return res
+        bad_target = "L-SHADOW-0000" if case == "all_pairs_same_target" else None
+        return assisted_intake.MatchResult(
+            outcome="EXACT_DUPLICATE",
+            confidence=1.0,
+            target_listing_id=bad_target,
+            signals=res.signals,
+            summary=f"injected {case}",
+        )
+
+    monkeypatch.setattr(assisted_intake, "match_listing", faulty_match)
+    result = drills.run_shadow_drill(config, tmp_path / f"dup-target-{case}", volume=24)
+    assert result["passed"] is False
+    assert result["checks"]["exact_duplicate_agreement"] is False
+    if case == "single_pair_wrong_target":
+        assert result["metrics"]["exact_duplicate_agreement"] == pytest.approx(7 / 8)
+        assert len(result["duplicate_mismatches"]) == 1
+        mismatch = result["duplicate_mismatches"][0]
+        assert mismatch["pair"] == ["IN-SHADOW-0002", "IN-SHADOW-0003"]
+        assert mismatch["expected_target_listing_id"] == "L-SHADOW-0002"
+        assert mismatch["actual_matcher_target_listing_id"] == [None, "L-SHADOW-0000"]
+        assert mismatch["actual_saved_target_listing_id"] == [None, "L-SHADOW-0000"]
+    elif case == "all_pairs_same_target":
+        assert result["metrics"]["exact_duplicate_agreement"] == pytest.approx(1 / 8)
+        assert len(result["duplicate_mismatches"]) == 7
+    else:
+        assert result["metrics"]["exact_duplicate_agreement"] == 0.0
+        assert len(result["duplicate_mismatches"]) == 8
+    ok, errors = drills.validate_shadow_drill_result(result, config)
+    assert ok is False
+    assert errors
+
+
+def test_shadow_drill_rejects_saved_target_corrupted_in_resolve_match(
+    config, tmp_path: Path, monkeypatch
+) -> None:
+    original_resolve = drills.IntakeWorkflowService.resolve_match
+
+    def corrupt_resolve(self, intake_id, outcome, target_listing_id, context):
+        saved_target = "L-OTHER" if target_listing_id is not None else None
+        return original_resolve(self, intake_id, outcome, saved_target, context)
+
+    monkeypatch.setattr(drills.IntakeWorkflowService, "resolve_match", corrupt_resolve)
+    result = drills.run_shadow_drill(config, tmp_path / "saved-target-other", volume=24)
+    assert result["passed"] is False
+    assert result["checks"]["exact_duplicate_agreement"] is False
+    assert result["metrics"]["exact_duplicate_agreement"] == 0.0
+    assert len(result["duplicate_mismatches"]) == 8
+    for mismatch in result["duplicate_mismatches"]:
+        assert mismatch["actual_matcher_target_listing_id"][1] == mismatch["expected_target_listing_id"]
+        assert mismatch["actual_saved_target_listing_id"][1] == "L-OTHER"
+    ok, errors = drills.validate_shadow_drill_result(result, config)
+    assert ok is False
+    assert errors
+
+
+def test_shadow_drill_rejects_duplicate_saved_as_new(
+    config, tmp_path: Path, monkeypatch
+) -> None:
+    original_resolve = drills.IntakeWorkflowService.resolve_match
+
+    def save_dup_as_new(self, intake_id, outcome, target_listing_id, context):
+        if outcome == "EXACT_DUPLICATE":
+            return original_resolve(self, intake_id, "NEW", None, context)
+        return original_resolve(self, intake_id, outcome, target_listing_id, context)
+
+    monkeypatch.setattr(drills.IntakeWorkflowService, "resolve_match", save_dup_as_new)
+    result = drills.run_shadow_drill(config, tmp_path / "dup-saved-new", volume=24)
+    assert result["passed"] is False
+    assert result["checks"]["exact_duplicate_agreement"] is False
+    assert result["metrics"]["exact_duplicate_agreement"] == 0.0
+    assert len(result["duplicate_mismatches"]) == 8
+    ok, errors = drills.validate_shadow_drill_result(result, config)
+    assert ok is False
+    assert errors
+
+
+def test_shadow_drill_rejects_new_listing_saved_as_exact_duplicate(
+    config, tmp_path: Path, monkeypatch
+) -> None:
+    original_resolve = drills.IntakeWorkflowService.resolve_match
+
+    def save_new_as_dup(self, intake_id, outcome, target_listing_id, context):
+        if outcome == "NEW":
+            return original_resolve(self, intake_id, "EXACT_DUPLICATE", "L-SHADOW-0000", context)
+        return original_resolve(self, intake_id, outcome, target_listing_id, context)
+
+    monkeypatch.setattr(drills.IntakeWorkflowService, "resolve_match", save_new_as_dup)
+    result = drills.run_shadow_drill(config, tmp_path / "new-saved-dup", volume=24)
+    assert result["passed"] is False
+    assert result["checks"]["exact_duplicate_agreement"] is False
+    assert result["checks"]["non_duplicate_identity_outcomes"] is False
+    assert len(result["duplicate_mismatches"]) == 8
+    mismatch_ids = {m["intake_id"] for m in result["non_duplicate_identity_mismatches"]}
+    assert mismatch_ids == {"IN-SHADOW-0004", "IN-SHADOW-0010", "IN-SHADOW-0016", "IN-SHADOW-0022"}
+    ok, errors = drills.validate_shadow_drill_result(result, config)
+    assert ok is False
+    assert errors
+
+
+@pytest.mark.parametrize("source", ["matcher", "route_review"])
+def test_shadow_drill_rejects_ambiguous_review_with_nonexistent_candidate(
+    config, tmp_path: Path, monkeypatch, source: str
+) -> None:
+    from modules.external_data.application import assisted_intake
+
+    if source == "matcher":
+        original_match = assisted_intake.match_listing
+
+        def faulty_match(**kwargs):
+            res = original_match(**kwargs)
+            if res.outcome == "POSSIBLE_MATCH":
+                return assisted_intake.MatchResult(
+                    outcome="POSSIBLE_MATCH",
+                    confidence=res.confidence,
+                    target_listing_id="L-NOPE",
+                    signals=res.signals,
+                    summary="injected nonexistent candidate",
+                    candidate_listing_ids=("L-NOPE",),
+                )
+            return res
+
+        monkeypatch.setattr(assisted_intake, "match_listing", faulty_match)
+    else:
+        original_route = drills.IntakeWorkflowService.route_review_from_matching
+
+        def faulty_route(self, intake_id, candidates, context):
+            return original_route(self, intake_id, ["L-NOPE"], context)
+
+        monkeypatch.setattr(drills.IntakeWorkflowService, "route_review_from_matching", faulty_route)
+
+    result = drills.run_shadow_drill(config, tmp_path / f"ambig-nope-{source}", volume=24)
+    assert result["passed"] is False
+    assert result["checks"]["ambiguous_auto_merges"] is False
+    assert result["ambiguous_groups_routed_to_review"] == 0
+    assert result["metric_denominators"]["ambiguous_auto_merges"]["routed_to_review"] == 0
+    ok, errors = drills.validate_shadow_drill_result(result, config)
+    assert ok is False
+    assert errors
+
+
+def test_shadow_drill_rejects_unpaired_row_misclassified_as_exact_duplicate(
+    config, tmp_path: Path, monkeypatch
+) -> None:
+    from modules.external_data.application import assisted_intake
+
+    original_match = assisted_intake.match_listing
+
+    def faulty_match(**kwargs):
+        if kwargs.get("canonical_url") == "https://591.com.tw/shadow-0003.html":
+            return assisted_intake.MatchResult(
+                outcome="EXACT_DUPLICATE",
+                confidence=1.0,
+                target_listing_id="L-SHADOW-0000",
+                signals=(),
+                summary="injected false duplicate on unpaired row",
+            )
+        return original_match(**kwargs)
+
+    monkeypatch.setattr(assisted_intake, "match_listing", faulty_match)
+    result = drills.run_shadow_drill(config, tmp_path / "unpaired-false-dup", volume=7)
+    assert result["passed"] is False
+    assert result["checks"]["non_duplicate_identity_outcomes"] is False
+    mismatched_ids = [m["intake_id"] for m in result["non_duplicate_identity_mismatches"]]
+    assert mismatched_ids == ["IN-SHADOW-0006"]
+    ok, errors = drills.validate_shadow_drill_result(result, config)
+    assert ok is False
+    assert errors
+
+
+def test_run_cli_rejects_wrong_duplicate_target_in_shadow_and_canary(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    from delivery_toolchain.release.assisted_listing_intake import run as release_run
+    from modules.external_data.application import assisted_intake
+
+    original_match = assisted_intake.match_listing
+
+    def wrong_target_match(**kwargs):
+        res = original_match(**kwargs)
+        if res.outcome == "EXACT_DUPLICATE":
+            return assisted_intake.MatchResult(
+                outcome="EXACT_DUPLICATE",
+                confidence=1.0,
+                target_listing_id="L-NOPE",
+                signals=res.signals,
+                summary="injected L-NOPE target",
+            )
+        return res
+
+    monkeypatch.setattr(assisted_intake, "match_listing", wrong_target_match)
+    out_dir = tmp_path / "out"
+    work_dir = tmp_path / "work"
+
+    rc_shadow = release_run.main(
+        ["--phase", "shadow", "--output-dir", str(out_dir), "--work-dir", str(work_dir / "shadow")]
+    )
+    capsys.readouterr()
+    assert rc_shadow == 1
+    saved_shadow = json.loads((out_dir / "shadow.json").read_text(encoding="utf-8"))
+    assert saved_shadow["passed"] is False
+    assert saved_shadow["metrics"]["exact_duplicate_agreement"] == 0.0
+    assert len(saved_shadow["duplicate_mismatches"]) == 8
+
+    (out_dir / "migration.json").write_text(json.dumps({"blocking_findings": 0, "passed": True}), encoding="utf-8")
+    (out_dir / "killswitch.json").write_text(json.dumps({"kill_switch_verified": True, "passed": True}), encoding="utf-8")
+    rc_canary = release_run.main(
+        ["--phase", "canary", "--output-dir", str(out_dir), "--work-dir", str(work_dir / "canary")]
+    )
+    capsys.readouterr()
+    assert rc_canary == 1
+    saved_canary = json.loads((out_dir / "canary.json").read_text(encoding="utf-8"))
+    assert saved_canary["passed"] is False
+    assert saved_canary["gate_facts"]["shadow_acceptance_met"] is False
+
+
+def test_previous_version_shadow_receipt_without_identity_evidence_is_rejected(
+    config, passing_shadow: dict, tmp_path: Path, capsys
+) -> None:
+    from delivery_toolchain.release.assisted_listing_intake import run as release_run
+    from delivery_toolchain.release.assisted_listing_intake.run import run_cutover_gate
+
+    legacy_v2 = copy.deepcopy(passing_shadow)
+    legacy_v2.pop("identity_evidence")
+    legacy_v2.pop("non_duplicate_identity_mismatches")
+    legacy_v2["checks"].pop("non_duplicate_identity_outcomes")
+    legacy_v2["metric_denominators"].pop("non_duplicate_identity_outcomes")
+
+    ok, errors = drills.validate_shadow_drill_result(legacy_v2, config)
+    assert ok is False
+    assert any("identity_evidence" in err for err in errors)
+    assert any("non_duplicate_identity_outcomes" in err for err in errors)
+
+    canary = drills.run_write_canary(
+        config,
+        tmp_path / "canary-v2",
+        shadow_result=legacy_v2,
+        migration_result={"blocking_findings": 0},
+        killswitch_result={"kill_switch_verified": True},
+        authority_report=check_release_authority(config),
+    )
+    assert canary["passed"] is False
+    assert canary["gate_facts"]["shadow_acceptance_met"] is False
+
+    prior = _prior_passing(passing_shadow)
+    prior["shadow"] = legacy_v2
+    cutover = run_cutover_gate(config, tmp_path / "cutover-v2", prior, fresh_phase_names=set(prior))
+    assert cutover["passed"] is False
+    assert cutover["drill_gates"]["shadow"] is False
+
+    out_dir = tmp_path / "cli-out"
+    work_dir = tmp_path / "cli-work"
+    out_dir.mkdir(parents=True)
+    for name in ("readiness", "migration", "killswitch", "restore", "canary", "uat"):
+        (out_dir / f"{name}.json").write_text(json.dumps({"passed": True}), encoding="utf-8")
+    (out_dir / "shadow.json").write_text(json.dumps(legacy_v2), encoding="utf-8")
+    for phase in ("canary", "cutover"):
+        rc = release_run.main(
+            ["--phase", phase, "--output-dir", str(out_dir), "--work-dir", str(work_dir / phase)]
+        )
+        capsys.readouterr()
+        assert rc == 1, phase
+
+
+@pytest.mark.parametrize("volume", [6, 7, 11, 12, 13, 24, 25])
+def test_shadow_drill_valid_volumes_pass_with_identity_evidence(
+    config, tmp_path: Path, volume: int
+) -> None:
+    result = drills.run_shadow_drill(config, tmp_path / f"valid-vol-{volume}", volume=volume)
+    assert result["passed"] is True, result["checks"]
+    ok, errors = drills.validate_shadow_drill_result(result, config)
+    assert ok is True, errors
+
+
+def test_run_cli_canary_preserves_shadow_window_not_executed_target(
+    tmp_path: Path, capsys
+) -> None:
+    from delivery_toolchain.release.assisted_listing_intake import run as release_run
+
+    out_dir = tmp_path / "out"
+    work_dir = tmp_path / "work"
+    assert (
+        release_run.main(
+            ["--phase", "shadow", "--output-dir", str(out_dir), "--work-dir", str(work_dir / "shadow")]
+        )
+        == 0
+    )
+    (out_dir / "migration.json").write_text(json.dumps({"blocking_findings": 0, "passed": True}), encoding="utf-8")
+    (out_dir / "killswitch.json").write_text(json.dumps({"kill_switch_verified": True, "passed": True}), encoding="utf-8")
+    capsys.readouterr()
+
+    rc = release_run.main(
+        ["--phase", "canary", "--output-dir", str(out_dir), "--work-dir", str(work_dir / "canary")]
+    )
+    captured = capsys.readouterr()
+    assert rc == 0, captured.err
+    summary = json.loads(captured.out)
+    targets = {entry["target"]: entry for entry in summary["not_executed_targets"]}
+    assert "live_staging_and_production_canary" in targets
+    assert targets["production_shadow_window_7d_or_10k_rows"]["release_gate"] is True
+
+    saved_canary = json.loads((out_dir / "canary.json").read_text(encoding="utf-8"))
+    assert any(
+        entry.get("target") == "production_shadow_window_7d_or_10k_rows"
+        and entry.get("release_gate") is True
+        for entry in saved_canary["not_executed_targets"]
+    )
+
+
+@pytest.mark.parametrize("bad_dep", ["killswitch", "migration"])
+@pytest.mark.parametrize("raw", ["{not-valid-json", "[1, 2, 3]"])
+def test_run_cli_restore_reports_invalid_receipt_error(
+    tmp_path: Path, capsys, bad_dep: str, raw: str
+) -> None:
+    from delivery_toolchain.release.assisted_listing_intake import run as release_run
+
+    out_dir = tmp_path / "out"
+    work_dir = tmp_path / "work"
+    out_dir.mkdir(parents=True)
+    for dep in ("killswitch", "migration"):
+        content = raw if dep == bad_dep else json.dumps({"passed": True})
+        (out_dir / f"{dep}.json").write_text(content, encoding="utf-8")
+
+    rc = release_run.main(
+        ["--phase", "restore", "--output-dir", str(out_dir), "--work-dir", str(work_dir)]
+    )
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "KeyError" not in captured.err
+    assert f"malformed existing {bad_dep}.json" in captured.err
 
 
 def test_original_migration_cleanup_cli_uses_new_copy_and_preserves_wal_source(tmp_path):
