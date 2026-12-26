@@ -1113,6 +1113,33 @@ def test_chromium_network_scoring_503_records_console_http_and_correlation_id(
     receipt = json.loads(receipt_text)
     assert receipt["status"] == "automated_rejected"
     assert receipt["automated_checks"]["console_errors"] >= 6
+    assert receipt["automated_checks"]["http_errors"] == sum(
+        len(slot["http_errors"]) for slot in audit["slots"]
+    ) >= 6
+    for slot in network_slots:
+        assert any(
+            d.startswith(f"{slot['route_path']} @{slot['width_px']} ") and "HTTP error" in d
+            for d in receipt["defects"]
+        )
+
+    # Real captured evidence outvotes a hand-edited verdict and summary.
+    receipt["status"] = "automated_approved"
+    receipt["automated_checks"].update(console_errors=0, http_errors=0)
+    edited_path = out_dir / "edited-receipt.json"
+    edited_path.write_text(json.dumps(receipt), encoding="utf-8")
+    errors = GATE.validate_remote_visual_approval(
+        edited_path, expected_release_sha=CANDIDATE_SHA, tier="tier1"
+    )
+    assert any("automated_checks.http_errors is 0 but" in error for error in errors), errors
+    assert any("automated_checks.console_errors is 0 but" in error for error in errors), errors
+
+    # The same six failed responses without any console message still reject.
+    for slot in audit["slots"]:
+        slot["console_errors"] = []
+    http_only_path = out_dir / "http-only-audit.json"
+    http_only_path.write_text(json.dumps(audit), encoding="utf-8")
+    http_only = _run_builder_cli(http_only_path, out_dir / "http-only-receipt.json")
+    assert http_only.returncode == 1, http_only.stderr
     _assert_no_secrets_leaked(proc.stdout, proc.stderr, raw_text, receipt_text)
 
 
