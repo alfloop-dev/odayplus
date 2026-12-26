@@ -389,8 +389,8 @@ def git_metadata_source_refusal(
     patterns before it can answer any question, and follows an alias in any
     of them, so asking Git whether they are safe would already read what an
     alias names.  This runs no Git in the checkout and decides from ``lstat``:
-    everything in a linked checkout's registration directory, or the same
-    files of a main checkout, the shared files beside them and the branch
+    everything in a linked checkout's registration directory but submodules
+    and a parked merge stash, or the same files of a main checkout, the shared files beside them and the branch
     HEAD names (with its pushed counterpart) must each be a plain file of its
     own under plain directories, or absent.  Only link files, HEAD and
     configuration proven so are read, the latter for what it includes.  None
@@ -408,6 +408,8 @@ def git_metadata_source_refusal(
                 if base == str(git_dir) and "modules" in directories:
                     directories.remove("modules")  # submodule repositories, opened only by commands inside them
                 own += [str(Path(base, name).relative_to(git_dir)) for name in (*directories, *files)]
+            # Git opens it only to finish a merge, which the sealed merge state judges itself.
+            own = [name for name in own if name != "MERGE_AUTOSTASH"]
         else:
             own = [*_MAIN_CHECKOUT_SOURCES, *(name for name in os.listdir(git_dir) if name.startswith("sharedindex."))]
     except OSError as error:
