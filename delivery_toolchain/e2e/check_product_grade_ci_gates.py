@@ -20,6 +20,7 @@ from delivery_toolchain.e2e.check_release_gate_registry import (
     load_registry,
     validate_release,
 )
+from shared.auth.identity import Role
 
 ZIP_PATH = ROOT / "docs_archive/00_source_zips/operator_console/r7-20260720-package-10/Oday Plus 營運管理後台 (10).zip"
 HTML_PATH = ROOT / "docs_archive/00_source_zips/operator_console/r7-20260720-package-10/extracted/Oday Plus Operator Console.dc.html"
@@ -51,6 +52,14 @@ ALIASED_VISUAL_ROUTE_GROUPS = (
 DATA_DEPENDENT_VISUAL_ROUTES = {"/intake/:intakeId"}
 VALID_ACCEPTANCE_TIERS = {"tier0", "tier1", "tier2"}
 NON_PRODUCTION_TIERS = {"tier0", "tier1"}
+NON_BUSINESS_ROLES = frozenset({Role.PLATFORM_ADMIN.value})
+KNOWN_ROLES = frozenset(role.value for role in Role)
+# automated_checks totals, each re-derived from the per-slot observations.
+SLOT_CHECK_LABELS = {
+    "console_errors": "console error(s)",
+    "http_errors": "HTTP error response(s)",
+    "horizontal_overflow_count": "horizontal overflow",
+}
 
 
 def _routes_are_same_surface_alias(route_a, route_b):
@@ -117,14 +126,129 @@ def evaluate_release_go_decision(text):
     return True, f"decision status '{status_match.group(1).strip()}', final decision '{final}'"
 
 
+def read_slot_observation(record, label):
+    """Read one slot's recorded observations: ``(counts, problems)``.
+
+    Shared by the receipt builder (raw audit slots) and the approval validator
+    (receipt screenshots), which use the same field names. ``counts`` has one
+    entry per ``SLOT_CHECK_LABELS`` key. ``problems`` lists missing, mistyped
+    or self-contradicting fields; a slot with problems is never clean.
+    HTTP errors count on their own: a failed response need not produce a
+    console message. Any recorded response counts whatever its URL, so a query
+    string cannot hide it. Entries need ``status`` and ``url``; the other
+    fields the capture tool adds (``method``, ``path``, ``correlation_id``)
+    are optional because older audits lack them.
+    """
+    counts = dict.fromkeys(SLOT_CHECK_LABELS, 0)
+    problems = []
+
+    console_errors = record.get("console_errors")
+    if not isinstance(console_errors, list) or not all(isinstance(entry, str) for entry in console_errors):
+        problems.append(f"{label}.console_errors must be a list of strings")
+    else:
+        counts["console_errors"] = len(console_errors)
+
+    http_errors = record.get("http_errors")
+    if not isinstance(http_errors, list):
+        problems.append(f"{label}.http_errors must be a list of objects")
+    else:
+        counts["http_errors"] = len(http_errors)
+        for index, entry in enumerate(http_errors):
+            if (
+                not isinstance(entry, dict)
+                or type(entry.get("status")) is not int
+                or entry["status"] < 400
+                or not isinstance(entry.get("url"), str)
+                or not entry["url"].strip()
+            ):
+                problems.append(
+                    f"{label}.http_errors[{index}] must record an integer status >= 400 and a url"
+                )
+
+    overflow_px = record.get("overflow_px")
+    has_overflow = record.get("has_horizontal_overflow")
+    if type(overflow_px) is not int or overflow_px < 0:
+        problems.append(f"{label}.overflow_px must be a non-negative integer")
+    elif type(has_overflow) is not bool:
+        problems.append(f"{label}.has_horizontal_overflow must be a boolean")
+    else:
+        counts["horizontal_overflow_count"] = int(has_overflow or overflow_px > 0)
+        if has_overflow != (overflow_px > 0):
+            problems.append(f"{label}.has_horizontal_overflow contradicts overflow_px {overflow_px}")
+    return counts, problems
+
+
+def _automated_approval_errors(payload):
+    """Re-derive an ``automated_approved`` verdict from the receipt's own observations.
+
+    The status, ``automated_checks`` totals and SHAs are claims by whoever wrote
+    the file. Each one must agree with the recorded evidence behind it, and
+    every slot must be clean; a matching but non-zero total is still a failure.
+    """
+    errors = []
+    if payload.get("defects") != []:
+        errors.append("automated_approved receipt must record an empty defects list")
+
+    roles = payload.get("actor_roles")
+    if not isinstance(roles, list) or not roles or not all(isinstance(role, str) for role in roles):
+        errors.append("automated_approved receipt must record actor_roles")
+    elif not set(roles) <= KNOWN_ROLES:
+        errors.append(f"actor_roles has unknown roles {sorted(set(roles) - KNOWN_ROLES)}")
+    elif set(roles) & NON_BUSINESS_ROLES:
+        errors.append("actor_roles must not include a non-business (platform admin) role")
+
+    identity = payload.get("release_identity_observation")
+    if (
+        not isinstance(identity, dict)
+        or type(identity.get("http_status")) is not int
+        or identity["http_status"] != 200
+        or identity.get("api_release_sha") != "observed"
+        or identity.get("web_release_sha") != "observed"
+    ):
+        errors.append(
+            "release_identity_observation must record HTTP 200 with api and web release SHAs observed"
+        )
+
+    totals = dict.fromkeys(SLOT_CHECK_LABELS, 0)
+    screenshots = payload.get("screenshots")
+    for index, screenshot in enumerate(screenshots if isinstance(screenshots, list) else []):
+        if not isinstance(screenshot, dict):
+            continue  # reported by the screenshot checks
+        label = f"remote visual screenshots[{index}]"
+        counts, problems = read_slot_observation(screenshot, label)
+        errors.extend(problems)
+        for field in ("console_error", "http_error"):
+            claimed = screenshot.get(f"{field}_count")
+            if type(claimed) is not int or claimed != counts[f"{field}s"]:
+                errors.append(f"{label}.{field}_count must equal the recorded {field}s")
+        for check, count in counts.items():
+            totals[check] += count
+            if count:
+                errors.append(f"{label} recorded {count} {SLOT_CHECK_LABELS[check]}")
+
+    auto_checks = payload.get("automated_checks")
+    if not isinstance(auto_checks, dict):
+        return errors + ["automated_approved receipt must include automated_checks"]
+    if auto_checks.get("authenticated_business_role") is not True:
+        errors.append("automated_checks.authenticated_business_role must be true")
+    for check, total in totals.items():
+        claimed = auto_checks.get(check)
+        if type(claimed) is not int or claimed != 0:
+            errors.append(f"automated_checks.{check} must be integer 0")
+        elif total:
+            errors.append(f"automated_checks.{check} is 0 but the screenshots recorded {total}")
+    return errors
+
+
 def validate_remote_visual_approval(path, *, expected_release_sha, tier="tier2"):
     """Check receipt integrity under the caller-declared acceptance tier.
 
     The caller's ``tier`` is authoritative; a receipt can never downgrade a
     ``tier2`` Production check. Under ``tier0``/``tier1`` (non-production),
-    ``status="automated_approved"`` is accepted when accompanied by passing
-    ``automated_checks`` (authenticated non-admin business role, zero console
-    errors, zero horizontal overflow), and data-dependent detail routes listed
+    ``status="automated_approved"`` is accepted only when every screenshot's own
+    console, HTTP and overflow observations are clean and ``automated_checks``,
+    the actor roles and the release-identity observation agree with them (see
+    ``_automated_approval_errors``), and data-dependent detail routes listed
     in ``DATA_DEPENDENT_VISUAL_ROUTES`` may be explicitly recorded in
     ``na_routes`` with a non-empty reason. Under ``tier2`` (default), all 21
     distinct route/viewport screenshots and ``status="approved"`` remain
@@ -156,19 +280,7 @@ def validate_remote_visual_approval(path, *, expected_release_sha, tier="tier2")
         else:
             errors.append("remote visual approval status must be approved")
     if status == "automated_approved" and is_non_prod:
-        auto_checks = payload.get("automated_checks")
-        if not isinstance(auto_checks, dict):
-            errors.append("automated_approved receipt must include automated_checks")
-        else:
-            if auto_checks.get("authenticated_business_role") is not True:
-                errors.append("automated_checks.authenticated_business_role must be true")
-            if type(auto_checks.get("console_errors")) is not int or auto_checks["console_errors"] != 0:
-                errors.append("automated_checks.console_errors must be integer 0")
-            if (
-                type(auto_checks.get("horizontal_overflow_count")) is not int
-                or auto_checks["horizontal_overflow_count"] != 0
-            ):
-                errors.append("automated_checks.horizontal_overflow_count must be integer 0")
+        errors.extend(_automated_approval_errors(payload))
     if payload.get("authenticated") is not True:
         errors.append("remote visual run must be authenticated")
     if payload.get("canonical_html_sha256") != EXPECTED_HTML_SHA:

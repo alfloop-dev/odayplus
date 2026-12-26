@@ -123,10 +123,22 @@ def clean_audit(directory: Path) -> dict[str, Any]:
     }
 
 
-def add_scoring_503(audit: dict[str, Any]) -> dict[str, Any]:
+def add_scoring_503(
+    audit: dict[str, Any], *, console: bool = True, http: dict[str, Any] | None = SCORING_503_HTTP
+) -> dict[str, Any]:
     for index in NETWORK_SLOTS:
-        audit["slots"][index]["console_errors"] = [SCORING_503_CONSOLE]
-        audit["slots"][index]["http_errors"] = [dict(SCORING_503_HTTP)]
+        if console:
+            audit["slots"][index]["console_errors"] = [SCORING_503_CONSOLE]
+        if http is not None:
+            audit["slots"][index]["http_errors"] = [dict(http)]
+    return audit
+
+
+def add_overflow(audit: dict[str, Any], index: int = 3, pixels: int = 40) -> dict[str, Any]:
+    slot = audit["slots"][index]
+    slot.update(
+        scroll_width=slot["inner_width"] + pixels, overflow_px=pixels, has_horizontal_overflow=True
+    )
     return audit
 
 
@@ -161,12 +173,20 @@ def tier1_errors(output: Path) -> list[str]:
     return GATE.validate_remote_visual_approval(output, expected_release_sha=CANDIDATE, tier="tier1")
 
 
-def tier1_errors_if_status_hand_flipped(output: Path) -> list[str]:
-    """Hand-editing a rejected receipt's status must not rescue it: the recorded data still fails."""
+def tier1_errors_if_status_hand_flipped(output: Path, **checks: Any) -> list[str]:
+    """Hand-editing a rejected receipt's status (and summary) must not rescue it."""
     receipt = json.loads(output.read_text(encoding="utf-8"))
     receipt["status"] = "automated_approved"
+    receipt["automated_checks"].update(checks)
     output.write_text(json.dumps(receipt), encoding="utf-8")
     return tier1_errors(output)
+
+
+DEFECTS_ERROR = "automated_approved receipt must record an empty defects list"
+
+
+def slot_errors(kinds: list[str], indexes=NETWORK_SLOTS) -> list[str]:
+    return [f"remote visual screenshots[{index}] recorded 1 {kind}" for index in indexes for kind in kinds]
 
 
 def test_clean_audit_yields_receipt_the_existing_tier1_validator_accepts(tmp_path: Path) -> None:
@@ -196,6 +216,8 @@ def test_recorded_staging_defects_fail_closed_with_per_slot_counts(tmp_path: Pat
         assert shot["console_errors"] == [SCORING_503_CONSOLE]
         assert shot["http_errors"] == [SCORING_503_HTTP]
     assert receipt["automated_checks"]["console_errors"] == 6
+    assert receipt["automated_checks"]["http_errors"] == 6
+    assert [shot["http_error_count"] for shot in receipt["screenshots"]] == per_slot
 
     assert receipt["web_release_sha"] is None
     assert receipt["api_release_sha"] is None
@@ -217,14 +239,90 @@ def test_recorded_staging_defects_fail_closed_with_per_slot_counts(tmp_path: Pat
     assert "remote visual api_release_sha must match release_sha" in errors
 
 
-def test_console_errors_alone_fail_closed(tmp_path: Path) -> None:
-    code, output, receipt = run_builder(tmp_path, add_scoring_503(clean_audit(tmp_path)))
+CONSOLE, HTTP = "console error(s)", "HTTP error response(s)"
+SCORING_URL = f"{BASE_URL}/api/v1/operator/network-scoring"
+HTTP_ERROR_FORMATS = [
+    # The 2026-12-20 audit recorded status/url only.
+    pytest.param(SCORING_503_HTTP, id="recorded-status-url"),
+    # capture_visual_audit.mjs records these fields, keeping any query string.
+    pytest.param(
+        {
+            "method": "GET",
+            "path": "/api/v1/operator/network-scoring?region=north&next=/operator",
+            "url": f"{SCORING_URL}?region=north&next=/operator",
+            "status": 503,
+            "correlation_id": "corr-synthetic",
+        },
+        id="capture-tool-with-query",
+    ),
+    pytest.param({"status": 404, "url": "https://cdn.example.test/font.woff2?v=2"}, id="other-origin-4xx"),
+]
+
+
+@pytest.mark.parametrize("http", HTTP_ERROR_FORMATS)
+@pytest.mark.parametrize("console", [False, True], ids=["http-only", "console-and-http"])
+def test_http_errors_reject_with_or_without_console_errors(
+    tmp_path: Path, console: bool, http: dict[str, Any]
+) -> None:
+    code, output, receipt = run_builder(
+        tmp_path, add_scoring_503(clean_audit(tmp_path), console=console, http=http)
+    )
+    kinds = [CONSOLE, HTTP] if console else [HTTP]
 
     assert code == BUILDER.EXIT_REJECTED
     assert receipt["status"] == "automated_rejected"
     assert receipt["web_release_sha"] == receipt["api_release_sha"] == CANDIDATE
+    assert receipt["automated_checks"] == {
+        "authenticated_business_role": True,
+        "console_errors": 6 if console else 0,
+        "http_errors": 6,
+        "horizontal_overflow_count": 0,
+    }
+    assert [shot["http_errors"] for shot in receipt["screenshots"]] == [
+        [http] if index in NETWORK_SLOTS else [] for index in range(18)
+    ]
+    assert receipt["defects"] == [
+        f"{route} @{viewport} recorded 1 {kind}"
+        for _, route in ROUTE_ORDER[3:5] for viewport in VIEWPORTS for kind in kinds
+    ]
     assert tier1_errors(output) == [REJECTED_STATUS_ERROR]
-    assert tier1_errors_if_status_hand_flipped(output) == ["automated_checks.console_errors must be integer 0"]
+    # Status and every summary total edited, six slots of evidence kept.
+    assert tier1_errors_if_status_hand_flipped(output, console_errors=0, http_errors=0) == [
+        DEFECTS_ERROR,
+        *slot_errors(kinds),
+        *(["automated_checks.console_errors is 0 but the screenshots recorded 6"] if console else []),
+        "automated_checks.http_errors is 0 but the screenshots recorded 6",
+    ]
+
+
+def test_console_errors_alone_fail_closed(tmp_path: Path) -> None:
+    code, output, receipt = run_builder(tmp_path, add_scoring_503(clean_audit(tmp_path), http=None))
+
+    assert code == BUILDER.EXIT_REJECTED
+    assert receipt["status"] == "automated_rejected"
+    assert receipt["automated_checks"]["http_errors"] == 0
+    assert tier1_errors(output) == [REJECTED_STATUS_ERROR]
+    # An honest non-zero summary does not pass either.
+    assert tier1_errors_if_status_hand_flipped(output) == [
+        DEFECTS_ERROR, *slot_errors([CONSOLE]), "automated_checks.console_errors must be integer 0",
+    ]
+    assert tier1_errors_if_status_hand_flipped(output, console_errors=0) == [
+        DEFECTS_ERROR, *slot_errors([CONSOLE]),
+        "automated_checks.console_errors is 0 but the screenshots recorded 6",
+    ]
+
+
+def test_horizontal_overflow_alone_fails_closed(tmp_path: Path) -> None:
+    code, output, receipt = run_builder(tmp_path, add_overflow(clean_audit(tmp_path)))
+
+    assert code == BUILDER.EXIT_REJECTED
+    assert receipt["defects"] == ["/operator?ws=store @390 recorded 1 horizontal overflow"]
+    assert receipt["automated_checks"]["horizontal_overflow_count"] == 1
+    assert tier1_errors(output) == [REJECTED_STATUS_ERROR]
+    assert tier1_errors_if_status_hand_flipped(output, horizontal_overflow_count=0) == [
+        DEFECTS_ERROR, *slot_errors(["horizontal overflow"], [3]),
+        "automated_checks.horizontal_overflow_count is 0 but the screenshots recorded 1",
+    ]
 
 
 def test_vdc_005_null_release_sha_alone_fails_closed(tmp_path: Path) -> None:
@@ -299,7 +397,24 @@ def test_refusal_leaves_a_prior_receipt_untouched(tmp_path: Path) -> None:
         pytest.param(lambda slot: slot.update(console_errors=0), id="console-errors-count-not-records"),
         pytest.param(lambda slot: slot.update(console_errors=[{"text": "x"}]), id="console-errors-non-string"),
         pytest.param(lambda slot: slot.pop("http_errors"), id="http-errors-missing"),
+        pytest.param(lambda slot: slot.update(http_errors=0), id="http-errors-count-not-records"),
+        pytest.param(lambda slot: slot.update(http_errors=["503"]), id="http-errors-non-object"),
+        pytest.param(lambda slot: slot["http_errors"][0].pop("status"), id="http-error-status-missing"),
+        pytest.param(lambda slot: slot["http_errors"][0].update(status="503"), id="http-error-status-text"),
+        pytest.param(lambda slot: slot["http_errors"][0].update(status=200), id="http-error-status-success"),
+        pytest.param(lambda slot: slot["http_errors"][0].pop("url"), id="http-error-url-missing"),
         pytest.param(lambda slot: slot.update(has_horizontal_overflow=0), id="overflow-not-bool"),
+        pytest.param(lambda slot: slot.pop("has_horizontal_overflow"), id="overflow-flag-missing"),
+        pytest.param(lambda slot: slot.pop("overflow_px"), id="overflow-px-missing"),
+        pytest.param(lambda slot: slot.update(overflow_px=-1), id="overflow-px-negative"),
+        pytest.param(lambda slot: slot.update(overflow_px=False), id="overflow-px-bool"),
+        pytest.param(lambda slot: slot.update(overflow_px=40), id="overflow-px-without-flag"),
+        pytest.param(lambda slot: slot.update(has_horizontal_overflow=True), id="overflow-flag-without-px"),
+        pytest.param(lambda slot: slot.update(scroll_width=430), id="overflow-hidden-by-scroll-width"),
+        pytest.param(
+            lambda slot: slot.update(scroll_width=430, inner_width=430), id="overflow-hidden-by-inner-width"
+        ),
+        pytest.param(lambda slot: slot.pop("scroll_width"), id="scroll-width-missing"),
         pytest.param(lambda slot: slot.update(width_px=768), id="unexpected-viewport"),
         pytest.param(lambda slot: slot.update(sha256="0" * 64), id="screenshot-hash-mismatch"),
         pytest.param(lambda slot: slot.update(file_name="../escape.png"), id="screenshot-path-escape"),
@@ -333,6 +448,59 @@ def test_discovered_intake_case_requires_intake_slots(tmp_path: Path) -> None:
     assert not output.exists()
 
 
+def test_intake_na_requires_an_empty_discovery_record(tmp_path: Path) -> None:
+    audit = clean_audit(tmp_path)
+    audit["discovered_intake_case"]["cases"] = [{"case_id": "case-1"}]
+    code, output, _ = run_builder(tmp_path, audit)
+
+    assert code == BUILDER.EXIT_INVALID_INPUT
+    assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    "route,expected_code",
+    [
+        ("/intake/case-1", 0),
+        ("/intake/case-1?intakeKind=canonical", 0),
+        ("/intake/case-1?intakeKind=canonical&returnTo=/operator", 0),
+        ("/intake/?intakeKind=canonical", 2),
+        ("/intake/case-1/history", 2),
+    ],
+)
+def test_intake_slots_accept_query_strings_but_need_a_case_id(
+    tmp_path: Path, route: str, expected_code: int
+) -> None:
+    audit = clean_audit(tmp_path)
+    audit["discovered_intake_case"]["links"] = [f"{BASE_URL}{route}"]
+    for viewport in VIEWPORTS:
+        slot = copy.deepcopy(next(slot for slot in audit["slots"] if slot["width_px"] == viewport))
+        file_name = f"intake_{viewport}px.png"
+        slot.update(
+            route_path=route, file_name=file_name,
+            sha256=_write_png(tmp_path / file_name, viewport, 230 + VIEWPORTS.index(viewport)),
+        )
+        audit["slots"].append(slot)
+    code, output, receipt = run_builder(tmp_path, audit)
+
+    assert code == expected_code
+    if expected_code == 0:
+        assert receipt["na_routes"] == []
+        assert len(receipt["screenshots"]) == 21
+        assert tier1_errors(output) == []
+    else:
+        assert not output.exists()
+
+
+@pytest.mark.parametrize("count,hits", [(0, [{"marker": "x"}]), (1, [])])
+def test_fixture_count_contradicting_its_hits_is_refused(tmp_path: Path, count: int, hits: list) -> None:
+    audit = clean_audit(tmp_path)
+    audit.update(production_fixture_count=count, fixture_marker_hits=hits)
+    code, output, _ = run_builder(tmp_path, audit)
+
+    assert code == BUILDER.EXIT_INVALID_INPUT
+    assert not output.exists()
+
+
 def test_platform_admin_actor_is_rejected(tmp_path: Path) -> None:
     audit = clean_audit(tmp_path)
     audit["business_account"]["roles"].append("platform_admin")
@@ -341,8 +509,26 @@ def test_platform_admin_actor_is_rejected(tmp_path: Path) -> None:
     assert code == BUILDER.EXIT_REJECTED
     assert receipt["automated_checks"]["authenticated_business_role"] is False
     assert tier1_errors(output) == [REJECTED_STATUS_ERROR]
+    role_error = "actor_roles must not include a non-business (platform admin) role"
     assert tier1_errors_if_status_hand_flipped(output) == [
-        "automated_checks.authenticated_business_role must be true"
+        DEFECTS_ERROR, role_error, "automated_checks.authenticated_business_role must be true",
+    ]
+    assert tier1_errors_if_status_hand_flipped(output, authenticated_business_role=True) == [
+        DEFECTS_ERROR, role_error,
+    ]
+
+
+def test_hand_filled_release_shas_contradict_the_recorded_504(tmp_path: Path) -> None:
+    _, output, receipt = run_builder(tmp_path, release_identity_504(clean_audit(tmp_path)))
+    receipt.update(
+        status="automated_approved", defects=[], web_release_sha=CANDIDATE, api_release_sha=CANDIDATE
+    )
+    for shot in receipt["screenshots"]:
+        shot["release_sha"] = CANDIDATE
+    output.write_text(json.dumps(receipt), encoding="utf-8")
+
+    assert tier1_errors(output) == [
+        "release_identity_observation must record HTTP 200 with api and web release SHAs observed"
     ]
 
 
