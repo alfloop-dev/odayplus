@@ -591,33 +591,57 @@ def test_management_decision_resumes_recovered_task_and_dispatches_once(board) -
     assert _run_dispatch(config, state) is True
     assert _read_queue(queue_path) == []
 
-    # Management records decision and unblocks through existing transaction.
+    # The scheduler's own reassignment write cannot answer a management wait.
     recovered = _read_json(status_path)
-    with (
-        mock.patch.object(ai_status, "LOG_FILE", log_path),
-        mock.patch.object(ai_status, "current_actor_validated", return_value="Orchestrator"),
-        mock.patch.object(ai_status, "iso_now", return_value="2026-12-26T11:00:00Z"),
-    ):
-        ai_status.command_note(recovered, [TASK_ID, "Scope expanded; resume Claude2"])
+    source = next(b for b in recovered["blockers"] if b["status"] == "open")
     with mock.patch.object(supervisor, "sync_status_pipeline", return_value=True):
         assert supervisor.persist_task_reassignment(
             config,
             task_id=TASK_ID,
             new_owner="Claude2",
             new_reviewer="Codex",
-            message="Orchestrator resolved scope request; returning task to todo",
+            message="Scheduler attempts to return the task to todo",
             new_status="todo",
             resolve_open_blockers=True,
             status_snapshot=recovered,
-        )
+        ) is False
+    assert _run_dispatch(config, state) is False
+    assert _read_queue(queue_path) == []
 
+    # Management decides each exact event through the native command. Answering
+    # the scope request does not answer the reviewer's separate reopen, which is
+    # handed over once and still holds dispatch.
+    def decide(event: dict, message: str) -> None:
+        decided = _read_json(status_path)
+        with (
+            mock.patch.object(ai_status, "LOG_FILE", log_path),
+            mock.patch.object(ai_status, "status_runtime_config", return_value=config),
+            mock.patch.object(ai_status, "merged_orchestrator_config", return_value=config),
+            mock.patch.object(ai_status, "current_actor_validated", return_value="Orchestrator"),
+            mock.patch.object(ai_status, "iso_now", return_value="2026-12-26T11:00:00Z"),
+        ):
+            ai_status.command_note(
+                decided,
+                [TASK_ID, message, f"--event-id={event['event_id']}", f"--event-version={event['event_version']}"],
+            )
+        _write_json(status_path, decided)
+
+    reopened = recovered["tasks"][0]["review_reopen_history"][-1]
+    decide(source, "Scope expanded; resume Claude2")
+    assert _run_dispatch(config, state) is True
+    assert _run_dispatch(config, state) is False
+    assert _read_queue(queue_path) == []
+    handed_over = [h for h in _read_json(status_path)["handoffs"] if h.get("to") == "Orchestrator"]
+    assert [(h["status"], h["event_id"]) for h in handed_over] == [("pending", reopened["event_id"])]
+
+    decide(reopened, "Round 43 repair plan set; Claude2 continues")
     assert _run_dispatch(config, state) is True
     assert _run_dispatch(config, state) is False
     events = _read_queue(queue_path)
     assert len(events) == 1
     assert events[0]["task_id"] == TASK_ID
     assert events[0]["target_agent"] == "claude2"
-    assert events[0]["reason"] == "owned_ready_dispatch"
+    assert events[0]["reason"] == "owned_in_progress_dispatch"
 
 
 def test_concurrent_status_revision_change_rejects_recovery(board) -> None:
