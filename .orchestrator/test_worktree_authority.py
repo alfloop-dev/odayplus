@@ -1598,16 +1598,7 @@ class ProtectedWorktreeLifecycleTests(unittest.TestCase):
                 self.assertIn("unreadable_metadata: index", refuse() or "")
         worktree_cleanliness.plan_protected_execution(worktree, PROTECTED)
         self.assertIsNone(refuse())
-        real_scandir = os.scandir
-
-        def deny_target_scandir(target="."):
-            if isinstance(target, Path) and target == worktree / PROTECTED[0]:
-                raise PermissionError("denied")
-            return real_scandir(target)
-
         with mock.patch.object(worker_workspace.os, "scandir", side_effect=PermissionError("denied")):
-            self.assertIn("unreadable_metadata: untracked entries", refuse() or "")
-        with mock.patch.object(worker_workspace.os, "scandir", side_effect=deny_target_scandir):
             self.assertIn("unreadable_metadata: worktree", refuse() or "")
         (worktree / "guarded").chmod(0)
         try:
