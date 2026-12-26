@@ -257,10 +257,10 @@ def _refused_target(record: dict[str, Any] | None, principal: Principal) -> Reso
 
 
 def _access_event(principal: Principal, action: Action, target: ResourceDescriptor,
-                  decision: Decision, correlation_id: str | None) -> AuditEvent:
+                  decision: Decision, correlation_id: str | None, source_ip: str | None = None) -> AuditEvent:
     return build_security_event(AccessRequest(
         principal=principal, action=action, resource=target,
-        environment=Environment(source_ip=None, attributes={"correlation_id": correlation_id or "unknown"}),
+        environment=Environment(source_ip=source_ip, attributes={"correlation_id": correlation_id or "unknown"}),
     ), decision)
 
 
@@ -277,10 +277,10 @@ def unavailable_flag_denial(principal: Principal, action: Action, record: dict[s
 
 
 def intake_access_denial(principal: Principal, action: Action, record: dict[str, Any] | None, *,
-                         reason: str, correlation_id: str | None) -> AuditEvent:
+                         reason: str, correlation_id: str | None, source_ip: str | None = None) -> AuditEvent:
     """The denial of a stored row, or of a collection, by a rule outside ``authorize_intake_action``."""
     return _access_event(principal, action, _refused_target(record, principal),
-                         Decision.deny(reason, policy_id="intake_authorization"), correlation_id)
+                         Decision.deny(reason, policy_id="intake_authorization"), correlation_id, source_ip)
 
 
 def intake_resource_in_scope(principal: Principal, resource: dict[str, Any]) -> bool:

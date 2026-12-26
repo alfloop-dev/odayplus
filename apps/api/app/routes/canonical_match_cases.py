@@ -25,7 +25,7 @@ from modules.listing.application.intake_workflow_bootstrap import IntakeWorkflow
 from modules.listing.domain.identity_graph import IdentityConflictError, IdentityNotFoundError
 from shared.audit.backlog import AuditBacklogBlocked, AuditBacklogUnavailable, CanonicalAuditBacklog
 from shared.audit.errors import CanonicalAuditUnavailable
-from shared.auth import Action
+from shared.auth import ANONYMOUS, Action
 from shared.infrastructure.persistence.assisted_listing_intake import (
     AssistedIntakePersistenceConflict,
     AssistedIntakeSchemaError,
@@ -85,35 +85,77 @@ def _check_canonical_principal(request: Request, principal) -> None:
     check_captured_principal(request, actor=actor, tenant=tenant, parse=UUID, error_prefix="CANONICAL")
 
 
+class _AccessAudit:
+    """The audit log of the canonical routers, whose failure makes the request unavailable.
+
+    A serialization conflict or deadlock is not an outage. It keeps its SQL error,
+    so the request is answered as the concurrent change that it is.
+    """
+
+    def __init__(self, sink: Any) -> None:
+        self._sink = sink
+
+    def record(self, event):
+        try:
+            return self._sink.record(event)
+        except Exception as exc:
+            if getattr(exc, "sqlstate", None) in {"40001", "40P01"}:
+                raise
+            raise CanonicalAuditUnavailable("CANONICAL_ACCESS_AUDIT_UNAVAILABLE") from exc
+
+
 @contextmanager
 def _recorded_access(request: Request):
     """Leave one denial for each refused request, once its transactions have ended.
 
     Every access check of the request writes to ``canonical_access_audit``. A
-    command owner checks its caller again without an audit log, so a 403 that no
-    check recorded is recorded here, against the Intake of the path. Until the
-    caller and tenant are verified, no stored object is named.
+    command owner checks its caller again without an audit log, so a refusal that
+    no check recorded is recorded here, against the resource of the path. Until
+    the caller and tenant are verified, neither they nor a stored object is named.
     """
-    with deferred_denials(getattr(request.app.state, "audit_log", None)) as audit:
+    sink = getattr(request.app.state, "audit_log", None)
+    with deferred_denials(None if sink is None else _AccessAudit(sink)) as audit:
         request.state.canonical_access_audit = audit
         request.state.canonical_principal = request.state.canonical_target = None
         try:
             yield
         except HTTPException as exc:
             principal = request.state.canonical_principal
-            if exc.status_code == 403 and not audit.denials and principal is not None:
-                audit.record(intake_access_denial(principal, Action.VIEW if request.method == "GET" else Action.UPDATE,
+            if exc.status_code in {401, 403} and not audit.denials and principal is not None:
+                audit.record(intake_access_denial(principal if principal.authenticated else ANONYMOUS,
+                    Action.VIEW if request.method == "GET" else Action.UPDATE,
                     request.state.canonical_target, reason=str(exc.detail),
-                    correlation_id=request.headers.get("x-correlation-id")))
+                    correlation_id=request.headers.get("x-correlation-id"),
+                    source_ip=request.client.host if request.client else None))
             raise
 
 
-def _concerns_verified_caller(request: Request, principal) -> None:
-    """Check the caller, then name the Intake of the path for a later refusal."""
+def _concerns_verified_caller(request: Request, principal, *, unauthenticated: str = "principal not authenticated",
+                              unaudited: str = "CANONICAL_AUDIT_UNAVAILABLE") -> None:
+    """Check the caller, then name the resource of the path for a later refusal."""
     request.state.canonical_principal = principal
+    if not principal.authenticated:
+        raise HTTPException(401, unauthenticated)
     _check_canonical_principal(request, principal)
-    if (intake_id := request.path_params.get("intake_id")) is not None:
-        request.state.canonical_target = {"intake_id": str(intake_id), "tenant_id": principal.tenant_id}
+    key = next((name for name in ("intake_id", "decision_id", "match_case_id") if name in request.path_params), None)
+    if key is not None:
+        request.state.canonical_target = {key: str(request.path_params[key]), "tenant_id": principal.tenant_id}
+    if getattr(request.app.state, "audit_log", None) is None:
+        raise HTTPException(503, unaudited)
+
+
+def _case_parent(repo, tenant: str, intake_id: str, *, command: bool = False) -> dict:
+    """Read the Intake after locking the rows that this request locks: its case, then itself.
+
+    An access record takes the audit chain, and the identity commands take the
+    chain after these same rows. A request that took the chain first could
+    therefore deadlock with one of them. An Intake without a case is only locked
+    by a command.
+    """
+    locked = repo.engine.query("SELECT match_case_id FROM identity.match_cases WHERE tenant_id=? AND intake_id=? FOR UPDATE",
+        (tenant, intake_id))
+    return repo.graph._one("SELECT * FROM intake.intakes WHERE tenant_id=? AND intake_id=? FOR UPDATE" if locked or command
+        else "SELECT * FROM intake.intakes WHERE tenant_id=? AND intake_id=?", (tenant, intake_id))
 
 
 class MatchEvidenceCandidate(BaseModel):
@@ -230,8 +272,6 @@ def create_canonical_match_case_router(store: Any) -> APIRouter:
 
     def context(request):
         principal = principal_from_headers(request.headers)
-        if not principal.authenticated:
-            raise HTTPException(401, "principal not authenticated")
         _concerns_verified_caller(request, principal)
         bundle = getattr(request.app.state, "persistence_bundle", None)
         if (bundle is None or getattr(bundle, "engine", None) is None
@@ -312,8 +352,7 @@ def create_canonical_match_case_router(store: Any) -> APIRouter:
         with _recorded_access(request), _http_errors():
             principal, repo = context(request)
             with repo.graph.transaction(principal.tenant_id):
-                parent = repo.graph._one("SELECT * FROM intake.intakes WHERE tenant_id=? AND intake_id=?",
-                    (principal.tenant_id, str(intake_id)))
+                parent = _case_parent(repo, principal.tenant_id, str(intake_id))
                 authorize(request, principal, repo, parent)
                 selected = repo.get_for_intake(principal.tenant_id, str(intake_id))
                 case = selected["match_case"]
@@ -354,8 +393,7 @@ def create_canonical_match_case_router(store: Any) -> APIRouter:
             with repo.graph.transaction(tenant):
                 store.refresh(tenant)
                 with store.transaction():
-                    parent = repo.graph._one("SELECT * FROM intake.intakes WHERE tenant_id=? AND intake_id=? FOR UPDATE",
-                        (tenant, str(intake_id)))
+                    parent = _case_parent(repo, tenant, str(intake_id), command=True)
                     authorize(request, principal, repo, parent, action="decide", body=body)
                     authorize_candidates(request, principal, repo, [c.model_dump() for c in body.candidates])
                     if body.append_to_case is not None:
@@ -393,10 +431,11 @@ def create_canonical_match_case_router(store: Any) -> APIRouter:
             principal, repo = context(request)
             tenant = principal.tenant_id
             with repo.graph.transaction(tenant):
-                parent = repo.graph._one("SELECT * FROM intake.intakes WHERE tenant_id=? AND intake_id=?",
-                    (tenant, str(intake_id)))
-                authorize(request, principal, repo, parent)
                 prior = store.read_command_replay(tenant, principal.subject_id, "createCanonicalMatchCase", key, str(intake_id))
+                # Without a receipt nothing is locked: a caller whose command is still open gets an answer.
+                parent = (_case_parent(repo, tenant, str(intake_id)) if prior else repo.graph._one(
+                    "SELECT * FROM intake.intakes WHERE tenant_id=? AND intake_id=?", (tenant, str(intake_id))))
+                authorize(request, principal, repo, parent)
                 observed = _receipt_observation(MatchCaseReceipt, prior[1] if prior else None,
                     prior[2] if prior else None, expected_status=201)
                 if isinstance(observed, NativeReceiptCommitted):

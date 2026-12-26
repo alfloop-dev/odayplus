@@ -338,7 +338,8 @@ def test_review_http_replay_reauthorizes_actual_actor_parent_and_graph(canonical
     assert response.status_code in {401, 403, 404}, response.text
     if response.status_code in {401, 403}:
         denied = [event for event in audit.list_events() if event.outcome == "deny"]
-        assert len(denied) == 1 and denied[0].actor == caller["principal"].subject_id
+        assert len(denied) == 1 and denied[0].actor == (
+            "anonymous" if revocation == "anonymous" else caller["principal"].subject_id)
         assert body["reason"] not in json.dumps(denied[0].to_dict())
     if revocation != "self":
         readback = client.get(path.removesuffix("/actions/review"))
@@ -353,7 +354,9 @@ def test_review_http_replay_reauthorizes_actual_actor_parent_and_graph(canonical
             headers=_headers(2, "synthetic-native-http-unauthenticated-proposal"))
         assert denied.status_code == 401
         event = audit.list_events()[-1]
-        assert event.action == "update" and event.resource == "match_case/" + proposal["match_case_id"]
+        # The case of the path was never read, and an unverified caller's claims are not recorded.
+        assert (event.action, event.actor, event.resource) == ("update", "anonymous", "listing_collection")
+        assert ids["tenant"] not in json.dumps(event.to_dict()) and proposal["match_case_id"] not in json.dumps(event.to_dict())
     assert _state(canonical_graph) == before
 
 
@@ -688,7 +691,6 @@ def test_refused_case_and_identity_entry_keeps_one_denial_of_the_actual_target(
         "plan": _merge(canonical_graph), "risk_acknowledged": True, "reason": "Synthetic refused identity proposal"}}
     response = client.request(method, path, headers=_headers(17 if name == "create" else 2, key), **sent)
     records = recorded_access.since_last()
-    print(name, refused, response.status_code, response.text[:200], records)
     assert _state(canonical_graph) == before
     if name == "options" and refused in {"listing", "property"}:
         # The options are projected in SQL, so a Property outside the scope is never offered.
@@ -809,3 +811,130 @@ def test_every_kind_of_intake_keeps_one_case_and_one_identity_writer(
     assert (readback.json()["match_case_id"], readback.json()["status"]) == (case_id, "EXECUTED")
     assert set(recorded_access.since_last()) == _allowed("view", f"intake/{intake}", f"property/{ids['source']}",
         f"property/{ids['target']}", f"listing/{ids['listing']}")
+
+
+ENTRY_METHODS = {**{name: method for name, (method, _) in CASE_ENTRIES.items()},
+    "proposal-receipt": "GET", "decision": "GET", "review-receipt": "GET", "job": "GET", "review": "POST", "cancel-job": "POST"}
+
+
+@pytest.fixture
+def every_entry(canonical_graph, identity_api, recorded_access):
+    """All twelve case and identity entries over one approved proposal and its queued job."""
+    proposal, intake, path, body = _proposal(canonical_graph, identity_api)
+    proposer = identity_api[1]["principal"]
+    client, review_path, review_body, headers = _review_request(canonical_graph, identity_api, proposal)
+    approved = client.post(review_path, json=review_body, headers=headers)
+    assert approved.status_code == 200, approved.text
+    reviewer = identity_api[1]["principal"]
+    decision, case_path = review_path.removesuffix("/actions/review"), f"/api/v1/intakes/{intake}/match-case"
+    entries = {
+        "options": (case_path + "/property-options", None, 17, "synthetic-every-entry-00001"),
+        "case": (case_path, None, 17, "synthetic-every-entry-00001"),
+        "receipt": (case_path + "/receipt", None, 17, "synthetic-native-http-case-001"),
+        "create": (case_path, _http_command(canonical_graph), 17, "synthetic-native-http-case-001"),
+        "planning": (path.replace("/identity-decisions", "/identity-context"), None, 2, "synthetic-every-entry-00001"),
+        "propose": (path, body, 2, "synthetic-native-http-proposal-001"),
+        "proposal-receipt": (path + "/receipt", None, 2, "synthetic-native-http-proposal-001"),
+        "decision": (decision, None, 2, "synthetic-every-entry-00001"),
+        "review": (review_path, review_body, proposal["version"], headers["Idempotency-Key"]),
+        "review-receipt": (review_path + "/receipt", None, 2, headers["Idempotency-Key"]),
+        "job": (decision + "/job", None, 2, "synthetic-every-entry-00001"),
+        "cancel-job": (decision + "/actions/cancel-job", {"reason": "Stop this synthetic identity job"},
+                       1, "synthetic-every-entry-00001"),
+    }
+
+    def send(name):
+        path, sent, version, key = entries[name]
+        return client.request(ENTRY_METHODS[name], path, headers=_headers(version, key), **({} if sent is None else {"json": sent}))
+
+    recorded_access.since_last()
+    yield SimpleNamespace(send=send, client=client, caller=identity_api[1], intake=intake, case_id=proposal["match_case_id"],
+        decision_id=proposal["decision_id"], as_owner_of=lambda name: proposer if name in {
+            "receipt", "create", "propose", "proposal-receipt"} else reviewer)
+
+
+@pytest.mark.parametrize("name", [name for name in ENTRY_METHODS if name != "planning"])
+def test_every_case_and_identity_entry_records_its_allowed_attempt_and_replay(canonical_graph, every_entry, recorded_access, name):
+    """The original commands are replayed here; only the job cancellation is a new command.
+
+    Planning ends with the review. Its records are checked with the proposal above.
+    """
+    case = every_entry
+    case.caller["principal"] = case.as_owner_of(name)
+    before = _state(canonical_graph)
+    response = case.send(name)
+    assert response.status_code in {200, 201}, response.text
+    records = recorded_access.since_last()
+    assert {row[0] for row in records} == {"allow"}
+    action = "update" if ENTRY_METHODS[name] == "POST" else "view"
+    # The proposal receipt checks the Intake of its case, and again through the decision that it names.
+    assert records.count(("allow", action, f"intake/{case.intake}")) == (2 if name == "proposal-receipt" else 1), records
+    if name == "cancel-job":
+        accepted, before = response.json(), _state(canonical_graph)
+        response = case.send(name)
+        assert response.json() == accepted and response.headers["Idempotency-Replayed"] == "true"
+        assert recorded_access.since_last() == records
+    assert _state(canonical_graph) == before
+
+
+@pytest.mark.parametrize("name", list(ENTRY_METHODS))
+def test_no_case_or_identity_entry_reveals_or_records_an_unverified_target(canonical_graph, every_entry, recorded_access, name):
+    _, ids, _, db = canonical_graph
+    case, principal, before = every_entry, every_entry.caller["principal"], _state(canonical_graph)
+    case.caller["principal"] = replace(principal, authenticated=False)
+    assert case.send(name).status_code == 401
+    action = "update" if ENTRY_METHODS[name] == "POST" else "view"
+    assert recorded_access.since_last() == [("deny", action, "listing_collection")]
+
+    case.caller["principal"] = replace(principal, scope=Scope(tenant_id="synthetic-not-a-uuid"))
+    assert case.send(name).status_code == 403
+    assert recorded_access.since_last() == [("deny", action, "listing_collection")]
+
+    case.caller["principal"] = replace(principal, scope=Scope(tenant_id=str(uuid4())))
+    foreign = case.send(name)
+    assert foreign.status_code == 404 and not any(
+        value in foreign.text for value in (case.intake, case.case_id, case.decision_id, ids["tenant"])), foreign.text
+    # Whether the row exists elsewhere is not established, so nothing is recorded about it.
+    assert recorded_access.since_last() == [] and _state(canonical_graph) == before
+
+
+@pytest.mark.parametrize("store", ["rejecting", "missing"])
+@pytest.mark.parametrize("name", list(ENTRY_METHODS))
+def test_no_case_or_identity_entry_answers_when_its_access_cannot_be_recorded(
+    canonical_graph, every_entry, recorded_access, name, store,
+):
+    from tests.integration.test_canonical_intakes_postgresql import RejectsAccessRecords
+
+    case = every_entry
+    case.caller["principal"], before = case.as_owner_of(name), _state(canonical_graph)
+    case.client.app.state.audit_log = RejectsAccessRecords(canonical_graph[0].engine) if store == "rejecting" else None
+    response = case.send(name)
+    assert response.status_code == 503 and response.json()["detail"] in {
+        "CANONICAL_AUDIT_UNAVAILABLE", "CANONICAL_IDENTITY_AUTH_AUDIT_UNAVAILABLE"}, response.text
+    assert recorded_access.since_last() == [] and _state(canonical_graph) == before
+
+
+@pytest.mark.parametrize("row", ["case", "intake"])
+@pytest.mark.parametrize("name", ["case", "receipt", "create", "planning", "propose", "review", "cancel-job"])
+def test_an_entry_waiting_for_its_case_or_intake_does_not_hold_the_audit_chain(canonical_graph, every_entry, name, row):
+    from tests.integration.test_canonical_intakes_postgresql import chain_is_free_while_waiting_for
+
+    case = every_entry
+    case.caller["principal"] = case.as_owner_of(name)
+    table, key, value = (("identity.match_cases", "match_case_id", case.case_id) if row == "case"
+                         else ("intake.intakes", "intake_id", case.intake))
+    free, response = chain_is_free_while_waiting_for(canonical_graph[3], table, key, value, lambda: case.send(name))
+    # Planning ends with the review, which is only established after the same locks and check.
+    assert free and response.status_code == (409 if name == "planning" else 201 if name in {"create", "propose"} else 200), response.text
+
+
+def test_unlocked_receipt_answers_while_its_first_command_is_still_open(canonical_graph, identity_api, recorded_access):
+    """A caller asks for the receipt because the outcome is unknown, so it must not wait for that command."""
+    intake = _parent(canonical_graph)
+    with canonical_graph[3].connect(autocommit=False) as open_command:
+        open_command.execute("SELECT 1 FROM intake.intakes WHERE intake_id=%s FOR UPDATE", (intake,))
+        response = identity_api[0].get(f"/api/v1/intakes/{intake}/match-case/receipt",
+            headers={"Idempotency-Key": "synthetic-receipt-not-yet-known"})
+        assert response.status_code == 200 and response.json()["observation"] == "NOT_OBSERVED", response.text
+        open_command.rollback()
+    assert recorded_access.since_last() == [("allow", "view", f"intake/{intake}")]
