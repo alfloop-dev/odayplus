@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import io
+import itertools
 import json
 import os
 import shutil
@@ -819,6 +821,29 @@ def human_card(**fields: object) -> dict[str, object]:
     return {"id": "CARD-1", "status": "in_progress", "owner": "Claude", "reviewer": "Codex", **fields}
 
 
+# Started as the installed status command; the transaction is the one every status command uses.
+STATUS_WRITER = """\
+import json, sys
+
+sys.path.insert(0, {scripts!r})
+import ai_status
+
+
+def pause(stage):
+    if sys.argv[1] == stage:
+        print(stage, flush=True)
+        sys.stdin.readline()
+
+
+pause("before")
+with ai_status.status_write_transaction():
+    pause("inside")
+    board = json.loads(ai_status.STATUS_FILE.read_text())
+    board.update(json.loads(sys.argv[2]))
+    ai_status.STATUS_FILE.write_text(json.dumps(board))
+"""
+
+
 class HumanRecordPreflightTests(WatchdogRolloutHarness):
     """Older Human/Ops records are settled by the version that wrote them, not reinterpreted."""
 
@@ -909,6 +934,178 @@ class HumanRecordPreflightTests(WatchdogRolloutHarness):
         self.assertEqual(self.link.resolve(), self.previous)
         self.assertEqual(self.launcher.read_text(), "old writer\n")
 
+    def start_status_writer(self, stage: str, change: dict[str, object], *, old_version: bool) -> subprocess.Popen[str]:
+        """A status command as its own process, paused before or inside the real write transaction."""
+        script = (self.previous if old_version else self.other) / "scripts" / "ai_status.py"
+        script.write_text(STATUS_WRITER.format(scripts=str(rollout.ORCHESTRATOR_DIR.parent / "scripts")))
+        self.launcher.write_bytes(rollout.status_launcher(self.link))
+        # The old version is reached as installed; any other code root only shares the board and its lock.
+        command = ["bash", str(self.launcher)] if old_version else [sys.executable, str(script)]
+        writer = subprocess.Popen(
+            [*command, stage, json.dumps(change)],
+            env=rollout.watchdog_env(self.status_root, self.config_file),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        )
+
+        def reap() -> None:
+            writer.kill()
+            writer.communicate()
+
+        self.addCleanup(reap)
+        self.assertEqual(writer.stdout.readline(), stage + "\n")
+        return writer
+
+    def status_lock_is_free(self) -> bool:
+        with (self.status_root / "ai-status.json.lock").open("a+") as handle:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            return True
+
+    def test_status_write_already_under_way_is_judged_before_publication(self) -> None:
+        """It commits only once the rollout waits for it, or at the latest as the new version is published."""
+        self.write_config(max_restarts_per_window=100, max_restarts_per_hour=100)
+        approval, handoffs = self.REFUSED["issued approval"]
+        late = {"refused": {"tasks": [approval], "handoffs": handoffs}, "admitted": {"tasks": [human_card(next="late")]}}
+        real_replace, real_retire = rollout.replace_file, rollout.retire_runtime_link
+        for (stage, old_version), (outcome, change) in itertools.product(
+            (("inside", True), ("inside", False), ("before", True)), late.items(),
+        ):
+            with self.subTest(stage=stage, old_version=old_version, outcome=outcome):
+                if self.link.resolve() != self.previous:
+                    rollout.stop_supervisors(self.target)
+                    rollout.point_link(self.link, self.previous)
+                self.write_board(human_card(), [])
+                if not rollout.common.iter_supervisor_pids(self.previous):
+                    self.spawn_supervisor(self.previous)
+                writer = self.start_status_writer(stage, change, old_version=old_version)
+                launcher = self.launcher.read_bytes()
+                committed_while: list[str] = []
+                retiring: list[Path] = []
+
+                def commit(during: str, *, writer=writer, committed_while=committed_while) -> None:
+                    if not committed_while:
+                        committed_while.append(during)
+                        writer.stdin.write("\n")
+                        writer.stdin.flush()
+
+                def wait(seconds: float, *, commit=commit, retiring=retiring) -> None:
+                    # Not while it still stops the old supervisor: too early to prove anything.
+                    if retiring:
+                        commit("waiting")
+                    time.sleep(seconds)
+
+                def retire(link: Path, runtime: Path, *, retiring=retiring) -> None:
+                    retiring.append(runtime)
+                    real_retire(link, runtime)
+
+                def publish(path: Path, content: bytes, mode: int, *, commit=commit, writer=writer) -> None:
+                    commit("publishing")
+                    writer.wait(timeout=20)
+                    real_replace(path, content, mode)
+
+                clock = SimpleNamespace(monotonic=time.monotonic, sleep=wait)
+                with mock.patch.object(rollout, "time", clock), \
+                     mock.patch.object(rollout, "retire_runtime_link", retire), \
+                     mock.patch.object(rollout, "replace_file", publish):
+                    try:
+                        result: object = self.roll_out()
+                    except SystemExit as refusal:
+                        result = str(refusal)
+
+                self.assertEqual(writer.wait(timeout=20), 0)
+                self.assertEqual(json.loads(self.board.read_text())["tasks"], change["tasks"])
+                if outcome == "refused":
+                    self.assertIn("CARD-1: unconsumed continuation approval", str(result))
+                    self.assertIn("previous supervisor verified", str(result))
+                    self.assertEqual(self.link.resolve(), self.previous)
+                    self.assertEqual(self.launcher.read_bytes(), launcher)
+                else:
+                    self.assertEqual(result, 0)
+                    self.assertEqual(self.link.resolve(), self.target)
+                self.assertEqual(committed_while, ["waiting"])
+                self.assertTrue(self.status_lock_is_free())
+
+    def test_status_transaction_that_never_ends_keeps_the_selection(self) -> None:
+        change = {"tasks": [human_card(next="late")]}
+        self.write_board(human_card(), [])
+        writer = self.start_status_writer("inside", change, old_version=False)
+        # A preflight neither waits for the transaction nor writes anything.
+        self.assertEqual(self.roll_out("--dry-run"), 0)
+
+        self.spawn_supervisor(self.previous)
+        with mock.patch.object(rollout, "SWITCH_LOCK_TIMEOUT_SECONDS", 0.5), self.assertRaisesRegex(
+            SystemExit, "status transaction still open.*previous supervisor verified",
+        ):
+            self.roll_out()
+        self.assertEqual(self.link.resolve(), self.previous)
+
+        def fail_with_the_lock_held(*_args: object) -> str:
+            return "injected failure after publication"
+
+        # The same holder arriving after publication: the rollback says that it was not done.
+        real_gate = rollout.status_write_gate
+        gates: list[Path] = []
+
+        @contextlib.contextmanager
+        def gate_free_for_the_switch(status_root: Path):
+            gates.append(status_root)
+            with real_gate(status_root) as shut:
+                yield shut if len(gates) > 1 else lambda: None
+
+        with mock.patch.object(rollout, "SWITCH_LOCK_TIMEOUT_SECONDS", 0.5), \
+             mock.patch.object(rollout, "status_write_gate", gate_free_for_the_switch), \
+             mock.patch.object(rollout, "restart_with_watchdog", fail_with_the_lock_held), \
+             self.assertRaisesRegex(SystemExit, "rollback NOT done.*status transaction still open"):
+            self.roll_out()
+        self.assertEqual(self.link.resolve(), self.target)
+
+        writer.communicate("\n", timeout=20)
+        self.assertEqual(json.loads(self.board.read_text())["tasks"], change["tasks"])
+        self.assertTrue(self.status_lock_is_free())
+
+    def test_preflight_leaves_no_lock_file(self) -> None:
+        self.write_board(human_card(), [])
+        before = sorted(self.status_root.rglob("*"))
+        self.assertEqual(self.roll_out("--dry-run"), 0)
+        self.assertEqual(sorted(self.status_root.rglob("*")), before)
+
+    def test_selection_is_restored_under_the_status_lock_and_started_after_it(self) -> None:
+        self.write_board(human_card(), [])
+        real_restore, real_prove, real_replace = rollout.restore_link, rollout.run_watchdog_and_prove, rollout.replace_file
+        for failing in ("publication", "start"):
+            with self.subTest(failing=failing):
+                if not rollout.common.iter_supervisor_pids(self.previous):
+                    self.spawn_supervisor(self.previous)
+                free: list[tuple[str, bool]] = []
+
+                def restore(link: Path, previous: Path | None, *, free=free) -> None:
+                    free.append(("restore", self.status_lock_is_free()))
+                    real_restore(link, previous)
+
+                def prove(
+                    context: object, runtime: Path, sha: str, *, free=free,
+                ) -> str | None:
+                    free.append((runtime.name, self.status_lock_is_free()))
+                    failure = real_prove(context, runtime, sha)
+                    return "injected start failure" if runtime == self.target else failure
+
+                def publish(path: Path, content: bytes, mode: int, *, free=free, failing=failing) -> None:
+                    if failing == "publication" and not free:
+                        raise OSError("injected publication failure")
+                    real_replace(path, content, mode)
+
+                with mock.patch.object(rollout, "restore_link", restore), \
+                     mock.patch.object(rollout, "run_watchdog_and_prove", prove), \
+                     mock.patch.object(rollout, "replace_file", publish), \
+                     self.assertRaisesRegex(SystemExit, f"injected {failing} failure.*previous supervisor verified"):
+                    self.roll_out()
+                started = [] if failing == "publication" else [(self.target.name, True)]
+                self.assertEqual(free, [*started, ("restore", False), (self.previous.name, True)])
+                self.assertEqual(self.link.resolve(), self.previous)
+                self.assertEqual(self.launcher.read_text(), "old writer\n")
+
 
 class SwitchOrderRolloutTests(WatchdogRolloutHarness):
     """The old version and its scheduled watchdog runs are gone before the new one is reachable."""
@@ -986,7 +1183,7 @@ class SwitchOrderRolloutTests(WatchdogRolloutHarness):
     def test_old_watchdog_started_after_the_first_check_exits_before_publication(self) -> None:
         """Cron starts it through the link, so only a check made without the link is final."""
         self.spawn_supervisor(self.previous)
-        real_wait, real_replace = rollout.wait_for_watchdog_exit, rollout.replace_file
+        real_wait, real_replace = rollout.wait_for_one_shot_exit, rollout.replace_file
         watchdogs: list[subprocess.Popen[bytes]] = []
         published: list[tuple[int | None, bool]] = []
 
@@ -1000,7 +1197,7 @@ class SwitchOrderRolloutTests(WatchdogRolloutHarness):
             published.append((watchdogs[0].poll(), self.link.is_symlink()))
             real_replace(path, content, mode)
 
-        with mock.patch.object(rollout, "wait_for_watchdog_exit", wait_then_cron), \
+        with mock.patch.object(rollout, "wait_for_one_shot_exit", wait_then_cron), \
              mock.patch.object(rollout, "replace_file", publish_writer):
             self.assertEqual(self.roll_out(), 0)
         # The link was gone as well, so cron could not start one more in between.

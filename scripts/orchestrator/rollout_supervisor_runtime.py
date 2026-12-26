@@ -30,7 +30,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 ORCHESTRATOR_DIR = Path(__file__).resolve().parents[2] / ".orchestrator"
 if str(ORCHESTRATOR_DIR) not in sys.path:
@@ -46,10 +46,11 @@ SUPERVISOR_STOP_GRACE_SECONDS = 20.0
 # A watchdog may start the stopped version again before the rollout takes the lock.
 SWITCH_LOCK_TIMEOUT_SECONDS = 60.0
 SWITCH_LOCK_RETRY_SECONDS = 0.1
-# A cron watchdog run is one-shot; one that outlives this is not going to finish.
+# Watchdog runs and status commands are one-shot; one that outlives this is not going to finish.
 WATCHDOG_EXIT_TIMEOUT_SECONDS = 60.0
 # The watchdog itself, its wrapper, and the installed cron wrapper around both.
 WATCHDOG_SCRIPT_PREFIXES = ("supervisor_watchdog", "run-supervisor-watchdog")
+STATUS_SCRIPT_PREFIXES = ("ai_status.py",)
 HUMAN_ACTORS = frozenset({"human/ops", "human", "ops"})
 # Proof needs one completed loop of the new process, which took 31s on the live
 # fleet on 2026-11-06 and grows with the amount of work queued.
@@ -449,8 +450,8 @@ def stop_supervisors(runtime: Path) -> str | None:
     return f"supervisors of {runtime} did not stop: {remaining}" if remaining else None
 
 
-def watchdog_pids(runtime: Path, retired_link: Path | None = None) -> list[int]:
-    """Live watchdog runs serving ``runtime``, whether started by path or stable link.
+def script_pids(prefixes: tuple[str, ...], runtime: Path, retired_link: Path | None) -> list[int]:
+    """Live runs of the named scripts of ``runtime``, whether started by path or stable link.
 
     A path through ``retired_link`` no longer resolves, but whatever was started
     through it was started while it still named ``runtime``.
@@ -464,7 +465,7 @@ def watchdog_pids(runtime: Path, retired_link: Path | None = None) -> list[int]:
         except OSError:
             continue
         # The interpreter's script argument, not any process that mentions it.
-        script = next((Path(part) for part in argv[:3] if Path(part).name.startswith(WATCHDOG_SCRIPT_PREFIXES)), None)
+        script = next((Path(part) for part in argv[:3] if Path(part).name.startswith(prefixes)), None)
         if script is None:
             continue
         try:
@@ -480,37 +481,49 @@ def watchdog_pids(runtime: Path, retired_link: Path | None = None) -> list[int]:
     return sorted(matches)
 
 
-def wait_for_watchdog_exit(runtime: Path) -> None:
-    """Confirm no watchdog run of ``runtime`` is left; it may still write old-format records.
+def watchdog_pids(runtime: Path, retired_link: Path | None = None) -> list[int]:
+    return script_pids(WATCHDOG_SCRIPT_PREFIXES, runtime, retired_link)
+
+
+def one_shot_pids(runtime: Path, retired_link: Path | None = None) -> list[int]:
+    """Watchdog runs and status commands; both write canonical records without the supervisor lock."""
+    return sorted(watchdog_pids(runtime, retired_link) + script_pids(STATUS_SCRIPT_PREFIXES, runtime, retired_link))
+
+
+def wait_for_one_shot_exit(runtime: Path) -> None:
+    """Confirm no one-shot run of ``runtime`` is left; it may still write old-format records.
 
     A run is not signalled: it can be in the middle of a state or log write.
     """
     deadline = time.monotonic() + WATCHDOG_EXIT_TIMEOUT_SECONDS
-    while pids := watchdog_pids(runtime):
+    while pids := one_shot_pids(runtime):
         if time.monotonic() >= deadline:
-            raise RuntimeError(f"watchdogs of {runtime} did not exit: {pids}")
+            raise RuntimeError(f"watchdog or status runs of {runtime} did not exit: {pids}")
         time.sleep(SWITCH_LOCK_RETRY_SECONDS)
 
 
 def retire_runtime_link(link: Path, runtime: Path) -> None:
-    """Take the stable entry away and confirm that no watchdog of ``runtime`` is left.
+    """Take the stable entry away and confirm that no one-shot run of ``runtime`` is left.
 
-    Cron starts watchdogs through the link, so an exit seen while it still names
-    the old version proves nothing about the next moment. With the link gone no
-    further one can start, and the check after that is final. The link is put
-    back while a run that slipped in finishes: status commands use it too, and
-    they fail, writing nothing, for as long as it is missing.
+    Cron and the status launcher start runs through the link, so an exit seen
+    while it still names the old version proves nothing about the next moment.
+    With the link gone no further one can start, and the check after that is
+    final. It must come before the status write lock is taken: a status command
+    that has started but not yet entered its transaction would otherwise wait
+    for the rollout and write the old version's records right after the switch.
+    The link is put back while a run that slipped in finishes: other status
+    commands fail, writing nothing, for as long as it is missing.
     """
     deadline = time.monotonic() + WATCHDOG_EXIT_TIMEOUT_SECONDS
     while True:
-        wait_for_watchdog_exit(runtime)
+        wait_for_one_shot_exit(runtime)
         link.unlink()
-        pids = watchdog_pids(runtime, link)
+        pids = one_shot_pids(runtime, link)
         if not pids:
             return
         point_link(link, runtime)
         if time.monotonic() >= deadline:
-            raise RuntimeError(f"watchdogs of {runtime} did not exit: {pids}")
+            raise RuntimeError(f"watchdog or status runs of {runtime} did not exit: {pids}")
 
 
 def unsettled_human_records(status_root: Path) -> list[str]:
@@ -566,6 +579,37 @@ def require_settled_human_records(status_root: Path) -> None:
         raise RuntimeError("unsettled Human/Ops records; Supervisor must settle them first: " + "; ".join(found))
 
 
+def try_lock(handle: IO[str]) -> bool:
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    return True
+
+
+@contextlib.contextmanager
+def status_write_gate(status_root: Path) -> Iterator[Callable[[], None]]:
+    """Yield the call that shuts out every canonical status transaction until exit.
+
+    It takes the lock file of ``ai_status.status_write_transaction`` and of the
+    supervisor's board writes, so a transaction already inside commits first and
+    what is read afterwards stays true until the gate opens again. Lock order is
+    the supervisor's own: singleton lock, then this one. The caller starts no
+    process and waits for none while holding it.
+    """
+    path = status_root / "ai-status.json.lock"
+    with path.open("a+", encoding="utf-8") as handle:
+
+        def shut() -> None:
+            deadline = time.monotonic() + SWITCH_LOCK_TIMEOUT_SECONDS
+            while not try_lock(handle):
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f"status transaction still open: {path} not released")
+                time.sleep(SWITCH_LOCK_RETRY_SECONDS)
+
+        yield shut
+
+
 @contextlib.contextmanager
 def switch_lock(config: dict[str, Any], stop_users: Callable[[], str | None]) -> Iterator[None]:
     """Hold the supervisor singleton lock while the selection changes.
@@ -586,13 +630,11 @@ def switch_lock(config: dict[str, Any], stop_users: Callable[[], str | None]) ->
             failure = stop_users()
             if failure:
                 raise RuntimeError(failure)
-            try:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if try_lock(handle):
                 break
-            except OSError:
-                if time.monotonic() >= deadline:
-                    raise RuntimeError(f"supervisor lock {path} still held after stopping its users") from None
-                time.sleep(SWITCH_LOCK_RETRY_SECONDS)
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"supervisor lock {path} still held after stopping its users")
+            time.sleep(SWITCH_LOCK_RETRY_SECONDS)
         yield
     finally:
         handle.close()
@@ -804,16 +846,18 @@ def main(argv: list[str] | None = None) -> int:
         restore_file(launcher, launcher_before)
 
     # Fixed order under one hold of the singleton lock: stop the previous
-    # version, retire its entry point and confirm its watchdog runs have exited,
-    # read the board nobody of that version writes any more, and only then
-    # publish the stable entry points. Only after the lock is released can any
+    # version, retire its entry point and confirm its watchdog runs and status
+    # commands have exited, let the status transactions still open commit, and
+    # then read the board, publish the stable entry points or put them back
+    # inside one status write lock. Only after both locks are released can any
     # version start, and only the selected one is reachable by then.
     replaces = previous is not None and previous != target
     try:
-        with switch_lock(config, stop_previous):
+        with switch_lock(config, stop_previous), status_write_gate(status_root) as shut_out_status_writes:
             try:
                 if replaces:
                     retire_runtime_link(link, previous)
+                shut_out_status_writes()
                 require_settled_human_records(status_root)
                 # Install the stable entry point before changing the runtime
                 # symlink so every status writer follows the same code plane.
@@ -834,10 +878,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     # Roll back in the reverse order: stop the selected version's users and
-    # take the lock, restore the selection, and only then start the previous
+    # take both locks, restore the selection, and only then start the previous
     # version.
     try:
-        with switch_lock(config, stop_selected):
+        with switch_lock(config, stop_selected), status_write_gate(status_root) as shut_out_status_writes:
+            shut_out_status_writes()
             restore_selection()
     except Exception as exc:
         raise SystemExit(
