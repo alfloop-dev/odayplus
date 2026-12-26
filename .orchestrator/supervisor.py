@@ -4390,6 +4390,14 @@ def normalize_task_assignment_integrity(
         )
         return True
 
+    # An undecided note or reopen asks who continues as well as how. The pair on
+    # the card is the one that was handed over; replacing it here would answer
+    # part of that decision before it is made.
+    if worker_failure_policy._undecided_task_event(
+        config, task, status=status, include_unsettled_decision_event=True
+    ) is not None:
+        return False
+
     task_id = str(task.get("id") or "").strip()
     owner = str(task.get("owner") or "").strip()
     reviewer = str(task.get("reviewer") or "").strip()

@@ -947,7 +947,8 @@ class SwitchOrderRolloutTests(WatchdogRolloutHarness):
         """A scheduled run of the previous runtime that is still busy."""
         script = (self.previous / "scripts" if through_link else self.root / "busy") / "supervisor_watchdog.py"
         script.parent.mkdir(exist_ok=True)
-        script.write_text(f"import time\ntime.sleep({seconds})\n")
+        running = self.root / f"watchdog-running-{len(list(self.root.glob('watchdog-running-*')))}"
+        script.write_text(f"import pathlib, time\npathlib.Path({str(running)!r}).touch()\ntime.sleep({seconds})\n")
         # Named by the link alone, it can be recognised only through that path.
         process = (
             subprocess.Popen([sys.executable, str(self.link / "scripts" / script.name)], cwd=self.root)
@@ -961,7 +962,8 @@ class SwitchOrderRolloutTests(WatchdogRolloutHarness):
 
         self.addCleanup(reap)
         deadline = time.monotonic() + 10.0
-        while process.pid not in rollout.watchdog_pids(self.previous):
+        # Listed as a process before it has opened its script, it would only fail on a retired link.
+        while not running.exists() or process.pid not in rollout.watchdog_pids(self.previous):
             self.assertLess(time.monotonic(), deadline, "old watchdog not recognised")
             time.sleep(0.02)
         self.assertEqual(rollout.watchdog_pids(self.target), [])

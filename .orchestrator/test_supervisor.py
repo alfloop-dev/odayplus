@@ -13609,7 +13609,7 @@ class WorkerReassignmentTests(unittest.TestCase):
             self.assertEqual(decided["tasks"][0]["status"], "in_progress")
             self.assertEqual(self._tick(config, state), [("antigravity", "owned_in_progress_dispatch")])
 
-    def test_pending_decision_is_not_an_unavailable_actor_and_role_repair_does_not_release_it(self) -> None:
+    def test_pending_decision_is_not_an_unavailable_actor_and_role_repair_never_answers_it(self) -> None:
         for command in (
             ("blocker", "Select repair plan", "Orchestrator"),
             ("note", "Engineering update awaiting a decision"),
@@ -13623,14 +13623,18 @@ class WorkerReassignmentTests(unittest.TestCase):
                     self.assertFalse(supervisor.agent_can_take_task(config, lane, task, role=role))
                 self.assertEqual(supervisor.task_assignment_integrity_issues(config, state, task), [])
 
-                # A reviewer that really is disabled is still repaired, without
-                # answering the decision or making the card dispatchable.
+                # A disabled reviewer is still repaired during a plain management
+                # wait. An undecided event keeps the pair that was handed over.
+                # Neither answers the decision or makes the card dispatchable.
                 config["agents"]["claude"]["enabled"] = False
                 self.assertEqual(self._tick(config, state), [])
                 board = json.loads(path.read_text())
                 task = board["tasks"][0]
                 self.assertEqual(task["owner"], "Antigravity")
-                self.assertNotIn(task["reviewer"], {"Claude", "Antigravity"})
+                if command[0] == "blocker":
+                    self.assertNotIn(task["reviewer"], {"Claude", "Antigravity"})
+                else:
+                    self.assertEqual(task["reviewer"], "Claude")
                 self.assertEqual((task["status"], task["waiting_for"]), ("blocked", "Orchestrator"))
                 self.assertEqual([b["waiting_for"] for b in board["blockers"] if b["status"] == "open"], ["Orchestrator"])
                 self.assertTrue(supervisor.task_has_unresolved_decision_obligation(config, task, status=board))
