@@ -3872,6 +3872,348 @@ def task_actor_assignment_block_reason(
     return provider_runtime_config_block_reason(config, provider)
 
 
+_WAITING_FOR_REPAIR_CLAUSE_RE = re.compile(
+    r"(?:^Auto-reconciled task assignment integrity: |, )"
+    r"waiting_for (?P<old>[^\s,]+) -> (?P<new>[^\s,.]+)(?=, |\.$)"
+)
+_RECOVERY_ALLOWED_LOG_TYPES = frozenset(
+    {
+        "github_ops_issue_synced",
+        "github_review_pr_synced",
+        "github_review_gate_synced",
+        "worker_supersede_deferred",
+        "worker_death_worktree_not_preserved",
+        "worker_superseded",
+        "worker_progress_recorded",
+        "worker_completed",
+        "worker_exited",
+        "stale_status_write_rejected",
+    }
+)
+
+
+def _parse_utc_datetime(ts: Any) -> datetime | None:
+    parsed = parse_iso_timestamp(ts)
+    if parsed is None:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def _canonical_management_wait_actor(agent_name: str | None) -> str | None:
+    name = str(agent_name or "").strip()
+    if not name or is_human_gate_agent(name):
+        return None
+    non_human = {
+        actor.casefold(): actor
+        for actor in runtime_ai_status.NON_WORKER_ACTORS
+        if not is_human_gate_agent(actor)
+    }
+    return non_human.get(name.casefold())
+
+
+def _parse_waiting_for_repair_clause(message: str) -> tuple[str, str] | None:
+    if not message.startswith("Auto-reconciled task assignment integrity: "):
+        return None
+    matches = list(_WAITING_FOR_REPAIR_CLAUSE_RE.finditer(message))
+    if len(matches) != 1:
+        return None
+    match = matches[0]
+    return match.group("old"), match.group("new")
+
+
+def _recoverable_mismatched_management_waiting_for(
+    config: dict[str, Any],
+    status: dict[str, Any],
+    task: dict[str, Any],
+) -> dict[str, str] | None:
+    """Return proven recovery metadata for a mis-repaired management wait, or None.
+
+    Only recovers a blocked task whose `waiting_for` was rewritten from a
+    registered non-human management actor (e.g. Orchestrator) to its owner by
+    `normalize_task_assignment_integrity`, while the unique open blocker and
+    native activity log agree on the original management target and no
+    conflicting, human, approval, or role-change event intervened.
+    """
+    if not isinstance(status, dict) or not isinstance(task, dict):
+        return None
+    revision = status.get(STATUS_WRITE_REVISION_FIELD)
+    if not isinstance(revision, str) or not revision.strip():
+        return None
+    task_id = str(task.get("id") or "").strip()
+    if not task_id or task_index_from_status(config, status).get(task_id) != task:
+        return None
+    blockers = status.get("blockers")
+    if not isinstance(blockers, list) or not all(isinstance(item, dict) for item in blockers):
+        return None
+    handoffs = status.get("handoffs", [])
+    if not isinstance(handoffs, list) or not all(isinstance(item, dict) for item in handoffs):
+        return None
+
+    if str(task.get("status") or "").strip().lower() != "blocked":
+        return None
+    if task_is_human_gate(task) or bool(task.get("non_dispatchable")):
+        return None
+    if runtime_ai_status.task_unresolved_human_or_independent_gate_reason(task) is not None:
+        return None
+    if task.get("human_continuation_approval") is not None:
+        return None
+    approval_history = task.get("human_continuation_approval_history")
+    if approval_history is not None:
+        if not isinstance(approval_history, list) or not all(
+            isinstance(item, dict) for item in approval_history
+        ):
+            return None
+        if any(
+            str(item.get("status") or "").strip().lower() == "issued"
+            for item in approval_history
+        ):
+            return None
+
+    owner = str(task.get("owner") or "").strip()
+    reviewer = str(task.get("reviewer") or "").strip()
+    current_waiting = str(task.get("waiting_for") or "").strip()
+    if not owner or not reviewer or not current_waiting or owner == reviewer:
+        return None
+    if is_human_gate_agent(owner) or _canonical_management_wait_actor(owner) is not None:
+        return None
+    if is_human_gate_agent(reviewer) or _canonical_management_wait_actor(reviewer) is not None:
+        return None
+    if is_human_gate_agent(current_waiting) or _canonical_management_wait_actor(current_waiting) is not None:
+        return None
+    if current_waiting != owner:
+        return None
+
+    assignment_note = str(task.get("assignment_note") or "").strip()
+    note_clause = _parse_waiting_for_repair_clause(assignment_note)
+    if note_clause is None:
+        return None
+    note_old, note_new = note_clause
+    note_old_mgmt = _canonical_management_wait_actor(note_old)
+    if note_new != current_waiting or note_old_mgmt is None:
+        return None
+
+    unresolved_blockers = [
+        item
+        for item in blockers
+        if item.get("task_id") == task_id
+        and str(item.get("status") or "").strip().lower() != "resolved"
+    ]
+    if len(unresolved_blockers) != 1:
+        return None
+    open_blocker = unresolved_blockers[0]
+    if str(open_blocker.get("status") or "").strip().lower() != "open":
+        return None
+    target_management_actor = _canonical_management_wait_actor(open_blocker.get("waiting_for"))
+    if target_management_actor is None or target_management_actor != note_old_mgmt:
+        return None
+    if runtime_ai_status.task_unresolved_human_or_independent_gate_reason(open_blocker) is not None:
+        return None
+    if str(open_blocker.get("owner") or "").strip() != owner:
+        return None
+    if open_blocker.get("retargeted_at"):
+        return None
+    blocker_created_at = _parse_utc_datetime(open_blocker.get("created_at"))
+    blocker_message = str(open_blocker.get("message") or "").strip()
+    if blocker_created_at is None or not blocker_message:
+        return None
+
+    has_task_event_version = (
+        "task_event_version" in task and task.get("task_event_version") is not None
+    )
+    task_event_version = task.get("task_event_version")
+    if has_task_event_version and (type(task_event_version) is not int or task_event_version < 0):
+        return None
+    last_task_event = task.get("last_task_event")
+    if last_task_event is not None:
+        if not isinstance(last_task_event, dict) or not has_task_event_version:
+            return None
+        if last_task_event.get("task_id") != task_id:
+            return None
+        if (
+            type(last_task_event.get("event_version")) is not int
+            or last_task_event.get("event_version") != task_event_version
+        ):
+            return None
+        if is_human_gate_agent(last_task_event.get("agent")):
+            return None
+
+    note_history = task.get("note_history")
+    note_history_by_id: dict[str, dict[str, Any]] = {}
+    if note_history is not None:
+        if not isinstance(note_history, list) or not all(
+            isinstance(item, dict) for item in note_history
+        ):
+            return None
+        for item in note_history:
+            event_id = item.get("event_id")
+            if isinstance(event_id, str) and event_id:
+                note_history_by_id[event_id] = item
+
+    log_path = config_path(config, "activity_log")
+    if not log_path.is_file():
+        return None
+    try:
+        raw_lines = log_path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    task_entries: list[dict[str, Any]] = []
+    for raw_line in raw_lines:
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        try:
+            entry = json.loads(stripped)
+        except (ValueError, TypeError):
+            return None
+        if not isinstance(entry, dict):
+            return None
+        if entry.get("task_id") == task_id:
+            task_entries.append(entry)
+
+    for entry in task_entries:
+        ev_ver = entry.get("event_version")
+        if ev_ver is not None:
+            if type(ev_ver) is not int or ev_ver < 0:
+                return None
+            if not has_task_event_version or task_event_version < ev_ver:
+                return None
+            if ev_ver == task_event_version and isinstance(last_task_event, dict):
+                if entry.get("event_id") != last_task_event.get("event_id"):
+                    return None
+
+    expected_blocker_message = f"Blocked on {target_management_actor}: {blocker_message}"
+    blocker_matches = [
+        idx
+        for idx, entry in enumerate(task_entries)
+        if entry.get("type") == "blocker"
+        and _parse_utc_datetime(entry.get("ts")) == blocker_created_at
+        and str(entry.get("agent") or "").strip() == owner
+        and str(entry.get("message") or "").strip() == expected_blocker_message
+    ]
+    if len(blocker_matches) != 1:
+        return None
+    blocker_idx = blocker_matches[0]
+
+    repair_matches: list[int] = []
+    for idx, entry in enumerate(task_entries):
+        if entry.get("type") != "task_assignment_integrity_repaired":
+            continue
+        entry_ts = _parse_utc_datetime(entry.get("ts"))
+        if idx > blocker_idx or (entry_ts is not None and entry_ts >= blocker_created_at and idx >= blocker_idx):
+            repair_matches.append(idx)
+        elif entry_ts is not None and entry_ts > blocker_created_at:
+            return None
+    if len(repair_matches) != 1:
+        return None
+    repair_idx = repair_matches[0]
+    repair_event = task_entries[repair_idx]
+    repair_ts = _parse_utc_datetime(repair_event.get("ts"))
+    if repair_ts is None or repair_ts < blocker_created_at:
+        return None
+    if str(repair_event.get("agent") or "").strip() != "Orchestrator":
+        return None
+    if str(repair_event.get("message") or "").strip() != assignment_note:
+        return None
+    if _parse_waiting_for_repair_clause(str(repair_event.get("message") or "").strip()) != note_clause:
+        return None
+    repair_issues = repair_event.get("issues")
+    if (
+        not isinstance(repair_issues, list)
+        or f"waiting_for_unavailable:unregistered actor {note_old}" not in repair_issues
+    ):
+        return None
+
+    expected_assign = f"Assigned {task_id} to {owner} with reviewer {reviewer}"
+    for idx, entry in enumerate(task_entries):
+        if idx in {blocker_idx, repair_idx}:
+            continue
+        entry_ts = _parse_utc_datetime(entry.get("ts"))
+        if idx <= blocker_idx and (entry_ts is None or entry_ts <= blocker_created_at):
+            continue
+        if entry_ts is None or entry_ts < blocker_created_at:
+            return None
+        entry_agent = str(entry.get("agent") or "").strip()
+        if is_human_gate_agent(entry_agent):
+            return None
+        entry_type = str(entry.get("type") or "").strip()
+        if entry_type in _RECOVERY_ALLOWED_LOG_TYPES:
+            continue
+        if entry_type == "assign":
+            assign_msg = str(entry.get("message") or "").strip()
+            if entry_agent != target_management_actor or not (
+                assign_msg == expected_assign or assign_msg.startswith(f"{expected_assign} ")
+            ):
+                return None
+            continue
+        if entry_type == "note":
+            if entry_agent != target_management_actor:
+                return None
+            ev_id = entry.get("event_id")
+            ev_ver = entry.get("event_version")
+            if ev_id is not None or ev_ver is not None:
+                matched_note = note_history_by_id.get(str(ev_id or ""))
+                if (
+                    matched_note is None
+                    or matched_note.get("event_version") != ev_ver
+                    or str(matched_note.get("agent") or "").strip() != target_management_actor
+                ):
+                    return None
+            continue
+        return None
+
+    repair_artifacts = 0
+    for handoff in handoffs:
+        if handoff.get("task_id") != task_id:
+            continue
+        h_created_at = _parse_utc_datetime(handoff.get("created_at"))
+        h_status = str(handoff.get("status") or "").strip().lower()
+        h_from = handoff.get("from")
+        h_to = handoff.get("to")
+        if (
+            str(handoff.get("message") or "").strip() == assignment_note
+            and h_created_at is not None
+            and blocker_created_at <= h_created_at <= repair_ts
+            and not is_human_gate_agent(h_from)
+            and not is_human_gate_agent(h_to)
+        ):
+            repair_artifacts += 1
+            if repair_artifacts > 1:
+                return None
+            continue
+        if h_status != "done":
+            if is_human_gate_agent(h_from) or is_human_gate_agent(h_to):
+                return None
+            if _canonical_management_wait_actor(h_to) != target_management_actor:
+                return None
+            if h_created_at is None or h_created_at > repair_ts:
+                return None
+        else:
+            if h_created_at is not None and h_created_at > blocker_created_at:
+                return None
+            if (
+                h_created_at is not None
+                and h_created_at == blocker_created_at
+                and _canonical_management_wait_actor(h_to) != target_management_actor
+            ):
+                return None
+            h_resolved_at = _parse_utc_datetime(handoff.get("resolved_at"))
+            if (
+                (is_human_gate_agent(h_from) or is_human_gate_agent(h_to))
+                and h_resolved_at is not None
+                and h_resolved_at > blocker_created_at
+            ):
+                return None
+
+    return {
+        "from_waiting_for": current_waiting,
+        "to_waiting_for": target_management_actor,
+        "blocker_created_at": str(open_blocker.get("created_at") or ""),
+        "repaired_event_ts": str(repair_event.get("ts") or ""),
+    }
+
+
 def task_assignment_integrity_issues(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -3931,6 +4273,7 @@ def task_assignment_integrity_issues(
         str(task.get("status") or "").strip().lower() == "blocked"
         and waiting_for
         and not is_human_gate_agent(waiting_for)
+        and _canonical_management_wait_actor(waiting_for) is None
     ):
         # `waiting_for` is not a third role. It names whichever of the two
         # actors the board is currently waiting on, so it is audited as that
@@ -4001,7 +4344,44 @@ def normalize_task_assignment_integrity(
     waiting_for_missing = "waiting_for_missing" in issues
     waiting_for_unavailable = any(issue.startswith("waiting_for_unavailable:") for issue in issues)
     if not assignment_issues and not waiting_for_unavailable and not waiting_for_missing:
-        return False
+        task_id = str(task.get("id") or "").strip()
+        owner = str(task.get("owner") or "").strip()
+        reviewer = str(task.get("reviewer") or "").strip()
+        recovery = _recoverable_mismatched_management_waiting_for(config, status, task)
+        if recovery is None:
+            return False
+        recovery_message = (
+            f"Restored management waiting_for {recovery['from_waiting_for']} -> "
+            f"{recovery['to_waiting_for']} from consistent open blocker and "
+            "assignment-integrity repair evidence."
+        )
+        if not persist_task_reassignment(
+            config,
+            task_id=task_id,
+            new_owner=owner,
+            new_reviewer=reviewer,
+            message=recovery_message,
+            new_status=None,
+            new_waiting_for=recovery["to_waiting_for"],
+            handoff_to=None,
+            handoff_from=None,
+            resolve_open_blockers=False,
+            status_snapshot=status,
+        ):
+            return False
+        write_activity_log(
+            config,
+            {
+                "type": "task_assignment_waiting_for_restored",
+                "task_id": task_id,
+                "message": recovery_message,
+                "from_waiting_for": recovery["from_waiting_for"],
+                "to_waiting_for": recovery["to_waiting_for"],
+                "blocker_created_at": recovery["blocker_created_at"],
+                "repaired_event_ts": recovery["repaired_event_ts"],
+            },
+        )
+        return True
 
     task_id = str(task.get("id") or "").strip()
     owner = str(task.get("owner") or "").strip()
@@ -4096,7 +4476,26 @@ def normalize_task_assignment_integrity(
             new_waiting_for = replacement_waiting_for
             changes.append(f"waiting_for {waiting_for} -> {new_waiting_for}")
     elif waiting_for_missing:
-        replacement_waiting_for = new_owner
+        has_protected_wait = any(
+            isinstance(item, dict)
+            and item.get("task_id") == task_id
+            and str(item.get("status") or "").strip().lower() != "resolved"
+            and (
+                is_human_gate_agent(item.get("waiting_for"))
+                or _canonical_management_wait_actor(item.get("waiting_for")) is not None
+            )
+            for item in (status.get("blockers", []) or [])
+        ) or any(
+            isinstance(item, dict)
+            and item.get("task_id") == task_id
+            and str(item.get("status") or "").strip().lower() != "done"
+            and (
+                is_human_gate_agent(item.get("to"))
+                or _canonical_management_wait_actor(item.get("to")) is not None
+            )
+            for item in (status.get("handoffs", []) or [])
+        )
+        replacement_waiting_for = new_owner if not has_protected_wait else None
         if (
             replacement_waiting_for
             and not task_actor_assignment_block_reason(config, state, task, replacement_waiting_for)
@@ -4116,6 +4515,12 @@ def normalize_task_assignment_integrity(
         return False
 
     message = f"Auto-reconciled task assignment integrity: {', '.join(changes)}."
+    handoff_target = (
+        new_owner if new_owner != owner else (new_reviewer if new_reviewer != reviewer else None)
+    )
+    handoff_source = (
+        owner if new_owner != owner else (reviewer if new_reviewer != reviewer else None)
+    )
     if not persist_task_reassignment(
         config,
         task_id=task_id,
@@ -4123,8 +4528,8 @@ def normalize_task_assignment_integrity(
         new_reviewer=new_reviewer,
         message=message,
         new_waiting_for=new_waiting_for,
-        handoff_to=new_owner if new_owner != owner else new_reviewer,
-        handoff_from=owner if new_owner != owner else reviewer,
+        handoff_to=handoff_target,
+        handoff_from=handoff_source,
     ):
         return False
     write_activity_log(
