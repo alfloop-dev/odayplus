@@ -703,6 +703,847 @@ async function expectGovernanceInvitedCredentialsModalLayout(page: Page, width: 
   }
 }
 
+// ODP-P10-REMOTE-VISUAL-APPROVAL-001-DEV-15 reconnects here for the parent
+// ODP-P10-REMOTE-VISUAL-APPROVAL-001 (PR #2152 section 7): offline synthetic
+// layout, heading hierarchy, and Gantt ARIA/contrast regression assertions
+// only; never remote evidence, F11/VDC/tier2 closure, or visual approval.
+async function expectHeatZoneCompositionLayout(page: Page, width: number, testInfo: TestInfo) {
+  const proposalId = "prop-synth-merge-001";
+  const syntheticProposal = {
+    proposal_id: proposalId,
+    zone_id: "HZ-SYNTH-MERGED-01",
+    tenant_id: "tenant-a",
+    composition_kind: "MERGED",
+    member_cell_ids: ["8828308281fffff", "8828308283fffff"],
+    member_count: 2,
+    parent_zone_id: null,
+    ndcg_gain: 0.042,
+    cannibalization_variance_reduction: 0.185,
+    correlation_rho: 0.87,
+    disconnect_index: 0.12,
+    confidence: 0.91,
+    model_version: "hz-comp-v3.1",
+    policy_version_id: "hz-policy-v1",
+    status: "PROPOSED",
+    reasons: ["合成資料：相鄰單元需求高度相關且具吸收證據"],
+    warnings: [],
+    created_at: "2026-12-26T00:00:00Z",
+  };
+
+  let previewCalls = 0;
+  let approveCalls = 0;
+  let rejectCalls = 0;
+  let lastApproveNotes: string | undefined;
+  let lastRejectReason: string | undefined;
+
+  const proposalsPattern = /\/api\/v1\/heatzones\/merge-split\/proposals(\/.*)?(\?.*)?$/;
+  await page.route(proposalsPattern, async (route) => {
+    const request = route.request();
+    const pathname = new URL(request.url()).pathname;
+    if (request.method() === "GET" && pathname === "/api/v1/heatzones/merge-split/proposals") {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ items: [syntheticProposal] }),
+      });
+      return;
+    }
+    if (request.method() === "POST" && pathname === `/api/v1/heatzones/merge-split/proposals/${proposalId}/preview`) {
+      previewCalls += 1;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          proposal: syntheticProposal,
+          current_active_compositions: [{ zone_id: "HZ-01" }, { zone_id: "HZ-02" }],
+          proposed_zone_id: syntheticProposal.zone_id,
+          proposed_kind: "MERGED",
+          proposed_member_cells: syntheticProposal.member_cell_ids,
+          expected_ndcg_gain: syntheticProposal.ndcg_gain,
+          expected_cannibalization_variance_reduction: syntheticProposal.cannibalization_variance_reduction,
+          correlation_rho: syntheticProposal.correlation_rho,
+          disconnect_index: syntheticProposal.disconnect_index,
+          confidence: syntheticProposal.confidence,
+        }),
+      });
+      return;
+    }
+    if (request.method() === "POST" && pathname === `/api/v1/heatzones/merge-split/proposals/${proposalId}/approve`) {
+      approveCalls += 1;
+      const body = request.postDataJSON() as { notes?: string } | null;
+      lastApproveNotes = body?.notes;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ status: "approved" }),
+      });
+      return;
+    }
+    if (request.method() === "POST" && pathname === `/api/v1/heatzones/merge-split/proposals/${proposalId}/reject`) {
+      rejectCalls += 1;
+      const body = request.postDataJSON() as { reason?: string } | null;
+      lastRejectReason = body?.reason;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ status: "rejected" }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+
+  try {
+    await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
+    await page.evaluate(() => sessionStorage.setItem("oday.operator.role", "expansion-manager"));
+    await page.goto("/operator?ws=network&tab=composition");
+    await expect(page.getByTestId("heatzone-merge-split-panel")).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByTestId("proposal-detail")).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByTestId("btn-preview-proposal")).toBeVisible({ timeout: 30_000 });
+    await page.evaluate(() => document.fonts.ready);
+
+    const bounds = await page.evaluate(() => {
+      const vpWidth = document.documentElement.clientWidth;
+      const docScrollWidth = document.documentElement.scrollWidth;
+      const buttons = ["btn-preview-proposal", "btn-open-approve", "btn-open-reject"].map((id) => {
+        const el = document.querySelector<HTMLElement>(`[data-testid="${id}"]`);
+        if (!el) throw new Error(`missing button ${id}`);
+        const rect = el.getBoundingClientRect();
+        return { id, left: rect.left, right: rect.right, width: rect.width };
+      });
+      return { vpWidth, docScrollWidth, buttons };
+    });
+
+    expect(bounds.docScrollWidth, `HeatZone composition overflow at ${width}px`).toBeLessThanOrEqual(width);
+    for (const button of bounds.buttons) {
+      expect(button.width, `${button.id} width at ${width}px`).toBeGreaterThan(0);
+      expect(button.left, `${button.id} left at ${width}px`).toBeGreaterThanOrEqual(0);
+      expect(button.right, `${button.id} right at ${width}px`).toBeLessThanOrEqual(width + 0.5);
+    }
+
+    let approveModalBox: { left: number; right: number; width: number } | null = null;
+    let rejectModalBox: { left: number; right: number; width: number } | null = null;
+
+    if (width === 390) {
+      await page.getByTestId("btn-preview-proposal").click();
+      await expect(page.getByTestId("preview-box")).toBeVisible({ timeout: 15_000 });
+      expect(previewCalls).toBe(1);
+
+      await page.getByTestId("btn-open-approve").click();
+      await expect(page.getByTestId("approve-modal")).toBeVisible();
+      approveModalBox = await page
+        .locator('[data-testid="approve-modal"] [role="dialog"]')
+        .evaluate((el) => {
+          const rect = el.getBoundingClientRect();
+          return { left: rect.left, right: rect.right, width: rect.width };
+        });
+      expect(approveModalBox.left).toBeGreaterThanOrEqual(0);
+      expect(approveModalBox.right).toBeLessThanOrEqual(width + 0.5);
+      await page.locator("#heatzone-approve-notes").fill("390px 本機核准驗證備註");
+      await page.getByTestId("btn-confirm-approve").click();
+      await expect(page.getByTestId("feedback-message")).toBeVisible({ timeout: 15_000 });
+      await expect(page.getByTestId("feedback-message")).toContainText("已成功核准並生效");
+      expect(approveCalls).toBe(1);
+      expect(lastApproveNotes).toBe("390px 本機核准驗證備註");
+
+      await page.getByTestId("btn-open-reject").click();
+      await expect(page.getByTestId("reject-modal")).toBeVisible();
+      rejectModalBox = await page
+        .locator('[data-testid="reject-modal"] [role="dialog"]')
+        .evaluate((el) => {
+          const rect = el.getBoundingClientRect();
+          return { left: rect.left, right: rect.right, width: rect.width };
+        });
+      expect(rejectModalBox.left).toBeGreaterThanOrEqual(0);
+      expect(rejectModalBox.right).toBeLessThanOrEqual(width + 0.5);
+      await page.locator("#heatzone-reject-reason").fill("390px 本機拒絕理由驗證");
+      await page.getByTestId("btn-confirm-reject").click();
+      await expect(page.getByTestId("feedback-message")).toBeVisible({ timeout: 15_000 });
+      await expect(page.getByTestId("feedback-message")).toContainText("已標記為拒絕");
+      expect(rejectCalls).toBe(1);
+      expect(lastRejectReason).toBe("390px 本機拒絕理由驗證");
+
+      await page.evaluate(() => sessionStorage.setItem("oday.operator.role", "pm-audit"));
+      await page.goto("/operator?ws=network&tab=composition");
+      await expect(page.getByTestId("proposal-detail")).toBeVisible({ timeout: 30_000 });
+      await expect(page.getByTestId("btn-open-approve")).toHaveCount(0);
+      await expect(page.getByTestId("btn-open-reject")).toHaveCount(0);
+      await expect(page.getByTestId("composition-decision-denied")).toBeVisible();
+    }
+
+    await testInfo.attach(`heatzone-composition-layout-${width}.json`, {
+      body: JSON.stringify(
+        {
+          scope: "offline-synthetic-only",
+          notRemoteVisualApproval: true,
+          bounds,
+          previewCalls,
+          approveCalls,
+          rejectCalls,
+          approveModalBox,
+          rejectModalBox,
+        },
+        null,
+        2,
+      ),
+      contentType: "application/json",
+    });
+  } finally {
+    await page.unroute(proposalsPattern);
+    await page.evaluate(() => sessionStorage.setItem("oday.operator.role", "expansion-manager"));
+    await page.setViewportSize({ width, height: 900 });
+  }
+}
+
+async function expectHeadingHierarchyOnErrorAndReadyStates(page: Page, testInfo: TestInfo) {
+  const results: Array<{ label: string; h1Count: number; headingOrderViolations: number; note?: string }> = [];
+  const assertSingleH1AndHeadingOrder = async (label: string) => {
+    await expect(page.getByRole("heading", { level: 1 }), label).toHaveCount(1);
+    const axe = await new AxeBuilder({ page }).withRules(["heading-order"]).analyze();
+    expect(
+      axe.violations.map((rule) => [rule.id, rule.nodes.map((node) => node.target)]),
+      label,
+    ).toEqual([]);
+    results.push({ label, h1Count: 1, headingOrderViolations: axe.violations.length });
+  };
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+
+  // 1. Radar 503
+  const radarPattern = /\/api\/v1\/operator\/network-listings(\?.*)?$/;
+  await page.route(radarPattern, async (route) => {
+    if (route.request().method() === "GET") {
+      await route.fulfill({
+        status: 503,
+        contentType: "application/json",
+        body: JSON.stringify({ error: { code: "service_unavailable", message: "synthetic 503" } }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+  try {
+    await page.evaluate(() => sessionStorage.setItem("oday.operator.role", "expansion-manager"));
+    await page.goto("/operator?ws=network&tab=radar");
+    await expect(page.getByTestId("network-panel-listings")).toBeVisible({ timeout: 30_000 });
+    await assertSingleH1AndHeadingOrder("radar-503");
+  } finally {
+    await page.unroute(radarPattern);
+  }
+
+  // 2. Market Intelligence 503 (all 3 sub-panels)
+  const miPattern = /\/api\/v1\/market-intelligence\//;
+  await page.route(miPattern, async (route) => {
+    await route.fulfill({
+      status: 503,
+      contentType: "application/json",
+      body: JSON.stringify({ error: { code: "service_unavailable", message: "synthetic mi 503" } }),
+    });
+  });
+  try {
+    await page.goto("/operator?ws=network&tab=areas&panel=market-intelligence&site_id=CS-1001&site_ids=CS-1001,CS-1002");
+    await expect(page.getByTestId("market-explorer-error")).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByTestId("site-dossier-error")).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByTestId("candidate-compare-error")).toBeVisible({ timeout: 30_000 });
+    await assertSingleH1AndHeadingOrder("market-intelligence-503");
+  } finally {
+    await page.unroute(miPattern);
+  }
+
+  // 3. Learning Hub 503 & 200 + Rollback drawer
+  const learningHubPattern = /\/api\/v1\/learninghub\/(models|releases)(\?.*)?$/;
+  let learningHubStatus = 503;
+  const syntheticModels = [
+    {
+      model_name: "forecast_revenue_interval",
+      version: "v2.1.0",
+      artifact_uri: "gs://synthetic-models/forecast_revenue_interval/v2.1.0.tar.gz",
+      dataset_snapshot_id: "ds-synth-2026-w31",
+      feature_schema_version: "fs-v1.4",
+      label_version: "lbl-v2.0",
+      metrics: { mape: 0.082, rmse: 1420.5 },
+      stage: "production",
+      aliases: ["champion", "production"],
+      rollback_target: "v2.0.4",
+      release_revision: 2,
+      model_card: {
+        model_name: "forecast_revenue_interval",
+        model_version: "v2.1.0",
+        owner: "ForecastOps Owner",
+        risk_level: "R3",
+        intended_use: "Synthetic forecast validation",
+        not_intended_use: "Not for production underwriting",
+        dataset_snapshot_id: "ds-synth-2026-w31",
+        validation_run_id: "val-run-synth-001",
+        feature_set_id: "feat-synth-v2",
+        label_set_id: "lbl-synth-v2",
+        training_period: "2025-01-01 to 2026-06-30",
+        validation_period: "2026-07-01 to 2026-07-25",
+        algorithm: "LightGBM",
+        baseline: "v2.0.4",
+        metrics_summary: { mape: 0.082, rmse: 1420.5 },
+        segment_metrics: [],
+        calibration_summary: {},
+        explainability_method: "SHAP",
+        limitations: ["Synthetic test data"],
+        known_biases: [],
+        privacy_review: "PASSED",
+        security_review: "PASSED",
+        release_status: "production",
+        rollback_conditions: ["MAPE > 0.12"],
+        approvals: [{ approver: "ModelReviewBoard", role: "model-review-board", decision: "approved" }],
+        is_complete: true,
+        is_approved: true,
+      },
+      validation_run: {
+        validation_run_id: "val-run-synth-001",
+        dataset_snapshot_id: "ds-synth-2026-w31",
+        passed: true,
+        metrics: { mape: 0.082, rmse: 1420.5 },
+        baseline_metrics: { mape: 0.105, rmse: 1680.0 },
+        thresholds: [{ metric_name: "mape", max_value: 0.1 }],
+        segment_metrics: [],
+      },
+    },
+    {
+      model_name: "forecast_revenue_interval",
+      version: "v2.0.4",
+      artifact_uri: "gs://synthetic-models/forecast_revenue_interval/v2.0.4.tar.gz",
+      dataset_snapshot_id: "ds-synth-2026-w28",
+      feature_schema_version: "fs-v1.3",
+      label_version: "lbl-v1.9",
+      metrics: { mape: 0.105, rmse: 1680.0 },
+      stage: "retired",
+      aliases: ["previous_production"],
+      release_revision: 1,
+      model_card: {
+        model_name: "forecast_revenue_interval",
+        model_version: "v2.0.4",
+        owner: "ForecastOps Owner",
+        risk_level: "R2",
+        intended_use: "Synthetic rollback target",
+        not_intended_use: "Not for production underwriting",
+        dataset_snapshot_id: "ds-synth-2026-w28",
+        validation_run_id: "val-run-synth-000",
+        feature_set_id: "feat-synth-v1",
+        label_set_id: "lbl-synth-v1",
+        training_period: "2024-01-01 to 2026-05-31",
+        validation_period: "2026-06-01 to 2026-06-25",
+        algorithm: "LightGBM",
+        baseline: "v2.0.0",
+        metrics_summary: { mape: 0.105, rmse: 1680.0 },
+        segment_metrics: [],
+        calibration_summary: {},
+        explainability_method: "SHAP",
+        limitations: ["Synthetic rollback target"],
+        known_biases: [],
+        privacy_review: "PASSED",
+        security_review: "PASSED",
+        release_status: "retired",
+        rollback_conditions: ["MAPE > 0.14"],
+        approvals: [{ approver: "ModelReviewBoard", role: "model-review-board", decision: "approved" }],
+        is_complete: true,
+        is_approved: true,
+      },
+      validation_run: {
+        validation_run_id: "val-run-synth-000",
+        dataset_snapshot_id: "ds-synth-2026-w28",
+        passed: true,
+        metrics: { mape: 0.105, rmse: 1680.0 },
+        baseline_metrics: { mape: 0.115, rmse: 1750.0 },
+        thresholds: [{ metric_name: "mape", max_value: 0.12 }],
+        segment_metrics: [],
+      },
+    },
+  ];
+  await page.route(learningHubPattern, async (route) => {
+    const pathname = new URL(route.request().url()).pathname;
+    if (learningHubStatus === 503) {
+      await route.fulfill({
+        status: 503,
+        contentType: "application/json",
+        body: JSON.stringify({ detail: "synthetic learninghub 503" }),
+      });
+      return;
+    }
+    if (pathname.endsWith("/models")) {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ items: syntheticModels, count: syntheticModels.length }),
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ items: [], count: 0 }),
+    });
+  });
+  try {
+    await page.evaluate(() => sessionStorage.setItem("oday.operator.role", "ops-lead"));
+    await page.goto("/operator?ws=govern&tab=learningHub");
+    await expect(page.getByTestId("governance-workspace")).toBeVisible({ timeout: 30_000 });
+    await expect(
+      page.locator('[data-testid="model-release-controller"], [data-testid="operator-data-unavailable"]').first(),
+    ).toBeVisible({ timeout: 30_000 });
+    await assertSingleH1AndHeadingOrder("learningHub-503");
+
+    learningHubStatus = 200;
+    await page.goto("/operator?ws=govern&tab=learningHub");
+    await expect(page.getByTestId("model-release-controller")).toBeVisible({ timeout: 30_000 });
+    await assertSingleH1AndHeadingOrder("learningHub-200");
+
+    await page.getByRole("button", { name: "開啟 Rollback Console" }).click();
+    await expect(page.getByRole("heading", { name: /回滾目標版本/ })).toBeVisible({ timeout: 15_000 });
+    await assertSingleH1AndHeadingOrder("learningHub-rollback-drawer");
+  } finally {
+    await page.unroute(learningHubPattern);
+  }
+
+  // 4. User Management 503 & 200
+  const usersPattern = /\/api\/v1\/operator\/users(\/(roles|audit-trail))?(\?.*)?$/;
+  let usersMode: "503" | "200" | "admin-probe-200-then-503" = "503";
+  let adminUserListReads = 0;
+  await page.route(usersPattern, async (route) => {
+    const pathname = new URL(route.request().url()).pathname;
+    if (usersMode === "503") {
+      await route.fulfill({
+        status: 503,
+        contentType: "application/json",
+        body: JSON.stringify({ detail: "synthetic users 503" }),
+      });
+      return;
+    }
+    if (pathname === "/api/v1/operator/users/roles") {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          roles: [{ role_id: "operations_manager", label: "營運主管", description: "全域監控" }],
+          count: 1,
+        }),
+      });
+      return;
+    }
+    if (pathname === "/api/v1/operator/users/audit-trail") {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ events: [], count: 0 }),
+      });
+      return;
+    }
+    if (usersMode === "admin-probe-200-then-503") {
+      adminUserListReads += 1;
+      if (adminUserListReads === 1) {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ users: [], count: 0 }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 503,
+        contentType: "application/json",
+        body: JSON.stringify({ detail: "synthetic controller 503" }),
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        users: [
+          {
+            subject_id: "synthetic-ops-lead",
+            name: "營運主管",
+            email: "synthetic-ops@example.invalid",
+            roles: ["operations_manager"],
+            scope: { tenant_id: "tenant-default", brand_ids: [], region_ids: [], store_ids: [], clearance: "CONFIDENTIAL" },
+            status: "active",
+          },
+        ],
+        count: 1,
+      }),
+    });
+  });
+  try {
+    await page.goto("/operator?ws=govern&tab=userManagement");
+    await expect(page.getByTestId("governance-workspace")).toBeVisible({ timeout: 30_000 });
+    await expect(
+      page.locator('[data-testid="user-role-management-controller"], [data-testid="operator-data-unavailable"]').first(),
+    ).toBeVisible({ timeout: 30_000 });
+    await assertSingleH1AndHeadingOrder("userManagement-503");
+
+    usersMode = "200";
+    await page.goto("/operator?ws=govern&tab=userManagement");
+    await expect(page.getByTestId("user-role-management-controller")).toBeVisible({ timeout: 30_000 });
+    await assertSingleH1AndHeadingOrder("userManagement-200");
+
+    // 5. Admin console probe 200 -> controller 503
+    usersMode = "admin-probe-200-then-503";
+    adminUserListReads = 0;
+    await page.goto("/operator?view=admin");
+    await expect(page.getByTestId("operator-admin-console")).toBeVisible({ timeout: 30_000 });
+    await expect(
+      page.locator('[data-testid="operator-data-unavailable"], [data-testid="user-role-management-controller"]').first(),
+    ).toBeVisible({ timeout: 30_000 });
+    const hasGate = await page.getByTestId("operator-data-unavailable").isVisible();
+    if (hasGate) {
+      await expect(page.getByTestId("operator-data-unavailable").getByRole("heading", { level: 1 })).toHaveCount(1);
+      await assertSingleH1AndHeadingOrder("admin-console-503-gate");
+    } else {
+      const h1Count = await page.getByRole("heading", { level: 1 }).count();
+      expect(h1Count, "admin console h1 count in E2E fixture mode").toBeLessThanOrEqual(1);
+      const axe = await new AxeBuilder({ page })
+        .include('[data-testid="operator-admin-console"]')
+        .withRules(["heading-order"])
+        .analyze();
+      expect(
+        axe.violations.map((rule) => [rule.id, rule.nodes.map((node) => node.target)]),
+        "admin-console-503-fixture-mode",
+      ).toEqual([]);
+      results.push({
+        label: "admin-console-503-fixture-mode",
+        h1Count,
+        headingOrderViolations: axe.violations.length,
+        note: "E2E fixturesAllowed=true skips error gate; production h1 gate covered in UserRoleManagementController.test.tsx",
+      });
+    }
+  } finally {
+    await page.unroute(usersPattern);
+  }
+
+  await testInfo.attach("heading-hierarchy-states.json", {
+    body: JSON.stringify(
+      { scope: "offline-synthetic-only", notRemoteVisualApproval: true, results },
+      null,
+      2,
+    ),
+    contentType: "application/json",
+  });
+}
+
+async function expectGanttContrastAndAriaStructure(page: Page, testInfo: TestInfo) {
+  const allConstraintClasses = [
+    "CAPITAL",
+    "LEASE",
+    "CONSTRUCTION",
+    "EQUIPMENT",
+    "LABOUR",
+    "COVERAGE",
+    "DILUTION",
+    "SEQUENCING",
+  ];
+  const storeId = "RB-SYNTH-GANTT";
+  let selectedScenarioId = "SCENARIO-EMPTY-DISCLOSED";
+
+  const rebalanceStore = () => ({
+    id: storeId,
+    storeId: "ST-SYNTH-01",
+    storeName: "合成甘特驗證店",
+    status: "netplanreview",
+    selectedScenarioId,
+    summary: "本機合成甘特圖無障礙與對比驗證資料",
+    netPlanScenarios: [
+      {
+        id: "SCENARIO-EMPTY-DISCLOSED",
+        name: "合成方案 A：空行動全揭露",
+        roi: "10%",
+        inv: "NT$0",
+        payback: "—",
+        risk: "低",
+        time: "—",
+        modelledConstraintClasses: [...allConstraintClasses],
+        modelled_constraint_classes: [...allConstraintClasses],
+        unmodelledConstraintClasses: [],
+        unmodelled_constraint_classes: [],
+        blockedConstraintClasses: [],
+        acknowledgeableConstraintClasses: [],
+        selected: selectedScenarioId === "SCENARIO-EMPTY-DISCLOSED",
+        actions: [],
+      },
+      {
+        id: "SCENARIO-FULL-ACTIONS",
+        name: "合成方案 B：六類行動完整甘特圖",
+        roi: "18%",
+        inv: "NT$1.9M",
+        payback: "24 個月",
+        risk: "中",
+        time: "2026Q1-Q4",
+        policy_id: "pol-synth-gantt",
+        policy_version: "v1.0",
+        score: 91.5,
+        modelledConstraintClasses: [...allConstraintClasses],
+        modelled_constraint_classes: [...allConstraintClasses],
+        unmodelledConstraintClasses: [],
+        unmodelled_constraint_classes: [],
+        blockedConstraintClasses: [],
+        acknowledgeableConstraintClasses: [],
+        selected: selectedScenarioId === "SCENARIO-FULL-ACTIONS",
+        actions: [
+          {
+            entity_id: "STORE-101",
+            entity_name: "台北信義店",
+            quarter: "2026Q1",
+            action: "KEEP",
+            budget_cost: 0,
+            expected_gross_margin: 850000,
+          },
+          {
+            entity_id: "STORE-101",
+            entity_name: "台北信義店",
+            quarter: "2026Q2",
+            action: "IMPROVE",
+            budget_cost: 450000,
+            expected_gross_margin: 980000,
+            is_binding: true,
+            binding_reasons: ["max_budget"],
+          },
+          {
+            entity_id: "STORE-202",
+            entity_name: "新北板橋店",
+            quarter: "2026Q1",
+            action: "EXIT",
+            budget_cost: 180000,
+            expected_gross_margin: -50000,
+          },
+          {
+            entity_id: "STORE-202",
+            entity_name: "新北板橋店",
+            quarter: "2026Q2",
+            action: "TRANSFER",
+            budget_cost: 250000,
+            expected_gross_margin: 400000,
+            depends_on: ["STORE-202"],
+          },
+          {
+            entity_id: "SITE-C01",
+            entity_name: "台中逢甲新址",
+            quarter: "2026Q3",
+            action: "MOVE",
+            budget_cost: 1900000,
+            expected_gross_margin: 1200000,
+            depends_on: ["STORE-202"],
+          },
+          {
+            entity_id: "SITE-C02",
+            entity_name: "高雄巨蛋新址",
+            quarter: "2026Q4",
+            action: "OPEN",
+            budget_cost: 3200000,
+            expected_gross_margin: 1650000,
+          },
+        ],
+      },
+    ],
+  });
+
+  const rebalancePattern = /\/api\/v1\/operator\/network-rebalance(\/.*)?(\?.*)?$/;
+  await page.route(rebalancePattern, async (route) => {
+    const request = route.request();
+    const pathname = new URL(request.url()).pathname;
+    if (request.method() === "GET" && pathname === "/api/v1/operator/network-rebalance") {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ stores: [rebalanceStore()] }),
+      });
+      return;
+    }
+    const selectMatch = pathname.match(
+      new RegExp(`^/api/v1/operator/network-rebalance/stores/${storeId}/scenarios/([^/]+)/select$`),
+    );
+    if (request.method() === "POST" && selectMatch) {
+      selectedScenarioId = decodeURIComponent(selectMatch[1]);
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ ok: true, selectedScenarioId }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+
+  const measureContrastHelper = () => {
+    const parseRgb = (raw: string): [number, number, number] => {
+      const nums = raw.match(/[\d.]+/g);
+      if (!nums || nums.length < 3) throw new Error(`unexpected color ${raw}`);
+      return [Number(nums[0]), Number(nums[1]), Number(nums[2])];
+    };
+    const lum = (rgb: [number, number, number]) => {
+      const [r, g, b] = rgb.map((ch) => {
+        const v = ch / 255;
+        return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+      });
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+    const cr = (c1: [number, number, number], c2: [number, number, number]) => {
+      const [light, dark] = [lum(c1), lum(c2)].sort((a, b) => b - a);
+      return Math.round(((light + 0.05) / (dark + 0.05)) * 100) / 100;
+    };
+    const emptyEl = document.querySelector<HTMLElement>('[data-testid="gantt-unmodelled-classes"] span');
+    if (!emptyEl) throw new Error("missing .emptyClassText element");
+    return {
+      color: getComputedStyle(emptyEl).color,
+      text: emptyEl.textContent?.trim() ?? "",
+      contrastOnWhite: cr(parseRgb(getComputedStyle(emptyEl).color), [255, 255, 255]),
+    };
+  };
+
+  try {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.evaluate(() => sessionStorage.setItem("oday.operator.role", "expansion-manager"));
+    await page.goto("/operator?ws=network&tab=rebalance");
+    await expect(page.getByTestId("netplan-gantt-chart")).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByTestId("gantt-unmodelled-classes")).toContainText("無未建模限制 (全部已建模)");
+
+    // 1. Empty-actions .emptyClassText contrast
+    const emptyContrastAxe = await new AxeBuilder({ page })
+      .include('[data-testid="netplan-gantt-chart"]')
+      .withRules(["color-contrast"])
+      .analyze();
+    expect(
+      emptyContrastAxe.violations.map((rule) => [rule.id, rule.nodes.map((node) => node.target)]),
+      "gantt emptyClassText color-contrast",
+    ).toEqual([]);
+    const emptyMetric = await page.evaluate(measureContrastHelper);
+    expect(emptyMetric.contrastOnWhite, "gantt .emptyClassText contrast on #ffffff").toBeGreaterThanOrEqual(4.5);
+
+    // 2. Switch to non-empty 6-action scenario
+    await page.getByTestId("rebalance-scenario-SCENARIO-FULL-ACTIONS").click();
+    await expect(page.locator('[data-testid^="gantt-bar-"]')).toHaveCount(6, { timeout: 15_000 });
+
+    const ariaStructure = await page.evaluate(() => {
+      const root = document.querySelector('[data-testid="netplan-gantt-chart"]')!;
+      const grids = root.querySelectorAll('[role="grid"]');
+      const rowsOutsideGrid = Array.from(root.querySelectorAll('[role="row"]')).filter(
+        (row) => !row.closest('[role="grid"]'),
+      ).length;
+      return {
+        gridCount: grids.length,
+        rowsOutsideGrid,
+        columnHeaderCount: root.querySelectorAll('[role="columnheader"]').length,
+        rowHeaderCount: root.querySelectorAll('[role="rowheader"]').length,
+        gridCellCount: root.querySelectorAll('[role="gridcell"]').length,
+      };
+    });
+    expect(ariaStructure.gridCount).toBe(1);
+    expect(ariaStructure.rowsOutsideGrid).toBe(0);
+    expect(ariaStructure.columnHeaderCount).toBeGreaterThanOrEqual(5);
+    expect(ariaStructure.rowHeaderCount).toBeGreaterThanOrEqual(1);
+    expect(ariaStructure.gridCellCount).toBeGreaterThanOrEqual(6);
+
+    const barContrasts = await page.evaluate(() => {
+      const parseRgb = (raw: string): [number, number, number] => {
+        const nums = raw.match(/[\d.]+/g);
+        if (!nums || nums.length < 3) throw new Error(`unexpected color ${raw}`);
+        return [Number(nums[0]), Number(nums[1]), Number(nums[2])];
+      };
+      const lum = (rgb: [number, number, number]) => {
+        const [r, g, b] = rgb.map((ch) => {
+          const v = ch / 255;
+          return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+        });
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      };
+      const cr = (c1: [number, number, number], c2: [number, number, number]) => {
+        const [light, dark] = [lum(c1), lum(c2)].sort((a, b) => b - a);
+        return Math.round(((light + 0.05) / (dark + 0.05)) * 100) / 100;
+      };
+      const blend = (fg: [number, number, number], bg: [number, number, number], alpha: number): [number, number, number] => [
+        Math.round(fg[0] * alpha + bg[0] * (1 - alpha)),
+        Math.round(fg[1] * alpha + bg[1] * (1 - alpha)),
+        Math.round(fg[2] * alpha + bg[2] * (1 - alpha)),
+      ];
+      return Array.from(document.querySelectorAll<HTMLElement>('[data-testid^="gantt-bar-"]')).map((bar) => {
+        const bg = parseRgb(getComputedStyle(bar).backgroundColor);
+        const badge = bar.querySelector("span") as HTMLElement;
+        const meta = bar.children[1] as HTMLElement;
+        const badgeColor = parseRgb(getComputedStyle(badge).color);
+        const metaStyle = getComputedStyle(meta);
+        const metaAlpha = parseFloat(metaStyle.opacity || "1");
+        const metaColor = blend(parseRgb(metaStyle.color), bg, metaAlpha);
+        return {
+          action: bar.getAttribute("data-action") ?? "",
+          background: getComputedStyle(bar).backgroundColor,
+          badgeContrast: cr(badgeColor, bg),
+          metaOpacity: metaAlpha,
+          metaContrast: cr(metaColor, bg),
+        };
+      });
+    });
+
+    expect(barContrasts.map((b) => b.action).sort()).toEqual(
+      ["EXIT", "IMPROVE", "KEEP", "MOVE", "OPEN", "TRANSFER"],
+    );
+    for (const bar of barContrasts) {
+      expect(bar.badgeContrast, `${bar.action} badge contrast`).toBeGreaterThanOrEqual(4.5);
+      expect(bar.metaContrast, `${bar.action} meta contrast`).toBeGreaterThanOrEqual(4.5);
+    }
+
+    const ganttAxe1440 = await new AxeBuilder({ page })
+      .include('[data-testid="netplan-gantt-chart"]')
+      .analyze();
+    expect(
+      ganttAxe1440.violations.map((rule) => [rule.id, rule.nodes.map((node) => node.target)]),
+      "gantt full axe 1440px",
+    ).toEqual([]);
+
+    await page.getByTestId("view-toggle-table").click();
+    await expect(page.getByTestId("gantt-equivalent-table")).toBeVisible();
+    const tableAxe1440 = await new AxeBuilder({ page })
+      .include('[data-testid="netplan-gantt-chart"]')
+      .analyze();
+    expect(
+      tableAxe1440.violations.map((rule) => [rule.id, rule.nodes.map((node) => node.target)]),
+      "gantt table axe 1440px",
+    ).toEqual([]);
+
+    await page.getByTestId("view-toggle-gantt").click();
+    await page.setViewportSize({ width: 390, height: 844 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+    const ganttAxe390 = await new AxeBuilder({ page })
+      .include('[data-testid="netplan-gantt-chart"]')
+      .analyze();
+    expect(
+      ganttAxe390.violations.map((rule) => [rule.id, rule.nodes.map((node) => node.target)]),
+      "gantt full axe 390px",
+    ).toEqual([]);
+
+    await page.getByTestId("view-toggle-table").click();
+    await expect(page.getByTestId("gantt-equivalent-table")).toBeVisible();
+    const tableAxe390 = await new AxeBuilder({ page })
+      .include('[data-testid="netplan-gantt-chart"]')
+      .analyze();
+    expect(
+      tableAxe390.violations.map((rule) => [rule.id, rule.nodes.map((node) => node.target)]),
+      "gantt table axe 390px",
+    ).toEqual([]);
+
+    await testInfo.attach("gantt-aria-and-contrast.json", {
+      body: JSON.stringify(
+        {
+          scope: "offline-synthetic-only",
+          notRemoteVisualApproval: true,
+          emptyMetric,
+          ariaStructure,
+          barContrasts,
+        },
+        null,
+        2,
+      ),
+      contentType: "application/json",
+    });
+  } finally {
+    await page.unroute(rebalancePattern);
+    await page.setViewportSize({ width: 1440, height: 900 });
+  }
+}
+
 // Each width loads five workspaces; a cold dev-server compile needs headroom.
 test.describe.configure({ timeout: 120_000 });
 
@@ -994,6 +1835,9 @@ test.describe("Operator shared header layout", () => {
         if (RING_WIDTHS.includes(width) && (workspace === "govern" || workspace === "growth")) {
           await expectHoverAndSelectedUnchanged(page, workspace, width, testInfo);
           await expectKeyboardFocusRings(page, workspace, width, testInfo);
+        }
+        if (INVITE_MODAL_WIDTHS.includes(width) && workspace === "network") {
+          await expectHeatZoneCompositionLayout(page, width, testInfo);
         }
         if (INVITE_MODAL_WIDTHS.includes(width) && workspace === "govern") {
           await expectGovernanceInvitedCredentialsModalLayout(page, width, testInfo);
@@ -1646,7 +2490,7 @@ test.describe("Operator shared header layout", () => {
     });
   });
 
-  test("header does not change when workspace content is replaced by a data gate", async ({ page }) => {
+  test("header does not change when workspace content is replaced by a data gate", async ({ page }, testInfo) => {
     await page.setViewportSize({ width: 1440, height: 900 });
     await openWorkspace(page, "today");
     // Isolate the audit's CSS question in one browser JavaScript turn.
@@ -1660,6 +2504,9 @@ test.describe("Operator shared header layout", () => {
     expect(withoutContent).toEqual(withContent);
     await expect(page.getByTestId("operator-topbar-inner")).toBeVisible();
     await expect(page.locator('[data-testid="operator-console"] > main')).not.toBeEmpty();
+
+    await expectHeadingHierarchyOnErrorAndReadyStates(page, testInfo);
+    await expectGanttContrastAndAriaStructure(page, testInfo);
   });
 });
 
