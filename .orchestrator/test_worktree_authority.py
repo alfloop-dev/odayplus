@@ -6449,6 +6449,203 @@ class CrossRepoSparseDisabledRecoveryTests(unittest.TestCase):
         self.assertEqual([p for p in index_paths if worktree_cleanliness.in_protected_body_domain(p)], [])
         return worktree, head
 
+    def _ask_and_lease_watched(self, head: str, watched: list[Path]) -> tuple[str | None, bool, str | None, list]:
+        """Both lease entries, with every kernel open of ``watched`` by this process or any Git child."""
+        config = self._config()
+        record = {
+            "id": self.TASK, "owner": "Antigravity", "reviewer": "Claude",
+            **self.record_fields, "review_submission": {"remote_sha": head},
+        }
+        Path(config["paths"]["status_file"]).write_text(json.dumps({"tasks": [record]}), encoding="utf-8")
+        request = supervisor.DeliveryRequest(
+            agent_id="claude", provider="claude", delivery_mode="claude", message="wake",
+            task_id=self.TASK, reason=supervisor.REASON_REVIEW_READY, metadata={"task": record},
+        )
+        with (
+            mock.patch.object(supervisor, "materialize_worker_context_files", return_value=[]),
+            mock.patch.object(supervisor, "write_activity_log", side_effect=lambda _c, event: self.logs.append(event)),
+            self._watch_kernel_file_opens(watched) as events,
+        ):
+            asked = worker_workspace.worker_workspace_lease_refusal(config, self.state, request, target_agent="Claude")
+            ok, message = supervisor.prepare_worker_workspace(
+                config, self.state, request, queue_event_id="event", target_agent="Claude", base_cache={}
+            )
+        return asked, ok, message, events
+
+    def _assert_source_refused(self, checkout: Path, head: str, secret: Path, expected: str) -> None:
+        inode, names = checkout.stat().st_ino, sorted(path.name for path in checkout.parent.iterdir())
+        for round_number in (1, 2):
+            asked, ok, message, events = self._ask_and_lease_watched(head, [secret])
+            self.assertIn(expected, asked or "", f"round {round_number}")
+            self.assertFalse(ok, f"round {round_number}: {message}")
+            self.assertIn(asked or "", message or "", "both entries give the same refusal")
+            self.assertEqual(events, [], f"round {round_number}: the aliased body was opened")
+        self.assertEqual(sorted(path.name for path in checkout.parent.iterdir()), names, "nothing was moved")
+        self.assertEqual(checkout.stat().st_ino, inode)
+        self.assertNotIn("worker_worktree_rebuilt", [event.get("type") for event in self.logs])
+
+    def _secret_copy(self, source: Path) -> Path:
+        """A synthetic protected body that would still parse as the Git file it stands in for."""
+        secret = Path(self.tmp.name) / "tests" / "sources" / f"secret-{source.name}.py"
+        secret.parent.mkdir(parents=True, exist_ok=True)
+        secret.write_bytes(source.read_bytes() if source.exists() else b"0" * 40 + b"\n")
+        return secret
+
+    def test_refuses_aliased_git_sources_before_git_opens_them(self) -> None:
+        """Every file Git opens before the protected-body checks is judged without Git, in both entries."""
+        worktree, head = self._pushed_cross_repo_checkout()
+        self._disable_sparse(worktree)
+        admin = self._config_worktree_file(worktree).parent
+
+        with self.subTest("control: Git itself follows an aliased config.worktree"):
+            source = admin / "config.worktree"
+            secret, kept = self._secret_copy(source), source.read_bytes()
+            source.unlink()
+            source.symlink_to(secret)
+            with self._watch_kernel_file_opens([secret]) as events:
+                self._out(worktree, "rev-parse", "--is-inside-work-tree")
+            self.assertTrue(events)
+            source.unlink()
+            source.write_bytes(kept)
+
+        cases = [
+            *((name, "symlink") for name in (
+                "commondir", "gitdir", "HEAD", "config.worktree", "index", "info/sparse-checkout",
+                "MERGE_HEAD", "sharedindex." + "0" * 40,
+            )),
+            *((name, "hard link") for name in ("config.worktree", "HEAD", "index")),
+            ("config.worktree", "fifo"),
+            ("config.worktree", "include"),
+            ("config.worktree", "unreadable"),
+        ]
+        for name, kind in cases:
+            if kind == "unreadable" and os.geteuid() == 0:
+                continue
+            with self.subTest(source=name, kind=kind):
+                source = admin / name
+                secret, kept = self._secret_copy(source), source.read_bytes() if source.exists() else None
+                if kind == "include":
+                    source.write_bytes((kept or b"") + f"[include]\n\tpath = {secret}\n".encode())
+                elif kind == "unreadable":
+                    source.chmod(0)
+                else:
+                    source.unlink(missing_ok=True)
+                    {"symlink": source.symlink_to, "hard link": source.hardlink_to}.get(
+                        kind, lambda _secret, fifo=source: os.mkfifo(fifo)
+                    )(secret)
+                try:
+                    self._assert_source_refused(worktree, head, secret, f"registration_unproven: {worktree}")
+                finally:
+                    source.unlink()
+                    if kept is not None:
+                        source.write_bytes(kept)
+
+        with self.subTest("the info directory is a symlink"):
+            elsewhere = Path(self.tmp.name) / "elsewhere-info"
+            (admin / "info").rename(elsewhere)
+            (admin / "info").symlink_to(elsewhere)
+            self._assert_source_refused(worktree, head, elsewhere / "sparse-checkout", "sparse patterns")
+            (admin / "info").unlink()
+            elsewhere.rename(admin / "info")
+
+        with self.subTest("the branch HEAD names is an alias"):
+            source = self.checkout / ".git" / "refs" / "heads" / self.BRANCH
+            secret, kept = self._secret_copy(source), source.read_bytes()
+            source.unlink()
+            source.symlink_to(secret)
+            self._assert_source_refused(worktree, head, secret, f"refs/heads/{self.BRANCH}")
+            source.unlink()
+            source.write_bytes(kept)
+
+        with self.subTest("every source plain again: rebuilt once at the pushed commit"):
+            for _ in range(2):
+                asked, ok, message, _events = self._ask_and_lease_watched(head, [])
+                self.assertIsNone(asked)
+                self.assertTrue(ok, message)
+                self._assert_rebuilt(worktree, head)
+            self.assertEqual([event["type"] for event in self.logs].count("worker_worktree_rebuilt"), 1)
+            self.assertEqual(len(self._retained()), 1)
+
+    def test_refuses_aliased_shared_sources_of_the_registry_checkout(self) -> None:
+        worktree, head = self._pushed_cross_repo_checkout()
+        self._disable_sparse(worktree)
+        for name in ("config", "packed-refs"):
+            with self.subTest(name):
+                source = self.checkout / ".git" / name
+                secret, kept = self._secret_copy(source), source.read_bytes() if source.exists() else None
+                source.unlink(missing_ok=True)
+                source.symlink_to(secret)
+                try:
+                    self._assert_source_refused(worktree, head, secret, f"registration_unproven: {self.checkout}")
+                finally:
+                    source.unlink()
+                    if kept is not None:
+                        source.write_bytes(kept)
+        config = self.checkout / ".git" / "config"
+        kept = config.read_bytes()
+        secret = self._secret_copy(config)
+        for header in ("[include]", '[includeIf "gitdir:/nowhere/"]'):
+            with self.subTest("an include, whatever its condition, names a protected body", header=header):
+                config.write_bytes(kept + f"{header}\n\tpath = {secret}\n".encode())
+                self._assert_source_refused(worktree, head, secret, "unreadable_metadata: config include")
+        with self.subTest("an include of an ordinary file, or of an absent one, stays usable"):
+            plain = Path(self.tmp.name) / "credentials.config"
+            plain.write_text("[advice]\n\tdetachedHead = false\n", encoding="utf-8")
+            config.write_bytes(
+                kept + f"[include]\n\tpath = {plain}\n[include]\n\tpath = {plain}.absent\n".encode()
+            )
+            asked, ok, message, _events = self._ask_and_lease_watched(head, [])
+            self.assertIsNone(asked)
+            self.assertTrue(ok, message)
+            self._assert_rebuilt(worktree, head)
+
+    def test_refuses_aliased_config_of_an_interrupted_rebuild(self) -> None:
+        worktree, head = self._pushed_cross_repo_checkout()
+        self._disable_sparse(worktree)
+        aside = worktree.with_name(f"{worktree.name}.retained_20261226T000000000000Z")
+        self._git(self.checkout, "worktree", "move", str(worktree), str(aside))
+        source = self._config_worktree_file(aside)
+        secret, kept = self._secret_copy(source), source.read_bytes()
+        source.unlink()
+        source.symlink_to(secret)
+        self._assert_source_refused(aside, head, secret, f"interrupted_drift_rebuild_unproven: {aside}")
+        self.assertFalse(worktree.exists())
+        source.unlink()
+        source.write_bytes(kept)
+        asked, ok, message, _events = self._ask_and_lease_watched(head, [])
+        self.assertIsNone(asked)
+        self.assertTrue(ok, message)
+        self._assert_rebuilt(worktree, head)
+
+    def test_refuses_aliased_config_without_tracked_protected_entries(self) -> None:
+        for sparse_enabled in (False, True):
+            with self.subTest(sparse_enabled=sparse_enabled):
+                worktree, head = self._init_clean_cross_repo_checkout(sparse_enabled=sparse_enabled)
+                source = self._config_worktree_file(worktree)
+                secret = self._secret_copy(source)
+                source.unlink()
+                source.symlink_to(secret)
+                self._assert_source_refused(worktree, head, secret, f"registration_unproven: {worktree}")
+
+    def test_disabled_sparse_was_refused_every_round_until_it_became_rebuildable(self) -> None:
+        """The same pushed candidate, before and after ``SPARSE_CHECKOUT_DISABLED`` may be answered by a rebuild."""
+        worktree, head = self._pushed_cross_repo_checkout()
+        self._disable_sparse(worktree)
+        before = worker_workspace._REBUILDABLE_LEASE_REFUSALS - {f"protected_metadata_refused: {self.DISABLED_REFUSAL}"}
+        with mock.patch.object(worker_workspace, "_REBUILDABLE_LEASE_REFUSALS", before):
+            for round_number in (1, 2, 3):
+                asked, ok, message, _events = self._ask_and_lease_watched(head, [])
+                self.assertIn(self.DISABLED_REFUSAL, asked or "", f"round {round_number}")
+                self.assertFalse(ok, f"round {round_number}: {message}")
+        self.assertEqual(self._retained(), [])
+        for _ in range(3):
+            asked, ok, message, _events = self._ask_and_lease_watched(head, [])
+            self.assertIsNone(asked)
+            self.assertTrue(ok, message)
+            self._assert_rebuilt(worktree, head)
+        self.assertEqual([event["type"] for event in self.logs].count("worker_worktree_rebuilt"), 1)
+        self.assertEqual(len(self._retained()), 1)
+
     def test_refuses_untracked_nested_git_without_tracked_protected_entries(self) -> None:
         """Both lease entrypoints refuse untracked nested .git before any open even with zero tracked domain entries."""
         for sparse_enabled in (False, True):

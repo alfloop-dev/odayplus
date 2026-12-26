@@ -728,7 +728,7 @@ class ProtectedBodyDomainTests(SyntheticBodyDomain, unittest.TestCase):
                 dot_git.symlink_to(real_link)
                 with self._record_all_opens() as (py_opened, os_opened):
                     refusal = wc.protected_body_checkout_refusal(worktree)
-                self.assertEqual(refusal, "unreadable_metadata: sparse patterns")
+                self.assertEqual(refusal, "unreadable_metadata: git directory")
                 self.assertNotIn(refusal, wc.REBUILDABLE_SPARSE_REFUSALS)
                 self.assertFalse(any(p.endswith("sparse-checkout") for p in py_opened))
                 self.assertFalse(any(p.endswith("sparse-checkout") for p, _fd in os_opened))
@@ -797,6 +797,63 @@ class ProtectedBodyDomainTests(SyntheticBodyDomain, unittest.TestCase):
                 yield commands
 
         return _ctx()
+
+    def test_git_sources_are_judged_before_any_git_command(self) -> None:
+        worktree = self.prepared()
+        admin = Path(git(worktree, "rev-parse", "--path-format=absolute", "--git-dir"))
+        shared = Path(git(worktree, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+        self.assertIsNone(wc.git_metadata_source_refusal(worktree))
+        self.assertIsNone(wc.git_metadata_source_refusal(self.seed))
+        self.assertTrue(wc.shares_git_common_dir(self.seed, worktree))
+        secret = self.root / "aliased-body.txt"
+        for source, checkout in (
+            (admin / "config.worktree", worktree),
+            (admin / "index", worktree),
+            (shared / "config", worktree),
+            (shared / "config", self.seed),
+            (shared / "index", self.seed),
+        ):
+            with self.subTest(source=source.name, checkout=checkout.name):
+                kept = source.read_bytes()
+                secret.write_bytes(kept)
+                source.unlink()
+                source.symlink_to(secret)
+                try:
+                    with (
+                        self._watch_kernel_file_opens([secret]) as events,
+                        mock.patch.object(wc.subprocess, "run", side_effect=AssertionError("Git was asked")),
+                    ):
+                        refusal = f"unreadable_metadata: {source.name}"
+                        self.assertEqual(wc.protected_body_checkout_refusal(checkout), refusal)
+                        self.assertEqual(wc.inspect_worktree(checkout).detail, refusal)
+                        self.assertEqual(
+                            wc.inspect_worktree(checkout, protected_paths=("frozen/area",)).detail, refusal
+                        )
+                        self.assertFalse(wc.shares_git_common_dir(self.seed, checkout))
+                    self.assertEqual(events, [])
+                finally:
+                    source.unlink()
+                    source.write_bytes(kept)
+        self.assertIsNone(wc.git_metadata_source_refusal(worktree))
+
+    def test_git_sources_follow_gits_own_discovery(self) -> None:
+        self.assertIsNone(wc.git_metadata_source_refusal(self.root / "never-created"))
+        nested = self.seed / "deeper"
+        (nested / ".git").mkdir(parents=True)  # no repository: Git passes over it, and so does the check
+        self.assertEqual(wc._git_directories(nested).git_dir, self.seed / ".git")
+        shared_config = self.seed / ".git" / "config"
+        kept = shared_config.read_bytes()
+        looping = self.root / "loop.config"
+        looping.write_text(f"[include]\n\tpath = {looping}\n", encoding="utf-8")
+        for text, refused in (
+            ("[include]\n\tpath = ../../ordinary.config\n", False),
+            ('[includeIf "gitdir:/x/"]\n\tpath = ../guarded/zone/root.txt\n', True),
+            (f"[include]\n\tpath = {looping}\n", True),
+        ):
+            with self.subTest(text):
+                shared_config.write_bytes(kept + text.encode())
+                self.assertEqual(bool(wc.git_metadata_source_refusal(self.seed)), refused)
+        shared_config.write_bytes(kept)
 
     def test_untracked_nested_git_files_refuse_without_git_subprocess_opens(self) -> None:
         def reset_prepared(sparse_enabled: bool) -> Path:
