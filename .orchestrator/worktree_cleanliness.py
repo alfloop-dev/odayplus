@@ -269,10 +269,16 @@ def install_protected_body_sparse(
     return None
 
 
-#: The one checkout refusal a lease may answer by rebuilding the checkout
+#: The sparse exclusion refusals a lease may answer by rebuilding the checkout
 #: (``drifted_checkout_loss_refusal``): the sparse patterns no longer equal the
-#: domain's, so nothing here can be trusted to keep a body out of the next read.
+#: domain's, or sparse checkout itself was disabled, so nothing here can be
+#: trusted to keep a body out of the next read.
 SPARSE_PATTERN_DRIFT = "protected_body_not_excluded: sparse patterns differ from the protected body domain"
+SPARSE_CHECKOUT_DISABLED = "protected_body_not_excluded: sparse checkout is not enabled"
+REBUILDABLE_SPARSE_REFUSALS: frozenset[str] = frozenset({
+    SPARSE_PATTERN_DRIFT,
+    SPARSE_CHECKOUT_DISABLED,
+})
 
 
 def protected_body_checkout_refusal(
@@ -332,9 +338,15 @@ def protected_body_checkout_refusal(
         if incoming is None:
             return "unreadable_metadata: target tree"
     if indexed or tracked or incoming or require_sparse:
-        if _git_flag(root, "core.sparseCheckout") != "true":
-            return "protected_body_not_excluded: sparse checkout is not enabled"
-        if _git_flag(root, "core.sparseCheckoutCone") != "false":
+        sparse_enabled = _git_flag(root, "core.sparseCheckout")
+        if sparse_enabled is None:
+            return "unreadable_metadata: core.sparseCheckout"
+        if sparse_enabled != "true":
+            return SPARSE_CHECKOUT_DISABLED
+        sparse_cone = _git_flag(root, "core.sparseCheckoutCone")
+        if sparse_cone is None:
+            return "unreadable_metadata: core.sparseCheckoutCone"
+        if sparse_cone != "false":
             return "protected_body_not_excluded: sparse checkout is in cone mode"
         patterns = _sparse_patterns(root)
         if patterns is None:
@@ -651,8 +663,10 @@ def drifted_checkout_loss_refusal(
 ) -> DriftedCheckoutProof:
     """Why replacing this checkout could lose work, or the HEAD it may be replaced at.
 
-    Asked only of a checkout refused with ``SPARSE_PATTERN_DRIFT``: its sparse
-    patterns are no longer the domain's, so status, diff and every other
+    Asked only of a checkout refused with one of ``REBUILDABLE_SPARSE_REFUSALS``
+    (``SPARSE_PATTERN_DRIFT`` or ``SPARSE_CHECKOUT_DISABLED``): its sparse
+    exclusion is no longer active or no longer matches the domain's, so status,
+    diff and every other
     reader that may hash a working file stay off it.  Everything here is
     metadata -- refs, the index with its recorded ``lstat`` data, tree
     objects, untracked names and the ignore rules outside every protected

@@ -427,16 +427,17 @@ class ProtectedBodyDomainTests(SyntheticBodyDomain, unittest.TestCase):
             (worktree / "archive/untracked/guarded/zone").symlink_to(outside, target_is_directory=True)
 
         cases = {
-            "sparse off": (lambda w: git(w, "config", "--worktree", "core.sparseCheckout", "false"), "not enabled"),
-            "cone on": (lambda w: git(w, "config", "--worktree", "core.sparseCheckoutCone", "true"), "cone mode"),
-            "patterns replaced": (patterns_replaced, "patterns differ"),
-            "skip-worktree cleared": (unflagged, "not skip-worktree"),
+            "sparse off": (lambda w: git(w, "config", "--worktree", "core.sparseCheckout", "false"), wc.SPARSE_CHECKOUT_DISABLED, True),
+            "cone on": (lambda w: git(w, "config", "--worktree", "core.sparseCheckoutCone", "true"), "cone mode", False),
+            "patterns replaced": (patterns_replaced, wc.SPARSE_PATTERN_DRIFT, True),
+            "skip-worktree cleared": (unflagged, "not skip-worktree", False),
             # Git itself clears skip-worktree from a present file when it loads
             # the index, so a recreated body is seen either way.
-            "body recreated": (recreated, f"{NESTED_COPY} is not skip-worktree"),
-            "ancestor alias": (aliased, "symlink above"),
+            "body recreated": (recreated, f"{NESTED_COPY} is not skip-worktree", False),
+            "ancestor alias": (aliased, "symlink above", False),
         }
-        for label, (damage, reason) in cases.items():
+        self.assertEqual(wc.REBUILDABLE_SPARSE_REFUSALS, frozenset({wc.SPARSE_PATTERN_DRIFT, wc.SPARSE_CHECKOUT_DISABLED}))
+        for label, (damage, reason, rebuildable) in cases.items():
             with self.subTest(label=label):
                 if self.worktree.exists():
                     git(self.seed, "worktree", "remove", "--force", str(self.worktree))
@@ -446,7 +447,41 @@ class ProtectedBodyDomainTests(SyntheticBodyDomain, unittest.TestCase):
                 refusal = wc.protected_body_checkout_refusal(worktree)
                 self.assertIsNotNone(refusal)
                 self.assertIn(reason, refusal)
+                self.assertEqual(refusal in wc.REBUILDABLE_SPARSE_REFUSALS, rebuildable)
                 self.assertEqual(inspect_worktree(worktree).kind, "protected_metadata_refused")
+
+    def test_unreadable_sparse_config_flags_fail_closed_and_are_not_rebuildable(self) -> None:
+        for key in ("core.sparseCheckout", "core.sparseCheckoutCone"):
+            with self.subTest(f"corrupt {key}"):
+                if self.worktree.exists():
+                    git(self.seed, "worktree", "remove", "--force", str(self.worktree))
+                    git(self.seed, "branch", "-D", "task/x")
+                worktree = self.prepared()
+                config_worktree = Path(git(worktree, "rev-parse", "--path-format=absolute", "--git-path", "config.worktree"))
+                with config_worktree.open("a", encoding="utf-8") as handle:
+                    handle.write(f"\n[core]\n\t{key.split('.')[1]} = notabool\n")
+                # Git refuses to load the index when sparseCheckout is not a valid bool.
+                refusal = wc.protected_body_checkout_refusal(worktree)
+                self.assertEqual(refusal, "unreadable_metadata: index")
+                self.assertNotIn(refusal, wc.REBUILDABLE_SPARSE_REFUSALS)
+                self.assertEqual(inspect_worktree(worktree).kind, "protected_metadata_refused")
+        for key in ("core.sparseCheckout", "core.sparseCheckoutCone"):
+            with self.subTest(f"mocked None for {key}"):
+                if self.worktree.exists():
+                    git(self.seed, "worktree", "remove", "--force", str(self.worktree))
+                    git(self.seed, "branch", "-D", "task/x")
+                worktree = self.prepared()
+                real_flag = wc._git_flag
+
+                def failing_flag(
+                    cwd: Path, flag: str, _target: str = key, _real=real_flag,
+                ) -> str | None:
+                    return None if flag == _target else _real(cwd, flag)
+
+                with mock.patch.object(wc, "_git_flag", side_effect=failing_flag):
+                    refusal = wc.protected_body_checkout_refusal(worktree)
+                self.assertEqual(refusal, f"unreadable_metadata: {key}")
+                self.assertNotIn(refusal, wc.REBUILDABLE_SPARSE_REFUSALS)
 
     def test_unreadable_metadata_is_never_read_as_nothing_there(self) -> None:
         worktree = self.prepared()
