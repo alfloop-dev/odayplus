@@ -1,9 +1,10 @@
 # SiteScore 啟用條件核對與交接
 
 - 任務：`ODP-SITESCORE-ACTIVATION-READINESS-261227`，接手 `ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001` 的 `dev-prerequisites.md` §4.5、§6.1
-- 作者 Claude，獨立審查 Codex；核對時間 2026-12-26，程式基準 `6141dc09a9`
+- 原作者 Claude（`1c184d13be`、`71eb37c937`），目前負責人 Antigravity3（併入 `origin/dev` `c072343bb8` 與第三輪修正），獨立審查 Codex；核對時間 2026-12-26，程式基準 `c072343bb8`
 - 性質：離線核對與交接。測試全用合成資料。本卡沒有登入環境、查詢資料庫、簽核、啟用模型或建立決策
 - 第二輪修正 PR #2192 的退回事項：完整模擬核准的測試（第 3 節）、讀回入口與一致性（4.1、4.2）、PG16 標記與 Gate 2 的分界（4.3）、governance 指令與 scope（4.4）
+- 第三輪修正 PR #2192 的退回事項：補齊 §4.4 `writes.decision`（`action` 與 `body.action` 相等）及 `writes.export_evidence_package` 必驗欄位（`body.contents`、`body.reason`、`body.dateFrom`、`body.dateTo`、`body.format`），將 `--output` 改為 `"$ODP_LIVE_BUSINESS_JOURNEY_RECEIPT"`，並以既有 `parse_scope`／`journey_scope` 離線驗證合成 scope
 
 ## 1. 結論
 
@@ -84,6 +85,7 @@
 | 舊時點、版本名稱含 `SIMULATED` 的收據 | 可以載入，但仍停用，且時點與名稱保留在證據中 |
 | 不同 view 版本 | 不查資料列，照實記下該版本，筆數為 0 |
 | 相同 view 版本、不同安裝檔 SHA-256 | 收據與 inventory 輸出完全相同，須另外核對雜湊 |
+| 合成 `governance` 交接 scope（經既有 `parse_scope`、`journey_scope`） | 欄位齊備時離線接受且 SiteScore 仍停用；缺 `contents`／`reason`／`dateFrom`／`dateTo`／`format`、非 `json` 格式、時窗倒置、`writes.decision.action` 與 `body.action` 不相等，或誤用 `foreign` 取代 `foreign_records` 時，均於寫入前拒絕 |
 
 完整模擬只證明既有放行檢查可以走完，不是 SiteScore 的核准。測試沿用 `tests/integration/` 既有的登錄庫 fixture，標記主管核准不在其中，因為 `promote` 目前不檢查它。
 
@@ -135,7 +137,7 @@
 | 資料庫與交易 | 記下 `current_database()`、`current_user` 與交易時間；`transaction_read_only` 為 `on` |
 | 部署版本 | 部署計數收據的 `release_sha` 是目前部署的 SHA。model-ready 收據本身沒有這個欄位 |
 | view 版本 | 收據 `view_version` ＝ inventory `contract_version` ＝ `MODEL_SPECS["sitescore"].expected_view_version` |
-| view 內容 | `model_ready.view_contracts.installer_sha256` ＝ 該部署 SHA 中 `product_ops/modeling/sql/model_ready_views.sql` 的 SHA-256。基準 `6141dc09a9` 為 `b57c67786a4f28fac238820800a50145f1209b7ee0c5f401126095d33d61899f` |
+| view 內容 | `model_ready.view_contracts.installer_sha256` ＝ 該部署 SHA 中 `product_ops/modeling/sql/model_ready_views.sql` 的 SHA-256。基準 `c072343bb8` 為 `b57c67786a4f28fac238820800a50145f1209b7ee0c5f401126095d33d61899f` |
 | 契約狀態 | inventory `contract_trainable` 為 `true`、`blocked_reason` 為空 |
 | 筆數 | 收據 `eligible_count` ＝ inventory `eligible_row_count`；收據 `observed_count` ＝ inventory `labeled_row_count`；兩組都 ≥ 200 |
 | 品質 | inventory `quality_measured_row_count` ≥ 200 |
@@ -185,8 +187,8 @@ Gate 2 報表的判讀由 `ODP-SITESCORE-GATE2-REPORT-261227` 處理，本卡不
 | `foreign_records.approval_id` | 另一租戶的待核准 ID，不可與主租戶相同；用來驗證跨租戶會被拒絕。程式不會證明它存在，須附該租戶自己的讀取結果 | 缺 |
 | `approval_ref` | 具名業務核准的紀錄編號，涵蓋上述四個 ID 與下列動作 | 缺 |
 | `actors`、`account_ids` | `primary`、`exporter`、`foreign_exporter`、`denied` 各一個不同帳號 | 缺，見原卡 `dev-prerequisites.md` 4.4 |
-| `writes.decision` | `approve`、`return` 或 `reject`，並附理由；後兩者至少 10 字 | 待核准 |
-| `writes.export_evidence_package` | 動作 `export`；`modules` 為 `["SiteScore"]`；`decisionId` 等於 `records.evidence_decision_id`；`expectedDecisionVersion` 為該決策的版本 | 待核准 |
+| `writes.decision` | `action` 為 `approve`、`return` 或 `reject`；`body.action` **必須等於 `writes.decision.action`**（`live_business_journeys.py:6191–6210`）；`body.reason` 必填且為去頭尾空白的非空字串（`return`／`reject` 至少 10 字，`:6272–6280`、`:6317–6328`）；選填 `body.actorName` 若提供，須等於 `account_ids.primary` | 待核准 |
+| `writes.export_evidence_package` | `action` 為 `export`；以下必驗欄位由 `_governance_export_body_problems` 檢查（`live_business_journeys.py:6281–6285`、`:3329–3402`）：`body.modules` 為 `["SiteScore"]`；`body.decisionId` 去頭尾空白非空且等於 `records.evidence_decision_id`；`body.expectedDecisionVersion` 為嚴格整數 ≥ 1（該決策版本）；`body.contents` 為非空不重複子集合（可選 `decision_log`／`Decision Log`、`audit`／`Audit Trail`）；`body.reason` 為去頭尾空白的非空匯出理由；`body.dateFrom`、`body.dateTo` 為合法去頭尾空白的 ISO-8601 日期（`YYYY-MM-DD`）或時間戳，且 `dateFrom <= dateTo`；`body.format` 去頭尾空白後須為 `json`（不分大小寫）。選填欄位僅限 `programLabel`（去頭尾空白非空字串）、`expectedDocumentSha256`（64 位小寫 hex）、`retentionPolicy`（僅限 `"audit-5y"`）；其他未知或授權欄位一律拒絕 | 待核准 |
 
 欄位名稱是 `foreign_records`。驗收程式註解與規格中的 `foreign.` 只是內部縮寫，寫進 scope 不會被讀取（`live_business_journeys.py:6156`）。
 
@@ -199,9 +201,11 @@ python3 delivery_toolchain/e2e/live_business_journeys.py \
   --release-manifest "$ODP_RELEASE_MANIFEST_PATH" \
   --expected-sha "$ODAY_RELEASE_SHA" \
   --expected-manifest-digest "$ODP_RELEASE_MANIFEST_DIGEST" \
-  --scope "$ODP_LIVE_JOURNEY_SCOPE_PATH" --output <新的 SIMULATED 收據路徑>
+  --scope "$ODP_LIVE_JOURNEY_SCOPE_PATH" \
+  --output "$ODP_LIVE_BUSINESS_JOURNEY_RECEIPT"
 ```
 
+- `ODP_LIVE_BUSINESS_JOURNEY_RECEIPT` 須指向專用的 SIMULATED 收據路徑（不可指向 LIVE 預設路徑或既有非 SIMULATED 檔案，見 `_simulated_output_conflict`），或省略 `--output` 以使用預設 SIMULATED 收據路徑。
 - scope 內的 `evidence_class` 也必須是 `SIMULATED`，否則程式拒絕執行。SIMULATED 收據不能當成 LIVE 驗收。
 - 帳號密碼只放在既有的環境變數，不寫進 scope、指令或收據。
 - 缺任何一項時，程式在寫入前就停止。

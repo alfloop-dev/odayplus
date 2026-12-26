@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import importlib.util
 import json
 import sys
@@ -8,6 +9,12 @@ from datetime import UTC, datetime
 
 import pytest
 
+from delivery_toolchain.e2e.live_business_journeys import (
+    JOURNEYS_BY_ID,
+    ReleaseBinding,
+    journey_scope,
+    parse_scope,
+)
 from models.model_ready.contracts import MODEL_SPECS, ModelTrainingConfigurationError
 from models.model_ready.storage import GcsArtifactStore, PostgresModelReadySource
 from models.shared_ml import (
@@ -403,3 +410,171 @@ def test_receipt_and_inventory_cannot_tell_view_installations_apart() -> None:
         assert digest not in json.dumps([item, capability])
         outputs.append((item, capability))
     assert outputs[0] == outputs[1]
+
+
+def _simulated_governance_scope() -> dict:
+    """Purely synthetic odp.live-business-journey-scope matching README section 4.4."""
+    decision_id = "SIMULATED-decision-primary"
+    return {
+        "kind": "odp.live-business-journey-scope",
+        "schema_version": 2,
+        "evidence_class": "SIMULATED",
+        "release_sha": "a" * 40,
+        "manifest_digest": f"sha256:{'b' * 64}",
+        "authorized_by": "simulated-owner",
+        "authorization_ref": "SIMULATED-auth-ref-001",
+        "journeys": {
+            "governance": {
+                "tenant_id": "d4fe5181-da2c-5438-bd12-230036ea6f59",
+                "foreign_tenant_id": "e34f2117-de4b-478c-82fd-13c4ef428d42",
+                "actors": {
+                    "primary": "sim-primary",
+                    "exporter": "sim-exporter",
+                    "foreign_exporter": "sim-foreign-exporter",
+                    "denied": "sim-denied",
+                },
+                "account_ids": {
+                    "primary": "11111111-1111-4111-8111-111111111111",
+                    "exporter": "22222222-2222-4222-8222-222222222222",
+                    "foreign_exporter": "33333333-3333-4333-8333-333333333333",
+                    "denied": "44444444-4444-4444-8444-444444444444",
+                },
+                "records": {
+                    "approval_id": "SIMULATED-approval-primary",
+                    "evidence_decision_id": decision_id,
+                },
+                "foreign_records": {
+                    "approval_id": "SIMULATED-approval-foreign",
+                    "evidence_decision_id": "SIMULATED-decision-foreign",
+                },
+                "approval_ref": "SIMULATED-gov-approval-001",
+                "writes": {
+                    "decision": {
+                        "action": "approve",
+                        "body": {
+                            "action": "approve",
+                            "reason": "SIMULATED governance approval",
+                        },
+                    },
+                    "export_evidence_package": {
+                        "action": "export",
+                        "body": {
+                            "modules": ["SiteScore"],
+                            "decisionId": decision_id,
+                            "expectedDecisionVersion": 1,
+                            "contents": ["decision_log", "audit"],
+                            "reason": "SIMULATED governance audit export",
+                            "dateFrom": "2026-12-01T00:00:00Z",
+                            "dateTo": "2026-12-26T23:59:59Z",
+                            "format": "json",
+                        },
+                    },
+                },
+            }
+        },
+    }
+
+
+def test_governance_handback_scope_matches_existing_validator_offline() -> None:
+    document = _simulated_governance_scope()
+    binding = ReleaseBinding(
+        release_sha=document["release_sha"],
+        manifest_digest=document["manifest_digest"],
+        profile="dev-admin",
+        caller_profile="dev-admin",
+    )
+    journeys, header, errors = parse_scope(document, binding=binding, evidence_class="SIMULATED")
+    assert errors == []
+    assert header["evidence_class"] == "SIMULATED"
+
+    scope, blockers = journey_scope(JOURNEYS_BY_ID["governance"], journeys["governance"])
+    assert blockers == []
+    assert scope is not None
+    assert scope.records["evidence_decision_id"] != scope.foreign["evidence_decision_id"]
+    assert "sitescore" in production_contracts.governed_disabled_services()
+    assert "sitescore" not in production_contracts.production_model_names()
+
+
+def _drop_export_field(entry: dict, field: str) -> None:
+    del entry["writes"]["export_evidence_package"]["body"][field]
+
+
+def _set_export_field(entry: dict, field: str, value: object) -> None:
+    entry["writes"]["export_evidence_package"]["body"][field] = value
+
+
+def _drop_decision_action(entry: dict) -> None:
+    del entry["writes"]["decision"]["body"]["action"]
+
+
+def _mismatch_decision_action(entry: dict) -> None:
+    entry["writes"]["decision"]["body"]["action"] = "reject"
+
+
+def _rename_foreign_records(entry: dict) -> None:
+    entry["foreign"] = entry.pop("foreign_records")
+
+
+@pytest.mark.parametrize(
+    ("mutate", "expected_fragment"),
+    [
+        pytest.param(
+            lambda entry: _drop_export_field(entry, "contents"),
+            "contents must select a unique non-empty subset",
+            id="missing-contents",
+        ),
+        pytest.param(
+            lambda entry: _drop_export_field(entry, "reason"),
+            "canonical trimmed reason",
+            id="missing-reason",
+        ),
+        pytest.param(
+            lambda entry: _drop_export_field(entry, "dateFrom"),
+            "valid ISO-8601 dateFrom and dateTo",
+            id="missing-dateFrom",
+        ),
+        pytest.param(
+            lambda entry: _drop_export_field(entry, "dateTo"),
+            "valid ISO-8601 dateFrom and dateTo",
+            id="missing-dateTo",
+        ),
+        pytest.param(
+            lambda entry: _drop_export_field(entry, "format"),
+            "format must be 'json'",
+            id="missing-format",
+        ),
+        pytest.param(
+            lambda entry: _set_export_field(entry, "format", "pdf"),
+            "format must be 'json'",
+            id="non-json-format",
+        ),
+        pytest.param(
+            lambda entry: _set_export_field(entry, "dateFrom", "2026-12-27T00:00:00Z"),
+            "dateFrom must not be after dateTo",
+            id="reversed-window",
+        ),
+        pytest.param(
+            _drop_decision_action,
+            "writes.decision.body.action must equal the authorized action",
+            id="missing-decision-body-action",
+        ),
+        pytest.param(
+            _mismatch_decision_action,
+            "writes.decision.body.action must equal the authorized action",
+            id="mismatched-decision-body-action",
+        ),
+        pytest.param(
+            _rename_foreign_records,
+            "foreign_records.evidence_decision_id is required",
+            id="foreign-instead-of-foreign-records",
+        ),
+    ],
+)
+def test_governance_handback_scope_rejects_missing_export_or_action_mismatch(
+    mutate, expected_fragment
+) -> None:
+    entry = copy.deepcopy(_simulated_governance_scope()["journeys"]["governance"])
+    mutate(entry)
+    scope, blockers = journey_scope(JOURNEYS_BY_ID["governance"], entry)
+    assert scope is None or blockers
+    assert any(expected_fragment in reason for _, reason in blockers), blockers
