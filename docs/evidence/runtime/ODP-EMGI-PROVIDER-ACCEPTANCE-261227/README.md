@@ -97,4 +97,12 @@ SHA-256：`628654d5656fd97e5baa11dcf87aed0c51024c884b7abd07367c2f938a43952b`。
 uv run --frozen pytest -q tests/integration/test_market_data_facade.py tests/integration/test_live_geocode_provider_adapter.py tests/unit/test_network_listing_geocode_adoption.py
 ```
 
-`verification-receipt.json` 綁定實際測試 head、完整命令／selection、開始／結束／duration、原 subprocess exit code 及 log digest。測試只在該 head 執行一次；之後如僅補證據，須確認三個測試及 runtime 相對該 head 未變。無額外 broader suite／build／browser／live smoke 執行。獨立審查與最終 approved head 由 canonical task / PR review 記錄，本文件不預填核准。
+測試 head：`149a076475962f3b42569d886d83ead24ed8b56e`。最後一輪原 child `wait` 收據為 **exit 0 / passed，414.455 秒**（2026-12-26T22:30:12Z–22:37:07Z）；log 完成到 `[100%]`。只出現 Starlette/httpx deprecation warning，未據此擴增依賴或改 runtime。
+
+| 次數 | 命令／環境差異 | 原結果與重試理由 | 收據 |
+| --- | --- | --- | --- |
+| 1 | 上述原命令，uv 自選 cp314 | exit 2，`pgserver` 鎖定 wheel 僅支援 cp312；pytest 未啟動 | `python314-bootstrap-receipt.json` / `python314-bootstrap.log` |
+| 2 | 同命令／selection，`UV_PYTHON=3.12`（沿 origin/dev CI） | 600 秒 runner timeout，**interrupted，不是通過**；uv 結束後殘留的本 task pytest 已確認身分並 SIGTERM 清理。保留 timeout 當下及清理後 log digest | `timeout-receipt.json` / `pytest-timeout.log` |
+| 3 | 同 head／命令／selection，仍用 cp312，runner 上限改 1800 秒 | 同步等待原 child 完成，exit 0；不靠 grep 摘要判定，不擴大 selection | `verification-receipt.json` / `pytest.log` |
+
+`verification-receipt.json` 綁定實際測試 head、完整命令／selection、環境差異、明確重試理由、開始／結束／duration、原 child exit code 及 log digest。最後提交僅補本目錄證據，三個測試及 runtime 相對測試 head 未變；不為統計 test count 重跑。無額外 broader suite／build／browser／live smoke 執行。獨立審查與最終 approved head 由 canonical task / PR review 記錄，本文件不預填核准。

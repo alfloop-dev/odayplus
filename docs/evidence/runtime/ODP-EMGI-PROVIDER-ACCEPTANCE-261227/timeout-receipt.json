@@ -1,0 +1,38 @@
+{
+  "task_id": "ODP-EMGI-PROVIDER-ACCEPTANCE-261227",
+  "tested_head_sha": "149a076475962f3b42569d886d83ead24ed8b56e",
+  "command": "UV_PYTHON=3.12 uv run --frozen pytest -q tests/integration/test_market_data_facade.py tests/integration/test_live_geocode_provider_adapter.py tests/unit/test_network_listing_geocode_adoption.py",
+  "environment_overrides": {
+    "UV_PYTHON": "3.12"
+  },
+  "retry_reason": "Prior uv bootstrap chose cp314, incompatible with locked pgserver cp312-only wheel. Select installed Python 3.12 as existing origin/dev CI does; identical pytest selection and tested head.",
+  "prior_receipt": "python314-bootstrap-receipt.json",
+  "argv": [
+    "uv",
+    "run",
+    "--frozen",
+    "pytest",
+    "-q",
+    "tests/integration/test_market_data_facade.py",
+    "tests/integration/test_live_geocode_provider_adapter.py",
+    "tests/unit/test_network_listing_geocode_adoption.py"
+  ],
+  "test_selection": [
+    "tests/integration/test_market_data_facade.py",
+    "tests/integration/test_live_geocode_provider_adapter.py",
+    "tests/unit/test_network_listing_geocode_adoption.py"
+  ],
+  "started_at": "2026-12-26T22:17:33.918053+00:00",
+  "finished_at": "2026-12-26T22:27:34.046490+00:00",
+  "duration_seconds": 600.128,
+  "terminal_status": "interrupted",
+  "exit_code": null,
+  "exit_receipt_source": "subprocess.run synchronous CompletedProcess.returncode; timeout is interrupted, never pass",
+  "log_path": "docs/evidence/runtime/ODP-EMGI-PROVIDER-ACCEPTANCE-261227/pytest-timeout.log",
+  "cleanup_note": "600s timeout killed uv but left pytest PID 3319393 running; verified own worktree and exact selection, sent SIGTERM, then ps -p confirmed absent. No pytest exit code recovered; interrupted, never pass. log_sha256 records bytes at timeout; final_log_sha256 records preserved bytes after cleanup.",
+  "log_sha256": "faee3c9a758f8eff1b89885f13c6270e93b41a2bf1a056bf631feacfcad76cf7",
+  "scope": "Offline synthetic/local-store/provider-double tests only; no live acceptance",
+  "sources_enabled": false,
+  "live_acceptance_passed": false,
+  "final_log_sha256": "bf7cdc388721bf863b7311aaf5669e47041f8ef5fb7952e9765c0c951c4aff51"
+}
