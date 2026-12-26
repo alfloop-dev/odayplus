@@ -6,7 +6,9 @@ used to be hand-assembled, which let it declare ``console_errors=0`` and
 observed web/api release SHAs that the raw audit never recorded. This builder
 derives every receipt field from recorded inputs instead:
 
-* per-slot console/HTTP errors and overflow come from the raw audit's ``slots``;
+* per-slot console errors, HTTP errors and overflow come from the raw audit's
+  ``slots``, judged by the validator's own ``read_slot_observation``; each kind
+  alone rejects the receipt;
 * ``web_release_sha`` / ``api_release_sha`` come only from the audit's
   ``release_identity`` response; any non-200 response or missing value stays
   ``null`` and is marked ``unobserved``;
@@ -38,11 +40,14 @@ if str(ROOT) not in sys.path:
 
 from delivery_toolchain.e2e.check_product_grade_ci_gates import (  # noqa: E402
     HTML_PATH,
+    KNOWN_ROLES,
+    NON_BUSINESS_ROLES,
     REQUIRED_VISUAL_ROUTES,
     REQUIRED_VISUAL_VIEWPORTS,
+    SLOT_CHECK_LABELS,
     get_sha256,
+    read_slot_observation,
 )
-from shared.auth.identity import Role  # noqa: E402
 
 ACCEPTANCE_TIER = "tier1"
 STATUS_CLEAN = "automated_approved"
@@ -51,8 +56,7 @@ EXIT_CLEAN = 0
 EXIT_REJECTED = 1
 EXIT_INVALID_INPUT = 2
 INTAKE_ROUTE = "/intake/:intakeId"
-NON_BUSINESS_ROLES = frozenset({Role.PLATFORM_ADMIN.value})
-KNOWN_ROLES = frozenset(role.value for role in Role)
+INTAKE_DETAIL_PATH = re.compile(r"/intake/[^/?#]+(\?[^#]*)?")
 SHA40 = re.compile(r"[0-9a-f]{40}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 
@@ -79,9 +83,8 @@ def _require(mapping: Mapping[str, Any], key: str, kind: type | tuple[type, ...]
 
 
 def _canonical_route(route_path: str) -> str:
-    if route_path.startswith("/intake/") and route_path.count("/") == 2 and route_path != "/intake/":
-        return INTAKE_ROUTE
-    return route_path
+    # The capture tool records canonical cases as /intake/<id>?intakeKind=canonical.
+    return INTAKE_ROUTE if INTAKE_DETAIL_PATH.fullmatch(route_path) else route_path
 
 
 def _observed_sha(value: Any) -> str | None:
@@ -152,6 +155,8 @@ def _na_routes(audit: Mapping[str, Any], observed_routes: set[str]) -> list[dict
     if _require(discovery, "links", list, "audit.discovered_intake_case"):
         # A readable intake case existed, so its slots had to be captured.
         return []
+    if discovery.get("cases") or discovery.get("selected_case_id"):
+        raise AuditInputError("audit.discovered_intake_case.links contradicts the recorded cases")
     return [{
         "route": INTAKE_ROUTE,
         "reason": "raw audit discovered_intake_case.links is empty: 0 readable intake cases",
@@ -176,14 +181,14 @@ def _slot_observations(
             raise AuditInputError(f"{label} duplicates route/viewport {route!r}/{viewport}")
         seen.add((route, viewport))
 
-        console_errors = _require(slot, "console_errors", list, label)
-        if not all(isinstance(message, str) for message in console_errors):
-            raise AuditInputError(f"{label}.console_errors must be a list of strings")
-        http_errors = _require(slot, "http_errors", list, label)
-        if not all(isinstance(entry, dict) for entry in http_errors):
-            raise AuditInputError(f"{label}.http_errors must be a list of objects")
-        has_overflow = _require(slot, "has_horizontal_overflow", bool, label)
-        overflow_px = _require(slot, "overflow_px", int, label)
+        counts, problems = read_slot_observation(slot, label)
+        if problems:
+            raise AuditInputError("; ".join(problems))
+        scroll_width = _require(slot, "scroll_width", int, label)
+        inner_width = _require(slot, "inner_width", int, label)
+        # overflow_px is relative to inner_width, so a wider inner_width hides overflow.
+        if inner_width != viewport or slot["overflow_px"] != max(0, scroll_width - inner_width):
+            raise AuditInputError(f"{label}.overflow_px contradicts the measured widths")
 
         file_name = _require(slot, "file_name", str, label)
         audit_sha = _require(slot, "sha256", str, label)
@@ -205,11 +210,11 @@ def _slot_observations(
             "viewport": viewport,
             "path": image_path.relative_to(output_dir).as_posix(),
             "sha256": actual_sha,
-            "console_error_count": len(console_errors),
-            "console_errors": list(console_errors),
-            "http_errors": [dict(entry) for entry in http_errors],
-            "has_horizontal_overflow": has_overflow,
-            "overflow_px": overflow_px,
+            "counts": counts,
+            "console_errors": list(slot["console_errors"]),
+            "http_errors": [dict(entry) for entry in slot["http_errors"]],
+            "has_horizontal_overflow": slot["has_horizontal_overflow"],
+            "overflow_px": slot["overflow_px"],
         })
     return observations
 
@@ -236,6 +241,8 @@ def build_receipt(
     if not SHA40.fullmatch(candidate_sha):
         raise AuditInputError("audit.expected_release_sha must be a full 40-character SHA")
     fixture_count = _require(audit, "production_fixture_count", int, "audit")
+    if fixture_count != len(_require(audit, "fixture_marker_hits", list, "audit")):
+        raise AuditInputError("audit.production_fixture_count contradicts fixture_marker_hits")
     actor = _business_actor(audit)
     identity = _release_identity(audit)
     observations = _slot_observations(audit, screenshot_dir, output_dir)
@@ -251,8 +258,7 @@ def build_receipt(
     if missing:
         raise AuditInputError(f"audit is missing required route/viewport slots {missing}")
 
-    console_total = sum(entry["console_error_count"] for entry in observations)
-    overflow_total = sum(1 for entry in observations if entry["has_horizontal_overflow"])
+    totals = {check: sum(entry["counts"][check] for entry in observations) for check in SLOT_CHECK_LABELS}
     served = identity["api_release_sha"] if identity["api_release_sha"] == identity["web_release_sha"] else None
 
     defects = []
@@ -261,13 +267,11 @@ def build_receipt(
     elif not actor["authenticated_business_role"]:
         defects.append("audit actor holds a non-business (platform admin) role")
     for entry in observations:
-        if entry["console_error_count"]:
-            defects.append(
-                f"{entry['route']} @{entry['viewport']} recorded "
-                f"{entry['console_error_count']} console error(s)"
-            )
-        if entry["has_horizontal_overflow"]:
-            defects.append(f"{entry['route']} @{entry['viewport']} has horizontal overflow")
+        for check, count in entry["counts"].items():
+            if count:
+                defects.append(
+                    f"{entry['route']} @{entry['viewport']} recorded {count} {SLOT_CHECK_LABELS[check]}"
+                )
     if fixture_count != 0:
         defects.append(f"audit recorded {fixture_count} production fixture marker(s)")
     for field in ("api_release_sha", "web_release_sha"):
@@ -307,8 +311,7 @@ def build_receipt(
         "na_routes": na_routes,
         "automated_checks": {
             "authenticated_business_role": actor["authenticated_business_role"],
-            "console_errors": console_total,
-            "horizontal_overflow_count": overflow_total,
+            **totals,
         },
         "screenshots": [
             {
@@ -318,8 +321,9 @@ def build_receipt(
                 "release_sha": served,
                 "path": entry["path"],
                 "sha256": entry["sha256"],
-                "console_error_count": entry["console_error_count"],
+                "console_error_count": entry["counts"]["console_errors"],
                 "console_errors": entry["console_errors"],
+                "http_error_count": entry["counts"]["http_errors"],
                 "http_errors": entry["http_errors"],
                 "has_horizontal_overflow": entry["has_horizontal_overflow"],
                 "overflow_px": entry["overflow_px"],

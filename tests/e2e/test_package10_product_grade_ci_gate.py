@@ -359,8 +359,19 @@ def _tier1_automated_payload(tmp_path: Path, release_sha: str = TEST_SHA, *, inc
     payload["automated_checks"] = {
         "authenticated_business_role": True,
         "console_errors": 0,
+        "http_errors": 0,
         "horizontal_overflow_count": 0,
     }
+    payload["defects"] = []
+    payload["actor_roles"] = ["operations_manager"]
+    payload["release_identity_observation"] = {
+        "http_status": 200, "api_release_sha": "observed", "web_release_sha": "observed",
+    }
+    for screenshot in payload["screenshots"]:
+        screenshot.update(
+            console_error_count=0, console_errors=[], http_error_count=0, http_errors=[],
+            has_horizontal_overflow=False, overflow_px=0,
+        )
     if not include_intake:
         payload["routes"] = [r for r in payload["routes"] if r != "/intake/:intakeId"]
         payload["screenshots"] = [s for s in payload["screenshots"] if s["route"] != "/intake/:intakeId"]
@@ -368,6 +379,65 @@ def _tier1_automated_payload(tmp_path: Path, release_sha: str = TEST_SHA, *, inc
             {"route": "/intake/:intakeId", "reason": "0 readable intake cases in Staging"}
         ]
     return payload
+
+
+HTTP_503 = {"status": 503, "url": "https://staging.example.test/api/v1/operator/network-scoring?region=north"}
+
+
+@pytest.mark.parametrize("tier", ["tier0", "tier1"])
+@pytest.mark.parametrize("change,expected", [
+    # Dirty observations under a summary that still claims zero.
+    ({"console_errors": ["boom"], "console_error_count": 1}, "console_errors is 0 but the screenshots recorded 1"),
+    ({"http_errors": [HTTP_503], "http_error_count": 1}, "http_errors is 0 but the screenshots recorded 1"),
+    ({"has_horizontal_overflow": True, "overflow_px": 9}, "overflow_count is 0 but the screenshots recorded 1"),
+    # Per-slot counts that disagree with their own records.
+    ({"console_errors": ["boom"]}, "console_error_count must equal"),
+    ({"http_errors": [HTTP_503]}, "http_error_count must equal"),
+    ({"console_error_count": 1}, "console_error_count must equal"),
+    ({"http_error_count": False}, "http_error_count must equal"),
+    # Contradicting or mistyped observations.
+    ({"overflow_px": 9}, "contradicts overflow_px"),
+    ({"has_horizontal_overflow": True}, "contradicts overflow_px"),
+    ({"overflow_px": "0"}, "overflow_px must be a non-negative integer"),
+    ({"has_horizontal_overflow": 0}, "has_horizontal_overflow must be a boolean"),
+    ({"console_errors": 0}, "console_errors must be a list of strings"),
+    ({"console_errors": [None]}, "console_errors must be a list of strings"),
+    ({"http_errors": {}}, "http_errors must be a list of objects"),
+    ({"http_errors": [503], "http_error_count": 1}, "integer status >= 400 and a url"),
+    # Missing evidence is not clean evidence.
+    ({"console_errors": ...}, "console_errors must be a list of strings"),
+    ({"http_errors": ...}, "http_errors must be a list of objects"),
+    ({"overflow_px": ...}, "overflow_px must be a non-negative integer"),
+    ({"has_horizontal_overflow": ...}, "has_horizontal_overflow must be a boolean"),
+    ({"console_error_count": ...}, "console_error_count must equal"),
+    ({"http_error_count": ...}, "http_error_count must equal"),
+])
+def test_automated_approval_requires_clean_consistent_slot_evidence(
+    tmp_path: Path, tier: str, change: dict, expected: str,
+) -> None:
+    payload = _tier1_automated_payload(tmp_path)
+    shot = payload["screenshots"][-1]
+    for field, value in change.items():
+        if value is ...:
+            del shot[field]
+        else:
+            shot[field] = value
+    approval = tmp_path / "approval.json"
+    approval.write_text(json.dumps(payload), encoding="utf-8")
+    errors = GATE.validate_remote_visual_approval(approval, expected_release_sha=TEST_SHA, tier=tier)
+    assert any(expected in error for error in errors), errors
+
+
+def test_human_approval_requirements_are_unchanged_by_automated_checks(tmp_path: Path) -> None:
+    """``approved`` stays a separate human verdict; it is never recast as an automated pass."""
+    payload = valid_remote_visual_payload(tmp_path)
+    assert check_payload(tmp_path, payload) == []
+    payload["status"] = "automated_approved"
+    approval = tmp_path / "approval.json"
+    approval.write_text(json.dumps(payload), encoding="utf-8")
+    errors = GATE.validate_remote_visual_approval(approval, expected_release_sha=TEST_SHA, tier="tier1")
+    assert "automated_approved receipt must include automated_checks" in errors
+    assert any("console_errors must be a list of strings" in error for error in errors)
 
 
 def test_tier1_automated_approval_accepts_18_core_pngs_with_intake_na(tmp_path: Path) -> None:
@@ -381,6 +451,19 @@ def test_tier1_automated_approval_accepts_18_core_pngs_with_intake_na(tmp_path: 
 @pytest.mark.parametrize("mutator,expected", [
     (lambda p: p.pop("automated_checks"), "automated_checks"),
     (lambda p: p["automated_checks"].__setitem__("console_errors", 1), "console_errors"),
+    (lambda p: p["automated_checks"].__setitem__("console_errors", False), "console_errors must be integer 0"),
+    (lambda p: p["automated_checks"].__setitem__("http_errors", 1), "http_errors must be integer 0"),
+    (lambda p: p["automated_checks"].pop("http_errors"), "http_errors must be integer 0"),
+    (lambda p: p.pop("defects"), "empty defects list"),
+    (lambda p: p.__setitem__("defects", ["recorded defect"]), "empty defects list"),
+    (lambda p: p.pop("actor_roles"), "must record actor_roles"),
+    (lambda p: p.__setitem__("actor_roles", [["operations_manager"]]), "must record actor_roles"),
+    (lambda p: p.__setitem__("actor_roles", ["superuser"]), "unknown roles"),
+    (lambda p: p["actor_roles"].append("platform_admin"), "must not include a non-business"),
+    (lambda p: p.pop("release_identity_observation"), "release_identity_observation"),
+    (lambda p: p["release_identity_observation"].__setitem__("http_status", 504), "release_identity_observation"),
+    (lambda p: p["release_identity_observation"].__setitem__("web_release_sha", "unobserved"),
+     "release_identity_observation"),
     (lambda p: p["automated_checks"].__setitem__("horizontal_overflow_count", 1), "horizontal_overflow_count"),
     (lambda p: p["automated_checks"].__setitem__("authenticated_business_role", False), "authenticated_business_role"),
     (lambda p: p.__setitem__("na_routes", [{"route": "/operator", "reason": "core route"}]), "not eligible for N/A"),
@@ -405,15 +488,18 @@ def test_tier2_rejects_automated_approved_and_na_routes_even_if_payload_claims_t
     assert any("na_routes are not permitted" in error for error in errors), errors
 
 
+@pytest.mark.parametrize("http_errors", [[], [HTTP_503]], ids=["clean", "http-503-under-zero-summary"])
 def test_cli_require_go_tier1_skips_production_go_and_validates_visual_receipt(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture, http_errors: list,
 ) -> None:
     registry = json.loads(GATE.REGISTRY_PATH.read_text(encoding="utf-8"))
     candidate_sha = registry["release"]["candidate_sha"]
     registry_path = tmp_path / "registry.json"
     registry_path.write_text(json.dumps(registry), encoding="utf-8")
     approval = tmp_path / "approval.json"
-    approval.write_text(json.dumps(_tier1_automated_payload(tmp_path, candidate_sha)), encoding="utf-8")
+    payload = _tier1_automated_payload(tmp_path, candidate_sha)
+    payload["screenshots"][0].update(http_errors=http_errors, http_error_count=len(http_errors))
+    approval.write_text(json.dumps(payload), encoding="utf-8")
     go = tmp_path / "go.md"
     go.write_text(_go_record("conditional go for staging", "pending-human"), encoding="utf-8")
     monkeypatch.setattr(GATE, "REGISTRY_PATH", registry_path)
@@ -423,9 +509,12 @@ def test_cli_require_go_tier1_skips_production_go_and_validates_visual_receipt(
     with pytest.raises(SystemExit) as result:
         GATE.main()
     output = capsys.readouterr().out
-    assert result.value.code == 0, output
+    assert result.value.code == (1 if http_errors else 0), output
     assert "[SKIP] Tier tier1" in output
-    assert "[PASS] Package 10 authenticated Cloud Run visual approval is complete." in output
+    if http_errors:
+        assert "automated_checks.http_errors is 0 but the screenshots recorded 1" in output
+    else:
+        assert "[PASS] Package 10 authenticated Cloud Run visual approval is complete." in output
 
 
 def test_aliased_radar_and_listings_routes_allow_identical_pixels_at_same_viewport(tmp_path: Path) -> None:
