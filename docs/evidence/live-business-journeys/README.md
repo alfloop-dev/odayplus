@@ -45,15 +45,41 @@ deployment, lease or human disposition is performed by this change.
 
 ## Scope and invocation
 
-Scope and receipt schema are now **version 2**. Old version-1 receipts cannot
-be reused as proof. The authorization document contains:
+Scope authorization schema is **version 2** (`kind: odp.live-business-journey-scope`,
+`schema_version: 2`), while the sealed receipt schema is now **version 3**
+(`kind: odp.live-business-journeys`, `schema_version: 3`, requiring
+`evidence_class` and `runner` identity; old version-1 and version-2 receipts
+cannot be reused as proof; R1–R8 originally introduced version-2 receipts before
+version 3 added `evidence_class` and `runner`). The authorization document
+contains:
 
 - `kind: odp.live-business-journey-scope`, `schema_version: 2`;
 - exact `release_sha`, `manifest_digest`, named `authorized_by` and
   `authorization_ref`;
 - `journeys.<id>`: tenant UUID, distinct foreign tenant UUID, actor usernames
-  and `account_ids` (authoritative UUID for **each** actor slot), authorized
-  `records`, `foreign_records`, actions and authored request `writes.*.body`;
+  and `account_ids` (authoritative UUID for **each** of the **17 actor slots**
+  across the six journeys: `3+3+3+4+2+2`, covering `ACTOR_SLOTS`
+  `primary`, `approver`, `marketer`, `exporter`, `foreign_exporter`,
+  `foreign_reader`, `denied`), authorized `records`, `foreign_records`, actions
+  and authored request `writes.*.body`;
+- two foreign-tenant actor slots managed exclusively by `foreign_tenant_id`:
+  - `operations.foreign_reader` (`#2166` / `DEV-12`): must hold
+    `operations_manager` in `foreign_tenant_id` (no audit roles, no
+    `platform_admin`). It must read back the exact same
+    `foreign_records.issue_id` both **before and after** the home tenant's
+    content-free `403/404` refusal (refusal alone does not prove isolation). If
+    store-scoped (`store_ids` non-empty), its stores must belong to
+    `foreign_tenant_id`, match `foreign_records.store_id` when specified, and
+    never include the home store.
+  - `governance.foreign_exporter`: must hold `auditor` or `compliance_officer`
+    (with `site_reviewer` and `HIGHLY_RESTRICTED` clearance for RBAC/ledger
+    readback) in `foreign_tenant_id`, with no decision roles.
+- SIMULATED identity provenance reads require two tenant-isolated
+  administrators: `ODP_DEV_ADMIN_USERNAME/_PASSWORD` for the home tenant and
+  `ODP_DEV_FOREIGN_ADMIN_USERNAME/_PASSWORD` for `FOREIGN_ACTOR_SLOTS`
+  (`operations.foreign_reader` and `governance.foreign_exporter`). Offline
+  documentation updates and regressions do not represent live or SIMULATED
+  acceptance.
 - distinct approver and named `approval_ref` where required;
 - expansion `records`: `scenario_id`, `rebalance_store_id`, `modelled_class`
   and `unmodelled_class` (the actual displayed disclosure labels);
