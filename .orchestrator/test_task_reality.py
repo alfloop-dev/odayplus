@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
+import tempfile
 import unittest
 import unittest.mock as mock
 from copy import deepcopy
+from pathlib import Path
 
 THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 # The same bootstrap the sibling orchestrator tests use: DriverTests imports
@@ -332,6 +335,25 @@ class BranchDriftTests(unittest.TestCase):
         self.assertEqual(gate_missing["approved_head"], HEAD)
         self.assertEqual(gate_missing["review_gate_sha"], HEAD)
         self.assertEqual(gate_missing["merge_route"], route)
+
+    def test_exact_single_missing_branch_summary_is_repaired_once(self) -> None:
+        task = _todo_task(status="in_progress", next="Worker started")
+        missing = task_reality.reconcile_tasks(
+            [task], probe=lambda _t: {"pull_request": None, "branch_exists": False}
+        )
+        task["next"] = missing[0]["summary"]
+        before = deepcopy(task)
+
+        def probe(_t):
+            return {"pull_request": None, "branch_exists": True}
+
+        results = task_reality.reconcile_tasks([task], probe=probe)
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["summary"], "")
+        self.assertEqual([f["field"] for f in results[0]["applied"]], ["next"])
+        self.assertEqual(task, {k: v for k, v in before.items() if k != "next"})
+        self.assertEqual(task_reality.reconcile_tasks([task], probe=probe), [])
 
     def test_a_closed_pr_does_not_supply_a_branch(self) -> None:
         """A closed PR's head ref is usually deleted too, so adopting it would
@@ -754,6 +776,116 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(log_mock.call_count, 1)
         self.assertEqual(log_mock.call_args.args[1]["type"], "task_reality_unresolved")
         commit_mock.assert_called_once()
+
+    def test_first_push_clears_only_old_warning_using_isolated_origin(self) -> None:
+        import common
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "checkout"
+            root.mkdir()
+            origin = Path(tmp) / "synthetic-owner" / "synthetic-repo.git"
+            origin.parent.mkdir()
+
+            def git(*args):
+                return subprocess.run(
+                    ["git", *map(str, args)], cwd=root, check=True,
+                    capture_output=True, text=True,
+                ).stdout.strip()
+
+            git("init", "--bare", origin)
+            git("init")
+            git("config", "user.email", "synthetic@example.invalid")
+            git("config", "user.name", "Synthetic test")
+            git("-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "-m", "seed")
+            git("remote", "add", "origin", origin)
+            config = {
+                "github_bus": {"repo": "synthetic-owner/synthetic-repo"},
+                "repositories": {"pantheon": {
+                    "repo": "synthetic-owner/synthetic-repo", "local_path": str(root),
+                }},
+            }
+            task = _todo_task(status="in_progress", next="Worker started", owner="Pi")
+            status = {"tasks": [task], "leases": {"T-1": {"token": "synthetic"}}}
+            receipts = []
+            with mock.patch.object(common, "ROOT", root), mock.patch.object(
+                self.dispatch_engine, "_pull_request_record", return_value=None
+            ) as pr_probe, mock.patch.object(
+                self.dispatch_engine, "write_activity_log", create=True
+            ) as log_mock, mock.patch.object(
+                self.dispatch_engine, "commit_canonical_task_transition",
+                side_effect=lambda _config, state: receipts.append(deepcopy(state)),
+            ) as commit_mock:
+                self.assertTrue(self.dispatch_engine.reconcile_task_reality(config, status))
+                warning = task["next"]  # Keep the actual driver-written warning intact.
+                self.assertIn("does not exist on the remote", warning)
+                self.assertFalse(self.dispatch_engine.reconcile_task_reality(config, status))
+                before = deepcopy(status)
+
+                git("push", "origin", "HEAD:refs/heads/task/T-1")
+                self.assertTrue(self.dispatch_engine.reconcile_task_reality(config, status))
+                self.assertFalse(self.dispatch_engine.reconcile_task_reality(config, status))
+                expected = deepcopy(before)
+                expected["tasks"][0].pop("next")
+                self.assertEqual(status, expected)
+                self.assertEqual(receipts[-1], expected)
+                self.assertEqual(commit_mock.call_count, 2)
+                self.assertEqual([c.args[1]["type"] for c in log_mock.call_args_list], [
+                    "task_reality_unresolved", "task_reality_repaired",
+                ])
+                pr_probe.assert_not_called()
+
+                # Delivery followed by disappearance remains fail-closed, once per drift.
+                task["delivery"] = {"verified_head": HEAD}
+                git("push", "origin", ":refs/heads/task/T-1")
+                self.assertTrue(self.dispatch_engine.reconcile_task_reality(config, status))
+                self.assertFalse(self.dispatch_engine.reconcile_task_reality(config, status))
+                self.assertEqual(task["next"], warning)
+                git("push", "origin", "HEAD:refs/heads/task/T-1")
+                self.assertFalse(self.dispatch_engine.reconcile_task_reality(config, status))
+                self.assertEqual(task["next"], warning)
+                self.assertEqual(task["delivery"], {"verified_head": HEAD})
+                self.assertEqual(commit_mock.call_count, 3)
+
+    def test_old_warning_refusals_through_driver_preserve_entire_record(self) -> None:
+        config, _ = self._local_repo_config()
+        task = _todo_task(status="in_progress")
+        missing = task_reality.reconcile_tasks(
+            [task], probe=lambda _t: {"pull_request": None, "branch_exists": False}
+        )
+        warning = missing[0]["summary"]
+        cases = [
+            ("human progress", {"next": "First push completed"}, {"task/T-1"}),
+            ("near match", {"next": warning + " "}, {"task/T-1"}),
+            ("human suffix", {"next": warning + " Still waiting for access."}, {"task/T-1"}),
+            ("other blocker", {"next": "Blocked on credentials"}, {"task/T-1"}),
+            ("different task", {"id": "T-2"}, {"task/T-1"}),
+            ("different branch", {"branch": "task/T-2"}, {"task/T-2"}),
+            ("unknown remote", {}, None),
+            ("still missing", {}, set()),
+            ("other repository", {"repository": "unknown/elsewhere"}, {"task/T-1"}),
+            ("terminal", {"status": "done"}, {"task/T-1"}),
+        ]
+        for field, value in _delivery_evidence_samples().items():
+            cases.append((field, {field: deepcopy(value)}, {"task/T-1"}))
+        for name, overrides, branches in cases:
+            with self.subTest(case=name):
+                candidate = {**task, "next": warning, **overrides}
+                status = {"tasks": [candidate]}
+                before = deepcopy(status)
+                with mock.patch.object(
+                    self.dispatch_engine, "_remote_branch_names", return_value=branches
+                ), mock.patch.object(
+                    self.dispatch_engine, "_pull_request_record", return_value=None
+                ), mock.patch.object(
+                    self.dispatch_engine, "write_activity_log", create=True
+                ) as log_mock, mock.patch.object(
+                    self.dispatch_engine, "commit_canonical_task_transition"
+                ) as commit_mock:
+                    self.assertFalse(self.dispatch_engine.reconcile_task_reality(config, status))
+                    self.assertFalse(self.dispatch_engine.reconcile_task_reality(config, status))
+                self.assertEqual(status, before)
+                log_mock.assert_not_called()
+                commit_mock.assert_not_called()
 
     def test_delivery_evidence_fields_fail_closed_through_reconcile_task_reality(self) -> None:
         config, _ = self._local_repo_config()

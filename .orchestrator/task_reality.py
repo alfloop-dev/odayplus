@@ -245,6 +245,40 @@ def task_reality_findings(
             }
         )
 
+    if (
+        not findings
+        and branch
+        and branch_exists is True
+        and pull_request is None
+        and not task_has_delivery_evidence(task)
+        and not merge_group_recovery
+        and _text(task.get("id"))
+        and task.get("next")
+    ):
+        # Reconstruct the *single* former cause through the same rules and
+        # formatter that reported it. Do not parse prose or guess progress.
+        # The recursive call cannot enter here: its branch_exists is False.
+        previous = task_reality_findings(
+            task, pull_request=None, branch_exists=False,
+            head_has_review_gate=head_has_review_gate,
+        )
+        if (
+            len(previous) == 1
+            and previous[0]["kind"] == "branch_missing"
+            and not previous[0]["repairable"]
+            and task["next"] == unrepairable_summary(_text(task["id"]), previous)
+        ):
+            findings.append({
+                "kind": "branch_missing_resolved",
+                "repairable": True,
+                "field": "next",
+                "value": None,
+                "detail": (
+                    f"recorded branch `{branch}` now exists on the remote; "
+                    "removed only its exact obsolete missing-branch warning"
+                ),
+            })
+
     return findings
 
 
@@ -306,6 +340,9 @@ def reconcile_tasks(
             continue
         try:
             reality = probe(task)
+            if not isinstance(reality.get("branch_exists"), bool):
+                # Unknown is neither proof of disappearance nor of first push.
+                continue
         except Exception:
             # A probe that cannot answer is not evidence of drift. Leave the
             # record alone rather than "repairing" it from a failed lookup.
@@ -313,7 +350,7 @@ def reconcile_tasks(
         findings = task_reality_findings(
             task,
             pull_request=reality.get("pull_request"),
-            branch_exists=bool(reality.get("branch_exists")),
+            branch_exists=reality["branch_exists"],
             head_has_review_gate=reality.get("head_has_review_gate"),
             merge_group_recovery=reality.get("merge_group_recovery") or False,
         )
