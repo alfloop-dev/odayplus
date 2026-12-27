@@ -1993,7 +1993,17 @@ class ConcurrentSelectionRolloutTests(SwitchOrderHarness):
             def refund_while_read(*args: object) -> str:
                 self.wait_for(read)
                 try:
-                    return real_refund(*args)
+                    # C has read the lost start's safe mode, not merely an empty
+                    # snapshot. Prove it was refunded before C can save it late.
+                    before = json.loads(self.state_file.read_text())["watchdog"]
+                    self.assertIsNotNone(before["safe_mode_until"])
+                    self.assertTrue(before["safe_mode_start_id"])
+                    result = real_refund(*args)
+                    self.assertEqual(result, "")
+                    after = json.loads(self.state_file.read_text())["watchdog"]
+                    for field in ("safe_mode_until", "safe_mode_reason", "safe_mode_started_at", "safe_mode_start_id"):
+                        self.assertIsNone(after[field], field)
+                    return result
                 finally:
                     saves.touch()
 
@@ -2036,7 +2046,9 @@ class ConcurrentSelectionRolloutTests(SwitchOrderHarness):
         with injected, refunding, self.assertRaises(SystemExit) as caught:
             self.roll_out()
         overtaking[0].join(timeout=PATIENCE_SECONDS)
+        self.assertFalse(overtaking[0].is_alive(), "overtaking selection did not finish")
         self.assertEqual(errors, [])
+        self.assertEqual(len(checks), 1)
         if saved_late:
             # What C's supervisor recorded of itself is kept.
             self.assertEqual(
