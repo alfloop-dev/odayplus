@@ -351,6 +351,12 @@ def _connect() -> Any:
     return psycopg.connect(os.environ["ODP_DATA_POSTGRES_DSN"], connect_timeout=30)
 
 
+def order_clocks(connection: Any) -> dict[str, tuple[Any, ...]]:
+    return {row[0]: row[1:] for row in connection.execute(
+        "SELECT transaction_id::text, observation_time, ingested_at FROM core.transactions"
+    ).fetchall()}
+
+
 def read_state(connect: Callable[[], Any]) -> State:
     """One consistent read-only snapshot; the settlement view is evaluated once."""
     with connect() as connection, connection.transaction():
@@ -375,9 +381,7 @@ def read_state(connect: Callable[[], Any]) -> State:
             "SELECT run_id::text, to_jsonb(run)::text FROM data_plane.ingestion_runs AS run "
             "WHERE run_id = ANY(%s::uuid[]) ORDER BY 1", list(STRANDED_RUNS),
         )}
-        clocks = {row[0]: row[1:] for row in rows(
-            "SELECT transaction_id::text, observation_time, ingested_at FROM core.transactions"
-        )}
+        clocks = order_clocks(connection)
         approvals = {row[:2]: row[2:] for row in rows(
             f"SELECT {APPROVAL_COLUMNS} FROM "  # nosec B608 -- constants
             "model_ready.order_run_settlement_approvals ORDER BY recorded_at"
@@ -778,31 +782,41 @@ def count_rows(source: Any, write: Write) -> int:
     return source.count(SourceKind.ORDERS, BackfillWindow(write.start, write.end, "count"))
 
 
-def changed_orders(connect: Callable[[], Any], envelopes: list[Any]) -> list[str]:
-    """The loaded orders among these that were read with other content than was loaded."""
-    with connect() as connection, connection.transaction():
-        connection.execute("SET TRANSACTION READ ONLY")
-        loaded = dict(connection.execute(
-            "SELECT l.source_id, l.source_snapshot_id::text FROM data_plane.canonical_lineage AS l "
-            "INNER JOIN data_plane.transaction_authority AS a ON a.transaction_id = l.canonical_id "
-            "AND a.source_snapshot_id = l.source_snapshot_id "
-            "WHERE l.source_kind = 'orders' AND l.source_id = ANY(%s)",
-            ([envelope.source_id for envelope in envelopes],),
-        ).fetchall())
-    return [
-        envelope.source_id for envelope in envelopes
-        if loaded.get(envelope.source_id, envelope.source_snapshot_id) != envelope.source_snapshot_id
-    ]
+def rehearse(connect: Callable[[], Any], envelopes: list[Any]) -> tuple[list[str], dict[str, int]]:
+    """The stored orders whose clock projecting these would move, and what it would quarantine.
+
+    Only the store decides that: an unchanged source snapshot still updates an
+    order that another source kind owns, or whose stored row no longer equals the
+    projection. So its own projection runs here, in a transaction that is always
+    rolled back.
+    """
+    from apps.data_platform.config import DataPlaneConfig
+    from apps.data_platform.contracts import SourceKind
+    from apps.data_platform.store import PsycopgCanonicalStore
+
+    with connect() as connection, connection.transaction(force_rollback=True):
+        store = PsycopgCanonicalStore(
+            DataPlaneConfig.from_env(), connection_factory=lambda: nullcontext(connection)
+        )
+        before = order_clocks(connection)
+        result = store.apply_batch(SourceKind.ORDERS, envelopes, partition_key="rehearsal")
+        after = order_clocks(connection)
+        moved = [order for order, clock in before.items() if after.get(order) != clock]
+        names = [row[0] for row in connection.execute(
+            "SELECT source_transaction_id FROM core.transactions "
+            "WHERE transaction_id = ANY(%s::uuid[]) ORDER BY 1", (moved,),
+        ).fetchall()]
+    return names, dict(result.quarantine_reason_counts)
 
 
 @contextmanager
 def judged_read(connect: Callable[[], Any], write: Write) -> Iterator[None]:
     """Let the backfill call in this block project only a read that moves no order clock.
 
-    Projecting an order with other content advances its clock, whatever the
-    settlement decides later. A scan before the call cannot exclude that: the
-    source may change before the call reads it. So the call's own read is taken to
-    its end and judged first, and the pipeline then gets exactly those envelopes.
+    Changing a stored order advances its clock, whatever the settlement decides
+    later. A scan before the call cannot exclude that: the source may change
+    before the call reads it. So the call's own read is taken to its end and its
+    projection rehearsed first; the pipeline then gets exactly those envelopes.
     A refusal ends the run as FAILED with nothing loaded, which needs no approval.
     """
     from apps.data_platform.source import MongoSource
@@ -815,12 +829,14 @@ def judged_read(connect: Callable[[], Any], write: Write) -> Iterator[None]:
             envelopes = list(source)
         if len(envelopes) >= limit:
             raise Refused(f"{write.label}: the source has more than {limit - 1} orders, nothing loaded")
-        changed = changed_orders(connect, envelopes)
+        changed, quarantined = rehearse(connect, envelopes)
         if changed:
             raise Refused(
-                f"{write.label}: {len(changed)} loaded orders have other content in the source, "
+                f"{write.label}: this read would change {len(changed)} stored orders, "
                 f"nothing loaded: {changed[:5]}"
             )
+        if quarantined:  # such a reread settles nothing and then blocks its own window
+            raise Refused(f"{write.label}: orders would be quarantined, nothing loaded: {quarantined}")
         say(f"JUDGED {write.label}", orders=len(envelopes), read_to_end=True, changed=0)
         yield from envelopes
 
@@ -867,7 +883,11 @@ def reread(connect: Callable[[], Any], source: Any) -> str:
             busy = active_runs(UNGROUPED_LOADERS)
             if busy:
                 raise Refused(f"{write.label}: other jobs are active: {busy}")
-            pause = pause_before(rows * SECONDS_PER_ROW + STEP_OVERHEAD_SECONDS, started)
+            judge = step.kind == "daily_proof" and bool(write.settle)
+            projections = 2 if judge else 1  # a judged read is rehearsed first
+            pause = pause_before(
+                rows * projections * SECONDS_PER_ROW + STEP_OVERHEAD_SECONDS, started
+            )
             if pause:
                 named = recover_runs()
                 again = f"; set RECOVER_RUN_ID to {','.join(named)}" if named else ""
@@ -876,7 +896,6 @@ def reread(connect: Callable[[], Any], source: Any) -> str:
                 orders=rows, settle=write.settle)
             report(f"before {write.label}", state)
             failure = None
-            judge = step.kind == "daily_proof" and write.settle
             try:
                 with judged_read(connect, write) if judge else nullcontext():
                     code = backfill.main(write.argv())

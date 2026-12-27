@@ -620,10 +620,21 @@ def test_a_recovery_that_pauses_between_two_proof_days_continues(dev: Dev, capsy
     first = _cut_off_day(dev, "RUNNING", "FAILED")
     second = _cut_off_day(dev, "FAILED", "RUNNING", day=1)
     before, pauses = dev.runs(), iter([None, "the daily feed is waiting"])
+    estimates: list[float] = []
+
+    def pause(estimate: float, _started: float) -> str | None:
+        estimates.append(estimate)
+        return next(pauses)
+
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(dev.driver, "pause_before", lambda *_args: next(pauses))
+        patch.setattr(dev.driver, "pause_before", pause)
         code, output = dev.operate("reread", capsys, "4-4", RECOVER_RUN_ID=",".join([*first, *second]))
     assert code == 0 and "PAUSED next_step=4" in output, output
+    # Each order is projected twice: once in the rehearsal and once for real.
+    assert estimates == [
+        2 * dev.source.count(SourceKind.ORDERS, BackfillWindow(*day, "count")) * dev.driver.SECONDS_PER_ROW
+        + dev.driver.STEP_OVERHEAD_SECONDS for day in PROOF_DAYS
+    ]
     _one_reread_of_the_day(dev, before, first)
     # The first day is done, so its runs may not be named again.
     halfway = dev.runs()
@@ -682,7 +693,7 @@ def test_a_proof_day_whose_runs_are_not_reproduced_stays_unsettled(dev: Dev, cap
     before, clocks, approvals = dev.runs(), dev.plane.clocks(), dev.plane.approvals()
     code, output = dev.operate("reread", capsys, "4-4", RECOVER_RUN_ID=",".join(cut))
     if problem.startswith("changed"):  # projecting it would advance its clock
-        assert code == 1 and "1 loaded orders have other content in the source" in output, output
+        assert code == 1 and "this read would change 1 stored orders" in output, output
         assert order in output and "SETTLEMENT_REFUSED" not in output
         assert dev.runs()[-1][1] == "FAILED"
     else:
@@ -731,6 +742,18 @@ def _source_changes(dev: Dev, moment: str, change: Any) -> Iterator[list[str]]:
     assert not pending
 
 
+def _stored(dev: Dev, runs: list[str]) -> list[Any]:
+    """Every row a refused recovery must leave as it was."""
+    return [dev.plane.runs(dev.failed, *runs)] + [
+        dev.plane.sql(f"SELECT to_jsonb(stored)::text FROM {table} AS stored ORDER BY 1")
+        for table in (
+            "core.transactions", "fongniao_raw.raw_orders", "data_plane.canonical_lineage",
+            "data_plane.transaction_authority", "data_plane.quarantined_records",
+            "model_ready.order_run_settlement_approvals",
+        )
+    ]
+
+
 @pytest.mark.parametrize("moment", ["before-the-cli", "before-the-read"])
 @pytest.mark.parametrize("order", ["projected-by-a-cut-off-run", "loaded-earlier"])
 def test_an_order_that_changes_after_the_checks_is_refused_before_any_load(
@@ -747,22 +770,86 @@ def test_an_order_that_changes_after_the_checks_is_refused_before_any_load(
     kept = documents[changed]
     dev._order(9, number=0)  # new and sorted first, so a batch precedes the changed order
 
-    def evidence() -> tuple[Any, ...]:
-        return (dev.plane.clocks(), dev.plane.approvals(), dev.plane.lineage(), dev.plane.runs(*cut),
-                dev.plane.sql("SELECT source_snapshot_id, run_id FROM fongniao_raw.raw_orders ORDER BY 1"))
-
-    before, unchanged = dev.runs(), evidence()
+    before, unchanged = dev.runs(), _stored(dev, cut)
     with _source_changes(dev, moment, lambda: documents.update({changed: kept | {"amount": 1.0}})) as loads:
         code, output = dev.operate("reread", capsys, "4-4", RECOVER_RUN_ID=",".join(cut))
     assert code == 1 and "START step 4 recovery" in output, output
-    assert evidence() == unchanged, output[output.index("SECTION6 diff"):]
-    assert f"1 loaded orders have other content in the source, nothing loaded: ['{changed}']" in output
+    assert _stored(dev, cut) == unchanged, output[output.index("SECTION6 diff"):]
+    assert f"this read would change 1 stored orders, nothing loaded: ['{changed}']" in output
     assert '"order_clocks_changed": {"count": 0' in output and "JUDGED" not in output
     assert loads == []
     assert set(cut) <= dev.plane.unsettled()
     assert dev.runs()[:-1] == before and dev.runs()[-1][1] == "FAILED"
 
     documents[changed] = kept
+    _recover_the_day(dev, capsys, cut)
+
+
+STORED_ORDER = "(SELECT transaction_id FROM core.transactions WHERE source_transaction_id = %s)"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "UPDATE core.transactions SET net_amount = net_amount + 1 WHERE transaction_id = ",
+        "UPDATE core.transactions SET transaction_status = 'voided' WHERE transaction_id = ",
+        "UPDATE data_plane.transaction_authority SET source_kind = 'transaction', authority_rank = 2, "
+        "source_snapshot_id = gen_random_uuid() WHERE transaction_id = ",
+        "UPDATE data_plane.transaction_authority SET source_kind = 'trade', authority_rank = 3, "
+        "source_snapshot_id = gen_random_uuid() WHERE transaction_id = ",
+        "DELETE FROM data_plane.transaction_authority WHERE transaction_id = ",
+    ],
+    ids=["amount", "status", "transaction-authority", "trade-authority", "no-authority"],
+)
+@pytest.mark.parametrize("order", ["projected-by-a-cut-off-run", "loaded-earlier"])
+def test_an_unchanged_source_order_that_would_still_move_a_clock_is_refused_before_any_load(
+    dev: Dev, capsys, order, change
+) -> None:
+    """The source snapshot is the one loaded before; only the stored order differs."""
+    assert dev.operate("reread", capsys, "1-3")[0] == 0
+    cut = _cut_off_day(dev, "RUNNING", "FAILED", "RECONCILIATION_FAILED")
+    [(projected,)] = dev.plane.sql(
+        "SELECT source_id FROM data_plane.canonical_lineage WHERE run_id = %s", cut[-1]
+    )
+    changed = projected if order == "projected-by-a-cut-off-run" else dev.ids[9]
+    dev._order(9, number=0)  # new, so the refused read also had something to load
+    rows = {
+        table: dev.plane.sql(
+            f"SELECT to_jsonb(stored)::text FROM {table} AS stored WHERE transaction_id = {STORED_ORDER}",
+            changed,
+        )[0][0]
+        for table in ("core.transactions", "data_plane.transaction_authority")
+    }
+    dev.plane.sql(change + STORED_ORDER, changed)
+
+    before, unchanged = dev.runs(), _stored(dev, cut)
+    code, output = dev.operate("reread", capsys, "4-4", RECOVER_RUN_ID=",".join(cut))
+    assert code == 1 and "START step 4 recovery" in output, output
+    assert _stored(dev, cut) == unchanged, output[output.index("SECTION6 diff"):]
+    assert f"this read would change 1 stored orders, nothing loaded: ['{changed}']" in output
+    assert '"order_clocks_changed": {"count": 0' in output and "JUDGED" not in output
+    assert set(cut) <= dev.plane.unsettled()
+    assert dev.runs()[:-1] == before and dev.runs()[-1][1] == "FAILED"
+
+    # Put the stored order back: the same list is settled by one more reread.
+    dev.plane.sql(f"DELETE FROM data_plane.transaction_authority WHERE transaction_id = {STORED_ORDER}", changed)
+    dev.plane.sql("DELETE FROM core.transactions WHERE source_transaction_id = %s", changed)
+    for table, row in rows.items():
+        dev.plane.sql(f"INSERT INTO {table} SELECT * FROM jsonb_populate_record(NULL::{table}, %s::jsonb)", row)
+    _recover_the_day(dev, capsys, cut)
+
+
+def test_an_order_that_would_be_quarantined_is_refused_before_any_load(dev: Dev, capsys) -> None:
+    assert dev.operate("reread", capsys, "1-3")[0] == 0
+    cut = _cut_off_day(dev, "FAILED", "RECONCILIATION_FAILED")
+    documents, order = dev.plane.orders.documents, dev._order(9, number=0)
+    documents[order]["state"] = "SIMULATED_UNKNOWN"
+    before, unchanged = dev.runs(), _stored(dev, cut)
+    code, output = dev.operate("reread", capsys, "4-4", RECOVER_RUN_ID=",".join(cut))
+    assert code == 1 and "orders would be quarantined, nothing loaded" in output, output
+    assert _stored(dev, cut) == unchanged
+    assert dev.runs()[:-1] == before and dev.runs()[-1][1] == "FAILED"
+    documents[order]["state"] = "TRADE_SUCCESS"
     _recover_the_day(dev, capsys, cut)
 
 
