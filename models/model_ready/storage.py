@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Protocol, runtime_checkable
@@ -225,6 +225,7 @@ class PostgresModelReadySource:
         )
         relation_exists = bool(exists and exists.get("relation"))
         if not relation_exists:
+            _require_same_contract(spec, contract, self._read_contract(spec))
             return ModelReadyInventory(
                 model_key=spec.key,
                 relation=spec.relation,
@@ -249,6 +250,7 @@ class PostgresModelReadySource:
         columns = tuple(str(row["column_name"]) for row in column_rows)
         missing = tuple(name for name in spec.required_columns if name not in columns)
         if missing:
+            _require_same_contract(spec, contract, self._read_contract(spec))
             return ModelReadyInventory(
                 model_key=spec.key,
                 relation=spec.relation,
@@ -352,9 +354,16 @@ class PostgresModelReadySource:
         )
 
     def _read_contract(self, spec: ModelSpec) -> dict[str, Any] | None:
+        # A fixed snapshot keeps returning the registry row it started with, while
+        # PostgreSQL always expands the view as it is now. That old row version is
+        # stamped (xmax) by the transaction that replaced it; an upsert's own lock
+        # leaves xmax = xmin and is not a replacement. A rolled-back or unfinished
+        # change is stamped too, so this can refuse too much but never too little.
         return self.client.query_one(
             "SELECT view_version, contract_state, training_enabled, blocked_reason, "
-            "installer_sha256 "
+            "installer_sha256, "
+            "current_setting('transaction_isolation') IN ('repeatable read', 'serializable') "
+            "AND xmax::text NOT IN ('0', xmin::text) AS superseded "
             "FROM model_ready.view_contracts WHERE relation_name = ?",
             (spec.relation,),
         )
@@ -366,40 +375,38 @@ class PostgresModelReadySource:
         sql: str,
         params: tuple[Any, ...],
     ) -> dict[str, Any] | None:
-        """Run the statistics statement under a transaction-local time limit.
+        """Count the view's rows, then confirm ``contract``, under one time limit.
 
-        The counts are returned only if ``contract`` still describes the view
-        that produced them.
-
-        Every PostgreSQL client is transactional; only in-memory stand-ins, which
-        have no server-side statement to cancel, take the direct path.
+        A client without ``transaction()`` may still be PostgreSQL: the geography
+        inventory command holds one implicit transaction. Only in-memory stand-ins,
+        which report no ``statement_timeout``, run without the limit.
         """
         client = self.client
-        if not isinstance(client, TransactionalQueryClient):
-            return client.query_one(sql, params)
+        transactional = isinstance(client, TransactionalQueryClient)
         try:
-            with client.transaction():
+            with client.transaction() if transactional else nullcontext():
                 row = client.query_one(
                     "SELECT setting FROM pg_settings WHERE name = 'statement_timeout'"
                 )
-                if row is None:
-                    raise ModelReadyDataError(f"{spec.key}: statement_timeout is unreadable")
-                previous = int(row["setting"])
-                # A stricter limit already set by the caller stays in force.
-                limit = min(previous or self.inventory_timeout_ms, self.inventory_timeout_ms)
-                self._set_statement_timeout(limit)
-                stats = client.query_one(sql, params)
-                # This may be nested in a caller's transaction, where a local
-                # setting would outlive this block. Failures roll it back.
-                self._set_statement_timeout(previous)
-                # The statistics statement locked the view against replacement
-                # until this transaction ends, so an unchanged contract here is
-                # the one whose view was counted.
-                if self._read_contract(spec) != contract:
-                    raise ModelReadyDataError(
-                        f"{spec.key}: MODEL_READY_CONTRACT_CHANGED; {spec.relation} was "
-                        "reinstalled or disabled during its inventory and no counts are known"
+                previous = None if row is None else row.get("setting")
+                if previous is None:
+                    if transactional:
+                        raise ModelReadyDataError(f"{spec.key}: statement_timeout is unreadable")
+                else:
+                    # A stricter limit already set by the caller stays in force.
+                    limit = min(
+                        int(previous) or self.inventory_timeout_ms, self.inventory_timeout_ms
                     )
+                    self._set_statement_timeout(limit)
+                stats = client.query_one(sql, params)
+                # Still limited: this can wait for the registry while the
+                # statistics statement's lock on the view is held.
+                current = self._read_contract(spec)
+                if previous is not None:
+                    # This may be nested in a caller's transaction, where a local
+                    # setting would outlive this block. Failures roll it back.
+                    self._set_statement_timeout(int(previous))
+                _require_same_contract(spec, contract, current)
                 return stats
         except Exception as exc:
             if getattr(exc, "sqlstate", None) != _QUERY_CANCELED:
@@ -730,6 +737,25 @@ def _blocked_inventory(
         temporal_max=None,
         installer_sha256=installer_sha256,
     )
+
+
+def _require_same_contract(
+    spec: ModelSpec,
+    contract: Mapping[str, Any],
+    current: Mapping[str, Any] | None,
+) -> None:
+    """Refuse what was read from the view unless ``contract`` still describes it.
+
+    A view and its registry row are replaced in one commit, so a view read that saw
+    a later installation is always followed by a different registry row, or in a
+    fixed snapshot by a superseded one.
+    """
+    if current != contract or current.get("superseded"):
+        raise ModelReadyDataError(
+            f"{spec.key}: MODEL_READY_CONTRACT_CHANGED; {spec.relation} was reinstalled "
+            "or disabled during its inventory, or since the caller's transaction "
+            "snapshot, and no counts are known"
+        )
 
 
 def _installer_digest(contract: Mapping[str, Any]) -> str | None:

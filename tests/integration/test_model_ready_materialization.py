@@ -14,8 +14,10 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import re
 import sys
-from contextlib import contextmanager
+import threading
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from functools import lru_cache
@@ -1188,6 +1190,10 @@ def test_postgresql_quality_projection_preserves_unknown_through_loader_and_snap
             assert unknown.loadable and unknown.labeled_row_count > 0
             assert unknown.quality_measured_row_count == 0
             assert not unknown.ready
+            # The canonical installer's own upsert does not look like a replacement.
+            with connection.transaction():
+                connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                assert source.inventory(MODEL_SPECS[key]) == unknown
             assert unknown.blocked_reason == "MODEL_READY_QUALITY_UNMEASURED"
         for key, unknown_fields in (
             ("forecastops", ("confidence",)),
@@ -1230,8 +1236,9 @@ def _install_inventory_relation(
     installer_sha256: str | None = "a" * 64,
     quality: str = "NULL",
     empty: bool = False,
+    copies: int = 1,
 ) -> None:
-    """One labeled row behind a view that takes ``sleep_seconds`` to read."""
+    """``copies`` labeled rows behind a view that takes ``sleep_seconds`` to read."""
     values = {
         "view_name": f"'{spec.relation.split('.')[1]}'::text",
         "view_version": f"'{spec.expected_view_version}'::text",
@@ -1252,7 +1259,8 @@ def _install_inventory_relation(
         "blocked_reason text, installer_sha256 text); "
         "TRUNCATE model_ready.view_contracts; "
         f"CREATE OR REPLACE VIEW {spec.relation} AS SELECT {columns} "
-        f"FROM (SELECT pg_sleep({sleep_seconds}) OFFSET 0) AS slow" + (" WHERE FALSE" if empty else "")
+        f"FROM (SELECT pg_sleep({sleep_seconds}) OFFSET 0) AS slow, generate_series(1, {copies})"
+        + (" WHERE FALSE" if empty else "")
     )
     client.execute(
         "INSERT INTO model_ready.view_contracts VALUES (?, ?, 'ACTIVE', TRUE, NULL, ?)",
@@ -1507,6 +1515,249 @@ def test_postgresql_inventory_refuses_counts_from_another_installation(intake_bl
         inventory = source.inventory(spec)
         assert refusals == ["55P03"]
         assert (inventory.installer_sha256, inventory.total_row_count) == ("1" * 64, 1)
+
+
+@contextmanager
+def _inventory_adapter(database: Any, adapter: str) -> Any:
+    """One production QueryClient over its own PostgreSQL connection."""
+    if adapter == "cli":
+        from apps.data_platform.geography_backfill import _QmarkQueryClient
+
+        # The inventory command opens exactly this: no autocommit, no transaction().
+        with database.connect(autocommit=False) as connection:
+            yield _QmarkQueryClient(connection), connection.rollback
+        return
+    from psycopg.conninfo import make_conninfo
+    from psycopg.rows import dict_row
+    from psycopg_pool import ConnectionPool
+
+    from shared.infrastructure.persistence.postgresql import PostgresEngine
+
+    with ConnectionPool(
+        make_conninfo(**{**database.server.admin_params, "dbname": database.dbname}),
+        min_size=1, max_size=1, kwargs={"row_factory": dict_row}, open=True,
+    ) as pool:
+        yield PostgresEngine(
+            "postgresql://isolated@127.0.0.1/isolated",
+            pool=pool, bootstrap=False, validate_schema=False,
+        ), lambda: None
+
+
+def _around_stats(monkeypatch, client: Any, spec: Any, *, before: Any = None, after: Any = None) -> None:
+    """Run another connection's work next to the one statement that counts rows."""
+    query_one = client.query_one
+
+    def interleaved(sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None:
+        counting = f"FROM {spec.relation} " in sql
+        if counting and before:
+            before()
+        row = query_one(sql, params)
+        if counting and after:
+            after()
+        return row
+
+    monkeypatch.setattr(client, "query_one", interleaved)
+
+
+def _reinstall(installer: _PsycopgClient, spec: Any, *, copies: int, digest: str) -> None:
+    """Replace the view body and its registry row together, as the installer does."""
+    body = installer.query_one("SELECT pg_get_viewdef(?::regclass) AS body", (spec.relation,))["body"]
+    replaced = re.sub(r"generate_series\(1, \d+\)", f"generate_series(1, {copies})", body)
+    assert replaced != body
+    with installer.transaction():
+        installer.execute(f"CREATE OR REPLACE VIEW {spec.relation} AS {replaced}")
+        installer.execute(
+            "INSERT INTO model_ready.view_contracts VALUES (?, ?, 'ACTIVE', TRUE, NULL, NULL) "
+            "ON CONFLICT (relation_name) DO UPDATE SET view_version = EXCLUDED.view_version",
+            (spec.relation, spec.expected_view_version),
+        )
+        installer.execute(
+            "UPDATE model_ready.view_contracts SET installer_sha256 = ? WHERE relation_name = ?",
+            (digest, spec.relation),
+        )
+
+
+def _install_first(installer: _PsycopgClient, spec: Any) -> None:
+    _install_inventory_relation(installer, spec, sleep_seconds=0, installer_sha256="1" * 64)
+    installer.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS view_contracts_relation "
+        "ON model_ready.view_contracts (relation_name)"
+    )
+
+
+@pytest.mark.requires_live_env
+@pytest.mark.parametrize("adapter", ("cli", "engine"))
+def test_postgresql_adapters_never_pair_a_digest_with_another_installations_rows(
+    intake_blank_db, monkeypatch, adapter: str
+) -> None:
+    """Same view version, different digest and row count, committed mid-inventory."""
+    spec = MODEL_SPECS["forecastops"]
+    with (
+        intake_blank_db.connect() as other,
+        _inventory_adapter(intake_blank_db, adapter) as (client, rollback),
+    ):
+        installer = _PsycopgClient(other)
+        _install_first(installer, spec)
+        source = PostgresModelReadySource(client)
+        first = source.inventory(spec)
+        assert (first.installer_sha256, first.total_row_count) == ("1" * 64, 1)
+        rollback()
+
+        with monkeypatch.context() as patch:
+            _around_stats(
+                patch, client, spec,
+                before=lambda: _reinstall(installer, spec, copies=3, digest="2" * 64),
+            )
+            with pytest.raises(ModelReadyDataError, match="MODEL_READY_CONTRACT_CHANGED"):
+                source.inventory(spec)
+        rollback()
+        second = source.inventory(spec)
+        assert (second.installer_sha256, second.total_row_count) == ("2" * 64, 3)
+        assert _statement_timeout(client) == "0"
+        rollback()
+
+        # The refusals that describe the view's shape belong to one installation too.
+        installer.execute(f"ALTER VIEW {spec.relation} RENAME COLUMN {spec.label_column} TO renamed")
+        shape = "information_schema.columns"
+        query = client.query
+
+        def reinstalled_before_shape(sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+            if shape in sql:
+                installer.execute(
+                    "UPDATE model_ready.view_contracts SET installer_sha256 = repeat('3', 64)"
+                )
+            return query(sql, params)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(client, "query", reinstalled_before_shape)
+            with pytest.raises(ModelReadyDataError, match="MODEL_READY_CONTRACT_CHANGED"):
+                source.inventory(spec)
+        rollback()
+        missing = source.inventory(spec)
+        assert missing.blocked_reason == "MODEL_READY_COLUMNS_MISSING"
+        assert missing.installer_sha256 == "3" * 64
+
+
+@pytest.mark.requires_live_env
+def test_postgresql_contract_reread_is_bounded_while_the_registry_is_locked(
+    intake_blank_db, monkeypatch
+) -> None:
+    """Waiting for the registry must not hold the view's lock without a limit.
+
+    Only the pooled engine can wait here: its first registry read was its own
+    transaction, whereas the command's still holds that read's lock.
+    """
+    spec = MODEL_SPECS["forecastops"]
+    with (
+        intake_blank_db.connect() as other,
+        intake_blank_db.connect() as third,
+        _inventory_adapter(intake_blank_db, "engine") as (engine, _),
+    ):
+        installer = _PsycopgClient(other)
+        _install_first(installer, spec)
+        installer.execute("SET lock_timeout = '2s'")
+        # Only a reread with no limit of its own ever gets this far.
+        watchdog = threading.Timer(10, lambda: third.execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+            "WHERE datname = current_database() AND wait_event_type = 'Lock'"
+        ))
+
+        def lock_registry() -> None:
+            other.execute("BEGIN")
+            other.execute("LOCK TABLE model_ready.view_contracts IN ACCESS EXCLUSIVE MODE")
+            watchdog.start()
+
+        try:
+            with monkeypatch.context() as patch:
+                _around_stats(patch, engine, spec, after=lock_registry)
+                with pytest.raises(ModelReadyDataError, match="MODEL_READY_INVENTORY_TIMEOUT"):
+                    PostgresModelReadySource(engine, inventory_timeout_ms=500).inventory(spec)
+        finally:
+            watchdog.cancel()
+            other.execute("ROLLBACK")
+
+        # The pooled connection carries no leftover limit, transaction or view lock.
+        assert _statement_timeout(engine) == "0"
+        _reinstall(installer, spec, copies=2, digest="2" * 64)
+        after = PostgresModelReadySource(engine).inventory(spec)
+        assert (after.installer_sha256, after.total_row_count) == ("2" * 64, 2)
+
+
+@pytest.mark.requires_live_env
+def test_postgresql_inventory_command_client_is_bounded(intake_blank_db) -> None:
+    """The command's client has no transaction() but is PostgreSQL all the same."""
+    spec = MODEL_SPECS["forecastops"]
+    with (
+        intake_blank_db.connect() as other,
+        _inventory_adapter(intake_blank_db, "cli") as (client, rollback),
+    ):
+        installer = _PsycopgClient(other)
+        _install_inventory_relation(installer, spec, sleep_seconds=5, installer_sha256="1" * 64)
+        bounded = PostgresModelReadySource(client, inventory_timeout_ms=200)
+        with pytest.raises(ModelReadyDataError, match="MODEL_READY_INVENTORY_TIMEOUT"):
+            bounded.inventory(spec)
+        rollback()
+        assert _statement_timeout(client) == "0"
+        rollback()
+
+        installer.execute("SET lock_timeout = '2s'")
+        _install_inventory_relation(installer, spec, sleep_seconds=0, installer_sha256="2" * 64)
+        inventory = PostgresModelReadySource(client).inventory(spec)
+        assert (inventory.installer_sha256, inventory.total_row_count) == ("2" * 64, 1)
+        # Success leaves the command's own open transaction unlimited again.
+        assert _statement_timeout(client) == "0"
+
+
+@pytest.mark.requires_live_env
+@pytest.mark.parametrize("adapter", ("cli", "engine"))
+@pytest.mark.parametrize("isolation", ("REPEATABLE READ", "SERIALIZABLE", "READ COMMITTED"))
+def test_postgresql_fixed_snapshot_does_not_hide_a_reinstalled_view(
+    intake_blank_db, adapter: str, isolation: str
+) -> None:
+    """A read-only caller's old registry row cannot vouch for the view as it is now."""
+    spec = MODEL_SPECS["forecastops"]
+    with (
+        intake_blank_db.connect() as other,
+        _inventory_adapter(intake_blank_db, adapter) as (client, rollback),
+    ):
+        installer = _PsycopgClient(other)
+        _install_first(installer, spec)
+        source = PostgresModelReadySource(client)
+        execute = client.execute if adapter == "engine" else client._conn.execute
+
+        @contextmanager
+        def reader() -> Any:
+            with client.transaction() if adapter == "engine" else nullcontext():
+                execute(f"SET TRANSACTION ISOLATION LEVEL {isolation}, READ ONLY")
+                client.query_one("SELECT relation_name FROM model_ready.view_contracts")
+                try:
+                    yield
+                finally:
+                    rollback()
+
+        with reader():
+            unchanged = source.inventory(spec)
+            assert (unchanged.installer_sha256, unchanged.total_row_count) == ("1" * 64, 1)
+
+        with reader():
+            _reinstall(installer, spec, copies=3, digest="2" * 64)
+            if isolation == "READ COMMITTED":
+                current = source.inventory(spec)
+                assert (current.installer_sha256, current.total_row_count) == ("2" * 64, 3)
+            else:
+                # The registry still answers with the first digest here, while the
+                # view already counts the second installation's rows.
+                assert client.query_one(
+                    "SELECT installer_sha256 FROM model_ready.view_contracts"
+                ) == {"installer_sha256": "1" * 64}
+                assert client.query_one(f"SELECT count(*) AS n FROM {spec.relation}") == {"n": 3}
+                with pytest.raises(ModelReadyDataError, match="MODEL_READY_CONTRACT_CHANGED"):
+                    source.inventory(spec)
+
+        # A snapshot taken after the reinstallation is complete and current.
+        with reader():
+            current = source.inventory(spec)
+            assert (current.installer_sha256, current.total_row_count) == ("2" * 64, 3)
 
 
 @pytest.mark.parametrize("limit", (0, -1))
