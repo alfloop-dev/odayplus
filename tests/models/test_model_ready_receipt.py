@@ -330,8 +330,11 @@ def _simulated_sitescore_rows(count: int = 200) -> list[dict[str, object]]:
 class _SharedSiteScoreSource:
     """Delegate SiteScore inventory/load to one PostgresModelReadySource."""
 
-    def __init__(self, sitescore_source: PostgresModelReadySource) -> None:
+    def __init__(
+        self, sitescore_source: PostgresModelReadySource, *, observed_at: datetime
+    ) -> None:
         self._sitescore_source = sitescore_source
+        self._observed_at = observed_at
         self._other = _InventorySource()
 
     def inventory(self, spec):
@@ -341,7 +344,8 @@ class _SharedSiteScoreSource:
 
     def load(self, spec, bounds):
         assert spec.key == "sitescore"
-        return self._sitescore_source.load(spec, bounds)
+        # Test-only binding: production load/CLI still uses its execution clock.
+        return replace(self._sitescore_source.load(spec, bounds), as_of_time=self._observed_at)
 
 
 class _TemporalSiteScoreQueryClient:
@@ -361,6 +365,7 @@ class _TemporalSiteScoreQueryClient:
         self.observed_at = observed_at
         self.contract_version = contract_version
         self.installer_sha256 = installer_sha256
+        self.select_calls: list[tuple[str, tuple[object, ...]]] = []
 
     @staticmethod
     def _opened_utc(value: object) -> datetime:
@@ -415,6 +420,16 @@ class _TemporalSiteScoreQueryClient:
     def query(self, sql: str, params: tuple[object, ...] = ()) -> list[dict[str, object]]:
         if "information_schema.columns" in sql:
             return [{"column_name": name} for name in self.columns]
+        # Check the actual production SELECT, not just our own row-filter logic.
+        assert " ".join(sql.split()) == (
+            f"SELECT {', '.join(SITESCORE.required_columns)} "
+            "FROM model_ready.candidate_site_view "
+            "WHERE is_training_eligible = true "
+            "AND realized_90d_net_revenue IS NOT NULL "
+            "AND opened_on >= ? AND opened_on < ? "
+            "ORDER BY opened_on, entity_id LIMIT ?"
+        ), sql
+        self.select_calls.append((sql, params))
         bounds_start, bounds_end, limit = params
         matched = [
             r
@@ -425,6 +440,43 @@ class _TemporalSiteScoreQueryClient:
         ]
         matched.sort(key=lambda r: (r["opened_on"], str(r["entity_id"])))
         return matched[: int(limit)]
+
+
+@pytest.mark.parametrize(
+    ("start_day", "end_day", "max_rows", "expected_indices"),
+    [
+        (1, 20, 1000, range(200)),
+        (1, 19, 1000, range(199)),
+        (2, 20, 1000, range(1, 200)),
+        (2, 20, 7, range(1, 8)),
+    ],
+)
+def test_sitescore_load_select_and_actual_bound_parameters(
+    start_day, end_day, max_rows, expected_indices
+) -> None:
+    rows = _simulated_sitescore_rows(205)
+    # Distinct ineligible / NULL-label rows inside the interval must not load.
+    rows += [
+        dict(rows[10], entity_id="ineligible", is_training_eligible=False),
+        dict(rows[11], entity_id="unlabeled", realized_90d_net_revenue=None),
+    ]
+    observed_at = datetime(2026, 10, 17, tzinfo=UTC)
+    client = _TemporalSiteScoreQueryClient(
+        columns=SITESCORE.required_columns, rows=list(reversed(rows)), observed_at=observed_at
+    )
+    bounds = DataBounds(
+        datetime(2026, 1, start_day, tzinfo=UTC),
+        datetime(2026, 7, end_day, tzinfo=UTC),
+        max_rows,
+    )
+    loaded = PostgresModelReadySource(client).load(SITESCORE, bounds)
+    assert len(client.select_calls) == 1
+    assert client.select_calls[0][1] == (bounds.start, bounds.end, max_rows)
+    assert loaded.bounds == bounds
+    assert [row["entity_id"] for row in loaded.rows] == [
+        f"sim-site-{i:04d}" for i in expected_indices
+    ]
+    assert all(row["label_maturity_time"] <= observed_at for row in loaded.rows)
 
 
 def test_complete_simulated_release_evidence_leaves_sitescore_disabled(
@@ -450,7 +502,11 @@ def test_complete_simulated_release_evidence_leaves_sitescore_disabled(
             observed_at=datetime(2026, 10, 16, tzinfo=UTC),
         )
     )
-    prior_inv = _release(_SharedSiteScoreSource(prior_day_source)).inventory(SITESCORE)
+    prior_inv = _release(
+        _SharedSiteScoreSource(
+            prior_day_source, observed_at=datetime(2026, 10, 16, tzinfo=UTC)
+        )
+    ).inventory(SITESCORE)
     assert (prior_inv["eligible_row_count"], prior_inv["labeled_row_count"]) == (199, 199)
     assert prior_inv["trainable"] is False
 
@@ -459,7 +515,9 @@ def test_complete_simulated_release_evidence_leaves_sitescore_disabled(
         rows=rows,
         observed_at=observed_at,
     )
-    shared_source = _SharedSiteScoreSource(PostgresModelReadySource(client))
+    shared_source = _SharedSiteScoreSource(
+        PostgresModelReadySource(client), observed_at=observed_at
+    )
     receipt = _simulated_receipt(source=shared_source, observed_at=observed_at)
     transport = FakeGcsTransport()
     service = LearningHubService()
@@ -506,6 +564,7 @@ def test_complete_simulated_release_evidence_leaves_sitescore_disabled(
 
     bounds = DataBounds(datetime(2026, 1, 1, tzinfo=UTC), datetime(2026, 7, 20, tzinfo=UTC), 1000)
     name, repository = SITESCORE.model_name, service.repository
+    previous_snapshot = None
     for version in ("sim-1", "sim-2"):
         trained = release.train(
             spec=SITESCORE,
@@ -521,6 +580,19 @@ def test_complete_simulated_release_evidence_leaves_sitescore_disabled(
         assert mv.monitoring_config["data_origin"] == "SIMULATED"
         snap = repository.get_dataset_snapshot(trained.dataset_snapshot_id)
         assert len(snap.records) == 200
+        assert client.select_calls[-1][1] == (bounds.start, bounds.end, bounds.max_rows)
+        if previous_snapshot is not None:
+            assert trained.dataset_snapshot_id == previous_snapshot.dataset_snapshot_id
+            assert snap.records == previous_snapshot.records
+        previous_snapshot = snap
+        for rec, raw in zip(snap.records, rows[:200], strict=True):
+            assert rec.training_as_of_time == observed_at
+            assert rec.feature_snapshot_time == raw["feature_snapshot_time"]
+            assert rec.prediction_origin_time == raw["prediction_origin_time"]
+            assert rec.label_maturity_time == raw["label_maturity_time"] <= observed_at
+            assert rec.features == {key: raw[key] for key in SITESCORE.feature_columns}
+            assert rec.labels == {SITESCORE.label_name: raw[SITESCORE.label_column]}
+            assert raw["source_snapshot_ids"][0] in rec.source_snapshot_ids
         assert {rec.entity_id for rec in snap.records} == {
             f"sim-site-{i:04d}:{(datetime(2026, 1, 1, tzinfo=UTC) + timedelta(days=i)).isoformat()}"
             for i in range(200)
