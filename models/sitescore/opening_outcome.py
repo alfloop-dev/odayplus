@@ -3898,6 +3898,11 @@ def evaluate_sitescore_gate2_receipt_for_report(
         reason_code = "INSUFFICIENT_EXACT_EVIDENCE"
     elif evaluation.gate2_passed and not gate2_passed:
         reason_code = "UNTRUSTED_EVIDENCE"
+    elif gate2_passed and any(item.passed is None for item in items.values() if item.status != "INFO"):
+        # A feasible declaration is not exact evidence for an ambiguous item. Withhold the
+        # report's overall PASS without accusing the receipt of a verdict contradiction.
+        gate2_passed = False
+        reason_code = "INSUFFICIENT_EXACT_EVIDENCE"
     return Gate2ReportEvaluation(
         gate_status="PASSED" if gate2_passed else "REJECTED_GOVERNED_DISABLED",
         declared_gate_status=declared_status,

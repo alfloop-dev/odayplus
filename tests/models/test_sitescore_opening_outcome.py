@@ -6161,9 +6161,13 @@ def test_markdown_report_horizon_coverage_boundary_without_manifest(tmp_path, mo
 
     for manifest in (records, None):
         headers, rows, content = _report(tmp_path, receipt, model_card=card, dataset_manifest=manifest)
-        assert headers["Gate Status"] == receipt["gate_status"], content
-        assert headers["Reason Code"] == result.reason_code, content
+        ambiguous = manifest is None and passed
+        assert headers["Gate Status"] == ("REJECTED_GOVERNED_DISABLED" if ambiguous else receipt["gate_status"]), content
+        assert headers["Reason Code"] == ("INSUFFICIENT_EXACT_EVIDENCE" if ambiguous else result.reason_code), content
         assert "Evidence Verification" not in headers, content
+        if ambiguous:
+            assert headers["Declared Gate Status (Rejected)"] == "PASSED"
+            assert headers["Is Governed Disabled"] == headers["Handback Required"] == "True"
         expected = ("PASS" if passed else "FAIL") if manifest is not None else (
             "UNVERIFIED (ROUNDED_COVERAGE)" if passed else "FAIL"
         )
