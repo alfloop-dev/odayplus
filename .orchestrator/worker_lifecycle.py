@@ -930,6 +930,23 @@ def _owner_run_with_card_in_review(
     )
 
 
+def _quota_exit_fences_itself(
+    config: dict[str, Any], worker: dict[str, Any], observed_task: dict[str, Any] | None
+) -> bool:
+    """Whether the quota branch of this poll takes over a run with live writers.
+
+    An exhausted account must be fenced at once, and its ``pending_fence`` waits
+    for the writers before it seals. A card in review never reaches that branch.
+    """
+    task = worker_workspace.canonical_task_record(config, worker.get("task_id"), observed_task)
+    if str((task or {}).get("status") or "").lower() == "review" or is_structured_successful_worker(worker):
+        return False
+    reason = detect_worker_failure(worker)
+    return bool(reason) and is_terminal_quota_failure_kind(
+        str(classify_worker_failure(config, worker, reason).get("kind") or "")
+    )
+
+
 def _owner_exit_has_live_writers(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -946,6 +963,7 @@ def _owner_exit_has_live_writers(
         str(worker.get("workspace_mode") or "") != "isolated_worktree"
         or not worker_workspace._dead_owner_continuation_eligible(config, worker, task)
         or not worker_writers_are_alive(worker)
+        or (worker.get("status") in OWNER_EXIT_STATUSES and _quota_exit_fences_itself(config, worker, task))
     ):
         return False
     # Writers are also found by checkout, so another live run there is not ours to stop.

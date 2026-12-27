@@ -1634,6 +1634,23 @@ class OwnerReviewHandoffReturnTests(unittest.TestCase):
                 self.assertEqual(len(self._activity("worker_exit_waits_for_writers")), 1)
                 self.assertTrue(self._owner_lease(state)[0], "the seal must match the bytes the owner left")
 
+    def test_quota_exit_is_fenced_at_once_and_still_answers_for_a_late_submission(self) -> None:
+        self._write_board(status="in_progress")
+        writer = self._late_writer()
+        run = self._run(child_pid=writer.pid, exit_code=1, runner_signal=None)
+        state = self._state(run)
+        with mock.patch.object(supervisor, "detect_worker_failure", return_value="ERROR: You've hit your usage limit."):
+            supervisor.poll_workers(self.config, state)
+        self.assertTrue(run["pending_fence"], "an exhausted account must not wait for its writers")
+        self.assertEqual(run["status"], "running")
+
+        self._wait_for_exit(writer)
+        self._write_board(status="review")
+        for _ in range(3):
+            supervisor.poll_workers(self.config, state)
+        self._assert_returned_once(state)
+        self.assertTrue(self._owner_lease(state)[0], "the seal must match the bytes the owner left")
+
     def test_writers_of_another_live_run_are_never_stopped(self) -> None:
         writer = self._late_writer()
         state = self._state(self._run())
