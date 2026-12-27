@@ -665,6 +665,8 @@ WORKER_FAILURE_FALSE_POSITIVE_PATTERNS = (
     re.compile(r"\bcloud\s+run\b.*\bquota\b", re.IGNORECASE),
     re.compile(r"^[+-]\s+.*"),
     re.compile(r"^\s*(?:raise|assert|except|def|return|self\.assert)\b", re.IGNORECASE),
+    # Assertion diagnostics quote expected CLI output, not provider authority.
+    re.compile(r"^AssertionError:\s+expected\b", re.IGNORECASE),
 )
 SEARCH_RESULT_JSON_FIELD_PATTERN = re.compile(
     r"^(?:[^:\s][^:]*:)?\d+[:-]\s*\"[A-Za-z0-9_]+\"\s*:\s*",

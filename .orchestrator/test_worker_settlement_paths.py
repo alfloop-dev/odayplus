@@ -1271,12 +1271,13 @@ class ZeroExitProviderQuotaSettlementTests(unittest.TestCase):
             "generic wording": "Error: quota exceeded in fixture output\nfinished\n",
             "generic prose": "The note says the usage limit has been reached and 429 rate limit was seen.\n",
             "quoted banner": "AssertionError: expected You've hit your session limit banner to be hidden\n",
+            "quoted full banner": "",
         }
         for provider, worker_status, (name, log_text) in itertools.product(
             self.FINALIZE_QUOTA_BANNERS, ("running", "stalled"), logs.items()
         ):
             with self.subTest(provider=provider, worker=worker_status, log=name):
-                if name == "quoted banner":
+                if name == "quoted full banner":
                     log_text = f"AssertionError: expected {self.FINALIZE_QUOTA_BANNERS[provider]} banner to be hidden\n"
                 self._assert_finalize_settles_normally(
                     *self._finalize_run(provider, log_text, worker_status=worker_status), path="boot"
@@ -1318,12 +1319,13 @@ class ZeroExitProviderQuotaSettlementTests(unittest.TestCase):
             "generic wording": "Error: quota exceeded in fixture output\nfinished\n",
             "generic prose": "The note says the usage limit has been reached and 429 rate limit was seen.\n",
             "quoted banner": "AssertionError: expected You've hit your session limit banner to be hidden\n",
+            "quoted full banner": "",
         }
         for provider, worker_status, (name, log_text) in itertools.product(
             self.FINALIZE_QUOTA_BANNERS, ("running", "stalled"), logs.items()
         ):
             with self.subTest(provider=provider, worker=worker_status, log=name):
-                if name == "quoted banner":
+                if name == "quoted full banner":
                     log_text = f"AssertionError: expected {self.FINALIZE_QUOTA_BANNERS[provider]} banner to be hidden\n"
                 self._assert_finalize_settles_normally(
                     *self._finalize_run(provider, log_text, worker_status=worker_status)
