@@ -539,12 +539,14 @@ class BranchDriftTests(unittest.TestCase):
         before = deepcopy(task)
 
         # Direct call omitting pull_request must not treat it as confirmed absent.
-        self.assertEqual(task_reality.task_reality_findings(task, branch_exists=True), [])
+        self.assertEqual(task_reality.task_reality_findings(
+            task, branch_exists=True, **_board_verdict(task),
+        ), [])
         self.assertEqual(task, before)
 
         # reconcile_tasks without "pull_request" key must leave the warning intact.
         self.assertEqual(
-            task_reality.reconcile_tasks([task], probe=lambda _t: {"branch_exists": True}),
+            task_reality.reconcile_tasks([task], probe=lambda t: {"branch_exists": True, **_board_verdict(t)}),
             [],
         )
         self.assertEqual(task, before)
@@ -1125,6 +1127,36 @@ class DriverTests(unittest.TestCase):
         self.assertTrue(
             self.dispatch_engine.task_reality_reconcile_is_due(state, interval_seconds=1.0)
         )
+
+    def test_probe_uses_shared_obligation_and_history_on_the_same_snapshot(self) -> None:
+        config, _ = self._local_repo_config()
+        task = _todo_task(status="in_progress", waiting_for="Ops")
+        task["next"] = task_reality.unrepairable_summary(task["id"], task_reality.task_reality_findings(
+            task, pull_request=None, branch_exists=False,
+        ))
+        status = {"tasks": [task], "blockers": [{
+            "task_id": task["id"], "status": "resolved", "waiting_for": "Human/Ops",
+            "owner": "Orchestrator",
+        }], "handoffs": []}
+        runtime = self.dispatch_engine.runtime_ai_status
+        with mock.patch.object(
+            self.dispatch_engine, "_remote_branch_names", return_value={task["branch"]}
+        ), mock.patch.object(
+            runtime, "task_unresolved_board_obligation_reason",
+            wraps=runtime.task_unresolved_board_obligation_reason,
+        ) as obligation, mock.patch.object(
+            runtime, "waiting_for_is_historical_resolved_pointer",
+            wraps=runtime.waiting_for_is_historical_resolved_pointer,
+        ) as history, mock.patch.object(
+            self.dispatch_engine, "write_activity_log", create=True,
+        ), mock.patch.object(self.dispatch_engine, "commit_canonical_task_transition") as commit:
+            self.assertTrue(self.dispatch_engine.reconcile_task_reality(config, status))
+        obligation.assert_called_once_with(task, state=status)
+        self.assertIs(obligation.call_args.kwargs["state"], status)
+        self.assertTrue(history.called)
+        self.assertTrue(all(call.args[0] is task and call.args[1] is status for call in history.call_args_list))
+        self.assertNotIn("next", task)
+        commit.assert_called_once_with(config, status)
 
     def test_an_unreadable_remote_changes_nothing(self) -> None:
         """Without the branch list every task looks as though its branch had
@@ -2342,7 +2374,7 @@ class DriverTests(unittest.TestCase):
                 self.assertEqual(read_disk_status()["_status_write_revision"], rev_after_clear)
                 self.assertEqual(read_disk_logs(), logs_after_clear)
 
-    def test_corrupted_board_blockers_fail_closed_without_suppressing_independent_alerts(self) -> None:
+    def test_corrupted_board_obligations_fail_closed_without_suppressing_independent_alerts(self) -> None:
         config, _ = self._local_repo_config()
         warn_task = _todo_task(id="T-1", status="in_progress", branch="task/T-1")
         warning = task_reality.unrepairable_summary(
@@ -2351,6 +2383,7 @@ class DriverTests(unittest.TestCase):
         )
         malformed_cases = [
             ("none", None),
+            ("integer", 17),
             ("string", "corrupted"),
             ("dict", {"task_id": "T-1", "status": "resolved"}),
             ("non_dict_item", ["not-a-dict"]),
@@ -2359,14 +2392,23 @@ class DriverTests(unittest.TestCase):
             ("non_string_task_id", [{"task_id": 123, "status": "open"}]),
             ("empty_status", [{"task_id": "T-1", "status": ""}]),
             ("missing_status", [{"task_id": "T-1"}]),
+            ("non_string_status", [{"task_id": "T-1", "status": 17}]),
         ]
-        for label, bad_blockers in malformed_cases:
-            with self.subTest(blockers=label):
+        for board_field, label, bad_entries in (
+            (field, label, entries)
+            for field in ("blockers", "handoffs")
+            for label, entries in malformed_cases + ([
+                ("missing_to", [{"task_id": "T-1", "status": "pending"}]),
+                ("empty_to", [{"task_id": "T-1", "status": "pending", "to": ""}]),
+                ("non_string_to", [{"task_id": "T-1", "status": "pending", "to": 17}]),
+            ] if field == "handoffs" else [])
+        ):
+            with self.subTest(field=board_field, case=label):
                 t_warn = {**warn_task, "next": warning}
                 t_closed = _task(id="T-CLOSED", status="in_progress", branch="task/T-CLOSED", pr_number=99)
                 status = {
                     "tasks": [t_warn, t_closed],
-                    "blockers": deepcopy(bad_blockers),
+                    board_field: deepcopy(bad_entries),
                 }
                 warn_before = deepcopy(t_warn)
 
