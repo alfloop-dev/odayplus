@@ -2,11 +2,15 @@
 from __future__ import annotations
 
 import ast
+import contextlib
+import itertools
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from copy import deepcopy
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -14,6 +18,7 @@ import pytest
 import runtime_state
 import supervisor
 import supervisor_watchdog
+import test_worker_settlement_paths as settlement_paths
 
 
 class LoadRuntimeStateTests(unittest.TestCase):
@@ -853,6 +858,395 @@ class QueueCustodyPersistenceTests(unittest.TestCase):
         }
         runtime_state.save_runtime_state(self.config, state)
         self.assertEqual(self._record()["status"], "started")
+
+
+class HandoffEvidenceRetentionTests(settlement_paths.OwnerReviewHandoffReturnTests):
+    """An unsettled handoff survives reloads, history pressure and other writers.
+
+    The scenario (real checkout, board, seal and lease gate) is the settlement
+    suite's own; its cases are not repeated here. These drive whole supervisor
+    cycles from the state file back to the state file.
+    """
+
+    locals().update(dict.fromkeys(filter(lambda name: name.startswith("test_"), dir(settlement_paths.OwnerReviewHandoffReturnTests))))
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.config["supervisor"] = {"max_worker_history": 200}
+        self.config["schema"].update(
+            status_field="status", artifacts_field="artifacts", next_field="next", last_update_field="last_update"
+        )
+        self.others: list[dict] = []
+
+    # -- fixture ---------------------------------------------------------
+
+    def _write_board(self, **changes) -> None:
+        super()._write_board(**changes)
+        board = json.loads(self.board.read_text(encoding="utf-8"))
+        board["tasks"].extend(getattr(self, "others", []))
+        self.board.write_text(json.dumps(board), encoding="utf-8")
+
+    def _persist(self, state: dict) -> None:
+        """What an earlier process left on disk, events included."""
+        events = [
+            {"event_id": event_id, "task_id": self.TASK_ID, "target_agent": "claude", "provider": "claude",
+             "reason": "owned_in_progress_dispatch", "message": "go", "metadata": {}}
+            for event_id in state["queue"]["events"]
+        ]
+        self.seeded = {event["event_id"] for event in events}
+        (self.root / "event-queue.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+        (self.root / "runtime-state.json").write_text(json.dumps(state), encoding="utf-8")
+
+    def _saved(self) -> dict:
+        return json.loads((self.root / "runtime-state.json").read_text(encoding="utf-8"))
+
+    def _tick(self, *, watch: bool = False, boot: bool = False, after_load=None) -> dict:
+        """One real cycle; only provider launches and unrelated stages are stubbed."""
+        self.config["events"] = {"enqueue_runtime_events": watch}
+        stubs = {
+            "write_supervisor_pid": None,
+            "continue_or_skip_empty": None,
+            "sync_coordination_files": False,
+            "auto_materialize_discussion_planning": False,
+            "discussion_planning_is_active": False,
+            "reconcile_capacity_controller": False,
+            "check_control_plane": False,
+            "consume_human_continuation_approvals": False,
+            "process_queue": False,
+            "sync_github_bus": False,
+            "check_branch_drift": False,
+            "prune_orphan_worktrees": False,
+            "maintain_worker_scratch": False,
+            "maybe_auto_commit_archive": False,
+            "refresh_dashboard_runtime_artifacts": None,
+            "log_runtime_summary": None,
+            "runtime_provenance": {"code_sha": "fixture", "config_digest": "fixture"},
+            "loaded_runtime_provenance": {"code_sha": "fixture", "config_digest": "fixture"},
+            "resolve_task_progress_head": self.head,
+            "scan_live_worker_pids_by_agent": {},
+            "agent_auto_dispatch_block_reason": None,
+        }
+        hooks = [after_load] if after_load else []
+
+        def planning_state():
+            # run_once asks for this between its first load and its first save.
+            if hooks:
+                hooks.pop()()
+
+        with contextlib.ExitStack() as stack:
+            for name, value in stubs.items():
+                stack.enter_context(mock.patch.object(supervisor, name, return_value=value))
+            stack.enter_context(mock.patch.object(supervisor, "load_discussion_planning_state", side_effect=planning_state))
+            stack.enter_context(mock.patch.object(supervisor, "_BOOT_RECONCILED", not boot))
+            stack.enter_context(
+                mock.patch.object(supervisor.release_lease_integration, "process_release_lease_issuance", return_value=False)
+            )
+            # Asks this repository, not the fixture's, about a commit it never had.
+            stack.enter_context(mock.patch.object(supervisor.runtime_ai_status, "is_approved_head_satisfied", return_value=True))
+            supervisor.run_once(self.config, watch=watch, once=True)
+        self.assertEqual(hooks, [])
+        saved = self._saved()
+        self.assertNotIn("_read_base", saved)
+        return saved
+
+    def _dispatched(self) -> list[tuple[str, str]]:
+        """Owner dispatches these cycles queued themselves, without the events the fixture seeded."""
+        events = runtime_state.load_event_queue(self.config)
+        return [
+            (event["target_agent"], event["reason"])
+            for event in events
+            if event["reason"] == "owned_in_progress_dispatch" and event["event_id"] not in self.seeded
+        ]
+
+    def _live_process(self) -> int:
+        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], cwd=self.root)
+        self.addCleanup(lambda: (process.kill(), process.wait()))
+        return process.pid
+
+    def _live_runs(self, state: dict, count: int) -> set[str]:
+        """Really running workers of other cards, which alone exceed the history budget."""
+        for index in range(count):
+            run_id, event_id, task_id = f"live-{index}", f"evt-live-{index}", f"T-LIVE-{index}"
+            self.others.append({"id": task_id, "title": task_id, "status": "in_progress", "owner": "Codex", "reviewer": "Claude"})
+            state["workers"][run_id] = {
+                "run_id": run_id, "status": "running", "task_id": task_id, "provider": "codex",
+                "agent_id": "codex", "logical_agent_id": "codex", "queue_event_id": event_id, "pid": self._live_process(),
+                "started_at": self._ago(60), "last_event_at": self._ago(30), "last_heartbeat_at": self._ago(0),
+                "request_snapshot": {"reason": "owned_in_progress_dispatch", "metadata": {"task": self.others[-1]}},
+            }
+            state["queue"]["events"][event_id] = {"status": "started", "run_id": run_id, "lease_owner": run_id}
+        self._write_board()
+        return {f"live-{index}" for index in range(count)}
+
+    def _responsibility(self) -> dict:
+        """The card without what an ordinary dispatch pass may annotate."""
+        return {key: value for key, value in self._card().items() if key not in {"next", "last_update", "priority"}}
+
+    def _assert_never_returned(self, before: dict) -> None:
+        self.assertEqual(self._responsibility(), before)
+        self.assertEqual(self._activity("worker_handoff_seal_rejected"), [])
+        self.assertEqual(self._dispatched(), [])
+
+    # -- returned once ---------------------------------------------------
+
+    def test_sealed_review_comes_back_once_however_the_state_is_reloaded(self) -> None:
+        for name, watch, event_pruned, boot in (
+            ("ordinary", False, False, False),
+            ("event watch", True, False, False),
+            ("event cleared", False, True, False),
+            ("event watch, event cleared, restarted", True, True, True),
+        ):
+            with self.subTest(name):
+                self.setUp()
+                state, _run = self._superseded_by_an_older_poll()
+                if event_pruned:
+                    del state["queue"]["events"]["evt-1"]
+                self._persist(state)
+                self._assert_returned_once(self._tick(watch=watch, boot=boot))
+                returned = self._responsibility()
+                for later_boot in (False, True):
+                    saved = self._tick(watch=watch, boot=later_boot)
+                self._assert_returned_once(saved)
+                self.assertEqual(self._responsibility(), returned)
+
+                # Coming back is not a dispatch: the Supervisor still has to answer the receipt.
+                self.assertEqual(self._dispatched(), [])
+                answered = json.loads(self.board.read_text(encoding="utf-8"))
+                answered["tasks"][0]["supervisor_retry"] = "run-1"
+                self.board.write_text(json.dumps(answered), encoding="utf-8")
+                self._tick(watch=watch)
+                self.assertEqual(self._dispatched(), [("claude", "owned_in_progress_dispatch")])
+                self.assertTrue(self._owner_lease(self._saved())[0])
+
+    def test_owner_found_dead_after_its_event_was_cleared_is_reaped_and_returned_once(self) -> None:
+        self._leave_unsubmitted_work()
+        state = self._state(self._run())
+        del state["queue"]["events"]["evt-1"]
+        self._persist(state)
+        for _ in range(3):
+            saved = self._tick()
+        self._assert_returned_once(saved)
+        self.assertEqual(len(self._activity("worker_reaped")), 1)
+
+    def test_live_runs_filling_the_history_cost_neither_the_author_nor_its_outcome(self) -> None:
+        for name, watch in itertools.product(("already superseded", "found dead in this cycle"), (False, True)):
+            with self.subTest(name, watch=watch):
+                self.setUp()
+                if name == "already superseded":
+                    state, _run = self._superseded_by_an_older_poll()
+                else:
+                    self._leave_unsubmitted_work()
+                    state = self._state(self._run())
+                live = self._live_runs(state, 3)
+                self.config["supervisor"]["max_worker_history"] = 2
+                self._persist(state)
+                for _ in range(2):
+                    saved = self._tick(watch=watch)
+                self.assertEqual(self._card()["status"], "in_progress")
+                self.assertEqual(len(self._activity("worker_handoff_seal_rejected")), 1)
+                self.assertEqual(len(self._activity("worker_handoff_rejected")), 1)
+                streak = saved["provider_guardrails"]["task_failure_streaks"][f"{self.TASK_ID}:claude"]
+                self.assertEqual((streak["failure_id"], streak["count"]), ("run-1", 1))
+                self.assertEqual(self._dispatched(), [])
+                # Every live run stays; the judged author is ordinary history again.
+                self.assertEqual(set(saved["workers"]), live)
+                self.assertEqual({run["status"] for run in saved["workers"].values()}, {"running"})
+
+    # -- kept in review --------------------------------------------------
+
+    def test_an_outdated_author_is_not_taken_for_the_newest_one(self) -> None:
+        """The newer run carries no ``last_event_at``, so history sorted it out first."""
+        later = {"queue_event_id": "evt-2", "exit_code": 1}
+        cases = {
+            "newer": {**later, "status": "failed", "started_at": self._ago(5)},
+            "start not recorded": {**later, "status": "failed", "started_at": None},
+            "parked with neither event nor approval": {**later, "status": "waiting_approval", "started_at": self._ago(5)},
+        }
+        for name, fields in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                state, run = self._superseded_by_an_older_poll()
+                run["last_event_at"] = self._ago(1)
+                state["workers"]["run-2"] = self._run(run_id="run-2", **fields)
+                state["workers"].update(
+                    {f"old-{n}": {"run_id": f"old-{n}", "task_id": "T-OLD", "status": "completed", "last_event_at": self._ago(0)} for n in range(4)}
+                )
+                self.config["supervisor"]["max_worker_history"] = 1
+                self._persist(state)
+                before = self._responsibility()
+                for watch in (False, True, True):
+                    saved = self._tick(watch=watch)
+                    self._assert_never_returned(before)
+                self.assertEqual(saved["workers"]["run-1"]["handoff_return_refusal"], "newer_owner_run")
+                self.assertEqual(set(saved["workers"]), {"run-1", "run-2"})
+                self.assertNotIn(saved["workers"]["run-2"]["status"], runtime_state.ACTIVE_WORKER_STATUSES)
+                self.assertFalse(self._reviewer_lease(saved)[0])
+
+    def _assert_none_returns_the_card(self, cases: dict) -> None:
+        sealed, _run = self._superseded_by_an_older_poll()
+        for name, change in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                self._leave_unsubmitted_work()
+                state = deepcopy(sealed)
+                change(state)
+                self._persist(state)
+                before = self._responsibility()
+                for watch in (False, True):
+                    self._tick(watch=watch)
+                    self._assert_never_returned(before)
+
+    def test_a_card_that_moved_on_is_not_returned(self) -> None:
+        self._assert_none_returns_the_card({
+            "reassigned": lambda state: self._write_board(owner="Codex", reviewer="Claude"),
+            "held for a human": lambda state: self._write_board(waiting_for="Human/Ops"),
+            "not dispatchable": lambda state: self._write_board(non_dispatchable=True),
+            "approved": lambda state: self._write_board(status="review_approved", approved_head=self.head),
+            "submitted again since": lambda state: self._write_board(
+                review_submission={**self.task["review_submission"], "verified_at": self._ago(-60)}
+            ),
+        })
+
+    def test_missing_or_contradicted_evidence_does_not_return_the_card(self) -> None:
+        def review_waiting(state: dict) -> None:
+            state["workers"]["run-2"] = {
+                "run_id": "run-2", "task_id": self.TASK_ID, "agent_id": "codex", "provider": "codex",
+                "queue_event_id": "evt-2", "last_heartbeat_at": self._ago(0),
+                "status": "waiting_approval", "pid": self._live_process(),
+            }
+            self._approvals([{"approval_id": "ap-1", "worker_run_id": "run-2"}])
+
+        self._assert_none_returns_the_card({
+            "file changed": lambda state: (self.tree / "new_case.py").write_text("someone else\n", encoding="utf-8"),
+            "review in flight": review_waiting,
+            "author missing": lambda state: state["workers"].clear(),
+            "block missing": lambda state: state["worker_worktrees"]["handoff_blocks"].clear(),
+            "block of another run": lambda state: self._block(state).update(source_run_id="run-0"),
+        })
+
+    # -- other writers ---------------------------------------------------
+
+    def _other_writer(self, change):
+        def write() -> None:
+            state = runtime_state.load_runtime_state(self.config)
+            change(state["worker_worktrees"]["handoff_blocks"])
+            runtime_state.save_runtime_state(self.config, state)
+
+        return write
+
+    def test_a_block_replaced_or_cleared_after_the_load_is_not_written_back(self) -> None:
+        state, _run = self._superseded_by_an_older_poll()
+        replaced = {**self._block(state), "source_run_id": "run-9", "sealed_at": self._ago(0), "dirt_fingerprint": "9" * 64}
+        for (name, change, expected), watch in itertools.product(
+            (
+                ("replaced", lambda blocks: blocks.update({self.TASK_ID: replaced}), {self.TASK_ID: replaced}),
+                ("cleared", lambda blocks: blocks.clear(), {}),
+            ),
+            (False, True),
+        ):
+            with self.subTest(name, watch=watch):
+                self.setUp()
+                self._leave_unsubmitted_work()
+                self._persist(state)
+                before = self._responsibility()
+                self._tick(watch=watch, after_load=self._other_writer(change))
+                saved = self._tick(watch=watch)
+                self.assertEqual(saved["worker_worktrees"]["handoff_blocks"], expected)
+                self._assert_never_returned(before)
+                self.assertFalse(self._reviewer_lease(saved)[0])
+
+    def test_watchdog_enters_safe_mode_without_restoring_a_block(self) -> None:
+        state, _run = self._superseded_by_an_older_poll()
+        self._persist(state)
+        snapshot, error = supervisor_watchdog.load_runtime_state_file(self.config)
+        self.assertIsNone(error)
+        self._other_writer(lambda blocks: blocks.clear())()
+        ordinary = runtime_state.load_runtime_state(self.config)
+        supervisor_watchdog.enter_watchdog_safe_mode(
+            self.config, snapshot, datetime.now(UTC), {"safe_mode_seconds": 600}, "fixture"
+        )
+        entered = self._saved()
+        self.assertEqual(entered["worker_worktrees"]["handoff_blocks"], {})
+        self.assertGreater(entered["watchdog"]["safe_mode_until"], self._ago(0))
+        # And an ordinary writer still has no say in the safe mode.
+        runtime_state.save_runtime_state(self.config, ordinary)
+        for name in runtime_state.SAFE_MODE_FIELDS:
+            self.assertEqual(self._saved()["watchdog"][name], entered["watchdog"][name])
+
+    def test_safe_mode_returns_the_card_but_dispatches_nothing(self) -> None:
+        state, _run = self._superseded_by_an_older_poll()
+        until = (datetime.now(UTC) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        state["watchdog"] = {"safe_mode_until": until, "safe_mode_reason": "fixture"}
+        self._write_board(supervisor_retry="run-1")
+        self._persist(state)
+        for _ in range(2):
+            saved = self._tick()
+        self._assert_returned_once(saved)
+        self.assertEqual((saved["watchdog"]["safe_mode_until"], self._dispatched()), (until, []))
+
+    def test_block_merge_counts_only_what_each_writer_changed(self) -> None:
+        old, new, newer = ({"source_run_id": str(n), "sealed_at": f"2026-12-27T0{n}:00:00Z"} for n in (1, 2, 3))
+        undated = {"source_run_id": "x"}
+        for name, base, disk, mem, expected in (
+            ("untouched", old, old, old, old),
+            ("replaced elsewhere", old, new, old, new),
+            ("cleared elsewhere", old, None, old, None),
+            ("sealed elsewhere", None, new, None, new),
+            ("replaced here", old, old, new, new),
+            ("cleared here", old, old, None, None),
+            ("sealed here", None, None, new, new),
+            ("both sealed, here later", old, new, newer, newer),
+            ("both sealed, elsewhere later", old, newer, new, newer),
+            ("both sealed, order unproven", old, new, undated, new),
+            ("cleared here, sealed elsewhere", old, new, None, new),
+            ("sealed here, cleared elsewhere", old, None, new, new),
+        ):
+            with self.subTest(name):
+                blocks = [{"T": block} if block else {} for block in (base, disk, mem)]
+                self.assertEqual(runtime_state._merge_handoff_blocks(*blocks).get("T"), expected)
+
+    # -- bounded ---------------------------------------------------------
+
+    def test_retention_is_bounded_and_ends_with_the_handoff(self) -> None:
+        state, run = self._superseded_by_an_older_poll()
+        for n in range(40):
+            state["workers"][f"later-{n:02}"] = self._run(
+                run_id=f"later-{n:02}", status="failed", queue_event_id=f"evt-l{n}", started_at=self._ago(500 - n)
+            )
+            state["workers"][f"older-{n:02}"] = self._run(
+                run_id=f"older-{n:02}", status="failed", queue_event_id=f"evt-o{n}", started_at=self._ago(9000 + n),
+                last_event_at=self._ago(1),
+            )
+        self.config["supervisor"]["max_worker_history"] = 1
+
+        def kept(**changes) -> set[str]:
+            self._persist(state)
+            self._write_board(**changes)
+            loaded = runtime_state.load_runtime_state(self.config)
+            runtime_state.save_runtime_state(self.config, loaded)
+            return set(self._saved()["workers"])
+
+        self.assertEqual(kept(), {"run-1", "later-39"})
+        for name, settle in (
+            ("returned", lambda: run.update(progress_outcome="handoff_seal_rejected")),
+            ("left behind", lambda: run.update(handoff_return_refusal="seal_mismatch:dirt_changed")),
+        ):
+            with self.subTest(name):
+                settle()
+                self.assertEqual(len(kept()), 1)
+                self.assertNotIn("run-1", self._saved()["workers"])
+                run.pop("progress_outcome", None)
+                run.pop("handoff_return_refusal", None)
+        with self.subTest("card done"):
+            self.assertNotIn("run-1", kept(status="done"))
+        with self.subTest("card archived"):
+            self.assertNotIn("run-1", kept(id="T-OTHER"))
+        with self.subTest("board unreadable"):
+            self._persist(state)
+            self.board.unlink()
+            loaded = runtime_state.load_runtime_state(self.config)
+            runtime_state.save_runtime_state(self.config, loaded)
+            self.assertEqual(set(self._saved()["workers"]), {"run-1", "later-39"})
 
 
 class TopLevelStateKeyPersistenceTests(unittest.TestCase):

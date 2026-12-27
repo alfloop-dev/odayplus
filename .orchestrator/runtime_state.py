@@ -18,14 +18,16 @@ from common import (
     config_path,
     load_json,
     load_jsonl,
+    load_status,
     new_runtime_id,
     normalize_agent_id,
     parse_iso_timestamp,
+    pid_is_alive,
     summarize_failure_reason,
     utc_now,
     write_json,
 )
-from dispatch_policy import ready_dispatch_settings
+from dispatch_policy import REASON_OWNED_IN_PROGRESS, REASON_OWNED_READY, ready_dispatch_settings
 
 
 def default_state() -> dict[str, Any]:
@@ -129,6 +131,24 @@ RETIRED_STATE_KEYS: frozenset[str] = frozenset(
     }
 )
 
+# What a writer read, carried in its own copy of the state and never persisted.
+# Without it a merge cannot tell "I changed this" from "this changed since I
+# read it", nor "I dropped this run" from "someone else created it".
+READ_BASE_KEY = "_read_base"
+
+
+def _remember_read_base(state: dict[str, Any], evidence: set[str]) -> None:
+    state[READ_BASE_KEY] = {
+        "handoff_blocks": deepcopy(state["worker_worktrees"]["handoff_blocks"]),
+        # The runs that had no final outcome yet when they were read.
+        "open_workers": [
+            run_id
+            for run_id, worker in state["workers"].items()
+            if run_id in evidence
+            or (isinstance(worker, dict) and worker.get("status") in ACTIVE_WORKER_STATUSES)
+        ],
+    }
+
 
 def _nonnegative_cursor_revision(value: Any) -> int:
     if isinstance(value, bool):
@@ -154,7 +174,7 @@ def migrate_state(raw: dict[str, Any] | None) -> dict[str, Any]:
     # times over 23h without a single alarm (2026-08-07 -> 2026-08-08).
     # Retiring a key is now a deliberate edit to RETIRED_STATE_KEYS, not the
     # default outcome of forgetting one.
-    state.update({k: v for k, v in raw.items() if k not in RETIRED_STATE_KEYS})
+    state.update({k: v for k, v in raw.items() if k not in RETIRED_STATE_KEYS and k != READ_BASE_KEY})
     state.setdefault("tasks", {})
     recent_terminal_tasks = state.get("recent_terminal_tasks")
     state["recent_terminal_tasks"] = recent_terminal_tasks if isinstance(recent_terminal_tasks, list) else []
@@ -517,8 +537,106 @@ def _pending_approval_run_ids(config: dict[str, Any]) -> set[str]:
         return set()
 
 
+def _proven_time(value: Any) -> datetime | None:
+    """A recorded instant that can be ordered against others, or None."""
+    moment = parse_iso_timestamp(value)
+    return moment if moment is not None and moment.tzinfo is not None else None
+
+
+def handoff_evidence_run_ids(
+    state: dict[str, Any],
+    *,
+    open_task_ids: set[str] | None = None,
+    pending_approval_runs: set[str] | None = None,
+) -> set[str]:
+    """The runs an unsettled handoff block still has to be judged by.
+
+    ``poll_workers`` returns a submitted card to its owner on the word of the run
+    that recorded the block, unless another run on that card speaks against it.
+    History may drop neither: without the author the card is never returned, and
+    without its successor an outdated author looks like the newest one.
+
+    Kept are the author, every run on the card that has a live process or a
+    pending approval, and per dispatch lane the one owner run that is hardest to
+    prove older than the author. A single such run already holds the card, so
+    what is kept stays bounded however often the card was dispatched. Nothing is
+    kept once the author's seal was judged or its card has left the open board.
+    """
+    workers = state.get("workers") or {}
+    blocks = (state.get("worker_worktrees") or {}).get("handoff_blocks") or {}
+    evidence: set[str] = set()
+    for task_id, block in blocks.items():
+        author_id = block.get("source_run_id")
+        author = workers.get(author_id)
+        if (
+            not isinstance(author, dict)
+            or str(author.get("task_id") or "") != task_id
+            or author.get("progress_outcome") == "handoff_seal_rejected"
+            or str(author.get("handoff_return_refusal") or "").startswith("seal_mismatch:")
+            or (open_task_ids is not None and task_id not in open_task_ids)
+        ):
+            continue
+        evidence.add(author_id)
+        author_started = _proven_time(author.get("started_at"))
+        successors: dict[tuple[str, ...], tuple[bool, float, str]] = {}
+        for run_id, run in workers.items():
+            if run_id == author_id or not isinstance(run, dict) or str(run.get("task_id") or "") != task_id:
+                continue
+            pids = [run.get("pid"), run.get("child_pid"), *(run.get("tracked_writer_pids") or [])]
+            if run_id in (pending_approval_runs or ()) or any(pid_is_alive(pid) for pid in pids):
+                evidence.add(run_id)
+                continue
+            request = run.get("request_snapshot")
+            reason = str((request if isinstance(request, dict) else run).get("reason") or "").strip()
+            if reason not in {REASON_OWNED_READY, REASON_OWNED_IN_PROGRESS}:
+                continue
+            started = _proven_time(run.get("started_at"))
+            if author_started is not None and started is not None and started < author_started:
+                continue
+            lane = tuple(
+                normalize_agent_id(str(run.get(name) or ""))
+                for name in ("logical_agent_id", "agent_id", "provider")
+            )
+            # A run without a proven start holds against any author, so it outranks.
+            rank = (started is None, started.timestamp() if started else 0.0, run_id)
+            successors[lane] = max(successors.get(lane, rank), rank)
+        evidence.update(run_id for _, _, run_id in successors.values())
+    return evidence
+
+
+def _open_task_ids(config: dict[str, Any]) -> set[str] | None:
+    """The cards that can still come back to an owner, or None when that is unknown."""
+    if not (config.get("paths") or {}).get("status_file"):
+        return None
+    schema = config.get("schema") or {}
+    try:
+        tasks = load_status(config).get(schema.get("tasks_path", "tasks"))
+    except (AttributeError, OSError, ValueError):
+        return None
+    if not isinstance(tasks, list):
+        return None
+    return {
+        str(task.get(schema.get("task_id_field", "id")) or "")
+        for task in tasks
+        if isinstance(task, dict) and str(task.get("status") or "").lower() != "done"
+    }
+
+
+def _current_handoff_evidence(
+    config: dict[str, Any], state: dict[str, Any], pending_approval_runs: set[str]
+) -> set[str]:
+    if not handoff_evidence_run_ids(state):
+        return set()  # The usual case: do not read the board for nothing.
+    return handoff_evidence_run_ids(
+        state, open_task_ids=_open_task_ids(config), pending_approval_runs=pending_approval_runs
+    )
+
+
 def prune_orphaned_active_workers(
-    state: dict[str, Any], *, pending_approval_runs: set[str] | None = None
+    state: dict[str, Any],
+    *,
+    pending_approval_runs: set[str] | None = None,
+    evidence: set[str] | None = None,
 ) -> None:
     """Remove active-looking records whose durable coordination anchors are gone.
 
@@ -528,7 +646,11 @@ def prune_orphaned_active_workers(
     approval workers, its approval item) no longer exists.  Without this
     second pass a stale disk snapshot can resurrect a record the singleton
     supervisor already reaped.
+
+    An orphan that an unsettled handoff is judged by is closed instead: it takes
+    no capacity any more, but it still says who worked on the card last.
     """
+    evidence = handoff_evidence_run_ids(state) if evidence is None else evidence
     valid_pending_event_ids = set(state.setdefault("queue", {}).setdefault("events", {}))
     workers = state.setdefault("workers", {})
     pending_approval_runs = pending_approval_runs or set()
@@ -541,7 +663,7 @@ def prune_orphaned_active_workers(
         and worker.get("queue_event_id") not in valid_pending_event_ids
     ]
     for run_id in stale_manual_workers:
-        workers.pop(run_id, None)
+        _drop_orphan(workers, run_id, evidence)
 
     # Approval-gated workers without a surviving queue event or pending
     # approval are likewise stale runtime leftovers.
@@ -554,13 +676,24 @@ def prune_orphaned_active_workers(
         and str(run_id) not in pending_approval_runs
     ]
     for run_id in stale_approval_workers:
+        _drop_orphan(workers, run_id, evidence)
+
+
+def _drop_orphan(workers: dict[str, Any], run_id: str, evidence: set[str]) -> None:
+    if run_id in evidence:
+        workers[run_id]["status"] = "superseded"
+    else:
         workers.pop(run_id, None)
 
 
-
-
-def prune_worker_records(state: dict[str, Any], tasks_by_id: dict[str, str] | None = None) -> None:
+def prune_worker_records(
+    state: dict[str, Any],
+    tasks_by_id: dict[str, str] | None = None,
+    *,
+    evidence: set[str] | None = None,
+) -> None:
     tasks_by_id = tasks_by_id or {}
+    evidence = handoff_evidence_run_ids(state) if evidence is None else evidence
     queue_events = state.setdefault("queue", {}).setdefault("events", {})
     workers = state.setdefault("workers", {})
     keep: dict[str, Any] = {}
@@ -571,7 +704,7 @@ def prune_worker_records(state: dict[str, Any], tasks_by_id: dict[str, str] | No
         task_id = str(worker.get("task_id") or "")
         event_id = worker.get("queue_event_id")
         task_status = str(tasks_by_id.get(task_id) or "")
-        if worker.get("pending_fence"):
+        if worker.get("pending_fence") or run_id in evidence:
             keep[run_id] = worker
             continue
         if status in ACTIVE_WORKER_STATUSES:
@@ -607,16 +740,17 @@ def load_runtime_state(config: dict[str, Any]) -> dict[str, Any]:
     queued_events = load_jsonl(config_path(config, "event_queue"))
     _rebuild_queue_records(state, queued_events)
 
-    prune_orphaned_active_workers(
-        state,
-        pending_approval_runs=_pending_approval_run_ids(config),
-    )
-
-    prune_worker_records(state)
+    pending_approval_runs = _pending_approval_run_ids(config)
+    evidence = _current_handoff_evidence(config, state, pending_approval_runs)
+    prune_orphaned_active_workers(state, pending_approval_runs=pending_approval_runs, evidence=evidence)
+    prune_worker_records(state, evidence=evidence)
+    _remember_read_base(state, evidence)
     return state
 
 
-def compact_worker_history(state: dict[str, Any], max_entries: int) -> None:
+def compact_worker_history(
+    state: dict[str, Any], max_entries: int, *, evidence: set[str] | None = None
+) -> None:
     """Bound durable worker history after all concurrent state is merged.
 
     Compaction before ``save_runtime_state`` is not sufficient: the locked
@@ -634,19 +768,25 @@ def compact_worker_history(state: dict[str, Any], max_entries: int) -> None:
     if len(workers) <= limit:
         return
 
+    protected = set(handoff_evidence_run_ids(state) if evidence is None else evidence)
+    # What this writer has settled since it read a run is not on disk yet.
+    # Dropping the run before that is saved would lose how it ended.
+    protected.update((state.get(READ_BASE_KEY) or {}).get("open_workers") or ())
+
     active: dict[str, Any] = {}
     terminal: list[tuple[str, dict[str, Any]]] = []
     for run_id, worker in workers.items():
         if not isinstance(worker, dict):
             continue
         status = str(worker.get("status") or "").lower()
-        if status in ACTIVE_WORKER_STATUSES or worker.get("pending_fence"):
+        if status in ACTIVE_WORKER_STATUSES or worker.get("pending_fence") or run_id in protected:
             active[run_id] = worker
         else:
             terminal.append((run_id, worker))
 
-    # Active runs are never discarded merely to satisfy a history limit.  If
-    # they consume the whole budget, terminal history is temporarily empty.
+    # Active runs and the evidence of an unsettled handoff are never discarded
+    # merely to satisfy a history limit.  If they consume the whole budget,
+    # settled history is temporarily empty.
     terminal_budget = max(0, limit - len(active))
     terminal.sort(
         key=lambda item: (
@@ -1145,6 +1285,32 @@ def _merge_account_pool_runtime(
     return merged_pools
 
 
+def _merge_handoff_blocks(
+    base: dict[str, Any], disk: dict[str, Any], mem: dict[str, Any]
+) -> dict[str, Any]:
+    """Merge per card against what this writer read: only a real change counts.
+
+    A writer that did not touch a block has nothing to say about it, so its save
+    neither restores one that was replaced or cleared since nor drops a new one.
+    """
+    merged: dict[str, Any] = {}
+    for task_id in {**disk, **mem}:
+        read, theirs, ours = base.get(task_id), disk.get(task_id), mem.get(task_id)
+        if ours == read:
+            block = theirs
+        elif theirs == read:
+            block = ours
+        elif ours and theirs:
+            our_time, their_time = _proven_time(ours.get("sealed_at")), _proven_time(theirs.get("sealed_at"))
+            block = ours if our_time and their_time and our_time > their_time else theirs
+        else:
+            # One side cleared the old block, the other sealed new work.
+            block = theirs or ours
+        if block:
+            merged[task_id] = deepcopy(block)
+    return merged
+
+
 SAFE_MODE_FIELDS = ("safe_mode_until", "safe_mode_reason", "safe_mode_started_at", "safe_mode_start_id")
 
 
@@ -1181,6 +1347,16 @@ def merge_runtime_states(
     if not enters_safe_mode:
         merged["watchdog"].update({name: disk_state["watchdog"].get(name) for name in SAFE_MODE_FIELDS})
 
+    read_base = in_mem_state.get(READ_BASE_KEY) or {}
+    mem_blocks = merged["worker_worktrees"]["handoff_blocks"]
+    merged["worker_worktrees"]["handoff_blocks"] = _merge_handoff_blocks(
+        # The watchdog saves an unmarked snapshot and never touches a block.
+        mem_blocks if enters_safe_mode else read_base.get("handoff_blocks") or {},
+        disk_state["worker_worktrees"]["handoff_blocks"],
+        mem_blocks,
+    )
+
+    read_as_open = set(read_base.get("open_workers") or ())
     disk_workers = disk_state.get("workers", {})
     if isinstance(disk_workers, dict):
         in_mem_workers = merged.setdefault("workers", {})
@@ -1192,6 +1368,10 @@ def merge_runtime_states(
                 # run after this writer loaded state. Preserve the whole record;
                 # normal pruning owns history retention.
                 in_mem_workers[run_id] = deepcopy(disk_worker)
+                if run_id in read_as_open and disk_worker.get("status") in ACTIVE_WORKER_STATUSES:
+                    # This writer read it as well and reaped it. It is history
+                    # now; restored as active it would be reaped on every loop.
+                    in_mem_workers[run_id]["status"] = "superseded"
             else:
                 in_mem_workers[run_id] = _merge_worker_record(
                     disk_worker,
@@ -1262,7 +1442,7 @@ def save_runtime_state(config: dict[str, Any], state: dict[str, Any], *, enters_
         if disk_state and isinstance(disk_state, dict):
             merged = merge_runtime_states(disk_state, state, enters_safe_mode=enters_safe_mode)
         else:
-            merged = state
+            merged = migrate_state(state)
 
         # The append-only event queue is the authority for which queue event
         # ids still exist.  ``merge_runtime_states`` must preserve records
@@ -1276,19 +1456,21 @@ def save_runtime_state(config: dict[str, Any], state: dict[str, Any], *, enters_
             queued_events = load_jsonl(config_path(config, "event_queue"))
         except KeyError:
             queued_events = None
+        pending_approval_runs = _pending_approval_run_ids(config)
+        evidence = _current_handoff_evidence(config, merged, pending_approval_runs)
         if queued_events is not None:
             _rebuild_queue_records(merged, queued_events)
             # Re-apply the same authoritative-anchor pruning after the locked
             # union.  Otherwise a stale record present only on disk can be
             # reintroduced between `load_runtime_state` and this save.
             prune_orphaned_active_workers(
-                merged,
-                pending_approval_runs=_pending_approval_run_ids(config),
+                merged, pending_approval_runs=pending_approval_runs, evidence=evidence
             )
 
         compact_worker_history(
             merged,
             int(config.get("supervisor", {}).get("max_worker_history", 200)),
+            evidence=evidence,
         )
 
         persisted = migrate_state(merged)
@@ -1298,7 +1480,7 @@ def save_runtime_state(config: dict[str, Any], state: dict[str, Any], *, enters_
     # under the transaction lock.
     state.clear()
     state.update(deepcopy(persisted))
-
+    _remember_read_base(state, evidence)
 
 
 def load_event_queue(config: dict[str, Any]) -> list[dict[str, Any]]:
