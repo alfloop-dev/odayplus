@@ -1684,13 +1684,143 @@ def test_postgresql_contract_reread_is_bounded_while_the_registry_is_locked(
 
 
 @pytest.mark.requires_live_env
-def test_postgresql_inventory_command_client_is_bounded(intake_blank_db) -> None:
-    """The command's client has no transaction() but is PostgreSQL all the same."""
+@pytest.mark.parametrize("branch", ("relation_missing", "columns_missing"))
+def test_postgresql_missing_branch_contract_reread_is_bounded_while_registry_locked(
+    intake_blank_db, monkeypatch, branch: str
+) -> None:
+    """Both early-refusal contract rereads must be bounded by inventory_timeout_ms."""
     spec = MODEL_SPECS["forecastops"]
     with (
         intake_blank_db.connect() as other,
-        _inventory_adapter(intake_blank_db, "cli") as (client, rollback),
+        intake_blank_db.connect() as third,
+        _inventory_adapter(intake_blank_db, "engine") as (engine, _),
     ):
+        installer = _PsycopgClient(other)
+        _install_first(installer, spec)
+        installer.execute("SET lock_timeout = '2s'")
+        if branch == "relation_missing":
+            installer.execute(f"DROP VIEW {spec.relation}")
+            expected_reason = "MODEL_READY_RELATION_MISSING"
+        else:
+            installer.execute(f"ALTER VIEW {spec.relation} RENAME COLUMN {spec.label_column} TO renamed")
+            expected_reason = "MODEL_READY_COLUMNS_MISSING"
+
+        watchdog_fired: list[bool] = []
+
+        def terminate_waiter() -> None:
+            watchdog_fired.append(True)
+            third.execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                "WHERE datname = current_database() AND wait_event_type = 'Lock'"
+            )
+
+        watchdog = threading.Timer(10, terminate_waiter)
+        locked = False
+
+        def lock_registry() -> None:
+            nonlocal locked
+            if locked:
+                return
+            locked = True
+            other.execute("BEGIN")
+            other.execute("LOCK TABLE model_ready.view_contracts IN ACCESS EXCLUSIVE MODE")
+            watchdog.start()
+
+        try:
+            with monkeypatch.context() as patch:
+                if branch == "relation_missing":
+                    query_one = engine.query_one
+
+                    def after_missing_relation(sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None:
+                        row = query_one(sql, params)
+                        if "to_regclass" in sql and params == (spec.relation,):
+                            assert row is None or not row.get("relation")
+                            lock_registry()
+                        return row
+
+                    patch.setattr(engine, "query_one", after_missing_relation)
+                else:
+                    query = engine.query
+
+                    def after_missing_columns(sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+                        rows = query(sql, params)
+                        if "information_schema.columns" in sql:
+                            lock_registry()
+                        return rows
+
+                    patch.setattr(engine, "query", after_missing_columns)
+
+                with pytest.raises(ModelReadyDataError, match="MODEL_READY_INVENTORY_TIMEOUT"):
+                    PostgresModelReadySource(engine, inventory_timeout_ms=500).inventory(spec)
+        finally:
+            watchdog.cancel()
+            other.execute("ROLLBACK")
+
+        assert locked
+        assert not watchdog_fired
+        assert _statement_timeout(engine) == "0"
+        refused = PostgresModelReadySource(engine).inventory(spec).to_dict()
+        assert refused["blocked_reason"] == expected_reason
+        assert refused["installer_sha256"] == "1" * 64
+        assert {refused[name] for name in _MEASURED_COUNTS} == {None}
+        if branch == "relation_missing":
+            _install_inventory_relation(installer, spec, sleep_seconds=0, installer_sha256="2" * 64)
+        else:
+            installer.execute(f"DROP VIEW {spec.relation}")
+            _install_inventory_relation(installer, spec, sleep_seconds=0, installer_sha256="2" * 64)
+        recovered = PostgresModelReadySource(engine).inventory(spec)
+        assert (recovered.installer_sha256, recovered.total_row_count) == ("2" * 64, 1)
+
+
+class _Pg8000DatabaseError(Exception):
+    """Matches pg8000 1.31.8: SQLSTATE lives in args[0]['C'], with no .sqlstate attr."""
+
+
+class _Pg8000CursorAdapter:
+    def __init__(self, cursor: Any) -> None:
+        self._cursor = cursor
+
+    @property
+    def description(self) -> Any:
+        return self._cursor.description
+
+    def execute(self, sql: str, params: tuple[Any, ...] = ()) -> Any:
+        try:
+            return self._cursor.execute(sql, params)
+        except Exception as exc:
+            sqlstate = getattr(exc, "sqlstate", None)
+            if sqlstate is None:
+                raise
+            raise _Pg8000DatabaseError({"S": "ERROR", "V": "ERROR", "C": sqlstate, "M": str(exc)}) from None
+
+    def fetchall(self) -> list[Any]:
+        return self._cursor.fetchall()
+
+
+class _Pg8000ConnectionAdapter:
+    def __init__(self, connection: Any) -> None:
+        self._conn = connection
+
+    def cursor(self) -> _Pg8000CursorAdapter:
+        return _Pg8000CursorAdapter(self._conn.cursor())
+
+
+@pytest.mark.requires_live_env
+@pytest.mark.parametrize("driver", ("psycopg", "pg8000"))
+def test_postgresql_inventory_command_client_is_bounded(intake_blank_db, driver: str) -> None:
+    """The command's client has no transaction() and supports both psycopg and pg8000."""
+    from apps.data_platform.geography_backfill import _QmarkQueryClient
+
+    spec = MODEL_SPECS["forecastops"]
+    with (
+        intake_blank_db.connect() as other,
+        _inventory_adapter(intake_blank_db, "cli") as (raw_client, rollback),
+    ):
+        client = (
+            raw_client
+            if driver == "psycopg"
+            else _QmarkQueryClient(_Pg8000ConnectionAdapter(raw_client._conn))
+        )
         installer = _PsycopgClient(other)
         _install_inventory_relation(installer, spec, sleep_seconds=5, installer_sha256="1" * 64)
         bounded = PostgresModelReadySource(client, inventory_timeout_ms=200)
@@ -1706,6 +1836,20 @@ def test_postgresql_inventory_command_client_is_bounded(intake_blank_db) -> None
         assert (inventory.installer_sha256, inventory.total_row_count) == ("2" * 64, 1)
         # Success leaves the command's own open transaction unlimited again.
         assert _statement_timeout(client) == "0"
+        rollback()
+
+        if driver == "pg8000":
+            body = installer.query_one(
+                "SELECT pg_get_viewdef(?::regclass) AS body", (spec.relation,)
+            )["body"].rstrip("; ")
+            installer.execute(
+                f"CREATE OR REPLACE VIEW {spec.relation} AS {body} "
+                "WHERE 1 / (random() * 0)::integer = 1"
+            )
+            with pytest.raises(_Pg8000DatabaseError) as failure:
+                bounded.inventory(spec)
+            assert failure.value.args[0]["C"] == "22012"
+            rollback()
 
 
 @pytest.mark.requires_live_env
@@ -1739,6 +1883,25 @@ def test_postgresql_fixed_snapshot_does_not_hide_a_reinstalled_view(
             unchanged = source.inventory(spec)
             assert (unchanged.installer_sha256, unchanged.total_row_count) == ("1" * 64, 1)
 
+        # A rolled-back update stamps xmax on the registry row without changing the contract.
+        with other.transaction(force_rollback=True):
+            installer.execute(
+                "UPDATE model_ready.view_contracts SET installer_sha256 = ? WHERE relation_name = ?",
+                ("9" * 64, spec.relation),
+            )
+        with reader():
+            after_rollback = source.inventory(spec)
+            assert (after_rollback.installer_sha256, after_rollback.total_row_count) == ("1" * 64, 1)
+
+        with reader():
+            with other.transaction(force_rollback=True):
+                installer.execute(
+                    "UPDATE model_ready.view_contracts SET installer_sha256 = ? WHERE relation_name = ?",
+                    ("8" * 64, spec.relation),
+                )
+            during_rollback = source.inventory(spec)
+            assert (during_rollback.installer_sha256, during_rollback.total_row_count) == ("1" * 64, 1)
+
         with reader():
             _reinstall(installer, spec, copies=3, digest="2" * 64)
             if isolation == "READ COMMITTED":
@@ -1758,6 +1921,55 @@ def test_postgresql_fixed_snapshot_does_not_hide_a_reinstalled_view(
         with reader():
             current = source.inventory(spec)
             assert (current.installer_sha256, current.total_row_count) == ("2" * 64, 3)
+
+
+@pytest.mark.requires_live_env
+def test_postgresql_rolled_back_installer_does_not_mark_intact_contract_superseded(
+    intake_blank_db, tmp_path: Path
+) -> None:
+    """A real installer rollback after updating view_contracts must not break read-only snapshots."""
+    from product_ops.modeling.install_views import ModelReadyViewInstallError
+
+    spec = MODEL_SPECS["forecastops"]
+    with intake_blank_db.connect() as connection:
+        _install_forecast_canonical_schema(connection)
+        client = _PsycopgClient(connection)
+        ModelReadyViewInstaller(client).install()
+        source = PostgresModelReadySource(client)
+        baseline = source.inventory(spec)
+
+        sql = MODEL_READY_SQL_PATH.read_text(encoding="utf-8")
+        target = (
+            "'model_ready.candidate_site_view',\n"
+            "        'candidate_site_view',\n"
+            "        'candidate-site-view-v2',"
+        )
+        start = sql.index(target)
+        active_block = "'ACTIVE',\n        TRUE,\n        NULL,"
+        active_at = sql.index(active_block, start)
+        broken_sql = (
+            sql[:active_at]
+            + "'BLOCKED',\n        FALSE,\n        'TEST_POST_UPDATE_ROLLBACK',"
+            + sql[active_at + len(active_block) :]
+        )
+        broken_sql_path = tmp_path / "broken_model_ready_views.sql"
+        broken_sql_path.write_text(broken_sql, encoding="utf-8")
+
+        with pytest.raises(ModelReadyViewInstallError, match="candidate_site_view: not ACTIVE"):
+            ModelReadyViewInstaller(client, sql_path=broken_sql_path).install()
+
+        # The aborted installer transaction really left xmax stamped on the intact row.
+        stamped = client.query_one(
+            "SELECT xmin::text, xmax::text, xmax::text NOT IN ('0', xmin::text) AS has_xmax "
+            "FROM model_ready.view_contracts WHERE relation_name = ?",
+            (spec.relation,),
+        )
+        assert stamped is not None and stamped["has_xmax"] is True
+
+        for isolation in ("REPEATABLE READ", "SERIALIZABLE"):
+            with connection.transaction():
+                connection.execute(f"SET TRANSACTION ISOLATION LEVEL {isolation}, READ ONLY")
+                assert source.inventory(spec) == baseline
 
 
 @pytest.mark.parametrize("limit", (0, -1))

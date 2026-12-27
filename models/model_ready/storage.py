@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Protocol, TypeVar, runtime_checkable
 from urllib.parse import urlparse
+
+_T = TypeVar("_T")
 
 from models.shared_ml.artifact_store import (
     ArtifactRecord,
@@ -225,7 +227,7 @@ class PostgresModelReadySource:
         )
         relation_exists = bool(exists and exists.get("relation"))
         if not relation_exists:
-            _require_same_contract(spec, contract, self._read_contract(spec))
+            self._confirm_contract(spec, contract)
             return ModelReadyInventory(
                 model_key=spec.key,
                 relation=spec.relation,
@@ -250,7 +252,7 @@ class PostgresModelReadySource:
         columns = tuple(str(row["column_name"]) for row in column_rows)
         missing = tuple(name for name in spec.required_columns if name not in columns)
         if missing:
-            _require_same_contract(spec, contract, self._read_contract(spec))
+            self._confirm_contract(spec, contract)
             return ModelReadyInventory(
                 model_key=spec.key,
                 relation=spec.relation,
@@ -355,27 +357,49 @@ class PostgresModelReadySource:
 
     def _read_contract(self, spec: ModelSpec) -> dict[str, Any] | None:
         # A fixed snapshot keeps returning the registry row it started with, while
-        # PostgreSQL always expands the view as it is now. That old row version is
-        # stamped (xmax) by the transaction that replaced it; an upsert's own lock
-        # leaves xmax = xmin and is not a replacement. A rolled-back or unfinished
-        # change is stamped too, so this can refuse too much but never too little.
+        # PostgreSQL always expands the view as it is now. A replacement stamps
+        # xmax on that old row version, but aborted updates (for example a rolled-
+        # back installer validation) leave xmax set too. Because this row is still
+        # visible to the snapshot, only an xmax outside the snapshot whose
+        # transaction committed can have superseded it.
         return self.client.query_one(
-            "SELECT view_version, contract_state, training_enabled, blocked_reason, "
-            "installer_sha256, "
-            "current_setting('transaction_isolation') IN ('repeatable read', 'serializable') "
-            "AND xmax::text NOT IN ('0', xmin::text) AS superseded "
-            "FROM model_ready.view_contracts WHERE relation_name = ?",
+            "SELECT c.view_version, c.contract_state, c.training_enabled, "
+            "c.blocked_reason, c.installer_sha256, "
+            "CASE "
+            "WHEN x.xmax8 IS NULL THEN FALSE "
+            "ELSE NOT pg_visible_in_snapshot(x.xmax8, x.snap) "
+            "AND pg_xact_status(x.xmax8) = 'committed' "
+            "END AS superseded "
+            "FROM model_ready.view_contracts AS c "
+            "CROSS JOIN LATERAL ("
+            "SELECT snap, "
+            "CASE "
+            "WHEN current_setting('transaction_isolation') NOT IN ('repeatable read', 'serializable') "
+            "OR c.xmax::text IN ('0', c.xmin::text) THEN NULL::xid8 "
+            "ELSE (("
+            "snap_xmax - mod(snap_xmax, 4294967296) + raw_xmax + "
+            "CASE "
+            "WHEN raw_xmax - mod(snap_xmax, 4294967296) > 2147483647 THEN -4294967296 "
+            "WHEN mod(snap_xmax, 4294967296) - raw_xmax > 2147483647 THEN 4294967296 "
+            "ELSE 0 END"
+            ")::text)::xid8 "
+            "END AS xmax8 "
+            "FROM ("
+            "SELECT pg_current_snapshot() AS snap, "
+            "pg_snapshot_xmax(pg_current_snapshot())::text::bigint AS snap_xmax, "
+            "c.xmax::text::bigint AS raw_xmax"
+            ") AS raw"
+            ") AS x "
+            "WHERE c.relation_name = ?",
             (spec.relation,),
         )
 
-    def _query_inventory_stats(
-        self,
-        spec: ModelSpec,
-        contract: Mapping[str, Any],
-        sql: str,
-        params: tuple[Any, ...],
-    ) -> dict[str, Any] | None:
-        """Count the view's rows, then confirm ``contract``, under one time limit.
+    def _confirm_contract(self, spec: ModelSpec, contract: Mapping[str, Any]) -> None:
+        current = self._run_bounded(spec, lambda: self._read_contract(spec))
+        _require_same_contract(spec, contract, current)
+
+    def _run_bounded(self, spec: ModelSpec, operation: Callable[[], _T]) -> _T:
+        """Run ``operation`` under ``inventory_timeout_ms`` (or a stricter caller limit).
 
         A client without ``transaction()`` may still be PostgreSQL: the geography
         inventory command holds one implicit transaction. Only in-memory stand-ins,
@@ -398,23 +422,39 @@ class PostgresModelReadySource:
                         int(previous) or self.inventory_timeout_ms, self.inventory_timeout_ms
                     )
                     self._set_statement_timeout(limit)
-                stats = client.query_one(sql, params)
-                # Still limited: this can wait for the registry while the
-                # statistics statement's lock on the view is held.
-                current = self._read_contract(spec)
+                result = operation()
                 if previous is not None:
                     # This may be nested in a caller's transaction, where a local
                     # setting would outlive this block. Failures roll it back.
                     self._set_statement_timeout(int(previous))
-                _require_same_contract(spec, contract, current)
-                return stats
+                return result
         except Exception as exc:
-            if getattr(exc, "sqlstate", None) != _QUERY_CANCELED:
+            if _sqlstate(exc) != _QUERY_CANCELED:
                 raise
             raise ModelReadyDataError(
                 f"{spec.key}: MODEL_READY_INVENTORY_TIMEOUT; the {spec.relation} inventory "
                 f"was cancelled (ceiling {self.inventory_timeout_ms} ms) and no counts are known"
             ) from exc
+
+    def _query_inventory_stats(
+        self,
+        spec: ModelSpec,
+        contract: Mapping[str, Any],
+        sql: str,
+        params: tuple[Any, ...],
+    ) -> dict[str, Any] | None:
+        """Count the view's rows, then confirm ``contract``, under one time limit."""
+
+        def _count_and_reread() -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+            stats = self.client.query_one(sql, params)
+            # Still limited: this can wait for the registry while the
+            # statistics statement's lock on the view is held.
+            current = self._read_contract(spec)
+            return stats, current
+
+        stats, current = self._run_bounded(spec, _count_and_reread)
+        _require_same_contract(spec, contract, current)
+        return stats
 
     def _set_statement_timeout(self, milliseconds: int) -> None:
         self.client.query_one(
@@ -756,6 +796,22 @@ def _require_same_contract(
             "or disabled during its inventory, or since the caller's transaction "
             "snapshot, and no counts are known"
         )
+
+
+def _sqlstate(exc: BaseException) -> str | None:
+    """Extract a PostgreSQL SQLSTATE from psycopg, psycopg2, or pg8000 exceptions."""
+    sqlstate = getattr(exc, "sqlstate", None) or getattr(exc, "pgcode", None)
+    if isinstance(sqlstate, str) and sqlstate:
+        return sqlstate
+    if exc.args:
+        first = exc.args[0]
+        if isinstance(first, Mapping):
+            code = first.get("C")
+            if isinstance(code, str) and code:
+                return code
+        if isinstance(first, BaseException) and first is not exc:
+            return _sqlstate(first)
+    return None
 
 
 def _installer_digest(contract: Mapping[str, Any]) -> str | None:
