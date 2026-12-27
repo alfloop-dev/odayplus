@@ -133,12 +133,12 @@ path recorded in the JSON evidence.
   assertion, using exact baseline modules loaded from scratch before collection.
   The task worktree was not reverted or switched for this comparison.
 - `tests/security/test_native_intake_parser_prerequisites.py`: **31 passed**.
-- Final prerequisites + full `test_native_intake_parser_admission_postgresql.py`:
+- First-dispatch prerequisites + full `test_native_intake_parser_admission_postgresql.py`:
   **exit 0, 65 passed (31 + 34), 0 skipped**. Includes exact replay, version conflict,
   actual timeouts, expired SQL observation preserving GUCs, real lock wait,
   after-enqueue and after-final-confirmation expiry, earlier real-source expiry,
   audit/signing loss and atomic rollback. These controls do not increase any deadline.
-- Security globs `test_native_intake_parser*.py`,
+- First-dispatch security globs `test_native_intake_parser*.py`,
   `test_native_intake_assisted_entry*.py`, `test_native_intake_source_policy*.py`,
   `test_native_intake_terminal*.py`: **exit 0, 1,572 passed, 0 skipped**.
   This includes the 31 prerequisites tests; do not double-count them.
@@ -201,15 +201,33 @@ path recorded in the JSON evidence.
   reserve the original approval before initial admission, let that same
   approval approach expiry outside either root, then expire it after final
   confirmation. No source timestamp changes between admission and replay;
-  neither command clock is patched or extended. Verification of this extension
-  is pending at this anchor.
+  neither command clock is patched or extended. Both new and replay controls
+  passed within the subsequent focused run.
+- Post-anchor focused prerequisites + admission, **66 cases**, serial, with
+  exception-only budget/cursor diagnostics: original child **exit 1, 65 passed,
+  1 failed, 0 skipped**. The failed case is
+  `test_admission_writes_roll_back_together_when_final_authority_or_audit_is_lost[key_after_enqueue]`.
+  It expired in `pending.require_clear` → `terminal_closure` → assisted-history
+  proof → the actual parser `_admission_budget`, **before reaching enqueue or
+  the injected key loss**. It therefore did not test the intended final-authority
+  assertion in this run. No assertion or deadline was relaxed, and this failed
+  focused receipt is not replaced by the previous dispatch's 65-pass receipt.
+  The expanded earlier-source-expiry controls both completed successfully in
+  this same 66-case receipt; that does not make the entire suite successful.
+- Final changed-file Ruff, JSON parse and `git diff --check` passed. All owned
+  test children have completion receipts and exited. Before removing this
+  dispatch's owned container, no `intake_test_*` or `oday_native_parser_*`
+  database remained. The owned container was stopped and removed; no shared
+  database, other worker or other project's state was changed.
 
 ## Remaining work / integration ownership
 
 1. Diagnose the completed run's 18 failures / 30 setup errors against the
-   baseline before declaring them environmental or unrelated. Obtain focused
-   verification of the expanded new/replay source-deadline control; a passing
-   focused run cannot erase the failed broad receipt.
+   baseline before declaring them environmental or unrelated. The focused
+   66-case run also still has one root-expiry failure before its intended fault
+   seam. Qualify that remaining path under matched measured load before
+   review; do not repeat tests merely until a green result appears. The
+   original interrupted run's failure cause remains unknown.
 2. Recheck same-load results and SQL-boundary invariants with the independent
    reviewer. This incremental patch is not submitted for review yet; no
    same-head CI or reviewer approval is claimed.

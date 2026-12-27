@@ -1188,7 +1188,27 @@
       "original_comparison_receipt_sha256": "06aef104dad9b516eaceffaf3f232b276bc7e257e2ef7a8f3570bbe6396561cf",
       "limitation": "No retries. Both versions still reject some initially valid work or time out during upstream setup. Does not establish the original interrupted run failure cause."
     },
-    "expanded_source_deadline_control": "new and exact replay; verification pending at anchor",
+    "expanded_source_deadline_control": "new and exact replay both passed within the failed 66-case focused receipt",
+    "focused": {
+      "head": "62471dee685de05aaedb81b63839600d7b43b5bb",
+      "returncode": 1,
+      "elapsed_seconds": 226.29643392562866,
+      "tests": 66,
+      "passed": 65,
+      "failed": 1,
+      "setup_errors": 0,
+      "skipped": 0,
+      "diagnostics": "exception-only budget and cursor wrapper; no clocks, settings or assertions changed",
+      "failure_node": "tests/integration/test_native_intake_parser_admission_postgresql.py::test_admission_writes_roll_back_together_when_final_authority_or_audit_is_lost[key_after_enqueue]",
+      "failure_code": "NATIVE_PARSER_ROOT_DEADLINE_EXPIRED",
+      "failure_stage": "pending.require_clear -> terminal_closure -> NativeAssistedEntryHistory.committed_result_with_command -> before() -> NativeParserSQLClock._admission_budget",
+      "intended_key_loss_fault_reached": false,
+      "junit_sha256": "56a0c73c2564e6164ff6399755a57fab8ae6a53b6d1c775d093fb3da741ca5de",
+      "original_exit_receipt_sha256": "1f47dd89a2ccbd57fdcf13fcb359bc325d4e19c91901aa2fec76f6ec0cdb5c67",
+      "budget_diagnostic_sha256": "84a342d417cee14662c6e2cea8de269116cd32a18a49a67986f27cd45c5d6e4b",
+      "source_expiry_controls": {"new": "passed", "replay": "passed"}
+    },
+    "cleanup": "all original child receipts recorded; no owned synthetic test databases remained; owned container stopped and removed",
     "review_ready": false
   },
   "verification": {
