@@ -881,6 +881,7 @@ def process_queue(
         changed = True
     return changed
 
+@_entrypoint
 def _zero_exit_quota_failure(
     config: dict[str, Any],
     worker: dict[str, Any],
@@ -895,6 +896,9 @@ def _zero_exit_quota_failure(
     already approved when it was dispatched, so "lifecycle_complete" says nothing
     about what the run did. The fingerprint may read the remote head, so it is
     compared only once a banner was found.
+
+    Boot reconciliation applies the same rule before any poll has run, so this
+    is an entrypoint: it binds the supervisor helpers it needs on its own.
     """
     dispatched_task = worker_dispatch_task_snapshot(worker)
     approved_throughout = all(

@@ -3613,7 +3613,17 @@ def reconcile_runtime_on_boot(config: dict[str, Any], state: dict[str, Any]) -> 
             if runner_succeeded
             else None
         )
-        if runner_succeeded and success_outcome in {
+        # A provider CLI that printed its quota banner and still exited 0 (pi)
+        # is a quota failure, not a worker that ran and achieved nothing. A
+        # finalize run whose card stayed approved at the same version proves
+        # nothing by its "lifecycle_complete" either, so the poll's own rule
+        # decides both before any completion is recorded.
+        zero_exit_quota_reason = (
+            worker_lifecycle._zero_exit_quota_failure(config, worker, current_task, success_outcome)
+            if runner_succeeded
+            else None
+        )
+        if runner_succeeded and not zero_exit_quota_reason and success_outcome in {
             "lifecycle_complete",
             "review_decided",
             "incremental_progress",
@@ -3643,11 +3653,6 @@ def reconcile_runtime_on_boot(config: dict[str, Any], state: dict[str, Any]) -> 
             changed = True
             continue
 
-        # A provider CLI that printed its quota banner and still exited 0 (pi)
-        # is a quota failure, not a worker that ran and achieved nothing.
-        zero_exit_quota_reason = (
-            detect_zero_exit_provider_quota_banner(config, worker) if runner_succeeded else None
-        )
         if runner_succeeded and not zero_exit_quota_reason:
             reason = NO_PROGRESS_WORKER_EXIT_REASON
             record_task_failure_streak(
