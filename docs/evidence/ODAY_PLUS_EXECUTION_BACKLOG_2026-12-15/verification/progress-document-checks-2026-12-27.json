@@ -1,0 +1,137 @@
+{
+  "schema": "oday-document-verification.v1",
+  "date": "2026-12-27",
+  "timezone": "Asia/Taipei",
+  "scope": "現有工作卡、逐來源盤點、部署收據與文件一致性。證據路徑及祖先檢查只驗證變更範圍。",
+  "baselines": {
+    "alfloop-dev/odayplus": "bf683659d769fc63d1bff33f550f8a67aa63e330",
+    "alfloop-dev/oday-data-platform": "52c5378c3fa465fbbd5fc52a1c164675078261e9"
+  },
+  "cards": 36,
+  "updated_cards": [
+    "W01",
+    "W02",
+    "W03",
+    "W04",
+    "W05",
+    "W06",
+    "W07",
+    "W08",
+    "W09",
+    "W10",
+    "W11",
+    "W12",
+    "W13",
+    "W14",
+    "W15",
+    "W16",
+    "W17",
+    "W18",
+    "W19",
+    "W20",
+    "W21",
+    "W22",
+    "W23",
+    "W24",
+    "W25",
+    "W26",
+    "W27",
+    "W28",
+    "W29",
+    "W30",
+    "W31",
+    "W32",
+    "W33",
+    "W34",
+    "W35",
+    "W36"
+  ],
+  "source_subtasks": 16,
+  "capability_subtasks": 5,
+  "journeys": 6,
+  "existing_path_references": 279,
+  "verification_entries": 62,
+  "command_path_references": 90,
+  "local_relative_link_occurrences_excluding_this_receipt": 30,
+  "anchor_links": 101,
+  "pinned_path_links": 361,
+  "results": {
+    "markdown_json_consistency": "passed",
+    "dependency_graph": "acyclic",
+    "prior_acceptance_items": 208,
+    "current_acceptance_items": 211,
+    "acceptance_text_revisions": {
+      "W01": [
+        1,
+        4
+      ],
+      "W02": [
+        2
+      ],
+      "W03": [
+        10
+      ],
+      "W04": [
+        1
+      ],
+      "W09": [
+        1
+      ],
+      "W10": [
+        3
+      ],
+      "W20": [
+        12
+      ],
+      "W21": [
+        1,
+        8,
+        14
+      ],
+      "W22": [
+        3,
+        4,
+        6,
+        7,
+        10,
+        12
+      ],
+      "W23": [
+        4
+      ],
+      "W27": [
+        1
+      ],
+      "W34": [
+        3
+      ]
+    },
+    "collector_path_sets_equal_to_definitions": 4,
+    "collector_forbidden_path_overlap": 0,
+    "source_identity_and_states_match_dpf": true,
+    "cleanup_section_preserved": true,
+    "existing_artifact_digests_and_release_match": true,
+    "check_candidate_ancestry": {
+      "candidate": "6141dc09a9b758f7840e0c635aa567a7a59ed7d6",
+      "expected": "bf683659d769fc63d1bff33f550f8a67aa63e330",
+      "problems": []
+    },
+    "is_evidence_path": true,
+    "code_boundary_check": {
+      "command": "python3 -B delivery_toolchain/governance/check_code_boundaries.py",
+      "exit_code": 0,
+      "files": 1784
+    }
+  },
+  "files_sha256": {
+    "docs/evidence/ODAY_PLUS_EXECUTION_BACKLOG_2026-12-15/README.md": "403ea0e02b29f594649f762f94c55c7619cd8e0031e9d8ed40a7058378503341",
+    "docs/evidence/ODAY_PLUS_EXECUTION_BACKLOG_2026-12-15/work-items.json": "68f8ba17783edcd8be1aed1e289b39d9289e0d65b01a597d6c89d49f3b927c72",
+    "docs/evidence/ODAY_PLUS_EXECUTION_BACKLOG_2026-12-15/progress-review-2026-12-27.md": "9a394411cac439248bcde8712a2615bbd0c2161b935b83b65e5fa6264cafb1cd",
+    "docs/evidence/ODAY_PLUS_EXECUTION_BACKLOG_2026-12-15/verification/progress-snapshot-2026-12-27.json": "1d7c84511b496eea63481839d5269205ea5f1acfbfc244484d0eb4460e40fb05",
+    "docs/evidence/WEB_API_BINDING_MATRIX.md": "b9a1d8bc29be6f5be264b663d2694bb0feae8d0386de5dd602b86e703e2775b9"
+  },
+  "product_tests_executed": false,
+  "runtime_operations_performed": false,
+  "task_registry_updated": false,
+  "independent_approval_claimed": false
+}
