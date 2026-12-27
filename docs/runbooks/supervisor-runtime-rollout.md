@@ -217,8 +217,14 @@ systemctl --user cat pantheon-supervisor-watchdog.service pantheon-supervisor-wa
 - rollout 的啟動在結果確定、且選版仍屬於它時才計入，失敗的啟動也會計入。啟動失敗再啟動
   前一版共計 2 次，可能用完 900 秒內的額度；下一次 rollout 會以 `restart_not_admissible`
   拒絕，排程也可能暫不重啟。請等額度恢復，不要修改 state 檔。
-- 失去選版時，rollout 會收回它自己的啟動次數與對應的 safe mode。收回失敗時訊息會註明
-  `its starts may still count against the restart budget`，此時對方的啟動可能因此被拒絕。
+- 失去選版時，rollout 會收回它自己的啟動次數與對應的 safe mode。若對方的排程在收回前已因這些
+  次數開啟熔斷，且扣掉後當時的次數不足以開啟，也會一併關閉。其他啟動的次數、由其他次數或
+  資源門檻開啟的熔斷都保留。收回前對方的啟動仍可能被拒絕，要等下一次排程。收回失敗時訊息
+  會註明 `its starts may still count against the restart budget`，此時對方可能繼續被拒絕。
+- 計入、收回與排程的判斷共用 `watchdog.state_file` 旁的 `.lock` 檔，不會互相覆寫。早於這項
+  修改的版本不取這個鎖；若被選中的是這種版本，它正在執行的 watchdog 仍可能把已收回的次數或
+  熔斷寫回。看到 `abandoned` 後若排程持續回報 `watchdog_circuit_open`，請記在卡片上處理，
+  不要修改 state 檔。
 - rollout 在結果確定前被強制終止時，那次啟動不會計入。
 
 此指令拒絕 dirty source、非 `origin/dev` 的 source HEAD、dirty target、detached target

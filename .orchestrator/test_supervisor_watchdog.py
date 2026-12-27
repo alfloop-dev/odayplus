@@ -8,9 +8,10 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -237,7 +238,7 @@ class SupervisorWatchdogTests(unittest.TestCase):
     def test_start_bound_to_a_selection_is_left_to_its_rollout_to_charge(self) -> None:
         """The rollout charges it once it is settled, or takes back whatever it left behind."""
         settings = supervisor_watchdog.watchdog_settings(self.config)
-        cron = {"at": supervisor_watchdog.utc_now(), "reason": "pid_not_alive", "new_pid": 7}
+        cron = self.attempt(7, 60, datetime.now(UTC))
         supervisor_watchdog.charge_restart(self.config, settings, cron)
         before = (self.root / "watchdog-state.json").read_bytes()
         with mock.patch.dict(os.environ, {common.RUNTIME_SELECTION_ENV_VAR: self.select(common.ROOT)}), \
@@ -263,6 +264,125 @@ class SupervisorWatchdogTests(unittest.TestCase):
         supervisor_watchdog.refund_restart(self.config, settings, {"new_pid": 999})
         self.assertEqual(attempts(), [cron])
         self.assertIsNone(safe_mode())
+
+    def attempt(self, new_pid: int, age: int, now: datetime) -> dict[str, object]:
+        at = supervisor_watchdog.isoformat_utc(now - timedelta(seconds=age))
+        return {"at": at, "reason": "pid_not_alive", "new_pid": new_pid, "log_path": f"{new_pid}-{at}.log"}
+
+    def test_refund_withdraws_only_a_circuit_that_has_lost_its_ground(self) -> None:
+        now = datetime.now(UTC).replace(microsecond=0)
+        lost = self.attempt(999, 60, now)
+        until = supervisor_watchdog.isoformat_utc(now + timedelta(seconds=1800))
+        window, hour = "restart_budget_window_exhausted", "restart_budget_hour_exhausted"
+        # Limits, ages of the other attempts, why the circuit opened, 30 seconds ago, and what holds afterwards.
+        for case, limits, others, reason, expected in (
+            ("window", (1, 9), (), window, None),
+            ("window, others before it", (2, 9), (1000, 120), window, None),
+            ("window, others enough", (2, 9), (180, 120), window, "watchdog_circuit_open"),
+            ("window, others enough then but not now", (1, 9), (920,), window, "watchdog_circuit_open"),
+            ("window, others enough now but not then", (1, 9), (10,), window, window),
+            ("hour", (9, 1), (), hour, None),
+            ("hour, others enough", (9, 1), (1800,), hour, "watchdog_circuit_open"),
+            ("hour, others too old", (9, 1), (4000,), hour, None),
+            ("window lost, hour still spent", (1, 2), (1800, 1700), window, "watchdog_circuit_open"),
+            ("another ground", (1, 9), (), "resource_pressure:load_above_threshold", "watchdog_circuit_open"),
+            ("never opened", (1, 9), (), None, None),
+            ("backoff of another start", (9, 9), (20,), None, "restart_backoff_active"),
+        ):
+            with self.subTest(case):
+                self.config["watchdog"].update(
+                    max_restarts_per_window=limits[0], max_restarts_per_hour=limits[1], backoff_schedule_seconds=[30],
+                )
+                settings = supervisor_watchdog.watchdog_settings(self.config)
+                kept = [self.attempt(index, age, now) for index, age in enumerate(others, start=1)]
+                circuit = {
+                    "open": reason is not None, "reason": reason, "until": until,
+                    "opened_at": supervisor_watchdog.isoformat_utc(now - timedelta(seconds=30)),
+                }
+                attempts = sorted([*kept, lost], key=lambda entry: str(entry["at"]))
+                supervisor_watchdog.save_watchdog_state(
+                    self.config, {"restart_attempts": attempts, "circuit": dict(circuit)}, settings,
+                )
+                supervisor_watchdog.refund_restart(self.config, settings, lost)
+                state = supervisor_watchdog.load_watchdog_state(self.config, settings)
+                self.assertEqual(state["restart_attempts"], kept)
+                if expected == "watchdog_circuit_open":
+                    self.assertEqual(state["circuit"], circuit)
+                # A second refund finds nothing of its own, whatever was written since.
+                before = (self.root / "watchdog-state.json").read_bytes()
+                supervisor_watchdog.refund_restart(self.config, settings, lost)
+                self.assertEqual((self.root / "watchdog-state.json").read_bytes(), before)
+                self.assertEqual(supervisor_watchdog.budget_suppression_reason(state, now, settings), expected)
+
+    def test_refund_takes_neither_a_reused_pid_nor_the_safe_mode_of_another_start(self) -> None:
+        now = datetime.now(UTC).replace(microsecond=0)
+        settings = supervisor_watchdog.watchdog_settings(self.config)
+        earlier, lost, winner = self.attempt(999, 7200, now), self.attempt(999, 0, now), self.attempt(7, 0, now)
+        for case, others, safe_mode_kept in (("alone", [earlier], False), ("same second", [earlier, winner], True)):
+            # A version that charges the start itself reports only these two.
+            for start in (lost, {key: lost[key] for key in ("new_pid", "log_path")}):
+                with self.subTest(case, known=sorted(start)):
+                    self.write_state({"watchdog": {"safe_mode_started_at": lost["at"], "safe_mode_until": "later"}})
+                    supervisor_watchdog.save_watchdog_state(
+                        self.config, {"restart_attempts": [*others, lost]}, settings,
+                    )
+                    supervisor_watchdog.refund_restart(self.config, settings, start)
+                    state = supervisor_watchdog.load_watchdog_state(self.config, settings)
+                    self.assertEqual(state["restart_attempts"], others)
+                    until = json.loads(self.state_file.read_text())["watchdog"]["safe_mode_until"]
+                    self.assertEqual(until, "later" if safe_mode_kept else None)
+
+    def test_late_charge_does_not_shorten_the_backoff_of_a_later_attempt(self) -> None:
+        now = datetime.now(UTC).replace(microsecond=0)
+        settings = {**supervisor_watchdog.watchdog_settings(self.config), "backoff_schedule_seconds": [30]}
+        later, late = self.attempt(7, 10, now), self.attempt(999, 60, now)
+        for attempt in (later, late):
+            supervisor_watchdog.charge_restart(self.config, settings, attempt)
+        state = supervisor_watchdog.load_watchdog_state(self.config, settings)
+        self.assertEqual(state["restart_attempts"], [late, later])
+        settings["max_restarts_per_window"] = 9
+        self.assertEqual(
+            supervisor_watchdog.budget_suppression_reason(state, now, settings), "restart_backoff_active",
+        )
+
+    def test_scheduled_run_and_charge_or_refund_do_not_overwrite_each_other(self) -> None:
+        """The run has read the restart state and writes it back only after the other one has begun."""
+        now = datetime.now(UTC).replace(microsecond=0)
+        self.config["watchdog"].update(max_restarts_per_window=1)
+        settings = supervisor_watchdog.watchdog_settings(self.config)
+        lost = self.attempt(999, 60, now)
+        for name, before, after in (("charge_restart", [], [lost]), ("refund_restart", [lost], [])):
+            with self.subTest(name):
+                supervisor_watchdog.save_watchdog_state(self.config, {"restart_attempts": before}, settings)
+                self.write_state({})
+                change = threading.Thread(
+                    target=getattr(supervisor_watchdog, name), args=(self.config, settings, lost),
+                )
+
+                def read_then_overtaken(*_args: object, change=change) -> dict[str, object]:
+                    change.start()
+                    change.join(timeout=0.5)
+                    return self.ok_resource()
+
+                with mock.patch.object(supervisor_watchdog, "resource_snapshot", read_then_overtaken):
+                    result = supervisor_watchdog.run_watchdog(self.config)
+                change.join(timeout=30)
+                state = supervisor_watchdog.load_watchdog_state(self.config, settings)
+                self.assertEqual(state["restart_attempts"], after)
+                self.assertFalse(state["circuit"]["open"])
+                self.assertEqual(result["reason"].endswith("exhausted"), bool(before))
+
+    def test_run_bound_to_a_selection_does_not_wait_for_the_restart_state(self) -> None:
+        settings = supervisor_watchdog.watchdog_settings(self.config)
+        path = supervisor_watchdog.watchdog_state_path(self.config, settings)
+        self.write_state({})
+        with supervisor_watchdog.runtime_state_transaction_lock(path), \
+             mock.patch.dict(os.environ, {common.RUNTIME_SELECTION_ENV_VAR: self.select(common.ROOT)}), \
+             mock.patch.object(supervisor_watchdog, "resource_snapshot", return_value=self.ok_resource()):
+            run = threading.Thread(target=supervisor_watchdog.run_watchdog, args=(self.config,), daemon=True)
+            run.start()
+            run.join(timeout=30)
+            self.assertFalse(run.is_alive())
 
     def test_run_for_a_lost_selection_exits_before_it_reads_or_records_anything(self) -> None:
         lost = self.select(common.ROOT)

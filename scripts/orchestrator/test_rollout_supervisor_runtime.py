@@ -2042,6 +2042,101 @@ class ConcurrentSelectionRolloutTests(SwitchOrderHarness):
                 self.assertIsNone(self.safe_mode())
                 checks[0]()
 
+    def assert_winner_starts(self, elsewhere: Path, *, nth: int = 1, straddles: bool = False) -> None:
+        """``elsewhere`` is selected right after the ``nth`` charge, and its watchdog runs before the refund.
+
+        ``straddles`` has that run read the restart state before the refund and
+        write it afterwards, unless the two exclude each other.
+        """
+        reached, go_on = self.root / "probe-reached", self.root / "probe-go-on"
+        for path in (reached, go_on):
+            path.unlink(missing_ok=True)
+        real_charge = rollout.supervisor_watchdog.charge_restart
+        real_refund = rollout.supervisor_watchdog.refund_restart
+        real_restart = rollout.restart_with_watchdog
+        charges: list[object] = []
+        probes: list[dict[str, object]] = []
+        errors: list[BaseException] = []
+
+        def probe() -> None:
+            try:
+                probes.append(self.fire_watchdog())
+            except BaseException as exc:
+                errors.append(exc)
+
+        probing = threading.Thread(target=probe)
+
+        def charge(*args: object) -> None:
+            real_charge(*args)
+            charges.append(args)
+            if len(charges) != nth:
+                return
+            self.assertEqual(len(self.charged()), nth)
+            self.select_elsewhere(elsewhere, starts=False)
+            probing.start()
+            if straddles:
+                self.wait_for(reached)
+            else:
+                probing.join(timeout=PATIENCE_SECONDS)
+
+        def refund(*args: object) -> None:
+            release = threading.Timer(1.0, go_on.touch)
+            release.start()
+            real_refund(*args)
+            release.join()
+            probing.join(timeout=PATIENCE_SECONDS)
+
+        def restart(*args: object) -> str | None:
+            return real_restart(*args) or ("injected failure after start" if nth == 2 else None)
+
+        with mock.patch.object(rollout.supervisor_watchdog, "charge_restart", charge), \
+             mock.patch.object(rollout.supervisor_watchdog, "refund_restart", refund), \
+             mock.patch.object(rollout, "restart_with_watchdog", restart), \
+             self.assertRaisesRegex(SystemExit, "supervisor rollout abandoned"):
+            self.roll_out()
+        self.assertEqual(errors, [])
+        self.assertEqual((probes[0]["decision"], probes[0]["new_pid"]), ("suppress_restart", None))
+        self.assertRegex(str(probes[0]["reason"]), "^restart_budget_(window|hour)_exhausted$")
+        self.assertEqual(self.charged(), [])
+        self.assertIsNone(self.safe_mode())
+        self.assertEqual(self.link.resolve(), elsewhere)
+
+        decision = self.fire_watchdog()
+        self.assertEqual((decision["decision"], decision["reason"]), ("restart_supervisor", "pid_not_alive"))
+        self.assertEqual(self.charged(), [decision["new_pid"]])
+        self.assertIsNotNone(self.safe_mode())
+        for runtime in (self.previous, self.target, self.other):
+            self.assertEqual(
+                rollout.common.iter_supervisor_pids(runtime), [decision["new_pid"]] if runtime == elsewhere else [],
+            )
+
+    def test_circuit_opened_by_a_lost_start_does_not_outlive_it(self) -> None:
+        """Round 52: the winner's watchdog had run between the charge and the refund, and opened the circuit."""
+        for case, budget, elsewhere, options in (
+            ("window", {"max_restarts_per_window": 1}, self.other, {}),
+            ("hour", {"max_restarts_per_hour": 1}, self.other, {}),
+            ("the same directory again", {"max_restarts_per_window": 1}, self.target, {}),
+            # Both the start that failed and the recovery had been charged.
+            ("recovery", {"max_restarts_per_window": 2}, self.other, {"nth": 2}),
+            ("run straddles the refund", {"max_restarts_per_window": 1}, self.other, {"straddles": True}),
+        ):
+            with self.subTest(case):
+                self.write_config(**{"max_restarts_per_window": 100, "max_restarts_per_hour": 100, **budget})
+                self.write_attempts()
+                self.start_from(self.previous)
+                if options.get("straddles"):
+                    watchdog = self.other / ".orchestrator" / "supervisor_watchdog.py"
+                    decided = "    result = summarize_decision(\n"
+                    source = watchdog.read_text()
+                    self.assertEqual(source.count(decided), 1)
+                    reached, go_on = self.root / "probe-reached", self.root / "probe-go-on"
+                    watchdog.write_text(source.replace(
+                        decided,
+                        f"    Path({str(reached)!r}).touch()\n"
+                        f"    while not Path({str(go_on)!r}).exists(): time.sleep(0.02)\n" + decided,
+                    ))
+                self.assert_winner_starts(elsewhere, **options)
+
     def test_directory_selected_again_while_it_is_stopped_keeps_its_new_supervisor(self) -> None:
         """Round 51: supervisors are found by directory, which the later selection of it shares."""
         real_stop = rollout.stop_supervisors

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fcntl
 import os
 import subprocess
@@ -260,6 +261,15 @@ def restart_attempt_counts(attempts: list[dict[str, Any]], now: datetime, settin
     return {"window": in_window, "hour": in_hour}
 
 
+def exhausted_budget_reason(attempts: list[dict[str, Any]], now: datetime, settings: dict[str, Any]) -> str | None:
+    counts = restart_attempt_counts(attempts, now, settings)
+    if counts["window"] >= int(settings.get("max_restarts_per_window")):
+        return "restart_budget_window_exhausted"
+    if counts["hour"] >= int(settings.get("max_restarts_per_hour")):
+        return "restart_budget_hour_exhausted"
+    return None
+
+
 def budget_suppression_reason(watchdog_state: dict[str, Any], now: datetime, settings: dict[str, Any]) -> str | None:
     circuit = watchdog_state.setdefault("circuit", {"open": False, "reason": None, "opened_at": None, "until": None})
     until = parse_utc_timestamp(str(circuit.get("until") or ""))
@@ -270,12 +280,11 @@ def budget_suppression_reason(watchdog_state: dict[str, Any], now: datetime, set
         circuit["closed_at"] = isoformat_utc(now)
 
     attempts = watchdog_state.setdefault("restart_attempts", [])
-    counts = restart_attempt_counts(attempts, now, settings)
-    if counts["window"] >= int(settings.get("max_restarts_per_window")):
-        return "restart_budget_window_exhausted"
-    if counts["hour"] >= int(settings.get("max_restarts_per_hour")):
-        return "restart_budget_hour_exhausted"
+    exhausted = exhausted_budget_reason(attempts, now, settings)
+    if exhausted:
+        return exhausted
     if attempts:
+        counts = restart_attempt_counts(attempts, now, settings)
         last_at = parse_utc_timestamp(str(attempts[-1].get("at") or ""))
         if last_at is not None:
             schedule = [int(value) for value in settings.get("backoff_schedule_seconds", [])]
@@ -345,30 +354,53 @@ def enter_watchdog_safe_mode(config: dict[str, Any], runtime_state: dict[str, An
 
 def charge_restart(config: dict[str, Any], settings: dict[str, Any], attempt: dict[str, Any]) -> None:
     """Count a start made for a rollout, which the watchdog itself left uncounted."""
-    state = load_watchdog_state(config, settings)
-    state["restart_attempts"].append(attempt)
-    save_watchdog_state(config, state, settings)
+    with runtime_state_transaction_lock(watchdog_state_path(config, settings)):
+        state = load_watchdog_state(config, settings)
+        # It is charged late, and the backoff counts from the last attempt.
+        state["restart_attempts"] = sorted(
+            [*state["restart_attempts"], attempt], key=lambda entry: str(entry.get("at") or "")
+        )
+        save_watchdog_state(config, state, settings)
+
+
+def withdraw_unfounded_circuit(watchdog_state: dict[str, Any], settings: dict[str, Any]) -> None:
+    """Close a circuit the budget opened, if the attempts that are left would not have opened it then.
+
+    One opened for anything else, or by enough other attempts, stays as it is.
+    """
+    circuit = watchdog_state["circuit"]
+    opened_at = parse_utc_timestamp(str(circuit.get("opened_at") or ""))
+    if not circuit.get("open") or opened_at is None or not str(circuit.get("reason") or "").endswith("exhausted"):
+        return
+    if exhausted_budget_reason(watchdog_state["restart_attempts"], opened_at, settings) is None:
+        circuit["open"] = False
+        circuit["closed_at"] = utc_now()
 
 
 def refund_restart(config: dict[str, Any], settings: dict[str, Any], start: dict[str, Any]) -> None:
-    """Leave nothing of a start whose selection was lost to whoever took over: no attempt, no safe mode.
+    """Leave nothing of a start whose selection was lost to whoever took over.
 
-    ``start`` names at least its ``new_pid``. The safe mode a start enters
-    carries the time of its attempt.
+    That is its attempt, a circuit only that attempt had opened, and its safe
+    mode, which carries the time of the attempt. ``start`` is the attempt, or as
+    much of it as is known. Doing it again changes nothing.
     """
-    state = load_watchdog_state(config, settings)
-    charged = [attempt for attempt in state["restart_attempts"] if attempt.get("new_pid") == start["new_pid"]]
-    if charged:
-        state["restart_attempts"] = [attempt for attempt in state["restart_attempts"] if attempt not in charged]
-        save_watchdog_state(config, state, settings)
-    started_at = {attempt.get("at") for attempt in (start, *charged)} - {None}
-    path = config_path(config, "state_file")
-    with runtime_state_transaction_lock(path):
-        runtime_state = load_json(path, default={})
-        watchdog = runtime_state.get("watchdog") or {}
-        if watchdog.get("safe_mode_started_at") in started_at:
-            watchdog.update(safe_mode_until=None, safe_mode_reason=None, safe_mode_started_at=None)
-            write_json(path, runtime_state)
+    with runtime_state_transaction_lock(watchdog_state_path(config, settings)):
+        state = load_watchdog_state(config, settings)
+        charged = [attempt for attempt in state["restart_attempts"] if start.items() <= attempt.items()]
+        kept = [attempt for attempt in state["restart_attempts"] if attempt not in charged]
+        if charged:
+            state["restart_attempts"] = kept
+            withdraw_unfounded_circuit(state, settings)
+            save_watchdog_state(config, state, settings)
+        # Times are whole seconds: one that is also another attempt's may be its safe mode.
+        started_at = {attempt.get("at") for attempt in (start, *charged)} - {attempt.get("at") for attempt in kept}
+        path = config_path(config, "state_file")
+        with runtime_state_transaction_lock(path):
+            runtime_state = load_json(path, default={})
+            watchdog = runtime_state.get("watchdog") or {}
+            if watchdog.get("safe_mode_started_at") in started_at - {None}:
+                watchdog.update(safe_mode_until=None, safe_mode_reason=None, safe_mode_started_at=None)
+                write_json(path, runtime_state)
 
 
 def start_supervisor(config: dict[str, Any], settings: dict[str, Any], now: datetime) -> tuple[int, Path]:
@@ -414,7 +446,26 @@ def summarize_decision(
 
 
 def run_watchdog(config: dict[str, Any], *, restart: bool = False, dry_run: bool = False) -> dict[str, Any]:
+    """Probe the supervisor and act on it, in one transaction on the shared restart state.
+
+    What is decided from the attempts and what is written back must not straddle
+    a charge or a refund: a refunded attempt would return with the circuit it
+    opened. A run bound to a selection writes none of it and holds up nobody.
+    """
     settings = watchdog_settings(config)
+    # A run bound to a selection leaves the shared restart state to its rollout:
+    # only that can tell, once the start is settled, whether it still counts.
+    bound = RUNTIME_SELECTION_ENV_VAR in os.environ
+    with (
+        contextlib.nullcontext() if bound
+        else runtime_state_transaction_lock(watchdog_state_path(config, settings))
+    ):
+        return probe_supervisor(config, settings, bound=bound, restart=restart, dry_run=dry_run)
+
+
+def probe_supervisor(
+    config: dict[str, Any], settings: dict[str, Any], *, bound: bool, restart: bool, dry_run: bool,
+) -> dict[str, Any]:
     now = datetime.now(UTC).replace(microsecond=0)
     runtime_state, state_error = load_runtime_state_file(config)
     watchdog_state = load_watchdog_state(config, settings)
@@ -440,9 +491,6 @@ def run_watchdog(config: dict[str, Any], *, restart: bool = False, dry_run: bool
     new_pid: int | None = None
     log_path: Path | None = None
     stopped: dict[int, bool] = {}
-    # A run bound to a selection leaves the shared restart state to its rollout:
-    # only that can tell, once the start is settled, whether it still counts.
-    bound = RUNTIME_SELECTION_ENV_VAR in os.environ
     attempt: dict[str, Any] | None = None
 
     if not settings.get("enabled", True):

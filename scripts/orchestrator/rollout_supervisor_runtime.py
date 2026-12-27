@@ -529,7 +529,8 @@ def run_watchdog_and_prove(context: WatchdogContext, runtime: Path, code_sha: st
         return failure
     new_pid, attempt = decision["new_pid"], decision.get("attempt")
     if new_pid is not None:
-        context.starts.append((runtime, attempt or {"new_pid": new_pid}))
+        # A version that charges the start itself does not return the attempt; pids alone are reused.
+        context.starts.append((runtime, attempt or {key: decision.get(key) for key in ("new_pid", "log_path")}))
     try:
         return wait_for_loaded_runtime(context, runtime, code_sha, digest, new_pid)
     finally:
