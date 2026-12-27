@@ -567,6 +567,62 @@ class SelectedCheckoutProofTests(unittest.TestCase):
                 self.assertFalse(binding.resolved)
                 self.assertIn("repository_checkout_mismatch", binding.error or "")
 
+    def _origin(self, url: str) -> multi_repo_registry.RepositoryBinding:
+        subprocess.run(["git", "config", "remote.origin.url", url], cwd=self.checkouts["platform"], check=True)
+        return self._resolve(repository="acme/platform")[0]
+
+    def test_an_origin_on_this_host_is_the_one_git_opens(self) -> None:
+        """However its path is spelled, it is one and the same repository, and its own sources are judged."""
+        origin = self.root / "with space" / "acme" / "platform.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
+        encoded = str(origin).replace(" ", "%20").replace("acme", "ac%6De").replace("platform.git", "platform%2Egit")
+        spellings = (str(origin), str(origin).removesuffix(".git"), f"file://{origin}", f"file://{encoded}",
+                     f"file://localhost{encoded}/", os.path.relpath(origin, self.checkouts["platform"]))
+        for url in spellings:
+            with self.subTest(url):
+                binding = self._origin(url)
+                self.assertEqual((binding.root, binding.error), (self.checkouts["platform"], None))
+        config = origin / "config"
+        elsewhere = self.root / "origin.config"
+        config.rename(elsewhere)
+        config.symlink_to(elsewhere)
+        for url in spellings:
+            with self.subTest("its configuration is an alias", url=url):
+                self.assertEqual(
+                    self._origin(url).error,
+                    f"registration_unproven: {self.checkouts['platform']}: unreadable_metadata: origin",
+                )
+        with self.subTest("an undecoded name is another place, and another repository"):
+            self.assertIn("repository_checkout_mismatch", self._origin(encoded).error or "")
+
+    def test_an_origin_that_proves_no_destination_is_refused(self) -> None:
+        checkout = self.checkouts["platform"]
+        unproven = f"registration_unproven: {checkout}: unreadable_metadata: "
+        for url in ("ext::sh -c true acme/platform", "unheard://host/acme/platform", "file://platform"):
+            with self.subTest(url):
+                self.assertEqual(self._origin(url).error, unproven + "origin")
+        for url in ("https://github.com/acme/platform/", "https://github.com/ac%6De/platform.git"):
+            with self.subTest(url):
+                self.assertIsNone(self._origin(url).error)
+        for url in ("https://github.com/acme/other/", "https://github.com", "/platform.git"):
+            with self.subTest(url):
+                self.assertIn("repository_checkout_mismatch", self._origin(url).error or "")
+        self._origin("https://github.com/acme/platform.git")
+        config = checkout / ".git" / "config"
+        kept = config.read_text(encoding="utf-8")
+        for name, text, refusal in (
+            ("a helper named by the remote", '[remote "origin"]\n\tvcs = unheard\n', "origin"),
+            ("a repository version Git refuses", "[core]\n\trepositoryformatversion = 2\n", "origin"),
+            ("a promisor led by a helper", '[remote "lender"]\n\tpromisor\n\turl = ext::true\n', "remote lender"),
+        ):
+            with self.subTest(name):
+                config.write_text(kept + text, encoding="utf-8")
+                self.assertEqual(self._resolve(repository="acme/platform")[0].error, unproven + refusal)
+        config.write_text(kept, encoding="utf-8")
+        with self.subTest("a checkout without any origin stays usable"):
+            subprocess.run(["git", "remote", "remove", "origin"], cwd=checkout, check=True)
+            self.assertIsNone(self._resolve(repository="acme/platform")[0].error)
+
     def test_the_tasks_own_paths_are_protected_from_the_first_look(self) -> None:
         checkout = self.checkouts["platform"]
         policy = checkout / "docs" / "frozen" / "policy.cfg"

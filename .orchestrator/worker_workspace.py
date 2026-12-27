@@ -219,7 +219,8 @@ def resolve_worker_base(
         return None, error
     fetch_proc, network_error = _run_git_network_command(
         repo_root,
-        ["fetch", "origin", "--quiet", f"+refs/heads/{branch}:refs/remotes/origin/{branch}"],
+        # Not into submodules: their remotes are none this fetch was judged for.
+        ["fetch", "--no-recurse-submodules", "origin", "--quiet", f"+refs/heads/{branch}:refs/remotes/origin/{branch}"],
         timeout_seconds=network_timeout_seconds,
     )
     if network_error or fetch_proc is None:
@@ -4028,7 +4029,9 @@ def _drift_rebuild_refusal(
         )
         if not verdict.ok:
             return DriftedCheckoutProof(f"rebuild_refused: {verdict.reason}: {verdict.detail}")
-    body_refusal = protected_body_checkout_refusal(path, frozen_paths=target.frozen_paths)
+    body_refusal = protected_body_checkout_refusal(
+        path, frozen_paths=target.frozen_paths, source_paths=target.protected_paths
+    )
     if body_refusal is not None and body_refusal not in REBUILDABLE_SPARSE_REFUSALS:
         return DriftedCheckoutProof(f"rebuild_refused: {body_refusal}")
     lease = ((state.get("worker_worktrees") or {}).get("leases") or {}).get(target.workspace_task_id)

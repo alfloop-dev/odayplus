@@ -32,6 +32,8 @@ if str(MIGRATION_DIR) not in sys.path:
 
 import capacity_controller
 import common
+import dispatch_engine
+import dispatch_policy
 import migrate_worker_worktree_config as migration
 import supervisor
 import task_archive
@@ -131,6 +133,7 @@ class RegistryBaseCacheTests(unittest.TestCase):
 
         self.assertTrue(ok, message)
         self.assertEqual(fetch.call_count, 1)
+        self.assertIn("--no-recurse-submodules", fetch.call_args.args[1])
         self.assertNotEqual(base_two, self.base_one)
         self.assertEqual(request.metadata["base_sha"], self.base_one)
         self.assertEqual(request.metadata["base_relation"], "created_from_exact_base")
@@ -6923,6 +6926,259 @@ class CrossRepoSparseDisabledRecoveryTests(unittest.TestCase):
                         self.assertEqual(worktree.stat().st_ino, inode, "the same checkout is taken again")
                         self._assert_rebuilt(worktree, head)
         self.assertNotIn("worker_worktree_rebuilt", [event.get("type") for event in self.logs])
+
+    def _assert_rebuilt_once(self, worktree: Path, head: str) -> None:
+        for _ in range(2):
+            asked, ok, message, _events = self._ask_and_lease_watched(head, [])
+            self.assertIsNone(asked)
+            self.assertTrue(ok, message)
+            self._assert_rebuilt(worktree, head)
+        self.assertEqual([event["type"] for event in self.logs].count("worker_worktree_rebuilt"), 1)
+        self.assertEqual(len(self._retained()), 1)
+
+    def test_a_repository_version_is_the_integer_git_reads(self) -> None:
+        worktree, head = self._pushed_cross_repo_checkout()
+        config = self.checkout / ".git" / "config"
+        kept, unwatched = config.read_bytes(), self._secret_copy(config)
+        for spelled in ("+1", "01", "0x1"):
+            config.write_bytes(
+                kept + f"[core]\n\trepositoryformatversion = {spelled}\n[extensions]\n\tobjectFormat = sha1\n".encode()
+            )
+            self.assertEqual(self._out(worktree, "rev-parse", "HEAD"), head, "control: Git accepts it")
+            for round_number in (1, 2):
+                with self.subTest(spelled, round=round_number):
+                    asked, ok, message, _events = self._ask_and_lease_watched(head, [])
+                    self.assertIsNone(asked)
+                    self.assertTrue(ok, message)
+                    self._assert_rebuilt(worktree, head)
+        self.assertNotIn("worker_worktree_rebuilt", [event.get("type") for event in self.logs])
+        self._disable_sparse(worktree)
+        for version, extension in (("0x2", ""), ("one", ""), ("0x0", "[extensions]\n\tobjectFormat = sha1\n")):
+            with self.subTest("Git refuses the repository", version=version):
+                config.write_bytes(kept + f"[core]\n\trepositoryformatversion = {version}\n{extension}".encode())
+                self._assert_source_refused(worktree, head, unwatched, f"registration_unproven: {self.checkout}")
+        config.write_bytes(kept + b"[core]\n\trepositoryformatversion = 01\n[extensions]\n\tobjectFormat = sha1\n")
+        self._assert_rebuilt_once(worktree, head)
+
+    def test_an_origin_on_this_host_is_judged_where_git_goes(self) -> None:
+        worktree, head = self._pushed_cross_repo_checkout()
+        self._disable_sparse(worktree)
+        spaced = Path(self.tmp.name) / "with space" / self.REPO_NAME
+        spaced.parent.mkdir(parents=True)
+        self.origin.rename(spaced)
+        encoded = "file://" + str(spaced).replace(" ", "%20").replace("alfloop-dev", "alfloop%2Ddev")
+        config, kept = spaced / "config", (spaced / "config").read_bytes()
+        secret = self._secret_copy(config)
+        unproven = f"registration_unproven: {self.checkout}: unreadable_metadata: origin"
+        for url in (str(spaced), encoded):
+            self._git(self.checkout, "remote", "set-url", "origin", url)
+            config.write_bytes(kept + f"[include]\n\tpath = {secret}\n".encode())
+            with self.subTest("control: Git opens it", url=url), self._watch_kernel_file_opens([secret]) as events:
+                self._git(self.checkout, "ls-remote", "origin")
+            self.assertTrue(events)
+            with self.subTest("the origin includes a protected body", url=url):
+                self._assert_source_refused(worktree, head, secret, unproven)
+            config.write_bytes(kept)
+        for url in (f"ext::cat {secret}", f"unheard://{spaced}"):
+            with self.subTest("a helper decides where it leads", url=url):
+                self._git(self.checkout, "remote", "set-url", "origin", url)
+                self._assert_source_refused(worktree, head, secret, unproven)
+        with self.subTest("a promisor on this host: Git asks it for whatever it misses"):
+            self._git(self.checkout, "remote", "set-url", "origin", encoded)
+            lender = Path(self.tmp.name) / "lender"
+            self._git(self.checkout, "clone", "-q", "--bare", str(spaced), str(lender))
+            with (lender / "config").open("a", encoding="utf-8") as text:
+                text.write(f"[include]\n\tpath = {secret}\n")
+            self._git(self.checkout, "config", "remote.lender.url", str(lender))
+            self._git(self.checkout, "config", "remote.lender.promisor", "true")
+            with self._watch_kernel_file_opens([secret]) as events:
+                subprocess.run(["git", "cat-file", "-e", "1" * 40], cwd=self.checkout, capture_output=True, check=False)
+            self.assertTrue(events, "control: Git opens it")
+            self._assert_source_refused(worktree, head, secret, unproven.replace("origin", "remote lender"))
+            self._git(self.checkout, "config", "--remove-section", "remote.lender")
+        self._assert_rebuilt_once(worktree, head)
+
+    def test_refuses_a_submodule_status_may_not_enter(self) -> None:
+        """Status runs inside a populated submodule, and asks an untracked repository for its HEAD."""
+        root = Path(self.tmp.name)
+        library = root / "library"
+        self._git(root, "init", "-q", "-b", "dev", str(library))
+        self._git(library, "commit", "-q", "--allow-empty", "-m", "library")
+        inner = root / "inner"
+        self._git(root, "init", "-q", "-b", "dev", str(inner))
+        (inner / "value.txt").write_text("one\n", encoding="utf-8")
+        self._git(inner, "add", ".")
+        self._git(inner, "commit", "-q", "-m", "inner")
+        allow = ("-c", "protocol.file.allow=always")
+        self._git(library, *allow, "submodule", "add", "-q", str(inner), "deep")
+        (library / "value.txt").write_text("one\n", encoding="utf-8")
+        self._git(library, "add", ".")
+        self._git(library, "commit", "-q", "-m", "library with a submodule")
+
+        asked, ok, message = self._lease(agent="Antigravity")
+        self.assertTrue(ok, message)
+        worktree = self._worktree_path()
+        self._git(worktree, *allow, "submodule", "add", "-q", str(library), "vendored")
+        self._git(worktree, *allow, "submodule", "update", "-q", "--init", "--recursive")
+        self._git(worktree, "commit", "-q", "-m", "vendored library")
+        self._git(worktree, "push", "-q", "-u", "origin", self.BRANCH)
+        head = self._out(worktree, "rev-parse", "HEAD")
+        inode = worktree.stat().st_ino
+
+        def taken_again() -> None:
+            for _ in range(2):
+                asked, ok, message, _events = self._ask_and_lease_watched(head, [])
+                self.assertIsNone(asked)
+                self.assertTrue(ok, message)
+                self.assertEqual((worktree.stat().st_ino, self._out(worktree, "rev-parse", "HEAD")), (inode, head))
+
+        taken_again()
+        status = ("status", "--porcelain", "--untracked-files=all")
+        for name in ("vendored", "vendored/deep"):
+            place = worktree / name
+            admin = Path(self._out(place, "rev-parse", "--absolute-git-dir"))
+            for source in (admin / "config", admin / "HEAD", admin / "index", place / ".git"):
+                # A hard link: Git takes a HEAD that is a symlink for no repository without opening it.
+                secret, kept = self._secret_copy(source), source.read_bytes()
+                source.unlink()
+                os.link(secret, source)
+                try:
+                    with self.subTest("control: status opens it", submodule=name, source=source.name):
+                        with self._watch_kernel_file_opens([secret]) as events:
+                            subprocess.run(["git", *status], cwd=worktree, capture_output=True, check=False)
+                        self.assertTrue(events)
+                    with self.subTest(submodule=name, source=source.name):
+                        self._assert_source_refused(worktree, head, secret, "unreadable_metadata: submodule vendored")
+                finally:
+                    source.unlink()
+                    source.write_bytes(kept)
+            unwatched = self._secret_copy(root / "absent")
+            with self.subTest("its metadata cannot be told", submodule=name):
+                kept = (admin / "HEAD").read_bytes()
+                (admin / "HEAD").write_bytes(b"\n")
+                self._assert_source_refused(worktree, head, unwatched, "unreadable_metadata: submodule vendored")
+                (admin / "HEAD").write_bytes(kept)
+            with self.subTest("its files are another directory's", submodule=name):
+                kept = (admin / "config").read_bytes()
+                self._git(admin, "config", "core.worktree", str(library))
+                self._assert_source_refused(worktree, head, unwatched, "unreadable_metadata: submodule vendored")
+                (admin / "config").write_bytes(kept)
+            with self.subTest("it holds a protected body", submodule=name):
+                body = place / self.BODY
+                body.parent.mkdir(parents=True)
+                body.write_text("SYNTHETIC\n", encoding="utf-8")
+                self._assert_source_refused(worktree, head, body, "unreadable_metadata: submodule vendored")
+                shutil.rmtree(place / "tests")
+            with self.subTest("it is dirty: status itself refuses", submodule=name):
+                (place / "value.txt").write_text("changed\n", encoding="utf-8")
+                for _ in range(2):
+                    asked, ok, message, _events = self._ask_and_lease_watched(head, [])
+                    self.assertIn("skipped_dirty_worktree", asked or "")
+                    self.assertIn("vendored", asked or "")
+                    self.assertFalse(ok, message)
+                self.assertEqual(worktree.stat().st_ino, inode)
+                self.assertEqual((place / "value.txt").read_text(encoding="utf-8"), "changed\n")
+                (place / "value.txt").write_text("one\n", encoding="utf-8")
+
+        with self.subTest("an untracked repository"):
+            nested = worktree / "nested"
+            self._git(worktree, "init", "-q", str(nested))
+            secret = self._secret_copy(nested / ".git" / "HEAD")
+            (nested / ".git" / "HEAD").unlink()
+            os.link(secret, nested / ".git" / "HEAD")
+            with self._watch_kernel_file_opens([secret]) as events:
+                subprocess.run(["git", *status], cwd=worktree, capture_output=True, check=False)
+            self.assertTrue(events, "control: status opens it")
+            self._assert_source_refused(worktree, head, secret, "unreadable_metadata: nested repository nested")
+            shutil.rmtree(nested)
+
+        taken_again()
+        with self.subTest("without its exclusion a checkout holding a submodule is still not rebuilt"):
+            self._disable_sparse(worktree)
+            self._assert_source_refused(worktree, head, self._secret_copy(root / "absent"), "is a submodule")
+
+    def test_a_review_is_dispatched_only_from_the_verified_checkout(self) -> None:
+        """The range's authors are read where the registry's binding says, and nowhere once it refuses."""
+        self._git(self.checkout, "fetch", "-q", "origin")
+        base = self._out(self.checkout, "rev-parse", "origin/dev")
+        head = self._out(
+            self.checkout, "commit-tree", f"{base}^{{tree}}", "-p", base, "-m",
+            f"{self.TASK}: change\n\nLLM-Agent: Codex\nTask-ID: {self.TASK}\nReviewer: Claude\n",
+        )
+        self._git(self.checkout, "update-ref", f"refs/heads/{self.BRANCH}", head)
+        config = self._config()
+        config["agents"] = {
+            name.lower(): {"id": name.lower(), "display_name": name, "provider": name.lower().rstrip("2")}
+            | {"account_pool": name.lower()}
+            for name in ("Claude", "Codex", "Antigravity")
+        }
+        submission = {
+            "pr_number": 1, "branch": self.BRANCH, "base_branch": "dev", "remote_sha": head, "source_head": head,
+            "source_base": base, "source_authors": ["Codex"], "submitted_by": "Antigravity",
+        }
+        task = {
+            "id": self.TASK, "status": "review", "owner": "Antigravity", "reviewer": "Claude", "priority": "P1",
+            "depends_on": [], "branch": self.BRANCH, **self.record_fields, "review_submission": submission,
+        }
+
+        def ask(record: dict, watched: tuple[Path, ...] = ()) -> tuple[bool, str | None, list]:
+            with (
+                mock.patch.object(supervisor.runtime_ai_status, "resolve_task_sha", return_value=head),
+                mock.patch.object(supervisor.runtime_ai_status, "task_pr_ci_status", return_value=("OPEN", "success")),
+                self._watch_kernel_file_opens(list(watched)) as events,
+            ):
+                eligible = dispatch_engine.is_task_review_dispatch_eligible(config, record, "Claude")
+                return eligible, dispatch_policy.review_source_block_reason(config, record, "Claude"), events
+
+        self.assertEqual(ask(task)[:2], (True, None))
+        self.assertIn("source author", dispatch_policy.review_source_block_reason(config, task, "Codex") or "")
+
+        def refused(record: dict, expected: str, watched: tuple[Path, ...] = ()) -> None:
+            for round_number in (1, 2):
+                with mock.patch.object(dispatch_policy, "_git_output") as read, mock.patch.object(
+                    dispatch_policy, "_git_succeeds"
+                ) as asked, mock.patch.object(dispatch_policy, "_inspect_delivery_identity") as scanned:
+                    eligible, reason, events = ask(record, watched)
+                self.assertFalse(eligible, f"round {round_number}")
+                self.assertIn(expected, reason or "", f"round {round_number}")
+                self.assertEqual(events, [])
+                for reader in (read, asked, scanned):
+                    reader.assert_not_called()
+
+        # Already answered once: neither the answer nor its cache outlives the proof.
+        source, origin_config = self.checkout / ".git" / "config", self.origin / "config"
+        for place, expected in (
+            (source, "unreadable_metadata: config"),
+            (origin_config, "unreadable_metadata: origin"),
+        ):
+            with self.subTest("a source is an alias", place=str(place)):
+                kept, secret = place.read_bytes(), self._secret_copy(place)
+                place.unlink()
+                place.symlink_to(secret)
+                refused(task, f"registration_unproven: {self.checkout}: {expected}", (secret,))
+                place.unlink()
+                place.write_bytes(kept)
+        with self.subTest("another repository's checkout"):
+            url = self._out(self.checkout, "remote", "get-url", "origin")
+            self._git(self.checkout, "remote", "set-url", "origin", "https://github.com/alfloop-dev/other.git")
+            refused(task, "repository_checkout_mismatch")
+            self._git(self.checkout, "remote", "set-url", "origin", url)
+        with self.subTest("a repository the registry does not know"):
+            refused({**task, "repository": "alfloop-dev/unheard-of"}, "unknown_repository")
+        with self.subTest("artifacts of several repositories name none"):
+            record = {key: value for key, value in task.items() if key != "repository"}
+            refused(
+                {**record, "artifacts": ["execute-plans/a.md", "front-ai-trading-system/b.md"]}, "ambiguous_repository"
+            )
+        with self.subTest("protection that cannot be read"):
+            refused({**task, "protected_paths": ["../escape"]}, "invalid_task_protection")
+
+        self.assertEqual(ask(task)[:2], (True, None), "proven again: dispatched")
+        for field, value in (
+            ("source_authors", ["Antigravity"]), ("source_base", head), ("branch", "task/other"), ("submitted_by", ""),
+        ):
+            with self.subTest("the submission is still verified by itself", field=field):
+                self.assertFalse(ask({**task, "review_submission": {**submission, field: value}})[0])
 
     def test_refuses_the_older_remote_graft_and_object_sources(self) -> None:
         """What the first origin question, a history question and an object lookup open besides refs and configuration."""

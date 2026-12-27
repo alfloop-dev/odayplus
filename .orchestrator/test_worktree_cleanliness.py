@@ -1009,6 +1009,44 @@ class ProtectedBodyDomainTests(SyntheticBodyDomain, unittest.TestCase):
                     self.assertEqual(asked.returncode == 0, known, "Git's own rule for a ref name")
         head.write_bytes(kept)
 
+    def test_a_remote_leads_where_git_itself_goes(self) -> None:
+        """The path Git hands to ``upload-pack``, or the host or helper it turns to, for every kind of URL."""
+        root, home = self.root / "places", self.root / "places" / "home"
+        for name in ("a b.git", "plain.git", "a%20b.git", "p%00q.git", "a+b.git", "col:on/x.git", "home/x.git"):
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "init", "-q", "--bare", str(root / name)], check=True, capture_output=True)
+        asking = root / "asking"
+        subprocess.run(["git", "init", "-q", str(asking)], check=True, capture_output=True)
+        here, helper = (True, "upload-pack"), (False, "helper")
+        elsewhere = (False, "host")
+        for url, (local, kind) in (
+            (f"{root}/plain.git", here), (f"{root}/plain", here), (f"file://{root}/plain/", here),
+            (f"file://{root}/a%20b.git", here), (f"file://{root}/a b", here), (f"{root}/a%20b.git", here),
+            (f"file://{root}/a%2520b", here), (f"file://{root}/p%00q.git", here), (f"file://{root}/a+b", here),
+            (f"file://{root}/%70lain%2Egit", here), (f"file://localhost{root}/plain.git", here),
+            ("../plain.git", here), ("~/x", here), (f"{root}/col:on/x.git", here),
+            ("host:x", elsewhere), (f"file:{root}/plain.git", elsewhere), ("ssh://host/a%20b", elsewhere),
+            (f"FILE://{root}/plain.git", helper), ("unheard://x/y", helper), (f"ext::git %s {root}/plain.git", helper),
+        ):
+            with self.subTest(url), mock.patch.dict(os.environ, {"HOME": str(home)}):
+                git(asking, "config", "remote.origin.url", url)
+                asked = subprocess.run(
+                    ["git", "ls-remote", "origin"], cwd=asking, check=False, capture_output=True, text=True,
+                    stdin=subprocess.DEVNULL, timeout=60,
+                    env={**os.environ, "GIT_TRACE": "1", "GIT_SSH_COMMAND": "false"},
+                )
+                self.assertEqual(asked.returncode == 0, local, asked.stderr)
+                if local:
+                    place, _name = wc.git_remote_place(url)
+                    self.assertRegex(asked.stderr, r"git-upload-pack \W+?" + re.escape(place) + "'")
+                    self.assertIsNone(wc.git_origin_source_refusal(asking))
+                elif kind == "host":
+                    self.assertIsNone(wc.git_remote_place(url)[0])
+                    self.assertIn("run_command: GIT_PROTOCOL=version=2 false", asked.stderr)
+                    self.assertIsNone(wc.git_origin_source_refusal(asking))
+                else:
+                    self.assertEqual(wc.git_origin_source_refusal(asking), "unreadable_metadata: origin")
+
     def test_an_object_id_is_as_long_as_git_itself_takes_it_to_be(self) -> None:
         """Git answers for every configuration here, so the check cannot drift from what Git uses."""
         shared = self.seed / ".git"
@@ -1037,6 +1075,15 @@ class ProtectedBodyDomainTests(SyntheticBodyDomain, unittest.TestCase):
             (one + extension.format("SHA256"), None), (one + extension.format("sha512") + sha256, None),
             (extension.format("sha512"), None), (one + extension.format(""), None),
             (one + "[extensions]\n\tobjectFormat\n", None), (one + sha256 + "[broken\n", None),
+            # The version is an integer, however Git lets one be spelled.
+            *((version.format(spelled) + sha256, 64) for spelled in ("+1", "01", "0x1", "0X1", '" 1"', "-2")),
+            *((version.format(spelled) + sha1, 40) for spelled in ("+1", "01", "0x1")),
+            (version.format("-1") + sha256, 40), (one + version.format("-1") + sha256, 40),
+            *(
+                (version.format(spelled) + sha256, None)
+                for spelled in ("00", "+0", "0x0", "0k", "02", "1k", "", "one", "08", "1.0", '"1 "', "4294967297")
+            ),
+            ("[core]\n\trepositoryformatversion\n" + sha256, None), (version.format("one") + one + sha256, None),
         ):
             with self.subTest(text):
                 config.write_text(text, encoding="utf-8")

@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from common import normalize_agent_id
-from multi_repo_registry import repository_local_path, resolve_repository, task_repository_id
+from multi_repo_registry import resolve_repository, resolve_task_repository
 from provider_runtime import provider_config, provider_config_entry
 
 REASON_REVIEW_READY = "review_ready_dispatch"
@@ -365,11 +365,13 @@ def immutable_review_source_authors(
     task_id = str(task.get("id") or "").strip()
     source_base = str(submission.get("source_base") or "").strip().lower()
     source_head = str(submission.get("source_head") or "").strip().lower()
-    repository_id = task_repository_id(config, task) or "pantheon"
-    repo_root = repository_local_path(config, repository_id)
-    if repo_root is None or not repo_root.exists():
-        return (), f"no local checkout of {repository_id} to read the submitted range's authorship from"
-    base_branch = delivery_merge_target_branch(config, repository_id)
+    # The registry's own verdict, asked again each time: no Git command may
+    # read the range from a checkout it refused, nor from another in its place.
+    binding = resolve_task_repository(config, task)
+    repo_root = binding.root
+    if repo_root is None:
+        return (), f"no verified checkout to read the submitted range's authorship from: {binding.error}"
+    base_branch = delivery_merge_target_branch(config, binding.repo_id)
     expected_branch = task_branch_name(task, task_id)
     actual_branch = str(submission.get("branch") or "").strip() or None
     merge_commit = str(submission.get("merge_commit") or "").strip().lower()

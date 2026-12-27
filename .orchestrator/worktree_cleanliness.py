@@ -223,10 +223,16 @@ def _git_flag(cwd: Path, key: str) -> str | None:
 
 _MAX_SPARSE_PATTERNS_BYTES = 1 << 20
 _MAX_GIT_SOURCE_BYTES = 1 << 24
+_MAX_GIT_INT = (1 << 31) - 1
 #: What Git's own parsers take for white space.
 _GIT_SPACE = " \t\r\n"
 _CONFIG_INCLUDE = r"^include(if\..*)?\.path$"
-_CONFIG_OBJECT_FORMAT = r"^(core\.repositoryformatversion|extensions\.objectformat)$"
+_CONFIG_OBJECT_FORMAT = r"^extensions\.objectformat$"
+_CONFIG_FORMAT_VERSION = r"^core\.repositoryformatversion$"
+#: Settings that hand a remote to another program, and those that make Git fetch what it misses from one.
+_CONFIG_REMOTE_PROGRAMS = r"^(remote\..*\.(vcs|uploadpack|promisor|partialclonefilter)|extensions\.partialclone)$"
+#: The schemes that lead to another host; Git leaves any other but ``file`` to a remote helper.
+_REMOTE_HOST_SCHEMES = frozenset({"ssh", "git", "git+ssh", "ssh+git", "http", "https", "ftp", "ftps"})
 #: The object formats Git knows, spelled as it demands, and how many digits an id has in each.
 _OBJECT_FORMAT_DIGITS = {"sha1": 40, "sha256": 64}
 #: What Git opens in the shared directory, and in a main checkout's own, before any file of the checkout.
@@ -541,8 +547,11 @@ def _is_ref_name(name: str) -> bool:
     return bool(_REF_NAME.fullmatch(name)) and ".." not in name and "@{" not in name and not name.endswith(".")
 
 
-def _config_values(data: bytes, keys: str) -> list[tuple[str, str]] | None:
+def _config_values(data: bytes, keys: str, *, number: bool = False) -> list[tuple[str, str]] | None:
     """What Git reads for the ``keys`` (a pattern) in the configuration text ``data``, in order; None when it cannot parse it.
+
+    With ``number`` each value is read as Git reads an integer (``+1``, ``01``
+    and ``0x1`` are all 1) and comes back in plain decimal.
 
     Git parses the text itself, so a comment, another section or a quoted
     value counts for exactly what it is.  It runs outside every repository and
@@ -551,7 +560,10 @@ def _config_values(data: bytes, keys: str) -> list[tuple[str, str]] | None:
     """
     try:
         listed = subprocess.run(
-            ["git", "config", "--no-includes", "--file", "-", "-z", "--get-regexp", keys],
+            [
+                "git", "config", "--no-includes", "--file", "-", "-z",
+                *(["--type=int"] if number else []), "--get-regexp", keys,
+            ],
             cwd="/",
             input=data,
             capture_output=True,
@@ -571,8 +583,10 @@ def _object_id_digits(common_dir: Path) -> int | None:
 
     As Git decides it: from the shared configuration alone, no include
     followed, by the last ``extensions.objectFormat`` in a repository of
-    format version 1.  Without any version Git ignores the extension; with
-    another one, or with a format it does not know, it refuses the repository.
+    format version 1, the version being an integer in any of Git's spellings.
+    Without any version, or with -1, Git ignores the extension; with version
+    0 or one above 1, a version that is no integer, or a format it does not
+    know, it refuses the repository.  Any other negative one it takes for 1.
     """
     try:
         config = read_plain_git_file(common_dir / "config", limit=_MAX_GIT_SOURCE_BYTES)
@@ -582,18 +596,20 @@ def _object_id_digits(common_dir: Path) -> int | None:
         return None
     if b"objectformat" not in config.lower():
         return 40  # a key is always spelled out: Git need not be asked
-    values = _config_values(config, _CONFIG_OBJECT_FORMAT)
-    if values is None:
+    listed = _config_values(config, _CONFIG_OBJECT_FORMAT)
+    if not listed:
+        return None if listed is None else 40
+    versions = _config_values(config, _CONFIG_FORMAT_VERSION, number=True)
+    formats = [value for _key, value in listed]
+    if versions is None or not set(formats) <= set(_OBJECT_FORMAT_DIGITS):
         return None
-    formats = [value for key, value in values if key == "extensions.objectformat"]
-    versions = [value for key, value in values if key == "core.repositoryformatversion"]
-    if not formats:
-        return 40
-    if not set(formats) <= set(_OBJECT_FORMAT_DIGITS):
+    numbers = [int(value) for _key, value in versions]
+    if any(abs(number) > _MAX_GIT_INT for number in numbers):
         return None
-    if not versions:
+    version = numbers[-1] if numbers else -1
+    if version == -1:
         return 40
-    return _OBJECT_FORMAT_DIGITS[formats[-1]] if versions[-1] == "1" else None
+    return _OBJECT_FORMAT_DIGITS[formats[-1]] if version <= 1 and version != 0 else None
 
 
 def _head_refusal(git_dir: Path, common_dir: Path, digits: int | None) -> str | None:
@@ -823,25 +839,125 @@ def _registration_record_refusal(git_dir: Path, common_dir: Path, digits: int | 
     return _head_refusal(git_dir, common_dir, digits)
 
 
-def _origin_source_refusal(cwd: Path, protected_paths: tuple[str, ...]) -> str | None:
-    """Why a fetch may not open the repository ``origin`` names, when that is a directory on this host.
+def git_remote_place(url: str) -> tuple[str | None, str]:
+    """``(directory, name)``: the path on this host Git opens for ``url``, if any, and the destination it names.
 
-    Asked of Git, whose own sources were judged just before; it opens nothing at the origin.
+    As Git reads a remote's URL: anything with a scheme is percent-decoded, a
+    ``file://`` one is this host's whatever host it names, and a colon before
+    the first slash names another host.  ValueError when a remote helper would
+    decide where it leads, or it names no path.
+    """
+    if re.match(r"[A-Za-z0-9+.-]*::", url):
+        raise ValueError("a remote helper decides")
+    scheme = re.match(r"([A-Za-z][A-Za-z0-9+.-]*)://", url)
+    if scheme:
+        head, rest = url[: scheme.end()], os.fsencode(url[scheme.end() :])
+        # %00 stays as it is spelled; so does a % no two hexadecimal digits follow.
+        decoded = os.fsdecode(
+            re.sub(rb"%(?!00)([0-9A-Fa-f]{2})", lambda found: bytes([int(found.group(1), 16)]), rest)
+        )
+        if scheme.group(1) in _REMOTE_HOST_SCHEMES:
+            return None, head + decoded
+        if scheme.group(1) != "file":
+            raise ValueError("a remote helper decides")
+        _host, slash, path = decoded.partition("/")
+        if not slash:
+            raise ValueError("no path")
+        return f"/{path}", f"/{path}"
+    if ":" in url.partition("/")[0]:
+        return None, url
+    return url, url
+
+
+def git_origin(cwd: Path) -> tuple[str | None, str | None]:
+    """``(refusal, URL)`` Git answers for ``origin`` in ``cwd``, whose own sources were judged before.
+
+    Neither when there is no origin, or no checkout to ask.  A repository Git
+    itself refuses is no answer.
     """
     answer = _git_metadata(cwd, "remote", "get-url", "origin")
-    if answer is None or answer.returncode != 0:
-        return None  # no origin: nothing is fetched
-    url = os.fsdecode(answer.stdout).removesuffix("\n")
-    named = url.removeprefix("file://")
-    if named == url and ":" in url.partition("/")[0]:
-        return None  # another host, by scheme or by ``host:path``
-    for spelled in (named, f"{named}.git"):
+    if answer is not None and answer.returncode == 0:
+        return None, os.fsdecode(answer.stdout).removesuffix("\n")
+    if answer is not None and answer.returncode == 2:
+        return None, None
+    return (None if _git_directories(cwd) == _GitDirectories(None) else "unreadable_metadata: origin"), None
+
+
+def git_origin_source_refusal(cwd: Path, *, protected_paths: tuple[str, ...] = ()) -> str | None:
+    """Why Git may not open what the remotes of ``cwd`` lead to, when that is on this host.
+
+    ``origin``, which a fetch opens, and every remote Git turns to by itself
+    for an object it misses (a promisor), which any reading of history may.
+    Where each leads is decided as Git does (``git_remote_place``) and judged
+    before Git goes there; one whose destination another program decides
+    refuses.  Asked of Git, whose own sources in ``cwd`` were judged before;
+    that opens nothing at the remote.
+    """
+    refusal, url = git_origin(cwd)
+    if refusal:
+        return refusal
+    listed = _git_metadata(cwd, "config", "-z", "--get-regexp", _CONFIG_REMOTE_PROGRAMS)
+    if listed is None or listed.returncode not in {0, 1}:
+        return None if _git_directories(cwd) == _GitDirectories(None) else "unreadable_metadata: origin"
+    programs: set[tuple[str, str]] = set()
+    remotes = {"origin": url}
+    for record in listed.stdout.split(b"\0"):
+        key, _, value = os.fsdecode(record).partition("\n")
+        if key == "extensions.partialclone":
+            remotes.setdefault(value, None)
+        elif key:
+            name, _, setting = key.removeprefix("remote.").rpartition(".")
+            if setting in {"vcs", "uploadpack"}:
+                programs.add((name, setting))
+            elif setting == "partialclonefilter" or value.lower() not in {"false", "no", "off", "0"}:
+                remotes.setdefault(name, None)
+    for name, url in remotes.items():
+        unsafe = f"unreadable_metadata: {'origin' if name == 'origin' else f'remote {name}'}"
+        if name != "origin":
+            answer = _git_metadata(cwd, "remote", "get-url", name)
+            if answer is None or answer.returncode != 0:
+                return unsafe
+            url = os.fsdecode(answer.stdout).removesuffix("\n")
+        if url is None:
+            continue  # no origin: nothing is fetched
         try:
-            place = _named_by_git(Path(os.path.realpath(cwd)), spelled)
+            place, _name = git_remote_place(url)
+        except ValueError:
+            return unsafe
+        if (name, "vcs") in programs or (place is not None and (name, "uploadpack") in programs):
+            return unsafe
+        if place is not None and _remote_directory_refusal(cwd, place, protected_paths):
+            return unsafe
+    return None
+
+
+def _remote_directory_refusal(cwd: Path, place: str, protected_paths: tuple[str, ...]) -> str | None:
+    """Why Git may not open the repository, link file or bundle at ``place``, or beside it as ``.git``; None when absent."""
+    base = Path(os.path.realpath(cwd))
+    if not place.startswith(("/", "~")):  # Git leaves for the top of the checkout first
+        found = _git_metadata_path(cwd, "rev-parse", "--show-toplevel") or _git_metadata_path(
+            cwd, "rev-parse", "--absolute-git-dir"
+        )
+        if found is None:
+            return "unreadable_metadata: git directory"
+        base = found
+    spellings = [place]
+    if place.startswith("~"):  # a bundle of that very name, or a home directory
+        spellings.append(os.path.expanduser(place))
+    for spelled in [found for name in spellings for found in (name, f"{name.rstrip('/')}.git") if found != ".git"]:
+        try:
+            target = _named_by_git(base, spelled)
         except (OSError, ValueError):
-            return "unreadable_metadata: origin"
-        if os.path.isdir(place) and git_metadata_source_refusal(place, protected_paths=protected_paths):
-            return "unreadable_metadata: origin"
+            return "it does not name one place"
+        refusal = (
+            git_metadata_source_refusal(target, protected_paths=protected_paths)
+            if os.path.isdir(target)
+            else _rule_file_refusal(
+                target, lambda name: in_protected_body_domain(name, frozen_paths=protected_paths)
+            )
+        )
+        if refusal:
+            return refusal
     return None
 
 
@@ -902,7 +1018,7 @@ def git_repository_source_refusal(cwd: Path | str, *, protected_paths: tuple[str
         )
         if refusal and os.path.lexists(git_dir):
             return f"{git_dir}: {refusal}"
-    refusal = _origin_source_refusal(Path(cwd), protected_paths)
+    refusal = git_origin_source_refusal(Path(cwd), protected_paths=protected_paths)
     return f"{cwd}: {refusal}" if refusal else None
 
 
@@ -1177,6 +1293,49 @@ def _scan_untracked_worktree(
     return _UntrackedScan(entries=sorted(untracked), unsafe_nested_git=sorted(unsafe_nested_git))
 
 
+def _nested_checkout_refusal(
+    root: Path,
+    submodules: Iterable[str],
+    untracked: Iterable[str],
+    prefixes: tuple[str, ...],
+    source_paths: tuple[str, ...],
+) -> str | None:
+    """Why status in ``root`` may not enter a repository inside it: a populated submodule, or an untracked one.
+
+    Git takes the ``.git`` right there, never one further up, follows it, and
+    runs status of its own in a submodule.  Its sources obey
+    ``git_metadata_source_refusal``, and a submodule must also be the checkout
+    at that very place and hold no protected body
+    (``protected_body_checkout_refusal``, which goes on to the submodules
+    inside).  One that is not populated is not entered.
+    """
+    outer = _git_directories(root, prefixes, source_paths)
+    submodules = set(submodules)
+    for path in sorted(submodules | set(untracked)):
+        place = root / path
+        kind = "submodule" if path in submodules else "nested repository"
+        unproven = f"unreadable_metadata: {kind} {path}"
+        try:
+            if any(stat.S_ISLNK((root / name).lstat().st_mode) for name in (*_ancestors(path), path)):
+                return unproven
+            (place / ".git").lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            return unproven
+        inner = _git_directories(place, prefixes, source_paths)
+        if kind == "submodule" and (inner.git_dir is None or inner.git_dir == outer.git_dir):
+            return unproven
+        refusal = git_metadata_source_refusal(place, prefixes=prefixes, protected_paths=source_paths)
+        if not refusal and kind == "submodule":
+            if _git_metadata_path(place, "rev-parse", "--show-toplevel") != place.resolve():
+                return unproven
+            refusal = protected_body_checkout_refusal(place, prefixes=prefixes, source_paths=source_paths)
+        if refusal:
+            return f"{unproven}: {refusal}"
+    return None
+
+
 def protected_body_checkout_refusal(
     worktree_path: Path | str,
     *,
@@ -1184,6 +1343,7 @@ def protected_body_checkout_refusal(
     require_sparse: bool = False,
     target: str | None = None,
     frozen_paths: tuple[str, ...] = (),
+    source_paths: tuple[str, ...] = (),
 ) -> str | None:
     """Why status, hashing, copying, or checking ``target`` out could touch a domain body here.
 
@@ -1207,10 +1367,16 @@ def protected_body_checkout_refusal(
     entries, read from tree objects only, need the same exclusion already in
     place, so a checkout without one is refused before Git writes anything,
     even when it holds no domain entry yet.
+
+    Status enters every populated submodule and asks an untracked repository
+    for its HEAD, so those are held to the same rules first
+    (``_nested_checkout_refusal``).  ``source_paths`` are the task's protected
+    paths, frozen or not: what Git may not open as a source of its own.
     """
     prefixes = _domain_prefixes(prefixes)
     root = Path(worktree_path)
-    unsafe_source = git_metadata_source_refusal(root, prefixes=prefixes, protected_paths=frozen_paths)
+    source_paths = tuple(dict.fromkeys((*frozen_paths, *source_paths)))
+    unsafe_source = git_metadata_source_refusal(root, prefixes=prefixes, protected_paths=source_paths)
     if unsafe_source:
         return unsafe_source
     listed = _git_metadata(root, "ls-files", "-z", "-t", "--stage")
@@ -1321,6 +1487,12 @@ def protected_body_checkout_refusal(
                 break
     if body_refusal is None and scan.unsafe_nested_git:
         return "unreadable_metadata: untracked entries"
+    if body_refusal is None:
+        nested_refusal = _nested_checkout_refusal(
+            root, submodule_paths, [path[:-1] for path in scan.entries if path.endswith("/")], prefixes, source_paths
+        )
+        if nested_refusal:
+            return nested_refusal
     if body_refusal is not None:
         return f"{SPARSE_CHECKOUT_DISABLED}; {body_refusal}" if sparse_disabled else body_refusal
     if sparse_disabled:
@@ -2052,11 +2224,13 @@ def protected_task_checkout_refusal(
     """
     frozen_paths = protected if frozen_base is not None else ()
     if worktree_path is not None and check_index:
-        body_refusal = protected_body_checkout_refusal(worktree_path, frozen_paths=frozen_paths)
+        body_refusal = protected_body_checkout_refusal(worktree_path, frozen_paths=frozen_paths, source_paths=protected)
         if body_refusal:
             return f"protected_metadata_refused: {body_refusal}"
     if checkout_into is not None:
-        body_refusal = protected_body_checkout_refusal(checkout_into, target=commit, frozen_paths=frozen_paths)
+        body_refusal = protected_body_checkout_refusal(
+            checkout_into, target=commit, frozen_paths=frozen_paths, source_paths=protected
+        )
         if body_refusal:
             return f"protected_metadata_refused: {body_refusal}"
     if not protected:
@@ -2889,7 +3063,7 @@ def inspect_worktree(
             if not metadata.ok:
                 body_refusal = f"{metadata.reason}: {metadata.detail}"
         if not body_refusal:
-            body_refusal = protected_body_checkout_refusal(path)
+            body_refusal = protected_body_checkout_refusal(path, source_paths=protected)
     if body_refusal:
         return WorktreeInspection(
             kind="protected_metadata_refused",
