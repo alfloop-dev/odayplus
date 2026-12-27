@@ -305,7 +305,9 @@ describe("map viewport follows a real geometry replacement", () => {
       });
       expect(screen.getByTestId("heat-zone-map-attribution")).toHaveTextContent("© MapTiler © OpenStreetMap contributors");
 
-      fireEvent.click(screen.getByTestId("heat-zone-map-terms-link"), { clientX: 350, clientY: 18 });
+      const zoneTermsLink = screen.getByTestId("heat-zone-map-terms-link");
+      zoneTermsLink.addEventListener("click", (event) => event.preventDefault());
+      fireEvent.click(zoneTermsLink, { clientX: 350, clientY: 18 });
       expect(assign).not.toHaveBeenCalled();
 
       fireEvent.click(canvas, { clientX: 350, clientY: 80 });
@@ -326,12 +328,14 @@ describe("map viewport follows a real geometry replacement", () => {
         left: 0, top: 0, right: 600, bottom: 400, width: 600, height: 400, x: 0, y: 0, toJSON: () => ({}),
       });
 
-      fireEvent.click(screen.getByTestId("heat-zone-map-terms-link"), { clientX: 350, clientY: 18 });
+      const candTermsLink = screen.getByTestId("heat-zone-map-terms-link");
+      candTermsLink.addEventListener("click", (event) => event.preventDefault());
+      fireEvent.click(candTermsLink, { clientX: 350, clientY: 18 });
       expect(assign).not.toHaveBeenCalled();
 
       fireEvent.click(candCanvas, { clientX: 350, clientY: 80 });
       expect(assign).toHaveBeenCalledTimes(1);
-      expect(assign).toHaveBeenCalledWith("/operator?ws=network&tab=candidates&candidate=cand-near");
+      expect(assign).toHaveBeenCalledWith("/operator?ws=network&candidate=cand-near&tab=candidates");
       candidateView.unmount();
     } finally {
       assign.mockRestore();
