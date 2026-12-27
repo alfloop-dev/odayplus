@@ -5598,6 +5598,8 @@ REVIEW_PROVENANCE_FIELDS = frozenset(
         "last_task_event",
         "note_history",
         "review_reopen_history",
+        "automated_verification",
+        "verification_invalidation_history",
         # The scheduler's takeover record: only a reassignment that moved the
         # work may name its successor, and only `assign` itself retires it.
         "handoff_authorization",
@@ -8549,6 +8551,8 @@ _FORBIDDEN_OPTIONAL_PIN_CORRECTION_TASK_KEYS = (
     "last_task_event",
     "note_history",
     "review_reopen_history",
+    "automated_verification",
+    "verification_invalidation_history",
     "last_reopened_at",
     "last_reopened_by",
     "last_reopened_reason",
@@ -10431,14 +10435,14 @@ def task_command_event(
     task: dict[str, Any], *, timestamp: str, actor: str, kind: str, message: str,
     **details: Any,
 ) -> dict[str, Any]:
-    """Version native note/reopen/progress events inside the existing task record.
+    """Version native task events inside the existing task record.
 
     Contract v1: event_id is opaque; event_version is monotonic *per task*,
     allocated under the canonical command lock, not a timestamp, log offset or
     board write revision. Match task_id + event_id + event_version; an append
     to the activity log alone does not prove the task write committed. Missing
     fields on legacy tasks mean unknown history, not an adjudication. Only
-    these commands advance task_event_version.
+    native, versioned commands advance task_event_version.
 
     last_task_event is the latest observation, not a resolution marker. Notes
     live in note_history; reviewer reopens live in review_reopen_history and
@@ -11201,6 +11205,49 @@ def command_verify_automated(state: dict[str, Any], args: list[str]) -> None:
             evidence_ref=evidence_ref,
         )
     )
+
+
+def command_invalidate_verification(state: dict[str, Any], args: list[str]) -> None:
+    """Withdraw automated evidence without granting a tier, a decision or a new assignment."""
+    task_id = args[0].strip() if args else ""
+    message = " ".join(part.strip() for part in args[1:] if part.strip())
+    if not task_id or not message:
+        raise SystemExit("Usage: invalidate_verification <task-id> <reason...>")
+    actor = current_actor_validated(default="")
+    task = get_task(state, task_id)
+    if task is None:
+        raise SystemExit(f"Unknown task: {task_id}")
+    owner = canonical_agent_name(task.get("owner"))
+    reviewer = canonical_agent_name(task.get("reviewer"))
+    if actor in NON_WORKER_ACTORS or actor not in {owner, reviewer}:
+        raise SystemExit(f"Only a worker assigned as owner or reviewer can invalidate verification for {task_id}")
+
+    record = task.get("automated_verification")
+    if not isinstance(record, dict) or not record:
+        raise SystemExit(f"No automated verification record to invalidate for {task_id}")
+    history = task.get("verification_invalidation_history", [])
+    if not isinstance(history, list):
+        raise SystemExit("Invalid verification_invalidation_history; refusing to overwrite evidence")
+
+    timestamp = iso_now()
+    event = task_command_event(
+        task,
+        timestamp=timestamp,
+        actor=actor,
+        kind="automated_verification_invalidated",
+        message=message,
+        invalidated_verification=deepcopy(record),
+        prior_gate_status=task.get("gate_status"),
+    )
+    history.append(deepcopy(event))
+    task["verification_invalidation_history"] = history
+    del task["automated_verification"]
+    # Only verify_automated's own marker represents a previously pending human gate.
+    # It did not retain the original suffix. Do not invent a waiting actor or alter a blocker.
+    if task.get("gate_status") in ("automated_verified_tier0", "automated_verified_tier1"):
+        task["gate_status"] = "pending_human_verification"
+    task["last_update"] = timestamp
+    append_log(event)
 
 
 def command_note(state: dict[str, Any], args: list[str]) -> None:
@@ -15706,6 +15753,7 @@ def emit_status_checks_for_changed_tasks(state_before: dict[str, Any], state_aft
                 "approve",
                 "submit_review",
                 "verify_automated",
+                "invalidate_verification",
                 "reopen",
                 "handoff",
                 "progress",
@@ -15792,6 +15840,7 @@ MUTATING_COMMANDS = {
     "progress": command_progress,
     "note": command_note,
     "verify_automated": command_verify_automated,
+    "invalidate_verification": command_invalidate_verification,
     "reopen": command_reopen,
     "re_review": command_re_review,
     "re-review": command_re_review,

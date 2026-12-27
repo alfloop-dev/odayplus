@@ -9395,6 +9395,65 @@ class TaskEventPersistenceTests(unittest.TestCase):
     def task(self, state: dict[str, Any] | None = None) -> dict[str, Any]:
         return ai_status.get_task(state if state is not None else ai_status.load_state(), self.TASK_ID)
 
+    def test_invalidation_retains_evidence_through_notes_rotation_and_reverification(self) -> None:
+        initial = self.task(self.run_command("Pi", "note", self.TASK_ID, "keep the first note"))
+        notes = initial["note_history"]
+        state = self.run_command("Pi", "verify_automated", self.TASK_ID, "tier1", "first.json", "first")
+        old = self.task(state)
+        evidence = old["automated_verification"]
+        state = self.run_command("Codex", "invalidate_verification", self.TASK_ID, "wrong", "release")
+        task = self.task(state)
+        self.assertNotIn("automated_verification", task)
+        self.assertFalse(ai_status.task_has_valid_automated_verification(task))
+        self.assertEqual(task["acceptance_tier"], "tier1")
+        self.assertEqual(task["next"], old["next"])
+        self.assertEqual(task["note_history"], notes)
+        event = task["last_task_event"]
+        self.assertEqual(event["type"], "automated_verification_invalidated")
+        self.assertEqual(event["message"], "wrong release")
+        self.assertEqual(event["agent"], "Codex")
+        self.assertEqual(event["task_id"], self.TASK_ID)
+        self.assertEqual(event["event_schema_version"], 1)
+        self.assertEqual(event["event_version"], old["task_event_version"] + 1)
+        self.assertEqual(task["task_event_version"], event["event_version"])
+        self.assertEqual(event["invalidated_verification"], evidence)
+        self.assertEqual(task["verification_invalidation_history"], [event])
+        self.assertEqual(ai_status.load_logs()[-1], event)
+        with self.assertRaisesRegex(SystemExit, "No automated verification"):
+            self.run_command("Pi", "invalidate_verification", self.TASK_ID, "repeat")
+        self.assertEqual(self.task(), task)
+
+        with (
+            mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 1),
+            mock.patch.object(ai_status, "LOG_ROTATE_KEEP_LINES", 0),
+        ):
+            self.run_command("Codex", "note", self.TASK_ID, "retain context")
+            state = self.run_command("Pi", "verify_automated", self.TASK_ID, "tier0", "second.json", "second")
+            self.assertTrue(ai_status.task_has_valid_automated_verification(self.task(state)))
+            state = self.run_command("Pi", "invalidate_verification", self.TASK_ID, "wrong second build")
+        task = self.task(state)
+        history = task["verification_invalidation_history"]
+        self.assertEqual(history[0], event)
+        self.assertEqual(history[1], task["last_task_event"])
+        self.assertNotEqual(history[1]["event_id"], event["event_id"])
+        self.assertEqual(history[1]["event_version"], event["event_version"] + 3)
+        self.assertEqual(history[1]["invalidated_verification"]["evidence_ref"], "second.json")
+        self.assertEqual(task["note_history"][0], notes[0])
+        self.assertNotIn("verification_invalidation_history", ai_status.get_task(state, self.OTHER_ID))
+
+    def test_assign_cannot_inject_verification_or_replace_invalidation_evidence(self) -> None:
+        old = self.task()
+        for field, value in (
+            ("automated_verification", {"tier": "tier1", "status": "passed"}),
+            ("verification_invalidation_history", []),
+        ):
+            with self.subTest(field=field), mock.patch.dict(
+                os.environ, {"TASK_METADATA_JSON": json.dumps({field: value})}
+            ):
+                with self.assertRaisesRegex(SystemExit, "review provenance"):
+                    self.run_command("Pi", "assign", self.TASK_ID, "Pi", "Codex")
+                self.assertEqual(self.task(), old)
+
     def test_note_survives_progress_same_second_other_task_and_native_rotation(self) -> None:
         state = self.run_command("Codex", "note", self.TASK_ID, "Waiting for a decision")
         original = self.task(state)["note_history"][0]
@@ -14986,6 +15045,7 @@ class ActorCommandMutationGuardTests(unittest.TestCase):
         "start": [TASK_ID, "starting"],
         "progress": [TASK_ID, "still going"],
         "note": [TASK_ID, "a note"],
+        "invalidate_verification": [TASK_ID, "evidence refers to an older release"],
         "verify_automated": [TASK_ID, "tier1", "receipts/visual.json", "automated verification passed"],
         "reopen": [TASK_ID, "reopening"],
         "re_review": [TASK_ID, "re-reviewing"],
@@ -20088,6 +20148,132 @@ class TieredAutomatedVerificationTests(unittest.TestCase):
             "verified_by": "Antigravity2",
             "verified_at": "2026-12-20T14:00:00Z",
         }
+
+    def test_invalidation_only_withdraws_evidence_and_preserves_blocks_and_tier(self) -> None:
+        for tier in ("tier0", "tier1"):
+            with self.subTest(tier=tier), (
+                mock.patch.dict(os.environ, {"AI_NAME": "Claude"})
+            ), mock.patch.object(ai_status, "append_log") as log:
+                task = {
+                    "id": "ODP-WITHDRAW-001", "owner": "Claude", "reviewer": "Codex",
+                    "status": "blocked", "waiting_for": "Human/Ops", "next": "keep this instruction",
+                    "gate_status": "pending_human_review", "acceptance_tier": tier,
+                    "automated_verification": self._passed_record(tier),
+                    "note_history": [{"message": "historical note"}], "review_reopen_history": [{"round": 2}],
+                    "production_gate": True,
+                }
+                state = {"tasks": [task], "blockers": [{"status": "open", "task_id": task["id"]}], "handoffs": []}
+                before = copy.deepcopy(state)
+                ai_status.command_invalidate_verification(state, [task["id"], "tier0 passed", "is obsolete"])
+                log.assert_called_once_with(task["last_task_event"])
+                expected = before["tasks"][0]
+                evidence = expected.pop("automated_verification")
+                self.assertEqual(task["last_task_event"]["invalidated_verification"], evidence)
+                for field in ("last_update", "last_task_event", "task_event_version", "verification_invalidation_history"):
+                    self.assertIn(field, task)
+                    task.pop(field)
+                self.assertEqual(state, before)
+
+    def test_invalidate_reinstates_human_gate_and_retains_approved_head_as_history(self) -> None:
+        head = "a" * 40
+        task = {
+            "id": "ODP-SOFT-001", "status": "review_approved", "owner": "Claude", "reviewer": "Codex",
+            "gate_status": "pending_human_visual_signoff", "approved_head": head,
+        }
+        state = {"tasks": [task], "blockers": [], "handoffs": []}
+        with (
+            mock.patch.dict(os.environ, {"AI_NAME": "Claude"}),
+            mock.patch.object(ai_status, "append_log"),
+            mock.patch.object(ai_status, "resolve_task_sha", return_value=head),
+            mock.patch.object(ai_status, "task_repository_slug_safe", return_value="example/repo"),
+        ):
+            before_payload = ai_status.task_review_status_payload(task, "review_approved", state=state)
+            self.assertIsNotNone(before_payload)
+            self.assertEqual((before_payload["sha"], before_payload["state"]), (head, "pending"))
+
+            ai_status.command_verify_automated(state, [task["id"], "tier1", "test.json", "done"])
+            self.assertIsNone(ai_status.task_review_gate_obligation_hold_reason(task, state=state))
+            verified_payload = ai_status.task_review_status_payload(task, "review_approved", state=state)
+            self.assertIsNotNone(verified_payload)
+            self.assertEqual((verified_payload["sha"], verified_payload["state"]), (head, "success"))
+
+            old = copy.deepcopy(state)
+            ai_status.command_invalidate_verification(state, [task["id"], "stale build"])
+            self.assertEqual(task["gate_status"], "pending_human_verification")
+            self.assertEqual(task["approved_head"], head)
+            self.assertIn("pending_human", ai_status.task_review_gate_obligation_hold_reason(task, state=state))
+            invalidated_payload = ai_status.task_review_status_payload(task, "review_approved", state=state)
+            self.assertIsNotNone(invalidated_payload)
+            self.assertEqual((invalidated_payload["sha"], invalidated_payload["state"]), (head, "pending"))
+
+            with mock.patch.object(ai_status, "emit_task_review_status_check") as emit:
+                ai_status.emit_status_checks_for_changed_tasks(old, state, "invalidate_verification", [task["id"]])
+                emit.assert_called_once_with(task, "review_approved")
+            ai_status.command_verify_automated(state, [task["id"], "tier0", "fresh.json", "fresh"])
+            self.assertTrue(ai_status.task_has_valid_automated_verification(task))
+            self.assertEqual(task["gate_status"], "automated_verified_tier0")
+
+    def test_invalidate_f11_shaped_blocked_record_without_prior_event_version(self) -> None:
+        evidence = self._passed_record("tier1")
+        task = {
+            "id": "ODP-F11-SHAPE-001",
+            "status": "blocked",
+            "waiting_for": "Human/Ops",
+            "gate_status": None,
+            "acceptance_tier": "tier1",
+            "owner": "Claude2",
+            "reviewer": "Claude",
+            "automated_verification": copy.deepcopy(evidence),
+        }
+        state = {"tasks": [task], "blockers": [], "handoffs": []}
+        with mock.patch.dict(os.environ, {"AI_NAME": "Claude"}), mock.patch.object(ai_status, "append_log") as log:
+            ai_status.command_invalidate_verification(state, [task["id"], "withdrawing obsolete tier1 receipt"])
+        self.assertNotIn("automated_verification", task)
+        self.assertEqual(task["status"], "blocked")
+        self.assertEqual(task["waiting_for"], "Human/Ops")
+        self.assertIsNone(task["gate_status"])
+        self.assertEqual(task["acceptance_tier"], "tier1")
+        self.assertEqual(task["task_event_version"], 1)
+        history = task["verification_invalidation_history"]
+        self.assertEqual(len(history), 1)
+        event = history[0]
+        self.assertEqual(event["event_version"], 1)
+        self.assertEqual(event["agent"], "Claude")
+        self.assertIsNone(event["prior_gate_status"])
+        self.assertEqual(event["invalidated_verification"], evidence)
+        self.assertEqual(task["last_task_event"], event)
+        log.assert_called_once_with(event)
+
+    def test_invalidation_rejections_preserve_version_record_history_and_log(self) -> None:
+        key = "ODP-WITHDRAW-002"
+        for actor, args, fields in (
+            ("Claude", [], {}),
+            ("Claude", ["", "reason"], {}),
+            ("Claude", [key], {}),
+            ("Claude", [key, "   ", ""], {}),
+            ("Claude", ["ODP-MISSING", "reason"], {}),
+            ("", [key, "reason"], {}),
+            ("Human/Ops", [key, "reason"], {"owner": "Human/Ops"}),
+            ("Orchestrator", [key, "reason"], {"reviewer": "Orchestrator"}),
+            ("Antigravity2", [key, "reason"], {}),
+            ("Claude", [key, "reason"], {"automated_verification": None}),
+            ("Claude", [key, "reason"], {"automated_verification": "bad"}),
+            ("Claude", [key, "reason"], {"verification_invalidation_history": {}}),
+            ("Claude", [key, "reason"], {"task_event_version": True}),
+        ):
+            task = {
+                "id": key, "owner": "Claude", "reviewer": "Codex", "status": "in_progress",
+                "automated_verification": self._passed_record(), **fields,
+            }
+            state = {"tasks": [task], "blockers": [], "handoffs": []}
+            before = copy.deepcopy(state)
+            with self.subTest(actor=actor, args=args, fields=fields), (
+                mock.patch.dict(os.environ, {"AI_NAME": actor})
+            ), mock.patch.object(ai_status, "append_log") as log:
+                with self.assertRaises(SystemExit):
+                    ai_status.command_invalidate_verification(state, args)
+                self.assertEqual(state, before)
+                log.assert_not_called()
 
     def test_tier0_and_tier1_with_valid_automated_verification_clear_soft_human_gates(self) -> None:
         for tier in ("tier0", "tier1"):
