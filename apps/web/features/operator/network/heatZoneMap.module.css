@@ -1,7 +1,12 @@
 /* Canonical Package 10 network map runtime. */
 .mapShell {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto minmax(380px, 1fr) auto;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   min-height: 520px;
   overflow: hidden;
   border: 1px solid var(--odp-color-border-default);
@@ -177,7 +182,11 @@
 
 .mapCanvas {
   position: relative;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   min-height: 380px;
+  overflow: hidden;
 }
 
 .deckOverlay {
