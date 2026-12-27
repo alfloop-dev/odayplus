@@ -952,7 +952,10 @@ class ProtectedBodyDomainTests(SyntheticBodyDomain, unittest.TestCase):
         (heads / "one").write_text("ref: refs/heads/two\n", encoding="utf-8")
         (heads / "two").write_text("ref: refs/heads/one\n", encoding="utf-8")
         (shared / "HEAD").write_text("ref:refs/heads/one\n", encoding="utf-8")
-        self.assertIsNone(wc.git_metadata_source_refusal(self.seed))  # a loop ends; Git refuses it itself
+        # A loop ends, but tells nobody which branch is held.
+        self.assertIn("unreadable_metadata: HEAD", wc.git_metadata_source_refusal(self.seed) or "")
+        for name in ("one", "two"):
+            (heads / name).unlink()
         # A pushed ``one`` leaves no room for a pushed ``one/below``: absent, not unsafe -- unless ``one`` is an alias.
         pushed = shared / "refs" / "remotes" / "origin" / "one"
         pushed.parent.mkdir(parents=True, exist_ok=True)
@@ -964,6 +967,7 @@ class ProtectedBodyDomainTests(SyntheticBodyDomain, unittest.TestCase):
         self.assertIn("refs/remotes/origin/one", wc.git_metadata_source_refusal(self.seed) or "")
         pushed.unlink()
         (shared / "HEAD").write_text("ref:refs/heads/one\n", encoding="utf-8")
+        (heads / "one").write_text("ref: refs/heads/two\n", encoding="utf-8")
         (heads / "two").write_text("ref: refs/bisect/bad\n", encoding="utf-8")
         (shared / "refs" / "bisect").mkdir(exist_ok=True)
         (shared / "refs" / "bisect" / "bad").symlink_to(secret)
@@ -972,9 +976,75 @@ class ProtectedBodyDomainTests(SyntheticBodyDomain, unittest.TestCase):
         self.assertEqual(events, [])
         (shared / "refs" / "bisect" / "bad").unlink()
         (shared / "HEAD").write_bytes(kept)
+        (heads / "one").unlink()
         (heads / "two").write_text("ref: MERGE_AUTOSTASH\n", encoding="utf-8")
-        self.assertIsNone(wc.git_metadata_source_refusal(self.seed))
+        self.assertIn("refs/heads/two", wc.git_metadata_source_refusal(self.seed) or "")
         self.assertIn("refs/heads/two", wc.git_repository_source_refusal(self.seed) or "")
+
+    def test_a_head_is_told_apart_or_refuses(self) -> None:
+        head = self.seed / ".git" / "HEAD"
+        kept = head.read_bytes()
+        commit = git(self.seed, "rev-parse", "HEAD").strip().encode()
+        for content, known in (
+            (commit, True), (commit + b"\n", True), (commit.upper() + b" trailing\n", True),
+            (b"ref: refs/heads/unborn\n", True), (b"ref:refs/heads/a/b.c \n", True),
+            (b"", False), (b"\n", False), (commit[:39] + b"\n", False), (commit + b"0\n", False),
+            (commit + b"0" * 24 + b"\n", False),  # an id of the other length, which this repository does not use
+            (b"ref:\n", False), (b"ref: HEAD\n", False), (b"refs/heads/main\n", False),
+            *((b"ref: refs/heads/" + name + b"\n", False) for name in (
+                b"", b"/x", b"x/", b".x", b"x/.y", b"x.lock", b"x.lock/y", b"x.", b"x..y", b"x@{y", b"x y", b"x\ny",
+                b"x~", b"x^", b"x:", b"x?", b"x*", b"x[", b"x\\y", b"x\x7f",
+            )),
+        ):
+            with self.subTest(content):
+                head.write_bytes(content)
+                refusal = wc.git_metadata_source_refusal(self.seed)
+                if known:
+                    self.assertIsNone(refusal)
+                else:
+                    self.assertIn("unreadable_metadata: HEAD", refusal or "")
+                if content.startswith(b"ref: refs/heads/") and b"\n" not in content[:-1]:
+                    named = content.removeprefix(b"ref: ").removesuffix(b"\n")
+                    asked = subprocess.run([b"git", b"check-ref-format", named], check=False, capture_output=True)
+                    self.assertEqual(asked.returncode == 0, known, "Git's own rule for a ref name")
+        head.write_bytes(kept)
+
+    def test_object_stores_are_followed_to_the_end(self) -> None:
+        objects = self.seed / ".git" / "objects"
+        stores = [self.root / name / "objects" for name in ("lent-one", "lent-two")]
+        for store in stores:
+            (store / "info").mkdir(parents=True)
+        (objects / "info" / "alternates").write_text(f"../../../lent-one/objects\n{self.root / 'gone'}\n", encoding="utf-8")
+        (stores[0] / "info" / "alternates").write_text(f"{stores[1]}\n", encoding="utf-8")
+        (stores[1] / "info" / "alternates").write_text(f"{objects}\n", encoding="utf-8")  # a loop ends
+        self.assertIsNone(wc.git_metadata_source_refusal(self.seed))
+        secret = self.root / "aliased-body.txt"
+        secret.write_bytes(b"")
+        pack = stores[1] / "pack"
+        pack.mkdir()
+        os.utime(pack, (0, 0))
+        self.assertIsNone(wc.git_metadata_source_refusal(self.seed))
+        (pack / "pack-0.idx").symlink_to(secret)
+        self.assertEqual(wc.git_metadata_source_refusal(self.seed), "unreadable_metadata: objects/info/alternates")
+        (pack / "pack-0.idx").unlink()
+        for line in ('"quoted"', f"{self.root}/guarded/zone"):
+            with self.subTest(line):
+                (stores[1] / "info" / "alternates").write_text(f"{line}\n", encoding="utf-8")
+                self.assertIsNotNone(wc.git_metadata_source_refusal(self.seed, protected_paths=("guarded/zone",)))
+        (objects / "info" / "alternates").unlink()
+        self.assertIsNone(wc.git_metadata_source_refusal(self.seed))
+
+    def test_a_directory_of_objects_seen_plain_is_read_again_once_it_changed(self) -> None:
+        place = self.root / "store"
+        place.mkdir()
+        (place / "one").write_bytes(b"")
+        later = time.time_ns() + 5_000_000_000
+        with mock.patch.object(wc.time, "time_ns", return_value=later):
+            self.assertTrue(wc._plain_object_directory(place))
+            with mock.patch.object(wc.os, "scandir", side_effect=AssertionError("read again")):
+                self.assertTrue(wc._plain_object_directory(place))
+            (place / "two").symlink_to(place / "one")
+            self.assertFalse(wc._plain_object_directory(place))
 
     def test_a_bare_repository_is_judged_like_any_other(self) -> None:
         bare = self.root / "bare.git"

@@ -1785,7 +1785,9 @@ def observe_worker_worktree_activity(
                 "repository": worker.get("repository_id"),
             }
         repo_root, _repo_source = worker_task_repo_root(config, task_record)
-        if repo_root is None or not _worktree_matches_repo_common_dir(repo_root, worktree_path):
+        if repo_root is None or not _worktree_matches_repo_common_dir(
+            repo_root, worktree_path, protected_paths=_worker_recorded_protected_paths(worker, task_record)
+        ):
             return _worker_worktree_activity_failure(worker, "untrusted_repository")
         expected_branch = str(worker.get("workspace_branch") or "").strip()
         if not expected_branch:
@@ -3510,6 +3512,18 @@ def _seed_file_records(
     return records
 
 
+def _also_protecting(task: dict[str, Any] | None, protected_paths: tuple[str, ...]) -> dict[str, Any] | None:
+    """``task`` as its repository is resolved for a lease that protects ``protected_paths`` too.
+
+    Whatever this handover already protects stays unopened, whoever's record
+    names the repository.  A malformed list stays as it is, to be refused.
+    """
+    own = task.get("protected_paths") if isinstance(task, dict) else None
+    if not isinstance(task, dict) or not isinstance(own, (list, tuple, type(None))):
+        return task
+    return {**task, "protected_paths": [*(own or ()), *protected_paths]}
+
+
 def _capacity_sidecar_authority_refusal(
     config: dict[str, Any],
     task: dict[str, Any] | None,
@@ -3527,7 +3541,8 @@ def _capacity_sidecar_authority_refusal(
     parent = canonical_task_record(config, parent_id) or load_archived_task(parent_id)
     if not isinstance(parent, dict):
         return f"capacity sidecar parent {parent_id or '(none)'} has no canonical or archived record"
-    refusal = parent_sidecar_refusal(config, parent)
+    parent_and_child = _also_protecting(parent, protected_paths)
+    refusal = parent_sidecar_refusal(config, parent_and_child)
     if refusal:
         return refusal
     missing = set(task_protected_paths(parent)) - set(protected_paths)
@@ -3537,8 +3552,8 @@ def _capacity_sidecar_authority_refusal(
     if normalize_agent_id(str(task.get(owner_field) or "")) != normalize_agent_id(str(parent.get(owner_field) or "")):
         return "capacity sidecar owner is not its parent's selected owner"
     # Roots, not ids: `pantheon` and `odayplus` are two ids of one checkout.
-    child_source = worker_task_repository_binding(config, task)
-    parent_source = worker_task_repository_binding(config, parent)
+    child_source = worker_task_repository_binding(config, _also_protecting(task, protected_paths))
+    parent_source = worker_task_repository_binding(config, parent_and_child)
     if not child_source.resolved or child_source.root != parent_source.root:
         return (
             f"capacity sidecar source {child_source.repo_id or child_source.error} "
@@ -3575,7 +3590,7 @@ def launch_protection_refusal(
         # proves nothing, and the current one is not evidence of what it was prepared in.
         from multi_repo_registry import canonical_repository_id_for_root
 
-        source = worker_task_repository_binding(config, task)
+        source = worker_task_repository_binding(config, _also_protecting(task, prepared))
         if not source.resolved:
             return f"capacity sidecar source is unresolved: {source.error or source.source}"
         current = canonical_repository_id_for_root(config, source.root, fallback=source.repo_id)
@@ -3590,11 +3605,15 @@ def launch_protection_refusal(
     source_task = canonical_task_record(config, workspace_task_id, task) if workspace_task_id else task
     if not isinstance(source_task, dict):
         source_task = request_metadata.get("task")
-    workspace_source = worker_task_repository_binding(config, source_task if isinstance(source_task, dict) else None)
+    workspace_source = worker_task_repository_binding(
+        config, _also_protecting(source_task if isinstance(source_task, dict) else {}, prepared)
+    )
     if not workspace_source.resolved:
         return f"prepared checkout has no current source: {workspace_source.error or workspace_source.source}"
     workspace = str(request_metadata.get("workspace_path") or "")
-    if not workspace or not _worktree_matches_repo_common_dir(workspace_source.root, Path(workspace)):
+    if not workspace or not _worktree_matches_repo_common_dir(
+        workspace_source.root, Path(workspace), protected_paths=prepared
+    ):
         return f"prepared checkout {workspace or '(none recorded)'} is not a worktree of its current source {workspace_source.root}"
     return None
 
@@ -6287,6 +6306,9 @@ def _quarantine_and_preserve_dirty_worktree(
     if worktree_path == repo_root or not (worktree_path / ".git").exists():
         return _quarantine_refused("not_a_worktree")
 
+    protected = normalize_protected_paths(list(protected_paths or ()))
+    if any(git_metadata_source_refusal(place, protected_paths=protected) for place in (worktree_path, repo_root)):
+        return _quarantine_refused("unreadable_git_metadata")
     wt_git_rc, wt_git_dir = _git_output(worktree_path, "rev-parse", "--git-dir")
     repo_git_rc, repo_git_dir = _git_output(repo_root, "rev-parse", "--git-dir")
     try:
@@ -6302,7 +6324,7 @@ def _quarantine_and_preserve_dirty_worktree(
         or repo_git_rc != 0
         or not wt_git_dir
         or not repo_git_dir
-        or not shares_git_common_dir(repo_root, worktree_path)
+        or not shares_git_common_dir(repo_root, worktree_path, protected_paths=protected)
     ):
         return _quarantine_refused("worktree_belongs_to_another_repository")
 
@@ -6315,7 +6337,7 @@ def _quarantine_and_preserve_dirty_worktree(
     protected_refusal = _protected_commit_refusal(
         worktree_path,
         "HEAD",
-        normalize_protected_paths(list(protected_paths or ())),
+        protected,
         worktree_path=worktree_path,
         check_index=True,
         frozen_base=frozen_base,

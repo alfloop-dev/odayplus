@@ -2346,6 +2346,26 @@ class ProtectedWorktreeLifecycleTests(unittest.TestCase):
                 self.assertEqual(self.base_resolver.call_args.kwargs["default_branch"], "trunk")
                 self.assertEqual(self.base_resolver.call_args.args[0], self.root / "side")
 
+    def test_a_path_only_the_child_protects_is_not_opened_for_its_parent(self) -> None:
+        policy = self.repo / "docs" / "frozen" / "policy.cfg"
+        policy.parent.mkdir(parents=True)
+        policy.write_text("[advice]\n\tdetachedHead = false\n", encoding="utf-8")
+        with (self.repo / ".git" / "config").open("a", encoding="utf-8") as config:
+            config.write(f"[include]\n\tpath = {policy}\n")
+        parent = {"id": "PARENT-001", "owner": "Claude", "protected_paths": PROTECTED}
+        watch = CrossRepoSparseDisabledRecoveryTests._watch_kernel_file_opens
+        with watch(self, [policy]) as events:
+            ok, message = self._prepare_sidecar(self._sidecar(protected_paths=[*PROTECTED, "docs/frozen"]), parent)
+        self.assertFalse(ok)
+        self.assertIn("source is unresolved: registration_unproven: ", message or "")
+        self.assertEqual(events, [])
+        self.assertFalse((self.root / "worktrees").exists(), "refused before anything is materialized")
+        with self.subTest("control: neither protects it"):
+            with watch(self, [policy]) as events:
+                ok, message = self._prepare_sidecar(self._sidecar(id="SC-PLAIN"), parent)
+            self.assertTrue(ok, message)
+            self.assertTrue(events)
+
     def test_archived_parent_remains_the_sidecar_authority(self) -> None:
         archived = {"id": "PARENT-001", "owner": "Claude", "protected_paths": PROTECTED}
         with mock.patch.object(supervisor, "load_archived_task", return_value=archived):
@@ -6788,6 +6808,216 @@ class CrossRepoSparseDisabledRecoveryTests(unittest.TestCase):
                 self.assertTrue(ok, message)
                 self._assert_rebuilt(worktree, head)
             self.assertEqual([event["type"] for event in self.logs].count("worker_worktree_rebuilt"), 1)
+
+    def test_refuses_a_second_registration_whose_head_tells_no_branch(self) -> None:
+        """Git lists it with neither ``branch`` nor ``detached``, so it would not count as holding the task branch."""
+        worktree, head = self._pushed_cross_repo_checkout()
+        self._disable_sparse(worktree)
+        root, shared = Path(self.tmp.name), self.checkout / ".git"
+        others = {name: root / name for name in ("on-a-branch", "detached", "unborn", "packed")}
+        for name, other in others.items():
+            attach = ["--detach"] if name == "detached" else ["-b", f"task/{name}"]
+            self._git(self.checkout, "worktree", "add", *attach, str(other), "origin/dev")
+        self._git(others["unborn"], "symbolic-ref", "HEAD", "refs/heads/task/not-yet")
+        self._git(self.checkout, "pack-refs", "--include", "refs/heads/task/packed")
+        self.assertFalse((shared / "refs" / "heads" / "task" / "packed").exists())
+
+        admin = shared / "worktrees" / "on-a-branch"
+        source, kept = admin / "HEAD", (admin / "HEAD").read_bytes()
+        held = shared / "refs" / "heads" / "task" / "on-a-branch"
+        held_kept, unwatched = held.read_bytes(), self._secret_copy(source)
+        refusal = f"registration_unproven: {admin}: unreadable_metadata: HEAD"
+        for kind, content, branch in (
+            ("empty", b"", None),
+            ("damaged", b"not a commit\n", None),
+            ("cut short", b"0123456789\n", None),
+            ("no ref name", b"ref: refs/heads/bad name\n", None),
+            ("a directory", None, None),
+            ("a damaged branch", kept, b"damaged\n"),
+            ("a branch naming the task's", kept, f"ref: refs/heads/{self.BRANCH}\n".encode()),
+        ):
+            with self.subTest(kind):
+                source.unlink()
+                if content is None:
+                    source.mkdir()
+                else:
+                    source.write_bytes(content)
+                if branch is not None:
+                    held.write_bytes(branch)
+                try:
+                    if kind in {"empty", "damaged"}:
+                        record = next(
+                            found for found in worker_workspace._git_worktree_records(self.checkout)
+                            if found["worktree"] == str(others["on-a-branch"])
+                        )
+                        self.assertFalse({"branch", "detached"} & set(record), "control: Git lists it regardless")
+                    self._assert_source_refused(worktree, head, unwatched, refusal)
+                finally:
+                    source.rmdir() if content is None else source.unlink()
+                    source.write_bytes(kept)
+                    held.write_bytes(held_kept)
+
+        with self.subTest("a branch, a detached, an unborn and a packed HEAD are all told apart: rebuilt once"):
+            for _ in range(2):
+                asked, ok, message, _events = self._ask_and_lease_watched(head, [])
+                self.assertIsNone(asked)
+                self.assertTrue(ok, message)
+                self._assert_rebuilt(worktree, head)
+            self.assertEqual([event["type"] for event in self.logs].count("worker_worktree_rebuilt"), 1)
+
+    def test_refuses_the_older_remote_graft_and_object_sources(self) -> None:
+        """What the first origin question, a history question and an object lookup open besides refs and configuration."""
+        worktree, head = self._pushed_cross_repo_checkout()
+        self._disable_sparse(worktree)
+        root, shared = Path(self.tmp.name), self.checkout / ".git"
+        unproven = f"registration_unproven: {self.checkout}: unreadable_metadata: "
+        config, kept_config = shared / "config", (shared / "config").read_bytes()
+
+        for name, command in (
+            ("remotes/origin", ("remote", "get-url", "origin")),
+            ("branches/origin", ("remote", "get-url", "origin")),
+            ("info/grafts", ("log", "-1")),
+        ):
+            source = shared / name
+            secret = self._secret_copy(source)
+            secret.write_text("" if name == "info/grafts" else f"URL: {self.origin}\n", encoding="utf-8")
+            source.parent.mkdir(exist_ok=True)
+            source.symlink_to(secret)
+            if "origin" in name:  # Git turns to these when the configuration describes no origin
+                self._git(self.checkout, "config", "--remove-section", "remote.origin")
+            with self.subTest("control: Git opens it", source=name):
+                with self._watch_kernel_file_opens([secret]) as events:
+                    subprocess.run(["git", *command], cwd=self.checkout, capture_output=True, check=False)
+                self.assertTrue(events)
+            with self.subTest(source=name):
+                self._assert_source_refused(worktree, head, secret, unproven + name)
+            source.unlink()
+            config.write_bytes(kept_config)
+
+        lender = root / "lender"
+        self._git(root, "clone", "-q", str(self.origin), str(lender))
+        store, alternates = lender / ".git" / "objects", shared / "objects" / "info" / "alternates"
+        nested = store / "info" / "alternates"
+        guarded = root / "tests" / "sources" / "store" / "objects"
+        shutil.copytree(store, guarded)
+        plain_file = self._secret_copy(root / "absent")
+        (root / "linked-store").symlink_to(guarded)
+
+        def include_secret() -> Path:
+            with (lender / ".git" / "config").open("a", encoding="utf-8") as text:
+                text.write(f"[include]\n\tpath = {plain_file}\n")
+            return plain_file
+
+        def alias_nested() -> Path:
+            nested.symlink_to(plain_file)
+            return plain_file
+
+        def nested_names_protected() -> Path:
+            nested.write_text(f"{guarded}\n", encoding="utf-8")
+            (guarded / "info" / "alternates").write_text("", encoding="utf-8")
+            return guarded / "info" / "alternates"
+
+        lender_config = (lender / ".git" / "config").read_bytes()
+        for kind, named, prepare in (
+            ("the store lies in the protected domain", guarded, lambda: guarded / "info" / "alternates"),
+            ("the store is a symlink", root / "linked-store", lambda: guarded / "info" / "alternates"),
+            ("the store's own alternates are an alias", store, alias_nested),
+            ("the store's alternates lead into the protected domain", store, nested_names_protected),
+            ("the store's repository includes a protected body", store, include_secret),
+        ):
+            with self.subTest(alternates=kind):
+                (guarded / "info" / "alternates").write_text("", encoding="utf-8")
+                watched = prepare()
+                alternates.write_text(f"# borrowed\n{named}\n", encoding="utf-8")
+                self._assert_source_refused(worktree, head, watched, unproven + "objects/info/alternates")
+                alternates.unlink()
+                nested.unlink(missing_ok=True)
+                (lender / ".git" / "config").write_bytes(lender_config)
+
+        with self.subTest("alternates itself is an alias"):
+            alternates.symlink_to(plain_file)
+            self._assert_source_refused(worktree, head, plain_file, unproven + "objects")
+            alternates.unlink()
+
+        with self.subTest("a loose object is an alias"):
+            loose = shared / "objects" / "00" / ("0" * 38)
+            loose.parent.mkdir(exist_ok=True)
+            loose.symlink_to(plain_file)
+            self._assert_source_refused(worktree, head, plain_file, unproven + "objects")
+            loose.unlink()
+
+        with self.subTest("the origin on this host includes a protected body"):
+            origin_config, kept = self.origin / "config", (self.origin / "config").read_bytes()
+            origin_config.write_bytes(kept + f"[include]\n\tpath = {plain_file}\n".encode())
+            with self._watch_kernel_file_opens([plain_file]) as events:
+                subprocess.run(["git", "ls-remote", "origin"], cwd=self.checkout, capture_output=True, check=False)
+            self.assertTrue(events, "control: a fetch opens it")
+            self._assert_source_refused(worktree, head, plain_file, unproven + "origin")
+            origin_config.write_bytes(kept)
+
+        with self.subTest("plain ones stay usable: rebuilt once"):
+            for name in ("remotes/origin", "branches/origin"):
+                (shared / name).write_text(f"URL: {self.origin}\n", encoding="utf-8")
+            alternates.write_text(f"{store}\n{root / 'gone' / 'objects'}\n", encoding="utf-8")
+            for _ in range(2):
+                asked, ok, message, _events = self._ask_and_lease_watched(head, [])
+                self.assertIsNone(asked)
+                self.assertTrue(ok, message)
+                self._assert_rebuilt(worktree, head)
+            self.assertEqual([event["type"] for event in self.logs].count("worker_worktree_rebuilt"), 1)
+
+    def test_refuses_an_environment_that_sends_git_elsewhere(self) -> None:
+        worktree, head = self._pushed_cross_repo_checkout()
+        self._disable_sparse(worktree)
+        guarded = Path(self.tmp.name) / "tests" / "sources" / "shared.git"
+        shutil.copytree(self.checkout / ".git", guarded)
+        secret = guarded / "config"
+        with self.subTest("control: Git reads the other shared directory"):
+            with (
+                mock.patch.dict(os.environ, {"GIT_COMMON_DIR": str(guarded)}),
+                self._watch_kernel_file_opens([secret]) as events,
+            ):
+                self._git(self.checkout, "remote", "get-url", "origin")
+            self.assertTrue(events)
+        for name, value in (
+            ("GIT_COMMON_DIR", str(guarded)),
+            ("GIT_OBJECT_DIRECTORY", str(guarded / "objects")),
+            ("GIT_ALTERNATE_OBJECT_DIRECTORIES", str(guarded / "objects")),
+            ("GIT_GRAFT_FILE", str(secret)),
+            ("GIT_CONFIG_PARAMETERS", f"'include.path'='{secret}'"),
+        ):
+            with self.subTest(name), mock.patch.dict(os.environ, {name: value}):
+                self._assert_source_refused(
+                    worktree, head, secret, f"registration_unproven: {self.checkout}: unreadable_metadata: environment {name}"
+                )
+        asked, ok, message, _events = self._ask_and_lease_watched(head, [])
+        self.assertIsNone(asked)
+        self.assertTrue(ok, message)
+        self._assert_rebuilt(worktree, head)
+
+    def test_the_launch_check_protects_what_the_prepared_request_does(self) -> None:
+        """The record may since have lost a path the request was prepared to protect; its source is still not opened."""
+        worktree, _head = self._pushed_cross_repo_checkout()
+        policy = self.checkout / "docs" / "frozen" / "policy.cfg"
+        policy.parent.mkdir(parents=True)
+        policy.write_text("[advice]\n\tdetachedHead = false\n", encoding="utf-8")
+        with (self.checkout / ".git" / "config").open("a", encoding="utf-8") as config:
+            config.write(f"[include]\n\tpath = {policy}\n")
+        task = {"id": self.TASK, "owner": "Antigravity", "reviewer": "Claude", **self.record_fields}
+        config = self._config()
+        Path(config["paths"]["status_file"]).write_text(json.dumps({"tasks": [task]}), encoding="utf-8")
+        prepared = {
+            "workspace_mode": "isolated_worktree", "workspace_task_id": self.TASK, "workspace_path": str(worktree),
+        }
+        with self._watch_kernel_file_opens([policy]) as events:
+            self.assertIsNone(supervisor.launch_protection_refusal(config, task, prepared))
+        self.assertTrue(events, "control: an ordinary include is read")
+        with self._watch_kernel_file_opens([policy]) as events:
+            refusal = supervisor.launch_protection_refusal(
+                config, task, {**prepared, "protected_paths": ["docs/frozen"]}
+            )
+        self.assertIn(f"registration_unproven: {self.checkout}: unreadable_metadata: config include", refusal or "")
+        self.assertEqual(events, [])
 
     #: The version this recovery was added to: both of its lease entries refuse a disabled sparse checkout for good.
     ORIGINAL = "c072343bb89c1562e6d232373e09c282e46faeed"
