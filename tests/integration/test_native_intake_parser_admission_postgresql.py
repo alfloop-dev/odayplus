@@ -455,12 +455,15 @@ def test_missing_prerequisite_creates_no_run_job_or_positive_event(parser_admiss
 
 
 @pytest.mark.parametrize("fault", ["audit", "key_after_enqueue"])
-def test_admission_writes_roll_back_together_when_final_authority_or_audit_is_lost(parser_admission_case, monkeypatch, fault):
+def test_admission_writes_roll_back_together_when_final_authority_or_audit_is_lost(
+        parser_admission_case, monkeypatch, record_property, fault):
     case = parser_admission_case
     owner = case[0]
     original = persisted(case)
+    reached = []
     if fault == "audit":
         def unavailable(*args, **kwargs):
+            reached.append(fault)
             raise CanonicalAuditUnavailable("Synthetic admission audit unavailable")
         monkeypatch.setattr(owner.graph.audit_sink, "persist", unavailable)
     else:
@@ -469,12 +472,19 @@ def test_admission_writes_roll_back_together_when_final_authority_or_audit_is_lo
         def revoke(*args, **kwargs):
             value = enqueue(*args, **kwargs)
             if args and args[0].job_type == JOB_TYPE:
+                reached.append(fault)
                 monkeypatch.delenv(SIGNING_KEY_ENV)
             return value
         monkeypatch.setattr(owner.queue, "enqueue", revoke)
-    with pytest.raises((CanonicalAuditUnavailable, NativeParserUnavailable)):
-        admit(case)
-    assert persisted(case) == original
+    try:
+        with pytest.raises((CanonicalAuditUnavailable, NativeParserUnavailable)):
+            admit(case)
+    finally:
+        record_property("parser_admission_fault_reached", json.dumps(reached))
+        unchanged = persisted(case) == original
+        record_property("parser_admission_fault_rollback_unchanged", unchanged)
+        assert unchanged
+    assert reached == [fault], "An earlier refusal must not stand in for the injected fault"
 
 
 def test_original_admission_remains_readable_after_all_positive_parser_settings_are_removed(parser_admission_case, monkeypatch):

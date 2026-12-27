@@ -220,6 +220,90 @@ path recorded in the JSON evidence.
   database remained. The owned container was stopped and removed; no shared
   database, other worker or other project's state was changed.
 
+## Failure inventory and separated controls (third dispatch)
+
+Supplement: [48-case inventory and controlled follow-up](DEV-FIX-B35D37E9077FD32D-controlled-followup.json).
+It preserves each original node, first observed exception chain, caller/leaf
+frames, original exit receipt and JUnit digest. It does **not** label every
+failure environmental, pre-existing or fixed. The eight HTTP-only conflicts
+have no original internal exception receipt; their bottom-level cause remains
+unknown. The interrupted first broad run also still lacks failure details.
+
+| First observed boundary in the completed 48-case receipt | Cases |
+| --- | ---: |
+| Upstream source-policy admission deadline | 15 |
+| Upstream recheck admission deadline | 2 |
+| Upstream terminal-evidence SQL timeout | 7 |
+| HTTP conflict without internal exception receipt | 8 |
+| HTTP original-root expiry | 7 |
+| Capture root expiry followed by cleanup SQL timeout | 1 |
+| Upstream assisted admission deadline | 1 |
+| Parser final prerequisite reconstruction | 2 |
+| Parser pending exclusion | 1 |
+| Parser final SQL source/root observation | 1 |
+| Terminal exclusion/history root expiry | 3 |
+| **Total (18 failures + 30 setup errors)** | **48** |
+
+The capture/cleanup chain is inventory case 31: the **first** exception is
+`NATIVE_COMMAND_ROOT_DEADLINE_EXPIRED` in the real capture intent; cleanup
+subsequently times out in upstream terminal history. Reporting only its final
+`QueryCanceled` would lose that first abnormal boundary. A failure during
+fixture preparation or a test's preparatory command does not qualify the
+named fault/assertion later in that test.
+
+The third dispatch uses owned `odp-parser-b35d37-v3-pg`, same PostGIS image,
+loopback 33331, normal unchanged PostgreSQL durability. Exact base modules
+are exported from `b0c385360760ced4fee41853db00d540374107c0` before collection;
+the product candidate is `2d7fa912634e94330979832b654fbbb16f2515a4`.
+There is no overlapping test/HTTP child **from this task**. Other workers are
+not controlled: operation traces include host load, which rose during the
+later location controls. This is not an exclusive idle-host measurement.
+Same synthetic fixture recipe/BODY is used, with independently minted IDs and
+timestamps; no claim of byte-identical database snapshots is made.
+
+Predetermined serial matrix: one independent invocation per version at
+0, 2 and 4ms **client delay per SQL**, delayed only during the test call,
+never fixture setup. Each invocation contains `key_after_enqueue`,
+`changed_replay` and `disabled-True`; no within-cell retry. Original child
+exits, baseline/candidate, are **0/0**, **0/1**, **1/1** respectively.
+The full stage timings, SQL counts, remaining unchanged monotonic root,
+enqueue reach and 10ms actual `pg_stat_activity` wait samples are in the
+supplement; SQL parameters and credentials are not recorded.
+
+- At 0ms, both versions reach the actual parser enqueue/key-loss seam, reject
+  the removed signing capability, and verify all original persistence is
+  unchanged. `changed_replay` is **202 then 409 idempotency conflict**, with
+  unchanged snapshot; `disabled-True` is **202 then 403**, unchanged snapshot.
+- At 2ms, parser enqueue/key-loss completes as intended in both versions:
+  **577.3/510.9ms**, **149/137 SQL**, **72/60 deadline SQL**. The candidate's
+  `changed_replay` **initial** request instead returns 409 concurrent change
+  after SQL cancellation inside pending terminal history, so no changed replay
+  or unchanged-snapshot assertion is reached in that cell. Baseline and the
+  separate candidate disabled-account node pass. This is continuing failure,
+  not evidence that the smaller SQL count guarantees liveness.
+- At 4ms, both versions refuse at the original root rather than the intended
+  key-loss error; baseline never reaches enqueue, candidate does. Both HTTP
+  nodes refuse their initial request. These are refusal controls, not passes.
+- Since 4ms did not locate expiry **inside** the parser pending-history path,
+  one further predeclared location trial at 6ms/SQL per version was run (not a
+  retry seeking green). Both fail **before enqueue**. Baseline reproduces the
+  exact chain `require_clear -> terminal_closure -> committed_result ->
+  _admission_budget`, **810.6ms**, 81 SQL, pending starts with only **71.2ms**
+  root remaining. Candidate expires in the same pending history, at a pure
+  producer-discovery root check: **790.2ms**, 92 SQL, pending starts with
+  **231.4ms**. Those controls did not run the original rollback assertion
+  after the unexpected error; do not count them as full rollback verification.
+- No `Lock` wait was sampled in this matrix. Occasional IO and ClientRead
+  samples were observed. 10ms sampling cannot exclude short locks, scheduler
+  stalls, IO or CPU delay; artificial client delay is not real lock contention.
+
+Strengthened the existing admission atomicity test, without relaxing its
+exception assertion: persist fault-seam reach and rollback equality as JUnit
+properties; require the actual injected seam once, and verify rollback even
+when an unexpected earlier exception propagates. No additional product change
+is justified yet. Focused verification and broad comparison remain pending
+at this intermediate anchor.
+
 ## Remaining work / integration ownership
 
 1. Diagnose the completed run's 18 failures / 30 setup errors against the

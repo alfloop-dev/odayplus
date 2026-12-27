@@ -1211,6 +1211,16 @@
     "cleanup": "all original child receipts recorded; no owned synthetic test databases remained; owned container stopped and removed",
     "review_ready": false
   },
+  "third_dispatch": {
+    "evidence": "DEV-FIX-B35D37E9077FD32D-controlled-followup.json",
+    "scratch": "/home/lupin/odayplus/.orchestrator/worker-runtime/scratch/pi-20261227T234243Z-eb96b150",
+    "prior_failures_classified": 48,
+    "matched_baseline_sha": "b0c385360760ced4fee41853db00d540374107c0",
+    "matched_candidate_product_sha": "2d7fa912634e94330979832b654fbbb16f2515a4",
+    "sequential_matrix_child_exits": [0, 0, 0, 1, 1, 1],
+    "pending_location_6ms_child_exits": [1, 1],
+    "review_ready": false
+  },
   "verification": {
     "final-admission.xml": {
       "terminal_status": "exit 0; 31 prerequisites + 34 admission",
