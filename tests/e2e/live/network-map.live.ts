@@ -1,10 +1,121 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 
 const GEOCODE_SEARCH_PATH = "/api/v1/operator/network-listings/geocode/search";
 const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const UNAVAILABLE_GEOCODER_CODE_RE =
   /ODP-GEOCODER-(?:UNAVAILABLE|UNCONFIGURED|UPSTREAM|UPSTREAM-TIMEOUT|NETWORK|TIMEOUT)/;
 const COORDS_RE = /^-?\d+\.\d{6},\s*-?\d+\.\d{6}$/;
+const IGNORED_ABORTED_TILE_ERROR = "net::ERR_ABORTED";
+const NARROW_VIEWPORT = { width: 360, height: 800 };
+
+async function assertAttributionAndTermsAccessible(
+  page: Page,
+  expectedAttribution: string,
+  expectedTermsUrl: string,
+  viewportLabel: string,
+): Promise<void> {
+  const status = page.getByTestId("heat-zone-map-status");
+  const attribution = page.getByTestId("heat-zone-map-attribution");
+  const visibleTermsLink = page.getByTestId("heat-zone-map-terms-link");
+
+  await expect(status, `[${viewportLabel}] map status visible`).toBeVisible();
+  await status.evaluate((el) => el.scrollIntoView({ block: "center", inline: "nearest" }));
+  await expect(status, `[${viewportLabel}] live tile source`).toHaveAttribute(
+    "data-tile-source",
+    "live",
+  );
+  await expect(status, `[${viewportLabel}] attribution in status`).toContainText(
+    expectedAttribution,
+  );
+  await expect(attribution, `[${viewportLabel}] attribution element visible`).toBeVisible();
+  await expect(attribution, `[${viewportLabel}] attribution text`).toContainText(
+    expectedAttribution,
+  );
+  await expect(visibleTermsLink, `[${viewportLabel}] terms link visible`).toBeVisible();
+  await expect(visibleTermsLink, `[${viewportLabel}] terms href`).toHaveAttribute(
+    "href",
+    expectedTermsUrl,
+  );
+
+  const layoutCheck = await page.evaluate(() => {
+    const statusEl = document.querySelector<HTMLElement>('[data-testid="heat-zone-map-status"]');
+    const attrEl = document.querySelector<HTMLElement>('[data-testid="heat-zone-map-attribution"]');
+    const linkEl = document.querySelector<HTMLElement>('[data-testid="heat-zone-map-terms-link"]');
+    const canvasEl = document.querySelector<HTMLElement>('[data-testid="heat-zone-map-canvas"]');
+    if (!statusEl || !attrEl || !linkEl || !canvasEl) {
+      return { ok: false, reason: "Missing status, attribution, terms link, or canvas element." };
+    }
+    if (
+      statusEl.scrollWidth > statusEl.clientWidth + 1 ||
+      statusEl.scrollHeight > statusEl.clientHeight + 1
+    ) {
+      return {
+        ok: false,
+        reason: `Status caption overflows (${statusEl.scrollWidth}x${statusEl.scrollHeight} > ${statusEl.clientWidth}x${statusEl.clientHeight}).`,
+      };
+    }
+
+    const tol = 1;
+    const isInside = (inner: DOMRect, outer: { left: number; top: number; right: number; bottom: number }) =>
+      inner.left >= outer.left - tol &&
+      inner.top >= outer.top - tol &&
+      inner.right <= outer.right + tol &&
+      inner.bottom <= outer.bottom + tol;
+
+    const bounds: Array<{ label: string; rect: { left: number; top: number; right: number; bottom: number } }> = [
+      { label: "canvas", rect: canvasEl.getBoundingClientRect() },
+      { label: "viewport", rect: { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight } },
+    ];
+    for (let node = linkEl.parentElement; node; node = node.parentElement) {
+      const style = getComputedStyle(node);
+      if (
+        ["hidden", "clip", "scroll", "auto"].includes(style.overflowX) ||
+        ["hidden", "clip", "scroll", "auto"].includes(style.overflowY)
+      ) {
+        bounds.push({
+          label: `clipping-ancestor:${node.getAttribute("data-testid") || node.tagName.toLowerCase()}`,
+          rect: node.getBoundingClientRect(),
+        });
+      }
+    }
+
+    for (const [label, el] of [
+      ["attribution", attrEl],
+      ["terms-link", linkEl],
+    ] as const) {
+      const rects = Array.from(el.getClientRects()).filter((r) => r.width > 0 && r.height > 0);
+      if (rects.length === 0) {
+        return { ok: false, reason: `${label} has no non-empty client rects.` };
+      }
+      for (const rect of rects) {
+        for (const bound of bounds) {
+          if (!isInside(rect, bound.rect)) {
+            return {
+              ok: false,
+              reason: `${label} rect (${rect.left.toFixed(1)},${rect.top.toFixed(1)},${rect.right.toFixed(1)},${rect.bottom.toFixed(1)}) clipped outside ${bound.label} (${bound.rect.left.toFixed(1)},${bound.rect.top.toFixed(1)},${bound.rect.right.toFixed(1)},${bound.rect.bottom.toFixed(1)}).`,
+            };
+          }
+        }
+      }
+    }
+
+    const linkRect = linkEl.getBoundingClientRect();
+    const cx = linkRect.left + linkRect.width / 2;
+    const cy = linkRect.top + linkRect.height / 2;
+    const hit = document.elementFromPoint(cx, cy);
+    if (!hit || !linkEl.contains(hit)) {
+      return {
+        ok: false,
+        reason: `elementFromPoint(${cx.toFixed(1)}, ${cy.toFixed(1)}) hit ${hit?.tagName ?? "null"} instead of terms link.`,
+      };
+    }
+
+    return { ok: true, reason: "" };
+  });
+
+  expect(layoutCheck.ok, `[${viewportLabel}] ${layoutCheck.reason}`).toBe(true);
+  await visibleTermsLink.click({ trial: true });
+}
 
 function sanitizeUrlForError(rawUrl: string): string {
   try {
@@ -125,7 +236,9 @@ test("explicit read-only Find Areas map and address search smoke", async ({ page
 
   page.on("requestfailed", (request) => {
     if (!expectedTileOrigin || !request.url().startsWith(expectedTileOrigin)) return;
-    badTiles.push(`FAILED ${sanitizeUrlForError(request.url())}`);
+    const errorText = (request.failure()?.errorText ?? "").trim();
+    if (errorText === IGNORED_ABORTED_TILE_ERROR) return;
+    badTiles.push(`FAILED ${errorText || "unknown"} ${sanitizeUrlForError(request.url())}`);
   });
 
   await page.goto(target.href);
@@ -147,14 +260,25 @@ test("explicit read-only Find Areas map and address search smoke", async ({ page
     await expect(map).toHaveAttribute("data-map-ready", "true", { timeout: 45_000 });
     await expect(page.getByTestId("heat-zone-map-unavailable")).toHaveCount(0);
 
-    const status = page.getByTestId("heat-zone-map-status");
-    await expect(status).toBeVisible();
-    await expect(status).toHaveAttribute("data-tile-source", "live");
-    await expect(status).toContainText(expectedAttribution);
+    await assertAttributionAndTermsAccessible(
+      page,
+      expectedAttribution,
+      expectedTermsUrl,
+      "desktop",
+    );
 
-    const visibleTermsLink = page.getByTestId("heat-zone-map-terms-link");
-    await expect(visibleTermsLink).toBeVisible();
-    await expect(visibleTermsLink).toHaveAttribute("href", expectedTermsUrl);
+    const initialViewport = page.viewportSize() ?? { width: 1280, height: 720 };
+    try {
+      await page.setViewportSize(NARROW_VIEWPORT);
+      await assertAttributionAndTermsAccessible(
+        page,
+        expectedAttribution,
+        expectedTermsUrl,
+        "narrow-360px",
+      );
+    } finally {
+      await page.setViewportSize(initialViewport);
+    }
 
     const boundaryBar = page.getByTestId("map-boundary-config");
     await expect(boundaryBar).toBeAttached();

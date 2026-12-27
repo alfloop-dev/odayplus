@@ -14007,6 +14007,19 @@ def test_live_playwright_harness_isolates_network_map_and_forbids_interception()
         for forbidden in ("page.route(", "context.route(", "route.fulfill(", "route.abort("):
             assert forbidden not in body, f"{name} must not intercept live traffic: {forbidden}"
 
+    map_body = (ROOT / "tests/e2e/live/network-map.live.ts").read_text(encoding="utf-8")
+    for required in (
+        'const IGNORED_ABORTED_TILE_ERROR = "net::ERR_ABORTED";',
+        "if (errorText === IGNORED_ABORTED_TILE_ERROR) return;",
+        "getClientRects()",
+        "scrollWidth",
+        "elementFromPoint",
+        "click({ trial: true })",
+        "setViewportSize(NARROW_VIEWPORT)",
+        "width: 360",
+    ):
+        assert required in map_body, f"network-map.live.ts missing required check: {required}"
+
 
 def test_playwright_ui_driver_strips_live_map_suite_env(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,

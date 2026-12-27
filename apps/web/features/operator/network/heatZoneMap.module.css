@@ -203,6 +203,7 @@
   left: var(--odp-space-3);
   bottom: var(--odp-space-3);
   z-index: 2;
+  box-sizing: border-box;
   max-width: min(460px, calc(100% - var(--odp-space-6)));
   padding: var(--odp-space-2) var(--odp-space-3);
   border: 1px solid var(--odp-color-border-default);
@@ -211,6 +212,13 @@
   color: var(--odp-color-text-secondary);
   font-family: var(--odp-font-family-mono);
   font-size: var(--odp-font-size-xs);
+  overflow-wrap: anywhere;
+}
+
+.mapStatus a {
+  color: inherit;
+  text-decoration: underline;
+  white-space: nowrap;
 }
 
 .legendItem {
@@ -273,9 +281,9 @@
   top: 10px;
   left: 12px;
   z-index: 2;
+  box-sizing: border-box;
   max-width: calc(100% - 24px);
   margin: 0;
-  overflow: hidden;
   border-radius: 6px;
   background: rgba(255, 255, 255, 0.92);
   box-shadow: 0 1px 4px rgba(20, 26, 50, 0.12);
@@ -284,12 +292,13 @@
   line-height: 1.5;
   padding: 3px 8px;
   pointer-events: none;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .mapCaption a {
   color: inherit;
   pointer-events: auto;
   text-decoration: underline;
+  white-space: nowrap;
 }

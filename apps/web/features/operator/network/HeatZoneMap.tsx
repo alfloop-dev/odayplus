@@ -417,6 +417,15 @@ export function HeatZoneMap({
   };
 
   const handleCanvasClick = (event: MouseEvent<HTMLDivElement>) => {
+    const targetElement =
+      event.target instanceof Element
+        ? event.target
+        : event.target instanceof Node
+          ? event.target.parentElement
+          : null;
+    if (targetElement?.closest('a, button, [data-testid="heat-zone-map-status"]')) {
+      return;
+    }
     const map = mapRef.current;
     if (!map) return;
     const rect = event.currentTarget.getBoundingClientRect();
@@ -562,9 +571,20 @@ export function HeatZoneMap({
           data-testid="heat-zone-map-status"
           data-tile-source={liveTiles ? "live" : "local-style"}
         >
-          {caption
-            ? `${caption} · ${liveTiles ? `底圖 ${boundaryConfig.attribution || "已設定圖磚"}` : "示意底圖（離線）· 座標為 POC 示意"}`
-            : `資料 ${freshness.status} · 快照 ${freshness.sourceSnapshotId || "未知"} · 模型 ${freshness.modelVersion || "未知"}`}
+          {caption ? (
+            liveTiles ? (
+              <>
+                {`${caption} · `}
+                <span data-testid="heat-zone-map-attribution">
+                  {`底圖 ${boundaryConfig.attribution || "已設定圖磚"}`}
+                </span>
+              </>
+            ) : (
+              `${caption} · 示意底圖（離線）· 座標為 POC 示意`
+            )
+          ) : (
+            `資料 ${freshness.status} · 快照 ${freshness.sourceSnapshotId || "未知"} · 模型 ${freshness.modelVersion || "未知"}`
+          )}
           {liveTiles && safeTermsUrl ? (
             <>
               {" · "}
@@ -613,7 +633,7 @@ function readMapBoundaryConfig(productionMode: boolean): MapBoundaryConfig {
     return {
       tileUrl: process.env.NEXT_PUBLIC_ODP_MAP_TILE_URL ?? "",
       geocoderUrl: process.env.NEXT_PUBLIC_ODP_GEOCODER_URL ?? "",
-      attribution: process.env.NEXT_PUBLIC_ODP_MAP_ATTRIBUTION ?? (productionMode ? "" : "ODay Plus local fixture"),
+      attribution: process.env.NEXT_PUBLIC_ODP_MAP_ATTRIBUTION || (productionMode ? "" : "ODay Plus local fixture"),
       termsUrl: process.env.NEXT_PUBLIC_ODP_MAP_TERMS_URL ?? "",
       tileFault: false,
       geocoderFault: false,
@@ -638,7 +658,7 @@ function readMapBoundaryConfig(productionMode: boolean): MapBoundaryConfig {
   return {
     tileUrl: query.get("mapTileUrl") ?? process.env.NEXT_PUBLIC_ODP_MAP_TILE_URL ?? "",
     geocoderUrl: query.get("geocoderUrl") ?? process.env.NEXT_PUBLIC_ODP_GEOCODER_URL ?? "",
-    attribution: query.get("mapAttribution") ?? process.env.NEXT_PUBLIC_ODP_MAP_ATTRIBUTION ?? "ODay Plus local fixture",
+    attribution: query.get("mapAttribution") ?? (process.env.NEXT_PUBLIC_ODP_MAP_ATTRIBUTION || "ODay Plus local fixture"),
     termsUrl: query.get("mapTermsUrl") ?? process.env.NEXT_PUBLIC_ODP_MAP_TERMS_URL ?? "",
     tileFault: query.get("mapFault") === "tile",
     geocoderFault: query.get("geocoderFault") === "1",
