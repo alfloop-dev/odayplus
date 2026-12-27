@@ -35,8 +35,7 @@ import os
 import sys
 import time
 import uuid
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -1021,16 +1020,11 @@ def _validate_dsn(dsn: str) -> dict[str, Any]:
     }
 
 
-def _open_connection(
-    env: Mapping[str, str], *, connect_timeout_seconds: int | None = None
-) -> Any:
+def _open_connection(env: Mapping[str, str]) -> Any:
     dsn = env.get("ODAY_POSTGRES_DSN", "").strip()
     if not dsn:
         raise GeographyBackfillError("ODAY_POSTGRES_DSN is required")
     info = _validate_dsn(dsn)
-    timeout_sec = (
-        max(1, int(connect_timeout_seconds)) if connect_timeout_seconds is not None else None
-    )
     if info["cloud_sql_instance"] and env.get("ODP_GEO_CLOUD_SQL_CONNECTOR", "").lower() in {
         "1",
         "true",
@@ -1047,61 +1041,23 @@ def _open_connection(
 
             credentials = Credentials(token=token)
         connector = Connector(credentials=credentials)
-        connect_kwargs: dict[str, Any] = {
-            "user": info["user"],
-            "password": info["password"],
-            "db": info["database"],
-        }
-        if timeout_sec is not None:
-            connect_kwargs["timeout"] = timeout_sec
-        return connector.connect(info["cloud_sql_instance"], "pg8000", **connect_kwargs)
+        return connector.connect(
+            info["cloud_sql_instance"],
+            "pg8000",
+            user=info["user"],
+            password=info["password"],
+            db=info["database"],
+        )
     import psycopg
 
-    if timeout_sec is not None:
-        return psycopg.connect(dsn, autocommit=False, connect_timeout=timeout_sec)
     return psycopg.connect(dsn, autocommit=False)
 
 
 class _QmarkQueryClient:
     """Adapts a DBAPI connection to the product_ops.modeling QueryClient protocol."""
 
-    def __init__(
-        self,
-        connection: Any,
-        *,
-        verification_connection_factory: Callable[[int], Any] | None = None,
-    ) -> None:
+    def __init__(self, connection: Any) -> None:
         self._conn = connection
-        self._verification_connection_factory = verification_connection_factory
-
-    @contextmanager
-    def open_readonly_verification_client(
-        self, *, timeout_ms: int
-    ) -> Iterator[_QmarkQueryClient]:
-        if timeout_ms <= 0:
-            raise ValueError("timeout_ms must be positive")
-        if self._verification_connection_factory is None:
-            raise RuntimeError("readonly verification connection source is not configured")
-        conn = self._verification_connection_factory(timeout_ms)
-        try:
-            cursor = conn.cursor()
-            try:
-                cursor.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY")
-            finally:
-                close_cursor = getattr(cursor, "close", None)
-                if callable(close_cursor):
-                    close_cursor()
-            yield _QmarkQueryClient(conn)
-        finally:
-            rollback = getattr(conn, "rollback", None)
-            if callable(rollback):
-                try:
-                    rollback()
-                except Exception:
-                    pass
-            close = getattr(conn, "close", None)
-            if callable(close):
-                close()
 
     def query(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
         cursor = self._conn.cursor()
@@ -1162,23 +1118,10 @@ def main(argv: list[str] | None = None) -> int:
             from models.model_ready.storage import PostgresModelReadySource
 
             connection = _open_connection(env)
-            try:
-                source = PostgresModelReadySource(
-                    _QmarkQueryClient(
-                        connection,
-                        verification_connection_factory=lambda timeout_ms: _open_connection(
-                            env,
-                            connect_timeout_seconds=max(1, (int(timeout_ms) + 999) // 1000),
-                        ),
-                    )
-                )
-                result = source.inventory(MODEL_SPECS[args.model])
-                print(json.dumps(result.to_dict(), sort_keys=True, default=str))
-                return 0
-            finally:
-                close = getattr(connection, "close", None)
-                if callable(close):
-                    close()
+            source = PostgresModelReadySource(_QmarkQueryClient(connection))
+            result = source.inventory(MODEL_SPECS[args.model])
+            print(json.dumps(result.to_dict(), sort_keys=True, default=str))
+            return 0
         engine = _build_engine(args, env)
         as_of = datetime.fromisoformat(args.as_of).replace(tzinfo=UTC) if args.as_of else None
         report = engine.run(as_of=as_of)

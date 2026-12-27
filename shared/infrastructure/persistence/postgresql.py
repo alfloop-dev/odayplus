@@ -326,6 +326,53 @@ class _DirectReadOnlyQueryClient:
         return None if row is None else _normalize_row(row)
 
 
+@contextmanager
+def open_readonly_verification_client_for_psycopg_connection(
+    connection: Any, *, timeout_ms: int
+) -> Iterator[_DirectReadOnlyQueryClient]:
+    """Open a standalone READ COMMITTED, READ ONLY client matching ``connection``."""
+
+    if timeout_ms <= 0:
+        raise PostgreSQLConfigurationError("timeout_ms must be positive")
+    import psycopg
+    from psycopg.conninfo import make_conninfo
+    from psycopg.rows import dict_row
+
+    if not isinstance(connection, psycopg.Connection) or connection.closed:
+        raise PostgreSQLConfigurationError(
+            "readonly verification requires an active psycopg.Connection"
+        )
+    params: dict[str, Any] = dict(connection.info.get_parameters())
+    password = connection.info.password
+    if password:
+        params["password"] = password
+    connect_timeout = max(1, (int(timeout_ms) + 999) // 1000)
+    raw_existing_timeout = params.get("connect_timeout")
+    existing_timeout: int | None = None
+    if raw_existing_timeout is not None:
+        try:
+            existing_timeout = int(str(raw_existing_timeout).strip())
+        except (TypeError, ValueError):
+            existing_timeout = None
+    if existing_timeout is not None and existing_timeout > 0:
+        params["connect_timeout"] = max(1, min(existing_timeout, connect_timeout))
+    else:
+        params["connect_timeout"] = connect_timeout
+
+    conn = psycopg.connect(
+        make_conninfo(**params), autocommit=False, row_factory=dict_row
+    )
+    try:
+        conn.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY")
+        yield _DirectReadOnlyQueryClient(conn)
+    finally:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        conn.close()
+
+
 class PostgresEngine:
     """Pooled PostgreSQL engine compatible with the durable repository surface."""
 
@@ -784,6 +831,7 @@ __all__ = [
     "SessionTargetError",
     "TransactionOutcome",
     "expected_session_target",
+    "open_readonly_verification_client_for_psycopg_connection",
     "verify_session_target",
     "writing_transaction",
 ]

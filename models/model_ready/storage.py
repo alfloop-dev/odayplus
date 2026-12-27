@@ -528,6 +528,25 @@ class PostgresModelReadySource:
                 f"was cancelled (ceiling {self.inventory_timeout_ms} ms) and no counts are known"
             ) from exc
 
+    def _open_readonly_verification_client(
+        self, *, timeout_ms: int
+    ) -> AbstractContextManager[QueryClient]:
+        if isinstance(self.client, ReadOnlyVerificationQueryClient):
+            return self.client.open_readonly_verification_client(timeout_ms=timeout_ms)
+        from shared.infrastructure.persistence.postgresql import (
+            PostgreSQLConfigurationError,
+            open_readonly_verification_client_for_psycopg_connection,
+        )
+
+        raw_conn = getattr(self.client, "_conn", None)
+        if raw_conn is not None:
+            return open_readonly_verification_client_for_psycopg_connection(
+                raw_conn, timeout_ms=timeout_ms
+            )
+        raise PostgreSQLConfigurationError(
+            "fixed-snapshot verification requires a verified same-origin read-only source"
+        )
+
     def _verify_contract_in_fresh_snapshot(
         self,
         spec: ModelSpec,
@@ -537,9 +556,7 @@ class PostgresModelReadySource:
         expected_relation_oid: Any,
         deadline: float,
     ) -> None:
-        if caller_identity is None or not isinstance(
-            self.client, ReadOnlyVerificationQueryClient
-        ):
+        if caller_identity is None:
             raise ModelReadyDataError(
                 f"{spec.key}: MODEL_READY_CONTRACT_VERIFICATION_UNAVAILABLE; "
                 "fixed-snapshot verification requires a verified same-origin read-only source"
@@ -551,7 +568,7 @@ class PostgresModelReadySource:
         from shared.infrastructure.persistence.postgresql import PostgreSQLConfigurationError
 
         try:
-            with self.client.open_readonly_verification_client(
+            with self._open_readonly_verification_client(
                 timeout_ms=remaining
             ) as verify_client:
                 remaining = _remaining_timeout_ms(deadline)

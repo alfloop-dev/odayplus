@@ -1572,13 +1572,7 @@ def _inventory_adapter(database: Any, adapter: str) -> Any:
 
         # The inventory command opens exactly this: no autocommit, no transaction().
         with database.connect(autocommit=False) as connection:
-            yield _QmarkQueryClient(
-                connection,
-                verification_connection_factory=lambda timeout_ms: database.connect(
-                    autocommit=False,
-                    connect_timeout=max(1, (int(timeout_ms) + 999) // 1000),
-                ),
-            ), connection.rollback
+            yield _QmarkQueryClient(connection), connection.rollback
         return
     from psycopg.conninfo import make_conninfo
     from psycopg.rows import dict_row
@@ -2673,6 +2667,7 @@ def test_postgresql_fixed_snapshot_verification_security_boundaries(
     intake_blank_db, intake_pg_server, monkeypatch
 ) -> None:
     """Unknown sources, origin/role/tenant mismatches, and timeouts all fail closed."""
+    from psycopg import sql
     from psycopg.conninfo import make_conninfo
     from psycopg.rows import dict_row
     from psycopg_pool import ConnectionPool
@@ -2685,19 +2680,44 @@ def test_postgresql_fixed_snapshot_verification_security_boundaries(
     role_a = f"odp_ver_a_{uuid5(_PG_NAMESPACE, intake_blank_db.dbname).hex[:8]}"
     role_b = f"odp_ver_b_{uuid5(_PG_NAMESPACE, intake_blank_db.dbname).hex[:8]}"
     tenant_role = f"odp_ver_t_{uuid5(_PG_NAMESPACE, intake_blank_db.dbname).hex[:8]}"
+    role_pw = f"ver_{uuid5(_PG_NAMESPACE, intake_blank_db.dbname).hex[:16]}"
     tenant_a = str(_uuid("tenant:verify-a"))
     tenant_b = str(_uuid("tenant:verify-b"))
     try:
         with intake_blank_db.connect() as admin:
             _install_first(_PsycopgClient(admin), spec)
-            admin.execute(f"CREATE ROLE {role_a} LOGIN")
-            admin.execute(f"CREATE ROLE {role_b} LOGIN")
-            admin.execute(f"CREATE ROLE {tenant_role} NOLOGIN")
-            admin.execute(f"GRANT {tenant_role} TO {role_a}")
-            admin.execute(f"GRANT USAGE ON SCHEMA model_ready TO {role_a}, {role_b}, {tenant_role}")
             admin.execute(
-                f"GRANT SELECT ON model_ready.view_contracts, {spec.relation} "
-                f"TO {role_a}, {role_b}, {tenant_role}"
+                sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(
+                    sql.Identifier(role_a), sql.Literal(role_pw)
+                )
+            )
+            admin.execute(
+                sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(
+                    sql.Identifier(role_b), sql.Literal(role_pw)
+                )
+            )
+            admin.execute(
+                sql.SQL("CREATE ROLE {} NOLOGIN").format(sql.Identifier(tenant_role))
+            )
+            admin.execute(
+                sql.SQL("GRANT {} TO {}").format(
+                    sql.Identifier(tenant_role), sql.Identifier(role_a)
+                )
+            )
+            admin.execute(
+                sql.SQL("GRANT USAGE ON SCHEMA model_ready TO {}, {}, {}").format(
+                    sql.Identifier(role_a),
+                    sql.Identifier(role_b),
+                    sql.Identifier(tenant_role),
+                )
+            )
+            admin.execute(
+                sql.SQL("GRANT SELECT ON model_ready.view_contracts, {} TO {}, {}, {}").format(
+                    sql.Identifier(*spec.relation.split(".")),
+                    sql.Identifier(role_a),
+                    sql.Identifier(role_b),
+                    sql.Identifier(tenant_role),
+                )
             )
 
         # 1) Unknown / unconfigured sources fail closed (never guess from URL).
@@ -2728,12 +2748,12 @@ def test_postgresql_fixed_snapshot_verification_security_boundaries(
             raw_conn.rollback()
 
         with intake_blank_db.connect(autocommit=False) as raw_conn:
-            unconfigured_cli = _QmarkQueryClient(raw_conn)
+            unconfigured_pg8000_cli = _QmarkQueryClient(_Pg8000ConnectionAdapter(raw_conn))
             raw_conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             with pytest.raises(
                 ModelReadyDataError, match="MODEL_READY_CONTRACT_VERIFICATION_UNAVAILABLE"
             ):
-                PostgresModelReadySource(unconfigured_cli).inventory(spec)
+                PostgresModelReadySource(unconfigured_pg8000_cli).inventory(spec)
             raw_conn.rollback()
 
             unconfigured_psy = _PsycopgClient(raw_conn)
@@ -2760,11 +2780,11 @@ def test_postgresql_fixed_snapshot_verification_security_boundaries(
             raw_conn.rollback()
 
         # 3) Origin mismatch: different login role (session_user).
-        with intake_blank_db.connect(autocommit=False, user=role_a) as raw_conn:
+        with intake_blank_db.connect(autocommit=False, user=role_a, password=role_pw) as raw_conn:
             wrong_role_client = _PsycopgClient(
                 raw_conn,
                 verification_connection_factory=lambda _ms: intake_blank_db.connect(
-                    autocommit=False, user=role_b
+                    autocommit=False, user=role_b, password=role_pw
                 ),
             )
             raw_conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
@@ -2789,11 +2809,12 @@ def test_postgresql_fixed_snapshot_verification_security_boundaries(
                 "USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid)"
             )
 
-        with intake_blank_db.connect(autocommit=False, user=role_a) as raw_conn:
+        with intake_blank_db.connect(autocommit=False, user=role_a, password=role_pw) as raw_conn:
+            assert raw_conn.info.password == role_pw
             tenant_client = _PsycopgClient(
                 raw_conn,
                 verification_connection_factory=lambda _ms: intake_blank_db.connect(
-                    autocommit=False, user=role_a
+                    autocommit=False, user=role_a, password=role_pw
                 ),
             )
             raw_conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
@@ -2801,6 +2822,15 @@ def test_postgresql_fixed_snapshot_verification_security_boundaries(
             raw_conn.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant_a,))
             ok_rls = PostgresModelReadySource(tenant_client).inventory(spec)
             assert (ok_rls.installer_sha256, ok_rls.total_row_count) == ("1" * 64, 1)
+            raw_conn.rollback()
+
+            # Unmodified _QmarkQueryClient preserves password auth and tenant RLS on verification.
+            cli_rls_client = _QmarkQueryClient(raw_conn)
+            raw_conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            raw_conn.execute(f"SET LOCAL ROLE {tenant_role}")
+            raw_conn.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant_a,))
+            ok_cli_rls = PostgresModelReadySource(cli_rls_client).inventory(spec)
+            assert (ok_cli_rls.installer_sha256, ok_cli_rls.total_row_count) == ("1" * 64, 1)
             raw_conn.rollback()
 
             # Tenant changed concurrently -> refused (caller's fixed snapshot sees tenant_a).
@@ -2816,6 +2846,25 @@ def test_postgresql_fixed_snapshot_verification_security_boundaries(
                 )
             with pytest.raises(ModelReadyDataError, match="MODEL_READY_CONTRACT_CHANGED"):
                 PostgresModelReadySource(tenant_client).inventory(spec)
+            raw_conn.rollback()
+
+            # Restore tenant_a and confirm unmodified _QmarkQueryClient also refuses concurrent shift.
+            with intake_blank_db.connect() as admin:
+                admin.execute(
+                    "UPDATE model_ready.view_contracts SET tenant_id = %s", (tenant_a,)
+                )
+            raw_conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            raw_conn.execute(f"SET LOCAL ROLE {tenant_role}")
+            raw_conn.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant_a,))
+            assert raw_conn.execute(
+                "SELECT relation_name FROM model_ready.view_contracts"
+            ).fetchall()
+            with intake_blank_db.connect() as admin:
+                admin.execute(
+                    "UPDATE model_ready.view_contracts SET tenant_id = %s", (tenant_b,)
+                )
+            with pytest.raises(ModelReadyDataError, match="MODEL_READY_CONTRACT_CHANGED"):
+                PostgresModelReadySource(cli_rls_client).inventory(spec)
             raw_conn.rollback()
 
         # Restore table without RLS for timeout test.
@@ -2975,59 +3024,132 @@ def test_postgresql_cli_inventory_entrypoint_and_pg8000_fixed_snapshot(
     assert "approved managed instance" in capsys.readouterr().err
 
     # Allow only the isolated test socket inside this test to exercise real main() -> _open_connection().
-    opened_timeouts: list[int | None] = []
+    opened_connections: list[Any] = []
     real_open = geography_backfill._open_connection
     captured_sources: list[Any] = []
     real_source_cls = PostgresModelReadySource
 
-    def recording_open(env: Any, *, connect_timeout_seconds: int | None = None) -> Any:
-        opened_timeouts.append(connect_timeout_seconds)
-        return real_open(env, connect_timeout_seconds=connect_timeout_seconds)
+    def recording_open(env: Any) -> Any:
+        conn = real_open(env)
+        opened_connections.append(conn)
+        return conn
 
     def capturing_source(client: Any, **kwargs: Any) -> Any:
         captured_sources.append(client)
         return real_source_cls(client, **kwargs)
 
-    with monkeypatch.context() as patch:
-        patch.setattr(
-            geography_backfill,
-            "_validate_dsn",
-            lambda _dsn: {
-                "user": None,
-                "password": None,
-                "database": intake_blank_db.dbname,
-                "host": None,
-                "port": None,
-                "cloud_sql_instance": None,
-            },
-        )
-        patch.setattr(geography_backfill, "_open_connection", recording_open)
-        import models.model_ready.storage as storage_mod
+    class _VerifyingPg8000Client(_QmarkQueryClient):
+        def __init__(self, connection: Any, *, verification_connection_factory: Any) -> None:
+            super().__init__(connection)
+            self._verification_connection_factory = verification_connection_factory
 
-        patch.setattr(storage_mod, "PostgresModelReadySource", capturing_source)
-        exit_code = geography_backfill.main(["inventory", "--model", "forecastops"])
-        assert exit_code == 0
-        payload = json.loads(capsys.readouterr().out)
-        assert payload["installer_sha256"] == "1" * 64
-        assert payload["contract_version"] == spec.expected_view_version
-        assert [payload[name] for name in _MEASURED_COUNTS] == [1, 0, 0, 0, 0]
-        assert opened_timeouts == [None]
-        assert len(captured_sources) == 1
-        assert callable(getattr(captured_sources[0], "open_readonly_verification_client", None))
-        # Also confirm the CLI-wired client opens a bounded READ ONLY verification connection.
-        with intake_blank_db.connect(autocommit=False) as cli_conn:
-            cli_client = _QmarkQueryClient(
-                cli_conn,
-                verification_connection_factory=lambda ms: recording_open(
-                    {"ODAY_POSTGRES_DSN": intake_blank_db.url()},
-                    connect_timeout_seconds=max(1, (int(ms) + 999) // 1000),
-                ),
+        @contextmanager
+        def open_readonly_verification_client(self, *, timeout_ms: int):
+            if timeout_ms <= 0:
+                raise ValueError("timeout_ms must be positive")
+            conn = self._verification_connection_factory(timeout_ms)
+            try:
+                cursor = conn.cursor()
+                try:
+                    cursor.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY")
+                finally:
+                    close_cursor = getattr(cursor, "close", None)
+                    if callable(close_cursor):
+                        close_cursor()
+                yield _QmarkQueryClient(conn)
+            finally:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                conn.close()
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                geography_backfill,
+                "_validate_dsn",
+                lambda _dsn: {
+                    "user": None,
+                    "password": None,
+                    "database": intake_blank_db.dbname,
+                    "host": None,
+                    "port": None,
+                    "cloud_sql_instance": None,
+                },
             )
-            cli_conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-            checked = real_source_cls(cli_client, inventory_timeout_ms=2000).inventory(spec)
-            assert (checked.installer_sha256, checked.total_row_count) == ("1" * 64, 1)
-            cli_conn.rollback()
-        assert opened_timeouts == [None, 2]
+            patch.setattr(geography_backfill, "_open_connection", recording_open)
+            import models.model_ready.storage as storage_mod
+
+            patch.setattr(storage_mod, "PostgresModelReadySource", capturing_source)
+            exit_code = geography_backfill.main(["inventory", "--model", "forecastops"])
+            assert exit_code == 0
+            payload = json.loads(capsys.readouterr().out)
+            assert payload["installer_sha256"] == "1" * 64
+            assert payload["contract_version"] == spec.expected_view_version
+            assert [payload[name] for name in _MEASURED_COUNTS] == [1, 0, 0, 0, 0]
+            assert len(opened_connections) == 1
+            assert isinstance(captured_sources[0], _QmarkQueryClient)
+
+            # Unmodified CLI also succeeds when the database defaults to REPEATABLE READ.
+            from psycopg import sql
+
+            with intake_blank_db.connect() as admin:
+                admin.execute(
+                    sql.SQL(
+                        "ALTER DATABASE {} SET default_transaction_isolation = 'repeatable read'"
+                    ).format(sql.Identifier(intake_blank_db.dbname))
+                )
+            try:
+                exit_code_rr = geography_backfill.main(["inventory", "--model", "forecastops"])
+                assert exit_code_rr == 0
+                payload_rr = json.loads(capsys.readouterr().out)
+                assert payload_rr["installer_sha256"] == "1" * 64
+                assert payload_rr["contract_version"] == spec.expected_view_version
+                assert [payload_rr[name] for name in _MEASURED_COUNTS] == [1, 0, 0, 0, 0]
+                assert len(opened_connections) == 2
+            finally:
+                with intake_blank_db.connect() as admin:
+                    admin.execute(
+                        sql.SQL("ALTER DATABASE {} RESET default_transaction_isolation").format(
+                            sql.Identifier(intake_blank_db.dbname)
+                        )
+                    )
+
+            # Unmodified _QmarkQueryClient in REPEATABLE READ, READ ONLY passes pure locks
+            # and refuses committed DELETE via storage-side same-origin verification.
+            with (
+                intake_blank_db.connect() as other,
+                intake_blank_db.connect(autocommit=False) as cli_conn,
+            ):
+                cli_client = _QmarkQueryClient(cli_conn)
+                cli_conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                cli_client.query_one("SELECT relation_name FROM model_ready.view_contracts")
+                other.execute("BEGIN")
+                other.execute(
+                    "SELECT * FROM model_ready.view_contracts WHERE relation_name = %s FOR UPDATE",
+                    (spec.relation,),
+                )
+                other.execute("COMMIT")
+                checked = real_source_cls(cli_client, inventory_timeout_ms=2000).inventory(spec)
+                assert (checked.installer_sha256, checked.total_row_count) == ("1" * 64, 1)
+                cli_conn.rollback()
+
+                cli_conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                cli_client.query_one("SELECT relation_name FROM model_ready.view_contracts")
+                other.execute(
+                    "DELETE FROM model_ready.view_contracts WHERE relation_name = %s",
+                    (spec.relation,),
+                )
+                with pytest.raises(ModelReadyDataError, match="MODEL_READY_CONTRACT_CHANGED"):
+                    real_source_cls(cli_client, inventory_timeout_ms=2000).inventory(spec)
+                cli_conn.rollback()
+    finally:
+        for conn in opened_connections:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     # pg8000-shaped connection adapter in REPEATABLE READ / SERIALIZABLE.
     for isolation in ("REPEATABLE READ", "SERIALIZABLE"):
@@ -3038,7 +3160,17 @@ def test_postgresql_cli_inventory_entrypoint_and_pg8000_fixed_snapshot(
         ):
             installer = _PsycopgClient(other)
             _install_first(installer, spec)
-            client = _QmarkQueryClient(
+
+            # Unmodified _QmarkQueryClient over pg8000 fails closed in fixed snapshots.
+            unverified_pg8000 = _QmarkQueryClient(_Pg8000ConnectionAdapter(raw_conn))
+            raw_conn.execute(f"SET TRANSACTION ISOLATION LEVEL {isolation}, READ ONLY")
+            with pytest.raises(
+                ModelReadyDataError, match="MODEL_READY_CONTRACT_VERIFICATION_UNAVAILABLE"
+            ):
+                PostgresModelReadySource(unverified_pg8000).inventory(spec)
+            raw_conn.rollback()
+
+            client = _VerifyingPg8000Client(
                 _Pg8000ConnectionAdapter(raw_conn),
                 verification_connection_factory=lambda timeout_ms: _Pg8000ConnectionAdapter(
                     intake_blank_db.connect(
