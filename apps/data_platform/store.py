@@ -1397,7 +1397,7 @@ class PsycopgCanonicalStore:
         connection: Any,
         envelope: SourceEnvelope,
         projection: Any,
-    ) -> None:
+    ) -> bool:
         """Project one transaction, keeping first availability across exact replays.
 
         ``observation_time`` / ``ingested_at`` say when the current canonical
@@ -1407,6 +1407,12 @@ class PsycopgCanonicalStore:
         its immutable lineage row, keeps its clocks. New source content, an
         authority change, a changed projection or a row altered since (for
         example retired) is a real update and advances them.
+
+        Returns ``True`` iff this call's ``ensured_transaction`` INSERT created
+        the ``core.transactions`` row, and ``False`` when a row for that
+        ``transaction_id`` already existed (including exact replays, updates,
+        and concurrent same-key inserts). Callers that do not need
+        first-insert ownership may ignore the return value.
         """
         authority_rank = {
             SourceKind.ORDERS: 1,
@@ -1456,7 +1462,8 @@ class PsycopgCanonicalStore:
             WHERE EXCLUDED.authority_rank <=
                   {self._schema}.transaction_authority.authority_rank
             RETURNING source_kind, authority_rank,
-                      EXISTS (SELECT 1 FROM replayed_authority)
+                      EXISTS (SELECT 1 FROM replayed_authority),
+                      EXISTS (SELECT 1 FROM ensured_transaction)
             """,  # nosec B608 -- DataPlaneConfig validates the schema identifier.
             (
                 projection.transaction_id,
@@ -1501,6 +1508,7 @@ class PsycopgCanonicalStore:
                 ),
             )
         replayed_authority = bool(authority[2])
+        inserted_transaction = bool(authority[3]) if len(authority) > 3 else False
         connection.execute(
             """
             INSERT INTO core.transactions AS existing (
@@ -1561,6 +1569,7 @@ class PsycopgCanonicalStore:
                 replayed_authority,
             ),
         )
+        return inserted_transaction
 
     @staticmethod
     def _upsert_device(connection: Any, projection: Any) -> None:

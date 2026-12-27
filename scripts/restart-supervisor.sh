@@ -11,5 +11,5 @@ set -euo pipefail
 
 printf '%s\n' \
   'restart-supervisor.sh is retired: it will not fetch, merge, reset, or restart a mutable developer checkout.' \
-  'Use scripts/orchestrator/rollout_supervisor_runtime.py with the deployed runtime-link, runtime-parent, status-root, and service.' >&2
+  'Use scripts/orchestrator/rollout_supervisor_runtime.py with --source-root, --runtime-link, --runtime-parent, --status-root, and --watchdog-pid-file; see docs/runbooks/supervisor-runtime-rollout.md.' >&2
 exit 2

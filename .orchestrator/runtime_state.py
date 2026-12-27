@@ -80,6 +80,7 @@ def default_state() -> dict[str, Any]:
             "safe_mode_until": None,
             "safe_mode_reason": None,
             "safe_mode_started_at": None,
+            "safe_mode_start_id": None,
             "last_decision": None,
             "last_safe_mode_observed_until": None,
         },
@@ -229,6 +230,7 @@ def migrate_state(raw: dict[str, Any] | None) -> dict[str, Any]:
     state["watchdog"].setdefault("safe_mode_until", None)
     state["watchdog"].setdefault("safe_mode_reason", None)
     state["watchdog"].setdefault("safe_mode_started_at", None)
+    state["watchdog"].setdefault("safe_mode_start_id", None)
     state["watchdog"].setdefault("last_decision", None)
     state["watchdog"].setdefault("last_safe_mode_observed_until", None)
     state.setdefault("coordination", {})
@@ -1143,7 +1145,12 @@ def _merge_account_pool_runtime(
     return merged_pools
 
 
-def merge_runtime_states(disk_state: dict[str, Any], in_mem_state: dict[str, Any]) -> dict[str, Any]:
+SAFE_MODE_FIELDS = ("safe_mode_until", "safe_mode_reason", "safe_mode_started_at", "safe_mode_start_id")
+
+
+def merge_runtime_states(
+    disk_state: dict[str, Any], in_mem_state: dict[str, Any], *, enters_safe_mode: bool = False,
+) -> dict[str, Any]:
     if not isinstance(disk_state, dict):
         return migrate_state(in_mem_state)
     disk_state = migrate_state(disk_state)
@@ -1167,6 +1174,12 @@ def merge_runtime_states(disk_state: dict[str, Any], in_mem_state: dict[str, Any
         )
         if not isinstance(mem_dispatcher, dict) or disk_revision >= mem_revision:
             merged["ready_dispatcher"] = deepcopy(disk_dispatcher)
+
+    # Only the watchdog enters safe mode or takes it back. Everyone else saves
+    # what they read earlier, which may be neither: a safe mode withdrawn since
+    # would return, and one entered since would be lost.
+    if not enters_safe_mode:
+        merged["watchdog"].update({name: disk_state["watchdog"].get(name) for name in SAFE_MODE_FIELDS})
 
     disk_workers = disk_state.get("workers", {})
     if isinstance(disk_workers, dict):
@@ -1242,12 +1255,12 @@ def runtime_state_transaction_lock(state_path: Path):
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
 
 
-def save_runtime_state(config: dict[str, Any], state: dict[str, Any]) -> None:
+def save_runtime_state(config: dict[str, Any], state: dict[str, Any], *, enters_safe_mode: bool = False) -> None:
     path = config_path(config, "state_file")
     with runtime_state_transaction_lock(path):
         disk_state = load_json(path, default={})
         if disk_state and isinstance(disk_state, dict):
-            merged = merge_runtime_states(disk_state, state)
+            merged = merge_runtime_states(disk_state, state, enters_safe_mode=enters_safe_mode)
         else:
             merged = state
 
