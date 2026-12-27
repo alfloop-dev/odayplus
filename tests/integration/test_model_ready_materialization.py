@@ -2166,6 +2166,195 @@ def test_postgresql_fixed_snapshot_allows_committed_row_locks_on_view_contracts(
                 1,
             )
 
+        for lock_clause in ("FOR SHARE", "FOR KEY SHARE"):
+            with reader():
+                other.execute("BEGIN")
+                try:
+                    other.execute(
+                        f"SELECT * FROM model_ready.view_contracts WHERE relation_name = %s {lock_clause}",
+                        (spec.relation,),
+                    )
+                    other.execute("COMMIT")
+                except Exception:
+                    other.execute("ROLLBACK")
+                    raise
+                after_single_lock = source.inventory(spec)
+                assert (after_single_lock.installer_sha256, after_single_lock.total_row_count) == (
+                    "1" * 64,
+                    1,
+                )
+                assert _statement_timeout(client) == "0"
+
+
+@pytest.mark.requires_live_env
+@pytest.mark.parametrize("adapter", ("cli", "engine"))
+@pytest.mark.parametrize("isolation", ("REPEATABLE READ", "SERIALIZABLE"))
+def test_postgresql_fixed_snapshot_refuses_committed_registry_only_updates(
+    intake_blank_db, adapter: str, isolation: str
+) -> None:
+    """Committed registry-only UPDATEs without view DDL are refused in fixed snapshots."""
+    spec = MODEL_SPECS["forecastops"]
+    with (
+        intake_blank_db.connect() as other,
+        intake_blank_db.connect() as third,
+        _inventory_adapter(intake_blank_db, adapter) as (client, rollback),
+    ):
+        installer = _PsycopgClient(other)
+        _install_first(installer, spec)
+        installer.execute("CREATE TABLE model_ready.xid_advance (n int)")
+        source = PostgresModelReadySource(client)
+        execute = client.execute if adapter == "engine" else client._conn.execute
+
+        @contextmanager
+        def reader() -> Any:
+            with client.transaction() if adapter == "engine" else nullcontext():
+                execute(f"SET TRANSACTION ISOLATION LEVEL {isolation}, READ ONLY")
+                client.query_one("SELECT relation_name FROM model_ready.view_contracts")
+                try:
+                    yield
+                finally:
+                    rollback()
+
+        # 1) Committed disable without view DDL.
+        with reader():
+            installer.execute(
+                "UPDATE model_ready.view_contracts "
+                "SET training_enabled = FALSE, blocked_reason = 'TEST_DISABLED' "
+                "WHERE relation_name = ?",
+                (spec.relation,),
+            )
+            with pytest.raises(ModelReadyDataError, match="MODEL_READY_CONTRACT_CHANGED"):
+                source.inventory(spec)
+            assert _statement_timeout(client) == "0"
+        with reader():
+            disabled = source.inventory(spec)
+            assert disabled.blocked_reason == "TEST_DISABLED"
+            assert disabled.contract_trainable is False
+            assert disabled.total_row_count is None
+
+        # Restore active contract with digest 1*64 for the remaining cases.
+        _install_first(installer, spec)
+
+        # 2) Committed digest change without view DDL.
+        with reader():
+            installer.execute(
+                "UPDATE model_ready.view_contracts SET installer_sha256 = repeat('2', 64) "
+                "WHERE relation_name = ?",
+                (spec.relation,),
+            )
+            with pytest.raises(ModelReadyDataError, match="MODEL_READY_CONTRACT_CHANGED"):
+                source.inventory(spec)
+            assert _statement_timeout(client) == "0"
+        with reader():
+            updated = source.inventory(spec)
+            assert (updated.installer_sha256, updated.total_row_count) == ("2" * 64, 1)
+
+        # 3) Committed savepoint UPDATE (subxid < snap_xmax) without view DDL.
+        other_open = False
+        try:
+            other.execute("BEGIN")
+            other_open = True
+            other.execute("INSERT INTO model_ready.xid_advance VALUES (1)")
+            other.execute("SAVEPOINT sp_upd")
+            other.execute(
+                "UPDATE model_ready.view_contracts SET installer_sha256 = repeat('3', 64) "
+                "WHERE relation_name = %s",
+                (spec.relation,),
+            )
+            other.execute("RELEASE SAVEPOINT sp_upd")
+            third.execute("INSERT INTO model_ready.xid_advance VALUES (2)")
+            with reader():
+                other.execute("COMMIT")
+                other_open = False
+                with pytest.raises(ModelReadyDataError, match="MODEL_READY_CONTRACT_CHANGED"):
+                    source.inventory(spec)
+                assert _statement_timeout(client) == "0"
+        finally:
+            if other_open:
+                other.execute("ROLLBACK")
+        with reader():
+            after_sp = source.inventory(spec)
+            assert (after_sp.installer_sha256, after_sp.total_row_count) == ("3" * 64, 1)
+
+        # 4) Rolled-back savepoint UPDATE inside a committed outer tx stays accepted.
+        other_open = False
+        try:
+            with reader():
+                other.execute("BEGIN")
+                other_open = True
+                other.execute("INSERT INTO model_ready.xid_advance VALUES (3)")
+                other.execute("SAVEPOINT aborted_sp_upd")
+                other.execute(
+                    "UPDATE model_ready.view_contracts SET installer_sha256 = repeat('9', 64) "
+                    "WHERE relation_name = %s",
+                    (spec.relation,),
+                )
+                other.execute("ROLLBACK TO SAVEPOINT aborted_sp_upd")
+                other.execute("COMMIT")
+                other_open = False
+                intact = source.inventory(spec)
+                assert (intact.installer_sha256, intact.total_row_count) == ("3" * 64, 1)
+                assert _statement_timeout(client) == "0"
+        finally:
+            if other_open:
+                other.execute("ROLLBACK")
+
+        # 5) MultiXact FOR KEY SHARE + concurrent non-key UPDATE committed mid-snapshot.
+        other_open = False
+        third_open = False
+        try:
+            with reader():
+                third.execute("BEGIN")
+                third_open = True
+                third.execute(
+                    "SELECT * FROM model_ready.view_contracts WHERE relation_name = %s FOR KEY SHARE",
+                    (spec.relation,),
+                )
+                other.execute("BEGIN")
+                other_open = True
+                other.execute(
+                    "UPDATE model_ready.view_contracts SET installer_sha256 = repeat('4', 64) "
+                    "WHERE relation_name = %s",
+                    (spec.relation,),
+                )
+                third.execute("COMMIT")
+                third_open = False
+                other.execute("COMMIT")
+                other_open = False
+                with pytest.raises(ModelReadyDataError, match="MODEL_READY_CONTRACT_CHANGED"):
+                    source.inventory(spec)
+                assert _statement_timeout(client) == "0"
+        finally:
+            if other_open:
+                other.execute("ROLLBACK")
+            if third_open:
+                third.execute("ROLLBACK")
+        with reader():
+            after_multixact = source.inventory(spec)
+            assert (after_multixact.installer_sha256, after_multixact.total_row_count) == (
+                "4" * 64,
+                1,
+            )
+
+        # 6) A -> B -> A registry-only UPDATE committed mid-snapshot.
+        with reader():
+            installer.execute(
+                "UPDATE model_ready.view_contracts SET installer_sha256 = repeat('5', 64) "
+                "WHERE relation_name = ?",
+                (spec.relation,),
+            )
+            installer.execute(
+                "UPDATE model_ready.view_contracts SET installer_sha256 = repeat('4', 64) "
+                "WHERE relation_name = ?",
+                (spec.relation,),
+            )
+            with pytest.raises(ModelReadyDataError, match="MODEL_READY_CONTRACT_CHANGED"):
+                source.inventory(spec)
+            assert _statement_timeout(client) == "0"
+        with reader():
+            after_aba = source.inventory(spec)
+            assert (after_aba.installer_sha256, after_aba.total_row_count) == ("4" * 64, 1)
+
 
 @pytest.mark.requires_live_env
 @pytest.mark.parametrize("adapter", ("cli", "engine"))

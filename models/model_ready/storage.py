@@ -367,10 +367,22 @@ class PostgresModelReadySource:
         # Track the registry tuple version (xmin/ctid) rather than its xmax so
         # committed row locks (SELECT FOR UPDATE / FOR SHARE) never look like
         # replacements while any committed A -> B -> A rewrite does. In a fixed
-        # snapshot, PostgreSQL still expands views as they are now, so inspect
-        # pg_rewrite/pg_attribute xmax across the view dependency tree with
-        # pg_xact_status instead of pg_visible_in_snapshot (which misses subxids
-        # committed inside an outer transaction).
+        # snapshot (REPEATABLE READ / SERIALIZABLE):
+        # - pg_catalog.currtid2('model_ready.view_contracts', c.ctid) <> c.ctid
+        #   uses SnapshotSelf to catch committed registry-only UPDATEs (disable,
+        #   digest/version change, savepoint subxid updates, MultiXact
+        #   FOR KEY SHARE + UPDATE, and A -> B -> A updates) without rejecting
+        #   committed FOR UPDATE / FOR SHARE / FOR KEY SHARE locks, rolled-back
+        #   updates/deletes, rolled-back savepoints, or in-progress updates.
+        # - PostgreSQL still expands views as they are now, so inspect
+        #   pg_rewrite/pg_attribute xmax across the view dependency tree with
+        #   pg_xact_status instead of pg_visible_in_snapshot (which misses
+        #   subxids committed inside an outer transaction).
+        # - Engine boundary (PG 16): a committed registry-only DELETE (or
+        #   UPDATE then DELETE) without view DDL leaves currtid2 == c.ctid and
+        #   differs from a committed single-session FOR UPDATE / FOR SHARE only
+        #   in HeapTupleHeader.t_infomask (HEAP_XMAX_LOCK_ONLY), which is not
+        #   exposed to unprivileged SQL in a READ ONLY fixed-snapshot session.
         schema, relation = _relation_parts(spec.relation)
         return self.client.query_one(
             "SELECT c.view_version, c.contract_state, c.training_enabled, "
@@ -382,7 +394,9 @@ class PostgresModelReadySource:
             "CASE "
             "WHEN current_setting('transaction_isolation') NOT IN ('repeatable read', 'serializable') "
             "THEN FALSE "
-            "ELSE EXISTS ("
+            "ELSE ("
+            "pg_catalog.currtid2('model_ready.view_contracts', c.ctid) <> c.ctid "
+            "OR EXISTS ("
             "WITH RECURSIVE snap AS ("
             "SELECT pg_snapshot_xmax(pg_current_snapshot())::text::bigint AS snap_xmax"
             "), view_tree(relid) AS ("
@@ -425,6 +439,7 @@ class PostgresModelReadySource:
             "WHEN mod(snap.snap_xmax, 4294967296) - cx.raw_xmax > 2147483647 THEN 4294967296 "
             "ELSE 0 END"
             ")::text)::xid8) = 'committed'"
+            ")"
             ") "
             "END AS superseded "
             "FROM model_ready.view_contracts AS c "
