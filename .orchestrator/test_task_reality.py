@@ -589,6 +589,282 @@ class BranchDriftTests(unittest.TestCase):
         self.assertEqual(task_reality.apply_task_reality_repairs(task, findings), [])
         self.assertEqual(task, before)
 
+    def test_board_blockers_isolation_and_verify_automated_open_blocker_shape(self) -> None:
+        task = _todo_task(id="T-BB", status="in_progress", branch="task/T-BB", owner="Antigravity2")
+        warning = task_reality.unrepairable_summary(
+            task["id"],
+            task_reality.task_reality_findings(task, pull_request=None, branch_exists=False),
+        )
+        valid_auto = {
+            "status": "passed",
+            "tier": "tier0",
+            "evidence_ref": "evidence://tier0",
+            "summary": "Tier0 verified",
+            "verified_by": "Antigravity2",
+            "verified_at": "2026-12-27T06:00:00Z",
+        }
+
+        # Post-verify_automated shape: status=in_progress, waiting_for removed,
+        # valid tier0 automated verification present, but same-task open blocker remains.
+        open_same = {
+            **task,
+            "next": warning,
+            "acceptance_tier": "tier0",
+            "automated_verification": deepcopy(valid_auto),
+        }
+        before_open = deepcopy(open_same)
+        open_blocker = [
+            {
+                "task_id": "T-BB",
+                "owner": "Antigravity2",
+                "waiting_for": "Human/Ops",
+                "message": "waiting",
+                "status": "open",
+                "created_at": "2026-12-27T05:00:00Z",
+            }
+        ]
+        for key in ("board_blockers", "blockers"):
+            with self.subTest(case="same_task_open", probe_key=key):
+                results = task_reality.reconcile_tasks(
+                    [open_same],
+                    probe=lambda _t, k=key: {
+                        "pull_request": None,
+                        "branch_exists": True,
+                        k: deepcopy(open_blocker),
+                    },
+                )
+                self.assertEqual(results, [])
+                self.assertEqual(open_same, before_open)
+
+        # Malformed board_blockers fails closed.
+        for label, bad_blockers in (
+            ("non_list", {"task_id": "T-BB", "status": "resolved"}),
+            ("non_dict_item", ["not-a-dict"]),
+            ("empty_status", [{"task_id": "T-BB", "status": ""}]),
+        ):
+            with self.subTest(case=f"malformed_{label}"):
+                candidate = {**task, "next": warning}
+                before_bad = deepcopy(candidate)
+                results = task_reality.reconcile_tasks(
+                    [candidate],
+                    probe=lambda _t, b=bad_blockers: {
+                        "pull_request": None,
+                        "branch_exists": True,
+                        "board_blockers": b,
+                    },
+                )
+                self.assertEqual(results, [])
+                self.assertEqual(candidate, before_bad)
+
+        # Same-task resolved blocker (no waiting_for) clears obsolete warning once.
+        for key in ("board_blockers", "blockers"):
+            with self.subTest(case="same_task_resolved", probe_key=key):
+                candidate = {**task, "next": warning}
+                probe = lambda _t, k=key: {  # noqa: E731
+                    "pull_request": None,
+                    "branch_exists": True,
+                    k: [
+                        {
+                            "task_id": "T-BB",
+                            "owner": "Antigravity2",
+                            "waiting_for": "Human/Ops",
+                            "status": "resolved",
+                            "resolved_at": "2026-12-27T05:30:00Z",
+                        }
+                    ],
+                }
+                results = task_reality.reconcile_tasks([candidate], probe=probe)
+                self.assertEqual([f["kind"] for f in results[0]["findings"]], ["branch_missing_resolved"])
+                self.assertNotIn("next", candidate)
+                self.assertEqual(task_reality.reconcile_tasks([candidate], probe=probe), [])
+
+        # Other-task open blocker does not block clearing T-BB's obsolete warning.
+        other_open = {**task, "next": warning}
+        other_probe = lambda _t: {  # noqa: E731
+            "pull_request": None,
+            "branch_exists": True,
+            "board_blockers": [
+                {
+                    "task_id": "T-OTHER",
+                    "owner": "Claude",
+                    "waiting_for": "Human/Ops",
+                    "status": "open",
+                }
+            ],
+        }
+        other_results = task_reality.reconcile_tasks([other_open], probe=other_probe)
+        self.assertEqual([f["kind"] for f in other_results[0]["findings"]], ["branch_missing_resolved"])
+        self.assertNotIn("next", other_open)
+        self.assertEqual(task_reality.reconcile_tasks([other_open], probe=other_probe), [])
+
+    def test_historical_waiting_for_requires_matching_resolved_board_blocker(self) -> None:
+        base = _todo_task(
+            id="T-HIST",
+            status="in_progress",
+            branch="task/T-HIST",
+            owner="Antigravity2",
+            waiting_for="Human/Ops",
+        )
+        warning = task_reality.unrepairable_summary(
+            base["id"],
+            task_reality.task_reality_findings(base, pull_request=None, branch_exists=False),
+        )
+        resolved = {
+            "task_id": "T-HIST",
+            "owner": "Antigravity2",
+            "waiting_for": "Human/Ops",
+            "status": "resolved",
+            "resolved_at": "2026-12-27T05:45:00Z",
+        }
+        unrelated_open = {
+            "task_id": "T-OTHER",
+            "owner": "Claude",
+            "waiting_for": "Human/Ops",
+            "status": "open",
+        }
+
+        # Valid blocker -> start historical waiting_for clears obsolete warning once
+        # while retaining waiting_for as historical context.
+        candidate = {**base, "next": warning}
+        probe_valid = lambda _t: {  # noqa: E731
+            "pull_request": None,
+            "branch_exists": True,
+            "board_blockers": [deepcopy(resolved), deepcopy(unrelated_open)],
+        }
+        results = task_reality.reconcile_tasks([candidate], probe=probe_valid)
+        self.assertEqual([f["kind"] for f in results[0]["findings"]], ["branch_missing_resolved"])
+        self.assertEqual([f["field"] for f in results[0]["applied"]], ["next"])
+        self.assertNotIn("next", candidate)
+        self.assertEqual(candidate["waiting_for"], "Human/Ops")
+        self.assertEqual(task_reality.reconcile_tasks([candidate], probe=probe_valid), [])
+
+        # Refusals where historical waiting_for cannot be proven from board_blockers.
+        refusal_cases = [
+            ("none_board_blockers", {}, None),
+            ("empty_board_blockers", {}, []),
+            ("only_other_task_resolved", {}, [{**resolved, "task_id": "T-OTHER"}]),
+            ("missing_resolved_at", {}, [{**resolved, "resolved_at": ""}]),
+            ("mismatched_waiting_for", {}, [{**resolved, "waiting_for": "Orchestrator"}]),
+            ("mismatched_owner", {}, [{**resolved, "owner": "Claude"}]),
+            ("empty_task_owner", {"owner": ""}, [deepcopy(resolved)]),
+            (
+                "earlier_open_later_resolved",
+                {},
+                [{**resolved, "status": "open", "resolved_at": ""}, deepcopy(resolved)],
+            ),
+            (
+                "earlier_resolved_later_open",
+                {},
+                [deepcopy(resolved), {**resolved, "status": "open", "resolved_at": ""}],
+            ),
+        ]
+        for label, overrides, board_blockers in refusal_cases:
+            with self.subTest(case=label):
+                refused = {**base, "next": warning, **overrides}
+                before = deepcopy(refused)
+                res = task_reality.reconcile_tasks(
+                    [refused],
+                    probe=lambda _t, bb=board_blockers: {
+                        "pull_request": None,
+                        "branch_exists": True,
+                        "board_blockers": bb,
+                    },
+                )
+                self.assertEqual(res, [])
+                self.assertEqual(refused, before)
+
+    def test_canonical_human_gate_soft_and_hard_rules(self) -> None:
+        base = _todo_task(id="T-GATE-RULES", status="in_progress", branch="task/T-GATE-RULES")
+        warning = task_reality.unrepairable_summary(
+            base["id"],
+            task_reality.task_reality_findings(base, pull_request=None, branch_exists=False),
+        )
+        valid_auto = lambda tier: {  # noqa: E731
+            "status": "passed",
+            "tier": tier,
+            "evidence_ref": f"evidence://{tier}",
+            "summary": f"{tier} verified",
+            "verified_by": "Antigravity2",
+            "verified_at": "2026-12-27T06:00:00Z",
+        }
+        soft_gates = [
+            ("deployment_gate", {"deployment_gate": {"required": True}}),
+            ("external_data_gate", {"external_data_gate": {"required": True}}),
+            ("human_gate", {"human_gate": {"required": True}}),
+            ("task_class_human_gate", {"task_class": "human_gate"}),
+            ("non_dispatchable", {"non_dispatchable": True}),
+            ("requires_human_approval", {"requires_human_approval": True}),
+            ("human_required_roles", {"human_required_roles": ["Human/Ops"]}),
+            ("pending_human_status", {"gate_status": "pending_human_ops"}),
+        ]
+        probe_present = lambda _t: {"pull_request": None, "branch_exists": True}  # noqa: E731
+
+        for name, gate_fields in soft_gates:
+            # Without automated verification, soft gate keeps warning intact.
+            with self.subTest(gate=name, state="unverified"):
+                candidate = {**base, "next": warning, **deepcopy(gate_fields)}
+                before = deepcopy(candidate)
+                self.assertEqual(task_reality.reconcile_tasks([candidate], probe=probe_present), [])
+                self.assertEqual(candidate, before)
+
+            # With valid tier0/tier1 automated verification, canonical rule clears soft gate.
+            for tier in ("tier0", "tier1"):
+                with self.subTest(gate=name, state=f"cleared_{tier}"):
+                    candidate = {
+                        **base,
+                        "next": warning,
+                        **deepcopy(gate_fields),
+                        "acceptance_tier": tier,
+                        "automated_verification": valid_auto(tier),
+                    }
+                    results = task_reality.reconcile_tasks([candidate], probe=probe_present)
+                    self.assertEqual(
+                        [f["kind"] for f in results[0]["findings"]],
+                        ["branch_missing_resolved"],
+                    )
+                    self.assertNotIn("next", candidate)
+                    for field, val in gate_fields.items():
+                        self.assertEqual(candidate[field], val)
+                    self.assertEqual(task_reality.reconcile_tasks([candidate], probe=probe_present), [])
+
+            # tier2 or incomplete automated verification does not clear soft gate.
+            for bad_label, extra in (
+                ("tier2", {"acceptance_tier": "tier2", "automated_verification": valid_auto("tier0")}),
+                (
+                    "not_passed",
+                    {
+                        "acceptance_tier": "tier0",
+                        "automated_verification": {**valid_auto("tier0"), "status": "failed"},
+                    },
+                ),
+                (
+                    "missing_evidence_ref",
+                    {
+                        "acceptance_tier": "tier0",
+                        "automated_verification": {**valid_auto("tier0"), "evidence_ref": ""},
+                    },
+                ),
+            ):
+                with self.subTest(gate=name, state=bad_label):
+                    candidate = {**base, "next": warning, **deepcopy(gate_fields), **extra}
+                    before = deepcopy(candidate)
+                    self.assertEqual(task_reality.reconcile_tasks([candidate], probe=probe_present), [])
+                    self.assertEqual(candidate, before)
+
+        # Non-waivable hard gates stay fail-closed even with valid tier0 automated verification.
+        for hard_field in ("credentials_gate", "credential_gate", "production_gate"):
+            with self.subTest(hard_gate=hard_field):
+                candidate = {
+                    **base,
+                    "next": warning,
+                    hard_field: {"required": True},
+                    "acceptance_tier": "tier0",
+                    "automated_verification": valid_auto("tier0"),
+                }
+                before = deepcopy(candidate)
+                self.assertEqual(task_reality.reconcile_tasks([candidate], probe=probe_present), [])
+                self.assertEqual(candidate, before)
+
     def test_a_closed_pr_does_not_supply_a_branch(self) -> None:
         """A closed PR's head ref is usually deleted too, so adopting it would
         replace one dead name with another."""
@@ -1433,6 +1709,179 @@ class DriverTests(unittest.TestCase):
                 self.assertEqual(after_disk["_status_write_revision"], before_rev)
                 self.assertEqual(after_disk, before_disk)
                 self.assertEqual(len(read_disk_logs()), before_log_count)
+
+    def test_isolated_board_verify_automated_soft_and_hard_gates_roundtrip(self) -> None:
+        import common
+
+        repo_root = Path(__file__).resolve().parent.parent
+        example_config = repo_root / ".orchestrator" / "config.example.json"
+        ai_status_py = repo_root / "scripts" / "ai_status.py"
+
+        def _make_board_task(task_id: str, **overrides) -> dict:
+            record = {
+                "id": task_id,
+                "title": f"Synthetic {task_id}",
+                "phase": "Synthetic",
+                "owner": "Antigravity2",
+                "reviewer": "Codex",
+                "status": "in_progress",
+                "branch": f"task/{task_id}",
+                "depends_on": [],
+                "artifacts": [".orchestrator/task_reality.py"],
+                "acceptance": ["Synthetic check"],
+                "next": "Worker started",
+                "last_update": "2026-12-27T00:00:00Z",
+            }
+            record.update(overrides)
+            return record
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            root = tmp_path / "checkout"
+            root.mkdir()
+            origin = tmp_path / "synthetic-owner" / "synthetic-repo.git"
+            origin.parent.mkdir()
+
+            def git(*args):
+                return subprocess.run(
+                    ["git", *map(str, args)], cwd=root, check=True,
+                    capture_output=True, text=True,
+                ).stdout.strip()
+
+            git("init", "--bare", origin)
+            git("init")
+            git("config", "user.email", "synthetic@example.invalid")
+            git("config", "user.name", "Synthetic test")
+            git("-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "-m", "seed")
+            git("remote", "add", "origin", origin)
+
+            board = tmp_path / "board"
+            scripts_dir = board / "scripts"
+            scripts_dir.mkdir(parents=True)
+            launcher = scripts_dir / "ai-status.sh"
+            launcher.write_text(
+                "#!/bin/bash\n"
+                "set -euo pipefail\n"
+                f'export ORCH_CONFIG_PATH="{example_config}"\n'
+                f'export PANTHEON_CONFIG_PATH="{example_config}"\n'
+                f'exec "{sys.executable}" "{ai_status_py}" "$@"\n',
+                encoding="utf-8",
+            )
+            launcher.chmod(0o755)
+
+            status_path = board / "ai-status.json"
+            activity_log_path = board / "ai-activity-log.jsonl"
+            activity_log_path.write_text("", encoding="utf-8")
+
+            seed_status = {
+                "project": "Synthetic",
+                "sprint": "Synthetic",
+                "objective": "Synthetic gate reconciliation test",
+                "updated_at": "2026-12-27T00:00:00Z",
+                "tasks": [
+                    _make_board_task("T-SOFT", deployment_gate={"required": True}),
+                    _make_board_task("T-HARD", production_gate={"required": True}),
+                ],
+                "agents": [],
+                "handoffs": [],
+                "blockers": [],
+            }
+            status_path.write_text(json.dumps(seed_status, indent=2) + "\n", encoding="utf-8")
+
+            config = {
+                "paths": {
+                    "status_file": str(status_path),
+                    "activity_log": str(activity_log_path),
+                },
+                "github_bus": {"repo": "synthetic-owner/synthetic-repo"},
+                "repositories": {
+                    "pantheon": {
+                        "repo": "synthetic-owner/synthetic-repo",
+                        "local_path": str(root),
+                    }
+                },
+                "supervisor": {"external_command_timeout_seconds": 60},
+            }
+            cli_env = {
+                **os.environ,
+                "AI_NAME": "Antigravity2",
+                "ORCH_STATUS_ROOT": str(board),
+                "PANTHEON_STATUS_ROOT": str(board),
+            }
+
+            def read_disk_status() -> dict:
+                return json.loads(status_path.read_text(encoding="utf-8"))
+
+            def read_disk_logs() -> list[dict]:
+                lines = activity_log_path.read_text(encoding="utf-8").splitlines()
+                return [json.loads(line) for line in lines if line.strip()]
+
+            def task_on_disk(board_state: dict, task_id: str) -> dict:
+                return next(t for t in board_state["tasks"] if t["id"] == task_id)
+
+            # Real CLI verifies soft-gate task (tier0) while refusing hard-gate task.
+            proc_soft = subprocess.run(
+                [str(launcher), "verify_automated", "T-SOFT", "tier0", "evidence://tier0", "Tier0 verified"],
+                cwd=board,
+                env=cli_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_soft.returncode, 0, msg=proc_soft.stderr or proc_soft.stdout)
+
+            proc_hard = subprocess.run(
+                [str(launcher), "verify_automated", "T-HARD", "tier0", "evidence://tier0", "Tier0 verified"],
+                cwd=board,
+                env=cli_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc_hard.returncode, 0)
+
+            self.dispatch_engine._sync_supervisor_scope()
+            with mock.patch.object(common, "ROOT", root), mock.patch.object(
+                self.dispatch_engine, "_pull_request_record", return_value=None
+            ):
+                # 1. Both branches missing: reconcile writes exact warnings to disk.
+                state = read_disk_status()
+                self.assertTrue(self.dispatch_engine.reconcile_task_reality(config, state))
+                after_missing = read_disk_status()
+                soft_after_missing = task_on_disk(after_missing, "T-SOFT")
+                hard_after_missing = task_on_disk(after_missing, "T-HARD")
+                self.assertIn("does not exist on the remote", soft_after_missing["next"])
+                self.assertIn("does not exist on the remote", hard_after_missing["next"])
+                self.assertEqual(soft_after_missing["deployment_gate"], {"required": True})
+                self.assertEqual(soft_after_missing["acceptance_tier"], "tier0")
+                self.assertEqual(soft_after_missing["automated_verification"]["status"], "passed")
+                hard_warning = hard_after_missing["next"]
+                soft_auto_before = deepcopy(soft_after_missing["automated_verification"])
+
+                # 2. Push both branches: soft-gate task clears obsolete `next` once;
+                #    hard-gate task keeps its warning intact.
+                git("push", "origin", "HEAD:refs/heads/task/T-SOFT")
+                git("push", "origin", "HEAD:refs/heads/task/T-HARD")
+                state = read_disk_status()
+                self.assertTrue(self.dispatch_engine.reconcile_task_reality(config, state))
+
+                after_clear = read_disk_status()
+                soft_after_clear = task_on_disk(after_clear, "T-SOFT")
+                hard_after_clear = task_on_disk(after_clear, "T-HARD")
+                self.assertNotIn("next", soft_after_clear)
+                self.assertEqual(soft_after_clear["deployment_gate"], {"required": True})
+                self.assertEqual(soft_after_clear["automated_verification"], soft_auto_before)
+                self.assertEqual(hard_after_clear["next"], hard_warning)
+                rev_after_clear = after_clear["_status_write_revision"]
+
+                # 3. Second round produces zero changes on disk and zero new logs.
+                raw_after_clear = status_path.read_text(encoding="utf-8")
+                logs_after_clear = read_disk_logs()
+                state = read_disk_status()
+                self.assertFalse(self.dispatch_engine.reconcile_task_reality(config, state))
+                self.assertEqual(status_path.read_text(encoding="utf-8"), raw_after_clear)
+                self.assertEqual(read_disk_status()["_status_write_revision"], rev_after_clear)
+                self.assertEqual(read_disk_logs(), logs_after_clear)
 
     def test_repeated_reconcile_preserves_approvals_routes_and_avoids_extra_repairs(self) -> None:
         config, _ = self._local_repo_config()
