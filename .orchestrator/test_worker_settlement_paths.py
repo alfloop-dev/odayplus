@@ -1605,6 +1605,42 @@ class OwnerReviewHandoffReturnTests(unittest.TestCase):
             supervisor.poll_workers(self.config, state)
         self._assert_returned_once(state)
 
+    def test_commit_made_after_the_submission_is_returned_unless_it_left_that_candidate(self) -> None:
+        self.addCleanup(_git, self.tree, "reset", "--quiet", "--hard", self.head)
+        (self.tree / "work.py").write_text(self.UNSUBMITTED, encoding="utf-8")
+        self._commit(self.tree, "committed but never submitted")
+        later = _git(self.tree, "rev-parse", "HEAD")
+        state = self._state(self._run())
+        supervisor.poll_workers(self.config, state)
+        self.assertEqual(self._card()["status"], "in_progress")
+        self.assertEqual(self._card()["handoff_seal"]["reason"], "review_head_mismatch")
+        self.assertEqual(_git(self.tree, "rev-parse", "HEAD"), later)
+
+        # The same checkout without the submitted commit says nothing about this review.
+        _git(self.tree, "reset", "--quiet", "--hard", self.base)
+        self._write_board()
+        board = self.board.read_text(encoding="utf-8")
+        for fields in ({}, {"runner_status": "completed", "exit_code": 0, "runner_signal": None}):
+            state = self._state(self._run(**fields))
+            supervisor.poll_workers(self.config, state)
+            self.assertEqual(state["workers"]["run-1"]["handoff_return_refusal"], "submission_head_mismatch")
+            self.assertNotEqual(state["workers"]["run-1"]["status"], "completed")
+            self.assertEqual(self.board.read_text(encoding="utf-8"), board)
+
+    def test_interrupted_merge_goes_back_with_the_seal_its_owner_can_resume(self) -> None:
+        self.addCleanup(_git, self.repo, "reset", "--quiet", "--hard", self.base)
+        self.addCleanup(_git, self.tree, "reset", "--quiet", "--hard", self.head)
+        (self.repo / "upstream.py").write_text("upstream = 1\n", encoding="utf-8")
+        self._commit(self.repo, "upstream")
+        _git(self.tree, "merge", "--quiet", "--no-commit", "dev")
+        state = self._state(self._run(runner_status="completed", exit_code=0, runner_signal=None))
+        supervisor.poll_workers(self.config, state)
+        self.assertEqual(self._card()["status"], "in_progress")
+        self.assertEqual(self._block(state)["reason"], "interrupted_merge")
+        leased, message = self._owner_lease(state)
+        self.assertTrue(leased, message)
+        self.assertTrue(_git(self.tree, "rev-parse", "MERGE_HEAD"))
+
     # -- a run an older poll already closed --------------------------------
 
     def test_sealed_and_superseded_run_is_recovered_once(self) -> None:
