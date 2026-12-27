@@ -900,6 +900,81 @@ class ProtectedBodyDomainTests(SyntheticBodyDomain, unittest.TestCase):
                 self.assertEqual(bool(wc.git_metadata_source_refusal(self.seed)), refused)
         shared_config.write_bytes(kept)
 
+    def test_link_files_are_parsed_as_git_parses_them(self) -> None:
+        crossing = self.root / "crossing"
+        (self.root / "far" / "away").mkdir(parents=True)
+        crossing.symlink_to(self.root / "far" / "away")
+        for content, expected in (
+            (b"gitdir: /x/admin\n", Path("/x/admin")),
+            (b"gitdir: /x/admin \r\n", Path("/x/admin ")),
+            (b"gitdir:  /x/admin", self.root / " /x/admin"),
+            (b"gitdir: ../sibling/admin\n", self.root.parent / "sibling" / "admin"),
+            (b"gitdir: crossing/../admin\n", None),
+            (b"gitdir: /x/admin\0/y\n", None),
+            (b"gitdir: \n", None),
+            (b" gitdir: /x/admin\n", None),
+        ):
+            with self.subTest(content):
+                if expected is None:
+                    self.assertRaises(ValueError, wc.git_link_target, self.root, content)
+                else:
+                    self.assertEqual(wc.git_link_target(self.root, content), expected)
+        self.assertEqual(wc.git_registration_target(self.root, b"/x/wt /.git \n"), Path("/x/wt /.git"))
+        for content in (b"", b" \n", b"/x/wt/.git\nbranch refs/heads/forged\n", b"crossing/../wt/.git\n"):
+            with self.subTest(content):
+                self.assertRaises(ValueError, wc.git_registration_target, self.root, content)
+
+    def test_a_registration_that_proves_nothing_refuses(self) -> None:
+        worktree = self.prepared()
+        registration = self.seed / ".git" / "worktrees" / worktree.name
+        for name, content, label in (
+            *(("gitdir", content, "gitdir") for content in (b"", b" \n", None)),
+            *(("HEAD", content, "HEAD") for content in (b"ref: refs/../config\n", None)),
+            ("commondir", None, "git directory"),
+        ):
+            with self.subTest(name=name, content=content):
+                source = registration / name
+                kept = source.read_bytes()
+                source.unlink()
+                if content is not None:
+                    source.write_bytes(content)
+                refusal = wc.git_repository_source_refusal(self.seed)
+                source.write_bytes(kept)
+                self.assertEqual(refusal, f"{registration}: unreadable_metadata: {label}")
+        self.assertIsNone(wc.git_repository_source_refusal(self.seed))
+
+    def test_every_ref_a_symbolic_ref_leads_to_is_judged(self) -> None:
+        shared = self.seed / ".git"
+        heads = shared / "refs" / "heads"
+        kept = (shared / "HEAD").read_bytes()
+        secret = self.root / "aliased-body.txt"
+        secret.write_bytes(b"0" * 40 + b"\n")
+        (heads / "one").write_text("ref: refs/heads/two\n", encoding="utf-8")
+        (heads / "two").write_text("ref: refs/heads/one\n", encoding="utf-8")
+        (shared / "HEAD").write_text("ref:refs/heads/one\n", encoding="utf-8")
+        self.assertIsNone(wc.git_metadata_source_refusal(self.seed))  # a loop ends; Git refuses it itself
+        (heads / "two").write_text("ref: refs/bisect/bad\n", encoding="utf-8")
+        (shared / "refs" / "bisect").mkdir(exist_ok=True)
+        (shared / "refs" / "bisect" / "bad").symlink_to(secret)
+        with self._watch_kernel_file_opens([secret]) as events:
+            self.assertEqual(wc.git_metadata_source_refusal(self.seed), "unreadable_metadata: refs/bisect/bad")
+        self.assertEqual(events, [])
+        (shared / "refs" / "bisect" / "bad").unlink()
+        (shared / "HEAD").write_bytes(kept)
+        (heads / "two").write_text("ref: MERGE_AUTOSTASH\n", encoding="utf-8")
+        self.assertIsNone(wc.git_metadata_source_refusal(self.seed))
+        self.assertIn("refs/heads/two", wc.git_repository_source_refusal(self.seed) or "")
+
+    def test_a_bare_repository_is_judged_like_any_other(self) -> None:
+        bare = self.root / "bare.git"
+        git(self.root, "init", "-q", "--bare", str(bare))
+        self.assertEqual(wc._git_directories(bare).git_dir, bare)
+        self.assertIsNone(wc.git_metadata_source_refusal(bare))
+        kept = self.root / "aliased-body.txt"
+        (bare / "config").rename(kept)
+        (bare / "config").symlink_to(kept)
+        self.assertEqual(wc.git_metadata_source_refusal(bare), "unreadable_metadata: config")
+
     def test_untracked_nested_git_files_refuse_without_git_subprocess_opens(self) -> None:
         def reset_prepared(sparse_enabled: bool) -> Path:
             if self.worktree.exists():

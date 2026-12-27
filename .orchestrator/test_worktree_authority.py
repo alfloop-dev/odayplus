@@ -6634,8 +6634,183 @@ class CrossRepoSparseDisabledRecoveryTests(unittest.TestCase):
                 source.symlink_to(secret)
                 self._assert_source_refused(worktree, head, secret, f"registration_unproven: {worktree}")
 
+    def test_refuses_a_source_whose_spelling_git_reads_differently(self) -> None:
+        """Git follows a symlink before the ``..`` behind it and keeps a path's own spaces; the checks must mean the same file."""
+        worktree, head = self._pushed_cross_repo_checkout()
+        self._disable_sparse(worktree)
+        root = Path(self.tmp.name)
+        guarded = root / "tests" / "sources"
+        (guarded / "deep").mkdir(parents=True)
+        config = self.checkout / ".git" / "config"
+        kept = config.read_bytes()
+        (root / "policy.cfg").write_text("[advice]\n\tdetachedHead = false\n", encoding="utf-8")
+        secret = self._secret_copy(root / "policy.cfg")
+        (guarded / "policy.cfg").write_bytes(secret.read_bytes())
+        (root / "crossing").symlink_to(guarded / "deep")
+        (root / "policy.cfg ").symlink_to(secret)
+        for named, opened in (
+            (f"{root}/crossing/../policy.cfg", guarded / "policy.cfg"),
+            (f'"{root}/policy.cfg "', secret),
+        ):
+            config.write_bytes(kept + f"[include]\n\tpath = {named}\n".encode())
+            with self.subTest("control: Git opens the protected body", include=named):
+                with self._watch_kernel_file_opens([opened]) as events:
+                    self._git(self.checkout, "remote", "get-url", "origin")
+                self.assertTrue(events)
+            with self.subTest(include=named):
+                self._assert_source_refused(
+                    worktree, head, opened, f"registration_unproven: {self.checkout}: unreadable_metadata: config include"
+                )
+        config.write_bytes(kept)
+
+        link, admin = worktree / ".git", self._config_worktree_file(worktree).parent
+        kept = link.read_bytes()
+        copied = guarded / "worktrees" / admin.name
+        shutil.copytree(admin, copied)
+        (copied / "commondir").write_text(f"{self.checkout / '.git'}\n", encoding="utf-8")
+        (admin.parents[1] / "crossing").symlink_to(guarded / "deep")
+        spaced = admin.with_name(f"{admin.name} ")
+        for named in (f"{admin.parents[1]}/crossing/../worktrees/{admin.name}", str(spaced)):
+            if named == str(spaced):
+                spaced.symlink_to(copied)
+            link.write_text(f"gitdir: {named}\n", encoding="utf-8")
+            with self.subTest("control: Git opens the protected registration", link=named):
+                with self._watch_kernel_file_opens([copied / "HEAD"]) as events:
+                    subprocess.run(["git", "rev-parse", "--git-dir"], cwd=worktree, capture_output=True, check=False)
+                self.assertTrue(events)
+            with self.subTest(link=named):
+                self._assert_source_refused(worktree, head, copied / "HEAD", f"registration_unproven: {worktree}")
+        spaced.unlink()
+        link.write_bytes(kept)
+
+        with self.subTest("every spelling plain again: rebuilt once at the pushed commit"):
+            for _ in range(2):
+                asked, ok, message, _events = self._ask_and_lease_watched(head, [])
+                self.assertIsNone(asked)
+                self.assertTrue(ok, message)
+                self._assert_rebuilt(worktree, head)
+            self.assertEqual([event["type"] for event in self.logs].count("worker_worktree_rebuilt"), 1)
+
+    def test_refuses_a_ref_head_only_reaches_through_another(self) -> None:
+        """``includeIf onbranch`` resolves HEAD to the end while the first question about the origin is still being set up."""
+        worktree, head = self._pushed_cross_repo_checkout()
+        self._disable_sparse(worktree)
+        shared = self.checkout / ".git"
+        kept_config, kept_head = (shared / "config").read_bytes(), (shared / "HEAD").read_bytes()
+        (shared / "config").write_bytes(kept_config + b'[includeIf "onbranch:nowhere"]\n\tpath = absent.config\n')
+        heads = shared / "refs" / "heads"
+        secret = self._secret_copy(heads / self.BRANCH)
+        (shared / "HEAD").write_text("ref:\trefs/heads/step-one\n", encoding="utf-8")
+        (heads / "step-one").write_text("ref: refs/heads/step-two\n", encoding="utf-8")
+        (heads / "step-two").symlink_to(secret)
+        with self.subTest("control: Git follows HEAD to the end"):
+            with self._watch_kernel_file_opens([secret]) as events:
+                self._git(self.checkout, "remote", "get-url", "origin")
+            self.assertTrue(events)
+        self._assert_source_refused(
+            worktree, head, secret, f"registration_unproven: {self.checkout}: unreadable_metadata: refs/heads/step-two"
+        )
+        for name in ("step-one", "step-two"):
+            (heads / name).unlink()
+        (shared / "HEAD").write_bytes(kept_head)
+        asked, ok, message, _events = self._ask_and_lease_watched(head, [])
+        self.assertIsNone(asked)
+        self.assertTrue(ok, message)
+        self._assert_rebuilt(worktree, head)
+
+    def test_the_supervisors_own_directory_is_never_asked(self) -> None:
+        """Judging a branch name reads no configuration of the repository the supervisor happens to stand in."""
+        worktree, head = self._pushed_cross_repo_checkout()
+        self._disable_sparse(worktree)
+        standing = Path(self.tmp.name) / "standing"
+        self._git(self.checkout, "init", "-q", str(standing))
+        config = standing / ".git" / "config"
+        secret = self._secret_copy(config)
+        config.unlink()
+        config.symlink_to(secret)
+        back = os.getcwd()
+        os.chdir(standing)
+        try:
+            with self.subTest("control: --branch reads it"):
+                with self._watch_kernel_file_opens([secret]) as events:
+                    subprocess.run(["git", "check-ref-format", "--branch", self.BRANCH], capture_output=True, check=True)
+                self.assertTrue(events)
+            asked, ok, message, events = self._ask_and_lease_watched(head, [secret])
+        finally:
+            os.chdir(back)
+        self.assertIsNone(asked)
+        self.assertTrue(ok, message)
+        self.assertEqual(events, [])
+        self._assert_rebuilt(worktree, head)
+
+    def test_refuses_a_checkout_inside_a_protected_location_unopened(self) -> None:
+        worktree, head = self._pushed_cross_repo_checkout()
+        self._disable_sparse(worktree)
+        self.record_fields["protected_paths"] = [f"{worktree.parent.name}/{worktree.name}"]
+        self._assert_source_refused(worktree, head, worktree / ".git", f"registration_unproven: {worktree}")
+
+    def test_refuses_a_registration_git_would_leave_out_of_its_listing(self) -> None:
+        """The branch's sole holder is counted from Git's listing, which drops an unreadable registration without a word."""
+        worktree, head = self._pushed_cross_repo_checkout()
+        self._disable_sparse(worktree)
+        other = Path(self.tmp.name) / "also-holding"
+        self._git(self.checkout, "worktree", "add", "--detach", str(other), "origin/dev")
+        self._git(other, "symbolic-ref", "HEAD", f"refs/heads/{self.BRANCH}")
+        admin = self.checkout / ".git" / "worktrees" / other.name
+        source = admin / "gitdir"
+        kept, unwatched = source.read_bytes(), self._secret_copy(source)
+        for kind in ("empty", "unreadable"):  # the other shapes: ``test_a_registration_that_proves_nothing_refuses``
+            if kind == "unreadable" and os.geteuid() == 0:
+                continue
+            with self.subTest(kind):
+                if kind == "unreadable":
+                    source.chmod(0)
+                else:
+                    source.write_bytes(b"")
+                try:
+                    self.assertNotIn(str(other), self._out(self.checkout, "worktree", "list", "--porcelain"))
+                    self._assert_source_refused(
+                        worktree, head, unwatched, f"registration_unproven: {admin}: unreadable_metadata: gitdir"
+                    )
+                finally:
+                    source.unlink(missing_ok=True)
+                    source.write_bytes(kept)
+        with self.subTest("listed again, the second holder itself refuses"):
+            asked, ok, message, _events = self._ask_and_lease_watched(head, [])
+            self.assertTrue(asked)
+            self.assertFalse(ok, message)
+        self._git(self.checkout, "worktree", "remove", "--force", str(other))
+        with self.subTest("the empty directory a removal left is no registration: rebuilt once"):
+            admin.mkdir(parents=True)
+            for _ in range(2):
+                asked, ok, message, _events = self._ask_and_lease_watched(head, [])
+                self.assertIsNone(asked)
+                self.assertTrue(ok, message)
+                self._assert_rebuilt(worktree, head)
+            self.assertEqual([event["type"] for event in self.logs].count("worker_worktree_rebuilt"), 1)
+
     #: The version this recovery was added to: both of its lease entries refuse a disabled sparse checkout for good.
     ORIGINAL = "c072343bb89c1562e6d232373e09c282e46faeed"
+
+    #: Every file of that version the driver below imports, and nothing else of it: no test, no protected body.
+    ORIGINAL_MODULES = {
+        ".orchestrator": """approval_queue branch_drift_alarms capacity_controller common coordination_file_watcher
+            coordination_repo_mirror cross_repo_issue_mapper dispatch dispatch_engine dispatch_policy github_bus
+            github_cloud_relay github_command_parser github_reconciliation lovable_task_publisher model_rotation
+            multi_repo_registry provider_permissions provider_runtime rebase_helper release_lease
+            release_lease_integration runtime_state scratch_cleanup status_transition supervisor task_archive
+            verification_evidence watch_events worker_failure_policy worker_lifecycle worker_workspace
+            worktree_cleanliness""",
+        ".orchestrator/adapters": "__init__ antigravity base claude_cli codex file_inbox pi",
+        "delivery_toolchain": "__init__",
+        "delivery_toolchain/e2e": "__init__ _support check_release_gate_registry",
+        "delivery_toolchain/git": "check_commit_trailers check_task_delivery_identity",
+        "delivery_toolchain/governance": "classify_change_review_scope",
+        "delivery_toolchain/release": "__init__ check_runtime_admission release_lease release_manifest",
+        "product_ops": "__init__",
+        "product_ops/deployment": "egress_contract release_manifest",
+        "scripts": "ai_status",
+    }
 
     #: Both lease entries of whichever ``.orchestrator`` the import path names, asked in turn for some rounds.
     _ENTRIES_DRIVER = """
@@ -6688,17 +6863,27 @@ json.dump({"answers": answers, "events": [event.get("type") for event in events]
     def test_the_original_refuses_every_round_what_this_version_rebuilds_once(self) -> None:
         """One pushed candidate on disk, asked of the real earlier modules and then of these, through both entries."""
         here = Path(worker_workspace.__file__).resolve().parents[1]
-        archived = subprocess.run(
-            ["git", "archive", "--format=tar", self.ORIGINAL, "--",
-             ".orchestrator", "scripts", "delivery_toolchain", "product_ops"],  # what ``supervisor`` imports
-            cwd=here,
-            capture_output=True,
-        )
-        if archived.returncode != 0:
+        known = subprocess.run(["git", "cat-file", "-e", f"{self.ORIGINAL}^{{commit}}"], cwd=here, capture_output=True)
+        if known.returncode != 0:
             self.skipTest(f"needs commit {self.ORIGINAL}, which a shallow checkout does not hold")
+        files = sorted(f"{place}/{name}.py" for place, names in self.ORIGINAL_MODULES.items() for name in names.split())
+        self.assertEqual(
+            [
+                name for name in files
+                if Path(name).name.startswith("test_") or worktree_cleanliness.in_protected_body_domain(name)
+            ],
+            [],
+        )
+        # Git reads the named files' objects only; a missing one fails here rather than skipping.
+        archived = subprocess.run(
+            ["git", "archive", "--format=tar", self.ORIGINAL, "--", *files], cwd=here, capture_output=True, check=True
+        )
         original = Path(self.tmp.name).resolve() / "original"
         original.mkdir()
         subprocess.run(["tar", "-x", "-C", str(original)], input=archived.stdout, check=True)
+        self.assertEqual(
+            sorted(str(path.relative_to(original)) for path in original.rglob("*") if not path.is_dir()), files
+        )
         self.assertNotIn(
             "SPARSE_CHECKOUT_DISABLED", (original / ".orchestrator" / "worktree_cleanliness.py").read_text("utf-8")
         )
@@ -6835,7 +7020,7 @@ json.dump({"answers": answers, "events": [event.get("type") for event in events]
                 self._assert_rebuilt(worktree, head)
             self.assertEqual([event["type"] for event in self.logs].count("worker_worktree_rebuilt"), 1)
 
-    def test_an_include_only_the_frozen_task_protects_is_never_opened(self) -> None:
+    def test_an_include_only_the_task_protects_is_never_opened(self) -> None:
         self._git(self.checkout, "checkout", "-q", "-b", "frozen-seed")
         frozen = self.checkout / "docs" / "frozen" / "policy.cfg"
         frozen.parent.mkdir(parents=True)
@@ -6854,14 +7039,17 @@ json.dump({"answers": answers, "events": [event.get("type") for event in events]
             self.assertIsNone(asked)
             self.assertTrue(ok, message)
             self.assertTrue(events, "Git opens what the configuration includes")
-        self.record_fields.update(protected_paths=["docs/frozen"], frozen_evidence_base_sha=base)
         refusal = f"registration_unproven: {self.checkout}: unreadable_metadata: config include"
+        with self.subTest("an ordinary protected path, no frozen base"):
+            self.record_fields.update(protected_paths=["docs/frozen"])
+            self._assert_source_refused(worktree, head, frozen, refusal)
+        self.record_fields.update(frozen_evidence_base_sha=base)
         self._assert_source_refused(worktree, head, frozen, refusal)
         with self.subTest("the registration proof knows the frozen paths too"):
             shared = self.checkout / ".git"
             self.assertEqual(worker_workspace._proven_registration(shared, worktree).kind, "proven")
             with self._watch_kernel_file_opens([frozen]) as events:
-                proof = worker_workspace._proven_registration(shared, worktree, frozen_paths=("docs/frozen",))
+                proof = worker_workspace._proven_registration(shared, worktree, protected_paths=("docs/frozen",))
             self.assertEqual((proof.kind, proof.detail), ("unknown", "unreadable_metadata: config include"))
             self.assertEqual(events, [])
 

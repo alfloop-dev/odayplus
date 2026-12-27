@@ -567,7 +567,7 @@ class SelectedCheckoutProofTests(unittest.TestCase):
                 self.assertFalse(binding.resolved)
                 self.assertIn("repository_checkout_mismatch", binding.error or "")
 
-    def test_the_tasks_own_frozen_paths_are_protected_from_the_first_look(self) -> None:
+    def test_the_tasks_own_paths_are_protected_from_the_first_look(self) -> None:
         checkout = self.checkouts["platform"]
         policy = checkout / "docs" / "frozen" / "policy.cfg"
         policy.parent.mkdir(parents=True)
@@ -576,9 +576,11 @@ class SelectedCheckoutProofTests(unittest.TestCase):
             config.write(f"[include]\n\tpath = {policy}\n")
         self.assertTrue(self._resolve(repository="acme/platform")[0].resolved)
         frozen = {"protected_paths": ["docs/frozen"], "frozen_evidence_base_sha": "a" * 40}
-        binding, asked = self._resolve(repository="acme/platform", **frozen)
-        self.assertIn("unreadable_metadata: config include", binding.error or "")
-        self.assertEqual(asked, [])
+        for fields in (frozen, {"protected_paths": ["docs/frozen"]}):
+            with self.subTest(fields=sorted(fields)):
+                binding, asked = self._resolve(repository="acme/platform", **fields)
+                self.assertIn("unreadable_metadata: config include", binding.error or "")
+                self.assertEqual(asked, [])
         binding, asked = self._resolve(repository="acme/platform", **{**frozen, "frozen_evidence_base_sha": "short"})
         self.assertIn("invalid_task_protection", binding.error or "")
         self.assertEqual(asked, [])
