@@ -66,9 +66,72 @@ DELIVERY_EVIDENCE_FIELDS = frozenset(
     }
 )
 
+_UNSET: Any = object()
+
+TASK_BLOCKER_FIELDS = frozenset({"blocker", "blocked_by"})
+HUMAN_GATE_FIELDS = frozenset(
+    {
+        "credentials_gate",
+        "credential_gate",
+        "deployment_gate",
+        "production_gate",
+        "external_data_gate",
+        "human_gate",
+    }
+)
+
 
 def _text(value: Any) -> str:
     return str(value or "").strip()
+
+
+def _has_nonempty_value(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (dict, list, tuple, set)):
+        return bool(value)
+    return bool(_text(value))
+
+
+def _task_has_open_blockers_field(task: dict[str, Any]) -> bool:
+    value = task.get("blockers")
+    if isinstance(value, (list, tuple, set)):
+        for item in value:
+            if isinstance(item, dict):
+                if _text(item.get("status")).lower() != "resolved":
+                    return True
+            elif _has_nonempty_value(item):
+                return True
+        return False
+    if isinstance(value, dict):
+        return bool(value) and _text(value.get("status")).lower() != "resolved"
+    return _has_nonempty_value(value)
+
+
+def task_has_unresolved_blocker_or_wait(task: dict[str, Any]) -> bool:
+    """Return whether a task record carries an active block, wait, or human gate."""
+
+    if _text(task.get("status")).lower() == "blocked":
+        return True
+    if _text(task.get("waiting_for")):
+        return True
+    if _text(task.get("dispatch_hold_reason")):
+        return True
+    if any(_has_nonempty_value(task.get(field)) for field in TASK_BLOCKER_FIELDS):
+        return True
+    if _task_has_open_blockers_field(task):
+        return True
+    if _text(task.get("task_class")).lower() == "human_gate" or bool(task.get("non_dispatchable")):
+        return True
+    if task.get("requires_human_approval") is True or _has_nonempty_value(
+        task.get("human_required_roles")
+    ):
+        return True
+    if any(_has_nonempty_value(task.get(field)) for field in HUMAN_GATE_FIELDS):
+        return True
+    if _text(task.get("gate_status")).casefold().startswith("pending_human"):
+        return True
+    return False
 
 
 def task_has_delivery_evidence(task: dict[str, Any]) -> bool:
@@ -104,22 +167,28 @@ def task_has_delivery_evidence(task: dict[str, Any]) -> bool:
 def task_reality_findings(
     task: dict[str, Any],
     *,
-    pull_request: dict[str, Any] | None,
-    branch_exists: bool,
+    pull_request: dict[str, Any] | None = _UNSET,
+    branch_exists: bool | None,
     head_has_review_gate: bool | None = None,
     merge_group_recovery: bool | str = False,
+    has_open_blocker: bool = False,
 ) -> list[dict[str, Any]]:
     """Describe every way ``task`` disagrees with what it names.
 
-    ``pull_request`` is the record for ``task['pr_number']`` or ``None`` when
-    there is no such PR. ``branch_exists`` is whether ``task['branch']``
-    resolves on the remote. ``head_has_review_gate`` is whether the approved
-    head carries the required review status, or ``None`` when not probed.
+    ``pull_request`` is the PR dict for ``task['pr_number']``, ``None`` when
+    explicitly confirmed absent, or omitted (``_UNSET``) when not probed /
+    unknown. ``branch_exists`` is ``True``/``False`` when remote branch
+    presence was probed, or ``None`` (or non-bool) when unknown; unknown skips
+    only branch-dependent checks while preserving independent PR, route, and
+    review-gate checks. ``head_has_review_gate`` is whether the approved head
+    carries the required review status, or ``None`` when not probed.
     ``merge_group_recovery`` says whether a merge_group recovery holds
     ``task['merge_route']``: ``"recovery"`` (or ``True``) when the route is
     bound to a committed failure cause still awaiting its reviewer,
     ``"unresolved"`` when a pending failure cause names this route's attempt
     but cannot be resolved, and falsy when no recovery holds it.
+    ``has_open_blocker`` says whether an external/board-level open blocker is
+    known for this task.
 
     Every finding carries ``repairable``. A repairable finding states the single
     value reality allows; the rest carry only a description.
@@ -131,9 +200,11 @@ def task_reality_findings(
         return findings
 
     branch = _text(task.get("branch"))
-    pr_state = _text((pull_request or {}).get("state")).upper()
-    pr_merged = bool((pull_request or {}).get("merged"))
-    pr_head_ref = _text((pull_request or {}).get("headRefName"))
+    pull_request_record = pull_request if isinstance(pull_request, dict) else None
+    pull_request_confirmed_absent = pull_request is None
+    pr_state = _text((pull_request_record or {}).get("state")).upper()
+    pr_merged = bool((pull_request_record or {}).get("merged"))
+    pr_head_ref = _text((pull_request_record or {}).get("headRefName"))
 
     # Assignment creates the durable task before the per-task branch is
     # published.  That is an expected pre-materialization state only for a
@@ -141,10 +212,10 @@ def task_reality_findings(
     # exists, a missing branch remains an integrity failure.
     pre_materialization = (
         status == "todo"
-        and pull_request is None
+        and pull_request_record is None
         and not task_has_delivery_evidence(task)
     )
-    if branch and not branch_exists and not pre_materialization:
+    if branch and branch_exists is False and not pre_materialization:
         # A branch that no longer resolves cannot be leased, and every dispatch
         # fails `unverifiable_refs` until someone corrects the record.
         if pr_state == "OPEN" and pr_head_ref and pr_head_ref != branch:
@@ -156,7 +227,7 @@ def task_reality_findings(
                     "value": pr_head_ref,
                     "detail": (
                         f"recorded branch `{branch}` does not exist on the remote; the open "
-                        f"PR #{pull_request.get('number')} is on `{pr_head_ref}`"
+                        f"PR #{pull_request_record.get('number')} is on `{pr_head_ref}`"
                     ),
                 }
             )
@@ -173,7 +244,7 @@ def task_reality_findings(
                 }
             )
 
-    if pull_request is not None and pr_state == "CLOSED" and not pr_merged:
+    if pull_request_record is not None and pr_state == "CLOSED" and not pr_merged:
         # Which PR replaced it is not derivable: a supersession may be recorded
         # in a comment, another branch, or nowhere at all. Say so; do not guess.
         findings.append(
@@ -182,7 +253,7 @@ def task_reality_findings(
                 "repairable": False,
                 "field": "pr_number",
                 "detail": (
-                    f"recorded PR #{pull_request.get('number')} is closed without merging; an "
+                    f"recorded PR #{pull_request_record.get('number')} is closed without merging; an "
                     "owner must point the task at the PR that delivers it"
                 ),
             }
@@ -202,7 +273,7 @@ def task_reality_findings(
                 "repairable": False,
                 "field": MERGE_ROUTE_FIELD,
                 "detail": (
-                    f"PR #{pull_request.get('number')} is merged while a pending merge_group "
+                    f"PR #{pull_request_record.get('number')} is merged while a pending merge_group "
                     "failure for this route cannot be resolved; the route is kept until an "
                     "owner or reviewer resolves that cause"
                 ),
@@ -220,7 +291,7 @@ def task_reality_findings(
                 "field": MERGE_ROUTE_FIELD,
                 "value": None,
                 "detail": (
-                    f"PR #{pull_request.get('number')} is merged, so the merge routing record "
+                    f"PR #{pull_request_record.get('number')} is merged, so the merge routing record "
                     "no longer describes anything"
                 ),
             }
@@ -247,10 +318,13 @@ def task_reality_findings(
 
     if (
         not findings
+        and status == "in_progress"
         and branch
         and branch_exists is True
-        and pull_request is None
+        and pull_request_confirmed_absent
         and not task_has_delivery_evidence(task)
+        and not task_has_unresolved_blocker_or_wait(task)
+        and not has_open_blocker
         and not merge_group_recovery
         and _text(task.get("id"))
         and task.get("next")
@@ -340,19 +414,22 @@ def reconcile_tasks(
             continue
         try:
             reality = probe(task)
-            if not isinstance(reality.get("branch_exists"), bool):
-                # Unknown is neither proof of disappearance nor of first push.
-                continue
         except Exception:
             # A probe that cannot answer is not evidence of drift. Leave the
             # record alone rather than "repairing" it from a failed lookup.
             continue
+        if not isinstance(reality, dict):
+            continue
+        raw_branch_exists = reality.get("branch_exists")
+        branch_exists = raw_branch_exists if isinstance(raw_branch_exists, bool) else None
+        pull_request = reality["pull_request"] if "pull_request" in reality else _UNSET
         findings = task_reality_findings(
             task,
-            pull_request=reality.get("pull_request"),
-            branch_exists=reality["branch_exists"],
+            pull_request=pull_request,
+            branch_exists=branch_exists,
             head_has_review_gate=reality.get("head_has_review_gate"),
             merge_group_recovery=reality.get("merge_group_recovery") or False,
+            has_open_blocker=bool(reality.get("has_open_blocker")),
         )
         if not findings:
             continue
