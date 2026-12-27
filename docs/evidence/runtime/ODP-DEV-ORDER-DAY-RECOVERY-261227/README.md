@@ -10,11 +10,11 @@
 
 | 項目 | 值 |
 |---|---|
-| 工具提交 | `d2e77272c071e036352828c17267137dad10d82a`（第三版；第一版 `7d8177d9ced7131169ce3873398eaa8bdbe9b113` 與第二版 `56a871f2133eb7b93b24ec77fe1afab87ba0253c` 經獨審退回，見第 2 節） |
-| 工具分支 | `fix/seed-dev-orders-reread-daily-recovery-261227`；2026-12-27T02:37:02Z 讀回的遠端 SHA 相同 |
+| 工具提交 | `f15ab2b4f200de1f3658e02ea6e7f58119954b5a`（第四版；第一版 `7d8177d9ced7131169ce3873398eaa8bdbe9b113`、第二版 `56a871f2133eb7b93b24ec77fe1afab87ba0253c` 與第三版 `d2e77272c071e036352828c17267137dad10d82a` 經獨審退回，見第 2 節） |
+| 工具分支 | `fix/seed-dev-orders-reread-daily-recovery-261227`；2026-12-27T04:40:39Z 讀回的遠端 SHA 相同 |
 | 工具基準 | `seed-dev-data-backfill` 的 `2a4a388bb41fd2c2cdaa8020bb5bb7bcb0addb1b`（#2170 的合併提交）。該分支之後只多了每日餵送的 `0df15c8181`，只改 `.github/seed-dev-daily/tick`，與本次兩檔無關 |
 | 工具差異 | 只有 `.github/scripts/seed_dev_orders_reread_driver.py` 與 `tests/integration/test_seed_dev_orders_reread.py` |
-| 測試疊加的 `dev` 程式 | `bf683659d769fc63d1bff33f550f8a67aa63e330`（疊加的程式與前兩版所用的 `0d737a2b77`、`6141dc09a9` 相同） |
+| 測試疊加的 `dev` 程式 | `bf683659d769fc63d1bff33f550f8a67aa63e330`（`origin/dev` 之後的 `4484d010f2` 僅異動文件，疊加的程式檔案不變） |
 | 工具 PR | 未開立，由 Ops 依原流程另開；`seed-dev-data-backfill` 的 PR 不會跑 CI |
 
 本文件 PR 只有文件，不含工具程式。兩個分支不互相合併。
@@ -26,15 +26,19 @@
 結清規則其實不需要兩天：同一天的一次完整重讀，可以同次結清它列出的全部 run，前提是該視窗所有需要核准的 run 都有列出。因此：
 
 - **`settling_writes`**：步驟 58 對每個需要復原的日子只規劃一次單日重讀，列出那一天所有中斷的 run，包括先前已結清的。步驟 1 至 57 的規則沒有改。
-- **判定實際要投影的那一次讀取**（`judged_read`、`rehearse`）：復原步驟 58 時，backfill CLI 自己的那次讀取會先讀到結尾，再用 `store.py` 現有的 `apply_batch` 對同一份資料預演一次投影。預演在一個必定回復（rollback）的交易中進行，比較前後的訂單時間。以下任一情況都在載入任何一筆之前拒絕；通過後才把同一份資料交給 pipeline：
-  - 會改變任何既有訂單的時間；
+- **判定實際要投影的那一次讀取，並共用單一 canonical transaction**（`judged_read`、`_PendingProjection`、`guarded_apply_batch`）：復原步驟 58 時，backfill CLI 自己的那次讀取會先讀到結尾，在單一 canonical transaction 內以 `store.py` 現有的 `apply_batch` 投影一次。投影前於既有 `_guard_deleted` 取得 Level 1（scope）與 Level 2（canonical target）advisory lock 之後，立即對既有 `core.transactions` 列執行 `SELECT ctid::text, observation_time, ingested_at ... FOR SHARE` 取鎖並記錄前後值。以下任一情況在載入任何 raw 之前就立即回復（rollback）該交易並拒絕：
+  - 既有訂單的 `(ctid, observation_time, ingested_at)` 有任何變動（涵蓋兩個時鐘前進與同微秒列更新）；
   - 有訂單會被隔離（這樣的重讀無法結清，還會擋住同一天之後的復原）；
+  - 有效投影筆數不等於讀取筆數；
   - 筆數超過單批上限。
-- 只用於步驟 58 的復原。因為每筆訂單多投影一次，這一步的時間估計也加倍計算。
+- 判定通過後，該交易與所有列鎖／advisory lock 保持開啟，橫跨 `raw_loader.load`，直到 pipeline 最後一次呼叫 `guarded_apply_batch` 核對批次信封（`source_snapshot_id`、`content_sha256`、`run_id`）完全相符才提交；若批次不符或 raw load 失敗，整筆待提交交易立即回復。兩個 hook 都限定在擁有交易的原執行緒，以免影響其他併發 canonical writer 走真實 `store.apply_batch` 與鎖定。
+- 只用於步驟 58 的復原。每筆訂單只投影一次，因此時間估計回到單次投影計算。
 
 **第一版的缺陷（獨審退回）**：第一版在呼叫 CLI 前另外掃描一次來源，之後 CLI 再讀一次。訂單若在兩次讀取之間改變，比對會通過，pipeline 仍投影新內容並改變訂單時間，最後才拒絕結清。第二版起移除那次額外掃描，兩次讀取之間的空檔不存在了。
 
-**第二版的缺陷（獨審退回）**：第二版只比對來源快照 ID。快照相同時，`store.py` 仍會在三種情況下更新既有訂單與兩個時間：既有投影的欄位不同、權威來源是 `transaction` 或 `trade`、沒有權威紀錄。第二版都會放行；實測中訂單時間改變，**而且核准已經寫入**，之後才由第 6 節差異發現。第三版不再自行比對，直接以 store 的投影結果為準，因此不需要另外維護一份規則。
+**第二版的缺陷（獨審退回）**：第二版只比對來源快照 ID。快照相同時，`store.py` 仍會在三種情況下更新既有訂單與兩個時間：既有投影的欄位不同、權威來源是 `transaction` 或 `trade`、沒有權威紀錄。第二版都會放行；實測中訂單時間改變，**而且核准已經寫入**，之後才由第 6 節差異發現。第三版起改以 store 自己的投影結果為準，不另維護規則。
+
+**第三版的缺陷（獨審退回）**：第三版 `d2e77272c0` 的預演交易必定回復，在 `raw_loader.load` 與 pipeline 正式投影之前就釋放了所有鎖。獨審反例在 `after-the-read` 以獨立交易把既有訂單金額改為 1（時鐘不動、來源 envelope 不變）：第三版仍印出 `JUDGED`，正式投影把金額改回、兩個時鐘都移動，且寫入兩筆核准並結清兩筆原 run，最後才由第 6 節拒絕。第四版改由單一受保護的 canonical transaction 持有鎖橫跨判斷、raw load 與提交，徹底消除該競爭空檔。
 
 拒絕時 CLI 已登記這次 run，因此會多一筆 `FAILED`、沒有載入任何資料的紀錄。它不需要核准，原因排除後，用同一串 `RECOVER_RUN_ID` 重跑就會一併結清。
 
@@ -46,18 +50,21 @@
 
 | 執行 | 測試檔 | 收集 | 通過 | 失敗 | 略過 |
 |---|---|---:|---:|---:|---:|
-| **第三版 `d2e77272c0`**，全部測試 | `test_seed_dev_orders_reread.py` | 118 | 118 | 0 | 0 |
+| **第四版 `f15ab2b4f2`**，全部測試 | `test_seed_dev_orders_reread.py` | 126 | 126 | 0 | 0 |
 | 同上 | `test_order_run_settlement.py` | 10 | 10 | 0 | 0 |
-| **反例：第二版 driver `56a871f213`**，本次新增的測試 | `test_seed_dev_orders_reread.py` | 11 | 0 | 11 | 0 |
+| **反例：第三版 driver `d2e77272c0`**，本次新增 8 項併發與回復測試 | `test_seed_dev_orders_reread.py` | 8 | 5 | 3 | 0 |
 
-- 反例中有 10 項重現了第二版的缺陷：來源快照不變，只有既有訂單的投影或權威不同。第二版 10 項的 `order_clocks_changed` 都是 1 筆、`targets_still_unsettled` 都是 0 筆，也就是時間已改變、核准也已寫入。第三版在相同情況下，訂單整列、raw、lineage、權威、隔離、核准與原 run 都不變。
-- 反例另外 1 項是會被隔離的新訂單：第二版會載入，之後才拒絕結清，並留下一筆未結清的 run；第三版在載入前拒絕。
-- 第一版的反例（6 項）於第二版送審時執行，本次沒有重跑，清單見第 9 節；相同的情況已包含在上表第三版的全部測試中，全部通過。
+- 第三版反例中有 3 項併發測試失敗，重現了預演交易提前釋放鎖的缺陷：
+  - 兩項 `test_a_concurrent_sql_update_after_the_read_is_serialized_by_the_guarded_transaction`（先前載入與中斷 run 投影的訂單）都出現 `DID NOT RAISE LockNotAvailable`，證實 `after-the-read` 時沒有持有列鎖；
+  - `test_a_concurrent_canonical_writer_after_the_read_waits_for_the_guarded_transaction` 出現 `new_unsettled_runs: 1`、`targets_still_unsettled: 2`、`order_clocks_changed: 1`。
+  第四版全部通過，證明列鎖與 advisory lock 橫跨 raw load 至提交。
+- 第二版的反例（11 項，針對快照相同但既有投影／權威不同或新訂單隔離）於第三版送審時執行，本次沒有重跑，清單見第 9 節；相同的情況已包含在上表第四版的全部測試中，全部通過。
+- 第一版的反例（6 項）於第二版送審時執行，本次沒有重跑，清單見第 9 節；相同的情況已包含在上表第四版的全部測試中，全部通過。
 - 更早的反例（修正前的 driver `2a4a388bb4`，步驟 58 相關的 26 項全部失敗，訊息為 `takes a 2-day window and this step allows 1`）於 2026-12-26 執行，本次沒有重跑；清單見第 9 節。
 - 離線檢查 `OPERATION=offline` 通過：58 個步驟、145 筆訂單，exit 0。
 - `ruff check` 通過。
 
-另外用一次性比對（第 8 節）檢查修正前的 `2a4a388bb4` 與第三版的規劃（2026-12-27 重跑，結果與前兩版相同）：正式計畫 58 步，每步 0 至 3 筆中斷，涵蓋三種狀態、原視窗與加長視窗、已結清與未結清，共 28,665 種。
+另外用一次性比對（第 8 節）檢查修正前的 `2a4a388bb4` 與第四版的規劃（2026-12-27 重跑，結果與前三版相同）：正式計畫 58 步，每步 0 至 3 筆中斷，涵蓋三種狀態、原視窗與加長視窗、已結清與未結清，共 28,665 種。
 
 - 步驟 1 至 57：新舊版的視窗、結清名單與拒絕訊息完全相同。
 - 步驟 58：需要復原的 371 種都規劃為每天一次單日重讀。其中 302 種舊版拒絕，69 種與舊版相同。
@@ -76,7 +83,11 @@
 | 訂單在 CLI 讀完之後才改變：只投影已判定的內容，正常結清，時間不變 | `test_an_order_that_changes_after_the_read_does_not_reach_the_pipeline` |
 | 來源快照相同，但既有訂單的金額或狀態不同、權威是 `transaction` 或 `trade`、或沒有權威紀錄（中斷的 run 寫入的，或更早載入的）：載入前拒絕，既有投影、兩個時間、raw、原 run、核准都不變；還原後可復原 | `test_an_unchanged_source_order_that_would_still_move_a_clock_is_refused_before_any_load`（10 項） |
 | 新訂單會被隔離：載入前拒絕；修正後可復原 | `test_an_order_that_would_be_quarantined_is_refused_before_any_load` |
-| 復原的時間估計包含預演 | `test_a_recovery_that_pauses_between_two_proof_days_continues` |
+| 訂單在 `after-the-read` 遭遇獨立 SQL 更新（中斷的 run 寫入的，或更早載入的）：Part A 以 `lock_timeout=150ms` 驗證拋出 `LockNotAvailable` (`55P03`)；Part B 以雙執行緒確認在 `pg_locks` 等待，直到提交後才更新且不被覆蓋回原金額 | `test_a_concurrent_sql_update_after_the_read_is_serialized_by_the_guarded_transaction`（2 項） |
+| 訂單在判斷前（`before-the-cli` 或 `before-the-read`）被獨立 SQL 交易改為金額 1（時鐘不動、來源 envelope 不變）：載入前拒絕，投影、兩個時鐘、raw、原 run、核准都不變；還原後可復原 | `test_a_stored_order_changed_right_before_the_read_is_refused_before_any_load`（4 項） |
+| 併發 `store.apply_batch` canonical writer 在 `after-the-read` 等待 canonical advisory lock（`pg_locks` `locktype='advisory'`），於本輪提交後才寫入 | `test_a_concurrent_canonical_writer_after_the_read_waits_for_the_guarded_transaction` |
+| 判斷後 `raw_loader.load` 失敗：開啟中的 canonical transaction 完整回復（含新插入的訂單與 lineage），僅留一筆未載入資料的 `FAILED` run | `test_a_raw_load_failure_after_judgment_rolls_back_the_pending_projection` |
+| 復原的時間估計為單次投影 | `test_a_recovery_that_pauses_between_two_proof_days_continues` |
 | 計數後新增訂單，使當天超過單批上限：載入前拒絕 | `test_a_day_that_outgrows_one_batch_after_the_count_is_refused_before_any_load` |
 | 訂單被刪除、訂單內容改變（中斷的 run 寫入的，或更早載入的）、有隔離紀錄、來源 checksum 無法重現：全部不結清，時間不變；內容恢復後可復原 | `test_a_proof_day_whose_runs_are_not_reproduced_stays_unsettled`（5 項） |
 | 正式計畫 58 步的復原都符合 CLI 上限 | `test_every_reviewed_step_plans_a_recovery_the_cli_accepts_or_refuses` |
@@ -94,7 +105,10 @@
 
 ```bash
 git fetch origin dev fix/seed-dev-orders-reread-daily-recovery-261227
-git worktree add --detach /tmp/day-recovery-check d2e77272c071e036352828c17267137dad10d82a && cd /tmp/day-recovery-check
+git worktree add --detach --no-checkout /tmp/day-recovery-check f15ab2b4f200de1f3658e02ea6e7f58119954b5a && cd /tmp/day-recovery-check
+git sparse-checkout init --no-cone
+git sparse-checkout set '/*' '!**/tests/sources' '!**/tests/sources/**' '!**/test_listing_production_asset.py*' '!**/*\\*' '!**/*\\*/**'
+git checkout --detach f15ab2b4f200de1f3658e02ea6e7f58119954b5a
 git diff --stat 2a4a388bb41fd2c2cdaa8020bb5bb7bcb0addb1b HEAD   # 只有兩個檔案
 git checkout bf683659d769fc63d1bff33f550f8a67aa63e330 -- apps modules shared packages pipelines services models product_ops solver \
   infra/vendor pyproject.toml uv.lock tests/conftest.py tests/integration/test_order_run_settlement.py \
@@ -104,7 +118,12 @@ UV_PYTHON=3.12 uv sync --frozen
 OPERATION=offline python3 .github/scripts/seed_dev_orders_reread_driver.py
 env -u INTAKE_TEST_DATABASE_URL .venv/bin/python -m pytest -rs \
   tests/integration/test_seed_dev_orders_reread.py tests/integration/test_order_run_settlement.py
-# 反例：同一份測試，換回第二版的 driver（預期 11 項失敗，其中 10 項顯示 order_clocks_changed 1 筆）
+# 反例：同一份測試，換回第三版的 driver（預期 8 項中 3 項併發測試失敗）
+git show d2e77272c071e036352828c17267137dad10d82a:.github/scripts/seed_dev_orders_reread_driver.py > .github/scripts/seed_dev_orders_reread_driver.py
+env -u INTAKE_TEST_DATABASE_URL .venv/bin/python -m pytest -rs tests/integration/test_seed_dev_orders_reread.py \
+  -k "concurrent_sql_update_after_the_read or stored_order_changed_right_before_the_read or concurrent_canonical_writer_after_the_read or raw_load_failure_after_judgment"
+git checkout HEAD -- .github/scripts/seed_dev_orders_reread_driver.py
+# 更早的反例：第二版的 driver（預期 11 項失敗，其中 10 項顯示 order_clocks_changed 1 筆）
 git show 56a871f2133eb7b93b24ec77fe1afab87ba0253c:.github/scripts/seed_dev_orders_reread_driver.py > .github/scripts/seed_dev_orders_reread_driver.py
 env -u INTAKE_TEST_DATABASE_URL .venv/bin/python -m pytest -rs tests/integration/test_seed_dev_orders_reread.py \
   -k "unchanged_source or quarantined_is"
@@ -119,7 +138,7 @@ env -u INTAKE_TEST_DATABASE_URL .venv/bin/python -m pytest -rs tests/integration
   -k "proof_day or every_reviewed"
 ```
 
-本次執行沒有另建 git worktree，而是從兩個工作樹複製同樣的目錄到暫存目錄；driver 與測試檔已逐位元組核對，與工具提交相同。
+本次執行於上述 `--no-checkout` + sparse-checkout 建立的乾淨暫存 worktree 完成，並核對 `**/tests/sources*` 與 `**/test_listing_production_asset.py*` 數量為 0。
 
 **送審收據的組成**：卡片宣告的兩個驗證指令需要工具分支的檔案，單獨在本文件提交上無法執行。所以送審前再用 `task_verification.py` 在上述暫存目錄執行同樣的指令，其 git HEAD 指向本文件提交，工作目錄疊加工具提交的檔案；pytest 以 `PYTEST_ADDOPTS="-n 4"` 平行執行，選取的測試不變。因此送審收據綁定的 SHA 是文件提交，實際受測的工具是第 1 節的提交。
 
@@ -140,9 +159,8 @@ env -u INTAKE_TEST_DATABASE_URL .venv/bin/python -m pytest -rs tests/integration
 
 ## 7. 限制
 
-- 投影前的判定只用於步驟 58 的**復原**。步驟 1 至 57 與沒有中斷的步驟 58 沿用原行為：既有訂單若會改變，要到寫入後才由第 6 節差異發現並停止。
-- 預演回復之後才真正投影。這段期間不受其他寫入影響，靠的是既有的排程互斥與其他 job 檢查，本卡沒有另外加鎖。
-- 預演期間會對資料庫執行真正的寫入語句，再全部回復，並在這段時間持有與正常投影相同的鎖。預演最長約等於一次正常投影。
+- 投影前的判定與單一受保護交易只用於步驟 58 的**復原**。步驟 1 至 57 與沒有中斷的步驟 58 沿用原行為（每筆訂單各自提交）：既有訂單若會改變，要到寫入後才由第 6 節差異發現並停止。
+- 步驟 58 的復原會在單一營業日的範圍內開啟一個 canonical transaction，從來源讀完起持有該日的 scope／canonical advisory lock、既有 `core.transactions` 列的 `FOR SHARE` 列鎖與 `transaction_authority` 列鎖，橫跨 raw load 至提交為止；若判斷拒絕或 raw load 失敗則立即回復並釋放鎖。交易受既有的 `lock_timeout=60s` 與 `statement_timeout=600s` 限制。
 - 既有訂單若與來源的投影不同，工具只會拒絕，不會修正。要先查明原因；哪一邊才正確不由工具決定。
 - 內容無法重現時仍然無法復原，這項核對沒有放寬。
 - 多天復原若停在兩天之間，`PAUSED` 印出的仍是原本整串 run id。直接照填會在寫入前被拒絕，並印出剩下的正確內容。這是既有行為，本卡沒有改。
@@ -212,12 +230,29 @@ sys.exit(bool(differ))
 各程序的收據（取自 JUnit；`final` 用 `-n 4` 平行執行）：
 
 ```text
-final exit=0 start=2026-12-27T02:10:18Z end=2026-12-27T02:35:50Z tests=128 failures=0 skipped=0
-before-loaded-earlier exit=1 start=2026-12-27T02:05:19Z end=2026-12-27T02:07:25Z tests=6 failures=6 skipped=0
-before-cut-off-run exit=1 start=2026-12-27T02:13:32Z end=2026-12-27T02:15:15Z tests=5 failures=5 skipped=0
+v4-full exit=0 start=2026-12-27T04:07:37Z end=2026-12-27T04:37:59Z tests=136 failures=0 skipped=0
+v3-counterexample exit=1 start=2026-12-27T04:02:37Z end=2026-12-27T04:07:26Z tests=8 failures=3 skipped=0
+v3-final (d2e77272c0) exit=0 start=2026-12-27T02:10:18Z end=2026-12-27T02:35:50Z tests=128 failures=0 skipped=0
+before-loaded-earlier (56a871f213) exit=1 start=2026-12-27T02:05:19Z end=2026-12-27T02:07:25Z tests=6 failures=6 skipped=0
+before-cut-off-run (56a871f213) exit=1 start=2026-12-27T02:13:32Z end=2026-12-27T02:15:15Z tests=5 failures=5 skipped=0
 ```
 
-<details><summary>第三版 <code>d2e77272c0</code>：128 項</summary>
+<details><summary>反例，第三版 driver <code>d2e77272c0</code>：8 項新增併發與回復測試（3 失敗、5 通過）</summary>
+
+```text
+PASSED test_seed_dev_orders_reread.py::test_a_stored_order_changed_right_before_the_read_is_refused_before_any_load[loaded-earlier-before-the-cli]
+PASSED test_seed_dev_orders_reread.py::test_a_stored_order_changed_right_before_the_read_is_refused_before_any_load[loaded-earlier-before-the-read]
+PASSED test_seed_dev_orders_reread.py::test_a_stored_order_changed_right_before_the_read_is_refused_before_any_load[projected-by-a-cut-off-run-before-the-cli]
+PASSED test_seed_dev_orders_reread.py::test_a_stored_order_changed_right_before_the_read_is_refused_before_any_load[projected-by-a-cut-off-run-before-the-read]
+PASSED test_seed_dev_orders_reread.py::test_a_raw_load_failure_after_judgment_rolls_back_the_pending_projection
+FAILED test_seed_dev_orders_reread.py::test_a_concurrent_sql_update_after_the_read_is_serialized_by_the_guarded_transaction[loaded-earlier] -- DID NOT RAISE LockNotAvailable
+FAILED test_seed_dev_orders_reread.py::test_a_concurrent_sql_update_after_the_read_is_serialized_by_the_guarded_transaction[projected-by-a-cut-off-run] -- DID NOT RAISE LockNotAvailable
+FAILED test_seed_dev_orders_reread.py::test_a_concurrent_canonical_writer_after_the_read_waits_for_the_guarded_transaction -- new_unsettled_runs: 1, targets_still_unsettled: 2, order_clocks_changed: 1
+```
+
+</details>
+
+<details><summary>第四版 <code>f15ab2b4f2</code>：136 項</summary>
 
 ```text
 PASSED test_order_run_settlement.py::test_a_32_day_reread_recovers_an_interrupted_whole_month_reread[FAILED]
@@ -231,6 +266,9 @@ PASSED test_order_run_settlement.py::test_settlement_options_are_checked_before_
 PASSED test_order_run_settlement.py::test_stranded_runs_block_forecast_until_each_is_reread_and_approved
 PASSED test_order_run_settlement.py::test_the_dev_reread_plan_settles_every_recorded_dev_run
 PASSED test_seed_dev_orders_reread.py::test_a_cancelled_reread_that_projected_new_orders_needs_recovery
+PASSED test_seed_dev_orders_reread.py::test_a_concurrent_canonical_writer_after_the_read_waits_for_the_guarded_transaction
+PASSED test_seed_dev_orders_reread.py::test_a_concurrent_sql_update_after_the_read_is_serialized_by_the_guarded_transaction[loaded-earlier]
+PASSED test_seed_dev_orders_reread.py::test_a_concurrent_sql_update_after_the_read_is_serialized_by_the_guarded_transaction[projected-by-a-cut-off-run]
 PASSED test_seed_dev_orders_reread.py::test_a_cut_off_approved_step_is_recovered[22-FAILED]
 PASSED test_seed_dev_orders_reread.py::test_a_cut_off_approved_step_is_recovered[22-RECONCILIATION_FAILED]
 PASSED test_seed_dev_orders_reread.py::test_a_cut_off_approved_step_is_recovered[22-RUNNING]
@@ -272,6 +310,7 @@ PASSED test_seed_dev_orders_reread.py::test_a_proof_day_whose_runs_are_not_repro
 PASSED test_seed_dev_orders_reread.py::test_a_proof_day_whose_runs_are_not_reproduced_stays_unsettled[not-reproduced]
 PASSED test_seed_dev_orders_reread.py::test_a_proof_day_whose_runs_are_not_reproduced_stays_unsettled[quarantined]
 PASSED test_seed_dev_orders_reread.py::test_a_proof_day_with_a_recent_running_reread_waits
+PASSED test_seed_dev_orders_reread.py::test_a_raw_load_failure_after_judgment_rolls_back_the_pending_projection
 PASSED test_seed_dev_orders_reread.py::test_a_recovery_cut_off_in_any_state_can_be_recovered[approved-FAILED-longer-window]
 PASSED test_seed_dev_orders_reread.py::test_a_recovery_cut_off_in_any_state_can_be_recovered[approved-FAILED-own-window]
 PASSED test_seed_dev_orders_reread.py::test_a_recovery_cut_off_in_any_state_can_be_recovered[approved-RECONCILIATION_FAILED-longer-window]
@@ -312,6 +351,10 @@ PASSED test_seed_dev_orders_reread.py::test_a_step_cut_off_several_times_is_reco
 PASSED test_seed_dev_orders_reread.py::test_a_step_cut_off_several_times_is_recovered[RECONCILIATION_FAILED+RUNNING-plain]
 PASSED test_seed_dev_orders_reread.py::test_a_step_cut_off_several_times_is_recovered[RUNNING+RECONCILIATION_FAILED-approved]
 PASSED test_seed_dev_orders_reread.py::test_a_step_cut_off_several_times_is_recovered[RUNNING+RECONCILIATION_FAILED-plain]
+PASSED test_seed_dev_orders_reread.py::test_a_stored_order_changed_right_before_the_read_is_refused_before_any_load[loaded-earlier-before-the-cli]
+PASSED test_seed_dev_orders_reread.py::test_a_stored_order_changed_right_before_the_read_is_refused_before_any_load[loaded-earlier-before-the-read]
+PASSED test_seed_dev_orders_reread.py::test_a_stored_order_changed_right_before_the_read_is_refused_before_any_load[projected-by-a-cut-off-run-before-the-cli]
+PASSED test_seed_dev_orders_reread.py::test_a_stored_order_changed_right_before_the_read_is_refused_before_any_load[projected-by-a-cut-off-run-before-the-read]
 PASSED test_seed_dev_orders_reread.py::test_a_whole_month_recovery_killed_itself_can_be_recovered[longer-window]
 PASSED test_seed_dev_orders_reread.py::test_a_whole_month_recovery_killed_itself_can_be_recovered[own-window]
 PASSED test_seed_dev_orders_reread.py::test_a_whole_month_recovery_yields_between_its_rereads_and_continues
@@ -352,7 +395,7 @@ PASSED test_seed_dev_orders_reread.py::test_writes_are_refused_before_any_access
 
 </details>
 
-<details><summary>反例，第二版 driver <code>56a871f213</code>：11 項</summary>
+<details><summary>反例，第二版 driver <code>56a871f213</code>（第三版送審時執行，本次未重跑）：11 項</summary>
 
 ```text
 FAILED test_seed_dev_orders_reread.py::test_an_order_that_would_be_quarantined_is_refused_before_any_load
