@@ -18,6 +18,7 @@ from itertools import product
 from pathlib import Path
 from typing import Any
 from unittest import mock
+from zoneinfo import ZoneInfo
 
 THIS_DIR = Path(__file__).resolve().parent
 ROOT_DIR = THIS_DIR.parent
@@ -589,9 +590,60 @@ class WorkerFailurePolicyAuthorityTests(unittest.TestCase):
             ("resets 6:11am (Asia/Taipei)", split, reset),
             ("resets 10:11pm (UTC)", reset, reset + timedelta(days=1)),
             ("resets 6:11am (Asia/Taipei)", reset, reset + timedelta(days=1)),
+            ("resets 6:11am Asia/Taipei", split, reset),
+            ("resets 5:11pm (America/New_York)", split, reset),
+            ("Try again at Dec 26th, 2026 5:11 PM (America/New_York)", rolled, reset),
         ):
             with self.subTest(reason=reason, base=base):
                 self.assertEqual(supervisor.parse_quota_retry_hint(reason, now=base), expected)
+
+    def test_quota_reset_without_a_zone_uses_the_host_timezone(self) -> None:
+        """Codex prints its reset in the worker host's local time and names no zone."""
+        program = (
+            "import json, sys, time\n"
+            "from datetime import datetime\n"
+            "import supervisor\n"
+            "if time.strftime('%Z') != sys.argv[1]: sys.exit('host timezone not applied: ' + time.strftime('%Z'))\n"
+            "for reason, now in json.loads(sys.argv[2]):\n"
+            "    print(supervisor.parse_quota_retry_hint(reason, now=datetime.fromisoformat(now)).isoformat())\n"
+        )
+        rolled = "2026-12-25T23:45:23+00:00"
+        split = "2026-12-26T20:00:00+00:00"
+        reset = "2026-12-26T22:11:00+00:00"
+        next_day = "2026-12-27T22:11:00+00:00"
+        hosts = [
+            (host_tz, name, [
+                (f"Try again at {date} {clock}.", rolled, reset),
+                (f"Try again at {date} {clock}.", split, reset),
+                (f"Try again at {clock}.", rolled, reset),
+                (f"Try again at {clock}.", split, reset),
+                (f"Try again at {clock}.", reset, next_day),
+                # A slash after the time is not a zone unless one goes by that name.
+                (f"Try again at {clock} and/or upgrade.", split, reset),
+            ])
+            for host_tz, name, date, clock in (
+                ("UTC", "UTC", "Dec 26th, 2026", "10:11 PM"),
+                ("Asia/Taipei", "CST", "Dec 27th, 2026", "6:11 AM"),
+            )
+        ]
+        # The offset is the one in force at the reset, not the one in force now:
+        # New York leaves daylight saving time on 2026-11-01.
+        hosts.append(("America/New_York", None, [
+            ("Try again at Nov 3rd, 2026 6:11 AM.", "2026-10-30T12:00:00+00:00", "2026-11-03T11:11:00+00:00"),
+        ]))
+        for host_tz, name, cases in hosts:
+            with self.subTest(host_tz=host_tz):
+                name = name or datetime.now(ZoneInfo(host_tz)).strftime("%Z")
+                child = subprocess.run(
+                    [sys.executable, "-c", program, name, json.dumps([case[:2] for case in cases])],
+                    cwd=THIS_DIR, env={**os.environ, "TZ": host_tz},
+                    capture_output=True, text=True, timeout=120,
+                )
+                self.assertEqual(child.returncode, 0, child.stdout + child.stderr)
+                self.assertEqual(
+                    list(zip([case[:2] for case in cases], child.stdout.splitlines(), strict=True)),
+                    [(case[:2], case[2]) for case in cases],
+                )
 
     def test_explicit_quota_reset_zone_ignores_the_host_timezone(self) -> None:
         """Rerun the explicit-zone cases in a child process per host timezone."""
