@@ -1,0 +1,1021 @@
+{
+  "schema_version": 1,
+  "record_kind": "exact-candidate-ci-reconciliation",
+  "candidate_sha": "2d6dc66845bc7284ddd4d590bf2fd4bab32a902c",
+  "result": "pass",
+  "recorded_at": "2026-12-27T07:01:17Z",
+  "recorded_by": "Claude (ODP-STAGING-ADMISSION-P10-20261226-DEV; GitHub Actions API readback of CI, Runtime Release dev/staging runs and artifacts)",
+  "parent_task_id": "ODP-STAGING-ADMISSION-P10-20261226",
+  "runs": [
+    {
+      "attempt": 1,
+      "conclusion": "success",
+      "createdAt": "2026-12-27T03:17:31Z",
+      "databaseId": 52049559613,
+      "displayTitle": "CI",
+      "event": "merge_group",
+      "headBranch": "gh-readonly-queue/dev/pr-2199-4484d010f2725d5f3b37a1cf453d37c818ae9b44",
+      "headSha": "2d6dc66845bc7284ddd4d590bf2fd4bab32a902c",
+      "jobs": [
+        {
+          "completedAt": "2026-12-27T03:26:46Z",
+          "conclusion": "success",
+          "databaseId": 160937121278,
+          "name": "freeze-policy / select",
+          "startedAt": "2026-12-27T03:26:37Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52049559613/job/160937121278"
+        },
+        {
+          "completedAt": "2026-12-27T03:28:38Z",
+          "conclusion": "success",
+          "databaseId": 160940236988,
+          "name": "change-scope",
+          "startedAt": "2026-12-27T03:28:24Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52049559613/job/160940236988"
+        },
+        {
+          "completedAt": "2026-12-27T03:40:01Z",
+          "conclusion": "success",
+          "databaseId": 160940237152,
+          "name": "orchestrator-shard (ai-status)",
+          "startedAt": "2026-12-27T03:36:43Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52049559613/job/160940237152"
+        },
+        {
+          "completedAt": "2026-12-27T03:43:25Z",
+          "conclusion": "success",
+          "databaseId": 160940237156,
+          "name": "orchestrator-shard (supervisor)",
+          "startedAt": "2026-12-27T03:40:51Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52049559613/job/160940237156"
+        },
+        {
+          "completedAt": "2026-12-27T03:48:56Z",
+          "conclusion": "success",
+          "databaseId": 160940237177,
+          "name": "orchestrator-shard (orchestrator-other)",
+          "startedAt": "2026-12-27T03:43:11Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52049559613/job/160940237177"
+        },
+        {
+          "completedAt": "2026-12-27T03:30:42Z",
+          "conclusion": "success",
+          "databaseId": 160940237178,
+          "name": "orchestrator-shard (watch-events)",
+          "startedAt": "2026-12-27T03:28:09Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52049559613/job/160940237178"
+        },
+        {
+          "completedAt": "2026-12-27T03:38:42Z",
+          "conclusion": "success",
+          "databaseId": 160940237181,
+          "name": "orchestrator-shard (live-business-journeys)",
+          "startedAt": "2026-12-27T03:34:43Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52049559613/job/160940237181"
+        },
+        {
+          "completedAt": "2026-12-27T03:51:28Z",
+          "conclusion": "success",
+          "databaseId": 160940237187,
+          "name": "orchestrator-shard (tooling)",
+          "startedAt": "2026-12-27T03:45:20Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52049559613/job/160940237187"
+        },
+        {
+          "completedAt": "2026-12-27T03:42:32Z",
+          "conclusion": "success",
+          "databaseId": 160940237190,
+          "name": "orchestrator-shard (worker-failure-policy)",
+          "startedAt": "2026-12-27T03:39:13Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52049559613/job/160940237190"
+        },
+        {
+          "completedAt": "2026-12-27T03:47:33Z",
+          "conclusion": "success",
+          "databaseId": 160940237194,
+          "name": "orchestrator-shard (rest)",
+          "startedAt": "2026-12-27T03:42:18Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52049559613/job/160940237194"
+        },
+        {
+          "completedAt": "2026-12-27T03:36:35Z",
+          "conclusion": "success",
+          "databaseId": 160940237209,
+          "name": "orchestrator-shard (dispatch-policy)",
+          "startedAt": "2026-12-27T03:34:03Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52049559613/job/160940237209"
+        },
+        {
+          "completedAt": "2026-12-27T03:47:14Z",
+          "conclusion": "success",
+          "databaseId": 160940237217,
+          "name": "orchestrator-shard (live-journey-evidence-coverage)",
+          "startedAt": "2026-12-27T03:43:16Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52049559613/job/160940237217"
+        },
+        {
+          "completedAt": "2026-12-27T03:57:13Z",
+          "conclusion": "success",
+          "databaseId": 160940237222,
+          "name": "orchestrator-shard (visual-audit-capture)",
+          "startedAt": "2026-12-27T03:50:55Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52049559613/job/160940237222"
+        },
+        {
+          "completedAt": "2026-12-27T03:42:03Z",
+          "conclusion": "success",
+          "databaseId": 160940854769,
+          "name": "performance-gate",
+          "startedAt": "2026-12-27T03:40:06Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52049559613/job/160940854769"
+        },
+        {
+          "completedAt": "2026-12-27T04:08:15Z",
+          "conclusion": "success",
+          "databaseId": 160940854793,
+          "name": "product-e2e-supplemental",
+          "startedAt": "2026-12-27T03:58:33Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52049559613/job/160940854793"
+        },
+        {
+          "completedAt": "2026-12-27T04:14:18Z",
+          "conclusion": "success",
+          "databaseId": 160940854803,
+          "name": "product-node",
+          "startedAt": "2026-12-27T04:08:30Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52049559613/job/160940854803"
+        },
+        {
+          "completedAt": "2026-12-27T04:01:39Z",
+          "conclusion": "success",
+          "databaseId": 160940854824,
+          "name": "product-lint-unit (lint)",
+          "startedAt": "2026-12-27T04:00:40Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52049559613/job/160940854824"
+        },
+        {
+          "completedAt": "2026-12-27T04:12:03Z",
+          "conclusion": "success",
+          "databaseId": 160940854828,
+          "name": "product-e2e-acceptance",
+          "startedAt": "2026-12-27T03:53:37Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52049559613/job/160940854828"
+        },
+        {
+          "completedAt": "2026-12-27T04:37:41Z",
+          "conclusion": "success",
+          "databaseId": 160940854834,
+          "name": "product-lint-unit (0)",
+          "startedAt": "2026-12-27T04:08:16Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52049559613/job/160940854834"
+        },
+        {
+          "completedAt": "2026-12-27T04:34:40Z",
+          "conclusion": "success",
+          "databaseId": 160940854836,
+          "name": "product-db (0)",
+          "startedAt": "2026-12-27T03:56:59Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52049559613/job/160940854836"
+        },
+        {
+          "completedAt": "2026-12-27T04:34:40Z",
+          "conclusion": "success",
+          "databaseId": 160940854857,
+          "name": "product-lint-unit (1)",
+          "startedAt": "2026-12-27T04:08:36Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52049559613/job/160940854857"
+        },
+        {
+          "completedAt": "2026-12-27T04:08:29Z",
+          "conclusion": "success",
+          "databaseId": 160940854876,
+          "name": "product-security",
+          "startedAt": "2026-12-27T03:59:44Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52049559613/job/160940854876"
+        },
+        {
+          "completedAt": "2026-12-27T04:00:44Z",
+          "conclusion": "success",
+          "databaseId": 160940854909,
+          "name": "product-api-contract",
+          "startedAt": "2026-12-27T03:59:56Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52049559613/job/160940854909"
+        },
+        {
+          "completedAt": "2026-12-27T04:25:33Z",
+          "conclusion": "success",
+          "databaseId": 160940854941,
+          "name": "product-db (2)",
+          "startedAt": "2026-12-27T04:09:07Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52049559613/job/160940854941"
+        },
+        {
+          "completedAt": "2026-12-27T04:31:52Z",
+          "conclusion": "success",
+          "databaseId": 160940854977,
+          "name": "product-db (1)",
+          "startedAt": "2026-12-27T04:09:59Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52049559613/job/160940854977"
+        },
+        {
+          "completedAt": "2026-12-27T04:33:28Z",
+          "conclusion": "success",
+          "databaseId": 160940855074,
+          "name": "product-lint-unit (2)",
+          "startedAt": "2026-12-27T04:10:50Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52049559613/job/160940855074"
+        },
+        {
+          "completedAt": "2026-12-27T04:13:17Z",
+          "conclusion": "success",
+          "databaseId": 160950195506,
+          "name": "orchestrator",
+          "startedAt": "2026-12-27T04:12:58Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52049559613/job/160950195506"
+        },
+        {
+          "completedAt": "2026-12-27T04:20:13Z",
+          "conclusion": "success",
+          "databaseId": 160955095490,
+          "name": "product-e2e-gate",
+          "startedAt": "2026-12-27T04:19:55Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52049559613/job/160955095490"
+        },
+        {
+          "completedAt": "2026-12-27T04:48:07Z",
+          "conclusion": "success",
+          "databaseId": 160963472085,
+          "name": "product",
+          "startedAt": "2026-12-27T04:47:50Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52049559613/job/160963472085"
+        },
+        {
+          "completedAt": "2026-12-27T04:48:07Z",
+          "conclusion": "skipped",
+          "databaseId": 160966783362,
+          "name": "Request automatic dev release after checks",
+          "startedAt": "2026-12-27T04:48:07Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52049559613/job/160966783362"
+        }
+      ],
+      "status": "completed",
+      "updatedAt": "2026-12-27T04:48:08Z",
+      "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52049559613",
+      "workflowName": "CI"
+    },
+    {
+      "attempt": 1,
+      "conclusion": "success",
+      "createdAt": "2026-12-27T03:17:31Z",
+      "databaseId": 52049559617,
+      "displayTitle": "Merge queue review gate",
+      "event": "merge_group",
+      "headBranch": "gh-readonly-queue/dev/pr-2199-4484d010f2725d5f3b37a1cf453d37c818ae9b44",
+      "headSha": "2d6dc66845bc7284ddd4d590bf2fd4bab32a902c",
+      "jobs": [
+        {
+          "completedAt": "2026-12-27T03:19:02Z",
+          "conclusion": "success",
+          "databaseId": 160937120570,
+          "name": "freeze-policy / select",
+          "startedAt": "2026-12-27T03:18:55Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52049559617/job/160937120570"
+        },
+        {
+          "completedAt": "2026-12-27T03:23:16Z",
+          "conclusion": "success",
+          "databaseId": 160937623013,
+          "name": "review-gate",
+          "startedAt": "2026-12-27T03:23:02Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52049559617/job/160937623013"
+        }
+      ],
+      "status": "completed",
+      "updatedAt": "2026-12-27T03:23:16Z",
+      "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52049559617",
+      "workflowName": "Merge queue review gate"
+    },
+    {
+      "attempt": 1,
+      "conclusion": "success",
+      "createdAt": "2026-12-27T04:48:24Z",
+      "databaseId": 52058835829,
+      "displayTitle": "Merge pull request #2199 from alfloop-dev/task/ODP-BUSINESS-LIVE-E2E-…",
+      "event": "push",
+      "headBranch": "dev",
+      "headSha": "2d6dc66845bc7284ddd4d590bf2fd4bab32a902c",
+      "jobs": [
+        {
+          "completedAt": "2026-12-27T04:49:28Z",
+          "conclusion": "success",
+          "databaseId": 160966874216,
+          "name": "freeze-policy / select",
+          "startedAt": "2026-12-27T04:49:23Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52058835829/job/160966874216"
+        },
+        {
+          "completedAt": "2026-12-27T04:50:07Z",
+          "conclusion": "success",
+          "databaseId": 160967203836,
+          "name": "change-scope",
+          "startedAt": "2026-12-27T04:49:54Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52058835829/job/160967203836"
+        },
+        {
+          "completedAt": "2026-12-27T05:05:28Z",
+          "conclusion": "success",
+          "databaseId": 160967204011,
+          "name": "orchestrator-shard (supervisor)",
+          "startedAt": "2026-12-27T05:02:49Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52058835829/job/160967204011"
+        },
+        {
+          "completedAt": "2026-12-27T04:53:09Z",
+          "conclusion": "success",
+          "databaseId": 160967204012,
+          "name": "orchestrator-shard (watch-events)",
+          "startedAt": "2026-12-27T04:49:51Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52058835829/job/160967204012"
+        },
+        {
+          "completedAt": "2026-12-27T05:06:17Z",
+          "conclusion": "success",
+          "databaseId": 160967204018,
+          "name": "orchestrator-shard (tooling)",
+          "startedAt": "2026-12-27T04:59:53Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52058835829/job/160967204018"
+        },
+        {
+          "completedAt": "2026-12-27T05:04:56Z",
+          "conclusion": "success",
+          "databaseId": 160967204022,
+          "name": "orchestrator-shard (orchestrator-other)",
+          "startedAt": "2026-12-27T04:58:44Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52058835829/job/160967204022"
+        },
+        {
+          "completedAt": "2026-12-27T04:56:28Z",
+          "conclusion": "success",
+          "databaseId": 160967204030,
+          "name": "orchestrator-shard (visual-audit-capture)",
+          "startedAt": "2026-12-27T04:50:38Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52058835829/job/160967204030"
+        },
+        {
+          "completedAt": "2026-12-27T05:01:39Z",
+          "conclusion": "success",
+          "databaseId": 160967204033,
+          "name": "orchestrator-shard (rest)",
+          "startedAt": "2026-12-27T04:57:07Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52058835829/job/160967204033"
+        },
+        {
+          "completedAt": "2026-12-27T04:57:40Z",
+          "conclusion": "success",
+          "databaseId": 160967204039,
+          "name": "orchestrator-shard (live-business-journeys)",
+          "startedAt": "2026-12-27T04:53:37Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52058835829/job/160967204039"
+        },
+        {
+          "completedAt": "2026-12-27T04:54:59Z",
+          "conclusion": "success",
+          "databaseId": 160967204040,
+          "name": "orchestrator-shard (dispatch-policy)",
+          "startedAt": "2026-12-27T04:52:37Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52058835829/job/160967204040"
+        },
+        {
+          "completedAt": "2026-12-27T05:02:08Z",
+          "conclusion": "success",
+          "databaseId": 160967204056,
+          "name": "orchestrator-shard (ai-status)",
+          "startedAt": "2026-12-27T04:59:07Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52058835829/job/160967204056"
+        },
+        {
+          "completedAt": "2026-12-27T04:56:15Z",
+          "conclusion": "success",
+          "databaseId": 160967204085,
+          "name": "orchestrator-shard (worker-failure-policy)",
+          "startedAt": "2026-12-27T04:53:11Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52058835829/job/160967204085"
+        },
+        {
+          "completedAt": "2026-12-27T05:06:23Z",
+          "conclusion": "success",
+          "databaseId": 160967204148,
+          "name": "orchestrator-shard (live-journey-evidence-coverage)",
+          "startedAt": "2026-12-27T05:02:30Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52058835829/job/160967204148"
+        },
+        {
+          "completedAt": "2026-12-27T04:52:34Z",
+          "conclusion": "success",
+          "databaseId": 160967403554,
+          "name": "product-api-contract",
+          "startedAt": "2026-12-27T04:51:50Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52058835829/job/160967403554"
+        },
+        {
+          "completedAt": "2026-12-27T05:17:07Z",
+          "conclusion": "success",
+          "databaseId": 160967403575,
+          "name": "product-e2e-acceptance",
+          "startedAt": "2026-12-27T05:03:27Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52058835829/job/160967403575"
+        },
+        {
+          "completedAt": "2026-12-27T05:14:23Z",
+          "conclusion": "success",
+          "databaseId": 160967403580,
+          "name": "product-security",
+          "startedAt": "2026-12-27T05:07:38Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52058835829/job/160967403580"
+        },
+        {
+          "completedAt": "2026-12-27T05:06:11Z",
+          "conclusion": "success",
+          "databaseId": 160967403586,
+          "name": "performance-gate",
+          "startedAt": "2026-12-27T05:03:55Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52058835829/job/160967403586"
+        },
+        {
+          "completedAt": "2026-12-27T05:10:49Z",
+          "conclusion": "success",
+          "databaseId": 160967403603,
+          "name": "product-node",
+          "startedAt": "2026-12-27T05:06:37Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52058835829/job/160967403603"
+        },
+        {
+          "completedAt": "2026-12-27T05:16:14Z",
+          "conclusion": "success",
+          "databaseId": 160967403609,
+          "name": "product-e2e-supplemental",
+          "startedAt": "2026-12-27T05:03:19Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52058835829/job/160967403609"
+        },
+        {
+          "completedAt": "2026-12-27T05:04:06Z",
+          "conclusion": "success",
+          "databaseId": 160967403619,
+          "name": "product-lint-unit (lint)",
+          "startedAt": "2026-12-27T05:03:04Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52058835829/job/160967403619"
+        },
+        {
+          "completedAt": "2026-12-27T05:30:08Z",
+          "conclusion": "success",
+          "databaseId": 160967403627,
+          "name": "product-lint-unit (1)",
+          "startedAt": "2026-12-27T05:02:15Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52058835829/job/160967403627"
+        },
+        {
+          "completedAt": "2026-12-27T05:38:56Z",
+          "conclusion": "success",
+          "databaseId": 160967403633,
+          "name": "product-db (0)",
+          "startedAt": "2026-12-27T05:04:12Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52058835829/job/160967403633"
+        },
+        {
+          "completedAt": "2026-12-27T05:31:43Z",
+          "conclusion": "success",
+          "databaseId": 160967403649,
+          "name": "product-lint-unit (2)",
+          "startedAt": "2026-12-27T05:10:33Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52058835829/job/160967403649"
+        },
+        {
+          "completedAt": "2026-12-27T05:31:06Z",
+          "conclusion": "success",
+          "databaseId": 160967403655,
+          "name": "product-db (2)",
+          "startedAt": "2026-12-27T05:12:34Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52058835829/job/160967403655"
+        },
+        {
+          "completedAt": "2026-12-27T05:40:26Z",
+          "conclusion": "success",
+          "databaseId": 160967403660,
+          "name": "product-db (1)",
+          "startedAt": "2026-12-27T05:13:27Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52058835829/job/160967403660"
+        },
+        {
+          "completedAt": "2026-12-27T05:32:19Z",
+          "conclusion": "success",
+          "databaseId": 160967403668,
+          "name": "product-lint-unit (0)",
+          "startedAt": "2026-12-27T05:11:05Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52058835829/job/160967403668"
+        },
+        {
+          "completedAt": "2026-12-27T05:17:05Z",
+          "conclusion": "success",
+          "databaseId": 160972521794,
+          "name": "orchestrator",
+          "startedAt": "2026-12-27T05:16:50Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52058835829/job/160972521794"
+        },
+        {
+          "completedAt": "2026-12-27T05:24:38Z",
+          "conclusion": "success",
+          "databaseId": 160976066923,
+          "name": "product-e2e-gate",
+          "startedAt": "2026-12-27T05:24:12Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52058835829/job/160976066923"
+        },
+        {
+          "completedAt": "2026-12-27T05:42:38Z",
+          "conclusion": "success",
+          "databaseId": 160983535672,
+          "name": "product",
+          "startedAt": "2026-12-27T05:42:20Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52058835829/job/160983535672"
+        },
+        {
+          "completedAt": "2026-12-27T05:43:23Z",
+          "conclusion": "success",
+          "databaseId": 160984230401,
+          "name": "Request automatic dev release after checks",
+          "startedAt": "2026-12-27T05:42:59Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52058835829/job/160984230401"
+        }
+      ],
+      "status": "completed",
+      "updatedAt": "2026-12-27T05:43:24Z",
+      "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52058835829",
+      "workflowName": "CI"
+    },
+    {
+      "attempt": 1,
+      "conclusion": "success",
+      "createdAt": "2026-12-27T06:04:41Z",
+      "databaseId": 52066492976,
+      "displayTitle": "Runtime Release staging build 2d6dc66845bc7284ddd4d590bf2fd4bab32a902c",
+      "event": "workflow_dispatch",
+      "headBranch": "dev",
+      "headSha": "2d6dc66845bc7284ddd4d590bf2fd4bab32a902c",
+      "jobs": [
+        {
+          "completedAt": "2026-12-27T06:06:59Z",
+          "conclusion": "success",
+          "databaseId": 160991201370,
+          "name": "Validate release phase inputs",
+          "startedAt": "2026-12-27T06:06:46Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52066492976/job/160991201370"
+        },
+        {
+          "completedAt": "2026-12-27T06:18:18Z",
+          "conclusion": "success",
+          "databaseId": 160991946578,
+          "name": "Build once and publish the immutable artifact handoff",
+          "startedAt": "2026-12-27T06:07:11Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52066492976/job/160991946578"
+        },
+        {
+          "completedAt": "2026-12-27T06:06:59Z",
+          "conclusion": "skipped",
+          "databaseId": 160991947692,
+          "name": "Destroy a failed held or expired superseded verified staging release",
+          "startedAt": "2026-12-27T06:07:00Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52066492976/job/160991947692"
+        },
+        {
+          "completedAt": "2026-12-27T06:18:19Z",
+          "conclusion": "skipped",
+          "databaseId": 160995658606,
+          "name": "Verify the Supervisor lease authorises this deploy",
+          "startedAt": "2026-12-27T06:18:19Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52066492976/job/160995658606"
+        },
+        {
+          "completedAt": "2026-12-27T06:18:19Z",
+          "conclusion": "skipped",
+          "databaseId": 160995659113,
+          "name": "Deploy the admitted artifact by immutable digest",
+          "startedAt": "2026-12-27T06:18:19Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52066492976/job/160995659113"
+        },
+        {
+          "completedAt": "2026-12-27T06:18:19Z",
+          "conclusion": "skipped",
+          "databaseId": 160995659399,
+          "name": "Verify standing dev authority and exact built manifest",
+          "startedAt": "2026-12-27T06:18:19Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52066492976/job/160995659399"
+        },
+        {
+          "completedAt": "2026-12-27T06:18:19Z",
+          "conclusion": "skipped",
+          "databaseId": 160995659891,
+          "name": "Verify production watch and clean up ephemeral staging",
+          "startedAt": "2026-12-27T06:18:19Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52066492976/job/160995659891"
+        }
+      ],
+      "status": "completed",
+      "updatedAt": "2026-12-27T06:18:19Z",
+      "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52066492976",
+      "workflowName": "Deploy Dev"
+    },
+    {
+      "attempt": 1,
+      "conclusion": "success",
+      "createdAt": "2026-12-27T05:43:21Z",
+      "databaseId": 52064363033,
+      "displayTitle": "Runtime Release dev auto 2d6dc66845bc7284ddd4d590bf2fd4bab32a902c",
+      "event": "workflow_dispatch",
+      "headBranch": "dev",
+      "headSha": "2d6dc66845bc7284ddd4d590bf2fd4bab32a902c",
+      "jobs": [
+        {
+          "completedAt": "2026-12-27T06:15:59Z",
+          "conclusion": "success",
+          "databaseId": 160992439757,
+          "name": "Validate release phase inputs",
+          "startedAt": "2026-12-27T06:08:37Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52064363033/job/160992439757"
+        },
+        {
+          "completedAt": "2026-12-27T06:32:44Z",
+          "conclusion": "success",
+          "databaseId": 160994902579,
+          "name": "Build once and publish the immutable artifact handoff",
+          "startedAt": "2026-12-27T06:17:14Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52064363033/job/160994902579"
+        },
+        {
+          "completedAt": "2026-12-27T06:15:59Z",
+          "conclusion": "skipped",
+          "databaseId": 160994903824,
+          "name": "Destroy a failed held or expired superseded verified staging release",
+          "startedAt": "2026-12-27T06:15:59Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52064363033/job/160994903824"
+        },
+        {
+          "completedAt": "2026-12-27T06:34:55Z",
+          "conclusion": "success",
+          "databaseId": 161000485373,
+          "name": "Verify standing dev authority and exact built manifest",
+          "startedAt": "2026-12-27T06:33:51Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52064363033/job/161000485373"
+        },
+        {
+          "completedAt": "2026-12-27T06:32:45Z",
+          "conclusion": "skipped",
+          "databaseId": 161000487942,
+          "name": "Verify the Supervisor lease authorises this deploy",
+          "startedAt": "2026-12-27T06:32:45Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52064363033/job/161000487942"
+        },
+        {
+          "completedAt": "2026-12-27T06:53:20Z",
+          "conclusion": "success",
+          "databaseId": 161001211147,
+          "name": "Deploy the admitted artifact by immutable digest",
+          "startedAt": "2026-12-27T06:37:33Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52064363033/job/161001211147"
+        },
+        {
+          "completedAt": "2026-12-27T06:53:20Z",
+          "conclusion": "skipped",
+          "databaseId": 161007201437,
+          "name": "Verify production watch and clean up ephemeral staging",
+          "startedAt": "2026-12-27T06:53:20Z",
+          "status": "completed",
+          "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52064363033/job/161007201437"
+        }
+      ],
+      "status": "completed",
+      "updatedAt": "2026-12-27T06:53:21Z",
+      "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52064363033",
+      "workflowName": "Deploy Dev"
+    }
+  ],
+  "artifacts": [
+    {
+      "run_id": 52066492976,
+      "run_attempt": 1,
+      "artifact_name": "runtime-release-manifest-2d6dc66845bc7284ddd4d590bf2fd4bab32a902c",
+      "artifact_id": 17959267482,
+      "artifact_archive_digest": "sha256:4ba3d0af6832c51c55b113f4172ab8b231d58d161ca08cdc6ddfe1b899306e83",
+      "file": "RELEASE_MANIFEST.json",
+      "size": 9211,
+      "sha256": "ab186a47a576fa577d50da603cc04826f6a0e710ec7776cdcf24c976966c694c",
+      "stored_as": "docs/evidence/runtime/ODP-STAGING-ADMISSION-P10-20261226/staging-rebuild/RELEASE_MANIFEST.json"
+    },
+    {
+      "run_id": 52066492976,
+      "run_attempt": 1,
+      "artifact_name": "runtime-release-images-2d6dc66845bc7284ddd4d590bf2fd4bab32a902c",
+      "artifact_id": 17959251892,
+      "artifact_archive_digest": "sha256:5655e63db05453540307ac44b2e1b6ef62c6d2889913207c474a0853a2860f2b",
+      "file": "runtime-release-images.json",
+      "size": 689,
+      "sha256": "276de771f069d77cc852c18d0bc50b496b55f80169d09b3e6db6977c45566823",
+      "stored_as": "docs/evidence/runtime/ODP-STAGING-ADMISSION-P10-20261226/staging-rebuild/runtime-release-images.json"
+    },
+    {
+      "run_id": 52066492976,
+      "run_attempt": 1,
+      "artifact_name": "release-environment-receipt-staging-build",
+      "artifact_id": 17958038628,
+      "artifact_archive_digest": "sha256:106d9a39f2b808b0e715b83e6df8d8ac5e83cbe7b43bde93b0eb87b043d00d21",
+      "file": "release-environment-receipt.json",
+      "size": 1121,
+      "sha256": "dde9c25175128a8c6802f23f7ea94a72339bf231a9d314b631312930a3982776",
+      "stored_as": "docs/evidence/runtime/ODP-STAGING-ADMISSION-P10-20261226/staging-rebuild/release-environment-receipt.json"
+    },
+    {
+      "run_id": 52066492976,
+      "run_attempt": 1,
+      "artifact_name": "release-phase-receipt-staging-build",
+      "artifact_id": 17958648323,
+      "artifact_archive_digest": "sha256:37577da35ff63316520ba76456f166fbd02f4f2ec6fb5f4753c0f3945217ca77",
+      "file": "release-phase-receipt.json",
+      "size": 806,
+      "sha256": "d424bf1348b514d541c2683456ea0c8160136d7e808275efcd44990c3c9b3666",
+      "stored_as": "docs/evidence/runtime/ODP-STAGING-ADMISSION-P10-20261226/staging-rebuild/release-phase-receipt.json"
+    },
+    {
+      "run_id": 52066492976,
+      "run_attempt": 1,
+      "artifact_name": "release-npm-audit-receipt-staging",
+      "artifact_id": 17959170595,
+      "artifact_archive_digest": "sha256:783e8542b6d4d82939d200fdb2dcc420c6beee79eb31dfb3f0a9abbb39cf5ff1",
+      "file": "npm-audit-receipt.json",
+      "size": 605,
+      "sha256": "ad3c9c7426fc1dd94973b68b4ab7fd52459e0d2e6dcf6f822225f1a0fd88e1e1",
+      "stored_as": "docs/evidence/runtime/ODP-STAGING-ADMISSION-P10-20261226/staging-rebuild/npm-audit-receipt.json"
+    },
+    {
+      "run_id": 52064363033,
+      "run_attempt": 1,
+      "artifact_name": "automatic-dev-admission",
+      "artifact_id": 17959259608,
+      "artifact_archive_digest": "sha256:ca0db85ac0bf468575409e44d10370c29a021d2edfffac8a7377d9f63cf65928",
+      "file": "admission.json",
+      "size": 394,
+      "sha256": "1befe9ec484f1c7720df51c46605cf6372b88cf9496124cfa6a9c909135bef61",
+      "stored_as": "docs/evidence/runtime/ODP-STAGING-ADMISSION-P10-20261226/dev-rebuild/admission.json"
+    },
+    {
+      "run_id": 52064363033,
+      "run_attempt": 1,
+      "artifact_name": "runtime-release-manifest-2d6dc66845bc7284ddd4d590bf2fd4bab32a902c",
+      "artifact_id": 17960415144,
+      "artifact_archive_digest": "sha256:127165c7f118d095e48dbeb261f47ee0f953ee2bfedcefa201ded9545477b252",
+      "file": "RELEASE_MANIFEST.json",
+      "size": 9064,
+      "sha256": "dac26c3648e17f79d361182226513bc92e076203d87628fd6c3ec7e335307f40",
+      "stored_as": "docs/evidence/runtime/ODP-STAGING-ADMISSION-P10-20261226/dev-rebuild/RELEASE_MANIFEST.json"
+    },
+    {
+      "run_id": 52064363033,
+      "run_attempt": 1,
+      "artifact_name": "deployed-release-manifest-dev",
+      "artifact_id": 17960179063,
+      "artifact_archive_digest": "sha256:5eda50d759d83fab3244f6fd5c722332c3f5dfb380816fd5648bda66e412fafb",
+      "file": "RELEASE_MANIFEST.json",
+      "size": 9064,
+      "sha256": "dac26c3648e17f79d361182226513bc92e076203d87628fd6c3ec7e335307f40",
+      "stored_as": null,
+      "note": "byte-identical to the stored dev build manifest"
+    },
+    {
+      "run_id": 52064363033,
+      "run_attempt": 1,
+      "artifact_name": "runtime-release-images-2d6dc66845bc7284ddd4d590bf2fd4bab32a902c",
+      "artifact_id": 17960350477,
+      "artifact_archive_digest": "sha256:1a2e21ac7772de5162722cade492de0d388967707a47cffb58741063db4d9e0c",
+      "file": "runtime-release-images.json",
+      "size": 657,
+      "sha256": "8eb0a04d402affff86855aad290ca1270184bd47a4f9b2a56d66d11e96228550",
+      "stored_as": "docs/evidence/runtime/ODP-STAGING-ADMISSION-P10-20261226/dev-rebuild/runtime-release-images.json"
+    },
+    {
+      "run_id": 52064363033,
+      "run_attempt": 1,
+      "artifact_name": "release-environment-receipt-dev-deploy",
+      "artifact_id": 17959891943,
+      "artifact_archive_digest": "sha256:934afc78d49379cbd940b71609c22f9a6576058c75c5a57026ff89aa2159aa30",
+      "file": "release-environment-receipt.json",
+      "size": 1532,
+      "sha256": "b45c18af30cbc9fc19b89d06587feca83364975ab257754fdebd45de4b3651bc",
+      "stored_as": "docs/evidence/runtime/ODP-STAGING-ADMISSION-P10-20261226/dev-rebuild/release-environment-receipt.json"
+    },
+    {
+      "run_id": 52064363033,
+      "run_attempt": 1,
+      "artifact_name": "release-environment-receipt-dev-build",
+      "artifact_id": 17959147974,
+      "artifact_archive_digest": "sha256:cff5c72244c620263ca5feb99084a12205f439f16d26761f60e347e835f5a188",
+      "file": "release-environment-receipt.json",
+      "size": 1108,
+      "sha256": "141d6d195ea2484706789032a2e8fb0050c7057bd612fe7f3b3ab6c4d38830b3",
+      "stored_as": null,
+      "note": "build-scope environment binding; digest only, the deploy-scope receipt is stored"
+    },
+    {
+      "run_id": 52064363033,
+      "run_attempt": 1,
+      "artifact_name": "release-phase-receipt-dev-auto",
+      "artifact_id": 17958263926,
+      "artifact_archive_digest": "sha256:5324ea681c90a12b687bc082aaf364772df83f04137f5ce04239c01cfac12ef1",
+      "file": "release-phase-receipt.json",
+      "size": 796,
+      "sha256": "8f6fd7795712f4e714b4551b75dc141ecc90dbd9eccab830a666d212d7fe1eb8",
+      "stored_as": "docs/evidence/runtime/ODP-STAGING-ADMISSION-P10-20261226/dev-rebuild/release-phase-receipt.json"
+    },
+    {
+      "run_id": 52064363033,
+      "run_attempt": 1,
+      "artifact_name": "release-npm-audit-receipt-dev",
+      "artifact_id": 17959317276,
+      "artifact_archive_digest": "sha256:315ebd1d54748361fab3bceea825e11f19bdfd4afec69513188eab74ff986e6f",
+      "file": "npm-audit-receipt.json",
+      "size": 605,
+      "sha256": "9e7631456cbc1062f29bfb59c4c844d3006f0722db2e21cf893829a60947ba35",
+      "stored_as": "docs/evidence/runtime/ODP-STAGING-ADMISSION-P10-20261226/dev-rebuild/npm-audit-receipt.json"
+    },
+    {
+      "run_id": 52064363033,
+      "run_attempt": 1,
+      "artifact_name": "runtime-release-dev-validation",
+      "artifact_id": 17960986131,
+      "artifact_archive_digest": "sha256:4b741aee9edf610481d877ba7090583a251aa83a36555aa1c163097c05c6cd32",
+      "file": "deployment/live-e2e-gate.json",
+      "size": 21579,
+      "sha256": "e8c98d7a2857e1b5064e744713ba8f25b385f4efb5889eebce74015e253f2605",
+      "stored_as": "docs/evidence/runtime/ODP-STAGING-ADMISSION-P10-20261226/dev-rebuild/live-e2e-gate.json"
+    },
+    {
+      "run_id": 52064363033,
+      "run_attempt": 1,
+      "artifact_name": "runtime-release-dev-validation",
+      "artifact_id": 17960986131,
+      "artifact_archive_digest": "sha256:4b741aee9edf610481d877ba7090583a251aa83a36555aa1c163097c05c6cd32",
+      "file": "deployment/cloud-run-preflight.json",
+      "size": 9347,
+      "sha256": "c2e9ed1b967aa2efa5a496641cf7f42d3875defc5aaf8663f787625558e6889b",
+      "stored_as": "docs/evidence/runtime/ODP-STAGING-ADMISSION-P10-20261226/dev-rebuild/cloud-run-preflight.json"
+    },
+    {
+      "run_id": 52064363033,
+      "run_attempt": 1,
+      "artifact_name": "runtime-release-dev-validation",
+      "artifact_id": 17960986131,
+      "artifact_archive_digest": "sha256:4b741aee9edf610481d877ba7090583a251aa83a36555aa1c163097c05c6cd32",
+      "file": "deployment/cloud-run-migration-compatibility.json",
+      "size": 8344,
+      "sha256": "de0842c6ed7980b3c8f000cacc7b34fd0df2e3eef47a1e5c0d501bc94b4558f5",
+      "stored_as": "docs/evidence/runtime/ODP-STAGING-ADMISSION-P10-20261226/dev-rebuild/cloud-run-migration-compatibility.json"
+    },
+    {
+      "run_id": 52064363033,
+      "run_attempt": 1,
+      "artifact_name": "runtime-release-dev-validation",
+      "artifact_id": 17960986131,
+      "artifact_archive_digest": "sha256:4b741aee9edf610481d877ba7090583a251aa83a36555aa1c163097c05c6cd32",
+      "file": "deployment/cloud-run-smoke.json",
+      "size": 18027,
+      "sha256": "a8684331288d7965346de1ad281e9fee715296d0246a52dfe4b94af39ce225a7",
+      "stored_as": "docs/evidence/runtime/ODP-STAGING-ADMISSION-P10-20261226/dev-rebuild/cloud-run-smoke.json"
+    },
+    {
+      "run_id": 52064363033,
+      "run_attempt": 1,
+      "artifact_name": "runtime-release-dev-validation",
+      "artifact_id": 17960986131,
+      "artifact_archive_digest": "sha256:4b741aee9edf610481d877ba7090583a251aa83a36555aa1c163097c05c6cd32",
+      "file": "deployment/public-egress-probe.json",
+      "size": 833,
+      "sha256": "13862fa5d987c8422ad44ee1cccce8ed258a65dd5a16550b4bf17782f7688481",
+      "stored_as": "docs/evidence/runtime/ODP-STAGING-ADMISSION-P10-20261226/dev-rebuild/public-egress-probe.json"
+    },
+    {
+      "run_id": 52064363033,
+      "run_attempt": 1,
+      "artifact_name": "runtime-release-dev-validation",
+      "artifact_id": 17960986131,
+      "artifact_archive_digest": "sha256:4b741aee9edf610481d877ba7090583a251aa83a36555aa1c163097c05c6cd32",
+      "file": "deployment/cloud-run-jobs/acceptance-prerequisite-counts.json",
+      "size": 917,
+      "sha256": "31057d5b1a2b8bdf794d0e5ab0fdf8a5299d1ccdcdaaa3493f3635b582fd8bec",
+      "stored_as": "docs/evidence/runtime/ODP-STAGING-ADMISSION-P10-20261226/dev-rebuild/acceptance-prerequisite-counts.json"
+    },
+    {
+      "run_id": 52064363033,
+      "run_attempt": 1,
+      "artifact_name": "runtime-release-dev-validation",
+      "artifact_id": 17960986131,
+      "artifact_archive_digest": "sha256:4b741aee9edf610481d877ba7090583a251aa83a36555aa1c163097c05c6cd32",
+      "file": "deployment/cloud-run-jobs/migration-validation.json",
+      "size": 2137,
+      "sha256": "d90db5d89d203bc6db7083898f01c1d004d5584805b680e7c8a355086289da60",
+      "stored_as": "docs/evidence/runtime/ODP-STAGING-ADMISSION-P10-20261226/dev-rebuild/migration-validation.json"
+    },
+    {
+      "run_id": 52064363033,
+      "run_attempt": 1,
+      "artifact_name": "runtime-release-dev-validation",
+      "artifact_id": 17960986131,
+      "artifact_archive_digest": "sha256:4b741aee9edf610481d877ba7090583a251aa83a36555aa1c163097c05c6cd32",
+      "file": "deployment/cloud-run-jobs/scheduler-validation.json",
+      "size": 2145,
+      "sha256": "8226f9a064ca9715fd4b5c1d8f46f0e6138e4f203ac5a7d36bf758c8f034a9ec",
+      "stored_as": "docs/evidence/runtime/ODP-STAGING-ADMISSION-P10-20261226/dev-rebuild/scheduler-validation.json"
+    },
+    {
+      "run_id": 52064363033,
+      "run_attempt": 1,
+      "artifact_name": "runtime-release-dev-validation",
+      "artifact_id": 17960986131,
+      "artifact_archive_digest": "sha256:4b741aee9edf610481d877ba7090583a251aa83a36555aa1c163097c05c6cd32",
+      "file": "deployment/cloud-run-jobs/worker-validation.json",
+      "size": 2103,
+      "sha256": "00993f8988eb0344bc19ad3a55efc3fa01a415bb2280669c94789bceb71a7d72",
+      "stored_as": "docs/evidence/runtime/ODP-STAGING-ADMISSION-P10-20261226/dev-rebuild/worker-validation.json"
+    }
+  ]
+}

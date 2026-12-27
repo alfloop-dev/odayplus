@@ -1,0 +1,59 @@
+{
+  "checks": [
+    {
+      "detail": "exact release SHA is present in image/env/labels",
+      "name": "jobs-smoke:worker:release_sha",
+      "ok": true
+    },
+    {
+      "detail": "bounded worker entrypoint is configured",
+      "name": "jobs-smoke:worker:entrypoint",
+      "ok": true
+    },
+    {
+      "detail": "no external providers selected (consumer-only deployment)",
+      "name": "jobs-smoke:worker:provider_selection",
+      "ok": true
+    },
+    {
+      "detail": "database and every selected provider secret are bound to Secret Manager references: ODAY_DATABASE_URL",
+      "name": "jobs-smoke:worker:secret_bindings",
+      "ok": true
+    },
+    {
+      "detail": "latest execution completed with succeededCount>=1 and failedCount=0",
+      "name": "jobs-smoke:worker:execution",
+      "ok": true
+    },
+    {
+      "detail": "execution has a queryable Cloud Run status receipt",
+      "name": "jobs-smoke:worker:execution_receipt",
+      "ok": true
+    },
+    {
+      "detail": "job and completed execution bind the exact immutable image and release",
+      "name": "jobs-smoke:worker:immutable_binding",
+      "ok": true
+    }
+  ],
+  "execution_image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-worker@sha256:88524bb4955f89df2c24a32990cfc9b080e93d7f82c91ca27668d4a0ce4caa57",
+  "execution_job_name": "oday-worker-r-2d6dc66845bc",
+  "execution_name": "oday-worker-r-2d6dc66845bc-kp8jb",
+  "expected_sha": "2d6dc66845bc7284ddd4d590bf2fd4bab32a902c",
+  "generated_at": "2026-12-27T06:48:47Z",
+  "job_image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-worker@sha256:88524bb4955f89df2c24a32990cfc9b080e93d7f82c91ca27668d4a0ce4caa57",
+  "job_kind": "worker",
+  "job_name": "oday-worker-r-2d6dc66845bc",
+  "ok": true,
+  "release_sha": "2d6dc66845bc7284ddd4d590bf2fd4bab32a902c",
+  "required_secret_env_vars": [
+    "ODAY_DATABASE_URL"
+  ],
+  "schema_version": 1,
+  "secret_bound_env_vars": [
+    "ODAY_DATABASE_URL"
+  ],
+  "secret_values_redacted": true,
+  "selected_provider_ids": [],
+  "unselected_provider_secret_env_vars": []
+}
