@@ -32503,6 +32503,261 @@ class WorktreeLeaseBlockTests(unittest.TestCase):
         self.assertNotEqual(sig_old, sig_new)
 
 
+class ReadOnlyWorktreeObservationTests(unittest.TestCase):
+    """Looking at a task checkout never writes its index or takes its lock.
+
+    A plain ``git status`` (and a worktree ``git diff``) rewrites the index
+    through ``index.lock`` as soon as one file's mtime moved. The poll, the
+    lease and the preservation of a dead worker's files all look at checkouts
+    another process may be using, so each look could collide with that process
+    or leave the very lock that then refuses the next lease.
+
+    These run the native entries against the real repositories of the dispatch
+    policy's own fleet; only provider delivery and the board writer are stood in for.
+    """
+
+    TOUCHED = ".orchestrator/skills/worker-anchor-commit.md"
+    #: State of the checkout -> (blocking paths, what a lease of it is refused for).
+    STATES = {
+        "clean": (0, None),
+        "mtime_only": (0, None),
+        "modified": (1, "skipped_dirty_worktree"),
+        "untracked": (1, "skipped_dirty_worktree"),
+    }
+
+    def setUp(self) -> None:
+        import test_dispatch_policy
+
+        self.policy = test_dispatch_policy
+        tmp = tempfile.TemporaryDirectory(prefix="readonly-observation-")
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+
+    def _fleet(self, name: str):
+        root = self.tmp / name
+        root.mkdir()
+        fleet = self.policy._NativeFleet(root, self.policy._takeover_task())
+        fleet.git(
+            fleet.checkout, "worktree", "add", "-b", self.policy.TAKEOVER_BRANCH, str(fleet.worktree), "origin/dev"
+        )
+        return fleet
+
+    @staticmethod
+    def _git_dir(fleet) -> Path:
+        return Path(fleet.git(fleet.worktree, "rev-parse", "--absolute-git-dir"))
+
+    def _fleet_in(self, name: str, state: str):
+        fleet = self._fleet(name)
+        if state != "clean":
+            # Beside real dirt too: a reader must neither repair this nor report it.
+            os.utime(fleet.worktree / self.TOUCHED, (946684800, 946684800))
+        if state == "modified":
+            (fleet.worktree / "README.md").write_text("task work\n", encoding="utf-8")
+        elif state == "untracked":
+            (fleet.worktree / "wip.py").write_text("x = 1\n", encoding="utf-8")
+        return fleet
+
+    @contextlib.contextmanager
+    def _index_untouched(self, fleet):
+        """The index keeps its bytes and inode, and no lock was ever created beside it.
+
+        Creating ``index.lock`` updates the directory's own mtime even when the
+        file is gone again, so an old mtime that survives proves there was none.
+        """
+        git_dir = self._git_dir(fleet)
+        index = git_dir / "index"
+        os.utime(git_dir, (946684800, 946684800))
+        before = (index.read_bytes(), index.stat().st_ino, index.stat().st_mtime_ns)
+        yield
+        self.assertEqual((index.read_bytes(), index.stat().st_ino, index.stat().st_mtime_ns), before)
+        self.assertEqual(git_dir.stat().st_mtime, 946684800, "something was created in the checkout's Git directory")
+        self.assertNotIn("GIT_OPTIONAL_LOCKS", os.environ)
+
+    def _worker(self, fleet) -> dict[str, Any]:
+        return {
+            "run_id": "run-observed",
+            "task_id": self.policy.TAKEOVER_TASK_ID,
+            "status": "running",
+            "workspace_mode": "isolated_worktree",
+            "workspace_path": str(fleet.worktree),
+            "workspace_branch": self.policy.TAKEOVER_BRANCH,
+        }
+
+    def _request(self, fleet) -> Any:
+        return supervisor.DeliveryRequest(
+            agent_id="codex2",
+            provider="codex",
+            delivery_mode="codex",
+            message="wake",
+            task_id=self.policy.TAKEOVER_TASK_ID,
+            reason="owned_in_progress_dispatch",
+            metadata={"task": fleet.candidate},
+        )
+
+    def test_every_look_at_a_checkout_reports_its_state_without_writing_its_index(self) -> None:
+        for state, (blocking, refused) in self.STATES.items():
+            fleet = self._fleet_in(state, state)
+            worker = self._worker(fleet)
+
+            with self.subTest(state=state, reader="activity"), self._index_untouched(fleet):
+                worker_workspace.observe_worker_worktree_activity(fleet.config, fleet.state, worker, fleet.candidate)
+                self.assertEqual(worker["worktree_activity"]["status"], "verified")
+                self.assertEqual(worker["worktree_activity"]["dirty_path_count"], blocking)
+
+            with self.subTest(state=state, reader="identity"), self._index_untouched(fleet):
+                identity = worker_workspace.compute_worktree_state_identity(fleet.worktree)
+                self.assertEqual(identity == f"clean:{fleet.base}", refused is None, identity)
+
+            with self.subTest(state=state, reader="handoff seal"), self._index_untouched(fleet):
+                seal = worker_workspace.seal_worker_handoff(fleet.config, fleet.state, worker, fleet.candidate)
+                if refused:
+                    self.assertFalse(seal.accepted)
+                    self.assertIn("README.md" if state == "modified" else "wip.py", seal.detail)
+
+            with self.subTest(state=state, reader="preservation"), self._index_untouched(fleet):
+                kept = worker_workspace._quarantine_and_preserve_dirty_worktree(
+                    fleet.config, {}, fleet.worktree, self.policy.TAKEOVER_TASK_ID,
+                    expected_branch=self.policy.TAKEOVER_BRANCH, run_id=None, trigger="unit_test",
+                    owning_repo_root=fleet.checkout,
+                )
+                self.assertEqual(kept.reason, "preserved" if refused else "worktree_clean")
+                if state == "modified":
+                    [patch] = fleet.root.glob(".orchestrator/worktree-dirt-backups/*/unstaged.patch")
+                    text = patch.read_text(encoding="utf-8")
+                    self.assertIn("+task work", text)
+                    self.assertNotIn(self.TOUCHED, text)
+
+            # The question and the lease itself answer alike.
+            with self.subTest(state=state, reader="lease"), fleet._native():
+                with self._index_untouched(fleet):
+                    asked = worker_workspace.worker_workspace_lease_refusal(
+                        fleet.config, fleet.state, self._request(fleet), target_agent="Codex2"
+                    )
+                with self._index_untouched(fleet):
+                    leased, message = supervisor.prepare_worker_workspace(
+                        fleet.config, fleet.state, self._request(fleet),
+                        queue_event_id="evt", target_agent="Codex2", base_cache={},
+                    )
+                self.assertEqual((asked is None, leased), (refused is None, refused is None), (asked, message))
+                if refused:
+                    self.assertTrue(asked.startswith(refused), asked)
+                    self.assertEqual(fleet.block["refresh_status"], asked)
+                    self.assertNotIn("worker_worktrees", fleet.state)
+
+    def test_reclaim_keeps_a_dirty_checkout_and_its_index(self) -> None:
+        for state in ("modified", "untracked"):
+            with self.subTest(state=state):
+                fleet = self._fleet_in(f"reclaim-{state}", state)
+                fleet.config["worker_worktree_housekeeping"] = {"enabled": True, "tick_interval_seconds": 0}
+                fleet.candidate["status"] = "done"
+                fleet.save_board()
+                with self._index_untouched(fleet):
+                    supervisor.prune_orphan_worktrees(fleet.config, fleet.state)
+                scan = fleet.state["worker_worktree_housekeeping"]["last_scan"]
+                self.assertEqual((scan["removed"], scan["skipped"].get("dirty")), (0, 1), scan)
+                self.assertTrue(fleet.worktree.exists())
+
+    def _hold_index_lock(self, fleet) -> tuple[subprocess.Popen, Path, Path]:
+        """A real ``git commit -a`` waiting in its editor, which is when Git holds ``index.lock``.
+
+        Creating ``release`` ends the editor without a message: Git gives up
+        the commit and removes its own lock, leaving HEAD and the index alone.
+        """
+        release = fleet.root / "release"
+        editor = fleet.root / "editor.sh"
+        editor.write_text(f"#!/bin/sh\nwhile [ ! -e '{release}' ]; do sleep 0.05; done\nexit 1\n", encoding="utf-8")
+        editor.chmod(0o755)
+        holder = subprocess.Popen(
+            ["git", "commit", "-a", "--allow-empty"],
+            cwd=fleet.worktree,
+            env={**os.environ, "GIT_EDITOR": str(editor)},
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        self.addCleanup(holder.wait)
+        self.addCleanup(release.touch)
+        git_dir = self._git_dir(fleet)
+        # Git starts the editor on this file only after it took the index lock.
+        deadline = time.monotonic() + 60
+        while not ((git_dir / "index.lock").exists() and (git_dir / "COMMIT_EDITMSG").exists()):
+            self.assertIsNone(holder.poll(), "the holder ended before it took the lock")
+            self.assertLess(time.monotonic(), deadline, "the holder never took the lock")
+            time.sleep(0.02)
+        return holder, git_dir / "index.lock", release
+
+    def test_a_held_index_lock_refuses_ten_rounds_and_its_release_starts_one_worker(self) -> None:
+        fleet = self._fleet("held")
+        # dev moved on, so leasing this checkout has to write its index.
+        fleet.commit(fleet.author, "advanced.txt", "advanced\n")
+        fleet.git(fleet.author, "push", "origin", "dev")
+        fleet.git(fleet.checkout, "fetch", "origin")
+        advanced = fleet.git(fleet.checkout, "rev-parse", "origin/dev")
+        os.utime(fleet.worktree / self.TOUCHED, (946684800, 946684800))
+
+        results: list[subprocess.CompletedProcess] = []
+        launch = fleet._launch
+
+        def launch_and_work(config, state, report, request, **kwargs):
+            # The provider's stand-in does what a worker must be able to do: commit here.
+            started = launch(config, state, report, request, **kwargs)
+            results.append(
+                subprocess.run(
+                    ["git", "commit", "--allow-empty", "-m", "worker result"],
+                    cwd=request.metadata["workspace_path"], capture_output=True, text=True, check=False,
+                )
+            )
+            return started
+
+        fleet._launch = launch_and_work
+        holder, lock, release = self._hold_index_lock(fleet)
+        held = (lock.stat().st_ino, lock.stat().st_mtime_ns, lock.read_bytes())
+        untouched = fleet.footprint()
+
+        for attempt in range(1, 11):
+            with self.subTest(round=attempt):
+                if fleet.block is not None:
+                    # The retry window has passed: the lease itself is attempted again.
+                    fleet.block["last_at"] = (datetime.now(UTC) - timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                fleet.tick()
+                self.assertEqual((fleet.launched, results), ([], []))
+                self.assertEqual(fleet.block["count"], attempt)
+                self.assertEqual(fleet.block["refresh_status"], "git_lock_held: index.lock")
+                self.assertNotIn("worker_worktrees", fleet.state)
+                with fleet._native():
+                    asked = worker_workspace.worker_workspace_lease_refusal(
+                        fleet.config, fleet.state, self._request(fleet), target_agent="Codex2"
+                    )
+                self.assertEqual(asked, fleet.block["refresh_status"])
+                self.assertIsNone(holder.poll())
+                self.assertEqual((lock.stat().st_ino, lock.stat().st_mtime_ns, lock.read_bytes()), held)
+                self.assertEqual(fleet.footprint(), untouched)
+        self.assertTrue(fleet.block["escalated"])
+
+        # Inside the escalated window the held lock is not even attempted.
+        fleet.tick()
+        self.assertEqual((fleet.block["count"], fleet.launched), (10, []))
+
+        release.touch()
+        holder.wait(timeout=60)
+        self.assertFalse(lock.exists(), "Git removes its own lock")
+        self.assertEqual(fleet.footprint(), untouched)
+
+        # Nobody touched the block or its clock: the next tick asks and takes over, once.
+        for _round in range(3):
+            fleet.tick()
+            self.assertEqual(len(fleet.launched), 1)
+            self.assertIsNone(fleet.block)
+        [result] = results
+        self.assertEqual(result.returncode, 0, result.stderr)
+        leases = fleet.state["worker_worktrees"]["leases"]
+        self.assertEqual(list(leases), [self.policy.TAKEOVER_TASK_ID])
+        self.assertEqual(leases[self.policy.TAKEOVER_TASK_ID]["path"], str(fleet.worktree))
+        self.assertEqual(fleet.launched[0]["metadata"]["workspace_path"], str(fleet.worktree))
+        self.assertEqual(fleet.git(fleet.worktree, "symbolic-ref", "--short", "HEAD"), self.policy.TAKEOVER_BRANCH)
+        self.assertEqual(fleet.git(fleet.worktree, "rev-parse", "HEAD^"), advanced)
+        self.assertEqual(fleet.git(fleet.worktree, "log", "-1", "--format=%s"), "worker result")
+
+
 class WorkerTaskBranchFromRecordTests(unittest.TestCase):
     """A worker must check out the branch the task record names.
 
