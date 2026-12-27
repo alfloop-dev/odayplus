@@ -10,11 +10,11 @@
 
 | 項目 | 值 |
 |---|---|
-| 工具提交 | `7d8177d9ced7131169ce3873398eaa8bdbe9b113` |
-| 工具分支 | `fix/seed-dev-orders-reread-daily-recovery-261227`；2026-12-26T22:22:44Z 讀回的遠端 SHA 相同 |
+| 工具提交 | `56a871f2133eb7b93b24ec77fe1afab87ba0253c`（第二版；第一版 `7d8177d9ced7131169ce3873398eaa8bdbe9b113` 經獨審退回，見第 2 節） |
+| 工具分支 | `fix/seed-dev-orders-reread-daily-recovery-261227`；2026-12-27T00:48:02Z 讀回的遠端 SHA 相同 |
 | 工具基準 | `seed-dev-data-backfill` 的 `2a4a388bb41fd2c2cdaa8020bb5bb7bcb0addb1b`（#2170 的合併提交） |
 | 工具差異 | 只有 `.github/scripts/seed_dev_orders_reread_driver.py` 與 `tests/integration/test_seed_dev_orders_reread.py` |
-| 測試疊加的 `dev` 程式 | `6141dc09a9b758f7840e0c635aa567a7a59ed7d6` |
+| 測試疊加的 `dev` 程式 | `0d737a2b7736e4e7506a3420e7e971cdac879d35`（疊加的程式與第一版所用的 `6141dc09a9` 相同） |
 | 工具 PR | 未開立，由 Ops 依原流程另開；`seed-dev-data-backfill` 的 PR 不會跑 CI |
 
 本文件 PR 只有文件，不含工具程式。兩個分支不互相合併。
@@ -26,26 +26,32 @@
 結清規則其實不需要兩天：同一天的一次完整重讀，可以同次結清它列出的全部 run，前提是該視窗所有需要核准的 run 都有列出。因此：
 
 - **`settling_writes`**：步驟 58 對每個需要復原的日子只規劃一次單日重讀，列出那一天所有中斷的 run，包括先前已結清的。步驟 1 至 57 的規則沒有改。
-- **寫入前的內容比對**：復原步驟 58 前，若已載入的訂單在來源變成其他內容，直接拒絕。這是實測後加上的：缺少這項檢查時，結清雖然會被拒絕，但重讀已經先改了那筆訂單的時間。檢查只讀，只用於步驟 58 的復原。
+- **判定實際要投影的那一次讀取**（`judged_read`）：復原步驟 58 時，backfill CLI 自己的那次讀取會先讀到結尾並完成比對，通過後才把同一份資料交給 pipeline。若已載入的訂單讀到其他內容，或筆數超過單批上限，就在載入任何一筆之前拒絕。只用於步驟 58 的復原。
+
+**第一版的缺陷（獨審退回）**：第一版在呼叫 CLI 前另外掃描一次來源，之後 CLI 再讀一次。訂單若在兩次讀取之間改變，比對會通過，pipeline 仍投影新內容並改變訂單時間，最後才拒絕結清。第二版移除那次額外掃描，只保留上述一處判定，所以兩次讀取之間的空檔不存在了。
+
+拒絕時 CLI 已登記這次 run，因此會多一筆 `FAILED`、沒有載入任何資料的紀錄。它不需要核准，內容恢復後，用同一串 `RECOVER_RUN_ID` 重跑就會一併結清。
 
 核准欄位、`RUNNING` 滿 24 小時、`store.py`、結清 view、workflow、計畫與訂單清單都沒有改。
 
 ## 3. 結果
 
-主要執行於 2026-12-26T22:18:52Z 至 2026-12-26T22:38:12Z，反例執行於 2026-12-26T22:03:16Z 至 2026-12-26T22:15:42Z。Python 3.12；每個案例各用一個獨立的臨時 PostgreSQL 資料庫（`pgserver`）、記憶體版替代 Mongo，以及真正的 backfill CLI、store 與 view。測試分成互不重疊的程序同時執行，各自保存 exit code 與 JUnit。
+執行於 2026-12-27，各程序的時間見第 9 節。Python 3.12；每個案例各用一個獨立的臨時 PostgreSQL 資料庫（`pgserver`）、記憶體版替代 Mongo，以及真正的 backfill CLI、store 與 view。測試分成互不重疊的程序同時執行，各自保存 exit code 與 JUnit。
 
 | 執行 | 測試檔 | 收集 | 通過 | 失敗 | 略過 |
 |---|---|---:|---:|---:|---:|
-| **新版 `7d8177d9ce`**，全部測試 | `test_seed_dev_orders_reread.py` | 101 | 101 | 0 | 0 |
+| **第二版 `56a871f213`**，全部測試 | `test_seed_dev_orders_reread.py` | 107 | 107 | 0 | 0 |
 | 同上 | `test_order_run_settlement.py` | 10 | 10 | 0 | 0 |
-| **反例：舊版 driver `2a4a388bb4`**，步驟 58 相關測試 | `test_seed_dev_orders_reread.py` | 26 | 0 | 26 | 0 |
+| **反例：第一版 driver `7d8177d9ce`**，本次新增的測試 | `test_seed_dev_orders_reread.py` | 6 | 0 | 6 | 0 |
 
-- 反例的 26 項失敗都出自舊版的同一個拒絕：`takes a 2-day window and this step allows 1`。執行反例後，測試檔只改了一行斷言（兩天之間續跑那一項，改為不比對順序），舊版在到達該行之前就已失敗。
-- 四個分片合計 111 項，沒有重複，各分片 exit 0；反例 exit 1，符合預期。
+- 反例中有 4 項重現了退回的缺陷。訂單在工具檢查之後才改變，第一版的第 6 節差異都是 `order_clocks_changed` 1 筆，而且列出的 3 筆 run 全部未結清。第二版在相同情況下，訂單時間、核准、lineage、原 run 與 raw 列都不變，也沒有載入任何一筆。
+- 反例另外 2 項不是這個缺陷：讀完之後才改變的那一項，第一版結果同樣正確，只是沒有 `JUDGED` 紀錄；筆數在計數後超過單批上限的那一項，第一版沒有這個限制，會照常結清。
+- 四個分片合計 117 項，沒有重複，各分片 exit 0；反例 exit 1，符合預期。
+- 更早的反例（修正前的 driver `2a4a388bb4`，步驟 58 相關的 26 項全部失敗，訊息為 `takes a 2-day window and this step allows 1`）於 2026-12-26 執行，本次沒有重跑；清單見第 9 節。
 - 離線檢查 `OPERATION=offline` 通過：58 個步驟、145 筆訂單，exit 0。
 - `ruff check` 通過。
 
-另外用一次性比對（第 8 節）檢查新舊版的規劃：正式計畫 58 步，每步 0 至 3 筆中斷，涵蓋三種狀態、原視窗與加長視窗、已結清與未結清，共 28,665 種。
+另外用一次性比對（第 8 節）檢查修正前的 `2a4a388bb4` 與第二版的規劃（2026-12-27 重跑，結果與第一版相同）：正式計畫 58 步，每步 0 至 3 筆中斷，涵蓋三種狀態、原視窗與加長視窗、已結清與未結清，共 28,665 種。
 
 - 步驟 1 至 57：新舊版的視窗、結清名單與拒絕訊息完全相同。
 - 步驟 58：需要復原的 371 種都規劃為每天一次單日重讀。其中 302 種舊版拒絕，69 種與舊版相同。
@@ -60,12 +66,18 @@
 | 兩天各中斷兩次，每天各一次重讀；停在兩天之間後續跑 | `test_two_proof_days_cut_off_twice_take_one_reread_each`、`test_a_recovery_that_pauses_between_two_proof_days_continues` |
 | 漏列、錯列、重複、缺任一核准欄位：寫入前拒絕 | 以上除最後一項外都檢查 |
 | 24 小時內的 `RUNNING`：寫入前拒絕，時間不變 | `test_a_proof_day_with_a_recent_running_reread_waits` |
+| 訂單在工具檢查之後、CLI 讀取之前改變（中斷的 run 寫入的，或更早載入的；各測兩個時間點，每批只放 1 筆，且改變的訂單排在新訂單之後）：載入前拒絕，時間、核准、lineage、raw 都不變；內容恢復後可復原 | `test_an_order_that_changes_after_the_checks_is_refused_before_any_load`（4 項） |
+| 訂單在 CLI 讀完之後才改變：只投影已判定的內容，正常結清，時間不變 | `test_an_order_that_changes_after_the_read_does_not_reach_the_pipeline` |
+| 計數後新增訂單，使當天超過單批上限：載入前拒絕 | `test_a_day_that_outgrows_one_batch_after_the_count_is_refused_before_any_load` |
 | 訂單被刪除、訂單內容改變（中斷的 run 寫入的，或更早載入的）、有隔離紀錄、來源 checksum 無法重現：全部不結清，時間不變；內容恢復後可復原 | `test_a_proof_day_whose_runs_are_not_reproduced_stays_unsettled`（5 項） |
 | 正式計畫 58 步的復原都符合 CLI 上限 | `test_every_reviewed_step_plans_a_recovery_the_cli_accepts_or_refuses` |
 
 舊版有兩項測試預期步驟 58 被切斷兩次時拒絕，已由上表取代：`test_a_proof_day_killed_twice_is_refused_before_any_write`、`test_a_proof_day_that_failed_reconciliation_is_only_recoverable_once`。
 
-刪除、隔離與 checksum 不符這三種，要重讀後才會由結清規則拒絕，所以會多一筆成功的重讀紀錄，但沒有核准紀錄，訂單時間也不變。
+拒絕後留下的紀錄有兩種，都沒有核准紀錄，既有訂單的時間也不變：
+
+- 內容改變：多一筆沒有載入資料的 `FAILED` 紀錄。
+- 刪除、隔離與 checksum 不符：要重讀後才由結清規則拒絕，所以多一筆成功的重讀紀錄。
 
 ## 5. 重跑方式
 
@@ -73,9 +85,9 @@
 
 ```bash
 git fetch origin dev fix/seed-dev-orders-reread-daily-recovery-261227
-git worktree add --detach /tmp/day-recovery-check 7d8177d9ced7131169ce3873398eaa8bdbe9b113 && cd /tmp/day-recovery-check
+git worktree add --detach /tmp/day-recovery-check 56a871f2133eb7b93b24ec77fe1afab87ba0253c && cd /tmp/day-recovery-check
 git diff --stat 2a4a388bb41fd2c2cdaa8020bb5bb7bcb0addb1b HEAD   # 只有兩個檔案
-git checkout 6141dc09a9b758f7840e0c635aa567a7a59ed7d6 -- apps modules shared packages pipelines services models product_ops solver \
+git checkout 0d737a2b7736e4e7506a3420e7e971cdac879d35 -- apps modules shared packages pipelines services models product_ops solver \
   infra/vendor pyproject.toml uv.lock tests/conftest.py tests/integration/test_order_run_settlement.py \
   docs/evidence/runtime/ODP-DEV-ORDER-RUN-SETTLEMENT-261223 \
   ':(exclude,glob)**/tests/sources/**' ':(exclude,glob)**/test_listing_production_asset.py*'   # 受保護內容不取出
@@ -83,7 +95,12 @@ UV_PYTHON=3.12 uv sync --frozen
 OPERATION=offline python3 .github/scripts/seed_dev_orders_reread_driver.py
 env -u INTAKE_TEST_DATABASE_URL .venv/bin/python -m pytest -rs \
   tests/integration/test_seed_dev_orders_reread.py tests/integration/test_order_run_settlement.py
-# 反例：同一份測試，換回修正前的 driver
+# 反例：同一份測試，換回第一版的 driver（預期 6 項失敗，其中 4 項顯示 order_clocks_changed 1 筆）
+git show 7d8177d9ced7131169ce3873398eaa8bdbe9b113:.github/scripts/seed_dev_orders_reread_driver.py > .github/scripts/seed_dev_orders_reread_driver.py
+env -u INTAKE_TEST_DATABASE_URL .venv/bin/python -m pytest -rs tests/integration/test_seed_dev_orders_reread.py \
+  -k "changes_after or outgrows"
+git checkout HEAD -- .github/scripts/seed_dev_orders_reread_driver.py
+# 更早的反例與規劃比對：修正前的 driver
 git show 2a4a388bb41fd2c2cdaa8020bb5bb7bcb0addb1b:.github/scripts/seed_dev_orders_reread_driver.py > /tmp/old_driver.py
 # 第 8 節的比對內容先存成 /tmp/compare_plans.py
 PYTHONPATH=. .venv/bin/python /tmp/compare_plans.py \
@@ -109,11 +126,13 @@ env -u INTAKE_TEST_DATABASE_URL .venv/bin/python -m pytest -rs tests/integration
      --body "SIMULATED data only. Step 58: a day cut off several times is settled by one reread of that day. Merging only runs the offline check. Evidence: docs/evidence/runtime/ODP-DEV-ORDER-DAY-RECOVERY-261227 on dev."
    ```
 3. **步驟 23 至 57 不必等這次合併**，兩版的行為相同。依 Actions 紀錄，步驟 1 至 22 已完成，下一步是 23。
-4. **步驟 58** 建議在新版合併後執行。用舊版執行也安全，但同一天被切斷兩次時會停住，須等新版。
+4. **步驟 58** 建議在新版合併後執行。目前已合併的 `a3a30d6013` 在同一天被切斷兩次時會停住；只切斷一次時可以復原，但沒有內容判定：來源訂單若已改變，會先改變訂單時間，之後才拒絕結清。
 5. 每次 `reread` 都要有適用的核准。復原也是核准結清，理由要涵蓋列出的每一筆 run。
 
 ## 7. 限制
 
+- 內容判定只用於步驟 58 的**復原**。步驟 1 至 57 與沒有中斷的步驟 58 沿用原行為：來源內容若已改變，要到寫入後才由第 6 節差異發現並停止。
+- 判定時會讀取資料庫中已載入的內容，之後才投影。這段期間不受其他寫入影響，靠的是既有的排程互斥與其他 job 檢查，本卡沒有另外加鎖。
 - 內容無法重現時仍然無法復原，這項核對沒有放寬。
 - 多天復原若停在兩天之間，`PAUSED` 印出的仍是原本整串 run id。直接照填會在寫入前被拒絕，並印出剩下的正確內容。這是既有行為，本卡沒有改。
 - 未在本機驗證：真正的 Mongo、Cloud SQL、GitHub 的取消與排隊，以及 dev 的實際內容。
@@ -182,14 +201,14 @@ sys.exit(bool(differ))
 各程序的收據：
 
 ```text
-final0 exit=0 start=2026-12-26T22:18:52Z end=2026-12-26T22:30:17Z
-final1 exit=0 start=2026-12-26T22:18:52Z end=2026-12-26T22:31:15Z
-final2 exit=0 start=2026-12-26T22:18:52Z end=2026-12-26T22:38:12Z
-final3 exit=0 start=2026-12-26T22:18:52Z end=2026-12-26T22:29:58Z
-before exit=1 start=2026-12-26T22:03:16Z end=2026-12-26T22:15:42Z
+final0 exit=0 start=2026-12-27T00:33:28Z end=2026-12-27T00:43:06Z tests=29
+final1 exit=0 start=2026-12-27T00:33:28Z end=2026-12-27T00:46:58Z tests=30
+final2 exit=0 start=2026-12-27T00:33:28Z end=2026-12-27T00:42:24Z tests=29
+final3 exit=0 start=2026-12-27T00:33:28Z end=2026-12-27T00:42:50Z tests=29
+before exit=1 start=2026-12-27T00:19:57Z end=2026-12-27T00:24:35Z
 ```
 
-<details><summary>新版 <code>7d8177d9ce</code>：111 項</summary>
+<details><summary>第二版 <code>56a871f213</code>：117 項</summary>
 
 ```text
 PASSED test_order_run_settlement.py::test_a_32_day_reread_recovers_an_interrupted_whole_month_reread[FAILED]
@@ -218,6 +237,7 @@ PASSED test_seed_dev_orders_reread.py::test_a_cut_off_approved_step_is_recovered
 PASSED test_seed_dev_orders_reread.py::test_a_cut_off_whole_month_step_is_recovered[FAILED]
 PASSED test_seed_dev_orders_reread.py::test_a_cut_off_whole_month_step_is_recovered[RECONCILIATION_FAILED]
 PASSED test_seed_dev_orders_reread.py::test_a_cut_off_whole_month_step_is_recovered[RUNNING]
+PASSED test_seed_dev_orders_reread.py::test_a_day_that_outgrows_one_batch_after_the_count_is_refused_before_any_load
 PASSED test_seed_dev_orders_reread.py::test_a_failed_step_stops_the_plan_and_can_be_resumed[cancelled]
 PASSED test_seed_dev_orders_reread.py::test_a_failed_step_stops_the_plan_and_can_be_resumed[error]
 PASSED test_seed_dev_orders_reread.py::test_a_killed_reread_needs_an_approved_recovery[approved]
@@ -287,6 +307,11 @@ PASSED test_seed_dev_orders_reread.py::test_a_whole_month_recovery_killed_itself
 PASSED test_seed_dev_orders_reread.py::test_a_whole_month_recovery_killed_itself_can_be_recovered[own-window]
 PASSED test_seed_dev_orders_reread.py::test_a_whole_month_recovery_yields_between_its_rereads_and_continues
 PASSED test_seed_dev_orders_reread.py::test_a_whole_month_step_that_failed_empty_is_just_run_again
+PASSED test_seed_dev_orders_reread.py::test_an_order_that_changes_after_the_checks_is_refused_before_any_load[loaded-earlier-before-the-cli]
+PASSED test_seed_dev_orders_reread.py::test_an_order_that_changes_after_the_checks_is_refused_before_any_load[loaded-earlier-before-the-read]
+PASSED test_seed_dev_orders_reread.py::test_an_order_that_changes_after_the_checks_is_refused_before_any_load[projected-by-a-cut-off-run-before-the-cli]
+PASSED test_seed_dev_orders_reread.py::test_an_order_that_changes_after_the_checks_is_refused_before_any_load[projected-by-a-cut-off-run-before-the-read]
+PASSED test_seed_dev_orders_reread.py::test_an_order_that_changes_after_the_read_does_not_reach_the_pipeline
 PASSED test_seed_dev_orders_reread.py::test_any_section_6_difference_fails_the_step
 PASSED test_seed_dev_orders_reread.py::test_configuration_and_redaction
 PASSED test_seed_dev_orders_reread.py::test_dev_code_that_cannot_recover_a_whole_month_is_refused_before_any_access
@@ -307,7 +332,26 @@ PASSED test_seed_dev_orders_reread.py::test_writes_are_refused_before_any_access
 
 </details>
 
-<details><summary>反例，舊版 driver：26 項</summary>
+<details><summary>反例，第一版 driver <code>7d8177d9ce</code>：6 項</summary>
+
+```text
+FAILED test_seed_dev_orders_reread.py::test_a_day_that_outgrows_one_batch_after_the_count_is_refused_before_any_load
+FAILED test_seed_dev_orders_reread.py::test_an_order_that_changes_after_the_checks_is_refused_before_any_load[loaded-earlier-before-the-cli]
+FAILED test_seed_dev_orders_reread.py::test_an_order_that_changes_after_the_checks_is_refused_before_any_load[loaded-earlier-before-the-read]
+FAILED test_seed_dev_orders_reread.py::test_an_order_that_changes_after_the_checks_is_refused_before_any_load[projected-by-a-cut-off-run-before-the-cli]
+FAILED test_seed_dev_orders_reread.py::test_an_order_that_changes_after_the_checks_is_refused_before_any_load[projected-by-a-cut-off-run-before-the-read]
+FAILED test_seed_dev_orders_reread.py::test_an_order_that_changes_after_the_read_does_not_reach_the_pipeline
+```
+
+前 4 項的第 6 節差異相同，run 與訂單 id 每次執行都不同：
+
+```text
+"new_unsettled_runs": 1, "targets_still_unsettled": 3, "original_runs_changed": 0, "order_clocks_changed": 1, "approvals_changed": 0
+```
+
+</details>
+
+<details><summary>更早的反例，修正前的 driver <code>2a4a388bb4</code>（2026-12-26 執行，本次未重跑）：26 項</summary>
 
 ```text
 FAILED test_seed_dev_orders_reread.py::test_a_proof_day_cut_off_several_times_takes_one_reread_of_that_day[FAILED+FAILED]
