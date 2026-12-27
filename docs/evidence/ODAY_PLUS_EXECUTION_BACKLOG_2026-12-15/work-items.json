@@ -27,7 +27,7 @@
         "models/model_ready/storage.py",
         "tests/integration/test_seed_snapshot_compatibility.py"
       ],
-      "current_gap": "待核對指定 Dev 批次的實際執行、重放與來源版本。第 23–58 步有重讀核准，尚缺同批完成收據。",
+      "current_gap": "Dev 唯讀收據 52059073485 確認已完成第 1–23 步。原卡接續第 24 步前須再核對執行中作業、核准、停止條件及下一步。第 24–58 步尚缺同批完成收據。",
       "implementation_steps": [
         "按原執行卡對齊 seed 與產品 SHA、as_of、tenant/store、scenario、內容摘要及觀測時鐘。先讀已完成進度，暫停或 exit 0 均需核對逐步結果。",
         "交付每個 cohort 的 manifest、實收與排除分母。由 W02、W03、W13、W17、W20 用相同版本回報消費結果。"
@@ -59,7 +59,9 @@
         "https://github.com/alfloop-dev/odayplus/pull/1943",
         "https://github.com/alfloop-dev/odayplus/pull/1960#issuecomment-7722659611",
         "https://github.com/alfloop-dev/odayplus/pull/1958#issuecomment-7735934902",
-        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/docs/evidence/runtime/ODP-FORECAST-AUTHORITATIVE-HISTORY-BACKFILL-001/simulated_history_readback.py"
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/docs/evidence/runtime/ODP-FORECAST-AUTHORITATIVE-HISTORY-BACKFILL-001/simulated_history_readback.py",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/52046734122",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/52059073485"
       ],
       "consolidation_and_retirement": "同一生成器與回填入口。W01 先交資料版本，跨模組輸出在各消費卡核對，避免相互等待。",
       "required_handoff": [
@@ -71,7 +73,7 @@
       "last_review_date": "2026-12-27",
       "evidence_level": {
         "code": "已在 dev 核對入口與測試",
-        "runtime": "待核對指定 Dev 批次的實際執行、重放與來源版本。第 23–58 步有重讀核准，尚缺同批完成收據。",
+        "runtime": "Dev 唯讀收據 52059073485 確認已完成第 1–23 步。原卡接續第 24 步前須再核對執行中作業、核准、停止條件及下一步。第 24–58 步尚缺同批完成收據。",
         "model_quality": "未評估商用準確率"
       },
       "status_note": "依固定版本盤點，不改任務登記或層級。",
@@ -89,7 +91,7 @@
       "priority": "P0",
       "responsible_role": "資料工程 / ForecastOps",
       "canonical_task_id": "ODP-SIM-FORECAST-COMPLETE-001",
-      "observed_status": "#1960 與 #2015 已涵蓋 4/8/12/24 週、成熟窗、合法零值與未知觀測。HistoricalCorrectionPolicy 預設排除受更正影響的起算點。",
+      "observed_status": "#1960 與 #2015 已涵蓋 4/8/12/24 週、成熟窗、合法零值與未知觀測。HistoricalCorrectionPolicy 預設排除受更正影響的起算點。 在隔離 PostGIS 的 10 店 210 日資料中，4、8、12、24 週各有 1,211、951、699、96 筆候選因缺 confidence 被快照拒絕。",
       "entrypoint_and_owner": "model_ready_views.sql → models/model_ready/storage.py → expand_forecast_horizon_samples → 原訓練與回測。",
       "owned_paths": [
         "product_ops/modeling/forecast_training.py",
@@ -100,7 +102,7 @@
         "docs/evidence/runtime/ODP-FORECAST-AUTHORITATIVE-HISTORY-BACKFILL-001/simulated_history_readback.py",
         "tests/integration/test_seed_snapshot_compatibility.py"
       ],
-      "current_gap": "待在指定批次讀回各週期有效列、受更正影響的排除原因及未受影響的資料量。",
+      "current_gap": "指定批次待補可追溯的預測信心量測。分開核對歷史更正排除、各週期候選、快照實際收錄列數與重放結果。",
       "implementation_steps": [
         "讀取 W01 同版資料，以單筆中段訂單更正核對受影響及健康起算點。",
         "按 horizon 保存來源、樣本數、排除原因及零營收案例，交 W20 使用。"
@@ -127,7 +129,8 @@
         "https://github.com/alfloop-dev/odayplus/pull/1941",
         "https://github.com/alfloop-dev/odayplus/pull/1955",
         "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/product_ops/modeling/forecast_training.py",
-        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/data_platform/store.py"
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/data_platform/store.py",
+        "https://github.com/alfloop-dev/odayplus/blob/bf683659d769fc63d1bff33f550f8a67aa63e330/product_ops/modeling/sql/model_ready_views.sql#L900-L901"
       ],
       "consolidation_and_retirement": "沿用同一歷史更正政策，保持實際觀測時鐘與成熟度判定。",
       "required_handoff": [
@@ -139,7 +142,7 @@
       "last_review_date": "2026-12-27",
       "evidence_level": {
         "code": "已在 dev 核對入口與測試",
-        "runtime": "待在指定批次讀回各週期有效列、受更正影響的排除原因及未受影響的資料量。",
+        "runtime": "指定批次待補可追溯的預測信心量測。分開核對歷史更正排除、各週期候選、快照實際收錄列數與重放結果。",
         "model_quality": "未評估商用準確率"
       },
       "status_note": "依固定版本盤點，不改任務登記或層級。",
@@ -1758,9 +1761,9 @@
         "tests/integration/test_model_training_release.py",
         "tests/integration/test_learninghub_release.py"
       ],
-      "current_gap": "尚缺同一版本的實際訓練來源、獨立留出集、各模型制品、推論與回滾證據。#2196 是 seed 候選。",
+      "current_gap": "Forecast v3 缺少可追溯的 confidence 量測，10 店實測快照拒絕 2,957 筆候選。#2196 的修補檔已進 dev，工具分支的 #2206 待審。仍缺同版 Dev 訓練、獨立留出集、各模型製品、推論與回滾收據。",
       "implementation_steps": [
-        "依 W02、W03、W14 對應模型取資料。核對實際安裝版本，分開 health、state、train、register、inference、rollback。",
+        "先由原模型和資料負責人確認 confidence 的量測來源、可用時點與版本。核對 inventory、prepare_model_rows 和快照逐筆傳遞，缺值仍拒絕。依 W02、W03、W14 對應模型取資料。核對實際安裝版本，分開 health、state、train、register、inference、rollback。",
         "保存 estimator、時間與地理分割、OOF 與 pre_cutoff_refit、各分群分母及基線差異。驗低品質、錯模型、錯版拒絕。",
         "以同一 artifact 驗重啟，核對 alias、回滾及審批角色。拒絕借用其他模型或環境的結果。"
       ],
@@ -1815,7 +1818,10 @@
         "https://github.com/alfloop-dev/odayplus/actions/runs/50617162498/job/156186445525",
         "https://github.com/alfloop-dev/odayplus/actions/runs/50617366007/job/156187076919",
         "https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/docs/evidence/runtime/ODP-CORE-OPS-PROD-READINESS-PACK-001/tiered-acceptance-policy.md",
-        "https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/models/model_ready/contracts.py#L469-L530"
+        "https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/models/model_ready/contracts.py#L469-L530",
+        "https://github.com/alfloop-dev/odayplus/blob/bf683659d769fc63d1bff33f550f8a67aa63e330/docs/data/MODEL_READY_FIELD_LINEAGE.md#L73",
+        "https://github.com/alfloop-dev/odayplus/blob/bf683659d769fc63d1bff33f550f8a67aa63e330/modules/learninghub/domain/dataset_snapshot.py#L462-L465",
+        "https://github.com/alfloop-dev/odayplus/pull/2206"
       ],
       "consolidation_and_retirement": "品質及身分檢查沿既有寫入、發布與讀取邊界。shadow 的自動核准不延伸至 CANARY 或 FULL。",
       "required_handoff": [
@@ -1827,11 +1833,11 @@
       "last_review_date": "2026-12-27",
       "evidence_level": {
         "code": "已在 dev 核對入口與測試",
-        "runtime": "尚缺同一版本的實際訓練來源、獨立留出集、各模型制品、推論與回滾證據。#2196 是 seed 候選。",
+        "runtime": "Forecast v3 缺少可追溯的 confidence 量測，10 店實測快照拒絕 2,957 筆候選。#2196 的修補檔已進 dev，工具分支的 #2206 待審。仍缺同版 Dev 訓練、獨立留出集、各模型製品、推論與回滾收據。",
         "model_quality": "模擬誤差僅用於工程比較，真實表現留 W26。"
       },
       "status_note": "依固定版本盤點，不改任務登記或層級。",
-      "priority_reason": "尚缺同一版本的實際訓練來源、獨立留出集、各模型制品、推論與回滾證據。#2196 是 seed 候選。",
+      "priority_reason": "Forecast v3 缺少可追溯的 confidence 量測，10 店實測快照拒絕 2,957 筆候選。#2196 的修補檔已進 dev，工具分支的 #2206 待審。仍缺同版 Dev 訓練、獨立留出集、各模型製品、推論與回滾收據。",
       "follow_up_slices": [],
       "review_history": [
         {
@@ -1977,7 +1983,7 @@
       "priority": "P0",
       "responsible_role": "QA / 產品整合 / 各流程 owner",
       "canonical_task_id": "ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001",
-      "observed_status": "#1996、#1998、#1999、#2028 已合併。Dev run 52030009768 的 dev-admin 檢查 84/84，full_acceptance 沒有收據，六組均 NOT_ADMITTED。#2199 尚在審查。",
+      "observed_status": "#1996、#1998、#1999、#2028 與 #2199 已合併。Dev run 52043670671 的 dev-admin 檢查 84/84，full_acceptance 未附收據，六組皆為 NOT_ADMITTED。",
       "entrypoint_and_owner": "delivery_toolchain/e2e/live_business_journeys.py 的 --journey 與 execution_admitted → 各業務 HTTP 與讀回 → check_live_e2e_gate.py。",
       "owned_paths": [
         "delivery_toolchain/e2e/live_business_journeys.py",
@@ -1996,7 +2002,7 @@
         "apps/web/features/operator/PriceOpsWorkbench.tsx",
         "apps/web/features/operator/priceOpsApi.ts"
       ],
-      "current_gap": "兩租戶已完成 SiteScore 決策各 0 筆，只擋 governance。其餘五組各缺對應帳號、範圍或紀錄，未判為可直接通過。",
+      "current_gap": "依 #2199 的配置，17 個角色位置可由 10 個業務帳號分擔。沿用可用的主租戶營運主管時，仍須核准並完成主租戶 7 個、外租戶 2 個邀請及每組紀錄核對。兩租戶完成的 SiteScore 決策均為 0，這一項只擋 governance。",
       "implementation_steps": [
         "依 dev-prerequisites、#2166 與實際合併版核對邀請角色、外租戶本人可讀、反向拒絕、紀錄 ID 與部署版本。",
         "依第 6 節逐組驗證。同步路徑驗同筆狀態與稽核，非同步路徑才要求相應 job 終態與重放。",
@@ -2050,7 +2056,8 @@
         "https://github.com/alfloop-dev/odayplus/pull/2001",
         "https://github.com/alfloop-dev/odayplus/blob/74e714383a2f8cede75c030bd84f307c09a551fb/delivery_toolchain/e2e/live_business_journeys.py",
         "https://github.com/alfloop-dev/odayplus/blob/1e178ad8d36c83d65088a9a884a9b2ce0745f02a/apps/web/features/operator/growthViewModel.ts",
-        "https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/docs/evidence/runtime/ODP-CORE-OPS-PROD-READINESS-PACK-001/tiered-acceptance-policy.md"
+        "https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/docs/evidence/runtime/ODP-CORE-OPS-PROD-READINESS-PACK-001/tiered-acceptance-policy.md",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/52043670671"
       ],
       "consolidation_and_retirement": "沿 #1891 母卡與 #2199 接續。SIMULATED 使用適用的 Dev 准入規則，與 LIVE、full、正式 GO 各自驗證。沒有 W32 全域先決條件。",
       "required_handoff": [
@@ -2062,7 +2069,7 @@
       "last_review_date": "2026-12-27",
       "evidence_level": {
         "code": "已在 dev 核對入口與測試",
-        "runtime": "兩租戶已完成 SiteScore 決策各 0 筆，只擋 governance。其餘五組各缺對應帳號、範圍或紀錄，未判為可直接通過。",
+        "runtime": "依 #2199 的配置，17 個角色位置可由 10 個業務帳號分擔。沿用可用的主租戶營運主管時，仍須核准並完成主租戶 7 個、外租戶 2 個邀請及每組紀錄核對。兩租戶完成的 SiteScore 決策均為 0，這一項只擋 governance。",
         "model_quality": "未評估商用準確率"
       },
       "status_note": "依固定版本盤點，不改任務登記或層級。",
@@ -2518,37 +2525,52 @@
       "title": "SSR 與 BFF 身分及租戶讀回",
       "priority": "P0",
       "responsible_role": "Web/BFF / API 平台",
-      "canonical_task_id": null,
-      "observed_status": "#1998 已修正 Growth 角色與 SSR 服務身分。#2031 把市場情報接至找點頁。",
-      "entrypoint_and_owner": "SSR client.ts 與 BFF proxy.ts → cloudRunIdentity → private API 使用者及租戶檢查。",
+      "canonical_task_id": "ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001",
+      "observed_status": "#1998 修正加盟主頁的 SSR 服務身分。#2031 已在找點工作區掛載 NetworkMarketIntelligencePanel，透過 BFF 讀取市場情報。",
+      "entrypoint_and_owner": "加盟主頁 → getServerApiClient → getShellFranchisee。找點頁 → NetworkMarketIntelligencePanel → bffClient → proxyApiRequest。兩條路徑沿用 cloudRunIdentity，原 API 核對使用者、租戶、動作及資料範圍。",
       "owned_paths": [
         "apps/web/src/lib/api/client.ts",
         "apps/web/src/lib/auth/proxy.ts",
         "apps/web/src/lib/auth/cloudRunIdentity.ts",
         "apps/web/src/lib/auth/__tests__/proxy.test.ts",
         "apps/web/src/app/franchisee/page.tsx",
-        "apps/web/src/features/market-intelligence/MarketIntelligencePanel.tsx",
-        "apps/web/src/lib/api/__tests__/client.test.ts"
+        "apps/web/src/lib/api/__tests__/client.test.ts",
+        "apps/web/features/operator/NetworkFindAreasWorkspace.tsx",
+        "apps/web/src/features/market-intelligence/NetworkMarketIntelligencePanel.tsx",
+        "apps/web/src/features/market-intelligence/bffClient.ts",
+        "apps/web/src/app/api/v1/[...path]/route.ts",
+        "apps/api/app/routes/operator_modules/shell.py",
+        "apps/api/app/routes/market_intelligence.py",
+        "apps/web/src/app/__tests__/productionRoutes.test.ts",
+        "apps/web/features/operator/network/__tests__/NetworkFindAreasGeocoder.test.tsx",
+        "tests/integration/test_operator_live_domain_modules.py",
+        "tests/contract/test_market_intelligence_api.py"
       ],
-      "current_gap": "待指定部署以相同授權範圍比較 franchisee 與 Market Intelligence 的 SSR、BFF 和後端結果。",
+      "current_gap": "仍缺同版 Dev 的兩份畫面與後端對照。加盟主頁要核對本人門市和外店拒絕，市場情報要核對涵蓋範圍、候選、比較版本和切租戶後的資料清除。",
       "implementation_steps": [
-        "用同一使用者與角色讀兩個現役入口，核對資料、版本及 scope。",
-        "驗缺服務設定、無權、切帳號及切租戶的拒絕與前端不殘留，保留 session 回歸。"
+        "固定部署版本。對每個畫面分別沿用該業務角色的同一授權範圍，核對畫面、請求識別碼、後端回應和稽核。",
+        "在 /franchisee 對照 SSR 與 BFF 讀取同一 storeId 的結果，並驗未授權門市遭拒。",
+        "從找點頁開啟市場情報，對照 coverage、evidence、compare 的篩選條件、候選與版本。切換租戶及帳號後確認前次結果與延遲回應均不會顯示。",
+        "驗證缺服務身分、權限不足及登出時的拒絕行為，保留既有 session 檢查。"
       ],
       "acceptance_criteria": [
         "同一使用者SSR與BFF讀同範圍資料，原API仍執行user/tenant/action授權。",
         "缺服務設定/身分拒絕在既有邊界可診斷，secret未流向前端。",
-        "至少 franchisee與MarketIntelligence實際SSR流程有回歸，既有BFFsession行為保持。",
-        "同一使用者在private API的SSR/BFF讀取結果與授權範圍一致，兩個SSR caller均有證據。",
+        "加盟主 SSR 及找點頁的市場情報 BFF 各有現役入口回歸，既有 BFF session 行為保持。",
+        "加盟主以同一使用者及範圍經 SSR 和 BFF 查詢同一私有 API，結果一致。市場情報逐筆核對畫面、BFF 與私有 API 的版本和授權範圍。兩條路徑分別留證。",
         "修正後指定部署的驗收收據與PR測試收據分別記載；後端權限、租戶驗證及feature flag不因修復而放寬。"
       ],
       "depends_on": [],
       "verification_commands": [
         "npm run typecheck --workspace=@oday-plus/web",
         "npm run test --workspace=@oday-plus/web -- src/lib/auth/__tests__/proxy.test.ts",
-        "npm run test --workspace=@oday-plus/web -- src/lib/api/__tests__/client.test.ts"
+        "npm run test --workspace=@oday-plus/web -- src/lib/api/__tests__/client.test.ts",
+        "npm run test --workspace=@oday-plus/web -- src/app/__tests__/productionRoutes.test.ts features/operator/network/__tests__/NetworkFindAreasGeocoder.test.tsx",
+        "uv run --frozen pytest -q tests/integration/test_operator_live_domain_modules.py tests/contract/test_market_intelligence_api.py -k \"live_franchisee or cross_tenant_access_denied_without_admin or candidate_compare_get_success or get_site_evidence_chain_success or get_coverage_surface_success\""
       ],
       "evidence_refs": [
+        "https://github.com/alfloop-dev/odayplus/pull/1891",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/52043670671",
         "https://github.com/alfloop-dev/odayplus/blob/bf683659d769fc63d1bff33f550f8a67aa63e330/apps/web/src/lib/api/client.ts",
         "https://github.com/alfloop-dev/odayplus/pull/1998",
         "https://github.com/alfloop-dev/odayplus/pull/2031",
@@ -2568,7 +2590,7 @@
       "last_review_date": "2026-12-27",
       "evidence_level": {
         "code": "已在 dev 核對入口與測試",
-        "runtime": "待指定部署以相同授權範圍比較 franchisee 與 Market Intelligence 的 SSR、BFF 和後端結果。",
+        "runtime": "仍缺同版 Dev 的兩份畫面與後端對照。加盟主頁要核對本人門市和外店拒絕，市場情報要核對涵蓋範圍、候選、比較版本和切租戶後的資料清除。",
         "model_quality": "未評估商用準確率"
       },
       "status_note": "依固定版本盤點，不改任務登記或層級。",
@@ -2587,7 +2609,10 @@
           "evidence_level": "STATIC_CODE_AND_REPO_TREE_NO_NEW_RUNTIME"
         }
       ],
-      "follow_up": "環境驗收"
+      "follow_up": "環境驗收",
+      "related_task_ids": [
+        "ODP-NETWORK-FIND-AREAS-GEOCODER-WIRING-261221"
+      ]
     },
     {
       "work_item_id": "W26",
@@ -3012,7 +3037,7 @@
       "priority": "P0",
       "responsible_role": "Data Platform / Collector publication 整合",
       "canonical_task_id": "DPF-COLLECTOR-PUBLISH-001",
-      "observed_status": "DPF #93 已有 CollectorPublication，#95 的 7 項實機條件均未通過，#97 僅修離線 fixture。ODay #2193 是消費端候選。",
+      "observed_status": "DPF #93 已有 CollectorPublication，#95 的 7 項實機條件均未通過，#97 僅修離線 fixture。ODay #2193 是消費端候選。 以合成停車資料驗證 32 組同機跨程序讀回，停用來源後已發布版本仍可讀，撤回後才停止提供。",
       "entrypoint_and_owner": "CollectorPublication.publish / read / trace / withdraw → DurableProductPublisher → W09 MarketDataFacade → ODay 畫面。",
       "owned_paths": [
         "oday-data-platform:src/oday_data_platform/external/collector/publication/",
@@ -3482,5 +3507,19 @@
   "prior_audit_baselines": {
     "alfloop-dev/odayplus": "ee8c9d1bd7cea3350153d0996cc42dd15fe42986",
     "alfloop-dev/oday-data-platform": "e6a4c59ec83d6bf840a4021768b8d27d29ae814d"
+  },
+  "execution_follow_up": {
+    "report": "execution-readback-2026-12-27.md",
+    "evidence": "verification/execution-readback-2026-12-27.json",
+    "original_review_commit": "de358bc90aaa8adc3c7691fa076e547ff4103e18",
+    "cards": [
+      "W01",
+      "W02",
+      "W20",
+      "W21",
+      "W25",
+      "W32"
+    ],
+    "scope": "原盤點後的唯讀作業、工具分支修正與本機驗證。review_scope 和舊快照僅適用於原盤點。"
   }
 }

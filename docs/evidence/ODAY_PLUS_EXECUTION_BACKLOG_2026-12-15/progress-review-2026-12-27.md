@@ -4,6 +4,8 @@
 
 [總表與詳細工作卡](README.md#cards) · [JSON 索引](work-items.json) · [提交與部署摘要](verification/progress-snapshot-2026-12-27.json) · [文件核對結果](verification/progress-document-checks-2026-12-27.json) · [12/20 歷史報告](progress-review-2026-12-20.md)
 
+**[後續執行紀錄](execution-readback-2026-12-27.md)**　下列版本與 PR 狀態為原查核時間點。之後 #2196、#2199 已合併，seed 工具修正另見 [#2206](https://github.com/alfloop-dev/odayplus/pull/2206)。W25 已接回 #1891，分別核對加盟主 SSR 與市場情報 BFF。
+
 ## 一、接下來要先確認的事
 
 | 可並行的工作 | 沿用的任務與證據 | 交接時要取得的結果 |
@@ -59,4 +61,4 @@
 
 [staging 原卡](https://github.com/alfloop-dev/odayplus/blob/bf683659d769fc63d1bff33f550f8a67aa63e330/docs/evidence/runtime/ODP-STAGING-ADMISSION-P10-20261226/README.md) 的 core-ops 候選 `6141dc09a9b7` 有 [build 51999207429](https://github.com/alfloop-dev/odayplus/actions/runs/51999207429)。gate-0 通過，gate-2 有條件通過，gate-1、3、4、5、6 仍 blocked。須補 web/API 實際版本、資料新鮮度與血緣，另核對 production GO、WATCH_PASSED 與回滾目標。[預設分支 workflow](https://github.com/alfloop-dev/odayplus/blob/574dde52b56992b5088aedc74332e2e90fb40b44/.github/workflows/promote-dev-to-main.yml) 仍監聽 dev CI，W36 沿原負責人確認正式對齊條件。
 
-本次對照 [ODay Plus](https://github.com/alfloop-dev/odayplus/compare/ee8c9d1bd7cea3350153d0996cc42dd15fe42986...bf683659d769fc63d1bff33f550f8a67aa63e330) 與 [Data Platform](https://github.com/alfloop-dev/oday-data-platform/compare/e6a4c59ec83d6bf840a4021768b8d27d29ae814d...52c5378c3fa465fbbd5fc52a1c164675078261e9) 的固定版本、實際呼叫鏈、相關測試與已存收據。快照只收入相關候選、版本、摘要與計數。未逐行複查全部程式，未執行產品測試、業務操作、部署或外部採集。未修改任務登記、派工、驗收層級或批准狀態。
+原盤點對照 [ODay Plus](https://github.com/alfloop-dev/odayplus/compare/ee8c9d1bd7cea3350153d0996cc42dd15fe42986...bf683659d769fc63d1bff33f550f8a67aa63e330) 與 [Data Platform](https://github.com/alfloop-dev/oday-data-platform/compare/e6a4c59ec83d6bf840a4021768b8d27d29ae814d...52c5378c3fa465fbbd5fc52a1c164675078261e9) 的固定版本、實際呼叫鏈、相關測試與已存收據。快照只收入相關候選、版本、摘要與計數。未逐行複查全部程式，未執行產品測試、業務操作、部署或外部採集。未修改任務登記、派工、驗收層級或批准狀態。
