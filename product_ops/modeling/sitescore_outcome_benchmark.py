@@ -67,9 +67,11 @@ def run_benchmark_from_inventory(
                     observed_at=effective_observed_at,
                     discovery_inventory_query=query,
                 )
-                if fetched_rows is not None:
-                    fetched_rows.extend(fetched)
-                return result
+            # Do not publish rows until BOTH context managers have exited successfully. If
+            # cleanup fails, the final result is unreachable_db and has no fetched manifest.
+            if fetched_rows is not None:
+                fetched_rows.extend(fetched)
+            return result
         except Exception as exc:
             print(f"Notice: PostgreSQL inventory query failed ({exc}); failing closed.", file=sys.stderr)
             return evaluate_sitescore_opening_outcome_benchmark(

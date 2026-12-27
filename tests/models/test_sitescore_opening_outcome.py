@@ -576,7 +576,9 @@ def _project_inventory_query(sql: str, rows: list[dict[str, Any]]) -> tuple[list
     ]
 
 
-def _install_fake_inventory(monkeypatch, rows: list[dict[str, Any]], *, has_predictions_table: bool) -> list[str]:
+def _install_fake_inventory(
+    monkeypatch, rows: list[dict[str, Any]], *, has_predictions_table: bool, cleanup_failure: str | None = None,
+) -> list[str]:
     """Serve candidate_site_view rows by column name; returns the list of executed statements."""
     from types import SimpleNamespace
 
@@ -603,9 +605,20 @@ def _install_fake_inventory(monkeypatch, rows: list[dict[str, Any]], *, has_pred
             return self
 
         def __exit__(self, *args: Any) -> None:
-            return None
+            if cleanup_failure == "cursor":
+                raise RuntimeError("synthetic cursor cleanup failure")
 
-    monkeypatch.setattr(psycopg, "connect", lambda _: nullcontext(SimpleNamespace(cursor=FakeCursor)))
+    class FakeConnection:
+        cursor = FakeCursor
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            if cleanup_failure == "connection":
+                raise RuntimeError("synthetic connection cleanup failure")
+
+    monkeypatch.setattr(psycopg, "connect", lambda _: FakeConnection())
     return executed
 
 
@@ -6138,7 +6151,7 @@ def test_markdown_report_malformed_sections_render_unverified(tmp_path, monkeypa
 def test_markdown_report_horizon_coverage_boundary_without_manifest(tmp_path, monkeypatch, horizon_mature, passed):
     """17500/25000 passes and 17499/25000 fails although both receipts round the horizon ratio to about 70%."""
     _freeze_verifier_clock(monkeypatch, _NO_MANIFEST_OBSERVED_AT)
-    _, source, result = _build_horizon_threshold_fixture(
+    records, source, result = _build_horizon_threshold_fixture(
         "90d", 12500.00, count=25001, m6_mature_limit=horizon_mature, immature_tail=1,
     )
     assert (result.eligible_count, result.mature_label_count) == (25001, 25000)
@@ -6147,11 +6160,20 @@ def test_markdown_report_horizon_coverage_boundary_without_manifest(tmp_path, mo
     receipt, card = _json_receipt(result, source)
     assert receipt["benchmark_summary"]["m6_coverage_ratio"] == 0.7
 
-    headers, rows, _ = _report(tmp_path, receipt, model_card=card)
-    assert headers["Gate Status"] == receipt["gate_status"]
-    expected = "PASS" if passed else "UNVERIFIED (ROUNDED_COVERAGE)"
-    assert rows["M6 Horizon Coverage"][2] == rows["M12 Horizon Coverage"][2] == expected
-    assert [rows[label][2] for label in _REPORT_MAE_LABELS] == ["PASS"] * 4
+    for manifest in (records, None):
+        headers, rows, content = _report(tmp_path, receipt, model_card=card, dataset_manifest=manifest)
+        assert headers["Gate Status"] == receipt["gate_status"], content
+        assert headers["Reason Code"] == result.reason_code, content
+        assert "Evidence Verification" not in headers, content
+        expected = ("PASS" if passed else "FAIL") if manifest is not None else (
+            "UNVERIFIED (ROUNDED_COVERAGE)" if passed else "FAIL"
+        )
+        assert rows["M6 Horizon Coverage"][2] == rows["M12 Horizon Coverage"][2] == expected
+        assert [rows[label][2] for label in _REPORT_MAE_LABELS] == ["PASS"] * 4
+        assert rows["Prediction Coverage (90d)"][2] == "PASS"
+        assert rows["M6 Prediction Coverage"][2] == rows["M12 Prediction Coverage"][2] == "PASS"
+        verification = verify_sitescore_gate2_receipt(receipt, model_card_artifact=card, dataset_manifest=manifest)
+        assert verification.is_valid, verification.errors
 
 
 @pytest.mark.parametrize(("predicted", "status"), [(12500.00, "PASS"), (12500.01, "FAIL")])
@@ -6178,3 +6200,62 @@ def test_markdown_report_from_cli_verifies_against_fetched_inventory(tmp_path, m
     assert headers["Reason Code"] == "MISSING_GOVERNED_LINEAGE"
     assert table["Normalized MAE (90d)"][2] == status
     assert "does not approve or activate a model" in content
+
+
+@pytest.mark.parametrize("cleanup_failure", ["cursor", "connection"])
+def test_markdown_cli_cleanup_failure_keeps_final_receipt_manifest_consistent(tmp_path, monkeypatch, cleanup_failure):
+    from product_ops.modeling.sitescore_outcome_benchmark import main
+
+    _freeze_verifier_clock(monkeypatch, _NO_MANIFEST_OBSERVED_AT)
+    rows = [_with_prediction(_view_row("synthetic-store", realized_90d_net_revenue=10000), "90d", 12500)]
+    _install_fake_inventory(monkeypatch, rows, has_predictions_table=True, cleanup_failure=cleanup_failure)
+    receipt_path, card_path, evidence = (tmp_path / name for name in ("receipt.json", "card.json", "evidence.md"))
+    assert main([
+        "--db-url", "postgresql://mock", "--observed-at", "2026-12-13T00:00:00Z",
+        "--output-receipt", str(receipt_path), "--output-model-card", str(card_path),
+        "--output-evidence", str(evidence),
+    ]) == 0
+    receipt, card = json.loads(receipt_path.read_text()), json.loads(card_path.read_text())
+    headers, table = _parse_markdown_report(evidence.read_text())
+    assert receipt["provenance"] == "unreachable_db"
+    assert receipt["handback"]["reason_code"] == headers["Reason Code"] == "DB_INVENTORY_UNREACHABLE"
+    assert receipt["benchmark_summary"]["observed_count"] == 0
+    assert card["release_status"] == "GOVERNED_DISABLED"
+    assert verify_sitescore_gate2_receipt(receipt, model_card_artifact=card).is_valid
+    assert headers["Gate Status"] == "REJECTED_GOVERNED_DISABLED"
+    assert "Evidence Verification" not in headers
+    assert not any(status == "PASS" for _, _, status in table.values())
+    assert f"synthetic {cleanup_failure} cleanup failure" in headers["Database Error"]
+
+    # The caller's handoff container remains empty too, independently of Markdown rendering.
+    fetched: list[dict[str, Any]] = []
+    result = run_benchmark_from_inventory(db_url="postgresql://mock", observed_at=_MATRIX_OBSERVED, fetched_rows=fetched)
+    assert result.reason_code == "DB_INVENTORY_UNREACHABLE"
+    assert fetched == []
+
+
+@pytest.mark.parametrize("missing_bounds", [False, True])
+def test_markdown_source_substitution_is_not_trusted_as_mae_evidence(tmp_path, monkeypatch, missing_bounds):
+    """A synthetic substitution remains invalid even if the same source also lacks intervals."""
+    _freeze_verifier_clock(monkeypatch, _NO_MANIFEST_OBSERVED_AT)
+    rows = [
+        _with_prediction(_view_row(f"synthetic-{idx}", realized_90d_net_revenue=100 + idx), "90d", 100 + idx)
+        for idx in range(5)
+    ]
+    if missing_bounds:
+        for row in rows:
+            row.update(p10=None, p90=None)
+    source = _prediction_source(rows)
+    result = evaluate_sitescore_opening_outcome_benchmark(
+        rows, prediction_receipt=source, provenance="pg16_query", observed_at=_MATRIX_OBSERVED,
+    )
+    assert not result.prediction_source_verified
+    receipt, card = _json_receipt(result, source)
+    verification = verify_sitescore_gate2_receipt(receipt, model_card_artifact=card, dataset_manifest=rows)
+    assert not verification.is_valid
+    assert any("y_pred=y_true" in err for err in verification.errors)
+    headers, table, _ = _report(tmp_path, receipt, model_card=card, dataset_manifest=rows)
+    assert headers["Gate Status"] == "REJECTED_GOVERNED_DISABLED"
+    assert headers["Evidence Verification"] == "UNTRUSTED"
+    assert table["Normalized MAE (90d)"][2] == "UNVERIFIED (UNTRUSTED_EVIDENCE)"
+    assert table["Normalized MAE Summary"][2] != "PASS"

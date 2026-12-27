@@ -2095,7 +2095,7 @@ class _Gate2ReceiptDerivation:
 
     # Errors raised only because the caller withheld an artifact, not because the receipt is wrong.
     unconfirmed: list[str] = field(default_factory=list)
-    # Prediction-source failures; the thresholds already reject these receipts as ungoverned lineage.
+    # Only source errors that do not invalidate the underlying MAE observations (e.g. missing bounds).
     lineage_errors: list[str] = field(default_factory=list)
     # Errors found before the thresholds were evaluated: the figures themselves are not trustworthy.
     evidence_errors: tuple[str, ...] = ()
@@ -2103,6 +2103,7 @@ class _Gate2ReceiptDerivation:
     exact_mae_evidence: _ExactMaeEvidence | None = None
     counts: dict[str, int | None] = field(default_factory=dict)
     ratios: dict[str, float | Fraction | None] = field(default_factory=dict)
+    coverage_bounds: dict[str, tuple[Fraction, Fraction]] = field(default_factory=dict)
 
 
 def verify_sitescore_gate2_receipt(
@@ -2824,33 +2825,54 @@ def _verify_gate2_receipt(
             errors.append(f"In P80 count ({p80_cnt}) cannot exceed mature label count ({mat})")
 
         # Re-derive ratios from numerators and denominator
-        def _is_rounded_ratio_feasible(h_mat: int, mat_cnt: int, elg_cnt: int, target_cov: float) -> bool:
-            lo = max(0, h_mat - (elg_cnt - mat_cnt))
-            hi = min(h_mat, mat_cnt)
+        def _rounded_ratio_bounds(
+            h_mat: int, mat_cnt: int, elg_cnt: int, target_cov: float,
+        ) -> tuple[Fraction, Fraction] | None:
+            # M6/M12 populations need not be subsets of the 90d population. Intersect their
+            # natural overlap bounds with the numerators that serialize to the declared ratio.
+            lower = max(0, h_mat - (elg_cnt - mat_cnt))
+            upper = min(h_mat, mat_cnt)
+            lo, hi = lower, upper
             while lo <= hi:
                 mid = (lo + hi) // 2
-                val = round(mid / mat_cnt, 4)
-                if val == target_cov:
-                    return True
-                if val < target_cov:
+                if round(mid / mat_cnt, 4) < target_cov:
                     lo = mid + 1
                 else:
                     hi = mid - 1
-            return False
+            first = lo
+            lo, hi = lower, upper
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                if round(mid / mat_cnt, 4) <= target_cov:
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            last = hi
+            if first > last:
+                return None
+            return Fraction(first, mat_cnt), Fraction(last, mat_cnt)
 
         if mat is not None and mat > 0:
             if m6_mat is not None and m6_cov is not None:
                 if elg is None or elg == mat:
                     if m6_cov != round(m6_mat / mat, 4):
                         errors.append(f"m6_coverage_ratio ({m6_cov}) drifts from re-derived ({round(m6_mat / mat, 4)})")
-                elif not _is_rounded_ratio_feasible(m6_mat, mat, elg, m6_cov):
-                    errors.append(f"m6_coverage_ratio ({m6_cov}) is infeasible for m6_mature_count ({m6_mat}), mature_label_count ({mat}), eligible_count ({elg})")
+                else:
+                    bounds = _rounded_ratio_bounds(m6_mat, mat, elg, m6_cov)
+                    if bounds is None:
+                        errors.append(f"m6_coverage_ratio ({m6_cov}) is infeasible for m6_mature_count ({m6_mat}), mature_label_count ({mat}), eligible_count ({elg})")
+                    elif exp_bench is None:
+                        derivation.coverage_bounds["m6_coverage_ratio"] = bounds
             if m12_mat is not None and m12_cov is not None:
                 if elg is None or elg == mat:
                     if m12_cov != round(m12_mat / mat, 4):
                         errors.append(f"m12_coverage_ratio ({m12_cov}) drifts from re-derived ({round(m12_mat / mat, 4)})")
-                elif not _is_rounded_ratio_feasible(m12_mat, mat, elg, m12_cov):
-                    errors.append(f"m12_coverage_ratio ({m12_cov}) is infeasible for m12_mature_count ({m12_mat}), mature_label_count ({mat}), eligible_count ({elg})")
+                else:
+                    bounds = _rounded_ratio_bounds(m12_mat, mat, elg, m12_cov)
+                    if bounds is None:
+                        errors.append(f"m12_coverage_ratio ({m12_cov}) is infeasible for m12_mature_count ({m12_mat}), mature_label_count ({mat}), eligible_count ({elg})")
+                    elif exp_bench is None:
+                        derivation.coverage_bounds["m12_coverage_ratio"] = bounds
             if match_cnt is not None and pred_cov is not None and pred_cov != round(match_cnt / mat, 4):
                 errors.append(f"prediction_coverage_ratio ({pred_cov}) drifts from re-derived ({round(match_cnt / mat, 4)})")
             if bounds_cnt is not None and bounds_cov is not None and bounds_cov != round(bounds_cnt / mat, 4):
@@ -3439,7 +3461,16 @@ def _verify_gate2_receipt(
                 if not verif_res.is_valid and claims_source:
                     for err in verif_res.errors:
                         errors.append(f"Prediction source verification failed: {err}")
-                        if not lineage_governed:
+                        if not lineage_governed and err.startswith((
+                            "Missing required interval bounds p10/p90 at record ",
+                            "Non-finite interval bounds p10/p90 at record ",
+                            "Negative interval bounds ",
+                            "Malformed interval bound: ",
+                            "Non-finite p50 interval bound at record ",
+                        )):
+                            # These invalidate interval coverage, not the prediction/label MAE pair.
+                            # In particular, substitution, identity, integrity and unmatched-source
+                            # errors are NOT exempted merely because they also disable lineage.
                             derivation.lineage_errors.append(errors[-1])
             elif summary.get("prediction_source_verified") is True or (summary.get("is_gate2_passed") is True and mc_dict is not None and mc_dict.get("release_status") == "DEV"):
                 lineage_governed = True
@@ -3585,16 +3616,31 @@ def _verify_gate2_receipt(
             "m6_normalized_mae": exact_m6.normalized_mae_exact if exact_m6 is not None else None,
             "m12_normalized_mae": exact_m12.normalized_mae_exact if exact_m12 is not None else None,
         }
-        gate2_eval = _evaluate_gate2_thresholds(
-            provenance=rec_prov,
-            lineage_governed=lineage_governed,
-            mature_label_count=mat,
-            m6_mature_count=m6_mat,
-            m12_mature_count=m12_mat,
-            **ratios,
-            activation_threshold=act_thresh_val,
-            min_coverage_threshold=min_cov_thresh_val,
-            max_mae_threshold=max_mae_thresh_val,
+        def _thresholds(values: dict[str, float | Fraction | None]) -> _Gate2ThresholdEvaluation:
+            return _evaluate_gate2_thresholds(
+                provenance=rec_prov,
+                lineage_governed=lineage_governed,
+                mature_label_count=mat,
+                m6_mature_count=m6_mat,
+                m12_mature_count=m12_mat,
+                **values,
+                activation_threshold=act_thresh_val,
+                min_coverage_threshold=min_cov_thresh_val,
+                max_mae_threshold=max_mae_thresh_val,
+            )
+
+        # A rounded horizon ratio is a range, not an exact threshold observation. Validate
+        # against feasible endpoints rather than manufacturing a contradiction at 0.7000.
+        # The report retains the bounds, so a declaration can never turn ambiguity into an
+        # independently verified per-item PASS. Exact manifest ratios bypass this entirely.
+        candidates = [ratios]
+        for name, (lower, upper) in derivation.coverage_bounds.items():
+            candidates = [{**candidate, name: value} for candidate in candidates for value in {lower, upper}]
+        evaluated = [(candidate, _thresholds(candidate)) for candidate in candidates]
+        ratios, gate2_eval = next(
+            ((candidate, evaluation) for candidate, evaluation in evaluated
+             if evaluation.reason_code == sum_reason and list(evaluation.threshold_reasons) == hb_reasons),
+            evaluated[0],
         )
         derivation.evidence_errors = tuple(errors)
         derivation.exact_mae_evidence = exact_evidence
@@ -3776,13 +3822,14 @@ def evaluate_sitescore_gate2_receipt_for_report(
         exact = _to_exact_decimal_fraction(ratios[name])
         if exact is None:
             return missing
-        mature = counts["mature_label_count"] or 0
-        if not isinstance(ratios[name], Fraction) and exact == min_cov_exact and not gate2_passed:
-            # Only the rounded ratio is known. It decides the item unless a count just below the
-            # threshold would round to the same figure; a verified PASSED receipt settles that.
-            below = math.ceil(min_cov_exact * mature) - 1
-            if below >= 0 and mature and round(below / mature, 4) >= MIN_COVERAGE_THRESHOLD:
-                return Gate2ReportItemVerdict("UNVERIFIED (ROUNDED_COVERAGE)", f"{float(exact):.1%} (rounded)")
+        bounds = derivation.coverage_bounds.get(name)
+        if bounds is not None:
+            lower, upper = bounds
+            observed = f"{float(exact):.1%} (range: {lower}..{upper})"
+            if lower < min_cov_exact <= upper:
+                return Gate2ReportItemVerdict("UNVERIFIED (ROUNDED_COVERAGE)", observed)
+            # All feasible exact ratios are on the same side of the threshold.
+            return Gate2ReportItemVerdict("PASS" if passed else "FAIL", observed, passed)
         observed = f"{float(exact):.1%}"
         if not passed and Fraction(Decimal(observed.rstrip("%"))) / 100 >= min_cov_exact:
             observed += f" (exact: {exact} < {MIN_COVERAGE_THRESHOLD:.1%})"
