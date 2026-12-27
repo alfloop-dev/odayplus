@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
-from contextlib import AbstractContextManager
+import time
+from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Protocol, TypeVar, runtime_checkable
 from urllib.parse import urlparse
+
+_T = TypeVar("_T")
 
 from models.shared_ml.artifact_store import (
     ArtifactRecord,
@@ -21,11 +24,26 @@ from .contracts import (
 )
 
 _IDENTIFIER = re.compile(r"^[a-z_][a-z0-9_]*$")
+_UNSET = object()
 
 # Ceiling for one model's inventory statistics statement. The whole healthy Dev
 # inventory took 131 seconds, so a single statement beyond this is not healthy.
 INVENTORY_STATEMENT_TIMEOUT_MS = 180_000
 _QUERY_CANCELED = "57014"
+_LOCK_NOT_AVAILABLE = "55P03"
+_SESSION_METADATA_KEYS = frozenset({"transaction_isolation"})
+_SESSION_IDENTITY_KEYS = (
+    "postmaster_start_time",
+    "system_identifier",
+    "server_addr",
+    "server_port",
+    "database_name",
+    "database_oid",
+    "session_user",
+    "current_user",
+    "row_security",
+    "app_tenant_id",
+)
 
 
 class ModelReadyDataError(RuntimeError):
@@ -63,6 +81,9 @@ class ModelReadyInventory:
     # Labeled eligible rows whose data_quality_score and confidence were both
     # measured (a measured 0 counts). Snapshot admission refuses every other row.
     quality_measured_row_count: int | None = None
+    # The registry's own digest of the installed view SQL, kept on every refusal
+    # that read one. None means no well-formed digest was read, never "unchanged".
+    installer_sha256: str | None = None
 
     @property
     def loadable(self) -> bool:
@@ -105,6 +126,7 @@ class ModelReadyInventory:
             "unknown_eligibility_row_count": self.unknown_eligibility_row_count,
             "eligible_unlabeled_row_count": self.eligible_unlabeled_row_count,
             "quality_measured_row_count": self.quality_measured_row_count,
+            "installer_sha256": self.installer_sha256,
             "ready": self.ready,
         }
 
@@ -138,6 +160,15 @@ class TransactionalQueryClient(QueryClient, Protocol):
     """A client that can bind several statements to one database transaction."""
 
     def transaction(self) -> AbstractContextManager[Any]: ...
+
+
+@runtime_checkable
+class ReadOnlyVerificationQueryClient(QueryClient, Protocol):
+    """A client that can open a same-origin READ COMMITTED, READ ONLY check."""
+
+    def open_readonly_verification_client(
+        self, *, timeout_ms: int
+    ) -> AbstractContextManager[QueryClient]: ...
 
 
 @runtime_checkable
@@ -178,12 +209,7 @@ class PostgresModelReadySource:
                 registry_exists=False,
                 reason="MODEL_READY_CONTRACT_REGISTRY_MISSING",
             )
-        contract = self.client.query_one(
-            "SELECT view_version, contract_state, training_enabled, blocked_reason, "
-            "installer_sha256 "
-            "FROM model_ready.view_contracts WHERE relation_name = ?",
-            (spec.relation,),
-        )
+        contract = self._read_contract(spec)
         if contract is None:
             return _blocked_inventory(
                 spec,
@@ -191,15 +217,16 @@ class PostgresModelReadySource:
                 reason="MODEL_READY_CONTRACT_NOT_REGISTERED",
             )
         contract_version = str(contract.get("view_version") or "")
+        installer_sha256 = _installer_digest(contract)
         if contract_version != spec.expected_view_version:
             return _blocked_inventory(
                 spec,
                 registry_exists=True,
                 contract_version=contract_version,
+                installer_sha256=installer_sha256,
                 reason="MODEL_READY_CONTRACT_VERSION_MISMATCH",
             )
-        installer_sha256 = str(contract.get("installer_sha256") or "")
-        if re.fullmatch(r"[0-9a-f]{64}", installer_sha256) is None:
+        if installer_sha256 is None:
             return _blocked_inventory(
                 spec,
                 registry_exists=True,
@@ -216,14 +243,18 @@ class PostgresModelReadySource:
                 spec,
                 registry_exists=True,
                 contract_version=contract_version,
+                installer_sha256=installer_sha256,
                 reason=str(contract.get("blocked_reason") or "MODEL_READY_CONTRACT_BLOCKED"),
             )
         exists = self.client.query_one(
-            "SELECT to_regclass(?) AS relation",
+            "SELECT r AS relation, r::oid::text AS relation_oid "
+            "FROM (SELECT to_regclass(?) AS r) AS reg",
             (spec.relation,),
         )
         relation_exists = bool(exists and exists.get("relation"))
+        observed_relation_oid = None if exists is None else exists.get("relation_oid")
         if not relation_exists:
+            self._confirm_contract(spec, contract, expected_relation_oid=None)
             return ModelReadyInventory(
                 model_key=spec.key,
                 relation=spec.relation,
@@ -238,6 +269,7 @@ class PostgresModelReadySource:
                 labeled_row_count=0,
                 temporal_min=None,
                 temporal_max=None,
+                installer_sha256=installer_sha256,
             )
         column_rows = self.client.query(
             "SELECT column_name FROM information_schema.columns "
@@ -247,6 +279,9 @@ class PostgresModelReadySource:
         columns = tuple(str(row["column_name"]) for row in column_rows)
         missing = tuple(name for name in spec.required_columns if name not in columns)
         if missing:
+            self._confirm_contract(
+                spec, contract, expected_relation_oid=observed_relation_oid
+            )
             return ModelReadyInventory(
                 model_key=spec.key,
                 relation=spec.relation,
@@ -261,6 +296,7 @@ class PostgresModelReadySource:
                 labeled_row_count=0,
                 temporal_min=None,
                 temporal_max=None,
+                installer_sha256=installer_sha256,
             )
         tenant_projection = (
             "tenant_id"
@@ -270,6 +306,7 @@ class PostgresModelReadySource:
         stats = (
             self._query_inventory_stats(
                 spec,
+                contract,
                 f"WITH scoped AS MATERIALIZED ("
                 f"SELECT {spec.temporal_column} AS observed_at, {tenant_projection}, "
                 f"entity_id, source_snapshot_ids, is_training_eligible, "
@@ -305,6 +342,7 @@ class PostgresModelReadySource:
                 f"max(observed_at) AS temporal_max "
                 f"FROM eligible) AS labeled_stats",
                 (relation, spec.expected_view_version),
+                expected_relation_oid=observed_relation_oid,
             )
             or {}
         )
@@ -344,45 +382,346 @@ class PostgresModelReadySource:
                 int(stats["eligible_unlabeled_count"]) if "eligible_unlabeled_count" in stats else None
             ),
             quality_measured_row_count=quality_measured_count,
+            installer_sha256=installer_sha256,
         )
 
-    def _query_inventory_stats(
+    def _read_contract(
+        self, spec: ModelSpec, *, client: QueryClient | None = None
+    ) -> dict[str, Any] | None:
+        # Capture the registry tuple version (xmin/ctid), relation/rule identity,
+        # and recursive view-tree catalog fingerprint (pg_rewrite/pg_attribute).
+        # - In READ COMMITTED, rereading on the same client detects committed
+        #   changes and A -> B -> A rewrites without rejecting pure row locks.
+        # - In a fixed snapshot (REPEATABLE READ / SERIALIZABLE), PostgreSQL
+        #   cannot reliably distinguish a committed registry-only DELETE from a
+        #   committed single-session FOR UPDATE / FOR SHARE lock inside the old
+        #   snapshot, so callers verify the same fingerprint in a short-lived,
+        #   same-origin READ COMMITTED, READ ONLY transaction.
+        schema, relation = _relation_parts(spec.relation)
+        target = client or self.client
+        return target.query_one(
+            "SELECT c.view_version, c.contract_state, c.training_enabled, "
+            "c.blocked_reason, c.installer_sha256, "
+            "c.xmin::text AS row_xmin, "
+            "c.ctid::text AS row_ctid, "
+            "current_setting('transaction_isolation') AS transaction_isolation, "
+            "rel.relation_oid, "
+            "rel.rule_xmin, "
+            "rel.view_tree_fingerprint "
+            "FROM model_ready.view_contracts AS c "
+            "LEFT JOIN LATERAL ("
+            "SELECT cls.oid::text AS relation_oid, "
+            "rw.xmin::text AS rule_xmin, "
+            "("
+            "WITH RECURSIVE view_tree(relid) AS ("
+            "SELECT cls.oid "
+            "UNION "
+            "SELECT dep_cls.oid "
+            "FROM view_tree AS vt "
+            "JOIN pg_catalog.pg_rewrite AS dep_rw "
+            "ON dep_rw.ev_class = vt.relid AND dep_rw.rulename = '_RETURN' "
+            "JOIN pg_catalog.pg_depend AS dep "
+            "ON dep.classid = 'pg_catalog.pg_rewrite'::regclass "
+            "AND dep.objid = dep_rw.oid "
+            "AND dep.refclassid = 'pg_catalog.pg_class'::regclass "
+            "AND dep.refobjid <> vt.relid "
+            "JOIN pg_catalog.pg_class AS dep_cls "
+            "ON dep_cls.oid = dep.refobjid AND dep_cls.relkind = 'v'"
+            "), entries(entry) AS ("
+            "SELECT 'v:' || vt.relid::text || ':' || COALESCE(trw.oid::text, '') "
+            "|| ':' || COALESCE(trw.xmin::text, '') "
+            "|| ':' || COALESCE(trw.ctid::text, '') "
+            "FROM view_tree AS vt "
+            "LEFT JOIN pg_catalog.pg_rewrite AS trw "
+            "ON trw.ev_class = vt.relid AND trw.rulename = '_RETURN' "
+            "UNION ALL "
+            "SELECT 'a:' || attr.attrelid::text || ':' || attr.attnum::text "
+            "|| ':' || attr.attname || ':' || attr.atttypid::text "
+            "|| ':' || attr.xmin::text || ':' || attr.ctid::text "
+            "FROM view_tree AS vt "
+            "JOIN pg_catalog.pg_attribute AS attr "
+            "ON attr.attrelid = vt.relid AND attr.attnum > 0 AND NOT attr.attisdropped"
+            ") "
+            "SELECT string_agg(entry, '|' ORDER BY entry) FROM entries"
+            ") AS view_tree_fingerprint "
+            "FROM pg_catalog.pg_class AS cls "
+            "JOIN pg_catalog.pg_namespace AS ns ON ns.oid = cls.relnamespace "
+            "LEFT JOIN pg_catalog.pg_rewrite AS rw "
+            "ON rw.ev_class = cls.oid AND rw.rulename = '_RETURN' "
+            "WHERE ns.nspname = ? AND cls.relname = ?"
+            ") AS rel ON TRUE "
+            "WHERE c.relation_name = ?",
+            (schema, relation, spec.relation),
+        )
+
+    def _confirm_contract(
         self,
         spec: ModelSpec,
-        sql: str,
-        params: tuple[Any, ...],
-    ) -> dict[str, Any] | None:
-        """Run the statistics statement under a transaction-local time limit.
+        contract: Mapping[str, Any],
+        *,
+        expected_relation_oid: Any = _UNSET,
+    ) -> None:
+        if _is_fixed_snapshot(contract):
+            caller_identity, deadline = self._run_bounded_with_deadline(
+                spec, lambda: _read_session_identity(self.client)
+            )
+            self._verify_contract_in_fresh_snapshot(
+                spec,
+                contract,
+                caller_identity=caller_identity,
+                expected_relation_oid=expected_relation_oid,
+                deadline=deadline,
+            )
+            return
+        current, _ = self._run_bounded_with_deadline(spec, lambda: self._read_contract(spec))
+        _require_same_contract(
+            spec,
+            contract,
+            current,
+            expected_relation_oid=expected_relation_oid,
+        )
 
-        Every PostgreSQL client is transactional; only in-memory stand-ins, which
-        have no server-side statement to cancel, take the direct path.
+    def _run_bounded(self, spec: ModelSpec, operation: Callable[[], _T]) -> _T:
+        """Run ``operation`` under ``inventory_timeout_ms`` (or a stricter caller limit)."""
+        result, _ = self._run_bounded_with_deadline(spec, operation)
+        return result
+
+    def _run_bounded_with_deadline(
+        self, spec: ModelSpec, operation: Callable[[], _T]
+    ) -> tuple[_T, float]:
+        """Run ``operation`` under ``inventory_timeout_ms`` (or a stricter caller limit).
+
+        A client without ``transaction()`` may still be PostgreSQL: the geography
+        inventory command holds one implicit transaction. Only in-memory stand-ins,
+        which report no ``statement_timeout``, run without the limit.
         """
         client = self.client
-        if not isinstance(client, TransactionalQueryClient):
-            return client.query_one(sql, params)
+        transactional = isinstance(client, TransactionalQueryClient)
         try:
-            with client.transaction():
+            with client.transaction() if transactional else nullcontext():
                 row = client.query_one(
                     "SELECT setting FROM pg_settings WHERE name = 'statement_timeout'"
                 )
-                if row is None:
-                    raise ModelReadyDataError(f"{spec.key}: statement_timeout is unreadable")
-                previous = int(row["setting"])
-                # A stricter limit already set by the caller stays in force.
-                limit = min(previous or self.inventory_timeout_ms, self.inventory_timeout_ms)
-                self._set_statement_timeout(limit)
-                stats = client.query_one(sql, params)
-                # This may be nested in a caller's transaction, where a local
-                # setting would outlive this block. Failures roll it back.
-                self._set_statement_timeout(previous)
-                return stats
+                previous = None if row is None else row.get("setting")
+                if previous is None:
+                    if transactional:
+                        raise ModelReadyDataError(f"{spec.key}: statement_timeout is unreadable")
+                    limit = self.inventory_timeout_ms
+                else:
+                    # A stricter limit already set by the caller stays in force.
+                    limit = min(
+                        int(previous) or self.inventory_timeout_ms, self.inventory_timeout_ms
+                    )
+                    self._set_statement_timeout(limit)
+                deadline = time.monotonic() + limit / 1000.0
+                result = operation()
+                if previous is not None:
+                    # This may be nested in a caller's transaction, where a local
+                    # setting would outlive this block. Failures roll it back.
+                    self._set_statement_timeout(int(previous))
+                return result, deadline
         except Exception as exc:
-            if getattr(exc, "sqlstate", None) != _QUERY_CANCELED:
+            if _sqlstate(exc) != _QUERY_CANCELED:
                 raise
             raise ModelReadyDataError(
                 f"{spec.key}: MODEL_READY_INVENTORY_TIMEOUT; the {spec.relation} inventory "
                 f"was cancelled (ceiling {self.inventory_timeout_ms} ms) and no counts are known"
             ) from exc
+
+    def _open_readonly_verification_client(
+        self, *, timeout_ms: int
+    ) -> AbstractContextManager[QueryClient]:
+        if isinstance(self.client, ReadOnlyVerificationQueryClient):
+            return self.client.open_readonly_verification_client(timeout_ms=timeout_ms)
+        from shared.infrastructure.persistence.postgresql import (
+            PostgreSQLConfigurationError,
+            open_readonly_verification_client_for_psycopg_connection,
+        )
+
+        raw_conn = getattr(self.client, "_conn", None)
+        if raw_conn is not None:
+            return open_readonly_verification_client_for_psycopg_connection(
+                raw_conn, timeout_ms=timeout_ms
+            )
+        raise PostgreSQLConfigurationError(
+            "fixed-snapshot verification requires a verified same-origin read-only source"
+        )
+
+    def _verify_contract_in_fresh_snapshot(
+        self,
+        spec: ModelSpec,
+        contract: Mapping[str, Any],
+        *,
+        caller_identity: Mapping[str, Any] | None,
+        expected_relation_oid: Any,
+        deadline: float,
+    ) -> None:
+        if caller_identity is None:
+            raise ModelReadyDataError(
+                f"{spec.key}: MODEL_READY_CONTRACT_VERIFICATION_UNAVAILABLE; "
+                "fixed-snapshot verification requires a verified same-origin read-only source"
+            )
+        remaining = _remaining_timeout_ms(deadline)
+        if remaining <= 0:
+            raise _inventory_timeout_error(spec, self.inventory_timeout_ms)
+
+        from shared.infrastructure.persistence.postgresql import PostgreSQLConfigurationError
+
+        try:
+            with self._open_readonly_verification_client(
+                timeout_ms=remaining
+            ) as verify_client:
+                remaining = _remaining_timeout_ms(deadline)
+                if remaining <= 0:
+                    raise _inventory_timeout_error(spec, self.inventory_timeout_ms)
+                verify_client.query_one(
+                    "SELECT set_config('statement_timeout', ?, true), "
+                    "set_config('lock_timeout', ?, true)",
+                    (str(remaining), str(remaining)),
+                )
+                base = verify_client.query_one(
+                    "SELECT "
+                    "current_setting('transaction_isolation') AS transaction_isolation, "
+                    "current_setting('transaction_read_only') AS transaction_read_only, "
+                    "session_user::text AS session_user, "
+                    "current_user::text AS current_user"
+                )
+                if (
+                    base is None
+                    or base.get("transaction_isolation") != "read committed"
+                    or base.get("transaction_read_only") != "on"
+                    or base.get("session_user") != caller_identity.get("session_user")
+                ):
+                    raise ModelReadyDataError(
+                        f"{spec.key}: MODEL_READY_CONTRACT_VERIFICATION_ORIGIN_MISMATCH; "
+                        "verification session does not match caller isolation, read-only mode, "
+                        "or login role"
+                    )
+                if caller_identity.get("search_path") is not None:
+                    verify_client.query_one(
+                        "SELECT set_config('search_path', ?, true)",
+                        (caller_identity["search_path"],),
+                    )
+                if caller_identity.get("row_security") is not None:
+                    verify_client.query_one(
+                        "SELECT set_config('row_security', ?, true)",
+                        (caller_identity["row_security"],),
+                    )
+                caller_role = caller_identity.get("current_user")
+                if caller_role is not None and caller_role != base.get("current_user"):
+                    verify_client.query_one(
+                        "SELECT set_config('role', ?, true)",
+                        (caller_role,),
+                    )
+                if caller_identity.get("app_tenant_id") is not None:
+                    verify_client.query_one(
+                        "SELECT set_config('app.tenant_id', ?, true)",
+                        (caller_identity["app_tenant_id"],),
+                    )
+                verify_identity = _read_session_identity(verify_client)
+                if (
+                    verify_identity is None
+                    or verify_identity.get("transaction_isolation") != "read committed"
+                    or verify_identity.get("transaction_read_only") != "on"
+                    or any(
+                        verify_identity.get(key) != caller_identity.get(key)
+                        for key in _SESSION_IDENTITY_KEYS
+                    )
+                ):
+                    raise ModelReadyDataError(
+                        f"{spec.key}: MODEL_READY_CONTRACT_VERIFICATION_ORIGIN_MISMATCH; "
+                        "verification session origin, database, role, or tenant context differs "
+                        "from caller"
+                    )
+                if (
+                    verify_identity.get("registry_oid") is None
+                    or verify_identity.get("registry_oid") != caller_identity.get("registry_oid")
+                ):
+                    raise ModelReadyDataError(
+                        f"{spec.key}: MODEL_READY_CONTRACT_CHANGED; {spec.relation} registry "
+                        "relation identity changed since the caller's transaction snapshot"
+                    )
+                remaining = _remaining_timeout_ms(deadline)
+                if remaining <= 0:
+                    raise _inventory_timeout_error(spec, self.inventory_timeout_ms)
+                verify_client.query_one(
+                    "SELECT set_config('statement_timeout', ?, true), "
+                    "set_config('lock_timeout', ?, true)",
+                    (str(remaining), str(remaining)),
+                )
+                current = self._read_contract(spec, client=verify_client)
+        except ModelReadyDataError:
+            raise
+        except Exception as exc:
+            if _is_verification_timeout(exc):
+                raise _inventory_timeout_error(spec, self.inventory_timeout_ms) from None
+            if isinstance(exc, PostgreSQLConfigurationError) or (
+                type(exc).__name__ == "RuntimeError"
+                and "verification connection source is not configured" in str(exc)
+            ):
+                raise ModelReadyDataError(
+                    f"{spec.key}: MODEL_READY_CONTRACT_VERIFICATION_UNAVAILABLE; "
+                    "fixed-snapshot verification requires a verified same-origin read-only source"
+                ) from None
+            raise ModelReadyDataError(
+                f"{spec.key}: MODEL_READY_CONTRACT_VERIFICATION_FAILED; "
+                "same-origin read-only contract verification failed"
+            ) from None
+
+        _require_same_contract(
+            spec,
+            contract,
+            current,
+            expected_relation_oid=expected_relation_oid,
+        )
+
+    def _query_inventory_stats(
+        self,
+        spec: ModelSpec,
+        contract: Mapping[str, Any],
+        sql: str,
+        params: tuple[Any, ...],
+        *,
+        expected_relation_oid: Any = _UNSET,
+    ) -> dict[str, Any] | None:
+        """Count the view's rows, then confirm ``contract``, under one time limit."""
+
+        if _is_fixed_snapshot(contract):
+
+            def _count_and_capture_origin() -> tuple[
+                dict[str, Any] | None, dict[str, Any] | None
+            ]:
+                stats = self.client.query_one(sql, params)
+                caller_identity = _read_session_identity(self.client)
+                return stats, caller_identity
+
+            (stats, caller_identity), deadline = self._run_bounded_with_deadline(
+                spec, _count_and_capture_origin
+            )
+            self._verify_contract_in_fresh_snapshot(
+                spec,
+                contract,
+                caller_identity=caller_identity,
+                expected_relation_oid=expected_relation_oid,
+                deadline=deadline,
+            )
+            return stats
+
+        def _count_and_reread() -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+            stats = self.client.query_one(sql, params)
+            # Still limited: this can wait for the registry while the
+            # statistics statement's lock on the view is held.
+            current = self._read_contract(spec)
+            return stats, current
+
+        (stats, current), _ = self._run_bounded_with_deadline(spec, _count_and_reread)
+        _require_same_contract(
+            spec,
+            contract,
+            current,
+            expected_relation_oid=expected_relation_oid,
+        )
+        return stats
 
     def _set_statement_timeout(self, milliseconds: int) -> None:
         self.client.query_one(
@@ -687,6 +1026,7 @@ def _blocked_inventory(
     registry_exists: bool,
     reason: str,
     contract_version: str | None = None,
+    installer_sha256: str | None = None,
 ) -> ModelReadyInventory:
     return ModelReadyInventory(
         model_key=spec.key,
@@ -702,7 +1042,125 @@ def _blocked_inventory(
         labeled_row_count=0,
         temporal_min=None,
         temporal_max=None,
+        installer_sha256=installer_sha256,
     )
+
+
+def _is_fixed_snapshot(contract: Mapping[str, Any]) -> bool:
+    return str(contract.get("transaction_isolation") or "").lower() in {
+        "repeatable read",
+        "serializable",
+    }
+
+
+def _contract_fingerprint(row: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        key: value for key, value in row.items() if key not in _SESSION_METADATA_KEYS
+    }
+
+
+def _remaining_timeout_ms(deadline: float) -> int:
+    return int((deadline - time.monotonic()) * 1000)
+
+
+def _inventory_timeout_error(spec: ModelSpec, ceiling_ms: int) -> ModelReadyDataError:
+    return ModelReadyDataError(
+        f"{spec.key}: MODEL_READY_INVENTORY_TIMEOUT; the {spec.relation} inventory "
+        f"was cancelled (ceiling {ceiling_ms} ms) and no counts are known"
+    )
+
+
+def _is_verification_timeout(exc: BaseException) -> bool:
+    if isinstance(exc, TimeoutError):
+        return True
+    if _sqlstate(exc) in {_QUERY_CANCELED, _LOCK_NOT_AVAILABLE}:
+        return True
+    message = str(exc).lower()
+    return "timeout expired" in message or "timed out" in message
+
+
+def _read_session_identity(client: QueryClient) -> dict[str, Any] | None:
+    return client.query_one(
+        "SELECT "
+        "current_setting('transaction_isolation') AS transaction_isolation, "
+        "current_setting('transaction_read_only') AS transaction_read_only, "
+        "pg_catalog.pg_postmaster_start_time()::text AS postmaster_start_time, "
+        "CASE "
+        "WHEN pg_catalog.has_function_privilege('pg_catalog.pg_control_system()', 'EXECUTE') "
+        "THEN (SELECT system_identifier::text FROM pg_catalog.pg_control_system()) "
+        "ELSE NULL "
+        "END AS system_identifier, "
+        "pg_catalog.inet_server_addr()::text AS server_addr, "
+        "pg_catalog.inet_server_port()::text AS server_port, "
+        "current_database() AS database_name, "
+        "(SELECT oid::text FROM pg_catalog.pg_database WHERE datname = current_database()) "
+        "AS database_oid, "
+        "session_user::text AS session_user, "
+        "current_user::text AS current_user, "
+        "current_setting('row_security') AS row_security, "
+        "current_setting('app.tenant_id', true) AS app_tenant_id, "
+        "current_setting('search_path') AS search_path, "
+        "("
+        "SELECT cls.oid::text "
+        "FROM pg_catalog.pg_class AS cls "
+        "JOIN pg_catalog.pg_namespace AS ns ON ns.oid = cls.relnamespace "
+        "WHERE ns.nspname = 'model_ready' AND cls.relname = 'view_contracts'"
+        ") AS registry_oid"
+    )
+
+
+def _require_same_contract(
+    spec: ModelSpec,
+    contract: Mapping[str, Any],
+    current: Mapping[str, Any] | None,
+    *,
+    expected_relation_oid: Any = _UNSET,
+) -> None:
+    """Refuse what was read from the view unless ``contract`` still describes it.
+
+    A view and its registry row are replaced in one commit, so a view read that saw
+    a later installation is always followed by a different registry row (or tuple
+    version / relation OID / recursive view-tree fingerprint), or in a fixed snapshot
+    by a mismatch when rechecked in a fresh same-origin READ COMMITTED, READ ONLY
+    transaction.
+    """
+    relation_changed = (
+        expected_relation_oid is not _UNSET
+        and current is not None
+        and "relation_oid" in current
+        and current.get("relation_oid") != expected_relation_oid
+    )
+    if (
+        current is None
+        or _contract_fingerprint(current) != _contract_fingerprint(contract)
+        or relation_changed
+    ):
+        raise ModelReadyDataError(
+            f"{spec.key}: MODEL_READY_CONTRACT_CHANGED; {spec.relation} was reinstalled "
+            "or disabled during its inventory, or since the caller's transaction "
+            "snapshot, and no counts are known"
+        )
+
+
+def _sqlstate(exc: BaseException) -> str | None:
+    """Extract a PostgreSQL SQLSTATE from psycopg, psycopg2, or pg8000 exceptions."""
+    sqlstate = getattr(exc, "sqlstate", None) or getattr(exc, "pgcode", None)
+    if isinstance(sqlstate, str) and sqlstate:
+        return sqlstate
+    if exc.args:
+        first = exc.args[0]
+        if isinstance(first, Mapping):
+            code = first.get("C")
+            if isinstance(code, str) and code:
+                return code
+        if isinstance(first, BaseException) and first is not exc:
+            return _sqlstate(first)
+    return None
+
+
+def _installer_digest(contract: Mapping[str, Any]) -> str | None:
+    digest = str(contract.get("installer_sha256") or "")
+    return digest if re.fullmatch(r"[0-9a-f]{64}", digest) else None
 
 
 def _relation_parts(value: str) -> tuple[str, str]:
