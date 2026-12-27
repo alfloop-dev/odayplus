@@ -81,6 +81,32 @@ class WorkerSettlementPathTests(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls._tmp.cleanup()
 
+    def setUp(self) -> None:
+        # No host config or runtime files: even the legacy settlement cases
+        # must be safe to run inside a supervisor-launched worktree.
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.config = json.loads((THIS_DIR / "config.example.json").read_text(encoding="utf-8"))
+        self.config["paths"] = {
+            key: str(root / Path(str(value)).name) for key, value in self.config["paths"].items()
+        }
+        self.config["paths"]["evidence_dir"] = str(root / "evidence")
+        for target, value in (
+            ("load_provider_report", {}),
+            ("load_approval_state", {"pending": [], "history": []}),
+            ("load_event_queue", []),
+            ("worker_writers_are_alive", False),
+            ("terminate_worker_pid", None),
+        ):
+            patcher = mock.patch.object(supervisor, target, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        for name in ("_STATE_PATH", "_LEGACY_STATE_PATH"):
+            patcher = mock.patch.object(supervisor.model_rotation, name, root / "model-cooldown.json")
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
     def _log(self, name: str, text: str) -> str:
         path = self.logs / f"{name}.log"
         path.write_text(text, encoding="utf-8")
@@ -134,7 +160,7 @@ class WorkerSettlementPathTests(unittest.TestCase):
                 "provider_guardrails": {"dispatch_pauses": {}, "task_failure_streaks": {}},
             }
         boards = itertools.chain([status_doc], itertools.repeat(later_status_doc or status_doc))
-        config = supervisor.load_config(".orchestrator/config.json")
+        config = self.config
         activity_log = mock.patch.object(supervisor, "write_activity_log")
         patches = [
             mock.patch.object(supervisor, "load_status", side_effect=lambda *_a, **_kw: next(boards)),
@@ -295,7 +321,7 @@ class WorkerSettlementPathTests(unittest.TestCase):
             "queue": {"events": {"evt-1": {"status": "started"}}},
             "provider_guardrails": {"dispatch_pauses": {}, "task_failure_streaks": {}},
         }
-        config = supervisor.load_config(".orchestrator/config.json")
+        config = self.config
         with (
             mock.patch.object(supervisor, "load_status", return_value=blocked),
             mock.patch.object(supervisor, "write_activity_log"),
@@ -854,6 +880,10 @@ class ZeroExitProviderQuotaSettlementTests(unittest.TestCase):
             key: str(root / Path(str(value)).name) for key, value in (self.config.get("paths") or {}).items()
         }
         self.config.setdefault("provider_guardrails", {})["generic_exit_reassign_after"] = 2
+        for name in ("_STATE_PATH", "_LEGACY_STATE_PATH"):
+            patcher = mock.patch.object(supervisor.model_rotation, name, root / "antigravity_model_cooldown.json")
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     @staticmethod
     def _task(*, status: str = "in_progress", next_step: str = "Implement packet") -> dict[str, Any]:
@@ -961,15 +991,31 @@ class ZeroExitProviderQuotaSettlementTests(unittest.TestCase):
         self.assertEqual(pool["last_worker_run_id"], run_id)
         self.assertEqual(pool["next_probe_at"], pause["blocked_until"])
 
-    def _boot(self, state: dict[str, Any], task: dict[str, Any]) -> bool:
+    def _boot(self, state: dict[str, Any], task: dict[str, Any], *, current_head: str = "a" * 40) -> bool:
         with (
             mock.patch.object(supervisor, "load_status", return_value={"tasks": [task]}),
             mock.patch.object(supervisor, "load_event_queue", return_value=[]),
             mock.patch.object(supervisor, "pid_is_alive", return_value=False),
-            mock.patch.object(supervisor, "resolve_task_progress_head", return_value="a" * 40),
+            mock.patch.object(supervisor, "resolve_task_progress_head", return_value=current_head),
             mock.patch.object(supervisor, "write_activity_log"),
         ):
             return supervisor.reconcile_runtime_on_boot(self.config, state)
+
+    def _cold_boot(self, state: dict[str, Any], task: dict[str, Any], *, current_head: str = "a" * 40) -> bool:
+        """Use a fresh lifecycle module, never helpers left by an earlier poll."""
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("_cold_worker_lifecycle", THIS_DIR / "worker_lifecycle.py")
+        fresh = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fresh)
+        self.assertFalse(hasattr(fresh, "worker_dispatch_task_snapshot"))
+        with mock.patch.object(supervisor, "worker_lifecycle", fresh):
+            return self._boot(state, task, current_head=current_head)
+
+    def _settle(self, path: str, state: dict[str, Any], task: dict[str, Any], *, head: str = "a" * 40) -> bool:
+        if path == "boot":
+            return self._run_quota_path(lambda: self._cold_boot(state, task, current_head=head))
+        return self._run_quota_path(lambda: self._poll(state, task, current_head=head))
 
     def test_poll_zero_exit_pi_usage_limit_is_quota_not_no_progress(self) -> None:
         """pi prints its usage limit and exits 0; that is a quota failure."""
@@ -1064,10 +1110,6 @@ class ZeroExitProviderQuotaSettlementTests(unittest.TestCase):
         `worker_status` is what the last poll called it: `stalled` when it had
         gone quiet before it exited, which settles in its own branch.
         """
-        cooldowns = Path(self.tmp.name) / "antigravity_model_cooldown.json"
-        patcher = mock.patch.object(supervisor.model_rotation, "_STATE_PATH", cooldowns)
-        patcher.start()
-        self.addCleanup(patcher.stop)
         task = {
             **self._task(status="review_approved", next_step="PR merged"),
             "owner": provider.capitalize(),
@@ -1091,7 +1133,9 @@ class ZeroExitProviderQuotaSettlementTests(unittest.TestCase):
         }
         return task, worker, state
 
-    def _assert_finalize_banner_pauses(self, provider: str, *, worker_status: str = "running") -> None:
+    def _assert_finalize_banner_pauses(
+        self, provider: str, *, worker_status: str = "running", path: str = "poll"
+    ) -> None:
         banner = self.FINALIZE_QUOTA_BANNERS[provider]
         task, worker, state = self._finalize_run(provider, banner + "\n", worker_status=worker_status)
         if provider == "antigravity":
@@ -1106,9 +1150,15 @@ class ZeroExitProviderQuotaSettlementTests(unittest.TestCase):
             "preserve_dead_worker_worktree",
             side_effect=lambda _config, _state, dead, **_kwargs: preserved_while.append(dead["status"]),
         ):
-            self._run_quota_path(lambda: self._poll(state, task, current_head="a" * 40))
+            self.assertTrue(self._settle(path, state, task))
+            stable_keys = ("workers", "queue", "provider_guardrails", "account_pool_runtime")
+            settled = {key: copy.deepcopy(state.get(key)) for key in stable_keys}
+            # A later tick/restart must not preserve or account for this exit twice.
+            self._settle(path, state, task)
+            self.assertEqual({key: state.get(key) for key in stable_keys}, settled)
 
         self.assertEqual(worker["status"], "failed", "a quota banner was settled as a normal finalize")
+        self.assertIsNone(worker.get("progress_outcome"))
         # Uncommitted work is backed up once, before the run is settled.
         self.assertEqual(preserved_while, [worker_status])
         self.assertNotEqual(worker["last_error"], supervisor.NO_PROGRESS_WORKER_EXIT_REASON)
@@ -1144,32 +1194,103 @@ class ZeroExitProviderQuotaSettlementTests(unittest.TestCase):
     def test_poll_stalled_finalize_antigravity_quota_banner_pauses_provider(self) -> None:
         self._assert_finalize_banner_pauses("antigravity", worker_status="stalled")
 
-    def test_poll_finalize_antigravity_quota_banner_cools_only_the_spent_model_quota(self) -> None:
+    def _assert_only_spent_model_cools(self, path: str) -> None:
         """With its other model quota still open, agy rotates as for any quota failure."""
-        task, worker, state = self._finalize_run(
-            "antigravity", self.FINALIZE_QUOTA_BANNERS["antigravity"] + "\n"
-        )
-        worker["antigravity_model_pool"] = "gemini"
+        for worker_status in ("running", "stalled"):
+            with self.subTest(worker=worker_status):
+                (Path(self.tmp.name) / "antigravity_model_cooldown.json").unlink(missing_ok=True)
+                task, worker, state = self._finalize_run(
+                    "antigravity", self.FINALIZE_QUOTA_BANNERS["antigravity"] + "\n", worker_status=worker_status
+                )
+                worker["antigravity_model_pool"] = "gemini"
+                self._settle(path, state, task)
 
-        self._run_quota_path(lambda: self._poll(state, task, current_head="a" * 40))
+                self.assertEqual(worker["status"], "failed")
+                self.assertFalse(state["provider_guardrails"].get("dispatch_pauses"))
+                [cooldown] = supervisor.model_rotation.status("antigravity").values()
+                self.assertGreater(
+                    datetime.fromisoformat(cooldown["gemini_until"]), datetime.now(UTC) + timedelta(hours=2)
+                )
+                self.assertIsNone(cooldown.get("claude_until"))
 
-        self.assertEqual(worker["status"], "failed")
-        self.assertFalse(state["provider_guardrails"].get("dispatch_pauses"))
-        [cooldown] = supervisor.model_rotation.status("antigravity").values()
-        self.assertGreater(
-            datetime.fromisoformat(cooldown["gemini_until"]), datetime.now(UTC) + timedelta(hours=2)
-        )
-        self.assertIsNone(cooldown.get("claude_until"))
+    def test_poll_finalize_antigravity_quota_banner_cools_only_the_spent_model_quota(self) -> None:
+        self._assert_only_spent_model_cools("poll")
+
+    def test_boot_finalize_antigravity_quota_banner_cools_only_the_spent_model_quota(self) -> None:
+        self._assert_only_spent_model_cools("boot")
 
     def _assert_finalize_settles_normally(
-        self, task: dict[str, Any], worker: dict[str, Any], state: dict[str, Any], *, head: str = "a" * 40
+        self,
+        task: dict[str, Any],
+        worker: dict[str, Any],
+        state: dict[str, Any],
+        *,
+        head: str = "a" * 40,
+        path: str = "poll",
     ) -> None:
-        self._run_quota_path(lambda: self._poll(state, task, current_head=head))
+        self._settle(path, state, task, head=head)
         self.assertEqual(worker["status"], "completed")
         self.assertEqual(worker["progress_outcome"], "lifecycle_complete")
         self.assertEqual(state["queue"]["events"][worker["queue_event_id"]]["status"], "completed")
         self.assertFalse(state["provider_guardrails"].get("dispatch_pauses"))
         self.assertFalse(state.get("account_pool_runtime"))
+
+    def test_boot_finalize_quota_banner_pauses_like_the_poll(self) -> None:
+        """Boot-only matrix, also runnable in a process before any poll.
+
+        The six poll cases above use exactly the same outcome assertions.
+        """
+        for provider, worker_status in itertools.product(self.FINALIZE_QUOTA_BANNERS, ("running", "stalled")):
+            with self.subTest(provider=provider, worker=worker_status):
+                (Path(self.tmp.name) / "antigravity_model_cooldown.json").unlink(missing_ok=True)
+                self._assert_finalize_banner_pauses(provider, worker_status=worker_status, path="boot")
+
+    def test_boot_run_that_advanced_its_card_completes_despite_a_banner(self) -> None:
+        cases = (
+            ("review", "review_approved", "a" * 40),
+            ("in_progress", "review_approved", "a" * 40),
+            ("in_progress", "done", "a" * 40),
+            ("review_approved", "done", "a" * 40),
+            ("review_approved", "review_approved", "b" * 40),
+        )
+        for (provider, banner), worker_status, (dispatched, current, head) in itertools.product(
+            self.FINALIZE_QUOTA_BANNERS.items(), ("running", "stalled"), cases
+        ):
+            with self.subTest(
+                provider=provider, worker=worker_status, dispatched=dispatched, current=current, head=head[0]
+            ):
+                task, worker, state = self._finalize_run(
+                    provider, banner + "\n", dispatched_status=dispatched, worker_status=worker_status
+                )
+                task["status"] = current
+                self._assert_finalize_settles_normally(task, worker, state, head=head, path="boot")
+
+    def test_boot_finalize_without_its_own_banner_never_pauses(self) -> None:
+        logs = {
+            "no banner": "PR is still open; card left at review_approved.\n",
+            "generic wording": "Error: quota exceeded in fixture output\nfinished\n",
+            "generic prose": "The note says the usage limit has been reached and 429 rate limit was seen.\n",
+            "quoted banner": "AssertionError: expected You've hit your session limit banner to be hidden\n",
+            "quoted full banner": "",
+        }
+        for provider, worker_status, (name, log_text) in itertools.product(
+            self.FINALIZE_QUOTA_BANNERS, ("running", "stalled"), logs.items()
+        ):
+            with self.subTest(provider=provider, worker=worker_status, log=name):
+                if name == "quoted full banner":
+                    log_text = f"AssertionError: expected {self.FINALIZE_QUOTA_BANNERS[provider]} banner to be hidden\n"
+                self._assert_finalize_settles_normally(
+                    *self._finalize_run(provider, log_text, worker_status=worker_status), path="boot"
+                )
+
+    def test_boot_finalize_without_a_dispatch_snapshot_settles_normally(self) -> None:
+        for provider, worker_status in itertools.product(self.FINALIZE_QUOTA_BANNERS, ("running", "stalled")):
+            with self.subTest(provider=provider, worker=worker_status):
+                task, worker, state = self._finalize_run(
+                    provider, self.FINALIZE_QUOTA_BANNERS[provider] + "\n", worker_status=worker_status
+                )
+                del worker["request_snapshot"]["metadata"]["task"]
+                self._assert_finalize_settles_normally(task, worker, state, path="boot")
 
     def test_poll_run_that_advanced_its_card_completes_despite_a_banner(self) -> None:
         cases = (
@@ -1198,20 +1319,27 @@ class ZeroExitProviderQuotaSettlementTests(unittest.TestCase):
             "generic wording": "Error: quota exceeded in fixture output\nfinished\n",
             "generic prose": "The note says the usage limit has been reached and 429 rate limit was seen.\n",
             "quoted banner": "AssertionError: expected You've hit your session limit banner to be hidden\n",
+            "quoted full banner": "",
         }
         for provider, worker_status, (name, log_text) in itertools.product(
             self.FINALIZE_QUOTA_BANNERS, ("running", "stalled"), logs.items()
         ):
             with self.subTest(provider=provider, worker=worker_status, log=name):
+                if name == "quoted full banner":
+                    log_text = f"AssertionError: expected {self.FINALIZE_QUOTA_BANNERS[provider]} banner to be hidden\n"
                 self._assert_finalize_settles_normally(
                     *self._finalize_run(provider, log_text, worker_status=worker_status)
                 )
 
     def test_poll_finalize_without_a_dispatch_snapshot_settles_normally(self) -> None:
         """No snapshot means no proof that the run left its card unchanged."""
-        task, worker, state = self._finalize_run("pi", self.FINALIZE_QUOTA_BANNERS["pi"] + "\n")
-        del worker["request_snapshot"]["metadata"]["task"]
-        self._assert_finalize_settles_normally(task, worker, state)
+        for provider, worker_status in itertools.product(self.FINALIZE_QUOTA_BANNERS, ("running", "stalled")):
+            with self.subTest(provider=provider, worker=worker_status):
+                task, worker, state = self._finalize_run(
+                    provider, self.FINALIZE_QUOTA_BANNERS[provider] + "\n", worker_status=worker_status
+                )
+                del worker["request_snapshot"]["metadata"]["task"]
+                self._assert_finalize_settles_normally(task, worker, state)
 
     def test_boot_reconciliation_zero_exit_pi_usage_limit_is_quota_not_no_progress(self) -> None:
         task = self._task()

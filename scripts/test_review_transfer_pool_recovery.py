@@ -62,6 +62,7 @@ try:
     import ai_status
     import dispatch_engine
     import dispatch_policy
+    import multi_repo_registry
     import runtime_state
     import status_transition
     import supervisor
@@ -262,7 +263,13 @@ class ReviewTransferPoolRecoveryTests(unittest.TestCase):
             mock.patch.object(ai_status, "iso_now", return_value="2026-12-17T15:00:00Z"),
             mock.patch.object(ai_status, "task_repository_id", return_value="pantheon"),
             mock.patch.object(ai_status, "repository_local_path", return_value=self.repo),
-            mock.patch.object(dispatch_policy, "repository_local_path", return_value=self.repo),
+            mock.patch.object(
+                dispatch_policy,
+                "resolve_task_repository",
+                return_value=multi_repo_registry.RepositoryBinding(
+                    "pantheon", "alfloop-dev/odayplus", self.repo, "registry", default_branch="dev"
+                ),
+            ),
             mock.patch.object(ai_status, "delivery_merge_target_branch", return_value="dev"),
             mock.patch.object(ai_status, "run_gh_json_command", side_effect=gh_json_stub),
             mock.patch.object(

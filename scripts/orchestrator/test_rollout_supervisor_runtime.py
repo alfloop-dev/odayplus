@@ -27,6 +27,10 @@ import supervisor_watchdog_install
 SHA = "1" * 40
 # Only how long a process that is being waited for may take on a loaded host; nothing waits it out.
 PATIENCE_SECONDS = 90.0
+# The limits operators get; the harness replaces the first with its own patience.
+USUAL_DEADLINE = rollout.LOADED_RUNTIME_PROOF_TIMEOUT_SECONDS
+FINAL_DEADLINE = rollout.FIRST_LOOP_TIMEOUT_SECONDS
+STALL = rollout.FIRST_LOOP_STALL_SECONDS
 # The rollout must not depend on how busy the host running this test is.
 ANY_HOST = {
     "min_disk_free_gb": 0.0,
@@ -103,10 +107,11 @@ def rollout_args(source: Path, parent: Path, link: Path, status_root: Path) -> l
 # Stands in for the real supervisor's startup contract only: the singleton lock,
 # the selection it was started for (common.py is real; test_supervisor.py holds
 # main() to the same order), the pid file and what one completed loop stamps
-# into the runtime state.  The
+# into the runtime state.  With ``orders`` its first loop goes on until the test
+# ends it, and it carries out what it reads from that file meanwhile.  The
 # watchdog, its budget state and the process identity checks around it are real.
 FAKE_SUPERVISOR = """\
-import fcntl, hashlib, json, os, pathlib, sys, time
+import fcntl, hashlib, json, os, pathlib, subprocess, sys, time
 
 behaviour = json.loads(pathlib.Path(".orchestrator/fake-supervisor.json").read_text())
 if behaviour.get("exit_at_once"):
@@ -128,18 +133,45 @@ if behaviour.get("starts"):
         handle.write(os.getcwd() + "\\n")
 now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 state_file = orchestrator / "state.json"
-state = json.loads(state_file.read_text()) if state_file.exists() else {}
-state["supervisor"] = {
+orders = behaviour.get("orders") and pathlib.Path(behaviour["orders"])
+record = {
     "pid": os.getpid(),
     "lifecycle": behaviour.get("lifecycle", "running"),
+    "started_at": now,
     "last_heartbeat_at": now,
-    "last_successful_loop_at": now,
+    "last_loop_started_at": now,
+    "last_loop_finished_at": None if orders else now,
+    "last_loop_error": None,
+    "last_successful_loop_at": None if orders else now,
     "loaded_code_sha": behaviour["sha"],
     "loaded_config_digest": hashlib.sha256(pathlib.Path(os.environ["ORCH_CONFIG_PATH"]).read_bytes()).hexdigest()[:16],
 }
-scratch = state_file.with_name(f".state-{os.getpid()}")
-scratch.write_text(json.dumps(state))
-os.replace(scratch, state_file)
+def save():
+    state = json.loads(state_file.read_text()) if state_file.exists() else {}
+    state["supervisor"] = record
+    scratch = state_file.with_name(f".state-{os.getpid()}")
+    scratch.write_text(json.dumps(state))
+    os.replace(scratch, state_file)
+save()
+while orders:
+    time.sleep(0.005)
+    if orders.exists():
+        order = json.loads(orders.read_text())
+        if order.get("command"):
+            subprocess.run(["true"], check=True)
+        if order.get("flock"):
+            fcntl.flock(lock, order["flock"])
+        if order.get("fork"):
+            child = os.fork()
+            if not child:
+                time.sleep(600)
+                os._exit(0)
+        if order.get("reap"):
+            os.kill(child, 9)
+            os.waitpid(child, 0)
+        record.update(order.get("record", {}))
+        save()
+        orders.unlink()
 time.sleep(600)
 """
 
@@ -2505,6 +2537,431 @@ class ConcurrentSelectionRolloutTests(SwitchOrderHarness):
             self.assertEqual(self.roll_out("--dry-run"), 0)
             with self.assertRaisesRegex(SystemExit, "another rollout"):
                 self.roll_out()
+
+
+class SlowFirstLoopTests(SwitchOrderHarness):
+    """The proof on a clock the test moves; supervisors, watchdog, lock and finished commands are real."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.write_config(max_restarts_per_window=100, max_restarts_per_hour=100)
+        self.waited: dict[Path, float] = {}
+        self.spawn_supervisor(self.previous)
+
+    def orders(self, runtime: Path) -> Path:
+        return self.root / f"orders-{runtime.name}"
+
+    def order(self, runtime: Path, **order: object) -> None:
+        """Have the supervisor of ``runtime`` do something, and return once it has."""
+        orders = self.orders(runtime)
+        draft = orders.with_suffix(".draft")
+        draft.write_text(json.dumps(order))
+        os.replace(draft, orders)
+        deadline = time.monotonic() + PATIENCE_SECONDS
+        while orders.exists():
+            self.assertLess(time.monotonic(), deadline, "order not carried out")
+            time.sleep(0.005)
+
+    def finish(self, runtime: Path) -> None:
+        now = rollout.common.utc_now()
+        self.order(runtime, record={"last_loop_finished_at": now, "last_successful_loop_at": now})
+
+    def commands(self, runtime: Path, *, first: int = 30, last: int) -> list[tuple[int, Callable[[], None]]]:
+        return [(at, partial(self.order, runtime, command=True)) for at in range(first, last + 1, 60)]
+
+    def roll_out_slowly(
+        self, plans: dict[Path, list[tuple[int, Callable[[], None]]]], **behaviour: object,
+    ) -> str | None:
+        """Roll out while the first loop of every runtime in ``plans`` goes on for as long as its plan says.
+
+        A plan names what happens at which second of the wait. Returns why the
+        rollout failed; ``self.waited`` tells how long each proof took.
+        """
+        for runtime in plans:
+            self.install_runtime(
+                runtime, starts=str(self.starts), orders=str(self.orders(runtime)),
+                **(behaviour if runtime == self.target else {}),
+            )
+        real_wait = rollout.wait_for_loaded_runtime
+
+        def wait(context: object, runtime: Path, *args: object) -> str | None:
+            if runtime not in plans:
+                return real_wait(context, runtime, *args)
+            self.wait_until_recorded(runtime)
+            plan = sorted(plans[runtime], key=lambda step: step[0])
+            # Nothing changes between these, so the clock may skip some of the polls there.
+            marks = sorted({
+                *(step[0] for step in plan), *(at + later for at in (USUAL_DEADLINE, FINAL_DEADLINE) for later in (-1, 0, 1)),
+            })
+            began, elapsed = datetime.now(UTC), 0.0
+
+            def sleep(seconds: float) -> None:
+                nonlocal elapsed
+                following = min((mark for mark in marks if mark > elapsed), default=elapsed)
+                elapsed = max(elapsed + seconds, min(elapsed + 60, following))
+                while plan and plan[0][0] <= elapsed:
+                    plan.pop(0)[1]()
+
+            with mock.patch.object(rollout, "time", SimpleNamespace(monotonic=lambda: 5000.0 + elapsed, sleep=sleep)), \
+                 mock.patch.object(
+                     rollout, "datetime", SimpleNamespace(now=lambda zone: began + timedelta(seconds=elapsed)),
+                 ), \
+                 mock.patch.object(rollout, "LOADED_RUNTIME_PROOF_TIMEOUT_SECONDS", USUAL_DEADLINE), \
+                 mock.patch.object(rollout, "LOADED_RUNTIME_PROOF_POLL_SECONDS", 1.0):
+                result = real_wait(context, runtime, *args)
+            self.waited[runtime] = elapsed
+            return result
+
+        with mock.patch.object(rollout, "wait_for_loaded_runtime", wait):
+            try:
+                self.assertEqual(self.roll_out(), 0)
+            except SystemExit as exc:
+                return str(exc)
+        return None
+
+    def wait_until_recorded(self, runtime: Path) -> int:
+        deadline = time.monotonic() + PATIENCE_SECONDS
+        while True:
+            pid = json.loads(self.state_file.read_text()).get("supervisor", {}).get("pid")
+            if rollout.common.iter_supervisor_pids(runtime) == [pid]:
+                return pid
+            self.assertLess(time.monotonic(), deadline, "supervisor has not recorded itself")
+            time.sleep(0.02)
+
+    def replace_supervisor(self) -> None:
+        """The supervisor dies, and the next scheduled run starts the selected version again."""
+        (pid,) = rollout.common.iter_supervisor_pids(self.target)
+        os.kill(pid, signal.SIGKILL)
+        deadline = time.monotonic() + PATIENCE_SECONDS
+        while rollout.common.iter_supervisor_pids(self.target):
+            self.assertLess(time.monotonic(), deadline, "supervisor did not die")
+            time.sleep(0.02)
+        self.assertNotIn(self.fire_watchdog()["new_pid"], (None, pid))
+        self.wait_until_recorded(self.target)
+
+    def spawn_rival(self) -> None:
+        """Another process that is a supervisor of the target by all that can be seen, and no child of the first."""
+        self.spawned.append(subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(600)", "./supervisor.py"], cwd=self.target,
+        ))
+        deadline = time.monotonic() + PATIENCE_SECONDS
+        while self.spawned[-1].pid not in rollout.common.iter_supervisor_pids(self.target):
+            self.assertLess(time.monotonic(), deadline, "second supervisor did not start")
+            time.sleep(0.02)
+
+    def start_over(self) -> None:
+        self.stop_everything()
+        self.stdout = io.StringIO()
+        self.waited.clear()
+        for runtime in (self.previous, self.target):
+            self.orders(runtime).unlink(missing_ok=True)
+        self.install_runtime(self.previous, starts=str(self.starts))
+        replace_link(self.link, self.previous)
+        self.launcher.write_text("old writer\n")
+        self.write_attempts()
+        self.spawn_supervisor(self.previous)
+
+    def assert_served_by_target(self, seconds: float) -> None:
+        self.assertEqual(self.waited[self.target], seconds)
+        (pid,) = rollout.common.iter_supervisor_pids(self.target)
+        self.assertIn(f"supervisor_proven pid={pid} runtime={self.target}", self.stdout.getvalue())
+        self.assertIn("rollout complete", self.stdout.getvalue())
+        self.assertEqual((self.link.resolve(), self.charged()), (self.target, [pid]))
+
+    def assert_rolled_back(self, message: str | None, expected: str) -> None:
+        self.assertRegex(str(message), expected)
+        self.assertIn("restored previous runtime and status launcher; previous supervisor verified", str(message))
+        self.assertNotIn("rollout complete", self.stdout.getvalue())
+        self.assertNotIn(f"runtime={self.target} ", self.stdout.getvalue().partition("supervisor_proven")[2])
+        self.assertEqual((self.link.resolve(), self.launcher.read_text()), (self.previous, "old writer\n"))
+        self.assertEqual(rollout.common.iter_supervisor_pids(self.target), [])
+        self.assertEqual(len(rollout.common.iter_supervisor_pids(self.previous)), 1)
+
+    def test_first_loop_is_proven_whenever_it_is_done(self) -> None:
+        for seconds in (299, 300, 301, 380, int(FINAL_DEADLINE) - 1):
+            with self.subTest(seconds):
+                self.start_over()
+                plan = [*self.commands(self.target, last=seconds - 1), (seconds, partial(self.finish, self.target))]
+                self.assertIsNone(self.roll_out_slowly({self.target: plan}))
+                self.assert_served_by_target(seconds)
+
+    def test_first_loop_without_progress_gets_no_longer(self) -> None:
+        for case, last_command, waited in (
+            ("none at all", None, USUAL_DEADLINE),
+            ("stopped long ago", 30, USUAL_DEADLINE),
+            ("stopped lately", 270, 270 + STALL),
+        ):
+            with self.subTest(case):
+                self.start_over()
+                plan = self.commands(self.target, last=last_command) if last_command else []
+                # A clock mark only: that second is polled, and nothing happens in it.
+                plan.append((int(waited), lambda: None))
+                message = self.roll_out_slowly({self.target: plan})
+                self.assert_rolled_back(message, "has not completed a loop: lifecycle=running; its first loop shows no progress")
+                self.assertEqual(self.waited[self.target], waited)
+
+    def test_first_loop_that_goes_on_forever_ends_at_the_final_deadline(self) -> None:
+        self.assertLess(FINAL_DEADLINE, rollout.supervisor_watchdog.watchdog_settings({})["heartbeat_stale_seconds"])
+        message = self.roll_out_slowly({self.target: self.commands(self.target, last=2000)})
+        self.assert_rolled_back(message, "timed out: supervisor .* has not completed a loop: lifecycle=running after 840s")
+        self.assertEqual(self.waited[self.target], FINAL_DEADLINE)
+
+    def recover(self) -> None:
+        """All is as it should be again, and the first loop is done."""
+        now = rollout.common.utc_now()
+        self.order(self.target, flock=fcntl.LOCK_EX | fcntl.LOCK_NB, record={
+            "loaded_code_sha": SHA, "loaded_config_digest": rollout.config_digest(self.config_file),
+            "lifecycle": "running", "last_heartbeat_at": now, "last_loop_error": None,
+            "last_loop_finished_at": now, "last_successful_loop_at": now,
+        })
+
+    def assert_ends_the_longer_wait(self, *cases: tuple[str, int, Callable[[], object] | dict[str, object], str]) -> None:
+        """Once the usual deadline has passed, what is over a second later counts all the same."""
+        for case, at, change, expected in cases:
+            with self.subTest(case, at=at):
+                self.start_over()
+                happens = partial(self.order, self.target, **change) if isinstance(change, dict) else change
+                plan = [*self.commands(self.target, last=2000), (at, happens)]
+                if at >= USUAL_DEADLINE:
+                    plan.append((at + 1, self.recover))
+                self.assert_rolled_back(self.roll_out_slowly({self.target: plan}), expected)
+                self.assertEqual(self.waited[self.target], max(at, USUAL_DEADLINE))
+
+    def test_lost_identity_ends_the_longer_wait(self) -> None:
+        self.assert_ends_the_longer_wait(
+            ("code", 320, {"record": {"loaded_code_sha": "2" * 40}}, "loaded code"),
+            ("code", 290, {"record": {"loaded_code_sha": "2" * 40}}, "loaded code"),
+            ("config", 320, {"record": {"loaded_config_digest": "0" * 16}}, "loaded config"),
+            ("lock", 300, {"flock": fcntl.LOCK_UN}, "lock_held=False"),
+            ("lock", 320, {"flock": fcntl.LOCK_UN}, "lock_held=False"),
+            ("second supervisor", 320, self.spawn_rival, "expected only supervisor"),
+        )
+
+    def test_first_loop_that_failed_or_went_quiet_ends_the_longer_wait(self) -> None:
+        long_ago = rollout.supervisor_watchdog.isoformat_utc(datetime.now(UTC) - timedelta(seconds=1000))
+        failed = {"last_loop_error": "RuntimeError: injected", "last_loop_finished_at": long_ago}
+        self.assert_ends_the_longer_wait(
+            ("heartbeat", 300, {"record": {"last_heartbeat_at": long_ago}}, "stale_heartbeat"),
+            ("heartbeat", 320, {"record": {"last_heartbeat_at": long_ago}}, "stale_heartbeat"),
+            ("failed", 320, {"record": {**failed, "lifecycle": "degraded"}}, "last_loop_error=RuntimeError: injected"),
+            ("next loop after it", 290, {"record": failed}, "last_loop_error=RuntimeError: injected"),
+            ("stopping", 320, {"record": {"lifecycle": "stopping"}}, "lifecycle=stopping"),
+        )
+
+    def test_unreadable_state_ends_the_longer_wait(self) -> None:
+        real_load = rollout.supervisor_watchdog.load_runtime_state_file
+        unreadable: list[str] = []
+
+        def load(config: dict[str, object]) -> tuple[dict[str, object], str | None]:
+            return ({}, unreadable.pop()) if unreadable else real_load(config)
+
+        with mock.patch.object(rollout.supervisor_watchdog, "load_runtime_state_file", load):
+            self.assert_ends_the_longer_wait(
+                ("state", 320, lambda: unreadable.append("OSError: injected"), "runtime state unreadable: OSError: injected"),
+            )
+
+    def test_failure_that_comes_and_goes_does_not_reach_the_final_deadline(self) -> None:
+        plan = self.commands(self.target, last=2000)
+        for at in range(296, 330, 2):
+            plan += [
+                (at, partial(self.order, self.target, flock=fcntl.LOCK_UN)),
+                (at + 1, partial(self.order, self.target, flock=fcntl.LOCK_EX | fcntl.LOCK_NB)),
+            ]
+        self.assert_rolled_back(self.roll_out_slowly({self.target: plan}), "lock_held=False")
+        self.assertEqual(self.waited[self.target], USUAL_DEADLINE)
+
+    def test_shorter_heartbeat_limit_ends_the_longer_wait_first(self) -> None:
+        self.write_config(max_restarts_per_window=100, max_restarts_per_hour=100, heartbeat_stale_seconds=400)
+        self.start_over()
+        plan = [*self.commands(self.target, last=2000), *((at, lambda: None) for at in range(395, 410))]
+        self.assert_rolled_back(self.roll_out_slowly({self.target: plan}), "stale_heartbeat")
+        # The heartbeat is as old as the supervisor, which started a little before the wait.
+        self.assertTrue(395 <= self.waited[self.target] <= 402, self.waited)
+
+    def test_supervisor_that_is_only_starting_gets_no_longer(self) -> None:
+        starting = {"lifecycle": "starting", "last_loop_started_at": None}
+        plan = [(1, partial(self.order, self.target, record=starting)), *self.commands(self.target, last=2000)]
+        self.assert_rolled_back(self.roll_out_slowly({self.target: plan}), "timed out: .*lifecycle=starting")
+        self.assertEqual(self.waited[self.target], USUAL_DEADLINE)
+
+    def test_commands_from_before_the_first_loop_are_no_progress_of_it(self) -> None:
+        starting = {"lifecycle": "starting", "last_loop_started_at": None}
+        looping = {"lifecycle": "running", "last_loop_started_at": rollout.common.utc_now()}
+        plan = [
+            (1, partial(self.order, self.target, record=starting)),
+            (150, partial(self.order, self.target, command=True)),
+            (290, partial(self.order, self.target, command=True, record=looping)),
+        ]
+        self.assert_rolled_back(self.roll_out_slowly({self.target: plan}), "its first loop shows no progress")
+        self.assertEqual(self.waited[self.target], USUAL_DEADLINE)
+
+    def test_progress_that_cannot_be_read_is_none(self) -> None:
+        real_mark = rollout.finished_commands_mark
+        hidden: set[str] = set()
+        for case, unread, last_command, waited, expected in (
+            ("never", (0, 2000), 2000, USUAL_DEADLINE, "progress of its first loop cannot be read"),
+            ("no longer", (250, 2000), 2000, USUAL_DEADLINE, "progress of its first loop cannot be read"),
+            ("no longer, late", (320, 2000), 2000, 320, "progress of its first loop cannot be read"),
+            ("for a while, none since", (250, 260), 210, USUAL_DEADLINE, "its first loop shows no progress"),
+            ("for a while, more since", (200, 260), 379, 380, None),
+        ):
+            with self.subTest(case):
+                self.start_over()
+                hidden.clear()
+                if not unread[0]:
+                    hidden.add("yes")
+                plan = [
+                    *self.commands(self.target, last=last_command), (unread[0], partial(hidden.add, "yes")),
+                    (unread[1], hidden.clear), (380, partial(self.finish, self.target)),
+                ]
+                with mock.patch.object(rollout, "finished_commands_mark", lambda pid: None if hidden else real_mark(pid)):
+                    message = self.roll_out_slowly({self.target: plan})
+                if expected:
+                    self.assert_rolled_back(message, expected)
+                    self.assertEqual(self.waited[self.target], waited)
+                else:
+                    self.assertIsNone(message)
+                    self.assert_served_by_target(waited)
+
+    def test_command_being_started_does_not_end_the_longer_wait(self) -> None:
+        """Until it executes its program it carries the command line of its supervisor."""
+        plan = [
+            *self.commands(self.target, last=379), (320, partial(self.order, self.target, fork=True)),
+            (322, partial(self.order, self.target, reap=True)), (380, partial(self.finish, self.target)),
+        ]
+        self.assertIsNone(self.roll_out_slowly({self.target: plan}))
+        self.assert_served_by_target(380)
+
+    def test_supervisor_with_a_child_like_itself_is_never_proven(self) -> None:
+        plan = [
+            *self.commands(self.target, last=2000), (320, partial(self.order, self.target, fork=True)),
+            (380, partial(self.finish, self.target)),
+        ]
+        self.assert_rolled_back(self.roll_out_slowly({self.target: plan}), "is not alone yet: .* after 840s")
+        self.assertEqual(self.waited[self.target], FINAL_DEADLINE)
+
+    def test_command_started_while_listed_does_not_end_the_longer_wait(self) -> None:
+        """By the time it is looked at, it runs its own program or is gone."""
+        real_list = rollout.common.iter_supervisor_pids
+        odd: list[int] = []
+
+        def listing(runtime: Path) -> list[int]:
+            return [*real_list(runtime), *([odd.pop()] if odd and runtime == self.target else [])]
+
+        plan = [
+            *self.commands(self.target, last=379), (320, lambda: odd.append(1)), (330, lambda: odd.append(2**22 + 1)),
+            (380, partial(self.finish, self.target)),
+        ]
+        with mock.patch.object(rollout.common, "iter_supervisor_pids", listing):
+            self.assertIsNone(self.roll_out_slowly({self.target: plan}))
+        self.assertEqual(odd, [])
+        self.assert_served_by_target(380)
+
+    def test_scheduled_run_leaves_a_slow_first_loop_alone(self) -> None:
+        decisions: list[dict[str, object]] = []
+
+        def scheduled_run() -> None:
+            # It goes by the real clock, so the heartbeat has to be as old as it is on the simulated one.
+            stamped = json.loads(self.state_file.read_text())["supervisor"]["last_heartbeat_at"]
+            aged = rollout.supervisor_watchdog.isoformat_utc(datetime.now(UTC) - timedelta(seconds=340))
+            self.order(self.target, record={"last_heartbeat_at": aged})
+            decisions.append(self.fire_watchdog())
+            self.order(self.target, record={"last_heartbeat_at": stamped})
+
+        plan = [
+            *self.commands(self.target, last=379), (340, scheduled_run), (380, partial(self.finish, self.target)),
+        ]
+        self.assertIsNone(self.roll_out_slowly({self.target: plan}))
+        self.assertEqual([(decision["reason"], decision["new_pid"]) for decision in decisions], [("supervisor_healthy", None)])
+        self.assert_served_by_target(380)
+
+    def test_scheduled_start_that_takes_over_early_is_given_its_first_loop(self) -> None:
+        plan = [
+            (100, self.replace_supervisor), *self.commands(self.target, last=379), (380, partial(self.finish, self.target)),
+        ]
+        self.assertIsNone(self.roll_out_slowly({self.target: plan}))
+        (pid,) = rollout.common.iter_supervisor_pids(self.target)
+        self.assertEqual(self.waited[self.target], 380)
+        self.assertIn(f"supervisor_proven pid={pid} ", self.stdout.getvalue())
+        self.assertIn(pid, self.charged())
+
+    def test_supervisor_replaced_during_the_longer_wait_is_rolled_back(self) -> None:
+        """Whatever its successor has done by then; both starts count, each of them once."""
+        for case, at, then in (
+            ("first loop under way", 320, lambda: None),
+            ("at the usual deadline", 300, partial(self.finish, self.target)),
+            ("first loop done", 320, partial(self.finish, self.target)),
+            ("two of them", 320, self.spawn_rival),
+        ):
+            with self.subTest(case, at=at):
+                self.start_over()
+                started: list[int] = []
+
+                def replaced(then: Callable[[], object] = then, started: list[int] = started) -> None:
+                    started.extend(rollout.common.iter_supervisor_pids(self.target))
+                    self.replace_supervisor()
+                    started.extend(rollout.common.iter_supervisor_pids(self.target))
+                    then()
+
+                plan = [*self.commands(self.target, last=2000), (at, replaced)]
+                message = self.roll_out_slowly({self.target: plan})
+                self.assert_rolled_back(message, f"supervisor {started[0]} exited: ")
+                self.assertEqual(self.waited[self.target], at)
+                (restored,) = rollout.common.iter_supervisor_pids(self.previous)
+                self.assertEqual(sorted(self.charged()), sorted([*started, restored]))
+
+    def test_selection_lost_during_the_longer_wait_is_left_alone(self) -> None:
+        plan = [*self.commands(self.target, last=2000), (320, lambda: replace_link(self.link, self.other))]
+        message = self.roll_out_slowly({self.target: plan})
+        self.assertIn("supervisor rollout abandoned", str(message))
+        self.assertIn("was stopped again", str(message))
+        self.assertEqual((self.link.resolve(), self.charged()), (self.other, []))
+        for runtime in (self.previous, self.target):
+            self.assertEqual(rollout.common.iter_supervisor_pids(runtime), [])
+
+    def test_recovery_waits_for_a_slow_first_loop_as_well(self) -> None:
+        for case, plan, waited, seconds, expected in (
+            ("done", 380, USUAL_DEADLINE, 380, "previous supervisor verified"),
+            ("never done", 2000, USUAL_DEADLINE, FINAL_DEADLINE, "previous supervisor NOT verified: timed out"),
+        ):
+            with self.subTest(case):
+                self.start_over()
+                recovery = [*self.commands(self.previous, last=plan - 1), (plan, partial(self.finish, self.previous))]
+                message = self.roll_out_slowly({self.target: [], self.previous: recovery}, sha="2" * 40)
+                self.assertRegex(str(message), f"loaded code.*restored previous runtime and status launcher; {expected}")
+                self.assertEqual(self.waited, {self.target: waited, self.previous: seconds})
+                self.assertEqual(self.link.resolve(), self.previous)
+                self.assertEqual(rollout.common.iter_supervisor_pids(self.target), [])
+                self.assertEqual(len(rollout.common.iter_supervisor_pids(self.previous)), 1)
+
+    def test_only_a_command_that_finished_moves_the_mark(self) -> None:
+        mark = partial(rollout.finished_commands_mark, os.getpid())
+        before = mark()
+        self.assertIsNotNone(before)
+        child = subprocess.Popen(["sleep", "600"])
+        try:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                child.wait(timeout=0.3)
+            sum(range(200_000))
+            self.assertEqual(mark(), before)
+        finally:
+            child.kill()
+            child.wait()
+        self.assertNotEqual(mark(), before)
+        self.assertIsNone(rollout.finished_commands_mark(2**22 + 1))
+
+    def test_process_record_is_read_after_the_command_name_or_not_at_all(self) -> None:
+        for record, expected in (
+            ("7 (a) b (c)) S 1 2 3 4 5 6 7 41 9", 41),
+            ("7 (python3) S 1 2 3 4 5 6 7 0 9", 0),
+            ("7 python3 S 1 2 3 4 5 6 7 41 9", None),
+            ("7 (python3) S 1 2 3 4 5 6 7 -1 9", None),
+            ("7 (python3) S 1 2 3 4 5 6 7 many 9", None),
+            ("7 (python3) S 1 2", None),
+            ("", None),
+        ):
+            with self.subTest(record), mock.patch.object(rollout.Path, "read_text", return_value=record):
+                self.assertEqual(rollout.finished_commands_mark(7), expected)
 
 
 class ProtectedRolloutPreflightTests(unittest.TestCase):

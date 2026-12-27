@@ -18,6 +18,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -220,21 +221,923 @@ def _git_flag(cwd: Path, key: str) -> str | None:
     return proc.stdout.decode("ascii", "replace").strip()
 
 
-def _sparse_patterns(cwd: Path) -> list[str] | None:
-    located = _git_metadata(cwd, "rev-parse", "--git-path", "info/sparse-checkout")
-    if located is None or located.returncode != 0:
-        return None
-    path = Path(os.fsdecode(located.stdout.strip()))
-    if not path.is_absolute():
-        path = cwd / path
+_MAX_SPARSE_PATTERNS_BYTES = 1 << 20
+_MAX_GIT_SOURCE_BYTES = 1 << 24
+_MAX_GIT_INT = (1 << 31) - 1
+#: What Git's own parsers take for white space.
+_GIT_SPACE = " \t\r\n"
+_CONFIG_INCLUDE = r"^include(if\..*)?\.path$"
+_CONFIG_OBJECT_FORMAT = r"^extensions\.objectformat$"
+_CONFIG_FORMAT_VERSION = r"^core\.repositoryformatversion$"
+#: Settings that hand a remote to another program, and those that make Git fetch what it misses from one.
+_CONFIG_REMOTE_PROGRAMS = r"^(remote\..*\.(vcs|uploadpack|promisor|partialclonefilter)|extensions\.partialclone)$"
+#: The schemes that lead to another host; Git leaves any other but ``file`` to a remote helper.
+_REMOTE_HOST_SCHEMES = frozenset({"ssh", "git", "git+ssh", "ssh+git", "http", "https", "ftp", "ftps"})
+#: The object formats Git knows, spelled as it demands, and how many digits an id has in each.
+_OBJECT_FORMAT_DIGITS = {"sha1": 40, "sha256": 64}
+#: What Git opens in the shared directory, and in a main checkout's own, before any file of the checkout.
+_SHARED_GIT_SOURCES = ("HEAD", "config", "packed-refs", "shallow", "gc.pid", "gc.log")
+#: Shared directories Git opens files of by name: refs, grafts, attributes and
+#: exclude rules, and the two older places a remote may be described in.
+_SHARED_GIT_TREES = ("refs", "info", "remotes", "branches")
+_MAIN_CHECKOUT_SOURCES = (
+    "index", "config.worktree", "info/sparse-checkout", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "FETCH_HEAD",
+)
+#: In a registration, but opened only by commands inside a submodule, or to
+#: finish a merge, which the sealed merge state judges itself.
+_UNOPENED_REGISTRATION_ENTRIES = frozenset({"modules", "MERGE_AUTOSTASH"})
+#: Variables that send Git to another repository's files than the checkout's own links do.
+_REDIRECTING_VARIABLES = (
+    "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_GRAFT_FILE",
+    "GIT_SHALLOW_FILE", "GIT_INDEX_FILE", "GIT_WORK_TREE", "GIT_REPLACE_REF_BASE",
+)
+#: A full ref name as ``git check-ref-format`` accepts it, but for the three spellings ``_is_ref_name`` adds.
+_REF_NAME = re.compile(r"refs(?:/(?!\.)[^\x00-\x20\x7f~^:?*\[\\/]+(?<!\.lock))+")
+#: Object directories seen to hold nothing but plain entries, by the identity they had then.
+_PLAIN_OBJECT_DIRECTORIES: dict[str, tuple[int, ...]] = {}
+
+
+def read_plain_git_file(path: Path | str, *, dir_fd: int | None = None, limit: int = 1 << 16) -> bytes:
+    """One of Git's own small files, never through a symlink, a hard link, a FIFO or a device."""
+    before = os.lstat(path, dir_fd=dir_fd)
+    if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size > limit:
+        raise OSError(errno.EINVAL, f"{path} is not a plain file of its own")
+    handle = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
     try:
-        # Git ignores empty lines, including the leading newline added by actions/checkout.
-        # Keep every character of nonempty patterns, including embedded spaces.
-        return [line for line in path.read_text(encoding="utf-8").split("\n") if line]
+        opened = os.fstat(handle)
+        if (opened.st_dev, opened.st_ino, opened.st_nlink) != (before.st_dev, before.st_ino, 1):
+            raise OSError(errno.EINVAL, f"{path} changed while it was opened")
+        data = b""
+        while len(data) <= limit and (chunk := os.read(handle, 1 << 16)):
+            data += chunk
+    finally:
+        os.close(handle)
+    if len(data) > limit:
+        raise OSError(errno.EFBIG, f"{path} is too large")
+    return data
+
+
+def _named_by_git(base: Path, named: str) -> Path:
+    """The one place ``named``, as a file of Git's in the directory ``base`` spells it, leads; ValueError when unsure.
+
+    Git hands the spelling to the kernel, which follows a symlink before the
+    ``..`` behind it; the checks fold the spelling and would judge another
+    file.  A spelling the two read differently is refused, and so is one Git
+    would cut short at a NUL.  Nothing is opened.
+    """
+    spelled = os.path.join(base, named)
+    if not named or "\0" in named or os.path.realpath(spelled) != os.path.realpath(os.path.normpath(spelled)):
+        raise ValueError(f"{named!r} does not name one place")
+    return Path(os.path.normpath(spelled))
+
+
+def git_link_target(checkout: Path, link: bytes) -> Path:
+    """The Git directory the content of ``checkout``'s ``.git`` file names; ValueError when it names none.
+
+    As Git reads it: only line ends are cut off, every other byte is the path's own.
+    """
+    kind, _, named = os.fsdecode(link).rstrip("\r\n").partition(": ")
+    if kind != "gitdir":
+        raise ValueError("not a Git link")
+    return _named_by_git(checkout, named)
+
+
+def git_registration_target(git_dir: Path, gitdir: bytes) -> Path:
+    """The ``.git`` file the content of the registration's own ``gitdir`` names; ValueError when it names none.
+
+    As Git reads it: trailing white space is cut off.  A line end left inside would forge a line of Git's listing.
+    """
+    named = os.fsdecode(gitdir).rstrip(_GIT_SPACE)
+    if "\n" in named or "\r" in named:
+        raise ValueError("more than one line")
+    return _named_by_git(git_dir, named)
+
+
+class _GitDirectories(NamedTuple):
+    """Where Git keeps a checkout's metadata, found without running Git; neither set when there is no checkout."""
+
+    refusal: str | None
+    git_dir: Path | None = None
+    common_dir: Path | None = None
+
+
+def _in_protected_location(path: Path, protected_name) -> bool:
+    """Whether any trailing part of ``path``'s real place is a name ``protected_name`` refuses, whichever checkout holds it.
+
+    Symlinked parents are resolved; ``path`` itself is neither followed nor opened.
+    """
+    parts = (Path(os.path.realpath(path.parent)) / path.name).parts[1:]
+    return any(protected_name("/".join(parts[index:])) for index in range(len(parts)))
+
+
+def protected_git_source(path: Path, protected_paths: tuple[str, ...] = ()) -> bool:
+    """Whether ``path`` lies where nothing may be opened: the protected body domain, or ``protected_paths``, of any checkout."""
+    return _in_protected_location(path, lambda name: in_protected_body_domain(name, frozen_paths=protected_paths))
+
+
+def _registration_directories(git_dir: Path, protected_name) -> _GitDirectories:
+    """``git_dir`` and the directory it shares, each place proven before ``commondir`` is opened.
+
+    A directory holding ``commondir`` must sit directly under the shared
+    ``worktrees``.  That it does, that none of the three is a symlink and that
+    none lies in the protected domain is established from ``lstat`` and names
+    first; only then is the file opened, and it must name that very directory.
+    One without ``objects`` or ``refs`` is refused: Git would open its HEAD
+    and then look for another repository further up.
+    """
+    unsafe = _GitDirectories("unreadable_metadata: git directory")
+    try:
+        if not stat.S_ISDIR(git_dir.lstat().st_mode) or _in_protected_location(git_dir, protected_name):
+            return unsafe
+        if not os.path.lexists(git_dir / "commondir"):
+            return _GitDirectories(None, git_dir, git_dir) if _is_git_storage(git_dir) else unsafe
+        common_dir = git_dir.parent.parent
+        if (
+            git_dir.parent.name != "worktrees"
+            or not all(stat.S_ISDIR(place.lstat().st_mode) for place in (git_dir.parent, common_dir))
+            or _in_protected_location(common_dir, protected_name)
+        ):
+            return unsafe
+        # Only line ends are cut off, as Git does; ``samefile`` follows the spelling as the kernel does.
+        shared = os.fsdecode(read_plain_git_file(git_dir / "commondir")).rstrip("\r\n")
+        if not shared or not os.path.samefile(os.path.join(git_dir, shared), common_dir) or not _is_git_storage(common_dir):
+            return unsafe
+    except (OSError, RuntimeError, ValueError):
+        return unsafe
+    return _GitDirectories(None, git_dir, common_dir)
+
+
+def _is_git_storage(place: Path) -> bool:
+    return all(os.path.isdir(place / name) and os.access(place / name, os.X_OK) for name in ("objects", "refs"))
+
+
+def _environment_refusal() -> str | None:
+    """Why the environment every Git command inherits leads it to files no checkout's links name.
+
+    ``GIT_DIR`` is followed (``_git_directories``).  Nothing here sets the
+    others, or an include on Git's command line, for a whole process.
+    """
+    for name, value in os.environ.items():
+        if name in _REDIRECTING_VARIABLES or (
+            name.startswith(("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_KEY_")) and "include" in value.lower()
+        ):
+            return f"unreadable_metadata: environment {name}"
+    return None
+
+
+def _git_directories(
+    cwd: Path, prefixes: Iterable[str] | None = None, frozen_paths: tuple[str, ...] = ()
+) -> _GitDirectories:
+    """The Git directory and shared directory of the checkout holding ``cwd``, from its link files alone.
+
+    The link file must be a plain file of its own outside the protected body
+    domain, which is settled before it is opened; where it leads is judged by
+    ``_registration_directories``.
+    """
+    redirected = _environment_refusal()
+    if redirected:
+        return _GitDirectories(redirected)
+    # The directory a Git process started in ``cwd`` finds itself in, and searches upwards from.
+    top = Path(os.path.realpath(cwd))
+    if not os.path.lexists(top):
+        return _GitDirectories(None)
+
+    def protected_name(name: str) -> bool:
+        return in_protected_body_domain(name, prefixes, frozen_paths=frozen_paths)
+
+    unsafe = _GitDirectories("unreadable_metadata: git directory")
+    try:
+        if os.environ.get("GIT_DIR"):
+            link: Path | None = _named_by_git(top, os.environ["GIT_DIR"])
+        else:
+            link = next(
+                (
+                    found
+                    for place in (top, *top.parents)
+                    # Like Git, pass over a directory named ``.git`` that is no
+                    # repository, and take a directory that is itself a bare one.
+                    for found, taken in (
+                        (place / ".git", lambda at: at.is_symlink() or not at.is_dir() or os.path.lexists(at / "HEAD")),
+                        (place, lambda at: os.path.lexists(at / "HEAD") and _is_git_storage(at)),
+                    )
+                    if os.path.lexists(found) and taken(found)
+                ),
+                None,
+            )
+        if link is None:
+            return _GitDirectories(None)
+        if _in_protected_location(link, protected_name):
+            return unsafe
+        git_dir = link
+        if stat.S_ISREG(link.lstat().st_mode):
+            git_dir = git_link_target(link.parent, read_plain_git_file(link))
+    except (OSError, RuntimeError, ValueError):
+        return unsafe
+    return _registration_directories(git_dir, protected_name)
+
+
+def _source_label(name: str) -> str:
+    return "sparse patterns" if name in {"info", "info/sparse-checkout"} else name
+
+
+def _source_refusal(base: Path, name: str) -> str | None:
+    """Why Git may not open ``name`` under ``base``: it, or a directory above it, is not plainly its own."""
+    label = _source_label(name)
+    try:
+        for candidate in [*_ancestors(name), name]:
+            metadata = (base / candidate).lstat()
+            if stat.S_ISDIR(metadata.st_mode):
+                continue
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+                return f"unreadable_metadata: {label}"
+            if candidate != name:
+                return None  # nothing lies below a file: looking for ``name`` there opens neither
     except FileNotFoundError:
-        return []
-    except (OSError, UnicodeDecodeError):
         return None
+    except OSError:
+        return f"unreadable_metadata: {label}"
+    return None
+
+
+def _tree_refusal(base: Path, tree: str, *, skip: frozenset[str] = frozenset()) -> str | None:
+    """``_source_refusal`` for everything below the directory ``tree`` of ``base``, itself included, but ``skip``."""
+    refusal = _source_refusal(base, tree) if tree else None
+    if refusal:
+        return refusal
+    pending = [tree]
+    while pending:
+        place = pending.pop()
+        try:
+            with os.scandir(base / place) as listed:
+                entries = [(f"{place}/{entry.name}" if place else entry.name, entry) for entry in listed]
+            for name, entry in entries:
+                if name in skip:
+                    continue
+                try:
+                    metadata = entry.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue  # another Git command finished with its lock or temporary file
+                if stat.S_ISDIR(metadata.st_mode):
+                    pending.append(name)
+                elif not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+                    return f"unreadable_metadata: {_source_label(name)}"
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return "unreadable_metadata: git directory"
+    return None
+
+
+def _symbolic_ref_target(path: Path) -> str | None:
+    """The ref the proven plain ref file ``path`` leads on to, as Git parses it; None when it names a commit."""
+    content = os.fsdecode(read_plain_git_file(path)).rstrip(_GIT_SPACE)
+    if not content.startswith("ref:"):
+        return None
+    ref = content.removeprefix("ref:").lstrip(_GIT_SPACE)
+    if not ref.startswith("refs/") or ".." in ref or "\0" in ref:
+        raise OSError(errno.EINVAL, f"{path} leads to no ordinary ref")
+    return ref
+
+
+def _loose_refs(base: Path) -> list[str]:
+    """Every loose ref under ``base``, whose ``refs`` ``_tree_refusal`` has proven plain."""
+    return [
+        os.path.relpath(os.path.join(place, name), base)
+        for place, _directories, names in os.walk(base / "refs")
+        for name in names
+        if not name.endswith(".lock")
+    ]
+
+
+def _ref_chain_refusal(places: Iterable[Path], names: Iterable[str]) -> str | None:
+    """Why Git may not open the refs ``names``, or any ref one of them leads on to.
+
+    Git follows a symbolic ref from file to file before it knows what HEAD
+    is, and a conditional include asks that while the configuration is still
+    being read.  Each ref is judged wherever it may be kept -- ``places`` are
+    the checkout's own directory and the shared one -- before it is opened
+    for where it leads, and a branch brings its pushed counterpart along.
+    """
+    places, pending, seen = tuple(dict.fromkeys(places)), list(names), set()
+    while pending:
+        name = pending.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        if name.startswith("refs/heads/"):
+            pending.append(name.replace("refs/heads/", "refs/remotes/origin/", 1))
+        for base in places:
+            refusal = _source_refusal(base, name)
+            if refusal:
+                return refusal
+            if os.path.isdir(base / name):
+                continue  # no loose ref of that name: it is packed or absent
+            try:
+                target = _symbolic_ref_target(base / name)
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError:
+                return f"unreadable_metadata: {name}"
+            if target:
+                pending.append(target)
+    return None
+
+
+def _is_ref_name(name: str) -> bool:
+    return bool(_REF_NAME.fullmatch(name)) and ".." not in name and "@{" not in name and not name.endswith(".")
+
+
+def _config_values(data: bytes, keys: str, *, number: bool = False) -> list[tuple[str, str]] | None:
+    """What Git reads for the ``keys`` (a pattern) in the configuration text ``data``, in order; None when it cannot parse it.
+
+    With ``number`` each value is read as Git reads an integer (``+1``, ``01``
+    and ``0x1`` are all 1) and comes back in plain decimal.
+
+    Git parses the text itself, so a comment, another section or a quoted
+    value counts for exactly what it is.  It runs outside every repository and
+    with ``--no-includes`` (standard input follows them otherwise), so it
+    lists what an include names and opens none of it.
+    """
+    try:
+        listed = subprocess.run(
+            [
+                "git", "config", "--no-includes", "--file", "-", "-z",
+                *(["--type=int"] if number else []), "--get-regexp", keys,
+            ],
+            cwd="/",
+            input=data,
+            capture_output=True,
+            check=False,
+            env={key: value for key, value in os.environ.items() if key != "GIT_DIR"},
+        )
+    except (OSError, ValueError):
+        return None
+    if listed.returncode not in {0, 1}:
+        return None
+    records = (os.fsdecode(record).partition("\n") for record in listed.stdout.split(b"\0") if record)
+    return [(key, value) for key, _, value in records]
+
+
+def _object_id_digits(common_dir: Path) -> int | None:
+    """How many digits an object id has in this repository; None when its configuration does not tell.
+
+    As Git decides it: from the shared configuration alone, no include
+    followed, by the last ``extensions.objectFormat`` in a repository of
+    format version 1, the version being an integer in any of Git's spellings.
+    Without any version, or with -1, Git ignores the extension; with version
+    0 or one above 1, a version that is no integer, or a format it does not
+    know, it refuses the repository.  Any other negative one it takes for 1.
+    """
+    try:
+        config = read_plain_git_file(common_dir / "config", limit=_MAX_GIT_SOURCE_BYTES)
+    except FileNotFoundError:
+        return 40
+    except OSError:
+        return None
+    if b"objectformat" not in config.lower():
+        return 40  # a key is always spelled out: Git need not be asked
+    listed = _config_values(config, _CONFIG_OBJECT_FORMAT)
+    if not listed:
+        return None if listed is None else 40
+    versions = _config_values(config, _CONFIG_FORMAT_VERSION, number=True)
+    formats = [value for _key, value in listed]
+    if versions is None or not set(formats) <= set(_OBJECT_FORMAT_DIGITS):
+        return None
+    numbers = [int(value) for _key, value in versions]
+    if any(abs(number) > _MAX_GIT_INT for number in numbers):
+        return None
+    version = numbers[-1] if numbers else -1
+    if version == -1:
+        return 40
+    return _OBJECT_FORMAT_DIGITS[formats[-1]] if version <= 1 and version != 0 else None
+
+
+def _head_refusal(git_dir: Path, common_dir: Path, digits: int | None) -> str | None:
+    """Why it cannot be told which branch, if any, the HEAD in ``git_dir`` holds.
+
+    Git lists a checkout whose HEAD it cannot resolve as one holding neither a
+    branch nor a commit, and passes over a repository whose HEAD it cannot
+    parse in favour of one further up.  A HEAD is told apart as naming a
+    commit (detached) or a well-formed ref, and that ref as holding a commit
+    or nothing yet (unborn, or packed).  A branch that only names another is
+    listed under the other's name, so it refuses too.  The refs were proven
+    plain before (``_ref_chain_refusal``); ``digits`` is ``_object_id_digits``.
+    """
+    if digits is None:
+        return "unreadable_metadata: config"
+    unknown = "unreadable_metadata: HEAD"
+
+    def names_commit(path: Path) -> bool:
+        return bool(re.match(rb"[0-9a-fA-F]{%d}(?:[ \t\r\n]|\Z)" % digits, read_plain_git_file(path)))
+
+    try:
+        if names_commit(git_dir / "HEAD"):
+            return None
+        ref = _symbolic_ref_target(git_dir / "HEAD")
+        if ref is None or not _is_ref_name(ref):
+            return unknown
+        for base in dict.fromkeys((git_dir, common_dir)):
+            if os.path.isdir(base / ref):
+                continue
+            try:
+                if not names_commit(base / ref):
+                    return f"{unknown} leads to {ref}, which names no commit"
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+    except OSError:
+        return unknown
+    return None
+
+
+def _config_include_refusal(config: Path, protected_name, *, shared: bool, depth: int = 0) -> str | None:
+    """Why the files ``config`` includes may not be opened by Git; every condition counts as met.
+
+    Only the shared configuration may include anything, and only files
+    ``_rule_file_refusal`` lets Git open.  A checkout's own configuration has
+    no such use and refuses with any include.
+    """
+    refusal = f"unreadable_metadata: {config.name} include"
+    try:
+        data = read_plain_git_file(config, limit=_MAX_GIT_SOURCE_BYTES)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return f"unreadable_metadata: {config.name}"
+    if b"include" not in data.lower():
+        return None  # a section is always spelled out: Git need not be asked
+    included = _config_values(data, _CONFIG_INCLUDE)
+    if included == []:
+        return None
+    if included is None or not shared or depth >= 10:
+        return refusal
+    for _key, value in included:
+        value = os.path.expanduser(value)
+        if not value or value.startswith(("~", "%(")):
+            return refusal
+        try:
+            target = _named_by_git(config.parent, value)
+        except (OSError, ValueError):
+            return refusal
+        if _rule_file_refusal(target, protected_name) or _config_include_refusal(
+            target, protected_name, shared=True, depth=depth + 1
+        ):
+            return refusal
+    return None
+
+
+def _main_checkout_refusal(git_dir: Path) -> str | None:
+    """``_source_refusal`` for the main checkout's own files in ``git_dir``."""
+    try:
+        split_index = [name for name in os.listdir(git_dir) if name.startswith("sharedindex.")]
+    except OSError:
+        return "unreadable_metadata: git directory"
+    refusals = (_source_refusal(git_dir, name) for name in (*_MAIN_CHECKOUT_SOURCES, *split_index))
+    return next((refusal for refusal in refusals if refusal), None)
+
+
+def _plain_object_directory(place: Path) -> bool:
+    """Whether every entry of the object directory ``place`` is a directory or a file, none a symlink or a device.
+
+    A hard link is no alias here: a clone on the same disk shares its objects
+    so.  A directory unchanged since it was last seen is not read again; its
+    change time moves with every entry made, renamed or removed.
+    """
+    metadata = place.lstat()
+    if not stat.S_ISDIR(metadata.st_mode):
+        return False
+    identity = (metadata.st_dev, metadata.st_ino, metadata.st_mtime_ns, metadata.st_ctime_ns)
+    if _PLAIN_OBJECT_DIRECTORIES.get(str(place)) == identity:
+        return True
+    with os.scandir(place) as entries:
+        if not all(entry.is_dir(follow_symlinks=False) or entry.is_file(follow_symlinks=False) for entry in entries):
+            return False
+    if time.time_ns() - metadata.st_ctime_ns > 1_000_000_000:  # a later change cannot share this one's clock tick
+        _PLAIN_OBJECT_DIRECTORIES[str(place)] = identity
+    return True
+
+
+def _object_source_refusal(objects: Path, protected_name, seen: set[str]) -> str | None:
+    """Why Git may not look an object up in ``objects``, or in any store its ``info/alternates`` leads on to.
+
+    An alternate obeys the same rule, and when it is the store of a repository
+    that one's own sources do too: a fetch asks it for its refs.
+    """
+    if os.path.realpath(objects) in seen:
+        return None
+    seen.add(os.path.realpath(objects))
+    unsafe = "unreadable_metadata: objects"
+    pending = [objects]
+    while pending:
+        place = pending.pop()
+        try:
+            if not _plain_object_directory(place):
+                return unsafe
+            if place in {objects, objects / "info"}:
+                pending.extend(Path(entry.path) for entry in os.scandir(place) if entry.is_dir(follow_symlinks=False))
+        except FileNotFoundError:
+            continue  # Git tidied it away
+        except OSError:
+            return unsafe
+    unsafe = "unreadable_metadata: objects/info/alternates"
+    try:
+        listed = os.fsdecode(read_plain_git_file(objects / "info" / "alternates"))
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return unsafe
+    for line in listed.split("\n"):
+        if not line or line.startswith("#"):
+            continue
+        try:
+            store = _named_by_git(Path(os.path.realpath(objects)), line)
+            if line.startswith('"') or _in_protected_location(store / "info", protected_name):
+                return unsafe
+            if not os.path.lexists(store):
+                continue  # Git reports it and goes on without
+            if _object_source_refusal(store, protected_name, seen):
+                return unsafe
+            if store.name == "objects" and os.path.isdir(store.parent / "refs"):
+                owner = _registration_directories(store.parent, protected_name)
+                if owner.refusal or owner.git_dir is None or owner.common_dir is None:
+                    return unsafe
+                if _checkout_source_refusal(owner.git_dir, owner.common_dir, protected_name, seen):
+                    return unsafe
+        except (OSError, RuntimeError, ValueError):
+            return unsafe
+    return None
+
+
+def _checkout_source_refusal(git_dir: Path, common_dir: Path, protected_name, seen: set[str]) -> str | None:
+    """``git_metadata_source_refusal`` for the checkout whose directories these are; ``seen`` object stores are judged."""
+    return (
+        (
+            _tree_refusal(git_dir, "", skip=_UNOPENED_REGISTRATION_ENTRIES)
+            if git_dir != common_dir
+            else _main_checkout_refusal(git_dir)
+        )
+        or next((found for found in (_source_refusal(common_dir, name) for name in _SHARED_GIT_SOURCES) if found), None)
+        or next((found for found in (_tree_refusal(common_dir, tree) for tree in _SHARED_GIT_TREES) if found), None)
+        or _ref_chain_refusal((git_dir, common_dir), ["HEAD", *_loose_refs(common_dir)])
+        or _head_refusal(git_dir, common_dir, _object_id_digits(common_dir))
+        or _config_include_refusal(git_dir / "config.worktree", protected_name, shared=False)
+        or _config_include_refusal(common_dir / "config", protected_name, shared=True)
+        or _object_source_refusal(common_dir / "objects", protected_name, seen)
+    )
+
+
+def git_metadata_source_refusal(
+    cwd: Path | str, *, prefixes: Iterable[str] | None = None, protected_paths: tuple[str, ...] = ()
+) -> str | None:
+    """Why no Git command may run in this checkout at all: what Git opens there first is not plainly its own.
+
+    Git opens a checkout's link files, HEAD, configuration, index and sparse
+    patterns before it can answer any question, and follows an alias in any
+    of them, so asking Git whether they are safe would already read what an
+    alias names.  This runs no Git in the checkout and decides from ``lstat``:
+    everything in a linked checkout's registration directory but submodules
+    and a parked merge stash, or the same files of a main checkout, and the
+    shared files beside them -- every ref, remote description, graft and
+    object store, alternates and the repositories they belong to included --
+    must each be a plain file of its own under plain directories, or absent.
+    Only link files, refs, alternates and configuration proven so are read,
+    the latter for what it includes.  HEAD must also be told apart
+    (``_head_refusal``): otherwise Git answers from another repository, or
+    for no branch.  ``protected_paths`` extends the protected domain by the
+    task's own, frozen or not.  None when there is no checkout to judge.
+
+    The environment is part of the answer (``_environment_refusal``), so the
+    commands that follow use the very directories judged here.  The user's
+    and the system's own configuration are not judged: they belong to the
+    host and are the same for every checkout.
+
+    A command that reads the whole repository needs
+    ``git_repository_source_refusal`` as well.
+    """
+    places = _git_directories(Path(cwd), prefixes, protected_paths)
+    if places.refusal or places.git_dir is None or places.common_dir is None:
+        return places.refusal
+    return _checkout_source_refusal(
+        places.git_dir,
+        places.common_dir,
+        lambda name: in_protected_body_domain(name, prefixes, frozen_paths=protected_paths),
+        set(),
+    )
+
+
+def _registration_record_refusal(git_dir: Path, common_dir: Path, digits: int | None) -> str | None:
+    """Why the registration in ``git_dir`` cannot be proven to appear in Git's listing for what it is.
+
+    Git leaves out, without a word, one whose ``gitdir`` it cannot read or
+    finds empty, and lists one whose HEAD it cannot resolve as holding no
+    branch (``_head_refusal``); whoever counts the checkouts of a branch
+    would then count too few.
+    """
+    try:
+        git_registration_target(git_dir, read_plain_git_file(git_dir / "gitdir"))
+    except (OSError, ValueError):
+        return "unreadable_metadata: gitdir"
+    return _head_refusal(git_dir, common_dir, digits)
+
+
+def git_remote_place(url: str) -> tuple[str | None, str]:
+    """``(directory, name)``: the path on this host Git opens for ``url``, if any, and the destination it names.
+
+    As Git reads a remote's URL: anything with a scheme is percent-decoded, a
+    ``file://`` one is this host's whatever host it names, and a colon before
+    the first slash names another host.  ValueError when a remote helper would
+    decide where it leads, or it names no path.
+    """
+    if re.match(r"[A-Za-z0-9+.-]*::", url):
+        raise ValueError("a remote helper decides")
+    scheme = re.match(r"([A-Za-z][A-Za-z0-9+.-]*)://", url)
+    if scheme:
+        head, rest = url[: scheme.end()], os.fsencode(url[scheme.end() :])
+        # %00 stays as it is spelled; so does a % no two hexadecimal digits follow.
+        decoded = os.fsdecode(
+            re.sub(rb"%(?!00)([0-9A-Fa-f]{2})", lambda found: bytes([int(found.group(1), 16)]), rest)
+        )
+        if scheme.group(1) in _REMOTE_HOST_SCHEMES:
+            return None, head + decoded
+        if scheme.group(1) != "file":
+            raise ValueError("a remote helper decides")
+        _host, slash, path = decoded.partition("/")
+        if not slash:
+            raise ValueError("no path")
+        return f"/{path}", f"/{path}"
+    if ":" in url.partition("/")[0]:
+        return None, url
+    return url, url
+
+
+def git_origin(cwd: Path) -> tuple[str | None, str | None]:
+    """``(refusal, URL)`` Git answers for ``origin`` in ``cwd``, whose own sources were judged before.
+
+    Neither when there is no origin, or no checkout to ask.  A repository Git
+    itself refuses is no answer.
+    """
+    answer = _git_metadata(cwd, "remote", "get-url", "origin")
+    if answer is not None and answer.returncode == 0:
+        return None, os.fsdecode(answer.stdout).removesuffix("\n")
+    if answer is not None and answer.returncode == 2:
+        return None, None
+    return (None if _git_directories(cwd) == _GitDirectories(None) else "unreadable_metadata: origin"), None
+
+
+def git_origin_source_refusal(cwd: Path, *, protected_paths: tuple[str, ...] = ()) -> str | None:
+    """Why Git may not open what the remotes of ``cwd`` lead to, when that is on this host.
+
+    ``origin``, which a fetch opens, and every remote Git turns to by itself
+    for an object it misses (a promisor), which any reading of history may.
+    Where each leads is decided as Git does (``git_remote_place``) and judged
+    before Git goes there; one whose destination another program decides
+    refuses.  Asked of Git, whose own sources in ``cwd`` were judged before;
+    that opens nothing at the remote.
+    """
+    refusal, url = git_origin(cwd)
+    if refusal:
+        return refusal
+    listed = _git_metadata(cwd, "config", "-z", "--get-regexp", _CONFIG_REMOTE_PROGRAMS)
+    if listed is None or listed.returncode not in {0, 1}:
+        return None if _git_directories(cwd) == _GitDirectories(None) else "unreadable_metadata: origin"
+    programs: set[tuple[str, str]] = set()
+    remotes = {"origin": url}
+    for record in listed.stdout.split(b"\0"):
+        key, _, value = os.fsdecode(record).partition("\n")
+        if key == "extensions.partialclone":
+            remotes.setdefault(value, None)
+        elif key:
+            name, _, setting = key.removeprefix("remote.").rpartition(".")
+            if setting in {"vcs", "uploadpack"}:
+                programs.add((name, setting))
+            elif setting == "partialclonefilter" or value.lower() not in {"false", "no", "off", "0"}:
+                remotes.setdefault(name, None)
+    for name, url in remotes.items():
+        unsafe = f"unreadable_metadata: {'origin' if name == 'origin' else f'remote {name}'}"
+        if name != "origin":
+            answer = _git_metadata(cwd, "remote", "get-url", name)
+            if answer is None or answer.returncode != 0:
+                return unsafe
+            url = os.fsdecode(answer.stdout).removesuffix("\n")
+        if url is None:
+            continue  # no origin: nothing is fetched
+        try:
+            place, _name = git_remote_place(url)
+        except ValueError:
+            return unsafe
+        if (name, "vcs") in programs or (place is not None and (name, "uploadpack") in programs):
+            return unsafe
+        if place is not None and _remote_directory_refusal(cwd, place, protected_paths):
+            return unsafe
+    return None
+
+
+def _remote_directory_refusal(cwd: Path, place: str, protected_paths: tuple[str, ...]) -> str | None:
+    """Why Git may not open the repository, link file or bundle at ``place``, or beside it as ``.git``; None when absent."""
+    base = Path(os.path.realpath(cwd))
+    if not place.startswith(("/", "~")):  # Git leaves for the top of the checkout first
+        found = _git_metadata_path(cwd, "rev-parse", "--show-toplevel") or _git_metadata_path(
+            cwd, "rev-parse", "--absolute-git-dir"
+        )
+        if found is None:
+            return "unreadable_metadata: git directory"
+        base = found
+    spellings = [place]
+    if place.startswith("~"):  # a bundle of that very name, or a home directory
+        spellings.append(os.path.expanduser(place))
+    for spelled in [found for name in spellings for found in (name, f"{name.rstrip('/')}.git") if found != ".git"]:
+        try:
+            target = _named_by_git(base, spelled)
+        except (OSError, ValueError):
+            return "it does not name one place"
+        refusal = (
+            git_metadata_source_refusal(target, protected_paths=protected_paths)
+            if os.path.isdir(target)
+            else _rule_file_refusal(
+                target, lambda name: in_protected_body_domain(name, frozen_paths=protected_paths)
+            )
+        )
+        if refusal:
+            return refusal
+    return None
+
+
+def git_repository_source_refusal(cwd: Path | str, *, protected_paths: tuple[str, ...] = ()) -> str | None:
+    """Why no command that reads the whole repository -- a fetch, a worktree listing -- may run in ``cwd``.
+
+    Beyond what ``git_metadata_source_refusal`` covers for ``cwd`` itself,
+    such a command appends to the reflogs and ``FETCH_HEAD``, opens an origin
+    on this host, and reads the registration directory of every checkout,
+    whoever owns it: ``gitdir``, ``commondir`` and HEAD each time, the index
+    and reflogs too when Git also collects garbage.  A registration that is
+    there but cannot be proven to be listed for what it is
+    (``_registration_record_refusal``) refuses as well.  All of it, and the
+    main checkout's own files when ``cwd`` is a linked one, obeys the same
+    rule here, without running Git until everything it opens has passed.
+    """
+    refusal = git_metadata_source_refusal(cwd, protected_paths=protected_paths)
+    if refusal:
+        return f"{cwd}: {refusal}"
+    _refusal, git_dir, common_dir = _git_directories(Path(cwd), None, protected_paths)
+    if git_dir is None or common_dir is None:
+        return None
+
+    def protected_name(name: str) -> bool:
+        return in_protected_body_domain(name, frozen_paths=protected_paths)
+
+    digits = _object_id_digits(common_dir)
+    refusal = (
+        _main_checkout_refusal(common_dir)
+        or _ref_chain_refusal((common_dir,), ["HEAD"])
+        or _head_refusal(common_dir, common_dir, digits)
+        or _tree_refusal(common_dir, "logs")
+        or _source_refusal(common_dir, "worktrees")
+    )
+    if refusal:
+        return f"{common_dir}: {refusal}"
+    try:
+        registrations = sorted(os.listdir(common_dir / "worktrees"))
+    except FileNotFoundError:
+        registrations = []
+    except OSError:
+        return f"{common_dir}: unreadable_metadata: worktrees"
+    for name in registrations:
+        git_dir = common_dir / "worktrees" / name
+        try:
+            kind = stat.S_IFMT(git_dir.lstat().st_mode)
+            if kind == stat.S_IFREG or (kind == stat.S_IFDIR and not os.listdir(git_dir)):
+                continue  # a file, or the empty directory a removal left: no registration to find
+        except FileNotFoundError:
+            continue  # removed since it was listed
+        except OSError:
+            return f"{git_dir}: unreadable_metadata: git directory"
+        refusal = (
+            _registration_directories(git_dir, protected_name).refusal
+            or _tree_refusal(git_dir, "", skip=_UNOPENED_REGISTRATION_ENTRIES)
+            or _ref_chain_refusal((git_dir, common_dir), ["HEAD", *_loose_refs(git_dir)])
+            or _registration_record_refusal(git_dir, common_dir, digits)
+        )
+        if refusal and os.path.lexists(git_dir):
+            return f"{git_dir}: {refusal}"
+    refusal = git_origin_source_refusal(Path(cwd), protected_paths=protected_paths)
+    return f"{cwd}: {refusal}" if refusal else None
+
+
+def _sparse_patterns(
+    cwd: Path,
+    *,
+    prefixes: Iterable[str] | None = None,
+    frozen_paths: tuple[str, ...] = (),
+) -> list[str] | None:
+    """Read ``info/sparse-checkout`` safely using ``dir_fd`` and ``O_NOFOLLOW`` checks.
+
+    The location comes from ``_git_directories``, never from Git, and the file
+    must be a regular single-link file before a byte is read. Returns ``[]``
+    only when ``info`` or ``info/sparse-checkout`` is genuinely absent, and ``None`` for any unsafe or unreadable metadata.
+    """
+    _refusal, git_dir, common_dir = _git_directories(cwd, prefixes, frozen_paths)
+    if git_dir is None or common_dir is None:
+        return None
+    rel_git = git_dir.relative_to(common_dir)
+    try:
+        common_stat = os.lstat(common_dir)
+    except OSError:
+        return None
+    if stat.S_ISLNK(common_stat.st_mode) or not stat.S_ISDIR(common_stat.st_mode):
+        return None
+    try:
+        dir_fd = os.open(common_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        try:
+            root_stat = os.fstat(dir_fd)
+        except OSError:
+            return None
+        if not stat.S_ISDIR(root_stat.st_mode) or (root_stat.st_dev, root_stat.st_ino) != (
+            common_stat.st_dev,
+            common_stat.st_ino,
+        ):
+            return None
+        for part in (*rel_git.parts, "info"):
+            try:
+                part_stat = os.lstat(part, dir_fd=dir_fd)
+            except FileNotFoundError:
+                return [] if part == "info" else None
+            except OSError:
+                return None
+            if stat.S_ISLNK(part_stat.st_mode) or not stat.S_ISDIR(part_stat.st_mode):
+                return None
+            try:
+                next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+            except OSError:
+                return None
+            try:
+                next_stat = os.fstat(next_fd)
+            except OSError:
+                os.close(next_fd)
+                return None
+            if not stat.S_ISDIR(next_stat.st_mode) or (next_stat.st_dev, next_stat.st_ino) != (
+                part_stat.st_dev,
+                part_stat.st_ino,
+            ):
+                os.close(next_fd)
+                return None
+            os.close(dir_fd)
+            dir_fd = next_fd
+        try:
+            pre = os.lstat("sparse-checkout", dir_fd=dir_fd)
+        except FileNotFoundError:
+            return []
+        except OSError:
+            return None
+        if (
+            stat.S_ISLNK(pre.st_mode)
+            or not stat.S_ISREG(pre.st_mode)
+            or pre.st_nlink != 1
+            or pre.st_size > _MAX_SPARSE_PATTERNS_BYTES
+        ):
+            return None
+        try:
+            fd = os.open("sparse-checkout", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+        except OSError:
+            return None
+        try:
+            try:
+                post = os.fstat(fd)
+            except OSError:
+                return None
+            if (
+                not stat.S_ISREG(post.st_mode)
+                or post.st_nlink != 1
+                or (post.st_dev, post.st_ino) != (pre.st_dev, pre.st_ino)
+                or post.st_size > _MAX_SPARSE_PATTERNS_BYTES
+            ):
+                return None
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                try:
+                    chunk = os.read(fd, 65536)
+                except OSError:
+                    return None
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > _MAX_SPARSE_PATTERNS_BYTES:
+                    return None
+                chunks.append(chunk)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dir_fd)
+    try:
+        text = b"".join(chunks).decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    # Git ignores empty lines, including the leading newline added by actions/checkout.
+    # Keep every character of nonempty patterns, including embedded spaces.
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    return [line for line in normalized.split("\n") if line]
 
 
 def install_protected_body_sparse(
@@ -269,10 +1172,168 @@ def install_protected_body_sparse(
     return None
 
 
-#: The one checkout refusal a lease may answer by rebuilding the checkout
+#: The sparse exclusion refusals a lease may answer by rebuilding the checkout
 #: (``drifted_checkout_loss_refusal``): the sparse patterns no longer equal the
-#: domain's, so nothing here can be trusted to keep a body out of the next read.
+#: domain's, or sparse checkout itself was disabled while all required sparse
+#: and worktree metadata remains readable, cone mode is off, and every
+#: protected body is still absent.
 SPARSE_PATTERN_DRIFT = "protected_body_not_excluded: sparse patterns differ from the protected body domain"
+SPARSE_CHECKOUT_DISABLED = "protected_body_not_excluded: sparse checkout is not enabled"
+REBUILDABLE_SPARSE_REFUSALS: frozenset[str] = frozenset({
+    SPARSE_PATTERN_DRIFT,
+    SPARSE_CHECKOUT_DISABLED,
+})
+
+
+class _UntrackedScan(NamedTuple):
+    """Untracked entries found without spawning Git or opening any file."""
+
+    entries: list[str]
+    unsafe_nested_git: list[str]
+
+
+def _scan_untracked_worktree(
+    root: Path,
+    indexed_paths: set[str] | frozenset[str],
+    *,
+    submodule_paths: set[str] | frozenset[str] = frozenset(),
+    descend_nested_repos: bool = False,
+) -> _UntrackedScan | None:
+    """List untracked worktree entries using ``dir_fd`` and ``lstat`` only.
+
+    Git 2.43.0 probes untracked directories for nested repositories during
+    ``git ls-files --others`` by opening and reading ``.git`` files even when
+    ``--exclude-standard`` is omitted.  Walking the directory tree directly
+    avoids opening any file (including nested ``.git`` entries) and never
+    follows symlinks.  Returns ``None`` on any unreadable or unsafe directory
+    metadata so callers fail closed.
+    """
+    try:
+        root_stat = os.lstat(root)
+    except OSError:
+        return None
+    if stat.S_ISLNK(root_stat.st_mode) or not stat.S_ISDIR(root_stat.st_mode):
+        return None
+    try:
+        root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    untracked: list[str] = []
+    unsafe_nested_git: list[str] = []
+
+    def _walk(rel_dir: str, dir_fd: int) -> bool:
+        try:
+            with os.scandir(dir_fd) as it:
+                names = sorted(entry.name for entry in it)
+        except OSError:
+            return False
+        if rel_dir and ".git" in names:
+            try:
+                git_stat = os.lstat(".git", dir_fd=dir_fd)
+            except OSError:
+                return False
+            untracked.append(f"{rel_dir}/")
+            if not stat.S_ISDIR(git_stat.st_mode):
+                unsafe_nested_git.append(f"{rel_dir}/.git")
+            if not descend_nested_repos:
+                return True
+        for name in names:
+            if name == ".git":
+                continue
+            rel_path = f"{rel_dir}/{name}" if rel_dir else name
+            try:
+                entry_stat = os.lstat(name, dir_fd=dir_fd)
+            except OSError:
+                return False
+            if stat.S_ISDIR(entry_stat.st_mode):
+                if rel_path in submodule_paths:
+                    continue
+                try:
+                    child_fd = os.open(
+                        name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd
+                    )
+                except OSError:
+                    return False
+                try:
+                    try:
+                        child_stat = os.fstat(child_fd)
+                    except OSError:
+                        return False
+                    if not stat.S_ISDIR(child_stat.st_mode) or (
+                        child_stat.st_dev,
+                        child_stat.st_ino,
+                    ) != (entry_stat.st_dev, entry_stat.st_ino):
+                        return False
+                    if not _walk(rel_path, child_fd):
+                        return False
+                finally:
+                    os.close(child_fd)
+            elif rel_path not in indexed_paths or rel_path in submodule_paths:
+                untracked.append(rel_path)
+        return True
+
+    try:
+        try:
+            opened_stat = os.fstat(root_fd)
+        except OSError:
+            return None
+        if not stat.S_ISDIR(opened_stat.st_mode) or (
+            opened_stat.st_dev,
+            opened_stat.st_ino,
+        ) != (root_stat.st_dev, root_stat.st_ino):
+            return None
+        try:
+            ok = _walk("", root_fd)
+        except RecursionError:
+            return None
+        if not ok:
+            return None
+    finally:
+        os.close(root_fd)
+    return _UntrackedScan(entries=sorted(untracked), unsafe_nested_git=sorted(unsafe_nested_git))
+
+
+def _nested_checkout_refusal(
+    root: Path,
+    submodules: Iterable[str],
+    untracked: Iterable[str],
+    prefixes: tuple[str, ...],
+    source_paths: tuple[str, ...],
+) -> str | None:
+    """Why status in ``root`` may not enter a repository inside it: a populated submodule, or an untracked one.
+
+    Git takes the ``.git`` right there, never one further up, follows it, and
+    runs status of its own in a submodule.  Its sources obey
+    ``git_metadata_source_refusal``, and a submodule must also be the checkout
+    at that very place and hold no protected body
+    (``protected_body_checkout_refusal``, which goes on to the submodules
+    inside).  One that is not populated is not entered.
+    """
+    outer = _git_directories(root, prefixes, source_paths)
+    submodules = set(submodules)
+    for path in sorted(submodules | set(untracked)):
+        place = root / path
+        kind = "submodule" if path in submodules else "nested repository"
+        unproven = f"unreadable_metadata: {kind} {path}"
+        try:
+            if any(stat.S_ISLNK((root / name).lstat().st_mode) for name in (*_ancestors(path), path)):
+                return unproven
+            (place / ".git").lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            return unproven
+        inner = _git_directories(place, prefixes, source_paths)
+        if kind == "submodule" and (inner.git_dir is None or inner.git_dir == outer.git_dir):
+            return unproven
+        refusal = git_metadata_source_refusal(place, prefixes=prefixes, protected_paths=source_paths)
+        if not refusal and kind == "submodule":
+            if _git_metadata_path(place, "rev-parse", "--show-toplevel") != place.resolve():
+                return unproven
+            refusal = protected_body_checkout_refusal(place, prefixes=prefixes, source_paths=source_paths)
+        if refusal:
+            return f"{unproven}: {refusal}"
+    return None
 
 
 def protected_body_checkout_refusal(
@@ -282,29 +1343,47 @@ def protected_body_checkout_refusal(
     require_sparse: bool = False,
     target: str | None = None,
     frozen_paths: tuple[str, ...] = (),
+    source_paths: tuple[str, ...] = (),
 ) -> str | None:
     """Why status, hashing, copying, or checking ``target`` out could touch a domain body here.
 
     Runs before any of them, from configuration, index flags, untracked names
-    and ``lstat`` only.  HEAD and the index are read as a union: once either
-    tracks a domain entry (or ``require_sparse`` is set), the worktree must
+    and ``lstat`` only, and asks Git nothing until
+    ``git_metadata_source_refusal`` let it open those sources.  HEAD and the
+    index are read as a union: once either tracks a domain entry (or ``require_sparse`` is set), the worktree must
     carry exactly the domain's sparse patterns, HEAD and the index must record
     the same (mode, object) at every domain path, and every such entry must be
-    skip-worktree and absent from disk.  Untracked names are listed without any
-    exclude file, because status would open a ``.gitignore`` inside the domain;
-    any untracked domain entry refuses, whatever its kind.  An unreadable
-    answer refuses; it is never read as "nothing there".
+    skip-worktree and absent from disk.  Untracked entries are scanned via
+    ``dir_fd``/``lstat`` without spawning ``git ls-files --others`` or opening
+    any file (including nested ``.git`` files or ``.gitignore``); any untracked
+    domain entry refuses, whatever its kind, and non-directory nested ``.git``
+    entries refuse as unreadable metadata.  An unreadable answer refuses; it
+    is never read as "nothing there".  When ``core.sparseCheckout`` is not
+    ``true``, the remaining sparse metadata and all protected-body checks
+    still run so ``SPARSE_CHECKOUT_DISABLED`` is only returned when cone mode
+    is off, required metadata is readable, and every protected body is absent.
 
     ``target`` is a commit about to be checked out or merged here.  Its domain
     entries, read from tree objects only, need the same exclusion already in
     place, so a checkout without one is refused before Git writes anything,
     even when it holds no domain entry yet.
+
+    Status enters every populated submodule and asks an untracked repository
+    for its HEAD, so those are held to the same rules first
+    (``_nested_checkout_refusal``).  ``source_paths`` are the task's protected
+    paths, frozen or not: what Git may not open as a source of its own.
     """
     prefixes = _domain_prefixes(prefixes)
     root = Path(worktree_path)
+    source_paths = tuple(dict.fromkeys((*frozen_paths, *source_paths)))
+    unsafe_source = git_metadata_source_refusal(root, prefixes=prefixes, protected_paths=source_paths)
+    if unsafe_source:
+        return unsafe_source
     listed = _git_metadata(root, "ls-files", "-z", "-t", "--stage")
     if listed is None or listed.returncode != 0:
         return "unreadable_metadata: index"
+    all_indexed: set[str] = set()
+    submodule_paths: set[str] = set()
     indexed: dict[str, list[tuple[str, str, str, str]]] = {}
     for record in listed.stdout.split(b"\0"):
         if not record:
@@ -314,8 +1393,11 @@ def protected_body_checkout_refusal(
         if len(fields) != 4:
             return "unreadable_metadata: index"
         path = os.fsdecode(name)
+        tag, mode, object_id, stage = fields
+        all_indexed.add(path)
+        if mode == "160000":
+            submodule_paths.add(path)
         if in_protected_body_domain(path, prefixes, frozen_paths=frozen_paths):
-            tag, mode, object_id, stage = fields
             indexed.setdefault(path, []).append((tag, mode, object_id, stage))
     tracked: dict[str, tuple[str, str]] = {}
     born = _git_metadata(root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
@@ -331,29 +1413,46 @@ def protected_body_checkout_refusal(
         incoming = protected_body_tree_entries(root, target, prefixes, frozen_paths=frozen_paths)
         if incoming is None:
             return "unreadable_metadata: target tree"
+    sparse_disabled = False
     if indexed or tracked or incoming or require_sparse:
-        if _git_flag(root, "core.sparseCheckout") != "true":
-            return "protected_body_not_excluded: sparse checkout is not enabled"
-        if _git_flag(root, "core.sparseCheckoutCone") != "false":
+        sparse_enabled = _git_flag(root, "core.sparseCheckout")
+        if sparse_enabled is None:
+            return "unreadable_metadata: core.sparseCheckout"
+        sparse_disabled = sparse_enabled != "true"
+        sparse_cone = _git_flag(root, "core.sparseCheckoutCone")
+        if sparse_cone is None:
+            return "unreadable_metadata: core.sparseCheckoutCone"
+        if sparse_cone != "false":
             return "protected_body_not_excluded: sparse checkout is in cone mode"
-        patterns = _sparse_patterns(root)
+        patterns = _sparse_patterns(root, prefixes=prefixes, frozen_paths=frozen_paths)
         if patterns is None:
             return "unreadable_metadata: sparse patterns"
-        if patterns != list(protected_body_sparse_patterns(prefixes, frozen_paths=frozen_paths)):
+        if not sparse_disabled and patterns != list(protected_body_sparse_patterns(prefixes, frozen_paths=frozen_paths)):
             return SPARSE_PATTERN_DRIFT
+    body_refusal: str | None = None
     for path in sorted(set(indexed) | set(tracked)):
         stages = indexed.get(path, [])
         if not stages:
-            return f"protected_body_drift: {path} is in HEAD but not in the index"
+            if body_refusal is None:
+                body_refusal = f"protected_body_drift: {path} is in HEAD but not in the index"
+            continue
         if len(stages) != 1 or stages[0][3] != "0":
-            return f"protected_body_drift: {path} is unmerged in the index"
+            if body_refusal is None:
+                body_refusal = f"protected_body_drift: {path} is unmerged in the index"
+            continue
         tag, mode, object_id, _stage = stages[0]
         if path not in tracked:
-            return f"protected_body_drift: {path} is in the index but not in HEAD"
+            if body_refusal is None:
+                body_refusal = f"protected_body_drift: {path} is in the index but not in HEAD"
+            continue
         if (mode, object_id) != tracked[path]:
-            return f"protected_body_drift: {path} differs between HEAD and the index"
+            if body_refusal is None:
+                body_refusal = f"protected_body_drift: {path} differs between HEAD and the index"
+            continue
         if tag != "S":
-            return f"protected_body_materialized: {path} is not skip-worktree ({tag})"
+            if body_refusal is None:
+                body_refusal = f"protected_body_materialized: {path} is not skip-worktree ({tag})"
+            continue
         for candidate in [*_ancestors(path), path]:
             try:
                 metadata = (root / candidate).lstat()
@@ -362,19 +1461,42 @@ def protected_body_checkout_refusal(
             except OSError:
                 return f"unreadable_metadata: worktree {candidate}"
             if candidate == path:
-                return f"protected_body_present: {path}"
+                if body_refusal is None:
+                    body_refusal = f"protected_body_present: {path}"
+                break
             if stat.S_ISLNK(metadata.st_mode):
-                return f"protected_body_present: {candidate} is a symlink above {path}"
+                if body_refusal is None:
+                    body_refusal = f"protected_body_present: {candidate} is a symlink above {path}"
+                break
             if not stat.S_ISDIR(metadata.st_mode):
                 break
-    # No --exclude-standard: Git then opens no .gitignore while it lists.
-    untracked = _git_metadata(root, "ls-files", "-z", "--others")
-    if untracked is None or untracked.returncode != 0:
+    # Walk via dir_fd/lstat instead of ``git ls-files --others`` so no nested
+    # ``.git`` file or ``.gitignore`` is ever opened by a Git subprocess.
+    scan = _scan_untracked_worktree(
+        root,
+        all_indexed,
+        submodule_paths=submodule_paths,
+        descend_nested_repos=True,
+    )
+    if scan is None:
         return "unreadable_metadata: untracked entries"
-    for record in untracked.stdout.split(b"\0"):
-        path = os.fsdecode(record)
-        if record and in_protected_body_domain(path, prefixes, frozen_paths=frozen_paths):
-            return f"protected_body_present: {path} is untracked domain content"
+    if body_refusal is None:
+        for path in scan.entries:
+            if in_protected_body_domain(path, prefixes, frozen_paths=frozen_paths):
+                body_refusal = f"protected_body_present: {path} is untracked domain content"
+                break
+    if body_refusal is None and scan.unsafe_nested_git:
+        return "unreadable_metadata: untracked entries"
+    if body_refusal is None:
+        nested_refusal = _nested_checkout_refusal(
+            root, submodule_paths, [path[:-1] for path in scan.entries if path.endswith("/")], prefixes, source_paths
+        )
+        if nested_refusal:
+            return nested_refusal
+    if body_refusal is not None:
+        return f"{SPARSE_CHECKOUT_DISABLED}; {body_refusal}" if sparse_disabled else body_refusal
+    if sparse_disabled:
+        return SPARSE_CHECKOUT_DISABLED
     return None
 
 
@@ -520,8 +1642,7 @@ def _rule_file_refusal(path: Path, protected_name) -> str | None:
         return "its metadata cannot be read"
     if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
         return "it is not a regular file of its own"
-    parts = real.parts[1:]
-    if any(protected_name("/".join(parts[index:])) for index in range(len(parts))):
+    if _in_protected_location(real, protected_name):
         return "it names protected content"
     return None
 
@@ -651,8 +1772,10 @@ def drifted_checkout_loss_refusal(
 ) -> DriftedCheckoutProof:
     """Why replacing this checkout could lose work, or the HEAD it may be replaced at.
 
-    Asked only of a checkout refused with ``SPARSE_PATTERN_DRIFT``: its sparse
-    patterns are no longer the domain's, so status, diff and every other
+    Asked only of a checkout refused with one of ``REBUILDABLE_SPARSE_REFUSALS``
+    (``SPARSE_PATTERN_DRIFT`` or ``SPARSE_CHECKOUT_DISABLED``): its sparse
+    exclusion is no longer active or no longer matches the domain's, so status,
+    diff and every other
     reader that may hash a working file stay off it.  Everything here is
     metadata -- refs, the index with its recorded ``lstat`` data, tree
     objects, untracked names and the ignore rules outside every protected
@@ -759,21 +1882,20 @@ def drifted_checkout_loss_refusal(
     if set(tracked) - seen:
         return DriftedCheckoutProof(f"rebuild_refused: uncommitted removal of {sorted(set(tracked) - seen)[0]}")
 
-    # No --exclude-standard: listing opens no ignore file at all, and every
-    # name is listed, so a domain entry inside an untracked directory is seen.
-    others = _git_metadata(root, "ls-files", "-z", "--others")
-    # Git only warns about a directory it cannot list, so a warning is an unread answer.
-    if others is None or others.returncode != 0 or others.stderr:
+    # Walk via dir_fd/lstat instead of ``git ls-files --others`` so no nested
+    # ``.git`` file or ``.gitignore`` is ever opened by a Git subprocess.
+    scan = _scan_untracked_worktree(root, seen, descend_nested_repos=False)
+    if scan is None:
         return DriftedCheckoutProof("rebuild_refused: unreadable_metadata: untracked entries")
-    untracked = [os.fsdecode(record) for record in others.stdout.split(b"\0") if record]
+    untracked = scan.entries
     for path in untracked:
-        if path.endswith("/"):
-            # A repository of its own: Git lists none of its names, so none can be judged.
-            return DriftedCheckoutProof(f"rebuild_refused: nested repository {path} is not listed name by name")
         if in_domain(path):
             return DriftedCheckoutProof(f"rebuild_refused: untracked protected-domain entry {path}")
         if protected_path_conflict(path, protected_paths):
             return DriftedCheckoutProof(f"rebuild_refused: untracked protected entry {path}")
+        if path.endswith("/"):
+            # A repository of its own: Git lists none of its names, so none can be judged.
+            return DriftedCheckoutProof(f"rebuild_refused: nested repository {path} is not listed name by name")
     seeds = normalize_materialized_paths(materialized_paths) | normalize_materialized_paths(seed_records or ())
     generated = generated or {}
     written = [path for path in untracked if path in seeds or path in generated]
@@ -830,14 +1952,14 @@ def _git_metadata_path(cwd: Path, *args: str) -> Path | None:
     proc = _git_metadata(cwd, *args)
     if proc is None or proc.returncode != 0:
         return None
-    reported = os.fsdecode(proc.stdout).strip()
+    reported = os.fsdecode(proc.stdout).removesuffix("\n")
     if not reported:
         return None
     path = Path(reported)
     return (path if path.is_absolute() else cwd / path).resolve()
 
 
-def shares_git_common_dir(repo_root: Path | str, path: Path | str) -> bool:
+def shares_git_common_dir(repo_root: Path | str, path: Path | str, *, protected_paths: tuple[str, ...] = ()) -> bool:
     """``path`` is the top level of a worktree of ``repo_root``'s repository.
 
     Only the resolved Git common directory binds a checkout to a repository: a
@@ -847,6 +1969,8 @@ def shares_git_common_dir(repo_root: Path | str, path: Path | str) -> bool:
     try:
         repo_root = Path(repo_root)
         path = Path(path).resolve()
+        if any(git_metadata_source_refusal(place, protected_paths=protected_paths) for place in (repo_root, path)):
+            return False
         expected = _git_metadata_path(repo_root, "rev-parse", "--git-common-dir")
         if expected is None:
             return False
@@ -970,6 +2094,10 @@ def inspect_protected_git_metadata(
     if not protected:
         return ProtectedMetadataInspection(True, "no_protected_paths")
     root = Path(cwd)
+    unsafe_source = git_metadata_source_refusal(root, protected_paths=protected)
+    if unsafe_source:
+        reason, _, detail = unsafe_source.partition(": ")
+        return ProtectedMetadataInspection(False, reason, detail)
     requested = str(commit or "").strip()
     resolved = _git_metadata(root, "rev-parse", "--verify", "--quiet", f"{requested}^{{commit}}")
     if not requested or resolved is None or resolved.returncode != 0:
@@ -1096,11 +2224,13 @@ def protected_task_checkout_refusal(
     """
     frozen_paths = protected if frozen_base is not None else ()
     if worktree_path is not None and check_index:
-        body_refusal = protected_body_checkout_refusal(worktree_path, frozen_paths=frozen_paths)
+        body_refusal = protected_body_checkout_refusal(worktree_path, frozen_paths=frozen_paths, source_paths=protected)
         if body_refusal:
             return f"protected_metadata_refused: {body_refusal}"
     if checkout_into is not None:
-        body_refusal = protected_body_checkout_refusal(checkout_into, target=commit, frozen_paths=frozen_paths)
+        body_refusal = protected_body_checkout_refusal(
+            checkout_into, target=commit, frozen_paths=frozen_paths, source_paths=protected
+        )
         if body_refusal:
             return f"protected_metadata_refused: {body_refusal}"
     if not protected:
@@ -1933,7 +3063,7 @@ def inspect_worktree(
             if not metadata.ok:
                 body_refusal = f"{metadata.reason}: {metadata.detail}"
         if not body_refusal:
-            body_refusal = protected_body_checkout_refusal(path)
+            body_refusal = protected_body_checkout_refusal(path, source_paths=protected)
     if body_refusal:
         return WorktreeInspection(
             kind="protected_metadata_refused",
