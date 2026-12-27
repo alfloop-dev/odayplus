@@ -333,12 +333,21 @@ class State:
         return [run for run in self.runs if run not in self.settled]
 
 
-# The settlement view lets any later reread account for a FAILED run that read
-# and projected nothing. Every other unsuccessful run needs an approval.
+# The settlement view lets any later reread account for a FAILED run that read,
+# projected, and quarantined nothing and finished cleanly (started_at <= finished_at).
+# Every other unsuccessful run needs an approval.
+EMPTY_FAILURE_SQL = (
+    "run.status = 'FAILED' AND run.processed_count = 0 AND run.valid_loaded = 0 "
+    "AND run.quarantined_count = 0 AND run.finished_at IS NOT NULL "
+    "AND run.started_at <= run.finished_at "
+    "AND NOT EXISTS ("
+    "SELECT 1 FROM data_plane.canonical_lineage AS lineage WHERE lineage.run_id = run.run_id) "
+    "AND NOT EXISTS ("
+    "SELECT 1 FROM data_plane.quarantined_records AS quarantine WHERE quarantine.run_id = run.run_id)"
+)
 RUN_COLUMNS = (
-    "run_id::text, status, partition_key, window_start, window_end, started_at, "
-    "status <> 'SUCCEEDED' AND NOT (status = 'FAILED' AND processed_count = 0 AND NOT EXISTS ("
-    "SELECT 1 FROM data_plane.canonical_lineage AS lineage WHERE lineage.run_id = run.run_id))"
+    "run.run_id::text, run.status, run.partition_key, run.window_start, run.window_end, "
+    f"run.started_at, run.status <> 'SUCCEEDED' AND ({EMPTY_FAILURE_SQL}) IS NOT TRUE"
 )
 APPROVAL_COLUMNS = (
     "run_id::text, completion_run_id::text, run_status, reason, evidence_ref, approved_by, "
@@ -812,18 +821,21 @@ def judged_read(connect: Callable[[], Any], write: Write) -> Iterator[None]:
     Changing a stored order advances its clock, whatever the settlement decides
     later. A rolled-back rehearsal releases its locks before the raw load and
     the pipeline's own projection, so a concurrent writer can alter a stored
-    order in between. Instead, the call's own read is taken to its end and
+    order in between. Instead, for every step 58 (``daily_proof``) read, the
+    call's own read is taken to its end, window runs are re-checked against the
+    settlement view's empty-failure rule (including quarantined-only FAILED
+    runs that appeared after planning or source read), and non-empty reads are
     projected once inside a single canonical transaction that locks every
     existing order row (FOR SHARE, strictly after the store's advisory locks)
-    and atomically claims initially missing transaction_id keys via
-    INSERT ... ON CONFLICT (transaction_id) DO NOTHING RETURNING transaction_id
-    before store._upsert_transaction can run ON CONFLICT DO UPDATE over a
-    concurrent same-key SQL insert. If any stored order row changes, a missing
-    key is concurrently inserted, or any order would be quarantined, that
-    transaction is rolled back before any raw load. Otherwise the row locks,
-    advisory locks, and write locks on newly inserted keys stay held across
-    the raw load until the pipeline's final apply_batch matches the judged
-    envelopes and commits the transaction (or any abort rolls it back).
+    and relies on ``store._upsert_transaction(...)`` returning ``True`` for a
+    genuinely inserted missing ``transaction_id``. If the store returns
+    ``False`` (concurrent same-key insert) or does not return a boolean insert
+    result (e.g. older dev store without PR #2211), or if any stored order row
+    changes or any order would be quarantined, that transaction is rolled back
+    before any raw load. Otherwise the row locks, advisory locks, and write
+    locks on newly inserted keys stay held across the raw load until the
+    pipeline's final apply_batch matches the judged envelopes and commits the
+    transaction (or any abort rolls it back).
     """
     from apps.data_platform.config import DataPlaneConfig
     from apps.data_platform.contracts import ProjectionBatchResult, SourceKind
@@ -835,11 +847,42 @@ def judged_read(connect: Callable[[], Any], write: Write) -> Iterator[None]:
     owner_thread = threading.get_ident()
     pending: _PendingProjection | None = None
 
-    def project_and_lock(envelopes: list[Any], partition_key: str) -> _PendingProjection:
+    def project_and_lock(
+        envelopes: list[Any], window: Any, run_id: str
+    ) -> _PendingProjection | None:
         stack = ExitStack()
         try:
             connection = stack.enter_context(connect())
             stack.enter_context(connection.transaction())
+            window_needs_approval = [
+                row[0]
+                for row in connection.execute(
+                    f"SELECT run.run_id::text FROM data_plane.ingestion_runs AS run "  # nosec B608 -- constants
+                    "WHERE run.source_kind = 'orders' AND run.run_id <> %s::uuid "
+                    "AND ((run.window_start = %s AND run.window_end = %s) "
+                    "OR (run.window_start IS NULL AND run.partition_key = %s)) "
+                    f"AND run.status <> 'SUCCEEDED' AND ({EMPTY_FAILURE_SQL}) IS NOT TRUE "
+                    + (
+                        ""
+                        if write.settle
+                        else "AND NOT EXISTS ("
+                        "SELECT 1 FROM model_ready.order_run_settlements AS settled "
+                        "WHERE settled.run_id = run.run_id) "
+                    )
+                    + "ORDER BY run.started_at, run.run_id",
+                    (run_id, window.start, window.end, window.partition_key),
+                ).fetchall()
+            ]
+            unlisted = [run for run in window_needs_approval if run not in write.settle]
+            if unlisted:
+                raise Refused(
+                    f"{write.label}: unlisted runs of this day need approval, "
+                    f"nothing loaded: {unlisted}"
+                )
+            if not envelopes:
+                stack.close()
+                return None
+            partition_key = window.partition_key
             store = PsycopgCanonicalStore(
                 DataPlaneConfig.from_env(), connection_factory=lambda: nullcontext(connection)
             )
@@ -847,11 +890,11 @@ def judged_read(connect: Callable[[], Any], write: Write) -> Iterator[None]:
             new_rows: set[Any] = set()
             upsert = store._upsert_transaction
 
-            def locking_upsert(conn: Any, envelope: Any, projection: Any) -> None:
+            def locking_upsert(conn: Any, envelope: Any, projection: Any) -> bool:
                 # _guard_deleted has just acquired Level 1 (scope) and Level 2
                 # (canonical target) advisory locks; take FOR SHARE strictly after, or
-                # atomically claim a missing key before store._upsert_transaction can
-                # run ON CONFLICT DO UPDATE over a concurrent SQL insert.
+                # rely on store._upsert_transaction's ensured_transaction result when
+                # the key was initially missing.
                 tx_id = projection.transaction_id
                 if tx_id not in before_rows and tx_id not in new_rows:
                     row = conn.execute(
@@ -862,46 +905,20 @@ def judged_read(connect: Callable[[], Any], write: Write) -> Iterator[None]:
                     if row is not None:
                         before_rows[tx_id] = (row[0], row[1], row[2])
                     else:
-                        inserted = conn.execute(
-                            """
-                            INSERT INTO core.transactions (
-                                transaction_id, source_transaction_id, store_id, machine_id,
-                                member_id, event_time, observation_time, payment_time,
-                                gross_amount, discount_amount, net_amount, currency,
-                                payment_method, transaction_status, refund_of_transaction_id,
-                                price_schedule_id, promotion_id, source_system, ingested_at
-                            ) VALUES (
-                                %s, %s, %s, NULL, NULL, %s, %s, %s, %s, %s, %s, %s,
-                                %s, %s, NULL, NULL, NULL, 'fongniao_prod', %s
-                            )
-                            ON CONFLICT (transaction_id) DO NOTHING
-                            RETURNING transaction_id
-                            """,
-                            (
-                                projection.transaction_id,
-                                projection.source_id,
-                                projection.store_id,
-                                projection.event_time,
-                                projection.observation_time,
-                                projection.payment_time,
-                                projection.gross_amount,
-                                projection.discount_amount,
-                                projection.net_amount,
-                                projection.currency,
-                                projection.payment_method,
-                                projection.transaction_status,
-                                projection.ingested_at,
-                            ),
-                        ).fetchone()
-                        if inserted is None:
+                        inserted = upsert(conn, envelope, projection)
+                        if inserted is False:
                             raise Refused(
                                 f"{write.label}: concurrent insert of stored order "
                                 f"{projection.source_id!r}, nothing loaded"
                             )
-                        upsert(conn, envelope, projection)
+                        if inserted is not True:
+                            raise Refused(
+                                f"{write.label}: store._upsert_transaction did not return "
+                                f"an insert result for {projection.source_id!r}, nothing loaded"
+                            )
                         new_rows.add(tx_id)
-                        return
-                upsert(conn, envelope, projection)
+                        return True
+                return bool(upsert(conn, envelope, projection))
 
             store._upsert_transaction = locking_upsert  # type: ignore[method-assign]
             result = real_apply_batch(
@@ -974,8 +991,7 @@ def judged_read(connect: Callable[[], Any], write: Write) -> Iterator[None]:
             raise Refused(
                 f"{write.label}: the source has more than {limit - 1} orders, nothing loaded"
             )
-        if envelopes:
-            pending = project_and_lock(envelopes, window.partition_key)
+        pending = project_and_lock(envelopes, window, run_id)
         say(f"JUDGED {write.label}", orders=len(envelopes), read_to_end=True, changed=0)
         yield from envelopes
 
@@ -1065,7 +1081,7 @@ def reread(connect: Callable[[], Any], source: Any) -> str:
             busy = active_runs(UNGROUPED_LOADERS)
             if busy:
                 raise Refused(f"{write.label}: other jobs are active: {busy}")
-            judge = step.kind == "daily_proof" and bool(write.settle)
+            judge = step.kind == "daily_proof"
             pause = pause_before(
                 rows * SECONDS_PER_ROW + STEP_OVERHEAD_SECONDS, started
             )

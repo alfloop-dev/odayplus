@@ -1321,6 +1321,446 @@ def test_a_concurrent_sql_insert_after_the_read_is_serialized_by_the_guarded_tra
     ) == [("fongniao_prod", Decimal("102.25"))]
 
 
+def _empty_failed_day(dev: Dev, *, day: int = 0) -> str:
+    """Record a FAILED proof-day run with processed_count=0 and no lineage or quarantine."""
+    from uuid import uuid4
+
+    start, end = PROOF_DAYS[day]
+    window = BackfillWindow(start, end, "x").with_orders_business_day_key()
+    run_id = str(uuid4())
+    started = datetime.now(UTC) - timedelta(hours=2)
+    finished = started + timedelta(minutes=1)
+    dev.plane.sql(
+        "INSERT INTO data_plane.ingestion_runs ("
+        "run_id, source_database, source_kind, partition_key, status, "
+        "window_start, window_end, processed_count, valid_loaded, quarantined_count, "
+        "reconciled, partition_complete, error_type, error_message, started_at, finished_at"
+        ") VALUES (%s, 'fongniao_prod', 'orders', %s, 'FAILED', %s, %s, 0, 0, 0, "
+        "FALSE, FALSE, 'SimulatedFailure', 'SIMULATED', %s, %s)",
+        run_id, window.partition_key, start, end, started, finished,
+    )
+    assert dev.plane.sql(
+        "SELECT processed_count, valid_loaded, quarantined_count "
+        "FROM data_plane.ingestion_runs WHERE run_id = %s",
+        run_id,
+    ) == [(0, 0, 0)]
+    assert dev.plane.sql(
+        "SELECT 1 FROM data_plane.canonical_lineage WHERE run_id = %s", run_id
+    ) == []
+    assert dev.plane.sql(
+        "SELECT 1 FROM data_plane.quarantined_records WHERE run_id = %s", run_id
+    ) == []
+    return run_id
+
+
+def _inject_quarantine(dev: Dev, run_id: str, quarantine_kind: str) -> None:
+    if quarantine_kind == "quarantined-record":
+        dev.plane.sql(
+            "INSERT INTO data_plane.quarantined_records (source_snapshot_id, source_kind, source_id, "
+            "content_sha256, run_id, partition_key, reason_code, reason_detail) VALUES "
+            "(gen_random_uuid(), 'orders', 'order-q', 'q', %s, 'k', 'INVALID_AMOUNT', 'SIMULATED')",
+            run_id,
+        )
+    elif quarantine_kind == "quarantined-count":
+        dev.plane.sql(
+            "UPDATE data_plane.ingestion_runs SET quarantined_count = 1 WHERE run_id = %s",
+            run_id,
+        )
+    else:
+        raise ValueError(f"unknown quarantine_kind: {quarantine_kind}")
+
+
+def _clear_quarantine(dev: Dev, run_id: str) -> None:
+    dev.plane.sql("DELETE FROM data_plane.quarantined_records WHERE run_id = %s", run_id)
+    dev.plane.sql(
+        "UPDATE data_plane.ingestion_runs SET quarantined_count = 0 WHERE run_id = %s",
+        run_id,
+    )
+
+
+@contextmanager
+def _after_source_read(dev: Dev, action: Any) -> Iterator[list[str]]:
+    """Run ``action`` immediately after the source iterator yields its last envelope."""
+    real_iter = MongoSource.iter_envelopes
+    loads: list[str] = []
+    pending = [action]
+    load = dev.plane.runner._raw_loader.load
+
+    def counted(kind: Any, envelopes: Any) -> Any:
+        loads.extend(envelope.source_id for envelope in envelopes)
+        return load(kind, envelopes)
+
+    def hooked(
+        self: Any,
+        kind: Any,
+        window: Any,
+        *,
+        run_id: str,
+        resume_after: str | None,
+        limit: int,
+    ) -> Iterator[Any]:
+        yield from real_iter(
+            self, kind, window, run_id=run_id, resume_after=resume_after, limit=limit
+        )
+        if pending and kind is SourceKind.ORDERS:
+            pending.pop()()
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(dev.plane.runner._raw_loader, "load", counted)
+        patch.setattr(MongoSource, "iter_envelopes", hooked)
+        yield loads
+    assert not pending
+
+
+@pytest.mark.parametrize("recover_mode", ["omitted", "listed"])
+@pytest.mark.parametrize("quarantine_kind", ["quarantined-record", "quarantined-count"])
+def test_quarantined_only_failed_run_before_planning_refuses_before_any_load(
+    dev: Dev, capsys, quarantine_kind, recover_mode
+) -> None:
+    """processed_count=0, no lineage, quarantine-only FAILED with changed source order."""
+    assert dev.operate("reread", capsys, "1-3")[0] == 0
+    failed = _empty_failed_day(dev)
+    _inject_quarantine(dev, failed, quarantine_kind)
+    documents = dev.plane.orders.documents
+    target = dev.ids[9]
+    kept = documents[target]
+    documents[target] = kept | {"amount": 1.0}
+    recover = "" if recover_mode == "omitted" else failed
+    before, unchanged = dev.runs(), _stored(dev, [failed])
+    load = dev.plane.runner._raw_loader.load
+    loads: list[str] = []
+
+    def counted(kind: Any, envelopes: Any) -> Any:
+        loads.extend(envelope.source_id for envelope in envelopes)
+        return load(kind, envelopes)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(dev.plane.runner._raw_loader, "load", counted)
+        code, output = dev.operate("reread", capsys, "4-4", RECOVER_RUN_ID=recover)
+
+    assert code == 1, output
+    assert "JUDGED" not in output
+    assert loads == []
+    assert failed in dev.plane.unsettled()
+    if recover_mode == "omitted":
+        assert f"set RECOVER_RUN_ID to {failed}" in output, output
+        assert dev.runs() == before
+        assert _stored(dev, [failed]) == unchanged
+    else:
+        assert f"this read would change 1 stored orders, nothing loaded: ['{target}']" in output, output
+        assert '"order_clocks_changed": {"count": 0' in output
+        assert dev.runs()[:-1] == before and dev.runs()[-1][1] == "FAILED"
+        assert _stored(dev, [failed]) == unchanged
+
+    _clear_quarantine(dev, failed)
+    documents[target] = kept
+    code, output = dev.operate("reread", capsys, "4-4")
+    assert code == 0 and dev.plane.unsettled() == set(), output
+
+
+@pytest.mark.parametrize(
+    "context",
+    ["plain-omitted-changed-order", "recovery-omitted-alongside-cutoff"],
+)
+@pytest.mark.parametrize("quarantine_kind", ["quarantined-record", "quarantined-count"])
+def test_quarantined_only_failed_run_appearing_after_source_read_refuses_before_any_load(
+    dev: Dev, capsys, quarantine_kind, context
+) -> None:
+    """Quarantine added after source read on an initially-empty FAILED run refuses before raw load."""
+    assert dev.operate("reread", capsys, "1-3")[0] == 0
+    failed = _empty_failed_day(dev)
+    documents = dev.plane.orders.documents
+    target = dev.ids[9]
+    kept = documents[target]
+    if context == "plain-omitted-changed-order":
+        recover_ids: list[str] = []
+        documents[target] = kept | {"amount": 1.0}
+    else:
+        recover_ids = _cut_off_day(dev, "FAILED")
+    watched = [failed, *recover_ids]
+    before = dev.runs()
+    snapshot: list[Any] = []
+
+    def mutate_after_read() -> None:
+        _inject_quarantine(dev, failed, quarantine_kind)
+        snapshot.append(_stored(dev, watched))
+
+    with _after_source_read(dev, mutate_after_read) as loads:
+        code, output = dev.operate("reread", capsys, "4-4", RECOVER_RUN_ID=",".join(recover_ids))
+
+    assert code == 1, output
+    assert "JUDGED" not in output
+    assert loads == []
+    assert f"unlisted runs of this day need approval, nothing loaded: ['{failed}']" in output, output
+    assert len(snapshot) == 1 and _stored(dev, watched) == snapshot[0]
+    assert dev.runs()[:-1] == before and dev.runs()[-1][1] == "FAILED"
+    assert failed in dev.plane.unsettled()
+    assert set(recover_ids) <= dev.plane.unsettled()
+
+    _clear_quarantine(dev, failed)
+    documents[target] = kept
+    if recover_ids:
+        _recover_the_day(dev, capsys, recover_ids)
+    code, output = dev.operate("reread", capsys, "4-4")
+    assert code == 0 and dev.plane.unsettled() == set(), output
+
+
+@pytest.mark.parametrize("quarantine_kind", ["quarantined-record", "quarantined-count"])
+def test_listed_run_quarantined_after_source_read_with_changed_order_refuses_before_any_load(
+    dev: Dev, capsys, quarantine_kind
+) -> None:
+    """Listed FAILED run quarantined after source read with changed order refuses before raw load."""
+    assert dev.operate("reread", capsys, "1-3")[0] == 0
+    cut = _cut_off_day(dev, "FAILED")
+    documents = dev.plane.orders.documents
+    target = dev.ids[9]
+    kept = documents[target]
+    documents[target] = kept | {"amount": 1.0}
+    before = dev.runs()
+    snapshot: list[Any] = []
+
+    def mutate_after_read() -> None:
+        _inject_quarantine(dev, cut[0], quarantine_kind)
+        snapshot.append(_stored(dev, cut))
+
+    with _after_source_read(dev, mutate_after_read) as loads:
+        code, output = dev.operate("reread", capsys, "4-4", RECOVER_RUN_ID=",".join(cut))
+
+    assert code == 1, output
+    assert "JUDGED" not in output
+    assert loads == []
+    assert f"this read would change 1 stored orders, nothing loaded: ['{target}']" in output, output
+    assert len(snapshot) == 1 and _stored(dev, cut) == snapshot[0]
+    assert dev.runs()[:-1] == before and dev.runs()[-1][1] == "FAILED"
+    assert set(cut) <= dev.plane.unsettled()
+
+    _clear_quarantine(dev, cut[0])
+    documents[target] = kept
+    _recover_the_day(dev, capsys, cut)
+
+
+@pytest.mark.parametrize("anomaly", ["valid-loaded-nonzero", "finished-at-null"])
+def test_empty_failed_run_boundary_matches_settlement_view(dev: Dev, capsys, anomaly) -> None:
+    """FAILED with processed_count=0 but valid_loaded>0 or NULL finished_at needs approval."""
+    assert dev.operate("reread", capsys, "1-3")[0] == 0
+    failed = _empty_failed_day(dev)
+    if anomaly == "valid-loaded-nonzero":
+        dev.plane.sql(
+            "UPDATE data_plane.ingestion_runs SET valid_loaded = 1 WHERE run_id = %s", failed
+        )
+    else:
+        dev.plane.sql(
+            "UPDATE data_plane.ingestion_runs SET finished_at = NULL WHERE run_id = %s", failed
+        )
+    before, unchanged = dev.runs(), _stored(dev, [failed])
+    code, output = dev.operate("reread", capsys, "4-4")
+    assert code == 1 and f"set RECOVER_RUN_ID to {failed}" in output, output
+    assert "START" not in output
+    assert dev.runs() == before and _stored(dev, [failed]) == unchanged
+
+    # Restoring genuine empty-failure invariants lets step 4 proceed without RECOVER_RUN_ID.
+    dev.plane.sql(
+        "UPDATE data_plane.ingestion_runs SET valid_loaded = 0, "
+        "finished_at = started_at + interval '1 minute' WHERE run_id = %s",
+        failed,
+    )
+    code, output = dev.operate("reread", capsys, "4-4")
+    assert code == 0 and dev.plane.unsettled() == set(), output
+
+
+def test_an_uncommitted_concurrent_insert_that_rolls_back_allows_recovery(
+    dev: Dev, capsys
+) -> None:
+    """When a concurrent same-key INSERT rolls back, ensured_transaction returns True and recovers."""
+    from apps.data_platform.identifiers import store_id_for_place, transaction_id_for_source
+
+    assert dev.operate("reread", capsys, "1-3")[0] == 0
+    cut = _cut_off_day(dev, "FAILED", "RECONCILIATION_FAILED")
+    new_order = dev._order(9, number=0)
+    new_tx_id = transaction_id_for_source(new_order)
+    store_id = store_id_for_place(PLACE)
+    before = dev.runs()
+    inserted_event = threading.Event()
+    racer_error: list[BaseException] = []
+
+    class _RacerRollback(RuntimeError):
+        pass
+
+    def run_racer_and_rollback() -> None:
+        try:
+            with dev.plane.connect() as racer_conn, racer_conn.transaction():
+                _insert_external_transaction(
+                    racer_conn,
+                    new_tx_id,
+                    store_id,
+                    new_order,
+                    amount=Decimal("777.00"),
+                    observation_time=datetime(2026, 2, 1, 1, 2, 3, tzinfo=UTC),
+                    ingested_at=datetime(2026, 2, 1, 4, 5, 6, tzinfo=UTC),
+                )
+                inserted_event.set()
+                _wait_for_pg_lock_waiter(dev, timeout=10.0)
+                raise _RacerRollback("rollback concurrent insert")
+        except _RacerRollback:
+            pass
+        except BaseException as exc:  # noqa: BLE001
+            inserted_event.set()
+            racer_error.append(exc)
+
+    thread = threading.Thread(target=run_racer_and_rollback, name="concurrent-insert-rollback")
+    thread.start()
+    assert inserted_event.wait(timeout=5.0)
+    code, output = dev.operate("reread", capsys, "4-4", RECOVER_RUN_ID=",".join(cut))
+    thread.join(timeout=10.0)
+    assert not thread.is_alive()
+    assert racer_error == []
+    assert code == 0 and "JUDGED step 4 recovery" in output, output
+    _one_reread_of_the_day(dev, before, cut)
+    assert dev.plane.sql(
+        "SELECT source_system, net_amount FROM core.transactions WHERE transaction_id = %s",
+        new_tx_id,
+    ) == [("fongniao_prod", Decimal("102.25"))]
+
+
+def test_a_concurrent_insert_of_a_different_order_during_judgment_succeeds(
+    dev: Dev, capsys
+) -> None:
+    """A concurrent INSERT of a different transaction_id does not conflict and stays intact."""
+    from apps.data_platform.identifiers import store_id_for_place, transaction_id_for_source
+
+    assert dev.operate("reread", capsys, "1-3")[0] == 0
+    cut = _cut_off_day(dev, "FAILED", "RECONCILIATION_FAILED")
+    new_order = dev._order(9, number=0)
+    new_tx_id = transaction_id_for_source(new_order)
+    other_order = f"{PLACE}-ORD-20260110-OTHER"
+    other_tx_id = transaction_id_for_source(other_order)
+    store_id = store_id_for_place(PLACE)
+    other_obs = datetime(2026, 2, 2, 1, 2, 3, tzinfo=UTC)
+    other_ing = datetime(2026, 2, 2, 4, 5, 6, tzinfo=UTC)
+    before = dev.runs()
+    real_connect = dev.driver._connect
+    fired = False
+
+    class _ProxyCursor:
+        def __init__(self, cursor: Any) -> None:
+            self._cursor = cursor
+
+        def fetchone(self) -> Any:
+            nonlocal fired
+            row = self._cursor.fetchone()
+            if row is None and not fired:
+                fired = True
+                with dev.plane.connect() as ext_conn, ext_conn.transaction():
+                    _insert_external_transaction(
+                        ext_conn,
+                        other_tx_id,
+                        store_id,
+                        other_order,
+                        amount=Decimal("555.00"),
+                        observation_time=other_obs,
+                        ingested_at=other_ing,
+                    )
+            return row
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._cursor, name)
+
+    class _ProxyConnection:
+        def __init__(self, conn: Any) -> None:
+            self._conn = conn
+
+        def execute(self, query: Any, params: Any = None, *args: Any, **kwargs: Any) -> Any:
+            cursor = self._conn.execute(query, params, *args, **kwargs)
+            if (
+                not fired
+                and "FOR SHARE" in str(query)
+                and params is not None
+                and new_tx_id in params
+            ):
+                return _ProxyCursor(cursor)
+            return cursor
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._conn, name)
+
+    @contextmanager
+    def proxied_connect() -> Iterator[Any]:
+        with real_connect() as conn:
+            yield _ProxyConnection(conn)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(dev.driver, "_connect", proxied_connect)
+        code, output = dev.operate("reread", capsys, "4-4", RECOVER_RUN_ID=",".join(cut))
+
+    assert fired
+    assert code == 0 and "JUDGED step 4 recovery" in output, output
+    _one_reread_of_the_day(dev, before, cut)
+    assert dev.plane.sql(
+        "SELECT source_system, net_amount FROM core.transactions WHERE transaction_id = %s",
+        new_tx_id,
+    ) == [("fongniao_prod", Decimal("102.25"))]
+    assert dev.plane.sql(
+        "SELECT source_system, net_amount, observation_time, ingested_at "
+        "FROM core.transactions WHERE transaction_id = %s",
+        other_tx_id,
+    ) == [("external_sql_writer", Decimal("555.00"), other_obs, other_ing)]
+
+
+@pytest.mark.parametrize("fake_return", [None, 1, "yes"])
+def test_a_missing_upsert_insert_result_refuses_and_rolls_back_before_any_load(
+    dev: Dev, capsys, fake_return
+) -> None:
+    """If store._upsert_transaction does not return a bool singleton, refuse and roll back."""
+    from apps.data_platform.identifiers import transaction_id_for_source
+    from apps.data_platform.store import PsycopgCanonicalStore
+
+    assert dev.operate("reread", capsys, "1-3")[0] == 0
+    cut = _cut_off_day(dev, "FAILED", "RECONCILIATION_FAILED")
+    new_order = dev._order(9, number=0)
+    new_tx_id = transaction_id_for_source(new_order)
+    before, unchanged = dev.runs(), _stored(dev, cut)
+    real_upsert = PsycopgCanonicalStore._upsert_transaction
+    loads: list[str] = []
+    load = dev.plane.runner._raw_loader.load
+
+    def counted(kind: Any, envelopes: Any) -> Any:
+        loads.extend(envelope.source_id for envelope in envelopes)
+        return load(kind, envelopes)
+
+    def non_bool_upsert(self: Any, conn: Any, env: Any, proj: Any) -> Any:
+        real_upsert(self, conn, env, proj)
+        return fake_return
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(dev.plane.runner._raw_loader, "load", counted)
+        patch.setattr(PsycopgCanonicalStore, "_upsert_transaction", non_bool_upsert)
+        code, output = dev.operate("reread", capsys, "4-4", RECOVER_RUN_ID=",".join(cut))
+
+    assert code == 1 and "JUDGED" not in output, output
+    assert "did not return an insert result" in output, output
+    assert loads == []
+    assert _stored(dev, cut) == unchanged
+    assert dev.plane.sql(
+        "SELECT 1 FROM core.transactions WHERE transaction_id = %s", new_tx_id
+    ) == []
+    assert dev.plane.sql(
+        "SELECT 1 FROM data_plane.canonical_lineage WHERE source_id = %s", new_order
+    ) == []
+    assert dev.plane.sql(
+        "SELECT 1 FROM data_plane.transaction_authority WHERE transaction_id = %s", new_tx_id
+    ) == []
+    assert dev.plane.sql(
+        "SELECT 1 FROM fongniao_raw.raw_orders WHERE source_document->>'_id' = %s", new_order
+    ) == []
+    assert dev.runs()[:-1] == before and dev.runs()[-1][1] == "FAILED"
+    assert set(cut) <= dev.plane.unsettled()
+
+
+def test_driver_does_not_duplicate_transaction_insert_sql() -> None:
+    """Driver must rely on store._upsert_transaction instead of copying its INSERT SQL."""
+    assert "INSERT INTO core.transactions" not in DRIVER.read_text()
+
+
 def test_a_raw_load_failure_after_judgment_rolls_back_the_pending_projection(dev: Dev, capsys) -> None:
     """If raw loading fails after judgment, the open canonical transaction rolls back completely."""
     assert dev.operate("reread", capsys, "1-3")[0] == 0
