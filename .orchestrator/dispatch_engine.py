@@ -557,6 +557,24 @@ def reconcile_task_reality(config: dict[str, Any], status: dict[str, Any]) -> bo
         # corruption.
         return False
 
+    # The shared rules intentionally skip malformed entries. That is safe for
+    # reporting obligations, but not proof that progress may be erased. Check
+    # only the envelope here, once per snapshot; ai_status owns all semantics.
+    board_readable = True
+    for field in ("blockers", "handoffs"):
+        entries = status.get(field, [])
+        required_keys = ("task_id", "status", "to") if field == "handoffs" else ("task_id", "status")
+        if not isinstance(entries, (list, tuple)) or any(
+            not isinstance(entry, dict)
+            or any(
+                not isinstance(entry.get(key), str) or not entry[key].strip()
+                for key in required_keys
+            )
+            for entry in entries
+        ):
+            board_readable = False
+            break
+
     def probe(task: dict[str, Any]) -> dict[str, Any]:
         try:
             pr_number = int(task.get("pr_number") or 0)
@@ -565,13 +583,22 @@ def reconcile_task_reality(config: dict[str, Any], status: dict[str, Any]) -> bo
         # A route bound to a committed merge_group recovery cause is that
         # recovery's admission record, not a stale merge attempt; a recovery
         # the cause rule cannot resolve keeps it as evidence, fail-closed.
-        return {
+        reality: dict[str, Any] = {
             "pull_request": _pull_request_record(pr_number, str(this_repo)) if pr_number > 0 else None,
             "branch_exists": str(task.get("branch") or "") in remote_branches,
             "merge_group_recovery": runtime_ai_status.merge_group_route_recovery_hold(
                 task, status.get("handoffs")
             ),
         }
+        reality["board_obligation_reason"] = (
+            runtime_ai_status.task_unresolved_board_obligation_reason(task, state=status)
+            if board_readable else "unreadable board obligations"
+        )
+        reality["waiting_for_is_historical"] = (
+            board_readable
+            and runtime_ai_status.waiting_for_is_historical_resolved_pointer(task, status)
+        )
+        return reality
 
     results = task_reality.reconcile_tasks(tasks, probe=probe)
     if not results:
