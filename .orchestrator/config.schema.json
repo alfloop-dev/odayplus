@@ -1216,22 +1216,11 @@
             "enabled": {
               "type": "boolean"
             },
-            "reassign_after_reopens": {
-              "type": "integer",
-              "minimum": 2
-            },
             "eligible_statuses": {
               "type": "array",
               "items": {
                 "type": "string"
               }
-            },
-            "require_different_account_pool": {
-              "type": "boolean"
-            },
-            "escalate_to_human_after_reopens": {
-              "type": "integer",
-              "minimum": 0
             }
           },
           "additionalProperties": false

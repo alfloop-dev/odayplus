@@ -10,10 +10,14 @@ already projected records.
 
 from __future__ import annotations
 
+import hashlib
 import json
-from collections.abc import Iterator
-from contextlib import contextmanager
+import threading
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -21,16 +25,24 @@ from uuid import uuid4
 import pytest
 
 from apps.data_platform.config import DataPlaneConfig
-from apps.data_platform.contracts import BackfillWindow, SourceKind
+from apps.data_platform.contracts import (
+    BackfillWindow,
+    QuarantineReason,
+    SourceEnvelope,
+    SourceKind,
+)
 from apps.data_platform.dlt_runtime import RawLoadResult
 from apps.data_platform.identifiers import (
     brand_id_for_merchant,
+    snapshot_id_for_content,
     store_id_for_place,
     tenant_id_for_merchant,
+    transaction_id_for_source,
 )
+from apps.data_platform.mapping import SourceContractError, project_transaction
 from apps.data_platform.pipeline import DataPlaneRunner
 from apps.data_platform.source import MongoSource
-from apps.data_platform.store import PsycopgCanonicalStore
+from apps.data_platform.store import PsycopgCanonicalStore, _PostgresLookup
 from product_ops.data_platform import backfill
 from product_ops.modeling.install_views import ModelReadyViewInstaller
 
@@ -823,3 +835,662 @@ def test_the_dev_reread_plan_settles_every_recorded_dev_run(plane: Plane) -> Non
     # as the legacy daily run of that day, which then vetoes it.
     read_days(datetime(2026, 12, 21, tzinfo=UTC), datetime(2026, 12, 22, tzinfo=UTC))
     assert len(plane.unsettled()) == 1
+
+
+class _ConcurrentInsertRefused(RuntimeError):
+    """Caller rejected an upsert because the transaction row already existed."""
+
+
+class _CallerRollbackSentinel(RuntimeError):
+    """Sentinel used to force rollback of the caller's outer transaction."""
+
+
+def _order_envelope(
+    run_id: str,
+    source_id: str,
+    *,
+    amount: Decimal,
+    observed_at: datetime,
+    source_kind: SourceKind = SourceKind.ORDERS,
+    event_time: datetime | None = None,
+) -> SourceEnvelope:
+    timestamp = event_time or _at(1, 2)
+    payment_time = timestamp + timedelta(minutes=5)
+    if source_kind is SourceKind.ORDERS:
+        document: dict[str, Any] = {
+            "_id": source_id,
+            "orderId": source_id,
+            "merchant": MERCHANT,
+            "place": PLACE,
+            "state": "TRADE_SUCCESS",
+            "amount": str(amount),
+            "currency": "TWD",
+            "payment": {"payGateway": "linepay"},
+            "createdAt": timestamp,
+            "updatedAt": payment_time,
+        }
+    elif source_kind is SourceKind.TRANSACTION:
+        document = {
+            "_id": source_id,
+            "orderId": source_id,
+            "merchant": MERCHANT,
+            "place": PLACE,
+            "status": "succeeded",
+            "amount": str(amount),
+            "amountPaid": str(amount),
+            "currency": "TWD",
+            "payGateway": "linepay",
+            "createdAt": timestamp,
+            "updatedAt": payment_time,
+        }
+    else:
+        raise ValueError(f"Unsupported synthetic source kind: {source_kind}")
+    digest = hashlib.sha256(
+        f"{source_kind.value}:{source_id}:{amount}".encode()
+    ).hexdigest()
+    snapshot_id = str(snapshot_id_for_content(source_kind.value, source_id, digest))
+    return SourceEnvelope(
+        source_kind=source_kind,
+        source_id=source_id,
+        source_document=document,
+        source_updated_at=payment_time,
+        observed_at=observed_at,
+        source_snapshot_id=snapshot_id,
+        content_sha256=digest,
+        run_id=run_id,
+    )
+
+
+def _insert_external_transaction(
+    conn: Any,
+    tx_id: Any,
+    store_id: Any,
+    source_id: str,
+    *,
+    amount: Decimal,
+    observation_time: datetime,
+    ingested_at: datetime,
+    source_system: str = "external_sql_writer",
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO core.transactions (
+            transaction_id, source_transaction_id, store_id, machine_id,
+            member_id, event_time, observation_time, payment_time,
+            gross_amount, discount_amount, net_amount, currency,
+            payment_method, transaction_status, refund_of_transaction_id,
+            price_schedule_id, promotion_id, source_system, ingested_at
+        ) VALUES (
+            %s, %s, %s, NULL, NULL, %s, %s, %s, %s, 0.00, %s, 'TWD',
+            'cash', 'succeeded', NULL, NULL, NULL, %s, %s
+        )
+        """,
+        (
+            tx_id,
+            source_id,
+            store_id,
+            observation_time,
+            observation_time,
+            observation_time,
+            amount,
+            amount,
+            source_system,
+            ingested_at,
+        ),
+    )
+
+
+def _wait_for_pg_lock_waiter(plane: Plane, *, timeout: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with plane.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT 1
+                FROM pg_locks AS l
+                JOIN pg_stat_activity AS a ON a.pid = l.pid
+                WHERE NOT l.granted
+                  AND a.datname = current_database()
+                  AND l.pid <> pg_backend_pid()
+                LIMIT 1
+                """
+            ).fetchone()
+        if row is not None:
+            return
+        time.sleep(0.02)
+    raise TimeoutError("Timed out waiting for PostgreSQL lock waiter")
+
+
+def _guarded_apply_new_order(
+    plane: Plane,
+    envelope: SourceEnvelope,
+    *,
+    observed: list[bool] | None = None,
+    after_for_share: Callable[[], None] | None = None,
+    rollback_after_upsert: bool = False,
+) -> Any:
+    results = observed if observed is not None else []
+    with plane.connect() as connection, connection.transaction():
+        guarded_store = PsycopgCanonicalStore(
+            plane.config, connection_factory=lambda: nullcontext(connection)
+        )
+        real_upsert = guarded_store._upsert_transaction
+
+        def guarded_upsert(conn: Any, env: SourceEnvelope, proj: Any) -> bool:
+            existing = conn.execute(
+                "SELECT ctid::text, observation_time, ingested_at "
+                "FROM core.transactions WHERE transaction_id = %s FOR SHARE",
+                (proj.transaction_id,),
+            ).fetchone()
+            assert existing is None
+            if after_for_share is not None:
+                after_for_share()
+            inserted = real_upsert(conn, env, proj)
+            results.append(inserted)
+            if inserted is not True:
+                raise _ConcurrentInsertRefused(
+                    f"concurrent insert of stored order {proj.source_id!r}"
+                )
+            return inserted
+
+        guarded_store._upsert_transaction = guarded_upsert  # type: ignore[method-assign]
+        batch_result = guarded_store.apply_batch(
+            envelope.source_kind, [envelope], partition_key="SIMULATED"
+        )
+        if rollback_after_upsert:
+            raise _CallerRollbackSentinel("forced rollback after upsert")
+        return batch_result
+
+
+def test_upsert_transaction_distinguishes_first_insert_replay_update_and_authority_precedence(
+    plane: Plane,
+) -> None:
+    run_id = str(uuid4())
+    plane.store.begin_run(run_id, SourceKind.ORDERS, "SIMULATED", None, _at(1, 0))
+    source_id = "SIMULATED-insert-result-001"
+    tx_id = transaction_id_for_source(source_id)
+    t1 = _at(1, 4)
+    env1 = _order_envelope(run_id, source_id, amount=Decimal("100.00"), observed_at=t1)
+
+    with plane.connect() as conn, conn.transaction():
+        lookup = _PostgresLookup(conn)
+        proj1 = project_transaction(env1, lookup)
+        inserted = plane.store._upsert_transaction(conn, env1, proj1)
+        plane.store._record_lineage(
+            conn, env1, proj1.tenant_id, "core.transactions", proj1.transaction_id
+        )
+    assert inserted is True
+    assert plane.sql(
+        "SELECT source_kind, authority_rank, source_snapshot_id::text "
+        "FROM data_plane.transaction_authority WHERE transaction_id = %s",
+        tx_id,
+    ) == [("orders", 1, env1.source_snapshot_id)]
+    assert plane.sql(
+        "SELECT source_snapshot_id::text, content_sha256 "
+        "FROM data_plane.canonical_lineage WHERE source_id = %s",
+        source_id,
+    ) == [(env1.source_snapshot_id, env1.content_sha256)]
+
+    # Age clocks so any unnecessary write is immediately visible.
+    age = timedelta(days=5)
+    plane.sql(
+        "UPDATE core.transactions SET observation_time = observation_time - %s, "
+        "ingested_at = ingested_at - %s WHERE transaction_id = %s",
+        age, age, tx_id,
+    )
+    plane.sql(
+        "UPDATE data_plane.canonical_lineage SET projected_at = projected_at - %s "
+        "WHERE source_id = %s",
+        age, source_id,
+    )
+    snapshot = plane.sql(
+        "SELECT ctid::text, observation_time, ingested_at, net_amount "
+        "FROM core.transactions WHERE transaction_id = %s",
+        tx_id,
+    )
+    lineage_before = plane.sql(
+        "SELECT source_snapshot_id::text, content_sha256, projected_at "
+        "FROM data_plane.canonical_lineage WHERE source_id = %s",
+        source_id,
+    )
+
+    # Exact replay returns False and keeps both clocks and the stored tuple.
+    replay_env = SourceEnvelope(
+        source_kind=env1.source_kind,
+        source_id=env1.source_id,
+        source_document=dict(env1.source_document),
+        source_updated_at=env1.source_updated_at,
+        observed_at=t1 + timedelta(hours=2),
+        source_snapshot_id=env1.source_snapshot_id,
+        content_sha256=env1.content_sha256,
+        run_id=run_id,
+    )
+    with plane.connect() as conn, conn.transaction():
+        lookup = _PostgresLookup(conn)
+        replay_proj = project_transaction(replay_env, lookup)
+        replayed = plane.store._upsert_transaction(conn, replay_env, replay_proj)
+    assert replayed is False
+    assert plane.sql(
+        "SELECT ctid::text, observation_time, ingested_at, net_amount "
+        "FROM core.transactions WHERE transaction_id = %s",
+        tx_id,
+    ) == snapshot
+    assert plane.sql(
+        "SELECT source_snapshot_id::text, content_sha256, projected_at "
+        "FROM data_plane.canonical_lineage WHERE source_id = %s",
+        source_id,
+    ) == lineage_before
+
+    # Same-source content update returns False (row already existed) and advances clocks.
+    t2 = t1 + timedelta(hours=3)
+    env2 = _order_envelope(run_id, source_id, amount=Decimal("150.00"), observed_at=t2)
+    with plane.connect() as conn, conn.transaction():
+        lookup = _PostgresLookup(conn)
+        proj2 = project_transaction(env2, lookup)
+        updated = plane.store._upsert_transaction(conn, env2, proj2)
+        plane.store._record_lineage(
+            conn, env2, proj2.tenant_id, "core.transactions", proj2.transaction_id
+        )
+    assert updated is False
+    updated_row = plane.sql(
+        "SELECT net_amount, observation_time, ingested_at "
+        "FROM core.transactions WHERE transaction_id = %s",
+        tx_id,
+    )
+    assert updated_row == [(Decimal("150.00"), t2, t2)]
+    assert plane.sql(
+        "SELECT source_kind, authority_rank, source_snapshot_id::text "
+        "FROM data_plane.transaction_authority WHERE transaction_id = %s",
+        tx_id,
+    ) == [("orders", 1, env2.source_snapshot_id)]
+    lineage_after_update = plane.sql(
+        "SELECT source_snapshot_id::text, content_sha256 "
+        "FROM data_plane.canonical_lineage WHERE source_id = %s ORDER BY projected_at, source_snapshot_id",
+        source_id,
+    )
+
+    # Lower-priority TRANSACTION (rank 2) is rejected without modifying row, clocks, or lineage.
+    low_env = _order_envelope(
+        run_id,
+        source_id,
+        amount=Decimal("50.00"),
+        observed_at=t2 + timedelta(hours=1),
+        source_kind=SourceKind.TRANSACTION,
+    )
+    with pytest.raises(SourceContractError) as exc_info:
+        with plane.connect() as conn, conn.transaction():
+            lookup = _PostgresLookup(conn)
+            low_proj = project_transaction(low_env, lookup)
+            plane.store._upsert_transaction(conn, low_env, low_proj)
+    assert exc_info.value.reason_code is QuarantineReason.SOURCE_SUPERSEDED
+    assert plane.sql(
+        "SELECT net_amount, observation_time, ingested_at "
+        "FROM core.transactions WHERE transaction_id = %s",
+        tx_id,
+    ) == updated_row
+    assert plane.sql(
+        "SELECT source_kind, authority_rank, source_snapshot_id::text "
+        "FROM data_plane.transaction_authority WHERE transaction_id = %s",
+        tx_id,
+    ) == [("orders", 1, env2.source_snapshot_id)]
+    assert plane.sql(
+        "SELECT source_snapshot_id::text, content_sha256 "
+        "FROM data_plane.canonical_lineage WHERE source_id = %s ORDER BY projected_at, source_snapshot_id",
+        source_id,
+    ) == lineage_after_update
+
+    # Authority upgrade: TRANSACTION (rank 2) inserts first -> ORDERS (rank 1) takes over -> TRANSACTION rejected.
+    upgrade_id = "SIMULATED-insert-result-002"
+    upgrade_tx = transaction_id_for_source(upgrade_id)
+    tx_env = _order_envelope(
+        run_id,
+        upgrade_id,
+        amount=Decimal("200.00"),
+        observed_at=t1,
+        source_kind=SourceKind.TRANSACTION,
+    )
+    with plane.connect() as conn, conn.transaction():
+        lookup = _PostgresLookup(conn)
+        tx_proj = project_transaction(tx_env, lookup)
+        assert plane.store._upsert_transaction(conn, tx_env, tx_proj) is True
+        plane.store._record_lineage(
+            conn, tx_env, tx_proj.tenant_id, "core.transactions", tx_proj.transaction_id
+        )
+    assert plane.sql(
+        "SELECT source_kind, authority_rank FROM data_plane.transaction_authority WHERE transaction_id = %s",
+        upgrade_tx,
+    ) == [("transaction", 2)]
+
+    ord_env = _order_envelope(
+        run_id,
+        upgrade_id,
+        amount=Decimal("220.00"),
+        observed_at=t2,
+        source_kind=SourceKind.ORDERS,
+    )
+    with plane.connect() as conn, conn.transaction():
+        lookup = _PostgresLookup(conn)
+        ord_proj = project_transaction(ord_env, lookup)
+        assert plane.store._upsert_transaction(conn, ord_env, ord_proj) is False
+        plane.store._record_lineage(
+            conn, ord_env, ord_proj.tenant_id, "core.transactions", ord_proj.transaction_id
+        )
+    assert plane.sql(
+        "SELECT net_amount, observation_time, ingested_at FROM core.transactions WHERE transaction_id = %s",
+        upgrade_tx,
+    ) == [(Decimal("220.00"), t2, t2)]
+    assert plane.sql(
+        "SELECT source_kind, authority_rank, source_snapshot_id::text "
+        "FROM data_plane.transaction_authority WHERE transaction_id = %s",
+        upgrade_tx,
+    ) == [("orders", 1, ord_env.source_snapshot_id)]
+    with pytest.raises(SourceContractError) as exc_info:
+        with plane.connect() as conn, conn.transaction():
+            lookup = _PostgresLookup(conn)
+            plane.store._upsert_transaction(conn, tx_env, project_transaction(tx_env, lookup))
+    assert exc_info.value.reason_code is QuarantineReason.SOURCE_SUPERSEDED
+
+    # Existing apply_batch caller ignores the return value cleanly.
+    batch_id = "SIMULATED-insert-result-003"
+    batch_tx = transaction_id_for_source(batch_id)
+    batch_env = _order_envelope(run_id, batch_id, amount=Decimal("300.00"), observed_at=t1)
+    first_batch = plane.store.apply_batch(SourceKind.ORDERS, [batch_env], partition_key="p")
+    assert first_batch.quarantine_reason_counts == {}
+    assert len(first_batch.valid_snapshot_checksums) == 1
+    plane.sql(
+        "UPDATE core.transactions SET observation_time = observation_time - %s, "
+        "ingested_at = ingested_at - %s WHERE transaction_id = %s",
+        age, age, batch_tx,
+    )
+    batch_snapshot = plane.sql(
+        "SELECT ctid::text, observation_time, ingested_at, net_amount "
+        "FROM core.transactions WHERE transaction_id = %s",
+        batch_tx,
+    )
+    batch_replay = SourceEnvelope(
+        source_kind=batch_env.source_kind,
+        source_id=batch_env.source_id,
+        source_document=dict(batch_env.source_document),
+        source_updated_at=batch_env.source_updated_at,
+        observed_at=t2,
+        source_snapshot_id=batch_env.source_snapshot_id,
+        content_sha256=batch_env.content_sha256,
+        run_id=run_id,
+    )
+    second_batch = plane.store.apply_batch(SourceKind.ORDERS, [batch_replay], partition_key="p")
+    assert second_batch.quarantine_reason_counts == {}
+    assert len(second_batch.valid_snapshot_checksums) == 1
+    assert plane.sql(
+        "SELECT ctid::text, observation_time, ingested_at, net_amount "
+        "FROM core.transactions WHERE transaction_id = %s",
+        batch_tx,
+    ) == batch_snapshot
+
+
+@pytest.mark.parametrize("race", ["committed-after-for-share", "uncommitted-before-for-share"])
+def test_two_connection_concurrent_insert_of_missing_id_returns_false_and_rolls_back(
+    plane: Plane, race: str
+) -> None:
+    run_id = str(uuid4())
+    plane.store.begin_run(run_id, SourceKind.ORDERS, "SIMULATED", None, _at(1, 0))
+    source_id = f"SIMULATED-race-{race}"
+    tx_id = transaction_id_for_source(source_id)
+    store_id = store_id_for_place(PLACE)
+    assert plane.sql("SELECT 1 FROM core.transactions WHERE transaction_id = %s", tx_id) == []
+
+    external_amount = Decimal("777.00")
+    external_obs = datetime(2026, 2, 1, 1, 2, 3, tzinfo=UTC)
+    external_ing = datetime(2026, 2, 1, 4, 5, 6, tzinfo=UTC)
+    envelope = _order_envelope(run_id, source_id, amount=Decimal("100.00"), observed_at=_at(1, 4))
+    observed: list[bool] = []
+
+    if race == "committed-after-for-share":
+        def inject_commit() -> None:
+            with plane.connect() as ext_conn, ext_conn.transaction():
+                _insert_external_transaction(
+                    ext_conn,
+                    tx_id,
+                    store_id,
+                    source_id,
+                    amount=external_amount,
+                    observation_time=external_obs,
+                    ingested_at=external_ing,
+                )
+
+        with pytest.raises(_ConcurrentInsertRefused):
+            _guarded_apply_new_order(
+                plane, envelope, observed=observed, after_for_share=inject_commit
+            )
+    else:
+        inserted_event = threading.Event()
+        racer_error: list[BaseException] = []
+
+        def run_racer() -> None:
+            try:
+                with plane.connect() as racer_conn, racer_conn.transaction():
+                    _insert_external_transaction(
+                        racer_conn,
+                        tx_id,
+                        store_id,
+                        source_id,
+                        amount=external_amount,
+                        observation_time=external_obs,
+                        ingested_at=external_ing,
+                    )
+                    inserted_event.set()
+                    _wait_for_pg_lock_waiter(plane, timeout=10.0)
+            except BaseException as exc:  # noqa: BLE001
+                inserted_event.set()
+                racer_error.append(exc)
+
+        thread = threading.Thread(target=run_racer, name="concurrent-sql-inserter")
+        thread.start()
+        assert inserted_event.wait(timeout=5.0)
+        try:
+            with pytest.raises(_ConcurrentInsertRefused):
+                _guarded_apply_new_order(plane, envelope, observed=observed)
+        finally:
+            thread.join(timeout=10.0)
+        assert not thread.is_alive()
+        assert racer_error == []
+
+    assert observed == [False]
+    assert plane.sql(
+        "SELECT source_transaction_id, gross_amount, net_amount, observation_time, "
+        "ingested_at, source_system FROM core.transactions WHERE transaction_id = %s",
+        tx_id,
+    ) == [
+        (
+            source_id,
+            external_amount,
+            external_amount,
+            external_obs,
+            external_ing,
+            "external_sql_writer",
+        )
+    ]
+    assert plane.sql(
+        "SELECT 1 FROM data_plane.transaction_authority WHERE transaction_id = %s", tx_id
+    ) == []
+    assert plane.sql(
+        "SELECT 1 FROM data_plane.canonical_lineage WHERE source_id = %s", source_id
+    ) == []
+
+
+def test_two_connection_uncommitted_racer_rollback_allows_first_insert(plane: Plane) -> None:
+    run_id = str(uuid4())
+    plane.store.begin_run(run_id, SourceKind.ORDERS, "SIMULATED", None, _at(1, 0))
+    source_id = "SIMULATED-race-racer-rollback"
+    tx_id = transaction_id_for_source(source_id)
+    store_id = store_id_for_place(PLACE)
+    observed_at = _at(1, 4)
+    envelope = _order_envelope(run_id, source_id, amount=Decimal("125.00"), observed_at=observed_at)
+    inserted_event = threading.Event()
+    racer_error: list[BaseException] = []
+
+    def run_racer() -> None:
+        try:
+            with (
+                plane.connect() as racer_conn,
+                racer_conn.transaction(force_rollback=True),
+            ):
+                _insert_external_transaction(
+                    racer_conn,
+                    tx_id,
+                    store_id,
+                    source_id,
+                    amount=Decimal("888.00"),
+                    observation_time=datetime(2026, 2, 1, 1, 2, 3, tzinfo=UTC),
+                    ingested_at=datetime(2026, 2, 1, 4, 5, 6, tzinfo=UTC),
+                )
+                inserted_event.set()
+                _wait_for_pg_lock_waiter(plane, timeout=10.0)
+        except BaseException as exc:  # noqa: BLE001
+            inserted_event.set()
+            racer_error.append(exc)
+
+    thread = threading.Thread(target=run_racer, name="concurrent-sql-inserter-rollback")
+    thread.start()
+    assert inserted_event.wait(timeout=5.0)
+    observed: list[bool] = []
+    try:
+        result = _guarded_apply_new_order(plane, envelope, observed=observed)
+    finally:
+        thread.join(timeout=10.0)
+    assert not thread.is_alive()
+    assert racer_error == []
+    assert observed == [True]
+    assert result.quarantine_reason_counts == {}
+    assert len(result.valid_snapshot_checksums) == 1
+    assert plane.sql(
+        "SELECT source_transaction_id, net_amount, observation_time, ingested_at, source_system "
+        "FROM core.transactions WHERE transaction_id = %s",
+        tx_id,
+    ) == [(source_id, Decimal("125.00"), observed_at, observed_at, "fongniao_prod")]
+    assert plane.sql(
+        "SELECT source_kind, authority_rank FROM data_plane.transaction_authority "
+        "WHERE transaction_id = %s",
+        tx_id,
+    ) == [("orders", 1)]
+    assert len(
+        plane.sql(
+            "SELECT 1 FROM data_plane.canonical_lineage WHERE source_id = %s", source_id
+        )
+    ) == 1
+
+
+def test_two_connection_different_id_normal_same_id_insert_and_caller_rollback(
+    plane: Plane,
+) -> None:
+    run_id = str(uuid4())
+    plane.store.begin_run(run_id, SourceKind.ORDERS, "SIMULATED", None, _at(1, 0))
+    store_id = store_id_for_place(PLACE)
+    observed_at = _at(1, 4)
+
+    # Different ID: uncommitted insert on connection 2 does not block connection 1.
+    other_source_id = "SIMULATED-diff-id-other"
+    other_tx_id = transaction_id_for_source(other_source_id)
+    other_obs = datetime(2026, 2, 2, 1, 2, 3, tzinfo=UTC)
+    other_ing = datetime(2026, 2, 2, 4, 5, 6, tzinfo=UTC)
+    source_id = "SIMULATED-diff-id-main"
+    tx_id = transaction_id_for_source(source_id)
+    assert other_tx_id != tx_id
+    envelope = _order_envelope(run_id, source_id, amount=Decimal("210.00"), observed_at=observed_at)
+    inserted_event = threading.Event()
+    commit_event = threading.Event()
+    racer_error: list[BaseException] = []
+
+    def run_other_id() -> None:
+        try:
+            with plane.connect() as conn2, conn2.transaction():
+                _insert_external_transaction(
+                    conn2,
+                    other_tx_id,
+                    store_id,
+                    other_source_id,
+                    amount=Decimal("555.00"),
+                    observation_time=other_obs,
+                    ingested_at=other_ing,
+                )
+                inserted_event.set()
+                assert commit_event.wait(timeout=10.0)
+        except BaseException as exc:  # noqa: BLE001
+            inserted_event.set()
+            racer_error.append(exc)
+
+    thread = threading.Thread(target=run_other_id, name="concurrent-different-id")
+    thread.start()
+    assert inserted_event.wait(timeout=5.0)
+    diff_observed: list[bool] = []
+    try:
+        diff_result = _guarded_apply_new_order(plane, envelope, observed=diff_observed)
+        assert diff_observed == [True]
+        assert diff_result.quarantine_reason_counts == {}
+    finally:
+        commit_event.set()
+        thread.join(timeout=10.0)
+    assert not thread.is_alive()
+    assert racer_error == []
+
+    assert plane.sql(
+        "SELECT source_transaction_id, net_amount, observation_time, ingested_at, source_system "
+        "FROM core.transactions WHERE transaction_id = ANY(%s::uuid[]) ORDER BY source_transaction_id",
+        [tx_id, other_tx_id],
+    ) == [
+        (source_id, Decimal("210.00"), observed_at, observed_at, "fongniao_prod"),
+        (other_source_id, Decimal("555.00"), other_obs, other_ing, "external_sql_writer"),
+    ]
+    assert plane.sql(
+        "SELECT transaction_id FROM data_plane.transaction_authority "
+        "WHERE transaction_id = ANY(%s::uuid[])",
+        [tx_id, other_tx_id],
+    ) == [(tx_id,)]
+    assert plane.sql(
+        "SELECT source_id FROM data_plane.canonical_lineage WHERE source_id = ANY(%s::text[])",
+        [source_id, other_source_id],
+    ) == [(source_id,)]
+
+    # Caller transaction rollback leaves no row, authority, or lineage behind.
+    rollback_source_id = "SIMULATED-caller-rollback"
+    rollback_tx_id = transaction_id_for_source(rollback_source_id)
+    rollback_env = _order_envelope(
+        run_id, rollback_source_id, amount=Decimal("340.00"), observed_at=observed_at
+    )
+    rb_observed: list[bool] = []
+    with pytest.raises(_CallerRollbackSentinel):
+        _guarded_apply_new_order(
+            plane, rollback_env, observed=rb_observed, rollback_after_upsert=True
+        )
+    assert rb_observed == [True]
+    assert plane.sql(
+        "SELECT 1 FROM core.transactions WHERE transaction_id = %s", rollback_tx_id
+    ) == []
+    assert plane.sql(
+        "SELECT 1 FROM data_plane.transaction_authority WHERE transaction_id = %s", rollback_tx_id
+    ) == []
+    assert plane.sql(
+        "SELECT 1 FROM data_plane.canonical_lineage WHERE source_id = %s", rollback_source_id
+    ) == []
+
+    # Normal same-ID insert immediately after rollback succeeds and returns True.
+    retry_observed: list[bool] = []
+    retry_result = _guarded_apply_new_order(plane, rollback_env, observed=retry_observed)
+    assert retry_observed == [True]
+    assert retry_result.quarantine_reason_counts == {}
+    assert len(retry_result.valid_snapshot_checksums) == 1
+    assert plane.sql(
+        "SELECT source_transaction_id, net_amount, observation_time, ingested_at, source_system "
+        "FROM core.transactions WHERE transaction_id = %s",
+        rollback_tx_id,
+    ) == [(rollback_source_id, Decimal("340.00"), observed_at, observed_at, "fongniao_prod")]
+    assert plane.sql(
+        "SELECT source_kind, authority_rank FROM data_plane.transaction_authority "
+        "WHERE transaction_id = %s",
+        rollback_tx_id,
+    ) == [("orders", 1)]
+    assert len(
+        plane.sql(
+            "SELECT 1 FROM data_plane.canonical_lineage WHERE source_id = %s",
+            rollback_source_id,
+        )
+    ) == 1
