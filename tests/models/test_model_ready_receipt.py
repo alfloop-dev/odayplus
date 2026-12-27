@@ -1,16 +1,24 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import importlib.util
 import json
 import sys
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from dataclasses import field as dc_field
 from datetime import UTC, datetime
 
 import pytest
+from fastapi.testclient import TestClient
 
+from apps.api.app.routes.sitescore import create_sitescore_router
 from delivery_toolchain.e2e.live_business_journeys import (
+    EVIDENCE_SIMULATED,
     JOURNEYS_BY_ID,
+    Credential,
+    JourneyResult,
+    JourneyRunner,
     ReleaseBinding,
     journey_scope,
     parse_scope,
@@ -34,7 +42,10 @@ from product_ops.modeling.release import BoundedModelTrainingRelease
 from product_ops.modeling.storage import ModelReadyInventory
 from tests.integration._learninghub_fixtures import prepare_candidate
 from tests.integration._model_publish_flag_fixture import enable_model_publish
+from tests.integration._operation_flag_fixtures import SITE_GO_FLAG, enable_operation_flag
 from tests.integration.test_model_training_release import FakeGcsTransport, FakeQueryClient
+from tests.integration.test_operator_canonical_wiring import CanonicalHarness, _seed_candidate
+from tests.unit.test_network_canonical_review_projection import report as _sitescore_report
 
 SITESCORE = MODEL_SPECS["sitescore"]
 
@@ -578,3 +589,695 @@ def test_governance_handback_scope_rejects_missing_export_or_action_mismatch(
     scope, blockers = journey_scope(JOURNEYS_BY_ID["governance"], entry)
     assert scope is None or blockers
     assert any(expected_fragment in reason for _, reason in blockers), blockers
+
+
+# ---------------------------------------------------------------------------
+# Step 8 offline contract tests: apps/api/app/routes/sitescore.py + NetworkReviewService
+# ---------------------------------------------------------------------------
+
+PRIMARY_TENANT = "d4fe5181-da2c-5438-bd12-230036ea6f59"
+FOREIGN_TENANT = "e34f2117-de4b-478c-82fd-13c4ef428d42"
+SITESCORE_DECISIONS_API = "/api/v1/sitescore/decisions"
+
+
+def _actor_headers(
+    subject: str,
+    roles: str,
+    tenant_id: str,
+    *,
+    if_actor_match: str | None = None,
+    include_actor_match: bool = True,
+    idempotency_key: str | None = None,
+    correlation_id: str = "corr-sitescore-step8",
+) -> dict[str, str]:
+    headers = {
+        "x-subject-id": subject,
+        "x-roles": roles,
+        "x-tenant-id": tenant_id,
+        "X-Correlation-Id": correlation_id,
+    }
+    if include_actor_match:
+        headers["If-Actor-Match"] = subject if if_actor_match is None else if_actor_match
+    if idempotency_key is not None:
+        headers["Idempotency-Key"] = idempotency_key
+    return headers
+
+
+def _submit_payload(report_id: str, subject: str, tenant_id: str, **overrides) -> dict[str, object]:
+    return {
+        "report_id": report_id,
+        "created_by": subject,
+        "submission_summary": "Recorded saved report submitted for independent review",
+        "reviewer_group_id": "site_reviewer",
+        "expected_actor_subject_id": subject,
+        "expected_tenant_id": tenant_id,
+        **overrides,
+    }
+
+
+def _decide_payload(
+    subject: str,
+    tenant_id: str,
+    *,
+    action: str = "APPROVE",
+    expected_version: int | None = 2,
+    reason: str = "Independent review decision recorded",
+    **overrides,
+) -> dict[str, object]:
+    return {
+        "action": action,
+        "actor": subject,
+        "reason": reason,
+        "expected_version": expected_version,
+        "expected_actor_subject_id": subject,
+        "expected_tenant_id": tenant_id,
+        **overrides,
+    }
+
+
+def _sitescore_api_harness(tmp_path):
+    harness = CanonicalHarness(tmp_path / "sitescore-step8.sqlite")
+    reports = {}
+    for tenant_id in (PRIMARY_TENANT, FOREIGN_TENANT):
+        candidate_id = _seed_candidate(harness, tenant_id)
+        reports[tenant_id] = harness.sitescore(tenant_id).save_report(
+            replace(_sitescore_report(), candidate_site_id=candidate_id)
+        )
+    enable_operation_flag(
+        harness.bundle.feature_flag_registry,
+        key=SITE_GO_FLAG,
+        tenant_id=PRIMARY_TENANT,
+        queue=harness.bundle.job_queue,
+        audit_log=harness.bundle.audit_log,
+    )
+    app = harness.app()
+    app.include_router(
+        create_sitescore_router(
+            repository=harness.sitescore(PRIMARY_TENANT),
+            sitescore_repository_for_tenant=harness.sitescore,
+            sitescore_decision_repository_for_tenant=harness.decisions,
+            review_service_resolver=harness.bundle.network_review_resolver(),
+            audit_log=harness.bundle.audit_log,
+        ),
+        prefix="/api/v1",
+    )
+    return harness, app, reports
+
+
+def test_sitescore_formal_decision_flow_and_two_tenant_terminal_readback(tmp_path) -> None:
+    document = _simulated_governance_scope()
+    binding = ReleaseBinding(
+        release_sha=document["release_sha"],
+        manifest_digest=document["manifest_digest"],
+        profile="dev-admin",
+        caller_profile="dev-admin",
+    )
+    journeys, _, errors = parse_scope(document, binding=binding, evidence_class="SIMULATED")
+    assert errors == []
+    scope, blockers = journey_scope(JOURNEYS_BY_ID["governance"], journeys["governance"])
+    assert scope is not None and blockers == []
+
+    harness, app, reports = _sitescore_api_harness(tmp_path)
+    try:
+        with TestClient(app) as client:
+            outcomes = {}
+            for tenant_id, action, expected_status in (
+                (PRIMARY_TENANT, "APPROVE", "APPROVED"),
+                (FOREIGN_TENANT, "REJECT", "REJECTED"),
+            ):
+                submitter = f"submitter-{tenant_id[:8]}"
+                decider = f"reviewer-{tenant_id[:8]}"
+                sub_headers = _actor_headers(
+                    submitter,
+                    "expansion_user",
+                    tenant_id,
+                    idempotency_key=f"idem-submit-{tenant_id[:8]}",
+                )
+                sub_body = _submit_payload(reports[tenant_id].report_id, submitter, tenant_id)
+                created = client.post(SITESCORE_DECISIONS_API, headers=sub_headers, json=sub_body)
+                assert created.status_code == 201, created.text
+                payload = created.json()
+                assert payload["decision_status"] == "PENDING_REVIEW"
+                assert payload["version"] == 2
+                decision_id = payload["decision_id"]
+
+                replay = client.post(SITESCORE_DECISIONS_API, headers=sub_headers, json=sub_body)
+                assert replay.status_code == 201, replay.text
+                assert replay.json()["submission_receipt"]["idempotentReplay"] is True
+                assert replay.json()["decision_id"] == decision_id
+
+                dec_headers = _actor_headers(decider, "site_reviewer", tenant_id)
+                decided = client.post(
+                    f"{SITESCORE_DECISIONS_API}/{decision_id}/decision",
+                    headers=dec_headers,
+                    json=_decide_payload(decider, tenant_id, action=action, expected_version=2),
+                )
+                assert decided.status_code == 200, decided.text
+                assert decided.json()["decision"]["decision_status"] == expected_status
+                assert decided.json()["decision"]["version"] == 3
+
+                readback = client.get(
+                    f"{SITESCORE_DECISIONS_API}/{decision_id}",
+                    headers=_actor_headers(decider, "site_reviewer", tenant_id),
+                )
+                assert readback.status_code == 200, readback.text
+                assert readback.json()["decision_status"] == expected_status
+                assert readback.json()["version"] == 3
+                outcomes[tenant_id] = decision_id
+
+            # Cross-tenant decision readback must fail closed with 404.
+            cross_primary = client.get(
+                f"{SITESCORE_DECISIONS_API}/{outcomes[FOREIGN_TENANT]}",
+                headers=_actor_headers("reader-primary", "site_reviewer", PRIMARY_TENANT),
+            )
+            cross_foreign = client.get(
+                f"{SITESCORE_DECISIONS_API}/{outcomes[PRIMARY_TENANT]}",
+                headers=_actor_headers("reader-foreign", "site_reviewer", FOREIGN_TENANT),
+            )
+            assert cross_primary.status_code == 404
+            assert cross_foreign.status_code == 404
+
+        assert "sitescore" in production_contracts.governed_disabled_services()
+        assert "sitescore" not in production_contracts.production_model_names()
+    finally:
+        harness.close()
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_status", "expected_detail"),
+    [
+        pytest.param("missing-if-actor-match", 409, "ACTOR_CONTEXT_CONFLICT"),
+        pytest.param("mismatched-if-actor-match", 409, "ACTOR_CONTEXT_CONFLICT"),
+        pytest.param("missing-expected-actor", 409, "ACTOR_CONTEXT_CONFLICT"),
+        pytest.param("wrong-expected-tenant", 409, "ACTOR_CONTEXT_CONFLICT"),
+        pytest.param("missing-idempotency-key", 409, "IDEMPOTENCY_KEY_REQUIRED"),
+        pytest.param("blank-submission-summary", 409, "SUBMISSION_SUMMARY_REQUIRED"),
+        pytest.param("invalid-reviewer-group", 409, "SERVER_REVIEWER_GROUP_REQUIRED"),
+        pytest.param("foreign-report-id", 404, "report not found"),
+    ],
+)
+def test_sitescore_formal_submit_rejects_missing_binding_and_invalid_inputs_before_write(
+    tmp_path, case, expected_status, expected_detail
+) -> None:
+    harness, app, reports = _sitescore_api_harness(tmp_path)
+    try:
+        submitter = "submitter-primary"
+        headers = _actor_headers(
+            submitter, "expansion_user", PRIMARY_TENANT, idempotency_key="idem-neg-submit"
+        )
+        body = _submit_payload(reports[PRIMARY_TENANT].report_id, submitter, PRIMARY_TENANT)
+        if case == "missing-if-actor-match":
+            headers.pop("If-Actor-Match")
+        elif case == "mismatched-if-actor-match":
+            headers["If-Actor-Match"] = "other-actor"
+        elif case == "missing-expected-actor":
+            body["expected_actor_subject_id"] = None
+        elif case == "wrong-expected-tenant":
+            body["expected_tenant_id"] = FOREIGN_TENANT
+        elif case == "missing-idempotency-key":
+            headers.pop("Idempotency-Key")
+        elif case == "blank-submission-summary":
+            body["submission_summary"] = "   "
+        elif case == "invalid-reviewer-group":
+            body["reviewer_group_id"] = "expansion_user"
+        elif case == "foreign-report-id":
+            body["report_id"] = reports[FOREIGN_TENANT].report_id
+
+        with TestClient(app) as client:
+            response = client.post(SITESCORE_DECISIONS_API, headers=headers, json=body)
+            assert response.status_code == expected_status, response.text
+            assert expected_detail in response.json()["detail"]
+        assert harness.decisions(PRIMARY_TENANT).list_decisions() == []
+    finally:
+        harness.close()
+
+
+def test_sitescore_formal_submit_rejects_idempotency_payload_conflict(tmp_path) -> None:
+    harness, app, reports = _sitescore_api_harness(tmp_path)
+    try:
+        submitter = "submitter-primary"
+        headers = _actor_headers(
+            submitter, "expansion_user", PRIMARY_TENANT, idempotency_key="idem-conflict-key"
+        )
+        body = _submit_payload(reports[PRIMARY_TENANT].report_id, submitter, PRIMARY_TENANT)
+        with TestClient(app) as client:
+            first = client.post(SITESCORE_DECISIONS_API, headers=headers, json=body)
+            assert first.status_code == 201, first.text
+            conflict = client.post(
+                SITESCORE_DECISIONS_API,
+                headers=headers,
+                json={**body, "submission_summary": "Conflicting payload summary"},
+            )
+            assert conflict.status_code == 409, conflict.text
+            assert conflict.json()["detail"] == "IDEMPOTENCY_PAYLOAD_CONFLICT"
+        decisions = harness.decisions(PRIMARY_TENANT).list_decisions()
+        assert len(decisions) == 1
+        assert decisions[0].submission_summary == body["submission_summary"]
+    finally:
+        harness.close()
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_status", "expected_detail"),
+    [
+        pytest.param("missing-if-actor-match", 409, "ACTOR_CONTEXT_CONFLICT"),
+        pytest.param("mismatched-if-actor-match", 409, "ACTOR_CONTEXT_CONFLICT"),
+        pytest.param("mismatched-expected-actor", 409, "ACTOR_CONTEXT_CONFLICT"),
+        pytest.param("wrong-expected-tenant", 409, "ACTOR_CONTEXT_CONFLICT"),
+        pytest.param("missing-expected-version", 409, "DECISION_VERSION_CONFLICT"),
+        pytest.param("wrong-expected-version", 409, "DECISION_VERSION_CONFLICT"),
+        pytest.param("same-actor-sod", 403, "proposer cannot approve own submission"),
+        pytest.param("wrong-tenant-caller", 404, "review not found"),
+        pytest.param("missing-retained-report", 409, "IMMUTABLE_RETAINED_REPORT_REQUIRED"),
+    ],
+)
+def test_sitescore_formal_decide_rejects_conflicts_before_write(
+    tmp_path, case, expected_status, expected_detail
+) -> None:
+    harness, app, reports = _sitescore_api_harness(tmp_path)
+    try:
+        submitter = "submitter-dual-role"
+        checker = "independent-checker"
+        with TestClient(app) as client:
+            created = client.post(
+                SITESCORE_DECISIONS_API,
+                headers=_actor_headers(
+                    submitter,
+                    "expansion_user,site_reviewer",
+                    PRIMARY_TENANT,
+                    idempotency_key="idem-decide-setup",
+                ),
+                json=_submit_payload(reports[PRIMARY_TENANT].report_id, submitter, PRIMARY_TENANT),
+            )
+            assert created.status_code == 201, created.text
+            decision_id = created.json()["decision_id"]
+
+            if case == "missing-retained-report":
+                harness.bundle.engine.execute(
+                    "DELETE FROM durable_documents WHERE collection = ? AND doc_id = ?",
+                    (
+                        harness.scoped(PRIMARY_TENANT)._collection("sitescore.decision_reports"),
+                        decision_id,
+                    ),
+                )
+
+            actor = submitter if case == "same-actor-sod" else checker
+            tenant = FOREIGN_TENANT if case == "wrong-tenant-caller" else PRIMARY_TENANT
+            headers = _actor_headers(actor, "site_reviewer", tenant)
+            body = _decide_payload(actor, tenant, action="APPROVE", expected_version=2)
+
+            if case == "missing-if-actor-match":
+                headers.pop("If-Actor-Match")
+            elif case == "mismatched-if-actor-match":
+                headers["If-Actor-Match"] = "other-actor"
+            elif case == "mismatched-expected-actor":
+                body["expected_actor_subject_id"] = "other-actor"
+            elif case == "wrong-expected-tenant":
+                body["expected_tenant_id"] = FOREIGN_TENANT
+            elif case == "missing-expected-version":
+                body["expected_version"] = None
+            elif case == "wrong-expected-version":
+                body["expected_version"] = 99
+
+            response = client.post(
+                f"{SITESCORE_DECISIONS_API}/{decision_id}/decision", headers=headers, json=body
+            )
+            assert response.status_code == expected_status, response.text
+            assert expected_detail in response.json()["detail"]
+
+        current = harness.decisions(PRIMARY_TENANT).get_decision(decision_id)
+        assert current.status.value == "PENDING_REVIEW"
+        assert current.version == 2
+    finally:
+        harness.close()
+
+
+# ---------------------------------------------------------------------------
+# Step 9 offline contract tests: JourneyRunner governance preflight readback
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _FakeResponse:
+    status: int
+    payload: dict[str, object] = dc_field(default_factory=dict)
+    cookies: dict[str, str] = dc_field(default_factory=dict)
+    error: str = ""
+    headers: dict[str, str] = dc_field(default_factory=dict)
+
+    @property
+    def failed(self) -> bool:
+        return bool(self.error)
+
+
+def _preflight_governance_scope() -> dict:
+    """Synthetic scope without surrogate markers in served payload IDs."""
+    scope = copy.deepcopy(_simulated_governance_scope())
+    gov = scope["journeys"]["governance"]
+    gov["records"] = {
+        "approval_id": "apr-primary-001",
+        "evidence_decision_id": "dec-primary-001",
+    }
+    gov["foreign_records"] = {
+        "approval_id": "apr-foreign-001",
+        "evidence_decision_id": "dec-foreign-001",
+    }
+    gov["writes"]["export_evidence_package"]["body"]["decisionId"] = "dec-primary-001"
+    return scope
+
+
+def _empty_ledger(tenant_id: str) -> dict[str, object]:
+    return {
+        "tenant_id": tenant_id,
+        "correlation_id": None,
+        "tenant_retained_count": 0,
+        "tenant_retained_digest": hashlib.sha256(b"[]").hexdigest(),
+        "correlation_match_count": None,
+        "correlation_export_ids": [],
+        "observer_coverage": {
+            "effective_classification": "HIGHLY_RESTRICTED",
+            "required_classification": "HIGHLY_RESTRICTED",
+            "covers_all_classifications": True,
+            "candidate_scope": "tenant_wide",
+            "restricted_candidate_axes": [],
+            "covers_all_candidates": True,
+            "complete": True,
+        },
+    }
+
+
+class _GovernancePreflightHttp:
+    def __init__(self, *, period_start: str = "2026-12-05T00:00:00Z", period_end: str = "2026-12-20T00:00:00Z", mutate=None):
+        self.mutating_calls: list[tuple[str, str]] = []
+        self.state = {
+            "snapshot": {
+                "tenantId": PRIMARY_TENANT,
+                "approvals": [
+                    {
+                        "id": "apr-primary-001",
+                        "status": "pending",
+                        "entityRef": "site/cand-primary-001",
+                    }
+                ],
+                "decisions": [
+                    {
+                        "id": "dec-primary-001",
+                        "approvalId": "apr-prior-001",
+                        "finalDecision": "Approved",
+                        "reason": "Prior completed review",
+                        "actor": "reviewer-primary",
+                        "decidedAt": "2026-12-10T00:00:00Z",
+                    }
+                ],
+                "auditRows": [
+                    {
+                        "category": "approval",
+                        "actor": "reviewer-primary",
+                        "action": "approve",
+                        "entityRef": "site/cand-primary-001",
+                        "correlationId": "corr-prior-001",
+                    }
+                ],
+            },
+            "home_sources": {
+                "tenant_id": PRIMARY_TENANT,
+                "supported_modules": ["SiteScore"],
+                "supported_sections": ["decision_log", "audit"],
+                "sources": [
+                    {
+                        "decision_id": "dec-primary-001",
+                        "decision_version": 1,
+                        "candidate_id": "cand-primary-001",
+                        "source_digest": "a" * 64,
+                        "period_start": period_start,
+                        "period_end": period_end,
+                    }
+                ],
+            },
+            "foreign_sources": {
+                "tenant_id": FOREIGN_TENANT,
+                "supported_modules": ["SiteScore"],
+                "supported_sections": ["decision_log", "audit"],
+                "sources": [
+                    {
+                        "decision_id": "dec-foreign-001",
+                        "decision_version": 1,
+                        "candidate_id": "cand-foreign-001",
+                        "source_digest": "c" * 64,
+                        "period_start": "2026-12-05T00:00:00Z",
+                        "period_end": "2026-12-20T00:00:00Z",
+                    }
+                ],
+            },
+            "home_exports": {"tenant_id": PRIMARY_TENANT, "exports": [], "count": 0},
+            "foreign_exports": {"tenant_id": FOREIGN_TENANT, "exports": [], "count": 0},
+            "home_ledger": _empty_ledger(PRIMARY_TENANT),
+            "foreign_ledger": _empty_ledger(FOREIGN_TENANT),
+            "home_packages": {"tenant_id": PRIMARY_TENANT, "items": [], "count": 0},
+            "foreign_packages": {"tenant_id": FOREIGN_TENANT, "items": [], "count": 0},
+        }
+        if mutate is not None:
+            mutate(self.state)
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        headers=None,
+        body=None,
+        authenticated: bool = False,
+        follow_redirects: bool = False,
+    ) -> _FakeResponse:
+        if method != "GET":
+            self.mutating_calls.append((method, path))
+        req_headers = {k.lower(): v for k, v in (headers or {}).items()}
+        cookie = req_headers.get("cookie", "")
+        is_foreign = "session=fe" in cookie
+        corr = req_headers.get("x-correlation-id", "")
+
+        if path == "/api/v1/operator/governance/snapshot":
+            return _FakeResponse(200, copy.deepcopy(self.state["snapshot"]))
+        if path == "/api/v1/audit/evidence/sources":
+            key = "foreign_sources" if is_foreign else "home_sources"
+            return _FakeResponse(200, copy.deepcopy(self.state[key]))
+        if path == "/api/v1/audit/evidence/exports":
+            key = "foreign_exports" if is_foreign else "home_exports"
+            return _FakeResponse(200, copy.deepcopy(self.state[key]))
+        if path == "/api/v1/audit/evidence/ledger":
+            key = "foreign_ledger" if is_foreign else "home_ledger"
+            return _FakeResponse(200, copy.deepcopy(self.state[key]))
+        if path == "/api/v1/operator/governance/evidence-packages":
+            key = "foreign_packages" if is_foreign else "home_packages"
+            payload = copy.deepcopy(self.state[key])
+            payload["correlation_id"] = corr
+            return _FakeResponse(200, payload)
+        return _FakeResponse(404, {"detail": f"unexpected path {path}"})
+
+
+def _build_governance_runner(http: _GovernancePreflightHttp) -> JourneyRunner:
+    document = _preflight_governance_scope()
+    binding = ReleaseBinding(
+        release_sha=document["release_sha"],
+        manifest_digest=document["manifest_digest"],
+        profile="dev-admin",
+        caller_profile="dev-admin",
+    )
+    journeys, _, errors = parse_scope(document, binding=binding, evidence_class=EVIDENCE_SIMULATED)
+    assert errors == []
+    spec = JOURNEYS_BY_ID["governance"]
+    scope, blockers = journey_scope(spec, journeys["governance"])
+    assert scope is not None and blockers == []
+    creds = {slot: Credential(username=f"user-{slot}", password="unused-offline-password") for slot in spec.actors}
+    result = JourneyResult(journey_id=spec.journey_id, selector=spec.selector)
+    runner = JourneyRunner(
+        spec,
+        web=http,
+        web_origin="https://web.offline.invalid",
+        scope=scope,
+        binding=binding,
+        credentials=creds,
+        run_id="run-preflight-test",
+        result=result,
+        evidence_class=EVIDENCE_SIMULATED,
+    )
+    runner.cookies = {
+        "primary": {"session": "p"},
+        "exporter": {"session": "e"},
+        "foreign_exporter": {"session": "fe"},
+        "denied": {"session": "d"},
+    }
+    return runner
+
+
+@pytest.mark.parametrize(
+    ("period_start", "period_end"),
+    [
+        pytest.param("2026-12-05T00:00:00Z", "2026-12-20T00:00:00Z", id="interior-window"),
+        pytest.param("2026-12-01T00:00:00Z", "2026-12-26T23:59:59Z", id="exact-window-boundary"),
+    ],
+)
+def test_governance_preflight_source_readback_accepts_valid_and_exact_window_boundary(
+    period_start, period_end
+) -> None:
+    http = _GovernancePreflightHttp(period_start=period_start, period_end=period_end)
+    runner = _build_governance_runner(http)
+    payload = runner.read_record()
+    assert payload is not None
+    check = next(c for c in runner.result.checks if c["name"] == "read:governance_history")
+    assert check["ok"] is True, check["detail"]
+    captured = runner.result.captured["exporter_read"]
+    assert captured["decision_id"] == "dec-primary-001"
+    assert captured["decision_version"] == 1
+    assert captured["candidate_id"] == "cand-primary-001"
+    assert captured["source_digest"] == "a" * 64
+    assert runner.http.writes_armed is False
+    assert http.mutating_calls == []
+    assert "sitescore" in production_contracts.governed_disabled_services()
+    assert "sitescore" not in production_contracts.production_model_names()
+
+
+def _duplicate_first_source(state: dict, key: str) -> None:
+    state[key]["sources"].append(copy.deepcopy(state[key]["sources"][0]))
+
+
+def _append_cross_tenant_source(state: dict, dst_key: str, src_key: str) -> None:
+    state[dst_key]["sources"].append(copy.deepcopy(state[src_key]["sources"][0]))
+
+
+def _set_source_field(state: dict, key: str, field_name: str, value: object) -> None:
+    state[key]["sources"][0][field_name] = value
+
+
+@pytest.mark.parametrize(
+    ("mutate", "expected_fragment", "expected_dep"),
+    [
+        pytest.param(
+            lambda s: s["home_sources"].__setitem__("sources", []),
+            "expected exactly 1 canonical source",
+            "business-data",
+            id="home-source-missing",
+        ),
+        pytest.param(
+            lambda s: _duplicate_first_source(s, "home_sources"),
+            "expected exactly 1 canonical source",
+            "business-data",
+            id="home-source-duplicate",
+        ),
+        pytest.param(
+            lambda s: s["foreign_sources"].__setitem__("sources", []),
+            "expected exactly 1 foreign canonical source",
+            "business-data",
+            id="foreign-source-missing",
+        ),
+        pytest.param(
+            lambda s: _duplicate_first_source(s, "foreign_sources"),
+            "expected exactly 1 foreign canonical source",
+            "business-data",
+            id="foreign-source-duplicate",
+        ),
+        pytest.param(
+            lambda s: _append_cross_tenant_source(s, "home_sources", "foreign_sources"),
+            "foreign decision visible in home evidence sources",
+            "tenant-isolation",
+            id="cross-tenant-leak-home",
+        ),
+        pytest.param(
+            lambda s: _append_cross_tenant_source(s, "foreign_sources", "home_sources"),
+            "home decision visible in foreign evidence sources",
+            "tenant-isolation",
+            id="cross-tenant-leak-foreign",
+        ),
+        pytest.param(
+            lambda s: s["home_sources"].__setitem__("tenant_id", FOREIGN_TENANT),
+            "canonical evidence response carries a foreign tenant",
+            "tenant-isolation",
+            id="wrong-tenant-payload",
+        ),
+        pytest.param(
+            lambda s: _set_source_field(s, "home_sources", "candidate_id", ""),
+            "source candidate_id missing",
+            "business-data",
+            id="home-missing-candidate",
+        ),
+        pytest.param(
+            lambda s: _set_source_field(s, "foreign_sources", "candidate_id", ""),
+            "foreign source candidate_id missing",
+            "business-data",
+            id="foreign-missing-candidate",
+        ),
+        pytest.param(
+            lambda s: _set_source_field(s, "home_sources", "decision_version", True),
+            "source decision_version invalid",
+            "business-data",
+            id="home-invalid-version-bool",
+        ),
+        pytest.param(
+            lambda s: _set_source_field(s, "home_sources", "decision_version", 2),
+            "source decision_version does not match expected_decision_version",
+            "business-data",
+            id="home-version-mismatch",
+        ),
+        pytest.param(
+            lambda s: _set_source_field(s, "foreign_sources", "decision_version", 0),
+            "foreign source decision_version invalid",
+            "business-data",
+            id="foreign-invalid-version",
+        ),
+        pytest.param(
+            lambda s: _set_source_field(s, "home_sources", "source_digest", "A" * 64),
+            "source source_digest must be 64 lowercase hex",
+            "business-data",
+            id="home-invalid-digest",
+        ),
+        pytest.param(
+            lambda s: _set_source_field(s, "foreign_sources", "source_digest", "abc"),
+            "foreign source source_digest must be 64 lowercase hex",
+            "business-data",
+            id="foreign-invalid-digest",
+        ),
+        pytest.param(
+            lambda s: _set_source_field(s, "home_sources", "period_start", "2026-11-30T23:59:59Z"),
+            "source period must lie within requested [from_time, to_time]",
+            "business-data",
+            id="home-period-before-window",
+        ),
+        pytest.param(
+            lambda s: _set_source_field(s, "home_sources", "period_end", "2026-12-27T00:00:00Z"),
+            "source period must lie within requested [from_time, to_time]",
+            "business-data",
+            id="home-period-after-window",
+        ),
+        pytest.param(
+            lambda s: s["home_sources"]["sources"][0].update(
+                period_start="2026-12-21T00:00:00Z", period_end="2026-12-10T00:00:00Z"
+            ),
+            "source period must lie within requested [from_time, to_time]",
+            "business-data",
+            id="home-period-reversed",
+        ),
+        pytest.param(
+            lambda s: s["foreign_sources"]["sources"][0].update(
+                period_start="2026-12-21T00:00:00Z", period_end="2026-12-10T00:00:00Z"
+            ),
+            "foreign source period_start/period_end invalid",
+            "business-data",
+            id="foreign-period-reversed",
+        ),
+    ],
+)
+def test_governance_preflight_source_readback_blocks_before_write(
+    mutate, expected_fragment, expected_dep
+) -> None:
+    http = _GovernancePreflightHttp(mutate=mutate)
+    runner = _build_governance_runner(http)
+    assert runner.read_record() is None
+    check = next(c for c in runner.result.checks if c["name"] == "read:governance_history")
+    assert check["ok"] is False
+    assert expected_fragment in check["detail"], check["detail"]
+    assert any(
+        b.get("check") == "read:governance_history" and b.get("dependency") == expected_dep
+        for b in runner.result.blockers
+    ), runner.result.blockers
+    assert runner.http.writes_armed is False
+    assert http.mutating_calls == []
