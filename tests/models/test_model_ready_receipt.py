@@ -7,7 +7,7 @@ import json
 import sys
 from dataclasses import dataclass, replace
 from dataclasses import field as dc_field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -23,11 +23,10 @@ from delivery_toolchain.e2e.live_business_journeys import (
     journey_scope,
     parse_scope,
 )
-from models.model_ready.contracts import MODEL_SPECS, ModelTrainingConfigurationError
+from models.model_ready.contracts import MODEL_SPECS, DataBounds, ModelTrainingConfigurationError
 from models.model_ready.storage import GcsArtifactStore, PostgresModelReadySource
 from models.shared_ml import (
     ModelAlias,
-    compute_content_digest,
     model_ready_receipt,
     production_contracts,
 )
@@ -36,11 +35,20 @@ from models.shared_ml.model_ready_receipt import (
     compute_receipt_sha256,
     load_model_ready_receipt,
 )
-from modules.learninghub import LearningHubService
+from modules.learninghub import LearningHubError, LearningHubService, ReleaseType
+from modules.opsboard.audit.application.evidence_general_factory import (
+    GeneralSiteScoreExportFactory,
+)
+from modules.opsboard.audit.application.evidence_general_preview import (
+    GeneralSiteScoreEvidencePreview,
+)
+from modules.opsboard.audit.application.evidence_general_read import ledger_observer_coverage
+from modules.opsboard.audit.application.sitescore_evidence import SiteScoreEvidenceDenied
 from product_ops.modeling.model_ready_receipt import build_receipt, write_receipt
 from product_ops.modeling.release import BoundedModelTrainingRelease
 from product_ops.modeling.storage import ModelReadyInventory
-from tests.integration._learninghub_fixtures import prepare_candidate
+from shared.auth import DataClassification, Principal, Role, Scope
+from shared.governance import default_model_performance_drift_policy
 from tests.integration._model_publish_flag_fixture import enable_model_publish
 from tests.integration._operation_flag_fixtures import SITE_GO_FLAG, enable_operation_flag
 from tests.integration.test_model_training_release import FakeGcsTransport, FakeQueryClient
@@ -269,54 +277,185 @@ def test_200_simulated_labels_do_not_replace_release_approval(changes, message) 
         )
 
 
+def _simulated_sitescore_rows(count: int = 200) -> list[dict[str, object]]:
+    """Stationary synthetic rows matching model_ready.candidate_site_view."""
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    rows: list[dict[str, object]] = []
+    for i in range(count):
+        opened = start + timedelta(days=i)
+        fmt = "flagship" if i % 2 == 0 else "express"
+        bucket_idx = i % 10
+        prior = 400_000.0 + bucket_idx * 30_000.0 + (80_000.0 if fmt == "flagship" else 0.0)
+        noise = ((i % 5) - 2) * 5_000.0
+        rows.append(
+            {
+                "view_name": "candidate_site_view",
+                "view_version": SITESCORE.expected_view_version,
+                "entity_id": f"sim-site-{i:04d}",
+                "tenant_id": "SIMULATED-tenant",
+                "store_id": f"sim-site-{i:04d}",
+                "h3_index": "894ba06299fffff",
+                "target_format_code": fmt,
+                "opened_on": opened.date(),
+                "feature_snapshot_time": opened - timedelta(days=1),
+                "prediction_origin_time": opened,
+                "label_maturity_time": opened + timedelta(days=90),
+                "source_snapshot_ids": [f"sim-snap-{i:04d}"],
+                "data_quality_score": 1.0,
+                "confidence": 0.95,
+                "is_training_eligible": True,
+                "latitude": 25.033,
+                "longitude": 121.565,
+                "geocode_confidence": 0.95,
+                "prior_90d_cell_net_revenue": prior,
+                "prior_90d_cell_transaction_count": 1000 + bucket_idx * 50,
+                "prior_90d_cell_store_count": 3,
+                "realized_90d_net_revenue": prior * 1.05 + noise,
+            }
+        )
+    return rows
+
+
+class _SharedSiteScoreSource:
+    """Delegate SiteScore inventory/load to one PostgresModelReadySource."""
+
+    def __init__(self, sitescore_source: PostgresModelReadySource) -> None:
+        self._sitescore_source = sitescore_source
+        self._other = _InventorySource()
+
+    def inventory(self, spec):
+        if spec.key == "sitescore":
+            return self._sitescore_source.inventory(spec)
+        return self._other.inventory(spec)
+
+    def load(self, spec, bounds):
+        assert spec.key == "sitescore"
+        return self._sitescore_source.load(spec, bounds)
+
+
 def test_complete_simulated_release_evidence_leaves_sitescore_disabled(
     tmp_path, monkeypatch
 ) -> None:
-    """Every release gate passes in an isolated registry; only that registry changes."""
-    source = _sitescore_source(200)
+    """One synthetic SiteScore dataset flows through receipt, train, and promote.
+
+    Verified here: model-release approval binding, validation/backtest/artifact
+    checks, SHADOW promotion, and governed-disabled isolation.
+    NOT verified here (pre-release gaps): named independent label-authority
+    approval (promote does not check it yet; tracked in
+    ODP-SITESCORE-LABEL-PROMOTION-GATE-261227) and an executable rollback for
+    the first FULL release (self-referencing sim-1 is an isolated fixture
+    workaround only and does not populate PREVIOUS_PRODUCTION).
+    """
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    bounds = DataBounds(start, datetime(2026, 9, 1, tzinfo=UTC), 1000)
+    rows = _simulated_sitescore_rows(200)
+    client = FakeQueryClient(
+        columns=SITESCORE.required_columns,
+        rows=rows,
+        contract_version=SITESCORE.expected_view_version,
+    )
+    shared_source = _SharedSiteScoreSource(PostgresModelReadySource(client))
+    receipt = _simulated_receipt(source=shared_source)
     transport = FakeGcsTransport()
     service = LearningHubService()
     enable_model_publish(service, tenant_id="SIMULATED-tenant")
     release = BoundedModelTrainingRelease(
-        source=source,
+        source=shared_source,
         service=service,
         artifact_store=GcsArtifactStore("gs://oday-artifacts/models", transport),
-        git_sha="abc1234",
+        git_sha="a" * 40,
         actor="requester",
+        decision_policy=default_model_performance_drift_policy(),
     )
-    assert release.inventory(SITESCORE)["trainable"] is True
+    inv = release.inventory(SITESCORE)
+    assert inv["trainable"] is True
+    assert receipt["capabilities"]["sitescore"]["view_version"] == inv["contract_version"] == SITESCORE.expected_view_version
+    assert receipt["capabilities"]["sitescore"]["eligible_count"] == inv["eligible_row_count"] == 200
+    assert receipt["capabilities"]["sitescore"]["observed_count"] == inv["labeled_row_count"] == 200
+
     name, repository = SITESCORE.model_name, service.repository
     for version in ("sim-1", "sim-2"):
-        candidate = prepare_candidate(service, version, model_name=name)
-        # Store the bytes that the shared candidate fixture already points at.
-        bucket, _, key = candidate.artifact_uri.removeprefix("gs://").partition("/")
-        digest = compute_content_digest(version.encode())
-        transport.upload(
-            bucket=bucket,
-            key=key,
-            data=version.encode(),
-            content_type="application/octet-stream",
-            metadata={"sha256": digest},
+        trained = release.train(
+            spec=SITESCORE,
+            version=version,
+            bounds=bounds,
+            data_origin="simulated",
+        )
+        assert trained.model_name == name
+        assert trained.data_origin == "SIMULATED"
+        mv = repository.get_model_version(name, version)
+        assert mv.feature_schema_version == SITESCORE.feature_schema_version == "candidate-site-view-v2"
+        assert mv.label_version == SITESCORE.label_version == "sitescore-realized-90d-net-revenue-v1"
+        assert mv.monitoring_config["data_origin"] == "SIMULATED"
+        snap = repository.get_dataset_snapshot(trained.dataset_snapshot_id)
+        assert len(snap.records) == 200
+        assert snap.view_versions == {"candidate_site_view": "candidate-site-view-v2"}
+        assert all(
+            rec.view_name == "candidate_site_view"
+            and rec.view_version == "candidate-site-view-v2"
+            and "realized_90d_net_revenue" in rec.labels
+            and "w4_revenue" not in rec.labels
+            for rec in snap.records
         )
         card = repository.get_model_card(name, version)
-        service.register_model_version(
-            model_version=candidate._replace(monitoring_config={"artifact_sha256": digest}),
-            model_card=card,
-            validation_run=repository.get_validation_run(card.validation_run_id),
-        )
+        assert card.feature_set_id == SITESCORE.feature_set_id
+        assert card.label_set_id == SITESCORE.label_set_id
+        assert card.dataset_snapshot_id == trained.dataset_snapshot_id
+        backtest = repository.get_backtest_receipt(name, version)
+        assert backtest is not None and backtest.passed is True
+        assert backtest.dataset_snapshot_id == trained.dataset_snapshot_id
+        assert backtest.calibration_summary["data_origin"] == "SIMULATED"
 
     def promote(version, rollback_target, **changes):
+        approval_id = changes.pop("approval_id", f"SIMULATED-{version}")
         return release.promote(
             spec=SITESCORE,
             version=version,
             approval_payload=_release_approval(
-                **{"approval_id": f"SIMULATED-{version}", "model_version": version, **changes}
+                **{
+                    "approval_id": approval_id,
+                    "model_version": version,
+                    **changes,
+                }
             ),
             rollback_target=rollback_target,
         )
 
-    # sim-1 is released first, so sim-2 has an approved version to roll back to.
+    # First release can enter SHADOW without a prior production rollback target.
+    shadow = promote("sim-1", None, approval_id="SIMULATED-sim-1-shadow", release_type="shadow")
+    assert (shadow["status"], shadow["release_type"]) == ("promoted", "SHADOW")
+    assert repository.get_alias(name, ModelAlias.SHADOW).version == "sim-1"
+    assert repository.get_alias(name, ModelAlias.PRODUCTION) is None
+    assert repository.get_alias(name, ModelAlias.PREVIOUS_PRODUCTION) is None
+
+    # Jumping directly to FULL without a rollback target is rejected.
+    with pytest.raises(ModelTrainingConfigurationError, match="existing approved rollback target"):
+        promote("sim-1", None, approval_id="SIMULATED-sim-1-full-no-rb")
+
+    # Isolated fixture workaround only: self-referencing sim-1 satisfies the
+    # string check in promote(), NOT an executable first-release rollback.
     assert promote("sim-1", "sim-1")["status"] == "promoted"
+    assert repository.get_alias(name, ModelAlias.PRODUCTION).version == "sim-1"
+    assert repository.get_alias(name, ModelAlias.PREVIOUS_PRODUCTION) is None
+    with pytest.raises(LearningHubError, match="rollback requires the approved previous production version"):
+        service.request_release(
+            model_name=name,
+            version="sim-1",
+            release_type=ReleaseType.ROLLBACK,
+            reason="SIMULATED rollback check",
+            approval_id="SIMULATED-rb-1",
+            rollback_target="sim-1",
+            monitoring_window="48h",
+            success_criteria=("rollback resolves",),
+            fail_criteria=("rollback failed",),
+            affected_modules=("sitescore",),
+            requested_by="requester",
+            approved_by="simulated-reviewer",
+            correlation_id="SIMULATED-rb-1",
+            expected_release_revision=repository.get_release_revision(name),
+            idempotency_key="SIMULATED-rb-1",
+        )
+
     # With every other piece in place, sim-1's approval still cannot release sim-2.
     with pytest.raises(ModelTrainingConfigurationError, match="does not bind"):
         promote("sim-2", "sim-1", model_version="sim-1")
@@ -330,7 +469,7 @@ def test_complete_simulated_release_evidence_leaves_sitescore_disabled(
     assert repository.get_alias(name, ModelAlias.PRODUCTION).version == "sim-2"
     assert repository.get_alias(name, ModelAlias.PREVIOUS_PRODUCTION).version == "sim-1"
 
-    contracts = _compose_contracts(_load(_simulated_receipt(source=source), tmp_path), monkeypatch)
+    contracts = _compose_contracts(_load(receipt, tmp_path), monkeypatch)
     for registry in (contracts, production_contracts):
         assert "sitescore" in registry.governed_disabled_services()
         assert "sitescore" not in registry.production_model_names()
@@ -472,7 +611,7 @@ def _simulated_governance_scope() -> dict:
                         "body": {
                             "modules": ["SiteScore"],
                             "decisionId": decision_id,
-                            "expectedDecisionVersion": 1,
+                            "expectedDecisionVersion": 3,
                             "contents": ["decision_log", "audit"],
                             "reason": "SIMULATED governance audit export",
                             "dateFrom": "2026-12-01T00:00:00Z",
@@ -730,7 +869,14 @@ def test_sitescore_formal_decision_flow_and_two_tenant_terminal_readback(tmp_pat
                 decided = client.post(
                     f"{SITESCORE_DECISIONS_API}/{decision_id}/decision",
                     headers=dec_headers,
-                    json=_decide_payload(decider, tenant_id, action=action, expected_version=2),
+                    json=_decide_payload(
+                        decider,
+                        tenant_id,
+                        action=action,
+                        expected_version=2,
+                        # body.actor is mandatory, but persisted authorship stays principal.subject_id.
+                        actor="spoofed-body-actor",
+                    ),
                 )
                 assert decided.status_code == 200, decided.text
                 assert decided.json()["decision"]["decision_status"] == expected_status
@@ -743,6 +889,7 @@ def test_sitescore_formal_decision_flow_and_two_tenant_terminal_readback(tmp_pat
                 assert readback.status_code == 200, readback.text
                 assert readback.json()["decision_status"] == expected_status
                 assert readback.json()["version"] == 3
+                assert readback.json()["history"][-1]["actor"] == decider
                 outcomes[tenant_id] = decision_id
 
             # Cross-tenant decision readback must fail closed with 404.
@@ -840,6 +987,15 @@ def test_sitescore_formal_submit_rejects_idempotency_payload_conflict(tmp_path) 
 @pytest.mark.parametrize(
     ("case", "expected_status", "expected_detail"),
     [
+        pytest.param("missing-body-actor", 422, "actor"),
+        pytest.param("empty-body-actor", 422, "actor"),
+        pytest.param("blank-approve-reason", 409, "requires a reason"),
+        pytest.param("blank-reject-reason", 409, "requires a reason"),
+        pytest.param(
+            "missing-financial-result-on-approve",
+            409,
+            "GO requires the retained report's complete financial inputs and payback",
+        ),
         pytest.param("missing-if-actor-match", 409, "ACTOR_CONTEXT_CONFLICT"),
         pytest.param("mismatched-if-actor-match", 409, "ACTOR_CONTEXT_CONFLICT"),
         pytest.param("mismatched-expected-actor", 409, "ACTOR_CONTEXT_CONFLICT"),
@@ -858,6 +1014,19 @@ def test_sitescore_formal_decide_rejects_conflicts_before_write(
     try:
         submitter = "submitter-dual-role"
         checker = "independent-checker"
+        target_report_id = reports[PRIMARY_TENANT].report_id
+        if case == "missing-financial-result-on-approve":
+            incomplete_cid = _seed_candidate(harness, PRIMARY_TENANT)
+            incomplete_report = harness.sitescore(PRIMARY_TENANT).save_report(
+                replace(
+                    _sitescore_report(),
+                    candidate_site_id=incomplete_cid,
+                    buildout_capex=None,
+                    payback_period=None,
+                    payback_p50_months=None,
+                )
+            )
+            target_report_id = incomplete_report.report_id
         with TestClient(app) as client:
             created = client.post(
                 SITESCORE_DECISIONS_API,
@@ -867,7 +1036,7 @@ def test_sitescore_formal_decide_rejects_conflicts_before_write(
                     PRIMARY_TENANT,
                     idempotency_key="idem-decide-setup",
                 ),
-                json=_submit_payload(reports[PRIMARY_TENANT].report_id, submitter, PRIMARY_TENANT),
+                json=_submit_payload(target_report_id, submitter, PRIMARY_TENANT),
             )
             assert created.status_code == 201, created.text
             decision_id = created.json()["decision_id"]
@@ -884,9 +1053,16 @@ def test_sitescore_formal_decide_rejects_conflicts_before_write(
             actor = submitter if case == "same-actor-sod" else checker
             tenant = FOREIGN_TENANT if case == "wrong-tenant-caller" else PRIMARY_TENANT
             headers = _actor_headers(actor, "site_reviewer", tenant)
-            body = _decide_payload(actor, tenant, action="APPROVE", expected_version=2)
+            action = "REJECT" if case == "blank-reject-reason" else "APPROVE"
+            body = _decide_payload(actor, tenant, action=action, expected_version=2)
 
-            if case == "missing-if-actor-match":
+            if case == "missing-body-actor":
+                body.pop("actor")
+            elif case == "empty-body-actor":
+                body["actor"] = ""
+            elif case in {"blank-approve-reason", "blank-reject-reason"}:
+                body["reason"] = "   "
+            elif case == "missing-if-actor-match":
                 headers.pop("If-Actor-Match")
             elif case == "mismatched-if-actor-match":
                 headers["If-Actor-Match"] = "other-actor"
@@ -903,11 +1079,148 @@ def test_sitescore_formal_decide_rejects_conflicts_before_write(
                 f"{SITESCORE_DECISIONS_API}/{decision_id}/decision", headers=headers, json=body
             )
             assert response.status_code == expected_status, response.text
-            assert expected_detail in response.json()["detail"]
+            detail = response.json()["detail"]
+            if expected_status == 422 and isinstance(detail, list):
+                assert any(expected_detail in str(err) for err in detail), detail
+            else:
+                assert expected_detail in str(detail)
 
         current = harness.decisions(PRIMARY_TENANT).get_decision(decision_id)
         assert current.status.value == "PENDING_REVIEW"
         assert current.version == 2
+    finally:
+        harness.close()
+
+
+NETWORK_REVIEWS_API = "/api/v1/operator/network-reviews"
+
+
+def test_network_ui_bound_decision_context_and_preconditions(tmp_path) -> None:
+    harness, app, reports = _sitescore_api_harness(tmp_path)
+    try:
+        candidate_id = reports[PRIMARY_TENANT].candidate_site_id
+        submitter = "ui-submitter-primary"
+        decider = "ui-reviewer-primary"
+        with TestClient(app) as client:
+            sub_ctx = client.get(
+                f"{NETWORK_REVIEWS_API}/candidates/{candidate_id}/submission-context",
+                headers=_actor_headers(submitter, "expansion_user", PRIMARY_TENANT, include_actor_match=False),
+            )
+            assert sub_ctx.status_code == 200, sub_ctx.text
+            submitted = client.post(
+                f"{NETWORK_REVIEWS_API}/candidates/{candidate_id}/submit",
+                headers=_actor_headers(
+                    submitter,
+                    "expansion_user",
+                    PRIMARY_TENANT,
+                    idempotency_key="idem-ui-submit",
+                ),
+                json={
+                    **sub_ctx.json()["target"],
+                    "submissionSummary": "Submitted via bound Network UI context",
+                    "reviewerGroupId": "site_reviewer",
+                    "expectedActorSubjectId": submitter,
+                    "expectedTenantId": PRIMARY_TENANT,
+                },
+            )
+            assert submitted.status_code == 200, submitted.text
+            review_id = submitted.json()["review"]["decision_id"]
+
+            dec_ctx = client.get(
+                f"{NETWORK_REVIEWS_API}/{review_id}/decision-context",
+                params={"candidateId": candidate_id},
+                headers=_actor_headers(decider, "site_reviewer", PRIMARY_TENANT, include_actor_match=False),
+            )
+            assert dec_ctx.status_code == 200, dec_ctx.text
+            ctx_body = dec_ctx.json()
+            assert ctx_body["canDecide"] is True
+            target = ctx_body["target"]
+            assert set(target) == {
+                "expectedCandidateId",
+                "expectedCandidateDigest",
+                "expectedDecisionVersion",
+                "expectedReportId",
+                "expectedReportVersion",
+                "expectedApprovalId",
+            }
+            assert target["expectedDecisionVersion"] == 2
+
+            base_body = {
+                **target,
+                "decision": "REJECT",
+                "reason": "Independent reviewer rejected site after review",
+                "conditions": "",
+                "requiredData": [],
+                "overrideAck": True,
+                "expectedActorSubjectId": decider,
+                "expectedTenantId": PRIMARY_TENANT,
+            }
+            dec_headers = _actor_headers(
+                decider,
+                "site_reviewer",
+                PRIMARY_TENANT,
+                idempotency_key="idem-ui-decide",
+            )
+            dec_headers["If-Match"] = f'W/"{target["expectedDecisionVersion"]}"'
+
+            # Missing precondition header -> 428
+            no_if_match = dict(dec_headers)
+            no_if_match.pop("If-Match")
+            resp = client.post(f"{NETWORK_REVIEWS_API}/{review_id}/decision", headers=no_if_match, json=base_body)
+            assert resp.status_code == 428 and resp.json()["detail"] == "DECISION_PRECONDITIONS_REQUIRED"
+
+            # Action-conditional policy errors -> 422 before write
+            for bad_overrides in (
+                {"reason": "too short"},
+                {"decision": "WAIT", "conditions": ""},
+                {"decision": "RETURN", "requiredData": []},
+                {"decision": "REJECT", "overrideAck": False},
+            ):
+                bad_resp = client.post(
+                    f"{NETWORK_REVIEWS_API}/{review_id}/decision",
+                    headers={**dec_headers, "Idempotency-Key": f"idem-ui-bad-{bad_overrides}"},
+                    json={**base_body, **bad_overrides},
+                )
+                assert bad_resp.status_code == 422, (bad_overrides, bad_resp.text)
+
+            # Wrong expectedApprovalId -> 409 DECISION_CONTEXT_CONFLICT
+            wrong_approval = client.post(
+                f"{NETWORK_REVIEWS_API}/{review_id}/decision",
+                headers={**dec_headers, "Idempotency-Key": "idem-ui-wrong-approval"},
+                json={**base_body, "expectedApprovalId": "wrong-approval-id"},
+            )
+            assert wrong_approval.status_code == 409
+            assert wrong_approval.json()["detail"] == "DECISION_CONTEXT_CONFLICT"
+
+            # Still pending after every rejected attempt.
+            still_pending = harness.decisions(PRIMARY_TENANT).get_decision(review_id)
+            assert still_pending.status.value == "PENDING_REVIEW" and still_pending.version == 2
+
+            # Positive bound decision -> version 3, consistent across both read endpoints.
+            ok = client.post(
+                f"{NETWORK_REVIEWS_API}/{review_id}/decision",
+                headers=dec_headers,
+                json=base_body,
+            )
+            assert ok.status_code == 200, ok.text
+            assert ok.json()["review"]["decision_status"] == "REJECTED"
+            assert ok.json()["review"]["version"] == 3
+
+            ui_list = client.get(
+                NETWORK_REVIEWS_API,
+                headers=_actor_headers(decider, "site_reviewer", PRIMARY_TENANT, include_actor_match=False),
+            )
+            assert ui_list.status_code == 200, ui_list.text
+            ui_row = next(r for r in ui_list.json()["reviews"] if r["id"] == review_id)
+            assert ui_row["canonicalDecisionStatus"] == "REJECTED"
+
+            native_read = client.get(
+                f"{SITESCORE_DECISIONS_API}/{review_id}",
+                headers=_actor_headers(decider, "site_reviewer", PRIMARY_TENANT, include_actor_match=False),
+            )
+            assert native_read.status_code == 200, native_read.text
+            assert native_read.json()["decision_status"] == "REJECTED"
+            assert native_read.json()["version"] == 3
     finally:
         harness.close()
 
@@ -1006,7 +1319,7 @@ class _GovernancePreflightHttp:
                 "sources": [
                     {
                         "decision_id": "dec-primary-001",
-                        "decision_version": 1,
+                        "decision_version": 3,
                         "candidate_id": "cand-primary-001",
                         "source_digest": "a" * 64,
                         "period_start": period_start,
@@ -1021,7 +1334,7 @@ class _GovernancePreflightHttp:
                 "sources": [
                     {
                         "decision_id": "dec-foreign-001",
-                        "decision_version": 1,
+                        "decision_version": 3,
                         "candidate_id": "cand-foreign-001",
                         "source_digest": "c" * 64,
                         "period_start": "2026-12-05T00:00:00Z",
@@ -1075,8 +1388,10 @@ class _GovernancePreflightHttp:
         return _FakeResponse(404, {"detail": f"unexpected path {path}"})
 
 
-def _build_governance_runner(http: _GovernancePreflightHttp) -> JourneyRunner:
-    document = _preflight_governance_scope()
+def _build_governance_runner(
+    http: _GovernancePreflightHttp, *, document: dict | None = None
+) -> JourneyRunner:
+    document = copy.deepcopy(document or _preflight_governance_scope())
     binding = ReleaseBinding(
         release_sha=document["release_sha"],
         manifest_digest=document["manifest_digest"],
@@ -1110,27 +1425,144 @@ def _build_governance_runner(http: _GovernancePreflightHttp) -> JourneyRunner:
     return runner
 
 
+def _produce_canonical_step8_sources(tmp_path) -> tuple[dict[str, object], dict[str, object]]:
+    """Produce version-3 decisions via Step 8 and resolve them through the formal source owner."""
+    harness, app, reports = _sitescore_api_harness(tmp_path)
+    try:
+        with TestClient(app) as client:
+            for tenant_id, action in (
+                (PRIMARY_TENANT, "APPROVE"),
+                (FOREIGN_TENANT, "REJECT"),
+            ):
+                submitter = f"step9-submitter-{tenant_id[:8]}"
+                decider = f"step9-reviewer-{tenant_id[:8]}"
+                created = client.post(
+                    SITESCORE_DECISIONS_API,
+                    headers=_actor_headers(
+                        submitter,
+                        "expansion_user",
+                        tenant_id,
+                        idempotency_key=f"idem-step9-sub-{tenant_id[:8]}",
+                    ),
+                    json=_submit_payload(reports[tenant_id].report_id, submitter, tenant_id),
+                )
+                assert created.status_code == 201, created.text
+                decision_id = created.json()["decision_id"]
+                decided = client.post(
+                    f"{SITESCORE_DECISIONS_API}/{decision_id}/decision",
+                    headers=_actor_headers(decider, "site_reviewer", tenant_id),
+                    json=_decide_payload(decider, tenant_id, action=action, expected_version=2),
+                )
+                assert decided.status_code == 200, decided.text
+                assert decided.json()["decision"]["version"] == 3
+
+        factory = GeneralSiteScoreExportFactory(
+            harness.bundle,
+            audit_log=harness.bundle.audit_log,
+            evidence_store=harness.bundle.evidence_store,
+            queue=harness.bundle.job_queue,
+        )
+        resolved: list[dict[str, object]] = []
+        for tenant_id in (PRIMARY_TENANT, FOREIGN_TENANT):
+            preview = GeneralSiteScoreEvidencePreview(factory(tenant_id))
+            # Single auditor/compliance_officer or clearance below CONFIDENTIAL fails closed.
+            for denied_roles, clearance in (
+                (frozenset({Role.AUDITOR}), DataClassification.HIGHLY_RESTRICTED),
+                (frozenset({Role.COMPLIANCE_OFFICER}), DataClassification.HIGHLY_RESTRICTED),
+                (
+                    frozenset({Role.AUDITOR, Role.SITE_REVIEWER}),
+                    DataClassification.INTERNAL,
+                ),
+            ):
+                with pytest.raises(SiteScoreEvidenceDenied):
+                    preview.sources(
+                        Principal(
+                            subject_id=f"denied-exporter-{tenant_id[:8]}",
+                            roles=denied_roles,
+                            scope=Scope(tenant_id=tenant_id, clearance=clearance),
+                        )
+                    )
+            # CONFIDENTIAL is allowed on sources(), but ledger observer_coverage
+            # requires HIGHLY_RESTRICTED to be complete for Step 9 preflight.
+            conf_coverage = ledger_observer_coverage(
+                Principal(
+                    subject_id=f"confidential-exporter-{tenant_id[:8]}",
+                    roles=frozenset({Role.AUDITOR, Role.SITE_REVIEWER}),
+                    scope=Scope(tenant_id=tenant_id, clearance=DataClassification.CONFIDENTIAL),
+                )
+            )
+            assert conf_coverage["covers_all_classifications"] is False
+            assert conf_coverage["complete"] is False
+            sources_by_combo = []
+            for allowed_roles in (
+                frozenset({Role.AUDITOR, Role.SITE_REVIEWER}),
+                frozenset({Role.COMPLIANCE_OFFICER, Role.SITE_REVIEWER}),
+            ):
+                exporter = Principal(
+                    subject_id=f"exporter-{tenant_id[:8]}",
+                    roles=allowed_roles,
+                    scope=Scope(
+                        tenant_id=tenant_id,
+                        clearance=DataClassification.HIGHLY_RESTRICTED,
+                    ),
+                )
+                assert ledger_observer_coverage(exporter)["complete"] is True
+                srcs = preview.sources(exporter)
+                assert len(srcs) == 1 and srcs[0]["decision_version"] == 3
+                sources_by_combo.append(srcs[0])
+            assert sources_by_combo[0] == sources_by_combo[1]
+            resolved.append(sources_by_combo[0])
+        return resolved[0], resolved[1]
+    finally:
+        harness.close()
+
+
 @pytest.mark.parametrize(
-    ("period_start", "period_end"),
+    "window_mode",
     [
-        pytest.param("2026-12-05T00:00:00Z", "2026-12-20T00:00:00Z", id="interior-window"),
-        pytest.param("2026-12-01T00:00:00Z", "2026-12-26T23:59:59Z", id="exact-window-boundary"),
+        pytest.param("interior-window", id="interior-window"),
+        pytest.param("exact-window-boundary", id="exact-window-boundary"),
     ],
 )
 def test_governance_preflight_source_readback_accepts_valid_and_exact_window_boundary(
-    period_start, period_end
+    tmp_path, window_mode
 ) -> None:
-    http = _GovernancePreflightHttp(period_start=period_start, period_end=period_end)
-    runner = _build_governance_runner(http)
+    home_src, foreign_src = _produce_canonical_step8_sources(tmp_path)
+    p_start = datetime.fromisoformat(str(home_src["period_start"]).replace("Z", "+00:00"))
+    p_end = datetime.fromisoformat(str(home_src["period_end"]).replace("Z", "+00:00"))
+    if window_mode == "interior-window":
+        date_from = (p_start - timedelta(days=1)).isoformat()
+        date_to = (p_end + timedelta(days=1)).isoformat()
+    else:
+        date_from = p_start.isoformat()
+        date_to = p_end.isoformat()
+
+    document = _preflight_governance_scope()
+    gov = document["journeys"]["governance"]
+    gov["records"]["evidence_decision_id"] = home_src["decision_id"]
+    gov["foreign_records"]["evidence_decision_id"] = foreign_src["decision_id"]
+    export_body = gov["writes"]["export_evidence_package"]["body"]
+    export_body["decisionId"] = home_src["decision_id"]
+    export_body["expectedDecisionVersion"] = home_src["decision_version"]
+    export_body["dateFrom"] = date_from
+    export_body["dateTo"] = date_to
+
+    def _bind_real_sources(state: dict) -> None:
+        state["snapshot"]["decisions"][0]["id"] = home_src["decision_id"]
+        state["home_sources"]["sources"] = [copy.deepcopy(home_src)]
+        state["foreign_sources"]["sources"] = [copy.deepcopy(foreign_src)]
+
+    http = _GovernancePreflightHttp(mutate=_bind_real_sources)
+    runner = _build_governance_runner(http, document=document)
     payload = runner.read_record()
     assert payload is not None
     check = next(c for c in runner.result.checks if c["name"] == "read:governance_history")
     assert check["ok"] is True, check["detail"]
     captured = runner.result.captured["exporter_read"]
-    assert captured["decision_id"] == "dec-primary-001"
-    assert captured["decision_version"] == 1
-    assert captured["candidate_id"] == "cand-primary-001"
-    assert captured["source_digest"] == "a" * 64
+    assert captured["decision_id"] == home_src["decision_id"]
+    assert captured["decision_version"] == 3
+    assert captured["candidate_id"] == home_src["candidate_id"]
+    assert captured["source_digest"] == home_src["source_digest"]
     assert runner.http.writes_armed is False
     assert http.mutating_calls == []
     assert "sitescore" in production_contracts.governed_disabled_services()
@@ -1213,7 +1645,7 @@ def _set_source_field(state: dict, key: str, field_name: str, value: object) -> 
             id="home-invalid-version-bool",
         ),
         pytest.param(
-            lambda s: _set_source_field(s, "home_sources", "decision_version", 2),
+            lambda s: _set_source_field(s, "home_sources", "decision_version", 4),
             "source decision_version does not match expected_decision_version",
             "business-data",
             id="home-version-mismatch",

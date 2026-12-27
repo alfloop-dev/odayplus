@@ -1,11 +1,12 @@
 # SiteScore 啟用條件核對與交接
 
 - 任務：`ODP-SITESCORE-ACTIVATION-READINESS-261227`，接手 `ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001` 的 `dev-prerequisites.md` §4.5、§6.1
-- 原作者 Claude（`1c184d13be`、`71eb37c937`），目前負責人 Antigravity3（第三輪修正 `5e86f5f577`，第四輪併入 `origin/dev` `0d737a2b77` 並補齊步驟 8–9 信任邊界、前置讀回與離線測試），獨立審查 Codex；核對時間 2026-12-27，程式基準 `0d737a2b77`
+- 原作者 Claude（`1c184d13be`、`71eb37c937`），前負責人 Antigravity3（第三輪修正 `5e86f5f577`、第四輪修正 `f2999ef645`），目前負責人 Antigravity2（PR #2192 第四輪退回後由自動重派接手，第五輪修正），獨立審查 Codex；核對時間 2026-12-27，程式基準 `0d737a2b77`
 - 性質：離線核對與交接。測試全用合成資料。本卡沒有登入環境、查詢資料庫、簽核、啟用模型或建立決策
 - 第二輪修正 PR #2192 的退回事項：完整模擬核准的測試（第 3 節）、讀回入口與一致性（4.1、4.2）、PG16 標記與 Gate 2 的分界（4.3）、governance 指令與 scope（4.4）
 - 第三輪修正 PR #2192 的退回事項：補齊 §4.4 `writes.decision`（`action` 與 `body.action` 相等）及 `writes.export_evidence_package` 必驗欄位（`body.contents`、`body.reason`、`body.dateFrom`、`body.dateTo`、`body.format`），將 `--output` 改為 `"$ODP_LIVE_BUSINESS_JOURNEY_RECEIPT"`，並以既有 `parse_scope`／`journey_scope` 離線驗證合成 scope
 - 第四輪修正 PR #2192 的退回事項：補齊 §4.4 步驟 8 正式入口（`sitescore.py` 原生 API 與 Network UI `network_reviews.py`）之 `If-Actor-Match`／`expected_actor_subject_id`／`expected_tenant_id`、送審冪等鍵、保留報告、有效 reviewer group、摘要、決策 `expected_version`、職責分離與兩租戶各自終態讀回；補齊 §4.4 步驟 9 治理執行前 `GET /api/v1/audit/evidence/sources` 與歷史讀回之封閉條件（唯一來源、雙租戶隔離、候選、正整數版本、64 位小寫十六進位摘要、期間涵蓋於 `[dateFrom, dateTo]`）；新增兩組沿既有入口執行的離線正反例測試（第 3 節）；查明舊版 `5e86f5f577` 之 PR #2192 CI 狀態（三個 GitHub Actions workflow attempt 1 全數成功：`CI` run `52026660764` 29 jobs 成功、1 job 略過 [`Request automatic dev release after checks`]，無失敗 job；`EMGI consumer repository boundary` run `52026660675` 成功；`Tooling scope review gate` run `52026660794` 成功。當時唯一的 1 項失敗是 GitHub Commit Status `task-review-gate` [status ID `62616351970`、`62617053231`，`"Review rejected or reopened. Task status is in_progress"`]，屬第三輪退修重開看板狀態所致，並非 CI job 失敗）。舊版宣告驗證收據 `cfbfe36fdcf6a7d2`（exit 0、182.413 秒）僅適用 `5e86f5f577`，保留為歷史紀錄
+- 第五輪修正 PR #2192（退回 SHA `f2999ef645`，舊版宣告驗證收據 `bf4dbc00c7feba7d` exit 0、541.213 秒保留為歷史紀錄）：(1) 修正 §4.1、§4.2、§5 之真實標記讀回交接（Dev 僅有模擬資料且 `_emit_acceptance_prerequisite_counts` 僅在 Dev 執行、`model_ready_install` 僅限 staging/production `full`，已授權真實來源／目標環境與擷取路徑交回 Supervisor 與 `ODP-MODEL-READY-RECEIPT-ORIGIN-261227` 決定，並明訂舊收據重讀條件及訓練快照／選取範圍對回核准來源與時點之規則）；(2) 將第 3 節完整模擬改用單一 200 筆合成 `model_ready.candidate_site_view` 經既有 `PostgresModelReadySource` → `build_receipt` → `inventory` → `train(spec=SITESCORE, data_origin="simulated")` → `promote`（移除 ForecastOps `prepare_candidate` 借代），分別揭露已驗的模型放行與未驗的具名標記核准（`ODP-SITESCORE-LABEL-PROMOTION-GATE-261227`），並將首版可執行回退列為放行前缺件（自指僅屬隔離 fixture 限制）；(3) 補齊 §4.4 步驟 8 原生 API（必填 `body.actor`、實際作者仍取已驗證 principal、`APPROVE`／`REJECT` 非空 `reason`、`APPROVE` 對應 `GO` 需完整財務輸入與回收期）與 Network UI（直接接正式 UI 或明列 `submission-context`／`decision-context` 必填欄位、動作條件與讀回）契約與離線正反例測試；(4) 修正 §4.4 步驟 9 匯出人授權為 `dev-prerequisites.md` §4.4 之兩租戶雙角色組合與 `HIGHLY_RESTRICTED` 範圍（單一 `auditor` 或 `compliance_officer` 皆不足），正例改由步驟 8 產生的正式版本 3 決策經 `GeneralSiteScoreExportFactory` + `GeneralSiteScoreEvidencePreview.sources()` 讀回接續 `JourneyRunner.read_record()`
 
 ## 1. 結論
 
@@ -35,12 +36,12 @@
 | --- | --- |
 | PG16 `model_ready.candidate_site_view` 現行合格標記數 ≥ 200 | **缺**，現值未知，不是 0 |
 | 同一次讀數的 view 版本、安裝檔 SHA-256 與資料時點 | **缺** |
-| 可證明唯讀、能一次讀出上述彙總的既有入口 | **缺**，見 4.1 |
+| 可證明唯讀、已授權真實來源／目標環境且能一次讀出上述彙總的既有擷取入口 | **缺（待 Supervisor 與 `ODP-MODEL-READY-RECEIPT-ORIGIN-261227` 決定）**，見 4.1 |
 | 標記是真實資料的證明 | **缺** |
 | 具名的標記主管及其核准 | **缺**。既有交接包只寫 `Human/Ops`，`evidence_owner` 為 `UNVERIFIED` |
 | 已登錄並通過驗證的 SiteScore 候選模型 | **沒有找到證據**；由 `ODP-PRODUCTION-MODEL-REGISTRY-001` 負責，目前 `todo` |
 | Gate 2 要求的 M6／M12、預測來源、區間與誤差驗證 | **缺**，全部未驗，見 4.3 |
-| 模型放行核准與回退版本 | **缺** |
+| 模型放行核准與首版可執行回退候選／機制 | **缺**。首版 `FULL` 前尚無先前已核准的 `PREVIOUS_PRODUCTION` 別名可執行實際 `ROLLBACK`（見第 3 節、步驟 5） |
 | 兩租戶各一筆正式決策 | **缺**（0／0） |
 | 兩租戶各一筆待核准的 `approval_id`、具名核准的 `approval_ref`、已核准的 governance scope | **缺**，沒有找到紀錄，見 4.4 |
 
@@ -67,7 +68,7 @@
 | 收據與 inventory 輸出都不含 view 安裝檔 SHA-256 | SQL 改過而版本名稱沒改時，兩者的輸出完全相同，分不出來 |
 | 收據達到 200 甚至 10,000 筆，SiteScore 仍停用 | 解除停用一定要另做經審查的程式變更 |
 | `promote` 只檢查模型放行核准，不檢查標記主管核准，也不因候選標為 `SIMULATED` 而拒絕 | 兩份核准要由審查者分別核對；標記核准目前沒有機器可讀的格式或檢查 |
-| `FULL` 只檢查有沒有填回退版本，不核對該版本是否存在或已核准（`product_ops/modeling/release.py:710`、`modules/learninghub/application/release.py:2640`） | 審查者須自行確認回退版本真實、已核准且可用 |
+| `FULL` 只檢查有沒有填回退版本字串，不核對該版本是否存在或已核准（`product_ops/modeling/release.py:710`、`modules/learninghub/application/release.py:2640`）；且既有 `product_ops/modeling/README.md:175–177` 規定首版可進 `SHADOW`，不得未備已核准回退候選就直接 `FULL`。實際 `ROLLBACK` 另要求不同、未封鎖且已核准的 `PREVIOUS_PRODUCTION` 別名，而第一版 `FULL` 不會設定該別名（`modules/learninghub/application/release.py:975–1009, 1026–1034`） | 首版可執行回退屬於**放行前缺件**。隔離測試中以自指 `sim-1` 通過 `FULL` 字串檢查只是 fixture 限制，**不能**視為首版 `FULL` 或實際回退已驗；審查者須另確認正式首版回退方案與不同之已核准回退版本 |
 | 模型放行核准沒有到期欄位或時效檢查 | 審查者須核對 `approved_at` 與模型版本 |
 
 測試在 `tests/models/test_model_ready_receipt.py`：
@@ -79,7 +80,7 @@
 | 旗標合格 200、實際有標記 199 | 未達門檻 |
 | 200 筆，但品質只量到 199 筆或完全未量 | 不可訓練 |
 | 200 筆，但沒有核准、未決、自己核准、版本不符、角色不符或缺回退版本 | 拒絕放行 |
-| **完整模擬**：200 筆、已登錄並通過驗證的候選、綁定同版本的獨立 `FULL` 核准、已核准的回退版本 | 在隔離的記憶體登錄庫放行成功；SiteScore 仍停用，也沒有 production 模型名稱 |
+| **完整模擬（單一 SiteScore 合成訓練證據）**：同一份 200 筆合成 `model_ready.candidate_site_view`（`candidate-site-view-v2`、`realized_90d_net_revenue`）流經 `PostgresModelReadySource` → `build_receipt` → `inventory` → `train(spec=SITESCORE, data_origin="simulated")` → `promote` | 在隔離記憶體登錄庫驗證 SiteScore 候選快照與來源／版本對齊（`candidate-site-view-v2`、`sitescore-realized-90d-net-revenue-v1`、`SIMULATED`，未使用 ForecastOps `prepare_candidate`／`w4_revenue`）、`SHADOW` 首版放行成功、`FULL` 無回退目標被拒，以及 SiteScore 仍維持停用；並實證首版以自指 `sim-1` 寫入 `FULL` 不會設定 `PREVIOUS_PRODUCTION`，實際 `ROLLBACK` 會失敗（`rollback requires the approved previous production version`）。`sim-2` 僅在有不同已核准回退目標 `sim-1` 時完成 `FULL` 與 `PREVIOUS_PRODUCTION` 綁定 |
 | 同上，但拿前一版的核准放行新版，或沒有回退版本 | 拒絕放行，production 別名不變 |
 | 標明為合成的 200 筆收據 | 拒絕載入 |
 | 收據檔、SiteScore 項目或必要欄位缺失 | 拒絕 |
@@ -87,10 +88,13 @@
 | 不同 view 版本 | 不查資料列，照實記下該版本，筆數為 0 |
 | 相同 view 版本、不同安裝檔 SHA-256 | 收據與 inventory 輸出完全相同，須另外核對雜湊 |
 | 合成 `governance` 交接 scope（經既有 `parse_scope`、`journey_scope`） | 欄位齊備時離線接受且 SiteScore 仍停用；缺 `contents`／`reason`／`dateFrom`／`dateTo`／`format`、非 `json` 格式、時窗倒置、`writes.decision.action` 與 `body.action` 不相等，或誤用 `foreign` 取代 `foreign_records` 時，均於寫入前拒絕 |
-| 步驟 8 正式原生 API（`apps/api/app/routes/sitescore.py` + `NetworkReviewService`，隔離 SQLite、兩合成租戶） | 正例：兩租戶依序送審（`201`、冪等重播 `idempotentReplay=true`）→ 不同決策者決定（主租戶 `APPROVED`、另一租戶 `REJECTED`，`version=3`）→ 各租戶 `GET /api/v1/sitescore/decisions/{id}` 讀回終態（跨租戶 `404`），SiteScore 仍停用。反例：缺或不符 `If-Actor-Match`／`expected_actor_subject_id`／`expected_tenant_id`（`409 ACTOR_CONTEXT_CONFLICT`）、缺或衝突 `Idempotency-Key`、空白 `submission_summary`、無效 `reviewer_group_id`、缺或錯 `expected_version`、同人自決 SoD（`403`）、缺保留報告（`409 IMMUTABLE_RETAINED_REPORT_REQUIRED`）及跨租戶報告／決策操作（`404`）均於寫入前拒絕 |
-| 步驟 9 治理前置讀回（`delivery_toolchain/e2e/live_business_journeys.py` `JourneyRunner.read_record` 經 `GET /api/v1/audit/evidence/sources` 與歷史讀回） | 正例：scope 通過 `parse_scope`／`journey_scope` 且兩租戶唯一來源欄位齊備、期間落在 `[dateFrom, dateTo]`（含恰好等於邊界）時通過 `read:governance_history`，SiteScore 仍停用。反例：來源缺失／重複、跨租戶決策或租戶欄位洩漏（`tenant-isolation`）、缺 `candidate_id`、非嚴格正整數或與 `expectedDecisionVersion` 不符之 `decision_version`、非法 `source_digest`、來源期間早於 `dateFrom`／晚於 `dateTo`／起訖倒置，皆於開啟寫入前（`writes_armed=False`、0 筆異動請求）阻斷 |
+| 步驟 8 正式原生 API（`apps/api/app/routes/sitescore.py` + `NetworkReviewService`，隔離 SQLite、兩合成租戶） | 正例：兩租戶依序送審（`201`、冪等重播 `idempotentReplay=true`）→ 不同決策者決定（主租戶 `APPROVED`、另一租戶 `REJECTED`，`version=3`；故意傳入偽造 `body.actor` 時，實際寫入 `history[-1].actor` 仍為已驗證 `principal.subject_id`）→ 各租戶 `GET /api/v1/sitescore/decisions/{id}` 讀回終態（跨租戶 `404`），SiteScore 仍停用。反例：缺或空 `body.actor`（`422`）、`APPROVE`／`REJECT` 空白 `reason`（`409`）、缺完整財務輸入與回收期卻送 `APPROVE`/`GO`（`409`）、缺或不符 `If-Actor-Match`／`expected_actor_subject_id`／`expected_tenant_id`（`409 ACTOR_CONTEXT_CONFLICT`）、缺或衝突 `Idempotency-Key`、空白 `submission_summary`、無效 `reviewer_group_id`、缺或錯 `expected_version`、同人自決 SoD（`403`）、缺保留報告（`409 IMMUTABLE_RETAINED_REPORT_REQUIRED`）及跨租戶報告／決策操作（`404`）均於寫入前拒絕 |
+| 步驟 8 正式 Network UI 綁定入口（`apps/api/app/routes/operator_modules/network_reviews.py`，同一 `NetworkReviewService`） | 正例：`submission-context` → `submit` → 獨立決策者 `decision-context`（確認 `canDecide=true` 與 6 個 `target` 綁定欄位）→ `POST .../decision`（帶齊 `If-Match: W/"2"`、`If-Actor-Match`、`Idempotency-Key`、6 個 `target` 欄位、`reason` ≥ 10 字、`overrideAck=true`）→ `version=3`，兩端（`GET /api/v1/operator/network-reviews` 與 `GET /api/v1/sitescore/decisions/{id}`）讀回終態一致。反例：缺前置頭（`428 DECISION_PRECONDITIONS_REQUIRED`）、`reason` 不足 10 字（`422`）、`WAIT` 缺 `conditions`（`422`）、`RETURN` 缺 `requiredData`（`422`）、覆寫建議未勾 `overrideAck`（`422`）及 `expectedApprovalId` 不符（`409 DECISION_CONTEXT_CONFLICT`）均於寫入前拒絕 |
+| 步驟 9 治理前置讀回（`GeneralSiteScoreExportFactory` + `GeneralSiteScoreEvidencePreview.sources()` → `JourneyRunner.read_record`） | 正例：兩租戶真實步驟 8 產生的版本 3 決策（含完整轉移歷史）經正式來源 owner 驗證授權（`auditor`+`site_reviewer` 或 `compliance_officer`+`site_reviewer`、`HIGHLY_RESTRICTED` 且 `ledger_observer_coverage.complete=true`）並讀回 `decision_version == 3`，送入 `JourneyRunner.read_record` 且期間落在 `[dateFrom, dateTo]`（含恰好等於邊界）時通過 `read:governance_history`，SiteScore 仍停用。授權反例：單一 `auditor`、單一 `compliance_officer` 或 `INTERNAL` 等級於 `sources()` 被 `SiteScoreEvidenceDenied` 拒絕；`CONFIDENTIAL` 於 `ledger_observer_coverage` 判定 `complete=false`（須 `HIGHLY_RESTRICTED`）。執行器反例：來源缺失／重複、跨租戶決策或租戶欄位洩漏（`tenant-isolation`）、缺 `candidate_id`、非嚴格正整數（`bool`／`0`）或與 `expectedDecisionVersion` 不符之 `decision_version`、非法 `source_digest`、來源期間早於 `dateFrom`／晚於 `dateTo`／起訖倒置，皆於開啟寫入前（`writes_armed=False`、0 筆異動請求）阻斷 |
 
-完整模擬只證明既有放行檢查可以走完，不是 SiteScore 的核准。測試沿用 `tests/integration/` 既有的登錄庫 fixture，標記主管核准不在其中，因為 `promote` 目前不檢查它。
+完整模擬分別揭露兩件事：
+- **本測試已驗**：單一 200 筆合成 `model_ready.candidate_site_view` 資料集（`candidate-site-view-v2`、`realized_90d_net_revenue`）可流經既有 `PostgresModelReadySource`、`build_receipt`、`inventory`、`train(spec=SITESCORE, data_origin="simulated")` 與 `promote`；SiteScore 模型放行核准之版本綁定、驗證、backtest、GCS 產物檢查通過且 SiteScore 仍停用。
+- **本測試未驗（仍屬放行前缺件）**：(1) **具名獨立標記主管核准**——`promote` 目前不檢查標記核准，也不因候選標為 `SIMULATED` 而拒絕，須沿 `ODP-SITESCORE-LABEL-PROMOTION-GATE-261227` 接回；(2) **首版可執行回退**——第一版 `FULL` 不會設定 `PREVIOUS_PRODUCTION`，實際 `ROLLBACK` 會失敗，測試中以自指 `sim-1` 通過 `FULL` 字串檢查僅為隔離 fixture 限制，不得當成首版 `FULL` 或回退已驗。
 
 ## 4. 接回順序
 
@@ -99,10 +103,10 @@
 | 步驟 | 負責角色 | 要求 | 完成證據 |
 | --- | --- | --- | --- |
 | 1. 指名標記主管 | 專案負責人 | 不可是標記提供者、模型訓練者或放行申請人 | 具名紀錄 |
-| 2. 讀回標記數 | 有資料庫讀取授權的操作人 | **目前無法執行**：先補唯讀入口（4.1），並符合同一快照的要求（4.2） | 同一快照的收據、inventory 欄位與 view 安裝檔 SHA-256 |
+| 2. 讀回標記數 | 有已授權真實來源讀取權的操作人（待 Supervisor 指派） | **目前無法執行**：先由 Supervisor 與 `ODP-MODEL-READY-RECEIPT-ORIGIN-261227` 決定已授權真實來源／目標環境與唯讀擷取路徑（4.1），並符合同一快照與重讀規則（4.2） | 同一 `REPEATABLE READ READ ONLY` 交易的收據、inventory 欄位、來源憑據與 view 安裝檔 SHA-256 |
 | 3. 標記核准 | 步驟 1 的標記主管 | 核對真實性、90 日成熟度、來源與時點。Gate 2 的項目另計（4.3） | 綁定步驟 2 收據雜湊與安裝檔 SHA-256 的具名核准 |
-| 4. 訓練與登錄 | `ODP-PRODUCTION-MODEL-REGISTRY-001` | 既有 `train`，`--data-origin` 照實填寫 | 模型版本、資料雜湊、指標與模型卡 |
-| 5. 模型放行核准 | `model-review-board` 或 `model-risk-owner`，不可是申請人 | 具名核准須綁定模型版本。先以 `SHADOW` 驗證；執行環境只使用 production 別名，所以之後還要一份 `FULL` 核准，並附已核准的回退版本。第一版沒有先前的 production 可回退，核准人須在核准中寫明回退方式 | 核准檔與放行紀錄 |
+| 4. 訓練與登錄 | `ODP-PRODUCTION-MODEL-REGISTRY-001` | 既有 `train`，`--data-origin` 照實填寫；選取區間 `[start, end)` 與 snapshot 必須對回步驟 2／3 核准的來源、安裝檔 SHA-256、資料時點與範圍（4.2） | 模型版本、`dataset_snapshot_id`／SHA-256、`query_sha256`、指標與模型卡 |
+| 5. 模型放行核准 | `model-review-board` 或 `model-risk-owner`，不可是申請人 | 具名核准須綁定模型版本。先以 `SHADOW` 驗證（`product_ops/modeling/README.md:175–177`）；執行環境只使用 production 別名，所以之後還要一份 `FULL` 核准，並附**不同且已核准的可執行回退版本**。第一版沒有先前的 `PREVIOUS_PRODUCTION` 別名，實際 `ROLLBACK` 會失敗（`modules/learninghub/application/release.py:975–1009, 1026–1034`），**首版可執行回退為放行前缺件**；標記核准機器檢核另由 `ODP-SITESCORE-LABEL-PROMOTION-GATE-261227` 接回 | 核准檔、可執行回退方案與放行紀錄 |
 | 6. 解除停用 | `sitescore-platform-team`，另由獨立審查者審查 | 更新內附收據、`production_contracts.py`、`check_live_e2e_gate.py` 的 `GOVERNED_DISABLED_SERVICES` 及相關測試 | 已合併的 PR |
 | 7. 部署後驗證 | 部署負責人 | SiteScore 顯示 `available=true` 且綁定步驟 5 的版本；`governedDisabled=false`；live gate 通過 | 同一 SHA 的部署產物 |
 | 8. 兩租戶各一筆決策 | 各租戶的業務人員 | 見 4.4 | 計數收據兩租戶都 ≥ 1 |
@@ -122,14 +126,21 @@
 | `python -m product_ops.modeling.sitescore_outcome_benchmark` | 沒有設為唯讀交易；讀出逐筆資料，不是彙總；預設輸出會覆寫已簽入的 Gate 2 收據 |
 | Dev 部署的 `acceptance_prerequisite_counts` | 交易確實唯讀，但只數管理員、受邀帳號與決策，沒有標記數 |
 
-**在補上入口之前，不要對任何環境執行前兩個指令。**
+**在補上已授權的唯讀擷取入口之前，不要對任何環境執行前兩個指令。**
 
-建議的補法是擴充最後一項，不另建入口。`cloud_run_job_entrypoint.py` 的 `_read_only_transaction` 已使用 `REPEATABLE READ`、`READ ONLY`，且不套用 migration。在同一個交易內加讀 4.2 的欄位即可；讀不到時照現行規則標為 `unknown`，不可寫成 0。要注意：
+**真實證據接回尚無可用入口（交回 Supervisor 與 `ODP-MODEL-READY-RECEIPT-ORIGIN-261227`）：**
 
-- 這條交易的單一查詢上限是 10 秒，標記統計可能超時。
-- migration 工作只在 staging、production 的 `full` 設定安裝 model-ready view，不在 Dev 安裝。Dev 的 view 是否存在、是哪一版，目前未知。
+核對 `product_ops/deployment/cloud_run_job_entrypoint.py` 可知，現有部署工作無法靠「擴充 Dev 計數收據」取得真實標記：
 
-這需要修改產品程式，不在本卡範圍，已列入第 5 節。
+- `_emit_acceptance_prerequisite_counts` **僅在 `ODP_DEPLOY_ENV == "dev"` 執行**（`:352–360`），且單一查詢上限 10 秒。
+- `_install_model_ready_schema`（`model_ready_install`）**僅在 `ODP_RELEASE_PROFILE == "full"` 且 `ODP_DEPLOY_ENV in {"staging", "production"}` 執行**（`:404–407`），不在 Dev 安裝 `model_ready` view。
+- Dev 目前只有模擬資料（`seed-dev-data`），因此擴充 Dev 的計數欄位仍無法取得真實標記。
+
+本卡不開通環境、也不實作新入口。**已授權真實來源／目標環境與唯讀擷取路徑仍待 Supervisor 與既有 `ODP-MODEL-READY-RECEIPT-ORIGIN-261227` 決定**，且任何後續採用的擷取路徑都必須保留三項不變條件：
+
+1. **同交易唯讀**：在單一 `REPEATABLE READ READ ONLY` 交易內讀完所有欄位，不得呼叫 `apply_runtime_migration` 或寫入任何 DDL。
+2. **未知即拒**：無法讀取、缺來源憑據、版本不符或逾時一律標為 `unknown` 或拒絕生成，絕不可填入 `0` 充當實測。
+3. **合成限制**：不得把模擬資料或 `seed-dev-data` 標成真實資料；負責人 2026-12-01 的決定只允許模擬資料用於 DEV 候選。
 
 ### 4.2 同一來源與時點的核對
 
@@ -147,7 +158,27 @@
 | 時點 | 收據 `observed_at` 就是上述交易時間；`temporal_min`、`temporal_max` 有值並附上 |
 | 收據完整性 | 以 `compute_receipt_sha256` 重算，與 `integrity.content_sha256` 相同 |
 
-**任一項缺少、不符或為 `unknown`，整份讀回作廢，SiteScore 維持停用。** 不可只換掉不符的那一項，也不可把兩次讀取拼成一份；要在新的交易重讀全部欄位。安裝檔雜湊之後若改變，先前的讀回與標記核准都失效。
+**任一項缺少、不符或為 `unknown`，整份讀回作廢，SiteScore 維持停用。** 不可只換掉不符的那一項，也不可把兩次讀取拼成一份；要在新的交易重讀全部欄位。
+
+**何時必須重讀舊收據（舊收據失效與重讀條件）：**
+
+- 2026-07-25 的 v1 收據（`pg16-production-model-inventory-2026-07-25-v1`）只保留為歷史證據，不可沿用、不可自行補寫來源，必須重新取得同一交易的新讀回。
+- 符合以下任一條件時，先前收據與其綁定的標記核准立即失效，必須以**新的單一 `REPEATABLE READ READ ONLY` 交易**重讀上表全部欄位：
+  1. `product_ops/modeling/sql/model_ready_views.sql` 或 `model_ready.view_contracts.installer_sha256` 改變（即使 `view_version` 仍維持 `candidate-site-view-v2`）。
+  2. `view_version` 或 `MODEL_SPECS["sitescore"].expected_view_version` 改變。
+  3. 目標環境、資料庫或部署 `release_sha` 改變。
+  4. 任一欄位缺失、不符或為 `unknown`。
+  5. `integrity.content_sha256` 驗證失敗，或來源憑據無法證實。
+  6. 來源資料更新，或預計訓練的資料截止時點晚於已核准收據的 `observed_at`／`[temporal_min, temporal_max]`。
+
+**訓練資料快照與選取範圍如何對回獨立主管核准的來源與時點：**
+
+`BoundedModelTrainingRelease.train`（`product_ops/modeling/release.py`）會記錄並封裝 `--start`／`--end`（`DataBounds`，對 `opened_on` 的半開區間 `[start, end)`）、`--max-rows`、`--data-origin`、`source_relation = model_ready.candidate_site_view`、`query_sha256`、`dataset_snapshot_id`、`dataset_snapshot_sha256`、`row_count` 與 snapshot `time_range`。接回步驟 4／5 時須逐項對齊步驟 2／3：
+
+- 訓練來源的環境／資料庫、`view_version` 與 `model_ready.view_contracts.installer_sha256` 必須與步驟 2 收據及步驟 3 具名核准完全相同。
+- 訓練選取區間 `[bounds.start, bounds.end)` 與產出的 snapshot `time_range` 必須落在已核准收據的 `observed_at` 與 `[temporal_min, temporal_max]` 範圍內，不得跨出核准時點或混入未核准區間。
+- `--data-origin` 必須照實對應已核准的資料來源類別（真實 vs `SIMULATED`）。
+- `dataset_snapshot_id`、`dataset_snapshot_sha256` 與 `query_sha256` 須留存可供對回步驟 2 收據 `content_sha256` 與步驟 3 標記核准之追溯紀錄；目前 `promote` 尚未在程式內強制檢核此綁定，已交由 `ODP-SITESCORE-LABEL-PROMOTION-GATE-261227` 處理。
 
 ### 4.3 PG16 訓練標記與 Gate 2 是兩件事
 
@@ -182,13 +213,21 @@ Gate 2 報表的判讀由 `ODP-SITESCORE-GATE2-REPORT-261227` 處理，本卡不
      - 冪等與送審欄位（`network_reviews.py:520–543`、`network_review_submission.py:214–226`）：必填 Header `Idempotency-Key`（缺回 `409 IDEMPOTENCY_KEY_REQUIRED`；同 key 不同 payload 回 `409 IDEMPOTENCY_PAYLOAD_CONFLICT`）；body 必填本租戶保留報告 `report_id`、非空 `created_by`、去空白非空 `submission_summary`（否則 `409 SUBMISSION_SUMMARY_REQUIRED`）、有效 `reviewer_group_id`（須屬 `shared.auth.rbac.ROLE_PERMISSIONS` 具 `sitescore:APPROVE` 之群組：`site_reviewer` 或 `executive`，否則 `409 SERVER_REVIEWER_GROUP_REQUIRED`）。
    - 決定 `POST /api/v1/sitescore/decisions/{decision_id}/decision`（權限 `sitescore:APPROVE`，`site_reviewer` 或 `executive` 可決定）：
      - 登入身分與租戶核對（`sitescore.py:502–504`）：Header `If-Actor-Match` 與 body `expected_actor_subject_id` 須等於 `principal.subject_id`，body `expected_tenant_id` 須等於 `principal.tenant_id`；缺失或不符回 `409 ACTOR_CONTEXT_CONFLICT`。
+     - 必填 `body.actor`（`sitescore.py:61–67, 499–508`）：`DecisionPayload.actor` 為 `Field(min_length=1)`，缺失或空字串會回 `422`；但實際寫入稽核與決策歷史的作者仍以已驗證的 `principal.subject_id` 為準，不採用 `body.actor`。
      - 職責分離（`network_reviews.py:1078–1092`）：決策者必須不同於已驗證的送審人（`submitted_by`）與原建立者（`created_by`），否則回 `403 proposer cannot approve own submission`。
-     - 版本、保留報告與風險旗標（`network_reviews.py:1144–1161`）：body `action` 須為大寫 `DecisionAction` 值（`APPROVE`、`REJECT` 或 `REQUEST_REVISION`；小寫回 `422`）；body 必填嚴格正整數 `expected_version` 且須等於現行 `decision.version`（否則 `409 DECISION_VERSION_CONFLICT`）；該決策之不可變保留報告須為 `available`（否則 `409 IMMUTABLE_RETAINED_REPORT_REQUIRED`）；`APPROVE` 另須開啟 `high_risk.sitescore.approve`（預設關閉，須雙人核准），`APPROVED` 或 `REJECTED` 皆算完成。
-   - 兩租戶各自終態讀回：各以本租戶登入身分呼叫 `GET /api/v1/sitescore/decisions/{decision_id}`（`sitescore.py:559–572`），確認 `decision_status` 為 `APPROVED` 或 `REJECTED`、記錄實際正整數 `version`（供步驟 9 `expectedDecisionVersion` 核對），並確認跨租戶不可讀（回 `404`）。
+     - 理由、財務輸入與動作對應（`shared/workflow/sitescore.py:587–620`）：body `action` 須為大寫 `DecisionAction` 值（`APPROVE`、`REJECT` 或 `REQUEST_REVISION`；小寫回 `422`）；`APPROVE` 與 `REJECT` 皆須去空白非空的 `body.reason`（否則 `409`）。`APPROVE` 對應 `network_action = "GO"`、`REJECT` 對應 `"REJECT"`；因此 `APPROVE` 除須開啟 `high_risk.sitescore.approve`（預設關閉，須雙人核准）外，保留報告亦須具備完整財務輸入與回收期（`report.has_financial_result` 為真，包含 `buildout_capex`、`gross_margin_ratio`、`monthly_rent` 與有效 `payback_period`／`payback_p50_months`，否則回 `409 GO requires the retained report's complete financial inputs and payback`）。
+     - 版本與保留報告（`network_reviews.py:1144–1161`）：body 必填嚴格正整數 `expected_version` 且須等於現行 `decision.version`（否則 `409 DECISION_VERSION_CONFLICT`）；該決策之不可變保留報告須為 `available`（否則 `409 IMMUTABLE_RETAINED_REPORT_REQUIRED`）。`APPROVED` 或 `REJECTED` 皆算完成。
+   - 兩租戶各自終態讀回：各以本租戶登入身分呼叫 `GET /api/v1/sitescore/decisions/{decision_id}`（`sitescore.py:559–572`），確認 `decision_status` 為 `APPROVED` 或 `REJECTED`、記錄實際正整數 `version`（供步驟 9 `expectedDecisionVersion` 核對；正式來源要求 `version >= 3` 且含完整轉移歷史），並確認跨租戶不可讀（回 `404`）。
 
-2. **Network UI 正式入口**（`apps/api/app/routes/operator_modules/network_reviews.py`，前綴 `/api/v1/operator/network-reviews`，同一 `NetworkReviewService` owner）
-   - 依序呼叫：`GET /api/v1/operator/network-reviews/candidates/{candidate_id}/submission-context` → `POST /api/v1/operator/network-reviews/candidates/{candidate_id}/submit`（必帶 `If-Actor-Match`、`Idempotency-Key`、`expectedActorSubjectId`、`expectedTenantId`、`submissionSummary`、`reviewerGroupId` 及 context `target`）→ 另一決策者呼叫 `GET /api/v1/operator/network-reviews/{review_id}/decision-context?candidateId=...` → `POST /api/v1/operator/network-reviews/{review_id}/decision`（必帶 `If-Match: W/"<expectedDecisionVersion>"`、`If-Actor-Match`、`Idempotency-Key`、`expectedActorSubjectId`、`expectedTenantId`、`expectedDecisionVersion` 等；缺前置頭回 `428 DECISION_PRECONDITIONS_REQUIRED`，版本／身分／租戶不符回 `409`）。
-   - 兩租戶各自透過 `GET /api/v1/operator/network-reviews` 與 `GET /api/v1/sitescore/decisions/{decision_id}` 讀回終態並記錄版本。
+2. **Network UI 正式入口**（直接操作現行正式 Network UI，或其對應 API `apps/api/app/routes/operator_modules/network_reviews.py:69–106, 150–225`、`modules/opsboard/application/network_reviews.py:563–595, 1190–1257`，前綴 `/api/v1/operator/network-reviews`，同一 `NetworkReviewService` owner；兩個寫入 body 皆為 `extra="forbid"`）：
+   - **送審**：先呼叫 `GET /api/v1/operator/network-reviews/candidates/{candidate_id}/submission-context`，再呼叫 `POST /api/v1/operator/network-reviews/candidates/{candidate_id}/submit`：
+     - 必填 Header：`If-Actor-Match`（須等於 `principal.subject_id`，否則 `409 ACTOR_CONTEXT_CONFLICT`）、`Idempotency-Key`。
+     - 必填 body 欄位（取自 `submission-context` `target` 與呼叫者身分）：`expectedReportId`、`expectedReportVersion`（嚴格正整數）、`expectedLatestReportId`、`expectedLatestReportVersion`（嚴格正整數）、`decisionId`（可為 `null`）、`expectedDecisionVersion`（可為 `null` 或嚴格正整數）、`expectedCandidateReviewId`（可為 `null`）、`expectedCandidateState`、`expectedCandidateDigest`（64 位小寫 hex）、`submissionSummary`（去空白非空）、`reviewerGroupId`（`site_reviewer` 或 `executive`）、`expectedActorSubjectId`、`expectedTenantId`。
+   - **決定**：由另一位具 `sitescore:APPROVE` 角色之決策者先呼叫 `GET /api/v1/operator/network-reviews/{review_id}/decision-context?candidateId=<candidate_id>`（確認 `canDecide == true`），再呼叫 `POST /api/v1/operator/network-reviews/{review_id}/decision`：
+     - 必填 Header：`If-Match: W/"<expectedDecisionVersion>"`、`If-Actor-Match`、`Idempotency-Key`（任一缺失或空白回 `428 DECISION_PRECONDITIONS_REQUIRED`；`If-Match` 與版本不符回 `409 DECISION_VERSION_CONFLICT`；`If-Actor-Match` 不符回 `409 ACTOR_CONTEXT_CONFLICT`）。
+     - 必填 body 欄位（取自 `decision-context` `target` 與呼叫者身分）：`decision`（`GO`／`WAIT`／`RETURN`／`REJECT`；供步驟 8／9 終態使用者為 `GO`／`WAIT` → `APPROVED` 或 `REJECT` → `REJECTED`，`RETURN` 會退回 `DRAFT`）、`reason`（去空白至少 10 字，否則 `422`）、`expectedCandidateId`、`expectedCandidateDigest`（`^[0-9a-f]{64}$`）、`expectedDecisionVersion`（嚴格正整數）、`expectedReportId`、`expectedReportVersion`（嚴格正整數）、`expectedApprovalId`、`expectedActorSubjectId`、`expectedTenantId`（`target` 任一不符回 `409 DECISION_CONTEXT_CONFLICT`；租戶不符回 `409 TENANT_CONTEXT_CONFLICT`）。
+     - 依動作必填條件（`modules/opsboard/application/network_reviews.py:1190–1257`）：`WAIT` 必填非空 `conditions`（否則 `422`）；`RETURN` 必填非空字串清單 `requiredData`（否則 `422`）；覆寫系統建議時 `overrideAck` 必須為 `true`（否則 `422`）；`GO` 另須開啟 `high_risk.sitescore.approve` 且保留報告具完整財務輸入與回收期。
+   - **兩租戶終態讀回**：各以本租戶登入身分呼叫 `GET /api/v1/operator/network-reviews` 與 `GET /api/v1/sitescore/decisions/{decision_id}`（跨租戶 `404`），確認終態並記錄實際正整數 `version`（≥ 3 且具完整轉移歷史）。
 
 **步驟 9：scope 必須先核准再執行。** 使用原卡既有的 `odp.live-business-journey-scope`（`schema_version` 2）。由具名的人核准後填入 `authorized_by` 與 `authorization_ref`，並綁定這次部署的 `release_sha` 與 `manifest_digest`；換版就要重新核准。`journeys.governance` 需要：
 
@@ -208,9 +247,14 @@ Gate 2 報表的判讀由 `ODP-SITESCORE-GATE2-REPORT-261227` 處理，本卡不
 
 **步驟 9 執行前治理讀回與封閉條件（`read:governance_history`，`live_business_journeys.py:7980–8341`）**
 
-即使 scope 通過 `parse_scope`／`journey_scope`，執行器在開啟任何寫入（`writes_armed`）前，仍會由兩租戶的匯出人（`exporter`、`foreign_exporter`，角色 `auditor` 或 `compliance_officer`）各自執行以下唯讀前置檢查：
+即使 scope 通過 `parse_scope`／`journey_scope`，執行器在開啟任何寫入（`writes_armed`）前，仍會由兩租戶的匯出人（`exporter`、`foreign_exporter`）各自執行以下唯讀前置檢查。**匯出人不可只指派單一 `auditor` 或 `compliance_officer`**：來源 owner `GeneralSiteScoreEvidencePreview._authorize`（`modules/opsboard/audit/application/evidence_general_preview.py:31–39`、`evidence_general_admission.py:48`）同時檢查 `audit:EXPORT`、`operator_console:VIEW`、`sitescore:VIEW`、模組／候選範圍及 `SUPPORTED_CLASSIFICATION`（`CONFIDENTIAL`）；**而 `GET /api/v1/audit/evidence/ledger` 之 `observer_coverage`（`evidence_general_read.py:53, 103–126`）另要求 `HIGHLY_RESTRICTED`（`covers_all_classifications=true`）才能通過步驟 9 前置檢查**；依 `shared/auth/rbac.py:127–132, 163–165, 189–197`，單一 `auditor` 缺 `sitescore:VIEW`，單一 `compliance_officer` 缺 `operator_console:VIEW` 與 `sitescore:VIEW`。請沿原卡 `dev-prerequisites.md` §4.4 既有授權辦理兩租戶匯出帳號（全租戶無範圍限制、不含 `operations_manager`／`executive`／`platform_admin`）：
 
-- `GET /api/v1/audit/evidence/sources`（`audit:EXPORT`）
+| 位置 | 租戶 | 必要角色組合（擇一） | 範圍與分類 |
+| --- | --- | --- | --- |
+| `exporter`（例：`sim-acc-exporter-01`） | `d4fe5181-da2c-5438-bd12-230036ea6f59` | **`auditor` + `site_reviewer`** 或 **`compliance_officer` + `site_reviewer`** | 全租戶（模組／候選軸留空），分類 **`HIGHLY_RESTRICTED`** |
+| `foreign_exporter`（例：`sim-acc-foreign-exporter-01`） | `e34f2117-de4b-478c-82fd-13c4ef428d42` | **`auditor` + `site_reviewer`** 或 **`compliance_officer` + `site_reviewer`** | 全租戶（模組／候選軸留空），分類 **`HIGHLY_RESTRICTED`** |
+
+- `GET /api/v1/audit/evidence/sources`（`audit:EXPORT` + `operator_console:VIEW` + `sitescore:VIEW` + `HIGHLY_RESTRICTED`）
 - `GET /api/v1/audit/evidence/exports`（`audit:VIEW`）
 - `GET /api/v1/audit/evidence/ledger`（`audit:EXPORT`）
 - `GET /api/v1/operator/governance/evidence-packages`（`operator_console:VIEW`）
@@ -222,7 +266,7 @@ Gate 2 報表的判讀由 `ODP-SITESCORE-GATE2-REPORT-261227` 處理，本卡不
 | 租戶標記與支援清單 | 各回應不可攜帶異租戶 `tenant_id`；`supported_modules` 為 `["SiteScore"]`、`supported_sections` 為 `["decision_log", "audit"]`；`sources` 必為物件陣列 |
 | 各租戶唯一來源 | 主租戶 `sources` 對應 `records.evidence_decision_id` 須恰好 1 筆；另一租戶 `sources` 對應 `foreign_records.evidence_decision_id` 須恰好 1 筆（缺失或重複皆拒） |
 | 無跨租戶洩漏 | 主租戶 `sources`／`exports`／`evidence-packages` 不得出現 `foreign_records.evidence_decision_id`；另一租戶不得出現 `records.evidence_decision_id`；兩租戶 `export_id` 不得重疊（失敗分類 `tenant-isolation`） |
-| 來源欄位合法性 | 兩租戶唯一來源皆須具非空 `candidate_id`、嚴格正整數 `decision_version >= 1`（拒絕 `bool`／字串／0／負數）、64 位小寫十六進位 `source_digest`（`^[0-9a-f]{64}$`），以及可解析 ISO-8601 且 `period_start <= period_end` |
+| 來源欄位與歷史合法性 | 兩租戶唯一來源皆須具非空 `candidate_id`、嚴格正整數 `decision_version >= 1`（runner 拒絕 `bool`／字串／0／負數；**正式來源 owner `sitescore_evidence.py:273–277` 另要求 `decision_version >= 3` 且具完整轉移歷史** `create`→`submit`→終態決定）、64 位小寫十六進位 `source_digest`（`^[0-9a-f]{64}$`），以及可解析 ISO-8601 且 `period_start <= period_end` |
 | 主租戶版本綁定 | 主租戶來源 `decision_version` 須等於 scope 的 `writes.export_evidence_package.body.expectedDecisionVersion` |
 | 核准窗口完整涵蓋主來源期間 | scope 核准的 `[dateFrom, dateTo]`（`[from_time, to_time]`）須完整涵蓋主租戶來源期間（`req_from <= period_start <= period_end <= req_to`）；來源期間早於 `dateFrom` 或晚於 `dateTo` 一律在寫入前被拒 |
 | Ledger 與既有歷史一致性 | 兩租戶 `GET /api/v1/audit/evidence/ledger` 須回傳本租戶 UUID、非負整數 `tenant_retained_count`、64 位小寫 hex `tenant_retained_digest` 與完整 `observer_coverage`；既有 `exports`／`evidence-packages` 須通過 `evaluate_governance_export_history` |
@@ -251,9 +295,10 @@ python3 delivery_toolchain/e2e/live_business_journeys.py \
 | --- | --- |
 | 指名 SiteScore 標記主管（步驟 1） | 專案負責人 |
 | 決定 governance 要等真實標記，還是另行核准以模擬資料在 Dev 啟用 SiteScore。現行條件不允許後者 | 專案負責人 |
-| 另開工程卡，依 4.1 擴充既有的唯讀計數收據，並輸出 4.2 的欄位。**這是步驟 2 的前提** | Supervisor |
-| 入口上線後，指派有授權的人讀回並依 4.2 核對 | Supervisor |
-| 核准 governance scope，並提供 `approval_ref` 與兩租戶的待核准 ID（4.4） | 專案負責人；由原卡接回 |
-| 讓 `promote` 檢查標記主管核准 | 已有卡：`ODP-SITESCORE-LABEL-PROMOTION-GATE-261227` |
+| 決定已授權真實標記來源／目標環境與唯讀擷取路徑（4.1；Dev 僅有模擬資料且 `_emit_acceptance_prerequisite_counts` 僅限 Dev，`model_ready_install` 僅限 staging/production `full`），須保留同交易唯讀、未知即拒、合成限制、4.2 重讀條件與訓練快照對回規則。**這是步驟 2 的前提** | Supervisor 與 `ODP-MODEL-READY-RECEIPT-ORIGIN-261227` |
+| 入口確定並上線後，指派有授權的人讀回並依 4.2 核對 | Supervisor |
+| 決定並驗證首版可執行回退方案／已核准 `PREVIOUS_PRODUCTION` 別名（第 3 節、步驟 5；第一版 `FULL` 不會設定它且自指不可視為已驗） | Supervisor 與模型放行負責人 |
+| 核准 governance scope，依 `dev-prerequisites.md` §4.4 備妥兩租戶匯出帳號（`auditor`+`site_reviewer` 或 `compliance_officer`+`site_reviewer`、`HIGHLY_RESTRICTED`），並提供 `approval_ref` 與兩租戶的待核准 ID（4.4） | 專案負責人；由原卡接回 |
+| 讓 `promote` 檢查標記主管核准，並將訓練快照／選取範圍綁定回步驟 2／3 核准來源與時點 | 已有卡：`ODP-SITESCORE-LABEL-PROMOTION-GATE-261227` |
 
 其他五組流程不依賴 SiteScore 決策，不受本卡影響。
