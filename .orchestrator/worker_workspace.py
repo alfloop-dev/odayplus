@@ -39,6 +39,7 @@ from worktree_cleanliness import (
     context_path_protection_error,
     drifted_checkout_loss_refusal,
     git_metadata_source_refusal,
+    git_repository_source_refusal,
     is_safe_context_destination,
     seed_file_metadata,
     in_protected_body_domain,
@@ -349,28 +350,10 @@ def worker_task_repo_root(config: dict[str, Any], task: dict[str, Any] | None) -
 
 @_entrypoint
 def worker_task_repository_binding(config: dict[str, Any], task: dict[str, Any] | None):
-    """Resolve the registry binding used for both worktree and base authority.
-
-    Resolution asks the registered checkout for its origin, so every checkout
-    it may ask is first judged without Git (``git_metadata_source_refusal``).
-    """
+    """Resolve the registry binding used for both worktree and base authority."""
     # Lazy import mirrors source_document_router: avoids a common.py cycle.
-    from multi_repo_registry import (
-        RepositoryBinding,
-        matching_repo_id,
-        repository_local_path,
-        resolve_task_repository,
-        task_artifact_repository_ids,
-    )
+    from multi_repo_registry import resolve_task_repository
 
-    declared = str((task or {}).get("repository") or "").strip()
-    for repo_id in [matching_repo_id(config, declared)] if declared else task_artifact_repository_ids(config, task or {}):
-        root = repository_local_path(config, repo_id) if repo_id else None
-        unsafe_source = git_metadata_source_refusal(root) if root is not None else None
-        if unsafe_source:
-            return RepositoryBinding(
-                repo_id or "", None, None, "unresolved", f"registration_unproven: {root}: {unsafe_source}"
-            )
     return resolve_task_repository(config, task)
 
 
@@ -454,13 +437,18 @@ def _detached_head_is_merged(repo_root: Path, worktree_path: Path, base_refs: li
 
 
 @_entrypoint
-def _worktree_matches_repo_common_dir(repo_root: Path, path: Path) -> bool:
-    return shares_git_common_dir(repo_root, path)
+def _worktree_matches_repo_common_dir(repo_root: Path, path: Path, *, frozen_paths: tuple[str, ...] = ()) -> bool:
+    return shares_git_common_dir(repo_root, path, frozen_paths=frozen_paths)
 
 
 @_entrypoint
 def _existing_worktree_for_branch(
-    repo_root: Path, branch: str, *, exclude_root: bool, expected_path: Path | None = None
+    repo_root: Path,
+    branch: str,
+    *,
+    exclude_root: bool,
+    expected_path: Path | None = None,
+    frozen_paths: tuple[str, ...] = (),
 ) -> Path | None:
     resolved_repo_root = repo_root.resolve()
 
@@ -478,7 +466,7 @@ def _existing_worktree_for_branch(
             continue
         if not (path / ".git").exists():
             continue
-        if not _worktree_matches_repo_common_dir(repo_root, path):
+        if not _worktree_matches_repo_common_dir(repo_root, path, frozen_paths=frozen_paths):
             continue
         if _git_output(path, "rev-parse", "--is-inside-work-tree")[0] != 0:
             continue
@@ -495,7 +483,7 @@ def _existing_worktree_for_branch(
             return None
         if not (resolved_expected / ".git").exists():
             return None
-        if not _worktree_matches_repo_common_dir(repo_root, resolved_expected):
+        if not _worktree_matches_repo_common_dir(repo_root, resolved_expected, frozen_paths=frozen_paths):
             return None
         if _git_output(resolved_expected, "rev-parse", "--is-inside-work-tree")[0] != 0:
             return None
@@ -740,7 +728,7 @@ def _common_dir(repo_root: Path) -> Path | None:
         return None
 
 
-def _proven_registration(common_dir: Path, checkout: Path) -> _LinkProof:
+def _proven_registration(common_dir: Path, checkout: Path, *, frozen_paths: tuple[str, ...] = ()) -> _LinkProof:
     """The registration ``checkout``'s own link files prove, before Git or anything else reads through them.
 
     The link file must first pass the rule every seed obeys
@@ -753,8 +741,9 @@ def _proven_registration(common_dir: Path, checkout: Path) -> _LinkProof:
     directory without a link file, a repository of its own or a link into
     another repository is provably not this repository's checkout; anything
     else unreadable, unsafe or inconsistent proves nothing.  Nor does a
-    registration Git may not open (``git_metadata_source_refusal``): proven
-    means Git may be asked about the checkout.
+    registration Git may not open (``git_metadata_source_refusal``, with the
+    task's ``frozen_paths``): proven means Git may be asked about the
+    checkout.  That is settled before a file of the registration is opened.
     """
     try:
         metadata = checkout.lstat()
@@ -793,6 +782,9 @@ def _proven_registration(common_dir: Path, checkout: Path) -> _LinkProof:
     try:
         if admin_path.parent.resolve() != registrations.resolve():
             return _LinkProof("foreign", f"{link} leads into another repository")
+        unsafe_source = git_metadata_source_refusal(checkout, frozen_paths=frozen_paths)
+        if unsafe_source:
+            return _LinkProof("unknown", unsafe_source)
         parent = os.open(registrations, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             handle = os.open(admin_path.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
@@ -813,9 +805,6 @@ def _proven_registration(common_dir: Path, checkout: Path) -> _LinkProof:
         place = checkout.resolve()
     except (OSError, RuntimeError, UnicodeDecodeError, ValueError) as error:
         return _LinkProof("unknown", f"the registration {checkout} links to cannot be read: {type(error).__name__}")
-    unsafe_source = git_metadata_source_refusal(checkout)
-    if unsafe_source:
-        return _LinkProof("unknown", unsafe_source)
     registration = _Registration(
         place, metadata.st_ino, registrations.resolve() / admin_path.name, found.st_dev, found.st_ino, recorded, locked
     )
@@ -1303,7 +1292,7 @@ def _abandoned_creations(
     common_dir = _common_dir(target.repo_root)
     if common_dir is None:
         return f"registration_unproven: {path}: the repository's common directory cannot be resolved", frozenset()
-    proof = _proven_registration(common_dir, path)
+    proof = _proven_registration(common_dir, path, frozen_paths=target.frozen_paths)
     if proof.kind in {"absent", "foreign"}:
         return None, frozenset()
     if proof.registration is None:
@@ -2067,7 +2056,9 @@ def _inspect_reused_checkout(
     """``(refusal, HEAD)`` for what a reused checkout holds right now."""
     # The shared repository-identity rule (exact top level, same resolved Git
     # common directory); any unanswerable metadata is a refusal.
-    if not shares_git_common_dir(repo_root, worktree_path):
+    if not shares_git_common_dir(
+        repo_root, worktree_path, frozen_paths=protected if frozen_base is not None else ()
+    ):
         return "wrong_worktree: path is not the expected repository worktree", None
 
     if _git_operation_in_progress(worktree_path):
@@ -3616,6 +3607,11 @@ class WorkerLeaseTarget(NamedTuple):
     branch: str
     worktree_path: Path
 
+    @property
+    def frozen_paths(self) -> tuple[str, ...]:
+        """What this task's frozen base adds to the protected body domain (``task_frozen_paths``)."""
+        return self.protected_paths if self.frozen_base is not None else ()
+
 
 def _context_files_refusal(
     config: dict[str, Any],
@@ -3964,7 +3960,9 @@ def _drift_rebuild_refusal(
     records = _known_worktree_records(target.repo_root)
     if records is None:
         return DriftedCheckoutProof("rebuild_refused: the registered worktrees cannot be read")
-    refusal = _sole_registration_refusal(target.repo_root, path, home, target.branch, records)
+    refusal = _sole_registration_refusal(
+        target.repo_root, path, home, target.branch, records, frozen_paths=target.frozen_paths
+    )
     if refusal:
         return DriftedCheckoutProof(f"rebuild_refused: {refusal}")
     active = {status.lower() for status in active_worker_statuses(config)}
@@ -3998,8 +3996,7 @@ def _drift_rebuild_refusal(
         )
         if not verdict.ok:
             return DriftedCheckoutProof(f"rebuild_refused: {verdict.reason}: {verdict.detail}")
-    frozen_paths = target.protected_paths if target.frozen_base is not None else ()
-    body_refusal = protected_body_checkout_refusal(path, frozen_paths=frozen_paths)
+    body_refusal = protected_body_checkout_refusal(path, frozen_paths=target.frozen_paths)
     if body_refusal is not None and body_refusal not in REBUILDABLE_SPARSE_REFUSALS:
         return DriftedCheckoutProof(f"rebuild_refused: {body_refusal}")
     lease = ((state.get("worker_worktrees") or {}).get("leases") or {}).get(target.workspace_task_id)
@@ -4017,7 +4014,7 @@ def _drift_rebuild_refusal(
         },
         generated={"AI_COLLABORATION_GUIDE.md": _generated_collaboration_guide({}).encode("utf-8")},
         protected_paths=target.protected_paths,
-        frozen_paths=frozen_paths,
+        frozen_paths=target.frozen_paths,
     )
     if proof.refusal or not proof.head:
         return DriftedCheckoutProof(proof.refusal or "rebuild_refused: unverifiable HEAD")
@@ -4079,7 +4076,7 @@ def _interrupted_rebuild_checkout(target: WorkerLeaseTarget) -> tuple[Path | Non
     for candidate in candidates:
         if candidate.is_symlink():
             continue  # no rebuild leaves a symlink: never a checkout it moved
-        proof = _proven_registration(common_dir, candidate)
+        proof = _proven_registration(common_dir, candidate, frozen_paths=target.frozen_paths)
         if proof.kind in {"absent", "foreign"}:
             continue
         registration = proof.registration
@@ -4095,13 +4092,14 @@ def _interrupted_rebuild_checkout(target: WorkerLeaseTarget) -> tuple[Path | Non
 
 
 def _unsafe_checkout_refusal(target: WorkerLeaseTarget) -> str | None:
-    """Why Git may not open this task's checkouts yet: asked by both lease entries before their first fetch or listing.
+    """Why Git may not open this repository's checkouts yet: asked by both lease entries before their first fetch or listing.
 
-    Even a fetch in the registry checkout opens the link files and HEAD of
-    every registered checkout, so this task's own path and whatever a stopped
-    rebuild left beside it are proven from their files
-    (``_proven_registration``) before that.  The registry checkout itself was
-    judged when it was resolved (``worker_task_repository_binding``).
+    This task's own path and whatever a stopped rebuild left beside it are
+    proven from their files first (``_proven_registration``).  A fetch or a
+    listing in the registry checkout then opens every other registration as
+    well, so all of them are judged too (``git_repository_source_refusal``).
+    The registry checkout itself was judged when the registry selected it
+    (``resolve_repository_binding``).
     """
     home = target.worktree_path
     try:
@@ -4114,23 +4112,32 @@ def _unsafe_checkout_refusal(target: WorkerLeaseTarget) -> str | None:
     ]
     common_dir = _common_dir(target.repo_root) if checkouts else None
     for reason, path in checkouts:
-        proof = _proven_registration(common_dir, path) if common_dir is not None else _LinkProof(
-            "unknown", "the repository's common directory cannot be resolved"
+        proof = (
+            _proven_registration(common_dir, path, frozen_paths=target.frozen_paths)
+            if common_dir is not None
+            else _LinkProof("unknown", "the repository's common directory cannot be resolved")
         )
         if proof.kind == "unknown":
             return f"{reason}: {path}: {proof.detail}"
-    return None
+    unsafe_source = git_repository_source_refusal(target.repo_root, frozen_paths=target.frozen_paths)
+    return f"registration_unproven: {unsafe_source}" if unsafe_source else None
 
 
-def _recorded_location(repo_root: Path, checkout: Path) -> Path | None:
+def _recorded_location(repo_root: Path, checkout: Path, *, frozen_paths: tuple[str, ...] = ()) -> Path | None:
     """Where Git's record puts the checkout at ``checkout``, as its proven link files say; None unproven."""
     common_dir = _common_dir(repo_root)
-    registration = _proven_registration(common_dir, checkout).registration if common_dir is not None else None
-    return registration.recorded if registration is not None else None
+    proof = _proven_registration(common_dir, checkout, frozen_paths=frozen_paths) if common_dir is not None else None
+    return proof.registration.recorded if proof is not None and proof.registration is not None else None
 
 
 def _sole_registration_refusal(
-    repo_root: Path, checkout: Path, home: Path, branch: str, records: list[dict[str, str]]
+    repo_root: Path,
+    checkout: Path,
+    home: Path,
+    branch: str,
+    records: list[dict[str, str]],
+    *,
+    frozen_paths: tuple[str, ...] = (),
 ) -> str | None:
     """Why ``checkout`` is not this repository's one registration at its place, the only one holding ``branch``.
 
@@ -4142,7 +4149,11 @@ def _sole_registration_refusal(
     other record holds ``branch``, and that one is not locked.  Metadata only.
     """
     common_dir = _common_dir(repo_root)
-    proof = _proven_registration(common_dir, checkout) if common_dir is not None else _LinkProof("unknown")
+    proof = (
+        _proven_registration(common_dir, checkout, frozen_paths=frozen_paths)
+        if common_dir is not None
+        else _LinkProof("unknown")
+    )
     registration = proof.registration
     if registration is None:
         return f"{checkout} is not a proven worktree of this repository ({proof.detail or proof.kind})"
@@ -4227,7 +4238,9 @@ def _drift_rebuild_preflight(
     return DriftedCheckoutProof(f"rebuild_refused: {refusal}") if refusal else proof
 
 
-def _move_registered_worktree(repo_root: Path, source: Path, destination: Path) -> str | None:
+def _move_registered_worktree(
+    repo_root: Path, source: Path, destination: Path, *, frozen_paths: tuple[str, ...] = ()
+) -> str | None:
     """Rename one registered checkout whole, with Git's own record of it; why it could not.
 
     A failure leaves it at ``source``: Git renames the directory before it
@@ -4237,7 +4250,7 @@ def _move_registered_worktree(repo_root: Path, source: Path, destination: Path) 
     """
     if os.path.lexists(destination):  # Git would move it *into* a directory there
         return f"{destination} is occupied"
-    if _recorded_location(repo_root, source) == destination:
+    if _recorded_location(repo_root, source, frozen_paths=frozen_paths) == destination:
         try:
             os.rename(source, destination)
             return None
@@ -4264,7 +4277,9 @@ def _move_registered_worktree(repo_root: Path, source: Path, destination: Path) 
     return error
 
 
-def _reattach_refusal(repo_root: Path, checkout: Path, home: Path, branch: str, head: str) -> str | None:
+def _reattach_refusal(
+    repo_root: Path, checkout: Path, home: Path, branch: str, head: str, *, frozen_paths: tuple[str, ...] = ()
+) -> str | None:
     """Attach the detached ``checkout`` to ``branch`` again only where that is proven safe; else why not.
 
     Its index and files are ``head``'s, so it may hold the branch again only
@@ -4280,7 +4295,7 @@ def _reattach_refusal(repo_root: Path, checkout: Path, home: Path, branch: str, 
         records = _known_worktree_records(repo_root)
         if records is None:
             return "the registered worktrees cannot be read"
-        refusal = _sole_registration_refusal(repo_root, checkout, home, branch, records)
+        refusal = _sole_registration_refusal(repo_root, checkout, home, branch, records, frozen_paths=frozen_paths)
         if refusal:
             return refusal
         tip = _git_commit_oid(repo_root, f"refs/heads/{branch}")
@@ -4336,20 +4351,25 @@ def _rebuild_drifted_worker_worktree(
     if proof.refusal or not proof.head:
         return False, proof.refusal or "rebuild_refused: unverifiable HEAD", {}
     repo_root, home, branch, head = target.repo_root, target.worktree_path, target.branch, proof.head
+    frozen_paths = target.frozen_paths
     path = worktree_path.resolve()
     retained = path if path != home else _retained_worktree_path(home)
     made: list[_NewRegistration] = registered if registered is not None else []
     first = len(made)
 
     def _replacement_error() -> str | None:
-        if path != home and _recorded_location(repo_root, path) == home:
+        if path != home and _recorded_location(repo_root, path, frozen_paths=frozen_paths) == home:
             # Stopped inside the move: Git's record still names the checkout's
             # own path, so it goes back there first and is moved aside again.
-            error = _move_registered_worktree(repo_root, path, home)
+            error = _move_registered_worktree(repo_root, path, home, frozen_paths=frozen_paths)
             if error:
                 return f"returning the interrupted checkout: {error}"
-        if path == home or _recorded_location(repo_root, retained) is None or not os.path.lexists(retained):
-            error = _move_registered_worktree(repo_root, home, retained)
+        if (
+            path == home
+            or _recorded_location(repo_root, retained, frozen_paths=frozen_paths) is None
+            or not os.path.lexists(retained)
+        ):
+            error = _move_registered_worktree(repo_root, home, retained, frozen_paths=frozen_paths)
             if error:
                 return f"moving the drifted checkout aside: {error}"
         _git_output(retained, "update-ref", "--no-deref", "HEAD", head)
@@ -4389,13 +4409,13 @@ def _rebuild_drifted_worker_worktree(
             records = _known_worktree_records(repo_root)
             refusal = (
                 "the registered worktrees cannot be read" if records is None
-                else _sole_registration_refusal(repo_root, retained, home, branch, records)
+                else _sole_registration_refusal(repo_root, retained, home, branch, records, frozen_paths=frozen_paths)
             )
             if not refusal and _head_state(retained) != f"attached to {branch} at {head}":
                 refusal = f"it is not {branch} at {head}"
             if not refusal and _git_commit_oid(repo_root, f"refs/heads/{branch}") != head:
                 refusal = _branch_state(repo_root, branch, head)
-            moved = refusal or _move_registered_worktree(repo_root, retained, home)
+            moved = refusal or _move_registered_worktree(repo_root, retained, home, frozen_paths=frozen_paths)
             if moved:
                 return (
                     f"{failed}; {_branch_state(repo_root, branch, head)}; the old checkout is at {retained}, "
@@ -4409,11 +4429,11 @@ def _rebuild_drifted_worker_worktree(
                 f"and could not be moved back: {stuck}"
             )
         # Attached first, where it is: a stop before the move back leaves what the next round finishes.
-        unattached = _reattach_refusal(repo_root, retained, home, branch, head)
+        unattached = _reattach_refusal(repo_root, retained, home, branch, head, frozen_paths=frozen_paths)
         # It goes back only as Git reads it now: at ``head``, attached or not.
         state = _head_state(retained)
         moved = (
-            _move_registered_worktree(repo_root, retained, home)
+            _move_registered_worktree(repo_root, retained, home, frozen_paths=frozen_paths)
             if state in {f"detached at {head}", f"attached to {branch} at {head}"}
             else f"it is not at {head}"
         )
@@ -4550,7 +4570,11 @@ def _worker_workspace_lease_refusal(
     if refusal:
         return refusal
     existing = aside or _existing_worktree_for_branch(
-        target.repo_root, target.branch, exclude_root=True, expected_path=target.worktree_path
+        target.repo_root,
+        target.branch,
+        exclude_root=True,
+        expected_path=target.worktree_path,
+        frozen_paths=target.frozen_paths,
     )
     if existing is not None and existing.resolve() in reclaimable:
         existing = None
@@ -4816,7 +4840,7 @@ def _lease_worker_workspace(
     # never had a safe meaning for a single branch (Git cannot check it out in
     # two worktrees), so always discover and validate the existing binding.
     existing = aside or _existing_worktree_for_branch(
-        repo_root, branch, exclude_root=True, expected_path=worktree_path
+        repo_root, branch, exclude_root=True, expected_path=worktree_path, frozen_paths=target.frozen_paths
     )
     if existing:
         worktree_path = existing

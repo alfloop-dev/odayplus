@@ -836,6 +836,51 @@ class ProtectedBodyDomainTests(SyntheticBodyDomain, unittest.TestCase):
                     source.write_bytes(kept)
         self.assertIsNone(wc.git_metadata_source_refusal(worktree))
 
+    def test_whole_repository_sources_are_judged_without_git(self) -> None:
+        worktree = self.prepared()
+        shared = self.seed / ".git"
+        registration = shared / "worktrees" / worktree.name
+        for checkout in (self.seed, worktree):
+            self.assertIsNone(wc.git_repository_source_refusal(checkout))
+        # Nothing Git can open a registration through, and one it only finds incomplete.
+        (shared / "worktrees" / "stray-file").write_text("no registration\n", encoding="utf-8")
+        (shared / "worktrees" / "half-removed").mkdir()
+        self.assertIsNone(wc.git_repository_source_refusal(self.seed))
+        secret = self.root / "aliased-body.txt"
+        for place, name, checkout in (
+            (registration, "HEAD", self.seed),
+            (registration, "commondir", self.seed),
+            (registration, "logs/HEAD", self.seed),
+            (shared, "refs/tags/v1", worktree),
+            (shared, "logs/HEAD", worktree),
+            (shared, "index", worktree),
+            (shared / "worktrees" / "half-removed", "gitdir", self.seed),
+        ):
+            with self.subTest(source=name, checkout=checkout.name):
+                source = place / name
+                kept = source.read_bytes() if source.exists() else None
+                secret.write_bytes(kept or b"0" * 40 + b"\n")
+                source.unlink(missing_ok=True)
+                source.symlink_to(secret)
+                try:
+                    with (
+                        self._watch_kernel_file_opens([secret]) as events,
+                        mock.patch.object(wc.subprocess, "run", side_effect=AssertionError("Git was asked")),
+                    ):
+                        refusal = wc.git_repository_source_refusal(checkout) or ""
+                    self.assertIn("unreadable_metadata: ", refusal)
+                    self.assertEqual(events, [])
+                finally:
+                    source.unlink()
+                    if kept is not None:
+                        source.write_bytes(kept)
+        with self.subTest("a commondir naming another repository"):
+            kept = (registration / "commondir").read_text(encoding="utf-8")
+            (registration / "commondir").write_text(f"{self.root}\n", encoding="utf-8")
+            self.assertIn("git directory", wc.git_repository_source_refusal(self.seed) or "")
+            (registration / "commondir").write_text(kept, encoding="utf-8")
+        self.assertIsNone(wc.git_repository_source_refusal(self.seed))
+
     def test_git_sources_follow_gits_own_discovery(self) -> None:
         self.assertIsNone(wc.git_metadata_source_refusal(self.root / "never-created"))
         nested = self.seed / "deeper"

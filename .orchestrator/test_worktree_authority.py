@@ -6634,24 +6634,265 @@ class CrossRepoSparseDisabledRecoveryTests(unittest.TestCase):
                 source.symlink_to(secret)
                 self._assert_source_refused(worktree, head, secret, f"registration_unproven: {worktree}")
 
-    def test_disabled_sparse_was_refused_every_round_until_it_became_rebuildable(self) -> None:
-        """The same pushed candidate, before and after ``SPARSE_CHECKOUT_DISABLED`` may be answered by a rebuild."""
+    #: The version this recovery was added to: both of its lease entries refuse a disabled sparse checkout for good.
+    ORIGINAL = "c072343bb89c1562e6d232373e09c282e46faeed"
+
+    #: Both lease entries of whichever ``.orchestrator`` the import path names, asked in turn for some rounds.
+    _ENTRIES_DRIVER = """
+import json, sys
+from unittest import mock
+import supervisor, worker_workspace, worktree_cleanliness
+job = json.load(sys.stdin)
+events, answers = [], []
+request = lambda: supervisor.DeliveryRequest(
+    agent_id="claude", provider="claude", delivery_mode="claude", message="wake", task_id=job["task_id"],
+    reason=supervisor.REASON_REVIEW_READY, metadata={"task": job["record"]},
+)
+with (
+    mock.patch.object(supervisor, "materialize_worker_context_files", return_value=[]),
+    mock.patch.object(supervisor, "write_activity_log", side_effect=lambda _c, event: events.append(event)),
+):
+    for _ in range(job["rounds"]):
+        asked = worker_workspace.worker_workspace_lease_refusal(
+            job["config"], job["state"], request(), target_agent="Claude")
+        ok, message = supervisor.prepare_worker_workspace(
+            job["config"], job["state"], request(), queue_event_id="event", target_agent="Claude", base_cache={})
+        answers.append([asked, ok, message])
+json.dump({"answers": answers, "events": [event.get("type") for event in events], "state": job["state"],
+           "modules": [worker_workspace.__file__, worktree_cleanliness.__file__]}, sys.stdout)
+"""
+
+    def _run_entries(self, version: Path, head: str, state: dict, rounds: int) -> dict:
+        config = self._config()
+        record = {
+            "id": self.TASK, "owner": "Antigravity", "reviewer": "Claude",
+            **self.record_fields, "review_submission": {"remote_sha": head},
+        }
+        Path(config["paths"]["status_file"]).write_text(json.dumps({"tasks": [record]}), encoding="utf-8")
+        done = subprocess.run(
+            [sys.executable, "-c", self._ENTRIES_DRIVER],
+            cwd=self.tmp.name,
+            env={**os.environ, "PYTHONPATH": os.pathsep.join(str(version / name) for name in (".orchestrator", "scripts", ""))},
+            input=json.dumps(
+                {"task_id": self.TASK, "record": record, "config": config, "state": state, "rounds": rounds}
+            ),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        answer = json.loads(done.stdout)
+        self.assertEqual({Path(module).parent for module in answer["modules"]}, {version / ".orchestrator"})
+        return answer
+
+    def test_the_original_refuses_every_round_what_this_version_rebuilds_once(self) -> None:
+        """One pushed candidate on disk, asked of the real earlier modules and then of these, through both entries."""
+        here = Path(worker_workspace.__file__).resolve().parents[1]
+        archived = subprocess.run(
+            ["git", "archive", "--format=tar", self.ORIGINAL, "--",
+             ".orchestrator", "scripts", "delivery_toolchain", "product_ops"],  # what ``supervisor`` imports
+            cwd=here,
+            capture_output=True,
+        )
+        if archived.returncode != 0:
+            self.skipTest(f"needs commit {self.ORIGINAL}, which a shallow checkout does not hold")
+        original = Path(self.tmp.name).resolve() / "original"
+        original.mkdir()
+        subprocess.run(["tar", "-x", "-C", str(original)], input=archived.stdout, check=True)
+        self.assertNotIn(
+            "SPARSE_CHECKOUT_DISABLED", (original / ".orchestrator" / "worktree_cleanliness.py").read_text("utf-8")
+        )
+
         worktree, head = self._pushed_cross_repo_checkout()
         self._disable_sparse(worktree)
-        before = worker_workspace._REBUILDABLE_LEASE_REFUSALS - {f"protected_metadata_refused: {self.DISABLED_REFUSAL}"}
-        with mock.patch.object(worker_workspace, "_REBUILDABLE_LEASE_REFUSALS", before):
-            for round_number in (1, 2, 3):
-                asked, ok, message, _events = self._ask_and_lease_watched(head, [])
-                self.assertIn(self.DISABLED_REFUSAL, asked or "", f"round {round_number}")
-                self.assertFalse(ok, f"round {round_number}: {message}")
-        self.assertEqual(self._retained(), [])
-        for _ in range(3):
-            asked, ok, message, _events = self._ask_and_lease_watched(head, [])
+        inode, untouched = worktree.stat().st_ino, self._footprint()
+
+        before = self._run_entries(original, head, self.state, rounds=2)
+        for asked, ok, message in before["answers"]:
+            self.assertIn(self.DISABLED_REFUSAL, asked or "")
+            self.assertFalse(ok)
+            self.assertIn(self.DISABLED_REFUSAL, message or "")
+        self.assertNotIn("worker_worktree_rebuilt", before["events"])
+        self.assertEqual((self._retained(), worktree.stat().st_ino), ([], inode))
+        self.assertEqual(self._footprint(), untouched)
+
+        after = self._run_entries(here, head, before["state"], rounds=3)
+        for asked, ok, message in after["answers"]:
             self.assertIsNone(asked)
             self.assertTrue(ok, message)
-            self._assert_rebuilt(worktree, head)
+        self.assertEqual(after["events"].count("worker_worktree_rebuilt"), 1)
+        self._assert_rebuilt(worktree, head)
+        (retained,) = self._retained()
+        self.assertEqual(retained.stat().st_ino, inode)
+        self.assertEqual(self._out(self.origin, "rev-parse", f"refs/heads/{self.BRANCH}"), head)
+
+    def test_refuses_aliased_sources_of_another_registered_checkout(self) -> None:
+        """A fetch or a listing opens every registration and every ref, not only this task's."""
+        worktree, head = self._pushed_cross_repo_checkout()
+        self._disable_sparse(worktree)
+        other = Path(self.tmp.name) / "somebody-else"
+        self._git(self.checkout, "worktree", "add", "-b", "task/SOMEBODY-ELSE", str(other), "origin/dev")
+        shared = self.checkout / ".git"
+        admin = shared / "worktrees" / other.name
+        branch = shared / "refs" / "heads" / "task" / "SOMEBODY-ELSE"
+
+        def alias(source: Path, kind: str) -> tuple[Path, bytes | None]:
+            secret, kept = self._secret_copy(source), source.read_bytes() if source.exists() else None
+            source.unlink(missing_ok=True)
+            (source.symlink_to if kind == "symlink" else source.hardlink_to)(secret)
+            return secret, kept
+
+        def restore(source: Path, kept: bytes | None) -> None:
+            source.unlink()
+            if kept is not None:
+                source.write_bytes(kept)
+
+        for command in (("worktree", "list"), ("fetch", "origin", "dev")):
+            with self.subTest("control: Git itself follows it", command=command):
+                secret, kept = alias(admin / "HEAD", "symlink")
+                with self._watch_kernel_file_opens([secret]) as events:
+                    self._git(self.checkout, *command)
+                self.assertTrue(events)
+                restore(admin / "HEAD", kept)
+
+        for source, kind, place in (
+            *((admin / name, "symlink", admin) for name in ("HEAD", "commondir", "gitdir", "index")),
+            (admin / "HEAD", "hard link", admin),
+            (branch, "symlink", shared),
+            (shared / "refs" / "tags" / "v1", "symlink", shared),
+            (shared / "FETCH_HEAD", "symlink", self.checkout),
+        ):
+            with self.subTest(source=str(source.relative_to(shared)), kind=kind):
+                secret, kept = alias(source, kind)
+                try:
+                    self._assert_source_refused(worktree, head, secret, f"registration_unproven: {place}: ")
+                finally:
+                    restore(source, kept)
+
+        with self.subTest("the registration directory itself is a symlink"):
+            elsewhere = Path(self.tmp.name) / "tests" / "sources" / "registration"
+            admin.rename(elsewhere)
+            admin.symlink_to(elsewhere)
+            self._assert_source_refused(worktree, head, elsewhere / "commondir", f"registration_unproven: {admin}: ")
+            admin.unlink()
+            elsewhere.rename(admin)
+
+        with self.subTest("every registration plain again: rebuilt once, the other checkout untouched"):
+            inode = other.stat().st_ino
+            for _ in range(2):
+                asked, ok, message, _events = self._ask_and_lease_watched(head, [])
+                self.assertIsNone(asked)
+                self.assertTrue(ok, message)
+                self._assert_rebuilt(worktree, head)
+            self.assertEqual([event["type"] for event in self.logs].count("worker_worktree_rebuilt"), 1)
+            self.assertEqual(self._registrations("task/SOMEBODY-ELSE"), [str(other)])
+            self.assertEqual(other.stat().st_ino, inode)
+
+    def test_linked_registry_checkout_proves_its_place_before_commondir_is_opened(self) -> None:
+        worktree, head = self._pushed_cross_repo_checkout()
+        self._disable_sparse(worktree)
+        main, linked = self.checkout, Path(self.tmp.name) / "linked-registry"
+        self._git(main, "worktree", "add", "--detach", str(linked), "origin/dev")
+        self.checkout = linked  # what the registry names from here on
+        registrations = main / ".git" / "worktrees"
+        guarded = Path(self.tmp.name) / "tests" / "sources"
+        guarded.mkdir(parents=True)
+
+        with self.subTest("the directory above the registration is a symlink into the protected domain"):
+            registrations.rename(guarded / "worktrees")
+            registrations.symlink_to(guarded / "worktrees")
+            self._assert_source_refused(
+                worktree, head, guarded / "worktrees" / linked.name / "commondir", f"registration_unproven: {linked}: "
+            )
+            registrations.unlink()
+            (guarded / "worktrees").rename(registrations)
+
+        with self.subTest("the link names a repository inside the protected domain, no symlink anywhere"):
+            link, moved = linked / ".git", guarded / "shared.git"
+            kept = link.read_text(encoding="utf-8")
+            (main / ".git").rename(moved)
+            link.write_text(f"gitdir: {moved / 'worktrees' / linked.name}\n", encoding="utf-8")
+            self._assert_source_refused(
+                worktree, head, moved / "worktrees" / linked.name / "commondir", f"registration_unproven: {linked}: "
+            )
+            moved.rename(main / ".git")
+            link.write_text(kept, encoding="utf-8")
+
+        with self.subTest("the main checkout's own HEAD, which a listing opens, is an alias"):
+            source = main / ".git" / "HEAD"
+            secret, kept = self._secret_copy(source), source.read_bytes()
+            source.unlink()
+            source.symlink_to(secret)
+            self._assert_source_refused(worktree, head, secret, "unreadable_metadata: HEAD")
+            source.unlink()
+            source.write_bytes(kept)
+
+        with self.subTest("plain: a linked registry checkout leases as any other"):
+            for _ in range(2):
+                asked, ok, message, _events = self._ask_and_lease_watched(head, [])
+                self.assertIsNone(asked)
+                self.assertTrue(ok, message)
+                self._assert_rebuilt(worktree, head)
+            self.assertEqual([event["type"] for event in self.logs].count("worker_worktree_rebuilt"), 1)
+
+    def test_an_include_only_the_frozen_task_protects_is_never_opened(self) -> None:
+        self._git(self.checkout, "checkout", "-q", "-b", "frozen-seed")
+        frozen = self.checkout / "docs" / "frozen" / "policy.cfg"
+        frozen.parent.mkdir(parents=True)
+        frozen.write_text("[advice]\n\tdetachedHead = false\n", encoding="utf-8")
+        self._git(self.checkout, "add", "docs")
+        self._git(self.checkout, "commit", "-q", "-m", "frozen policy")
+        self._git(self.checkout, "push", "-q", "origin", "HEAD:dev")
+        self._git(self.checkout, "fetch", "-q", "origin")
+        base = self._out(self.checkout, "rev-parse", "HEAD")
+        worktree, head = self._pushed_cross_repo_checkout()
+        config = self.checkout / ".git" / "config"
+        kept = config.read_bytes()
+        config.write_bytes(kept + f"[include]\n\tpath = {frozen}\n".encode())
+        with self.subTest("control: no task protects it, so the include is an ordinary file"):
+            asked, ok, message, events = self._ask_and_lease_watched(head, [frozen])
+            self.assertIsNone(asked)
+            self.assertTrue(ok, message)
+            self.assertTrue(events, "Git opens what the configuration includes")
+        self.record_fields.update(protected_paths=["docs/frozen"], frozen_evidence_base_sha=base)
+        refusal = f"registration_unproven: {self.checkout}: unreadable_metadata: config include"
+        self._assert_source_refused(worktree, head, frozen, refusal)
+        with self.subTest("the registration proof knows the frozen paths too"):
+            shared = self.checkout / ".git"
+            self.assertEqual(worker_workspace._proven_registration(shared, worktree).kind, "proven")
+            with self._watch_kernel_file_opens([frozen]) as events:
+                proof = worker_workspace._proven_registration(shared, worktree, frozen_paths=("docs/frozen",))
+            self.assertEqual((proof.kind, proof.detail), ("unknown", "unreadable_metadata: config include"))
+            self.assertEqual(events, [])
+
+    def test_only_the_checkout_the_registry_selects_is_judged(self) -> None:
+        """An unprovable checkout the task does not resolve to neither blocks it nor is opened."""
+        worktree, head = self._pushed_cross_repo_checkout()
+        self._disable_sparse(worktree)
+        source = self.primary_checkout / ".git" / "config"
+        secret = self._secret_copy(source)
+        source.unlink()
+        source.symlink_to(secret)
+        artifacts = ["docs/notes.md", "oday-data-platform/pkg/mod.py"]
+        for fields in ({"artifacts": artifacts}, {"artifacts": artifacts, "repository": self.REPO_NAME}):
+            with self.subTest(fields=sorted(fields)):
+                self.record_fields = {"branch": self.BRANCH, "base_branch": "dev", **fields}
+                asked, ok, message, events = self._ask_and_lease_watched(head, [secret])
+                self.assertIsNone(asked)
+                self.assertTrue(ok, message)
+                self.assertEqual(events, [])
+                self._assert_rebuilt(worktree, head)
         self.assertEqual([event["type"] for event in self.logs].count("worker_worktree_rebuilt"), 1)
-        self.assertEqual(len(self._retained()), 1)
+        with self.subTest("the selected one still refuses"):
+            self.record_fields = {"branch": self.BRANCH, "base_branch": "dev", "artifacts": artifacts[:1]}
+            self._assert_source_refused_everywhere(head, secret, f"registration_unproven: {self.primary_checkout}")
+
+    def _assert_source_refused_everywhere(self, head: str, secret: Path, expected: str) -> None:
+        asked, ok, message, events = self._ask_and_lease_watched(head, [secret])
+        self.assertIn(expected, asked or "")
+        self.assertFalse(ok)
+        self.assertEqual(asked, message)
+        self.assertEqual(events, [])
 
     def test_refuses_untracked_nested_git_without_tracked_protected_entries(self) -> None:
         """Both lease entrypoints refuse untracked nested .git before any open even with zero tracked domain entries."""

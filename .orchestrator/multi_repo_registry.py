@@ -16,6 +16,11 @@ from pathlib import Path
 from typing import Any
 
 from common import repo_root_for_config, to_bool
+from worktree_cleanliness import (
+    ProtectedPathPolicyError,
+    git_metadata_source_refusal,
+    task_frozen_paths,
+)
 
 # `pantheon` is the orchestrator's original name, from the project this code was
 # ported from. It survives as the repo id of the checkout the supervisor runs
@@ -499,8 +504,15 @@ def resolve_repository_binding(
     *,
     expected_slug: str | None = None,
     verify_origin: bool = True,
+    frozen_paths: tuple[str, ...] = (),
 ) -> RepositoryBinding:
-    """Bind a registry id to a verified local checkout, or explain why not."""
+    """Bind a registry id to a verified local checkout, or explain why not.
+
+    The origin is asked of Git, which opens the checkout's own files first, so
+    those are judged without Git before (``git_metadata_source_refusal``), with
+    ``frozen_paths`` as protected as the shared domain.  Only the checkout this
+    id selects is judged: no other one has a say in the answer.
+    """
     if not repo_id:
         return RepositoryBinding("", None, None, "unresolved", "no repository id")
 
@@ -520,6 +532,16 @@ def resolve_repository_binding(
         )
 
     resolved_root = root.resolve()
+    unsafe_source = git_metadata_source_refusal(resolved_root, frozen_paths=frozen_paths)
+    if unsafe_source:
+        return RepositoryBinding(
+            repo_id,
+            slug,
+            None,
+            "unresolved",
+            f"registration_unproven: {resolved_root}: {unsafe_source}",
+            str(repo.get("default_branch") or "").strip(),
+        )
     if verify_origin and wanted:
         actual = checkout_origin_slug(resolved_root)
         if actual is not None and actual != wanted:
@@ -548,9 +570,14 @@ def resolve_task_repository(config: dict[str, Any], task: dict[str, Any] | None)
 
     An explicit ``repository`` slug on the task is the strongest statement of
     intent and wins; artifact-prefix inference is the documented fallback for
-    older task records that never carried one.
+    older task records that never carried one.  The record's own frozen paths
+    are protected from the first look at the checkout it selects.
     """
     task = task or {}
+    try:
+        frozen_paths = task_frozen_paths(task)
+    except ProtectedPathPolicyError as error:
+        return RepositoryBinding("", None, None, "unresolved", f"invalid_task_protection: {error}")
     declared = str(task.get("repository") or "").strip()
     if declared:
         repo_id = matching_repo_id(config, declared)
@@ -569,7 +596,9 @@ def resolve_task_repository(config: dict[str, Any], task: dict[str, Any] | None)
         # get-url origin` returns.  Passing the raw declared value caused false
         # repository_checkout_mismatch when it was not already the slug.
         configured_slug = repository_slug(config, repo_id)
-        return resolve_repository_binding(config, repo_id, expected_slug=configured_slug)
+        return resolve_repository_binding(
+            config, repo_id, expected_slug=configured_slug, frozen_paths=frozen_paths
+        )
 
     inferred = _infer_repository_from_artifacts(config, task)
     if inferred is None:
@@ -586,7 +615,7 @@ def resolve_task_repository(config: dict[str, Any], task: dict[str, Any] | None)
             "unresolved",
             f"ambiguous_repository: task artifacts span several repositories ({prefixes})",
         )
-    return resolve_repository_binding(config, inferred)
+    return resolve_repository_binding(config, inferred, frozen_paths=frozen_paths)
 
 
 def matching_repo_id(config: dict[str, Any], value: str | None) -> str | None:

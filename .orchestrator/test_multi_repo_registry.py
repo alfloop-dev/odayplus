@@ -486,5 +486,103 @@ class RepositoryIdAuthorityCanonicalizeTests(unittest.TestCase):
         )
 
 
+class SelectedCheckoutProofTests(unittest.TestCase):
+    """The checkout a task resolves to is proven without Git before its origin is asked, and no other one is."""
+
+    SLUGS = {"pantheon": "acme/home", "platform": "acme/platform", "plans": "acme/plans"}
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="registry-proof-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.checkouts = {
+            repo_id: _init_repo(self.root / repo_id, f"https://github.com/{slug}.git")
+            for repo_id, slug in self.SLUGS.items()
+        }
+        self.config = {
+            **_config_anchored_at(self.root),
+            "coordination": {
+                "repositories": {
+                    repo_id: {"repo": slug, "local_path": str(self.checkouts[repo_id]), "artifact_prefixes": [f"{repo_id}/"]}
+                    for repo_id, slug in self.SLUGS.items()
+                }
+            },
+        }
+
+    def _alias_config(self, repo_id: str) -> None:
+        source = self.checkouts[repo_id] / ".git" / "config"
+        elsewhere = self.root / f"{repo_id}.config"
+        source.rename(elsewhere)
+        source.symlink_to(elsewhere)
+
+    def _resolve(self, **task: object) -> tuple[multi_repo_registry.RepositoryBinding, list[Path]]:
+        asked: list[Path] = []
+        origin = multi_repo_registry.checkout_origin_slug
+
+        def spy(root: Path) -> str | None:
+            asked.append(root)
+            return origin(root)
+
+        with mock.patch.object(multi_repo_registry, "checkout_origin_slug", side_effect=spy):
+            return multi_repo_registry.resolve_task_repository(self.config, {"id": "T", **task}), asked
+
+    def test_only_the_selected_checkout_is_judged(self) -> None:
+        self._alias_config("pantheon")
+        for task in ({"artifacts": ["docs/a.md", "platform/b.py"]}, {"repository": "acme/platform", "artifacts": ["docs/a.md"]}):
+            with self.subTest(task=task):
+                binding, asked = self._resolve(**task)
+                self.assertEqual((binding.root, binding.error), (self.checkouts["platform"], None))
+                self.assertEqual(asked, [self.checkouts["platform"]])
+
+    def test_the_selected_checkout_is_refused_before_its_origin_is_asked(self) -> None:
+        self._alias_config("platform")
+        for task in ({"artifacts": ["docs/a.md", "platform/b.py"]}, {"repository": "acme/platform"}):
+            with self.subTest(task=task):
+                binding, asked = self._resolve(**task)
+                self.assertFalse(binding.resolved)
+                self.assertEqual(
+                    binding.error,
+                    f"registration_unproven: {self.checkouts['platform']}: unreadable_metadata: config",
+                )
+                self.assertEqual((binding.repo_id, asked), ("platform", []))
+
+    def test_other_refusals_keep_their_own_reason(self) -> None:
+        for repo_id in self.SLUGS:
+            self._alias_config(repo_id)
+        binding, asked = self._resolve(artifacts=["platform/b.py", "plans/c.md"])
+        self.assertIn("ambiguous_repository", binding.error or "")
+        self.assertEqual(asked, [])
+        binding, asked = self._resolve(repository="acme/unheard-of")
+        self.assertIn("unknown_repository", binding.error or "")
+        self.assertEqual(asked, [])
+
+    def test_a_wrong_origin_is_still_a_mismatch(self) -> None:
+        subprocess.run(
+            ["git", "remote", "set-url", "origin", "https://github.com/acme/other.git"],
+            cwd=self.checkouts["platform"], check=True,
+        )
+        for task in ({"artifacts": ["docs/a.md", "platform/b.py"]}, {"repository": "acme/platform"}):
+            with self.subTest(task=task):
+                binding, _asked = self._resolve(**task)
+                self.assertFalse(binding.resolved)
+                self.assertIn("repository_checkout_mismatch", binding.error or "")
+
+    def test_the_tasks_own_frozen_paths_are_protected_from_the_first_look(self) -> None:
+        checkout = self.checkouts["platform"]
+        policy = checkout / "docs" / "frozen" / "policy.cfg"
+        policy.parent.mkdir(parents=True)
+        policy.write_text("[advice]\n\tdetachedHead = false\n", encoding="utf-8")
+        with (checkout / ".git" / "config").open("a", encoding="utf-8") as config:
+            config.write(f"[include]\n\tpath = {policy}\n")
+        self.assertTrue(self._resolve(repository="acme/platform")[0].resolved)
+        frozen = {"protected_paths": ["docs/frozen"], "frozen_evidence_base_sha": "a" * 40}
+        binding, asked = self._resolve(repository="acme/platform", **frozen)
+        self.assertIn("unreadable_metadata: config include", binding.error or "")
+        self.assertEqual(asked, [])
+        binding, asked = self._resolve(repository="acme/platform", **{**frozen, "frozen_evidence_base_sha": "short"})
+        self.assertIn("invalid_task_protection", binding.error or "")
+        self.assertEqual(asked, [])
+
+
 if __name__ == "__main__":
     unittest.main()
