@@ -13,6 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from apps.api.app.routes.sitescore import create_sitescore_router
+from apps.api.oday_api.security.dependencies import operator_permission_decision
 from delivery_toolchain.e2e.live_business_journeys import (
     EVIDENCE_SIMULATED,
     JOURNEYS_BY_ID,
@@ -53,7 +54,15 @@ from modules.opsboard.audit.application.sitescore_evidence import SiteScoreEvide
 from product_ops.modeling.model_ready_receipt import build_receipt, write_receipt
 from product_ops.modeling.release import BoundedModelTrainingRelease
 from product_ops.modeling.storage import ModelReadyInventory
-from shared.auth import Action, DataClassification, Principal, Role, Scope, rbac_allows
+from shared.auth import (
+    Action,
+    DataClassification,
+    Principal,
+    ResourceDescriptor,
+    Role,
+    Scope,
+    rbac_allows,
+)
 from shared.governance import default_model_performance_drift_policy
 from tests.integration._model_publish_flag_fixture import enable_model_publish
 from tests.integration._operation_flag_fixtures import SITE_GO_FLAG, enable_operation_flag
@@ -804,6 +813,14 @@ def test_query_sha256_binds_query_bounds_only_not_mutable_view_content() -> None
     loaded_b = source_b.load(SITESCORE, bounds)
     assert loaded_a.query_sha256 == loaded_b.query_sha256
     assert loaded_a.rows != loaded_b.rows
+    # Neither aggregate receipt hash nor inventory proves identical source rows.
+    inventory_a = _release(source_a).inventory(SITESCORE)
+    inventory_b = _release(source_b).inventory(SITESCORE)
+    assert inventory_a == inventory_b
+    receipt_a = _simulated_receipt(source=source_a, observed_at=observed_at)
+    receipt_b = _simulated_receipt(source=source_b, observed_at=observed_at)
+    assert receipt_a == receipt_b
+    assert compute_receipt_sha256(receipt_a) == compute_receipt_sha256(receipt_b)
 
 
 def _simulated_governance_scope() -> dict:
@@ -1606,6 +1623,122 @@ def test_sitescore_step8_owner_enforces_clearance_module_and_candidate_listing_s
         for action in (Action.EXECUTE, Action.APPROVE):
             with pytest.raises(NetworkReviewRoleError, match="candidate listing outside actor scope"):
                 owner._candidate(candidate_id, out_of_region, action=action, module="sitescore")
+    finally:
+        harness.close()
+
+
+@pytest.mark.parametrize("tenant_id", [PRIMARY_TENANT, FOREIGN_TENANT])
+def test_network_ui_submit_does_not_grant_native_readback_scope(tmp_path, tenant_id) -> None:
+    """Real shared owners: console-only submission is not a native read grant."""
+    harness, _, reports = _sitescore_api_harness(tmp_path)
+    try:
+        report = reports[tenant_id]
+        resolver = harness.bundle.network_review_resolver()
+        service = resolver._factory(resolver._repository.load(tenant_id), tenant_id)
+        owner = NetworkReviewSubmissionOwner(service)
+        submitter = Principal(
+            subject_id="console-only-submitter",
+            roles=frozenset({Role.EXPANSION_USER}),
+            scope=Scope(
+                tenant_id=tenant_id,
+                modules=frozenset({"operator_console"}),
+                clearance=DataClassification.CONFIDENTIAL,
+            ),
+        )
+        context = owner.context(candidate_id=report.candidate_site_id, principal=submitter)
+        assert context["target"]["expectedReportId"] == report.report_id
+        result = owner.submit(
+            candidate_id=report.candidate_site_id,
+            principal=submitter,
+            target=context["target"],
+            idempotency_key="sim-console-only-submit",
+            correlation_id="sim-console-only-submit",
+            submission_summary="SIMULATED console submission with separate native reader",
+            reviewer_group_id="site_reviewer",
+        )
+        decision_id = result["records"]["decisionId"]
+        for reader, allowed in (
+            (submitter, False),
+            (replace(submitter, scope=replace(submitter.scope, modules=frozenset({"sitescore"}))), True),
+            (replace(submitter, scope=replace(submitter.scope, modules=frozenset({"operator_console", "sitescore"}))), True),
+            (replace(submitter, scope=replace(submitter.scope, region_ids=frozenset({"outside-region"}), modules=frozenset({"sitescore"}))), False),
+        ):
+            if allowed:
+                native = service.read_native_review(review_id=decision_id, principal=reader)
+                assert native["report_id"] == report.report_id
+                assert native["tenant_id"] == tenant_id
+                assert native["version"] == 2
+            else:
+                with pytest.raises(NetworkReviewRoleError):
+                    service.read_native_review(review_id=decision_id, principal=reader)
+        # Reads and refused reads do not change the pending decision.
+        assert harness.decisions(tenant_id).get_decision(decision_id).version == 2
+    finally:
+        harness.close()
+
+
+@pytest.mark.parametrize(
+    ("modules", "clearance", "role", "allowed"),
+    [
+        ({"sitescore"}, DataClassification.CONFIDENTIAL, Role.EXPANSION_USER, False),
+        ({"operator_console"}, DataClassification.INTERNAL, Role.EXPANSION_USER, False),
+        ({"operator_console"}, DataClassification.CONFIDENTIAL, Role.EXPANSION_USER, True),
+        ({"operator_console", "sitescore"}, DataClassification.CONFIDENTIAL, Role.SITE_REVIEWER, True),
+    ],
+)
+def test_execution_context_operator_entry_scope_contract(modules, clearance, role, allowed) -> None:
+    """The production Operator VIEW guard is distinct from native report scope.
+
+    This covers only its shared permission decision; the UUID/Intake/result
+    repository checks and actual auth audit are not replaced or simulated here.
+    """
+    principal = Principal(
+        subject_id="11111111-1111-4111-8111-111111111111",
+        roles=frozenset({role}),
+        scope=Scope(tenant_id=PRIMARY_TENANT, modules=frozenset(modules), clearance=clearance),
+    )
+    resource = ResourceDescriptor(
+        type="sitescore", tenant_id=PRIMARY_TENANT, module="operator_console",
+        data_classification=DataClassification.CONFIDENTIAL,
+    )
+    assert operator_permission_decision(principal, resource, Action.VIEW).allowed is allowed
+
+
+@pytest.mark.parametrize("tenant_id", [PRIMARY_TENANT, FOREIGN_TENANT])
+def test_bound_submission_preserves_original_report_pin_across_new_report(tmp_path, tenant_id) -> None:
+    """A saved old context must fail CAS, not silently submit the later report."""
+    harness, app, reports = _sitescore_api_harness(tmp_path)
+    try:
+        first = reports[tenant_id]
+        path = f"{NETWORK_REVIEWS_API}/candidates/{first.candidate_site_id}"
+        headers = _actor_headers("sim-pinned-submitter", "expansion_user", tenant_id,
+                                 idempotency_key="sim-pinned-submit")
+        with TestClient(app) as client:
+            response = client.get(path + "/submission-context", headers=headers)
+            assert response.status_code == 200, response.text
+            original = response.json()["target"]
+            assert original["expectedReportId"] == original["expectedLatestReportId"] == first.report_id
+            assert original["expectedReportVersion"] == original["expectedLatestReportVersion"] == first.report_version
+            later = harness.sitescore(tenant_id).save_report(
+                replace(first, report_id="", report_version=0, model_version="SIMULATED-later-model")
+            )
+            assert later.report_id != first.report_id and later.report_version > first.report_version
+            rejected = client.post(path + "/submit", headers=headers, json={
+                **original, "expectedActorSubjectId": "sim-pinned-submitter", "expectedTenantId": tenant_id,
+                "submissionSummary": "Submit only the original bound report",
+                "reviewerGroupId": "site_reviewer",
+            })
+            assert rejected.status_code == 409, rejected.text
+            assert rejected.json()["detail"] == "SUBMISSION_CONTEXT_CONFLICT"
+            assert harness.decisions(tenant_id).list_decisions() == []
+            current = client.get(path + "/submission-context", headers=headers)
+            assert current.status_code == 200, current.text
+            # A newly fetched target could legitimately select latest. The
+            # handback must compare BOTH pairs to its original pin before POST;
+            # server CAS is not a promise that any newly fetched target is old.
+            assert current.json()["target"]["expectedReportId"] == later.report_id
+            assert current.json()["target"]["expectedLatestReportId"] == later.report_id
+            assert harness.runtime.calls == []
     finally:
         harness.close()
 
