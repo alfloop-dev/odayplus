@@ -913,6 +913,11 @@ def _zero_exit_quota_failure(
     return banner
 
 
+# Statuses in which a poll can be the first to see that an owner run is gone.
+# A run that handed its work on is not listed: its successor uses the checkout.
+OWNER_EXIT_STATUSES = frozenset({"running", "stalled", "waiting_approval", "suspended_approval"})
+
+
 def _owner_run_with_card_in_review(
     config: dict[str, Any], worker: dict[str, Any], task: dict[str, Any] | None
 ) -> bool:
@@ -925,6 +930,48 @@ def _owner_run_with_card_in_review(
     )
 
 
+def _owner_exit_has_live_writers(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    worker: dict[str, Any],
+    task: dict[str, Any] | None,
+) -> bool:
+    """Whether a gone owner run still has a process that can write its checkout.
+
+    The wrapper can be dead, or about to exit after its failed marker, while the
+    CLI or a descendant is still writing. Bytes copied or sealed now would match
+    nothing later, so stop the writers and let the caller keep the run active.
+    """
+    if (
+        str(worker.get("workspace_mode") or "") != "isolated_worktree"
+        or not worker_workspace._dead_owner_continuation_eligible(config, worker, task)
+        or not worker_writers_are_alive(worker)
+    ):
+        return False
+    # Writers are also found by checkout, so another live run there is not ours to stop.
+    if not any(
+        isinstance(other, dict)
+        and other_id != worker.get("run_id")
+        and str(other.get("task_id") or "") == str(worker.get("task_id") or "")
+        and (pid_is_alive(other.get("pid")) or pid_is_alive(other.get("child_pid")))
+        for other_id, other in (state.get("workers") or {}).items()
+    ):
+        terminate_worker_writers(worker)
+    if not worker.get("exit_waits_for_writers_since"):
+        worker["exit_waits_for_writers_since"] = utc_now()
+        write_activity_log(
+            config,
+            {
+                "type": "worker_exit_waits_for_writers",
+                "provider": worker.get("provider"),
+                "task_id": worker.get("task_id"),
+                "message": "Owner run ended with writers still alive in its checkout; it stays active until they exit.",
+                "worker_run_id": worker.get("run_id"),
+            },
+        )
+    return True
+
+
 def _own_handoff_block(state: dict[str, Any], worker: dict[str, Any]) -> dict[str, Any] | None:
     """The rejected seal this very run left behind, if it is still the recorded one."""
     blocks = (state.get("worker_worktrees") or {}).get("handoff_blocks") or {}
@@ -932,6 +979,12 @@ def _own_handoff_block(state: dict[str, Any], worker: dict[str, Any]) -> dict[st
     if isinstance(block, dict) and worker.get("run_id") and block.get("source_run_id") == worker["run_id"]:
         return block
     return None
+
+
+def _proven_time(value: Any) -> datetime | None:
+    """A recorded instant that can be ordered against others, or None."""
+    moment = _parse_iso_utc(str(value or ""))
+    return moment if moment is not None and moment.tzinfo is not None else None
 
 
 def _review_return_hold(
@@ -967,38 +1020,43 @@ def _review_return_hold(
     if queue_event_moved_from_worker(state, worker):
         return "queue_event_moved"
 
-    submission = task.get("review_submission")
-    if submission:
-        if not review_submission_is_complete(config, task):
-            return "submission_incomplete"
-        if submission["branch"] != worker.get("workspace_branch"):
-            return "submission_branch_mismatch"
-        if task.get("pr_number") and str(task["pr_number"]) != str(submission["pr_number"]):
-            return "submission_pr_mismatch"
-        # The owner may have committed on top of what it submitted. A checkout
-        # that does not contain the submitted head is about another candidate.
-        workspace = Path(str(worker.get("workspace_path") or ""))
-        head = worker_workspace._git_commit_oid(workspace, "HEAD")
-        if not head or (
-            head != submission["remote_sha"]
-            and worker_workspace._git_output(
-                workspace, "merge-base", "--is-ancestor", submission["remote_sha"], head
-            )[0]
-            != 0
-        ):
-            return "submission_head_mismatch"
+    if not review_submission_is_complete(config, task):
+        return "submission_incomplete"
+    submission = task["review_submission"]
+    # A helper submits under its own name and its claim is gone afterwards.
+    if normalize_agent_id(str(submission.get("submitted_by") or "")) != normalize_agent_id(str(task.get("owner") or "")):
+        return "submitted_by_another_agent"
+    if submission["branch"] != worker.get("workspace_branch"):
+        return "submission_branch_mismatch"
+    if task.get("pr_number") and str(task["pr_number"]) != str(submission["pr_number"]):
+        return "submission_pr_mismatch"
+    # The owner may have committed on top of what it submitted. A checkout
+    # that does not contain the submitted head is about another candidate.
+    workspace = Path(str(worker.get("workspace_path") or ""))
+    head = worker_workspace._git_commit_oid(workspace, "HEAD")
+    if not head or (
+        head != submission["remote_sha"]
+        and worker_workspace._git_output(
+            workspace, "merge-base", "--is-ancestor", submission["remote_sha"], head
+        )[0]
+        != 0
+    ):
+        return "submission_head_mismatch"
 
-    block = _own_handoff_block(state, worker)
-    if block is not None:
-        sealed_at = _parse_iso_utc(str(block.get("sealed_at") or ""))
-        if sealed_at is None:
-            return "seal_time_unproven"
-        for later in ((submission or {}).get("verified_at"), task.get("last_reopened_at")):
-            moment = _parse_iso_utc(str(later or ""))
-            if moment is not None and moment > sealed_at:
-                return "seal_is_from_an_earlier_generation"
+    sealed_at = _proven_time((_own_handoff_block(state, worker) or {}).get("sealed_at"))
+    if sealed_at is None:
+        return "seal_time_unproven"
+    submitted_at = _proven_time(submission.get("verified_at"))
+    if submitted_at is None:
+        return "submission_time_unproven"
+    reopened_at = _proven_time(task.get("last_reopened_at"))
+    if reopened_at is None and task.get("last_reopened_at"):
+        return "reopen_time_unproven"
+    if max(submitted_at, reopened_at or submitted_at) > sealed_at:
+        return "seal_is_from_an_earlier_generation"
 
     active_statuses = active_worker_statuses(config)
+    started_at = _proven_time(worker.get("started_at"))
     task_runs = {run_id}
     for other_id, other in (state.get("workers") or {}).items():
         if other_id == run_id or not isinstance(other, dict) or str(other.get("task_id") or "") != task_id:
@@ -1006,11 +1064,11 @@ def _review_return_hold(
         task_runs.add(other_id)
         if str(other.get("status") or "").lower() in active_statuses or worker_writers_are_alive(other):
             return "another_run_in_flight"
-        if (
-            worker_workspace._dead_owner_continuation_eligible(config, other, task)
-            and str(other.get("started_at") or "") > str(worker.get("started_at") or "")
-        ):
-            return "newer_owner_run"
+        if worker_workspace._dead_owner_continuation_eligible(config, other, task):
+            # Only a run proven to have started later may answer for the checkout.
+            other_started_at = _proven_time(other.get("started_at"))
+            if started_at is None or other_started_at is None or other_started_at >= started_at:
+                return "newer_owner_run"
     if any(
         item.get("worker_run_id") in task_runs or str(item.get("task_id") or "") == task_id
         for item in load_approval_state(config).get("pending", [])
@@ -1038,7 +1096,7 @@ def _recorded_seal(
     )
     if recorded.reason not in {"owner_dirty", "interrupted_merge"}:
         current = seal_worker_handoff(config, state, worker, task)
-        return recorded, None if (current.reason, *current[3:]) == (recorded.reason, *recorded[3:]) else "seal_changed"
+        return recorded, None if current == recorded else "seal_changed"
     # The lease gate's own judgement of owner, path, branch, head and bytes: the
     # card goes back only to an owner that can really resume this checkout.
     snapshot = worker.get("request_snapshot") or {}
@@ -1123,19 +1181,18 @@ def _return_unsealed_review_to_owner(
     block = _own_handoff_block(state, worker)
     taken = None
     if block is None:
-        # Nothing was dirty enough to preserve; other defects still reject a seal.
+        # Nothing was preserved as dirty; other defects still reject a seal.
         seal = taken = seal_worker_handoff(config, state, worker, task)
         if seal.accepted:
             return False, taken
-        refusal = _review_return_hold(config, state, worker, task)
-    else:
-        refusal = _review_return_hold(config, state, worker, task)
-        if refusal is None:
-            seal, mismatch = _recorded_seal(config, state, worker, task, block)
-            refusal = f"seal_mismatch:{mismatch}" if mismatch else None
+        # Recorded even if something holds the card now, so that a later poll can
+        # judge this same seal again once that is over.
+        record_unsealed_worker_handoff(config, state, worker, task, seal)
+    refusal = _review_return_hold(config, state, worker, task)
+    if refusal is None and block is not None:
+        seal, mismatch = _recorded_seal(config, state, worker, task, block)
+        refusal = f"seal_mismatch:{mismatch}" if mismatch else None
     if refusal is None:
-        if block is None:
-            record_unsealed_worker_handoff(config, state, worker, task, seal)
         if status_transition.reject_unsealed_worker_handoff(
             config,
             status,
@@ -1273,6 +1330,11 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
                 "done",
             }
             if lifecycle_status == "failed" and queue_unsettled:
+                if _owner_exit_has_live_writers(
+                    config, state, worker, task_map.get(str(worker.get("task_id") or ""))
+                ):
+                    changed = True
+                    continue
                 if not pid_is_alive(worker.get("pid")):
                     preserve_dead_worker_worktree(
                         config,
@@ -1289,11 +1351,15 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
                 # or closed at boot) still answers for the block it recorded. A
                 # block the checkout has left behind is final: do not inspect the
                 # whole tree again on every poll for the same answer.
+                refusal = worker.get("handoff_return_refusal")
                 if (
                     worker.get("progress_outcome") != "handoff_seal_rejected"
-                    and not str(worker.get("handoff_return_refusal") or "").startswith("seal_mismatch:")
+                    and not str(refusal or "").startswith("seal_mismatch:")
                     and _own_handoff_block(state, worker) is not None
-                    and _return_unsealed_review_to_owner(config, state, worker, task_map)[0]
+                    and (
+                        _return_unsealed_review_to_owner(config, state, worker, task_map)[0]
+                        or worker.get("handoff_return_refusal") != refusal
+                    )
                 ):
                     changed = True
                 continue
@@ -1385,6 +1451,17 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
             terminate_worker_pid(worker.get("pid"))
         alive = process_alive and not runner_reports_failure
         worktree_preserved = False
+        observed_task = task_map.get(str(worker.get("task_id") or ""))
+        writers_remain = False
+        if not alive and worker.get("status") in OWNER_EXIT_STATUSES:
+            writers_remain = _owner_exit_has_live_writers(config, state, worker, observed_task)
+            if not writers_remain:
+                # This poll read the board before it saw the exit, and the run may
+                # have submitted in between. Its writers are gone, so what the
+                # board says now is what every branch below has to settle.
+                live_task = worker_workspace.canonical_task_record(config, worker.get("task_id"))
+                if live_task is not None:
+                    task_map[str(worker.get("task_id"))] = live_task
 
         # Bind the result before releasing this run's helper claim. A replacement
         # generation must never inherit its exit or its failure.
@@ -1451,6 +1528,10 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
             )
             worktree_preserved = True
 
+        if writers_remain:
+            changed = True
+            continue
+        worker.pop("exit_waits_for_writers_since", None)
         if not alive:
             preserve_worker_worktree_once(
                 "runner_failed" if runner_reports_failure else "missing_process"
@@ -1464,7 +1545,7 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
                 config,
                 state,
                 worker,
-                task_map.get(str(worker.get("task_id") or "")),
+                observed_task,
                 has_pending_approval=bool(pending_by_run.get(run_id)),
             ).verified
         )
@@ -1509,7 +1590,7 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
                 worker["status"] = "suspended_approval"
                 changed = True
         exit_seal = None
-        if not alive and worker.get("status") in {"running", "stalled"}:
+        if not alive and worker.get("status") in OWNER_EXIT_STATUSES:
             returned, exit_seal = _return_unsealed_review_to_owner(config, state, worker, task_map)
             if returned:
                 changed = True
@@ -1727,7 +1808,7 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
                 # A seal taken now would miss whatever the owner still writes on
                 # its way out. Stop it and keep the run active, which also keeps
                 # the reviewer out, until a later poll sees it dead and seals it.
-                terminate_worker_pid(worker.get("pid"))
+                terminate_worker_writers(worker)
                 changed = True
                 continue
             worker.pop("supersede_deferred_since", None)

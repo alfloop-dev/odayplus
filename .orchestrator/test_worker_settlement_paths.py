@@ -1441,6 +1441,39 @@ class OwnerReviewHandoffReturnTests(unittest.TestCase):
             "worker_worktrees": {"leases": {}, "handoff_blocks": {}},
         }
 
+    def _late_writer(self) -> subprocess.Popen:
+        """An owner process mid-edit that writes its last bytes only after being told to stop."""
+        ready = self.root / "ready"
+        ready.unlink(missing_ok=True)
+        writer = subprocess.Popen(
+            [
+                sys.executable, "-c",
+                "import pathlib, signal, sys, time\n"
+                "tree, ready = map(pathlib.Path, sys.argv[1:3])\n"
+                "def stop(*_):\n"
+                "    signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(0.3)\n"
+                "    (tree / 'work.py').write_text(sys.argv[3]); (tree / 'new_case.py').write_text('case = 1\\n')\n"
+                "    sys.exit(143)\n"
+                "signal.signal(signal.SIGTERM, stop); (tree / 'work.py').write_text('half an edit\\n'); ready.touch()\n"
+                "time.sleep(60)\n",
+                str(self.tree), str(ready), self.UNSUBMITTED,
+            ],
+            cwd=self.tree,
+            start_new_session=True,
+        )
+        self.addCleanup(lambda: (writer.poll() is None and writer.kill(), writer.wait()))
+        deadline = time.monotonic() + 20
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(ready.exists())
+        return writer
+
+    def _wait_for_exit(self, writer: subprocess.Popen) -> None:
+        deadline = time.monotonic() + 20
+        while supervisor.pid_is_alive(writer.pid) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertFalse(supervisor.pid_is_alive(writer.pid), "the writer was never told to stop")
+
     def _leave_unsubmitted_work(self) -> None:
         (self.tree / "work.py").write_text(self.UNSUBMITTED, encoding="utf-8")
         (self.tree / "new_case.py").write_text("case = 1\n", encoding="utf-8")
@@ -1543,25 +1576,7 @@ class OwnerReviewHandoffReturnTests(unittest.TestCase):
 
     def test_owner_still_editing_after_the_grace_is_stopped_before_it_is_sealed(self) -> None:
         """The live sequence: the last bytes written on the way out must be in the seal."""
-        ready = self.root / "ready"
-        writer = subprocess.Popen(
-            [
-                sys.executable, "-c",
-                "import pathlib, signal, sys, time\n"
-                "tree, ready, last = map(pathlib.Path, sys.argv[1:4])\n"
-                "def stop(*_):\n"
-                "    time.sleep(0.3); (tree / 'work.py').write_text(sys.argv[4]); (tree / 'new_case.py').write_text('case = 1\\n')\n"
-                "    sys.exit(143)\n"
-                "signal.signal(signal.SIGTERM, stop); (tree / 'work.py').write_text('half an edit\\n'); ready.touch()\n"
-                "time.sleep(60)\n",
-                str(self.tree), str(ready), str(ready), self.UNSUBMITTED,
-            ],
-            start_new_session=True,
-        )
-        self.addCleanup(lambda: (writer.poll() is None and writer.kill(), writer.wait()))
-        deadline = time.monotonic() + 20
-        while not ready.exists() and time.monotonic() < deadline:
-            time.sleep(0.02)
+        writer = self._late_writer()
         run = self._run(
             pid=writer.pid, runner_status="running", exit_code=None, runner_signal=None,
             last_heartbeat_at=self._ago(0),
@@ -1580,12 +1595,83 @@ class OwnerReviewHandoffReturnTests(unittest.TestCase):
         self.assertEqual(state["worker_worktrees"]["handoff_blocks"], {})
         self.assertFalse(self._reviewer_lease(state)[0])
 
-        while supervisor.pid_is_alive(writer.pid) and time.monotonic() < deadline:
-            time.sleep(0.02)
+        self._wait_for_exit(writer)
         run.update(runner_status="failed", exit_code=143, runner_signal=15)
         supervisor.poll_workers(self.config, state)
         self._assert_returned_once(state)
         self.assertTrue(self._owner_lease(state)[0], "the seal must match the bytes the owner left")
+
+    def test_nothing_is_sealed_while_any_writer_of_a_gone_owner_lives(self) -> None:
+        """The wrapper is gone or going; its CLI or a descendant still writes the checkout."""
+        closed_early = {"status": "failed", "last_error": "Worker exited."}
+        cases = {
+            "wrapper lingers after its failed marker": (lambda writer: {"pid": writer.pid}, "running", "review"),
+            "CLI outlives the wrapper": (lambda writer: {"child_pid": writer.pid}, "running", "review"),
+            "descendant known only by its checkout": (lambda writer: {}, "running", "review"),
+            "went quiet": (lambda writer: {"status": "stalled", "child_pid": writer.pid}, "stalled", "review"),
+            "CLI submits after the wrapper died": (lambda writer: {"child_pid": writer.pid}, "running", "in_progress"),
+            "failed before its event settled": (lambda writer: {**closed_early, "child_pid": writer.pid}, "failed", "review"),
+        }
+        for name, (fields, held_as, card_status) in cases.items():
+            with self.subTest(case=name):
+                self.setUp()
+                self._write_board(status=card_status)
+                writer = self._late_writer()
+                run = self._run(**fields(writer))
+                state = self._state(run)
+                self.assertTrue(supervisor.poll_workers(self.config, state))
+                self.assertEqual((run["status"], self._card()["status"]), (held_as, card_status))
+                self.assertEqual(state["queue"]["events"]["evt-1"]["status"], "started")
+                self.assertEqual(state["worker_worktrees"]["handoff_blocks"], {}, "half an edit must not be sealed")
+                self.assertFalse(self._reviewer_lease(state)[0])
+
+                self._wait_for_exit(writer)
+                self._write_board(status="review")
+                supervisor.poll_workers(self.config, state)
+                if held_as == "failed":
+                    self.assertEqual(state["queue"]["events"]["evt-1"]["status"], "failed")
+                self._assert_returned_once(state)
+                self.assertEqual(len(self._activity("worker_exit_waits_for_writers")), 1)
+                self.assertTrue(self._owner_lease(state)[0], "the seal must match the bytes the owner left")
+
+    def test_writers_of_another_live_run_are_never_stopped(self) -> None:
+        writer = self._late_writer()
+        state = self._state(self._run())
+        state["workers"]["run-2"] = self._run(run_id="run-2", queue_event_id="evt-2", child_pid=writer.pid, status="fallback")
+        with mock.patch.object(supervisor, "terminate_worker_writers") as stop:
+            supervisor.poll_workers(self.config, state)
+        stop.assert_not_called()
+        self.assertEqual(state["workers"]["run-1"]["status"], "running")
+        self.assertEqual(self._card()["status"], "review")
+
+    def _poll_with_a_board_read_before_the_submission(self, state: dict) -> None:
+        """The poll reads the card in progress; the run submits and exits before the poll reaches it."""
+        read = supervisor.load_status
+        stale = [{"tasks": [{**self.task, "status": "in_progress"}], "handoffs": [], "blockers": []}]
+        with mock.patch.object(supervisor, "load_status", side_effect=lambda config: stale.pop() if stale else read(config)):
+            supervisor.poll_workers(self.config, state)
+        self.assertEqual(stale, [])
+
+    def test_submission_made_after_the_poll_read_the_board_is_settled_as_a_review(self) -> None:
+        clean = {"runner_status": "completed", "exit_code": 0, "runner_signal": None}
+        for name, fields in (("clean exit", clean), ("stopped", {}), ("went quiet", {**clean, "status": "stalled"})):
+            with self.subTest(exit=name):
+                self.setUp()
+                self._leave_unsubmitted_work()
+                state = self._state(self._run(**fields))
+                self._poll_with_a_board_read_before_the_submission(state)
+                self._assert_returned_once(state)
+                supervisor.poll_workers(self.config, state)
+                self._assert_returned_once(state)
+        with self.subTest(exit="nothing left behind"):
+            self.setUp()
+            board = self.board.read_text(encoding="utf-8")
+            state = self._state(self._run(**clean))
+            self._poll_with_a_board_read_before_the_submission(state)
+            self.assertEqual(state["workers"]["run-1"]["status"], "completed")
+            self.assertEqual(self.board.read_text(encoding="utf-8"), board)
+            leased, message = self._reviewer_lease(state)
+            self.assertTrue(leased, message)
 
     def test_owner_whose_lease_expired_in_review_is_stopped_and_sealed_too(self) -> None:
         self._leave_unsubmitted_work()
@@ -1596,10 +1682,10 @@ class OwnerReviewHandoffReturnTests(unittest.TestCase):
         state = self._state(run)
         with (
             mock.patch.object(supervisor, "pid_is_alive", side_effect=lambda pid: pid == 424242),
-            mock.patch.object(supervisor, "terminate_worker_pid") as stop,
+            mock.patch.object(supervisor, "terminate_worker_writers") as stop,
         ):
             supervisor.poll_workers(self.config, state)
-        stop.assert_called_once_with(424242)
+        stop.assert_called_once_with(run)
         self.assertEqual((run["status"], self._card()["status"]), ("running", "review"))
         with mock.patch.object(supervisor, "pid_is_alive", return_value=False):
             supervisor.poll_workers(self.config, state)
@@ -1777,12 +1863,33 @@ class OwnerReviewHandoffReturnTests(unittest.TestCase):
             ("another head", "submission_head_mismatch"): lambda state, run: self._write_board(**submission(remote_sha="b" * 40)),
             ("another branch", "submission_incomplete"): lambda state, run: self._write_board(**submission(branch=f"{self.BRANCH}-clean")),
             ("another PR", "submission_pr_mismatch"): lambda state, run: self._write_board(pr_number=2191),
+            ("no submission", "submission_incomplete"): lambda state, run: self._write_board(review_submission=None),
+            ("submission without a time", "submission_time_unproven"): lambda state, run: self._write_board(**submission(verified_at=None)),
+            ("submission time unreadable", "submission_time_unproven"): lambda state, run: self._write_board(**submission(verified_at="yesterday")),
+            ("submission time without a zone", "submission_time_unproven"): lambda state, run: self._write_board(**submission(verified_at="2026-12-27T01:00:00")),
+            ("reopen time unreadable", "reopen_time_unproven"): lambda state, run: self._write_board(last_reopened_at="yesterday"),
+            ("submitted by a helper", "submitted_by_another_agent"): lambda state, run: self._write_board(**submission(submitted_by="Codex")),
+            ("submitter not recorded", "submitted_by_another_agent"): lambda state, run: self._write_board(**submission(submitted_by=None)),
             ("submitted after the seal", "seal_is_from_an_earlier_generation"): lambda state, run: self._write_board(**submission(verified_at=self._ago(-60))),
             ("returned after the seal", "seal_is_from_an_earlier_generation"): lambda state, run: self._write_board(last_reopened_at=self._ago(-60)),
             ("review running", "another_run_in_flight"): lambda state, run: state["workers"].update({"run-2": {**other, "status": "running"}}),
             ("review parked", "another_run_in_flight"): lambda state, run: state["workers"].update({"run-2": {**other, "status": "waiting_approval"}}),
             ("newer owner run", "newer_owner_run"): lambda state, run: state["workers"].update(
                 {"run-2": self._run(run_id="run-2", status="failed", started_at=self._ago(5), queue_event_id="evt-2")}
+            ),
+            ("owner run of the same second", "newer_owner_run"): lambda state, run: state["workers"].update(
+                {"run-2": self._run(run_id="run-2", status="failed", started_at=run["started_at"].replace("Z", "+00:00"))}
+            ),
+            ("newer owner run in another zone", "newer_owner_run"): lambda state, run: (
+                run.update(started_at="2026-12-27T01:00:00Z"),
+                state["workers"].update({"run-2": self._run(run_id="run-2", status="failed", started_at="2026-12-26T20:00:00-08:00")}),
+            ),
+            ("owner run without a start", "newer_owner_run"): lambda state, run: state["workers"].update(
+                {"run-2": self._run(run_id="run-2", status="failed", started_at=None)}
+            ),
+            ("own start not recorded", "newer_owner_run"): lambda state, run: (
+                run.pop("started_at"),
+                state["workers"].update({"run-2": self._run(run_id="run-2", status="failed", started_at=self._ago(9000))}),
             ),
             ("owner process alive", "writer_alive"): lambda state, run: run.update(child_pid=os.getpid()),
             ("approval pending", "pending_approval"): lambda state, run: self._approvals([{"approval_id": "ap-1", "worker_run_id": "run-1"}]),
@@ -1792,6 +1899,7 @@ class OwnerReviewHandoffReturnTests(unittest.TestCase):
             ("human gate", "held_for_human"): lambda state, run: self._write_board(task_class="human_gate"),
             ("approved", None): lambda state, run: self._write_board(status="review_approved", approved_head=self.head),
             ("approval recorded", "review_already_decided"): lambda state, run: self._write_board(approved_head=self.head),
+            ("pre-review recorded", "review_already_decided"): lambda state, run: self._write_board(pre_review=self._pre_review()),
             ("event moved", "queue_event_moved"): lambda state, run: state["queue"]["events"]["evt-1"].update(run_id="run-9", lease_owner="run-9"),
             ("seal of another head", "seal_mismatch:head_changed"): lambda state, run: self._block(state).update(head_sha=self.base),
             ("seal of other bytes", "seal_mismatch:dirt_changed"): lambda state, run: self._block(state).update(dirt_fingerprint="0" * 64),
@@ -1816,6 +1924,21 @@ class OwnerReviewHandoffReturnTests(unittest.TestCase):
                 self._assert_kept_in_review(state, board, try_lease=False)
         self.assertFalse(self._reviewer_lease(copy.deepcopy(sealed))[0])
 
+    def _pre_review(self) -> dict:
+        import ai_status
+
+        note = {"binding": ai_status.pre_review_binding(self.task), "message": "findings", "at": self._ago(0)}
+        self.assertTrue(ai_status.current_pre_review({**self.task, "pre_review": note}))
+        return note
+
+    def test_an_older_owner_run_does_not_hold_the_newest_one(self) -> None:
+        state, run = self._superseded_by_an_older_poll()
+        run["started_at"] = "2026-12-27T01:00:00Z"
+        # Later as text, earlier as a time.
+        state["workers"]["run-0"] = self._run(run_id="run-0", status="failed", started_at="2026-12-27T08:00:00+08:00")
+        supervisor.poll_workers(self.config, state)
+        self._assert_returned_once(state)
+
     def _block(self, state: dict) -> dict:
         return state["worker_worktrees"]["handoff_blocks"][self.TASK_ID]
 
@@ -1823,11 +1946,11 @@ class OwnerReviewHandoffReturnTests(unittest.TestCase):
         state, run = self._superseded_by_an_older_poll()
         (self.tree / "new_case.py").write_text("someone else\n", encoding="utf-8")
         board = self.board.read_text(encoding="utf-8")
-        supervisor.poll_workers(self.config, state)
+        self.assertTrue(supervisor.poll_workers(self.config, state), "a new refusal is on the run and must be saved")
         self.assertEqual(self.board.read_text(encoding="utf-8"), board)
         self.assertEqual(run["handoff_return_refusal"], "seal_mismatch:dirt_changed")
         # The reason is reported when it first holds, not on every poll.
-        supervisor.poll_workers(self.config, state)
+        self.assertFalse(supervisor.poll_workers(self.config, state))
         self.assertEqual(len(self._activity("worker_handoff_return_refused")), 1)
         self.assertFalse(self._reviewer_lease(state)[0])
 
@@ -1842,6 +1965,56 @@ class OwnerReviewHandoffReturnTests(unittest.TestCase):
         self._approvals([])
         supervisor.poll_workers(self.config, state)
         self._assert_returned_once(state)
+
+    def test_a_clean_checkout_refused_for_its_head_is_retried_when_the_cause_ends(self) -> None:
+        """Nothing dirty to preserve, so only the recorded seal can bring the run back."""
+        self.addCleanup(_git, self.tree, "reset", "--quiet", "--hard", self.head)
+        (self.tree / "work.py").write_text(self.UNSUBMITTED, encoding="utf-8")
+        self._commit(self.tree, "committed but never submitted")
+        later = _git(self.tree, "rev-parse", "HEAD")
+        reviewer = {"run_id": "run-2", "task_id": self.TASK_ID, "agent_id": "codex", "provider": "codex", "pid": None}
+        causes = {
+            "pending_approval": (
+                lambda state: self._approvals([{"approval_id": "ap-1", "worker_run_id": "run-0", "task_id": self.TASK_ID}]),
+                lambda state: self._approvals([]),
+            ),
+            "another_run_in_flight": (
+                lambda state: state["workers"].update({"run-2": {**reviewer, "status": "waiting_approval"}}),
+                lambda state: state["workers"]["run-2"].update(status="failed"),
+            ),
+        }
+        exits = {"clean exit": {"runner_status": "completed", "exit_code": 0, "runner_signal": None}, "stopped": {}}
+        for (refusal, (begin, end)), (name, fields) in itertools.product(causes.items(), exits.items()):
+            with self.subTest(cause=refusal, exit=name):
+                self.setUp()
+                (self.tree / "work.py").write_text(self.UNSUBMITTED, encoding="utf-8")
+                state = self._state(self._run(**fields))
+                run = state["workers"]["run-1"]
+                begin(state)
+                board = self.board.read_text(encoding="utf-8")
+                supervisor.poll_workers(self.config, state)
+                self.assertEqual(run["handoff_return_refusal"], refusal)
+                self.assertIn(run["status"], {"failed", "superseded"})
+                self.assertEqual(self.board.read_text(encoding="utf-8"), board)
+
+                restarted = json.loads(json.dumps(state))
+                end(restarted)
+                for _ in range(3):
+                    supervisor.poll_workers(self.config, restarted)
+                self.assertEqual(self._card()["status"], "in_progress")
+                self.assertEqual(self._card()["handoff_seal"]["reason"], "review_head_mismatch")
+                self.assertEqual(len(self._activity("worker_handoff_seal_rejected")), 1)
+                self.assertEqual(len(self._activity("worker_handoff_rejected")), 1)
+                self.assertEqual(self._block(restarted)["rejection_count"], 1)
+
+                # A checkout that moved on since is not what was refused.
+                self._write_board()
+                end(state)
+                _git(self.tree, "commit", "--quiet", "--allow-empty", "-m", "someone else")
+                supervisor.poll_workers(self.config, state)
+                self.assertEqual(run["handoff_return_refusal"], "seal_mismatch:seal_changed")
+                self.assertEqual(self.board.read_text(encoding="utf-8"), board)
+                _git(self.tree, "reset", "--quiet", "--hard", later)
 
     # -- unchanged outcomes --------------------------------------------------
 
