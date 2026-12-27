@@ -6,6 +6,7 @@
 - 更新：`ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001-DEV-9`，2026-12-25，作者 Claude，獨立審查 Antigravity2。更新了 Dev 版本（第 1 節、4.2），並以部署時的唯讀計數收據取代人工查詢（第 5 節）。其他盤點結果仍是上述時間的狀態
 - 更新：`ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001-DEV-10`，2026-12-25，作者 Claude，獨立審查 Antigravity2。讀回第一筆 Dev 計數收據（第 5.1 節），據此更新第 1、2、4、5、6、7 節。第 3、8 節與附錄 A 未改
 - 更新：`ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001-DEV-11`，2026-12-25，作者 Claude，獨立審查 Antigravity2。查明 `d4fe5181` 管理員與受邀帳號的來源（4.3），列出待邀請帳號（4.4）與各流程的前置（4.6），改寫下一步（6.1）。程式基準 `124e5caa79e542475021eecfbe4d3975c11ffdd1`；驗收程式與 `585c8443` 相比沒有變動，行號仍適用
+- 更新：`ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001-DEV-13`，2026-12-26，作者 Antigravity2，獨立審查 Claude。接續 DEV-11（`#2156`）與 DEV-12（`#2166`，合併提交 `ffed3e00c2`），對齊 `delivery_toolchain/e2e/live_business_journeys.py`（程式基準 `6141dc09a9`）的六組共 17 個角色位置（`3+3+3+4+2+2`）、兩個外租戶位置（`operations.foreign_reader`、`governance.foreign_exporter`）、9 個待邀請帳號名單、外租戶本人拒絕前後讀回、scope v2 與 receipt v3 及現行行號（第 1、2、4.4、4.6、5.1、6.1、7 節）。參考 Dev 部署 run `52002455963`（workflow 觸發版本 `headSha`：`6141dc09a9b758f7840e0c635aa567a7a59ed7d6`；實際部署版本 `candidate_sha`/`release_sha`：`d31407a43f850d7cafad86b2691bf27f53d34bf8`）的唯讀 GitHub Actions 產物（manifest 與 `deployment/cloud-run-jobs/acceptance-prerequisite-counts.json`，`2026-12-26T20:48:58Z`，`counted`：`1/6`、`1/5`、`0/0`，未連線 Dev 執行環境；S15）。保留歷史時間性、DEV-11 原 16 位置紀錄、`#1891`、既有簽署、產品程式與帳號；離線交付不代表六組驗收通過。
 - 性質：**SIMULATED**。這是前置盤點與離線重現，不是驗收收據。六組流程都沒有執行，本文不代表任何一組通過。
 
 ## 1. 結論
@@ -14,15 +15,15 @@
 
 | 前置 | 狀態 | 說明 |
 | --- | --- | --- |
-| Dev release 含 `585c8443` | **齊備** | Dev 已部署 `11744e76`，包含 `585c8443`；API 與 Web 自行回報的 manifest digest 仍未讀回（4.2） |
+| Dev release 含 `585c8443` | **齊備** | Dev 已部署 `11744e76`，包含 `585c8443`；後續 Dev 部署 run `52002455963`（2026-12-26，workflow 觸發版本 `headSha` 為 `6141dc09a9b758f7840e0c635aa567a7a59ed7d6`）實際部署版本為 `d31407a43f850d7cafad86b2691bf27f53d34bf8`，已包含 `#2166`（`ffed3e00c2`）；API 與 Web 自行回報的 `release-identity`（SHA、profile、manifest digest）仍**未知**（未登入 Dev 讀回，4.2） |
 | `e34f2117` 有啟用中的 `platform_admin` | **齊備** | 計數 6；13:05Z 部署後檢查也實際登入並讀回 |
 | `d4fe5181` 有啟用中的 `platform_admin` | **齊備** | 計數 1，來源已查明（4.3）。目前由誰保管、可否用於本驗收仍**未知** |
-| 六組流程的虛構帳號 | **缺少** | `d4fe5181` 只有 1 個受邀帳號（`operations_manager`），而且是每日排程在用的帳號；`e34f2117` 沒有可用的匯出帳號（4.4） |
+| 六組流程的虛構帳號 | **缺少** | `d4fe5181` 只有 1 個受邀帳號（`operations_manager`），而且是每日排程在用的帳號；`e34f2117` 缺少可用的外租戶匯出帳號（`governance.foreign_exporter`）與外租戶營運讀取帳號（`operations.foreign_reader`）（4.4） |
 | expansion、intake 主要角色的權限 | **缺少** | 只給驗收程式要求的角色會被產品權限擋下（403），邀請時要多給一個角色（4.4） |
 | 兩租戶各一筆已完成的 SiteScore 決策 | **缺少** | 兩租戶都是 0；SiteScore 模型仍停用，且沒有任務負責解除（4.5） |
 | AdLift、NetPlan 模型版本 | **未知** | 部署的程式碼版本相符，但沒有讀到 Dev 的實際執行結果 |
 
-計數來自 run `51778484049` 的收據，`recorded_at` 為 2026-12-25T12:56:55Z。這裡的 0 都是成功讀到且沒有資料，不是 `unknown`。
+計數來自 run `51778484049` 的收據，`recorded_at` 為 2026-12-25T12:56:55Z。這裡的 0 都是成功讀到且沒有資料，不是 `unknown`。後續參考 run `52002455963`（workflow 觸發版本 `headSha`：`6141dc09a9b758f7840e0c635aa567a7a59ed7d6`；實際部署版本 `candidate_sha`/`release_sha`：`d31407a43f850d7cafad86b2691bf27f53d34bf8`，`recorded_at` 為 `2026-12-26T20:48:58Z`，`status: counted`）：兩租戶（`d4fe5181`/`e34f2117`）依序仍為 `active_platform_admins` `1/6`、`active_invited_accounts` `1/5`、`completed_sitescore_decisions` `0/0`（5.1、S15）。
 
 **下一步：請負責人回答第 6.1 節的一個問題。** 管理員帳號的來源已查明，但沒有紀錄說明目前由誰保管，也沒有紀錄明確授權用它發出本驗收的邀請。契約 §7.2 不需要修改，第 6.2 節的方案不採用。
 
@@ -30,16 +31,16 @@ SiteScore 決策只擋 governance。其他五組不依賴它，帳號與紀錄 I
 
 ## 2. 兩個管理員環境變數各屬哪個租戶
 
-以下行號皆為 `delivery_toolchain/e2e/live_business_journeys.py` 在基準 SHA 的內容。
+以下行號皆為 `delivery_toolchain/e2e/live_business_journeys.py` 在基準 SHA `6141dc09a9`（含 `#2166`）的內容。
 
 | 變數 | 必須屬於 | 依據 |
 | --- | --- | --- |
-| `ODP_DEV_ADMIN_USERNAME` | `d4fe5181-da2c-5438-bd12-230036ea6f59` | 變數定義 186；非 foreign 時預期租戶是 `scope.tenant_id`（6866），登入後的租戶必須相等（6902）；SIMULATED 的 `scope.tenant_id` 只能是 `SIMULATED_TENANT_ID`（183、12247） |
-| `ODP_DEV_FOREIGN_ADMIN_USERNAME` | scope 的 `foreign_tenant_id` | 變數定義 189；預期租戶 6866；必須是不同於主租戶的 UUID（5978）。程式沒有寫死是哪一個，沿用既有紀錄時就是 `e34f2117-de4b-478c-82fd-13c4ef428d42` |
+| `ODP_DEV_ADMIN_USERNAME` | `d4fe5181-da2c-5438-bd12-230036ea6f59` | 變數定義 191；非 foreign 時預期租戶是 `scope.tenant_id`（7017），登入後的 principal 租戶必須相等（7053）；SIMULATED 的 `scope.tenant_id` 只能是 `SIMULATED_TENANT_ID`（188、12457） |
+| `ODP_DEV_FOREIGN_ADMIN_USERNAME` | scope 的 `foreign_tenant_id` | 變數定義 194；預期租戶 7017；必須是不同於主租戶的 UUID（6121）。只用於讀回 `FOREIGN_ACTOR_SLOTS`（524、7144、12051）——即 `operations.foreign_reader` 與 `governance.foreign_exporter`——的身分與邀請稽核，絕不讀取主租戶資料。程式沒有寫死是哪一個租戶，沿用既有紀錄時就是 `e34f2117-de4b-478c-82fd-13c4ef428d42` |
 
-兩者都必須具有 `platform_admin`（6904），而且不能是流程中的任何業務帳號（6905）。
+兩者都必須具有 `platform_admin`（7055），而且不能是流程中的任何業務帳號（7056）。
 
-**同名變數有衝突。** 部署流程也使用 `ODP_DEV_ADMIN_USERNAME`（`.github/workflows/deploy-dev.yml:2345`），而現行部署收據顯示它綁定的是 `e34f2117` 的管理員。直接沿用會在 6902 的租戶檢查被擋下。實跑時應只在該次執行的環境內把它設為 `d4fe5181` 的管理員，不要更改 GitHub 上供部署使用的設定。
+**同名變數有衝突。** 部署流程也使用 `ODP_DEV_ADMIN_USERNAME`（`.github/workflows/deploy-dev.yml:2345`），而現行部署收據顯示它綁定的是 `e34f2117` 的管理員。直接沿用會在 7053 的租戶檢查被擋下。實跑時應只在該次執行的環境內把它設為 `d4fe5181` 的管理員，不要更改 GitHub 上供部署使用的設定。
 
 任務提到的兩份 2026-10 文件只當線索。上述 `e34f2117` 的現況來自部署收據；2026-12-25 的部署（S9）綁定的仍是同一租戶。
 
@@ -100,6 +101,7 @@ Dev 現有的 `d4fe5181` 管理員不是這項結論的反例：它是在 `e34f2
 | S12 | 唯讀診斷 run `48300409813`、`48322890446`（`seed-dev-forecast-train`，動作 `diagnose`）的帳號清單 | 2026-12-09T12:24Z、14:30Z |
 | S13 | 每日排程 run `44442915042`、`51707806296`（`seed-dev-orders-daily`）的工作記錄 | 2026-11-19T02:16Z、2026-12-25T02:18Z |
 | S14 | GitHub `dev` 環境的 secret 名稱與更新時間，沒有讀取內容 | 2026-12-25 |
+| S15 | GitHub Actions run `52002455963`（`Deploy Dev`，`workflow_dispatch` on `dev`，workflow 觸發版本 `headSha` 為 `6141dc09a9b758f7840e0c635aa567a7a59ed7d6`，實際部署版本 `candidate_sha`/`release_sha` 為 `d31407a43f850d7cafad86b2691bf27f53d34bf8`）的 `deployed-release-manifest-dev`（`sha256:d9a86b3e0c87edbc645c2f65d7b67ab331508456e8d4fd07627901aaae511154`）、`runtime-release-dev-validation`（`sha256:dc6541b4aaffb6d570c20146d33863e5fc410146f655a4708aff5dc9f5701697`）與 `release-phase-receipt-dev-auto`（`sha256:8781483ef1b1ce4dbf05c7797415d4d94503999283058e85e55957e3bb24d65e`） | 2026-12-26T20:13Z 至 20:58Z |
 | S7 | 歷史收據：PR #1891 固定提交 `65db5e74` 的 `sim-six-journeys-receipt.json` | 2026-12-09 |
 
 查詢方式：`gh run download 51671565672 -n <artifact>`、`gh run view <run> --log`、`gh run list --workflow deploy-dev.yml`、`git show`、`curl`。S1 至 S3、S8 與 S9 是部署自行產生的紀錄，不是本卡登入 Dev 取得；之後若有變動，這些資料不會反映。S6、S7 只能說明當時的情況。
@@ -162,24 +164,37 @@ Dev 現有的 `d4fe5181` 管理員不是這項結論的反例：它是在 `e34f2
 
 ### 4.4 虛構帳號
 
-除 governance 的 `foreign_exporter` 屬於另一租戶外，其餘都必須在 `d4fe5181`，並有正式邀請與本人接受的稽核紀錄。同一流程內的帳號不可重複。
+六組流程現行共有 **`3+3+3+4+2+2 = 17` 個角色位置**（`JOURNEYS_BY_ID`；主租戶 `d4fe5181` 共 15 個，外租戶 `FOREIGN_ACTOR_SLOTS`〔524〕共 2 個：`operations.foreign_reader` 與 `governance.foreign_exporter`）。
 
-| 流程 | 位置與所需角色（程式行號） | 狀態 |
+- 兩個外租戶角色位置都必須屬於 `foreign_tenant_id`（沿用既有紀錄時為 `e34f2117`），由**該外租戶自己的管理員**發出邀請並管理，本人接受；SIMULATED 期間僅能透過 `ODP_DEV_FOREIGN_ADMIN_USERNAME` 讀回其身分與邀請稽核。
+- 其餘 15 個位置都必須在 `d4fe5181`，並有正式邀請與本人接受的稽核紀錄。同一流程內的帳號不可重複（6145）。
+
+| 流程（位置數） | 位置與所需角色（程式行號） | 狀態 |
 | --- | --- | --- |
-| operations | primary：`operations_manager`；denied：`regional_supervisor`／`franchisee`／`pricing_manager`（970） | primary **角色相符**；denied **缺少** |
-| growth | primary：`pricing_manager`；marketer：`marketing_manager`；denied：`marketing_manager`／`operations_manager`（1032） | primary、marketer **缺少**；denied **角色相符** |
-| expansion | primary、approver：兩位不同的 `executive`；denied：`marketing_manager`／`pricing_manager`（1161） | **缺少** |
-| governance | primary：`operations_manager`／`executive`；exporter：`auditor`／`compliance_officer`；denied：`expansion_user`／`marketing_manager`（1394） | primary **角色相符**；exporter、denied **缺少** |
-| governance | foreign_exporter：另一租戶的 `auditor`／`compliance_officer`（1397） | **缺少** |
-| franchise | primary：`franchisee`；denied：`operations_manager`（1552） | primary **缺少**；denied **角色相符** |
-| intake | primary：`site_reviewer`；denied：`pricing_manager`／`franchisee`（1619） | **缺少** |
+| operations（3） | `primary`：`operations_manager`；`denied`：`regional_supervisor`／`franchisee`／`pricing_manager`（980-987；注意 `SIMULATED_BUSINESS_ROLES` 不含 `regional_supervisor`，SIMULATED 改用 `pricing_manager` 或 `franchisee`） | `primary` **角色相符**；`denied` **缺少** |
+| operations（外租戶） | `foreign_reader`：外租戶的 `operations_manager`（985；拒絕前後須以本人讀回同一 `foreign_records.issue_id`，`read_foreign_issue` 1028／`_probe_cross_tenant_issue` 9016；若有限定 `store_ids` 必屬該外租戶且含 `foreign_records.store_id`、不得含主租戶 `store_id`，6963） | **缺少** |
+| growth（3） | `primary`：`pricing_manager`；`marketer`：`marketing_manager`；`denied`：`marketing_manager`／`operations_manager`（1054-1062） | `primary`、`marketer` **缺少**；`denied` **角色相符** |
+| expansion（3） | `primary`、`approver`：兩位不同的 `executive`；`denied`：`marketing_manager`／`pricing_manager`（1183-1191） | **缺少** |
+| governance（4） | `primary`：`operations_manager`／`executive`；`exporter`：`auditor`／`compliance_officer`；`denied`：`expansion_user`／`marketing_manager`（1416-1425） | `primary` **角色相符**；`exporter`、`denied` **缺少** |
+| governance（外租戶） | `foreign_exporter`：外租戶的 `auditor`／`compliance_officer`（1422） | **缺少** |
+| franchise（2） | `primary`：`franchisee`；`denied`：`operations_manager`（1574-1581） | `primary` **缺少**；`denied` **角色相符** |
+| intake（2） | `primary`：`site_reviewer`；`denied`：`pricing_manager`／`franchisee`（1641-1648） | **缺少** |
 
-狀態依據是計數收據的 `active_invited_accounts`（S9）：
+狀態依據是計數收據的 `active_invited_accounts`（S9；S15 run `52002455963` 的總數與 `by_role` 相同：`d4fe5181` 為 `operations_manager` 1、`e34f2117` 為 `platform_admin` 5，詳見 5.1）：
 
-- `d4fe5181`：1 個，角色為 `operations_manager`。「角色相符」都是指這個帳號；它的門市範圍沒有核對，不等於可用。
-- `e34f2117`：5 個，角色都只有 `platform_admin`。流程帳號不得具有 `platform_admin`，所以都不能擔任 `foreign_exporter`。
+- `d4fe5181`：1 個，角色為 `operations_manager`（S9）。「角色相符」都是指這個帳號；它的門市範圍沒有核對，不等於可用。
+- `e34f2117`：5 個，角色都只有 `platform_admin`（S9）。流程帳號不得具有 `platform_admin`（6851），所以都不能擔任 `foreign_exporter` 或 `foreign_reader`。
 
-**待邀請的 8 個帳號（SIMULATED）。** 不同流程可以共用帳號，同一流程內不可重複（6004）。
+**位置與實際帳號的區別，以及為何由 8 個增為 9 個待邀請帳號。**
+
+- **17 個角色位置**（`3+3+3+4+2+2`）不等於 17 個實際帳號。跨流程可以共用帳號，同一流程內不可重複（6145）。共用後實際需要 **10 個業務帳號**：主租戶 7 個新邀請＋主租戶 1 個 `operations_manager`（既有的 `dev-forecast-bot` 或另邀 `sim-acc-opsmgr-01`）＋外租戶 **2 個**新邀請。
+- **依既有共用規則，必須增加第 9 個待邀請帳號（外租戶 `operations_manager`），無法維持原 8 個：**
+  1. `operations.foreign_reader` 必須屬於 `foreign_tenant_id`，不能共用主租戶 `d4fe5181` 的 `operations_manager`。
+  2. `governance.foreign_exporter` 禁止同時具有 `operations_manager`／`executive`（`_slot_business_role_requirements`，6822）；`operations.foreign_reader` 禁止具有稽核角色（`_slot_audit_roles`，6837 只放行 governance 兩個匯出位置），因此兩個外租戶位置**不可共用同一個帳號**。
+  3. `e34f2117` 現有 5 個受邀帳號都只有 `platform_admin`，全數禁止擔任業務位置（6851）。
+  4. 故必須由該外租戶的管理員額外邀請第 9 個帳號（建議 `sim-acc-foreign-ops-01`）。
+
+**待邀請的 9 個帳號（SIMULATED；主租戶 7 個＋外租戶 2 個）。** 不同流程可以共用帳號，同一流程內不可重複（6145）。
 
 | 使用者名稱（建議） | 租戶 | 角色 | 範圍 | 權限等級 | 用在 |
 | --- | --- | --- | --- | --- | --- |
@@ -190,24 +205,28 @@ Dev 現有的 `d4fe5181` 管理員不是這項結論的反例：它是在 `e34f2
 | `sim-acc-franchisee-01` | `d4fe5181` | `franchisee` | `store_ids` 只含 `43c5bb03-30ac-5d75-8e5d-25144f1c06e8`（註 2） | `CONFIDENTIAL` | franchise primary |
 | `sim-acc-reviewer-01` | `d4fe5181` | `site_reviewer`＋`expansion_user`（註 1） | 全租戶 | `CONFIDENTIAL` | intake primary |
 | `sim-acc-exporter-01` | `d4fe5181` | `auditor`＋`site_reviewer` | 全租戶 | `HIGHLY_RESTRICTED` | governance exporter |
-| `sim-acc-foreign-exporter-01` | `e34f2117` | `auditor`＋`site_reviewer` | 全租戶 | `HIGHLY_RESTRICTED` | governance foreign_exporter |
+| `sim-acc-foreign-exporter-01` | `e34f2117`（外租戶管理） | `auditor`＋`site_reviewer` | 全租戶 | `HIGHLY_RESTRICTED` | governance foreign_exporter |
+| `sim-acc-foreign-ops-01` | `e34f2117`（外租戶管理） | `operations_manager` | 全租戶（或 `store_ids` 僅含該外租戶 issue 所屬 `store_id`，且不得含主租戶 `store_id`） | `CONFIDENTIAL` | operations foreign_reader |
 
 「全租戶」是指品牌、區域、門市、分派區域、熱區、模組六個欄位都留空。`CONFIDENTIAL` 是邀請的預設值；匯出帳號若沒有明確填 `HIGHLY_RESTRICTED` 就會不足。匯出帳號的 `auditor` 可改為 `compliance_officer`。
 
-- **註 1：只給單一角色會被擋下。** expansion primary 要讀取並更新 `listing`（1204、1211），`executive` 兩者都沒有；intake primary 要更新 `listing`（1664），`site_reviewer` 只能讀取與建立。在驗收程式允許的角色中，只有 `expansion_user` 補得上，加上後也符合它的角色規則。這比原卡列的角色多一個，需負責人一併同意；另一個做法是修改產品權限，不在本卡範圍。
+- **註 1：只給單一角色會被擋下。** expansion primary 要讀取並更新 `listing`（`read_rebalance_projection` 1219、`solve` 1236），`executive` 兩者都沒有；intake primary 要更新 `listing`（`decide` 1689），`site_reviewer` 只能讀取與建立。在驗收程式允許的角色中，只有 `expansion_user` 補得上，加上後也符合它的角色規則。這比原卡列的角色多一個，需負責人一併同意；另一個做法是修改產品權限，不在本卡範圍。
 - **註 2：** 這是 2026-12-09 的門市（S6、S12），邀請前要確認仍存在。它必須與 franchise 的 `records.store_id` 相同。
 - **角色與範圍必須一次給對。** 接受後再改角色或狀態，驗收就會判定不合格（`shared/identity/invitation_provenance.py:528`）。
 
-離線核對：以上述角色呼叫驗收程式的 `_slot_business_roles_authorized`，六組共 16 個位置全部通過；再對照 `shared/auth/rbac.py`，各步驟宣告的權限也都具備。這只檢查角色與權限，沒有連線 Dev。
+歷史紀錄（DEV-11，2026-12-25，`#2166` 合併前，共 16 位置）：當時以上述 8 個待邀請帳號搭配主租戶 `operations_manager` 呼叫驗收程式的 `_slot_business_roles_authorized`，六組共 16 個位置全部通過；再對照 `shared/auth/rbac.py`，各步驟宣告的權限也都具備。該紀錄只檢查當時的角色與權限，未含 `#2166` 新增的 `operations.foreign_reader`，亦沒有連線 Dev。
+
+現行核對（DEV-13，2026-12-26，含 `#2166`，共 17 位置）：以上述 **9 個待邀請帳號**搭配主租戶 `operations_manager`（共 10 個業務帳號）呼叫 `_slot_business_roles_authorized`（6844）、`_slot_audit_roles`（6837）、`_slot_store_requirements`（6958）、`SIMULATED_BUSINESS_ROLES` 與 `shared/auth/rbac.py`，六組 **`3+3+3+4+2+2 = 17` 個位置**全部通過，並已在 `tests/e2e/test_live_journey_evidence_coverage.py` 加入離線回歸（含 8 帳號合併衝突阻擋與 `foreign_reader` 門市範圍核對）。這只檢查隔離規則與離線替身，沒有連線 Dev。
 
 | 驗收程式的檢查 | 行號 | 對名單的影響 |
 | --- | --- | --- |
-| 每個位置至少具有指定角色之一，且不得有 `platform_admin` | 6703 | 所以 4.3 的管理員不能兼任流程帳號 |
-| governance 各位置互斥 | 6677 | 匯出帳號不得有 `operations_manager`／`executive`；primary 不得有稽核角色；denied 兩者都不得有 |
-| 稽核角色只准用於兩個匯出位置 | 6696 | `auditor` 不得加給其他帳號 |
-| 門市範圍 | 6814 | franchisee 必須明確限定門市；其他帳號留空即可 |
-| 登入者、租戶、角色與 scope 一致，且不能讀使用者管理 | 7336 | 帳號須先完成首次改密碼，否則回 403 |
-| 邀請與接受紀錄完整 | 6973 起 | 必須由同租戶管理員發出、本人接受 |
+| 每個位置至少具有指定角色之一，且不得有 `platform_admin` | 6844 | 所以 4.3 的管理員與 `e34f2117` 既有的 5 個 `platform_admin` 都不能兼任流程帳號 |
+| governance 各位置互斥 | 6818-6835 | 匯出帳號不得有 `operations_manager`／`executive`；primary 不得有稽核角色；denied 兩者都不得有 |
+| 稽核角色只准用於兩個匯出位置 | 6837 | `auditor`／`compliance_officer` 不得加給其他帳號，故 `foreign_reader` 與 `foreign_exporter` 不能共用 |
+| 同一流程內帳號不得重複 | 6145 | 跨流程可共用，但單一流程各位置必須為不同帳號 |
+| 門市範圍 | 6958（`foreign_reader`：6963） | franchisee 必須明確限定主租戶門市；`foreign_reader` 若有限定門市，必屬外租戶且含 `foreign_records.store_id`、不得含主租戶 `store_id`；其餘帳號留空即可 |
+| 登入者、租戶、角色與 scope 一致，且不能讀使用者管理 | 7504-7539 | 帳號須先完成首次改密碼，否則回 403 |
+| 邀請與接受紀錄完整 | 7124 起 | 必須由同租戶管理員發出、本人接受；外租戶兩個位置由 `ODP_DEV_FOREIGN_ADMIN_*` 讀回 |
 
 依情況還可能需要：
 
@@ -246,24 +265,26 @@ S7 記錄 2026-12-09 的 AdLift 工作成功但報告回 404，NetPlan 求解回
 
 ### 4.6 各流程是否依賴 SiteScore 決策、執行順序與仍缺的紀錄 ID
 
-只有 governance 需要已完成的 SiteScore 決策。它需要兩筆，主租戶與另一租戶各一；缺少時整組在開始前就停止（6010、6018、12252），不能只跑其中的核准部分。
+只有 governance 需要已完成的 SiteScore 決策。它需要兩筆，主租戶與另一租戶各一；缺少時整組在開始前就停止（6153、6161、12460），不能只跑其中的核准部分。
 
 | 順序 | 流程 | 依賴 SiteScore 決策 | 必要紀錄（行號） | 仍缺的紀錄 ID 與其他前置 |
 | --- | --- | --- | --- | --- |
-| 1 | franchise | 否 | `store_id`（1557-1558） | 主租戶門市已知（4.4 註 2，需重新確認）；缺另一租戶的 `store_id` |
-| 2 | operations | 否 | `issue_id`（975-976） | 兩租戶的 `issue_id` |
-| 3 | growth | 否 | `plan_id`、`campaign_id`（1038-1039） | 兩租戶的 `plan_id`、主租戶的 `campaign_id`。若動作選 `approve`，計畫建立者不可是核准者（4523），須由另一位定價人員建立 |
-| 4 | intake | 否 | `intake_id`（1624-1625） | 兩租戶的 `intake_id`；`expansion_user` 角色與留存政策（4.4） |
-| 5 | expansion | 否 | `scenario_id`、`rebalance_store_id`、`modelled_class`、`unmodelled_class`（1167-1173） | 以上全部，加上另一租戶的 `scenario_id`；門市須為 `avmready`（1197）；`expansion_user` 角色；具名核准的 `approval_ref`（1181） |
-| 6 | governance | **是** | `approval_id`、`evidence_decision_id`（1402-1403，匯出時使用於 1507） | 兩租戶的 `approval_id` 與 `evidence_decision_id`；`approval_id` 須為待核准（1536）；具名核准的 `approval_ref`（1420） |
+| 1 | franchise | 否 | `store_id`（1582-1583） | 主租戶門市已知（4.4 註 2，需重新確認）；缺另一租戶的 `store_id` |
+| 2 | operations | 否 | `issue_id`（989-990） | 兩租戶的 `issue_id`（外租戶 `foreign_records.issue_id` 須真實存在）；外租戶經正式邀請的 `operations_manager`（`foreign_reader`）；SIMULATED 所需的 `ODP_DEV_FOREIGN_ADMIN_*` 帳密；若限定 `foreign_records.store_id` 且 `foreign_reader` 限定門市，`store_ids` 必屬外租戶且含該門市、不得含主租戶門市 |
+| 3 | growth | 否 | `plan_id`、`campaign_id`（1063-1064） | 兩租戶的 `plan_id`、主租戶的 `campaign_id`。若動作選 `approve`，計畫建立者不可是核准者（4745），須由另一位定價人員建立 |
+| 4 | intake | 否 | `intake_id`（1649-1650） | 兩租戶的 `intake_id`；`expansion_user` 角色與留存政策（4.4） |
+| 5 | expansion | 否 | `scenario_id`、`rebalance_store_id`、`modelled_class`、`unmodelled_class`（1192-1198） | 以上全部，加上另一租戶的 `scenario_id`；門市須為 `avmready`（1222）；`expansion_user` 角色；具名核准的 `approval_ref`（1206） |
+| 6 | governance | **是** | `approval_id`、`evidence_decision_id`（1427-1428，匯出時使用於 1532） | 兩租戶的 `approval_id` 與 `evidence_decision_id`；`approval_id` 須為待核准（1562）；具名核准的 `approval_ref`（1445） |
 
-順序依缺少的前置由少到多排列。可以用 `--journey` 逐組執行（15000），但六組都完成才算整體通過（12280）。
+順序依缺少的前置由少到多排列。可以用 `--journey` 逐組執行（15223），但六組都完成才算整體通過（12488）。
 
-關於紀錄 ID：
+**schema 版本：** scope 授權檔為 **`schema_version: 2`**（`odp.live-business-journey-scope`，`SCOPE_SCHEMA_VERSION = 2`，140）；封存收據為 **`schema_version: 3`**（`odp.live-business-journeys`，`RECEIPT_SCHEMA_VERSION = 3`，135，綁定 `evidence_class` 與 `runner` 身分；舊版 v1/v2 收據皆會被拒絕）。
+
+關於紀錄 ID 與跨租戶隔離驗證（更正）：
 
 - 2026-12-09 的 Dev 有可供尋找的資料：`d4fe5181` 有 15 間門市、3 個 NetPlan 情境、5 個 AdLift 活動設定、12 筆物件（S12）。這些是當時的數量，沒有取得可用的 ID；S7 的 issue 已處理過，也不能當成現在可用。
-- **`e34f2117` 可能沒有對應紀錄。** 2026-12-09 的 `core.stores` 沒有它的門市（S12）。跨租戶測試只看是否被拒絕（8837），不會證明該紀錄真的存在，因此 ID 要由該租戶自己的讀取結果佐證。
-- 除 governance 外，`foreign_tenant_id` 只要求是不同的租戶（5978），不一定要用 `e34f2117`。
+- **`e34f2117` 可能沒有對應紀錄。** 2026-12-09 的 `core.stores` 沒有它的門市（S12）。**更正（`#2166`）：** 現行 `operations` 已**不再**只憑拒絕碼判定跨租戶隔離通過（`_probe_cross_tenant_issue`，9016）。主租戶取得無內容的 403/404 拒絕（`CROSS_TENANT_ISSUE_REFUSALS`，177）**前後**，都必須由外租戶本人的 `operations_manager`（`foreign_reader`）成功讀回同一筆 `foreign_records.issue_id`（`read_foreign_issue` 1028 與 `foreign-owner-reread` 9021），核對 `issue.id`、`issue.tenantId` 與一致的 `issue.storeId`；不存在的 issue 會阻擋或失敗。其餘流程的通用 `probe_cross_tenant`（9003）仍驗證 403/404/422 拒絕（`governance` 另由 `foreign_exporter` 驗證外租戶匯出隔離），但外租戶 ID 仍應由該租戶自己的讀取結果佐證。
+- **`operations` 與 `governance`**（具 `FOREIGN_ACTOR_SLOTS` 的兩組）都需要真實外租戶、真實紀錄、該租戶管理員正式邀請的外租戶帳號，以及 `ODP_DEV_FOREIGN_ADMIN_*` 帳密；其餘四組的 `foreign_tenant_id` 只要求是不同的租戶 UUID（6121），不一定要用 `e34f2117`。
 - S7 用作「另一租戶」的門市 `dd3f0382-bb6c-595d-991c-7472ee5290a6` 其實屬於 `d4fe5181`（S12），不能沿用。
 
 ## 5. 計數收據與仍缺少的存取
@@ -294,7 +315,28 @@ S7 記錄 2026-12-09 的 AdLift 工作成功但報告回 404，NetPlan 求解回
 - 重算的 manifest digest 相同（4.2）。
 - 產物內有收據，所以不需要改查工作記錄。仍以下方第 1 項的指令對照，該 run 只有一筆收據，內容相同。
 
-數字是 12:56:55Z 的狀態，之後的變動不會反映。以下說明收據的格式與判讀方式。
+數字是 12:56:55Z 的狀態，之後的變動不會反映。
+
+**最新參考計數（DEV-13 唯讀讀回 GitHub Actions 產物 S15，未連線 Dev）**
+
+以下由 GitHub Actions run `52002455963` 的中繼資料與非機密產物唯讀核對，明確區分 workflow 觸發版本（`headSha`）與實際部署版本（`candidate_sha` / `release_sha`）：
+
+| 項目 | 值 |
+| --- | --- |
+| Run | `52002455963`（`Deploy Dev`，`workflow_dispatch` on `dev`，結果成功，2026-12-26T20:13:26Z 至 20:58:38Z） |
+| Workflow 觸發版本（`headSha`） | `6141dc09a9b758f7840e0c635aa567a7a59ed7d6`（PR #2185 合併提交） |
+| 實際部署版本（`candidate_sha` / `release_sha`） | `d31407a43f850d7cafad86b2691bf27f53d34bf8`（`release_id: odp-d31407a43f85`；`RELEASE_MANIFEST.json`、`release-phase-receipt.json` 與計數收據一致，已含 `#2166`／`ffed3e00c2`，為 `6141dc09a9` 祖先） |
+| Manifest 產物 | `deployed-release-manifest-dev`（`sha256:d9a86b3e0c87edbc645c2f65d7b67ab331508456e8d4fd07627901aaae511154`），內含 `RELEASE_MANIFEST.json`（`sha256:f02f7950b0bb31f56fe479ef16b2400889c7cdf09288fb56e1dd6ee6f27e4fc0`；`manifest_digest`：`sha256:1648b5dcadc336c463062b56a9b11315145ced14be298f0f094f77f48c56fbdc`，以 `compute_manifest_digest` 重算相符；`release_profile`: `dev-admin`） |
+| 收據所在產物 | `runtime-release-dev-validation`（`sha256:dc6541b4aaffb6d570c20146d33863e5fc410146f655a4708aff5dc9f5701697`） |
+| 收據檔案 | `deployment/cloud-run-jobs/acceptance-prerequisite-counts.json`（`sha256:a850af2423e312cc162cd2e26c4ced8380a00b6c9d65588ad701c0a28703d6d4`；`cloud_run_execution`: `oday-migration-r-d31407a43f85-z682p`） |
+| `recorded_at` | `2026-12-26T20:48:58Z` |
+| `status` | `counted` |
+| `active_platform_admins`（`d4fe5181`/`e34f2117`） | `1` / `6` |
+| `active_invited_accounts`（`d4fe5181`/`e34f2117`） | `1`（`operations_manager` 1） / `5`（`platform_admin` 5） |
+| `completed_sitescore_decisions`（`d4fe5181`/`e34f2117`） | `0` / `0` |
+| API／Web 自行回報的 `release-identity` | **未知**（未登入 Dev 實測讀回） |
+
+以下說明收據的格式與判讀方式。
 
 Dev 部署的 migrate 工作在 migration 成功收據之後，多輸出一行 `receipt_kind` 為 `acceptance_prerequisite_counts` 的收據。只有 `ODP_DEPLOY_ENV` 剛好是 `dev` 才會查詢與輸出。
 
@@ -374,16 +416,32 @@ GROUP BY 1, 2;
 
 答覆之後的順序：
 
-1. 該管理員邀請 `d4fe5181` 的 7 個帳號，`e34f2117` 的管理員邀請 1 個匯出帳號，並依 4.4 決定是否加邀 `operations_manager` 與 `records_manager`。由帳號使用者接受並完成首次改密碼。
+1. `d4fe5181` 管理員邀請主租戶的 7 個帳號，`e34f2117` 的管理員邀請外租戶的 2 個帳號（`governance.foreign_exporter` 與 `operations.foreign_reader`，由外租戶自行管理），並依 4.4 決定是否加邀主租戶 `sim-acc-opsmgr-01` 與 `records_manager`。由各帳號使用者本人接受並完成首次改密碼。
 2. 下一次 Dev 部署後，從新收據的 `active_invited_accounts` 核對數量與角色。
-3. 用有效登入讀回 API 與 Web 兩端的 SHA、profile、digest（4.2），並取得 4.6 仍缺的紀錄 ID。
-4. 設定第 2 節的環境變數後，由原卡依 4.6 的順序安排不依賴 SiteScore 決策的五組。
+3. 用有效登入讀回 API 與 Web 兩端的 SHA、profile、digest（4.2），並取得 4.6 仍缺的紀錄 ID（含外租戶真實存在的 `foreign_records.issue_id`，及若需門市範圍時的 `foreign_records.store_id`）。
+4. 在執行當次環境設定第 2 節的兩組管理員變數（`ODP_DEV_ADMIN_*` 與 `ODP_DEV_FOREIGN_ADMIN_*`）後，由原卡依 4.6 的順序安排不依賴 SiteScore 決策的五組。
 5. 解除 SiteScore 停用後，在兩個租戶各以正式流程完成一筆決策（4.5），再跑 governance。這項準備可與前面各步同時進行。
 
 | 誰可以做 | 項目 |
 | --- | --- |
 | 可自行執行 | Supervisor 為 SiteScore 停用指定負責的卡（4.5）；下一次部署後唯讀讀回新收據 |
 | 須負責人決定或本人操作 | 回答上述問題；發出與接受邀請；登入 Dev；SiteScore 的標記核准與模型放行 |
+
+**母卡交接與未核准清單（DEV-13 接回 `ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001`）**
+
+下列項目尚未核准或尚未完成，DEV-13 離線補件不代替任何一項：
+
+| 狀態 | 項目 | 負責／核准 |
+| --- | --- | --- |
+| 未核准 | `d4fe5181` 管理員 `6b52f8cf` 目前保管人與用於發出邀請／讀回稽核的授權 | 負責人 |
+| 未核准 | `expansion.primary`（`executive`＋`expansion_user`）與 `intake.primary`（`site_reviewer`＋`expansion_user`）加配角色（4.4 註 1） | 負責人 |
+| 未完成 | 正式邀請、本人接受與首次改密碼：主租戶 7 個＋外租戶 2 個（`sim-acc-foreign-exporter-01`、`sim-acc-foreign-ops-01`）＋視需要加邀 `sim-acc-opsmgr-01` 與 `records_manager` | 兩租戶各自管理員與使用者本人 |
+| 未取得 | 外租戶真實 `foreign_records.issue_id`（及若需門市範圍時的 `store_id`）與其餘 4.6 缺少的紀錄 ID | 獲授權人員 |
+| 未讀回 | API 與 Web `/api/v1/platform/release-identity` 登入讀回的 SHA、profile、manifest digest | 獲授權人員 |
+| 未設定 | 執行當次的 `ODP_DEV_ADMIN_*`（`d4fe5181`）與 `ODP_DEV_FOREIGN_ADMIN_*`（外租戶） | 執行者 |
+| 未核准／缺少 | SiteScore 200 筆合格標記核准、解除停用，與兩租戶各一筆已完成決策 | Supervisor 指派＋標記負責單位／負責人 |
+| 未核准 | `expansion` 與 `governance` 具名核准 `approval_ref` | 具名業務核准人 |
+| 未執行 | 六組 SIMULATED 實跑（產出 receipt v3）、獨立收據審查與具名業務簽收 | 母卡／獨立審查者／負責人 |
 
 ### 6.2 方案：部署期的「租戶首位管理員」模式（目前不採用，僅備查）
 
@@ -412,6 +470,8 @@ GROUP BY 1, 2;
 不採用的做法：直接寫入身分表；把預設檢查改成只看單一租戶；放寬邀請或讀取的跨租戶限制；暫時停用 `e34f2117` 的帳號以繞過檢查；放寬驗收程式的固定租戶。
 
 ## 7. 沒有做的事
+
+DEV-13 只在隔離工作樹對齊三份文件與離線回歸測試，並唯讀檢視 GitHub Actions run `52002455963` 的中繼資料與非機密 manifest／計數產物（S15），以區分 workflow 觸發版本（`headSha`：`6141dc09a9b758f7840e0c635aa567a7a59ed7d6`）與實際部署版本（`candidate_sha`/`release_sha`：`d31407a43f850d7cafad86b2691bf27f53d34bf8`），再執行指定的離線 pytest 驗證。沒有連線或登入 Dev 執行環境、讀取憑證／金鑰／個資／受保護路徑（`tests/sources`、`test_listing_production_asset.py*`）、存取外部來源、發出邀請，也沒有修改 `#1891`、既有簽署、產品程式、帳號、排程或部署。API 與 Web 自行回報的 `release-identity` 仍標示未知；離線交付與測試通過不代表六組驗收通過。
 
 DEV-11 只讀取 GitHub 上的執行清單、工作記錄、PR 與 secret 名稱，以及 git 歷史和看板紀錄，並在本機離線核對角色規則。沒有登入或連線 Dev、使用主機上的個人 gcloud 登入、建立帳號、發出邀請、觸發部署或 workflow、寫入 SiteScore 決策、讀取秘密內容，也沒有修改契約 §7.2 或產品程式。
 
