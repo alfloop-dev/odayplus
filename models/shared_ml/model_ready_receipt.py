@@ -117,49 +117,80 @@ def _validate_v2_capability(service: str, item: dict[str, Any], observed_at: dat
         )
         return
 
+    _require(status in ("PARTIAL", "COMPLETE"), f"{where} has unknown measurement_status {status!r}")
     _require(item["view_version"] == expected, f"{where} counted another view version")
     _require(
         all(value is None or _is_count(value) for value in counts.values()),
         f"{where} has a malformed count",
     )
-    _require(source_digest is None or _is_digest(source_digest),
-             f"{where} source_snapshot_sha256 is malformed")
+    _require(
+        source_digest is None or _is_digest(source_digest),
+        f"{where} source_snapshot_sha256 is malformed",
+    )
     if status == "PARTIAL":
         _require(
             installer is None or None in counts.values(),
             f"{where} is marked PARTIAL although nothing is missing",
         )
-        return
+    else:
+        _require(installer is not None, f"{where} has no installer_sha256")
+        _require(None not in counts.values(), f"{where} is COMPLETE without every count")
 
-    _require(status == "COMPLETE", f"{where} has unknown measurement_status {status!r}")
-    _require(installer is not None, f"{where} has no installer_sha256")
-    _require(None not in counts.values(), f"{where} is COMPLETE without every count")
-    observed = item["observed_count"]
-    _require(
-        observed + counts["eligible_unlabeled_row_count"] == counts["eligible_count"]
-        and counts["eligible_count"]
-        + counts["ineligible_row_count"]
-        + counts["unknown_eligibility_row_count"]
-        == counts["total_row_count"]
-        and counts["quality_measured_row_count"] <= observed,
-        f"{where} has counts that contradict each other",
-    )
-    unmeasured_quality = observed > 0 and counts["quality_measured_row_count"] == 0
+    observed = counts["observed_count"]
+    eligible = counts["eligible_count"]
+    eligible_unlabeled = counts["eligible_unlabeled_row_count"]
+    ineligible = counts["ineligible_row_count"]
+    unknown_eligibility = counts["unknown_eligibility_row_count"]
+    total = counts["total_row_count"]
+    quality = counts["quality_measured_row_count"]
+    source_count = counts["source_snapshot_count"]
+
+    _require(observed <= eligible, f"{where} has counts that contradict each other")
+    if eligible_unlabeled is not None:
+        _require(
+            observed + eligible_unlabeled == eligible,
+            f"{where} has counts that contradict each other",
+        )
+    if total is not None:
+        if ineligible is not None and unknown_eligibility is not None:
+            _require(
+                eligible + ineligible + unknown_eligibility == total,
+                f"{where} has counts that contradict each other",
+            )
+        else:
+            _require(
+                eligible + (ineligible or 0) + (unknown_eligibility or 0) <= total,
+                f"{where} has counts that contradict each other",
+            )
+    if quality is not None:
+        _require(quality <= observed, f"{where} has counts that contradict each other")
+
+    unmeasured_quality = observed > 0 and quality == 0
     _require(
         reason == (QUALITY_UNMEASURED if unmeasured_quality else None),
         f"{where} blocked_reason {reason!r} contradicts its counts",
     )
     _require(
-        (source_digest is not None) == (counts["source_snapshot_count"] > 0)
+        (source_count is None or (source_digest is not None) == (source_count > 0))
         and (observed > 0 or source_digest is None),
         f"{where} source snapshot digest contradicts its counts",
     )
     if not observed:
         _require(period == (None, None), f"{where} states a data period without rows")
         return
-    first, last = (_instant(value, f"{where} data period") for value in period)
-    _require(first <= last, f"{where} data period is reversed")
-    _require(last <= observed_at, f"{where} data period ends after observed_at")
+    if status == "COMPLETE":
+        _require(
+            period[0] is not None and period[1] is not None,
+            f"{where} data period is incomplete",
+        )
+    first = _instant(period[0], f"{where} data period") if period[0] is not None else None
+    last = _instant(period[1], f"{where} data period") if period[1] is not None else None
+    if first is not None:
+        _require(first <= observed_at, f"{where} data period starts after observed_at")
+    if last is not None:
+        _require(last <= observed_at, f"{where} data period ends after observed_at")
+    if first is not None and last is not None:
+        _require(first <= last, f"{where} data period is reversed")
 
 
 def _validate_v2(payload: dict[str, Any], capabilities: dict[str, Any]) -> None:
@@ -201,7 +232,9 @@ def receipt_release_refusal(receipt: Mapping[str, Any], service: str) -> str | N
     """
     if receipt["schema_version"] == HISTORICAL_SCHEMA_VERSION:
         return None
-    item = receipt["capabilities"][service]
+    item = receipt["capabilities"].get(service)
+    if not isinstance(item, Mapping):
+        return "MODEL_READY_CAPABILITY_MISSING"
     if item["measurement_status"] != "COMPLETE":
         return f"MODEL_READY_MEASUREMENT_{item['measurement_status']}"
     if receipt["observation"]["clock"] != "DATABASE":

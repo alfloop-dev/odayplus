@@ -294,6 +294,11 @@ PRODUCTION_MODEL_CONTRACTS: Mapping[str, ProductionModelContract] = (
 )
 
 
+def production_receipt_release_refusal(service: str) -> str | None:
+    """Return the canonical receipt release refusal for ``service``, or None."""
+    return receipt_release_refusal(MODEL_READY_RECEIPT, service)
+
+
 def production_model_names(
     services: Iterable[str] | None = None,
 ) -> dict[str, str]:
@@ -314,7 +319,7 @@ def production_model_names(
         if (
             contract.model_name is not None
             and not contract.is_governed_disabled
-            and receipt_release_refusal(MODEL_READY_RECEIPT, service) is None
+            and production_receipt_release_refusal(service) is None
         ):
             names[service] = contract.model_name
     return names
@@ -345,5 +350,6 @@ __all__ = [
     "ProductionModelContract",
     "governed_disabled_services",
     "production_model_names",
+    "production_receipt_release_refusal",
     "required_production_model_services",
 ]

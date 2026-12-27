@@ -662,3 +662,626 @@ def test_postgresql_receipt_does_not_describe_a_training_selection(intake_blank_
         ] == 7
         assert first["capabilities"] == second["capabilities"]
         assert first["observation"] != second["observation"]
+
+
+# --- P1: receipt refusal enforced at real runtime/admission/API/worker boundaries ---
+
+
+class _SpyMlflowClient:
+    """Reports a valid production alias if asked; records every registry call."""
+
+    def __init__(self, model_name: str = "forecast_revenue_interval") -> None:
+        self.model_name = model_name
+        self.calls: list[tuple[str, tuple[Any, ...]]] = []
+
+    def get_model_version_by_alias(self, name: str, alias: str) -> Any:
+        self.calls.append(("get_model_version_by_alias", (name, alias)))
+        return type(
+            "_Version",
+            (),
+            {
+                "name": name,
+                "version": "1",
+                "current_stage": "Production",
+                "aliases": [alias],
+                "source": "file:///models/simulated.zip",
+                "tags": {},
+            },
+        )()
+
+    def get_run(self, run_id: str) -> Any:
+        self.calls.append(("get_run", (run_id,)))
+        return None
+
+
+def _v2_refusal_case(case: str, tmp_path: Any) -> tuple[dict[str, Any], str]:
+    """Return a validated v2 receipt and its canonical refusal code for forecastops."""
+    if case == "UNKNOWN":
+        receipt = _database_receipt(200)
+        receipt["source_origin"] = "UNKNOWN"
+        refusal = "MODEL_READY_SOURCE_UNKNOWN"
+    elif case == "SIMULATED":
+        receipt = _database_receipt(200)
+        receipt["source_origin"] = "SIMULATED"
+        refusal = "MODEL_READY_SOURCE_SIMULATED"
+    elif case == "NOT_QUERIED":
+        receipt = _receipt()
+        receipt["capabilities"]["forecastops"].update(
+            {
+                **UNMEASURED,
+                "observed_count": None,
+                "eligible_count": None,
+                "source_snapshot_count": None,
+                "source_snapshot_sha256": None,
+                "temporal_min": None,
+                "temporal_max": None,
+                "measurement_status": "NOT_QUERIED",
+                "blocked_reason": "TEST_DISABLED",
+            }
+        )
+        refusal = "MODEL_READY_MEASUREMENT_NOT_QUERIED"
+    elif case == "PARTIAL":
+        receipt = _database_receipt(200)
+        receipt["capabilities"]["forecastops"].update(
+            {
+                "installer_sha256": None,
+                "measurement_status": "PARTIAL",
+            }
+        )
+        refusal = "MODEL_READY_MEASUREMENT_PARTIAL"
+    elif case == "OBSERVATION_UNBOUND":
+        receipt = _receipt(200)
+        receipt["capabilities"]["forecastops"].update(
+            copy.deepcopy(receipt["capabilities"]["sitescore"])
+            | {
+                key: receipt["capabilities"]["forecastops"][key]
+                for key in ("relation", "view_version", "expected_view_version")
+            }
+        )
+        refusal = "MODEL_READY_OBSERVATION_UNBOUND"
+    elif case == "QUALITY_UNMEASURED":
+        receipt = _database_receipt(200)
+        receipt["capabilities"]["forecastops"].update(
+            {
+                "quality_measured_row_count": 0,
+                "blocked_reason": "MODEL_READY_QUALITY_UNMEASURED",
+            }
+        )
+        refusal = "MODEL_READY_QUALITY_UNMEASURED"
+    else:  # pragma: no cover - test helper guard
+        raise ValueError(f"unknown refusal case: {case}")
+    loaded = _resigned(receipt, tmp_path / f"receipt-{case.lower()}.json")
+    return loaded, refusal
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["UNKNOWN", "SIMULATED", "NOT_QUERIED", "PARTIAL", "OBSERVATION_UNBOUND", "QUALITY_UNMEASURED"],
+)
+@pytest.mark.parametrize("explicit_names", [False, True], ids=["default-names", "explicit-names"])
+def test_runtime_refuses_v2_receipt_before_registry_or_artifact_access(
+    case: str, explicit_names: bool, tmp_path: Any, monkeypatch: Any
+) -> None:
+    from models.shared_ml.production_runtime import (
+        MlflowProductionModelRuntime,
+        ProductionModelApprovalError,
+    )
+
+    loaded, expected_refusal = _v2_refusal_case(case, tmp_path)
+    assert receipt_release_refusal(loaded, "unregistered_service") == (
+        "MODEL_READY_CAPABILITY_MISSING"
+    )
+    monkeypatch.setattr(production_contracts, "MODEL_READY_RECEIPT", loaded)
+
+    client = _SpyMlflowClient()
+    artifact_calls: list[tuple[str, str]] = []
+    model_names = (
+        {"forecastops": "forecast_revenue_interval", "sitescore": "sitescore_propensity"}
+        if explicit_names
+        else None
+    )
+    runtime = MlflowProductionModelRuntime(
+        tracking_uri="https://mlflow.local.invalid",
+        client=client,
+        artifact_loader=lambda uri, tracking: artifact_calls.append((uri, tracking)) or b"",
+        model_names=model_names,
+    )
+    for service in ("forecastops", "sitescore"):
+        expected = receipt_release_refusal(loaded, service)
+        assert expected is not None
+        if service == "forecastops":
+            assert expected == expected_refusal
+        with pytest.raises(ProductionModelApprovalError) as resolve_exc:
+            runtime.resolve(service=service, expected_feature_schema_version="schema-v1")
+        assert resolve_exc.value.code == expected
+        with pytest.raises(ProductionModelApprovalError) as admit_exc:
+            runtime.read_admission(service=service, expected_feature_schema_version="schema-v1")
+        assert admit_exc.value.code == expected
+        with pytest.raises(ProductionModelApprovalError) as infer_exc:
+            runtime.infer(
+                service=service,
+                rows=[],
+                expected_feature_schema_version="schema-v1",
+            )
+        assert infer_exc.value.code == expected
+
+    assert client.calls == []
+    assert artifact_calls == []
+
+
+def test_runtime_rejects_unmapped_service_without_fallback_under_v1(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    from models.shared_ml.production_runtime import (
+        MlflowProductionModelRuntime,
+        ProductionModelRegistryError,
+    )
+
+    historical = load_model_ready_receipt()
+    assert historical["schema_version"] == 1
+    monkeypatch.setattr(production_contracts, "MODEL_READY_RECEIPT", historical)
+
+    client = _SpyMlflowClient()
+    empty_runtime = MlflowProductionModelRuntime(
+        tracking_uri="https://mlflow.local.invalid",
+        client=client,
+        model_names={},
+    )
+    with pytest.raises(ProductionModelRegistryError, match="no configured production model mapping"):
+        empty_runtime.resolve(service="forecastops", expected_feature_schema_version="schema-v1")
+
+    default_runtime = MlflowProductionModelRuntime(
+        tracking_uri="https://mlflow.local.invalid",
+        client=client,
+    )
+    with pytest.raises(ProductionModelRegistryError, match="no configured production model mapping"):
+        default_runtime.read_admission(
+            service="sitescore", expected_feature_schema_version="schema-v1"
+        )
+    assert client.calls == []
+
+
+def test_admission_port_refuses_v2_receipt_before_guard_or_registry(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    from models.shared_ml.current_model_admission import CurrentModelAdmissionPort
+    from models.shared_ml.production_runtime import ProductionModelApprovalError
+
+    loaded, expected_refusal = _v2_refusal_case("UNKNOWN", tmp_path)
+    monkeypatch.setattr(production_contracts, "MODEL_READY_RECEIPT", loaded)
+
+    guard_calls: list[str] = []
+    read_calls: list[dict[str, Any]] = []
+    engine = type("_PgStubEngine", (), {"dialect": "postgresql"})()
+    store = type("_StubStore", (), {"engine": engine})()
+
+    class _SpyRepo:
+        _store = store
+
+        @contextmanager
+        def release_recovery_guard(self, model_name: str) -> Any:
+            guard_calls.append(model_name)
+            yield
+
+    class _SpyRuntime:
+        model_names = {"sitescore": "sitescore_propensity"}
+
+        def read_admission(self, **kwargs: Any) -> dict[str, Any]:
+            read_calls.append(kwargs)
+            return {}
+
+    port = CurrentModelAdmissionPort(
+        runtime=_SpyRuntime(),
+        registry_repository=_SpyRepo(),
+        engine=engine,
+    )
+    with pytest.raises(ProductionModelApprovalError) as exc_info:
+        port.read(service="sitescore", expected_feature_schema_version="schema-v1")
+    assert exc_info.value.code == receipt_release_refusal(loaded, "sitescore")
+    assert expected_refusal == "MODEL_READY_SOURCE_UNKNOWN"
+    assert guard_calls == []
+    assert read_calls == []
+
+
+@pytest.mark.parametrize("case", ["UNKNOWN", "SIMULATED", "NOT_QUERIED", "PARTIAL"])
+def test_api_composition_refuses_v2_receipt_without_touching_mlflow(
+    case: str, tmp_path: Any, monkeypatch: Any
+) -> None:
+    from types import SimpleNamespace
+
+    from apps.api.oday_api.main import create_app
+    from models.shared_ml.production_runtime import MlflowProductionModelRuntime
+    from shared.infrastructure.persistence.factory import _durable_bundle
+    from tests.production_composition_binding import bind_offline_score_participants
+
+    loaded, expected_refusal = _v2_refusal_case(case, tmp_path)
+    monkeypatch.setattr(production_contracts, "MODEL_READY_RECEIPT", loaded)
+    monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "true")
+
+    client = _SpyMlflowClient()
+    artifact_calls: list[tuple[str, str]] = []
+    runtime = MlflowProductionModelRuntime(
+        tracking_uri="https://mlflow.local.invalid",
+        client=client,
+        artifact_loader=lambda uri, tracking: artifact_calls.append((uri, tracking)) or b"",
+    )
+    monkeypatch.setattr(
+        MlflowProductionModelRuntime,
+        "from_environment",
+        classmethod(lambda _cls, **_kwargs: runtime),
+    )
+
+    bundle = bind_offline_score_participants(
+        _durable_bundle(tmp_path / f"api-refusal-{case.lower()}.sqlite3")
+    )
+    try:
+        app = create_app(
+            persistence=bundle,
+            external_provider_validation=SimpleNamespace(
+                mode=SimpleNamespace(value="live"),
+                ok=True,
+                errors=(),
+            ),
+        )
+    finally:
+        bundle.engine.close()
+
+    assert client.calls == []
+    assert artifact_calls == []
+    assert app.state.scoring_bindings == {}
+    forecastops = app.state.production_model_capabilities["forecastops"]
+    assert forecastops["available"] is False
+    assert forecastops["reasonCode"] == expected_refusal
+    assert expected_refusal in (app.state.production_model_error or "")
+
+
+def test_worker_entrypoints_refuse_v2_receipt_without_touching_mlflow(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    from dataclasses import replace as dc_replace
+    from datetime import timedelta
+
+    from apps.worker.oday_worker.handlers import handle_forecast
+    from models.shared_ml.production_runtime import (
+        MlflowProductionModelRuntime,
+        ProductionModelApprovalError,
+    )
+    from modules.forecastops import default_forecast_alert_policy
+    from modules.forecastops.domain.forecasting import ForecastSeries, StoreDayObservation
+    from modules.forecastops.model_contract import (
+        FORECASTOPS_LATEST_OBSERVATION_LAG_DAYS,
+        FORECASTOPS_MIN_HISTORY_DAYS,
+    )
+    from modules.heatzone.domain import HEATZONE_FEATURE_VERSION
+    from modules.heatzone.workers.scoring_worker import run_heatzone_batch_score
+    from shared.governance import InMemoryDecisionPolicyRepository
+    from shared.infrastructure.persistence.factory import _durable_bundle
+    from shared.jobs.queue import JobRecord
+
+    loaded, expected_refusal = _v2_refusal_case("UNKNOWN", tmp_path)
+    monkeypatch.setattr(production_contracts, "MODEL_READY_RECEIPT", loaded)
+    monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "true")
+
+    client = _SpyMlflowClient()
+    artifact_calls: list[tuple[str, str]] = []
+    runtime = MlflowProductionModelRuntime(
+        tracking_uri="https://mlflow.local.invalid",
+        client=client,
+        artifact_loader=lambda uri, tracking: artifact_calls.append((uri, tracking)) or b"",
+    )
+    monkeypatch.setattr(
+        MlflowProductionModelRuntime,
+        "from_environment",
+        classmethod(lambda _cls, **_kwargs: runtime),
+    )
+
+    origin = datetime(2026, 6, 15, 0, 0, tzinfo=UTC)
+    end_date = origin.date() - timedelta(days=FORECASTOPS_LATEST_OBSERVATION_LAG_DAYS)
+    start_date = end_date - timedelta(days=FORECASTOPS_MIN_HISTORY_DAYS - 1)
+    observations = tuple(
+        StoreDayObservation(
+            store_id="store-1",
+            business_date=start_date + timedelta(days=idx),
+            actual_revenue=100_000.0 + idx * 100.0,
+            machine_cycles=20 + idx,
+            data_quality_score=0.95,
+            source_snapshot_ids=(f"snap-{idx:02d}",),
+        )
+        for idx in range(FORECASTOPS_MIN_HISTORY_DAYS)
+    )
+    series = ForecastSeries(tenant_id="tenant-1", store_id="store-1", observations=observations)
+
+    bundle = _durable_bundle(tmp_path / "forecast-worker.sqlite3")
+    bundle = dc_replace(
+        bundle,
+        forecastops_policy_repository=InMemoryDecisionPolicyRepository(
+            [default_forecast_alert_policy("tenant-1")]
+        ),
+    )
+    bundle.forecastops_repository.save_series(series)
+    job = JobRecord(
+        job_type="forecast",
+        payload={
+            "tenant_id": "tenant-1",
+            "store_id": "store-1",
+            "prediction_origin_time": origin.isoformat(),
+        },
+        correlation_id="corr-receipt-refusal",
+    )
+    try:
+        with pytest.raises(ProductionModelApprovalError) as forecast_exc:
+            handle_forecast(job, bundle)
+    finally:
+        bundle.engine.close()
+    assert forecast_exc.value.code == expected_refusal
+
+    with pytest.raises(ProductionModelApprovalError) as heatzone_exc:
+        run_heatzone_batch_score(
+            features=[
+                {
+                    "h3_index": "h3-live-001",
+                    "tenant_id": "tenant-1",
+                    "h3_resolution": 9,
+                    "cell_latitude": 25.033,
+                    "cell_longitude": 121.565,
+                    "average_geocode_confidence": 0.98,
+                    "prior_opened_store_count": 1,
+                    "prior_28d_cell_net_revenue": 80_000.0,
+                    "prior_90d_cell_net_revenue": 250_000.0,
+                    "prior_28d_transaction_count": 12,
+                    "prior_90d_transaction_count": 40,
+                    "prior_90d_transaction_days": 24,
+                    "poi_count": 4,
+                    "source_snapshot_ids": ["poi-live"],
+                    "feature_snapshot_time": origin.isoformat(),
+                    "view_version": HEATZONE_FEATURE_VERSION,
+                }
+            ],
+            model_runtime=runtime,
+            require_production_model=True,
+        )
+    assert heatzone_exc.value.code == receipt_release_refusal(loaded, "heatzone")
+    assert client.calls == []
+    assert artifact_calls == []
+
+
+# --- P2: PARTIAL capabilities still validate every known fact -----------------
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {
+            "installer_sha256": None,
+            "quality_measured_row_count": None,
+            "temporal_min": None,
+            "temporal_max": None,
+        },
+        {
+            "total_row_count": None,
+            "temporal_min": "2025-01-01",
+            "temporal_max": None,
+        },
+        {
+            "total_row_count": None,
+            "temporal_min": None,
+            "temporal_max": "2025-06-30",
+        },
+        {
+            "installer_sha256": None,
+            "observed_count": 0,
+            "eligible_count": 0,
+            "total_row_count": 0,
+            "quality_measured_row_count": 0,
+            "source_snapshot_count": 0,
+            "source_snapshot_sha256": None,
+            "temporal_min": None,
+            "temporal_max": None,
+        },
+        {
+            "total_row_count": None,
+            "ineligible_row_count": None,
+            "unknown_eligibility_row_count": None,
+            "eligible_unlabeled_row_count": None,
+            "quality_measured_row_count": None,
+            "temporal_min": None,
+            "temporal_max": None,
+        },
+    ],
+    ids=[
+        "missing-installer-and-null-period",
+        "only-temporal-min-known",
+        "only-temporal-max-known",
+        "zero-row-partial-missing-installer",
+        "all-optional-counts-unknown",
+    ],
+)
+def test_partial_capability_accepts_unknown_nulls_when_known_facts_agree(
+    overrides: dict[str, Any], tmp_path: Any
+) -> None:
+    receipt = _receipt(200)
+    item = receipt["capabilities"]["sitescore"]
+    item["measurement_status"] = "PARTIAL"
+    item.update(overrides)
+    loaded = _resigned(receipt, tmp_path / "partial-valid.json")
+    assert loaded["capabilities"]["sitescore"]["measurement_status"] == "PARTIAL"
+    assert receipt_release_refusal(loaded, "sitescore") == "MODEL_READY_MEASUREMENT_PARTIAL"
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"installer_sha256": None, "temporal_min": 123, "temporal_max": None}, "data period"),
+        (
+            {"installer_sha256": None, "temporal_min": None, "temporal_max": "not-a-date"},
+            "data period",
+        ),
+        (
+            {
+                "installer_sha256": None,
+                "temporal_min": "2025-01-01T00:00:00",
+                "temporal_max": None,
+            },
+            "data period",
+        ),
+        (
+            {
+                "installer_sha256": None,
+                "temporal_min": "2025-07-01",
+                "temporal_max": "2025-06-30",
+            },
+            "reversed",
+        ),
+        (
+            {
+                "installer_sha256": None,
+                "temporal_min": "2026-01-02",
+                "temporal_max": None,
+            },
+            "starts after observed_at",
+        ),
+        (
+            {
+                "installer_sha256": None,
+                "temporal_min": None,
+                "temporal_max": "2026-01-01T00:00:01Z",
+            },
+            "ends after observed_at",
+        ),
+        (
+            {
+                "installer_sha256": None,
+                "observed_count": 0,
+                "eligible_count": 0,
+                "total_row_count": 0,
+                "quality_measured_row_count": 0,
+                "source_snapshot_count": 0,
+                "source_snapshot_sha256": None,
+                "temporal_min": "2025-01-01",
+                "temporal_max": None,
+            },
+            "data period without rows",
+        ),
+        (
+            {
+                "installer_sha256": None,
+                "observed_count": 0,
+                "eligible_count": 0,
+                "total_row_count": 0,
+                "quality_measured_row_count": 0,
+                "source_snapshot_count": 0,
+                "source_snapshot_sha256": None,
+                "temporal_min": None,
+                "temporal_max": "2025-01-01",
+            },
+            "data period without rows",
+        ),
+        (
+            {
+                "eligible_unlabeled_row_count": None,
+                "observed_count": 201,
+                "eligible_count": 200,
+            },
+            "contradict",
+        ),
+        (
+            {
+                "installer_sha256": None,
+                "eligible_unlabeled_row_count": 1,
+            },
+            "contradict",
+        ),
+        (
+            {
+                "installer_sha256": None,
+                "total_row_count": 201,
+            },
+            "contradict",
+        ),
+        (
+            {
+                "unknown_eligibility_row_count": None,
+                "ineligible_row_count": 1,
+                "total_row_count": 200,
+            },
+            "contradict",
+        ),
+        (
+            {
+                "ineligible_row_count": None,
+                "unknown_eligibility_row_count": 1,
+                "total_row_count": 200,
+            },
+            "contradict",
+        ),
+        (
+            {
+                "installer_sha256": None,
+                "quality_measured_row_count": 201,
+            },
+            "contradict",
+        ),
+        (
+            {
+                "installer_sha256": None,
+                "quality_measured_row_count": 0,
+                "blocked_reason": None,
+            },
+            "blocked_reason",
+        ),
+        (
+            {
+                "installer_sha256": None,
+                "quality_measured_row_count": 200,
+                "blocked_reason": "MODEL_READY_QUALITY_UNMEASURED",
+            },
+            "blocked_reason",
+        ),
+        (
+            {
+                "quality_measured_row_count": None,
+                "blocked_reason": "MODEL_READY_QUALITY_UNMEASURED",
+            },
+            "blocked_reason",
+        ),
+        (
+            {
+                "installer_sha256": None,
+                "source_snapshot_count": 0,
+                "source_snapshot_sha256": "d" * 64,
+            },
+            "source snapshot digest",
+        ),
+        (
+            {
+                "installer_sha256": None,
+                "source_snapshot_count": 1,
+                "source_snapshot_sha256": None,
+            },
+            "source snapshot digest",
+        ),
+        (
+            {
+                "installer_sha256": None,
+                "observed_count": 0,
+                "eligible_count": 0,
+                "total_row_count": 0,
+                "quality_measured_row_count": 0,
+                "source_snapshot_count": 0,
+                "source_snapshot_sha256": "d" * 64,
+                "temporal_min": None,
+                "temporal_max": None,
+            },
+            "source snapshot digest",
+        ),
+    ],
+)
+def test_partial_capability_rejects_invalid_or_contradictory_known_facts(
+    overrides: dict[str, Any], message: str, tmp_path: Any
+) -> None:
+    receipt = _receipt(200)
+    item = receipt["capabilities"]["sitescore"]
+    item["measurement_status"] = "PARTIAL"
+    item.update(overrides)
+    with pytest.raises(ModelReadyReceiptError, match=message):
+        _resigned(receipt, tmp_path / "partial-invalid.json")
