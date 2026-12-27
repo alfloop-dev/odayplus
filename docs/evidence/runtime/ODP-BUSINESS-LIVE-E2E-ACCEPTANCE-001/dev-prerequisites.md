@@ -6,7 +6,7 @@
 - 更新：`ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001-DEV-9`，2026-12-25，作者 Claude，獨立審查 Antigravity2。更新了 Dev 版本（第 1 節、4.2），並以部署時的唯讀計數收據取代人工查詢（第 5 節）。其他盤點結果仍是上述時間的狀態
 - 更新：`ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001-DEV-10`，2026-12-25，作者 Claude，獨立審查 Antigravity2。讀回第一筆 Dev 計數收據（第 5.1 節），據此更新第 1、2、4、5、6、7 節。第 3、8 節與附錄 A 未改
 - 更新：`ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001-DEV-11`，2026-12-25，作者 Claude，獨立審查 Antigravity2。查明 `d4fe5181` 管理員與受邀帳號的來源（4.3），列出待邀請帳號（4.4）與各流程的前置（4.6），改寫下一步（6.1）。程式基準 `124e5caa79e542475021eecfbe4d3975c11ffdd1`；驗收程式與 `585c8443` 相比沒有變動，行號仍適用
-- 更新：`ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001-DEV-13`，2026-12-26，作者 Antigravity2，獨立審查 Claude。接續 DEV-11（`#2156`）與 DEV-12（`#2166`，合併提交 `ffed3e00c2`），對齊 `delivery_toolchain/e2e/live_business_journeys.py`（程式基準 `6141dc09a9`）的六組共 17 個角色位置（`3+3+3+4+2+2`）、兩個外租戶位置（`operations.foreign_reader`、`governance.foreign_exporter`）、9 個待邀請帳號名單、外租戶本人拒絕前後讀回、scope v2 與 receipt v3 及現行行號（第 1、2、4.4、4.6、5.1、6.1、7 節）。參考 Dev 部署 run `52002455963` / `d31407a43f850d7cafad86b2691bf27f53d34bf8` 的 `deployment/cloud-run-jobs/acceptance-prerequisite-counts.json`（`2026-12-26T20:48:58Z`，`counted`：`1/6`、`1/5`、`0/0`）。保留歷史時間性、DEV-11 原 16 位置紀錄、`#1891`、既有簽署、產品程式與帳號；離線交付不代表六組驗收通過。
+- 更新：`ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001-DEV-13`，2026-12-26，作者 Antigravity2，獨立審查 Claude。接續 DEV-11（`#2156`）與 DEV-12（`#2166`，合併提交 `ffed3e00c2`），對齊 `delivery_toolchain/e2e/live_business_journeys.py`（程式基準 `6141dc09a9`）的六組共 17 個角色位置（`3+3+3+4+2+2`）、兩個外租戶位置（`operations.foreign_reader`、`governance.foreign_exporter`）、9 個待邀請帳號名單、外租戶本人拒絕前後讀回、scope v2 與 receipt v3 及現行行號（第 1、2、4.4、4.6、5.1、6.1、7 節）。參考 Dev 部署 run `52002455963`（workflow 觸發版本 `headSha`：`6141dc09a9b758f7840e0c635aa567a7a59ed7d6`；實際部署版本 `candidate_sha`/`release_sha`：`d31407a43f850d7cafad86b2691bf27f53d34bf8`）的唯讀 GitHub Actions 產物（manifest 與 `deployment/cloud-run-jobs/acceptance-prerequisite-counts.json`，`2026-12-26T20:48:58Z`，`counted`：`1/6`、`1/5`、`0/0`，未連線 Dev 執行環境；S15）。保留歷史時間性、DEV-11 原 16 位置紀錄、`#1891`、既有簽署、產品程式與帳號；離線交付不代表六組驗收通過。
 - 性質：**SIMULATED**。這是前置盤點與離線重現，不是驗收收據。六組流程都沒有執行，本文不代表任何一組通過。
 
 ## 1. 結論
@@ -15,7 +15,7 @@
 
 | 前置 | 狀態 | 說明 |
 | --- | --- | --- |
-| Dev release 含 `585c8443` | **齊備** | Dev 已部署 `11744e76`，包含 `585c8443`；後續 Dev 部署 `d31407a43f850d7cafad86b2691bf27f53d34bf8`（run `52002455963`，2026-12-26）亦已包含 `#2166`（`ffed3e00c2`）；API 與 Web 自行回報的 manifest digest 仍未讀回（4.2） |
+| Dev release 含 `585c8443` | **齊備** | Dev 已部署 `11744e76`，包含 `585c8443`；後續 Dev 部署 run `52002455963`（2026-12-26，workflow 觸發版本 `headSha` 為 `6141dc09a9b758f7840e0c635aa567a7a59ed7d6`）實際部署版本為 `d31407a43f850d7cafad86b2691bf27f53d34bf8`，已包含 `#2166`（`ffed3e00c2`）；API 與 Web 自行回報的 `release-identity`（SHA、profile、manifest digest）仍**未知**（未登入 Dev 讀回，4.2） |
 | `e34f2117` 有啟用中的 `platform_admin` | **齊備** | 計數 6；13:05Z 部署後檢查也實際登入並讀回 |
 | `d4fe5181` 有啟用中的 `platform_admin` | **齊備** | 計數 1，來源已查明（4.3）。目前由誰保管、可否用於本驗收仍**未知** |
 | 六組流程的虛構帳號 | **缺少** | `d4fe5181` 只有 1 個受邀帳號（`operations_manager`），而且是每日排程在用的帳號；`e34f2117` 缺少可用的外租戶匯出帳號（`governance.foreign_exporter`）與外租戶營運讀取帳號（`operations.foreign_reader`）（4.4） |
@@ -23,7 +23,7 @@
 | 兩租戶各一筆已完成的 SiteScore 決策 | **缺少** | 兩租戶都是 0；SiteScore 模型仍停用，且沒有任務負責解除（4.5） |
 | AdLift、NetPlan 模型版本 | **未知** | 部署的程式碼版本相符，但沒有讀到 Dev 的實際執行結果 |
 
-計數來自 run `51778484049` 的收據，`recorded_at` 為 2026-12-25T12:56:55Z。這裡的 0 都是成功讀到且沒有資料，不是 `unknown`。後續參考 run `52002455963`（`d31407a43f850d7cafad86b2691bf27f53d34bf8`，`recorded_at` 為 `2026-12-26T20:48:58Z`，`status: counted`）：兩租戶（`d4fe5181`/`e34f2117`）依序仍為 `active_platform_admins` `1/6`、`active_invited_accounts` `1/5`、`completed_sitescore_decisions` `0/0`（5.1）。
+計數來自 run `51778484049` 的收據，`recorded_at` 為 2026-12-25T12:56:55Z。這裡的 0 都是成功讀到且沒有資料，不是 `unknown`。後續參考 run `52002455963`（workflow 觸發版本 `headSha`：`6141dc09a9b758f7840e0c635aa567a7a59ed7d6`；實際部署版本 `candidate_sha`/`release_sha`：`d31407a43f850d7cafad86b2691bf27f53d34bf8`，`recorded_at` 為 `2026-12-26T20:48:58Z`，`status: counted`）：兩租戶（`d4fe5181`/`e34f2117`）依序仍為 `active_platform_admins` `1/6`、`active_invited_accounts` `1/5`、`completed_sitescore_decisions` `0/0`（5.1、S15）。
 
 **下一步：請負責人回答第 6.1 節的一個問題。** 管理員帳號的來源已查明，但沒有紀錄說明目前由誰保管，也沒有紀錄明確授權用它發出本驗收的邀請。契約 §7.2 不需要修改，第 6.2 節的方案不採用。
 
@@ -101,6 +101,7 @@ Dev 現有的 `d4fe5181` 管理員不是這項結論的反例：它是在 `e34f2
 | S12 | 唯讀診斷 run `48300409813`、`48322890446`（`seed-dev-forecast-train`，動作 `diagnose`）的帳號清單 | 2026-12-09T12:24Z、14:30Z |
 | S13 | 每日排程 run `44442915042`、`51707806296`（`seed-dev-orders-daily`）的工作記錄 | 2026-11-19T02:16Z、2026-12-25T02:18Z |
 | S14 | GitHub `dev` 環境的 secret 名稱與更新時間，沒有讀取內容 | 2026-12-25 |
+| S15 | GitHub Actions run `52002455963`（`Deploy Dev`，`workflow_dispatch` on `dev`，workflow 觸發版本 `headSha` 為 `6141dc09a9b758f7840e0c635aa567a7a59ed7d6`，實際部署版本 `candidate_sha`/`release_sha` 為 `d31407a43f850d7cafad86b2691bf27f53d34bf8`）的 `deployed-release-manifest-dev`（`sha256:d9a86b3e0c87edbc645c2f65d7b67ab331508456e8d4fd07627901aaae511154`）、`runtime-release-dev-validation`（`sha256:dc6541b4aaffb6d570c20146d33863e5fc410146f655a4708aff5dc9f5701697`）與 `release-phase-receipt-dev-auto`（`sha256:8781483ef1b1ce4dbf05c7797415d4d94503999283058e85e55957e3bb24d65e`） | 2026-12-26T20:13Z 至 20:58Z |
 | S7 | 歷史收據：PR #1891 固定提交 `65db5e74` 的 `sim-six-journeys-receipt.json` | 2026-12-09 |
 
 查詢方式：`gh run download 51671565672 -n <artifact>`、`gh run view <run> --log`、`gh run list --workflow deploy-dev.yml`、`git show`、`curl`。S1 至 S3、S8 與 S9 是部署自行產生的紀錄，不是本卡登入 Dev 取得；之後若有變動，這些資料不會反映。S6、S7 只能說明當時的情況。
@@ -179,7 +180,7 @@ Dev 現有的 `d4fe5181` 管理員不是這項結論的反例：它是在 `e34f2
 | franchise（2） | `primary`：`franchisee`；`denied`：`operations_manager`（1574-1581） | `primary` **缺少**；`denied` **角色相符** |
 | intake（2） | `primary`：`site_reviewer`；`denied`：`pricing_manager`／`franchisee`（1641-1648） | **缺少** |
 
-狀態依據是計數收據的 `active_invited_accounts`（S9；run `52002455963` 總數相同，詳見 5.1）：
+狀態依據是計數收據的 `active_invited_accounts`（S9；S15 run `52002455963` 的總數與 `by_role` 相同：`d4fe5181` 為 `operations_manager` 1、`e34f2117` 為 `platform_admin` 5，詳見 5.1）：
 
 - `d4fe5181`：1 個，角色為 `operations_manager`（S9）。「角色相符」都是指這個帳號；它的門市範圍沒有核對，不等於可用。
 - `e34f2117`：5 個，角色都只有 `platform_admin`（S9）。流程帳號不得具有 `platform_admin`（6851），所以都不能擔任 `foreign_exporter` 或 `foreign_reader`。
@@ -316,19 +317,24 @@ S7 記錄 2026-12-09 的 AdLift 工作成功但報告回 404，NetPlan 求解回
 
 數字是 12:56:55Z 的狀態，之後的變動不會反映。
 
-**最新參考計數（DEV-13 引用，未連線 GitHub／Dev）**
+**最新參考計數（DEV-13 唯讀讀回 GitHub Actions 產物 S15，未連線 Dev）**
 
-以下數字依任務交辦引用，DEV-13 未連線 GitHub 或 Dev，亦未自行讀回產物雜湊或推測 `by_role` 明細：
+以下由 GitHub Actions run `52002455963` 的中繼資料與非機密產物唯讀核對，明確區分 workflow 觸發版本（`headSha`）與實際部署版本（`candidate_sha` / `release_sha`）：
 
 | 項目 | 值 |
 | --- | --- |
-| Run／SHA | `52002455963` / `d31407a43f850d7cafad86b2691bf27f53d34bf8` |
-| 收據檔案 | `deployment/cloud-run-jobs/acceptance-prerequisite-counts.json` |
+| Run | `52002455963`（`Deploy Dev`，`workflow_dispatch` on `dev`，結果成功，2026-12-26T20:13:26Z 至 20:58:38Z） |
+| Workflow 觸發版本（`headSha`） | `6141dc09a9b758f7840e0c635aa567a7a59ed7d6`（PR #2185 合併提交） |
+| 實際部署版本（`candidate_sha` / `release_sha`） | `d31407a43f850d7cafad86b2691bf27f53d34bf8`（`release_id: odp-d31407a43f85`；`RELEASE_MANIFEST.json`、`release-phase-receipt.json` 與計數收據一致，已含 `#2166`／`ffed3e00c2`，為 `6141dc09a9` 祖先） |
+| Manifest 產物 | `deployed-release-manifest-dev`（`sha256:d9a86b3e0c87edbc645c2f65d7b67ab331508456e8d4fd07627901aaae511154`），內含 `RELEASE_MANIFEST.json`（`sha256:f02f7950b0bb31f56fe479ef16b2400889c7cdf09288fb56e1dd6ee6f27e4fc0`；`manifest_digest`：`sha256:1648b5dcadc336c463062b56a9b11315145ced14be298f0f094f77f48c56fbdc`，以 `compute_manifest_digest` 重算相符；`release_profile`: `dev-admin`） |
+| 收據所在產物 | `runtime-release-dev-validation`（`sha256:dc6541b4aaffb6d570c20146d33863e5fc410146f655a4708aff5dc9f5701697`） |
+| 收據檔案 | `deployment/cloud-run-jobs/acceptance-prerequisite-counts.json`（`sha256:a850af2423e312cc162cd2e26c4ced8380a00b6c9d65588ad701c0a28703d6d4`；`cloud_run_execution`: `oday-migration-r-d31407a43f85-z682p`） |
 | `recorded_at` | `2026-12-26T20:48:58Z` |
 | `status` | `counted` |
 | `active_platform_admins`（`d4fe5181`/`e34f2117`） | `1` / `6` |
-| `active_invited_accounts`（`d4fe5181`/`e34f2117`） | `1` / `5` |
+| `active_invited_accounts`（`d4fe5181`/`e34f2117`） | `1`（`operations_manager` 1） / `5`（`platform_admin` 5） |
 | `completed_sitescore_decisions`（`d4fe5181`/`e34f2117`） | `0` / `0` |
+| API／Web 自行回報的 `release-identity` | **未知**（未登入 Dev 實測讀回） |
 
 以下說明收據的格式與判讀方式。
 
@@ -465,7 +471,7 @@ GROUP BY 1, 2;
 
 ## 7. 沒有做的事
 
-DEV-13 只在隔離工作樹對齊三份文件與離線回歸測試，並執行指定的離線 pytest 驗證。沒有連線 Dev 或 GitHub、讀取憑證／金鑰／個資／受保護路徑（`tests/sources`、`test_listing_production_asset.py*`）、存取外部來源，也沒有修改 `#1891`、既有簽署、產品程式、帳號、排程或部署。參考的 run `52002455963` 計數直接引自任務交辦；離線交付與測試通過不代表六組驗收通過。
+DEV-13 只在隔離工作樹對齊三份文件與離線回歸測試，並唯讀檢視 GitHub Actions run `52002455963` 的中繼資料與非機密 manifest／計數產物（S15），以區分 workflow 觸發版本（`headSha`：`6141dc09a9b758f7840e0c635aa567a7a59ed7d6`）與實際部署版本（`candidate_sha`/`release_sha`：`d31407a43f850d7cafad86b2691bf27f53d34bf8`），再執行指定的離線 pytest 驗證。沒有連線或登入 Dev 執行環境、讀取憑證／金鑰／個資／受保護路徑（`tests/sources`、`test_listing_production_asset.py*`）、存取外部來源、發出邀請，也沒有修改 `#1891`、既有簽署、產品程式、帳號、排程或部署。API 與 Web 自行回報的 `release-identity` 仍標示未知；離線交付與測試通過不代表六組驗收通過。
 
 DEV-11 只讀取 GitHub 上的執行清單、工作記錄、PR 與 secret 名稱，以及 git 歷史和看板紀錄，並在本機離線核對角色規則。沒有登入或連線 Dev、使用主機上的個人 gcloud 登入、建立帳號、發出邀請、觸發部署或 workflow、寫入 SiteScore 決策、讀取秘密內容，也沒有修改契約 §7.2 或產品程式。
 
