@@ -1020,40 +1020,46 @@ def _review_return_hold(
     if queue_event_moved_from_worker(state, worker):
         return "queue_event_moved"
 
-    if not review_submission_is_complete(config, task):
-        return "submission_incomplete"
-    submission = task["review_submission"]
-    # A helper submits under its own name and its claim is gone afterwards.
-    if normalize_agent_id(str(submission.get("submitted_by") or "")) != normalize_agent_id(str(task.get("owner") or "")):
-        return "submitted_by_another_agent"
-    if submission["branch"] != worker.get("workspace_branch"):
-        return "submission_branch_mismatch"
-    if task.get("pr_number") and str(task["pr_number"]) != str(submission["pr_number"]):
-        return "submission_pr_mismatch"
-    # The owner may have committed on top of what it submitted. A checkout
-    # that does not contain the submitted head is about another candidate.
-    workspace = Path(str(worker.get("workspace_path") or ""))
-    head = worker_workspace._git_commit_oid(workspace, "HEAD")
-    if not head or (
-        head != submission["remote_sha"]
-        and worker_workspace._git_output(
-            workspace, "merge-base", "--is-ancestor", submission["remote_sha"], head
-        )[0]
-        != 0
-    ):
-        return "submission_head_mismatch"
+    submission = task.get("review_submission")
+    submitted_at = None
+    # An exit this poll saw itself may leave a card that names no candidate at
+    # all. A run settled earlier has to prove which submission its seal is about.
+    if submission is not None or str(worker.get("status") or "").lower() in TERMINAL_WORKER_STATUSES:
+        if not review_submission_is_complete(config, task):
+            return "submission_incomplete"
+        # A helper submits under its own name and its claim is gone afterwards.
+        if normalize_agent_id(str(submission.get("submitted_by") or "")) != normalize_agent_id(str(task.get("owner") or "")):
+            return "submitted_by_another_agent"
+        if submission["branch"] != worker.get("workspace_branch"):
+            return "submission_branch_mismatch"
+        if task.get("pr_number") and str(task["pr_number"]) != str(submission["pr_number"]):
+            return "submission_pr_mismatch"
+        # The owner may have committed on top of what it submitted. A checkout
+        # that does not contain the submitted head is about another candidate.
+        workspace = Path(str(worker.get("workspace_path") or ""))
+        head = worker_workspace._git_commit_oid(workspace, "HEAD")
+        if not head or (
+            head != submission["remote_sha"]
+            and worker_workspace._git_output(
+                workspace, "merge-base", "--is-ancestor", submission["remote_sha"], head
+            )[0]
+            != 0
+        ):
+            return "submission_head_mismatch"
+        submitted_at = _proven_time(submission.get("verified_at"))
+        if submitted_at is None:
+            return "submission_time_unproven"
 
-    sealed_at = _proven_time((_own_handoff_block(state, worker) or {}).get("sealed_at"))
-    if sealed_at is None:
-        return "seal_time_unproven"
-    submitted_at = _proven_time(submission.get("verified_at"))
-    if submitted_at is None:
-        return "submission_time_unproven"
     reopened_at = _proven_time(task.get("last_reopened_at"))
     if reopened_at is None and task.get("last_reopened_at"):
         return "reopen_time_unproven"
-    if max(submitted_at, reopened_at or submitted_at) > sealed_at:
-        return "seal_is_from_an_earlier_generation"
+    block = _own_handoff_block(state, worker)
+    if block is not None:
+        sealed_at = _proven_time(block.get("sealed_at"))
+        if sealed_at is None:
+            return "seal_time_unproven"
+        if any(moment is not None and moment > sealed_at for moment in (submitted_at, reopened_at)):
+            return "seal_is_from_an_earlier_generation"
 
     active_statuses = active_worker_statuses(config)
     started_at = _proven_time(worker.get("started_at"))
