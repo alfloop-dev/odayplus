@@ -116,7 +116,7 @@ def _same_task_board_blockers(
 ) -> tuple[list[dict[str, Any]], bool]:
     """Return ``(same_task_blockers, has_open_blocker)`` for board-level blockers."""
 
-    if board_blockers is None:
+    if board_blockers is _UNSET:
         return [], False
     if not isinstance(board_blockers, (list, tuple)):
         return [], True
@@ -124,10 +124,14 @@ def _same_task_board_blockers(
     for item in board_blockers:
         if not isinstance(item, dict):
             return [], True
-        if not task_id or _text(item.get("task_id")) != task_id:
+        raw_task_id = item.get("task_id")
+        if not isinstance(raw_task_id, str) or not raw_task_id.strip():
+            return [], True
+        if not task_id or raw_task_id.strip() != task_id:
             continue
         same_task.append(item)
-        if _text(item.get("status")).lower() != "resolved":
+        raw_status = item.get("status")
+        if not isinstance(raw_status, str) or raw_status.strip().lower() != "resolved":
             return same_task, True
     return same_task, False
 
@@ -160,12 +164,14 @@ def _waiting_for_is_resolved_history(
 def task_has_unresolved_blocker_or_wait(
     task: dict[str, Any],
     *,
-    board_blockers: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
+    board_blockers: Any = _UNSET,
 ) -> bool:
     """Return whether a task record carries an active block, wait, or human gate."""
 
     status = _text(task.get("status")).lower()
     if status == "blocked":
+        return True
+    if task.get("human_continuation_approval") is not None:
         return True
     if _text(task.get("dispatch_hold_reason")):
         return True
@@ -225,8 +231,7 @@ def task_reality_findings(
     branch_exists: bool | None,
     head_has_review_gate: bool | None = None,
     merge_group_recovery: bool | str = False,
-    has_open_blocker: bool = False,
-    board_blockers: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
+    board_blockers: Any = _UNSET,
 ) -> list[dict[str, Any]]:
     """Describe every way ``task`` disagrees with what it names.
 
@@ -242,11 +247,10 @@ def task_reality_findings(
     bound to a committed failure cause still awaiting its reviewer,
     ``"unresolved"`` when a pending failure cause names this route's attempt
     but cannot be resolved, and falsy when no recovery holds it.
-    ``has_open_blocker`` says whether an external/board-level open blocker is
-    known for this task. ``board_blockers`` passes the board-level blocker list
-    so open same-task blockers keep repairs fail-closed and historical
-    ``waiting_for`` retained by ``blocker -> start`` can be verified against
-    the latest resolved same-task blocker.
+    ``board_blockers`` passes the board-level blocker list (or ``_UNSET`` when
+    not supplied by the caller) so open or malformed blockers keep repairs
+    fail-closed and historical ``waiting_for`` retained by ``blocker -> start``
+    can be verified against the latest resolved same-task blocker.
 
     Every finding carries ``repairable``. A repairable finding states the single
     value reality allows; the rest carry only a description.
@@ -384,7 +388,6 @@ def task_reality_findings(
         and not task_has_unresolved_blocker_or_wait(
             task, board_blockers=board_blockers
         )
-        and not has_open_blocker
         and not merge_group_recovery
         and _text(task.get("id"))
         and task.get("next")
@@ -461,8 +464,8 @@ def reconcile_tasks(
     """Reconcile every task, returning one result per task that had findings.
 
     ``probe`` supplies the reality for one task as a mapping with
-    ``pull_request``, ``branch_exists`` and optionally ``head_has_review_gate``
-    and ``merge_group_recovery``.
+    ``pull_request``, ``branch_exists`` and optionally ``head_has_review_gate``,
+    ``merge_group_recovery``, and ``board_blockers``.
     Injecting it keeps this module free of network calls and testable against
     the exact drifts observed in production.
     """
@@ -484,9 +487,7 @@ def reconcile_tasks(
         branch_exists = raw_branch_exists if isinstance(raw_branch_exists, bool) else None
         pull_request = reality["pull_request"] if "pull_request" in reality else _UNSET
         board_blockers = (
-            reality["board_blockers"]
-            if "board_blockers" in reality
-            else reality.get("blockers")
+            reality["board_blockers"] if "board_blockers" in reality else _UNSET
         )
         findings = task_reality_findings(
             task,
@@ -494,7 +495,6 @@ def reconcile_tasks(
             branch_exists=branch_exists,
             head_has_review_gate=reality.get("head_has_review_gate"),
             merge_group_recovery=reality.get("merge_group_recovery") or False,
-            has_open_blocker=bool(reality.get("has_open_blocker")),
             board_blockers=board_blockers,
         )
         if not findings:

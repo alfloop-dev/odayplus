@@ -395,7 +395,8 @@ class BranchDriftTests(unittest.TestCase):
             ("non_dispatchable true", {"non_dispatchable": True}, {"branch_exists": True, "pull_request": None}),
             ("requires_human_approval", {"requires_human_approval": True}, {"branch_exists": True, "pull_request": None}),
             ("pending human gate_status", {"gate_status": "pending_human_ops"}, {"branch_exists": True, "pull_request": None}),
-            ("probe has_open_blocker", {}, {"branch_exists": True, "pull_request": None, "has_open_blocker": True}),
+            ("human continuation approval", {"human_continuation_approval": {"status": "issued"}}, {"branch_exists": True, "pull_request": None}),
+            ("probe board_blockers open", {}, {"branch_exists": True, "pull_request": None, "board_blockers": [{"task_id": "T-1", "status": "open"}]}),
         ]
         for name, overrides, reality in cases:
             with self.subTest(case=name):
@@ -564,7 +565,7 @@ class BranchDriftTests(unittest.TestCase):
         probe_resolved = lambda _t: {  # noqa: E731
             "branch_exists": True,
             "pull_request": None,
-            "has_open_blocker": False,
+            "board_blockers": [],
         }
         benign_results = task_reality.reconcile_tasks([benign], probe=probe_resolved)
         self.assertEqual(len(benign_results), 1)
@@ -623,23 +624,27 @@ class BranchDriftTests(unittest.TestCase):
                 "created_at": "2026-12-27T05:00:00Z",
             }
         ]
-        for key in ("board_blockers", "blockers"):
-            with self.subTest(case="same_task_open", probe_key=key):
-                results = task_reality.reconcile_tasks(
-                    [open_same],
-                    probe=lambda _t, k=key: {
-                        "pull_request": None,
-                        "branch_exists": True,
-                        k: deepcopy(open_blocker),
-                    },
-                )
-                self.assertEqual(results, [])
-                self.assertEqual(open_same, before_open)
+        results = task_reality.reconcile_tasks(
+            [open_same],
+            probe=lambda _t: {
+                "pull_request": None,
+                "branch_exists": True,
+                "board_blockers": deepcopy(open_blocker),
+            },
+        )
+        self.assertEqual(results, [])
+        self.assertEqual(open_same, before_open)
 
         # Malformed board_blockers fails closed.
         for label, bad_blockers in (
+            ("none", None),
+            ("string", "corrupted"),
             ("non_list", {"task_id": "T-BB", "status": "resolved"}),
             ("non_dict_item", ["not-a-dict"]),
+            ("missing_task_id", [{"status": "open"}]),
+            ("empty_task_id", [{"task_id": "", "status": "open"}]),
+            ("non_string_task_id", [{"task_id": 123, "status": "open"}]),
+            ("missing_status", [{"task_id": "T-BB"}]),
             ("empty_status", [{"task_id": "T-BB", "status": ""}]),
         ):
             with self.subTest(case=f"malformed_{label}"):
@@ -657,26 +662,24 @@ class BranchDriftTests(unittest.TestCase):
                 self.assertEqual(candidate, before_bad)
 
         # Same-task resolved blocker (no waiting_for) clears obsolete warning once.
-        for key in ("board_blockers", "blockers"):
-            with self.subTest(case="same_task_resolved", probe_key=key):
-                candidate = {**task, "next": warning}
-                probe = lambda _t, k=key: {  # noqa: E731
-                    "pull_request": None,
-                    "branch_exists": True,
-                    k: [
-                        {
-                            "task_id": "T-BB",
-                            "owner": "Antigravity2",
-                            "waiting_for": "Human/Ops",
-                            "status": "resolved",
-                            "resolved_at": "2026-12-27T05:30:00Z",
-                        }
-                    ],
+        candidate = {**task, "next": warning}
+        probe = lambda _t: {  # noqa: E731
+            "pull_request": None,
+            "branch_exists": True,
+            "board_blockers": [
+                {
+                    "task_id": "T-BB",
+                    "owner": "Antigravity2",
+                    "waiting_for": "Human/Ops",
+                    "status": "resolved",
+                    "resolved_at": "2026-12-27T05:30:00Z",
                 }
-                results = task_reality.reconcile_tasks([candidate], probe=probe)
-                self.assertEqual([f["kind"] for f in results[0]["findings"]], ["branch_missing_resolved"])
-                self.assertNotIn("next", candidate)
-                self.assertEqual(task_reality.reconcile_tasks([candidate], probe=probe), [])
+            ],
+        }
+        results = task_reality.reconcile_tasks([candidate], probe=probe)
+        self.assertEqual([f["kind"] for f in results[0]["findings"]], ["branch_missing_resolved"])
+        self.assertNotIn("next", candidate)
+        self.assertEqual(task_reality.reconcile_tasks([candidate], probe=probe), [])
 
         # Other-task open blocker does not block clearing T-BB's obsolete warning.
         other_open = {**task, "next": warning}
@@ -1882,6 +1885,432 @@ class DriverTests(unittest.TestCase):
                 self.assertEqual(status_path.read_text(encoding="utf-8"), raw_after_clear)
                 self.assertEqual(read_disk_status()["_status_write_revision"], rev_after_clear)
                 self.assertEqual(read_disk_logs(), logs_after_clear)
+
+    def test_isolated_board_blocker_verify_automated_keeps_warning_on_disk(self) -> None:
+        import common
+
+        repo_root = Path(__file__).resolve().parent.parent
+        example_config = repo_root / ".orchestrator" / "config.example.json"
+        ai_status_py = repo_root / "scripts" / "ai_status.py"
+
+        def _make_board_task(task_id: str, **overrides) -> dict:
+            record = {
+                "id": task_id,
+                "title": f"Synthetic {task_id}",
+                "phase": "Synthetic",
+                "owner": "Antigravity",
+                "reviewer": "Claude",
+                "status": "in_progress",
+                "branch": f"task/{task_id}",
+                "depends_on": [],
+                "artifacts": [".orchestrator/task_reality.py"],
+                "acceptance": ["Synthetic check"],
+                "next": "Worker started",
+                "last_update": "2026-12-27T00:00:00Z",
+            }
+            record.update(overrides)
+            return record
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            root = tmp_path / "checkout"
+            root.mkdir()
+            origin = tmp_path / "synthetic-owner" / "synthetic-repo.git"
+            origin.parent.mkdir()
+
+            def git(*args):
+                return subprocess.run(
+                    ["git", *map(str, args)], cwd=root, check=True,
+                    capture_output=True, text=True,
+                ).stdout.strip()
+
+            git("init", "--bare", origin)
+            git("init")
+            git("config", "user.email", "synthetic@example.invalid")
+            git("config", "user.name", "Synthetic test")
+            git("-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "-m", "seed")
+            git("remote", "add", "origin", origin)
+
+            board = tmp_path / "board"
+            scripts_dir = board / "scripts"
+            scripts_dir.mkdir(parents=True)
+            launcher = scripts_dir / "ai-status.sh"
+            launcher.write_text(
+                "#!/bin/bash\n"
+                "set -euo pipefail\n"
+                f'export ORCH_CONFIG_PATH="{example_config}"\n'
+                f'export PANTHEON_CONFIG_PATH="{example_config}"\n'
+                f'exec "{sys.executable}" "{ai_status_py}" "$@"\n',
+                encoding="utf-8",
+            )
+            launcher.chmod(0o755)
+
+            status_path = board / "ai-status.json"
+            activity_log_path = board / "ai-activity-log.jsonl"
+            activity_log_path.write_text("", encoding="utf-8")
+
+            seed_status = {
+                "project": "Synthetic",
+                "sprint": "Synthetic",
+                "objective": "Synthetic blocker->verify_automated reconciliation test",
+                "updated_at": "2026-12-27T00:00:00Z",
+                "tasks": [_make_board_task("T-VA-OPEN")],
+                "agents": [],
+                "handoffs": [],
+                "blockers": [],
+            }
+            status_path.write_text(json.dumps(seed_status, indent=2) + "\n", encoding="utf-8")
+
+            config = {
+                "paths": {
+                    "status_file": str(status_path),
+                    "activity_log": str(activity_log_path),
+                },
+                "github_bus": {"repo": "synthetic-owner/synthetic-repo"},
+                "repositories": {
+                    "pantheon": {
+                        "repo": "synthetic-owner/synthetic-repo",
+                        "local_path": str(root),
+                    }
+                },
+                "supervisor": {"external_command_timeout_seconds": 60},
+            }
+            cli_env = {
+                **os.environ,
+                "AI_NAME": "Antigravity",
+                "ORCH_STATUS_ROOT": str(board),
+                "PANTHEON_STATUS_ROOT": str(board),
+            }
+
+            def read_disk_status() -> dict:
+                return json.loads(status_path.read_text(encoding="utf-8"))
+
+            def read_disk_logs() -> list[dict]:
+                lines = activity_log_path.read_text(encoding="utf-8").splitlines()
+                return [json.loads(line) for line in lines if line.strip()]
+
+            def task_on_disk(board_state: dict, task_id: str) -> dict:
+                return next(t for t in board_state["tasks"] if t["id"] == task_id)
+
+            proc_blk = subprocess.run(
+                [str(launcher), "blocker", "T-VA-OPEN", "Waiting on ops", "Human/Ops"],
+                cwd=board,
+                env=cli_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_blk.returncode, 0, msg=proc_blk.stderr or proc_blk.stdout)
+
+            proc_va = subprocess.run(
+                [str(launcher), "verify_automated", "T-VA-OPEN", "tier0", "evidence://tier0", "Tier0 verified"],
+                cwd=board,
+                env=cli_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_va.returncode, 0, msg=proc_va.stderr or proc_va.stdout)
+
+            after_va = read_disk_status()
+            t_va = task_on_disk(after_va, "T-VA-OPEN")
+            self.assertEqual(t_va["status"], "in_progress")
+            self.assertNotIn("waiting_for", t_va)
+            self.assertEqual(t_va["automated_verification"]["status"], "passed")
+            self.assertTrue(
+                any(
+                    b.get("task_id") == "T-VA-OPEN" and b.get("status") == "open"
+                    for b in after_va.get("blockers", [])
+                )
+            )
+
+            self.dispatch_engine._sync_supervisor_scope()
+            with mock.patch.object(common, "ROOT", root), mock.patch.object(
+                self.dispatch_engine, "_pull_request_record", return_value=None
+            ):
+                # 1. Missing branch writes exact warning once to disk.
+                state = read_disk_status()
+                self.assertTrue(self.dispatch_engine.reconcile_task_reality(config, state))
+                after_missing = read_disk_status()
+                warning = task_on_disk(after_missing, "T-VA-OPEN")["next"]
+                self.assertIn("does not exist on the remote", warning)
+                raw_before_push = status_path.read_text(encoding="utf-8")
+                rev_before_push = after_missing["_status_write_revision"]
+                logs_before_push = read_disk_logs()
+
+                # 2. Push branch: same-task open blocker in top-level status["blockers"]
+                #    must keep the warning intact across two rounds with zero writes.
+                git("push", "origin", "HEAD:refs/heads/task/T-VA-OPEN")
+                state = read_disk_status()
+                self.assertFalse(self.dispatch_engine.reconcile_task_reality(config, state))
+                state = read_disk_status()
+                self.assertFalse(self.dispatch_engine.reconcile_task_reality(config, state))
+                self.assertEqual(status_path.read_text(encoding="utf-8"), raw_before_push)
+                self.assertEqual(read_disk_status()["_status_write_revision"], rev_before_push)
+                self.assertEqual(task_on_disk(read_disk_status(), "T-VA-OPEN")["next"], warning)
+                self.assertEqual(read_disk_logs(), logs_before_push)
+
+    def test_isolated_board_blocker_start_and_historical_waiting_for_roundtrip(self) -> None:
+        import common
+
+        repo_root = Path(__file__).resolve().parent.parent
+        example_config = repo_root / ".orchestrator" / "config.example.json"
+        ai_status_py = repo_root / "scripts" / "ai_status.py"
+
+        def _make_board_task(task_id: str, **overrides) -> dict:
+            record = {
+                "id": task_id,
+                "title": f"Synthetic {task_id}",
+                "phase": "Synthetic",
+                "owner": "Antigravity",
+                "reviewer": "Claude",
+                "status": "in_progress",
+                "branch": f"task/{task_id}",
+                "depends_on": [],
+                "artifacts": [".orchestrator/task_reality.py"],
+                "acceptance": ["Synthetic check"],
+                "next": "Worker started",
+                "last_update": "2026-12-27T00:00:00Z",
+            }
+            record.update(overrides)
+            return record
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            root = tmp_path / "checkout"
+            root.mkdir()
+            origin = tmp_path / "synthetic-owner" / "synthetic-repo.git"
+            origin.parent.mkdir()
+
+            def git(*args):
+                return subprocess.run(
+                    ["git", *map(str, args)], cwd=root, check=True,
+                    capture_output=True, text=True,
+                ).stdout.strip()
+
+            git("init", "--bare", origin)
+            git("init")
+            git("config", "user.email", "synthetic@example.invalid")
+            git("config", "user.name", "Synthetic test")
+            git("-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "-m", "seed")
+            git("remote", "add", "origin", origin)
+
+            board = tmp_path / "board"
+            scripts_dir = board / "scripts"
+            scripts_dir.mkdir(parents=True)
+            launcher = scripts_dir / "ai-status.sh"
+            launcher.write_text(
+                "#!/bin/bash\n"
+                "set -euo pipefail\n"
+                f'export ORCH_CONFIG_PATH="{example_config}"\n'
+                f'export PANTHEON_CONFIG_PATH="{example_config}"\n'
+                f'exec "{sys.executable}" "{ai_status_py}" "$@"\n',
+                encoding="utf-8",
+            )
+            launcher.chmod(0o755)
+
+            status_path = board / "ai-status.json"
+            activity_log_path = board / "ai-activity-log.jsonl"
+            activity_log_path.write_text("", encoding="utf-8")
+
+            seed_status = {
+                "project": "Synthetic",
+                "sprint": "Synthetic",
+                "objective": "Synthetic blocker->start & historical waiting_for test",
+                "updated_at": "2026-12-27T00:00:00Z",
+                "tasks": [
+                    _make_board_task("T-START"),
+                    _make_board_task("T-HIST-DRV", waiting_for="Human/Ops"),
+                ],
+                "agents": [],
+                "handoffs": [],
+                "blockers": [
+                    {
+                        "task_id": "T-HIST-DRV",
+                        "owner": "Antigravity",
+                        "waiting_for": "Human/Ops",
+                        "message": "Historical resolved blocker",
+                        "status": "resolved",
+                        "created_at": "2026-12-27T00:00:00Z",
+                        "resolved_at": "2026-12-27T00:30:00Z",
+                    },
+                    {
+                        "task_id": "T-OTHER",
+                        "owner": "Claude",
+                        "waiting_for": "Human/Ops",
+                        "message": "Unrelated open blocker on another task",
+                        "status": "open",
+                        "created_at": "2026-12-27T00:45:00Z",
+                    },
+                ],
+            }
+            status_path.write_text(json.dumps(seed_status, indent=2) + "\n", encoding="utf-8")
+
+            config = {
+                "paths": {
+                    "status_file": str(status_path),
+                    "activity_log": str(activity_log_path),
+                },
+                "github_bus": {"repo": "synthetic-owner/synthetic-repo"},
+                "repositories": {
+                    "pantheon": {
+                        "repo": "synthetic-owner/synthetic-repo",
+                        "local_path": str(root),
+                    }
+                },
+                "supervisor": {"external_command_timeout_seconds": 60},
+            }
+            cli_env = {
+                **os.environ,
+                "AI_NAME": "Antigravity",
+                "ORCH_STATUS_ROOT": str(board),
+                "PANTHEON_STATUS_ROOT": str(board),
+            }
+
+            def read_disk_status() -> dict:
+                return json.loads(status_path.read_text(encoding="utf-8"))
+
+            def read_disk_logs() -> list[dict]:
+                lines = activity_log_path.read_text(encoding="utf-8").splitlines()
+                return [json.loads(line) for line in lines if line.strip()]
+
+            def task_on_disk(board_state: dict, task_id: str) -> dict:
+                return next(t for t in board_state["tasks"] if t["id"] == task_id)
+
+            # Formal CLI blocker -> start resolves ordinary worker blocker.
+            proc_blk = subprocess.run(
+                [str(launcher), "blocker", "T-START", "Waiting on Claude", "Claude"],
+                cwd=board,
+                env=cli_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_blk.returncode, 0, msg=proc_blk.stderr or proc_blk.stdout)
+
+            proc_start = subprocess.run(
+                [str(launcher), "start", "T-START", "Resuming work"],
+                cwd=board,
+                env=cli_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_start.returncode, 0, msg=proc_start.stderr or proc_start.stdout)
+
+            after_start = read_disk_status()
+            t_start = task_on_disk(after_start, "T-START")
+            self.assertEqual(t_start["status"], "in_progress")
+            self.assertNotIn("waiting_for", t_start)
+            start_blockers = [b for b in after_start["blockers"] if b.get("task_id") == "T-START"]
+            self.assertEqual(len(start_blockers), 1)
+            self.assertEqual(start_blockers[0]["status"], "resolved")
+            self.assertTrue(start_blockers[0].get("resolved_at"))
+            blockers_snapshot = deepcopy(after_start["blockers"])
+
+            self.dispatch_engine._sync_supervisor_scope()
+            with mock.patch.object(common, "ROOT", root), mock.patch.object(
+                self.dispatch_engine, "_pull_request_record", return_value=None
+            ):
+                # 1. Both branches missing: exact warnings written once for both tasks.
+                state = read_disk_status()
+                self.assertTrue(self.dispatch_engine.reconcile_task_reality(config, state))
+                after_missing = read_disk_status()
+                self.assertIn("does not exist on the remote", task_on_disk(after_missing, "T-START")["next"])
+                self.assertIn("does not exist on the remote", task_on_disk(after_missing, "T-HIST-DRV")["next"])
+                start_before = deepcopy(task_on_disk(after_missing, "T-START"))
+                hist_before = deepcopy(task_on_disk(after_missing, "T-HIST-DRV"))
+                logs_after_missing = len(read_disk_logs())
+
+                # 2. Push both branches: round 1 clears ONLY `next` on both tasks while
+                #    preserving resolved blockers, historical waiting_for, and unrelated open blocker.
+                git("push", "origin", "HEAD:refs/heads/task/T-START")
+                git("push", "origin", "HEAD:refs/heads/task/T-HIST-DRV")
+                state = read_disk_status()
+                self.assertTrue(self.dispatch_engine.reconcile_task_reality(config, state))
+                after_clear = read_disk_status()
+                self.assertEqual(
+                    task_on_disk(after_clear, "T-START"),
+                    {k: v for k, v in start_before.items() if k != "next"},
+                )
+                self.assertEqual(
+                    task_on_disk(after_clear, "T-HIST-DRV"),
+                    {k: v for k, v in hist_before.items() if k != "next"},
+                )
+                self.assertEqual(task_on_disk(after_clear, "T-HIST-DRV")["waiting_for"], "Human/Ops")
+                self.assertEqual(after_clear["blockers"], blockers_snapshot)
+                new_logs = read_disk_logs()[logs_after_missing:]
+                self.assertEqual(
+                    sorted((e["type"], e["task_id"]) for e in new_logs),
+                    [
+                        ("task_reality_repaired", "T-HIST-DRV"),
+                        ("task_reality_repaired", "T-START"),
+                    ],
+                )
+                rev_after_clear = after_clear["_status_write_revision"]
+                raw_after_clear = status_path.read_text(encoding="utf-8")
+                logs_after_clear = read_disk_logs()
+
+                # 3. Round 2 produces zero disk writes and zero new logs.
+                state = read_disk_status()
+                self.assertFalse(self.dispatch_engine.reconcile_task_reality(config, state))
+                self.assertEqual(status_path.read_text(encoding="utf-8"), raw_after_clear)
+                self.assertEqual(read_disk_status()["_status_write_revision"], rev_after_clear)
+                self.assertEqual(read_disk_logs(), logs_after_clear)
+
+    def test_corrupted_board_blockers_fail_closed_without_suppressing_independent_alerts(self) -> None:
+        config, _ = self._local_repo_config()
+        warn_task = _todo_task(id="T-1", status="in_progress", branch="task/T-1")
+        warning = task_reality.unrepairable_summary(
+            warn_task["id"],
+            task_reality.task_reality_findings(warn_task, pull_request=None, branch_exists=False),
+        )
+        malformed_cases = [
+            ("none", None),
+            ("string", "corrupted"),
+            ("dict", {"task_id": "T-1", "status": "resolved"}),
+            ("non_dict_item", ["not-a-dict"]),
+            ("missing_task_id", [{"status": "open"}]),
+            ("empty_task_id", [{"task_id": "", "status": "open"}]),
+            ("non_string_task_id", [{"task_id": 123, "status": "open"}]),
+            ("empty_status", [{"task_id": "T-1", "status": ""}]),
+            ("missing_status", [{"task_id": "T-1"}]),
+        ]
+        for label, bad_blockers in malformed_cases:
+            with self.subTest(blockers=label):
+                t_warn = {**warn_task, "next": warning}
+                t_closed = _task(id="T-CLOSED", status="in_progress", branch="task/T-CLOSED", pr_number=99)
+                status = {
+                    "tasks": [t_warn, t_closed],
+                    "blockers": deepcopy(bad_blockers),
+                }
+                warn_before = deepcopy(t_warn)
+
+                def fake_pr(pr_number: int, _repo: str):
+                    if pr_number == 99:
+                        return _pr(number=99, state="CLOSED", merged=False, headRefName="task/T-CLOSED")
+                    return None
+
+                with mock.patch.object(
+                    self.dispatch_engine, "_remote_branch_names", return_value={"task/T-1", "task/T-CLOSED"}
+                ), mock.patch.object(
+                    self.dispatch_engine, "_pull_request_record", side_effect=fake_pr
+                ), mock.patch.object(
+                    self.dispatch_engine, "write_activity_log", create=True
+                ) as log_mock, mock.patch.object(
+                    self.dispatch_engine, "commit_canonical_task_transition"
+                ) as commit_mock:
+                    first_changed = self.dispatch_engine.reconcile_task_reality(config, status)
+                    second_changed = self.dispatch_engine.reconcile_task_reality(config, status)
+
+                self.assertTrue(first_changed)
+                self.assertFalse(second_changed)
+                self.assertEqual(t_warn, warn_before)
+                self.assertIn("closed without merging", t_closed["next"])
+                self.assertEqual(log_mock.call_count, 1)
+                self.assertEqual(log_mock.call_args.args[1]["type"], "task_reality_unresolved")
+                self.assertEqual(log_mock.call_args.args[1]["task_id"], "T-CLOSED")
+                commit_mock.assert_called_once()
 
     def test_repeated_reconcile_preserves_approvals_routes_and_avoids_extra_repairs(self) -> None:
         config, _ = self._local_repo_config()

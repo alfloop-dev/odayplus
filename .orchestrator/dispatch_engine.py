@@ -565,13 +565,16 @@ def reconcile_task_reality(config: dict[str, Any], status: dict[str, Any]) -> bo
         # A route bound to a committed merge_group recovery cause is that
         # recovery's admission record, not a stale merge attempt; a recovery
         # the cause rule cannot resolve keeps it as evidence, fail-closed.
-        return {
+        reality: dict[str, Any] = {
             "pull_request": _pull_request_record(pr_number, str(this_repo)) if pr_number > 0 else None,
             "branch_exists": str(task.get("branch") or "") in remote_branches,
             "merge_group_recovery": runtime_ai_status.merge_group_route_recovery_hold(
                 task, status.get("handoffs")
             ),
         }
+        if "blockers" in status:
+            reality["board_blockers"] = status["blockers"]
+        return reality
 
     results = task_reality.reconcile_tasks(tasks, probe=probe)
     if not results:
