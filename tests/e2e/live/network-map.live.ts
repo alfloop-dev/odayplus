@@ -66,15 +66,20 @@ async function assertAttributionAndTermsAccessible(
       { label: "canvas", rect: canvasEl.getBoundingClientRect() },
       { label: "viewport", rect: { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight } },
     ];
-    for (let node = linkEl.parentElement; node; node = node.parentElement) {
+    for (let node = linkEl.parentElement; node && node !== document.body && node !== document.documentElement; node = node.parentElement) {
       const style = getComputedStyle(node);
-      if (
-        ["hidden", "clip", "scroll", "auto"].includes(style.overflowX) ||
-        ["hidden", "clip", "scroll", "auto"].includes(style.overflowY)
-      ) {
+      const clipsX = ["hidden", "clip", "scroll", "auto"].includes(style.overflowX);
+      const clipsY = ["hidden", "clip", "scroll", "auto"].includes(style.overflowY);
+      if (clipsX || clipsY) {
+        const nodeRect = node.getBoundingClientRect();
         bounds.push({
           label: `clipping-ancestor:${node.getAttribute("data-testid") || node.tagName.toLowerCase()}`,
-          rect: node.getBoundingClientRect(),
+          rect: {
+            left: clipsX ? nodeRect.left : -Infinity,
+            right: clipsX ? nodeRect.right : Infinity,
+            top: clipsY ? nodeRect.top : -Infinity,
+            bottom: clipsY ? nodeRect.bottom : Infinity,
+          },
         });
       }
     }
