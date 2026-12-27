@@ -8,22 +8,37 @@ owned by ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001.
 
 ## Journeys
 
+The six journeys declare **`3+3+3+4+2+2 = 17` actor role slots** in total
+(`JOURNEYS_BY_ID`), including **two foreign-tenant slots**
+(`operations.foreign_reader` and `governance.foreign_exporter`) belonging to and
+managed by `foreign_tenant_id`:
+
 | Journey | Web selector | Actors (business roles) | Write → readback → audit |
 |---|---|---|---|
-| operations | `/operator?ws=store` | operations_manager; denied regional_supervisor | Store Ops transition → action-specific status/owner/SLA outcome (transfer changes owner, not status/history) → `operator.store_ops.issue_transition` |
-| growth | `/operator?ws=growth&gtab=priceops` | pricing_manager + marketing_manager; denied marketing_manager/operations_manager | PriceOps action → canonical per-action audit; authorized non-empty AdLift campaign job → `succeeded` → fresh durable report with model/feature/snapshot provenance |
-| expansion | `/operator?ws=network` | executive planner + distinct executive approver; denied marketing_manager/pricing_manager | Existing operator NetPlan solve → fresh projection and canonical solve timestamp → real browser disclosure → submit/approve with named receipt → solve/decision audit |
-| governance | `/operator?ws=govern` | operations_manager/executive; denied expansion_user | capture this business decision ID → same new durable decision/authorized terminal status/reason/account → matching new actor/action/target/reason audit |
-| franchise | `/franchisee` | franchisee; denied operations_manager | own-store field report → own-store reports → audit |
-| intake | `/operator?ws=network&tab=intake` | expansion_user; denied pricing_manager | assisted intake decision → fresh decision/audit and durable target listing (create/revise/duplicate), or quarantine/reject outcome; blocked-source probe must be refused or durably quarantined without retrieval |
+| operations (3) | `/operator?ws=store` | `primary`: `operations_manager`; `foreign_reader` (foreign tenant): `operations_manager`; `denied`: `regional_supervisor`/`franchisee`/`pricing_manager` | `foreign_reader` reads the same foreign issue before and after the home tenant's content-free 403/404 refusal; Store Ops transition → action-specific status/owner/SLA outcome (transfer changes owner, not status/history) → `operator.store_ops.issue_transition` |
+| growth (3) | `/operator?ws=growth&gtab=priceops` | `primary`: `pricing_manager`; `marketer`: `marketing_manager`; `denied`: `marketing_manager`/`operations_manager` | PriceOps action → canonical per-action audit; authorized non-empty AdLift campaign job → `succeeded` → fresh durable report with model/feature/snapshot provenance |
+| expansion (3) | `/operator?ws=network` | `primary`: `executive` (RBAC also requires `expansion_user` for `listing` view/update); `approver`: distinct `executive`; `denied`: `marketing_manager`/`pricing_manager` | Existing operator NetPlan solve → fresh projection and canonical solve timestamp → real browser disclosure → submit/approve with named receipt → solve/decision audit |
+| governance (4) | `/operator?ws=govern` | `primary`: `operations_manager`/`executive`; `exporter`: `auditor`/`compliance_officer` (RBAC also requires `site_reviewer` + `HIGHLY_RESTRICTED`); `foreign_exporter` (foreign tenant): `auditor`/`compliance_officer` (same RBAC/clearance); `denied`: `expansion_user`/`marketing_manager` | capture this business decision ID → same new durable decision/authorized terminal status/reason/account → matching new actor/action/target/reason audit; canonical SiteScore evidence package export → durable export histories + `audit.evidence_export.v1` |
+| franchise (2) | `/franchisee` | `primary`: `franchisee` (explicit `store_ids`); `denied`: `operations_manager` | own-store field report → own-store reports → audit |
+| intake (2) | `/operator?ws=network&tab=intake` | `primary`: `site_reviewer` (RBAC also requires `expansion_user` for `listing:UPDATE`); `denied`: `pricing_manager`/`franchisee` | assisted intake decision → fresh decision/audit and durable target listing (create/revise/duplicate), or quarantine/reject outcome; blocked-source probe must be refused or durably quarantined without retrieval |
 
 Every journey signs in through the Web password form (`POST /login`, session
 cookie, BFF proxy). No bearer, role or tenant header is injected. Each account
 must be refused `/api/v1/operator/users`, because `platform_admin` is never
-promoted into a business role. Every journey also proves two negative probes
+promoted into a business role. Every journey also proves negative probes
 against the live system:
 
-- a foreign-tenant or foreign-store record from the scope is refused (403/404/422);
+- a foreign-tenant or foreign-store record from the scope is refused
+  (`403/404/422`; `403/404` for Store Ops issues and evidence exports). For
+  `operations`, a refusal alone does **not** prove isolation because a
+  nonexistent issue returns the same 404: `operations.foreign_reader` (an
+  `operations_manager` in `foreign_tenant_id`; if store-scoped, `store_ids`
+  must belong to that foreign tenant and cover `foreign_records.store_id`, never
+  the home store) must read back the exact same `foreign_records.issue_id`
+  (`200`, matching `issue.id`, `issue.tenantId`, and consistent `issue.storeId`)
+  both **before and after** the home tenant's content-free refusal. For
+  `governance`, `foreign_exporter` independently verifies foreign-tenant
+  export isolation alongside `403/404` export refusal;
 - the denied account's write is refused (401/403) and the record stays unchanged.
 
 ## Inputs
@@ -31,8 +46,9 @@ against the live system:
 | Input | Purpose |
 |---|---|
 | `ODP_RELEASE_MANIFEST_PATH`, `ODP_RELEASE_MANIFEST_DIGEST`, `ODAY_RELEASE_SHA` | The immutable admitted manifest. Its sealed `release_profile` decides admission. |
-| `ODP_LIVE_JOURNEY_SCOPE_PATH` | Scope authorization (`kind: odp.live-business-journey-scope`, `schema_version: 2`), bound to the release SHA and manifest digest. It names `authorized_by` and `authorization_ref`, and per journey: `tenant_id`, `foreign_tenant_id`, `actors` (usernames), `account_ids` (authoritative account UUIDs per slot), `records`, `foreign_records`, `writes.<key>.{action, body}`, and `approval_ref` where a named approval is required. The intake journey also needs `writes.policy_probe.{source_ref, body}`. |
-| `ODP_LIVE_JOURNEY_<ID>[_<SLOT>]_USERNAME/_PASSWORD` | Business accounts per slot (`primary`, `approver`, `marketer`, `denied`). Each must be exactly the account the scope authorizes. |
+| `ODP_LIVE_JOURNEY_SCOPE_PATH` | Scope authorization (`kind: odp.live-business-journey-scope`, `schema_version: 2`), bound to the release SHA and manifest digest. It names `authorized_by` and `authorization_ref`, and per journey: `tenant_id`, `foreign_tenant_id`, `actors` (usernames), `account_ids` (authoritative account UUIDs for all 17 slots, including `operations.foreign_reader` and `governance.foreign_exporter`), `records`, `foreign_records`, `writes.<key>.{action, body}`, and `approval_ref` where a named approval is required. The intake journey also needs `writes.policy_probe.{source_ref, body}`. |
+| `ODP_LIVE_JOURNEY_<ID>[_<SLOT>]_USERNAME/_PASSWORD` | Business accounts per slot (`ACTOR_SLOTS`: `primary`, `approver`, `marketer`, `exporter`, `foreign_exporter`, `foreign_reader`, `denied`). Each must be exactly the account the scope authorizes. |
+| `ODP_DEV_ADMIN_USERNAME/_PASSWORD`, `ODP_DEV_FOREIGN_ADMIN_USERNAME/_PASSWORD` | SIMULATED read-only identity provenance readers. Each administrator may read only its own tenant's users and identity audit trail: `ODP_DEV_ADMIN_*` covers `SIMULATED_TENANT_ID`, and `ODP_DEV_FOREIGN_ADMIN_*` covers `FOREIGN_ACTOR_SLOTS` (`operations.foreign_reader` and `governance.foreign_exporter`). |
 | `ODP_LIVE_E2E_WEB_URL`, `ODP_LIVE_E2E_API_URL`, `ODP_API_INVOKER_TOKEN` | Deployed Web origin and independent API origin. Both must bind the admitted release through the side-effect-free `/api/v1/platform/release-identity`; the authenticated Web BFF additionally reports its own SHA/profile/manifest digest using the same upstream resolver as business writes. No `/readiness` provider probes are performed. |
 
 ## Fail-closed semantics
@@ -96,7 +112,11 @@ against the live system:
 - Store Ops verifies the expected outcome of the authorized action, including
   the precise transfer owner. Noop or inadmissible transitions block before
   writes; timestamps, unrelated history or concurrent state changes do not
-  count as that action's business outcome.
+  count as that action's business outcome. Cross-tenant issue isolation requires
+  `operations.foreign_reader` (`operations_manager` in `foreign_tenant_id`, with
+  any explicit `store_ids` belonging to that foreign tenant and excluding the
+  home store) to read back the same `foreign_records.issue_id` both before and
+  after the home tenant's content-free `403/404` refusal.
 - Missing server-owned admitted manifest-digest metadata is `BLOCKED`. Setting
   caller variables is not a deployment binding. This engineering task does not
   change deployment workflows or authorize any actual live execution.
@@ -106,10 +126,15 @@ against the live system:
   `web`. A misbehaving live system is `FAILED`: `tenant-isolation`,
   `authorization`, `business-write`, `durable-readback`, `audit`, `worker`,
   `disclosure`, `policy` or `data-binding`. Nothing is skipped into green.
-- The receipt records the source SHA, manifest digest, sealed profile, actor
-  subjects and tenant, selector, command and exit code, before/after record
-  identity, correlation ids, audit and job references, and a request ledger. It
-  never holds a password, cookie or token. It is sealed with `receipt_digest`.
+- The sealed receipt contract is **`kind: odp.live-business-journeys`,
+  `schema_version: 3`** (requiring `evidence_class` — `LIVE` or `SIMULATED` —
+  and `runner` identity; v1/v2 receipts are rejected), while scope
+  authorization remains **`schema_version: 2`**. `SIMULATED` receipts always
+  carry `full_acceptance_eligible=false`. The receipt records the source SHA,
+  manifest digest, sealed profile, actor subjects and tenant, selector, command
+  and exit code, before/after record identity, correlation ids, audit and job
+  references, and a request ledger. It never holds a password, cookie or token.
+  It is sealed with `receipt_digest`.
 
 ## Gate binding
 
