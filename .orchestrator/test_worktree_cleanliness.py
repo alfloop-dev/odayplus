@@ -953,6 +953,17 @@ class ProtectedBodyDomainTests(SyntheticBodyDomain, unittest.TestCase):
         (heads / "two").write_text("ref: refs/heads/one\n", encoding="utf-8")
         (shared / "HEAD").write_text("ref:refs/heads/one\n", encoding="utf-8")
         self.assertIsNone(wc.git_metadata_source_refusal(self.seed))  # a loop ends; Git refuses it itself
+        # A pushed ``one`` leaves no room for a pushed ``one/below``: absent, not unsafe -- unless ``one`` is an alias.
+        pushed = shared / "refs" / "remotes" / "origin" / "one"
+        pushed.parent.mkdir(parents=True, exist_ok=True)
+        (shared / "HEAD").write_text("ref: refs/heads/one/below\n", encoding="utf-8")
+        pushed.write_bytes(secret.read_bytes())
+        self.assertIsNone(wc.git_metadata_source_refusal(self.seed))
+        pushed.unlink()
+        pushed.symlink_to(secret)
+        self.assertIn("refs/remotes/origin/one", wc.git_metadata_source_refusal(self.seed) or "")
+        pushed.unlink()
+        (shared / "HEAD").write_text("ref:refs/heads/one\n", encoding="utf-8")
         (heads / "two").write_text("ref: refs/bisect/bad\n", encoding="utf-8")
         (shared / "refs" / "bisect").mkdir(exist_ok=True)
         (shared / "refs" / "bisect" / "bad").symlink_to(secret)

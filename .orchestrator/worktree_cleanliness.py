@@ -409,8 +409,10 @@ def _source_refusal(base: Path, name: str) -> str | None:
             metadata = (base / candidate).lstat()
             if stat.S_ISDIR(metadata.st_mode):
                 continue
-            if candidate != name or not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
                 return f"unreadable_metadata: {label}"
+            if candidate != name:
+                return None  # nothing lies below a file: looking for ``name`` there opens neither
     except FileNotFoundError:
         return None
     except OSError:
@@ -493,7 +495,7 @@ def _ref_chain_refusal(places: Iterable[Path], names: Iterable[str]) -> str | No
                 continue  # no loose ref of that name: it is packed or absent
             try:
                 target = _symbolic_ref_target(base / name)
-            except FileNotFoundError:
+            except (FileNotFoundError, NotADirectoryError):
                 continue
             except OSError:
                 return f"unreadable_metadata: {name}"
