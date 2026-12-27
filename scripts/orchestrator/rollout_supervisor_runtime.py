@@ -64,6 +64,14 @@ HUMAN_ACTORS = frozenset({"human/ops", "human", "ops"})
 # Proof needs one completed loop of the new process, which took 31s on the live
 # fleet on 2026-11-06 and grows with the amount of work queued.
 LOADED_RUNTIME_PROOF_TIMEOUT_SECONDS = 300.0
+# On 2026-12-27 a first loop took 380s, so one that is demonstrably under way
+# gets longer. A loop stamps its heartbeat only when it starts, and the watchdog
+# takes one for stale after 900s by default: this decides before a scheduled run
+# would replace the supervisor.
+FIRST_LOOP_TIMEOUT_SECONDS = 840.0
+# A loop is under way while the commands it runs keep finishing. One of them may
+# take the configured limit for external commands, which is 180s on the live fleet.
+FIRST_LOOP_STALL_SECONDS = 240.0
 LOADED_RUNTIME_PROOF_POLL_SECONDS = 1.0
 
 
@@ -444,6 +452,24 @@ def watchdog_decision_failure(result: Any) -> str | None:
     return f"watchdog did not recover the supervisor: decision={decision} reason={reason} new_pid={new_pid}"
 
 
+class FirstLoopUnfinished(str):
+    """The one failure that waiting can settle: all else is proven, and the first loop has started and not failed."""
+
+
+def finished_commands_mark(pid: int) -> int | None:
+    """A number that changes whenever a command ``pid`` ran has finished and was collected, or None.
+
+    The page faults of its collected children, from the kernel: no other process
+    can add to them. Neither can a supervisor that hangs, spins, or polls a
+    command or lock that never comes back, and any command that ran has some.
+    """
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text(errors="replace").rpartition(")")[2].split()
+        return int(fields[8])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
 def loaded_runtime_failure(context: WatchdogContext, runtime: Path, code_sha: str, digest: str, pid: int) -> str | None:
     """Why ``pid`` is not yet proven to be the one supervisor serving ``runtime``, or None."""
     running = common.iter_supervisor_pids(runtime)
@@ -465,7 +491,15 @@ def loaded_runtime_failure(context: WatchdogContext, runtime: Path, code_sha: st
     if not health.get("healthy"):
         return f"supervisor {pid} is unhealthy: {health.get('reason')}"
     if supervisor.get("lifecycle") != "running" or not supervisor.get("last_successful_loop_at"):
-        return f"supervisor {pid} has not completed a loop: lifecycle={supervisor.get('lifecycle')}"
+        failure = f"supervisor {pid} has not completed a loop: lifecycle={supervisor.get('lifecycle')}"
+        if supervisor.get("last_loop_error"):
+            return f"{failure} last_loop_error={supervisor.get('last_loop_error')}"
+        under_way = (
+            supervisor.get("lifecycle") == "running"
+            and supervisor.get("last_loop_started_at")
+            and not supervisor.get("last_loop_finished_at")
+        )
+        return FirstLoopUnfinished(failure) if under_way else failure
     return None
 
 
@@ -483,9 +517,14 @@ def wait_for_loaded_runtime(context: WatchdogContext, runtime: Path, code_sha: s
     ``runtime`` is reachable as soon as it is selected, so a scheduled run can
     start it before this rollout does, or meanwhile. Only one of the two gets the
     singleton lock and the other exits; whichever stays is held to the same proof.
+
+    Only a completed loop is that proof. Past the usual deadline it is awaited
+    just as long as nothing else is missing and the same supervisor is seen to
+    get on with its first loop, and never beyond ``FIRST_LOOP_TIMEOUT_SECONDS``.
     """
-    failure = "the watchdog started none"
-    deadline = time.monotonic() + LOADED_RUNTIME_PROOF_TIMEOUT_SECONDS
+    failure: str = "the watchdog started none"
+    began = time.monotonic()
+    watched, mark, progressed_at = None, None, None
     while True:
         context.claim.require()
         if pid is None or not common.pid_is_alive(pid):
@@ -497,6 +536,7 @@ def wait_for_loaded_runtime(context: WatchdogContext, runtime: Path, code_sha: s
             if len(running) == 1:
                 pid = running[0]
                 rely_on_start(context, runtime, pid)
+        was_unfinished = isinstance(failure, FirstLoopUnfinished)
         failure = (
             loaded_runtime_failure(context, runtime, code_sha, digest, pid) if pid
             else f"expected only one supervisor of {runtime}: running={running}"
@@ -504,8 +544,25 @@ def wait_for_loaded_runtime(context: WatchdogContext, runtime: Path, code_sha: s
         if failure is None:
             print(f"supervisor_proven pid={pid} runtime={runtime} code={code_sha} config={digest}")
             return None
-        if time.monotonic() >= deadline:
-            return f"timed out: {failure}"
+        now = time.monotonic()
+        seen = finished_commands_mark(pid) if pid else None
+        if pid != watched:
+            # What one supervisor got done says nothing about the next.
+            watched, mark, progressed_at, was_unfinished = pid, seen, None, False
+        elif seen is not None and seen != mark:
+            if mark is not None:
+                progressed_at = now
+            mark = seen
+        if now - began >= FIRST_LOOP_TIMEOUT_SECONDS:
+            return f"timed out: {failure} after {FIRST_LOOP_TIMEOUT_SECONDS:.0f}s"
+        if now - began >= LOADED_RUNTIME_PROOF_TIMEOUT_SECONDS:
+            if isinstance(failure, FirstLoopUnfinished):
+                if progressed_at is None or now - progressed_at >= FIRST_LOOP_STALL_SECONDS:
+                    return f"timed out: {failure}; its first loop shows no progress"
+            elif not was_unfinished:
+                # Anything else has to be seen twice in a row: a command the
+                # supervisor is just starting looks like a second supervisor.
+                return f"timed out: {failure}"
         time.sleep(LOADED_RUNTIME_PROOF_POLL_SECONDS)
 
 
