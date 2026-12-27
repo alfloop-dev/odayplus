@@ -921,6 +921,9 @@ def _zero_exit_quota_failure(
 # Statuses in which a poll can be the first to see that an owner run is gone.
 # A run that handed its work on is not listed: its successor uses the checkout.
 OWNER_EXIT_STATUSES = frozenset({"running", "stalled", "waiting_approval", "suspended_approval"})
+# Parked runs whose wrapper exited while a child or tracked writer is still
+# alive keep their status and slot until those processes exit.
+PARKED_LIVE_WRITER_STATUSES = frozenset({"waiting_approval", "suspended_approval", "manual_pending"})
 
 
 def _owner_run_with_card_in_review(
@@ -1400,7 +1403,11 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
             else None
         )
         if worker.get("queue_event_id") and worker.get("queue_event_id") not in valid_queue_event_ids:
-            if worker.get("status") in {"running", "waiting_approval", "retry_backoff", "manual_pending", "stalled"} and not pid_is_alive(worker.get("pid")):
+            if (
+                worker.get("status") in {"running", "waiting_approval", "retry_backoff", "manual_pending", "stalled"}
+                and not pid_is_alive(worker.get("pid"))
+                and not worker_writers_are_alive(worker)
+            ):
                 task_status = str(task_map.get(worker.get("task_id"), {}).get("status") or "").lower()
                 # Preserve before the record is dropped, not after: `workers.pop`
                 # is the last moment anything knows where this worker's
@@ -1482,15 +1489,36 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
         worktree_preserved = False
         observed_task = task_map.get(str(worker.get("task_id") or ""))
         writers_remain = False
-        if not alive and worker.get("status") in OWNER_EXIT_STATUSES:
-            writers_remain = _owner_exit_has_live_writers(config, state, worker, observed_task)
-            if not writers_remain:
-                # This poll read the board before it saw the exit, and the run may
-                # have submitted in between. Its writers are gone, so what the
-                # board says now is what every branch below has to settle.
-                live_task = worker_workspace.canonical_task_record(config, worker.get("task_id"))
-                if live_task is not None:
-                    task_map[str(worker.get("task_id"))] = live_task
+        if not alive:
+            if (
+                not process_alive
+                and not runner_reports_failure
+                and worker.get("status") in PARKED_LIVE_WRITER_STATUSES
+                and worker_writers_are_alive(worker)
+            ):
+                # A parked run whose wrapper is gone still occupies its slot while
+                # a child or tracked writer is alive. Keep it active until those
+                # processes exit instead of killing, reaping, or failing it.
+                writers_remain = True
+            elif worker.get("status") in OWNER_EXIT_STATUSES:
+                writers_remain = _owner_exit_has_live_writers(config, state, worker, observed_task)
+                if not writers_remain:
+                    # This poll read the board before it saw the exit, and the run may
+                    # have submitted in between. Its writers are gone, so what the
+                    # board says now is what every branch below has to settle.
+                    live_task = worker_workspace.canonical_task_record(config, worker.get("task_id"))
+                    if live_task is not None:
+                        task_map[str(worker.get("task_id"))] = live_task
+            if (
+                not writers_remain
+                and not process_alive
+                and worker.get("status") in PARKED_LIVE_WRITER_STATUSES
+                and not _quota_exit_fences_itself(config, worker, observed_task)
+                and worker_writers_are_alive(worker)
+            ):
+                # Even after a failed runner marker, a non-owner parked run keeps
+                # its slot until lingering child or tracked writers exit.
+                writers_remain = True
 
         # Bind the result before releasing this run's helper claim. A replacement
         # generation must never inherit its exit or its failure.
@@ -1525,7 +1553,7 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
             worker,
             task_map,
             now=now,
-            alive=alive,
+            alive=alive or writers_remain,
             runner_reports_failure=runner_reports_failure,
         )
         # The exit of a stopped helper belongs to the original lease.
