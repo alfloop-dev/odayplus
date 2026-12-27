@@ -15,10 +15,13 @@ import itertools
 import json
 import signal
 import sys
+import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -630,9 +633,9 @@ def test_a_recovery_that_pauses_between_two_proof_days_continues(dev: Dev, capsy
         patch.setattr(dev.driver, "pause_before", pause)
         code, output = dev.operate("reread", capsys, "4-4", RECOVER_RUN_ID=",".join([*first, *second]))
     assert code == 0 and "PAUSED next_step=4" in output, output
-    # Each order is projected twice: once in the rehearsal and once for real.
+    # Each order is projected once inside the guarded canonical transaction.
     assert estimates == [
-        2 * dev.source.count(SourceKind.ORDERS, BackfillWindow(*day, "count")) * dev.driver.SECONDS_PER_ROW
+        dev.source.count(SourceKind.ORDERS, BackfillWindow(*day, "count")) * dev.driver.SECONDS_PER_ROW
         + dev.driver.STEP_OVERHEAD_SECONDS for day in PROOF_DAYS
     ]
     _one_reread_of_the_day(dev, before, first)
@@ -867,6 +870,238 @@ def test_an_order_that_changes_after_the_read_does_not_reach_the_pipeline(dev: D
     assert len(loads) > 1 and loads[-1] == changed and documents[changed]["amount"] == 1.0
     _one_reread_of_the_day(dev, before, cut)
     assert dev.plane.clocks() == clocks
+
+
+def _wait_for_pg_lock_waiter(dev: Dev, *, locktype: str | None = None, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if locktype is None:
+            rows = dev.plane.sql("SELECT 1 FROM pg_locks WHERE NOT granted")
+        else:
+            rows = dev.plane.sql(
+                "SELECT 1 FROM pg_locks WHERE locktype = %s AND NOT granted", locktype
+            )
+        if rows:
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"timed out waiting for a blocked pg_locks waiter (locktype={locktype!r})")
+
+
+def _target_order(dev: Dev, cut: list[str], order: str) -> str:
+    if order == "projected-by-a-cut-off-run":
+        [(projected,)] = dev.plane.sql(
+            "SELECT source_id FROM data_plane.canonical_lineage WHERE run_id = %s", cut[-1]
+        )
+        return str(projected)
+    return dev.ids[9]
+
+
+@pytest.mark.parametrize("order", ["projected-by-a-cut-off-run", "loaded-earlier"])
+def test_a_concurrent_sql_update_after_the_read_is_serialized_by_the_guarded_transaction(
+    dev: Dev, capsys, order
+) -> None:
+    """The guarded transaction holds row locks across raw load so a concurrent SQL writer cannot race."""
+    import psycopg
+
+    assert dev.operate("reread", capsys, "1-3")[0] == 0
+    # Part A: non-blocking LockNotAvailable proof at after-the-read
+    cut_a = _cut_off_day(dev, "RUNNING", "FAILED", "RECONCILIATION_FAILED")
+    target_a = _target_order(dev, cut_a, order)
+    dev._order(9, number=0)
+    before_a, clocks_a = dev.runs(), dev.plane.clocks()
+    lock_errors: list[BaseException] = []
+
+    def try_update_with_timeout() -> None:
+        with dev.plane.connect() as conn, conn.transaction():
+            conn.execute("SET LOCAL lock_timeout = '150ms'")
+            try:
+                conn.execute(
+                    "UPDATE core.transactions SET net_amount = 1 WHERE source_transaction_id = %s",
+                    (target_a,),
+                )
+            except psycopg.errors.LockNotAvailable as exc:
+                lock_errors.append(exc)
+                raise
+
+    def probe_lock() -> None:
+        with pytest.raises(psycopg.errors.LockNotAvailable):
+            try_update_with_timeout()
+
+    with _source_changes(dev, "after-the-read", probe_lock):
+        code, output = dev.operate("reread", capsys, "4-4", RECOVER_RUN_ID=",".join(cut_a))
+    assert code == 0 and "JUDGED step 4 recovery" in output, output
+    assert len(lock_errors) == 1 and lock_errors[0].sqlstate == "55P03"
+    _one_reread_of_the_day(dev, before_a, cut_a)
+    after_clocks_a = dev.plane.clocks()
+    assert {k: v for k, v in after_clocks_a.items() if k in clocks_a} == clocks_a
+
+    # Part B: two-thread serialization proof at after-the-read on day 2
+    cut_b = _cut_off_day(dev, "FAILED", "RECONCILIATION_FAILED", day=1)
+    if order == "projected-by-a-cut-off-run":
+        target_b = _target_order(dev, cut_b, order)
+    else:
+        target_b = dev.ids[10]
+    before_b, clocks_b = dev.runs(), dev.plane.clocks()
+    writer_error: list[BaseException] = []
+    writer_thread: list[threading.Thread] = []
+
+    def start_and_wait_for_writer() -> None:
+        def run_update() -> None:
+            try:
+                with dev.plane.connect() as conn, conn.transaction():
+                    conn.execute(
+                        "UPDATE core.transactions SET net_amount = 1 WHERE source_transaction_id = %s",
+                        (target_b,),
+                    )
+            except BaseException as exc:  # noqa: BLE001
+                writer_error.append(exc)
+
+        thread = threading.Thread(target=run_update, name="concurrent-sql-writer")
+        writer_thread.append(thread)
+        thread.start()
+        _wait_for_pg_lock_waiter(dev)
+
+    with _source_changes(dev, "after-the-read", start_and_wait_for_writer):
+        code, output = dev.operate("reread", capsys, "4-4", RECOVER_RUN_ID=",".join(cut_b))
+    assert len(writer_thread) == 1
+    writer_thread[0].join(timeout=10.0)
+    assert not writer_thread[0].is_alive()
+    assert writer_error == []
+    assert code == 0 and "JUDGED step 4 recovery" in output, output
+    _one_reread_of_the_day(dev, before_b, cut_b, day=1)
+    after_clocks = dev.plane.clocks()
+    assert after_clocks[target_b] == (clocks_b[target_b][0], clocks_b[target_b][1], Decimal("1"))
+    assert {k: v for k, v in after_clocks.items() if k != target_b} == {
+        k: v for k, v in clocks_b.items() if k != target_b
+    }
+
+
+@pytest.mark.parametrize("moment", ["before-the-cli", "before-the-read"])
+@pytest.mark.parametrize("order", ["projected-by-a-cut-off-run", "loaded-earlier"])
+def test_a_stored_order_changed_right_before_the_read_is_refused_before_any_load(
+    dev: Dev, capsys, order, moment
+) -> None:
+    """An external SQL update before judgment is refused before any load, leaving everything intact."""
+    assert dev.operate("reread", capsys, "1-3")[0] == 0
+    cut = _cut_off_day(dev, "RUNNING", "FAILED", "RECONCILIATION_FAILED")
+    target = _target_order(dev, cut, order)
+    dev._order(9, number=0)
+    [(original_amount,)] = dev.plane.sql(
+        "SELECT net_amount FROM core.transactions WHERE source_transaction_id = %s", target
+    )
+    snapshot: list[Any] = []
+    before = dev.runs()
+
+    def tamper_in_independent_tx() -> None:
+        with dev.plane.connect() as conn, conn.transaction():
+            conn.execute(
+                "UPDATE core.transactions SET net_amount = 1 WHERE source_transaction_id = %s",
+                (target,),
+            )
+        snapshot.append(_stored(dev, cut))
+
+    with _source_changes(dev, moment, tamper_in_independent_tx) as loads:
+        code, output = dev.operate("reread", capsys, "4-4", RECOVER_RUN_ID=",".join(cut))
+    assert code == 1 and "START step 4 recovery" in output, output
+    assert len(snapshot) == 1 and _stored(dev, cut) == snapshot[0], output[output.index("SECTION6 diff"):]
+    assert f"this read would change 1 stored orders, nothing loaded: ['{target}']" in output
+    assert '"order_clocks_changed": {"count": 0' in output and "JUDGED" not in output
+    assert loads == []
+    assert set(cut) <= dev.plane.unsettled()
+    assert dev.runs()[:-1] == before and dev.runs()[-1][1] == "FAILED"
+
+    with dev.plane.connect() as conn, conn.transaction():
+        conn.execute(
+            "UPDATE core.transactions SET net_amount = %s WHERE source_transaction_id = %s",
+            (original_amount, target),
+        )
+    _recover_the_day(dev, capsys, cut)
+
+
+def test_a_concurrent_canonical_writer_after_the_read_waits_for_the_guarded_transaction(
+    dev: Dev, capsys
+) -> None:
+    """A concurrent store.apply_batch writer blocks on the canonical advisory lock until commit."""
+    from apps.data_platform.contracts import SourceEnvelope
+
+    assert dev.operate("reread", capsys, "1-3")[0] == 0
+    cut = _cut_off_day(dev, "FAILED", "RECONCILIATION_FAILED")
+    target = _target_order(dev, cut, "projected-by-a-cut-off-run")
+    doc = dict(dev.plane.orders.documents[target])
+    modified = doc | {"amount": 999.0}
+    writer_run_id = "00000000-0000-4000-8000-000000000098"
+    dev.plane.store.begin_run(
+        writer_run_id, SourceKind.ORDERS, "concurrent", None, _at(10, 5)
+    )
+    envelope = SourceEnvelope(
+        source_kind=SourceKind.ORDERS,
+        source_id=target,
+        source_snapshot_id="00000000-0000-4000-8000-000000000099",
+        content_sha256=hashlib.sha256(json.dumps(modified, sort_keys=True, default=str).encode()).hexdigest(),
+        source_document=modified,
+        source_updated_at=modified["updatedAt"],
+        observed_at=_at(10, 5),
+        run_id=writer_run_id,
+    )
+    before, clocks = dev.runs(), dev.plane.clocks()
+    writer_error: list[BaseException] = []
+    writer_thread: list[threading.Thread] = []
+
+    def start_and_wait_for_canonical_writer() -> None:
+        def run_writer() -> None:
+            try:
+                dev.plane.store.apply_batch(SourceKind.ORDERS, [envelope], partition_key="concurrent")
+            except BaseException as exc:  # noqa: BLE001
+                writer_error.append(exc)
+
+        thread = threading.Thread(target=run_writer, name="concurrent-canonical-writer")
+        writer_thread.append(thread)
+        thread.start()
+        _wait_for_pg_lock_waiter(dev, locktype="advisory")
+
+    with _source_changes(dev, "after-the-read", start_and_wait_for_canonical_writer):
+        code, output = dev.operate("reread", capsys, "4-4", RECOVER_RUN_ID=",".join(cut))
+    assert len(writer_thread) == 1
+    writer_thread[0].join(timeout=10.0)
+    assert not writer_thread[0].is_alive()
+    assert writer_error == []
+    assert "JUDGED step 4 recovery" in output, output
+    # The concurrent canonical writer ran strictly after our commit and moved
+    # only target's clock to 999.0; Section 6 detects that post-commit change
+    # (or passes if Section 6 read ran before the writer committed).
+    assert code in (0, 1)
+    if code == 1:
+        diff = json.loads(output.split("SECTION6 diff step 4 recovery ", 1)[1].splitlines()[0])
+        assert {name: entry["count"] for name, entry in diff.items()} == {
+            "new_unsettled_runs": 0, "targets_still_unsettled": 0, "original_runs_changed": 0,
+            "order_clocks_changed": 1, "approvals_changed": 0,
+        }
+    _one_reread_of_the_day(dev, before, cut)
+    after_clocks = dev.plane.clocks()
+    assert after_clocks[target][2] == Decimal("999.0")
+    assert {k: v for k, v in after_clocks.items() if k != target} == {
+        k: v for k, v in clocks.items() if k != target
+    }
+
+
+def test_a_raw_load_failure_after_judgment_rolls_back_the_pending_projection(dev: Dev, capsys) -> None:
+    """If raw loading fails after judgment, the open canonical transaction rolls back completely."""
+    assert dev.operate("reread", capsys, "1-3")[0] == 0
+    cut = _cut_off_day(dev, "FAILED", "RECONCILIATION_FAILED")
+    dev._order(9, number=0)  # new row inserted inside the guarded transaction
+    before, unchanged = dev.runs(), _stored(dev, cut)
+    loader = dev.plane.runner._raw_loader
+    loader.failure = ConnectionError("lost during raw load")
+    try:
+        code, output = dev.operate("reread", capsys, "4-4", RECOVER_RUN_ID=",".join(cut))
+    finally:
+        loader.failure = None
+    assert code == 1 and "JUDGED step 4 recovery" in output, output
+    assert "failed; no later step was started" in output
+    assert _stored(dev, cut) == unchanged
+    assert dev.runs()[:-1] == before and dev.runs()[-1][1] == "FAILED"
+    assert set(cut) <= dev.plane.unsettled()
+    _recover_the_day(dev, capsys, cut)
 
 
 def test_a_day_that_outgrows_one_batch_after_the_count_is_refused_before_any_load(dev: Dev, capsys) -> None:

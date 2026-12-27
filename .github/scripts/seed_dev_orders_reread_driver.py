@@ -28,11 +28,12 @@ import os
 import re
 import signal
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Iterable, Iterator
-from contextlib import closing, contextmanager, nullcontext
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -782,69 +783,200 @@ def count_rows(source: Any, write: Write) -> int:
     return source.count(SourceKind.ORDERS, BackfillWindow(write.start, write.end, "count"))
 
 
-def rehearse(connect: Callable[[], Any], envelopes: list[Any]) -> tuple[list[str], dict[str, int]]:
-    """The stored orders whose clock projecting these would move, and what it would quarantine.
+@dataclass
+class _PendingProjection:
+    """One day's judged projection, held open inside its canonical transaction."""
 
-    Only the store decides that: an unchanged source snapshot still updates an
-    order that another source kind owns, or whose stored row no longer equals the
-    projection. So its own projection runs here, in a transaction that is always
-    rolled back.
-    """
-    from apps.data_platform.config import DataPlaneConfig
-    from apps.data_platform.contracts import SourceKind
-    from apps.data_platform.store import PsycopgCanonicalStore
+    stack: ExitStack
+    partition_key: str
+    envelopes: tuple[Any, ...]
+    valid: tuple[str, ...]
+    offset: int = 0
+    closed: bool = False
 
-    with connect() as connection, connection.transaction(force_rollback=True):
-        store = PsycopgCanonicalStore(
-            DataPlaneConfig.from_env(), connection_factory=lambda: nullcontext(connection)
-        )
-        before = order_clocks(connection)
-        result = store.apply_batch(SourceKind.ORDERS, envelopes, partition_key="rehearsal")
-        after = order_clocks(connection)
-        moved = [order for order, clock in before.items() if after.get(order) != clock]
-        names = [row[0] for row in connection.execute(
-            "SELECT source_transaction_id FROM core.transactions "
-            "WHERE transaction_id = ANY(%s::uuid[]) ORDER BY 1", (moved,),
-        ).fetchall()]
-    return names, dict(result.quarantine_reason_counts)
+    def commit(self) -> None:
+        if not self.closed:
+            self.closed = True
+            self.stack.close()
+
+    def abort(self) -> None:
+        if not self.closed:
+            self.closed = True
+            self.stack.__exit__(RuntimeError, RuntimeError("aborted"), None)
 
 
 @contextmanager
 def judged_read(connect: Callable[[], Any], write: Write) -> Iterator[None]:
-    """Let the backfill call in this block project only a read that moves no order clock.
+    """Hold one guarded canonical transaction from judgment through raw load to commit.
 
     Changing a stored order advances its clock, whatever the settlement decides
-    later. A scan before the call cannot exclude that: the source may change
-    before the call reads it. So the call's own read is taken to its end and its
-    projection rehearsed first; the pipeline then gets exactly those envelopes.
-    A refusal ends the run as FAILED with nothing loaded, which needs no approval.
+    later. A rolled-back rehearsal releases its locks before the raw load and
+    the pipeline's own projection, so a concurrent writer can alter a stored
+    order in between. Instead, the call's own read is taken to its end and
+    projected once inside a single canonical transaction that locks every
+    existing order row (FOR SHARE, strictly after the store's advisory locks).
+    If any stored order row changes or any order would be quarantined, that
+    transaction is rolled back before any raw load. Otherwise the locks stay
+    held across the raw load until the pipeline's final apply_batch matches
+    the judged envelopes and commits the transaction (or any abort rolls it back).
     """
+    from apps.data_platform.config import DataPlaneConfig
+    from apps.data_platform.contracts import ProjectionBatchResult, SourceKind
     from apps.data_platform.source import MongoSource
+    from apps.data_platform.store import PsycopgCanonicalStore
 
     read = MongoSource.iter_envelopes
+    real_apply_batch = PsycopgCanonicalStore.apply_batch
+    owner_thread = threading.get_ident()
+    pending: _PendingProjection | None = None
 
-    def judged(self: Any, *args: Any, limit: int, **kwargs: Any) -> Iterator[Any]:
+    def project_and_lock(envelopes: list[Any], partition_key: str) -> _PendingProjection:
+        stack = ExitStack()
+        try:
+            connection = stack.enter_context(connect())
+            stack.enter_context(connection.transaction())
+            store = PsycopgCanonicalStore(
+                DataPlaneConfig.from_env(), connection_factory=lambda: nullcontext(connection)
+            )
+            before_rows: dict[Any, tuple[Any, ...]] = {}
+            upsert = store._upsert_transaction
+
+            def locking_upsert(conn: Any, envelope: Any, projection: Any) -> None:
+                # _guard_deleted has just acquired Level 1 (scope) and Level 2
+                # (canonical target) advisory locks; take FOR SHARE strictly after.
+                row = conn.execute(
+                    "SELECT ctid::text, observation_time, ingested_at "
+                    "FROM core.transactions WHERE transaction_id = %s FOR SHARE",
+                    (projection.transaction_id,),
+                ).fetchone()
+                if row is not None and projection.transaction_id not in before_rows:
+                    before_rows[projection.transaction_id] = (row[0], row[1], row[2])
+                upsert(conn, envelope, projection)
+
+            store._upsert_transaction = locking_upsert  # type: ignore[method-assign]
+            result = real_apply_batch(
+                store, SourceKind.ORDERS, envelopes, partition_key=partition_key
+            )
+            moved: list[Any] = []
+            if before_rows:
+                after_rows = {
+                    row[0]: (row[1], row[2], row[3])
+                    for row in connection.execute(
+                        "SELECT transaction_id, ctid::text, observation_time, ingested_at "
+                        "FROM core.transactions WHERE transaction_id = ANY(%s::uuid[])",
+                        (list(before_rows),),
+                    ).fetchall()
+                }
+                moved = [
+                    tx_id for tx_id, prior in before_rows.items()
+                    if after_rows.get(tx_id) != prior
+                ]
+            if moved:
+                names = [row[0] for row in connection.execute(
+                    "SELECT source_transaction_id FROM core.transactions "
+                    "WHERE transaction_id = ANY(%s::uuid[]) ORDER BY 1", (moved,),
+                ).fetchall()]
+                raise Refused(
+                    f"{write.label}: this read would change {len(names)} stored orders, "
+                    f"nothing loaded: {names[:5]}"
+                )
+            if result.quarantine_reason_counts:
+                # such a reread settles nothing and then blocks its own window
+                raise Refused(
+                    f"{write.label}: orders would be quarantined, nothing loaded: "
+                    f"{dict(result.quarantine_reason_counts)}"
+                )
+            if len(result.valid_snapshot_checksums) != len(envelopes):
+                raise Refused(
+                    f"{write.label}: projection did not account for every order, nothing loaded"
+                )
+            return _PendingProjection(
+                stack=stack,
+                partition_key=partition_key,
+                envelopes=tuple(envelopes),
+                valid=result.valid_snapshot_checksums,
+            )
+        except BaseException:
+            stack.__exit__(*sys.exc_info())
+            raise
+
+    def judged(
+        self: Any,
+        kind: Any,
+        window: Any,
+        *,
+        run_id: str,
+        resume_after: str | None,
+        limit: int,
+    ) -> Iterator[Any]:
+        nonlocal pending
+        if threading.get_ident() != owner_thread or kind is not SourceKind.ORDERS:
+            yield from read(
+                self, kind, window, run_id=run_id, resume_after=resume_after, limit=limit
+            )
+            return
         limit = min(limit, BATCH_SIZE + 1)
-        with closing(read(self, *args, limit=limit, **kwargs)) as source:
+        with closing(
+            read(self, kind, window, run_id=run_id, resume_after=resume_after, limit=limit)
+        ) as source:
             envelopes = list(source)
         if len(envelopes) >= limit:
-            raise Refused(f"{write.label}: the source has more than {limit - 1} orders, nothing loaded")
-        changed, quarantined = rehearse(connect, envelopes)
-        if changed:
             raise Refused(
-                f"{write.label}: this read would change {len(changed)} stored orders, "
-                f"nothing loaded: {changed[:5]}"
+                f"{write.label}: the source has more than {limit - 1} orders, nothing loaded"
             )
-        if quarantined:  # such a reread settles nothing and then blocks its own window
-            raise Refused(f"{write.label}: orders would be quarantined, nothing loaded: {quarantined}")
+        if envelopes:
+            pending = project_and_lock(envelopes, window.partition_key)
         say(f"JUDGED {write.label}", orders=len(envelopes), read_to_end=True, changed=0)
         yield from envelopes
 
+    def guarded_apply_batch(
+        self: Any,
+        source_kind: Any,
+        envelopes: Sequence[Any],
+        *,
+        partition_key: str,
+    ) -> Any:
+        nonlocal pending
+        if threading.get_ident() != owner_thread or pending is None:
+            return real_apply_batch(self, source_kind, envelopes, partition_key=partition_key)
+        size = len(envelopes)
+        expected = pending.envelopes[pending.offset : pending.offset + size]
+        actual_keys = [
+            (env.source_snapshot_id, env.content_sha256, env.run_id) for env in envelopes
+        ]
+        expected_keys = [
+            (env.source_snapshot_id, env.content_sha256, env.run_id) for env in expected
+        ]
+        if (
+            source_kind is not SourceKind.ORDERS
+            or partition_key != pending.partition_key
+            or actual_keys != expected_keys
+        ):
+            active = pending
+            pending = None
+            active.abort()
+            raise Refused(
+                f"{write.label}: pipeline batch did not match the judged envelopes; rolled back"
+            )
+        valid_slice = pending.valid[pending.offset : pending.offset + size]
+        pending.offset += size
+        if pending.offset == len(pending.envelopes):
+            active = pending
+            pending = None
+            active.commit()
+        return ProjectionBatchResult(valid_slice, {})
+
     MongoSource.iter_envelopes = judged
+    PsycopgCanonicalStore.apply_batch = guarded_apply_batch
     try:
         yield
     finally:
         MongoSource.iter_envelopes = read
+        PsycopgCanonicalStore.apply_batch = real_apply_batch
+        if pending is not None:
+            active = pending
+            pending = None
+            active.abort()
 
 
 def pause_before(estimate: float, started: float) -> str | None:
@@ -884,9 +1016,8 @@ def reread(connect: Callable[[], Any], source: Any) -> str:
             if busy:
                 raise Refused(f"{write.label}: other jobs are active: {busy}")
             judge = step.kind == "daily_proof" and bool(write.settle)
-            projections = 2 if judge else 1  # a judged read is rehearsed first
             pause = pause_before(
-                rows * projections * SECONDS_PER_ROW + STEP_OVERHEAD_SECONDS, started
+                rows * SECONDS_PER_ROW + STEP_OVERHEAD_SECONDS, started
             )
             if pause:
                 named = recover_runs()
