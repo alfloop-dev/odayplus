@@ -87,6 +87,7 @@ from tests.integration._learninghub_fixtures import (
     DEFAULT_MODEL_NAME,
     dataset_rows,
     model_card,
+    model_performance_policy_for_model,
     model_version,
     prepare_candidate,
 )
@@ -5398,11 +5399,13 @@ class _RacedReleaseRepository(InMemoryLearningHubRepository):
 
 def _promotion_application(
     repository: InMemoryLearningHubRepository | None = None,
+    *,
+    transport: FakeGcsTransport | None = None,
 ) -> BoundedModelTrainingRelease:
     service = LearningHubService(repository=repository)
     store = GcsArtifactStore(
         "gs://oday-model-artifacts/production",
-        FakeGcsTransport(),
+        transport if transport is not None else FakeGcsTransport(),
     )
     return BoundedModelTrainingRelease(
         source=SimpleNamespace(),
@@ -5745,6 +5748,430 @@ def test_listing_property_avm_production_cli_fails_closed(
         "NO_PRODUCTION_RUNTIME_CONSUMER_OR_LIVE_INFERENCE_SMOKE"
         in failure["message"]
     )
+
+
+_SITESCORE_BLOCK_REASON = (
+    "SITESCORE_REAL_LABEL_EVIDENCE_AND_INDEPENDENT_APPROVAL_REQUIRED"
+)
+
+
+def _sitescore_dataset_rows() -> list[dict[str, object]]:
+    snapshot_time = datetime(2026, 3, 29, 8, 0, tzinfo=UTC)
+    prediction_time = datetime(2026, 3, 29, 9, 0, tzinfo=UTC)
+    maturity_time = prediction_time + timedelta(days=90)
+    as_of_time = maturity_time + timedelta(days=1)
+    return [
+        {
+            "view_name": "candidate_site_view",
+            "view_version": "candidate-site-view-v2",
+            "entity_id": "site-001",
+            "feature_snapshot_time": snapshot_time.isoformat(),
+            "prediction_origin_time": prediction_time.isoformat(),
+            "source_snapshot_ids": ["site-snap-0001"],
+            "data_quality_score": 1.0,
+            "confidence": 0.95,
+            "labels": {"realized_90d_net_revenue": 525_000.0},
+            "label_maturity_time": maturity_time.isoformat(),
+            "training_as_of_time": as_of_time.isoformat(),
+            "features": {
+                "tenant_id": "tenant-modeling",
+                "target_format_code": "flagship",
+                "h3_index": "894ba06299fffff",
+                "prior_90d_cell_net_revenue": 500_000.0,
+            },
+        },
+        {
+            "view_name": "candidate_site_view",
+            "view_version": "candidate-site-view-v2",
+            "entity_id": "site-002",
+            "feature_snapshot_time": snapshot_time.isoformat(),
+            "prediction_origin_time": prediction_time.isoformat(),
+            "source_snapshot_ids": ["site-snap-0002"],
+            "data_quality_score": 1.0,
+            "confidence": 0.95,
+            "labels": {"realized_90d_net_revenue": 480_000.0},
+            "label_maturity_time": maturity_time.isoformat(),
+            "training_as_of_time": as_of_time.isoformat(),
+            "features": {
+                "tenant_id": "tenant-modeling",
+                "target_format_code": "express",
+                "h3_index": "894ba06299fffff",
+                "prior_90d_cell_net_revenue": 460_000.0,
+            },
+        },
+    ]
+
+
+def _register_promotable_sitescore_candidate(
+    application: BoundedModelTrainingRelease,
+    version: str,
+    *,
+    data_origin: str = "REAL",
+) -> None:
+    spec = MODEL_SPECS["sitescore"]
+    service = application.service
+    policy = model_performance_policy_for_model(spec.model_name)
+    snapshot = service.register_dataset_snapshot(
+        _sitescore_dataset_rows(),
+        dataset_snapshot_id=f"{spec.model_name}-training-{version}",
+    )
+    thresholds = (
+        MetricThreshold("w4_smape", max_value=0.12, warning_max_value=0.115),
+        MetricThreshold("p80_coverage", min_value=0.80, warning_min_value=0.81),
+        MetricThreshold("normalized_mae", max_value=0.35),
+    )
+    metrics = {"w4_smape": 0.11, "p80_coverage": 0.82, "normalized_mae": 0.11}
+    baseline_metrics = {
+        "w4_smape": 0.15,
+        "p80_coverage": 0.78,
+        "normalized_mae": 0.15,
+    }
+    calibration_summary = {"p80_coverage": 0.82, "data_origin": data_origin}
+    validation = service.validate_candidate(
+        model_name=spec.model_name,
+        model_version=version,
+        dataset_snapshot_id=snapshot.dataset_snapshot_id,
+        metrics=metrics,
+        baseline_metrics=baseline_metrics,
+        thresholds=thresholds,
+        segment_metrics=(
+            SegmentMetric(
+                segment_name="target_format_code",
+                segment_value="flagship",
+                metrics={"w4_smape": 0.10},
+                record_count=1,
+            ),
+        ),
+        calibration_summary=calibration_summary,
+        decision_policy=policy,
+    )
+    assert validation.passed
+    service.evaluate_backtest(
+        model_name=spec.model_name,
+        model_version=version,
+        dataset_snapshot_id=snapshot.dataset_snapshot_id,
+        code_version="abc1234",
+        metrics=metrics,
+        baseline_metrics=baseline_metrics,
+        thresholds=thresholds,
+        decision_policy=policy,
+        calibration_summary=calibration_summary,
+    )
+    artifact = application.artifact_store.put_artifact(
+        model_name=spec.model_name,
+        version=version,
+        kind="model",
+        data=f"trained-sitescore-{version}".encode(),
+        metadata={
+            "dataset_snapshot_id": snapshot.dataset_snapshot_id,
+            "data_origin": data_origin,
+        },
+    )
+    candidate = model_version(
+        version,
+        snapshot.dataset_snapshot_id,
+        model_name=spec.model_name,
+    )._replace(
+        artifact_uri=artifact.uri,
+        monitoring_config={
+            "artifact_sha256": artifact.content_digest,
+            "data_origin": data_origin,
+        },
+    )
+    service.register_model_version(
+        model_version=candidate,
+        model_card=model_card(
+            version,
+            snapshot.dataset_snapshot_id,
+            validation.validation_run_id,
+            model_name=spec.model_name,
+        ),
+        validation_run=validation,
+    )
+
+
+def _promotion_state_snapshot(
+    application: BoundedModelTrainingRelease,
+    transport: FakeGcsTransport,
+    model_name: str,
+    version: str,
+) -> dict[str, Any]:
+    repo = application.service.repository
+    card = repo.get_model_card(model_name, version)
+    return {
+        "gcs_objects": {
+            key: (bytes(data), dict(obj.metadata))
+            for key, (data, obj) in transport.objects.items()
+        },
+        "release_revision": repo.get_release_revision(model_name),
+        "sagas": list(repo.list_release_sagas(model_name)),
+        "decisions": list(repo.list_release_decisions()),
+        "aliases": {
+            alias: repo.get_alias(model_name, alias)
+            for alias in (
+                ModelAlias.SHADOW,
+                ModelAlias.CANARY,
+                ModelAlias.PRODUCTION,
+                ModelAlias.PREVIOUS_PRODUCTION,
+            )
+        },
+        "model_version": repo.get_model_version(model_name, version),
+        "card_approvals": card.approvals if card is not None else None,
+        "audit_events": list(application.service.audit_log.list_events()),
+    }
+
+
+def test_sitescore_model_spec_blocks_production_release_without_affecting_other_models() -> None:
+    sitescore = MODEL_SPECS["sitescore"]
+    listing = MODEL_SPECS["listing_property_avm"]
+
+    assert sitescore.production_release_enabled is False
+    assert sitescore.production_block_reason == _SITESCORE_BLOCK_REASON
+    assert listing.production_release_enabled is False
+    assert (
+        listing.production_block_reason
+        == "NO_PRODUCTION_RUNTIME_CONSUMER_OR_LIVE_INFERENCE_SMOKE"
+    )
+    blocked = {
+        key for key, spec in MODEL_SPECS.items() if not spec.production_release_enabled
+    }
+    assert blocked == {"listing_property_avm", "sitescore"}
+
+
+@pytest.mark.parametrize(
+    ("release_type", "role", "approver", "rollback_target"),
+    (
+        ("shadow", "model-review-board", "reviewer-17", None),
+        ("shadow", "automated-validation-gate", "ml-training-operator", None),
+        ("canary", "model-review-board", "reviewer-17", "2026.07.25.1"),
+        ("full", "model-risk-owner", "risk-owner-1", "2026.07.25.1"),
+    ),
+)
+def test_sitescore_promotion_blocks_all_release_types_with_zero_side_effects(
+    release_type: str,
+    role: str,
+    approver: str,
+    rollback_target: str | None,
+) -> None:
+    spec = MODEL_SPECS["sitescore"]
+    transport = FakeGcsTransport()
+    application = _promotion_application(transport=transport)
+    enable_model_publish(application.service, tenant_id="tenant-modeling")
+    if rollback_target is not None:
+        _register_promotable_sitescore_candidate(application, rollback_target)
+    version = "2026.07.26.1"
+    _register_promotable_sitescore_candidate(application, version, data_origin="REAL")
+    before = _promotion_state_snapshot(application, transport, spec.model_name, version)
+
+    with pytest.raises(
+        ModelTrainingConfigurationError,
+        match=f"sitescore production release is BLOCKED: {_SITESCORE_BLOCK_REASON}",
+    ):
+        application.promote(
+            spec=spec,
+            version=version,
+            approval_payload=_approval(
+                model_name=spec.model_name,
+                model_version=version,
+                release_type=release_type,
+                role=role,
+                approver=approver,
+            ),
+            rollback_target=rollback_target,
+        )
+
+    assert _promotion_state_snapshot(application, transport, spec.model_name, version) == before
+
+
+def test_sitescore_promotion_rejects_self_declared_real_and_incomplete_approvals_without_side_effects() -> None:
+    spec = MODEL_SPECS["sitescore"]
+    transport = FakeGcsTransport()
+    application = _promotion_application(transport=transport)
+    enable_model_publish(application.service, tenant_id="tenant-modeling")
+    version = "2026.07.26.1"
+    _register_promotable_sitescore_candidate(application, version, data_origin="REAL")
+    before = _promotion_state_snapshot(application, transport, spec.model_name, version)
+
+    cases: list[tuple[str, dict[str, object], str | None]] = [
+        (
+            version,
+            {
+                **_approval(
+                    model_name=spec.model_name,
+                    model_version=version,
+                    release_type=release_type,
+                ),
+                "data_origin": "real",
+                "label_origin": "real",
+                "label_evidence_verified": True,
+                "label_approver": "self-declared-owner",
+            },
+            None if release_type == "shadow" else "2026.07.25.1",
+        )
+        for release_type in ("shadow", "canary", "full")
+    ]
+    cases.extend(
+        [
+            (version, {}, None),
+            (
+                version,
+                _approval(
+                    model_name=spec.model_name,
+                    model_version=version,
+                    release_type="full",
+                ),
+                None,
+            ),
+            (
+                "2026.07.99.1",
+                _approval(
+                    model_name=spec.model_name,
+                    model_version="2026.07.99.1",
+                    release_type="shadow",
+                ),
+                None,
+            ),
+        ]
+    )
+
+    for target_version, payload, rollback_target in cases:
+        with pytest.raises(
+            ModelTrainingConfigurationError,
+            match=f"sitescore production release is BLOCKED: {_SITESCORE_BLOCK_REASON}",
+        ):
+            application.promote(
+                spec=spec,
+                version=target_version,
+                approval_payload=payload,
+                rollback_target=rollback_target,
+            )
+
+    assert _promotion_state_snapshot(application, transport, spec.model_name, version) == before
+
+
+@pytest.mark.parametrize(
+    ("case_id", "payload_builder", "rollback_target"),
+    (
+        (
+            "shadow",
+            lambda name, ver: _approval(
+                model_name=name, model_version=ver, release_type="shadow"
+            ),
+            None,
+        ),
+        (
+            "canary",
+            lambda name, ver: _approval(
+                model_name=name, model_version=ver, release_type="canary"
+            ),
+            "2026.07.25.1",
+        ),
+        (
+            "full-self-declared-real",
+            lambda name, ver: {
+                **_approval(model_name=name, model_version=ver, release_type="full"),
+                "data_origin": "real",
+                "label_origin": "real",
+            },
+            "2026.07.25.1",
+        ),
+        (
+            "incomplete",
+            lambda name, _ver: {"model_name": name, "release_type": "full"},
+            None,
+        ),
+    ),
+)
+def test_sitescore_promotion_cli_fails_closed_with_zero_side_effects(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    case_id: str,
+    payload_builder: Callable[[str, str], dict[str, object]],
+    rollback_target: str | None,
+) -> None:
+    spec = MODEL_SPECS["sitescore"]
+    version = "2026.07.26.1"
+    # Built first: the isolated registry must not pick up the remote URI below.
+    transport = FakeGcsTransport()
+    application = _promotion_application(transport=transport)
+    enable_model_publish(application.service, tenant_id="tenant-modeling")
+    if rollback_target is not None:
+        _register_promotable_sitescore_candidate(application, rollback_target)
+    _register_promotable_sitescore_candidate(application, version, data_origin="REAL")
+    _production_env(monkeypatch)
+    approval_path = tmp_path / f"sitescore-{case_id}-approval.json"
+    approval_path.write_text(
+        json.dumps(payload_builder(spec.model_name, version)),
+        encoding="utf-8",
+    )
+    before = _promotion_state_snapshot(application, transport, spec.model_name, version)
+    argv = [
+        "promote",
+        "--model",
+        "sitescore",
+        "--version",
+        version,
+        "--approval-file",
+        str(approval_path),
+    ]
+    if rollback_target is not None:
+        argv.extend(["--rollback-target", rollback_target])
+    resources = SimpleNamespace(application=application, close=lambda: None)
+    # Discard MLflow table-init logs emitted during fixture setup.
+    capsys.readouterr()
+
+    exit_code = release_main(argv, resource_builder=lambda _settings: resources)
+
+    captured = capsys.readouterr()
+    assert exit_code == 2
+    assert captured.out == ""
+    failure = json.loads(captured.err)
+    assert failure["status"] == "failed-closed"
+    assert failure["error"] == "ModelTrainingConfigurationError"
+    assert "sitescore production release is BLOCKED" in failure["message"]
+    assert _SITESCORE_BLOCK_REASON in failure["message"]
+    assert _promotion_state_snapshot(application, transport, spec.model_name, version) == before
+
+
+def test_sitescore_promotion_cli_missing_approval_file_fails_closed_without_side_effects(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    spec = MODEL_SPECS["sitescore"]
+    version = "2026.07.26.1"
+    # Built first: the isolated registry must not pick up the remote URI below.
+    transport = FakeGcsTransport()
+    application = _promotion_application(transport=transport)
+    enable_model_publish(application.service, tenant_id="tenant-modeling")
+    _register_promotable_sitescore_candidate(application, version, data_origin="REAL")
+    _production_env(monkeypatch)
+    missing_approval = tmp_path / "does-not-exist.json"
+    before = _promotion_state_snapshot(application, transport, spec.model_name, version)
+    resources = SimpleNamespace(application=application, close=lambda: None)
+    # Discard MLflow table-init logs emitted during fixture setup.
+    capsys.readouterr()
+
+    exit_code = release_main(
+        [
+            "promote",
+            "--model",
+            "sitescore",
+            "--version",
+            version,
+            "--approval-file",
+            str(missing_approval),
+        ],
+        resource_builder=lambda _settings: resources,
+    )
+
+    captured = capsys.readouterr()
+    assert exit_code == 2
+    assert captured.out == ""
+    failure = json.loads(captured.err)
+    assert failure["status"] == "failed-closed"
+    assert _promotion_state_snapshot(application, transport, spec.model_name, version) == before
 
 
 def test_documented_package_contains_no_embedded_credentials() -> None:
