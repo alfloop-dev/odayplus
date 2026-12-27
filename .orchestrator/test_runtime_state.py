@@ -1055,7 +1055,7 @@ class HandoffEvidenceRetentionTests(settlement_paths.OwnerReviewHandoffReturnTes
     # -- kept in review --------------------------------------------------
 
     def test_an_outdated_author_is_not_taken_for_the_newest_one(self) -> None:
-        """The newer run carries no ``last_event_at``, so history sorted it out first."""
+        """The newer run carries no ``last_event_at``, so history dropped it and kept the author."""
         later = {"queue_event_id": "evt-2", "exit_code": 1}
         cases = {
             "newer": {**later, "status": "failed", "started_at": self._ago(5)},
@@ -1069,7 +1069,7 @@ class HandoffEvidenceRetentionTests(settlement_paths.OwnerReviewHandoffReturnTes
                 run["last_event_at"] = self._ago(1)
                 state["workers"]["run-2"] = self._run(run_id="run-2", **fields)
                 state["workers"].update(
-                    {f"old-{n}": {"run_id": f"old-{n}", "task_id": "T-OLD", "status": "completed", "last_event_at": self._ago(0)} for n in range(4)}
+                    {f"old-{n}": {"run_id": f"old-{n}", "task_id": "T-OLD", "status": "completed", "last_event_at": self._ago(900)} for n in range(4)}
                 )
                 self.config["supervisor"]["max_worker_history"] = 1
                 self._persist(state)
