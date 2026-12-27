@@ -881,6 +881,7 @@ def process_queue(
         changed = True
     return changed
 
+
 @_entrypoint
 def _zero_exit_quota_failure(
     config: dict[str, Any],
