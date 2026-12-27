@@ -1315,6 +1315,7 @@ type GanttToggleWatch = {
   frameRuns: GanttToggleFrameRun[];
   transitionRuns: string[];
   restart: () => void;
+  stop: () => void;
 };
 
 type WindowWithGanttToggleWatch = typeof window & { __ganttToggleWatch?: GanttToggleWatch };
@@ -1361,13 +1362,17 @@ function installGanttToggleWatch() {
     };
   };
 
+  let frameRequest = 0;
   const watch: GanttToggleWatch = {
     frameRuns: [],
     transitionRuns: [],
     restart: () => {
+      watch.stop();
       watch.frameRuns = [];
       watch.transitionRuns = [];
+      frameRequest = requestAnimationFrame(onFrame);
     },
+    stop: () => cancelAnimationFrame(frameRequest),
   };
   (window as WindowWithGanttToggleWatch).__ganttToggleWatch = watch;
 
@@ -1378,7 +1383,7 @@ function installGanttToggleWatch() {
   }, true);
 
   const onFrame = (now: number) => {
-    requestAnimationFrame(onFrame);
+    frameRequest = requestAnimationFrame(onFrame);
     const group = document.querySelector(groupSelector);
     const gantt = group?.querySelector<HTMLElement>('[data-testid="view-toggle-gantt"]');
     const table = group?.querySelector<HTMLElement>('[data-testid="view-toggle-table"]');
@@ -1398,7 +1403,7 @@ function installGanttToggleWatch() {
       watch.frameRuns.push({ fromMs: Math.round(now), toMs: Math.round(now), frames: 1, ...reading });
     }
   };
-  requestAnimationFrame(onFrame);
+  watch.restart();
 }
 
 /**
@@ -1414,6 +1419,7 @@ async function expectGanttToggleFrames(page: Page, active: GanttToggleView, labe
   }, active, { timeout: 30_000 });
   const { frameRuns, transitionRuns } = await page.evaluate(() => {
     const watch = (window as WindowWithGanttToggleWatch).__ganttToggleWatch!;
+    watch.stop();
     return { frameRuns: watch.frameRuns, transitionRuns: watch.transitionRuns };
   });
 
@@ -1446,7 +1452,7 @@ async function switchGanttView(page: Page, target: GanttToggleView, trigger: "cl
     (window as WindowWithGanttToggleWatch).__ganttToggleWatch!.restart();
     requestAnimationFrame(() => resolve());
   }));
-  if (trigger === "click") await button.click();
+  if (trigger === "click") await button.click({ timeout: 10_000 });
   else await page.keyboard.press(trigger);
 
   const observed = await expectGanttToggleFrames(page, target, label);
@@ -1457,6 +1463,11 @@ async function switchGanttView(page: Page, target: GanttToggleView, trigger: "cl
       .toBe("solid");
   }
   await expect(page.getByTestId(target === "table" ? "gantt-equivalent-table" : "gantt-view-container")).toBeVisible();
+  // Wide content scrolls inside the chart; it must not carry the toggle away.
+  for (const view of ["gantt", "table"]) {
+    await expect(page.getByTestId(`view-toggle-${view}`), `${label}: ${view} button on screen`)
+      .toBeInViewport({ ratio: 1 });
+  }
   // Entry already ran axe on the Gantt view; the first pointer switch adds the
   // table. Repeats of either view are covered frame by frame above.
   if (target === "table" && trigger === "click") await expectGanttChartAxeClean(page, `${label}: axe`);
@@ -1650,7 +1661,6 @@ async function expectGanttContrastAndAriaStructure(page: Page, testInfo: TestInf
     await page.mouse.move(0, 0);
 
     // 1. Empty-actions .emptyClassText contrast, and both toggle buttons since mount
-    const toggleFrames = [await expectGanttToggleFrames(page, "gantt", "1440px initial entry")];
     const emptyContrastAxe = await new AxeBuilder({ page })
       .include('[data-testid="netplan-gantt-chart"]')
       .withRules(["color-contrast"])
@@ -1661,6 +1671,8 @@ async function expectGanttContrastAndAriaStructure(page: Page, testInfo: TestInf
     ).toEqual([]);
     const emptyMetric = await page.evaluate(measureContrastHelper);
     expect(emptyMetric.contrastOnWhite, "gantt .emptyClassText contrast on #ffffff").toBeGreaterThanOrEqual(4.5);
+
+    const toggleFrames = [await expectGanttToggleFrames(page, "gantt", "1440px initial entry")];
 
     // 2. Switch to non-empty 6-action scenario
     await page.getByTestId("rebalance-scenario-SCENARIO-FULL-ACTIONS").click();
@@ -1745,9 +1757,10 @@ async function expectGanttContrastAndAriaStructure(page: Page, testInfo: TestInf
     for (const entry of ["390px initial entry", "390px re-entry"]) {
       await page.goto("/operator?ws=network&tab=rebalance");
       await expect(page.getByTestId("netplan-gantt-chart")).toBeVisible({ timeout: 30_000 });
-      toggleFrames.push(await expectGanttToggleFrames(page, "gantt", entry));
       expect(await page.evaluate(() => document.documentElement.scrollWidth), entry).toBeLessThanOrEqual(390);
       await expectGanttChartAxeClean(page, `${entry}: axe`);
+      // Read after axe, so a stylesheet that lands during the audit is seen too.
+      toggleFrames.push(await expectGanttToggleFrames(page, "gantt", entry));
       if (entry === "390px initial entry") {
         toggleFrames.push(...await switchGanttViewBothWays(page, 390));
         await page.goto("/operator?ws=network&tab=composition");
@@ -2958,12 +2971,9 @@ test.describe("Network Find Areas Package 10 layout", () => {
 
     // The other Network tabs keep one page h1, no axe violation and no page
     // overflow at the same width; the comparison table scrolls by keyboard.
-    // Rebalance is entered twice, the second time after leaving it.
-    const toggleFrames: Awaited<ReturnType<typeof expectGanttToggleFrames>>[] = [];
     for (const [tab, panelId] of [
       ["score", "network-panel-sitescore"], ["compare", "network-panel-compare"], ["review", "network-panel-review"],
       ["rebalance", "network-panel-rebalance"], ["composition", "heatzone-merge-split-panel"],
-      ["rebalance", "network-panel-rebalance"],
     ] as const) {
       const rebalanceRead = tab === "rebalance" ? page.waitForResponse((response) =>
         response.request().method() === "GET"
@@ -2988,12 +2998,16 @@ test.describe("Network Find Areas Package 10 layout", () => {
       expect(audit.violations.map((rule) => [rule.id, rule.nodes.map((node) => node.target)]), tab).toEqual([]);
       expect(await page.evaluate(() => document.documentElement.scrollWidth), tab).toBeLessThanOrEqual(390);
       if (ganttMounted) {
-        const entry = toggleFrames.length === 0 ? "390px seeded initial entry" : "390px seeded re-entry";
-        toggleFrames.push(await expectGanttToggleFrames(page, "gantt", entry));
-        if (entry === "390px seeded initial entry") {
-          toggleFrames.push(await switchGanttView(page, "table", "click", 390));
-          toggleFrames.push(await switchGanttView(page, "gantt", "Enter", 390));
-        }
+        // Seeded data; re-entry and every trigger run on the synthetic plan in
+        // expectGanttContrastAndAriaStructure, whose chart is always mounted.
+        await testInfo.attach("gantt-toggle-frames.json", {
+          body: JSON.stringify([
+            await expectGanttToggleFrames(page, "gantt", "390px seeded entry"),
+            await switchGanttView(page, "table", "click", 390),
+            await switchGanttView(page, "gantt", "Enter", 390),
+          ], null, 2),
+          contentType: "application/json",
+        });
       }
       if (tab === "compare") {
         const table = page.getByRole("region", { name: /比較表/ });
@@ -3002,10 +3016,6 @@ test.describe("Network Find Areas Package 10 layout", () => {
         await expect.poll(() => table.evaluate((element) => element.scrollLeft)).toBeGreaterThan(0);
       }
     }
-    await testInfo.attach("gantt-toggle-frames.json", {
-      body: JSON.stringify(toggleFrames, null, 2),
-      contentType: "application/json",
-    });
   });
 
   test("canonical native: 從網址新增物件 preserves the selected zone context and opens the formal URL form", async ({ page }, testInfo) => {

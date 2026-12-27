@@ -183,6 +183,9 @@
 /* Gantt Chart Grid Area */
 .ganttScrollWrapper {
   position: relative;
+  /* Keep the 640px grid from widening the panel's auto grid tracks: at 390px
+     that pushed the chart, and the view toggle with it, past the viewport. */
+  contain: inline-size;
   overflow-x: auto;
   border: 1px solid #e2e8f0;
   border-radius: 6px;
@@ -372,6 +375,8 @@
 
 /* Table View */
 .tableViewWrapper {
+  /* Same as .ganttScrollWrapper: the wide table scrolls here, not the panel. */
+  contain: inline-size;
   overflow-x: auto;
   border: 1px solid #e2e8f0;
   border-radius: 6px;
