@@ -16,7 +16,7 @@
     },
     {
       "dependency": "config",
-      "detail": "f26ec738153169635df5e01b206902e79244ed86",
+      "detail": "d00527660d7ad229597396ea8b34fb2b12fb578a",
       "name": "config:expected_sha",
       "ok": true
     },
@@ -100,7 +100,7 @@
     },
     {
       "dependency": "release",
-      "detail": "expected=f26ec738153169635df5e01b206902e79244ed86 actual=f26ec738153169635df5e01b206902e79244ed86",
+      "detail": "expected=d00527660d7ad229597396ea8b34fb2b12fb578a actual=d00527660d7ad229597396ea8b34fb2b12fb578a",
       "name": "release:platform_version",
       "ok": true
     },
@@ -286,13 +286,13 @@
     },
     {
       "dependency": "worker",
-      "detail": "worker job oday-worker-r-f26ec7381531 execution completed",
+      "detail": "worker job oday-worker-r-d00527660d7a execution completed",
       "name": "worker:drain_trigger",
       "ok": true
     },
     {
       "dependency": "worker",
-      "detail": "worker job oday-worker-r-f26ec7381531 execution completed",
+      "detail": "worker job oday-worker-r-d00527660d7a execution completed",
       "name": "worker:backlog_drain_trigger",
       "ok": true
     },
@@ -304,7 +304,7 @@
     },
     {
       "dependency": "audit",
-      "detail": "correlationId=corr-live-e2e-f26ec7381531-1798379705 jobEnqueueEvents=2 accepted=1",
+      "detail": "correlationId=corr-live-e2e-d00527660d7a-1798389620 jobEnqueueEvents=2 accepted=1",
       "name": "audit:durable_receipt",
       "ok": true
     },
@@ -394,7 +394,7 @@
     },
     {
       "dependency": "tenant-isolation",
-      "detail": "status=422 (expected 422 identity tenant-policy refusal ('caller is restricted to its own tenant')) body={\"detail\": \"Cannot save user scope for tenant '0d1e5a7e-f0e1-4000-8000-00000000f0e1'; caller is restricted to its own tenant.\", \"error\": {\"code\": \"unprocessable_entity\", \"correlation_id\": \"corr-live-e2e-f26ec7381531-1798379705-session\", \"details\": [], \"message\": \"Cannot save user scope for tenant '0d1e5a7e-f0e1-4000-8000-00000000f0e1'; caller is restricted to its own tenant.\", \"next_action\": \"Fix ",
+      "detail": "status=422 (expected 422 identity tenant-policy refusal ('caller is restricted to its own tenant')) body={\"detail\": \"Cannot save user scope for tenant '0d1e5a7e-f0e1-4000-8000-00000000f0e1'; caller is restricted to its own tenant.\", \"error\": {\"code\": \"unprocessable_entity\", \"correlation_id\": \"corr-live-e2e-d00527660d7a-1798389620-session\", \"details\": [], \"message\": \"Cannot save user scope for tenant '0d1e5a7e-f0e1-4000-8000-00000000f0e1'; caller is restricted to its own tenant.\", \"next_action\": \"Fix ",
       "name": "session:cross_tenant_denied",
       "ok": true
     },
@@ -418,31 +418,31 @@
     },
     {
       "dependency": "auth",
-      "detail": "status=403 (expected 403) body={\"detail\": \"role does not permit update on listing\", \"error\": {\"code\": \"forbidden\", \"correlation_id\": \"corr-live-e2e-f26ec7381531-1798379705-session\", \"details\": [], \"message\": \"role does not permit update on listing\", \"next_action\": \"Request access for this role or tenant; do not retry as-is.\", \"occurred_at\": \"2026-12-27T13:56:50.475Z\"}}",
+      "detail": "status=403 (expected 403) body={\"detail\": \"role does not permit update on listing\", \"error\": {\"code\": \"forbidden\", \"correlation_id\": \"corr-live-e2e-d00527660d7a-1798389620-session\", \"details\": [], \"message\": \"role does not permit update on listing\", \"next_action\": \"Request access for this role or tenant; do not retry as-is.\", \"occurred_at\": \"2026-12-27T16:42:04.650Z\"}}",
       "name": "admin:business_write_denied",
       "ok": true
     },
     {
       "dependency": "auth",
-      "detail": "status=403 (expected 403) body={\"detail\": \"role does not permit approve on sitescore\", \"error\": {\"code\": \"forbidden\", \"correlation_id\": \"corr-live-e2e-f26ec7381531-1798379705-session\", \"details\": [], \"message\": \"role does not permit approve on sitescore\", \"next_action\": \"Request access for this role or tenant; do not retry as-is.\", \"occurred_at\": \"2026-12-27T13:56:50.776Z\"}}",
+      "detail": "status=403 (expected 403) body={\"detail\": \"role does not permit approve on sitescore\", \"error\": {\"code\": \"forbidden\", \"correlation_id\": \"corr-live-e2e-d00527660d7a-1798389620-session\", \"details\": [], \"message\": \"role does not permit approve on sitescore\", \"next_action\": \"Request access for this role or tenant; do not retry as-is.\", \"occurred_at\": \"2026-12-27T16:42:04.987Z\"}}",
       "name": "admin:business_approve_denied",
       "ok": true
     },
     {
       "dependency": "auth",
-      "detail": "status=403 (expected 403) body={\"detail\": \"role does not permit execute on sitescore\", \"error\": {\"code\": \"forbidden\", \"correlation_id\": \"corr-live-e2e-f26ec7381531-1798379705-session\", \"details\": [], \"message\": \"role does not permit execute on sitescore\", \"next_action\": \"Request access for this role or tenant; do not retry as-is.\", \"occurred_at\": \"2026-12-27T13:56:51.106Z\"}}",
+      "detail": "status=403 (expected 403) body={\"detail\": \"role does not permit execute on sitescore\", \"error\": {\"code\": \"forbidden\", \"correlation_id\": \"corr-live-e2e-d00527660d7a-1798389620-session\", \"details\": [], \"message\": \"role does not permit execute on sitescore\", \"next_action\": \"Request access for this role or tenant; do not retry as-is.\", \"occurred_at\": \"2026-12-27T16:42:05.350Z\"}}",
       "name": "admin:business_execute_denied",
       "ok": true
     },
     {
       "dependency": "auth",
-      "detail": "status=403 (expected 403) body={\"detail\": \"role does not permit approve on intervention\", \"error\": {\"code\": \"forbidden\", \"correlation_id\": \"corr-live-e2e-f26ec7381531-1798379705-session\", \"details\": [], \"message\": \"role does not permit approve on intervention\", \"next_action\": \"Request access for this role or tenant; do not retry as-is.\", \"occurred_at\": \"2026-12-27T13:56:51.430Z\"}}",
+      "detail": "status=403 (expected 403) body={\"detail\": \"role does not permit approve on intervention\", \"error\": {\"code\": \"forbidden\", \"correlation_id\": \"corr-live-e2e-d00527660d7a-1798389620-session\", \"details\": [], \"message\": \"role does not permit approve on intervention\", \"next_action\": \"Request access for this role or tenant; do not retry as-is.\", \"occurred_at\": \"2026-12-27T16:42:05.695Z\"}}",
       "name": "admin:business_publish_denied",
       "ok": true
     },
     {
       "dependency": "auth",
-      "detail": "status=403 (expected 403 for role cs-lead) body={\"detail\": \"requested Operator Console role is outside principal roles\", \"error\": {\"code\": \"forbidden\", \"correlation_id\": \"corr-live-e2e-f26ec7381531-1798379705-session\", \"details\": [], \"message\": \"requested Operator Console role is outside principal roles\", \"next_action\": \"Request access for this role or tenant; do not retry as-is.\", \"occurred_at\": \"2026-12-27T13:56:51.729Z\"}}",
+      "detail": "status=403 (expected 403 for role cs-lead) body={\"detail\": \"requested Operator Console role is outside principal roles\", \"error\": {\"code\": \"forbidden\", \"correlation_id\": \"corr-live-e2e-d00527660d7a-1798389620-session\", \"details\": [], \"message\": \"requested Operator Console role is outside principal roles\", \"next_action\": \"Request access for this role or tenant; do not retry as-is.\", \"occurred_at\": \"2026-12-27T16:42:06.029Z\"}}",
       "name": "session:wrong_role_denied",
       "ok": true
     },
@@ -507,10 +507,10 @@
       "ok": true
     }
   ],
-  "correlation_id": "corr-live-e2e-f26ec7381531-1798379705",
+  "correlation_id": "corr-live-e2e-d00527660d7a-1798389620",
   "dev_admin": {
     "account_mode": "read-enabled-admin",
-    "correlation_id": "corr-live-e2e-f26ec7381531-1798379705-session",
+    "correlation_id": "corr-live-e2e-d00527660d7a-1798389620-session",
     "operations": [
       "anonymous_denied",
       "invalid_password_refused",
@@ -536,7 +536,7 @@
     }
   },
   "expected_deployment": "dev",
-  "expected_release_sha": "f26ec738153169635df5e01b206902e79244ed86",
+  "expected_release_sha": "d00527660d7ad229597396ea8b34fb2b12fb578a",
   "full_acceptance": {
     "blockers": [
       {
@@ -558,7 +558,7 @@
       }
     ],
     "evidence_class": "UNKNOWN",
-    "expected_manifest_digest": "sha256:b1a6b062acead6423966f05d286018b412f35e2b0f0dede94efe6dc9ffc8aeb7",
+    "expected_manifest_digest": "sha256:e8b71d23752e4df9e76e43ddbd6a0872a317cc47e4be5697ae24574e88196177",
     "journeys": {
       "expansion": "NOT_ADMITTED",
       "franchise": "NOT_ADMITTED",
@@ -574,7 +574,7 @@
     "runtime_gate_ok": true,
     "status": "NOT_ADMITTED"
   },
-  "generated_at": "2026-12-27T13:55:05Z",
+  "generated_at": "2026-12-27T16:40:20Z",
   "inputs": {
     "api_transport_credential_configured": true,
     "api_url_configured": true,
@@ -600,7 +600,7 @@
   "worker": {
     "expected_terminal_status": "succeeded",
     "idempotency_key_configured": true,
-    "job_id": "2838cda6-de20-475e-af35-1a4a4be57822",
+    "job_id": "6314bc98-c4eb-4f11-a4e6-9f7502950b48",
     "job_type": "store-ops-materialize",
     "terminal_status": "succeeded"
   }

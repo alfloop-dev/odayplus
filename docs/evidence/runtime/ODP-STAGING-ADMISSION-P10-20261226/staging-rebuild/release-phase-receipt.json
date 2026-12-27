@@ -4,10 +4,10 @@
   "verifier": "delivery_toolchain/release/check_release_phase.py",
   "phase": "build",
   "environment": "staging",
-  "release_sha": "f26ec738153169635df5e01b206902e79244ed86",
+  "release_sha": "d00527660d7ad229597396ea8b34fb2b12fb578a",
   "task_id": "ODP-STAGING-ADMISSION-P10-20261226",
   "admitted": true,
-  "checked_at": "2026-12-27T11:21:36+00:00",
+  "checked_at": "2026-12-27T15:25:07+00:00",
   "lease_supplied": false,
   "release_profile": "core-ops",
   "image_handoff": {
@@ -21,6 +21,6 @@
     "manifest_digest": null
   },
   "blockers_zh_tw": [],
-  "summary_zh_tw": "build 階段前置條件全部通過；release_sha=f26ec738153169635df5e01b206902e79244ed86、environment=staging。",
+  "summary_zh_tw": "build 階段前置條件全部通過；release_sha=d00527660d7ad229597396ea8b34fb2b12fb578a、environment=staging。",
   "secret_values_redacted": true
 }

@@ -3,7 +3,7 @@
   "api_url": "https://oday-api-2l6wuyl67q-de.a.run.app",
   "checks": [
     {
-      "detail": "status=200 attempts=1 elapsed=0.2s",
+      "detail": "status=200 attempts=1 elapsed=0.5s",
       "name": "compatibility:/platform/version:http",
       "ok": true
     },
@@ -13,10 +13,10 @@
       "ok": true
     }
   ],
-  "correlation_id": "corr-cloud-run-compat-dev-f26ec738153169635df5e01b206902e79244ed86",
-  "generated_at": "2026-12-27T13:47:37Z",
+  "correlation_id": "corr-cloud-run-compat-dev-d00527660d7ad229597396ea8b34fb2b12fb578a",
+  "generated_at": "2026-12-27T16:33:19Z",
   "health": {
-    "correlation_id": "corr-cloud-run-compat-dev-f26ec738153169635df5e01b206902e79244ed86",
+    "correlation_id": "corr-cloud-run-compat-dev-d00527660d7ad229597396ea8b34fb2b12fb578a",
     "data_mode": "live",
     "dependencies": {
       "database": "healthy",
@@ -39,7 +39,7 @@
         "liveReady": true,
         "mode": "live",
         "operatorRepositoryProbe": {
-          "checkedAt": "2026-12-27T13:47:37.538126+00:00",
+          "checkedAt": "2026-12-27T16:33:19.619141+00:00",
           "errors": [],
           "persistenceMode": "postgresql",
           "ready": true,
@@ -191,21 +191,21 @@
     },
     "service": "oday-api",
     "status": "ok",
-    "time": "2026-12-27T13:47:37.538231+00:00",
+    "time": "2026-12-27T16:33:19.619237+00:00",
     "version": "0.1.0"
   },
   "health_probe": {
     "attempt_count": 1,
     "attempts": [
       {
-        "elapsed_seconds": 0.369,
+        "elapsed_seconds": 0.522,
         "error": "",
         "provenance": "json_object",
         "status": 200,
         "transient": false
       }
     ],
-    "elapsed_seconds": 0.369,
+    "elapsed_seconds": 0.522,
     "outcome": "answered"
   },
   "ok": true,
@@ -220,24 +220,24 @@
   "secret_values_redacted": true,
   "version": {
     "api_version": "0.1.0",
-    "correlation_id": "corr-cloud-run-compat-dev-f26ec738153169635df5e01b206902e79244ed86",
-    "release_sha": "aefb03a7db9f33cea007ed48283d32db4a1fbdd9",
+    "correlation_id": "corr-cloud-run-compat-dev-d00527660d7ad229597396ea8b34fb2b12fb578a",
+    "release_sha": "fc552a5a8d887a26b76f2cfa2b4920af8cf696bd",
     "service": "oday-api",
     "status": "ok",
-    "time": "2026-12-27T13:47:37.168417+00:00"
+    "time": "2026-12-27T16:33:19.075183+00:00"
   },
   "version_probe": {
     "attempt_count": 1,
     "attempts": [
       {
-        "elapsed_seconds": 0.176,
+        "elapsed_seconds": 0.464,
         "error": "",
         "provenance": "json_object",
         "status": 200,
         "transient": false
       }
     ],
-    "elapsed_seconds": 0.176,
+    "elapsed_seconds": 0.464,
     "outcome": "answered"
   },
   "web_url": "https://oday-web-2l6wuyl67q-de.a.run.app"

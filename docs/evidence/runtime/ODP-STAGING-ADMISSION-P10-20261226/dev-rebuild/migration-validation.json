@@ -36,16 +36,16 @@
       "ok": true
     }
   ],
-  "execution_image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-worker@sha256:155731c6d21f7c0e05bc2fe3e17cf299738d9239fc8616f349a641259a0251e0",
-  "execution_job_name": "oday-migration-r-f26ec7381531",
-  "execution_name": "oday-migration-r-f26ec7381531-p4gvj",
-  "expected_sha": "f26ec738153169635df5e01b206902e79244ed86",
-  "generated_at": "2026-12-27T13:47:29Z",
-  "job_image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-worker@sha256:155731c6d21f7c0e05bc2fe3e17cf299738d9239fc8616f349a641259a0251e0",
+  "execution_image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-worker@sha256:647a660b5907f881e73102ad0f553238e7ddc63e387040ac0d6bc5558e67ca37",
+  "execution_job_name": "oday-migration-r-d00527660d7a",
+  "execution_name": "oday-migration-r-d00527660d7a-s8pfb",
+  "expected_sha": "d00527660d7ad229597396ea8b34fb2b12fb578a",
+  "generated_at": "2026-12-27T16:33:09Z",
+  "job_image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-worker@sha256:647a660b5907f881e73102ad0f553238e7ddc63e387040ac0d6bc5558e67ca37",
   "job_kind": "migration",
-  "job_name": "oday-migration-r-f26ec7381531",
+  "job_name": "oday-migration-r-d00527660d7a",
   "ok": true,
-  "release_sha": "f26ec738153169635df5e01b206902e79244ed86",
+  "release_sha": "d00527660d7ad229597396ea8b34fb2b12fb578a",
   "required_secret_env_vars": [
     "ODAY_DATABASE_URL"
   ],
