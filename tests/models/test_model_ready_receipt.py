@@ -24,7 +24,12 @@ from delivery_toolchain.e2e.live_business_journeys import (
     journey_scope,
     parse_scope,
 )
-from models.model_ready.contracts import MODEL_SPECS, DataBounds, ModelTrainingConfigurationError
+from models.model_ready.contracts import (
+    MODEL_SPECS,
+    DataBounds,
+    ModelTrainingConfigurationError,
+    require_approval_document,
+)
 from models.model_ready.storage import (
     GcsArtifactStore,
     ModelReadyDataError,
@@ -40,7 +45,7 @@ from models.shared_ml.model_ready_receipt import (
     compute_receipt_sha256,
     load_model_ready_receipt,
 )
-from modules.learninghub import LearningHubError, LearningHubService, ReleaseType
+from modules.learninghub import LearningHubService
 from modules.opsboard.application.network_review_submission import NetworkReviewSubmissionOwner
 from modules.opsboard.application.network_reviews import NetworkReviewRoleError
 from modules.opsboard.audit.application.evidence_general_factory import (
@@ -284,14 +289,26 @@ def test_receipt_count_never_enables_sitescore(count, tmp_path, monkeypatch) -> 
         pytest.param({"model_version": "sim-0"}, "does not bind", id="other-version"),
         pytest.param({"role": "label-authority"}, "approval role must be", id="label-role"),
         pytest.param({"role": "automated-validation-gate"}, "approval role must be", id="gate"),
-        pytest.param({}, "existing approved rollback target", id="no-rollback"),
+        pytest.param({}, None, id="complete-but-production-blocked"),
     ],
 )
 def test_200_simulated_labels_do_not_replace_release_approval(changes, message) -> None:
     release = _release(_sitescore_source(200))
     assert release.inventory(SITESCORE)["trainable"] is True
     approval = {} if changes is None else _release_approval(**changes)
-    with pytest.raises(ModelTrainingConfigurationError, match=message):
+    if message:
+        with pytest.raises(ModelTrainingConfigurationError, match=message):
+            require_approval_document(
+                approval, model_name=SITESCORE.model_name, version="sim-1", requested_by="requester"
+            )
+    else:
+        assert require_approval_document(
+            approval, model_name=SITESCORE.model_name, version="sim-1", requested_by="requester"
+        )["decision"] == "approved"
+    # Current canonical SiteScore gate precedes even ordinary approval checks.
+    # Keep their validation above on the existing owner, never enable the spec.
+    assert SITESCORE.production_release_enabled is False
+    with pytest.raises(ModelTrainingConfigurationError, match=SITESCORE.production_block_reason):
         release.promote(
             spec=SITESCORE, version="sim-1", approval_payload=approval, rollback_target=None
         )
@@ -495,12 +512,12 @@ def test_complete_simulated_release_evidence_leaves_sitescore_disabled(
 
     Verified here: coherent observed_at/maturity cutoff, half-open SQL bounds vs
     closed data extrema, model-release approval binding, validation/backtest/
-    artifact checks, SHADOW promotion, and governed-disabled isolation.
-    NOT verified here (pre-release gaps): named independent label-authority
-    approval (promote does not check it yet; tracked in
-    ODP-SITESCORE-LABEL-PROMOTION-GATE-261227) and an executable rollback for
-    the first FULL release (self-referencing sim-1 is an isolated fixture
-    workaround only and does not populate PREVIOUS_PRODUCTION).
+    artifact persistence, complete ordinary approval validation, and the
+    canonical fail-closed promotion gate for every release type. No test
+    changes production_release_enabled or creates release aliases.
+    NOT verified here (pre-release gaps): actual source/label-authority approval
+    binding and executable first-release rollback; #2204 blocks promotion until
+    the existing label/promotion owner implements verifiable admission.
     """
     rows = _simulated_sitescore_rows(205)
     observed_at = datetime(2026, 10, 17, tzinfo=UTC)
@@ -634,69 +651,32 @@ def test_complete_simulated_release_evidence_leaves_sitescore_disabled(
         assert backtest.dataset_snapshot_id == trained.dataset_snapshot_id
         assert backtest.calibration_summary["data_origin"] == "SIMULATED"
 
-    def promote(version, rollback_target, **changes):
-        approval_id = changes.pop("approval_id", f"SIMULATED-{version}")
-        return release.promote(
-            spec=SITESCORE,
-            version=version,
-            approval_payload=_release_approval(
-                **{
-                    "approval_id": approval_id,
-                    "model_version": version,
-                    "approved_at": "2026-10-17T00:00:00Z",
-                    **changes,
-                }
-            ),
-            rollback_target=rollback_target,
-        )
-
-    # First release can enter SHADOW without a prior production rollback target.
-    shadow = promote("sim-1", None, approval_id="SIMULATED-sim-1-shadow", release_type="shadow")
-    assert (shadow["status"], shadow["release_type"]) == ("promoted", "SHADOW")
-    assert repository.get_alias(name, ModelAlias.SHADOW).version == "sim-1"
-    assert repository.get_alias(name, ModelAlias.PRODUCTION) is None
-    assert repository.get_alias(name, ModelAlias.PREVIOUS_PRODUCTION) is None
-
-    # Jumping directly to FULL without a rollback target is rejected.
-    with pytest.raises(ModelTrainingConfigurationError, match="existing approved rollback target"):
-        promote("sim-1", None, approval_id="SIMULATED-sim-1-full-no-rb")
-
-    # Isolated fixture workaround only: self-referencing sim-1 satisfies the
-    # string check in promote(), NOT an executable first-release rollback.
-    assert promote("sim-1", "sim-1")["status"] == "promoted"
-    assert repository.get_alias(name, ModelAlias.PRODUCTION).version == "sim-1"
-    assert repository.get_alias(name, ModelAlias.PREVIOUS_PRODUCTION) is None
-    with pytest.raises(LearningHubError, match="rollback requires the approved previous production version"):
-        service.request_release(
-            model_name=name,
-            version="sim-1",
-            release_type=ReleaseType.ROLLBACK,
-            reason="SIMULATED rollback check",
-            approval_id="SIMULATED-rb-1",
-            rollback_target="sim-1",
-            monitoring_window="48h",
-            success_criteria=("rollback resolves",),
-            fail_criteria=("rollback failed",),
-            affected_modules=("sitescore",),
-            requested_by="requester",
-            approved_by="simulated-reviewer",
-            correlation_id="SIMULATED-rb-1",
-            expected_release_revision=repository.get_release_revision(name),
-            idempotency_key="SIMULATED-rb-1",
-        )
-
-    # With every other piece in place, sim-1's approval still cannot release sim-2.
-    with pytest.raises(ModelTrainingConfigurationError, match="does not bind"):
-        promote("sim-2", "sim-1", model_version="sim-1")
-    with pytest.raises(ModelTrainingConfigurationError, match="existing approved rollback target"):
-        promote("sim-2", None)
-    assert repository.get_alias(name, ModelAlias.PRODUCTION).version == "sim-1"
-
-    promoted = promote("sim-2", "sim-1")
-    assert (promoted["status"], promoted["release_type"]) == ("promoted", "FULL")
-    assert (promoted["version"], promoted["rollback_target"]) == ("sim-2", "sim-1")
-    assert repository.get_alias(name, ModelAlias.PRODUCTION).version == "sim-2"
-    assert repository.get_alias(name, ModelAlias.PREVIOUS_PRODUCTION).version == "sim-1"
+    assert SITESCORE.production_release_enabled is False
+    before_artifacts = copy.deepcopy(transport.objects)
+    before_cards = [repository.get_model_card(name, v) for v in ("sim-1", "sim-2")]
+    for version in ("sim-1", "sim-2"):
+        for release_type in ("shadow", "canary", "full", "rollback"):
+            approval = _release_approval(
+                approval_id=f"SIMULATED-{version}-{release_type}",
+                model_version=version,
+                approved_at="2026-10-17T00:00:00Z",
+                release_type=release_type,
+            )
+            validated = require_approval_document(
+                approval, model_name=name, version=version, requested_by="requester"
+            )
+            assert validated["model_version"] == version
+            # Complete generic approval still cannot bypass #2204. This is a
+            # missing production-admission proof, not a successful SHADOW/FULL.
+            with pytest.raises(ModelTrainingConfigurationError, match=SITESCORE.production_block_reason):
+                release.promote(
+                    spec=SITESCORE, version=version, approval_payload=approval,
+                    rollback_target="sim-1" if version == "sim-2" else None,
+                )
+    for alias in (ModelAlias.SHADOW, ModelAlias.CANARY, ModelAlias.PRODUCTION, ModelAlias.PREVIOUS_PRODUCTION):
+        assert repository.get_alias(name, alias) is None
+    assert [repository.get_model_card(name, v) for v in ("sim-1", "sim-2")] == before_cards
+    assert transport.objects == before_artifacts
 
     contracts = _compose_contracts(_load(receipt, tmp_path), monkeypatch)
     for registry in (contracts, production_contracts):

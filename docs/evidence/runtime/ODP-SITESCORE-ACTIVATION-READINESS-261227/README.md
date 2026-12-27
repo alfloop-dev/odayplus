@@ -1,7 +1,7 @@
 # SiteScore 啟用條件核對與交接
 
 - 任務：`ODP-SITESCORE-ACTIVATION-READINESS-261227`，接手 `ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001` 的 `dev-prerequisites.md` §4.5、§6.1
-- 原作者 Claude（`1c184d13be`、`71eb37c937`），前負責人 Antigravity3（第三輪修正 `5e86f5f577`、第四輪修正 `f2999ef645`），前負責人 Antigravity2（第五／六輪修正），目前負責人 Pi（第七輪從 `f80318874e05e4276fb181ed8f997ce95cfcf5d0` 接手，第八／九輪續修），獨立審查 Codex；核對時間 2026-12-27，本輪程式基準 `2d6dc66845bc7284ddd4d590bf2fd4bab32a902c`（先前各輪基準保留於歷史紀錄）
+- 原作者 Claude（`1c184d13be`、`71eb37c937`），前負責人 Antigravity3（第三輪修正 `5e86f5f577`、第四輪修正 `f2999ef645`），前負責人 Antigravity2（第五／六輪修正），目前負責人 Pi（第七輪從 `f80318874e05e4276fb181ed8f997ce95cfcf5d0` 接手，第八／九輪續修），獨立審查 Codex；核對時間 2026-12-27，本輪程式基準 `841b717cb3fb8865fb2f5f7faf57355b0d42c2d6`（正常 merge `734ed0f2f3`；先前各輪基準保留於歷史紀錄）
 - 性質：離線核對與交接。測試全用合成資料。本卡沒有登入環境、查詢資料庫、簽核、啟用模型或建立決策
 - 第二輪修正 PR #2192 的退回事項：完整模擬核准的測試（第 3 節）、讀回入口與一致性（4.1、4.2）、PG16 標記與 Gate 2 的分界（4.3）、governance 指令與 scope（4.4）
 - 第三輪修正 PR #2192 的退回事項：補齊 §4.4 `writes.decision`（`action` 與 `body.action` 相等）及 `writes.export_evidence_package` 必驗欄位（`body.contents`、`body.reason`、`body.dateFrom`、`body.dateTo`、`body.format`），將 `--output` 改為 `"$ODP_LIVE_BUSINESS_JOURNEY_RECEIPT"`，並以既有 `parse_scope`／`journey_scope` 離線驗證合成 scope
@@ -10,6 +10,8 @@
 - 第六輪修正 PR #2192（退回 SHA `d8770ca84ea88a362066957e59e5d05ca1f5b719`，舊版宣告驗證收據 `cfcd415970936b2b` exit 0、360.203 秒僅適用 `d8770ca84e`，保留為歷史紀錄；併入最新 `origin/dev` `bf683659d7`）：(1) 完整模擬改用一致的 `observed_at = 2026-10-17T00:00:00Z` 與強制成熟度截止／半開 SQL 界線的 `_TemporalSiteScoreQueryClient`（200 筆成熟＋5 筆逾期未成熟排除；`2026-01-01` 舊收據保留為獨立反例）；(2) §4、§4.2 明確分開核准的半開查詢區間 `[bounds.start, bounds.end)` 與實際資料閉區間 `[temporal_min, temporal_max]`、補 `query_sha256` 僅綁參數無法證明可變 view 內容之反例與快照內容對照要求，明訂真實來源 `release_sha` 須取目標環境部署／安裝證據，並將真實資料訓練負責人與授權交回 Supervisor／專案負責人（`ODP-PRODUCTION-MODEL-REGISTRY-001` 僅獲准 `SIMULATED` Dev 候選）；(3) §4.4 步驟 8 交回兩租戶各自兩位合格人員與候選／listing 授權範圍（`dev-prerequisites.md:184–195` 僅列一位外租戶匯出身分），並校準 `APPROVE`/`GO` 之 `economics_assessment`（`status == "available"`）條件與 Network UI 空白 Header 錯誤碼；(4) §4.4 步驟 9 釐清 `governance` 清單 `pending` 可能含他模組 canonical 投影（仍會被 `POST /api/v1/operator/governance/decisions` 以 `409` 拒絕）、交回確認 `primary` 具 `intervention:APPROVE`（單一 `executive` 無此權限），並校準 `sources` 最低分類為 `CONFIDENTIAL` 及 `create` 為 v1 稽核事件、`decision.history` 從 v2 `submit` 起算
 
 - 第七輪修正：保留上述六輪紀錄。已確認 canonical 單一工作租約為 Pi、原樹乾淨；`git fetch origin dev` 後 `git merge --no-edit origin/dev` 為 Already up to date（`bf683659d769fc63d1bff33f550f8a67aa63e330`）。只修改本檔與指定測試；正式 SQL、時鐘、准入與保存流程不變。先重現執行時鐘／SQL 上界的盲點，再固定測試來源截止、核對真實 SELECT／參數與實際訓練快照，補首份報告流程及較新部署的分項證據；驗證與完整盤點見第 6 節。
+
+**第九輪現行基準更動**：正常同步 `origin/dev` 時發現 #2204 已合併（`30cc6d96d8`，owner commit `0ac136ef51`）：`MODEL_SPECS["sitescore"].production_release_enabled=false`。現行 `promote` 會在核准解析／任何副作用之前拒絕 **SHADOW、CANARY、FULL、ROLLBACK 全部類型**（`SITESCORE_REAL_LABEL_EVIDENCE_AND_INDEPENDENT_APPROVAL_REQUIRED`）。前八輪的 SHADOW／FULL 合成成功僅屬舊基準歷史，**不得沿用成目前可放行證據**。本候選未修改 spec、未繞過 gate；§3、步驟 5 與 §5 均已依現行流程調整。
 
 ## 1. 結論
 
@@ -71,8 +73,8 @@
 | `auto_seeded` 不是 `false` 就拒絕載入；但產生器一律寫 `false`，也沒有資料來源欄位 | **自行標明為合成的收據會被擋下；從資料庫讀到的模擬資料不會被辨識。** 真實性必須由標記主管確認 |
 | 收據與 inventory 輸出都不含 view 安裝檔 SHA-256 | SQL 改過而版本名稱沒改時，兩者的輸出完全相同，分不出來 |
 | 收據達到 200 甚至 10,000 筆，SiteScore 仍停用 | 解除停用一定要另做經審查的程式變更 |
-| `promote` 只檢查模型放行核准，不檢查標記主管核准，也不因候選標為 `SIMULATED` 而拒絕 | 兩份核准要由審查者分別核對；標記核准目前沒有機器可讀的格式或檢查 |
-| `FULL` 只檢查有沒有填回退版本字串，不核對該版本是否存在或已核准（`product_ops/modeling/release.py:710`、`modules/learninghub/application/release.py:2640`）；且既有 `product_ops/modeling/README.md:175–177` 規定首版可進 `SHADOW`，不得未備已核准回退候選就直接 `FULL`。實際 `ROLLBACK` 另要求不同、未封鎖且已核准的 `PREVIOUS_PRODUCTION` 別名，而第一版 `FULL` 不會設定該別名（`modules/learninghub/application/release.py:975–1009, 1026–1034`） | 首版可執行回退屬於**放行前缺件**。隔離測試中以自指 `sim-1` 通過 `FULL` 字串檢查只是 fixture 限制，**不能**視為首版 `FULL` 或實際回退已驗；審查者須另確認正式首版回退方案與不同之已核准回退版本 |
+| #2204 已沿既有 `ModelSpec`／`BoundedModelTrainingRelease.promote` 封閉所有 SiteScore release 類型，先於核准解析及副作用拒絕；真實來源／獨立標記核准與快照綁定仍未實作 | **現行不可放行任何別名**，完整合成核准也被拒；不是獨立標記核准機制已完成。後續由原標記／升階 owner 補齊並經獨審，不能在本卡啟用 spec 或直接呼叫低層 release 繞過 |
+| 共用 release 流程的回退限制仍存在：FULL／CANARY 要回退字串，實際 ROLLBACK 另要不同、未封鎖且已核准的 PREVIOUS_PRODUCTION，而第一版 FULL 不會設定該別名（`modules/learninghub/application/release.py:975–1009, 1026–1034`） | **首版可執行回退仍缺**。前輪自指 `sim-1` 的成功僅是舊 fixture 限制，不是有效回退；現行 SiteScore 已更早被 #2204 封閉，本測試不繞過它以重造舊正例 |
 | 模型放行核准沒有到期欄位或時效檢查 | 審查者須核對 `approved_at` 與模型版本 |
 
 測試在 `tests/models/test_model_ready_receipt.py`：
@@ -83,11 +85,11 @@
 | 200 筆 | 達到筆數門檻；收據仍不會啟用 SiteScore |
 | 旗標合格 200、實際有標記 199 | 未達門檻 |
 | 200 筆，但品質只量到 199 筆或完全未量 | 不可訓練 |
-| 200 筆，但沒有核准、未決、自己核准、版本不符、角色不符或缺回退版本 | 拒絕放行 |
-| **完整模擬（單一 SiteScore 合成訓練證據）**：同一份 205 筆合成 `model_ready.candidate_site_view`（`candidate-site-view-v2`、`realized_90d_net_revenue`）配合 `observed_at = 2026-10-17T00:00:00Z` 與強制成熟度截止（`label_maturity_time <= observed_at`）及半開 SQL 區間（`bounds.start <= opened_on < bounds.end`）的 `_TemporalSiteScoreQueryClient`，流經 `PostgresModelReadySource` → `build_receipt` → `inventory` → `train(spec=SITESCORE, data_origin="simulated")` → `promote`（核准時間亦對齊 `2026-10-17T00:00:00Z`） | 驗證時點一致性與截止排除：提前一日（`2026-10-16`）僅 199 筆成熟不可訓練；於 `2026-10-17` 恰計入 200 筆成熟列（`2026-01-01..2026-07-19`）並排除 5 筆逾期未成熟列（`2026-07-20..2026-07-24`）。實證半開查詢 `[temporal_min, temporal_max)`（`[2026-01-01, 2026-07-19)`）會漏掉最後一天跌至 199 筆並遭 `train` 拒絕，較寬上界仍只載入 200 筆成熟列；改以 `[2026-01-01, 2026-07-20)`（`temporal_max + 1 day`）完成訓練與快照對齊。舊 `2026-01-01` 收據案例保留為獨立反例。另驗證 SiteScore 候選快照與來源／版本對齊（`candidate-site-view-v2`、`sitescore-realized-90d-net-revenue-v1`、`SIMULATED`，未使用 ForecastOps `prepare_candidate`／`w4_revenue`）、`SHADOW` 首版放行成功、`FULL` 無回退目標被拒，以及 SiteScore 仍維持停用；並實證首版以自指 `sim-1` 寫入 `FULL` 不會設定 `PREVIOUS_PRODUCTION`，實際 `ROLLBACK` 會失敗（`rollback requires the approved previous production version`）。`sim-2` 僅在有不同已核准回退目標 `sim-1` 時完成 `FULL` 與 `PREVIOUS_PRODUCTION` 綁定 |
+| 200 筆，但沒有核准、未決、自己核准、版本不符、角色不符或完整模型核准 | 現行 `promote` 全由 SiteScore gate 拒絕且無副作用；無效核准另沿既有 `require_approval_document` 驗證原拒絕原因。完整模型核准不等於真實標記核准 |
+| **完整模擬（單一 SiteScore 合成訓練證據）**：同一份 205 筆合成 `model_ready.candidate_site_view`（`candidate-site-view-v2`、`realized_90d_net_revenue`）配合 `observed_at = 2026-10-17T00:00:00Z` 與強制成熟度截止（`label_maturity_time <= observed_at`）及半開 SQL 區間（`bounds.start <= opened_on < bounds.end`）的 `_TemporalSiteScoreQueryClient`，流經 `PostgresModelReadySource` → `build_receipt` → `inventory` → `train(spec=SITESCORE, data_origin="simulated")` → `promote`（核准時間亦對齊 `2026-10-17T00:00:00Z`） | 驗證時點一致性與截止排除：提前一日（`2026-10-16`）僅 199 筆成熟不可訓練；於 `2026-10-17` 恰計入 200 筆成熟列（`2026-01-01..2026-07-19`）並排除 5 筆逾期未成熟列（`2026-07-20..2026-07-24`）。實證半開查詢 `[temporal_min, temporal_max)`（`[2026-01-01, 2026-07-19)`）會漏掉最後一天跌至 199 筆並遭 `train` 拒絕，較寬上界仍只載入 200 筆成熟列；改以 `[2026-01-01, 2026-07-20)`（`temporal_max + 1 day`）完成訓練與快照對齊。舊 `2026-01-01` 收據案例保留為獨立反例。另驗證 SiteScore 候選快照與來源／版本對齊（`candidate-site-view-v2`、`sitescore-realized-90d-net-revenue-v1`、`SIMULATED`，未使用 ForecastOps `prepare_candidate`／`w4_revenue`）。兩次訓練快照一致，普通模型放行核准沿既有 `require_approval_document` 通過版本／角色／獨立性解析；但兩候選各經 `promote` 的 SHADOW／CANARY／FULL／ROLLBACK **全被現行 SiteScore gate 拒絕**，四種別名均不存在，模型卡與記憶體 GCS 物件不變。不把完整合成證據當已放行，也不啟用 spec 重造舊正例 |
 | 第七輪補驗實際查詢／快照 | `_TemporalSiteScoreQueryClient` 在過濾前核對收到的完整 SELECT（正式欄位、relation、資格與非空標記、`opened_on >= ? AND opened_on < ?`、排序、LIMIT）；獨立四組案例核對真正 start/end/max_rows 傳參、反序輸入排序、下界包含、上界排除、199／200 及限 7 列，保留未成熟／不合格／缺標記負例。完整 train 經測試來源固定 `as_of_time=observed_at`，核對實際快照每列截止、成熟度、features、labels、lineage，兩次訓練（`sim-1`／`sim-2`）內容及 snapshot ID 相同 |
 | 相同來源版本、相同半開查詢區間但內容遭變動 | `PostgresModelReadySource.load` 回傳完全相同的 `query_sha256` 而 `rows` 不同，證實 `query_sha256` 只綁查詢參數、無法證明可變 view 的同一批資料內容 |
-| 同上，但拿前一版的核准放行新版，或沒有回退版本 | 拒絕放行，production 別名不變 |
+| 拿前一版的核准放行新版，或沒有回退版本 | 現行 SiteScore gate 在普通核准／回退檢查前拒絕；新版版本綁定由原核准解析反例保留，production 別名不存在 |
 | 標明為合成的 200 筆收據 | 拒絕載入 |
 | 收據檔、SiteScore 項目或必要欄位缺失 | 拒絕 |
 | 舊時點、版本名稱含 `SIMULATED` 的收據 | 可以載入，但仍停用，且時點與名稱保留在證據中 |
@@ -99,8 +101,8 @@
 | 步驟 9 治理前置讀回與決定入口（`GeneralSiteScoreExportFactory` + `GeneralSiteScoreEvidencePreview.sources()` → `JourneyRunner.read_record`；`GET /api/v1/operator/governance/snapshot` + `POST /api/v1/operator/governance/decisions`） | 正例：兩租戶真實步驟 8 產生的版本 3 決策（`decision.history` 為 v2 `submit` → v3 終態，另有恰好 1 筆 v1 `sitescore.decision.v1` `create` 稽核事件）經正式來源 owner 驗證授權（`auditor`+`site_reviewer` 或 `compliance_officer`+`site_reviewer`、`HIGHLY_RESTRICTED` 且 `ledger_observer_coverage.complete=true`；另驗 `CONFIDENTIAL` 可讀 `sources()` 但 ledger `observer_coverage.complete=false`）並讀回 `decision_version == 3`，送入 `JourneyRunner.read_record` 且期間落在 `[dateFrom, dateTo]`（含恰好等於邊界）時通過 `read:governance_history`，SiteScore 仍停用。授權與入口反例：單一 `auditor`、單一 `compliance_officer` 或 `INTERNAL` 等級於 `sources()` 被 `SiteScoreEvidenceDenied` 拒絕；`PENDING_REVIEW` 之 SiteScore 決策投影進 governance snapshot（`status="pending"`）後，呼叫 `POST /api/v1/operator/governance/decisions` 仍回 `409`（須改走其 canonical 入口）；單一 `executive` 無 `intervention:APPROVE`（呼叫回 `403`）。執行器反例：來源缺失／重複、跨租戶決策或租戶欄位洩漏（`tenant-isolation`）、缺 `candidate_id`、非嚴格正整數（`bool`／`0`）或與 `expectedDecisionVersion` 不符之 `decision_version`、非法 `source_digest`、來源期間早於 `dateFrom`／晚於 `dateTo`／起訖倒置，皆於開啟寫入前（`writes_armed=False`、0 筆異動請求）阻斷 |
 
 完整模擬分別揭露兩件事：
-- **本測試已驗**：單一 200 筆合成 `model_ready.candidate_site_view` 資料集（`candidate-site-view-v2`、`realized_90d_net_revenue`）可流經既有 `PostgresModelReadySource`、`build_receipt`、`inventory`、`train(spec=SITESCORE, data_origin="simulated")` 與 `promote`；SiteScore 模型放行核准之版本綁定、驗證、backtest、GCS 產物檢查通過且 SiteScore 仍停用。
-- **本測試未驗（仍屬放行前缺件）**：(1) **具名獨立標記主管核准**——`promote` 目前不檢查標記核准，也不因候選標為 `SIMULATED` 而拒絕，須沿 `ODP-SITESCORE-LABEL-PROMOTION-GATE-261227` 接回；(2) **首版可執行回退**——第一版 `FULL` 不會設定 `PREVIOUS_PRODUCTION`，實際 `ROLLBACK` 會失敗，測試中以自指 `sim-1` 通過 `FULL` 字串檢查僅為隔離 fixture 限制，不得當成首版 `FULL` 或回退已驗。
+- **本測試核對範圍**：單一 200 筆成熟合成 SiteScore 資料經既有來源、收據、inventory、train（SIMULATED）保存模型卡、validation、backtest 與記憶體 GCS 產物；同時鐘、半開界線、實際快照內容／ID 一致。普通模型核准沿原 `require_approval_document` 驗證；現行 `promote` 的四類 release 全拒且沒有 alias／核准寫入副作用。精確同版實跑結果依第 8 節收據，不以舊 SHA 通過代替。
+- **仍未驗／未完成**：真實來源、具名獨立標記主管核准與實際快照綁定、可執行首版回退、正式 release／啟用及兩租戶業務實跑。#2204 只先封閉放行，不代表這些證據或機制已齊備；交來源／標記責任卡及原母卡。前輪自指 FULL 僅屬歷史 fixture，不沿用。
 
 ## 4. 接回順序
 
@@ -112,7 +114,7 @@
 | 2. 讀回標記數 | 有已授權真實來源讀取權的操作人（待 Supervisor 指派） | **目前無法執行**：先由 Supervisor 與 `ODP-MODEL-READY-RECEIPT-ORIGIN-261227` 決定已授權真實來源／目標環境與唯讀擷取路徑（4.1），並符合同一快照與重讀規則（4.2） | 同一 `REPEATABLE READ READ ONLY` 交易的收據、inventory 欄位、來源憑據、view 安裝檔 SHA-256，**以及可驗來源快照身分與內容摘要或等價證據**（4.2；缺此不得送核准） |
 | 3. 標記核准 | 步驟 1 的標記主管 | 核對真實性、90 日成熟度、來源與時點；核准須明確綁同一來源快照／內容證明、實際訓練截止、半開選取區間及 `max_rows`，缺件拒絕。Gate 2 的項目另計（4.3） | 綁定步驟 2 收據雜湊、安裝檔 SHA-256、**來源快照身分／內容證明與完整選取參數／截止**的具名獨立核准（4.2） |
 | 4. 訓練與登錄 | **待 Supervisor／專案負責人指派與授權**（既有 `ODP-PRODUCTION-MODEL-REGISTRY-001` 僅獲准訓練與登錄 `SIMULATED` Dev 候選，原卡 `dev-prerequisites.md:243–245`） | 既有 `train`，`--data-origin` 照實填寫；分開核准的半開查詢區間 `[bounds.start, bounds.end)` 與實際資料閉區間 `[temporal_min, temporal_max]`，確認 `label_maturity_time <= observed_at`、對回步驟 2／3 核准來源與安裝檔 SHA-256，並附可驗的來源快照或內容對照，缺件即阻擋（4.2） | 模型版本、目標環境 `release_sha`、`dataset_snapshot_id`／SHA-256、來源快照內容對照、`query_sha256`、指標與模型卡 |
-| 5. 模型放行核准 | `model-review-board` 或 `model-risk-owner`，不可是申請人 | 具名核准須綁定模型版本。先以 `SHADOW` 驗證（`product_ops/modeling/README.md:175–177`）；執行環境只使用 production 別名，所以之後還要一份 `FULL` 核准，並附**不同且已核准的可執行回退版本**。第一版沒有先前的 `PREVIOUS_PRODUCTION` 別名，實際 `ROLLBACK` 會失敗（`modules/learninghub/application/release.py:975–1009, 1026–1034`），**首版可執行回退為放行前缺件**；標記核准機器檢核另由 `ODP-SITESCORE-LABEL-PROMOTION-GATE-261227` 接回 | 核准檔、可執行回退方案與放行紀錄 |
+| 5. 模型放行核准 | `model-review-board` 或 `model-risk-owner`，不可是申請人 | **目前被 #2204 封閉，SHADOW 亦不可執行**。先由既有標記／升階 owner 完成真實標記核准與同批快照綁定，經獨審的後續變更解除 release block 後，才可依原程序以 `SHADOW` 驗證（`product_ops/modeling/README.md:175–177`）；執行環境只使用 production 別名，所以之後還要一份綁同模型版本的 `FULL` 具名核准，並附**不同且已核准的可執行回退版本**。第一版沒有先前的 `PREVIOUS_PRODUCTION` 別名，實際 `ROLLBACK` 會失敗（`modules/learninghub/application/release.py:975–1009, 1026–1034`），**首版可執行回退為放行前缺件**；標記核准機器檢核另由 `ODP-SITESCORE-LABEL-PROMOTION-GATE-261227` 接回 | 核准檔、可執行回退方案與放行紀錄 |
 | 6. 解除停用 | `sitescore-platform-team`，另由獨立審查者審查 | 更新內附收據、`production_contracts.py`、`check_live_e2e_gate.py` 的 `GOVERNED_DISABLED_SERVICES` 及相關測試 | 已合併的 PR |
 | 7. 部署後驗證 | 部署負責人 | SiteScore 顯示 `available=true` 且綁定步驟 5 的版本；`governedDisabled=false`；live gate 通過 | 同一 SHA 的部署產物 |
 | 8. 兩租戶各一筆決策 | 各租戶的業務人員 | **任何寫入前**先滿足 4.4 共用兩租戶前置清單，再經 8a 原始報告及綁定送審／獨立決定 | 各租戶授權終態讀回及計數收據都 ≥ 1（計數不是標記數） |
@@ -193,7 +195,7 @@
   2. 實際載入列與快照之開店日全數落在閉區間 `[temporal_min, temporal_max]` 內，且所有列皆滿足 `label_maturity_time <= observed_at`（`product_ops/modeling/sql/model_ready_views.sql:1344`）。
 - **來源與目標環境版本對齊**：訓練來源的環境／資料庫、目標環境部署／安裝證據提供的 `release_sha`（不可沿用 Dev 專用 `acceptance-prerequisite-counts.json`）、`view_version` 與 `model_ready.view_contracts.installer_sha256` 必須與步驟 2 收據及步驟 3 具名核准完全相同。
 - **可驗的來源快照或內容對照（缺件即阻擋）**：後續 `train` 會重新查詢可變的 `model_ready.candidate_site_view`，而 `query_sha256`（`models/model_ready/storage.py:454–465`）**只雜湊查詢參數**（relation、required_columns、bounds、max_rows），**不綁定實際列內容**。因此僅來源版本與邊界相符，不足以證明 `train` 讀到與步驟 2／3 核准同一批資料。必須以**步驟 2 同交易已保存、步驟 3 已具名核准的同一來源快照身分／內容證明**對照 `dataset_snapshot_id`、`dataset_snapshot_sha256`、逐列內容摘要、實際 `training_as_of_time` 與 `row_count`，而不是訓練後才補一份未核准來源。內容、選取或截止任一不符，須重讀整份來源並重新核准；缺證明時阻擋訓練／放行，不得用相同查詢 hash 補過。
-- `--data-origin` 必須照實對應已核准的資料來源類別（真實 vs `SIMULATED`）。目前 `promote` 尚未在程式內強制檢核標記核准與快照綁定，已交由 `ODP-SITESCORE-LABEL-PROMOTION-GATE-261227` 處理。
+- `--data-origin` 必須照實對應已核准的資料來源類別（真實 vs `SIMULATED`）。現行 `promote` 已由 #2204 的 `production_release_enabled=false` 拒絕所有 SiteScore release；真正的標記核准與同批快照綁定仍待 `ODP-SITESCORE-LABEL-PROMOTION-GATE-261227` 接回，不得改 spec 或直接走低層 release 繞過。
 
 ### 4.3 PG16 訓練標記與 Gate 2 是兩件事
 
@@ -359,7 +361,7 @@ python3 delivery_toolchain/e2e/live_business_journeys.py \
 | 依 4.4 **共用兩租戶前置清單**補齊步驟 8a：授權 READY Intake／listing、獨立晉升人員、原始 job 成功，execution-context 的 `operator_console`、`CONFIDENTIAL`、VIEW、UUID 身分及 Intake／候選範圍；原始＝predecessor 的報告 pin 及原生 retained reports 的 `sitescore` 模組／同租戶候選＋listing 授權。送出前兩組 report pin 都須對回原始報告並帶完整 target CAS；缺件不得改選 latest、用一般原生 POST／直接 score-jobs、重算或 fixture 替代 | Supervisor 與專案負責人；由原卡接回 |
 | 依同一共用清單補齊步驟 8 兩租戶各自兩位合格送審與獨立決定人員；**寫入前另確認原生終態讀回者**具 `sitescore` 模組、VIEW、`CONFIDENTIAL` 及同租戶候選／listing 範圍，為同一雙模組登入者或另一已授權本租戶人員（只有 operator_console 的寫入不足；原卡僅列一位外租戶待指派匯出身分） | Supervisor 與專案負責人；由原卡接回 |
 | 核准 governance scope，確認 `approval_ref` 涵蓋同一筆可由 `POST /api/v1/operator/governance/decisions` 決定的 `pending` 項目（非他模組 canonical 投影）、`primary` 具 `intervention:APPROVE`（`operations_manager`，非單一 `executive`），依 `dev-prerequisites.md` §4.4 備妥兩租戶匯出帳號（`auditor`+`site_reviewer` 或 `compliance_officer`+`site_reviewer`、`HIGHLY_RESTRICTED`），並在**啟動 runner 前**保存主項目實際 owner 可由該入口決定與另一租戶項目存在且 pending 的人工／受控查證（4.4）；runner 不證明這兩項，`writes_armed` 後包含 mutation probes，不保證所有缺件零異動請求 | 專案負責人；由原卡接回 |
-| 讓 `promote` 檢查標記主管核准，並將訓練快照／選取範圍／實際截止綁定回步驟 2／3 同一來源快照身分及內容證明 | 已有卡：`ODP-SITESCORE-LABEL-PROMOTION-GATE-261227-DEV` 接回父卡 `ODP-SITESCORE-LABEL-PROMOTION-GATE-261227`；不得由本卡新增准入或代簽 |
+| 讓 `promote` 檢查標記主管核准，並將訓練快照／選取範圍／實際截止綁定回步驟 2／3 同一來源快照身分及內容證明 | 已有卡：`ODP-SITESCORE-LABEL-PROMOTION-GATE-261227-DEV` 的 #2204 已先封閉所有 release，真正綁定與接回仍屬父卡 `ODP-SITESCORE-LABEL-PROMOTION-GATE-261227`；不得由本卡啟用 spec、新增准入或代簽 |
 
 其他五組流程不依賴 SiteScore 決策，不受本卡影響。
 
@@ -397,5 +399,35 @@ python3 delivery_toolchain/e2e/live_business_journeys.py \
 - 對照該基準的 Intake runbook 責任表、Intake UI、listings 路由、原始 worker 結果保存、execution-context 及 retained reports 實作，僅修正本 README §4.4 步驟 8a：從同租戶已授權 execution-context 的原始／predecessor job 身分接回唯一 report ID／version，說明 owner 對原始 result 的執行／預測／模型 lineage 重驗；區分 `versions` 與 `latest`，不虛構報告或 GET 回應欄位。重評超前、讀回競爭或原始證據缺失即停止。
 - 同時修正晉升 review `reason` 為 3–4000 字且不可全空白，指回現行 Intake UI 的 gate snapshot 來源與版本綁定。沒有新增 matcher、准入、保存、驗證器或 API，也未修改正式 SQL、時鐘、模型放行或治理流程。
 - §6 歷輪全盤對照的其餘限制與回歸選取不變。本輪最後 commit 後以既有 `task_verification.py run` 執行 `uv run --frozen pytest -q tests/models/test_model_ready_receipt.py tests/models/test_model_ready_geo_contracts.py`；完整送審 SHA、退出碼、耗時及選取由同版機器收據與 canonical 送審 note 記錄，之後沿 PR #2192 正常推送並交 Codex 獨審，必要 CI 完成前不宣稱核准。
+
+## 8. 第九輪全項接回（Pi；保留前八輪退修）
+
+- 從 `6a757e1f8a36fa2ef3efb1a60cefc6df9e57af5c` 接回同分支／PR #2192，起始樹乾淨。第一次正常同步 `origin/dev` 無新差異；第二次正常 merge 最新 `841b717cb3fb8865fb2f5f7faf57355b0d42c2d6` 為 `734ed0f2f3`，保留全部歷史。新基準包含 #2204 的 release block；本卡不繞過它，也不採用其他尚未合併的來源工程。
+- 先留文件 anchor `acb740157a4d`、測試 anchor `2ee2f10da29b`。後者新增／加強的授權、原始報告 pin／CAS 與來源彙總反例選取：`uv run --frozen pytest -q tests/models/test_model_ready_receipt.py -k "query_sha256 or native_readback_scope or execution_context_operator_entry_scope_contract or original_report_pin"`，9 例、0 skipped、exit 0、112.258 秒，收據 `d259d0d4c6e551b4`，**只屬該中間 SHA**。新 gate 合入後已將舊 promote 正例移除，改沿現行 gate 拒絕，不把中間結果當新候選全驗。
+
+| 歷輪問題／全部驗收 | 本候選對照與限制 |
+| --- | --- |
+| 第一輪：完整核准、同來源／時點、90 日 vs Gate 2 | §2 保留現值未知／已驗契約／歷史不可沿用；§4.2 補同交易來源快照身分＋內容證明、核准選取／實際截止與訓練快照映射；§4.3 的 M6／M12、區間、prediction lineage 仍缺。新基準只允許合成 train 與普通核准解析，promote 四類均封閉 |
+| 第二輪：治理 scope 完整欄位與 shell | §4.4 保留 decision 雙 action 相等、匯出 contents／reason／dateFrom／dateTo／format 與加引號 output；原 parse_scope／journey_scope 正反例不改准入規則 |
+| 第三輪：正式入口 actor／tenant／冪等／版本與 canonical source | 共用清單及細節保留 actor 身分綁定、SoD、不可變報告、雙端授權；版本 ≥3／完整稽核歷史、唯一來源、digest 與核准期間均由原 owner 驗證 |
+| 第四輪：真實來源入口、同批 SiteScore、回退／GO 財務／匯出角色 | §4.1 明列真實環境／授權路徑未定；不擴充 Dev 偽裝真實；單一 SiteScore 205 列中200成熟，沒有 ForecastOps 借代；保留 GO 兩種財務條件、兩租戶匯出角色／HIGHLY_RESTRICTED；首版回退仍缺，不保留自指放行正例 |
+| 第五輪：時鐘、半開區間、同內容、訓練授權與人員／governance owner | 固定 observed_at／實際 training_as_of_time，分開查詢半開與資料閉區間、max_rows 核准保存；2→3→4 的快照／內容證明鏈從採集即保存，不只在 train 後要求；本租戶候選＋listing、每租戶 SoD、治理主項目實際 owner 在啟動前受控確認 |
+| 第六輪：實際 SQL／傳參、首份報告與最新分項 | 原 SELECT／上下界／LIMIT、未成熟排除與兩次快照相同保留；8a 沿既有 Intake→promotion→原始 job，不另建服務；§2 分列七月靜態數與最新已讀部署決策 0／0，標記現值未知 |
+| 第七輪：原始工作與唯一報告／lineage | 8a 保留 original＝predecessor 的唯一 ID／version 對回 versions；owner 重驗 result 的 run／prediction／model lineage，GET 未匯出原值不可虛構；後續重評或證據缺失就停 |
+| 第八輪及同次追加：跨入口授權、內容證明、runner 界線、送審競爭 | §4.4 共用兩租戶清單與 §5 同步；execution-context 明列 operator_console／CONFIDENTIAL／VIEW／UUID／Intake+候選，保留授權稽核；native reports／decisions 另驗 sitescore／VIEW／候選＋listing，寫入前指派雙模組或另一位本租戶讀回者。bound submit 前兩組 pin 都對回原始報告、完整 target 進 CAS，重評競爭拒絕；一般原生 POST 不是等價 pin 分支。步驟2同交易保內容、步驟3具名綁內容／選取／截止、步驟4對快照；runner 前另證主 owner 與 foreign pending，writes_armed 後已有 mutation probes，零請求保證不擴大 |
+| 現行 #2204 合入後的額外整合 | `require_approval_document` 保留普通獨立性／版本／角色反例與完整合成正例；`promote` 一律用真正 SITESCORE spec，四種 release 全拒、aliases 全無、模型卡／GCS 無變更。DEV 封閉工程完成不等於來源／獨立標記核准／真實授權已完成 |
+
+**驗證與同版獨審交接**
+
+最後候選 commit 後執行下列命令，未有退出收據前不宣稱通過。第一條由原 `task_verification.py run` 產生送審必要收據；其餘沿同一 `verification_evidence` policy 記錄額外回歸。實跑數、略過數、退出碼、耗時、完整最終 SHA、命令及選取，由 `.orchestrator/evidence/verification-odp_sitescore_activation_readiness_261227-*.json`、該次 scratch JUnit 與 canonical 送審 note 保存，避免文件自引用 SHA。所有測試只用合成／隔離 fixture，不設 live 標誌，不存取實際環境、外部來源、憑證或受保護測試路徑。
+
+```text
+uv run --frozen pytest -q tests/models/test_model_ready_receipt.py tests/models/test_model_ready_geo_contracts.py
+uv run --frozen pytest -q tests/contract/test_operator_score_execution_api.py tests/contract/test_operator_network_review_submission_api.py
+uv run --frozen pytest -q tests/e2e/test_live_business_journeys.py -k governance
+uv run --frozen pytest -q tests/integration/test_model_training_release.py -k sitescore
+```
+
+舊 SHA `6a757e1f8a36fa2ef3efb1a60cefc6df9e57af5c` 的 CI run `52068813468` 已完成 success（29 jobs SUCCESS、1 自動部署 job SKIPPED），boundary `52068813359`／tooling `52068813334` 均 success；其唯一失敗是 Commit Status `task-review-gate`（ID `62629845992`，`Review rejected or reopened. Task status is in_progress`），不是 Actions job／step 失敗。舊兩檔收據 `4115d726a04e6aab` 108 例／exit 0／571.504 秒只屬舊 SHA。新候選沿 `task_finalize.sh` 正常推送／原子送審 PR #2192，請 Codex 對精確新 SHA **一輪列齊全部問題**並核對必要同 SHA CI；queued／未完成不當成功或核准。
 
 本卡完成的是離線工程與封閉交接，不是模型放行、兩租戶 governance 或母卡業務驗收完成。真實合格標記現值、同版來源／截止／內容、具名獨立標記核准、真實訓練授權、首版可執行回退、兩租戶正式報告與決策及 governance 均待原卡／Supervisor 接回，**SiteScore 維持停用**。
