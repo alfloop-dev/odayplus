@@ -335,6 +335,13 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         not_intended_use="Automatic site promotion, lease approval, or ambiguous identity merge",
         risk_level="R4",
         output_transform=SITESCORE_OUTPUT_TRANSFORM,
+        # Temporary fail-closed block until ODP-SITESCORE-LABEL-PROMOTION-GATE-261227
+        # binds verifiable real-label evidence and independent label approval in
+        # BoundedModelTrainingRelease.promote.
+        production_release_enabled=False,
+        production_block_reason=(
+            "SITESCORE_REAL_LABEL_EVIDENCE_AND_INDEPENDENT_APPROVAL_REQUIRED"
+        ),
     ),
     "heatzone": ModelSpec(
         key="heatzone",

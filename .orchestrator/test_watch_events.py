@@ -428,6 +428,10 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
                 "submitted_by": self.OWNER, "source_authors": [self.OWNER],
                 "submitted_at": "2026-12-14T13:00:00Z", "verified_at": "2026-12-14T13:00:00Z",
             }
+            # A real submit_review also binds these task-level fields. Keep
+            # the notification fixture on that same published candidate.
+            task.update(branch=task["review_submission"]["branch"], pr_number=99,
+                        pr_url=task["review_submission"]["pr_url"])
             state["handoffs"].append({
                 "task_id": task["id"], "from": self.OWNER, "to": self.OLD, "message": "Please review",
                 "status": "pending", "created_at": "2026-12-14T13:00:00Z",
@@ -553,8 +557,19 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
                 self.assertEqual(self.agents(self.TASK), [self.NEW])
 
     def test_a_current_notification_is_delivered_once_and_its_run_is_kept(self) -> None:
-        for reason in ("status:review", "handoff_pending"):
-            with self.subTest(reason=reason):
+        def release(state, task):
+            # The deployed decision layer's release write (outside this repository).
+            task.update(status="in_progress")
+            task.pop("waiting_for", None)
+            for item in state["blockers"]:
+                if item["task_id"] == self.TASK and item["status"] == "open":
+                    item.update(status="resolved", resolved_at=ai_status.iso_now())
+            for item in state["handoffs"]:
+                if item["task_id"] == self.TASK and item["to"] == "Orchestrator" and item["status"] != "done":
+                    item.update(status="done", resolved_at=ai_status.iso_now())
+
+        for reason, released_without_note_first in product(("status:review", "handoff_pending"), (False, True)):
+            with self.subTest(reason=reason, released_without_note_first=released_without_note_first):
                 self.fresh()
                 runtime = self.board()
                 self.scan(runtime, replay=True)
@@ -569,6 +584,38 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
                 # Reviewed: nothing still queued about that review may start again.
                 self.command(self.OLD, "reopen", self.TASK, "Finding", "--reason=review_finding")
                 run["status"] = "completed"
+                for _round in range(3):
+                    self.tick(runtime)
+                # The finding waits, once, for Orchestrator's decision on the
+                # original card (worker_failure_policy.reassign_tasks_after_review_churn).
+                state = ai_status.load_state()
+                task = ai_status.get_task(state, self.TASK)
+                self.assertEqual((task["status"], task["waiting_for"], task["owner"]), ("blocked", "Orchestrator", self.OWNER))
+                self.assertEqual(sum(h["task_id"] == self.TASK and h["to"] == "Orchestrator" for h in state["handoffs"]), 1)
+                self.assertEqual(sum(b["task_id"] == self.TASK and b["status"] == "open" for b in state["blockers"]), 1)
+                self.assertEqual(self.agents(self.TASK), [self.OLD])
+
+                if released_without_note_first:
+                    # A release with no decision recorded is not a decision: the
+                    # finding still waits for Orchestrator and nobody is started.
+                    self.edit(release)
+                    for _round in range(3):
+                        self.tick(runtime)
+                    task = ai_status.get_task(ai_status.load_state(), self.TASK)
+                    self.assertEqual((task["status"], task["waiting_for"], task["owner"]), ("blocked", "Orchestrator", self.OWNER))
+                    self.assertEqual(self.agents(self.TASK), [self.OLD])
+
+                # The decision is a native Orchestrator note bound to the exact
+                # handed-over event; the native transaction settles the wait.
+                decision_event = task["review_churn_decision_event"]
+                self.command(
+                    "Orchestrator",
+                    "note",
+                    self.TASK,
+                    f"{self.OWNER} fixes the finding",
+                    f"--event-id={decision_event['event_id']}",
+                    f"--event-version={decision_event['event_version']}",
+                )
                 for _round in range(3):
                     self.tick(runtime)
                 self.assertEqual(self.agents(self.TASK), [self.OLD, self.OWNER])

@@ -541,7 +541,8 @@ class ReviewDispatchStateReloadTests(unittest.TestCase):
                 "task_class": "implementation",
                 "review_submission": {
                     "pr_number": int(task_id[-1]),
-                    "branch": f"task/{task_id}",
+                    "branch": str(extra.get("branch") or f"task/{task_id}"),
+                    "base_branch": "dev",
                     "remote_sha": self.HEADS[task_id],
                     "submitted_by": owner,
                 },
@@ -591,9 +592,13 @@ class ReviewDispatchStateReloadTests(unittest.TestCase):
             return copy.deepcopy(on_disk)
 
         def gh_pr(args: list[str], *, cwd: Any = None) -> dict[str, Any]:
+            submission = next((task["review_submission"] for task in on_disk["tasks"]
+                               if str(task["review_submission"]["pr_number"]) == args[2]), {})
             return {
                 "state": "OPEN",
                 "headRefOid": self.HEADS.get(f"R-{args[2]}"),
+                "headRefName": submission.get("branch"),
+                "baseRefName": submission.get("base_branch"),
                 "statusCheckRollup": [
                     {"__typename": "CheckRun", "name": name, "status": "COMPLETED", "conclusion": "SUCCESS"}
                     for name in ("orchestrator", "product", "product-e2e-gate")
