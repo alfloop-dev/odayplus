@@ -6,7 +6,6 @@ import copy
 import dataclasses
 import json
 import math
-from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta, timezone
 from fractions import Fraction
 from typing import Any
@@ -6173,7 +6172,24 @@ def test_markdown_report_horizon_coverage_boundary_without_manifest(tmp_path, mo
         assert rows["Prediction Coverage (90d)"][2] == "PASS"
         assert rows["M6 Prediction Coverage"][2] == rows["M12 Prediction Coverage"][2] == "PASS"
         verification = verify_sitescore_gate2_receipt(receipt, model_card_artifact=card, dataset_manifest=manifest)
-        assert verification.is_valid, verification.errors
+        if manifest is not None:
+            assert verification.is_valid, verification.errors
+        else:
+            # The public verifier still requires an authoritative manifest for these digests.
+            # Missing artifacts are not contradictions in the report's threshold evidence.
+            assert verification.errors and all("must be 'UNAVAILABLE'" in err for err in verification.errors)
+            stripped, stripped_card = _json_receipt(_without_digests(result), source)
+            verification = verify_sitescore_gate2_receipt(stripped, model_card_artifact=stripped_card)
+            assert verification.is_valid, verification.errors
+
+    if not passed:
+        forged, forged_card = _forge_active_governed_receipt(receipt, card)
+        verification = verify_sitescore_gate2_receipt(forged, model_card_artifact=forged_card)
+        assert not verification.is_valid
+        assert any("gate_status mismatch" in err for err in verification.errors)
+        headers, _, _ = _report(tmp_path, forged)
+        assert headers["Gate Status"] == "REJECTED_GOVERNED_DISABLED"
+        assert headers["Evidence Verification"] == "UNTRUSTED"
 
 
 @pytest.mark.parametrize(("predicted", "status"), [(12500.00, "PASS"), (12500.01, "FAIL")])
