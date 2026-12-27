@@ -1972,6 +1972,370 @@ def test_postgresql_rolled_back_installer_does_not_mark_intact_contract_supersed
                 assert source.inventory(spec) == baseline
 
 
+@pytest.mark.requires_live_env
+@pytest.mark.parametrize("adapter", ("cli", "engine"))
+@pytest.mark.parametrize("isolation", ("REPEATABLE READ", "SERIALIZABLE", "READ COMMITTED"))
+def test_postgresql_fixed_snapshot_catches_savepoint_reinstall_and_upstream_view_change(
+    intake_blank_db, adapter: str, isolation: str
+) -> None:
+    """Subtransaction reinstalls and upstream view replacements cannot bypass fixed snapshots."""
+    spec = MODEL_SPECS["forecastops"]
+    with (
+        intake_blank_db.connect() as other,
+        intake_blank_db.connect() as third,
+        _inventory_adapter(intake_blank_db, adapter) as (client, rollback),
+    ):
+        installer = _PsycopgClient(other)
+        _install_first(installer, spec)
+        installer.execute("CREATE TABLE model_ready.xid_advance (n int)")
+        source = PostgresModelReadySource(client)
+        execute = client.execute if adapter == "engine" else client._conn.execute
+
+        @contextmanager
+        def reader() -> Any:
+            with client.transaction() if adapter == "engine" else nullcontext():
+                execute(f"SET TRANSACTION ISOLATION LEVEL {isolation}, READ ONLY")
+                client.query_one("SELECT relation_name FROM model_ready.view_contracts")
+                try:
+                    yield
+                finally:
+                    rollback()
+
+        body = installer.query_one("SELECT pg_get_viewdef(?::regclass) AS body", (spec.relation,))["body"]
+        replaced = re.sub(r"generate_series\(1, \d+\)", "generate_series(1, 3)", body)
+        assert replaced != body
+
+        # Reinstall A -> B inside a savepoint, let a third connection commit a
+        # newer top-level XID, take the reader snapshot, then commit the outer
+        # transaction. The old row's xmax is a subxid below snap_xmax.
+        other_open = False
+        try:
+            other.execute("BEGIN")
+            other_open = True
+            other.execute("INSERT INTO model_ready.xid_advance VALUES (1)")
+            other.execute("SAVEPOINT reinstall_sp")
+            other.execute(f"CREATE OR REPLACE VIEW {spec.relation} AS {replaced}")
+            other.execute(
+                "UPDATE model_ready.view_contracts SET installer_sha256 = %s "
+                "WHERE relation_name = %s",
+                ("2" * 64, spec.relation),
+            )
+            other.execute("RELEASE SAVEPOINT reinstall_sp")
+            third.execute("INSERT INTO model_ready.xid_advance VALUES (2)")
+
+            with reader():
+                other.execute("COMMIT")
+                other_open = False
+                if isolation == "READ COMMITTED":
+                    current = source.inventory(spec)
+                    assert (current.installer_sha256, current.total_row_count) == ("2" * 64, 3)
+                else:
+                    probe = client.query_one(
+                        "SELECT c.xmax::text AS raw_xmax, "
+                        "pg_visible_in_snapshot(c.xmax::text::xid8, pg_current_snapshot()) "
+                        "AS visible_in_snapshot "
+                        "FROM model_ready.view_contracts AS c WHERE c.relation_name = ?",
+                        (spec.relation,),
+                    )
+                    assert probe is not None
+                    assert probe["raw_xmax"] != "0"
+                    assert probe["visible_in_snapshot"] is True
+                    with pytest.raises(ModelReadyDataError, match="MODEL_READY_CONTRACT_CHANGED"):
+                        source.inventory(spec)
+        finally:
+            if other_open:
+                other.execute("ROLLBACK")
+
+        assert _statement_timeout(client) == "0"
+        rollback()
+
+        with reader():
+            after_commit = source.inventory(spec)
+            assert (after_commit.installer_sha256, after_commit.total_row_count) == ("2" * 64, 3)
+
+        if isolation in ("REPEATABLE READ", "SERIALIZABLE"):
+            # A rolled-back savepoint inside a committed outer transaction must
+            # not mark an intact contract superseded.
+            aborted_body = re.sub(r"generate_series\(1, \d+\)", "generate_series(1, 5)", replaced)
+            assert aborted_body != replaced
+            other.execute("BEGIN")
+            other.execute("INSERT INTO model_ready.xid_advance VALUES (3)")
+            other.execute("SAVEPOINT aborted_sp")
+            other.execute(f"CREATE OR REPLACE VIEW {spec.relation} AS {aborted_body}")
+            other.execute(
+                "UPDATE model_ready.view_contracts SET installer_sha256 = %s "
+                "WHERE relation_name = %s",
+                ("9" * 64, spec.relation),
+            )
+            other.execute("ROLLBACK TO SAVEPOINT aborted_sp")
+            other.execute("COMMIT")
+            with reader():
+                intact = source.inventory(spec)
+                assert (intact.installer_sha256, intact.total_row_count) == ("2" * 64, 3)
+
+            # Replacing an upstream view referenced by spec.relation after the
+            # snapshot starts must also be refused.
+            installer.execute("CREATE VIEW model_ready.helper_src AS SELECT 1 AS n")
+            helper_body = re.sub(
+                r"generate_series\(1, \d+\)",
+                "generate_series(1, (SELECT n FROM model_ready.helper_src))",
+                replaced,
+            )
+            assert helper_body != replaced
+            with installer.transaction():
+                installer.execute(f"CREATE OR REPLACE VIEW {spec.relation} AS {helper_body}")
+                installer.execute(
+                    "UPDATE model_ready.view_contracts SET installer_sha256 = ? "
+                    "WHERE relation_name = ?",
+                    ("3" * 64, spec.relation),
+                )
+            with reader():
+                installer.execute("CREATE OR REPLACE VIEW model_ready.helper_src AS SELECT 4 AS n")
+                with pytest.raises(ModelReadyDataError, match="MODEL_READY_CONTRACT_CHANGED"):
+                    source.inventory(spec)
+            assert _statement_timeout(client) == "0"
+            rollback()
+            with reader():
+                refreshed = source.inventory(spec)
+                assert (refreshed.installer_sha256, refreshed.total_row_count) == ("3" * 64, 4)
+
+
+@pytest.mark.requires_live_env
+@pytest.mark.parametrize("adapter", ("cli", "engine"))
+@pytest.mark.parametrize("isolation", ("REPEATABLE READ", "SERIALIZABLE"))
+def test_postgresql_fixed_snapshot_allows_committed_row_locks_on_view_contracts(
+    intake_blank_db, adapter: str, isolation: str
+) -> None:
+    """Committed SELECT FOR UPDATE / FOR SHARE locks on view_contracts do not supersede a view."""
+    spec = MODEL_SPECS["forecastops"]
+    with (
+        intake_blank_db.connect() as other,
+        intake_blank_db.connect() as third,
+        _inventory_adapter(intake_blank_db, adapter) as (client, rollback),
+    ):
+        installer = _PsycopgClient(other)
+        _install_first(installer, spec)
+        source = PostgresModelReadySource(client)
+        execute = client.execute if adapter == "engine" else client._conn.execute
+
+        @contextmanager
+        def reader() -> Any:
+            with client.transaction() if adapter == "engine" else nullcontext():
+                execute(f"SET TRANSACTION ISOLATION LEVEL {isolation}, READ ONLY")
+                client.query_one("SELECT relation_name FROM model_ready.view_contracts")
+                try:
+                    yield
+                finally:
+                    rollback()
+
+        with reader():
+            other.execute("BEGIN")
+            other.execute(
+                "SELECT * FROM model_ready.view_contracts WHERE relation_name = %s FOR UPDATE",
+                (spec.relation,),
+            )
+            other.execute("COMMIT")
+            stamped = client.query_one(
+                "SELECT xmin::text, xmax::text, xmax::text NOT IN ('0', xmin::text) AS has_xmax "
+                "FROM model_ready.view_contracts WHERE relation_name = ?",
+                (spec.relation,),
+            )
+            assert stamped is not None and stamped["has_xmax"] is True
+            after_for_update = source.inventory(spec)
+            assert (after_for_update.installer_sha256, after_for_update.total_row_count) == (
+                "1" * 64,
+                1,
+            )
+
+        with reader():
+            other.execute("BEGIN")
+            third.execute("BEGIN")
+            other.execute(
+                "SELECT * FROM model_ready.view_contracts WHERE relation_name = %s FOR SHARE",
+                (spec.relation,),
+            )
+            third.execute(
+                "SELECT * FROM model_ready.view_contracts WHERE relation_name = %s FOR SHARE",
+                (spec.relation,),
+            )
+            other.execute("COMMIT")
+            third.execute("COMMIT")
+            after_for_share = source.inventory(spec)
+            assert (after_for_share.installer_sha256, after_for_share.total_row_count) == (
+                "1" * 64,
+                1,
+            )
+
+
+@pytest.mark.requires_live_env
+@pytest.mark.parametrize("adapter", ("cli", "engine"))
+@pytest.mark.parametrize("branch", ("relation_missing", "columns_missing"))
+def test_postgresql_read_committed_missing_branches_reject_aba_reinstall(
+    intake_blank_db, monkeypatch, adapter: str, branch: str
+) -> None:
+    """Missing-relation and missing-columns checks reject A -> B -> A reinstalls."""
+    spec = MODEL_SPECS["forecastops"]
+    with (
+        intake_blank_db.connect() as other,
+        _inventory_adapter(intake_blank_db, adapter) as (client, rollback),
+    ):
+        installer = _PsycopgClient(other)
+        _install_first(installer, spec)
+        original_body = installer.query_one(
+            "SELECT pg_get_viewdef(?::regclass) AS body", (spec.relation,)
+        )["body"]
+        source = PostgresModelReadySource(client)
+        interleaved = False
+
+        if branch == "relation_missing":
+            query_one = client.query_one
+
+            def aba_around_regclass(sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None:
+                nonlocal interleaved
+                if not interleaved and "to_regclass" in sql and params == (spec.relation,):
+                    interleaved = True
+                    with installer.transaction():
+                        installer.execute(f"DROP VIEW {spec.relation}")
+                        installer.execute(
+                            "UPDATE model_ready.view_contracts "
+                            "SET contract_state = 'BLOCKED', training_enabled = FALSE, "
+                            "blocked_reason = 'B_DROPPED' WHERE relation_name = ?",
+                            (spec.relation,),
+                        )
+                    row = query_one(sql, params)
+                    assert row is None or not row.get("relation")
+                    with installer.transaction():
+                        installer.execute(f"CREATE VIEW {spec.relation} AS {original_body}")
+                        installer.execute(
+                            "UPDATE model_ready.view_contracts "
+                            "SET contract_state = 'ACTIVE', training_enabled = TRUE, "
+                            "blocked_reason = NULL, installer_sha256 = ? WHERE relation_name = ?",
+                            ("1" * 64, spec.relation),
+                        )
+                    return row
+                return query_one(sql, params)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(client, "query_one", aba_around_regclass)
+                with pytest.raises(ModelReadyDataError, match="MODEL_READY_CONTRACT_CHANGED"):
+                    source.inventory(spec)
+        else:
+            query = client.query
+
+            def aba_around_columns(sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+                nonlocal interleaved
+                if not interleaved and "information_schema.columns" in sql:
+                    interleaved = True
+                    with installer.transaction():
+                        installer.execute(
+                            f"ALTER VIEW {spec.relation} RENAME COLUMN "
+                            f"{spec.label_column} TO renamed_label"
+                        )
+                        installer.execute(
+                            "UPDATE model_ready.view_contracts "
+                            "SET contract_state = 'BLOCKED', training_enabled = FALSE, "
+                            "blocked_reason = 'B_ALTERED' WHERE relation_name = ?",
+                            (spec.relation,),
+                        )
+                    rows = query(sql, params)
+                    assert spec.label_column not in {r["column_name"] for r in rows}
+                    with installer.transaction():
+                        installer.execute(
+                            f"ALTER VIEW {spec.relation} RENAME COLUMN "
+                            f"renamed_label TO {spec.label_column}"
+                        )
+                        installer.execute(
+                            "UPDATE model_ready.view_contracts "
+                            "SET contract_state = 'ACTIVE', training_enabled = TRUE, "
+                            "blocked_reason = NULL, installer_sha256 = ? WHERE relation_name = ?",
+                            ("1" * 64, spec.relation),
+                        )
+                    return rows
+                return query(sql, params)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(client, "query", aba_around_columns)
+                with pytest.raises(ModelReadyDataError, match="MODEL_READY_CONTRACT_CHANGED"):
+                    source.inventory(spec)
+
+        assert interleaved
+        assert _statement_timeout(client) == "0"
+        rollback()
+        recovered = source.inventory(spec)
+        assert (recovered.installer_sha256, recovered.total_row_count) == ("1" * 64, 1)
+
+
+@pytest.mark.requires_live_env
+def test_postgresql_real_installer_listing_view_aba_is_rejected(
+    intake_blank_db, monkeypatch
+) -> None:
+    """Real installer A -> B -> A drop/recreate on listing_property_valuation_view is refused."""
+    spec = MODEL_SPECS["listing_property_avm"]
+    expected_sha = hashlib.sha256(MODEL_READY_SQL_PATH.read_bytes()).hexdigest()
+    create_official_tables_sql = """
+        CREATE SCHEMA IF NOT EXISTS external_data;
+        CREATE TABLE IF NOT EXISTS external_data.real_estate_ingestion_runs AS SELECT
+            'official-run'::text AS run_id, '25119'::text AS dataset_id,
+            'tw_moi_lvr_land_a'::text AS source_id,
+            'government-open-data-license-v1'::text AS license_id,
+            'official-v1'::text AS parser_version, repeat('a', 64)::text AS schema_sha256,
+            ('tw_moi_lvr_land_a:sha256:' || repeat('b', 64))::text AS source_snapshot_id,
+            '2026-06-01T00:00:00Z'::timestamptz AS fetched_at, 'SUCCEEDED'::text AS status;
+        CREATE TABLE external_data.real_estate_transactions AS SELECT
+            'official-run'::text AS last_seen_run_id, 'sale-1'::text AS transaction_id,
+            'tw_moi_lvr_land_a'::text AS source_id, 'taipei-2026'::text AS authority_partition,
+            'record-1'::text AS source_record_id, 'variant-1'::text AS source_variant_id,
+            2000 AS completion_year, 1 AS completion_month,
+            '2000-01-01'::date AS completion_date, '2026-05-01'::date AS transaction_date,
+            NULL::boolean AS has_elevator, 'Taipei'::text AS municipality,
+            'Xinyi'::text AS district, 'land-and-building'::text AS transaction_target,
+            10000000::numeric AS total_price_twd, 20::numeric AS land_area_sqm,
+            80::numeric AS building_area_sqm, 2 AS room_count, 1 AS hall_count,
+            1 AS bathroom_count, 'apartment'::text AS building_type,
+            'residential'::text AS main_use, 'concrete'::text AS main_material,
+            NULL::numeric AS parking_area_sqm;
+    """
+    with (
+        intake_blank_db.connect() as other,
+        _inventory_adapter(intake_blank_db, "engine") as (engine, _),
+    ):
+        _install_forecast_canonical_schema(other)
+        other.execute(create_official_tables_sql)
+        installer = _PsycopgClient(other)
+        ModelReadyViewInstaller(installer).install()
+
+        query_one = engine.query_one
+        interleaved = False
+
+        def aba_around_regclass(sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None:
+            nonlocal interleaved
+            if not interleaved and "to_regclass" in sql and params == (spec.relation,):
+                interleaved = True
+                # B: remove official table and reinstall -> DROP VIEW + BLOCKED contract.
+                other.execute("DROP TABLE external_data.real_estate_transactions CASCADE")
+                ModelReadyViewInstaller(installer).install()
+                row = query_one(sql, params)
+                assert row is None or not row.get("relation")
+                # A2: restore official table and reinstall -> identical view + ACTIVE contract.
+                other.execute(create_official_tables_sql)
+                ModelReadyViewInstaller(installer).install()
+                return row
+            return query_one(sql, params)
+
+        source = PostgresModelReadySource(engine)
+        with monkeypatch.context() as patch:
+            patch.setattr(engine, "query_one", aba_around_regclass)
+            with pytest.raises(ModelReadyDataError, match="MODEL_READY_CONTRACT_CHANGED"):
+                source.inventory(spec)
+
+        assert interleaved
+        assert _statement_timeout(engine) == "0"
+        recovered = source.inventory(spec)
+        assert recovered.relation_exists is True
+        assert recovered.contract_trainable is True
+        assert recovered.installer_sha256 == expected_sha
+
+
 @pytest.mark.parametrize("limit", (0, -1))
 def test_inventory_timeout_cannot_be_disabled(limit: int) -> None:
     with pytest.raises(ModelTrainingConfigurationError, match="must be positive"):

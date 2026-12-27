@@ -23,6 +23,7 @@ from .contracts import (
 )
 
 _IDENTIFIER = re.compile(r"^[a-z_][a-z0-9_]*$")
+_UNSET = object()
 
 # Ceiling for one model's inventory statistics statement. The whole healthy Dev
 # inventory took 131 seconds, so a single statement beyond this is not healthy.
@@ -221,13 +222,17 @@ class PostgresModelReadySource:
                 installer_sha256=installer_sha256,
                 reason=str(contract.get("blocked_reason") or "MODEL_READY_CONTRACT_BLOCKED"),
             )
+        if contract.get("superseded"):
+            _require_same_contract(spec, contract, contract)
         exists = self.client.query_one(
-            "SELECT to_regclass(?) AS relation",
+            "SELECT r AS relation, r::oid::text AS relation_oid "
+            "FROM (SELECT to_regclass(?) AS r) AS reg",
             (spec.relation,),
         )
         relation_exists = bool(exists and exists.get("relation"))
+        observed_relation_oid = None if exists is None else exists.get("relation_oid")
         if not relation_exists:
-            self._confirm_contract(spec, contract)
+            self._confirm_contract(spec, contract, expected_relation_oid=None)
             return ModelReadyInventory(
                 model_key=spec.key,
                 relation=spec.relation,
@@ -252,7 +257,9 @@ class PostgresModelReadySource:
         columns = tuple(str(row["column_name"]) for row in column_rows)
         missing = tuple(name for name in spec.required_columns if name not in columns)
         if missing:
-            self._confirm_contract(spec, contract)
+            self._confirm_contract(
+                spec, contract, expected_relation_oid=observed_relation_oid
+            )
             return ModelReadyInventory(
                 model_key=spec.key,
                 relation=spec.relation,
@@ -313,6 +320,7 @@ class PostgresModelReadySource:
                 f"max(observed_at) AS temporal_max "
                 f"FROM eligible) AS labeled_stats",
                 (relation, spec.expected_view_version),
+                expected_relation_oid=observed_relation_oid,
             )
             or {}
         )
@@ -356,47 +364,96 @@ class PostgresModelReadySource:
         )
 
     def _read_contract(self, spec: ModelSpec) -> dict[str, Any] | None:
-        # A fixed snapshot keeps returning the registry row it started with, while
-        # PostgreSQL always expands the view as it is now. A replacement stamps
-        # xmax on that old row version, but aborted updates (for example a rolled-
-        # back installer validation) leave xmax set too. Because this row is still
-        # visible to the snapshot, only an xmax outside the snapshot whose
-        # transaction committed can have superseded it.
+        # Track the registry tuple version (xmin/ctid) rather than its xmax so
+        # committed row locks (SELECT FOR UPDATE / FOR SHARE) never look like
+        # replacements while any committed A -> B -> A rewrite does. In a fixed
+        # snapshot, PostgreSQL still expands views as they are now, so inspect
+        # pg_rewrite/pg_attribute xmax across the view dependency tree with
+        # pg_xact_status instead of pg_visible_in_snapshot (which misses subxids
+        # committed inside an outer transaction).
+        schema, relation = _relation_parts(spec.relation)
         return self.client.query_one(
             "SELECT c.view_version, c.contract_state, c.training_enabled, "
             "c.blocked_reason, c.installer_sha256, "
-            "CASE "
-            "WHEN x.xmax8 IS NULL THEN FALSE "
-            "ELSE NOT pg_visible_in_snapshot(x.xmax8, x.snap) "
-            "AND pg_xact_status(x.xmax8) = 'committed' "
-            "END AS superseded "
-            "FROM model_ready.view_contracts AS c "
-            "CROSS JOIN LATERAL ("
-            "SELECT snap, "
+            "c.xmin::text AS row_xmin, "
+            "c.ctid::text AS row_ctid, "
+            "rel.relation_oid, "
+            "rel.rule_xmin, "
             "CASE "
             "WHEN current_setting('transaction_isolation') NOT IN ('repeatable read', 'serializable') "
-            "OR c.xmax::text IN ('0', c.xmin::text) THEN NULL::xid8 "
-            "ELSE (("
-            "snap_xmax - mod(snap_xmax, 4294967296) + raw_xmax + "
+            "THEN FALSE "
+            "ELSE EXISTS ("
+            "WITH RECURSIVE snap AS ("
+            "SELECT pg_snapshot_xmax(pg_current_snapshot())::text::bigint AS snap_xmax"
+            "), view_tree(relid) AS ("
+            "SELECT cls.oid "
+            "FROM pg_catalog.pg_class AS cls "
+            "JOIN pg_catalog.pg_namespace AS ns ON ns.oid = cls.relnamespace "
+            "WHERE ns.nspname = ? AND cls.relname = ? "
+            "UNION "
+            "SELECT dep_cls.oid "
+            "FROM view_tree AS vt "
+            "JOIN pg_catalog.pg_rewrite AS rw "
+            "ON rw.ev_class = vt.relid AND rw.rulename = '_RETURN' "
+            "JOIN pg_catalog.pg_depend AS dep "
+            "ON dep.classid = 'pg_catalog.pg_rewrite'::regclass "
+            "AND dep.objid = rw.oid "
+            "AND dep.refclassid = 'pg_catalog.pg_class'::regclass "
+            "AND dep.refobjid <> vt.relid "
+            "JOIN pg_catalog.pg_class AS dep_cls "
+            "ON dep_cls.oid = dep.refobjid AND dep_cls.relkind = 'v'"
+            "), catalog_xmax(raw_xmin, raw_xmax) AS ("
+            "SELECT rw.xmin::text::bigint, rw.xmax::text::bigint "
+            "FROM view_tree AS vt "
+            "JOIN pg_catalog.pg_rewrite AS rw "
+            "ON rw.ev_class = vt.relid AND rw.rulename = '_RETURN' "
+            "UNION ALL "
+            "SELECT attr.xmin::text::bigint, attr.xmax::text::bigint "
+            "FROM view_tree AS vt "
+            "JOIN pg_catalog.pg_attribute AS attr "
+            "ON attr.attrelid = vt.relid AND attr.attnum > 0"
+            ") "
+            "SELECT 1 "
+            "FROM catalog_xmax AS cx "
+            "CROSS JOIN snap "
+            "WHERE cx.raw_xmax >= 3 "
+            "AND cx.raw_xmax <> cx.raw_xmin "
+            "AND pg_xact_status(("
+            "(snap.snap_xmax - mod(snap.snap_xmax, 4294967296) + cx.raw_xmax + "
             "CASE "
-            "WHEN raw_xmax - mod(snap_xmax, 4294967296) > 2147483647 THEN -4294967296 "
-            "WHEN mod(snap_xmax, 4294967296) - raw_xmax > 2147483647 THEN 4294967296 "
+            "WHEN cx.raw_xmax - mod(snap.snap_xmax, 4294967296) > 2147483647 THEN -4294967296 "
+            "WHEN mod(snap.snap_xmax, 4294967296) - cx.raw_xmax > 2147483647 THEN 4294967296 "
             "ELSE 0 END"
-            ")::text)::xid8 "
-            "END AS xmax8 "
-            "FROM ("
-            "SELECT pg_current_snapshot() AS snap, "
-            "pg_snapshot_xmax(pg_current_snapshot())::text::bigint AS snap_xmax, "
-            "c.xmax::text::bigint AS raw_xmax"
-            ") AS raw"
-            ") AS x "
+            ")::text)::xid8) = 'committed'"
+            ") "
+            "END AS superseded "
+            "FROM model_ready.view_contracts AS c "
+            "LEFT JOIN LATERAL ("
+            "SELECT cls.oid::text AS relation_oid, rw.xmin::text AS rule_xmin "
+            "FROM pg_catalog.pg_class AS cls "
+            "JOIN pg_catalog.pg_namespace AS ns ON ns.oid = cls.relnamespace "
+            "LEFT JOIN pg_catalog.pg_rewrite AS rw "
+            "ON rw.ev_class = cls.oid AND rw.rulename = '_RETURN' "
+            "WHERE ns.nspname = ? AND cls.relname = ?"
+            ") AS rel ON TRUE "
             "WHERE c.relation_name = ?",
-            (spec.relation,),
+            (schema, relation, schema, relation, spec.relation),
         )
 
-    def _confirm_contract(self, spec: ModelSpec, contract: Mapping[str, Any]) -> None:
+    def _confirm_contract(
+        self,
+        spec: ModelSpec,
+        contract: Mapping[str, Any],
+        *,
+        expected_relation_oid: Any = _UNSET,
+    ) -> None:
         current = self._run_bounded(spec, lambda: self._read_contract(spec))
-        _require_same_contract(spec, contract, current)
+        _require_same_contract(
+            spec,
+            contract,
+            current,
+            expected_relation_oid=expected_relation_oid,
+        )
 
     def _run_bounded(self, spec: ModelSpec, operation: Callable[[], _T]) -> _T:
         """Run ``operation`` under ``inventory_timeout_ms`` (or a stricter caller limit).
@@ -442,6 +499,8 @@ class PostgresModelReadySource:
         contract: Mapping[str, Any],
         sql: str,
         params: tuple[Any, ...],
+        *,
+        expected_relation_oid: Any = _UNSET,
     ) -> dict[str, Any] | None:
         """Count the view's rows, then confirm ``contract``, under one time limit."""
 
@@ -453,7 +512,12 @@ class PostgresModelReadySource:
             return stats, current
 
         stats, current = self._run_bounded(spec, _count_and_reread)
-        _require_same_contract(spec, contract, current)
+        _require_same_contract(
+            spec,
+            contract,
+            current,
+            expected_relation_oid=expected_relation_oid,
+        )
         return stats
 
     def _set_statement_timeout(self, milliseconds: int) -> None:
@@ -783,14 +847,28 @@ def _require_same_contract(
     spec: ModelSpec,
     contract: Mapping[str, Any],
     current: Mapping[str, Any] | None,
+    *,
+    expected_relation_oid: Any = _UNSET,
 ) -> None:
     """Refuse what was read from the view unless ``contract`` still describes it.
 
     A view and its registry row are replaced in one commit, so a view read that saw
-    a later installation is always followed by a different registry row, or in a
-    fixed snapshot by a superseded one.
+    a later installation is always followed by a different registry row (or tuple
+    version / relation OID in READ COMMITTED A -> B -> A), or in a fixed snapshot
+    by superseded view catalog metadata.
     """
-    if current != contract or current.get("superseded"):
+    relation_changed = (
+        expected_relation_oid is not _UNSET
+        and current is not None
+        and "relation_oid" in current
+        and current.get("relation_oid") != expected_relation_oid
+    )
+    if (
+        current is None
+        or current != contract
+        or current.get("superseded")
+        or relation_changed
+    ):
         raise ModelReadyDataError(
             f"{spec.key}: MODEL_READY_CONTRACT_CHANGED; {spec.relation} was reinstalled "
             "or disabled during its inventory, or since the caller's transaction "
