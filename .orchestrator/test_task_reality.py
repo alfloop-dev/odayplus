@@ -355,6 +355,59 @@ class BranchDriftTests(unittest.TestCase):
         self.assertEqual(task, {k: v for k, v in before.items() if k != "next"})
         self.assertEqual(task_reality.reconcile_tasks([task], probe=probe), [])
 
+    def test_warning_repair_requires_known_remote_and_single_former_cause(self) -> None:
+        task = _todo_task(status="in_progress")
+        missing = task_reality.task_reality_findings(
+            task, pull_request=None, branch_exists=False,
+        )
+        warning = task_reality.unrepairable_summary(task["id"], missing)
+        multi_warning = task_reality.unrepairable_summary(task["id"], [
+            *missing,
+            {"kind": "another_blocker", "repairable": False, "detail": "manual intervention owed"},
+        ])
+        cases = [
+            ("multiple former causes", {"next": multi_warning}, {"branch_exists": True}),
+            ("missing answer", {}, {}),
+            ("unknown answer", {}, {"branch_exists": None}),
+            ("truthy string", {}, {"branch_exists": "unknown"}),
+            ("truthy number", {}, {"branch_exists": 1}),
+            ("still missing", {}, {"branch_exists": False}),
+            ("no branch", {"branch": ""}, {"branch_exists": True}),
+            ("no task id", {"id": ""}, {"branch_exists": True}),
+            ("PR returned", {}, {"branch_exists": True, "pull_request": _pr()}),
+            ("closed PR", {}, {"branch_exists": True, "pull_request": _pr(state="CLOSED")}),
+            ("recovery held", {}, {"branch_exists": True, "merge_group_recovery": "unresolved"}),
+            ("unrelated progress", {"next": "Worker progress"}, {"branch_exists": True}),
+        ]
+        for name, overrides, reality in cases:
+            with self.subTest(case=name):
+                candidate = {**task, "next": warning, **overrides}
+                before = deepcopy(candidate)
+                results = task_reality.reconcile_tasks([candidate], probe=lambda _t, reality=reality: reality)
+                self.assertEqual(candidate, before)
+                self.assertFalse(any(r["applied"] for r in results))
+
+        def failing_probe(_t):
+            raise RuntimeError("remote lookup failed")
+
+        task["next"] = warning
+        self.assertEqual(task_reality.reconcile_tasks([task], probe=failing_probe), [])
+        self.assertEqual(task["next"], warning)
+
+    def test_current_unresolved_findings_prevent_warning_repair(self) -> None:
+        task = _todo_task(status="in_progress")
+        warning = task_reality.unrepairable_summary(task["id"], task_reality.task_reality_findings(
+            task, pull_request=None, branch_exists=False,
+        ))
+        task.update(status="review_approved", approved_head=HEAD, next=warning)
+        before = deepcopy(task)
+        findings = task_reality.task_reality_findings(
+            task, pull_request=None, branch_exists=True, head_has_review_gate=False,
+        )
+        self.assertEqual([f["kind"] for f in findings], ["review_gate_absent"])
+        self.assertEqual(task_reality.apply_task_reality_repairs(task, findings), [])
+        self.assertEqual(task, before)
+
     def test_a_closed_pr_does_not_supply_a_branch(self) -> None:
         """A closed PR's head ref is usually deleted too, so adopting it would
         replace one dead name with another."""
@@ -857,6 +910,12 @@ class DriverTests(unittest.TestCase):
             ("human progress", {"next": "First push completed"}, {"task/T-1"}),
             ("near match", {"next": warning + " "}, {"task/T-1"}),
             ("human suffix", {"next": warning + " Still waiting for access."}, {"task/T-1"}),
+            ("human prefix", {"next": "Owner note: " + warning}, {"task/T-1"}),
+            ("near match wording", {"next": warning.replace("remote", "origin")}, {"task/T-1"}),
+            ("multiple reasons", {"next": task_reality.unrepairable_summary(task["id"], [
+                *missing[0]["findings"],
+                {"repairable": False, "detail": "another outstanding reason"},
+            ])}, {"task/T-1"}),
             ("other blocker", {"next": "Blocked on credentials"}, {"task/T-1"}),
             ("different task", {"id": "T-2"}, {"task/T-1"}),
             ("different branch", {"branch": "task/T-2"}, {"task/T-2"}),
