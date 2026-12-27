@@ -6200,7 +6200,13 @@ class TerminalLocalHandoffPollTests(unittest.TestCase):
         supervisor.reconcile_queue_records(self.config, self.state)
         self.assertEqual(self.state["queue"]["events"]["evt-1"], before)
 
-    def _authorized_inbox_retry(self):
+    def _process_queue_with_live_workers(self, live_pids: dict[str, list[int]]) -> None:
+        """Run the real dispatch and its duplicate guard over this fixture's own process list."""
+        with mock.patch.object(supervisor, "scan_live_worker_pids_by_agent", return_value=live_pids) as scan:
+            supervisor.process_queue(self.config, self.state, self.REPORT)
+        scan.assert_called_once_with()
+
+    def _authorized_inbox_retry(self, live_pids: dict[str, list[int]] | None = None) -> None:
         # Reconstruct an inbox delivery with no process or runner result.
         worker = self.state["workers"]["run-1"]
         worker.update(status="manual_pending", mode="file_inbox", pid=None)
@@ -6213,7 +6219,7 @@ class TerminalLocalHandoffPollTests(unittest.TestCase):
         self._set_task(supervisor_retry="run-1")
         self._poll()
         self.assertNotIn("run-1", self.state["workers"])
-        supervisor.process_queue(self.config, self.state, self.REPORT)
+        self._process_queue_with_live_workers(live_pids or {})
 
     def test_supervisor_requeues_only_one_attempt_on_the_same_event(self) -> None:
         launches = self._launch_spy()
@@ -6225,6 +6231,24 @@ class TerminalLocalHandoffPollTests(unittest.TestCase):
         self.assertEqual(self.state["queue"]["events"]["evt-1"]["lease_owner"], "launched-1")
         self._poll()
         self.assertEqual(len(launches), 1)
+
+    def test_authorized_inbox_retry_waits_while_the_same_account_has_a_live_worker(self) -> None:
+        launches = self._launch_spy()
+        self._dispatch()
+        self._authorized_inbox_retry({"Claude": [4242], "Codex": [4343]})
+        self.assertEqual(launches, [])
+        self.assertEqual(self.state["workers"], {})
+        record = self.state["queue"]["events"]["evt-1"]
+        self.assertEqual((record["status"], record["attempt_count"]), ("pending", 1))
+        reason = "Claude already has live worker process(es) PID=4242; skipping dispatch to avoid duplicate workers"
+        self.assertEqual(record["last_capacity_wait_reason"], reason)
+        self.assertEqual(record["last_wait_reason"], f"Auto dispatch waiting for claude: {reason}")
+
+        # Once that process is gone, another account's worker does not hold the same event back.
+        self._process_queue_with_live_workers({"Codex": [4343]})
+        self.assertEqual(len(launches), 1, self.state["queue"])
+        child = self.state["workers"]["launched-1"]
+        self.assertEqual((child["queue_event_id"], child["attempt_count"]), ("evt-1", 2))
 
     # --- a retry child: the event stays bound to its parent, the baseline is its own
 

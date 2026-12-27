@@ -302,6 +302,77 @@ class _TransactionalLock:
             self._lock.release()
 
 
+class _DirectReadOnlyQueryClient:
+    """Short-lived standalone QueryClient for fixed-snapshot contract checks."""
+
+    def __init__(self, connection: Any) -> None:
+        self._conn = connection
+
+    def query(
+        self,
+        sql: str,
+        params: tuple[Any, ...] = (),
+    ) -> list[dict[str, Any]]:
+        cursor = self._conn.execute(_convert_qmark_placeholders(sql), params)
+        return [_normalize_row(row) for row in cursor.fetchall()]
+
+    def query_one(
+        self,
+        sql: str,
+        params: tuple[Any, ...] = (),
+    ) -> dict[str, Any] | None:
+        cursor = self._conn.execute(_convert_qmark_placeholders(sql), params)
+        row = cursor.fetchone()
+        return None if row is None else _normalize_row(row)
+
+
+@contextmanager
+def open_readonly_verification_client_for_psycopg_connection(
+    connection: Any, *, timeout_ms: int
+) -> Iterator[_DirectReadOnlyQueryClient]:
+    """Open a standalone READ COMMITTED, READ ONLY client matching ``connection``."""
+
+    if timeout_ms <= 0:
+        raise PostgreSQLConfigurationError("timeout_ms must be positive")
+    import psycopg
+    from psycopg.conninfo import make_conninfo
+    from psycopg.rows import dict_row
+
+    if not isinstance(connection, psycopg.Connection) or connection.closed:
+        raise PostgreSQLConfigurationError(
+            "readonly verification requires an active psycopg.Connection"
+        )
+    params: dict[str, Any] = dict(connection.info.get_parameters())
+    password = connection.info.password
+    if password:
+        params["password"] = password
+    connect_timeout = max(1, (int(timeout_ms) + 999) // 1000)
+    raw_existing_timeout = params.get("connect_timeout")
+    existing_timeout: int | None = None
+    if raw_existing_timeout is not None:
+        try:
+            existing_timeout = int(str(raw_existing_timeout).strip())
+        except (TypeError, ValueError):
+            existing_timeout = None
+    if existing_timeout is not None and existing_timeout > 0:
+        params["connect_timeout"] = max(1, min(existing_timeout, connect_timeout))
+    else:
+        params["connect_timeout"] = connect_timeout
+
+    conn = psycopg.connect(
+        make_conninfo(**params), autocommit=False, row_factory=dict_row
+    )
+    try:
+        conn.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY")
+        yield _DirectReadOnlyQueryClient(conn)
+    finally:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        conn.close()
+
+
 class PostgresEngine:
     """Pooled PostgreSQL engine compatible with the durable repository surface."""
 
@@ -357,6 +428,60 @@ class PostgresEngine:
 
         with self._pool.connection() as connection:
             yield connection
+
+    @contextmanager
+    def open_readonly_verification_client(
+        self, *, timeout_ms: int
+    ) -> Iterator[_DirectReadOnlyQueryClient]:
+        """Open a standalone READ COMMITTED, READ ONLY client from the pool source.
+
+        This never borrows from ``self._pool`` (so an occupied single-slot pool
+        cannot deadlock), never touches ``self._local`` / ``self._lock``, and
+        never guesses a target from ``self._database_url``.
+        """
+
+        if timeout_ms <= 0:
+            raise PostgreSQLConfigurationError("timeout_ms must be positive")
+        from psycopg.pq import TransactionStatus
+        from psycopg.rows import dict_row
+        from psycopg_pool import ConnectionPool
+
+        if not isinstance(self._pool, ConnectionPool) or self._pool.closed:
+            raise PostgreSQLConfigurationError(
+                "readonly verification requires an active ConnectionPool source"
+            )
+        conninfo = self._pool._resolve_conninfo()
+        pool_kwargs = dict(self._pool._resolve_kwargs())
+        pool_kwargs["autocommit"] = False
+        pool_kwargs.setdefault("row_factory", dict_row)
+        connect_timeout = max(1, (int(timeout_ms) + 999) // 1000)
+        existing_timeout = pool_kwargs.get("connect_timeout")
+        if (
+            not isinstance(existing_timeout, bool)
+            and isinstance(existing_timeout, int | float)
+            and existing_timeout > 0
+        ):
+            pool_kwargs["connect_timeout"] = max(1, min(int(existing_timeout), connect_timeout))
+        else:
+            pool_kwargs["connect_timeout"] = connect_timeout
+
+        conn = self._pool.connection_class.connect(conninfo, **pool_kwargs)
+        try:
+            configure = getattr(self._pool, "_configure", None)
+            if callable(configure):
+                configure(conn)
+                if conn.pgconn.transaction_status is not TransactionStatus.IDLE:
+                    raise PostgreSQLConfigurationError(
+                        "readonly verification pool configure hook left connection non-idle"
+                    )
+            conn.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY")
+            yield _DirectReadOnlyQueryClient(conn)
+        finally:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            conn.close()
 
     @contextmanager
     def transaction(self) -> Iterator[PostgresEngine]:
@@ -706,6 +831,7 @@ __all__ = [
     "SessionTargetError",
     "TransactionOutcome",
     "expected_session_target",
+    "open_readonly_verification_client_for_psycopg_connection",
     "verify_session_target",
     "writing_transaction",
 ]
