@@ -31,7 +31,8 @@ import sys
 import time
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -777,29 +778,57 @@ def count_rows(source: Any, write: Write) -> int:
     return source.count(SourceKind.ORDERS, BackfillWindow(write.start, write.end, "count"))
 
 
-def changed_orders(connect: Callable[[], Any], source: Any, write: Write) -> list[str]:
-    """Loaded orders of this window that the source now has with other content.
-
-    Rereading such an order advances its clock, whatever the settlement decides.
-    """
-    from apps.data_platform.contracts import BackfillWindow, SourceKind
-
-    current = {
-        envelope.source_id: envelope.source_snapshot_id
-        for envelope in source.iter_envelopes(
-            SourceKind.ORDERS, BackfillWindow(write.start, write.end, "compare"),
-            run_id=PROJECTED_RUN, resume_after=None, limit=BATCH_SIZE,
-        )
-    }
+def changed_orders(connect: Callable[[], Any], envelopes: list[Any]) -> list[str]:
+    """The loaded orders among these that were read with other content than was loaded."""
     with connect() as connection, connection.transaction():
         connection.execute("SET TRANSACTION READ ONLY")
-        loaded = connection.execute(
+        loaded = dict(connection.execute(
             "SELECT l.source_id, l.source_snapshot_id::text FROM data_plane.canonical_lineage AS l "
             "INNER JOIN data_plane.transaction_authority AS a ON a.transaction_id = l.canonical_id "
             "AND a.source_snapshot_id = l.source_snapshot_id "
-            "WHERE l.source_kind = 'orders' AND l.source_id = ANY(%s) ORDER BY 1", (list(current),),
-        ).fetchall()
-    return [order for order, snapshot in loaded if current[order] != snapshot]
+            "WHERE l.source_kind = 'orders' AND l.source_id = ANY(%s)",
+            ([envelope.source_id for envelope in envelopes],),
+        ).fetchall())
+    return [
+        envelope.source_id for envelope in envelopes
+        if loaded.get(envelope.source_id, envelope.source_snapshot_id) != envelope.source_snapshot_id
+    ]
+
+
+@contextmanager
+def judged_read(connect: Callable[[], Any], write: Write) -> Iterator[None]:
+    """Let the backfill call in this block project only a read that moves no order clock.
+
+    Projecting an order with other content advances its clock, whatever the
+    settlement decides later. A scan before the call cannot exclude that: the
+    source may change before the call reads it. So the call's own read is taken to
+    its end and judged first, and the pipeline then gets exactly those envelopes.
+    A refusal ends the run as FAILED with nothing loaded, which needs no approval.
+    """
+    from apps.data_platform.source import MongoSource
+
+    read = MongoSource.iter_envelopes
+
+    def judged(self: Any, *args: Any, limit: int, **kwargs: Any) -> Iterator[Any]:
+        limit = min(limit, BATCH_SIZE + 1)
+        with closing(read(self, *args, limit=limit, **kwargs)) as source:
+            envelopes = list(source)
+        if len(envelopes) >= limit:
+            raise Refused(f"{write.label}: the source has more than {limit - 1} orders, nothing loaded")
+        changed = changed_orders(connect, envelopes)
+        if changed:
+            raise Refused(
+                f"{write.label}: {len(changed)} loaded orders have other content in the source, "
+                f"nothing loaded: {changed[:5]}"
+            )
+        say(f"JUDGED {write.label}", orders=len(envelopes), read_to_end=True, changed=0)
+        yield from envelopes
+
+    MongoSource.iter_envelopes = judged
+    try:
+        yield
+    finally:
+        MongoSource.iter_envelopes = read
 
 
 def pause_before(estimate: float, started: float) -> str | None:
@@ -835,13 +864,6 @@ def reread(connect: Callable[[], Any], source: Any) -> str:
                 raise Refused(f"{write.label}: {rows} orders exceed one source batch of {BATCH_SIZE}")
             if PROJECTED_RUN in write.settle and reviewed_gap(source_gap(connect, source)):
                 raise Refused(f"{write.label}: restore the deleted source orders first")
-            if step.kind == "daily_proof" and write.settle:
-                changed = changed_orders(connect, source, write)
-                if changed:
-                    raise Refused(
-                        f"{write.label}: {len(changed)} loaded orders have other content in the source, "
-                        f"nothing written: {changed[:5]}"
-                    )
             busy = active_runs(UNGROUPED_LOADERS)
             if busy:
                 raise Refused(f"{write.label}: other jobs are active: {busy}")
@@ -854,8 +876,10 @@ def reread(connect: Callable[[], Any], source: Any) -> str:
                 orders=rows, settle=write.settle)
             report(f"before {write.label}", state)
             failure = None
+            judge = step.kind == "daily_proof" and write.settle
             try:
-                code = backfill.main(write.argv())
+                with judged_read(connect, write) if judge else nullcontext():
+                    code = backfill.main(write.argv())
                 failure = None if code == 0 else f"backfill exit code {code}"
             except (Exception, SystemExit) as exc:  # noqa: BLE001 -- reported below, then stops
                 failure = f"{type(exc).__name__}: {exc}"

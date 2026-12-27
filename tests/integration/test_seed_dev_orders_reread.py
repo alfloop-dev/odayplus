@@ -25,7 +25,7 @@ from typing import Any
 import pytest
 import yaml
 
-from apps.data_platform.contracts import BackfillWindow
+from apps.data_platform.contracts import BackfillWindow, SourceKind
 from apps.data_platform.source import MongoSource
 from product_ops.data_platform import backfill
 from tests.integration import test_order_run_settlement as settlement
@@ -681,13 +681,14 @@ def test_a_proof_day_whose_runs_are_not_reproduced_stays_unsettled(dev: Dev, cap
 
     before, clocks, approvals = dev.runs(), dev.plane.clocks(), dev.plane.approvals()
     code, output = dev.operate("reread", capsys, "4-4", RECOVER_RUN_ID=",".join(cut))
-    if problem.startswith("changed"):  # rereading it would advance its clock
+    if problem.startswith("changed"):  # projecting it would advance its clock
         assert code == 1 and "1 loaded orders have other content in the source" in output, output
-        assert order in output and "START" not in output and dev.runs() == before
+        assert order in output and "SETTLEMENT_REFUSED" not in output
+        assert dev.runs()[-1][1] == "FAILED"
     else:
         assert code == 1 and "SETTLEMENT_REFUSED" in output, output
-        assert "failed; no later step was started" in output
-        assert len(dev.runs()) == len(before) + 1
+    assert "failed; no later step was started" in output
+    assert len(dev.runs()) == len(before) + 1
     assert dev.plane.approvals() == approvals and set(cut) <= dev.plane.unsettled()
     assert dev.plane.clocks() == clocks
 
@@ -695,6 +696,105 @@ def test_a_proof_day_whose_runs_are_not_reproduced_stays_unsettled(dev: Dev, cap
     documents[order] = kept
     dev.plane.sql("DELETE FROM data_plane.quarantined_records WHERE run_id = %s", cut[0])
     dev.plane.sql(checksum, recorded, cut[1])
+    _recover_the_day(dev, capsys, cut)
+
+
+@contextmanager
+def _source_changes(dev: Dev, moment: str, change: Any) -> Iterator[list[str]]:
+    """Change the source once at this moment of the recovery; yields the loads made."""
+    owner, name = {
+        "before-the-cli": (backfill, "main"),  # every check of the tool itself is done
+        "before-the-read": (dev.plane.store, "begin_run"),
+        "after-the-read": (dev.plane.runner._raw_loader, "load"),
+    }[moment]
+    loads: list[str] = []
+    pending = [change]
+    with pytest.MonkeyPatch.context() as patch:
+        load = dev.plane.runner._raw_loader.load
+
+        def counted(kind: Any, envelopes: Any) -> Any:
+            loads.extend(envelope.source_id for envelope in envelopes)
+            return load(kind, envelopes)
+
+        patch.setattr(dev.plane.runner._raw_loader, "load", counted)
+        real = getattr(owner, name)
+
+        def changing(*args: Any, **kwargs: Any) -> Any:
+            if pending:
+                pending.pop()()
+            return real(*args, **kwargs)
+
+        patch.setattr(owner, name, changing)
+        # One order a batch: judging batch by batch would project the first ones.
+        patch.setattr(dev.plane.runner, "_config", replace(dev.plane.config, batch_size=1))
+        yield loads
+    assert not pending
+
+
+@pytest.mark.parametrize("moment", ["before-the-cli", "before-the-read"])
+@pytest.mark.parametrize("order", ["projected-by-a-cut-off-run", "loaded-earlier"])
+def test_an_order_that_changes_after_the_checks_is_refused_before_any_load(
+    dev: Dev, capsys, order, moment
+) -> None:
+    """The judged content is the content the pipeline would project, not an earlier scan."""
+    assert dev.operate("reread", capsys, "1-3")[0] == 0
+    cut = _cut_off_day(dev, "RUNNING", "FAILED", "RECONCILIATION_FAILED")
+    documents = dev.plane.orders.documents
+    [(projected,)] = dev.plane.sql(
+        "SELECT source_id FROM data_plane.canonical_lineage WHERE run_id = %s", cut[-1]
+    )
+    changed = projected if order == "projected-by-a-cut-off-run" else dev.ids[9]
+    kept = documents[changed]
+    dev._order(9, number=0)  # new and sorted first, so a batch precedes the changed order
+
+    def evidence() -> tuple[Any, ...]:
+        return (dev.plane.clocks(), dev.plane.approvals(), dev.plane.lineage(), dev.plane.runs(*cut),
+                dev.plane.sql("SELECT source_snapshot_id, run_id FROM fongniao_raw.raw_orders ORDER BY 1"))
+
+    before, unchanged = dev.runs(), evidence()
+    with _source_changes(dev, moment, lambda: documents.update({changed: kept | {"amount": 1.0}})) as loads:
+        code, output = dev.operate("reread", capsys, "4-4", RECOVER_RUN_ID=",".join(cut))
+    assert code == 1 and "START step 4 recovery" in output, output
+    assert evidence() == unchanged, output[output.index("SECTION6 diff"):]
+    assert f"1 loaded orders have other content in the source, nothing loaded: ['{changed}']" in output
+    assert '"order_clocks_changed": {"count": 0' in output and "JUDGED" not in output
+    assert loads == []
+    assert set(cut) <= dev.plane.unsettled()
+    assert dev.runs()[:-1] == before and dev.runs()[-1][1] == "FAILED"
+
+    documents[changed] = kept
+    _recover_the_day(dev, capsys, cut)
+
+
+def test_an_order_that_changes_after_the_read_does_not_reach_the_pipeline(dev: Dev, capsys) -> None:
+    assert dev.operate("reread", capsys, "1-3")[0] == 0
+    cut = _cut_off_day(dev, "FAILED", "RECONCILIATION_FAILED")
+    documents, before, clocks = dev.plane.orders.documents, dev.runs(), dev.plane.clocks()
+    changed = max(order for order in documents if "-20260110-" in order)  # projected last
+    kept = documents[changed]
+    with _source_changes(
+        dev, "after-the-read", lambda: documents.update({changed: kept | {"amount": 1.0}})
+    ) as loads:
+        code, output = dev.operate("reread", capsys, "4-4", RECOVER_RUN_ID=",".join(cut))
+    assert code == 0 and "JUDGED step 4 recovery" in output, output
+    assert len(loads) > 1 and loads[-1] == changed and documents[changed]["amount"] == 1.0
+    _one_reread_of_the_day(dev, before, cut)
+    assert dev.plane.clocks() == clocks
+
+
+def test_a_day_that_outgrows_one_batch_after_the_count_is_refused_before_any_load(dev: Dev, capsys) -> None:
+    assert dev.operate("reread", capsys, "1-3")[0] == 0
+    cut = _cut_off_day(dev, "FAILED", "RECONCILIATION_FAILED")
+    window = BackfillWindow(*PROOF_DAYS[0], "count")
+    limit = dev.source.count(SourceKind.ORDERS, window)
+    before, clocks, approvals = dev.runs(), dev.plane.clocks(), dev.plane.approvals()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(dev.driver, "BATCH_SIZE", limit)
+        with _source_changes(dev, "before-the-read", lambda: dev._order(9, number=99)) as loads:
+            code, output = dev.operate("reread", capsys, "4-4", RECOVER_RUN_ID=",".join(cut))
+    assert code == 1 and f"the source has more than {limit} orders, nothing loaded" in output, output
+    assert loads == [] and dev.runs()[:-1] == before
+    assert dev.plane.clocks() == clocks and dev.plane.approvals() == approvals
     _recover_the_day(dev, capsys, cut)
 
 
