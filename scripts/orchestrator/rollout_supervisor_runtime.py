@@ -456,6 +456,16 @@ class FirstLoopUnfinished(str):
     """The one failure that waiting can settle: all else is proven, and the first loop has started and not failed."""
 
 
+def process_stat_number(pid: int, position: int) -> int | None:
+    """The number at ``position`` after the command name in ``/proc/<pid>/stat``, or None if it cannot be read."""
+    try:
+        _, name_end, fields = Path(f"/proc/{pid}/stat").read_text(errors="replace").rpartition(")")
+        number = int(fields.split()[position]) if name_end else -1
+    except (OSError, IndexError, ValueError):
+        return None
+    return number if number >= 0 else None
+
+
 def finished_commands_mark(pid: int) -> int | None:
     """A number that changes whenever a command ``pid`` ran has finished and was collected, or None.
 
@@ -463,18 +473,28 @@ def finished_commands_mark(pid: int) -> int | None:
     can add to them. Neither can a supervisor that hangs, spins, or polls a
     command or lock that never comes back, and any command that ran has some.
     """
-    try:
-        fields = Path(f"/proc/{pid}/stat").read_text(errors="replace").rpartition(")")[2].split()
-        return int(fields[8])
-    except (OSError, IndexError, ValueError):
-        return None
+    return process_stat_number(pid, 8)
+
+
+def commands_being_started(runtime: Path, pid: int, running: list[int]) -> list[int]:
+    """Those in ``running`` that are no second supervisor, but a command ``pid`` was just starting.
+
+    Until it executes its program, a new process carries the command line of its
+    parent. By now it is still a child of ``pid``, or runs that program, or is gone.
+    """
+    return [
+        other for other in running
+        if other != pid
+        and (process_stat_number(other, 1) == pid or not common.pid_is_supervisor_process(other, runtime))
+    ]
 
 
 def loaded_runtime_failure(context: WatchdogContext, runtime: Path, code_sha: str, digest: str, pid: int) -> str | None:
     """Why ``pid`` is not yet proven to be the one supervisor serving ``runtime``, or None."""
     running = common.iter_supervisor_pids(runtime)
+    starting = commands_being_started(runtime, pid, running)
     lock_held = supervisor_watchdog.supervisor_lock_held(context.config)
-    if running != [pid] or not lock_held:
+    if [found for found in running if found not in starting] != [pid] or not lock_held:
         return f"expected only supervisor {pid} of {runtime}: running={running} lock_held={lock_held}"
     runtime_state, state_error = supervisor_watchdog.load_runtime_state_file(context.config)
     if state_error:
@@ -500,6 +520,9 @@ def loaded_runtime_failure(context: WatchdogContext, runtime: Path, code_sha: st
             and not supervisor.get("last_loop_finished_at")
         )
         return FirstLoopUnfinished(failure) if under_way else failure
+    if starting:
+        # Proven only once it is seen alone; a child that stays gets no longer than a loop that goes on.
+        return FirstLoopUnfinished(f"supervisor {pid} is not alone yet: running={running}")
     return None
 
 
@@ -521,19 +544,25 @@ def wait_for_loaded_runtime(context: WatchdogContext, runtime: Path, code_sha: s
     Only a completed loop is that proof. Past the usual deadline it is awaited
     just as long as nothing else is missing and the same supervisor is seen to
     get on with its first loop, and never beyond ``FIRST_LOOP_TIMEOUT_SECONDS``.
+    From then on anything else ends the wait at once, also if it would pass, and
+    no other supervisor is accepted, not even one that has completed a loop.
     """
     failure: str = "the watchdog started none"
     began = time.monotonic()
     watched, mark, progressed_at = None, None, None
     while True:
         context.claim.require()
+        now = time.monotonic()
+        overdue = now - began >= LOADED_RUNTIME_PROOF_TIMEOUT_SECONDS
         if pid is None or not common.pid_is_alive(pid):
             running = common.iter_supervisor_pids(runtime)
             # Whoever selects the same directory again starts one there as well.
             context.claim.require()
+            if pid and (overdue or not running):
+                return f"supervisor {pid} exited: {failure}"
             if not running:
-                return f"supervisor {pid} exited: {failure}" if pid else f"no supervisor of {runtime} is running"
-            if len(running) == 1:
+                return f"no supervisor of {runtime} is running"
+            if len(running) == 1 and not overdue:
                 pid = running[0]
                 rely_on_start(context, runtime, pid)
         was_unfinished = isinstance(failure, FirstLoopUnfinished)
@@ -544,25 +573,21 @@ def wait_for_loaded_runtime(context: WatchdogContext, runtime: Path, code_sha: s
         if failure is None:
             print(f"supervisor_proven pid={pid} runtime={runtime} code={code_sha} config={digest}")
             return None
-        now = time.monotonic()
         seen = finished_commands_mark(pid) if pid else None
-        if pid != watched:
-            # What one supervisor got done says nothing about the next.
-            watched, mark, progressed_at, was_unfinished = pid, seen, None, False
-        elif seen is not None and seen != mark:
-            if mark is not None:
-                progressed_at = now
-            mark = seen
+        if pid != watched or not was_unfinished or seen is None or mark is None:
+            # What was done by another supervisor, before the first loop or unseen is no progress of it.
+            watched, mark, progressed_at = pid, seen, None
+        elif seen != mark:
+            mark, progressed_at = seen, now
         if now - began >= FIRST_LOOP_TIMEOUT_SECONDS:
             return f"timed out: {failure} after {FIRST_LOOP_TIMEOUT_SECONDS:.0f}s"
-        if now - began >= LOADED_RUNTIME_PROOF_TIMEOUT_SECONDS:
-            if isinstance(failure, FirstLoopUnfinished):
-                if progressed_at is None or now - progressed_at >= FIRST_LOOP_STALL_SECONDS:
-                    return f"timed out: {failure}; its first loop shows no progress"
-            elif not was_unfinished:
-                # Anything else has to be seen twice in a row: a command the
-                # supervisor is just starting looks like a second supervisor.
+        if overdue:
+            if not isinstance(failure, FirstLoopUnfinished):
                 return f"timed out: {failure}"
+            if seen is None:
+                return f"timed out: {failure}; the progress of its first loop cannot be read"
+            if progressed_at is None or now - progressed_at >= FIRST_LOOP_STALL_SECONDS:
+                return f"timed out: {failure}; its first loop shows no progress"
         time.sleep(LOADED_RUNTIME_PROOF_POLL_SECONDS)
 
 
