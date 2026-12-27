@@ -960,8 +960,8 @@ class HandoffEvidenceRetentionTests(settlement_paths.OwnerReviewHandoffReturnTes
             if event["reason"] == "owned_in_progress_dispatch" and event["event_id"] not in self.seeded
         ]
 
-    def _live_process(self) -> int:
-        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], cwd=self.root)
+    def _live_process(self, *, cwd: Path | None = None) -> int:
+        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], cwd=cwd or self.root)
         self.addCleanup(lambda: (process.kill(), process.wait()))
         return process.pid
 
@@ -1302,6 +1302,129 @@ class HandoffEvidenceRetentionTests(settlement_paths.OwnerReviewHandoffReturnTes
         )
         self._assert_returned_once(saved, "run-1")
         self.assertEqual(self._dispatched(), [])
+
+    def test_terminal_reviewer_with_live_marker_or_workspace_writer_holds_return_until_exit(self) -> None:
+        """Terminal same-card reviewers still use canonical writer liveness across reloads."""
+        for variant in ("runner_status_path", "heartbeat_path", "workspace_writer"):
+            with self.subTest(variant=variant):
+                self.setUp()
+                state, _run = self._superseded_by_an_older_poll()
+                extra: dict = {}
+                if variant == "runner_status_path":
+                    pid = self._live_process()
+                    marker_path = self.root / "runner-status-term-run-2.json"
+                    marker_path.write_text(json.dumps({"status": "running", "child_pid": pid}), encoding="utf-8")
+                    extra["runner_status_path"] = str(marker_path)
+                elif variant == "heartbeat_path":
+                    pid = self._live_process()
+                    heartbeat_path = self.root / "heartbeat-term-run-2.json"
+                    heartbeat_path.write_text(json.dumps({"child_pid": pid}), encoding="utf-8")
+                    extra["heartbeat_path"] = str(heartbeat_path)
+                else:
+                    reviewer_ws = self.root / "reviewer-ws"
+                    reviewer_ws.mkdir(exist_ok=True)
+                    pid = self._live_process(cwd=reviewer_ws)
+                    extra["workspace_path"] = str(reviewer_ws)
+                state["workers"]["run-2"] = self._run(
+                    run_id="run-2",
+                    status="failed",
+                    queue_event_id="evt-gone",
+                    pid=None,
+                    exit_code=1,
+                    started_at=self._ago(5),
+                    last_event_at=self._ago(1),
+                    agent_id="codex",
+                    logical_agent_id="codex",
+                    provider="codex",
+                    request_snapshot={"reason": "review_ready_dispatch", "metadata": {"task": self._card()}},
+                    **extra,
+                )
+                state["workers"].update(
+                    {
+                        f"old-{n}": {
+                            "run_id": f"old-{n}",
+                            "task_id": "T-OLD",
+                            "status": "completed",
+                            "last_event_at": self._ago(900),
+                        }
+                        for n in range(2)
+                    }
+                )
+                self.config["supervisor"]["max_worker_history"] = 2
+                self._persist(state)
+                loaded = runtime_state.load_runtime_state(self.config)
+                self.assertIn("run-1", loaded["workers"])
+                self.assertIn("run-2", loaded["workers"])
+                self.assertNotIn("tracked_writer_pids", loaded["workers"]["run-2"])
+                before = self._responsibility()
+                for watch, boot in ((False, False), (True, False), (False, True), (True, True)):
+                    saved = self._tick(watch=watch, boot=boot)
+                    self.assertTrue(supervisor.pid_is_alive(pid))
+                    self.assertIn("run-2", saved["workers"])
+                    self.assertEqual(saved["workers"]["run-2"]["status"], "failed")
+                    self.assertEqual(
+                        saved["workers"]["run-1"]["handoff_return_refusal"],
+                        "another_run_in_flight",
+                    )
+                    self._assert_never_returned(before)
+
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+                saved = self._tick(watch=True)
+                saved = self._tick(watch=False)
+                self._assert_returned_once(saved, "run-1")
+                self.assertEqual(self._dispatched(), [])
+
+    def test_handoff_evidence_checks_liveness_only_for_handoff_card_runs(self) -> None:
+        """Canonical liveness checks stay scoped to unsettled handoff cards."""
+        state, _run = self._superseded_by_an_older_poll()
+        state["workers"]["run-2"] = self._run(
+            run_id="run-2",
+            status="failed",
+            queue_event_id="evt-gone",
+            pid=None,
+            exit_code=1,
+            started_at=self._ago(5),
+            last_event_at=self._ago(1),
+            agent_id="codex",
+            logical_agent_id="codex",
+            provider="codex",
+            request_snapshot={"reason": "review_ready_dispatch", "metadata": {"task": self._card()}},
+        )
+        state["workers"]["other-1"] = {
+            "run_id": "other-1",
+            "task_id": "T-OTHER-1",
+            "status": "completed",
+            "last_event_at": self._ago(900),
+        }
+        state["workers"]["other-2"] = {
+            "run_id": "other-2",
+            "task_id": "T-OTHER-2",
+            "status": "failed",
+            "last_event_at": self._ago(900),
+        }
+        self._persist(state)
+        checked: list[str | None] = []
+        real_checker = supervisor.worker_writers_are_alive
+
+        def spy(worker):
+            checked.append(worker.get("run_id") if isinstance(worker, dict) else None)
+            return real_checker(worker)
+
+        with mock.patch.object(supervisor, "worker_writers_are_alive", side_effect=spy):
+            loaded = runtime_state.load_runtime_state(self.config)
+            runtime_state.save_runtime_state(self.config, loaded)
+        self.assertIn("run-2", checked)
+        self.assertNotIn("other-1", checked)
+        self.assertNotIn("other-2", checked)
+
+        state["workers"]["run-1"]["progress_outcome"] = "handoff_seal_rejected"
+        self._persist(state)
+        checked.clear()
+        with mock.patch.object(supervisor, "worker_writers_are_alive", side_effect=spy):
+            loaded = runtime_state.load_runtime_state(self.config)
+            runtime_state.save_runtime_state(self.config, loaded)
+        self.assertEqual(checked, [])
 
     def test_an_unrelated_parked_run_is_dropped_only_after_its_process_exits(self) -> None:
         pid = self._live_process()

@@ -23,7 +23,6 @@ from common import (
     new_runtime_id,
     normalize_agent_id,
     parse_iso_timestamp,
-    pid_is_alive,
     summarize_failure_reason,
     utc_now,
     write_json,
@@ -544,21 +543,14 @@ def _proven_time(value: Any) -> datetime | None:
     return moment if moment is not None and moment.tzinfo is not None else None
 
 
-def _recorded_pids_alive(run: dict[str, Any]) -> bool:
-    """Fast liveness check over PIDs recorded directly on a run record."""
-    pids: list[Any] = [run.get("pid"), run.get("child_pid")]
-    for source in (run, run.get("metadata"), run.get("pending_fence")):
-        if isinstance(source, dict):
-            pids.extend(source.get("tracked_writer_pids") or [])
-    return any(pid_is_alive(pid) for pid in pids)
-
-
 def _worker_writers_are_alive(run: dict[str, Any]) -> bool:
-    """Reuse the orchestrator's canonical live-writer check without mutating ``run``."""
+    """Reuse the orchestrator's canonical live-writer check without mutating ``run``.
+
+    Callers scope this check to same-card runs of an unsettled handoff block or
+    orphaned active records, so unrelated historical runs are never scanned.
+    """
     if not isinstance(run, dict):
         return False
-    if str(run.get("status") or "").lower() not in ACTIVE_WORKER_STATUSES:
-        return _recorded_pids_alive(run)
     sv = sys.modules.get("supervisor")
     checker = getattr(sv, "worker_writers_are_alive", None) if sv is not None else None
     if checker is None:
