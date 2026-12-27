@@ -1091,67 +1091,147 @@ class HandoffEvidenceRetentionTests(settlement_paths.OwnerReviewHandoffReturnTes
             "agent_id": "codex", "logical_agent_id": "codex", "provider": "codex",
             "request_snapshot": {"reason": "review_ready_dispatch", "metadata": {"task": self._card()}},
         }
-        for (lane, fields), (status, pid_field) in itertools.product(
+        process_variants = {
+            "waiting_approval": ("pid", "child_pid", "tracked_writer_pids"),
+            "suspended_approval": ("pid", "child_pid", "tracked_writer_pids", "metadata_tracked_writer_pids"),
+            "manual_pending": ("pid", "child_pid", "tracked_writer_pids"),
+        }
+        for (lane, fields), (status, variants) in itertools.product(
             (("owner", owner), ("reviewer", reviewer)),
-            (
-                ("waiting_approval", "pid"),
-                ("waiting_approval", "child_pid"),  # the wrapper is gone, its child is not
-                ("suspended_approval", "pid"),
-                ("manual_pending", "pid"),
-            ),
+            process_variants.items(),
         ):
-            with self.subTest(lane, status=status, process=pid_field):
+            for process_kind in variants:
+                with self.subTest(lane, status=status, process=process_kind):
+                    self.setUp()
+                    state, _run = self._superseded_by_an_older_poll()
+                    pid = self._live_process()
+                    process_fields: dict = {"pid": None}
+                    if process_kind == "pid":
+                        process_fields["pid"] = pid
+                    elif process_kind == "child_pid":
+                        process_fields["child_pid"] = pid
+                    elif process_kind == "tracked_writer_pids":
+                        process_fields["tracked_writer_pids"] = [pid]
+                    elif process_kind == "metadata_tracked_writer_pids":
+                        process_fields["metadata"] = {"tracked_writer_pids": [pid]}
+                    state["workers"]["run-2"] = self._run(**{
+                        "run_id": "run-2", "status": status, "queue_event_id": "evt-gone",
+                        "started_at": self._ago(5), "last_heartbeat_at": self._ago(0),
+                        "runner_status": "running", "exit_code": None, "runner_signal": None,
+                        **fields,
+                        **process_fields,
+                    })
+                    self._persist(state)
+                    before = self._responsibility()
+                    for watch, boot in ((False, False), (True, False), (False, True), (True, True)):
+                        saved = self._tick(watch=watch, boot=boot)
+                        self.assertTrue(runtime_state.pid_is_alive(pid))
+                        self.assertIn(saved["workers"]["run-2"]["status"], runtime_state.ACTIVE_WORKER_STATUSES)
+                        if process_kind != "pid":
+                            self.assertEqual(saved["workers"]["run-2"]["status"], status)
+                            self.assertEqual(self._activity("worker_failed"), [])
+                            self.assertEqual(self._activity("worker_reaped"), [])
+                        self.assertTrue(supervisor.worker_counts_as_active_capacity(self.config, saved["workers"]["run-2"]))
+                        self.assertEqual(
+                            saved["worker_worktrees"]["handoff_blocks"][self.TASK_ID]["source_run_id"],
+                            "run-1",
+                        )
+                        self._assert_never_returned(before)
+
+                    os.kill(pid, signal.SIGKILL)
+                    os.waitpid(pid, 0)
+                    for _ in range(2):
+                        saved = self._tick()
+                    self.assertFalse(
+                        supervisor.worker_counts_as_active_capacity(self.config, saved["workers"].get("run-2", {}))
+                    )
+                    if lane == "reviewer":
+                        self._assert_returned_once(saved, "run-1")
+                    else:
+                        # It still proves that the sealed author was not the last one.
+                        self.assertIn("run-2", saved["workers"])
+                        self._assert_never_returned(before)
+                    self.assertEqual(self._dispatched(), [])
+
+    def test_suspended_approval_with_live_writers_and_queue_event_settles_once_after_exit(self) -> None:
+        """A reviewer suspended_approval run keeps its slot until child/tracked writers exit, then fails once."""
+        reviewer = {
+            "agent_id": "codex", "logical_agent_id": "codex", "provider": "codex",
+            "request_snapshot": {"reason": "review_ready_dispatch", "metadata": {"task": self._card()}},
+        }
+        for process_kind in ("child_pid", "tracked_writer_pids", "metadata_tracked_writer_pids"):
+            with self.subTest(process=process_kind):
                 self.setUp()
                 state, _run = self._superseded_by_an_older_poll()
                 pid = self._live_process()
+                process_fields: dict = {"pid": None}
+                if process_kind == "child_pid":
+                    process_fields["child_pid"] = pid
+                elif process_kind == "tracked_writer_pids":
+                    process_fields["tracked_writer_pids"] = [pid]
+                elif process_kind == "metadata_tracked_writer_pids":
+                    process_fields["metadata"] = {"tracked_writer_pids": [pid]}
                 state["workers"]["run-2"] = self._run(**{
-                    "run_id": "run-2", "status": status, "queue_event_id": "evt-gone", pid_field: pid,
+                    "run_id": "run-2", "status": "suspended_approval", "queue_event_id": "evt-2",
                     "started_at": self._ago(5), "last_heartbeat_at": self._ago(0),
-                    "runner_status": "running", "exit_code": None, "runner_signal": None, **fields,
+                    "runner_status": "running", "exit_code": None, "runner_signal": None,
+                    **reviewer,
+                    **process_fields,
                 })
+                state["queue"]["events"]["evt-2"] = {
+                    "status": "manual_pending", "run_id": "run-2", "lease_owner": "run-2",
+                }
                 self._persist(state)
                 before = self._responsibility()
                 for watch, boot in ((False, False), (True, False), (False, True)):
                     saved = self._tick(watch=watch, boot=boot)
                     self.assertTrue(runtime_state.pid_is_alive(pid))
-                    self.assertIn(saved["workers"]["run-2"]["status"], runtime_state.ACTIVE_WORKER_STATUSES)
+                    self.assertEqual(saved["workers"]["run-2"]["status"], "suspended_approval")
                     self.assertTrue(supervisor.worker_counts_as_active_capacity(self.config, saved["workers"]["run-2"]))
+                    self.assertEqual(self._activity("worker_failed"), [])
                     self._assert_never_returned(before)
 
                 os.kill(pid, signal.SIGKILL)
                 os.waitpid(pid, 0)
-                for _ in range(2):
+                for _ in range(3):
                     saved = self._tick()
-                self.assertFalse(
-                    supervisor.worker_counts_as_active_capacity(self.config, saved["workers"].get("run-2", {}))
+                self.assertEqual(saved["workers"]["run-2"]["status"], "failed")
+                self.assertEqual(
+                    saved["workers"]["run-2"]["last_error"],
+                    "Approval state disappeared before the suspended worker could resume.",
                 )
-                if lane == "reviewer":
-                    self._assert_returned_once(saved, "run-1")
-                elif pid_field == "child_pid":
-                    # Reaping the wrapper sealed the checkout again, now under the newest owner run.
-                    self._assert_returned_once(saved, "run-2")
-                else:
-                    # It still proves that the sealed author was not the last one.
-                    self.assertIn("run-2", saved["workers"])
-                    self._assert_never_returned(before)
+                self.assertEqual(len(self._activity("worker_failed")), 1)
+                self.assertFalse(
+                    supervisor.worker_counts_as_active_capacity(self.config, saved["workers"]["run-2"])
+                )
+                self._assert_returned_once(saved, "run-1")
                 self.assertEqual(self._dispatched(), [])
 
     def test_an_unrelated_parked_run_is_dropped_only_after_its_process_exits(self) -> None:
         pid = self._live_process()
         for status in ("waiting_approval", "suspended_approval", "manual_pending"):
-            with self.subTest(status):
-                state = runtime_state.default_state()
-                for run_id, run_pid in (("live", pid), ("dead", None)):
-                    state["workers"][run_id] = {
-                        "run_id": run_id, "task_id": "T-OTHER", "status": status, "queue_event_id": "evt-gone", "pid": run_pid,
-                    }
-                self._persist(state)
-                loaded = runtime_state.load_runtime_state(self.config)
-                self.assertEqual({k: v["status"] for k, v in loaded["workers"].items()}, {"live": status})
-                runtime_state.save_runtime_state(self.config, loaded)
-                saved = self._saved()["workers"]
-                self.assertEqual(saved["live"]["status"], status)
-                self.assertNotIn(saved.get("dead", {}).get("status"), runtime_state.ACTIVE_WORKER_STATUSES)
+            for process_kind in ("pid", "child_pid", "tracked_writer_pids"):
+                with self.subTest(status=status, process=process_kind):
+                    state = runtime_state.default_state()
+                    live_fields: dict = {"pid": None}
+                    if process_kind == "pid":
+                        live_fields["pid"] = pid
+                    elif process_kind == "child_pid":
+                        live_fields["child_pid"] = pid
+                    elif process_kind == "tracked_writer_pids":
+                        live_fields["tracked_writer_pids"] = [pid]
+                    for run_id, extra in (("live", live_fields), ("dead", {"pid": None})):
+                        state["workers"][run_id] = {
+                            "run_id": run_id, "task_id": "T-OTHER", "status": status,
+                            "queue_event_id": "evt-gone", **extra,
+                        }
+                    self._persist(state)
+                    loaded = runtime_state.load_runtime_state(self.config)
+                    self.assertEqual({k: v["status"] for k, v in loaded["workers"].items()}, {"live": status})
+                    runtime_state.save_runtime_state(self.config, loaded)
+                    saved = self._saved()["workers"]
+                    self.assertEqual(saved["live"]["status"], status)
+                    self.assertNotIn(saved.get("dead", {}).get("status"), runtime_state.ACTIVE_WORKER_STATUSES)
 
     def _assert_none_returns_the_card(self, cases: dict) -> None:
         sealed, _run = self._superseded_by_an_older_poll()
