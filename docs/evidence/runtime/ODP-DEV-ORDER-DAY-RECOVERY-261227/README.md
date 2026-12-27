@@ -10,11 +10,11 @@
 
 | 項目 | 值 |
 |---|---|
-| 工具提交 | `116f4115c5b19b30efc781661bea12978dd33703`（第五版；第一版 `7d8177d9ced7131169ce3873398eaa8bdbe9b113`、第二版 `56a871f2133eb7b93b24ec77fe1afab87ba0253c`、第三版 `d2e77272c071e036352828c17267137dad10d82a` 與第四版 `f15ab2b4f200de1f3658e02ea6e7f58119954b5a` 經獨審退回，見第 2 節） |
-| 工具分支 | `fix/seed-dev-orders-reread-daily-recovery-261227`；2026-12-27T06:29:28Z 讀回的遠端 SHA 相同 |
-| 工具基準 | `seed-dev-data-backfill` 的 `2a4a388bb41fd2c2cdaa8020bb5bb7bcb0addb1b`（#2170 的合併提交）。該分支之後只多了每日餵送的 `0df15c8181`，只改 `.github/seed-dev-daily/tick`，與本次兩檔無關 |
+| 工具提交 | `448d9e2cd8771cae7c01e960864c12343757c9fd`（第六版；第一版 `7d8177d9ced7131169ce3873398eaa8bdbe9b113`、第二版 `56a871f2133eb7b93b24ec77fe1afab87ba0253c`、第三版 `d2e77272c071e036352828c17267137dad10d82a`、第四版 `f15ab2b4f200de1f3658e02ea6e7f58119954b5a` 與第五版 `116f4115c5b19b30efc781661bea12978dd33703` 經獨審退回，見第 2 節） |
+| 工具分支 | `fix/seed-dev-orders-reread-daily-recovery-261227`；2026-12-27T08:48:39Z 讀回的遠端 SHA 相同 |
+| 工具基準 | `seed-dev-data-backfill` 的 `2a4a388bb41fd2c2cdaa8020bb5bb7bcb0addb1b`（#2170 的合併提交）。該分支最新為每日餵送的 `0df15c8181e447b9f90a3029dc49571185664ee7`，與本次兩檔無關 |
 | 工具差異 | 只有 `.github/scripts/seed_dev_orders_reread_driver.py` 與 `tests/integration/test_seed_dev_orders_reread.py` |
-| 測試疊加的 `dev` 程式 | `2d6dc66845bc7284ddd4d590bf2fd4bab32a902c`（已併入 PR #2196 與 PR #2199；均未異動 `apps/data_platform/store.py`） |
+| 測試疊加的 `dev` 程式 | PR #2211（`ODP-ORDER-CANONICAL-INSERT-RESULT-261227`）候選提交 `0301ce737571c0cfedce6a58dc40e6db69d67863`（**尚未併入 `dev`**；`origin/dev` 目前仍為 `f8d24e0a9214f45ead7804f15b75fef52acf5240`。#2211 合併後將以正式 `origin/dev` SHA 重新驗證並送最終獨審） |
 | 工具 PR | 未開立，由 Ops 依原流程另開；`seed-dev-data-backfill` 的 PR 不會跑 CI |
 
 本文件 PR 只有文件，不含工具程式。兩個分支不互相合併。
@@ -26,14 +26,16 @@
 結清規則其實不需要兩天：同一天的一次完整重讀，可以同次結清它列出的全部 run，前提是該視窗所有需要核准的 run 都有列出。因此：
 
 - **`settling_writes`**：步驟 58 對每個需要復原的日子只規劃一次單日重讀，列出那一天所有中斷的 run，包括先前已結清的。步驟 1 至 57 的規則沒有改。
-- **判定實際要投影的那一次讀取，並共用單一 canonical transaction**（`judged_read`、`_PendingProjection`、`guarded_apply_batch`）：復原步驟 58 時，backfill CLI 自己的那次讀取會先讀到結尾，在單一 canonical transaction 內以 `store.py` 現有的 `apply_batch` 投影一次。投影前於既有 `_guard_deleted` 取得 Level 1（scope）與 Level 2（canonical target）advisory lock 之後，立即對既有 `core.transactions` 列執行 `SELECT ctid::text, observation_time, ingested_at ... FOR SHARE` 取鎖並記錄前後值；若該 `transaction_id` 尚不存在，則在呼叫 `store._upsert_transaction` 前以與 `origin/dev:apps/data_platform/store.py` 第 1419–1430 行一致的 `INSERT INTO core.transactions (...) VALUES (...) ON CONFLICT (transaction_id) DO NOTHING RETURNING transaction_id` 原子占位（`new_rows` 僅在 `upsert` 成功後記錄，避免被隔離的 savepoint 汙染追蹤集合）。以下任一情況在載入任何 raw 之前就立即回復（rollback）該交易並拒絕：
-  - 尚不存在的 `transaction_id` 在 `SELECT ... FOR SHARE` 與占位之間遭遇同鍵併發新增（`RETURNING` 為空），避免 `store.py` 後續 `ON CONFLICT DO UPDATE` 覆蓋另一交易的資料與雙時鐘；
+- **對齊 `model_ready_views.sql` 的空失敗與隔離判準**（`EMPTY_FAILURE_SQL`、`RUN_COLUMNS`）：`recoverable_order_runs` 只允許 `status = 'FAILED'`、`processed_count = 0`、`valid_loaded = 0`、`quarantined_count = 0`、`finished_at IS NOT NULL`、`started_at <= finished_at`，且無 `canonical_lineage` 與 `quarantined_records` 的空失敗免核准。`RUN_COLUMNS` 改用 `IS NOT TRUE`，避免 `finished_at` 為 `NULL` 時因三值邏輯誤判為不需核准；凡僅有隔離紀錄／計數的 `FAILED` run 一律視為 `needs_approval`。
+- **判定實際要投影的那一次讀取，並共用單一 canonical transaction 與既有 store 新增結果**（`judged_read`、`_PendingProjection`、`guarded_apply_batch`）：步驟 58（`daily_proof`）的所有讀取（含一般與復原）皆進入 `judged_read`。backfill CLI 自己的那次讀取先讀到結尾，在單一 canonical transaction 內先重檢當天窗口內所有 run（排除本 run），若有未列於 `write.settle` 且不符合 `EMPTY_FAILURE_SQL` 的 run（包含來源讀畢後才出現隔離的空 `FAILED` run），立即拒絕且不載入任何 raw；非空批次再以 `store.py` 現有的 `apply_batch` 投影一次。投影前於既有 `_guard_deleted` 取得 Level 1（scope）與 Level 2（canonical target）advisory lock 之後，立即對既有 `core.transactions` 列執行 `SELECT ctid::text, observation_time, ingested_at ... FOR SHARE` 取鎖並記錄前後值；若該 `transaction_id` 尚不存在，driver **不再複製** `INSERT INTO core.transactions`，改由 PR #2211（`ODP-ORDER-CANONICAL-INSERT-RESULT-261227`）在 `store._upsert_transaction(...) -> bool` 回傳的 `ensured_transaction` 實際新增結果判斷：
+  - 回傳 `False`（尚不存在的 `transaction_id` 遭遇同鍵併發新增）或非布林單例（如 `None`，表示 `dev` 程式尚未包含 PR #2211），立即拋出 `Refused` 回復整筆交易並保留對方列、金額、雙時鐘、權屬與血緣；
+  - 回傳 `True` 時才將 `tx_id` 記錄至 `new_rows`，維持唯一鍵寫鎖橫跨 raw load 至提交。
   - 既有訂單的 `(ctid, observation_time, ingested_at)` 有任何變動（涵蓋兩個時鐘前進與同微秒列更新）；
   - 有訂單會被隔離（這樣的重讀無法結清，還會擋住同一天之後的復原）；
   - 有效投影筆數不等於讀取筆數；
   - 筆數超過單批上限。
 - 判定通過後，該交易與所有列鎖、advisory lock 及新增鍵的唯一鍵寫鎖保持開啟，橫跨 `raw_loader.load`，直到 pipeline 最後一次呼叫 `guarded_apply_batch` 核對批次信封（`source_snapshot_id`、`content_sha256`、`run_id`）完全相符才提交；若批次不符或 raw load 失敗，整筆待提交交易立即回復。兩個 hook 都限定在擁有交易的原執行緒，以免影響其他併發 canonical writer 走真實 `store.apply_batch` 與鎖定。
-- 只用於步驟 58 的復原。每筆訂單只投影一次，因此時間估計回到單次投影計算。
+- 只用於步驟 58（`daily_proof`）。每筆訂單只投影一次，因此時間估計維持單次投影計算。
 
 **第一版的缺陷（獨審退回）**：第一版在呼叫 CLI 前另外掃描一次來源，之後 CLI 再讀一次。訂單若在兩次讀取之間改變，比對會通過，pipeline 仍投影新內容並改變訂單時間，最後才拒絕結清。第二版起移除那次額外掃描，兩次讀取之間的空檔不存在了。
 
@@ -42,6 +44,8 @@
 **第三版的缺陷（獨審退回）**：第三版 `d2e77272c0` 的預演交易必定回復，在 `raw_loader.load` 與 pipeline 正式投影之前就釋放了所有鎖。獨審反例在 `after-the-read` 以獨立交易把既有訂單金額改為 1（時鐘不動、來源 envelope 不變）：第三版仍印出 `JUDGED`，正式投影把金額改回、兩個時鐘都移動，且寫入兩筆核准並結清兩筆原 run，最後才由第 6 節拒絕。第四版改由單一受保護的 canonical transaction 持有鎖橫跨判斷、raw load 與提交，徹底消除該競爭空檔。
 
 **第四版的缺陷（獨審退回）**：第四版 `f15ab2b4f2` 對尚不存在的 `transaction_id` 執行 `SELECT ... FOR SHARE` 時不會取得鎖，也不將該鍵加入 `before_rows`。若獨立 SQL 交易在查無該列之後（或於 `FOR SHARE` 之前未提交並於寫入期間提交）新增相同 UUID，`store.py` 第 1418–1430 行的首次 `INSERT ... DO NOTHING` 會略過，後續第 1504–1545 行的 `ON CONFLICT DO UPDATE` 會覆蓋新列與 `observation_time`、`ingested_at`；由於 `before_rows` 與第 6 節基準都沒有該列，第四版會繼續 raw load 並結清。第五版在 `locking_upsert` 對缺列先以 `INSERT ... ON CONFLICT (transaction_id) DO NOTHING RETURNING transaction_id` 原子占位，競爭時在 raw load 前直接拋出 `Refused` 回復整筆交易並保留對方列與雙時鐘；正常新訂單則持有唯一鍵寫鎖橫跨 raw load 至提交。
+
+**第五版的缺陷（獨審退回）**：第五版 `116f4115c5` 有三項缺口：(1) driver 第 865–895 行複製了 `store.py` 的整段 `INSERT INTO core.transactions` 與 13 欄映射，未沿用共用介面；(2) `RUN_COLUMNS` 只檢查 `status = 'FAILED' AND processed_count = 0 AND NOT EXISTS (canonical_lineage)`，漏掉 `valid_loaded = 0`、`quarantined_count = 0`、`finished_at IS NOT NULL`、`started_at <= finished_at` 與 `NOT EXISTS (quarantined_records)`，使僅有隔離紀錄／計數的空 `FAILED` 在原來源訂單金額已變時仍進入載入；(3) 一般步驟 58 未進入 `judged_read`，且復原未在來源讀畢後重檢窗口 run，使來源讀畢後才出現隔離的 4 例仍印出 `JUDGED` 並載入。第六版 `448d9e2cd8` 全數修正：移除重複 SQL 並改用 PR #2211 `store._upsert_transaction(...) -> bool`（缺結果時 fail-closed 回復）、新增對齊 `model_ready_views.sql` 的 `EMPTY_FAILURE_SQL` 與 `IS NOT TRUE`、所有步驟 58 讀取皆於 `project_and_lock` 內在 raw load 前重檢窗口 run。
 
 拒絕時 CLI 已登記這次 run，因此會多一筆 `FAILED`、沒有載入任何資料的紀錄。它不需要核准，原因排除後，用同一串 `RECOVER_RUN_ID` 重跑就會一併結清。
 
@@ -53,10 +57,16 @@
 
 | 執行 | 測試檔 | 收集 | 通過 | 失敗 | 略過 |
 |---|---|---:|---:|---:|---:|
-| **第五版 `116f4115c5`**，全部測試 | `test_seed_dev_orders_reread.py` | 129 | 129 | 0 | 0 |
-| 同上 | `test_order_run_settlement.py` | 10 | 10 | 0 | 0 |
-| **反例：第四版 driver `f15ab2b4f2`**，本次新增 3 項同鍵併發新增測試 | `test_seed_dev_orders_reread.py` | 3 | 1 | 2 | 0 |
+| **第六版 `448d9e2cd8` + PR #2211 `0301ce7375`**，全部測試 | `test_seed_dev_orders_reread.py` | 147 | 147 | 0 | 0 |
+| 同上 | `test_order_run_settlement.py` | 15 | 15 | 0 | 0 |
+| **相容性檢查：pre-#2211 `origin/dev` `f8d24e0a92` `store.py`** | `test_seed_dev_orders_reread.py` | 1 | 1 | 0 | 0 |
+| **反例：第五版 driver `116f4115c5`**，新增隔離判準／邊界／靜態檢查 | `test_seed_dev_orders_reread.py` | 13 | 2 | 11 | 0 |
+| **反例：`116f4115c5` + 僅補前置 `RUN_COLUMNS`**，來源讀畢後隔離 4 例 | `test_seed_dev_orders_reread.py` | 4 | 0 | 4 | 0 |
+| **更早反例：第四版 driver `f15ab2b4f2`**，同鍵併發新增測試（第五版送審時執行） | `test_seed_dev_orders_reread.py` | 3 | 1 | 2 | 0 |
 
+- 第五版反例（exit 1，13 項中 11 失敗、2 通過）：4 項規劃前僅有隔離的 `FAILED`、4 項來源讀畢後才出現隔離的 `FAILED`、2 項空失敗邊界（`valid_loaded=1` 與 `finished_at IS NULL`）與 1 項重複 `INSERT INTO core.transactions` 靜態檢查皆如預期失敗；2 項 `listed_run_quarantined_after_source_read` 因既有 `cut` 已帶 lineage、當時已進入 `judged_read` 而通過。
+- `116f4115c5` + 僅補前置 `RUN_COLUMNS` 反例（exit 1，4 項全敗）：4 項來源讀畢後才出現隔離的空 `FAILED` 仍通過前置檢查並印出 `JUDGED` 或直接開始載入。第六版以 `project_and_lock` 讀畢後重檢窗口 run 擋下，全部通過。
+- pre-#2211 `origin/dev` `f8d24e0a9214f45ead7804f15b75fef52acf5240` `store.py` 相容性檢查（exit 0，1/1 通過）：未回傳布林單例（`None`）時在 raw load 前 fail-closed 回復且不留任何列。
 - 第四版反例中有 2 項判定期間同鍵併發新增測試失敗（`committed-after-for-share` 與 `uncommitted-before-for-share`），兩者都出現 `assert (0 == 1)`：第四版印出 `JUDGED step 4 recovery`、執行 raw load、覆蓋外部 SQL 新增的列與雙時鐘，寫入兩筆核准並完成結清，第 6 節 `order_clocks_changed` 為 `0`；第 3 項 `after-the-read` 通過（因無判定前競態時 `upsert` 已先寫入新列）。第五版 3 項全部通過，證明缺列併發新增在 raw load 前拒絕且正常新訂單持有唯一鍵寫鎖橫跨 raw load 至提交。
 - 第三版的反例（8 項併發與回復測試中 3 項失敗）於第四版送審時執行，本次沒有重跑，清單見第 9 節；相同的情況已包含在上表第五版的全部測試中，全部通過。
 - 第二版的反例（11 項，針對快照相同但既有投影／權威不同或新訂單隔離）於第三版送審時執行，本次沒有重跑，清單見第 9 節；相同的情況已包含在上表第五版的全部測試中，全部通過。
@@ -89,6 +99,12 @@
 | 併發 `store.apply_batch` canonical writer 在 `after-the-read` 等待 canonical advisory lock（`pg_locks` `locktype='advisory'`），於本輪提交後才寫入 | `test_a_concurrent_canonical_writer_after_the_read_waits_for_the_guarded_transaction` |
 | 判定期間缺列遭遇同鍵併發 SQL 新增（`committed-after-for-share` 與 `uncommitted-before-for-share`）：在 raw load 前拒絕（無 `JUDGED`、無 `loads`），保留另一交易提交的資料與雙時鐘，無 lineage／authority／raw／核准，原 run 未結清；移除外部列後可正常復原 | `test_a_concurrent_sql_insert_of_a_missing_order_during_judgment_is_refused_before_any_load`（2 項） |
 | 正常新訂單在 `after-the-read` 遭遇同鍵併發 SQL 新增：以 `lock_timeout=150ms` 驗證拋出 `LockNotAvailable` (`55P03`)，證明唯一鍵寫鎖橫跨 raw load 至提交 | `test_a_concurrent_sql_insert_after_the_read_is_serialized_by_the_guarded_transaction` |
+| 規劃前即為 `processed_count=0`、無 lineage、僅有隔離紀錄／計數的 `FAILED`（原來源訂單金額已變；明列與漏列）：載入前拒絕，raw、雙時鐘、核准、原 run 不變 | `test_quarantined_only_failed_run_before_planning_refuses_before_any_load`（4 項） |
+| 來源讀畢後才出現隔離紀錄／計數的初始空 `FAILED`（一般單獨漏列 + 訂單金額已變、與其他中斷 run 併列時漏列；另測明列且原訂單金額已變）：載入前拒絕，raw、雙時鐘、核准、原 run 不變 | `test_quarantined_only_failed_run_appearing_after_source_read_refuses_before_any_load`（4 項）、`test_listed_run_quarantined_after_source_read_with_changed_order_refuses_before_any_load`（2 項） |
+| `EMPTY_FAILURE_SQL` 邊界（`valid_loaded=1`、`finished_at IS NULL`）與 `model_ready_views.sql` 一致：漏列即在寫入前拒絕 | `test_empty_failed_run_boundary_matches_settlement_view`（2 項） |
+| 未提交同鍵搶寫對方回滾後可正常完成復原；不同鍵併發新增不衝突且保留對方列與雙時鐘 | `test_an_uncommitted_concurrent_insert_that_rolls_back_allows_recovery`、`test_a_concurrent_insert_of_a_different_order_during_judgment_succeeds` |
+| 共用 `store._upsert_transaction` 缺結果或回傳非布林單例（`None`/`1`/`"yes"`）：fail-closed 拒絕且在 raw load 前回復 | `test_a_missing_upsert_insert_result_refuses_and_rolls_back_before_any_load`（3 項） |
+| 靜態守衛：driver 不得複製 `INSERT INTO core.transactions` | `test_driver_does_not_duplicate_transaction_insert_sql` |
 | 判斷後 `raw_loader.load` 失敗：開啟中的 canonical transaction 完整回復（含新插入的訂單與 lineage），僅留一筆未載入資料的 `FAILED` run | `test_a_raw_load_failure_after_judgment_rolls_back_the_pending_projection` |
 | 復原的時間估計為單次投影 | `test_a_recovery_that_pauses_between_two_proof_days_continues` |
 | 計數後新增訂單，使當天超過單批上限：載入前拒絕 | `test_a_day_that_outgrows_one_batch_after_the_count_is_refused_before_any_load` |
@@ -107,21 +123,26 @@
 不需要 Docker 或任何連線設定。在乾淨的暫存目錄執行，不要在工具分支或文件分支上混入另一邊的程式：
 
 ```bash
-git fetch origin dev fix/seed-dev-orders-reread-daily-recovery-261227
-git worktree add --detach --no-checkout /tmp/day-recovery-check 116f4115c5b19b30efc781661bea12978dd33703 && cd /tmp/day-recovery-check
+git fetch origin dev 0301ce737571c0cfedce6a58dc40e6db69d67863 fix/seed-dev-orders-reread-daily-recovery-261227
+git worktree add --detach --no-checkout /tmp/day-recovery-check 448d9e2cd8771cae7c01e960864c12343757c9fd && cd /tmp/day-recovery-check
 git sparse-checkout init --no-cone
 git sparse-checkout set '/*' '!**/tests/sources' '!**/tests/sources/**' '!**/test_listing_production_asset.py*' '!**/*\\*' '!**/*\\*/**'
-git checkout --detach 116f4115c5b19b30efc781661bea12978dd33703
+git checkout --detach 448d9e2cd8771cae7c01e960864c12343757c9fd
 git diff --stat 2a4a388bb41fd2c2cdaa8020bb5bb7bcb0addb1b HEAD   # 只有兩個檔案
-git checkout 2d6dc66845bc7284ddd4d590bf2fd4bab32a902c -- apps modules shared packages pipelines services models product_ops solver \
+git checkout 0301ce737571c0cfedce6a58dc40e6db69d67863 -- apps modules shared packages pipelines services models product_ops solver \
   infra/vendor pyproject.toml uv.lock tests/conftest.py tests/integration/test_order_run_settlement.py \
   docs/evidence/runtime/ODP-DEV-ORDER-RUN-SETTLEMENT-261223 \
-  ':(exclude,glob)**/tests/sources/**' ':(exclude,glob)**/test_listing_production_asset.py*'   # 受保護內容不取出
+  ':(exclude,glob)**/tests/sources/**' ':(exclude,glob)**/test_listing_production_asset.py*'   # 受保護內容不取出；#2211 合併後改填正式 origin/dev SHA
 UV_PYTHON=3.12 uv sync --frozen
 OPERATION=offline python3 .github/scripts/seed_dev_orders_reread_driver.py
 env -u INTAKE_TEST_DATABASE_URL .venv/bin/python -m pytest -rs \
   tests/integration/test_seed_dev_orders_reread.py tests/integration/test_order_run_settlement.py
-# 反例：同一份測試，換回第四版的 driver（預期 3 項中 2 項判定期間併發新增測試失敗）
+# 反例：同一份測試，換回第五版的 driver（預期 13 項中 11 項失敗）
+git show 116f4115c5b19b30efc781661bea12978dd33703:.github/scripts/seed_dev_orders_reread_driver.py > .github/scripts/seed_dev_orders_reread_driver.py
+env -u INTAKE_TEST_DATABASE_URL .venv/bin/python -m pytest -rs tests/integration/test_seed_dev_orders_reread.py \
+  -k "quarantined_only_failed_run or listed_run_quarantined_after_source_read or empty_failed_run_boundary or driver_does_not_duplicate"
+git checkout HEAD -- .github/scripts/seed_dev_orders_reread_driver.py
+# 更早的反例：第四版的 driver（預期 3 項中 2 項判定期間併發新增測試失敗）
 git show f15ab2b4f200de1f3658e02ea6e7f58119954b5a:.github/scripts/seed_dev_orders_reread_driver.py > .github/scripts/seed_dev_orders_reread_driver.py
 env -u INTAKE_TEST_DATABASE_URL .venv/bin/python -m pytest -rs tests/integration/test_seed_dev_orders_reread.py \
   -k "concurrent_sql_insert"
@@ -152,22 +173,24 @@ env -u INTAKE_TEST_DATABASE_URL .venv/bin/python -m pytest -rs tests/integration
 
 ## 6. 接回第 5 節
 
-1. **獨立審查**：同一位審查者核對工具提交與本文件 PR 的提交。
+1. **等待 PR #2211 合併與正式 `dev` 基準複驗**：PR #2211（`ODP-ORDER-CANONICAL-INSERT-RESULT-261227`，`0301ce737571c0cfedce6a58dc40e6db69d67863`）目前仍為 OPEN（CI 執行中、尚待審查核准）。合併後須以正式 `origin/dev` SHA 重新疊加工具提交 `448d9e2cd8771cae7c01e960864c12343757c9fd` 執行完整驗證與送審收據，再交 Codex 獨審兩份提交。
 2. **Ops 開立並合併工具 PR**。合併只觸發離線檢查，不連線。開立前再讀回一次遠端 SHA：
 
    ```bash
    gh pr create --repo alfloop-dev/odayplus --draft --base seed-dev-data-backfill \
      --head fix/seed-dev-orders-reread-daily-recovery-261227 \
      --title "ODP-DEV-ORDER-DAY-RECOVERY-261227: settle a proof day with one reread" \
-     --body "SIMULATED data only. Step 58: a day cut off several times is settled by one reread of that day. Merging only runs the offline check. Evidence: docs/evidence/runtime/ODP-DEV-ORDER-DAY-RECOVERY-261227 on dev."
+     --body "SIMULATED data only. Step 58: a day cut off several times is settled by one reread of that day. Uses PR #2211 store._upsert_transaction() bool result. Merging only runs the offline check. Evidence: docs/evidence/runtime/ODP-DEV-ORDER-DAY-RECOVERY-261227 on dev."
    ```
-3. **步驟 23 至 57 不必等這次合併**，兩版的行為相同。依 Actions 紀錄，步驟 1 至 22 已完成，下一步是 23。
-4. **步驟 58** 建議在新版合併後執行。目前已合併的 `a3a30d6013` 在同一天被切斷兩次時會停住；只切斷一次時可以復原，但沒有投影前的判定：既有訂單若會改變，會先改變時間，之後才停止。
-5. 每次 `reread` 都要有適用的核准。復原也是核准結清，理由要涵蓋列出的每一筆 run。
+3. **實際執行進度（截至 2026-12-27T08:48Z，唯讀查回）**：步驟 1 至 24 已完成（`52046734122` 完成步驟 23，`52059073485` 唯讀確認，`52065075871`／job `160986883604` 完成步驟 24 並結清 `80c261e1`，未結清降至 68 筆，`order_clocks` 34,451 筆雜湊維持 `f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984`）。**步驟 25 至 32 已派出 [52075386737](https://github.com/alfloop-dev/odayplus/actions/runs/52075386737)**（createdAt `2026-12-27T07:30:42Z`，gate `161019485710` 07:37:37Z 成功，run `161021767671` 07:39:05Z 開始，查詢時仍為 `in_progress`）— **禁止重送**。步驟 25 至 57 與工具合併獨立。
+4. **步驟 58** 須在新版工具與含 PR #2211 的 `dev` 程式都就位後執行。目前已合併的 `a3a30d6013` 在同一天被切斷兩次時會停住；只切斷一次時可以復原，但沒有投影前的判定：既有訂單若會改變，會先改變時間，之後才停止。新版工具若搭配未含 PR #2211 的 `dev` 程式，會在寫入新訂單時因缺少回傳結果而 fail-closed 回復。
+5. **PR #2195 舊 CI 紀錄稽核**：截至 `431dbb4b223c4f63a11e4fde6d7ff73f2bb45013`，所有 GitHub Actions workflow（`CI`、`EMGI consumer repository boundary`、`Tooling scope review gate`）皆為 `success`；唯一非綠狀態為 `task-review-gate`（`Review rejected or reopened. Task status is in_progress`）。本次推進 `origin/dev` 基準並更新 anchor commit 後會觸發新一輪 CI，最終送審前仍須以正式合併後基準複驗並取得綠色 check。
+6. 每次 `reread` 都要有適用的核准。復原也是核准結清，理由要涵蓋列出的每一筆 run。
 
 ## 7. 限制
 
-- 投影前的判定與單一受保護交易只用於步驟 58 的**復原**。步驟 1 至 57 與沒有中斷的步驟 58 沿用原行為（每筆訂單各自提交）：既有訂單若會改變，要到寫入後才由第 6 節差異發現並停止。
+- 投影前的判定與單一受保護交易用於所有步驟 58（`daily_proof`，含一般與復原）。步驟 1 至 57 沿用原行為（每筆訂單各自提交）：既有訂單若會改變，要到寫入後才由第 6 節差異發現並停止。
+- **依賴 PR #2211**：新版工具 `448d9e2cd8` 需要 `dev` 程式包含 `ODP-ORDER-CANONICAL-INSERT-RESULT-261227`（`store._upsert_transaction(...) -> bool`）；若載入較舊 `dev` 程式（回傳 `None`），寫入新訂單時會在 raw load 前 fail-closed 回復並拒絕。
 - 步驟 58 的復原會在單一營業日的範圍內開啟一個 canonical transaction，從來源讀完起持有該日的 scope／canonical advisory lock、既有 `core.transactions` 列的 `FOR SHARE` 列鎖、新插入 `core.transactions(transaction_id)` 鍵的唯一鍵寫鎖，以及 `transaction_authority` 列鎖，橫跨 raw load 至提交為止；若判斷拒絕或 raw load 失敗則立即回復並釋放鎖。交易受既有的 `lock_timeout=60s` 與 `statement_timeout=600s` 限制。
 - 既有訂單若與來源的投影不同，工具只會拒絕，不會修正。要先查明原因；哪一邊才正確不由工具決定。
 - 內容無法重現時仍然無法復原，這項核對沒有放寬。
@@ -238,7 +261,11 @@ sys.exit(bool(differ))
 各程序的收據（取自 JUnit；`final` 用 `-n 4` 平行執行）：
 
 ```text
-v5-full exit=0 start=2026-12-27T06:13:34Z end=2026-12-27T06:29:11Z tests=139 failures=0 skipped=0
+v6-pr2211-full (448d9e2cd8 + #2211 0301ce7375) exit=0 start=2026-12-27T08:41:26Z end=2026-12-27T08:47:52Z tests=162 failures=0 skipped=0 (test_seed_dev_orders_reread=147, test_order_run_settlement=15)
+v6-pre2211-compat (448d9e2cd8 + f8d24e0a92 store.py) exit=0 start=2026-12-27T08:47:57Z end=2026-12-27T08:48:20Z tests=1 failures=0 skipped=0
+v5-precheck-only-counterexample (116f4115 + RUN_COLUMNS-only) exit=1 start=2026-12-27T08:37:43Z end=2026-12-27T08:41:22Z tests=4 failures=4 skipped=0
+v5-counterexample (116f4115c5) exit=1 start=2026-12-27T08:35:16Z end=2026-12-27T08:37:37Z tests=13 failures=11 skipped=0
+v5-full (116f4115c5) exit=0 start=2026-12-27T06:13:34Z end=2026-12-27T06:29:11Z tests=139 failures=0 skipped=0
 v4-counterexample exit=1 start=2026-12-27T06:11:00Z end=2026-12-27T06:13:00Z tests=3 failures=2 skipped=0
 v4-full (f15ab2b4f2) exit=0 start=2026-12-27T04:07:37Z end=2026-12-27T04:37:59Z tests=136 failures=0 skipped=0
 v3-counterexample exit=1 start=2026-12-27T04:02:37Z end=2026-12-27T04:07:26Z tests=8 failures=3 skipped=0
@@ -246,6 +273,67 @@ v3-final (d2e77272c0) exit=0 start=2026-12-27T02:10:18Z end=2026-12-27T02:35:50Z
 before-loaded-earlier (56a871f213) exit=1 start=2026-12-27T02:05:19Z end=2026-12-27T02:07:25Z tests=6 failures=6 skipped=0
 before-cut-off-run (56a871f213) exit=1 start=2026-12-27T02:13:32Z end=2026-12-27T02:15:15Z tests=5 failures=5 skipped=0
 ```
+
+<details><summary>反例，第五版 driver <code>116f4115c5</code>：13 項新增測試（11 失敗、2 通過）</summary>
+
+```text
+FAILED test_seed_dev_orders_reread.py::test_quarantined_only_failed_run_before_planning_refuses_before_any_load[quarantined-record-omitted]
+FAILED test_seed_dev_orders_reread.py::test_quarantined_only_failed_run_before_planning_refuses_before_any_load[quarantined-record-listed]
+FAILED test_seed_dev_orders_reread.py::test_quarantined_only_failed_run_before_planning_refuses_before_any_load[quarantined-count-omitted]
+FAILED test_seed_dev_orders_reread.py::test_quarantined_only_failed_run_before_planning_refuses_before_any_load[quarantined-count-listed]
+FAILED test_seed_dev_orders_reread.py::test_quarantined_only_failed_run_appearing_after_source_read_refuses_before_any_load[quarantined-record-plain-omitted-changed-order]
+FAILED test_seed_dev_orders_reread.py::test_quarantined_only_failed_run_appearing_after_source_read_refuses_before_any_load[quarantined-record-recovery-omitted-alongside-cutoff]
+FAILED test_seed_dev_orders_reread.py::test_quarantined_only_failed_run_appearing_after_source_read_refuses_before_any_load[quarantined-count-plain-omitted-changed-order]
+FAILED test_seed_dev_orders_reread.py::test_quarantined_only_failed_run_appearing_after_source_read_refuses_before_any_load[quarantined-count-recovery-omitted-alongside-cutoff]
+FAILED test_seed_dev_orders_reread.py::test_empty_failed_run_boundary_matches_settlement_view[valid-loaded-nonzero]
+FAILED test_seed_dev_orders_reread.py::test_empty_failed_run_boundary_matches_settlement_view[finished-at-null]
+FAILED test_seed_dev_orders_reread.py::test_driver_does_not_duplicate_transaction_insert_sql
+PASSED test_seed_dev_orders_reread.py::test_listed_run_quarantined_after_source_read_with_changed_order_refuses_before_any_load[quarantined-record]
+PASSED test_seed_dev_orders_reread.py::test_listed_run_quarantined_after_source_read_with_changed_order_refuses_before_any_load[quarantined-count]
+```
+
+</details>
+
+<details><summary>反例，<code>116f4115c5</code> + 僅補前置 <code>RUN_COLUMNS</code>：4 項來源讀畢後隔離測試（4 失敗）</summary>
+
+```text
+FAILED test_seed_dev_orders_reread.py::test_quarantined_only_failed_run_appearing_after_source_read_refuses_before_any_load[quarantined-record-plain-omitted-changed-order]
+FAILED test_seed_dev_orders_reread.py::test_quarantined_only_failed_run_appearing_after_source_read_refuses_before_any_load[quarantined-record-recovery-omitted-alongside-cutoff]
+FAILED test_seed_dev_orders_reread.py::test_quarantined_only_failed_run_appearing_after_source_read_refuses_before_any_load[quarantined-count-plain-omitted-changed-order]
+FAILED test_seed_dev_orders_reread.py::test_quarantined_only_failed_run_appearing_after_source_read_refuses_before_any_load[quarantined-count-recovery-omitted-alongside-cutoff]
+```
+
+</details>
+
+<details><summary>第六版 <code>448d9e2cd8</code> + PR #2211 <code>0301ce7375</code>：新增 23 項（其餘 139 項與第五版相同且全部通過；共 162/162 通過）</summary>
+
+```text
+PASSED test_seed_dev_orders_reread.py::test_quarantined_only_failed_run_before_planning_refuses_before_any_load[quarantined-record-omitted]
+PASSED test_seed_dev_orders_reread.py::test_quarantined_only_failed_run_before_planning_refuses_before_any_load[quarantined-record-listed]
+PASSED test_seed_dev_orders_reread.py::test_quarantined_only_failed_run_before_planning_refuses_before_any_load[quarantined-count-omitted]
+PASSED test_seed_dev_orders_reread.py::test_quarantined_only_failed_run_before_planning_refuses_before_any_load[quarantined-count-listed]
+PASSED test_seed_dev_orders_reread.py::test_quarantined_only_failed_run_appearing_after_source_read_refuses_before_any_load[quarantined-record-plain-omitted-changed-order]
+PASSED test_seed_dev_orders_reread.py::test_quarantined_only_failed_run_appearing_after_source_read_refuses_before_any_load[quarantined-record-recovery-omitted-alongside-cutoff]
+PASSED test_seed_dev_orders_reread.py::test_quarantined_only_failed_run_appearing_after_source_read_refuses_before_any_load[quarantined-count-plain-omitted-changed-order]
+PASSED test_seed_dev_orders_reread.py::test_quarantined_only_failed_run_appearing_after_source_read_refuses_before_any_load[quarantined-count-recovery-omitted-alongside-cutoff]
+PASSED test_seed_dev_orders_reread.py::test_listed_run_quarantined_after_source_read_with_changed_order_refuses_before_any_load[quarantined-record]
+PASSED test_seed_dev_orders_reread.py::test_listed_run_quarantined_after_source_read_with_changed_order_refuses_before_any_load[quarantined-count]
+PASSED test_seed_dev_orders_reread.py::test_empty_failed_run_boundary_matches_settlement_view[valid-loaded-nonzero]
+PASSED test_seed_dev_orders_reread.py::test_empty_failed_run_boundary_matches_settlement_view[finished-at-null]
+PASSED test_seed_dev_orders_reread.py::test_an_uncommitted_concurrent_insert_that_rolls_back_allows_recovery
+PASSED test_seed_dev_orders_reread.py::test_a_concurrent_insert_of_a_different_order_during_judgment_succeeds
+PASSED test_seed_dev_orders_reread.py::test_a_missing_upsert_insert_result_refuses_and_rolls_back_before_any_load[None]
+PASSED test_seed_dev_orders_reread.py::test_a_missing_upsert_insert_result_refuses_and_rolls_back_before_any_load[1]
+PASSED test_seed_dev_orders_reread.py::test_a_missing_upsert_insert_result_refuses_and_rolls_back_before_any_load[yes]
+PASSED test_seed_dev_orders_reread.py::test_driver_does_not_duplicate_transaction_insert_sql
+PASSED test_order_run_settlement.py::test_upsert_transaction_distinguishes_first_insert_replay_update_and_authority_precedence
+PASSED test_order_run_settlement.py::test_two_connection_concurrent_insert_of_missing_id_returns_false_and_rolls_back[committed-after-for-share]
+PASSED test_order_run_settlement.py::test_two_connection_concurrent_insert_of_missing_id_returns_false_and_rolls_back[uncommitted-before-for-share]
+PASSED test_order_run_settlement.py::test_two_connection_uncommitted_racer_rollback_allows_first_insert
+PASSED test_order_run_settlement.py::test_two_connection_different_id_normal_same_id_insert_and_caller_rollback
+```
+
+</details>
 
 <details><summary>反例，第四版 driver <code>f15ab2b4f2</code>：3 項新增同鍵併發新增測試（2 失敗、1 通過）</summary>
 
