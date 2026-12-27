@@ -349,7 +349,10 @@ def test_resigned_but_contradictory_evidence_is_refused(key, value, message, tmp
 
 def test_unread_capability_cannot_state_a_measurement(tmp_path) -> None:
     states = {**UNMEASURED, "contract_trainable": False, "blocked_reason": "TEST_DISABLED"}
-    for key, value in {name: 0 for name in COUNTS}.items():
+    stated = [(name, 0) for name in COUNTS]
+    stated += [("total_row_count", []), ("temporal_max", "2025-01-01"), ("temporal_min", {})]
+    stated += [("source_snapshot_sha256", "d" * 64)]
+    for key, value in stated:
         receipt = _receipt(**states)
         receipt["capabilities"]["sitescore"][key] = value
         with pytest.raises(ModelReadyReceiptError, match="not queried"):

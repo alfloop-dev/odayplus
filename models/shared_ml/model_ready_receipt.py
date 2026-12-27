@@ -112,7 +112,7 @@ def _validate_v2_capability(service: str, item: dict[str, Any], observed_at: dat
     if status == "NOT_QUERIED":
         _require(reason, f"{where} does not say why it was not queried")
         _require(
-            {*counts.values(), source_digest, *period} == {None},
+            all(value is None for value in (*counts.values(), source_digest, *period)),
             f"{where} states measurements although it was not queried",
         )
         return
