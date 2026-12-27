@@ -60,17 +60,17 @@
 
 固定版本：seed `2a4a388bb41fd2c2cdaa8020bb5bb7bcb0addb1b`、dev `0d737a2b7736e4e7506a3420e7e971cdac879d35`、補丁 SHA-256 `796a1b9b…78fd0a`。三組使用同一份補丁、同一套 29 項測試、同一個依 dev 鎖檔安裝的 Python 3.12.14 環境，指令見第 4 節第 3 項。副本保留 seed 的 `tests/__init__.py`、`tests/conftest.py` 及 fixtures。
 
-| 組別 | 執行方式 | 通過 / 失敗 / 錯誤 / 略過 | Exit Code | 實際載入的 `product_ops/modeling/release.py`（SHA-256） |
-|---|---|---|---|---|
-| `direct` | 套補丁後直接在 seed 副本執行 | 13 / 16 / 0 / 0 | `1` | seed 副本，`ef4895e73075379b191f22fa66013e62aae13751c3a54b9b87fd49e395dab669`（與 seed commit 相同） |
-| `pythonpath` | 同上，只加 `PYTHONPATH=<dev 產品碼>` | 13 / 16 / 0 / 0（與 `direct` 同 16 項） | `1` | 仍是 seed 副本，`ef4895e73075379b191f22fa66013e62aae13751c3a54b9b87fd49e395dab669` |
-| `overlay` | 依 workflow 第 59–67 行覆蓋 dev 產品目錄與鎖檔，再還原 seed 兩個資料工具 | **29 / 0 / 0 / 0** | `0` | 覆蓋後的副本，`f21c6942981fb71fa1c5f439746b0091b5fea3449ccb8521bb621f5917410889`（與 dev commit 相同） |
+| 組別 | 執行方式 | 通過 / 失敗 / 錯誤 / 略過 | Exit Code | 耗時（前景依序） | 實際載入的 `product_ops/modeling/release.py`（SHA-256） |
+|---|---|---|---|---|---|
+| `direct` | 套補丁後直接在 seed 副本執行 | 13 / 16 / 0 / 0 | `1` | `51.08s` | seed 副本，`ef4895e73075379b191f22fa66013e62aae13751c3a54b9b87fd49e395dab669`（與 seed commit 相同） |
+| `pythonpath` | 同上，只加 `PYTHONPATH=<dev 產品碼>` | 13 / 16 / 0 / 0（與 `direct` 同 16 項） | `1` | `35.97s` | 仍是 seed 副本，`ef4895e73075379b191f22fa66013e62aae13751c3a54b9b87fd49e395dab669` |
+| `overlay` | 依 workflow 第 59–67 行覆蓋 dev 產品目錄與鎖檔，再還原 seed 兩個資料工具 | **29 / 0 / 0 / 0** | `0` | `72.34s` | 覆蓋後的副本，`f21c6942981fb71fa1c5f439746b0091b5fea3449ccb8521bb621f5917410889`（與 dev commit 相同） |
 
 16 項失敗的原因都是 seed 舊 parser 不認得 `--data-origin`：
 
-- 7 項訓練案例（6 個模型各 1 項，加上「不從環境猜 `real`」1 項）及 2 項「接受顯式 `real`／`simulated`」：舊 parser 以 `unrecognized arguments: --data-origin …` 結束，exit `2`。
-- 6 項「缺少時拒絕」：舊 parser 沒有這個必填參數，缺少時不會拒絕，測試得到 `DID NOT RAISE SystemExit`。
-- 1 項「缺少時 exit `2`」（`test_train_with_real_parser_exits_2_if_origin_missing`）：同樣因舊 parser 沒有必填限制而失敗。
+- 7 項訓練案例（6 個模型各 1 項，加上「不從環境猜 `real`」1 項）及 2 項「接受顯式 `real`／`simulated`」：舊 parser 以 `unrecognized arguments: --data-origin …` 結束，拋出 `SystemExit(2)`。
+- 1 項 `test_train_with_real_parser_exits_2_if_origin_missing`：patched driver 傳入顯式 `--data-origin simulated`，舊 parser 不認得此旗標而在 `release._parser().parse_args(argv)` 直接以 `unrecognized arguments: --data-origin simulated` 拋出 `SystemExit(2)`（未走到後續回傳 `2` 再由 driver 回傳 `1` 的路徑）。
+- 6 項「缺少時拒絕」（`test_dev_parser_rejects_missing_data_origin`）：舊 parser 沒有 `--data-origin` 必填參數，缺少時不會拒絕，測試得到 `DID NOT RAISE SystemExit`。
 
 只加 `PYTHONPATH` 無效的原因：seed 樹有 `tests/__init__.py`，pytest 會把該樹的根目錄放到 `sys.path` 最前面，seed 的 `pyproject.toml` 也設定 `pythonpath = ["."]`，兩者都排在 `PYTHONPATH` 之前，所以載入的仍是 seed 舊碼。第一輪是在沒有 `tests/__init__.py` 的空暫存目錄驗證，因此沒有發現。
 
@@ -110,7 +110,7 @@
 
    - 只從 git 物件匯出到 `mktemp` 副本，不改目前工作樹與 index。**覆蓋用的 dev 產品檔與鎖檔只存在副本，不得複製回 seed 工作樹，也不得提交**；seed PR 只能有補丁內的兩個檔案。
    - `git fetch` 與 `uv sync` 會連到 git 遠端與套件來源（本次實跑設 `UV_OFFLINE=1`，套件只取自本機快取）；測試本身在無網路的 namespace 執行。
-   - 三組結果須為 exit `1`、`1`、`0`，且 `overlay` 為 `total=29 passed=29 failed=0 error=0 skipped=0`。前兩組失敗是用來證明原因，不是待修項目。
+   - 三組測試依序在前景執行（禁止背景化），逐組保留原程序退出碼、單調時鐘耗時、起訖 UTC 時間、JUnit 統計及實際載入的 `release.py` 路徑與 SHA-256。結果須為 exit `1`、`1`、`0`，且 `overlay` 為 `total=29 passed=29 failed=0 error=0 skipped=0`。前兩組失敗是用來證明原因，不是待修項目。
 
 ```bash
 set -euo pipefail
@@ -153,42 +153,54 @@ c = list(E.parse(sys.argv[1]).iter("testcase"))
 n = {k: sum(x.find(k) is not None for x in c) for k in ("failure", "error", "skipped")}
 print(f"total={len(c)} passed={len(c) - sum(n.values())} failed={n['failure']} error={n['error']} skipped={n['skipped']}")
 PY
-run() {  # run <名稱> <副本> <PYTHONPATH>
-  local rc=0
-  env -i PATH=/usr/bin:/bin HOME="$T/home" TMPDIR="$T/tmp" LC_ALL=C.UTF-8 PYTHONPATH="$3" \
+run() {  # run <名稱> <副本> <PYTHONPATH>（依序前景執行，禁止背景化）
+  local started finished t0 t1 rc
+  started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  t0="$(python3 -I -c 'import time; print(f"{time.monotonic():.6f}")')"
+  if env -i PATH=/usr/bin:/bin HOME="$T/home" TMPDIR="$T/tmp" LC_ALL=C.UTF-8 PYTHONPATH="$3" \
     OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
     bwrap --unshare-all --die-with-parent --ro-bind / / --dev /dev --proc /proc --bind "$T" "$T" \
     --chdir "$T/$2" "$T/venv/bin/python" -m pytest -q -p no:cacheprovider -p loaded_from \
-    --tb=line --junitxml="$T/$1.xml" "$TEST" > "$T/$1.log" 2>&1 || rc=$?
+    --tb=line --junitxml="$T/$1.xml" "$TEST" > "$T/$1.log" 2>&1; then
+    rc=0
+  else
+    rc=$?
+  fi
+  t1="$(python3 -I -c 'import time; print(f"{time.monotonic():.6f}")')"
+  finished="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "$rc" > "$T/$1.exit"
+  python3 -I -c 'import sys; print(f"{float(sys.argv[2]) - float(sys.argv[1]):.2f}")' "$t0" "$t1" > "$T/$1.dur"
+  printf '%s %s\n' "$started" "$finished" > "$T/$1.times"
 }
-run direct     seed    "$T/plugin"          & A=$!
-run pythonpath seed    "$T/plugin:$T/dev"   & B=$!
-run overlay    overlay "$T/plugin"          & C=$!
-wait "$A"; wait "$B"; wait "$C"
+run direct     seed    "$T/plugin"
+run pythonpath seed    "$T/plugin:$T/dev"
+run overlay    overlay "$T/plugin"
 
 for ref in "$SEED" "$DEV"; do echo "GIT $ref $(git show "$ref:$RELEASE" | sha256sum | cut -d' ' -f1)"; done
 for n in direct pythonpath overlay; do
-  echo "== $n exit=$(cat "$T/$n.exit")"; python3 -I "$T/count.py" "$T/$n.xml"; grep '^LOADED' "$T/$n.log"
+  read -r started finished < "$T/$n.times"
+  echo "== $n exit=$(cat "$T/$n.exit") duration=$(cat "$T/$n.dur")s started=$started finished=$finished"
+  python3 -I "$T/count.py" "$T/$n.xml"
+  grep '^LOADED' "$T/$n.log"
 done
 for f in product_ops/data_platform/{synthetic_source,seed_sample_mongo}.py; do cmp "$T/seed/$f" "$T/overlay/$f"; done
 test "$(cat "$T/direct.exit") $(cat "$T/pythonpath.exit") $(cat "$T/overlay.exit")" = "1 1 0"
 echo "logs: $T"
 ```
 
-實跑結果（2026-12-27 00:58 UTC 完成，整段腳本 exit `0`；`$T` 代表暫存目錄）：
+實跑結果（2026-12-27 01:25:29 UTC 完成，前景依序執行，整段腳本 exit `0`；`$T` 代表暫存目錄）：
 
 ```text
 $T/seed.patch: OK
 GIT 2a4a388bb41fd2c2cdaa8020bb5bb7bcb0addb1b ef4895e73075379b191f22fa66013e62aae13751c3a54b9b87fd49e395dab669
 GIT 0d737a2b7736e4e7506a3420e7e971cdac879d35 f21c6942981fb71fa1c5f439746b0091b5fea3449ccb8521bb621f5917410889
-== direct exit=1
+== direct exit=1 duration=51.08s started=2026-12-27T01:22:48Z finished=2026-12-27T01:23:40Z
 total=29 passed=13 failed=16 error=0 skipped=0
 LOADED $T/seed/product_ops/modeling/release.py ef4895e73075379b191f22fa66013e62aae13751c3a54b9b87fd49e395dab669
-== pythonpath exit=1
+== pythonpath exit=1 duration=35.97s started=2026-12-27T01:23:40Z finished=2026-12-27T01:24:16Z
 total=29 passed=13 failed=16 error=0 skipped=0
 LOADED $T/seed/product_ops/modeling/release.py ef4895e73075379b191f22fa66013e62aae13751c3a54b9b87fd49e395dab669
-== overlay exit=0
+== overlay exit=0 duration=72.34s started=2026-12-27T01:24:16Z finished=2026-12-27T01:25:29Z
 total=29 passed=29 failed=0 error=0 skipped=0
 LOADED $T/overlay/product_ops/modeling/release.py f21c6942981fb71fa1c5f439746b0091b5fea3449ccb8521bb621f5917410889
 logs: $T
@@ -209,7 +221,7 @@ workflow 實際執行時取當下最新的 dev。若 dev 的產品目錄在合�
 - [ ] **Supervisor**：依原生稀疏規則自 `origin/seed-dev-data-backfill`（`2a4a388bb41fd2c2cdaa8020bb5bb7bcb0addb1b`）建立本卡專屬工具工作樹與新分支（例如 `fix/seed-dev-forecast-train-origin-261227`）。禁止共用 `/home/lupin/odayplus` 或訂單工作樹。
 - [ ] **Ops**：核對 `seed-dev-data-backfill.patch` 的 SHA-256（`796a1b9bf81397c201f0c0eff742c35243c22c9cdeb21763e37ad8319178fd0a`），以 `git apply` 套用後只提交兩個檔案（`.github/scripts/seed_dev_forecast_train_driver.py`、`tests/integration/test_seed_dev_forecast_train.py`），非強制推送該新分支（禁止直推 `seed-dev-data-backfill`）。提交前依第 4 節第 3 項重跑，確認 `overlay` 29 項全過；直接在 seed 工作樹跑出 16 項失敗屬預期。覆蓋用的 dev 產品檔不得提交。
 - [ ] **Ops**：參考 [pr-description-seed.md](pr-description-seed.md) 開立 base 為 `seed-dev-data-backfill` 的 PR。該 workflow `on.push.paths` 僅監看 `.github/workflows/seed-dev-forecast-train.yml`，因此合併這兩檔**不會**觸發 `seed-dev-forecast-train.yml`。
-- [ ] **獨立審查**：對 `dev` PR HEAD 與 `seed-dev-data-backfill` PR HEAD **分別**執行同 SHA 獨立審查。`dev` PR #2196 本輪由 Codex 審查（Claude 已接手為負責人，不能再審）；seed PR 由 Supervisor 指派未參與實作者。
+- [ ] **獨立審查**：對 `dev` PR HEAD 與 `seed-dev-data-backfill` PR HEAD **分別**執行同 SHA 獨立審查。`dev` PR #2196 本輪由 Codex 審查（Antigravity4 已接手為負責人；Antigravity2 與 Claude 曾參與實作，均不擔任審查者）；seed PR 由 Supervisor 指派未參與實作者。
 - [ ] **必要 CI**：`dev` PR 以新 HEAD 的 CI 為準。前一版 `53d65d7865` 的 CI run `52028406498`（attempt 1）全部 job 成功，沒有失敗步驟；當時顯示的一項失敗是 commit status `task-review-gate`，內容為 `Review rejected or reopened`，即退修造成，須由新 HEAD 重新審查解除。seed PR 的 base 不在 `ci.yml` 的 `pull_request` 分支（`main`、`dev`）內，不會自動執行 CI，由 Ops 決定並記錄替代的必要檢查。
 - [ ] **合併讀回**：兩個 PR 各自合併後，讀回並記錄實際合併進 `dev` 與 `seed-dev-data-backfill` 的 commit SHA 到 `ODP-PRODUCTION-MODEL-REGISTRY-001`。
 - [ ] **限制重申**：本卡完成文件與離線驗證**不**代表 `seed-dev-data-backfill` 已修好，也**不**授權任何 live inventory、訓練、登錄、部署、promote 或訂單結清／重讀操作；上述實際執行仍需既有治理與真人核准。
