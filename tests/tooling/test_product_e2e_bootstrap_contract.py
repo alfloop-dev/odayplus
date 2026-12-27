@@ -13,15 +13,21 @@ Verifies:
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
+import threading
+import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
 import yaml
 
 from delivery_toolchain.e2e.check_chromium_prerequisites import (
     check_chromium_prerequisites,
     main,
 )
+from tests.support.intake_score_synthetic import _wait_for_browser_or_worker_failure
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BOOTSTRAP_SCRIPT = REPO_ROOT / "delivery_toolchain" / "e2e" / "bootstrap_product_e2e.sh"
@@ -182,5 +188,145 @@ def test_main_fails_when_prerequisites_missing() -> None:
             return_value=(False, "missing libs"),
         ):
             assert main() == 1
+
+
+def test_wait_for_browser_terminates_on_worker_failure() -> None:
+    browser = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        start_new_session=True,
+    )
+    worker_failed = threading.Event()
+    worker_thread = threading.Thread(target=lambda: (time.sleep(0.15), worker_failed.set()), daemon=True)
+    worker_thread.start()
+    try:
+        started = time.monotonic()
+        reason = _wait_for_browser_or_worker_failure(browser, worker_thread, worker_failed, timeout=30, poll_interval=0.05)
+        elapsed = time.monotonic() - started
+        assert reason == "worker_failed"
+        assert browser.poll() is not None
+        assert elapsed < 5.0
+    finally:
+        if browser.poll() is None:
+            browser.kill()
+            browser.wait(timeout=5)
+        worker_thread.join(timeout=5)
+
+
+def test_wait_for_browser_detects_unexpected_worker_exit() -> None:
+    browser = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        start_new_session=True,
+    )
+    worker_failed = threading.Event()
+    recorded: list[tuple[str, str, str]] = []
+    worker_thread = threading.Thread(target=lambda: None, daemon=True)
+    worker_thread.start()
+    worker_thread.join(timeout=5)
+    try:
+        reason = _wait_for_browser_or_worker_failure(
+            browser,
+            worker_thread,
+            worker_failed,
+            timeout=30,
+            on_unexpected_exit=lambda kind, stage, detail: recorded.append((kind, stage, detail)),
+            poll_interval=0.05,
+        )
+        assert reason == "worker_exited_unexpectedly"
+        assert browser.poll() is not None
+        assert len(recorded) == 1
+        assert recorded[0][0] == "worker_exited_unexpectedly"
+        assert recorded[0][1] == "worker_thread"
+    finally:
+        if browser.poll() is None:
+            browser.kill()
+            browser.wait(timeout=5)
+
+
+def test_wait_for_browser_detects_server_exit() -> None:
+    browser = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        start_new_session=True,
+    )
+    dead_server = subprocess.Popen([sys.executable, "-c", "raise SystemExit(7)"])
+    dead_server.wait(timeout=5)
+    worker_failed = threading.Event()
+    stop = threading.Event()
+    worker_thread = threading.Thread(target=stop.wait, daemon=True)
+    worker_thread.start()
+    recorded: list[tuple[str, str, str]] = []
+    try:
+        reason = _wait_for_browser_or_worker_failure(
+            browser,
+            worker_thread,
+            worker_failed,
+            timeout=30,
+            servers=(("api", dead_server),),
+            on_unexpected_exit=lambda kind, stage, detail: recorded.append((kind, stage, detail)),
+            poll_interval=0.05,
+        )
+        assert reason == "server_exited_unexpectedly"
+        assert browser.poll() is not None
+        assert len(recorded) == 1
+        assert recorded[0][0] == "server_exited_unexpectedly"
+        assert recorded[0][1] == "server:api"
+        assert "7" in recorded[0][2]
+    finally:
+        stop.set()
+        worker_thread.join(timeout=5)
+        if browser.poll() is None:
+            browser.kill()
+            browser.wait(timeout=5)
+
+
+def test_wait_for_browser_returns_on_normal_exit_and_enforces_timeout() -> None:
+    ok_browser = subprocess.Popen([sys.executable, "-c", "pass"])
+    worker_failed = threading.Event()
+    stop = threading.Event()
+    worker_thread = threading.Thread(target=stop.wait, daemon=True)
+    worker_thread.start()
+    hanging = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        start_new_session=True,
+    )
+    try:
+        assert _wait_for_browser_or_worker_failure(ok_browser, worker_thread, worker_failed, timeout=30, poll_interval=0.05) == "browser_exited"
+        assert ok_browser.returncode == 0
+        with pytest.raises(subprocess.TimeoutExpired):
+            _wait_for_browser_or_worker_failure(hanging, worker_thread, worker_failed, timeout=0.2, poll_interval=0.05)
+        assert hanging.poll() is not None
+    finally:
+        stop.set()
+        worker_thread.join(timeout=5)
+        if hanging.poll() is None:
+            hanging.kill()
+            hanging.wait(timeout=5)
+
+
+def test_runner_preserves_full_packet_flags_and_wires_diagnostics() -> None:
+    runner_content = RUNNER_SCRIPT.read_text(encoding="utf-8")
+    for flag in ("--workers=1", "--retries=0", "--trace=retain-on-failure", "--project=chromium", "--reporter=json"):
+        assert flag in runner_content, f"Missing required Playwright flag: {flag}"
+    assert "ODP_NATIVE_WORKER_FAILURE_FILE" in runner_content
+    assert 'rm -f "$NATIVE_WORKER_FAILURE_FILE"' in runner_content
+    assert "score-postgres-tail.log" in runner_content
+    spec_lines = [line.strip() for line in runner_content.splitlines() if line.strip().startswith("tests/e2e/") and line.strip().endswith(".spec.ts")]
+    assert len(spec_lines) == 18, f"Expected 18 canonical specs, found {len(spec_lines)}"
+
+
+def test_intake_score_pg_helper_observes_requestfailed_without_retrying() -> None:
+    helper = (REPO_ROOT / "tests" / "e2e" / "_intakeScorePg.ts").read_text(encoding="utf-8")
+    assert "export function observeGet(" in helper
+    assert 'page.on("requestfailed", onRequestFailed)' in helper
+    assert 'page.on("response", onResponse)' in helper
+    assert "issuedAfterReload.has(request)" in helper
+    assert "openPgScenario.inbox" in helper
+    assert "openPgScenario.intake" in helper
+    assert "openNativeIntakeList" in helper
+    assert "submitNativeURL.detail" in helper
+    assert "await observed.response.json()" in helper
+    assert "toContain(scenario.intake_id)" in helper
+    assert "page.waitForResponse" in helper  # still used for POST waits
+    assert "waitForResponse((candidate) => candidate.request().method() === \"GET\"" not in helper
+    assert "waitForResponse((response) => response.request().method() === \"GET\"" not in helper
 
 

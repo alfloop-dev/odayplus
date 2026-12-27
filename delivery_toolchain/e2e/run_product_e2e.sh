@@ -74,6 +74,7 @@ export ODP_SCORE_BROWSER_API_URL="http://127.0.0.1:${ODP_SCORE_BROWSER_API_PORT:
 export ODP_SCORE_BROWSER_WEB_URL="http://127.0.0.1:${ODP_SCORE_BROWSER_WEB_PORT:-38300}"
 export ODP_SCORE_BROWSER_CONTROL_KEY="synthetic-browser-control-20261013-local-only"
 DIAGNOSTICS_DIR="${ODP_E2E_DIAGNOSTICS_DIR:-.odp_data/e2e-diagnostics}"
+NATIVE_WORKER_FAILURE_FILE="${DIAGNOSTICS_DIR}/native-worker-failure.json"
 COMPOSE=(docker compose -p "$PROJECT" -f infra/docker/docker-compose.e2e.yml)
 PLAYWRIGHT_PAYLOAD="$(mktemp "${TMPDIR:-/tmp}/odp-playwright-payload.XXXXXX.json")"
 ODP_E2E_PLAYWRIGHT_EXIT_FILE="$(mktemp "${TMPDIR:-/tmp}/odp-playwright-exit.XXXXXX")"
@@ -98,6 +99,7 @@ capture_diagnostics() {
     mkdir -p "$DIAGNOSTICS_DIR" || true
     "${COMPOSE[@]}" ps >"${DIAGNOSTICS_DIR}/compose-ps.txt" 2>&1 || true
     "${COMPOSE[@]}" logs --no-color --tail=200 >"${DIAGNOSTICS_DIR}/compose-tail.log" 2>&1 || true
+    "${COMPOSE[@]}" logs --no-color --tail=200 score-postgres >"${DIAGNOSTICS_DIR}/score-postgres-tail.log" 2>&1 || true
     DIAGNOSTICS_CAPTURED=1
   fi
 }
@@ -202,12 +204,14 @@ PLAYWRIGHT_STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 # The existing URL_MANUAL fixture owns the native context until this ONE full
 # Playwright phase and its independent SQL verification have both finished.
 # Do not redirect the POC/retained-PG consumers to that native origin.
+rm -f "$NATIVE_WORKER_FAILURE_FILE"
 if ODP_API_BASE_URL="http://127.0.0.1:${API_PORT}" \
   ODP_API_PORT="$API_PORT" \
   OPSBOARD_PORT="$WEB_PORT" \
   ODP_PLAYWRIGHT_REUSE_EXISTING=1 \
   ODP_OPERATOR_PRODUCT_GATE=1 \
   ODP_NATIVE_BROWSER_PRODUCT_PHASE=1 \
+  ODP_NATIVE_WORKER_FAILURE_FILE="$NATIVE_WORKER_FAILURE_FILE" \
   PLAYWRIGHT_JSON_OUTPUT_NAME="$PLAYWRIGHT_PAYLOAD" \
   "${PYTHON_COMMAND[@]}" -m pytest -q \
     tests/integration/test_native_matching_case_command_postgresql.py::test_native_browser_password_session_and_registered_worker_read_real_persisted_result \
@@ -215,6 +219,9 @@ if ODP_API_BASE_URL="http://127.0.0.1:${API_PORT}" \
   native_status=0
 else
   native_status=$?
+fi
+if [[ -s "$NATIVE_WORKER_FAILURE_FILE" ]]; then
+  printf 'Native synthetic worker failure recorded at %s\n' "$NATIVE_WORKER_FAILURE_FILE" >&2
 fi
 # Retain the actual Playwright terminal exit separately from bootstrap/SQL
 # verification. An absent receipt is unknown/failure, never inferred success.

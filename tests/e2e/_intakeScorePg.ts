@@ -1,4 +1,88 @@
-import { expect, request as playwrightRequest, test as playwrightTest, type Page } from "@playwright/test";
+import { expect, request as playwrightRequest, test as playwrightTest, type Page, type Request, type Response } from "@playwright/test";
+
+export type ObservedGet = {
+  response: Response;
+  startedAt: string | null;
+  completedAt: string;
+  elapsedMs: number | null;
+};
+
+/**
+ * Observe a single matching GET request for either its HTTP response or an
+ * early `requestfailed` / `close` termination without hanging for the test
+ * timeout or emitting an unhandled rejection before `wait()` is awaited.
+ */
+export function observeGet(page: Page, predicate: (request: Request) => boolean, label: string) {
+  const started = new WeakMap<Request, { startedAt: string; startedMs: number }>();
+  let settled = false;
+  let outcome: { ok: true; value: ObservedGet } | { ok: false; error: Error } | null = null;
+  let notify: (() => void) | null = null;
+  const finish = (result: { ok: true; value: ObservedGet } | { ok: false; error: Error }) => {
+    if (settled) return;
+    settled = true;
+    outcome = result;
+    cleanup();
+    notify?.();
+  };
+  const onRequest = (request: Request) => {
+    if (request.method() !== "GET" || !predicate(request)) return;
+    started.set(request, { startedAt: new Date().toISOString(), startedMs: performance.now() });
+  };
+  const onResponse = (response: Response) => {
+    const request = response.request();
+    if (request.method() !== "GET" || !predicate(request)) return;
+    const timing = started.get(request);
+    const completedAt = new Date().toISOString();
+    const elapsedMs = timing ? Math.round(performance.now() - timing.startedMs) : null;
+    finish({ ok: true, value: { response, startedAt: timing?.startedAt ?? null, completedAt, elapsedMs } });
+  };
+  const onRequestFailed = (request: Request) => {
+    if (request.method() !== "GET" || !predicate(request)) return;
+    const timing = started.get(request);
+    const failedAt = new Date().toISOString();
+    const elapsedMs = timing ? Math.round(performance.now() - timing.startedMs) : null;
+    const parsed = new URL(request.url());
+    const reason = request.failure()?.errorText ?? "unknown";
+    finish({
+      ok: false,
+      error: new Error(
+        `${label}: GET ${parsed.pathname}${parsed.search} failed before response (${reason}; ` +
+        `startedAt=${timing?.startedAt ?? "unknown"}, failedAt=${failedAt}, elapsedMs=${elapsedMs ?? "unknown"})`,
+      ),
+    });
+  };
+  const onClose = () => {
+    finish({ ok: false, error: new Error(`${label}: page closed before GET response`) });
+  };
+  const cleanup = () => {
+    page.off("request", onRequest);
+    page.off("response", onResponse);
+    page.off("requestfailed", onRequestFailed);
+    page.off("close", onClose);
+  };
+  page.on("request", onRequest);
+  page.on("response", onResponse);
+  page.on("requestfailed", onRequestFailed);
+  page.on("close", onClose);
+  return {
+    async wait(): Promise<ObservedGet> {
+      if (!settled) {
+        await new Promise<void>((resolve) => { notify = resolve; });
+      }
+      const result = outcome;
+      if (result === null) throw new Error(`${label}: GET observer settled without an outcome`);
+      if (result.ok === false) throw result.error;
+      return result.value;
+    },
+    cancel: cleanup,
+  };
+}
+
+function getFailureContext(observed: ObservedGet, label: string) {
+  const parsed = new URL(observed.response.url());
+  return `${label}: GET ${parsed.pathname}${parsed.search} returned ${observed.response.status()} ` +
+    `(startedAt=${observed.startedAt ?? "unknown"}, completedAt=${observed.completedAt}, elapsedMs=${observed.elapsedMs ?? "unknown"})`;
+}
 import { randomUUID } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -47,19 +131,27 @@ export async function loginNativeSession(page: Page, account: { username: string
 }
 
 export async function openNativeIntakeList(page: Page) {
-  const listing = () => page.waitForResponse((candidate) => candidate.request().method() === "GET"
-    && new URL(candidate.url()).pathname === "/api/v1/canonical-intakes");
+  const listing = () => observeGet(page, (request) =>
+    new URL(request.url()).pathname === "/api/v1/canonical-intakes", "openNativeIntakeList");
   const pending = listing();
-  await page.getByRole("button", { name: "選取收件／比對案件", exact: true }).click();
-  let response = await pending;
-  if (response.status() === 409) {
-    // Original visible refresh, not a command retry or suppressed failure.
-    await expect(page.getByTestId("canonical-intake-case-picker").getByRole("alert")).toBeVisible();
-    const reloaded = listing();
-    await page.getByRole("button", { name: "重新讀取", exact: true }).click();
-    response = await reloaded;
+  try {
+    await page.getByRole("button", { name: "選取收件／比對案件", exact: true }).click();
+    let observed = await pending.wait();
+    if (observed.response.status() === 409) {
+      // Original visible refresh, not a command retry or suppressed failure.
+      await expect(page.getByTestId("canonical-intake-case-picker").getByRole("alert")).toBeVisible();
+      const reloaded = listing();
+      try {
+        await page.getByRole("button", { name: "重新讀取", exact: true }).click();
+        observed = await reloaded.wait();
+      } finally {
+        reloaded.cancel();
+      }
+    }
+    expect(observed.response.status(), `${getFailureContext(observed, "openNativeIntakeList")}\n${await observed.response.text()}`).toBe(200);
+  } finally {
+    pending.cancel();
   }
-  expect(response.status(), await response.text()).toBe(200);
 }
 
 /** Both original specs submit the actual form, never the retired HTTP producer. */
@@ -80,45 +172,53 @@ export async function submitNativeURL(page: Page, input: NativeBrowserInput, url
   };
   page.on("request", observe);
   try {
-    const detail = () => page.waitForResponse((candidate) => candidate.request().method() === "GET"
-      && new URL(candidate.url()).pathname.startsWith("/api/v1/canonical-intakes/"));
+    const detail = () => observeGet(page, (request) =>
+      new URL(request.url()).pathname.startsWith("/api/v1/canonical-intakes/"), "submitNativeURL.detail");
     const pendingDetail = detail();
-    const [response] = await Promise.all([
-      page.waitForResponse((candidate) => candidate.request().method() === "POST"
-        && new URL(candidate.url()).pathname === "/api/v1/canonical-intakes"),
-      activation === "enter" ? page.getByTestId("intake-url-input").press("Enter")
-        : page.getByTestId("intake-submit-button").click(),
-    ]);
-    expect(response.status(), await response.text()).toBe(201);
-    const request = response.request(), headers = await request.allHeaders();
-    const body = request.postDataJSON();
-    expect(body).toEqual({ intake_method: "URL", original_url: url, scope: input.fresh_scope, reason });
-    expect(headers["if-actor-match"]).toBe(input.actor_id);
-    expect(headers["if-tenant-match"]).toBe(input.tenant_id);
-    expect(headers["if-match"]).toBeUndefined();
-    expect(headers["idempotency-key"]).toBeTruthy();
-    const receipt = await response.json() as CanonicalIntakeReceipt;
-    expect(receipt).toMatchObject({ intake_method: "URL", processing_state: "SUBMITTED", version: 1 });
-    await expect(page.getByTestId("intake-detail-id")).toHaveText(receipt.intake_id);
-    let detailResponse = await pendingDetail;
-    if (detailResponse.status() === 409 || detailResponse.status() === 503) {
-      await expect(page.getByTestId("canonical-intake-case-picker").getByRole("alert")).toBeVisible();
-      const reloaded = detail();
-      await page.getByTestId("intake-refresh-button").click();
-      detailResponse = await reloaded;
+    try {
+      const [response] = await Promise.all([
+        page.waitForResponse((candidate) => candidate.request().method() === "POST"
+          && new URL(candidate.url()).pathname === "/api/v1/canonical-intakes"),
+        activation === "enter" ? page.getByTestId("intake-url-input").press("Enter")
+          : page.getByTestId("intake-submit-button").click(),
+      ]);
+      expect(response.status(), await response.text()).toBe(201);
+      const request = response.request(), headers = await request.allHeaders();
+      const body = request.postDataJSON();
+      expect(body).toEqual({ intake_method: "URL", original_url: url, scope: input.fresh_scope, reason });
+      expect(headers["if-actor-match"]).toBe(input.actor_id);
+      expect(headers["if-tenant-match"]).toBe(input.tenant_id);
+      expect(headers["if-match"]).toBeUndefined();
+      expect(headers["idempotency-key"]).toBeTruthy();
+      const receipt = await response.json() as CanonicalIntakeReceipt;
+      expect(receipt).toMatchObject({ intake_method: "URL", processing_state: "SUBMITTED", version: 1 });
+      await expect(page.getByTestId("intake-detail-id")).toHaveText(receipt.intake_id);
+      let detailObserved = await pendingDetail.wait();
+      if (detailObserved.response.status() === 409 || detailObserved.response.status() === 503) {
+        await expect(page.getByTestId("canonical-intake-case-picker").getByRole("alert")).toBeVisible();
+        const reloaded = detail();
+        try {
+          await page.getByTestId("intake-refresh-button").click();
+          detailObserved = await reloaded.wait();
+        } finally {
+          reloaded.cancel();
+        }
+      }
+      expect(detailObserved.response.status(), `${getFailureContext(detailObserved, "submitNativeURL.detail")}\n${await detailObserved.response.text()}`).toBe(200);
+      await expect(page.getByTestId("intake-detail-stage")).toHaveText("已送出");
+      const selected = new URL(page.url());
+      expect(selected.pathname).toBe(`/intake/${receipt.intake_id}`);
+      expect(selected.searchParams.get("intakeKind")).toBe("canonical");
+      expect(posts).toEqual(["/api/v1/canonical-intakes"]);
+      const command = { receipt, body, key: headers["idempotency-key"] };
+      // The owning Python harness independently verifies these actual receipts
+      // and one complete SQL graph per accepted key, including replay absence.
+      writeFileSync(join(dirname(process.env.ODP_NATIVE_BROWSER_SCENARIO_FILE!),
+        `native-url-command-${receipt.intake_id}.json`), JSON.stringify(command), { mode: 0o600 });
+      return command;
+    } finally {
+      pendingDetail.cancel();
     }
-    expect(detailResponse.status(), await detailResponse.text()).toBe(200);
-    await expect(page.getByTestId("intake-detail-stage")).toHaveText("已送出");
-    const selected = new URL(page.url());
-    expect(selected.pathname).toBe(`/intake/${receipt.intake_id}`);
-    expect(selected.searchParams.get("intakeKind")).toBe("canonical");
-    expect(posts).toEqual(["/api/v1/canonical-intakes"]);
-    const command = { receipt, body, key: headers["idempotency-key"] };
-    // The owning Python harness independently verifies these actual receipts
-    // and one complete SQL graph per accepted key, including replay absence.
-    writeFileSync(join(dirname(process.env.ODP_NATIVE_BROWSER_SCENARIO_FILE!),
-      `native-url-command-${receipt.intake_id}.json`), JSON.stringify(command), { mode: 0o600 });
-    return command;
   } finally { page.off("request", observe); }
 }
 
@@ -153,13 +253,17 @@ export async function openPgScenario(page: Page, options: {
   if (options.entry === "inbox") {
     // The document navigation is not completion of the async inbox read.
     // Bind the actual populated, all-area server page before layout/axe scans.
-    const listing = page.waitForResponse((response) => response.request().method() === "GET"
-      && new URL(response.url()).pathname === "/api/v1/operator/network-listings/intake"
-      && !new URL(response.url()).searchParams.has("selectedHeatZoneId"));
-    await page.goto(`${PG_WEB}/operator?ws=network&tab=radar&heatZoneId=`);
-    const observed = await listing;
-    expect(observed.status(), await observed.text()).toBe(200);
-    expect((await observed.json()).items.map((item: { id: string }) => item.id)).toContain(scenario.intake_id);
+    const listing = observeGet(page, (request) =>
+      new URL(request.url()).pathname === "/api/v1/operator/network-listings/intake"
+      && !new URL(request.url()).searchParams.has("selectedHeatZoneId"), "openPgScenario.inbox");
+    try {
+      await page.goto(`${PG_WEB}/operator?ws=network&tab=radar&heatZoneId=`);
+      const observed = await listing.wait();
+      expect(observed.response.status(), `${getFailureContext(observed, "openPgScenario.inbox")}\n${await observed.response.text()}`).toBe(200);
+      expect((await observed.response.json()).items.map((item: { id: string }) => item.id)).toContain(scenario.intake_id);
+    } finally {
+      listing.cancel();
+    }
     await expect(page.getByTestId(`intake-inbox-row-${scenario.intake_id}`)).toBeVisible({ timeout: 30_000 });
     return { api, scenario };
   }
@@ -186,13 +290,17 @@ export async function openPgScenario(page: Page, options: {
     // just as the Inbox entry above does, rather than inheriting HZ-01 and
     // racing an omitted-row/direct-GET remount while testing local validation.
     // The separate omission/503 regression still exercises that real reader.
-    const listing = page.waitForResponse((response) => response.request().method() === "GET"
-      && new URL(response.url()).pathname === "/api/v1/operator/network-listings/intake"
-      && !new URL(response.url()).searchParams.has("selectedHeatZoneId"));
-    await page.goto(`${PG_WEB}/intake/${scenario.intake_id}?ws=network&tab=radar&heatZoneId=`);
-    const observed = await listing;
-    expect(observed.status(), await observed.text()).toBe(200);
-    expect((await observed.json()).items.map((item: { id: string }) => item.id)).toContain(scenario.intake_id);
+    const listing = observeGet(page, (request) =>
+      new URL(request.url()).pathname === "/api/v1/operator/network-listings/intake"
+      && !new URL(request.url()).searchParams.has("selectedHeatZoneId"), "openPgScenario.intake");
+    try {
+      await page.goto(`${PG_WEB}/intake/${scenario.intake_id}?ws=network&tab=radar&heatZoneId=`);
+      const observed = await listing.wait();
+      expect(observed.response.status(), `${getFailureContext(observed, "openPgScenario.intake")}\n${await observed.response.text()}`).toBe(200);
+      expect((await observed.response.json()).items.map((item: { id: string }) => item.id)).toContain(scenario.intake_id);
+    } finally {
+      listing.cancel();
+    }
   }
   await expect(page.getByTestId("intake-detail-id")).toHaveText(scenario.intake_id, { timeout: 30_000 });
   const retainedStage = { "assisted-entry-only": "待人工補錄", "possible-match": "待人工覆核", "retrieval-timeout": "處理失敗", "revision": "可決策",
@@ -225,13 +333,14 @@ export async function reloadAndRead(page: Page, paths: readonly string[]) {
   page.on("response", observeResponse);
   page.on("framenavigated", observeCommit);
   page.on("request", observeRequest);
+  const observers = paths.map((path) => observeGet(page, (request) =>
+    issuedAfterReload.has(request) && new URL(request.url()).pathname === path, `reloadAndRead(${path})`));
   try {
-    const reads = Promise.all(paths.map((path) => page.waitForResponse((candidate) =>
-      issuedAfterReload.has(candidate.request()) && candidate.request().method() === "GET"
-        && new URL(candidate.url()).pathname === path)));
+    const reads = Promise.all(observers.map((observer) => observer.wait().then((observed) => observed.response)));
     const [responses] = await Promise.all([reads, page.reload()]);
     return responses;
   } finally {
+    for (const observer of observers) observer.cancel();
     page.off("response", observeResponse);
     page.off("framenavigated", observeCommit);
     page.off("request", observeRequest);
