@@ -12,6 +12,7 @@ import signal
 from copy import deepcopy
 from datetime import UTC, datetime
 from typing import Any, NamedTuple
+from zoneinfo import ZoneInfo
 
 from common import (
     claude_login_launchable,
@@ -880,15 +881,29 @@ def parse_quota_retry_hint(reason: str | None, *, now: datetime | None = None) -
     """Return the next wall-clock time at which a quota error says it will reset.
 
     Both Codex ("try again at 7:00 PM") and Claude ("resets 1pm (Asia/Taipei)")
-    emit reset times. Bare times are interpreted in LOCAL_TZ, while explicit UTC
-    hints are interpreted in UTC. Returns a UTC-aware datetime, or None if no
-    hint is found.
+    emit reset times. A zone named in the message decides how its time is read.
+    Codex names none and prints the local time of the host it ran on, so a bare
+    time is read in this host's timezone. Returns a UTC-aware datetime, or None
+    if no hint is found.
     """
     if not reason:
         return None
-    hint_tz = UTC if re.search(r"\(\s*UTC\s*\)|\bUTC\b", reason, re.IGNORECASE) else LOCAL_TZ
-    base = now.astimezone(hint_tz) if now else datetime.now(hint_tz)
     date_match = _QUOTA_RETRY_AT_DATE_PATTERN.search(reason)
+    match = date_match or _QUOTA_RETRY_AT_PATTERN.search(reason) or _QUOTA_RESETS_AT_PATTERN.search(reason)
+    if not match:
+        return None
+    hint_tz = UTC if re.search(r"\(\s*UTC\s*\)|\bUTC\b", reason, re.IGNORECASE) else None
+    named_zone = re.match(r"\s*\(?\s*([A-Za-z_]+(?:/[\w+-]+)+)", reason[match.end():])
+    if named_zone:
+        try:
+            hint_tz = ZoneInfo(named_zone.group(1))
+        except (KeyError, ValueError, OSError):
+            pass  # Not a timezone, just text with a slash in it.
+    base = now.astimezone(hint_tz) if now else datetime.now(hint_tz)
+    if hint_tz is None:
+        # Naive values are host-local, and convert with the offset in force at
+        # the reset rather than the one in force now.
+        base = base.replace(tzinfo=None)
     if date_match:
         month = _MONTH_NAME_TO_NUMBER.get(date_match.group("month").lower())
         if not month:
@@ -923,9 +938,6 @@ def parse_quota_retry_hint(reason: str | None, *, now: datetime | None = None) -
         except ValueError:
             return None
 
-    match = _QUOTA_RETRY_AT_PATTERN.search(reason) or _QUOTA_RESETS_AT_PATTERN.search(reason)
-    if not match:
-        return None
     hour = int(match.group("hour"))
     minute = int(match.group("minute") or 0)
     meridiem = (match.group("meridiem") or "").replace(".", "").lower()

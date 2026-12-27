@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import uuid
 from copy import deepcopy
@@ -65,6 +66,17 @@ def _git_finds_the_recorded_authors(_config: Any, _task: Any, submission: dict[s
 def _synthetic_heads_have_their_recorded_authors():
     with mock.patch.object(dispatch_policy, "immutable_review_source_authors", _git_finds_the_recorded_authors):
         yield
+
+
+@contextlib.contextmanager
+def _host_timezone(name: str):
+    """Run as if the dispatch host's local timezone were ``name``."""
+    try:
+        with mock.patch.dict(os.environ, {"TZ": name}):
+            time.tzset()
+            yield
+    finally:
+        time.tzset()
 
 
 def tearDownModule() -> None:
@@ -2789,6 +2801,7 @@ class DetectWorkerFailureTests(unittest.TestCase):
     def test_pid_is_alive_treats_reaped_child_as_dead(self, _waitpid: mock.Mock, _kill: mock.Mock) -> None:
         self.assertFalse(supervisor.pid_is_alive(43210))
 
+    @_host_timezone("Asia/Taipei")
     def test_parse_quota_retry_hint_codex_pm(self) -> None:
         from datetime import datetime
 
@@ -2827,6 +2840,7 @@ class DetectWorkerFailureTests(unittest.TestCase):
 
         self.assertEqual(hint, datetime(2026, 5, 8, 20, 40, 0, tzinfo=UTC))
 
+    @_host_timezone("Asia/Taipei")
     def test_parse_quota_retry_hint_codex_full_date(self) -> None:
         from datetime import datetime
 
@@ -2940,6 +2954,7 @@ class DetectWorkerFailureTests(unittest.TestCase):
         settings = supervisor.provider_guardrail_settings({})
         self.assertGreaterEqual(int(settings["provider_unavailable_pause_seconds"]), 60)
 
+    @_host_timezone("Asia/Taipei")
     def test_mark_provider_dispatch_paused_honors_codex_retry_at(self) -> None:
         from datetime import datetime
 
@@ -2975,6 +2990,7 @@ class DetectWorkerFailureTests(unittest.TestCase):
         self.assertGreater(entry["reset_after_seconds"], 900)
         self.assertEqual(entry["reset_after_seconds"], int((11 - 3) * 3600 - 5 * 60))
 
+    @_host_timezone("Asia/Taipei")
     def test_mark_provider_dispatch_paused_honors_codex_full_date_retry_at(self) -> None:
         from datetime import datetime
 
@@ -3009,6 +3025,7 @@ class DetectWorkerFailureTests(unittest.TestCase):
         self.assertEqual(entry["blocked_until"], "2026-05-18T16:40:00Z")
         self.assertEqual(entry["reset_after_seconds"], 196464)
 
+    @_host_timezone("Asia/Taipei")
     def test_mark_provider_dispatch_paused_caps_codex_retry_hint_when_configured(self) -> None:
         from datetime import datetime
 
@@ -25254,6 +25271,13 @@ class PruneOrphanWorktreesTests(unittest.TestCase):
             "resolve_worker_base",
             return_value=(mock.Mock(sha="a" * 40, remote_ref="origin/dev"), None),
         )
+        import worktree_cleanliness
+
+        self._untracked_scan_patcher = mock.patch.object(
+            worktree_cleanliness,
+            "_scan_untracked_worktree",
+            return_value=worktree_cleanliness._UntrackedScan([], []),
+        )
         self._status_patcher = mock.patch.object(
             supervisor,
             "load_status",
@@ -25261,20 +25285,22 @@ class PruneOrphanWorktreesTests(unittest.TestCase):
         )
         self._registry_patcher.start()
         self._base_patcher.start()
+        self._untracked_scan_patcher.start()
         self._status_patcher.start()
         self.addCleanup(self._registry_patcher.stop)
         self.addCleanup(self._base_patcher.stop)
+        self.addCleanup(self._untracked_scan_patcher.stop)
         self.addCleanup(self._status_patcher.stop)
 
     # The shared protected body domain proof that precedes status
     # (worktree_cleanliness.protected_body_checkout_refusal), answered with
-    # metadata of a checkout holding no domain entry: an index, a HEAD tree and
-    # an untracked listing.  Exact commands, run in the worktree, bytes only.
+    # metadata of a checkout holding no domain entry: an index and a HEAD tree.
+    # Untracked traversal is stubbed above because these tests fake Path.exists.
+    # Exact commands, run in the worktree, bytes only.
     _DOMAIN_METADATA = {
         ("git", "ls-files", "-z", "-t", "--stage"): b"",
         ("git", "rev-parse", "--verify", "--quiet", "HEAD^{commit}"): b"a" * 40 + b"\n",
         ("git", "ls-tree", "-r", "-z", "--full-tree", "a" * 40): b"",
-        ("git", "ls-files", "-z", "--others"): b"",
     }
 
     def _stub_subprocess_run(self, results):

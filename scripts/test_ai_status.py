@@ -258,6 +258,18 @@ def clean_delivery_scan(*authors: str):
 READ_SOURCE_AUTHORS_FROM_GIT = dispatch_policy.immutable_review_source_authors
 
 
+def source_binding(root: Path, refusal: str | None = None) -> multi_repo_registry.RepositoryBinding:
+    """The registry's verdict on a synthetic checkout: proven, or refused with no root."""
+    return multi_repo_registry.RepositoryBinding(
+        "pantheon",
+        "alfloop-dev/odayplus",
+        None if refusal else root,
+        "unresolved" if refusal else "registry",
+        refusal,
+        "dev",
+    )
+
+
 def git_finds_the_recorded_authors(_config: Any, _task: Any, submission: dict[str, Any]) -> tuple[Any, None]:
     """Stand-in for the Git reader only, for tests about the workflow's other gates.
 
@@ -3317,7 +3329,7 @@ class SourceAuthorReviewIndependenceTests(unittest.TestCase):
             # The real Git reader, run against this synthetic checkout by the
             # same rule every dispatch path uses.
             mock.patch.object(dispatch_policy, "immutable_review_source_authors", READ_SOURCE_AUTHORS_FROM_GIT),
-            mock.patch.object(dispatch_policy, "repository_local_path", return_value=self.repo),
+            mock.patch.object(dispatch_policy, "resolve_task_repository", return_value=source_binding(self.repo)),
             mock.patch.object(ai_status, "status_runtime_config", return_value={}),
             mock.patch.object(ai_status, "task_repository_id", return_value="pantheon"),
             mock.patch.object(ai_status, "repository_local_path", return_value=self.repo),
@@ -3359,6 +3371,27 @@ class SourceAuthorReviewIndependenceTests(unittest.TestCase):
         self.assertEqual(submission["source_authors"], ["Codex"])
         self.assertEqual(submission["source_head"], self.head)
         self.assertEqual(submission["source_base"], self.git("rev-parse", "dev"))
+
+    def test_a_checkout_the_registry_refused_yields_no_authors_to_submit_or_approve(self) -> None:
+        """Real authors sit in that checkout, so only the registry's refusal can stop the reading."""
+        refusal = f"registration_unproven: {self.repo}: unreadable_metadata: config"
+        refused = mock.patch.object(dispatch_policy, "resolve_task_repository", return_value=source_binding(self.repo, refusal))
+        pattern = r"no verified checkout to read the submitted range's authorship from: registration_unproven"
+        real_patches = self.repo_patches
+
+        def patches(**kwargs: Any) -> list[Any]:
+            return [*real_patches(**kwargs), refused]
+
+        with mock.patch.object(self, "repo_patches", patches):
+            self.assert_refused_without_mutation(
+                "Claude", ai_status.command_submit_review, [self.TASK_ID, "4242", "Ready for review"], pattern
+            )
+        self.submit()
+        self.task["reviewer"] = "Codex2"
+        with mock.patch.object(self, "repo_patches", patches):
+            self.assert_refused_without_mutation("Codex2", ai_status.command_approve, [self.TASK_ID, "LGTM"], pattern)
+        self.run_as("Codex2", ai_status.command_approve, [self.TASK_ID, "Independent review passed"])
+        self.assertEqual(self.task["status"], "review_approved")
 
     def test_same_source_reviewer_is_refused_and_an_independent_one_approves(self) -> None:
         self.submit()
@@ -9362,6 +9395,65 @@ class TaskEventPersistenceTests(unittest.TestCase):
     def task(self, state: dict[str, Any] | None = None) -> dict[str, Any]:
         return ai_status.get_task(state if state is not None else ai_status.load_state(), self.TASK_ID)
 
+    def test_invalidation_retains_evidence_through_notes_rotation_and_reverification(self) -> None:
+        initial = self.task(self.run_command("Pi", "note", self.TASK_ID, "keep the first note"))
+        notes = initial["note_history"]
+        state = self.run_command("Pi", "verify_automated", self.TASK_ID, "tier1", "first.json", "first")
+        old = self.task(state)
+        evidence = old["automated_verification"]
+        state = self.run_command("Codex", "invalidate_verification", self.TASK_ID, "wrong", "release")
+        task = self.task(state)
+        self.assertNotIn("automated_verification", task)
+        self.assertFalse(ai_status.task_has_valid_automated_verification(task))
+        self.assertEqual(task["acceptance_tier"], "tier1")
+        self.assertEqual(task["next"], old["next"])
+        self.assertEqual(task["note_history"], notes)
+        event = task["last_task_event"]
+        self.assertEqual(event["type"], "automated_verification_invalidated")
+        self.assertEqual(event["message"], "wrong release")
+        self.assertEqual(event["agent"], "Codex")
+        self.assertEqual(event["task_id"], self.TASK_ID)
+        self.assertEqual(event["event_schema_version"], 1)
+        self.assertEqual(event["event_version"], old["task_event_version"] + 1)
+        self.assertEqual(task["task_event_version"], event["event_version"])
+        self.assertEqual(event["invalidated_verification"], evidence)
+        self.assertEqual(task["verification_invalidation_history"], [event])
+        self.assertEqual(ai_status.load_logs()[-1], event)
+        with self.assertRaisesRegex(SystemExit, "No automated verification"):
+            self.run_command("Pi", "invalidate_verification", self.TASK_ID, "repeat")
+        self.assertEqual(self.task(), task)
+
+        with (
+            mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 1),
+            mock.patch.object(ai_status, "LOG_ROTATE_KEEP_LINES", 0),
+        ):
+            self.run_command("Codex", "note", self.TASK_ID, "retain context")
+            state = self.run_command("Pi", "verify_automated", self.TASK_ID, "tier0", "second.json", "second")
+            self.assertTrue(ai_status.task_has_valid_automated_verification(self.task(state)))
+            state = self.run_command("Pi", "invalidate_verification", self.TASK_ID, "wrong second build")
+        task = self.task(state)
+        history = task["verification_invalidation_history"]
+        self.assertEqual(history[0], event)
+        self.assertEqual(history[1], task["last_task_event"])
+        self.assertNotEqual(history[1]["event_id"], event["event_id"])
+        self.assertEqual(history[1]["event_version"], event["event_version"] + 3)
+        self.assertEqual(history[1]["invalidated_verification"]["evidence_ref"], "second.json")
+        self.assertEqual(task["note_history"][0], notes[0])
+        self.assertNotIn("verification_invalidation_history", ai_status.get_task(state, self.OTHER_ID))
+
+    def test_assign_cannot_inject_verification_or_replace_invalidation_evidence(self) -> None:
+        old = self.task()
+        for field, value in (
+            ("automated_verification", {"tier": "tier1", "status": "passed"}),
+            ("verification_invalidation_history", []),
+        ):
+            with self.subTest(field=field), mock.patch.dict(
+                os.environ, {"TASK_METADATA_JSON": json.dumps({field: value})}
+            ):
+                with self.assertRaisesRegex(SystemExit, "review provenance"):
+                    self.run_command("Pi", "assign", self.TASK_ID, "Pi", "Codex")
+                self.assertEqual(self.task(), old)
+
     def test_note_survives_progress_same_second_other_task_and_native_rotation(self) -> None:
         state = self.run_command("Codex", "note", self.TASK_ID, "Waiting for a decision")
         original = self.task(state)["note_history"][0]
@@ -11453,36 +11545,46 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
             self.assertEqual(sentinel.read_text(encoding="utf-8"), "preserve-me\n")
 
     def test_missing_or_mismatched_checkout_origin_keeps_the_handoff(self) -> None:
-        """A checkout missing `origin` or pointing to another repo (even with `/`) cannot settle."""
+        """A checkout missing `origin` or pointing to another repo (even with `/`) cannot settle.
+
+        The registry reads the repository each origin leads to, so it refuses
+        this checkout for the PR's repository when that is another one; an
+        origin that only shares its name is refused by the GitHub check after.
+        """
         cases = (
-            ("missing_origin", None, "has no origin remote"),
+            ("missing_origin", None, None, "has no origin remote"),
             (
                 "foreign_origin_trailing_slash",
                 "https://github.com/alfloop-dev/oday-data-platform/",
                 "alfloop-dev/oday-data-platform",
+                "repository_checkout_mismatch",
             ),
             (
                 "foreign_origin_git_trailing_slash",
                 "https://github.com/other-org/other-repo.git/",
                 "other-org/other-repo",
+                "repository_checkout_mismatch",
             ),
             (
                 "foreign_ssh_trailing_slash",
                 "git@github.com:other-org/other-repo/",
                 "other-org/other-repo",
+                "repository_checkout_mismatch",
             ),
             (
                 "non_github_https_origin",
                 "https://gitlab.example.com/alfloop-dev/odayplus/",
+                "alfloop-dev/odayplus",
                 "does not identify GitHub repository",
             ),
             (
                 "local_path_origin",
                 "file:///tmp/alfloop-dev/odayplus",
+                "alfloop-dev/odayplus",
                 "does not identify GitHub repository",
             ),
         )
-        for name, remote_url, expected_reason in cases:
+        for name, remote_url, registry_slug, expected_reason in cases:
             with self.subTest(case=name):
                 self.fresh()
                 sent = self.left_behind()
@@ -11494,8 +11596,7 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
                         cwd=self.source_repo,
                         check=True,
                     )
-                if remote_url is None or remote_url.endswith("/"):
-                    self.assertIsNone(multi_repo_registry.checkout_origin_slug(self.source_repo))
+                self.assertEqual(multi_repo_registry.checkout_origin_slug(self.source_repo), registry_slug)
                 self.assertTrue(
                     multi_repo_registry.resolve_task_repository(
                         ai_status.status_runtime_config(), self.task()
@@ -11886,9 +11987,15 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
                 "repository_checkout_mismatch",
             ),
             (
-                "foreign_github_with_userinfo_phase2",
+                "foreign_github_with_userinfo_trailing_slash",
                 f"https://x-access-token:{secret_marker}@github.com/other-org/other-repo.git/",
-                "other-org/other-repo",
+                "repository_checkout_mismatch",
+            ),
+            (
+                # The registry decodes the name as Git does; the later GitHub check does not.
+                "encoded_github_with_userinfo_phase2",
+                f"https://x-access-token:{secret_marker}@github.com/alfloop%2Ddev/odayplus.git",
+                "origin remote",
             ),
             (
                 "non_github_with_userinfo",
@@ -11903,7 +12010,7 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
             (
                 "relative_local_with_marker",
                 f"local-origin-{secret_marker}",
-                "does not identify GitHub repository",
+                "repository_checkout_mismatch",
             ),
         )
         for name, remote_url, expected_reason in cases:
@@ -14938,6 +15045,7 @@ class ActorCommandMutationGuardTests(unittest.TestCase):
         "start": [TASK_ID, "starting"],
         "progress": [TASK_ID, "still going"],
         "note": [TASK_ID, "a note"],
+        "invalidate_verification": [TASK_ID, "evidence refers to an older release"],
         "verify_automated": [TASK_ID, "tier1", "receipts/visual.json", "automated verification passed"],
         "reopen": [TASK_ID, "reopening"],
         "re_review": [TASK_ID, "re-reviewing"],
@@ -18482,11 +18590,18 @@ class RecordedBranchDeliveryCheckoutTests(unittest.TestCase):
 
         mock_result_explicit = mock.Mock(returncode=0, stdout=f"{self.APPROVED_HEAD}\trefs/heads/{self.EXPLICIT_BRANCH}\n")
         mock_result_legacy = mock.Mock(returncode=0, stdout=f"{self.APPROVED_HEAD}\trefs/heads/{self.LEGACY_HYPHEN_BRANCH}\n")
+        real_run = subprocess.run
+
+        def only_origin(remote: mock.Mock) -> Any:
+            """Answer for origin alone; the registry's own local Git questions stay real."""
+            return lambda argv, *args, **kwargs: (
+                remote if list(argv[:2]) == ["git", "ls-remote"] else real_run
+            )(argv, *args, **kwargs)
 
         with (
             mock.patch.object(ai_status, "load_state", return_value=state_with_explicit),
             mock.patch.object(ai_status, "status_runtime_config", return_value={}),
-            mock.patch("subprocess.run", return_value=mock_result_explicit) as mock_run,
+            mock.patch("subprocess.run", only_origin(mock_run := mock.Mock(return_value=mock_result_explicit))),
         ):
             ai_status.clear_ai_status_caches()
             sha = ai_status.resolve_task_sha(self.TASK_ID, force_refresh=True)
@@ -18503,7 +18618,7 @@ class RecordedBranchDeliveryCheckoutTests(unittest.TestCase):
         with (
             mock.patch.object(ai_status, "load_state", return_value=state_without_branch),
             mock.patch.object(ai_status, "status_runtime_config", return_value={}),
-            mock.patch("subprocess.run", return_value=mock_result_legacy) as mock_run,
+            mock.patch("subprocess.run", only_origin(mock_run := mock.Mock(return_value=mock_result_legacy))),
         ):
             ai_status.clear_ai_status_caches()
             sha = ai_status.resolve_task_sha(self.TASK_ID, force_refresh=True)
@@ -20033,6 +20148,132 @@ class TieredAutomatedVerificationTests(unittest.TestCase):
             "verified_by": "Antigravity2",
             "verified_at": "2026-12-20T14:00:00Z",
         }
+
+    def test_invalidation_only_withdraws_evidence_and_preserves_blocks_and_tier(self) -> None:
+        for tier in ("tier0", "tier1"):
+            with self.subTest(tier=tier), (
+                mock.patch.dict(os.environ, {"AI_NAME": "Claude"})
+            ), mock.patch.object(ai_status, "append_log") as log:
+                task = {
+                    "id": "ODP-WITHDRAW-001", "owner": "Claude", "reviewer": "Codex",
+                    "status": "blocked", "waiting_for": "Human/Ops", "next": "keep this instruction",
+                    "gate_status": "pending_human_review", "acceptance_tier": tier,
+                    "automated_verification": self._passed_record(tier),
+                    "note_history": [{"message": "historical note"}], "review_reopen_history": [{"round": 2}],
+                    "production_gate": True,
+                }
+                state = {"tasks": [task], "blockers": [{"status": "open", "task_id": task["id"]}], "handoffs": []}
+                before = copy.deepcopy(state)
+                ai_status.command_invalidate_verification(state, [task["id"], "tier0 passed", "is obsolete"])
+                log.assert_called_once_with(task["last_task_event"])
+                expected = before["tasks"][0]
+                evidence = expected.pop("automated_verification")
+                self.assertEqual(task["last_task_event"]["invalidated_verification"], evidence)
+                for field in ("last_update", "last_task_event", "task_event_version", "verification_invalidation_history"):
+                    self.assertIn(field, task)
+                    task.pop(field)
+                self.assertEqual(state, before)
+
+    def test_invalidate_reinstates_human_gate_and_retains_approved_head_as_history(self) -> None:
+        head = "a" * 40
+        task = {
+            "id": "ODP-SOFT-001", "status": "review_approved", "owner": "Claude", "reviewer": "Codex",
+            "gate_status": "pending_human_visual_signoff", "approved_head": head,
+        }
+        state = {"tasks": [task], "blockers": [], "handoffs": []}
+        with (
+            mock.patch.dict(os.environ, {"AI_NAME": "Claude"}),
+            mock.patch.object(ai_status, "append_log"),
+            mock.patch.object(ai_status, "resolve_task_sha", return_value=head),
+            mock.patch.object(ai_status, "task_repository_slug_safe", return_value="example/repo"),
+        ):
+            before_payload = ai_status.task_review_status_payload(task, "review_approved", state=state)
+            self.assertIsNotNone(before_payload)
+            self.assertEqual((before_payload["sha"], before_payload["state"]), (head, "pending"))
+
+            ai_status.command_verify_automated(state, [task["id"], "tier1", "test.json", "done"])
+            self.assertIsNone(ai_status.task_review_gate_obligation_hold_reason(task, state=state))
+            verified_payload = ai_status.task_review_status_payload(task, "review_approved", state=state)
+            self.assertIsNotNone(verified_payload)
+            self.assertEqual((verified_payload["sha"], verified_payload["state"]), (head, "success"))
+
+            old = copy.deepcopy(state)
+            ai_status.command_invalidate_verification(state, [task["id"], "stale build"])
+            self.assertEqual(task["gate_status"], "pending_human_verification")
+            self.assertEqual(task["approved_head"], head)
+            self.assertIn("pending_human", ai_status.task_review_gate_obligation_hold_reason(task, state=state))
+            invalidated_payload = ai_status.task_review_status_payload(task, "review_approved", state=state)
+            self.assertIsNotNone(invalidated_payload)
+            self.assertEqual((invalidated_payload["sha"], invalidated_payload["state"]), (head, "pending"))
+
+            with mock.patch.object(ai_status, "emit_task_review_status_check") as emit:
+                ai_status.emit_status_checks_for_changed_tasks(old, state, "invalidate_verification", [task["id"]])
+                emit.assert_called_once_with(task, "review_approved")
+            ai_status.command_verify_automated(state, [task["id"], "tier0", "fresh.json", "fresh"])
+            self.assertTrue(ai_status.task_has_valid_automated_verification(task))
+            self.assertEqual(task["gate_status"], "automated_verified_tier0")
+
+    def test_invalidate_f11_shaped_blocked_record_without_prior_event_version(self) -> None:
+        evidence = self._passed_record("tier1")
+        task = {
+            "id": "ODP-F11-SHAPE-001",
+            "status": "blocked",
+            "waiting_for": "Human/Ops",
+            "gate_status": None,
+            "acceptance_tier": "tier1",
+            "owner": "Claude2",
+            "reviewer": "Claude",
+            "automated_verification": copy.deepcopy(evidence),
+        }
+        state = {"tasks": [task], "blockers": [], "handoffs": []}
+        with mock.patch.dict(os.environ, {"AI_NAME": "Claude"}), mock.patch.object(ai_status, "append_log") as log:
+            ai_status.command_invalidate_verification(state, [task["id"], "withdrawing obsolete tier1 receipt"])
+        self.assertNotIn("automated_verification", task)
+        self.assertEqual(task["status"], "blocked")
+        self.assertEqual(task["waiting_for"], "Human/Ops")
+        self.assertIsNone(task["gate_status"])
+        self.assertEqual(task["acceptance_tier"], "tier1")
+        self.assertEqual(task["task_event_version"], 1)
+        history = task["verification_invalidation_history"]
+        self.assertEqual(len(history), 1)
+        event = history[0]
+        self.assertEqual(event["event_version"], 1)
+        self.assertEqual(event["agent"], "Claude")
+        self.assertIsNone(event["prior_gate_status"])
+        self.assertEqual(event["invalidated_verification"], evidence)
+        self.assertEqual(task["last_task_event"], event)
+        log.assert_called_once_with(event)
+
+    def test_invalidation_rejections_preserve_version_record_history_and_log(self) -> None:
+        key = "ODP-WITHDRAW-002"
+        for actor, args, fields in (
+            ("Claude", [], {}),
+            ("Claude", ["", "reason"], {}),
+            ("Claude", [key], {}),
+            ("Claude", [key, "   ", ""], {}),
+            ("Claude", ["ODP-MISSING", "reason"], {}),
+            ("", [key, "reason"], {}),
+            ("Human/Ops", [key, "reason"], {"owner": "Human/Ops"}),
+            ("Orchestrator", [key, "reason"], {"reviewer": "Orchestrator"}),
+            ("Antigravity2", [key, "reason"], {}),
+            ("Claude", [key, "reason"], {"automated_verification": None}),
+            ("Claude", [key, "reason"], {"automated_verification": "bad"}),
+            ("Claude", [key, "reason"], {"verification_invalidation_history": {}}),
+            ("Claude", [key, "reason"], {"task_event_version": True}),
+        ):
+            task = {
+                "id": key, "owner": "Claude", "reviewer": "Codex", "status": "in_progress",
+                "automated_verification": self._passed_record(), **fields,
+            }
+            state = {"tasks": [task], "blockers": [], "handoffs": []}
+            before = copy.deepcopy(state)
+            with self.subTest(actor=actor, args=args, fields=fields), (
+                mock.patch.dict(os.environ, {"AI_NAME": actor})
+            ), mock.patch.object(ai_status, "append_log") as log:
+                with self.assertRaises(SystemExit):
+                    ai_status.command_invalidate_verification(state, args)
+                self.assertEqual(state, before)
+                log.assert_not_called()
 
     def test_tier0_and_tier1_with_valid_automated_verification_clear_soft_human_gates(self) -> None:
         for tier in ("tier0", "tier1"):

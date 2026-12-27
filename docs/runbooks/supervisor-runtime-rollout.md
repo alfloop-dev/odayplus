@@ -199,6 +199,35 @@ systemctl --user cat pantheon-supervisor-watchdog.service pantheon-supervisor-wa
   `previous supervisor NOT verified`、`rollback NOT done`、`NOT confirmed stopped` 都要人工確認
   實際執行的版本。前一版若早於選版綁定，它的啟動無法事先綁定，只能事後停止。
 
+**等待首輪完成。** 只有新 supervisor 真正跑完一輪、而且沒有錯誤，換版才算成功。程序活著、
+已送出心跳或首輪正在執行，都不算成功。啟動新版與回復前一版用同一套規則：
+
+| 從開始等待起算 | 狀況 | 結果 |
+|---|---|---|
+| 任何時候 | 首輪完成，且 PID、singleton lock、SHA、設定與心跳都相符 | 成功（`supervisor_proven`） |
+| 未滿 300 秒 | 首輪尚未完成，或上述任一項尚未相符 | 繼續等 |
+| 滿 300 秒 | 只差首輪沒跑完，而且看得到進展 | 繼續等，最多到 840 秒 |
+| 滿 300 秒 | 其他任何不符：錯版、錯設定、lock 遺失、心跳過期、首輪出錯、還沒開始首輪、狀態檔讀不到、出現第二個 supervisor | 讀到一次就失敗，不等它恢復 |
+| 滿 300 秒 | 原本等待的 PID 已結束，不論有沒有新的 PID、新的 PID 是否已完成首輪（`supervisor <PID> exited`） | 失敗 |
+| 滿 300 秒 | 只差首輪沒跑完，但沒有進展（`its first loop shows no progress`） | 失敗 |
+| 滿 300 秒 | 只差首輪沒跑完，但讀不到進展（`the progress of its first loop cannot be read`） | 失敗 |
+| 滿 840 秒 | 仍未完成（`after 840s`） | 失敗 |
+
+- 「進展」是指這個 PID 執行的外部命令（git、gh 等）有新的結束並被它回收，由核心的程序紀錄
+  判定，其他程序無法代為增加。最近一次進展必須在 240 秒內；單一外部命令的上限在現行設定是
+  180 秒。卡在 lock、等不到回應的命令或空轉都不算進展；首輪開始前（`lifecycle=starting`）結束的
+  命令也不算。進展只要有一次讀不到，先前看到的就作廢，要重新看到才算。它只能說明首輪還在
+  往下走，不能證明首輪會成功，所以仍有 840 秒的上限。
+- 840 秒低於 watchdog 預設的心跳期限 900 秒，因為一輪只在開始時更新心跳。若把
+  `watchdog.heartbeat_stale_seconds` 設得更短，會先以 `stale_heartbeat` 失敗。
+- supervisor 剛要啟動一個命令的瞬間，那個程序看起來會像第二個 supervisor。rollout 會再看一次：
+  它若是該 PID 的直接子程序、已換成自己的程式或已經結束，就不當成第二個 supervisor，其他各項
+  仍照常檢查。但要等到只看得到該 PID 一個，才算成功。
+- supervisor 在 300 秒前結束、由排程重新啟動時，沿用新的 PID，但不重新起算時間，進展也要從
+  新的 PID 重新看到。滿 300 秒後才換 PID 一律視為失敗，原本的啟動與排程的啟動各計入一次重啟額度。
+- 失敗後照下方規則回復前一版，前一版的首輪也可能等到 840 秒。所以一次換版最久可能要等
+  約 30 分鐘，期間不要中斷 rollout，也不要另開一次。失去選版時不等期限，立即放棄。
+
 **選版被別人改掉時。** rollout 比對的是 symlink 本身，不只是它指向的目錄，所以別人重新選回
 同一個目錄也算新的選版。rollout 發現後會放棄（`supervisor rollout abandoned`），保留對方的
 選版，不啟動前一版，並嘗試停止它自己引入、但已不再被選中的版本。每次停止都是先列出程序、
