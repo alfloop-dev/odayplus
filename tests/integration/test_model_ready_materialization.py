@@ -1222,7 +1222,15 @@ def test_postgresql_quality_projection_preserves_unknown_through_loader_and_snap
                     assert {getattr(record, field) for record in measured_snapshot.records} == {measured}
 
 
-def _install_inventory_relation(client: _PsycopgClient, spec: Any, *, sleep_seconds: float) -> None:
+def _install_inventory_relation(
+    client: _PsycopgClient,
+    spec: Any,
+    *,
+    sleep_seconds: float,
+    installer_sha256: str | None = "a" * 64,
+    quality: str = "NULL",
+    empty: bool = False,
+) -> None:
     """One labeled row behind a view that takes ``sleep_seconds`` to read."""
     values = {
         "view_name": f"'{spec.relation.split('.')[1]}'::text",
@@ -1231,6 +1239,8 @@ def _install_inventory_relation(client: _PsycopgClient, spec: Any, *, sleep_seco
         "source_snapshot_ids": "ARRAY['snapshot-1']::text[]",
         spec.temporal_column: "DATE '2026-01-01'",
         spec.label_column: "100::double precision",
+        "data_quality_score": f"{quality}::double precision",
+        "confidence": f"{quality}::double precision",
     }
     columns = ", ".join(
         f"{values.get(name, 'NULL::text')} AS {name}" for name in spec.required_columns
@@ -1242,11 +1252,11 @@ def _install_inventory_relation(client: _PsycopgClient, spec: Any, *, sleep_seco
         "blocked_reason text, installer_sha256 text); "
         "TRUNCATE model_ready.view_contracts; "
         f"CREATE OR REPLACE VIEW {spec.relation} AS SELECT {columns} "
-        f"FROM (SELECT pg_sleep({sleep_seconds}) OFFSET 0) AS slow"
+        f"FROM (SELECT pg_sleep({sleep_seconds}) OFFSET 0) AS slow" + (" WHERE FALSE" if empty else "")
     )
     client.execute(
         "INSERT INTO model_ready.view_contracts VALUES (?, ?, 'ACTIVE', TRUE, NULL, ?)",
-        (spec.relation, spec.expected_view_version, "a" * 64),
+        (spec.relation, spec.expected_view_version, installer_sha256),
     )
 
 
@@ -1332,8 +1342,171 @@ def test_postgresql_engine_inventory_is_bounded_and_returns_a_clean_pooled_conne
         with pytest.raises(ModelReadyDataError, match="MODEL_READY_INVENTORY_TIMEOUT"):
             PostgresModelReadySource(engine, inventory_timeout_ms=200).inventory(spec)
         assert _statement_timeout(engine) == "0"
+        # The same pooled connection then serves a complete inventory.
+        with intake_blank_db.connect() as connection:
+            _install_inventory_relation(
+                _PsycopgClient(connection), spec, sleep_seconds=0, installer_sha256="1" * 64
+            )
+        inventory = PostgresModelReadySource(engine, inventory_timeout_ms=10_000).inventory(spec)
+        assert (inventory.installer_sha256, inventory.total_row_count) == ("1" * 64, 1)
+        assert _statement_timeout(engine) == "0"
     finally:
         pool.close()
+
+
+# Every count that only the statistics statement can observe. None means it did not run.
+_MEASURED_COUNTS = (
+    "total_row_count",
+    "ineligible_row_count",
+    "unknown_eligibility_row_count",
+    "eligible_unlabeled_row_count",
+    "quality_measured_row_count",
+)
+
+
+@pytest.mark.requires_live_env
+@pytest.mark.parametrize("model_key", ("forecastops", "avm", "sitescore", "heatzone"))
+def test_postgresql_inventory_keeps_installer_digest_and_count_state(
+    intake_blank_db, model_key: str
+) -> None:
+    """A serialized inventory says what was installed and whether rows were counted."""
+    spec = MODEL_SPECS[model_key]
+    bounds = DataBounds(_utc_at(date(2026, 1, 1)), _utc_at(date(2026, 2, 1)), 10)
+    first, second = "1" * 64, "2" * 64
+    contracts = "model_ready.view_contracts"
+    with intake_blank_db.connect() as connection:
+        client = _PsycopgClient(connection)
+        source = PostgresModelReadySource(client)
+
+        def read() -> dict[str, Any]:
+            # Reading back needs no write privilege anywhere on its path.
+            with connection.transaction():
+                connection.execute("SET TRANSACTION READ ONLY")
+                return json.loads(json.dumps(source.inventory(spec).to_dict()))
+
+        def refused(change: str, reason: str, *, digest: str | None, version: str | None) -> None:
+            _install_inventory_relation(client, spec, sleep_seconds=0, installer_sha256=first)
+            with connection.transaction(force_rollback=True):
+                client.execute(change)
+                item = read()
+                assert item["blocked_reason"] == reason
+                assert item["installer_sha256"] == digest
+                assert item["contract_version"] == version
+                assert {item[name] for name in _MEASURED_COUNTS} == {None}
+                assert item["temporal_min"] is item["temporal_max"] is None
+                assert item["ready"] is False
+                with pytest.raises(ModelReadyDataError, match=reason):
+                    source.load(spec, bounds)
+
+        # Two lawful installations differ in their digest and in nothing else.
+        observed = []
+        for digest in (first, second):
+            _install_inventory_relation(
+                client, spec, sleep_seconds=0, installer_sha256=digest, quality="0.5"
+            )
+            observed.append(read())
+            assert len(source.load(spec, bounds).rows) == 1
+        assert [item.pop("installer_sha256") for item in observed] == [first, second]
+        assert observed[0] == observed[1]
+        with_row = observed[0]
+        assert with_row["contract_version"] == spec.expected_view_version
+        assert with_row["ready"] is True and with_row["blocked_reason"] is None
+        assert [with_row[name] for name in _MEASURED_COUNTS] == [1, 0, 0, 0, 1]
+        assert with_row["temporal_min"] == with_row["temporal_max"] == "2026-01-01"
+
+        # Counted and unmeasured is not the same as never counted.
+        _install_inventory_relation(client, spec, sleep_seconds=0, installer_sha256=first)
+        unmeasured = read()
+        assert unmeasured["blocked_reason"] == "MODEL_READY_QUALITY_UNMEASURED"
+        assert unmeasured["installer_sha256"] == first
+        assert [unmeasured[name] for name in _MEASURED_COUNTS] == [1, 0, 0, 0, 0]
+
+        # Counted and empty: real zeros, no period, still tied to its installation.
+        client.execute(f"DROP VIEW {spec.relation}")
+        _install_inventory_relation(
+            client, spec, sleep_seconds=0, installer_sha256=second, empty=True
+        )
+        empty = read()
+        assert empty["installer_sha256"] == second
+        assert empty["blocked_reason"] is None and empty["ready"] is False
+        assert [empty[name] for name in _MEASURED_COUNTS] == [0, 0, 0, 0, 0]
+        assert empty["temporal_min"] is empty["temporal_max"] is None
+        with pytest.raises(ModelReadyDataError, match="missing eligible labeled rows"):
+            source.load(spec, bounds)
+
+        # Never counted: every refusal keeps what the registry did state.
+        version = spec.expected_view_version
+        for change, reason, digest, stated in (
+            (f"DROP TABLE {contracts}", "MODEL_READY_CONTRACT_REGISTRY_MISSING", None, None),
+            (f"DELETE FROM {contracts}", "MODEL_READY_CONTRACT_NOT_REGISTERED", None, None),
+            (f"UPDATE {contracts} SET view_version = 'other'",
+             "MODEL_READY_CONTRACT_VERSION_MISMATCH", first, "other"),
+            (f"UPDATE {contracts} SET view_version = 'other', installer_sha256 = 'not-a-digest'",
+             "MODEL_READY_CONTRACT_VERSION_MISMATCH", None, "other"),
+            (f"UPDATE {contracts} SET installer_sha256 = NULL",
+             "MODEL_READY_CONTRACT_INSTALLER_SHA_MISSING", None, version),
+            (f"UPDATE {contracts} SET installer_sha256 = repeat('A', 64)",
+             "MODEL_READY_CONTRACT_INSTALLER_SHA_MISSING", None, version),
+            (f"UPDATE {contracts} SET training_enabled = FALSE, blocked_reason = 'TEST_DISABLED'",
+             "TEST_DISABLED", first, version),
+            (f"UPDATE {contracts} SET contract_state = 'BLOCKED'",
+             "MODEL_READY_CONTRACT_BLOCKED", first, version),
+            (f"DROP VIEW {spec.relation}", "MODEL_READY_RELATION_MISSING", first, version),
+            (f"ALTER VIEW {spec.relation} RENAME COLUMN {spec.label_column} TO renamed_label",
+             "MODEL_READY_COLUMNS_MISSING", first, version),
+        ):
+            refused(change, reason, digest=digest, version=stated)
+
+
+@pytest.mark.requires_live_env
+def test_postgresql_inventory_refuses_counts_from_another_installation(intake_blank_db) -> None:
+    """The reported digest must belong to the view body that produced the counts."""
+    spec = MODEL_SPECS["forecastops"]
+    contracts = "model_ready.view_contracts"
+    with intake_blank_db.connect() as connection, intake_blank_db.connect() as other:
+        client = _PsycopgClient(connection)
+        installer = _PsycopgClient(other)
+        _install_inventory_relation(client, spec, sleep_seconds=0, installer_sha256="1" * 64)
+        client.execute("SET statement_timeout = '45s'")
+        installer.execute("SET lock_timeout = '200ms'")
+        query_one = client.query_one
+        around_stats: dict[str, Any] = {"before": lambda: None, "after": lambda: None}
+
+        def interleaved(sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None:
+            if spec.relation not in sql:
+                return query_one(sql, params)
+            around_stats["before"]()
+            row = query_one(sql, params)
+            around_stats["after"]()
+            return row
+
+        client.query_one = interleaved  # type: ignore[method-assign]
+        source = PostgresModelReadySource(client)
+
+        for change in (
+            f"UPDATE {contracts} SET installer_sha256 = repeat('2', 64)",
+            f"UPDATE {contracts} SET training_enabled = FALSE, blocked_reason = 'TEST_DISABLED'",
+            f"DELETE FROM {contracts}",
+        ):
+            _install_inventory_relation(installer, spec, sleep_seconds=0, installer_sha256="1" * 64)
+            around_stats["before"] = lambda change=change: installer.execute(change)
+            with pytest.raises(ModelReadyDataError, match="MODEL_READY_CONTRACT_CHANGED"):
+                source.inventory(spec)
+            assert _statement_timeout(client) == "45s"
+
+        # Once counted, the view cannot be replaced until the contract is reread.
+        _install_inventory_relation(installer, spec, sleep_seconds=0, installer_sha256="1" * 64)
+        refusals: list[str] = []
+
+        def replace_view() -> None:
+            with pytest.raises(Exception, match="lock timeout") as failure:
+                _install_inventory_relation(installer, spec, sleep_seconds=0)
+            refusals.append(failure.value.sqlstate)
+
+        around_stats.update(before=lambda: None, after=replace_view)
+        inventory = source.inventory(spec)
+        assert refusals == ["55P03"]
+        assert (inventory.installer_sha256, inventory.total_row_count) == ("1" * 64, 1)
 
 
 @pytest.mark.parametrize("limit", (0, -1))

@@ -63,6 +63,9 @@ class ModelReadyInventory:
     # Labeled eligible rows whose data_quality_score and confidence were both
     # measured (a measured 0 counts). Snapshot admission refuses every other row.
     quality_measured_row_count: int | None = None
+    # The registry's own digest of the installed view SQL, kept on every refusal
+    # that read one. None means no well-formed digest was read, never "unchanged".
+    installer_sha256: str | None = None
 
     @property
     def loadable(self) -> bool:
@@ -105,6 +108,7 @@ class ModelReadyInventory:
             "unknown_eligibility_row_count": self.unknown_eligibility_row_count,
             "eligible_unlabeled_row_count": self.eligible_unlabeled_row_count,
             "quality_measured_row_count": self.quality_measured_row_count,
+            "installer_sha256": self.installer_sha256,
             "ready": self.ready,
         }
 
@@ -178,12 +182,7 @@ class PostgresModelReadySource:
                 registry_exists=False,
                 reason="MODEL_READY_CONTRACT_REGISTRY_MISSING",
             )
-        contract = self.client.query_one(
-            "SELECT view_version, contract_state, training_enabled, blocked_reason, "
-            "installer_sha256 "
-            "FROM model_ready.view_contracts WHERE relation_name = ?",
-            (spec.relation,),
-        )
+        contract = self._read_contract(spec)
         if contract is None:
             return _blocked_inventory(
                 spec,
@@ -191,15 +190,16 @@ class PostgresModelReadySource:
                 reason="MODEL_READY_CONTRACT_NOT_REGISTERED",
             )
         contract_version = str(contract.get("view_version") or "")
+        installer_sha256 = _installer_digest(contract)
         if contract_version != spec.expected_view_version:
             return _blocked_inventory(
                 spec,
                 registry_exists=True,
                 contract_version=contract_version,
+                installer_sha256=installer_sha256,
                 reason="MODEL_READY_CONTRACT_VERSION_MISMATCH",
             )
-        installer_sha256 = str(contract.get("installer_sha256") or "")
-        if re.fullmatch(r"[0-9a-f]{64}", installer_sha256) is None:
+        if installer_sha256 is None:
             return _blocked_inventory(
                 spec,
                 registry_exists=True,
@@ -216,6 +216,7 @@ class PostgresModelReadySource:
                 spec,
                 registry_exists=True,
                 contract_version=contract_version,
+                installer_sha256=installer_sha256,
                 reason=str(contract.get("blocked_reason") or "MODEL_READY_CONTRACT_BLOCKED"),
             )
         exists = self.client.query_one(
@@ -238,6 +239,7 @@ class PostgresModelReadySource:
                 labeled_row_count=0,
                 temporal_min=None,
                 temporal_max=None,
+                installer_sha256=installer_sha256,
             )
         column_rows = self.client.query(
             "SELECT column_name FROM information_schema.columns "
@@ -261,6 +263,7 @@ class PostgresModelReadySource:
                 labeled_row_count=0,
                 temporal_min=None,
                 temporal_max=None,
+                installer_sha256=installer_sha256,
             )
         tenant_projection = (
             "tenant_id"
@@ -270,6 +273,7 @@ class PostgresModelReadySource:
         stats = (
             self._query_inventory_stats(
                 spec,
+                contract,
                 f"WITH scoped AS MATERIALIZED ("
                 f"SELECT {spec.temporal_column} AS observed_at, {tenant_projection}, "
                 f"entity_id, source_snapshot_ids, is_training_eligible, "
@@ -344,15 +348,28 @@ class PostgresModelReadySource:
                 int(stats["eligible_unlabeled_count"]) if "eligible_unlabeled_count" in stats else None
             ),
             quality_measured_row_count=quality_measured_count,
+            installer_sha256=installer_sha256,
+        )
+
+    def _read_contract(self, spec: ModelSpec) -> dict[str, Any] | None:
+        return self.client.query_one(
+            "SELECT view_version, contract_state, training_enabled, blocked_reason, "
+            "installer_sha256 "
+            "FROM model_ready.view_contracts WHERE relation_name = ?",
+            (spec.relation,),
         )
 
     def _query_inventory_stats(
         self,
         spec: ModelSpec,
+        contract: Mapping[str, Any],
         sql: str,
         params: tuple[Any, ...],
     ) -> dict[str, Any] | None:
         """Run the statistics statement under a transaction-local time limit.
+
+        The counts are returned only if ``contract`` still describes the view
+        that produced them.
 
         Every PostgreSQL client is transactional; only in-memory stand-ins, which
         have no server-side statement to cancel, take the direct path.
@@ -375,6 +392,14 @@ class PostgresModelReadySource:
                 # This may be nested in a caller's transaction, where a local
                 # setting would outlive this block. Failures roll it back.
                 self._set_statement_timeout(previous)
+                # The statistics statement locked the view against replacement
+                # until this transaction ends, so an unchanged contract here is
+                # the one whose view was counted.
+                if self._read_contract(spec) != contract:
+                    raise ModelReadyDataError(
+                        f"{spec.key}: MODEL_READY_CONTRACT_CHANGED; {spec.relation} was "
+                        "reinstalled or disabled during its inventory and no counts are known"
+                    )
                 return stats
         except Exception as exc:
             if getattr(exc, "sqlstate", None) != _QUERY_CANCELED:
@@ -687,6 +712,7 @@ def _blocked_inventory(
     registry_exists: bool,
     reason: str,
     contract_version: str | None = None,
+    installer_sha256: str | None = None,
 ) -> ModelReadyInventory:
     return ModelReadyInventory(
         model_key=spec.key,
@@ -702,7 +728,13 @@ def _blocked_inventory(
         labeled_row_count=0,
         temporal_min=None,
         temporal_max=None,
+        installer_sha256=installer_sha256,
     )
+
+
+def _installer_digest(contract: Mapping[str, Any]) -> str | None:
+    digest = str(contract.get("installer_sha256") or "")
+    return digest if re.fullmatch(r"[0-9a-f]{64}", digest) else None
 
 
 def _relation_parts(value: str) -> tuple[str, str]:
