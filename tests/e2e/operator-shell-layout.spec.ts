@@ -1598,6 +1598,8 @@ async function expectGanttContrastAndAriaStructure(page: Page, testInfo: TestInf
     ],
   });
 
+  const activeToggleBackground = "rgb(37, 99, 235)";
+  const stylesheetPattern = /\/_next\/static\/css\/.+\.css(\?.*)?$/;
   const rebalancePattern = /\/api\/v1\/operator\/network-rebalance(\/.*)?(\?.*)?$/;
   await page.route(rebalancePattern, async (route) => {
     const request = route.request();
@@ -1755,8 +1757,25 @@ async function expectGanttContrastAndAriaStructure(page: Page, testInfo: TestInf
     // downloads the lazy panel chunk and its stylesheet again.
     await page.setViewportSize({ width: 390, height: 844 });
     for (const entry of ["390px initial entry", "390px re-entry"]) {
+      if (entry === "390px re-entry") {
+        // The lazy stylesheet can land after the buttons mount; transitions then
+        // start from the browser's own button colours. Make that order certain:
+        // release the stylesheet only once an unstyled frame has been recorded.
+        await page.route(stylesheetPattern, async (route) => {
+          const response = await route.fetch();
+          const body = await response.text();
+          if (body.includes("viewToggleButton")) {
+            await page.waitForFunction(() =>
+              ((window as WindowWithGanttToggleWatch).__ganttToggleWatch?.frameRuns.length ?? 0) > 0,
+            undefined, { timeout: 30_000 });
+          }
+          await route.fulfill({ response, body });
+        });
+      }
       await page.goto("/operator?ws=network&tab=rebalance");
       await expect(page.getByTestId("netplan-gantt-chart")).toBeVisible({ timeout: 30_000 });
+      await expect(page.getByTestId("view-toggle-gantt"), `${entry}: stylesheet applied`)
+        .toHaveCSS("background-color", activeToggleBackground, { timeout: 30_000 });
       expect(await page.evaluate(() => document.documentElement.scrollWidth), entry).toBeLessThanOrEqual(390);
       await expectGanttChartAxeClean(page, `${entry}: axe`);
       // Read after axe, so a stylesheet that lands during the audit is seen too.
@@ -1765,6 +1784,9 @@ async function expectGanttContrastAndAriaStructure(page: Page, testInfo: TestInf
         toggleFrames.push(...await switchGanttViewBothWays(page, 390));
         await page.goto("/operator?ws=network&tab=composition");
         await expect(page.getByTestId("heatzone-merge-split-panel")).toBeVisible({ timeout: 30_000 });
+      } else {
+        expect(toggleFrames.at(-1)!.frameRuns[0].gantt.background, `${entry}: mounted before its stylesheet`)
+          .not.toBe(activeToggleBackground);
       }
     }
 
@@ -1784,6 +1806,7 @@ async function expectGanttContrastAndAriaStructure(page: Page, testInfo: TestInf
       contentType: "application/json",
     });
   } finally {
+    await page.unroute(stylesheetPattern);
     await page.unroute(rebalancePattern);
     await page.setViewportSize({ width: 1440, height: 900 });
   }
