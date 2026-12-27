@@ -17,8 +17,9 @@ What this script does:
   2. If trigger conditions are met (>= MIN_FILES pending OR oldest file
      >= MIN_AGE_SECONDS old), commits in a worktree already leased by the
      supervisor's Worker Manager, then opens a PR with task_finalize.sh.
-  3. Skips if an OPS-ARCHIVE-AUTO-COMMIT-* PR is already open (avoid
-     duplicate PRs while one is mid-merge).
+  3. Skips if a PR from a task/OPS-ARCHIVE-AUTO-COMMIT-<timestamp> branch is
+     already open (avoid duplicate PRs while one is mid-merge), and stops
+     without writing when the open PRs cannot be read.
   4. Holds .orchestrator/auto_commit_archive.lock during execution;
      stale lock (>1h) is broken automatically.
 
@@ -31,12 +32,14 @@ Invocation:
 Exit codes:
   0  success or nothing to do
   1  precondition / lock failure (also non-fatal for callers)
-  2  hard error during PR flow (lock released; caller should retry later)
+  2  hard error during PR flow, or the open PRs could not be read (lock
+     released; caller should retry later)
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import subprocess
@@ -56,6 +59,11 @@ def _root() -> Path:
 ROOT = _root()
 LOCK_FILE = ROOT / ".orchestrator" / "auto_commit_archive.lock"
 TASK_ID_PREFIX = "OPS-ARCHIVE-AUTO-COMMIT"
+TASK_ID_TIME_FORMAT = "%Y%m%dT%H%M%SZ"
+# gh pages through the open PRs itself up to this many. A full result may be
+# cut short, so it can prove an archive PR exists but never that none does.
+OPEN_PR_LIMIT = 1000
+OPEN_PR_QUERY_TIMEOUT_SECONDS = 30
 MIN_FILES = 5
 MIN_AGE_SECONDS = 4 * 3600
 STALE_LOCK_SECONDS = 3600
@@ -65,8 +73,16 @@ def iso_now() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _run(cmd: list[str], *, cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, cwd=str(cwd) if cwd else None, capture_output=True, text=True, check=check)
+class OpenPrLookupError(RuntimeError):
+    """The open PRs could not be read, so neither answer is known."""
+
+
+def _run(
+    cmd: list[str], *, cwd: Path | None = None, check: bool = True, timeout: float | None = None
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd, cwd=str(cwd) if cwd else None, capture_output=True, text=True, check=check, timeout=timeout
+    )
 
 
 def detect_pending() -> dict[str, object]:
@@ -115,20 +131,63 @@ def should_trigger(pending: dict[str, object]) -> tuple[bool, str]:
     return False, f"only {total} pending file(s), oldest {age/3600:.1f}h old"
 
 
+def _is_archive_branch(branch: str) -> bool:
+    """True only for the exact branch the supervisor leases for an archive run."""
+    prefix = f"task/{TASK_ID_PREFIX}-"
+    if not branch.startswith(prefix):
+        return False
+    stamp = branch[len(prefix):]
+    try:
+        # The round trip refuses the shortened spellings strptime accepts.
+        return datetime.strptime(stamp, TASK_ID_TIME_FORMAT).strftime(TASK_ID_TIME_FORMAT) == stamp
+    except ValueError:
+        return False
+
+
 def open_pr_exists() -> bool:
-    """True if any OPS-ARCHIVE-AUTO-COMMIT-* PR is currently open."""
+    """True if a supervisor archive branch has an open PR, False if none does.
+
+    Branch names are compared directly because a GitHub search also matches PR
+    titles and bodies. Raises OpenPrLookupError when the answer is unknown, so
+    no caller can mistake a failed query for "no archive PR".
+    """
     try:
         proc = _run(
-            ["gh", "pr", "list", "--state", "open", "--search", TASK_ID_PREFIX, "--json", "number,headRefName"],
+            ["gh", "pr", "list", "--state", "open", "--limit", str(OPEN_PR_LIMIT),
+             "--json", "number,headRefName,isCrossRepository"],
             cwd=ROOT,
             check=False,
+            timeout=OPEN_PR_QUERY_TIMEOUT_SECONDS,
         )
-    except FileNotFoundError:
-        return False
+    except subprocess.TimeoutExpired as exc:
+        raise OpenPrLookupError(f"gh pr list timed out after {OPEN_PR_QUERY_TIMEOUT_SECONDS}s") from exc
+    except (OSError, UnicodeError) as exc:
+        raise OpenPrLookupError(f"gh pr list could not run: {type(exc).__name__}: {exc}") from exc
     if proc.returncode != 0:
-        return False
-    out = (proc.stdout or "").strip()
-    return out not in {"", "[]"}
+        detail = " ".join((proc.stderr or "").split())[:200]
+        raise OpenPrLookupError(f"gh pr list exited {proc.returncode}: {detail or 'no error output'}")
+    try:
+        rows = json.loads(proc.stdout or "")
+    except ValueError as exc:
+        raise OpenPrLookupError("gh pr list returned no readable JSON") from exc
+    if not isinstance(rows, list):
+        raise OpenPrLookupError("gh pr list did not return a list")
+    branches: list[str] = []
+    for row in rows:
+        branch = row.get("headRefName") if isinstance(row, dict) else None
+        if not isinstance(branch, str) or not branch.strip():
+            raise OpenPrLookupError("gh pr list returned a PR without a branch name")
+        # A fork may reuse any branch name; the supervisor never publishes from one.
+        from_fork = row.get("isCrossRepository")
+        if not isinstance(from_fork, bool):
+            raise OpenPrLookupError("gh pr list returned a PR without a readable isCrossRepository flag")
+        if not from_fork:
+            branches.append(branch)
+    if any(_is_archive_branch(branch) for branch in branches):
+        return True
+    if len(rows) >= OPEN_PR_LIMIT:
+        raise OpenPrLookupError(f"gh pr list reached its limit of {OPEN_PR_LIMIT} PRs without an archive PR")
+    return False
 
 
 def acquire_lock() -> bool:
@@ -204,9 +263,6 @@ def run_backfill_pr(
     dry_run: bool = False,
 ) -> tuple[bool, str]:
     """Open the per-task PR. Returns (success, message)."""
-    if open_pr_exists():
-        return True, "skip: existing OPS-ARCHIVE-AUTO-COMMIT-* PR is open"
-
     files: list[str] = []
     files.extend(str(b) for b in pending["briefs"])  # type: ignore[arg-type]
     files.extend(str(a) for a in pending["archives"])  # type: ignore[arg-type]
@@ -214,11 +270,19 @@ def run_backfill_pr(
         files.append("ai-task-archive/index.json")
     if not files:
         return True, "skip: no files to commit"
+    if not dry_run and (not task_id or not workspace_path):
+        return False, "mutating archive runs require a supervisor-leased --workspace and --task-id"
 
+    # The supervisor asked before leasing; ask again here because an archive PR
+    # may have been opened since, and nothing below may run on an unknown answer.
+    try:
+        exists = open_pr_exists()
+    except OpenPrLookupError as exc:
+        return False, f"open archive PR unknown, nothing written: {exc}"
+    if exists:
+        return True, "skip: existing OPS-ARCHIVE-AUTO-COMMIT-* PR is open"
     if dry_run:
         return True, f"dry-run: would open {task_id or TASK_ID_PREFIX + '-DRY-RUN'} with {len(files)} files"
-    if not task_id or not workspace_path:
-        return False, "mutating archive runs require a supervisor-leased --workspace and --task-id"
     worktree_path = workspace_path.resolve()
     msg_path = Path(f"/tmp/{task_id}-msg.txt")
     index_file = Path(f"/tmp/git-index-task-{task_id}")
