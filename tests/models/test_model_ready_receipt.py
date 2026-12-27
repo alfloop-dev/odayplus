@@ -24,7 +24,11 @@ from delivery_toolchain.e2e.live_business_journeys import (
     parse_scope,
 )
 from models.model_ready.contracts import MODEL_SPECS, DataBounds, ModelTrainingConfigurationError
-from models.model_ready.storage import GcsArtifactStore, PostgresModelReadySource
+from models.model_ready.storage import (
+    GcsArtifactStore,
+    ModelReadyDataError,
+    PostgresModelReadySource,
+)
 from models.shared_ml import (
     ModelAlias,
     model_ready_receipt,
@@ -36,6 +40,8 @@ from models.shared_ml.model_ready_receipt import (
     load_model_ready_receipt,
 )
 from modules.learninghub import LearningHubError, LearningHubService, ReleaseType
+from modules.opsboard.application.network_review_submission import NetworkReviewSubmissionOwner
+from modules.opsboard.application.network_reviews import NetworkReviewRoleError
 from modules.opsboard.audit.application.evidence_general_factory import (
     GeneralSiteScoreExportFactory,
 )
@@ -47,7 +53,7 @@ from modules.opsboard.audit.application.sitescore_evidence import SiteScoreEvide
 from product_ops.modeling.model_ready_receipt import build_receipt, write_receipt
 from product_ops.modeling.release import BoundedModelTrainingRelease
 from product_ops.modeling.storage import ModelReadyInventory
-from shared.auth import DataClassification, Principal, Role, Scope
+from shared.auth import Action, DataClassification, Principal, Role, Scope, rbac_allows
 from shared.governance import default_model_performance_drift_policy
 from tests.integration._model_publish_flag_fixture import enable_model_publish
 from tests.integration._operation_flag_fixtures import SITE_GO_FLAG, enable_operation_flag
@@ -152,11 +158,16 @@ def _sitescore_source(count: int, **overrides) -> _InventorySource:
     )
 
 
-def _simulated_receipt(count: int = 200, source=None) -> dict:
+def _simulated_receipt(
+    count: int = 200,
+    source=None,
+    *,
+    observed_at: datetime = datetime(2026, 1, 1, tzinfo=UTC),
+) -> dict:
     return build_receipt(
         source or _sitescore_source(count),
         inventory_version="SIMULATED-sitescore-activation-boundary",
-        observed_at=datetime(2026, 1, 1, tzinfo=UTC),
+        observed_at=observed_at,
     )
 
 
@@ -333,29 +344,123 @@ class _SharedSiteScoreSource:
         return self._sitescore_source.load(spec, bounds)
 
 
+class _TemporalSiteScoreQueryClient:
+    """In-memory stand-in enforcing maturity cutoff and half-open SQL bounds."""
+
+    def __init__(
+        self,
+        *,
+        columns: tuple[str, ...],
+        rows: list[dict[str, object]],
+        observed_at: datetime,
+        contract_version: str = SITESCORE.expected_view_version,
+        installer_sha256: str = "b" * 64,
+    ) -> None:
+        self.columns = columns
+        self.rows = rows
+        self.observed_at = observed_at
+        self.contract_version = contract_version
+        self.installer_sha256 = installer_sha256
+
+    @staticmethod
+    def _opened_utc(value: object) -> datetime:
+        if isinstance(value, datetime):
+            return value
+        return datetime(value.year, value.month, value.day, tzinfo=UTC)
+
+    def _is_eligible(self, row: dict[str, object]) -> bool:
+        return (
+            row.get("view_name") == "candidate_site_view"
+            and row.get("view_version") == self.contract_version
+            and row.get("is_training_eligible") is True
+            and row["label_maturity_time"] <= self.observed_at
+        )
+
+    def query_one(self, sql: str, params: tuple[object, ...] = ()) -> dict[str, object] | None:
+        if "to_regclass" in sql:
+            return {"relation": params[0]}
+        if "FROM model_ready.view_contracts" in sql:
+            return {
+                "view_version": self.contract_version,
+                "contract_state": "ACTIVE",
+                "training_enabled": True,
+                "blocked_reason": None,
+                "installer_sha256": self.installer_sha256,
+            }
+        eligible_rows = [r for r in self.rows if self._is_eligible(r)]
+        labeled_rows = [
+            r for r in eligible_rows if r.get("realized_90d_net_revenue") is not None
+        ]
+        quality_rows = [
+            r
+            for r in labeled_rows
+            if r.get("data_quality_score") is not None and r.get("confidence") is not None
+        ]
+        temporal_min = (
+            min(r["opened_on"] for r in labeled_rows).isoformat() if labeled_rows else None
+        )
+        temporal_max = (
+            max(r["opened_on"] for r in labeled_rows).isoformat() if labeled_rows else None
+        )
+        return {
+            "total_count": len(self.rows),
+            "eligible_count": len(eligible_rows),
+            "ineligible_count": len(self.rows) - len(eligible_rows),
+            "labeled_count": len(labeled_rows),
+            "quality_measured_count": len(quality_rows),
+            "temporal_min": temporal_min,
+            "temporal_max": temporal_max,
+        }
+
+    def query(self, sql: str, params: tuple[object, ...] = ()) -> list[dict[str, object]]:
+        if "information_schema.columns" in sql:
+            return [{"column_name": name} for name in self.columns]
+        bounds_start, bounds_end, limit = params
+        matched = [
+            r
+            for r in self.rows
+            if self._is_eligible(r)
+            and r.get("realized_90d_net_revenue") is not None
+            and bounds_start <= self._opened_utc(r["opened_on"]) < bounds_end
+        ]
+        matched.sort(key=lambda r: (r["opened_on"], str(r["entity_id"])))
+        return matched[: int(limit)]
+
+
 def test_complete_simulated_release_evidence_leaves_sitescore_disabled(
     tmp_path, monkeypatch
 ) -> None:
     """One synthetic SiteScore dataset flows through receipt, train, and promote.
 
-    Verified here: model-release approval binding, validation/backtest/artifact
-    checks, SHADOW promotion, and governed-disabled isolation.
+    Verified here: coherent observed_at/maturity cutoff, half-open SQL bounds vs
+    closed data extrema, model-release approval binding, validation/backtest/
+    artifact checks, SHADOW promotion, and governed-disabled isolation.
     NOT verified here (pre-release gaps): named independent label-authority
     approval (promote does not check it yet; tracked in
     ODP-SITESCORE-LABEL-PROMOTION-GATE-261227) and an executable rollback for
     the first FULL release (self-referencing sim-1 is an isolated fixture
     workaround only and does not populate PREVIOUS_PRODUCTION).
     """
-    start = datetime(2026, 1, 1, tzinfo=UTC)
-    bounds = DataBounds(start, datetime(2026, 9, 1, tzinfo=UTC), 1000)
-    rows = _simulated_sitescore_rows(200)
-    client = FakeQueryClient(
+    rows = _simulated_sitescore_rows(205)
+    observed_at = datetime(2026, 10, 17, tzinfo=UTC)
+    prior_day_source = PostgresModelReadySource(
+        _TemporalSiteScoreQueryClient(
+            columns=SITESCORE.required_columns,
+            rows=rows,
+            observed_at=datetime(2026, 10, 16, tzinfo=UTC),
+        )
+    )
+    prior_inv = _release(_SharedSiteScoreSource(prior_day_source)).inventory(SITESCORE)
+    assert (prior_inv["eligible_row_count"], prior_inv["labeled_row_count"]) == (199, 199)
+    assert prior_inv["trainable"] is False
+
+    client = _TemporalSiteScoreQueryClient(
         columns=SITESCORE.required_columns,
         rows=rows,
-        contract_version=SITESCORE.expected_view_version,
+        observed_at=observed_at,
     )
     shared_source = _SharedSiteScoreSource(PostgresModelReadySource(client))
-    receipt = _simulated_receipt(source=shared_source)
+    receipt = _simulated_receipt(source=shared_source, observed_at=observed_at)
     transport = FakeGcsTransport()
     service = LearningHubService()
     enable_model_publish(service, tenant_id="SIMULATED-tenant")
@@ -368,11 +473,38 @@ def test_complete_simulated_release_evidence_leaves_sitescore_disabled(
         decision_policy=default_model_performance_drift_policy(),
     )
     inv = release.inventory(SITESCORE)
+    assert receipt["observed_at"] == "2026-10-17T00:00:00Z"
     assert inv["trainable"] is True
+    assert inv["eligible_row_count"] == 200
+    assert inv["labeled_row_count"] == 200
+    assert inv["ineligible_row_count"] == 5
+    assert (inv["temporal_min"], inv["temporal_max"]) == ("2026-01-01", "2026-07-19")
     assert receipt["capabilities"]["sitescore"]["view_version"] == inv["contract_version"] == SITESCORE.expected_view_version
     assert receipt["capabilities"]["sitescore"]["eligible_count"] == inv["eligible_row_count"] == 200
     assert receipt["capabilities"]["sitescore"]["observed_count"] == inv["labeled_row_count"] == 200
 
+    # SQL filters opened_on < bounds.end, so [temporal_min, temporal_max) drops the last day.
+    underbound = DataBounds(datetime(2026, 1, 1, tzinfo=UTC), datetime(2026, 7, 19, tzinfo=UTC), 1000)
+    assert len(shared_source.load(SITESCORE, underbound).rows) == 199
+    with pytest.raises(ModelReadyDataError, match="199 clean rows are below minimum 200"):
+        release.train(
+            spec=SITESCORE,
+            version="sim-underbound",
+            bounds=underbound,
+            data_origin="simulated",
+        )
+    tighter_start = DataBounds(
+        datetime(2026, 1, 2, tzinfo=UTC), datetime(2026, 7, 20, tzinfo=UTC), 1000
+    )
+    assert len(shared_source.load(SITESCORE, tighter_start).rows) == 199
+    wider_end = DataBounds(datetime(2026, 1, 1, tzinfo=UTC), observed_at, 1000)
+    wider_loaded = shared_source.load(SITESCORE, wider_end)
+    assert len(wider_loaded.rows) == 200
+    assert {str(r["entity_id"]) for r in wider_loaded.rows} == {
+        f"sim-site-{i:04d}" for i in range(200)
+    }
+
+    bounds = DataBounds(datetime(2026, 1, 1, tzinfo=UTC), datetime(2026, 7, 20, tzinfo=UTC), 1000)
     name, repository = SITESCORE.model_name, service.repository
     for version in ("sim-1", "sim-2"):
         trained = release.train(
@@ -389,6 +521,21 @@ def test_complete_simulated_release_evidence_leaves_sitescore_disabled(
         assert mv.monitoring_config["data_origin"] == "SIMULATED"
         snap = repository.get_dataset_snapshot(trained.dataset_snapshot_id)
         assert len(snap.records) == 200
+        assert {rec.entity_id for rec in snap.records} == {
+            f"sim-site-{i:04d}:{(datetime(2026, 1, 1, tzinfo=UTC) + timedelta(days=i)).isoformat()}"
+            for i in range(200)
+        }
+        assert min(rec.prediction_origin_time for rec in snap.records) == datetime(
+            2026, 1, 1, tzinfo=UTC
+        )
+        assert max(rec.prediction_origin_time for rec in snap.records) == datetime(
+            2026, 7, 19, tzinfo=UTC
+        )
+        assert max(rec.label_maturity_time for rec in snap.records) == observed_at
+        assert snap.time_range == (
+            datetime(2025, 12, 31, tzinfo=UTC),
+            datetime(2026, 7, 19, tzinfo=UTC),
+        )
         assert snap.view_versions == {"candidate_site_view": "candidate-site-view-v2"}
         assert all(
             rec.view_name == "candidate_site_view"
@@ -415,6 +562,7 @@ def test_complete_simulated_release_evidence_leaves_sitescore_disabled(
                 **{
                     "approval_id": approval_id,
                     "model_version": version,
+                    "approved_at": "2026-10-17T00:00:00Z",
                     **changes,
                 }
             ),
@@ -560,6 +708,30 @@ def test_receipt_and_inventory_cannot_tell_view_installations_apart() -> None:
         assert digest not in json.dumps([item, capability])
         outputs.append((item, capability))
     assert outputs[0] == outputs[1]
+
+
+def test_query_sha256_binds_query_bounds_only_not_mutable_view_content() -> None:
+    """Matching source version and bounds cannot prove identical row contents."""
+    observed_at = datetime(2026, 10, 17, tzinfo=UTC)
+    bounds = DataBounds(datetime(2026, 1, 1, tzinfo=UTC), datetime(2026, 7, 20, tzinfo=UTC), 1000)
+    rows_a = _simulated_sitescore_rows(200)
+    rows_b = copy.deepcopy(rows_a)
+    rows_b[0]["realized_90d_net_revenue"] = float(rows_b[0]["realized_90d_net_revenue"]) + 1.0
+
+    source_a = PostgresModelReadySource(
+        _TemporalSiteScoreQueryClient(
+            columns=SITESCORE.required_columns, rows=rows_a, observed_at=observed_at
+        )
+    )
+    source_b = PostgresModelReadySource(
+        _TemporalSiteScoreQueryClient(
+            columns=SITESCORE.required_columns, rows=rows_b, observed_at=observed_at
+        )
+    )
+    loaded_a = source_a.load(SITESCORE, bounds)
+    loaded_b = source_b.load(SITESCORE, bounds)
+    assert loaded_a.query_sha256 == loaded_b.query_sha256
+    assert loaded_a.rows != loaded_b.rows
 
 
 def _simulated_governance_scope() -> dict:
@@ -1169,6 +1341,23 @@ def test_network_ui_bound_decision_context_and_preconditions(tmp_path) -> None:
             resp = client.post(f"{NETWORK_REVIEWS_API}/{review_id}/decision", headers=no_if_match, json=base_body)
             assert resp.status_code == 428 and resp.json()["detail"] == "DECISION_PRECONDITIONS_REQUIRED"
 
+            # Whitespace-only header calibration (network_reviews.py:171-178)
+            for ws_header, ws_status, ws_detail in (
+                ("Idempotency-Key", 428, "DECISION_PRECONDITIONS_REQUIRED"),
+                ("If-Match", 409, "DECISION_VERSION_CONFLICT"),
+                ("If-Actor-Match", 409, "ACTOR_CONTEXT_CONFLICT"),
+            ):
+                ws_headers = {**dec_headers, ws_header: "   "}
+                if ws_header != "Idempotency-Key":
+                    ws_headers["Idempotency-Key"] = f"idem-ui-ws-{ws_header}"
+                ws_resp = client.post(
+                    f"{NETWORK_REVIEWS_API}/{review_id}/decision",
+                    headers=ws_headers,
+                    json=base_body,
+                )
+                assert ws_resp.status_code == ws_status, (ws_header, ws_resp.text)
+                assert ws_resp.json()["detail"] == ws_detail
+
             # Action-conditional policy errors -> 422 before write
             for bad_overrides in (
                 {"reason": "too short"},
@@ -1221,6 +1410,130 @@ def test_network_ui_bound_decision_context_and_preconditions(tmp_path) -> None:
             assert native_read.status_code == 200, native_read.text
             assert native_read.json()["decision_status"] == "REJECTED"
             assert native_read.json()["version"] == 3
+    finally:
+        harness.close()
+
+
+def test_sitescore_step8_go_accepts_available_economics_assessment_without_legacy_fields(
+    tmp_path,
+) -> None:
+    harness, app, _ = _sitescore_api_harness(tmp_path)
+    try:
+        candidate_id = _seed_candidate(harness, PRIMARY_TENANT)
+        econ_report = harness.sitescore(PRIMARY_TENANT).save_report(
+            replace(
+                _sitescore_report(),
+                candidate_site_id=candidate_id,
+                buildout_capex=None,
+                gross_margin_ratio=None,
+                monthly_rent=None,
+                payback_period=None,
+                payback_p50_months=None,
+                economics_assessment={"status": "available"},
+            )
+        )
+        assert econ_report.has_financial_result is True
+        with TestClient(app) as client:
+            submitter = "econ-submitter"
+            decider = "econ-reviewer"
+            created = client.post(
+                SITESCORE_DECISIONS_API,
+                headers=_actor_headers(
+                    submitter,
+                    "expansion_user",
+                    PRIMARY_TENANT,
+                    idempotency_key="idem-econ-submit",
+                ),
+                json=_submit_payload(econ_report.report_id, submitter, PRIMARY_TENANT),
+            )
+            assert created.status_code == 201, created.text
+            decision_id = created.json()["decision_id"]
+            decided = client.post(
+                f"{SITESCORE_DECISIONS_API}/{decision_id}/decision",
+                headers=_actor_headers(decider, "site_reviewer", PRIMARY_TENANT),
+                json=_decide_payload(decider, PRIMARY_TENANT, action="APPROVE", expected_version=2),
+            )
+            assert decided.status_code == 200, decided.text
+            assert decided.json()["decision"]["decision_status"] == "APPROVED"
+            assert decided.json()["decision"]["version"] == 3
+    finally:
+        harness.close()
+
+
+def test_sitescore_step8_owner_enforces_clearance_module_and_candidate_listing_scope(
+    tmp_path,
+) -> None:
+    harness, app, reports = _sitescore_api_harness(tmp_path)
+    try:
+        candidate_id = reports[PRIMARY_TENANT].candidate_site_id
+        resolver = harness.bundle.network_review_resolver()
+        service = resolver._factory(resolver._repository.load(PRIMARY_TENANT), PRIMARY_TENANT)
+        owner = NetworkReviewSubmissionOwner(service)
+
+        internal_actor = Principal(
+            subject_id="internal-actor",
+            roles=frozenset({Role.EXPANSION_USER, Role.SITE_REVIEWER}),
+            scope=Scope(tenant_id=PRIMARY_TENANT, clearance=DataClassification.INTERNAL),
+        )
+        with pytest.raises(NetworkReviewRoleError, match="candidate classification outside actor clearance"):
+            owner._candidate(candidate_id, internal_actor, action=Action.EXECUTE, module="sitescore")
+
+        with TestClient(app) as client:
+            http_internal = client.post(
+                SITESCORE_DECISIONS_API,
+                headers={
+                    **_actor_headers(
+                        "internal-http",
+                        "expansion_user",
+                        PRIMARY_TENANT,
+                        idempotency_key="idem-internal-clearance",
+                    ),
+                    "x-clearance": "INTERNAL",
+                },
+                json=_submit_payload(reports[PRIMARY_TENANT].report_id, "internal-http", PRIMARY_TENANT),
+            )
+            assert http_internal.status_code == 403, http_internal.text
+
+        only_operator_console = Principal(
+            subject_id="console-only",
+            roles=frozenset({Role.EXPANSION_USER, Role.SITE_REVIEWER}),
+            scope=Scope(
+                tenant_id=PRIMARY_TENANT,
+                modules=frozenset({"operator_console"}),
+                clearance=DataClassification.CONFIDENTIAL,
+            ),
+        )
+        with pytest.raises(NetworkReviewRoleError, match="sitescore module outside actor scope"):
+            owner._candidate(
+                candidate_id, only_operator_console, action=Action.EXECUTE, module="sitescore"
+            )
+
+        only_sitescore = Principal(
+            subject_id="sitescore-only",
+            roles=frozenset({Role.EXPANSION_USER, Role.SITE_REVIEWER}),
+            scope=Scope(
+                tenant_id=PRIMARY_TENANT,
+                modules=frozenset({"sitescore"}),
+                clearance=DataClassification.CONFIDENTIAL,
+            ),
+        )
+        with pytest.raises(NetworkReviewRoleError, match="operator module outside actor scope"):
+            owner._candidate(
+                candidate_id, only_sitescore, action=Action.APPROVE, module="operator_console"
+            )
+
+        out_of_region = Principal(
+            subject_id="other-region-actor",
+            roles=frozenset({Role.EXPANSION_USER, Role.SITE_REVIEWER}),
+            scope=Scope(
+                tenant_id=PRIMARY_TENANT,
+                region_ids=frozenset({"other-region"}),
+                clearance=DataClassification.CONFIDENTIAL,
+            ),
+        )
+        for action in (Action.EXECUTE, Action.APPROVE):
+            with pytest.raises(NetworkReviewRoleError, match="candidate listing outside actor scope"):
+                owner._candidate(candidate_id, out_of_region, action=action, module="sitescore")
     finally:
         harness.close()
 
@@ -1455,6 +1768,18 @@ def _produce_canonical_step8_sources(tmp_path) -> tuple[dict[str, object], dict[
                 )
                 assert decided.status_code == 200, decided.text
                 assert decided.json()["decision"]["version"] == 3
+                persisted = harness.decisions(tenant_id).get_decision(decision_id)
+                assert persisted.version == 3
+                assert [t.version for t in persisted.history] == [2, 3]
+                assert persisted.history[0].action == "submit"
+                events = harness.bundle.audit_log.list_resource_events(
+                    tenant_id=tenant_id,
+                    resource=f"sitescore/decision/{decision_id}",
+                    event_type="sitescore.decision.v1",
+                )
+                create_events = [e for e in events if e.action == "create"]
+                assert len(create_events) == 1
+                assert create_events[0].metadata.get("version") == 1
 
         factory = GeneralSiteScoreExportFactory(
             harness.bundle,
@@ -1484,13 +1809,14 @@ def _produce_canonical_step8_sources(tmp_path) -> tuple[dict[str, object], dict[
                     )
             # CONFIDENTIAL is allowed on sources(), but ledger observer_coverage
             # requires HIGHLY_RESTRICTED to be complete for Step 9 preflight.
-            conf_coverage = ledger_observer_coverage(
-                Principal(
-                    subject_id=f"confidential-exporter-{tenant_id[:8]}",
-                    roles=frozenset({Role.AUDITOR, Role.SITE_REVIEWER}),
-                    scope=Scope(tenant_id=tenant_id, clearance=DataClassification.CONFIDENTIAL),
-                )
+            conf_principal = Principal(
+                subject_id=f"confidential-exporter-{tenant_id[:8]}",
+                roles=frozenset({Role.AUDITOR, Role.SITE_REVIEWER}),
+                scope=Scope(tenant_id=tenant_id, clearance=DataClassification.CONFIDENTIAL),
             )
+            conf_sources = preview.sources(conf_principal)
+            assert len(conf_sources) == 1 and conf_sources[0]["decision_version"] == 3
+            conf_coverage = ledger_observer_coverage(conf_principal)
             assert conf_coverage["covers_all_classifications"] is False
             assert conf_coverage["complete"] is False
             sources_by_combo = []
@@ -1713,3 +2039,85 @@ def test_governance_preflight_source_readback_blocks_before_write(
     ), runner.result.blockers
     assert runner.http.writes_armed is False
     assert http.mutating_calls == []
+
+
+def test_governance_step9_canonical_pending_projection_and_primary_rbac(tmp_path) -> None:
+    exec_principal = Principal(
+        subject_id="sole-exec",
+        roles=frozenset({Role.EXECUTIVE}),
+        scope=Scope(tenant_id=PRIMARY_TENANT),
+    )
+    ops_principal = Principal(
+        subject_id="ops-mgr",
+        roles=frozenset({Role.OPERATIONS_MANAGER}),
+        scope=Scope(tenant_id=PRIMARY_TENANT),
+    )
+    assert rbac_allows(exec_principal, "intervention", Action.APPROVE) is False
+    assert rbac_allows(ops_principal, "intervention", Action.APPROVE) is True
+
+    harness, app, reports = _sitescore_api_harness(tmp_path)
+    try:
+        with TestClient(app) as client:
+            created = client.post(
+                SITESCORE_DECISIONS_API,
+                headers=_actor_headers(
+                    "gov-submitter",
+                    "expansion_user",
+                    PRIMARY_TENANT,
+                    idempotency_key="idem-gov-pending",
+                ),
+                json=_submit_payload(
+                    reports[PRIMARY_TENANT].report_id, "gov-submitter", PRIMARY_TENANT
+                ),
+            )
+            assert created.status_code == 201, created.text
+            decision_id = created.json()["decision_id"]
+
+            ops_headers = _actor_headers(
+                "ops-mgr",
+                "operations_manager",
+                PRIMARY_TENANT,
+                include_actor_match=False,
+            )
+            snapshot = client.get("/api/v1/operator/governance/snapshot", headers=ops_headers)
+            assert snapshot.status_code == 200, snapshot.text
+            pending = [
+                row
+                for row in snapshot.json()["approvals"]
+                if row.get("status") == "pending"
+                and decision_id in json.dumps(row)
+            ]
+            assert len(pending) == 1, snapshot.json()["approvals"]
+            approval_id = pending[0]["id"]
+
+            # Pending canonical projection passes snapshot readback but is refused by /governance/decisions.
+            refused = client.post(
+                "/api/v1/operator/governance/decisions",
+                headers=ops_headers,
+                json={
+                    "approvalId": approval_id,
+                    "action": "approve",
+                    "reason": "SIMULATED governance check",
+                },
+            )
+            assert refused.status_code == 409, refused.text
+            assert "canonical decision endpoint" in refused.json()["detail"]
+
+            # Sole executive lacks intervention:APPROVE.
+            exec_refused = client.post(
+                "/api/v1/operator/governance/decisions",
+                headers=_actor_headers(
+                    "sole-exec",
+                    "executive",
+                    PRIMARY_TENANT,
+                    include_actor_match=False,
+                ),
+                json={
+                    "approvalId": approval_id,
+                    "action": "approve",
+                    "reason": "SIMULATED governance check",
+                },
+            )
+            assert exec_refused.status_code == 403, exec_refused.text
+    finally:
+        harness.close()
