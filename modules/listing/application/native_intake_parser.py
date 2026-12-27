@@ -34,6 +34,7 @@ from modules.listing.application.native_intake_parser_prerequisites import (
 )
 from modules.listing.application.native_intake_parser_runs import CanonicalNativeParserRunRepository
 from modules.listing.application.native_intake_pending_commands import NativeIntakePendingCommands
+from modules.listing.application.native_intake_requester_authority import _check_pure_boundary
 from modules.listing.application.native_intake_retrieval_policy import (
     canonical_json,
     canonical_sha256,
@@ -142,7 +143,7 @@ class NativeIntakeParserOwner:
                         or self.auth.decode(self.queue.get(job_id)) != (tenant, generation)):
                     raise NativeParserConflict("NATIVE_PARSER_ADMISSION_REPLAY_CHANGED")
                 self._confirm(intake, release_id, generation, binding, context.attempt_token, before)
-                before()
+                _check_pure_boundary(before)
                 return receipt
             if row is not None or physical_row is not None:
                 raise NativeParserConflict("NATIVE_PARSER_PARTIAL_ADMISSION_REJECTED")
@@ -187,11 +188,11 @@ class NativeIntakeParserOwner:
                 {**receipt, "native_parser_admission": original,
                     "native_parser_provenance": parser_admission_provenance(payload)}, at=at,
                 audit_id=audit_id, causation=context.original.parent_event_id)
-            before()
+            _check_pure_boundary(before)
             # Reconstruct current prerequisites at the last positive boundary;
             # no initial context becomes a cached authority grant.
             self._confirm(intake, release_id, 1, binding, context.attempt_token, before)
-            before()
+            _check_pure_boundary(before)
             return receipt
 
     def admit_partition(self, tenant, *, source_id, release_id, limit, cursor=None):

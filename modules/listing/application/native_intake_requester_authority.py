@@ -31,9 +31,10 @@ _IDENTITY_READS = frozenset({
 
 
 def _check_pure_boundary(before):
-    # Normal client-side cursor construction/fetches issue no SQL. Keep the
-    # same original deadline without a redundant database roundtrip. Unknown
-    # callbacks retain their complete behavior, including any extra checks.
+    # Cursor construction/fetches and closed proof return points issue no SQL.
+    # Keep the same original deadline without a redundant database roundtrip.
+    # This is never a substitute for before() ahead of a SQL/clock/queue read
+    # or write. Unknown callbacks retain their complete behavior.
     from modules.listing.application.native_intake_pending_commands import NativeIntakeCommandBudget
 
     if (isinstance(before, NativeIntakeCommandBudget)

@@ -33,6 +33,7 @@ from modules.listing.application.native_intake_assisted_entry_results import (
     SNAPSHOT_FIELDS,
     snapshot_payload,
 )
+from modules.listing.application.native_intake_requester_authority import _check_pure_boundary
 from modules.listing.application.native_intake_retrieval import audited_value_matches
 from modules.listing.application.native_intake_retrieval_policy import (
     NativeSnapshotBinding,
@@ -170,7 +171,7 @@ class NativeAssistedEntryHistory:
             producer="assisted_entry_service", aggregate_type="source_snapshot", aggregate_id=result["source_snapshot_id"],
             version=1, actor=JOB_TYPE, schema="SnapshotCreatedV1", data=snapshot_payload(snapshot),
             sensitive=["payload.object_uri"], _history_rows=rows, _history_role="snapshot")
-        before()
+        _check_pure_boundary(before)
         if rows is not None:
             rows.finish()
         return result, command, job
