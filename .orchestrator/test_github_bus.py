@@ -6346,6 +6346,8 @@ class MergeGroupReconciliationTests(unittest.TestCase):
         green = {
             "state": "OPEN",
             "headRefOid": self.APPROVED_HEAD,
+            "headRefName": self.task["review_submission"]["branch"],
+            "baseRefName": self.task["review_submission"]["base_branch"],
             "statusCheckRollup": self._green_required_checks(),
         }
 
