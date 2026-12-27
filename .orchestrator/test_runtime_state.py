@@ -1004,12 +1004,20 @@ class HandoffEvidenceRetentionTests(settlement_paths.OwnerReviewHandoffReturnTes
                 if event_pruned:
                     del state["queue"]["events"]["evt-1"]
                 self._persist(state)
-                self._assert_returned_once(self._tick(watch=watch, boot=boot))
+                saved = self._tick(watch=watch, boot=boot)
+                self._assert_returned_once(saved)
+                self.assertEqual(self._card()["handoff_seal"]["reason"], "owner_dirty")
+                self.assertEqual(self._card()["handoff_seal"]["status"], "rejected")
+                self.assertEqual(
+                    saved["worker_worktrees"]["handoff_blocks"][self.TASK_ID]["head_sha"],
+                    self.head,
+                )
                 returned = self._responsibility()
                 for later_boot in (False, True):
                     saved = self._tick(watch=watch, boot=later_boot)
                 self._assert_returned_once(saved)
                 self.assertEqual(self._responsibility(), returned)
+                self.assertFalse(self._reviewer_lease(saved)[0])
 
                 # Coming back is not a dispatch: the Supervisor still has to answer the receipt.
                 self.assertEqual(self._dispatched(), [])
@@ -1125,7 +1133,7 @@ class HandoffEvidenceRetentionTests(settlement_paths.OwnerReviewHandoffReturnTes
                     before = self._responsibility()
                     for watch, boot in ((False, False), (True, False), (False, True), (True, True)):
                         saved = self._tick(watch=watch, boot=boot)
-                        self.assertTrue(runtime_state.pid_is_alive(pid))
+                        self.assertTrue(supervisor.pid_is_alive(pid))
                         self.assertIn(saved["workers"]["run-2"]["status"], runtime_state.ACTIVE_WORKER_STATUSES)
                         if process_kind != "pid":
                             self.assertEqual(saved["workers"]["run-2"]["status"], status)
@@ -1153,59 +1161,147 @@ class HandoffEvidenceRetentionTests(settlement_paths.OwnerReviewHandoffReturnTes
                         self._assert_never_returned(before)
                     self.assertEqual(self._dispatched(), [])
 
-    def test_suspended_approval_with_live_writers_and_queue_event_settles_once_after_exit(self) -> None:
-        """A reviewer suspended_approval run keeps its slot until child/tracked writers exit, then fails once."""
+    def test_parked_runs_with_live_writers_and_queue_event_settle_once_after_exit(self) -> None:
+        """Owner and reviewer parked runs keep their slot until writers exit, then settle once."""
+        owner = {}
         reviewer = {
             "agent_id": "codex", "logical_agent_id": "codex", "provider": "codex",
             "request_snapshot": {"reason": "review_ready_dispatch", "metadata": {"task": self._card()}},
         }
-        for process_kind in ("child_pid", "tracked_writer_pids", "metadata_tracked_writer_pids"):
-            with self.subTest(process=process_kind):
-                self.setUp()
-                state, _run = self._superseded_by_an_older_poll()
-                pid = self._live_process()
-                process_fields: dict = {"pid": None}
-                if process_kind == "child_pid":
-                    process_fields["child_pid"] = pid
-                elif process_kind == "tracked_writer_pids":
-                    process_fields["tracked_writer_pids"] = [pid]
-                elif process_kind == "metadata_tracked_writer_pids":
-                    process_fields["metadata"] = {"tracked_writer_pids": [pid]}
-                state["workers"]["run-2"] = self._run(**{
-                    "run_id": "run-2", "status": "suspended_approval", "queue_event_id": "evt-2",
-                    "started_at": self._ago(5), "last_heartbeat_at": self._ago(0),
-                    "runner_status": "running", "exit_code": None, "runner_signal": None,
-                    **reviewer,
-                    **process_fields,
-                })
-                state["queue"]["events"]["evt-2"] = {
-                    "status": "manual_pending", "run_id": "run-2", "lease_owner": "run-2",
-                }
-                self._persist(state)
-                before = self._responsibility()
-                for watch, boot in ((False, False), (True, False), (False, True)):
-                    saved = self._tick(watch=watch, boot=boot)
-                    self.assertTrue(runtime_state.pid_is_alive(pid))
-                    self.assertEqual(saved["workers"]["run-2"]["status"], "suspended_approval")
-                    self.assertTrue(supervisor.worker_counts_as_active_capacity(self.config, saved["workers"]["run-2"]))
-                    self.assertEqual(self._activity("worker_failed"), [])
-                    self._assert_never_returned(before)
+        process_variants = {
+            "waiting_approval": ("child_pid", "tracked_writer_pids"),
+            "suspended_approval": ("child_pid", "tracked_writer_pids", "metadata_tracked_writer_pids"),
+            "manual_pending": ("child_pid", "tracked_writer_pids"),
+        }
+        for (lane, fields), (status, variants) in itertools.product(
+            (("owner", owner), ("reviewer", reviewer)),
+            process_variants.items(),
+        ):
+            for process_kind in variants:
+                with self.subTest(lane=lane, status=status, process=process_kind):
+                    self.setUp()
+                    state, _run = self._superseded_by_an_older_poll()
+                    pid = self._live_process()
+                    process_fields: dict = {"pid": None}
+                    if process_kind == "child_pid":
+                        process_fields["child_pid"] = pid
+                    elif process_kind == "tracked_writer_pids":
+                        process_fields["tracked_writer_pids"] = [pid]
+                    elif process_kind == "metadata_tracked_writer_pids":
+                        process_fields["metadata"] = {"tracked_writer_pids": [pid]}
+                    state["workers"]["run-2"] = self._run(**{
+                        "run_id": "run-2", "status": status, "queue_event_id": "evt-2",
+                        "started_at": self._ago(5), "last_heartbeat_at": self._ago(0),
+                        "runner_status": "running", "exit_code": None, "runner_signal": None,
+                        **fields,
+                        **process_fields,
+                    })
+                    state["queue"]["events"]["evt-2"] = {
+                        "status": "manual_pending", "run_id": "run-2", "lease_owner": "run-2",
+                    }
+                    self._persist(state)
+                    before = self._responsibility()
+                    for watch, boot in ((False, False), (True, False), (False, True)):
+                        saved = self._tick(watch=watch, boot=boot)
+                        self.assertTrue(supervisor.pid_is_alive(pid))
+                        self.assertEqual(saved["workers"]["run-2"]["status"], status)
+                        self.assertTrue(supervisor.worker_counts_as_active_capacity(self.config, saved["workers"]["run-2"]))
+                        self.assertEqual(self._activity("worker_failed"), [])
+                        self.assertEqual(self._activity("worker_reaped"), [])
+                        self._assert_never_returned(before)
 
-                os.kill(pid, signal.SIGKILL)
-                os.waitpid(pid, 0)
-                for _ in range(3):
-                    saved = self._tick()
-                self.assertEqual(saved["workers"]["run-2"]["status"], "failed")
-                self.assertEqual(
-                    saved["workers"]["run-2"]["last_error"],
-                    "Approval state disappeared before the suspended worker could resume.",
-                )
-                self.assertEqual(len(self._activity("worker_failed")), 1)
-                self.assertFalse(
-                    supervisor.worker_counts_as_active_capacity(self.config, saved["workers"]["run-2"])
-                )
-                self._assert_returned_once(saved, "run-1")
-                self.assertEqual(self._dispatched(), [])
+                    os.kill(pid, signal.SIGKILL)
+                    os.waitpid(pid, 0)
+                    if lane == "reviewer" and status == "manual_pending":
+                        # An active queue event keeps a dead manual_pending reviewer parked.
+                        for _ in range(2):
+                            saved = self._tick()
+                        self.assertEqual(saved["workers"]["run-2"]["status"], "manual_pending")
+                        self.assertTrue(supervisor.worker_counts_as_active_capacity(self.config, saved["workers"]["run-2"]))
+                        self._assert_never_returned(before)
+                        # Removing the queue event releases capacity and lets run-1 return once.
+                        queue_path = self.root / "event-queue.jsonl"
+                        kept_events = [
+                            line for line in queue_path.read_text(encoding="utf-8").splitlines()
+                            if json.loads(line)["event_id"] != "evt-2"
+                        ]
+                        queue_path.write_text("".join(line + "\n" for line in kept_events), encoding="utf-8")
+                        for _ in range(2):
+                            saved = self._tick()
+                        self.assertFalse(
+                            supervisor.worker_counts_as_active_capacity(self.config, saved["workers"].get("run-2", {}))
+                        )
+                        self._assert_returned_once(saved, "run-1")
+                    elif lane == "reviewer":
+                        for _ in range(3 if process_kind == "child_pid" else 2):
+                            saved = self._tick()
+                        self.assertEqual(saved["workers"]["run-2"]["status"], "failed")
+                        expected_error = (
+                            "Approval state disappeared before the worker could resume."
+                            if status == "waiting_approval"
+                            else "Approval state disappeared before the suspended worker could resume."
+                        )
+                        self.assertEqual(saved["workers"]["run-2"]["last_error"], expected_error)
+                        self.assertEqual(len(self._activity("worker_failed")), 1)
+                        self.assertFalse(
+                            supervisor.worker_counts_as_active_capacity(self.config, saved["workers"]["run-2"])
+                        )
+                        self._assert_returned_once(saved, "run-1")
+                    else:
+                        for _ in range(2):
+                            saved = self._tick()
+                        self.assertFalse(
+                            supervisor.worker_counts_as_active_capacity(self.config, saved["workers"]["run-2"])
+                        )
+                        self.assertIn("run-2", saved["workers"])
+                        # The newer owner run returns the card once instead of resurrecting run-1.
+                        self._assert_returned_once(saved, "run-2")
+                    self.assertEqual(self._dispatched(), [])
+
+    def test_marker_file_writer_pid_keeps_parked_run_active_across_reload_and_merge(self) -> None:
+        """Shared worker_writers_are_alive sees a live writer referenced only in the runner marker."""
+        state, _run = self._superseded_by_an_older_poll()
+        pid = self._live_process()
+        marker_path = self.root / "runner-status-run-2.json"
+        marker_path.write_text(json.dumps({"status": "running", "child_pid": pid}), encoding="utf-8")
+        state["workers"]["run-2"] = self._run(
+            run_id="run-2", status="suspended_approval", queue_event_id="evt-gone",
+            pid=None, started_at=self._ago(5), last_heartbeat_at=self._ago(0),
+            runner_status="running", exit_code=None, runner_signal=None,
+            runner_status_path=str(marker_path),
+            agent_id="codex", logical_agent_id="codex", provider="codex",
+            request_snapshot={"reason": "review_ready_dispatch", "metadata": {"task": self._card()}},
+        )
+        self._persist(state)
+        # merge_runtime_states must preserve disk_worker when its marker child is alive
+        # and must not mutate disk_worker while checking liveness.
+        disk_state = self._saved()
+        in_mem_state = runtime_state.load_runtime_state(self.config)
+        self.assertIn("run-2", in_mem_state[runtime_state.READ_BASE_KEY]["open_workers"])
+        in_mem_state["workers"].pop("run-2")
+        merged = runtime_state.merge_runtime_states(disk_state, in_mem_state)
+        self.assertEqual(merged["workers"]["run-2"]["status"], "suspended_approval")
+        self.assertNotIn("tracked_writer_pids", disk_state["workers"]["run-2"])
+
+        before = self._responsibility()
+        for watch, boot in ((False, False), (True, False), (False, True)):
+            saved = self._tick(watch=watch, boot=boot)
+            self.assertTrue(supervisor.pid_is_alive(pid))
+            self.assertEqual(saved["workers"]["run-2"]["status"], "suspended_approval")
+            self.assertTrue(supervisor.worker_counts_as_active_capacity(self.config, saved["workers"]["run-2"]))
+            self.assertEqual(self._activity("worker_failed"), [])
+            self.assertEqual(self._activity("worker_reaped"), [])
+            self._assert_never_returned(before)
+
+        os.kill(pid, signal.SIGKILL)
+        os.waitpid(pid, 0)
+        for _ in range(2):
+            saved = self._tick()
+        self.assertFalse(
+            supervisor.worker_counts_as_active_capacity(self.config, saved["workers"].get("run-2", {}))
+        )
+        self._assert_returned_once(saved, "run-1")
+        self.assertEqual(self._dispatched(), [])
 
     def test_an_unrelated_parked_run_is_dropped_only_after_its_process_exits(self) -> None:
         pid = self._live_process()

@@ -4,6 +4,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import sys
 import tempfile
 from contextlib import contextmanager
 from copy import deepcopy
@@ -543,13 +544,46 @@ def _proven_time(value: Any) -> datetime | None:
     return moment if moment is not None and moment.tzinfo is not None else None
 
 
-def _has_live_process(run: dict[str, Any]) -> bool:
-    """Whether any process recorded for this run can still write or hold its slot."""
-    pids = [run.get("pid"), run.get("child_pid")]
+def _recorded_pids_alive(run: dict[str, Any]) -> bool:
+    """Fast liveness check over PIDs recorded directly on a run record."""
+    pids: list[Any] = [run.get("pid"), run.get("child_pid")]
     for source in (run, run.get("metadata"), run.get("pending_fence")):
         if isinstance(source, dict):
             pids.extend(source.get("tracked_writer_pids") or [])
     return any(pid_is_alive(pid) for pid in pids)
+
+
+def _worker_writers_are_alive(run: dict[str, Any]) -> bool:
+    """Reuse the orchestrator's canonical live-writer check without mutating ``run``."""
+    if not isinstance(run, dict):
+        return False
+    if str(run.get("status") or "").lower() not in ACTIVE_WORKER_STATUSES:
+        return _recorded_pids_alive(run)
+    sv = sys.modules.get("supervisor")
+    checker = getattr(sv, "worker_writers_are_alive", None) if sv is not None else None
+    if checker is None:
+        from worker_failure_policy import worker_writers_are_alive as checker
+    snapshot = dict(run)
+    if isinstance(run.get("pending_fence"), dict):
+        snapshot["pending_fence"] = dict(run["pending_fence"])
+    return bool(checker(snapshot))
+
+
+def _has_unsettled_handoff_author(state: dict[str, Any]) -> bool:
+    """Cheap pre-check before reading the board or scanning ``/proc``."""
+    workers = state.get("workers") or {}
+    blocks = (state.get("worker_worktrees") or {}).get("handoff_blocks") or {}
+    for task_id, block in blocks.items():
+        author_id = block.get("source_run_id")
+        author = workers.get(author_id)
+        if (
+            isinstance(author, dict)
+            and str(author.get("task_id") or "") == task_id
+            and author.get("progress_outcome") != "handoff_seal_rejected"
+            and not str(author.get("handoff_return_refusal") or "").startswith("seal_mismatch:")
+        ):
+            return True
+    return False
 
 
 def handoff_evidence_run_ids(
@@ -591,7 +625,7 @@ def handoff_evidence_run_ids(
         for run_id, run in workers.items():
             if run_id == author_id or not isinstance(run, dict) or str(run.get("task_id") or "") != task_id:
                 continue
-            if run_id in (pending_approval_runs or ()) or _has_live_process(run):
+            if run_id in (pending_approval_runs or ()) or _worker_writers_are_alive(run):
                 evidence.add(run_id)
                 continue
             request = run.get("request_snapshot")
@@ -633,7 +667,7 @@ def _open_task_ids(config: dict[str, Any]) -> set[str] | None:
 def _current_handoff_evidence(
     config: dict[str, Any], state: dict[str, Any], pending_approval_runs: set[str]
 ) -> set[str]:
-    if not handoff_evidence_run_ids(state):
+    if not _has_unsettled_handoff_author(state):
         return set()  # The usual case: do not read the board for nothing.
     return handoff_evidence_run_ids(
         state, open_task_ids=_open_task_ids(config), pending_approval_runs=pending_approval_runs
@@ -672,7 +706,7 @@ def prune_orphaned_active_workers(
         if isinstance(worker, dict)
         and worker.get("status") == "manual_pending"
         and worker.get("queue_event_id") not in valid_pending_event_ids
-        and not _has_live_process(worker)
+        and not _worker_writers_are_alive(worker)
     ]
     for run_id in stale_manual_workers:
         _drop_orphan(workers, run_id, evidence)
@@ -686,7 +720,7 @@ def prune_orphaned_active_workers(
         and worker.get("status") in {"waiting_approval", "suspended_approval"}
         and worker.get("queue_event_id") not in valid_pending_event_ids
         and str(run_id) not in pending_approval_runs
-        and not _has_live_process(worker)
+        and not _worker_writers_are_alive(worker)
     ]
     for run_id in stale_approval_workers:
         _drop_orphan(workers, run_id, evidence)
@@ -1384,7 +1418,7 @@ def merge_runtime_states(
                 if (
                     run_id in read_as_open
                     and disk_worker.get("status") in ACTIVE_WORKER_STATUSES
-                    and not _has_live_process(disk_worker)
+                    and not _worker_writers_are_alive(disk_worker)
                 ):
                     # This writer read it as well and reaped it. It is history
                     # now; restored as active it would be reaped on every loop.
