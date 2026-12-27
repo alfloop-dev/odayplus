@@ -338,13 +338,25 @@ def test_admission_original_deadline_expires_after_writes_without_partial_commit
     assert persisted(case) == original
 
 
-def test_final_admission_check_retains_the_earlier_source_deadline(parser_admission_case, monkeypatch):
+@pytest.mark.parametrize("operation", ["new", "replay"])
+def test_final_admission_check_retains_the_earlier_source_deadline(
+        parser_admission_case, monkeypatch, operation):
     case = parser_admission_case
     owner, _, database, _, _, _, _ = case
     with database.connect() as connection:
         connection.execute("UPDATE intake.source_registry SET assisted_entry_review_expires_at="
-            "clock_timestamp()+interval '600 milliseconds' WHERE source_id LIKE 'native-parser-%'")
+            "clock_timestamp()+interval '2 seconds' WHERE source_id LIKE 'native-parser-%'")
+    if operation == "replay":
+        admit(case)
     original = persisted(case)
+    # The replay must retain its original source binding. Let the SAME real
+    # approval approach expiry outside either command; do not rewrite its
+    # timestamp between admission and replay or patch either root clock.
+    with database.connect() as connection:
+        remaining = connection.execute("SELECT EXTRACT(EPOCH FROM "
+            "(assisted_entry_review_expires_at-clock_timestamp())) FROM intake.source_registry "
+            "WHERE source_id LIKE 'native-parser-%'").fetchone()[0]
+    time.sleep(max(0, float(remaining) - .600))
     confirm = owner._confirm
     reached = []
 

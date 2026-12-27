@@ -1146,6 +1146,51 @@
       ]
     }
   },
+  "second_dispatch": {
+    "scratch_root": "/home/lupin/odayplus/.orchestrator/worker-runtime/scratch/pi-20261227T223519Z-d0e5ffe7",
+    "base_sha": "b0c385360760ced4fee41853db00d540374107c0",
+    "merge_sha": "76347d7ede821432e56da323a5cf471594f35659",
+    "history_preserved": true,
+    "owned_container": "odp-parser-b35d37-v2-pg",
+    "broad": {
+      "head": "76347d7ede821432e56da323a5cf471594f35659",
+      "returncode": 1,
+      "elapsed_seconds": 2360.037125349045,
+      "files": 13,
+      "tests": 532,
+      "passed": 484,
+      "failed": 18,
+      "setup_errors": 30,
+      "skipped": 0,
+      "xdist_workers": 2,
+      "distribution": "loadfile",
+      "junit_sha256": "a714f2a20f625e724afb1540f5244b4977ea96a76bf4ca725df71f1bce385745",
+      "original_exit_receipt_sha256": "72192d46488621ded8c4b7c96e50c53dadf489a4406152bcb6edaac3cf6087ce",
+      "failure_summary_sha256": "1b10569bbd7f63f3cfd5906a873a8dd802fb1da81970783a4ddcf2d0e23cfe17",
+      "parser_admission": {"passed": 26, "failed": 4, "setup_errors": 4},
+      "earlier_changed_replay_node": "passed; original interrupted run cause still unknown",
+      "limitation": "Shared-host load and overlapping verification; not the controlled 2ms/SQL comparison. Failures not all qualified against baseline."
+    },
+    "composed_base_concurrent_selection": {
+      "returncode": 0,
+      "passed": 24,
+      "deselected": 83,
+      "subtests_passed": 89,
+      "junit_sha256": "43444311c05b18778ee2bdb1cb9bafa93b01733472e2b8418a4c7b29337c1b18",
+      "original_exit_receipt_sha256": "0a5974ff4c9411aba1807776e27f0aed3c1b51ad8464a8a018d4d0c32bd4ba6b",
+      "earlier_full_file_attempt": "tool terminated after 180s; no completion receipt; not a pass"
+    },
+    "http_diagnostics": {
+      "predetermined_trials_per_version": 3,
+      "nodes_per_trial": 2,
+      "baseline_returncodes": [1, 1, 1],
+      "candidate_returncodes": [0, 1, 1],
+      "original_comparison_receipt_sha256": "06aef104dad9b516eaceffaf3f232b276bc7e257e2ef7a8f3570bbe6396561cf",
+      "limitation": "No retries. Both versions still reject some initially valid work or time out during upstream setup. Does not establish the original interrupted run failure cause."
+    },
+    "expanded_source_deadline_control": "new and exact replay; verification pending at anchor",
+    "review_ready": false
+  },
   "verification": {
     "final-admission.xml": {
       "terminal_status": "exit 0; 31 prerequisites + 34 admission",

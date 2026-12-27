@@ -2,7 +2,7 @@
 
 Task: `DEV-FIX-B35D37E9077FD32D` (`native-parser-admission-deadline`).
 Date: 2026-12-27. Owner: Pi. Assigned independent reviewer: Antigravity4.
-**Not ready for review or done. Broader PostgreSQL regression is incomplete.**
+**Not ready for review or done. The completed broader PostgreSQL run failed.**
 Machine-readable observations: [measurements](DEV-FIX-B35D37E9077FD32D-measurements.json).
 
 ## Baseline and actual entry point
@@ -153,11 +153,63 @@ path recorded in the JSON evidence.
   cause is **unknown**. A diagnostic run of that node is **exit 0, 1 passed**;
   it does not erase the failed suite marker or make the broad run successful.
 
+## Base composition and completed broad run (second dispatch)
+
+- Merged `origin/dev` `b0c385360760ced4fee41853db00d540374107c0` without
+  resetting/rebasing either task anchor. Merge commit
+  `76347d7ede821432e56da323a5cf471594f35659` was pushed normally.
+  The sole incoming file is `scripts/orchestrator/test_rollout_supervisor_runtime.py`;
+  there are no incoming Intake changes or merge conflicts.
+- Composed-base `ConcurrentSelectionRolloutTests`: original child **exit 0**,
+  **24 passed, 83 deselected, 89 subtests passed**. A preceding full-file
+  attempt was terminated by the tool after 180s; its 15 progress dots are not
+  a passing receipt. Only the completed selected class is claimed here.
+- All 13 broad integration files now have an original child completion receipt
+  and JUnit: **exit 1, 484 passed, 18 failed, 30 setup errors, 0 skipped**,
+  **532 cases**, 2,360.0s including startup. This was `pytest -n 2
+  --dist=loadfile`, not a serial continuation of the earlier incomplete run.
+  The additional case is the already-committed source-deadline control.
+- Eight files were entirely green: parser input (6), parser history rows (31),
+  assisted history (11), assisted controls (31), source-policy budget (5),
+  requester authority (30), nested producer budgets (7), terminal evidence (33).
+  Parser admission itself was **26 passed / 4 failed / 4 setup errors**.
+  In particular, the consecutive-pure-return regression expired on replay in
+  the final `verify`, before a release SQL read. Removing 18/17 queries does
+  **not** make every required proof fit under arbitrary host contention.
+- The earlier `changed_replay` node passed in this full run. Its original
+  first-run failure still has no detailed receipt, so its cause remains unknown.
+  Three predetermined independent HTTP trials per version (two nodes each,
+  no within-trial retries) returned baseline exits **1/1/1**, candidate
+  **0/1/1**. Baseline trial 1 rejected the initial `changed_replay` request as
+  `NATIVE_ASSISTED_CURRENT_PROOF_CONFLICT` at 777.7ms; candidate trials 1 and 2
+  correctly returned 202 then the expected idempotency 409; candidate trial 3
+  also rejected the initial request. Both versions had upstream SQL-timeout
+  setup errors. These are observations of continuing load sensitivity, not
+  proof of the original failure's cause or proof that every broad failure is
+  pre-existing.
+- This run overlapped this task's runtime-class verification and the six HTTP
+  diagnostics, as well as other work on a shared 4-CPU host. Observed host
+  load averages were approximately 8–12 during diagnostics, then lower after
+  these children finished. It is not the controlled 2ms/SQL experiment above,
+  and no host-load or original lock/I/O causal attribution is claimed.
+- All original completion receipts, immediate failure logs, JUnit files and
+  `broad-failure-summary.json` live in scratch
+  `/home/lupin/odayplus/.orchestrator/worker-runtime/scratch/pi-20261227T223519Z-d0e5ffe7`.
+  This dispatch uses a separate owned container `odp-parser-b35d37-v2-pg`,
+  loopback port 33330, the same PostGIS image, and fresh synthetic databases.
+- Extended the actual earlier-source-expiry control to **new and replay**:
+  reserve the original approval before initial admission, let that same
+  approval approach expiry outside either root, then expire it after final
+  confirmation. No source timestamp changes between admission and replay;
+  neither command clock is patched or extended. Verification of this extension
+  is pending at this anchor.
+
 ## Remaining work / integration ownership
 
-1. Obtain complete broad integration receipts, with immediate per-test failure
-   reporting, and diagnose the earlier changed_replay failure without calling
-   it an environmental flake on the basis of one passing diagnostic.
+1. Diagnose the completed run's 18 failures / 30 setup errors against the
+   baseline before declaring them environmental or unrelated. Obtain focused
+   verification of the expanded new/replay source-deadline control; a passing
+   focused run cannot erase the failed broad receipt.
 2. Recheck same-load results and SQL-boundary invariants with the independent
    reviewer. This incremental patch is not submitted for review yet; no
    same-head CI or reviewer approval is claimed.
