@@ -9,7 +9,7 @@ import sys
 import tempfile
 import unittest
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -6663,12 +6663,23 @@ class StagingWorkerIdempotencyStageTests(unittest.TestCase):
         *,
         claims: bool = True,
         run_worker: Any = None,
+        clock: Any = None,
+        worker_deadline_seconds: float | None = None,
+        poll_interval_seconds: float | None = None,
     ) -> tuple[Mapping[str, Any], dict[str, Any]]:
+        from contextlib import ExitStack
         from unittest.mock import patch
 
         from product_ops.deployment import staging_lifecycle as lifecycle
 
-        seen: dict[str, Any] = {"events": [], "tokens": [], "correlation": [], "enqueued": []}
+        stage_clock = clock if clock is not None else self.fx.base.FakeClock()
+        seen: dict[str, Any] = {
+            "events": [],
+            "tokens": [],
+            "correlation": [],
+            "enqueued": [],
+            "clock": stage_clock,
+        }
         routes = routes if routes is not None else self._routes()
         tokens = {
             lifecycle.staging_smoke_token_audience(self.release_id): self.SMOKE_TOKEN,
@@ -6721,13 +6732,21 @@ class StagingWorkerIdempotencyStageTests(unittest.TestCase):
             seen["correlation"].append(kwargs)
             return self.fx.base.CORRELATION_ID
 
-        with patch.object(lifecycle, "_live_gcloud", side_effect=gcloud), \
-                patch.object(lifecycle, "_live_cloud_run_description", side_effect=describe), \
-                patch.object(lifecycle, "_live_identity_token", side_effect=mint), \
-                patch.object(lifecycle, "_live_gate_clients", side_effect=clients), \
-                patch.object(lifecycle, "_live_gate_correlation_id", side_effect=correlation), \
-                patch.object(lifecycle, "STAGING_LIVE_E2E_POLL_INTERVAL_SECONDS", 0.001), \
-                patch.object(lifecycle, "STAGING_LIVE_E2E_WORKER_DEADLINE_SECONDS", 0.05):
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(lifecycle, "_live_gcloud", side_effect=gcloud))
+            stack.enter_context(patch.object(lifecycle, "_live_cloud_run_description", side_effect=describe))
+            stack.enter_context(patch.object(lifecycle, "_live_identity_token", side_effect=mint))
+            stack.enter_context(patch.object(lifecycle, "_live_gate_clients", side_effect=clients))
+            stack.enter_context(patch.object(lifecycle, "_live_gate_correlation_id", side_effect=correlation))
+            stack.enter_context(patch.object(lifecycle, "time", stage_clock))
+            if poll_interval_seconds is not None:
+                stack.enter_context(
+                    patch.object(lifecycle, "STAGING_LIVE_E2E_POLL_INTERVAL_SECONDS", poll_interval_seconds)
+                )
+            if worker_deadline_seconds is not None:
+                stack.enter_context(
+                    patch.object(lifecycle, "STAGING_LIVE_E2E_WORKER_DEADLINE_SECONDS", worker_deadline_seconds)
+                )
             executor = lifecycle.make_live_rehearsal_executor(
                 self.outputs,
                 project_id=self.project_id,
@@ -6739,6 +6758,86 @@ class StagingWorkerIdempotencyStageTests(unittest.TestCase):
                 {"release_profile": "core-ops", "manifest_digest": self.manifest_digest},
             )
         return result, seen
+
+    def _run_real_api_and_worker_stage(
+        self,
+        *,
+        clock: Any = None,
+        after_worker: Callable[[], None] | None = None,
+        on_job_readback: Callable[[], None] | None = None,
+        worker_deadline_seconds: float | None = None,
+        poll_interval_seconds: float | None = None,
+    ) -> tuple[Mapping[str, Any], dict[str, Any], list[Any]]:
+        import tempfile
+        from unittest.mock import patch
+
+        from fastapi.testclient import TestClient
+
+        from apps.api.oday_api.main import create_app
+        from apps.worker.oday_worker import handlers
+        from product_ops.deployment import cloud_run_job_entrypoint as entry
+        from product_ops.deployment.staging_lifecycle import STAGING_SMOKE_ROLES
+        from shared.infrastructure.persistence.factory import build_persistence
+        from shared.jobs.queue import NonRetryableJobError
+
+        base = self.fx.base
+        tenant_id = self.outputs["staging_tenant_id"]
+        caller = {
+            "x-subject-id": "staging-smoke",
+            "x-roles": ",".join(STAGING_SMOKE_ROLES),
+            "x-tenant-id": tenant_id,
+            "x-correlation-id": base.CORRELATION_ID,
+        }
+
+        def refuse(_job: Any, _persistence: Any) -> None:
+            raise NonRetryableJobError("external fetch is retired")
+
+        def run_bounded_worker() -> int:
+            rc = entry.run_worker(max_jobs=1, require_job=True)
+            if after_worker is not None:
+                after_worker()
+            return rc
+
+        with tempfile.TemporaryDirectory() as directory:
+            bundle = build_persistence(mode="sqlite", db_path=Path(directory) / "queue.sqlite")
+            try:
+                client = TestClient(create_app(persistence=bundle))
+                routes = self._routes()
+
+                def serve(method: str, path: str) -> None:
+                    def handler(body: Any, headers: Any) -> Any:
+                        sent = client.request(
+                            method, path, json=body, headers={**caller, **(headers or {})}
+                        )
+                        if method == "GET" and path.startswith("/api/v1/jobs/") and on_job_readback is not None:
+                            on_job_readback()
+                        payload = sent.json()
+                        if method == "POST" and sent.status_code == 202:
+                            serve("GET", f"/api/v1/jobs/{payload['job_id']}")
+                        return base.response(sent.status_code, payload)
+
+                    routes[f"{method} {path}"] = handler
+
+                serve("GET", "/api/v1/auth/principal")
+                serve("POST", "/api/v1/jobs")
+                serve("GET", f"/api/v1/audit/events?correlation_id={base.CORRELATION_ID}")
+                with patch.object(handlers, "handle_external_fetch", refuse), \
+                        patch.object(entry, "bootstrap_runtime", lambda: bundle):
+                    result, seen = self._run_stage(
+                        routes,
+                        run_worker=run_bounded_worker,
+                        clock=clock,
+                        worker_deadline_seconds=worker_deadline_seconds,
+                        poll_interval_seconds=poll_interval_seconds,
+                    )
+                jobs = [
+                    bundle.job_queue.get(row["job_id"])
+                    for row in bundle.engine.query("SELECT job_id FROM durable_jobs")
+                ]
+            finally:
+                bundle.engine.close()
+
+        return result, seen, jobs
 
     def test_the_stage_enqueues_and_replays_its_probe_before_running_the_worker(self) -> None:
         from product_ops.deployment.staging_lifecycle import staging_smoke_token_audience
@@ -6793,68 +6892,184 @@ class StagingWorkerIdempotencyStageTests(unittest.TestCase):
         --require-job``) are real; only ``handle_external_fetch`` is replaced by
         one that refuses every job, as it will after the producer is removed.
         """
-        import tempfile
-        from unittest.mock import patch
+        from product_ops.deployment import staging_lifecycle as lifecycle
 
-        from fastapi.testclient import TestClient
-
-        from apps.api.oday_api.main import create_app
-        from apps.worker.oday_worker import handlers
-        from product_ops.deployment import cloud_run_job_entrypoint as entry
-        from product_ops.deployment.staging_lifecycle import STAGING_SMOKE_ROLES
-        from shared.infrastructure.persistence.factory import build_persistence
-        from shared.jobs.queue import NonRetryableJobError
-
-        base = self.fx.base
         tenant_id = self.outputs["staging_tenant_id"]
-        caller = {
-            "x-subject-id": "staging-smoke",
-            "x-roles": ",".join(STAGING_SMOKE_ROLES),
-            "x-tenant-id": tenant_id,
-            "x-correlation-id": base.CORRELATION_ID,
-        }
-
-        def refuse(_job: Any, _persistence: Any) -> None:
-            raise NonRetryableJobError("external fetch is retired")
-
-        with tempfile.TemporaryDirectory() as directory:
-            bundle = build_persistence(mode="sqlite", db_path=Path(directory) / "queue.sqlite")
-            try:
-                client = TestClient(create_app(persistence=bundle))
-                routes = self._routes()
-
-                def serve(method: str, path: str) -> None:
-                    def handler(body: Any, headers: Any) -> Any:
-                        sent = client.request(
-                            method, path, json=body, headers={**caller, **(headers or {})}
-                        )
-                        payload = sent.json()
-                        if method == "POST" and sent.status_code == 202:
-                            serve("GET", f"/api/v1/jobs/{payload['job_id']}")
-                        return base.response(sent.status_code, payload)
-
-                    routes[f"{method} {path}"] = handler
-
-                serve("GET", "/api/v1/auth/principal")
-                serve("POST", "/api/v1/jobs")
-                serve("GET", f"/api/v1/audit/events?correlation_id={base.CORRELATION_ID}")
-                with patch.object(handlers, "handle_external_fetch", refuse), \
-                        patch.object(entry, "bootstrap_runtime", lambda: bundle):
-                    result, _ = self._run_stage(
-                        routes, run_worker=lambda: entry.run_worker(max_jobs=1, require_job=True)
-                    )
-                jobs = [
-                    bundle.job_queue.get(row["job_id"])
-                    for row in bundle.engine.query("SELECT job_id FROM durable_jobs")
-                ]
-            finally:
-                bundle.engine.close()
+        result, seen, jobs = self._run_real_api_and_worker_stage()
 
         self.assertTrue(result["success"], result.get("detail"))
+        proof = result["worker_idempotency"]
+        self.assertTrue(proof["ok"])
         self.assertEqual(
-            [(job.job_type, job.payload, job.status.value) for job in jobs],
-            [("store-ops-materialize", {"tenant_id": tenant_id}, "succeeded")],
+            (proof["terminal_status"], proof["expected_terminal_status"]), ("succeeded", "succeeded")
         )
+        self.assertTrue({
+            "worker:enqueue",
+            "worker:idempotent_replay",
+            "worker:drain_trigger",
+            "worker:terminal_success",
+            "audit:durable_receipt",
+            "audit:idempotent_replay_receipt",
+        } <= {check["name"] for check in proof["checks"] if check["ok"]})
+        self.assertEqual(
+            [(job.job_type, job.payload, job.status.value, job.attempts) for job in jobs],
+            [("store-ops-materialize", {"tenant_id": tenant_id}, "succeeded", 1)],
+        )
+        events = seen["events"]
+        executes = [i for i, event in enumerate(events) if event.startswith("gcloud run jobs execute")]
+        self.assertEqual(len(executes), 1, events)
+        self.assertIn(f"GET /api/v1/jobs/{jobs[0].job_id}", events[executes[0] + 1:])
+        config = seen["config"]
+        self.assertEqual(config.worker_deadline_seconds, lifecycle.STAGING_LIVE_E2E_WORKER_DEADLINE_SECONDS)
+        self.assertEqual((config.external_provider_mode, config.required_provider_ids), ("disabled", ()))
+
+    def test_slow_valid_worker_completion_and_readback_still_passes_within_deadline(self) -> None:
+        from product_ops.deployment import staging_lifecycle as lifecycle
+
+        tenant_id = self.outputs["staging_tenant_id"]
+        clock = self.fx.base.FakeClock()
+
+        def advance_worker() -> None:
+            clock.value += 120.0
+
+        def advance_readback() -> None:
+            clock.value += 5.0
+
+        result, seen, jobs = self._run_real_api_and_worker_stage(
+            clock=clock,
+            after_worker=advance_worker,
+            on_job_readback=advance_readback,
+        )
+
+        self.assertTrue(result["success"], result.get("detail"))
+        proof = result["worker_idempotency"]
+        self.assertTrue(proof["ok"])
+        self.assertEqual(
+            (proof["terminal_status"], proof["expected_terminal_status"]), ("succeeded", "succeeded")
+        )
+        self.assertEqual(clock.value, 125.0)
+        self.assertEqual(
+            [(job.job_type, job.payload, job.status.value, job.attempts) for job in jobs],
+            [("store-ops-materialize", {"tenant_id": tenant_id}, "succeeded", 1)],
+        )
+        events = seen["events"]
+        executes = [i for i, event in enumerate(events) if event.startswith("gcloud run jobs execute")]
+        self.assertEqual(len(executes), 1, events)
+        self.assertIn(f"GET /api/v1/jobs/{jobs[0].job_id}", events[executes[0] + 1:])
+        self.assertTrue({
+            "audit:durable_receipt",
+            "audit:idempotent_replay_receipt",
+        } <= {check["name"] for check in proof["checks"] if check["ok"]})
+        config = seen["config"]
+        self.assertEqual(config.worker_deadline_seconds, lifecycle.STAGING_LIVE_E2E_WORKER_DEADLINE_SECONDS)
+        self.assertEqual((config.external_provider_mode, config.required_provider_ids), ("disabled", ()))
+
+    def test_delayed_terminal_transition_passes_before_deadline(self) -> None:
+        from product_ops.deployment import staging_lifecycle as lifecycle
+
+        base = self.fx.base
+        polls = {"count": 0}
+
+        def delayed_readback(_body: Any, _headers: Any) -> Any:
+            polls["count"] += 1
+            status = "succeeded" if polls["count"] >= 3 else "running"
+            return base.terminal_job(
+                base.JOB_ID,
+                status=status,
+                attempts=self.worker["executions"],
+                tenant_id=self.outputs["staging_tenant_id"],
+            )
+
+        result, seen = self._run_stage(
+            self._routes(**{f"GET /api/v1/jobs/{base.JOB_ID}": delayed_readback}),
+        )
+
+        self.assertTrue(result["success"], result.get("detail"))
+        self.assertEqual(result["worker_idempotency"]["terminal_status"], "succeeded")
+        events = seen["events"]
+        executes = [i for i, event in enumerate(events) if event.startswith("gcloud run jobs execute")]
+        self.assertEqual(len(executes), 1, events)
+        readbacks = [
+            event for event in events[executes[0] + 1:] if event == f"GET /api/v1/jobs/{base.JOB_ID}"
+        ]
+        self.assertEqual(len(readbacks), 3)
+        self.assertEqual(seen["clock"].value, 2 * lifecycle.STAGING_LIVE_E2E_POLL_INTERVAL_SECONDS)
+
+    def test_a_job_that_never_reaches_terminal_state_fails_at_deadline(self) -> None:
+        from product_ops.deployment import staging_lifecycle as lifecycle
+
+        base = self.fx.base
+        result, seen = self._run_stage(self._routes(processed_status="running"))
+
+        self.assertFalse(result["success"])
+        proof = result["worker_idempotency"]
+        checks = {check["name"]: check["ok"] for check in proof["checks"]}
+        self.assertTrue(checks["worker:drain_trigger"])
+        failed = {name for name, ok in checks.items() if not ok}
+        self.assertEqual(failed, {"worker:terminal_success"})
+        self.assertEqual(proof["terminal_status"], "running")
+        self.assertIn("status=running", result["detail"])
+        self.assertIn(f"deadline={lifecycle.STAGING_LIVE_E2E_WORKER_DEADLINE_SECONDS}s", result["detail"])
+        readbacks = [event for event in seen["events"] if event == f"GET /api/v1/jobs/{base.JOB_ID}"]
+        self.assertGreater(len(readbacks), 1)
+        self.assertEqual(seen["clock"].value, lifecycle.STAGING_LIVE_E2E_WORKER_DEADLINE_SECONDS)
+
+    def test_true_timeout_during_drain_or_readback_fails_without_false_pass(self) -> None:
+        from product_ops.deployment import staging_lifecycle as lifecycle
+
+        base = self.fx.base
+        deadline = lifecycle.STAGING_LIVE_E2E_WORKER_DEADLINE_SECONDS
+
+        with self.subTest(phase="drain_exhausts_deadline"):
+            self.worker = {"queued": 0, "executions": 0}
+            clock = base.FakeClock()
+
+            def exhaust_during_drain() -> int:
+                clock.value += deadline
+                return 0
+
+            result, seen = self._run_stage(clock=clock, run_worker=exhaust_during_drain)
+            self.assertFalse(result["success"])
+            proof = result["worker_idempotency"]
+            checks = {check["name"]: check["ok"] for check in proof["checks"]}
+            self.assertTrue(checks["worker:drain_trigger"])
+            self.assertEqual({name for name, ok in checks.items() if not ok}, {"worker:terminal_success"})
+            self.assertEqual(proof["terminal_status"], "unverified")
+            self.assertIn("no job readback before deadline", result["detail"])
+            readbacks = [event for event in seen["events"] if event == f"GET /api/v1/jobs/{base.JOB_ID}"]
+            self.assertEqual(len(readbacks), 0)
+
+        with self.subTest(phase="readback_exhausts_deadline"):
+            self.worker = {"queued": 0, "executions": 0}
+            clock = base.FakeClock()
+
+            def slow_drain() -> int:
+                clock.value += 100.0
+                return 0
+
+            def exhaust_during_readback(_body: Any, _headers: Any) -> Any:
+                clock.value += deadline - 100.0
+                return base.terminal_job(
+                    base.JOB_ID,
+                    status="succeeded",
+                    attempts=self.worker["executions"],
+                    tenant_id=self.outputs["staging_tenant_id"],
+                )
+
+            result, seen = self._run_stage(
+                self._routes(**{f"GET /api/v1/jobs/{base.JOB_ID}": exhaust_during_readback}),
+                clock=clock,
+                run_worker=slow_drain,
+            )
+            self.assertFalse(result["success"])
+            proof = result["worker_idempotency"]
+            checks = {check["name"]: check["ok"] for check in proof["checks"]}
+            self.assertTrue(checks["worker:drain_trigger"])
+            self.assertEqual({name for name, ok in checks.items() if not ok}, {"worker:terminal_success"})
+            self.assertEqual(proof["terminal_status"], "unverified")
+            self.assertIn("no job readback before deadline", result["detail"])
+            readbacks = [event for event in seen["events"] if event == f"GET /api/v1/jobs/{base.JOB_ID}"]
+            self.assertEqual(len(readbacks), 1)
 
     def test_a_credential_bound_to_another_tenant_is_never_enqueued(self) -> None:
         for tenant_id in ("another-tenant", None):
