@@ -543,6 +543,15 @@ def _proven_time(value: Any) -> datetime | None:
     return moment if moment is not None and moment.tzinfo is not None else None
 
 
+def _has_live_process(run: dict[str, Any]) -> bool:
+    """Whether any process recorded for this run can still write or hold its slot."""
+    pids = [run.get("pid"), run.get("child_pid")]
+    for source in (run, run.get("metadata"), run.get("pending_fence")):
+        if isinstance(source, dict):
+            pids.extend(source.get("tracked_writer_pids") or [])
+    return any(pid_is_alive(pid) for pid in pids)
+
+
 def handoff_evidence_run_ids(
     state: dict[str, Any],
     *,
@@ -582,8 +591,7 @@ def handoff_evidence_run_ids(
         for run_id, run in workers.items():
             if run_id == author_id or not isinstance(run, dict) or str(run.get("task_id") or "") != task_id:
                 continue
-            pids = [run.get("pid"), run.get("child_pid"), *(run.get("tracked_writer_pids") or [])]
-            if run_id in (pending_approval_runs or ()) or any(pid_is_alive(pid) for pid in pids):
+            if run_id in (pending_approval_runs or ()) or _has_live_process(run):
                 evidence.add(run_id)
                 continue
             request = run.get("request_snapshot")
@@ -647,6 +655,9 @@ def prune_orphaned_active_workers(
     second pass a stale disk snapshot can resurrect a record the singleton
     supervisor already reaped.
 
+    Only a run without a live process is an orphan. One that still runs keeps its
+    status and its capacity; ``poll_workers`` goes on watching it until it exits.
+
     An orphan that an unsettled handoff is judged by is closed instead: it takes
     no capacity any more, but it still says who worked on the card last.
     """
@@ -661,6 +672,7 @@ def prune_orphaned_active_workers(
         if isinstance(worker, dict)
         and worker.get("status") == "manual_pending"
         and worker.get("queue_event_id") not in valid_pending_event_ids
+        and not _has_live_process(worker)
     ]
     for run_id in stale_manual_workers:
         _drop_orphan(workers, run_id, evidence)
@@ -674,6 +686,7 @@ def prune_orphaned_active_workers(
         and worker.get("status") in {"waiting_approval", "suspended_approval"}
         and worker.get("queue_event_id") not in valid_pending_event_ids
         and str(run_id) not in pending_approval_runs
+        and not _has_live_process(worker)
     ]
     for run_id in stale_approval_workers:
         _drop_orphan(workers, run_id, evidence)
@@ -1368,9 +1381,15 @@ def merge_runtime_states(
                 # run after this writer loaded state. Preserve the whole record;
                 # normal pruning owns history retention.
                 in_mem_workers[run_id] = deepcopy(disk_worker)
-                if run_id in read_as_open and disk_worker.get("status") in ACTIVE_WORKER_STATUSES:
+                if (
+                    run_id in read_as_open
+                    and disk_worker.get("status") in ACTIVE_WORKER_STATUSES
+                    and not _has_live_process(disk_worker)
+                ):
                     # This writer read it as well and reaped it. It is history
                     # now; restored as active it would be reaped on every loop.
+                    # A wrapper can be reaped before its child exits, though, and
+                    # until then the run still occupies its slot.
                     in_mem_workers[run_id]["status"] = "superseded"
             else:
                 in_mem_workers[run_id] = _merge_worker_record(

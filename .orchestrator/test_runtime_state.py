@@ -5,6 +5,8 @@ import ast
 import contextlib
 import itertools
 import json
+import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1081,6 +1083,75 @@ class HandoffEvidenceRetentionTests(settlement_paths.OwnerReviewHandoffReturnTes
                 self.assertEqual(set(saved["workers"]), {"run-1", "run-2"})
                 self.assertNotIn(saved["workers"]["run-2"]["status"], runtime_state.ACTIVE_WORKER_STATUSES)
                 self.assertFalse(self._reviewer_lease(saved)[0])
+
+    def test_a_parked_run_without_event_or_approval_keeps_its_slot_until_its_process_exits(self) -> None:
+        """Losing both anchors does not stop a process, so it must not free the slot either."""
+        owner = {}
+        reviewer = {
+            "agent_id": "codex", "logical_agent_id": "codex", "provider": "codex",
+            "request_snapshot": {"reason": "review_ready_dispatch", "metadata": {"task": self._card()}},
+        }
+        for (lane, fields), (status, pid_field) in itertools.product(
+            (("owner", owner), ("reviewer", reviewer)),
+            (
+                ("waiting_approval", "pid"),
+                ("waiting_approval", "child_pid"),  # the wrapper is gone, its child is not
+                ("suspended_approval", "pid"),
+                ("manual_pending", "pid"),
+            ),
+        ):
+            with self.subTest(lane, status=status, process=pid_field):
+                self.setUp()
+                state, _run = self._superseded_by_an_older_poll()
+                pid = self._live_process()
+                state["workers"]["run-2"] = self._run(**{
+                    "run_id": "run-2", "status": status, "queue_event_id": "evt-gone", pid_field: pid,
+                    "started_at": self._ago(5), "last_heartbeat_at": self._ago(0),
+                    "runner_status": "running", "exit_code": None, "runner_signal": None, **fields,
+                })
+                self._persist(state)
+                before = self._responsibility()
+                for watch, boot in ((False, False), (True, False), (False, True)):
+                    saved = self._tick(watch=watch, boot=boot)
+                    self.assertTrue(runtime_state.pid_is_alive(pid))
+                    self.assertIn(saved["workers"]["run-2"]["status"], runtime_state.ACTIVE_WORKER_STATUSES)
+                    self.assertTrue(supervisor.worker_counts_as_active_capacity(self.config, saved["workers"]["run-2"]))
+                    self._assert_never_returned(before)
+
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+                for _ in range(2):
+                    saved = self._tick()
+                self.assertFalse(
+                    supervisor.worker_counts_as_active_capacity(self.config, saved["workers"].get("run-2", {}))
+                )
+                if lane == "reviewer":
+                    self._assert_returned_once(saved, "run-1")
+                elif pid_field == "child_pid":
+                    # Reaping the wrapper sealed the checkout again, now under the newest owner run.
+                    self._assert_returned_once(saved, "run-2")
+                else:
+                    # It still proves that the sealed author was not the last one.
+                    self.assertIn("run-2", saved["workers"])
+                    self._assert_never_returned(before)
+                self.assertEqual(self._dispatched(), [])
+
+    def test_an_unrelated_parked_run_is_dropped_only_after_its_process_exits(self) -> None:
+        pid = self._live_process()
+        for status in ("waiting_approval", "suspended_approval", "manual_pending"):
+            with self.subTest(status):
+                state = runtime_state.default_state()
+                for run_id, run_pid in (("live", pid), ("dead", None)):
+                    state["workers"][run_id] = {
+                        "run_id": run_id, "task_id": "T-OTHER", "status": status, "queue_event_id": "evt-gone", "pid": run_pid,
+                    }
+                self._persist(state)
+                loaded = runtime_state.load_runtime_state(self.config)
+                self.assertEqual({k: v["status"] for k, v in loaded["workers"].items()}, {"live": status})
+                runtime_state.save_runtime_state(self.config, loaded)
+                saved = self._saved()["workers"]
+                self.assertEqual(saved["live"]["status"], status)
+                self.assertNotIn(saved.get("dead", {}).get("status"), runtime_state.ACTIVE_WORKER_STATUSES)
 
     def _assert_none_returns_the_card(self, cases: dict) -> None:
         sealed, _run = self._superseded_by_an_older_poll()
