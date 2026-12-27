@@ -3349,11 +3349,19 @@ def maybe_auto_commit_archive(
     if not trigger:
         bucket["last_result"] = f"no trigger: {trigger_reason}"
         return False
-    if auto_commit_archive.open_pr_exists():
+    try:
+        archive_pr_open = auto_commit_archive.open_pr_exists()
+    except auto_commit_archive.OpenPrLookupError as exc:
+        # Unknown is not "none": leasing now could publish a duplicate.
+        bucket["last_result"] = "archive PR lookup unknown"
+        bucket["last_error"] = f"open archive PR unknown, no lease requested: {exc}"
+        return False
+    if archive_pr_open:
         bucket["last_result"] = "existing archive PR"
         return False
 
-    task_id = f"{auto_commit_archive.TASK_ID_PREFIX}-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}"
+    stamp = datetime.now(UTC).strftime(auto_commit_archive.TASK_ID_TIME_FORMAT)
+    task_id = f"{auto_commit_archive.TASK_ID_PREFIX}-{stamp}"
     archive_repo = str((config.get("github_bus") or {}).get("repo") or "").strip()
     lease_request = DeliveryRequest(
         agent_id="orchestrator",
