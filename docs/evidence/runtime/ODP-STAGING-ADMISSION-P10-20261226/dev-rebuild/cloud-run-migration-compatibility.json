@@ -13,10 +13,10 @@
       "ok": true
     }
   ],
-  "correlation_id": "corr-cloud-run-compat-dev-2d6dc66845bc7284ddd4d590bf2fd4bab32a902c",
-  "generated_at": "2026-12-27T06:43:12Z",
+  "correlation_id": "corr-cloud-run-compat-dev-f26ec738153169635df5e01b206902e79244ed86",
+  "generated_at": "2026-12-27T13:47:37Z",
   "health": {
-    "correlation_id": "corr-cloud-run-compat-dev-2d6dc66845bc7284ddd4d590bf2fd4bab32a902c",
+    "correlation_id": "corr-cloud-run-compat-dev-f26ec738153169635df5e01b206902e79244ed86",
     "data_mode": "live",
     "dependencies": {
       "database": "healthy",
@@ -39,7 +39,7 @@
         "liveReady": true,
         "mode": "live",
         "operatorRepositoryProbe": {
-          "checkedAt": "2026-12-27T06:43:11.910029+00:00",
+          "checkedAt": "2026-12-27T13:47:37.538126+00:00",
           "errors": [],
           "persistenceMode": "postgresql",
           "ready": true,
@@ -191,21 +191,21 @@
     },
     "service": "oday-api",
     "status": "ok",
-    "time": "2026-12-27T06:43:11.910179+00:00",
+    "time": "2026-12-27T13:47:37.538231+00:00",
     "version": "0.1.0"
   },
   "health_probe": {
     "attempt_count": 1,
     "attempts": [
       {
-        "elapsed_seconds": 0.399,
+        "elapsed_seconds": 0.369,
         "error": "",
         "provenance": "json_object",
         "status": 200,
         "transient": false
       }
     ],
-    "elapsed_seconds": 0.399,
+    "elapsed_seconds": 0.369,
     "outcome": "answered"
   },
   "ok": true,
@@ -220,24 +220,24 @@
   "secret_values_redacted": true,
   "version": {
     "api_version": "0.1.0",
-    "correlation_id": "corr-cloud-run-compat-dev-2d6dc66845bc7284ddd4d590bf2fd4bab32a902c",
-    "release_sha": "4484d010f2725d5f3b37a1cf453d37c818ae9b44",
+    "correlation_id": "corr-cloud-run-compat-dev-f26ec738153169635df5e01b206902e79244ed86",
+    "release_sha": "aefb03a7db9f33cea007ed48283d32db4a1fbdd9",
     "service": "oday-api",
     "status": "ok",
-    "time": "2026-12-27T06:43:11.517886+00:00"
+    "time": "2026-12-27T13:47:37.168417+00:00"
   },
   "version_probe": {
     "attempt_count": 1,
     "attempts": [
       {
-        "elapsed_seconds": 0.213,
+        "elapsed_seconds": 0.176,
         "error": "",
         "provenance": "json_object",
         "status": 200,
         "transient": false
       }
     ],
-    "elapsed_seconds": 0.213,
+    "elapsed_seconds": 0.176,
     "outcome": "answered"
   },
   "web_url": "https://oday-web-2l6wuyl67q-de.a.run.app"

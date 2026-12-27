@@ -5,10 +5,10 @@
   "scope": "deploy",
   "environment": "dev",
   "github_environment": "dev",
-  "release_sha": "2d6dc66845bc7284ddd4d590bf2fd4bab32a902c",
+  "release_sha": "f26ec738153169635df5e01b206902e79244ed86",
   "task_id": "ODP-DEV-LIVE-DEPLOY-EXECUTION-001",
   "admitted": true,
-  "checked_at": "2026-12-27T06:38:24+00:00",
+  "checked_at": "2026-12-27T13:38:09+00:00",
   "variables_resolved": {
     "GCP_WORKLOAD_IDENTITY_PROVIDER": true,
     "GCP_SERVICE_ACCOUNT": true,

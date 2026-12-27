@@ -1,15 +1,15 @@
 {
   "api_invoker_authenticated": true,
-  "api_probe_elapsed_seconds": 7.488,
-  "api_url": "https://candidate-2d6dc66845bc7284-3828---oday-api-2l6wuyl67q-de.a.run.app",
+  "api_probe_elapsed_seconds": 7.291,
+  "api_url": "https://candidate-f26ec73815316963-a2da---oday-api-2l6wuyl67q-de.a.run.app",
   "checks": [
     {
-      "detail": "status=200 attempts=1 elapsed=0.8s",
+      "detail": "status=200 attempts=1 elapsed=0.7s",
       "name": "smoke:/platform/version:http",
       "ok": true
     },
     {
-      "detail": "status=200 attempts=1 elapsed=0.3s",
+      "detail": "status=200 attempts=1 elapsed=0.2s",
       "name": "smoke:/platform/health:http",
       "ok": true
     },
@@ -19,7 +19,7 @@
       "ok": true
     },
     {
-      "detail": "expected=2d6dc66845bc7284ddd4d590bf2fd4bab32a902c actual=2d6dc66845bc7284ddd4d590bf2fd4bab32a902c",
+      "detail": "expected=f26ec738153169635df5e01b206902e79244ed86 actual=f26ec738153169635df5e01b206902e79244ed86",
       "name": "smoke:/platform/version:release_sha",
       "ok": true
     },
@@ -64,7 +64,7 @@
       "ok": true
     },
     {
-      "detail": "status=200 attempts=1 elapsed=6.2s",
+      "detail": "status=200 attempts=1 elapsed=6.1s",
       "name": "smoke:/api/v1/operator/bootstrap:http",
       "ok": true
     },
@@ -84,11 +84,11 @@
       "ok": true
     }
   ],
-  "correlation_id": "corr-cloud-run-dev-2d6dc66845bc7284ddd4d590bf2fd4bab32a902c",
-  "expected_sha": "2d6dc66845bc7284ddd4d590bf2fd4bab32a902c",
-  "generated_at": "2026-12-27T06:49:17Z",
+  "correlation_id": "corr-cloud-run-dev-f26ec738153169635df5e01b206902e79244ed86",
+  "expected_sha": "f26ec738153169635df5e01b206902e79244ed86",
+  "generated_at": "2026-12-27T13:54:04Z",
   "health": {
-    "correlation_id": "corr-cloud-run-dev-2d6dc66845bc7284ddd4d590bf2fd4bab32a902c",
+    "correlation_id": "corr-cloud-run-dev-f26ec738153169635df5e01b206902e79244ed86",
     "data_mode": "live",
     "dependencies": {
       "database": "healthy",
@@ -111,7 +111,7 @@
         "liveReady": true,
         "mode": "live",
         "operatorRepositoryProbe": {
-          "checkedAt": "2026-12-27T06:49:09.903017+00:00",
+          "checkedAt": "2026-12-27T13:53:57.917808+00:00",
           "errors": [],
           "persistenceMode": "postgresql",
           "ready": true,
@@ -263,21 +263,21 @@
     },
     "service": "oday-api",
     "status": "ok",
-    "time": "2026-12-27T06:49:09.903121+00:00",
+    "time": "2026-12-27T13:53:57.917882+00:00",
     "version": "0.1.0"
   },
   "health_probe": {
     "attempt_count": 1,
     "attempts": [
       {
-        "elapsed_seconds": 0.252,
+        "elapsed_seconds": 0.219,
         "error": "",
         "provenance": "json_object",
         "status": 200,
         "transient": false
       }
     ],
-    "elapsed_seconds": 0.252,
+    "elapsed_seconds": 0.219,
     "outcome": "answered"
   },
   "ok": true,
@@ -297,14 +297,14 @@
     "attempt_count": 1,
     "attempts": [
       {
-        "elapsed_seconds": 6.185,
+        "elapsed_seconds": 6.147,
         "error": "",
         "provenance": "json_object",
         "status": 200,
         "transient": false
       }
     ],
-    "elapsed_seconds": 6.185,
+    "elapsed_seconds": 6.147,
     "outcome": "answered"
   },
   "probe_retry_policy": {
@@ -323,7 +323,7 @@
         "liveReady": true,
         "mode": "live",
         "operatorRepositoryProbe": {
-          "checkedAt": "2026-12-27T06:49:10.146397+00:00",
+          "checkedAt": "2026-12-27T13:53:58.112858+00:00",
           "errors": [],
           "persistenceMode": "postgresql",
           "ready": true,
@@ -492,38 +492,38 @@
     "attempt_count": 1,
     "attempts": [
       {
-        "elapsed_seconds": 0.241,
+        "elapsed_seconds": 0.194,
         "error": "",
         "provenance": "json_object",
         "status": 200,
         "transient": false
       }
     ],
-    "elapsed_seconds": 0.241,
+    "elapsed_seconds": 0.194,
     "outcome": "answered"
   },
   "schema_version": 1,
   "secret_values_redacted": true,
   "version": {
     "api_version": "0.1.0",
-    "correlation_id": "corr-cloud-run-dev-2d6dc66845bc7284ddd4d590bf2fd4bab32a902c",
-    "release_sha": "2d6dc66845bc7284ddd4d590bf2fd4bab32a902c",
+    "correlation_id": "corr-cloud-run-dev-f26ec738153169635df5e01b206902e79244ed86",
+    "release_sha": "f26ec738153169635df5e01b206902e79244ed86",
     "service": "oday-api",
     "status": "ok",
-    "time": "2026-12-27T06:49:09.622356+00:00"
+    "time": "2026-12-27T13:53:57.698365+00:00"
   },
   "version_probe": {
     "attempt_count": 1,
     "attempts": [
       {
-        "elapsed_seconds": 0.809,
+        "elapsed_seconds": 0.729,
         "error": "",
         "provenance": "json_object",
         "status": 200,
         "transient": false
       }
     ],
-    "elapsed_seconds": 0.809,
+    "elapsed_seconds": 0.729,
     "outcome": "answered"
   },
   "web_invoker_authenticated": false,
@@ -532,5 +532,5 @@
     "protected_redirect": true,
     "status": 307
   },
-  "web_url": "https://candidate-2d6dc66845bc7284-3828---oday-web-2l6wuyl67q-de.a.run.app"
+  "web_url": "https://candidate-f26ec73815316963-a2da---oday-web-2l6wuyl67q-de.a.run.app"
 }

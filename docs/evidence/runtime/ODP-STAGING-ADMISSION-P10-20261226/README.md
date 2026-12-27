@@ -1,33 +1,35 @@
 # ODP-STAGING-ADMISSION-P10-20261226
 
-本目錄保存 F11 遠端視覺驗收用候選進入 staging 的查核證據。現行候選是 `2d6dc66845bc7284ddd4d590bf2fd4bab32a902c`，由 `ODP-STAGING-ADMISSION-P10-20261226-DEV` 重新綁定。授權只限 staging，不含 production。本目錄不代表已部署。
+本目錄保存 F11 遠端視覺驗收用候選進入 staging 的查核證據。現行候選是 `f26ec738153169635df5e01b206902e79244ed86`，由 `ODP-STAGING-ADMISSION-P10-20261226-DEV` 重新綁定。授權只限 staging，不含 production。本目錄不代表已部署。
 
 ## 現行候選
 
-- 含 #2171、#2163、#2168、#2082，也含之後併入 dev 的 #2196 與 #2199（合併提交都是候選的祖先）。
+- 含 #2171、#2163、#2168、#2082，也含之後併入 dev 的 #2191、#2194、#2196、#2199、#2203、#2204、#2208、#2211、#1950 與 #2190（合併提交都是候選的祖先）。
 - 前一候選 `6141dc09a9b7`（build `51999207429`，由 #2180 併入 dev）已失效。#2196 改動 `product_ops/modeling/README.md`，#2199 改動 `docs/design/ODP_BUSINESS_LIVE_JOURNEYS.md` 與 `tests/e2e/test_live_journey_evidence_coverage.py`，正式 `check_candidate_ancestry` 會拒絕。
-- `4484d010f272` 也因 #2199 的兩個檔案被拒絕，沒有綁定。它的 dev auto `52062628538` 雖然以 `2d6dc66845bc` 為 workflow head，部署的是 `4484d010f272`，沒有納入本候選證據。
+- `2d6dc66845bc`（build `52066492976`）已失效：#2204 改動 `models/model_ready/contracts.py` 與 `tests/integration/test_model_training_release.py`。該綁定只存在於本分支的 `d83e04f465`，沒有併入 dev。
+- `f8d24e0a9214`（build `52077636446`）已失效，沒有綁定：#2211 改動 `apps/data_platform/store.py` 與 `tests/integration/test_order_run_settlement.py`，#1950 改動 `scripts/restart-supervisor.sh`、`scripts/supervisor_watchdog_install.py` 與 `scripts/test_supervisor_watchdog_install.py`。
+- `aefb03a7db9f` 與 `9b20dcd42419` 沒有建置：前者被 #1950 拒絕，後者被 #2190 的 `models/sitescore/opening_outcome.py`、`product_ops/modeling/sitescore_outcome_benchmark.py` 與 `tests/models/test_sitescore_opening_outcome.py` 拒絕。
 - 綁定後若再有非證據類改動併入 dev，本候選同樣失效，必須重建。
 
 ## 查核結果
 
 | 項目 | 結果 |
 |---|---|
-| merge_group CI `52049559613`（第 1 次） | `success`，30 個 job 中 29 個成功、1 個略過；沒有其他 attempt |
-| push CI `52058835829`（第 1 次） | `success`，30 個 job 全部成功；沒有其他 attempt |
-| staging build `52066492976`（第 1 次） | `success`，2 個 job 成功、5 個略過；core-ops，`rollback_release` 為 `odp-23959badb6e5`；沒有租約，沒有部署 |
-| staging manifest | `sha256:23f0043d00bb7873870341c0f6baa49eb12c838b067faecb30edc68d25f941fa`（檔案 SHA256 `ab186a47a576fa577d50da603cc04826f6a0e710ec7776cdcf24c976966c694c`），`docs/evidence/gates/RELEASE_MANIFEST.json` 與 build 成品逐位元組一致 |
-| dev auto `52064363033`（第 1 次） | `success`，4 個 job 成功、3 個略過；`release_id=odp-2d6dc66845bc`，`dev-admin`，dev manifest `sha256:0585e9a8adb4a37c1eac8f5323782b49fd19269fc87e270bcc28f34e8befbac8` |
-| dev 實機驗證 | `live-e2e-gate` `84/84`（0 blocker）、`cloud-run-preflight` `65/65`、`cloud-run-smoke` `16/16`、migration/worker/scheduler job 各 `7/7`、`public-egress-probe` `passed`（預期 denied） |
-| dev migration compatibility | `2/2`。這項在切換前檢查上一版 `4484d010f272` 的 API/Web，不是新版的 smoke |
-| npm audit（staging 與 dev build） | 都是 `passed`（0 critical / 0 high / 1 moderate / 0 low，門檻為 `high`） |
+| merge_group CI `52094103687`（第 1 次） | `success`，30 個 job 中 29 個成功、1 個略過；沒有其他 attempt |
+| push CI `52100675469`（第 1 次） | `success`，30 個 job 全部成功；沒有其他 attempt |
+| staging build `52100742650`（第 1 次） | `success`，2 個 job 成功、5 個略過；core-ops，`rollback_release` 為 `odp-23959badb6e5`；沒有租約，沒有部署 |
+| staging manifest | `sha256:65ccb2c33efc8f8209c76d03799b00d9f1f1c978499d7e82fa00d23d02edf612`（檔案 SHA256 `a6833ec9c4708b22aee5e22b2baf5fd3c575a5b0b5987392f62eba4d78ab4f02`），`docs/evidence/gates/RELEASE_MANIFEST.json` 與 build 成品逐位元組一致 |
+| dev auto `52112094981`（第 1 次） | `success`，4 個 job 成功、3 個略過；`release_id=odp-f26ec7381531`，`dev-admin`，dev manifest `sha256:b1a6b062acead6423966f05d286018b412f35e2b0f0dede94efe6dc9ffc8aeb7` |
+| dev 實機驗證 | `live-e2e-gate` `84/84`（0 blocker）、`cloud-run-preflight` `65/65`、`cloud-run-smoke` `16/16`、migration `7/7`、worker `7/7`、scheduler `7/7`、`public-egress-probe` `passed`（預期 denied） |
+| dev migration compatibility | `2/2`。這項在切換前檢查上一版 `aefb03a7db9f` 的 API/Web，不是新版的 smoke |
+| npm audit | staging build `passed`（0 critical / 0 high / 1 moderate / 0 low），dev build `passed`（0 critical / 0 high / 1 moderate / 0 low），門檻為 `high` |
 
 dev 的 `dev-admin` 範圍回報完整業務驗收為 `NOT_ADMITTED`，也不聲稱模型就緒。
 
 ## 原始成品
 
-- `staging-rebuild/`：build `52066492976` 的 5 份成品。
-- `dev-rebuild/`：dev auto `52064363033` 的 15 份成品。`release-environment-receipt.json` 取自 deploy 階段。
+- `staging-rebuild/`：build `52100742650` 的 5 份成品。
+- `dev-rebuild/`：dev auto `52112094981` 的 15 份成品。`release-environment-receipt.json` 取自 deploy 階段。
 - `candidate-ci-rebuild.json`：各 run 的逐 job 結果，以及每份成品的來源 run、attempt、成品名稱、成品 ID、大小與 SHA256。
 - 兩份只記摘要、沒有存檔：dev 的 `deployed-release-manifest-dev` 與 `dev-rebuild/RELEASE_MANIFEST.json` 逐位元組一致；dev build 階段的環境收據與 deploy 階段同名。
 
@@ -47,7 +49,7 @@ dev 的 `dev-admin` 範圍回報完整業務驗收為 `NOT_ADMITTED`，也不聲
 
 母卡 `ODP-STAGING-ADMISSION-P10-20261226` 要做的事：
 
-- 簽發前重查 dev 與候選的祖先關係，再用上表的候選 SHA、manifest digest 與 run `52066492976` 登記部署請求。
+- 簽發前重查 dev 與候選的祖先關係，再用上表的候選 SHA、manifest digest 與 run `52100742650` 登記部署請求。
 - 由使用者本人核准 staging 部署，核對 web 與 api 版本等於候選 SHA，並回寫 `ODP-P10-REMOTE-VISUAL-APPROVAL-001`。
 - 補 gate-2 延後的資料新鮮度與血緣證據。
 

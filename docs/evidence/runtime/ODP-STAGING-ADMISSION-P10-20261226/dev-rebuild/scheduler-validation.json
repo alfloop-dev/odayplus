@@ -36,16 +36,16 @@
       "ok": true
     }
   ],
-  "execution_image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-scheduler@sha256:89ce8d57a497b1140b06d25b0b035243ce099e43a0a8cc34f5032dcb1efebf30",
-  "execution_job_name": "oday-scheduler-r-2d6dc66845bc",
-  "execution_name": "oday-scheduler-r-2d6dc66845bc-vdlkn",
-  "expected_sha": "2d6dc66845bc7284ddd4d590bf2fd4bab32a902c",
-  "generated_at": "2026-12-27T06:48:04Z",
-  "job_image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-scheduler@sha256:89ce8d57a497b1140b06d25b0b035243ce099e43a0a8cc34f5032dcb1efebf30",
+  "execution_image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-scheduler@sha256:627617d8473ab6c5fc023e06cfd5c24c5b244d8f9a0f88266c8f6cb6a528c2f7",
+  "execution_job_name": "oday-scheduler-r-f26ec7381531",
+  "execution_name": "oday-scheduler-r-f26ec7381531-7stgr",
+  "expected_sha": "f26ec738153169635df5e01b206902e79244ed86",
+  "generated_at": "2026-12-27T13:52:52Z",
+  "job_image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-scheduler@sha256:627617d8473ab6c5fc023e06cfd5c24c5b244d8f9a0f88266c8f6cb6a528c2f7",
   "job_kind": "scheduler",
-  "job_name": "oday-scheduler-r-2d6dc66845bc",
+  "job_name": "oday-scheduler-r-f26ec7381531",
   "ok": true,
-  "release_sha": "2d6dc66845bc7284ddd4d590bf2fd4bab32a902c",
+  "release_sha": "f26ec738153169635df5e01b206902e79244ed86",
   "required_secret_env_vars": [
     "ODAY_DATABASE_URL"
   ],
