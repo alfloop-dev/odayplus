@@ -148,19 +148,24 @@ test("explicit read-only Find Areas map and address search smoke", async ({ page
     await expect(page.getByTestId("heat-zone-map-unavailable")).toHaveCount(0);
 
     const status = page.getByTestId("heat-zone-map-status");
+    await expect(status).toBeVisible();
     await expect(status).toHaveAttribute("data-tile-source", "live");
     await expect(status).toContainText(expectedAttribution);
 
+    const visibleTermsLink = page.getByTestId("heat-zone-map-terms-link");
+    await expect(visibleTermsLink).toBeVisible();
+    await expect(visibleTermsLink).toHaveAttribute("href", expectedTermsUrl);
+
     const boundaryBar = page.getByTestId("map-boundary-config");
-    await expect(boundaryBar).toBeVisible();
+    await expect(boundaryBar).toBeAttached();
     await expect(boundaryBar).toContainText("Tiles: configured");
     await expect(boundaryBar).toContainText("Geocoder: configured");
     await expect(boundaryBar).toContainText(`Attribution: ${expectedAttribution}`);
     await expect(boundaryBar).not.toContainText("local fallback");
     await expect(boundaryBar).not.toContainText("Terms: local fixture");
 
-    const termsLink = boundaryBar.getByRole("link", { name: "Terms", exact: true });
-    await expect(termsLink).toBeVisible();
+    const termsLink = boundaryBar.locator("a");
+    await expect(termsLink).toBeAttached();
     await expect(termsLink).toHaveAttribute("href", expectedTermsUrl);
 
     await expect

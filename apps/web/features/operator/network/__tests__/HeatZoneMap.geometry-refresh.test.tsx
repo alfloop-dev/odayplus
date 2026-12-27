@@ -258,4 +258,31 @@ describe("map viewport follows a real geometry replacement", () => {
     expect(maps.instances).toHaveLength(0);
   });
 
+  it("renders a visible terms link in live mode only for valid http(s) URLs", () => {
+    vi.stubEnv("NEXT_PUBLIC_ODP_MAP_TILE_URL", "https://tiles.example.invalid/{z}/{x}/{y}.png");
+    vi.stubEnv("NEXT_PUBLIC_ODP_GEOCODER_URL", "https://geocoder.example.invalid/search");
+    vi.stubEnv("NEXT_PUBLIC_ODP_MAP_ATTRIBUTION", "Synthetic Map Attribution");
+    vi.stubEnv("NEXT_PUBLIC_ODP_MAP_TERMS_URL", "https://tiles.example.invalid/terms");
+    const geometry: GeoJSON.Polygon = { type: "Polygon", coordinates: [[[121.5, 25], [121.51, 25], [121.5, 25.01], [121.5, 25]]] };
+    const native = { ...zone("native-terms", [121.5, 25]), h3: "8928308280fffff", geometry };
+    const { unmount } = render(<HeatZoneMap zones={[native]} listings={[]} candidates={[]} selectedZoneId={native.id}
+      freshness={freshness} productionMode dataSource="api" caption="HeatZone Lens：需求熱度" />);
+    const link = screen.getByTestId("heat-zone-map-terms-link");
+    expect(link).toBeVisible();
+    expect(link).toHaveAttribute("href", "https://tiles.example.invalid/terms");
+    unmount();
+
+    vi.stubEnv("NEXT_PUBLIC_ODP_MAP_TERMS_URL", "javascript:alert(1)");
+    const bad = render(<HeatZoneMap zones={[native]} listings={[]} candidates={[]} selectedZoneId={native.id}
+      freshness={freshness} productionMode dataSource="api" caption="HeatZone Lens：需求熱度" />);
+    expect(screen.queryByTestId("heat-zone-map-terms-link")).toBeNull();
+    bad.unmount();
+
+    vi.stubEnv("NEXT_PUBLIC_ODP_MAP_TILE_URL", "");
+    vi.stubEnv("NEXT_PUBLIC_ODP_MAP_TERMS_URL", "https://tiles.example.invalid/terms");
+    render(<HeatZoneMap zones={[native]} listings={[]} candidates={[]} selectedZoneId={native.id}
+      freshness={freshness} productionMode={false} dataSource="fixture" caption="HeatZone Lens：需求熱度" />);
+    expect(screen.queryByTestId("heat-zone-map-terms-link")).toBeNull();
+  });
+
 });

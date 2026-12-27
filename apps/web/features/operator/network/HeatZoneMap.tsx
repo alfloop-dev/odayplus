@@ -152,6 +152,7 @@ export function HeatZoneMap({
     !boundaryConfig.geocoderFault;
   const productionMapReady = liveProviderConfigured && dataSource === "api" && !runtimeError;
   const liveTiles = Boolean(boundaryConfig.tileUrl) && !boundaryConfig.tileUrl.startsWith("mock://") && !boundaryConfig.tileFault;
+  const safeTermsUrl = safeExternalHttpUrl(boundaryConfig.termsUrl);
 
   const lensScoreById = useMemo(
     () => (lensScores ? new Map(lensScores.map((entry) => [entry.id, entry] as const)) : null),
@@ -485,7 +486,7 @@ export function HeatZoneMap({
         <span>Tiles: {boundaryConfig.tileUrl ? "configured" : "local fallback"}</span>
         <span>Geocoder: {boundaryConfig.geocoderUrl ? "configured" : "local fallback"}</span>
         <span>Attribution: {boundaryConfig.attribution}</span>
-        {boundaryConfig.termsUrl ? <a href={boundaryConfig.termsUrl}>Terms</a> : <span>Terms: local fixture</span>}
+        {safeTermsUrl ? <a href={safeTermsUrl}>Terms</a> : <span>Terms: local fixture</span>}
       </div>
       {missingGeometryCount > 0 ? (
         <div className={styles.boundaryAlert} data-testid="map-geometry-unavailable" role="status">
@@ -564,6 +565,19 @@ export function HeatZoneMap({
           {caption
             ? `${caption} · ${liveTiles ? `底圖 ${boundaryConfig.attribution || "已設定圖磚"}` : "示意底圖（離線）· 座標為 POC 示意"}`
             : `資料 ${freshness.status} · 快照 ${freshness.sourceSnapshotId || "未知"} · 模型 ${freshness.modelVersion || "未知"}`}
+          {liveTiles && safeTermsUrl ? (
+            <>
+              {" · "}
+              <a
+                data-testid="heat-zone-map-terms-link"
+                href={safeTermsUrl}
+                rel="noopener noreferrer"
+                target="_blank"
+              >
+                圖磚條款
+              </a>
+            </>
+          ) : null}
           {candidates.some((candidate) => candidate.coordinates === null) ? (
             <span data-testid="map-unlocated-candidates" role="status">
               <br />{candidates.filter((candidate) => candidate.coordinates === null).length} 個候選點尚無已驗證座標，未顯示地圖標記；可在候選點清單查看。
@@ -581,6 +595,17 @@ export function HeatZoneMap({
       </div>
     </section>
   );
+}
+
+function safeExternalHttpUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "https:" || parsed.protocol === "http:" ? trimmed : "";
+  } catch {
+    return "";
+  }
 }
 
 function readMapBoundaryConfig(productionMode: boolean): MapBoundaryConfig {
