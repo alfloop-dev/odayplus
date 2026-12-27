@@ -8,9 +8,10 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -202,6 +203,236 @@ class SupervisorWatchdogTests(unittest.TestCase):
         self.assertEqual(result["reason"], "missing_pid")
         self.assertFalse(result["lock_held"])
 
+    def select(self, runtime: Path) -> str:
+        """Select ``runtime`` anew and return what a rollout tells the start it then asks for."""
+        link = self.root / "runtime-current"
+        link.unlink(missing_ok=True)
+        link.symlink_to(runtime)
+        return common.runtime_selection_token(link, common.link_identity(link))
+
+    def test_start_bound_to_a_selection_spends_nothing_once_it_is_not_its_own(self) -> None:
+        """No stop, no start, no restart attempt and no safe mode at the cost of whoever took over."""
+        self.write_state({"supervisor": {"last_heartbeat_at": "2026-01-01T00:00:00Z"}})
+        before = self.state_file.read_bytes()
+        mine = self.select(common.ROOT)
+        for case, token, lock_held, expected in (
+            ("another start is alive", lambda: mine, True, "supervisor_started_elsewhere:stale_heartbeat"),
+            ("selected again", lambda: (self.select(common.ROOT), mine)[1], False, "selection_lost:"),
+            ("unusable", lambda: "{}", False, "selection_lost:unusable"),
+            ("of another checkout", lambda: self.select(self.root), False, "selection_lost:"),
+        ):
+            with self.subTest(case), \
+                 mock.patch.dict(os.environ, {common.RUNTIME_SELECTION_ENV_VAR: token()}), \
+                 mock.patch.object(supervisor_watchdog, "resource_snapshot", return_value=self.ok_resource()), \
+                 mock.patch.object(supervisor_watchdog, "supervisor_lock_held", return_value=lock_held), \
+                 mock.patch.object(supervisor_watchdog, "stop_live_supervisor") as stop, \
+                 mock.patch.object(supervisor_watchdog, "start_supervisor") as start:
+                result = supervisor_watchdog.run_watchdog(self.config, restart=True)
+                self.assertEqual(result["decision"], "suppress_restart")
+                self.assertTrue(result["reason"].startswith(expected), result["reason"])
+                stop.assert_not_called()
+                start.assert_not_called()
+                self.assertEqual(result["restart_count_window"], 0)
+                self.assertEqual(self.state_file.read_bytes(), before)
+
+    def test_start_bound_to_a_selection_is_left_to_its_rollout_to_charge(self) -> None:
+        """The rollout charges it once it is settled, or takes back whatever it left behind."""
+        settings = supervisor_watchdog.watchdog_settings(self.config)
+        cron = self.attempt(7, 60, datetime.now(UTC))
+        supervisor_watchdog.charge_restart(self.config, settings, cron)
+        before = (self.root / "watchdog-state.json").read_bytes()
+        with mock.patch.dict(os.environ, {common.RUNTIME_SELECTION_ENV_VAR: self.select(common.ROOT)}), \
+             mock.patch.object(supervisor_watchdog, "resource_snapshot", return_value=self.ok_resource()), \
+             mock.patch.object(supervisor_watchdog, "budget_suppression_reason", return_value=None), \
+             mock.patch.object(supervisor_watchdog, "start_supervisor", return_value=(999, self.root / "r.log")):
+            result = supervisor_watchdog.run_watchdog(self.config, restart=True)
+        self.assertEqual((result["decision"], result["attempt"]["new_pid"]), ("restart_supervisor", 999))
+        self.assertEqual((self.root / "watchdog-state.json").read_bytes(), before)
+
+        def attempts() -> list[object]:
+            return supervisor_watchdog.load_watchdog_state(self.config, settings)["restart_attempts"]
+
+        def safe_mode() -> object:
+            return json.loads(self.state_file.read_text())["watchdog"]["safe_mode_until"]
+
+        self.assertIsNotNone(safe_mode())
+        supervisor_watchdog.charge_restart(self.config, settings, result["attempt"])
+        self.assertEqual(attempts(), [cron, result["attempt"]])
+        supervisor_watchdog.refund_restart(self.config, settings, {"new_pid": 998})
+        self.assertEqual(attempts(), [cron, result["attempt"]])
+        self.assertIsNotNone(safe_mode())
+        supervisor_watchdog.refund_restart(self.config, settings, {"new_pid": 999})
+        self.assertEqual(attempts(), [cron])
+        self.assertIsNone(safe_mode())
+
+    def attempt(self, new_pid: int, age: int, now: datetime) -> dict[str, object]:
+        at = supervisor_watchdog.isoformat_utc(now - timedelta(seconds=age))
+        return {"at": at, "reason": "pid_not_alive", "new_pid": new_pid, "log_path": f"{new_pid}-{at}.log"}
+
+    def test_refund_withdraws_only_a_circuit_that_has_lost_its_ground(self) -> None:
+        now = datetime.now(UTC).replace(microsecond=0)
+        lost = self.attempt(999, 60, now)
+        until = supervisor_watchdog.isoformat_utc(now + timedelta(seconds=1800))
+        window, hour = "restart_budget_window_exhausted", "restart_budget_hour_exhausted"
+        # Limits, ages of the other attempts, why the circuit opened, 30 seconds ago, and what holds afterwards.
+        for case, limits, others, reason, expected in (
+            ("window", (1, 9), (), window, None),
+            ("window, others before it", (2, 9), (1000, 120), window, None),
+            ("window, others enough", (2, 9), (180, 120), window, "watchdog_circuit_open"),
+            ("window, others enough then but not now", (1, 9), (920,), window, "watchdog_circuit_open"),
+            ("window, others enough now but not then", (1, 9), (10,), window, window),
+            ("hour", (9, 1), (), hour, None),
+            ("hour, others enough", (9, 1), (1800,), hour, "watchdog_circuit_open"),
+            ("hour, others too old", (9, 1), (4000,), hour, None),
+            ("window lost, hour still spent", (1, 2), (1800, 1700), window, "watchdog_circuit_open"),
+            ("another ground", (1, 9), (), "resource_pressure:load_above_threshold", "watchdog_circuit_open"),
+            ("never opened", (1, 9), (), None, None),
+            ("backoff of another start", (9, 9), (20,), None, "restart_backoff_active"),
+        ):
+            with self.subTest(case):
+                self.config["watchdog"].update(
+                    max_restarts_per_window=limits[0], max_restarts_per_hour=limits[1], backoff_schedule_seconds=[30],
+                )
+                settings = supervisor_watchdog.watchdog_settings(self.config)
+                kept = [self.attempt(index, age, now) for index, age in enumerate(others, start=1)]
+                circuit = {
+                    "open": reason is not None, "reason": reason, "until": until,
+                    "opened_at": supervisor_watchdog.isoformat_utc(now - timedelta(seconds=30)),
+                }
+                attempts = sorted([*kept, lost], key=lambda entry: str(entry["at"]))
+                supervisor_watchdog.save_watchdog_state(
+                    self.config, {"restart_attempts": attempts, "circuit": dict(circuit)}, settings,
+                )
+                supervisor_watchdog.refund_restart(self.config, settings, lost)
+                state = supervisor_watchdog.load_watchdog_state(self.config, settings)
+                self.assertEqual(state["restart_attempts"], kept)
+                if expected == "watchdog_circuit_open":
+                    self.assertEqual(state["circuit"], circuit)
+                # A second refund finds nothing of its own, whatever was written since.
+                before = (self.root / "watchdog-state.json").read_bytes()
+                supervisor_watchdog.refund_restart(self.config, settings, lost)
+                self.assertEqual((self.root / "watchdog-state.json").read_bytes(), before)
+                self.assertEqual(supervisor_watchdog.budget_suppression_reason(state, now, settings), expected)
+
+    def test_refund_takes_neither_a_reused_pid_nor_the_safe_mode_of_another_start(self) -> None:
+        now = datetime.now(UTC).replace(microsecond=0)
+        settings = supervisor_watchdog.watchdog_settings(self.config)
+        earlier, lost, winner = self.attempt(999, 7200, now), self.attempt(999, 0, now), self.attempt(7, 0, now)
+        for case, others, safe_mode_kept in (("alone", [earlier], False), ("same second", [earlier, winner], True)):
+            # A version that charges the start itself reports only these two.
+            for start in (lost, {key: lost[key] for key in ("new_pid", "log_path")}):
+                with self.subTest(case, known=sorted(start)):
+                    self.write_state({"watchdog": {"safe_mode_started_at": lost["at"], "safe_mode_until": "later"}})
+                    supervisor_watchdog.save_watchdog_state(
+                        self.config, {"restart_attempts": [*others, lost]}, settings,
+                    )
+                    supervisor_watchdog.refund_restart(self.config, settings, start)
+                    state = supervisor_watchdog.load_watchdog_state(self.config, settings)
+                    self.assertEqual(state["restart_attempts"], others)
+                    until = json.loads(self.state_file.read_text())["watchdog"]["safe_mode_until"]
+                    self.assertEqual(until, "later" if safe_mode_kept else None)
+
+    def test_refund_tells_starts_of_the_same_second_apart(self) -> None:
+        now = datetime.now(UTC).replace(microsecond=0)
+        settings = supervisor_watchdog.watchdog_settings(self.config)
+        name, earlier = supervisor_watchdog.new_start_id(now), now - timedelta(seconds=5)
+        self.assertNotEqual(name, supervisor_watchdog.new_start_id(now))
+        named = {**self.attempt(999, 0, now), "start_id": name}
+        unnamed = self.attempt(999, 0, now)
+        for case, lost, safe_mode_id, kept in (
+            ("its own", named, name, False),
+            ("of another start", named, supervisor_watchdog.new_start_id(now), True),
+            ("of an older version", named, None, True),
+            ("a named one is not an older version's", unnamed, name, True),
+            # An older version leaves the name of the safe mode it replaces.
+            ("name left from before", unnamed, supervisor_watchdog.new_start_id(earlier), False),
+        ):
+            with self.subTest(case):
+                self.write_state({"watchdog": {
+                    "safe_mode_started_at": lost["at"], "safe_mode_start_id": safe_mode_id, "safe_mode_until": "later",
+                }})
+                supervisor_watchdog.save_watchdog_state(self.config, {"restart_attempts": [lost]}, settings)
+                supervisor_watchdog.refund_restart(self.config, settings, lost)
+                until = json.loads(self.state_file.read_text())["watchdog"]["safe_mode_until"]
+                self.assertEqual(until, "later" if kept else None)
+
+    def test_recorded_start_is_the_last_one_with_that_pid(self) -> None:
+        now = datetime.now(UTC).replace(microsecond=0)
+        settings = supervisor_watchdog.watchdog_settings(self.config)
+        reused, running = self.attempt(999, 7200, now), self.attempt(999, 5, now)
+        supervisor_watchdog.save_watchdog_state(
+            self.config, {"restart_attempts": [reused, running, self.attempt(7, 1, now)]}, settings,
+        )
+        self.assertEqual(supervisor_watchdog.recorded_start(self.config, settings, 999), running)
+        self.assertIsNone(supervisor_watchdog.recorded_start(self.config, settings, 998))
+
+    def test_late_charge_does_not_shorten_the_backoff_of_a_later_attempt(self) -> None:
+        now = datetime.now(UTC).replace(microsecond=0)
+        settings = {**supervisor_watchdog.watchdog_settings(self.config), "backoff_schedule_seconds": [30]}
+        later, late = self.attempt(7, 10, now), self.attempt(999, 60, now)
+        for attempt in (later, late):
+            supervisor_watchdog.charge_restart(self.config, settings, attempt)
+        state = supervisor_watchdog.load_watchdog_state(self.config, settings)
+        self.assertEqual(state["restart_attempts"], [late, later])
+        settings["max_restarts_per_window"] = 9
+        self.assertEqual(
+            supervisor_watchdog.budget_suppression_reason(state, now, settings), "restart_backoff_active",
+        )
+
+    def test_scheduled_run_and_charge_or_refund_do_not_overwrite_each_other(self) -> None:
+        """The run has read the restart state and writes it back only after the other one has begun."""
+        now = datetime.now(UTC).replace(microsecond=0)
+        self.config["watchdog"].update(max_restarts_per_window=1)
+        settings = supervisor_watchdog.watchdog_settings(self.config)
+        lost = self.attempt(999, 60, now)
+        for name, before, after in (("charge_restart", [], [lost]), ("refund_restart", [lost], [])):
+            with self.subTest(name):
+                supervisor_watchdog.save_watchdog_state(self.config, {"restart_attempts": before}, settings)
+                self.write_state({})
+                change = threading.Thread(
+                    target=getattr(supervisor_watchdog, name), args=(self.config, settings, lost),
+                )
+
+                def read_then_overtaken(*_args: object, change=change) -> dict[str, object]:
+                    change.start()
+                    change.join(timeout=0.5)
+                    return self.ok_resource()
+
+                with mock.patch.object(supervisor_watchdog, "resource_snapshot", read_then_overtaken):
+                    result = supervisor_watchdog.run_watchdog(self.config)
+                change.join(timeout=30)
+                state = supervisor_watchdog.load_watchdog_state(self.config, settings)
+                self.assertEqual(state["restart_attempts"], after)
+                self.assertFalse(state["circuit"]["open"])
+                self.assertEqual(result["reason"].endswith("exhausted"), bool(before))
+
+    def test_run_bound_to_a_selection_does_not_wait_for_the_restart_state(self) -> None:
+        settings = supervisor_watchdog.watchdog_settings(self.config)
+        path = supervisor_watchdog.watchdog_state_path(self.config, settings)
+        self.write_state({})
+        with supervisor_watchdog.runtime_state_transaction_lock(path), \
+             mock.patch.dict(os.environ, {common.RUNTIME_SELECTION_ENV_VAR: self.select(common.ROOT)}), \
+             mock.patch.object(supervisor_watchdog, "resource_snapshot", return_value=self.ok_resource()):
+            run = threading.Thread(target=supervisor_watchdog.run_watchdog, args=(self.config,), daemon=True)
+            run.start()
+            run.join(timeout=30)
+            self.assertFalse(run.is_alive())
+
+    def test_run_for_a_lost_selection_exits_before_it_reads_or_records_anything(self) -> None:
+        lost = self.select(common.ROOT)
+        self.select(common.ROOT)
+        for token, runs in ((lost, False), (self.select(common.ROOT), True)):
+            with self.subTest(runs=runs), \
+                 mock.patch.dict(os.environ, {common.RUNTIME_SELECTION_ENV_VAR: token}), \
+                 mock.patch.object(sys, "argv", ["supervisor_watchdog.py", "--restart"]), \
+                 mock.patch.object(supervisor_watchdog, "authoritative_status_root", return_value=None) as root, \
+                 mock.patch.object(supervisor_watchdog, "load_config", return_value=self.config), \
+                 mock.patch.object(
+                     supervisor_watchdog, "run_watchdog", return_value={"decision": "observe_only", "reason": "test"},
+                 ) as run:
+                self.assertEqual(supervisor_watchdog.main(), 0 if runs else os.EX_TEMPFAIL)
+                self.assertEqual((root.called, run.called), (runs, runs))
+
     def test_safe_mode_uses_canonical_runtime_state_writer(self) -> None:
         runtime_state = {"workers": {"worker-1": {"status": "running"}}}
         now = datetime.now(UTC)
@@ -215,7 +446,7 @@ class SupervisorWatchdogTests(unittest.TestCase):
                 "stale_heartbeat",
             )
 
-        save_state.assert_called_once_with(self.config, runtime_state)
+        save_state.assert_called_once_with(self.config, runtime_state, enters_safe_mode=True)
         self.assertEqual(runtime_state["watchdog"]["safe_mode_reason"], "stale_heartbeat")
 
 
