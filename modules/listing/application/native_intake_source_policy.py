@@ -751,7 +751,9 @@ class NativeIntakeSourcePolicyOwner:
                 return replace(classified, target_state="QUARANTINED", effective_policy="POLICY_UNKNOWN",
                     reason_code="MANUAL_SOURCE_TENANT_SCOPE_UNVERIFIED", permission="intake.quarantine",
                     audit_action="intake.quarantined.v1", valid_until=None)
-        from modules.listing.application.native_intake_requester_authority import _check_pure_boundary
+        from modules.listing.application.native_intake_requester_authority import (
+            _check_pure_boundary,
+        )
 
         _check_pure_boundary(before)
         return classified

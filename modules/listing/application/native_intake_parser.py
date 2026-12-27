@@ -143,7 +143,7 @@ class NativeIntakeParserOwner:
                         or self.auth.decode(self.queue.get(job_id)) != (tenant, generation)):
                     raise NativeParserConflict("NATIVE_PARSER_ADMISSION_REPLAY_CHANGED")
                 self._confirm(intake, release_id, generation, binding, context.attempt_token, before)
-                _check_pure_boundary(before)
+                before()
                 return receipt
             if row is not None or physical_row is not None:
                 raise NativeParserConflict("NATIVE_PARSER_PARTIAL_ADMISSION_REJECTED")
@@ -192,7 +192,10 @@ class NativeIntakeParserOwner:
             # Reconstruct current prerequisites at the last positive boundary;
             # no initial context becomes a cached authority grant.
             self._confirm(intake, release_id, 1, binding, context.attempt_token, before)
-            _check_pure_boundary(before)
+            # The SQL bound also includes source valid_until, which can be
+            # earlier than the original monotonic root. Retain this final
+            # observation even though there is no further business SQL.
+            before()
             return receipt
 
     def admit_partition(self, tenant, *, source_id, release_id, limit, cursor=None):

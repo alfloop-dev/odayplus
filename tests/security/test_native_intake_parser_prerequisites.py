@@ -6,6 +6,9 @@ from uuid import uuid4
 
 import pytest
 
+from modules.listing.application.native_intake_assisted_entry_policy import (
+    NativeAssistedEntryConflict,
+)
 from modules.listing.application.native_intake_parser_input import NativeParserManualInputReader
 from modules.listing.application.native_intake_parser_job_proof import NativeParserJobProof
 from modules.listing.application.native_intake_parser_policy import (
@@ -20,6 +23,8 @@ from modules.listing.application.native_intake_parser_prerequisites import (
     native_parser_run_id,
 )
 from modules.listing.application.native_intake_parser_runs import CanonicalNativeParserRunRepository
+from modules.listing.application.native_intake_pending_commands import NativeIntakeCommandBudget
+from modules.listing.application.native_intake_requester_authority import _check_pure_boundary
 from tests.security.test_native_intake_parser_policy import TENANT
 from tests.security.test_native_intake_parser_policy import configured as configured
 from tests.security.test_native_parser_artifacts import artifact_case as artifact_case
@@ -74,6 +79,37 @@ def test_parser_budget_uses_current_sql_clock_without_resetting_original_either_
     assert len(settings) == 2 and all(p[0] == p[1] for p in settings)
     values = [int(p[0][:-2]) for p in settings]
     assert 1 <= values[1] < values[0] <= 749
+
+
+@pytest.mark.parametrize("budget_type", [NativeIntakeCommandBudget, NativeParserCommandBudget])
+def test_pure_return_checks_keep_original_deadlines_without_sql_or_timeout_changes(budget_type):
+    engine = RecordingEngine()
+    before = budget_type(NativeParserSQLClock(engine))
+    original = before.deadline, before._monotonic_deadline
+    calls, settings = list(engine.calls), list(engine.settings)
+    _check_pure_boundary(before)
+    assert engine.calls == calls and engine.settings == settings
+    assert (before.deadline, before._monotonic_deadline) == original
+    before._monotonic_deadline = time.monotonic() - 1
+    error_type = NativeParserConflict if budget_type is NativeParserCommandBudget else NativeAssistedEntryConflict
+    with pytest.raises(error_type, match="ROOT_DEADLINE_EXPIRED$"):
+        _check_pure_boundary(before)
+    assert engine.calls == calls and engine.settings == settings and before.deadline == original[0]
+
+
+def test_pure_return_checks_preserve_unknown_and_overridden_callback_semantics():
+    calls = []
+
+    def unknown():
+        calls.append("unknown")
+
+    class SpecializedBudget(NativeParserCommandBudget):
+        def __call__(self):
+            calls.append("specialized")
+
+    _check_pure_boundary(unknown)
+    _check_pure_boundary(SpecializedBudget(NativeParserSQLClock(RecordingEngine())))
+    assert calls == ["unknown", "specialized"]
 
 
 def test_fresh_sql_clock_expiry_never_writes_timeouts_or_starts_another_root():

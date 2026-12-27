@@ -1,0 +1,1225 @@
+{
+  "task_id": "DEV-FIX-B35D37E9077FD32D",
+  "status": "incremental evidence; NOT ready for review or migration acceptance",
+  "baseline_sha": "5d49060055492d9db46f36890e610dcbdf79824d",
+  "product_anchor_sha": "90a1c2328e09",
+  "scratch": "/home/lupin/odayplus/.orchestrator/worker-runtime/scratch/pi-20261227T212951Z-e1f32102",
+  "probe_sha256": "15ffb6fd199416141e071d66063d1c0f2b7b4c922ddc989c91cc90cf339e5b6d",
+  "sql_count_boundary": "psycopg.Cursor.execute on admission thread; no parameters recorded; BEGIN/COMMIT protocol messages excluded",
+  "trials": {
+    "tcp-idle-cursor": {
+      "raw_trace": "tcp-idle-cursor-probe.json",
+      "raw_trace_sha256": "989de634d00f51f05d7c401dc668780a3c0ae36f1d1f0ed382633428f4fee7d9",
+      "admissions": [
+        {
+          "duration_ms": 237.718,
+          "error": null,
+          "sql_count": 210,
+          "deadline_sql_count": 106,
+          "nondeadline_sql_count": 104,
+          "nondeadline_sql_sequence_sha256": "bc7e4ce7c9eb6830bc6339c935cc71275de33e263def4fa26a0e9d90e87e2403",
+          "sql_ms": 155.659,
+          "stages": [
+            {
+              "name": "NativeParserManualInputReader.read",
+              "ms": 49.839,
+              "queries": 36
+            },
+            {
+              "name": "NativeParserManualInputReader.current_authority",
+              "ms": 9.749,
+              "queries": 16
+            },
+            {
+              "name": "NativeParserAdmissionPrerequisites.verify",
+              "ms": 68.013,
+              "queries": 60
+            },
+            {
+              "name": "NativeIntakePendingCommands.require_clear",
+              "ms": 57.122,
+              "queries": 41
+            },
+            {
+              "name": "NativeParserManualInputReader.read",
+              "ms": 54.144,
+              "queries": 36
+            },
+            {
+              "name": "NativeParserManualInputReader.current_authority",
+              "ms": 11.607,
+              "queries": 16
+            },
+            {
+              "name": "NativeParserAdmissionPrerequisites.verify",
+              "ms": 73.342,
+              "queries": 60
+            },
+            {
+              "name": "NativeIntakeParserOwner._confirm",
+              "ms": 73.933,
+              "queries": 60
+            }
+          ]
+        },
+        {
+          "duration_ms": 222.345,
+          "error": null,
+          "sql_count": 189,
+          "deadline_sql_count": 100,
+          "nondeadline_sql_count": 89,
+          "nondeadline_sql_sequence_sha256": "ff2af2a868b1fc619867db5677beb0f835350cb8c550bad39804ceb9b7f0662d",
+          "sql_ms": 144.675,
+          "stages": [
+            {
+              "name": "NativeParserManualInputReader.read",
+              "ms": 58.477,
+              "queries": 36
+            },
+            {
+              "name": "NativeParserManualInputReader.current_authority",
+              "ms": 11.865,
+              "queries": 16
+            },
+            {
+              "name": "NativeParserAdmissionPrerequisites.verify",
+              "ms": 77.87,
+              "queries": 60
+            },
+            {
+              "name": "NativeIntakePendingCommands.require_clear",
+              "ms": 55.054,
+              "queries": 41
+            },
+            {
+              "name": "NativeParserManualInputReader.read",
+              "ms": 49.799,
+              "queries": 36
+            },
+            {
+              "name": "NativeParserManualInputReader.current_authority",
+              "ms": 9.967,
+              "queries": 16
+            },
+            {
+              "name": "NativeParserAdmissionPrerequisites.verify",
+              "ms": 66.69,
+              "queries": 60
+            },
+            {
+              "name": "NativeIntakeParserOwner._confirm",
+              "ms": 67.205,
+              "queries": 60
+            }
+          ]
+        }
+      ]
+    },
+    "tcp-checkpoint-cursor": {
+      "raw_trace": "tcp-checkpoint-cursor-probe.json",
+      "raw_trace_sha256": "67a37339e5da693853b54d7175f0108335d5e1b29109b0b747fe3c016a353431",
+      "admissions": [
+        {
+          "duration_ms": 573.345,
+          "error": null,
+          "sql_count": 210,
+          "deadline_sql_count": 106,
+          "nondeadline_sql_count": 104,
+          "nondeadline_sql_sequence_sha256": "bc7e4ce7c9eb6830bc6339c935cc71275de33e263def4fa26a0e9d90e87e2403",
+          "sql_ms": 366.111,
+          "stages": [
+            {
+              "name": "NativeParserManualInputReader.read",
+              "ms": 126.414,
+              "queries": 36
+            },
+            {
+              "name": "NativeParserManualInputReader.current_authority",
+              "ms": 27.292,
+              "queries": 16
+            },
+            {
+              "name": "NativeParserAdmissionPrerequisites.verify",
+              "ms": 181.208,
+              "queries": 60
+            },
+            {
+              "name": "NativeIntakePendingCommands.require_clear",
+              "ms": 150.317,
+              "queries": 41
+            },
+            {
+              "name": "NativeParserManualInputReader.read",
+              "ms": 114.357,
+              "queries": 36
+            },
+            {
+              "name": "NativeParserManualInputReader.current_authority",
+              "ms": 19.23,
+              "queries": 16
+            },
+            {
+              "name": "NativeParserAdmissionPrerequisites.verify",
+              "ms": 146.478,
+              "queries": 60
+            },
+            {
+              "name": "NativeIntakeParserOwner._confirm",
+              "ms": 147.295,
+              "queries": 60
+            }
+          ]
+        },
+        {
+          "duration_ms": 443.458,
+          "error": null,
+          "sql_count": 189,
+          "deadline_sql_count": 100,
+          "nondeadline_sql_count": 89,
+          "nondeadline_sql_sequence_sha256": "ff2af2a868b1fc619867db5677beb0f835350cb8c550bad39804ceb9b7f0662d",
+          "sql_ms": 277.382,
+          "stages": [
+            {
+              "name": "NativeParserManualInputReader.read",
+              "ms": 94.062,
+              "queries": 36
+            },
+            {
+              "name": "NativeParserManualInputReader.current_authority",
+              "ms": 21.76,
+              "queries": 16
+            },
+            {
+              "name": "NativeParserAdmissionPrerequisites.verify",
+              "ms": 129.539,
+              "queries": 60
+            },
+            {
+              "name": "NativeIntakePendingCommands.require_clear",
+              "ms": 110.101,
+              "queries": 41
+            },
+            {
+              "name": "NativeParserManualInputReader.read",
+              "ms": 125.714,
+              "queries": 36
+            },
+            {
+              "name": "NativeParserManualInputReader.current_authority",
+              "ms": 20.232,
+              "queries": 16
+            },
+            {
+              "name": "NativeParserAdmissionPrerequisites.verify",
+              "ms": 162.127,
+              "queries": 60
+            },
+            {
+              "name": "NativeIntakeParserOwner._confirm",
+              "ms": 162.962,
+              "queries": 60
+            }
+          ]
+        }
+      ]
+    },
+    "final-idle": {
+      "raw_trace": "final-idle-probe.json",
+      "raw_trace_sha256": "5d4721414cd1833194980375e426e0e191e74d9079e69ae07ed33ca1fedc0e18",
+      "admissions": [
+        {
+          "duration_ms": 233.475,
+          "error": null,
+          "sql_count": 192,
+          "deadline_sql_count": 88,
+          "nondeadline_sql_count": 104,
+          "nondeadline_sql_sequence_sha256": "bc7e4ce7c9eb6830bc6339c935cc71275de33e263def4fa26a0e9d90e87e2403",
+          "sql_ms": 151.3,
+          "stages": [
+            {
+              "name": "NativeParserManualInputReader.read",
+              "ms": 47.22,
+              "queries": 32
+            },
+            {
+              "name": "NativeParserManualInputReader.current_authority",
+              "ms": 9.712,
+              "queries": 14
+            },
+            {
+              "name": "NativeParserAdmissionPrerequisites.verify",
+              "ms": 66.396,
+              "queries": 54
+            },
+            {
+              "name": "NativeIntakePendingCommands.require_clear",
+              "ms": 54.85,
+              "queries": 36
+            },
+            {
+              "name": "NativeParserManualInputReader.read",
+              "ms": 53.788,
+              "queries": 32
+            },
+            {
+              "name": "NativeParserManualInputReader.current_authority",
+              "ms": 9.593,
+              "queries": 14
+            },
+            {
+              "name": "NativeParserAdmissionPrerequisites.verify",
+              "ms": 71.72,
+              "queries": 54
+            },
+            {
+              "name": "NativeIntakeParserOwner._confirm",
+              "ms": 72.388,
+              "queries": 54
+            }
+          ]
+        },
+        {
+          "duration_ms": 243.022,
+          "error": null,
+          "sql_count": 172,
+          "deadline_sql_count": 83,
+          "nondeadline_sql_count": 89,
+          "nondeadline_sql_sequence_sha256": "ff2af2a868b1fc619867db5677beb0f835350cb8c550bad39804ceb9b7f0662d",
+          "sql_ms": 151.479,
+          "stages": [
+            {
+              "name": "NativeParserManualInputReader.read",
+              "ms": 66.048,
+              "queries": 32
+            },
+            {
+              "name": "NativeParserManualInputReader.current_authority",
+              "ms": 11.732,
+              "queries": 14
+            },
+            {
+              "name": "NativeParserAdmissionPrerequisites.verify",
+              "ms": 88.157,
+              "queries": 54
+            },
+            {
+              "name": "NativeIntakePendingCommands.require_clear",
+              "ms": 57.393,
+              "queries": 36
+            },
+            {
+              "name": "NativeParserManualInputReader.read",
+              "ms": 51.081,
+              "queries": 32
+            },
+            {
+              "name": "NativeParserManualInputReader.current_authority",
+              "ms": 11.848,
+              "queries": 14
+            },
+            {
+              "name": "NativeParserAdmissionPrerequisites.verify",
+              "ms": 72.37,
+              "queries": 54
+            },
+            {
+              "name": "NativeIntakeParserOwner._confirm",
+              "ms": 73.199,
+              "queries": 54
+            }
+          ]
+        }
+      ]
+    },
+    "final-checkpoint": {
+      "raw_trace": "final-checkpoint-probe.json",
+      "raw_trace_sha256": "a3174507b073cd54bd1b334efbdb1ea19ac09dda9259abf32e83b1927b435fbd",
+      "admissions": [
+        {
+          "duration_ms": 244.327,
+          "error": null,
+          "sql_count": 192,
+          "deadline_sql_count": 88,
+          "nondeadline_sql_count": 104,
+          "nondeadline_sql_sequence_sha256": "bc7e4ce7c9eb6830bc6339c935cc71275de33e263def4fa26a0e9d90e87e2403",
+          "sql_ms": 156.693,
+          "stages": [
+            {
+              "name": "NativeParserManualInputReader.read",
+              "ms": 52.328,
+              "queries": 32
+            },
+            {
+              "name": "NativeParserManualInputReader.current_authority",
+              "ms": 11.13,
+              "queries": 14
+            },
+            {
+              "name": "NativeParserAdmissionPrerequisites.verify",
+              "ms": 72.709,
+              "queries": 54
+            },
+            {
+              "name": "NativeIntakePendingCommands.require_clear",
+              "ms": 57.489,
+              "queries": 36
+            },
+            {
+              "name": "NativeParserManualInputReader.read",
+              "ms": 55.1,
+              "queries": 32
+            },
+            {
+              "name": "NativeParserManualInputReader.current_authority",
+              "ms": 9.73,
+              "queries": 14
+            },
+            {
+              "name": "NativeParserAdmissionPrerequisites.verify",
+              "ms": 72.706,
+              "queries": 54
+            },
+            {
+              "name": "NativeIntakeParserOwner._confirm",
+              "ms": 73.287,
+              "queries": 54
+            }
+          ]
+        },
+        {
+          "duration_ms": 209.212,
+          "error": null,
+          "sql_count": 172,
+          "deadline_sql_count": 83,
+          "nondeadline_sql_count": 89,
+          "nondeadline_sql_sequence_sha256": "ff2af2a868b1fc619867db5677beb0f835350cb8c550bad39804ceb9b7f0662d",
+          "sql_ms": 133.448,
+          "stages": [
+            {
+              "name": "NativeParserManualInputReader.read",
+              "ms": 45.41,
+              "queries": 32
+            },
+            {
+              "name": "NativeParserManualInputReader.current_authority",
+              "ms": 8.437,
+              "queries": 14
+            },
+            {
+              "name": "NativeParserAdmissionPrerequisites.verify",
+              "ms": 60.699,
+              "queries": 54
+            },
+            {
+              "name": "NativeIntakePendingCommands.require_clear",
+              "ms": 57.193,
+              "queries": 36
+            },
+            {
+              "name": "NativeParserManualInputReader.read",
+              "ms": 50.828,
+              "queries": 32
+            },
+            {
+              "name": "NativeParserManualInputReader.current_authority",
+              "ms": 9.862,
+              "queries": 14
+            },
+            {
+              "name": "NativeParserAdmissionPrerequisites.verify",
+              "ms": 67.881,
+              "queries": 54
+            },
+            {
+              "name": "NativeIntakeParserOwner._confirm",
+              "ms": 68.398,
+              "queries": 54
+            }
+          ]
+        }
+      ]
+    },
+    "baseline-latency": {
+      "raw_trace": "baseline-latency-probe.json",
+      "raw_trace_sha256": "89bcf009175323e684fdfffe77f7a9f83ad172f9cc901fc06234e974dee1bc5f",
+      "admissions": [
+        {
+          "duration_ms": 768.68,
+          "error": "NativeParserConflict:NATIVE_PARSER_ROOT_DEADLINE_EXPIRED",
+          "sql_count": 186,
+          "deadline_sql_count": 92,
+          "nondeadline_sql_count": 94,
+          "nondeadline_sql_sequence_sha256": "31bc849c999ae7b2f7d05c537c52b3743b25acc8c49b45be12d3d69504d4d98e",
+          "sql_ms": 680.911,
+          "stages": [
+            {
+              "name": "NativeParserManualInputReader.read",
+              "ms": 159.724,
+              "queries": 36
+            },
+            {
+              "name": "NativeParserManualInputReader.current_authority",
+              "ms": 59.295,
+              "queries": 16
+            },
+            {
+              "name": "NativeParserAdmissionPrerequisites.verify",
+              "ms": 253.311,
+              "queries": 60
+            },
+            {
+              "name": "NativeIntakePendingCommands.require_clear",
+              "ms": 182.434,
+              "queries": 41
+            },
+            {
+              "name": "NativeParserManualInputReader.read",
+              "ms": 149.718,
+              "queries": 35
+            },
+            {
+              "name": "NativeParserAdmissionPrerequisites.verify",
+              "ms": 156.79,
+              "queries": 37
+            },
+            {
+              "name": "NativeIntakeParserOwner._confirm",
+              "ms": 156.829,
+              "queries": 37
+            }
+          ]
+        }
+      ]
+    },
+    "final-latency": {
+      "raw_trace": "final-latency-probe.json",
+      "raw_trace_sha256": "c774ce433c455827413fe98b5576a3f107958165f4894afd039d9397069f9c73",
+      "admissions": [
+        {
+          "duration_ms": 768.612,
+          "error": "NativeParserConflict:NATIVE_PARSER_ROOT_DEADLINE_EXPIRED",
+          "sql_count": 174,
+          "deadline_sql_count": 79,
+          "nondeadline_sql_count": 95,
+          "nondeadline_sql_sequence_sha256": "f3d709c4abaee0cae3442793b2ce1f0f19e163b6896661edb906547d18c34d12",
+          "sql_ms": 662.973,
+          "stages": [
+            {
+              "name": "NativeParserManualInputReader.read",
+              "ms": 146.525,
+              "queries": 32
+            },
+            {
+              "name": "NativeParserManualInputReader.current_authority",
+              "ms": 51.803,
+              "queries": 14
+            },
+            {
+              "name": "NativeParserAdmissionPrerequisites.verify",
+              "ms": 232.516,
+              "queries": 54
+            },
+            {
+              "name": "NativeIntakePendingCommands.require_clear",
+              "ms": 180.369,
+              "queries": 36
+            },
+            {
+              "name": "NativeParserManualInputReader.read",
+              "ms": 153.544,
+              "queries": 32
+            },
+            {
+              "name": "NativeParserManualInputReader.current_authority",
+              "ms": 10.417,
+              "queries": 3
+            },
+            {
+              "name": "NativeParserAdmissionPrerequisites.verify",
+              "ms": 171.158,
+              "queries": 37
+            },
+            {
+              "name": "NativeIntakeParserOwner._confirm",
+              "ms": 171.201,
+              "queries": 37
+            }
+          ]
+        }
+      ]
+    },
+    "baseline-rtt2-1": {
+      "raw_trace": "baseline-rtt2-1-probe.json",
+      "raw_trace_sha256": "720970178e2530e969883f627ffd360bcc7facb2d85992f87f66675b4710684f",
+      "admissions": [
+        {
+          "duration_ms": 767.483,
+          "error": "NativeParserConflict:NATIVE_PARSER_ROOT_DEADLINE_EXPIRED",
+          "sql_count": 206,
+          "deadline_sql_count": 104,
+          "nondeadline_sql_count": 102,
+          "nondeadline_sql_sequence_sha256": "3bf490bf49f64fade65f104f69899320c975cba638864cf5b2cef9b64d5d70bf",
+          "sql_ms": 653.85,
+          "stages": [
+            {
+              "name": "NativeParserManualInputReader.read",
+              "ms": 152.007,
+              "queries": 36
+            },
+            {
+              "name": "NativeParserManualInputReader.current_authority",
+              "ms": 49.351,
+              "queries": 16
+            },
+            {
+              "name": "NativeParserAdmissionPrerequisites.verify",
+              "ms": 232.055,
+              "queries": 60
+            },
+            {
+              "name": "NativeIntakePendingCommands.require_clear",
+              "ms": 164.454,
+              "queries": 41
+            },
+            {
+              "name": "NativeParserManualInputReader.read",
+              "ms": 151.358,
+              "queries": 36
+            },
+            {
+              "name": "NativeParserManualInputReader.current_authority",
+              "ms": 51.34,
+              "queries": 16
+            },
+            {
+              "name": "NativeParserAdmissionPrerequisites.verify",
+              "ms": 217.849,
+              "queries": 57
+            },
+            {
+              "name": "NativeIntakeParserOwner._confirm",
+              "ms": 217.918,
+              "queries": 57
+            }
+          ]
+        }
+      ]
+    },
+    "baseline-rtt2-2": {
+      "raw_trace": "baseline-rtt2-2-probe.json",
+      "raw_trace_sha256": "0ad31a4e2da99c0d5f23d6fc26b3e078a78af2b1b3328354a768172903e18b36",
+      "admissions": [
+        {
+          "duration_ms": 753.523,
+          "error": null,
+          "sql_count": 210,
+          "deadline_sql_count": 106,
+          "nondeadline_sql_count": 104,
+          "nondeadline_sql_sequence_sha256": "bc7e4ce7c9eb6830bc6339c935cc71275de33e263def4fa26a0e9d90e87e2403",
+          "sql_ms": 647.415,
+          "stages": [
+            {
+              "name": "NativeParserManualInputReader.read",
+              "ms": 147.242,
+              "queries": 36
+            },
+            {
+              "name": "NativeParserManualInputReader.current_authority",
+              "ms": 50.509,
+              "queries": 16
+            },
+            {
+              "name": "NativeParserAdmissionPrerequisites.verify",
+              "ms": 228.283,
+              "queries": 60
+            },
+            {
+              "name": "NativeIntakePendingCommands.require_clear",
+              "ms": 161.54,
+              "queries": 41
+            },
+            {
+              "name": "NativeParserManualInputReader.read",
+              "ms": 132.017,
+              "queries": 36
+            },
+            {
+              "name": "NativeParserManualInputReader.current_authority",
+              "ms": 46.587,
+              "queries": 16
+            },
+            {
+              "name": "NativeParserAdmissionPrerequisites.verify",
+              "ms": 203.551,
+              "queries": 60
+            },
+            {
+              "name": "NativeIntakeParserOwner._confirm",
+              "ms": 204.227,
+              "queries": 60
+            }
+          ]
+        },
+        {
+          "duration_ms": 685.579,
+          "error": null,
+          "sql_count": 189,
+          "deadline_sql_count": 100,
+          "nondeadline_sql_count": 89,
+          "nondeadline_sql_sequence_sha256": "ff2af2a868b1fc619867db5677beb0f835350cb8c550bad39804ceb9b7f0662d",
+          "sql_ms": 587.239,
+          "stages": [
+            {
+              "name": "NativeParserManualInputReader.read",
+              "ms": 139.14,
+              "queries": 36
+            },
+            {
+              "name": "NativeParserManualInputReader.current_authority",
+              "ms": 49.302,
+              "queries": 16
+            },
+            {
+              "name": "NativeParserAdmissionPrerequisites.verify",
+              "ms": 214.881,
+              "queries": 60
+            },
+            {
+              "name": "NativeIntakePendingCommands.require_clear",
+              "ms": 171.997,
+              "queries": 41
+            },
+            {
+              "name": "NativeParserManualInputReader.read",
+              "ms": 136.489,
+              "queries": 36
+            },
+            {
+              "name": "NativeParserManualInputReader.current_authority",
+              "ms": 48.345,
+              "queries": 16
+            },
+            {
+              "name": "NativeParserAdmissionPrerequisites.verify",
+              "ms": 210.437,
+              "queries": 60
+            },
+            {
+              "name": "NativeIntakeParserOwner._confirm",
+              "ms": 211.106,
+              "queries": 60
+            }
+          ]
+        }
+      ]
+    },
+    "baseline-rtt2-3": {
+      "raw_trace": "baseline-rtt2-3-probe.json",
+      "raw_trace_sha256": "f295ade4db06bd156f939b9d7f823c52e033d158652646091b4e6a8658855140",
+      "admissions": [
+        {
+          "duration_ms": 751.7,
+          "error": null,
+          "sql_count": 210,
+          "deadline_sql_count": 106,
+          "nondeadline_sql_count": 104,
+          "nondeadline_sql_sequence_sha256": "bc7e4ce7c9eb6830bc6339c935cc71275de33e263def4fa26a0e9d90e87e2403",
+          "sql_ms": 646.269,
+          "stages": [
+            {
+              "name": "NativeParserManualInputReader.read",
+              "ms": 157.221,
+              "queries": 36
+            },
+            {
+              "name": "NativeParserManualInputReader.current_authority",
+              "ms": 47.982,
+              "queries": 16
+            },
+            {
+              "name": "NativeParserAdmissionPrerequisites.verify",
+              "ms": 232.043,
+              "queries": 60
+            },
+            {
+              "name": "NativeIntakePendingCommands.require_clear",
+              "ms": 152.875,
+              "queries": 41
+            },
+            {
+              "name": "NativeParserManualInputReader.read",
+              "ms": 137.776,
+              "queries": 36
+            },
+            {
+              "name": "NativeParserManualInputReader.current_authority",
+              "ms": 48.143,
+              "queries": 16
+            },
+            {
+              "name": "NativeParserAdmissionPrerequisites.verify",
+              "ms": 213.95,
+              "queries": 60
+            },
+            {
+              "name": "NativeIntakeParserOwner._confirm",
+              "ms": 214.804,
+              "queries": 60
+            }
+          ]
+        },
+        {
+          "duration_ms": 694.52,
+          "error": null,
+          "sql_count": 189,
+          "deadline_sql_count": 100,
+          "nondeadline_sql_count": 89,
+          "nondeadline_sql_sequence_sha256": "ff2af2a868b1fc619867db5677beb0f835350cb8c550bad39804ceb9b7f0662d",
+          "sql_ms": 591.136,
+          "stages": [
+            {
+              "name": "NativeParserManualInputReader.read",
+              "ms": 140.635,
+              "queries": 36
+            },
+            {
+              "name": "NativeParserManualInputReader.current_authority",
+              "ms": 49.884,
+              "queries": 16
+            },
+            {
+              "name": "NativeParserAdmissionPrerequisites.verify",
+              "ms": 217.811,
+              "queries": 60
+            },
+            {
+              "name": "NativeIntakePendingCommands.require_clear",
+              "ms": 167.525,
+              "queries": 41
+            },
+            {
+              "name": "NativeParserManualInputReader.read",
+              "ms": 145.397,
+              "queries": 36
+            },
+            {
+              "name": "NativeParserManualInputReader.current_authority",
+              "ms": 47.967,
+              "queries": 16
+            },
+            {
+              "name": "NativeParserAdmissionPrerequisites.verify",
+              "ms": 218.526,
+              "queries": 60
+            },
+            {
+              "name": "NativeIntakeParserOwner._confirm",
+              "ms": 219.21,
+              "queries": 60
+            }
+          ]
+        }
+      ]
+    },
+    "final-rtt2-1": {
+      "raw_trace": "final-rtt2-1-probe.json",
+      "raw_trace_sha256": "2cc2bf04e2e56d6f76ed1c79b456634c1017ab8de62dbf781099bd7f937e47d7",
+      "admissions": [
+        {
+          "duration_ms": 677.781,
+          "error": null,
+          "sql_count": 192,
+          "deadline_sql_count": 88,
+          "nondeadline_sql_count": 104,
+          "nondeadline_sql_sequence_sha256": "bc7e4ce7c9eb6830bc6339c935cc71275de33e263def4fa26a0e9d90e87e2403",
+          "sql_ms": 588.896,
+          "stages": [
+            {
+              "name": "NativeParserManualInputReader.read",
+              "ms": 121.431,
+              "queries": 32
+            },
+            {
+              "name": "NativeParserManualInputReader.current_authority",
+              "ms": 41.505,
+              "queries": 14
+            },
+            {
+              "name": "NativeParserAdmissionPrerequisites.verify",
+              "ms": 189.829,
+              "queries": 54
+            },
+            {
+              "name": "NativeIntakePendingCommands.require_clear",
+              "ms": 143.161,
+              "queries": 36
+            },
+            {
+              "name": "NativeParserManualInputReader.read",
+              "ms": 124.814,
+              "queries": 32
+            },
+            {
+              "name": "NativeParserManualInputReader.current_authority",
+              "ms": 42.935,
+              "queries": 14
+            },
+            {
+              "name": "NativeParserAdmissionPrerequisites.verify",
+              "ms": 193.517,
+              "queries": 54
+            },
+            {
+              "name": "NativeIntakeParserOwner._confirm",
+              "ms": 194.117,
+              "queries": 54
+            }
+          ]
+        },
+        {
+          "duration_ms": 615.007,
+          "error": null,
+          "sql_count": 172,
+          "deadline_sql_count": 83,
+          "nondeadline_sql_count": 89,
+          "nondeadline_sql_sequence_sha256": "ff2af2a868b1fc619867db5677beb0f835350cb8c550bad39804ceb9b7f0662d",
+          "sql_ms": 528.494,
+          "stages": [
+            {
+              "name": "NativeParserManualInputReader.read",
+              "ms": 125.458,
+              "queries": 32
+            },
+            {
+              "name": "NativeParserManualInputReader.current_authority",
+              "ms": 41.998,
+              "queries": 14
+            },
+            {
+              "name": "NativeParserAdmissionPrerequisites.verify",
+              "ms": 193.071,
+              "queries": 54
+            },
+            {
+              "name": "NativeIntakePendingCommands.require_clear",
+              "ms": 139.166,
+              "queries": 36
+            },
+            {
+              "name": "NativeParserManualInputReader.read",
+              "ms": 125.768,
+              "queries": 32
+            },
+            {
+              "name": "NativeParserManualInputReader.current_authority",
+              "ms": 42.289,
+              "queries": 14
+            },
+            {
+              "name": "NativeParserAdmissionPrerequisites.verify",
+              "ms": 193.205,
+              "queries": 54
+            },
+            {
+              "name": "NativeIntakeParserOwner._confirm",
+              "ms": 193.814,
+              "queries": 54
+            }
+          ]
+        }
+      ]
+    },
+    "final-rtt2-2": {
+      "raw_trace": "final-rtt2-2-probe.json",
+      "raw_trace_sha256": "e5aa17e3bd16e491329ebf0a9a9b11ab99052dbf9df3427e82c6fad2ab6e5f57",
+      "admissions": [
+        {
+          "duration_ms": 691.646,
+          "error": null,
+          "sql_count": 192,
+          "deadline_sql_count": 88,
+          "nondeadline_sql_count": 104,
+          "nondeadline_sql_sequence_sha256": "bc7e4ce7c9eb6830bc6339c935cc71275de33e263def4fa26a0e9d90e87e2403",
+          "sql_ms": 594.778,
+          "stages": [
+            {
+              "name": "NativeParserManualInputReader.read",
+              "ms": 124.3,
+              "queries": 32
+            },
+            {
+              "name": "NativeParserManualInputReader.current_authority",
+              "ms": 43.543,
+              "queries": 14
+            },
+            {
+              "name": "NativeParserAdmissionPrerequisites.verify",
+              "ms": 197.12,
+              "queries": 54
+            },
+            {
+              "name": "NativeIntakePendingCommands.require_clear",
+              "ms": 146.571,
+              "queries": 36
+            },
+            {
+              "name": "NativeParserManualInputReader.read",
+              "ms": 124.119,
+              "queries": 32
+            },
+            {
+              "name": "NativeParserManualInputReader.current_authority",
+              "ms": 43.371,
+              "queries": 14
+            },
+            {
+              "name": "NativeParserAdmissionPrerequisites.verify",
+              "ms": 193.575,
+              "queries": 54
+            },
+            {
+              "name": "NativeIntakeParserOwner._confirm",
+              "ms": 194.239,
+              "queries": 54
+            }
+          ]
+        },
+        {
+          "duration_ms": 659.283,
+          "error": null,
+          "sql_count": 172,
+          "deadline_sql_count": 83,
+          "nondeadline_sql_count": 89,
+          "nondeadline_sql_sequence_sha256": "ff2af2a868b1fc619867db5677beb0f835350cb8c550bad39804ceb9b7f0662d",
+          "sql_ms": 549.314,
+          "stages": [
+            {
+              "name": "NativeParserManualInputReader.read",
+              "ms": 155.172,
+              "queries": 32
+            },
+            {
+              "name": "NativeParserManualInputReader.current_authority",
+              "ms": 46.385,
+              "queries": 14
+            },
+            {
+              "name": "NativeParserAdmissionPrerequisites.verify",
+              "ms": 231.631,
+              "queries": 54
+            },
+            {
+              "name": "NativeIntakePendingCommands.require_clear",
+              "ms": 138.41,
+              "queries": 36
+            },
+            {
+              "name": "NativeParserManualInputReader.read",
+              "ms": 130.0,
+              "queries": 32
+            },
+            {
+              "name": "NativeParserManualInputReader.current_authority",
+              "ms": 43.25,
+              "queries": 14
+            },
+            {
+              "name": "NativeParserAdmissionPrerequisites.verify",
+              "ms": 199.504,
+              "queries": 54
+            },
+            {
+              "name": "NativeIntakeParserOwner._confirm",
+              "ms": 200.231,
+              "queries": 54
+            }
+          ]
+        }
+      ]
+    },
+    "final-rtt2-3": {
+      "raw_trace": "final-rtt2-3-probe.json",
+      "raw_trace_sha256": "95026cae5217a1e7d7fe6b310ab1d59c1f72d17531311bef878a392bc92679ac",
+      "admissions": [
+        {
+          "duration_ms": 700.853,
+          "error": null,
+          "sql_count": 192,
+          "deadline_sql_count": 88,
+          "nondeadline_sql_count": 104,
+          "nondeadline_sql_sequence_sha256": "bc7e4ce7c9eb6830bc6339c935cc71275de33e263def4fa26a0e9d90e87e2403",
+          "sql_ms": 599.581,
+          "stages": [
+            {
+              "name": "NativeParserManualInputReader.read",
+              "ms": 135.363,
+              "queries": 32
+            },
+            {
+              "name": "NativeParserManualInputReader.current_authority",
+              "ms": 41.924,
+              "queries": 14
+            },
+            {
+              "name": "NativeParserAdmissionPrerequisites.verify",
+              "ms": 204.72,
+              "queries": 54
+            },
+            {
+              "name": "NativeIntakePendingCommands.require_clear",
+              "ms": 143.98,
+              "queries": 36
+            },
+            {
+              "name": "NativeParserManualInputReader.read",
+              "ms": 127.476,
+              "queries": 32
+            },
+            {
+              "name": "NativeParserManualInputReader.current_authority",
+              "ms": 43.437,
+              "queries": 14
+            },
+            {
+              "name": "NativeParserAdmissionPrerequisites.verify",
+              "ms": 199.641,
+              "queries": 54
+            },
+            {
+              "name": "NativeIntakeParserOwner._confirm",
+              "ms": 200.489,
+              "queries": 54
+            }
+          ]
+        },
+        {
+          "duration_ms": 622.339,
+          "error": null,
+          "sql_count": 172,
+          "deadline_sql_count": 83,
+          "nondeadline_sql_count": 89,
+          "nondeadline_sql_sequence_sha256": "ff2af2a868b1fc619867db5677beb0f835350cb8c550bad39804ceb9b7f0662d",
+          "sql_ms": 533.924,
+          "stages": [
+            {
+              "name": "NativeParserManualInputReader.read",
+              "ms": 136.481,
+              "queries": 32
+            },
+            {
+              "name": "NativeParserManualInputReader.current_authority",
+              "ms": 41.045,
+              "queries": 14
+            },
+            {
+              "name": "NativeParserAdmissionPrerequisites.verify",
+              "ms": 202.874,
+              "queries": 54
+            },
+            {
+              "name": "NativeIntakePendingCommands.require_clear",
+              "ms": 136.828,
+              "queries": 36
+            },
+            {
+              "name": "NativeParserManualInputReader.read",
+              "ms": 123.028,
+              "queries": 32
+            },
+            {
+              "name": "NativeParserManualInputReader.current_authority",
+              "ms": 42.265,
+              "queries": 14
+            },
+            {
+              "name": "NativeParserAdmissionPrerequisites.verify",
+              "ms": 191.498,
+              "queries": 54
+            },
+            {
+              "name": "NativeIntakeParserOwner._confirm",
+              "ms": 192.085,
+              "queries": 54
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "verification": {
+    "final-admission.xml": {
+      "terminal_status": "exit 0; 31 prerequisites + 34 admission",
+      "sha256": "23445e077b44e9a603489d6a0403dd276fbfdd9a1761ea8d2a5767c2ad15dfe5",
+      "suites": [
+        {
+          "name": "pytest",
+          "errors": "0",
+          "failures": "0",
+          "skipped": "0",
+          "tests": "65",
+          "time": "151.047",
+          "timestamp": "2026-12-27T22:18:56.899184+00:00",
+          "hostname": "oday-dev-box.c.alfaloop-data-project-2.internal"
+        }
+      ]
+    },
+    "security-final.xml": {
+      "terminal_status": "exit 0",
+      "sha256": "8164054861b51a64b8fb84fb7c2c3fa34601bb26995decedaf62b2b9e663e4aa",
+      "suites": [
+        {
+          "name": "pytest",
+          "errors": "0",
+          "failures": "0",
+          "skipped": "0",
+          "tests": "1572",
+          "time": "15.961",
+          "timestamp": "2026-12-27T22:25:46.970464+00:00",
+          "hostname": "oday-dev-box.c.alfaloop-data-project-2.internal"
+        }
+      ]
+    },
+    "baseline-regression.xml": {
+      "terminal_status": "exit 1; expected regression counterexample",
+      "sha256": "4eee0905a073ed3e71d25214ceae3e00bec25522b426914ea388585d18cf9f93",
+      "suites": [
+        {
+          "name": "pytest",
+          "errors": "0",
+          "failures": "1",
+          "skipped": "0",
+          "tests": "1",
+          "time": "10.917",
+          "timestamp": "2026-12-27T21:51:14.497582+00:00",
+          "hostname": "oday-dev-box.c.alfaloop-data-project-2.internal"
+        }
+      ]
+    },
+    "changed-replay-diagnostic.xml": {
+      "terminal_status": "exit 0; does not erase earlier failed suite marker",
+      "sha256": "8f525ff8999174a09e0078865de596f5dcb490242581d816e173f158ea4f8f77",
+      "suites": [
+        {
+          "name": "pytest",
+          "errors": "0",
+          "failures": "0",
+          "skipped": "0",
+          "tests": "1",
+          "time": "10.132",
+          "timestamp": "2026-12-27T22:14:30.968728+00:00",
+          "hostname": "oday-dev-box.c.alfaloop-data-project-2.internal"
+        }
+      ]
+    },
+    "integration-candidate.log": {
+      "terminal_status": "tool timeout after 1200s; no successful process exit receipt; no JUnit produced",
+      "selected": 531,
+      "completed_markers": 265,
+      "failure_marker_at_1based": 113,
+      "failure_node": "tests/integration/test_native_intake_assisted_entry_requests_postgresql.py::test_closed_human_input_and_exact_replay_intent[changed_replay]",
+      "uncompleted": 266,
+      "sha256": "37f6a0ed00ac345b310491207abfa612e45fc3b98ab40d94b803b32e7343f5d2",
+      "limitation": "failure node inferred from collection order and serial progress markers; original failure details unavailable"
+    }
+  }
+}
