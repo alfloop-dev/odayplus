@@ -7033,7 +7033,8 @@ class CrossRepoSparseDisabledRecoveryTests(unittest.TestCase):
                 self.assertEqual((worktree.stat().st_ino, self._out(worktree, "rev-parse", "HEAD")), (inode, head))
 
         taken_again()
-        status = ("status", "--porcelain", "--untracked-files=all")
+        # Without optional locks: status may otherwise refresh a submodule's index, replacing the planted link.
+        status = ("--no-optional-locks", "status", "--porcelain", "--untracked-files=all")
         for name in ("vendored", "vendored/deep"):
             place = worktree / name
             admin = Path(self._out(place, "rev-parse", "--absolute-git-dir"))
@@ -7047,6 +7048,7 @@ class CrossRepoSparseDisabledRecoveryTests(unittest.TestCase):
                         with self._watch_kernel_file_opens([secret]) as events:
                             subprocess.run(["git", *status], cwd=worktree, capture_output=True, check=False)
                         self.assertTrue(events)
+                        self.assertTrue(source.samefile(secret), "the control left the planted source in place")
                     with self.subTest(submodule=name, source=source.name):
                         self._assert_source_refused(worktree, head, secret, "unreadable_metadata: submodule vendored")
                 finally:
