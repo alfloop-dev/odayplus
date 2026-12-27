@@ -5,7 +5,7 @@
 ## 現行候選
 
 - 含 #2171、#2163、#2168、#2082，也含之後併入 dev 的 #2191、#2194、#2180、#2196、#2199、#2204、#2203、#2208、#2211、#1950、#2190、#2217、#2202、#2187、#2216、#2220、#2218 與 #2201（合併提交都是候選的祖先）。
-- `origin/dev`（`ff600dbe748ccd3f67ef76012b8adf1cbc3fb724`，#2223、#2219）比本候選多出的檔案均為 `.orchestrator/` 豁免路徑（`runtime_state.py`、`test_runtime_state.py`、`test_worker_failure_policy.py`、`worker_lifecycle.py`）；正式 `check_candidate_ancestry` 對最新 `origin/dev` 回傳空陣列（有效）。
+- `origin/dev`（`c9f3fb74a5b7a5bc15e78dc32069612145db183e`，#2223、#2219、#2222）比本候選多出的檔案均為 `.orchestrator/` 豁免路徑（`auto_commit_archive.py`、`runtime_state.py`、`supervisor.py`、`test_runtime_state.py`、`test_worker_failure_policy.py`、`test_worktree_authority.py`、`worker_lifecycle.py`）；正式 `check_candidate_ancestry` 對最新 `origin/dev` 回傳空陣列（有效）。
 - 前一已合併候選 `6141dc09a9b7`（build `51999207429`，由 #2180 併入 dev）已失效：#2196 改動 `product_ops/modeling/README.md`，#2199 改動 `docs/design/ODP_BUSINESS_LIVE_JOURNEYS.md` 與 `tests/e2e/test_live_journey_evidence_coverage.py`，且後續亦有非豁免改動併入，正式 `check_candidate_ancestry` 會拒絕。
 - `2d6dc66845bc`（build `52066492976`）已失效：#2204 改動 `models/model_ready/contracts.py` 與 `tests/integration/test_model_training_release.py`。該綁定只存在於本分支的 `d83e04f465`，沒有併入 dev。
 - `f8d24e0a9214`（build `52077636446`）已失效，沒有綁定：#2211 改動 `apps/data_platform/store.py` 與 `tests/integration/test_order_run_settlement.py`，#1950 改動 `scripts/restart-supervisor.sh`、`scripts/supervisor_watchdog_install.py` 與 `scripts/test_supervisor_watchdog_install.py`。
