@@ -2860,7 +2860,22 @@ class WorktreeAuthorityShapeTests(unittest.TestCase):
             ("blank branch", [pr(" ")], "unknown"),
             ("damaged row before a hit", [None, hit], "unknown"),
             ("damaged row after a hit", [hit, None], "unknown"),
+            ("mixed fork and own archive", [pr(self.ARCHIVE_BRANCH, isCrossRepository=True), hit], "skip"),
         ]
+        # Only a real boolean says where a PR comes from; anything else is unknown.
+        no_origin = {"number": 1, "headRefName": self.ARCHIVE_BRANCH}
+        for label, damaged in (
+            ("missing", no_origin),
+            *((repr(value), pr(self.ARCHIVE_BRANCH, isCrossRepository=value))
+              for value in (None, "true", "false", "", 0, 1, [], {})),
+        ):
+            cases += [
+                (f"origin {label}", [damaged], "unknown"),
+                (f"origin {label}, before a hit", [damaged, hit], "unknown"),
+                (f"origin {label}, after a hit", [hit, damaged], "unknown"),
+                (f"origin {label}, among unrelated", [unrelated, damaged], "unknown"),
+            ]
+        cases.append(("unrelated branch without an origin", [{"number": 1, "headRefName": "task/OTHER"}], "unknown"))
         for label, answer, expected in cases:
             with self.subTest(label):
                 scheduled, direct, bucket, message = self._archive_decisions(answer)
@@ -2875,7 +2890,7 @@ class WorktreeAuthorityShapeTests(unittest.TestCase):
     def test_archive_run_with_a_lease_asks_again_before_writing(self) -> None:
         import auto_commit_archive as archive
 
-        hit = json.dumps([{"number": 1, "headRefName": self.ARCHIVE_BRANCH}])
+        hit = json.dumps([{"number": 1, "headRefName": self.ARCHIVE_BRANCH, "isCrossRepository": False}])
         with tempfile.TemporaryDirectory() as raw:
             root, workspace = Path(raw) / "root", Path(raw) / "workspace"
             root.mkdir()
@@ -2885,6 +2900,7 @@ class WorktreeAuthorityShapeTests(unittest.TestCase):
             for label, answer, expected_ok, expected_commands in (
                 ("opened since the lease", (0, hit, ""), True, ["gh"]),
                 ("unknown", (1, "", "HTTP 502"), False, ["gh"]),
+                ("unknown origin", (0, hit.replace("false", "null"), ""), False, ["gh"]),
                 ("none open", (0, "[]", ""), True, ["gh", "python3", "bash"]),
             ):
                 commands: list[str] = []

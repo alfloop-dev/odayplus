@@ -178,7 +178,10 @@ def open_pr_exists() -> bool:
         if not isinstance(branch, str) or not branch.strip():
             raise OpenPrLookupError("gh pr list returned a PR without a branch name")
         # A fork may reuse any branch name; the supervisor never publishes from one.
-        if row.get("isCrossRepository") is not True:
+        from_fork = row.get("isCrossRepository")
+        if not isinstance(from_fork, bool):
+            raise OpenPrLookupError("gh pr list returned a PR without a readable isCrossRepository flag")
+        if not from_fork:
             branches.append(branch)
     if any(_is_archive_branch(branch) for branch in branches):
         return True
