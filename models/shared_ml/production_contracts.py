@@ -18,13 +18,15 @@ service.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any
 
 from models.shared_ml.model_ready_receipt import (
+    HISTORICAL_SCHEMA_VERSION,
     ModelReadyReceiptError,
     load_model_ready_receipt,
+    receipt_release_refusal,
 )
 
 # Fails closed at import: a missing or tampered receipt must stop the runtime
@@ -44,11 +46,14 @@ class GovernedDisabledBinding:
     reason_code: str
     """Canonical SCREAMING_SNAKE reason code (e.g. DATA_CONTRACT_NOT_MATURE)."""
 
-    observed_count: int
-    """Real observed rows with a non-null real label, from the inventory receipt."""
+    observed_count: int | None
+    """Eligible rows with a label, from the receipt. Not proof that labels are real.
 
-    eligible_count: int
-    """Real training-eligible rows, from the inventory receipt."""
+    None means the receipt states that the rows were never queried.
+    """
+
+    eligible_count: int | None
+    """Training-eligible rows, labeled or not, from the receipt; None as above."""
 
     activation_threshold: int
     """Policy minimum eligible labeled rows required to activate (not a count)."""
@@ -71,15 +76,26 @@ class GovernedDisabledBinding:
     auto_seeded: bool = False
     """Must remain False; synthetic seed substitution is forbidden."""
 
+    receipt_evidence: Mapping[str, Any] | None = field(default=None, hash=False)
+    """Origin, installation and measurement state; None for a version 1 receipt."""
+
     def __post_init__(self) -> None:
         if self.auto_seeded is not False:
             raise ModelReadyReceiptError(
                 f"governed-disabled evidence for {self.source_contract} must have "
                 "auto_seeded=False; synthetic seeding is forbidden"
             )
-        if self.observed_count < 0 or self.eligible_count < 0:
+        not_queried = (
+            self.receipt_evidence is not None
+            and self.receipt_evidence["measurementStatus"] == "NOT_QUERIED"
+        )
+        if any(
+            count is not None if not_queried else count is None or count < 0
+            for count in (self.observed_count, self.eligible_count)
+        ):
             raise ModelReadyReceiptError(
-                "governed-disabled counts must be non-negative real observations"
+                "governed-disabled counts must be non-negative observations, "
+                "or absent when the receipt states that nothing was queried"
             )
         if self.activation_threshold <= 0:
             raise ModelReadyReceiptError("activation_threshold must be a positive policy value")
@@ -102,6 +118,11 @@ class GovernedDisabledBinding:
             "observedAt": self.observed_at,
             "inventoryVersion": self.inventory_version,
             "autoSeeded": self.auto_seeded,
+            **(
+                {"receiptEvidence": dict(self.receipt_evidence)}
+                if self.receipt_evidence is not None
+                else {}
+            ),
         }
 
 
@@ -137,6 +158,30 @@ class ProductionModelContract:
         return self.governed_disabled_binding is not None
 
 
+def _receipt_evidence(service: str, capability: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """What a version 2 receipt adds. Version 1 never recorded it, so nothing is implied."""
+    receipt = MODEL_READY_RECEIPT
+    if receipt["schema_version"] == HISTORICAL_SCHEMA_VERSION:
+        return None
+    return MappingProxyType(
+        {
+            "receiptSha256": receipt["integrity"]["content_sha256"],
+            "sourceOrigin": receipt["source_origin"],
+            "databaseSnapshot": receipt["observation"]["snapshot"],
+            "rowScope": receipt["row_scope"],
+            "measurementStatus": capability["measurement_status"],
+            "blockedReason": capability["blocked_reason"],
+            "installerSha256": capability["installer_sha256"],
+            "sourceSnapshotSha256": capability["source_snapshot_sha256"],
+            "totalRowCount": capability["total_row_count"],
+            "qualityMeasuredRowCount": capability["quality_measured_row_count"],
+            "temporalMin": capability["temporal_min"],
+            "temporalMax": capability["temporal_max"],
+            "releaseRefusal": receipt_release_refusal(receipt, service),
+        }
+    )
+
+
 def _governed_disabled_binding(
     service: str,
     *,
@@ -153,8 +198,8 @@ def _governed_disabled_binding(
         )
     return GovernedDisabledBinding(
         reason_code=reason_code,
-        observed_count=int(capability["observed_count"]),
-        eligible_count=int(capability["eligible_count"]),
+        observed_count=capability["observed_count"],
+        eligible_count=capability["eligible_count"],
         activation_threshold=activation_threshold,
         source_contract=f"{capability['relation']}@{capability['view_version']}",
         owner=owner,
@@ -162,6 +207,7 @@ def _governed_disabled_binding(
         observed_at=str(MODEL_READY_RECEIPT["observed_at"]),
         inventory_version=str(MODEL_READY_RECEIPT["inventory_version"]),
         auto_seeded=bool(MODEL_READY_RECEIPT["auto_seeded"]),
+        receipt_evidence=_receipt_evidence(service, capability),
     )
 
 
@@ -254,7 +300,9 @@ def production_model_names(
     """Return service-to-MLflow names for capabilities with real trainers.
 
     Only returns names for services that are NOT governed-disabled; calling
-    code must not fabricate aliases for governed-disabled capabilities.
+    code must not fabricate aliases for governed-disabled capabilities. A
+    receipt that refuses a service also withholds its name, so an unproven
+    inventory cannot release a model.
     """
 
     requested = tuple(services) if services is not None else tuple(
@@ -263,7 +311,11 @@ def production_model_names(
     names: dict[str, str] = {}
     for service in requested:
         contract = PRODUCTION_MODEL_CONTRACTS[service]
-        if contract.model_name is not None and not contract.is_governed_disabled:
+        if (
+            contract.model_name is not None
+            and not contract.is_governed_disabled
+            and receipt_release_refusal(MODEL_READY_RECEIPT, service) is None
+        ):
             names[service] = contract.model_name
     return names
 

@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import re
 import time
-from collections.abc import Callable, Mapping
-from contextlib import AbstractContextManager, nullcontext
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Protocol, TypeVar, runtime_checkable
@@ -84,6 +84,35 @@ class ModelReadyInventory:
     # The registry's own digest of the installed view SQL, kept on every refusal
     # that read one. None means no well-formed digest was read, never "unchanged".
     installer_sha256: str | None = None
+    # Digest of the distinct source snapshot IDs behind the labeled rows. It names
+    # which snapshots were cited; it proves neither row contents nor their origin.
+    source_snapshot_sha256: str | None = None
+
+    @property
+    def measurement_status(self) -> str:
+        """Whether the row counts are measurements, not what they add up to.
+
+        ``NOT_QUERIED``: a refusal came first, so every zero is a placeholder.
+        ``PARTIAL``: labels were counted, but some of the same statement's other
+        counts, or the installer digest, are unknown.
+        """
+        if (
+            not self.contract_registry_exists
+            or not self.contract_trainable
+            or not self.relation_exists
+            or self.missing_columns
+        ):
+            return "NOT_QUERIED"
+        measured = (
+            self.total_row_count,
+            self.ineligible_row_count,
+            self.unknown_eligibility_row_count,
+            self.eligible_unlabeled_row_count,
+            self.quality_measured_row_count,
+        )
+        if self.installer_sha256 is None or None in measured:
+            return "PARTIAL"
+        return "COMPLETE"
 
     @property
     def loadable(self) -> bool:
@@ -127,6 +156,8 @@ class ModelReadyInventory:
             "eligible_unlabeled_row_count": self.eligible_unlabeled_row_count,
             "quality_measured_row_count": self.quality_measured_row_count,
             "installer_sha256": self.installer_sha256,
+            "source_snapshot_sha256": self.source_snapshot_sha256,
+            "measurement_status": self.measurement_status,
             "ready": self.ready,
         }
 
@@ -178,6 +209,15 @@ class ModelReadySource(Protocol):
     def load(self, spec: ModelSpec, bounds: DataBounds) -> LoadedModelReadyRows: ...
 
 
+@dataclass(frozen=True)
+class InventoryObservation:
+    """The one database transaction in which a receipt's inventories were read."""
+
+    observed_at: datetime
+    isolation: str
+    snapshot: str
+
+
 class PostgresModelReadySource:
     def __init__(
         self,
@@ -194,7 +234,51 @@ class PostgresModelReadySource:
     def from_database_url(cls, database_url: str) -> PostgresModelReadySource:
         from shared.infrastructure.persistence.postgresql import PostgresEngine
 
-        return cls(PostgresEngine(database_url))
+        # Reading an inventory must never apply the runtime store's migrations.
+        return cls(PostgresEngine(database_url, bootstrap=False, validate_schema=False))
+
+    @contextmanager
+    def receipt_snapshot(self) -> Iterator[InventoryObservation | None]:
+        """Hold one REPEATABLE READ, READ ONLY transaction for a whole receipt.
+
+        Yields the database's own clock and snapshot. A client that cannot hold a
+        transaction yields None: its reads share no provable instant. The view body
+        is still confirmed per capability by ``inventory`` in a fresh snapshot.
+        """
+        client = self.client
+        if not isinstance(client, TransactionalQueryClient):
+            yield None
+            return
+        execute = getattr(client, "execute", None)
+        if execute is None:
+            raise ModelReadyDataError("receipt snapshot requires a client that can execute SET")
+        with client.transaction():
+            # A plain statement: a SELECT would already fix the default snapshot.
+            execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            row = client.query_one(
+                "SELECT transaction_timestamp() AS observed_at, "
+                "current_setting('transaction_isolation') AS isolation, "
+                "current_setting('transaction_read_only') AS read_only, "
+                "current_setting('server_version_num')::integer / 10000 AS major_version, "
+                "pg_current_snapshot()::text AS snapshot"
+            )
+            if (
+                row is None
+                or row.get("isolation") != "repeatable read"
+                or row.get("read_only") != "on"
+                or row.get("major_version") != 16
+            ):
+                raise ModelReadyDataError(
+                    "receipt snapshot requires a read-only, repeatable-read PostgreSQL 16 transaction"
+                )
+            observed_at = row["observed_at"]
+            if isinstance(observed_at, str):  # PostgresEngine returns ISO text.
+                observed_at = datetime.fromisoformat(observed_at)
+            yield InventoryObservation(
+                observed_at=observed_at.astimezone(UTC),
+                isolation=row["isolation"],
+                snapshot=row["snapshot"],
+            )
 
     def inventory(self, spec: ModelSpec) -> ModelReadyInventory:
         schema, relation = _relation_parts(spec.relation)
@@ -209,7 +293,7 @@ class PostgresModelReadySource:
                 registry_exists=False,
                 reason="MODEL_READY_CONTRACT_REGISTRY_MISSING",
             )
-        contract = self._read_contract(spec)
+        contract = self._run_bounded(spec, lambda: self._read_contract(spec))
         if contract is None:
             return _blocked_inventory(
                 spec,
@@ -337,7 +421,12 @@ class PostgresModelReadySource:
                 f"count(*) FILTER (WHERE temporal_fifth = 4) AS validation_count, "
                 f"count(*) FILTER (WHERE temporal_fifth = 5) AS test_count, "
                 f"count(DISTINCT tenant_id) AS tenant_count, "
-                f"(SELECT count(*) FROM source_ids) AS source_snapshot_count, "
+                f"(SELECT count(source_snapshot_id) FROM source_ids) AS source_snapshot_count, "
+                # JSON strings keep the ID boundaries; "C" keeps the order.
+                f"(SELECT encode(sha256(convert_to(string_agg("
+                f"to_json(source_snapshot_id::text)::text, ',' "
+                f"ORDER BY source_snapshot_id::text COLLATE \"C\"), 'UTF8')), 'hex') "
+                f"FROM source_ids WHERE source_snapshot_id IS NOT NULL) AS source_snapshot_sha256, "
                 f"min(observed_at) AS temporal_min, "
                 f"max(observed_at) AS temporal_max "
                 f"FROM eligible) AS labeled_stats",
@@ -346,7 +435,12 @@ class PostgresModelReadySource:
             )
             or {}
         )
-        labeled_count = int(stats.get("labeled_count") or 0)
+        if stats.get("eligible_count") is None or stats.get("labeled_count") is None:
+            raise ModelReadyDataError(
+                f"{spec.key}: MODEL_READY_INVENTORY_COUNTS_UNREADABLE; the {spec.relation} "
+                "statistics returned no counts, which is not a count of zero"
+            )
+        labeled_count = int(stats["labeled_count"])
         quality_measured_count = (
             int(stats["quality_measured_count"]) if "quality_measured_count" in stats else None
         )
@@ -364,7 +458,7 @@ class PostgresModelReadySource:
             relation_exists=True,
             available_columns=columns,
             missing_columns=(),
-            eligible_row_count=int(stats.get("eligible_count") or 0),
+            eligible_row_count=int(stats["eligible_count"]),
             labeled_row_count=labeled_count,
             temporal_min=_text_timestamp(stats.get("temporal_min")),
             temporal_max=_text_timestamp(stats.get("temporal_max")),
@@ -383,6 +477,7 @@ class PostgresModelReadySource:
             ),
             quality_measured_row_count=quality_measured_count,
             installer_sha256=installer_sha256,
+            source_snapshot_sha256=stats.get("source_snapshot_sha256"),
         )
 
     def _read_contract(
@@ -1201,6 +1296,7 @@ __all__ = [
     "GcsObject",
     "GcsTransport",
     "GoogleCloudStorageTransport",
+    "InventoryObservation",
     "LoadedModelReadyRows",
     "ModelReadyDataError",
     "ModelReadyInventory",
