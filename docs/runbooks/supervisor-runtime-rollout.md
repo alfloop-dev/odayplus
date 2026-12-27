@@ -217,6 +217,9 @@ systemctl --user cat pantheon-supervisor-watchdog.service pantheon-supervisor-wa
 - rollout 的啟動在結果確定、且選版仍屬於它時才計入，失敗的啟動也會計入。啟動失敗再啟動
   前一版共計 2 次，可能用完 900 秒內的額度；下一次 rollout 會以 `restart_not_admissible`
   拒絕，排程也可能暫不重啟。請等額度恢復，不要修改 state 檔。
+- 選版一發布，排程就可能比 rollout 先啟動同一版，或兩者同時啟動。singleton lock 只留下其中
+  一個，rollout 以同一套條件驗證留下的那個（SHA、設定、singleton 與 heartbeat）。驗證不過仍會
+  回滾。沿用排程的啟動時只計那一次，失去選版時也一併收回。
 - 失去選版時，rollout 會收回它自己的啟動次數與對應的 safe mode。若對方的排程在收回前已因這些
   次數開啟熔斷，且扣掉後當時的次數不足以開啟，也會一併關閉。其他啟動的次數、由其他次數或
   資源門檻開啟的熔斷都保留。收回前對方的啟動仍可能被拒絕，要等下一次排程。收回失敗時訊息
@@ -225,6 +228,9 @@ systemctl --user cat pantheon-supervisor-watchdog.service pantheon-supervisor-wa
   修改的版本不取這個鎖；若被選中的是這種版本，它正在執行的 watchdog 仍可能把已收回的次數或
   熔斷寫回。看到 `abandoned` 後若排程持續回報 `watchdog_circuit_open`，請記在卡片上處理，
   不要修改 state 檔。
+- 每次啟動都有自己的識別，safe mode 記著是哪一次啟動設定的，所以同一秒內另一個選版的
+  safe mode 不會被收回，不論兩者是否共用 `watchdog.state_file`。
+- 排程在選版改變前啟動、但沒有被 rollout 沿用的那次，仍計入重啟預算。
 - rollout 在結果確定前被強制終止時，那次啟動不會計入。
 
 此指令拒絕 dirty source、非 `origin/dev` 的 source HEAD、dirty target、detached target

@@ -1108,8 +1108,11 @@ class SwitchOrderHarness(WatchdogRolloutHarness):
             self.assertLess(time.monotonic(), deadline, f"{path.name} not reached")
             time.sleep(0.02)
 
-    def fire_watchdog(self) -> dict[str, object]:
-        """One scheduled run, exactly as the installed cron entry makes it."""
+    def fire_watchdog(self, *, serves: bool = True) -> dict[str, object]:
+        """One scheduled run, exactly as the installed cron entry makes it.
+
+        Without ``serves`` what it starts is held before it can say so.
+        """
         result = subprocess.run(
             ["bash", "scripts/run-supervisor-watchdog.sh", "--config", str(self.config_file), "--restart", "--json"],
             cwd=self.link,
@@ -1119,7 +1122,7 @@ class SwitchOrderHarness(WatchdogRolloutHarness):
             check=True,
         )
         decision = json.loads(result.stdout)
-        if decision.get("new_pid"):
+        if decision.get("new_pid") and serves:
             deadline = time.monotonic() + PATIENCE_SECONDS
             while decision["new_pid"] != rollout.supervisor_watchdog.read_pid_file(self.pid_file):
                 self.assertLess(time.monotonic(), deadline, "watchdog-started supervisor did not start")
@@ -2136,6 +2139,161 @@ class ConcurrentSelectionRolloutTests(SwitchOrderHarness):
                         f"    while not Path({str(go_on)!r}).exists(): time.sleep(0.02)\n" + decided,
                     ))
                 self.assert_winner_starts(elsewhere, **options)
+
+    def roll_out_beside_a_scheduled_start(
+        self, runtime: Path, stage: str | None, name: str, *, first: bool = True,
+    ) -> tuple[str | None, dict[str, object], dict[str, object]]:
+        """Roll out while a scheduled run starts ``runtime`` as well, ``first`` or after the rollout did.
+
+        The start that came first is held at ``stage`` until the other run has
+        decided. Returns why the rollout failed, and what the two runs decided.
+        """
+        reached, go_on = self.hold_start(runtime, stage, name) if stage else (None, None)
+        if not first:
+            script = runtime / self.START_STAGES[stage][0]
+            script.write_text(script.read_text().replace(
+                "while not held.", "while 'ORCH_RUNTIME_SELECTION' in os.environ and not held.",
+            ))
+        real_run = subprocess.run
+        scheduled: list[dict[str, object]] = []
+        own: list[dict[str, object]] = []
+
+        def schedule() -> None:
+            scheduled.append(self.fire_watchdog(serves=not first or stage != "supervisor before the lock"))
+
+        def run(args: list[str], **kwargs: object) -> object:
+            if own or str(runtime / "scripts" / "run-supervisor-watchdog.sh") not in args:
+                return real_run(args, **kwargs)
+            if first:
+                schedule()
+            if first and reached:
+                self.wait_for(reached)
+            result = real_run(args, **kwargs)
+            own.append(json.loads(result.stdout))
+            if not first:
+                self.wait_for(reached)
+                schedule()
+            if go_on:
+                go_on.touch()
+            return result
+
+        with mock.patch.object(rollout.subprocess, "run", run):
+            try:
+                self.assertEqual(self.roll_out(), 0)
+                message = None
+            except SystemExit as exc:
+                message = str(exc)
+        return message, scheduled[0], own[0]
+
+    def test_scheduled_start_of_the_selected_version_is_proven_like_its_own(self) -> None:
+        """Round 53: cron had started the version just selected, and the rollout took that for a failure."""
+        for case, backoff, selected, stage, first, refusal in (
+            ("no heartbeat yet", 0, None, "supervisor serves, not proven", True, "supervisor_started_elsewhere:missing_heartbeat"),
+            ("counted, not at the lock yet", 30, self.previous, "supervisor before the lock", True, "restart_backoff_active"),
+            ("heartbeat recorded", 0, self.previous, None, True, "supervisor_healthy"),
+            ("own start is late for the lock", 0, self.previous, "supervisor before the lock", False, None),
+        ):
+            with self.subTest(case):
+                self.write_config(backoff_schedule_seconds=[backoff])
+                self.write_attempts()
+                self.state_file.unlink(missing_ok=True)
+                self.install_runtime(self.target, starts=str(self.starts))
+                self.start_from(selected)
+                message, scheduled, own = self.roll_out_beside_a_scheduled_start(
+                    self.target, stage, case.replace(" ", "-").replace(",", ""), first=first,
+                )
+                self.assertIsNone(message)
+                if refusal:
+                    self.assertEqual((own["reason"], own["new_pid"]), (refusal, None))
+                else:
+                    self.assertIsNotNone(own["new_pid"])
+                self.assertEqual(self.link.resolve(), self.target)
+                self.assertEqual(rollout.common.iter_supervisor_pids(self.target), [scheduled["new_pid"]])
+                # One supervisor was started for good, and it counts once.
+                self.assertEqual(self.charged(), [scheduled["new_pid"]])
+                self.assertIn("rollout complete", self.stdout.getvalue())
+
+    def test_scheduled_start_that_is_not_the_selected_version_is_rolled_back(self) -> None:
+        self.install_runtime(self.target, sha="2" * 40, starts=str(self.starts))
+        self.start_from(self.previous)
+        self.state_file.unlink()
+        with mock.patch.object(rollout, "LOADED_RUNTIME_PROOF_TIMEOUT_SECONDS", 5.0):
+            message, _, own = self.roll_out_beside_a_scheduled_start(
+                self.target, "supervisor serves, not proven", "wrong-code",
+            )
+        self.assertEqual(own["reason"], "supervisor_started_elsewhere:missing_heartbeat")
+        self.assertRegex(str(message), "supervisor_started_elsewhere.*loaded code.*restored previous runtime")
+        self.assertEqual(self.link.resolve(), self.previous)
+        self.assertEqual(rollout.common.iter_supervisor_pids(self.target), [])
+
+    def test_scheduled_start_of_the_previous_version_counts_as_its_recovery(self) -> None:
+        self.write_config(backoff_schedule_seconds=[30])
+        self.start_from(self.previous)
+        with mock.patch.object(rollout, "restart_with_watchdog", return_value="injected start failure"):
+            message, scheduled, own = self.roll_out_beside_a_scheduled_start(
+                self.previous, "supervisor before the lock", "recovery-beside-cron",
+            )
+        self.assertEqual(own["reason"], "restart_backoff_active")
+        self.assertIn("previous supervisor verified", str(message))
+        self.assertEqual(rollout.common.iter_supervisor_pids(self.previous), [scheduled["new_pid"]])
+
+    def test_scheduled_start_relied_on_is_taken_back_with_the_selection(self) -> None:
+        self.write_config(max_restarts_per_window=1)
+        self.start_from(self.previous)
+        self.write_attempts()
+        real_wait = rollout.wait_for_loaded_runtime
+
+        def overtaken(*args: object) -> str | None:
+            result = real_wait(*args)
+            self.assertEqual(len(self.charged()), 1)
+            self.assertIsNotNone(self.safe_mode())
+            self.select_elsewhere(self.other, starts=False, stops=False)
+            return result
+
+        with mock.patch.object(rollout, "wait_for_loaded_runtime", overtaken):
+            message, scheduled, own = self.roll_out_beside_a_scheduled_start(self.target, None, "relied-on")
+        self.assertIsNone(own["new_pid"])
+        self.assertIsNotNone(scheduled["new_pid"])
+        self.assertIn("supervisor rollout abandoned", str(message))
+        self.assertEqual((self.charged(), self.safe_mode()), ([], None))
+        self.assertIsNotNone(self.fire_watchdog()["new_pid"])
+
+    def test_refund_leaves_the_safe_mode_of_a_winner_started_in_the_same_second(self) -> None:
+        """Round 53: with a relative state file the refund sees nothing of the winner's attempt."""
+        stamp = datetime.now(UTC).replace(microsecond=0).isoformat()
+        line = "    now = datetime.now(UTC).replace(microsecond=0)"
+        for runtime in (self.target, self.other):
+            script = runtime / ".orchestrator" / "supervisor_watchdog.py"
+            source = script.read_text()
+            self.assertEqual(source.count(line), 1)
+            script.write_text(source.replace(line, f"    now = datetime.fromisoformat({stamp!r})"))
+        real_charge = rollout.supervisor_watchdog.charge_restart
+        for case, state_file, winners in (
+            ("shared", str(self.watchdog_state), self.watchdog_state),
+            ("one each", ".orchestrator/watchdog-state.json", self.other / ".orchestrator" / "watchdog-state.json"),
+        ):
+            with self.subTest(case):
+                self.write_config(state_file=state_file, max_restarts_per_window=100, max_restarts_per_hour=100)
+                self.write_attempts()
+                self.start_from(self.previous)
+                won: list[tuple[object, object]] = []
+
+                def charge(*args: object, won=won) -> None:
+                    real_charge(*args)
+                    self.select_elsewhere(self.other, starts=False)
+                    won.append((self.fire_watchdog()["new_pid"], self.safe_mode()))
+
+                with mock.patch.object(rollout.supervisor_watchdog, "charge_restart", charge), \
+                     self.assertRaisesRegex(SystemExit, "supervisor rollout abandoned"):
+                    self.roll_out()
+                ((new_pid, safe_mode),) = won
+                self.assertIsNotNone(new_pid)
+                self.assertIsNotNone(safe_mode)
+                self.assertEqual(self.safe_mode(), safe_mode)
+                self.assertEqual(
+                    [attempt["new_pid"] for attempt in json.loads(winners.read_text())["restart_attempts"]], [new_pid],
+                )
+                self.assertEqual(rollout.common.iter_supervisor_pids(self.other), [new_pid])
 
     def test_directory_selected_again_while_it_is_stopped_keeps_its_new_supervisor(self) -> None:
         """Round 51: supervisors are found by directory, which the later selection of it shares."""

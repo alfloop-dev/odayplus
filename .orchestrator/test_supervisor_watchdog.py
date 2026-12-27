@@ -332,6 +332,40 @@ class SupervisorWatchdogTests(unittest.TestCase):
                     until = json.loads(self.state_file.read_text())["watchdog"]["safe_mode_until"]
                     self.assertEqual(until, "later" if safe_mode_kept else None)
 
+    def test_refund_tells_starts_of_the_same_second_apart(self) -> None:
+        now = datetime.now(UTC).replace(microsecond=0)
+        settings = supervisor_watchdog.watchdog_settings(self.config)
+        name, earlier = supervisor_watchdog.new_start_id(now), now - timedelta(seconds=5)
+        self.assertNotEqual(name, supervisor_watchdog.new_start_id(now))
+        named = {**self.attempt(999, 0, now), "start_id": name}
+        unnamed = self.attempt(999, 0, now)
+        for case, lost, safe_mode_id, kept in (
+            ("its own", named, name, False),
+            ("of another start", named, supervisor_watchdog.new_start_id(now), True),
+            ("of an older version", named, None, True),
+            ("a named one is not an older version's", unnamed, name, True),
+            # An older version leaves the name of the safe mode it replaces.
+            ("name left from before", unnamed, supervisor_watchdog.new_start_id(earlier), False),
+        ):
+            with self.subTest(case):
+                self.write_state({"watchdog": {
+                    "safe_mode_started_at": lost["at"], "safe_mode_start_id": safe_mode_id, "safe_mode_until": "later",
+                }})
+                supervisor_watchdog.save_watchdog_state(self.config, {"restart_attempts": [lost]}, settings)
+                supervisor_watchdog.refund_restart(self.config, settings, lost)
+                until = json.loads(self.state_file.read_text())["watchdog"]["safe_mode_until"]
+                self.assertEqual(until, "later" if kept else None)
+
+    def test_recorded_start_is_the_last_one_with_that_pid(self) -> None:
+        now = datetime.now(UTC).replace(microsecond=0)
+        settings = supervisor_watchdog.watchdog_settings(self.config)
+        reused, running = self.attempt(999, 7200, now), self.attempt(999, 5, now)
+        supervisor_watchdog.save_watchdog_state(
+            self.config, {"restart_attempts": [reused, running, self.attempt(7, 1, now)]}, settings,
+        )
+        self.assertEqual(supervisor_watchdog.recorded_start(self.config, settings, 999), running)
+        self.assertIsNone(supervisor_watchdog.recorded_start(self.config, settings, 998))
+
     def test_late_charge_does_not_shorten_the_backoff_of_a_later_attempt(self) -> None:
         now = datetime.now(UTC).replace(microsecond=0)
         settings = {**supervisor_watchdog.watchdog_settings(self.config), "backoff_schedule_seconds": [30]}

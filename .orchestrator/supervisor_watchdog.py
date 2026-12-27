@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import time
+import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -338,18 +339,45 @@ def evaluate_supervisor_health(runtime_state: dict[str, Any], pid: int | None, a
     return {"healthy": True, "reason": "healthy", "heartbeat_age_seconds": heartbeat_age}
 
 
-def enter_watchdog_safe_mode(config: dict[str, Any], runtime_state: dict[str, Any], now: datetime, settings: dict[str, Any], reason: str) -> None:
+def enter_watchdog_safe_mode(config: dict[str, Any], runtime_state: dict[str, Any], now: datetime, settings: dict[str, Any], reason: str, start_id: str | None = None) -> None:
     safe_for = max(30, int(settings.get("safe_mode_seconds")))
     watchdog = runtime_state.setdefault("watchdog", {})
     watchdog["safe_mode_until"] = isoformat_utc(now + timedelta(seconds=safe_for))
     watchdog["safe_mode_reason"] = reason
     watchdog["safe_mode_started_at"] = isoformat_utc(now)
+    watchdog["safe_mode_start_id"] = start_id
     watchdog["last_decision"] = "restart_supervisor"
     # Runtime state has several concurrent writers (supervisor, event scanner,
     # approval broker and watchdog).  Always use its locked merge writer so a
     # restart decision cannot overwrite worker/queue updates made after the
     # watchdog loaded its snapshot.
     save_runtime_state(config, runtime_state)
+
+
+def new_start_id(now: datetime) -> str:
+    """Name one start. Times are whole seconds, and two selections can start in the same one.
+
+    It begins with that time: an older version that enters safe mode later
+    leaves this name beside its own time, where it no longer counts.
+    """
+    return f"{isoformat_utc(now)}-{uuid.uuid4().hex}"
+
+
+def safe_mode_start(watchdog: dict[str, Any]) -> tuple[str | None, str | None]:
+    """The time and, if it has one, the name of the start whose safe mode this is."""
+    started_at, start_id = watchdog.get("safe_mode_started_at"), watchdog.get("safe_mode_start_id")
+    return started_at, start_id if str(start_id).startswith(f"{started_at}-") else None
+
+
+def recorded_start(config: dict[str, Any], settings: dict[str, Any], pid: int) -> dict[str, Any] | None:
+    """The attempt that started the running supervisor ``pid``, if a watchdog recorded one.
+
+    A run that has started it but not yet recorded it still holds the lock. A
+    pid is reused, so the last attempt that names it is the one.
+    """
+    with runtime_state_transaction_lock(watchdog_state_path(config, settings)):
+        attempts = load_watchdog_state(config, settings)["restart_attempts"]
+    return next((attempt for attempt in reversed(attempts) if attempt.get("new_pid") == pid), None)
 
 
 def charge_restart(config: dict[str, Any], settings: dict[str, Any], attempt: dict[str, Any]) -> None:
@@ -381,8 +409,8 @@ def refund_restart(config: dict[str, Any], settings: dict[str, Any], start: dict
     """Leave nothing of a start whose selection was lost to whoever took over.
 
     That is its attempt, a circuit only that attempt had opened, and its safe
-    mode, which carries the time of the attempt. ``start`` is the attempt, or as
-    much of it as is known. Doing it again changes nothing.
+    mode, which carries the time and name of the attempt. ``start`` is the
+    attempt, or as much of it as is known. Doing it again changes nothing.
     """
     with runtime_state_transaction_lock(watchdog_state_path(config, settings)):
         state = load_watchdog_state(config, settings)
@@ -392,14 +420,19 @@ def refund_restart(config: dict[str, Any], settings: dict[str, Any], start: dict
             state["restart_attempts"] = kept
             withdraw_unfounded_circuit(state, settings)
             save_watchdog_state(config, state, settings)
-        # Times are whole seconds: one that is also another attempt's may be its safe mode.
-        started_at = {attempt.get("at") for attempt in (start, *charged)} - {attempt.get("at") for attempt in kept}
+        # Older versions name no start: a time that is also another attempt's may be its safe mode.
+        lost, others = (
+            {(attempt.get("at"), attempt.get("start_id")) for attempt in attempts}
+            for attempts in ((start, *charged), kept)
+        )
         path = config_path(config, "state_file")
         with runtime_state_transaction_lock(path):
             runtime_state = load_json(path, default={})
             watchdog = runtime_state.get("watchdog") or {}
-            if watchdog.get("safe_mode_started_at") in started_at - {None}:
-                watchdog.update(safe_mode_until=None, safe_mode_reason=None, safe_mode_started_at=None)
+            if watchdog.get("safe_mode_started_at") and safe_mode_start(watchdog) in lost - others:
+                watchdog.update(
+                    safe_mode_until=None, safe_mode_reason=None, safe_mode_started_at=None, safe_mode_start_id=None,
+                )
                 write_json(path, runtime_state)
 
 
@@ -528,7 +561,8 @@ def probe_supervisor(
         else:
             decision = "restart_supervisor"
             reason = str(health.get("reason") or "unhealthy")
-            enter_watchdog_safe_mode(config, runtime_state, now, settings, reason)
+            start_id = new_start_id(now)
+            enter_watchdog_safe_mode(config, runtime_state, now, settings, reason, start_id)
             lock_free = True
             if alive:
                 # Alive but unhealthy (stale/missing heartbeat, degraded): the old
@@ -543,6 +577,7 @@ def probe_supervisor(
                 reason = f"old_supervisor_not_stopped:{reason}"
             attempt = {
                 "at": isoformat_utc(now),
+                "start_id": start_id,
                 "reason": reason,
                 "old_pid": pid,
                 "new_pid": new_pid,

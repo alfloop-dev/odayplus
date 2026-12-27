@@ -305,7 +305,7 @@ class WatchdogContext:
     env: dict[str, str]
     config: dict[str, Any]
     settings: dict[str, Any]
-    # Every supervisor this rollout had started: its runtime and restart attempt.
+    # Every supervisor this rollout had started or relied on: its runtime and restart attempt.
     starts: list[tuple[Path, dict[str, Any]]] = field(default_factory=list)
 
 
@@ -469,22 +469,41 @@ def loaded_runtime_failure(context: WatchdogContext, runtime: Path, code_sha: st
     return None
 
 
+def rely_on_start(context: WatchdogContext, runtime: Path, pid: int) -> None:
+    """Count a scheduled start among those of this rollout, which takes them back if it loses the selection."""
+    with watchdog_judging_from(runtime):
+        start = supervisor_watchdog.recorded_start(context.config, context.settings, pid)
+    if start is not None:
+        context.starts.append((runtime, start))
+
+
 def wait_for_loaded_runtime(context: WatchdogContext, runtime: Path, code_sha: str, digest: str, pid: int | None) -> str | None:
-    if pid is None:
-        # The watchdog started nothing, so whoever holds the lock must already be here.
-        running = common.iter_supervisor_pids(runtime)
-        if len(running) != 1:
-            return f"no single supervisor of {runtime} behind the watchdog's healthy report: running={running}"
-        pid = running[0]
+    """Prove the supervisor ``pid``, or the one a scheduled run started for the same selection.
+
+    ``runtime`` is reachable as soon as it is selected, so a scheduled run can
+    start it before this rollout does, or meanwhile. Only one of the two gets the
+    singleton lock and the other exits; whichever stays is held to the same proof.
+    """
+    failure = "the watchdog started none"
     deadline = time.monotonic() + LOADED_RUNTIME_PROOF_TIMEOUT_SECONDS
     while True:
         context.claim.require()
-        failure = loaded_runtime_failure(context, runtime, code_sha, digest, pid)
+        if pid is None or not common.pid_is_alive(pid):
+            running = common.iter_supervisor_pids(runtime)
+            # Whoever selects the same directory again starts one there as well.
+            context.claim.require()
+            if not running:
+                return f"supervisor {pid} exited: {failure}" if pid else f"no supervisor of {runtime} is running"
+            if len(running) == 1:
+                pid = running[0]
+                rely_on_start(context, runtime, pid)
+        failure = (
+            loaded_runtime_failure(context, runtime, code_sha, digest, pid) if pid
+            else f"expected only one supervisor of {runtime}: running={running}"
+        )
         if failure is None:
             print(f"supervisor_proven pid={pid} runtime={runtime} code={code_sha} config={digest}")
             return None
-        if not common.pid_is_alive(pid):
-            return f"supervisor {pid} exited: {failure}"
         if time.monotonic() >= deadline:
             return f"timed out: {failure}"
         time.sleep(LOADED_RUNTIME_PROOF_POLL_SECONDS)
@@ -524,19 +543,25 @@ def run_watchdog_and_prove(context: WatchdogContext, runtime: Path, code_sha: st
         decision = json.loads(result.stdout)
     except ValueError:
         return f"malformed watchdog result: {result.stdout.strip()!r}"
-    failure = watchdog_decision_failure(decision)
-    if failure:
-        return failure
-    new_pid, attempt = decision["new_pid"], decision.get("attempt")
+    refused = watchdog_decision_failure(decision)
+    if refused:
+        # It also refuses because a scheduled run was first: that one is alive, or its attempt just counted.
+        suppressed = isinstance(decision, dict) and decision.get("decision") == "suppress_restart"
+        if not suppressed or not common.iter_supervisor_pids(runtime):
+            return refused
+    new_pid, attempt = decision.get("new_pid"), decision.get("attempt")
     if new_pid is not None:
         # A version that charges the start itself does not return the attempt; pids alone are reused.
         context.starts.append((runtime, attempt or {key: decision.get(key) for key in ("new_pid", "log_path")}))
+    started = len(context.starts)
     try:
-        return wait_for_loaded_runtime(context, runtime, code_sha, digest, new_pid)
+        failure = wait_for_loaded_runtime(context, runtime, code_sha, digest, new_pid)
+        return f"{refused}; {failure}" if refused and failure else failure
     finally:
         # Charged only once it is settled: whoever takes over meanwhile finds the budget unspent.
         context.claim.require()
-        if attempt is not None:
+        # One that gave way to a scheduled start replaced nothing, and that start is charged already.
+        if attempt is not None and len(context.starts) == started:
             with watchdog_judging_from(runtime):
                 supervisor_watchdog.charge_restart(context.config, context.settings, attempt)
 
