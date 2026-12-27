@@ -13,6 +13,7 @@ from unittest import mock
 import pytest
 import runtime_state
 import supervisor
+import supervisor_watchdog
 
 
 class LoadRuntimeStateTests(unittest.TestCase):
@@ -178,6 +179,38 @@ class LoadRuntimeStateTests(unittest.TestCase):
         self.assertEqual(state["watchdog"]["safe_mode_until"], "2026-05-18T14:30:00Z")
         self.assertEqual(state["watchdog"]["safe_mode_reason"], "stale_heartbeat")
         self.assertIn("last_safe_mode_observed_until", state["watchdog"])
+
+    def test_stale_save_neither_restores_nor_drops_a_safe_mode(self) -> None:
+        """Only the watchdog enters safe mode or takes it back; everyone else saves what they read before."""
+        now = datetime.now(UTC).replace(microsecond=0)
+        self.config["watchdog"] = {"state_file": str(self.root / "watchdog-state.json")}
+        settings = supervisor_watchdog.watchdog_settings(self.config)
+        attempt = {"at": supervisor_watchdog.isoformat_utc(now), "start_id": supervisor_watchdog.new_start_id(now)}
+
+        def enter() -> None:
+            supervisor_watchdog.enter_watchdog_safe_mode(
+                self.config, runtime_state.load_runtime_state(self.config), now, settings, "missing_pid",
+                attempt["start_id"],
+            )
+
+        def withdraw() -> None:
+            supervisor_watchdog.refund_restart(self.config, settings, attempt)
+
+        runtime_state.save_runtime_state(self.config, runtime_state.default_state())
+        for change, active in ((enter, True), (withdraw, False)):
+            with self.subTest(change.__name__):
+                stale = runtime_state.load_runtime_state(self.config)
+                change()
+                stale["supervisor"]["lifecycle"] = change.__name__
+                stale["watchdog"]["last_safe_mode_observed_until"] = change.__name__
+                runtime_state.save_runtime_state(self.config, stale)
+                saved = runtime_state.load_runtime_state(self.config)
+                for state in (saved, stale):
+                    self.assertEqual(supervisor.watchdog_safe_mode_active(state, now), active)
+                self.assertEqual(saved["watchdog"]["safe_mode_start_id"], attempt["start_id"] if active else None)
+                # What the supervisor itself records is still its own to write.
+                self.assertEqual(saved["supervisor"]["lifecycle"], change.__name__)
+                self.assertEqual(saved["watchdog"]["last_safe_mode_observed_until"], change.__name__)
 
     def test_ready_dispatch_cursor_survives_save_and_reload(self) -> None:
         (self.root / "event-queue.jsonl").write_text("", encoding="utf-8")
