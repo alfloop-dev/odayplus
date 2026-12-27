@@ -123,14 +123,55 @@ The `all` command remains non-zero while any binding lacks its realized label.
 
 ## Bounded training
 
+`--data-origin` is required (`real` or `simulated`), has no default, and is
+never inferred from input data or environment variables. Omitting it or passing
+any other value exits with code `2` before opening database, GCS, or MLflow
+resources.
+
 ```bash
 python -m product_ops.modeling.release train \
   --model forecastops \
   --version 2026.07.24.1 \
   --start 2025-07-01T00:00:00Z \
   --end 2026-07-01T00:00:00Z \
-  --max-rows 100000
+  --max-rows 100000 \
+  --data-origin real
 ```
+
+For DEV simulated history runs only (registers a `SIMULATED` `DEV` candidate;
+never real-data or production evidence):
+
+```bash
+python -m product_ops.modeling.release train \
+  --model forecastops \
+  --version sim-2026.07.24.1 \
+  --start 2025-10-13T00:00:00Z \
+  --end 2026-01-14T00:00:00Z \
+  --max-rows 100000 \
+  --data-origin simulated
+```
+
+`real` vs `simulated`:
+
+- `real` is strictly for runs over approved real canonical model-ready data.
+  `data_origin=REAL` is recorded in `ModelVersion.monitoring_config` (and
+  mirrored in MLflow tags), dataset snapshot metadata, CLI JSON output, and
+  validation receipts.
+- `simulated` is strictly for DEV simulated history runs.
+  `data_origin=SIMULATED` is recorded in the same metadata, tags, output, and
+  receipts, and the model card adds an explicit `SIMULATED` limitation stating
+  the candidate was trained and validated only on simulated data and is not
+  evidence of performance on real data.
+
+`DEV` registration vs formal model admission / promotion:
+
+- Regardless of `--data-origin`, `train` only registers a `DEV` candidate
+  without assigning any production alias (`SHADOW`, `CANARY`, or `FULL`).
+- Neither `--data-origin simulated` nor a `DEV` registration grants formal
+  model admission, relaxes row admission, quality, temporal, or source-marker
+  gates, or authorizes promotion. Promotion beyond `DEV` always requires the
+  separate `promote` command with attributable independent human approval
+  (`approver != actor`), plus `--rollback-target` for `CANARY` and `FULL`.
 
 The command:
 
