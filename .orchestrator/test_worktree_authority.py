@@ -4375,11 +4375,6 @@ class SparseDriftRebuildTests(unittest.TestCase):
         exclude.parent.mkdir(parents=True, exist_ok=True)
 
         cases = {
-            "info/exclude as a symlink to a domain body": (
-                lambda: (exclude.unlink(missing_ok=True), exclude.symlink_to(worktree / self.BODY)),
-                f"rebuild_refused: exclude rules {exclude} may not be read: it is not a regular file of its own",
-                lambda: exclude.unlink(),
-            ),
             "core.excludesFile naming a domain body": (
                 lambda: self._git(self.checkout, "config", "core.excludesFile", str(worktree / self.BODY)),
                 f"rebuild_refused: exclude rules {worktree / self.BODY} may not be read: it names protected content",
@@ -4392,6 +4387,18 @@ class SparseDriftRebuildTests(unittest.TestCase):
                 asked, ok, message = self._lease()
                 self._assert_kept(worktree, refusal, asked, ok, message)
                 clear()
+
+        with self.subTest("info/exclude as a symlink to a domain body: any status opens it, so no lease gets that far"):
+            exclude.unlink(missing_ok=True)
+            exclude.symlink_to(worktree / self.BODY)
+            inode = worktree.stat().st_ino
+            asked, ok, message = self._lease()
+            exclude.unlink()
+            refusal = f"registration_unproven: {self.checkout}: unreadable_metadata: info/exclude"
+            self.assertIn(refusal, asked or "")
+            self.assertFalse(ok)
+            self.assertIn(refusal, message or "")
+            self.assertEqual((worktree.stat().st_ino, self._retained()), (inode, []))
 
         with self.subTest("ordinary exclude rules still count"):
             exclude.write_text("scratch/\n", encoding="utf-8")
@@ -7173,8 +7180,8 @@ json.dump({"answers": answers, "events": [event.get("type") for event in events]
         for source, kind, place in (
             *((admin / name, "symlink", admin) for name in ("HEAD", "commondir", "gitdir", "index")),
             (admin / "HEAD", "hard link", admin),
-            (branch, "symlink", shared),
-            (shared / "refs" / "tags" / "v1", "symlink", shared),
+            (branch, "symlink", self.checkout),
+            (shared / "refs" / "tags" / "v1", "symlink", self.checkout),
             (shared / "FETCH_HEAD", "symlink", self.checkout),
         ):
             with self.subTest(source=str(source.relative_to(shared)), kind=kind):
