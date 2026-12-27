@@ -225,7 +225,10 @@ _MAX_SPARSE_PATTERNS_BYTES = 1 << 20
 _MAX_GIT_SOURCE_BYTES = 1 << 24
 #: What Git's own parsers take for white space.
 _GIT_SPACE = " \t\r\n"
-_CONFIG_INCLUDE = re.compile(rb"\[\s*include", re.IGNORECASE)
+_CONFIG_INCLUDE = r"^include(if\..*)?\.path$"
+_CONFIG_OBJECT_FORMAT = r"^(core\.repositoryformatversion|extensions\.objectformat)$"
+#: The object formats Git knows, spelled as it demands, and how many digits an id has in each.
+_OBJECT_FORMAT_DIGITS = {"sha1": 40, "sha256": 64}
 #: What Git opens in the shared directory, and in a main checkout's own, before any file of the checkout.
 _SHARED_GIT_SOURCES = ("HEAD", "config", "packed-refs", "shallow", "gc.pid", "gc.log")
 #: Shared directories Git opens files of by name: refs, grafts, attributes and
@@ -538,18 +541,62 @@ def _is_ref_name(name: str) -> bool:
     return bool(_REF_NAME.fullmatch(name)) and ".." not in name and "@{" not in name and not name.endswith(".")
 
 
-def _object_id_digits(common_dir: Path) -> int:
-    """How many digits an object id has in this repository; 0, which no id has, when its configuration is unreadable."""
+def _config_values(data: bytes, keys: str) -> list[tuple[str, str]] | None:
+    """What Git reads for the ``keys`` (a pattern) in the configuration text ``data``, in order; None when it cannot parse it.
+
+    Git parses the text itself, so a comment, another section or a quoted
+    value counts for exactly what it is.  It runs outside every repository and
+    with ``--no-includes`` (standard input follows them otherwise), so it
+    lists what an include names and opens none of it.
+    """
+    try:
+        listed = subprocess.run(
+            ["git", "config", "--no-includes", "--file", "-", "-z", "--get-regexp", keys],
+            cwd="/",
+            input=data,
+            capture_output=True,
+            check=False,
+            env={key: value for key, value in os.environ.items() if key != "GIT_DIR"},
+        )
+    except (OSError, ValueError):
+        return None
+    if listed.returncode not in {0, 1}:
+        return None
+    records = (os.fsdecode(record).partition("\n") for record in listed.stdout.split(b"\0") if record)
+    return [(key, value) for key, _, value in records]
+
+
+def _object_id_digits(common_dir: Path) -> int | None:
+    """How many digits an object id has in this repository; None when its configuration does not tell.
+
+    As Git decides it: from the shared configuration alone, no include
+    followed, by the last ``extensions.objectFormat`` in a repository of
+    format version 1.  Without any version Git ignores the extension; with
+    another one, or with a format it does not know, it refuses the repository.
+    """
     try:
         config = read_plain_git_file(common_dir / "config", limit=_MAX_GIT_SOURCE_BYTES)
     except FileNotFoundError:
         return 40
     except OSError:
-        return 0
-    return 64 if re.search(rb"objectformat\s*=\s*\"?sha256", config, re.IGNORECASE) else 40
+        return None
+    if b"objectformat" not in config.lower():
+        return 40  # a key is always spelled out: Git need not be asked
+    values = _config_values(config, _CONFIG_OBJECT_FORMAT)
+    if values is None:
+        return None
+    formats = [value for key, value in values if key == "extensions.objectformat"]
+    versions = [value for key, value in values if key == "core.repositoryformatversion"]
+    if not formats:
+        return 40
+    if not set(formats) <= set(_OBJECT_FORMAT_DIGITS):
+        return None
+    if not versions:
+        return 40
+    return _OBJECT_FORMAT_DIGITS[formats[-1]] if versions[-1] == "1" else None
 
 
-def _head_refusal(git_dir: Path, common_dir: Path, digits: int) -> str | None:
+def _head_refusal(git_dir: Path, common_dir: Path, digits: int | None) -> str | None:
     """Why it cannot be told which branch, if any, the HEAD in ``git_dir`` holds.
 
     Git lists a checkout whose HEAD it cannot resolve as one holding neither a
@@ -560,7 +607,10 @@ def _head_refusal(git_dir: Path, common_dir: Path, digits: int) -> str | None:
     listed under the other's name, so it refuses too.  The refs were proven
     plain before (``_ref_chain_refusal``); ``digits`` is ``_object_id_digits``.
     """
+    if digits is None:
+        return "unreadable_metadata: config"
     unknown = "unreadable_metadata: HEAD"
+
     def names_commit(path: Path) -> bool:
         return bool(re.match(rb"[0-9a-fA-F]{%d}(?:[ \t\r\n]|\Z)" % digits, read_plain_git_file(path)))
 
@@ -597,29 +647,15 @@ def _config_include_refusal(config: Path, protected_name, *, shared: bool, depth
         return None
     except OSError:
         return f"unreadable_metadata: {config.name}"
-    if not _CONFIG_INCLUDE.search(data):
+    if b"include" not in data.lower():
+        return None  # a section is always spelled out: Git need not be asked
+    included = _config_values(data, _CONFIG_INCLUDE)
+    if included == []:
         return None
-    if not shared or depth >= 10:
+    if included is None or not shared or depth >= 10:
         return refusal
-    try:
-        # Outside every repository and with ``--no-includes`` (standard input follows them otherwise):
-        # Git lists the named files and opens none of them.
-        listed = subprocess.run(
-            ["git", "config", "--no-includes", "--file", "-", "-z", "--get-regexp", r"^include(if\..*)?\.path$"],
-            cwd="/",
-            input=data,
-            capture_output=True,
-            check=False,
-            env={key: value for key, value in os.environ.items() if key != "GIT_DIR"},
-        )
-    except (OSError, ValueError):
-        return refusal
-    if listed.returncode not in {0, 1}:
-        return refusal
-    for record in listed.stdout.split(b"\0"):
-        if not record:
-            continue
-        value = os.path.expanduser(os.fsdecode(record.partition(b"\n")[2]))
+    for _key, value in included:
+        value = os.path.expanduser(value)
         if not value or value.startswith(("~", "%(")):
             return refusal
         try:
@@ -772,7 +808,7 @@ def git_metadata_source_refusal(
     )
 
 
-def _registration_record_refusal(git_dir: Path, common_dir: Path, digits: int) -> str | None:
+def _registration_record_refusal(git_dir: Path, common_dir: Path, digits: int | None) -> str | None:
     """Why the registration in ``git_dir`` cannot be proven to appear in Git's listing for what it is.
 
     Git leaves out, without a word, one whose ``gitdir`` it cannot read or

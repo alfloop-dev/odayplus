@@ -1009,6 +1009,91 @@ class ProtectedBodyDomainTests(SyntheticBodyDomain, unittest.TestCase):
                     self.assertEqual(asked.returncode == 0, known, "Git's own rule for a ref name")
         head.write_bytes(kept)
 
+    def test_an_object_id_is_as_long_as_git_itself_takes_it_to_be(self) -> None:
+        """Git answers for every configuration here, so the check cannot drift from what Git uses."""
+        shared = self.seed / ".git"
+        config, kept = shared / "config", (shared / "config").read_bytes()
+        included = self.root / "included.config"
+        included.write_text("[extensions]\n\tobjectFormat = sha256\n", encoding="utf-8")
+        version = "[core]\n\trepositoryformatversion = {}\n"
+        zero, one, two = (version.format(number) for number in (0, 1, 2))
+        extension = "[extensions]\n\tobjectFormat = {}\n"
+        sha1, sha256 = extension.format("sha1"), extension.format("sha256")
+        for text, digits in (
+            (zero, 40), (one, 40), ("", 40),
+            (zero + "# objectFormat = sha256\n", 40), (one + "; [extensions] objectFormat = sha256\n", 40),
+            (zero + "[demo]\n\tobjectformat = sha256\n", 40),
+            (zero + '[extensions "demo"]\n\tobjectformat = sha256\n', 40),
+            (one + '[demo]\n\tnote = "\\n[extensions]\\n objectFormat = sha256"\n', 40),
+            (one + "[demo]\n\tnote = a \\\n[extensions]\n\tobjectFormat = sha256\n", 40),
+            (one + f"[include]\n\tpath = {included}\n", 40),
+            (one + sha1, 40), (one + sha256, 64), (sha256 + one, 64), (zero + sha256 + one, 64),
+            (one + '[EXTENSIONS]\n\tOBJECTFORMAT = "sha"256 ; sha1\n', 64),
+            (one + "[extensions] objectFormat = sha256\n", 64),
+            (one + sha256 + sha1, 40), (one + sha1 + sha256, 64), (one + sha256 + "# objectFormat = sha1\n", 64),
+            (sha256, 40),  # no version at all: Git ignores the extension
+            # Git refuses each of these repositories.
+            (zero + sha1, None), (zero + sha256, None), (one + zero + sha256, None), (two + sha256, None),
+            (one + extension.format("SHA256"), None), (one + extension.format("sha512") + sha256, None),
+            (extension.format("sha512"), None), (one + extension.format(""), None),
+            (one + "[extensions]\n\tobjectFormat\n", None), (one + sha256 + "[broken\n", None),
+        ):
+            with self.subTest(text):
+                config.write_text(text, encoding="utf-8")
+                asked = subprocess.run(
+                    ["git", "rev-parse", "--show-object-format"], cwd=self.seed, check=False, capture_output=True
+                )
+                known = {b"sha1\n": 40, b"sha256\n": 64}.get(asked.stdout) if asked.returncode == 0 else None
+                self.assertEqual(known, digits, "control: Git's own answer")
+                self.assertEqual(wc._object_id_digits(shared), digits)
+                refusal = wc.git_metadata_source_refusal(self.seed)
+                if digits == 40:
+                    self.assertIsNone(refusal)
+                elif digits is None:
+                    self.assertEqual(refusal, "unreadable_metadata: config")
+                else:
+                    self.assertIn("unreadable_metadata: HEAD", refusal or "")
+        with self.subTest("a format Git refuses is never passed over for a blank HEAD"):
+            head, kept_head = shared / "HEAD", (shared / "HEAD").read_bytes()
+            config.write_text(zero + sha256, encoding="utf-8")
+            head.write_bytes(b"\n")
+            self.assertEqual(wc.git_metadata_source_refusal(self.seed), "unreadable_metadata: config")
+            head.write_bytes(kept_head)
+        config.write_bytes(kept)
+
+        longer = self.root / "longer-ids"
+        subprocess.run(["git", "init", "-q", "--object-format=sha256", str(longer)], check=True, capture_output=True)
+        git(longer, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "x")
+        commit = git(longer, "rev-parse", "HEAD").strip()
+        self.assertEqual(len(commit), 64)
+        self.assertIsNone(wc.git_repository_source_refusal(longer))
+        (longer / ".git" / "HEAD").write_text(f"{commit}\n", encoding="utf-8")
+        self.assertIsNone(wc.git_repository_source_refusal(longer))
+        (longer / ".git" / "HEAD").write_text(f"{commit[:40]}\n", encoding="utf-8")
+        self.assertIn("unreadable_metadata: HEAD", wc.git_repository_source_refusal(longer) or "")
+
+    def test_only_an_include_git_follows_counts_as_one(self) -> None:
+        worktree = self.prepared()
+        own = self.seed / ".git" / "worktrees" / worktree.name / "config.worktree"
+        body = self.seed / "guarded" / "zone" / "root.txt"
+        self.assertTrue(body.is_file())
+        for source in (own, self.seed / ".git" / "config"):
+            kept = source.read_text(encoding="utf-8")
+            for text, refused in (
+                ("# [include] path = ../guarded/zone/root.txt\n", False),
+                ("[includes]\n\tpath = ../guarded/zone/root.txt\n", False),
+                ('[demo]\n\tnote = "[include]"\n', False),
+                (f"[include]\n\tpath = {body}\n", True),
+                (f'[INCLUDEIF "onbranch:none"] path = {body}\n', True),
+                ("[include]\n\tpath\n", True),
+                ("[include\n", True),
+            ):
+                with self.subTest(text, source=source.name):
+                    source.write_text(kept + text, encoding="utf-8")
+                    refusal = wc.git_metadata_source_refusal(worktree)
+                    self.assertEqual(refusal, f"unreadable_metadata: {source.name} include" if refused else None)
+            source.write_text(kept, encoding="utf-8")
+
     def test_object_stores_are_followed_to_the_end(self) -> None:
         objects = self.seed / ".git" / "objects"
         stores = [self.root / name / "objects" for name in ("lent-one", "lent-two")]

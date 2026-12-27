@@ -6872,6 +6872,58 @@ class CrossRepoSparseDisabledRecoveryTests(unittest.TestCase):
                 self._assert_rebuilt(worktree, head)
             self.assertEqual([event["type"] for event in self.logs].count("worker_worktree_rebuilt"), 1)
 
+    def test_only_the_object_format_git_uses_decides_how_long_an_id_is(self) -> None:
+        """A comment or another section naming ``objectFormat`` refuses neither a new checkout nor a reused one."""
+        worktree, head = self._pushed_cross_repo_checkout()
+        shared = self.checkout / ".git"
+        config, kept = shared / "config", (shared / "config").read_bytes()
+        self._git(self.checkout, "worktree", "add", "--detach", str(Path(self.tmp.name) / "detached"), "origin/dev")
+        self.assertRegex((shared / "refs" / "heads" / self.BRANCH).read_text(encoding="utf-8"), r"\A[0-9a-f]{40}\n\Z")
+        unwatched = self._secret_copy(config)
+        unproven = f"registration_unproven: {self.checkout}: unreadable_metadata: "
+        harmless = {
+            "a comment": b"# objectFormat = sha256\n",
+            "another section": b"[demo]\n\tobjectformat = sha256\n",
+        }
+
+        for kind, content in (
+            ("a format Git does not know", kept + b"[extensions]\n\tobjectFormat = sha512\n"),
+            ("a format this version of the repository cannot have", kept + b"[extensions]\n\tobjectFormat = sha256\n"
+             b"[core]\n\trepositoryformatversion = 0\n"),
+            ("a configuration Git cannot parse", kept + b"# objectFormat = sha256\n[broken\n"),
+        ):
+            with self.subTest(kind):
+                config.write_bytes(content)
+                asked = subprocess.run(["git", "rev-parse", "HEAD"], cwd=worktree, capture_output=True, check=False)
+                self.assertNotEqual(asked.returncode, 0, "control: Git refuses the repository")
+                self._assert_source_refused(worktree, head, unwatched, unproven + "config")
+        source = shared / "HEAD"
+        kept_head = source.read_bytes()
+        for name, text in harmless.items():
+            with self.subTest("a HEAD cut short still refuses", beside=name):
+                config.write_bytes(kept + text)
+                source.write_text(f"{head[:39]}\n", encoding="utf-8")
+                self._assert_source_refused(worktree, head, unwatched, "unreadable_metadata: HEAD")
+                source.write_bytes(kept_head)
+
+        for name, text in (*harmless.items(), ("restored", b"")):
+            config.write_bytes(kept + text)
+            self.assertEqual(self._out(worktree, "rev-parse", "--show-object-format"), "sha1", "control")
+            for state in ("reused", "new"):
+                if state == "new":
+                    self._git(self.checkout, "worktree", "remove", "--force", str(worktree))
+                    self.assertFalse(worktree.exists())
+                inode = worktree.stat().st_ino if state == "reused" else None
+                for round_number in (1, 2):
+                    with self.subTest(name, state=state, round=round_number):
+                        asked, ok, message, _events = self._ask_and_lease_watched(head, [])
+                        self.assertIsNone(asked)
+                        self.assertTrue(ok, message)
+                        inode = inode or worktree.stat().st_ino
+                        self.assertEqual(worktree.stat().st_ino, inode, "the same checkout is taken again")
+                        self._assert_rebuilt(worktree, head)
+        self.assertNotIn("worker_worktree_rebuilt", [event.get("type") for event in self.logs])
+
     def test_refuses_the_older_remote_graft_and_object_sources(self) -> None:
         """What the first origin question, a history question and an object lookup open besides refs and configuration."""
         worktree, head = self._pushed_cross_repo_checkout()
