@@ -229,7 +229,9 @@ systemctl --user cat pantheon-supervisor-watchdog.service pantheon-supervisor-wa
   熔斷寫回。看到 `abandoned` 後若排程持續回報 `watchdog_circuit_open`，請記在卡片上處理，
   不要修改 state 檔。
 - 每次啟動都有自己的識別，safe mode 記著是哪一次啟動設定的，所以同一秒內另一個選版的
-  safe mode 不會被收回，不論兩者是否共用 `watchdog.state_file`。
+  safe mode 不會被收回，不論兩者是否共用 `watchdog.state_file`。只有 watchdog 能設定或收回
+  safe mode，其他程序儲存較早讀到的狀態時，以磁碟上的為準。早於這項修改的版本沒有這兩項
+  保護：它若仍在執行，可能把已收回的 safe mode 寫回，最長到該次 `safe_mode_until` 為止。
 - 排程在選版改變前啟動、但沒有被 rollout 沿用的那次，仍計入重啟預算。
 - rollout 在結果確定前被強制終止時，那次啟動不會計入。
 

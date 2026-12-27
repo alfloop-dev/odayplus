@@ -446,7 +446,7 @@ class SupervisorWatchdogTests(unittest.TestCase):
                 "stale_heartbeat",
             )
 
-        save_state.assert_called_once_with(self.config, runtime_state)
+        save_state.assert_called_once_with(self.config, runtime_state, enters_safe_mode=True)
         self.assertEqual(runtime_state["watchdog"]["safe_mode_reason"], "stale_heartbeat")
 
 

@@ -351,7 +351,7 @@ def enter_watchdog_safe_mode(config: dict[str, Any], runtime_state: dict[str, An
     # approval broker and watchdog).  Always use its locked merge writer so a
     # restart decision cannot overwrite worker/queue updates made after the
     # watchdog loaded its snapshot.
-    save_runtime_state(config, runtime_state)
+    save_runtime_state(config, runtime_state, enters_safe_mode=True)
 
 
 def new_start_id(now: datetime) -> str:
