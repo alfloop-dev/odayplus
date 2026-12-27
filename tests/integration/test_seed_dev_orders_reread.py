@@ -1084,6 +1084,243 @@ def test_a_concurrent_canonical_writer_after_the_read_waits_for_the_guarded_tran
     }
 
 
+def _insert_external_transaction(
+    conn: Any,
+    tx_id: Any,
+    store_id: Any,
+    source_id: str,
+    *,
+    amount: Decimal,
+    observation_time: datetime,
+    ingested_at: datetime,
+    source_system: str = "external_sql_writer",
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO core.transactions (
+            transaction_id, source_transaction_id, store_id, machine_id,
+            member_id, event_time, observation_time, payment_time,
+            gross_amount, discount_amount, net_amount, currency,
+            payment_method, transaction_status, refund_of_transaction_id,
+            price_schedule_id, promotion_id, source_system, ingested_at
+        ) VALUES (
+            %s, %s, %s, NULL, NULL, %s, %s, %s, %s, 0.00, %s, 'TWD',
+            'cash', 'succeeded', NULL, NULL, NULL, %s, %s
+        )
+        """,
+        (
+            tx_id,
+            source_id,
+            store_id,
+            observation_time,
+            observation_time,
+            observation_time,
+            amount,
+            amount,
+            source_system,
+            ingested_at,
+        ),
+    )
+
+
+@pytest.mark.parametrize("race", ["committed-after-for-share", "uncommitted-before-for-share"])
+def test_a_concurrent_sql_insert_of_a_missing_order_during_judgment_is_refused_before_any_load(
+    dev: Dev, capsys, race
+) -> None:
+    """A concurrent same-key SQL insert on a missing order is refused before raw load without overwrite."""
+    from apps.data_platform.identifiers import store_id_for_place, transaction_id_for_source
+
+    assert dev.operate("reread", capsys, "1-3")[0] == 0
+    cut = _cut_off_day(dev, "FAILED", "RECONCILIATION_FAILED")
+    new_order = dev._order(9, number=0)
+    new_tx_id = transaction_id_for_source(new_order)
+    store_id = store_id_for_place(PLACE)
+    assert dev.plane.sql(
+        "SELECT 1 FROM core.transactions WHERE transaction_id = %s", new_tx_id
+    ) == []
+    external_obs = datetime(2026, 2, 1, 1, 2, 3, tzinfo=UTC)
+    external_ing = datetime(2026, 2, 1, 4, 5, 6, tzinfo=UTC)
+    external_amount = Decimal("777.00")
+    before, before_approvals = dev.runs(), dev.plane.approvals()
+    loads: list[str] = []
+    snapshot: list[Any] = []
+    load = dev.plane.runner._raw_loader.load
+
+    def counted(kind: Any, envelopes: Any) -> Any:
+        loads.extend(envelope.source_id for envelope in envelopes)
+        return load(kind, envelopes)
+
+    racer_error: list[BaseException] = []
+    racer_thread: list[threading.Thread] = []
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(dev.plane.runner._raw_loader, "load", counted)
+        if race == "committed-after-for-share":
+            real_connect = dev.driver._connect
+            fired = False
+
+            class _ProxyCursor:
+                def __init__(self, cursor: Any) -> None:
+                    self._cursor = cursor
+
+                def fetchone(self) -> Any:
+                    nonlocal fired
+                    row = self._cursor.fetchone()
+                    if row is None and not fired:
+                        fired = True
+                        with dev.plane.connect() as ext_conn, ext_conn.transaction():
+                            _insert_external_transaction(
+                                ext_conn,
+                                new_tx_id,
+                                store_id,
+                                new_order,
+                                amount=external_amount,
+                                observation_time=external_obs,
+                                ingested_at=external_ing,
+                            )
+                        snapshot.append(_stored(dev, cut))
+                    return row
+
+                def __getattr__(self, name: str) -> Any:
+                    return getattr(self._cursor, name)
+
+            class _ProxyConnection:
+                def __init__(self, conn: Any) -> None:
+                    self._conn = conn
+
+                def execute(self, query: Any, params: Any = None, *args: Any, **kwargs: Any) -> Any:
+                    cursor = self._conn.execute(query, params, *args, **kwargs)
+                    if (
+                        not fired
+                        and "FOR SHARE" in str(query)
+                        and params is not None
+                        and new_tx_id in params
+                    ):
+                        return _ProxyCursor(cursor)
+                    return cursor
+
+                def __getattr__(self, name: str) -> Any:
+                    return getattr(self._conn, name)
+
+            @contextmanager
+            def proxied_connect() -> Iterator[Any]:
+                with real_connect() as conn:
+                    yield _ProxyConnection(conn)
+
+            patch.setattr(dev.driver, "_connect", proxied_connect)
+            code, output = dev.operate("reread", capsys, "4-4", RECOVER_RUN_ID=",".join(cut))
+            assert len(snapshot) == 1
+        else:
+            inserted_event = threading.Event()
+
+            def run_racer() -> None:
+                try:
+                    with dev.plane.connect() as racer_conn, racer_conn.transaction():
+                        _insert_external_transaction(
+                            racer_conn,
+                            new_tx_id,
+                            store_id,
+                            new_order,
+                            amount=external_amount,
+                            observation_time=external_obs,
+                            ingested_at=external_ing,
+                        )
+                        inserted_event.set()
+                        _wait_for_pg_lock_waiter(dev, timeout=10.0)
+                except BaseException as exc:  # noqa: BLE001
+                    inserted_event.set()
+                    racer_error.append(exc)
+
+            thread = threading.Thread(target=run_racer, name="concurrent-sql-inserter")
+            racer_thread.append(thread)
+            thread.start()
+            assert inserted_event.wait(timeout=5.0)
+            code, output = dev.operate("reread", capsys, "4-4", RECOVER_RUN_ID=",".join(cut))
+            thread.join(timeout=10.0)
+            assert not thread.is_alive()
+            assert racer_error == []
+
+    assert code == 1 and "START step 4 recovery" in output, output
+    assert "JUDGED" not in output
+    assert f"concurrent insert of stored order '{new_order}', nothing loaded" in output, output
+    assert loads == []
+    assert dev.plane.sql(
+        "SELECT source_transaction_id, gross_amount, net_amount, observation_time, "
+        "ingested_at, source_system FROM core.transactions WHERE transaction_id = %s",
+        new_tx_id,
+    ) == [(new_order, external_amount, external_amount, external_obs, external_ing, "external_sql_writer")]
+    if race == "committed-after-for-share":
+        assert _stored(dev, cut) == snapshot[0]
+    assert dev.plane.sql(
+        "SELECT 1 FROM data_plane.canonical_lineage WHERE source_id = %s", new_order
+    ) == []
+    assert dev.plane.sql(
+        "SELECT 1 FROM data_plane.transaction_authority WHERE transaction_id = %s", new_tx_id
+    ) == []
+    assert dev.plane.sql(
+        "SELECT 1 FROM fongniao_raw.raw_orders WHERE source_document->>'_id' = %s", new_order
+    ) == []
+    assert dev.plane.approvals() == before_approvals
+    assert set(cut) <= dev.plane.unsettled()
+    assert dev.runs()[:-1] == before and dev.runs()[-1][1] == "FAILED"
+
+    with dev.plane.connect() as conn, conn.transaction():
+        conn.execute("DELETE FROM core.transactions WHERE transaction_id = %s", (new_tx_id,))
+    _recover_the_day(dev, capsys, cut)
+    assert dev.plane.sql(
+        "SELECT source_system, net_amount FROM core.transactions WHERE transaction_id = %s",
+        new_tx_id,
+    ) == [("fongniao_prod", Decimal("102.25"))]
+
+
+def test_a_concurrent_sql_insert_after_the_read_is_serialized_by_the_guarded_transaction(
+    dev: Dev, capsys
+) -> None:
+    """A newly inserted order holds its unique-key write lock across raw load until commit."""
+    import psycopg
+
+    from apps.data_platform.identifiers import store_id_for_place, transaction_id_for_source
+
+    assert dev.operate("reread", capsys, "1-3")[0] == 0
+    cut = _cut_off_day(dev, "FAILED", "RECONCILIATION_FAILED")
+    new_order = dev._order(9, number=0)
+    new_tx_id = transaction_id_for_source(new_order)
+    store_id = store_id_for_place(PLACE)
+    before = dev.runs()
+    lock_errors: list[BaseException] = []
+
+    def try_insert_with_timeout() -> None:
+        with dev.plane.connect() as conn, conn.transaction():
+            conn.execute("SET LOCAL lock_timeout = '150ms'")
+            try:
+                _insert_external_transaction(
+                    conn,
+                    new_tx_id,
+                    store_id,
+                    new_order,
+                    amount=Decimal("777.00"),
+                    observation_time=datetime(2026, 2, 1, 1, 2, 3, tzinfo=UTC),
+                    ingested_at=datetime(2026, 2, 1, 4, 5, 6, tzinfo=UTC),
+                )
+            except psycopg.errors.LockNotAvailable as exc:
+                lock_errors.append(exc)
+                raise
+
+    def probe_insert() -> None:
+        with pytest.raises(psycopg.errors.LockNotAvailable):
+            try_insert_with_timeout()
+
+    with _source_changes(dev, "after-the-read", probe_insert):
+        code, output = dev.operate("reread", capsys, "4-4", RECOVER_RUN_ID=",".join(cut))
+    assert code == 0 and "JUDGED step 4 recovery" in output, output
+    assert len(lock_errors) == 1 and lock_errors[0].sqlstate == "55P03"
+    _one_reread_of_the_day(dev, before, cut)
+    assert dev.plane.sql(
+        "SELECT source_system, net_amount FROM core.transactions WHERE transaction_id = %s",
+        new_tx_id,
+    ) == [("fongniao_prod", Decimal("102.25"))]
+
+
 def test_a_raw_load_failure_after_judgment_rolls_back_the_pending_projection(dev: Dev, capsys) -> None:
     """If raw loading fails after judgment, the open canonical transaction rolls back completely."""
     assert dev.operate("reread", capsys, "1-3")[0] == 0

@@ -814,11 +814,16 @@ def judged_read(connect: Callable[[], Any], write: Write) -> Iterator[None]:
     the pipeline's own projection, so a concurrent writer can alter a stored
     order in between. Instead, the call's own read is taken to its end and
     projected once inside a single canonical transaction that locks every
-    existing order row (FOR SHARE, strictly after the store's advisory locks).
-    If any stored order row changes or any order would be quarantined, that
-    transaction is rolled back before any raw load. Otherwise the locks stay
-    held across the raw load until the pipeline's final apply_batch matches
-    the judged envelopes and commits the transaction (or any abort rolls it back).
+    existing order row (FOR SHARE, strictly after the store's advisory locks)
+    and atomically claims initially missing transaction_id keys via
+    INSERT ... ON CONFLICT (transaction_id) DO NOTHING RETURNING transaction_id
+    before store._upsert_transaction can run ON CONFLICT DO UPDATE over a
+    concurrent same-key SQL insert. If any stored order row changes, a missing
+    key is concurrently inserted, or any order would be quarantined, that
+    transaction is rolled back before any raw load. Otherwise the row locks,
+    advisory locks, and write locks on newly inserted keys stay held across
+    the raw load until the pipeline's final apply_batch matches the judged
+    envelopes and commits the transaction (or any abort rolls it back).
     """
     from apps.data_platform.config import DataPlaneConfig
     from apps.data_platform.contracts import ProjectionBatchResult, SourceKind
@@ -839,18 +844,63 @@ def judged_read(connect: Callable[[], Any], write: Write) -> Iterator[None]:
                 DataPlaneConfig.from_env(), connection_factory=lambda: nullcontext(connection)
             )
             before_rows: dict[Any, tuple[Any, ...]] = {}
+            new_rows: set[Any] = set()
             upsert = store._upsert_transaction
 
             def locking_upsert(conn: Any, envelope: Any, projection: Any) -> None:
                 # _guard_deleted has just acquired Level 1 (scope) and Level 2
-                # (canonical target) advisory locks; take FOR SHARE strictly after.
-                row = conn.execute(
-                    "SELECT ctid::text, observation_time, ingested_at "
-                    "FROM core.transactions WHERE transaction_id = %s FOR SHARE",
-                    (projection.transaction_id,),
-                ).fetchone()
-                if row is not None and projection.transaction_id not in before_rows:
-                    before_rows[projection.transaction_id] = (row[0], row[1], row[2])
+                # (canonical target) advisory locks; take FOR SHARE strictly after, or
+                # atomically claim a missing key before store._upsert_transaction can
+                # run ON CONFLICT DO UPDATE over a concurrent SQL insert.
+                tx_id = projection.transaction_id
+                if tx_id not in before_rows and tx_id not in new_rows:
+                    row = conn.execute(
+                        "SELECT ctid::text, observation_time, ingested_at "
+                        "FROM core.transactions WHERE transaction_id = %s FOR SHARE",
+                        (tx_id,),
+                    ).fetchone()
+                    if row is not None:
+                        before_rows[tx_id] = (row[0], row[1], row[2])
+                    else:
+                        inserted = conn.execute(
+                            """
+                            INSERT INTO core.transactions (
+                                transaction_id, source_transaction_id, store_id, machine_id,
+                                member_id, event_time, observation_time, payment_time,
+                                gross_amount, discount_amount, net_amount, currency,
+                                payment_method, transaction_status, refund_of_transaction_id,
+                                price_schedule_id, promotion_id, source_system, ingested_at
+                            ) VALUES (
+                                %s, %s, %s, NULL, NULL, %s, %s, %s, %s, %s, %s, %s,
+                                %s, %s, NULL, NULL, NULL, 'fongniao_prod', %s
+                            )
+                            ON CONFLICT (transaction_id) DO NOTHING
+                            RETURNING transaction_id
+                            """,
+                            (
+                                projection.transaction_id,
+                                projection.source_id,
+                                projection.store_id,
+                                projection.event_time,
+                                projection.observation_time,
+                                projection.payment_time,
+                                projection.gross_amount,
+                                projection.discount_amount,
+                                projection.net_amount,
+                                projection.currency,
+                                projection.payment_method,
+                                projection.transaction_status,
+                                projection.ingested_at,
+                            ),
+                        ).fetchone()
+                        if inserted is None:
+                            raise Refused(
+                                f"{write.label}: concurrent insert of stored order "
+                                f"{projection.source_id!r}, nothing loaded"
+                            )
+                        upsert(conn, envelope, projection)
+                        new_rows.add(tx_id)
+                        return
                 upsert(conn, envelope, projection)
 
             store._upsert_transaction = locking_upsert  # type: ignore[method-assign]
