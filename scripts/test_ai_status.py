@@ -258,6 +258,18 @@ def clean_delivery_scan(*authors: str):
 READ_SOURCE_AUTHORS_FROM_GIT = dispatch_policy.immutable_review_source_authors
 
 
+def source_binding(root: Path, refusal: str | None = None) -> multi_repo_registry.RepositoryBinding:
+    """The registry's verdict on a synthetic checkout: proven, or refused with no root."""
+    return multi_repo_registry.RepositoryBinding(
+        "pantheon",
+        "alfloop-dev/odayplus",
+        None if refusal else root,
+        "unresolved" if refusal else "registry",
+        refusal,
+        "dev",
+    )
+
+
 def git_finds_the_recorded_authors(_config: Any, _task: Any, submission: dict[str, Any]) -> tuple[Any, None]:
     """Stand-in for the Git reader only, for tests about the workflow's other gates.
 
@@ -3317,7 +3329,7 @@ class SourceAuthorReviewIndependenceTests(unittest.TestCase):
             # The real Git reader, run against this synthetic checkout by the
             # same rule every dispatch path uses.
             mock.patch.object(dispatch_policy, "immutable_review_source_authors", READ_SOURCE_AUTHORS_FROM_GIT),
-            mock.patch.object(dispatch_policy, "repository_local_path", return_value=self.repo),
+            mock.patch.object(dispatch_policy, "resolve_task_repository", return_value=source_binding(self.repo)),
             mock.patch.object(ai_status, "status_runtime_config", return_value={}),
             mock.patch.object(ai_status, "task_repository_id", return_value="pantheon"),
             mock.patch.object(ai_status, "repository_local_path", return_value=self.repo),
@@ -3359,6 +3371,27 @@ class SourceAuthorReviewIndependenceTests(unittest.TestCase):
         self.assertEqual(submission["source_authors"], ["Codex"])
         self.assertEqual(submission["source_head"], self.head)
         self.assertEqual(submission["source_base"], self.git("rev-parse", "dev"))
+
+    def test_a_checkout_the_registry_refused_yields_no_authors_to_submit_or_approve(self) -> None:
+        """Real authors sit in that checkout, so only the registry's refusal can stop the reading."""
+        refusal = f"registration_unproven: {self.repo}: unreadable_metadata: config"
+        refused = mock.patch.object(dispatch_policy, "resolve_task_repository", return_value=source_binding(self.repo, refusal))
+        pattern = r"no verified checkout to read the submitted range's authorship from: registration_unproven"
+        real_patches = self.repo_patches
+
+        def patches(**kwargs: Any) -> list[Any]:
+            return [*real_patches(**kwargs), refused]
+
+        with mock.patch.object(self, "repo_patches", patches):
+            self.assert_refused_without_mutation(
+                "Claude", ai_status.command_submit_review, [self.TASK_ID, "4242", "Ready for review"], pattern
+            )
+        self.submit()
+        self.task["reviewer"] = "Codex2"
+        with mock.patch.object(self, "repo_patches", patches):
+            self.assert_refused_without_mutation("Codex2", ai_status.command_approve, [self.TASK_ID, "LGTM"], pattern)
+        self.run_as("Codex2", ai_status.command_approve, [self.TASK_ID, "Independent review passed"])
+        self.assertEqual(self.task["status"], "review_approved")
 
     def test_same_source_reviewer_is_refused_and_an_independent_one_approves(self) -> None:
         self.submit()
@@ -11453,36 +11486,46 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
             self.assertEqual(sentinel.read_text(encoding="utf-8"), "preserve-me\n")
 
     def test_missing_or_mismatched_checkout_origin_keeps_the_handoff(self) -> None:
-        """A checkout missing `origin` or pointing to another repo (even with `/`) cannot settle."""
+        """A checkout missing `origin` or pointing to another repo (even with `/`) cannot settle.
+
+        The registry reads the repository each origin leads to, so it refuses
+        this checkout for the PR's repository when that is another one; an
+        origin that only shares its name is refused by the GitHub check after.
+        """
         cases = (
-            ("missing_origin", None, "has no origin remote"),
+            ("missing_origin", None, None, "has no origin remote"),
             (
                 "foreign_origin_trailing_slash",
                 "https://github.com/alfloop-dev/oday-data-platform/",
                 "alfloop-dev/oday-data-platform",
+                "repository_checkout_mismatch",
             ),
             (
                 "foreign_origin_git_trailing_slash",
                 "https://github.com/other-org/other-repo.git/",
                 "other-org/other-repo",
+                "repository_checkout_mismatch",
             ),
             (
                 "foreign_ssh_trailing_slash",
                 "git@github.com:other-org/other-repo/",
                 "other-org/other-repo",
+                "repository_checkout_mismatch",
             ),
             (
                 "non_github_https_origin",
                 "https://gitlab.example.com/alfloop-dev/odayplus/",
+                "alfloop-dev/odayplus",
                 "does not identify GitHub repository",
             ),
             (
                 "local_path_origin",
                 "file:///tmp/alfloop-dev/odayplus",
+                "alfloop-dev/odayplus",
                 "does not identify GitHub repository",
             ),
         )
-        for name, remote_url, expected_reason in cases:
+        for name, remote_url, registry_slug, expected_reason in cases:
             with self.subTest(case=name):
                 self.fresh()
                 sent = self.left_behind()
@@ -11494,8 +11537,7 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
                         cwd=self.source_repo,
                         check=True,
                     )
-                if remote_url is None or remote_url.endswith("/"):
-                    self.assertIsNone(multi_repo_registry.checkout_origin_slug(self.source_repo))
+                self.assertEqual(multi_repo_registry.checkout_origin_slug(self.source_repo), registry_slug)
                 self.assertTrue(
                     multi_repo_registry.resolve_task_repository(
                         ai_status.status_runtime_config(), self.task()
@@ -11886,9 +11928,15 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
                 "repository_checkout_mismatch",
             ),
             (
-                "foreign_github_with_userinfo_phase2",
+                "foreign_github_with_userinfo_trailing_slash",
                 f"https://x-access-token:{secret_marker}@github.com/other-org/other-repo.git/",
-                "other-org/other-repo",
+                "repository_checkout_mismatch",
+            ),
+            (
+                # The registry decodes the name as Git does; the later GitHub check does not.
+                "encoded_github_with_userinfo_phase2",
+                f"https://x-access-token:{secret_marker}@github.com/alfloop%2Ddev/odayplus.git",
+                "origin remote",
             ),
             (
                 "non_github_with_userinfo",
@@ -11903,7 +11951,7 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
             (
                 "relative_local_with_marker",
                 f"local-origin-{secret_marker}",
-                "does not identify GitHub repository",
+                "repository_checkout_mismatch",
             ),
         )
         for name, remote_url, expected_reason in cases:
@@ -18482,11 +18530,18 @@ class RecordedBranchDeliveryCheckoutTests(unittest.TestCase):
 
         mock_result_explicit = mock.Mock(returncode=0, stdout=f"{self.APPROVED_HEAD}\trefs/heads/{self.EXPLICIT_BRANCH}\n")
         mock_result_legacy = mock.Mock(returncode=0, stdout=f"{self.APPROVED_HEAD}\trefs/heads/{self.LEGACY_HYPHEN_BRANCH}\n")
+        real_run = subprocess.run
+
+        def only_origin(remote: mock.Mock) -> Any:
+            """Answer for origin alone; the registry's own local Git questions stay real."""
+            return lambda argv, *args, **kwargs: (
+                remote if list(argv[:2]) == ["git", "ls-remote"] else real_run
+            )(argv, *args, **kwargs)
 
         with (
             mock.patch.object(ai_status, "load_state", return_value=state_with_explicit),
             mock.patch.object(ai_status, "status_runtime_config", return_value={}),
-            mock.patch("subprocess.run", return_value=mock_result_explicit) as mock_run,
+            mock.patch("subprocess.run", only_origin(mock_run := mock.Mock(return_value=mock_result_explicit))),
         ):
             ai_status.clear_ai_status_caches()
             sha = ai_status.resolve_task_sha(self.TASK_ID, force_refresh=True)
@@ -18503,7 +18558,7 @@ class RecordedBranchDeliveryCheckoutTests(unittest.TestCase):
         with (
             mock.patch.object(ai_status, "load_state", return_value=state_without_branch),
             mock.patch.object(ai_status, "status_runtime_config", return_value={}),
-            mock.patch("subprocess.run", return_value=mock_result_legacy) as mock_run,
+            mock.patch("subprocess.run", only_origin(mock_run := mock.Mock(return_value=mock_result_legacy))),
         ):
             ai_status.clear_ai_status_caches()
             sha = ai_status.resolve_task_sha(self.TASK_ID, force_refresh=True)
