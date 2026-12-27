@@ -51,6 +51,16 @@ def _todo_task(**overrides):
     return task
 
 
+def _board_verdict(task, *, blockers=(), handoffs=()):
+    import ai_status
+
+    state = {"blockers": blockers, "handoffs": handoffs}
+    return {
+        "board_obligation_reason": ai_status.task_unresolved_board_obligation_reason(task, state=state),
+        "waiting_for_is_historical": ai_status.waiting_for_is_historical_resolved_pointer(task, state),
+    }
+
+
 def _delivery_evidence_samples() -> dict[str, object]:
     return {
         "pr_number": 812,
@@ -345,8 +355,8 @@ class BranchDriftTests(unittest.TestCase):
         task["next"] = missing[0]["summary"]
         before = deepcopy(task)
 
-        def probe(_t):
-            return {"pull_request": None, "branch_exists": True}
+        def probe(t):
+            return {"pull_request": None, "branch_exists": True, **_board_verdict(t)}
 
         results = task_reality.reconcile_tasks([task], probe=probe)
 
@@ -396,13 +406,15 @@ class BranchDriftTests(unittest.TestCase):
             ("requires_human_approval", {"requires_human_approval": True}, {"branch_exists": True, "pull_request": None}),
             ("pending human gate_status", {"gate_status": "pending_human_ops"}, {"branch_exists": True, "pull_request": None}),
             ("human continuation approval", {"human_continuation_approval": {"status": "issued"}}, {"branch_exists": True, "pull_request": None}),
-            ("probe board_blockers open", {}, {"branch_exists": True, "pull_request": None, "board_blockers": [{"task_id": "T-1", "status": "open"}]}),
+            ("probe board obligation", {}, {"branch_exists": True, "pull_request": None, "board_obligation_reason": "open blocker waiting for decision"}),
         ]
         for name, overrides, reality in cases:
             with self.subTest(case=name):
                 candidate = {**task, "next": warning, **overrides}
                 before = deepcopy(candidate)
-                results = task_reality.reconcile_tasks([candidate], probe=lambda _t, reality=reality: reality)
+                results = task_reality.reconcile_tasks(
+                    [candidate], probe=lambda t, reality=reality: {**_board_verdict(t), **reality}
+                )
                 self.assertEqual(candidate, before)
                 self.assertFalse(any(r["applied"] for r in results))
 
@@ -538,7 +550,7 @@ class BranchDriftTests(unittest.TestCase):
         self.assertEqual(task, before)
 
         # Explicit pull_request=None clears the exact obsolete warning once.
-        probe_absent = lambda _t: {"branch_exists": True, "pull_request": None}  # noqa: E731
+        probe_absent = lambda t: {"branch_exists": True, "pull_request": None, **_board_verdict(t)}  # noqa: E731
         results = task_reality.reconcile_tasks([task], probe=probe_absent)
         self.assertEqual(len(results), 1)
         self.assertEqual([f["kind"] for f in results[0]["findings"]], ["branch_missing_resolved"])
@@ -565,7 +577,7 @@ class BranchDriftTests(unittest.TestCase):
         probe_resolved = lambda _t: {  # noqa: E731
             "branch_exists": True,
             "pull_request": None,
-            "board_blockers": [],
+            **_board_verdict(_t),
         }
         benign_results = task_reality.reconcile_tasks([benign], probe=probe_resolved)
         self.assertEqual(len(benign_results), 1)
@@ -590,7 +602,7 @@ class BranchDriftTests(unittest.TestCase):
         self.assertEqual(task_reality.apply_task_reality_repairs(task, findings), [])
         self.assertEqual(task, before)
 
-    def test_board_blockers_isolation_and_verify_automated_open_blocker_shape(self) -> None:
+    def test_board_verdict_and_verify_automated_open_blocker_shape(self) -> None:
         task = _todo_task(id="T-BB", status="in_progress", branch="task/T-BB", owner="Antigravity2")
         warning = task_reality.unrepairable_summary(
             task["id"],
@@ -629,34 +641,31 @@ class BranchDriftTests(unittest.TestCase):
             probe=lambda _t: {
                 "pull_request": None,
                 "branch_exists": True,
-                "board_blockers": deepcopy(open_blocker),
+                **_board_verdict(_t, blockers=open_blocker),
             },
         )
         self.assertEqual(results, [])
         self.assertEqual(open_same, before_open)
 
-        # Malformed board_blockers fails closed.
-        for label, bad_blockers in (
-            ("none", None),
-            ("string", "corrupted"),
-            ("non_list", {"task_id": "T-BB", "status": "resolved"}),
-            ("non_dict_item", ["not-a-dict"]),
-            ("missing_task_id", [{"status": "open"}]),
-            ("empty_task_id", [{"task_id": "", "status": "open"}]),
-            ("non_string_task_id", [{"task_id": 123, "status": "open"}]),
-            ("missing_status", [{"task_id": "T-BB"}]),
-            ("empty_status", [{"task_id": "T-BB", "status": ""}]),
+        # A partial probe cannot authorize erasing progress. Only an explicit
+        # None is clear; malformed verdicts and unproven worker history refuse.
+        for label, verdict in (
+            ("missing", {}),
+            ("false", {"board_obligation_reason": False}),
+            ("empty", {"board_obligation_reason": ""}),
+            ("list", {"board_obligation_reason": []}),
+            ("unreadable", {"board_obligation_reason": "unreadable board obligations"}),
+            ("worker_wait", {"board_obligation_reason": None, "waiting_for_is_historical": False}),
+            ("truthy_history", {"board_obligation_reason": None, "waiting_for_is_historical": 1}),
         ):
-            with self.subTest(case=f"malformed_{label}"):
+            with self.subTest(case=label):
                 candidate = {**task, "next": warning}
+                if "history" in label or label == "worker_wait":
+                    candidate["waiting_for"] = "Claude"
                 before_bad = deepcopy(candidate)
                 results = task_reality.reconcile_tasks(
                     [candidate],
-                    probe=lambda _t, b=bad_blockers: {
-                        "pull_request": None,
-                        "branch_exists": True,
-                        "board_blockers": b,
-                    },
+                    probe=lambda _t, v=verdict: {"pull_request": None, "branch_exists": True, **v},
                 )
                 self.assertEqual(results, [])
                 self.assertEqual(candidate, before_bad)
@@ -666,15 +675,10 @@ class BranchDriftTests(unittest.TestCase):
         probe = lambda _t: {  # noqa: E731
             "pull_request": None,
             "branch_exists": True,
-            "board_blockers": [
-                {
-                    "task_id": "T-BB",
-                    "owner": "Antigravity2",
-                    "waiting_for": "Human/Ops",
-                    "status": "resolved",
-                    "resolved_at": "2026-12-27T05:30:00Z",
-                }
-            ],
+            **_board_verdict(_t, blockers=[{
+                "task_id": "T-BB", "owner": "Antigravity2", "waiting_for": "Human/Ops",
+                "status": "resolved", "resolved_at": "2026-12-27T05:30:00Z",
+            }]),
         }
         results = task_reality.reconcile_tasks([candidate], probe=probe)
         self.assertEqual([f["kind"] for f in results[0]["findings"]], ["branch_missing_resolved"])
@@ -686,14 +690,9 @@ class BranchDriftTests(unittest.TestCase):
         other_probe = lambda _t: {  # noqa: E731
             "pull_request": None,
             "branch_exists": True,
-            "board_blockers": [
-                {
-                    "task_id": "T-OTHER",
-                    "owner": "Claude",
-                    "waiting_for": "Human/Ops",
-                    "status": "open",
-                }
-            ],
+            **_board_verdict(_t, blockers=[{
+                "task_id": "T-OTHER", "owner": "Claude", "waiting_for": "Human/Ops", "status": "open",
+            }]),
         }
         other_results = task_reality.reconcile_tasks([other_open], probe=other_probe)
         self.assertEqual([f["kind"] for f in other_results[0]["findings"]], ["branch_missing_resolved"])
@@ -732,7 +731,7 @@ class BranchDriftTests(unittest.TestCase):
         probe_valid = lambda _t: {  # noqa: E731
             "pull_request": None,
             "branch_exists": True,
-            "board_blockers": [deepcopy(resolved), deepcopy(unrelated_open)],
+            **_board_verdict(_t, blockers=[resolved, unrelated_open]),
         }
         results = task_reality.reconcile_tasks([candidate], probe=probe_valid)
         self.assertEqual([f["kind"] for f in results[0]["findings"]], ["branch_missing_resolved"])
@@ -741,15 +740,11 @@ class BranchDriftTests(unittest.TestCase):
         self.assertEqual(candidate["waiting_for"], "Human/Ops")
         self.assertEqual(task_reality.reconcile_tasks([candidate], probe=probe_valid), [])
 
-        # Refusals where historical waiting_for cannot be proven from board_blockers.
+        # Shared historical proof, not a second latest-blocker/creator rule.
         refusal_cases = [
-            ("none_board_blockers", {}, None),
-            ("empty_board_blockers", {}, []),
+            ("empty_blockers", {}, []),
             ("only_other_task_resolved", {}, [{**resolved, "task_id": "T-OTHER"}]),
-            ("missing_resolved_at", {}, [{**resolved, "resolved_at": ""}]),
             ("mismatched_waiting_for", {}, [{**resolved, "waiting_for": "Orchestrator"}]),
-            ("mismatched_owner", {}, [{**resolved, "owner": "Claude"}]),
-            ("empty_task_owner", {"owner": ""}, [deepcopy(resolved)]),
             (
                 "earlier_open_later_resolved",
                 {},
@@ -761,16 +756,14 @@ class BranchDriftTests(unittest.TestCase):
                 [deepcopy(resolved), {**resolved, "status": "open", "resolved_at": ""}],
             ),
         ]
-        for label, overrides, board_blockers in refusal_cases:
+        for label, overrides, blockers in refusal_cases:
             with self.subTest(case=label):
                 refused = {**base, "next": warning, **overrides}
                 before = deepcopy(refused)
                 res = task_reality.reconcile_tasks(
                     [refused],
-                    probe=lambda _t, bb=board_blockers: {
-                        "pull_request": None,
-                        "branch_exists": True,
-                        "board_blockers": bb,
+                    probe=lambda t, bb=blockers: {
+                        "pull_request": None, "branch_exists": True, **_board_verdict(t, blockers=bb),
                     },
                 )
                 self.assertEqual(res, [])
@@ -800,7 +793,7 @@ class BranchDriftTests(unittest.TestCase):
             ("human_required_roles", {"human_required_roles": ["Human/Ops"]}),
             ("pending_human_status", {"gate_status": "pending_human_ops"}),
         ]
-        probe_present = lambda _t: {"pull_request": None, "branch_exists": True}  # noqa: E731
+        probe_present = lambda t: {"pull_request": None, "branch_exists": True, **_board_verdict(t)}  # noqa: E731
 
         for name, gate_fields in soft_gates:
             # Without automated verification, soft gate keeps warning intact.
@@ -1712,6 +1705,97 @@ class DriverTests(unittest.TestCase):
                 self.assertEqual(after_disk["_status_write_revision"], before_rev)
                 self.assertEqual(after_disk, before_disk)
                 self.assertEqual(len(read_disk_logs()), before_log_count)
+
+                # Shared board obligations: every task first receives the real
+                # missing-branch warning, without any later progress message.
+                cases = [
+                    ("pending-ops", {}, [], [{"to": "Human/Ops", "status": "pending"}], False),
+                    ("pending-orch", {}, [], [{"to": "Orchestrator", "status": "pending"}], False),
+                    ("done-ops", {}, [], [{"to": "Human/Ops", "status": "done"}], True),
+                    ("superseded-orch", {}, [], [{"to": "Orchestrator", "status": "superseded"}], True),
+                    ("other-card", {}, [], [{"task_id": "OTHER", "to": "Human/Ops", "status": "pending"}], True),
+                    ("creator-orch", {"waiting_for": "Human/Ops"}, [{"owner": "Orchestrator"}], [], True),
+                    ("creator-reviewer", {"waiting_for": "Human/Ops"}, [{"owner": "Codex"}], [], True),
+                    ("changed-owner", {"owner": "Pi", "waiting_for": "Human/Ops"}, [{}], [], True),
+                    ("alias", {"waiting_for": "Ops"}, [{}], [], True),
+                    ("alias-reverse", {"waiting_for": "Human/Ops"}, [{"waiting_for": "Ops"}], [], True),
+                    ("earlier-history", {"waiting_for": "Human/Ops"}, [{}, {"waiting_for": "Orchestrator"}], [], True),
+                    ("history-pending", {"waiting_for": "Human/Ops"}, [{}], [{"to": "Human/Ops", "status": "pending"}], False),
+                    ("history-pending-orch", {"waiting_for": "Ops"}, [{}], [{"to": "Orchestrator", "status": "pending"}], False),
+                    ("worker-unresolved", {"waiting_for": "Claude"}, [], [], False),
+                    ("worker-mismatch", {"waiting_for": "Claude"}, [{}], [], False),
+                    ("worker-history", {"waiting_for": "Claude"}, [{"waiting_for": "Claude"}], [], True),
+                    ("missing-pointer", {"waiting_for": "Ops"}, [{"waiting_for": ""}], [], True),
+                    ("empty-history", {"waiting_for": "Ops"}, [{"waiting_for": "", "resolved_at": ""}], [], False),
+                ]
+                matrix_board = read_disk_status()
+                matrix_ids = set()
+                clear_ids = set()
+                for label, fields, blockers, handoffs, clears in cases:
+                    tid = f"T-MATRIX-{label}"
+                    matrix_ids.add(tid)
+                    if clears:
+                        clear_ids.add(tid)
+                    matrix_board["tasks"].append(_make_board_task(
+                        tid, last_approved_by="Codex", last_approved_at="2026-12-26T00:00:00Z",
+                        **fields,
+                    ))
+                    matrix_board["blockers"].extend({
+                        "task_id": tid, "owner": "Antigravity2", "waiting_for": "Human/Ops",
+                        "status": "resolved", "resolved_at": "2026-12-27T00:00:00Z", **blocker,
+                    } for blocker in blockers)
+                    matrix_board["handoffs"].extend({
+                        "task_id": tid, "from": "Antigravity2", **handoff,
+                    } for handoff in handoffs)
+                # Unrelated independent alert, frozen approvals/route and manual
+                # progress must survive the whole matrix byte-for-byte as records.
+                matrix_board["tasks"].extend([
+                    _make_board_task("T-INDEPENDENT", pr_number=99, next="In review",
+                                     status="review_approved", approved_head=HEAD,
+                                     review_gate_sha=HEAD, merge_route={"head": HEAD, "route": "queued"}),
+                    _make_board_task("T-MANUAL", next="Human progress stays"),
+                ])
+                git("push", "origin", "HEAD:refs/heads/task/T-INDEPENDENT", "HEAD:refs/heads/task/T-MANUAL")
+                status_path.write_text(json.dumps(matrix_board) + "\n", encoding="utf-8")
+                pr_probe.side_effect = lambda number, _repo: _pr(number=number, state="CLOSED", merged=False)
+                state = read_disk_status()
+                self.assertTrue(self.dispatch_engine.reconcile_task_reality(config, state))
+                before_push = read_disk_status()
+                for tid in matrix_ids:
+                    self.assertEqual(task_on_disk(before_push, tid)["next"], _exact_warning(tid))
+                raw_before_push = status_path.read_bytes()
+                logs_before_push = read_disk_logs()
+                self.assertFalse(self.dispatch_engine.reconcile_task_reality(config, read_disk_status()))
+                self.assertEqual(status_path.read_bytes(), raw_before_push)
+                self.assertEqual(read_disk_logs(), logs_before_push)
+                git("push", "origin", *(f"HEAD:refs/heads/task/{tid}" for tid in sorted(matrix_ids)))
+                self.assertTrue(self.dispatch_engine.reconcile_task_reality(config, read_disk_status()))
+                after_push = read_disk_status()
+                expected_tasks = deepcopy(before_push["tasks"])
+                for record in expected_tasks:
+                    if record["id"] in clear_ids:
+                        record.pop("next")
+                # Compare all cases together so a failed baseline lists both
+                # over-clearing pending handoffs and under-clearing valid history.
+                self.assertEqual(
+                    {t["id"]: t.get("next") for t in after_push["tasks"]},
+                    {t["id"]: t.get("next") for t in expected_tasks},
+                )
+                self.assertEqual(after_push["tasks"], expected_tasks)
+                for key in ("blockers", "handoffs", "leases"):
+                    self.assertEqual(after_push[key], before_push[key])
+                new_logs = [e for e in read_disk_logs()[len(logs_before_push):]
+                            if e["type"].startswith("task_reality_")]
+                self.assertEqual({e["task_id"] for e in new_logs}, clear_ids)
+                self.assertEqual(len(new_logs), len(clear_ids))
+                self.assertTrue(all(e["type"] == "task_reality_repaired" for e in new_logs))
+                self.assertNotEqual(after_push["_status_write_revision"], before_push["_status_write_revision"])
+                raw_after_push = status_path.read_bytes()
+                logs_after_push = read_disk_logs()
+                for _ in range(2):
+                    self.assertFalse(self.dispatch_engine.reconcile_task_reality(config, read_disk_status()))
+                    self.assertEqual(status_path.read_bytes(), raw_after_push)
+                    self.assertEqual(read_disk_logs(), logs_after_push)
 
     def test_isolated_board_verify_automated_soft_and_hard_gates_roundtrip(self) -> None:
         import common

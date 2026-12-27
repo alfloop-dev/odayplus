@@ -572,8 +572,31 @@ def reconcile_task_reality(config: dict[str, Any], status: dict[str, Any]) -> bo
                 task, status.get("handoffs")
             ),
         }
-        if "blockers" in status:
-            reality["board_blockers"] = status["blockers"]
+        # The shared rules intentionally skip malformed entries. That is safe
+        # for reporting obligations, but not proof that progress may be erased.
+        # Validate only the board envelope here; all obligation/history semantics
+        # remain owned by ai_status and use this exact status snapshot.
+        board_readable = True
+        for field in ("blockers", "handoffs"):
+            entries = status.get(field, [])
+            if not isinstance(entries, (list, tuple)) or any(
+                not isinstance(entry, dict)
+                or any(
+                    not isinstance(entry.get(key), str) or not entry[key].strip()
+                    for key in ("task_id", "status")
+                )
+                for entry in entries
+            ):
+                board_readable = False
+                break
+        reality["board_obligation_reason"] = (
+            runtime_ai_status.task_unresolved_board_obligation_reason(task, state=status)
+            if board_readable else "unreadable board obligations"
+        )
+        reality["waiting_for_is_historical"] = (
+            board_readable
+            and runtime_ai_status.waiting_for_is_historical_resolved_pointer(task, status)
+        )
         return reality
 
     results = task_reality.reconcile_tasks(tasks, probe=probe)
