@@ -698,6 +698,79 @@ def test_native_orchestrator_event_recovers_and_dispatches_once(board, scenario)
     launch.assert_not_called()
 
 
+@pytest.mark.parametrize("versioned", [False, True])
+@pytest.mark.parametrize("extra_gate", [None, "human", "independent", "note", "reopen"])
+def test_native_engineering_decision_dispatches_once_without_bypassing_other_obligations(board, versioned, extra_gate):
+    config, status, path = board
+    task = status["tasks"][0]
+    task.update(waiting_for="Orchestrator", next="NativeParserConflict: NATIVE_PARSER_ROOT_DEADLINE_EXPIRED",
+                branch="task/AUTHORITY-001", artifacts=["preserved.py"], review_reopen_history=[])
+    blocker = hard_blocker(waiting_for="Orchestrator", message=task["next"], created_at="2026-12-27T21:26:29Z")
+    source = {"task_id": task["id"], "type": "blocker", "agent": "Codex", "ts": blocker["created_at"],
+              "message": f"Blocked on Orchestrator: {blocker['message']}"}
+    if versioned:
+        identity = {"event_schema_version": 1, "event_id": "native-blocker", "event_version": 1}
+        blocker.update(identity)
+        source.update(identity)
+        task["task_event_version"] = 1
+    status["blockers"] = [blocker]
+    log_path = path.parent / "note.jsonl"
+    log_path.write_text(json.dumps(source) + "\n")
+    if extra_gate in {"human", "independent"}:
+        status["blockers"].append(hard_blocker(
+            waiting_for="Human/Ops" if extra_gate == "human" else "Claude",
+            kind="human_gate" if extra_gate == "human" else "independent_review",
+            message="Separate manual approval" if extra_gate == "human" else "Independent review still pending",
+        ))
+    elif extra_gate == "note":
+        ordinary_note(status, path, "Separate unresolved owner decision")
+    elif extra_gate == "reopen":
+        # Native reviewer reopen predates the engineering block, and is not
+        # implicitly covered by deciding that later blocker.
+        with (mock.patch.object(ai_status, "current_actor_validated", return_value="Claude"),
+              mock.patch.object(ai_status, "LOG_FILE", log_path)):
+            # No board obligation existed when the finding was originally filed.
+            preblock = deepcopy(status)
+            preblock["blockers"] = []
+            preblock["tasks"][0].pop("waiting_for", None)
+            preblock["tasks"][0]["status"] = "in_progress"
+            ai_status.command_reopen(preblock, [task["id"], "Separate reviewer finding"])
+        task.update({key: deepcopy(value) for key, value in preblock["tasks"][0].items()
+                     if key in {"review_reopen_history", "review_reopen_count", "task_event_version", "last_task_event"}})
+    protected = {key: deepcopy(task.get(key)) for key in
+                 ("owner", "reviewer", "branch", "artifacts", "review_reopen_history")}
+    save(path, status)
+    runtime = {"workers": {}, "queue": {"events": {}}}
+    with dispatch_boundary(config) as (events, audit, launch):
+        # Several ticks and a flagless Orchestrator note cannot unlock it.
+        dispatch(config, state=runtime)
+        orchestrator_note(status, path, "Approved, resume (ordinary note only)")
+        dispatch(config, state=runtime)
+        assert events == []
+        if versioned:
+            orchestrator_note(status, path, "Exact native engineering decision",
+                              event_id=blocker["event_id"], event_version=blocker["event_version"])
+        else:
+            fingerprint = ai_status._blocker_identity_ref(task["id"], blocker)["legacy_blocker_fingerprint"]
+            orchestrator_note(status, path, "Exact legacy engineering decision",
+                              legacy_event_id=f"legacy:blocker:{fingerprint}")
+        assert status["blockers"][0]["status"] == "resolved"
+        if extra_gate:
+            assert task["status"] == "blocked"
+        dispatch(config, state=runtime)
+        dispatch(config, state=runtime)
+        dispatch(config, state=runtime)
+    latest = json.loads(path.read_text())
+    assert len(events) == int(extra_gate is None)
+    if events:
+        assert events[0]["task_id"] == task["id"]
+    for key, value in protected.items():
+        assert latest["tasks"][0].get(key) == value
+    if extra_gate in {"human", "independent"}:
+        assert latest["blockers"][1]["status"] == "open"
+    launch.assert_not_called()
+
+
 def test_worker_note_on_recoverable_blocker_hands_over_once_and_dispatches_after_decision(board):
     config, status, path = board
     status["tasks"][0]["depends_on"] = ["UPSTREAM-001"]

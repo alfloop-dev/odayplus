@@ -9441,6 +9441,160 @@ class TaskEventPersistenceTests(unittest.TestCase):
         self.assertEqual(ai_status.STATUS_FILE.read_bytes(), board)
         self.assertEqual(ai_status.LOG_FILE.read_bytes(), log)
 
+    def test_legacy_native_blocker_source_failures_are_atomic(self) -> None:
+        initial, legacy_id = self.seed_legacy_blocker()
+        initial_logs = ai_status.load_logs()
+        cases = [
+            ("missing log", "activity log is missing"),
+            ("rotated log", "original unversioned activity record"),
+            ("duplicate log", "original unversioned activity record"),
+            ("malformed log", "malformed JSON"),
+            ("nonobject log", "non-object entry"),
+            ("source owner", "original unversioned activity record"),
+            ("source task", "original unversioned activity record"),
+            ("source time", "original unversioned activity record"),
+            ("source message", "original unversioned activity record"),
+            ("versioned source", "original unversioned activity record"),
+            ("duplicate board", "exactly one unversioned blocker"),
+            ("changed owner", "owner does not match"),
+            ("resolved", "resolved"),
+            ("partial version", "exactly one unversioned blocker"),
+            ("different card", "exactly one unversioned blocker"),
+        ]
+        for case, error in cases:
+            with self.subTest(case=case):
+                state, logs = copy.deepcopy(initial), copy.deepcopy(initial_logs)
+                target_task = self.TASK_ID
+                if case == "duplicate board":
+                    state["blockers"].append(copy.deepcopy(state["blockers"][-1]))
+                elif case == "changed owner":
+                    self.task(state)["owner"] = "Claude"
+                elif case == "resolved":
+                    state["blockers"][-1]["status"] = "resolved"
+                elif case == "partial version":
+                    state["blockers"][-1]["event_version"] = 0
+                elif case == "different card":
+                    target_task = self.OTHER_ID
+                elif case == "rotated log":
+                    logs = logs[:-1]
+                elif case == "duplicate log":
+                    logs.append(copy.deepcopy(logs[-1]))
+                elif case.startswith("source "):
+                    key = {"owner": "agent", "task": "task_id", "time": "ts", "message": "message"}[case.split()[1]]
+                    logs[-1][key] = "different"
+                elif case == "versioned source":
+                    logs[-1].update(event_schema_version=1, event_id="unexpected", event_version=1)
+                ai_status.save_state(state)
+                ai_status.LOG_FILE.write_text("".join(json.dumps(e) + "\n" for e in logs), encoding="utf-8")
+                if case == "missing log":
+                    ai_status.LOG_FILE.unlink()
+                elif case == "malformed log":
+                    with ai_status.LOG_FILE.open("a") as handle:
+                        handle.write("{bad\n")
+                elif case == "nonobject log":
+                    with ai_status.LOG_FILE.open("a") as handle:
+                        handle.write("[]\n")
+                board = ai_status.STATUS_FILE.read_bytes()
+                log = ai_status.LOG_FILE.read_bytes() if ai_status.LOG_FILE.exists() else None
+                with self.assertRaisesRegex(SystemExit, error):
+                    self.run_command("Orchestrator", "note", target_task, "Not authority",
+                                     f"--legacy-event-id={legacy_id}")
+                self.assertEqual(ai_status.STATUS_FILE.read_bytes(), board)
+                self.assertEqual(ai_status.LOG_FILE.read_bytes() if ai_status.LOG_FILE.exists() else None, log)
+
+    def test_legacy_native_blocker_authority_and_gates(self) -> None:
+        initial, legacy_id = self.seed_legacy_blocker()
+        for actor in ("Pi", "Codex", "Human/Ops"):
+            with self.subTest(actor=actor), self.assertRaisesRegex(SystemExit, "Only Orchestrator"):
+                self.run_command(actor, "note", self.TASK_ID, "Not authorized", f"--legacy-event-id={legacy_id}")
+        # Re-fingerprint modified records: rejection cannot rely on a stale ID.
+        for update in ({"waiting_for": "Human/Ops"}, {"kind": "independent_review"},
+                       {"requires_human_approval": True}, {"created_at": "2099-01-01T00:00:00Z"},
+                       {"created_at": "invalid"}):
+            with self.subTest(update=update):
+                state = copy.deepcopy(initial)
+                state["blockers"][-1].update(update)
+                ref = ai_status._legacy_native_blocker_ref(self.TASK_ID, state["blockers"][-1])
+                ai_status.save_state(state)
+                before = ai_status.STATUS_FILE.read_bytes()
+                with self.assertRaisesRegex(SystemExit, "Cannot decide legacy blocker"):
+                    self.run_command("Orchestrator", "note", self.TASK_ID, "Not engineering authority",
+                                     f"--legacy-event-id={ref[1]}")
+                self.assertEqual(ai_status.STATUS_FILE.read_bytes(), before)
+
+    def test_legacy_native_blocker_same_message_other_time_and_unrelated_records(self) -> None:
+        state, legacy_id = self.seed_legacy_blocker()
+        other = copy.deepcopy(state["blockers"][-1])
+        other["created_at"] = "2026-12-27T21:26:30Z"
+        state["blockers"].append(other)
+        task = self.task(state)
+        protected = {"branch": "task/" + self.TASK_ID, "artifacts": ["candidate.py"],
+                     "review_submission": {"remote_sha": "a" * 40}, "approved_head": "a" * 40,
+                     "review_reopen_history": [], "review_reopen_count": 0}
+        task.update(copy.deepcopy(protected))
+        state["handoffs"].extend([
+            {"task_id": self.TASK_ID, "from": "Pi", "to": "Human/Ops", "status": "pending", "message": "independent approval", "created_at": "2026-12-28T00:00:00Z"},
+            {"task_id": self.OTHER_ID, "from": "Pi", "to": "Orchestrator", "status": "pending", "message": "other card", "created_at": "2026-12-28T00:00:00Z"},
+        ])
+        handoffs = copy.deepcopy(state["handoffs"])
+        ai_status.save_state(state)
+        result = self.run_command("Orchestrator", "note", self.TASK_ID, "Only the original blocker",
+                                  f"--legacy-event-id={legacy_id}")
+        self.assertEqual([b["status"] for b in result["blockers"]], ["resolved", "open"])
+        self.assertEqual(self.task(result)["status"], "blocked")
+        for key, value in protected.items():
+            self.assertEqual(self.task(result)[key], value)
+        self.assertEqual(result["handoffs"], handoffs)
+
+    def test_legacy_native_blocker_retains_undecided_note_and_reopen(self) -> None:
+        initial, logs = ai_status.load_state(), ai_status.LOG_FILE.read_bytes()
+        for kind in ("note", "reopen"):
+            with self.subTest(kind=kind):
+                ai_status.save_state(copy.deepcopy(initial))
+                ai_status.LOG_FILE.write_bytes(logs)
+                state = self.run_command("Codex", kind, self.TASK_ID, "A separate unresolved decision")
+                pending = self.task(state)["last_task_event"]
+                _, legacy_id = self.seed_legacy_blocker()
+                state = self.run_command("Orchestrator", "note", self.TASK_ID, "Engineering decision only",
+                                         f"--legacy-event-id={legacy_id}")
+                self.assertEqual(state["blockers"][-1]["status"], "resolved")
+                self.assertEqual(self.task(state)["status"], "blocked")
+                self.assertEqual(self.task(state)["waiting_for"], "Orchestrator")
+                state = self.run_command("Orchestrator", "note", self.TASK_ID, "Separate event decision",
+                                         f"--event-id={pending['event_id']}", f"--event-version={pending['event_version']}")
+                self.assertEqual(self.task(state)["status"], "in_progress")
+
+    def test_legacy_native_decision_loads_after_lock_and_preserves_parallel_gate(self) -> None:
+        _, legacy_id = self.seed_legacy_blocker()
+        real_transaction = ai_status.status_write_transaction
+
+        @contextlib.contextmanager
+        def parallel_gate_before_lock():
+            latest = ai_status.load_state()
+            latest["blockers"].append({"task_id": self.TASK_ID, "owner": "Pi", "waiting_for": "Human/Ops",
+                                       "message": "Manual approval", "status": "open"})
+            ai_status.save_state(latest)
+            with real_transaction():
+                yield
+
+        with mock.patch.object(ai_status, "status_write_transaction", side_effect=parallel_gate_before_lock):
+            state = self.run_command("Orchestrator", "note", self.TASK_ID, "Engineering only",
+                                     f"--legacy-event-id={legacy_id}")
+        self.assertEqual([b["status"] for b in state["blockers"]], ["resolved", "open"])
+        self.assertEqual(self.task(state)["waiting_for"], "Human/Ops")
+        self.assertEqual(self.task(state)["status"], "blocked")
+
+    def test_versioned_native_blockers_still_settle_individually(self) -> None:
+        state = self.run_command("Pi", "blocker", self.TASK_ID, "Same message", "Orchestrator")
+        first = state["blockers"][-1]
+        state = self.run_command("Pi", "blocker", self.TASK_ID, "Same message", "Orchestrator")
+        second = state["blockers"][-1]
+        for blocker, expected in ((first, "blocked"), (second, "in_progress")):
+            state = self.run_command("Orchestrator", "note", self.TASK_ID, "Exact versioned decision",
+                                     f"--event-id={blocker['event_id']}", f"--event-version={blocker['event_version']}")
+            self.assertEqual(self.task(state)["status"], expected)
+        self.assertEqual([b["status"] for b in state["blockers"]], ["resolved", "resolved"])
+
     def test_invalidation_retains_evidence_through_notes_rotation_and_reverification(self) -> None:
         initial = self.task(self.run_command("Pi", "note", self.TASK_ID, "keep the first note"))
         notes = initial["note_history"]
