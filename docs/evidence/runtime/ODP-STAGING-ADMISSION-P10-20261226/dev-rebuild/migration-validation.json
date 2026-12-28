@@ -1,0 +1,59 @@
+{
+  "checks": [
+    {
+      "detail": "exact release SHA is present in image/env/labels",
+      "name": "jobs-smoke:migration:release_sha",
+      "ok": true
+    },
+    {
+      "detail": "bounded migrate entrypoint is configured",
+      "name": "jobs-smoke:migration:entrypoint",
+      "ok": true
+    },
+    {
+      "detail": "no external providers selected (consumer-only deployment)",
+      "name": "jobs-smoke:migration:provider_selection",
+      "ok": true
+    },
+    {
+      "detail": "database and every selected provider secret are bound to Secret Manager references: ODAY_DATABASE_URL",
+      "name": "jobs-smoke:migration:secret_bindings",
+      "ok": true
+    },
+    {
+      "detail": "latest execution completed with succeededCount>=1 and failedCount=0",
+      "name": "jobs-smoke:migration:execution",
+      "ok": true
+    },
+    {
+      "detail": "execution has a queryable Cloud Run status receipt",
+      "name": "jobs-smoke:migration:execution_receipt",
+      "ok": true
+    },
+    {
+      "detail": "job and completed execution bind the exact immutable image and release",
+      "name": "jobs-smoke:migration:immutable_binding",
+      "ok": true
+    }
+  ],
+  "execution_image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-worker@sha256:647a660b5907f881e73102ad0f553238e7ddc63e387040ac0d6bc5558e67ca37",
+  "execution_job_name": "oday-migration-r-d00527660d7a",
+  "execution_name": "oday-migration-r-d00527660d7a-s8pfb",
+  "expected_sha": "d00527660d7ad229597396ea8b34fb2b12fb578a",
+  "generated_at": "2026-12-27T16:33:09Z",
+  "job_image": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-worker@sha256:647a660b5907f881e73102ad0f553238e7ddc63e387040ac0d6bc5558e67ca37",
+  "job_kind": "migration",
+  "job_name": "oday-migration-r-d00527660d7a",
+  "ok": true,
+  "release_sha": "d00527660d7ad229597396ea8b34fb2b12fb578a",
+  "required_secret_env_vars": [
+    "ODAY_DATABASE_URL"
+  ],
+  "schema_version": 1,
+  "secret_bound_env_vars": [
+    "ODAY_DATABASE_URL"
+  ],
+  "secret_values_redacted": true,
+  "selected_provider_ids": [],
+  "unselected_provider_secret_env_vars": []
+}

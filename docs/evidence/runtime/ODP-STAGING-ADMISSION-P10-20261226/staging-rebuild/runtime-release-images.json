@@ -1,0 +1,6 @@
+{
+  "api": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-staging-api@sha256:5cb2903293567890aefc3239da2713918316f816b984fec3a5654b5f696a0f76",
+  "scheduler": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-staging-scheduler@sha256:dff02e6a0b20d330c76b6f817f6db70d2f5d32132b298681771c362d2b332b8d",
+  "web": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-staging-web@sha256:86d1f51b96e53bd99ad99f7b5bfbc8f2af34f4e9c8206fac0dc3706568fbb49a",
+  "worker": "asia-east1-docker.pkg.dev/odayplus-runtime-20260825/oday-plus-dev/oday-staging-worker@sha256:56f36e58a5136a239ed23687707b363f128effcc73b8de9d7231d1fb67509d9a"
+}
