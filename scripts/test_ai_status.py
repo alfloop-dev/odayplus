@@ -9502,6 +9502,68 @@ class TaskEventPersistenceTests(unittest.TestCase):
                 self.assertEqual(ai_status.STATUS_FILE.read_bytes(), board)
                 self.assertEqual(ai_status.LOG_FILE.read_bytes() if ai_status.LOG_FILE.exists() else None, log)
 
+    def test_legacy_native_blocker_source_claimed_by_two_rows_is_refused(self) -> None:
+        """One activity record proves one blocker, whichever row names it.
+
+        Fingerprints alone miss this: an absent and an empty kind hash apart,
+        and a copy with stray event fields has no legacy identity at all.
+        """
+        initial, _ = self.seed_legacy_blocker()
+        self.assertNotIn("kind", initial["blockers"][-1])
+        copies: dict[str, dict[str, Any]] = {
+            "empty kind": {"kind": ""},
+            "null kind": {"kind": None},
+            "other kind": {"kind": "review_churn"},
+            "schema only": {"event_schema_version": 1},
+            "event id only": {"event_id": "partial"},
+            "event version only": {"event_version": 0},
+            "id without schema": {"event_id": "partial", "event_version": 1},
+            "legacy event id": {"legacy_event_id": "legacy:other"},
+            "whole version": {"event_schema_version": 1, "event_id": "whole", "event_version": 1},
+            "already resolved": {"kind": "", "status": "resolved"},
+            "retargeted away": {"waiting_for": "Pi", "original_waiting_for": "Orchestrator"},
+            "other spelling": {"owner": "pi", "waiting_for": "orchestrator",
+                               "created_at": "2026-12-27T21:26:29+00:00"},
+            "no owner": {"owner": None},
+            "no time": {"created_at": ""},
+        }
+        for label, update in copies.items():
+            for copy_first in (False, True):
+                state = copy.deepcopy(initial)
+                twin = {**copy.deepcopy(state["blockers"][-1]), **update}
+                state["blockers"].insert(0 if copy_first else len(state["blockers"]), twin)
+                self.task(state)["task_event_version"] = 1
+                ai_status.save_state(state)
+                board, log = ai_status.STATUS_FILE.read_bytes(), ai_status.LOG_FILE.read_bytes()
+                refs = {ref[1] for row in state["blockers"]
+                        if (ref := ai_status._legacy_native_blocker_ref(self.TASK_ID, row)) is not None}
+                self.assertTrue(refs)
+                for legacy_id in sorted(refs):
+                    with self.subTest(copy=label, copy_first=copy_first, legacy_id=legacy_id):
+                        with self.assertRaisesRegex(SystemExit, "Cannot decide legacy blocker"):
+                            self.run_command("Orchestrator", "note", self.TASK_ID, "Which of the two?",
+                                             f"--legacy-event-id={legacy_id}")
+                        self.assertEqual(ai_status.STATUS_FILE.read_bytes(), board)
+                        self.assertEqual(ai_status.LOG_FILE.read_bytes(), log)
+
+    def test_legacy_native_blocker_rows_with_their_own_origin_do_not_claim_its_source(self) -> None:
+        initial, legacy_id = self.seed_legacy_blocker()
+        for label, update in {
+            "other message": {"message": "Another wait"},
+            "other time": {"created_at": "2026-12-27T21:26:30Z"},
+            "other target": {"waiting_for": "Human/Ops"},
+            "other owner": {"owner": "Codex"},
+            "other card": {"task_id": self.OTHER_ID},
+        }.items():
+            with self.subTest(other=label):
+                state = copy.deepcopy(initial)
+                state["blockers"].append({**copy.deepcopy(state["blockers"][-1]), **update})
+                ai_status.save_state(state)
+                state = self.run_command("Orchestrator", "note", self.TASK_ID, "Only the proven one",
+                                         f"--legacy-event-id={legacy_id}")
+                self.assertEqual([b["status"] for b in state["blockers"]], ["resolved", "open"])
+                self.assertEqual(self.task(state)["status"], "in_progress" if label == "other card" else "blocked")
+
     def test_legacy_native_blocker_authority_and_gates(self) -> None:
         initial, legacy_id = self.seed_legacy_blocker()
         for actor in ("Pi", "Codex", "Human/Ops"):
@@ -9609,6 +9671,46 @@ class TaskEventPersistenceTests(unittest.TestCase):
                 state = self.run_command("Orchestrator", "note", self.TASK_ID, "Separate event decision",
                                          f"--event-id={pending['event_id']}", f"--event-version={pending['event_version']}")
                 self.assertEqual(self.task(state)["status"], "in_progress")
+
+    def test_engineering_decision_keeps_a_continuation_wait_without_board_rows(self) -> None:
+        """A consumed continuation leaves only the card's record to settle by."""
+        note = self.task(self.run_command("Pi", "note", self.TASK_ID, "Still undecided"))["last_task_event"]
+        state = self.run_command("Pi", "blocker", self.TASK_ID, "Engineering wait", "Orchestrator")
+        task, blocker = self.task(state), state["blockers"][-1]
+        handover = ai_status.build_orchestrator_decision_event(
+            task, ai_status._task_event_from_entry(self.TASK_ID, "note", note),
+            at="2026-12-14T14:00:00Z", wait_origin="continuation_consume")
+        task["review_churn_decision_event"] = copy.deepcopy(handover)
+        ai_status.save_state(state)
+
+        def decide(event: dict[str, Any]) -> dict[str, Any]:
+            return self.task(self.run_command(
+                "Orchestrator", "note", self.TASK_ID, "Exact decision",
+                f"--event-id={event['event_id']}", f"--event-version={event['event_version']}"))
+
+        task = decide(blocker)
+        self.assertEqual(task["review_churn_decision_event"], handover)
+        self.assertEqual((task["status"], task["waiting_for"]), ("blocked", "Orchestrator"))
+        task = decide(note)
+        self.assertEqual(task["review_churn_decision_event"]["settled_by_event_id"], task["note_history"][-1]["event_id"])
+        self.assertEqual(task["status"], "in_progress")
+        self.assertNotIn("waiting_for", task)
+
+    def test_engineering_decision_replaces_a_record_with_nothing_left_to_settle(self) -> None:
+        """Decided, no open row: keeping it would strand the next note's wait."""
+        first = self.task(self.run_command("Pi", "note", self.TASK_ID, "First"))["last_task_event"]
+        second = self.task(self.run_command("Pi", "note", self.TASK_ID, "Second"))["last_task_event"]
+        state = self.run_command("Pi", "blocker", self.TASK_ID, "Engineering wait", "Orchestrator")
+        blocker = state["blockers"][-1]
+        task = self.task(state)
+        task["review_churn_decision_event"] = ai_status.build_orchestrator_decision_event(
+            task, ai_status._task_event_from_entry(self.TASK_ID, "note", first), at="2026-12-14T14:00:00Z")
+        ai_status.save_state(state)
+        for event, status in ((first, "blocked"), (blocker, "blocked"), (second, "in_progress")):
+            state = self.run_command("Orchestrator", "note", self.TASK_ID, "Exact decision",
+                                     f"--event-id={event['event_id']}", f"--event-version={event['event_version']}")
+            self.assertEqual(self.task(state)["status"], status)
+        self.assertEqual(self.task(state)["review_churn_decision_event"]["event_id"], blocker["event_id"])
 
     def test_legacy_native_decision_loads_after_lock_and_preserves_parallel_gate(self) -> None:
         _, legacy_id = self.seed_legacy_blocker()

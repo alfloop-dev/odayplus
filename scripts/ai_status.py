@@ -14,7 +14,7 @@ import sys
 import tempfile
 import time
 import uuid
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from copy import deepcopy
 from datetime import UTC, datetime
@@ -1830,6 +1830,30 @@ def _legacy_native_blocker_ref(task_id: str, blocker: dict[str, Any]) -> tuple[s
     return (task_id, f"legacy:blocker:{fingerprint}", 0)
 
 
+def _may_share_legacy_blocker_source(task_id: str, row: dict[str, Any], blocker: dict[str, Any]) -> bool:
+    """Whether ``row`` could come from the activity record that proves ``blocker``.
+
+    An activity record is one event, so it can prove one blocker. Kind, event
+    fields and status are not part of that record and cannot tell two rows
+    apart; nor can a field the row lacks. Only a recorded difference does.
+    """
+    if str(row.get("task_id") or "").strip() != task_id:
+        return False
+
+    def distinct(values: list[Any], expected: Any, normalize: Callable[[Any], Any]) -> bool:
+        known = [value for item in values if (value := normalize(item))]
+        return bool(known) and normalize(expected) not in known
+
+    return not (
+        distinct([row.get("created_at")], blocker["created_at"], parse_timestamp)
+        or distinct([row.get("message")], blocker["message"], lambda value: str(value or "").strip())
+        or distinct([row.get("owner")], blocker["owner"], canonical_agent_name)
+        # retarget_blocker keeps the target the original record named.
+        or distinct([row.get("waiting_for"), row.get("original_waiting_for")],
+                    blocker["waiting_for"], canonical_agent_name)
+    )
+
+
 def _verify_legacy_native_blocker_source(
     state: dict[str, Any], task: dict[str, Any], ref: tuple[str, str, int],
 ) -> None:
@@ -1869,6 +1893,9 @@ def _verify_legacy_native_blocker_source(
               or _timestamp_strictly_later(blocker.get("created_at"), iso_now())
               or not str(blocker.get("message") or "").strip()):
             error = "blocker lacks a valid creation time or message"
+        elif any(row is not blocker and _may_share_legacy_blocker_source(task_id, row, blocker)
+                 for row in _dict_entries(state.get("blockers"))):
+            error = "another blocker row could come from the same original activity record"
     if error:
         raise SystemExit(f"Cannot decide legacy blocker for {task_id}: {error}")
     try:
@@ -10962,6 +10989,29 @@ def command_approve_continuation(state: dict[str, Any], args: list[str]) -> None
     print(json.dumps(approval, ensure_ascii=False))
 
 
+def _decision_handover_is_pending(state: dict[str, Any], task: dict[str, Any], task_id: str) -> bool:
+    """Whether the card's handed-over decision still waits for its own exact note."""
+    handover = task.get("review_churn_decision_event")
+    if not isinstance(handover, dict) or not handover or handover.get("settled_by_event_id"):
+        return False
+    ref = _normalized_task_event_ref(task_id, handover)
+    if ref is None:
+        return True  # Unidentifiable, so nothing proves it was decided.
+    if any(
+        _record_matches_task_event_ref(record, ref)
+        and canonical_agent_name(record.get(target)) == "Orchestrator"
+        and str(record.get("status") or "").strip().lower() not in closed
+        for collection, target, closed in (
+            ("blockers", "waiting_for", {"resolved"}),
+            ("handoffs", "to", {"done", HANDOFF_SUPERSEDED}),
+        )
+        for record in _dict_entries(state.get(collection))
+    ):
+        return True
+    coverage = task_orchestrator_decision_coverage(task, task_id)
+    return (ref[1], ref[2]) not in coverage.bound_v1_refs if ref[2] else ref[1] not in coverage.bound_legacy_ids
+
+
 def _settle_orchestrator_decision_wait(
     state: dict[str, Any],
     task: dict[str, Any],
@@ -11008,7 +11058,11 @@ def _settle_orchestrator_decision_wait(
                                         legacy_id=bound_ref[1] if bound_ref[2] == 0 else ""),
                 at=timestamp, wait_origin="native_blocker",
             )
-            task["review_churn_decision_event"] = decision_event
+            # A handover still waiting keeps the card's record: it is the only
+            # way its own note can settle it. This decision stays recorded on
+            # the note and on the blocker it resolves.
+            if not _decision_handover_is_pending(state, task, task_id):
+                task["review_churn_decision_event"] = decision_event
             decision_ref = bound_ref
     if not isinstance(decision_event, dict) or decision_ref is None:
         return False
@@ -11101,7 +11155,9 @@ def _settle_orchestrator_decision_wait(
     has_static_gate = bool(task_unresolved_human_or_independent_gate_reason(task))
     has_continuation = task.get("human_continuation_approval") is not None
     undecided_v1, has_undecided_legacy = _task_undecided_events(state, task, task_id)
-    has_other_undecided = bool(undecided_v1) or has_undecided_legacy
+    has_other_undecided = (
+        bool(undecided_v1) or has_undecided_legacy or _decision_handover_is_pending(state, task, task_id)
+    )
 
     if was_waiting_orch and not remaining_orch_blocker and not remaining_orch_handoff:
         if has_other_undecided:
