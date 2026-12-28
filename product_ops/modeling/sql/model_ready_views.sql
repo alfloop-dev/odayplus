@@ -1027,13 +1027,32 @@ store_anchor AS MATERIALIZED (
           )
     ) AS identity_source ON TRUE
 ),
+-- The only definition of both event windows. PostgreSQL resolves timestamptz
+-- +/- days in the session time zone, so across a DST change these instants are
+-- not UTC midnights; amounts, counts and snapshots must all use these columns.
+store_window AS MATERIALIZED (
+    SELECT
+        anchor.tenant_id,
+        anchor.store_id,
+        anchor.h3_index,
+        anchor.feature_cutoff_time,
+        -- Shift the 90-day prior window to [cutoff - 91d, cutoff - 1d) so day
+        -- cutoff - 2 closes at cutoff - 1d and its bounded EOF run can finish
+        -- strictly before feature_cutoff_time (avoiding physical deadlock with
+        -- closed_order_segments.started_at >= window_end on day cutoff - 1).
+        anchor.feature_cutoff_time - interval '91 days' AS prior_window_start,
+        anchor.feature_cutoff_time - interval '1 day' AS prior_window_end,
+        -- The label window is [feature_cutoff_time, label_window_end).
+        anchor.feature_cutoff_time + interval '90 days' AS label_window_end
+    FROM store_anchor AS anchor
+    WHERE anchor.feature_cutoff_time IS NOT NULL
+),
 tenant_window_bounds AS (
     SELECT
         tenant_id,
-        min(feature_cutoff_time) - interval '91 days' AS min_event_time,
-        max(feature_cutoff_time) + interval '90 days' AS max_event_time
-    FROM store_anchor
-    WHERE feature_cutoff_time IS NOT NULL
+        min(prior_window_start) AS min_event_time,
+        max(label_window_end) AS max_event_time
+    FROM store_window
     GROUP BY tenant_id
 ),
 transaction_source AS MATERIALIZED (
@@ -1154,21 +1173,13 @@ prior_agg AS (
             )
         ) AS lineage_complete,
         max(source_txn.source_available_at) AS source_available_at
-    FROM store_anchor AS anchor
+    FROM store_window AS anchor
     INNER JOIN transaction_source AS source_txn
-        -- Shift the 90-day prior window to [cutoff - 91d, cutoff - 1d) so day
-        -- cutoff - 2 closes at cutoff - 1d and its bounded EOF run can finish
-        -- strictly before feature_cutoff_time (avoiding physical deadlock with
-        -- closed_order_segments.started_at >= window_end on day cutoff - 1).
         ON source_txn.tenant_id = anchor.tenant_id
        AND source_txn.h3_index = anchor.h3_index
        AND source_txn.store_id <> anchor.store_id
-       AND source_txn.event_time >=
-             anchor.feature_cutoff_time - interval '91 days'
-       AND source_txn.event_time <
-             anchor.feature_cutoff_time - interval '1 day'
-    WHERE anchor.feature_cutoff_time IS NOT NULL
-      AND anchor.h3_index IS NOT NULL
+       AND source_txn.event_time >= anchor.prior_window_start
+       AND source_txn.event_time < anchor.prior_window_end
     GROUP BY anchor.tenant_id, anchor.store_id
 ),
 label_agg AS (
@@ -1183,23 +1194,27 @@ label_agg AS (
             OR bool_and(source_txn.lineage_complete)
         ) AS lineage_complete,
         max(source_txn.source_available_at) AS source_available_at
-    FROM store_anchor AS anchor
+    FROM store_window AS anchor
     INNER JOIN transaction_source AS source_txn
         ON source_txn.tenant_id = anchor.tenant_id
        AND source_txn.store_id = anchor.store_id
        AND source_txn.event_time >= anchor.feature_cutoff_time
-       AND source_txn.event_time <
-             anchor.feature_cutoff_time + interval '90 days'
-    WHERE anchor.feature_cutoff_time IS NOT NULL
+       AND source_txn.event_time < anchor.label_window_end
     GROUP BY anchor.tenant_id, anchor.store_id
 ),
+-- Deduplicate repeated snapshots before any window join. event_date only sizes
+-- the group; membership is decided by exact instants. A group spans at most one
+-- day and each window about 90, so a window can cut a group on one side only:
+-- last_event_time >= start AND first_event_time < end holds exactly when the
+-- group has an event inside [start, end).
 transaction_day_snapshots AS MATERIALIZED (
-    SELECT DISTINCT
+    SELECT
         source_txn.tenant_id,
         source_txn.store_id,
         source_txn.h3_index,
-        source_txn.event_date,
-        snapshot_id
+        snapshot_id,
+        min(source_txn.event_time) AS first_event_time,
+        max(source_txn.event_time) AS last_event_time
     FROM transaction_source AS source_txn
     CROSS JOIN LATERAL unnest(
         array_append(
@@ -1207,51 +1222,41 @@ transaction_day_snapshots AS MATERIALIZED (
             source_txn.geo_snapshot_id
         )
     ) AS snapshot_id
-),
-store_active_days AS (
-    SELECT DISTINCT
+    GROUP BY
         source_txn.tenant_id,
         source_txn.store_id,
         source_txn.h3_index,
-        source_txn.event_date
-    FROM transaction_source AS source_txn
-    WHERE source_txn.h3_index IS NOT NULL
+        source_txn.event_date,
+        snapshot_id
 ),
-prior_peer_stores AS (
+prior_window_snapshots AS (
     SELECT DISTINCT
         anchor.tenant_id,
         anchor.store_id,
-        active.store_id AS peer_store_id
-    FROM store_anchor AS anchor
-    INNER JOIN store_active_days AS active
-        ON active.tenant_id = anchor.tenant_id
-       AND active.h3_index = anchor.h3_index
-       AND active.store_id <> anchor.store_id
-       AND active.event_date >= anchor.opened_on - 91
-       AND active.event_date < anchor.opened_on - 1
-    WHERE anchor.opened_on IS NOT NULL
-      AND anchor.h3_index IS NOT NULL
-),
-prior_snapshots AS (
-    SELECT DISTINCT
-        anchor.tenant_id,
-        anchor.store_id,
+        snapshot.store_id AS peer_store_id,
         snapshot.snapshot_id
-    FROM store_anchor AS anchor
+    FROM store_window AS anchor
     INNER JOIN transaction_day_snapshots AS snapshot
         ON snapshot.tenant_id = anchor.tenant_id
        AND snapshot.h3_index = anchor.h3_index
        AND snapshot.store_id <> anchor.store_id
-       AND snapshot.event_date >= anchor.opened_on - 91
-       AND snapshot.event_date < anchor.opened_on - 1
-    WHERE anchor.opened_on IS NOT NULL
-      AND anchor.h3_index IS NOT NULL
+       AND snapshot.last_event_time >= anchor.prior_window_start
+       AND snapshot.first_event_time < anchor.prior_window_end
+),
+prior_snapshots AS (
+    SELECT tenant_id, store_id, snapshot_id
+    FROM prior_window_snapshots
     UNION
-    SELECT DISTINCT
+    -- Every transaction carries its geography snapshot, so each peer store with
+    -- an event in the window is present above and contributes its own lineage.
+    SELECT
         peers.tenant_id,
         peers.store_id,
         snapshot_id
-    FROM prior_peer_stores AS peers
+    FROM (
+        SELECT DISTINCT tenant_id, store_id, peer_store_id
+        FROM prior_window_snapshots
+    ) AS peers
     INNER JOIN store_anchor AS peer_anchor
         ON peer_anchor.tenant_id = peers.tenant_id
        AND peer_anchor.store_id = peers.peer_store_id
@@ -1264,13 +1269,12 @@ label_snapshots AS (
         anchor.tenant_id,
         anchor.store_id,
         snapshot.snapshot_id
-    FROM store_anchor AS anchor
+    FROM store_window AS anchor
     INNER JOIN transaction_day_snapshots AS snapshot
         ON snapshot.tenant_id = anchor.tenant_id
        AND snapshot.store_id = anchor.store_id
-       AND snapshot.event_date >= anchor.opened_on
-       AND snapshot.event_date < anchor.opened_on + 90
-    WHERE anchor.opened_on IS NOT NULL
+       AND snapshot.last_event_time >= anchor.feature_cutoff_time
+       AND snapshot.first_event_time < anchor.label_window_end
 ),
 store_snapshots AS (
     SELECT

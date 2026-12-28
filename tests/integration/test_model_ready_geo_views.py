@@ -8,6 +8,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid5
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -528,7 +529,7 @@ def _insert_store(
     *,
     tenant: str,
     store: str,
-    opened_on: date,
+    opened_on: date | None,
     h3_index: str = H3_INDEX,
 ) -> tuple[UUID, UUID, UUID]:
     tenant_id = _id(f"tenant:{tenant}")
@@ -6006,6 +6007,32 @@ def _summarize_explain_plan(explained: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+@contextmanager
+def _fixed_clock(connection):
+    """Hold CURRENT_TIMESTAMP still so both view versions are judged at one instant.
+
+    Inventory opens its own transaction; inside this one it is a savepoint, so a
+    cancelled statement rolls back without moving the clock.
+    """
+    with connection.transaction():
+        clock = connection.execute("SELECT CURRENT_TIMESTAMP").fetchone()[0]
+        yield clock
+        assert connection.execute("SELECT CURRENT_TIMESTAMP").fetchone()[0] == clock
+
+
+def _install_legacy_candidate_site_view(client) -> str:
+    """Put the b0c38536 view behind the official relation name and registry row."""
+    legacy_sql = _legacy_candidate_site_view_oracle_sql("model_ready.candidate_site_view")
+    legacy_sha = hashlib.sha256(legacy_sql.encode("utf-8")).hexdigest()
+    client.execute(legacy_sql)
+    client.execute(
+        "UPDATE model_ready.view_contracts SET installer_sha256 = ? "
+        "WHERE relation_name = 'model_ready.candidate_site_view'",
+        (legacy_sha,),
+    )
+    return legacy_sha
+
+
 def _run_instrumented_inventory(
     client: _PsycopgInstallationClient,
     spec,
@@ -6447,164 +6474,156 @@ def test_candidate_site_view_eliminates_lateral_rescans_and_matches_legacy_oracl
             candidate_open_offset=110,
         )
 
-        # 1. Row-by-row, column-by-column exact equality under one fixed-clock transaction.
-        with connection.transaction():
-            fixed_clock = connection.execute("SELECT CURRENT_TIMESTAMP").fetchone()[0]
+        with _fixed_clock(connection) as fixed_clock:
+            # 1. Row-by-row, column-by-column exact equality.
             shipped_rows = client.query(
                 "SELECT * FROM model_ready.candidate_site_view ORDER BY entity_id"
             )
             legacy_rows = client.query(
                 "SELECT * FROM model_ready.candidate_site_view_legacy_oracle ORDER BY entity_id"
             )
-        assert len(shipped_rows) == num_tenants * stores_per_tenant
-        assert shipped_rows == legacy_rows
+            assert len(shipped_rows) == num_tenants * stores_per_tenant
+            assert shipped_rows == legacy_rows
 
-        by_store = {row["store_id"]: row for row in shipped_rows}
-        assert by_store[_id("store:0:0")]["exclusion_reason"] == "OPENED_ON_MISSING"
-        assert by_store[_id("store:0:1")]["exclusion_reason"] == "GEO_IDENTITY_MISSING"
-        zero_label = by_store[_id("store:0:2")]
-        assert zero_label["realized_90d_net_revenue"] == 0.0
-        assert zero_label["label_transaction_count"] == 0
-        assert zero_label["is_training_eligible"] is True
-        assert by_store[_id("store:0:3")]["exclusion_reason"] == "IDENTITY_LINEAGE_INCOMPLETE"
-        assert by_store[_id("store:0:5")]["exclusion_reason"] == "PRIOR_90D_PARTITION_COVERAGE_INCOMPLETE"
-        # High-duplicate store lineage snapshots must remain deduplicated and intact.
-        high_dup_row = by_store[_id("store:0:4")]
-        assert len(high_dup_row["source_snapshot_ids"]) == len(set(high_dup_row["source_snapshot_ids"]))
-        assert str(_id("store-snap-dup:0:4:0")) in high_dup_row["source_snapshot_ids"]
-        assert str(_id(f"store-snap-dup:0:4:{extra_store_lineage_per_store - 1}")) in high_dup_row["source_snapshot_ids"]
+            by_store = {row["store_id"]: row for row in shipped_rows}
+            assert by_store[_id("store:0:0")]["exclusion_reason"] == "OPENED_ON_MISSING"
+            assert by_store[_id("store:0:1")]["exclusion_reason"] == "GEO_IDENTITY_MISSING"
+            zero_label = by_store[_id("store:0:2")]
+            assert zero_label["realized_90d_net_revenue"] == 0.0
+            assert zero_label["label_transaction_count"] == 0
+            assert zero_label["is_training_eligible"] is True
+            assert by_store[_id("store:0:3")]["exclusion_reason"] == "IDENTITY_LINEAGE_INCOMPLETE"
+            assert by_store[_id("store:0:5")]["exclusion_reason"] == "PRIOR_90D_PARTITION_COVERAGE_INCOMPLETE"
+            # High-duplicate store lineage snapshots must remain deduplicated and intact.
+            high_dup_row = by_store[_id("store:0:4")]
+            assert len(high_dup_row["source_snapshot_ids"]) == len(set(high_dup_row["source_snapshot_ids"]))
+            assert str(_id("store-snap-dup:0:4:0")) in high_dup_row["source_snapshot_ids"]
+            assert str(_id(f"store-snap-dup:0:4:{extra_store_lineage_per_store - 1}")) in high_dup_row["source_snapshot_ids"]
 
-        # 2. Run official PostgresModelReadySource.inventory AND BoundedModelTrainingRelease.inventory
-        #    against BOTH baseline (b0c38536) and shipped views under the exact same settings & 180000ms ceiling.
-        legacy_in_place_sql = _legacy_candidate_site_view_oracle_sql(
-            "model_ready.candidate_site_view"
-        )
-        legacy_sha = hashlib.sha256(legacy_in_place_sql.encode("utf-8")).hexdigest()
-        connection.execute(legacy_in_place_sql)
-        connection.execute(
-            "UPDATE model_ready.view_contracts SET installer_sha256 = %s "
-            "WHERE relation_name = 'model_ready.candidate_site_view'",
-            (legacy_sha,),
-        )
-        assert _pin_pg16_benchmark_settings(connection) == settings
-        legacy_run = _run_instrumented_inventory(client, spec)
-        assert legacy_run["error"] is None
-        legacy_inventory = legacy_run["result"]
-        assert legacy_inventory is not None
-        assert legacy_inventory.installer_sha256 == legacy_sha
-        assert legacy_run["inventory_timeout_ms"] == INVENTORY_STATEMENT_TIMEOUT_MS == 180_000
-        assert [e["phase"] for e in legacy_run["phase_events"]] == [
-            "read_contract",
-            "stats_sql",
-            "read_contract",
-        ]
-        assert str(INVENTORY_STATEMENT_TIMEOUT_MS) in legacy_run["timeout_settings"]
-        legacy_release_run = _run_instrumented_inventory(client, spec, via_release=True)
-        assert legacy_release_run["error"] is None
-        for key, value in legacy_inventory.to_dict().items():
-            assert legacy_release_run["result"][key] == value
-        legacy_sql, legacy_params = legacy_run["captured_stats"][0]
-        legacy_explained = client.query_one(
-            "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + legacy_sql,
-            legacy_params,
-        )["QUERY PLAN"][0]
-        legacy_plan = _summarize_explain_plan(legacy_explained)
+            # 2. Run official PostgresModelReadySource.inventory AND BoundedModelTrainingRelease.inventory
+            #    against BOTH baseline (b0c38536) and shipped views under the exact same settings & 180000ms ceiling.
+            legacy_sha = _install_legacy_candidate_site_view(client)
+            assert _pin_pg16_benchmark_settings(connection) == settings
+            legacy_run = _run_instrumented_inventory(client, spec)
+            assert legacy_run["error"] is None
+            legacy_inventory = legacy_run["result"]
+            assert legacy_inventory is not None
+            assert legacy_inventory.installer_sha256 == legacy_sha
+            assert legacy_run["inventory_timeout_ms"] == INVENTORY_STATEMENT_TIMEOUT_MS == 180_000
+            assert [e["phase"] for e in legacy_run["phase_events"]] == [
+                "read_contract",
+                "stats_sql",
+                "read_contract",
+            ]
+            assert str(INVENTORY_STATEMENT_TIMEOUT_MS) in legacy_run["timeout_settings"]
+            legacy_release_run = _run_instrumented_inventory(client, spec, via_release=True)
+            assert legacy_release_run["error"] is None
+            for key, value in legacy_inventory.to_dict().items():
+                assert legacy_release_run["result"][key] == value
+            legacy_sql, legacy_params = legacy_run["captured_stats"][0]
+            legacy_explained = client.query_one(
+                "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + legacy_sql,
+                legacy_params,
+            )["QUERY PLAN"][0]
+            legacy_plan = _summarize_explain_plan(legacy_explained)
 
-        # Restore shipped views & digest via the real installer.
-        ModelReadyViewInstaller(client).install()
-        assert _pin_pg16_benchmark_settings(connection) == settings
-        shipped_run = _run_instrumented_inventory(client, spec)
-        assert shipped_run["error"] is None
-        shipped_inventory = shipped_run["result"]
-        assert shipped_inventory is not None
-        assert shipped_inventory.installer_sha256 == shipped_sha
-        assert shipped_run["inventory_timeout_ms"] == INVENTORY_STATEMENT_TIMEOUT_MS == 180_000
-        assert [e["phase"] for e in shipped_run["phase_events"]] == [
-            "read_contract",
-            "stats_sql",
-            "read_contract",
-        ]
-        assert str(INVENTORY_STATEMENT_TIMEOUT_MS) in shipped_run["timeout_settings"]
-        shipped_release_run = _run_instrumented_inventory(client, spec, via_release=True)
-        assert shipped_release_run["error"] is None
-        for key, value in shipped_inventory.to_dict().items():
-            assert shipped_release_run["result"][key] == value
-        shipped_sql, shipped_params = shipped_run["captured_stats"][0]
-        shipped_explained = client.query_one(
-            "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + shipped_sql,
-            shipped_params,
-        )["QUERY PLAN"][0]
-        shipped_plan = _summarize_explain_plan(shipped_explained)
+            # Restore shipped views & digest via the real installer.
+            ModelReadyViewInstaller(client).install()
+            assert _pin_pg16_benchmark_settings(connection) == settings
+            shipped_run = _run_instrumented_inventory(client, spec)
+            assert shipped_run["error"] is None
+            shipped_inventory = shipped_run["result"]
+            assert shipped_inventory is not None
+            assert shipped_inventory.installer_sha256 == shipped_sha
+            assert shipped_run["inventory_timeout_ms"] == INVENTORY_STATEMENT_TIMEOUT_MS == 180_000
+            assert [e["phase"] for e in shipped_run["phase_events"]] == [
+                "read_contract",
+                "stats_sql",
+                "read_contract",
+            ]
+            assert str(INVENTORY_STATEMENT_TIMEOUT_MS) in shipped_run["timeout_settings"]
+            shipped_release_run = _run_instrumented_inventory(client, spec, via_release=True)
+            assert shipped_release_run["error"] is None
+            for key, value in shipped_inventory.to_dict().items():
+                assert shipped_release_run["result"][key] == value
+            shipped_sql, shipped_params = shipped_run["captured_stats"][0]
+            shipped_explained = client.query_one(
+                "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + shipped_sql,
+                shipped_params,
+            )["QUERY PLAN"][0]
+            shipped_plan = _summarize_explain_plan(shipped_explained)
 
-        # 3. Exact inventory denominator & field parity across baseline and shipped.
-        legacy_dict = legacy_inventory.to_dict()
-        shipped_dict = shipped_inventory.to_dict()
-        for key in shipped_dict:
-            if key == "installer_sha256":
-                continue
-            assert shipped_dict[key] == legacy_dict[key], f"Mismatch on {key}"
+            # 3. Exact inventory denominator & field parity across baseline and shipped.
+            legacy_dict = legacy_inventory.to_dict()
+            shipped_dict = shipped_inventory.to_dict()
+            for key in shipped_dict:
+                if key == "installer_sha256":
+                    continue
+                assert shipped_dict[key] == legacy_dict[key], f"Mismatch on {key}"
 
-        # 4. Assert total CTE scans, coverage rescan elimination, and temp block reduction under pinned work_mem.
-        assert legacy_plan["transaction_source_total_scans"] > 2
-        assert legacy_plan["transaction_snapshot_source_total_scans"] > 2
-        assert legacy_plan["order_day_coverage_total_scans"] > 2
+            # 4. Assert total CTE scans, coverage rescan elimination, and temp block reduction under pinned work_mem.
+            assert legacy_plan["transaction_source_total_scans"] > 2
+            assert legacy_plan["transaction_snapshot_source_total_scans"] > 2
+            assert legacy_plan["order_day_coverage_total_scans"] > 2
 
-        assert shipped_plan["transaction_snapshot_source_total_scans"] == 0
-        assert "transaction_snapshot_source" not in shipped_plan["cte_scans"]
-        assert shipped_plan["transaction_source_total_scans"] > 0
-        assert all(
-            loop == 1 for loop in shipped_plan["cte_scans"]["transaction_source"]["loops"]
-        )
-        assert shipped_plan["transaction_source_total_scans"] <= 4
-        assert (
-            shipped_plan["transaction_source_total_scans"]
-            < legacy_plan["transaction_source_total_scans"]
-        )
-        assert shipped_plan["transaction_day_snapshots_total_scans"] > 0
-        assert all(
-            loop == 1
-            for loop in shipped_plan["cte_scans"]["transaction_day_snapshots"]["loops"]
-        )
-        assert shipped_plan["transaction_day_snapshots_total_scans"] <= 2
-        assert (
-            shipped_plan["transaction_day_snapshots_total_scans"]
-            < legacy_plan["transaction_snapshot_source_total_scans"]
-        )
-        assert shipped_plan["materialized_order_days_total_scans"] == 1
-        assert all(
-            loop == 1
-            for loop in shipped_plan["cte_scans"]["materialized_order_days"]["loops"]
-        )
-        assert (
-            shipped_plan["order_day_coverage_total_scans"]
-            < legacy_plan["order_day_coverage_total_scans"]
-        )
-        assert shipped_plan["temp_read_blocks"] < legacy_plan["temp_read_blocks"]
+            assert shipped_plan["transaction_snapshot_source_total_scans"] == 0
+            assert "transaction_snapshot_source" not in shipped_plan["cte_scans"]
+            assert shipped_plan["transaction_source_total_scans"] > 0
+            assert all(
+                loop == 1 for loop in shipped_plan["cte_scans"]["transaction_source"]["loops"]
+            )
+            assert shipped_plan["transaction_source_total_scans"] <= 4
+            assert (
+                shipped_plan["transaction_source_total_scans"]
+                < legacy_plan["transaction_source_total_scans"]
+            )
+            assert shipped_plan["transaction_day_snapshots_total_scans"] > 0
+            assert all(
+                loop == 1
+                for loop in shipped_plan["cte_scans"]["transaction_day_snapshots"]["loops"]
+            )
+            assert shipped_plan["transaction_day_snapshots_total_scans"] <= 2
+            assert (
+                shipped_plan["transaction_day_snapshots_total_scans"]
+                < legacy_plan["transaction_snapshot_source_total_scans"]
+            )
+            assert shipped_plan["materialized_order_days_total_scans"] == 1
+            assert all(
+                loop == 1
+                for loop in shipped_plan["cte_scans"]["materialized_order_days"]["loops"]
+            )
+            assert (
+                shipped_plan["order_day_coverage_total_scans"]
+                < legacy_plan["order_day_coverage_total_scans"]
+            )
+            assert shipped_plan["temp_read_blocks"] < legacy_plan["temp_read_blocks"]
 
-        record_property(
-            "sitescore_inventory_benchmark",
-            json.dumps(
-                {
-                    "settings": settings,
-                    "fixed_clock": fixed_clock.isoformat(),
-                    "dataset": dataset,
-                    "legacy": {
-                        "installer_sha256": legacy_sha,
-                        "total_inventory_ms": legacy_run["total_inventory_ms"],
-                        "phase_events": legacy_run["phase_events"],
-                        "inventory": legacy_dict,
-                        "plan": legacy_plan,
-                    },
-                    "shipped": {
-                        "installer_sha256": shipped_sha,
-                        "total_inventory_ms": shipped_run["total_inventory_ms"],
-                        "phase_events": shipped_run["phase_events"],
-                        "inventory": shipped_dict,
-                        "plan": shipped_plan,
-                    },
-                }
-            ),
-        )
+            record_property(
+                "sitescore_inventory_benchmark",
+                json.dumps(
+                    {
+                        "settings": settings,
+                        "fixed_clock": fixed_clock.isoformat(),
+                        "dataset": dataset,
+                        "legacy": {
+                            "installer_sha256": legacy_sha,
+                            "total_inventory_ms": legacy_run["total_inventory_ms"],
+                            "phase_events": legacy_run["phase_events"],
+                            "inventory": legacy_dict,
+                            "plan": legacy_plan,
+                            "explain": legacy_explained,
+                        },
+                        "shipped": {
+                            "installer_sha256": shipped_sha,
+                            "total_inventory_ms": shipped_run["total_inventory_ms"],
+                            "phase_events": shipped_run["phase_events"],
+                            "inventory": shipped_dict,
+                            "plan": shipped_plan,
+                            "explain": shipped_explained,
+                        },
+                    }
+                ),
+            )
 
 
 def test_candidate_site_view_reproduces_180s_baseline_timeout_and_candidate_completion(
@@ -6639,109 +6658,323 @@ def test_candidate_site_view_reproduces_180s_baseline_timeout_and_candidate_comp
             candidate_open_offset=95,
         )
 
-        # 1. Baseline (b0c38536) via official inventory must genuinely cancel in stats_sql at 180000ms.
-        legacy_in_place_sql = _legacy_candidate_site_view_oracle_sql(
-            "model_ready.candidate_site_view"
-        )
-        legacy_sha = hashlib.sha256(legacy_in_place_sql.encode("utf-8")).hexdigest()
-        connection.execute(legacy_in_place_sql)
-        connection.execute(
-            "UPDATE model_ready.view_contracts SET installer_sha256 = %s "
-            "WHERE relation_name = 'model_ready.candidate_site_view'",
-            (legacy_sha,),
-        )
-        assert _pin_pg16_benchmark_settings(connection) == settings
-        legacy_run = _run_instrumented_inventory(client, spec)
-        assert legacy_run["result"] is None
-        assert isinstance(legacy_run["error"], ModelReadyDataError)
-        legacy_message = str(legacy_run["error"])
-        assert "MODEL_READY_INVENTORY_TIMEOUT" in legacy_message
-        assert "ceiling 180000 ms" in legacy_message
-        assert "no counts are known" in legacy_message
-        assert legacy_run["inventory_timeout_ms"] == INVENTORY_STATEMENT_TIMEOUT_MS == 180_000
-        assert str(INVENTORY_STATEMENT_TIMEOUT_MS) in legacy_run["timeout_settings"]
-        assert [e["phase"] for e in legacy_run["phase_events"]] == [
-            "read_contract",
-            "stats_sql_error",
-        ]
-        assert legacy_run["phase_events"][0]["elapsed_ms"] < 5_000
-        assert legacy_run["phase_events"][1]["sqlstate"] == "57014"
-        assert legacy_run["phase_events"][1]["elapsed_ms"] >= 175_000
+        with _fixed_clock(connection) as fixed_clock:
+            # 1. Baseline (b0c38536) via official inventory must genuinely cancel in stats_sql at 180000ms.
+            legacy_sha = _install_legacy_candidate_site_view(client)
+            assert _pin_pg16_benchmark_settings(connection) == settings
+            legacy_run = _run_instrumented_inventory(client, spec)
+            assert legacy_run["result"] is None
+            assert isinstance(legacy_run["error"], ModelReadyDataError)
+            legacy_message = str(legacy_run["error"])
+            assert "MODEL_READY_INVENTORY_TIMEOUT" in legacy_message
+            assert "ceiling 180000 ms" in legacy_message
+            assert "no counts are known" in legacy_message
+            assert legacy_run["inventory_timeout_ms"] == INVENTORY_STATEMENT_TIMEOUT_MS == 180_000
+            assert str(INVENTORY_STATEMENT_TIMEOUT_MS) in legacy_run["timeout_settings"]
+            assert [e["phase"] for e in legacy_run["phase_events"]] == [
+                "read_contract",
+                "stats_sql_error",
+            ]
+            assert legacy_run["phase_events"][0]["elapsed_ms"] < 5_000
+            assert legacy_run["phase_events"][1]["sqlstate"] == "57014"
+            assert legacy_run["phase_events"][1]["elapsed_ms"] >= 175_000
 
-        legacy_sql, legacy_params = legacy_run["captured_stats"][0]
-        legacy_explained = client.query_one(
-            "EXPLAIN (FORMAT JSON) " + legacy_sql,
-            legacy_params,
-        )["QUERY PLAN"][0]
-        legacy_plan_shape = _summarize_explain_plan(legacy_explained)
-        assert "transaction_snapshot_source" in legacy_plan_shape["cte_scans"]
-        assert "authoritative_order_days" in legacy_plan_shape["cte_scans"]
+            legacy_sql, legacy_params = legacy_run["captured_stats"][0]
+            legacy_explained = client.query_one(
+                "EXPLAIN (FORMAT JSON) " + legacy_sql,
+                legacy_params,
+            )["QUERY PLAN"][0]
+            legacy_plan_shape = _summarize_explain_plan(legacy_explained)
+            assert "transaction_snapshot_source" in legacy_plan_shape["cte_scans"]
+            assert "authoritative_order_days" in legacy_plan_shape["cte_scans"]
 
-        # 2. Shipped candidate on the exact same DB, data, and settings completes well under 180000ms.
-        ModelReadyViewInstaller(client).install()
-        assert _pin_pg16_benchmark_settings(connection) == settings
-        shipped_run = _run_instrumented_inventory(client, spec)
-        assert shipped_run["error"] is None
-        shipped_inventory = shipped_run["result"]
-        assert shipped_inventory is not None
-        assert shipped_inventory.installer_sha256 == shipped_sha
-        assert shipped_inventory.ready is True
-        assert shipped_inventory.total_row_count == num_tenants * stores_per_tenant
-        assert shipped_inventory.eligible_row_count > 0
-        assert shipped_inventory.labeled_row_count == shipped_inventory.eligible_row_count
-        assert shipped_inventory.tenant_count == num_tenants
-        assert shipped_run["total_inventory_ms"] < INVENTORY_STATEMENT_TIMEOUT_MS
-        assert [e["phase"] for e in shipped_run["phase_events"]] == [
-            "read_contract",
-            "stats_sql",
-            "read_contract",
-        ]
-        assert str(INVENTORY_STATEMENT_TIMEOUT_MS) in shipped_run["timeout_settings"]
+            # 2. Shipped candidate on the exact same DB, data, and settings completes well under 180000ms.
+            ModelReadyViewInstaller(client).install()
+            assert _pin_pg16_benchmark_settings(connection) == settings
+            shipped_run = _run_instrumented_inventory(client, spec)
+            assert shipped_run["error"] is None
+            shipped_inventory = shipped_run["result"]
+            assert shipped_inventory is not None
+            assert shipped_inventory.installer_sha256 == shipped_sha
+            assert shipped_inventory.ready is True
+            assert shipped_inventory.total_row_count == num_tenants * stores_per_tenant
+            assert shipped_inventory.eligible_row_count > 0
+            assert shipped_inventory.labeled_row_count == shipped_inventory.eligible_row_count
+            assert shipped_inventory.tenant_count == num_tenants
+            assert shipped_run["total_inventory_ms"] < INVENTORY_STATEMENT_TIMEOUT_MS
+            assert [e["phase"] for e in shipped_run["phase_events"]] == [
+                "read_contract",
+                "stats_sql",
+                "read_contract",
+            ]
+            assert str(INVENTORY_STATEMENT_TIMEOUT_MS) in shipped_run["timeout_settings"]
 
-        shipped_release_run = _run_instrumented_inventory(client, spec, via_release=True)
-        assert shipped_release_run["error"] is None
-        for key, value in shipped_inventory.to_dict().items():
-            assert shipped_release_run["result"][key] == value
+            shipped_release_run = _run_instrumented_inventory(client, spec, via_release=True)
+            assert shipped_release_run["error"] is None
+            for key, value in shipped_inventory.to_dict().items():
+                assert shipped_release_run["result"][key] == value
 
-        shipped_sql, shipped_params = shipped_run["captured_stats"][0]
-        shipped_explained = client.query_one(
-            "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + shipped_sql,
-            shipped_params,
-        )["QUERY PLAN"][0]
-        shipped_plan = _summarize_explain_plan(shipped_explained)
-        assert shipped_plan["transaction_snapshot_source_total_scans"] == 0
-        assert all(
-            loop == 1 for loop in shipped_plan["cte_scans"]["transaction_source"]["loops"]
+            shipped_sql, shipped_params = shipped_run["captured_stats"][0]
+            shipped_explained = client.query_one(
+                "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + shipped_sql,
+                shipped_params,
+            )["QUERY PLAN"][0]
+            shipped_plan = _summarize_explain_plan(shipped_explained)
+            assert shipped_plan["transaction_snapshot_source_total_scans"] == 0
+            assert all(
+                loop == 1 for loop in shipped_plan["cte_scans"]["transaction_source"]["loops"]
+            )
+            assert all(
+                loop == 1
+                for loop in shipped_plan["cte_scans"]["transaction_day_snapshots"]["loops"]
+            )
+            assert shipped_plan["materialized_order_days_total_scans"] == 1
+
+            record_property(
+                "sitescore_inventory_180s_reproduction",
+                json.dumps(
+                    {
+                        "settings": settings,
+                        "fixed_clock": fixed_clock.isoformat(),
+                        "dataset": dataset,
+                        "legacy_timeout": {
+                            "installer_sha256": legacy_sha,
+                            "total_inventory_ms": legacy_run["total_inventory_ms"],
+                            "phase_events": legacy_run["phase_events"],
+                            "error_message": legacy_message,
+                            "plan_shape": legacy_plan_shape,
+                            "explain": legacy_explained,
+                        },
+                        "shipped": {
+                            "installer_sha256": shipped_sha,
+                            "total_inventory_ms": shipped_run["total_inventory_ms"],
+                            "phase_events": shipped_run["phase_events"],
+                            "inventory": shipped_inventory.to_dict(),
+                            "plan": shipped_plan,
+                            "explain": shipped_explained,
+                        },
+                    }
+                ),
+            )
+
+
+# Each opening puts a DST change inside a window: an exact bound then falls an
+# hour (Lord Howe: half an hour) before or after UTC midnight.
+DST_CASES = (
+    ("UTC", date(2025, 3, 10)),
+    ("America/New_York", date(2025, 1, 10)),
+    ("America/New_York", date(2025, 3, 10)),
+    ("America/New_York", date(2025, 8, 15)),
+    ("America/New_York", date(2025, 11, 5)),
+    ("Australia/Lord_Howe", date(2025, 4, 7)),
+    ("Australia/Lord_Howe", date(2025, 10, 6)),
+)
+
+
+def _session_windows(opened_on: date, zone: ZoneInfo) -> dict[str, datetime]:
+    """Window instants as PostgreSQL resolves timestamptz +/- days in ``zone``."""
+    cutoff = _at(opened_on, 0).astimezone(zone)
+
+    def shift(days: int) -> datetime:
+        # Aware arithmetic keeps the wall clock, exactly like timestamptz + days.
+        return (cutoff + timedelta(days=days)).astimezone(UTC)
+
+    return {
+        "prior_start": shift(-91),
+        "prior_end": shift(-1),
+        "label_start": shift(0),
+        "label_end": shift(90),
+    }
+
+
+def _seed_dst_boundary_history(
+    connection, zone: ZoneInfo, opened_on: date
+) -> dict[UUID, dict[str, Any]]:
+    """Surround every window bound with events; return the exact expected target rows."""
+    daily_runs: dict[date, UUID] = {}
+    for offset in range(-93, 93):
+        day = opened_on + timedelta(days=offset)
+        daily_runs[day] = _insert_run(
+            connection,
+            name=f"orders:{day.isoformat()}",
+            source_kind="orders",
+            partition_key=day.isoformat(),
+            finished_at=_at(day + timedelta(days=1), 1),
         )
-        assert all(
-            loop == 1
-            for loop in shipped_plan["cte_scans"]["transaction_day_snapshots"]["loops"]
-        )
-        assert shipped_plan["materialized_order_days_total_scans"] == 1
 
-        record_property(
-            "sitescore_inventory_180s_reproduction",
-            json.dumps(
-                {
-                    "settings": settings,
-                    "dataset": dataset,
-                    "legacy_timeout": {
-                        "installer_sha256": legacy_sha,
-                        "total_inventory_ms": legacy_run["total_inventory_ms"],
-                        "phase_events": legacy_run["phase_events"],
-                        "error_message": legacy_message,
-                        "plan_shape": legacy_plan_shape,
-                    },
-                    "shipped": {
-                        "installer_sha256": shipped_sha,
-                        "total_inventory_ms": shipped_run["total_inventory_ms"],
-                        "phase_events": shipped_run["phase_events"],
-                        "inventory": shipped_inventory.to_dict(),
-                        "plan": shipped_plan,
-                    },
-                }
-            ),
+    utc_days = {"prior_start": -91, "prior_end": -1, "label_start": 0, "label_end": 90}
+    expected: dict[UUID, dict[str, Any]] = {}
+    amount = 0
+    for tenant in ("dst-a", "dst-b"):
+        # Both tenants use the same cell, so a leak changes counts and lineage.
+        windows = _session_windows(opened_on, zone)
+        target = f"target-{opened_on}"
+        tenant_id, target_id, _ = _insert_store(
+            connection, tenant=tenant, store=target, opened_on=opened_on, h3_index=H3_INDEX
         )
+        row = expected[target_id] = {
+            "tenant_id": str(tenant_id),
+            "prior_90d_cell_net_revenue": 0.0,
+            "prior_90d_cell_transaction_count": 0,
+            "prior_90d_cell_store_count": 0,
+            "realized_90d_net_revenue": 0.0,
+            "label_transaction_count": 0,
+            "source_snapshot_ids": {
+                str(_id(f"snapshot:{tenant}:{target}:core.stores")),
+                str(_id(f"geography:{tenant}:{target}:initial")),
+            },
+        }
+        for bound, instant in windows.items():
+            kind = bound.split("_")[0]
+            utc_midnight = _at(opened_on + timedelta(days=utc_days[bound]), 0)
+            tick, half_hour = timedelta(microseconds=1), timedelta(minutes=30)
+            # "straddle" repeats one snapshot on both sides of the bound, so
+            # a deduplicated day group is cut by the window.
+            probes = {
+                "before": (instant - tick,),
+                "equal": (instant,),
+                "after": (instant + tick,),
+                "utc-before": (utc_midnight - half_hour,),
+                "utc-after": (utc_midnight + half_hour,),
+                "straddle": (instant - half_hour, instant + half_hour),
+            }
+            for probe, events in probes.items():
+                label = f"{opened_on}:{bound}:{probe}"
+                store, store_id = target, target_id
+                if kind == "prior":
+                    # One store per probe: its own lineage must follow too.
+                    store = f"peer-{label}"
+                    _, store_id, _ = _insert_store(
+                        connection,
+                        tenant=tenant,
+                        store=store,
+                        opened_on=None,
+                        h3_index=H3_INDEX,
+                    )
+                counted = False
+                for number, event_time in enumerate(events):
+                    amount += 1
+                    name = f"{tenant}:{label}:{number}"
+                    transaction_id = _insert_transaction(
+                        connection,
+                        tenant_id=tenant_id,
+                        store_id=store_id,
+                        name=name,
+                        event_time=event_time,
+                        amount=amount,
+                        daily_runs=daily_runs,
+                    )
+                    shared = f"{tenant}:{label}:shared"
+                    _insert_lineage(
+                        connection,
+                        name=shared,
+                        run_id=daily_runs[event_time.date()],
+                        tenant_id=tenant_id,
+                        table="core.transactions",
+                        entity_id=transaction_id,
+                        projected_at=event_time + timedelta(hours=3),
+                    )
+                    if not windows[f"{kind}_start"] <= event_time < windows[f"{kind}_end"]:
+                        continue
+                    counted = True
+                    revenue, count = (
+                        ("prior_90d_cell_net_revenue", "prior_90d_cell_transaction_count")
+                        if kind == "prior"
+                        else ("realized_90d_net_revenue", "label_transaction_count")
+                    )
+                    row[revenue] += amount
+                    row[count] += 1
+                    row["source_snapshot_ids"] |= {
+                        str(_id(f"snapshot:{name}")),
+                        str(_id(f"snapshot:{shared}")),
+                        str(_id(f"geography:{tenant}:{store}:initial")),
+                        str(_id(f"snapshot:{tenant}:{store}:core.stores")),
+                    }
+                if kind == "prior" and counted:
+                    row["prior_90d_cell_store_count"] += 1
+    connection.execute("ANALYZE")
+    return expected
+
+
+@pytest.mark.parametrize(("zone_name", "opened_on"), DST_CASES)
+def test_candidate_site_view_windows_share_exact_instants_across_dst(
+    intake_blank_db, zone_name, opened_on, record_property
+) -> None:
+    """Measures and snapshots use the same instants when a window crosses DST."""
+    from shared.infrastructure.persistence.postgresql import PostgresEngine
+
+    spec = MODEL_SPECS["sitescore"]
+    zone = ZoneInfo(zone_name)
+    if zone_name == "America/New_York":
+        assert _session_windows(date(2025, 3, 10), zone)["prior_end"] == _at(date(2025, 3, 9), 1)
+        assert _session_windows(date(2025, 8, 15), zone)["label_end"] == _at(date(2025, 11, 13), 1)
+
+    with intake_blank_db.connect() as connection:
+        # The deployed session zone comes from the database, not from inventory.
+        connection.execute(f"ALTER DATABASE \"{intake_blank_db.dbname}\" SET timezone = '{zone_name}'")
+        _install_minimal_authoritative_schema(connection)
+        _install_sitescore_indexes(connection)
+        expected = _seed_dst_boundary_history(connection, zone, opened_on)
+
+    engine = PostgresEngine(
+        intake_blank_db.url(),
+        min_pool_size=1,
+        max_pool_size=1,
+        bootstrap=False,
+        validate_schema=False,
+    )
+    try:
+        assert engine.query_one("SELECT current_setting('timezone') AS zone") == {"zone": zone_name}
+        ModelReadyViewInstaller(engine).install()
+        observed: dict[str, tuple[list[dict[str, Any]], dict[str, Any]]] = {}
+        release = BoundedModelTrainingRelease(
+            source=PostgresModelReadySource(engine),
+            service=None,  # type: ignore[arg-type]
+            artifact_store=None,  # type: ignore[arg-type]
+            git_sha="test",
+            actor="test",
+        )
+        # One root transaction keeps CURRENT_TIMESTAMP identical for both versions.
+        with engine.transaction():
+            clock = engine.query_one("SELECT CURRENT_TIMESTAMP AS clock")
+            for version in ("shipped", "legacy"):
+                if version == "legacy":
+                    _install_legacy_candidate_site_view(engine)
+                observed[version] = (
+                    engine.query("SELECT * FROM model_ready.candidate_site_view ORDER BY entity_id"),
+                    release.inventory(spec),
+                )
+            assert engine.query_one("SELECT CURRENT_TIMESTAMP AS clock") == clock
+    finally:
+        engine.close()
+
+    shipped_rows, shipped_inventory = observed["shipped"]
+    legacy_rows, legacy_inventory = observed["legacy"]
+    targets = {row["store_id"]: row for row in shipped_rows if row["opened_on"] is not None}
+    # PostgresEngine returns UUIDs as text and arrays as JSON.
+    assert targets.keys() == {str(store_id) for store_id in expected}
+    for store_id, want in expected.items():
+        got = targets[str(store_id)]
+        assert got["is_training_eligible"] is True, got["exclusion_reason"]
+        snapshot_ids = json.loads(got["source_snapshot_ids"])
+        assert len(snapshot_ids) == len(set(snapshot_ids))
+        measured = {**{key: got[key] for key in want}, "source_snapshot_ids": set(snapshot_ids)}
+        assert measured == want
+    assert shipped_rows == legacy_rows
+
+    assert shipped_inventory.pop("installer_sha256") != legacy_inventory.pop("installer_sha256")
+    assert shipped_inventory == legacy_inventory
+    assert shipped_inventory["eligible_row_count"] == len(expected)
+    assert shipped_inventory["source_snapshot_count"] == len(
+        set().union(*(want["source_snapshot_ids"] for want in expected.values()))
+    )
+    record_property(
+        "sitescore_dst_inventory",
+        json.dumps(
+            {"timezone": zone_name, "opened_on": opened_on, "fixed_clock": clock["clock"], "inventory": shipped_inventory},
+            default=str,
+        ),
+    )
 
 
 def test_candidate_site_view_empty_sets_match_legacy_oracle(intake_blank_db) -> None:
@@ -6845,3 +7078,13 @@ def test_candidate_site_view_inventory_timeout_fails_closed_without_zeroing_coun
             ]
             assert run["phase_events"][1]["sqlstate"] == "57014"
             assert run["timeout_settings"] == ["25"]
+
+        # A stricter caller limit wins over the 180000 ms ceiling and still refuses.
+        connection.execute("SET statement_timeout = '40ms'")
+        run = _run_instrumented_inventory(client, spec, via_release=True)
+        assert run["result"] is None
+        assert isinstance(run["error"], ModelReadyDataError)
+        assert "no counts are known" in str(run["error"])
+        assert run["phase_events"][-1]["phase"] == "stats_sql_error"
+        assert run["phase_events"][-1]["sqlstate"] == "57014"
+        assert run["timeout_settings"] == ["40"]
