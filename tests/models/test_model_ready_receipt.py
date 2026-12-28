@@ -18,14 +18,13 @@ from datetime import UTC, datetime, timedelta
 _PRE_IMPORT_MLFLOW_DISABLE_TELEMETRY = os.environ.get("MLFLOW_DISABLE_TELEMETRY")
 _PRE_IMPORT_DO_NOT_TRACK = os.environ.get("DO_NOT_TRACK")
 _MLFLOW_PRELOADED_BEFORE_MODULE = "mlflow" in sys.modules
-os.environ["MLFLOW_DISABLE_TELEMETRY"] = "true"
-os.environ["DO_NOT_TRACK"] = "true"
+from tests.conftest import disable_mlflow_telemetry_for_tests
+
+disable_mlflow_telemetry_for_tests()
 
 import pytest
-from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from apps.api.app.routes.listings import create_assisted_intake_router
 from apps.api.app.routes.sitescore import create_sitescore_router
 from apps.api.oday_api.security.dependencies import operator_permission_decision
 from delivery_toolchain.e2e.live_business_journeys import (
@@ -74,7 +73,6 @@ from modules.opsboard.audit.application.sitescore_evidence import SiteScoreEvide
 from product_ops.modeling.model_ready_receipt import build_receipt, write_receipt
 from product_ops.modeling.release import BoundedModelTrainingRelease
 from product_ops.modeling.storage import ModelReadyInventory
-from shared.api.versioning import mount_versioned
 from shared.auth import (
     Action,
     DataClassification,
@@ -547,8 +545,6 @@ def _local_learninghub_factory(tmp_path, monkeypatch, request):
     monkeypatch.setattr(socket.socket, "connect", network_guard("connect"))
     monkeypatch.setattr(socket.socket, "connect_ex", network_guard("connect_ex"))
     monkeypatch.setattr(requests.sessions.Session, "request", network_guard("http"))
-    monkeypatch.setenv("MLFLOW_DISABLE_TELEMETRY", "true")
-    monkeypatch.setenv("DO_NOT_TRACK", "true")
     monkeypatch.setenv("MLFLOW_TRACKING_URI", "https://tracking.sentinel.invalid")
     monkeypatch.setenv("MLFLOW_REGISTRY_URI", "https://registry.sentinel.invalid")
 
@@ -806,6 +802,13 @@ def test_complete_simulated_release_evidence_leaves_sitescore_disabled(
         assert backtest.calibration_summary["data_origin"] == "SIMULATED"
 
     assert SITESCORE.production_release_enabled is False
+    mlflow_client = service.registry.client
+    before_repo_aliases = {alias: repository.get_alias(name, alias) for alias in ModelAlias}
+    before_mlflow_aliases = dict(mlflow_client.get_registered_model(name).aliases)
+    assert all(val is None for val in before_repo_aliases.values())
+    assert before_mlflow_aliases == {}
+    for alias in ModelAlias:
+        assert service.registry._get_remote_alias(name, alias) is None
     before_artifacts = copy.deepcopy(transport.objects)
     before_cards = [repository.get_model_card(name, v) for v in ("sim-1", "sim-2")]
     for version in ("sim-1", "sim-2"):
@@ -827,8 +830,12 @@ def test_complete_simulated_release_evidence_leaves_sitescore_disabled(
                     spec=SITESCORE, version=version, approval_payload=approval,
                     rollback_target="sim-1" if version == "sim-2" else None,
                 )
-    for alias in (ModelAlias.SHADOW, ModelAlias.CANARY, ModelAlias.PRODUCTION, ModelAlias.PREVIOUS_PRODUCTION):
-        assert repository.get_alias(name, alias) is None
+    after_repo_aliases = {alias: repository.get_alias(name, alias) for alias in ModelAlias}
+    after_mlflow_aliases = dict(mlflow_client.get_registered_model(name).aliases)
+    assert after_repo_aliases == before_repo_aliases
+    assert after_mlflow_aliases == before_mlflow_aliases == {}
+    for alias in ModelAlias:
+        assert service.registry._get_remote_alias(name, alias) is None
     assert [repository.get_model_card(name, v) for v in ("sim-1", "sim-2")] == before_cards
     assert transport.objects == before_artifacts
 
@@ -2510,58 +2517,66 @@ def test_governance_step9_canonical_pending_projection_and_primary_rbac(tmp_path
 
 
 def test_assisted_intake_promotion_and_job_receipt_mounted_paths_have_no_listings_prefix() -> None:
-    app = FastAPI()
-    mount_versioned(app, create_assisted_intake_router(), exact_responses=True)
-    # FastAPI 0.138 wraps included routers in _IncludedRouter, so inspect the
-    # generated OpenAPI schema (the exact versioned /api/v1 contract surface).
-    paths = app.openapi()["paths"]
-    mounted = {
-        (method.upper(), path)
-        for path, item in paths.items()
-        for method in item
-        if method.lower() in {"get", "post", "put", "patch", "delete"}
-    }
-    expected = {
-        ("POST", "/api/v1/intakes/{intake_id}/promotion-requests"),
-        ("GET", "/api/v1/intakes/{intake_id}/promotion-decision"),
-        ("GET", "/api/v1/promotion-decisions/{promotion_decision_id}"),
-        ("POST", "/api/v1/promotion-decisions/{promotion_decision_id}/actions/review"),
-        ("GET", "/api/v1/jobs/{job_id}/receipt"),
-    }
-    wrong = {
-        (method, path.replace("/api/v1/", "/api/v1/listings/", 1))
-        for method, path in expected
-    }
-    assert expected <= mounted
-    assert wrong.isdisjoint(mounted)
+    from apps.api.oday_api.main import create_app
+    from apps.api.oday_api.security.dependencies import reset_bound_persistence
+    from tests.intake_workflow_fixture import SyntheticIntakeWorkflowPolicy
 
-    sample_id = "00000000-0000-4000-8000-000000000001"
-    with TestClient(app) as client:
-        assert (
-            client.post(f"/api/v1/listings/intakes/{sample_id}/promotion-requests").status_code
-            == 404
-        )
-        assert (
-            client.get(f"/api/v1/listings/intakes/{sample_id}/promotion-decision").status_code
-            == 404
-        )
-        assert (
-            client.get(f"/api/v1/listings/promotion-decisions/{sample_id}").status_code
-            == 404
-        )
-        assert (
-            client.post(
-                f"/api/v1/listings/promotion-decisions/{sample_id}/actions/review"
-            ).status_code
-            == 404
-        )
-        assert client.get(f"/api/v1/listings/jobs/{sample_id}/receipt").status_code == 404
+    try:
+        app = create_app(assisted_intake_workflow_policy=SyntheticIntakeWorkflowPolicy())
+        # FastAPI 0.138 wraps included routers in _IncludedRouter, so inspect the
+        # generated OpenAPI schema (the exact versioned /api/v1 contract surface).
+        paths = app.openapi()["paths"]
+        mounted = {
+            (method.upper(), path)
+            for path, item in paths.items()
+            for method in item
+            if method.lower() in {"get", "post", "put", "patch", "delete"}
+        }
+        expected = {
+            ("POST", "/api/v1/intakes/{intake_id}/promotion-requests"),
+            ("GET", "/api/v1/intakes/{intake_id}/promotion-decision"),
+            ("GET", "/api/v1/promotion-decisions/{promotion_decision_id}"),
+            ("POST", "/api/v1/promotion-decisions/{promotion_decision_id}/actions/review"),
+            ("GET", "/api/v1/jobs/{job_id}/receipt"),
+        }
+        wrong = {
+            (method, path.replace("/api/v1/", "/api/v1/listings/", 1))
+            for method, path in expected
+        }
+        assert expected <= mounted
+        assert wrong.isdisjoint(mounted)
+
+        sample_id = "00000000-0000-4000-8000-000000000001"
+        with TestClient(app) as client:
+            assert (
+                client.post(f"/api/v1/listings/intakes/{sample_id}/promotion-requests").status_code
+                == 404
+            )
+            assert (
+                client.get(f"/api/v1/listings/intakes/{sample_id}/promotion-decision").status_code
+                == 404
+            )
+            assert (
+                client.get(f"/api/v1/listings/promotion-decisions/{sample_id}").status_code
+                == 404
+            )
+            assert (
+                client.post(
+                    f"/api/v1/listings/promotion-decisions/{sample_id}/actions/review"
+                ).status_code
+                == 404
+            )
+            assert client.get(f"/api/v1/listings/jobs/{sample_id}/receipt").status_code == 404
+    finally:
+        reset_bound_persistence()
 
 
 def test_mlflow_first_import_telemetry_isolation_in_clean_non_ci_subprocess(tmp_path) -> None:
+    import xml.etree.ElementTree as ET
+
     repo_root = str(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-    def clean_env(name: str, *, set_flags: bool) -> tuple[dict[str, str], object, object]:
+    def clean_env(name: str, *, set_flags: bool) -> tuple[dict[str, str], object, object, object]:
         case_root = tmp_path / name
         home = case_root / "home"
         xdg = case_root / "xdg"
@@ -2578,8 +2593,83 @@ def test_mlflow_first_import_telemetry_isolation_in_clean_non_ci_subprocess(tmp_
         if set_flags:
             env["MLFLOW_DISABLE_TELEMETRY"] = "true"
             env["DO_NOT_TRACK"] = "true"
-        return env, home, xdg
+        return env, case_root, home, xdg
 
+    # Subcase A: normal pytest declared selection in clean non-CI env WITHOUT
+    # outer telemetry flags exercises tests/conftest.py startup + real SQLite
+    # train/register.
+    env_a, root_a, home_a, xdg_a = clean_env("normal-pytest-no-outer-flags", set_flags=False)
+    junit_a = root_a / "junit.xml"
+    proc_a = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            f"--basetemp={root_a / 'basetemp'}",
+            f"--junitxml={junit_a}",
+            "tests/models/test_model_ready_receipt.py",
+            "tests/models/test_model_ready_geo_contracts.py",
+            "-k",
+            "test_complete_simulated_release_evidence_leaves_sitescore_disabled",
+        ],
+        cwd=repo_root,
+        env=env_a,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert proc_a.returncode == 0, f"{proc_a.stdout}\n{proc_a.stderr}"
+    tree_a = ET.parse(junit_a).getroot()
+    cases_a = list(tree_a.iter("testcase"))
+    assert len(cases_a) == 1
+    case_a = cases_a[0]
+    assert list(case_a.iter("failure")) == []
+    assert list(case_a.iter("error")) == []
+    assert list(case_a.iter("skipped")) == []
+    props_a = {p.attrib["name"]: p.attrib["value"] for p in case_a.iter("property")}
+    assert props_a["mlflow_preloaded_before_module"] == "false"
+    assert props_a["pre_import_mlflow_disable_telemetry"] == "true"
+    assert props_a["pre_import_do_not_track"] == "true"
+    assert props_a["mlflow_telemetry_disabled"] == "true"
+    assert props_a["mlflow_telemetry_client_is_none"] == "true"
+    assert props_a["offline_network_attempts"] == "0"
+    assert props_a["offline_service_count"] == "1"
+    assert list(home_a.rglob("*")) == []
+    assert list(xdg_a.rglob("*")) == []
+
+    # Subcase B: normal pytest -p plugin collection WITHOUT outer telemetry flags.
+    env_b, root_b, home_b, xdg_b = clean_env("pytest-plugin-collect-no-flags", set_flags=False)
+    proc_b = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "--collect-only",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            f"--basetemp={root_b / 'basetemp'}",
+            "-p",
+            "tests.models.test_model_ready_receipt",
+            "tests/integration/test_model_training_release.py",
+            "-k",
+            "sitescore",
+        ],
+        cwd=repo_root,
+        env=env_b,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert proc_b.returncode == 0, f"{proc_b.stdout}\n{proc_b.stderr}"
+    assert list(home_b.rglob("*")) == []
+    assert list(xdg_b.rglob("*")) == []
+
+    # Subcase C1: direct module import without outer flags; shared helper in
+    # tests.conftest isolates first MLflow import.
     probe_module = (
         "import json, sys; sys.path.insert(0, sys.argv[1]); "
         "import tests.models.test_model_ready_receipt as m; "
@@ -2594,43 +2684,18 @@ def test_mlflow_first_import_telemetry_isolation_in_clean_non_ci_subprocess(tmp_
         "'cache_none': iid._INSTALLATION_ID_CACHE is None"
         "}))"
     )
-
-    # Subcase A: outer env sets both flags before Python starts.
-    env_a, home_a, xdg_a = clean_env("outer-flags", set_flags=True)
-    proc_a = subprocess.run(
+    env_c1, _root_c1, home_c1, xdg_c1 = clean_env("direct-import-no-flags", set_flags=False)
+    proc_c1 = subprocess.run(
         [sys.executable, "-c", probe_module, repo_root],
         cwd=repo_root,
-        env=env_a,
+        env=env_c1,
         text=True,
         capture_output=True,
         check=False,
     )
-    assert proc_a.returncode == 0, proc_a.stderr
-    data_a = json.loads(proc_a.stdout.strip().splitlines()[-1])
-    assert data_a == {
-        "pre_disable": "true",
-        "pre_dnt": "true",
-        "preloaded": False,
-        "disabled": True,
-        "client_none": True,
-        "cache_none": True,
-    }
-    assert list(home_a.rglob("*")) == []
-    assert list(xdg_a.rglob("*")) == []
-
-    # Subcase B: outer env omits both flags; module-top guard isolates first import.
-    env_b, home_b, xdg_b = clean_env("module-guard", set_flags=False)
-    proc_b = subprocess.run(
-        [sys.executable, "-c", probe_module, repo_root],
-        cwd=repo_root,
-        env=env_b,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    assert proc_b.returncode == 0, proc_b.stderr
-    data_b = json.loads(proc_b.stdout.strip().splitlines()[-1])
-    assert data_b == {
+    assert proc_c1.returncode == 0, proc_c1.stderr
+    data_c1 = json.loads(proc_c1.stdout.strip().splitlines()[-1])
+    assert data_c1 == {
         "pre_disable": None,
         "pre_dnt": None,
         "preloaded": False,
@@ -2638,11 +2703,11 @@ def test_mlflow_first_import_telemetry_isolation_in_clean_non_ci_subprocess(tmp_
         "client_none": True,
         "cache_none": True,
     }
-    assert list(home_b.rglob("*")) == []
-    assert list(xdg_b.rglob("*")) == []
+    assert list(home_c1.rglob("*")) == []
+    assert list(xdg_c1.rglob("*")) == []
 
-    # Subcase C: verification_evidence.run_verification_command inherits parent flags.
-    env_c, home_c, xdg_c = clean_env("verification-runner", set_flags=True)
+    # Subcase C2: verification_evidence.run_verification_command inherits parent flags.
+    env_c2, _root_c2, home_c2, xdg_c2 = clean_env("verification-runner", set_flags=True)
     runner_code = (
         "import json, os, shlex, sys; "
         "sys.path.insert(0, os.path.join(sys.argv[1], '.orchestrator')); "
@@ -2658,24 +2723,24 @@ def test_mlflow_first_import_telemetry_isolation_in_clean_non_ci_subprocess(tmp_
         "res = ve.run_verification_command(cmd, cwd=sys.argv[1], output_tail_chars=4000); "
         "print(json.dumps({'exit_code': res['exit_code'], 'tail': res['output_tail']}))"
     )
-    proc_c = subprocess.run(
+    proc_c2 = subprocess.run(
         [sys.executable, "-c", runner_code, repo_root],
         cwd=repo_root,
-        env=env_c,
+        env=env_c2,
         text=True,
         capture_output=True,
         check=False,
     )
-    assert proc_c.returncode == 0, proc_c.stderr
-    outer_c = json.loads(proc_c.stdout.strip().splitlines()[-1])
-    assert outer_c["exit_code"] == 0, outer_c
-    data_c = json.loads(outer_c["tail"].strip().splitlines()[-1])
-    assert data_c == {
+    assert proc_c2.returncode == 0, proc_c2.stderr
+    outer_c2 = json.loads(proc_c2.stdout.strip().splitlines()[-1])
+    assert outer_c2["exit_code"] == 0, outer_c2
+    data_c2 = json.loads(outer_c2["tail"].strip().splitlines()[-1])
+    assert data_c2 == {
         "disable": "true",
         "dnt": "true",
         "disabled": True,
         "client_none": True,
         "cache_none": True,
     }
-    assert list(home_c.rglob("*")) == []
-    assert list(xdg_c.rglob("*")) == []
+    assert list(home_c2.rglob("*")) == []
+    assert list(xdg_c2.rglob("*")) == []

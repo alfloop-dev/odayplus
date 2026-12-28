@@ -24,9 +24,22 @@ import os
 import uuid
 from dataclasses import dataclass, field
 
-import pytest
 
-from shared.infrastructure.persistence import assisted_listing_intake as intake_migration
+def disable_mlflow_telemetry_for_tests() -> None:
+    """Disable MLflow telemetry before any test code imports mlflow.
+
+    During pytest collection PYTEST_CURRENT_TEST is not yet set, so an eager
+    first import of mlflow in a non-CI environment would otherwise initialize
+    its telemetry client and write ``mlflow/telemetry.json`` under
+    XDG_CONFIG_HOME/HOME.
+    """
+    os.environ.setdefault("MLFLOW_DISABLE_TELEMETRY", "true")
+    os.environ.setdefault("DO_NOT_TRACK", "true")
+
+
+disable_mlflow_telemetry_for_tests()
+
+import pytest
 
 _ENV_DSN = "INTAKE_TEST_DATABASE_URL"
 
@@ -283,11 +296,19 @@ class IntakeDatabase:
         return f"{scheme}://{credentials}@{netloc}/{self.dbname}"
 
     def apply_migration(self) -> None:
+        from shared.infrastructure.persistence import (
+            assisted_listing_intake as intake_migration,
+        )
+
         with self.connect(autocommit=True) as conn:
             for _name, sql in intake_migration.upgrade_statements():
                 conn.execute(sql)
 
     def apply_downgrade(self) -> None:
+        from shared.infrastructure.persistence import (
+            assisted_listing_intake as intake_migration,
+        )
+
         with self.connect(autocommit=True) as conn:
             conn.execute(intake_migration.downgrade_sql())
 
