@@ -459,6 +459,8 @@ uv run --frozen pytest -q tests/integration/test_model_training_release.py -k si
 | release wiring／首版回退 | 步驟 5／§5 交既有 release owner：FULL／CANARY 的 high_risk.model.publish、同引擎 durable owner／queue 尚未接入 CLI；不能在 #2204 解除後試跑（可能先寫核准產物／模型卡）。首版回退仍是獨立缺件 |
 | 最新已存部署 | §2 已核對 run 52133940710／d00527660d7a 的計數與 smoke；決策 0／0 不是標記，七月 v1 仍不是現值 |
 
+**中間驗證（非送審 head）**：anchor `a817a6fdb7378326e5e662477e6063dd5ed37c95` 的六例 focused 選取收據 `b50cbfbbbd8f23d9`，exit 1／26.839 秒（5 passed、1 failed、0 skipped）。唯一失敗是本輪誤將 registry 例外斷言為非 `ModelReadyReceiptError`；實作 `_governed_disabled_binding` 自己也拋該型別。已改為先確認 v1 load 成功，再只包 compose 並驗精確型別／訊息，依呼叫階段區分而非憑類別猜測。其他五例含兩租戶 EXECUTE、安裝摘要、v1 版本及內容反例已通過；不將中間結果當最終全驗。
+
 **本輪驗證與送審**：最後 task commit 後按 §8 四條原選取，另執行相關 PostgreSQL inventory／固定快照回歸（`tests/integration/test_model_ready_materialization.py -k 'inventory or fixed_snapshot or contract_reread or reinstalled_view'`），沿原 `verification_evidence` policy 留 exact SHA／命令／退出碼／耗時與實跑／略過數。PG 僅用既有 `intake_blank_db` 的本機 ephemeral PG16，明確移除 `INTAKE_TEST_DATABASE_URL`，不使用 live credentials 或連現行環境；缺依賴便如實 skipped，不搜尋主機或改採實庫。原四條測試只用合成／SQLite fixture。新 SHA 的收據、CI 與 Codex 獨審未齊前不宣稱已核准；沿 `task_finalize.sh` 正常推送 PR #2192 並原子送審，不 force push。
 
 本輪沒有啟用 SiteScore、模型放行、資料採集、簽核、兩租戶業務寫入或執行 governance runner。真實證據及原有未接回項目仍交母卡／Supervisor；**SiteScore 維持停用，governance 未完成**。

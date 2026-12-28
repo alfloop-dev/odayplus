@@ -707,9 +707,8 @@ def test_missing_receipt_or_sitescore_evidence_fails_closed(tmp_path, monkeypatc
     del receipt["capabilities"]["sitescore"]
     loaded = _load(receipt, tmp_path)
     assert "sitescore" not in loaded["capabilities"]
-    with pytest.raises(RuntimeError, match="no capability entry for 'sitescore'") as error:
+    with pytest.raises(ModelReadyReceiptError, match="no capability entry for 'sitescore'"):
         _compose_contracts(loaded, monkeypatch)
-    assert not isinstance(error.value, ModelReadyReceiptError)
 
 
 @pytest.mark.parametrize(
@@ -807,10 +806,14 @@ def test_query_sha256_binds_query_bounds_only_not_mutable_view_content() -> None
     loaded_b = source_b.load(SITESCORE, bounds)
     assert loaded_a.query_sha256 == loaded_b.query_sha256
     assert loaded_a.rows != loaded_b.rows
-    # Neither aggregate receipt hash nor inventory proves identical source rows.
+    assert [row["source_snapshot_ids"] for row in loaded_a.rows] == [
+        row["source_snapshot_ids"] for row in loaded_b.rows
+    ]
+    # Neither aggregate receipt hash nor installation/source IDs prove row contents.
     inventory_a = _release(source_a).inventory(SITESCORE)
     inventory_b = _release(source_b).inventory(SITESCORE)
     assert inventory_a == inventory_b
+    assert inventory_a["installer_sha256"] == inventory_b["installer_sha256"] == "b" * 64
     receipt_a = _simulated_receipt(source=source_a, observed_at=observed_at)
     receipt_b = _simulated_receipt(source=source_b, observed_at=observed_at)
     assert receipt_a == receipt_b
