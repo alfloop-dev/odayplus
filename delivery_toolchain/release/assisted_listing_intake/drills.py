@@ -2996,7 +2996,6 @@ UAT_NON_PASSING_COUNT_KEYS = (
     "flaky",
     "malformed",
 )
-UAT_COUNT_KEYS = ("total_specs", "total_tests", "passed", *UAT_NON_PASSING_COUNT_KEYS)
 UAT_STATS_KEYS = ("expected", "skipped", "unexpected", "flaky")
 _UAT_ABSOLUTE_RE = re.compile(r"^(?:/|[A-Za-z]:/)")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -3327,6 +3326,11 @@ def _evaluate_uat_artifact(
     results, counts, parser_errors = parse_playwright_payload(payload)
     errors.extend(parser_errors)
     payload = payload if isinstance(payload, dict) else {}
+    stats = payload.get("stats")
+    if isinstance(stats, dict):
+        for key in UAT_STATS_KEYS:
+            if not _is_strict_int(stats.get(key)):
+                errors.append(f"Playwright stats.{key} must be a strict integer")
     if payload.get("errors") != []:
         errors.append(f"Playwright runner errors: {str(payload.get('errors'))[:500]}")
     root_dir, mode, config_errors = _inspect_uat_config(

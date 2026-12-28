@@ -1527,6 +1527,73 @@ def test_run_cli_replaces_a_green_receipt_when_the_report_is_bad(
             assert summary["cutover_authorized"] is False
 
 
+@pytest.mark.parametrize(
+    "case",
+    ["valid", "all_skipped", "wrong_file", "failed", "zero_suites", "zero_specs", "no_projects", "stats"],
+)
+def test_run_cli_uat_checks_actual_execution_not_spec_ok(
+    tmp_path: Path, capsys, case: str
+) -> None:
+    """Exercise the original CLI, including the two historical false greens."""
+    from delivery_toolchain.release.assisted_listing_intake import run as release_run
+
+    payload = _uat_payload("standalone")
+    suite = _uat_suite(payload)
+    if case == "all_skipped":
+        # Playwright considers skipped specs ok, with zero unexpected tests.
+        for spec in suite["specs"]:
+            spec["tests"][0].update(status="skipped", expectedStatus="skipped")
+            spec["tests"][0]["results"][0]["status"] = "skipped"
+        payload["stats"].update(expected=0, skipped=9)
+    elif case == "wrong_file":
+        for node in [suite, *suite["specs"]]:
+            node["file"] = f"unrelated/{_UAT_SPEC_FILE}.backup"
+    elif case == "failed":
+        spec = suite["specs"][0]
+        spec["ok"] = False
+        spec["tests"][0]["status"] = "unexpected"
+        spec["tests"][0]["results"][0]["status"] = "failed"
+        payload["stats"].update(expected=8, unexpected=1)
+    elif case == "zero_suites":
+        payload["suites"] = []
+        payload["stats"]["expected"] = 0
+    elif case == "zero_specs":
+        suite["specs"] = []
+        payload["stats"]["expected"] = 0
+    elif case == "no_projects":
+        suite["specs"][0]["tests"] = []
+        payload["stats"]["expected"] = 8
+    elif case == "stats":
+        payload["stats"]["expected"] = 8
+    report = _write_json(tmp_path / "report.json", _seal_uat(payload))
+    rc = release_run.main([
+        "--phase", "uat", "--uat-report", str(report),
+        "--output-dir", str(tmp_path / "out"), "--work-dir", str(tmp_path / "work"),
+    ])
+    summary = json.loads(capsys.readouterr().out)
+    saved = json.loads((tmp_path / "out/uat.json").read_text(encoding="utf-8"))
+    valid = case == "valid"
+    assert rc == (0 if valid else 1)
+    assert summary["phase_status"]["uat"] is saved["passed"] is valid
+    assert saved["denominator"] == 9
+    assert bool(saved["validation_errors"]) is not valid
+    assert saved["report"] == str(report)
+    if case == "all_skipped":
+        assert len(saved["listed_required_cases"]) == 9
+        assert saved["executed_required_cases"] == saved["passed_required_cases"] == []
+    elif case == "wrong_file":
+        assert saved["missing_cases"] == _uat_ids([*_UAT_PRODUCT_TITLES, _UAT_STANDALONE_TITLE])
+
+
+@pytest.mark.parametrize("field", ["skipped", "unexpected", "flaky"])
+def test_uat_receipt_itself_rejects_boolean_zero_stats(tmp_path: Path, field: str) -> None:
+    payload = _uat_payload()
+    payload["stats"][field] = False  # Python equality must not turn false into integer zero.
+    result = _run_uat(tmp_path, _seal_uat(payload))
+    assert result["passed"] is False
+    assert f"stats.{field} must be a strict integer" in result["error"]
+
+
 def test_direct_run_cli_uat_phase_from_another_directory(tmp_path: Path) -> None:
     proc = subprocess.run(
         [sys.executable, str(REPO_ROOT / "delivery_toolchain/release/assisted_listing_intake/run.py"),
