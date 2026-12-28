@@ -26,7 +26,7 @@ fail-closed cutover gate.
 ```bash
 python3 delivery_toolchain/release/assisted_listing_intake/run.py --phase all \
   --output-dir docs/evidence/completion/ODP-INTAKE-RELEASE-001 \
-  --uat-report <playwright-json-report>
+  --uat-report docs/evidence/e2e/raw_playwright_results.json
 ```
 
 Phases run in this fixed order; each emits `<phase>.json` evidence:
@@ -81,29 +81,56 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
      live failure halts the ladder and fails the drill.
    The ladder halts at the first blocked/awaiting unit. Promotion stays
    separately gated (`assisted_intake_v1_promotion`).
-7. **uat** — role-based operator UAT. Run the exact product gate:
+7. **uat** — role-based operator UAT. The input is the sealed artifact that
+   the product runner records, never a bare Playwright JSON report:
 
    ```bash
-   PLAYWRIGHT_JSON_OUTPUT_NAME=/tmp/uat-report.json \
-     npx playwright test tests/e2e/operator-assisted-listing-intake.spec.ts \
-     --project=chromium --workers=1 --retries=0 --reporter=json
+   # Clean checkout of the commit under release; Docker, Node dependencies,
+   # Chromium and uv installed.
+   export INTAKE_TEST_DATABASE_URL=<PostGIS server for disposable scratch databases>
+   delivery_toolchain/e2e/run_product_e2e.sh
    python3 delivery_toolchain/release/assisted_listing_intake/run.py --phase uat \
-     --uat-report /tmp/uat-report.json --output-dir docs/evidence/completion/ODP-INTAKE-RELEASE-001
+     --uat-report docs/evidence/e2e/raw_playwright_results.json \
+     --output-dir docs/evidence/completion/ODP-INTAKE-RELEASE-001
    ```
 
-   This phase reuses `delivery_toolchain/e2e/product_e2e_receipt.py`
-   (`parse_playwright_payload` and `normalize_repo_path`) and derives the
-   required case list directly from
-   `tests/e2e/operator-assisted-listing-intake.spec.ts` (8 unconditional cases
-   plus the 1 optional conditional native session case when invoked with its
-   owned scenario env). It fails closed on missing or malformed reports, zero
-   suites or tests, any skipped case, wrong or spoofed/same-basename paths,
-   missing required cases, undeclared cases in the target spec, missing runner
-   results, duplicate normalized test IDs, expected failures, retries or flaky
-   attempts (`retry != 0` or multiple attempts), `timedOut`/`interrupted`/
-   `failed` results, `spec.ok: false`, and contradictory `stats` (including
-   booleans or negative counts). Isolated fixtures used in unit or drill tests
-   do not count as official live UAT evidence.
+   `run_product_e2e.sh` starts everything the cases need: the compose stack and
+   its seed data, the PostgreSQL browser composition, and the `URL_MANUAL`
+   native fixture, which creates `ODP_NATIVE_BROWSER_SCENARIO_FILE` and runs the
+   registered worker. `npx playwright test <spec>` alone has no scenario file,
+   database or worker, so its native cases fail. The runner then calls
+   `record_playwright_results.py`, which seals the report with the process exit
+   code, command, run times and tested commit and tree.
+
+   | Mode | Selection | Cases in the UAT spec | Can support cutover |
+   |---|---|---|---|
+   | product | all 18 specs, 130 tests, `ODP_OPERATOR_PRODUCT_GATE=1` | 8; the replay case also runs the identity, manual and no-URL confirmation | yes, once registered (below) |
+   | standalone | only `operator-assisted-listing-intake.spec.ts` | 9; the confirmation is its own case | no, drill only: the report does not show whether the scenario had the manual and no-URL inputs |
+
+   A standalone run needs a live scenario file, database and worker of the same
+   kind, and must be sealed with `record_playwright_results.py`. The mode is
+   read from the command Playwright recorded, not from the case count.
+
+   The phase reuses the shared parser and artifact checks in
+   `delivery_toolchain/e2e/product_e2e_receipt.py`. It fails when:
+   - the report is missing, unreadable, not UTF-8, malformed or not sealed;
+   - the runner exited nonzero or reported a top-level error;
+   - the tested commit is not this checkout. Later changes are accepted only in
+     the E2E evidence files, `live_runtime_evidence.yaml`,
+     `release_authority.yaml` and this release's completion evidence directory;
+   - the command was filtered or sharded, or used other retries, workers or
+     projects;
+   - `rootDir`, `testDir`, the config file, a suite file and a spec file do not
+     agree on one canonical path;
+   - a required case is missing, undeclared, duplicated, skipped, retried,
+     flaky, timed out, interrupted, failed or an expected failure;
+   - an attempt has no valid start time and duration inside the run, or `stats`
+     contradict the results.
+
+   Every failure exits `1` and overwrites `uat.json` with that run's
+   diagnosis. The receipt lists `listed_required_cases`,
+   `executed_required_cases` and `passed_required_cases` separately against
+   `denominator`.
 8. **cutover** — governed cutover gate. Recomputes the §12 register, flag
    manifest, and live-evidence register, and re-validates both `shadow.json`
    (`validate_shadow_drill_result`) and `uat.json`
@@ -113,7 +140,8 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
      runtime evidence unrecorded, with every production flag off and every
      drill (including valid UAT) green;
    - **AUTHORIZED** (`cutover_authorized: true`): every §12 row approved,
-     live staging runtime evidence recorded, production canary units 3–7
+     live staging runtime evidence recorded, the UAT artifact named in that
+     register (§4), production canary units 3–7
      each backed by a current passing live result, and every drill (including
      valid UAT) green.
      The cutover gate compares the canary evidence digest with the current
@@ -171,7 +199,12 @@ CLI override. To record it:
    live staging E2E over GCS/Cloud Tasks/Pub/Sub, live Cloud SQL PITR +
    regional failover) and collect their evidence artifacts.
 2. Set each target `status: completed` with `completed_at` (UTC ISO) and a
-   per-target `evidence_ref`, then set `recorded: true` with
+   per-target `evidence_ref`. The `live_staging_e2e_gcs_cloud_tasks_pubsub`
+   reference must also contain `sha256:<digest>` of the accepted product UAT
+   artifact (`uat.json → evidence.artifact_sha256`), for example
+   `gs://bucket/run.json#sha256:<digest>`. The harness cannot tell an isolated
+   run from a governed staging run, so this human record makes that decision;
+   an isolated run must not be registered. Then set `recorded: true` with
    `recorded_by`, `recorded_at`, `evidence_ref`, and the
    `error_budget_intact` attestation.
 3. As live canary units 3–7 complete, append their results under
@@ -296,7 +329,7 @@ then every source reads `UNKNOWN`. 000042 refuses to run without 000041's column
 
 ```bash
 python3 -m pytest tests/ops/test_assisted_listing_intake_release.py -q
-npx playwright test tests/e2e/operator-assisted-listing-intake.spec.ts
+delivery_toolchain/e2e/run_product_e2e.sh  # needs INTAKE_TEST_DATABASE_URL, see §2 uat
 python3 delivery_toolchain/e2e/check_product_release_gate.py
 python3 delivery_toolchain/e2e/check_product_grade_ci_gates.py --require-go --report
 git diff --check origin/dev...HEAD

@@ -12,7 +12,7 @@ evidence per phase plus a summary report:
     canary      tenant/source write canary ladder (units 3+ BLOCKED until
                 their exact entry gates — §12 approvals + live evidence —
                 pass; passed only via recorded live results)
-    uat         role-based operator UAT (Playwright report ingestion)
+    uat         role-based operator UAT (sealed Playwright artifact)
     cutover     governed cutover gate — BLOCKED while any §12 row is
                 pending, live runtime evidence is unrecorded, or production
                 canary units 3-7 lack current passing evidence; AUTHORIZED
@@ -79,7 +79,7 @@ def _load_existing(output_dir: Path, name: str) -> dict[str, Any] | None:
     if path.is_file():
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, ValueError, RecursionError) as exc:
             return {
                 "passed": False,
                 "invalid_receipt": True,
@@ -128,6 +128,7 @@ def run_cutover_gate(
 ) -> dict[str, Any]:
     from delivery_toolchain.release.assisted_listing_intake.drills import (
         _extract_not_executed_targets,
+        uat_authorization_errors,
         validate_shadow_drill_result,
         validate_uat_drill_result,
     )
@@ -143,6 +144,7 @@ def run_cutover_gate(
     shadow_valid, shadow_errors = validate_shadow_drill_result(shadow_result, config)
     uat_result = phase_results.get("uat")
     uat_valid, uat_errors = validate_uat_drill_result(uat_result)
+    uat_unauthorized = uat_authorization_errors(uat_result, live) if uat_valid else []
     drill_gates = {
         name: (
             shadow_valid
@@ -207,6 +209,8 @@ def run_cutover_gate(
             "production canary evidence is stale: rerun --phase canary against "
             "the current live_runtime_evidence.yaml register"
         )
+    if live["recorded"]:
+        blocked_reasons.extend(uat_unauthorized)
     if missing_fresh_phases:
         blocked_reasons.append(
             "cutover authorization requires fresh in-process drill results; "
@@ -220,6 +224,7 @@ def run_cutover_gate(
         or not production_ladder_complete
         or not canary_evidence_current
         or bool(missing_fresh_phases)
+        or bool(uat_unauthorized)
     )
     premature_flags = (
         flags["enabled_production_flags"] if release_prerequisites_incomplete else []
@@ -253,6 +258,7 @@ def run_cutover_gate(
         "failed_drills": failed_drills,
         "shadow_validation_errors": shadow_errors,
         "uat_validation_errors": uat_errors,
+        "uat_authorization_errors": uat_unauthorized,
         "not_executed_targets": shadow_not_executed,
         "fresh_phase_evidence": {
             "required": sorted(required_fresh_phases),
@@ -308,7 +314,7 @@ def main(argv: list[str] | None = None) -> int:
         "--uat-report",
         type=Path,
         default=None,
-        help="Playwright JSON report for the UAT phase",
+        help="Sealed Playwright artifact from record_playwright_results.py for the UAT phase",
     )
     parser.add_argument(
         "--infra-dir",
