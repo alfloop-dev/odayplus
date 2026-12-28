@@ -102,10 +102,9 @@ class NativeAssistedEntryRequestProof:
             native_intake_uuid(value)
         if _history_rows is None:
             before()
-            if self.engine.query_one("SHOW transaction_isolation")["transaction_isolation"] != "serializable":
-                _reject()
-            before()
-            if self.engine.query_one("SELECT current_setting('app.tenant_id',true) AS tenant")["tenant"] != tenant:
+            root = self.engine.query_one("SELECT current_setting('transaction_isolation') AS isolation, "
+                "current_setting('app.tenant_id',true) AS tenant")
+            if root["isolation"] != "serializable" or root["tenant"] != tenant:
                 _reject()
             before()
             row = self.graph.native_one(
@@ -234,7 +233,7 @@ class NativeAssistedEntryRequestProof:
         if (command.sha256 != data["command_sha256"] or command.fields.sha256 != data["fields_sha256"]
                 or command.correction_reason() != next(iter(reasons)) or command.reason != audit["reason"]):
             _reject()
-        before()
+        _check_pure_boundary(before)
         request = NativeAssistedHumanRequest(event, canonical_sha256(event), request_receipt(event), command, tuple(rows))
         # This parent is the actual result just authenticated above in this
         # same call/root. It grants no current human/source/lease authority.

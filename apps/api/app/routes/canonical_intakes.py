@@ -1074,8 +1074,8 @@ def create_canonical_intakes_router(store) -> APIRouter:
             with repo.graph.transaction(tenant):
                 store.refresh(tenant)
                 with store.transaction():
-                    deadline = owner.source._clock() + timedelta(milliseconds=750)
-                    owner.command_context(principal, str(intake_id), before=lambda: owner.source._admission_budget(deadline),
+                    before = NativeIntakeCommandBudget(owner.source)
+                    owner.command_context(principal, str(intake_id), before=before,
                         audit_log=request.state.canonical_access_audit, correlation_id=request.headers.get("x-correlation-id"))
                     prior = store.replays.get(replay_key)
                     if prior is not None:

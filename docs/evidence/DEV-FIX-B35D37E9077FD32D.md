@@ -447,3 +447,80 @@ DB reset. Final JSON/diff checks passed. No other worker/service was modified.
      contention.
   3. Independent review (`Antigravity4`), same-head CI, PR merge, and downstream
      `DEV-FIX-616B9C8B365363B0` synchronized E2E rerun remain open.
+
+## Recheck route budget, duplicate root-identity removal, and guard dedup (fifth dispatch / helper lease `Antigravity3`)
+
+- Helper agent `Antigravity3` continued from `a5e4b711d6796e62484a965a925dd7c4097ed82d`
+  on owned isolated PostGIS `odp-parser-b35d37-v5-pg` (`postgis/postgis:16-3.5`,
+  loopback `127.0.0.1:33333`, stopped and removed after verification with 0
+  remaining synthetic-DB sessions or databases). Structured metrics live under
+  `fifth_dispatch` in
+  [DEV-FIX-B35D37E9077FD32D-controlled-followup.json](DEV-FIX-B35D37E9077FD32D-controlled-followup.json);
+  scratch receipts live in
+  `/home/lupin/odayplus/.orchestrator/worker-runtime/scratch/antigravity-20261228T014714Z-c96039d4`.
+- **Changes (no deadline/timeout/authority/SQL-boundary relaxation):**
+  1. `apps/api/app/routes/canonical_intakes.py` (`request_source_policy_recheck`):
+     replaced the plain `lambda` budget passed to `owner.command_context(...)`
+     with `NativeIntakeCommandBudget(owner.source)`.
+  2. `modules/listing/application/native_intake_source_policy_recheck.py`:
+     `_waiting` reuses the already-proven root identity binding (keeping
+     `actor_ref` and `intake_id` checks plus `_check_pure_boundary(before)`)
+     instead of issuing a second `_root_identity` read; `request` uses
+     `_check_pure_boundary(before)` before `require_clear`; `_admission_receipt`,
+     `_committed_result`, and `_source_producer` deduplicate `guard` via
+     `_view_enforces_budget(self.graph, before)` without changing SQL statements
+     or query order.
+  3. `modules/listing/application/native_intake_assisted_entry_request_proof.py`:
+     `_envelope_with_parent` combines `SHOW transaction_isolation` and
+     `app.tenant_id` into one `current_setting` query; `read_with_parent` uses
+     `_check_pure_boundary(before)` before returning.
+  4. `modules/listing/application/native_intake_assisted_entry_request.py`
+     (`read_receipt`) and `modules/listing/application/native_intake_source_policy.py`
+     (`admit_event` replay branch): replaced pure-return `before()` calls with
+     `_check_pure_boundary(before)`.
+  5. Added 3 non-DB unit regression tests in
+     `tests/security/test_native_intake_parser_prerequisites.py`.
+- **Matched 0/2/4ms matrix (baseline `b0c3853` exported all 15 `apps/` & `modules/` files vs candidate):**
+  - Exits (baseline / candidate): 0ms **`0 / 0`**, 2ms **`0 / 0`**, 4ms **`1 / 1`**
+    (4ms remains a negative refusal control).
+  - **ZERO consecutive deadline SQL runs (`consec=[]`) across every candidate
+    operation in 0/2/4ms:**
+    - `key_after_enqueue` setup HTTP 202: `68 / 27 / [3,2]` → **`65 / 24 / []`**.
+    - `key_after_enqueue` `parser_admit`: `149 / 72 / [4,2,3,4,2,2]` → **`135 / 59 / []`**.
+    - `changed_replay` setup HTTP 202 (recheck): `117 / 47 / [3,4,4,2,2,2,2,2,2]` → **`92 / 27 / []`** (`-25 / -20`).
+    - `changed_replay` call HTTP 202: `138 / 64 / [3,2,2,2,2,2]` → **`103 / 43 / []`** (`-35 / -21`).
+    - `changed_replay` replay HTTP 409: `82 / 40 / [3,2,2]` → **`60 / 27 / []`** (`-22 / -13`).
+    - `disabled-True` setup HTTP 202 (recheck): `117 / 47 / [3,4,4,2,2,2,2,2,2]` → **`92 / 27 / []`**.
+    - `disabled-True` call HTTP 202: `138 / 64 / [3,2,2,2,2,2]` → **`103 / 43 / []`**.
+    - `disabled-True` call HTTP 403: `12 / 3 / []` → **`12 / 3 / []`**.
+  - 2ms remaining monotonic root (baseline → candidate, both exit 0):
+    - `key_after_enqueue` `parser_admit`: `+190.0ms` → **`+237.3ms`**.
+    - `changed_replay` setup HTTP 202 / call HTTP 202 / replay HTTP 409:
+      `+559.7 / +180.1 / +410.2ms` → **`+579.0 / +321.3 / +495.6ms`**.
+    - `disabled-True` setup HTTP 202 / call HTTP 202 / call HTTP 403:
+      `+576.1 / +131.0 / +726.4ms` → **`+610.4 / +295.8 / +723.8ms`**.
+- **Verification receipts:**
+  - `ruff check` passed on all modified Python files.
+  - Non-DB security run: initial `194 passed, 1 failed` (new test mock mismatch,
+    fixed); `test_native_intake_parser_prerequisites.py` after fix: **`36/36` passed**
+    (exit 0, 1.03s).
+  - `recheck-and-targeted` (44 cases): **`42 passed, 1 failed, 1 error, 0 skipped`**
+    (exit 1, SHA-256 `c1d8ff1185689a8e3549cdf04bbe9551f2bf405ed14b151ae5286e3fc53f9e5b`).
+    **All 42/42 tests in `test_native_intake_source_policy_recheck_postgresql.py` PASSED**
+    (previously 5 failures in `fourth_dispatch`). `over_121` failed at index 52
+    (`409 NATIVE_COMMAND_ROOT_DEADLINE_EXPIRED`); `historical_success` errored in
+    `past_manual` fixture setup inside `native_terminal_evidence._live`
+    (`NATIVE_COMMAND_ROOT_DEADLINE_EXPIRED`).
+  - `focused-parser-and-budget` (76 cases): **`76 passed, 0 failed, 0 errors, 0 skipped`**
+    (exit 0, SHA-256 `c80134dc114b855fe5f6b595719e74a45fe8f0a383718899b89e4d8ca055e4c8`):
+    `prerequisites` 36/36, `parser_admission` 35/35, `source_policy_budget` 5/5.
+    `parser_admission_new` = `190 SQL / 87 DL`, `parser_admission_replay` = `170 / 82`;
+    both injected faults reached once with rollback equality `True`; lock wait
+    refused at `753.39ms` (`57014`).
+- **Still open (NOT ready for review submission):**
+  1. Complete the full 13-file broad PostgreSQL integration suite (and matching
+     baseline comparison) in a clean verification window.
+  2. Investigate whether `over_121` (`409` at index 52) and `historical_success`
+     setup expiry reflect shared-host load or remaining non-consecutive SQL work.
+  3. Independent review (`Antigravity4`), same-head CI, PR merge, and downstream
+     `DEV-FIX-616B9C8B365363B0` synchronized E2E rerun remain open.

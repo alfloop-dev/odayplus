@@ -390,7 +390,11 @@ class NativeIntakeSourcePolicyOwner:
                     raise NativeIntakeSourcePolicyConflict("NATIVE_SOURCE_POLICY_RESERVATION_CONFLICT")
                 before()
                 receipt = self._admission_receipt(prior, payload)
-                before()
+                from modules.listing.application.native_intake_requester_authority import (
+                    _check_pure_boundary,
+                )
+
+                _check_pure_boundary(before)
                 return receipt
             at, audit_id = self._clock(), str(uuid4())
             deadline = entry + timedelta(seconds=policy["deadline_seconds"])

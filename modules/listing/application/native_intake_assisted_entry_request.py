@@ -34,6 +34,7 @@ from modules.listing.application.native_intake_pending_commands import (
     NativeIntakePendingCommands,
 )
 from modules.listing.application.native_intake_requester_authority import (
+    _check_pure_boundary,
     current_native_assisted_principal,
 )
 from modules.listing.application.native_intake_retrieval_policy import canonical_json
@@ -92,7 +93,7 @@ class NativeAssistedEntryRequestOwner:
         event = self.pending.original(tenant, intake_id, request_id, "ASSISTED_ENTRY", before)
         if event["payload"]["requested_by"] != actor:
             raise NativeAssistedEntryConflict("NATIVE_COMMAND_FOREIGN_REQUEST")
-        before()
+        _check_pure_boundary(before)
         return request_receipt(event)
 
     def context(self, principal, intake_id, command, before, *, audit_log=None, correlation_id=None):
