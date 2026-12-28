@@ -1436,6 +1436,20 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                 process.wait(timeout=timeout)
             except subprocess.TimeoutExpired as exc:
                 diagnostics.append(f"run={entry['run_id']} runner={runner_pid} wait: {exc!r}")
+            # Popen may run after the first scan but before the runner receives
+            # SIGKILL. Once wait confirms runner exit, no new child can appear:
+            # reclaim that final generation, rechecking each PID's ownership.
+            if process.poll() is not None:
+                for pid in self._discover_owned_children(entry):
+                    if pid not in targets:
+                        targets.append(pid)
+                    if self._pid_owned_by_fixture(pid, expected_pgid=pgid):
+                        try:
+                            os.kill(pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        except OSError as exc:
+                            diagnostics.append(f"run={entry['run_id']} pid={pid} signal: {exc!r}")
             for pid in targets:
                 if not self._wait_for_fixture_pid_gone(pid, timeout=timeout):
                     diagnostics.append(f"run={entry['run_id']} pid={pid} still owned after {timeout}s")
@@ -1616,6 +1630,15 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             }
 
         def _fake_gh_json(args: list[str], *, cwd: Path | None = None) -> dict[str, Any]:
+            # Match the same isolated repository as reality and merge admission,
+            # not just a PR number which can also exist in a different repo.
+            if cwd is None or Path(cwd).resolve() != self.repo_root.resolve():
+                return {}
+            if args.count("--repo") != 1:
+                return {}
+            repo_index = args.index("--repo") + 1
+            if repo_index >= len(args) or args[repo_index].strip().lower() != wanted_repo:
+                return {}
             if len(args) >= 3 and args[0] == "pr" and args[1] == "view":
                 record = _lookup_pr(str(args[2]))
                 if record is not None:
@@ -1793,10 +1816,18 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
     def _run_supervisor_boot_cycle(self) -> tuple[dict[str, Any], dict[str, Any], bool]:
         """Run real ``supervisor.run_once`` so its pre-reconcile save boundary is exercised."""
         real_reconcile = supervisor.reconcile_runtime_on_boot
+        real_prune = supervisor.prune_event_queue
         captured: dict[str, Any] = {}
+
+        def _prune_spy(config: dict[str, Any], state: dict[str, Any]) -> bool:
+            captured["pre_prune_state"] = copy.deepcopy(state)
+            captured["pre_prune_jsonl"] = self.event_queue_path.read_text(encoding="utf-8")
+            captured["pre_prune_logs"] = self.read_logs()
+            return real_prune(config, state)
 
         def _reconcile_spy(config: dict[str, Any], state: dict[str, Any]) -> bool:
             captured["pre_reconcile_workers"] = copy.deepcopy(state.get("workers") or {})
+            captured["pre_reconcile_jsonl"] = self.event_queue_path.read_text(encoding="utf-8")
             reconciled = real_reconcile(config, state)
             captured["reconciled"] = reconciled
             captured["post_reconcile_state"] = copy.deepcopy(state)
@@ -1834,7 +1865,10 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                 mock.patch.object(supervisor, "reconcile_runtime_on_boot", side_effect=_reconcile_spy)
             )
             stage_spies = {
-                name: stack.enter_context(mock.patch.object(supervisor, name, wraps=getattr(supervisor, name)))
+                name: stack.enter_context(mock.patch.object(
+                    supervisor, name,
+                    side_effect=_prune_spy if name == "prune_event_queue" else getattr(supervisor, name),
+                ))
                 for name in ("poll_workers", "reconcile_queue_records", "prune_event_queue",
                              "dispatch_ready_tasks", "process_queue")
             }
@@ -2384,6 +2418,80 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         killpg_spy2.assert_not_called()
         self._assert_no_checkout_leakage()
 
+    def test_cleanup_reclaims_provider_spawned_after_initial_scan(self) -> None:
+        # Block the real runner immediately before Popen. Cleanup's first scan
+        # must finish before this gate opens; provider readiness then proves the
+        # late child exists before SIGKILL reaches its runner.
+        hook_dir = self.tmp_path / "gate-popen"
+        hook_dir.mkdir()
+        entered = hook_dir / "entered"
+        release = hook_dir / "release"
+        (hook_dir / "sitecustomize.py").write_text(
+            "import os, pathlib, subprocess, sys, time\n"
+            "if pathlib.Path(sys.argv[0]).name == 'worker_runner.py':\n"
+            "    _popen = subprocess.Popen\n"
+            "    def gated_popen(*args, **kwargs):\n"
+            f"        pathlib.Path({str(entered)!r}).touch()\n"
+            "        deadline = time.monotonic() + 10\n"
+            f"        while not pathlib.Path({str(release)!r}).exists():\n"
+            "            if time.monotonic() >= deadline:\n"
+            "                raise TimeoutError('test Popen gate expired')\n"
+            "            time.sleep(0.01)\n"
+            "        return _popen(*args, **kwargs)\n"
+            "    subprocess.Popen = gated_popen\n",
+            encoding="utf-8",
+        )
+        run_id = "cleanup-late-popen"
+        log_path = self.logs_dir / f"{run_id}.log"
+        pythonpath = os.pathsep.join(filter(None, (str(hook_dir), os.environ.get("PYTHONPATH", ""))))
+        with mock.patch.dict(os.environ, {"PYTHONPATH": pythonpath}):
+            process, _ = common.spawn_background_process(
+                [str(self.fake_codex)], cwd=self.repo_root, log_path=log_path, run_id=run_id,
+            )
+        entry = self._active_workers[process.pid]
+        deadline = time.monotonic() + 5.0
+        while not entered.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(entered.exists(), msg="Runner did not reach pre-Popen synchronization gate")
+        real_discover = self._discover_owned_children
+        child_pids: list[int] = []
+        scans: list[list[int]] = []
+
+        def _scan_then_release(candidate: dict[str, Any]) -> list[int]:
+            found = real_discover(candidate)
+            scans.append(found)
+            if len(scans) == 1:
+                self.assertEqual(found, [])
+                self.assertIsNone(process.poll())
+                self.assertIsNone(entry["child_pid"])
+                release.touch()
+                ready_path = self.provider_ready_dir / f"{run_id}.ready.json"
+                deadline = time.monotonic() + 5.0
+                while not ready_path.exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(ready_path.exists(), msg="Late provider did not reach readiness")
+                child_pid = json.loads(ready_path.read_text(encoding="utf-8"))["pid"]
+                self.assertTrue(self._pid_owned_by_fixture(child_pid, expected_pgid=entry["pgid"]))
+                child_pids.append(child_pid)
+            return found
+
+        with (
+            mock.patch.object(self, "_discover_owned_children", side_effect=_scan_then_release),
+            mock.patch.object(os, "kill", wraps=os.kill) as kill_spy,
+            mock.patch.object(os, "killpg") as killpg_spy,
+        ):
+            # Exercise the last teardown, not a pass that relies on later retry.
+            self._cleanup_all()
+        self.assertEqual(len(child_pids), 1)
+        self.assertGreaterEqual(len(scans), 3)
+        self.assertIn(child_pids[0], scans[1])
+        self.assertIn(mock.call(child_pids[0], signal.SIGKILL), kill_spy.call_args_list)
+        killpg_spy.assert_not_called()
+        self.assertIsNotNone(process.poll())
+        self.assertFalse(self._pid_owned_by_fixture(child_pids[0]))
+        self.assertEqual(self._active_workers, {})
+        self.assertFalse(self.tmp_path.exists())
+
     def test_cleanup_reports_signal_failures_and_timeouts_before_and_after_readiness(self) -> None:
         for ready in (False, True):
             for failure in ("signal", "timeout"):
@@ -2555,6 +2663,41 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         self.assertEqual(self.status_path.read_text(encoding="utf-8"), raw_after_clear)
         self.assertEqual(self.read_board()["_status_write_revision"], rev_after_clear)
         self._assert_no_checkout_leakage()
+
+    def test_sha_bound_ci_fixture_refuses_other_repository_queries(self) -> None:
+        task_id = "T-CI-SCOPE"
+        head = self._git("rev-parse", "HEAD")
+        branch = f"task/{task_id}"
+        task = self._make_task(
+            task_id, status="review", pr_number=78,
+            review_submission={"pr_number": 78, "remote_sha": head, "branch": branch, "base_branch": "dev"},
+        )
+        self._seed_tasks(task)
+        self._configure_sha_bound_prs({78: {
+            "number": 78, "state": "OPEN", "headRefOid": head,
+            "headRefName": branch, "baseRefName": "dev", "statusCheckRollup": self._green_ci_rollup(),
+        }})
+        runtime = supervisor.runtime_ai_status
+        self.assertEqual(
+            runtime.task_pr_ci_status(task_id, task=task, expected_head=head, max_age_seconds=0),
+            ("OPEN", "success"),
+        )
+        for root, repo_args in (
+            (self.repo_root, ["--repo", "other-owner/other-repo"]),
+            (self.tmp_path, ["--repo", self.REPO_SLUG]),
+            (self.repo_root, []),
+        ):
+            with self.subTest(root=root, repo_args=repo_args), mock.patch.object(
+                runtime, "task_pr_lookup_scope", return_value=(root, repo_args, 78),
+            ):
+                self.assertEqual(
+                    runtime.task_pr_ci_status(task_id, task=task, expected_head=head, max_age_seconds=0),
+                    (None, "unknown"),
+                )
+        self.assertEqual(
+            runtime.task_pr_ci_status(task_id, task=task, expected_head=head, max_age_seconds=0),
+            ("OPEN", "success"),
+        )
 
     def test_rejection_matrix_preserves_delivery_events_and_refuses_branch_and_lease_drift(self) -> None:
         head = self._git("rev-parse", "HEAD")
@@ -3361,13 +3504,57 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         active_expired_child_pid = active_expired_ctx["child_pid"]
         self.assertEqual(self.task_record("T-ACTIVE-EXPIRED-LEASE")["next"], active_expired_note)
         active_expired_worker = active_expired_state["workers"][active_expired_run_id]
+        # Freeze only our verified runner so it cannot refresh stale markers
+        # during the dispatch assertion; the runner and provider remain alive.
+        self.assertTrue(self._pid_owned_by_fixture(active_expired_pid))
+        self.addCleanup(lambda: os.kill(active_expired_pid, signal.SIGCONT)
+                        if self._pid_owned_by_fixture(active_expired_pid) else None)
+        os.kill(active_expired_pid, signal.SIGSTOP)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            runner_proc_status = Path(f"/proc/{active_expired_pid}/status").read_text(encoding="utf-8")
+            if "State:\tT" in runner_proc_status:
+                break
+            time.sleep(0.01)
+        self.assertIn("State:\tT", runner_proc_status, msg="Runner did not acknowledge SIGSTOP")
+        valid_lease_until = active_expired_worker["lease_expires_at"]
         active_expired_worker["lease_expires_at"] = "2020-01-01T00:00:00Z"
         active_expired_worker["last_heartbeat_at"] = "2020-01-01T00:00:00Z"
-        active_expired_worker["heartbeat_path"] = None
-        active_expired_worker["runner_status_path"] = None
-        if isinstance(active_expired_worker.get("metadata"), dict):
-            active_expired_worker["metadata"]["heartbeat_path"] = None
-            active_expired_worker["metadata"]["runner_status_path"] = None
+        marker_paths = {
+            key: active_expired_worker[key]
+            for key in ("heartbeat_path", "runner_status_path")
+        }
+        marker_payloads = {}
+        for path in marker_paths.values():
+            marker_path = Path(path)
+            marker = json.loads(marker_path.read_text(encoding="utf-8"))
+            self.assertEqual(marker["run_id"], active_expired_run_id)
+            self.assertEqual(marker["pid"], active_expired_pid)
+            self.assertEqual(marker["child_pid"], active_expired_child_pid)
+            self.assertEqual(marker["status"], "running")
+            for key in ("last_heartbeat_at", "updated_at", "last_process_activity_at", "last_disk_activity_at"):
+                if key in marker:
+                    marker[key] = "2020-01-01T00:00:00Z"
+            marker_path.write_text(json.dumps(marker) + "\n", encoding="utf-8")
+            marker_payloads[path] = marker
+        supervisor.update_worker_runtime_markers(active_expired_worker)
+        self.assertEqual(active_expired_worker["last_heartbeat_at"], "2020-01-01T00:00:00Z")
+        self.assertTrue(supervisor.worker_lease_is_expired(self.config, active_expired_worker))
+        fresh_heartbeat_control = copy.deepcopy(active_expired_worker)
+        fresh_heartbeat_control["last_heartbeat_at"] = common.utc_now()
+        self.assertFalse(supervisor.worker_lease_is_expired(self.config, fresh_heartbeat_control))
+        unexpired_control = copy.deepcopy(active_expired_worker)
+        unexpired_control["lease_expires_at"] = valid_lease_until
+        self.assertFalse(supervisor.worker_lease_is_expired(self.config, unexpired_control))
+        self.assertEqual(active_expired_worker["queue_event_id"], active_expired_event_id)
+        self.assertEqual(
+            active_expired_state["worker_worktrees"]["leases"]["T-ACTIVE-EXPIRED-LEASE"]["last_queue_event_id"],
+            active_expired_event_id,
+        )
+        self.assertEqual(
+            self._git("branch", "--show-current", cwd=active_expired_ctx["worktree_path"]),
+            active_expired_ctx["branch"],
+        )
 
         active_expired_state.pop("task_reality_reconciled_at", None)
         supervisor.dispatch_ready_tasks(
@@ -3391,6 +3578,15 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         self.assertFalse(
             task_reality.task_has_delivery_evidence(self.task_record("T-ACTIVE-EXPIRED-LEASE"))
         )
+        self.assertEqual({key: active_expired_worker[key] for key in marker_paths}, marker_paths)
+        for path, marker in marker_payloads.items():
+            self.assertEqual(json.loads(Path(path).read_text(encoding="utf-8")), marker)
+        # Boot termination needs a runnable signal handler. Only now hide marker
+        # refresh paths so the resumed runner cannot renew this expired lease.
+        for key in marker_paths:
+            active_expired_worker[key] = None
+            active_expired_worker.get("metadata", {}).pop(key, None)
+        os.kill(active_expired_pid, signal.SIGCONT)
         self.assertTrue(supervisor.reconcile_runtime_on_boot(self.config, active_expired_state))
         self._wait_for_worker_stopped(active_expired_pid, active_expired_child_pid, timeout=5.0)
         self.assertEqual(active_expired_state["workers"][active_expired_run_id]["status"], "failed")
@@ -3513,21 +3709,63 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         first_child_pid = ctx["child_pid"]
         worktree_path: Path = ctx["worktree_path"]
 
+        original_jsonl = self.event_queue_path.read_text(encoding="utf-8")
+        original_event = copy.deepcopy(self.read_events()[0])
+        original_queue_record = copy.deepcopy(initial_state["queue"]["events"][first_event_id])
+        original_request = copy.deepcopy(initial_state["workers"][first_run_id]["request_snapshot"])
+        self.assertEqual(original_event["event_id"], first_event_id)
+        self.assertEqual(original_queue_record["run_id"], first_run_id)
+        self.assertTrue(original_request)
         runtime_state.save_runtime_state(self.config, initial_state)
         self.assertTrue(self.state_path.is_file())
+        self.assertEqual(
+            json.loads(self.state_path.read_text(encoding="utf-8"))["workers"][first_run_id]["request_snapshot"],
+            original_request,
+        )
         self.assertNotIn(branch, self._remote_heads())
         self._terminate_tracked_worker(first_pid, first_child_pid, timeout=5.0)
         self.assertNotIn(first_pid, self._active_workers)
 
         # Real Boot #1 runs load/save/reconcile/poll/prune/dispatch/process/save.
-        # Failed JSONL payloads are compacted; the disk worker retains both event
-        # and run identity, joined to the single durable worker_failed activity.
+        # Failed JSONL payloads and queue records are compacted by real prune;
+        # capture them BEFORE pruning, not as a new persistence mechanism.
+        # Afterwards the disk worker retains request_snapshot plus event/run IDs
+        # joined to worker_failed activity, not the complete original event or
+        # queue lease/acquisition/processed/released timestamps and error record.
         boot1_state, boot1_capture, boot1_reconciled = self._run_supervisor_boot_cycle()
         self.assertEqual(boot1_capture["pre_reconcile_workers"][first_run_id]["status"], "running")
         self.assertTrue(boot1_reconciled)
+        self.assertEqual(boot1_capture["pre_reconcile_jsonl"], original_jsonl)
+        self.assertEqual(boot1_capture["pre_reconcile_workers"][first_run_id]["request_snapshot"], original_request)
+        self.assertEqual(boot1_capture["pre_prune_jsonl"], original_jsonl)
+        self.assertEqual(json.loads(boot1_capture["pre_prune_jsonl"]), original_event)
         reconciled = boot1_capture["post_reconcile_state"]
         self.assertEqual(reconciled["queue"]["events"][first_event_id]["status"], "failed")
+        for boundary in (reconciled, boot1_capture["pre_prune_state"]):
+            worker = boundary["workers"][first_run_id]
+            record = boundary["queue"]["events"][first_event_id]
+            self.assertEqual(worker["request_snapshot"], original_request)
+            self.assertEqual(worker["queue_event_id"], first_event_id)
+            self.assertEqual(worker["run_id"], first_run_id)
+            self.assertEqual(worker["status"], "failed")
+            self.assertEqual(record["status"], "failed")
+            self.assertEqual(record["run_id"], first_run_id)
+            self.assertEqual(record["lease_owner"], first_run_id)
+            self.assertEqual(record["error"], worker["last_error"])
+            self.assertTrue(record["processed_at"])
+            self.assertEqual(record["lease_released_at"], record["processed_at"])
+            for key, value in original_queue_record.items():
+                if key not in {"status", "processed_at", "lease_released_at", "error"}:
+                    self.assertEqual(record[key], value, msg=f"Original queue field changed: {key}")
+        failure_before_prune = [
+            e for e in boot1_capture["pre_prune_logs"]
+            if e["type"] == "worker_failed" and e.get("worker_run_id") == first_run_id
+        ]
+        self.assertEqual(len(failure_before_prune), 1)
+        self.assertEqual(failure_before_prune[0]["task_id"], task_id)
+        self.assertEqual(failure_before_prune[0]["message"], reconciled["workers"][first_run_id]["last_error"])
         first_worker_after_boot1 = copy.deepcopy(boot1_state["workers"][first_run_id])
+        self.assertEqual(first_worker_after_boot1["request_snapshot"], original_request)
         self.assertEqual(first_worker_after_boot1["status"], "failed")
         self.assertEqual(first_worker_after_boot1["queue_event_id"], first_event_id)
         self.assertEqual(first_worker_after_boot1["run_id"], first_run_id)
@@ -3550,7 +3788,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             e for e in self.read_logs()
             if e["type"] == "worker_failed" and e.get("worker_run_id") == first_run_id
         ]
-        self.assertEqual(len(failed_logs_after_boot1), 1)
+        self.assertEqual(failed_logs_after_boot1, failure_before_prune)
         self.assertEqual(failed_logs_after_boot1[0]["task_id"], task_id)
 
         # Boot #2 also follows supervisor.run_once order: load -> stamp -> save -> reconcile (-> save).
@@ -3576,6 +3814,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         self.assertEqual(boot2_state["worker_worktrees"]["leases"][task_id], lease_after_boot1)
         raw_after_boot2 = json.loads(self.state_path.read_text(encoding="utf-8"))
         self.assertEqual(raw_after_boot2["workers"][first_run_id], first_worker_after_boot1)
+        self.assertEqual(raw_after_boot2["workers"][first_run_id]["request_snapshot"], original_request)
         self.assertNotIn(first_event_id, raw_after_boot2["queue"]["events"])
         self.assertEqual(raw_after_boot2["worker_worktrees"]["leases"][task_id], lease_after_boot1)
         self.assertEqual([e["event_id"] for e in self.read_events()], [second_event_id])
@@ -3620,6 +3859,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         self.assertEqual(Path(lease["path"]), worktree_path)
         raw_after_r1 = json.loads(self.state_path.read_text(encoding="utf-8"))
         self.assertEqual(raw_after_r1["workers"][first_run_id], first_worker_after_boot1)
+        self.assertEqual(raw_after_r1["workers"][first_run_id]["request_snapshot"], original_request)
         self.assertEqual(raw_after_r1["workers"][second_run_id]["status"], "running")
         self.assertEqual(raw_after_r1["worker_worktrees"]["leases"][task_id]["last_queue_event_id"], second_event_id)
 
@@ -3659,6 +3899,8 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             sorted([first_run_id, second_run_id]),
         )
         self.assertEqual(round2_state["workers"][first_run_id], first_worker_after_boot1)
+        raw_after_r2 = json.loads(self.state_path.read_text(encoding="utf-8"))
+        self.assertEqual(raw_after_r2["workers"][first_run_id]["request_snapshot"], original_request)
         self.assertNotIn(first_event_id, round2_state["queue"]["events"])
         self.assertEqual(round2_state["queue"]["events"][second_event_id]["status"], "started")
         self.assertEqual(round2_state["workers"][second_run_id]["status"], "running")
@@ -3703,6 +3945,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         self.assertEqual(Path(round3_lease["path"]), worktree_path)
         raw_after_r3 = json.loads(self.state_path.read_text(encoding="utf-8"))
         self.assertEqual(raw_after_r3["workers"][first_run_id], first_worker_after_boot1)
+        self.assertEqual(raw_after_r3["workers"][first_run_id]["request_snapshot"], original_request)
         self.assertNotIn(first_event_id, raw_after_r3["queue"]["events"])
         self.assertEqual(
             [e for e in self.read_logs() if e["type"] == "worker_failed" and e.get("worker_run_id") == first_run_id],
