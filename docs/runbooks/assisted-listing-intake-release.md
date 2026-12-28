@@ -85,26 +85,45 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
 
    ```bash
    PLAYWRIGHT_JSON_OUTPUT_NAME=/tmp/uat-report.json \
-     npx playwright test tests/e2e/operator-assisted-listing-intake.spec.ts --reporter=json
+     npx playwright test tests/e2e/operator-assisted-listing-intake.spec.ts \
+     --project=chromium --workers=1 --retries=0 --reporter=json
    python3 delivery_toolchain/release/assisted_listing_intake/run.py --phase uat \
      --uat-report /tmp/uat-report.json --output-dir docs/evidence/completion/ODP-INTAKE-RELEASE-001
    ```
 
-   Without a report the phase fails closed.
+   This phase reuses `delivery_toolchain/e2e/product_e2e_receipt.py`
+   (`parse_playwright_payload` and `normalize_repo_path`) and derives the
+   required case list directly from
+   `tests/e2e/operator-assisted-listing-intake.spec.ts` (8 unconditional cases
+   plus the 1 optional conditional native session case when invoked with its
+   owned scenario env). It fails closed on missing or malformed reports, zero
+   suites or tests, any skipped case, wrong or spoofed/same-basename paths,
+   missing required cases, undeclared cases in the target spec, missing runner
+   results, duplicate normalized test IDs, expected failures, retries or flaky
+   attempts (`retry != 0` or multiple attempts), `timedOut`/`interrupted`/
+   `failed` results, `spec.ok: false`, and contradictory `stats` (including
+   booleans or negative counts). Isolated fixtures used in unit or drill tests
+   do not count as official live UAT evidence.
 8. **cutover** — governed cutover gate. Recomputes the §12 register, flag
-   manifest, and live-evidence register. Two valid passing states:
+   manifest, and live-evidence register, and re-validates both `shadow.json`
+   (`validate_shadow_drill_result`) and `uat.json`
+   (`validate_uat_drill_result`), rejecting missing, stub, historical/old-format,
+   or tampered receipts. Two valid passing states:
    - **BLOCKED** (today's expected state): any §12 row pending or live
      runtime evidence unrecorded, with every production flag off and every
-     drill green;
+     drill (including valid UAT) green;
    - **AUTHORIZED** (`cutover_authorized: true`): every §12 row approved,
      live staging runtime evidence recorded, production canary units 3–7
-     each backed by a current passing live result, and every drill green.
+     each backed by a current passing live result, and every drill (including
+     valid UAT) green.
      The cutover gate compares the canary evidence digest with the current
      register and requires all prior phases from the same `--phase all`
      process. A stale or fabricated cached JSON report cannot authorize
-     release. `--phase cutover` alone is diagnostic and remains blocked.
+     release, and without valid UAT cutover cannot be authorized even when all
+     §12 approvals and live evidence are recorded. `--phase cutover` alone is
+     diagnostic and remains blocked.
    Any prematurely enabled flag, drifted approval/evidence row, or failed
-   drill fails this phase in either state.
+   drill (including invalid UAT) fails this phase in either state.
 
 Exit codes: `0` all executed phases passed (including cutover *correctly
 blocked*), `1` a phase failed, `2` governance-config drift (fail closed).

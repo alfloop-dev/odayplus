@@ -17,6 +17,7 @@ import sqlite3
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -48,12 +49,114 @@ def passing_shadow(config, tmp_path_factory) -> dict:
     )
 
 
-def _prior_passing(passing_shadow: dict) -> dict[str, dict]:
+def _uat_spec_entry(
+    title: str,
+    *,
+    file: str | None = None,
+    ok: Any = True,
+    status: str = "expected",
+    expected_status: str = "passed",
+    result_status: str = "passed",
+    retry: Any = 0,
+    attempts: list[dict] | None = None,
+    tests: list[dict] | None = None,
+    project_name: str = "chromium",
+) -> dict:
+    if tests is None:
+        raw_results = (
+            attempts
+            if attempts is not None
+            else [{"status": result_status, "duration": 10, "retry": retry}]
+        )
+        tests = [
+            {
+                "status": status,
+                "expectedStatus": expected_status,
+                "projectName": project_name,
+                "results": raw_results,
+            }
+        ]
+    entry: dict = {"title": title, "ok": ok, "tests": tests}
+    if file is not None:
+        entry["file"] = file
+    return entry
+
+
+def _build_valid_uat_report(
+    *,
+    raw_file: str = "operator-assisted-listing-intake.spec.ts",
+    include_optional: bool = False,
+    nested: bool = False,
+    inherit_file: bool = False,
+    extra_suites: list[dict] | None = None,
+) -> dict:
+    _norm_spec, required_cases, optional_cases = drills._load_expected_uat_cases()
+    case_ids = list(required_cases) + (list(optional_cases) if include_optional else [])
+    specs = [
+        _uat_spec_entry(
+            cid.split("::", 1)[1],
+            file=None if inherit_file else raw_file,
+        )
+        for cid in case_ids
+    ]
+    if nested:
+        mid = len(specs) // 2
+        suite: dict = {
+            "title": raw_file,
+            "file": raw_file,
+            "specs": specs[:mid],
+            "suites": [
+                {
+                    "title": "nested group",
+                    "specs": specs[mid:],
+                    "suites": [],
+                }
+            ],
+        }
+    else:
+        suite = {
+            "title": raw_file,
+            "file": raw_file,
+            "specs": specs,
+            "suites": [],
+        }
+    suites = [suite] + (list(extra_suites) if extra_suites else [])
+    expected_count = len(case_ids)
+    for extra in extra_suites or []:
+        def _count_tests(node: dict) -> int:
+            total = sum(len(s.get("tests") or []) for s in (node.get("specs") or []))
+            for child in node.get("suites") or []:
+                total += _count_tests(child)
+            return total
+
+        expected_count += _count_tests(extra)
+    return {
+        "suites": suites,
+        "stats": {
+            "expected": expected_count,
+            "skipped": 0,
+            "unexpected": 0,
+            "flaky": 0,
+        },
+    }
+
+
+@pytest.fixture(scope="module")
+def passing_uat(tmp_path_factory) -> dict:
+    report_path = tmp_path_factory.mktemp("passing-uat") / "uat-report.json"
+    report_path.write_text(json.dumps(_build_valid_uat_report()), encoding="utf-8")
+    result = drills.run_uat(tmp_path_factory.mktemp("passing-uat-work"), report_path=report_path)
+    assert result["passed"] is True, result
+    return result
+
+
+def _prior_passing(passing_shadow: dict, passing_uat: dict) -> dict[str, dict]:
     prior = {
         name: {"passed": True}
-        for name in ("readiness", "migration", "killswitch", "restore", "canary", "uat")
+        for name in ("readiness", "migration", "killswitch", "restore", "canary")
     }
     prior["shadow"] = copy.deepcopy(passing_shadow)
+    prior["uat"] = copy.deepcopy(passing_uat)
     return prior
 
 
@@ -1022,24 +1125,779 @@ def test_write_canary_halts_without_killswitch_proof(config, passing_shadow: dic
 def test_uat_fails_closed_without_report(tmp_path: Path) -> None:
     result = drills.run_uat(tmp_path / "uat", report_path=None)
     assert result["passed"] is False
+    assert result["parser"] == drills.UAT_PARSER_OWNER
+    assert result["denominator"] == 8
+    assert len(result["missing_cases"]) == 8
+    assert result["validation_errors"]
 
 
 def test_uat_rejects_report_with_failures(tmp_path: Path) -> None:
-    report = {
-        "stats": {"unexpected": 1},
+    _norm, required_cases, _opt = drills._load_expected_uat_cases()
+    target_title = required_cases[0].split("::", 1)[1]
+    report = _build_valid_uat_report()
+    report["suites"][0]["specs"][0] = _uat_spec_entry(
+        target_title,
+        file="operator-assisted-listing-intake.spec.ts",
+        ok=False,
+        status="unexpected",
+        expected_status="passed",
+        result_status="failed",
+    )
+    report["stats"]["expected"] = len(required_cases) - 1
+    report["stats"]["unexpected"] = 1
+    path = tmp_path / "report.json"
+    path.write_text(json.dumps(report), encoding="utf-8")
+    result = drills.run_uat(tmp_path / "uat", report_path=path)
+    assert result["passed"] is False
+    assert result["failed_cases"] == [required_cases[0]]
+    assert len(result["non_passing_cases"]) == 1
+    assert result["non_passing_cases"][0]["status"] == "failed"
+    assert result["target_spec_counts"]["failed"] == 1
+    assert result["target_spec_counts"]["passed"] == len(required_cases) - 1
+
+
+@pytest.mark.parametrize(
+    "label,raw_file,nested,inherit_file,include_optional",
+    [
+        ("bare_filename", "operator-assisted-listing-intake.spec.ts", False, False, False),
+        ("repo_relative", "tests/e2e/operator-assisted-listing-intake.spec.ts", False, False, False),
+        ("dot_relative", "./tests/e2e/operator-assisted-listing-intake.spec.ts", False, False, False),
+        ("abs_posix", "/tmp/worktree/tests/e2e/operator-assisted-listing-intake.spec.ts", False, False, False),
+        ("win_relative", r"tests\e2e\operator-assisted-listing-intake.spec.ts", False, False, False),
+        ("win_abs", r"C:\repo\tests\e2e\operator-assisted-listing-intake.spec.ts", False, False, False),
+        ("nested_inherited_file", "operator-assisted-listing-intake.spec.ts", True, True, False),
+        ("with_optional_native", "tests/e2e/operator-assisted-listing-intake.spec.ts", False, False, True),
+    ],
+)
+def test_uat_accepts_valid_canonical_reports(
+    tmp_path: Path,
+    label: str,
+    raw_file: str,
+    nested: bool,
+    inherit_file: bool,
+    include_optional: bool,
+) -> None:
+    report = _build_valid_uat_report(
+        raw_file=raw_file,
+        nested=nested,
+        inherit_file=inherit_file,
+        include_optional=include_optional,
+    )
+    path = tmp_path / f"{label}.json"
+    path.write_text(json.dumps(report), encoding="utf-8")
+    result = drills.run_uat(tmp_path / f"work-{label}", report_path=path)
+    assert result["passed"] is True, result
+    expected_target = 9 if include_optional else 8
+    assert result["denominator"] == 8
+    assert result["intake_spec_cases"] == expected_target
+    assert result["intake_spec_passed_cases"] == expected_target
+    assert result["total_cases"] == expected_target
+    assert result["passed_cases"] == expected_target
+    assert result["missing_cases"] == []
+    assert result["unexpected_spec_cases"] == []
+    assert result["non_passing_cases"] == []
+    assert result["failed_cases"] == []
+    assert result["parser_errors"] == []
+    assert result["validation_errors"] == []
+    ok, errors = drills.validate_uat_drill_result(result)
+    assert ok is True, errors
+
+
+def test_uat_accepts_multi_spec_passing_report(tmp_path: Path) -> None:
+    extra_suite = {
+        "title": "operator-governance.spec.ts",
+        "file": "tests/e2e/operator-governance.spec.ts",
+        "specs": [_uat_spec_entry("other passing spec case", file="tests/e2e/operator-governance.spec.ts")],
+        "suites": [],
+    }
+    report = _build_valid_uat_report(extra_suites=[extra_suite])
+    path = tmp_path / "multi-pass.json"
+    path.write_text(json.dumps(report), encoding="utf-8")
+    result = drills.run_uat(tmp_path / "uat", report_path=path)
+    assert result["passed"] is True, result
+    assert result["total_cases"] == 9
+    assert result["passed_cases"] == 9
+    assert result["intake_spec_cases"] == 8
+    assert result["intake_spec_passed_cases"] == 8
+    assert result["counts"]["total_specs"] == 2
+    assert result["target_spec_counts"]["total_specs"] == 1
+    ok, errors = drills.validate_uat_drill_result(result)
+    assert ok is True, errors
+
+
+def test_direct_run_cli_uat_phase_from_another_directory(tmp_path: Path) -> None:
+    import os
+    import subprocess
+    import sys
+
+    report_path = tmp_path / "uat-report.json"
+    out_dir = tmp_path / "out"
+    report_path.write_text(json.dumps(_build_valid_uat_report()), encoding="utf-8")
+    script = Path(__file__).resolve().parents[2] / "delivery_toolchain/release/assisted_listing_intake/run.py"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--phase",
+            "uat",
+            "--uat-report",
+            str(report_path),
+            "--output-dir",
+            str(out_dir),
+            "--work-dir",
+            str(tmp_path / "work"),
+        ],
+        cwd=tmp_path,
+        env={k: v for k, v in os.environ.items() if k != "PYTHONPATH"},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    summary = json.loads(proc.stdout)
+    assert summary["passed"] is True
+    assert summary["phase_status"]["uat"] is True
+    assert summary["uat_spec"] == drills.DEFAULT_UAT_SPEC
+    assert summary["uat_validation_errors"] == []
+
+
+@pytest.mark.parametrize("raw_content", ["", "{not-json", "[]", '"str"', "123", "null"])
+def test_uat_rejects_malformed_or_non_object_json(tmp_path: Path, raw_content: str) -> None:
+    path = tmp_path / "bad.json"
+    path.write_text(raw_content, encoding="utf-8")
+    result = drills.run_uat(tmp_path / "uat", report_path=path)
+    assert result["passed"] is False
+    assert result["validation_errors"]
+
+
+def test_uat_rejects_missing_and_unreadable_report_and_invalid_spec(tmp_path: Path) -> None:
+    missing = drills.run_uat(tmp_path / "uat", report_path=tmp_path / "nope.json")
+    assert missing["passed"] is False
+    dir_path = tmp_path / "as-dir"
+    dir_path.mkdir()
+    as_dir = drills.run_uat(tmp_path / "uat", report_path=dir_path)
+    assert as_dir["passed"] is False
+    bad_spec = drills.run_uat(
+        tmp_path / "uat",
+        report_path=tmp_path / "nope.json",
+        spec="fake-tests/e2e/operator-assisted-listing-intake.spec.ts",
+    )
+    assert bad_spec["passed"] is False
+    assert "not a valid canonical path" in bad_spec["error"]
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "tests/e2e/subdir/operator-assisted-listing-intake.spec.ts",
+        "tests/integration/operator-assisted-listing-intake.spec.ts",
+        "fake-operator-assisted-listing-intake.spec.ts",
+        "tests/e2e/operator-assisted-listing-intake-a11y.spec.ts",
+        "other/operator-assisted-listing-intake.spec.ts",
+        "fake-tests/e2e/operator-assisted-listing-intake.spec.ts",
+        "evil/tests/e2e/operator-assisted-listing-intake.spec.ts",
+        "/tmp/fake-tests/e2e/operator-assisted-listing-intake.spec.ts",
+    ],
+)
+def test_uat_rejects_wrong_same_basename_and_spoofed_paths(tmp_path: Path, bad_path: str) -> None:
+    report = _build_valid_uat_report(raw_file=bad_path)
+    path = tmp_path / "spoof.json"
+    path.write_text(json.dumps(report), encoding="utf-8")
+    result = drills.run_uat(tmp_path / "uat", report_path=path)
+    assert result["passed"] is False, bad_path
+    assert result["validation_errors"], bad_path
+
+
+def test_uat_rejects_former_false_passes_via_cli(tmp_path: Path, capsys) -> None:
+    from delivery_toolchain.release.assisted_listing_intake import run as release_run
+
+    _norm, required_cases, _opt = drills._load_expected_uat_cases()
+    # Former false pass 1: all skipped with ok=True and unexpected=0
+    fp1 = _build_valid_uat_report()
+    for spec_node in fp1["suites"][0]["specs"]:
+        spec_node["ok"] = True
+        spec_node["tests"][0]["status"] = "skipped"
+        spec_node["tests"][0]["expectedStatus"] = "skipped"
+        spec_node["tests"][0]["results"] = [{"status": "skipped", "duration": 0, "retry": 0}]
+    fp1["stats"] = {"expected": 0, "skipped": len(required_cases), "unexpected": 0, "flaky": 0}
+
+    # Former false pass 2: wrong filename substring with 1 unrelated passing case
+    fp2 = {
+        "stats": {"expected": 1, "skipped": 0, "unexpected": 0, "flaky": 0},
         "suites": [
             {
+                "file": "tests/e2e/subdir/fake-operator-assisted-listing-intake.spec.ts",
                 "specs": [
-                    {"title": "case", "ok": False, "file": "operator-assisted-listing-intake.spec.ts"}
-                ]
+                    _uat_spec_entry(
+                        "unrelated case",
+                        file="tests/e2e/subdir/fake-operator-assisted-listing-intake.spec.ts",
+                    )
+                ],
+                "suites": [],
             }
         ],
     }
-    path = tmp_path / "report.json"
-    path.write_text(json.dumps(report))
-    result = drills.run_uat(tmp_path / "uat", report_path=path)
-    assert result["passed"] is False
-    assert result["failed_cases"] == ["case"]
+
+    # Explicit failure control
+    ctrl = _build_valid_uat_report()
+    ctrl["suites"][0]["specs"][0]["ok"] = False
+    ctrl["suites"][0]["specs"][0]["tests"][0]["status"] = "unexpected"
+    ctrl["suites"][0]["specs"][0]["tests"][0]["results"] = [
+        {"status": "failed", "duration": 5, "retry": 0}
+    ]
+    ctrl["stats"] = {"expected": len(required_cases) - 1, "skipped": 0, "unexpected": 1, "flaky": 0}
+
+    for label, payload in (("all_skipped", fp1), ("wrong_substring", fp2), ("explicit_fail", ctrl)):
+        report_path = tmp_path / f"{label}.json"
+        out_dir = tmp_path / f"out-{label}"
+        work_dir = tmp_path / f"work-{label}"
+        report_path.write_text(json.dumps(payload), encoding="utf-8")
+        rc = release_run.main(
+            [
+                "--phase",
+                "uat",
+                "--uat-report",
+                str(report_path),
+                "--output-dir",
+                str(out_dir),
+                "--work-dir",
+                str(work_dir),
+            ]
+        )
+        captured = capsys.readouterr()
+        assert rc == 1, label
+        summary = json.loads(captured.out)
+        assert summary["passed"] is False, label
+        assert summary["phase_status"]["uat"] is False, label
+        saved = json.loads((out_dir / "uat.json").read_text(encoding="utf-8"))
+        assert saved["passed"] is False, label
+        assert saved["validation_errors"], label
+
+
+def test_uat_rejects_zero_suites_zero_tests_partial_skipped_and_unexpected(tmp_path: Path) -> None:
+    _norm, required_cases, optional_cases = drills._load_expected_uat_cases()
+    cases: list[tuple[str, dict]] = []
+
+    cases.append(("zero_suites", {"suites": [], "stats": {"expected": 0, "skipped": 0, "unexpected": 0, "flaky": 0}}))
+    cases.append(
+        (
+            "zero_tests",
+            {
+                "suites": [{"title": "operator-assisted-listing-intake.spec.ts", "file": "operator-assisted-listing-intake.spec.ts", "specs": [], "suites": []}],
+                "stats": {"expected": 0, "skipped": 0, "unexpected": 0, "flaky": 0},
+            },
+        )
+    )
+
+    partial = _build_valid_uat_report()
+    partial["suites"][0]["specs"].pop()
+    partial["stats"]["expected"] = len(required_cases) - 1
+    cases.append(("partial_7_of_8", partial))
+
+    partial_plus_opt = _build_valid_uat_report(include_optional=True)
+    partial_plus_opt["suites"][0]["specs"].pop(0)
+    partial_plus_opt["stats"]["expected"] = len(required_cases)
+    cases.append(("partial_7_req_plus_1_opt", partial_plus_opt))
+
+    one_skipped = _build_valid_uat_report()
+    one_skipped["suites"][0]["specs"][0]["tests"][0]["status"] = "skipped"
+    one_skipped["suites"][0]["specs"][0]["tests"][0]["expectedStatus"] = "skipped"
+    one_skipped["suites"][0]["specs"][0]["tests"][0]["results"] = [{"status": "skipped", "duration": 0, "retry": 0}]
+    one_skipped["stats"]["expected"] = len(required_cases) - 1
+    one_skipped["stats"]["skipped"] = 1
+    cases.append(("single_skipped", one_skipped))
+
+    undeclared = _build_valid_uat_report()
+    undeclared["suites"][0]["specs"].append(
+        _uat_spec_entry("fabricated undeclared case", file="operator-assisted-listing-intake.spec.ts")
+    )
+    undeclared["stats"]["expected"] = len(required_cases) + 1
+    cases.append(("undeclared_case", undeclared))
+
+    assert len(optional_cases) == 1
+    for label, payload in cases:
+        path = tmp_path / f"{label}.json"
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        result = drills.run_uat(tmp_path / f"work-{label}", report_path=path)
+        assert result["passed"] is False, label
+        assert result["validation_errors"], label
+
+
+@pytest.mark.parametrize("case", ["empty_tests", "missing_tests", "empty_results", "missing_results", "non_object_result"])
+def test_uat_rejects_missing_or_malformed_results(tmp_path: Path, case: str) -> None:
+    report = _build_valid_uat_report()
+    spec_node = report["suites"][0]["specs"][0]
+    if case == "empty_tests":
+        spec_node["tests"] = []
+    elif case == "missing_tests":
+        spec_node.pop("tests")
+    elif case == "empty_results":
+        spec_node["tests"][0]["results"] = []
+    elif case == "missing_results":
+        spec_node["tests"][0].pop("results")
+    else:
+        spec_node["tests"][0]["results"] = ["not-a-dict"]
+    path = tmp_path / f"missing-{case}.json"
+    path.write_text(json.dumps(report), encoding="utf-8")
+    result = drills.run_uat(tmp_path / f"work-{case}", report_path=path)
+    assert result["passed"] is False, case
+    assert result["validation_errors"], case
+
+
+@pytest.mark.parametrize("case", ["same_suite", "nested_suite", "mixed_raw_paths", "multiple_tests_entries"])
+def test_uat_rejects_duplicate_test_ids(tmp_path: Path, case: str) -> None:
+    report = _build_valid_uat_report()
+    dup_spec = copy.deepcopy(report["suites"][0]["specs"][0])
+    if case == "same_suite":
+        report["suites"][0]["specs"].append(dup_spec)
+    elif case == "nested_suite":
+        report["suites"][0]["suites"] = [{"title": "nested", "specs": [dup_spec], "suites": []}]
+    elif case == "mixed_raw_paths":
+        dup_spec["file"] = "tests/e2e/operator-assisted-listing-intake.spec.ts"
+        report["suites"][0]["specs"].append(dup_spec)
+    else:
+        report["suites"][0]["specs"][0]["tests"].append(
+            copy.deepcopy(report["suites"][0]["specs"][0]["tests"][0])
+        )
+    report["stats"]["expected"] += 1
+    path = tmp_path / f"dup-{case}.json"
+    path.write_text(json.dumps(report), encoding="utf-8")
+    result = drills.run_uat(tmp_path / f"work-{case}", report_path=path)
+    assert result["passed"] is False, case
+    assert any("duplicate" in err for err in result["parser_errors"]), case
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "expected_failure_matching_stats",
+        "expected_failure_forged_stats",
+        "flaky_two_attempts",
+        "two_passed_attempts",
+        "retry_1",
+        "retry_bool_true",
+        "retry_none",
+        "timed_out",
+        "interrupted",
+    ],
+)
+def test_uat_rejects_expected_failure_retry_flaky_timeout_and_interrupted(
+    tmp_path: Path, case: str
+) -> None:
+    _norm, required_cases, _opt = drills._load_expected_uat_cases()
+    report = _build_valid_uat_report()
+    target_id = required_cases[0]
+    test_node = report["suites"][0]["specs"][0]["tests"][0]
+    n = len(required_cases)
+
+    if case == "expected_failure_matching_stats":
+        test_node["status"] = "expected"
+        test_node["expectedStatus"] = "failed"
+        test_node["results"] = [{"status": "failed", "duration": 10, "retry": 0}]
+        report["stats"] = {"expected": n - 1, "skipped": 0, "unexpected": 1, "flaky": 0}
+    elif case == "expected_failure_forged_stats":
+        test_node["status"] = "expected"
+        test_node["expectedStatus"] = "failed"
+        test_node["results"] = [{"status": "failed", "duration": 10, "retry": 0}]
+        report["stats"] = {"expected": n, "skipped": 0, "unexpected": 0, "flaky": 0}
+    elif case == "flaky_two_attempts":
+        test_node["status"] = "flaky"
+        test_node["results"] = [
+            {"status": "failed", "duration": 10, "retry": 0},
+            {"status": "passed", "duration": 12, "retry": 1},
+        ]
+        report["stats"] = {"expected": n - 1, "skipped": 0, "unexpected": 0, "flaky": 1}
+    elif case == "two_passed_attempts":
+        test_node["status"] = "expected"
+        test_node["results"] = [
+            {"status": "passed", "duration": 10, "retry": 0},
+            {"status": "passed", "duration": 12, "retry": 1},
+        ]
+        report["stats"] = {"expected": n, "skipped": 0, "unexpected": 0, "flaky": 0}
+    elif case == "retry_1":
+        test_node["results"] = [{"status": "passed", "duration": 10, "retry": 1}]
+    elif case == "retry_bool_true":
+        test_node["results"] = [{"status": "passed", "duration": 10, "retry": True}]
+    elif case == "retry_none":
+        test_node["results"] = [{"status": "passed", "duration": 10, "retry": None}]
+    elif case == "timed_out":
+        report["suites"][0]["specs"][0]["ok"] = False
+        test_node["status"] = "unexpected"
+        test_node["results"] = [{"status": "timedOut", "duration": 120000, "retry": 0}]
+        report["stats"] = {"expected": n - 1, "skipped": 0, "unexpected": 1, "flaky": 0}
+    elif case == "interrupted":
+        report["suites"][0]["specs"][0]["ok"] = False
+        test_node["status"] = "unexpected"
+        test_node["results"] = [{"status": "interrupted", "duration": 500, "retry": 0}]
+        report["stats"] = {"expected": n - 1, "skipped": 0, "unexpected": 1, "flaky": 0}
+
+    path = tmp_path / f"{case}.json"
+    path.write_text(json.dumps(report), encoding="utf-8")
+    result = drills.run_uat(tmp_path / f"work-{case}", report_path=path)
+    assert result["passed"] is False, case
+    assert target_id in result["failed_cases"], case
+    assert result["non_passing_cases"], case
+    if case == "timed_out":
+        assert result["target_spec_counts"]["timed_out"] == 1
+    elif case == "interrupted":
+        assert result["target_spec_counts"]["interrupted"] == 1
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing_stats",
+        "expected_mismatch",
+        "skipped_mismatch",
+        "unexpected_mismatch",
+        "flaky_mismatch",
+        "negative_stats",
+        "bool_stats",
+        "spec_ok_false",
+        "spec_ok_non_bool",
+        "non_string_suite_file",
+        "non_string_spec_file",
+    ],
+)
+def test_uat_rejects_stats_and_metadata_contradictions(tmp_path: Path, case: str) -> None:
+    report = _build_valid_uat_report()
+    if case == "missing_stats":
+        report.pop("stats")
+    elif case == "expected_mismatch":
+        report["stats"]["expected"] += 1
+    elif case == "skipped_mismatch":
+        report["stats"]["skipped"] = 1
+    elif case == "unexpected_mismatch":
+        report["stats"]["unexpected"] = 1
+    elif case == "flaky_mismatch":
+        report["stats"]["flaky"] = 1
+    elif case == "negative_stats":
+        report["stats"]["skipped"] = -1
+    elif case == "bool_stats":
+        report["stats"]["skipped"] = False
+    elif case == "spec_ok_false":
+        report["suites"][0]["specs"][0]["ok"] = False
+    elif case == "spec_ok_non_bool":
+        report["suites"][0]["specs"][0]["ok"] = "true"
+    elif case == "non_string_suite_file":
+        report["suites"][0]["file"] = 123
+    elif case == "non_string_spec_file":
+        report["suites"][0]["specs"][0]["file"] = ["operator-assisted-listing-intake.spec.ts"]
+
+    path = tmp_path / f"contradict-{case}.json"
+    path.write_text(json.dumps(report), encoding="utf-8")
+    result = drills.run_uat(tmp_path / f"work-{case}", report_path=path)
+    assert result["passed"] is False, case
+    assert result["validation_errors"], case
+
+
+@pytest.mark.parametrize("other_outcome", ["failed", "skipped", "flaky"])
+def test_uat_rejects_multi_spec_report_with_non_passing_sibling(
+    tmp_path: Path, other_outcome: str
+) -> None:
+    _norm, required_cases, _opt = drills._load_expected_uat_cases()
+    if other_outcome == "failed":
+        other_spec = _uat_spec_entry(
+            "sibling failed",
+            file="tests/e2e/operator-governance.spec.ts",
+            ok=False,
+            status="unexpected",
+            result_status="failed",
+        )
+        stats = {"expected": len(required_cases), "skipped": 0, "unexpected": 1, "flaky": 0}
+    elif other_outcome == "skipped":
+        other_spec = _uat_spec_entry(
+            "sibling skipped",
+            file="tests/e2e/operator-governance.spec.ts",
+            status="skipped",
+            expected_status="skipped",
+            result_status="skipped",
+        )
+        stats = {"expected": len(required_cases), "skipped": 1, "unexpected": 0, "flaky": 0}
+    else:
+        other_spec = _uat_spec_entry(
+            "sibling flaky",
+            file="tests/e2e/operator-governance.spec.ts",
+            status="flaky",
+            attempts=[
+                {"status": "failed", "duration": 5, "retry": 0},
+                {"status": "passed", "duration": 6, "retry": 1},
+            ],
+        )
+        stats = {"expected": len(required_cases), "skipped": 0, "unexpected": 0, "flaky": 1}
+
+    extra_suite = {
+        "title": "operator-governance.spec.ts",
+        "file": "tests/e2e/operator-governance.spec.ts",
+        "specs": [other_spec],
+        "suites": [],
+    }
+    report = _build_valid_uat_report(extra_suites=[extra_suite])
+    report["stats"] = stats
+    path = tmp_path / f"sibling-{other_outcome}.json"
+    path.write_text(json.dumps(report), encoding="utf-8")
+    result = drills.run_uat(tmp_path / f"work-{other_outcome}", report_path=path)
+    assert result["passed"] is False, other_outcome
+    assert result["intake_spec_passed_cases"] == len(required_cases)
+    assert result["failed_cases"] == [f"tests/e2e/operator-governance.spec.ts::sibling {other_outcome}"]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "stub",
+        "historical_flaky_format",
+        "missing_case_in_results",
+        "nonzero_retry_in_results",
+        "shrunk_denominator",
+        "shrunk_counts",
+        "wrong_spec",
+        "wrong_parser",
+        "stats_mismatch",
+        "bool_stats",
+        "non_empty_validation_errors",
+        "non_none_error",
+    ],
+)
+def test_validate_uat_drill_result_rejects_tampered_receipts(
+    passing_uat: dict, case: str
+) -> None:
+    if case == "stub":
+        candidate = {"passed": True}
+    elif case == "historical_flaky_format":
+        candidate = {
+            "drill": "uat",
+            "failed_cases": [],
+            "intake_spec_cases": 8,
+            "passed": True,
+            "report": "docs/evidence/completion/ODP-INTAKE-RELEASE-001/uat-playwright-report.json",
+            "spec": drills.DEFAULT_UAT_SPEC,
+            "stats": {"expected": 7, "flaky": 1, "skipped": 0, "unexpected": 0},
+            "total_cases": 8,
+        }
+    else:
+        candidate = copy.deepcopy(passing_uat)
+        if case == "missing_case_in_results":
+            candidate["case_results"].pop()
+        elif case == "nonzero_retry_in_results":
+            candidate["case_results"][0]["attempts"][0]["retry"] = 1
+        elif case == "shrunk_denominator":
+            candidate["denominator"] = 1
+        elif case == "shrunk_counts":
+            candidate["counts"]["total_tests"] = 1
+            candidate["counts"]["passed"] = 1
+        elif case == "wrong_spec":
+            candidate["spec"] = "tests/e2e/operator-governance.spec.ts"
+        elif case == "wrong_parser":
+            candidate["parser"] = "custom-parser"
+        elif case == "stats_mismatch":
+            candidate["stats"]["expected"] = 1
+        elif case == "bool_stats":
+            candidate["stats"]["skipped"] = False
+        elif case == "non_empty_validation_errors":
+            candidate["validation_errors"] = ["tampered"]
+        elif case == "non_none_error":
+            candidate["error"] = "failure"
+
+    ok, errors = drills.validate_uat_drill_result(candidate)
+    assert ok is False, case
+    assert errors, case
+
+
+def test_cutover_rejects_invalid_uat_even_when_approved_and_live(
+    infra_copy: Path, passing_shadow: dict, passing_uat: dict, tmp_path: Path
+) -> None:
+    from delivery_toolchain.release.assisted_listing_intake.run import run_cutover_gate
+
+    _approve_all_authority(infra_copy)
+    _record_live_evidence(infra_copy, canary_units=[_live_unit(u) for u in (3, 4, 5, 6, 7)])
+    cfg = load_release_config(infra_copy)
+    canary = drills.run_write_canary(
+        cfg,
+        tmp_path / "canary",
+        shadow_result=copy.deepcopy(passing_shadow),
+        migration_result={"blocking_findings": 0},
+        killswitch_result={"kill_switch_verified": True},
+        authority_report=check_release_authority(cfg),
+        live_evidence_report=check_live_runtime_evidence(cfg),
+    )
+    historical_uat = {
+        "drill": "uat",
+        "passed": True,
+        "spec": drills.DEFAULT_UAT_SPEC,
+        "stats": {"expected": 7, "flaky": 1, "skipped": 0, "unexpected": 0},
+        "total_cases": 8,
+        "intake_spec_cases": 8,
+        "failed_cases": [],
+    }
+    for label, bad_uat in (
+        ("missing", None),
+        ("stub", {"passed": True}),
+        ("historical", historical_uat),
+        ("failed", {**copy.deepcopy(passing_uat), "passed": False}),
+    ):
+        prior = _prior_passing(passing_shadow, passing_uat)
+        prior["canary"] = canary
+        if bad_uat is None:
+            prior.pop("uat")
+        else:
+            prior["uat"] = bad_uat
+        result = run_cutover_gate(
+            cfg, tmp_path / f"cutover-{label}", prior, fresh_phase_names=set(prior)
+        )
+        assert result["drill_gates"]["uat"] is False, label
+        assert "uat" in result["failed_drills"], label
+        assert result["uat_validation_errors"], label
+        assert result["cutover_blocked"] is True, label
+        assert result["cutover_authorized"] is False, label
+        assert result["passed"] is False, label
+
+
+def test_run_cli_cutover_rejects_bad_cached_uat_receipts(
+    passing_shadow: dict, tmp_path: Path, capsys
+) -> None:
+    from delivery_toolchain.release.assisted_listing_intake import run as release_run
+
+    out_dir = tmp_path / "out"
+    work_dir = tmp_path / "work"
+    out_dir.mkdir(parents=True)
+    for name in ("readiness", "migration", "killswitch", "restore", "canary"):
+        (out_dir / f"{name}.json").write_text(json.dumps({"passed": True}), encoding="utf-8")
+    (out_dir / "shadow.json").write_text(json.dumps(passing_shadow), encoding="utf-8")
+    uat_path = out_dir / "uat.json"
+
+    historical = {
+        "drill": "uat",
+        "passed": True,
+        "stats": {"expected": 7, "flaky": 1, "skipped": 0, "unexpected": 0},
+        "total_cases": 8,
+        "intake_spec_cases": 8,
+        "failed_cases": [],
+    }
+    for label, raw in (
+        ("missing", None),
+        ("malformed", "{bad-json"),
+        ("stub", json.dumps({"passed": True})),
+        ("historical", json.dumps(historical)),
+    ):
+        if raw is None:
+            if uat_path.exists():
+                uat_path.unlink()
+        else:
+            uat_path.write_text(raw, encoding="utf-8")
+        rc = release_run.main(
+            ["--phase", "cutover", "--output-dir", str(out_dir), "--work-dir", str(work_dir / label)]
+        )
+        captured = capsys.readouterr()
+        assert rc == 1, label
+        summary = json.loads(captured.out)
+        assert summary["passed"] is False, label
+        assert summary["cutover_authorized"] is False, label
+        saved = json.loads((out_dir / "cutover.json").read_text(encoding="utf-8"))
+        assert saved["drill_gates"]["uat"] is False, label
+        assert saved["uat_validation_errors"], label
+
+
+def test_run_cli_all_phase_uat_propagation_pending_and_approved(
+    infra_copy: Path, tmp_path: Path, capsys
+) -> None:
+    from delivery_toolchain.release.assisted_listing_intake import run as release_run
+
+    _norm, required_cases, _opt = drills._load_expected_uat_cases()
+    valid_report = tmp_path / "valid-uat.json"
+    valid_report.write_text(json.dumps(_build_valid_uat_report()), encoding="utf-8")
+
+    # 1. Missing --uat-report -> fail closed
+    rc = release_run.main(
+        ["--phase", "all", "--output-dir", str(tmp_path / "all-no-uat"), "--work-dir", str(tmp_path / "w-no-uat")]
+    )
+    summary = json.loads(capsys.readouterr().out)
+    assert rc == 1
+    assert summary["passed"] is False
+    assert summary["phase_status"]["uat"] is False
+    assert summary["cutover_authorized"] is False
+
+    # 2. Invalid --uat-report (all skipped, wrong path, partial) -> fail closed
+    skipped = _build_valid_uat_report()
+    for s in skipped["suites"][0]["specs"]:
+        s["tests"][0]["status"] = "skipped"
+        s["tests"][0]["expectedStatus"] = "skipped"
+        s["tests"][0]["results"] = [{"status": "skipped", "duration": 0, "retry": 0}]
+    skipped["stats"] = {"expected": 0, "skipped": len(required_cases), "unexpected": 0, "flaky": 0}
+    wrong_path = _build_valid_uat_report(raw_file="tests/e2e/subdir/operator-assisted-listing-intake.spec.ts")
+    partial = _build_valid_uat_report()
+    partial["suites"][0]["specs"].pop()
+    partial["stats"]["expected"] = len(required_cases) - 1
+
+    # Prepare approved + live evidence infra copy
+    _approve_all_authority(infra_copy)
+    _record_live_evidence(infra_copy, canary_units=[_live_unit(u) for u in (3, 4, 5, 6, 7)])
+
+    for label, payload in (("skipped", skipped), ("wrong_path", wrong_path), ("partial", partial)):
+        bad_report = tmp_path / f"bad-{label}.json"
+        bad_report.write_text(json.dumps(payload), encoding="utf-8")
+        # Pending governance
+        rc_p = release_run.main(
+            [
+                "--phase", "all",
+                "--uat-report", str(bad_report),
+                "--output-dir", str(tmp_path / f"all-p-{label}"),
+                "--work-dir", str(tmp_path / f"w-p-{label}"),
+            ]
+        )
+        sum_p = json.loads(capsys.readouterr().out)
+        assert rc_p == 1, label
+        assert sum_p["phase_status"]["uat"] is False, label
+        assert sum_p["cutover_authorized"] is False, label
+        assert sum_p["cutover_blocked"] is True, label
+        # Approved + live evidence governance must still block cutover on bad UAT
+        rc_a = release_run.main(
+            [
+                "--phase", "all",
+                "--infra-dir", str(infra_copy),
+                "--uat-report", str(bad_report),
+                "--output-dir", str(tmp_path / f"all-a-{label}"),
+                "--work-dir", str(tmp_path / f"w-a-{label}"),
+            ]
+        )
+        sum_a = json.loads(capsys.readouterr().out)
+        assert rc_a == 1, label
+        assert sum_a["phase_status"]["uat"] is False, label
+        assert sum_a["cutover_authorized"] is False, label
+        assert sum_a["cutover_blocked"] is True, label
+
+    # 3. Valid isolated report + default pending governance -> exit 0, cutover blocked
+    rc_ok_pending = release_run.main(
+        [
+            "--phase", "all",
+            "--uat-report", str(valid_report),
+            "--output-dir", str(tmp_path / "all-ok-pending"),
+            "--work-dir", str(tmp_path / "w-ok-pending"),
+        ]
+    )
+    sum_ok_pending = json.loads(capsys.readouterr().out)
+    assert rc_ok_pending == 0
+    assert sum_ok_pending["passed"] is True
+    assert sum_ok_pending["phase_status"]["uat"] is True
+    assert sum_ok_pending["cutover_blocked"] is True
+    assert sum_ok_pending["cutover_authorized"] is False
+
+    # 4. Valid isolated report + approved §12 + live evidence + full canary ladder -> authorized
+    rc_ok_auth = release_run.main(
+        [
+            "--phase", "all",
+            "--infra-dir", str(infra_copy),
+            "--uat-report", str(valid_report),
+            "--output-dir", str(tmp_path / "all-ok-auth"),
+            "--work-dir", str(tmp_path / "w-ok-auth"),
+        ]
+    )
+    sum_ok_auth = json.loads(capsys.readouterr().out)
+    assert rc_ok_auth == 0
+    assert sum_ok_auth["passed"] is True
+    assert sum_ok_auth["phase_status"]["uat"] is True
+    assert sum_ok_auth["cutover_blocked"] is False
+    assert sum_ok_auth["cutover_authorized"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -1320,13 +2178,13 @@ def test_canary_recorded_live_failure_fails_ladder(
 
 
 def test_cutover_blocked_without_live_evidence_even_when_approved(
-    infra_copy: Path, passing_shadow: dict, tmp_path: Path
+    infra_copy: Path, passing_shadow: dict, passing_uat: dict, tmp_path: Path
 ) -> None:
     from delivery_toolchain.release.assisted_listing_intake.run import run_cutover_gate
 
     _approve_all_authority(infra_copy)
     cfg = load_release_config(infra_copy)
-    prior = _prior_passing(passing_shadow)
+    prior = _prior_passing(passing_shadow, passing_uat)
     result = run_cutover_gate(cfg, tmp_path, prior, fresh_phase_names=set(prior))
     assert result["cutover_blocked"] is True
     assert result["cutover_authorized"] is False
@@ -1336,7 +2194,7 @@ def test_cutover_blocked_without_live_evidence_even_when_approved(
 
 
 def test_cutover_authorized_when_approvals_and_live_evidence_recorded(
-    infra_copy: Path, passing_shadow: dict, tmp_path: Path
+    infra_copy: Path, passing_shadow: dict, passing_uat: dict, tmp_path: Path
 ) -> None:
     """Cutover unblocks only after approvals and the full live ladder."""
     from delivery_toolchain.release.assisted_listing_intake.run import run_cutover_gate
@@ -1344,7 +2202,7 @@ def test_cutover_authorized_when_approvals_and_live_evidence_recorded(
     _approve_all_authority(infra_copy)
     _record_live_evidence(infra_copy, canary_units=[_live_unit(u) for u in (3, 4, 5, 6, 7)])
     cfg = load_release_config(infra_copy)
-    prior = _prior_passing(passing_shadow)
+    prior = _prior_passing(passing_shadow, passing_uat)
     prior["canary"] = drills.run_write_canary(
         cfg,
         tmp_path / "canary",
@@ -1369,7 +2227,7 @@ def test_cutover_authorized_when_approvals_and_live_evidence_recorded(
 
 
 def test_cutover_rejects_forged_cached_canary_summary(
-    infra_copy: Path, passing_shadow: dict, tmp_path: Path
+    infra_copy: Path, passing_shadow: dict, passing_uat: dict, tmp_path: Path
 ) -> None:
     from delivery_toolchain.release.assisted_listing_intake.run import run_cutover_gate
 
@@ -1379,7 +2237,7 @@ def test_cutover_rejects_forged_cached_canary_summary(
     )
     cfg = load_release_config(infra_copy)
     live = check_live_runtime_evidence(cfg)
-    prior = _prior_passing(passing_shadow)
+    prior = _prior_passing(passing_shadow, passing_uat)
     prior["canary"] = {
         "passed": True,
         "production_ladder_complete": True,
@@ -1397,7 +2255,7 @@ def test_cutover_rejects_forged_cached_canary_summary(
 
 
 def test_cutover_blocks_until_all_live_canary_results_are_recorded(
-    infra_copy: Path, passing_shadow: dict, tmp_path: Path
+    infra_copy: Path, passing_shadow: dict, passing_uat: dict, tmp_path: Path
 ) -> None:
     from delivery_toolchain.release.assisted_listing_intake.run import run_cutover_gate
 
@@ -1413,7 +2271,7 @@ def test_cutover_blocks_until_all_live_canary_results_are_recorded(
         authority_report=check_release_authority(cfg),
         live_evidence_report=check_live_runtime_evidence(cfg),
     )
-    prior = _prior_passing(passing_shadow)
+    prior = _prior_passing(passing_shadow, passing_uat)
     forged_canary = dict(canary)
     forged_canary["production_ladder_complete"] = True
     prior["canary"] = forged_canary
@@ -1427,7 +2285,7 @@ def test_cutover_blocks_until_all_live_canary_results_are_recorded(
 
 
 def test_cutover_rejects_stale_canary_evidence(
-    infra_copy: Path, passing_shadow: dict, tmp_path: Path
+    infra_copy: Path, passing_shadow: dict, passing_uat: dict, tmp_path: Path
 ) -> None:
     from delivery_toolchain.release.assisted_listing_intake.run import run_cutover_gate
 
@@ -1449,7 +2307,7 @@ def test_cutover_rejects_stale_canary_evidence(
     evidence["evidence_ref"] = "gs://odp-release-evidence/intake-v1/live/re-attested/"
     evidence_path.write_text(yaml.safe_dump(evidence))
     current_cfg = load_release_config(infra_copy)
-    prior = _prior_passing(passing_shadow)
+    prior = _prior_passing(passing_shadow, passing_uat)
     prior["canary"] = stale_canary
     result = run_cutover_gate(
         current_cfg, tmp_path, prior, fresh_phase_names=set(prior)
@@ -1460,7 +2318,7 @@ def test_cutover_rejects_stale_canary_evidence(
 
 
 def test_cutover_blocks_when_live_error_budget_is_exhausted(
-    infra_copy: Path, passing_shadow: dict, tmp_path: Path
+    infra_copy: Path, passing_shadow: dict, passing_uat: dict, tmp_path: Path
 ) -> None:
     from delivery_toolchain.release.assisted_listing_intake.run import run_cutover_gate
 
@@ -1480,7 +2338,7 @@ def test_cutover_blocks_when_live_error_budget_is_exhausted(
         authority_report=check_release_authority(cfg),
         live_evidence_report=check_live_runtime_evidence(cfg),
     )
-    prior = _prior_passing(passing_shadow)
+    prior = _prior_passing(passing_shadow, passing_uat)
     forged_canary = dict(canary)
     forged_canary["production_ladder_complete"] = True
     prior["canary"] = forged_canary
@@ -1493,10 +2351,12 @@ def test_cutover_blocks_when_live_error_budget_is_exhausted(
     assert any("production canary register incomplete" in reason for reason in result["blocked_reasons"])
 
 
-def test_cutover_gate_blocks_while_pending(config, passing_shadow: dict, tmp_path: Path) -> None:
+def test_cutover_gate_blocks_while_pending(
+    config, passing_shadow: dict, passing_uat: dict, tmp_path: Path
+) -> None:
     from delivery_toolchain.release.assisted_listing_intake.run import run_cutover_gate
 
-    prior = _prior_passing(passing_shadow)
+    prior = _prior_passing(passing_shadow, passing_uat)
     result = run_cutover_gate(
         config, tmp_path, prior, fresh_phase_names=set(prior)
     )
@@ -1514,7 +2374,7 @@ def test_cutover_gate_blocks_while_pending(config, passing_shadow: dict, tmp_pat
 
 
 def test_shadow_validation_rejects_legacy_stub_and_forged_receipts(
-    config, passing_shadow: dict, tmp_path: Path
+    config, passing_shadow: dict, passing_uat: dict, tmp_path: Path
 ) -> None:
     from delivery_toolchain.release.assisted_listing_intake.run import run_cutover_gate
 
@@ -1562,7 +2422,7 @@ def test_shadow_validation_rejects_legacy_stub_and_forged_receipts(
             for entry in canary["not_executed_targets"]
         ), label
 
-        prior = _prior_passing(passing_shadow)
+        prior = _prior_passing(passing_shadow, passing_uat)
         prior["shadow"] = candidate
         cutover = run_cutover_gate(config, tmp_path / f"cutover-{label}", prior, fresh_phase_names=set(prior))
         assert cutover["drill_gates"]["shadow"] is False, label
@@ -1577,7 +2437,7 @@ def test_shadow_validation_rejects_legacy_stub_and_forged_receipts(
 
 
 def test_run_cli_rejects_old_incomplete_and_malformed_shadow_receipts(
-    tmp_path: Path, capsys
+    passing_uat: dict, tmp_path: Path, capsys
 ) -> None:
     from delivery_toolchain.release.assisted_listing_intake import run as release_run
 
@@ -1586,8 +2446,9 @@ def test_run_cli_rejects_old_incomplete_and_malformed_shadow_receipts(
     out_dir.mkdir(parents=True)
 
     # Seed valid sibling receipts so only shadow.json is defective.
-    for name in ("readiness", "migration", "killswitch", "restore", "canary", "uat"):
+    for name in ("readiness", "migration", "killswitch", "restore", "canary"):
         (out_dir / f"{name}.json").write_text(json.dumps({"passed": True}), encoding="utf-8")
+    (out_dir / "uat.json").write_text(json.dumps(passing_uat), encoding="utf-8")
 
     old_receipt = {
         "drill": "shadow_processing",
@@ -2025,7 +2886,7 @@ def test_run_cli_rejects_wrong_duplicate_target_in_shadow_and_canary(
 
 
 def test_previous_version_shadow_receipt_without_identity_evidence_is_rejected(
-    config, passing_shadow: dict, tmp_path: Path, capsys
+    config, passing_shadow: dict, passing_uat: dict, tmp_path: Path, capsys
 ) -> None:
     from delivery_toolchain.release.assisted_listing_intake import run as release_run
     from delivery_toolchain.release.assisted_listing_intake.run import run_cutover_gate
@@ -2052,7 +2913,7 @@ def test_previous_version_shadow_receipt_without_identity_evidence_is_rejected(
     assert canary["passed"] is False
     assert canary["gate_facts"]["shadow_acceptance_met"] is False
 
-    prior = _prior_passing(passing_shadow)
+    prior = _prior_passing(passing_shadow, passing_uat)
     prior["shadow"] = legacy_v2
     cutover = run_cutover_gate(config, tmp_path / "cutover-v2", prior, fresh_phase_names=set(prior))
     assert cutover["passed"] is False
@@ -2061,8 +2922,9 @@ def test_previous_version_shadow_receipt_without_identity_evidence_is_rejected(
     out_dir = tmp_path / "cli-out"
     work_dir = tmp_path / "cli-work"
     out_dir.mkdir(parents=True)
-    for name in ("readiness", "migration", "killswitch", "restore", "canary", "uat"):
+    for name in ("readiness", "migration", "killswitch", "restore", "canary"):
         (out_dir / f"{name}.json").write_text(json.dumps({"passed": True}), encoding="utf-8")
+    (out_dir / "uat.json").write_text(json.dumps(passing_uat), encoding="utf-8")
     (out_dir / "shadow.json").write_text(json.dumps(legacy_v2), encoding="utf-8")
     for phase in ("canary", "cutover"):
         rc = release_run.main(

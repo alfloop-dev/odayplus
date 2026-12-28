@@ -129,6 +129,7 @@ def run_cutover_gate(
     from delivery_toolchain.release.assisted_listing_intake.drills import (
         _extract_not_executed_targets,
         validate_shadow_drill_result,
+        validate_uat_drill_result,
     )
     from delivery_toolchain.release.assisted_listing_intake.gates import (
         check_feature_flags,
@@ -140,13 +141,23 @@ def run_cutover_gate(
 
     shadow_result = phase_results.get("shadow")
     shadow_valid, shadow_errors = validate_shadow_drill_result(shadow_result, config)
+    uat_result = phase_results.get("uat")
+    uat_valid, uat_errors = validate_uat_drill_result(uat_result)
     drill_gates = {
-        name: (shadow_valid if name == "shadow" else bool(result.get("passed")))
+        name: (
+            shadow_valid
+            if name == "shadow"
+            else uat_valid
+            if name == "uat"
+            else bool(result.get("passed"))
+        )
         for name, result in phase_results.items()
         if name not in ("cutover",)
     }
     if "shadow" not in drill_gates:
         drill_gates["shadow"] = shadow_valid
+    if "uat" not in drill_gates:
+        drill_gates["uat"] = uat_valid
     failed_drills = [name for name, ok in drill_gates.items() if not ok]
     required_fresh_phases = {
         "readiness",
@@ -217,6 +228,8 @@ def run_cutover_gate(
         blocked_reasons.append(f"production flags enabled prematurely: {premature_flags}")
     if not shadow_valid:
         blocked_reasons.append(f"shadow evidence invalid or incomplete: {shadow_errors}")
+    if not uat_valid:
+        blocked_reasons.append(f"uat evidence invalid or incomplete: {uat_errors}")
     if failed_drills:
         blocked_reasons.append(f"failed drill phases: {failed_drills}")
 
@@ -239,6 +252,7 @@ def run_cutover_gate(
         "drill_gates": drill_gates,
         "failed_drills": failed_drills,
         "shadow_validation_errors": shadow_errors,
+        "uat_validation_errors": uat_errors,
         "not_executed_targets": shadow_not_executed,
         "fresh_phase_evidence": {
             "required": sorted(required_fresh_phases),
@@ -398,6 +412,8 @@ def main(argv: list[str] | None = None) -> int:
     for name, result in results.items():
         if name == "shadow":
             phase_status[name] = drills.validate_shadow_drill_result(result, config)[0]
+        elif name == "uat":
+            phase_status[name] = drills.validate_uat_drill_result(result)[0]
         else:
             phase_status[name] = bool(result.get("passed"))
     failed = [name for name, ok in phase_status.items() if not ok]
@@ -456,6 +472,9 @@ def main(argv: list[str] | None = None) -> int:
     if "shadow" in results:
         summary["shadow_environment"] = results["shadow"].get("environment")
         summary["shadow_unmeasured_metrics"] = results["shadow"].get("unmeasured_metrics", [])
+    if "uat" in results:
+        summary["uat_spec"] = results["uat"].get("spec")
+        summary["uat_validation_errors"] = results["uat"].get("validation_errors", [])
     if args.phase == "all":
         _write(output_dir, "release-drill-report", summary)
     print(json.dumps(summary, indent=2, sort_keys=True))
