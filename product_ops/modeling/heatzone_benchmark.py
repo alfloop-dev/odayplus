@@ -25,7 +25,13 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from models.shared_ml.model_ready_receipt import load_model_ready_receipt
+from models.shared_ml.model_ready_receipt import (
+    HISTORICAL_SCHEMA_VERSION,
+    ModelReadyReceiptError,
+    load_model_ready_receipt,
+    receipt_release_refusal,
+    validate_model_ready_receipt,
+)
 from models.shared_ml.production_contracts import PRODUCTION_MODEL_CONTRACTS
 from shared.integrity import compute_content_sha256
 
@@ -332,6 +338,14 @@ def generate_gate1_receipt(
     """Build canonical Gate 1 benchmark receipt structure bound to inventory lineage."""
     if inventory_receipt is None:
         inventory_receipt = load_model_ready_receipt()
+    if inventory_receipt.get("schema_version") != HISTORICAL_SCHEMA_VERSION:
+        try:
+            validate_model_ready_receipt(inventory_receipt)
+        except ModelReadyReceiptError as exc:
+            raise ValueError(f"HeatZone inventory receipt is not trustworthy: {exc}") from exc
+    refusal = receipt_release_refusal(inventory_receipt, "heatzone")
+    if refusal is not None:
+        raise ValueError(f"HeatZone inventory receipt refuses activation: {refusal}")
 
     inventory_version = inventory_receipt.get("inventory_version")
     if not isinstance(inventory_version, str) or not inventory_version.strip():
@@ -445,7 +459,26 @@ def validate_gate1_receipt(
     if receipt.get("auto_seeded") is not False:
         raise ValueError("Gate 1 receipt auto_seeded must be False; synthetic labels forbidden")
 
-    # 3. Lineage fields
+    # 3. Canonical inventory admission precedes any count/benchmark decisions.
+    if inventory_receipt is None:
+        try:
+            inventory_receipt = load_model_ready_receipt()
+        except Exception as exc:
+            raise ValueError(
+                f"Gate 1 receipt lineage validation failed closed: canonical model-ready inventory receipt could not be loaded ({exc})"
+            ) from exc
+    if not isinstance(inventory_receipt, dict):
+        raise ValueError("Canonical inventory_receipt must be a JSON dictionary")
+    if inventory_receipt.get("schema_version") != HISTORICAL_SCHEMA_VERSION:
+        try:
+            validate_model_ready_receipt(inventory_receipt)
+        except ModelReadyReceiptError as exc:
+            raise ValueError(f"HeatZone inventory receipt is not trustworthy: {exc}") from exc
+    refusal = receipt_release_refusal(inventory_receipt, "heatzone")
+    if refusal is not None:
+        raise ValueError(f"HeatZone inventory receipt refuses activation: {refusal}")
+
+    # Lineage fields
     for text_field in (
         "inventory_version",
         "inventory_observed_at",
@@ -575,18 +608,7 @@ def validate_gate1_receipt(
         raise ValueError(f"Invalid receipt verdict={verdict!r}")
 
 
-    # 6. Lineage cross-validation against canonical inventory receipt (FAIL CLOSED IF UNLOADABLE)
-    if inventory_receipt is None:
-        try:
-            inventory_receipt = load_model_ready_receipt()
-        except Exception as exc:
-            raise ValueError(
-                f"Gate 1 receipt lineage validation failed closed: canonical model-ready inventory receipt could not be loaded ({exc})"
-            ) from exc
-
-    if not isinstance(inventory_receipt, dict):
-        raise ValueError("Canonical inventory_receipt must be a JSON dictionary")
-
+    # 6. Lineage cross-validation against the admitted inventory receipt.
     if receipt["inventory_version"] != inventory_receipt.get("inventory_version"):
         raise ValueError(
             f"Receipt inventory_version {receipt['inventory_version']!r} does not match "

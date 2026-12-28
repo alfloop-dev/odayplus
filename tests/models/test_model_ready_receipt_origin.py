@@ -15,7 +15,6 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, date, datetime
-from pathlib import Path
 from threading import Barrier, Event
 from typing import Any
 
@@ -1439,7 +1438,8 @@ def test_readers_never_see_an_incomplete_receipt(existing, tmp_path, monkeypatch
         else:
             future.result(timeout=10)
             assert load_model_ready_receipt(target) == receipt
-    assert target.read_bytes() == (historical if existing else target.read_bytes())
+    if existing:
+        assert target.read_bytes() == historical
     assert list(tmp_path.iterdir()) == [target]
 
 
