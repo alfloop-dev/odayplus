@@ -2,7 +2,7 @@
 
 本工具（`delivery_toolchain/e2e/capture_visual_audit.mjs`）用於登入目標營運後台、擷取必要路由與寬度的截圖，並產生可直接交給 `delivery_toolchain/e2e/build_visual_approval_receipt.py` 消費的原始稽核 JSON（預設檔名 `staging-business-visual-audit.json`）。
 
-- 關聯任務：`DEV-FIX-3F344776F177BD21`（工具開發與本機虛構資料驗證）、`DEV-FIX-DAF532629D6188AB`（CI `visual-audit-capture` 分組接線）、`DEV-FIX-8D6A3B5A1BF34458`（手冊測試指令與 CI 分組說明同步）
+- 關聯任務：`DEV-FIX-3F344776F177BD21`（工具開發與本機虛構資料驗證）、`DEV-FIX-DAF532629D6188AB`（CI `visual-audit-capture` 分組接線）、`DEV-FIX-8D6A3B5A1BF34458`（手冊測試指令與 CI 分組說明同步）、`DEV-FIX-EE3D05FD80DCDF99`（staging 公開網域登入驗證回歸與正式視覺收證入口／版本／環境獨占／未驗證部署證據界線補齊）
 - 接回主卡：`ODP-P10-REMOTE-VISUAL-APPROVAL-001`（PR `#2037` 不動；Staging 實際重拍、版本讀回、可讀 intake 案件確認、VDC-005 與正式視覺結論仍屬原卡）
 - 路由與寬度單一來源：直接自 `delivery_toolchain/e2e/check_product_grade_ci_gates.py` 讀取 `REQUIRED_VISUAL_ROUTES`、`REQUIRED_VISUAL_VIEWPORTS` 與 `DATA_DEPENDENT_VISUAL_ROUTES`，不另存第二份清單。
 
@@ -94,6 +94,13 @@ uv run python delivery_toolchain/e2e/build_visual_approval_receipt.py \
 - `discovered_intake_case`：`links`（含來源對應查詢字串，正式案件為 `/intake/<id>?intakeKind=canonical`）、`cases`（各筆 `case_id`、`source`、`route_path`、`link`、`discovered_via`）、`selected_case_id`、`selected_source`（`canonical` / `operator` / `null`）、`selected_route_path`、`scanned_routes`、`sources`（記錄各唯讀清單端點的 `source`、狀態、耗時與筆數）
 - `slots`：每個畫面的 `route_key`、`route_path`、`width_px`、`png_width`、`file_name`、`sha256`、`final_url`、`scroll_width`、`inner_width`、`overflow_px`、`has_horizontal_overflow`、`console_errors`、`http_errors`（含 `method`、`path`、`url`、`status` 與 4xx/5xx 回應攜帶的 `correlation_id`，供追查如 `network_scoring_unavailable` 之伺服器日誌）
 
+## 正式入口、候選版本、環境獨占與未驗證部署之證據界線
+
+- **正式公開入口**：Staging 正式視覺收證與 `live_e2e_gate` 一律使用受治理的公開網域 `https://console-staging.oday-plus.com.tw`（`STAGING_WEB_PUBLIC_ORIGIN`），**不得**以直接 Cloud Run 服務網址（`https://stg-*.a.run.app`）代替或作為 fallback。直接服務回 `307` 不代表公開網域的登入導向與落地頁面正常，也不得將直接服務網址傳給正式視覺收證。
+- **候選版本與同版對照**：執行擷取時 `--expected-sha` 須等於當次核准候選的 40 碼 SHA，收證結果須同時滿足 `release_identity.status == 200`、`api_release_sha == web_release_sha == expected_release_sha` 及 `production_fixture_count == 0`。`DEV-FIX-EE3D05FD80DCDF99` 同版查證基準：`origin/dev`（`df3b4c1f793daf566d8ef57a86f08b9eced39587`）對照 R6 發布分支 `a2406047910ea94f8b9ba32d33dcbdf895c7b9b2`（候選 `d00527660d7ad229597396ea8b34fb2b12fb578a`），`product_ops/deployment/staging_lifecycle.py`、`delivery_toolchain/e2e/check_live_e2e_gate.py`、`delivery_toolchain/e2e/capture_visual_audit.mjs`、`delivery_toolchain/e2e/build_visual_approval_receipt.py` 與本手冊皆無程式碼差異。
+- **環境獨占與安全執行前提**：遠端收證（含保留期內的準備性觀測）前必須確認目標環境沒有其他收證、部署、流量切換或資料異動，由單一收證者獨占執行；僅使用既有受控非管理員（非 `platform_admin`）帳號並透過 `ODP_VISUAL_AUDIT_USERNAME`、`ODP_VISUAL_AUDIT_PASSWORD` 安全注入，禁止取出憑證、禁止寫入真實資料、禁止提交含個資或憑證之截圖。無法同時核對身分、環境獨占或服務版本時，只交付離線同版回歸與缺件清單。
+- **未驗證部署之證據界線**：任一驗證階段失敗（例如 R6 run `52387924212` 於 `api_web_authenticated_smoke` 與 `web_custom_domain` 預檢通過後，在 `live_e2e_gate` 的 `auth:web_operator_requires_login` 收到 `/operator` `502`），整筆部署狀態維持 `verification_failed`，release 不得記為 `staging-verified`；後續人工重測回 `307` 或直接服務回 `307` 皆**不能**改寫失敗判決，亦不得為此新增重試、替代入口或放寬發布條件。保留期內於未驗證環境所作之截圖與差異比對僅屬準備性觀測草稿，**不得**代替原卡 `ODP-P10-REMOTE-VISUAL-APPROVAL-001` 正式重拍、**不得**更新 tier、**不得**充當 `F11`、`VDC-005` 或 staging admission 通過證據、**不得**重用已消耗租約或代行部署。
+
 ## 測試與 CI 實跑責任
 
 ```bash
@@ -129,11 +136,11 @@ CI 工作與執行規則（以 `.github/workflows/ci.yml` 與 `tests/e2e/test_vi
 
 ## 接回 `ODP-P10-REMOTE-VISUAL-APPROVAL-001`
 
-`DEV-FIX-8D6A3B5A1BF34458` 合併後，在 `ODP-P10-REMOTE-VISUAL-APPROVAL-001` 記錄：
+`DEV-FIX-8D6A3B5A1BF34458` 與 `DEV-FIX-EE3D05FD80DCDF99` 合併後，在 `ODP-P10-REMOTE-VISUAL-APPROVAL-001`（`F11`）與 `ODP-STAGING-ADMISSION-P10-20261226`（staging admission）記錄：
 
-- 本卡 PR 編號
+- 各自 PR 編號
 - 核准 head SHA
 - 合併至 `dev` 的 SHA
-- 上述「執行指令」供含修正的 Staging 版本重拍使用
+- 上述「執行指令」及「正式入口、候選版本、環境獨占與未驗證部署之證據界線」供含修正的 Staging 版本重拍使用
 
 `ODP-P10-REMOTE-VISUAL-APPROVAL-001` 維持 `blocked`，PR `#2037` 不動；Staging 實際重拍、版本讀回、可讀 intake 案件確認、VDC-005 與 `F11` 正式視覺結論仍屬原卡。

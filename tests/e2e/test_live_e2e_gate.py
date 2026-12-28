@@ -1470,6 +1470,331 @@ def test_web_operator_route_served_without_login_redirect_blocks(status: int) ->
 
 
 # ---------------------------------------------------------------------------
+# Staging public origin login verification & no-retry regressions
+# ---------------------------------------------------------------------------
+
+
+class _QueuedWebOpener:
+    """urllib opener double returning queued responses without retries."""
+
+    def __init__(
+        self,
+        sink: list[Any],
+        routes: dict[str, list[Any]],
+        *,
+        forbidden_origin: str = "",
+    ) -> None:
+        self.sink = sink
+        self.routes = {key: list(values) for key, values in routes.items()}
+        self.forbidden_origin = forbidden_origin.rstrip("/")
+
+    def open(self, request: Any, timeout: float) -> Any:
+        import io
+        import urllib.error
+        from email.message import Message
+
+        self.sink.append(request)
+        if self.forbidden_origin and request.full_url.startswith(self.forbidden_origin):
+            raise AssertionError(f"unexpected direct-service request: {request.full_url}")
+        parts = gate.urllib.parse.urlsplit(request.full_url)
+        key = parts.path + (f"?{parts.query}" if parts.query else "")
+        queue = self.routes.get(key)
+        if not queue:
+            raise AssertionError(f"unrouted web request: {request.full_url}")
+        item = queue.pop(0) if len(queue) > 1 else queue[0]
+        if isinstance(item, Exception):
+            raise item
+        headers = Message()
+        if item.location:
+            headers["Location"] = item.location
+        raw = json.dumps(item.payload).encode("utf-8") if item.payload else b""
+        if item.status >= 300:
+            raise urllib.error.HTTPError(
+                request.full_url, item.status, "error", headers, io.BytesIO(raw)
+            )
+        resp = io.BytesIO(raw)
+        resp.status = item.status  # type: ignore[attr-defined]
+        resp.headers = headers  # type: ignore[attr-defined]
+        return resp
+
+
+def _staging_public_origin_clients(direct_web_uri: str) -> tuple[Any, Any, Any]:
+    from product_ops.deployment import staging_lifecycle as lifecycle
+
+    outputs = {
+        "staging_api_uri": API_URL,
+        "staging_web_uri": direct_web_uri,
+        "staging_tenant_id": WORKER_TENANT,
+        "resource_labels": {"candidate_sha": EXPECTED_SHA},
+        "staging_admin_account": {"username": "staging.admin"},
+    }
+    cfg = lifecycle.staging_live_gate_config(
+        outputs,
+        release_profile="core-ops",
+        manifest_digest="sha256:" + "a" * 64,
+        bearer_token="operator-token-value",
+        api_transport_token=TRANSPORT_TOKEN,
+    )
+    api_client, web_client = lifecycle._live_gate_clients(
+        cfg, correlation_id=CORRELATION_ID
+    )
+    return cfg, api_client, web_client
+
+
+def test_staging_public_origin_502_blocks_without_retry_or_direct_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from product_ops.deployment import staging_lifecycle as lifecycle
+
+    direct_web_uri = "https://stg-odp-d00527660d7a-web.a.run.app"
+    public_origin = lifecycle.STAGING_WEB_PUBLIC_ORIGIN
+    cfg, _api_client, web_client = _staging_public_origin_clients(direct_web_uri)
+
+    assert cfg.web_url == public_origin
+    assert cfg.web_url != direct_web_uri
+    assert web_client._base_url == public_origin
+    assert web_client._transport_token == ""
+    assert web_client._bearer_token == ""
+
+    sent: list[Any] = []
+    opener = _QueuedWebOpener(
+        sent,
+        {
+            "/operator": [
+                response(502),
+                response(307, location=f"{public_origin}{LOGIN_LANDING}"),
+            ],
+            LOGIN_LANDING: [response(200)],
+        },
+        forbidden_origin=direct_web_uri,
+    )
+    monkeypatch.setattr(gate.urllib.request, "build_opener", lambda *_handlers: opener)
+
+    checks: list[Any] = []
+    gate._check_web_login(http=web_client, web_url=cfg.web_url, checks=checks)
+
+    assert len(checks) == 1
+    check = checks[0]
+    assert check.name == "auth:web_operator_requires_login"
+    assert check.ok is False
+    assert check.dependency == "auth"
+    assert check.detail == "operator status=502 (expected redirect to /login)"
+    assert [req.full_url for req in sent] == [f"{public_origin}/operator"]
+    headers = {key.lower(): value for key, value in sent[0].header_items()}
+    assert "authorization" not in headers
+    assert "x-serverless-authorization" not in headers
+    assert "cookie" not in headers
+
+
+@pytest.mark.parametrize(
+    ("location", "landing", "expected_ok", "expected_detail", "expected_paths", "forbidden"),
+    [
+        pytest.param(
+            "https://console-staging.oday-plus.com.tw/login?returnTo=%2Foperator",
+            response(200),
+            True,
+            "operator status=307 login=status=200",
+            ["/operator", LOGIN_LANDING],
+            (),
+            id="absolute-same-origin-200",
+        ),
+        pytest.param(
+            LOGIN_LANDING,
+            response(200),
+            True,
+            "operator status=307 login=status=200",
+            ["/operator", LOGIN_LANDING],
+            (),
+            id="relative-same-origin-200",
+        ),
+        pytest.param(
+            "https://console-staging.oday-plus.com.tw/login?returnTo=%2Foperator",
+            response(502),
+            False,
+            "operator status=307 login=status=502 (expected 200)",
+            ["/operator", LOGIN_LANDING],
+            (),
+            id="landing-502",
+        ),
+        pytest.param(
+            "https://console-staging.oday-plus.com.tw/login?returnTo=%2Foperator",
+            response(503),
+            False,
+            "operator status=307 login=status=503 (expected 200)",
+            ["/operator", LOGIN_LANDING],
+            (),
+            id="landing-503",
+        ),
+        pytest.param(
+            "https://console-staging.oday-plus.com.tw/login?returnTo=%2Foperator",
+            response(404),
+            False,
+            "operator status=307 login=status=404 (expected 200)",
+            ["/operator", LOGIN_LANDING],
+            (),
+            id="landing-404",
+        ),
+        pytest.param(
+            "https://console-staging.oday-plus.com.tw/login?returnTo=%2Foperator",
+            response(307, location="https://console-staging.oday-plus.com.tw/login?returnTo=%2Foperator"),
+            False,
+            "operator status=307 login=status=307 (expected 200)",
+            ["/operator", LOGIN_LANDING],
+            (),
+            id="landing-307-loop",
+        ),
+        pytest.param(
+            "https://console-staging.oday-plus.com.tw/login?returnTo=%2Foperator",
+            gate.urllib.error.URLError("connection reset"),
+            False,
+            "operator status=307 login=transport_failed (expected 200)",
+            ["/operator", LOGIN_LANDING],
+            (),
+            id="landing-urlerror",
+        ),
+        pytest.param(
+            "https://stg-odp-d00527660d7a-web.a.run.app/login?returnTo=%2Foperator&secret=direct-leak",
+            response(200),
+            False,
+            "operator status=307 redirect=cross_origin",
+            ["/operator"],
+            ("stg-odp-d00527660d7a-web.a.run.app", "direct-leak"),
+            id="redirect-direct-cloud-run-origin",
+        ),
+        pytest.param(
+            "https://login.example.net/login?returnTo=%2Foperator&secret=ext-leak",
+            response(200),
+            False,
+            "operator status=307 redirect=cross_origin",
+            ["/operator"],
+            ("login.example.net", "ext-leak"),
+            id="redirect-external-origin",
+        ),
+        pytest.param(
+            "http://console-staging.oday-plus.com.tw/login?returnTo=%2Foperator",
+            response(200),
+            False,
+            "operator status=307 redirect=cross_origin",
+            ["/operator"],
+            (),
+            id="redirect-downgraded-http",
+        ),
+        pytest.param(
+            "https://console-staging.oday-plus.com.tw/signin?returnTo=%2Foperator",
+            response(200),
+            False,
+            "operator status=307 redirect=wrong_login_path",
+            ["/operator"],
+            (),
+            id="redirect-wrong-path",
+        ),
+        pytest.param(
+            "https://console-staging.oday-plus.com.tw/login",
+            response(200),
+            False,
+            "operator status=307 redirect=wrong_returnTo",
+            ["/operator"],
+            (),
+            id="redirect-missing-returnTo",
+        ),
+        pytest.param(
+            "https://console-staging.oday-plus.com.tw/login?returnTo=%2Fadmin&secret=rt-leak",
+            response(200),
+            False,
+            "operator status=307 redirect=wrong_returnTo",
+            ["/operator"],
+            ("rt-leak",),
+            id="redirect-wrong-returnTo",
+        ),
+    ],
+)
+def test_staging_public_origin_307_login_landing_positive_and_negative_contrasts(
+    monkeypatch: pytest.MonkeyPatch,
+    location: str,
+    landing: Any,
+    expected_ok: bool,
+    expected_detail: str,
+    expected_paths: list[str],
+    forbidden: tuple[str, ...],
+) -> None:
+    from product_ops.deployment import staging_lifecycle as lifecycle
+
+    direct_web_uri = "https://stg-odp-d00527660d7a-web.a.run.app"
+    public_origin = lifecycle.STAGING_WEB_PUBLIC_ORIGIN
+    cfg, _api_client, web_client = _staging_public_origin_clients(direct_web_uri)
+
+    sent: list[Any] = []
+    opener = _QueuedWebOpener(
+        sent,
+        {
+            "/operator": [response(307, location=location)],
+            LOGIN_LANDING: [landing],
+        },
+        forbidden_origin=direct_web_uri,
+    )
+    monkeypatch.setattr(gate.urllib.request, "build_opener", lambda *_handlers: opener)
+
+    checks: list[Any] = []
+    gate._check_web_login(http=web_client, web_url=cfg.web_url, checks=checks)
+
+    assert len(checks) == 1
+    check = checks[0]
+    assert check.name == "auth:web_operator_requires_login"
+    assert check.ok is expected_ok
+    assert check.dependency == "auth"
+    assert check.detail == expected_detail
+    for token in forbidden:
+        assert token not in check.detail
+    assert [req.full_url for req in sent] == [f"{public_origin}{p}" for p in expected_paths]
+    for req in sent:
+        headers = {key.lower(): value for key, value in req.header_items()}
+        assert "authorization" not in headers
+        assert "x-serverless-authorization" not in headers
+        assert "cookie" not in headers
+
+
+def test_evaluate_gate_502_on_public_origin_operator_never_retries_and_redacts_report() -> None:
+    from product_ops.deployment import staging_lifecycle as lifecycle
+
+    public_origin = lifecycle.STAGING_WEB_PUBLIC_ORIGIN
+    failing_web = RecordingWebHttp(
+        {
+            "anon GET /operator": [
+                response(502),
+                response(307, location=f"{public_origin}{LOGIN_LANDING}"),
+            ],
+            f"anon GET {LOGIN_LANDING}": response(200),
+        }
+    )
+    _, report = run_gate(cfg=config(web_url=public_origin), web_http=failing_web)
+
+    assert report["ok"] is False
+    assert blocker_names(report) == {"auth:web_operator_requires_login"}
+    assert report["blocking_dependencies"] == ["auth"]
+    assert web_login_blocker(report)["detail"] == "operator status=502 (expected redirect to /login)"
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert failing_web.calls == ["anon GET /operator"]
+
+    assert report["inputs"]["secret_values_redacted"] is True
+    assert report["inputs"]["web_url_configured"] is True
+    serialized = json.dumps(report)
+    assert "operator-token-value" not in serialized
+    assert TRANSPORT_TOKEN not in serialized
+    assert public_origin not in json.dumps(report["inputs"])
+
+    passing_web = RecordingWebHttp(
+        {
+            "anon GET /operator": response(307, location=f"{public_origin}{LOGIN_LANDING}"),
+            f"anon GET {LOGIN_LANDING}": response(200),
+        }
+    )
+    _, passing_report = run_gate(cfg=config(web_url=public_origin), web_http=passing_web)
+
+    assert passing_report["ok"] is True, passing_report["blockers"]
+    assert passing_web.calls == ["anon GET /operator", f"anon GET {LOGIN_LANDING}"]
+
+
+# ---------------------------------------------------------------------------
 # Model lineage / MLflow aliases
 # ---------------------------------------------------------------------------
 
