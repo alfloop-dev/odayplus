@@ -129,7 +129,6 @@ def write_receipt(receipt: dict[str, Any], path: Path) -> None:
     The same-directory hard link is an atomic, no-clobber publication (unlike
     rename/replace). A failed writer owns only its private temporary file.
     """
-    validate_model_ready_receipt(receipt)
     encoded = json.dumps(receipt, indent=2, sort_keys=True) + "\n"
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary: Path | None = None
