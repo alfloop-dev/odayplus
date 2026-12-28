@@ -142,9 +142,14 @@ class TimingProbe:
             time.sleep(self.delay_ms / 1000)
         query["injection_end_ms"] = self.now()
         query["injected_ms"] = query["injection_end_ms"] - query["injection_start_ms"]
+        try:
+            backend = connection.info.backend_pid
+        except Exception:
+            backend = None  # closed: only the product's own execute may raise
         # Publish only the actual execute interval, after the injected delay.
-        with self.lock:
-            self.pending[key] = (connection.info.backend_pid, query)
+        if backend is not None:
+            with self.lock:
+                self.pending[key] = (backend, query)
         query["execute_start_ms"] = self.now()
         try:
             return perform(cursor, statement, *args, **kwargs)
@@ -154,7 +159,7 @@ class TimingProbe:
         finally:
             query["execute_end_ms"] = self.now()
             with self.lock:
-                self.pending.pop(key)
+                self.pending.pop(key, None)
             query["execute_ms"] = query["execute_end_ms"] - query["execute_start_ms"]
             query["end_ms"] = self.now()
             query["observer_ms"] = max(0, query["end_ms"] - started - query["injected_ms"] - query["execute_ms"])

@@ -118,6 +118,29 @@ def test_execute_forwards_exact_arguments_result_and_exception(monkeypatch):
     assert "secret" not in json.dumps(receipt)
 
 
+def test_closed_connection_keeps_product_error_and_receipt():
+    class Info:
+        @property
+        def backend_pid(self):
+            raise RuntimeError("secret-probe-lookup")
+    connection = type("Connection", (), {"info": Info()})()
+    caught = RuntimeError("secret-closed")
+
+    def execute(*args, **kwargs):
+        raise caught
+    probe = TimingProbe(sampler="off")
+    with probe.observe("parser_admit"), pytest.raises(RuntimeError) as error:
+        probe.execute(execute, SimpleNamespace(connection=connection), "SELECT 1")
+    assert error.value is caught
+    assert not probe.pending
+    probe.close()
+    receipt = probe.receipt()
+    observed = receipt["operations"][0]["queries"][0]
+    assert observed["wait"]["status"] == "unknown"
+    assert observed["error"] == {"class": "RuntimeError", "sqlstate": None}
+    assert "secret" not in json.dumps(receipt)
+
+
 def test_setup_is_observed_without_injection_and_stages_are_inclusive():
     probe = TimingProbe(delay_ms=100, sampler="off")
     class Owner:
