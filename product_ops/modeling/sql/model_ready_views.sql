@@ -964,6 +964,7 @@ store_anchor AS MATERIALIZED (
         geography.geocode_confidence::double precision AS geocode_confidence,
         geography.h3_res_9 AS h3_index,
         identity_source.source_snapshot_ids AS identity_snapshot_ids,
+        identity_source.store_only_snapshot_ids,
         identity_source.identity_relation_count,
         identity_source.lineage_complete AS identity_lineage_complete,
         -- The store identity exists at the source from its as-of place
@@ -992,6 +993,10 @@ store_anchor AS MATERIALIZED (
         ON geography_run.run_id = geography.run_id
     LEFT JOIN LATERAL (
         SELECT
+            array_agg(
+                DISTINCT lineage.source_snapshot_id::text
+                ORDER BY lineage.source_snapshot_id::text
+            ) AS store_only_snapshot_ids,
             array_append(
                 array_agg(
                     DISTINCT lineage.source_snapshot_id::text
@@ -1037,11 +1042,13 @@ transaction_source AS MATERIALIZED (
         txn.transaction_id,
         txn.store_id,
         txn.event_time,
+        (txn.event_time AT TIME ZONE 'UTC')::date AS event_date,
         txn.observation_time,
         txn.ingested_at,
         txn.net_amount,
         geography.h3_res_9 AS h3_index,
-        source.source_snapshot_ids,
+        geography.source_snapshot_id::text AS geo_snapshot_id,
+        source.txn_snapshot_ids,
         source.lineage_complete,
         -- Point-in-time availability is source time (when the order happened
         -- and was observed at the source, under the as-of store geography),
@@ -1079,13 +1086,12 @@ transaction_source AS MATERIALIZED (
         ON geography_run.run_id = geography.run_id
     LEFT JOIN LATERAL (
         SELECT
-            array_append(
-                array_agg(
-                    DISTINCT lineage.source_snapshot_id::text
-                    ORDER BY lineage.source_snapshot_id::text
-                ),
-                geography.source_snapshot_id::text
-            ) AS source_snapshot_ids,
+            array_agg(
+                DISTINCT lineage.source_snapshot_id::text
+                ORDER BY lineage.source_snapshot_id::text
+            ) FILTER (
+                WHERE lineage.canonical_table = 'core.transactions'
+            ) AS txn_snapshot_ids,
             (
                 count(DISTINCT lineage.canonical_table) = 2
                 AND bool_and(
@@ -1147,11 +1153,7 @@ prior_agg AS (
                 AND source_txn.source_available_at <= anchor.feature_cutoff_time
             )
         ) AS lineage_complete,
-        max(source_txn.source_available_at) AS source_available_at,
-        string_agg(
-            NULLIF(array_to_string(source_txn.source_snapshot_ids, ','), ''),
-            ','
-        ) AS encoded_snapshot_ids
+        max(source_txn.source_available_at) AS source_available_at
     FROM store_anchor AS anchor
     INNER JOIN transaction_source AS source_txn
         -- Shift the 90-day prior window to [cutoff - 91d, cutoff - 1d) so day
@@ -1180,11 +1182,7 @@ label_agg AS (
             count(*) = 0
             OR bool_and(source_txn.lineage_complete)
         ) AS lineage_complete,
-        max(source_txn.source_available_at) AS source_available_at,
-        string_agg(
-            NULLIF(array_to_string(source_txn.source_snapshot_ids, ','), ''),
-            ','
-        ) AS encoded_snapshot_ids
+        max(source_txn.source_available_at) AS source_available_at
     FROM store_anchor AS anchor
     INNER JOIN transaction_source AS source_txn
         ON source_txn.tenant_id = anchor.tenant_id
@@ -1194,6 +1192,106 @@ label_agg AS (
              anchor.feature_cutoff_time + interval '90 days'
     WHERE anchor.feature_cutoff_time IS NOT NULL
     GROUP BY anchor.tenant_id, anchor.store_id
+),
+transaction_day_snapshots AS MATERIALIZED (
+    SELECT DISTINCT
+        source_txn.tenant_id,
+        source_txn.store_id,
+        source_txn.h3_index,
+        source_txn.event_date,
+        snapshot_id
+    FROM transaction_source AS source_txn
+    CROSS JOIN LATERAL unnest(
+        array_append(
+            coalesce(source_txn.txn_snapshot_ids, ARRAY[]::text[]),
+            source_txn.geo_snapshot_id
+        )
+    ) AS snapshot_id
+),
+store_active_days AS (
+    SELECT DISTINCT
+        source_txn.tenant_id,
+        source_txn.store_id,
+        source_txn.h3_index,
+        source_txn.event_date
+    FROM transaction_source AS source_txn
+    WHERE source_txn.h3_index IS NOT NULL
+),
+prior_peer_stores AS (
+    SELECT DISTINCT
+        anchor.tenant_id,
+        anchor.store_id,
+        active.store_id AS peer_store_id
+    FROM store_anchor AS anchor
+    INNER JOIN store_active_days AS active
+        ON active.tenant_id = anchor.tenant_id
+       AND active.h3_index = anchor.h3_index
+       AND active.store_id <> anchor.store_id
+       AND active.event_date >= anchor.opened_on - 91
+       AND active.event_date < anchor.opened_on - 1
+    WHERE anchor.opened_on IS NOT NULL
+      AND anchor.h3_index IS NOT NULL
+),
+prior_snapshots AS (
+    SELECT DISTINCT
+        anchor.tenant_id,
+        anchor.store_id,
+        snapshot.snapshot_id
+    FROM store_anchor AS anchor
+    INNER JOIN transaction_day_snapshots AS snapshot
+        ON snapshot.tenant_id = anchor.tenant_id
+       AND snapshot.h3_index = anchor.h3_index
+       AND snapshot.store_id <> anchor.store_id
+       AND snapshot.event_date >= anchor.opened_on - 91
+       AND snapshot.event_date < anchor.opened_on - 1
+    WHERE anchor.opened_on IS NOT NULL
+      AND anchor.h3_index IS NOT NULL
+    UNION
+    SELECT DISTINCT
+        peers.tenant_id,
+        peers.store_id,
+        snapshot_id
+    FROM prior_peer_stores AS peers
+    INNER JOIN store_anchor AS peer_anchor
+        ON peer_anchor.tenant_id = peers.tenant_id
+       AND peer_anchor.store_id = peers.peer_store_id
+    CROSS JOIN LATERAL unnest(
+        coalesce(peer_anchor.store_only_snapshot_ids, ARRAY[]::text[])
+    ) AS snapshot_id
+),
+label_snapshots AS (
+    SELECT DISTINCT
+        anchor.tenant_id,
+        anchor.store_id,
+        snapshot.snapshot_id
+    FROM store_anchor AS anchor
+    INNER JOIN transaction_day_snapshots AS snapshot
+        ON snapshot.tenant_id = anchor.tenant_id
+       AND snapshot.store_id = anchor.store_id
+       AND snapshot.event_date >= anchor.opened_on
+       AND snapshot.event_date < anchor.opened_on + 90
+    WHERE anchor.opened_on IS NOT NULL
+),
+store_snapshots AS (
+    SELECT
+        tenant_id,
+        store_id,
+        array_agg(snapshot_id ORDER BY snapshot_id) AS source_snapshot_ids
+    FROM (
+        SELECT
+            anchor.tenant_id,
+            anchor.store_id,
+            snapshot_id
+        FROM store_anchor AS anchor
+        CROSS JOIN LATERAL unnest(
+            coalesce(anchor.identity_snapshot_ids, ARRAY[]::text[])
+        ) AS snapshot_id
+        UNION
+        SELECT tenant_id, store_id, snapshot_id FROM prior_snapshots
+        UNION
+        SELECT tenant_id, store_id, snapshot_id FROM label_snapshots
+    ) AS all_snapshots
+    GROUP BY tenant_id, store_id
 ),
 opening_day_coverage AS (
     SELECT
@@ -1243,7 +1341,6 @@ evaluated AS (
             AS prior_90d_cell_transaction_count,
         coalesce(prior.prior_90d_cell_store_count, 0)::integer
             AS prior_90d_cell_store_count,
-        prior.encoded_snapshot_ids AS prior_encoded_snapshot_ids,
         CASE
             WHEN prior.store_id IS NULL THEN FALSE
             ELSE prior.lineage_complete
@@ -1253,7 +1350,6 @@ evaluated AS (
             AS realized_90d_net_revenue,
         coalesce(label.label_transaction_count, 0)::bigint
             AS label_transaction_count,
-        label.encoded_snapshot_ids AS label_encoded_snapshot_ids,
         CASE
             WHEN label.store_id IS NULL THEN TRUE
             ELSE label.lineage_complete
@@ -1293,29 +1389,9 @@ materialized AS (
         END AS label_maturity_time,
         provenance.source_snapshot_ids
     FROM evaluated
-    LEFT JOIN LATERAL (
-        SELECT array_agg(DISTINCT snapshot_id ORDER BY snapshot_id)
-            AS source_snapshot_ids
-        FROM (
-            SELECT unnest(
-                coalesce(evaluated.identity_snapshot_ids, ARRAY[]::text[])
-            ) AS snapshot_id
-            UNION ALL
-            SELECT unnest(
-                coalesce(
-                    string_to_array(evaluated.prior_encoded_snapshot_ids, ','),
-                    ARRAY[]::text[]
-                )
-            ) AS snapshot_id
-            UNION ALL
-            SELECT unnest(
-                coalesce(
-                    string_to_array(evaluated.label_encoded_snapshot_ids, ','),
-                    ARRAY[]::text[]
-                )
-            ) AS snapshot_id
-        ) AS snapshots
-    ) AS provenance ON TRUE
+    LEFT JOIN store_snapshots AS provenance
+        ON provenance.tenant_id = evaluated.tenant_id
+       AND provenance.store_id = evaluated.store_id
 )
 SELECT
     'candidate_site_view'::text AS view_name,
