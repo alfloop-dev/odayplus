@@ -10,7 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import tempfile
+import secrets
 from collections.abc import Sequence
 from contextlib import closing, nullcontext
 from datetime import UTC, datetime
@@ -127,30 +127,37 @@ def write_receipt(receipt: dict[str, Any], path: Path) -> None:
 
     Readers of the final path see either no receipt or a fully written one.
     The same-directory hard link is an atomic, no-clobber publication (unlike
-    rename/replace). A failed writer owns only its private temporary file.
+    rename/replace), and shares the private file's inode: that file is therefore
+    created like any other output, so the caller's umask decides who may read it.
+    A failed writer removes only the private file it created itself.
     """
     encoded = json.dumps(receipt, indent=2, sort_keys=True) + "\n"
+    if path.exists():
+        # Nothing to publish, so a read-only checkout needs no private file either.
+        _require_same_receipt(path, encoded)
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary: Path | None = None
+    temporary = path.with_name(f".{path.name}.{secrets.token_hex(16)}.tmp")
+    # "x" is O_CREAT | O_EXCL with mode 0666: never another writer's file or link.
+    stream = temporary.open("x", encoding="utf-8")
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=path.parent,
-            prefix=f".{path.name}.", suffix=".tmp", delete=False,
-        ) as stream:
-            temporary = Path(stream.name)
+        with stream:
             stream.write(encoded)
             stream.flush()
             os.fsync(stream.fileno())
         try:
             os.link(temporary, path)
         except FileExistsError:
-            if path.read_text(encoding="utf-8") != encoded:
-                raise FileExistsError(
-                    f"{path} already contains a different immutable inventory receipt"
-                ) from None
+            _require_same_receipt(path, encoded)
     finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+        temporary.unlink(missing_ok=True)
+
+
+def _require_same_receipt(path: Path, encoded: str) -> None:
+    if path.read_text(encoding="utf-8") != encoded:
+        raise FileExistsError(
+            f"{path} already contains a different immutable inventory receipt"
+        ) from None
 
 
 def main(argv: Sequence[str] | None = None) -> int:

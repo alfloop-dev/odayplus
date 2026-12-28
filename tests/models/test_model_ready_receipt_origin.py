@@ -10,11 +10,14 @@ import copy
 import importlib.util
 import json
 import os
+import stat
+import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, date, datetime
+from pathlib import Path
 from threading import Barrier, Event
 from typing import Any
 
@@ -240,8 +243,7 @@ def test_unread_capability_stays_disabled_with_unknown_counts(tmp_path, monkeypa
         replace(binding, observed_count=0)
 
 
-def test_historical_receipt_keeps_its_contract_and_its_bytes(monkeypatch) -> None:
-    before = RECEIPT_PATH.read_bytes()
+def test_historical_receipt_keeps_its_contract(monkeypatch) -> None:
     receipt = load_model_ready_receipt()
     assert receipt["schema_version"] == 1
     assert receipt["integrity"]["content_sha256"].startswith("3f1c8ec4baa1e2f0")
@@ -254,9 +256,32 @@ def test_historical_receipt_keeps_its_contract_and_its_bytes(monkeypatch) -> Non
         assert binding.receipt_evidence is None
         assert "receiptEvidence" not in binding.to_audit_dict()
 
-    with pytest.raises(FileExistsError, match="different immutable"):
-        write_receipt(_receipt(), RECEIPT_PATH)
-    assert RECEIPT_PATH.read_bytes() == before
+
+@pytest.mark.parametrize("read_only", [False, True], ids=["writable", "read-only-checkout"])
+def test_historical_receipt_is_never_overwritten(read_only, tmp_path) -> None:
+    # Only a byte copy is ever a writer's target; the tracked original is read.
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    target = checkout / RECEIPT_PATH.name
+    historical = RECEIPT_PATH.read_bytes()
+    target.write_bytes(historical)
+    if read_only:
+        target.chmod(0o444)
+        checkout.chmod(0o555)
+    before = target.stat()
+    try:
+        with pytest.raises(FileExistsError, match="different immutable"):
+            write_receipt(_receipt(), target)
+        # Publishing the same content again needs no write access either.
+        write_receipt(load_model_ready_receipt(target), target)
+        after = target.stat()
+        assert (after.st_ino, after.st_mode, after.st_mtime_ns) == (
+            before.st_ino, before.st_mode, before.st_mtime_ns,
+        )
+        assert target.read_bytes() == historical
+        assert list(checkout.iterdir()) == [target]
+    finally:
+        checkout.chmod(0o755)
 
 
 @pytest.mark.parametrize(
@@ -1383,48 +1408,130 @@ def test_storage_unknown_statistics_never_become_measured_zero(missing, monkeypa
     assert inventory.source_snapshot_count == 0
 
 
+def _write_in_child(target: Path, receipt: dict[str, Any], *, umask: int, setup: str = "") -> int:
+    """Run the real writer in its own process, so that umask is never shared."""
+    program = (
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "from product_ops.modeling.model_ready_receipt import write_receipt\n"
+        "umask = int(sys.argv[2])\n"
+        "os.umask(umask)\n"
+        f"{setup}\n"
+        "write_receipt(json.load(sys.stdin), Path(sys.argv[1]))\n"
+        "assert os.umask(umask) == umask, 'the writer changed the process umask'\n"
+    )
+    return subprocess.run(
+        [sys.executable, "-c", program, str(target), str(umask)],
+        input=json.dumps(receipt), text=True, cwd=Path(__file__).resolve().parents[2],
+        timeout=120, check=False,
+    ).returncode
+
+
+@pytest.mark.parametrize(
+    ("umask", "mode"), [(0o022, 0o644), (0o027, 0o640), (0o077, 0o600)], ids=["022", "027", "077"]
+)
+def test_published_receipt_has_the_permissions_the_umask_allows(umask, mode, tmp_path) -> None:
+    target = tmp_path / "receipt.json"
+    receipt = _receipt(200)
+    assert _write_in_child(target, receipt, umask=umask) == 0
+    assert stat.S_IMODE(target.stat().st_mode) == mode
+    assert load_model_ready_receipt(target) == receipt
+    assert list(tmp_path.iterdir()) == [target]
+    # An identical publication under another umask keeps the published file as it is.
+    published = target.stat()
+    assert _write_in_child(target, receipt, umask=0) == 0
+    after = target.stat()
+    assert (after.st_ino, after.st_mode, after.st_mtime_ns) == (
+        published.st_ino, published.st_mode, published.st_mtime_ns,
+    )
+
+
+def test_killed_writer_publishes_nothing_and_does_not_block_a_retry(tmp_path) -> None:
+    target = tmp_path / "receipt.json"
+    receipt = _receipt()
+    # No cleanup runs in a killed process: its private file stays, never the target.
+    killed = "os.link = lambda *args: os._exit(9)"
+    assert _write_in_child(target, receipt, umask=0o022, setup=killed) == 9
+    (orphan,) = tmp_path.iterdir()
+    assert orphan != target
+    left_behind = orphan.read_bytes()
+    write_receipt(receipt, target)
+    assert load_model_ready_receipt(target) == receipt
+    # The retry removes only what it created itself.
+    assert orphan.read_bytes() == left_behind
+    assert set(tmp_path.iterdir()) == {orphan, target}
+
+
+@pytest.mark.parametrize("error", [OSError, KeyboardInterrupt])
 @pytest.mark.parametrize("failure", ["write", "fsync", "publish"])
-def test_receipt_publication_failure_is_clean_and_retryable(failure, tmp_path, monkeypatch) -> None:
+def test_receipt_publication_failure_is_clean_and_retryable(
+    failure, error, tmp_path, monkeypatch
+) -> None:
     from product_ops.modeling import model_ready_receipt as generator
 
     target = tmp_path / "receipt.json"
+    foreign = tmp_path / ".receipt.json.another-writer.tmp"
+    foreign.write_text("another writer's private file", encoding="utf-8")
     receipt = _receipt()
+    reached = []
+
+    def fail(*args, **kwargs):
+        reached.append(failure)
+        raise error(f"interrupted {failure}")
+
     with monkeypatch.context() as patch:
-        def fail(*args, **kwargs):
-            raise OSError(f"interrupted {failure}")
-
         if failure == "write":
-            original = generator.tempfile.NamedTemporaryFile
+            original = Path.open
 
-            @contextmanager
-            def interrupted_stream(**kwargs):
-                with original(**kwargs) as stream:
-                    class Stream:
-                        name = stream.name
+            def interrupted_open(self, mode="r", *args, **kwargs):
+                stream = original(self, mode, *args, **kwargs)
+                if mode == "x":
+                    write = stream.write
 
-                        def write(self, text):
-                            stream.write(text[:40])
-                            stream.flush()
-                            fail()
-                    yield Stream()
+                    def partial(text):
+                        write(text[:40])
+                        stream.flush()
+                        fail()
 
-            patch.setattr(generator.tempfile, "NamedTemporaryFile", interrupted_stream)
+                    stream.write = partial
+                return stream
+
+            patch.setattr(Path, "open", interrupted_open)
         else:
             patch.setattr(generator.os, "fsync" if failure == "fsync" else "link", fail)
-        with pytest.raises(OSError, match="interrupted"):
+        with pytest.raises(error, match="interrupted"):
             write_receipt(receipt, target)
-    assert list(tmp_path.iterdir()) == []
+    assert reached == [failure]
+    assert list(tmp_path.iterdir()) == [foreign]
     write_receipt(receipt, target)
     assert load_model_ready_receipt(target) == receipt
-    assert list(tmp_path.iterdir()) == [target]
+    assert set(tmp_path.iterdir()) == {foreign, target}
+    assert foreign.read_text(encoding="utf-8") == "another writer's private file"
 
 
-@pytest.mark.parametrize("existing", [False, True], ids=["new", "existing-v1"])
-def test_readers_never_see_an_incomplete_receipt(existing, tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("kind", ["file", "symlink"])
+def test_private_file_is_created_exclusively(kind, tmp_path, monkeypatch) -> None:
+    from product_ops.modeling import model_ready_receipt as generator
+
+    monkeypatch.setattr(generator.secrets, "token_hex", lambda size: "occupied")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.write_text("not ours", encoding="utf-8")
+    occupied = tmp_path / ".receipt.json.occupied.tmp"
+    if kind == "file":
+        occupied.write_text("not ours", encoding="utf-8")
+    else:
+        occupied.symlink_to(elsewhere)
+    with pytest.raises(FileExistsError):
+        write_receipt(_receipt(), tmp_path / "receipt.json")
+    assert occupied.is_symlink() is (kind == "symlink")
+    assert occupied.read_text(encoding="utf-8") == elsewhere.read_text(encoding="utf-8") == "not ours"
+    assert set(tmp_path.iterdir()) == {elsewhere, occupied}
+
+
+@pytest.mark.parametrize("overtaken", [False, True], ids=["new", "v1-arrives-meanwhile"])
+def test_readers_never_see_an_incomplete_receipt(overtaken, tmp_path, monkeypatch) -> None:
     target = tmp_path / "receipt.json"
     historical = RECEIPT_PATH.read_bytes()
-    if existing:
-        target.write_bytes(historical)
     receipt = _receipt()
     written, release = Event(), Event()
     original = os.fsync
@@ -1439,21 +1546,21 @@ def test_readers_never_see_an_incomplete_receipt(existing, tmp_path, monkeypatch
         future = pool.submit(write_receipt, receipt, target)
         try:
             assert written.wait(10), "writer did not complete private file"
-            if existing:
-                assert target.read_bytes() == historical
-                assert load_model_ready_receipt(target)["schema_version"] == 1
-            else:
-                assert not target.exists()
+            assert not target.exists()
+            if overtaken:
+                # Past the writer's first look: only the link itself can refuse now.
+                target.write_bytes(historical)
         finally:
             release.set()
-        if existing:
+        if overtaken:
             with pytest.raises(FileExistsError, match="different immutable"):
                 future.result(timeout=10)
         else:
             future.result(timeout=10)
             assert load_model_ready_receipt(target) == receipt
-    if existing:
+    if overtaken:
         assert target.read_bytes() == historical
+        assert load_model_ready_receipt(target)["schema_version"] == 1
     assert list(tmp_path.iterdir()) == [target]
 
 
