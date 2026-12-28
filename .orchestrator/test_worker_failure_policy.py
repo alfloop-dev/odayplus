@@ -18,6 +18,7 @@ from itertools import product
 from pathlib import Path
 from typing import Any
 from unittest import mock
+from zoneinfo import ZoneInfo
 
 THIS_DIR = Path(__file__).resolve().parent
 ROOT_DIR = THIS_DIR.parent
@@ -589,9 +590,60 @@ class WorkerFailurePolicyAuthorityTests(unittest.TestCase):
             ("resets 6:11am (Asia/Taipei)", split, reset),
             ("resets 10:11pm (UTC)", reset, reset + timedelta(days=1)),
             ("resets 6:11am (Asia/Taipei)", reset, reset + timedelta(days=1)),
+            ("resets 6:11am Asia/Taipei", split, reset),
+            ("resets 5:11pm (America/New_York)", split, reset),
+            ("Try again at Dec 26th, 2026 5:11 PM (America/New_York)", rolled, reset),
         ):
             with self.subTest(reason=reason, base=base):
                 self.assertEqual(supervisor.parse_quota_retry_hint(reason, now=base), expected)
+
+    def test_quota_reset_without_a_zone_uses_the_host_timezone(self) -> None:
+        """Codex prints its reset in the worker host's local time and names no zone."""
+        program = (
+            "import json, sys, time\n"
+            "from datetime import datetime\n"
+            "import supervisor\n"
+            "if time.strftime('%Z') != sys.argv[1]: sys.exit('host timezone not applied: ' + time.strftime('%Z'))\n"
+            "for reason, now in json.loads(sys.argv[2]):\n"
+            "    print(supervisor.parse_quota_retry_hint(reason, now=datetime.fromisoformat(now)).isoformat())\n"
+        )
+        rolled = "2026-12-25T23:45:23+00:00"
+        split = "2026-12-26T20:00:00+00:00"
+        reset = "2026-12-26T22:11:00+00:00"
+        next_day = "2026-12-27T22:11:00+00:00"
+        hosts = [
+            (host_tz, name, [
+                (f"Try again at {date} {clock}.", rolled, reset),
+                (f"Try again at {date} {clock}.", split, reset),
+                (f"Try again at {clock}.", rolled, reset),
+                (f"Try again at {clock}.", split, reset),
+                (f"Try again at {clock}.", reset, next_day),
+                # A slash after the time is not a zone unless one goes by that name.
+                (f"Try again at {clock} and/or upgrade.", split, reset),
+            ])
+            for host_tz, name, date, clock in (
+                ("UTC", "UTC", "Dec 26th, 2026", "10:11 PM"),
+                ("Asia/Taipei", "CST", "Dec 27th, 2026", "6:11 AM"),
+            )
+        ]
+        # The offset is the one in force at the reset, not the one in force now:
+        # New York leaves daylight saving time on 2026-11-01.
+        hosts.append(("America/New_York", None, [
+            ("Try again at Nov 3rd, 2026 6:11 AM.", "2026-10-30T12:00:00+00:00", "2026-11-03T11:11:00+00:00"),
+        ]))
+        for host_tz, name, cases in hosts:
+            with self.subTest(host_tz=host_tz):
+                name = name or datetime.now(ZoneInfo(host_tz)).strftime("%Z")
+                child = subprocess.run(
+                    [sys.executable, "-c", program, name, json.dumps([case[:2] for case in cases])],
+                    cwd=THIS_DIR, env={**os.environ, "TZ": host_tz},
+                    capture_output=True, text=True, timeout=120,
+                )
+                self.assertEqual(child.returncode, 0, child.stdout + child.stderr)
+                self.assertEqual(
+                    list(zip([case[:2] for case in cases], child.stdout.splitlines(), strict=True)),
+                    [(case[:2], case[2]) for case in cases],
+                )
 
     def test_explicit_quota_reset_zone_ignores_the_host_timezone(self) -> None:
         """Rerun the explicit-zone cases in a child process per host timezone."""
@@ -6148,7 +6200,13 @@ class TerminalLocalHandoffPollTests(unittest.TestCase):
         supervisor.reconcile_queue_records(self.config, self.state)
         self.assertEqual(self.state["queue"]["events"]["evt-1"], before)
 
-    def _authorized_inbox_retry(self):
+    def _process_queue_with_live_workers(self, live_pids: dict[str, list[int]]) -> None:
+        """Run the real dispatch and its duplicate guard over this fixture's own process list."""
+        with mock.patch.object(supervisor, "scan_live_worker_pids_by_agent", return_value=live_pids) as scan:
+            supervisor.process_queue(self.config, self.state, self.REPORT)
+        scan.assert_called_once_with()
+
+    def _authorized_inbox_retry(self, live_pids: dict[str, list[int]] | None = None) -> None:
         # Reconstruct an inbox delivery with no process or runner result.
         worker = self.state["workers"]["run-1"]
         worker.update(status="manual_pending", mode="file_inbox", pid=None)
@@ -6161,7 +6219,7 @@ class TerminalLocalHandoffPollTests(unittest.TestCase):
         self._set_task(supervisor_retry="run-1")
         self._poll()
         self.assertNotIn("run-1", self.state["workers"])
-        supervisor.process_queue(self.config, self.state, self.REPORT)
+        self._process_queue_with_live_workers(live_pids or {})
 
     def test_supervisor_requeues_only_one_attempt_on_the_same_event(self) -> None:
         launches = self._launch_spy()
@@ -6173,6 +6231,24 @@ class TerminalLocalHandoffPollTests(unittest.TestCase):
         self.assertEqual(self.state["queue"]["events"]["evt-1"]["lease_owner"], "launched-1")
         self._poll()
         self.assertEqual(len(launches), 1)
+
+    def test_authorized_inbox_retry_waits_while_the_same_account_has_a_live_worker(self) -> None:
+        launches = self._launch_spy()
+        self._dispatch()
+        self._authorized_inbox_retry({"Claude": [4242], "Codex": [4343]})
+        self.assertEqual(launches, [])
+        self.assertEqual(self.state["workers"], {})
+        record = self.state["queue"]["events"]["evt-1"]
+        self.assertEqual((record["status"], record["attempt_count"]), ("pending", 1))
+        reason = "Claude already has live worker process(es) PID=4242; skipping dispatch to avoid duplicate workers"
+        self.assertEqual(record["last_capacity_wait_reason"], reason)
+        self.assertEqual(record["last_wait_reason"], f"Auto dispatch waiting for claude: {reason}")
+
+        # Once that process is gone, another account's worker does not hold the same event back.
+        self._process_queue_with_live_workers({"Codex": [4343]})
+        self.assertEqual(len(launches), 1, self.state["queue"])
+        child = self.state["workers"]["launched-1"]
+        self.assertEqual((child["queue_event_id"], child["attempt_count"]), ("evt-1", 2))
 
     # --- a retry child: the event stays bound to its parent, the baseline is its own
 

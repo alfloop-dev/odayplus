@@ -557,6 +557,24 @@ def reconcile_task_reality(config: dict[str, Any], status: dict[str, Any]) -> bo
         # corruption.
         return False
 
+    # The shared rules intentionally skip malformed entries. That is safe for
+    # reporting obligations, but not proof that progress may be erased. Check
+    # only the envelope here, once per snapshot; ai_status owns all semantics.
+    board_readable = True
+    for field in ("blockers", "handoffs"):
+        entries = status.get(field, [])
+        required_keys = ("task_id", "status", "to") if field == "handoffs" else ("task_id", "status")
+        if not isinstance(entries, (list, tuple)) or any(
+            not isinstance(entry, dict)
+            or any(
+                not isinstance(entry.get(key), str) or not entry[key].strip()
+                for key in required_keys
+            )
+            for entry in entries
+        ):
+            board_readable = False
+            break
+
     def probe(task: dict[str, Any]) -> dict[str, Any]:
         try:
             pr_number = int(task.get("pr_number") or 0)
@@ -565,13 +583,22 @@ def reconcile_task_reality(config: dict[str, Any], status: dict[str, Any]) -> bo
         # A route bound to a committed merge_group recovery cause is that
         # recovery's admission record, not a stale merge attempt; a recovery
         # the cause rule cannot resolve keeps it as evidence, fail-closed.
-        return {
+        reality: dict[str, Any] = {
             "pull_request": _pull_request_record(pr_number, str(this_repo)) if pr_number > 0 else None,
             "branch_exists": str(task.get("branch") or "") in remote_branches,
             "merge_group_recovery": runtime_ai_status.merge_group_route_recovery_hold(
                 task, status.get("handoffs")
             ),
         }
+        reality["board_obligation_reason"] = (
+            runtime_ai_status.task_unresolved_board_obligation_reason(task, state=status)
+            if board_readable else "unreadable board obligations"
+        )
+        reality["waiting_for_is_historical"] = (
+            board_readable
+            and runtime_ai_status.waiting_for_is_historical_resolved_pointer(task, status)
+        )
+        return reality
 
     results = task_reality.reconcile_tasks(tasks, probe=probe)
     if not results:
@@ -1203,7 +1230,9 @@ def _stalled_route_may_return_to_owner(
         task_is_human_gate(task)
         or bool(task.get("non_dispatchable"))
         or is_human_gate_agent(task.get("owner"))
-        or is_human_gate_agent(task.get("waiting_for"))
+        or _supervisor_module().task_has_unresolved_decision_obligation(
+            config, task, status=status
+        )
     ):
         return False
     if helper_claim_is_live(task.get("helper_execution_lease")):
@@ -1283,8 +1312,12 @@ def advance_approved_prs_to_merge(
             # The commit reloaded canonical status into `status` in place. A
             # task that has since left the list or its approved state is no
             # longer this route's to admit, whatever its stale copy still says.
-            return any(t is task for t in status.get(tasks_path, [])) and (
-                str(task.get("status") or "").lower() in finalize_statuses
+            return (
+                any(t is task for t in status.get(tasks_path, []))
+                and str(task.get("status") or "").lower() in finalize_statuses
+                and not _supervisor_module().task_has_unresolved_decision_obligation(
+                    config, task, status=status
+                )
             )
         try:
             fresh = load_status(config)
@@ -1311,6 +1344,10 @@ def advance_approved_prs_to_merge(
         if not str(task.get("approved_head") or "").strip():
             continue
         if not _task_dependencies_done(config, status, task):
+            continue
+        if _supervisor_module().task_has_unresolved_decision_obligation(
+            config, task, status=status
+        ):
             continue
         try:
             pr_status, ci_status = runtime_ai_status.task_pr_ci_status(task_id, task=task)
@@ -1532,7 +1569,9 @@ def recover_conflicted_review_prs(
             task_is_human_gate(task)
             or bool(task.get("non_dispatchable"))
             or is_human_gate_agent(task.get("owner"))
-            or is_human_gate_agent(task.get("waiting_for"))
+            or _supervisor_module().task_has_unresolved_decision_obligation(
+                config, task, status=status
+            )
         ):
             continue
         # An approved or queued head is frozen, and a live helper lease means
@@ -1699,7 +1738,9 @@ def recover_failed_ci_review_prs(
             task_is_human_gate(task)
             or bool(task.get("non_dispatchable"))
             or is_human_gate_agent(task.get("owner"))
-            or is_human_gate_agent(task.get("waiting_for"))
+            or _supervisor_module().task_has_unresolved_decision_obligation(
+                config, task, status=status
+            )
         ):
             continue
         # An approved or queued head is frozen, and a live helper lease means
@@ -2555,7 +2596,8 @@ def _helper_claim_budget(
 
 def _helper_dispatch_eligible(
     config, state, task, target_agent, task_map, agent_loads, provider_report=None,
-    *, active_quota_counts=None, pending_quota_counts=None, dispatchable_agent_ids=None, handoffs=None,
+    *, active_quota_counts=None, pending_quota_counts=None, dispatchable_agent_ids=None,
+    handoffs=None, status_snapshot=None,
 ):
     """The helper lane's existing eligibility rule, for selection and interruption."""
     settings = ready_dispatch_settings(config)
@@ -2573,7 +2615,9 @@ def _helper_dispatch_eligible(
     if (
         status not in statuses or status in {"review", "review_approved", "blocked", "done"}
         or task_is_human_gate(task) or bool(task.get("non_dispatchable"))
-        or is_human_gate_agent(str(task.get("waiting_for") or ""))
+        or _supervisor_module().task_has_unresolved_decision_obligation(
+            config, task, status=status_snapshot
+        )
         or is_human_gate_agent(str(owner or ""))
         or target in {normalize_agent_id(str(owner or "")), normalize_agent_id(str(reviewer or ""))}
         or runtime_ai_status.merge_group_recovery_publication_pending(
@@ -3368,6 +3412,8 @@ def finalize_conditions(task: dict[str, Any], task_map: dict[str, dict[str, Any]
     there, so counting them would let a run re-arm itself by reporting that
     nothing changed. Only a note by the reviewer, Human/Ops or the Orchestrator
     is an instruction. The launch record is a note too, but signed as the owner.
+    One event is decided once: a later decision on the same event has a new note
+    ID but is not a new instruction, however many were decided in between.
 
     Not `ready_dispatch_signature`: that one ignores dependencies for finalize
     and includes the branch head, which reads as None whenever the remote cannot
@@ -3376,16 +3422,22 @@ def finalize_conditions(task: dict[str, Any], task_map: dict[str, dict[str, Any]
     owner = normalize_agent_id(str(task.get("owner") or ""))
     reviewer = normalize_agent_id(str(task.get("reviewer") or ""))
     authorities = {normalize_agent_id(name) for name in runtime_ai_status.NON_WORKER_ACTORS} | {reviewer}
+    task_id = str(task.get("id") or "").strip()
     notes = task.get("note_history")
-    instruction = next(
-        (
-            note.get("event_id")
-            for note in reversed(notes if isinstance(notes, list) else [])
-            if isinstance(note, dict)
-            and normalize_agent_id(str(note.get("agent") or "")) in authorities - {owner, ""}
-        ),
-        None,
-    )
+    instruction = None
+    decided: set[tuple[str, str, int]] = set()
+    for note in notes if isinstance(notes, list) else []:
+        if (
+            not isinstance(note, dict)
+            or normalize_agent_id(str(note.get("agent") or "")) not in authorities - {owner, ""}
+        ):
+            continue
+        source = runtime_ai_status.orchestrator_note_decided_ref(note, task_id)
+        if source is not None:
+            if source in decided:
+                continue
+            decided.add(source)
+        instruction = note.get("event_id")
     definition = {field: task.get(field) for field in FINALIZE_DEFINITION_FIELDS}
     submission = task.get("review_submission")
     submission = submission if isinstance(submission, dict) else {}
@@ -4194,20 +4246,57 @@ def dispatch_ready_tasks(
                         pr_status = "UNKNOWN"
                         ci_status = "unknown"
                         try:
-                            pr_status, ci_status = runtime_ai_status.task_pr_ci_status(task_id, task=task)
+                            submission = task.get("review_submission") or {}
+                            pr_status, ci_status = runtime_ai_status.task_pr_ci_status(
+                                task_id, task=task, expected_head=approved_head,
+                                expected_branch=submission.get("branch"),
+                                expected_base=submission.get("base_branch"),
+                            )
                         except Exception as err:
                             console_log(f"Failed to check CI status for {task_id}: {err}", quiet=SUPERVISOR_LOG_QUIET)
                         _release_finalize_hold_on_pr_ci(state, task_id, pr_status, ci_status)
+
+                        # An obligation is an intentional per-card refusal, not a
+                        # failed mandatory transaction. Keep the locked merge-gate
+                        # sync, then let independent cards use this dispatch tick.
+                        if _supervisor_module().task_has_unresolved_decision_obligation(
+                            config, task, status=status
+                        ):
+                            if reassert_approved_review_gate_if_due(config, task, status=status):
+                                resynced = True
+                                break
+                            continue
 
                         if ci_status == "pending":
                             now_ts = datetime.now(UTC).timestamp()
                             status_dirty = reassert_approved_review_gate_if_due(
                                 config,
                                 task,
+                                status=status,
                                 now_ts=now_ts,
                             )
+                            if status_dirty:
+                                # The locked sync reloaded this dict in place.
+                                # Re-evaluate its status, PR and approved head:
+                                # this CI probe belongs to the prior snapshot,
+                                # not the newly loaded revision we could commit.
+                                resynced = True
+                                break
+                            submission = task.get("review_submission") or {}
+                            candidate = {
+                                "repository": runtime_ai_status.task_repository_slug_safe(task),
+                                "pr_number": submission.get("pr_number"),
+                                "head": approved_head,
+                                "branch": submission.get("branch"),
+                                "base": submission.get("base_branch"),
+                            }
                             start_ts = task.get("ci_pending_since_ts")
+                            if task.get("ci_pending_candidate") != candidate:
+                                # A legacy unbound timestamp is not evidence that
+                                # this exact repository/PR/candidate has timed out.
+                                start_ts = None
                             if not start_ts:
+                                task["ci_pending_candidate"] = candidate
                                 task["ci_pending_since_ts"] = now_ts
                                 task["ci_pending_since"] = utc_now()
                                 status_dirty = True
@@ -4221,7 +4310,7 @@ def dispatch_ready_tasks(
                                     )
                                 except (TypeError, ValueError):
                                     retry_due = True
-                                if task.get("ci_repair_requeued_head") != approved_key or retry_due:
+                                if task.get("ci_repair_requeued_candidate") != candidate or retry_due:
                                     msg = (
                                         f"CI status for task {task_id} has been pending for over 30 minutes; "
                                         "owner requeued to refresh CI automatically."
@@ -4233,6 +4322,7 @@ def dispatch_ready_tasks(
                                         message=msg,
                                         clear_approval=False,
                                         requeued_head=approved_key,
+                                        requeued_candidate=candidate,
                                         now_ts=now_ts,
                                     ):
                                         return changed
@@ -4287,7 +4377,10 @@ def dispatch_ready_tasks(
                                     return changed
                             continue
                         else:
-                            if task.pop("ci_pending_since_ts", None) is not None:
+                            timer_cleared = task.pop("ci_pending_since_ts", None) is not None
+                            timer_cleared = (task.pop("ci_pending_since", None) is not None) or timer_cleared
+                            timer_cleared = (task.pop("ci_pending_candidate", None) is not None) or timer_cleared
+                            if timer_cleared:
                                 if _commit_advisory_status_transition(config, status):
                                     resynced = True
                                     break
@@ -4326,6 +4419,7 @@ def dispatch_ready_tasks(
                         config, state, task, target_agent, task_map, agent_loads, provider_report,
                         active_quota_counts=active_quota_counts, pending_quota_counts=pending_quota_counts,
                         dispatchable_agent_ids=agent_ids_override or None, handoffs=status.get("handoffs"),
+                        status_snapshot=status,
                     ):
                         reason = REASON_HELPER_CLAIM
                         priority = 4
@@ -4525,7 +4619,9 @@ def dispatch_ready_tasks(
                     or live_status in {"review", "review_approved", "blocked", "done"}
                     or task_is_human_gate(live_task)
                     or bool(live_task.get("non_dispatchable"))
-                    or is_human_gate_agent(str(live_task.get("waiting_for") or ""))
+                    or _supervisor_module().task_has_unresolved_decision_obligation(
+                        config, live_task, status=status
+                    )
                     or is_human_gate_agent(str(live_task.get(owner_field) or ""))
                     or not dependencies_satisfied(live_task, task_map, dependency_done_statuses)
                     or not independent
@@ -4566,7 +4662,7 @@ def dispatch_ready_tasks(
                         continue
 
             if not agent_can_take_task(
-                config, target_agent, live_task, role=dispatch_reason_role(reason)
+                config, target_agent, live_task, role=dispatch_reason_role(reason), status=status
             ):
                 agent_deferred_task_ids.add(task_id)
                 continue

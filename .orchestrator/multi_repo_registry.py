@@ -9,13 +9,21 @@ from __future__ import annotations
 
 import os
 import re
-import subprocess
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from common import repo_root_for_config, to_bool
+from worktree_cleanliness import (
+    ProtectedPathPolicyError,
+    frozen_task_base,
+    git_metadata_source_refusal,
+    git_origin,
+    git_origin_source_refusal,
+    git_remote_place,
+    task_protected_paths,
+)
 
 # `pantheon` is the orchestrator's original name, from the project this code was
 # ported from. It survives as the repo id of the checkout the supervisor runs
@@ -449,20 +457,15 @@ def normalized_repository_slug(value: str | None) -> str | None:
 
 
 def checkout_origin_slug(root: Path) -> str | None:
-    """The ``owner/name`` a checkout actually pushes to, if it has an origin."""
+    """The ``owner/name`` a checkout's origin leads to, as Git resolves its URL; None without one."""
+    _refusal, url = git_origin(root)
     try:
-        proc = subprocess.run(
-            ["git", "remote", "get-url", "origin"],
-            cwd=root,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-    except OSError:
+        place, name = git_remote_place(url or "")
+    except ValueError:
         return None
-    if proc.returncode != 0:
-        return None
-    match = re.search(r"[:/]([^/:]+/[^/]+)$", re.sub(r"\.git$", "", (proc.stdout or "").strip()))
+    if place and not place.startswith("/"):
+        name = os.path.normpath(root / place)
+    match = re.search(r"[:/]([^/:]+/[^/]+)$", re.sub(r"\.git$", "", name.strip().rstrip("/")))
     return match.group(1).casefold() if match else None
 
 
@@ -499,8 +502,18 @@ def resolve_repository_binding(
     *,
     expected_slug: str | None = None,
     verify_origin: bool = True,
+    protected_paths: tuple[str, ...] = (),
 ) -> RepositoryBinding:
-    """Bind a registry id to a verified local checkout, or explain why not."""
+    """Bind a registry id to a verified local checkout, or explain why not.
+
+    The origin is asked of Git, which opens the checkout's own files first, so
+    those are judged without Git before (``git_metadata_source_refusal``), with
+    ``protected_paths`` as protected as the shared domain, and so is what its
+    remotes lead to on this host (``git_origin_source_refusal``): reading history
+    here may already fetch from one.  An origin that names no repository proves
+    nothing and is a mismatch.  Only the checkout this id selects is judged: no
+    other one has a say in the answer.
+    """
     if not repo_id:
         return RepositoryBinding("", None, None, "unresolved", "no repository id")
 
@@ -520,9 +533,21 @@ def resolve_repository_binding(
         )
 
     resolved_root = root.resolve()
+    unsafe_source = git_metadata_source_refusal(
+        resolved_root, protected_paths=protected_paths
+    ) or git_origin_source_refusal(resolved_root, protected_paths=protected_paths)
+    if unsafe_source:
+        return RepositoryBinding(
+            repo_id,
+            slug,
+            None,
+            "unresolved",
+            f"registration_unproven: {resolved_root}: {unsafe_source}",
+            str(repo.get("default_branch") or "").strip(),
+        )
     if verify_origin and wanted:
         actual = checkout_origin_slug(resolved_root)
-        if actual is not None and actual != wanted:
+        if actual != wanted and (actual is not None or git_origin(resolved_root)[1]):
             return RepositoryBinding(
                 repo_id,
                 slug,
@@ -530,7 +555,7 @@ def resolve_repository_binding(
                 "unresolved",
                 (
                     f"repository_checkout_mismatch: {resolved_root} points at "
-                    f"{actual}, expected {wanted}"
+                    f"{actual or 'an origin that names no repository'}, expected {wanted}"
                 ),
                 str(repo.get("default_branch") or "").strip(),
             )
@@ -548,9 +573,15 @@ def resolve_task_repository(config: dict[str, Any], task: dict[str, Any] | None)
 
     An explicit ``repository`` slug on the task is the strongest statement of
     intent and wins; artifact-prefix inference is the documented fallback for
-    older task records that never carried one.
+    older task records that never carried one.  The record's own protected
+    paths, frozen or not, are protected from the first look at the checkout it selects.
     """
     task = task or {}
+    try:
+        protected_paths = task_protected_paths(task)
+        frozen_task_base(task)  # a malformed base is no protection to act under
+    except ProtectedPathPolicyError as error:
+        return RepositoryBinding("", None, None, "unresolved", f"invalid_task_protection: {error}")
     declared = str(task.get("repository") or "").strip()
     if declared:
         repo_id = matching_repo_id(config, declared)
@@ -569,7 +600,9 @@ def resolve_task_repository(config: dict[str, Any], task: dict[str, Any] | None)
         # get-url origin` returns.  Passing the raw declared value caused false
         # repository_checkout_mismatch when it was not already the slug.
         configured_slug = repository_slug(config, repo_id)
-        return resolve_repository_binding(config, repo_id, expected_slug=configured_slug)
+        return resolve_repository_binding(
+            config, repo_id, expected_slug=configured_slug, protected_paths=protected_paths
+        )
 
     inferred = _infer_repository_from_artifacts(config, task)
     if inferred is None:
@@ -586,7 +619,7 @@ def resolve_task_repository(config: dict[str, Any], task: dict[str, Any] | None)
             "unresolved",
             f"ambiguous_repository: task artifacts span several repositories ({prefixes})",
         )
-    return resolve_repository_binding(config, inferred)
+    return resolve_repository_binding(config, inferred, protected_paths=protected_paths)
 
 
 def matching_repo_id(config: dict[str, Any], value: str | None) -> str | None:
