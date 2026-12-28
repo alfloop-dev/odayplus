@@ -21,6 +21,7 @@ from delivery_toolchain.release.release_lease import (
     build_lease,
     generate_keypair,
     load_private_key,
+    sign_lease,
 )
 from delivery_toolchain.release.release_manifest import compute_manifest_digest
 
@@ -154,7 +155,7 @@ def harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict:
     state_dir.mkdir()
     store = LeaseStateStore(state_dir, require_existing=True)
     key_path = tmp_path / "test-only-private-key.pem"
-    private_pem, _ = generate_keypair()
+    private_pem, public_pem = generate_keypair()
     key_path.write_bytes(private_pem)
     private_key = load_private_key(key_path=key_path)
     key_path.unlink()
@@ -193,6 +194,8 @@ def harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict:
         "activity_path": activity_path,
         "store": store,
         "private_key": private_key,
+        "private_pem": private_pem,
+        "public_pem": public_pem,
         "config": config,
         "commit": commit,
     }
@@ -224,6 +227,41 @@ def _run(harness: dict, dispatch, *, loader=None, public_loader=None, ref_resolv
         now=now,
         clock=clock,
     )
+
+
+@pytest.fixture
+def default_entry(harness: dict, monkeypatch: pytest.MonkeyPatch) -> dict:
+    """Exercise Supervisor's defaults; replace only external I/O with test material."""
+    monkeypatch.setenv("ODP_RELEASE_LEASE_PUBLIC_KEY", harness["public_pem"].decode())
+    calls: list[str] = []
+    dispatched: list[dict] = []
+
+    def external_run(command, **kwargs):
+        if command[:5] == ["gcloud", "secrets", "versions", "access", "latest"]:
+            calls.append("secret")
+            return subprocess.CompletedProcess(command, 0, stdout=harness["private_pem"])
+        if command[:2] == ["git", "ls-remote"]:
+            return subprocess.CompletedProcess(command, 0, stdout=f"{CANDIDATE_SHA}\trefs/heads/dev\n")
+        if command[:4] == ["gh", "api", "--method", "POST"]:
+            payload = json.loads(kwargs["input"])
+            lease = json.loads(base64.b64decode(payload["inputs"]["release_lease"]))
+            record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
+            assert record["state"] == "issued"
+            assert record["receipt"]["lease_id"] == lease["lease_id"]
+            assert harness["store"].get(lease["lease_id"])["state"] == "issued"
+            calls.append("dispatch")
+            dispatched.append(lease)
+            return subprocess.CompletedProcess(command, 0)
+        pytest.fail(f"unexpected external command: {command[0]}")
+
+    monkeypatch.setattr(bridge.subprocess, "run", external_run)
+
+    def run(*, now=NOW, commit=None):
+        return bridge.process_release_lease_issuance(
+            harness["config"], commit_status=commit or harness["commit"], now=now
+        )
+
+    return {"run": run, "calls": calls, "dispatched": dispatched}
 
 
 def test_disabled_config_is_inert_without_secret_gcs_or_dispatch(harness: dict) -> None:
@@ -2303,6 +2341,158 @@ def test_durable_state_lookup_error_uses_safe_sentinel_not_raw_exception(
     assert any("durable lease state lookup failed" in err for err in record["receipt"]["errors"])
 
 
+@pytest.mark.parametrize(
+    "condition, expected",
+    [
+        ("expired", None),
+        ("missing_key", "lease reconciliation verification material is unavailable"),
+        ("invalid_key", "lease reconciliation verification material is unavailable"),
+        ("wrong_key", "historical lease signature cannot be verified"),
+        ("bad_signature", "historical lease signature cannot be verified"),
+        ("bad_timestamp", "historical lease timestamps cannot establish expiry"),
+        ("reversed_window", "historical lease timestamps cannot establish expiry"),
+        ("active", "another approval has an active durable lease"),
+        ("unknown_state", "durable lease state is unknown"),
+    ],
+)
+def test_default_entry_new_approval_after_dispatched_history(
+    harness: dict, default_entry: dict, monkeypatch: pytest.MonkeyPatch,
+    condition: str, expected: str | None,
+) -> None:
+    """No injected verifier: the configured public-key source must work across cycles."""
+    run = default_entry["run"]
+    assert run()
+    old_lease = default_entry["dispatched"][0]
+    old_issuance = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
+    assert old_issuance["state"] == "dispatched"
+    assert not run()
+    assert default_entry["calls"] == ["secret", "dispatch"]
+
+    later = NOW + timedelta(minutes=6)
+    if condition == "active":
+        later = NOW + timedelta(minutes=1)
+    if condition == "missing_key":
+        monkeypatch.delenv("ODP_RELEASE_LEASE_PUBLIC_KEY")
+    elif condition == "invalid_key":
+        monkeypatch.setenv("ODP_RELEASE_LEASE_PUBLIC_KEY", "invalid-test-public-key")
+    elif condition == "wrong_key":
+        _, other_public = generate_keypair()
+        monkeypatch.setenv("ODP_RELEASE_LEASE_PUBLIC_KEY", other_public.decode())
+
+    prior = harness["store"].get(old_lease["lease_id"])
+    if condition == "bad_signature":
+        prior["lease"]["signature"]["value"] = "00" * 64
+    elif condition in {"bad_timestamp", "reversed_window"}:
+        prior["lease"]["expires_at"] = (
+            "test-only-invalid-time" if condition == "bad_timestamp" else old_lease["issued_at"]
+        )
+        # Sign deliberately malformed test timestamps so this reaches the time
+        # check rather than being rejected earlier by signature verification.
+        prior["lease"]["signature"] = sign_lease(prior["lease"], private_key=harness["private_key"])
+    elif condition == "unknown_state":
+        prior["state"] = "test-only-unknown-state"
+    harness["store"]._path(old_lease["lease_id"]).write_text(json.dumps(prior), encoding="utf-8")
+    prior_snapshot = copy.deepcopy(prior)
+
+    fresh = dict(
+        harness["request"], approval_id="approval-second-cycle", nonce="second-cycle-nonce",
+        approved_at=later.isoformat(), expires_at=(later + timedelta(minutes=5)).isoformat(),
+    )
+    _set_request(harness, fresh)
+    assert run(now=later)
+    task = _read_status(harness)["tasks"][1]
+    record = task[bridge.ISSUANCE_FIELD]
+    assert task[bridge.ISSUANCE_HISTORY_FIELD] == [old_issuance]
+    assert harness["store"].get(old_lease["lease_id"]) == prior_snapshot
+    if expected is None:
+        assert record["state"] == "dispatched"
+        assert record["approval_id"] == "approval-second-cycle"
+        assert len(default_entry["dispatched"]) == 2
+        assert default_entry["dispatched"][1]["lease_id"] != old_lease["lease_id"]
+        assert default_entry["calls"] == ["secret", "dispatch", "secret", "dispatch"]
+    else:
+        assert record["state"] == "blocked"
+        assert record["receipt"]["errors"] == [expected]
+        assert default_entry["calls"] == ["secret", "dispatch"]
+        assert len(harness["store"].list_records()) == 1
+        public_output = json.dumps(record) + harness["activity_path"].read_text()
+        assert old_lease["signature"]["value"] not in public_output
+        assert "test-only-unknown-state" not in public_output
+        assert "test-only-invalid-time" not in public_output
+    before = harness["status_path"].read_bytes(), harness["activity_path"].read_bytes()
+    # Even restoring material does not retry a blocked fingerprint.
+    monkeypatch.setenv("ODP_RELEASE_LEASE_PUBLIC_KEY", harness["public_pem"].decode())
+    assert not run(now=later)
+    assert before == (harness["status_path"].read_bytes(), harness["activity_path"].read_bytes())
+
+
+@pytest.mark.parametrize("condition", ["valid", "missing_key", "bad_signature", "duplicate"])
+def test_default_entry_interrupted_issuance_recovery(
+    harness: dict, default_entry: dict, monkeypatch: pytest.MonkeyPatch, condition: str,
+) -> None:
+    def interrupt_receipt(config, status):
+        if status["tasks"][1].get(bridge.ISSUANCE_FIELD, {}).get("state") == "issued":
+            return False
+        return harness["commit"](config, status)
+
+    run = default_entry["run"]
+    assert run(commit=interrupt_receipt)
+    assert _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]["state"] == "issuing"
+    assert default_entry["calls"] == ["secret"]
+    lease = harness["store"].list_records()[0]["lease"]
+    if condition == "missing_key":
+        monkeypatch.delenv("ODP_RELEASE_LEASE_PUBLIC_KEY")
+    elif condition == "bad_signature":
+        record = harness["store"].get(lease["lease_id"])
+        record["lease"]["signature"]["value"] = "00" * 64
+        harness["store"]._path(lease["lease_id"]).write_text(json.dumps(record), encoding="utf-8")
+    elif condition == "duplicate":
+        duplicate = dict(lease, lease_id="lease-" + "a" * 32)
+        duplicate["signature"] = sign_lease(duplicate, private_key=harness["private_key"])
+        harness["store"].record_issued(duplicate)
+    assert run()
+    record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
+    if condition == "valid":
+        assert record["state"] == "dispatched"
+        assert default_entry["dispatched"][0]["lease_id"] == lease["lease_id"]
+        assert default_entry["calls"] == ["secret", "dispatch"]
+    else:
+        assert record["state"] == "blocked"
+        expected = (
+            "lease reconciliation verification material is unavailable" if condition == "missing_key"
+            else "current approval durable lease reconciliation conflict"
+        )
+        assert expected in record["receipt"]["errors"]
+        assert default_entry["calls"] == ["secret"]
+    assert not run()
+
+
+def test_default_entry_fresh_current_lease_conflict(harness: dict, default_entry: dict) -> None:
+    assert default_entry["run"]()
+    task_status = _read_status(harness)
+    task_status["tasks"][1].pop(bridge.ISSUANCE_FIELD)
+    harness["status_path"].write_text(json.dumps(task_status), encoding="utf-8")
+    lease = harness["store"].list_records()[0]["lease"]
+    record = harness["store"].get(lease["lease_id"])
+    record["lease"]["signature"]["value"] = "00" * 64
+    harness["store"]._path(lease["lease_id"]).write_text(json.dumps(record), encoding="utf-8")
+    assert default_entry["run"]()
+    result = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
+    assert result["state"] == "blocked"
+    assert "current approval durable lease reconciliation conflict" in result["receipt"]["errors"]
+    assert default_entry["calls"] == ["secret", "dispatch"]
+    assert not default_entry["run"]()
+
+
+@pytest.mark.parametrize("message", sorted(bridge._RECONCILIATION_DIAGNOSTICS))
+def test_sanitize_reconciliation_categories_are_exact_and_payload_free(message: str) -> None:
+    assert bridge._sanitize_errors([message]) == [message]
+    assert bridge._sanitize_errors([message + " test-only-provider-payload"]) == ["lease validation failed"]
+    assert bridge._sanitize_errors([
+        "existing unconsumed lease in state store could not be reconciled"
+    ]) == ["lease validation failed"]
+
+
 def test_sanitize_errors_unknown_text_maps_to_fixed_message() -> None:
     """Unknown diagnostics are replaced, not truncated or redacted in place."""
     fake_sig = "abcdef0123456789" * 8
@@ -2560,7 +2750,9 @@ def test_fresh_issuance_blocks_when_unrelated_lease_is_genuinely_active(harness:
 
     task_after = _read_status(harness)["tasks"][1]
     assert task_after[bridge.ISSUANCE_FIELD]["state"] == "blocked"
-    assert any("reconciled" in err for err in task_after[bridge.ISSUANCE_FIELD]["receipt"]["errors"])
+    assert task_after[bridge.ISSUANCE_FIELD]["receipt"]["errors"] == [
+        "another approval has an active durable lease"
+    ]
 
 
 def test_fresh_issuance_blocks_when_historical_lease_has_unprovable_expiry_due_to_invalid_signature(
