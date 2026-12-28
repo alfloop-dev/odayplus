@@ -208,5 +208,5 @@ class NativeAssistedEntryJobProof:
                 or _object(audit["before_value"]) != {"job_id": job["job_id"], "status": "RUNNING"}
                 or _time(audit["occurred_at"]) != _time(receipt["prepared_at"])):
             raise NativeAssistedEntryConflict("NATIVE_ASSISTED_RETRY_AUDIT_REJECTED")
-        before()
+        _check_pure_boundary(before)
         return receipt

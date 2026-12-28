@@ -11,7 +11,12 @@ from __future__ import annotations
 import hashlib
 import re
 
-from modules.listing.application.native_intake_producer_reads import _native_producer_noop
+from modules.listing.application.native_intake_producer_discovery import native_producer_discovery
+from modules.listing.application.native_intake_producer_reads import (
+    _native_producer_noop,
+    _view_enforces_budget,
+)
+from modules.listing.application.native_intake_requester_authority import _check_pure_boundary
 from modules.listing.application.native_intake_source_policy import (
     NativeIntakeSourcePolicyOwner,
     _json,
@@ -19,7 +24,8 @@ from modules.listing.application.native_intake_source_policy import (
     _time,
     _uuid,
 )
-from modules.listing.domain.identity_graph import IdentityConflictError
+from modules.listing.application.native_intake_terminal_evidence import native_terminal_evidence
+from modules.listing.domain.identity_graph import IdentityConflictError, IdentityNotFoundError
 from shared.domain.events import validate_event
 from shared.infrastructure.persistence.identity_graph_sql import (
     NATIVE_JOB_COLUMNS,
@@ -68,10 +74,14 @@ class NativeHistoricalRecheckProof:
             raise JobFenceRejectedError("NATIVE_RECHECK_HISTORY_WAITING_CONTEXT_NOT_AUDITED")
         return state
 
-    def _admission_receipt(self, job, payload, before):
+    def _admission_receipt(self, job, payload, before, *, terminal_rows=None):
+        guard = _native_producer_noop if _view_enforces_budget(self.graph, before) else before
         receipt = _object(payload.get("admission_receipt"))
-        before()
-        delivery = self.queue.get(job["job_id"])
+        if terminal_rows is not None:
+            delivery, _ = terminal_rows.pair()
+        else:
+            guard()
+            delivery = self.queue.get(job["job_id"])
         if (job["job_type"] != NATIVE_INTAKE_SOURCE_POLICY_RECHECK_JOB_TYPE
                 or job["aggregate_type"] != "intake_policy_recheck" or job["aggregate_id"] != payload["request_id"]
                 or job["idempotency_key"] != payload["request_id"] or payload["event_id"] != payload["request_id"]
@@ -87,14 +97,31 @@ class NativeHistoricalRecheckProof:
                 or receipt["admitted_intake_version"] != payload["expected_intake_version"]
                 or receipt["job_status_at_admission"] != "QUEUED" or _time(receipt["timeout_at"]) != _time(job["timeout_at"])):
             raise NativeIntakeSourcePolicyRecheckConflict("NATIVE_RECHECK_ADMISSION_RECEIPT_CONFLICT")
-        before()
-        audit = self.graph.native_one(
-            'SELECT after_value FROM audit.audit_events WHERE tenant_id=? AND audit_event_id=? AND resource_type='
-            "'intake' AND resource_id=? AND actor_subject_id IS NULL AND service_principal=? AND actor_role='SVC_"
-            "INTAKE' AND action='intake.source_policy_recheck_admitted.v1' AND result='SUCCEEDED' AND causation_i"
-            'd=? AND correlation_id=?',
-            (job["tenant_id"], receipt["audit_event_id"], payload["intake_id"],
-                NATIVE_INTAKE_SOURCE_POLICY_RECHECK_JOB_TYPE, payload["event_id"], job["correlation_id"]), columns=('after_value',))
+        if terminal_rows is not None:
+            audit = terminal_rows.admission_audit({
+                "tenant_id": job["tenant_id"],
+                "audit_event_id": receipt["audit_event_id"],
+                "resource_type": "intake",
+                "resource_id": payload["intake_id"],
+                "actor_subject_id": None,
+                "service_principal": NATIVE_INTAKE_SOURCE_POLICY_RECHECK_JOB_TYPE,
+                "actor_role": "SVC_INTAKE",
+                "action": "intake.source_policy_recheck_admitted.v1",
+                "result": "SUCCEEDED",
+                "causation_id": payload["event_id"],
+                "correlation_id": job["correlation_id"],
+            })
+            if audit is None:
+                raise IdentityNotFoundError("CANONICAL_IDENTITY_RESOURCE_NOT_FOUND")
+        else:
+            guard()
+            audit = self.graph.native_one(
+                'SELECT after_value FROM audit.audit_events WHERE tenant_id=? AND audit_event_id=? AND resource_type='
+                "'intake' AND resource_id=? AND actor_subject_id IS NULL AND service_principal=? AND actor_role='SVC_"
+                "INTAKE' AND action='intake.source_policy_recheck_admitted.v1' AND result='SUCCEEDED' AND causation_i"
+                'd=? AND correlation_id=?',
+                (job["tenant_id"], receipt["audit_event_id"], payload["intake_id"],
+                    NATIVE_INTAKE_SOURCE_POLICY_RECHECK_JOB_TYPE, payload["event_id"], job["correlation_id"]), columns=('after_value',))
         snapshot = _object(audit["after_value"])
         if (any(snapshot.get(k) != v for k, v in receipt.items())
                 or snapshot.get("native_recheck_provenance") != self._origin._provenance(payload)):
@@ -103,21 +130,27 @@ class NativeHistoricalRecheckProof:
 
     def _committed_result(self, delivery, tenant, generation, *, before=_native_producer_noop):
         """Return the receipt and its origin producer after the full proof."""
-        before()
-        job = self.engine.native_query(
-            'SELECT job_id,tenant_id,job_type,aggregate_type,aggregate_id,status,checkpoint,attempt,max_attempts,'
-            'fence_token,heartbeat_at,lease_expires_at,next_attempt_at,timeout_at,cancellation_requested_at,paylo'
-            'ad,result,last_error,correlation_id,idempotency_key,version,created_at,updated_at,lease_owner,availa'
-            'ble_at,acknowledged_at,dead_lettered_at,cloud_task_name,attempt_token_sha256 FROM workflow.jobs WHER'
-            'E tenant_id=? AND job_id=?',
-            (tenant, delivery.job_id), columns=NATIVE_JOB_COLUMNS, one=True)
+        guard = _native_producer_noop if _view_enforces_budget(self.graph, before) else before
+        terminal_rows = native_terminal_evidence(self.graph, tenant, delivery.job_id)
+        if terminal_rows is not None:
+            current, job = terminal_rows.pair()
+        else:
+            guard()
+            job = self.engine.native_query(
+                'SELECT job_id,tenant_id,job_type,aggregate_type,aggregate_id,status,checkpoint,attempt,max_attempts,'
+                'fence_token,heartbeat_at,lease_expires_at,next_attempt_at,timeout_at,cancellation_requested_at,paylo'
+                'ad,result,last_error,correlation_id,idempotency_key,version,created_at,updated_at,lease_owner,availa'
+                'ble_at,acknowledged_at,dead_lettered_at,cloud_task_name,attempt_token_sha256 FROM workflow.jobs WHER'
+                'E tenant_id=? AND job_id=?',
+                (tenant, delivery.job_id), columns=NATIVE_JOB_COLUMNS, one=True)
         if job is None or job["status"] != "SUCCEEDED":
             return None
         payload, result = _object(job["payload"]), _object(job["result"])
-        self._admission_receipt(job, payload, before)
+        self._admission_receipt(job, payload, before, terminal_rows=terminal_rows)
         _, original = self._origin._admitted_request(job, payload, before)
-        before()
-        current = self.queue.get(delivery.job_id)
+        if terminal_rows is None:
+            guard()
+            current = self.queue.get(delivery.job_id)
         keys = {"job_id", "request_id", "intake_id", "processing_state", "version", "transition_id", "audit_event_id",
                 "outbox_event_id", "correlation_id", "root_identity_event_id", "input_sha256", "requested_by",
                 "accepted_delivery_fence", "accepted_business_fence", "accepted_attempt", "accepted_worker", "authority"}
@@ -139,7 +172,7 @@ class NativeHistoricalRecheckProof:
                 or result["authority"].get("subject_id") != payload["requested_by"]
                 or result["authority"].get("role") != "data_owner"):
             raise JobFenceRejectedError("NATIVE_RECHECK_TERMINAL_RECEIPT_CONFLICT")
-        before()
+        guard()
         waiting_state = self._waiting_state(payload)
         transition = self.engine.native_query(
             'SELECT transition_id FROM intake.intake_stage_transitions WHERE tenant_id=? AND transition_id=? AND '
@@ -149,15 +182,30 @@ class NativeHistoricalRecheckProof:
             ' causation_id=? AND correlation_id=?',
             (tenant, result["transition_id"], payload["intake_id"], job["job_id"], waiting_state, payload["expected_intake_version"],
              result["version"], NATIVE_INTAKE_SOURCE_POLICY_RECHECK_JOB_TYPE, payload["event_id"], payload["event_id"], job["correlation_id"]), columns=('transition_id',), one=True)
-        before()
-        audit = self.engine.native_query(
-            'SELECT after_value FROM audit.audit_events WHERE tenant_id=? AND audit_event_id=? AND resource_type='
-            "'intake' AND resource_id=? AND actor_subject_id IS NULL AND service_principal=? AND actor_role='SVC_"
-            "INTAKE' AND action='intake.source_policy_recheck_completed.v1' AND result='SUCCEEDED' AND causation_"
-            'id=? AND correlation_id=?',
-            (tenant, result["audit_event_id"], payload["intake_id"],
-                NATIVE_INTAKE_SOURCE_POLICY_RECHECK_JOB_TYPE, payload["event_id"], job["correlation_id"]), columns=('after_value',), one=True)
-        before()
+        if terminal_rows is not None:
+            audit = terminal_rows.result_audit({
+                "tenant_id": tenant,
+                "audit_event_id": result["audit_event_id"],
+                "resource_type": "intake",
+                "resource_id": payload["intake_id"],
+                "actor_subject_id": None,
+                "service_principal": NATIVE_INTAKE_SOURCE_POLICY_RECHECK_JOB_TYPE,
+                "actor_role": "SVC_INTAKE",
+                "action": "intake.source_policy_recheck_completed.v1",
+                "result": "SUCCEEDED",
+                "causation_id": payload["event_id"],
+                "correlation_id": job["correlation_id"],
+            })
+        else:
+            guard()
+            audit = self.engine.native_query(
+                'SELECT after_value FROM audit.audit_events WHERE tenant_id=? AND audit_event_id=? AND resource_type='
+                "'intake' AND resource_id=? AND actor_subject_id IS NULL AND service_principal=? AND actor_role='SVC_"
+                "INTAKE' AND action='intake.source_policy_recheck_completed.v1' AND result='SUCCEEDED' AND causation_"
+                'id=? AND correlation_id=?',
+                (tenant, result["audit_event_id"], payload["intake_id"],
+                    NATIVE_INTAKE_SOURCE_POLICY_RECHECK_JOB_TYPE, payload["event_id"], job["correlation_id"]), columns=('after_value',), one=True)
+        guard()
         row = self.engine.native_query(
             'SELECT tenant_id,event_id,event_type,event_version,aggregate_type,aggregate_id,aggregate_version,par'
             'tition_key,correlation_id,occurred_at,retention_until,payload FROM workflow.outbox_events WHERE tena'
@@ -186,31 +234,45 @@ class NativeHistoricalRecheckProof:
                 or event.get("causation_id") != payload["event_id"] or event.get("payload") != expected
                 or _time(row["occurred_at"]) != _time(event["occurred_at"])):
             raise JobFenceRejectedError("NATIVE_RECHECK_TERMINAL_EVIDENCE_CONFLICT")
+        if terminal_rows is not None:
+            terminal_rows.finish()
         return result, original
 
     def source_producer(self, tenant, event_id, before):
         """Constant-depth evidence for a child policy job, without live grants."""
-        before()
-        row = self.graph.native_one(
-            'SELECT tenant_id,event_id,event_type,event_version,aggregate_type,aggregate_id,aggregate_version,par'
-            'tition_key,correlation_id,occurred_at,retention_until,payload FROM workflow.outbox_events WHERE tena'
-            'nt_id=? AND event_id=?',
-            (tenant, _uuid(event_id)), columns=NATIVE_OUTBOX_PROOF_COLUMNS)
-        event = _object(row["payload"])
-        data = _object(event.get("payload"))
-        before()
-        transition = self.graph.native_one(
-            'SELECT job_id FROM intake.intake_stage_transitions WHERE tenant_id=? AND transition_id=? AND intake_'
-            'id=?',
-            (tenant, _uuid(data.get("transition_id")), row["aggregate_id"]), columns=('job_id',))
-        before()
-        delivery = self.queue.get(transition["job_id"])
-        if delivery is None:
-            raise NativeIntakeSourcePolicyRecheckConflict("NATIVE_RECHECK_PRODUCER_DELIVERY_MISSING")
-        before()
-        job = self.graph.native_one(
-            'SELECT payload FROM workflow.jobs WHERE tenant_id=? AND job_id=?',
-            (tenant, transition["job_id"]), columns=('payload',))
+        guard = _native_producer_noop if _view_enforces_budget(self.graph, before) else before
+        discovery = native_producer_discovery(self.graph, tenant, _uuid(event_id))
+        if discovery is not None:
+            row = discovery.event()
+            event = _object(row["payload"])
+            data = _object(event.get("payload"))
+            transition = discovery.transition(tenant, _uuid(data.get("transition_id")), row["aggregate_id"])
+            delivery = discovery.delivery(transition["job_id"])
+            if delivery is None:
+                raise NativeIntakeSourcePolicyRecheckConflict("NATIVE_RECHECK_PRODUCER_DELIVERY_MISSING")
+            job = discovery.business(tenant, transition["job_id"])
+        else:
+            guard()
+            row = self.graph.native_one(
+                'SELECT tenant_id,event_id,event_type,event_version,aggregate_type,aggregate_id,aggregate_version,par'
+                'tition_key,correlation_id,occurred_at,retention_until,payload FROM workflow.outbox_events WHERE tena'
+                'nt_id=? AND event_id=?',
+                (tenant, _uuid(event_id)), columns=NATIVE_OUTBOX_PROOF_COLUMNS)
+            event = _object(row["payload"])
+            data = _object(event.get("payload"))
+            guard()
+            transition = self.graph.native_one(
+                'SELECT job_id FROM intake.intake_stage_transitions WHERE tenant_id=? AND transition_id=? AND intake_'
+                'id=?',
+                (tenant, _uuid(data.get("transition_id")), row["aggregate_id"]), columns=('job_id',))
+            guard()
+            delivery = self.queue.get(transition["job_id"])
+            if delivery is None:
+                raise NativeIntakeSourcePolicyRecheckConflict("NATIVE_RECHECK_PRODUCER_DELIVERY_MISSING")
+            guard()
+            job = self.graph.native_one(
+                'SELECT payload FROM workflow.jobs WHERE tenant_id=? AND job_id=?',
+                (tenant, transition["job_id"]), columns=('payload',))
         payload = _object(job["payload"])
         generation = payload.get("delivery_generation")
         if type(generation) is not int or generation < 1:
@@ -223,10 +285,12 @@ class NativeHistoricalRecheckProof:
         if (result["outbox_event_id"] != event_id
                 or result["intake_id"] != row["aggregate_id"]):
             raise NativeIntakeSourcePolicyRecheckConflict("NATIVE_RECHECK_PRODUCER_PROOF_CONFLICT")
+        if discovery is not None:
+            discovery.finish()
         # This invocation already authenticated the exact origin as part of
         # the full receipt proof. Keep the final budget boundary without
         # repeating that same historical read or borrowing present authority.
-        before()
+        _check_pure_boundary(before)
         waiting = ({k: payload[k] for k in ("waiting_state", "waiting_source_policy")}
                    if "waiting_state" in payload else {})
         return row, event, hashlib.sha256(_json(event).encode()).hexdigest(), {

@@ -124,14 +124,8 @@ class NativeIntakeSourcePolicyRecheckOwner:
 
     def _root_identity(self, tenant, event_id, before):
         view = self.source._producer_reads(before)
-        row = view.native_one("SELECT payload FROM workflow.outbox_events WHERE tenant_id=? AND event_id=?",
-                        (tenant, _uuid(event_id)), columns=("payload",))
-        # Check the direct identity discriminator BEFORE invoking the policy
-        # producer verifier. A recheck cannot smuggle another recheck as root.
-        event = _object(row["payload"])
-        if event.get("actor_ref") != "native-intake-identity":
-            raise NativeIntakeSourcePolicyRecheckConflict("NATIVE_RECHECK_ROOT_NOT_IDENTITY")
-        _, event, _, producer = NativeIntakeSourcePolicyOwner(view)._event(tenant, event_id, before=before)
+        _, event, _, producer = NativeIntakeSourcePolicyOwner(view)._event(
+            tenant, event_id, allow_recheck=False)
         return event, producer
 
     def _waiting(self, intake, version, before):

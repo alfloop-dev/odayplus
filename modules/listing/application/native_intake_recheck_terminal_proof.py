@@ -7,8 +7,13 @@ from uuid import UUID, uuid5
 from modules.listing.application.native_intake_assisted_entry_policy import (
     NativeAssistedEntryConflict,
 )
+from modules.listing.application.native_intake_requester_authority import _check_pure_boundary
 from modules.listing.application.native_intake_retrieval import audited_value_matches
-from modules.listing.application.native_intake_source_policy import _object, _time
+from modules.listing.application.native_intake_source_policy import (
+    NativeIntakeSourcePolicyOwner,
+    _object,
+    _time,
+)
 from modules.listing.application.native_intake_source_policy_recheck_history import (
     NativeHistoricalRecheckProof,
 )
@@ -49,7 +54,9 @@ class NativeRecheckTerminalProof:
             self.reject()
         history = NativeHistoricalRecheckProof(self.graph)
         if job["status"] == "SUCCEEDED":
-            verified = history._committed_result(delivery, tenant, payload.get("delivery_generation"), before=before)
+            view = NativeIntakeSourcePolicyOwner(self.graph)._producer_reads(before)
+            verified = NativeHistoricalRecheckProof(view)._committed_result(
+                delivery, tenant, payload.get("delivery_generation"), before=before)
             if verified is None:
                 self.reject()
             result, _ = verified
@@ -109,7 +116,7 @@ class NativeRecheckTerminalProof:
             (tenant, job["job_id"]), columns=('transition_id',), one=True):
             self.reject()
         dead_letter_id = self._dead_letter(original, job, audit, error, cancelled, before)
-        before()
+        _check_pure_boundary(before)
         return {"job_id": job["job_id"], "status": job["status"], "audit_event_id": audit["audit_event_id"],
             "outbox_event_id": dead_letter_id}
 

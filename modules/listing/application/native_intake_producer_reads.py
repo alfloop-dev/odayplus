@@ -183,7 +183,31 @@ def _native_read_surface(graph):
         and getattr(cursor.native_one, "__func__", None) is _GRAPH_NATIVE_ONE)
 
 
+def _view_enforces_budget(graph, before):
+    """True when an enclosing view already enforces this exact native budget."""
+    from modules.listing.application.native_intake_pending_commands import (
+        NativeIntakeCommandBudget,
+    )
+
+    if (type(graph) is not _ProducerReadView
+            or not isinstance(before, NativeIntakeCommandBudget)
+            or type(before).__call__ is not NativeIntakeCommandBudget.__call__
+            or "__call__" in vars(before)):
+        return False
+    cursor = graph
+    while type(cursor) is _ProducerReadView:
+        if (cursor._connection is not graph._connection
+                or cursor._root_transaction is not graph._root_transaction):
+            return False
+        if cursor._before is before:
+            return True
+        cursor = cursor._graph
+    return False
+
+
 def producer_read_view(graph, before, conflict):
+    if _view_enforces_budget(graph, before):
+        return _ProducerReadView(graph, _native_producer_noop, conflict)
     return _ProducerReadView(graph, before, conflict)
 
 

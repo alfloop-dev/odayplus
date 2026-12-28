@@ -238,3 +238,116 @@ def test_same_canonical_run_identity_never_aliases_other_tenant_snapshot_or_rele
     others = {native_parser_run_id(str(uuid4()), snapshot, release),
         native_parser_run_id(tenant, str(uuid4()), release), native_parser_run_id(tenant, snapshot, str(uuid4()))}
     assert run not in others and len(others) == 3
+
+
+def test_producer_read_view_deduplicates_identical_native_budget_without_hiding_unknown_or_distinct_budgets():
+    from modules.listing.application.native_intake_producer_reads import producer_read_view
+
+    class ReadRecordingEngine(RecordingEngine):
+        def query_one(self, sql, params=()):
+            if sql == "SELECT 1":
+                self.calls.append((sql, params))
+                return {"ok": 1}
+            return super().query_one(sql, params)
+
+    engine = ReadRecordingEngine()
+    base = SimpleNamespace(engine=engine, queue=SimpleNamespace(get=lambda _id: None))
+    budget = NativeParserCommandBudget(NativeParserSQLClock(engine))
+    outer = producer_read_view(base, budget, NativeParserConflict)
+    inner_same = producer_read_view(outer, budget, NativeParserConflict)
+    calls_before = len(engine.calls)
+    inner_same.engine.query_one("SELECT 1")
+    budget_sql = [s for s, _ in engine.calls[calls_before:] if "observed AS MATERIALIZED" in s]
+    assert len(budget_sql) == 1
+
+    # A distinct budget instance or unknown callback still runs both guards.
+    other_budget = NativeParserCommandBudget(NativeParserSQLClock(engine))
+    inner_other = producer_read_view(outer, other_budget, NativeParserConflict)
+    calls_before = len(engine.calls)
+    inner_other.engine.query_one("SELECT 1")
+    budget_sql = [s for s, _ in engine.calls[calls_before:] if "observed AS MATERIALIZED" in s]
+    assert len(budget_sql) == 2
+
+    unknown_calls = []
+
+    def unknown():
+        unknown_calls.append(True)
+
+    inner_unknown = producer_read_view(outer, unknown, NativeParserConflict)
+    calls_before = len(engine.calls)
+    inner_unknown.engine.query_one("SELECT 1")
+    assert unknown_calls == [True]
+    budget_sql = [s for s, _ in engine.calls[calls_before:] if "observed AS MATERIALIZED" in s]
+    assert len(budget_sql) == 1
+
+
+def test_require_clear_stops_after_partial_page_without_empty_trailing_query(monkeypatch):
+    from modules.listing.application.native_intake_pending_commands import (
+        PROOF_BATCH_SIZE,
+        NativeIntakePendingCommands,
+    )
+
+    class PagedEngine:
+        dialect = "postgresql"
+
+        def __init__(self, pages):
+            self.pages = list(pages)
+            self.candidate_queries = 0
+            self.remaining_ms = 500
+            self.now = datetime.now(UTC)
+            self._local = SimpleNamespace(connection=object())
+
+        def query_one(self, sql, params=()):
+            if sql == "SELECT clock_timestamp() AS now":
+                return {"now": self.now.isoformat()}
+            return {"remaining_ms": self.remaining_ms, "statement_timeout": "500ms", "lock_timeout": "500ms"}
+
+        def native_query(self, statement, params=(), *, columns, groups=None, one=False, order_by=()):
+            if "WITH candidates AS" in statement:
+                self.candidate_queries += 1
+                return self.pages.pop(0) if self.pages else []
+            return []
+
+    tenant, intake_id = str(uuid4()), str(uuid4())
+    intake = {"tenant_id": tenant, "intake_id": intake_id, "correlation_id": str(uuid4())}
+    def page_row(_idx):
+        return {
+            "event_id": str(uuid4()),
+            "event_type": "intake.assisted_entry_requested",
+            "journal_request_id": None,
+            "journal_occurred_at": datetime.now(UTC),
+        }
+    monkeypatch.setattr(NativeIntakePendingCommands, "closed_candidate_envelope",
+        staticmethod(lambda row, _intake, _kind: {"event_id": row["event_id"], "payload": {"intake_id": intake_id}}))
+
+    class FakeWithdrawal:
+        def withdrawal(self, _original, _kind, _before):
+            return ({"payload": {"job_id": None}}, {})
+
+    monkeypatch.setattr(NativeIntakePendingCommands, "_withdrawal_batch",
+        lambda self, _tenant, _rows, _before: FakeWithdrawal())
+
+    # Empty intake: 1 query.
+    empty_engine = PagedEngine([[]])
+    NativeIntakePendingCommands(SimpleNamespace(engine=empty_engine)).require_clear(
+        intake, before=NativeParserCommandBudget(NativeParserSQLClock(empty_engine)))
+    assert empty_engine.candidate_queries == 1
+
+    # Partial page (< PROOF_BATCH_SIZE): stops after 1 candidate query.
+    row = page_row(0)
+    row["journal_request_id"] = row["event_id"]
+    partial_engine = PagedEngine([[row]])
+    NativeIntakePendingCommands(SimpleNamespace(engine=partial_engine)).require_clear(
+        intake, before=NativeParserCommandBudget(NativeParserSQLClock(partial_engine)))
+    assert partial_engine.candidate_queries == 1
+
+    # Full page (== PROOF_BATCH_SIZE): advances and issues a second page query.
+    full_page = []
+    for i in range(PROOF_BATCH_SIZE):
+        item = page_row(i)
+        item["journal_request_id"] = item["event_id"]
+        full_page.append(item)
+    full_engine = PagedEngine([full_page, []])
+    NativeIntakePendingCommands(SimpleNamespace(engine=full_engine)).require_clear(
+        intake, before=NativeParserCommandBudget(NativeParserSQLClock(full_engine)))
+    assert full_engine.candidate_queries == 2

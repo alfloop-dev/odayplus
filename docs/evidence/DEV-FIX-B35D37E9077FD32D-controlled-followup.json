@@ -1120,8 +1120,18 @@
       "junit_sha256": "9ba612dfdd0ac8a4256484a745121b437d5caf0b59251350ca45451ae9664a43",
       "exit_receipt_sha256": "83c743aee877a240d78e6d6f46930126e67014c8ce6796df6bf7996193228a4d",
       "injection_properties": {
-        "audit": {"reached": ["audit"], "rollback_unchanged": true},
-        "key_after_enqueue": {"reached": ["key_after_enqueue"], "rollback_unchanged": true}
+        "audit": {
+          "reached": [
+            "audit"
+          ],
+          "rollback_unchanged": true
+        },
+        "key_after_enqueue": {
+          "reached": [
+            "key_after_enqueue"
+          ],
+          "rollback_unchanged": true
+        }
       },
       "source_earlier_expiry_new_and_replay": "both passed with no clock or deadline patched",
       "real_lock_control": {
@@ -1142,24 +1152,82 @@
       "terminated_returncode": 143,
       "elapsed_seconds": 1800.197996023111,
       "junit_produced": false,
-      "completed_progress_markers_only": {"passed": 309, "failed": 4, "setup_errors": 6},
+      "completed_progress_markers_only": {
+        "passed": 309,
+        "failed": 4,
+        "setup_errors": 6
+      },
       "uncompleted": 214,
       "in_progress_at_termination": "test_retryable_error_cannot_schedule_another_attempt_without_current_execution_authority[requester_role]",
       "log_sha256": "a5cec0d33e758be37a74938c13bfe716043a9737602cb30e39021450fdfd6de3",
       "exit_receipt_sha256": "4800543d540d561ac611e58da338711bc348e270230432f05ecad588fe06392f",
       "immediate_failure_log_sha256": "05ad27c83c50ea9e8a2832947174f6681a64577c4ef44c6dd12ea3c4beca861a",
-      "parser_admission_observed_markers": {"passed": 35, "failed": 0, "errors": 0},
+      "parser_admission_observed_markers": {
+        "passed": 35,
+        "failed": 0,
+        "errors": 0
+      },
       "first_errors": [
-        {"test": "test_request_and_replay_require_both_current_human_and_current_manual_source[kill-False]", "phase": "setup", "boundary": "past_manual recheck HTTP", "error": "NATIVE_RECHECK_CURRENT_PROOF_CONFLICT"},
-        {"test": "test_closed_human_input_and_exact_replay_intent[unknown]", "phase": "setup", "boundary": "past_manual recheck HTTP", "error": "NATIVE_COMMAND_ROOT_DEADLINE_EXPIRED"},
-        {"test": "test_historical_success_allows_later_independent_review_but_rejects_changed_original_value", "phase": "call", "boundary": "capture._fresh -> _positive_read -> _admission_budget", "error": "NATIVE_SOURCE_POLICY_ADMISSION_DEADLINE_EXPIRED"},
-        {"test": "test_default_worker_settles_actual_owned_job_after_authority_loss_without_changing_evidence[human-before_acceptance]", "phase": "call", "boundary": "worker_terminal -> pending history -> recheck source producer -> queue._get -> original root check", "error": "NATIVE_COMMAND_ROOT_DEADLINE_EXPIRED"},
-        {"test": "test_default_worker_retry_schedule_timeouts_stay_bounded", "phase": "call", "boundary": "retry cancellation injection count assertion", "error": "0 cancellations observed, expected 3; actual earlier worker state/internal failure not in immediate traceback"},
-        {"test": "test_default_worker_retry_keeps_original_deadline_generation_and_new_attempt_key", "phase": "setup", "boundary": "worker_ready partition admission", "error": "0 admitted; 1 scanned, 1 conflict; internal refusal not recorded"},
-        {"test": "test_default_worker_authority_loss_at_cleanup_still_settles_without_deleting_evidence[all_settings]", "phase": "setup", "boundary": "waiting.prepare -> source admission -> original start terminal _live", "error": "NATIVE_SOURCE_POLICY_ADMISSION_DEADLINE_EXPIRED"},
-        {"test": "test_default_worker_authority_loss_at_cleanup_still_settles_without_deleting_evidence[inactive_account]", "phase": "setup", "boundary": "waiting.prepare -> source admission -> original start terminal SQL", "error": "QueryCanceled statement timeout"},
-        {"test": "test_default_worker_authority_loss_at_cleanup_still_settles_without_deleting_evidence[roles]", "phase": "setup", "boundary": "past_manual recheck HTTP", "error": "NATIVE_RECHECK_CONCURRENT_CHANGE"},
-        {"test": "test_over_121_real_withdrawals_across_both_lanes_allow_new_work_and_partition_progress", "phase": "call", "boundary": "withdrawal sequence index 20, recheck HTTP", "error": "NATIVE_RECHECK_CURRENT_PROOF_CONFLICT"}
+        {
+          "test": "test_request_and_replay_require_both_current_human_and_current_manual_source[kill-False]",
+          "phase": "setup",
+          "boundary": "past_manual recheck HTTP",
+          "error": "NATIVE_RECHECK_CURRENT_PROOF_CONFLICT"
+        },
+        {
+          "test": "test_closed_human_input_and_exact_replay_intent[unknown]",
+          "phase": "setup",
+          "boundary": "past_manual recheck HTTP",
+          "error": "NATIVE_COMMAND_ROOT_DEADLINE_EXPIRED"
+        },
+        {
+          "test": "test_historical_success_allows_later_independent_review_but_rejects_changed_original_value",
+          "phase": "call",
+          "boundary": "capture._fresh -> _positive_read -> _admission_budget",
+          "error": "NATIVE_SOURCE_POLICY_ADMISSION_DEADLINE_EXPIRED"
+        },
+        {
+          "test": "test_default_worker_settles_actual_owned_job_after_authority_loss_without_changing_evidence[human-before_acceptance]",
+          "phase": "call",
+          "boundary": "worker_terminal -> pending history -> recheck source producer -> queue._get -> original root check",
+          "error": "NATIVE_COMMAND_ROOT_DEADLINE_EXPIRED"
+        },
+        {
+          "test": "test_default_worker_retry_schedule_timeouts_stay_bounded",
+          "phase": "call",
+          "boundary": "retry cancellation injection count assertion",
+          "error": "0 cancellations observed, expected 3; actual earlier worker state/internal failure not in immediate traceback"
+        },
+        {
+          "test": "test_default_worker_retry_keeps_original_deadline_generation_and_new_attempt_key",
+          "phase": "setup",
+          "boundary": "worker_ready partition admission",
+          "error": "0 admitted; 1 scanned, 1 conflict; internal refusal not recorded"
+        },
+        {
+          "test": "test_default_worker_authority_loss_at_cleanup_still_settles_without_deleting_evidence[all_settings]",
+          "phase": "setup",
+          "boundary": "waiting.prepare -> source admission -> original start terminal _live",
+          "error": "NATIVE_SOURCE_POLICY_ADMISSION_DEADLINE_EXPIRED"
+        },
+        {
+          "test": "test_default_worker_authority_loss_at_cleanup_still_settles_without_deleting_evidence[inactive_account]",
+          "phase": "setup",
+          "boundary": "waiting.prepare -> source admission -> original start terminal SQL",
+          "error": "QueryCanceled statement timeout"
+        },
+        {
+          "test": "test_default_worker_authority_loss_at_cleanup_still_settles_without_deleting_evidence[roles]",
+          "phase": "setup",
+          "boundary": "past_manual recheck HTTP",
+          "error": "NATIVE_RECHECK_CONCURRENT_CHANGE"
+        },
+        {
+          "test": "test_over_121_real_withdrawals_across_both_lanes_allow_new_work_and_partition_progress",
+          "phase": "call",
+          "boundary": "withdrawal sequence index 20, recheck HTTP",
+          "error": "NATIVE_RECHECK_CURRENT_PROOF_CONFLICT"
+        }
       ],
       "qualification": "Incomplete failed attempt, not a successful broad-suite receipt. All first errors preserved without rerunning for count. No matching completed baseline broad run exists yet."
     },
@@ -4194,5 +4262,1111 @@
         }
       ]
     }
-  ]
+  ],
+  "fourth_dispatch": {
+    "helper_agent": "Antigravity3",
+    "original_owner": "Pi",
+    "parent_head": "a9b280db96f0a5f459edb577f4510f5385a77acf",
+    "base_sha": "b0c385360760ced4fee41853db00d540374107c0",
+    "scratch": "/home/lupin/odayplus/.orchestrator/worker-runtime/scratch/antigravity-20261228T004749Z-14758439",
+    "owned_container": "odp-parser-b35d37-v4-pg (postgis/postgis:16-3.5, 127.0.0.1:33332, stopped and removed; 0 remaining sessions)",
+    "status": "incremental improvement; NOT ready for review (remaining recheck HTTP consec_dl=[3,4,4,2] and full 13-file broad suite still open)",
+    "changes": [
+      "producer_read_view deduplicates identical same-instance NativeIntakeCommandBudget (type(before).__call__ is base, no instance __call__ override, same connection/root)",
+      "NativeIntakePendingCommands.require_clear breaks early when len(rows) < PROOF_BATCH_SIZE (eliminates trailing empty candidates query)",
+      "NativeIntakePendingCommands.withdrawal, NativeAssistedEntryTerminal.read, NativeRecheckTerminalProof.read, NativeAssistedEntryJobProof.retry pure returns use _check_pure_boundary",
+      "NativeIntakeSourcePolicyOwner._event adds allow_recheck=True so NativeIntakeSourcePolicyRecheckOwner._root_identity checks actor_ref in one read instead of two",
+      "NativeHistoricalRecheckProof wired to native_terminal_evidence and native_producer_discovery with same-budget guard dedup; NativeRecheckTerminalProof.read passes _producer_reads(before) for SUCCEEDED"
+    ],
+    "non_db_verification": {
+      "ruff": "All checks passed!",
+      "prerequisites_after_ruff_fix": "33 passed, exit 0",
+      "initial_non_db_suite": "378 passed, 1 failed (new test RecordingEngine mock assertion, fixed)"
+    },
+    "focused_parser_suite_a": {
+      "tests": 119,
+      "passed": 114,
+      "failures": 0,
+      "errors": 5,
+      "skipped": 0,
+      "sha256": "33a87ab404938f3e1ced40c2466e628ecc094833a2ea1621e067b3e9ed2de3c6",
+      "returncode": 1,
+      "notes": "All 5 errors were parser_admission_case fixture setup timeouts around 01:05Z; prerequisites 33/33, parser_admission 35/35, history_physical 16/16 passed; parser_history_rows 30/35 with 5 setup errors.",
+      "properties": {
+        "test_admission_and_replay_do_not_query_sql_for_consecutive_pure_returns": {
+          "parser_engineering_database": "{\"name\": \"oday_native_parser_p_71059bc5c3fe4821\", \"oid\": 21169}",
+          "parser_admission_new": "{\"duration_ms\": 339.23056768253446, \"sql_count\": 190, \"deadline_sql_count\": 87, \"sql_ms\": 205.69966407492757}",
+          "parser_admission_replay": "{\"duration_ms\": 285.1488832384348, \"sql_count\": 170, \"deadline_sql_count\": 82, \"sql_ms\": 167.66148433089256}",
+          "parser_normal_close_drain_seconds": "0.051177060697227716",
+          "parser_normal_close_observations": "[{\"elapsed_seconds\": 0.006875067017972469, \"sessions\": []}]"
+        },
+        "test_admission_lock_wait_uses_the_original_root_and_rolls_back": {
+          "parser_engineering_database": "{\"name\": \"oday_native_parser_p_c699bc85ba3b4254\", \"oid\": 22612}",
+          "parser_admission_lock_wait": "{\"duration_ms\": 753.6223032511771, \"sqlstate\": \"57014\"}",
+          "parser_normal_close_drain_seconds": "0.04113135067746043",
+          "parser_normal_close_observations": "[{\"elapsed_seconds\": 0.004615181125700474, \"sessions\": []}]"
+        },
+        "test_admission_writes_roll_back_together_when_final_authority_or_audit_is_lost[audit]": {
+          "parser_engineering_database": "{\"name\": \"oday_native_parser_p_f1520f82f44b47dc\", \"oid\": 47147}",
+          "parser_admission_fault_reached": "[\"audit\"]",
+          "parser_admission_fault_rollback_unchanged": "True",
+          "parser_normal_close_drain_seconds": "0.03927767788991332",
+          "parser_normal_close_observations": "[{\"elapsed_seconds\": 0.004060130100697279, \"sessions\": []}]"
+        },
+        "test_admission_writes_roll_back_together_when_final_authority_or_audit_is_lost[key_after_enqueue]": {
+          "parser_engineering_database": "{\"name\": \"oday_native_parser_p_b380d6ead2904028\", \"oid\": 48589}",
+          "parser_admission_fault_reached": "[\"key_after_enqueue\"]",
+          "parser_admission_fault_rollback_unchanged": "True",
+          "parser_normal_close_drain_seconds": "0.0455035250633955",
+          "parser_normal_close_observations": "[{\"elapsed_seconds\": 0.0048298039473593235, \"sessions\": []}]"
+        }
+      }
+    },
+    "focused_lineage_suite_b": {
+      "tests": 78,
+      "passed": 74,
+      "failures": 0,
+      "errors": 4,
+      "skipped": 0,
+      "sha256": "a5dffd0383045914f1f313a2e88cc651f52cffdc8be3c036ed05628e001bfc6e",
+      "returncode": 1,
+      "notes": "All 4 errors were parser_admission_case fixture setup timeouts around 01:17:49-01:18:51Z; 0 assertion failures."
+    },
+    "targeted_formerly_failing_and_recheck": {
+      "tests": 46,
+      "passed": 39,
+      "failures": 6,
+      "errors": 1,
+      "skipped": 0,
+      "sha256": "afd9fd8128b1a29b8060b416ab51b69aace5058f45e4752ea197ef702bb77de6",
+      "returncode": 1,
+      "notes": "test_default_worker_retry_schedule_timeouts_stay_bounded and human-before_acceptance PASSED; 6 failures + 1 setup error all hit 750ms root deadline on recheck HTTP request/admit_event under host load (over_121 reached index 56 vs prior 20)."
+    },
+    "matched_matrix": [
+      {
+        "label": "matched-baseline-0ms",
+        "variant": "baseline",
+        "delay_ms": 0,
+        "returncode": 0,
+        "elapsed_seconds": 55.235,
+        "exit_sha256": "061374ac098e62d8e63632557947e575ff2a58b4491adff5a42fa61872df4972",
+        "junit": {
+          "tests": 3,
+          "passed": 3,
+          "failures": 0,
+          "errors": 0,
+          "skipped": 0,
+          "sha256": "132559156099943702b4f1f916c03d362cad4fda07f305c8c35d97a61bcb59c9"
+        },
+        "nodes": [
+          {
+            "nodeid": "tests/integration/test_native_intake_parser_admission_postgresql.py::test_admission_writes_roll_back_together_when_final_authority_or_audit_is_lost[key_after_enqueue]",
+            "operations": [
+              {
+                "index": 2,
+                "kind": "parser_admit",
+                "phase": "call",
+                "status": null,
+                "sql_count": 149,
+                "deadline_sql_count": 72,
+                "consec_deadline_runs": [
+                  4,
+                  2,
+                  3,
+                  4,
+                  2,
+                  2
+                ],
+                "elapsed_ms": 189.142,
+                "root_remaining_end_ms": 563.397,
+                "parser_enqueue_reached": true,
+                "error": "NativeParserUnavailable:NATIVE_PARSER_SIGNING_KEY_UNAVAILABLE",
+                "host_load": [
+                  5.36,
+                  6.65,
+                  6.1
+                ]
+              }
+            ]
+          },
+          {
+            "nodeid": "tests/integration/test_native_intake_assisted_entry_requests_postgresql.py::test_closed_human_input_and_exact_replay_intent[changed_replay]",
+            "operations": [
+              {
+                "index": 1,
+                "kind": "http",
+                "phase": "setup",
+                "status": 202,
+                "sql_count": 117,
+                "deadline_sql_count": 47,
+                "consec_deadline_runs": [
+                  3,
+                  4,
+                  4,
+                  2,
+                  2,
+                  2,
+                  2,
+                  2,
+                  2
+                ],
+                "elapsed_ms": 326.98,
+                "root_remaining_end_ms": 506.864,
+                "parser_enqueue_reached": false,
+                "error": null,
+                "host_load": [
+                  5.09,
+                  6.57,
+                  6.08
+                ]
+              },
+              {
+                "index": 2,
+                "kind": "http",
+                "phase": "call",
+                "status": 202,
+                "sql_count": 138,
+                "deadline_sql_count": 64,
+                "consec_deadline_runs": [
+                  3,
+                  2,
+                  2,
+                  2,
+                  2,
+                  2
+                ],
+                "elapsed_ms": 291.97,
+                "root_remaining_end_ms": 467.474,
+                "parser_enqueue_reached": false,
+                "error": null,
+                "host_load": [
+                  5.24,
+                  6.58,
+                  6.08
+                ]
+              },
+              {
+                "index": 3,
+                "kind": "http",
+                "phase": "call",
+                "status": 409,
+                "sql_count": 82,
+                "deadline_sql_count": 40,
+                "consec_deadline_runs": [
+                  3,
+                  2,
+                  2
+                ],
+                "elapsed_ms": 146.871,
+                "root_remaining_end_ms": 609.128,
+                "parser_enqueue_reached": false,
+                "error": "NATIVE_ASSISTED_IDEMPOTENCY_CONFLICT",
+                "host_load": [
+                  5.24,
+                  6.58,
+                  6.08
+                ]
+              }
+            ]
+          },
+          {
+            "nodeid": "tests/integration/test_native_intake_assisted_entry_requests_postgresql.py::test_request_and_replay_require_both_current_human_and_current_manual_source[disabled-True]",
+            "operations": [
+              {
+                "index": 1,
+                "kind": "http",
+                "phase": "setup",
+                "status": 202,
+                "sql_count": 117,
+                "deadline_sql_count": 47,
+                "consec_deadline_runs": [
+                  3,
+                  4,
+                  4,
+                  2,
+                  2,
+                  2,
+                  2,
+                  2,
+                  2
+                ],
+                "elapsed_ms": 183.657,
+                "root_remaining_end_ms": 600.199,
+                "parser_enqueue_reached": false,
+                "error": null,
+                "host_load": [
+                  5.24,
+                  6.58,
+                  6.08
+                ]
+              },
+              {
+                "index": 2,
+                "kind": "http",
+                "phase": "call",
+                "status": 202,
+                "sql_count": 138,
+                "deadline_sql_count": 64,
+                "consec_deadline_runs": [
+                  3,
+                  2,
+                  2,
+                  2,
+                  2,
+                  2
+                ],
+                "elapsed_ms": 189.452,
+                "root_remaining_end_ms": 566.751,
+                "parser_enqueue_reached": false,
+                "error": null,
+                "host_load": [
+                  5.22,
+                  6.55,
+                  6.08
+                ]
+              },
+              {
+                "index": 3,
+                "kind": "http",
+                "phase": "call",
+                "status": 403,
+                "sql_count": 12,
+                "deadline_sql_count": 3,
+                "consec_deadline_runs": [],
+                "elapsed_ms": 11.207,
+                "root_remaining_end_ms": 744.154,
+                "parser_enqueue_reached": false,
+                "error": "NATIVE_ASSISTED_CURRENT_AUTHORITY_DENIED",
+                "host_load": [
+                  5.22,
+                  6.55,
+                  6.08
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "label": "matched-candidate-0ms",
+        "variant": "candidate",
+        "delay_ms": 0,
+        "returncode": 0,
+        "elapsed_seconds": 42.926,
+        "exit_sha256": "f1254f2994dadb11274c713cd54b5b3c2e54167a503d07ce4b86974050d95484",
+        "junit": {
+          "tests": 3,
+          "passed": 3,
+          "failures": 0,
+          "errors": 0,
+          "skipped": 0,
+          "sha256": "3845edb2a1d186b73e8c571bfc474d6b7f430ce006ce8cb0bffe6bce5ec0839c"
+        },
+        "nodes": [
+          {
+            "nodeid": "tests/integration/test_native_intake_parser_admission_postgresql.py::test_admission_writes_roll_back_together_when_final_authority_or_audit_is_lost[key_after_enqueue]",
+            "operations": [
+              {
+                "index": 2,
+                "kind": "parser_admit",
+                "phase": "call",
+                "status": null,
+                "sql_count": 135,
+                "deadline_sql_count": 59,
+                "consec_deadline_runs": [],
+                "elapsed_ms": 179.937,
+                "root_remaining_end_ms": 572.621,
+                "parser_enqueue_reached": true,
+                "error": "NativeParserUnavailable:NATIVE_PARSER_SIGNING_KEY_UNAVAILABLE",
+                "host_load": [
+                  4.46,
+                  6.24,
+                  5.99
+                ]
+              }
+            ]
+          },
+          {
+            "nodeid": "tests/integration/test_native_intake_assisted_entry_requests_postgresql.py::test_closed_human_input_and_exact_replay_intent[changed_replay]",
+            "operations": [
+              {
+                "index": 1,
+                "kind": "http",
+                "phase": "setup",
+                "status": 202,
+                "sql_count": 110,
+                "deadline_sql_count": 41,
+                "consec_deadline_runs": [
+                  3,
+                  4,
+                  4,
+                  2
+                ],
+                "elapsed_ms": 190.463,
+                "root_remaining_end_ms": 597.605,
+                "parser_enqueue_reached": false,
+                "error": null,
+                "host_load": [
+                  4.42,
+                  6.2,
+                  5.98
+                ]
+              },
+              {
+                "index": 2,
+                "kind": "http",
+                "phase": "call",
+                "status": 202,
+                "sql_count": 103,
+                "deadline_sql_count": 43,
+                "consec_deadline_runs": [],
+                "elapsed_ms": 191.174,
+                "root_remaining_end_ms": 565.683,
+                "parser_enqueue_reached": false,
+                "error": null,
+                "host_load": [
+                  4.42,
+                  6.2,
+                  5.98
+                ]
+              },
+              {
+                "index": 3,
+                "kind": "http",
+                "phase": "call",
+                "status": 409,
+                "sql_count": 63,
+                "deadline_sql_count": 29,
+                "consec_deadline_runs": [
+                  2
+                ],
+                "elapsed_ms": 106.791,
+                "root_remaining_end_ms": 649.181,
+                "parser_enqueue_reached": false,
+                "error": "NATIVE_ASSISTED_IDEMPOTENCY_CONFLICT",
+                "host_load": [
+                  4.42,
+                  6.2,
+                  5.98
+                ]
+              }
+            ]
+          },
+          {
+            "nodeid": "tests/integration/test_native_intake_assisted_entry_requests_postgresql.py::test_request_and_replay_require_both_current_human_and_current_manual_source[disabled-True]",
+            "operations": [
+              {
+                "index": 1,
+                "kind": "http",
+                "phase": "setup",
+                "status": 202,
+                "sql_count": 110,
+                "deadline_sql_count": 41,
+                "consec_deadline_runs": [
+                  3,
+                  4,
+                  4,
+                  2
+                ],
+                "elapsed_ms": 215.189,
+                "root_remaining_end_ms": 570.121,
+                "parser_enqueue_reached": false,
+                "error": null,
+                "host_load": [
+                  4.31,
+                  6.15,
+                  5.96
+                ]
+              },
+              {
+                "index": 2,
+                "kind": "http",
+                "phase": "call",
+                "status": 202,
+                "sql_count": 103,
+                "deadline_sql_count": 43,
+                "consec_deadline_runs": [],
+                "elapsed_ms": 225.645,
+                "root_remaining_end_ms": 530.855,
+                "parser_enqueue_reached": false,
+                "error": null,
+                "host_load": [
+                  4.31,
+                  6.15,
+                  5.96
+                ]
+              },
+              {
+                "index": 3,
+                "kind": "http",
+                "phase": "call",
+                "status": 403,
+                "sql_count": 12,
+                "deadline_sql_count": 3,
+                "consec_deadline_runs": [],
+                "elapsed_ms": 19.287,
+                "root_remaining_end_ms": 740.663,
+                "parser_enqueue_reached": false,
+                "error": "NATIVE_ASSISTED_CURRENT_AUTHORITY_DENIED",
+                "host_load": [
+                  4.31,
+                  6.15,
+                  5.96
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "label": "matched-baseline-2ms",
+        "variant": "baseline",
+        "delay_ms": 2,
+        "returncode": 1,
+        "elapsed_seconds": 61.744,
+        "exit_sha256": "0c5cb23beaa301042ca6f2acfbefe9bd0ce78e0b4bd7a75d2f13526337c81255",
+        "junit": {
+          "tests": 3,
+          "passed": 1,
+          "failures": 2,
+          "errors": 0,
+          "skipped": 0,
+          "sha256": "fc60ce3f74cb2f1cbc73f8b7e04f033bd328b7000459e211a0aca4b58568821f"
+        },
+        "nodes": [
+          {
+            "nodeid": "tests/integration/test_native_intake_parser_admission_postgresql.py::test_admission_writes_roll_back_together_when_final_authority_or_audit_is_lost[key_after_enqueue]",
+            "operations": [
+              {
+                "index": 2,
+                "kind": "parser_admit",
+                "phase": "call",
+                "status": null,
+                "sql_count": 128,
+                "deadline_sql_count": 65,
+                "consec_deadline_runs": [
+                  4,
+                  2,
+                  3,
+                  4,
+                  2,
+                  2
+                ],
+                "elapsed_ms": 775.334,
+                "root_remaining_end_ms": -5.238,
+                "parser_enqueue_reached": false,
+                "error": "NativeParserConflict:NATIVE_PARSER_ROOT_DEADLINE_EXPIRED",
+                "host_load": [
+                  4.53,
+                  5.92,
+                  5.89
+                ]
+              }
+            ]
+          },
+          {
+            "nodeid": "tests/integration/test_native_intake_assisted_entry_requests_postgresql.py::test_closed_human_input_and_exact_replay_intent[changed_replay]",
+            "operations": [
+              {
+                "index": 1,
+                "kind": "http",
+                "phase": "setup",
+                "status": 202,
+                "sql_count": 117,
+                "deadline_sql_count": 47,
+                "consec_deadline_runs": [
+                  3,
+                  4,
+                  4,
+                  2,
+                  2,
+                  2,
+                  2,
+                  2,
+                  2
+                ],
+                "elapsed_ms": 431.042,
+                "root_remaining_end_ms": 403.891,
+                "parser_enqueue_reached": false,
+                "error": null,
+                "host_load": [
+                  4.89,
+                  5.97,
+                  5.91
+                ]
+              },
+              {
+                "index": 2,
+                "kind": "http",
+                "phase": "call",
+                "status": 409,
+                "sql_count": 121,
+                "deadline_sql_count": 60,
+                "consec_deadline_runs": [
+                  3,
+                  2,
+                  2,
+                  2,
+                  2,
+                  2
+                ],
+                "elapsed_ms": 776.633,
+                "root_remaining_end_ms": -1.919,
+                "parser_enqueue_reached": false,
+                "error": "NATIVE_ASSISTED_CURRENT_PROOF_CONFLICT",
+                "host_load": [
+                  5.06,
+                  5.99,
+                  5.91
+                ]
+              }
+            ]
+          },
+          {
+            "nodeid": "tests/integration/test_native_intake_assisted_entry_requests_postgresql.py::test_request_and_replay_require_both_current_human_and_current_manual_source[disabled-True]",
+            "operations": [
+              {
+                "index": 1,
+                "kind": "http",
+                "phase": "setup",
+                "status": 202,
+                "sql_count": 117,
+                "deadline_sql_count": 47,
+                "consec_deadline_runs": [
+                  3,
+                  4,
+                  4,
+                  2,
+                  2,
+                  2,
+                  2,
+                  2,
+                  2
+                ],
+                "elapsed_ms": 269.903,
+                "root_remaining_end_ms": 540.333,
+                "parser_enqueue_reached": false,
+                "error": null,
+                "host_load": [
+                  5.06,
+                  5.97,
+                  5.91
+                ]
+              },
+              {
+                "index": 2,
+                "kind": "http",
+                "phase": "call",
+                "status": 202,
+                "sql_count": 138,
+                "deadline_sql_count": 64,
+                "consec_deadline_runs": [
+                  3,
+                  2,
+                  2,
+                  2,
+                  2,
+                  2
+                ],
+                "elapsed_ms": 767.112,
+                "root_remaining_end_ms": 2.783,
+                "parser_enqueue_reached": false,
+                "error": null,
+                "host_load": [
+                  5.06,
+                  5.97,
+                  5.91
+                ]
+              },
+              {
+                "index": 3,
+                "kind": "http",
+                "phase": "call",
+                "status": 403,
+                "sql_count": 12,
+                "deadline_sql_count": 3,
+                "consec_deadline_runs": [],
+                "elapsed_ms": 70.375,
+                "root_remaining_end_ms": 710.943,
+                "parser_enqueue_reached": false,
+                "error": "NATIVE_ASSISTED_CURRENT_AUTHORITY_DENIED",
+                "host_load": [
+                  5.13,
+                  5.97,
+                  5.91
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "label": "matched-candidate-2ms",
+        "variant": "candidate",
+        "delay_ms": 2,
+        "returncode": 0,
+        "elapsed_seconds": 59.207,
+        "exit_sha256": "6cfca8a130094398d969695442d8117e009b2bfc9acef6f3df85b61255031d6e",
+        "junit": {
+          "tests": 3,
+          "passed": 3,
+          "failures": 0,
+          "errors": 0,
+          "skipped": 0,
+          "sha256": "7dd8eacedadc4f8ff329e87d232203d684038e38e01c3ea851ce695753c44832"
+        },
+        "nodes": [
+          {
+            "nodeid": "tests/integration/test_native_intake_parser_admission_postgresql.py::test_admission_writes_roll_back_together_when_final_authority_or_audit_is_lost[key_after_enqueue]",
+            "operations": [
+              {
+                "index": 2,
+                "kind": "parser_admit",
+                "phase": "call",
+                "status": null,
+                "sql_count": 135,
+                "deadline_sql_count": 59,
+                "consec_deadline_runs": [],
+                "elapsed_ms": 551.804,
+                "root_remaining_end_ms": 214.07,
+                "parser_enqueue_reached": true,
+                "error": "NativeParserUnavailable:NATIVE_PARSER_SIGNING_KEY_UNAVAILABLE",
+                "host_load": [
+                  5.8,
+                  6.07,
+                  5.95
+                ]
+              }
+            ]
+          },
+          {
+            "nodeid": "tests/integration/test_native_intake_assisted_entry_requests_postgresql.py::test_closed_human_input_and_exact_replay_intent[changed_replay]",
+            "operations": [
+              {
+                "index": 1,
+                "kind": "http",
+                "phase": "setup",
+                "status": 202,
+                "sql_count": 110,
+                "deadline_sql_count": 41,
+                "consec_deadline_runs": [
+                  3,
+                  4,
+                  4,
+                  2
+                ],
+                "elapsed_ms": 632.66,
+                "root_remaining_end_ms": 208.585,
+                "parser_enqueue_reached": false,
+                "error": null,
+                "host_load": [
+                  5.8,
+                  6.07,
+                  5.95
+                ]
+              },
+              {
+                "index": 2,
+                "kind": "http",
+                "phase": "call",
+                "status": 202,
+                "sql_count": 103,
+                "deadline_sql_count": 43,
+                "consec_deadline_runs": [],
+                "elapsed_ms": 632.538,
+                "root_remaining_end_ms": 142.084,
+                "parser_enqueue_reached": false,
+                "error": null,
+                "host_load": [
+                  5.9,
+                  6.09,
+                  5.96
+                ]
+              },
+              {
+                "index": 3,
+                "kind": "http",
+                "phase": "call",
+                "status": 409,
+                "sql_count": 63,
+                "deadline_sql_count": 29,
+                "consec_deadline_runs": [
+                  2
+                ],
+                "elapsed_ms": 347.782,
+                "root_remaining_end_ms": 439.246,
+                "parser_enqueue_reached": false,
+                "error": "NATIVE_ASSISTED_IDEMPOTENCY_CONFLICT",
+                "host_load": [
+                  5.9,
+                  6.09,
+                  5.96
+                ]
+              }
+            ]
+          },
+          {
+            "nodeid": "tests/integration/test_native_intake_assisted_entry_requests_postgresql.py::test_request_and_replay_require_both_current_human_and_current_manual_source[disabled-True]",
+            "operations": [
+              {
+                "index": 1,
+                "kind": "http",
+                "phase": "setup",
+                "status": 202,
+                "sql_count": 110,
+                "deadline_sql_count": 41,
+                "consec_deadline_runs": [
+                  3,
+                  4,
+                  4,
+                  2
+                ],
+                "elapsed_ms": 255.229,
+                "root_remaining_end_ms": 556.561,
+                "parser_enqueue_reached": false,
+                "error": null,
+                "host_load": [
+                  5.83,
+                  6.07,
+                  5.95
+                ]
+              },
+              {
+                "index": 2,
+                "kind": "http",
+                "phase": "call",
+                "status": 202,
+                "sql_count": 103,
+                "deadline_sql_count": 43,
+                "consec_deadline_runs": [],
+                "elapsed_ms": 512.421,
+                "root_remaining_end_ms": 261.255,
+                "parser_enqueue_reached": false,
+                "error": null,
+                "host_load": [
+                  5.83,
+                  6.07,
+                  5.95
+                ]
+              },
+              {
+                "index": 3,
+                "kind": "http",
+                "phase": "call",
+                "status": 403,
+                "sql_count": 12,
+                "deadline_sql_count": 3,
+                "consec_deadline_runs": [],
+                "elapsed_ms": 42.589,
+                "root_remaining_end_ms": 724.824,
+                "parser_enqueue_reached": false,
+                "error": "NATIVE_ASSISTED_CURRENT_AUTHORITY_DENIED",
+                "host_load": [
+                  5.83,
+                  6.07,
+                  5.95
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "label": "matched-baseline-4ms",
+        "variant": "baseline",
+        "delay_ms": 4,
+        "returncode": 1,
+        "elapsed_seconds": 63.374,
+        "exit_sha256": "8dfece2535c7d2e343bbabd2873c8aae6a6d472bf798dd2991ffbfe9dbebebd7",
+        "junit": {
+          "tests": 3,
+          "passed": 0,
+          "failures": 3,
+          "errors": 0,
+          "skipped": 0,
+          "sha256": "e4b4425da96916e330d60e54b4a8d3d72385bfaa6dd025154f9733bd2c9b6515"
+        },
+        "nodes": [
+          {
+            "nodeid": "tests/integration/test_native_intake_parser_admission_postgresql.py::test_admission_writes_roll_back_together_when_final_authority_or_audit_is_lost[key_after_enqueue]",
+            "operations": [
+              {
+                "index": 2,
+                "kind": "parser_admit",
+                "phase": "call",
+                "status": null,
+                "sql_count": 126,
+                "deadline_sql_count": 64,
+                "consec_deadline_runs": [
+                  4,
+                  2,
+                  3,
+                  4,
+                  2,
+                  2
+                ],
+                "elapsed_ms": 786.865,
+                "root_remaining_end_ms": -7.192,
+                "parser_enqueue_reached": false,
+                "error": "NativeParserConflict:NATIVE_PARSER_ROOT_DEADLINE_EXPIRED",
+                "host_load": [
+                  5.79,
+                  6.0,
+                  5.93
+                ]
+              }
+            ]
+          },
+          {
+            "nodeid": "tests/integration/test_native_intake_assisted_entry_requests_postgresql.py::test_closed_human_input_and_exact_replay_intent[changed_replay]",
+            "operations": [
+              {
+                "index": 1,
+                "kind": "http",
+                "phase": "setup",
+                "status": 202,
+                "sql_count": 117,
+                "deadline_sql_count": 47,
+                "consec_deadline_runs": [
+                  3,
+                  4,
+                  4,
+                  2,
+                  2,
+                  2,
+                  2,
+                  2,
+                  2
+                ],
+                "elapsed_ms": 227.191,
+                "root_remaining_end_ms": 558.264,
+                "parser_enqueue_reached": false,
+                "error": null,
+                "host_load": [
+                  5.81,
+                  6.0,
+                  5.93
+                ]
+              },
+              {
+                "index": 2,
+                "kind": "http",
+                "phase": "call",
+                "status": 409,
+                "sql_count": 123,
+                "deadline_sql_count": 61,
+                "consec_deadline_runs": [
+                  3,
+                  2,
+                  2,
+                  2,
+                  2,
+                  2
+                ],
+                "elapsed_ms": 788.82,
+                "root_remaining_end_ms": -7.304,
+                "parser_enqueue_reached": false,
+                "error": "NATIVE_ASSISTED_CURRENT_PROOF_CONFLICT",
+                "host_load": [
+                  5.83,
+                  6.0,
+                  5.93
+                ]
+              }
+            ]
+          },
+          {
+            "nodeid": "tests/integration/test_native_intake_assisted_entry_requests_postgresql.py::test_request_and_replay_require_both_current_human_and_current_manual_source[disabled-True]",
+            "operations": [
+              {
+                "index": 1,
+                "kind": "http",
+                "phase": "setup",
+                "status": 202,
+                "sql_count": 117,
+                "deadline_sql_count": 47,
+                "consec_deadline_runs": [
+                  3,
+                  4,
+                  4,
+                  2,
+                  2,
+                  2,
+                  2,
+                  2,
+                  2
+                ],
+                "elapsed_ms": 205.198,
+                "root_remaining_end_ms": 582.784,
+                "parser_enqueue_reached": false,
+                "error": null,
+                "host_load": [
+                  5.84,
+                  6.0,
+                  5.93
+                ]
+              },
+              {
+                "index": 2,
+                "kind": "http",
+                "phase": "call",
+                "status": 409,
+                "sql_count": 100,
+                "deadline_sql_count": 50,
+                "consec_deadline_runs": [
+                  3,
+                  2,
+                  2,
+                  2,
+                  2
+                ],
+                "elapsed_ms": 791.515,
+                "root_remaining_end_ms": -12.01,
+                "parser_enqueue_reached": false,
+                "error": "NATIVE_COMMAND_ROOT_DEADLINE_EXPIRED",
+                "host_load": [
+                  5.84,
+                  6.0,
+                  5.93
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "label": "matched-candidate-4ms",
+        "variant": "candidate",
+        "delay_ms": 4,
+        "returncode": 1,
+        "elapsed_seconds": 60.096,
+        "exit_sha256": "57c212ff172dfa74aedcb7798adc088171ba1e7a526f8f355515c48fbd699a46",
+        "junit": {
+          "tests": 3,
+          "passed": 0,
+          "failures": 3,
+          "errors": 0,
+          "skipped": 0,
+          "sha256": "10520a84668476b1142ccc93743470b216f33b544965dfc63de24608a4a5c910"
+        },
+        "nodes": [
+          {
+            "nodeid": "tests/integration/test_native_intake_parser_admission_postgresql.py::test_admission_writes_roll_back_together_when_final_authority_or_audit_is_lost[key_after_enqueue]",
+            "operations": [
+              {
+                "index": 2,
+                "kind": "parser_admit",
+                "phase": "call",
+                "status": null,
+                "sql_count": 101,
+                "deadline_sql_count": 48,
+                "consec_deadline_runs": [],
+                "elapsed_ms": 777.873,
+                "root_remaining_end_ms": -3.346,
+                "parser_enqueue_reached": false,
+                "error": "NativeParserConflict:NATIVE_PARSER_ROOT_DEADLINE_EXPIRED",
+                "host_load": [
+                  5.47,
+                  5.88,
+                  5.89
+                ]
+              }
+            ]
+          },
+          {
+            "nodeid": "tests/integration/test_native_intake_assisted_entry_requests_postgresql.py::test_closed_human_input_and_exact_replay_intent[changed_replay]",
+            "operations": [
+              {
+                "index": 1,
+                "kind": "http",
+                "phase": "setup",
+                "status": 202,
+                "sql_count": 110,
+                "deadline_sql_count": 41,
+                "consec_deadline_runs": [
+                  3,
+                  4,
+                  4,
+                  2
+                ],
+                "elapsed_ms": 235.546,
+                "root_remaining_end_ms": 553.947,
+                "parser_enqueue_reached": false,
+                "error": null,
+                "host_load": [
+                  5.68,
+                  5.91,
+                  5.9
+                ]
+              },
+              {
+                "index": 2,
+                "kind": "http",
+                "phase": "call",
+                "status": 409,
+                "sql_count": 66,
+                "deadline_sql_count": 30,
+                "consec_deadline_runs": [],
+                "elapsed_ms": 807.673,
+                "root_remaining_end_ms": -11.994,
+                "parser_enqueue_reached": false,
+                "error": "NATIVE_COMMAND_ROOT_DEADLINE_EXPIRED",
+                "host_load": [
+                  6.18,
+                  6.01,
+                  5.94
+                ]
+              }
+            ]
+          },
+          {
+            "nodeid": "tests/integration/test_native_intake_assisted_entry_requests_postgresql.py::test_request_and_replay_require_both_current_human_and_current_manual_source[disabled-True]",
+            "operations": [
+              {
+                "index": 1,
+                "kind": "http",
+                "phase": "setup",
+                "status": 202,
+                "sql_count": 110,
+                "deadline_sql_count": 41,
+                "consec_deadline_runs": [
+                  3,
+                  4,
+                  4,
+                  2
+                ],
+                "elapsed_ms": 720.857,
+                "root_remaining_end_ms": 179.405,
+                "parser_enqueue_reached": false,
+                "error": null,
+                "host_load": [
+                  6.17,
+                  6.01,
+                  5.94
+                ]
+              },
+              {
+                "index": 2,
+                "kind": "http",
+                "phase": "call",
+                "status": 409,
+                "sql_count": 72,
+                "deadline_sql_count": 33,
+                "consec_deadline_runs": [],
+                "elapsed_ms": 821.552,
+                "root_remaining_end_ms": -23.167,
+                "parser_enqueue_reached": false,
+                "error": "NATIVE_ASSISTED_CONCURRENT_CHANGE",
+                "host_load": [
+                  6.23,
+                  6.03,
+                  5.94
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
 }

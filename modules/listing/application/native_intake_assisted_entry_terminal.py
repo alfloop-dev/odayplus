@@ -14,6 +14,7 @@ from modules.listing.application.native_intake_assisted_entry_job_proof import (
 from modules.listing.application.native_intake_assisted_entry_policy import JOB_TYPE
 from modules.listing.application.native_intake_assisted_entry_request_proof import _object, _time
 from modules.listing.application.native_intake_pending_commands import NativeIntakePendingCommands
+from modules.listing.application.native_intake_requester_authority import _check_pure_boundary
 from modules.listing.application.native_intake_retrieval import audited_value_matches
 from modules.listing.application.native_intake_retrieval_policy import canonical_sha256
 from shared.domain.events import validate_event
@@ -158,7 +159,7 @@ class NativeAssistedEntryTerminal:
             (job["tenant_id"], job["job_id"]), columns=('transition_id',), one=True):
             reject()
         self._dead_letter(job, receipt, before)
-        before()
+        _check_pure_boundary(before)
         return {"job_id": job["job_id"], "status": job["status"], "audit_event_id": receipt["audit_event_id"],
             "outbox_event_id": receipt["dead_letter_event_id"]}
 

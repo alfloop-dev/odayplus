@@ -370,3 +370,80 @@ DB reset. Final JSON/diff checks passed. No other worker/service was modified.
    Feed results back to `ODP-INTAKE-MIGRATION-CUTOVER-RETIRE-261221`; business
    acceptance, backfill/reconciliation/shadow/canary and authorized cutover
    remain that card's responsibility. No operator path was removed or switched.
+
+## Same-budget dedup, partial-page break, and recheck batch wiring (fourth dispatch / helper lease `Antigravity3`)
+
+- Helper agent `Antigravity3` continued from `a9b280db96f0a5f459edb577f4510f5385a77acf`
+  on owned isolated PostGIS `odp-parser-b35d37-v4-pg` (`postgis/postgis:16-3.5`,
+  loopback `127.0.0.1:33332`, stopped and removed after verification with 0
+  remaining synthetic-DB sessions). Structured metrics live under
+  `fourth_dispatch` in
+  [DEV-FIX-B35D37E9077FD32D-controlled-followup.json](DEV-FIX-B35D37E9077FD32D-controlled-followup.json);
+  scratch receipts live in
+  `/home/lupin/odayplus/.orchestrator/worker-runtime/scratch/antigravity-20261228T004749Z-14758439`.
+- **Changes (no deadline/timeout/authority/SQL-boundary relaxation):**
+  1. `producer_read_view` deduplicates identical same-instance
+     `NativeIntakeCommandBudget` guards across nested `_ProducerReadView` layers
+     on the same connection/root (unknown callbacks, overridden `__call__`, and
+     distinct budget instances keep all guards).
+  2. `NativeIntakePendingCommands.require_clear` breaks immediately when
+     `len(rows) < PROOF_BATCH_SIZE`, eliminating the redundant empty trailing
+     `WITH candidates AS (...)` query.
+  3. Wired `NativeHistoricalRecheckProof` to `native_terminal_evidence` and
+     `native_producer_discovery` (with same-budget guard dedup), passed
+     `_producer_reads(before)` from `NativeRecheckTerminalProof.read` for
+     `SUCCEEDED`, and added `allow_recheck=False` to
+     `NativeIntakeSourcePolicyOwner._event` so `_root_identity` checks
+     `actor_ref` in one read instead of two.
+  4. Replaced remaining pure-return `before()` calls in `withdrawal`,
+     `NativeAssistedEntryTerminal.read`, `NativeRecheckTerminalProof.read`, and
+     `NativeAssistedEntryJobProof.retry` with `_check_pure_boundary(before)`.
+  5. Added two non-DB regression tests in
+     `tests/security/test_native_intake_parser_prerequisites.py`.
+- **Matched 0/2/4ms matrix (baseline `b0c3853` vs new candidate, exact 13 exported `modules/` files):**
+  - Exits (baseline / candidate): 0ms **`0 / 0`**, 2ms **`1 / 0`**, 4ms **`1 / 1`**
+    (4ms remains a negative refusal control).
+  - 0ms SQL / deadline SQL / consecutive-deadline-SQL runs:
+    - `parser_admit` (`key_after_enqueue` to seam): `149 / 72 / [4,2,3,4,2,2]`
+      → **`135 / 59 / []`** (`-14 / -13`, 0 consecutive runs).
+    - `changed_replay` initial HTTP 202: `138 / 64 / [3,2,2,2,2,2]`
+      → **`103 / 43 / []`** (`-35 / -21`, 0 consecutive runs).
+    - `changed_replay` replay HTTP 409: `82 / 40 / [3,2,2]`
+      → **`63 / 29 / [2]`** (`-19 / -11`).
+    - `past_manual` setup HTTP 202: `117 / 47 / [3,4,4,2,2,2,2,2,2]`
+      → **`110 / 41 / [3,4,4,2]`** (`-7 / -6`; remaining runs are untouched on
+      the recheck request path).
+  - 2ms remaining monotonic root:
+    - `key_after_enqueue`: baseline `-5.2ms` (FAIL) → candidate **`+214.1ms`** (PASS).
+    - `changed_replay`: baseline `-1.9ms` (FAIL) → candidate **`+142.1ms`** (PASS, 202 then 409).
+    - `disabled-True`: baseline `+2.8ms` (PASS) → candidate **`+261.3ms`** (PASS).
+- **Verification receipts:**
+  - Non-DB initial run: 378 passed / 1 failed (new test mock assertion, fixed);
+    after Ruff `E731` fix, `ruff check` passed and
+    `test_native_intake_parser_prerequisites.py` passed **33/33** (exit 0).
+  - Suite A (`prerequisites`, `parser_admission`, `parser_history_rows`,
+    `history_physical`): **114 passed, 0 failed, 5 setup errors** (exit 1; all 5
+    errors were `parser_admission_case` setup timeouts ~01:05Z).
+    `parser_admission_new` = **190 SQL / 87 deadline SQL** (was 210/106 baseline,
+    192/88 prior candidate); `parser_admission_replay` = **170 / 82** (was
+    189/100 baseline, 172/83 prior candidate). Both injected faults reached once
+    with rollback equality `True`; lock wait refused at 753.6ms (`57014`).
+  - Suite B (`terminal_evidence`, `terminal_evidence_nulls`,
+    `nested_producer_budgets`, `source_policy_budget`, `producer_discovery`,
+    `assisted_entry_history`): **74 passed, 0 failed, 4 setup errors** (exit 1;
+    all 4 errors were `parser_admission_case` setup timeouts ~01:17–01:18Z).
+  - Targeted formerly-failing cases + `source_policy_recheck`: **39 passed,
+    6 failed, 1 setup error** (exit 1).
+    `test_default_worker_retry_schedule_timeouts_stay_bounded` and
+    `human-before_acceptance` **PASSED**. All 6 failures + 1 setup error were
+    750ms root expiries on the recheck HTTP `request` / `admit_event` path under
+    shared-host load (4-CPU host load reached 9.73; `over_121_real_withdrawals`
+    advanced to index 56 vs prior 20).
+- **Still open (NOT ready for review submission):**
+  1. Investigate the remaining consecutive deadline SQL runs (`[3, 4, 4, 2]`) on
+     `NativeIntakeSourcePolicyRecheckOwner.request` / `admit_event`.
+  2. Complete the full 13-file broad PostgreSQL integration suite (and matching
+     baseline comparison) in a clean verification window without setup-timeout
+     contention.
+  3. Independent review (`Antigravity4`), same-head CI, PR merge, and downstream
+     `DEV-FIX-616B9C8B365363B0` synchronized E2E rerun remain open.
