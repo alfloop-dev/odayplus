@@ -2481,6 +2481,48 @@ def test_default_entry_interrupted_issuance_recovery(
     assert not run()
 
 
+@pytest.mark.parametrize(
+    "condition, expected",
+    [
+        ("active", "another approval has an active durable lease"),
+        ("unknown_state", "durable lease state is unknown"),
+    ],
+)
+def test_default_entry_interrupted_recovery_refuses_other_approval_conflict(
+    harness: dict, default_entry: dict, condition: str, expected: str,
+) -> None:
+    """A signed but undispatched lease must not be sent past another approval's record."""
+    run = default_entry["run"]
+    assert run()
+    old_lease = default_entry["dispatched"][0]
+    later = NOW + timedelta(minutes=6)
+    _set_request(harness, dict(
+        harness["request"], approval_id="approval-second-cycle", nonce="second-cycle-nonce",
+        approved_at=later.isoformat(), expires_at=(later + timedelta(minutes=5)).isoformat(),
+    ))
+    assert run(now=later, commit=default_entry["interrupt_receipt"])
+    assert _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]["state"] == "issuing"
+    assert default_entry["calls"] == ["secret", "dispatch", "secret"]
+
+    other = harness["store"].get(old_lease["lease_id"])
+    if condition == "active":
+        other["lease"]["expires_at"] = (later + timedelta(minutes=4)).isoformat()
+        other["lease"]["signature"] = sign_lease(other["lease"], private_key=harness["private_key"])
+    else:
+        other["state"] = "test-only-unknown-state"
+    harness["store"]._path(old_lease["lease_id"]).write_text(json.dumps(other), encoding="utf-8")
+
+    assert run(now=later)
+    record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
+    assert record["state"] == "blocked"
+    assert expected in record["receipt"]["errors"]
+    assert "test-only-unknown-state" not in json.dumps(record)
+    assert harness["store"].get(old_lease["lease_id"]) == other
+    assert len(harness["store"].list_records()) == 2
+    assert not run(now=later)
+    assert default_entry["calls"] == ["secret", "dispatch", "secret"]
+
+
 def test_default_entry_new_request_without_history_needs_no_verification_key(
     harness: dict, default_entry: dict, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

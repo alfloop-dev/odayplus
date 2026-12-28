@@ -1358,11 +1358,8 @@ def process_release_lease_issuance(
                     ) or changed
                     continue
 
-                _KNOWN_STATES = {"issued", "consumed", "revoked", "expired", "unknown"}
-                found_states = ", ".join(sorted(
-                    s if s in _KNOWN_STATES else "invalid"
-                    for s in set(str(r.get("state", "unknown")) for r in existing_records)
-                ))
+                # Only lifecycle states reach here; unknown ones were refused above.
+                found_states = ", ".join(sorted({r["state"] for r in existing_records}))
                 changed = _record_blocked(
                     config,
                     status,
