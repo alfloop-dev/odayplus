@@ -6927,5 +6927,427 @@
         }
       }
     }
+  },
+  "sixth_dispatch": {
+    "helper_agent": "Antigravity3",
+    "original_owner": "Pi",
+    "head": "89985cd326572f20bcc89f9ba65df70ccb1e02d0",
+    "base_sha": "b0c385360760ced4fee41853db00d540374107c0",
+    "scratch": "/home/lupin/odayplus/.orchestrator/worker-runtime/scratch/antigravity-20261228T022810Z-e870e699",
+    "owned_container": "odp-parser-b35d37-v6-pg (postgis/postgis:16-3.5, 127.0.0.1:33334, PostgreSQL 16.9, fsync=on, synchronous_commit=on, shared_buffers=128MB; stopped and removed with exit 0; 0 non-self sessions; 2 lingering unfinished fixture DBs from timed-out Shard A disposed of with container: intake_test_5638f76072c1, intake_test_d4647a069afa)",
+    "product_code_changed": false,
+    "status": "NOT ready for review (diag-2nodes passed 2/2 with no code-level bottleneck found; broad Shard A timed out at 900s without JUnit XML; Shard B skipped due to 02:57:33Z helper lease deadline; 46/48 inventory cases remain unverified on this head)",
+    "diag_two_nodes": {
+      "returncode": 0,
+      "elapsed_seconds": 109.022,
+      "started_at": "2026-12-28T02:33:00.494761+00:00",
+      "finished_at": "2026-12-28T02:34:49.516601+00:00",
+      "load_before": [
+        6.88,
+        4.97,
+        4.75
+      ],
+      "load_after": [
+        5.55,
+        5.12,
+        4.83
+      ],
+      "tests": 2,
+      "passed": 2,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0,
+      "junit_sha256": "1bf81011e535aee6e272054ddd85a038dcb41d29a23b90a1a9998fdf683cebbc",
+      "exit_sha256": "4fd9c30da970946c34dbf3ca43a738ae24c806957f53a5efea69987b14dfd4f5",
+      "log_sha256": "c35033a9a6a7dc5d07405c4ee8896a93e0090a7be52eb20a211b31d52faf0147",
+      "jsonl_sha256": "f6e64be4515a8a7980cf5fd20a766611cca1a3924cfab84d8147304cb3e6346b",
+      "properties": {
+        "test_over_121_real_withdrawals_across_both_lanes_allow_new_work_and_partition_progress": {
+          "actual_qualified_jobless_withdrawals": "123",
+          "actual_recheck_closures_scanned_before_new_admission": "121"
+        }
+      },
+      "finding": "Both fifth_dispatch failures passed with zero consecutive deadline SQL runs. over_121 scales strictly by PROOF_BATCH_SIZE=64 (POST[0]: 92 SQL/27 DL, POST[1..60]: 130-134 SQL/46-48 DL, POST[75..122]: 144 SQL/53 DL; min root remaining 152.92ms across 253 traces). No code-level redundant SQL/Python bottleneck was established; fifth_dispatch expiries are consistent with shared-host load jitter.",
+      "details": {
+        "test_over_121_real_withdrawals_across_both_lanes_allow_new_work_and_partition_progress": {
+          "nodeid": "tests/integration/test_native_intake_command_closure_postgresql.py::test_over_121_real_withdrawals_across_both_lanes_allow_new_work_and_partition_progress",
+          "trace_count": 253,
+          "sql_exceptions_count": 5,
+          "sql_exceptions_note": "All 5 were expected fixture migration probes (UndefinedTable 42P01: core.tenants does not exist).",
+          "any_consec_deadline_runs": false,
+          "min_root_remaining_end_ms": 152.92,
+          "max_elapsed_ms": 668.44,
+          "post_scaling_samples": [
+            {
+              "index": 0,
+              "target": "source-policy-rechecks",
+              "status": 202,
+              "elapsed_ms": 268.2,
+              "sql_count": 92,
+              "deadline_sql_count": 27,
+              "sql_ms": 201.54,
+              "root_remaining_end_ms": 535.16,
+              "consec_deadline_runs": [],
+              "host_load": [
+                6.75,
+                5.18,
+                4.83
+              ]
+            },
+            {
+              "index": 1,
+              "target": "source-policy-rechecks",
+              "status": 202,
+              "elapsed_ms": 287.1,
+              "sql_count": 130,
+              "deadline_sql_count": 46,
+              "sql_ms": 217.72,
+              "root_remaining_end_ms": 498.82,
+              "consec_deadline_runs": [],
+              "host_load": [
+                6.75,
+                5.18,
+                4.83
+              ]
+            },
+            {
+              "index": 25,
+              "target": "source-policy-rechecks",
+              "status": 202,
+              "elapsed_ms": 257.58,
+              "sql_count": 134,
+              "deadline_sql_count": 48,
+              "sql_ms": 148.04,
+              "root_remaining_end_ms": 511.38,
+              "consec_deadline_runs": [],
+              "host_load": [
+                6.61,
+                5.17,
+                4.83
+              ]
+            },
+            {
+              "index": 50,
+              "target": "source-policy-rechecks",
+              "status": 202,
+              "elapsed_ms": 260.71,
+              "sql_count": 134,
+              "deadline_sql_count": 48,
+              "sql_ms": 145.83,
+              "root_remaining_end_ms": 507.54,
+              "consec_deadline_runs": [],
+              "host_load": [
+                6.36,
+                5.17,
+                4.83
+              ]
+            },
+            {
+              "index": 60,
+              "target": "source-policy-rechecks",
+              "status": 202,
+              "elapsed_ms": 350.25,
+              "sql_count": 134,
+              "deadline_sql_count": 48,
+              "sql_ms": 199.63,
+              "root_remaining_end_ms": 420.51,
+              "consec_deadline_runs": [],
+              "host_load": [
+                6.09,
+                5.13,
+                4.82
+              ]
+            },
+            {
+              "index": 75,
+              "target": "source-policy-rechecks",
+              "status": 202,
+              "elapsed_ms": 257.39,
+              "sql_count": 144,
+              "deadline_sql_count": 53,
+              "sql_ms": 117.53,
+              "root_remaining_end_ms": 508.38,
+              "consec_deadline_runs": [],
+              "host_load": [
+                6.17,
+                5.18,
+                4.84
+              ]
+            },
+            {
+              "index": 100,
+              "target": "source-policy-rechecks",
+              "status": 202,
+              "elapsed_ms": 272.7,
+              "sql_count": 144,
+              "deadline_sql_count": 53,
+              "sql_ms": 124.88,
+              "root_remaining_end_ms": 498.97,
+              "consec_deadline_runs": [],
+              "host_load": [
+                6.08,
+                5.18,
+                4.84
+              ]
+            },
+            {
+              "index": 121,
+              "target": "source-policy-rechecks",
+              "status": 202,
+              "elapsed_ms": 309.55,
+              "sql_count": 144,
+              "deadline_sql_count": 53,
+              "sql_ms": 131.62,
+              "root_remaining_end_ms": 461.56,
+              "consec_deadline_runs": [],
+              "host_load": [
+                5.53,
+                5.09,
+                4.81
+              ]
+            },
+            {
+              "index": 122,
+              "target": "source-policy-rechecks",
+              "status": 202,
+              "elapsed_ms": 338.2,
+              "sql_count": 144,
+              "deadline_sql_count": 53,
+              "sql_ms": 138.06,
+              "root_remaining_end_ms": 432.05,
+              "consec_deadline_runs": [],
+              "host_load": [
+                5.53,
+                5.09,
+                4.81
+              ]
+            },
+            {
+              "index": 123,
+              "target": "assisted-entry-completions",
+              "status": 202,
+              "elapsed_ms": 378.41,
+              "sql_count": 117,
+              "deadline_sql_count": 50,
+              "sql_ms": 153.52,
+              "root_remaining_end_ms": 379.15,
+              "consec_deadline_runs": [],
+              "host_load": [
+                5.53,
+                5.09,
+                4.81
+              ]
+            }
+          ],
+          "cancels_samples": [
+            {
+              "index": 0,
+              "status": 200,
+              "elapsed_ms": 74.67,
+              "sql_count": 52,
+              "deadline_sql_count": 18,
+              "consec_deadline_runs": []
+            },
+            {
+              "index": 60,
+              "status": 200,
+              "elapsed_ms": 139.35,
+              "sql_count": 72,
+              "deadline_sql_count": 28,
+              "consec_deadline_runs": []
+            },
+            {
+              "index": 121,
+              "status": 200,
+              "elapsed_ms": 88.58,
+              "sql_count": 52,
+              "deadline_sql_count": 18,
+              "consec_deadline_runs": []
+            }
+          ]
+        },
+        "test_historical_success_allows_later_independent_review_but_rejects_changed_original_value": {
+          "nodeid": "tests/integration/test_native_intake_assisted_entry_execution_postgresql.py::test_historical_success_allows_later_independent_review_but_rejects_changed_original_value",
+          "trace_count": 6,
+          "sql_exceptions_count": 5,
+          "sql_exceptions_note": "All 5 were expected fixture migration probes (UndefinedTable 42P01: core.tenants does not exist).",
+          "any_consec_deadline_runs": false,
+          "min_root_remaining_end_ms": 550.97,
+          "max_elapsed_ms": 660.72,
+          "operations": [
+            {
+              "index": 0,
+              "phase": "setup",
+              "kind": "http",
+              "target": "canonical-intakes",
+              "status": 201,
+              "elapsed_ms": 660.72,
+              "sql_count": 60,
+              "deadline_sql_count": 0,
+              "sql_ms": 64.77,
+              "root_remaining_end_ms": null,
+              "consec_deadline_runs": [],
+              "host_load": [
+                5.51,
+                5.1,
+                4.82
+              ]
+            },
+            {
+              "index": 1,
+              "phase": "setup",
+              "kind": "source_admit",
+              "target": "",
+              "status": null,
+              "elapsed_ms": 110.21,
+              "sql_count": 52,
+              "deadline_sql_count": 18,
+              "sql_ms": 86.6,
+              "root_remaining_end_ms": null,
+              "consec_deadline_runs": [],
+              "host_load": [
+                5.51,
+                5.1,
+                4.82
+              ]
+            },
+            {
+              "index": 2,
+              "phase": "setup",
+              "kind": "http",
+              "target": "source-policy-rechecks",
+              "status": 202,
+              "elapsed_ms": 188.88,
+              "sql_count": 92,
+              "deadline_sql_count": 27,
+              "sql_ms": 137.31,
+              "root_remaining_end_ms": 579.1,
+              "consec_deadline_runs": [],
+              "host_load": [
+                5.51,
+                5.1,
+                4.82
+              ]
+            },
+            {
+              "index": 3,
+              "phase": "setup",
+              "kind": "recheck_admit",
+              "target": "",
+              "status": null,
+              "elapsed_ms": 211.63,
+              "sql_count": 80,
+              "deadline_sql_count": 32,
+              "sql_ms": 166.38,
+              "root_remaining_end_ms": 550.97,
+              "consec_deadline_runs": [],
+              "host_load": [
+                5.51,
+                5.1,
+                4.82
+              ]
+            },
+            {
+              "index": 4,
+              "phase": "setup",
+              "kind": "source_admit",
+              "target": "",
+              "status": null,
+              "elapsed_ms": 467.22,
+              "sql_count": 88,
+              "deadline_sql_count": 36,
+              "sql_ms": 393.07,
+              "root_remaining_end_ms": null,
+              "consec_deadline_runs": [],
+              "host_load": [
+                5.51,
+                5.1,
+                4.82
+              ]
+            },
+            {
+              "index": 5,
+              "phase": "setup",
+              "kind": "http",
+              "target": "assisted-entry-completions",
+              "status": 202,
+              "elapsed_ms": 196.37,
+              "sql_count": 103,
+              "deadline_sql_count": 43,
+              "sql_ms": 137.74,
+              "root_remaining_end_ms": 562.48,
+              "consec_deadline_runs": [],
+              "host_load": [
+                5.51,
+                5.1,
+                4.82
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "broad_shard_a": {
+      "files": [
+        "tests/integration/test_native_intake_assisted_entry_requests_postgresql.py",
+        "tests/integration/test_native_intake_source_policy_postgresql.py",
+        "tests/integration/test_native_intake_assisted_entry_execution_postgresql.py",
+        "tests/integration/test_native_intake_command_closure_postgresql.py"
+      ],
+      "expected_cases": 344,
+      "parallelism": "-n 2 --dist=loadfile",
+      "timeout_seconds": 900,
+      "returncode": null,
+      "timed_out": true,
+      "elapsed_seconds": 900.034,
+      "started_at": "2026-12-28T02:35:11.308631+00:00",
+      "finished_at": "2026-12-28T02:50:11.342955+00:00",
+      "load_before": [
+        6.12,
+        5.28,
+        4.89
+      ],
+      "load_after": [
+        6.63,
+        8.2,
+        7.19
+      ],
+      "junit_produced": false,
+      "exit_sha256": "32f28e6bfd8e56a0a12989701ffe1f36bc5296e2c42ee5786f8308b5177c6090",
+      "log_sha256": "0d5bf475ad81b95ec981a4050986eda34e4532cbe88b7112fcf53e568500f991",
+      "completed_progress_markers_only": {
+        "total": 243,
+        "passed": 235,
+        "failed": 7,
+        "errors": 1,
+        "uncompleted": 101,
+        "note": "Progress markers from pytest -q -n 2 --dist=loadfile do not identify failing nodeids or exception causes without JUnit XML. Not a passing receipt."
+      }
+    },
+    "broad_shard_b": {
+      "status": "skipped_due_to_helper_lease_deadline",
+      "reason": "Shard A finished at 02:50:11Z, leaving less than 7 minutes before the 02:57:33Z helper lease expiry.",
+      "files": [
+        "tests/integration/test_native_intake_parser_admission_postgresql.py",
+        "tests/integration/test_native_intake_terminal_evidence_postgresql.py",
+        "tests/integration/test_native_intake_parser_history_rows_postgresql.py",
+        "tests/integration/test_native_intake_assisted_entry_controls_postgresql.py",
+        "tests/integration/test_native_intake_requester_authority_postgresql.py",
+        "tests/integration/test_native_intake_assisted_entry_history_postgresql.py",
+        "tests/integration/test_native_intake_nested_producer_budgets_postgresql.py",
+        "tests/integration/test_native_intake_parser_input_postgresql.py",
+        "tests/integration/test_native_intake_source_policy_budget_postgresql.py"
+      ]
+    },
+    "inventory_48_cross_reference": {
+      "total_prior_inventory": 48,
+      "verified_passed_in_sixth_dispatch_junit": [
+        21,
+        39
+      ],
+      "verified_failed_or_errored_in_sixth_dispatch_junit": [],
+      "not_verified_due_to_shard_a_timeout_and_shard_b_skip": 46,
+      "note": "Only diag-2nodes.xml produced a JUnit receipt (cases 21 and 39, both passed). Broad Shard A timed out with 7 F and 1 E markers and no JUnit/nodeid mapping; do not treat those markers as clearing any of the remaining 46 inventory cases."
+    }
   }
 }

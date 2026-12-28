@@ -524,3 +524,75 @@ DB reset. Final JSON/diff checks passed. No other worker/service was modified.
      setup expiry reflect shared-host load or remaining non-consecutive SQL work.
   3. Independent review (`Antigravity4`), same-head CI, PR merge, and downstream
      `DEV-FIX-616B9C8B365363B0` synchronized E2E rerun remain open.
+
+## Diagnostic probe on `over_121`/`historical_success` and bounded broad Shard A attempt (sixth dispatch / helper lease `Antigravity3`)
+
+- Helper agent `Antigravity3` continued from `89985cd326572f20bcc89f9ba65df70ccb1e02d0`
+  (no product code modified) on owned isolated PostGIS `odp-parser-b35d37-v6-pg`
+  (`postgis/postgis:16-3.5`, loopback `127.0.0.1:33334`, PostgreSQL 16.9,
+  `fsync=on`, `synchronous_commit=on`, `shared_buffers=128MB`). Scratch receipts
+  live in
+  `/home/lupin/odayplus/.orchestrator/worker-runtime/scratch/antigravity-20261228T022810Z-e870e699`.
+  Structured metrics live under `sixth_dispatch` in
+  [DEV-FIX-B35D37E9077FD32D-controlled-followup.json](DEV-FIX-B35D37E9077FD32D-controlled-followup.json).
+- **Read-only diagnostic probe (`diag_two_nodes.py`, serial, no deadline/assertion patching):**
+  - Original child **exit 0, 2 passed, 0 failed, 0 errors, 0 skipped**
+    (`109.022s`, load `6.88/4.97/4.75` → `5.55/5.12/4.83`, JUnit SHA-256
+    `1bf81011e535aee6e272054ddd85a038dcb41d29a23b90a1a9998fdf683cebbc`, exit
+    receipt SHA-256
+    `4fd9c30da970946c34dbf3ca43a738ae24c806957f53a5efea69987b14dfd4f5`).
+  - `test_over_121_real_withdrawals_across_both_lanes_allow_new_work_and_partition_progress`
+    (48-case inventory **#21**, was `409` at idx 35 in broad / idx 52 in
+    `fifth_dispatch`): **PASSED** (`57.877s`, 123 qualified jobless withdrawals,
+    121 scanned before new admission). Across all 253 traces: `consec_deadline_runs=[]`,
+    min root remaining **`152.92ms`**, max elapsed `668.44ms`. SQL count scales
+    strictly by `PROOF_BATCH_SIZE=64`: POST[0] `92 SQL / 27 DL / 268.2ms`
+    (`535.16ms` rem), POST[1..60] `130–134 SQL / 46–48 DL / 257.6–350.2ms`
+    (`420.51–511.38ms` rem), POST[75..122] `144 SQL / 53 DL / 257.4–338.2ms`
+    (`432.05–508.38ms` rem), final assisted POST[123] `117 SQL / 50 DL / 378.4ms`
+    (`379.15ms` rem). No code-level redundant SQL/Python bottleneck was found;
+    the prior expiries are consistent with shared-host load jitter.
+  - `test_historical_success_allows_later_independent_review_but_rejects_changed_original_value`
+    (48-case inventory **#39**, was upstream assisted deadline in broad /
+    `past_manual` setup expiry in `fifth_dispatch`): **PASSED** (`8.582s`).
+    Across all 6 setup traces: `consec_deadline_runs=[]`, min root remaining
+    **`550.97ms`** (`recheck_admit` 80 SQL / 32 DL / 211.6ms; recheck POST
+    92 SQL / 27 DL / 188.9ms / 579.1ms rem; assisted POST 103 SQL / 43 DL /
+    196.4ms / 562.48ms rem).
+  - All 5 `sql_exceptions` per node were expected fixture migration probes
+    (`UndefinedTable 42P01: relation "core.tenants" does not exist`).
+- **Broad suite Shard A (4 previously-failing non-parser files, `-n 2 --dist=loadfile`, 900s bound):**
+  - Files: `assisted_entry_requests`, `source_policy`, `assisted_entry_execution`,
+    `command_closure` (344 expected cases).
+  - Original child **timed out at `900.034s`** (`returncode: null`,
+    `timed_out: true`, load `6.12/5.28/4.89` → `6.63/8.20/7.19`, exit receipt
+    SHA-256 `32f28e6bfd8e56a0a12989701ffe1f36bc5296e2c42ee5786f8308b5177c6090`,
+    log SHA-256 `0d5bf475ad81b95ec981a4050986eda34e4532cbe88b7112fcf53e568500f991`).
+    **No JUnit XML was produced.**
+  - Log contains **243 completed progress markers** (`235 .`, `7 F`, `1 E`;
+    **101 uncompleted**). Because `-q` with `-n 2 --dist=loadfile` does not emit
+    failing nodeids or tracebacks before timeout, those 8 failures/errors have
+    **unknown nodeids and causes**. This is NOT a passing receipt.
+- **Broad suite Shard B (remaining 9 files, 189 cases):** **skipped** because
+  Shard A finished at `02:50:11Z` (< 7 minutes before the `02:57:33Z` helper
+  lease expiry).
+- **48-case inventory cross-reference (strictly JUnit-backed):**
+  - **2/48 verified passed** in `diag-2nodes.xml`: **#21** (`over_121`) and
+    **#39** (`historical_success`).
+  - **46/48 not verified on this head** (Shard A timed out without JUnit XML;
+    Shard B skipped). Do not treat Shard A progress markers as clearing any of
+    those 46 cases.
+- **Container teardown:** `odp-parser-b35d37-v6-pg` had **0** non-self client
+  sessions and **2** lingering unfinished fixture databases from timed-out
+  Shard A (`intake_test_5638f76072c1`, `intake_test_d4647a069afa`), both
+  disposed of with the owned container (`docker stop` and `docker rm`, both
+  exit 0). No shared database or other worker was touched.
+- **Still open (NOT ready for review submission):**
+  1. Complete the 13-file broad suite in smaller per-file or longer-timeout
+     shards (e.g., 1–2 files per invocation with `timeout >= 900s` and `-v` or
+     immediate failure logging so any failure prints its nodeid/traceback even
+     on timeout) to obtain full JUnit receipts for all 533 cases and cross-check
+     the remaining 46/48 inventory cases.
+  2. Matching baseline comparison on the same clean verification window.
+  3. Independent review (`Antigravity4`), same-head CI, PR merge, and downstream
+     `DEV-FIX-616B9C8B365363B0` synchronized E2E rerun remain open.
