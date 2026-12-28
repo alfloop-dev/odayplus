@@ -508,7 +508,7 @@ def test_sitescore_load_select_and_actual_bound_parameters(
 
 
 @pytest.fixture
-def _local_learninghub_factory(tmp_path, monkeypatch):
+def _local_learninghub_factory(tmp_path, monkeypatch, request):
     """Real MLflow, but neither inherited endpoints nor shared artifact paths.
 
     Install guards before constructing any client. Poison both environment and
@@ -546,6 +546,13 @@ def _local_learninghub_factory(tmp_path, monkeypatch):
     monkeypatch.setattr(tracking_utils, "_tracking_uri", "https://tracking.sentinel.invalid")
     monkeypatch.setattr(registry_utils, "_registry_uri", "https://registry.sentinel.invalid")
     uri = f"sqlite:///{tmp_path / 'mlflow.sqlite'}"
+    # Persist each case's non-sensitive isolation bindings in its JUnit receipt.
+    request.node.user_properties.extend([
+        ("offline_tracking_uri", uri),
+        ("offline_registry_uri", uri),
+        ("offline_model_cards", str(tmp_path / "model-cards")),
+        ("offline_lineage_artifacts", (tmp_path / "mlflow-artifacts").as_uri()),
+    ])
     mlflow.set_tracking_uri(uri)
     mlflow.set_registry_uri(uri)
     # The application adapter reads tracking from env; registry may use either
@@ -583,6 +590,10 @@ def _local_learninghub_factory(tmp_path, monkeypatch):
         )
         for client in clients:
             assert client.tracking_uri == client._registry_uri == uri
+        request.node.user_properties.extend([
+            ("offline_service_count", len(clients)),
+            ("offline_network_attempts", len(attempts)),
+        ])
 
 
 @pytest.fixture
