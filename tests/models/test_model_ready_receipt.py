@@ -4,6 +4,7 @@ import copy
 import hashlib
 import importlib.util
 import json
+import socket
 import sys
 from dataclasses import dataclass, replace
 from dataclasses import field as dc_field
@@ -40,6 +41,7 @@ from models.shared_ml import (
     model_ready_receipt,
     production_contracts,
 )
+from models.shared_ml.artifact_store import LocalModelArtifactStore
 from models.shared_ml.model_ready_receipt import (
     ModelReadyReceiptError,
     compute_receipt_sha256,
@@ -505,8 +507,66 @@ def test_sitescore_load_select_and_actual_bound_parameters(
     assert all(row["label_maturity_time"] <= observed_at for row in loaded.rows)
 
 
+@pytest.fixture
+def _local_learninghub(tmp_path, monkeypatch):
+    """Real MLflow, but neither inherited endpoints nor shared artifact paths.
+
+    Install guards before constructing any client. Poison both environment and
+    MLflow process settings with non-sensitive sentinels, then explicitly bind
+    BOTH stores locally. Checking the actual client catches a missing override
+    even if a future path stops calling the registry during training.
+    """
+    import requests
+
+    attempts = []
+
+    def deny_network(*args, **kwargs):
+        attempts.append("blocked network attempt")
+        raise AssertionError("SiteScore synthetic training must stay offline")
+
+    monkeypatch.setattr(socket, "getaddrinfo", deny_network)
+    monkeypatch.setattr(socket.socket, "connect", deny_network)
+    monkeypatch.setattr(socket.socket, "connect_ex", deny_network)
+    monkeypatch.setattr(requests.sessions.Session, "request", deny_network)
+    monkeypatch.setenv("MLFLOW_ENABLE_TELEMETRY", "false")
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", "https://tracking.sentinel.invalid")
+    monkeypatch.setenv("MLFLOW_REGISTRY_URI", "https://registry.sentinel.invalid")
+
+    import mlflow
+    from mlflow.tracking._model_registry import utils as registry_utils
+    from mlflow.tracking._tracking_service import utils as tracking_utils
+
+    # monkeypatch restores globals and env without inspecting any live URI.
+    monkeypatch.setattr(tracking_utils, "_tracking_uri", "https://tracking.sentinel.invalid")
+    monkeypatch.setattr(registry_utils, "_registry_uri", "https://registry.sentinel.invalid")
+    uri = f"sqlite:///{tmp_path / 'mlflow.sqlite'}"
+    mlflow.set_tracking_uri(uri)
+    mlflow.set_registry_uri(uri)
+    # The application adapter reads tracking from env; registry may use either
+    # MLflow's global setting or env. All four must name this test's SQLite.
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", uri)
+    monkeypatch.setenv("MLFLOW_REGISTRY_URI", uri)
+    service = LearningHubService(
+        artifact_store=LocalModelArtifactStore(tmp_path / "model-cards"),
+    )
+    client = service.registry.client
+    assert service.registry.tracking_uri == client.tracking_uri == uri
+    assert client._registry_uri == client._get_registry_client().registry_uri == uri
+    client.create_experiment(
+        service.registry.experiment_name,
+        artifact_location=(tmp_path / "mlflow-artifacts").as_uri(),
+    )
+    assert attempts == []
+    try:
+        yield service
+    finally:
+        # Also fails if an underlying library swallowed a blocked request.
+        assert attempts == []
+        assert client.tracking_uri == client._registry_uri == uri
+
+
 def test_complete_simulated_release_evidence_leaves_sitescore_disabled(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, _local_learninghub
 ) -> None:
     """One synthetic SiteScore dataset flows through receipt, train, and promote.
 
@@ -546,7 +606,7 @@ def test_complete_simulated_release_evidence_leaves_sitescore_disabled(
     )
     receipt = _simulated_receipt(source=shared_source, observed_at=observed_at)
     transport = FakeGcsTransport()
-    service = LearningHubService()
+    service = _local_learninghub
     enable_model_publish(service, tenant_id="SIMULATED-tenant")
     release = BoundedModelTrainingRelease(
         source=shared_source,
@@ -642,7 +702,16 @@ def test_complete_simulated_release_evidence_leaves_sitescore_disabled(
             and "w4_revenue" not in rec.labels
             for rec in snap.records
         )
+        # Read back real SQLite registry/run lineage, not only our repository.
+        registered = service.registry.client.search_model_versions(f"name='{name}'")
+        assert len(registered) == (1 if version == "sim-1" else 2)
+        assert mv.run_id in {entry.run_id for entry in registered}
+        run = service.registry.client.get_run(mv.run_id)
+        assert run.info.artifact_uri.startswith((tmp_path / "mlflow-artifacts").as_uri())
         card = repository.get_model_card(name, version)
+        saved_card = service.artifact_store.load_model_card(name, version, mv.artifact_uri)
+        assert saved_card is not None and saved_card.dataset_snapshot_id == trained.dataset_snapshot_id
+        assert (tmp_path / "model-cards" / name / version / "validation" / "model_card.yaml").is_file()
         assert card.feature_set_id == SITESCORE.feature_set_id
         assert card.label_set_id == SITESCORE.label_set_id
         assert card.dataset_snapshot_id == trained.dataset_snapshot_id
