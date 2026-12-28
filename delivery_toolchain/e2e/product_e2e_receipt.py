@@ -37,6 +37,10 @@ SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 TERMINAL_STATUSES = frozenset(
     {"passed", "failed", "skipped", "timedOut", "interrupted", "flaky", "malformed"}
 )
+PLAYWRIGHT_DECLARED_STATUSES = frozenset({"expected", "unexpected", "flaky", "skipped"})
+PLAYWRIGHT_ATTEMPT_STATUSES = frozenset(
+    {"passed", "failed", "timedOut", "skipped", "interrupted"}
+)
 UTC_TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$")
 
 
@@ -366,29 +370,94 @@ def normalize_test_id(file_name: str, title: str) -> str:
     return f"{file_part}::{clean_title}"
 
 
+def _format_playwright_error(item: Any) -> str:
+    if isinstance(item, dict):
+        for key in ("message", "value"):
+            val = item.get(key)
+            if isinstance(val, str) and val.strip():
+                return " ".join(val.split())[:300]
+        return repr(item)[:300]
+    if isinstance(item, str) and item.strip():
+        return " ".join(item.split())[:300]
+    return repr(item)[:300]
+
+
 def _playwright_result_status(test: dict[str, Any]) -> tuple[str, list[str]]:
     errors: list[str] = []
     results = test.get("results")
     if not isinstance(results, list) or not results:
         return "malformed", ["test has no runner result"]
-    result_statuses = [item.get("status") for item in results if isinstance(item, dict)]
-    if len(result_statuses) != len(results):
-        return "malformed", ["test has a non-object runner result"]
-    if len(results) > 1 or test.get("status") == "flaky":
-        return "flaky", errors
-    result_status = result_statuses[0]
+
+    attempt_statuses: list[str] = []
+    for index, item in enumerate(results):
+        if not isinstance(item, dict):
+            errors.append(f"attempt {index} must be an object")
+            continue
+        attempt_status = item.get("status")
+        if attempt_status is None:
+            errors.append(f"attempt {index} status is missing")
+        elif not isinstance(attempt_status, str):
+            errors.append(
+                f"attempt {index} status must be a string, got {type(attempt_status).__name__}"
+            )
+        elif attempt_status not in PLAYWRIGHT_ATTEMPT_STATUSES:
+            errors.append(f"attempt {index} has unknown status {attempt_status!r}")
+        else:
+            attempt_statuses.append(attempt_status)
+        if "errors" in item:
+            attempt_errors = item.get("errors")
+            if not isinstance(attempt_errors, list):
+                errors.append(
+                    f"attempt {index} errors must be a list, got {type(attempt_errors).__name__}"
+                )
+            elif attempt_status == "passed" and attempt_errors:
+                errors.append(f"attempt {index} passed with non-empty errors")
+
     declared = test.get("status")
+    if declared is None:
+        errors.append("test status is missing")
+    elif not isinstance(declared, str):
+        errors.append(f"test status must be a string, got {type(declared).__name__}")
+    elif declared not in PLAYWRIGHT_DECLARED_STATUSES:
+        errors.append(f"test has unknown declared status {declared!r}")
+
     expected = test.get("expectedStatus")
-    if declared == "expected" and expected == "passed" and result_status == "passed":
-        return "passed", errors
-    if declared == "skipped" or result_status == "skipped":
-        return "skipped", errors
-    if result_status in {"failed", "timedOut", "interrupted"}:
-        return str(result_status), errors
-    if declared == "unexpected":
-        return "failed", errors
+    if expected is None:
+        errors.append("test expectedStatus is missing")
+    elif not isinstance(expected, str):
+        errors.append(
+            f"test expectedStatus must be a string, got {type(expected).__name__}"
+        )
+    elif expected not in PLAYWRIGHT_ATTEMPT_STATUSES:
+        errors.append(f"test has unknown expectedStatus {expected!r}")
+
+    if errors:
+        return "malformed", errors
+
+    if declared == "expected" and expected == "passed" and attempt_statuses == ["passed"]:
+        return "passed", []
+    if (
+        declared == "skipped"
+        and expected in {"skipped", "passed"}
+        and attempt_statuses == ["skipped"]
+    ):
+        return "skipped", []
+    if (
+        declared == "flaky"
+        and expected == "passed"
+        and len(attempt_statuses) > 1
+        and attempt_statuses[-1] == "passed"
+        and any(s != "passed" for s in attempt_statuses[:-1])
+    ):
+        return "flaky", []
+    if (
+        declared == "unexpected"
+        and expected == "passed"
+        and all(s in {"failed", "timedOut", "interrupted"} for s in attempt_statuses)
+    ):
+        return attempt_statuses[-1], []
     return "malformed", [
-        f"contradictory status declared={declared!r} expected={expected!r} result={result_status!r}"
+        f"contradictory status declared={declared!r} expected={expected!r} results={attempt_statuses!r}"
     ]
 
 
@@ -397,19 +466,43 @@ def parse_playwright_payload(
 ) -> tuple[list[dict[str, Any]], dict[str, int], list[str]]:
     errors: list[str] = []
     results: list[dict[str, Any]] = []
-    spec_files: set[str] = set()
     seen_ids: set[str] = set()
     if not isinstance(payload, dict):
         return [], _empty_counts(), ["Playwright payload must be an object"]
+
+    if "errors" in payload:
+        top_errors = payload.get("errors")
+        if not isinstance(top_errors, list):
+            errors.append(
+                f"Playwright payload errors must be a list, got {type(top_errors).__name__}"
+            )
+        else:
+            for index, item in enumerate(top_errors):
+                errors.append(
+                    f"Playwright top-level error [{index}]: {_format_playwright_error(item)}"
+                )
+
     suites = payload.get("suites")
-    if not isinstance(suites, list) or not suites:
-        return [], _empty_counts(), ["Playwright payload has zero suites"]
+    if not isinstance(suites, list):
+        errors.append("Playwright payload suites must be a list")
+        suites = []
+    elif not suites:
+        errors.append("Playwright payload has zero suites")
 
     def walk(suite: Any, inherited_file: str = "") -> None:
         if not isinstance(suite, dict):
             errors.append("Playwright suite entry must be an object")
             return
-        suite_file = str(suite.get("file") or inherited_file)
+        raw_suite_file = suite.get("file")
+        if raw_suite_file is None:
+            suite_file = inherited_file
+        elif isinstance(raw_suite_file, str):
+            suite_file = raw_suite_file or inherited_file
+        else:
+            errors.append(
+                f"Playwright suite file must be a string, got {type(raw_suite_file).__name__}"
+            )
+            suite_file = inherited_file
         specs = suite.get("specs", [])
         if not isinstance(specs, list):
             errors.append("Playwright suite specs must be a list")
@@ -418,14 +511,31 @@ def parse_playwright_payload(
             if not isinstance(spec, dict):
                 errors.append("Playwright spec entry must be an object")
                 continue
-            file_name = str(spec.get("file") or suite_file)
+            raw_spec_file = spec.get("file")
+            if raw_spec_file is None:
+                file_name = suite_file
+            elif isinstance(raw_spec_file, str):
+                file_name = raw_spec_file or suite_file
+            else:
+                errors.append(
+                    f"Playwright spec file must be a string, got {type(raw_spec_file).__name__}"
+                )
+                file_name = ""
             normalized_file = normalize_repo_path(file_name)
-            title = str(spec.get("title") or "")
+            raw_title = spec.get("title")
+            if isinstance(raw_title, str):
+                title = raw_title
+            elif raw_title is None:
+                title = ""
+            else:
+                errors.append(
+                    f"Playwright spec title must be a string, got {type(raw_title).__name__}"
+                )
+                title = ""
             tests = spec.get("tests")
             if not isinstance(tests, list) or not tests:
                 errors.append(f"{normalized_file}::{title} has zero project results")
                 continue
-            spec_files.add(normalized_file)
             for test in tests:
                 if not isinstance(test, dict):
                     errors.append(f"{normalized_file}::{title} has malformed test result")
@@ -439,6 +549,14 @@ def parse_playwright_payload(
                     errors.append(f"duplicate normalized Playwright test id: {test_id}")
                     continue
                 seen_ids.add(test_id)
+                project_name = test.get("projectName")
+                if project_name is not None and (
+                    not isinstance(project_name, str) or not project_name.strip()
+                ):
+                    errors.append(
+                        f"{test_id}: test projectName must be a non-empty string, "
+                        f"got {type(project_name).__name__}"
+                    )
                 status, status_errors = _playwright_result_status(test)
                 errors.extend(f"{test_id}: {item}" for item in status_errors)
                 attempts = test.get("results") if isinstance(test.get("results"), list) else []
@@ -446,7 +564,7 @@ def parse_playwright_payload(
                     {
                         "test_id": test_id,
                         "status": status,
-                        "project": test.get("projectName"),
+                        "project": project_name,
                         "expected_status": test.get("expectedStatus"),
                         "attempts": [
                             {
@@ -470,8 +588,7 @@ def parse_playwright_payload(
     for suite in suites:
         walk(suite)
 
-    counts = _counts_from_results(results)
-    counts["total_specs"] = len(spec_files)
+    counts = _counts_from_results(results, include_specs=True)
     stats = payload.get("stats")
     if not isinstance(stats, dict):
         errors.append("Playwright payload missing stats object")
@@ -486,7 +603,7 @@ def parse_playwright_payload(
         }
         for field, expected_value in expected_stats.items():
             actual = stats.get(field)
-            if not isinstance(actual, int) or actual < 0:
+            if isinstance(actual, bool) or not isinstance(actual, int) or actual < 0:
                 errors.append(f"Playwright stats.{field} must be a non-negative integer")
             elif actual != expected_value:
                 errors.append(
@@ -511,7 +628,11 @@ def _empty_counts() -> dict[str, int]:
     }
 
 
-def _counts_from_results(results: list[dict[str, Any]]) -> dict[str, int]:
+def _counts_from_results(
+    results: list[Any],
+    *,
+    include_specs: bool = False,
+) -> dict[str, int]:
     counts = _empty_counts()
     counts["total_tests"] = len(results)
     status_fields = {
@@ -523,12 +644,23 @@ def _counts_from_results(results: list[dict[str, Any]]) -> dict[str, int]:
         "flaky": "flaky",
         "malformed": "malformed",
     }
+    spec_files: set[str] = set()
     for result in results:
-        field = status_fields.get(str(result.get("status")))
+        if not isinstance(result, dict):
+            counts["malformed"] += 1
+            continue
+        status = result.get("status")
+        field = status_fields.get(status) if isinstance(status, str) else None
         if field:
             counts[field] += 1
         else:
             counts["malformed"] += 1
+        if include_specs:
+            test_id = result.get("test_id")
+            if isinstance(test_id, str) and "::" in test_id:
+                spec_files.add(test_id.split("::", 1)[0])
+    if include_specs:
+        counts["total_specs"] = len(spec_files)
     return counts
 
 
@@ -560,16 +692,16 @@ def _pytest_result_for_node(
         phase = report.get("phase")
         outcome = report.get("outcome")
         duration = report.get("duration_seconds")
-        if phase not in phase_order:
+        if not isinstance(phase, str) or phase not in phase_order:
             errors.append(f"{nodeid}: phase report {index} has invalid phase {phase!r}")
             malformed = True
         else:
-            phases.append(str(phase))
-        if outcome not in {"passed", "failed", "skipped"}:
+            phases.append(phase)
+        if not isinstance(outcome, str) or outcome not in {"passed", "failed", "skipped"}:
             errors.append(f"{nodeid}: phase report {index} has invalid outcome {outcome!r}")
             malformed = True
         else:
-            outcomes.append(str(outcome))
+            outcomes.append(outcome)
         if (
             not isinstance(duration, (int, float))
             or isinstance(duration, bool)
@@ -664,9 +796,9 @@ def parse_pytest_payload(
     else:
         observed_commit = runner_start_source.get("commit_sha")
         observed_tree = runner_start_source.get("tree_sha")
-        if not SHA_RE.fullmatch(str(observed_commit or "")):
+        if not isinstance(observed_commit, str) or not SHA_RE.fullmatch(observed_commit):
             errors.append("Pytest runner_start_source commit_sha is invalid")
-        if not SHA_RE.fullmatch(str(observed_tree or "")):
+        if not isinstance(observed_tree, str) or not SHA_RE.fullmatch(observed_tree):
             errors.append("Pytest runner_start_source tree_sha is invalid")
         if isinstance(expected_source, dict):
             if observed_commit != expected_source.get("commit_sha"):
@@ -721,18 +853,24 @@ def validate_raw_artifact(
     if not isinstance(source, dict):
         errors.append(f"{label} missing source identity")
     else:
-        if not SHA_RE.fullmatch(str(source.get("commit_sha") or "")):
+        commit_sha = source.get("commit_sha")
+        tree_sha = source.get("tree_sha")
+        if not isinstance(commit_sha, str) or not SHA_RE.fullmatch(commit_sha):
             errors.append(f"{label} source commit_sha is invalid")
-        if not SHA_RE.fullmatch(str(source.get("tree_sha") or "")):
+        if not isinstance(tree_sha, str) or not SHA_RE.fullmatch(tree_sha):
             errors.append(f"{label} source tree_sha is invalid")
 
     run = artifact.get("run")
     if not isinstance(run, dict):
         errors.append(f"{label} missing run metadata")
         run = {}
-    for field in ("command", "version", "started_at", "ended_at", "environment"):
-        if not run.get(field):
+    for field in ("command", "version", "started_at", "ended_at"):
+        value = run.get(field)
+        if not isinstance(value, str) or not value:
             errors.append(f"{label} missing run.{field}")
+    environment = run.get("environment")
+    if not isinstance(environment, dict) or not environment:
+        errors.append(f"{label} missing run.environment")
     started_at = _strict_utc_timestamp(run.get("started_at"))
     ended_at = _strict_utc_timestamp(run.get("ended_at"))
     if started_at is None:
@@ -753,13 +891,18 @@ def validate_raw_artifact(
     if not isinstance(results, list):
         errors.append(f"{label} results must be a list")
         results = []
-    ids = [item.get("test_id") for item in results if isinstance(item, dict)]
+    ids = [
+        item.get("test_id")
+        for item in results
+        if isinstance(item, dict) and isinstance(item.get("test_id"), str)
+    ]
     if len(ids) != len(results):
         errors.append(f"{label} contains malformed result entries")
     if len(ids) != len(set(ids)):
         errors.append(f"{label} contains duplicate normalized test ids")
     if any(
         not isinstance(item, dict)
+        or not isinstance(item.get("status"), str)
         or item.get("status") not in TERMINAL_STATUSES
         or not isinstance(item.get("test_id"), str)
         or "::" not in item.get("test_id", "")
@@ -768,20 +911,17 @@ def validate_raw_artifact(
         errors.append(f"{label} contains invalid normalized result")
 
     counts = artifact.get("counts")
-    parsed_counts = _counts_from_results([item for item in results if isinstance(item, dict)])
-    if expected_runner == "playwright":
-        parsed_counts["total_specs"] = len(
-            {
-                str(item.get("test_id")).split("::", 1)[0]
-                for item in results
-                if isinstance(item, dict) and "::" in str(item.get("test_id"))
-            }
-        )
+    parsed_counts = _counts_from_results(
+        results,
+        include_specs=(expected_runner == "playwright"),
+    )
     if counts != parsed_counts:
         errors.append(f"{label} counts contradict exact result list")
     integrity_errors = artifact.get("integrity_errors")
-    if not isinstance(integrity_errors, list):
-        errors.append(f"{label} integrity_errors must be a list")
+    if not isinstance(integrity_errors, list) or any(
+        not isinstance(item, str) for item in integrity_errors
+    ):
+        errors.append(f"{label} integrity_errors must be a list of strings")
         integrity_errors = ["malformed integrity_errors"]
     if expected_runner == "playwright":
         payload_results, payload_counts, payload_errors = parse_playwright_payload(payload)
@@ -911,9 +1051,14 @@ def verify_evidence_relationship(
     errors: list[str] = []
     if not isinstance(source, dict):
         return {}, ["tested source SHA/tree is malformed"]
-    source_sha = str(source.get("commit_sha") or "")
-    source_tree = str(source.get("tree_sha") or "")
-    if not SHA_RE.fullmatch(source_sha) or not SHA_RE.fullmatch(source_tree):
+    source_sha = source.get("commit_sha")
+    source_tree = source.get("tree_sha")
+    if (
+        not isinstance(source_sha, str)
+        or not isinstance(source_tree, str)
+        or not SHA_RE.fullmatch(source_sha)
+        or not SHA_RE.fullmatch(source_tree)
+    ):
         return {}, ["tested source SHA/tree is malformed"]
     try:
         recorded_tree = _commit_field(root, "%T", source_sha)
@@ -984,14 +1129,19 @@ def validate_evidence_proof_at_generation(
     if not isinstance(source, dict):
         return [f"{label} tested source SHA/tree is malformed"]
 
-    source_sha = str(source.get("commit_sha") or "")
-    source_tree = str(source.get("tree_sha") or "")
-    evidence_head_sha = str(proof.get("evidence_head_sha") or "")
+    source_sha = source.get("commit_sha")
+    source_tree = source.get("tree_sha")
+    evidence_head_sha = proof.get("evidence_head_sha")
     working_tree_paths = proof.get("working_tree_paths")
     errors: list[str] = []
-    if not SHA_RE.fullmatch(source_sha) or not SHA_RE.fullmatch(source_tree):
+    if (
+        not isinstance(source_sha, str)
+        or not isinstance(source_tree, str)
+        or not SHA_RE.fullmatch(source_sha)
+        or not SHA_RE.fullmatch(source_tree)
+    ):
         return [f"{label} tested source SHA/tree is malformed"]
-    if not SHA_RE.fullmatch(evidence_head_sha):
+    if not isinstance(evidence_head_sha, str) or not SHA_RE.fullmatch(evidence_head_sha):
         return [f"{label} evidence_head_sha is invalid"]
     if not isinstance(working_tree_paths, list) or any(
         not isinstance(path, str) or not path for path in working_tree_paths
@@ -1087,7 +1237,12 @@ def bind_scenarios(
     indexes: dict[str, dict[str, dict[str, Any]]] = {}
     for runner, artifact in artifacts.items():
         index: dict[str, dict[str, Any]] = {}
-        for result in artifact.get("results", []):
+        raw_results = artifact.get("results")
+        if not isinstance(raw_results, list):
+            errors.append(f"{runner} results must be a list")
+            indexes[runner] = index
+            continue
+        for result in raw_results:
             if not isinstance(result, dict) or not isinstance(result.get("test_id"), str):
                 continue
             test_id = result["test_id"]
@@ -1174,8 +1329,9 @@ def validate_receipt_packet(
             raw_bytes = path.read_bytes()
             artifact_hashes[runner] = sha256_bytes(raw_bytes)
             artifact = json.loads(raw_bytes)
-            artifacts[runner] = artifact
             errors.extend(validate_raw_artifact(artifact, runner))
+            if isinstance(artifact, dict):
+                artifacts[runner] = artifact
         except (OSError, json.JSONDecodeError, ValueError) as exc:
             errors.append(f"raw {runner} artifact is malformed: {exc}")
     receipt_path = root / RECEIPT_PATH
@@ -1194,7 +1350,12 @@ def validate_receipt_packet(
         receipt, "normalized_receipt_sha256"
     ):
         errors.append("receipt normalized hash mismatch")
-    if receipt.get("status") != "passed" or receipt.get("exit_code") != 0:
+    receipt_exit_code = receipt.get("exit_code")
+    if (
+        receipt.get("status") != "passed"
+        or isinstance(receipt_exit_code, bool)
+        or receipt_exit_code != 0
+    ):
         errors.append("receipt does not record a passing aggregate execution")
     if receipt.get("validation_errors"):
         errors.append("receipt carries validation errors")
@@ -1223,7 +1384,9 @@ def validate_receipt_packet(
         else:
             expected_runners = set(paths)
             artifact_runners = [
-                item.get("runner") for item in receipt_artifacts if isinstance(item, dict)
+                item.get("runner")
+                for item in receipt_artifacts
+                if isinstance(item, dict) and isinstance(item.get("runner"), str)
             ]
             if len(artifact_runners) != len(receipt_artifacts):
                 errors.append("receipt artifact reconciliation entries must be objects")
@@ -1238,7 +1401,9 @@ def validate_receipt_packet(
             receipt_index = {
                 item["runner"]: item
                 for item in receipt_artifacts
-                if isinstance(item, dict) and item.get("runner") in expected_runners
+                if isinstance(item, dict)
+                and isinstance(item.get("runner"), str)
+                and item.get("runner") in expected_runners
             }
             for runner, artifact in artifacts.items():
                 entry = receipt_index.get(runner)
@@ -1254,7 +1419,8 @@ def validate_receipt_packet(
                     "normalized_artifact_sha256"
                 ):
                     errors.append(f"receipt {runner} normalized artifact hash mismatch")
-                run = artifact.get("run", {})
+                raw_run = artifact.get("run")
+                run = raw_run if isinstance(raw_run, dict) else {}
                 for field in (
                     "command",
                     "version",
@@ -1275,7 +1441,7 @@ def validate_receipt_packet(
             [
                 item.get("scenario_id")
                 for item in actual_results
-                if isinstance(actual_results, list) and isinstance(item, dict)
+                if isinstance(item, dict) and isinstance(item.get("scenario_id"), str)
             ]
             if isinstance(actual_results, list)
             else []
@@ -1283,7 +1449,10 @@ def validate_receipt_packet(
         if len(ids) != len(E2E_SCENARIOS) or len(ids) != len(set(ids)):
             errors.append("receipt has missing or duplicate scenario results")
 
-        playwright_counts = artifacts["playwright"].get("counts", {})
+        raw_playwright_counts = artifacts["playwright"].get("counts")
+        playwright_counts = (
+            raw_playwright_counts if isinstance(raw_playwright_counts, dict) else {}
+        )
         if (
             playwright_counts.get("total_specs") != EXPECTED_CANONICAL_SPEC_COUNT
             or playwright_counts.get("total_tests") != EXPECTED_PLAYWRIGHT_TEST_COUNT
@@ -1294,7 +1463,8 @@ def validate_receipt_packet(
                 f"{EXPECTED_CANONICAL_SPEC_COUNT} specs / "
                 f"{EXPECTED_PLAYWRIGHT_TEST_COUNT} passes"
             )
-        pytest_counts = artifacts["pytest"].get("counts", {})
+        raw_pytest_counts = artifacts["pytest"].get("counts")
+        pytest_counts = raw_pytest_counts if isinstance(raw_pytest_counts, dict) else {}
         expected_pytest_count = len(PYTEST_NODE_IDS)
         if (
             pytest_counts.get("total_tests") != expected_pytest_count

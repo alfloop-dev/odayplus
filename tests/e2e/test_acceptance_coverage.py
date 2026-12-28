@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,7 @@ from delivery_toolchain.e2e.product_e2e_receipt import (
     RAW_PYTEST_PATH,
     RECEIPT_PATH,
     SCHEMA_VERSION,
+    _counts_from_results,
     bind_scenarios,
     canonical_json_bytes,
     git_value,
@@ -36,6 +38,7 @@ from delivery_toolchain.e2e.product_e2e_receipt import (
     validate_receipt_packet,
     verify_evidence_relationship,
 )
+from delivery_toolchain.e2e.record_playwright_results import main as record_playwright_main
 from delivery_toolchain.e2e.run_python_e2e_tests import run_python_tests
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -43,33 +46,7 @@ _RENAME_BODY = "".join(f"harmless synthetic line {index}\n" for index in range(4
 
 
 def _counts(results: list[dict[str, Any]], runner: str) -> dict[str, int]:
-    counts = {
-        "total_specs": (
-            len({item["test_id"].split("::", 1)[0] for item in results})
-            if runner == "playwright"
-            else 0
-        ),
-        "total_tests": len(results),
-        "passed": 0,
-        "failed": 0,
-        "skipped": 0,
-        "timed_out": 0,
-        "interrupted": 0,
-        "flaky": 0,
-        "malformed": 0,
-    }
-    fields = {
-        "passed": "passed",
-        "failed": "failed",
-        "skipped": "skipped",
-        "timedOut": "timed_out",
-        "interrupted": "interrupted",
-        "flaky": "flaky",
-        "malformed": "malformed",
-    }
-    for result in results:
-        counts[fields[result["status"]]] += 1
-    return counts
+    return _counts_from_results(results, include_specs=(runner == "playwright"))
 
 
 def _artifact(
@@ -1450,3 +1427,563 @@ def test_evidence_allowlist_is_explicit_and_narrow() -> None:
         RAW_PYTEST_PATH,
         RECEIPT_PATH,
     }
+
+
+def _single_playwright_payload(
+    *,
+    declared: Any = "expected",
+    expected: Any = "passed",
+    attempts: Any = None,
+    project_name: Any = "chromium",
+    stats: dict[str, Any] | None = None,
+    top_errors: Any = None,
+    include_errors: bool = False,
+) -> dict[str, Any]:
+    if attempts is None:
+        attempts = [{"status": "passed", "duration": 1, "retry": 0}]
+    payload: dict[str, Any] = {
+        "suites": [
+            {
+                "file": "example.spec.ts",
+                "specs": [
+                    {
+                        "file": "example.spec.ts",
+                        "title": "single case",
+                        "tests": [
+                            {
+                                "status": declared,
+                                "expectedStatus": expected,
+                                "projectName": project_name,
+                                "results": attempts,
+                            }
+                        ],
+                    }
+                ],
+                "suites": [],
+            }
+        ],
+        "stats": stats or {"expected": 1, "skipped": 0, "unexpected": 0, "flaky": 0},
+    }
+    if include_errors or top_errors is not None:
+        payload["errors"] = top_errors
+    return payload
+
+
+def _recorder_argv(
+    payload_path: Path,
+    output_path: Path,
+    *,
+    exit_code: int = 0,
+    source: dict[str, str] | None = None,
+) -> list[str]:
+    identity = source or source_identity(ROOT)
+    return [
+        "--payload",
+        str(payload_path),
+        "--output",
+        str(output_path),
+        "--source-sha",
+        identity["commit_sha"],
+        "--tree-sha",
+        identity["tree_sha"],
+        "--command",
+        "npx playwright test --project=chromium",
+        "--version",
+        "1.61.1",
+        "--started-at",
+        "2026-12-28T00:00:00Z",
+        "--ended-at",
+        "2026-12-28T00:00:05Z",
+        "--exit-code",
+        str(exit_code),
+    ]
+
+
+@pytest.mark.parametrize(
+    "attempt_status,expected_fragment",
+    [
+        ({"status": "passed"}, "attempt 0 status must be a string, got dict"),
+        (["passed"], "attempt 0 status must be a string, got list"),
+        (None, "attempt 0 status is missing"),
+        (True, "attempt 0 status must be a string, got bool"),
+        (1, "attempt 0 status must be a string, got int"),
+        ("unknown", "attempt 0 has unknown status 'unknown'"),
+    ],
+)
+def test_playwright_payload_rejects_non_string_and_unknown_attempt_status(
+    attempt_status: Any,
+    expected_fragment: str,
+) -> None:
+    payload = _single_playwright_payload(
+        attempts=[{"status": attempt_status, "duration": 1, "retry": 0}],
+        stats={"expected": 0, "skipped": 0, "unexpected": 1, "flaky": 0},
+    )
+    results, counts, errors = parse_playwright_payload(payload)
+    assert len(results) == 1
+    assert results[0]["status"] == "malformed"
+    assert counts["malformed"] == 1
+    assert counts["passed"] == 0
+    assert any(
+        "tests/e2e/example.spec.ts::single case" in error and expected_fragment in error
+        for error in errors
+    )
+
+
+def test_playwright_payload_rejects_malformed_second_attempt_status() -> None:
+    for bad_status, expected_type in (({"nested": "passed"}, "dict"), (["passed"], "list")):
+        payload = _single_playwright_payload(
+            declared="flaky",
+            expected="passed",
+            attempts=[
+                {"status": "failed", "duration": 1, "retry": 0},
+                {"status": bad_status, "duration": 1, "retry": 1},
+            ],
+            stats={"expected": 0, "skipped": 0, "unexpected": 1, "flaky": 0},
+        )
+        results, counts, errors = parse_playwright_payload(payload)
+        assert results[0]["status"] == "malformed"
+        assert counts["malformed"] == 1
+        assert any(
+            f"attempt 1 status must be a string, got {expected_type}" in error
+            for error in errors
+        )
+
+
+@pytest.mark.parametrize(
+    "field,value,expected_fragment",
+    [
+        ("status", {"x": 1}, "test status must be a string, got dict"),
+        ("status", ["expected"], "test status must be a string, got list"),
+        ("status", None, "test status is missing"),
+        ("status", "weird", "test has unknown declared status 'weird'"),
+        ("expectedStatus", {"x": 1}, "test expectedStatus must be a string, got dict"),
+        ("expectedStatus", ["passed"], "test expectedStatus must be a string, got list"),
+        ("expectedStatus", None, "test expectedStatus is missing"),
+        ("expectedStatus", "weird", "test has unknown expectedStatus 'weird'"),
+    ],
+)
+def test_playwright_payload_rejects_malformed_declared_and_expected_status(
+    field: str,
+    value: Any,
+    expected_fragment: str,
+) -> None:
+    kwargs: dict[str, Any] = {
+        "stats": {"expected": 0, "skipped": 0, "unexpected": 1, "flaky": 0}
+    }
+    if field == "status":
+        kwargs["declared"] = value
+    else:
+        kwargs["expected"] = value
+    payload = _single_playwright_payload(**kwargs)
+    results, counts, errors = parse_playwright_payload(payload)
+    assert results[0]["status"] == "malformed"
+    assert counts["malformed"] == 1
+    assert any(
+        "tests/e2e/example.spec.ts::single case" in error and expected_fragment in error
+        for error in errors
+    )
+
+
+@pytest.mark.parametrize(
+    "attempt_errors,expected_fragment",
+    [
+        ([{"message": "late assertion"}], "attempt 0 passed with non-empty errors"),
+        ({"message": "not a list"}, "attempt 0 errors must be a list, got dict"),
+    ],
+)
+def test_playwright_payload_rejects_passed_attempt_with_errors(
+    attempt_errors: Any,
+    expected_fragment: str,
+) -> None:
+    payload = _single_playwright_payload(
+        attempts=[{"status": "passed", "duration": 1, "retry": 0, "errors": attempt_errors}],
+        stats={"expected": 0, "skipped": 0, "unexpected": 1, "flaky": 0},
+    )
+    results, counts, errors = parse_playwright_payload(payload)
+    assert results[0]["status"] == "malformed"
+    assert counts["malformed"] == 1
+    assert any(expected_fragment in error for error in errors)
+
+
+@pytest.mark.parametrize(
+    "declared,expected,attempt_statuses",
+    [
+        ("expected", "passed", ["failed"]),
+        ("expected", "passed", ["skipped"]),
+        ("expected", "passed", ["failed", "passed"]),
+        ("skipped", "skipped", ["passed"]),
+        ("unexpected", "passed", ["passed"]),
+        ("flaky", "passed", ["passed"]),
+        ("flaky", "passed", ["failed", "failed"]),
+    ],
+)
+def test_playwright_payload_rejects_contradictory_status_combinations(
+    declared: str,
+    expected: str,
+    attempt_statuses: list[str],
+) -> None:
+    payload = _single_playwright_payload(
+        declared=declared,
+        expected=expected,
+        attempts=[
+            {"status": status, "duration": 1, "retry": idx}
+            for idx, status in enumerate(attempt_statuses)
+        ],
+        stats={"expected": 0, "skipped": 0, "unexpected": 1, "flaky": 0},
+    )
+    results, counts, errors = parse_playwright_payload(payload)
+    assert results[0]["status"] == "malformed"
+    assert counts["malformed"] == 1
+    assert any("contradictory status" in error for error in errors)
+
+
+def test_playwright_payload_rejects_non_string_metadata_and_bool_stats() -> None:
+    payload: dict[str, Any] = {
+        "suites": [
+            {
+                "file": ["bad-suite-file"],
+                "specs": [
+                    {
+                        "file": {"bad": "spec-file"},
+                        "title": ["bad-title"],
+                        "tests": [
+                            {
+                                "status": "expected",
+                                "expectedStatus": "passed",
+                                "projectName": "chromium",
+                                "results": [{"status": "passed", "retry": 0}],
+                            }
+                        ],
+                    }
+                ],
+                "suites": [],
+            }
+        ],
+        "stats": {"expected": True, "skipped": False, "unexpected": 0, "flaky": 0},
+    }
+    _results, _counts, errors = parse_playwright_payload(payload)
+    assert any("Playwright suite file must be a string, got list" in e for e in errors)
+    assert any("Playwright spec file must be a string, got dict" in e for e in errors)
+    assert any("Playwright spec title must be a string, got list" in e for e in errors)
+    assert any("Playwright stats.expected must be a non-negative integer" in e for e in errors)
+    assert any("Playwright stats.skipped must be a non-negative integer" in e for e in errors)
+
+    bad_project = _single_playwright_payload(project_name={"name": "chromium"})
+    _r2, _c2, errors2 = parse_playwright_payload(bad_project)
+    assert any("test projectName must be a non-empty string, got dict" in e for e in errors2)
+
+
+def test_playwright_top_level_errors_block_valid_passing_receipt(tmp_path: Path) -> None:
+    payload = _single_playwright_payload(
+        top_errors=[{"message": "globalTeardown failed"}],
+        include_errors=True,
+    )
+    results, counts, errors = parse_playwright_payload(payload)
+    assert counts["passed"] == 1
+    assert any("Playwright top-level error [0]: globalTeardown failed" in e for e in errors)
+    artifact = _artifact("playwright", results, payload=payload, integrity_errors=errors)
+    assert any("carries integrity errors" in e for e in validate_raw_artifact(artifact, "playwright"))
+
+    # Full packet test: even when integrity_errors is stripped and resealed, receipt fails.
+    repo = _clone_packet_repo(tmp_path)
+    pw_path = repo / RAW_PLAYWRIGHT_PATH
+    pw_artifact = json.loads(pw_path.read_text(encoding="utf-8"))
+    pw_artifact["payload"]["errors"] = [{"message": "globalTeardown failed"}]
+    pw_artifact["payload_sha256"] = sha256_bytes(canonical_json_bytes(pw_artifact["payload"]))
+    pw_artifact["integrity_errors"] = []
+    seal_normalized(pw_artifact, "normalized_artifact_sha256")
+    pw_path.write_text(json.dumps(pw_artifact, indent=2) + "\n", encoding="utf-8")
+
+    receipt = generate_receipt(repo)
+    assert receipt["status"] == "failed"
+    assert receipt["exit_code"] == 1
+    packet_errors = validate_receipt_packet(repo, allow_worktree_evidence=True)
+    assert any(
+        "integrity_errors do not exactly match parsed payload" in e for e in packet_errors
+    )
+
+    # Now store the real integrity_errors: still cannot produce a passing receipt.
+    pw_results, pw_counts, pw_errors = parse_playwright_payload(pw_artifact["payload"])
+    pw_artifact["results"] = pw_results
+    pw_artifact["counts"] = pw_counts
+    pw_artifact["integrity_errors"] = pw_errors
+    seal_normalized(pw_artifact, "normalized_artifact_sha256")
+    pw_path.write_text(json.dumps(pw_artifact, indent=2) + "\n", encoding="utf-8")
+
+    receipt2 = generate_receipt(repo)
+    assert receipt2["status"] == "failed"
+    assert receipt2["exit_code"] == 1
+    packet_errors2 = validate_receipt_packet(repo, allow_worktree_evidence=True)
+    assert any("carries integrity errors" in e for e in packet_errors2)
+
+
+@pytest.mark.parametrize("bad_errors,expected_type", [({"msg": "boom"}, "dict"), ("boom", "str"), (42, "int")])
+def test_playwright_top_level_non_list_errors_rejected(
+    bad_errors: Any, expected_type: str
+) -> None:
+    payload = _single_playwright_payload(top_errors=bad_errors, include_errors=True)
+    _results, _counts, errors = parse_playwright_payload(payload)
+    assert any(
+        f"Playwright payload errors must be a list, got {expected_type}" in e
+        for e in errors
+    )
+
+
+def test_playwright_empty_suites_still_reports_top_level_errors() -> None:
+    payload = {
+        "suites": [],
+        "errors": [{"value": "globalSetup crashed"}],
+        "stats": {"expected": 0, "skipped": 0, "unexpected": 0, "flaky": 0},
+    }
+    _results, _counts, errors = parse_playwright_payload(payload)
+    assert any("zero suites" in e for e in errors)
+    assert any("Playwright top-level error [0]: globalSetup crashed" in e for e in errors)
+
+
+@pytest.mark.parametrize(
+    "declared,expected,attempt_statuses,expected_result,expected_stats",
+    [
+        ("expected", "passed", ["passed"], "passed", {"expected": 1, "skipped": 0, "unexpected": 0, "flaky": 0}),
+        ("skipped", "skipped", ["skipped"], "skipped", {"expected": 0, "skipped": 1, "unexpected": 0, "flaky": 0}),
+        ("skipped", "passed", ["skipped"], "skipped", {"expected": 0, "skipped": 1, "unexpected": 0, "flaky": 0}),
+        ("flaky", "passed", ["failed", "passed"], "flaky", {"expected": 0, "skipped": 0, "unexpected": 0, "flaky": 1}),
+        ("unexpected", "passed", ["failed"], "failed", {"expected": 0, "skipped": 0, "unexpected": 1, "flaky": 0}),
+        ("unexpected", "passed", ["failed", "failed"], "failed", {"expected": 0, "skipped": 0, "unexpected": 1, "flaky": 0}),
+        ("unexpected", "passed", ["timedOut"], "timedOut", {"expected": 0, "skipped": 0, "unexpected": 1, "flaky": 0}),
+        ("unexpected", "passed", ["failed", "timedOut"], "timedOut", {"expected": 0, "skipped": 0, "unexpected": 1, "flaky": 0}),
+        ("unexpected", "passed", ["interrupted"], "interrupted", {"expected": 0, "skipped": 0, "unexpected": 1, "flaky": 0}),
+    ],
+)
+def test_playwright_payload_valid_status_matrix(
+    declared: str,
+    expected: str,
+    attempt_statuses: list[str],
+    expected_result: str,
+    expected_stats: dict[str, int],
+) -> None:
+    payload = _single_playwright_payload(
+        declared=declared,
+        expected=expected,
+        attempts=[
+            {"status": status, "duration": 1, "retry": idx}
+            for idx, status in enumerate(attempt_statuses)
+        ],
+        stats=expected_stats,
+    )
+    results, counts, errors = parse_playwright_payload(payload)
+    assert errors == []
+    assert len(results) == 1
+    assert results[0]["status"] == expected_result
+    assert counts["total_tests"] == 1
+
+
+def test_sibling_validators_handle_unhashable_types_without_crashing(tmp_path: Path) -> None:
+    # _counts_from_results with non-dict and unhashable fields
+    counts = _counts_from_results(
+        [
+            "not-a-dict",
+            {"test_id": ["unhashable"], "status": {"unhashable": True}},
+            {"test_id": "tests/e2e/a.spec.ts::ok", "status": "passed"},
+        ],
+        include_specs=True,
+    )
+    assert counts["total_tests"] == 3
+    assert counts["total_specs"] == 1
+    assert counts["passed"] == 1
+    assert counts["malformed"] == 2
+
+    # parse_pytest_payload with unhashable phase and outcome
+    nodeid = PYTEST_NODE_IDS[0]
+    py_payload = {
+        "requested_node_ids": [nodeid],
+        "phase_reports": {
+            nodeid: [
+                {"phase": {"bad": "phase"}, "outcome": ["bad"], "duration_seconds": 0.01}
+            ]
+        },
+        "collection_errors": [],
+        "runner_start_source": source_identity(ROOT),
+    }
+    py_results, py_counts, py_errors = parse_pytest_payload(py_payload)
+    assert py_results[0]["status"] == "malformed"
+    assert py_counts["malformed"] == 1
+    assert any("invalid phase" in e for e in py_errors)
+    assert any("invalid outcome" in e for e in py_errors)
+
+    # validate_raw_artifact with unhashable result test_id / status
+    bad_raw = _artifact(
+        "playwright",
+        [{"test_id": {"bad": 1}, "status": ["bad"]}],
+    )
+    raw_errors = validate_raw_artifact(bad_raw, "playwright", require_success=False)
+    assert any("contains malformed result entries" in e for e in raw_errors)
+    assert any("contains invalid normalized result" in e for e in raw_errors)
+
+    # validate_receipt_packet with unhashable runner / scenario_id, non-dict raw artifact, bool exit_code
+    (tmp_path / RAW_PLAYWRIGHT_PATH).parent.mkdir(parents=True, exist_ok=True)
+    (tmp_path / RAW_PLAYWRIGHT_PATH).write_text("[]", encoding="utf-8")
+    py_artifact = _artifact("pytest", [])
+    _write_packet_artifact(tmp_path, "pytest", py_artifact)
+    receipt = {
+        "schema_version": SCHEMA_VERSION,
+        "tested_source": source_identity(ROOT),
+        "artifacts": [{"runner": ["bad"]}],
+        "scenario_results": [{"scenario_id": {"bad": 1}}],
+        "validation_errors": [],
+        "exit_code": False,
+        "status": "passed",
+    }
+    seal_normalized(receipt, "normalized_receipt_sha256")
+    (tmp_path / RECEIPT_PATH).write_text(json.dumps(receipt), encoding="utf-8")
+    pkt_errors = validate_receipt_packet(tmp_path)
+    assert any("raw playwright artifact must be an object" in e for e in pkt_errors)
+    assert any("does not record a passing aggregate execution" in e for e in pkt_errors)
+
+
+def test_record_playwright_results_consecutive_runs_never_reuse_stale_green(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    payload_path = tmp_path / "payload.json"
+    output_path = tmp_path / "out" / "raw_playwright_results.json"
+
+    def seed_green() -> None:
+        payload_path.write_text(
+            json.dumps(_single_playwright_payload()), encoding="utf-8"
+        )
+        rc = record_playwright_main(_recorder_argv(payload_path, output_path, exit_code=0))
+        assert rc == 0
+        assert output_path.is_file()
+        artifact = json.loads(output_path.read_text(encoding="utf-8"))
+        assert validate_raw_artifact(artifact, "playwright", require_success=True) == []
+
+    # 1. Invalid UTF-8 removes stale green artifact and exits non-zero
+    seed_green()
+    payload_path.write_bytes(b"\xff\xfe\x80")
+    rc = record_playwright_main(_recorder_argv(payload_path, output_path, exit_code=0))
+    assert rc != 0
+    assert not output_path.exists()
+    assert "missing or malformed" in capsys.readouterr().err
+
+    # 2. Corrupt JSON removes stale green artifact and exits non-zero
+    seed_green()
+    payload_path.write_text("{truncated", encoding="utf-8")
+    rc = record_playwright_main(_recorder_argv(payload_path, output_path, exit_code=0))
+    assert rc != 0
+    assert not output_path.exists()
+    assert "missing or malformed" in capsys.readouterr().err
+
+    # 3. Missing payload removes stale green artifact and preserves non-zero exit code
+    seed_green()
+    payload_path.unlink()
+    rc = record_playwright_main(_recorder_argv(payload_path, output_path, exit_code=2))
+    assert rc == 2
+    assert not output_path.exists()
+    assert "missing or malformed" in capsys.readouterr().err
+
+    # 4. Valid passing payload with non-zero exit code overwrites stale green artifact
+    seed_green()
+    payload_path.write_text(json.dumps(_single_playwright_payload()), encoding="utf-8")
+    rc = record_playwright_main(_recorder_argv(payload_path, output_path, exit_code=1))
+    assert rc == 1
+    artifact = json.loads(output_path.read_text(encoding="utf-8"))
+    assert artifact["run"]["exit_code"] == 1
+    assert validate_raw_artifact(artifact, "playwright", require_success=False) == []
+    assert any("runner exited 1" in e for e in validate_raw_artifact(artifact, "playwright"))
+
+    # 5. Valid passing payload with top-level errors overwrites stale green artifact
+    seed_green()
+    payload_path.write_text(
+        json.dumps(
+            _single_playwright_payload(
+                top_errors=[{"message": "globalTeardown failed"}],
+                include_errors=True,
+            )
+        ),
+        encoding="utf-8",
+    )
+    rc = record_playwright_main(_recorder_argv(payload_path, output_path, exit_code=0))
+    assert rc == 1
+    artifact = json.loads(output_path.read_text(encoding="utf-8"))
+    assert any("globalTeardown failed" in e for e in artifact["integrity_errors"])
+    assert any(
+        "carries integrity errors" in e
+        for e in validate_raw_artifact(artifact, "playwright")
+    )
+
+    # 6. Skipped and flaky payloads with exit_code=0 overwrite stale green and exit non-zero
+    for declared, expected, attempts, stats in (
+        ("skipped", "skipped", [{"status": "skipped", "duration": 1, "retry": 0}], {"expected": 0, "skipped": 1, "unexpected": 0, "flaky": 0}),
+        ("flaky", "passed", [{"status": "failed", "duration": 1, "retry": 0}, {"status": "passed", "duration": 1, "retry": 1}], {"expected": 0, "skipped": 0, "unexpected": 0, "flaky": 1}),
+    ):
+        seed_green()
+        payload_path.write_text(
+            json.dumps(
+                _single_playwright_payload(
+                    declared=declared,
+                    expected=expected,
+                    attempts=attempts,
+                    stats=stats,
+                )
+            ),
+            encoding="utf-8",
+        )
+        rc = record_playwright_main(_recorder_argv(payload_path, output_path, exit_code=0))
+        assert rc == 1
+        artifact = json.loads(output_path.read_text(encoding="utf-8"))
+        assert any(
+            "non-passing" in e for e in validate_raw_artifact(artifact, "playwright")
+        )
+
+    # 7. Dict/list attempt.status overwrites stale green with sealed malformed artifact
+    for bad_status in ({"status": "passed"}, ["passed"]):
+        seed_green()
+        payload_path.write_text(
+            json.dumps(
+                _single_playwright_payload(
+                    attempts=[{"status": bad_status, "duration": 1, "retry": 0}],
+                    stats={"expected": 0, "skipped": 0, "unexpected": 1, "flaky": 0},
+                )
+            ),
+            encoding="utf-8",
+        )
+        rc = record_playwright_main(_recorder_argv(payload_path, output_path, exit_code=0))
+        assert rc == 1
+        artifact = json.loads(output_path.read_text(encoding="utf-8"))
+        assert artifact["results"][0]["status"] == "malformed"
+        assert artifact["counts"]["malformed"] == 1
+        assert validate_raw_artifact(artifact, "playwright", require_success=False) == []
+
+
+def test_record_playwright_results_cli_removes_stale_output_on_bad_utf8(tmp_path: Path) -> None:
+    script = ROOT / "delivery_toolchain/e2e/record_playwright_results.py"
+    payload_path = tmp_path / "payload.json"
+    output_path = tmp_path / "raw_playwright_results.json"
+
+    payload_path.write_text(json.dumps(_single_playwright_payload()), encoding="utf-8")
+    first = subprocess.run(
+        [sys.executable, str(script), *_recorder_argv(payload_path, output_path, exit_code=0)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert first.returncode == 0
+    assert output_path.is_file()
+
+    payload_path.write_bytes(b"\xff\xfe\x80")
+    second = subprocess.run(
+        [sys.executable, str(script), *_recorder_argv(payload_path, output_path, exit_code=0)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert second.returncode != 0
+    assert not output_path.exists()
+    assert "missing or malformed" in second.stderr
+
+
+def test_checked_in_raw_playwright_artifact_remains_valid() -> None:
+    artifact = json.loads((ROOT / RAW_PLAYWRIGHT_PATH).read_text(encoding="utf-8"))
+    assert validate_raw_artifact(artifact, "playwright", require_success=True) == []

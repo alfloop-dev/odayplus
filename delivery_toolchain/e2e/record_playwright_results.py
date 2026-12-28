@@ -5,7 +5,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+import tempfile
+from collections.abc import Sequence
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -19,6 +22,7 @@ from delivery_toolchain.e2e.product_e2e_receipt import (
     parse_playwright_payload,
     seal_normalized,
     sha256_bytes,
+    validate_raw_artifact,
 )
 
 
@@ -59,7 +63,33 @@ def build_artifact(
     return seal_normalized(artifact, "normalized_artifact_sha256")
 
 
-def parse_args() -> argparse.Namespace:
+def _failure_exit_code(exit_code: int) -> int:
+    return exit_code if 1 <= exit_code <= 255 else 1
+
+
+def _remove_stale_output(path: Path) -> None:
+    if path.is_symlink() or path.is_file():
+        path.unlink(missing_ok=True)
+
+
+def _write_json_atomic(path: Path, artifact: dict[str, object]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=path.parent,
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(artifact, ensure_ascii=False, indent=2) + "\n")
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--payload", required=True, type=Path)
     parser.add_argument("--output", type=Path, default=ROOT / RAW_PLAYWRIGHT_PATH)
@@ -73,15 +103,20 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--project", default="chromium")
     parser.add_argument("--workers", default="1")
     parser.add_argument("--retries", default="0")
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
-def main() -> int:
-    args = parse_args()
+def main(argv: Sequence[str] | None = None) -> int:
+    args = parse_args(argv)
     try:
         payload = json.loads(args.payload.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise SystemExit(f"Playwright JSON payload is missing or malformed: {exc}") from exc
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        _remove_stale_output(args.output)
+        print(
+            f"Playwright JSON payload is missing or malformed: {exc}",
+            file=sys.stderr,
+        )
+        return _failure_exit_code(args.exit_code)
     artifact = build_artifact(
         payload,
         source_sha=args.source_sha,
@@ -97,14 +132,14 @@ def main() -> int:
             "retries": args.retries,
         },
     )
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(
-        json.dumps(artifact, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
+    _write_json_atomic(args.output, artifact)
+    validation_errors = validate_raw_artifact(
+        artifact,
+        "playwright",
+        require_success=True,
     )
-    integrity_errors = artifact["integrity_errors"]
-    if args.exit_code != 0 or integrity_errors:
-        return args.exit_code or 1
+    if validation_errors:
+        return _failure_exit_code(args.exit_code)
     return 0
 
 
