@@ -24,6 +24,7 @@ import adapters.base
 import common
 import dispatch_engine
 import dispatch_policy
+import github_bus
 import runtime_state
 import supervisor
 import task_archive
@@ -1101,7 +1102,22 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                     "provider": "codex",
                     "adapter": "codex",
                     "account_pool": "codex_main",
+                    "worker_slots": ["codex_slot_1", "codex_slot_2", "codex_slot_3"],
                     "wake_template": str(ROOT_DIR / ".orchestrator" / "templates" / "wakeup.txt"),
+                },
+                **{
+                    slot_id: {
+                        "id": slot_id,
+                        "display_name": "Codex",
+                        "provider": "codex",
+                        "adapter": "codex",
+                        "account_pool": "codex_main",
+                        "dispatch_slot_for": "codex",
+                        "dispatch_slot_for_pool": "codex_main",
+                        "slot_id": slot_id,
+                        "wake_template": str(ROOT_DIR / ".orchestrator" / "templates" / "wakeup.txt"),
+                    }
+                    for slot_id in ("codex_slot_1", "codex_slot_2", "codex_slot_3")
                 },
                 "claude": {
                     "id": "claude",
@@ -1113,7 +1129,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                 },
             },
             "account_pools": {
-                "codex_main": {"enabled": True, "max_concurrent": 1},
+                "codex_main": {"enabled": True, "max_concurrent": 3},
                 "claude_main": {"enabled": True, "max_concurrent": 1},
             },
             "ready_dispatcher": {
@@ -1132,9 +1148,10 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         validated = common.validate_config(copy.deepcopy(self.config), source=self.config_path)
         self.config_path.write_text(json.dumps(validated, indent=2) + "\n", encoding="utf-8")
 
-        self._spawned_pids: set[int] = set()
-        self._spawned_child_pids: set[int] = set()
-        self._spawned_processes: list[subprocess.Popen[str]] = []
+        # Owned process registry: runner_pid -> live Popen + pgid + run_id + child_pid.
+        # Entries are removed as soon as exit is confirmed so cleanup never signals
+        # an exited (or OS-reused) numeric PID or PGID.
+        self._active_workers: dict[int, dict[str, Any]] = {}
         self._stack = contextlib.ExitStack()
         self.addCleanup(self._cleanup_all)
 
@@ -1142,12 +1159,25 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
 
         def _tracking_spawn(*args: Any, **kwargs: Any) -> tuple[subprocess.Popen[str], Path]:
             process, log_path = real_spawn(*args, **kwargs)
-            self._spawned_pids.add(int(process.pid))
-            self._spawned_processes.append(process)
+            runner_pid = int(process.pid)
+            try:
+                pgid = os.getpgid(runner_pid)
+            except OSError:
+                pgid = runner_pid
+            self._active_workers[runner_pid] = {
+                "process": process,
+                "pid": runner_pid,
+                "pgid": pgid,
+                "run_id": kwargs.get("run_id"),
+                "child_pid": None,
+            }
             return process, log_path
 
         self._pr_record_stub = mock.Mock(return_value=None)
         self._gh_json_stub = mock.Mock(return_value={})
+        self._gh_bus_json_stub = mock.Mock(return_value=None)
+        self._read_pr_merge_admission_stub = mock.Mock(return_value=None)
+        self._pr_merge_admission_stub = mock.Mock(return_value=("unknown", None))
         self._stack.enter_context(
             mock.patch.dict(
                 os.environ,
@@ -1162,6 +1192,9 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         self._stack.enter_context(mock.patch.object(common, "ROOT", self.repo_root))
         self._stack.enter_context(mock.patch.object(common, "TASK_BRIEFS_DIR", self.task_briefs_dir))
         self._stack.enter_context(mock.patch.object(common, "EVIDENCE_DIR", self.evidence_dir))
+        self._stack.enter_context(
+            mock.patch.object(supervisor, "PLANNING_STATE_FILE", self.planning_state_path)
+        )
         self._stack.enter_context(
             mock.patch.object(common, "spawn_background_process", side_effect=_tracking_spawn)
         )
@@ -1218,6 +1251,17 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         self._stack.enter_context(
             mock.patch.object(ai_status_mod, "run_gh_json_command", self._gh_json_stub)
         )
+        self._stack.enter_context(
+            mock.patch.object(github_bus, "gh_json", self._gh_bus_json_stub)
+        )
+        self._stack.enter_context(
+            mock.patch.object(
+                github_bus, "read_pr_merge_admission", self._read_pr_merge_admission_stub
+            )
+        )
+        self._stack.enter_context(
+            mock.patch.object(github_bus, "pr_merge_admission", self._pr_merge_admission_stub)
+        )
 
         dispatch_engine._sync_supervisor_scope()
         ai_status_mod._MERGED_CONFIG_CACHE.clear()
@@ -1241,17 +1285,49 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             msg="Unexpected evidence file leaked into checkout .orchestrator/evidence/",
         )
 
+    def _pid_owned_by_fixture(self, pid: int, *, expected_pgid: int | None = None) -> bool:
+        if not pid or int(pid) <= 0:
+            return False
+        pid_int = int(pid)
+        try:
+            raw_cmdline = Path(f"/proc/{pid_int}/cmdline").read_bytes()
+        except OSError:
+            return False
+        if not raw_cmdline:
+            return False
+        cmdline = raw_cmdline.decode("utf-8", errors="ignore")
+        if str(self.tmp_path) not in cmdline:
+            return False
+        if expected_pgid is not None:
+            try:
+                if os.getpgid(pid_int) != int(expected_pgid):
+                    return False
+            except OSError:
+                return False
+        return True
+
+    def _cleanup_active_workers(self) -> None:
+        for runner_pid, entry in list(self._active_workers.items()):
+            process = entry["process"]
+            pgid = entry["pgid"]
+            child_pid = entry.get("child_pid")
+            if process.poll() is None:
+                if self._pid_owned_by_fixture(runner_pid, expected_pgid=pgid):
+                    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                        os.killpg(int(pgid), signal.SIGKILL)
+                with contextlib.suppress(Exception):
+                    process.wait(timeout=2.0)
+            if child_pid and self._pid_owned_by_fixture(int(child_pid), expected_pgid=pgid):
+                with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                    os.kill(int(child_pid), signal.SIGKILL)
+                self._wait_for_fixture_pid_gone(int(child_pid), timeout=2.0)
+            if process.poll() is not None and not self._pid_owned_by_fixture(runner_pid):
+                self._active_workers.pop(runner_pid, None)
+            elif child_pid is None or not self._pid_owned_by_fixture(int(child_pid)):
+                self._active_workers.pop(runner_pid, None)
+
     def _cleanup_all(self) -> None:
-        for pid in sorted(self._spawned_pids):
-            self._kill_process_group(pid)
-        for child_pid in sorted(self._spawned_child_pids):
-            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-                os.kill(int(child_pid), signal.SIGKILL)
-        for process in self._spawned_processes:
-            with contextlib.suppress(Exception):
-                process.wait(timeout=2.0)
-        for pid in sorted(self._spawned_pids | self._spawned_child_pids):
-            self._wait_for_pid_state(pid, alive=False, timeout=2.0)
+        self._cleanup_active_workers()
         self._stack.close()
         supervisor.runtime_ai_status._MERGED_CONFIG_CACHE.clear()
         supervisor.runtime_ai_status.clear_ai_status_caches()
@@ -1295,7 +1371,24 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             ),
             encoding="utf-8",
         )
-        self._git("add", "README.md", ".gitignore")
+        policy_path = self.repo_root / ".github" / "branch-protection" / "policy.json"
+        policy_path.parent.mkdir(parents=True, exist_ok=True)
+        policy_path.write_text(
+            json.dumps(
+                {
+                    "required_status_checks": [
+                        "orchestrator",
+                        "product",
+                        "product-e2e-gate",
+                        "task-review-gate",
+                    ]
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        self._git("add", "README.md", ".gitignore", ".github/branch-protection/policy.json")
         self._git("commit", "-m", "seed dev")
         self._git("remote", "add", "origin", self.origin_path)
         self._git("push", "-u", "origin", "dev")
@@ -1342,24 +1435,54 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         return cli
 
     @staticmethod
-    def _kill_process_group(pid: int | None) -> None:
-        if not pid:
-            return
-        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-            os.killpg(int(pid), signal.SIGKILL)
+    def _green_ci_rollup() -> list[dict[str, Any]]:
+        return [
+            {
+                "__typename": "CheckRun",
+                "name": name,
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+            }
+            for name in ("orchestrator", "product", "product-e2e-gate")
+        ]
 
-    @staticmethod
-    def _wait_for_pid_state(pid: int, *, alive: bool, timeout: float = 5.0) -> bool:
+    def _configure_sha_bound_pr_ci(self, pr_map: dict[str, dict[str, Any]]) -> None:
+        def _fake_gh_json(args: list[str], *, cwd: Path | None = None) -> dict[str, Any]:
+            if len(args) >= 3 and args[0] == "pr" and args[1] == "view":
+                selector = str(args[2])
+                if selector in pr_map:
+                    return copy.deepcopy(pr_map[selector])
+            return {}
+
+        self._gh_json_stub.side_effect = _fake_gh_json
+
+    def _wait_for_fixture_pid_gone(self, pid: int, *, timeout: float = 5.0) -> bool:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            # Reap direct children if any before probing aliveness.
-            if not alive:
-                with contextlib.suppress(ChildProcessError, OSError):
-                    os.waitpid(pid, os.WNOHANG)
-            if supervisor.pid_is_alive(pid) is alive:
+            if not self._pid_owned_by_fixture(pid):
                 return True
             time.sleep(0.05)
-        return supervisor.pid_is_alive(pid) is alive
+        return not self._pid_owned_by_fixture(pid)
+
+    def _terminate_tracked_worker(
+        self, runner_pid: int, child_pid: int | None = None, *, timeout: float = 5.0
+    ) -> None:
+        entry = self._active_workers.get(int(runner_pid))
+        if entry is None:
+            return
+        process = entry["process"]
+        pgid = entry["pgid"]
+        target_child = child_pid if child_pid is not None else entry.get("child_pid")
+        if process.poll() is None and self._pid_owned_by_fixture(runner_pid, expected_pgid=pgid):
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(int(pgid), signal.SIGKILL)
+        if process.poll() is None:
+            with contextlib.suppress(Exception):
+                process.wait(timeout=timeout)
+        if target_child and self._pid_owned_by_fixture(int(target_child), expected_pgid=pgid):
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.kill(int(target_child), signal.SIGKILL)
+        self._wait_for_worker_stopped(runner_pid, target_child, timeout=timeout)
 
     def _wait_for_worker_ready(self, worker: dict[str, Any], *, timeout: float = 5.0) -> int:
         """Wait until the runner reports running and the fake provider confirms readiness."""
@@ -1403,8 +1526,17 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                 and ready_data.get("pid") == child_pid
                 and supervisor.pid_is_alive(runner_pid)
                 and supervisor.pid_is_alive(child_pid)
+                and self._pid_owned_by_fixture(runner_pid)
+                and self._pid_owned_by_fixture(child_pid)
             ):
-                self._spawned_child_pids.add(child_pid)
+                entry = self._active_workers.get(runner_pid)
+                self.assertIsNotNone(
+                    entry,
+                    msg=f"Worker {run_id} (runner_pid={runner_pid}) missing from active ownership registry",
+                )
+                assert entry is not None
+                entry["run_id"] = run_id
+                entry["child_pid"] = child_pid
                 return child_pid
             last_reason = (
                 f"status={status_data.get('status')!r}, hb={hb_data.get('status')!r}, "
@@ -1413,15 +1545,28 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             time.sleep(0.05)
         self.fail(f"Worker {run_id} (pid={runner_pid}) did not become ready within {timeout}s: {last_reason}")
 
-    def _wait_for_worker_stopped(self, runner_pid: int, child_pid: int, *, timeout: float = 5.0) -> None:
+    def _wait_for_worker_stopped(
+        self, runner_pid: int, child_pid: int | None, *, timeout: float = 5.0
+    ) -> None:
+        entry = self._active_workers.get(int(runner_pid))
+        if entry is not None:
+            process = entry["process"]
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                process.wait(timeout=timeout)
+            self.assertIsNotNone(
+                process.poll(),
+                msg=f"Runner process {runner_pid} is still running after {timeout}s",
+            )
         self.assertTrue(
-            self._wait_for_pid_state(runner_pid, alive=False, timeout=timeout),
-            msg=f"Runner pid {runner_pid} is still alive after {timeout}s",
+            self._wait_for_fixture_pid_gone(int(runner_pid), timeout=timeout),
+            msg=f"Fixture-owned runner pid {runner_pid} is still alive after {timeout}s",
         )
-        self.assertTrue(
-            self._wait_for_pid_state(child_pid, alive=False, timeout=timeout),
-            msg=f"Provider child pid {child_pid} is still alive after {timeout}s",
-        )
+        if child_pid is not None:
+            self.assertTrue(
+                self._wait_for_fixture_pid_gone(int(child_pid), timeout=timeout),
+                msg=f"Fixture-owned provider child pid {child_pid} is still alive after {timeout}s",
+            )
+        self._active_workers.pop(int(runner_pid), None)
 
     def _push_new_commit_to_origin_branch(self, branch: str, filename: str, content: str) -> str:
         """Create and push a commit to ``origin/<branch>`` via a temporary detached worktree."""
@@ -1437,10 +1582,25 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         finally:
             self._git("worktree", "remove", "--force", temp_wt)
 
-    def _track_worker_pids(self, state: dict[str, Any]) -> None:
-        for worker in (state.get("workers") or {}).values():
-            if isinstance(worker, dict) and isinstance(worker.get("pid"), int):
-                self._spawned_pids.add(worker["pid"])
+    def _run_supervisor_boot_cycle(self) -> tuple[dict[str, Any], dict[str, Any], bool]:
+        """Mirror ``supervisor.run_once``: load -> stamp -> save -> reconcile (-> save)."""
+        loop_started_at = common.utc_now()
+        state = runtime_state.load_runtime_state(self.config)
+        planning_state = supervisor.load_discussion_planning_state()
+        supervisor.stamp_supervisor_runtime_state(
+            self.config,
+            state,
+            planning_state=planning_state,
+            heartbeat_at=loop_started_at,
+            lifecycle="running",
+            loop_started_at=loop_started_at,
+        )
+        runtime_state.save_runtime_state(self.config, state)
+        pre_reconcile_workers = copy.deepcopy(state.get("workers") or {})
+        reconciled = supervisor.reconcile_runtime_on_boot(self.config, state)
+        if reconciled:
+            runtime_state.save_runtime_state(self.config, state)
+        return state, pre_reconcile_workers, reconciled
 
     def _remote_heads(self) -> set[str]:
         out = self._git("ls-remote", "--heads", "origin")
@@ -1526,7 +1686,6 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         processed = worker_lifecycle.process_queue(
             self.config, state, provider_report=self.PROVIDER_REPORT
         )
-        self._track_worker_pids(state)
         return dispatched, processed
 
     def _exact_missing_branch_warning(self, task_id: str, branch: str | None = None) -> str:
@@ -1575,7 +1734,6 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         self.assertTrue(
             worker_lifecycle.process_queue(self.config, state, provider_report=self.PROVIDER_REPORT)
         )
-        self._track_worker_pids(state)
 
         lease = state["worker_worktrees"]["leases"][task_id]
         worktree_path = Path(lease["path"])
@@ -1643,19 +1801,81 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         self._assert_no_checkout_leakage()
         self.assertIsNone(supervisor.runtime_ai_status.resolve_task_sha(task_id, force_refresh=True))
 
-        # Two consecutive poll rounds while worker is live and branch is not yet pushed.
-        # Note: we intentionally do NOT assert the currently buggy warning overwrite on
-        # `next`; baseline overwrite evidence is captured separately for the parent card.
-        for _ in range(2):
-            self.run_dispatch_round(state, force_reality_due=True)
-            events = self.read_events()
-            self.assertEqual([e["event_id"] for e in events], [event_id])
-            self.assertEqual(list(state["workers"]), [run_id])
+        # Verify free capacity in the same codex_main pool (max_concurrent=3, 3 worker slots).
+        self.assertEqual(
+            len(
+                dispatch_engine.takeover_readiness(
+                    self.config, state, "codex", provider_report=self.PROVIDER_REPORT
+                ).free_slots
+            ),
+            2,
+        )
+
+        # Positive control task proves codex_main genuinely accepts and dispatches new work
+        # while leaving yet another slot free during both consecutive poll rounds.
+        ctrl_task_id = "T-CTRL-FIRST-PUSH"
+        ctrl_branch = f"task/{ctrl_task_id}"
+        self._seed_tasks(self._make_task(ctrl_task_id, status="todo", branch=ctrl_branch))
+
+        # Poll round 1: control task MUST dispatch; T-FIRST-PUSH MUST NOT redispatch.
+        self.run_dispatch_round(state, force_reality_due=True)
+        ctrl_events = [e for e in self.read_events() if e.get("task_id") == ctrl_task_id]
+        self.assertEqual(len(ctrl_events), 1)
+        self.assertEqual(ctrl_events[0]["reason"], "owned_ready_dispatch")
+        ctrl_event_id = ctrl_events[0]["event_id"]
+        ctrl_run_id = state["queue"]["events"][ctrl_event_id]["run_id"]
+        ctrl_worker = state["workers"][ctrl_run_id]
+        self.assertEqual(ctrl_worker["status"], "running")
+        ctrl_child_pid = self._wait_for_worker_ready(ctrl_worker, timeout=5.0)
+        self.assertEqual(state["worker_worktrees"]["leases"][ctrl_task_id]["branch"], ctrl_branch)
+        self.assertEqual(
+            len(
+                dispatch_engine.takeover_readiness(
+                    self.config, state, "codex", provider_report=self.PROVIDER_REPORT
+                ).free_slots
+            ),
+            1,
+        )
+
+        # Verify T-FIRST-PUSH continuity after round 1 and poll round 2 (with 1 free slot).
+        for round_idx in range(2):
+            if round_idx == 1:
+                self.assertEqual(
+                    len(
+                        dispatch_engine.takeover_readiness(
+                            self.config, state, "codex", provider_report=self.PROVIDER_REPORT
+                        ).free_slots
+                    ),
+                    1,
+                )
+                self.run_dispatch_round(state, force_reality_due=True)
+                self.assertEqual(
+                    len(
+                        dispatch_engine.takeover_readiness(
+                            self.config, state, "codex", provider_report=self.PROVIDER_REPORT
+                        ).free_slots
+                    ),
+                    1,
+                )
+            self.assertEqual(
+                [e["event_id"] for e in self.read_events() if e.get("task_id") == task_id],
+                [event_id],
+            )
+            self.assertEqual(
+                [e["event_id"] for e in self.read_events() if e.get("task_id") == ctrl_task_id],
+                [ctrl_event_id],
+            )
+            task_runs = [rid for rid, w in state["workers"].items() if w.get("task_id") == task_id]
+            self.assertEqual(task_runs, [run_id])
+            ctrl_runs = [rid for rid, w in state["workers"].items() if w.get("task_id") == ctrl_task_id]
+            self.assertEqual(ctrl_runs, [ctrl_run_id])
             worker = state["workers"][run_id]
             self.assertEqual(worker["status"], "running")
             self.assertEqual(worker["pid"], pid)
             self.assertTrue(supervisor.pid_is_alive(pid))
             self.assertTrue(supervisor.pid_is_alive(child_pid))
+            self.assertTrue(supervisor.pid_is_alive(ctrl_worker["pid"]))
+            self.assertTrue(supervisor.pid_is_alive(ctrl_child_pid))
             lease = state["worker_worktrees"]["leases"][task_id]
             self.assertEqual(lease["branch"], branch)
             self.assertEqual(Path(lease["path"]), worktree_path)
@@ -1678,11 +1898,25 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             pushed_sha,
         )
 
-        # Two more rounds after first push: no missing-branch warning remains and no redispatch.
+        # Two more rounds after first push (still 1 free codex_main slot): no missing-branch warning and no redispatch.
         for _ in range(2):
+            self.assertEqual(
+                len(
+                    dispatch_engine.takeover_readiness(
+                        self.config, state, "codex", provider_report=self.PROVIDER_REPORT
+                    ).free_slots
+                ),
+                1,
+            )
             self.run_dispatch_round(state, force_reality_due=True)
-            self.assertEqual([e["event_id"] for e in self.read_events()], [event_id])
-            self.assertEqual(list(state["workers"]), [run_id])
+            self.assertEqual(
+                [e["event_id"] for e in self.read_events() if e.get("task_id") == task_id],
+                [event_id],
+            )
+            self.assertEqual(
+                [rid for rid, w in state["workers"].items() if w.get("task_id") == task_id],
+                [run_id],
+            )
             self.assertTrue(supervisor.pid_is_alive(pid))
             self.assertTrue(supervisor.pid_is_alive(child_pid))
             self.assertNotIn("does not exist on the remote", str(self.task_record(task_id).get("next") or ""))
@@ -1692,7 +1926,12 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         self.run_ai_status("Codex", "note", task_id, post_push_note)
         self.run_dispatch_round(state, force_reality_due=True)
         self.assertEqual(self.task_record(task_id)["next"], post_push_note)
-        self.assertEqual([e["event_id"] for e in self.read_events()], [event_id])
+        self.assertEqual(
+            [e["event_id"] for e in self.read_events() if e.get("task_id") == task_id],
+            [event_id],
+        )
+        self._terminate_tracked_worker(ctrl_worker["pid"], ctrl_child_pid, timeout=5.0)
+        self._terminate_tracked_worker(pid, child_pid, timeout=5.0)
         self._assert_no_checkout_leakage()
 
     def test_spawn_registers_cleanup_immediately_even_when_post_spawn_dispatch_fails(self) -> None:
@@ -1710,13 +1949,22 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "simulated post-spawn failure"):
                 worker_lifecycle.process_queue(self.config, state, provider_report=self.PROVIDER_REPORT)
 
-        self.assertEqual(len(self._spawned_pids), 1)
-        runner_pid = next(iter(self._spawned_pids))
+        self.assertEqual(len(self._active_workers), 1)
+        runner_pid = next(iter(self._active_workers))
+        self.assertIsNone(self._active_workers[runner_pid]["process"].poll())
+        self.assertTrue(self._pid_owned_by_fixture(runner_pid))
         worker = next(iter(state["workers"].values()))
         self.assertEqual(worker["pid"], runner_pid)
         child_pid = self._wait_for_worker_ready(worker, timeout=5.0)
-        self._kill_process_group(runner_pid)
-        self._wait_for_worker_stopped(runner_pid, child_pid, timeout=5.0)
+        self.assertEqual(self._active_workers[runner_pid]["child_pid"], child_pid)
+        self._terminate_tracked_worker(runner_pid, child_pid, timeout=5.0)
+        self.assertNotIn(runner_pid, self._active_workers)
+        self.assertEqual(self._active_workers, {})
+        # Cleanup after confirmed exit must send zero signals to exited numeric PIDs/PGIDs.
+        with mock.patch.object(os, "kill") as kill_spy, mock.patch.object(os, "killpg") as killpg_spy:
+            self._cleanup_active_workers()
+        kill_spy.assert_not_called()
+        killpg_spy.assert_not_called()
         self._assert_no_checkout_leakage()
 
     def test_first_push_clears_only_exact_obsolete_warning_through_dispatch_entry(self) -> None:
@@ -1804,23 +2052,212 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
     def test_rejection_matrix_preserves_delivery_events_and_refuses_branch_and_lease_drift(self) -> None:
         head = self._git("rev-parse", "HEAD")
 
-        # Sub-scenario 1: delivered review_approved & delivered review whose remote branches
-        # vanish. Codex capacity is completely FREE (no fake slot holder): zero events proves
-        # real dispatch refusal rather than capacity masking.
-        delivered_approved_id = "T-DELIVERED"
+        # Sub-scenario 1A: delivered `review` whose remote branch vanished, with explicit
+        # SHA-bound green OPEN CI (proving suppression is branch-HEAD verification, not unknown CI).
         delivered_review_id = "T-DELIVERED-REVIEW"
-        approved_sha = self._push_new_commit_to_origin_branch(
-            f"task/{delivered_approved_id}", "delivered-approved.txt", "approved work\n"
-        )
         review_sha = self._push_new_commit_to_origin_branch(
             f"task/{delivered_review_id}", "delivered-review.txt", "review work\n"
         )
-        self._git(
-            "push",
-            "origin",
-            f":refs/heads/task/{delivered_approved_id}",
-            f":refs/heads/task/{delivered_review_id}",
+        self._git("push", "origin", f":refs/heads/task/{delivered_review_id}")
+        supervisor.runtime_ai_status.clear_ai_status_caches()
+
+        review_fields = {
+            "pr_number": 78,
+            "delivery": {"verified_head": review_sha},
+            "review_submission": {
+                "pr_number": 78,
+                "branch": f"task/{delivered_review_id}",
+                "base_branch": "dev",
+                "remote_sha": review_sha,
+                "source_head": review_sha,
+                "source_base": head,
+                "source_authors": ["Claude"],
+                "submitted_by": "Claude",
+            },
+        }
+        review_task_seed = self._make_task(
+            delivered_review_id,
+            status="review",
+            owner="Claude",
+            reviewer="Codex",
+            next="Submitted for review",
+            **copy.deepcopy(review_fields),
         )
+        self._seed_tasks(review_task_seed)
+        self._configure_sha_bound_pr_ci(
+            {
+                "78": {
+                    "state": "OPEN",
+                    "headRefOid": review_sha,
+                    "headRefName": f"task/{delivered_review_id}",
+                    "baseRefName": "dev",
+                    "statusCheckRollup": self._green_ci_rollup(),
+                }
+            }
+        )
+        self.assertEqual(
+            supervisor.runtime_ai_status.task_pr_ci_status(
+                delivered_review_id,
+                task=review_task_seed,
+                expected_head=review_sha,
+            ),
+            ("OPEN", "success"),
+        )
+        self.assertEqual(
+            supervisor.runtime_ai_status.task_pr_ci_status(
+                delivered_review_id,
+                task=review_task_seed,
+                expected_head="0" * 40,
+            ),
+            (None, "unknown"),
+        )
+        supervisor.runtime_ai_status.clear_ai_status_caches()
+
+        matrix_state = runtime_state.default_state()
+        for _ in range(2):
+            matrix_state.pop("task_reality_reconciled_at", None)
+            supervisor.dispatch_ready_tasks(
+                self.config, matrix_state, provider_report=self.PROVIDER_REPORT
+            )
+        self.assertNotIn(f"task/{delivered_review_id}", self._remote_heads())
+        self.assertEqual(self.read_events(), [])
+        self.assertTrue(
+            any(
+                e["type"] == "task_reality_unresolved" and e.get("task_id") == delivered_review_id
+                for e in self.read_logs()
+            )
+        )
+        review_suppressed_logs = [
+            e
+            for e in self.read_logs()
+            if e["type"] == "review_dispatch_suppressed" and e.get("task_id") == delivered_review_id
+        ]
+        self.assertTrue(review_suppressed_logs)
+        self.assertIn(
+            f"Cannot verify branch HEAD for task {delivered_review_id}",
+            review_suppressed_logs[0]["message"],
+        )
+        self.assertNotIn("unresolved", review_suppressed_logs[0]["message"].lower())
+        review_record = self.task_record(delivered_review_id)
+        for field, expected in {
+            "owner": "Claude",
+            "reviewer": "Codex",
+            "status": "review",
+            "branch": f"task/{delivered_review_id}",
+            **review_fields,
+        }.items():
+            self.assertEqual(review_record[field], expected)
+
+        # Sub-scenario 1B: `review_approved` WITHOUT delivery.verified_head whose remote
+        # branch vanished, with explicit SHA-bound green OPEN CI.
+        approved_no_vh_id = "T-APPROVED-BRANCH-GONE"
+        approved_no_vh_sha = self._push_new_commit_to_origin_branch(
+            f"task/{approved_no_vh_id}", "approved-no-vh.txt", "approved work without vh\n"
+        )
+        self._git("push", "origin", f":refs/heads/task/{approved_no_vh_id}")
+        supervisor.runtime_ai_status.clear_ai_status_caches()
+
+        approved_no_vh_fields = {
+            "pr_number": 79,
+            "review_submission": {
+                "pr_number": 79,
+                "branch": f"task/{approved_no_vh_id}",
+                "base_branch": "dev",
+                "remote_sha": approved_no_vh_sha,
+                "source_head": approved_no_vh_sha,
+                "source_base": head,
+                "source_authors": ["Codex"],
+                "submitted_by": "Codex",
+            },
+            "approved_head": approved_no_vh_sha,
+            "review_gate_sha": approved_no_vh_sha,
+            "merge_route": {"head": approved_no_vh_sha, "route": "queued"},
+        }
+        approved_no_vh_seed = self._make_task(
+            approved_no_vh_id,
+            status="review_approved",
+            owner="Codex",
+            reviewer="Claude",
+            next="Approved awaiting merge",
+            **copy.deepcopy(approved_no_vh_fields),
+        )
+        self.write_board({**self.read_board(), "tasks": [approved_no_vh_seed]})
+        self._configure_sha_bound_pr_ci(
+            {
+                "79": {
+                    "state": "OPEN",
+                    "headRefOid": approved_no_vh_sha,
+                    "headRefName": f"task/{approved_no_vh_id}",
+                    "baseRefName": "dev",
+                    "statusCheckRollup": self._green_ci_rollup(),
+                }
+            }
+        )
+        self._read_pr_merge_admission_stub.return_value = {
+            "number": 79,
+            "state": "OPEN",
+            "headRefOid": approved_no_vh_sha,
+            "headRefName": f"task/{approved_no_vh_id}",
+            "baseRefName": "dev",
+        }
+        self._pr_merge_admission_stub.return_value = ("queued", None)
+        self.assertEqual(
+            supervisor.runtime_ai_status.task_pr_ci_status(
+                approved_no_vh_id,
+                task=approved_no_vh_seed,
+                expected_head=approved_no_vh_sha,
+            ),
+            ("OPEN", "success"),
+        )
+        supervisor.runtime_ai_status.clear_ai_status_caches()
+
+        approved_no_vh_state = runtime_state.default_state()
+        for _ in range(2):
+            approved_no_vh_state.pop("task_reality_reconciled_at", None)
+            supervisor.dispatch_ready_tasks(
+                self.config, approved_no_vh_state, provider_report=self.PROVIDER_REPORT
+            )
+        self.assertNotIn(f"task/{approved_no_vh_id}", self._remote_heads())
+        self.assertEqual(self.read_events(), [])
+        self.assertTrue(
+            any(
+                e["type"] == "task_reality_unresolved" and e.get("task_id") == approved_no_vh_id
+                for e in self.read_logs()
+            )
+        )
+        approved_unresolved_logs = [
+            e
+            for e in self.read_logs()
+            if e["type"] == "approved_head_unresolved" and e.get("task_id") == approved_no_vh_id
+        ]
+        self.assertTrue(approved_unresolved_logs)
+        self.assertIn(
+            f"Cannot verify branch HEAD for task {approved_no_vh_id}",
+            approved_unresolved_logs[0]["message"],
+        )
+        self.assertFalse(
+            any(
+                e["type"] == "ci_status_unresolved" and e.get("task_id") == approved_no_vh_id
+                for e in self.read_logs()
+            )
+        )
+        approved_no_vh_record = self.task_record(approved_no_vh_id)
+        for field, expected in {
+            "owner": "Codex",
+            "reviewer": "Claude",
+            "status": "review_approved",
+            "branch": f"task/{approved_no_vh_id}",
+            **approved_no_vh_fields,
+        }.items():
+            self.assertEqual(approved_no_vh_record[field], expected)
+
+        # Sub-scenario 1C: `review_approved` WITH delivery.verified_head == approved_head,
+        # tested under BOTH explicit CI controls (mismatched-SHA unresolved vs SHA-bound green OPEN).
+        delivered_approved_id = "T-DELIVERED"
+        approved_sha = self._push_new_commit_to_origin_branch(
+            f"task/{delivered_approved_id}", "delivered-approved.txt", "approved work\n"
+        )
+        self._git("push", "origin", f":refs/heads/task/{delivered_approved_id}")
         supervisor.runtime_ai_status.clear_ai_status_caches()
 
         delivered_fields = {
@@ -1840,78 +2277,123 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             "review_gate_sha": approved_sha,
             "merge_route": {"head": approved_sha, "route": "queued"},
         }
-        review_fields = {
-            "pr_number": 78,
-            "delivery": {"verified_head": review_sha},
-            "review_submission": {
-                "pr_number": 78,
-                "branch": f"task/{delivered_review_id}",
-                "base_branch": "dev",
-                "remote_sha": review_sha,
-                "source_head": review_sha,
-                "source_base": head,
-                "source_authors": ["Claude"],
-                "submitted_by": "Claude",
-            },
-        }
-        self._seed_tasks(
-            self._make_task(
-                delivered_approved_id,
-                status="review_approved",
-                owner="Codex",
-                reviewer="Claude",
-                next="Approved awaiting merge",
-                **copy.deepcopy(delivered_fields),
-            ),
-            self._make_task(
-                delivered_review_id,
-                status="review",
-                owner="Claude",
-                reviewer="Codex",
-                next="Submitted for review",
-                **copy.deepcopy(review_fields),
-            ),
+        approved_seed = self._make_task(
+            delivered_approved_id,
+            status="review_approved",
+            owner="Codex",
+            reviewer="Claude",
+            next="Approved awaiting merge",
+            **copy.deepcopy(delivered_fields),
         )
-        matrix_state = runtime_state.default_state()
-        matrix_state.pop("task_reality_reconciled_at", None)
+        self.write_board({**self.read_board(), "tasks": [approved_seed]})
+
+        # Control (i): mismatched SHA yields unknown CI -> ci_status_unresolved alongside reality warning.
+        self._configure_sha_bound_pr_ci(
+            {
+                "77": {
+                    "state": "OPEN",
+                    "headRefOid": "1" * 40,
+                    "headRefName": f"task/{delivered_approved_id}",
+                    "baseRefName": "dev",
+                    "statusCheckRollup": self._green_ci_rollup(),
+                }
+            }
+        )
+        self.assertEqual(
+            supervisor.runtime_ai_status.task_pr_ci_status(
+                delivered_approved_id,
+                task=approved_seed,
+                expected_head=approved_sha,
+            ),
+            (None, "unknown"),
+        )
+        supervisor.runtime_ai_status.clear_ai_status_caches()
+        approved_state = runtime_state.default_state()
+        approved_state.pop("task_reality_reconciled_at", None)
         supervisor.dispatch_ready_tasks(
-            self.config, matrix_state, provider_report=self.PROVIDER_REPORT
+            self.config, approved_state, provider_report=self.PROVIDER_REPORT
         )
         self.assertEqual(self.read_events(), [])
-        unresolved_ids = [
-            e["task_id"] for e in self.read_logs() if e["type"] == "task_reality_unresolved"
-        ]
-        self.assertEqual(sorted(unresolved_ids), [delivered_approved_id, delivered_review_id])
-        # With delivery.verified_head == approved_head, resolve_task_checkout_sha
-        # resolves the post-merge candidate and the finalize gate halts at CI.
+        self.assertTrue(
+            any(
+                e["type"] == "task_reality_unresolved" and e.get("task_id") == delivered_approved_id
+                for e in self.read_logs()
+            )
+        )
         self.assertTrue(
             any(
                 e["type"] == "ci_status_unresolved" and e.get("task_id") == delivered_approved_id
                 for e in self.read_logs()
             )
         )
-        self.assertTrue(
+
+        # Control (ii): exact SHA-bound green OPEN CI -> NO new ci_status_unresolved,
+        # reality warning STILL fires for vanished remote branch, identity & delivery preserved.
+        self._configure_sha_bound_pr_ci(
+            {
+                "77": {
+                    "state": "OPEN",
+                    "headRefOid": approved_sha,
+                    "headRefName": f"task/{delivered_approved_id}",
+                    "baseRefName": "dev",
+                    "statusCheckRollup": self._green_ci_rollup(),
+                }
+            }
+        )
+        self._read_pr_merge_admission_stub.return_value = {
+            "number": 77,
+            "state": "OPEN",
+            "headRefOid": approved_sha,
+            "headRefName": f"task/{delivered_approved_id}",
+            "baseRefName": "dev",
+        }
+        self._pr_merge_admission_stub.return_value = ("queued", None)
+        supervisor.runtime_ai_status.clear_ai_status_caches()
+        self.assertEqual(
+            supervisor.runtime_ai_status.task_pr_ci_status(
+                delivered_approved_id,
+                task=approved_seed,
+                expected_head=approved_sha,
+            ),
+            ("OPEN", "success"),
+        )
+        supervisor.runtime_ai_status.clear_ai_status_caches()
+        log_count_before_green = len(self.read_logs())
+        for _ in range(2):
+            approved_state.pop("task_reality_reconciled_at", None)
+            supervisor.dispatch_ready_tasks(
+                self.config, approved_state, provider_report=self.PROVIDER_REPORT
+            )
+        logs_after_green = self.read_logs()[log_count_before_green:]
+        self.assertFalse(
             any(
-                e["type"] == "review_dispatch_suppressed" and e.get("task_id") == delivered_review_id
-                for e in self.read_logs()
+                e["type"] == "ci_status_unresolved" and e.get("task_id") == delivered_approved_id
+                for e in logs_after_green
             )
         )
-
-        # Round 2 with free Codex capacity still refuses dispatch and preserves all delivery fields.
-        matrix_state.pop("task_reality_reconciled_at", None)
-        supervisor.dispatch_ready_tasks(
-            self.config, matrix_state, provider_report=self.PROVIDER_REPORT
+        self.assertTrue(
+            any(
+                e["type"] == "task_reality_unresolved" and e.get("task_id") == delivered_approved_id
+                for e in logs_after_green
+            )
         )
-
         self.assertNotIn(f"task/{delivered_approved_id}", self._remote_heads())
-        self.assertNotIn(f"task/{delivered_review_id}", self._remote_heads())
         self.assertEqual(self.read_events(), [])
         approved_record = self.task_record(delivered_approved_id)
-        for field, expected in delivered_fields.items():
+        for field, expected in {
+            "owner": "Codex",
+            "reviewer": "Claude",
+            "status": "review_approved",
+            "branch": f"task/{delivered_approved_id}",
+            **delivered_fields,
+        }.items():
             self.assertEqual(approved_record[field], expected)
-        review_record = self.task_record(delivered_review_id)
-        for field, expected in review_fields.items():
-            self.assertEqual(review_record[field], expected)
+
+        # Reset GH stubs before remaining non-PR scenarios.
+        self._gh_json_stub.side_effect = None
+        self._gh_json_stub.return_value = {}
+        self._read_pr_merge_admission_stub.return_value = None
+        self._pr_merge_admission_stub.return_value = ("unknown", None)
 
         # Sub-scenario 2: unverified in_progress & delivered in_progress branch disappearance
         # plus no auto-clear on re-push, with free Codex capacity (no fake holder).
@@ -2081,21 +2563,79 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(self.task_record(ident_id)["delivery"], {"verified_head": sha_a})
 
-        # Sub-scenario 3C: real worktree branch mismatch refused by process_queue lease gate.
+        # Sub-scenario 3C: active live worker — break ONE credential at a time while
+        # the worker stays alive (event mismatch, branch mismatch, expired lease).
+        self.write_board({**self.read_board(), "tasks": []})
+        evt_drift_ctx = self.launch_first_dispatch_before_first_push(
+            "T-ACTIVE-EVENT-DRIFT",
+            progress_note=None,
+        )
+        evt_drift_state = evt_drift_ctx["state"]
+        evt_drift_id = evt_drift_ctx["task_id"]
+        evt_drift_run_id = evt_drift_ctx["run_id"]
+        evt_drift_event_id = evt_drift_ctx["event_id"]
+        evt_drift_state["worker_worktrees"]["leases"][evt_drift_id]["last_queue_event_id"] = "evt-mismatched"
+        evt_drift_state["workers"][evt_drift_run_id]["queue_event_id"] = "evt-mismatched"
+        evt_drift_state.pop("task_reality_reconciled_at", None)
+        supervisor.dispatch_ready_tasks(
+            self.config, evt_drift_state, provider_report=self.PROVIDER_REPORT
+        )
+        self.assertEqual(evt_drift_state["workers"][evt_drift_run_id]["status"], "running")
+        self.assertTrue(supervisor.pid_is_alive(evt_drift_ctx["pid"]))
+        self.assertTrue(supervisor.pid_is_alive(evt_drift_ctx["child_pid"]))
+        self.assertEqual(
+            self.task_record(evt_drift_id)["next"],
+            self._exact_missing_branch_warning(evt_drift_id),
+        )
+        self.assertTrue(
+            any(
+                e["type"] == "task_reality_unresolved" and e.get("task_id") == evt_drift_id
+                for e in self.read_logs()
+            )
+        )
+        self.assertEqual(
+            [e["event_id"] for e in self.read_events() if e.get("task_id") == evt_drift_id],
+            [evt_drift_event_id],
+        )
+        self.assertNotIn(f"task/{evt_drift_id}", self._remote_heads())
+        self.assertEqual(self.task_record(evt_drift_id)["branch"], f"task/{evt_drift_id}")
+        self.assertEqual(self.task_record(evt_drift_id)["status"], "in_progress")
+        self.assertFalse(task_reality.task_has_delivery_evidence(self.task_record(evt_drift_id)))
+        self._terminate_tracked_worker(evt_drift_ctx["pid"], evt_drift_ctx["child_pid"], timeout=5.0)
+
+        # Active worker — branch credential mismatch while worker stays live, then verify
+        # post-stop takeover refusal (`wrong_branch`) in process_queue.
         self.write_board({**self.read_board(), "tasks": []})
         mismatch_ctx = self.launch_first_dispatch_before_first_push(
             "T-MISMATCH",
             progress_note=None,
         )
         mismatch_state = mismatch_ctx["state"]
-        self._kill_process_group(mismatch_ctx["pid"])
-        self._wait_for_worker_stopped(mismatch_ctx["pid"], mismatch_ctx["child_pid"], timeout=5.0)
+        self._git("checkout", "-B", "wrong-branch", cwd=mismatch_ctx["worktree_path"])
+        mismatch_state.pop("task_reality_reconciled_at", None)
+        supervisor.dispatch_ready_tasks(
+            self.config, mismatch_state, provider_report=self.PROVIDER_REPORT
+        )
+        self.assertEqual(mismatch_state["workers"][mismatch_ctx["run_id"]]["status"], "running")
+        self.assertTrue(supervisor.pid_is_alive(mismatch_ctx["pid"]))
+        self.assertTrue(supervisor.pid_is_alive(mismatch_ctx["child_pid"]))
+        self.assertEqual(
+            self.task_record("T-MISMATCH")["next"],
+            self._exact_missing_branch_warning("T-MISMATCH"),
+        )
+        self.assertNotIn("task/T-MISMATCH", self._remote_heads())
+        self.assertNotIn("wrong-branch", self._remote_heads())
+        self.assertEqual(
+            [e["event_id"] for e in self.read_events() if e.get("task_id") == "T-MISMATCH"],
+            [mismatch_ctx["event_id"]],
+        )
+        self.assertEqual(self.task_record("T-MISMATCH")["branch"], "task/T-MISMATCH")
+
+        self._terminate_tracked_worker(mismatch_ctx["pid"], mismatch_ctx["child_pid"], timeout=5.0)
         self.assertTrue(supervisor.reconcile_runtime_on_boot(self.config, mismatch_state))
         first_mismatch_evt = mismatch_ctx["event_id"]
         self.assertEqual(mismatch_state["queue"]["events"][first_mismatch_evt]["status"], "failed")
 
-        # Mutate the worktree checkout to a mismatched branch while board keeps task/T-MISMATCH.
-        self._git("checkout", "-B", "wrong-branch", cwd=mismatch_ctx["worktree_path"])
         self.run_dispatch_round(mismatch_state, force_reality_due=True)
         mismatch_events = [e for e in self.read_events() if e.get("task_id") == "T-MISMATCH"]
         self.assertEqual(len(mismatch_events), 2)
@@ -2105,7 +2645,10 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         self.assertEqual(second_record["status"], "failed")
         self.assertIn("wrong_branch", second_record["error"])
         self.assertEqual(self.task_record("T-MISMATCH")["branch"], "task/T-MISMATCH")
-        self.assertEqual(list(mismatch_state["workers"]), [mismatch_ctx["run_id"]])
+        self.assertEqual(
+            [rid for rid, w in mismatch_state["workers"].items() if w.get("task_id") == "T-MISMATCH"],
+            [mismatch_ctx["run_id"]],
+        )
         self.assertTrue(
             any(
                 e["type"] == "dispatch_preflight_blocked" and e.get("task_id") == "T-MISMATCH"
@@ -2113,9 +2656,65 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             )
         )
 
-        # Sub-scenario 4: expired worker lease terminated by boot reconciliation,
-        # original failed event preserved, and reality reconcile reports unresolved
-        # with FREE Codex capacity (no fake slot holder).
+        # Sub-scenario 3D: active execution that ACTUALLY pushed to origin, then remote
+        # branch vanished, WITH NO delivery evidence.
+        self.write_board({**self.read_board(), "tasks": []})
+        pv_ctx = self.launch_first_dispatch_before_first_push(
+            "T-PUSHED-VANISHED-LIVE",
+            progress_note=None,
+        )
+        pv_state = pv_ctx["state"]
+        pv_id = pv_ctx["task_id"]
+        pv_branch = pv_ctx["branch"]
+        pv_wt: Path = pv_ctx["worktree_path"]
+        pv_run_id = pv_ctx["run_id"]
+        pv_event_id = pv_ctx["event_id"]
+        self.assertFalse(task_reality.task_has_delivery_evidence(self.task_record(pv_id)))
+        (pv_wt / "pushed.txt").write_text("real push before vanish\n", encoding="utf-8")
+        self._git("add", "pushed.txt", cwd=pv_wt)
+        self._git("commit", "-m", f"{pv_id}: real push", cwd=pv_wt)
+        pv_sha = self._git("rev-parse", "HEAD", cwd=pv_wt)
+        self._git("push", "-u", "origin", f"HEAD:refs/heads/{pv_branch}", cwd=pv_wt)
+        supervisor.runtime_ai_status.clear_ai_status_caches()
+        self.assertEqual(
+            supervisor.runtime_ai_status.resolve_task_sha(pv_id, force_refresh=True),
+            pv_sha,
+        )
+        self.run_dispatch_round(pv_state, force_reality_due=True)
+        self.run_ai_status("Codex", "note", pv_id, "Progress after real push")
+        # Delete the remote branch while the worker stays live and has zero delivery evidence.
+        self._git("push", "origin", f":refs/heads/{pv_branch}")
+        supervisor.runtime_ai_status.clear_ai_status_caches()
+        self.assertNotIn(pv_branch, self._remote_heads())
+        self.assertFalse(task_reality.task_has_delivery_evidence(self.task_record(pv_id)))
+        pv_state.pop("task_reality_reconciled_at", None)
+        supervisor.dispatch_ready_tasks(
+            self.config, pv_state, provider_report=self.PROVIDER_REPORT
+        )
+        self.assertEqual(pv_state["workers"][pv_run_id]["status"], "running")
+        self.assertTrue(supervisor.pid_is_alive(pv_ctx["pid"]))
+        self.assertTrue(supervisor.pid_is_alive(pv_ctx["child_pid"]))
+        self.assertEqual(
+            self.task_record(pv_id)["next"],
+            self._exact_missing_branch_warning(pv_id),
+        )
+        self.assertTrue(
+            any(
+                e["type"] == "task_reality_unresolved" and e.get("task_id") == pv_id
+                for e in self.read_logs()
+            )
+        )
+        self.assertNotIn(pv_branch, self._remote_heads())
+        self.assertFalse(task_reality.task_has_delivery_evidence(self.task_record(pv_id)))
+        self.assertEqual(
+            [e["event_id"] for e in self.read_events() if e.get("task_id") == pv_id],
+            [pv_event_id],
+        )
+        self._terminate_tracked_worker(pv_ctx["pid"], pv_ctx["child_pid"], timeout=5.0)
+
+        # Sub-scenario 4: active worker with expired lease — first verify reality
+        # reports unresolved while worker is STILL LIVE, then boot reconciliation
+        # terminates the expired worker and preserves the original failed event.
         self.write_board({**self.read_board(), "tasks": []})
         expired_ctx = self.launch_first_dispatch_before_first_push(
             "T-EXPIRED-LEASE",
@@ -2135,6 +2734,26 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             expired_worker["metadata"]["heartbeat_path"] = None
             expired_worker["metadata"]["runner_status_path"] = None
 
+        expired_state.pop("task_reality_reconciled_at", None)
+        supervisor.dispatch_ready_tasks(
+            self.config, expired_state, provider_report=self.PROVIDER_REPORT
+        )
+        self.assertEqual(expired_state["workers"][expired_run_id]["status"], "running")
+        self.assertTrue(supervisor.pid_is_alive(expired_pid))
+        self.assertTrue(supervisor.pid_is_alive(expired_child_pid))
+        self.assertEqual(
+            self.task_record("T-EXPIRED-LEASE")["next"],
+            self._exact_missing_branch_warning("T-EXPIRED-LEASE"),
+        )
+        self.assertTrue(
+            any(
+                e["type"] == "task_reality_unresolved" and e.get("task_id") == "T-EXPIRED-LEASE"
+                for e in self.read_logs()
+            )
+        )
+        self.assertNotIn("task/T-EXPIRED-LEASE", self._remote_heads())
+        self.assertFalse(task_reality.task_has_delivery_evidence(self.task_record("T-EXPIRED-LEASE")))
+
         self.assertTrue(supervisor.reconcile_runtime_on_boot(self.config, expired_state))
         self._wait_for_worker_stopped(expired_pid, expired_child_pid, timeout=5.0)
         self.assertEqual(expired_state["workers"][expired_run_id]["status"], "failed")
@@ -2148,12 +2767,6 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         self.assertEqual(
             self.task_record("T-EXPIRED-LEASE")["next"],
             self._exact_missing_branch_warning("T-EXPIRED-LEASE"),
-        )
-        self.assertTrue(
-            any(
-                e["type"] == "task_reality_unresolved" and e.get("task_id") == "T-EXPIRED-LEASE"
-                for e in self.read_logs()
-            )
         )
         self.assertEqual(expired_state["queue"]["events"][expired_event_id]["status"], "failed")
         expired_events = [e for e in self.read_events() if e.get("task_id") == "T-EXPIRED-LEASE"]
@@ -2179,18 +2792,14 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         runtime_state.save_runtime_state(self.config, initial_state)
         self.assertTrue(self.state_path.is_file())
         self.assertNotIn(branch, self._remote_heads())
-        self._kill_process_group(first_pid)
-        self._wait_for_worker_stopped(first_pid, first_child_pid, timeout=5.0)
+        self._terminate_tracked_worker(first_pid, first_child_pid, timeout=5.0)
+        self.assertNotIn(first_pid, self._active_workers)
 
-        # Boot #1 loads fresh state from disk (matching supervisor.run_once), settles the
-        # dead worker, marks the original queue event failed, and persists back to disk.
-        boot1_state = runtime_state.load_runtime_state(self.config)
-        self.assertEqual(boot1_state["workers"][first_run_id]["status"], "running")
-        self.assertEqual(boot1_state["queue"]["events"][first_event_id]["status"], "started")
+        # Boot #1 follows supervisor.run_once order: load -> stamp -> save -> reconcile (-> save).
+        boot1_state, boot1_pre_workers, boot1_reconciled = self._run_supervisor_boot_cycle()
+        self.assertEqual(boot1_pre_workers[first_run_id]["status"], "running")
+        self.assertTrue(boot1_reconciled)
         self.assertIn(task_id, boot1_state["worker_worktrees"]["leases"])
-
-        self.assertTrue(supervisor.reconcile_runtime_on_boot(self.config, boot1_state))
-        runtime_state.save_runtime_state(self.config, boot1_state)
 
         first_worker_after_boot1 = copy.deepcopy(boot1_state["workers"][first_run_id])
         first_event_after_boot1 = copy.deepcopy(boot1_state["queue"]["events"][first_event_id])
@@ -2209,18 +2818,24 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         self.assertEqual(raw_after_boot1["queue"]["events"][first_event_id]["status"], "failed")
         self.assertEqual(raw_after_boot1["worker_worktrees"]["leases"][task_id], lease_after_boot1)
 
-        # Boot #2 loads fresh state from disk into a brand-new dict:
-        # `load_runtime_state` prunes settled terminal workers in memory, while
-        # preserving the settled queue event and worktree lease. Reconciling is
-        # a no-op and `save_runtime_state` merges with disk so the failed worker
-        # record remains durable in state.json with no duplicate failure log.
-        boot2_state = runtime_state.load_runtime_state(self.config)
-        self.assertNotIn(first_run_id, boot2_state["workers"])
-        self.assertEqual(boot2_state["queue"]["events"][first_event_id], first_event_after_boot1)
-        self.assertEqual(boot2_state["worker_worktrees"]["leases"][task_id], lease_after_boot1)
-
-        self.assertFalse(supervisor.reconcile_runtime_on_boot(self.config, boot2_state))
-        runtime_state.save_runtime_state(self.config, boot2_state)
+        # Boot #2 also follows supervisor.run_once order: load -> stamp -> save -> reconcile (-> save).
+        # `save_runtime_state` merges the disk failed worker back into memory BEFORE
+        # `reconcile_runtime_on_boot`, so supervisor.py's failed-worker continuation branch
+        # (`boot_handoff_recovery`) genuinely runs with zero duplicate failure logs.
+        boot2_log_start = len(self.read_logs())
+        boot2_state, boot2_pre_workers, _boot2_reconciled = self._run_supervisor_boot_cycle()
+        self.assertIn(first_run_id, boot2_pre_workers)
+        self.assertEqual(boot2_pre_workers[first_run_id]["status"], "failed")
+        boot2_new_logs = self.read_logs()[boot2_log_start:]
+        self.assertTrue(
+            any(
+                e.get("trigger") == "boot_handoff_recovery"
+                and e.get("worker_run_id") == first_run_id
+                and e.get("task_id") == task_id
+                for e in boot2_new_logs
+            ),
+            msg=f"Boot #2 did not execute failed-worker continuation branch; new logs={boot2_new_logs!r}",
+        )
         self.assertEqual(boot2_state["workers"][first_run_id], first_worker_after_boot1)
         self.assertEqual(boot2_state["queue"]["events"][first_event_id], first_event_after_boot1)
         self.assertEqual(boot2_state["worker_worktrees"]["leases"][task_id], lease_after_boot1)
@@ -2239,7 +2854,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         # same worktree/branch, waits for runner & child ready, and persists state.
         round1_state = runtime_state.load_runtime_state(self.config)
         self.run_dispatch_round(round1_state, force_reality_due=True)
-        events_after_r1 = self.read_events()
+        events_after_r1 = [e for e in self.read_events() if e.get("task_id") == task_id]
         self.assertEqual(len(events_after_r1), 2)
         self.assertEqual(events_after_r1[0]["event_id"], first_event_id)
         second_event_id = events_after_r1[1]["event_id"]
@@ -2248,8 +2863,6 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
 
         second_run_id = round1_state["queue"]["events"][second_event_id]["run_id"]
         self.assertNotEqual(second_run_id, first_run_id)
-        # start_worker_for_request calls save_runtime_state internally, merging the
-        # persisted first_run_id record from disk into round1_state.
         self.assertEqual(sorted(round1_state["workers"]), sorted([first_run_id, second_run_id]))
         self.assertEqual(round1_state["queue"]["events"][second_event_id]["status"], "started")
         second_worker = round1_state["workers"][second_run_id]
@@ -2258,7 +2871,14 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         second_child_pid = self._wait_for_worker_ready(second_worker, timeout=5.0)
         runtime_state.save_runtime_state(self.config, round1_state)
 
-        # After save_runtime_state merges with disk, both old failed and new running workers exist.
+        self.assertEqual(
+            len(
+                dispatch_engine.takeover_readiness(
+                    self.config, round1_state, "codex", provider_report=self.PROVIDER_REPORT
+                ).free_slots
+            ),
+            2,
+        )
         self.assertEqual(sorted(round1_state["workers"]), sorted([first_run_id, second_run_id]))
         self.assertEqual(round1_state["workers"][first_run_id], first_worker_after_boot1)
         self.assertEqual(round1_state["queue"]["events"][first_event_id], first_event_after_boot1)
@@ -2273,18 +2893,40 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         self.assertEqual(raw_after_r1["workers"][second_run_id]["status"], "running")
         self.assertEqual(raw_after_r1["worker_worktrees"]["leases"][task_id]["last_queue_event_id"], second_event_id)
 
-        # Post-boot Round #2 loads fresh from disk (active run loaded, settled terminal
-        # run pruned in memory) and must NOT create a third event or worker.
+        # Post-boot Round #2 loads fresh from disk with a positive control task proving
+        # codex_main still dispatches new work while T-INT stays at exactly one takeover.
+        ctrl_int_id = "T-CTRL-INT"
+        self._seed_tasks(self._make_task(ctrl_int_id, status="todo", branch=f"task/{ctrl_int_id}"))
         round2_state = runtime_state.load_runtime_state(self.config)
         self.assertEqual(list(round2_state["workers"]), [second_run_id])
         self.assertEqual(round2_state["queue"]["events"][first_event_id], first_event_after_boot1)
         self.run_dispatch_round(round2_state, force_reality_due=True)
         runtime_state.save_runtime_state(self.config, round2_state)
+
+        ctrl_events = [e for e in self.read_events() if e.get("task_id") == ctrl_int_id]
+        self.assertEqual(len(ctrl_events), 1)
+        self.assertEqual(ctrl_events[0]["reason"], "owned_ready_dispatch")
+        ctrl_event_id = ctrl_events[0]["event_id"]
+        ctrl_run_id = round2_state["queue"]["events"][ctrl_event_id]["run_id"]
+        ctrl_worker = round2_state["workers"][ctrl_run_id]
+        self.assertEqual(ctrl_worker["status"], "running")
+        ctrl_child_pid = self._wait_for_worker_ready(ctrl_worker, timeout=5.0)
         self.assertEqual(
-            [e["event_id"] for e in self.read_events()],
+            len(
+                dispatch_engine.takeover_readiness(
+                    self.config, round2_state, "codex", provider_report=self.PROVIDER_REPORT
+                ).free_slots
+            ),
+            1,
+        )
+        self.assertEqual(
+            [e["event_id"] for e in self.read_events() if e.get("task_id") == task_id],
             [first_event_id, second_event_id],
         )
-        self.assertEqual(sorted(round2_state["workers"]), sorted([first_run_id, second_run_id]))
+        self.assertEqual(
+            sorted(rid for rid, w in round2_state["workers"].items() if w.get("task_id") == task_id),
+            sorted([first_run_id, second_run_id]),
+        )
         self.assertEqual(round2_state["workers"][first_run_id], first_worker_after_boot1)
         self.assertEqual(round2_state["queue"]["events"][first_event_id], first_event_after_boot1)
         self.assertEqual(round2_state["queue"]["events"][second_event_id]["status"], "started")
@@ -2293,8 +2935,40 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             round2_state["worker_worktrees"]["leases"][task_id]["last_queue_event_id"],
             second_event_id,
         )
+
+        # Post-boot Round #3 (second consecutive poll round after takeover, 1 free slot left)
+        # still creates zero extra events or workers for either T-INT or T-CTRL-INT.
+        round3_state = runtime_state.load_runtime_state(self.config)
+        self.assertEqual(
+            len(
+                dispatch_engine.takeover_readiness(
+                    self.config, round3_state, "codex", provider_report=self.PROVIDER_REPORT
+                ).free_slots
+            ),
+            1,
+        )
+        self.run_dispatch_round(round3_state, force_reality_due=True)
+        runtime_state.save_runtime_state(self.config, round3_state)
+        self.assertEqual(
+            [e["event_id"] for e in self.read_events() if e.get("task_id") == task_id],
+            [first_event_id, second_event_id],
+        )
+        self.assertEqual(
+            [e["event_id"] for e in self.read_events() if e.get("task_id") == ctrl_int_id],
+            [ctrl_event_id],
+        )
+        self.assertEqual(
+            sorted(rid for rid, w in round3_state["workers"].items() if w.get("task_id") == task_id),
+            sorted([first_run_id, second_run_id]),
+        )
+        self.assertEqual(round3_state["workers"][second_run_id]["status"], "running")
+        self.assertEqual(round3_state["workers"][ctrl_run_id]["status"], "running")
         self.assertTrue(supervisor.pid_is_alive(second_worker["pid"]))
         self.assertTrue(supervisor.pid_is_alive(second_child_pid))
+        self.assertTrue(supervisor.pid_is_alive(ctrl_worker["pid"]))
+        self.assertTrue(supervisor.pid_is_alive(ctrl_child_pid))
+        self._terminate_tracked_worker(ctrl_worker["pid"], ctrl_child_pid, timeout=5.0)
+        self._terminate_tracked_worker(second_worker["pid"], second_child_pid, timeout=5.0)
         self._assert_no_checkout_leakage()
 
 
