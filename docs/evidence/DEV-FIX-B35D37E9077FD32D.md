@@ -596,3 +596,70 @@ DB reset. Final JSON/diff checks passed. No other worker/service was modified.
   2. Matching baseline comparison on the same clean verification window.
   3. Independent review (`Antigravity4`), same-head CI, PR merge, and downstream
      `DEV-FIX-616B9C8B365363B0` synchronized E2E rerun remain open.
+
+## Per-file serial broad PG verification (seventh dispatch / helper lease `Antigravity3`)
+
+- Helper agent `Antigravity3` continued from `0f83792e546f26c79325abc6dfa4b362294884b4`
+  (product code unchanged at `89985cd326572f20bcc89f9ba65df70ccb1e02d0`) on
+  owned isolated PostGIS `odp-parser-b35d37-v7-pg` (`postgis/postgis:16-3.5`,
+  image `sha256:94146ac37bc61e2322f88016056c5920729cb8c64c8542ed590af8fc2abdac07`,
+  loopback `127.0.0.1:33335`, PostgreSQL 16.9, `fsync=on`,
+  `synchronous_commit=on`, `shared_buffers=128MB`). Scratch receipts live in
+  `/home/lupin/odayplus/.orchestrator/worker-runtime/scratch/antigravity-20261228T030343Z-e54ee654`.
+  Structured metrics live under `seventh_dispatch` in
+  [DEV-FIX-B35D37E9077FD32D-controlled-followup.json](DEV-FIX-B35D37E9077FD32D-controlled-followup.json).
+- Ran `run_per_file_broad.py` serially (1 file per subprocess, `-v --tb=short`,
+  hard cutoff `2026-12-28T03:27:00Z` ahead of the `03:33:43Z` lease expiry):
+
+| File | Expected | Status | Exit | Elapsed | P / F / E / S | Load (before → after) | JUnit SHA-256 |
+| --- | ---: | --- | ---: | ---: | --- | --- | --- |
+| `command_closure` | 51 | completed | 1 | 344.9s | 50 / 1 / 0 / 0 | 10.4,5.48,5.33 → 6.54,6.89,6.12 | `1240ea715cd8a1e143bce4f4962768a7feb53881f0834751726c7dff9c857b04` |
+| `assisted_entry_execution` | 42 | completed | 0 | 341.0s | 42 / 0 / 0 / 0 | 6.54,6.89,6.12 → 4.19,5.14,5.58 | `af2a6f61c4e0000dc09ef1ceaf113e42dbd042e6be9aac390b9fd12548abb40f` |
+| `assisted_entry_requests` | 127 | timed out (cutoff) | null | 495.3s | no JUnit | 4.19,5.14,5.58 → 5.23,6.06,6.05 | none |
+| Remaining 10 files | 313 | skipped (cutoff) | — | — | — | — | — |
+
+- **`seventh_dispatch` JUnit totals:** 2/13 files completed (93 tests: **92 passed,
+  1 failed, 0 errors, 0 skipped**), 1 timed out at cutoff, 10 skipped.
+  - `assisted_entry_execution`: **42/42 passed** (previously 3 failed, 10 errors;
+    all 13 prior inventory cases in this file passed).
+  - `command_closure`: **50/51 passed** (previously 4 failed, 1 error). Sole
+    failure: `test_over_121_real_withdrawals_across_both_lanes_allow_new_work_and_partition_progress`
+    (inventory **#21**, `22.228s`, line 274: `AssertionError: (45, '{"detail":"NATIVE_RECHECK_CURRENT_PROOF_CONFLICT"}')`,
+    `assert 409 == 202`). This same node passed in `sixth_dispatch` `diag-2nodes.xml`
+    (`57.877s`, `consec=[]`, min rem `+152.92ms`).
+  - `assisted_entry_requests` (log markers only, **no JUnit XML, no tracebacks**):
+    68 verbose markers (`64 PASSED`, `3 FAILED`, `1 ERROR`):
+    - `test_dual_sql_staff_steward_roles_keep_the_matrixs_staff_ownership_and_audit_role[True]` FAILED `[6%]`
+    - `test_request_and_replay_require_both_current_human_and_current_manual_source[http_role-True]` FAILED `[7%]`
+    - `test_request_and_replay_require_both_current_human_and_current_manual_source[sql_role-False]` ERROR `[8%]`
+    - `test_request_and_replay_require_both_current_human_and_current_manual_source[sql_role-True]` FAILED `[9%]`
+    Causes are unknown without JUnit/tracebacks; these markers do NOT clear any
+    inventory case and are NOT a passing receipt.
+- **48-case prior failure inventory cross-reference (strictly JUnit-backed):**
+  - **`seventh_dispatch` only:** **17/48 verified passed** (#14, #16, #18, #22,
+    #29, #30, #32, #35, #37, #39, #41–#46, #48), **1/48 verified failed** (#21),
+    **30/48 not run or no JUnit**.
+  - **Combined same-product-code `89985cd3` (reported separately from
+    `seventh_dispatch` totals; spans `fifth_dispatch` `focused-parser-and-budget.xml`,
+    `sixth_dispatch` `diag-2nodes.xml`, and `seventh_dispatch`
+    `command_closure.xml` + `assisted_entry_execution.xml`):** exact-name match
+    gives **24/48 verified passed** (#14, #16, #18, #22, #28–#33, #35–#48),
+    **1/48 latest failed** (#21 — passed in `sixth_dispatch`, failed in
+    `seventh_dispatch`), **23/48 unmatched** (22 unrun/no-JUnit: #1–#13, #15,
+    #17, #19, #20, #23–#27; plus #34, which was parameterized into `[new]` and
+    `[replay]` in `fifth_dispatch` `focused-parser-and-budget.xml`, where both
+    variants passed).
+- **Container teardown:** `odp-parser-b35d37-v7-pg` had **0** non-self client
+  sessions and **1** lingering unfinished fixture database from timed-out
+  `assisted_entry_requests` (`intake_test_7ee94c709da0`). Stopped and removed
+  (`docker stop` rc `0`, `docker rm` rc `0`) at `2026-12-28T03:27:13Z`.
+- **Still open (NOT ready for review submission):**
+  1. Complete the remaining 11 broad PostgreSQL files serially with JUnit XML
+     receipts (`assisted_entry_requests` with `timeout >= 900s` plus the 10
+     skipped files).
+  2. Investigate `#21` (`over_121`: `409 NATIVE_RECHECK_CURRENT_PROOF_CONFLICT` at
+     idx 45 vs pass in `sixth_dispatch`) and the 4 verbose non-pass markers in
+     `assisted_entry_requests` once captured with tracebacks.
+  3. Matching baseline comparison on the same clean verification window.
+  4. Independent review (`Antigravity4`), same-head CI, PR merge, and downstream
+     `DEV-FIX-616B9C8B365363B0` synchronized E2E rerun remain open.

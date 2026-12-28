@@ -7349,5 +7349,421 @@
       "not_verified_due_to_shard_a_timeout_and_shard_b_skip": 46,
       "note": "Only diag-2nodes.xml produced a JUnit receipt (cases 21 and 39, both passed). Broad Shard A timed out with 7 F and 1 E markers and no JUnit/nodeid mapping; do not treat those markers as clearing any of the remaining 46 inventory cases."
     }
+  },
+  "seventh_dispatch": {
+    "helper_agent": "Antigravity3",
+    "original_owner": "Pi",
+    "head": "0f83792e546f26c79325abc6dfa4b362294884b4",
+    "product_head": "89985cd326572f20bcc89f9ba65df70ccb1e02d0",
+    "base_sha": "b0c385360760ced4fee41853db00d540374107c0",
+    "scratch": "/home/lupin/odayplus/.orchestrator/worker-runtime/scratch/antigravity-20261228T030343Z-e54ee654",
+    "product_code_changed": false,
+    "status": "partial_per_file_broad_receipts_cutoff_reached",
+    "owned_container": {
+      "name": "odp-parser-b35d37-v7-pg",
+      "image": "postgis/postgis:16-3.5",
+      "image_id": "sha256:94146ac37bc61e2322f88016056c5920729cb8c64c8542ed590af8fc2abdac07",
+      "listen": "127.0.0.1:33335",
+      "pg_version": "PostgreSQL 16.9 (Debian 16.9-1.pgdg110+1)",
+      "fsync": "on",
+      "synchronous_commit": "on",
+      "shared_buffers": "128MB",
+      "teardown_non_self_client_sessions": 0,
+      "teardown_lingering_fixture_dbs": [
+        "intake_test_7ee94c709da0"
+      ],
+      "docker_stop_rc": 0,
+      "docker_rm_rc": 0,
+      "removed_at": "2026-12-28T03:27:13Z"
+    },
+    "cutoff_utc": "2026-12-28T03:27:00+00:00",
+    "parallelism": "serial (1 file per subprocess)",
+    "started_at": "2026-12-28T03:07:18.363441+00:00",
+    "finished_at": "2026-12-28T03:26:59.536127+00:00",
+    "totals": {
+      "files_planned": 13,
+      "files_completed": 2,
+      "files_timed_out": 1,
+      "files_skipped": 10,
+      "tests": 93,
+      "passed": 92,
+      "failures": 1,
+      "errors": 0,
+      "skipped": 0
+    },
+    "files": [
+      {
+        "file": "tests/integration/test_native_intake_command_closure_postgresql.py",
+        "slug": "command_closure",
+        "expected_cases": 51,
+        "command": [
+          "uv",
+          "run",
+          "--python",
+          "3.12",
+          "pytest",
+          "-o",
+          "addopts=",
+          "-v",
+          "--tb=short",
+          "--junitxml=/home/lupin/odayplus/.orchestrator/worker-runtime/scratch/antigravity-20261228T030343Z-e54ee654/command_closure.xml",
+          "tests/integration/test_native_intake_command_closure_postgresql.py"
+        ],
+        "timeout_seconds": 600,
+        "started_at": "2026-12-28T03:07:18.363841+00:00",
+        "finished_at": "2026-12-28T03:13:03.230719+00:00",
+        "elapsed_seconds": 344.867,
+        "returncode": 1,
+        "timed_out": false,
+        "load_before": [
+          10.4,
+          5.48,
+          5.33
+        ],
+        "load_after": [
+          6.54,
+          6.89,
+          6.12
+        ],
+        "log_path": "/home/lupin/odayplus/.orchestrator/worker-runtime/scratch/antigravity-20261228T030343Z-e54ee654/command_closure.log",
+        "log_sha256": "4c266baf0f165709cdb0df9eb439d79721d2d3c61d32bd28a82d94531ff7034b",
+        "junit_path": "/home/lupin/odayplus/.orchestrator/worker-runtime/scratch/antigravity-20261228T030343Z-e54ee654/command_closure.xml",
+        "junit_produced": true,
+        "junit_sha256": "1240ea715cd8a1e143bce4f4962768a7feb53881f0834751726c7dff9c857b04",
+        "status": "completed",
+        "junit_counts": {
+          "tests": 51,
+          "passed": 50,
+          "failures": 1,
+          "errors": 0,
+          "skipped": 0
+        },
+        "issues": [
+          {
+            "classname": "tests.integration.test_native_intake_command_closure_postgresql",
+            "name": "test_over_121_real_withdrawals_across_both_lanes_allow_new_work_and_partition_progress",
+            "outcome": "failure",
+            "time_s": 22.228,
+            "message": "AssertionError: (45, '{\"detail\":\"NATIVE_RECHECK_CURRENT_PROOF_CONFLICT\"}')\nassert 409 == 202\n +  where 409 = <Response [409 Conflict]>.status_code",
+            "traceback_head": "tests/integration/test_native_intake_command_closure_postgresql.py:274: in test_over_121_real_withdrawals_across_both_lanes_allow_new_work_and_partition_progress\n    assert response.status_code == 202, (number, response.text)\nE   AssertionError: (45, '{\"detail\":\"NATIVE_RECHECK_CURRENT_PROOF_CONFLICT\"}')\nE   assert 409 == 202\nE    +  where 409 = <Response [409 Conflict]>.status_code"
+          }
+        ]
+      },
+      {
+        "file": "tests/integration/test_native_intake_assisted_entry_execution_postgresql.py",
+        "slug": "assisted_entry_execution",
+        "expected_cases": 42,
+        "command": [
+          "uv",
+          "run",
+          "--python",
+          "3.12",
+          "pytest",
+          "-o",
+          "addopts=",
+          "-v",
+          "--tb=short",
+          "--junitxml=/home/lupin/odayplus/.orchestrator/worker-runtime/scratch/antigravity-20261228T030343Z-e54ee654/assisted_entry_execution.xml",
+          "tests/integration/test_native_intake_assisted_entry_execution_postgresql.py"
+        ],
+        "timeout_seconds": 600,
+        "started_at": "2026-12-28T03:13:03.235932+00:00",
+        "finished_at": "2026-12-28T03:18:44.238059+00:00",
+        "elapsed_seconds": 341.002,
+        "returncode": 0,
+        "timed_out": false,
+        "load_before": [
+          6.54,
+          6.89,
+          6.12
+        ],
+        "load_after": [
+          4.19,
+          5.14,
+          5.58
+        ],
+        "log_path": "/home/lupin/odayplus/.orchestrator/worker-runtime/scratch/antigravity-20261228T030343Z-e54ee654/assisted_entry_execution.log",
+        "log_sha256": "03084b98093436715f4bb82a7ee040b4be1b21d27950481072947c825235c20d",
+        "junit_path": "/home/lupin/odayplus/.orchestrator/worker-runtime/scratch/antigravity-20261228T030343Z-e54ee654/assisted_entry_execution.xml",
+        "junit_produced": true,
+        "junit_sha256": "af2a6f61c4e0000dc09ef1ceaf113e42dbd042e6be9aac390b9fd12548abb40f",
+        "status": "completed",
+        "junit_counts": {
+          "tests": 42,
+          "passed": 42,
+          "failures": 0,
+          "errors": 0,
+          "skipped": 0
+        },
+        "issues": []
+      },
+      {
+        "file": "tests/integration/test_native_intake_assisted_entry_requests_postgresql.py",
+        "slug": "assisted_entry_requests",
+        "expected_cases": 127,
+        "command": [
+          "uv",
+          "run",
+          "--python",
+          "3.12",
+          "pytest",
+          "-o",
+          "addopts=",
+          "-v",
+          "--tb=short",
+          "--junitxml=/home/lupin/odayplus/.orchestrator/worker-runtime/scratch/antigravity-20261228T030343Z-e54ee654/assisted_entry_requests.xml",
+          "tests/integration/test_native_intake_assisted_entry_requests_postgresql.py"
+        ],
+        "timeout_seconds": 495,
+        "started_at": "2026-12-28T03:18:44.239996+00:00",
+        "finished_at": "2026-12-28T03:26:59.516640+00:00",
+        "elapsed_seconds": 495.277,
+        "returncode": null,
+        "timed_out": true,
+        "load_before": [
+          4.19,
+          5.14,
+          5.58
+        ],
+        "load_after": [
+          5.23,
+          6.06,
+          6.05
+        ],
+        "log_path": "/home/lupin/odayplus/.orchestrator/worker-runtime/scratch/antigravity-20261228T030343Z-e54ee654/assisted_entry_requests.log",
+        "log_sha256": "21e68216ff9eca7806dd60d22253b3366f575dfb6b2fd523197410581b9647e2",
+        "junit_path": null,
+        "junit_produced": false,
+        "junit_sha256": null,
+        "status": "timed_out"
+      },
+      {
+        "file": "tests/integration/test_native_intake_source_policy_postgresql.py",
+        "slug": "source_policy",
+        "expected_cases": 124,
+        "status": "skipped_due_to_helper_lease_deadline",
+        "remaining_seconds_at_check": 0.5
+      },
+      {
+        "file": "tests/integration/test_native_intake_source_policy_budget_postgresql.py",
+        "slug": "source_policy_budget",
+        "expected_cases": 5,
+        "status": "skipped_due_to_helper_lease_deadline",
+        "remaining_seconds_at_check": 0.5
+      },
+      {
+        "file": "tests/integration/test_native_intake_assisted_entry_controls_postgresql.py",
+        "slug": "assisted_entry_controls",
+        "expected_cases": 31,
+        "status": "skipped_due_to_helper_lease_deadline",
+        "remaining_seconds_at_check": 0.5
+      },
+      {
+        "file": "tests/integration/test_native_intake_requester_authority_postgresql.py",
+        "slug": "requester_authority",
+        "expected_cases": 30,
+        "status": "skipped_due_to_helper_lease_deadline",
+        "remaining_seconds_at_check": 0.5
+      },
+      {
+        "file": "tests/integration/test_native_intake_parser_input_postgresql.py",
+        "slug": "parser_input",
+        "expected_cases": 6,
+        "status": "skipped_due_to_helper_lease_deadline",
+        "remaining_seconds_at_check": 0.5
+      },
+      {
+        "file": "tests/integration/test_native_intake_nested_producer_budgets_postgresql.py",
+        "slug": "nested_producer_budgets",
+        "expected_cases": 7,
+        "status": "skipped_due_to_helper_lease_deadline",
+        "remaining_seconds_at_check": 0.5
+      },
+      {
+        "file": "tests/integration/test_native_intake_assisted_entry_history_postgresql.py",
+        "slug": "assisted_entry_history",
+        "expected_cases": 11,
+        "status": "skipped_due_to_helper_lease_deadline",
+        "remaining_seconds_at_check": 0.5
+      },
+      {
+        "file": "tests/integration/test_native_intake_parser_history_rows_postgresql.py",
+        "slug": "parser_history_rows",
+        "expected_cases": 31,
+        "status": "skipped_due_to_helper_lease_deadline",
+        "remaining_seconds_at_check": 0.5
+      },
+      {
+        "file": "tests/integration/test_native_intake_terminal_evidence_postgresql.py",
+        "slug": "terminal_evidence",
+        "expected_cases": 33,
+        "status": "skipped_due_to_helper_lease_deadline",
+        "remaining_seconds_at_check": 0.5
+      },
+      {
+        "file": "tests/integration/test_native_intake_parser_admission_postgresql.py",
+        "slug": "parser_admission",
+        "expected_cases": 35,
+        "status": "skipped_due_to_helper_lease_deadline",
+        "remaining_seconds_at_check": 0.5
+      }
+    ],
+    "assisted_entry_requests_verbose_log_markers_only": {
+      "total": 68,
+      "passed": 64,
+      "failed": 3,
+      "errors": 1,
+      "non_pass_lines": [
+        "tests/integration/test_native_intake_assisted_entry_requests_postgresql.py::test_dual_sql_staff_steward_roles_keep_the_matrixs_staff_ownership_and_audit_role[True] FAILED [  6%]",
+        "tests/integration/test_native_intake_assisted_entry_requests_postgresql.py::test_request_and_replay_require_both_current_human_and_current_manual_source[http_role-True] FAILED [  7%]",
+        "tests/integration/test_native_intake_assisted_entry_requests_postgresql.py::test_request_and_replay_require_both_current_human_and_current_manual_source[sql_role-False] ERROR [  8%]",
+        "tests/integration/test_native_intake_assisted_entry_requests_postgresql.py::test_request_and_replay_require_both_current_human_and_current_manual_source[sql_role-True] FAILED [  9%]"
+      ],
+      "note": "Progress markers from timed-out pytest -v run (495.3s, no JUnit XML, no tracebacks emitted). Causes unknown; not a passing receipt and not used to clear inventory cases."
+    },
+    "inventory_48_cross_reference": {
+      "seventh_dispatch_only": {
+        "total_prior_inventory": 48,
+        "verified_passed": [
+          14,
+          16,
+          18,
+          22,
+          29,
+          30,
+          32,
+          35,
+          37,
+          39,
+          41,
+          42,
+          43,
+          44,
+          45,
+          46,
+          48
+        ],
+        "verified_passed_count": 17,
+        "verified_failed": [
+          {
+            "id": 21,
+            "test": "test_over_121_real_withdrawals_across_both_lanes_allow_new_work_and_partition_progress",
+            "source": "command_closure"
+          }
+        ],
+        "verified_errored": [],
+        "not_run_or_no_junit": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          15,
+          17,
+          19,
+          20,
+          23,
+          24,
+          25,
+          26,
+          27,
+          28,
+          31,
+          33,
+          34,
+          36,
+          38,
+          40,
+          47
+        ],
+        "not_run_or_no_junit_count": 30
+      },
+      "combined_same_product_code_89985cd3": {
+        "sources": [
+          "fifth_dispatch_focused",
+          "sixth_dispatch_diag_2nodes",
+          "command_closure",
+          "assisted_entry_execution"
+        ],
+        "total_prior_inventory": 48,
+        "verified_passed": [
+          14,
+          16,
+          18,
+          22,
+          28,
+          29,
+          30,
+          31,
+          32,
+          33,
+          35,
+          36,
+          37,
+          38,
+          39,
+          40,
+          41,
+          42,
+          43,
+          44,
+          45,
+          46,
+          47,
+          48
+        ],
+        "verified_passed_count": 24,
+        "verified_failed_or_errored": [
+          {
+            "id": 21,
+            "test": "test_over_121_real_withdrawals_across_both_lanes_allow_new_work_and_partition_progress",
+            "source": "command_closure",
+            "outcome": "failure"
+          }
+        ],
+        "not_verified_count": 23,
+        "not_verified_ids": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          15,
+          17,
+          19,
+          20,
+          23,
+          24,
+          25,
+          26,
+          27,
+          34
+        ],
+        "note": "Combined view spans fifth_dispatch focused-parser-and-budget.xml (parser_admission), sixth_dispatch diag-2nodes.xml (#21, #39), and seventh_dispatch command_closure.xml + assisted_entry_execution.xml. All share identical product code head 89985cd326572f20bcc89f9ba65df70ccb1e02d0. Reported separately from seventh_dispatch_only."
+      },
+      "case_34_parameterization_note": "Inventory #34 (test_final_admission_check_retains_the_earlier_source_deadline) was parameterized into [new] and [replay] in fifth_dispatch focused-parser-and-budget.xml; both parameterized variants passed in that XML, so exact-name matching leaves #34 unmatched."
+    },
+    "remaining_open": [
+      "Run the remaining 11 broad PostgreSQL files serially with JUnit XML receipts (assisted_entry_requests with timeout>=900s plus the 10 skipped files).",
+      "Investigate command_closure failure #21 (over_121: 409 NATIVE_RECHECK_CURRENT_PROOF_CONFLICT at idx 45 in seventh_dispatch vs passed in sixth_dispatch diag-2nodes) and the 4 verbose non-pass markers in assisted_entry_requests (unknown tracebacks).",
+      "Matching baseline comparison on the same clean verification window.",
+      "Independent review (Antigravity4), same-head CI, PR merge, and downstream DEV-FIX-616B9C8B365363B0 synchronized E2E rerun."
+    ]
   }
 }
