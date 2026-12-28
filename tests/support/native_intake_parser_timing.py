@@ -60,7 +60,8 @@ def wait_observation(query):
     status = ("sampled_lock" if counts["Lock"] else
         "sampled_no_lock" if known and len(known) == len(samples) else "unknown")
     return {"status": status, "samples": len(samples), "known_samples": len(known),
-        "categories": dict(counts), "unknown_samples": len(samples) - len(known)}
+        "categories": dict(counts), "unknown_samples": len(samples) - len(known),
+        "lock_wait_ms": None}  # sparse snapshots cannot measure a wait duration
 
 
 class TimingProbe:
@@ -73,6 +74,7 @@ class TimingProbe:
         self.stages = ContextVar("parser_timing_stages", default=())
         self.phase = "setup"
         self.operations = []
+        self.budget_observations = {}
         self.connections = {}
         self.pending = {}
         self.lock = threading.Lock()
@@ -108,8 +110,14 @@ class TimingProbe:
             operation["end_ms"] = self.now()
             operation["root_remaining_end_ms"] = self.remaining(operation)
             operation["budgets"] = [{"class": type(b).__name__,
-                "monotonic_deadline_ms": (b._monotonic_deadline - self.origin) * 1000}
+                **self.budget_observations[b],
+                "monotonic_deadline_ms": (b._monotonic_deadline - self.origin) * 1000,
+                "sql_deadline_shortened_ms": (
+                    self.budget_observations[b]["_initial_sql_deadline"] - b.deadline
+                ).total_seconds() * 1000 if hasattr(b, "deadline") else None}
                 for b in operation.pop("_budgets")]
+            for budget in operation["budgets"]:
+                budget.pop("_initial_sql_deadline")
             self.operation.reset(token)
             self.stages.reset(stage_token)
 
@@ -257,12 +265,17 @@ class TimingProbe:
         init = NativeIntakeCommandBudget.__init__
 
         def budget_init(budget, *args, **kwargs):
+            start = self.now()
             try:
                 return init(budget, *args, **kwargs)
             finally:
                 operation = self.operation.get()
                 if operation is not None and hasattr(budget, "_monotonic_deadline"):
                     operation["_budgets"].append(budget)
+                    self.budget_observations[budget] = {"init_start_ms": start,
+                        "init_end_ms": self.now(),
+                        "initial_monotonic_deadline_ms": (budget._monotonic_deadline - self.origin) * 1000,
+                        "_initial_sql_deadline": getattr(budget, "deadline", None)}
         self.patch.setattr(NativeIntakeCommandBudget, "__init__", budget_init)
 
         for cls, name in ((NativeParserAdmissionPrerequisites, "verify"),
@@ -309,7 +322,10 @@ class TimingProbe:
         self.patch.undo()
 
     def receipt(self):
-        # Called only after close(), so sampler appends cannot race serialization.
+        # Never serialize while a stuck sampler could still mutate query data.
+        # Losing this receipt is preferable to claiming a successful observation.
+        if not self.monitor["stopped"]:
+            raise RuntimeError("Parser timing sampler did not stop; observation unknown")
         for operation in self.operations:
             for query in operation["queries"]:
                 query["wait"] = wait_observation(query)

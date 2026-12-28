@@ -10,6 +10,7 @@ import os
 import subprocess
 import sys
 import threading
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -102,6 +103,10 @@ def test_execute_forwards_exact_arguments_result_and_exception(monkeypatch):
         with pytest.raises(RuntimeError) as error:
             probe.execute(fail, cursor, statement)
         assert error.value is caught
+    probe.phase = "setup"
+    with probe.observe("http") as setup:
+        assert probe.execute(execute, cursor, statement, params, prepare=False) is result
+    assert setup["queries"][0]["injected_ms"] == 0
     probe.close()
     receipt = probe.receipt()
     observed = operation["queries"][0]
@@ -236,6 +241,47 @@ def test_pg16_wait_controls(intake_blank_db, monkeypatch, mode):
     assert observed["execute_ms"] >= (100 if mode == "lock" else 60)
     assert observed["injected_ms"] >= 2
     assert observed["execute_start_ms"] >= observed["injection_end_ms"]
+
+
+def test_original_root_budget_is_observed_not_replaced():
+    from modules.listing.application.native_intake_parser_prerequisites import (
+        NativeParserCommandBudget,
+    )
+
+    class Source:
+        engine = None
+        calls = 0
+
+        def _clock(self):
+            return datetime.now(UTC)
+
+        def _admission_budget(self, deadline):
+            self.calls += 1
+    source = Source()
+    probe = TimingProbe(sampler="off")
+    probe.install()
+    try:
+        with probe.observe("parser_admit") as operation:
+            before = NativeParserCommandBudget(source)
+            original = before.deadline, before._monotonic_deadline
+            before()
+            before()
+            assert (before.deadline, before._monotonic_deadline) == original
+            assert source.calls == 2
+    finally:
+        probe.close()
+    budget = probe.receipt()["operations"][0]["budgets"][0]
+    assert 749 <= budget["initial_monotonic_deadline_ms"] - budget["init_start_ms"] <= 751
+    assert budget["initial_monotonic_deadline_ms"] == budget["monotonic_deadline_ms"]
+    assert budget["sql_deadline_shortened_ms"] == 0
+    assert operation["root_remaining_end_ms"] <= 750
+
+
+def test_stuck_sampler_cannot_emit_successful_observation():
+    probe = TimingProbe(sampler="off")
+    probe.monitor["stopped"] = False
+    with pytest.raises(RuntimeError, match="observation unknown"):
+        probe.receipt()
 
 
 def test_error_category_does_not_emit_arbitrary_sqlstate():
