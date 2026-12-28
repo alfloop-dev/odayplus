@@ -9395,6 +9395,52 @@ class TaskEventPersistenceTests(unittest.TestCase):
     def task(self, state: dict[str, Any] | None = None) -> dict[str, Any]:
         return ai_status.get_task(state if state is not None else ai_status.load_state(), self.TASK_ID)
 
+    def seed_legacy_blocker(self) -> tuple[dict[str, Any], str]:
+        """Reproduce the 616B9C8B365363B0 21:26:29Z pre-event-schema shape."""
+        previous = self.task()
+        with mock.patch.object(ai_status, "iso_now", return_value="2026-12-27T21:26:29Z"):
+            state = self.run_command("Pi", "blocker", self.TASK_ID,
+                                     "NativeParserConflict: NATIVE_PARSER_ROOT_DEADLINE_EXPIRED", "Orchestrator")
+        blocker = state["blockers"][-1]
+        for field in ("event_schema_version", "event_id", "event_version"):
+            blocker.pop(field)
+        task = self.task(state)
+        task["task_event_version"] = previous.get("task_event_version", 0)
+        task.pop("last_task_event", None)
+        if "last_task_event" in previous:
+            task["last_task_event"] = previous["last_task_event"]
+        ai_status.save_state(state)
+        logs = ai_status.load_logs()
+        for field in ("event_schema_version", "event_id", "event_version", "waiting_for", "blocker_message"):
+            logs[-1].pop(field, None)
+        ai_status.LOG_FILE.write_text("".join(json.dumps(e) + "\n" for e in logs), encoding="utf-8")
+        clock = mock.patch.object(ai_status, "iso_now", return_value="2026-12-28T01:00:00Z")
+        clock.start()
+        self.addCleanup(clock.stop)
+        fp = ai_status._blocker_identity_ref(self.TASK_ID, blocker)["legacy_blocker_fingerprint"]
+        return state, f"legacy:blocker:{fp}"
+
+    def test_legacy_native_blocker_exact_decision_and_replay(self) -> None:
+        before, legacy_id = self.seed_legacy_blocker()
+        # Prose and ordinary notes, even from Orchestrator, authorize nothing.
+        state = self.run_command("Orchestrator", "note", self.TASK_ID, "Approved, resume")
+        self.assertEqual(state["blockers"], before["blockers"])
+        self.assertEqual(self.task(state)["status"], "blocked")
+        state = self.run_command("Orchestrator", "note", self.TASK_ID, "Exact engineering decision",
+                                 f"--legacy-event-id={legacy_id}")
+        task = self.task(state)
+        self.assertEqual(task["status"], "in_progress")
+        self.assertNotIn("waiting_for", task)
+        self.assertEqual(state["blockers"][-1]["status"], "resolved")
+        self.assertEqual(task["review_churn_decision_event"]["legacy_event_id"], legacy_id)
+        self.assertEqual(task["note_history"][-1]["decided_event"],
+                         {"task_id": self.TASK_ID, "legacy_event_id": legacy_id})
+        board, log = ai_status.STATUS_FILE.read_bytes(), ai_status.LOG_FILE.read_bytes()
+        with self.assertRaisesRegex(SystemExit, "resolved"):
+            self.run_command("Orchestrator", "note", self.TASK_ID, "Replay", f"--legacy-event-id={legacy_id}")
+        self.assertEqual(ai_status.STATUS_FILE.read_bytes(), board)
+        self.assertEqual(ai_status.LOG_FILE.read_bytes(), log)
+
     def test_invalidation_retains_evidence_through_notes_rotation_and_reverification(self) -> None:
         initial = self.task(self.run_command("Pi", "note", self.TASK_ID, "keep the first note"))
         notes = initial["note_history"]

@@ -1181,6 +1181,8 @@ def _record_matches_task_event_ref(record: Any, ref: tuple[str, str, int] | None
             and type(record.get("event_version")) is int
             and record.get("event_version") == ref[2]
         )
+    if ref[1].startswith("legacy:blocker:"):
+        return _legacy_native_blocker_ref(ref[0], record) == ref
     if ref[1].startswith("legacy:"):
         is_v1 = (
             record.get("event_schema_version") == 1
@@ -1759,6 +1761,8 @@ def _task_known_event_refs(
             if not isinstance(entry, dict) or str(entry.get("task_id") or "").strip() != task_id:
                 continue
             ref = _normalized_task_event_ref(task_id, entry)
+            if ref is None and collection_key == "blockers":
+                ref = _legacy_native_blocker_ref(task_id, entry)
             if ref is not None:
                 refs.add(ref)
     return refs
@@ -1810,6 +1814,75 @@ def _blocker_identity_ref(task_id: str, blocker: dict[str, Any]) -> dict[str, An
         ).encode()
     ).hexdigest()
     return {"legacy_blocker_fingerprint": fingerprint}
+
+
+def _legacy_native_blocker_ref(task_id: str, blocker: dict[str, Any]) -> tuple[str, str, int] | None:
+    """Name an unversioned native blocker using the existing full identity rule.
+
+    This is an identity, not authority. The note binding parser must prove its
+    unique original activity record before accepting a decision for it.
+    """
+    if str(blocker.get("task_id") or "").strip() != task_id or any(
+        field in blocker for field in ("event_schema_version", "event_id", "event_version", "legacy_event_id")
+    ):
+        return None  # Never downgrade partial/malformed versioned evidence.
+    fingerprint = _blocker_identity_ref(task_id, blocker)["legacy_blocker_fingerprint"]
+    return (task_id, f"legacy:blocker:{fingerprint}", 0)
+
+
+def _verify_legacy_native_blocker_source(
+    state: dict[str, Any], task: dict[str, Any], ref: tuple[str, str, int],
+) -> None:
+    """Prove one legacy engineering wait inside the native note transaction.
+
+    No archive search or text-derived permission: missing/rotated evidence and
+    duplicate board/log rows fail closed. Human and independent waits retain
+    their existing authorized entry points.
+    """
+    task_id = str(task.get("id") or "").strip()
+    matches = [b for b in _dict_entries(state.get("blockers"))
+               if _legacy_native_blocker_ref(task_id, b) == ref]
+    error = None
+    if len(matches) != 1:
+        error = "identity must match exactly one unversioned blocker"
+    else:
+        blocker = matches[0]
+        if str(blocker.get("status") or "").lower() != "open":
+            error = "blocker is resolved or not open"
+        elif (str(task.get("status") or "").lower() != "blocked"
+              or canonical_agent_name(task.get("waiting_for")) != "Orchestrator"):
+            error = "task no longer has the blocked Orchestrator wait"
+        elif (canonical_agent_name(blocker.get("waiting_for")) != "Orchestrator"
+              or str(blocker.get("kind") or "").strip()
+              or task_unresolved_human_or_independent_gate_reason(blocker)):
+            error = "blocker is not a native engineering Orchestrator wait"
+        elif (not str(blocker.get("owner") or "").strip()
+              or canonical_agent_name(blocker.get("owner")) in NON_WORKER_ACTORS
+              or canonical_agent_name(blocker.get("owner")) != canonical_agent_name(task.get("owner"))):
+            error = "blocker owner does not match current task owner"
+        elif (parse_timestamp(blocker.get("created_at")) is None
+              or _timestamp_strictly_later(blocker.get("created_at"), iso_now())
+              or not str(blocker.get("message") or "").strip()):
+            error = "blocker lacks a valid creation time or message"
+    if error:
+        raise SystemExit(f"Cannot decide legacy blocker for {task_id}: {error}")
+    try:
+        logs = load_logs(strict=True)
+    except ValueError as exc:
+        raise SystemExit(f"Cannot decide legacy blocker for {task_id}: {exc}") from exc
+    sources = [entry for entry in logs
+               if entry.get("task_id") == task_id and entry.get("type") == "blocker"
+               and entry.get("ts") == blocker["created_at"]
+               and entry.get("agent") == blocker["owner"]
+               and entry.get("message") == f"Blocked on {blocker['waiting_for']}: {blocker['message']}"]
+    if len(sources) != 1 or any(
+        field in sources[0] for field in ("event_schema_version", "event_id", "event_version", "legacy_event_id")
+    ):
+        raise SystemExit(
+            f"Cannot decide legacy blocker for {task_id}: expected exactly one original unversioned "
+            "activity record matching task, owner, created_at and full blocker message; "
+            "missing/rotated, duplicate or versioned source evidence is not authority"
+        )
 
 
 def _is_continuation_eligible_blocker(task_id: str, blocker: Any) -> bool:
@@ -10911,7 +10984,7 @@ def _settle_orchestrator_decision_wait(
     if decision_ref != bound_ref:
         # An owner may hand a decision to Orchestrator using the native blocker
         # command, without a scheduler-generated review-churn envelope. Its
-        # exact version is the authority; never adopt a bare task wait or a
+        # exact identity is the authority; never adopt a bare task wait or a
         # different event's obligation while deciding a new note.
         native_blockers = [
             blocker for blocker in _dict_entries(state.get("blockers"))
@@ -10921,12 +10994,13 @@ def _settle_orchestrator_decision_wait(
             and not str(blocker.get("kind") or "").strip()
             and not task_unresolved_human_or_independent_gate_reason(blocker)
         ]
-        if len(native_blockers) == 1 and bound_ref[2] > 0:
+        if len(native_blockers) == 1 and (bound_ref[2] > 0 or bound_ref[1].startswith("legacy:blocker:")):
             source = native_blockers[0]
             decision_event = build_orchestrator_decision_event(
                 task, TaskDecisionEvent("blocker", bound_ref[1], bound_ref[2],
                                         str(source.get("created_at") or ""),
-                                        str(source.get("owner") or ""), str(source.get("message") or "")),
+                                        str(source.get("owner") or ""), str(source.get("message") or ""),
+                                        legacy_id=bound_ref[1] if bound_ref[2] == 0 else ""),
                 at=timestamp, wait_origin="native_blocker",
             )
             task["review_churn_decision_event"] = decision_event
@@ -11133,6 +11207,8 @@ def _parse_note_decision_binding_flags(
             raise SystemExit("--legacy-event-id must start with 'legacy:' and include a non-empty identifier")
         explicit_ref = (task_id, legacy_event_id, 0)
 
+    if explicit_ref[1].startswith("legacy:blocker:"):
+        _verify_legacy_native_blocker_source(state, task, explicit_ref)
     if explicit_ref not in _task_known_event_refs(state, task, task_id):
         raise SystemExit(f"Unknown event reference for {task_id}; refusing to record unbound decision")
     return explicit_ref
