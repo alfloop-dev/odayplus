@@ -521,7 +521,7 @@ def test_recheck_admission_receipt_deduplicates_same_budget_on_producer_view():
     assert len(unknown) == 2
 
 
-def test_assisted_request_proof_combines_root_check_and_checks_pure_return(monkeypatch):
+def test_assisted_request_proof_uses_pure_return_boundary_and_retains_root_checks(monkeypatch):
     from modules.listing.application import native_intake_assisted_entry_request_proof as req_mod
     from modules.listing.application.native_intake_assisted_entry_input import (
         NativeAssistedEntryCommand,
@@ -601,11 +601,12 @@ def test_assisted_request_proof_combines_root_check_and_checks_pure_return(monke
 
     class ProofEngine(RecordingEngine):
         def query_one(self, sql, params=()):
-            if "current_setting('transaction_isolation')" in sql:
+            if sql == "SHOW transaction_isolation":
                 self.calls.append((sql, params))
-                return {"isolation": "serializable", "tenant": tenant}
-            if "SHOW transaction_isolation" in sql:
-                raise AssertionError("Must use combined current_setting query")
+                return {"transaction_isolation": "serializable"}
+            if "current_setting('app.tenant_id',true)" in sql:
+                self.calls.append((sql, params))
+                return {"tenant": tenant}
             return super().query_one(sql, params)
         def native_query(self, sql, params=(), *, columns, groups=None, one=False, order_by=()):
             self.calls.append((sql, params))
@@ -634,12 +635,14 @@ def test_assisted_request_proof_combines_root_check_and_checks_pure_return(monke
     req_obj, got_parent = proof.read_with_parent(tenant, intake_id, req_id, before=budget)
     assert got_parent == parent and req_obj.receipt["request_id"] == req_id
     new_calls = engine.calls[calls_before:]
-    root_checks = [s for s, _ in new_calls if "current_setting('transaction_isolation')" in s]
-    assert len(root_checks) == 1
+    iso_checks = [s for s, _ in new_calls if s == "SHOW transaction_isolation"]
+    tenant_checks = [s for s, _ in new_calls if "current_setting('app.tenant_id',true)" in s]
+    assert len(iso_checks) == 1
+    assert len(tenant_checks) == 1
     # Final return point in read_with_parent must not issue a trailing deadline SQL.
     assert "observed AS MATERIALIZED" not in new_calls[-1][0]
 
-    # Unknown callback still runs at the pure return points.
+    # Unknown callback still runs at every boundary including the pure return points.
     unknown = []
     proof.read_with_parent(tenant, intake_id, req_id, before=lambda: unknown.append(True))
-    assert len(unknown) == 6
+    assert len(unknown) == 7

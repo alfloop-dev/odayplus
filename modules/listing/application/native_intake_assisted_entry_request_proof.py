@@ -102,9 +102,10 @@ class NativeAssistedEntryRequestProof:
             native_intake_uuid(value)
         if _history_rows is None:
             before()
-            root = self.engine.query_one("SELECT current_setting('transaction_isolation') AS isolation, "
-                "current_setting('app.tenant_id',true) AS tenant")
-            if root["isolation"] != "serializable" or root["tenant"] != tenant:
+            if self.engine.query_one("SHOW transaction_isolation")["transaction_isolation"] != "serializable":
+                _reject()
+            before()
+            if self.engine.query_one("SELECT current_setting('app.tenant_id',true) AS tenant")["tenant"] != tenant:
                 _reject()
             before()
             row = self.graph.native_one(

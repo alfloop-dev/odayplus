@@ -7765,5 +7765,1862 @@
       "Matching baseline comparison on the same clean verification window.",
       "Independent review (Antigravity4), same-head CI, PR merge, and downstream DEV-FIX-616B9C8B365363B0 synchronized E2E rerun."
     ]
+  },
+  "eighth_dispatch": {
+    "owner": "Antigravity5",
+    "reviewer": "Codex",
+    "base_sha": "b0c385360760ced4fee41853db00d540374107c0",
+    "prior_head": "426854038f0442660e136b69129a6e69b77c4573",
+    "pre_fix_product_head": "89985cd326572f20bcc89f9ba65df70ccb1e02d0",
+    "scratch": "/home/lupin/odayplus/.orchestrator/worker-runtime/scratch/antigravity-20261228T040908Z-26f56e9b",
+    "owned_container": {
+      "name": "odp-parser-b35d37-v8-pg",
+      "image": "postgis/postgis:16-3.5",
+      "port": 33336,
+      "pg_version": "PostgreSQL 16.9",
+      "fsync": "on",
+      "synchronous_commit": "on",
+      "shared_buffers": "128MB",
+      "active_non_self_sessions_before_stop": 0,
+      "remaining_synthetic_databases_before_stop": [
+        "template_postgis"
+      ],
+      "stopped_and_removed_at": "2026-12-28T05:32:43Z"
+    },
+    "over_121_pre_http_diagnosis": {
+      "instrumentation_note": "Initial over121-0ms run wrapped NativeIntakeSourcePolicyOwner._admission_budget, which tripped the identity guard in native_terminal_evidence.py:172 and disabled batched terminal evidence (inflating POST[0] from 92->138 SQL). Removed _admission_budget from the wrapper and re-ran cleanly as over121-0ms-clean and over121-4ms-clean; only the clean runs are used for SQL/timing comparisons.",
+      "recheck_errors_mapping_note": "apps/api/app/routes/canonical_intakes.py:_recheck_errors maps NativeIntakeSourcePolicyConflict (including NATIVE_SOURCE_POLICY_ADMISSION_DEADLINE_EXPIRED) and JobFenceRejectedError to HTTP 409 NATIVE_RECHECK_CURRENT_PROOF_CONFLICT. NativeAssistedEntryConflict (NATIVE_COMMAND_ROOT_DEADLINE_EXPIRED) passes through _recheck_errors to _http_errors -> HTTP 409 NATIVE_COMMAND_ROOT_DEADLINE_EXPIRED.",
+      "over121_0ms_clean": {
+        "outcome": "failed",
+        "failed_index": 86,
+        "http_status": 409,
+        "response_detail": "NATIVE_COMMAND_ROOT_DEADLINE_EXPIRED",
+        "junit_path": "/home/lupin/odayplus/.orchestrator/worker-runtime/scratch/antigravity-20261228T040908Z-26f56e9b/over121-0ms-clean.xml",
+        "junit_sha256": "abb05c2817699adbc75043cac3f08a59f985f025562cc338175584f991b5f25a",
+        "pre_http_exceptions": [
+          {
+            "boundary": "_recheck_errors",
+            "exc_type": "NativeAssistedEntryConflict",
+            "exc_msg": "NATIVE_COMMAND_ROOT_DEADLINE_EXPIRED",
+            "sqlstate": null,
+            "cause_type": null,
+            "cause_sqlstate": null,
+            "cause_msg": null,
+            "stage_stack": [
+              "NativeIntakeSourcePolicyRecheckOwner._waiting",
+              "NativeIntakePendingCommands._withdrawal_batch",
+              "NativeIntakePendingCommands.require_clear",
+              "NativeIntakeSourcePolicyRecheckOwner.request"
+            ],
+            "target": "al-intakes/e5d81536-9d15-452e-9797-9deb072a668c/source-policy-rechecks",
+            "phase": "call",
+            "root_remaining_ms": -36.34,
+            "sql_count_so_far": 112,
+            "deadline_sql_count_so_far": 45,
+            "host_load": [
+              7.52,
+              7.54,
+              7.14
+            ],
+            "traceback_tail": "  File \"/home/lupin/odayplus/.orchestrator/worker-runtime/scratch/antigravity-20261228T040908Z-26f56e9b/diag_pre_http_errors.py\", line 128, in wrapped_cm\n    yield\n  File \"/tmp/pantheon-worker-worktrees/pantheon/dev-fix-b35d37e9077fd32d/apps/api/app/routes/canonical_intakes.py\", line 1087, in request_source_policy_recheck\n    result = owner.request(principal, str(intake_id), expected_version=int(if_match[3:-1]),\n             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/home/lupin/odayplus/.orchestrator/worker-runtime/scratch/antigravity-20261228T040908Z-26f56e9b/diag_pre_http_errors.py\", line 172, in timed\n    return perform(*args, **kwargs)\n           ^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/tmp/pantheon-worker-worktrees/pantheon/dev-fix-b35d37e9077fd32d/modules/listing/application/native_intake_source_policy_recheck.py\", line 208, in request\n    NativeIntakePendingCommands(self.graph).require_clear(intake, before=before)\n  File \"/home/lupin/odayplus/.orchestrator/worker-runtime/scratch/antigravity-20261228T040908Z-26f56e9b/diag_pre_http_errors.py\", line 172, in timed\n    return perform(*args, **kwargs)\n           ^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/tmp/pantheon-worker-worktrees/pantheon/dev-fix-b35d37e9077fd32d/modules/listing/application/native_intake_pending_commands.py\", line 376, in require_clear\n    check_in_memory()\n  File \"/tmp/pantheon-worker-worktrees/pantheon/dev-fix-b35d37e9077fd32d/modules/listing/application/native_intake_pending_commands.py\", line 84, in check_in_memory\n    raise NativeAssistedEntryConflict(\"NATIVE_COMMAND_ROOT_DEADLINE_EXPIRED\")\n"
+          }
+        ],
+        "last_trace_summary": {
+          "phase": "call",
+          "kind": "http",
+          "status": 409,
+          "sql_count": 112,
+          "deadline_sql_count": 45,
+          "elapsed_ms": 840.65,
+          "root_remaining_end_ms": -41.53,
+          "consec_deadline_runs": [],
+          "host_load": [
+            7.52,
+            7.54,
+            7.14
+          ]
+        },
+        "last_trace_stages": [
+          {
+            "name": "NativeIntakeSourcePolicyRecheckOwner.command_context",
+            "elapsed_ms": 14.02,
+            "sql_count": 10,
+            "root_remaining_start_ms": 746.94,
+            "root_remaining_end_ms": 732.92,
+            "error": null
+          },
+          {
+            "name": "NativeIntakeSourcePolicyRecheckOwner.command_context",
+            "elapsed_ms": 10.46,
+            "sql_count": 10,
+            "root_remaining_start_ms": 728.31,
+            "root_remaining_end_ms": 717.85,
+            "error": null
+          },
+          {
+            "name": "NativeIntakeSourcePolicyRecheckOwner._waiting",
+            "elapsed_ms": 248.26,
+            "sql_count": 41,
+            "root_remaining_start_ms": 717.84,
+            "root_remaining_end_ms": 469.57,
+            "error": null
+          },
+          {
+            "name": "NativeIntakePendingCommands._withdrawal_batch",
+            "elapsed_ms": 97.32,
+            "sql_count": 4,
+            "root_remaining_start_ms": 358.34,
+            "root_remaining_end_ms": 261.01,
+            "error": null
+          },
+          {
+            "name": "NativeIntakePendingCommands.require_clear",
+            "elapsed_ms": 494.02,
+            "sql_count": 30,
+            "root_remaining_start_ms": 469.56,
+            "root_remaining_end_ms": -24.48,
+            "error": "NativeAssistedEntryConflict:NATIVE_COMMAND_ROOT_DEADLINE_EXPIRED"
+          },
+          {
+            "name": "NativeIntakeSourcePolicyRecheckOwner.request",
+            "elapsed_ms": 757.42,
+            "sql_count": 85,
+            "root_remaining_start_ms": 732.89,
+            "root_remaining_end_ms": -24.53,
+            "error": "NativeAssistedEntryConflict:NATIVE_COMMAND_ROOT_DEADLINE_EXPIRED"
+          }
+        ]
+      },
+      "over121_4ms_clean": {
+        "outcome": "failed",
+        "failed_index": 0,
+        "http_status": 409,
+        "response_detail": "NATIVE_COMMAND_ROOT_DEADLINE_EXPIRED",
+        "junit_path": "/home/lupin/odayplus/.orchestrator/worker-runtime/scratch/antigravity-20261228T040908Z-26f56e9b/over121-4ms-clean.xml",
+        "junit_sha256": "c7a05fdb9a536b7276f7a56e2c39f44d06b822bddd7ca47ce8b57d39af8324fc",
+        "pre_http_exceptions": [
+          {
+            "boundary": "_recheck_errors",
+            "exc_type": "NativeAssistedEntryConflict",
+            "exc_msg": "NATIVE_COMMAND_ROOT_DEADLINE_EXPIRED",
+            "sqlstate": null,
+            "cause_type": null,
+            "cause_sqlstate": null,
+            "cause_msg": null,
+            "stage_stack": [
+              "NativeIntakeSourcePolicyRecheckOwner.command_context",
+              "NativeIntakeSourcePolicyRecheckOwner.command_context",
+              "NativeIntakeSourcePolicyRecheckOwner._waiting",
+              "NativeIntakeSourcePolicyRecheckOwner.request"
+            ],
+            "target": "al-intakes/df66b4c8-b96f-4b47-abd7-c22c3e218aba/source-policy-rechecks",
+            "phase": "call",
+            "root_remaining_ms": -244.03,
+            "sql_count_so_far": 78,
+            "deadline_sql_count_so_far": 28,
+            "host_load": [
+              9.53,
+              8.29,
+              7.45
+            ],
+            "traceback_tail": "  File \"/home/lupin/odayplus/.orchestrator/worker-runtime/scratch/antigravity-20261228T040908Z-26f56e9b/diag_pre_http_errors.py\", line 172, in timed\n    return perform(*args, **kwargs)\n           ^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/tmp/pantheon-worker-worktrees/pantheon/dev-fix-b35d37e9077fd32d/modules/listing/application/native_intake_source_policy_recheck.py\", line 206, in request\n    root = self._waiting(intake, expected_version, before)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/home/lupin/odayplus/.orchestrator/worker-runtime/scratch/antigravity-20261228T040908Z-26f56e9b/diag_pre_http_errors.py\", line 172, in timed\n    return perform(*args, **kwargs)\n           ^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/tmp/pantheon-worker-worktrees/pantheon/dev-fix-b35d37e9077fd32d/modules/listing/application/native_intake_source_policy_recheck.py\", line 180, in _waiting\n    self.source._input_binding(intake, event, payload[\"intake_version\"], producer, pending=False, before=before)\n  File \"/tmp/pantheon-worker-worktrees/pantheon/dev-fix-b35d37e9077fd32d/modules/listing/application/native_intake_source_policy.py\", line 307, in _input_binding\n    _, started, digest = owner._event(intake[\"tenant_id\"], admitted[\"event_id\"])\n                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/tmp/pantheon-worker-worktrees/pantheon/dev-fix-b35d37e9077fd32d/modules/listing/application/native_intake_identity.py\", line 185, in _event\n    prior = NativeIntakeStartOwner(self.graph)._committed_result(delivery, tenant, generation) if delivery else None\n            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/tmp/pantheon-worker-worktrees/pantheon/dev-fix-b35d37e9077fd32d/modules/listing/application/native_intake_start.py\", line 421, in _committed_result\n    terminal_rows.finish()\n  File \"/tmp/pantheon-worker-worktrees/pantheon/dev-fix-b35d37e9077fd32d/modules/listing/application/native_intake_terminal_evidenc"
+          }
+        ],
+        "fail_trace_summary": {
+          "phase": "call",
+          "kind": "http",
+          "status": 409,
+          "sql_count": 78,
+          "deadline_sql_count": 28,
+          "elapsed_ms": 1262.69,
+          "root_remaining_end_ms": -247.09,
+          "consec_deadline_runs": [],
+          "host_load": [
+            9.53,
+            8.29,
+            7.45
+          ]
+        }
+      },
+      "comparison_note": "Passed in sixth_dispatch diag-2nodes.xml (57.877s, consec=[], min rem +152.92ms); failed in seventh_dispatch command_closure.xml at idx 45 (409 NATIVE_RECHECK_CURRENT_PROOF_CONFLICT); reproduced in eighth_dispatch over121-0ms-clean at idx 86 (409 NATIVE_COMMAND_ROOT_DEADLINE_EXPIRED, consec=[], load 7.52, slow_queries in require_clear). No source-policy, job-fence, or historical-closure defect found."
+    },
+    "assisted_entry_requests_4_individual": [
+      {
+        "slug": "req_1",
+        "name": "test_dual_sql_staff_steward_roles_keep_the_matrixs_staff_ownership_and_audit_role[True]",
+        "time_s": 6.898,
+        "outcome": "passed",
+        "junit_path": "/home/lupin/odayplus/.orchestrator/worker-runtime/scratch/antigravity-20261228T040908Z-26f56e9b/req_1.xml",
+        "junit_sha256": "c1d2f732a74efa19a47277c07c7ad59ed89a9a8a33185daa2a3388a54dc90208",
+        "min_root_remaining_ms": 452.07,
+        "consec_deadline_runs": [],
+        "pre_http_exceptions": []
+      },
+      {
+        "slug": "req_2",
+        "name": "test_request_and_replay_require_both_current_human_and_current_manual_source[http_role-True]",
+        "time_s": 8.095,
+        "outcome": "passed",
+        "junit_path": "/home/lupin/odayplus/.orchestrator/worker-runtime/scratch/antigravity-20261228T040908Z-26f56e9b/req_2.xml",
+        "junit_sha256": "02475f406f5f2c9862bbdf31ffe6f4ee051e9f4a54dbf9db1425cc038be5bee0",
+        "min_root_remaining_ms": 502.04,
+        "consec_deadline_runs": [],
+        "pre_http_exceptions": [
+          {
+            "boundary": "_assisted_errors",
+            "exc_type": "HTTPException",
+            "exc_msg": "403: ROLE_DENIED"
+          }
+        ]
+      },
+      {
+        "slug": "req_3",
+        "name": "test_request_and_replay_require_both_current_human_and_current_manual_source[sql_role-False]",
+        "time_s": 9.79,
+        "outcome": "passed",
+        "junit_path": "/home/lupin/odayplus/.orchestrator/worker-runtime/scratch/antigravity-20261228T040908Z-26f56e9b/req_3.xml",
+        "junit_sha256": "952505506a60836ba51b2cd78303fc4922800c71f88c75a16c3831fb0336e262",
+        "min_root_remaining_ms": 518.9,
+        "consec_deadline_runs": [],
+        "pre_http_exceptions": [
+          {
+            "boundary": "_assisted_errors",
+            "exc_type": "HTTPException",
+            "exc_msg": "403: ROLE_DENIED"
+          }
+        ]
+      },
+      {
+        "slug": "req_4",
+        "name": "test_request_and_replay_require_both_current_human_and_current_manual_source[sql_role-True]",
+        "time_s": 6.489,
+        "outcome": "passed",
+        "junit_path": "/home/lupin/odayplus/.orchestrator/worker-runtime/scratch/antigravity-20261228T040908Z-26f56e9b/req_4.xml",
+        "junit_sha256": "ff2e1c9bc4eed4447b797d1bdecaeb4ac85852e2ec7fb0bbed52f07c2a600c70",
+        "min_root_remaining_ms": 534.91,
+        "consec_deadline_runs": [],
+        "pre_http_exceptions": [
+          {
+            "boundary": "_assisted_errors",
+            "exc_type": "HTTPException",
+            "exc_msg": "403: ROLE_DENIED"
+          }
+        ]
+      }
+    ],
+    "broad_remaining_11_serial": {
+      "totals": {
+        "files_planned": 11,
+        "files_completed": 11,
+        "files_timed_out": 0,
+        "tests": 440,
+        "passed": 430,
+        "failures": 4,
+        "errors": 6,
+        "skipped": 0
+      },
+      "files": [
+        {
+          "slug": "assisted_entry_requests",
+          "file": "tests/integration/test_native_intake_assisted_entry_requests_postgresql.py",
+          "expected_cases": 127,
+          "status": "completed",
+          "returncode": 1,
+          "elapsed_seconds": 829.755,
+          "load_before": [
+            6.17,
+            7.44,
+            7.31
+          ],
+          "load_after": [
+            8.03,
+            7.14,
+            6.99
+          ],
+          "junit_sha256": "4e47e6c7c38d4f9e94eef9c1a925452c38189c5657668e7e63469916ed969aad",
+          "junit_counts": {
+            "tests": 127,
+            "passed": 125,
+            "failures": 2,
+            "errors": 0,
+            "skipped": 0
+          },
+          "issues": [
+            {
+              "classname": "tests.integration.test_native_intake_assisted_entry_requests_postgresql",
+              "name": "test_manual_source_scope_is_proved_for_the_actual_case_not_just_the_tenant",
+              "outcome": "failure",
+              "time_s": 14.545,
+              "message": "modules.listing.application.native_intake_source_policy.NativeIntakeSourcePolicyConflict: NATIVE_SOURCE_POLICY_ADMISSION_DEADLINE_EXPIRED",
+              "traceback_head": "tests/integration/test_native_intake_assisted_entry_requests_postgresql.py:685: in test_manual_source_scope_is_proved_for_the_actual_case_not_just_the_tenant\n    _, waiting = advance(source_id, \"scoped-positive-001\", scope={\"brand_id\": brand})\n                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\ntests/integration/test_native_intake_assisted_entry_requests_postgresql.py:534: in advance_to_policy\n    p_job = source_owner.admit_event(tenant, identified[\"outbox_event_id\"])\n            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nmodules/listing/application/native_intake_source_policy.py:373: in admit_event\n    before()\nmodules/listing/application/native_intake_pending_commands.py:88: in __call__\n    self.source._admission_budget(self.deadline"
+            },
+            {
+              "classname": "tests.integration.test_native_intake_assisted_entry_requests_postgresql",
+              "name": "test_a_command_that_loses_the_audit_chain_race_can_be_sent_again[assisted]",
+              "outcome": "failure",
+              "time_s": 8.684,
+              "message": "AssertionError: assert 409 in {200, 202}\n +  where 409 = <Response [409 Conflict]>.status_code\n +    where <Response [409 Conflict]> = <function native_command.<locals>.<lambda> at 0x7c61e793a840>()\n +      where <function native_command.<locals>.<lambda> at 0x7c61e793a840> = namespace(name='assisted', ids={'tenant': '3946919b-c6e6-4d66-9acf-f9d1a37a9fe6', 'actor': 'a202c926-7da7-46b8-a857-441437d",
+              "traceback_head": "tests/integration/test_native_intake_assisted_entry_requests_postgresql.py:969: in test_a_command_that_loses_the_audit_chain_race_can_be_sent_again\n    assert case.send().status_code in {200, 202}\nE   AssertionError: assert 409 in {200, 202}\nE    +  where 409 = <Response [409 Conflict]>.status_code\nE    +    where <Response [409 Conflict]> = <function native_command.<locals>.<lambda> at 0x7c61e793a840>()\nE    +      where <function native_command.<locals>.<lambda> at 0x7c61e793a840> = namespace(name='assisted', ids={'tenant': '3946919b-c6e6-4d66-9acf-f9d1a37a9fe6', 'actor': 'a202c926-7da7-46b8-a857-441437df5183', 'reviewer': '1dc86186-4f78-432b-bcdf-68ad97b98216', 'intake': 'cd266446-ab1d-4680-a1be-0f302b895894', 'case': 'a1753b8b-73a6-456e-bfc8-86d96d445a2e', 'decision': '014111a3-318e-4e"
+            }
+          ]
+        },
+        {
+          "slug": "source_policy",
+          "file": "tests/integration/test_native_intake_source_policy_postgresql.py",
+          "expected_cases": 124,
+          "status": "completed",
+          "returncode": 1,
+          "elapsed_seconds": 777.082,
+          "load_before": [
+            8.03,
+            7.14,
+            6.99
+          ],
+          "load_after": [
+            6.35,
+            8.58,
+            8.79
+          ],
+          "junit_sha256": "3201f616e0a6129590794f71e8917a92ecfa3629a74438de16601c0e288c386b",
+          "junit_counts": {
+            "tests": 124,
+            "passed": 123,
+            "failures": 1,
+            "errors": 0,
+            "skipped": 0
+          },
+          "issues": [
+            {
+              "classname": "tests.integration.test_native_intake_source_policy_postgresql",
+              "name": "test_AUTH_default_worker_requires_distinct_current_manual_approval[absent]",
+              "outcome": "failure",
+              "time_s": 20.649,
+              "message": "modules.listing.application.native_intake_source_policy.NativeIntakeSourcePolicyConflict: NATIVE_SOURCE_POLICY_ADMISSION_DEADLINE_EXPIRED",
+              "traceback_head": "tests/integration/test_native_intake_source_policy_postgresql.py:265: in test_AUTH_default_worker_requires_distinct_current_manual_approval\n    submission, _, receipt = prepare(source_policy_case)\n                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^\ntests/integration/test_native_intake_source_policy_postgresql.py:128: in prepare\n    receipt = owner.admit_event(ids[\"tenant\"], result[\"outbox_event_id\"]) if admit else None\n              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nmodules/listing/application/native_intake_source_policy.py:367: in admit_event\n    _, event, event_hash, producer = self._event(tenant, event_id, before=before)\n                                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nmodules/listing/application/native_intake_source_policy"
+            }
+          ]
+        },
+        {
+          "slug": "source_policy_budget",
+          "file": "tests/integration/test_native_intake_source_policy_budget_postgresql.py",
+          "expected_cases": 5,
+          "status": "completed",
+          "returncode": 0,
+          "elapsed_seconds": 74.91,
+          "load_before": [
+            6.0,
+            8.43,
+            8.74
+          ],
+          "load_after": [
+            8.94,
+            8.55,
+            8.74
+          ],
+          "junit_sha256": "16603a73db974502c3700e5d58e3aad15ed02d0473f1701419885c305e2a97ab",
+          "junit_counts": {
+            "tests": 5,
+            "passed": 5,
+            "failures": 0,
+            "errors": 0,
+            "skipped": 0
+          },
+          "issues": []
+        },
+        {
+          "slug": "assisted_entry_controls",
+          "file": "tests/integration/test_native_intake_assisted_entry_controls_postgresql.py",
+          "expected_cases": 31,
+          "status": "completed",
+          "returncode": 0,
+          "elapsed_seconds": 158.276,
+          "load_before": [
+            8.94,
+            8.55,
+            8.74
+          ],
+          "load_after": [
+            9.62,
+            10.14,
+            9.4
+          ],
+          "junit_sha256": "8e365b6ca2db7d7c6c993d9539aa33522016e48c927980c1c43f425cec850f1d",
+          "junit_counts": {
+            "tests": 31,
+            "passed": 31,
+            "failures": 0,
+            "errors": 0,
+            "skipped": 0
+          },
+          "issues": []
+        },
+        {
+          "slug": "requester_authority",
+          "file": "tests/integration/test_native_intake_requester_authority_postgresql.py",
+          "expected_cases": 30,
+          "status": "completed",
+          "returncode": 0,
+          "elapsed_seconds": 85.151,
+          "load_before": [
+            9.62,
+            10.14,
+            9.4
+          ],
+          "load_after": [
+            7.71,
+            9.28,
+            9.16
+          ],
+          "junit_sha256": "bf00a6d68a177f3b5c5ca07314ad463849bd144fd9d7939a4bcf3251a9402d5b",
+          "junit_counts": {
+            "tests": 30,
+            "passed": 30,
+            "failures": 0,
+            "errors": 0,
+            "skipped": 0
+          },
+          "issues": []
+        },
+        {
+          "slug": "parser_input",
+          "file": "tests/integration/test_native_intake_parser_input_postgresql.py",
+          "expected_cases": 6,
+          "status": "completed",
+          "returncode": 0,
+          "elapsed_seconds": 106.927,
+          "load_before": [
+            7.71,
+            9.28,
+            9.16
+          ],
+          "load_after": [
+            7.36,
+            8.63,
+            8.93
+          ],
+          "junit_sha256": "51e925c9b28b2eda68f850deba009b2a312a2280d58cfcab265ee8fd70657eb5",
+          "junit_counts": {
+            "tests": 6,
+            "passed": 6,
+            "failures": 0,
+            "errors": 0,
+            "skipped": 0
+          },
+          "issues": []
+        },
+        {
+          "slug": "nested_producer_budgets",
+          "file": "tests/integration/test_native_intake_nested_producer_budgets_postgresql.py",
+          "expected_cases": 7,
+          "status": "completed",
+          "returncode": 1,
+          "elapsed_seconds": 107.97,
+          "load_before": [
+            7.36,
+            8.63,
+            8.93
+          ],
+          "load_after": [
+            9.27,
+            8.74,
+            8.93
+          ],
+          "junit_sha256": "cae3bbeb445f8332e2e22de1644bc56ba73b963102013992c457c115a364b311",
+          "junit_counts": {
+            "tests": 7,
+            "passed": 6,
+            "failures": 0,
+            "errors": 1,
+            "skipped": 0
+          },
+          "issues": [
+            {
+              "classname": "tests.integration.test_native_intake_nested_producer_budgets_postgresql",
+              "name": "test_unknown_callback_completes_before_every_actual_legacy_producer_read[source]",
+              "outcome": "error",
+              "time_s": 8.556,
+              "message": "failed on setup with \"AssertionError: {'status': 'FAILED', 'attempt': 1, 'max_attempts': 3, 'last_error': '{\"code\":\"NATIVE_ASSISTED_FAILED\",\"error_class\":\"NativeAssistedEntryConflict\"}'}\nassert (<JobStatus.FAILED: 'failed'> == <JobStatus.QUEUED: 'queued'>\n  \n  - queued\n  + failed)\"",
+              "traceback_head": "tests/integration/test_native_intake_parser_admission_postgresql.py:200: in parser_admission_case\n    result = drive_upstream(\ntests/integration/test_native_intake_source_policy_postgresql.py:94: in drive_upstream\n    assert delivery.status == JobStatus.QUEUED and delivery.delivery_state == JobDeliveryState.RETRYING, job\nE   AssertionError: {'status': 'FAILED', 'attempt': 1, 'max_attempts': 3, 'last_error': '{\"code\":\"NATIVE_ASSISTED_FAILED\",\"error_class\":\"NativeAssistedEntryConflict\"}'}\nE   assert (<JobStatus.FAILED: 'failed'> == <JobStatus.QUEUED: 'queued'>\nE     \nE     - queued\nE     + failed)"
+            }
+          ]
+        },
+        {
+          "slug": "assisted_entry_history",
+          "file": "tests/integration/test_native_intake_assisted_entry_history_postgresql.py",
+          "expected_cases": 11,
+          "status": "completed",
+          "returncode": 0,
+          "elapsed_seconds": 103.48,
+          "load_before": [
+            9.27,
+            8.74,
+            8.93
+          ],
+          "load_after": [
+            7.8,
+            8.31,
+            8.75
+          ],
+          "junit_sha256": "3edba9c700079131a790cec23c57371ee4834bc96897ff96470eb4d1a6c0d4b3",
+          "junit_counts": {
+            "tests": 11,
+            "passed": 11,
+            "failures": 0,
+            "errors": 0,
+            "skipped": 0
+          },
+          "issues": []
+        },
+        {
+          "slug": "parser_history_rows",
+          "file": "tests/integration/test_native_intake_parser_history_rows_postgresql.py",
+          "expected_cases": 31,
+          "status": "completed",
+          "returncode": 1,
+          "elapsed_seconds": 313.577,
+          "load_before": [
+            7.8,
+            8.31,
+            8.75
+          ],
+          "load_after": [
+            8.9,
+            8.65,
+            8.73
+          ],
+          "junit_sha256": "5599b95e44005a40ef478962bd5ded73ba16afef588788b9b99af48a6b278a16",
+          "junit_counts": {
+            "tests": 31,
+            "passed": 25,
+            "failures": 1,
+            "errors": 5,
+            "skipped": 0
+          },
+          "issues": [
+            {
+              "classname": "tests.integration.test_native_intake_parser_history_rows_postgresql",
+              "name": "test_batched_audit_preserves_every_original_SQL_predicate[resource_type-unexpected-resource-admission]",
+              "outcome": "error",
+              "time_s": 5.341,
+              "message": "failed on setup with \"modules.listing.application.native_intake_assisted_entry_policy.NativeAssistedEntryConflict: NATIVE_COMMAND_ROOT_DEADLINE_EXPIRED\"",
+              "traceback_head": "tests/integration/test_native_intake_parser_admission_postgresql.py:193: in parser_admission_case\n    reserved = manual.admit_event(ids[\"tenant\"], response.json()[\"request_id\"])\n               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nmodules/listing/application/native_intake_assisted_entry.py:214: in admit_event\n    before()\nmodules/listing/application/native_intake_pending_commands.py:87: in __call__\n    self.check_in_memory()\nmodules/listing/application/native_intake_pending_commands.py:84: in check_in_memory\n    raise NativeAssistedEntryConflict(\"NATIVE_COMMAND_ROOT_DEADLINE_EXPIRED\")\nE   modules.listing.application.native_intake_assisted_entry_policy.NativeAssistedEntryConflict: NATIVE_COMMAND_ROOT_DEADLINE_EXPIRED"
+            },
+            {
+              "classname": "tests.integration.test_native_intake_parser_history_rows_postgresql",
+              "name": "test_batched_audit_preserves_every_original_SQL_predicate[resource_type-unexpected-resource-acceptance]",
+              "outcome": "error",
+              "time_s": 9.518,
+              "message": "failed on setup with \"modules.listing.application.native_intake_source_policy.NativeIntakeSourcePolicyConflict: NATIVE_SOURCE_POLICY_ADMISSION_DEADLINE_EXPIRED\"",
+              "traceback_head": "tests/integration/test_native_intake_parser_admission_postgresql.py:193: in parser_admission_case\n    reserved = manual.admit_event(ids[\"tenant\"], response.json()[\"request_id\"])\n               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nmodules/listing/application/native_intake_assisted_entry.py:192: in admit_event\n    self._human(request, intake, before)\nmodules/listing/application/native_intake_assisted_entry.py:137: in _human\n    principal = current_native_assisted_principal(self.engine, request.event[\"payload\"][\"requested_by\"], intake,\nmodules/listing/application/native_intake_requester_authority.py:166: in current_native_assisted_principal\n    principal = _current_native_requester_profile(engine, subject_id, intake, before=before)\n                ^^^^^^^^^^^^^^^^^"
+            },
+            {
+              "classname": "tests.integration.test_native_intake_parser_history_rows_postgresql",
+              "name": "test_batched_audit_preserves_every_original_SQL_predicate[resource_type-unexpected-resource-completion]",
+              "outcome": "error",
+              "time_s": 17.082,
+              "message": "failed on setup with \"modules.listing.application.native_intake_source_policy.NativeIntakeSourcePolicyConflict: NATIVE_SOURCE_POLICY_ADMISSION_DEADLINE_EXPIRED\"",
+              "traceback_head": "modules/listing/application/native_intake_assisted_entry_runtime.py:117: in execute\n    verified, upload, bucket = io.capture()\n                               ^^^^^^^^^^^^\nmodules/listing/application/native_intake_assisted_entry_io.py:169: in capture\n    bucket, _ = self.call(\"gcs_bucket\", {}, lambda deadline: self.storage.bucket_info(self.policy.storage, deadline=deadline))\n                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nmodules/listing/application/native_intake_assisted_entry_io.py:162: in call\n    self._finish(intent, success=True)\nmodules/listing/application/native_intake_assisted_entry_io.py:131: in _finish\n    self.owner.quota.release(NativeRetrievalReservation(**intent[\"reservation\"]), process_reaped=True"
+            },
+            {
+              "classname": "tests.integration.test_native_intake_parser_history_rows_postgresql",
+              "name": "test_batched_audit_preserves_every_original_SQL_predicate[action-intake.parser_admitted.v1-request]",
+              "outcome": "error",
+              "time_s": 21.943,
+              "message": "failed on setup with \"psycopg.errors.QueryCanceled: canceling statement due to statement timeout\"",
+              "traceback_head": "modules/listing/application/native_intake_assisted_entry_runtime.py:117: in execute\n    verified, upload, bucket = io.capture()\n                               ^^^^^^^^^^^^\nmodules/listing/application/native_intake_assisted_entry_io.py:169: in capture\n    bucket, _ = self.call(\"gcs_bucket\", {}, lambda deadline: self.storage.bucket_info(self.policy.storage, deadline=deadline))\n                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nmodules/listing/application/native_intake_assisted_entry_io.py:162: in call\n    self._finish(intent, success=True)\nmodules/listing/application/native_intake_assisted_entry_io.py:125: in _finish\n    state = self._fresh(settlement=True)\n            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nmodules/listing/app"
+            },
+            {
+              "classname": "tests.integration.test_native_intake_parser_history_rows_postgresql",
+              "name": "test_batched_audit_preserves_every_original_SQL_predicate[action-intake.parser_admitted.v1-admission]",
+              "outcome": "error",
+              "time_s": 13.462,
+              "message": "failed on setup with \"modules.listing.application.native_intake_source_policy.NativeIntakeSourcePolicyConflict: NATIVE_SOURCE_POLICY_ADMISSION_DEADLINE_EXPIRED\"",
+              "traceback_head": "tests/integration/test_native_intake_parser_admission_postgresql.py:174: in parser_admission_case\n    reserved = source_owner.admit_event(ids[\"tenant\"], identified[\"outbox_event_id\"])\n               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nmodules/listing/application/native_intake_source_policy.py:431: in admit_event\n    before()\nmodules/listing/application/native_intake_pending_commands.py:88: in __call__\n    self.source._admission_budget(self.deadline)\nmodules/listing/application/native_intake_source_policy.py:179: in _admission_budget\n    raise NativeIntakeSourcePolicyConflict(\"NATIVE_SOURCE_POLICY_ADMISSION_DEADLINE_EXPIRED\")\nE   modules.listing.application.native_intake_source_policy.NativeIntakeSourcePolicyConflict: NATIVE_SOURCE_POLICY_ADMISSION_DEADLIN"
+            },
+            {
+              "classname": "tests.integration.test_native_intake_parser_history_rows_postgresql",
+              "name": "test_batch_and_original_reader_prove_identical_actual_history_with_fewer_SQL_guards",
+              "outcome": "failure",
+              "time_s": 6.982,
+              "message": "assert (95 - 83) == 14\n +  where 95 = len([\"WITH observed AS MATERIALIZED (SELECT clock_timestamp() AS observed_at), remaining AS MATERIALIZED (SELECT floor(EXTRACT(EPOCH FROM (?::timestamptz-observed_at))*1000)::bigint-1 AS ms FROM observed) SELECT ms AS remaining_ms, CASE WHEN ms>=1 THEN set_config('statement_timeout',ms::text||'ms',true) END AS statement_timeout, CASE WHEN ms>=1 THEN set_config",
+              "traceback_head": "tests/integration/test_native_intake_parser_history_rows_postgresql.py:180: in test_batch_and_original_reader_prove_identical_actual_history_with_fewer_SQL_guards\n    assert len(traces[0]) - len(traces[1]) == 14\nE   assert (95 - 83) == 14\nE    +  where 95 = len([\"WITH observed AS MATERIALIZED (SELECT clock_timestamp() AS observed_at), remaining AS MATERIALIZED (SELECT floor(EXTRACT(EPOCH FROM (?::timestamptz-observed_at))*1000)::bigint-1 AS ms FROM observed) SELECT ms AS remaining_ms, CASE WHEN ms>=1 THEN set_config('statement_timeout',ms::text||'ms',true) END AS statement_timeout, CASE WHEN ms>=1 THEN set_config('lock_timeout',ms::text||'ms',true) END AS lock_timeout FROM remaining\", \"SELECT current_setting('transaction_isolation') AS isolation, current_setting('app.tenant_id',true) AS te"
+            }
+          ]
+        },
+        {
+          "slug": "terminal_evidence",
+          "file": "tests/integration/test_native_intake_terminal_evidence_postgresql.py",
+          "expected_cases": 33,
+          "status": "completed",
+          "returncode": 0,
+          "elapsed_seconds": 303.476,
+          "load_before": [
+            8.9,
+            8.65,
+            8.73
+          ],
+          "load_after": [
+            8.57,
+            8.69,
+            8.7
+          ],
+          "junit_sha256": "7eeb146067e03fc966be74451b7d381f38206989eb173fe0508cf5238434eea6",
+          "junit_counts": {
+            "tests": 33,
+            "passed": 33,
+            "failures": 0,
+            "errors": 0,
+            "skipped": 0
+          },
+          "issues": []
+        },
+        {
+          "slug": "parser_admission",
+          "file": "tests/integration/test_native_intake_parser_admission_postgresql.py",
+          "expected_cases": 35,
+          "status": "completed",
+          "returncode": 0,
+          "elapsed_seconds": 273.985,
+          "load_before": [
+            8.57,
+            8.69,
+            8.7
+          ],
+          "load_after": [
+            5.63,
+            7.64,
+            8.31
+          ],
+          "junit_sha256": "aa055b2563bb62e5f3b6761570ad9829f69f3107587759796d28293304757308",
+          "junit_counts": {
+            "tests": 35,
+            "passed": 35,
+            "failures": 0,
+            "errors": 0,
+            "skipped": 0
+          },
+          "issues": []
+        }
+      ]
+    },
+    "combined_13_serial_broad_seventh_plus_eighth": {
+      "tests": 533,
+      "passed": 522,
+      "failures": 5,
+      "errors": 6,
+      "skipped": 0,
+      "note": "Combines seventh_dispatch files 1-2 (command_closure 50P/1F, assisted_entry_execution 42P/0F) with eighth_dispatch files 3-13 (430P/4F/6E). Pre-fix product head 89985cd3."
+    },
+    "inventory_48_cross_reference": {
+      "eighth_dispatch_11_broad_only": {
+        "passed_count": 28,
+        "passed_ids": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          10,
+          11,
+          12,
+          13,
+          15,
+          17,
+          19,
+          20,
+          23,
+          24,
+          25,
+          26,
+          27,
+          28,
+          31,
+          33,
+          36,
+          38,
+          40,
+          47
+        ],
+        "failed_or_errored": [
+          {
+            "id": 9,
+            "test": "test_manual_source_scope_is_proved_for_the_actual_case_not_just_the_tenant",
+            "source": "assisted_entry_requests",
+            "outcome": "failure"
+          }
+        ],
+        "unmatched_ids": [
+          14,
+          16,
+          18,
+          21,
+          22,
+          29,
+          30,
+          32,
+          34,
+          35,
+          37,
+          39,
+          41,
+          42,
+          43,
+          44,
+          45,
+          46,
+          48
+        ]
+      },
+      "serial_13_broad_seventh_plus_eighth": {
+        "passed_count": 45,
+        "passed_ids": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15,
+          16,
+          17,
+          18,
+          19,
+          20,
+          22,
+          23,
+          24,
+          25,
+          26,
+          27,
+          28,
+          29,
+          30,
+          31,
+          32,
+          33,
+          35,
+          36,
+          37,
+          38,
+          39,
+          40,
+          41,
+          42,
+          43,
+          44,
+          45,
+          46,
+          47,
+          48
+        ],
+        "failed_or_errored": [
+          {
+            "id": 9,
+            "test": "test_manual_source_scope_is_proved_for_the_actual_case_not_just_the_tenant",
+            "source": "assisted_entry_requests",
+            "outcome": "failure"
+          },
+          {
+            "id": 21,
+            "test": "test_over_121_real_withdrawals_across_both_lanes_allow_new_work_and_partition_progress",
+            "source": "seventh_command_closure",
+            "outcome": "failure"
+          }
+        ],
+        "unmatched_ids": [
+          34
+        ]
+      },
+      "case_34_parameterization_note": "Inventory #34 (test_final_admission_check_retains_the_earlier_source_deadline) was parameterized into [new] and [replay]; both PASSED in eighth_dispatch broad_parser_admission.xml."
+    },
+    "regression_caught_and_fixed": {
+      "failing_test": "tests/integration/test_native_intake_parser_history_rows_postgresql.py::test_batch_and_original_reader_prove_identical_actual_history_with_fewer_SQL_guards",
+      "symptom": "assert (95 - 83) == 14 (delta 12 instead of 14)",
+      "root_cause": "89985cd3 combined SHOW transaction_isolation and SELECT current_setting('app.tenant_id',true) in NativeAssistedEntryRequestProof._envelope_with_parent unbatched branch, removing 2 queries (1 SQL + 1 deadline SQL) from traces[0] without changing batched traces[1].",
+      "fix": "Reverted ONLY lines 104-108 of modules/listing/application/native_intake_assisted_entry_request_proof.py back to the two original root checks; kept _check_pure_boundary(before) return checks; updated unit test test_assisted_request_proof_uses_pure_return_boundary_and_retains_root_checks in tests/security/test_native_intake_parser_prerequisites.py (len(unknown)==7)."
+    },
+    "post_fix_verification": {
+      "ruff_check": "All checks passed",
+      "prerequisites": {
+        "junit_path": "/home/lupin/odayplus/.orchestrator/worker-runtime/scratch/antigravity-20261228T040908Z-26f56e9b/post_fix_prerequisites.xml",
+        "junit_sha256": "cce7cdc8db121fdd445b77380c79a6b1837c62856c39d476da2141c3dcec659d",
+        "counts": {
+          "tests": 36,
+          "passed": 36,
+          "failures": 0,
+          "errors": 0,
+          "skipped": 0
+        }
+      },
+      "parser_history_rows_delta": {
+        "junit_path": "/home/lupin/odayplus/.orchestrator/worker-runtime/scratch/antigravity-20261228T040908Z-26f56e9b/post_fix_parser_history_rows_delta.xml",
+        "junit_sha256": "88466d977d5f3881b790faecdb49457743fca35923864f68ae921750a083533e",
+        "counts": {
+          "tests": 1,
+          "passed": 1,
+          "failures": 0,
+          "errors": 0,
+          "skipped": 0
+        }
+      },
+      "parser_history_rows_full": {
+        "junit_path": "/home/lupin/odayplus/.orchestrator/worker-runtime/scratch/antigravity-20261228T040908Z-26f56e9b/post_fix_parser_history_rows.xml",
+        "junit_sha256": "7637649d1841207cb85fb94bd5bcf2af95d94dae69b7b914b39b8aa5ec988d1a",
+        "counts": {
+          "tests": 31,
+          "passed": 31,
+          "failures": 0,
+          "errors": 0,
+          "skipped": 0
+        }
+      },
+      "parser_admission": {
+        "junit_path": "/home/lupin/odayplus/.orchestrator/worker-runtime/scratch/antigravity-20261228T040908Z-26f56e9b/post_fix_parser_admission.xml",
+        "junit_sha256": "b310a8b5ba20b1176f8735b175ed797315651afed3b8da80223d006e83d61871",
+        "counts": {
+          "tests": 35,
+          "passed": 32,
+          "failures": 0,
+          "errors": 3,
+          "skipped": 0
+        },
+        "setup_errors": [
+          {
+            "name": "test_explicit_parser_attempt_cap_is_written_to_actual_canonical_physical_queue[1]",
+            "message": "failed on setup with \"AssertionError: {'status': 'FAILED', 'attempt': 0, 'max_attempts': 3, 'last_error': '{\"code\":\"NATIVE_ASSISTED_FAILED\",\"error_class\":\"NativeIntakeSourcePolicyConflict\"}'}\nassert (<JobStatus.FAILED: 'failed'> == <JobStatus.QUEUED: 'queued'>\n  \n  - queued\n  + failed)\""
+          },
+          {
+            "name": "test_actual_admission_rows_cannot_substitute_labels_for_original_provenance[policy]",
+            "message": "failed on setup with \"modules.listing.application.native_intake_source_policy.NativeIntakeSourcePolicyConflict: NATIVE_SOURCE_POLICY_ADMISSION_DEADLINE_EXPIRED\""
+          },
+          {
+            "name": "test_owned_accepted_history_survives_current_authority_loss_without_authorizing_more_work[registry]",
+            "message": "failed on setup with \"AssertionError: {\"detail\":\"NATIVE_COMMAND_ROOT_DEADLINE_EXPIRED\"}\nassert 409 == 202\n +  where 409 = <Response [409 Conflict]>.status_code\""
+          }
+        ]
+      }
+    },
+    "matched_clean_pg_post_fix": {
+      "matrix": [
+        {
+          "label": "matched-baseline-0ms",
+          "variant": "baseline",
+          "delay_ms": 0,
+          "returncode": 0,
+          "elapsed_seconds": 47.049,
+          "junit_sha256": "6a734bcf9ea2a23430e7a0da0710ac21d3e646b9885c24a280847e97e2480b48",
+          "junit_counts": {
+            "tests": 3,
+            "passed": 3,
+            "failures": 0,
+            "errors": 0,
+            "skipped": 0
+          },
+          "operations": [
+            {
+              "node": "test_admission_writes_roll_back_together_when_final_authority_or_audit_is_lost[key_after_enqueue]",
+              "phase": "call",
+              "kind": "parser_admit",
+              "status": null,
+              "sql_count": 149,
+              "deadline_sql_count": 72,
+              "consec_deadline_runs": [
+                4,
+                2,
+                3,
+                4,
+                2,
+                2
+              ],
+              "elapsed_ms": 212.44,
+              "root_remaining_end_ms": 540.53,
+              "error": "NativeParserUnavailable:NATIVE_PARSER_SIGNING_KEY_UNAVAILABLE",
+              "parser_enqueue_reached": true
+            },
+            {
+              "node": "test_closed_human_input_and_exact_replay_intent[changed_replay]",
+              "phase": "setup",
+              "kind": "http",
+              "status": 202,
+              "sql_count": 117,
+              "deadline_sql_count": 47,
+              "consec_deadline_runs": [
+                3,
+                4,
+                4,
+                2,
+                2,
+                2,
+                2,
+                2,
+                2
+              ],
+              "elapsed_ms": 240.58,
+              "root_remaining_end_ms": 551.44,
+              "error": null,
+              "parser_enqueue_reached": false
+            },
+            {
+              "node": "test_closed_human_input_and_exact_replay_intent[changed_replay]",
+              "phase": "call",
+              "kind": "http",
+              "status": 202,
+              "sql_count": 138,
+              "deadline_sql_count": 64,
+              "consec_deadline_runs": [
+                3,
+                2,
+                2,
+                2,
+                2,
+                2
+              ],
+              "elapsed_ms": 222.99,
+              "root_remaining_end_ms": 533.4,
+              "error": null,
+              "parser_enqueue_reached": false
+            },
+            {
+              "node": "test_closed_human_input_and_exact_replay_intent[changed_replay]",
+              "phase": "call",
+              "kind": "http",
+              "status": 409,
+              "sql_count": 82,
+              "deadline_sql_count": 40,
+              "consec_deadline_runs": [
+                3,
+                2,
+                2
+              ],
+              "elapsed_ms": 124.19,
+              "root_remaining_end_ms": 630.95,
+              "error": null,
+              "parser_enqueue_reached": false
+            },
+            {
+              "node": "test_request_and_replay_require_both_current_human_and_current_manual_source[disabled-True]",
+              "phase": "setup",
+              "kind": "http",
+              "status": 202,
+              "sql_count": 117,
+              "deadline_sql_count": 47,
+              "consec_deadline_runs": [
+                3,
+                4,
+                4,
+                2,
+                2,
+                2,
+                2,
+                2,
+                2
+              ],
+              "elapsed_ms": 227.7,
+              "root_remaining_end_ms": 563.31,
+              "error": null,
+              "parser_enqueue_reached": false
+            },
+            {
+              "node": "test_request_and_replay_require_both_current_human_and_current_manual_source[disabled-True]",
+              "phase": "call",
+              "kind": "http",
+              "status": 202,
+              "sql_count": 138,
+              "deadline_sql_count": 64,
+              "consec_deadline_runs": [
+                3,
+                2,
+                2,
+                2,
+                2,
+                2
+              ],
+              "elapsed_ms": 251.69,
+              "root_remaining_end_ms": 505.37,
+              "error": null,
+              "parser_enqueue_reached": false
+            },
+            {
+              "node": "test_request_and_replay_require_both_current_human_and_current_manual_source[disabled-True]",
+              "phase": "call",
+              "kind": "http",
+              "status": 403,
+              "sql_count": 12,
+              "deadline_sql_count": 3,
+              "consec_deadline_runs": [],
+              "elapsed_ms": 12.42,
+              "root_remaining_end_ms": 743.1,
+              "error": null,
+              "parser_enqueue_reached": false
+            }
+          ]
+        },
+        {
+          "label": "matched-candidate-0ms",
+          "variant": "candidate",
+          "delay_ms": 0,
+          "returncode": 0,
+          "elapsed_seconds": 44.098,
+          "junit_sha256": "a129dfc04eb079e15ab134e3962610eaa4548a6dc9d3a6767b9e920656918e85",
+          "junit_counts": {
+            "tests": 3,
+            "passed": 3,
+            "failures": 0,
+            "errors": 0,
+            "skipped": 0
+          },
+          "operations": [
+            {
+              "node": "test_admission_writes_roll_back_together_when_final_authority_or_audit_is_lost[key_after_enqueue]",
+              "phase": "call",
+              "kind": "parser_admit",
+              "status": null,
+              "sql_count": 135,
+              "deadline_sql_count": 59,
+              "consec_deadline_runs": [],
+              "elapsed_ms": 324.94,
+              "root_remaining_end_ms": 434.25,
+              "error": "NativeParserUnavailable:NATIVE_PARSER_SIGNING_KEY_UNAVAILABLE",
+              "parser_enqueue_reached": true
+            },
+            {
+              "node": "test_closed_human_input_and_exact_replay_intent[changed_replay]",
+              "phase": "setup",
+              "kind": "http",
+              "status": 202,
+              "sql_count": 92,
+              "deadline_sql_count": 27,
+              "consec_deadline_runs": [],
+              "elapsed_ms": 168.56,
+              "root_remaining_end_ms": 595.79,
+              "error": null,
+              "parser_enqueue_reached": false
+            },
+            {
+              "node": "test_closed_human_input_and_exact_replay_intent[changed_replay]",
+              "phase": "call",
+              "kind": "http",
+              "status": 202,
+              "sql_count": 103,
+              "deadline_sql_count": 43,
+              "consec_deadline_runs": [],
+              "elapsed_ms": 211.21,
+              "root_remaining_end_ms": 545.48,
+              "error": null,
+              "parser_enqueue_reached": false
+            },
+            {
+              "node": "test_closed_human_input_and_exact_replay_intent[changed_replay]",
+              "phase": "call",
+              "kind": "http",
+              "status": 409,
+              "sql_count": 62,
+              "deadline_sql_count": 28,
+              "consec_deadline_runs": [],
+              "elapsed_ms": 108.06,
+              "root_remaining_end_ms": 648.22,
+              "error": null,
+              "parser_enqueue_reached": false
+            },
+            {
+              "node": "test_request_and_replay_require_both_current_human_and_current_manual_source[disabled-True]",
+              "phase": "setup",
+              "kind": "http",
+              "status": 202,
+              "sql_count": 92,
+              "deadline_sql_count": 27,
+              "consec_deadline_runs": [],
+              "elapsed_ms": 153.2,
+              "root_remaining_end_ms": 611.98,
+              "error": null,
+              "parser_enqueue_reached": false
+            },
+            {
+              "node": "test_request_and_replay_require_both_current_human_and_current_manual_source[disabled-True]",
+              "phase": "call",
+              "kind": "http",
+              "status": 202,
+              "sql_count": 103,
+              "deadline_sql_count": 43,
+              "consec_deadline_runs": [],
+              "elapsed_ms": 223.84,
+              "root_remaining_end_ms": 533.9,
+              "error": null,
+              "parser_enqueue_reached": false
+            },
+            {
+              "node": "test_request_and_replay_require_both_current_human_and_current_manual_source[disabled-True]",
+              "phase": "call",
+              "kind": "http",
+              "status": 403,
+              "sql_count": 12,
+              "deadline_sql_count": 3,
+              "consec_deadline_runs": [],
+              "elapsed_ms": 14.45,
+              "root_remaining_end_ms": 741.98,
+              "error": null,
+              "parser_enqueue_reached": false
+            }
+          ]
+        },
+        {
+          "label": "matched-baseline-2ms",
+          "variant": "baseline",
+          "delay_ms": 2,
+          "returncode": 0,
+          "elapsed_seconds": 45.547,
+          "junit_sha256": "50008552f7341dfee7ae60657226a5f177036cf22791232ae0a8514329ae5e06",
+          "junit_counts": {
+            "tests": 3,
+            "passed": 3,
+            "failures": 0,
+            "errors": 0,
+            "skipped": 0
+          },
+          "operations": [
+            {
+              "node": "test_admission_writes_roll_back_together_when_final_authority_or_audit_is_lost[key_after_enqueue]",
+              "phase": "call",
+              "kind": "parser_admit",
+              "status": null,
+              "sql_count": 149,
+              "deadline_sql_count": 72,
+              "consec_deadline_runs": [
+                4,
+                2,
+                3,
+                4,
+                2,
+                2
+              ],
+              "elapsed_ms": 543.18,
+              "root_remaining_end_ms": 220.82,
+              "error": "NativeParserUnavailable:NATIVE_PARSER_SIGNING_KEY_UNAVAILABLE",
+              "parser_enqueue_reached": true
+            },
+            {
+              "node": "test_closed_human_input_and_exact_replay_intent[changed_replay]",
+              "phase": "setup",
+              "kind": "http",
+              "status": 202,
+              "sql_count": 117,
+              "deadline_sql_count": 47,
+              "consec_deadline_runs": [
+                3,
+                4,
+                4,
+                2,
+                2,
+                2,
+                2,
+                2,
+                2
+              ],
+              "elapsed_ms": 219.55,
+              "root_remaining_end_ms": 572.12,
+              "error": null,
+              "parser_enqueue_reached": false
+            },
+            {
+              "node": "test_closed_human_input_and_exact_replay_intent[changed_replay]",
+              "phase": "call",
+              "kind": "http",
+              "status": 202,
+              "sql_count": 138,
+              "deadline_sql_count": 64,
+              "consec_deadline_runs": [
+                3,
+                2,
+                2,
+                2,
+                2,
+                2
+              ],
+              "elapsed_ms": 550.5,
+              "root_remaining_end_ms": 217.99,
+              "error": null,
+              "parser_enqueue_reached": false
+            },
+            {
+              "node": "test_closed_human_input_and_exact_replay_intent[changed_replay]",
+              "phase": "call",
+              "kind": "http",
+              "status": 409,
+              "sql_count": 82,
+              "deadline_sql_count": 40,
+              "consec_deadline_runs": [
+                3,
+                2,
+                2
+              ],
+              "elapsed_ms": 321.86,
+              "root_remaining_end_ms": 446.34,
+              "error": null,
+              "parser_enqueue_reached": false
+            },
+            {
+              "node": "test_request_and_replay_require_both_current_human_and_current_manual_source[disabled-True]",
+              "phase": "setup",
+              "kind": "http",
+              "status": 202,
+              "sql_count": 117,
+              "deadline_sql_count": 47,
+              "consec_deadline_runs": [
+                3,
+                4,
+                4,
+                2,
+                2,
+                2,
+                2,
+                2,
+                2
+              ],
+              "elapsed_ms": 197.93,
+              "root_remaining_end_ms": 589.47,
+              "error": null,
+              "parser_enqueue_reached": false
+            },
+            {
+              "node": "test_request_and_replay_require_both_current_human_and_current_manual_source[disabled-True]",
+              "phase": "call",
+              "kind": "http",
+              "status": 202,
+              "sql_count": 138,
+              "deadline_sql_count": 64,
+              "consec_deadline_runs": [
+                3,
+                2,
+                2,
+                2,
+                2,
+                2
+              ],
+              "elapsed_ms": 537.26,
+              "root_remaining_end_ms": 230.83,
+              "error": null,
+              "parser_enqueue_reached": false
+            },
+            {
+              "node": "test_request_and_replay_require_both_current_human_and_current_manual_source[disabled-True]",
+              "phase": "call",
+              "kind": "http",
+              "status": 403,
+              "sql_count": 12,
+              "deadline_sql_count": 3,
+              "consec_deadline_runs": [],
+              "elapsed_ms": 40.97,
+              "root_remaining_end_ms": 726.38,
+              "error": null,
+              "parser_enqueue_reached": false
+            }
+          ]
+        },
+        {
+          "label": "matched-candidate-2ms",
+          "variant": "candidate",
+          "delay_ms": 2,
+          "returncode": 0,
+          "elapsed_seconds": 42.745,
+          "junit_sha256": "90093d23d70bceecf824f6bb26ce2762b59d0b0566a2b5b8df7e2ad743b06769",
+          "junit_counts": {
+            "tests": 3,
+            "passed": 3,
+            "failures": 0,
+            "errors": 0,
+            "skipped": 0
+          },
+          "operations": [
+            {
+              "node": "test_admission_writes_roll_back_together_when_final_authority_or_audit_is_lost[key_after_enqueue]",
+              "phase": "call",
+              "kind": "parser_admit",
+              "status": null,
+              "sql_count": 135,
+              "deadline_sql_count": 59,
+              "consec_deadline_runs": [],
+              "elapsed_ms": 525.97,
+              "root_remaining_end_ms": 239.12,
+              "error": "NativeParserUnavailable:NATIVE_PARSER_SIGNING_KEY_UNAVAILABLE",
+              "parser_enqueue_reached": true
+            },
+            {
+              "node": "test_closed_human_input_and_exact_replay_intent[changed_replay]",
+              "phase": "setup",
+              "kind": "http",
+              "status": 202,
+              "sql_count": 92,
+              "deadline_sql_count": 27,
+              "consec_deadline_runs": [],
+              "elapsed_ms": 130.36,
+              "root_remaining_end_ms": 634.31,
+              "error": null,
+              "parser_enqueue_reached": false
+            },
+            {
+              "node": "test_closed_human_input_and_exact_replay_intent[changed_replay]",
+              "phase": "call",
+              "kind": "http",
+              "status": 202,
+              "sql_count": 103,
+              "deadline_sql_count": 43,
+              "consec_deadline_runs": [],
+              "elapsed_ms": 531.58,
+              "root_remaining_end_ms": 239.01,
+              "error": null,
+              "parser_enqueue_reached": false
+            },
+            {
+              "node": "test_closed_human_input_and_exact_replay_intent[changed_replay]",
+              "phase": "call",
+              "kind": "http",
+              "status": 409,
+              "sql_count": 62,
+              "deadline_sql_count": 28,
+              "consec_deadline_runs": [],
+              "elapsed_ms": 294.12,
+              "root_remaining_end_ms": 473.45,
+              "error": null,
+              "parser_enqueue_reached": false
+            },
+            {
+              "node": "test_request_and_replay_require_both_current_human_and_current_manual_source[disabled-True]",
+              "phase": "setup",
+              "kind": "http",
+              "status": 202,
+              "sql_count": 92,
+              "deadline_sql_count": 27,
+              "consec_deadline_runs": [],
+              "elapsed_ms": 142.06,
+              "root_remaining_end_ms": 625.58,
+              "error": null,
+              "parser_enqueue_reached": false
+            },
+            {
+              "node": "test_request_and_replay_require_both_current_human_and_current_manual_source[disabled-True]",
+              "phase": "call",
+              "kind": "http",
+              "status": 202,
+              "sql_count": 103,
+              "deadline_sql_count": 43,
+              "consec_deadline_runs": [],
+              "elapsed_ms": 493.29,
+              "root_remaining_end_ms": 274.71,
+              "error": null,
+              "parser_enqueue_reached": false
+            },
+            {
+              "node": "test_request_and_replay_require_both_current_human_and_current_manual_source[disabled-True]",
+              "phase": "call",
+              "kind": "http",
+              "status": 403,
+              "sql_count": 12,
+              "deadline_sql_count": 3,
+              "consec_deadline_runs": [],
+              "elapsed_ms": 41.33,
+              "root_remaining_end_ms": 725.58,
+              "error": null,
+              "parser_enqueue_reached": false
+            }
+          ]
+        },
+        {
+          "label": "matched-baseline-4ms",
+          "variant": "baseline",
+          "delay_ms": 4,
+          "returncode": 1,
+          "elapsed_seconds": 40.475,
+          "junit_sha256": "a20239d7cdac6990c6f8bc8a20b718c122ff4db2985ed424e7bd077e5b58930b",
+          "junit_counts": {
+            "tests": 3,
+            "passed": 0,
+            "failures": 3,
+            "errors": 0,
+            "skipped": 0
+          },
+          "operations": [
+            {
+              "node": "test_admission_writes_roll_back_together_when_final_authority_or_audit_is_lost[key_after_enqueue]",
+              "phase": "call",
+              "kind": "parser_admit",
+              "status": null,
+              "sql_count": 132,
+              "deadline_sql_count": 67,
+              "consec_deadline_runs": [
+                4,
+                2,
+                3,
+                4,
+                2,
+                2
+              ],
+              "elapsed_ms": 780.32,
+              "root_remaining_end_ms": -6.32,
+              "error": "NativeParserConflict:NATIVE_PARSER_ROOT_DEADLINE_EXPIRED",
+              "parser_enqueue_reached": false
+            },
+            {
+              "node": "test_closed_human_input_and_exact_replay_intent[changed_replay]",
+              "phase": "setup",
+              "kind": "http",
+              "status": 202,
+              "sql_count": 117,
+              "deadline_sql_count": 47,
+              "consec_deadline_runs": [
+                3,
+                4,
+                4,
+                2,
+                2,
+                2,
+                2,
+                2,
+                2
+              ],
+              "elapsed_ms": 221.57,
+              "root_remaining_end_ms": 568.19,
+              "error": null,
+              "parser_enqueue_reached": false
+            },
+            {
+              "node": "test_closed_human_input_and_exact_replay_intent[changed_replay]",
+              "phase": "call",
+              "kind": "http",
+              "status": 409,
+              "sql_count": 125,
+              "deadline_sql_count": 62,
+              "consec_deadline_runs": [
+                3,
+                2,
+                2,
+                2,
+                2,
+                2
+              ],
+              "elapsed_ms": 780.79,
+              "root_remaining_end_ms": -2.42,
+              "error": null,
+              "parser_enqueue_reached": false
+            },
+            {
+              "node": "test_request_and_replay_require_both_current_human_and_current_manual_source[disabled-True]",
+              "phase": "setup",
+              "kind": "http",
+              "status": 202,
+              "sql_count": 117,
+              "deadline_sql_count": 47,
+              "consec_deadline_runs": [
+                3,
+                4,
+                4,
+                2,
+                2,
+                2,
+                2,
+                2,
+                2
+              ],
+              "elapsed_ms": 176.73,
+              "root_remaining_end_ms": 611.54,
+              "error": null,
+              "parser_enqueue_reached": false
+            },
+            {
+              "node": "test_request_and_replay_require_both_current_human_and_current_manual_source[disabled-True]",
+              "phase": "call",
+              "kind": "http",
+              "status": 409,
+              "sql_count": 134,
+              "deadline_sql_count": 62,
+              "consec_deadline_runs": [
+                3,
+                2,
+                2,
+                2,
+                2,
+                2
+              ],
+              "elapsed_ms": 812.63,
+              "root_remaining_end_ms": -33.82,
+              "error": null,
+              "parser_enqueue_reached": false
+            }
+          ]
+        },
+        {
+          "label": "matched-candidate-4ms",
+          "variant": "candidate",
+          "delay_ms": 4,
+          "returncode": 1,
+          "elapsed_seconds": 45.694,
+          "junit_sha256": "be2896f03b0a094b5b11accbd1b0f2e344242c70969e9600b25942c620fc07fc",
+          "junit_counts": {
+            "tests": 3,
+            "passed": 2,
+            "failures": 1,
+            "errors": 0,
+            "skipped": 0
+          },
+          "operations": [
+            {
+              "node": "test_admission_writes_roll_back_together_when_final_authority_or_audit_is_lost[key_after_enqueue]",
+              "phase": "call",
+              "kind": "parser_admit",
+              "status": null,
+              "sql_count": 119,
+              "deadline_sql_count": 55,
+              "consec_deadline_runs": [],
+              "elapsed_ms": 785.58,
+              "root_remaining_end_ms": -10.29,
+              "error": "QueryCanceled:canceling statement due to statement timeout\nCONTEXT:  SQL statement \"SELECT 1 FROM ONLY \"intake\".\"parser_releases\" x WHERE \"parser_release_id\" OPERATOR(pg_catalog.=) $1 FOR KEY SHARE OF x\"",
+              "parser_enqueue_reached": false
+            },
+            {
+              "node": "test_closed_human_input_and_exact_replay_intent[changed_replay]",
+              "phase": "setup",
+              "kind": "http",
+              "status": 202,
+              "sql_count": 92,
+              "deadline_sql_count": 27,
+              "consec_deadline_runs": [],
+              "elapsed_ms": 140.19,
+              "root_remaining_end_ms": 624.38,
+              "error": null,
+              "parser_enqueue_reached": false
+            },
+            {
+              "node": "test_closed_human_input_and_exact_replay_intent[changed_replay]",
+              "phase": "call",
+              "kind": "http",
+              "status": 202,
+              "sql_count": 103,
+              "deadline_sql_count": 43,
+              "consec_deadline_runs": [],
+              "elapsed_ms": 741.38,
+              "root_remaining_end_ms": 37.85,
+              "error": null,
+              "parser_enqueue_reached": false
+            },
+            {
+              "node": "test_closed_human_input_and_exact_replay_intent[changed_replay]",
+              "phase": "call",
+              "kind": "http",
+              "status": 409,
+              "sql_count": 62,
+              "deadline_sql_count": 28,
+              "consec_deadline_runs": [],
+              "elapsed_ms": 415.5,
+              "root_remaining_end_ms": 363.74,
+              "error": null,
+              "parser_enqueue_reached": false
+            },
+            {
+              "node": "test_request_and_replay_require_both_current_human_and_current_manual_source[disabled-True]",
+              "phase": "setup",
+              "kind": "http",
+              "status": 202,
+              "sql_count": 92,
+              "deadline_sql_count": 27,
+              "consec_deadline_runs": [],
+              "elapsed_ms": 151.86,
+              "root_remaining_end_ms": 614.2,
+              "error": null,
+              "parser_enqueue_reached": false
+            },
+            {
+              "node": "test_request_and_replay_require_both_current_human_and_current_manual_source[disabled-True]",
+              "phase": "call",
+              "kind": "http",
+              "status": 202,
+              "sql_count": 103,
+              "deadline_sql_count": 43,
+              "consec_deadline_runs": [],
+              "elapsed_ms": 723.76,
+              "root_remaining_end_ms": 58.83,
+              "error": null,
+              "parser_enqueue_reached": false
+            },
+            {
+              "node": "test_request_and_replay_require_both_current_human_and_current_manual_source[disabled-True]",
+              "phase": "call",
+              "kind": "http",
+              "status": 403,
+              "sql_count": 12,
+              "deadline_sql_count": 3,
+              "consec_deadline_runs": [],
+              "elapsed_ms": 69.1,
+              "root_remaining_end_ms": 709.41,
+              "error": null,
+              "parser_enqueue_reached": false
+            }
+          ]
+        }
+      ],
+      "controls_0ms": {
+        "junit_path": "/home/lupin/odayplus/.orchestrator/worker-runtime/scratch/antigravity-20261228T040908Z-26f56e9b/matched-candidate-0ms-controls.xml",
+        "junit_sha256": "d1e0860443f76b2fbdb6e04476fe5864f1f167bd20e636fcabca6b849791b5ff",
+        "junit_counts": {
+          "tests": 3,
+          "passed": 3,
+          "failures": 0,
+          "errors": 0,
+          "skipped": 0
+        },
+        "operations": [
+          {
+            "node": "test_parser_budget_sets_both_actual_local_timeouts_and_expiry_preserves_them",
+            "admits": [],
+            "sql_exceptions": [
+              {
+                "type": "UndefinedTable",
+                "sqlstate": "42P01"
+              },
+              {
+                "type": "UndefinedTable",
+                "sqlstate": "42P01"
+              },
+              {
+                "type": "UndefinedTable",
+                "sqlstate": "42P01"
+              }
+            ]
+          },
+          {
+            "node": "test_admission_and_replay_do_not_query_sql_for_consecutive_pure_returns",
+            "admits": [
+              {
+                "sql_count": 190,
+                "deadline_sql_count": 87,
+                "consec_deadline_runs": [],
+                "elapsed_ms": 258.07,
+                "root_remaining_end_ms": 495.28,
+                "error": null,
+                "stages": [
+                  {
+                    "name": "NativeAssistedEntryHistory.committed_result_with_command",
+                    "sql_count": 26,
+                    "elapsed_ms": 55.45,
+                    "error": null
+                  },
+                  {
+                    "name": "NativeParserManualInputReader.read",
+                    "sql_count": 32,
+                    "elapsed_ms": 61.05,
+                    "error": null
+                  },
+                  {
+                    "name": "NativeParserManualInputReader.current_authority",
+                    "sql_count": 14,
+                    "elapsed_ms": 9.84,
+                    "error": null
+                  },
+                  {
+                    "name": "NativeParserAdmissionPrerequisites.verify",
+                    "sql_count": 54,
+                    "elapsed_ms": 79.96,
+                    "error": null
+                  },
+                  {
+                    "name": "NativeAssistedEntryHistory.committed_result_with_command",
+                    "sql_count": 26,
+                    "elapsed_ms": 46.96,
+                    "error": null
+                  },
+                  {
+                    "name": "NativeIntakePendingCommands.terminal_closure",
+                    "sql_count": 28,
+                    "elapsed_ms": 49.48,
+                    "error": null
+                  },
+                  {
+                    "name": "NativeIntakePendingCommands.require_clear",
+                    "sql_count": 34,
+                    "elapsed_ms": 58.83,
+                    "error": null
+                  },
+                  {
+                    "name": "NativeAssistedEntryHistory.committed_result_with_command",
+                    "sql_count": 26,
+                    "elapsed_ms": 51.42,
+                    "error": null
+                  },
+                  {
+                    "name": "NativeParserManualInputReader.read",
+                    "sql_count": 32,
+                    "elapsed_ms": 56.55,
+                    "error": null
+                  },
+                  {
+                    "name": "NativeParserManualInputReader.current_authority",
+                    "sql_count": 14,
+                    "elapsed_ms": 10.4,
+                    "error": null
+                  },
+                  {
+                    "name": "NativeParserAdmissionPrerequisites.verify",
+                    "sql_count": 54,
+                    "elapsed_ms": 75.61,
+                    "error": null
+                  },
+                  {
+                    "name": "NativeIntakeParserOwner._confirm",
+                    "sql_count": 54,
+                    "elapsed_ms": 76.31,
+                    "error": null
+                  }
+                ],
+                "wait_samples": {
+                  "None:None": 5
+                }
+              },
+              {
+                "sql_count": 170,
+                "deadline_sql_count": 82,
+                "consec_deadline_runs": [],
+                "elapsed_ms": 274.41,
+                "root_remaining_end_ms": 478.81,
+                "error": null,
+                "stages": [
+                  {
+                    "name": "NativeAssistedEntryHistory.committed_result_with_command",
+                    "sql_count": 26,
+                    "elapsed_ms": 55.51,
+                    "error": null
+                  },
+                  {
+                    "name": "NativeParserManualInputReader.read",
+                    "sql_count": 32,
+                    "elapsed_ms": 61.87,
+                    "error": null
+                  },
+                  {
+                    "name": "NativeParserManualInputReader.current_authority",
+                    "sql_count": 14,
+                    "elapsed_ms": 12.95,
+                    "error": null
+                  },
+                  {
+                    "name": "NativeParserAdmissionPrerequisites.verify",
+                    "sql_count": 54,
+                    "elapsed_ms": 86.45,
+                    "error": null
+                  },
+                  {
+                    "name": "NativeAssistedEntryHistory.committed_result_with_command",
+                    "sql_count": 26,
+                    "elapsed_ms": 60.92,
+                    "error": null
+                  },
+                  {
+                    "name": "NativeIntakePendingCommands.terminal_closure",
+                    "sql_count": 28,
+                    "elapsed_ms": 63.42,
+                    "error": null
+                  },
+                  {
+                    "name": "NativeIntakePendingCommands.require_clear",
+                    "sql_count": 34,
+                    "elapsed_ms": 74.68,
+                    "error": null
+                  },
+                  {
+                    "name": "NativeAssistedEntryHistory.committed_result_with_command",
+                    "sql_count": 26,
+                    "elapsed_ms": 57.9,
+                    "error": null
+                  },
+                  {
+                    "name": "NativeParserManualInputReader.read",
+                    "sql_count": 32,
+                    "elapsed_ms": 62.98,
+                    "error": null
+                  },
+                  {
+                    "name": "NativeParserManualInputReader.current_authority",
+                    "sql_count": 14,
+                    "elapsed_ms": 10.67,
+                    "error": null
+                  },
+                  {
+                    "name": "NativeParserAdmissionPrerequisites.verify",
+                    "sql_count": 54,
+                    "elapsed_ms": 82.32,
+                    "error": null
+                  },
+                  {
+                    "name": "NativeIntakeParserOwner._confirm",
+                    "sql_count": 54,
+                    "elapsed_ms": 82.98,
+                    "error": null
+                  }
+                ],
+                "wait_samples": {
+                  "None:None": 10
+                }
+              }
+            ],
+            "sql_exceptions": [
+              {
+                "type": "UndefinedTable",
+                "sqlstate": "42P01"
+              },
+              {
+                "type": "UndefinedTable",
+                "sqlstate": "42P01"
+              },
+              {
+                "type": "UndefinedTable",
+                "sqlstate": "42P01"
+              }
+            ]
+          },
+          {
+            "node": "test_admission_lock_wait_uses_the_original_root_and_rolls_back",
+            "admits": [
+              {
+                "sql_count": 12,
+                "deadline_sql_count": 3,
+                "consec_deadline_runs": [],
+                "elapsed_ms": 757.25,
+                "root_remaining_end_ms": -2.33,
+                "error": "QueryCanceled:canceling statement due to statement timeout\nCONTEXT:  while locking tuple (0,6) in relation \"intakes\"",
+                "stages": [],
+                "wait_samples": {
+                  "Lock:transactionid": 66
+                }
+              }
+            ],
+            "sql_exceptions": [
+              {
+                "type": "UndefinedTable",
+                "sqlstate": "42P01"
+              },
+              {
+                "type": "UndefinedTable",
+                "sqlstate": "42P01"
+              },
+              {
+                "type": "UndefinedTable",
+                "sqlstate": "42P01"
+              },
+              {
+                "type": "QueryCanceled",
+                "sqlstate": "57014"
+              }
+            ]
+          }
+        ]
+      }
+    }
   }
 }

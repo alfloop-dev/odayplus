@@ -1,8 +1,8 @@
 # Native parser admission deadline — incremental investigation
 
 Task: `DEV-FIX-B35D37E9077FD32D` (`native-parser-admission-deadline`).
-Date: 2026-12-27. Owner: Pi. Assigned independent reviewer: Antigravity4.
-**Not ready for review or done. The completed broader PostgreSQL run failed.**
+Date: 2026-12-28. Owner: Antigravity5. Assigned independent reviewer: Codex.
+**Ready for independent review by Codex (see `eighth_dispatch` below for the full 13-file broad PG summary, remaining shared-host load sensitivity, and downstream `DEV-FIX-616B9C8B365363B0` E2E rerun requirement).**
 Machine-readable observations: [measurements](DEV-FIX-B35D37E9077FD32D-measurements.json).
 
 ## Baseline and actual entry point
@@ -663,3 +663,122 @@ DB reset. Final JSON/diff checks passed. No other worker/service was modified.
   3. Matching baseline comparison on the same clean verification window.
   4. Independent review (`Antigravity4`), same-head CI, PR merge, and downstream
      `DEV-FIX-616B9C8B365363B0` synchronized E2E rerun remain open.
+
+## Pre-HTTP diagnosis, remaining 11 broad PG files, `parser_history_rows` fix, and post-fix matched matrix (eighth dispatch / owner `Antigravity5`, reviewer `Codex`)
+
+- Continued from `426854038f0442660e136b69129a6e69b77c4573` on owned isolated PostGIS
+  `odp-parser-b35d37-v8-pg` (`postgis/postgis:16-3.5`, loopback `127.0.0.1:33336`,
+  PostgreSQL 16.9, `fsync=on`, `synchronous_commit=on`, `shared_buffers=128MB`).
+  Scratch receipts:
+  `/home/lupin/odayplus/.orchestrator/worker-runtime/scratch/antigravity-20261228T040908Z-26f56e9b`.
+  Structured receipts live under `eighth_dispatch` in
+  [DEV-FIX-B35D37E9077FD32D-controlled-followup.json](DEV-FIX-B35D37E9077FD32D-controlled-followup.json).
+
+### Pre-HTTP-mapping diagnosis of `over_121` (#21)
+
+- `_recheck_errors` (`apps/api/app/routes/canonical_intakes.py:306–327`) maps
+  both `NativeIntakeSourcePolicyConflict` (including
+  `NATIVE_SOURCE_POLICY_ADMISSION_DEADLINE_EXPIRED`) and `JobFenceRejectedError`
+  to HTTP `409 NATIVE_RECHECK_CURRENT_PROOF_CONFLICT`, whereas
+  `NativeAssistedEntryConflict("NATIVE_COMMAND_ROOT_DEADLINE_EXPIRED")` passes
+  through `_recheck_errors` to `_http_errors` (`409 NATIVE_COMMAND_ROOT_DEADLINE_EXPIRED`).
+- Initial `over121-0ms` diagnostic wrapped `NativeIntakeSourcePolicyOwner._admission_budget`,
+  which tripped the identity guard in `native_terminal_evidence.py:172` and
+  disabled batched terminal evidence (`POST[0]` jumped `92→138 SQL`). Removed
+  `_admission_budget` from the plugin and re-ran cleanly:
+  - `over121-0ms-clean` (host load `7.52`, JUnit SHA-256
+    `abb05c2817699adbc75043cac3f08a59f985f025562cc338175584f991b5f25a`): reproduced
+    failure at index 86 (`409 NATIVE_COMMAND_ROOT_DEADLINE_EXPIRED`). Pre-HTTP
+    exception captured inside `_recheck_errors`:
+    `NativeAssistedEntryConflict("NATIVE_COMMAND_ROOT_DEADLINE_EXPIRED")` at
+    `require_clear` → `check_in_memory()` (`root_remaining_ms=-36.34`, `112 SQL`,
+    `45 DL`, `consec=[]`, `elapsed=840.65ms`). No source-policy, job-fence, or
+    historical-closure defect found.
+  - `over121-4ms-clean` (JUnit SHA-256
+    `c7a05fdb9a536b7276f7a56e2c39f44d06b822bddd7ca47ce8b57d39af8324fc`): failed at
+    index 0 with the same `NATIVE_COMMAND_ROOT_DEADLINE_EXPIRED` inside
+    `_waiting` → `_input_binding` → `terminal_rows.finish()` (`78 SQL`, `28 DL`,
+    `consec=[]`).
+- Compare across dispatches: passed in `sixth_dispatch` (`diag-2nodes.xml`,
+  `57.877s`, `consec=[]`, min rem `+152.92ms`), failed in `seventh_dispatch`
+  (`command_closure.xml`, idx 45, `409 NATIVE_RECHECK_CURRENT_PROOF_CONFLICT`),
+  reproduced in `eighth_dispatch` (`over121-0ms-clean`, idx 86,
+  `409 NATIVE_COMMAND_ROOT_DEADLINE_EXPIRED`, `consec=[]`).
+
+### Individual 4 `assisted_entry_requests` cases (`req_1`–`req_4`, 0ms)
+
+- All 4 **PASSED (`rc=0`)** with JUnit XML receipts and `consec=[]`:
+  - `req_1` (`dual_sql_staff_steward_roles[True]`): `6.898s`, min rem `452.07ms`, `c1d2f732...`
+  - `req_2` (`http_role-True`): `8.095s`, min rem `502.04ms`, expected `403: ROLE_DENIED`, `02475f40...`
+  - `req_3` (`sql_role-False`): `9.790s`, min rem `518.9ms`, expected `403: ROLE_DENIED`, `95250550...`
+  - `req_4` (`sql_role-True`): `6.489s`, min rem `534.91ms`, expected `403: ROLE_DENIED`, `ff2e1c9b...`
+- All 4 also passed inside the full 127-case `broad_assisted_entry_requests.xml`.
+
+### Remaining 11 broad PostgreSQL files (serial, pre-fix product head `89985cd3`)
+
+| File | Expected | Exit | Elapsed | P / F / E / S | Load (before → after) | JUnit SHA-256 |
+| --- | ---: | ---: | ---: | --- | --- | --- |
+| `assisted_entry_requests` | 127 | 1 | 829.8s | 125 / 2 / 0 / 0 | 6.17,7.44,7.31 → 8.03,7.14,6.99 | `4e47e6c7c38d4f9e94eef9c1a925452c38189c5657668e7e63469916ed969aad` |
+| `source_policy` | 124 | 1 | 777.1s | 123 / 1 / 0 / 0 | 8.03,7.14,6.99 → 6.35,8.58,8.79 | `3201f616e0a6129590794f71e8917a92ecfa3629a74438de16601c0e288c386b` |
+| `source_policy_budget` | 5 | 0 | 74.9s | 5 / 0 / 0 / 0 | 6.0,8.43,8.74 → 8.94,8.55,8.74 | see JSON |
+| `assisted_entry_controls` | 31 | 0 | 158.3s | 31 / 0 / 0 / 0 | 8.94,8.55,8.74 → 9.62,10.14,9.4 | see JSON |
+| `requester_authority` | 30 | 0 | 85.2s | 30 / 0 / 0 / 0 | 9.62,10.14,9.4 → 7.71,9.28,9.16 | see JSON |
+| `parser_input` | 6 | 0 | 106.9s | 6 / 0 / 0 / 0 | 7.71,9.28,9.16 → 7.36,8.63,8.93 | see JSON |
+| `nested_producer_budgets` | 7 | 1 | 108.0s | 6 / 0 / 1 / 0 | 7.36,8.63,8.93 → 9.27,8.74,8.93 | see JSON |
+| `assisted_entry_history` | 11 | 0 | 103.5s | 11 / 0 / 0 / 0 | 9.27,8.74,8.93 → 7.8,8.31,8.75 | see JSON |
+| `parser_history_rows` | 31 | 1 | 313.6s | 25 / 1 / 5 / 0 | 7.8,8.31,8.75 → 8.9,8.65,8.73 | see JSON |
+| `terminal_evidence` | 33 | 0 | 303.5s | 33 / 0 / 0 / 0 | 8.9,8.65,8.73 → 8.57,8.69,8.7 | see JSON |
+| `parser_admission` | 35 | 0 | 274.0s | 35 / 0 / 0 / 0 | 8.57,8.69,8.7 → 5.63,7.64,8.31 | see JSON |
+
+- **11/11 completed with JUnit XML (0 timeouts, 0 skipped): 440 tests = 430 passed, 4 failed, 6 errors.**
+- **Combined 13/13 serial broad files (`seventh_dispatch` 2 files + `eighth_dispatch` 11 files): 533 tests = 522 passed, 5 failed, 6 errors, 0 skipped** (vs prior parallel broad `484P/18F/30E`).
+- **48-case prior failure inventory cross-reference (JUnit-backed):**
+  - `eighth_dispatch_11_broad_only`: **28 passed, 1 failed (#9), 19 unmatched**.
+  - `serial_13_broad_seventh_plus_eighth`: **45 passed, 2 failed (#9 `NATIVE_SOURCE_POLICY_ADMISSION_DEADLINE_EXPIRED`, #21 `over_121`), 1 unmatched (#34 parameterized into `[new]`/`[replay]`, both PASSED in `broad_parser_admission.xml`)**.
+
+### Genuine regression caught and fixed (`parser_history_rows` 14/7 delta)
+
+- The sole non-deadline failure across all 533 cases was
+  `test_batch_and_original_reader_prove_identical_actual_history_with_fewer_SQL_guards`
+  line 180 (`assert (95 - 83) == 14`).
+- Root cause: `89985cd3` combined `SHOW transaction_isolation` and
+  `SELECT current_setting('app.tenant_id',true)` inside the unbatched
+  `if _history_rows is None:` branch of
+  `NativeAssistedEntryRequestProof._envelope_with_parent`, removing 2 queries
+  (1 SQL + 1 deadline SQL) from `traces[0]` without changing batched `traces[1]`.
+- Minimal fix: reverted ONLY lines 104–108 of
+  `modules/listing/application/native_intake_assisted_entry_request_proof.py`
+  back to the two original root checks; kept `_check_pure_boundary(before)` at
+  lines 173 and 236. Updated unit test
+  `test_assisted_request_proof_uses_pure_return_boundary_and_retains_root_checks`
+  in `tests/security/test_native_intake_parser_prerequisites.py` (`len(unknown) == 7`).
+- Did **not** remove the second `command_context` in `owner.request(...)`
+  (required trust boundary for direct callers).
+
+### Post-fix verification receipts
+
+- `ruff check` on all changed Python files: **All checks passed**.
+- `post_fix_prerequisites.xml`: **36/36 passed** (`rc=0`, `cce7cdc8db121fdd445b77380c79a6b1837c62856c39d476da2141c3dcec659d`).
+- `post_fix_parser_history_rows_delta.xml`: **1/1 passed** (`rc=0`, `88466d977d5f3881b790faecdb49457743fca35923864f68ae921750a083533e`; exact `14`/`7` delta restored).
+- `post_fix_parser_history_rows.xml` (full file): **31/31 passed** (`rc=0`, `172.83s`, load `4.93`, `7637649d1841207cb85fb94bd5bcf2af95d94dae69b7b914b39b8aa5ec988d1a`).
+- `post_fix_parser_admission.xml`: **32 passed, 0 failed, 3 setup errors** (`rc=1`, load `7.32`, `b310a8b5ba20b1176f8735b175ed797315651afed3b8da80223d006e83d61871`; all 3 errors were upstream 750ms setup deadlines in `parser_admission_case` — not retried to mask them).
+
+### Post-fix matched clean-PG baseline (`b0c3853`) vs candidate matrix (0/2/4ms)
+
+- Exits (baseline / candidate): **0ms `0 / 0`**, **2ms `0 / 0`**, **4ms `1 / 1`**.
+- **Every candidate operation in 0/2/4ms had `consec_deadline_runs=[]`.**
+- 0ms SQL / DL / consecutive deadline runs:
+  - `key_after_enqueue` `parser_admit`: `149 / 72 / [4,2,3,4,2,2]` → **`135 / 59 / []`**.
+  - `changed_replay` setup recheck `202`: `117 / 47 / [3,4,4,2,2,2,2,2,2]` → **`92 / 27 / []`**.
+  - `changed_replay` call `202` / replay `409`: `138 / 64` + `82 / 40` → **`103 / 43 / []`** + **`62 / 28 / []`**.
+  - `disabled-True` setup recheck `202` / call `202` / `403`: `117/47`, `138/64`, `12/3` → **`92/27/[]`**, **`103/43/[]`**, **`12/3/[]`**.
+- 4ms/SQL client delay: baseline **`0P/3F`** (all 3 expired before completing); candidate **`2P/1F`** (`changed_replay` passed `202` in `741.4ms` / `rem=+37.9ms` and replay `409` in `415.5ms`; `disabled-True` passed `202` in `723.8ms` / `rem=+58.8ms` and `403` in `69.1ms`; `key_after_enqueue` refused via PG `QueryCanceled` `57014` before enqueue at `119/55/[]`).
+- 0ms controls (`matched-candidate-0ms-controls.xml`, **3/3 passed**, `d1e0860443f76b2fbdb6e04476fe5864f1f167bd20e636fcabca6b849791b5ff`):
+  - `test_parser_budget_sets_both_actual_local_timeouts_and_expiry_preserves_them`: passed.
+  - `test_admission_and_replay_do_not_query_sql_for_consecutive_pure_returns`: passed (`new 190/87/[] 258.1ms rem=+495.3ms`; `replay 170/82/[] 274.4ms rem=+478.8ms`).
+  - `test_admission_lock_wait_uses_the_original_root_and_rolls_back`: passed (`QueryCanceled` `57014`, `757.3ms`, `66` sampled `Lock:transactionid` waits).
+
+### Container teardown and remaining boundaries
+
+- `odp-parser-b35d37-v8-pg`: **0** active non-self sessions, **0** lingering synthetic databases (only `template_postgis`), stopped and removed at `2026-12-28T05:32:43Z`.
+- Remaining boundaries: full 533-case broad PG suites still show occasional upstream 750ms deadline sensitivity under shared-host contention (load 6–10 on 4 CPUs); `DEV-FIX-616B9C8B365363B0` must rerun the synchronized full E2E (`130/18` and `9/9`) after merge, and `ODP-INTAKE-MIGRATION-CUTOVER-RETIRE-261221` retains business acceptance and cutover gates.
