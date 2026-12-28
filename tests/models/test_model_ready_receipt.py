@@ -508,7 +508,7 @@ def test_sitescore_load_select_and_actual_bound_parameters(
 
 
 @pytest.fixture
-def _local_learninghub(tmp_path, monkeypatch):
+def _local_learninghub_factory(tmp_path, monkeypatch):
     """Real MLflow, but neither inherited endpoints nor shared artifact paths.
 
     Install guards before constructing any client. Poison both environment and
@@ -552,25 +552,59 @@ def _local_learninghub(tmp_path, monkeypatch):
     # MLflow's global setting or env. All four must name this test's SQLite.
     monkeypatch.setenv("MLFLOW_TRACKING_URI", uri)
     monkeypatch.setenv("MLFLOW_REGISTRY_URI", uri)
-    service = LearningHubService(
-        artifact_store=LocalModelArtifactStore(tmp_path / "model-cards"),
-    )
-    client = service.registry.client
-    assert service.registry.tracking_uri == client.tracking_uri == uri
-    assert client._registry_uri == client._get_registry_client().registry_uri == uri
-    client.create_experiment(
-        service.registry.experiment_name,
-        artifact_location=(tmp_path / "mlflow-artifacts").as_uri(),
-    )
+    clients = []
+
+    def build_service(**kwargs):
+        # Preserve the caller's repository and the real constructor/register path.
+        # Never replace the service or registry with a fake success result.
+        kwargs.setdefault("artifact_store", LocalModelArtifactStore(tmp_path / "model-cards"))
+        service = LearningHubService(**kwargs)
+        client = service.registry.client
+        assert service.registry.tracking_uri == client.tracking_uri == uri
+        assert client._registry_uri == client._get_registry_client().registry_uri == uri
+        assert service.artifact_store.base_dir == tmp_path / "model-cards"
+        if client.get_experiment_by_name(service.registry.experiment_name) is None:
+            client.create_experiment(
+                service.registry.experiment_name,
+                artifact_location=(tmp_path / "mlflow-artifacts").as_uri(),
+            )
+        experiment = client.get_experiment_by_name(service.registry.experiment_name)
+        assert experiment.artifact_location == (tmp_path / "mlflow-artifacts").as_uri()
+        clients.append(client)
+        return service
+
     assert attempts == [], attempts
     try:
-        yield service
+        yield build_service
     finally:
         # Also fails if an underlying library swallowed a blocked request.
         assert attempts == [], "\n".join(
             f"{kind}: {''.join(stack)}" for kind, stack in attempts
         )
-        assert client.tracking_uri == client._registry_uri == uri
+        for client in clients:
+            assert client.tracking_uri == client._registry_uri == uri
+
+
+@pytest.fixture
+def _local_learninghub(_local_learninghub_factory):
+    return _local_learninghub_factory()
+
+
+@pytest.fixture(autouse=True)
+def _offline_sitescore_release_regression(request, monkeypatch):
+    """Explicit ``-p tests.models.test_model_ready_receipt`` regression support.
+
+    Only this existing module's SiteScore selection uses the shared offline
+    factory. It runs before the test (including CLI pre-registration), not when
+    the test later sets its synthetic production environment. Other modules and
+    unselected release tests retain their own composition.
+    """
+    if (
+        request.module.__name__ == "tests.integration.test_model_training_release"
+        and "sitescore" in request.node.name.lower()
+    ):
+        factory = request.getfixturevalue("_local_learninghub_factory")
+        monkeypatch.setattr(request.module, "LearningHubService", factory)
 
 
 def test_complete_simulated_release_evidence_leaves_sitescore_disabled(
