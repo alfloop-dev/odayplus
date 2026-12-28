@@ -2384,6 +2384,96 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         killpg_spy2.assert_not_called()
         self._assert_no_checkout_leakage()
 
+    def test_cleanup_reports_signal_failures_and_timeouts_before_and_after_readiness(self) -> None:
+        for ready in (False, True):
+            for failure in ("signal", "timeout"):
+                with self.subTest(ready=ready, failure=failure):
+                    run_id = f"cleanup-{ready}-{failure}"
+                    log_path = self.logs_dir / f"{run_id}.log"
+                    process, _ = common.spawn_background_process(
+                        [str(self.fake_codex)], cwd=self.repo_root, log_path=log_path, run_id=run_id,
+                    )
+                    entry = self._active_workers[process.pid]
+                    worker = {
+                        "run_id": run_id, "pid": process.pid,
+                        "runner_status_path": str(entry["status_path"]),
+                        "heartbeat_path": str(log_path.with_suffix(".log.heartbeat.json")),
+                    }
+                    if ready:
+                        self._wait_for_worker_ready(worker)
+                    else:
+                        self.assertIsNone(entry["child_pid"])
+                    # Denied signals and accepted-but-ineffective signals must both
+                    # fail bounded cleanup; neither may discard the ownership registry.
+                    effect = PermissionError("injected signal denial") if failure == "signal" else None
+                    try:
+                        with (
+                            mock.patch.object(os, "kill", side_effect=effect) as kill_spy,
+                            mock.patch.object(os, "killpg") as killpg_spy,
+                            self.assertRaisesRegex(AssertionError, "Fixture process cleanup failed"),
+                        ):
+                            self._cleanup_active_workers(timeout=0.01)
+                        killpg_spy.assert_not_called()
+                        self.assertTrue(kill_spy.called)
+                        self.assertIn(process.pid, self._active_workers)
+                        self.assertIsNone(process.poll())
+                        report = (self.tmp_path / "cleanup-failure.txt").read_text(encoding="utf-8")
+                        self.assertIn(run_id, report)
+                        self.assertIn("wait:", report)
+                        self.assertIn("still owned", report)
+                        if failure == "signal":
+                            self.assertIn("injected signal denial", report)
+                    finally:
+                        self._cleanup_active_workers()
+                    self.assertEqual(self._active_workers, {})
+
+    def test_final_cleanup_retains_diagnostics_instead_of_removing_live_process_directory(self) -> None:
+        ctx = self.launch_first_dispatch_before_first_push("T-CLEANUP-FAIL")
+        try:
+            with (
+                mock.patch.object(os, "kill", side_effect=PermissionError("final cleanup denied")),
+                mock.patch.object(self.tmpdir, "cleanup", wraps=self.tmpdir.cleanup) as remove_spy,
+                self.assertRaisesRegex(AssertionError, "Fixture process cleanup failed"),
+            ):
+                self._cleanup_all()
+            remove_spy.assert_not_called()
+            self.assertTrue(self.tmp_path.is_dir())
+            report = self.tmp_path / "cleanup-failure.txt"
+            self.assertIn(ctx["run_id"], report.read_text(encoding="utf-8"))
+            self.assertIn(ctx["pid"], self._active_workers)
+        finally:
+            # The negative test must itself reclaim the real processes it created.
+            self._cleanup_active_workers()
+        self.assertEqual(self._active_workers, {})
+
+    def test_cleanup_never_signals_unverified_or_exited_numeric_pids(self) -> None:
+        ctx = self.launch_first_dispatch_before_first_push("T-CLEANUP-IDENTITY")
+        runner_pid = ctx["pid"]
+        entry = self._active_workers[runner_pid]
+        # A recorded child PID and PGID are only candidates, not authority to kill.
+        entry["child_pid"] = os.getpid()
+        try:
+            with (
+                mock.patch.object(self, "_pid_owned_by_fixture", return_value=False),
+                mock.patch.object(os, "kill") as kill_spy,
+                mock.patch.object(os, "killpg") as killpg_spy,
+                self.assertRaisesRegex(AssertionError, "Fixture process cleanup failed"),
+            ):
+                self._cleanup_active_workers(timeout=0.01)
+            kill_spy.assert_not_called()
+            killpg_spy.assert_not_called()
+        finally:
+            self._cleanup_active_workers()
+        self.assertIsNotNone(entry["process"].poll())
+        # Retain stale numeric IDs intentionally: even then poll/ownership must
+        # prevent signalling them, not merely removal from the registry.
+        self._active_workers[runner_pid] = entry
+        with mock.patch.object(os, "kill") as kill_spy, mock.patch.object(os, "killpg") as killpg_spy:
+            self._cleanup_active_workers()
+        kill_spy.assert_not_called()
+        killpg_spy.assert_not_called()
+        self.assertEqual(self._active_workers, {})
+
     def test_first_push_clears_only_exact_obsolete_warning_through_dispatch_entry(self) -> None:
         clear_id = "T-CLEAR"
         blocked_id = "T-BLOCKED"
