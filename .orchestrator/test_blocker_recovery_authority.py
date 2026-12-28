@@ -771,6 +771,42 @@ def test_native_engineering_decision_dispatches_once_without_bypassing_other_obl
     launch.assert_not_called()
 
 
+def test_retargeted_legacy_blocker_is_not_decided_or_dispatched_by_its_original_record(board):
+    config, status, path = board
+    task = status["tasks"][0]
+    blocker = hard_blocker(waiting_for="Orchestrator", message="NATIVE_PARSER_ROOT_DEADLINE_EXPIRED",
+                           created_at="2026-12-27T21:26:29Z")
+    task.update(waiting_for="Orchestrator", next=blocker["message"], branch="task/AUTHORITY-001")
+    status["blockers"] = [blocker]
+    log_path = path.parent / "note.jsonl"
+    log_path.write_text(json.dumps({
+        "task_id": task["id"], "type": "blocker", "agent": "Codex", "ts": blocker["created_at"],
+        "message": f"Blocked on Orchestrator: {blocker['message']}"}) + "\n")
+    legacy_id = ai_status._legacy_native_blocker_ref(task["id"], blocker)[1]
+    for actor, target in (("Orchestrator", "Codex"), ("Codex", "Orchestrator")):
+        with (mock.patch.object(ai_status, "current_actor_validated", return_value=actor),
+              mock.patch.object(ai_status, "LOG_FILE", log_path)):
+            ai_status.command_retarget_blocker(status, [task["id"], target, "handed over"])
+    assert task["waiting_for"] == blocker["waiting_for"] == "Orchestrator"
+    assert ai_status._legacy_native_blocker_ref(task["id"], blocker)[1] == legacy_id
+    save(path, status)
+    before, log = deepcopy(status), log_path.read_bytes()
+    with dispatch_boundary(config) as (events, audit, launch):
+        with pytest.raises(SystemExit, match="blocker was retargeted"):
+            orchestrator_note(status, path, "Decision on the original wait", legacy_event_id=legacy_id)
+        assert status == before
+        runtime = {"workers": {}, "queue": {"events": {}}}
+        for _ in range(3):
+            dispatch(config, state=runtime)
+    assert events == []
+    latest = json.loads(path.read_text())
+    assert latest["tasks"][0]["status"] == "blocked"
+    assert latest["tasks"][0]["waiting_for"] == "Orchestrator"
+    assert latest["blockers"] == before["blockers"]
+    assert log_path.read_bytes() == log
+    launch.assert_not_called()
+
+
 def test_worker_note_on_recoverable_blocker_hands_over_once_and_dispatches_after_decision(board):
     config, status, path = board
     status["tasks"][0]["depends_on"] = ["UPSTREAM-001"]

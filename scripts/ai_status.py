@@ -1856,6 +1856,11 @@ def _verify_legacy_native_blocker_source(
               or str(blocker.get("kind") or "").strip()
               or task_unresolved_human_or_independent_gate_reason(blocker)):
             error = "blocker is not a native engineering Orchestrator wait"
+        elif any(field in blocker for field in
+                 ("original_waiting_for", "retargeted_by", "retargeted_at", "retarget_reason")):
+            # retarget_blocker keeps created_at and message, so a wait handed
+            # away and back has the original fingerprint and activity record.
+            error = "blocker was retargeted; its original record does not prove the current wait"
         elif (not str(blocker.get("owner") or "").strip()
               or canonical_agent_name(blocker.get("owner")) in NON_WORKER_ACTORS
               or canonical_agent_name(blocker.get("owner")) != canonical_agent_name(task.get("owner"))):

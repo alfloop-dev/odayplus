@@ -9522,6 +9522,52 @@ class TaskEventPersistenceTests(unittest.TestCase):
                                      f"--legacy-event-id={ref[1]}")
                 self.assertEqual(ai_status.STATUS_FILE.read_bytes(), before)
 
+    def test_legacy_native_blocker_refuses_a_wait_handed_away_and_back(self) -> None:
+        """The original record proves the original wait, not one handed back later."""
+        _, legacy_id = self.seed_legacy_blocker()
+        state = self.run_command("Orchestrator", "retarget_blocker", self.TASK_ID, "Pi", "Owner answers first")
+        self.assertEqual(self.task(state)["waiting_for"], "Pi")
+        state["handoffs"].append({"task_id": self.TASK_ID, "from": "Pi", "to": "Orchestrator", "status": "pending",
+                                  "message": "current question", "created_at": "2026-12-28T00:30:00Z"})
+        ai_status.save_state(state)
+        state = self.run_command("Pi", "retarget_blocker", self.TASK_ID, "Orchestrator", "A later, different wait")
+        blocker = state["blockers"][-1]
+        self.assertEqual(self.task(state)["waiting_for"], "Orchestrator")
+        # Identity and source row are byte-for-byte those of the original wait.
+        self.assertEqual(ai_status._legacy_native_blocker_ref(self.TASK_ID, blocker), (self.TASK_ID, legacy_id, 0))
+        self.assertEqual(sum(entry.get("type") == "blocker" for entry in ai_status.load_logs()), 1)
+
+        markers = ("original_waiting_for", "retargeted_by", "retargeted_at", "retarget_reason")
+        for kept in (markers, *((marker,) for marker in markers)):
+            with self.subTest(kept=kept):
+                partial = copy.deepcopy(state)
+                for marker in set(markers) - set(kept):
+                    partial["blockers"][-1].pop(marker)
+                ai_status.save_state(partial)
+                board, log = ai_status.STATUS_FILE.read_bytes(), ai_status.LOG_FILE.read_bytes()
+                with self.assertRaisesRegex(SystemExit, "blocker was retargeted"):
+                    self.run_command("Orchestrator", "note", self.TASK_ID, "Decision on the original wait",
+                                     f"--legacy-event-id={legacy_id}")
+                self.assertEqual(ai_status.STATUS_FILE.read_bytes(), board)
+                self.assertEqual(ai_status.LOG_FILE.read_bytes(), log)
+
+        # An ordinary note still records only itself.
+        ai_status.save_state(state)
+        after = self.run_command("Orchestrator", "note", self.TASK_ID, "Approved, resume")
+        self.assertEqual(self.task(after)["status"], "blocked")
+        self.assertEqual(after["blockers"], state["blockers"])
+        self.assertEqual(after["handoffs"], state["handoffs"])
+
+    def test_versioned_native_blocker_handed_away_and_back_still_settles(self) -> None:
+        state = self.run_command("Pi", "blocker", self.TASK_ID, "Versioned wait", "Orchestrator")
+        event = state["blockers"][-1]
+        self.run_command("Orchestrator", "retarget_blocker", self.TASK_ID, "Pi", "Owner answers first")
+        self.run_command("Pi", "retarget_blocker", self.TASK_ID, "Orchestrator", "Back for a decision")
+        state = self.run_command("Orchestrator", "note", self.TASK_ID, "Exact versioned decision",
+                                 f"--event-id={event['event_id']}", f"--event-version={event['event_version']}")
+        self.assertEqual(state["blockers"][-1]["status"], "resolved")
+        self.assertEqual(self.task(state)["status"], "in_progress")
+
     def test_legacy_native_blocker_same_message_other_time_and_unrelated_records(self) -> None:
         state, legacy_id = self.seed_legacy_blocker()
         other = copy.deepcopy(state["blockers"][-1])
