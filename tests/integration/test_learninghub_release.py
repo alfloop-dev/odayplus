@@ -83,6 +83,8 @@ def isolated_release_service(tmp_path, monkeypatch) -> LearningHubService:
 
 
 def _release_state(service: LearningHubService, model_name: str) -> dict:
+    from shared.audit.policy import SECURITY_EVENT_TYPE
+
     repository = service.repository
     client = service.registry._require_client()
     return {
@@ -91,7 +93,11 @@ def _release_state(service: LearningHubService, model_name: str) -> dict:
         "revision": repository.get_release_revision(model_name),
         "sagas": tuple(repository.list_release_sagas(model_name)),
         "decisions": tuple(repository.list_release_decisions()),
-        "audit": tuple(service.audit_log.list_events()),
+        # Keep the existing authorization audit obligation (including denied
+        # requests and high-risk publish attempts); only release side effects
+        # must be absent on rejection/replay.
+        "audit": tuple(event for event in service.audit_log.list_events()
+                       if event.event_type != SECURITY_EVENT_TYPE),
         "remote_aliases": dict(client.get_registered_model(model_name).aliases),
         "remote_versions": tuple(sorted(
             (raw.version, raw.current_stage, dict(raw.tags), tuple(raw.aliases))
@@ -121,6 +127,12 @@ def test_disabled_model_release_has_no_effects(
     card = service.repository.get_model_card(spec.model_name, candidate.version)
     assert card.is_complete and card.is_approved
     assert service.repository.get_backtest_receipt(spec.model_name, candidate.version).passed
+    # Caller-controlled claims must not override the canonical disable flag.
+    service.register_model_version(
+        model_version=candidate._replace(monitoring_config={"data_origin": "REAL"}),
+        model_card=card,
+        validation_run=service.repository.get_validation_run(card.validation_run_id),
+    )
     body = _release_body(model_name=spec.model_name, release_type=release_type.value)
     client = _release_api_client(
         service.repository, service.registry, publish_enabled=True, audit_log=service.audit_log,
@@ -138,6 +150,170 @@ def test_disabled_model_release_has_no_effects(
         assert response.status_code == 422, response.text
         assert message in response.json()["detail"]
     assert _release_state(service, spec.model_name) == before
+
+
+@pytest.mark.parametrize("entrypoint", ["service", "api"])
+def test_disabled_model_preserves_historical_replay_and_safe_rollback(
+    isolated_release_service, monkeypatch, entrypoint,
+) -> None:
+    from models.model_ready.contracts import MODEL_SPECS
+    from shared.auth import Role
+    from tests.integration._authz import auth_headers
+
+    service = isolated_release_service
+    spec = MODEL_SPECS["sitescore"]
+    for version in ("1.0.0", "2.0.0"):
+        _prepare_candidate(service, version, model_name=spec.model_name)
+    client = _release_api_client(
+        service.repository, service.registry, publish_enabled=True, audit_log=service.audit_log,
+    )
+    headers = auth_headers(Role.MODEL_OWNER, subject="ml-owner")
+
+    def request(body):
+        if entrypoint == "service":
+            return service.request_release(**{
+                **body, "release_type": ReleaseType(body["release_type"]), "requested_by": "ml-owner",
+            }).to_dict()
+        response = client.post("/learninghub/releases", json=body, headers=headers)
+        assert response.status_code == 201, response.text
+        return response.json()
+
+    historical = []
+    # Explicit pre-disable history, in this isolated fixture ONLY. This is not
+    # real-label evidence or a current release approval. Restore the canonical
+    # disabled contract before testing any present-day command.
+    with monkeypatch.context() as history:
+        history.setitem(MODEL_SPECS, spec.key, replace(spec, production_release_enabled=True))
+        for kind, version in (
+            (ReleaseType.SHADOW, "1.0.0"), (ReleaseType.CANARY, "1.0.0"),
+            (ReleaseType.FULL, "1.0.0"), (ReleaseType.FULL, "2.0.0"),
+        ):
+            body = _release_body(
+                model_name=spec.model_name, version=version, release_type=kind.value,
+                idempotency_key=f"history-{kind.value}-{version}",
+                expected_release_revision=service.repository.get_release_revision(spec.model_name),
+            )
+            historical.append((body, request(body)))
+    assert MODEL_SPECS[spec.key].production_release_enabled is False
+    before = _release_state(service, spec.model_name)
+    for body, receipt in historical:
+        assert request(body) == receipt
+    assert _release_state(service, spec.model_name) == before
+    assert service.repository.get_alias(spec.model_name, ModelAlias.PRODUCTION).version == "2.0.0"
+
+    # Reusing an old key with a changed actor/command is still a conflict, not
+    # an exemption from the new-admission gate.
+    body = {**historical[0][0], "reason": "changed command"}
+    if entrypoint == "service":
+        with pytest.raises(LearningHubConflictError, match="different release command"):
+            request(body)
+    else:
+        response = client.post("/learninghub/releases", json=body, headers=headers)
+        assert response.status_code == 409
+    assert _release_state(service, spec.model_name) == before
+
+    rollback = _release_body(
+        model_name=spec.model_name, version="2.0.0", release_type="ROLLBACK",
+        idempotency_key="safe-historical-rollback",
+        expected_release_revision=service.repository.get_release_revision(spec.model_name),
+    )
+    receipt = request(rollback)
+    assert receipt["to_version"] == "1.0.0"
+    assert service.repository.get_alias(spec.model_name, ModelAlias.PRODUCTION).version == "1.0.0"
+    after = _release_state(service, spec.model_name)
+    assert request(rollback) == receipt
+    assert _release_state(service, spec.model_name) == after
+
+    # Historical alias projection repair is also not a candidate admission.
+    service.registry._require_client().delete_registered_model_alias(
+        spec.model_name, ModelAlias.PRODUCTION.value,
+    )
+    repaired = service.reconcile_alias(
+        model_name=spec.model_name, alias=ModelAlias.PRODUCTION, authority="durable",
+        reason="repair historical projection", requested_by="ml-owner",
+        expected_release_revision=service.repository.get_release_revision(spec.model_name),
+        idempotency_key="repair-historical-production",
+    )
+    assert repaired.resolved_version == "1.0.0"
+    assert service.registry.get_by_alias(model_name=spec.model_name, alias=ModelAlias.PRODUCTION).version == "1.0.0"
+
+
+def test_disabled_model_keeps_api_identity_scope_and_version_checks(isolated_release_service) -> None:
+    from models.model_ready.contracts import MODEL_SPECS
+    from shared.auth import Role
+    from tests.integration._authz import auth_headers
+
+    service = isolated_release_service
+    name = MODEL_SPECS["sitescore"].model_name
+    _prepare_candidate(service, "1.0.0", model_name=name)
+    client = _release_api_client(
+        service.repository, service.registry, publish_enabled=True, audit_log=service.audit_log,
+    )
+    headers = auth_headers(Role.MODEL_OWNER, subject="ml-owner")
+    before = _release_state(service, name)
+    cases = [
+        ({}, {}, 403, None),
+        ({}, auth_headers(Role.OPERATOR_VIEWER), 403, None),
+        ({"requested_by": "forged-owner"}, headers, 403, "UNTRUSTED_RELEASE_ACTOR"),
+        ({"approved_by": "ml-owner"}, headers, 403, "MODEL_RELEASE_SELF_REVIEW"),
+        ({"approved_by": "unrecorded-reviewer"}, headers, 422, "recorded model card approval"),
+        ({"release_scope": "tenant", "tenant_id": "tenant-other"}, headers, 422, "global"),
+        ({"version": "unknown"}, headers, 422, "unknown model version"),
+        ({"idempotency_key": _OMIT}, headers, 428, "RELEASE_PRECONDITION_REQUIRED"),
+    ]
+    for overrides, actors, status, message in cases:
+        response = client.post(
+            "/learninghub/releases", json=_release_body(model_name=name, **overrides), headers=actors,
+        )
+        assert response.status_code == status, response.text
+        if message:
+            assert message in response.text
+        assert _release_state(service, name) == before
+
+
+@pytest.mark.parametrize("release_type", [ReleaseType.SHADOW, ReleaseType.CANARY, ReleaseType.FULL])
+@pytest.mark.parametrize("disable_at", ["intent", "model_state"])
+def test_disabled_model_contract_is_rechecked_before_release_effects(
+    isolated_release_service, monkeypatch, release_type, disable_at,
+) -> None:
+    from models.model_ready.contracts import MODEL_SPECS
+
+    service = isolated_release_service
+    spec = MODEL_SPECS["sitescore"]
+    _prepare_candidate(service, "1.0.0", model_name=spec.model_name)
+    before = _release_state(service, spec.model_name)
+    # Simulate an intent admitted just before the canonical contract disabled
+    # releases. The real execution path must recheck before each fenced effect.
+    monkeypatch.setitem(MODEL_SPECS, spec.key, replace(spec, production_release_enabled=True))
+    execute = service._execute_release_saga
+    save = service._save_saga
+
+    def disable_before_execution(saga):
+        monkeypatch.setitem(MODEL_SPECS, spec.key, spec)
+        return execute(saga)
+
+    def disable_after_staging(saga, **changes):
+        saved = save(saga, **changes)
+        if changes.get("state") is ReleaseSagaState.MODEL_STATE_APPLIED:
+            monkeypatch.setitem(MODEL_SPECS, spec.key, spec)
+        return saved
+
+    if disable_at == "intent":
+        monkeypatch.setattr(service, "_execute_release_saga", disable_before_execution)
+    else:
+        monkeypatch.setattr(service, "_save_saga", disable_after_staging)
+    with pytest.raises(LearningHubError, match="compensated"):
+        service.request_release(**{
+            **_release_body(model_name=spec.model_name),
+            "release_type": release_type, "requested_by": "ml-owner",
+        })
+    assert MODEL_SPECS[spec.key].production_release_enabled is False
+    after = _release_state(service, spec.model_name)
+    for field in ("versions", "aliases", "decisions", "remote_aliases", "remote_versions"):
+        assert after[field] == before[field], field
+    saga, = service.repository.list_release_sagas(spec.model_name)
+    assert saga.state is ReleaseSagaState.COMPENSATED
+    assert spec.production_block_reason in saga.last_error
 
 
 def _request_release(service: LearningHubService, **kwargs) -> ModelReleaseDecision:
