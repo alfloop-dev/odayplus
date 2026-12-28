@@ -1144,6 +1144,26 @@ def iter_supervisor_pids(repo_root: Path) -> list[int]:
     return sorted(matches)
 
 
+def process_stat_number(pid: int, position: int) -> int | None:
+    """The number at ``position`` after the command name in ``/proc/<pid>/stat``, or None if it cannot be read."""
+    try:
+        _, name_end, fields = Path(f"/proc/{pid}/stat").read_text(errors="replace").rpartition(")")
+        number = int(fields.split()[position]) if name_end else -1
+    except (OSError, IndexError, ValueError):
+        return None
+    return number if number >= 0 else None
+
+
+def finished_commands_mark(pid: int) -> int | None:
+    """A number that changes whenever a command ``pid`` ran has finished and was collected, or None.
+
+    The page faults of its collected children, from the kernel: no other process
+    can add to them. Neither can a supervisor that hangs, spins, or polls a
+    command or lock that never comes back, and any command that ran has some.
+    """
+    return process_stat_number(pid, 8)
+
+
 def terminate_supervisor_processes(
     repo_root: Path,
     *,

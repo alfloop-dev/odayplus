@@ -456,26 +456,6 @@ class FirstLoopUnfinished(str):
     """The one failure that waiting can settle: all else is proven, and the first loop has started and not failed."""
 
 
-def process_stat_number(pid: int, position: int) -> int | None:
-    """The number at ``position`` after the command name in ``/proc/<pid>/stat``, or None if it cannot be read."""
-    try:
-        _, name_end, fields = Path(f"/proc/{pid}/stat").read_text(errors="replace").rpartition(")")
-        number = int(fields.split()[position]) if name_end else -1
-    except (OSError, IndexError, ValueError):
-        return None
-    return number if number >= 0 else None
-
-
-def finished_commands_mark(pid: int) -> int | None:
-    """A number that changes whenever a command ``pid`` ran has finished and was collected, or None.
-
-    The page faults of its collected children, from the kernel: no other process
-    can add to them. Neither can a supervisor that hangs, spins, or polls a
-    command or lock that never comes back, and any command that ran has some.
-    """
-    return process_stat_number(pid, 8)
-
-
 def commands_being_started(runtime: Path, pid: int, running: list[int]) -> list[int]:
     """Those in ``running`` that are no second supervisor, but a command ``pid`` was just starting.
 
@@ -485,7 +465,7 @@ def commands_being_started(runtime: Path, pid: int, running: list[int]) -> list[
     return [
         other for other in running
         if other != pid
-        and (process_stat_number(other, 1) == pid or not common.pid_is_supervisor_process(other, runtime))
+        and (common.process_stat_number(other, 1) == pid or not common.pid_is_supervisor_process(other, runtime))
     ]
 
 
@@ -573,7 +553,7 @@ def wait_for_loaded_runtime(context: WatchdogContext, runtime: Path, code_sha: s
         if failure is None:
             print(f"supervisor_proven pid={pid} runtime={runtime} code={code_sha} config={digest}")
             return None
-        seen = finished_commands_mark(pid) if pid else None
+        seen = common.finished_commands_mark(pid) if pid else None
         if pid != watched or not was_unfinished or seen is None or mark is None:
             # What was done by another supervisor, before the first loop or unseen is no progress of it.
             watched, mark, progressed_at = pid, seen, None

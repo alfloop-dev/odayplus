@@ -220,6 +220,10 @@ systemctl --user cat pantheon-supervisor-watchdog.service pantheon-supervisor-wa
   往下走，不能證明首輪會成功，所以仍有 840 秒的上限。
 - 840 秒低於 watchdog 預設的心跳期限 900 秒，因為一輪只在開始時更新心跳。若把
   `watchdog.heartbeat_stale_seconds` 設得更短，會先以 `stale_heartbeat` 失敗。
+- 排程的 watchdog 用同一種進展判斷，區分「忙碌」與「卡住」。心跳過期時，若持有 singleton lock 的
+  supervisor 在 `watchdog.loop_stall_seconds`（預設為外部命令上限加 60 秒）內仍有進展，結果是
+  `observe_only`／`supervisor_busy`，不停止它。沒有進展、看不到進展，或一輪超過
+  `watchdog.max_loop_seconds`（預設 3600 秒），才會停止並重啟，而且只停止持有 lock 的那個程序。
 - supervisor 剛要啟動一個命令的瞬間，那個程序看起來會像第二個 supervisor。rollout 會再看一次：
   它若是該 PID 的直接子程序、已換成自己的程式或已經結束，就不當成第二個 supervisor，其他各項
   仍照常檢查。但要等到只看得到該 PID 一個，才算成功。
@@ -240,7 +244,8 @@ systemctl --user cat pantheon-supervisor-watchdog.service pantheon-supervisor-wa
   限制，不保證在下一分鐘恢復。看到 `abandoned` 後，請確認選中的版本確實在執行。
 
 **重啟預算。** rollout 與 watchdog 排程共用 `watchdog.state_file`，預設每 900 秒最多 2 次、
-每小時最多 4 次，並有退避時間。此路徑若設為相對路徑，每個 runtime 目錄各有一份；rollout
+每小時最多 4 次，並有退避時間。只計實際啟動過 supervisor 的次數；停不掉舊程序、因而沒有啟動的
+那次不計。資源壓力開啟的熔斷，在排程確認壓力已解除時關閉，其他原因的熔斷照原本的時間。此路徑若設為相對路徑，每個 runtime 目錄各有一份；rollout
 切換前會同時檢查前一版與新版的紀錄。
 
 - rollout 的啟動在結果確定、且選版仍屬於它時才計入，失敗的啟動也會計入。啟動失敗再啟動

@@ -23,6 +23,7 @@ from common import (
     append_jsonl,
     authoritative_status_root,
     config_path,
+    finished_commands_mark,
     isoformat_utc,
     load_config,
     load_config_for_status_root,
@@ -52,6 +53,13 @@ def watchdog_settings(config: dict[str, Any]) -> dict[str, Any]:
     settings = dict(config.get("watchdog", {}) if isinstance(config.get("watchdog"), dict) else {})
     settings.setdefault("enabled", True)
     settings.setdefault("heartbeat_stale_seconds", max(900, int(float(supervisor_settings.get("stall_after_seconds", 300))) * 3))
+    # A loop stamps its heartbeat only when it starts and ends. In between it is
+    # under way while the commands it runs keep finishing, one of which may take
+    # the configured limit for external commands.
+    settings.setdefault(
+        "loop_stall_seconds", float(supervisor_settings.get("external_command_timeout_seconds", 180)) + 60
+    )
+    settings.setdefault("max_loop_seconds", 3600)
     settings.setdefault("state_file", ".orchestrator/watchdog-state.json")
     settings.setdefault("metrics_file", ".orchestrator/metrics/supervisor-watchdog.jsonl")
     settings.setdefault("restart_budget_window_seconds", 900)
@@ -131,15 +139,46 @@ def supervisor_pid_is_live(config: dict[str, Any], pid: int | None) -> bool:
     return pid_is_supervisor_process(pid, supervisor_repo_root(config))
 
 
+def lock_holder_pid(config: dict[str, Any]) -> int | None:
+    """The process that holds the singleton lock, or None if nobody does or it cannot be told.
+
+    The holder writes its pid into the lock file, and the kernel confirms that
+    this pid still holds the lock on that very file.
+    """
+    path = supervisor_lock_path(config)
+    pid = read_pid_file(path)
+    if pid is None:
+        return None
+    try:
+        inode = str(path.stat().st_ino)
+        locks = Path("/proc/locks").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    for fields in (line.split() for line in locks):
+        if "->" not in fields and "FLOCK" in fields and str(pid) in fields:
+            if any(field.count(":") == 2 and field.rsplit(":", 1)[1] == inode for field in fields):
+                return pid
+    return None
+
+
 def stop_live_supervisor(config: dict[str, Any], lock_release_seconds: float = 2.0) -> tuple[dict[int, bool], bool]:
-    """Stop this repo's running supervisor so a replacement can take the lock.
+    """Stop the supervisor that holds the singleton lock so a replacement can take it.
+
+    Only that one is signalled. It runs in the runtime directory it was started
+    from, not in the root whose state it serves, while the script of another
+    service that works in that root may be called ``supervisor.py`` as well.
 
     A supervisor that is alive but no longer heartbeating still holds the
     singleton flock, so a freshly started one exits immediately and the stuck one
     keeps running.  Returns ``({pid: stopped}, lock_free)``; the caller must not
     start a replacement unless every signalled pid stopped and the lock is free.
     """
-    stopped = terminate_supervisor_processes(supervisor_repo_root(config))
+    stopped: dict[int, bool] = {}
+    pid = lock_holder_pid(config)
+    if pid is not None:
+        # A holder that is gone by now has no directory and is not signalled.
+        with contextlib.suppress(OSError):
+            stopped = terminate_supervisor_processes(Path(os.readlink(f"/proc/{pid}/cwd")), only=[pid])
     deadline = time.time() + lock_release_seconds
     while supervisor_lock_held(config) and time.time() < deadline:
         time.sleep(0.1)
@@ -252,7 +291,9 @@ def restart_attempt_counts(attempts: list[dict[str, Any]], now: datetime, settin
     in_hour = 0
     for attempt in attempts:
         at = parse_utc_timestamp(str(attempt.get("at") or ""))
-        if at is None:
+        # One that could not stop the old supervisor started none, and is no
+        # restart: it must not keep a supervisor that is gone later from starting.
+        if at is None or attempt.get("new_pid", at) is None:
             continue
         age = (now - at).total_seconds()
         if 0 <= age <= window_seconds:
@@ -296,6 +337,14 @@ def budget_suppression_reason(watchdog_state: dict[str, Any], now: datetime, set
     return None
 
 
+def early_close_cleared_pressure_circuit(watchdog_state: dict[str, Any], now: datetime) -> None:
+    """Close a circuit that resource pressure opened, once a probe has found that pressure gone."""
+    circuit = watchdog_state["circuit"]
+    if circuit.get("open") and str(circuit.get("reason") or "").startswith("resource_pressure:"):
+        circuit["open"] = False
+        circuit["closed_at"] = isoformat_utc(now)
+
+
 def open_circuit(watchdog_state: dict[str, Any], now: datetime, reason: str, settings: dict[str, Any]) -> None:
     cooldown = int(settings.get("circuit_cooldown_seconds"))
     watchdog_state["circuit"] = {
@@ -337,6 +386,36 @@ def evaluate_supervisor_health(runtime_state: dict[str, Any], pid: int | None, a
     if lifecycle == "degraded" and supervisor_state.get("last_loop_error") and heartbeat_age > stale_after / 2:
         return {"healthy": False, "reason": "degraded_loop_error", "heartbeat_age_seconds": heartbeat_age}
     return {"healthy": True, "reason": "healthy", "heartbeat_age_seconds": heartbeat_age}
+
+
+def observe_loop_progress(watchdog_state: dict[str, Any], pid: int | None, now: datetime) -> float | None:
+    """Seconds since supervisor ``pid`` was last seen to finish a command, or None if it was not seen to.
+
+    Probes are separate processes, so what the last one saw is kept in the
+    watchdog state. What ``pid`` did before the first of them is no progress.
+    """
+    mark = finished_commands_mark(pid) if pid is not None else None
+    if mark is None:
+        watchdog_state["loop_progress"] = None
+        return None
+    seen = watchdog_state.get("loop_progress")
+    progressed_at = None
+    if isinstance(seen, dict) and seen.get("pid") == pid:
+        progressed_at = parse_utc_timestamp(str(seen.get("at") or "")) if seen.get("mark") == mark else now
+    watchdog_state["loop_progress"] = {
+        "pid": pid, "mark": mark, "at": isoformat_utc(progressed_at) if progressed_at else None,
+    }
+    return max(0.0, (now - progressed_at).total_seconds()) if progressed_at else None
+
+
+def loop_is_under_way(health: dict[str, Any], idle_seconds: float | None, settings: dict[str, Any]) -> bool:
+    """Whether a stale heartbeat only means that a long loop still gets on with its work."""
+    return (
+        health.get("reason") == "stale_heartbeat"
+        and idle_seconds is not None
+        and idle_seconds < float(settings.get("loop_stall_seconds"))
+        and health["heartbeat_age_seconds"] < float(settings.get("max_loop_seconds"))
+    )
 
 
 def enter_watchdog_safe_mode(config: dict[str, Any], runtime_state: dict[str, Any], now: datetime, settings: dict[str, Any], reason: str, start_id: str | None = None) -> None:
@@ -517,6 +596,9 @@ def probe_supervisor(
     # restarts it -- exactly the failure it exists to catch.
     alive = lock_held or supervisor_pid_is_live(config, pid)
     health = evaluate_supervisor_health(runtime_state, pid, alive, now, settings)
+    idle_seconds = observe_loop_progress(watchdog_state, lock_holder_pid(config), now)
+    if loop_is_under_way(health, idle_seconds, settings):
+        health = {**health, "healthy": True, "reason": "supervisor_busy"}
     resource = resource_snapshot(config, runtime_state, settings)
     pressure_reasons = resource_pressure_reasons(resource, settings, state_error)
     decision = "observe_only"
@@ -525,6 +607,8 @@ def probe_supervisor(
     log_path: Path | None = None
     stopped: dict[int, bool] = {}
     attempt: dict[str, Any] | None = None
+    if not pressure_reasons:
+        early_close_cleared_pressure_circuit(watchdog_state, now)
 
     if not settings.get("enabled", True):
         decision = "observe_only"
@@ -536,7 +620,7 @@ def probe_supervisor(
             open_circuit(watchdog_state, now, reason, settings)
     elif health.get("healthy"):
         decision = "observe_only"
-        reason = "supervisor_healthy"
+        reason = "supervisor_busy" if health.get("reason") == "supervisor_busy" else "supervisor_healthy"
     else:
         budget_reason = budget_suppression_reason(watchdog_state, now, settings)
         if budget_reason:
@@ -610,6 +694,7 @@ def probe_supervisor(
         log_path=log_path,
     )
     result["lock_held"] = lock_held
+    result["loop_idle_seconds"] = idle_seconds
     result["stopped_pids"] = sorted(stopped)
     watchdog_state["last_decision"] = result
     if not bound:

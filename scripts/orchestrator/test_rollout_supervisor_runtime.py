@@ -2846,7 +2846,7 @@ class SlowFirstLoopTests(SwitchOrderHarness):
         self.assertEqual(self.waited[self.target], USUAL_DEADLINE)
 
     def test_progress_that_cannot_be_read_is_none(self) -> None:
-        real_mark = rollout.finished_commands_mark
+        real_mark = rollout.common.finished_commands_mark
         hidden: set[str] = set()
         for case, unread, last_command, waited, expected in (
             ("never", (0, 2000), 2000, USUAL_DEADLINE, "progress of its first loop cannot be read"),
@@ -2864,7 +2864,7 @@ class SlowFirstLoopTests(SwitchOrderHarness):
                     *self.commands(self.target, last=last_command), (unread[0], partial(hidden.add, "yes")),
                     (unread[1], hidden.clear), (380, partial(self.finish, self.target)),
                 ]
-                with mock.patch.object(rollout, "finished_commands_mark", lambda pid: None if hidden else real_mark(pid)):
+                with mock.patch.object(rollout.common, "finished_commands_mark", lambda pid: None if hidden else real_mark(pid)):
                     message = self.roll_out_slowly({self.target: plan})
                 if expected:
                     self.assert_rolled_back(message, expected)
@@ -2985,7 +2985,7 @@ class SlowFirstLoopTests(SwitchOrderHarness):
                 self.assertEqual(len(rollout.common.iter_supervisor_pids(self.previous)), 1)
 
     def test_only_a_command_that_finished_moves_the_mark(self) -> None:
-        mark = partial(rollout.finished_commands_mark, os.getpid())
+        mark = partial(rollout.common.finished_commands_mark, os.getpid())
         before = mark()
         self.assertIsNotNone(before)
         child = subprocess.Popen(["sleep", "600"])
@@ -2998,7 +2998,7 @@ class SlowFirstLoopTests(SwitchOrderHarness):
             child.kill()
             child.wait()
         self.assertNotEqual(mark(), before)
-        self.assertIsNone(rollout.finished_commands_mark(2**22 + 1))
+        self.assertIsNone(rollout.common.finished_commands_mark(2**22 + 1))
 
     def test_process_record_is_read_after_the_command_name_or_not_at_all(self) -> None:
         for record, expected in (
@@ -3011,7 +3011,7 @@ class SlowFirstLoopTests(SwitchOrderHarness):
             ("", None),
         ):
             with self.subTest(record), mock.patch.object(rollout.Path, "read_text", return_value=record):
-                self.assertEqual(rollout.finished_commands_mark(7), expected)
+                self.assertEqual(rollout.common.finished_commands_mark(7), expected)
 
 
 class ProtectedRolloutPreflightTests(unittest.TestCase):
