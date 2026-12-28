@@ -4,15 +4,28 @@ import copy
 import hashlib
 import importlib.util
 import json
+import os
 import socket
+import subprocess
 import sys
 from dataclasses import dataclass, replace
 from dataclasses import field as dc_field
 from datetime import UTC, datetime, timedelta
 
+# Capture outer telemetry flags and disable MLflow telemetry BEFORE importing
+# modules that transitively import mlflow (e.g. LearningHubService via
+# mlflow_cloud_run_auth.py). Must stay ahead of third-party/repo imports.
+_PRE_IMPORT_MLFLOW_DISABLE_TELEMETRY = os.environ.get("MLFLOW_DISABLE_TELEMETRY")
+_PRE_IMPORT_DO_NOT_TRACK = os.environ.get("DO_NOT_TRACK")
+_MLFLOW_PRELOADED_BEFORE_MODULE = "mlflow" in sys.modules
+os.environ["MLFLOW_DISABLE_TELEMETRY"] = "true"
+os.environ["DO_NOT_TRACK"] = "true"
+
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from apps.api.app.routes.listings import create_assisted_intake_router
 from apps.api.app.routes.sitescore import create_sitescore_router
 from apps.api.oday_api.security.dependencies import operator_permission_decision
 from delivery_toolchain.e2e.live_business_journeys import (
@@ -61,6 +74,7 @@ from modules.opsboard.audit.application.sitescore_evidence import SiteScoreEvide
 from product_ops.modeling.model_ready_receipt import build_receipt, write_receipt
 from product_ops.modeling.release import BoundedModelTrainingRelease
 from product_ops.modeling.storage import ModelReadyInventory
+from shared.api.versioning import mount_versioned
 from shared.auth import (
     Action,
     DataClassification,
@@ -539,8 +553,12 @@ def _local_learninghub_factory(tmp_path, monkeypatch, request):
     monkeypatch.setenv("MLFLOW_REGISTRY_URI", "https://registry.sentinel.invalid")
 
     import mlflow
+    from mlflow.telemetry import client as telemetry_client
     from mlflow.tracking._model_registry import utils as registry_utils
     from mlflow.tracking._tracking_service import utils as tracking_utils
+
+    assert telemetry_client.is_telemetry_disabled() is True
+    assert telemetry_client._MLFLOW_TELEMETRY_CLIENT is None
 
     # monkeypatch restores globals and env without inspecting any live URI.
     monkeypatch.setattr(tracking_utils, "_tracking_uri", "https://tracking.sentinel.invalid")
@@ -548,6 +566,14 @@ def _local_learninghub_factory(tmp_path, monkeypatch, request):
     uri = f"sqlite:///{tmp_path / 'mlflow.sqlite'}"
     # Persist each case's non-sensitive isolation bindings in its JUnit receipt.
     request.node.user_properties.extend([
+        ("pre_import_mlflow_disable_telemetry", _PRE_IMPORT_MLFLOW_DISABLE_TELEMETRY or ""),
+        ("pre_import_do_not_track", _PRE_IMPORT_DO_NOT_TRACK or ""),
+        ("mlflow_preloaded_before_module", str(_MLFLOW_PRELOADED_BEFORE_MODULE).lower()),
+        ("mlflow_telemetry_disabled", str(telemetry_client.is_telemetry_disabled()).lower()),
+        (
+            "mlflow_telemetry_client_is_none",
+            str(telemetry_client._MLFLOW_TELEMETRY_CLIENT is None).lower(),
+        ),
         ("offline_tracking_uri", uri),
         ("offline_registry_uri", uri),
         ("offline_model_cards", str(tmp_path / "model-cards")),
@@ -2481,3 +2507,175 @@ def test_governance_step9_canonical_pending_projection_and_primary_rbac(tmp_path
             assert exec_refused.status_code == 403, exec_refused.text
     finally:
         harness.close()
+
+
+def test_assisted_intake_promotion_and_job_receipt_mounted_paths_have_no_listings_prefix() -> None:
+    app = FastAPI()
+    mount_versioned(app, create_assisted_intake_router(), exact_responses=True)
+    # FastAPI 0.138 wraps included routers in _IncludedRouter, so inspect the
+    # generated OpenAPI schema (the exact versioned /api/v1 contract surface).
+    paths = app.openapi()["paths"]
+    mounted = {
+        (method.upper(), path)
+        for path, item in paths.items()
+        for method in item
+        if method.lower() in {"get", "post", "put", "patch", "delete"}
+    }
+    expected = {
+        ("POST", "/api/v1/intakes/{intake_id}/promotion-requests"),
+        ("GET", "/api/v1/intakes/{intake_id}/promotion-decision"),
+        ("GET", "/api/v1/promotion-decisions/{promotion_decision_id}"),
+        ("POST", "/api/v1/promotion-decisions/{promotion_decision_id}/actions/review"),
+        ("GET", "/api/v1/jobs/{job_id}/receipt"),
+    }
+    wrong = {
+        (method, path.replace("/api/v1/", "/api/v1/listings/", 1))
+        for method, path in expected
+    }
+    assert expected <= mounted
+    assert wrong.isdisjoint(mounted)
+
+    sample_id = "00000000-0000-4000-8000-000000000001"
+    with TestClient(app) as client:
+        assert (
+            client.post(f"/api/v1/listings/intakes/{sample_id}/promotion-requests").status_code
+            == 404
+        )
+        assert (
+            client.get(f"/api/v1/listings/intakes/{sample_id}/promotion-decision").status_code
+            == 404
+        )
+        assert (
+            client.get(f"/api/v1/listings/promotion-decisions/{sample_id}").status_code
+            == 404
+        )
+        assert (
+            client.post(
+                f"/api/v1/listings/promotion-decisions/{sample_id}/actions/review"
+            ).status_code
+            == 404
+        )
+        assert client.get(f"/api/v1/listings/jobs/{sample_id}/receipt").status_code == 404
+
+
+def test_mlflow_first_import_telemetry_isolation_in_clean_non_ci_subprocess(tmp_path) -> None:
+    repo_root = str(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+    def clean_env(name: str, *, set_flags: bool) -> tuple[dict[str, str], object, object]:
+        case_root = tmp_path / name
+        home = case_root / "home"
+        xdg = case_root / "xdg"
+        home.mkdir(parents=True)
+        xdg.mkdir(parents=True)
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": str(home),
+            "XDG_CONFIG_HOME": str(xdg),
+            "LANG": os.environ.get("LANG", "C.UTF-8"),
+            "TZ": os.environ.get("TZ", "UTC"),
+            "MLFLOW_DISABLE_AGENT_HINT": "1",
+        }
+        if set_flags:
+            env["MLFLOW_DISABLE_TELEMETRY"] = "true"
+            env["DO_NOT_TRACK"] = "true"
+        return env, home, xdg
+
+    probe_module = (
+        "import json, sys; sys.path.insert(0, sys.argv[1]); "
+        "import tests.models.test_model_ready_receipt as m; "
+        "import mlflow.telemetry.client as tc; "
+        "import mlflow.telemetry.installation_id as iid; "
+        "print(json.dumps({"
+        "'pre_disable': m._PRE_IMPORT_MLFLOW_DISABLE_TELEMETRY, "
+        "'pre_dnt': m._PRE_IMPORT_DO_NOT_TRACK, "
+        "'preloaded': m._MLFLOW_PRELOADED_BEFORE_MODULE, "
+        "'disabled': tc.is_telemetry_disabled(), "
+        "'client_none': tc._MLFLOW_TELEMETRY_CLIENT is None, "
+        "'cache_none': iid._INSTALLATION_ID_CACHE is None"
+        "}))"
+    )
+
+    # Subcase A: outer env sets both flags before Python starts.
+    env_a, home_a, xdg_a = clean_env("outer-flags", set_flags=True)
+    proc_a = subprocess.run(
+        [sys.executable, "-c", probe_module, repo_root],
+        cwd=repo_root,
+        env=env_a,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert proc_a.returncode == 0, proc_a.stderr
+    data_a = json.loads(proc_a.stdout.strip().splitlines()[-1])
+    assert data_a == {
+        "pre_disable": "true",
+        "pre_dnt": "true",
+        "preloaded": False,
+        "disabled": True,
+        "client_none": True,
+        "cache_none": True,
+    }
+    assert list(home_a.rglob("*")) == []
+    assert list(xdg_a.rglob("*")) == []
+
+    # Subcase B: outer env omits both flags; module-top guard isolates first import.
+    env_b, home_b, xdg_b = clean_env("module-guard", set_flags=False)
+    proc_b = subprocess.run(
+        [sys.executable, "-c", probe_module, repo_root],
+        cwd=repo_root,
+        env=env_b,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert proc_b.returncode == 0, proc_b.stderr
+    data_b = json.loads(proc_b.stdout.strip().splitlines()[-1])
+    assert data_b == {
+        "pre_disable": None,
+        "pre_dnt": None,
+        "preloaded": False,
+        "disabled": True,
+        "client_none": True,
+        "cache_none": True,
+    }
+    assert list(home_b.rglob("*")) == []
+    assert list(xdg_b.rglob("*")) == []
+
+    # Subcase C: verification_evidence.run_verification_command inherits parent flags.
+    env_c, home_c, xdg_c = clean_env("verification-runner", set_flags=True)
+    runner_code = (
+        "import json, os, shlex, sys; "
+        "sys.path.insert(0, os.path.join(sys.argv[1], '.orchestrator')); "
+        "import verification_evidence as ve; "
+        "inner = \"import json, os, mlflow.telemetry.client as tc, "
+        "mlflow.telemetry.installation_id as iid; "
+        "print(json.dumps({'disable': os.environ.get('MLFLOW_DISABLE_TELEMETRY'), "
+        "'dnt': os.environ.get('DO_NOT_TRACK'), "
+        "'disabled': tc.is_telemetry_disabled(), "
+        "'client_none': tc._MLFLOW_TELEMETRY_CLIENT is None, "
+        "'cache_none': iid._INSTALLATION_ID_CACHE is None}))\"; "
+        "cmd = f'{shlex.quote(sys.executable)} -c {shlex.quote(inner)}'; "
+        "res = ve.run_verification_command(cmd, cwd=sys.argv[1], output_tail_chars=4000); "
+        "print(json.dumps({'exit_code': res['exit_code'], 'tail': res['output_tail']}))"
+    )
+    proc_c = subprocess.run(
+        [sys.executable, "-c", runner_code, repo_root],
+        cwd=repo_root,
+        env=env_c,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert proc_c.returncode == 0, proc_c.stderr
+    outer_c = json.loads(proc_c.stdout.strip().splitlines()[-1])
+    assert outer_c["exit_code"] == 0, outer_c
+    data_c = json.loads(outer_c["tail"].strip().splitlines()[-1])
+    assert data_c == {
+        "disable": "true",
+        "dnt": "true",
+        "disabled": True,
+        "client_none": True,
+        "cache_none": True,
+    }
+    assert list(home_c.rglob("*")) == []
+    assert list(xdg_c.rglob("*")) == []
