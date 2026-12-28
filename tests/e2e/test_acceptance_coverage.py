@@ -1615,6 +1615,8 @@ def test_playwright_payload_rejects_passed_attempt_with_errors(
         ("unexpected", "passed", ["passed"]),
         ("flaky", "passed", ["passed"]),
         ("flaky", "passed", ["failed", "failed"]),
+        ("unexpected", "passed", ["interrupted"]),
+        ("expected", "passed", ["interrupted"]),
     ],
 )
 def test_playwright_payload_rejects_contradictory_status_combinations(
@@ -1670,7 +1672,9 @@ def test_playwright_payload_rejects_non_string_metadata_and_bool_stats() -> None
 
     bad_project = _single_playwright_payload(project_name={"name": "chromium"})
     _r2, _c2, errors2 = parse_playwright_payload(bad_project)
-    assert any("test projectName must be a non-empty string, got dict" in e for e in errors2)
+    assert any("test projectName must be a string, got dict" in e for e in errors2)
+
+    assert parse_playwright_payload(_single_playwright_payload(project_name=""))[2] == []
 
 
 def test_playwright_top_level_errors_block_valid_passing_receipt(tmp_path: Path) -> None:
@@ -1751,7 +1755,14 @@ def test_playwright_empty_suites_still_reports_top_level_errors() -> None:
         ("unexpected", "passed", ["failed", "failed"], "failed", {"expected": 0, "skipped": 0, "unexpected": 1, "flaky": 0}),
         ("unexpected", "passed", ["timedOut"], "timedOut", {"expected": 0, "skipped": 0, "unexpected": 1, "flaky": 0}),
         ("unexpected", "passed", ["failed", "timedOut"], "timedOut", {"expected": 0, "skipped": 0, "unexpected": 1, "flaky": 0}),
-        ("unexpected", "passed", ["interrupted"], "interrupted", {"expected": 0, "skipped": 0, "unexpected": 1, "flaky": 0}),
+        # Shapes below are what Playwright 1.61.1 itself writes: an interrupted test is
+        # declared "skipped", and test.fail() / serial-group retries are "expected".
+        ("skipped", "passed", ["interrupted"], "interrupted", {"expected": 0, "skipped": 1, "unexpected": 0, "flaky": 0}),
+        ("unexpected", "passed", ["failed", "interrupted"], "interrupted", {"expected": 0, "skipped": 0, "unexpected": 1, "flaky": 0}),
+        ("expected", "failed", ["failed"], "failed", {"expected": 1, "skipped": 0, "unexpected": 0, "flaky": 0}),
+        ("unexpected", "failed", ["passed"], "failed", {"expected": 0, "skipped": 0, "unexpected": 1, "flaky": 0}),
+        ("expected", "passed", ["passed", "passed"], "flaky", {"expected": 1, "skipped": 0, "unexpected": 0, "flaky": 0}),
+        ("flaky", "skipped", ["failed", "skipped"], "flaky", {"expected": 0, "skipped": 0, "unexpected": 0, "flaky": 1}),
     ],
 )
 def test_playwright_payload_valid_status_matrix(
@@ -1953,6 +1964,34 @@ def test_record_playwright_results_consecutive_runs_never_reuse_stale_green(
         assert artifact["results"][0]["status"] == "malformed"
         assert artifact["counts"]["malformed"] == 1
         assert validate_raw_artifact(artifact, "playwright", require_success=False) == []
+
+
+@pytest.mark.parametrize(
+    "bad_payload",
+    [
+        pytest.param(b"[" * 200_000, id="nested-too-deeply"),
+        pytest.param(b'{"suites":' + b"9" * 5_000 + b"}", id="oversized-integer"),
+        pytest.param(b'{"suites": [], "note": "\\ud800"}', id="lone-surrogate"),
+        pytest.param(b'{"suites": [], "note": NaN}', id="non-standard-constant"),
+    ],
+)
+def test_record_playwright_results_unprocessable_payload_removes_stale_green(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    bad_payload: bytes,
+) -> None:
+    source = {"commit_sha": "a" * 40, "tree_sha": "b" * 40}
+    payload_path = tmp_path / "payload.json"
+    output_path = tmp_path / "raw_playwright_results.json"
+    payload_path.write_text(json.dumps(_single_playwright_payload()), encoding="utf-8")
+    assert record_playwright_main(_recorder_argv(payload_path, output_path, source=source)) == 0
+    # The artifact keeps ordinary permissions so other CI users can read it.
+    assert output_path.stat().st_mode & 0o777 == payload_path.stat().st_mode & 0o777
+
+    payload_path.write_bytes(bad_payload)
+    assert record_playwright_main(_recorder_argv(payload_path, output_path, source=source)) == 1
+    assert not output_path.exists()
+    assert "missing or malformed" in capsys.readouterr().err
 
 
 def test_record_playwright_results_cli_removes_stale_output_on_bad_utf8(tmp_path: Path) -> None:

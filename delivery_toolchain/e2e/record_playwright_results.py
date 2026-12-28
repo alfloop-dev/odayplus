@@ -5,9 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
-import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -72,21 +70,8 @@ def _remove_stale_output(path: Path) -> None:
         path.unlink(missing_ok=True)
 
 
-def _write_json_atomic(path: Path, artifact: dict[str, object]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        dir=path.parent,
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(json.dumps(artifact, ensure_ascii=False, indent=2) + "\n")
-        os.replace(tmp_path, path)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
+def _reject_json_constant(name: str) -> object:
+    raise ValueError(f"non-standard JSON constant {name}")
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -109,30 +94,40 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     try:
-        payload = json.loads(args.payload.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        _remove_stale_output(args.output)
+        try:
+            raw_payload = args.payload.read_bytes()
+        finally:
+            # Invalidate the previous run before interpreting this one, so that no
+            # later failure can leave an earlier green artifact in place.
+            _remove_stale_output(args.output)
+        payload = json.loads(raw_payload.decode("utf-8"), parse_constant=_reject_json_constant)
+        artifact = build_artifact(
+            payload,
+            source_sha=args.source_sha,
+            tree_sha=args.tree_sha,
+            command=args.command,
+            version=args.version,
+            started_at=args.started_at,
+            ended_at=args.ended_at,
+            exit_code=args.exit_code,
+            environment={
+                "project": args.project,
+                "workers": args.workers,
+                "retries": args.retries,
+            },
+        )
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(
+            json.dumps(artifact, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    except (OSError, ValueError, RecursionError) as exc:
+        # ValueError covers undecodable bytes, malformed JSON and unencodable text.
         print(
             f"Playwright JSON payload is missing or malformed: {exc}",
             file=sys.stderr,
         )
         return _failure_exit_code(args.exit_code)
-    artifact = build_artifact(
-        payload,
-        source_sha=args.source_sha,
-        tree_sha=args.tree_sha,
-        command=args.command,
-        version=args.version,
-        started_at=args.started_at,
-        ended_at=args.ended_at,
-        exit_code=args.exit_code,
-        environment={
-            "project": args.project,
-            "workers": args.workers,
-            "retries": args.retries,
-        },
-    )
-    _write_json_atomic(args.output, artifact)
     validation_errors = validate_raw_artifact(
         artifact,
         "playwright",

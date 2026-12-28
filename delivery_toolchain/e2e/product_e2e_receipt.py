@@ -382,6 +382,25 @@ def _format_playwright_error(item: Any) -> str:
     return repr(item)[:300]
 
 
+def _playwright_outcome(expected: str, attempts: list[str]) -> str:
+    """Apply Playwright's own ``computeTestCaseOutcome`` rule to the attempts.
+
+    The JSON reporter writes this outcome as both ``test.status`` and the
+    ``stats`` bucket. An interrupted attempt counts towards none of the outcomes,
+    so a test that was only interrupted is reported as ``skipped``.
+    """
+    ran = [status for status in attempts if status not in {"interrupted", "skipped"}]
+    matched = sum(status == expected for status in ran)
+    unmatched = len(ran) - matched
+    if not ran:
+        return "skipped"
+    if not unmatched:
+        return "expected"
+    if not matched and not (expected == "skipped" and "skipped" in attempts):
+        return "unexpected"
+    return "flaky"
+
+
 def _playwright_result_status(test: dict[str, Any]) -> tuple[str, list[str]]:
     errors: list[str] = []
     results = test.get("results")
@@ -412,6 +431,8 @@ def _playwright_result_status(test: dict[str, Any]) -> tuple[str, list[str]]:
                 )
             elif attempt_status == "passed" and attempt_errors:
                 errors.append(f"attempt {index} passed with non-empty errors")
+        if attempt_status == "passed" and item.get("error"):
+            errors.append(f"attempt {index} passed with an error")
 
     declared = test.get("status")
     if declared is None:
@@ -434,31 +455,23 @@ def _playwright_result_status(test: dict[str, Any]) -> tuple[str, list[str]]:
     if errors:
         return "malformed", errors
 
-    if declared == "expected" and expected == "passed" and attempt_statuses == ["passed"]:
-        return "passed", []
-    if (
-        declared == "skipped"
-        and expected in {"skipped", "passed"}
-        and attempt_statuses == ["skipped"]
-    ):
-        return "skipped", []
-    if (
-        declared == "flaky"
-        and expected == "passed"
-        and len(attempt_statuses) > 1
-        and attempt_statuses[-1] == "passed"
-        and any(s != "passed" for s in attempt_statuses[:-1])
-    ):
+    if declared != _playwright_outcome(expected, attempt_statuses):
+        return "malformed", [
+            f"contradictory status declared={declared!r} expected={expected!r} "
+            f"results={attempt_statuses!r}"
+        ]
+    last = attempt_statuses[-1]
+    if last == "interrupted":
+        return "interrupted", []
+    if declared == "skipped":
+        return "interrupted" if "interrupted" in attempt_statuses else "skipped", []
+    if declared == "unexpected":
+        # An expected failure that passed is a failure, never a pass.
+        return last if last in {"failed", "timedOut"} else "failed", []
+    if declared == "flaky" or len(attempt_statuses) > 1:
         return "flaky", []
-    if (
-        declared == "unexpected"
-        and expected == "passed"
-        and all(s in {"failed", "timedOut", "interrupted"} for s in attempt_statuses)
-    ):
-        return attempt_statuses[-1], []
-    return "malformed", [
-        f"contradictory status declared={declared!r} expected={expected!r} results={attempt_statuses!r}"
-    ]
+    # A single attempt that met its expectation: a pass, or a ``test.fail()`` failure.
+    return last, []
 
 
 def parse_playwright_payload(
@@ -466,6 +479,7 @@ def parse_playwright_payload(
 ) -> tuple[list[dict[str, Any]], dict[str, int], list[str]]:
     errors: list[str] = []
     results: list[dict[str, Any]] = []
+    expected_stats = {"expected": 0, "skipped": 0, "unexpected": 0, "flaky": 0}
     seen_ids: set[str] = set()
     if not isinstance(payload, dict):
         return [], _empty_counts(), ["Playwright payload must be an object"]
@@ -550,15 +564,15 @@ def parse_playwright_payload(
                     continue
                 seen_ids.add(test_id)
                 project_name = test.get("projectName")
-                if project_name is not None and (
-                    not isinstance(project_name, str) or not project_name.strip()
-                ):
+                # Playwright writes "" for an unnamed project, so only the type is checked.
+                if project_name is not None and not isinstance(project_name, str):
                     errors.append(
-                        f"{test_id}: test projectName must be a non-empty string, "
+                        f"{test_id}: test projectName must be a string, "
                         f"got {type(project_name).__name__}"
                     )
                 status, status_errors = _playwright_result_status(test)
                 errors.extend(f"{test_id}: {item}" for item in status_errors)
+                expected_stats["unexpected" if status == "malformed" else test["status"]] += 1
                 attempts = test.get("results") if isinstance(test.get("results"), list) else []
                 results.append(
                     {
@@ -593,14 +607,6 @@ def parse_playwright_payload(
     if not isinstance(stats, dict):
         errors.append("Playwright payload missing stats object")
     else:
-        expected_stats = {
-            "expected": counts["passed"],
-            "skipped": counts["skipped"],
-            "unexpected": (
-                counts["failed"] + counts["timed_out"] + counts["interrupted"] + counts["malformed"]
-            ),
-            "flaky": counts["flaky"],
-        }
         for field, expected_value in expected_stats.items():
             actual = stats.get(field)
             if isinstance(actual, bool) or not isinstance(actual, int) or actual < 0:
