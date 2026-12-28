@@ -62,6 +62,84 @@ from tests.integration._learninghub_fixtures import (
 from tests.integration._model_publish_flag_fixture import enable_model_publish
 
 
+@pytest.fixture
+def isolated_release_service(tmp_path, monkeypatch) -> LearningHubService:
+    """Exercise real MLflow without ever inheriting a shared registry URI."""
+    from mlflow.tracking import MlflowClient
+
+    uri = f"sqlite:///{tmp_path / 'release-mlflow.db'}"
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", uri)
+    monkeypatch.setenv("MLFLOW_REGISTRY_URI", uri)
+    repository = InMemoryLearningHubRepository()
+    registry = MlflowRegistryAdapter(
+        repository, tracking_uri=uri,
+        client=MlflowClient(tracking_uri=uri, registry_uri=uri),
+    )
+    service = LearningHubService(
+        repository=repository, registry=registry, audit_log=InMemoryAuditLog(),
+    )
+    enable_model_publish(service, tenant_id="tenant-modeling")
+    return service
+
+
+def _release_state(service: LearningHubService, model_name: str) -> dict:
+    repository = service.repository
+    client = service.registry._require_client()
+    return {
+        "versions": tuple(repository.list_model_versions(model_name)),
+        "aliases": {alias: repository.get_alias(model_name, alias) for alias in ModelAlias},
+        "revision": repository.get_release_revision(model_name),
+        "sagas": tuple(repository.list_release_sagas(model_name)),
+        "decisions": tuple(repository.list_release_decisions()),
+        "audit": tuple(service.audit_log.list_events()),
+        "remote_aliases": dict(client.get_registered_model(model_name).aliases),
+        "remote_versions": tuple(sorted(
+            (raw.version, raw.current_stage, dict(raw.tags), tuple(raw.aliases))
+            for raw in client.search_model_versions(f"name='{model_name}'")
+        )),
+    }
+
+
+@pytest.mark.parametrize("model_key", ["sitescore", "listing_property_avm"])
+@pytest.mark.parametrize("release_type", [ReleaseType.SHADOW, ReleaseType.CANARY, ReleaseType.FULL])
+@pytest.mark.parametrize("entrypoint", ["service", "api"])
+def test_disabled_model_release_has_no_effects(
+    isolated_release_service, model_key, release_type, entrypoint,
+) -> None:
+    from models.model_ready.contracts import MODEL_SPECS
+    from shared.auth import Role
+    from tests.integration._authz import auth_headers
+
+    spec = MODEL_SPECS[model_key]
+    service = isolated_release_service
+    candidate = _prepare_candidate(
+        service, "1.0.0", model_name=spec.model_name,
+        decision_policy=_policy_for_model(spec.model_name),
+    )
+    # The synthetic fixture has passed validation/backtest and independent,
+    # generic model approvals. None of those is real-label approval evidence.
+    card = service.repository.get_model_card(spec.model_name, candidate.version)
+    assert card.is_complete and card.is_approved
+    assert service.repository.get_backtest_receipt(spec.model_name, candidate.version).passed
+    body = _release_body(model_name=spec.model_name, release_type=release_type.value)
+    client = _release_api_client(
+        service.repository, service.registry, publish_enabled=True, audit_log=service.audit_log,
+    )
+    before = _release_state(service, spec.model_name)
+    message = f"{spec.key} production release is BLOCKED: {spec.production_block_reason}"
+    if entrypoint == "service":
+        with pytest.raises(LearningHubError, match=message):
+            service.request_release(**{**body, "release_type": release_type, "requested_by": "ml-owner"})
+    else:
+        response = client.post(
+            "/learninghub/releases", json=body,
+            headers=auth_headers(Role.MODEL_OWNER, subject="ml-owner"),
+        )
+        assert response.status_code == 422, response.text
+        assert message in response.json()["detail"]
+    assert _release_state(service, spec.model_name) == before
+
+
 def _request_release(service: LearningHubService, **kwargs) -> ModelReleaseDecision:
     kwargs.setdefault(
         "expected_release_revision",
@@ -1644,7 +1722,7 @@ def test_release_fails_closed_when_required_governance_tags_are_not_projected(
 
 def _release_api_client(
     repository: InMemoryLearningHubRepository, registry, *, publish_enabled=False,
-    artifact_store=None,
+    artifact_store=None, audit_log=None,
 ):
     from fastapi import FastAPI, Request
     from fastapi.testclient import TestClient
@@ -1670,7 +1748,7 @@ def _release_api_client(
         create_learninghub_router(
             repository=repository,
             registry=registry,
-            audit_log=InMemoryAuditLog(),
+            audit_log=audit_log if audit_log is not None else InMemoryAuditLog(),
             artifact_store=artifact_store,
             feature_flags=owner, job_queue=queue,
         )

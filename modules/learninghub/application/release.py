@@ -15,6 +15,7 @@ from uuid import uuid4
 if TYPE_CHECKING:
     from shared.governance.decision_policy import DecisionPolicy
 
+from models.model_ready.contracts import MODEL_SPECS
 from models.shared_ml import (
     ArtifactKind,
     ArtifactStore,
@@ -1168,6 +1169,14 @@ class LearningHubService:
         with self.repository.release_recovery_guard(saga.model_name):
             assert_release_saga_fence(
                 self.repository.get_release_saga(saga.release_id), saga
+            )
+            # Recheck the model contract at each effect boundary, not just at
+            # admission: an intent reserved before a disable must not publish.
+            # Snapshot compensation and committed alias repair are separate
+            # paths and must remain available for historical releases.
+            self._assert_model_release_enabled(
+                model_name=saga.model_name,
+                release_type=ReleaseType(saga.command["release_type"]),
             )
             yield
 
@@ -2605,6 +2614,20 @@ class LearningHubService:
             audit_event_id=audit_event.event_id,
         )
 
+    @staticmethod
+    def _assert_model_release_enabled(*, model_name: str, release_type: ReleaseType) -> None:
+        # ROLLBACK restores the approved previous production version under its
+        # existing identity/evidence gates; it is not admission of a candidate.
+        if release_type is ReleaseType.ROLLBACK:
+            return
+        for spec in MODEL_SPECS.values():
+            if spec.model_name == model_name and not spec.production_release_enabled:
+                reason = spec.production_block_reason or "PRODUCTION_RELEASE_NOT_ENABLED"
+                raise LearningHubError(
+                    f"{spec.key} production release is BLOCKED: {reason}; "
+                    "training and backtest artifacts may not receive release aliases"
+                )
+
     def _assert_release_gate(
         self,
         *,
@@ -2636,6 +2659,9 @@ class LearningHubService:
             raise LearningHubError("release requires complete model card")
         if not model_card.is_approved:
             raise LearningHubError("release requires approved model card")
+        self._assert_model_release_enabled(
+            model_name=model_version.model_name, release_type=release_type,
+        )
         if release_type in {ReleaseType.FULL, ReleaseType.CANARY}:
             if not rollback_target:
                 raise LearningHubError("release requires rollback target")
