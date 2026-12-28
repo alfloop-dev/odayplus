@@ -26,7 +26,6 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from models.shared_ml.model_ready_receipt import (
-    HISTORICAL_SCHEMA_VERSION,
     ModelReadyReceiptError,
     load_model_ready_receipt,
     receipt_release_refusal,
@@ -338,11 +337,10 @@ def generate_gate1_receipt(
     """Build canonical Gate 1 benchmark receipt structure bound to inventory lineage."""
     if inventory_receipt is None:
         inventory_receipt = load_model_ready_receipt()
-    if inventory_receipt.get("schema_version") != HISTORICAL_SCHEMA_VERSION:
-        try:
-            validate_model_ready_receipt(inventory_receipt)
-        except ModelReadyReceiptError as exc:
-            raise ValueError(f"HeatZone inventory receipt is not trustworthy: {exc}") from exc
+    try:
+        validate_model_ready_receipt(inventory_receipt)
+    except ModelReadyReceiptError as exc:
+        raise ValueError(f"HeatZone inventory receipt is not trustworthy: {exc}") from exc
     refusal = receipt_release_refusal(inventory_receipt, "heatzone")
     if refusal is not None:
         raise ValueError(f"HeatZone inventory receipt refuses activation: {refusal}")
@@ -469,11 +467,10 @@ def validate_gate1_receipt(
             ) from exc
     if not isinstance(inventory_receipt, dict):
         raise ValueError("Canonical inventory_receipt must be a JSON dictionary")
-    if inventory_receipt.get("schema_version") != HISTORICAL_SCHEMA_VERSION:
-        try:
-            validate_model_ready_receipt(inventory_receipt)
-        except ModelReadyReceiptError as exc:
-            raise ValueError(f"HeatZone inventory receipt is not trustworthy: {exc}") from exc
+    try:
+        validate_model_ready_receipt(inventory_receipt)
+    except ModelReadyReceiptError as exc:
+        raise ValueError(f"HeatZone inventory receipt is not trustworthy: {exc}") from exc
     refusal = receipt_release_refusal(inventory_receipt, "heatzone")
     if refusal is not None:
         raise ValueError(f"HeatZone inventory receipt refuses activation: {refusal}")
