@@ -143,22 +143,22 @@ def lock_holder_pid(config: dict[str, Any]) -> int | None:
     """The process that holds the singleton lock, or None if nobody does or it cannot be told.
 
     The holder writes its pid into the lock file, and the kernel confirms that
-    this pid still holds the lock on that very file.
+    this pid still holds the lock on that very file: an inode number alone can
+    also belong to a file on another device.
     """
     path = supervisor_lock_path(config)
     pid = read_pid_file(path)
     if pid is None:
         return None
     try:
-        inode = str(path.stat().st_ino)
+        lock_file = path.stat()
         locks = Path("/proc/locks").read_text(encoding="utf-8").splitlines()
     except OSError:
         return None
-    for fields in (line.split() for line in locks):
-        if "->" not in fields and "FLOCK" in fields and str(pid) in fields:
-            if any(field.count(":") == 2 and field.rsplit(":", 1)[1] == inode for field in fields):
-                return pid
-    return None
+    device = lock_file.st_dev
+    held = ["FLOCK", "ADVISORY", "WRITE", str(pid), f"{os.major(device):02x}:{os.minor(device):02x}:{lock_file.st_ino}"]
+    # A process that only waits for the lock has "->" before the kind of its lock.
+    return pid if any(line.split()[1:6] == held for line in locks) else None
 
 
 def stop_live_supervisor(config: dict[str, Any], lock_release_seconds: float = 2.0) -> tuple[dict[int, bool], bool]:
@@ -335,6 +335,18 @@ def budget_suppression_reason(watchdog_state: dict[str, Any], now: datetime, set
                 if now < last_at + timedelta(seconds=backoff):
                     return "restart_backoff_active"
     return None
+
+
+def circuit_cooling_down(watchdog_state: dict[str, Any], now: datetime) -> bool:
+    """Whether a circuit that something else than resource pressure opened has not run out yet."""
+    circuit = watchdog_state["circuit"]
+    until = parse_utc_timestamp(str(circuit.get("until") or ""))
+    return (
+        bool(circuit.get("open"))
+        and not str(circuit.get("reason") or "").startswith("resource_pressure:")
+        and until is not None
+        and now < until
+    )
 
 
 def early_close_cleared_pressure_circuit(watchdog_state: dict[str, Any], now: datetime) -> None:
@@ -616,7 +628,8 @@ def probe_supervisor(
     elif pressure_reasons:
         decision = "suppress_restart"
         reason = "resource_pressure:" + ",".join(pressure_reasons)
-        if not health.get("healthy"):
+        # Pressure closes again with its cause, so it must not take the place of a cooldown.
+        if not health.get("healthy") and not circuit_cooling_down(watchdog_state, now):
             open_circuit(watchdog_state, now, reason, settings)
     elif health.get("healthy"):
         decision = "observe_only"

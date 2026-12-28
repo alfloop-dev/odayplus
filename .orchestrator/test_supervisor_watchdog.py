@@ -661,6 +661,62 @@ class StaleSupervisorReplacementTests(unittest.TestCase):
         self.kill_and_reap(old.pid)
         self.assertIsNone(supervisor_watchdog.lock_holder_pid(self.config))
 
+    def test_only_an_exclusive_lock_on_the_very_file_and_device_counts(self) -> None:
+        pid = os.getpid()
+        self.lock_path.write_text(f"{pid}\n", encoding="utf-8")
+        found = self.lock_path.stat()
+        major, minor, inode = os.major(found.st_dev), os.minor(found.st_dev), found.st_ino
+        real_read = Path.read_text
+        for case, record, expected in (
+            ("held", f"1: FLOCK  ADVISORY  WRITE {pid} {major:02x}:{minor:02x}:{inode} 0 EOF", pid),
+            ("another device", f"1: FLOCK  ADVISORY  WRITE {pid} {major + 1:02x}:{minor:02x}:{inode} 0 EOF", None),
+            ("another partition", f"1: FLOCK  ADVISORY  WRITE {pid} {major:02x}:{minor + 1:02x}:{inode} 0 EOF", None),
+            ("another file", f"1: FLOCK  ADVISORY  WRITE {pid} {major:02x}:{minor:02x}:{inode + 1} 0 EOF", None),
+            ("another holder", f"1: FLOCK  ADVISORY  WRITE {pid + 1} {major:02x}:{minor:02x}:{inode} 0 EOF", None),
+            ("shared", f"1: FLOCK  ADVISORY  READ {pid} {major:02x}:{minor:02x}:{inode} 0 EOF", None),
+            ("only waiting", f"1: -> FLOCK  ADVISORY  WRITE {pid} {major:02x}:{minor:02x}:{inode} 0 EOF", None),
+            ("another kind", f"1: POSIX  ADVISORY  WRITE {pid} {major:02x}:{minor:02x}:{inode} 0 EOF", None),
+        ):
+            def read(path: Path, *args: object, record: str = record, **kwargs: object) -> str:
+                return record + "\n" if str(path) == "/proc/locks" else real_read(path, *args, **kwargs)
+
+            with self.subTest(case), mock.patch.object(Path, "read_text", read):
+                self.assertEqual(supervisor_watchdog.lock_holder_pid(self.config), expected)
+
+    def test_pressure_does_not_shorten_the_cooldown_of_a_spent_budget(self) -> None:
+        now = datetime.now(UTC).replace(microsecond=0)
+        # The attempts have left the window by now; only the circuit still holds.
+        circuit = {
+            "open": True, "reason": "restart_budget_window_exhausted",
+            "opened_at": supervisor_watchdog.isoformat_utc(now - timedelta(seconds=1000)),
+            "until": supervisor_watchdog.isoformat_utc(now + timedelta(seconds=800)),
+        }
+        attempts = [
+            {"at": supervisor_watchdog.isoformat_utc(now - timedelta(seconds=age)), "new_pid": age} for age in (1100, 1050)
+        ]
+        (self.root / "watchdog-state.json").write_text(
+            json.dumps({"circuit": circuit, "restart_attempts": attempts}), encoding="utf-8",
+        )
+        pressed = {**self.ok_resource(), "load_1m": 999.0}
+        with mock.patch.object(supervisor_watchdog, "resource_snapshot", return_value=pressed):
+            result = supervisor_watchdog.run_watchdog(self.config, restart=True)
+        self.assertEqual(result["reason"], "resource_pressure:load_above_threshold")
+        self.assertEqual(self.watchdog_state()["circuit"], circuit)
+
+        result = self.run_watchdog()
+
+        self.assertEqual((result["decision"], result["reason"]), ("suppress_restart", "watchdog_circuit_open"))
+        self.assertEqual(self.watchdog_state()["circuit"], circuit)
+
+        # Once it has run out, pressure opens its own, which closes with it.
+        state = self.watchdog_state()
+        state["circuit"]["until"] = supervisor_watchdog.isoformat_utc(now - timedelta(seconds=1))
+        (self.root / "watchdog-state.json").write_text(json.dumps(state), encoding="utf-8")
+        with mock.patch.object(supervisor_watchdog, "resource_snapshot", return_value=pressed):
+            supervisor_watchdog.run_watchdog(self.config, restart=True)
+        self.assertEqual(self.watchdog_state()["circuit"]["reason"], "resource_pressure:load_above_threshold")
+        self.assertEqual(self.run_watchdog()["decision"], "restart_supervisor")
+
     def test_long_loop_that_gets_on_is_left_running_up_to_a_limit(self) -> None:
         old = self.spawn_old_supervisor("--work")
         self.write_heartbeat(60)
