@@ -71,7 +71,7 @@ from shared.auth import (
 from shared.governance import default_model_performance_drift_policy
 from tests.integration._model_publish_flag_fixture import enable_model_publish
 from tests.integration._operation_flag_fixtures import SITE_GO_FLAG, enable_operation_flag
-from tests.integration.test_model_training_release import FakeGcsTransport, FakeQueryClient
+from tests.integration.test_model_training_release import FakeGcsTransport
 from tests.integration.test_operator_canonical_wiring import CanonicalHarness, _seed_candidate
 from tests.unit.test_network_canonical_review_projection import report as _sitescore_report
 
@@ -700,11 +700,16 @@ def test_missing_receipt_or_sitescore_evidence_fails_closed(tmp_path, monkeypatc
         with pytest.raises(ModelReadyReceiptError, match=message):
             _load(receipt, tmp_path)
 
-    # The loader does not list required services; composing the registry does.
+    # Historical v1 accepts missing services at load, then the registry refuses.
+    # Keep the stages separate: ModelReadyReceiptError is also a RuntimeError.
     receipt = _simulated_receipt()
+    assert receipt["schema_version"] == 1
     del receipt["capabilities"]["sitescore"]
-    with pytest.raises(RuntimeError, match="no capability entry for 'sitescore'"):
-        _compose_contracts(_load(receipt, tmp_path), monkeypatch)
+    loaded = _load(receipt, tmp_path)
+    assert "sitescore" not in loaded["capabilities"]
+    with pytest.raises(RuntimeError, match="no capability entry for 'sitescore'") as error:
+        _compose_contracts(loaded, monkeypatch)
+    assert not isinstance(error.value, ModelReadyReceiptError)
 
 
 @pytest.mark.parametrize(
@@ -719,8 +724,8 @@ def test_receipt_generation_refuses_unidentified_sitescore_source(overrides, mes
         _simulated_receipt(source=_sitescore_source(200, **overrides))
 
 
-def test_other_view_version_is_recorded_as_found_with_unread_zero_counts() -> None:
-    """A version mismatch stops the row query: this 0 means "not counted"."""
+def test_v1_other_view_version_is_recorded_as_found_with_unread_zero_counts() -> None:
+    """Historical v1 records unread counts as zero, not an actual observation."""
 
     class _OtherVersionClient:
         def query_one(self, sql, params=()):
@@ -734,41 +739,50 @@ def test_other_view_version_is_recorded_as_found_with_unread_zero_counts() -> No
 
     source = PostgresModelReadySource(_OtherVersionClient())
     assert source.inventory(SITESCORE).blocked_reason == "MODEL_READY_CONTRACT_VERSION_MISMATCH"
-    capability = _simulated_receipt(source=source)["capabilities"]["sitescore"]
+    receipt = _simulated_receipt(source=source)
+    assert receipt["schema_version"] == 1
+    capability = receipt["capabilities"]["sitescore"]
     assert capability["view_version"] == "SIMULATED-other-version" != SITESCORE.expected_view_version
     assert (capability["eligible_count"], capability["observed_count"]) == (0, 0)
 
 
-def test_receipt_and_inventory_cannot_tell_view_installations_apart() -> None:
-    """The version string survives SQL changes; the installed SQL digest is not output."""
+def test_inventory_distinguishes_installations_but_v1_receipt_omits_digest() -> None:
+    """Current inventory exposes each installed SQL digest; historical v1 does not.
 
-    class _InstalledClient(FakeQueryClient):
-        installer_sha256 = ""
-
-        def query_one(self, sql, params=()):
-            row = super().query_one(sql, params)
-            if row and "installer_sha256" in row:
-                row["installer_sha256"] = self.installer_sha256
-            return row
-
+    Neither a SQL digest nor the aggregate fields prove selected row contents.
+    All synthetic rows are mature at this fixture's fixed observation cutoff.
+    """
+    observed_at = datetime(2026, 10, 17, tzinfo=UTC)
+    digests = ("a" * 64, "c" * 64)
     outputs = []
-    for digest in ("a" * 64, "c" * 64):
-        client = _InstalledClient(
+    for digest in digests:
+        client = _TemporalSiteScoreQueryClient(
             columns=SITESCORE.required_columns,
-            rows=[{"data_quality_score": 1.0, "confidence": 1.0}] * 200,
-            contract_version=SITESCORE.expected_view_version,
+            rows=_simulated_sitescore_rows(200),
+            observed_at=observed_at,
+            installer_sha256=digest,
         )
-        client.installer_sha256 = digest
-        source = PostgresModelReadySource(client)
+        source = _SharedSiteScoreSource(PostgresModelReadySource(client), observed_at=observed_at)
         item = _release(source).inventory(SITESCORE)
-        capability = _simulated_receipt(source=source)["capabilities"]["sitescore"]
-        # The fields a reviewer can compare when both come from one snapshot.
+        receipt = _simulated_receipt(source=source, observed_at=observed_at)
+        assert receipt["schema_version"] == 1
+        assert receipt["observed_at"] == "2026-10-17T00:00:00Z"
+        capability = receipt["capabilities"]["sitescore"]
+        assert item["installer_sha256"] == digest
+        assert "installer_sha256" not in capability
+        assert digest not in json.dumps(receipt)
         assert capability["view_version"] == item["contract_version"]
         assert capability["eligible_count"] == item["eligible_row_count"] == 200
         assert capability["observed_count"] == item["labeled_row_count"] == 200
-        assert digest not in json.dumps([item, capability])
-        outputs.append((item, capability))
-    assert outputs[0] == outputs[1]
+        assert (item["temporal_min"], item["temporal_max"]) == ("2026-01-01", "2026-07-19")
+        outputs.append((item, receipt))
+    first_item, first_receipt = outputs[0]
+    second_item, second_receipt = outputs[1]
+    assert first_item["installer_sha256"] != second_item["installer_sha256"]
+    assert {k: v for k, v in first_item.items() if k != "installer_sha256"} == {
+        k: v for k, v in second_item.items() if k != "installer_sha256"
+    }
+    assert first_receipt == second_receipt
 
 
 def test_query_sha256_binds_query_bounds_only_not_mutable_view_content() -> None:
@@ -1603,6 +1617,36 @@ def test_sitescore_step8_owner_enforces_clearance_module_and_candidate_listing_s
         for action in (Action.EXECUTE, Action.APPROVE):
             with pytest.raises(NetworkReviewRoleError, match="candidate listing outside actor scope"):
                 owner._candidate(candidate_id, out_of_region, action=action, module="sitescore")
+    finally:
+        harness.close()
+
+
+@pytest.mark.parametrize("tenant_id", [PRIMARY_TENANT, FOREIGN_TENANT])
+def test_network_ui_submission_context_requires_execute_not_just_view(tmp_path, tenant_id) -> None:
+    """Production route wiring uses EXECUTE for both submission-context and submit."""
+    harness, app, reports = _sitescore_api_harness(tmp_path)
+    try:
+        candidate_id = reports[tenant_id].candidate_site_id
+        path = f"{NETWORK_REVIEWS_API}/candidates/{candidate_id}"
+        headers = _actor_headers("sim-view-approver", "executive", tenant_id,
+                                 idempotency_key="sim-view-only-submit")
+        with TestClient(app) as client:
+            # executive can VIEW/APPROVE SiteScore but cannot EXECUTE it.
+            assert client.get(NETWORK_REVIEWS_API, headers=headers).status_code == 200
+            denied = client.get(path + "/submission-context", headers=headers)
+            assert denied.status_code == 403, denied.text
+            submitter = _actor_headers("sim-submit-author", "expansion_user", tenant_id)
+            context = client.get(path + "/submission-context", headers=submitter)
+            assert context.status_code == 200, context.text
+            rejected = client.post(path + "/submit", headers=headers, json={
+                **context.json()["target"],
+                "expectedActorSubjectId": "sim-view-approver", "expectedTenantId": tenant_id,
+                "submissionSummary": "SIMULATED view permission is not submission permission",
+                "reviewerGroupId": "site_reviewer",
+            })
+            assert rejected.status_code == 403, rejected.text
+        assert harness.decisions(tenant_id).list_decisions() == []
+        assert harness.runtime.calls == []
     finally:
         harness.close()
 
