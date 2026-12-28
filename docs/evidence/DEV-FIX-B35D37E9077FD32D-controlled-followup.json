@@ -1106,6 +1106,65 @@
     "10ms pg_stat_activity samples do not exclude shorter waits; [None,None] means an active backend with no observed wait.",
     "An HTTP conflict without an internal old exception trace remains unclassified internally; no baseline-equivalence or environmental attribution is inferred."
   ],
+  "classification_semantics": "old_internal_cause_known in the prior inventory denotes only a known proximate refusal boundary; CPU, IO, lock and host-load causality remain unproven.",
+  "post_anchor_verification": {
+    "head": "072ae4d2f4dbf7ca5c9e6ab61f518a50fe07627b",
+    "focused": {
+      "command": "uv run --python 3.12 pytest -o addopts= -q --tb=short -p matched_probe tests/security/test_native_intake_parser_prerequisites.py tests/integration/test_native_intake_parser_admission_postgresql.py --junitxml=<scratch>/focused-v3.xml",
+      "returncode": 0,
+      "elapsed_seconds_including_startup": 207.1088495622389,
+      "passed": 66,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0,
+      "junit_sha256": "9ba612dfdd0ac8a4256484a745121b437d5caf0b59251350ca45451ae9664a43",
+      "exit_receipt_sha256": "83c743aee877a240d78e6d6f46930126e67014c8ce6796df6bf7996193228a4d",
+      "injection_properties": {
+        "audit": {"reached": ["audit"], "rollback_unchanged": true},
+        "key_after_enqueue": {"reached": ["key_after_enqueue"], "rollback_unchanged": true}
+      },
+      "source_earlier_expiry_new_and_replay": "both passed with no clock or deadline patched",
+      "real_lock_control": {
+        "elapsed_ms": 757.7296639792621,
+        "sqlstate": "57014",
+        "rollback_unchanged": true,
+        "sampled_transactionid_lock_waits": 65,
+        "timeout_settings": "actual statement_timeout and lock_timeout equal, between 1 and 749ms; expired observation leaves them unchanged",
+        "limitation": "Equal timeout values do not independently demonstrate a 55P03 lock_timeout firing; this actual lock refusal was statement cancellation."
+      }
+    },
+    "broad_serial_candidate": {
+      "selection": "exact original 13-file selection; same synthetic fixtures; no other owned check overlaps",
+      "collected": 533,
+      "timeout_seconds": 1800,
+      "returncode": null,
+      "timed_out": true,
+      "terminated_returncode": 143,
+      "elapsed_seconds": 1800.197996023111,
+      "junit_produced": false,
+      "completed_progress_markers_only": {"passed": 309, "failed": 4, "setup_errors": 6},
+      "uncompleted": 214,
+      "in_progress_at_termination": "test_retryable_error_cannot_schedule_another_attempt_without_current_execution_authority[requester_role]",
+      "log_sha256": "a5cec0d33e758be37a74938c13bfe716043a9737602cb30e39021450fdfd6de3",
+      "exit_receipt_sha256": "4800543d540d561ac611e58da338711bc348e270230432f05ecad588fe06392f",
+      "immediate_failure_log_sha256": "05ad27c83c50ea9e8a2832947174f6681a64577c4ef44c6dd12ea3c4beca861a",
+      "parser_admission_observed_markers": {"passed": 35, "failed": 0, "errors": 0},
+      "first_errors": [
+        {"test": "test_request_and_replay_require_both_current_human_and_current_manual_source[kill-False]", "phase": "setup", "boundary": "past_manual recheck HTTP", "error": "NATIVE_RECHECK_CURRENT_PROOF_CONFLICT"},
+        {"test": "test_closed_human_input_and_exact_replay_intent[unknown]", "phase": "setup", "boundary": "past_manual recheck HTTP", "error": "NATIVE_COMMAND_ROOT_DEADLINE_EXPIRED"},
+        {"test": "test_historical_success_allows_later_independent_review_but_rejects_changed_original_value", "phase": "call", "boundary": "capture._fresh -> _positive_read -> _admission_budget", "error": "NATIVE_SOURCE_POLICY_ADMISSION_DEADLINE_EXPIRED"},
+        {"test": "test_default_worker_settles_actual_owned_job_after_authority_loss_without_changing_evidence[human-before_acceptance]", "phase": "call", "boundary": "worker_terminal -> pending history -> recheck source producer -> queue._get -> original root check", "error": "NATIVE_COMMAND_ROOT_DEADLINE_EXPIRED"},
+        {"test": "test_default_worker_retry_schedule_timeouts_stay_bounded", "phase": "call", "boundary": "retry cancellation injection count assertion", "error": "0 cancellations observed, expected 3; actual earlier worker state/internal failure not in immediate traceback"},
+        {"test": "test_default_worker_retry_keeps_original_deadline_generation_and_new_attempt_key", "phase": "setup", "boundary": "worker_ready partition admission", "error": "0 admitted; 1 scanned, 1 conflict; internal refusal not recorded"},
+        {"test": "test_default_worker_authority_loss_at_cleanup_still_settles_without_deleting_evidence[all_settings]", "phase": "setup", "boundary": "waiting.prepare -> source admission -> original start terminal _live", "error": "NATIVE_SOURCE_POLICY_ADMISSION_DEADLINE_EXPIRED"},
+        {"test": "test_default_worker_authority_loss_at_cleanup_still_settles_without_deleting_evidence[inactive_account]", "phase": "setup", "boundary": "waiting.prepare -> source admission -> original start terminal SQL", "error": "QueryCanceled statement timeout"},
+        {"test": "test_default_worker_authority_loss_at_cleanup_still_settles_without_deleting_evidence[roles]", "phase": "setup", "boundary": "past_manual recheck HTTP", "error": "NATIVE_RECHECK_CONCURRENT_CHANGE"},
+        {"test": "test_over_121_real_withdrawals_across_both_lanes_allow_new_work_and_partition_progress", "phase": "call", "boundary": "withdrawal sequence index 20, recheck HTTP", "error": "NATIVE_RECHECK_CURRENT_PROOF_CONFLICT"}
+      ],
+      "qualification": "Incomplete failed attempt, not a successful broad-suite receipt. All first errors preserved without rerunning for count. No matching completed baseline broad run exists yet."
+    },
+    "cleanup": "Owned child group terminated on bounded timeout with receipt; no sessions remained on synthetic databases; one unfinished fixture database disposed with owned odp-parser-b35d37-v3-pg container; docker stop/rm both exit 0. No shared database or other worker modified."
+  },
   "tools_sha256": {
     "matched_probe.py": "1af1ebd70fc3c0db2b764430580ba62b0d6623a0ad29f3da7f712b0abede919f",
     "run_matched.py": "56cdedb5f5836915b7ed5dbedb2cc15707d23529f0ab2e7bfe137f494eaf59f1",

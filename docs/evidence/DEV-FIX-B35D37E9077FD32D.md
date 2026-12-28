@@ -301,17 +301,65 @@ Strengthened the existing admission atomicity test, without relaxing its
 exception assertion: persist fault-seam reach and rollback equality as JUnit
 properties; require the actual injected seam once, and verify rollback even
 when an unexpected earlier exception propagates. No additional product change
-is justified yet. Focused verification and broad comparison remain pending
-at this intermediate anchor.
+is justified by these controls.
+
+### Post-anchor verification and bounded incomplete broad attempt
+
+Anchor `072ae4d2f4dbf7ca5c9e6ab61f518a50fe07627b` is pushed. Sequential focused
+prerequisites + admission, original child **exit 0: 66 passed, 0 skipped**, with
+zero artificial delay and the same read-only diagnostics. JUnit confirms both
+faults were reached exactly once and rollback equality was true; earlier real
+source expiry rejects both **new and replay**. The actual timeout-settings
+control passes, including leaving both GUCs unchanged on expired observation.
+Real lock wait refuses after **757.7ms** with SQLSTATE **57014**, unchanged
+persistence, and **65 sampled transactionid lock waits**. Equal configured
+timeouts do not separately demonstrate a 55P03 lock-timeout firing; this actual
+lock refusal was statement cancellation. This passing focused receipt does
+not erase the earlier load-control failures.
+
+Then, with no overlapping owned test child, ran the original 13-file selection
+serially, without the timing plugin. **533 cases** were collected (one extra
+case since the prior completed broad run, from parameterizing earlier source
+expiry as new/replay). The predeclared **1800s** bound expired; the runner
+terminated its own child process group and recorded **returncode unknown/null,
+terminated child 143**, not a successful pytest exit. No JUnit was produced.
+The existing log has **319 completed progress markers: 309 passed, 4 failed,
+6 setup errors; 214 uncompleted**, including the then-running
+`test_retryable_error_cannot_schedule_another_attempt_without_current_execution_authority[requester_role]`.
+The 35 parser-admission nodes all have passing markers, independently of the
+completed 66-pass focused receipt. Neither fact makes this broad attempt pass.
+
+All ten immediate failure traces are retained as `failure-main.log`, with
+individual boundary classifications and digests in the supplement. They
+include upstream HTTP conflicts, actual source admission/capture deadlines,
+terminal exclusion/history expiry and a zero retry-cancellation injection
+count (expected three). The latter does not identify the earlier worker
+state/error; it is **not** proof of successful bounded retry handling. The
+121-withdrawal case fails its recheck request at sequence index 20. Neither
+these conflicts nor the six setup errors have been cleared by a matching
+completed baseline broad run. Five selected files were not reached.
+
+No tests were restarted to obtain counts or a green receipt. The owned group
+has a bounded termination receipt. No sessions remained on its synthetic
+databases; one unfinished fixture database was disposed of with the owned
+container (`docker stop` and `docker rm`, both exit 0), never with a shared
+DB reset. Final JSON/diff checks passed. No other worker/service was modified.
 
 ## Remaining work / integration ownership
 
-1. Diagnose the completed run's 18 failures / 30 setup errors against the
-   baseline before declaring them environmental or unrelated. The focused
-   66-case run also still has one root-expiry failure before its intended fault
-   seam. Qualify that remaining path under matched measured load before
-   review; do not repeat tests merely until a green result appears. The
-   original interrupted run's failure cause remains unknown.
+1. The original 48 cases are now classified by their actual observed boundary,
+   but still require matching baseline qualification before being called
+   pre-existing/environmental. The prior focused key-loss failure is reached
+   and green in the latest no-delay run, while both versions still expire
+   before that fault under the 6ms location control. The candidate also fails
+   the changed-replay initial request in the 2ms cell. Do not submit this as
+   eliminated load failure or repeat unchanged tests until green. Before
+   another broad comparison, arrange a verification window/runtime budget that
+   can finish the 13-file selection; the serial attempt exceeds 1800s. Baseline
+   broad completion and five unreached candidate files remain missing. Profile
+   the observed SQL/proof stages before changing any additional owner; genuine
+   SQL/authority/history rechecks must remain. The original interrupted run's
+   first failure cause is still unknown.
 2. Recheck same-load results and SQL-boundary invariants with the independent
    reviewer. This incremental patch is not submitted for review yet; no
    same-head CI or reviewer approval is claimed.

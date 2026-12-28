@@ -1219,6 +1219,18 @@
     "matched_candidate_product_sha": "2d7fa912634e94330979832b654fbbb16f2515a4",
     "sequential_matrix_child_exits": [0, 0, 0, 1, 1, 1],
     "pending_location_6ms_child_exits": [1, 1],
+    "focused_verification_head": "072ae4d2f4dbf7ca5c9e6ab61f518a50fe07627b",
+    "focused_child_exit": 0,
+    "focused_passed": 66,
+    "focused_skipped": 0,
+    "broad_serial_collected": 533,
+    "broad_serial_child_exit": null,
+    "broad_serial_timeout_seconds": 1800,
+    "broad_serial_terminated_returncode": 143,
+    "broad_serial_progress_markers_only": {"passed": 309, "failed": 4, "setup_errors": 6},
+    "broad_serial_uncompleted": 214,
+    "matching_baseline_broad_completed": false,
+    "cleanup": "owned child completion/termination receipts retained; owned container stopped and removed",
     "review_ready": false
   },
   "verification": {
