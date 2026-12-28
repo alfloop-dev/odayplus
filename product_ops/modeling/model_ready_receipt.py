@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import tempfile
 from collections.abc import Sequence
 from contextlib import closing, nullcontext
 from datetime import UTC, datetime
@@ -40,8 +41,8 @@ from models.shared_ml.model_ready_receipt import (
 def _capability_evidence(spec: ModelSpec, inventory: ModelReadyInventory) -> dict[str, Any]:
     status = inventory.measurement_status
     queried = status != "NOT_QUERIED"
-    # The inventory's own zeros are placeholders until its statistics ran.
-    source_count = inventory.source_snapshot_count if status == "COMPLETE" else None
+    # PARTIAL describes missing facts, not permission to discard known ones.
+    source_count = inventory.source_snapshot_count if queried else None
     return {
         "relation": inventory.relation,
         "view_version": inventory.contract_version,
@@ -122,18 +123,35 @@ def build_receipt(
 
 
 def write_receipt(receipt: dict[str, Any], path: Path) -> None:
-    """Write canonical JSON without silently replacing an unlike receipt."""
+    """Publish complete canonical JSON atomically, without replacing any receipt.
+
+    Readers of the final path see either no receipt or a fully written one.
+    The same-directory hard link is an atomic, no-clobber publication (unlike
+    rename/replace). A failed writer owns only its private temporary file.
+    """
+    validate_model_ready_receipt(receipt)
     encoded = json.dumps(receipt, indent=2, sort_keys=True) + "\n"
     path.parent.mkdir(parents=True, exist_ok=True)
+    temporary: Path | None = None
     try:
-        # Exclusive creation: a receipt that appears meanwhile is not replaced.
-        with path.open("x", encoding="utf-8") as stream:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent,
+            prefix=f".{path.name}.", suffix=".tmp", delete=False,
+        ) as stream:
+            temporary = Path(stream.name)
             stream.write(encoded)
-    except FileExistsError:
-        if path.read_text(encoding="utf-8") != encoded:
-            raise FileExistsError(
-                f"{path} already contains a different immutable inventory receipt"
-            ) from None
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            os.link(temporary, path)
+        except FileExistsError:
+            if path.read_text(encoding="utf-8") != encoded:
+                raise FileExistsError(
+                    f"{path} already contains a different immutable inventory receipt"
+                ) from None
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

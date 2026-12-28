@@ -65,11 +65,11 @@ class ModelReadyInventory:
     labeled_row_count: int
     temporal_min: str | None
     temporal_max: str | None
-    train_row_count: int = 0
-    validation_row_count: int = 0
-    test_row_count: int = 0
-    tenant_count: int = 0
-    source_snapshot_count: int = 0
+    train_row_count: int | None = None
+    validation_row_count: int | None = None
+    test_row_count: int | None = None
+    tenant_count: int | None = None
+    source_snapshot_count: int | None = None
     # Same view_name/version only. None means the guarded stats query did not run.
     # total = eligible + ineligible (FALSE) + unknown eligibility (NULL).
     # eligible = labeled + eligible_unlabeled; label absence on excluded rows
@@ -109,6 +109,7 @@ class ModelReadyInventory:
             self.unknown_eligibility_row_count,
             self.eligible_unlabeled_row_count,
             self.quality_measured_row_count,
+            self.source_snapshot_count,
         )
         if self.installer_sha256 is None or None in measured:
             return "PARTIAL"
@@ -442,7 +443,7 @@ class PostgresModelReadySource:
             )
         labeled_count = int(stats["labeled_count"])
         quality_measured_count = (
-            int(stats["quality_measured_count"]) if "quality_measured_count" in stats else None
+            int(stats["quality_measured_count"]) if stats.get("quality_measured_count") is not None else None
         )
         return ModelReadyInventory(
             model_key=spec.key,
@@ -462,18 +463,24 @@ class PostgresModelReadySource:
             labeled_row_count=labeled_count,
             temporal_min=_text_timestamp(stats.get("temporal_min")),
             temporal_max=_text_timestamp(stats.get("temporal_max")),
-            train_row_count=int(stats.get("train_count") or 0),
-            validation_row_count=int(stats.get("validation_count") or 0),
-            test_row_count=int(stats.get("test_count") or 0),
-            tenant_count=int(stats.get("tenant_count") or 0),
-            source_snapshot_count=int(stats.get("source_snapshot_count") or 0),
-            total_row_count=int(stats["total_count"]) if "total_count" in stats else None,
-            ineligible_row_count=int(stats["ineligible_count"]) if "ineligible_count" in stats else None,
+            train_row_count=int(stats["train_count"]) if stats.get("train_count") is not None else None,
+            validation_row_count=(
+                int(stats["validation_count"]) if stats.get("validation_count") is not None else None
+            ),
+            test_row_count=int(stats["test_count"]) if stats.get("test_count") is not None else None,
+            tenant_count=int(stats["tenant_count"]) if stats.get("tenant_count") is not None else None,
+            source_snapshot_count=(
+                int(stats["source_snapshot_count"]) if stats.get("source_snapshot_count") is not None else None
+            ),
+            total_row_count=int(stats["total_count"]) if stats.get("total_count") is not None else None,
+            ineligible_row_count=(
+                int(stats["ineligible_count"]) if stats.get("ineligible_count") is not None else None
+            ),
             unknown_eligibility_row_count=(
-                int(stats["unknown_eligibility_count"]) if "unknown_eligibility_count" in stats else None
+                int(stats["unknown_eligibility_count"]) if stats.get("unknown_eligibility_count") is not None else None
             ),
             eligible_unlabeled_row_count=(
-                int(stats["eligible_unlabeled_count"]) if "eligible_unlabeled_count" in stats else None
+                int(stats["eligible_unlabeled_count"]) if stats.get("eligible_unlabeled_count") is not None else None
             ),
             quality_measured_row_count=quality_measured_count,
             installer_sha256=installer_sha256,

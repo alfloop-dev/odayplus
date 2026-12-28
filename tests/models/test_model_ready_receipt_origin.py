@@ -9,10 +9,14 @@ from __future__ import annotations
 import copy
 import importlib.util
 import json
+import os
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, date, datetime
+from pathlib import Path
+from threading import Barrier, Event
 from typing import Any
 
 import pytest
@@ -100,6 +104,7 @@ class _Source:
             unknown_eligibility_row_count=0,
             eligible_unlabeled_row_count=0,
             quality_measured_row_count=0,
+            source_snapshot_count=0,
             installer_sha256="a" * 64,
         )
         return replace(item, **self.sitescore) if spec.key == "sitescore" else item
@@ -177,6 +182,7 @@ def test_a_missing_measurement_is_partial_and_cannot_release(missing: str) -> No
     item = receipt["capabilities"]["sitescore"]
     assert item["measurement_status"] == "PARTIAL"
     assert item[missing] is None
+    assert item["source_snapshot_count"] == 1
     assert receipt_release_refusal(receipt, "sitescore") == "MODEL_READY_MEASUREMENT_PARTIAL"
 
 
@@ -694,8 +700,10 @@ class _SpyMlflowClient:
         return None
 
 
-def _v2_refusal_case(case: str, tmp_path: Any) -> tuple[dict[str, Any], str]:
-    """Return a validated v2 receipt and its canonical refusal code for forecastops."""
+def _v2_refusal_case(
+    case: str, tmp_path: Any, service: str = "forecastops"
+) -> tuple[dict[str, Any], str]:
+    """Return a validated v2 receipt and its canonical refusal for one service."""
     if case == "UNKNOWN":
         receipt = _database_receipt(200)
         receipt["source_origin"] = "UNKNOWN"
@@ -750,6 +758,12 @@ def _v2_refusal_case(case: str, tmp_path: Any) -> tuple[dict[str, Any], str]:
         refusal = "MODEL_READY_QUALITY_UNMEASURED"
     else:  # pragma: no cover - test helper guard
         raise ValueError(f"unknown refusal case: {case}")
+    if service != "forecastops":
+        item = receipt["capabilities"][service]
+        receipt["capabilities"][service] = {
+            **receipt["capabilities"]["forecastops"],
+            **{key: item[key] for key in ("relation", "view_version", "expected_view_version")},
+        }
     loaded = _resigned(receipt, tmp_path / f"receipt-{case.lower()}.json")
     return loaded, refusal
 
@@ -1285,3 +1299,170 @@ def test_partial_capability_rejects_invalid_or_contradictory_known_facts(
     item.update(overrides)
     with pytest.raises(ModelReadyReceiptError, match=message):
         _resigned(receipt, tmp_path / "partial-invalid.json")
+
+
+# --- Per-field preservation and immutable, atomic publication -----------------
+
+
+@pytest.mark.parametrize("source_count", [1, 0, None])
+@pytest.mark.parametrize("other_missing", [None, "quality_measured_row_count"])
+def test_partial_preserves_each_available_source_fact(source_count, other_missing, tmp_path) -> None:
+    changes = {
+        "source_snapshot_count": source_count,
+        "source_snapshot_sha256": "d" * 64 if source_count != 0 else None,
+    }
+    if other_missing:
+        changes[other_missing] = None
+    receipt = _receipt(200, **changes)
+    item = receipt["capabilities"]["sitescore"]
+    assert item["source_snapshot_count"] == source_count
+    assert item["measurement_status"] == (
+        "PARTIAL" if source_count is None or other_missing else "COMPLETE"
+    )
+    path = tmp_path / "receipt.json"
+    write_receipt(receipt, path)
+    assert load_model_ready_receipt(path) == receipt
+    item["source_snapshot_count"] = 2
+    with pytest.raises(ModelReadyReceiptError, match="integrity hash mismatch"):
+        model_ready_receipt.validate_model_ready_receipt(receipt)
+
+
+@pytest.mark.parametrize("missing", ["omitted", "null"])
+def test_storage_unknown_statistics_never_become_measured_zero(missing, monkeypatch) -> None:
+    class Client:
+        def query_one(self, sql, params=()):
+            if "to_regclass" in sql:
+                return {"relation": params[0]}
+            return {
+                "view_version": SITESCORE.expected_view_version,
+                "contract_state": "ACTIVE", "training_enabled": True,
+                "installer_sha256": "a" * 64,
+            }
+
+        def query(self, sql, params=()):
+            return [{"column_name": name} for name in SITESCORE.required_columns]
+
+    source = PostgresModelReadySource(Client())
+    monkeypatch.setattr(source, "_run_bounded", lambda spec, call: call())
+    stats = {"eligible_count": 0, "labeled_count": 0}
+    if missing == "null":
+        stats.update(dict.fromkeys([
+            "train_count", "validation_count", "test_count", "tenant_count",
+            "source_snapshot_count", "total_count", "ineligible_count",
+            "unknown_eligibility_count", "eligible_unlabeled_count", "quality_measured_count",
+        ]))
+    monkeypatch.setattr(source, "_query_inventory_stats", lambda *args, **kwargs: stats)
+    inventory = source.inventory(SITESCORE)
+    assert inventory.measurement_status == "PARTIAL"
+    for name in (
+        "train_row_count", "validation_row_count", "test_row_count", "tenant_count",
+        "source_snapshot_count", *UNMEASURED,
+    ):
+        assert getattr(inventory, name) is None
+
+    # A measured zero from the very same parser must not be lost either.
+    stats.update(dict.fromkeys([
+        "source_snapshot_count", "total_count", "ineligible_count",
+        "unknown_eligibility_count", "eligible_unlabeled_count", "quality_measured_count",
+    ], 0))
+    inventory = source.inventory(SITESCORE)
+    assert inventory.measurement_status == "COMPLETE"
+    assert inventory.source_snapshot_count == 0
+
+
+@pytest.mark.parametrize("failure", ["write", "fsync", "publish"])
+def test_receipt_publication_failure_is_clean_and_retryable(failure, tmp_path, monkeypatch) -> None:
+    from product_ops.modeling import model_ready_receipt as generator
+
+    target = tmp_path / "receipt.json"
+    receipt = _receipt()
+    with monkeypatch.context() as patch:
+        def fail(*args, **kwargs):
+            raise OSError(f"interrupted {failure}")
+
+        if failure == "write":
+            original = generator.tempfile.NamedTemporaryFile
+
+            @contextmanager
+            def interrupted_stream(**kwargs):
+                with original(**kwargs) as stream:
+                    class Stream:
+                        name = stream.name
+
+                        def write(self, text):
+                            stream.write(text[:40])
+                            stream.flush()
+                            fail()
+                    yield Stream()
+
+            patch.setattr(generator.tempfile, "NamedTemporaryFile", interrupted_stream)
+        else:
+            patch.setattr(generator.os, "fsync" if failure == "fsync" else "link", fail)
+        with pytest.raises(OSError, match="interrupted"):
+            write_receipt(receipt, target)
+    assert list(tmp_path.iterdir()) == []
+    write_receipt(receipt, target)
+    assert load_model_ready_receipt(target) == receipt
+    assert list(tmp_path.iterdir()) == [target]
+
+
+@pytest.mark.parametrize("existing", [False, True], ids=["new", "existing-v1"])
+def test_readers_never_see_an_incomplete_receipt(existing, tmp_path, monkeypatch) -> None:
+    target = tmp_path / "receipt.json"
+    historical = RECEIPT_PATH.read_bytes()
+    if existing:
+        target.write_bytes(historical)
+    receipt = _receipt()
+    written, release = Event(), Event()
+    original = os.fsync
+
+    def pause_before_publication(fd):
+        original(fd)
+        written.set()
+        assert release.wait(10), "test did not release writer"
+
+    monkeypatch.setattr(os, "fsync", pause_before_publication)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(write_receipt, receipt, target)
+        try:
+            assert written.wait(10), "writer did not complete private file"
+            if existing:
+                assert target.read_bytes() == historical
+                assert load_model_ready_receipt(target)["schema_version"] == 1
+            else:
+                assert not target.exists()
+        finally:
+            release.set()
+        if existing:
+            with pytest.raises(FileExistsError, match="different immutable"):
+                future.result(timeout=10)
+        else:
+            future.result(timeout=10)
+            assert load_model_ready_receipt(target) == receipt
+    assert target.read_bytes() == (historical if existing else target.read_bytes())
+    assert list(tmp_path.iterdir()) == [target]
+
+
+@pytest.mark.parametrize("different", [False, True], ids=["identical", "different"])
+def test_concurrent_receipt_publishers_are_idempotent_or_refused(different, tmp_path, monkeypatch) -> None:
+    target = tmp_path / "receipt.json"
+    receipts = [_receipt(), _receipt(installer_sha256="b" * 64) if different else _receipt()]
+    barrier = Barrier(2)
+    original = os.link
+
+    def simultaneous_publish(source, destination):
+        barrier.wait(timeout=10)
+        original(source, destination)
+
+    monkeypatch.setattr(os, "link", simultaneous_publish)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(write_receipt, item, target) for item in receipts]
+        errors = []
+        for future in futures:
+            try:
+                future.result(timeout=10)
+            except FileExistsError as exc:
+                errors.append(exc)
+    assert len(errors) == int(different)
+    assert load_model_ready_receipt(target) in receipts
+    assert list(tmp_path.iterdir()) == [target]
