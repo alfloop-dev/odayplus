@@ -520,15 +520,21 @@ def _local_learninghub(tmp_path, monkeypatch):
 
     attempts = []
 
-    def deny_network(*args, **kwargs):
-        attempts.append("blocked network attempt")
-        raise AssertionError("SiteScore synthetic training must stay offline")
+    def network_guard(kind):
+        def deny_network(*args, **kwargs):
+            import traceback
 
-    monkeypatch.setattr(socket, "getaddrinfo", deny_network)
-    monkeypatch.setattr(socket.socket, "connect", deny_network)
-    monkeypatch.setattr(socket.socket, "connect_ex", deny_network)
-    monkeypatch.setattr(requests.sessions.Session, "request", deny_network)
-    monkeypatch.setenv("MLFLOW_ENABLE_TELEMETRY", "false")
+            attempts.append((kind, traceback.format_stack(limit=12)))
+            raise AssertionError("SiteScore synthetic training must stay offline")
+
+        return deny_network
+
+    monkeypatch.setattr(socket, "getaddrinfo", network_guard("dns"))
+    monkeypatch.setattr(socket.socket, "connect", network_guard("connect"))
+    monkeypatch.setattr(socket.socket, "connect_ex", network_guard("connect_ex"))
+    monkeypatch.setattr(requests.sessions.Session, "request", network_guard("http"))
+    monkeypatch.setenv("MLFLOW_DISABLE_TELEMETRY", "true")
+    monkeypatch.setenv("DO_NOT_TRACK", "true")
     monkeypatch.setenv("MLFLOW_TRACKING_URI", "https://tracking.sentinel.invalid")
     monkeypatch.setenv("MLFLOW_REGISTRY_URI", "https://registry.sentinel.invalid")
 
@@ -556,12 +562,14 @@ def _local_learninghub(tmp_path, monkeypatch):
         service.registry.experiment_name,
         artifact_location=(tmp_path / "mlflow-artifacts").as_uri(),
     )
-    assert attempts == []
+    assert attempts == [], attempts
     try:
         yield service
     finally:
         # Also fails if an underlying library swallowed a blocked request.
-        assert attempts == []
+        assert attempts == [], "\n".join(
+            f"{kind}: {''.join(stack)}" for kind, stack in attempts
+        )
         assert client.tracking_uri == client._registry_uri == uri
 
 
@@ -705,8 +713,14 @@ def test_complete_simulated_release_evidence_leaves_sitescore_disabled(
         # Read back real SQLite registry/run lineage, not only our repository.
         registered = service.registry.client.search_model_versions(f"name='{name}'")
         assert len(registered) == (1 if version == "sim-1" else 2)
-        assert mv.run_id in {entry.run_id for entry in registered}
-        run = service.registry.client.get_run(mv.run_id)
+        entry = next(
+            item for item in registered
+            if item.tags["oday.model_version.domain_version"] == version
+        )
+        assert entry.tags["oday.model_version.source_run_id"] == mv.run_id
+        assert entry.tags["oday.model_version.dataset_snapshot_id"] == trained.dataset_snapshot_id
+        assert entry.tags["oday.model_version.mlflow_run_id"] == entry.run_id
+        run = service.registry.client.get_run(entry.run_id)
         assert run.info.artifact_uri.startswith((tmp_path / "mlflow-artifacts").as_uri())
         card = repository.get_model_card(name, version)
         saved_card = service.artifact_store.load_model_card(name, version, mv.artifact_uri)

@@ -11,7 +11,7 @@
 
 - 第七輪修正：保留上述六輪紀錄。已確認 canonical 單一工作租約為 Pi、原樹乾淨；`git fetch origin dev` 後 `git merge --no-edit origin/dev` 為 Already up to date（`bf683659d769fc63d1bff33f550f8a67aa63e330`）。只修改本檔與指定測試；正式 SQL、時鐘、准入與保存流程不變。先重現執行時鐘／SQL 上界的盲點，再固定測試來源截止、核對真實 SELECT／參數與實際訓練快照，補首份報告流程及較新部署的分項證據；驗證與完整盤點見第 6 節。
 
-**第九輪現行基準更動**：正常同步 `origin/dev` 時發現 #2204 已合併（`30cc6d96d8`，owner commit `0ac136ef51`）：`MODEL_SPECS["sitescore"].production_release_enabled=false`。現行 **`BoundedModelTrainingRelease.promote` 方法**會在核准解析／方法內副作用之前拒絕 **SHADOW、CANARY、FULL、ROLLBACK 全部類型**（不是所有 release 入口；正式 CLI 前置初始化及獨立 LearningHub API 界線見步驟 5）（`SITESCORE_REAL_LABEL_EVIDENCE_AND_INDEPENDENT_APPROVAL_REQUIRED`）。前八輪的 SHADOW／FULL 合成成功僅屬舊基準歷史，**不得沿用成目前可放行證據**。本候選未修改 spec、未繞過 gate；§3、步驟 5 與 §5 均已依現行流程調整。
+**第九輪現行基準更動**：正常同步 `origin/dev` 時發現 #2204 已合併（`30cc6d96d8`，owner commit `0ac136ef51`）：`MODEL_SPECS["sitescore"].production_release_enabled=false`。現行 **`BoundedModelTrainingRelease.promote` 方法**會在核准解析／方法內副作用之前拒絕 **SHADOW、CANARY、FULL、ROLLBACK 全部類型**（拒絕碼 `SITESCORE_REAL_LABEL_EVIDENCE_AND_INDEPENDENT_APPROVAL_REQUIRED`；不是所有 release 入口，正式 CLI 前置初始化及獨立 LearningHub API 界線見步驟 5）。前八輪的 SHADOW／FULL 合成成功僅屬舊基準歷史，**不得沿用成目前可放行證據**。本候選未修改 spec、未繞過 gate；§3、步驟 5 與 §5 均已依現行流程調整。
 
 ## 1. 結論
 
@@ -426,7 +426,7 @@ python3 delivery_toolchain/e2e/live_business_journeys.py \
 
 | 歷輪問題／全部驗收 | 本候選對照與限制 |
 | --- | --- |
-| 第一輪：完整核准、同來源／時點、90 日 vs Gate 2 | §2 保留現值未知／已驗契約／歷史不可沿用；§4.2 補同交易來源快照身分＋內容證明、核准選取／實際截止與訓練快照映射；§4.3 的 M6／M12、區間、prediction lineage 仍缺。新基準只允許合成 train 與普通核准解析，promote 四類均封閉 |
+| 第一輪：完整核准、同來源／時點、90 日 vs Gate 2 | §2 保留現值未知／已驗契約／歷史不可沿用；§4.2 補同交易來源快照身分＋內容證明、核准選取／實際截止與訓練快照映射；§4.3 的 M6／M12、區間、prediction lineage 仍缺。此處新基準的合成 train 與普通核准解析可驗；`BoundedModelTrainingRelease.promote` 方法四類均封閉，不外推為正式 CLI／API 的入口結論 |
 | 第二輪：治理 scope 完整欄位與 shell | §4.4 保留 decision 雙 action 相等、匯出 contents／reason／dateFrom／dateTo／format 與加引號 output；原 parse_scope／journey_scope 正反例不改准入規則 |
 | 第三輪：正式入口 actor／tenant／冪等／版本與 canonical source | 共用清單及細節保留 actor 身分綁定、SoD、不可變報告、雙端授權；版本 ≥3／完整稽核歷史、唯一來源、digest 與核准期間均由原 owner 驗證 |
 | 第四輪：真實來源入口、同批 SiteScore、回退／GO 財務／匯出角色 | §4.1 明列真實環境／授權路徑未定；不擴充 Dev 偽裝真實；單一 SiteScore 205 列中200成熟，沒有 ForecastOps 借代；保留 GO 兩種財務條件、兩租戶匯出角色／HIGHLY_RESTRICTED；首版回退仍缺，不保留自指放行正例 |
@@ -434,7 +434,7 @@ python3 delivery_toolchain/e2e/live_business_journeys.py \
 | 第六輪：實際 SQL／傳參、首份報告與最新分項 | 原 SELECT／上下界／LIMIT、未成熟排除與兩次快照相同保留；8a 沿既有 Intake→promotion→原始 job，不另建服務；§2 分列七月靜態數與已讀部署決策 0／0（第十輪補核對已存 Dev run `52133940710`／`d00527660d7a`，計數 2026-12-27T16:32:57Z），標記現值未知 |
 | 第七輪：原始工作與唯一報告／lineage | 8a 保留 original＝predecessor 的唯一 ID／version 對回 versions；owner 重驗 result 的 run／prediction／model lineage，GET 未匯出原值不可虛構；後續重評或證據缺失就停 |
 | 第八輪及同次追加：跨入口授權、內容證明、runner 界線、送審競爭 | §4.4 共用兩租戶清單與 §5 同步；execution-context 明列 operator_console／CONFIDENTIAL／VIEW／UUID／Intake+候選，保留授權稽核；native reports／decisions 另驗 sitescore／VIEW／候選＋listing，寫入前指派雙模組或另一位本租戶讀回者。bound submit 前兩組 pin 都對回原始報告、完整 target 進 CAS，重評競爭拒絕；一般原生 POST 不是等價 pin 分支。步驟2同交易保內容、步驟3具名綁內容／選取／截止、步驟4對快照；runner 前另證主 owner 與 foreign pending，writes_armed 後已有 mutation probes，零請求保證不擴大 |
-| 現行 #2204 合入後的額外整合 | `require_approval_document` 保留普通獨立性／版本／角色反例與完整合成正例；`promote` 一律用真正 SITESCORE spec，四種 release 全拒、aliases 全無、模型卡／GCS 無變更。DEV 封閉工程完成不等於來源／獨立標記核准／真實授權已完成 |
+| 現行 #2204 合入後的額外整合 | `require_approval_document` 保留普通獨立性／版本／角色反例與完整合成正例；`promote` 一律用真正 SITESCORE spec，四種 release 全拒、aliases 全無、模型卡／GCS 無變更。此 DEV 方法級封閉不涵蓋正式 LearningHub API，也不等於來源／獨立標記核准／真實授權已完成 |
 
 **驗證與同版獨審交接**
 
@@ -481,12 +481,13 @@ uv run --frozen pytest -q tests/integration/test_model_training_release.py -k si
 
 - 接回 `d64d05dba48c29ec0635a3c4e82e702dde44fef8`，起始工作樹乾淨；正常 fetch／merge 後 `origin/dev` 仍為 `b0c385360760ced4fee41853db00d540374107c0`（Already up to date）。只修改原 README 與 `tests/models/test_model_ready_receipt.py`。前十輪歷史及收據全部保留，舊 436 例／0 skipped／exit 0 **不證明繼承端點隔離，也不是新 SHA 通過**。
 - 修改前以 scratch `probe_mlflow_inheritance.py`、無敏感內容的 `https://tracking.sentinel.invalid`／`https://registry.sentinel.invalid` 哨兵與預先安裝的 DNS／socket／HTTP 阻擋重現：裸 `LearningHubService()` 的**真實 client** 同時繼承兩個遠端 URI；只讀取 client 設定，不做 registry 操作、不接現場端點，零網路嘗試，命令 exit 0。這是缺陷重現，不是修正後 train 通過。
-- 原完整模擬 fixture 現在建服務前明確固定 tracking／registry 的環境與 MLflow 程序設定為 `tmp_path` SQLite，核對 client 兩端（含實際 registry client），沿原本兩版 SiteScore train／register、backtest、普通核准與四類 promote 拒絕，並讀回真正 SQLite model versions／run。模型卡、MLflow lineage 產物各用測試專屬暫存目錄；原 GCS transport 保持記憶體。fixture teardown 對被吞掉的外連例外也以嘗試清單拒絕，不能靠僅設 tracking 或假 client 取得綠燈。實際回退仍只驗 `promote` 拒絕，不宣稱成功回退或首版回退可用。
+- 原完整模擬 fixture 現在建服務前明確固定 tracking／registry 的環境與 MLflow 程序設定為 `tmp_path` SQLite，核對 client 兩端（含實際 registry client），沿原本兩版 SiteScore train／register、backtest、普通核准與四類 promote 拒絕，並讀回真正 SQLite model versions／run。依既有 lineage tags 分別核對 domain `source_run_id` 與 MLflow `mlflow_run_id`，不混用兩種 ID。模型卡、MLflow lineage 產物各用測試專屬暫存目錄；原 GCS transport 保持記憶體。fixture teardown 對被吞掉的外連例外也以嘗試清單拒絕，不能靠僅設 tracking 或假 client 取得綠燈。以套件支援的 `MLFLOW_DISABLE_TELEMETRY=true`／`DO_NOT_TRACK=true` 在 import／建服務前停用背景 telemetry，不以放寬 HTTP 攔截來取得零次。實際回退仍只驗 `promote` 拒絕，不宣稱成功回退或首版回退可用。
+- **保留失敗與重驗理由**：anchor `7cea98b4482f3309dbbab43e55b805213564e0e8` 首輪宣告兩檔 receipt `596c372c53e10a92` 為 exit 1、52.332 秒（JUnit 117 passed／1 setup error／0 skipped），新攔截抓到 MLflow telemetry 被吞掉的外連嘗試；未當成功。中間單例診斷另抓到新增斷言誤將 domain run ID 當 MLflow run ID（1 failed＋teardown error、exit 1）；修正 telemetry 設定及既有 tag 身分對照後，同一完整模擬單例重驗 exit 0、1 passed、14.79 秒（尚有修改的中間狀態，非最終 SHA 收據）。以下最終驗證須重新跑原完整選取，不能以單例替代。
 - §3、步驟 5、§4.2、§5 已將 **promote 方法拒絕／正式 CLI 前置初始化與讀檔／正式 LearningHub request_release** 分列，方法內零副作用不外推為全入口封閉。正式 LearningHub API 的 SiteScore 專屬治理未接 #2204，交既有 `ODP-SITESCORE-LABEL-PROMOTION-GATE-261227-DEV-2` 與 release／標記 owner 核證；未合併修改不算已生效，所有入口禁止試放行。
 - §4.4 8a／§5 依 `PromotionDecisionReceipt` 與兩個既有授權 GET 核對決議 ID、Intake／listing、租戶授權、版本與實際狀態（receipt 沒有 tenant_id，不能虛構）。只 review `PENDING_REVIEW`；`SCORE_QUEUED`／`COMPLETED` 接原工作／唯一報告，拒絕／失敗依原契約，未知即停。HTTP 202 不保證 pending，不重送既有決議。原始報告 pin／雙 target CAS、SoD、跨入口授權及 runner 界線均保留。
 - #2192 舊 SHA 的唯一失敗檢查已查明：**Commit Status `task-review-gate`，不是 Actions job**。首次失敗 ID `62668223611`，2026-12-28T01:03:56Z，描述 `Review rejected or reopened. Task status is in_progress`；01:21:36Z 的 ID `62668897298` 同因。故無 failed job／attempt／首敗 step 可列。Actions `CI` run `52198201038` attempt 1 已 success，所有執行 job success、自動部署 job skipped；boundary `52198200847`、tooling `52198200868` 均 success。作者不能將退修狀態當審查核准，也不藉重跑 Actions 消除它。
 - 核對時 #2225 仍 OPEN，head `d5e5fdb95b007cbaf32e2ff598e246924c6c18be`、未合併；§9 的 v1／v2 界線與跨版診斷繼續有效，不採用未合併來源。若新基準合入 v2，須重新整合及驗證，不能沿用本版收據。
 
-**本輪驗證計畫／送審條件**：最後候選 commit 後沿 §8 原選取執行宣告兩檔、授權、governance、SiteScore release，另保留原 PG16 選取 `uv run --frozen pytest -q tests/integration/test_model_ready_materialization.py -k "inventory or fixed_snapshot or contract_reread or reinstalled_view"`。原進程 exit code／耗時／完整 SHA／命令／選取由既有 `verification_evidence` 收據保存，JUnit 保存實跑與略過數；不以 deselected／skipped 冒充通過。smoke 僅核對 §2 既有已存部署證據，不重跑環境。正式送審經 `task_finalize.sh` 正常推送 PR #2192 並原子綁新完整 SHA，請 Codex 對該 SHA 一輪列完所有缺口並核對必要 CI；未完成 CI 不當通過。
+**本輪驗證計畫／送審條件**：最後候選 commit 後沿 §8 原選取執行宣告兩檔、授權、governance、SiteScore release，另保留原 PG16 選取 `uv run --frozen pytest -q tests/integration/test_model_ready_materialization.py -k "inventory or fixed_snapshot or contract_reread or reinstalled_view"`。原進程 exit code／耗時／完整 SHA／命令／選取由既有 `verification_evidence` 收據保存，JUnit 保存實跑與略過數；不以 deselected／skipped 冒充通過。smoke 僅核對 §2 既有已存部署證據，不重跑環境：本輪已從 `origin/dev` 重新讀取兩份 JSON 並重算 SHA-256，計數／smoke 摘要分別仍為 `ec2befaaf343a94cbb9235718ca1c0fc7feab0ba3a0bc66f88e03b82e0c3ca71`／`18a329de9eacd889e8e825241d1a3e485453d54ff3d1d682a2a25ce5d8d2468a`，決策 0／0、停用及七月靜態標記界線未變；不稱最新 live smoke 已跑。正式送審經 `task_finalize.sh` 正常推送 PR #2192 並原子綁新完整 SHA，請 Codex 對該 SHA 一輪列完所有缺口並核對必要 CI；未完成 CI 不當通過。
 
 **仍缺且不由離線測試補過**：現行 PG16 真實合格標記 ≥200、同批來源／內容／實際截止、具名獨立主管與核准、真實訓練授權、正式 API 的標記治理驗收、首版可執行回退、兩租戶正式工作／報告／決策及 governance。§2／§4／§5 的既有責任與接回前提不變；本卡不登入、不採集真實資料、不實際訓練或放行、不代簽，**SiteScore 維持停用**。
