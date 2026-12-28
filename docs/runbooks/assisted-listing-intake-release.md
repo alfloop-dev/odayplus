@@ -334,3 +334,61 @@ python3 delivery_toolchain/e2e/check_product_release_gate.py
 python3 delivery_toolchain/e2e/check_product_grade_ci_gates.py --require-go --report
 git diff --check origin/dev...HEAD
 ```
+
+### DEV-14 isolated regression record (2026-12-28)
+
+Parent: `ODP-INTAKE-MIGRATION-CUTOVER-RETIRE-261221`; delivery: PR #2242.
+Tested code: `44a64c2f6438c4b775e653e4e150becf7682223d`.
+Baseline: `df3b4c1f793daf566d8ef57a86f08b9eced39587` (`origin/dev`).
+These are fabricated reporter inputs and disposable drill databases, **not**
+a browser UAT, live migration, shadow/canary result or cutover approval.
+
+The original baseline `run.main --phase uat` and the corrected entry point
+were each called on four isolated inputs. The corrected input was wrapped
+by the existing recorder; no release register was changed:
+
+| Input | Baseline exit / passed | Corrected exit / passed | Corrected listed / executed / accepted |
+|---|---|---|---|
+| complete standalone positive control | 0 / true | 0 / true | 9 / 9 / 9 |
+| all skipped, `spec.ok=true`, `unexpected=0` | 0 / true (false green) | 1 / false | 9 / 0 / 0 |
+| unrelated `<target>.backup`, all results green | 0 / true (false green) | 1 / false | 0 / 0 / 0 |
+| explicit failed attempt | 1 / false | 1 / false | 9 / 9 / 8 |
+
+The permanent CLI regression also covers zero suites, zero specs, missing
+project results and contradictory statistics (8 cases total). Boolean zero
+statistics have 3 additional receipt-level checks. All 11 passed (exit 0).
+
+First-review finding coverage:
+
+| Finding | Existing entry / regression |
+|---|---|
+| 1. source and release authority | shared `validate_raw_artifact` / `verify_evidence_relationship`; stale source, exit, digest, and `--phase all` registered/unbound controls |
+| 2. exact selection | product 8/130 versus standalone 9/9; both real Playwright `--list` selections; missing ninth case; product-only cutover |
+| 3. file identity | root/config/project checks; 5 equivalent/nested path forms and 21 wrong/conflicting path cases |
+| 4. runner failures | top-level errors, project, timing, retry and attempt status; 27 runner-contradiction cases |
+| 5. malformed input | fresh UAT/all receipt replacement; malformed/UTF-8/cache cutover controls; actual CLI subprocess |
+| 6. denominator | 12 listed/executed/accepted outcome cases; shared result counts; duplicate and missing-result rejection |
+
+Full regression command (Python 3.12; the default 3.14 cannot install the
+locked `pgserver` wheel):
+
+```bash
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 uv run --frozen --python 3.12 python -m pytest \
+  tests/ops/test_assisted_listing_intake_release.py \
+  tests/e2e/test_acceptance_coverage.py \
+  tests/tooling/test_ci_product_e2e_evidence.py -q --junitxml=<scratch>/verification.xml
+```
+
+Result: **341 passed, 1 failed, 0 skipped**, exit 1 (342 total).
+Release: 258 passed / 1 failed; shared receipt regression: 69 passed,
+including the previously deselected inventory check; CI evidence tooling:
+14 passed. The unchanged migration cleanup CLI test exceeded its existing
+30-second child-process deadline: it failed both full runs and one isolated
+retry, and passed one isolated retry with bounded BLAS/OMP threads. The final
+full run still failed at its same-path rejection subprocess; do not report
+this suite as fully green or treat the isolated pass as resolving the timeout.
+Ruff on all three changed Python files and `git diff --check` passed (exit 0).
+Same-head CI and independent review must be checked on the resubmitted PR;
+the earlier green CI for `a0df6a33bcfa4ffac14bf17045622f52487263d1` does not
+verify this revision. No shared parser, product test, flag, runtime writer,
+deployment or governance register was changed by this delivery.
