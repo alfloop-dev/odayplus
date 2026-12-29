@@ -1770,8 +1770,9 @@ def test_worker_drain_trigger_failure_blocks() -> None:
     assert "worker:drain_trigger" in blocker_names(report)
 
 
-def test_worker_backlog_drains_fifth_disabled_probe_through_original_entrypoint(
-    tmp_path, monkeypatch,
+@pytest.mark.parametrize("ahead", [0, 4, 8, 13])
+def test_worker_backlog_drains_bound_probe_through_original_entrypoint(
+    tmp_path, monkeypatch, ahead,
 ):
     """The disabled gate passes on the real API, queue and worker entrypoint."""
     from fastapi.testclient import TestClient
@@ -1792,7 +1793,7 @@ def test_worker_backlog_drains_fifth_disabled_probe_through_original_entrypoint(
     results = []
     try:
         routes = disabled_routes()
-        for index in range(4):
+        for index in range(ahead):
             bundle.job_queue.enqueue(
                 JobRequest("store-ops-materialize", {"tenant_id": OPERATOR_TENANT}),
                 correlation_id=f"backlog-{index}",
@@ -1842,7 +1843,7 @@ def test_worker_backlog_drains_fifth_disabled_probe_through_original_entrypoint(
             driver = gate.CloudRunWorkerDriver(job="candidate", project="local", region="local", max_jobs=4, runner=runner)
             _, report = run_gate(routes, cfg=disabled_config(), worker_driver=driver)
             assert report["ok"], report["blockers"]
-            assert results == [(0, "queued", 0), (0, "succeeded", 1)]
+            assert results == [(0, "queued", 0)] * (ahead // 4) + [(0, "succeeded", 1)]
     finally:
         bundle.engine.close()
 
@@ -1880,7 +1881,6 @@ def test_worker_readback_with_wrong_binding_cannot_trigger_or_pass(field, status
     ("succeeded", 0, JOB_ID, [0], 1, False),
     ("succeeded", None, JOB_ID, [0], 1, False),
     ("queued", False, JOB_ID, [0], 1, False),
-    ("queued", 0, JOB_ID, [0, 0], 2, False),
     ("queued", 0, JOB_ID, [0, 1], 2, False),
     ("queued", 0, JOB_ID, [1], 1, False),
     ("queued", 1, JOB_ID, [0], 1, False),
@@ -1929,6 +1929,47 @@ def test_worker_drains_share_deadline_and_reject_late_success(follow_up_seconds,
     assert timeouts == [60, 2]
     assert report["ok"] is passes
     assert ("worker:terminal_success" in blocker_names(report)) is (not passes)
+
+
+def test_claimed_job_never_drives_another_batch_after_requeue():
+    calls = []
+
+    def runner(argv, timeout):
+        calls.append(timeout)
+        return 0, ""
+
+    routes = disabled_routes(**{f"GET /api/v1/jobs/{JOB_ID}": [
+        terminal_job(JOB_ID, status="running", attempts=1),
+        terminal_job(JOB_ID, status="queued", attempts=0),
+        terminal_job(JOB_ID),
+    ]})
+    driver = gate.CloudRunWorkerDriver(job="candidate", project="local", region="local", runner=runner)
+    _, report = run_gate(routes, cfg=disabled_config(), worker_driver=driver)
+    assert report["ok"], report["blockers"]
+    assert len(calls) == 1
+
+
+def test_unclaimed_worker_stops_at_the_shared_deadline():
+    clock = FakeClock()
+    timeouts = []
+
+    def runner(argv, timeout):
+        timeouts.append(timeout)
+        clock.sleep(1)
+        return 0, ""
+
+    routes = disabled_routes(**{f"GET /api/v1/jobs/{JOB_ID}":
+                               terminal_job(JOB_ID, status="queued", attempts=0)})
+    _, report = gate.evaluate_gate(
+        disabled_config(worker_deadline_seconds=8, poll_interval_seconds=1),
+        http=FakeHttp(routes), web_http=passing_web_http(),
+        worker_driver=gate.CloudRunWorkerDriver(job="candidate", project="local", region="local", runner=runner),
+        now=NOW, correlation_id=CORRELATION_ID, monotonic=clock.monotonic, sleep=clock.sleep,
+    )
+    assert len(timeouts) > 2
+    assert all(0 < later < earlier for earlier, later in zip(timeouts, timeouts[1:]))
+    assert clock.monotonic() == 8
+    assert "worker:terminal_success" in blocker_names(report)
 
 
 def test_scheduled_worker_waits_for_the_same_unclaimed_probe():
