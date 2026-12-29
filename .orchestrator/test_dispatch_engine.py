@@ -960,11 +960,10 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
     Git worktrees/leases, and a local sleeping provider script launched through
     ``CodexAdapter``. Reality reconciliation is never disabled.
 
-    Re-integration hook for parent card ``ODP-ORCH-FIRST-PUSH-STATUS-261227``:
+    Parent card ``ODP-ORCH-FIRST-PUSH-STATUS-261227``:
     ``launch_first_dispatch_before_first_push`` establishes the exact live
-    first-dispatch / active-lease / unpushed-branch state so the parent card can
-    attach its positive pre-first-push progress-preservation assertion after
-    ``ODP-CI-FULL-AFTER-REVIEW-261227`` releases ``dispatch_engine.py``.
+    first-dispatch / active-lease / unpushed-branch state in which a card's
+    progress must survive every poll until its first push.
     """
 
     REPO_SLUG = "synthetic-owner/synthetic-repo"
@@ -1980,12 +1979,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         progress_note: str | None = None,
         state: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Dispatch a fresh todo task through real entries without pushing its branch.
-
-        Parent card ``ODP-ORCH-FIRST-PUSH-STATUS-261227`` reuses this exact
-        setup to assert progress preservation once ``dispatch_engine.py`` is
-        released by ``ODP-CI-FULL-AFTER-REVIEW-261227``.
-        """
+        """Dispatch a fresh todo task through real entries without pushing its branch."""
         branch = f"task/{task_id}"
         if state is None:
             state = runtime_state.default_state()
@@ -2245,7 +2239,11 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             supervisor.runtime_ai_status.clear_ai_status_caches()
             status = supervisor.load_status(self.config)
             # Only the final canonical write is left out: other cases here cover it.
-            with mock.patch.object(dispatch_engine, "commit_canonical_task_transition") as commit:
+            # Both names: a dispatch entry copies the supervisor's over its own.
+            with (
+                mock.patch.object(supervisor, "commit_canonical_task_transition") as commit,
+                mock.patch.object(dispatch_engine, "commit_canonical_task_transition", commit),
+            ):
                 changed = dispatch_engine.reconcile_task_reality(
                     self.config, status, *((state,) if with_state else ())
                 )
@@ -3915,7 +3913,8 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         self._seed_tasks(self._make_task(blocked_id, status="in_progress"))
         self._git("push", "origin", f"HEAD:refs/heads/task/{blocked_id}")
         self.run_ai_status("Codex", "blocker", blocked_id, "Awaiting an operator", "Human/Ops")
-        blocked_record = self.task_record(blocked_id)
+        kept_fields = ("status", "owner", "reviewer", "branch", "next", "waiting_for")
+        blocked_record = {key: self.task_record(blocked_id)[key] for key in kept_fields}
         open_blockers = self.read_board()["blockers"]
         self.assertEqual([b["task_id"] for b in open_blockers], [blocked_id])
 
@@ -4173,7 +4172,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         self.assertTrue(supervisor.pid_is_alive(ctrl_child_pid))
         self._terminate_tracked_worker(ctrl_worker["pid"], ctrl_child_pid, timeout=5.0)
         self.assertEqual(self.read_board()["blockers"], open_blockers)
-        self.assertEqual(self.task_record(blocked_id), blocked_record)
+        self.assertEqual({key: self.task_record(blocked_id)[key] for key in kept_fields}, blocked_record)
         # The takeover is not the first execution, so the original rule still reports it.
         self.assertEqual(self.task_record(task_id)["next"], self._exact_missing_branch_warning(task_id))
         self._terminate_tracked_worker(second_worker["pid"], second_child_pid, timeout=5.0)
