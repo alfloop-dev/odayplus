@@ -783,8 +783,8 @@ offline uv run --frozen pytest -q tests/ops/test_assisted_listing_intake_migrati
 
 **問題 3：測試分母與本機／CI 差異**
 
-- 第十八輪宣告兩檔的收據 `e2f7fcf2f83eca78` 只留下退出碼 0，沒有保存 JUnit，所以 146 筆只能視為當時的送審紀錄。本輪起每條命令都另存 JUnit，並在 PR 留言列出實跑、略過、失敗與退出碼。
-- 第十八輪本機 inventory 的 15 筆失敗（收據 `b28474347c316ec1`，exit 1、1923.022 秒）保留為失敗。原因是 `tests/ops/test_assisted_listing_intake_migration.py:1667` 對 CLI 子程序設定 45 秒上限，當時 4 核主機負載約 15–19。
+- 第十八輪宣告兩檔的收據 `e2f7fcf2f83eca78` 只記退出碼與輸出尾段，送審時也沒有寫明 JUnit 位置，審查者因此無法核對 146 筆。本輪在當時的暫存目錄找到原檔（SHA-256 開頭 `5a9d5bb432516d47`，產生時間與收據相符）：實跑 146，失敗、錯誤、略過都是 0。這只補證 `67d809b0a3`，新 SHA 另行重跑。本輪起，每條命令的 JUnit 位置、雜湊與計數都列在 PR 留言。
+- 第十八輪本機 inventory 的 15 筆失敗（收據 `b28474347c316ec1`，exit 1、1923.022 秒）保留為失敗。原始 JUnit 實跑 34、失敗 15，15 筆的訊息都是 CLI 子程序逾時。原因是 `tests/ops/test_assisted_listing_intake_migration.py:1667` 對該子程序設定 45 秒上限，當時 4 核主機負載約 15–19。
 - 同一 SHA 的 CI run `52541733466` 已重新下載 `product-db (2)` 的原始 JUnit 核對：Intake migration 實跑 248 筆，其中 inventory 34 筆，失敗、錯誤、略過都是 0，單筆最長 16.0 秒。這證明該 SHA 在 CI 通過，不改變本機失敗的紀錄。
 
 **仍未完成（外部條件）**：目標環境的有效 `TimeZone`、PG16 合格標記現值（門檻 200）、同批來源與資料時點證明、具名獨立標記核准、正式模型放行、首版可執行回退，以及兩租戶正式報告、決策與 governance。#2225（head `1154098b8eb2`）仍 OPEN，合併後三處 v1 斷言須重寫。本輪沒有讀取任何真實計數或目標環境設定，**SiteScore 維持停用**。
