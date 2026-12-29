@@ -1953,9 +1953,12 @@ def _file_sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _git_environment() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if k not in {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"}}
+
+
 def _git(repo: Path, *args: str) -> bytes:
-    env = {k: v for k, v in os.environ.items() if k not in {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"}}
-    return subprocess.run(["git", "-C", str(repo), *args], env=env, stdout=subprocess.PIPE,
+    return subprocess.run(["git", "-C", str(repo), *args], env=_git_environment(), stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL, check=True).stdout
 
 
@@ -1975,10 +1978,16 @@ class MatrixSource:
                 self.objects[os.fsdecode(path)] = oid
         self.signatures: dict[str, tuple] = {}
         dest.mkdir(parents=True)
-        with tempfile.TemporaryFile() as archive:
-            archive.write(_git(repo, "archive", "--format=tar", sha))
-            archive.seek(0)
-            subprocess.run(["tar", "-x", "-C", str(dest)], stdin=archive, check=True)
+        archive = subprocess.Popen(["git", "-C", str(repo), "archive", "--format=tar", sha],
+            env=_git_environment(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        assert archive.stdout is not None
+        try:
+            subprocess.run(["tar", "-x", "-C", str(dest)], stdin=archive.stdout, check=True)
+        finally:
+            archive.stdout.close()
+            status = archive.wait()
+        if status != 0:
+            raise RuntimeError(f"git archive failed for {sha} with exit code {status}")
         for path, content in overlay.items():
             (dest / path).parent.mkdir(parents=True, exist_ok=True)
             (dest / path).write_bytes(content)
