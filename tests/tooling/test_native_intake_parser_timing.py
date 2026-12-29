@@ -5,13 +5,18 @@ controls. Run live controls with INTAKE_TEST_DATABASE_URL on isolated PG16.
 """
 from __future__ import annotations
 
+import argparse
+import ast
 import contextvars
+import hashlib
+import inspect
 import json
 import os
 import subprocess
 import sys
 import threading
 import time
+import xml.etree.ElementTree as ET
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -1396,3 +1401,770 @@ def test_clock_boundary_consistency_across_lock_acquisition(monkeypatch):
     assert op_receipt["end_ms"] == pytest.approx(900.0)
     assert op_receipt["root_remaining_end_ms"] == pytest.approx(-150.0)
     assert op_receipt["end_ms"] + op_receipt["root_remaining_end_ms"] == pytest.approx(750.0)
+
+
+BASELINE_SHA = "b0c385360760ced4fee41853db00d540374107c0"
+CANDIDATE_SHA = "855efe4e384fbf9ce32951b5607ca2074353fb89"
+_ADMISSION_TEST_PREFIX = "tests/integration/test_native_intake_parser_admission_postgresql.py::"
+_REQUESTS_TEST_PREFIX = "tests/integration/test_native_intake_assisted_entry_requests_postgresql.py::"
+_LOCK_WAIT_NODE = _ADMISSION_TEST_PREFIX + "test_admission_lock_wait_uses_the_original_root_and_rolls_back"
+_PURE_RETURN_NODE = (
+    _ADMISSION_TEST_PREFIX + "test_admission_and_replay_do_not_query_sql_for_consecutive_pure_returns"
+)
+MATRIX_NODES = [
+    _ADMISSION_TEST_PREFIX
+    + "test_admission_writes_roll_back_together_when_final_authority_or_audit_is_lost[key_after_enqueue]",
+    _REQUESTS_TEST_PREFIX + "test_closed_human_input_and_exact_replay_intent[changed_replay]",
+    _REQUESTS_TEST_PREFIX
+    + "test_request_and_replay_require_both_current_human_and_current_manual_source[disabled-True]",
+]
+CONTROL_NODES = [
+    _ADMISSION_TEST_PREFIX + "test_parser_budget_sets_both_actual_local_timeouts_and_expiry_preserves_them",
+    _LOCK_WAIT_NODE,
+    _PURE_RETURN_NODE,
+]
+SAMPLING_FAILURE_NODES = [_LOCK_WAIT_NODE, _PURE_RETURN_NODE]
+ROOT_REGRESSION_NODES = [
+    _ADMISSION_TEST_PREFIX + name
+    for name in (
+        "test_admission_original_deadline_expires_after_writes_without_partial_commit[after_enqueue]",
+        "test_admission_original_deadline_expires_after_writes_without_partial_commit[after_final_confirmation]",
+        "test_final_admission_check_retains_the_earlier_source_deadline[new]",
+        "test_final_admission_check_retains_the_earlier_source_deadline[replay]",
+        "test_admission_version_conflict_writes_nothing",
+        "test_admission_writes_roll_back_together_when_final_authority_or_audit_is_lost[audit]",
+    )
+]
+SUMMARY_ORDER = [
+    "tooling",
+    "baseline-0ms",
+    "candidate-0ms",
+    "baseline-2ms",
+    "candidate-2ms",
+    "baseline-4ms",
+    "candidate-4ms",
+    "baseline-4ms-rollback",
+    "candidate-unloaded",
+    "candidate-sampler-off",
+    "candidate-controls",
+    "sampling-failure",
+    "root-regressions",
+]
+
+BASELINE_4MS_ROLLBACK_HARNESS = '''import json
+import pytest
+from modules.listing.application.native_intake_parser_policy import (
+    JOB_TYPE,
+    SIGNING_KEY_ENV,
+    NativeParserConflict,
+)
+from tests.conftest import intake_db as intake_db, intake_pg_server as intake_pg_server
+from tests.integration.test_native_intake_parser_admission_postgresql import (
+    admit,
+    authority as authority,
+    canonical_graph as canonical_graph,
+    identity_case as identity_case,
+    intake_blank_db as intake_blank_db,
+    native_api as native_api,
+    parser_admission_case as parser_admission_case,
+    parser_realm as parser_realm,
+    persisted,
+    source_policy_case as source_policy_case,
+    start_case as start_case,
+)
+
+
+def test_baseline_key_after_enqueue_deadline_expiry_persisted_unchanged(
+    parser_admission_case, monkeypatch, record_property
+):
+    case = parser_admission_case
+    owner = case[0]
+    original = persisted(case)
+    reached = []
+    enqueue = owner.queue.enqueue
+
+    def revoke(*args, **kwargs):
+        value = enqueue(*args, **kwargs)
+        if args and args[0].job_type == JOB_TYPE:
+            reached.append("key_after_enqueue")
+            monkeypatch.delenv(SIGNING_KEY_ENV)
+        return value
+
+    monkeypatch.setattr(owner.queue, "enqueue", revoke)
+    raised = None
+    try:
+        try:
+            admit(case)
+        except Exception as exc:
+            raised = type(exc).__name__
+            record_property("baseline_raised_class", raised)
+            record_property(
+                "baseline_raised_is_deadline",
+                isinstance(exc, NativeParserConflict)
+                and str(exc) == "NATIVE_PARSER_ROOT_DEADLINE_EXPIRED",
+            )
+            raise
+    finally:
+        unchanged = persisted(case) == original
+        record_property("baseline_fault_reached", json.dumps(reached))
+        record_property("baseline_rollback_unchanged", unchanged)
+        assert unchanged, "Baseline persisted state mutated after exception!"
+'''
+
+SCALAR_PROPERTY_ALLOWLIST = {
+    "parser_admission_fault_reached",
+    "parser_admission_fault_rollback_unchanged",
+    "baseline_fault_reached",
+    "baseline_raised_class",
+    "baseline_raised_is_deadline",
+    "baseline_rollback_unchanged",
+}
+JSON_PROPERTY_KEY_ALLOWLIST = {
+    "parser_admission_lock_wait": ("duration_ms", "sqlstate"),
+    "parser_admission_new": ("duration_ms", "sql_count", "deadline_sql_count", "sql_ms"),
+    "parser_admission_replay": ("duration_ms", "sql_count", "deadline_sql_count", "sql_ms"),
+}
+FORBIDDEN_SUMMARY_TOKENS = (
+    "oday_native_parser_",
+    "parser_engineering_database",
+    "parser_normal_close_observations",
+    "parser_normal_close_drain_seconds",
+    '"oid"',
+    '"pid"',
+    "127.0.0.1",
+    "postgresql://",
+    "/" "home" "/",
+    "unobserved_intervals",
+    "secret",
+)
+
+
+def _read_cpu_ticks() -> tuple[int, int]:
+    values = [int(x) for x in Path("/proc/stat").read_text(encoding="utf-8").splitlines()[0].split()[1:9]]
+    return sum(values), values[3] + values[4]
+
+
+def _cpu_busy_percent(before: tuple[int, int], after: tuple[int, int]) -> float:
+    return round(100 * (1 - (after[1] - before[1]) / max(1, after[0] - before[0])), 1)
+
+
+def _cpu_pressure_total() -> int | None:
+    psi = Path("/proc/pressure/cpu")
+    if not psi.is_file():
+        return None
+    return int(psi.read_text(encoding="utf-8").splitlines()[0].rsplit("=", 1)[1])
+
+
+def _file_sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _probe_sha256(root: Path) -> str:
+    return _file_sha256(root / "tests/support/native_intake_parser_timing.py")
+
+
+def _extract_git_archive(repo: Path, sha: str, dest: Path) -> None:
+    dest.mkdir(parents=True, exist_ok=False)
+    archive_proc = subprocess.Popen(
+        ["git", "-C", str(repo), "archive", "--format=tar", sha],
+        stdout=subprocess.PIPE,
+    )
+    assert archive_proc.stdout is not None
+    try:
+        subprocess.run(["tar", "-x", "-C", str(dest)], stdin=archive_proc.stdout, check=True)
+    finally:
+        archive_proc.stdout.close()
+    rc = archive_proc.wait()
+    if rc != 0:
+        raise RuntimeError(f"git archive failed for {sha} with exit code {rc}")
+
+
+def prepare_matrix_archives(repo: Path, archive_root: Path) -> dict[str, str]:
+    """Ensure baseline/candidate archives have the exact repo probe and rollback harness."""
+    archive_root.mkdir(parents=True, exist_ok=True)
+    probe_src = repo / "tests/support/native_intake_parser_timing.py"
+    expected_probe_sha = _file_sha256(probe_src)
+    probe_bytes = probe_src.read_bytes()
+    for variant, sha in (("baseline", BASELINE_SHA), ("candidate", CANDIDATE_SHA)):
+        dest = archive_root / variant
+        if not dest.exists():
+            _extract_git_archive(repo, sha, dest)
+        probe_dst = dest / "tests/support/native_intake_parser_timing.py"
+        probe_dst.parent.mkdir(parents=True, exist_ok=True)
+        probe_dst.write_bytes(probe_bytes)
+        actual_sha = _file_sha256(probe_dst)
+        if actual_sha != expected_probe_sha:
+            raise RuntimeError(f"Probe SHA mismatch for {variant}: {actual_sha} != {expected_probe_sha}")
+    harness_path = archive_root / "test_baseline_4ms_rollback.py"
+    harness_path.write_text(BASELINE_4MS_ROLLBACK_HARNESS, encoding="utf-8")
+    return {
+        "probe_sha256": expected_probe_sha,
+        "rollback_harness_sha256": _file_sha256(harness_path),
+    }
+
+
+def wait_for_quiet_cpu(
+    max_psi: float | None,
+    timeout_seconds: float,
+    streak_needed: int = 2,
+    poll_seconds: float = 5.0,
+) -> float:
+    """Wait until CPU pressure avg10 stays below max_psi for consecutive readings.
+
+    Inspects only host CPU pressure, never test outcomes, and never retries tests.
+    """
+    psi_path = Path("/proc/pressure/cpu")
+    if max_psi is None or not psi_path.is_file():
+        return 0.0
+    started = time.monotonic()
+    deadline = started + timeout_seconds
+    streak = 0
+    while streak < streak_needed:
+        line = psi_path.read_text(encoding="utf-8").splitlines()[0]
+        avg10 = float(line.split("avg10=", 1)[1].split()[0])
+        streak = streak + 1 if avg10 < max_psi else 0
+        if streak >= streak_needed:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(
+                f"Host CPU pressure avg10 stayed >= {max_psi}% (last={avg10}%) for {timeout_seconds}s"
+            )
+        time.sleep(min(poll_seconds, remaining))
+    return round(time.monotonic() - started, 3)
+
+
+def _filter_allowlisted_properties(raw_props: dict) -> dict:
+    clean: dict = {}
+    for key, value in raw_props.items():
+        if key in SCALAR_PROPERTY_ALLOWLIST:
+            clean[key] = value
+        elif key in JSON_PROPERTY_KEY_ALLOWLIST:
+            try:
+                parsed = json.loads(value) if isinstance(value, str) else value
+            except Exception:
+                continue
+            if isinstance(parsed, dict):
+                clean[key] = {k: parsed[k] for k in JSON_PROPERTY_KEY_ALLOWLIST[key] if k in parsed}
+    return clean
+
+
+def _scan_forbidden_tokens(output_dir: Path) -> list[dict[str, str]]:
+    hits: list[dict[str, str]] = []
+    targets = [output_dir / "deidentified-summary.json", *sorted(output_dir.glob("*.jsonl"))]
+    for path in targets:
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8")
+        for token in FORBIDDEN_SUMMARY_TOKENS:
+            if token in text:
+                hits.append({"file": path.name, "token": token})
+    return hits
+
+
+def summarize_matrix_run(output_dir: Path) -> dict:
+    """Create strictly allowlisted deidentified-summary.json and audit forbidden tokens."""
+    meta = json.loads((output_dir / "run-meta.json").read_text(encoding="utf-8"))
+    runs = []
+    budget_violations = 0
+    boundary_violations = 0
+    sampler_stop_failures = 0
+
+    for label in SUMMARY_ORDER:
+        exit_json = output_dir / f"{label}-exit.json"
+        if not exit_json.exists():
+            continue
+        raw = json.loads(exit_json.read_text(encoding="utf-8"))
+        rec = {
+            "label": raw["label"],
+            "source": raw["source"],
+            "probe_sha256": raw["probe_sha256"],
+            "tooling_test_sha256": raw.get("tooling_test_sha256"),
+            "delay_ms": raw["delay_ms"],
+            "sampler": raw["sampler"],
+            "exit_code": raw["exit_code"],
+            "elapsed_seconds": raw["elapsed_seconds"],
+            "waited_for_quiet_seconds": raw.get("waited_for_quiet_seconds", 0.0),
+            "host_cpu_busy_percent": raw["host_cpu_busy_percent"],
+            "cpu_pressure_some_percent": raw["cpu_pressure_some_percent"],
+            "load_before": [round(x, 2) for x in raw["load_before"]],
+            "load_after": [round(x, 2) for x in raw["load_after"]],
+            "counts": raw.get("counts"),
+            "cases": [
+                {
+                    "name": c["name"],
+                    "outcome": c["outcome"],
+                    "properties": _filter_allowlisted_properties(c.get("properties") or {}),
+                }
+                for c in raw.get("cases", [])
+            ],
+            "operations": [],
+            "session": None,
+            "receipt_sha256": None,
+            "sampler_attempts": 0,
+            "sampler_stopped": [],
+            "sampler_errors": [],
+        }
+
+        receipt_path = output_dir / f"{label}.jsonl"
+        if receipt_path.exists():
+            rows = [json.loads(line) for line in receipt_path.read_text(encoding="utf-8").splitlines()]
+            rec["receipt_sha256"] = _file_sha256(receipt_path)
+            rec["session"] = next((r for r in reversed(rows) if r.get("type") == "session"), None)
+            rec["sampler_attempts"] = sum(r["sampler"]["attempts"] for r in rows if r["type"] == "test")
+            rec["sampler_stopped"] = [r["sampler"]["stopped"] for r in rows if r["type"] == "test"]
+            sampler_stop_failures += sum(not s for s in rec["sampler_stopped"])
+            rec["sampler_errors"] = [e for r in rows if r["type"] == "test" for e in r["sampler"]["errors"]]
+            node_refs = raw.get("node_refs", {})
+            for r in rows:
+                if r["type"] != "test":
+                    continue
+                node = node_refs.get(r["node_ref"], r["node_ref"]).split("::")[-1]
+                for op in r["operations"]:
+                    if op["phase"] != "call":
+                        continue
+                    waits: dict[str, int] = {}
+                    for q in op["queries"]:
+                        st = q["wait"]["status"]
+                        waits[st] = waits.get(st, 0) + 1
+                    budgets = []
+                    for b in op.get("budgets") or []:
+                        ext = b["monotonic_deadline_ms"] - b["initial_monotonic_deadline_ms"]
+                        bounds = [
+                            b["initial_monotonic_deadline_ms"] - b["init_end_ms"],
+                            b["initial_monotonic_deadline_ms"] - b["init_start_ms"],
+                        ]
+                        if abs(ext) > 0.001 or bounds[1] < 749.999 or bounds[0] > 750.001:
+                            budget_violations += 1
+                        budgets.append({
+                            "class": b["class"],
+                            "init_start_ms": round(b["init_start_ms"], 3),
+                            "init_end_ms": round(b["init_end_ms"], 3),
+                            "initial_monotonic_deadline_ms": round(b["initial_monotonic_deadline_ms"], 3),
+                            "monotonic_deadline_ms": round(b["monotonic_deadline_ms"], 3),
+                            "sql_deadline_shortened_ms": (
+                                round(b["sql_deadline_shortened_ms"], 3)
+                                if b["sql_deadline_shortened_ms"] is not None
+                                else None
+                            ),
+                            "root_ms_bounds": [round(bounds[0], 3), round(bounds[1], 3)],
+                            "extended_ms": round(ext, 3),
+                        })
+                    if (
+                        op.get("budgets")
+                        and op.get("end_ms") is not None
+                        and op.get("root_remaining_end_ms") is not None
+                    ):
+                        md = op["budgets"][0]["monotonic_deadline_ms"]
+                        if abs((op["end_ms"] + op["root_remaining_end_ms"]) - md) > 0.01:
+                            boundary_violations += 1
+                    stages = []
+                    for t in op["stages"]:
+                        if (
+                            op.get("budgets")
+                            and t.get("end_ms") is not None
+                            and t.get("root_remaining_end_ms") is not None
+                        ):
+                            md = op["budgets"][0]["monotonic_deadline_ms"]
+                            if abs((t["end_ms"] + t["root_remaining_end_ms"]) - md) > 0.01:
+                                boundary_violations += 1
+                        stages.append({
+                            "id": t["id"],
+                            "parent": t["parent"],
+                            "name": t["name"],
+                            "sql_count": t["sql_count"],
+                            "incomplete_sql_count": t["incomplete_sql_count"],
+                            "deadline_sql_count": t["deadline_sql_count"],
+                            "injected_ms": round(t["injected_ms"], 2),
+                            "execute_ms": round(t["execute_ms"], 2),
+                            "observer_ms": round(t["observer_ms"], 2),
+                            "total_ms": (
+                                round(t["end_ms"] - t["start_ms"], 2) if t["end_ms"] is not None else None
+                            ),
+                            "root_remaining_end_ms": (
+                                round(t["root_remaining_end_ms"], 2)
+                                if t.get("root_remaining_end_ms") is not None
+                                else None
+                            ),
+                            "error": t["error"],
+                        })
+                    longest = max(
+                        (
+                            {
+                                "execute_ms": round(q["execute_ms"], 2),
+                                "wait": q["wait"]["status"],
+                                "lock_wait_ms": None,
+                                "error": q["error"],
+                            }
+                            for q in op["queries"]
+                            if q["execute_ms"] is not None
+                        ),
+                        key=lambda x: x["execute_ms"],
+                        default=None,
+                    )
+                    rec["operations"].append({
+                        "node": node,
+                        "kind": op["kind"],
+                        "sql_count": op["sql_count"],
+                        "incomplete_sql_count": op["incomplete_sql_count"],
+                        "deadline_sql_count": op["deadline_sql_count"],
+                        "injected_ms": round(op["injected_ms"], 2),
+                        "execute_ms": round(op["execute_ms"], 2),
+                        "observer_ms": round(op["observer_ms"], 2),
+                        "total_ms": (
+                            round(op["end_ms"] - op["start_ms"], 2) if op["end_ms"] is not None else None
+                        ),
+                        "root_remaining_end_ms": (
+                            round(op["root_remaining_end_ms"], 2)
+                            if op.get("root_remaining_end_ms") is not None
+                            else None
+                        ),
+                        "parser_enqueue_attempted": op["parser_enqueue_attempted"],
+                        "parser_enqueue_completed": op["parser_enqueue_completed"],
+                        "error": op["error"],
+                        "wait_counts": waits,
+                        "query_errors": [q["error"] for q in op["queries"] if q["error"]],
+                        "longest_execute": longest,
+                        "budgets": budgets,
+                        "stages": stages,
+                    })
+        runs.append(rec)
+
+    summary = {
+        **meta,
+        "audit": {
+            "budget_violations": budget_violations,
+            "boundary_violations": boundary_violations,
+            "sampler_stop_failures": sampler_stop_failures,
+            "forbidden_hits": [],
+        },
+        "runs": runs,
+    }
+    dest = output_dir / "deidentified-summary.json"
+    if dest.exists():
+        raise SystemExit(f"Refusing to overwrite existing summary: {dest}")
+    with dest.open("x", encoding="utf-8") as fh:
+        fh.write(json.dumps(summary, indent=2))
+    forbidden_hits = _scan_forbidden_tokens(output_dir)
+    if forbidden_hits:
+        summary["audit"]["forbidden_hits"] = forbidden_hits
+        dest.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    return summary
+
+
+def run_matrix_cli(argv: list[str] | None = None) -> int:
+    """Portable serial PG16 matrix runner backed by the checked-in rollback harness."""
+    parser = argparse.ArgumentParser(
+        description="Run the serial PG16 native parser admission timing matrix into a brand-new directory."
+    )
+    parser.add_argument("--output-dir", required=True, help="Brand-new directory (must not exist)")
+    parser.add_argument("--dsn", help="Isolated PG16 DSN (required unless --summarize-only)")
+    parser.add_argument("--repo", default=str(ROOT), help="Worktree root at exact submission HEAD")
+    parser.add_argument("--archive-root", help="Directory for baseline/candidate archives and rollback harness")
+    parser.add_argument("--python", default=sys.executable, help="Python interpreter (default: sys.executable)")
+    parser.add_argument("--max-cpu-psi", type=float, default=None, help="Optional CPU pressure avg10 quiet gate")
+    parser.add_argument("--wait-quiet-seconds", type=float, default=1800.0, help="Max wait for quiet CPU gate")
+    parser.add_argument("--summarize-only", action="store_true", help="Only summarize an existing output dir")
+    parser.add_argument("labels", nargs="*", help="Optional subset of matrix labels to execute")
+    args = parser.parse_args(argv)
+
+    out = Path(args.output_dir)
+    if args.summarize_only:
+        summary = summarize_matrix_run(out)
+        print("summary_sha256:", _file_sha256(out / "deidentified-summary.json"), flush=True)
+        print("audit:", json.dumps(summary["audit"]), flush=True)
+        return 0 if not summary["audit"]["forbidden_hits"] else 1
+
+    if out.exists():
+        raise SystemExit(f"Refusing to reuse existing output directory: {out}")
+    if not args.dsn:
+        raise SystemExit("--dsn is required unless --summarize-only is set")
+    if not args.archive_root:
+        raise SystemExit("--archive-root is required unless --summarize-only is set")
+
+    out.mkdir(parents=True, exist_ok=False)
+    repo = Path(args.repo).resolve()
+    archive_root = Path(args.archive_root).resolve()
+    py = args.python
+
+    head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    tooling_test_sha = _file_sha256(repo / "tests/tooling/test_native_intake_parser_timing.py")
+    prepared = prepare_matrix_archives(repo, archive_root)
+    expected_probe_sha = prepared["probe_sha256"]
+
+    ver_out = subprocess.check_output(
+        [
+            py,
+            "-c",
+            (
+                "import psycopg, sys; "
+                "c = psycopg.connect(sys.argv[1], connect_timeout=5); "
+                "print(c.execute('SHOW server_version_num').fetchone()[0]); "
+                "c.close()"
+            ),
+            args.dsn,
+        ],
+        text=True,
+    ).strip()
+    pg_version_num = int(ver_out)
+    if not (160000 <= pg_version_num < 170000):
+        raise SystemExit(f"Expected isolated PostgreSQL 16, got server_version_num={pg_version_num}")
+
+    meta = {
+        "head": head,
+        "baseline_sha": BASELINE_SHA,
+        "candidate_sha": CANDIDATE_SHA,
+        "probe_sha256": expected_probe_sha,
+        "tooling_test_sha256": tooling_test_sha,
+        "rollback_harness_sha256": prepared["rollback_harness_sha256"],
+        "pg_server_version_num": pg_version_num,
+    }
+    with (out / "run-meta.json").open("x", encoding="utf-8") as fh:
+        fh.write(json.dumps(meta, indent=2))
+    print(f"Verified meta: {json.dumps(meta)}", flush=True)
+
+    variants = {"baseline": BASELINE_SHA, "candidate": CANDIDATE_SHA}
+
+    def execute_group(label, variant, nodes, delay=0, plugin=True, sampler="live", extra_args=()):
+        cwd = archive_root / variant if variant else repo
+        xml = out / f"{label}.xml"
+        jsonl = out / f"{label}.jsonl"
+        log_path = out / f"{label}.log"
+        exit_json = out / f"{label}-exit.json"
+        for artifact in (xml, jsonl, log_path, exit_json):
+            if artifact.exists():
+                raise RuntimeError(f"Refusing to overwrite existing output artifact: {artifact}")
+        waited = wait_for_quiet_cpu(args.max_cpu_psi, args.wait_quiet_seconds)
+        cmd = [py, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-o", "junit_family=legacy", f"--junitxml={xml}"]
+        if extra_args:
+            cmd.extend(extra_args)
+        if plugin:
+            cmd += [
+                "-p",
+                "tests.support.native_intake_parser_timing",
+                f"--parser-timing-output={jsonl}",
+                f"--parser-timing-delay-ms={delay}",
+                f"--parser-timing-sampler={sampler}",
+            ]
+        cmd += nodes
+        env = {
+            **os.environ,
+            "INTAKE_TEST_DATABASE_URL": args.dsn,
+            "PYTHONPATH": str(cwd),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        cpu0, psi0 = _read_cpu_ticks(), _cpu_pressure_total()
+        load, start = os.getloadavg(), time.monotonic()
+        with log_path.open("x", encoding="utf-8") as log:
+            try:
+                rc = subprocess.run(cmd, cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=1500).returncode
+            except subprocess.TimeoutExpired:
+                rc = None
+        elapsed = max(0.001, time.monotonic() - start)
+        psi1 = _cpu_pressure_total()
+        psi_pct = round((psi1 - psi0) / 1e4 / elapsed, 1) if psi0 is not None and psi1 is not None else None
+        rec = {
+            "label": label,
+            "head": head,
+            "probe_sha256": _probe_sha256(cwd),
+            "tooling_test_sha256": tooling_test_sha if variant is None else None,
+            "niceness": os.nice(0),
+            "source": variants.get(variant, head),
+            "delay_ms": delay,
+            "sampler": sampler if plugin else "not_loaded",
+            "command": cmd,
+            "exit_code": rc,
+            "elapsed_seconds": round(elapsed, 3),
+            "waited_for_quiet_seconds": waited,
+            "host_cpu_busy_percent": _cpu_busy_percent(cpu0, _read_cpu_ticks()),
+            "cpu_pressure_some_percent": psi_pct,
+            "load_before": load,
+            "load_after": os.getloadavg(),
+            "node_refs": {hashlib.sha256(n.encode()).hexdigest(): n for n in nodes},
+        }
+        if xml.exists():
+            tree = ET.parse(xml)
+            cases = []
+            for c in tree.iter("testcase"):
+                outcome = next(
+                    (
+                        o
+                        for t, o in (("error", "setup_error"), ("failure", "failure"), ("skipped", "skipped"))
+                        if c.find(t) is not None
+                    ),
+                    "passed",
+                )
+                props = {p.attrib["name"]: p.attrib.get("value") for p in c.findall("./properties/property")}
+                cases.append({"name": c.attrib["name"], "outcome": outcome, "properties": props})
+            rec["cases"] = cases
+            rec["counts"] = {
+                k: sum(c["outcome"] == k for c in cases)
+                for k in ("passed", "failure", "setup_error", "skipped")
+            }
+        with exit_json.open("x", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, indent=2))
+        print(
+            f"{label}: exit={rc} pressure={psi_pct}% waited={waited}s "
+            f"counts={rec.get('counts')} elapsed={elapsed:.1f}s load={load[0]:.1f} "
+            f"hostcpu={rec['host_cpu_busy_percent']}%",
+            flush=True,
+        )
+
+    jobs = (
+        [("tooling", None, ["tests/tooling/test_native_intake_parser_timing.py"], {"plugin": False})]
+        + [(f"{v}-{d}ms", v, MATRIX_NODES, {"delay": d}) for d in (0, 2, 4) for v in ("baseline", "candidate")]
+        + [
+            (
+                "baseline-4ms-rollback",
+                "baseline",
+                [str(archive_root / "test_baseline_4ms_rollback.py")],
+                {
+                    "delay": 4,
+                    "extra_args": [
+                        "-c",
+                        str(archive_root / "baseline/pyproject.toml"),
+                        f"--rootdir={archive_root}",
+                    ],
+                },
+            ),
+            ("candidate-unloaded", "candidate", MATRIX_NODES, {"plugin": False}),
+            ("candidate-sampler-off", "candidate", MATRIX_NODES, {"sampler": "off"}),
+            ("candidate-controls", "candidate", CONTROL_NODES, {}),
+            ("sampling-failure", "candidate", SAMPLING_FAILURE_NODES, {"sampler": "fail"}),
+            ("root-regressions", "candidate", ROOT_REGRESSION_NODES, {}),
+        ]
+    )
+    only = set(args.labels)
+    for label, variant, nodes, kwargs in jobs:
+        if not only or label in only:
+            execute_group(label, variant, nodes, **kwargs)
+
+    summary = summarize_matrix_run(out)
+    print("summary_sha256:", _file_sha256(out / "deidentified-summary.json"), flush=True)
+    print("audit:", json.dumps(summary["audit"]), flush=True)
+    print("MATRIX_DONE", flush=True)
+    return 0
+
+
+def test_matrix_runner_has_no_hardcoded_host_paths_and_valid_rollback_harness():
+    assert BASELINE_SHA == "b0c385360760ced4fee41853db00d540374107c0"
+    assert CANDIDATE_SHA == "855efe4e384fbf9ce32951b5607ca2074353fb89"
+    ast.parse(BASELINE_4MS_ROLLBACK_HARNESS)
+    assert "NATIVE_PARSER_ROOT_DEADLINE_EXPIRED" in BASELINE_4MS_ROLLBACK_HARNESS
+    assert "persisted(case) == original" in BASELINE_4MS_ROLLBACK_HARNESS
+    forbidden_host_markers = ("/" "home" "/", "/.venv/")
+    for source in (
+        BASELINE_4MS_ROLLBACK_HARNESS,
+        inspect.getsource(prepare_matrix_archives),
+        inspect.getsource(run_matrix_cli),
+    ):
+        for marker in forbidden_host_markers:
+            assert marker not in source
+
+
+def test_matrix_runner_refuses_existing_output_directory(tmp_path):
+    marker = tmp_path / "existing.txt"
+    marker.write_text("keep", encoding="utf-8")
+    with pytest.raises(SystemExit, match="Refusing to reuse existing output directory"):
+        run_matrix_cli([
+            "--output-dir",
+            str(tmp_path),
+            "--dsn",
+            "postgresql://postgres@127.0.0.1:5432/postgres",
+            "--archive-root",
+            str(tmp_path / "archives"),
+        ])
+    assert marker.read_text(encoding="utf-8") == "keep"
+
+
+def test_matrix_summary_enforces_allowlist_and_forbidden_token_audit(tmp_path):
+    node = MATRIX_NODES[0]
+    node_ref = hashlib.sha256(node.encode()).hexdigest()
+    meta = {
+        "head": "deadbeef",
+        "baseline_sha": BASELINE_SHA,
+        "candidate_sha": CANDIDATE_SHA,
+        "probe_sha256": "a" * 64,
+        "tooling_test_sha256": "b" * 64,
+        "rollback_harness_sha256": "c" * 64,
+        "pg_server_version_num": 160009,
+    }
+    (tmp_path / "run-meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    exit_record = {
+        "label": "candidate-controls",
+        "source": CANDIDATE_SHA,
+        "probe_sha256": "a" * 64,
+        "tooling_test_sha256": None,
+        "delay_ms": 0,
+        "sampler": "live",
+        "exit_code": 1,
+        "elapsed_seconds": 12.3,
+        "waited_for_quiet_seconds": 5.0,
+        "host_cpu_busy_percent": 50.0,
+        "cpu_pressure_some_percent": 20.0,
+        "load_before": [1.0, 1.0, 1.0],
+        "load_after": [1.0, 1.0, 1.0],
+        "node_refs": {node_ref: node},
+        "counts": {"passed": 0, "failure": 1, "setup_error": 0, "skipped": 0},
+        "cases": [
+            {
+                "name": "test_case",
+                "outcome": "failure",
+                "properties": {
+                    "parser_engineering_database": '{"name": "oday_native_parser_p_123", "oid": 99}',
+                    "parser_normal_close_observations": '[{"sessions": [{"pid": 42}]}]',
+                    "parser_normal_close_drain_seconds": "0.123",
+                    "baseline_fault_reached": "[]",
+                    "baseline_raised_is_deadline": "True",
+                    "baseline_rollback_unchanged": "True",
+                    "parser_admission_lock_wait": json.dumps({
+                        "duration_ms": 744.5,
+                        "sqlstate": "57014",
+                        "dsn": "postgresql://postgres@127.0.0.1:5432/postgres",
+                        "pid": 42,
+                    }),
+                },
+            }
+        ],
+    }
+    (tmp_path / "candidate-controls-exit.json").write_text(json.dumps(exit_record), encoding="utf-8")
+    jsonl_path = tmp_path / "candidate-controls.jsonl"
+    jsonl_path.write_text(
+        json.dumps({"type": "test", "node_ref": node_ref, "operations": [], "sampler": {"attempts": 1, "stopped": True, "errors": []}}) + "\n"
+        + json.dumps({"type": "session", "exitstatus": 1, "phase_counts": {"call:failed": 1}}) + "\n",
+        encoding="utf-8",
+    )
+    summary = summarize_matrix_run(tmp_path)
+    assert summary["audit"] == {
+        "budget_violations": 0,
+        "boundary_violations": 0,
+        "sampler_stop_failures": 0,
+        "forbidden_hits": [],
+    }
+    run_entry = summary["runs"][0]
+    assert run_entry["exit_code"] == 1
+    props = run_entry["cases"][0]["properties"]
+    assert props == {
+        "baseline_fault_reached": "[]",
+        "baseline_raised_is_deadline": "True",
+        "baseline_rollback_unchanged": "True",
+        "parser_admission_lock_wait": {"duration_ms": 744.5, "sqlstate": "57014"},
+    }
+
+    # Verify forbidden-token scan flags tainted jsonl receipts.
+    tainted = tmp_path / "tainted"
+    tainted.mkdir()
+    (tainted / "run-meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    (tainted / "candidate-controls-exit.json").write_text(json.dumps(exit_record), encoding="utf-8")
+    (tainted / "candidate-controls.jsonl").write_text(
+        json.dumps({"type": "test", "node_ref": node_ref, "operations": [], "sampler": {"attempts": 0, "stopped": True, "errors": []}, "leak": "secret"}) + "\n",
+        encoding="utf-8",
+    )
+    tainted_summary = summarize_matrix_run(tainted)
+    assert tainted_summary["audit"]["forbidden_hits"] == [
+        {"file": "candidate-controls.jsonl", "token": "secret"}
+    ]
+
+
+if __name__ == "__main__":
+    raise SystemExit(run_matrix_cli())
