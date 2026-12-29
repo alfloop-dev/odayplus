@@ -162,6 +162,7 @@ def task_reality_findings(
     merge_group_recovery: bool | str = False,
     board_obligation_reason: Any = _UNSET,
     waiting_for_is_historical: bool = False,
+    unpublished_initial_execution: bool = False,
 ) -> list[dict[str, Any]]:
     """Describe every way ``task`` disagrees with what it names.
 
@@ -182,6 +183,9 @@ def task_reality_findings(
     board probes keep warning removal fail-closed. ``waiting_for_is_historical``
     is positive proof from ai_status.waiting_for_is_historical_resolved_pointer;
     worker waits not covered by the obligation verdict still need this proof.
+    ``unpublished_initial_execution`` is positive proof that the task's first
+    dispatched run still holds its lease on exactly this branch and has never
+    pushed it; anything but ``True`` is no proof.
 
     Every finding carries ``repairable``. A repairable finding states the single
     value reality allows; the rest carry only a description.
@@ -201,12 +205,26 @@ def task_reality_findings(
 
     # Assignment creates the durable task before the per-task branch is
     # published.  That is an expected pre-materialization state only for a
-    # plain todo record.  Once the task has advanced, or any PR/delivery fact
-    # exists, a missing branch remains an integrity failure.
+    # plain todo record, and for the started one whose first execution is
+    # proven to be still working towards its first push.  Once the task has
+    # advanced further, or any PR/delivery fact or open obligation exists, a
+    # missing branch remains an integrity failure.
     pre_materialization = (
-        status == "todo"
-        and pull_request_record is None
+        pull_request_record is None
         and not task_has_delivery_evidence(task)
+        and (
+            status == "todo"
+            or (
+                status == "in_progress"
+                and unpublished_initial_execution is True
+                and pull_request_confirmed_absent
+                and not task_has_unresolved_blocker_or_wait(
+                    task,
+                    board_obligation_reason=board_obligation_reason,
+                    waiting_for_is_historical=waiting_for_is_historical,
+                )
+            )
+        )
     )
     if branch and branch_exists is False and not pre_materialization:
         # A branch that no longer resolves cannot be leased, and every dispatch
@@ -397,8 +415,8 @@ def reconcile_tasks(
 
     ``probe`` supplies the reality for one task as a mapping with
     ``pull_request``, ``branch_exists`` and optionally ``head_has_review_gate``,
-    ``merge_group_recovery``, ``board_obligation_reason`` and
-    ``waiting_for_is_historical``. Only an explicit clear board verdict permits
+    ``merge_group_recovery``, ``board_obligation_reason``,
+    ``waiting_for_is_historical`` and ``unpublished_initial_execution``. Only an explicit clear board verdict permits
     removal of an obsolete warning; independent findings do not need it.
     Injecting it keeps this module free of network calls and testable against
     the exact drifts observed in production.
@@ -428,6 +446,7 @@ def reconcile_tasks(
             merge_group_recovery=reality.get("merge_group_recovery") or False,
             board_obligation_reason=reality.get("board_obligation_reason", _UNSET),
             waiting_for_is_historical=reality.get("waiting_for_is_historical", False),
+            unpublished_initial_execution=reality.get("unpublished_initial_execution", False),
         )
         if not findings:
             continue

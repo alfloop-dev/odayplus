@@ -366,6 +366,56 @@ class BranchDriftTests(unittest.TestCase):
         self.assertEqual(task, {k: v for k, v in before.items() if k != "next"})
         self.assertEqual(task_reality.reconcile_tasks([task], probe=probe), [])
 
+    def test_only_a_proven_unpublished_first_execution_keeps_its_progress(self) -> None:
+        proven = {"branch_exists": False, "pull_request": None, "unpublished_initial_execution": True}
+        progress = {"status": "in_progress", "next": "Worker progress"}
+
+        task = _todo_task(**progress)
+        for _ in range(2):
+            self.assertEqual(
+                task_reality.reconcile_tasks([task], probe=lambda t: {**_board_verdict(t), **proven}), []
+            )
+        self.assertEqual(task, _todo_task(**progress))
+
+        cases = [
+            ("no proof", {}, {"unpublished_initial_execution": False}),
+            ("proof is None", {}, {"unpublished_initial_execution": None}),
+            ("truthy string is no proof", {}, {"unpublished_initial_execution": "unpublished"}),
+            ("truthy number is no proof", {}, {"unpublished_initial_execution": 1}),
+            ("PR lookup malformed", {}, {"pull_request": False}),
+            ("PR closed", {}, {"pull_request": _pr(state="CLOSED")}),
+            ("blocked", {"status": "blocked"}, {}),
+            ("in review", {"status": "review"}, {}),
+            ("approved", {"status": "review_approved"}, {}),
+            ("open board blocker", {}, {"board_obligation_reason": "open blocker waiting for decision"}),
+            ("waiting for Human/Ops", {"waiting_for": "Human/Ops"}, {}),
+            ("task blocker field", {"blocker": "Awaiting credentials"}, {}),
+            ("dispatch hold", {"dispatch_hold_reason": "Awaiting human admission"}, {}),
+            *(
+                (f"delivery evidence {field}", {field: value}, {})
+                for field, value in _delivery_evidence_samples().items()
+            ),
+        ]
+        for name, overrides, reality in cases:
+            with self.subTest(case=name):
+                candidate = _todo_task(**{**progress, **overrides})
+                results = task_reality.reconcile_tasks(
+                    [candidate], probe=lambda t, reality=reality: {**_board_verdict(t), **proven, **reality}
+                )
+                self.assertIn("branch_missing", [f["kind"] for f in results[0]["findings"]])
+                self.assertIn("does not exist on the remote", results[0]["summary"])
+
+        # Omitted facts are unknown, not proof.
+        for missing_key in ("pull_request", "unpublished_initial_execution", "board_obligation_reason"):
+            with self.subTest(missing=missing_key):
+                def probe(t, missing_key=missing_key):
+                    reality = {**_board_verdict(t), **proven}
+                    reality.pop(missing_key)
+                    return reality
+
+                results = task_reality.reconcile_tasks([_todo_task(**progress)], probe=probe)
+                self.assertEqual([f["kind"] for f in results[0]["findings"]], ["branch_missing"])
+
     def test_warning_repair_requires_known_remote_and_single_former_cause(self) -> None:
         task = _todo_task(status="in_progress")
         missing = task_reality.task_reality_findings(
