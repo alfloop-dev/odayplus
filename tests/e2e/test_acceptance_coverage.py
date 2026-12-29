@@ -30,6 +30,7 @@ from delivery_toolchain.e2e.product_e2e_receipt import (
     git_value,
     parse_playwright_payload,
     parse_pytest_payload,
+    read_json,
     seal_normalized,
     sha256_bytes,
     source_identity,
@@ -2322,7 +2323,7 @@ _MISMATCH = "attempt 0 error does not match the first entry of errors"
                     {"message": f"Error: boom\n\n> 5 |\n{_STACK_FRAME}"},
                     {"message": "later"},
                 ],
-                "errorLocation": {"file": "example.spec.ts", "line": 5, "column": 47},
+                "errorLocation": _LOC,
             },
             None,
         ),
@@ -2540,6 +2541,15 @@ def test_playwright_results_field_must_be_a_present_list(
         # Named projects matching --project chromium and declared config.projects ids.
         ({"projectName": "chromium"}, None, []),
         ({"projectName": "chromium", "projectId": "chromium"}, None, []),
+        ({"projectName": "chromium"}, [{"name": "chromium"}], []),
+        (
+            {"projectName": "chromium"},
+            [{"name": "chromium", "id": "chromium"}],
+            [
+                "test projectId is missing for project 'chromium' with declared "
+                "config.projects ids ['chromium']"
+            ],
+        ),
         (
             {"projectName": "chromium", "projectId": "chromium"},
             [{"name": "chromium", "id": "chromium"}, {"name": "firefox", "id": "firefox"}],
@@ -2828,15 +2838,31 @@ def test_checked_in_raw_playwright_artifact_remains_valid() -> None:
     assert validate_raw_artifact(artifact, "playwright", require_success=True) == []
 
 
-@pytest.mark.parametrize("bad_exit_code", ["not-an-exit", "", "1.5", "1_0"])
+@pytest.mark.parametrize(
+    "bad_exit_code",
+    [
+        "not-an-exit",
+        "",
+        "1.5",
+        "1_0",
+        "-1e400",
+        "--not-an-exit",
+        "-abc",
+        "-",
+        "--help",
+        "-h",
+    ],
+)
 def test_record_playwright_results_cli_removes_stale_output_on_invalid_exit_code(
     tmp_path: Path, bad_exit_code: str
 ) -> None:
     script = ROOT / "delivery_toolchain/e2e/record_playwright_results.py"
     payload_path = tmp_path / "payload.json"
     output_path = tmp_path / "raw_playwright_results.json"
+    sibling_path = tmp_path / "unrelated.json"
+    sibling_path.write_text('{"keep": true}\n', encoding="utf-8")
 
-    payload_path.write_text(json.dumps(_single_playwright_payload()), encoding="utf-8")
+    payload_path.write_text(_checked_in_playwright_report(), encoding="utf-8")
     first = subprocess.run(
         [sys.executable, str(script), *_recorder_argv(payload_path, output_path, exit_code=0)],
         cwd=ROOT,
@@ -2858,7 +2884,130 @@ def test_record_playwright_results_cli_removes_stale_output_on_invalid_exit_code
     )
     assert second.returncode != 0
     assert not output_path.exists()
+    assert sibling_path.read_text(encoding="utf-8") == '{"keep": true}\n'
     assert "invalid --exit-code" in second.stderr
+
+
+def test_record_playwright_results_cli_exit_code_option_name_and_path_safety(
+    tmp_path: Path,
+) -> None:
+    script = ROOT / "delivery_toolchain/e2e/record_playwright_results.py"
+    payload_path = tmp_path / "payload.json"
+    output_a = tmp_path / "out_a.json"
+    output_b = tmp_path / "out_b.json"
+    payload_path.write_text(_checked_in_playwright_report(), encoding="utf-8")
+
+    def seed(path: Path) -> bytes:
+        res = subprocess.run(
+            [sys.executable, str(script), *_recorder_argv(payload_path, path, exit_code=0)],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0
+        return path.read_bytes()
+
+    # --exit-code --project followed by real --project chromium removes stale output
+    seed(output_a)
+    argv = _recorder_argv(payload_path, output_a, exit_code=0)
+    argv[argv.index("--exit-code") + 1] = "--project"
+    argv.extend(["--project", "chromium"])
+    r_proj = subprocess.run(
+        [sys.executable, str(script), *argv],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_proj.returncode == 2
+    assert not output_a.exists()
+
+    # Trailing --exit-code with no value removes stale output
+    seed(output_a)
+    argv_tail = _recorder_argv(payload_path, output_a, exit_code=0)
+    idx = argv_tail.index("--exit-code")
+    argv_tail = argv_tail[:idx] + argv_tail[idx + 2 :] + ["--exit-code"]
+    r_tail = subprocess.run(
+        [sys.executable, str(script), *argv_tail],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_tail.returncode == 2
+    assert not output_a.exists()
+
+    # --output <green> --exit-code --output (corrupt value at end) removes stale output
+    seed(output_a)
+    argv_out_val = _recorder_argv(payload_path, output_a, exit_code=0)
+    idx = argv_out_val.index("--exit-code")
+    argv_out_val = argv_out_val[:idx] + argv_out_val[idx + 2 :] + ["--exit-code", "--output"]
+    r_out_val = subprocess.run(
+        [sys.executable, str(script), *argv_out_val],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_out_val.returncode == 2
+    assert not output_a.exists()
+
+    # --output <green> --help exits 0 and preserves <green>
+    bytes_a = seed(output_a)
+    r_help = subprocess.run(
+        [sys.executable, str(script), "--output", str(output_a), "--help"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_help.returncode == 0
+    assert output_a.read_bytes() == bytes_a
+
+    # --unknown-flag without --output exits 2 and touches nothing
+    r_unknown = subprocess.run(
+        [sys.executable, str(script), "--unknown-flag"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_unknown.returncode == 2
+    assert output_a.read_bytes() == bytes_a
+
+    # Conflicting --output paths with parse failure delete neither
+    bytes_b = seed(output_b)
+    r_conflict = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--output",
+            str(output_a),
+            "--output",
+            str(output_b),
+            "--unknown-flag",
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_conflict.returncode == 2
+    assert output_a.read_bytes() == bytes_a
+    assert output_b.read_bytes() == bytes_b
+
+    # --command --output --unknown-flag does not treat --unknown-flag as output or delete anything
+    r_cmd = subprocess.run(
+        [sys.executable, str(script), "--command", "--output", "--unknown-flag"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_cmd.returncode == 2
+    assert output_a.read_bytes() == bytes_a
+    assert output_b.read_bytes() == bytes_b
 
 
 def _valid_native_verification(
@@ -2964,6 +3113,8 @@ def test_record_playwright_results_seals_same_run_native_verification(tmp_path: 
         "extra-field",
         "disallowed-row-key",
         "browser-returncode-mismatch",
+        "wrong-profile",
+        "wrong-web-mode",
     ],
 )
 def test_record_playwright_results_refuses_bad_native_verification_over_green(
@@ -3085,6 +3236,12 @@ def test_record_playwright_results_refuses_bad_native_verification_over_green(
     elif case == "browser-returncode-mismatch":
         valid["browser_returncode"] = 1
         native_path.write_text(json.dumps(valid), encoding="utf-8")
+    elif case == "wrong-profile":
+        valid["profile"] = "SOURCE_ONLY"
+        native_path.write_text(json.dumps(valid), encoding="utf-8")
+    elif case == "wrong-web-mode":
+        valid["web_mode"] = "development"
+        native_path.write_text(json.dumps(valid), encoding="utf-8")
 
     second = subprocess.run(
         [sys.executable, str(script), *argv],
@@ -3124,3 +3281,313 @@ def test_record_playwright_results_refuses_bad_native_verification_over_green(
         assert native["worker_errors"] == []
         assert native["native_exit_code"] is None
         assert "foreign" not in native["failure"]
+
+
+@pytest.mark.parametrize(
+    "field,bad_value,expected_error",
+    [
+        ("profile", "SOURCE_ONLY", "expected 'URL_MANUAL'"),
+        ("web_mode", "development", "expected 'production'"),
+    ],
+)
+def test_validate_raw_artifact_rejects_wrong_native_profile_or_web_mode(
+    field: str, bad_value: str, expected_error: str
+) -> None:
+    artifact = json.loads((ROOT / RAW_PLAYWRIGHT_PATH).read_text(encoding="utf-8"))
+    native = _valid_native_verification(run_id="run-1", source=artifact["source"])
+    native[field] = bad_value
+    artifact["native_verification"] = native
+    seal_normalized(artifact, "normalized_artifact_sha256")
+    errors = validate_raw_artifact(artifact, "playwright", require_success=True)
+    assert any(field in err and expected_error in err for err in errors)
+
+
+@pytest.mark.parametrize("bad_float", [float("inf"), float("-inf"), float("nan")])
+def test_canonical_json_and_verifiers_reject_direct_non_finite_floats(
+    bad_float: float,
+) -> None:
+    with pytest.raises(ValueError):
+        canonical_json_bytes({"duration": bad_float})
+
+    payload = _single_playwright_payload()
+    payload["stats"]["duration"] = bad_float
+    _results, _counts, payload_errors = parse_playwright_payload(payload)
+    assert any("non-finite number at stats.duration" in err for err in payload_errors)
+
+    artifact = json.loads((ROOT / RAW_PLAYWRIGHT_PATH).read_text(encoding="utf-8"))
+    artifact["payload"]["stats"]["duration"] = bad_float
+    for require_success in (False, True):
+        errors = validate_raw_artifact(
+            artifact, "playwright", require_success=require_success
+        )
+        assert any(
+            "non-finite number at payload.stats.duration" in err for err in errors
+        )
+        assert any("cannot be canonically serialized" in err for err in errors)
+
+
+@pytest.mark.parametrize(
+    "json_literal,expected_fragment",
+    [
+        ("1e400", "outside the finite range"),
+        ("-1e400", "outside the finite range"),
+        ("NaN", "non-standard JSON constant NaN"),
+        ("Infinity", "non-standard JSON constant Infinity"),
+    ],
+)
+def test_downstream_readers_reject_non_finite_numbers_in_raw_artifact(
+    tmp_path: Path, json_literal: str, expected_fragment: str
+) -> None:
+    repo = _clone_packet_repo(tmp_path)
+    pw_path = repo / RAW_PLAYWRIGHT_PATH
+    raw_text = pw_path.read_text(encoding="utf-8")
+    mutated = raw_text.replace(
+        '"expected": 130,', f'"duration": {json_literal},\n      "expected": 130,', 1
+    )
+    assert mutated != raw_text
+    pw_path.write_text(mutated, encoding="utf-8")
+
+    with pytest.raises(ValueError, match=expected_fragment):
+        read_json(pw_path)
+    with pytest.raises(ValueError, match=expected_fragment):
+        generate_receipt(repo)
+    packet_errors = validate_receipt_packet(repo, allow_worktree_evidence=True)
+    assert any(
+        "raw playwright artifact is malformed" in err and expected_fragment in err
+        for err in packet_errors
+    )
+
+
+def test_downstream_readers_reject_duplicate_errors_keys(tmp_path: Path) -> None:
+    repo_raw = _clone_packet_repo(tmp_path / "raw")
+    pw_path = repo_raw / RAW_PLAYWRIGHT_PATH
+    pw_text = pw_path.read_text(encoding="utf-8")
+    pw_dup = pw_text.replace(
+        '"stats": {',
+        '"errors": [{"message": "globalTeardown failed"}], "errors": [],\n    "stats": {',
+        1,
+    )
+    assert pw_dup != pw_text
+    pw_path.write_text(pw_dup, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="duplicate JSON key 'errors'"):
+        read_json(pw_path)
+    with pytest.raises(ValueError, match="duplicate JSON key 'errors'"):
+        generate_receipt(repo_raw)
+    assert any(
+        "raw playwright artifact is malformed" in err and "duplicate JSON key 'errors'" in err
+        for err in validate_receipt_packet(repo_raw, allow_worktree_evidence=True)
+    )
+
+    repo_rcpt = _clone_packet_repo(tmp_path / "rcpt")
+    rcpt_path = repo_rcpt / RECEIPT_PATH
+    rcpt_text = rcpt_path.read_text(encoding="utf-8")
+    rcpt_dup = rcpt_text.replace(
+        '"validation_errors": [],',
+        '"validation_errors": ["globalTeardown failed"], "validation_errors": [],',
+        1,
+    )
+    assert rcpt_dup != rcpt_text
+    rcpt_path.write_text(rcpt_dup, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="duplicate JSON key 'validation_errors'"):
+        read_json(rcpt_path)
+    assert any(
+        "execution receipt is malformed" in err
+        and "duplicate JSON key 'validation_errors'" in err
+        for err in validate_receipt_packet(repo_rcpt, allow_worktree_evidence=True)
+    )
+
+
+def test_checked_in_playwright_161_report_rejects_removed_project_id(tmp_path: Path) -> None:
+    report = json.loads(_checked_in_playwright_report())
+    removed_from: list[str] = []
+
+    def strip_first(suite: dict[str, Any]) -> bool:
+        for spec in suite.get("specs", []):
+            for test in spec.get("tests", []):
+                if "projectId" in test:
+                    del test["projectId"]
+                    removed_from.append(spec["title"])
+                    return True
+        for child in suite.get("suites", []):
+            if strip_first(child):
+                return True
+        return False
+
+    assert any(strip_first(suite) for suite in report["suites"])
+    assert removed_from
+
+    source = {"commit_sha": "a" * 40, "tree_sha": "b" * 40}
+    payload_path = tmp_path / "payload.json"
+    output_path = tmp_path / "raw_playwright_results.json"
+    payload_path.write_text(json.dumps(report, ensure_ascii=False), encoding="utf-8")
+    assert record_playwright_main(_recorder_argv(payload_path, output_path, source=source)) == 1
+    artifact = json.loads(output_path.read_text(encoding="utf-8"))
+    assert len(artifact["integrity_errors"]) == 1
+    assert "test projectId is missing for project 'chromium'" in artifact["integrity_errors"][0]
+    assert validate_raw_artifact(artifact, "playwright", require_success=False) == []
+    assert "raw playwright carries integrity errors" in validate_raw_artifact(
+        artifact, "playwright", require_success=True
+    )
+
+    # Resealing without integrity_errors is rejected by the verifier.
+    artifact["integrity_errors"] = []
+    seal_normalized(artifact, "normalized_artifact_sha256")
+    assert "raw playwright integrity_errors do not exactly match parsed payload" in (
+        validate_raw_artifact(artifact, "playwright", require_success=True)
+    )
+
+
+def test_playwright_unnamed_project_with_explicit_id_rejects_missing_project_id(
+    tmp_path: Path,
+) -> None:
+    source = {"commit_sha": "a" * 40, "tree_sha": "b" * 40}
+    payload_path = tmp_path / "payload.json"
+    output_path = tmp_path / "raw_playwright_results.json"
+    payload = _single_playwright_payload(project_name="")
+    payload["config"] = {"projects": [{"name": "", "id": ""}]}
+    payload_path.write_text(json.dumps(payload), encoding="utf-8")
+    argv = [*_recorder_argv(payload_path, output_path, source=source), "--project", ""]
+    assert record_playwright_main(argv) == 1
+    artifact = json.loads(output_path.read_text(encoding="utf-8"))
+    assert artifact["integrity_errors"] == [
+        f"{SINGLE_CASE}: test projectId is missing for project '' with declared "
+        "config.projects ids ['']"
+    ]
+
+
+def _build_cause_chain(levels: int, *, colored: bool = False) -> tuple[dict[str, Any], str]:
+    inner_stack = f"Error: cause-{levels}\n    at /repo/tests/e2e/example.spec.ts:{levels}:1"
+    error: dict[str, Any] = {"message": f"Error: cause-{levels}", "stack": inner_stack}
+    frame = f"    at /repo/tests/e2e/example.spec.ts:{levels}:1"
+    formatted = f"Error: cause-{levels}\n" + (f"\x1b[2m{frame}\x1b[22m" if colored else frame)
+    for lvl in range(levels - 1, 0, -1):
+        stack = f"Error: cause-{lvl}\n    at /repo/tests/e2e/example.spec.ts:{lvl}:1"
+        error = {"message": f"Error: cause-{lvl}", "stack": stack, "cause": error}
+        frame = f"    at /repo/tests/e2e/example.spec.ts:{lvl}:1"
+        prefix = "\x1b[2m[cause]: \x1b[22m" if colored else "[cause]: "
+        formatted = (
+            f"Error: cause-{lvl}\n"
+            + (f"\x1b[2m{frame}\x1b[22m" if colored else frame)
+            + f"\n{prefix}{formatted}"
+        )
+    return error, formatted
+
+
+@pytest.mark.parametrize("levels", [17, 18, 20])
+@pytest.mark.parametrize("colored", [False, True])
+def test_playwright_deep_error_cause_chain_matches_without_false_malformed(
+    levels: int, colored: bool
+) -> None:
+    error_obj, formatted = _build_cause_chain(levels, colored=colored)
+    loc = {"file": "/repo/tests/e2e/example.spec.ts", "line": 1, "column": 1}
+    payload = _single_playwright_payload(
+        declared="unexpected",
+        attempts=[
+            {
+                "status": "failed",
+                "duration": 1,
+                "retry": 0,
+                "error": error_obj,
+                "errors": [{"message": formatted, "location": loc}],
+                "errorLocation": loc,
+            }
+        ],
+        stats={"expected": 0, "skipped": 0, "unexpected": 1, "flaky": 0},
+    )
+    results, _counts_out, errors = parse_playwright_payload(payload)
+    assert errors == []
+    assert results[0]["status"] == "failed"
+
+    # Mutating the deepest cause message must be caught.
+    tampered_payload = copy.deepcopy(payload)
+    node = tampered_payload["suites"][0]["specs"][0]["tests"][0]["results"][0]["error"]
+    while "cause" in node:
+        node = node["cause"]
+    node["stack"] = node["stack"].replace(f"cause-{levels}", f"cause-{levels}-tampered")
+    bad_results, _bad_counts, bad_errors = parse_playwright_payload(tampered_payload)
+    assert bad_results[0]["status"] == "malformed"
+    assert any("error does not match the first entry of errors" in e for e in bad_errors)
+
+
+def test_playwright_error_location_and_errors_location_consistency() -> None:
+    stack = (
+        "Error: boom\n"
+        "    at expect (/repo/node_modules/playwright/lib/matchers.js:10:5)\n"
+        "    at helper (/repo/tests/e2e/example.spec.ts:5:47)"
+    )
+    expected_loc = {"file": "/repo/tests/e2e/example.spec.ts", "line": 5, "column": 47}
+
+    def make_payload(
+        *,
+        error_obj: dict[str, Any],
+        first_error: dict[str, Any],
+        error_location: Any,
+        include_error_location: bool = True,
+    ) -> dict[str, Any]:
+        attempt: dict[str, Any] = {
+            "status": "failed",
+            "duration": 1,
+            "retry": 0,
+            "error": error_obj,
+            "errors": [first_error],
+        }
+        if include_error_location:
+            attempt["errorLocation"] = error_location
+        return _single_playwright_payload(
+            declared="unexpected",
+            attempts=[attempt],
+            stats={"expected": 0, "skipped": 0, "unexpected": 1, "flaky": 0},
+        )
+
+    # Valid node_modules-skipped frame + matching fn (file:line:col) location
+    ok_results, _c, ok_errors = parse_playwright_payload(
+        make_payload(
+            error_obj={"message": "Error: boom", "stack": stack},
+            first_error={"message": stack, "location": expected_loc},
+            error_location=expected_loc,
+        )
+    )
+    assert ok_errors == []
+    assert ok_results[0]["status"] == "failed"
+
+    # Tampered errorLocation mutations
+    for bad_loc in (
+        {**expected_loc, "line": expected_loc["line"] + 20},
+        {**expected_loc, "column": expected_loc["column"] + 1},
+        {**expected_loc, "file": "/repo/tests/e2e/other.spec.ts"},
+        {**expected_loc, "line": True},
+        "not-a-dict",
+    ):
+        r, _c, errs = parse_playwright_payload(
+            make_payload(
+                error_obj={"message": "Error: boom", "stack": stack},
+                first_error={"message": stack, "location": expected_loc},
+                error_location=bad_loc,
+            )
+        )
+        assert r[0]["status"] == "malformed"
+        assert errs == [f"{SINGLE_CASE}: attempt 0 errorLocation does not match error stack"]
+
+    # errorLocation present when error has no stack must be diagnosed
+    r_nostack, _c, errs_nostack = parse_playwright_payload(
+        make_payload(
+            error_obj={"message": "Error: boom"},
+            first_error={"message": "Error: boom"},
+            error_location=expected_loc,
+        )
+    )
+    assert r_nostack[0]["status"] == "malformed"
+    assert errs_nostack == [f"{SINGLE_CASE}: attempt 0 errorLocation does not match error stack"]
+
+    # Tampered errors[0].location.line += 20 must be diagnosed
+    r_eloc, _c, errs_eloc = parse_playwright_payload(
+        make_payload(
+            error_obj={"message": "Error: boom", "stack": stack},
+            first_error={"message": stack, "location": {**expected_loc, "line": 25}},
+            error_location=expected_loc,
+        )
+    )
+    assert r_eloc[0]["status"] == "malformed"
+    assert errs_eloc == [f"{SINGLE_CASE}: attempt 0 error does not match the first entry of errors"]

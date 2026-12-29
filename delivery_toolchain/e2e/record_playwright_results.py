@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import os
 import re
 import sys
@@ -20,6 +19,7 @@ from delivery_toolchain.e2e.product_e2e_receipt import (
     RAW_PLAYWRIGHT_PATH,
     SCHEMA_VERSION,
     canonical_json_bytes,
+    decode_strict_json_bytes,
     parse_playwright_payload,
     sanitize_native_worker_errors,
     seal_normalized,
@@ -29,6 +29,24 @@ from delivery_toolchain.e2e.product_e2e_receipt import (
 )
 
 _EXIT_CODE_RE = re.compile(r"^[+-]?[0-9]+$")
+_VALUE_OPTION_NAMES = frozenset(
+    {
+        "--payload",
+        "--output",
+        "--source-sha",
+        "--tree-sha",
+        "--command",
+        "--version",
+        "--started-at",
+        "--ended-at",
+        "--exit-code",
+        "--project",
+        "--workers",
+        "--retries",
+    }
+)
+_HELP_OPTION_NAMES = frozenset({"-h", "--help"})
+_ALL_OPTION_NAMES = _VALUE_OPTION_NAMES | _HELP_OPTION_NAMES
 
 
 def build_artifact(
@@ -82,36 +100,91 @@ def _remove_stale_output(path: Path) -> None:
         path.unlink(missing_ok=True)
 
 
-def _reject_json_constant(name: str) -> object:
-    raise ValueError(f"non-standard JSON constant {name}")
+def _is_value_option_assignment(token: str) -> bool:
+    return any(token.startswith(f"{opt}=") for opt in _VALUE_OPTION_NAMES)
 
 
-def _parse_finite_float(literal: str) -> float:
-    value = float(literal)
-    if not math.isfinite(value):
-        raise ValueError(f"JSON number {literal[:40]} is outside the finite range")
-    return value
+def _normalize_argv(argv: Sequence[str]) -> list[str]:
+    """Attach separated non-option values (e.g. ``-1e400``, ``--not-an-exit``) to ``--exit-code``."""
+    normalized: list[str] = []
+    i = 0
+    while i < len(argv):
+        token = argv[i]
+        if token == "--":
+            normalized.extend(argv[i:])
+            break
+        if token == "--exit-code" and i + 1 < len(argv):
+            candidate = argv[i + 1]
+            if candidate not in _VALUE_OPTION_NAMES and not _is_value_option_assignment(
+                candidate
+            ):
+                normalized.append(f"--exit-code={candidate}")
+                i += 2
+                continue
+        if token in _VALUE_OPTION_NAMES:
+            normalized.append(token)
+            if (
+                i + 1 < len(argv)
+                and argv[i + 1] not in _ALL_OPTION_NAMES
+                and not _is_value_option_assignment(argv[i + 1])
+            ):
+                normalized.append(argv[i + 1])
+                i += 2
+            else:
+                i += 1
+            continue
+        normalized.append(token)
+        i += 1
+    return normalized
 
 
-def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    # json keeps only the last value of a repeated key, which would silently drop
-    # evidence such as an earlier non-empty "errors" list.
-    decoded: dict[str, object] = {}
-    for key, value in pairs:
-        if key in decoded:
-            raise ValueError(f"duplicate JSON key {key!r}")
-        decoded[key] = value
-    return decoded
-
-
-def _decode_payload(raw: bytes) -> object:
-    """Decode the raw report, refusing anything the artifact could not retain."""
-    return json.loads(
-        raw.decode("utf-8"),
-        object_pairs_hook=_reject_duplicate_keys,
-        parse_constant=_reject_json_constant,
-        parse_float=_parse_finite_float,
-    )
+def _extract_identified_output(argv: Sequence[str]) -> Path | None:
+    """Return the unique explicitly passed ``--output`` path, or ``None`` if ambiguous."""
+    outputs: list[str] = []
+    ambiguous = False
+    i = 0
+    while i < len(argv):
+        token = argv[i]
+        if token == "--":
+            break
+        if token == "--output":
+            if i + 1 < len(argv) and argv[i + 1] and not argv[i + 1].startswith("-"):
+                outputs.append(argv[i + 1])
+                i += 2
+            else:
+                ambiguous = True
+                i += 1
+        elif token.startswith("--output="):
+            value = token.split("=", 1)[1]
+            if value:
+                outputs.append(value)
+            else:
+                ambiguous = True
+            i += 1
+        elif token in _VALUE_OPTION_NAMES:
+            if (
+                token == "--exit-code"
+                and i + 1 < len(argv)
+                and argv[i + 1] == "--output"
+                and outputs
+                and (i + 2 >= len(argv) or argv[i + 2].startswith("-"))
+            ):
+                i += 2
+            elif (
+                i + 1 < len(argv)
+                and argv[i + 1] != "--output"
+                and not argv[i + 1].startswith("--output=")
+                and argv[i + 1] not in _VALUE_OPTION_NAMES
+                and not _is_value_option_assignment(argv[i + 1])
+            ):
+                i += 2
+            else:
+                i += 1
+        else:
+            i += 1
+    if ambiguous or len(set(outputs)) != 1:
+        return None
+    return Path(outputs[0])
 
 
 def _parse_exit_code(raw: str) -> int:
@@ -166,7 +239,7 @@ def _load_native_verification(
     except OSError:
         return make_failure("native verification file is missing or unreadable")
     try:
-        decoded = _decode_payload(raw_bytes)
+        decoded = decode_strict_json_bytes(raw_bytes)
     except (ValueError, RecursionError) as exc:
         return make_failure(f"native verification file is malformed: {exc}")
     if not isinstance(decoded, dict):
@@ -226,7 +299,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--project", default="chromium")
     parser.add_argument("--workers", default="1")
     parser.add_argument("--retries", default="0")
-    return parser.parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    return parser.parse_args(_normalize_argv(raw_argv))
 
 
 def main(
@@ -234,7 +308,16 @@ def main(
     *,
     environ: Mapping[str, str] | None = None,
 ) -> int:
-    args = parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    try:
+        args = parse_args(raw_argv)
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 2
+        if code != 0:
+            identified_output = _extract_identified_output(raw_argv)
+            if identified_output is not None:
+                _remove_stale_output(identified_output)
+        return code
     exit_code: int | None = None
     env = os.environ if environ is None else environ
     try:
@@ -243,7 +326,7 @@ def main(
         _remove_stale_output(args.output)
         exit_code = _parse_exit_code(args.exit_code)
         raw_payload = args.payload.read_bytes()
-        payload = _decode_payload(raw_payload)
+        payload = decode_strict_json_bytes(raw_payload)
         native_verification = _load_native_verification(
             env,
             source_sha=args.source_sha,
