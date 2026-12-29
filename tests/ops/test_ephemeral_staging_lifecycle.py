@@ -5188,7 +5188,9 @@ def _staging_web_origin(fx: Any, outputs: Mapping[str, Any]) -> Any:
         yield
 
 
-def _staging_cloud_run_description(outputs: Mapping[str, Any]) -> Any:
+def _staging_cloud_run_description(
+    outputs: Mapping[str, Any], *, bootstrap_expires_at: datetime | None = None
+) -> Any:
     """A ``_live_cloud_run_description`` double serving release images and bootstrap expiry."""
 
     from product_ops.deployment import staging_lifecycle as lifecycle
@@ -5204,7 +5206,10 @@ def _staging_cloud_run_description(outputs: Mapping[str, Any]) -> Any:
             container_spec["env"] = [
                 {
                     "name": "ODP_IDENTITY_BOOTSTRAP_EXPIRES_AT",
-                    "value": lifecycle.format_timestamp(datetime.now(UTC) + timedelta(hours=24)),
+                    "value": lifecycle.format_timestamp(
+                        bootstrap_expires_at if bootstrap_expires_at is not None
+                        else datetime.now(UTC) + timedelta(hours=24)
+                    ),
                 }
             ]
         container = {"containers": [container_spec], "vpcAccess": {"egress": "ALL_TRAFFIC"}}
@@ -6646,6 +6651,8 @@ class _StagingLifecycleVerifyMixin:
         cloud: _FakeStagingLoadBalancer | None = None,
         patch_web_helpers: bool = True,
         attach_admin_web: bool = False,
+        fresh_admin: bool = True,
+        bootstrap_expires_at: datetime | None = None,
     ) -> Any:
         """Per-execution LIFO scope owning one Web-origin, lifecycle, and urllib patch layer."""
 
@@ -6655,7 +6662,7 @@ class _StagingLifecycleVerifyMixin:
         from product_ops.deployment import staging_lifecycle as lifecycle
 
         outputs = self.outputs
-        describe = _staging_cloud_run_description(outputs)
+        describe = _staging_cloud_run_description(outputs, bootstrap_expires_at=bootstrap_expires_at)
         gcloud_non_compute = _staging_gcloud(outputs, self.fx)
 
         def gcloud(argv: Sequence[str], **kwargs: Any) -> str:
@@ -6666,7 +6673,7 @@ class _StagingLifecycleVerifyMixin:
         with ExitStack() as stack:
             stack.enter_context(_staging_web_origin(self.fx, outputs))
             if attach_admin_web and edge.admin_web is None:
-                edge.admin_web = self.fx.AdminWeb(self.fx.web_routes(), is_fresh=True)
+                edge.admin_web = self.fx.AdminWeb(self.fx.web_routes(), is_fresh=fresh_admin)
             patches: list[tuple[str, dict[str, Any]]] = [
                 ("_live_gcloud", {"side_effect": gcloud}),
                 ("_live_cloud_run_description", {"side_effect": describe}),
@@ -6716,6 +6723,8 @@ class _StagingLifecycleVerifyMixin:
         cloud: _FakeStagingLoadBalancer | None = None,
         patch_web_helpers: bool = True,
         attach_admin_web: bool = False,
+        fresh_admin: bool = True,
+        bootstrap_expires_at: datetime | None = None,
         status_sink: dict[str, str] | None = None,
     ) -> Any:
         """Live verify with the selected stages running their real code paths."""
@@ -6728,6 +6737,8 @@ class _StagingLifecycleVerifyMixin:
             cloud=cloud,
             patch_web_helpers=patch_web_helpers,
             attach_admin_web=attach_admin_web,
+            fresh_admin=fresh_admin,
+            bootstrap_expires_at=bootstrap_expires_at,
         ) as live:
             def executor(stage: str, context: Mapping[str, Any]) -> Mapping[str, Any]:
                 if stage not in real_stage_set:
@@ -8365,6 +8376,8 @@ class StagingWebOriginLiveGateRegressionTests(unittest.TestCase, _StagingLifecyc
         gate_operator_responses: Sequence[Any],
         gate_login_responses: Sequence[Any] = (),
         formal_gate_mutation: Any = None,
+        fresh_admin: bool = True,
+        bootstrap_expires_at: datetime | None = None,
     ) -> tuple[Any, str, _StagingReleaseEdge]:
         import urllib.request
         from unittest.mock import patch
@@ -8424,6 +8437,8 @@ class StagingWebOriginLiveGateRegressionTests(unittest.TestCase, _StagingLifecyc
                     cloud=cloud,
                     patch_web_helpers=False,
                     attach_admin_web=True,
+                    fresh_admin=fresh_admin,
+                    bootstrap_expires_at=bootstrap_expires_at,
                     status_sink=status_sink,
                 )
         finally:
@@ -8483,8 +8498,16 @@ class StagingWebOriginLiveGateRegressionTests(unittest.TestCase, _StagingLifecyc
         gate_stage: Mapping[str, Any],
         *,
         forbidden_literals: Sequence[str] = (),
+        bootstrap_execution: str = "succeeded",
     ) -> None:
         self.assertEqual(set(gate_stage["proof"].keys()), {"status", "admin_bootstrap", "live_e2e_gate"})
+        self.assertEqual(
+            gate_stage["proof"]["admin_bootstrap"],
+            {
+                "job": self.outputs["staging_admin_bootstrap_job_name"],
+                "execution": bootstrap_execution,
+            },
+        )
         proof = gate_stage["proof"]["live_e2e_gate"]
         self.assertEqual(
             set(proof.keys()),
@@ -8512,6 +8535,7 @@ class StagingWebOriginLiveGateRegressionTests(unittest.TestCase, _StagingLifecyc
             self.fx.INITIAL_PASSWORD,
             self.fx.SESSION_VALUE,
             self.fx.FRESH_SESSION_VALUE,
+            self.fx.ADMIN_ACCOUNT_ID,
             self.outputs["staging_admin_account"]["username"],
             *forbidden_literals,
         ):
@@ -8603,6 +8627,52 @@ class StagingWebOriginLiveGateRegressionTests(unittest.TestCase, _StagingLifecyc
         self.assertEqual(proof["blocking_dependencies"], [])
         self.assertIn({"name": "auth:web_operator_requires_login", "ok": True}, proof["checks"])
         self._assert_deidentified_live_gate_receipt(receipt, gate_stage)
+
+    def test_actual_receipt_bootstrap_window_and_account_redaction(self) -> None:
+        from unittest.mock import patch
+
+        from product_ops.deployment import staging_lifecycle as lifecycle
+
+        expiry = self.now + timedelta(hours=72)
+        login_url = f"{lifecycle.STAGING_WEB_PUBLIC_ORIGIN}{self.fx.base.LOGIN_LANDING}"
+        for offset, execution in (
+            (-1, "succeeded"),
+            (0, "skipped_bootstrap_window_expired"),
+            (1, "skipped_bootstrap_window_expired"),
+        ):
+            with self.subTest(seconds_after_expiry=offset):
+                gate_now = expiry + timedelta(seconds=offset)
+
+                class _FrozenDatetime(datetime):
+                    instant = gate_now
+
+                    @classmethod
+                    def now(cls, tz: Any = None) -> datetime:
+                        return cls.instant if tz is None else cls.instant.astimezone(tz)
+
+                with patch.object(lifecycle, "datetime", _FrozenDatetime):
+                    receipt, marker_status, edge = self._run_verify(
+                        gate_operator_responses=[self.fx.base.response(307, location=login_url)],
+                        gate_login_responses=[self.fx.base.response(200)],
+                        fresh_admin=offset < 0,
+                        bootstrap_expires_at=expiry,
+                    )
+                self.assertTrue(receipt.success, receipt.errors)
+                self.assertEqual(marker_status, "verified")
+                self._assert_web_probe_exchanges(
+                    edge,
+                    expected_public_probes=[
+                        ("web_custom_domain", "GET", "/operator", 307, login_url),
+                        ("web_custom_domain", "GET", self.fx.base.LOGIN_LANDING, 200, ""),
+                        ("live_e2e_gate", "GET", "/operator", 307, login_url),
+                        ("live_e2e_gate", "GET", self.fx.base.LOGIN_LANDING, 200, ""),
+                    ],
+                )
+                self._assert_deidentified_live_gate_receipt(
+                    receipt,
+                    self._stage(receipt, "live_e2e_gate"),
+                    bootstrap_execution=execution,
+                )
 
     def test_public_origin_307_valid_redirect_but_failed_login_landing_blocks_verified(self) -> None:
         from product_ops.deployment.staging_lifecycle import STAGING_WEB_PUBLIC_ORIGIN
