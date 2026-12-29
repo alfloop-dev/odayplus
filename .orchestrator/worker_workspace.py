@@ -1709,7 +1709,10 @@ def compute_worktree_state_identity(
             frozen_base=frozen_base,
         ):
             return f"protected_metadata_refused:{head_sha}"
-        inspection = inspect_worktree(path, materialized_paths=materialized_paths, protected_paths=protected_paths, frozen_base=frozen_base)
+        with _without_optional_git_locks():
+            inspection = inspect_worktree(
+                path, materialized_paths=materialized_paths, protected_paths=protected_paths, frozen_base=frozen_base
+            )
     except ProtectedPathPolicyError:
         return f"protected_policy_invalid:{head_sha}"
     if inspection.kind == "clean":
@@ -1836,12 +1839,13 @@ def observe_worker_worktree_activity(
             frozen_base=frozen_task_base(task_record),
         ):
             return _worker_worktree_activity_failure(worker, "protected_metadata_refused")
-        status_proc = subprocess.run(
-            ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
-            cwd=worktree_path,
-            capture_output=True,
-            check=False,
-        )
+        with _without_optional_git_locks():
+            status_proc = subprocess.run(
+                ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+                cwd=worktree_path,
+                capture_output=True,
+                check=False,
+            )
         if status_proc.returncode != 0:
             return _worker_worktree_activity_failure(worker, "status_unreadable")
         entries = _parse_porcelain_entries(status_proc.stdout)
@@ -2086,12 +2090,13 @@ def _inspect_reused_checkout(
     if refusal:
         return refusal, None
 
-    status_proc = subprocess.run(
-        ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
-        cwd=worktree_path,
-        capture_output=True,
-        check=False,
-    )
+    with _without_optional_git_locks():
+        status_proc = subprocess.run(
+            ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+            cwd=worktree_path,
+            capture_output=True,
+            check=False,
+        )
     if status_proc.returncode != 0:
         return "status_failed", None
     if status_proc.stdout:
@@ -2489,12 +2494,13 @@ def seal_worker_handoff(
     )
     if refusal:
         return WorkerHandoffSeal(False, "protected_metadata_refused", refusal, _git_commit_oid(workspace_path, "HEAD"), None)
-    inspection: WorktreeInspection = inspect_worktree(
-        workspace_path,
-        materialized_paths=_worker_materialized_context_paths(state, worker),
-        protected_paths=protected_paths,
-        frozen_base=frozen_base,
-    )
+    with _without_optional_git_locks():
+        inspection: WorktreeInspection = inspect_worktree(
+            workspace_path,
+            materialized_paths=_worker_materialized_context_paths(state, worker),
+            protected_paths=protected_paths,
+            frozen_base=frozen_base,
+        )
     if not inspection.handoff_clean:
         return WorkerHandoffSeal(
             False,
@@ -2805,9 +2811,10 @@ def sealed_owner_continuation_allowed(
         worktree_path, "HEAD", protected_paths, worktree_path=worktree_path, check_index=True, frozen_base=frozen_base
     ):
         return False, "protected_metadata_refused"
-    inspection = inspect_worktree(
-        worktree_path, materialized_paths=materialized_paths, protected_paths=protected_paths, frozen_base=frozen_base
-    )
+    with _without_optional_git_locks():
+        inspection = inspect_worktree(
+            worktree_path, materialized_paths=materialized_paths, protected_paths=protected_paths, frozen_base=frozen_base
+        )
     if record.get("reason") == "interrupted_merge":
         if protected_paths:
             return False, "protected_merge_continuation_unsupported"
@@ -4507,7 +4514,9 @@ def _without_optional_git_locks() -> Iterator[None]:
     """Git as a reader: no index refresh or other optional write as a side effect.
 
     A plain ``git status`` rewrites the index whenever a file's stat data moved,
-    which would make a question about someone else's checkout change it.
+    which would make a question about someone else's checkout change it -- and
+    hold ``index.lock`` while it does, against whoever works there.  Every
+    status here is such a question, ``inspect_worktree`` included.
     """
     previous = os.environ.get("GIT_OPTIONAL_LOCKS")
     os.environ["GIT_OPTIONAL_LOCKS"] = "0"
@@ -5971,12 +5980,13 @@ def prune_orphan_worktrees(
             if protected_refusal:
                 skipped["protected_metadata_refused"] = skipped.get("protected_metadata_refused", 0) + 1
                 continue
-            status_proc = subprocess.run(
-                ["git", "-C", str(wt_path), "status", "--porcelain"],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+            with _without_optional_git_locks():
+                status_proc = subprocess.run(
+                    ["git", "-C", str(wt_path), "status", "--porcelain"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
             if status_proc.returncode != 0:
                 skipped["status_query_failed"] = skipped.get("status_query_failed", 0) + 1
                 continue
@@ -6233,7 +6243,8 @@ def preserve_dead_worker_worktree(
                     merge_protected = None
                 merge_fingerprint = None
                 if merge_protected == ():
-                    inspection = inspect_worktree(Path(workspace_path), materialized_paths=_worker_materialized_context_paths(state, worker))
+                    with _without_optional_git_locks():
+                        inspection = inspect_worktree(Path(workspace_path), materialized_paths=_worker_materialized_context_paths(state, worker))
                     merge_fingerprint = _interrupted_merge_fingerprint(merge_snapshot, Path(workspace_path), inspection)
                 # None means the exact working-file state could not be read
                 # (git status failed, or a nested repository is unreadable).
@@ -6371,12 +6382,13 @@ def _quarantine_and_preserve_dirty_worktree(
             if (task_id and other_task_id == task_id) or (other_path and Path(other_path).resolve() == worktree_path):
                 return _quarantine_refused("worktree_in_use_by_active_worker")
 
-    status_proc = subprocess.run(
-        ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"],
-        cwd=worktree_path,
-        capture_output=True,
-        check=False,
-    )
+    with _without_optional_git_locks():
+        status_proc = subprocess.run(
+            ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"],
+            cwd=worktree_path,
+            capture_output=True,
+            check=False,
+        )
     if status_proc.returncode != 0:
         return _quarantine_refused("status_unreadable")
     if not status_proc.stdout and merge_snapshot is None:
@@ -6504,7 +6516,14 @@ def _quarantine_and_preserve_dirty_worktree(
             raise RuntimeError("failed to capture staged diff")
         (task_backup_dir / "staged.patch").write_bytes(staged_proc.stdout)
 
-        unstaged_proc = subprocess.run(["git", "diff", "--binary", "--no-textconv", "--no-ext-diff"], cwd=worktree_path, capture_output=True, check=False)
+        # A worktree diff refreshes the index even without optional locks; only
+        # this setting stops it, and the patch comes out the same.
+        unstaged_proc = subprocess.run(
+            ["git", "-c", "diff.autoRefreshIndex=false", "diff", "--binary", "--no-textconv", "--no-ext-diff"],
+            cwd=worktree_path,
+            capture_output=True,
+            check=False,
+        )
         if unstaged_proc.returncode != 0:
             raise RuntimeError("failed to capture unstaged diff")
         (task_backup_dir / "unstaged.patch").write_bytes(unstaged_proc.stdout)
