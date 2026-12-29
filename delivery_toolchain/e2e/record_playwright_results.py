@@ -37,7 +37,9 @@ def build_artifact(
     exit_code: int,
     environment: dict[str, str],
 ) -> dict[str, object]:
-    results, counts, integrity_errors = parse_playwright_payload(payload)
+    results, counts, integrity_errors = parse_playwright_payload(
+        payload, expected_project=environment.get("project")
+    )
     artifact: dict[str, object] = {
         "schema_version": SCHEMA_VERSION,
         "runner": "playwright",

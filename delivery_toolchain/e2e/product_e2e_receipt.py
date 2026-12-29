@@ -401,11 +401,65 @@ def _playwright_outcome(expected: str, attempts: list[str]) -> str:
     return "flaky"
 
 
+def _playwright_error_is_first(error: dict[str, Any], first: Any) -> bool:
+    """Whether ``errors[0]`` is what Playwright's ``formatError`` makes of ``error``.
+
+    The JSON reporter writes the raw first error as ``error`` and a formatted copy
+    in ``errors``. The copy opens with the message, taken from the stack when there
+    is one, and only a stack or location lets it carry more text after that.
+    """
+    message = first.get("message") if isinstance(first, dict) else None
+    texts = [error.get(field, "") for field in ("message", "value", "stack")]
+    if not isinstance(message, str) or not all(isinstance(text, str) for text in texts):
+        return False
+    head = texts[0] or texts[1]
+    if not texts[2] and "location" not in error:
+        return message == head
+    stack_head: list[str] = []
+    for line in texts[2].split("\n"):
+        if line.startswith("    at "):
+            break
+        stack_head.append(line)
+    return message.startswith("\n".join(stack_head) or head)
+
+
+def _playwright_attempt_error_errors(attempt: dict[str, Any]) -> list[str]:
+    """Check ``error`` and ``errors``, which Playwright writes from one error list.
+
+    ``error`` is the first entry and is left out when there is none, so its
+    presence is what counts: a falsy value is still a value Playwright never writes.
+    """
+    problems: list[str] = []
+    listed = attempt.get("errors", [])
+    if not isinstance(listed, list):
+        problems.append(f"errors must be a list, got {type(listed).__name__}")
+    elif attempt.get("status") == "passed" and listed:
+        problems.append("passed with non-empty errors")
+    if "error" not in attempt:
+        if isinstance(listed, list) and listed:
+            problems.append("has errors but no error")
+        if "errorLocation" in attempt:
+            problems.append("has an errorLocation but no error")
+        return problems
+    error = attempt["error"]
+    if not isinstance(error, dict):
+        problems.append(f"error must be an object, got {type(error).__name__}")
+    elif attempt.get("status") == "passed":
+        problems.append("passed with an error")
+    elif isinstance(listed, list) and not (
+        listed and _playwright_error_is_first(error, listed[0])
+    ):
+        problems.append("error does not match the first entry of errors")
+    return problems
+
+
 def _playwright_result_status(test: dict[str, Any]) -> tuple[str, list[str]]:
     errors: list[str] = []
-    results = test.get("results")
-    if not isinstance(results, list) or not results:
-        return "malformed", ["test has no runner result"]
+    if "results" not in test:
+        return "malformed", ["test results is missing"]
+    results = test["results"]
+    if not isinstance(results, list):
+        return "malformed", [f"test results must be a list, got {type(results).__name__}"]
 
     attempt_statuses: list[str] = []
     for index, item in enumerate(results):
@@ -423,16 +477,18 @@ def _playwright_result_status(test: dict[str, Any]) -> tuple[str, list[str]]:
             errors.append(f"attempt {index} has unknown status {attempt_status!r}")
         else:
             attempt_statuses.append(attempt_status)
-        if "errors" in item:
-            attempt_errors = item.get("errors")
-            if not isinstance(attempt_errors, list):
+        # Playwright numbers attempts by their position in ``results``.
+        if "retry" in item:
+            retry = item["retry"]
+            if isinstance(retry, bool) or not isinstance(retry, int):
                 errors.append(
-                    f"attempt {index} errors must be a list, got {type(attempt_errors).__name__}"
+                    f"attempt {index} retry must be an integer, got {type(retry).__name__}"
                 )
-            elif attempt_status == "passed" and attempt_errors:
-                errors.append(f"attempt {index} passed with non-empty errors")
-        if attempt_status == "passed" and item.get("error"):
-            errors.append(f"attempt {index} passed with an error")
+            elif retry != index:
+                errors.append(f"attempt {index} has retry {retry}, expected {index}")
+        errors.extend(
+            f"attempt {index} {problem}" for problem in _playwright_attempt_error_errors(item)
+        )
 
     declared = test.get("status")
     if declared is None:
@@ -460,6 +516,9 @@ def _playwright_result_status(test: dict[str, Any]) -> tuple[str, list[str]]:
             f"contradictory status declared={declared!r} expected={expected!r} "
             f"results={attempt_statuses!r}"
         ]
+    if not attempt_statuses:
+        # A test Playwright never started, e.g. after maxFailures: declared "skipped".
+        return "skipped", []
     last = attempt_statuses[-1]
     if last == "interrupted":
         return "interrupted", []
@@ -497,8 +556,54 @@ def _playwright_spec_ok_errors(spec: dict[str, Any], tests: list[Any]) -> list[s
     return []
 
 
+def _playwright_configured_projects(payload: dict[str, Any]) -> tuple[set[str] | None, list[str]]:
+    """Return the project names the report's own config lists, if it carries one."""
+    if "config" not in payload:
+        return None, []
+    config = payload["config"]
+    projects = config.get("projects") if isinstance(config, dict) else None
+    names = [
+        project.get("name") if isinstance(project, dict) else None
+        for project in (projects if isinstance(projects, list) else [None])
+    ]
+    if not all(isinstance(name, str) for name in names):
+        return None, ["Playwright config.projects must be a list of named objects"]
+    return set(names), []
+
+
+def _playwright_project_errors(
+    test: dict[str, Any], expected_project: str | None, configured: set[str] | None
+) -> list[str]:
+    """Bind one test to the project the run was recorded for.
+
+    Playwright writes ``""`` for an unnamed project, which no ``--project`` value can
+    select, so that name is accepted for any recorded project unless the report's
+    config shows that it had no unnamed project.
+    """
+    if "projectName" not in test:
+        return ["test projectName is missing"]
+    name = test["projectName"]
+    if not isinstance(name, str):
+        return [f"test projectName must be a string, got {type(name).__name__}"]
+    errors: list[str] = []
+    if name and expected_project is not None and name != expected_project:
+        errors.append(f"test project {name!r} is not the recorded project {expected_project!r}")
+    if configured is not None and name not in configured:
+        errors.append(f"test project {name!r} is not in config.projects {sorted(configured)!r}")
+    if "projectId" in test:
+        # The id is the name, plus a number when several projects share it.
+        project_id = test["projectId"]
+        if not isinstance(project_id, str) or not re.fullmatch(
+            re.escape(name) + "[0-9]*", project_id
+        ):
+            errors.append(f"test projectId {project_id!r} does not belong to project {name!r}")
+    return errors
+
+
 def parse_playwright_payload(
     payload: Any,
+    *,
+    expected_project: str | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, int], list[str]]:
     errors: list[str] = []
     results: list[dict[str, Any]] = []
@@ -518,6 +623,9 @@ def parse_playwright_payload(
                 errors.append(
                     f"Playwright top-level error [{index}]: {_format_playwright_error(item)}"
                 )
+
+    configured_projects, config_errors = _playwright_configured_projects(payload)
+    errors.extend(config_errors)
 
     suites = payload.get("suites")
     if not isinstance(suites, list):
@@ -590,22 +698,24 @@ def parse_playwright_payload(
                     errors.append(f"duplicate normalized Playwright test id: {test_id}")
                     continue
                 seen_ids.add(test_id)
-                project_name = test.get("projectName")
-                # Playwright writes "" for an unnamed project, so only the type is checked.
-                if project_name is not None and not isinstance(project_name, str):
-                    errors.append(
-                        f"{test_id}: test projectName must be a string, "
-                        f"got {type(project_name).__name__}"
-                    )
                 status, status_errors = _playwright_result_status(test)
-                errors.extend(f"{test_id}: {item}" for item in status_errors)
-                expected_stats["unexpected" if status == "malformed" else test["status"]] += 1
+                errors.extend(
+                    f"{test_id}: {item}"
+                    for item in (
+                        *_playwright_project_errors(test, expected_project, configured_projects),
+                        *status_errors,
+                    )
+                )
+                # Playwright counts each test in the bucket it declares.
+                declared = test.get("status")
+                readable = isinstance(declared, str) and declared in PLAYWRIGHT_DECLARED_STATUSES
+                expected_stats[declared if readable else "unexpected"] += 1
                 attempts = test.get("results") if isinstance(test.get("results"), list) else []
                 results.append(
                     {
                         "test_id": test_id,
                         "status": status,
-                        "project": project_name,
+                        "project": test.get("projectName"),
                         "expected_status": test.get("expectedStatus"),
                         "attempts": [
                             {
@@ -957,7 +1067,13 @@ def validate_raw_artifact(
         errors.append(f"{label} integrity_errors must be a list of strings")
         integrity_errors = ["malformed integrity_errors"]
     if expected_runner == "playwright":
-        payload_results, payload_counts, payload_errors = parse_playwright_payload(payload)
+        project = environment.get("project") if isinstance(environment, dict) else None
+        if not isinstance(project, str):
+            errors.append(f"{label} run.environment.project must be a string")
+            project = None
+        payload_results, payload_counts, payload_errors = parse_playwright_payload(
+            payload, expected_project=project
+        )
         if results != payload_results:
             errors.append(f"{label} results do not exactly match parsed payload")
         if counts != payload_counts:

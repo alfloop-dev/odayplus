@@ -69,7 +69,7 @@ def _artifact(
             "started_at": "2026-07-31T00:00:00Z",
             "ended_at": "2026-07-31T00:01:00Z",
             "exit_code": exit_code,
-            "environment": {"name": "mutation"},
+            "environment": {"name": "mutation", "project": "chromium"},
         },
         "payload": raw_payload,
         "payload_sha256": sha256_bytes(canonical_json_bytes(raw_payload)),
@@ -1674,8 +1674,6 @@ def test_playwright_payload_rejects_non_string_metadata_and_bool_stats() -> None
     _r2, _c2, errors2 = parse_playwright_payload(bad_project)
     assert any("test projectName must be a string, got dict" in e for e in errors2)
 
-    assert parse_playwright_payload(_single_playwright_payload(project_name=""))[2] == []
-
 
 def test_playwright_top_level_errors_block_valid_passing_receipt(tmp_path: Path) -> None:
     payload = _single_playwright_payload(
@@ -2161,6 +2159,429 @@ def test_record_playwright_results_rejects_contradictory_spec_ok_in_real_report(
     assert validate_raw_artifact(artifact, "playwright", require_success=True) == [
         "raw playwright carries integrity errors"
     ]
+
+
+SINGLE_CASE = "tests/e2e/example.spec.ts::single case"
+
+
+def _single_test(payload: dict[str, Any]) -> dict[str, Any]:
+    return payload["suites"][0]["specs"][0]["tests"][0]
+
+
+def _record_over_green(tmp_path: Path, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    """Record a green run, then ``payload``, through the recorder at one output path."""
+    source = {"commit_sha": "a" * 40, "tree_sha": "b" * 40}
+    payload_path = tmp_path / "payload.json"
+    output_path = tmp_path / "raw_playwright_results.json"
+    argv = _recorder_argv(payload_path, output_path, source=source)
+    payload_path.write_text(json.dumps(_single_playwright_payload()), encoding="utf-8")
+    assert record_playwright_main(argv) == 0
+    green = json.loads(output_path.read_text(encoding="utf-8"))
+    assert validate_raw_artifact(green, "playwright", require_success=True) == []
+
+    payload_path.write_text(json.dumps(payload), encoding="utf-8")
+    exit_code = record_playwright_main(argv)
+    return exit_code, json.loads(output_path.read_text(encoding="utf-8"))
+
+
+def _assert_refused_with(tmp_path: Path, payload: dict[str, Any], *problems: str) -> None:
+    """The recorder names exactly ``problems``, and resealing cannot hide them."""
+    expected = [f"{SINGLE_CASE}: {problem}" for problem in problems]
+    exit_code, artifact = _record_over_green(tmp_path, payload)
+    assert exit_code == 1
+    assert artifact["integrity_errors"] == expected
+    assert validate_raw_artifact(artifact, "playwright", require_success=False) == []
+    assert "raw playwright carries integrity errors" in validate_raw_artifact(
+        artifact, "playwright"
+    )
+
+    # Rewrite the artifact as the old green reading and reseal it.
+    artifact["integrity_errors"] = []
+    for result in artifact["results"]:
+        result["status"] = "passed"
+    artifact["counts"] = _counts(artifact["results"], "playwright")
+    seal_normalized(artifact, "normalized_artifact_sha256")
+    assert "raw playwright integrity_errors do not exactly match parsed payload" in (
+        validate_raw_artifact(artifact, "playwright")
+    )
+
+
+@pytest.mark.parametrize(
+    "retry,problem",
+    [
+        (1, "attempt 0 has retry 1, expected 0"),
+        (-1, "attempt 0 has retry -1, expected 0"),
+        (True, "attempt 0 retry must be an integer, got bool"),
+        (False, "attempt 0 retry must be an integer, got bool"),
+        (0.0, "attempt 0 retry must be an integer, got float"),
+        ("0", "attempt 0 retry must be an integer, got str"),
+        (None, "attempt 0 retry must be an integer, got NoneType"),
+        ([0], "attempt 0 retry must be an integer, got list"),
+    ],
+)
+def test_playwright_single_attempt_must_be_retry_zero(
+    tmp_path: Path, retry: Any, problem: str
+) -> None:
+    payload = _single_playwright_payload(
+        attempts=[{"status": "passed", "duration": 1, "retry": retry}]
+    )
+    _assert_refused_with(tmp_path, payload, problem)
+
+
+@pytest.mark.parametrize(
+    "retries,problems",
+    [
+        ((0, 1, 2), []),
+        ((None, None, None), []),
+        (
+            (1, 0, 2),
+            ["attempt 0 has retry 1, expected 0", "attempt 1 has retry 0, expected 1"],
+        ),
+        ((0, 0, 1), ["attempt 1 has retry 0, expected 1", "attempt 2 has retry 1, expected 2"]),
+        ((0, 2, 3), ["attempt 1 has retry 2, expected 1", "attempt 2 has retry 3, expected 2"]),
+        ((None, None, 1), ["attempt 2 has retry 1, expected 2"]),
+    ],
+    ids=["ordered", "absent", "swapped", "repeated", "gap", "partly-absent"],
+)
+def test_playwright_retry_sequence_is_consecutive_from_zero(
+    tmp_path: Path, retries: tuple[int | None, ...], problems: list[str]
+) -> None:
+    attempts: list[dict[str, Any]] = [
+        {"status": status, "duration": 1} for status in ("failed", "failed", "passed")
+    ]
+    for attempt, retry in zip(attempts, retries, strict=True):
+        if retry is not None:
+            attempt["retry"] = retry
+    payload = _single_playwright_payload(
+        declared="flaky",
+        attempts=attempts,
+        stats={"expected": 0, "skipped": 0, "unexpected": 0, "flaky": 1},
+    )
+    if problems:
+        _assert_refused_with(tmp_path, payload, *problems)
+        return
+    exit_code, artifact = _record_over_green(tmp_path, payload)
+    assert exit_code == 1
+    assert artifact["integrity_errors"] == []
+    assert artifact["results"][0]["status"] == "flaky"
+
+
+@pytest.mark.parametrize("error", [{}, {"message": "boom"}, {"value": "'boom'"}])
+@pytest.mark.parametrize("listed", [{}, {"errors": []}], ids=["errors-absent", "errors-empty"])
+def test_playwright_passed_attempt_rejects_any_error_object(
+    tmp_path: Path, error: dict[str, Any], listed: dict[str, Any]
+) -> None:
+    payload = _single_playwright_payload(
+        attempts=[{"status": "passed", "duration": 1, "retry": 0, "error": error, **listed}]
+    )
+    _assert_refused_with(tmp_path, payload, "attempt 0 passed with an error")
+
+
+@pytest.mark.parametrize(
+    "error,type_name",
+    [(False, "bool"), (None, "NoneType"), ("", "str"), ("boom", "str"), (0, "int"), ([], "list")],
+)
+@pytest.mark.parametrize(
+    "status,declared,bucket",
+    [("passed", "expected", "expected"), ("failed", "unexpected", "unexpected")],
+)
+def test_playwright_present_error_must_be_an_object(
+    tmp_path: Path, error: Any, type_name: str, status: str, declared: str, bucket: str
+) -> None:
+    payload = _single_playwright_payload(
+        declared=declared,
+        attempts=[
+            {"status": status, "duration": 1, "retry": 0, "errors": [], "error": error}
+        ],
+        stats={"expected": 0, "skipped": 0, "unexpected": 0, "flaky": 0, bucket: 1},
+    )
+    _assert_refused_with(
+        tmp_path, payload, f"attempt 0 error must be an object, got {type_name}"
+    )
+
+
+_STACK = "Error: boom\n    at /repo/tests/e2e/example.spec.ts:5:47"
+_MISMATCH = "attempt 0 error does not match the first entry of errors"
+
+
+@pytest.mark.parametrize(
+    "fields,problem",
+    [
+        # Shapes Playwright 1.61.1 writes.
+        ({"errors": []}, None),
+        ({"error": {"message": "stopped"}, "errors": [{"message": "stopped"}]}, None),
+        ({"error": {"value": "'text'"}, "errors": [{"message": "'text'"}]}, None),
+        ({"error": {"message": ""}, "errors": [{"message": ""}]}, None),
+        (
+            {
+                "error": {"message": "Error: boom", "stack": _STACK, "snippet": "> 5 |"},
+                "errors": [{"message": f"Error: boom\n\n> 5 |\n{_STACK}"}, {"message": "later"}],
+                "errorLocation": {"file": "example.spec.ts", "line": 5, "column": 47},
+            },
+            None,
+        ),
+        # Shapes it cannot write.
+        ({"error": {"message": "boom"}, "errors": []}, _MISMATCH),
+        ({"error": {"message": "boom"}}, _MISMATCH),
+        ({"error": {}, "errors": [{"message": "boom"}]}, _MISMATCH),
+        ({"error": {"message": "boom"}, "errors": [{"message": "boom and more"}]}, _MISMATCH),
+        ({"error": {"message": "boom"}, "errors": ["boom"]}, _MISMATCH),
+        ({"error": {"message": ["boom"]}, "errors": [{"message": "boom"}]}, _MISMATCH),
+        (
+            {"error": {"message": "Error: boom", "stack": _STACK}, "errors": [{"message": "x"}]},
+            _MISMATCH,
+        ),
+        (
+            {"error": {"message": "b"}, "errors": [{"message": "a"}, {"message": "b"}]},
+            _MISMATCH,
+        ),
+        ({"errors": [{"message": "boom"}]}, "attempt 0 has errors but no error"),
+        ({"errors": None}, "attempt 0 errors must be a list, got NoneType"),
+        ({"errorLocation": {}}, "attempt 0 has an errorLocation but no error"),
+    ],
+)
+def test_playwright_error_is_the_first_of_errors(
+    tmp_path: Path, fields: dict[str, Any], problem: str | None
+) -> None:
+    payload = _single_playwright_payload(
+        declared="unexpected",
+        attempts=[{"status": "failed", "duration": 1, "retry": 0, **fields}],
+        stats={"expected": 0, "skipped": 0, "unexpected": 1, "flaky": 0},
+    )
+    if problem:
+        _assert_refused_with(tmp_path, payload, problem)
+        return
+    exit_code, artifact = _record_over_green(tmp_path, payload)
+    assert exit_code == 1
+    assert artifact["integrity_errors"] == []
+    assert artifact["results"][0]["status"] == "failed"
+
+
+def test_playwright_step_error_a_passing_test_caught_is_not_an_attempt_error(
+    tmp_path: Path,
+) -> None:
+    payload = _single_playwright_payload(
+        attempts=[
+            {
+                "status": "passed",
+                "duration": 1,
+                "retry": 0,
+                "errors": [],
+                "steps": [{"title": "caught", "duration": 1, "error": {"message": "caught"}}],
+            }
+        ]
+    )
+    assert _record_over_green(tmp_path, payload)[0] == 0
+
+
+@pytest.mark.parametrize("expected_status", ["passed", "skipped", "failed"])
+def test_playwright_test_that_never_ran_is_skipped_not_malformed(
+    tmp_path: Path, expected_status: str
+) -> None:
+    payload = _single_playwright_payload(
+        declared="skipped",
+        expected=expected_status,
+        attempts=[],
+        stats={"expected": 0, "skipped": 1, "unexpected": 0, "flaky": 0},
+    )
+    payload["suites"][0]["specs"][0]["ok"] = True
+    exit_code, artifact = _record_over_green(tmp_path, payload)
+    assert exit_code == 1
+    assert artifact["integrity_errors"] == []
+    assert artifact["results"][0]["status"] == "skipped"
+    assert artifact["results"][0]["attempts"] == []
+    assert (artifact["counts"]["skipped"], artifact["counts"]["malformed"]) == (1, 0)
+    assert validate_raw_artifact(artifact, "playwright") == [
+        "raw playwright contains non-passing, skipped, flaky, or malformed results"
+    ]
+
+
+@pytest.mark.parametrize("declared", ["expected", "unexpected", "flaky"])
+def test_playwright_other_outcomes_need_an_attempt(tmp_path: Path, declared: str) -> None:
+    payload = _single_playwright_payload(
+        declared=declared,
+        attempts=[],
+        stats={"expected": 0, "skipped": 0, "unexpected": 0, "flaky": 0, declared: 1},
+    )
+    _assert_refused_with(
+        tmp_path,
+        payload,
+        f"contradictory status declared={declared!r} expected='passed' results=[]",
+    )
+
+
+@pytest.mark.parametrize("declared", ["expected", "skipped"])
+@pytest.mark.parametrize(
+    "results,problem",
+    [
+        ("absent", "test results is missing"),
+        (None, "test results must be a list, got NoneType"),
+        ({}, "test results must be a list, got dict"),
+        ("", "test results must be a list, got str"),
+        (False, "test results must be a list, got bool"),
+    ],
+)
+def test_playwright_results_field_must_be_a_present_list(
+    tmp_path: Path, declared: str, results: Any, problem: str
+) -> None:
+    payload = _single_playwright_payload(
+        declared=declared,
+        stats={"expected": 0, "skipped": 0, "unexpected": 0, "flaky": 0, declared: 1},
+    )
+    if results == "absent":
+        del _single_test(payload)["results"]
+    else:
+        _single_test(payload)["results"] = results
+    _assert_refused_with(tmp_path, payload, problem)
+
+
+@pytest.mark.parametrize(
+    "fields,configured,problems",
+    [
+        # Named and unnamed projects as Playwright 1.61.1 writes them.
+        ({"projectName": "chromium"}, None, []),
+        ({"projectName": "chromium", "projectId": "chromium"}, ["chromium", "firefox"], []),
+        ({"projectName": "chromium", "projectId": "chromium1"}, ["chromium", "chromium"], []),
+        ({"projectName": ""}, None, []),
+        ({"projectName": "", "projectId": ""}, [""], []),
+        (
+            {"projectName": "firefox"},
+            None,
+            ["test project 'firefox' is not the recorded project 'chromium'"],
+        ),
+        (
+            {"projectName": "firefox", "projectId": "firefox"},
+            ["chromium"],
+            [
+                "test project 'firefox' is not the recorded project 'chromium'",
+                "test project 'firefox' is not in config.projects ['chromium']",
+            ],
+        ),
+        (
+            {"projectName": ""},
+            ["chromium"],
+            ["test project '' is not in config.projects ['chromium']"],
+        ),
+        (
+            {"projectName": "chromium", "projectId": "firefox"},
+            ["chromium", "firefox"],
+            ["test projectId 'firefox' does not belong to project 'chromium'"],
+        ),
+        (
+            {"projectName": "chromium", "projectId": None},
+            None,
+            ["test projectId None does not belong to project 'chromium'"],
+        ),
+        ({"projectName": None}, None, ["test projectName must be a string, got NoneType"]),
+        ({}, None, ["test projectName is missing"]),
+    ],
+)
+def test_playwright_results_belong_to_the_recorded_project(
+    tmp_path: Path,
+    fields: dict[str, Any],
+    configured: list[str] | None,
+    problems: list[str],
+) -> None:
+    payload = _single_playwright_payload()
+    test = _single_test(payload)
+    del test["projectName"]
+    test.update(fields)
+    if configured is not None:
+        payload["config"] = {"projects": [{"name": name} for name in configured]}
+    if problems:
+        _assert_refused_with(tmp_path, payload, *problems)
+        return
+    exit_code, artifact = _record_over_green(tmp_path, payload)
+    assert exit_code == 0
+    assert validate_raw_artifact(artifact, "playwright", require_success=True) == []
+
+    # The verifier applies the same binding to a resealed environment.
+    artifact["run"]["environment"]["project"] = "webkit"
+    seal_normalized(artifact, "normalized_artifact_sha256")
+    rebound = validate_raw_artifact(artifact, "playwright")
+    if fields["projectName"]:
+        assert "raw playwright integrity_errors do not exactly match parsed payload" in rebound
+    else:
+        assert rebound == []
+    del artifact["run"]["environment"]["project"]
+    seal_normalized(artifact, "normalized_artifact_sha256")
+    assert validate_raw_artifact(artifact, "playwright") == [
+        "raw playwright run.environment.project must be a string"
+    ]
+
+
+@pytest.mark.parametrize(
+    "config", [None, [], {}, {"projects": None}, {"projects": ["chromium"]}, {"projects": [{}]}]
+)
+def test_playwright_config_projects_must_be_readable(tmp_path: Path, config: Any) -> None:
+    payload = _single_playwright_payload()
+    payload["config"] = config
+    exit_code, artifact = _record_over_green(tmp_path, payload)
+    assert exit_code == 1
+    assert artifact["integrity_errors"] == [
+        "Playwright config.projects must be a list of named objects"
+    ]
+
+
+@pytest.mark.parametrize(
+    "mutate,problem",
+    [
+        pytest.param(
+            lambda test: test["results"][0].update(retry=1),
+            "attempt 0 has retry 1, expected 0",
+            id="retry",
+        ),
+        pytest.param(
+            lambda test: test.update(projectName="firefox", projectId="firefox"),
+            "test project 'firefox' is not the recorded project 'chromium'",
+            id="project",
+        ),
+        pytest.param(
+            lambda test: test["results"][0].update(error={}),
+            "attempt 0 passed with an error",
+            id="error-empty-object",
+        ),
+        pytest.param(
+            lambda test: test["results"][0].update(error=False),
+            "attempt 0 error must be an object, got bool",
+            id="error-false",
+        ),
+    ],
+)
+def test_resealed_receipt_packet_rejects_results_playwright_cannot_write(
+    tmp_path: Path, mutate: Any, problem: str
+) -> None:
+    repo = _clone_packet_repo(tmp_path)
+    path = repo / RAW_PLAYWRIGHT_PATH
+    artifact = json.loads(path.read_text(encoding="utf-8"))
+    assert validate_receipt_packet(repo, allow_worktree_evidence=True) == []
+
+    mutate(_single_test(artifact["payload"]))
+    artifact["payload_sha256"] = sha256_bytes(canonical_json_bytes(artifact["payload"]))
+    seal_normalized(artifact, "normalized_artifact_sha256")
+    path.write_text(json.dumps(artifact), encoding="utf-8")
+    assert generate_receipt(repo)["status"] == "failed"
+    assert any(
+        "integrity_errors do not exactly match parsed payload" in error
+        for error in validate_receipt_packet(repo, allow_worktree_evidence=True)
+    )
+
+    results, _counts_unused, integrity_errors = parse_playwright_payload(
+        artifact["payload"], expected_project="chromium"
+    )
+    assert any(problem in error for error in integrity_errors)
+    artifact.update(
+        results=results,
+        counts=_counts(results, "playwright"),
+        integrity_errors=integrity_errors,
+    )
+    seal_normalized(artifact, "normalized_artifact_sha256")
+    path.write_text(json.dumps(artifact), encoding="utf-8")
+    assert generate_receipt(repo)["status"] == "failed"
+    assert any(
+        "carries integrity errors" in error
+        for error in validate_receipt_packet(repo, allow_worktree_evidence=True)
+    )
 
 
 def test_record_playwright_results_cli_removes_stale_output_on_bad_utf8(tmp_path: Path) -> None:
