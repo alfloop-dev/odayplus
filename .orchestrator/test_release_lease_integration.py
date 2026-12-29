@@ -16,6 +16,8 @@ import supervisor
 from common import validate_config
 
 from delivery_toolchain.release.release_lease import (
+    MAX_TTL_SECONDS,
+    NOT_BEFORE_SKEW_SECONDS,
     LeaseStateError,
     LeaseStateStore,
     build_lease,
@@ -282,8 +284,31 @@ def _damage_current_lease(harness: dict, lease: dict, condition: str) -> None:
     record = harness["store"].get(lease["lease_id"])
     if condition == "bad_signature":
         record["lease"]["signature"]["value"] = "00" * 64
+    elif condition == "non_hex_signature_value":
+        record["lease"]["signature"]["value"] = "test-only-not-hex-zzz"
+    elif condition == "non_string_signature_value":
+        record["lease"]["signature"]["value"] = 12345
+    elif condition == "non_object_signature":
+        record["lease"]["signature"] = "test-only-raw-sig-block"
+    elif condition == "missing_signature":
+        record["lease"].pop("signature")
     elif condition == "unencodable_field":
         record["lease"]["release_id"] = _UNENCODABLE
+    elif condition == "reversed_window":
+        record["lease"].update({"issued_at": NOW.isoformat(), "expires_at": NOW.isoformat()})
+        record["lease"]["signature"] = sign_lease(record["lease"], private_key=harness["private_key"])
+    elif condition == "not_before_exceeded":
+        record["lease"].update({
+            "issued_at": (NOW + timedelta(seconds=NOT_BEFORE_SKEW_SECONDS, microseconds=1)).isoformat(),
+            "expires_at": (NOW + timedelta(minutes=5)).isoformat(),
+        })
+        record["lease"]["signature"] = sign_lease(record["lease"], private_key=harness["private_key"])
+    elif condition == "max_ttl_exceeded":
+        record["lease"].update({
+            "issued_at": NOW.isoformat(),
+            "expires_at": (NOW + timedelta(seconds=MAX_TTL_SECONDS, microseconds=1)).isoformat(),
+        })
+        record["lease"]["signature"] = sign_lease(record["lease"], private_key=harness["private_key"])
     else:
         record["lease"].update(_SIGNED_BAD_WINDOWS[condition])
         record["lease"]["signature"] = sign_lease(record["lease"], private_key=harness["private_key"])
@@ -2416,6 +2441,17 @@ _SIGNED_BAD_WINDOWS = {
         ("overflow_issued", "historical lease timestamps cannot establish expiry"),
         ("overflow_expires", "historical lease timestamps cannot establish expiry"),
         ("unencodable_field", "historical lease signature cannot be verified"),
+        ("non_hex_signature_value", "historical lease signature cannot be verified"),
+        ("non_object_signature", "historical lease signature cannot be verified"),
+        ("not_before_within", "another approval has an active durable lease"),
+        ("not_before_equal", "another approval has an active durable lease"),
+        ("not_before_exceeded", "historical lease validity window is invalid"),
+        ("max_ttl_within_active", "another approval has an active durable lease"),
+        ("max_ttl_equal_active", "another approval has an active durable lease"),
+        ("max_ttl_exceeded_active", "historical lease validity window is invalid"),
+        ("max_ttl_within_expired", None),
+        ("max_ttl_equal_expired", None),
+        ("max_ttl_exceeded_expired", "historical lease validity window is invalid"),
     ],
 )
 def test_default_entry_new_approval_after_dispatched_history(
@@ -2432,11 +2468,23 @@ def test_default_entry_new_approval_after_dispatched_history(
     assert default_entry["calls"] == ["secret", "dispatch"]
 
     later = NOW + timedelta(minutes=6)
+    old_issued = datetime.fromisoformat(old_lease["issued_at"])
     old_expiry = datetime.fromisoformat(old_lease["expires_at"])
     if condition in {"active", "noncanonical_expired_state_active"}:
         later = NOW + timedelta(minutes=1)
     elif condition in _EXPIRY_BOUNDARY:
         later = old_expiry + _EXPIRY_BOUNDARY[condition]
+    elif condition in {
+        "max_ttl_within_active", "max_ttl_equal_active", "max_ttl_exceeded_active",
+        "max_ttl_within_expired", "max_ttl_equal_expired", "max_ttl_exceeded_expired",
+    }:
+        ttl_offset = (
+            timedelta(microseconds=-1) if "_within_" in condition
+            else timedelta(0) if "_equal_" in condition
+            else timedelta(microseconds=1)
+        )
+        old_expiry = old_issued + timedelta(seconds=MAX_TTL_SECONDS) + ttl_offset
+        later = old_expiry + (timedelta(microseconds=1) if condition.endswith("_expired") else timedelta(0))
     if condition == "missing_key":
         monkeypatch.delenv("ODP_RELEASE_LEASE_PUBLIC_KEY")
     elif condition == "invalid_key":
@@ -2448,12 +2496,33 @@ def test_default_entry_new_approval_after_dispatched_history(
     prior = harness["store"].get(old_lease["lease_id"])
     if condition == "bad_signature":
         prior["lease"]["signature"]["value"] = "00" * 64
+    elif condition == "non_hex_signature_value":
+        prior["lease"]["signature"]["value"] = "test-only-not-hex-zzz"
+    elif condition == "non_object_signature":
+        prior["lease"]["signature"] = "test-only-raw-sig-block"
     elif condition in {"bad_timestamp", "reversed_window"}:
         prior["lease"]["expires_at"] = (
             "test-only-invalid-time" if condition == "bad_timestamp" else old_lease["issued_at"]
         )
         # Sign deliberately malformed test timestamps so this reaches the time
         # check rather than being rejected earlier by signature verification.
+        prior["lease"]["signature"] = sign_lease(prior["lease"], private_key=harness["private_key"])
+    elif condition in {"not_before_within", "not_before_equal", "not_before_exceeded"}:
+        skew_offset = (
+            timedelta(microseconds=-1) if condition.endswith("_within")
+            else timedelta(0) if condition.endswith("_equal")
+            else timedelta(microseconds=1)
+        )
+        prior["lease"]["issued_at"] = (
+            later + timedelta(seconds=NOT_BEFORE_SKEW_SECONDS) + skew_offset
+        ).isoformat()
+        prior["lease"]["expires_at"] = (later + timedelta(minutes=5)).isoformat()
+        prior["lease"]["signature"] = sign_lease(prior["lease"], private_key=harness["private_key"])
+    elif condition in {
+        "max_ttl_within_active", "max_ttl_equal_active", "max_ttl_exceeded_active",
+        "max_ttl_within_expired", "max_ttl_equal_expired", "max_ttl_exceeded_expired",
+    }:
+        prior["lease"]["expires_at"] = old_expiry.isoformat()
         prior["lease"]["signature"] = sign_lease(prior["lease"], private_key=harness["private_key"])
     elif condition in _SIGNED_BAD_WINDOWS:
         prior["lease"].update(_SIGNED_BAD_WINDOWS[condition])
@@ -2498,9 +2567,7 @@ def test_default_entry_new_approval_after_dispatched_history(
         assert len(harness["store"].list_records()) == 1
         public_output = json.dumps(record) + harness["activity_path"].read_text()
         assert old_lease["signature"]["value"] not in public_output
-        assert "test-only-unknown-state" not in public_output
-        assert "test-only-invalid-time" not in public_output
-        assert "test-only-unencodable" not in public_output
+        assert "test-only-" not in public_output
     before = harness["status_path"].read_bytes(), harness["activity_path"].read_bytes()
     # Even restoring material does not retry a blocked fingerprint.
     monkeypatch.setenv("ODP_RELEASE_LEASE_PUBLIC_KEY", harness["public_pem"].decode())
@@ -2510,6 +2577,13 @@ def test_default_entry_new_approval_after_dispatched_history(
 
 _CONFLICT = "current approval durable lease reconciliation conflict"
 _BAD_SIGNATURE = "lease signature does not verify against the configured public key"
+_BAD_SIGNATURE_FORMAT = "lease signature format is invalid"
+_BAD_TIMESTAMP_FORMAT = "lease timestamp must be RFC3339 with a timezone"
+_TIMESTAMP_OVERFLOW = "lease timestamps are outside the comparable range"
+_INVALID_WINDOW = "lease validity window is invalid"
+_MAX_TTL_EXCEEDED = "lease validity window exceeds maximum TTL"
+_NOT_YET_VALID = "lease is not yet valid"
+_HISTORICAL_INVALID_WINDOW = "historical lease validity window is invalid"
 
 
 @pytest.mark.parametrize(
@@ -2518,10 +2592,19 @@ _BAD_SIGNATURE = "lease signature does not verify against the configured public 
         ("valid", None),
         ("missing_key", ["lease reconciliation verification material is unavailable"]),
         ("bad_signature", [_CONFLICT, _BAD_SIGNATURE]),
-        # The damaged release_id also no longer matches the manifest.
-        ("unencodable_field", [_CONFLICT, _BAD_SIGNATURE, "lease validation failed"]),
-        ("naive_expires", [_CONFLICT, "lease validation failed"]),
-        ("overflow_expires", [_CONFLICT, "lease validation failed"]),
+        ("non_hex_signature_value", [_CONFLICT, _BAD_SIGNATURE_FORMAT]),
+        ("non_string_signature_value", [_CONFLICT, _BAD_SIGNATURE_FORMAT]),
+        ("non_object_signature", [_CONFLICT, _BAD_SIGNATURE_FORMAT]),
+        ("missing_signature", [_CONFLICT, _BAD_SIGNATURE_FORMAT]),
+        ("unencodable_field", [_CONFLICT, _BAD_SIGNATURE]),
+        ("naive_issued", [_CONFLICT, _BAD_TIMESTAMP_FORMAT]),
+        ("naive_expires", [_CONFLICT, _BAD_TIMESTAMP_FORMAT]),
+        ("naive_window", [_CONFLICT, _BAD_TIMESTAMP_FORMAT]),
+        ("overflow_issued", [_CONFLICT, _TIMESTAMP_OVERFLOW]),
+        ("overflow_expires", [_CONFLICT, _TIMESTAMP_OVERFLOW]),
+        ("reversed_window", [_CONFLICT, _INVALID_WINDOW]),
+        ("not_before_exceeded", [_CONFLICT, _NOT_YET_VALID]),
+        ("max_ttl_exceeded", [_CONFLICT, _MAX_TTL_EXCEEDED]),
         ("duplicate", [_CONFLICT, "multiple conflicting durable leases were found"]),
     ],
 )
@@ -2534,10 +2617,21 @@ def test_default_entry_interrupted_issuance_recovery(
     assert _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]["state"] == "issuing"
     assert default_entry["calls"] == ["secret"]
     lease = harness["store"].list_records()[0]["lease"]
+    tampered_times: list[str] = []
     if condition == "missing_key":
         monkeypatch.delenv("ODP_RELEASE_LEASE_PUBLIC_KEY")
     elif condition != "valid":
         _damage_current_lease(harness, lease, condition)
+        if condition in {
+            "naive_issued", "naive_expires", "naive_window",
+            "overflow_issued", "overflow_expires",
+            "not_before_exceeded", "max_ttl_exceeded",
+        }:
+            damaged = harness["store"].get(lease["lease_id"])["lease"]
+            tampered_times = [
+                v for k in ("issued_at", "expires_at")
+                if isinstance((v := damaged.get(k)), str) and v != lease.get(k)
+            ]
     assert run()
     record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
     if condition == "valid":
@@ -2547,9 +2641,15 @@ def test_default_entry_interrupted_issuance_recovery(
     else:
         assert record["state"] == "blocked"
         assert record["receipt"]["errors"] == expected
+        assert "lease validation failed" not in record["receipt"]["errors"]
         assert default_entry["calls"] == ["secret"]
-        assert "test-only-unencodable" not in json.dumps(record) + harness["activity_path"].read_text()
+        public_output = json.dumps(record) + harness["activity_path"].read_text()
+        assert "test-only-" not in public_output
+        for raw_ts in tampered_times:
+            assert raw_ts not in public_output
+    before = harness["status_path"].read_bytes(), harness["activity_path"].read_bytes()
     assert not run()
+    assert before == (harness["status_path"].read_bytes(), harness["activity_path"].read_bytes())
     assert default_entry["calls"] == (["secret", "dispatch"] if condition == "valid" else ["secret"])
 
 
@@ -2579,6 +2679,9 @@ _MULTIPLE = "multiple conflicting durable leases were found"
         ("active", [_MULTIPLE, _OTHER_ACTIVE]),
         ("naive_expires", [_MULTIPLE, "historical lease timestamps cannot establish expiry"]),
         ("unencodable_field", [_MULTIPLE, "historical lease signature cannot be verified"]),
+        ("not_before_exceeded", [_MULTIPLE, _HISTORICAL_INVALID_WINDOW]),
+        ("max_ttl_exceeded_active", [_MULTIPLE, _HISTORICAL_INVALID_WINDOW]),
+        ("max_ttl_exceeded_expired", [_MULTIPLE, _HISTORICAL_INVALID_WINDOW]),
         # Two leases for this approval are a conflict of its own, and are named so.
         ("active_and_duplicate", [_CONFLICT, _MULTIPLE, _OTHER_ACTIVE]),
         ("unknown_state", ["durable lease state is unknown"]),
@@ -2610,6 +2713,18 @@ def test_default_entry_interrupted_recovery_refuses_other_approval_conflict(
         other["lease"]["signature"] = sign_lease(other["lease"], private_key=harness["private_key"])
         if condition == "active_and_duplicate":
             _damage_current_lease(harness, current, "duplicate")
+    elif condition == "not_before_exceeded":
+        other["lease"]["issued_at"] = (later + timedelta(seconds=NOT_BEFORE_SKEW_SECONDS, microseconds=1)).isoformat()
+        other["lease"]["expires_at"] = (later + timedelta(minutes=5)).isoformat()
+        other["lease"]["signature"] = sign_lease(other["lease"], private_key=harness["private_key"])
+    elif condition == "max_ttl_exceeded_active":
+        other["lease"]["issued_at"] = (later - timedelta(seconds=MAX_TTL_SECONDS, microseconds=1)).isoformat()
+        other["lease"]["expires_at"] = later.isoformat()
+        other["lease"]["signature"] = sign_lease(other["lease"], private_key=harness["private_key"])
+    elif condition == "max_ttl_exceeded_expired":
+        other["lease"]["issued_at"] = (later - timedelta(seconds=MAX_TTL_SECONDS, microseconds=2)).isoformat()
+        other["lease"]["expires_at"] = (later - timedelta(microseconds=1)).isoformat()
+        other["lease"]["signature"] = sign_lease(other["lease"], private_key=harness["private_key"])
     elif condition in _SIGNED_BAD_WINDOWS:
         other["lease"].update(_SIGNED_BAD_WINDOWS[condition])
         other["lease"]["signature"] = sign_lease(other["lease"], private_key=harness["private_key"])
@@ -2623,14 +2738,16 @@ def test_default_entry_interrupted_recovery_refuses_other_approval_conflict(
     record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
     assert record["state"] == "blocked"
     assert record["receipt"]["errors"] == expected
-    assert "test-only-un" not in json.dumps(record) + harness["activity_path"].read_text()
+    assert "test-only-" not in json.dumps(record) + harness["activity_path"].read_text()
     assert harness["store"].get(old_lease["lease_id"]) == other
     # Existing cleanup: this approval's undispatched lease is revoked, except
     # beside an unknown state, where no record is touched.
     unknown = expected == ["durable lease state is unknown"]
     assert harness["store"].get(current["lease_id"])["state"] == ("issued" if unknown else "revoked")
     assert len(harness["store"].list_records()) == (3 if condition == "active_and_duplicate" else 2)
+    before = harness["status_path"].read_bytes(), harness["activity_path"].read_bytes()
     assert not run(now=later)
+    assert before == (harness["status_path"].read_bytes(), harness["activity_path"].read_bytes())
     assert default_entry["calls"] == ["secret", "dispatch", "secret"]
 
 
@@ -2649,9 +2766,19 @@ def test_default_entry_new_request_without_history_needs_no_verification_key(
     [
         ("missing_key", ["lease reconciliation verification material is unavailable"]),
         ("bad_signature", [_CONFLICT, _BAD_SIGNATURE]),
+        ("non_hex_signature_value", [_CONFLICT, _BAD_SIGNATURE_FORMAT]),
+        ("non_string_signature_value", [_CONFLICT, _BAD_SIGNATURE_FORMAT]),
+        ("non_object_signature", [_CONFLICT, _BAD_SIGNATURE_FORMAT]),
+        ("missing_signature", [_CONFLICT, _BAD_SIGNATURE_FORMAT]),
         ("unencodable_field", [_CONFLICT, _BAD_SIGNATURE]),
-        ("naive_expires", [_CONFLICT, "lease validation failed"]),
-        ("overflow_expires", [_CONFLICT, "lease validation failed"]),
+        ("naive_issued", [_CONFLICT, _BAD_TIMESTAMP_FORMAT]),
+        ("naive_expires", [_CONFLICT, _BAD_TIMESTAMP_FORMAT]),
+        ("naive_window", [_CONFLICT, _BAD_TIMESTAMP_FORMAT]),
+        ("overflow_issued", [_CONFLICT, _TIMESTAMP_OVERFLOW]),
+        ("overflow_expires", [_CONFLICT, _TIMESTAMP_OVERFLOW]),
+        ("reversed_window", [_CONFLICT, _INVALID_WINDOW]),
+        ("not_before_exceeded", [_CONFLICT, _NOT_YET_VALID]),
+        ("max_ttl_exceeded", [_CONFLICT, _MAX_TTL_EXCEEDED]),
         ("duplicate", [_CONFLICT]),
     ],
 )
@@ -2663,17 +2790,35 @@ def test_default_entry_fresh_current_lease_conflict(
     task_status = _read_status(harness)
     task_status["tasks"][1].pop(bridge.ISSUANCE_FIELD)
     harness["status_path"].write_text(json.dumps(task_status), encoding="utf-8")
+    lease = harness["store"].list_records()[0]["lease"]
+    tampered_times: list[str] = []
     if condition == "missing_key":
         monkeypatch.delenv("ODP_RELEASE_LEASE_PUBLIC_KEY")
     else:
-        _damage_current_lease(harness, harness["store"].list_records()[0]["lease"], condition)
+        _damage_current_lease(harness, lease, condition)
+        if condition in {
+            "naive_issued", "naive_expires", "naive_window",
+            "overflow_issued", "overflow_expires",
+            "not_before_exceeded", "max_ttl_exceeded",
+        }:
+            damaged = harness["store"].get(lease["lease_id"])["lease"]
+            tampered_times = [
+                v for k in ("issued_at", "expires_at")
+                if isinstance((v := damaged.get(k)), str) and v != lease.get(k)
+            ]
     assert default_entry["run"]()
     result = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
     assert result["state"] == "blocked"
     assert result["receipt"]["errors"] == expected
-    assert "test-only-unencodable" not in json.dumps(result) + harness["activity_path"].read_text()
+    assert "lease validation failed" not in result["receipt"]["errors"]
+    public_output = json.dumps(result) + harness["activity_path"].read_text()
+    assert "test-only-" not in public_output
+    for raw_ts in tampered_times:
+        assert raw_ts not in public_output
     assert default_entry["calls"] == ["secret", "dispatch"]
+    before = harness["status_path"].read_bytes(), harness["activity_path"].read_bytes()
     assert not default_entry["run"]()
+    assert before == (harness["status_path"].read_bytes(), harness["activity_path"].read_bytes())
     assert default_entry["calls"] == ["secret", "dispatch"]
 
 
@@ -2700,9 +2845,22 @@ def test_sanitize_errors_state_store_sentinel_mapping() -> None:
     """_sanitize_errors maps known diagnostic categories to safe sentinel codes."""
     test_cases = [
         ("BEGIN PRIVATE KEY\nMIIEvAIBAD...", "private key error"),
+        ("lease.signature must be an object with algorithm, key_id, and value", "lease signature format is invalid"),
+        ("lease.signature.value is not valid hex", "lease signature format is invalid"),
+        ("lease.signature.value must be a hex string", "lease signature format is invalid"),
+        ("lease missing required field: signature", "lease signature format is invalid"),
         ("algorithm Ed25519 does not match signature expectation", "lease signature algorithm is invalid"),
         ("key_id abc123 does not match expected signature key", "lease signature key_id does not match configured verification key"),
         ("InvalidSignature: hash mismatch", "lease signature does not verify against the configured public key"),
+        ("lease.issued_at must be an RFC3339 timestamp with a timezone", "lease timestamp must be RFC3339 with a timezone"),
+        ("lease.expires_at must be an RFC3339 timestamp with a timezone", "lease timestamp must be RFC3339 with a timezone"),
+        ("lease missing required field: issued_at", "lease timestamp must be RFC3339 with a timezone"),
+        ("lease missing required field: expires_at", "lease timestamp must be RFC3339 with a timezone"),
+        ("lease timestamps are outside the comparable range", "lease timestamps are outside the comparable range"),
+        ("lease.expires_at must be after lease.issued_at", "lease validity window is invalid"),
+        ("lease validity window exceeds the maximum 86400 seconds", "lease validity window exceeds maximum TTL"),
+        ("lease is not valid until 2099-01-01T00:00:00+00:00; current time is 2026-09-04T12:00:00+00:00", "lease is not yet valid"),
+        ("durable lease release_id does not match manifest", "durable lease release_id does not match manifest"),
         ("lease.schema_version must be 1; actual value does not match", "lease schema_version does not match expected version"),
         ("durable lease state lookup failed", "durable lease state lookup failed"),
         ("permission denied reading gs://bucket/prefix", "lease state store access denied"),
@@ -2711,6 +2869,11 @@ def test_sanitize_errors_state_store_sentinel_mapping() -> None:
         result = bridge._sanitize_errors([raw])
         assert len(result) == 1, f"Expected 1 result for {raw!r}, got {result}"
         assert result[0] == expected_sentinel, f"For {raw!r}: expected {expected_sentinel!r}, got {result[0]!r}"
+        assert "2099-01-01T00:00:00+00:00" not in result[0]
+    assert bridge._sanitize_errors([
+        "lease.issued_at must be an RFC3339 timestamp with a timezone",
+        "lease.expires_at must be an RFC3339 timestamp with a timezone",
+    ]) == ["lease timestamp must be RFC3339 with a timezone"]
 
 
 def test_fresh_issuance_succeeds_when_historical_prior_approval_lease_is_expired(harness: dict) -> None:

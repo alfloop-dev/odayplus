@@ -43,7 +43,7 @@ from delivery_toolchain.release.release_lease import (
     Ed25519PublicKey,
     LeaseError,
     LeaseStateStore,
-    _parse_timestamp,
+    _validity_window_errors,
     build_receipt,
     lineage_recovery_errors,
     load_private_key_material,
@@ -83,6 +83,7 @@ _FINAL_NO_RETRY_STATES = {"issued", "dispatched", "dispatch_unknown", "expired_b
 _VERIFICATION_MATERIAL_UNAVAILABLE = "lease reconciliation verification material is unavailable"
 _HISTORICAL_SIGNATURE_UNVERIFIABLE = "historical lease signature cannot be verified"
 _HISTORICAL_TIMESTAMPS_UNCERTAIN = "historical lease timestamps cannot establish expiry"
+_HISTORICAL_VALIDITY_WINDOW_INVALID = "historical lease validity window is invalid"
 _OTHER_APPROVAL_ACTIVE = "another approval has an active durable lease"
 _CURRENT_LEASE_CONFLICT = "current approval durable lease reconciliation conflict"
 _UNKNOWN_LEASE_STATE = "durable lease state is unknown"
@@ -90,6 +91,7 @@ _RECONCILIATION_DIAGNOSTICS = frozenset({
     _VERIFICATION_MATERIAL_UNAVAILABLE,
     _HISTORICAL_SIGNATURE_UNVERIFIABLE,
     _HISTORICAL_TIMESTAMPS_UNCERTAIN,
+    _HISTORICAL_VALIDITY_WINDOW_INVALID,
     _OTHER_APPROVAL_ACTIVE,
     _CURRENT_LEASE_CONFLICT,
     _UNKNOWN_LEASE_STATE,
@@ -412,6 +414,14 @@ def _sanitize_errors(errors: list[str]) -> list[str]:
         # Bearer / key material sentinels
         (lambda t: "BEGIN PRIVATE KEY" in t or "BEGIN ED25519 PRIVATE KEY" in t,
          "private key error"),
+        # Signature format sentinel (must precede algorithm/key_id because
+        # "lease.signature must be an object with algorithm, key_id, and value"
+        # mentions both words).
+        (lambda t: (
+            "lease.signature must be an object" in t.lower()
+            or "lease.signature.value" in t.lower()
+            or t.lower() == "lease missing required field: signature"
+        ), "lease signature format is invalid"),
         # Signature verification sentinels
         (lambda t: "algorithm" in t.lower() and "signature" in t.lower(),
          "lease signature algorithm is invalid"),
@@ -419,6 +429,25 @@ def _sanitize_errors(errors: list[str]) -> list[str]:
          "lease signature key_id does not match configured verification key"),
         (lambda t: "signature does not verify" in t.lower() or "invalidsignature" in t.lower(),
          "lease signature does not verify against the configured public key"),
+        # Timestamp, validity-window, and attested release binding sentinels
+        # (must precede the generic expired/expiry sentinel).
+        (lambda t: (
+            "must be an rfc3339 timestamp with a timezone" in t.lower()
+            or t.lower() in {
+                "lease missing required field: issued_at",
+                "lease missing required field: expires_at",
+            }
+        ), "lease timestamp must be RFC3339 with a timezone"),
+        (lambda t: "timestamps are outside the comparable range" in t.lower(),
+         "lease timestamps are outside the comparable range"),
+        (lambda t: "lease.expires_at must be after lease.issued_at" in t.lower(),
+         "lease validity window is invalid"),
+        (lambda t: "lease validity window exceeds the maximum" in t.lower(),
+         "lease validity window exceeds maximum TTL"),
+        (lambda t: "lease is not valid until" in t.lower(),
+         "lease is not yet valid"),
+        (lambda t: "durable lease release_id does not match manifest" in t.lower(),
+         "durable lease release_id does not match manifest"),
         # Schema version sentinel
         (lambda t: "schema_version" in t.lower() and ("must be" in t.lower() or "does not match" in t.lower()),
          "lease schema_version does not match expected version"),
@@ -464,6 +493,10 @@ def _sanitize_errors(errors: list[str]) -> list[str]:
          "manifest_run_id format is invalid"),
     ]
 
+    def _append_unique(message: str) -> None:
+        if message not in sanitized:
+            sanitized.append(message)
+
     sanitized: list[str] = []
     for err in errors:
         if not isinstance(err, str):
@@ -472,23 +505,23 @@ def _sanitize_errors(errors: list[str]) -> list[str]:
         if not text:
             continue
         if text in _RECONCILIATION_DIAGNOSTICS:
-            sanitized.append(text)
+            _append_unique(text)
             continue
 
         matched = False
         for predicate, sentinel in _SENTINEL_MAP:
             try:
                 if predicate(text):
-                    sanitized.append(sentinel)
+                    _append_unique(sentinel)
                     matched = True
                     break
             except Exception:
-                sanitized.append("error diagnostic unavailable")
+                _append_unique("error diagnostic unavailable")
                 matched = True
                 break
 
         if not matched:
-            sanitized.append("lease validation failed")
+            _append_unique("lease validation failed")
     return sanitized
 
 
@@ -1119,20 +1152,24 @@ def _historical_lease_conflict(
     try:
         if signature_errors(stored_lease, public_key=public_key):
             return _HISTORICAL_SIGNATURE_UNVERIFIABLE
-        # The verifier's own parser: a timestamp without a timezone is no timestamp.
-        issued_at = _parse_timestamp(stored_lease.get("issued_at"))
-        expires_at = _parse_timestamp(stored_lease.get("expires_at"))
+        # Reuse canonical validity-window rules so skew and max-TTL bounds match verify_lease.
+        window_errors = _validity_window_errors(stored_lease, now.astimezone(UTC))
     except UnicodeEncodeError:
         # Text with no UTF-8 encoding has no signed bytes to verify.
         return _HISTORICAL_SIGNATURE_UNVERIFIABLE
     except OverflowError:
         return _HISTORICAL_TIMESTAMPS_UNCERTAIN
-    if issued_at is None or expires_at is None or expires_at <= issued_at:
-        return _HISTORICAL_TIMESTAMPS_UNCERTAIN
-    # Same edge as verify_lease: a lease is still admissible at expires_at itself.
-    if now <= expires_at:
+    if not window_errors:
         return _OTHER_APPROVAL_ACTIVE
-    return None
+    if len(window_errors) == 1 and window_errors[0].startswith("lease expired at "):
+        return None
+    if any(
+        "must be an rfc3339 timestamp with a timezone" in err.lower()
+        or "lease.expires_at must be after lease.issued_at" in err.lower()
+        for err in window_errors
+    ):
+        return _HISTORICAL_TIMESTAMPS_UNCERTAIN
+    return _HISTORICAL_VALIDITY_WINDOW_INVALID
 
 
 def _current_lease_errors(
@@ -1498,7 +1535,7 @@ def process_release_lease_issuance(
                 fingerprint=fingerprint,
                 now=current_time(),
             )
-            if isinstance(manifest, dict) and stored_lease.get("release_id") != manifest.get("release_id"):
+            if not verify_errs and isinstance(manifest, dict) and stored_lease.get("release_id") != manifest.get("release_id"):
                 verify_errs.append("durable lease release_id does not match manifest")
 
             combined_errors = errors + ([_CURRENT_LEASE_CONFLICT] if verify_errs else []) + verify_errs
