@@ -5961,7 +5961,7 @@ class AssignmentAuditReaderTests(unittest.TestCase):
     def test_io_errors_propagate_in_legacy_mode_and_are_chained_in_strict_mode(self) -> None:
         self.log_file.write_text('{"type": "assign"}\n', encoding="utf-8")
         error = PermissionError("canonical activity log is not readable")
-        with mock.patch.object(Path, "read_text", side_effect=error):
+        with mock.patch.object(Path, "read_bytes", side_effect=error):
             with self.assertRaises(PermissionError) as legacy:
                 ai_status.load_logs()
             self.assertIs(legacy.exception, error)
@@ -5979,6 +5979,56 @@ class AssignmentAuditReaderTests(unittest.TestCase):
             ai_status.load_logs(strict=True)
         self.assertIsInstance(strict.exception.__cause__, UnicodeDecodeError)
         self.assertEqual(self.log_file.read_bytes(), content)
+
+    def test_unicode_line_separators_and_physical_jsonl_boundaries(self) -> None:
+        for ch, utf8_seq in (
+            ("\u0085", b"\xc2\x85"),
+            ("\u2028", b"\xe2\x80\xa8"),
+            ("\u2029", b"\xe2\x80\xa9"),
+        ):
+            with self.subTest(char=repr(ch)):
+                self.log_file.unlink(missing_ok=True)
+                entry = {"type": "note", "message": f"before{ch}after"}
+                ai_status.append_log(entry)
+                raw = self.log_file.read_bytes()
+                self.assertIn(utf8_seq, raw)
+                self.assertEqual(ai_status.load_logs(strict=True), [entry])
+                self.assertEqual(ai_status.load_logs(), [entry])
+
+        entries = [
+            {"type": "assign", "message": "a\u0085b"},
+            {"type": "blocker", "message": "c\u2028d"},
+            {"type": "note", "message": "e\u2029f"},
+        ]
+        lines = [json.dumps(e, ensure_ascii=False).encode("utf-8") for e in entries]
+        for label, payload in (
+            ("lf", b"\n".join(lines) + b"\n"),
+            ("crlf", b"\r\n".join(lines) + b"\r\n"),
+            ("no_trailing_newline", b"\n".join(lines)),
+            ("blank_lines_lf", b"\n  \t \n" + b"\n\n".join(lines) + b"\n"),
+            ("blank_lines_crlf", b"\r\n \t \r\n" + b"\r\n\r\n".join(lines) + b"\r\n"),
+        ):
+            with self.subTest(ending=label):
+                self.log_file.write_bytes(payload)
+                self.assertEqual(ai_status.load_logs(strict=True), entries)
+                self.assertEqual(ai_status.load_logs(), entries)
+
+        corrupt_cases = (
+            ("malformed_json", b"{bad\n", "malformed JSON in canonical activity log line 1"),
+            ("non_object_list", b"[]\n", "non-object entry in canonical activity log line 1"),
+            ("non_object_string", b'"str"\n', "non-object entry in canonical activity log line 1"),
+            ("bare_cr_separator", b'{"a": 1}\r{"b": 2}\n', "malformed JSON in canonical activity log line 1"),
+            ("unescaped_cr_in_string", b'{"m": "a\rb"}\n', "malformed JSON in canonical activity log line 1"),
+            ("lone_u2028_line", "\u2028\n".encode("utf-8"), "malformed JSON in canonical activity log line 1"),
+            ("trailing_u2028", '{"a": 1}\u2028\n'.encode("utf-8"), "malformed JSON in canonical activity log line 1"),
+            ("invalid_utf8", b'{"a": 1}\n\xff\n', "canonical activity log is unreadable"),
+        )
+        for label, payload, pattern in corrupt_cases:
+            with self.subTest(corrupt=label):
+                self.log_file.write_bytes(payload)
+                with self.assertRaisesRegex(ValueError, pattern):
+                    ai_status.load_logs(strict=True)
+                self.assertEqual(self.log_file.read_bytes(), payload)
 
 
 class AssignOptionalPinCorrectionTests(unittest.TestCase):
@@ -9415,7 +9465,7 @@ class TaskEventPersistenceTests(unittest.TestCase):
         logs = ai_status.load_logs()
         for field in ("event_schema_version", "event_id", "event_version", "waiting_for", "blocker_message"):
             logs[-1].pop(field, None)
-        ai_status.LOG_FILE.write_text("".join(json.dumps(e) + "\n" for e in logs), encoding="utf-8")
+        ai_status.LOG_FILE.write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in logs), encoding="utf-8")
         clock = mock.patch.object(ai_status, "iso_now", return_value="2026-12-28T01:00:00Z")
         clock.start()
         self.addCleanup(clock.stop)
@@ -9487,7 +9537,7 @@ class TaskEventPersistenceTests(unittest.TestCase):
                 elif case == "versioned source":
                     logs[-1].update(event_schema_version=1, event_id="unexpected", event_version=1)
                 ai_status.save_state(state)
-                ai_status.LOG_FILE.write_text("".join(json.dumps(e) + "\n" for e in logs), encoding="utf-8")
+                ai_status.LOG_FILE.write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in logs), encoding="utf-8")
                 if case == "missing log":
                     ai_status.LOG_FILE.unlink()
                 elif case == "malformed log":
@@ -9702,7 +9752,7 @@ class TaskEventPersistenceTests(unittest.TestCase):
                 logs.append({"ts": "2026-12-27T22:00:00Z", "agent": "Orchestrator",
                              "type": transfer_type, "task_id": self.TASK_ID,
                              "message": f"Post-source {transfer_type}"})
-                ai_status.LOG_FILE.write_text("".join(json.dumps(e) + "\n" for e in logs), encoding="utf-8")
+                ai_status.LOG_FILE.write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in logs), encoding="utf-8")
                 board, log = ai_status.STATUS_FILE.read_bytes(), ai_status.LOG_FILE.read_bytes()
                 with self.assertRaisesRegex(SystemExit, "assignment|roles"):
                     self.run_command("Orchestrator", "note", self.TASK_ID, "Decision after transfer",
@@ -9756,7 +9806,7 @@ class TaskEventPersistenceTests(unittest.TestCase):
                 dup = copy.deepcopy(blocker_log)
                 dup["ts"] = variant
                 logs.append(dup)
-                ai_status.LOG_FILE.write_text("".join(json.dumps(e) + "\n" for e in logs), encoding="utf-8")
+                ai_status.LOG_FILE.write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in logs), encoding="utf-8")
                 board, log = ai_status.STATUS_FILE.read_bytes(), ai_status.LOG_FILE.read_bytes()
                 with self.assertRaisesRegex(SystemExit, "original unversioned activity record"):
                     self.run_command("Orchestrator", "note", self.TASK_ID, "Ambiguous timestamp",
@@ -9780,7 +9830,7 @@ class TaskEventPersistenceTests(unittest.TestCase):
         ai_status.save_state(state)
         logs = ai_status.load_logs()
         logs[-1]["event_id"] = v1_id
-        ai_status.LOG_FILE.write_text("".join(json.dumps(e) + "\n" for e in logs), encoding="utf-8")
+        ai_status.LOG_FILE.write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in logs), encoding="utf-8")
 
         ordinary = self.run_command("Orchestrator", "note", self.TASK_ID, "Approved, resume")
         self.assertEqual(self.task(ordinary)["status"], "blocked")
@@ -10115,6 +10165,202 @@ class TaskEventPersistenceTests(unittest.TestCase):
         self.assertEqual(self.task(settled)["status"], "blocked")
         self.assertEqual(self.task(settled)["waiting_for"], "Orchestrator")
         self.assertEqual(settled["handoffs"][-1]["status"], "pending")
+
+    def test_legacy_native_blocker_unicode_separators_in_source_and_other_activity(self) -> None:
+        """U+0085, U+2028, and U+2029 inside JSON strings must not break strict log parsing."""
+        base_state = ai_status.load_state()
+        base_logs = ai_status.LOG_FILE.read_bytes()
+        for ch, utf8_seq in (
+            ("\u0085", b"\xc2\x85"),
+            ("\u2028", b"\xe2\x80\xa8"),
+            ("\u2029", b"\xe2\x80\xa9"),
+        ):
+            for placement in ("blocker_message", "other_append_log", "other_note"):
+                for ending in ("lf", "crlf", "no_trailing_newline"):
+                    with self.subTest(char=repr(ch), placement=placement, ending=ending):
+                        ai_status.save_state(copy.deepcopy(base_state))
+                        ai_status.LOG_FILE.write_bytes(base_logs)
+                        msg = f"  a{ch}b  " if placement == "blocker_message" else "plain reason"
+                        initial, legacy_id = self.seed_legacy_blocker(message=msg)
+                        if placement == "other_append_log":
+                            ai_status.append_log({
+                                "ts": "2026-12-27T21:26:30Z",
+                                "agent": "Codex",
+                                "type": "note",
+                                "task_id": self.OTHER_ID,
+                                "message": f"other{ch}entry",
+                            })
+                        elif placement == "other_note":
+                            self.run_command("Codex", "note", self.OTHER_ID, f"other{ch}note")
+
+                        raw_lines = ai_status._split_jsonl_lines(ai_status.LOG_FILE.read_bytes().decode("utf-8"))
+                        if ending == "crlf":
+                            log_bytes = ("\r\n".join(raw_lines) + "\r\n").encode("utf-8")
+                        elif ending == "no_trailing_newline":
+                            log_bytes = "\n".join(raw_lines).encode("utf-8")
+                        else:
+                            log_bytes = ("\n".join(raw_lines) + "\n").encode("utf-8")
+                        self.assertIn(utf8_seq, log_bytes)
+                        ai_status.LOG_FILE.write_bytes(log_bytes)
+
+                        # Truly corrupt line alongside valid Unicode records fails atomically.
+                        corrupt_bytes = log_bytes + (b"\n" if ending == "no_trailing_newline" else b"") + b"{bad\n"
+                        ai_status.LOG_FILE.write_bytes(corrupt_bytes)
+                        board = ai_status.STATUS_FILE.read_bytes()
+                        with self.assertRaisesRegex(SystemExit, "malformed JSON"):
+                            self.run_command("Orchestrator", "note", self.TASK_ID, "Corrupt log",
+                                             f"--legacy-event-id={legacy_id}")
+                        self.assertEqual(ai_status.STATUS_FILE.read_bytes(), board)
+                        self.assertEqual(ai_status.LOG_FILE.read_bytes(), corrupt_bytes)
+                        ordinary = self.run_command("Orchestrator", "note", self.TASK_ID, "Approved, resume")
+                        self.assertEqual(self.task(ordinary)["status"], "blocked")
+
+                        # Whitespace drift around Unicode character fails atomically.
+                        if placement == "blocker_message":
+                            for bad_msg in (f"Blocked on Orchestrator: {msg.strip()}",
+                                            f"Blocked on Orchestrator: {msg[1:]}"):
+                                ai_status.save_state(copy.deepcopy(initial))
+                                drifted = ai_status._split_jsonl_lines(log_bytes.decode("utf-8"))
+                                rec = json.loads(drifted[-1])
+                                rec["message"] = bad_msg
+                                drifted[-1] = json.dumps(rec, ensure_ascii=False)
+                                drifted_bytes = ("\n".join(drifted) + "\n").encode("utf-8")
+                                ai_status.LOG_FILE.write_bytes(drifted_bytes)
+                                board = ai_status.STATUS_FILE.read_bytes()
+                                with self.assertRaisesRegex(SystemExit, "original unversioned activity record"):
+                                    self.run_command("Orchestrator", "note", self.TASK_ID, "Drifted whitespace",
+                                                     f"--legacy-event-id={legacy_id}")
+                                self.assertEqual(ai_status.STATUS_FILE.read_bytes(), board)
+                                self.assertEqual(ai_status.LOG_FILE.read_bytes(), drifted_bytes)
+
+                        # Exact valid Unicode log settles cleanly, and replay fails atomically.
+                        ai_status.save_state(copy.deepcopy(initial))
+                        ai_status.LOG_FILE.write_bytes(log_bytes)
+                        settled = self.run_command("Orchestrator", "note", self.TASK_ID, "Exact Unicode decision",
+                                                   f"--legacy-event-id={legacy_id}")
+                        self.assertEqual(settled["blockers"][-1]["status"], "resolved")
+                        self.assertEqual(self.task(settled)["status"], "in_progress")
+                        self.assertNotIn("waiting_for", self.task(settled))
+                        board, settled_log = ai_status.STATUS_FILE.read_bytes(), ai_status.LOG_FILE.read_bytes()
+                        with self.assertRaisesRegex(SystemExit, "resolved"):
+                            self.run_command("Orchestrator", "note", self.TASK_ID, "Replay",
+                                             f"--legacy-event-id={legacy_id}")
+                        self.assertEqual(ai_status.STATUS_FILE.read_bytes(), board)
+                        self.assertEqual(ai_status.LOG_FILE.read_bytes(), settled_log)
+
+    def test_legacy_native_blocker_multihop_retarget_sibling_uniqueness(self) -> None:
+        """Multi-hop retarget overwrites original_waiting_for; ambiguous siblings must stay blocked."""
+        base_state = ai_status.load_state()
+        base_logs = ai_status.LOG_FILE.read_bytes()
+
+        # 1. Ambiguous twins after real multi-hop retargets (both row orders, multiple final targets)
+        for sibling_first in (False, True):
+            for second_target in ("Claude", "Human/Ops"):
+                with self.subTest(sibling_first=sibling_first, second_target=second_target):
+                    ai_status.save_state(copy.deepcopy(base_state))
+                    ai_status.LOG_FILE.write_bytes(base_logs)
+                    state, legacy_id = self.seed_legacy_blocker(message="  shared reason")
+                    twin = copy.deepcopy(state["blockers"][-1])
+                    sibling_idx = 0 if sibling_first else len(state["blockers"])
+                    state["blockers"].insert(sibling_idx, twin)
+                    state["handoffs"].append({
+                        "task_id": self.TASK_ID, "from": "Pi", "to": "Human/Ops",
+                        "status": "pending", "message": "keep handoff", "created_at": "2026-12-27T21:20:00Z",
+                    })
+                    ai_status.save_state(state)
+                    self.run_command("Orchestrator", "retarget_blocker", self.TASK_ID, "Pi", "hop 1",
+                                     f"--index={sibling_idx}")
+                    state = self.run_command("Pi", "retarget_blocker", self.TASK_ID, second_target, "hop 2",
+                                             f"--index={sibling_idx}")
+                    sibling = state["blockers"][sibling_idx]
+                    self.assertEqual(self.task(state)["waiting_for"], "Orchestrator")
+                    self.assertEqual(sibling["waiting_for"], second_target)
+                    self.assertEqual(sibling["original_waiting_for"], "Pi")
+                    self.assertTrue(
+                        ai_status._may_share_legacy_blocker_source(
+                            self.TASK_ID, sibling, state["blockers"][1 - sibling_idx]
+                        )
+                    )
+                    board, log = ai_status.STATUS_FILE.read_bytes(), ai_status.LOG_FILE.read_bytes()
+                    with self.assertRaisesRegex(
+                        SystemExit, "another blocker row could come from the same original activity record"
+                    ):
+                        self.run_command("Orchestrator", "note", self.TASK_ID, "Ambiguous multi-hop",
+                                         f"--legacy-event-id={legacy_id}")
+                    self.assertEqual(ai_status.STATUS_FILE.read_bytes(), board)
+                    self.assertEqual(ai_status.LOG_FILE.read_bytes(), log)
+                    ordinary = self.run_command("Orchestrator", "note", self.TASK_ID, "Approved, resume")
+                    self.assertEqual(self.task(ordinary)["status"], "blocked")
+                    self.assertEqual(ordinary["blockers"], state["blockers"])
+                    self.assertEqual(ordinary["handoffs"], state["handoffs"])
+
+        # 2. Single-marker, resolved, kind-changed, and version-field retargeted siblings all refuse atomically
+        marker_variants: list[tuple[str, dict[str, Any]]] = [
+            ("marker original_waiting_for", {"waiting_for": "Claude", "original_waiting_for": "Pi"}),
+            ("marker retargeted_by", {"waiting_for": "Claude", "retargeted_by": "Pi"}),
+            ("marker retargeted_at", {"waiting_for": "Claude", "retargeted_at": "2026-12-27T21:28:00Z"}),
+            ("marker retarget_reason", {"waiting_for": "Claude", "retarget_reason": "hop 2"}),
+            ("retargeted and resolved", {
+                "waiting_for": "Claude", "original_waiting_for": "Pi",
+                "retargeted_by": "Pi", "retargeted_at": "2026-12-27T21:28:00Z",
+                "retarget_reason": "hop 2", "status": "resolved",
+            }),
+            ("retargeted with kind", {
+                "waiting_for": "Claude", "original_waiting_for": "Pi", "kind": "review_churn",
+            }),
+            ("retargeted with event field", {
+                "waiting_for": "Claude", "original_waiting_for": "Pi", "event_version": 0,
+            }),
+        ]
+        for label, update in marker_variants:
+            with self.subTest(variant=label):
+                ai_status.save_state(copy.deepcopy(base_state))
+                ai_status.LOG_FILE.write_bytes(base_logs)
+                state, legacy_id = self.seed_legacy_blocker(message="  shared reason")
+                state["blockers"].append({**copy.deepcopy(state["blockers"][-1]), **update})
+                ai_status.save_state(state)
+                board, log = ai_status.STATUS_FILE.read_bytes(), ai_status.LOG_FILE.read_bytes()
+                with self.assertRaisesRegex(
+                    SystemExit, "another blocker row could come from the same original activity record"
+                ):
+                    self.run_command("Orchestrator", "note", self.TASK_ID, "Ambiguous retarget marker",
+                                     f"--legacy-event-id={legacy_id}")
+                self.assertEqual(ai_status.STATUS_FILE.read_bytes(), board)
+                self.assertEqual(ai_status.LOG_FILE.read_bytes(), log)
+
+        # 3. Positive cases: retargeted independent sibling with preserved original difference still settles
+        retarget_meta = {
+            "waiting_for": "Claude",
+            "original_waiting_for": "Pi",
+            "retargeted_by": "Pi",
+            "retargeted_at": "2026-12-27T21:28:00Z",
+            "retarget_reason": "hop 2",
+        }
+        independent_cases: dict[str, dict[str, Any]] = {
+            "other created_at": {**retarget_meta, "created_at": "2026-12-27T21:26:30Z"},
+            "other message": {**retarget_meta, "message": "Another wait"},
+            "other raw whitespace": {**retarget_meta, "message": " 原因"},
+            "other owner": {**retarget_meta, "owner": "Codex"},
+            "other task_id": {**retarget_meta, "task_id": self.OTHER_ID},
+        }
+        for label, update in independent_cases.items():
+            with self.subTest(independent=label):
+                ai_status.save_state(copy.deepcopy(base_state))
+                ai_status.LOG_FILE.write_bytes(base_logs)
+                state, legacy_id = self.seed_legacy_blocker(message="  原因")
+                state["blockers"].append({**copy.deepcopy(state["blockers"][-1]), **update})
+                ai_status.save_state(state)
+                settled = self.run_command("Orchestrator", "note", self.TASK_ID, "Independent sibling",
+                                           f"--legacy-event-id={legacy_id}")
+                self.assertEqual([b["status"] for b in settled["blockers"]], ["resolved", "open"])
+                expected_status = "in_progress" if label == "other task_id" else "blocked"
+                self.assertEqual(self.task(settled)["status"], expected_status)
+                board, log = ai_status.STATUS_FILE.read_bytes(), ai_status.LOG_FILE.read_bytes()
+                with self.assertRaisesRegex(SystemExit, "resolved"):
+                    self.run_command("Orchestrator", "note", self.TASK_ID, "Replay",
+                                     f"--legacy-event-id={legacy_id}")
+                self.assertEqual(ai_status.STATUS_FILE.read_bytes(), board)
+                self.assertEqual(ai_status.LOG_FILE.read_bytes(), log)
 
     def test_legacy_native_blocker_same_message_other_time_and_unrelated_records(self) -> None:
         state, legacy_id = self.seed_legacy_blocker()

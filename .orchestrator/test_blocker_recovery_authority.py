@@ -790,11 +790,11 @@ def native_blocker(status, path, message, *, versioned, actor="Codex"):
         for key in ("task_event_version", "last_task_event"):
             task.pop(key, None)
         task.update(before)
-        rows = [json.loads(line) for line in log_path.read_text().splitlines()]
+        rows = [json.loads(line) for line in ai_status._split_jsonl_lines(log_path.read_bytes().decode("utf-8")) if line.strip(" \t")]
         for field in ("event_schema_version", "event_id", "event_version"):
             blocker.pop(field)
             rows[-1].pop(field)
-        log_path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        log_path.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8")
         decision = {"legacy_event_id": ai_status._legacy_native_blocker_ref(task["id"], blocker)[1]}
     save(path, status)
     return decision
@@ -1236,6 +1236,181 @@ def test_raw_legacy_blocker_ambiguous_twin_and_distinct_sibling_dispatch(board):
     assert events == []
     assert [b["status"] for b in latest["blockers"]] == ["resolved", "open"]
     assert latest["tasks"][0]["status"] == "blocked"
+    launch.assert_not_called()
+
+
+@pytest.mark.parametrize("unicode_char,utf8_seq", [
+    ("\u0085", b"\xc2\x85"),
+    ("\u2028", b"\xe2\x80\xa8"),
+    ("\u2029", b"\xe2\x80\xa9"),
+])
+@pytest.mark.parametrize("placement", ["blocker_message", "other_activity"])
+@pytest.mark.parametrize("ending", ["lf", "crlf", "no_trailing_newline"])
+def test_unicode_line_separators_legacy_blocker_dispatches_once_and_rejects_corrupt(
+    board, unicode_char, utf8_seq, placement, ending,
+):
+    config, status, path = board
+    task = status["tasks"][0]
+    task.update(status="in_progress", branch="task/AUTHORITY-001", artifacts=["preserved.py"],
+                review_reopen_history=[])
+    raw_message = f"  a{unicode_char}b  " if placement == "blocker_message" else "plain reason"
+    decision = native_blocker(status, path, raw_message, versioned=False)
+    log_path = path.parent / "note.jsonl"
+    if placement == "other_activity":
+        with mock.patch.object(ai_status, "LOG_FILE", log_path):
+            ai_status.append_log({
+                "ts": "2026-12-27T21:26:30Z",
+                "agent": "Codex",
+                "type": "note",
+                "task_id": "OTHER-001",
+                "message": f"other{unicode_char}entry",
+            })
+    lines = ai_status._split_jsonl_lines(log_path.read_bytes().decode("utf-8"))
+    if ending == "crlf":
+        log_bytes = ("\r\n".join(lines) + "\r\n").encode("utf-8")
+    elif ending == "no_trailing_newline":
+        log_bytes = "\n".join(lines).encode("utf-8")
+    else:
+        log_bytes = ("\n".join(lines) + "\n").encode("utf-8")
+    assert utf8_seq in log_bytes
+    protected = {key: deepcopy(task.get(key)) for key in
+                 ("owner", "reviewer", "branch", "artifacts", "review_reopen_history")}
+
+    # Corrupt line alongside valid Unicode JSONL must refuse atomically and never dispatch.
+    corrupt_bytes = log_bytes + (b"\n" if ending == "no_trailing_newline" else b"") + b"{bad\n"
+    log_path.write_bytes(corrupt_bytes)
+    before = deepcopy(status)
+    runtime = {"workers": {}, "queue": {"events": {}}}
+    with dispatch_boundary(config) as (events, audit, launch):
+        with pytest.raises(SystemExit, match="malformed JSON"):
+            orchestrator_note(status, path, "Corrupt log", **decision)
+        assert status == before
+        assert log_path.read_bytes() == corrupt_bytes
+        orchestrator_note(status, path, "Approved, resume (ordinary note only)")
+        assert status["tasks"][0]["status"] == "blocked"
+        dispatch(config, state=runtime)
+    assert events == []
+    launch.assert_not_called()
+
+    # Clean Unicode JSONL: ordinary note does nothing; exact decision dispatches once; replay refuses.
+    clean_status = deepcopy(before)
+    save(path, clean_status)
+    log_path.write_bytes(log_bytes)
+    runtime = {"workers": {}, "queue": {"events": {}}}
+    with dispatch_boundary(config) as (events, audit, launch):
+        # append_log appends verbatim without adding a separator newline, so
+        # ensure a newline before the ordinary note appends, then test the
+        # requested ending (including no_trailing_newline) on dispatch + decision.
+        if ending == "no_trailing_newline":
+            log_path.write_bytes(log_bytes + b"\n")
+        orchestrator_note(clean_status, path, "Approved, resume (ordinary note only)")
+        assert clean_status["tasks"][0]["status"] == "blocked"
+        if ending == "no_trailing_newline":
+            log_path.write_bytes(log_path.read_bytes().rstrip(b"\n"))
+        dispatch(config, state=runtime)
+        assert events == []
+        orchestrator_note(clean_status, path, "Exact Unicode engineering decision", **decision)
+        assert clean_status["blockers"][-1]["status"] == "resolved"
+        assert clean_status["tasks"][0]["status"] == "in_progress"
+        for _ in range(3):
+            dispatch(config, state=runtime)
+        settled_snapshot, settled_log = deepcopy(clean_status), log_path.read_bytes()
+        with pytest.raises(SystemExit, match="resolved"):
+            orchestrator_note(clean_status, path, "Replay", **decision)
+        assert clean_status == settled_snapshot
+        assert log_path.read_bytes() == settled_log
+        dispatch(config, state=runtime)
+    latest = json.loads(path.read_text())["tasks"][0]
+    assert [event["task_id"] for event in events] == [task["id"]]
+    for key, value in protected.items():
+        assert latest.get(key) == value
+    launch.assert_not_called()
+
+
+def test_multihop_retarget_ambiguous_legacy_blocker_never_dispatches(board):
+    config, status, path = board
+    task = status["tasks"][0]
+    task.update(status="in_progress", branch="task/AUTHORITY-001", artifacts=["preserved.py"],
+                review_reopen_history=[])
+    decision = native_blocker(status, path, "NATIVE_PARSER_ROOT_DEADLINE_EXPIRED", versioned=False)
+    status["blockers"].append(deepcopy(status["blockers"][0]))
+    status["handoffs"].append({
+        "task_id": task["id"], "from": "Codex", "to": "Human/Ops",
+        "status": "pending", "message": "pending approval", "created_at": "2026-12-27T21:20:00Z",
+    })
+    log_path = path.parent / "note.jsonl"
+    for actor, target in (("Orchestrator", "Codex"), ("Codex", "Claude")):
+        with (mock.patch.object(ai_status, "current_actor_validated", return_value=actor),
+              mock.patch.object(ai_status, "LOG_FILE", log_path)):
+            ai_status.command_retarget_blocker(status, [task["id"], target, "retarget hop", "--index=1"])
+    sibling = status["blockers"][1]
+    assert task["waiting_for"] == "Orchestrator"
+    assert sibling["waiting_for"] == "Claude"
+    assert sibling["original_waiting_for"] == "Codex"
+    save(path, status)
+    before, log = deepcopy(status), log_path.read_bytes()
+    runtime = {"workers": {}, "queue": {"events": {}}}
+    with dispatch_boundary(config) as (events, audit, launch):
+        with pytest.raises(SystemExit, match="another blocker row could come from the same original activity record"):
+            orchestrator_note(status, path, "Ambiguous after multi-hop retarget", **decision)
+        assert status == before
+        assert log_path.read_bytes() == log
+        orchestrator_note(status, path, "Approved, resume (ordinary note only)")
+        assert status["tasks"][0]["status"] == "blocked"
+        for _ in range(3):
+            dispatch(config, state=runtime)
+    latest = json.loads(path.read_text())
+    assert events == []
+    assert latest["tasks"][0]["status"] == "blocked"
+    assert latest["tasks"][0]["waiting_for"] == "Orchestrator"
+    assert latest["blockers"] == before["blockers"]
+    assert latest["handoffs"] == before["handoffs"]
+    launch.assert_not_called()
+
+
+@pytest.mark.parametrize("diff_kind", ["created_at", "message", "owner", "task_id"])
+def test_multihop_retarget_independent_sibling_allows_candidate_decision(board, diff_kind):
+    config, status, path = board
+    task = status["tasks"][0]
+    task.update(status="in_progress", branch="task/AUTHORITY-001", artifacts=["preserved.py"],
+                review_reopen_history=[])
+    decision = native_blocker(status, path, "NATIVE_PARSER_ROOT_DEADLINE_EXPIRED", versioned=False)
+    sibling = deepcopy(status["blockers"][0])
+    if diff_kind == "created_at":
+        sibling["created_at"] = "2026-12-27T21:26:30Z"
+    elif diff_kind == "message":
+        sibling["message"] = "Separate independent blocker"
+    elif diff_kind == "owner":
+        sibling["owner"] = "Claude"
+    elif diff_kind == "task_id":
+        sibling["task_id"] = "OTHER-001"
+    sibling.update({
+        "waiting_for": "Claude",
+        "original_waiting_for": "Codex",
+        "retargeted_by": "Codex",
+        "retargeted_at": "2026-12-27T21:28:00Z",
+        "retarget_reason": "hop 2",
+    })
+    status["blockers"].append(sibling)
+    save(path, status)
+    protected = {key: deepcopy(task.get(key)) for key in
+                 ("owner", "reviewer", "branch", "artifacts", "review_reopen_history")}
+    runtime = {"workers": {}, "queue": {"events": {}}}
+    with dispatch_boundary(config) as (events, audit, launch):
+        orchestrator_note(status, path, "Exact candidate decision", **decision)
+        assert [b["status"] for b in status["blockers"]] == ["resolved", "open"]
+        expected_status = "in_progress" if diff_kind == "task_id" else "blocked"
+        assert status["tasks"][0]["status"] == expected_status
+        for _ in range(3):
+            dispatch(config, state=runtime)
+    latest = json.loads(path.read_text())
+    if diff_kind == "task_id":
+        assert [event["task_id"] for event in events] == [task["id"]]
+    else:
+        assert events == []
+    assert [b["status"] for b in latest["blockers"]] == ["resolved", "open"]
+    for key, value in protected.items():
+        assert latest["tasks"][0].get(key) == value
     launch.assert_not_called()
 
 

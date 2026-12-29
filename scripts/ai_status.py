@@ -1847,12 +1847,23 @@ def _legacy_actor_name(value: Any) -> str:
     return canonical_agent_name(value) if isinstance(value, str) else ""
 
 
+_BLOCKER_RETARGET_MARKERS = (
+    "original_waiting_for",
+    "retargeted_by",
+    "retargeted_at",
+    "retarget_reason",
+)
+
+
 def _may_share_legacy_blocker_source(task_id: str, row: dict[str, Any], blocker: dict[str, Any]) -> bool:
     """Whether ``row`` could come from the activity record that proves ``blocker``.
 
     An activity record is one event, so it can prove one blocker. Kind, event
     fields and status are not part of that record and cannot tell two rows
-    apart; nor can a field the row lacks. Only a recorded difference does.
+    apart; nor can a field the row lacks. Because ``retarget_blocker``
+    overwrites ``original_waiting_for`` on each hop, a retargeted row's target
+    fields cannot rule out the original activity target either. Only a
+    preserved recorded difference does.
     """
     if str(row.get("task_id") or "").strip() != task_id:
         return False
@@ -1861,13 +1872,18 @@ def _may_share_legacy_blocker_source(task_id: str, row: dict[str, Any], blocker:
         known = [value for item in values if (value := normalize(item))]
         return bool(known) and normalize(expected) not in known
 
+    was_retargeted = any(field in row for field in _BLOCKER_RETARGET_MARKERS)
     return not (
         distinct([row.get("created_at")], blocker["created_at"], _parse_utc_timestamp)
         or distinct([row.get("message")], blocker["message"], _raw_legacy_blocker_message)
         or distinct([row.get("owner")], blocker["owner"], _legacy_actor_name)
-        # retarget_blocker keeps the target the original record named.
-        or distinct([row.get("waiting_for"), row.get("original_waiting_for")],
-                    blocker["waiting_for"], _legacy_actor_name)
+        # retarget_blocker overwrites original_waiting_for on each hop, so
+        # once retargeted neither waiting_for nor original_waiting_for can
+        # rule out the original activity target.
+        or (
+            not was_retargeted
+            and distinct([row.get("waiting_for")], blocker["waiting_for"], _legacy_actor_name)
+        )
     )
 
 
@@ -1913,8 +1929,7 @@ def _verify_legacy_native_blocker_source(
               or has_nonempty_kind
               or task_unresolved_human_or_independent_gate_reason(blocker)):
             error = "blocker is not a native engineering Orchestrator wait"
-        elif any(field in blocker for field in
-                 ("original_waiting_for", "retargeted_by", "retargeted_at", "retarget_reason")):
+        elif any(field in blocker for field in _BLOCKER_RETARGET_MARKERS):
             # retarget_blocker keeps created_at and message, so a wait handed
             # away and back has the original fingerprint and activity record.
             error = "blocker was retargeted; its original record does not prove the current wait"
@@ -3192,6 +3207,20 @@ def load_state() -> dict[str, Any]:
     return state
 
 
+def _split_jsonl_lines(raw_text: str) -> list[str]:
+    """Split JSONL text on physical LF/CRLF record boundaries only.
+
+    Unlike ``str.splitlines()``, this does not treat valid JSON string
+    characters such as U+0085, U+2028 or U+2029 as record separators.
+    """
+    if not raw_text:
+        return []
+    lines = raw_text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return [line[:-1] if line.endswith("\r") else line for line in lines]
+
+
 def load_logs(*, strict: bool = False) -> list[dict[str, Any]]:
     if not LOG_FILE.exists():
         if strict:
@@ -3200,14 +3229,14 @@ def load_logs(*, strict: bool = False) -> list[dict[str, Any]]:
             )
         return []
     try:
-        raw_lines = LOG_FILE.read_text(encoding="utf-8").splitlines()
+        raw_lines = _split_jsonl_lines(LOG_FILE.read_bytes().decode("utf-8"))
     except (OSError, UnicodeDecodeError) as exc:
         if strict:
             raise ValueError(f"canonical activity log is unreadable: {exc}") from exc
         raise
     logs: list[dict[str, Any]] = []
-    for line_no, line in enumerate(raw_lines, start=1):
-        line = line.strip()
+    for line_no, raw_line in enumerate(raw_lines, start=1):
+        line = raw_line.strip(" \t")
         if not line:
             continue
         try:
@@ -9415,14 +9444,14 @@ def _validate_assign_optional_pin_removal(
             "event queue file is missing; pending dispatch absence cannot be proven."
         )
     try:
-        eq_lines = event_queue_path.read_text(encoding="utf-8").splitlines()
+        eq_lines = _split_jsonl_lines(event_queue_path.read_bytes().decode("utf-8"))
     except (OSError, UnicodeDecodeError) as exc:
         raise SystemExit(
             f"Cannot clear frozen_evidence_base_sha on {task_id}: "
             f"event queue is unreadable: {exc}"
         ) from exc
     for line_no, raw_line in enumerate(eq_lines, start=1):
-        line = raw_line.strip()
+        line = raw_line.strip(" \t")
         if not line:
             continue
         try:
