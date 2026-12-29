@@ -1509,8 +1509,15 @@ def _check_model_capabilities(
             # Governed-disabled: available must be False, and full evidence
             # must be present in governedDisabledEvidence.
             evidence = _as_dict(capability.get("governedDisabledEvidence"))
-            reason_code = str(capability.get("reasonCode") or "").strip()
-            evidence_reason = str(evidence.get("reasonCode") or "").strip()
+            reason_code = capability.get("reasonCode")
+            evidence_reason = evidence.get("reasonCode")
+            # production_contracts projects relation and view_version, both
+            # required strings, as relation@view_version. A relation alone
+            # cannot identify the inventory being cited. Do not pin the version:
+            # NOT_QUERIED may truthfully report a contract-version mismatch.
+            source_contract = evidence.get("sourceContract")
+            source_parts = source_contract.split("@") if isinstance(source_contract, str) else []
+            source_valid = len(source_parts) == 2 and all(_is_text(part) for part in source_parts)
             counts_valid = _disablement_counts_valid(
                 evidence, refused_in_scope=refused_in_scope
             )
@@ -1525,13 +1532,14 @@ def _check_model_capabilities(
                 for field in _GOVERNED_DISABLED_TEXT_FIELDS
             )
             evidence_complete = (
-                bool(reason_code)
+                reason_code == "DATA_CONTRACT_NOT_MATURE"
                 and capability.get("governedDisabled") is True
                 and capability.get("available") is False
                 # The evidence must describe the same fact as the capability
                 # record; a diverging reasonCode means the evidence was authored
                 # for a different (or stale) disablement decision.
-                and evidence_reason == reason_code
+                and evidence_reason == "DATA_CONTRACT_NOT_MATURE"
+                and source_valid
                 # autoSeeded=False in the evidence is a hard requirement;
                 # True means synthetic/fixture data was substituted.
                 and evidence.get("autoSeeded") is False
@@ -1569,9 +1577,12 @@ def _check_model_capabilities(
             # capability that is neither -- unavailable with no reason, or
             # "available" with a reason -- is a manufactured state.
             available = capability.get("available")
-            reason_code = str(capability.get("reasonCode") or "").strip()
-            truthful = (not version_2 and available is True and not reason_code) or (
-                available is False and bool(reason_code)
+            reason_code = capability.get("reasonCode")
+            # The runtime emits None on successful binding, otherwise a string
+            # code (including receipt-release refusals). No coercion: True,
+            # numbers, and empty containers are not runtime reason codes.
+            truthful = (not version_2 and available is True and reason_code is None) or (
+                available is False and _is_text(reason_code)
             )
             _check(
                 checks,
@@ -1589,7 +1600,7 @@ def _check_model_capabilities(
                 checks,
                 not version_2
                 and capability.get("available") is True
-                and not capability.get("reasonCode"),
+                and capability.get("reasonCode") is None,
                 f"runtime:model_capability:{service}",
                 (
                     f"available={capability.get('available')} "

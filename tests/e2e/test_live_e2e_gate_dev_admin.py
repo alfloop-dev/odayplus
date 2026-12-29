@@ -2049,6 +2049,31 @@ def test_an_unqueried_model_excuses_no_other_fact(
     assert gate_blockers(readiness, profile) == expected
 
 
+@pytest.mark.parametrize("profile", ["dev-admin", "core-ops"])
+@pytest.mark.parametrize("service,defect", [
+    *((service, defect) for service in DISABLED_SERVICES for defect in (
+        "missing-version", "coerced-reason", "same-wrong-reason",
+    )),
+    ("forecastops", "boolean-reason"),
+])
+def test_receipt_projection_rejects_the_twenty_review_counterexamples(
+    profile: str, service: str, defect: str,
+) -> None:
+    readiness = receipt_readiness(profile)
+    capability = readiness["details"]["models"]["capabilities"][service]
+    if defect == "boolean-reason":
+        capability["reasonCode"] = True
+    else:
+        evidence = capability["governedDisabledEvidence"]
+        if defect == "missing-version":
+            evidence["sourceContract"] = evidence["sourceContract"].split("@")[0]
+        elif defect == "coerced-reason":
+            capability["reasonCode"], evidence["reasonCode"] = 123, "123"
+        else:
+            capability["reasonCode"] = evidence["reasonCode"] = "SOME_OTHER_REASON"
+    assert gate_blockers(readiness, profile) == {f"runtime:model_capability:{service}": "mlflow"}
+
+
 @pytest.mark.parametrize(
     "model_name", ["dealroom_avm", "heatzone_priority", "sitescore_propensity"]
 )
