@@ -1,7 +1,7 @@
 # SiteScore 啟用條件核對與交接
 
 - 任務：`ODP-SITESCORE-ACTIVATION-READINESS-261227`，接手 `ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001` 的 `dev-prerequisites.md` §4.5、§6.1
-- 原作者 Claude（`1c184d13be`、`71eb37c937`），前負責人 Antigravity3（第三輪修正 `5e86f5f577`、第四輪修正 `f2999ef645`），前負責人 Antigravity2（第五／六輪修正），原負責人 Pi（第七輪從 `f80318874e05e4276fb181ed8f997ce95cfcf5d0` 接手，第八至十二輪續修），第十三輪協助租約執行 Antigravity3（從 `0847ec8d945de1d8c992cb03c5de69983ca2b329` 接續 PR #2192，不改原負責人），前負責人 Antigravity4（第十四輪從 `11842f30e6341e894d0acb58116132bf0d917f48` 接續 PR #2192），現任負責人 Claude（第十五輪從 `c5b2a10fc8393e9b3c7c9a714bbc6a1812f812be` 接續，見 §15；第十六輪從 `3d8f0e5335b2a0ac20276048d76f7b605f0c1ee8` 接續，見 §16；第十七輪從 `5f502225b38a8cbdeda141cdb94a6fcd2b8c58a4` 接續，見 §17），獨立審查 Codex；核對時間 2026-12-29，本輪程式基準 `68d7134da1fe`（正常 merge `1c95387808a785575201a676165f8589f565dbe0`；先前各輪基準保留於歷史紀錄。下文標示基準 `b0c385360760` 的現行行為在新基準未變，依據見 §15、§16）
+- 原作者 Claude（`1c184d13be`、`71eb37c937`），前負責人 Antigravity3（第三輪修正 `5e86f5f577`、第四輪修正 `f2999ef645`），前負責人 Antigravity2（第五／六輪修正），原負責人 Pi（第七輪從 `f80318874e05e4276fb181ed8f997ce95cfcf5d0` 接手，第八至十二輪續修），第十三輪協助租約執行 Antigravity3（從 `0847ec8d945de1d8c992cb03c5de69983ca2b329` 接續 PR #2192，不改原負責人），前負責人 Antigravity4（第十四輪從 `11842f30e6341e894d0acb58116132bf0d917f48` 接續 PR #2192），現任負責人 Claude（第十五輪從 `c5b2a10fc8393e9b3c7c9a714bbc6a1812f812be` 接續，見 §15；第十六輪從 `3d8f0e5335b2a0ac20276048d76f7b605f0c1ee8` 接續，見 §16；第十七輪從 `5f502225b38a8cbdeda141cdb94a6fcd2b8c58a4` 接續，見 §17），獨立審查 Codex；核對時間 2026-12-29，本輪程式基準 `236504cee6ea`（正常 merge `6430c5943c2b2e888751543ab8ad6c1623b50d71`，見 §17；先前各輪基準保留於歷史紀錄。下文標示基準 `b0c385360760` 的現行行為在新基準未變，依據見 §15、§16）
 - 性質：離線核對與交接。測試全用合成資料。本卡沒有登入環境、查詢資料庫、簽核、啟用模型或建立決策
 - 第二輪修正 PR #2192 的退回事項：完整模擬核准的測試（第 3 節）、讀回入口與一致性（4.1、4.2）、PG16 標記與 Gate 2 的分界（4.3）、governance 指令與 scope（4.4）
 - 第三輪修正 PR #2192 的退回事項：補齊 §4.4 `writes.decision`（`action` 與 `body.action` 相等）及 `writes.export_evidence_package` 必驗欄位（`body.contents`、`body.reason`、`body.dateFrom`、`body.dateTo`、`body.format`），將 `--output` 改為 `"$ODP_LIVE_BUSINESS_JOURNEY_RECEIPT"`，並以既有 `parse_scope`／`journey_scope` 離線驗證合成 scope
@@ -172,7 +172,7 @@
 | 資料庫與交易 | 記下 `current_database()`、`current_user` 與交易時間；`transaction_read_only` 為 `on` |
 | 部署版本 | 真實來源所在目標環境之部署或安裝證據中的 `release_sha`（Dev 專用 `acceptance-prerequisite-counts.json` 不可替代 staging／production 真實來源證據）。model-ready 收據本身沒有這個欄位 |
 | view 版本 | 收據 `view_version` ＝ inventory `contract_version` ＝ `MODEL_SPECS["sitescore"].expected_view_version` |
-| view 安裝身分（非資料內容） | inventory `installer_sha256` ＝ `model_ready.view_contracts.installer_sha256` ＝ 該部署 SHA 中 `product_ops/modeling/sql/model_ready_views.sql` 的 SHA-256。基準 `b0c385360760` 為 `b57c67786a4f28fac238820800a50145f1209b7ee0c5f401126095d33d61899f`。v1 capability 無此欄，須與另存同快照安裝證據對照，不能自行補寫舊收據 |
+| view 安裝身分（非資料內容） | inventory `installer_sha256` ＝ `model_ready.view_contracts.installer_sha256` ＝ 該部署 SHA 中 `product_ops/modeling/sql/model_ready_views.sql` 的 SHA-256。現行基準 `236504cee6ea`（#2230 合併後）為 `aee60e2196ceb380b579ea429213ec87d0686555a337ca8e4f945d6f9b313c74`；先前基準 `b0c385360760` 至 `68d7134da1fe` 為 `b57c67786a4f28fac238820800a50145f1209b7ee0c5f401126095d33d61899f`。兩者的 `view_version` 都是 `candidate-site-view-v2`。目標環境實際安裝哪一版仍未知，必須讀回。v1 capability 無此欄，須與另存同快照安裝證據對照，不能自行補寫舊收據 |
 | 契約狀態 | inventory `contract_trainable` 為 `true`、`blocked_reason` 為空 |
 | 筆數 | 收據 `eligible_count` ＝ inventory `eligible_row_count`；收據 `observed_count` ＝ inventory `labeled_row_count`；兩組都 ≥ 200 |
 | 品質 | inventory `quality_measured_row_count` ≥ 200 |
@@ -205,7 +205,7 @@
 
 - **半開查詢區間 vs 實際資料閉區間（`models/model_ready/storage.py:310–345, 747–759`）**：inventory 的 `temporal_min`、`temporal_max` 是合格且有標記列中**實際開店日 `opened_on` 的最小值與最大值**（閉區間 `[temporal_min, temporal_max]`），而訓練 SQL 使用半開區間 `opened_on >= bounds.start AND opened_on < bounds.end`。**不可把整個半開區間限在 `[temporal_min, temporal_max)`**——恰好 200 筆時會漏掉 `opened_on == temporal_max` 那一天，跌至 199 筆並遭 `train` 拒絕。應分開驗證：
   1. 查詢區間滿足 `bounds.start <= temporal_min` 且 `bounds.end > temporal_max`（例如設 `bounds.end = temporal_max + 1 day` 的 `00:00Z`），確保涵蓋最後一天。
-  2. 實際載入列與快照之開店日全數落在閉區間 `[temporal_min, temporal_max]` 內，且所有列皆滿足 `label_maturity_time <= observed_at`（`product_ops/modeling/sql/model_ready_views.sql:1344`）。
+  2. 實際載入列與快照之開店日全數落在閉區間 `[temporal_min, temporal_max]` 內，且所有列皆滿足 `label_maturity_time <= observed_at`（`product_ops/modeling/sql/model_ready_views.sql:1458`）。
 - **來源與目標環境版本對齊**：訓練來源的環境／資料庫、目標環境部署／安裝證據提供的 `release_sha`（不可沿用 Dev 專用 `acceptance-prerequisite-counts.json`）、`view_version` 與 `model_ready.view_contracts.installer_sha256` 必須與步驟 2 收據及步驟 3 具名核准完全相同。
 - **可驗的來源快照或內容對照（缺件即阻擋）**：後續 `train` 會重新查詢可變的 `model_ready.candidate_site_view`，而 `query_sha256`（`models/model_ready/storage.py:793–804`）**只雜湊查詢參數**（relation、required_columns、bounds、max_rows），**不綁定實際列內容**。因此僅來源版本與邊界相符，不足以證明 `train` 讀到與步驟 2／3 核准同一批資料。必須以**步驟 2 同交易已保存、步驟 3 已具名核准的同一來源快照身分／內容證明**對照 `dataset_snapshot_id`、`dataset_snapshot_sha256`、逐列內容摘要、實際 `training_as_of_time` 與 `row_count`，而不是訓練後才補一份未核准來源。內容、選取或截止任一不符，須重讀整份來源並重新核准；缺證明時阻擋訓練／放行，不得用相同查詢 hash 補過。
 - `--data-origin` 必須照實對應已核准的資料來源類別（真實 vs `SIMULATED`）。現行 `BoundedModelTrainingRelease.promote` 方法已由 #2204 的 `production_release_enabled=false` 拒絕其所有 SiteScore release 類型（不涵蓋獨立 LearningHub API）；真正的標記核准與同批快照綁定仍待 `ODP-SITESCORE-LABEL-PROMOTION-GATE-261227` 接回，不得改 spec 或直接走低層 release 繞過。
@@ -612,7 +612,7 @@ env -u INTAKE_TEST_DATABASE_URL MLFLOW_DISABLE_TELEMETRY=true DO_NOT_TRACK=true 
 
 ## 17. 第十七輪：繼承 `false` 旗標與 tracing 狀態復原（Claude）
 
-- **接手與基準**：從第十六輪退回的 `5f502225b38a8cbdeda141cdb94a6fcd2b8c58a4` 接續，起始工作樹乾淨。`git fetch` 後 `origin/dev` 仍是 `68d7134da1fe19ac276bfa779bb952782c6ebe5d`，已包含在本分支，不需再 merge。本輪改 README、`tests/conftest.py`、`tests/models/test_model_ready_receipt.py`；沒有修改產品程式或產品預設。
+- **接手與基準**：從第十六輪退回的 `5f502225b38a8cbdeda141cdb94a6fcd2b8c58a4` 接續，起始工作樹乾淨。先在基準 `68d7134da1fe` 完成修正（`4d84534257f32039bce12d10159e539267305348`）；驗證期間 `origin/dev` 前進，因此正常 merge `236504cee6ea7b2bf3cc18c31cbf7417d9658de3`（merge `6430c5943c2b2e888751543ab8ad6c1623b50d71`），無衝突，未 reset 或 force push。本輪改 README、`tests/conftest.py`、`tests/models/test_model_ready_receipt.py`；沒有修改產品程式或產品預設。
 
 **問題 1：繼承的 `false` 旗標未被停用**
 
@@ -639,10 +639,21 @@ env -u INTAKE_TEST_DATABASE_URL MLFLOW_DISABLE_TELEMETRY=true DO_NOT_TRACK=true 
 
 **未涵蓋（交回 Supervisor）**：`modules/*/tests` 不在 `tests/` 底下，單獨執行時不會載入 `tests/conftest.py`。在相同的 `false` 環境收集 `modules/learninghub/tests`、`modules/avm/tests`、`modules/forecastops/tests`、`modules/sitescore/tests`，仍會寫入 `telemetry.json`。修正需要 repo 根層或各模組的 conftest，不在本卡 owned paths；CI 有 `CI` 變數，MLflow 會自行停用。執行這些測試時，請先在外層設定兩個旗標為 `true`。
 
-**歷次清單複核**：§2 的實證與缺件、§3 的 v1 行為、§4 的接回順序（步驟 2→3→4 的內容證明、8a 報告身分、排隊與准入分界、步驟 9 治理前置）、§5 的負責人，以及 §8 的 PG16 命令，引用的產品程式在本輪基準沒有變動，結論不變。#2225（head `1154098b8eb2`）、#2230（head `01af98579c29`）仍 OPEN；#2225 合併後，三處 v1 斷言須依 v2 重寫。
+**歷次清單複核**：§2 的實證與缺件、§3 的 v1 行為、§4 的接回順序（步驟 2→3→4 的內容證明、8a 報告身分、排隊與准入分界、步驟 9 治理前置）、§5 的負責人，以及 §8 的 PG16 命令，除下段的 view SQL 外，引用的產品程式在本輪基準沒有變動，結論不變。#2225（head `1154098b8eb2`）仍 OPEN；合併後，三處 v1 斷言須依 v2 重寫。
 
-**保留的失敗紀錄**：第十六輪本機收據 `c00e333e15f49922`（inventory 14 筆逾時）與 `5f053ea95e678fb2`（6 筆 setup error，本機內建 PostgreSQL 沒有 `postgis`）仍是失敗。獨立審查已核對同 SHA 的 CI：`product-db (2)` 實跑 248 筆 Intake migration，含 34 筆 inventory；`product-db (0)` 實跑 6 筆評分准入，均通過。CI 成功不改寫這兩份本機結果。
+**#2230 合併的影響**：#2230 於 2026-12-29T11:18:51Z 合併（merge `5ce4703ab81e`），改寫 `candidate_site_view` 的上游計算；`68d7134da1fe..236504cee6ea` 只有這一個產品檔變動。逐段比對，最後的 SELECT（含 `is_training_eligible` 的全部條件與排除原因）完全相同；上游改寫是否等價，由該卡的測試與審查負責，本卡沒有另行證明。
+
+- 安裝摘要由 `b57c6778…` 變為 `aee60e21…`，`view_version` 字串不變。這正是 §4.2「版本字串相同，規則檔不一定相同」的實例，所以必須核對 `installer_sha256`。
+- 依 §4.2 的重讀條件，以舊摘要讀回的計數不能沿用到安裝新版的環境。2026-07-25 的 0 筆原本就不可沿用，結論不變。
+- §16 記載 #2230 為 OPEN，是當時的狀態。
+
+**保留的失敗紀錄**：第十六輪本機收據 `c00e333e15f49922`（inventory 14 筆逾時）與 `5f053ea95e678fb2`（6 筆 setup error，本機內建 PostgreSQL 沒有 `postgis`）仍是失敗。獨立審查已核對同 SHA 的 CI：`product-db (2)` 實跑 248 筆 Intake migration，含 34 筆 inventory；`product-db (0)` 實跑 6 筆評分准入，均通過。CI 成功不改寫這兩份本機結果。本輪在 `4d84534257f3`（合併 #2230 之前）重跑的結果：
+
+- 評分准入改用本機暫時的 PostGIS 16 容器，原 6 筆 setup error 的案例這次都實際執行並通過（共 31 筆，收據 `f8f206290f746f8e`）。
+- inventory 選取兩次都失敗：第一次 34 筆中 12 筆（`b109d8f86cfe910e`，負載約 15–18），第二次 5 筆（`bfefdfe1eb7e57b9`，記有重試理由）。每一筆都是 CLI 超過寫死的 45 秒，沒有斷言失敗；兩次失敗的案例集合不同。沒有放寬逾時，也不當作通過。
+- 同 SHA 的 CI `product-db (2)` 記錄 34 筆 inventory 全數通過。
+- 同 SHA 的 CI run `52504890396` attempt 1 失敗於 `product-e2e-acceptance`：130 例中 1 例，`operator-shell-layout.spec.ts:2761` 的甘特圖按鈕對比。trace 顯示當時顏色是 `#bdbdbd`／`#5987ec`、字級 12.34px，即 CSS 過渡中的畫面（最終為白字／`#2563eb`、12px）。本分支沒有前端變更；修正屬 `ODP-P10-GANTT-VIEW-TOGGLE-CONTRAST-261227`。
 
 **仍未完成（外部條件）**：PG16 合格標記現值未知（門檻 200）、同批來源與資料時點證明、具名獨立標記核准、正式模型放行、首版可執行回退，以及兩租戶正式報告、決策與 governance。本輪沒有讀取任何新的真實計數，**SiteScore 維持停用**。
 
-**驗證**：commit 後對最終 SHA 重跑宣告兩檔、SiteScore release、PG16 inventory、原逾時與 setup error 案例及相關回歸；收據 ID、實跑／略過數、退出碼、環境與 CI 記於 PR 留言，不寫入本檔以免自引用 SHA。
+**驗證**：commit 後對最終 SHA 重跑宣告兩檔、SiteScore release、PG16 inventory、評分准入、授權、governance 與晉升 API contract；Intake migration 的程式與測試在合併前後相同，最終 SHA 以 CI `product-db` 為準。收據 ID、實跑／略過數、退出碼、環境與 CI 記於 PR 留言，不寫入本檔以免自引用 SHA。
