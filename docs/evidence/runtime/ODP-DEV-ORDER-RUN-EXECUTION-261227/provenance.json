@@ -1,10 +1,9 @@
 {
  "data_label": "SIMULATED",
  "read_at": "2026-12-29",
- "note": "Read-only provenance. record = step_index for Agy transcripts, 1-based line number for Codex/Claude transcripts. sha256 is over that one JSON line without its newline. Transcripts stay on the odayplus host and are not published.",
+ "note": "Read-only provenance. Conversations are shown by alias only; transcript identifiers and paths are kept in a host-only index. record = step_index for Agy transcripts, 1-based line number for Codex/Claude transcripts. sha256 is over that one JSON line without its newline.",
  "conversations": {
-  "4e7b93a6": {
-   "id": "4e7b93a6-a38c-4639-9d3a-0f2799846a4f",
+  "W1": {
    "kind": "board worker",
    "actor": "Antigravity2",
    "worker_run": "antigravity2-20261227T022808Z-7aed54ba",
@@ -12,10 +11,10 @@
     "2026-12-27T02:28:08Z",
     "2026-12-27T02:56:18Z"
    ],
-   "file": "~/.gemini2-home/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript_full.jsonl"
+   "worker_exit_code": 0,
+   "native_status_record_sha256": "7e69cb11cb92467c8adc45e18ee72a81e961a74e85caa075762d7aa6e5dc8685"
   },
-  "9ce55436": {
-   "id": "9ce55436-1148-4c68-bc00-c3a6a2f951a3",
+  "W2": {
    "kind": "board worker",
    "actor": "Antigravity2",
    "worker_run": "antigravity2-20261227T054416Z-0b21f0be",
@@ -23,10 +22,10 @@
     "2026-12-27T05:44:17Z",
     "2026-12-27T05:53:14Z"
    ],
-   "file": "same as 4e7b93a6"
+   "worker_exit_code": 0,
+   "native_status_record_sha256": "5e08b967ddc969b8cdf05bcfb4eb740496e357dfb073a2f0d1a1357adff0252b"
   },
-  "e6328fe8": {
-   "id": "e6328fe8-206d-4998-bddf-b16e04691eb7",
+  "W3": {
    "kind": "board worker",
    "actor": "Antigravity2",
    "worker_run": "antigravity2-20261227T072157Z-ff69bf2b",
@@ -34,31 +33,24 @@
     "2026-12-27T07:21:57Z",
     "2026-12-27T07:34:21Z"
    ],
-   "file": "same as 4e7b93a6"
+   "worker_exit_code": 75,
+   "native_status_record_sha256": "e4a989b0cb9ad7e982ad28a27d52814dea4c90eedd35e6037edc19914163eb48"
   },
-  "91fca92a": {
-   "id": "91fca92a-c4df-4a74-8738-38bb2e2476be",
+  "I1": {
    "kind": "interactive Agy conversation",
-   "actor": "not a board worker",
-   "file": "~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript_full.jsonl"
+   "actor": "not a board worker"
   },
-  "9e06a40c": {
-   "id": "9e06a40c-19ec-4f21-9105-3b011d45493c",
+  "I2": {
    "kind": "interactive Agy conversation",
-   "actor": "not a board worker",
-   "file": "same as 91fca92a"
+   "actor": "not a board worker"
   },
-  "01a277b3": {
-   "id": "01a277b3-33b4-7e12-b71b-69c39afeaa76",
+  "X1": {
    "kind": "interactive Codex conversation",
-   "actor": "Codex",
-   "file": "~/.codex-bjoe/sessions/2026/12/15/rollout-2026-12-15T03-16-02-<id>.jsonl"
+   "actor": "Codex"
   },
-  "ca568428": {
-   "id": "ca568428-2c75-50f8-9cb4-2c54699f684c",
+  "C1": {
    "kind": "interactive Claude conversation",
-   "actor": "Claude",
-   "file": "~/.claude/projects/-home-lupin-claude-remote/<id>.jsonl"
+   "actor": "Claude"
   }
  },
  "dispatches": [
@@ -67,7 +59,7 @@
    "steps": null,
    "operation": "check",
    "run_created_at": "2026-12-27T02:34:14Z",
-   "conversation": "4e7b93a6",
+   "conversation": "W1",
    "dispatch_call": {
     "record": 69,
     "at": "2026-12-27T02:34:06Z",
@@ -85,7 +77,7 @@
    "steps": "23",
    "operation": "reread",
    "run_created_at": "2026-12-27T02:50:13Z",
-   "conversation": "4e7b93a6",
+   "conversation": "W1",
    "dispatch_call": {
     "record": 109,
     "at": "2026-12-27T02:50:04Z",
@@ -103,7 +95,7 @@
    "steps": null,
    "operation": "check",
    "run_created_at": "2026-12-27T04:50:49Z",
-   "conversation": "01a277b3",
+   "conversation": "X1",
    "dispatch_call": {
     "record": 1786,
     "at": "2026-12-27T04:50:38.522Z",
@@ -121,7 +113,7 @@
    "steps": "24",
    "operation": "reread",
    "run_created_at": "2026-12-27T05:50:32Z",
-   "conversation": "9ce55436",
+   "conversation": "W2",
    "dispatch_call": {
     "record": 69,
     "at": "2026-12-27T05:50:20Z",
@@ -139,7 +131,7 @@
    "steps": "25-32",
    "operation": "reread",
    "run_created_at": "2026-12-27T07:30:42Z",
-   "conversation": "e6328fe8",
+   "conversation": "W3",
    "dispatch_call": {
     "record": 68,
     "at": "2026-12-27T07:30:21Z",
@@ -157,7 +149,7 @@
    "steps": "33",
    "operation": "reread",
    "run_created_at": "2026-12-27T18:02:04Z",
-   "conversation": "91fca92a",
+   "conversation": "I1",
    "dispatch_call": {
     "record": 407,
     "at": "2026-12-27T18:01:43Z",
@@ -175,7 +167,7 @@
    "steps": "34-52",
    "operation": "reread",
    "run_created_at": "2026-12-27T18:44:18Z",
-   "conversation": "9e06a40c",
+   "conversation": "I2",
    "dispatch_call": {
     "record": 617,
     "at": "2026-12-27T18:43:53Z",
@@ -193,7 +185,7 @@
    "steps": "53",
    "operation": "reread",
    "run_created_at": "2026-12-27T21:47:52Z",
-   "conversation": "9e06a40c",
+   "conversation": "I2",
    "dispatch_call": {
     "record": 642,
     "at": "2026-12-27T21:47:28Z",
@@ -211,7 +203,7 @@
    "steps": "54",
    "operation": "reread",
    "run_created_at": "2026-12-27T22:01:25Z",
-   "conversation": "9e06a40c",
+   "conversation": "I2",
    "dispatch_call": {
     "record": 653,
     "at": "2026-12-27T22:01:02Z",
@@ -229,7 +221,7 @@
    "steps": "55-57",
    "operation": "reread",
    "run_created_at": "2026-12-27T22:13:26Z",
-   "conversation": "9e06a40c",
+   "conversation": "I2",
    "dispatch_call": {
     "record": 671,
     "at": "2026-12-27T22:13:03Z",
@@ -247,7 +239,7 @@
    "steps": null,
    "operation": "check",
    "run_created_at": "2026-12-27T23:21:44Z",
-   "conversation": "9e06a40c",
+   "conversation": "I2",
    "dispatch_call": {
     "record": 688,
     "at": "2026-12-27T23:21:23Z",
@@ -266,7 +258,7 @@
   "target": "6141dc09a9b758f7840e0c635aa567a7a59ed7d6",
   "created": {
    "at": "2026-12-26T21:52:15Z or shortly before",
-   "conversation": "ca568428",
+   "conversation": "C1",
    "call": {
     "record": 611,
     "at": "2026-12-26T21:52:10.262Z",
@@ -280,7 +272,7 @@
   },
   "deleted": {
    "at": "2026-12-27T02:34:12Z",
-   "conversation": "4e7b93a6",
+   "conversation": "W1",
    "call": {
     "record": 69,
     "at": "2026-12-27T02:34:06Z",
@@ -298,31 +290,37 @@
  },
  "batch_34_52": {
   "plan_first_seen": {
+   "conversation": "I2",
    "record": 524,
    "at": "2026-12-26T13:05:39Z",
    "sha256": "0f98f41ad1cabb0272585e7f8601818fe16fa72a8e8093c8a123933da895b5f8"
   },
   "plan_executed": {
+   "conversation": "I2",
    "record": 596,
    "at": "2026-12-27T18:02:19Z",
    "sha256": "b398aa94ef57fa469b952e38df88343be507535504e9c668981f7520a6886f62"
   },
   "dispatch": {
+   "conversation": "I2",
    "record": 617,
    "at": "2026-12-27T18:43:53Z",
    "sha256": "e5d0d14d8088b93f657b4574d78a32524637a463718ed4acfa0ab275eead0b52"
   },
   "proposal_shown_to_user_before_second_approval": {
+   "conversation": "C1",
    "record": 586,
    "at": "2026-12-26T21:44:49.526Z",
    "sha256": "3c2a3a5ec80132d065e051f57ad800bce1cb653568c6c49cdc7de0a4774ec818"
   },
   "question": {
+   "conversation": "C1",
    "record": 593,
    "at": "2026-12-26T21:50:18.125Z",
    "sha256": "b28b6520d3011c7c81bdda41f1045a4f04e3e1ab00405a288f8ed56384f2e079"
   },
   "reply": {
+   "conversation": "C1",
    "record": 597,
    "at": "2026-12-26T21:50:48.959Z",
    "sha256": "83abf88e7f12da90c821e73c9fd85ed6ab0438b5a3965c59bf3db1a6bc65ca99"
@@ -331,17 +329,20 @@
  },
  "first_approval": {
   "question": {
+   "conversation": "I2",
    "record": 289,
    "at": "2026-12-26T03:51:55Z",
    "sha256": "63db647554a5e95960a42904b493e38ba42357dd485f991f704ee321bb3c16eb"
   },
   "reply": {
+   "conversation": "I2",
    "record": 290,
    "at": "2026-12-26T03:58:05Z",
    "sha256": "cebf97768165166e5d47c9155c633d3818cbeee915f6b6e5b6e6cabc4bbdc62f"
   }
  },
  "resume_after_app_restart": {
+  "conversation": "I2",
   "record": 577,
   "at": "2026-12-27T18:00:52Z",
   "sha256": "e50447f169fd1cc321d77b6f2b1086b9734fb8f94e895ddb9c26ed1e30d44921"
@@ -372,5 +373,49 @@
   "window": "2026-12-26__2026-12-27",
   "processed_count": 44,
   "log_sha256": "212c2b7253503b91539ac1f84e21235f9dc2dcbd27e0980144e798f4f01bfa88"
+ },
+ "host_index": {
+  "published": false,
+  "file_name": "provenance-host-index.json",
+  "location": "next to the retained raw logs named in the card ruling of 2026-12-29T06:44Z",
+  "sha256": "4aa73658df3bfc8baa93256233115bbd54e635b4d3ce84e34f67f170a5c27822"
+ },
+ "board_worker_runs_on_this_card_2026-12-27": {
+  "basis": "native worker status records whose worktree is this card; UTC",
+  "runs": [
+   {
+    "worker_run": "antigravity2-20261227T022808Z-7aed54ba",
+    "span": [
+     "2026-12-27T02:28:08Z",
+     "2026-12-27T02:56:18Z"
+    ],
+    "exit_code": 0
+   },
+   {
+    "worker_run": "antigravity2-20261227T054416Z-0b21f0be",
+    "span": [
+     "2026-12-27T05:44:17Z",
+     "2026-12-27T05:53:14Z"
+    ],
+    "exit_code": 0
+   },
+   {
+    "worker_run": "antigravity2-20261227T072157Z-ff69bf2b",
+    "span": [
+     "2026-12-27T07:21:57Z",
+     "2026-12-27T07:34:21Z"
+    ],
+    "exit_code": 75
+   },
+   {
+    "worker_run": "antigravity-20261227T180534Z-07c6b0b2",
+    "span": [
+     "2026-12-27T18:05:34Z",
+     "2026-12-27T18:10:32Z"
+    ],
+    "exit_code": 0,
+    "native_status_record_sha256": "1a4af3372cfc94c6882799676f6ee94ed69574069d7c855dcbf8752940a171ce"
+   }
+  ]
  }
 }

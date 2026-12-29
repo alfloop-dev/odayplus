@@ -84,6 +84,7 @@ SECTION6 五項在 35 步都是 0：`new_unsettled_runs`、`targets_still_unsett
 
 - 修正同一營業日多次中斷的工具提交 `448d9e2cd8771cae7c01e960864c12343757c9fd` 不在 `seed-dev-data-backfill`（目前 `78fa167d143d55c507f7711c69c483ee0aa27e5c`）。該分支自執行版本 `0df15c8181` 以來只多了每日餵送的 tick 檔。
 - 對應的文件 [PR #2195](https://github.com/alfloop-dev/odayplus/pull/2195) 尚未合併，`task-review-gate` 為失敗；`ODP-DEV-ORDER-DAY-RECOVERY-261227` 仍在進行中。文件 PR 合併不等於工具已進入 seed 分支，兩者要分開確認。
+- 再查：後續工具提交 `887515ea969e40ca783013206d67f0d584d56f78` 也不在該分支，第 58 步維持禁止執行。
 
 最後一次 check 之後又有兩次每日餵送成功：[52208063752](https://github.com/alfloop-dev/odayplus/actions/runs/52208063752)（45 筆）與 [52431568936](https://github.com/alfloop-dev/odayplus/actions/runs/52431568936)（38 筆）。它們的收據都是 `SUCCEEDED`、對帳成功，但是否結清尚未由 check 讀回。
 
