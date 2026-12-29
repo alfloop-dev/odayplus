@@ -85,8 +85,21 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
    the product runner records, never a bare Playwright JSON report:
 
    ```bash
-   # Clean checkout of the commit under release; Docker, Node dependencies,
-   # Chromium and uv installed.
+   # Clean checkout of the commit under release; Docker, Node 20, Chromium
+   # and uv (Python 3.12) installed.
+   make product-e2e-bootstrap
+
+   # Required before running the native URL_MANUAL fixture, matching CI
+   # (.github/workflows/ci.yml): intake_score_synthetic.py starts the host
+   # production Web build while the Docker POC stack stays separate.
+   ODP_PRODUCT_MODE=production \
+     NEXT_PUBLIC_ODP_PRODUCT_MODE=production \
+     ODP_DATA_BINDING_MODE=live \
+     NEXT_PUBLIC_ODP_DATA_BINDING_MODE=live \
+     ODP_E2E_MODE=false \
+     NEXT_PUBLIC_ODP_E2E_MODE=false \
+     npm run build --workspace=@oday-plus/web
+
    export INTAKE_TEST_DATABASE_URL=<PostGIS server for disposable scratch databases>
    delivery_toolchain/e2e/run_product_e2e.sh
    python3 delivery_toolchain/release/assisted_listing_intake/run.py --phase uat \
@@ -94,56 +107,94 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
      --output-dir docs/evidence/completion/ODP-INTAKE-RELEASE-001
    ```
 
-   `run_product_e2e.sh` starts everything the cases need: the compose stack and
-   its seed data, the PostgreSQL browser composition, and the `URL_MANUAL`
-   native fixture, which creates `ODP_NATIVE_BROWSER_SCENARIO_FILE` and runs the
-   registered worker. `npx playwright test <spec>` alone has no scenario file,
-   database or worker, so its native cases fail. The runner then calls
-   `record_playwright_results.py`, which seals the report with the process exit
-   code, command, run times and tested commit and tree.
+   `run_product_e2e.sh` starts the compose stack and its seed data, then runs
+   `tests/integration/test_native_matching_case_command_postgresql.py::test_native_browser_password_session_and_registered_worker_read_real_persisted_result -k URL_MANUAL`.
+   That fixture starts the host uvicorn API, the host production Next.js server,
+   a loopback metadata emulator, and the registered worker, creates
+   `ODP_NATIVE_BROWSER_SCENARIO_FILE`, runs the single 18-spec/130-test
+   Playwright phase, and only after Playwright exits verifies worker errors and
+   persisted URL/manual/no-URL SQL readback. `npx playwright test <spec>` alone
+   has no scenario file, database, host Web server, or worker, so its native
+   cases fail.
 
    | Mode | Selection | Cases in the UAT spec | Can support cutover |
    |---|---|---|---|
-   | product | all 18 specs, 130 tests, `ODP_OPERATOR_PRODUCT_GATE=1` | 8; the replay case also runs the identity, manual and no-URL confirmation | yes, once registered (below) |
-   | standalone | only `operator-assisted-listing-intake.spec.ts` | 9; the confirmation is its own case | no, drill only: the report does not show whether the scenario had the manual and no-URL inputs |
+   | product | all 18 specs, 130 tests, `ODP_OPERATOR_PRODUCT_GATE=1` | 8; the replay case also runs the identity, manual and no-URL confirmation | yes, only with same-run native verification and committed register binding (below) |
+   | standalone | only `operator-assisted-listing-intake.spec.ts` (no extra siblings) | 9; the confirmation is its own case | no, drill/schema validation only — no maintained runner produces a standalone 9-case sealed artifact |
 
-   A standalone run needs a live scenario file, database and worker of the same
-   kind, and must be sealed with `record_playwright_results.py`. The mode is
-   read from the command Playwright recorded, not from the case count.
+   The maintained entry points produce either the full 18-spec/130-test product
+   packet (`run_product_e2e.sh`) or the 3-spec filtered `native5` run (direct
+   pytest against `tests/support/intake_score_synthetic.py`). There is no
+   maintained standalone 9-case artifact producer. The mode is read from the
+   command Playwright recorded, not from the case count, and standalone mode
+   rejects any extra sibling spec.
 
    The phase reuses the shared parser and artifact checks in
-   `delivery_toolchain/e2e/product_e2e_receipt.py`. It fails when:
+   `delivery_toolchain/e2e/product_e2e_receipt.py` and fails closed when:
    - the report is missing, unreadable, not UTF-8, malformed or not sealed;
    - the runner exited nonzero or reported a top-level error;
-   - the tested commit is not this checkout. Later changes are accepted only in
-     the E2E evidence files, `live_runtime_evidence.yaml`,
+   - the sealed artifact lacks same-run `native_verification` proving
+     `native_exit_code == 0`, `browser_returncode == 0`, `profile == "URL_MANUAL"`,
+     `web_mode == "production"`, empty `worker_errors`, matching `source`/`tree`,
+     and non-empty persisted URL/manual/no-URL admission and match records
+     (note: current `origin/dev` `run_product_e2e.sh` /
+     `record_playwright_results.py` do **not** yet seal `native_verification`
+     into `raw_playwright_results.json`; wiring that producer is tracked outside
+     DEV-14 under `DEV-FIX-616B9C8B365363B0` / `DEV-FIX-566894C65FA2F9DD`);
+   - the tested commit is not this checkout. Later commits are accepted only
+     in the E2E evidence files, `live_runtime_evidence.yaml`,
      `release_authority.yaml` and this release's completion evidence directory;
-   - the command was filtered or sharded, or used other retries, workers or
-     projects;
+     uncommitted working-tree edits to `infra/assisted-listing-intake/*.yaml`
+     are always rejected;
+   - the command was filtered or sharded, or reporter config/project metadata
+     contradicts `workers=1`, `actualWorkers=1`, `retries=0`, `repeatEach=1`,
+     `grep={}`, `tags=[]`, matching `version`, or `project=chromium`;
    - `rootDir`, `testDir`, the config file, a suite file and a spec file do not
-     agree on one canonical path;
+     agree on one canonical path (conflicting or wrong-path rows are excluded
+     from `listed_required_cases`, `executed_required_cases`, and
+     `passed_required_cases`);
    - a required case is missing, undeclared, duplicated, skipped, retried,
-     flaky, timed out, interrupted, failed or an expected failure;
-   - an attempt has no valid start time and duration inside the run, or `stats`
-     contradict the results.
+     flaky, timed out, interrupted, failed, an expected failure, has zero
+     project results (counted as listed, not executed), has an unknown attempt
+     status (counted as listed, not executed), or reports per-attempt errors;
+   - `stats.startTime`/`stats.duration` or an attempt window falls outside the
+     recorded runner window, or `stats` contradict the results.
 
-   Every failure exits `1` and overwrites `uat.json` with that run's
-   diagnosis. The receipt lists `listed_required_cases`,
-   `executed_required_cases` and `passed_required_cases` separately against
-   `denominator`.
+   `validate_uat_drill_result` runs before writing `uat.json` and again inside
+   cutover, so `uat.json`, summary status, `uat_validation_errors`, and exit
+   code agree on every failure and overwrite any prior green receipt. The
+   receipt lists `listed_required_cases`, `executed_required_cases`, and
+   `passed_required_cases` separately against `denominator`.
 8. **cutover** — governed cutover gate. Recomputes the §12 register, flag
    manifest, and live-evidence register, and re-validates both `shadow.json`
    (`validate_shadow_drill_result`) and `uat.json`
-   (`validate_uat_drill_result`), rejecting missing, stub, historical/old-format,
-   or tampered receipts. Two valid passing states:
+   (`validate_uat_drill_result`, guarding against nested non-string/unhashable
+   values such as `test_id` arrays/objects so a corrupt cache never aborts
+   before overwriting `cutover.json` with that run's diagnosis). Also enforces
+   the governance trust boundary:
+   - all five governance YAML files under `infra/assisted-listing-intake/` must
+     be committed in `HEAD` with a clean git status for that directory;
+   - `--infra-dir` is for isolated tests/diagnostics only and never authorizes
+     cutover;
+   - `live_staging_e2e_gcs_cloud_tasks_pubsub.evidence_ref` must use a governed
+     external URI (`gs://` or `https://`) naming `sha256:<digest>` of the
+     accepted product UAT artifact;
+   - timestamps must be chronologically valid and timezone-aware:
+     `target.completed_at >= uat.ended_at`,
+     `live.recorded_at >= max(completed targets, uat.ended_at)`,
+     `canary_units[*].completed_at >= target.completed_at`, and
+     `Release authority.approved_at >= latest governed evidence timestamp`.
+
+   Two valid passing states:
    - **BLOCKED** (today's expected state): any §12 row pending or live
      runtime evidence unrecorded, with every production flag off and every
      drill (including valid UAT) green;
-   - **AUTHORIZED** (`cutover_authorized: true`): every §12 row approved,
-     live staging runtime evidence recorded, the UAT artifact named in that
-     register (§4), production canary units 3–7
-     each backed by a current passing live result, and every drill (including
-     valid UAT) green.
+   - **AUTHORIZED** (`cutover_authorized: true`): every §12 row approved in
+     committed canonical governance files, live staging runtime evidence
+     recorded with valid chronology and governed URI, the product UAT artifact
+     (including same-run native verification) named in that register (§4),
+     production canary units 3–7 each backed by a current passing live result,
+     and every drill (including valid UAT) green.
      The cutover gate compares the canary evidence digest with the current
      register and requires all prior phases from the same `--phase all`
      process. A stale or fabricated cached JSON report cannot authorize
@@ -392,3 +443,57 @@ Same-head CI and independent review must be checked on the resubmitted PR;
 the earlier green CI for `a0df6a33bcfa4ffac14bf17045622f52487263d1` does not
 verify this revision. No shared parser, product test, flag, runtime writer,
 deployment or governance register was changed by this delivery.
+
+### DEV-14 Round-2 anchor record (2026-12-28)
+
+Parent: `ODP-INTAKE-MIGRATION-CUTOVER-RETIRE-261221`; delivery: PR #2242.
+Base: `9e4f931eb6f9ae771859ccc0ebbde0ea8af90603` (already merged `origin/dev`
+`df3b4c1f793daf566d8ef57a86f08b9eced39587`).
+PR #2242 check status on `9e4f931e`: all 6 workflow runs (`CI` 52392691155,
+`EMGI consumer repository boundary` 52392691117, `Tooling scope review gate`
+52392691178, plus prior `a0df6a33` runs) completed `SUCCESS`; only the
+`task-review-gate` status context was `FAILURE` due to Codex's Round-2 reopen.
+
+Round-2 finding coverage within the 4 owned files:
+
+| Finding | Existing entry / regression |
+|---|---|
+| 1. same-run native verification | `drills._inspect_uat_native_verification` requires sealed `native_verification` (`native_exit_code=0`, `browser_returncode=0`, `profile=URL_MANUAL`, `web_mode=production`, empty `worker_errors`, matching `source`, non-empty URL/manual/no-URL admissions & match); 12 CLI `uat`/`all` negative cases. **External blocker**: `run_product_e2e.sh` / `record_playwright_results.py` do not yet emit `native_verification` (owned by `DEV-FIX-616B9C8B365363B0` / `DEV-FIX-566894C65FA2F9DD`). |
+| 2. governance trust boundary | `drills.governed_infra_errors` rejects alternate `--infra-dir`, uncommitted/drifted files under `infra/assisted-listing-intake/`; `_uat_source_errors` rejects uncommitted governance YAML; `uat_authorization_errors` requires `gs://`/`https://` external URI and timezone-aware chronological ordering (`target >= uat_ended`, `recorded >= targets`, `canary >= target`, `Release authority >= latest evidence`). |
+| 3. nested bad cache | `validate_uat_drill_result` and `_uat_result_failure_reasons` type-check `test_id`, `mode`, `artifact_sha256`, and `attempt.status` before hashing/set lookup; 5 formal CLI `cutover` regressions overwrite stale green `cutover.json` with `rc=1` and fresh diagnosis. |
+| 4. standalone + sibling | `_evaluate_uat_artifact` enforces `seen_specs == {DEFAULT_UAT_SPEC}` and exact length in standalone mode and re-runs `validate_uat_drill_result` before writing `uat.json` (and in `run.py` before writing); formal CLI regression confirms `rc=1`, failed `uat.json`, and matching `summary["uat_validation_errors"]`. |
+| 5. reporter config, attempt errors, timing | `_inspect_uat_config` checks `workers=1`, `actualWorkers=1`, `retries=0`, `repeatEach=1`, `grep={}`, `tags=[]`, `version`; `_inspect_uat_suites` requires `attempt.errors=[]` and no `attempt.error`; `_evaluate_uat_artifact` checks `stats` window inside `run` window and attempts inside both windows; 16 contradiction cases plus real committed `raw_playwright_results.json` shape check. |
+| 6. denominator accuracy | Single-pass `_inspect_uat_suites` excludes wrong-path and conflicting suite/spec rows from `listed`/`executed`/`passed`, counts zero-project-results and unknown attempt status as listed-not-executed, excludes duplicates from `passed_required_cases` (`listed=8, executed=8, passed=7`). |
+| 7. reproducible runbook | §2.7 adds `make product-e2e-bootstrap`, host production Web build env/command, PostGIS + host API/Web/worker prerequisites, removes unproducible standalone 9-case runner claim, and notes the open `native_verification` producer gap; §2.8 aligns governance trust boundary and cache re-validation. |
+
+Full 3-file regression command (Python 3.12):
+
+```bash
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 uv run --frozen --python 3.12 python -m pytest \
+  tests/ops/test_assisted_listing_intake_release.py \
+  tests/e2e/test_acceptance_coverage.py \
+  tests/tooling/test_ci_product_e2e_evidence.py -q --junitxml=/tmp/dev14-r2-verification.xml
+```
+
+Result: **387 passed, 1 failed, 0 errors, 0 skipped**, exit 1 (388 total).
+Release: **304 passed / 1 failed** (305 total); shared receipt regression:
+**69 passed** (including inventory); CI evidence tooling: **14 passed**.
+`ruff check` on the three changed Python files and `git diff --check` passed
+(exit 0).
+
+Timeout diagnosis on the single unchanged failure
+(`test_original_migration_cleanup_cli_uses_new_copy_and_preserves_wal_source`):
+the 30-second subprocess limit was NOT altered. Running
+`uv run --frozen --python 3.12 python -X importtime -c "import product_ops.migrations.assisted_listing_intake.migrate"`
+under host load (`load average: 24.12, 25.20, 23.30`) measured **70.4s**
+cumulative import time (`shared.infrastructure.persistence` accounted for
+`56.0s`), so the child timed out during module import before executing SQLite
+rollback work. Do not claim this suite is fully green.
+
+Open external blockers preventing review submission:
+1. `DEV-FIX-616B9C8B365363B0` (`blocked`) still owns `run_product_e2e.sh` /
+   `intake_score_synthetic.py` / `test_native_matching_case_command_postgresql.py`;
+   no existing `origin/dev` producer seals same-run `native_verification` into
+   `raw_playwright_results.json`.
+2. `DEV-FIX-566894C65FA2F9DD` (`in_progress`) is not yet merged to `origin/dev`
+   (branch tip observed at `1a49f795f24525cd35dab914131c74230b93c553`).

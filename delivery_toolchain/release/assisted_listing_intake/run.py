@@ -128,6 +128,7 @@ def run_cutover_gate(
 ) -> dict[str, Any]:
     from delivery_toolchain.release.assisted_listing_intake.drills import (
         _extract_not_executed_targets,
+        governed_infra_errors,
         uat_authorization_errors,
         validate_shadow_drill_result,
         validate_uat_drill_result,
@@ -139,12 +140,17 @@ def run_cutover_gate(
     authority = check_release_authority(config)
     flags = check_feature_flags(config)
     live = check_live_runtime_evidence(config)
+    governance_source_errors = governed_infra_errors(config)
 
     shadow_result = phase_results.get("shadow")
     shadow_valid, shadow_errors = validate_shadow_drill_result(shadow_result, config)
     uat_result = phase_results.get("uat")
     uat_valid, uat_errors = validate_uat_drill_result(uat_result)
-    uat_unauthorized = uat_authorization_errors(uat_result, live) if uat_valid else []
+    uat_unauthorized = (
+        uat_authorization_errors(uat_result, live, config=config, authority=authority)
+        if uat_valid
+        else []
+    )
     drill_gates = {
         name: (
             shadow_valid
@@ -211,6 +217,9 @@ def run_cutover_gate(
         )
     if live["recorded"]:
         blocked_reasons.extend(uat_unauthorized)
+    if governance_source_errors:
+        blocked_reasons.extend(governance_source_errors)
+    blocked_reasons = list(dict.fromkeys(blocked_reasons))
     if missing_fresh_phases:
         blocked_reasons.append(
             "cutover authorization requires fresh in-process drill results; "
@@ -225,6 +234,7 @@ def run_cutover_gate(
         or not canary_evidence_current
         or bool(missing_fresh_phases)
         or bool(uat_unauthorized)
+        or bool(governance_source_errors)
     )
     premature_flags = (
         flags["enabled_production_flags"] if release_prerequisites_incomplete else []
@@ -259,6 +269,7 @@ def run_cutover_gate(
         "shadow_validation_errors": shadow_errors,
         "uat_validation_errors": uat_errors,
         "uat_authorization_errors": uat_unauthorized,
+        "governance_source_errors": governance_source_errors,
         "not_executed_targets": shadow_not_executed,
         "fresh_phase_evidence": {
             "required": sorted(required_fresh_phases),
@@ -395,7 +406,16 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 _write(output_dir, "canary", results["canary"])
             elif phase == "uat":
-                results["uat"] = drills.run_uat(work_dir / "uat", report_path=args.uat_report)
+                uat_result = drills.run_uat(work_dir / "uat", report_path=args.uat_report)
+                uat_ok, uat_errors = drills.validate_uat_drill_result(uat_result)
+                if not uat_ok and uat_result.get("passed") is True:
+                    merged = list(
+                        dict.fromkeys([*(uat_result.get("validation_errors") or []), *uat_errors])
+                    )
+                    uat_result["validation_errors"] = merged
+                    uat_result["error"] = "; ".join(merged)
+                    uat_result["passed"] = False
+                results["uat"] = uat_result
                 _write(output_dir, "uat", results["uat"])
             elif phase == "cutover":
                 prior = {
