@@ -408,7 +408,7 @@ def create_operator_router(
     from modules.opsboard.application.network_rebalance import NetworkRebalanceService
     from modules.opsboard.application.network_reviews import NetworkReviewService
     from modules.opsboard.application.network_scoring import NetworkScoringService
-    from modules.opsboard.application.shell import ShellService
+    from modules.opsboard.application.shell import InMemoryShellRepository, ShellService
     from shared.infrastructure.persistence.operator_comments import DurableCommentRepository
     from shared.infrastructure.persistence.operator_network_listings import (
         DurableAssistedIntakeRepository,
@@ -751,7 +751,9 @@ def create_operator_router(
             shell = ShellService(
                 scoped_state,
                 repository=DurableShellRepository(
-                    TenantScopedDocumentStore(shell_document_store, tenant_id)
+                    TenantScopedDocumentStore(shell_document_store, tenant_id),
+                    audit_log=active_audit_log,
+                    job_queue=job_queue,
                 ),
             )
             return cast(ShellService, _LiveShellServiceAdapter(shell))
@@ -1582,7 +1584,11 @@ def create_operator_router(
             shell_service=ShellService(
                 svc,
                 repository=(
-                    DurableShellRepository(document_store) if document_store is not None else None
+                    DurableShellRepository(
+                        document_store, audit_log=active_audit_log, job_queue=job_queue
+                    )
+                    if document_store is not None
+                    else InMemoryShellRepository(audit_log=active_audit_log)
                 ),
             ),
         )
