@@ -137,7 +137,8 @@ RETIRED_STATE_KEYS: frozenset[str] = frozenset(
 # read it", nor "I dropped this run" from "someone else created it".
 READ_BASE_KEY = "_read_base"
 
-#: On a worktree lease: when a poll first saw the leased branch on origin.
+#: On a worktree lease: when a poll first learned that the leased branch had been
+#: on origin, from its branch list or from GitHub's record of updates.
 REMOTE_BRANCH_OBSERVED_FIELD = "remote_branch_observed_at"
 
 

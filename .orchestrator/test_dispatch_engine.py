@@ -15,7 +15,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from unittest import mock
-from urllib.parse import unquote
+from urllib.parse import parse_qs
 
 THIS_DIR = Path(__file__).resolve().parent
 ROOT_DIR = THIS_DIR.parent
@@ -1268,21 +1268,35 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             mock.patch.object(github_bus, "pr_merge_admission", self._pr_merge_admission_stub)
         )
 
-        real_run_gh = github_bus.run_gh
+        real_run_gh_process = github_bus.run_gh_process
 
-        def _run_gh(args: list[str], **kwargs: Any) -> Any:
-            prefix = f"repos/{self.REPO_SLUG}/activity?ref="
+        def _run_gh_process(args: list[str], **kwargs: Any) -> Any:
+            prefix = f"repos/{self.REPO_SLUG}/activity?"
             if args[0] != "api" or not args[1].startswith(prefix):
-                return real_run_gh(args, **kwargs)
-            if self.activity_unreadable:
-                raise github_bus.GitHubBusOffline("synthetic outage")
-            ref = unquote(args[1][len(prefix):].partition("&")[0])
+                return real_run_gh_process(args, **kwargs)
+            query = parse_qs(args[1][len(prefix):])
+            self.activity_reads.append(query)
+            if self.activity == "unreadable":
+                return subprocess.CompletedProcess(args, 1, "", "synthetic outage")
             lines = self.origin_activity_path.read_text().splitlines() if self.origin_activity_path.exists() else []
-            updates = [{"ref": ref, "after": line.split()[1]} for line in lines if line.split()[2] == ref]
-            return subprocess.CompletedProcess(args, 0, json.dumps(updates[-1:]), "")
+            now = common.utc_now()
+            updates = [{"ref": line.split()[2], "timestamp": now} for line in reversed(lines)]
+            updates.append({"ref": "refs/heads/dev", "timestamp": "2026-01-01T00:00:00Z"})
+            if self.activity == "too recent":
+                updates = [{"ref": "refs/heads/dev", "timestamp": "2099-01-01T00:00:00Z"}]
+            elif self.activity == "undated":
+                updates[-1].pop("timestamp")
+            if self.activity == "empty":
+                updates = []
+            if "ref" in query:
+                updates = [update for update in updates if update["ref"] == query["ref"][0]]
+            return subprocess.CompletedProcess(args, 0, json.dumps(updates[: int(query["per_page"][0])]), "")
 
-        self.activity_unreadable = False
-        self._stack.enter_context(mock.patch.object(github_bus, "run_gh", side_effect=_run_gh))
+        # What GitHub's record of branch updates answers; "complete" is the truth.
+        self.activity = "complete"
+        self.activity_reads: list[dict[str, list[str]]] = []
+        self._stack.enter_context(mock.patch.object(github_bus, "run_gh_process", side_effect=_run_gh_process))
+        self._stack.enter_context(mock.patch.object(github_bus, "ROOT", self.repo_root))
 
         dispatch_engine._sync_supervisor_scope()
         ai_status_mod._MERGED_CONFIG_CACHE.clear()
@@ -2322,6 +2336,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         def without_key(event):
             return {name: value for name, value in event.items() if name != "event_key"}
 
+        launch_head = self._git("rev-parse", "HEAD", cwd=worktree_path)
         past = "2020-01-01T00:00:00Z"
         naive = "2099-01-01T00:00:00"
         self.assertEqual(reconciled_next(), note)
@@ -2379,6 +2394,24 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             "lease launch head drifted": {"edit_state": lease(workspace_launch_head="b" * 40)},
             "request launch head drifted": {"edit_state": request(workspace_launch_head="b" * 40)},
             "request base drifted": {"edit_state": request(base_sha="b" * 40)},
+            # All four agree, on something that names no commit of this checkout.
+            **{
+                f"launch commits all {name}": {
+                    "edit_state": both(
+                        lease(workspace_launch_head=value, base_sha=value),
+                        request(workspace_launch_head=value, base_sha=value),
+                    )
+                }
+                for name, value in (
+                    ("malformed", "not-a-commit"),
+                    ("a ref name", "HEAD"),
+                    ("abbreviated", launch_head[:12]),
+                    ("nonexistent", "b" * 40),
+                    ("a tree", self._git("rev-parse", "HEAD^{tree}", cwd=worktree_path)),
+                    ("from other work", self._git("commit-tree", "HEAD^{tree}", "-m", "unrelated")),
+                    ("empty", ""),
+                )
+            },
             "branch had earlier work": {
                 "edit_state": both(lease(workspace_launch_head="b" * 40), request(workspace_launch_head="b" * 40))
             },
@@ -2407,6 +2440,14 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                     else warning
                 )
                 self.assertEqual(reconciled_next(**edits), expected)
+
+        # GitHub's record: only one that provably covers this execution clears the branch.
+        for self.activity in ("unreadable", "empty", "too recent", "undated"):
+            with self.subTest(refused=f"history {self.activity}"):
+                self.assertEqual(reconciled_next(), warning)
+                for edit in (open_blocker, board_task(review_gate_sha="c" * 40), board_task(status="blocked")):
+                    self.assertEqual(reconciled_next(edit_board=edit), warning)
+        self.activity = "complete"
 
         # Checkout: an unreadable record is no proof, and either trace of a push refuses.
         with self.subTest(refused="proof raises"), mock.patch.object(
@@ -2505,6 +2546,103 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         self._terminate_tracked_worker(ctx["pid"], ctx["child_pid"], timeout=5.0)
         self._assert_no_checkout_leakage()
 
+    def test_missing_branches_share_one_bounded_recheck_ahead_of_the_queue(self) -> None:
+        note = "Working towards the first push"
+        ctx = self.launch_first_dispatch_before_first_push("T-COST", progress_note=note)
+        task_id, state = ctx["task_id"], ctx["state"]
+        self.run_dispatch_round(state)
+        others = [f"T-MISSING-{index}" for index in range(12)]
+        board_text = self.status_path.read_text(encoding="utf-8")
+        real_branches, real_process = dispatch_engine._remote_branch_names, github_bus.run_git_network_process
+
+        def cost(cards: list[str], case_state: dict[str, Any]) -> tuple[int, int]:
+            board = json.loads(board_text)
+            board["tasks"].extend(
+                self._make_task(card, status="blocked" if index % 2 else "in_progress")
+                for index, card in enumerate(cards)
+            )
+            self.write_board(board)
+            self.activity_reads.clear()
+            with mock.patch.object(dispatch_engine, "_remote_branch_names", side_effect=real_branches) as lists:
+                self._reality_round(case_state)
+            for card in cards:
+                self.assertEqual(self.task_record(card)["next"], self._exact_missing_branch_warning(card))
+            return lists.call_count, len(self.activity_reads)
+
+        # One more list for all missing branches; only a live first execution
+        # asks for a history. Cards without a run add no read at all.
+        self.assertEqual(cost([], copy.deepcopy(state)), (2, 2))
+        self.assertEqual(cost(others[:1], copy.deepcopy(state)), (2, 2))
+        self.assertEqual(cost(others, copy.deepcopy(state)), (2, 2))
+        self.assertEqual(self.task_record(task_id)["next"], note)
+        no_runs = copy.deepcopy(state)
+        no_runs["workers"].clear()
+        no_runs["worker_worktrees"]["leases"].clear()
+        self.assertEqual(cost(others, no_runs), (2, 0))
+
+        # Now every read after the first list hangs until it is cut off. The wait
+        # is the same fixed budget for one card and for many, no card is reported
+        # from an unanswered list, and the same tick still starts new work and
+        # stamps its heartbeat.
+        hang = self.tmp_path / "hang.sh"
+        hang.write_text("#!/bin/sh\nsleep 120\n", encoding="utf-8")
+        hang.chmod(0o755)
+        self.status_path.write_text(board_text, encoding="utf-8")
+        state.pop("task_reality_reconciled_at", None)
+        runtime_state.save_runtime_state(self.config, state)
+        budget = {"TASK_REALITY_HISTORY_BUDGET_SECONDS": 1.0, "TASK_REALITY_RECHECK_BUDGET_SECONDS": 1.0}
+        for control, cards in (("T-NEXT-ONE", others[:1]), ("T-NEXT-MANY", others[1:])):
+            limits: list[float] = []
+            waited: list[float] = []
+
+            def hang_until_cut_off(timeout_seconds: float, waited=waited) -> Any:
+                # The child keeps its output open, as a stuck git remote helper does.
+                started = time.monotonic()
+                try:
+                    return real_process(["-c", f"alias.hang=!{hang}", "hang"], timeout_seconds=timeout_seconds)
+                finally:
+                    waited.append(time.monotonic() - started)
+
+            def slow_after_first(args: list[str], *, timeout_seconds: float, limits=limits) -> Any:
+                limits.append(timeout_seconds)
+                if len(limits) == 1:
+                    return real_process(args, timeout_seconds=timeout_seconds)
+                return hang_until_cut_off(timeout_seconds)
+
+            self._seed_tasks(
+                self._make_task(control, status="todo"),
+                *(self._make_task(card, status="blocked") for card in cards),
+            )
+            due = json.loads(self.state_path.read_text(encoding="utf-8"))
+            due.pop("task_reality_reconciled_at", None)
+            self.state_path.write_text(json.dumps(due), encoding="utf-8")
+            started_at = datetime.now(UTC).replace(microsecond=0)
+            with (
+                self.subTest(cards=len(cards)),
+                mock.patch.multiple(dispatch_engine, **budget),
+                mock.patch.object(
+                    github_bus, "run_gh_process",
+                    side_effect=lambda _args, *, timeout_seconds, **_kwargs: hang_until_cut_off(timeout_seconds),
+                ),
+                mock.patch.object(github_bus, "run_git_network_process", side_effect=slow_after_first),
+            ):
+                after, _capture, _reconciled = self._run_supervisor_boot_cycle()
+                self.assertEqual(limits, [60.0, 1.0])
+                self.assertEqual(len(waited), 2)
+                self.assertLess(sum(waited), 2 * sum(budget.values()))
+                self.assertEqual(self.task_record(task_id)["next"], note)
+                for card in cards:
+                    self.assertEqual(self.task_record(card)["next"], "Assignment created")
+                started = [run for run in after["workers"].values() if run.get("task_id") == control]
+                self.assertEqual([run["status"] for run in started], ["running"])
+                self.assertGreaterEqual(
+                    runtime_state._proven_time(after["supervisor"]["last_heartbeat_at"]), started_at
+                )
+                child_pid = self._wait_for_worker_ready(started[0], timeout=30.0)
+                self._terminate_tracked_worker(started[0]["pid"], child_pid, timeout=5.0)
+        self._terminate_tracked_worker(ctx["pid"], ctx["child_pid"], timeout=5.0)
+        self._assert_no_checkout_leakage()
+
     def test_a_published_branch_that_vanished_is_reported_whoever_saw_it(self) -> None:
         note = "Working towards the first push"
         ctx = self.launch_first_dispatch_before_first_push("T-VANISHED", progress_note=note)
@@ -2530,15 +2668,38 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         self._git("push", "origin", f":refs/heads/{branch}")
         assert_no_local_trace()
 
-        # No poll saw it: GitHub's own record still does, and without an answer
-        # from GitHub the branch is neither reported missing nor called present.
-        self.activity_unreadable = True
-        self._reality_round(unseen)
-        self.assertEqual(self.task_record(task_id)["next"], note)
-        self.assertNotIn("remote_branch_observed_at", unseen["worker_worktrees"]["leases"][task_id])
-        self.activity_unreadable = False
+        # No poll saw it, and GitHub's record cannot say: the branch list did
+        # answer twice, so the branch is missing and nothing excuses that.
+        for self.activity in ("unreadable", "empty"):
+            self._reality_round(unseen)
+            self.assertEqual(self.task_record(task_id)["next"], warning)
+            self.assertNotIn("remote_branch_observed_at", unseen["worker_worktrees"]["leases"][task_id])
+            self.status_path.write_text(board_text, encoding="utf-8")
+
+        # GitHub's record still knows it. That answer is kept on the lease like a
+        # poll's own sight, so it survives older snapshots, a reload and the
+        # record becoming unreadable or empty afterwards.
+        self.activity = "complete"
         self._reality_round(unseen)
         self.assertEqual(self.task_record(task_id)["next"], warning)
+        learned_at = unseen["worker_worktrees"]["leases"][task_id]["remote_branch_observed_at"]
+        first_save = self.state_path.read_text(encoding="utf-8")
+        runtime_state.save_runtime_state(self.config, unseen)
+        runtime_state.save_runtime_state(self.config, copy.deepcopy(old_writer))
+        supervisor_watchdog.enter_watchdog_safe_mode(
+            self.config, copy.deepcopy(old_watchdog), datetime.now(UTC), {"safe_mode_seconds": 60}, "fixture"
+        )
+        for self.activity in ("unreadable", "empty"):
+            self.status_path.write_text(board_text, encoding="utf-8")
+            learned = runtime_state.load_runtime_state(self.config)
+            self.assertEqual(
+                learned["worker_worktrees"]["leases"][task_id]["remote_branch_observed_at"], learned_at
+            )
+            self.activity_reads.clear()
+            self._reality_round(learned)
+            self.assertEqual(self.task_record(task_id)["next"], warning)
+            self.assertEqual(self.activity_reads, [])
+        self.state_path.write_text(first_save, encoding="utf-8")
 
         # A poll saw it: older snapshots saved afterwards do not take that back.
         self.status_path.write_text(board_text, encoding="utf-8")
@@ -2549,7 +2710,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         )
         reloaded = runtime_state.load_runtime_state(self.config)
         self.assertEqual(reloaded["worker_worktrees"]["leases"][task_id]["remote_branch_observed_at"], seen_at)
-        self.activity_unreadable = True
+        self.activity = "unreadable"
         self.run_dispatch_round(reloaded, force_reality_due=True)
         self.assertEqual(self.task_record(task_id)["next"], warning)
         self.assertEqual(reloaded["workers"][ctx["run_id"]]["status"], "running")
