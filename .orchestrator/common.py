@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 import uuid
-from collections.abc import Collection, Mapping
+from collections.abc import Mapping
 from copy import deepcopy
 from datetime import UTC, datetime
 from functools import lru_cache
@@ -1154,6 +1154,11 @@ def process_stat_number(pid: int, position: int) -> int | None:
     return number if number >= 0 else None
 
 
+def process_started(pid: int) -> int | None:
+    """When ``pid`` started, in clock ticks since boot, or None: with the pid it names one process, a reused pid does not."""
+    return process_stat_number(pid, 19)
+
+
 def finished_commands_mark(pid: int) -> int | None:
     """A number that changes whenever a command ``pid`` ran has finished and was collected, or None.
 
@@ -1168,7 +1173,7 @@ def terminate_supervisor_processes(
     repo_root: Path,
     *,
     exclude_pid: int | None = None,
-    only: Collection[int] | None = None,
+    only: Mapping[int, int] | None = None,
     term_grace_seconds: float = 2.0,
     kill_grace_seconds: float = 1.0,
 ) -> dict[int, bool]:
@@ -1178,29 +1183,37 @@ def terminate_supervisor_processes(
     clear stragglers and the watchdog uses it to replace a heartbeat-stale one
     that still holds the lock.  Identity is re-verified before each signal, so a
     pid that exits and is recycled mid-shutdown is never signalled.  ``only``
-    are the ones the caller listed earlier; what started since is left alone.  Returns
+    are the ones the caller listed earlier, each with when it started; what
+    started since is left alone, also under the same pid.  Returns
     ``{pid: stopped}`` for every supervisor that was signalled.
     """
+    def still_runs(pid: int, started: int | None) -> bool:
+        return started is not None and pid_is_supervisor_process(pid, repo_root) and process_started(pid) == started
+
     results: dict[int, bool] = {}
-    for pid in iter_supervisor_pids(repo_root) if only is None else only:
-        if pid == exclude_pid or not pid_is_supervisor_process(pid, repo_root):
+    if only is None:
+        listed = {pid: process_started(pid) for pid in iter_supervisor_pids(repo_root)}
+    else:
+        listed = dict(only)
+    for pid, started in listed.items():
+        if pid == exclude_pid or not still_runs(pid, started):
             continue
         try:
             os.kill(pid, signal.SIGTERM)
         except OSError:
             continue
         deadline = time.time() + term_grace_seconds
-        while time.time() < deadline and pid_is_supervisor_process(pid, repo_root):
+        while time.time() < deadline and still_runs(pid, started):
             time.sleep(0.1)
-        if pid_is_supervisor_process(pid, repo_root):
+        if still_runs(pid, started):
             try:
                 os.kill(pid, signal.SIGKILL)
             except OSError:
                 pass
             deadline = time.time() + kill_grace_seconds
-            while time.time() < deadline and pid_is_supervisor_process(pid, repo_root):
+            while time.time() < deadline and still_runs(pid, started):
                 time.sleep(0.05)
-        results[pid] = not pid_is_supervisor_process(pid, repo_root)
+        results[pid] = not still_runs(pid, started)
     return results
 
 

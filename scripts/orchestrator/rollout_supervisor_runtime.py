@@ -651,7 +651,10 @@ def stop_supervisors(runtime: Path, confirm: Callable[[], None]) -> str | None:
     after they are listed, and nothing else is signalled: one that starts later,
     for a selection of the same directory made meanwhile, is not among them.
     """
-    found = common.iter_supervisor_pids(runtime)
+    found = {
+        pid: started for pid in common.iter_supervisor_pids(runtime)
+        if (started := common.process_started(pid)) is not None
+    }
     confirm()
     stopped = common.terminate_supervisor_processes(
         runtime, only=found, term_grace_seconds=SUPERVISOR_STOP_GRACE_SECONDS,

@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
@@ -615,8 +616,12 @@ class StaleSupervisorReplacementTests(unittest.TestCase):
         attempt = json.loads((self.root / "watchdog-state.json").read_text(encoding="utf-8"))["restart_attempts"][-1]
         self.assertEqual((attempt["old_pid"], attempt["new_pid"], attempt["stopped_pids"]), (old.pid, new_pid, [old.pid]))
 
-    def run_watchdog(self) -> dict:
-        with mock.patch.object(supervisor_watchdog, "resource_snapshot", return_value=self.ok_resource()):
+    def run_watchdog(self, meanwhile: Callable[[], object] = lambda: None) -> dict:
+        def snapshot(*_: object) -> dict:
+            meanwhile()
+            return self.ok_resource()
+
+        with mock.patch.object(supervisor_watchdog, "resource_snapshot", snapshot):
             result = supervisor_watchdog.run_watchdog(self.config, restart=True)
         self.addCleanup(self.kill_and_reap, result["new_pid"])
         return result
@@ -624,10 +629,11 @@ class StaleSupervisorReplacementTests(unittest.TestCase):
     def watchdog_state(self) -> dict:
         return json.loads((self.root / "watchdog-state.json").read_text(encoding="utf-8"))
 
-    def write_heartbeat(self, age: int) -> None:
+    def write_heartbeat(self, age: int, **recorded: object) -> None:
         at = supervisor_watchdog.isoformat_utc(datetime.now(UTC) - timedelta(seconds=age))
         self.state_file.write_text(
-            json.dumps({"supervisor": {"last_heartbeat_at": at, "lifecycle": "running"}}) + "\n", encoding="utf-8",
+            json.dumps({"supervisor": {"last_heartbeat_at": at, "lifecycle": "running", **recorded}}) + "\n",
+            encoding="utf-8",
         )
 
     def test_only_the_lock_holder_is_stopped_wherever_it_runs(self) -> None:
@@ -740,13 +746,14 @@ class StaleSupervisorReplacementTests(unittest.TestCase):
 
     def test_hung_loop_is_replaced_once_its_last_progress_is_too_old(self) -> None:
         old = self.spawn_old_supervisor()
-        mark = common.finished_commands_mark(old.pid)
+        mark, started = common.finished_commands_mark(old.pid), common.process_started(old.pid)
         self.write_heartbeat(1200)
         for idle, expected in ((200, ("observe_only", "supervisor_busy")), (300, ("restart_supervisor", "stale_heartbeat"))):
             with self.subTest(idle=idle):
                 at = supervisor_watchdog.isoformat_utc(datetime.now(UTC) - timedelta(seconds=idle))
                 (self.root / "watchdog-state.json").write_text(
-                    json.dumps({"loop_progress": {"pid": old.pid, "mark": mark, "at": at}}), encoding="utf-8",
+                    json.dumps({"loop_progress": {"pid": old.pid, "started": started, "mark": mark, "at": at}}),
+                    encoding="utf-8",
                 )
                 result = self.run_watchdog()
                 self.assertEqual((result["decision"], result["reason"]), expected)
@@ -754,11 +761,133 @@ class StaleSupervisorReplacementTests(unittest.TestCase):
     def test_progress_of_another_process_is_none_of_this_one(self) -> None:
         old = self.spawn_old_supervisor()
         now = datetime.now(UTC).replace(microsecond=0)
-        state = {"loop_progress": {"pid": old.pid + 1, "mark": 1, "at": supervisor_watchdog.isoformat_utc(now)}}
-        self.assertIsNone(supervisor_watchdog.observe_loop_progress(state, old.pid, now))
-        self.assertIsNone(supervisor_watchdog.observe_loop_progress(state, old.pid, now))
+        holder = supervisor_watchdog.lock_holder(self.config)
+        pid, started = old.pid, common.process_started(old.pid)
+        self.assertEqual(holder, (pid, started))
+        for case, other in (("another pid", (pid + 1, started)), ("the same pid, reused", (pid, started - 1))):
+            with self.subTest(case):
+                state = {"loop_progress": {
+                    "pid": other[0], "started": other[1], "mark": -1, "at": supervisor_watchdog.isoformat_utc(now),
+                }}
+                self.assertIsNone(supervisor_watchdog.observe_loop_progress(state, holder, now))
+                self.assertIsNone(supervisor_watchdog.observe_loop_progress(state, holder, now))
         self.assertIsNone(supervisor_watchdog.observe_loop_progress(state, None, now))
         self.assertIsNone(state["loop_progress"])
+
+    def hand_over(self, old: subprocess.Popen) -> subprocess.Popen:
+        """``old`` exits, and another supervisor takes the lock and records its own heartbeat."""
+        self.kill_and_reap(old.pid)
+        new = self.spawn_old_supervisor()
+        self.write_heartbeat(0, pid=new.pid)
+        return new
+
+    def test_who_takes_the_lock_after_the_judgement_is_not_stopped_for_it(self) -> None:
+        for moment in ("before the decision", "after the last check"):
+            with self.subTest(moment):
+                old = self.spawn_old_supervisor()
+                self.write_heartbeat(1200, pid=old.pid)
+                (self.root / "watchdog-state.json").write_text("{}", encoding="utf-8")
+                taken: list[subprocess.Popen] = []
+
+                def take_over(*_: object, old=old, taken=taken, **__: object) -> None:
+                    taken.append(self.hand_over(old))
+
+                with mock.patch.object(supervisor_watchdog, "state_of_holder", lambda state, *_: state):
+                    if moment == "before the decision":
+                        result = self.run_watchdog(take_over)
+                        expected = ("observe_only", "supervisor_changed:stale_heartbeat")
+                        self.assertEqual(self.watchdog_state()["restart_attempts"], [])
+                    else:
+                        with mock.patch.object(supervisor_watchdog, "enter_watchdog_safe_mode", take_over):
+                            result = self.run_watchdog()
+                        expected = ("suppress_restart", "old_supervisor_not_stopped:stale_heartbeat")
+
+                self.assertEqual((result["decision"], result["reason"]), expected)
+                self.assertEqual((result["stopped_pids"], result["new_pid"]), ([], None))
+                self.assertIsNone(taken[0].poll())
+                # Judged by its own heartbeat, it is healthy.
+                self.assertEqual(self.run_watchdog()["reason"], "supervisor_healthy")
+                self.kill_and_reap(taken[0].pid)
+
+    def test_a_reused_pid_is_not_signalled_for_its_predecessor(self) -> None:
+        old = self.spawn_old_supervisor()
+        predecessor = (old.pid, common.process_started(old.pid) - 1)
+        self.assertEqual(common.terminate_supervisor_processes(self.root, only=dict([predecessor])), {})
+        self.assertEqual(supervisor_watchdog.stop_live_supervisor(self.config, predecessor, 0.0), ({}, False))
+        self.assertEqual(supervisor_watchdog.stop_live_supervisor(self.config, None, 0.0), ({}, False))
+        self.assertIsNone(old.poll())
+
+    def test_heartbeat_of_a_predecessor_is_not_held_against_a_new_holder(self) -> None:
+        old = self.spawn_old_supervisor()
+        # It has the lock and has not recorded itself yet, also if it got the same pid.
+        for recorded in (old.pid + 1, old.pid):
+            with self.subTest(recorded=recorded):
+                self.write_heartbeat(1200, pid=recorded)
+                before = self.state_file.read_bytes()
+                self.assertEqual(self.run_watchdog()["reason"], "supervisor_healthy")
+                self.assertEqual(self.state_file.read_bytes(), before)
+        # One that never does is judged by how long it has been running.
+        now = datetime.now(UTC).replace(microsecond=0)
+        ticks = os.sysconf("SC_CLK_TCK")
+        for running_for, expected in ((600, True), (1200, False)):
+            holder = (old.pid, int((time.clock_gettime(time.CLOCK_BOOTTIME) - running_for) * ticks))
+            state = {"supervisor": {"pid": old.pid + 1, "last_heartbeat_at": "2026-05-18T13:00:00Z"}}
+            health = supervisor_watchdog.evaluate_supervisor_health(
+                supervisor_watchdog.state_of_holder(state, holder, now), old.pid, True, now,
+                supervisor_watchdog.watchdog_settings(self.config),
+            )
+            self.assertEqual(health["healthy"], expected, health)
+
+    def test_a_command_within_its_own_limit_is_no_stall(self) -> None:
+        # The limits of the example config: the archive script may take 180s, other commands 30s.
+        self.config["supervisor"] = {"external_command_timeout_seconds": 30}
+        old = self.spawn_old_supervisor()
+        mark, started = common.finished_commands_mark(old.pid), common.process_started(old.pid)
+        self.write_heartbeat(960)
+        for idle, expected in ((120, "supervisor_busy"), (180, "supervisor_busy"), (245, "stale_heartbeat")):
+            with self.subTest(idle=idle):
+                at = supervisor_watchdog.isoformat_utc(datetime.now(UTC) - timedelta(seconds=idle))
+                (self.root / "watchdog-state.json").write_text(
+                    json.dumps({"loop_progress": {"pid": old.pid, "started": started, "mark": mark, "at": at}}),
+                    encoding="utf-8",
+                )
+                self.assertEqual(self.run_watchdog()["reason"], expected)
+
+    def test_stall_limit_follows_the_longest_command(self) -> None:
+        for config, expected in (
+            ({}, 240), ({"supervisor": {"external_command_timeout_seconds": 300}}, 360),
+            ({"auto_commit_archive": {"script_timeout_seconds": 400}}, 460),
+            ({"auto_commit_archive": {"script_timeout_seconds": 20}}, 180),
+            ({"worker_worktrees": {"git_network_timeout_seconds": 500}}, 560),
+            ({"watchdog": {"loop_stall_seconds": 90}}, 90),
+        ):
+            with self.subTest(config=config):
+                self.assertEqual(supervisor_watchdog.watchdog_settings(config)["loop_stall_seconds"], expected)
+
+    def test_backoff_counts_from_the_last_attempt_that_started_one(self) -> None:
+        now = datetime.now(UTC).replace(microsecond=0)
+        settings = supervisor_watchdog.watchdog_settings({})
+        self.assertEqual(settings["backoff_schedule_seconds"][0], 30)
+
+        def attempt(age: int, **recorded: object) -> dict:
+            return {"at": supervisor_watchdog.isoformat_utc(now - timedelta(seconds=age)), **recorded}
+
+        for case, attempts, expected in (
+            ("started none", [attempt(10, new_pid=None)], None),
+            ("started one", [attempt(10, new_pid=7)], "restart_backoff_active"),
+            ("an older version does not say", [attempt(10)], "restart_backoff_active"),
+            ("started one before that", [attempt(20, new_pid=7), attempt(10, new_pid=None)], "restart_backoff_active"),
+            ("started one long before that", [attempt(40, new_pid=7), attempt(10, new_pid=None)], None),
+        ):
+            with self.subTest(case):
+                self.assertEqual(
+                    supervisor_watchdog.budget_suppression_reason({"restart_attempts": attempts}, now, settings), expected,
+                )
+        self.config["watchdog"]["backoff_schedule_seconds"] = [30]
+        (self.root / "watchdog-state.json").write_text(
+            json.dumps({"restart_attempts": [attempt(10, new_pid=None)]}), encoding="utf-8",
+        )
+        self.assertEqual(self.run_watchdog()["decision"], "restart_supervisor")
 
     def test_attempts_that_started_none_do_not_keep_a_gone_supervisor_down(self) -> None:
         self.spawn_old_supervisor()
