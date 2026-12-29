@@ -11,6 +11,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[2]
 CHECKER = ROOT / "delivery_toolchain/e2e/check_live_production_data.py"
 NOW = datetime(2026, 7, 24, 12, 0, tzinfo=UTC)
@@ -471,3 +473,362 @@ def test_cli_fails_closed_when_live_inputs_are_absent(tmp_path: Path) -> None:
         "config:evidence",
         "config:expected_sha",
     }
+
+
+def test_gate_rejects_malformed_nested_url_and_preserves_controls(tmp_path: Path) -> None:
+    checker = load_checker()
+
+    malformed_manifest = _add_valid_checksums(evidence())
+    malformed_manifest["items"] = ["https://["]
+    malformed_http = FakeHttp(http_payloads(malformed_manifest))
+    checks, report = checker.evaluate_gate(
+        gate_config(checker, tmp_path),
+        http_client=malformed_http,
+        database_client=FakeDatabase(database()),
+        evidence_payload=malformed_manifest,
+        now=NOW,
+    )
+    assert report["ok"] is False
+    assert failed_names(checks) == {"evidence:no_surrogate_markers"}
+    assert report["blockers"] == [
+        {"check": "evidence:no_surrogate_markers", "detail": "paths=['$.items[0]']"}
+    ]
+    assert len(malformed_http.requested) == 10
+
+    valid_manifest = _add_valid_checksums(evidence())
+    valid_manifest["items"] = ["https://example.org"]
+    valid_checks, valid_report = checker.evaluate_gate(
+        gate_config(checker, tmp_path),
+        http_client=FakeHttp(http_payloads(valid_manifest)),
+        database_client=FakeDatabase(database()),
+        evidence_payload=valid_manifest,
+        now=NOW,
+    )
+    assert all(check.ok for check in valid_checks)
+    assert valid_report["ok"] is True
+    assert valid_report["blockers"] == []
+
+    forbidden_manifest = _add_valid_checksums(evidence())
+    forbidden_manifest["items"] = ["https://localhost"]
+    forbidden_checks, forbidden_report = checker.evaluate_gate(
+        gate_config(checker, tmp_path),
+        http_client=FakeHttp(http_payloads(forbidden_manifest)),
+        database_client=FakeDatabase(database()),
+        evidence_payload=forbidden_manifest,
+        now=NOW,
+    )
+    assert forbidden_report["ok"] is False
+    assert failed_names(forbidden_checks) == {"evidence:no_surrogate_markers"}
+    assert forbidden_report["blockers"] == [
+        {"check": "evidence:no_surrogate_markers", "detail": "paths=['$.items[0]']"}
+    ]
+
+
+def test_gate_locates_nested_malformed_urls_without_leaking_secrets(tmp_path: Path) -> None:
+    checker = load_checker()
+    manifest = _add_valid_checksums(evidence())
+    manifest["items"] = [
+        {
+            "nested": [
+                "https://user:manifest-secret@[",
+                "https://user:nfkc-secret@\uff03example.org",
+            ]
+        }
+    ]
+    http = FakeHttp(http_payloads(manifest))
+
+    checks, report = checker.evaluate_gate(
+        gate_config(checker, tmp_path),
+        http_client=http,
+        database_client=FakeDatabase(database()),
+        evidence_payload=manifest,
+        now=NOW,
+    )
+
+    serialized = json.dumps(report)
+    assert report["ok"] is False
+    assert failed_names(checks) == {"evidence:no_surrogate_markers"}
+    assert report["blockers"] == [
+        {
+            "check": "evidence:no_surrogate_markers",
+            "detail": "paths=['$.items[0].nested[0]', '$.items[0].nested[1]']",
+        }
+    ]
+    assert "manifest-secret" not in serialized
+    assert "nfkc-secret" not in serialized
+    assert len(http.requested) == 10
+
+
+def test_gate_rejects_malformed_urls_in_readiness_version_and_receipts(tmp_path: Path) -> None:
+    checker = load_checker()
+    manifest = _add_valid_checksums(evidence())
+    manifest["runtime_receipts"]["forecastops"]["model_binding"]["artifact_uri"] = (
+        "https://user:artifact-secret@["
+    )
+    manifest["runtime_receipts"]["sitescore"]["proof_path"] = (
+        "https://user:proof-secret@\uff03example.org"
+    )
+    payloads = http_payloads(manifest)
+    payloads["/readiness"]["details"]["data"]["nested"] = [
+        "https://user:readiness-secret@["
+    ]
+    payloads["/platform/version"]["links"] = ["https://user:version-secret@["]
+    operator_path = manifest["runtime_receipts"]["operator"]["proof_path"]
+    payloads[operator_path]["receipt"]["nested"] = [
+        "https://user:runtime-proof-secret@["
+    ]
+
+    checks, report = checker.evaluate_gate(
+        gate_config(checker, tmp_path),
+        http_client=FakeHttp(payloads),
+        database_client=FakeDatabase(database()),
+        evidence_payload=manifest,
+        now=NOW,
+    )
+
+    serialized = json.dumps(report)
+    by_name = {check.name: check for check in checks}
+    failures = failed_names(checks)
+    assert report["ok"] is False
+    assert "api:readiness:no_surrogate_markers" in failures
+    assert "$.details.data.nested[0]" in by_name["api:readiness:no_surrogate_markers"].detail
+    assert by_name["api:readiness:status"].ok is True
+    assert by_name["api:readiness:persistence"].ok is True
+    assert "api:version:no_surrogate_markers" in failures
+    assert "$.links[0]" in by_name["api:version:no_surrogate_markers"].detail
+    assert by_name["api:release_sha"].ok is True
+    assert "evidence:no_surrogate_markers" in failures
+    assert "receipt:forecastops:no_surrogate_markers" in failures
+    assert (
+        "$.model_binding.artifact_uri"
+        in by_name["receipt:forecastops:no_surrogate_markers"].detail
+    )
+    assert "receipt:forecastops:model_binding" in failures
+    assert "artifactScheme=invalid" in by_name["receipt:forecastops:model_binding"].detail
+    assert "receipt:sitescore:runtime_proof" in failures
+    assert "receipt proof path" in by_name["receipt:sitescore:runtime_proof"].detail
+    assert "receipt:operator:runtime_proof" in failures
+    assert "paths=['$.receipt.nested[0]']" in by_name["receipt:operator:runtime_proof"].detail
+    assert by_name["receipt:learninghub:model_binding"].ok is True
+    assert by_name["receipt:learninghub:runtime_proof"].ok is True
+    for secret in (
+        "readiness-secret",
+        "version-secret",
+        "artifact-secret",
+        "proof-secret",
+        "runtime-proof-secret",
+    ):
+        assert secret not in serialized
+
+
+def test_gate_rejects_artifact_uri_with_invalid_port(tmp_path: Path) -> None:
+    checker = load_checker()
+    manifest = _add_valid_checksums(evidence())
+    manifest["runtime_receipts"]["forecastops"]["model_binding"]["artifact_uri"] = (
+        "https://registry.internal:badport/model.bin"
+    )
+
+    checks, report = checker.evaluate_gate(
+        gate_config(checker, tmp_path),
+        http_client=FakeHttp(http_payloads(manifest)),
+        database_client=FakeDatabase(database()),
+        evidence_payload=manifest,
+        now=NOW,
+    )
+
+    by_name = {check.name: check for check in checks}
+    assert report["ok"] is False
+    assert by_name["receipt:forecastops:model_binding"].ok is False
+    assert "artifactScheme=invalid" in by_name["receipt:forecastops:model_binding"].detail
+    assert by_name["receipt:learninghub:model_binding"].ok is True
+
+
+@pytest.mark.parametrize(
+    "bad_api_url",
+    [
+        "https://[",
+        "https://user:cfg-api-secret@\uff03example.org",
+        "https://oday-api.prod.alfloop.internal:badport",
+    ],
+)
+def test_validate_config_rejects_malformed_api_url_without_leaking(
+    tmp_path: Path, bad_api_url: str
+) -> None:
+    checker = load_checker()
+    base = gate_config(checker, tmp_path)
+    config = checker.GateConfig(**{**base.__dict__, "api_url": bad_api_url})
+
+    checks = checker.validate_config(config)
+    api_check = next(check for check in checks if check.name == "config:api_url")
+    assert api_check.ok is False
+    assert "cfg-api-secret" not in api_check.detail
+    assert "API URL must be a credential-free HTTPS origin" == api_check.detail
+
+
+@pytest.mark.parametrize(
+    "bad_dsn",
+    [
+        "postgresql://oday_app:cfg-db-secret@[",
+        "postgresql://oday_app:cfg-db-secret@\uff03postgres.internal/oday_plus",
+        "postgresql://oday_app:cfg-db-secret@postgres.internal:badport/oday_plus",
+    ],
+)
+def test_validate_config_rejects_malformed_postgres_dsn_without_leaking(
+    tmp_path: Path, bad_dsn: str
+) -> None:
+    checker = load_checker()
+    base = gate_config(checker, tmp_path)
+    config = checker.GateConfig(**{**base.__dict__, "postgres_dsn": bad_dsn})
+
+    checks = checker.validate_config(config)
+    dsn_check = next(check for check in checks if check.name == "config:postgres_dsn")
+    assert dsn_check.ok is False
+    assert "cfg-db-secret" not in dsn_check.detail
+    assert "live PostgreSQL DSN must use postgres:// or postgresql://" == dsn_check.detail
+
+
+def test_cli_main_writes_full_report_and_exits_nonzero_on_malformed_nested_url(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    checker = load_checker()
+    manifest = _add_valid_checksums(evidence())
+    manifest["generated_at"] = datetime.now(UTC).isoformat()
+    manifest["items"] = ["https://user:cli-secret@["]
+    evidence_path = tmp_path / "evidence.json"
+    evidence_path.write_text(json.dumps(manifest), encoding="utf-8")
+    output_path = tmp_path / "report.json"
+
+    class _PatchedHttp(FakeHttp):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(http_payloads(manifest))
+
+    class _PatchedDatabase(FakeDatabase):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(database())
+
+    monkeypatch.setattr(checker, "UrllibHttpEvidenceClient", _PatchedHttp)
+    monkeypatch.setattr(checker, "PsycopgDatabaseEvidenceClient", _PatchedDatabase)
+    monkeypatch.setenv(
+        "ODP_LIVE_POSTGRES_DSN",
+        "postgresql://oday_app:cli-db-secret@postgres.internal/oday_plus",
+    )
+
+    rc = checker.main(
+        [
+            "--api-url",
+            API_URL,
+            "--evidence",
+            str(evidence_path),
+            "--expected-sha",
+            EXPECTED_SHA,
+            "--output",
+            str(output_path),
+        ]
+    )
+
+    captured = capsys.readouterr()
+    report_text = output_path.read_text(encoding="utf-8")
+    report = json.loads(report_text)
+    assert rc == 1
+    assert report["ok"] is False
+    assert "evidence:no_surrogate_markers" in {
+        item["check"] for item in report["blockers"]
+    }
+    assert any(
+        item["check"] == "evidence:no_surrogate_markers"
+        and item["detail"] == "paths=['$.items[0]']"
+        for item in report["blockers"]
+    )
+    assert "cli-secret" not in report_text
+    assert "cli-secret" not in captured.out
+    assert "cli-secret" not in captured.err
+    assert "cli-db-secret" not in report_text
+
+
+def test_cli_subprocess_rejects_malformed_config_urls_without_leaking(tmp_path: Path) -> None:
+    evidence_path = tmp_path / "evidence.json"
+    evidence_path.write_text("{}\n", encoding="utf-8")
+    output = tmp_path / "report.json"
+    env = os.environ.copy()
+    env["ODP_LIVE_API_URL"] = "https://user:subproc-api-secret@\uff03example.org"
+    env["ODP_LIVE_POSTGRES_DSN"] = "postgresql://oday_app:subproc-db-secret@["
+    env["ODP_LIVE_DATA_EVIDENCE"] = str(evidence_path)
+    env["ODP_LIVE_EXPECTED_SHA"] = EXPECTED_SHA
+
+    result = subprocess.run(
+        [sys.executable, str(CHECKER), "--output", str(output)],
+        cwd=ROOT,
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+    report_text = output.read_text(encoding="utf-8")
+    report = json.loads(report_text)
+    assert result.returncode == 1
+    assert "Traceback" not in result.stderr
+    assert report["ok"] is False
+    assert {item["check"] for item in report["blockers"]} >= {
+        "config:api_url",
+        "config:postgres_dsn",
+    }
+    assert "subproc-api-secret" not in report_text
+    assert "subproc-api-secret" not in result.stdout
+    assert "subproc-api-secret" not in result.stderr
+    assert "subproc-db-secret" not in report_text
+    assert "subproc-db-secret" not in result.stdout
+    assert "subproc-db-secret" not in result.stderr
+
+
+def test_cli_subprocess_reports_malformed_evidence_url_without_traceback(tmp_path: Path) -> None:
+    manifest = _add_valid_checksums(evidence())
+    manifest["items"] = ["https://user:subproc-item-secret@["]
+    evidence_path = tmp_path / "evidence.json"
+    evidence_path.write_text(json.dumps(manifest), encoding="utf-8")
+    output = tmp_path / "report.json"
+    env = os.environ.copy()
+    env["ODP_LIVE_POSTGRES_DSN"] = (
+        "postgresql://oday_app:subproc-db-secret@127.0.0.1:1/oday_plus?connect_timeout=1"
+    )
+    env["ODP_LIVE_EXPECTED_SHA"] = EXPECTED_SHA
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(CHECKER),
+            "--allow-http",
+            "--api-url",
+            "http://127.0.0.1:1",
+            "--timeout",
+            "1",
+            "--evidence",
+            str(evidence_path),
+            "--output",
+            str(output),
+        ],
+        cwd=ROOT,
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+    report_text = output.read_text(encoding="utf-8")
+    report = json.loads(report_text)
+    assert result.returncode == 1
+    assert "Traceback" not in result.stderr
+    assert report["ok"] is False
+    assert any(
+        item["check"] == "evidence:no_surrogate_markers"
+        and item["detail"] == "paths=['$.items[0]']"
+        for item in report["blockers"]
+    )
+    assert "subproc-db-secret" not in report_text
+    assert "subproc-db-secret" not in result.stdout
+    assert "subproc-db-secret" not in result.stderr
+    assert "subproc-item-secret" not in report_text
+    assert "subproc-item-secret" not in result.stdout
+    assert "subproc-item-secret" not in result.stderr

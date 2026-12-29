@@ -344,11 +344,27 @@ def _safe_sql_identifier(value: str, label: str) -> str:
     return normalized
 
 
+def _safe_urlsplit(
+    value: str,
+    *,
+    validate_port: bool = False,
+) -> urllib.parse.SplitResult | None:
+    try:
+        parsed = urllib.parse.urlsplit(value)
+        _ = parsed.hostname
+        if validate_port:
+            _ = parsed.port
+    except ValueError:
+        return None
+    return parsed
+
+
 def _safe_relative_api_path(path: str) -> str:
     value = str(path or "").strip()
-    parsed = urllib.parse.urlsplit(value)
+    parsed = _safe_urlsplit(value)
     if (
-        not value.startswith("/")
+        parsed is None
+        or not value.startswith("/")
         or value.startswith("//")
         or parsed.scheme
         or parsed.netloc
@@ -361,12 +377,13 @@ def _safe_relative_api_path(path: str) -> str:
 
 
 def _normalize_api_url(value: str, *, allow_http: bool) -> str:
-    parsed = urllib.parse.urlsplit(value.strip())
+    parsed = _safe_urlsplit(value.strip(), validate_port=True)
     allowed_schemes = {"https"}
     if allow_http:
         allowed_schemes.add("http")
     if (
-        parsed.scheme not in allowed_schemes
+        parsed is None
+        or parsed.scheme not in allowed_schemes
         or not parsed.hostname
         or parsed.username
         or parsed.password
@@ -383,8 +400,8 @@ def _normalize_api_url(value: str, *, allow_http: bool) -> str:
 
 
 def _validate_postgres_dsn(dsn: str) -> None:
-    parsed = urllib.parse.urlsplit(dsn.strip())
-    if parsed.scheme not in {"postgres", "postgresql"} or not parsed.hostname:
+    parsed = _safe_urlsplit(dsn.strip(), validate_port=True)
+    if parsed is None or parsed.scheme not in {"postgres", "postgresql"} or not parsed.hostname:
         raise ValueError("live PostgreSQL DSN must use postgres:// or postgresql://")
     if _contains_surrogate_marker(parsed.hostname):
         raise ValueError("live PostgreSQL DSN host contains a surrogate marker")
@@ -422,9 +439,13 @@ def find_surrogate_values(value: Any, path: str = "$") -> list[str]:
         for index, child in enumerate(value):
             findings.extend(find_surrogate_values(child, f"{path}[{index}]"))
     elif isinstance(value, str):
-        parsed = urllib.parse.urlsplit(value)
-        bad_host = parsed.hostname and parsed.hostname.lower() in FORBIDDEN_HOSTS
-        if _contains_surrogate_marker(value) or bad_host:
+        parsed = _safe_urlsplit(value.strip())
+        bad_host = bool(
+            parsed is not None
+            and parsed.hostname
+            and parsed.hostname.lower() in FORBIDDEN_HOSTS
+        )
+        if _contains_surrogate_marker(value) or parsed is None or bad_host:
             findings.append(path)
     return findings
 
@@ -875,16 +896,26 @@ def _validate_receipts(
             )
             missing_binding = [field for field in required_binding if not binding.get(field)]
             artifact_uri = str(binding.get("artifact_uri") or "")
-            artifact_scheme = urllib.parse.urlsplit(artifact_uri).scheme.lower()
+            artifact_uri_stripped = artifact_uri.strip()
+            parsed_artifact = _safe_urlsplit(artifact_uri_stripped, validate_port=True)
+            artifact_scheme = (
+                parsed_artifact.scheme.lower() if parsed_artifact is not None else ""
+            )
+            artifact_scheme_label = (
+                "invalid"
+                if artifact_uri_stripped and parsed_artifact is None
+                else (artifact_scheme or "missing")
+            )
             digest = str(binding.get("artifact_sha256") or "")
             _check(
                 checks,
                 not missing_binding
+                and parsed_artifact is not None
                 and artifact_scheme in {"https", "gs", "s3", "mlflow-artifacts"}
                 and bool(DIGEST_PATTERN.fullmatch(digest)),
                 f"{prefix}:model_binding",
                 (
-                    f"missing={missing_binding} artifactScheme={artifact_scheme or 'missing'} "
+                    f"missing={missing_binding} artifactScheme={artifact_scheme_label} "
                     f"digestValid={bool(DIGEST_PATTERN.fullmatch(digest))}"
                 ),
             )
@@ -910,18 +941,22 @@ def _validate_receipts(
             safe_path = _safe_relative_api_path(proof_path)
             runtime_payload = http_client.get_json(safe_path)
             runtime_receipt = _find_receipt(runtime_payload, receipt_id)
+            runtime_markers = find_surrogate_values(runtime_payload)
             proof_ok = (
                 runtime_receipt is not None
                 and str(runtime_receipt.get("run_id") or "") == run_id
                 and str(runtime_receipt.get("status") or "").upper()
                 == str(receipt.get("status") or "").upper()
-                and not find_surrogate_values(runtime_payload)
+                and not runtime_markers
             )
+            detail = f"path={safe_path} matched={proof_ok}"
+            if runtime_markers:
+                detail = f"{detail} paths={runtime_markers[:10]}"
             _check(
                 checks,
                 proof_ok,
                 f"{prefix}:runtime_proof",
-                f"path={safe_path} matched={proof_ok}",
+                detail,
             )
         except (RuntimeError, ValueError) as exc:
             _check(checks, False, f"{prefix}:runtime_proof", str(exc))
