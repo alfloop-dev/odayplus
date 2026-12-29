@@ -579,6 +579,25 @@ def test_signed_photo_download_revocation_and_cross_report_attachment_isolation(
     assert ok_b.status_code == 200 and ok_b.content == JPEG_BYTES
 
 
+def test_signed_photo_report_platform_event_binds_the_report_without_its_content(signed_context):
+    context = signed_context
+    saved = _saved_photo_report(context, key="platform-audit-photo-key")
+    report = saved["report"]
+    resource = "operator/shell/franchisee/reports/" + report["reportId"]
+    [event] = context.bundle.audit_log.list_resource_events(
+        tenant_id=TENANT, resource=resource, event_type="operator.shell.franchisee.report")
+    assert (event.actor, event.action, event.outcome) == (FRANCHISEE, "report", "accepted")
+    assert event.correlation_id == CID
+    assert event.event_id == saved["auditEvent"]["auditEventId"]
+    assert event.metadata["storeId"] == STORE and event.metadata["reportId"] == report["reportId"]
+    content = str(event.to_dict())
+    assert MESSAGE not in content
+    for descriptor in report["attachments"]:
+        assert not any(descriptor[key] in content for key in ("id", "filename", "sha256"))
+    assert context.bundle.audit_log.list_resource_events(tenant_id=FOREIGN_TENANT, resource=resource,
+        event_type="operator.shell.franchisee.report") == []
+
+
 def test_signed_photo_report_requires_if_actor_match_428_and_rejects_mismatch_409(signed_context):
     context = signed_context
     body = {
