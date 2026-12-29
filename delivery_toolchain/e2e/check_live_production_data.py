@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -81,6 +82,44 @@ SURROGATE_EXACT = frozenset(
     }
 )
 FORBIDDEN_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "example.com"})
+LIBPQ_SCHEMES = frozenset({"postgres", "postgresql"})
+# These authorities are bucket names or ARNs, so a colon does not start a port.
+BUCKET_SCHEMES = frozenset({"gs", "s3"})
+ARTIFACT_SCHEMES = frozenset({"https", "gs", "s3", "mlflow-artifacts"})
+RUN_ID_PATTERN = re.compile(r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$", re.IGNORECASE)
+# A JSON key is echoed in a path only when it reads like a field name.
+FIELD_NAME = re.compile(r"[A-Za-z_]{1,48}[0-9]{0,4}[A-Za-z_]{0,24}")
+# The only evidence text a diagnostic may repeat; anything else is untrusted.
+REPORTABLE_VALUES = (
+    SURROGATE_EXACT
+    | POSTGRES_MODES
+    | {status.lower() for status in SUCCESS_STATUSES}
+    | {
+        "cancelled",
+        "degraded",
+        "dev",
+        "disabled",
+        "error",
+        "failed",
+        "fongniao_prod",
+        "healthy",
+        "live",
+        "local",
+        "mlflow-production",
+        "mlflow-production-unverified",
+        "not_ready",
+        "ok",
+        "partial",
+        "pending",
+        "production",
+        "queued",
+        "running",
+        "staging",
+        "unavailable",
+        "unhealthy",
+        "unknown",
+    }
+)
 RAW_TABLES = {
     "merchant": "raw_merchant",
     "place": "raw_place",
@@ -148,7 +187,7 @@ class UrllibHttpEvidenceClient:
                 body = response.read().decode("utf-8")
         except urllib.error.HTTPError as exc:
             raise RuntimeError(f"HTTP {exc.code} for {safe_path}") from exc
-        except (OSError, urllib.error.URLError, TimeoutError) as exc:
+        except (OSError, http.client.HTTPException) as exc:
             raise RuntimeError(f"request failed for {safe_path}: {type(exc).__name__}") from exc
         try:
             payload = json.loads(body)
@@ -344,16 +383,27 @@ def _safe_sql_identifier(value: str, label: str) -> str:
     return normalized
 
 
-def _safe_urlsplit(
-    value: str,
-    *,
-    validate_port: bool = False,
-) -> urllib.parse.SplitResult | None:
+def _url_hosts(parsed: urllib.parse.SplitResult) -> tuple[str, ...]:
+    """Return every host the URL names; raise ValueError for an unusable port."""
+    if parsed.scheme in LIBPQ_SCHEMES:
+        # libpq accepts host1:port1,host2:port2, which urllib reads as one port.
+        entries = [
+            urllib.parse.urlsplit(f"//{entry}")
+            for entry in parsed.netloc.rpartition("@")[2].split(",")
+        ]
+        if any(entry.port == 0 for entry in entries):
+            raise ValueError("PostgreSQL port must be positive")
+        return tuple(entry.hostname or "" for entry in entries)
+    if parsed.scheme not in BUCKET_SCHEMES:
+        _ = parsed.port
+    return (parsed.hostname or "",)
+
+
+def _safe_urlsplit(value: str) -> urllib.parse.SplitResult | None:
+    """Split a URL, or return None when its authority cannot be parsed."""
     try:
         parsed = urllib.parse.urlsplit(value)
-        _ = parsed.hostname
-        if validate_port:
-            _ = parsed.port
+        _url_hosts(parsed)
     except ValueError:
         return None
     return parsed
@@ -377,7 +427,7 @@ def _safe_relative_api_path(path: str) -> str:
 
 
 def _normalize_api_url(value: str, *, allow_http: bool) -> str:
-    parsed = _safe_urlsplit(value.strip(), validate_port=True)
+    parsed = _safe_urlsplit(value.strip())
     allowed_schemes = {"https"}
     if allow_http:
         allowed_schemes.add("http")
@@ -400,11 +450,26 @@ def _normalize_api_url(value: str, *, allow_http: bool) -> str:
 
 
 def _validate_postgres_dsn(dsn: str) -> None:
-    parsed = _safe_urlsplit(dsn.strip(), validate_port=True)
-    if parsed is None or parsed.scheme not in {"postgres", "postgresql"} or not parsed.hostname:
+    parsed = _safe_urlsplit(dsn.strip())
+    hosts = _url_hosts(parsed) if parsed is not None and parsed.scheme in LIBPQ_SCHEMES else ()
+    if not hosts or not all(hosts):
         raise ValueError("live PostgreSQL DSN must use postgres:// or postgresql://")
-    if _contains_surrogate_marker(parsed.hostname):
+    if any(_contains_surrogate_marker(host) for host in hosts):
         raise ValueError("live PostgreSQL DSN host contains a surrogate marker")
+
+
+def _dsn_secrets(dsn: str) -> list[str]:
+    """Credentials a driver could quote on their own, apart from the whole DSN."""
+    parsed = _safe_urlsplit(dsn.strip())
+    if parsed is None:
+        return []
+    password = parsed.password or ""
+    query = urllib.parse.parse_qsl(parsed.query)
+    return [
+        password,
+        urllib.parse.unquote(password),
+        *(value for key, value in query if key in {"password", "sslpassword"}),
+    ]
 
 
 def _parse_time(value: Any) -> datetime | None:
@@ -422,7 +487,10 @@ def _parse_time(value: Any) -> datetime | None:
         return None
     if parsed.tzinfo is None:
         return None
-    return parsed.astimezone(UTC)
+    try:
+        return parsed.astimezone(UTC)
+    except OverflowError:
+        return None
 
 
 def _contains_surrogate_marker(value: str) -> bool:
@@ -433,21 +501,48 @@ def _contains_surrogate_marker(value: str) -> bool:
 def find_surrogate_values(value: Any, path: str = "$") -> list[str]:
     findings: list[str] = []
     if isinstance(value, dict):
-        for key, child in value.items():
-            findings.extend(find_surrogate_values(child, f"{path}.{key}"))
+        for index, (key, child) in enumerate(value.items()):
+            name = str(key) if FIELD_NAME.fullmatch(str(key)) else f"<key:{index}>"
+            findings.extend(find_surrogate_values(child, f"{path}.{name}"))
     elif isinstance(value, list):
         for index, child in enumerate(value):
             findings.extend(find_surrogate_values(child, f"{path}[{index}]"))
     elif isinstance(value, str):
         parsed = _safe_urlsplit(value.strip())
-        bad_host = bool(
-            parsed is not None
-            and parsed.hostname
-            and parsed.hostname.lower() in FORBIDDEN_HOSTS
-        )
-        if _contains_surrogate_marker(value) or parsed is None or bad_host:
+        if (
+            parsed is None
+            or _contains_surrogate_marker(value)
+            or not FORBIDDEN_HOSTS.isdisjoint(_url_hosts(parsed))
+        ):
             findings.append(path)
     return findings
+
+
+def _shown(value: Any) -> str:
+    """Describe an evidence value without repeating text the gate does not know."""
+    if value is None or value == "":
+        return "missing"
+    if isinstance(value, bool) or (isinstance(value, int) and abs(value) < 1000):
+        return str(value)
+    if isinstance(value, str) and value.strip().lower() in REPORTABLE_VALUES:
+        return value.strip()
+    return "unrecognized"
+
+
+def _shown_match(pattern: re.Pattern[str], value: Any) -> str:
+    """Repeat an identifier only when it has the expected shape."""
+    text = str(value or "")
+    if not text:
+        return "missing"
+    return text if pattern.fullmatch(text) else "unrecognized"
+
+
+def _count(value: Any) -> int:
+    """Read a reconciliation count; an unreadable one is -1 and never reconciles."""
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError, OverflowError):
+        return -1
 
 
 def _check(
@@ -478,6 +573,12 @@ def _redactor(*secret_values: str):
         text = re.sub(
             r"\bpostgres(?:ql)?://[^\s]+",
             "<redacted-postgres-dsn>",
+            text,
+            flags=re.IGNORECASE,
+        )
+        text = re.sub(
+            r"\b[a-z][a-z0-9+.-]*://[^\s]+",
+            "<redacted-url>",
             text,
             flags=re.IGNORECASE,
         )
@@ -522,7 +623,7 @@ def validate_config(config: GateConfig) -> list[CheckResult]:
         checks,
         config.expected_deployment in {"production", "staging", "dev"},
         "config:expected_deployment",
-        config.expected_deployment or "missing",
+        _shown(config.expected_deployment),
     )
     _check(
         checks,
@@ -561,18 +662,18 @@ def _validate_readiness(
     probe = data.get("operatorRepositoryProbe")
     probe = probe if isinstance(probe, dict) else {}
 
-    _check(checks, payload.get("status") == "ok", "api:readiness:status", str(payload.get("status")))
+    _check(checks, payload.get("status") == "ok", "api:readiness:status", _shown(payload.get("status")))
     _check(
         checks,
         details.get("requireLiveData") is True,
         "api:readiness:require_live_data",
-        str(details.get("requireLiveData")),
+        _shown(details.get("requireLiveData")),
     )
     _check(
         checks,
         details.get("deploymentMode") == expected_deployment,
         "api:readiness:deployment",
-        str(details.get("deploymentMode")),
+        _shown(details.get("deploymentMode")),
     )
     _check(
         checks,
@@ -583,10 +684,10 @@ def _validate_readiness(
         and persistence.get("production_persistence_supported") is True,
         "api:readiness:persistence",
         (
-            f"configured={persistence.get('configuredMode')} "
-            f"runtime={persistence.get('runtimeMode')} "
-            f"durable={persistence.get('durable')} "
-            f"reachable={persistence.get('reachable')}"
+            f"configured={_shown(persistence.get('configuredMode'))} "
+            f"runtime={_shown(persistence.get('runtimeMode'))} "
+            f"durable={_shown(persistence.get('durable'))} "
+            f"reachable={_shown(persistence.get('reachable'))}"
         ),
     )
     _check(
@@ -596,7 +697,7 @@ def _validate_readiness(
         and provider.get("healthy") is True
         and provider.get("live") is True,
         "api:readiness:provider",
-        f"mode={provider.get('mode')} live={provider.get('live')}",
+        f"mode={_shown(provider.get('mode'))} live={_shown(provider.get('live'))}",
     )
     _check(
         checks,
@@ -606,9 +707,9 @@ def _validate_readiness(
         and not models.get("error"),
         "api:readiness:model_bindings",
         (
-            f"mode={models.get('mode')} "
-            f"ready={models.get('productionBindingsReady')} "
-            f"autoSeeded={models.get('autoSeeded')}"
+            f"mode={_shown(models.get('mode'))} "
+            f"ready={_shown(models.get('productionBindingsReady'))} "
+            f"autoSeeded={_shown(models.get('autoSeeded'))}"
         ),
     )
     origin = data.get("origin")
@@ -624,8 +725,8 @@ def _validate_readiness(
         and str(probe.get("persistenceMode")).lower() in POSTGRES_MODES,
         "api:readiness:data_origin",
         (
-            f"mode={data.get('mode')} origin={origin.get('kind')} "
-            f"operatorReady={data.get('operatorRepositoryReady')}"
+            f"mode={_shown(data.get('mode'))} origin={_shown(origin.get('kind'))} "
+            f"operatorReady={_shown(data.get('operatorRepositoryReady'))}"
         ),
     )
     blockers = data.get("blockingReasons", [])
@@ -678,9 +779,9 @@ def _validate_database(
         and identity.get("transaction_read_only") == "on",
         "database:identity",
         (
-            f"name={identity.get('name') or 'missing'} "
-            f"version={identity.get('server_version') or 'missing'} "
-            f"readOnly={identity.get('transaction_read_only') or 'missing'}"
+            f"name={'present' if identity.get('name') else 'missing'} "
+            f"version={'present' if identity.get('server_version') else 'missing'} "
+            f"readOnly={identity.get('transaction_read_only') == 'on'}"
         ),
     )
     db_datasets = _dataset_map(database_payload)
@@ -694,19 +795,19 @@ def _validate_database(
             checks,
             bool(actual) and not actual.get("missing"),
             f"{prefix}:run_exists",
-            str(actual.get("run_id") or "missing"),
+            _shown_match(RUN_ID_PATTERN, actual.get("run_id")),
         )
-        source_count = int(actual.get("source_count") or 0)
-        raw_count = int(actual.get("raw_count") or 0)
-        valid_loaded = int(actual.get("valid_loaded") or 0)
-        canonical_count = int(actual.get("canonical_count") or 0)
-        quarantine_count = int(actual.get("quarantined_count") or 0)
-        active_quarantine = int(actual.get("active_quarantine_count") or 0)
+        source_count = _count(actual.get("source_count"))
+        raw_count = _count(actual.get("raw_count"))
+        valid_loaded = _count(actual.get("valid_loaded"))
+        canonical_count = _count(actual.get("canonical_count"))
+        quarantine_count = _count(actual.get("quarantined_count"))
+        active_quarantine = _count(actual.get("active_quarantine_count"))
         _check(
             checks,
             actual.get("status") == "SUCCEEDED",
             f"{prefix}:status",
-            str(actual.get("status") or "missing"),
+            _shown(actual.get("status")),
         )
         _check(
             checks,
@@ -722,7 +823,7 @@ def _validate_database(
             and source_count == valid_loaded + quarantine_count
             and valid_loaded == canonical_count
             and quarantine_count == active_quarantine
-            and int(actual.get("lineage_count") or 0) == canonical_count
+            and _count(actual.get("lineage_count")) == canonical_count
         )
         _check(
             checks,
@@ -772,13 +873,13 @@ def _validate_database(
             checks,
             actual.get("source_database") == "fongniao_prod",
             f"{prefix}:source_database",
-            str(actual.get("source_database") or "missing"),
+            _shown(actual.get("source_database")),
         )
         _check(
             checks,
-            int(actual.get("surrogate_marker_count") or 0) == 0,
+            _count(actual.get("surrogate_marker_count")) == 0,
             f"{prefix}:no_surrogate_rows",
-            f"count={int(actual.get('surrogate_marker_count') or 0)}",
+            f"count={_count(actual.get('surrogate_marker_count'))}",
         )
         comparable_fields = (
             "run_id",
@@ -852,7 +953,7 @@ def _validate_receipts(
             checks,
             str(receipt.get("status") or "").upper() in SUCCESS_STATUSES,
             f"{prefix}:status",
-            str(receipt.get("status") or "missing"),
+            _shown(receipt.get("status")),
         )
         _check(
             checks,
@@ -869,8 +970,8 @@ def _validate_receipts(
             and bool(source_snapshot_ids),
             f"{prefix}:live_lineage",
             (
-                f"origin={receipt.get('data_origin')} "
-                f"persistence={receipt.get('persistence')} "
+                f"origin={_shown(receipt.get('data_origin'))} "
+                f"persistence={_shown(receipt.get('persistence'))} "
                 f"snapshots={len(source_snapshot_ids) if isinstance(source_snapshot_ids, list) else 0}"
             ),
         )
@@ -896,22 +997,19 @@ def _validate_receipts(
             )
             missing_binding = [field for field in required_binding if not binding.get(field)]
             artifact_uri = str(binding.get("artifact_uri") or "")
-            artifact_uri_stripped = artifact_uri.strip()
-            parsed_artifact = _safe_urlsplit(artifact_uri_stripped, validate_port=True)
-            artifact_scheme = (
-                parsed_artifact.scheme.lower() if parsed_artifact is not None else ""
-            )
-            artifact_scheme_label = (
-                "invalid"
-                if artifact_uri_stripped and parsed_artifact is None
-                else (artifact_scheme or "missing")
-            )
+            parsed_artifact = _safe_urlsplit(artifact_uri)
+            artifact_scheme = parsed_artifact.scheme if parsed_artifact is not None else ""
+            if parsed_artifact is None:
+                artifact_scheme_label = "invalid"
+            elif artifact_scheme in ARTIFACT_SCHEMES | {"file", "http"}:
+                artifact_scheme_label = artifact_scheme
+            else:
+                artifact_scheme_label = "unsupported" if artifact_scheme else "missing"
             digest = str(binding.get("artifact_sha256") or "")
             _check(
                 checks,
                 not missing_binding
-                and parsed_artifact is not None
-                and artifact_scheme in {"https", "gs", "s3", "mlflow-artifacts"}
+                and artifact_scheme in ARTIFACT_SCHEMES
                 and bool(DIGEST_PATTERN.fullmatch(digest)),
                 f"{prefix}:model_binding",
                 (
@@ -929,14 +1027,15 @@ def _validate_receipts(
                 and execution.get("fallback_used") is False,
                 f"{prefix}:model_execution",
                 (
-                    f"engine={execution.get('engine') or 'missing'} "
-                    f"library={execution.get('library') or 'missing'} "
-                    f"invoked={execution.get('actual_model_invoked')} "
-                    f"fallback={execution.get('fallback_used')}"
+                    f"engine={'present' if execution.get('engine') else 'missing'} "
+                    f"library={'present' if execution.get('library') else 'missing'} "
+                    f"invoked={_shown(execution.get('actual_model_invoked'))} "
+                    f"fallback={_shown(execution.get('fallback_used'))}"
                 ),
             )
 
         proof_path = str(receipt.get("proof_path") or "")
+        safe_path = ""
         try:
             safe_path = _safe_relative_api_path(proof_path)
             runtime_payload = http_client.get_json(safe_path)
@@ -949,7 +1048,7 @@ def _validate_receipts(
                 == str(receipt.get("status") or "").upper()
                 and not runtime_markers
             )
-            detail = f"path={safe_path} matched={proof_ok}"
+            detail = f"matched={proof_ok}"
             if runtime_markers:
                 detail = f"{detail} paths={runtime_markers[:10]}"
             _check(
@@ -959,7 +1058,11 @@ def _validate_receipts(
                 detail,
             )
         except (RuntimeError, ValueError) as exc:
-            _check(checks, False, f"{prefix}:runtime_proof", str(exc))
+            # The path is evidence text, and the client names it in its errors.
+            detail = str(exc)
+            if safe_path:
+                detail = detail.replace(safe_path, "<proof_path>")
+            _check(checks, False, f"{prefix}:runtime_proof", detail)
 
 
 def evaluate_gate(
@@ -991,13 +1094,13 @@ def evaluate_gate(
         checks,
         evidence_payload.get("schema_version") == 1,
         "evidence:schema_version",
-        str(evidence_payload.get("schema_version") or "missing"),
+        _shown(evidence_payload.get("schema_version")),
     )
     _check(
         checks,
         evidence_payload.get("release_sha") == config.expected_sha,
         "evidence:release_sha",
-        str(evidence_payload.get("release_sha") or "missing"),
+        _shown_match(SHA_PATTERN, evidence_payload.get("release_sha")),
     )
     evidence_api = str(evidence_payload.get("api_url") or "")
     try:
@@ -1017,9 +1120,9 @@ def evaluate_gate(
         and evidence_payload.get("source_database") == "fongniao_prod",
         "evidence:live_data_contract",
         (
-            f"mode={evidence_payload.get('data_mode')} "
-            f"persistence={evidence_payload.get('persistence')} "
-            f"source={evidence_payload.get('source_database')}"
+            f"mode={_shown(evidence_payload.get('data_mode'))} "
+            f"persistence={_shown(evidence_payload.get('persistence'))} "
+            f"source={_shown(evidence_payload.get('source_database'))}"
         ),
     )
     _check(
@@ -1046,7 +1149,7 @@ def evaluate_gate(
             checks,
             actual_sha == config.expected_sha,
             "api:release_sha",
-            actual_sha or "missing",
+            _shown_match(SHA_PATTERN, actual_sha),
         )
         marker_paths = find_surrogate_values(version)
         _check(
@@ -1068,11 +1171,14 @@ def evaluate_gate(
             checks=checks,
         )
     except Exception as exc:  # noqa: BLE001 - any SQL uncertainty blocks production
+        redact_database = _redactor(
+            config.postgres_dsn, config.bearer_token, *_dsn_secrets(config.postgres_dsn)
+        )
         _check(
             checks,
             False,
             "database:collect",
-            redact(f"{type(exc).__name__}: {exc}"),
+            redact_database(f"{type(exc).__name__}: {exc}"),
         )
 
     _validate_receipts(
@@ -1082,8 +1188,9 @@ def evaluate_gate(
         freshness=freshness,
         checks=checks,
     )
+    checks = [CheckResult(check.ok, check.name, redact(check.detail)) for check in checks]
     blockers = [
-        {"check": check.name, "detail": redact(check.detail)}
+        {"check": check.name, "detail": check.detail}
         for check in checks
         if not check.ok
     ]
@@ -1091,8 +1198,8 @@ def evaluate_gate(
         "schema_version": 1,
         "generated_at": now.isoformat(),
         "ok": not blockers,
-        "expected_release_sha": config.expected_sha,
-        "expected_deployment": config.expected_deployment,
+        "expected_release_sha": _shown_match(SHA_PATTERN, config.expected_sha),
+        "expected_deployment": _shown(config.expected_deployment),
         "api_url": normalized_api or "<invalid>",
         "inputs": {
             "api_configured": bool(config.api_url),
@@ -1101,13 +1208,7 @@ def evaluate_gate(
             "bearer_token_configured": bool(config.bearer_token),
             "secret_values_redacted": True,
         },
-        "checks": [
-            {
-                **asdict(check),
-                "detail": redact(check.detail),
-            }
-            for check in checks
-        ],
+        "checks": [asdict(check) for check in checks],
         "blockers": blockers,
     }
     return checks, report

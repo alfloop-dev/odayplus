@@ -832,3 +832,342 @@ def test_cli_subprocess_reports_malformed_evidence_url_without_traceback(tmp_pat
     assert "subproc-item-secret" not in report_text
     assert "subproc-item-secret" not in result.stdout
     assert "subproc-item-secret" not in result.stderr
+
+
+MARKER = "human-marker-7f3"
+MARKER_URL = f"https://user:{MARKER}@["
+
+
+def _run_gate(
+    checker: Any,
+    tmp_path: Path,
+    *,
+    manifest: dict[str, Any] | None = None,
+    payloads: dict[str, dict[str, Any]] | None = None,
+    database_client: FakeDatabase | None = None,
+    **config: Any,
+) -> tuple[list[Any], dict[str, Any]]:
+    manifest = manifest if manifest is not None else _add_valid_checksums(evidence())
+    return checker.evaluate_gate(
+        checker.GateConfig(**{**gate_config(checker, tmp_path).__dict__, **config}),
+        http_client=FakeHttp(payloads if payloads is not None else http_payloads(manifest)),
+        database_client=database_client or FakeDatabase(database()),
+        evidence_payload=manifest,
+        now=NOW,
+    )
+
+
+def _nodes(value: Any, path: tuple[Any, ...] = ()) -> list[tuple[Any, ...]]:
+    """Paths of every node below the root."""
+    children = (
+        list(value.items())
+        if isinstance(value, dict)
+        else list(enumerate(value))
+        if isinstance(value, list)
+        else []
+    )
+    return [
+        found
+        for key, child in children
+        for found in [(*path, key), *_nodes(child, (*path, key))]
+    ]
+
+
+def _at(value: Any, path: tuple[Any, ...]) -> Any:
+    for key in path:
+        value = value[key]
+    return value
+
+
+def _assert_no_marker(checks: list[Any], report: dict[str, Any]) -> None:
+    assert MARKER not in json.dumps(report)
+    assert all(MARKER not in check.name + check.detail for check in checks)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://example.org:badport/resource",
+        "https://example.org:65536/resource",
+        "https://example.org:-1/resource",
+        "//example.org:badport/resource",
+        "postgresql://db1.internal:5432,db2.internal:badport/oday",
+    ],
+)
+def test_gate_rejects_unusable_port_wherever_the_scanner_runs(tmp_path: Path, url: str) -> None:
+    checker = load_checker()
+    manifest = _add_valid_checksums(evidence())
+    payloads = http_payloads(manifest)
+    manifest["items"] = [url]
+    payloads["/readiness"]["links"] = [url]
+    payloads["/platform/version"]["links"] = [url]
+    payloads[manifest["runtime_receipts"]["operator"]["proof_path"]]["links"] = [url]
+
+    checks, report = _run_gate(checker, tmp_path, manifest=manifest, payloads=payloads)
+
+    assert report["ok"] is False
+    assert {item["check"]: item["detail"] for item in report["blockers"]} == {
+        "evidence:no_surrogate_markers": "paths=['$.items[0]']",
+        "api:readiness:no_surrogate_markers": "paths=['$.links[0]']",
+        "api:version:no_surrogate_markers": "paths=['$.links[0]']",
+        "receipt:operator:runtime_proof": "matched=False paths=['$.links[0]']",
+    }
+    assert len(checks) == len(_run_gate(checker, tmp_path)[0])
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "https://example.org:8443/resource",
+        "https://example.org:65535",
+        "https://[2001:db8::1]:8443/resource",
+        "gs://oday-model-registry/avm/model.bin",
+        "s3://arn:aws:s3:ap-east-1:123456789012:accesspoint/models/avm.bin",
+        "postgresql://db1.internal:5432,db2.internal:5433/oday",
+        "note: see [appendix] at 12:30",
+    ],
+)
+def test_gate_keeps_accepting_ordinary_values(tmp_path: Path, value: str) -> None:
+    checker = load_checker()
+    manifest = _add_valid_checksums(evidence())
+    manifest["items"] = [value]
+
+    checks, report = _run_gate(checker, tmp_path, manifest=manifest)
+
+    assert failed_names(checks) == set()
+    assert report["ok"] is True
+
+
+@pytest.mark.parametrize("marker", [MARKER, MARKER_URL])
+@pytest.mark.parametrize("source", ["evidence", "readiness", "version", "proof", "database"])
+def test_no_evidence_value_reaches_the_report(tmp_path: Path, source: str, marker: str) -> None:
+    """Replace each node in turn: the gate still reports everything, without the text."""
+    checker = load_checker()
+
+    def inputs() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], Any]:
+        manifest = _add_valid_checksums(evidence())
+        payloads = http_payloads(manifest)
+        rows = database()
+        proof_path = manifest["runtime_receipts"]["forecastops"]["proof_path"]
+        target = {
+            "evidence": manifest,
+            "readiness": payloads["/readiness"],
+            "version": payloads["/platform/version"],
+            "proof": payloads[proof_path],
+            "database": rows,
+        }[source]
+        return manifest, payloads, rows, target
+
+    # The other services and datasets run through the same loop bodies.
+    repeated = {"sitescore", "avm", "netplan", "priceops", "adlift", "place", "transaction"}
+    for path in _nodes(inputs()[3]):
+        if repeated.intersection(path):
+            continue
+        manifest, payloads, rows, target = inputs()
+        _at(target, path[:-1])[path[-1]] = marker
+        checks, report = _run_gate(
+            checker,
+            tmp_path,
+            manifest=manifest,
+            payloads=payloads,
+            database_client=FakeDatabase(rows),
+        )
+        _assert_no_marker(checks, report)
+        names = {check.name for check in checks}
+        # One bad value must not cut the report short.
+        assert {"api:readiness:blockers", "api:release_sha"} <= names, path
+        assert {"database:transaction:evidence_agrees"} <= names, path
+        assert {"receipt:learninghub:runtime_proof"} <= names, path
+        if marker == MARKER_URL and source != "database":
+            assert report["ok"] is False, path
+
+
+@pytest.mark.parametrize("source", ["evidence", "readiness", "version", "proof"])
+def test_unsafe_keys_are_located_by_position(tmp_path: Path, source: str) -> None:
+    checker = load_checker()
+    manifest = _add_valid_checksums(evidence())
+    payloads = http_payloads(manifest)
+    target, check_name = {
+        "evidence": (manifest, "evidence:no_surrogate_markers"),
+        "readiness": (payloads["/readiness"], "api:readiness:no_surrogate_markers"),
+        "version": (payloads["/platform/version"], "api:version:no_surrogate_markers"),
+        "proof": (
+            payloads[manifest["runtime_receipts"]["operator"]["proof_path"]],
+            "receipt:operator:runtime_proof",
+        ),
+    }[source]
+    position = len(target)
+    target[MARKER_URL] = {"nested": ["https://example.org", "https://["]}
+
+    checks, report = _run_gate(checker, tmp_path, manifest=manifest, payloads=payloads)
+
+    _assert_no_marker(checks, report)
+    assert [item["check"] for item in report["blockers"]] == [check_name]
+    assert f"paths=['$.<key:{position}>.nested[1]']" in report["blockers"][0]["detail"]
+
+
+def test_exceptions_are_reported_without_credentials_or_proof_path(tmp_path: Path) -> None:
+    checker = load_checker()
+    manifest = _add_valid_checksums(evidence())
+    payloads = http_payloads(manifest)
+    manifest["runtime_receipts"]["operator"]["proof_path"] = f"/api/{MARKER}"
+    del payloads["/readiness"]
+
+    checks, report = _run_gate(
+        checker,
+        tmp_path,
+        manifest=manifest,
+        payloads=payloads,
+        database_client=FakeDatabase(
+            error=RuntimeError(f"password p%40{MARKER} / p@{MARKER} refused, see {MARKER_URL}")
+        ),
+        postgres_dsn=f"postgresql://app:p%40{MARKER}@postgres.internal/oday",
+    )
+
+    _assert_no_marker(checks, report)
+    details = {item["check"]: item["detail"] for item in report["blockers"]}
+    assert details["database:collect"].startswith("RuntimeError: password <redacted>")
+    assert details["api:readiness"].endswith("for /readiness")
+    assert details["receipt:operator:runtime_proof"].endswith("for <proof_path>")
+
+
+def test_http_client_reports_a_path_the_transport_refuses() -> None:
+    checker = load_checker()
+    client = checker.UrllibHttpEvidenceClient(
+        "http://127.0.0.1:1", timeout=1, correlation_id="corr-test"
+    )
+
+    with pytest.raises(RuntimeError, match="InvalidURL"):
+        client.get_json("/api/not a path")
+
+
+def test_out_of_range_timestamp_is_stale_not_fatal(tmp_path: Path) -> None:
+    checker = load_checker()
+    manifest = _add_valid_checksums(evidence())
+    manifest["generated_at"] = "0001-01-01T00:00:00+14:00"
+
+    checks, _ = _run_gate(checker, tmp_path, manifest=manifest)
+
+    assert failed_names(checks) == {"evidence:freshness"}
+
+
+MULTI_HOST_DSNS = [
+    f"postgresql://app:pw@{hosts}/oday"
+    for hosts in (
+        "db1.internal:5432,db2.internal:5433",
+        "db1.internal,db2.internal:5433",
+        "db1.internal:,db2.internal",
+        "[fd00::1]:5432,[fd00::2]:5433",
+    )
+]
+
+
+def test_multi_host_dsn_samples_are_valid_libpq() -> None:
+    conninfo = pytest.importorskip("psycopg.conninfo")
+    for dsn in MULTI_HOST_DSNS:
+        assert conninfo.conninfo_to_dict(dsn)["host"].count(",") == 1
+
+
+@pytest.mark.parametrize("dsn", MULTI_HOST_DSNS)
+def test_gate_accepts_multi_host_dsn(tmp_path: Path, dsn: str) -> None:
+    checker = load_checker()
+
+    checks, report = _run_gate(checker, tmp_path, postgres_dsn=dsn)
+
+    assert failed_names(checks) == set()
+    assert report["ok"] is True
+
+
+@pytest.mark.parametrize(
+    "hosts",
+    [
+        "db1.internal:5432,db2.internal:badport",
+        "db1.internal:70000,db2.internal:5432",
+        "db1.internal:0",
+        "db1.internal:5432,",
+        "db1.internal:5432,mock-db.internal:5432",
+    ],
+)
+def test_multi_host_dsn_still_rejects_invalid_hosts(tmp_path: Path, hosts: str) -> None:
+    checker = load_checker()
+
+    checks, report = _run_gate(
+        checker, tmp_path, postgres_dsn=f"postgresql://app:{MARKER}@{hosts}/oday"
+    )
+
+    assert failed_names(checks) == {"config:postgres_dsn"}
+    _assert_no_marker(checks, report)
+
+
+@pytest.mark.parametrize(
+    ("artifact_uri", "label"),
+    [
+        ("\u00a0https://registry.internal/model.bin", "missing"),
+        ("file:///models/model.bin", "file"),
+        ("humanmarker:model.bin", "unsupported"),
+    ],
+)
+def test_model_binding_rejects_unapproved_artifact_scheme(
+    tmp_path: Path, artifact_uri: str, label: str
+) -> None:
+    checker = load_checker()
+    manifest = _add_valid_checksums(evidence())
+    manifest["runtime_receipts"]["avm"]["model_binding"]["artifact_uri"] = artifact_uri
+
+    checks, report = _run_gate(checker, tmp_path, manifest=manifest)
+
+    assert failed_names(checks) == {"receipt:avm:model_binding"}
+    assert f"artifactScheme={label} " in report["blockers"][0]["detail"]
+
+
+def test_cli_prints_and_writes_every_blocker_without_evidence_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    checker = load_checker()
+    manifest = _add_valid_checksums(evidence())
+    now = datetime.now(UTC).isoformat()
+    manifest["generated_at"] = now
+    for item in manifest["runtime_receipts"].values():
+        item["occurred_at"] = now
+    rows = database()
+    for item in rows["datasets"].values():
+        for field in ("finished_at", "latest_observed_at", "latest_projected_at"):
+            item[field] = now
+    payloads = http_payloads(manifest)
+    evidence_path = tmp_path / "evidence.json"
+    output = tmp_path / "report.json"
+    monkeypatch.setattr(
+        checker, "UrllibHttpEvidenceClient", lambda *args, **kwargs: FakeHttp(payloads)
+    )
+    monkeypatch.setattr(
+        checker, "PsycopgDatabaseEvidenceClient", lambda *args, **kwargs: FakeDatabase(rows)
+    )
+    monkeypatch.setenv("ODP_LIVE_POSTGRES_DSN", "postgresql://app:pw@db1:5432,db2:5433/oday")
+    argv = ["--api-url", API_URL, "--evidence", str(evidence_path)]
+    argv += ["--expected-sha", EXPECTED_SHA, "--output", str(output)]
+
+    evidence_path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert checker.main(argv) == 0
+    assert json.loads(output.read_text(encoding="utf-8"))["ok"] is True
+    capsys.readouterr()
+
+    manifest["items"] = ["https://example.org:badport/resource"]
+    manifest["runtime_receipts"]["forecastops"]["execution"]["engine"] = MARKER_URL
+    payloads["/readiness"]["status"] = MARKER_URL
+    payloads[manifest["runtime_receipts"]["operator"]["proof_path"]][MARKER_URL] = ["https://["]
+    evidence_path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert checker.main(argv) == 1
+
+    captured = capsys.readouterr()
+    text = output.read_text(encoding="utf-8")
+    report = json.loads(text)
+    assert MARKER not in text + captured.out + captured.err
+    assert {item["check"] for item in report["blockers"]} == {
+        "evidence:no_surrogate_markers",
+        "api:readiness:status",
+        "api:readiness:no_surrogate_markers",
+        "receipt:operator:runtime_proof",
+        "receipt:forecastops:no_surrogate_markers",
+    }
+    for item in report["blockers"]:
+        assert f"- {item['check']}: {item['detail']}" in captured.out
