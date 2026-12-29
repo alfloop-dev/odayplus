@@ -7,6 +7,7 @@ the real path: CLI, engine, inventory, receipt file, loader, capability registry
 from __future__ import annotations
 
 import copy
+import errno
 import importlib.util
 import json
 import os
@@ -130,6 +131,20 @@ def _database_receipt(count: int = 200) -> dict[str, Any]:
                 key: item[key] for key in ("relation", "view_version", "expected_view_version")
             })
     return receipt
+
+
+# A writer may use every name that the file system itself accepts (255 bytes).
+_NAMES = {
+    "short": "receipt.json",
+    "220-bytes": "r" * 215 + ".json",
+    "name-max": "r" * 250 + ".json",
+    "multibyte-name-max": "收" * 83 + "r.json",
+}
+
+
+@pytest.fixture(params=_NAMES.values(), ids=_NAMES)
+def receipt_name(request) -> str:
+    return request.param
 
 
 def _resigned(receipt: dict[str, Any], path: Any) -> dict[str, Any]:
@@ -258,11 +273,11 @@ def test_historical_receipt_keeps_its_contract(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize("read_only", [False, True], ids=["writable", "read-only-checkout"])
-def test_historical_receipt_is_never_overwritten(read_only, tmp_path) -> None:
+def test_historical_receipt_is_never_overwritten(read_only, receipt_name, tmp_path) -> None:
     # Only a byte copy is ever a writer's target; the tracked original is read.
     checkout = tmp_path / "checkout"
     checkout.mkdir()
-    target = checkout / RECEIPT_PATH.name
+    target = checkout / receipt_name
     historical = RECEIPT_PATH.read_bytes()
     target.write_bytes(historical)
     if read_only:
@@ -482,7 +497,7 @@ def test_postgresql_cli_writes_one_snapshot_that_the_loader_accepts(
     from shared.infrastructure.persistence import postgresql
 
     url = "postgresql://isolated@simulated.invalid/isolated"
-    path = tmp_path / "receipt.json"
+    path = tmp_path / _NAMES["multibyte-name-max"]
     with _database(intake_blank_db) as (installer, engine):
         avm = MODEL_SPECS["avm"]
         _replace_view(installer, avm, "generate_series(1, 1)", "generate_series(1, 0)")
@@ -594,6 +609,106 @@ def test_postgresql_all_capabilities_share_the_first_snapshot(intake_blank_db, m
         assert later["capabilities"]["sitescore"]["observed_count"] == 5
         assert during["observation"]["snapshot"] != later["observation"]["snapshot"]
         assert during["observed_at"] < later["observed_at"]
+
+
+def _count_and_date_views_by(installer: _PsycopgClient) -> None:
+    """Every capability counts public.simulated_sales; AVM's period is its real timestamps."""
+    installer.execute("CREATE TABLE public.simulated_sales (at timestamptz NOT NULL)")
+    for service in PRODUCTION_CAPABILITIES:
+        spec = MODEL_SPECS[service]
+        body = installer.query_one(
+            "SELECT pg_get_viewdef(?::regclass) AS body", (spec.relation,)
+        )["body"]
+        changes = {
+            "generate_series(1, 1)":
+                "generate_series(1, (SELECT count(*)::integer FROM public.simulated_sales))",
+        }
+        if service == "avm":
+            changes[f"'2026-01-01'::date AS {spec.temporal_column}"] = (
+                f"(SELECT max(at) FROM public.simulated_sales) AS {spec.temporal_column}"
+            )
+        for old, new in changes.items():
+            assert old in body, body
+            body = body.replace(old, new)
+        # A column's type cannot be replaced in place.
+        installer.execute(f"DROP VIEW {spec.relation}")
+        installer.execute(f"CREATE VIEW {spec.relation} AS {body}")
+
+
+@pytest.mark.requires_live_env
+def test_postgresql_observation_time_covers_every_row_its_snapshot_shows(
+    intake_blank_db, monkeypatch, tmp_path
+) -> None:
+    """BEGIN is earlier than the snapshot: a row committed in between is visible."""
+
+    def sell(at: str = "clock_timestamp()") -> datetime:
+        row = installer.query_one(
+            f"INSERT INTO public.simulated_sales VALUES ({at}) RETURNING at"
+        )
+        return row["at"].astimezone(UTC)
+
+    with _database(intake_blank_db) as (installer, engine):
+        _count_and_date_views_by(installer)
+        execute, query_one = engine.execute, engine.query_one
+        order: list[str] = []
+        seen: dict[str, datetime] = {}
+
+        def after_set(sql: str, params: tuple[Any, ...] = ()) -> Any:
+            result = execute(sql, params)
+            if sql.startswith("SET TRANSACTION"):
+                order.append("set")
+                seen["visible"] = sell()
+            return result
+
+        def after_first_select(sql: str, params: tuple[Any, ...] = ()) -> Any:
+            row = query_one(sql, params)
+            if order == ["set"]:
+                order.append("snapshot")
+                began = query_one("SELECT transaction_timestamp() AS t")["t"]
+                seen["began"] = datetime.fromisoformat(began).astimezone(UTC)
+                seen["invisible"] = sell()
+            return row
+
+        with monkeypatch.context() as patch:
+            patch.setattr(engine, "execute", after_set)
+            patch.setattr(engine, "query_one", after_first_select)
+            receipt = _read(engine)
+        assert order == ["set", "snapshot"]
+        path = tmp_path / "receipt.json"
+        write_receipt(receipt, path)
+        receipt = load_model_ready_receipt(path)
+
+        observed_at = datetime.fromisoformat(receipt["observed_at"])
+        assert seen["began"] < seen["visible"] < observed_at < seen["invisible"]
+        items = receipt["capabilities"]
+        assert {service: item["observed_count"] for service, item in items.items()} == dict.fromkeys(
+            PRODUCTION_CAPABILITIES, 1
+        )
+        assert datetime.fromisoformat(items["avm"]["temporal_max"]) == seen["visible"]
+        assert _statement_timeout(engine) == "0"
+
+        later = _read(engine)["capabilities"]
+        assert {item["observed_count"] for item in later.values()} == {2}
+        assert datetime.fromisoformat(later["avm"]["temporal_max"]) == seen["invisible"]
+
+        # The period check itself is as strict as before.
+        sell("clock_timestamp() + interval '1 minute'")
+        with pytest.raises(ModelReadyReceiptError, match="after observed_at"):
+            _read(engine)
+
+
+@pytest.mark.requires_live_env
+def test_postgresql_every_capability_of_a_receipt_is_bounded(intake_blank_db) -> None:
+    with _database(intake_blank_db) as (installer, engine):
+        for service in PRODUCTION_CAPABILITIES:
+            _install_all_again(installer)
+            _replace_view(installer, MODEL_SPECS[service], "pg_sleep((0)::", "pg_sleep((30)::")
+            with pytest.raises(ModelReadyDataError, match=f"{service}: MODEL_READY_INVENTORY_TIMEOUT"):
+                build_receipt(
+                    PostgresModelReadySource(engine, inventory_timeout_ms=2_000),
+                    inventory_version="SIMULATED",
+                )
+            assert _statement_timeout(engine) == "0"
 
 
 @pytest.mark.requires_live_env
@@ -1430,8 +1545,10 @@ def _write_in_child(target: Path, receipt: dict[str, Any], *, umask: int, setup:
 @pytest.mark.parametrize(
     ("umask", "mode"), [(0o022, 0o644), (0o027, 0o640), (0o077, 0o600)], ids=["022", "027", "077"]
 )
-def test_published_receipt_has_the_permissions_the_umask_allows(umask, mode, tmp_path) -> None:
-    target = tmp_path / "receipt.json"
+def test_published_receipt_has_the_permissions_the_umask_allows(
+    umask, mode, receipt_name, tmp_path
+) -> None:
+    target = tmp_path / receipt_name
     receipt = _receipt(200)
     assert _write_in_child(target, receipt, umask=umask) == 0
     assert stat.S_IMODE(target.stat().st_mode) == mode
@@ -1446,8 +1563,10 @@ def test_published_receipt_has_the_permissions_the_umask_allows(umask, mode, tmp
     )
 
 
-def test_killed_writer_publishes_nothing_and_does_not_block_a_retry(tmp_path) -> None:
-    target = tmp_path / "receipt.json"
+def test_killed_writer_publishes_nothing_and_does_not_block_a_retry(
+    receipt_name, tmp_path
+) -> None:
+    target = tmp_path / receipt_name
     receipt = _receipt()
     # No cleanup runs in a killed process: its private file stays, never the target.
     killed = "os.link = lambda *args: os._exit(9)"
@@ -1465,12 +1584,12 @@ def test_killed_writer_publishes_nothing_and_does_not_block_a_retry(tmp_path) ->
 @pytest.mark.parametrize("error", [OSError, KeyboardInterrupt])
 @pytest.mark.parametrize("failure", ["write", "fsync", "publish"])
 def test_receipt_publication_failure_is_clean_and_retryable(
-    failure, error, tmp_path, monkeypatch
+    failure, error, receipt_name, tmp_path, monkeypatch
 ) -> None:
     from product_ops.modeling import model_ready_receipt as generator
 
-    target = tmp_path / "receipt.json"
-    foreign = tmp_path / ".receipt.json.another-writer.tmp"
+    target = tmp_path / receipt_name
+    foreign = tmp_path / ".receipt-another-writer.tmp"
     foreign.write_text("another writer's private file", encoding="utf-8")
     receipt = _receipt()
     reached = []
@@ -1516,7 +1635,7 @@ def test_private_file_is_created_exclusively(kind, tmp_path, monkeypatch) -> Non
     monkeypatch.setattr(generator.secrets, "token_hex", lambda size: "occupied")
     elsewhere = tmp_path / "elsewhere"
     elsewhere.write_text("not ours", encoding="utf-8")
-    occupied = tmp_path / ".receipt.json.occupied.tmp"
+    occupied = tmp_path / ".receipt-occupied.tmp"
     if kind == "file":
         occupied.write_text("not ours", encoding="utf-8")
     else:
@@ -1529,8 +1648,10 @@ def test_private_file_is_created_exclusively(kind, tmp_path, monkeypatch) -> Non
 
 
 @pytest.mark.parametrize("overtaken", [False, True], ids=["new", "v1-arrives-meanwhile"])
-def test_readers_never_see_an_incomplete_receipt(overtaken, tmp_path, monkeypatch) -> None:
-    target = tmp_path / "receipt.json"
+def test_readers_never_see_an_incomplete_receipt(
+    overtaken, receipt_name, tmp_path, monkeypatch
+) -> None:
+    target = tmp_path / receipt_name
     historical = RECEIPT_PATH.read_bytes()
     receipt = _receipt()
     written, release = Event(), Event()
@@ -1565,8 +1686,10 @@ def test_readers_never_see_an_incomplete_receipt(overtaken, tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("different", [False, True], ids=["identical", "different"])
-def test_concurrent_receipt_publishers_are_idempotent_or_refused(different, tmp_path, monkeypatch) -> None:
-    target = tmp_path / "receipt.json"
+def test_concurrent_receipt_publishers_are_idempotent_or_refused(
+    different, receipt_name, tmp_path, monkeypatch
+) -> None:
+    target = tmp_path / receipt_name
     receipts = [_receipt(), _receipt(installer_sha256="b" * 64) if different else _receipt()]
     barrier = Barrier(2)
     original = os.link
@@ -1587,3 +1710,13 @@ def test_concurrent_receipt_publishers_are_idempotent_or_refused(different, tmp_
     assert len(errors) == int(different)
     assert load_model_ready_receipt(target) in receipts
     assert list(tmp_path.iterdir()) == [target]
+
+
+def test_name_the_file_system_refuses_leaves_nothing_behind(tmp_path) -> None:
+    assert {len(os.fsencode(name)) for name in _NAMES.values()} == {12, 220, 255}
+    assert os.pathconf(tmp_path, "PC_NAME_MAX") == 255
+    for name in ("r" * 251 + ".json", "收" * 84 + ".json"):
+        with pytest.raises(OSError) as refused:
+            write_receipt(_receipt(), tmp_path / name)
+        assert refused.value.errno == errno.ENAMETOOLONG
+        assert list(tmp_path.iterdir()) == []

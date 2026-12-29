@@ -129,6 +129,7 @@ def write_receipt(receipt: dict[str, Any], path: Path) -> None:
     The same-directory hard link is an atomic, no-clobber publication (unlike
     rename/replace), and shares the private file's inode: that file is therefore
     created like any other output, so the caller's umask decides who may read it.
+    Its name does not contain the receipt's, which may use the full NAME_MAX.
     A failed writer removes only the private file it created itself.
     """
     encoded = json.dumps(receipt, indent=2, sort_keys=True) + "\n"
@@ -137,7 +138,7 @@ def write_receipt(receipt: dict[str, Any], path: Path) -> None:
         _require_same_receipt(path, encoded)
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.{secrets.token_hex(16)}.tmp")
+    temporary = path.with_name(f".receipt-{secrets.token_hex(16)}.tmp")
     # "x" is O_CREAT | O_EXCL with mode 0666: never another writer's file or link.
     stream = temporary.open("x", encoding="utf-8")
     try:

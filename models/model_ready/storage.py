@@ -212,7 +212,11 @@ class ModelReadySource(Protocol):
 
 @dataclass(frozen=True)
 class InventoryObservation:
-    """The one database transaction in which a receipt's inventories were read."""
+    """The one database snapshot in which a receipt's inventories were read.
+
+    ``observed_at`` is the database clock just after that snapshot was taken, so
+    nothing the snapshot shows was committed later. ``snapshot`` names it exactly.
+    """
 
     observed_at: datetime
     isolation: str
@@ -256,8 +260,11 @@ class PostgresModelReadySource:
         with client.transaction():
             # A plain statement: a SELECT would already fix the default snapshot.
             execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            # This statement takes the snapshot and then, while it runs, reads the
+            # clock. transaction_timestamp() is the time of BEGIN: rows committed
+            # between BEGIN and here are visible, yet would look later than it.
             row = client.query_one(
-                "SELECT transaction_timestamp() AS observed_at, "
+                "SELECT clock_timestamp() AS observed_at, "
                 "current_setting('transaction_isolation') AS isolation, "
                 "current_setting('transaction_read_only') AS read_only, "
                 "current_setting('server_version_num')::integer / 10000 AS major_version, "
