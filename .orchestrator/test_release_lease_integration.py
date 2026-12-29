@@ -272,6 +272,24 @@ def default_entry(harness: dict, monkeypatch: pytest.MonkeyPatch) -> dict:
     }
 
 
+def _damage_current_lease(harness: dict, lease: dict, condition: str) -> None:
+    """Put this approval's own durable lease into one refused shape."""
+    if condition == "duplicate":
+        duplicate = dict(lease, lease_id="lease-" + "a" * 32)
+        duplicate["signature"] = sign_lease(duplicate, private_key=harness["private_key"])
+        harness["store"].record_issued(duplicate)
+        return
+    record = harness["store"].get(lease["lease_id"])
+    if condition == "bad_signature":
+        record["lease"]["signature"]["value"] = "00" * 64
+    elif condition == "unencodable_field":
+        record["lease"]["release_id"] = _UNENCODABLE
+    else:
+        record["lease"].update(_SIGNED_BAD_WINDOWS[condition])
+        record["lease"]["signature"] = sign_lease(record["lease"], private_key=harness["private_key"])
+    harness["store"]._path(lease["lease_id"]).write_text(json.dumps(record), encoding="utf-8")
+
+
 def test_disabled_config_is_inert_without_secret_gcs_or_dispatch(harness: dict) -> None:
     harness["config"]["release_lease_issuer"]["enabled"] = False
     calls: list[str] = []
@@ -2349,6 +2367,28 @@ def test_durable_state_lookup_error_uses_safe_sentinel_not_raw_exception(
     assert any("durable lease state lookup failed" in err for err in record["receipt"]["errors"])
 
 
+# JSON can carry a lone surrogate that has no UTF-8 encoding, so a stored lease
+# holding one has no canonical signed bytes at all.
+_UNENCODABLE = "test-only-unencodable-\ud800"
+_EXPIRY_BOUNDARY = {
+    "before_expiry": timedelta(microseconds=-1),
+    "at_expiry": timedelta(0),
+    "after_expiry": timedelta(microseconds=1),
+}
+# Correctly signed windows that the canonical lease rules cannot place in time.
+_SIGNED_BAD_WINDOWS = {
+    "naive_issued": {"issued_at": NOW.replace(tzinfo=None).isoformat()},
+    "naive_expires": {"expires_at": (NOW + timedelta(minutes=5)).replace(tzinfo=None).isoformat()},
+    "naive_window": {
+        "issued_at": NOW.replace(tzinfo=None).isoformat(),
+        "expires_at": (NOW + timedelta(minutes=5)).replace(tzinfo=None).isoformat(),
+    },
+    "numeric_expires": {"expires_at": 1},
+    "overflow_issued": {"issued_at": "0001-01-01T00:00:00+14:00"},
+    "overflow_expires": {"expires_at": "9999-12-31T23:59:59-14:00"},
+}
+
+
 @pytest.mark.parametrize(
     "condition, expected",
     [
@@ -2364,6 +2404,18 @@ def test_durable_state_lookup_error_uses_safe_sentinel_not_raw_exception(
         ("unknown_state", "durable lease state is unknown"),
         ("malformed_state", "durable lease state is unknown"),
         ("missing_state", "durable lease state is unknown"),
+        ("noncanonical_expired_state", "durable lease state is unknown"),
+        ("noncanonical_expired_state_active", "durable lease state is unknown"),
+        ("before_expiry", "another approval has an active durable lease"),
+        ("at_expiry", "another approval has an active durable lease"),
+        ("after_expiry", None),
+        ("naive_issued", "historical lease timestamps cannot establish expiry"),
+        ("naive_expires", "historical lease timestamps cannot establish expiry"),
+        ("naive_window", "historical lease timestamps cannot establish expiry"),
+        ("numeric_expires", "historical lease timestamps cannot establish expiry"),
+        ("overflow_issued", "historical lease timestamps cannot establish expiry"),
+        ("overflow_expires", "historical lease timestamps cannot establish expiry"),
+        ("unencodable_field", "historical lease signature cannot be verified"),
     ],
 )
 def test_default_entry_new_approval_after_dispatched_history(
@@ -2380,8 +2432,11 @@ def test_default_entry_new_approval_after_dispatched_history(
     assert default_entry["calls"] == ["secret", "dispatch"]
 
     later = NOW + timedelta(minutes=6)
-    if condition == "active":
+    old_expiry = datetime.fromisoformat(old_lease["expires_at"])
+    if condition in {"active", "noncanonical_expired_state_active"}:
         later = NOW + timedelta(minutes=1)
+    elif condition in _EXPIRY_BOUNDARY:
+        later = old_expiry + _EXPIRY_BOUNDARY[condition]
     if condition == "missing_key":
         monkeypatch.delenv("ODP_RELEASE_LEASE_PUBLIC_KEY")
     elif condition == "invalid_key":
@@ -2400,6 +2455,13 @@ def test_default_entry_new_approval_after_dispatched_history(
         # Sign deliberately malformed test timestamps so this reaches the time
         # check rather than being rejected earlier by signature verification.
         prior["lease"]["signature"] = sign_lease(prior["lease"], private_key=harness["private_key"])
+    elif condition in _SIGNED_BAD_WINDOWS:
+        prior["lease"].update(_SIGNED_BAD_WINDOWS[condition])
+        prior["lease"]["signature"] = sign_lease(prior["lease"], private_key=harness["private_key"])
+    elif condition == "unencodable_field":
+        prior["lease"]["release_id"] = _UNENCODABLE
+    elif condition.startswith("noncanonical_expired_state"):
+        prior["state"] = "expired"
     elif condition == "unknown_state":
         prior["state"] = "test-only-unknown-state"
     elif condition == "malformed_state":
@@ -2438,6 +2500,7 @@ def test_default_entry_new_approval_after_dispatched_history(
         assert old_lease["signature"]["value"] not in public_output
         assert "test-only-unknown-state" not in public_output
         assert "test-only-invalid-time" not in public_output
+        assert "test-only-unencodable" not in public_output
     before = harness["status_path"].read_bytes(), harness["activity_path"].read_bytes()
     # Even restoring material does not retry a blocked fingerprint.
     monkeypatch.setenv("ODP_RELEASE_LEASE_PUBLIC_KEY", harness["public_pem"].decode())
@@ -2445,9 +2508,26 @@ def test_default_entry_new_approval_after_dispatched_history(
     assert before == (harness["status_path"].read_bytes(), harness["activity_path"].read_bytes())
 
 
-@pytest.mark.parametrize("condition", ["valid", "missing_key", "bad_signature", "duplicate"])
+_CONFLICT = "current approval durable lease reconciliation conflict"
+_BAD_SIGNATURE = "lease signature does not verify against the configured public key"
+
+
+@pytest.mark.parametrize(
+    "condition, expected",
+    [
+        ("valid", None),
+        ("missing_key", ["lease reconciliation verification material is unavailable"]),
+        ("bad_signature", [_CONFLICT, _BAD_SIGNATURE]),
+        # The damaged release_id also no longer matches the manifest.
+        ("unencodable_field", [_CONFLICT, _BAD_SIGNATURE, "lease validation failed"]),
+        ("naive_expires", [_CONFLICT, "lease validation failed"]),
+        ("overflow_expires", [_CONFLICT, "lease validation failed"]),
+        ("duplicate", [_CONFLICT, "multiple conflicting durable leases were found"]),
+    ],
+)
 def test_default_entry_interrupted_issuance_recovery(
-    harness: dict, default_entry: dict, monkeypatch: pytest.MonkeyPatch, condition: str,
+    harness: dict, default_entry: dict, monkeypatch: pytest.MonkeyPatch,
+    condition: str, expected: list[str] | None,
 ) -> None:
     run = default_entry["run"]
     assert run(commit=default_entry["interrupt_receipt"])
@@ -2456,14 +2536,8 @@ def test_default_entry_interrupted_issuance_recovery(
     lease = harness["store"].list_records()[0]["lease"]
     if condition == "missing_key":
         monkeypatch.delenv("ODP_RELEASE_LEASE_PUBLIC_KEY")
-    elif condition == "bad_signature":
-        record = harness["store"].get(lease["lease_id"])
-        record["lease"]["signature"]["value"] = "00" * 64
-        harness["store"]._path(lease["lease_id"]).write_text(json.dumps(record), encoding="utf-8")
-    elif condition == "duplicate":
-        duplicate = dict(lease, lease_id="lease-" + "a" * 32)
-        duplicate["signature"] = sign_lease(duplicate, private_key=harness["private_key"])
-        harness["store"].record_issued(duplicate)
+    elif condition != "valid":
+        _damage_current_lease(harness, lease, condition)
     assert run()
     record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
     if condition == "valid":
@@ -2472,24 +2546,47 @@ def test_default_entry_interrupted_issuance_recovery(
         assert default_entry["calls"] == ["secret", "dispatch"]
     else:
         assert record["state"] == "blocked"
-        expected = (
-            "lease reconciliation verification material is unavailable" if condition == "missing_key"
-            else "current approval durable lease reconciliation conflict"
-        )
-        assert expected in record["receipt"]["errors"]
+        assert record["receipt"]["errors"] == expected
         assert default_entry["calls"] == ["secret"]
+        assert "test-only-unencodable" not in json.dumps(record) + harness["activity_path"].read_text()
     assert not run()
+    assert default_entry["calls"] == (["secret", "dispatch"] if condition == "valid" else ["secret"])
+
+
+def test_default_entry_expired_request_is_not_a_current_lease_conflict(
+    harness: dict, default_entry: dict,
+) -> None:
+    """The request lapsed; its own durable lease is still valid and not in conflict."""
+    _set_request(harness, dict(harness["request"], expires_at=(NOW + timedelta(minutes=2)).isoformat()))
+    assert default_entry["run"](commit=default_entry["interrupt_receipt"])
+    later = NOW + timedelta(minutes=3)
+    assert default_entry["run"](now=later)
+    record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
+    assert record["state"] == "blocked"
+    assert set(record["receipt"]["errors"]) == {"release request or lease expired"}
+    assert [r["state"] for r in harness["store"].list_records()] == ["revoked"]
+    assert not default_entry["run"](now=later)
+    assert default_entry["calls"] == ["secret"]
+
+
+_OTHER_ACTIVE = "another approval has an active durable lease"
+_MULTIPLE = "multiple conflicting durable leases were found"
 
 
 @pytest.mark.parametrize(
     "condition, expected",
     [
-        ("active", "another approval has an active durable lease"),
-        ("unknown_state", "durable lease state is unknown"),
+        ("active", [_MULTIPLE, _OTHER_ACTIVE]),
+        ("naive_expires", [_MULTIPLE, "historical lease timestamps cannot establish expiry"]),
+        ("unencodable_field", [_MULTIPLE, "historical lease signature cannot be verified"]),
+        # Two leases for this approval are a conflict of its own, and are named so.
+        ("active_and_duplicate", [_CONFLICT, _MULTIPLE, _OTHER_ACTIVE]),
+        ("unknown_state", ["durable lease state is unknown"]),
+        ("noncanonical_expired_state", ["durable lease state is unknown"]),
     ],
 )
 def test_default_entry_interrupted_recovery_refuses_other_approval_conflict(
-    harness: dict, default_entry: dict, condition: str, expected: str,
+    harness: dict, default_entry: dict, condition: str, expected: list[str],
 ) -> None:
     """A signed but undispatched lease must not be sent past another approval's record."""
     run = default_entry["run"]
@@ -2504,21 +2601,35 @@ def test_default_entry_interrupted_recovery_refuses_other_approval_conflict(
     assert _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]["state"] == "issuing"
     assert default_entry["calls"] == ["secret", "dispatch", "secret"]
 
+    current = next(
+        r["lease"] for r in harness["store"].list_records() if r["lease"]["lease_id"] != old_lease["lease_id"]
+    )
     other = harness["store"].get(old_lease["lease_id"])
-    if condition == "active":
+    if condition in {"active", "active_and_duplicate"}:
         other["lease"]["expires_at"] = (later + timedelta(minutes=4)).isoformat()
         other["lease"]["signature"] = sign_lease(other["lease"], private_key=harness["private_key"])
+        if condition == "active_and_duplicate":
+            _damage_current_lease(harness, current, "duplicate")
+    elif condition in _SIGNED_BAD_WINDOWS:
+        other["lease"].update(_SIGNED_BAD_WINDOWS[condition])
+        other["lease"]["signature"] = sign_lease(other["lease"], private_key=harness["private_key"])
+    elif condition == "unencodable_field":
+        other["lease"]["release_id"] = _UNENCODABLE
     else:
-        other["state"] = "test-only-unknown-state"
+        other["state"] = "expired" if condition == "noncanonical_expired_state" else "test-only-unknown-state"
     harness["store"]._path(old_lease["lease_id"]).write_text(json.dumps(other), encoding="utf-8")
 
     assert run(now=later)
     record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
     assert record["state"] == "blocked"
-    assert expected in record["receipt"]["errors"]
-    assert "test-only-unknown-state" not in json.dumps(record)
+    assert record["receipt"]["errors"] == expected
+    assert "test-only-un" not in json.dumps(record) + harness["activity_path"].read_text()
     assert harness["store"].get(old_lease["lease_id"]) == other
-    assert len(harness["store"].list_records()) == 2
+    # Existing cleanup: this approval's undispatched lease is revoked, except
+    # beside an unknown state, where no record is touched.
+    unknown = expected == ["durable lease state is unknown"]
+    assert harness["store"].get(current["lease_id"])["state"] == ("issued" if unknown else "revoked")
+    assert len(harness["store"].list_records()) == (3 if condition == "active_and_duplicate" else 2)
     assert not run(now=later)
     assert default_entry["calls"] == ["secret", "dispatch", "secret"]
 
@@ -2533,21 +2644,37 @@ def test_default_entry_new_request_without_history_needs_no_verification_key(
     assert not default_entry["run"]()
 
 
-def test_default_entry_fresh_current_lease_conflict(harness: dict, default_entry: dict) -> None:
+@pytest.mark.parametrize(
+    "condition, expected",
+    [
+        ("missing_key", ["lease reconciliation verification material is unavailable"]),
+        ("bad_signature", [_CONFLICT, _BAD_SIGNATURE]),
+        ("unencodable_field", [_CONFLICT, _BAD_SIGNATURE]),
+        ("naive_expires", [_CONFLICT, "lease validation failed"]),
+        ("overflow_expires", [_CONFLICT, "lease validation failed"]),
+        ("duplicate", [_CONFLICT]),
+    ],
+)
+def test_default_entry_fresh_current_lease_conflict(
+    harness: dict, default_entry: dict, monkeypatch: pytest.MonkeyPatch,
+    condition: str, expected: list[str],
+) -> None:
     assert default_entry["run"]()
     task_status = _read_status(harness)
     task_status["tasks"][1].pop(bridge.ISSUANCE_FIELD)
     harness["status_path"].write_text(json.dumps(task_status), encoding="utf-8")
-    lease = harness["store"].list_records()[0]["lease"]
-    record = harness["store"].get(lease["lease_id"])
-    record["lease"]["signature"]["value"] = "00" * 64
-    harness["store"]._path(lease["lease_id"]).write_text(json.dumps(record), encoding="utf-8")
+    if condition == "missing_key":
+        monkeypatch.delenv("ODP_RELEASE_LEASE_PUBLIC_KEY")
+    else:
+        _damage_current_lease(harness, harness["store"].list_records()[0]["lease"], condition)
     assert default_entry["run"]()
     result = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
     assert result["state"] == "blocked"
-    assert "current approval durable lease reconciliation conflict" in result["receipt"]["errors"]
+    assert result["receipt"]["errors"] == expected
+    assert "test-only-unencodable" not in json.dumps(result) + harness["activity_path"].read_text()
     assert default_entry["calls"] == ["secret", "dispatch"]
     assert not default_entry["run"]()
+    assert default_entry["calls"] == ["secret", "dispatch"]
 
 
 @pytest.mark.parametrize("message", sorted(bridge._RECONCILIATION_DIAGNOSTICS))
@@ -2964,7 +3091,10 @@ def test_issuing_recovery_blocks_when_unrelated_active_lease_exists_alongside_cu
 
     task_after = _read_status(harness)["tasks"][1]
     assert task_after[bridge.ISSUANCE_FIELD]["state"] == "blocked"
-    assert any("multiple conflicting" in err for err in task_after[bridge.ISSUANCE_FIELD]["receipt"]["errors"])
+    assert task_after[bridge.ISSUANCE_FIELD]["receipt"]["errors"] == [
+        "multiple conflicting durable leases were found",
+        "another approval has an active durable lease",
+    ]
 
 
 

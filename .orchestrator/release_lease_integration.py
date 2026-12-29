@@ -36,12 +36,14 @@ from release_lease import ISSUER_NAME, issuance_errors, issue_release_lease
 from delivery_toolchain.release.check_runtime_admission import check_candidate_ancestry
 from delivery_toolchain.release.release_lease import (
     DEFAULT_ACTION,
+    LEASE_STATES,
     LINEAGE_RECOVERY_FIELD,
     SHA256_DIGEST_PATTERN,
     SHA_PATTERN,
     Ed25519PublicKey,
     LeaseError,
     LeaseStateStore,
+    _parse_timestamp,
     build_receipt,
     lineage_recovery_errors,
     load_private_key_material,
@@ -1114,15 +1116,59 @@ def _historical_lease_conflict(
         return _HISTORICAL_SIGNATURE_UNVERIFIABLE
     if public_key is None:
         return _VERIFICATION_MATERIAL_UNAVAILABLE
-    if signature_errors(stored_lease, public_key=public_key):
+    try:
+        if signature_errors(stored_lease, public_key=public_key):
+            return _HISTORICAL_SIGNATURE_UNVERIFIABLE
+        # The verifier's own parser: a timestamp without a timezone is no timestamp.
+        issued_at = _parse_timestamp(stored_lease.get("issued_at"))
+        expires_at = _parse_timestamp(stored_lease.get("expires_at"))
+    except UnicodeEncodeError:
+        # Text with no UTF-8 encoding has no signed bytes to verify.
         return _HISTORICAL_SIGNATURE_UNVERIFIABLE
-    issued_at = parse_iso_timestamp(stored_lease.get("issued_at") or "")
-    expires_at = parse_iso_timestamp(stored_lease.get("expires_at") or "")
+    except OverflowError:
+        return _HISTORICAL_TIMESTAMPS_UNCERTAIN
     if issued_at is None or expires_at is None or expires_at <= issued_at:
         return _HISTORICAL_TIMESTAMPS_UNCERTAIN
-    if expires_at > now:
+    # Same edge as verify_lease: a lease is still admissible at expires_at itself.
+    if now <= expires_at:
         return _OTHER_APPROVAL_ACTIVE
     return None
+
+
+def _current_lease_errors(
+    lease: Any,
+    *,
+    public_key: Any,
+    state_store: LeaseStateStore,
+    task_id: str,
+    request: dict[str, Any],
+    fingerprint: str,
+    now: datetime,
+) -> list[str]:
+    """Verify this approval's own durable lease against its exact request.
+
+    A stored value that makes the verifier raise is a refusal like any other;
+    letting it escape would leave the reservation `issuing` with no receipt.
+    """
+    try:
+        return verify_lease(
+            lease,
+            public_key=public_key,
+            state_store=state_store,
+            expected_task_id=task_id,
+            expected_candidate_sha=str(request.get("candidate_sha") or ""),
+            expected_manifest_digest=str(request.get("manifest_digest") or ""),
+            expected_environment=str(request.get("target_environment") or ""),
+            expected_action=str(request.get("action") or DEFAULT_ACTION),
+            expected_request_fingerprint=fingerprint,
+            expected_approval_id=str(request.get("approval_id") or ""),
+            expected_approval_nonce_digest=_safe_digest(request.get("nonce")),
+            now=now,
+        )
+    except UnicodeEncodeError:
+        return ["lease signature does not verify against the configured public key"]
+    except OverflowError:
+        return ["lease timestamps are outside the comparable range"]
 
 
 def process_release_lease_issuance(
@@ -1303,7 +1349,7 @@ def process_release_lease_issuance(
 
         # A state outside the existing lifecycle is uncertainty, not evidence of
         # consumption or expiry. Do not sign, dispatch, or mutate any such record.
-        if any(r.get("state") not in ("issued", "consumed", "revoked", "expired") for r in existing_records):
+        if any(r.get("state") not in LEASE_STATES for r in existing_records):
             changed = _record_blocked(
                 config, status, task, request, fingerprint, settings,
                 errors + [_UNKNOWN_LEASE_STATE], commit_status=commit_status,
@@ -1388,7 +1434,11 @@ def process_release_lease_issuance(
                     request,
                     fingerprint,
                     settings,
-                    [_CURRENT_LEASE_CONFLICT, "multiple conflicting unconsumed leases in durable state", *unowned_conflicts],
+                    [
+                        *([_CURRENT_LEASE_CONFLICT] if len(owned_issued_records) > 1 else []),
+                        "multiple conflicting unconsumed leases in durable state",
+                        *unowned_conflicts,
+                    ],
                     commit_status=commit_status,
                     dispatch_ref_sha=ref_sha,
                 ) or changed
@@ -1439,27 +1489,23 @@ def process_release_lease_issuance(
                 ) or changed
                 continue
 
-            verify_errs = verify_lease(
+            verify_errs = _current_lease_errors(
                 stored_lease,
                 public_key=public_key,
                 state_store=state_store,
-                expected_task_id=task_id,
-                expected_candidate_sha=str(request.get("candidate_sha") or ""),
-                expected_manifest_digest=str(request.get("manifest_digest") or ""),
-                expected_environment=str(request.get("target_environment") or ""),
-                expected_action=str(request.get("action") or DEFAULT_ACTION),
-                expected_request_fingerprint=fingerprint,
-                expected_approval_id=str(request.get("approval_id") or ""),
-                expected_approval_nonce_digest=_safe_digest(request.get("nonce")),
+                task_id=task_id,
+                request=request,
+                fingerprint=fingerprint,
                 now=current_time(),
             )
-            req_exp_time = parse_iso_timestamp(request.get("expires_at") or "")
-            if req_exp_time is None or req_exp_time <= current_time():
-                verify_errs.append("release_lease_request has expired or has invalid expiry")
             if isinstance(manifest, dict) and stored_lease.get("release_id") != manifest.get("release_id"):
                 verify_errs.append("durable lease release_id does not match manifest")
 
             combined_errors = errors + ([_CURRENT_LEASE_CONFLICT] if verify_errs else []) + verify_errs
+            # A lapsed request is not a conflict of the lease issued for it.
+            req_exp_time = parse_iso_timestamp(request.get("expires_at") or "")
+            if req_exp_time is None or req_exp_time <= current_time():
+                combined_errors.append("release_lease_request has expired or has invalid expiry")
             if combined_errors:
                 try:
                     state_store.revoke(stored_lease, reason="orphan lease expired, failed verification, or preconditions failed")
@@ -1510,30 +1556,25 @@ def process_release_lease_issuance(
                 continue
 
             if owned_issued_records:
-                reconciliation_errors = [_CURRENT_LEASE_CONFLICT]
+                reconciliation_errors = [_CURRENT_LEASE_CONFLICT] if len(owned_issued_records) > 1 else []
                 if public_key is None:
                     reconciliation_errors.append(_VERIFICATION_MATERIAL_UNAVAILABLE)
                 if len(owned_issued_records) == 1:
                     stored_lease = owned_issued_records[0].get("lease")
                     if public_key is not None:
-                        verify_errs = verify_lease(
+                        verify_errs = _current_lease_errors(
                             stored_lease,
                             public_key=public_key,
                             state_store=state_store,
-                            expected_task_id=task_id,
-                            expected_candidate_sha=str(request.get("candidate_sha") or ""),
-                            expected_manifest_digest=str(request.get("manifest_digest") or ""),
-                            expected_environment=str(request.get("target_environment") or ""),
-                            expected_action=str(request.get("action") or DEFAULT_ACTION),
-                            expected_request_fingerprint=fingerprint,
-                            expected_approval_id=str(request.get("approval_id") or ""),
-                            expected_approval_nonce_digest=_safe_digest(request.get("nonce")),
+                            task_id=task_id,
+                            request=request,
+                            fingerprint=fingerprint,
                             now=current_time(),
                         )
                         if not verify_errs:
                             lease = stored_lease
                         else:
-                            reconciliation_errors.extend(verify_errs)
+                            reconciliation_errors.extend([_CURRENT_LEASE_CONFLICT, *verify_errs])
                 if lease is None:
                     for r in owned_issued_records:
                         stored_lease = r.get("lease")
