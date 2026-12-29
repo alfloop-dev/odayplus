@@ -393,6 +393,13 @@ def test_platform_audit_failure_rolls_back_and_the_retry_writes_once(owned, monk
     assert _saved(owned) == (1, 1, 1, 1, 1)
 
 
+def test_report_without_a_wired_queue_shares_the_worker_queue_table(owned) -> None:
+    event_id = _report(owned.service(job_queue=None))["auditEvent"]["auditEventId"]
+    job = owned.bundle.job_queue.get_by_idempotency_key(f"durable-audit:tenant-a:{event_id}")
+    assert handle_durable_audit_delivery(job, owned.bundle)["record_id"] == event_id
+    assert _saved(owned) == (1, 1, 1, 1, 1)
+
+
 def test_worm_delivery_failure_keeps_the_committed_event_for_retry(owned, monkeypatch) -> None:
     sink = owned.bundle.audit_log._worm_sink
     writes = []
@@ -428,7 +435,6 @@ def test_report_refuses_an_audit_log_outside_its_transaction(owned, tmp_path) ->
             {"audit_log": InMemoryAuditLog()},
             {"audit_log": other.audit_log},
             {"job_queue": other.job_queue},
-            {"job_queue": None},
         ):
             with pytest.raises(OperatorLiveRepositoryError):
                 _report(owned.service(**wiring))

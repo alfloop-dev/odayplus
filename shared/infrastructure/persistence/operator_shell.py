@@ -28,6 +28,7 @@ from shared.audit.durable_delivery import DurableAuditDelivery
 from shared.audit.events import AuditEvent
 from shared.infrastructure.persistence.audit_log import DurableAuditLog
 from shared.infrastructure.persistence.document_store import SqliteDocumentStore
+from shared.infrastructure.persistence.job_queue import DurableJobQueue
 
 
 def _attachment_doc_id(report_id: str, attachment_id: str) -> str:
@@ -73,13 +74,15 @@ class DurableShellRepository:
             raise OperatorLiveRepositoryError(
                 "franchisee reports require the platform audit log on the same database engine"
             )
-        if (
-            audit_log._worm_sink is not None
-            and getattr(self._job_queue, "_engine", None) is not engine
-        ):
-            raise OperatorLiveRepositoryError(
-                "franchisee reports require a same-engine queue for audit delivery"
-            )
+        if audit_log._worm_sink is not None:
+            if self._job_queue is None:
+                # Older router callers share the SQL queue table; production
+                # supplies the worker's same-engine queue instance.
+                self._job_queue = DurableJobQueue(engine)
+            if getattr(self._job_queue, "_engine", None) is not engine:
+                raise OperatorLiveRepositoryError(
+                    "franchisee reports require a same-engine queue for audit delivery"
+                )
         return audit_log
 
     def list_records(self, collection: str) -> list[dict[str, Any]]:
