@@ -637,7 +637,9 @@ def run_stub_server(cfg: StubConfig) -> Iterator[str]:
 def _run_node_capture(
     args: list[str],
     *,
-    script: Path = CAPTURE_SCRIPT,
+    script: Path | str = CAPTURE_SCRIPT,
+    node_args: tuple[str, ...] = (),
+    cwd: Path = ROOT,
     env_override: dict[str, str | None] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
@@ -648,8 +650,8 @@ def _run_node_capture(
             else:
                 env[key] = value
     return subprocess.run(
-        ["node", str(script), *args],
-        cwd=ROOT,
+        ["node", *node_args, str(script), *args],
+        cwd=cwd,
         env=env,
         capture_output=True,
         text=True,
@@ -796,33 +798,63 @@ def test_cli_entry_paths_and_module_import(tmp_path: Path) -> None:
     }
     file_link = tmp_path / "audit link.mjs"
     file_link.symlink_to(CAPTURE_SCRIPT)
+    dash_link = tmp_path / "-"
+    dash_link.symlink_to(CAPTURE_SCRIPT)
     dir_link = tmp_path / "e2e-link"
     dir_link.symlink_to(CAPTURE_SCRIPT.parent, target_is_directory=True)
 
     direct = _run_node_capture(["--print-contract"])
     assert direct.returncode == 0, direct.stderr
-    assert set(json.loads(direct.stdout)["routes"]) == set(GATE.REQUIRED_VISUAL_ROUTES)
+    assert direct.stderr == ""
+    direct_contract = json.loads(direct.stdout)
+    assert set(direct_contract["routes"]) == set(GATE.REQUIRED_VISUAL_ROUTES)
+    assert set(direct_contract["viewports"]) == set(GATE.REQUIRED_VISUAL_VIEWPORTS)
+    assert set(direct_contract["data_dependent_routes"]) == set(GATE.DATA_DEPENDENT_VISUAL_ROUTES)
 
-    for script in (
-        CAPTURE_SCRIPT,
-        CAPTURE_SCRIPT.relative_to(ROOT),
-        file_link,
-        dir_link / CAPTURE_SCRIPT.name,
+    for script, node_args, cwd in (
+        (CAPTURE_SCRIPT, (), ROOT),
+        (CAPTURE_SCRIPT.relative_to(ROOT), (), ROOT),
+        (file_link, (), tmp_path),
+        (Path(file_link.name), (), tmp_path),
+        (dir_link / CAPTURE_SCRIPT.name, (), tmp_path),
+        ("./-", (), tmp_path),
+        (dash_link, (), tmp_path),
+        (CAPTURE_SCRIPT, ("--preserve-symlinks-main",), ROOT),
+        (file_link, ("--preserve-symlinks-main",), tmp_path),
+        (Path(file_link.name), ("--preserve-symlinks-main",), tmp_path),
+        (dir_link / CAPTURE_SCRIPT.name, ("--preserve-symlinks-main",), tmp_path),
+        (file_link, ("--preserve-symlinks",), tmp_path),
     ):
-        missing = _run_node_capture([], script=script, env_override=env)
-        assert missing.returncode == 2, f"{script}: {missing.stderr}"
-        assert "--base-url is required" in missing.stderr
+        label = f"node {' '.join(node_args)} {script} (cwd={cwd})"
+        missing = _run_node_capture([], script=script, node_args=node_args, cwd=cwd, env_override=env)
+        assert missing.returncode == 2, f"{label}: {missing.stderr}"
+        assert missing.stdout == "", label
+        assert "--base-url is required" in missing.stderr, label
         _assert_no_secrets_leaked(missing.stdout, missing.stderr)
 
-        result = _run_node_capture(["--print-contract"], script=script)
-        assert result.returncode == 0, f"{script}: {result.stderr}"
-        assert result.stdout == direct.stdout
+        result = _run_node_capture(["--print-contract"], script=script, node_args=node_args, cwd=cwd)
+        assert result.returncode == 0, f"{label}: {result.stderr}"
+        assert result.stderr == "", label
+        assert result.stdout == direct.stdout, label
+        assert json.loads(result.stdout) == direct_contract, label
 
         # An eval-looking option after the script is a CLI argument, not an eval program.
-        refused = _run_node_capture(["-e", "0"], script=script, env_override=env)
-        assert refused.returncode == 2, f"{script}: {refused.stderr}"
-        assert refused.stderr.startswith("capture_visual_audit: ")
+        refused = _run_node_capture(
+            ["-e", "0"], script=script, node_args=node_args, cwd=cwd, env_override=env
+        )
+        assert refused.returncode == 2, f"{label}: {refused.stderr}"
+        assert refused.stdout == "", label
+        assert refused.stderr.startswith("capture_visual_audit: "), label
         _assert_no_secrets_leaked(refused.stdout, refused.stderr)
+
+        # A literal "-" after the script is a CLI argument, not stdin mode.
+        dash_arg = _run_node_capture(
+            ["-"], script=script, node_args=node_args, cwd=cwd, env_override=env
+        )
+        assert dash_arg.returncode == 2, f"{label}: {dash_arg.stderr}"
+        assert dash_arg.stdout == "", label
+        assert "Unknown argument: -" in dash_arg.stderr, label
+        _assert_no_secrets_leaked(dash_arg.stdout, dash_arg.stderr)
 
 
 def test_module_import_never_starts_capture(tmp_path: Path) -> None:
@@ -833,9 +865,14 @@ def test_module_import_never_starts_capture(tmp_path: Path) -> None:
     }
     file_link = tmp_path / "audit link.mjs"
     file_link.symlink_to(CAPTURE_SCRIPT)
+    dash_link = tmp_path / "-"
+    dash_link.symlink_to(CAPTURE_SCRIPT)
     dir_link = tmp_path / "e2e-link"
     dir_link.symlink_to(CAPTURE_SCRIPT.parent, target_is_directory=True)
     importer = tmp_path / "importer.mjs"
+
+    direct_contract = _run_node_capture(["--print-contract"])
+    assert direct_contract.returncode == 0, direct_contract.stderr
 
     # argv[1] is the imported module itself: only the launch mode tells it from a CLI start.
     esm = (
@@ -848,26 +885,69 @@ def test_module_import_never_starts_capture(tmp_path: Path) -> None:
         '.then(() => console.log("imported"));'
     )
     for module in (CAPTURE_SCRIPT, file_link, dir_link / CAPTURE_SCRIPT.name):
-        importer.write_text(
-            f'import {json.dumps(module.as_uri())};\nconsole.log("imported");\n', encoding="utf-8"
-        )
-        for command in (
-            [str(importer)],
-            [str(importer), str(module), "--print-contract"],
-            ["--input-type=module", "-e", esm, str(module)],
-            ["--input-type=module", "--eval", esm, str(module), "--print-contract"],
-            [f"--eval={commonjs}", str(module)],
-            ["-p", f'{commonjs[:-1]}, "imported"', str(module)],
-            ["-pe", f'{commonjs[:-1]}, "imported"', str(module)],
-            ["--print", f'{commonjs[:-1]}, "imported"', str(module)],
-        ):
+        module_uri = json.dumps(module.as_uri())
+        importer.write_text(f'import {module_uri};\nconsole.log("imported");\n', encoding="utf-8")
+        esm_stdin = f'await import({module_uri});\nconsole.log("imported");\n'
+        cjs_stdin = f'import({module_uri}).then(() => console.log("imported"));\n'
+
+        cases: list[tuple[list[str], str | None, Path, bool]] = [
+            ([str(importer)], None, ROOT, False),
+            ([str(importer), str(module), "--print-contract"], None, ROOT, False),
+            (["--preserve-symlinks", str(importer)], None, tmp_path, False),
+            (["--preserve-symlinks-main", str(importer)], None, tmp_path, False),
+            (["--input-type=module", "-e", esm, str(module)], None, ROOT, False),
+            (["--input-type=module", "--eval", esm, str(module), "--print-contract"], None, ROOT, False),
+            ([f"--eval={commonjs}", str(module)], None, ROOT, False),
+            (["-p", f'{commonjs[:-1]}, "imported"', str(module)], None, ROOT, True),
+            (["-pe", f'{commonjs[:-1]}, "imported"', str(module)], None, ROOT, True),
+            (["--print", f'{commonjs[:-1]}, "imported"', str(module)], None, ROOT, True),
+            # In tmp_path, a symlink literally named "-" points at capture_visual_audit.mjs.
+            (["--input-type=module", "-"], esm_stdin, tmp_path, False),
+            (["--input-type=module", "-", str(module), "--print-contract"], esm_stdin, tmp_path, False),
+            (["--input-type=module", "--", "-"], esm_stdin, tmp_path, False),
+            (["--input-type=module"], esm_stdin, tmp_path, False),
+            (["--preserve-symlinks-main", "--input-type=module", "-"], esm_stdin, tmp_path, False),
+            (["-"], cjs_stdin, tmp_path, False),
+        ]
+        for command, stdin_data, cwd, is_print_mode in cases:
             imported = subprocess.run(
-                ["node", *command], cwd=ROOT, env=env, capture_output=True, text=True, check=False
+                ["node", *command],
+                input=stdin_data,
+                cwd=cwd,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
             )
-            label = f"{module}: {command[:2]}"
+            label = f"{module}: {command[:3]} (cwd={cwd})"
             assert imported.returncode == 0, f"{label}: {imported.stderr}"
-            assert set(imported.stdout.splitlines()) == {"imported"}, label
+            if is_print_mode:
+                assert set(imported.stdout.splitlines()) == {"imported"}, label
+            else:
+                assert imported.stdout == "imported\n", label
             assert imported.stderr == "", label
+
+    assert dash_link.is_symlink()
+    contract_via_preserved_symlink = subprocess.run(
+        [
+            "node",
+            "--preserve-symlinks",
+            "--input-type=module",
+            "-e",
+            (
+                f"import {{ loadVisualContractFromGate }} from {json.dumps(file_link.as_uri())};\n"
+                "console.log(JSON.stringify(loadVisualContractFromGate(), null, 2));\n"
+            ),
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert contract_via_preserved_symlink.returncode == 0, contract_via_preserved_symlink.stderr
+    assert contract_via_preserved_symlink.stderr == ""
+    assert contract_via_preserved_symlink.stdout == direct_contract.stdout
 
 
 def test_print_contract_matches_gate_without_duplicating_route_list() -> None:
@@ -1694,6 +1774,49 @@ def test_chromium_release_identity_json_body_scrubs_secrets(
     raw_text = audit_path.read_text(encoding="utf-8")
     audit = json.loads(raw_text)
     assert audit["release_identity"]["body"]["debug_echo"] == "user=[REDACTED] pass=[REDACTED]"
+    _assert_no_non_read_writes(cfg)
+
+    receipt_path = out_dir / "tier1-visual-approval-receipt.json"
+    builder_proc = _run_builder_cli(audit_path, receipt_path)
+    assert builder_proc.returncode == 0, builder_proc.stderr
+    receipt_text = receipt_path.read_text(encoding="utf-8")
+    _assert_no_secrets_leaked(proc.stdout, proc.stderr, raw_text, receipt_text)
+
+
+def test_chromium_preserve_symlinks_main_symlink_captures_and_builds_receipt(
+    require_chromium: None, tmp_path: Path
+) -> None:
+    link = tmp_path / "audit-link.mjs"
+    link.symlink_to(CAPTURE_SCRIPT)
+    cfg = StubConfig(include_intake_case=False)
+    out_dir = tmp_path / "preserve-symlink-capture"
+    cli_args = [
+        "--expected-sha",
+        CANDIDATE_SHA,
+        "--output-dir",
+        str(out_dir),
+        "--environment",
+        SYNTH_ENV_LABEL,
+        "--settle-ms",
+        "150",
+    ]
+    with run_stub_server(cfg) as base_url:
+        proc = _run_node_capture(
+            ["--base-url", base_url, *cli_args],
+            script=Path(link.name),
+            node_args=("--preserve-symlinks-main",),
+            cwd=tmp_path,
+            env_override={
+                "ODP_VISUAL_AUDIT_USERNAME": SYNTH_USERNAME,
+                "ODP_VISUAL_AUDIT_PASSWORD": SYNTH_PASSWORD,
+            },
+        )
+    assert proc.returncode == 0, proc.stderr
+    audit_path = out_dir / "staging-business-visual-audit.json"
+    assert audit_path.is_file()
+    raw_text = audit_path.read_text(encoding="utf-8")
+    audit = json.loads(raw_text)
+    assert len(audit["slots"]) == 18
     _assert_no_non_read_writes(cfg)
 
     receipt_path = out_dir / "tier1-visual-approval-receipt.json"

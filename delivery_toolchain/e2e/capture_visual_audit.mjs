@@ -21,12 +21,15 @@
 import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 
-const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const SCRIPT_REALPATH = fs.realpathSync(fileURLToPath(import.meta.url));
+const SCRIPT_DIR = path.dirname(SCRIPT_REALPATH);
 const GATE_SCRIPT_PATH = path.resolve(SCRIPT_DIR, "check_product_grade_ci_gates.py");
+const requireFromScript = createRequire(SCRIPT_REALPATH);
 
 export const EXIT_OK = 0;
 export const EXIT_USAGE_ERROR = 2;
@@ -760,7 +763,7 @@ async function discoverIntakeCasesFromApis(
 async function runCapture(opts, username, password) {
   const secrets = [username, password];
   const contract = loadVisualContractFromGate();
-  const { chromium } = await import("@playwright/test");
+  const { chromium } = requireFromScript("@playwright/test");
 
   const browser = await chromium.launch({ headless: true });
   const createdPngs = [];
@@ -1347,13 +1350,27 @@ async function main() {
   }
 }
 
-// With `node -e|-p <code> <arg>` argv[1] is a user argument, not the started script.
-const isEvalProgram = process.execArgv.some((arg) => /^(?:-e|-p|-pe|--eval|--print)(?:=|$)/.test(arg));
+// Exclude non-script launch modes:
+// - `node -e|-p|-pe|--eval|--print ...` puts user arguments in argv[1].
+// - `node -` (stdin) keeps literal "-" in argv[1], whereas executing a file
+//   named "-" (`node ./-` or an absolute path) resolves argv[1] to an absolute path.
+const isNonScriptExec = process.execArgv.some((arg) =>
+  /^(?:-e|-p|-pe|--eval|--print)(?:=|$)/.test(arg),
+);
+const entryArg = process.argv[1];
 const isDirectEntry =
-  !isEvalProgram &&
-  typeof process.argv[1] === "string" &&
-  fs.existsSync(process.argv[1]) &&
-  fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  !isNonScriptExec &&
+  typeof entryArg === "string" &&
+  entryArg.length > 0 &&
+  entryArg !== "-" &&
+  path.isAbsolute(entryArg) &&
+  (() => {
+    try {
+      return fs.realpathSync(entryArg) === SCRIPT_REALPATH;
+    } catch {
+      return false;
+    }
+  })();
 if (isDirectEntry) {
   const code = await main();
   process.exit(code);
