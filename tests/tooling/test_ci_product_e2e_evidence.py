@@ -23,6 +23,7 @@ from delivery_toolchain.e2e.product_e2e_receipt import (
     parse_pytest_payload,
     seal_normalized,
     sha256_bytes,
+    validate_raw_artifact,
     validate_receipt_packet,
 )
 from delivery_toolchain.e2e.record_playwright_results import build_artifact
@@ -560,6 +561,75 @@ def test_collector_rejects_strict_json_violations_in_receipt(
         RECEIPT_PATH in err and expected_fragment in err
         for err in manifest["validation_errors"]
     )
+
+
+@pytest.mark.parametrize("expect_complete", [False, True])
+@pytest.mark.parametrize("mutation", ["retry-bool", "retry-float", "count-bool", "count-float", "exit-bool", "exit-float", "validation-missing", "validation-type", "aggregate-count-float"])
+def test_review_matrix_resealed_json_types_rejected_everywhere(tmp_path: Path, mutation: str, expect_complete: bool) -> None:
+    repo, _source = _init_same_source_packet_repo(tmp_path)
+    if mutation.startswith(("retry-", "count-")):
+        path = repo / RAW_PLAYWRIGHT_PATH
+        raw = json.loads(path.read_text())
+        if mutation.startswith("retry-"):
+            raw["results"][0]["attempts"][0]["retry"] = False if mutation.endswith("bool") else 0.0
+        else:
+            raw["counts"]["failed"] = False if mutation.endswith("bool") else 0.0
+        seal_normalized(raw, "normalized_artifact_sha256")
+        path.write_text(json.dumps(raw))
+        raw_errors = validate_raw_artifact(raw, "playwright", require_success=False)
+        generate_receipt(repo)
+    else:
+        raw_errors = None
+        path = repo / RECEIPT_PATH
+        receipt = json.loads(path.read_text())
+        if mutation.startswith("exit-"):
+            receipt["exit_code"] = False if mutation.endswith("bool") else 0.0
+        elif mutation == "validation-missing":
+            receipt.pop("validation_errors")
+        elif mutation == "validation-type":
+            receipt["validation_errors"] = {}
+        else:
+            receipt["aggregate_counts"]["non_passing"] = 0.0
+        seal_normalized(receipt, "normalized_receipt_sha256")
+        path.write_text(json.dumps(receipt))
+    packet_errors = validate_receipt_packet(repo, allow_worktree_evidence=True)
+    manifest = collector.collect_evidence(repo, tmp_path / "archive", expect_complete=expect_complete)
+    assert json.loads((tmp_path / "archive" / "collection.json").read_text()) == manifest
+    if raw_errors is not None:
+        assert raw_errors, mutation
+    assert packet_errors, mutation
+    assert manifest["validation_errors"], mutation
+
+
+@pytest.mark.parametrize("expect_complete", [False, True])
+@pytest.mark.parametrize("mutation", ["long-line", "surrogate", "nul-attachment"])
+def test_review_matrix_malformed_diagnostics_always_leave_manifest(tmp_path: Path, mutation: str, expect_complete: bool) -> None:
+    repo, _source = _init_same_source_packet_repo(tmp_path)
+    path = repo / RAW_PLAYWRIGHT_PATH
+    raw = json.loads(path.read_text())
+    if mutation == "surrogate":
+        # Deliberately unsealable input, as received by the collector.
+        raw["run"]["exit_code"] = "\ud800"
+    else:
+        attempt = raw["payload"]["suites"][0]["specs"][0]["tests"][0]["results"][0]
+        if mutation == "long-line":
+            test = raw["payload"]["suites"][0]["specs"][0]["tests"][0]
+            test["status"] = "unexpected"
+            attempt["status"] = "failed"
+            raw["payload"]["stats"]["expected"] -= 1
+            raw["payload"]["stats"]["unexpected"] += 1
+            attempt.update(error={"message": "boom", "stack": "boom\n    at /repo/tests/e2e/example.spec.ts:" + "9" * 4500 + ":1"})
+        else:
+            attempt["attachments"] = [{"name": "trace", "path": "test-results/\x00trace.zip"}]
+        raw["payload_sha256"] = sha256_bytes(canonical_json_bytes(raw["payload"]))
+        seal_normalized(raw, "normalized_artifact_sha256")
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    manifest = collector.collect_evidence(repo, tmp_path / "archive", expect_complete=expect_complete)
+    saved = json.loads((tmp_path / "archive" / "collection.json").read_text(encoding="utf-8"))
+    assert saved == manifest
+    assert manifest["validation_errors"] or manifest["diagnostics_omitted"]
+    assert not manifest["diagnostics"]
+    assert not (tmp_path / "archive" / "test-results").exists()
 
 
 def test_collector_rejects_boolean_exit_code_in_receipt(tmp_path: Path) -> None:

@@ -4010,3 +4010,132 @@ def test_full_playwright_report_checks_retry_and_errors_on_later_attempts_and_ke
     lp_results, _lpc, lp_errors = parse_playwright_payload(legacy_projects_only)
     assert lp_errors == []
     assert lp_results[0]["status"] == "passed"
+
+
+def _report_tests(report: dict[str, Any]) -> list[dict[str, Any]]:
+    """Visit the actual reporter's nested suites, not just a synthetic first suite."""
+    pending = list(report["suites"])
+    tests = []
+    while pending:
+        suite = pending.pop(0)
+        pending.extend(suite.get("suites", []))
+        for spec in suite.get("specs", []):
+            tests.extend(spec["tests"])
+    return tests
+
+
+@pytest.mark.parametrize("mutation", [
+    "top-errors", "config-id", "both-ids", "invented-id", "downgrade-retry",
+    "downgrade-errors", "retry-bool", "retry-float", "spec-ok",
+])
+def test_review_matrix_full_report_cannot_downgrade_or_change_identity(
+    tmp_path: Path, mutation: str
+) -> None:
+    report = json.loads(_checked_in_playwright_report())
+    test = _report_tests(report)[0]
+    if mutation == "top-errors":
+        report.pop("errors")
+    elif mutation in {"config-id", "both-ids"}:
+        report["config"]["projects"][0].pop("id")
+        if mutation == "both-ids":
+            for item in _report_tests(report):
+                item.pop("projectId")
+    elif mutation == "invented-id":
+        report["config"]["projects"][0]["id"] = "chromium999"
+        for item in _report_tests(report):
+            item["projectId"] = "chromium999"
+    elif mutation.startswith("downgrade-"):
+        for key in ("version", "rootDir", "configFile", "reporter"):
+            report["config"].pop(key, None)
+        test["results"][0].pop(mutation.removeprefix("downgrade-"))
+    elif mutation.startswith("retry-"):
+        test["results"][0]["retry"] = False if mutation.endswith("bool") else 0.0
+    else:
+        pending = list(report["suites"])
+        while pending:
+            suite = pending.pop()
+            pending.extend(suite.get("suites", []))
+            if suite.get("specs"):
+                suite["specs"][0]["ok"] = False
+                break
+    _r, _c, errors = parse_playwright_payload(report, expected_project="chromium")
+    assert errors, mutation
+    path, output = tmp_path / "payload.json", tmp_path / "a.json"
+    path.write_text(_checked_in_playwright_report(), encoding="utf-8")
+    argv = _recorder_argv(path, output)
+    assert record_playwright_main(argv) == 0
+    path.write_text(json.dumps(report), encoding="utf-8")
+    assert record_playwright_main(argv) != 0
+    assert validate_raw_artifact(read_json(output), "playwright", require_success=True)
+
+
+@pytest.mark.parametrize("terminal", ["bad", "1", "--output=b", "--out=b", "-1e400"])
+def test_review_matrix_cli_later_zero_cannot_replace_bad_terminal(
+    tmp_path: Path, terminal: str
+) -> None:
+    path, output, other = tmp_path / "payload.json", tmp_path / "a.json", tmp_path / "b"
+    path.write_text(_checked_in_playwright_report(), encoding="utf-8")
+    argv = _recorder_argv(path, output)
+    other.write_bytes(b"unrelated B\n")
+    assert record_playwright_main(argv) == 0
+    assert record_playwright_main([*argv[:-2], "--exit-code", terminal, "--exit-code", "0"]) != 0
+    assert not output.exists() or validate_raw_artifact(read_json(output), "playwright")
+    assert other.read_bytes() == b"unrelated B\n"
+
+
+def test_review_matrix_cli_default_and_physical_destinations(tmp_path: Path, monkeypatch) -> None:
+    from delivery_toolchain.e2e import record_playwright_results as recorder
+
+    monkeypatch.setattr(recorder, "ROOT", tmp_path)
+    path = tmp_path / "payload.json"
+    path.write_text(_checked_in_playwright_report(), encoding="utf-8")
+    default = tmp_path / RAW_PLAYWRIGHT_PATH
+    argv = _recorder_argv(path, default)
+    del argv[2:4]  # default destination must also be identified on parse failure
+    assert recorder.main(argv) == 0
+    assert recorder.main(argv[:-1]) != 0
+    assert not default.exists()
+
+
+def test_review_matrix_cli_symlink_parent_is_not_a_lexical_alias(tmp_path: Path, monkeypatch) -> None:
+    from delivery_toolchain.e2e import record_playwright_results as recorder
+
+    path = tmp_path / "payload.json"
+    path.write_text(_checked_in_playwright_report(), encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "physical" / "child").mkdir(parents=True)
+    (tmp_path / "link").symlink_to(tmp_path / "physical" / "child", target_is_directory=True)
+    physical = tmp_path / "physical" / "a.json"
+    other = tmp_path / "a.json"
+    assert recorder.main(_recorder_argv(path, physical)) == 0
+    before = physical.read_bytes()
+    other.write_bytes(b"unrelated B\n")
+    assert recorder.main(["--output", "link/../a.json", "--out=a.json", "--unknown-flag"]) != 0
+    assert physical.read_bytes() == before
+    assert other.read_bytes() == b"unrelated B\n"
+
+
+@pytest.mark.parametrize("mutation", ["file-array", "line-negative-float", "column-missing", "null-member", "long-line"])
+def test_review_matrix_error_members_and_locations_are_validated(mutation: str) -> None:
+    loc = {"file": "/repo/tests/e2e/example.spec.ts", "line": 5, "column": 1}
+    stack = "Error: boom\n    at /repo/tests/e2e/example.spec.ts:5:1"
+    attempt = {"status": "failed", "retry": 0, "error": {"message": "Error: boom", "location": copy.deepcopy(loc)},
+               "errors": [{"message": "Error: boom", "location": copy.deepcopy(loc)}]}
+    if mutation == "null-member":
+        attempt["errors"].append(None)
+    elif mutation == "long-line":
+        stack = stack.replace(":5:1", ":" + "9" * 4500 + ":1")
+        attempt["error"]["stack"] = stack
+        attempt["errors"][0]["message"] = stack
+    else:
+        for location in (attempt["error"]["location"], attempt["errors"][0]["location"]):
+            if mutation == "file-array":
+                location["file"] = []
+            elif mutation == "line-negative-float":
+                location["line"] = -1.0
+            else:
+                location.pop("column")
+    payload = _single_playwright_payload(declared="unexpected", attempts=[attempt],
+        stats={"expected": 0, "unexpected": 1, "flaky": 0, "skipped": 0})
+    _r, _c, errors = parse_playwright_payload(payload)
+    assert errors and any("attempt 0" in error for error in errors)
