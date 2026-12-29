@@ -2,6 +2,18 @@
 
 Product comparison nodes remain the existing admission/HTTP tests, not these
 controls. Run live controls with INTAKE_TEST_DATABASE_URL on isolated PG16.
+
+This file is also the serial matrix runner. From a clean commit, with both
+directories absent and INTAKE_TEST_DATABASE_URL naming a disposable PG16::
+
+    PYTHONPATH="$PWD" uv run python -m tests.tooling.test_native_intake_parser_timing \\
+      --output-dir OUT --archive-root SOURCES --max-cpu-psi 40 [LABEL...]
+
+It extracts the submission, baseline and candidate commits, runs each group from
+its own verified source and writes only allow-listed fields. Test exits,
+measurement completeness and control results are reported separately; exit 0
+needs complete measurements, established controls and a clean audit, NOT passing
+product tests. Raw pytest/JUnit output is never written.
 """
 from __future__ import annotations
 
@@ -13,13 +25,16 @@ import inspect
 import json
 import math
 import os
+import re
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import xml.etree.ElementTree as ET
 from collections import Counter
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -29,6 +44,7 @@ from tests.support.native_intake_parser_timing import (
     TimingProbe,
     connection_source,
     error_category,
+    sql_deadline_past_root,
     wait_observation,
 )
 
@@ -643,7 +659,12 @@ def test_original_root_budget_is_observed_not_replaced():
         and budget["initial_monotonic_deadline_ms"] <= budget["init_end_ms"] + 750.001)
     assert budget["initial_monotonic_deadline_ms"] == budget["monotonic_deadline_ms"]
     assert budget["sql_deadline_shortened_ms"] == 0
+    assert budget["initial_sql_deadline_past_root_ms"] <= 1
     assert operation["root_remaining_end_ms"] <= 750
+    # A SQL deadline which starts beyond the 750ms root, or has no clock, is visible.
+    late = SimpleNamespace(_monotonic_deadline=time.monotonic() + .750, deadline=datetime.now(UTC) + timedelta(seconds=5))
+    assert 4000 < sql_deadline_past_root(late) <= 4251
+    assert sql_deadline_past_root(SimpleNamespace(_monotonic_deadline=0, deadline=None)) is None
 
 
 @pytest.mark.parametrize("late_failure", [False, True])
@@ -1407,6 +1428,16 @@ def test_clock_boundary_consistency_across_lock_acquisition(monkeypatch):
 
 BASELINE_SHA = "b0c385360760ced4fee41853db00d540374107c0"
 CANDIDATE_SHA = "855efe4e384fbf9ce32951b5607ca2074353fb89"
+PROBE_PATH = "tests/support/native_intake_parser_timing.py"
+TOOLING_TARGET_NODE = "tests/tooling/test_native_intake_parser_timing.py"
+ROLLBACK_HARNESS_NAME = "test_baseline_4ms_rollback.py"
+MATRIX_SAMPLE_MS = 10  # one fixed sampling interval for every group
+IMPORT_ORIGIN_MODULES = (
+    "tests.support.native_intake_parser_timing",
+    "tests.conftest",
+    "modules.listing.application.native_intake_parser",
+    "shared.infrastructure.persistence.postgresql",
+)
 _ADMISSION_TEST_PREFIX = "tests/integration/test_native_intake_parser_admission_postgresql.py::"
 _REQUESTS_TEST_PREFIX = "tests/integration/test_native_intake_assisted_entry_requests_postgresql.py::"
 _LOCK_WAIT_NODE = _ADMISSION_TEST_PREFIX + "test_admission_lock_wait_uses_the_original_root_and_rolls_back"
@@ -1438,152 +1469,93 @@ ROOT_REGRESSION_NODES = [
     )
 ]
 BASELINE_4MS_ROLLBACK_NODE = (
-    "test_baseline_4ms_rollback.py::"
-    "test_baseline_key_after_enqueue_deadline_expiry_persisted_unchanged"
+    ROLLBACK_HARNESS_NAME + "::test_baseline_key_after_enqueue_deadline_expiry_persisted_unchanged"
 )
-TOOLING_TARGET_NODE = "tests/tooling/test_native_intake_parser_timing.py"
-NODE_REQUIRED_CALL_KINDS: dict[str, frozenset[str]] = {
-    MATRIX_NODES[0]: frozenset({"parser_admit"}),
-    MATRIX_NODES[1]: frozenset({"http"}),
-    MATRIX_NODES[2]: frozenset({"http"}),
-    BASELINE_4MS_ROLLBACK_NODE: frozenset({"parser_admit"}),
-    CONTROL_NODES[0]: frozenset(),
-    CONTROL_NODES[1]: frozenset({"parser_admit"}),
-    CONTROL_NODES[2]: frozenset({"parser_admit"}),
-    **{node: frozenset({"parser_admit"}) for node in ROOT_REGRESSION_NODES},
+
+_CLEARANCE_STAGES = frozenset({
+    "NativeIntakePendingCommands.require_clear",
+    "NativeIntakePendingCommands.terminal_closure",
+})
+_ADMIT_STAGES = _CLEARANCE_STAGES | {
+    "NativeParserAdmissionPrerequisites.verify",
+    "NativeParserManualInputReader.read",
+    "NativeParserManualInputReader.current_authority",
+    "NativeAssistedEntryHistory.committed_result_with_command",
 }
+_CONFIRMED_STAGES = _ADMIT_STAGES | {"NativeIntakeParserOwner._confirm"}
+
+
+def _contract(kind, operations, stages=frozenset()):
+    return {"kind": kind, "operations": operations, "stages": frozenset(stages)}
+
+
+# What the ORIGINAL test performs when nothing ends it early. A shorter run is
+# accepted only with its own deadline evidence, and is then listed as not reached.
+NODE_CONTRACTS = {
+    MATRIX_NODES[0]: _contract("parser_admit", 1, _CONFIRMED_STAGES),
+    MATRIX_NODES[1]: _contract("http", 2, _CLEARANCE_STAGES),
+    MATRIX_NODES[2]: _contract("http", 2, _CLEARANCE_STAGES),
+    BASELINE_4MS_ROLLBACK_NODE: _contract("parser_admit", 1, _CONFIRMED_STAGES),
+    CONTROL_NODES[0]: _contract(None, 0),  # drives the budget directly, never admit/HTTP
+    _LOCK_WAIT_NODE: _contract("parser_admit", 1),
+    _PURE_RETURN_NODE: _contract("parser_admit", 2, _CONFIRMED_STAGES),
+    ROOT_REGRESSION_NODES[0]: _contract("parser_admit", 1, _ADMIT_STAGES),
+    ROOT_REGRESSION_NODES[1]: _contract("parser_admit", 1, _CONFIRMED_STAGES),
+    ROOT_REGRESSION_NODES[2]: _contract("parser_admit", 1, _CONFIRMED_STAGES),
+    ROOT_REGRESSION_NODES[3]: _contract("parser_admit", 2, _CONFIRMED_STAGES),
+    ROOT_REGRESSION_NODES[4]: _contract("parser_admit", 1),
+    ROOT_REGRESSION_NODES[5]: _contract("parser_admit", 1, _ADMIT_STAGES),
+}
+BUDGET_CLASS_BY_KIND = {"parser_admit": "NativeParserCommandBudget", "http": "NativeIntakeCommandBudget"}
+
+
+def _group(label, variant, delay_ms, sampler, nodes, controls=None):
+    return {
+        "label": label,
+        "variant": variant,
+        "delay_ms": delay_ms,
+        "sampler": sampler,
+        "expects_plugin_receipt": sampler != "not_loaded",
+        "expected_nodes": None if nodes is None else tuple(nodes),
+        "expected_calls": None if nodes is None else len(nodes),
+        "controls": controls or {},
+    }
+
+
 MATRIX_GROUP_SPECS = (
-    {
-        "label": "tooling",
-        "variant": None,
-        "delay_ms": 0,
-        "sampler": "not_loaded",
-        "expects_plugin_receipt": False,
-        "expected_nodes": None,
-        "expected_calls": None,
-        "zero_operation_nodes": frozenset(),
-    },
+    _group("tooling", "submission", 0, "not_loaded", None),
     *(
-        {
-            "label": f"{variant}-{delay}ms",
-            "variant": variant,
-            "delay_ms": delay,
-            "sampler": "live",
-            "expects_plugin_receipt": True,
-            "expected_nodes": tuple(MATRIX_NODES),
-            "expected_calls": len(MATRIX_NODES),
-            "zero_operation_nodes": frozenset(),
-        }
+        _group(f"{variant}-{delay}ms", variant, delay, "live", MATRIX_NODES)
         for delay in (0, 2, 4)
         for variant in ("baseline", "candidate")
     ),
-    {
-        "label": "baseline-4ms-rollback",
-        "variant": "baseline",
-        "delay_ms": 4,
-        "sampler": "live",
-        "expects_plugin_receipt": True,
-        "expected_nodes": (BASELINE_4MS_ROLLBACK_NODE,),
-        "expected_calls": 1,
-        "zero_operation_nodes": frozenset(),
-    },
-    {
-        "label": "candidate-unloaded",
-        "variant": "candidate",
-        "delay_ms": 0,
-        "sampler": "not_loaded",
-        "expects_plugin_receipt": False,
-        "expected_nodes": tuple(MATRIX_NODES),
-        "expected_calls": len(MATRIX_NODES),
-        "zero_operation_nodes": frozenset(),
-    },
-    {
-        "label": "candidate-sampler-off",
-        "variant": "candidate",
-        "delay_ms": 0,
-        "sampler": "off",
-        "expects_plugin_receipt": True,
-        "expected_nodes": tuple(MATRIX_NODES),
-        "expected_calls": len(MATRIX_NODES),
-        "zero_operation_nodes": frozenset(),
-    },
-    {
-        "label": "candidate-controls",
-        "variant": "candidate",
-        "delay_ms": 0,
-        "sampler": "live",
-        "expects_plugin_receipt": True,
-        "expected_nodes": tuple(CONTROL_NODES),
-        "expected_calls": len(CONTROL_NODES),
-        "zero_operation_nodes": frozenset({CONTROL_NODES[0]}),
-    },
-    {
-        "label": "sampling-failure",
-        "variant": "candidate",
-        "delay_ms": 0,
-        "sampler": "fail",
-        "expects_plugin_receipt": True,
-        "expected_nodes": tuple(SAMPLING_FAILURE_NODES),
-        "expected_calls": len(SAMPLING_FAILURE_NODES),
-        "zero_operation_nodes": frozenset(),
-    },
-    {
-        "label": "root-regressions",
-        "variant": "candidate",
-        "delay_ms": 0,
-        "sampler": "live",
-        "expects_plugin_receipt": True,
-        "expected_nodes": tuple(ROOT_REGRESSION_NODES),
-        "expected_calls": len(ROOT_REGRESSION_NODES),
-        "zero_operation_nodes": frozenset(),
-    },
+    _group("baseline-4ms-rollback", "baseline", 4, "live", [BASELINE_4MS_ROLLBACK_NODE],
+        {BASELINE_4MS_ROLLBACK_NODE: "rollback"}),
+    _group("candidate-unloaded", "candidate", 0, "not_loaded", MATRIX_NODES,
+        dict.fromkeys(MATRIX_NODES, "unloaded")),
+    _group("candidate-sampler-off", "candidate", 0, "off", MATRIX_NODES,
+        dict.fromkeys(MATRIX_NODES, "sampler_off")),
+    _group("candidate-controls", "candidate", 0, "live", CONTROL_NODES,
+        {_LOCK_WAIT_NODE: "lock_wait", _PURE_RETURN_NODE: "no_lock"}),
+    _group("sampling-failure", "candidate", 0, "fail", SAMPLING_FAILURE_NODES,
+        dict.fromkeys(SAMPLING_FAILURE_NODES, "sampling_failure")),
+    _group("root-regressions", "candidate", 0, "live", ROOT_REGRESSION_NODES),
 )
 SUMMARY_ORDER = [spec["label"] for spec in MATRIX_GROUP_SPECS]
 MATRIX_GROUP_BY_LABEL = {spec["label"]: spec for spec in MATRIX_GROUP_SPECS}
 
 
-def _expected_junit_classname(nodeid: str) -> str:
-    module_path = nodeid.split("::", 1)[0]
-    if module_path.endswith(".py"):
-        module_path = module_path[:-3]
-    return module_path.replace("/", ".")
+def _node_ref(nodeid: str) -> str:
+    return hashlib.sha256(nodeid.encode()).hexdigest()
 
 
-def _is_finite_number(value: object) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
-
-
-def _is_strict_int(value: object) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool)
-
-
-def _resolve_selected_labels(labels: list[str] | tuple[str, ...] | None) -> tuple[str, list[str]]:
-    """Validate optional matrix labels and return (run_scope, ordered_labels)."""
-    if not labels:
-        return "full", list(SUMMARY_ORDER)
-    unknown: list[str] = []
-    seen_unknown: set[str] = set()
-    seen_valid: set[str] = set()
-    duplicates: list[str] = []
-    seen_dup: set[str] = set()
-    for label in labels:
-        if label not in MATRIX_GROUP_BY_LABEL:
-            if label not in seen_unknown:
-                unknown.append(label)
-                seen_unknown.add(label)
-        elif label in seen_valid:
-            if label not in seen_dup:
-                duplicates.append(label)
-                seen_dup.add(label)
-        else:
-            seen_valid.add(label)
-    if unknown:
-        raise SystemExit(f"Unknown matrix label(s): {', '.join(unknown)}")
-    if duplicates:
-        raise SystemExit(f"Duplicate matrix label(s): {', '.join(duplicates)}")
-    selected = [label for label in SUMMARY_ORDER if label in seen_valid]
-    run_scope = "full" if len(selected) == len(SUMMARY_ORDER) else "partial"
-    return run_scope, selected
+def _fault_properties(spec: dict, nodeid: str) -> tuple[str, str] | None:
+    """(reached, rollback) properties which this node must record once it is called."""
+    if nodeid == BASELINE_4MS_ROLLBACK_NODE:
+        return "baseline_fault_reached", "baseline_rollback_unchanged"
+    if spec["variant"] == "candidate" and nodeid in (MATRIX_NODES[0], ROOT_REGRESSION_NODES[5]):
+        return "parser_admission_fault_reached", "parser_admission_fault_rollback_unchanged"
+    return None  # the b0c38536 node predates these properties
 
 BASELINE_4MS_ROLLBACK_HARNESS = '''import json
 import pytest
@@ -1645,19 +1617,220 @@ def test_baseline_key_after_enqueue_deadline_expiry_persisted_unchanged(
         assert unchanged, "Baseline persisted state mutated after exception!"
 '''
 
-SCALAR_PROPERTY_ALLOWLIST = {
-    "parser_admission_fault_reached",
-    "parser_admission_fault_rollback_unchanged",
-    "baseline_fault_reached",
-    "baseline_raised_class",
-    "baseline_raised_is_deadline",
-    "baseline_rollback_unchanged",
+
+# --- Allow-list persistence -------------------------------------------------
+# Every matrix file is a projection through one of these closed schemas. Raw
+# pytest output and JUnit stay in memory: they carry host names, database
+# names/OIDs, session PIDs and connection errors.
+
+DEADLINE_SQLSTATES = frozenset({"55P03", "57014"})
+_SHA_PATTERN = re.compile(r"[0-9a-f]{7,64}")
+_REF_PATTERN = re.compile(r"[0-9a-f]{64}")
+_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,79}")
+_STAGE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,79}\.[A-Za-z_][A-Za-z0-9_]{0,79}")
+_SQLSTATE = re.compile(r"[0-9A-Z]{5}")
+_CLASSNAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.]{0,199}")
+_TEST_NAME = re.compile(r"test_[A-Za-z0-9_]{1,199}(\[[A-Za-z0-9_., :=<>+-]{0,200}\])?")
+_WAIT_CATEGORIES = frozenset({"Lock", "LWLock", "IO", "Client", "IPC", "Timeout", "Activity",
+    "Extension", "BufferPin", "no_wait_observed", "unknown"})
+
+
+def _is_finite_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _is_strict_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_bool(value: object) -> bool:
+    return isinstance(value, bool)
+
+
+def _is_none(value: object) -> bool:
+    return value is None
+
+
+def _text(pattern: re.Pattern):
+    return lambda value: isinstance(value, str) and pattern.fullmatch(value) is not None
+
+
+def _one_of(*allowed):
+    return lambda value: isinstance(value, str) and value in allowed
+
+
+def _optional(schema):
+    return ("optional", schema)
+
+
+def _mapping(key_check, schema):
+    return ("mapping", key_check, schema)
+
+
+_sha, _ref, _identifier = _text(_SHA_PATTERN), _text(_REF_PATTERN), _text(_IDENTIFIER)
+_count = _is_strict_int
+_ERROR = {"class": _identifier, "sqlstate": _optional(_text(_SQLSTATE))}
+_SQL_TOTALS = {"sql_count": _count, "incomplete_sql_count": _count, "deadline_sql_count": _count,
+    "injected_ms": _is_finite_number, "execute_ms": _is_finite_number, "observer_ms": _is_finite_number}
+_maybe_number = _optional(_is_finite_number)
+_QUERY = {
+    "id": _count, "connection": _count, "stage": _optional(_count), "category": _one_of("deadline", "other"),
+    "start_ms": _is_finite_number, "injection_start_ms": _maybe_number, "injection_end_ms": _maybe_number,
+    "injected_ms": _is_finite_number, "execute_start_ms": _maybe_number, "execute_end_ms": _maybe_number,
+    "execute_ms": _maybe_number, "observer_ms": _maybe_number, "end_ms": _maybe_number,
+    "error": _optional(_ERROR),
+    "wait": {"status": _one_of("sampled_lock", "sampled_no_lock", "unknown"), "samples": _count,
+        "known_samples": _count, "categories": _mapping(lambda k: k in _WAIT_CATEGORIES, _count),
+        "unknown_samples": _count, "lock_wait_ms": _is_none},
 }
-JSON_PROPERTY_KEY_ALLOWLIST = {
-    "parser_admission_lock_wait": ("duration_ms", "sqlstate"),
-    "parser_admission_new": ("duration_ms", "sql_count", "deadline_sql_count", "sql_ms"),
-    "parser_admission_replay": ("duration_ms", "sql_count", "deadline_sql_count", "sql_ms"),
+_STAGE = {"id": _count, "name": _text(_STAGE_NAME), "parent": _optional(_count), "start_ms": _is_finite_number,
+    "end_ms": _maybe_number, "root_remaining_start_ms": _maybe_number, "root_remaining_end_ms?": _maybe_number,
+    "error": _optional(_ERROR), **_SQL_TOTALS}
+_BUDGET = {"class": _identifier, "init_start_ms": _is_finite_number, "init_end_ms": _is_finite_number,
+    "initial_monotonic_deadline_ms": _is_finite_number, "monotonic_deadline_ms": _is_finite_number,
+    "sql_deadline_shortened_ms": _maybe_number, "initial_sql_deadline_past_root_ms": _maybe_number}
+_OPERATION = {"id": _count, "kind": _one_of("parser_admit", "http"), "phase": _one_of("setup", "call", "teardown"),
+    "parent": _optional(_count), "start_ms": _is_finite_number, "end_ms": _maybe_number, "queries": [_QUERY],
+    "stages": [_STAGE], "error": _optional(_ERROR), "parser_enqueue_attempted": _is_bool,
+    "parser_enqueue_completed": _is_bool, "root_remaining_end_ms?": _maybe_number, "budgets?": [_BUDGET],
+    "http_status?": _count, **_SQL_TOTALS}
+_PHASE_COUNTS = _mapping(
+    lambda k: k in {f"{p}:{o}" for p in ("setup", "call", "teardown") for o in ("passed", "failed", "skipped")},
+    _count)
+RECEIPT_SCHEMAS = {
+    "test": {"type": _one_of("test"), "node_ref": _ref,
+        "settings": {"delay_ms": _is_finite_number, "sample_ms": _is_finite_number,
+            "sampler": _one_of("live", "off", "fail")},
+        "operations": [_OPERATION],
+        "sampler": {"mode": _one_of("live", "off", "fail"), "attempts": _count, "query_ms": _is_finite_number,
+            "errors": [_ERROR], "stopped": _is_bool}},
+    "phase": {"type": _one_of("phase"), "node_ref": _ref, "phase": _one_of("setup", "call", "teardown"),
+        "outcome": _one_of("passed", "failed", "skipped"), "duration_ms": _is_finite_number},
+    "session": {"type": _one_of("session"), "exitstatus": _count, "phase_counts": _PHASE_COUNTS},
 }
+_flag = _one_of("True", "False")
+_fault = _one_of("[]", '["audit"]', '["key_after_enqueue"]')
+_ADMISSION_NUMBERS = {"duration_ms": _is_finite_number, "sql_count": _count,
+    "deadline_sql_count": _count, "sql_ms": _is_finite_number}
+PROPERTY_SCHEMA = {
+    "parser_admission_fault_reached?": _fault, "parser_admission_fault_rollback_unchanged?": _flag,
+    "baseline_fault_reached?": _fault, "baseline_raised_class?": _identifier,
+    "baseline_raised_is_deadline?": _flag, "baseline_rollback_unchanged?": _flag,
+    "parser_admission_lock_wait?": {"duration_ms": _is_finite_number, "sqlstate": _optional(_text(_SQLSTATE))},
+    "parser_admission_new?": _ADMISSION_NUMBERS, "parser_admission_replay?": _ADMISSION_NUMBERS,
+}
+JSON_PROPERTIES = {"parser_admission_lock_wait", "parser_admission_new", "parser_admission_replay"}
+_OUTCOMES = ("passed", "failure", "setup_error", "skipped")
+_VARIANT_TREES = {"tree_submission": _sha, "tree_baseline": _sha, "tree_candidate": _sha}
+META_SCHEMA = {"head": _sha, "baseline_sha": _sha, "candidate_sha": _sha, **_VARIANT_TREES,
+    "probe_sha256": _ref, "tooling_test_sha256": _ref, "rollback_harness_sha256": _ref,
+    "sample_ms": _is_finite_number, "pg_server_version_num": _count,
+    "run_scope?": _one_of("full", "partial"), "selected_labels?": [_one_of(*SUMMARY_ORDER)]}
+EXIT_SCHEMA = {
+    "label": _one_of(*SUMMARY_ORDER), "head": _sha, "source": _sha, "source_tree": _sha,
+    "source_verified_before": _is_bool, "source_verified_after": _is_bool,
+    "probe_sha256": _ref, "tooling_test_sha256": _optional(_ref), "rollback_harness_sha256": _optional(_ref),
+    "niceness": _count, "delay_ms": _is_finite_number, "sample_ms": _maybe_number,
+    "sampler": _one_of("live", "off", "fail", "not_loaded"), "exit_code": _optional(_count),
+    "elapsed_seconds": _is_finite_number, "waited_for_quiet_seconds": _is_finite_number,
+    "host_cpu_busy_percent": _is_finite_number, "cpu_pressure_some_percent": _maybe_number,
+    "load_before": [_is_finite_number], "load_after": [_is_finite_number],
+    "node_refs": _mapping(_ref, _text(re.compile(r"[A-Za-z0-9_./]{1,200}\.py(::" + _TEST_NAME.pattern + r")?"))),
+    "counts": _optional(_mapping(lambda k: k in _OUTCOMES, _count)),
+    "cases": _optional([{"classname": _text(_CLASSNAME), "name": _text(_TEST_NAME), "outcome": _one_of(*_OUTCOMES),
+        "error_phase?": _one_of("setup", "teardown", "unknown"), "error_class?": _identifier,
+        "skip_category?": _one_of("database_unreachable", "other"), "properties": PROPERTY_SCHEMA}]),
+    "receipt_rejected_fields": [_text(re.compile(r"[A-Za-z0-9_.<>\[\]]{1,120}"))],
+}
+ABORT_SCHEMA = {"label": _one_of(*SUMMARY_ORDER), "max_cpu_psi": _maybe_number, "wait_quiet_seconds": _is_finite_number,
+    "cpu_pressure": _mapping(lambda k: k in {"avg10", "avg60", "avg300", "total"}, _is_finite_number),
+    "loadavg": [_is_finite_number], "error_class": _identifier}
+PREFLIGHT_SCHEMA = {"stage": _one_of("postgresql_connect", "postgresql_version"), "error_class": _optional(_identifier),
+    "sqlstate": _optional(_text(_SQLSTATE)), "server_version_num": _optional(_count)}
+FIXED_ARTIFACT_SCHEMAS = {"run-meta.json": META_SCHEMA, "host-pressure-abort.json": ABORT_SCHEMA,
+    "preflight-failure.json": PREFLIGHT_SCHEMA}
+SUMMARY_NAME = "deidentified-summary.json"
+
+
+def _project(value: object, schema: object, rejected: list[str], path: str = ""):
+    """Keep only what the closed schema allows; report rejected positions, never their content."""
+    if isinstance(schema, tuple) and schema[0] == "optional":
+        return None if value is None else _project(value, schema[1], rejected, path)
+    if isinstance(schema, tuple):
+        if not isinstance(value, dict):
+            rejected.append(path or "<root>")
+            return None
+        clean = {}
+        for key, item in value.items():
+            if isinstance(key, str) and schema[1](key):
+                clean[key] = _project(item, schema[2], rejected, path + ".<key>")
+            else:
+                rejected.append(path + ".<unexpected>")
+        return clean
+    if isinstance(schema, dict):
+        if not isinstance(value, dict):
+            rejected.append(path or "<root>")
+            return None
+        names = {name.rstrip("?"): (item, name.endswith("?")) for name, item in schema.items()}
+        if set(value) - set(names):
+            rejected.append(path + ".<unexpected>")
+        clean = {}
+        for name, (item, may_be_absent) in names.items():
+            if name in value:
+                clean[name] = _project(value[name], item, rejected, f"{path}.{name}")
+            elif not may_be_absent:
+                rejected.append(f"{path}.{name}")
+                clean[name] = None
+        return clean
+    if isinstance(schema, list):
+        if not isinstance(value, list):
+            rejected.append(path or "<root>")
+            return None
+        return [_project(item, schema[0], rejected, path + "[]") for item in value]
+    if schema(value):
+        return value
+    rejected.append(path or "<root>")
+    return None
+
+
+def _project_receipt_row(row: object, rejected: list[str]) -> dict | None:
+    kind = row.get("type") if isinstance(row, dict) else None
+    schema = RECEIPT_SCHEMAS.get(kind) if isinstance(kind, str) else None
+    if schema is None:
+        rejected.append("<record>")
+        return None
+    return _project(row, schema, rejected, kind)
+
+
+def _write_json(path: Path, value: object, schema: object) -> None:
+    """The only writer of matrix JSON inputs: refuse, rather than persist, anything unlisted."""
+    rejected: list[str] = []
+    clean = _project(value, schema, rejected)
+    if rejected:
+        raise RuntimeError(f"Refusing to persist unlisted fields: {sorted(set(rejected))}")
+    with path.open("x", encoding="utf-8") as stream:
+        stream.write(json.dumps(clean, indent=2, allow_nan=False))
+
+
+def _filter_allowlisted_properties(raw_props: dict) -> dict:
+    parsed = {}
+    for key, value in raw_props.items():
+        if key in JSON_PROPERTIES and isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except ValueError:
+                continue
+        schema = PROPERTY_SCHEMA.get(f"{key}?")
+        if isinstance(schema, dict) and isinstance(value, dict):
+            value = {name: value[name] for name in schema if name in value}
+        if schema is not None:
+            rejected: list[str] = []
+            clean = _project(value, schema, rejected)
+            if not rejected:
+                parsed[key] = clean
+    return parsed
+
+
 FORBIDDEN_SUMMARY_TOKENS = (
     "oday_native_parser_",
     "parser_engineering_database",
@@ -1666,11 +1839,97 @@ FORBIDDEN_SUMMARY_TOKENS = (
     '"oid"',
     '"pid"',
     "127.0.0.1",
+    "localhost",
     "postgresql://",
+    "postgres://",
     "/" "home" "/",
+    "/" "tmp" "/",
     "unobserved_intervals",
     "secret",
 )
+
+
+def _scan_forbidden_tokens(output_dir: Path, sensitive: dict[str, str] | None = None) -> list[dict[str, str]]:
+    """Audit EVERY file: known names only, closed schema, no forbidden text."""
+    receipts = {f"{label}.jsonl" for label in SUMMARY_ORDER}
+    exits = {f"{label}-exit.json" for label in SUMMARY_ORDER}
+    hits: list[dict[str, str]] = []
+    for path in sorted(output_dir.rglob("*")):
+        if path.is_dir() and not path.is_symlink():
+            continue
+        name = path.relative_to(output_dir).as_posix()
+        if name not in receipts | exits | {SUMMARY_NAME} | set(FIXED_ARTIFACT_SCHEMAS) or path.is_symlink():
+            suffix = path.suffix if re.fullmatch(r"\.[a-z]{1,8}", path.suffix) else ""
+            hits.append({"file": f"<unlisted{suffix}>", "token": "unlisted_artifact"})
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        hits.extend({"file": name, "token": token} for token in FORBIDDEN_SUMMARY_TOKENS if token in text)
+        # Values known only to the running matrix are reported by category.
+        hits.extend({"file": name, "token": category} for category, value in (sensitive or {}).items()
+            if value and value in text)
+        rejected: list[str] = []
+        try:
+            if name in receipts:
+                for line in text.splitlines():
+                    if line.strip():
+                        _project_receipt_row(json.loads(line), rejected)
+            elif name != SUMMARY_NAME:
+                _project(json.loads(text), FIXED_ARTIFACT_SCHEMAS.get(name, EXIT_SCHEMA), rejected)
+        except ValueError:
+            rejected.append("<malformed>")
+        hits.extend({"file": name, "token": "schema:" + item} for item in sorted(set(rejected)))
+    return hits
+
+
+def _error_class(message: str) -> str:
+    """The exception class alone; pytest messages can contain values and connection errors."""
+    message = re.sub(r'^failed on (setup|teardown) with "', "", message)
+    if message.startswith("assert "):
+        return "AssertionError"
+    found = re.match(r"(?:[A-Za-z_]\w*\.)*([A-Za-z_]\w{0,79})(?=:|$|\")", message, re.ASCII)
+    return found[1] if found else "unclassified"
+
+
+def _parse_junit(raw: bytes) -> tuple[list[dict], dict[str, int], dict[str, str]] | None:
+    """Reduce in-memory JUnit to allow-listed cases; also return values the audit must not find."""
+    try:
+        tree = ET.fromstring(raw)
+    except ET.ParseError:
+        return None
+    cases, sensitive = [], {}
+    for item in tree.iter("testcase"):
+        props = {p.attrib["name"]: p.attrib.get("value") for p in item.findall("./properties/property")}
+        try:
+            database = json.loads(props.get("parser_engineering_database") or "{}").get("name")
+        except (ValueError, AttributeError):
+            database = None
+        if database:
+            sensitive[f"engineering_database_{len(sensitive)}"] = database
+        classname, name = item.attrib.get("classname") or "", item.attrib.get("name") or ""
+        if not (_CLASSNAME.fullmatch(classname) and _TEST_NAME.fullmatch(name)):
+            # Unexpected identity stays distinguishable without persisting its text.
+            classname, name = "unlisted", "test_unlisted_" + _node_ref(classname + "::" + name)[:16]
+        case = {"classname": classname, "name": name, "outcome": "passed",
+            "properties": _filter_allowlisted_properties(props)}
+        for tag, outcome in (("error", "setup_error"), ("failure", "failure"), ("skipped", "skipped")):
+            detail = item.find(tag)
+            if detail is None:
+                continue
+            message = detail.attrib.get("message") or ""
+            case["outcome"] = outcome
+            if outcome == "skipped":
+                case["skip_category"] = "database_unreachable" if "unreachable" in message else "other"
+            else:
+                case["error_class"] = _error_class(message)
+            if outcome == "setup_error":
+                phase = re.match(r"failed on (setup|teardown) with", message)
+                case["error_phase"] = phase[1] if phase else "unknown"
+            break
+        cases.append(case)
+    return cases, {k: sum(c["outcome"] == k for c in cases) for k in _OUTCOMES}, sensitive
+
+
+# --- Executed sources -------------------------------------------------------
 
 
 def _read_cpu_ticks() -> tuple[int, int]:
@@ -1682,59 +1941,771 @@ def _cpu_busy_percent(before: tuple[int, int], after: tuple[int, int]) -> float:
     return round(100 * (1 - (after[1] - before[1]) / max(1, after[0] - before[0])), 1)
 
 
-def _cpu_pressure_total() -> int | None:
+def _cpu_pressure() -> dict[str, float]:
     psi = Path("/proc/pressure/cpu")
     if not psi.is_file():
-        return None
-    return int(psi.read_text(encoding="utf-8").splitlines()[0].rsplit("=", 1)[1])
+        return {}
+    fields = psi.read_text(encoding="utf-8").splitlines()[0].split()[1:]
+    return {key: float(value) for key, value in (field.split("=", 1) for field in fields)}
 
 
 def _file_sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _probe_sha256(root: Path) -> str:
-    return _file_sha256(root / "tests/support/native_intake_parser_timing.py")
+def _git(repo: Path, *args: str) -> bytes:
+    env = {k: v for k, v in os.environ.items() if k not in {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"}}
+    return subprocess.run(["git", "-C", str(repo), *args], env=env, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, check=True).stdout
 
 
-def _extract_git_archive(repo: Path, sha: str, dest: Path) -> None:
-    dest.mkdir(parents=True, exist_ok=False)
-    archive_proc = subprocess.Popen(
-        ["git", "-C", str(repo), "archive", "--format=tar", sha],
-        stdout=subprocess.PIPE,
-    )
-    assert archive_proc.stdout is not None
-    try:
-        subprocess.run(["tar", "-x", "-C", str(dest)], stdin=archive_proc.stdout, check=True)
-    finally:
-        archive_proc.stdout.close()
-    rc = archive_proc.wait()
-    if rc != 0:
-        raise RuntimeError(f"git archive failed for {sha} with exit code {rc}")
+class MatrixSource:
+    """One fresh checkout of a fixed commit whose every file is compared with its Git object."""
+
+    def __init__(self, repo: Path, sha: str, dest: Path, overlay: dict[str, bytes]):
+        self.sha, self.root = sha, dest
+        self.tree = _git(repo, "rev-parse", sha + "^{tree}").decode().strip()
+        self.objects = {}
+        for entry in _git(repo, "ls-tree", "-r", "-z", self.tree).split(b"\0"):
+            if entry:
+                details, path = entry.split(b"\t", 1)
+                mode, kind, oid = details.decode().split()
+                if kind != "blob" or not mode.startswith("100"):
+                    raise RuntimeError(f"Unsupported object in matrix source {sha}")
+                self.objects[os.fsdecode(path)] = oid
+        self.signatures: dict[str, tuple] = {}
+        dest.mkdir(parents=True)
+        with tempfile.TemporaryFile() as archive:
+            archive.write(_git(repo, "archive", "--format=tar", sha))
+            archive.seek(0)
+            subprocess.run(["tar", "-x", "-C", str(dest)], stdin=archive, check=True)
+        for path, content in overlay.items():
+            (dest / path).parent.mkdir(parents=True, exist_ok=True)
+            (dest / path).write_bytes(content)
+            self.objects[path] = self._object_id(content)
+        if self.differences():
+            raise RuntimeError(f"Extracted source does not match commit {sha}")
+
+    def _object_id(self, content: bytes) -> str:
+        algorithm = hashlib.sha256 if len(self.tree) == 64 else hashlib.sha1
+        return algorithm(b"blob %d\0" % len(content) + content).hexdigest()
+
+    def differences(self) -> list[str]:
+        """Missing, extra or altered files. Unchanged inode/size/mtime/ctime needs no second hash."""
+        found, different = set(), []
+        for directory, folders, files in os.walk(self.root):
+            for name in [*files, *(f for f in folders if (Path(directory) / f).is_symlink())]:
+                path = Path(directory) / name
+                relative = path.relative_to(self.root).as_posix()
+                found.add(relative)
+                state = path.lstat()
+                signature = (state.st_mode, state.st_ino, state.st_size, state.st_mtime_ns, state.st_ctime_ns)
+                if relative in self.objects and self.signatures.get(relative) == signature:
+                    continue
+                if (relative not in self.objects or not stat.S_ISREG(state.st_mode)
+                        or self._object_id(path.read_bytes()) != self.objects[relative]):
+                    different.append(relative)
+                else:
+                    self.signatures[relative] = signature
+        return sorted({*different, *(set(self.objects) - found)})
 
 
-def prepare_matrix_archives(repo: Path, archive_root: Path) -> dict[str, str]:
-    """Ensure baseline/candidate archives have the exact repo probe and rollback harness."""
-    archive_root.mkdir(parents=True, exist_ok=True)
-    probe_src = repo / "tests/support/native_intake_parser_timing.py"
-    expected_probe_sha = _file_sha256(probe_src)
-    probe_bytes = probe_src.read_bytes()
-    for variant, sha in (("baseline", BASELINE_SHA), ("candidate", CANDIDATE_SHA)):
-        dest = archive_root / variant
-        if not dest.exists():
-            _extract_git_archive(repo, sha, dest)
-        probe_dst = dest / "tests/support/native_intake_parser_timing.py"
-        probe_dst.parent.mkdir(parents=True, exist_ok=True)
-        probe_dst.write_bytes(probe_bytes)
-        actual_sha = _file_sha256(probe_dst)
-        if actual_sha != expected_probe_sha:
-            raise RuntimeError(f"Probe SHA mismatch for {variant}: {actual_sha} != {expected_probe_sha}")
-    harness_path = archive_root / "test_baseline_4ms_rollback.py"
-    harness_path.write_text(BASELINE_4MS_ROLLBACK_HARNESS, encoding="utf-8")
+def prepare_matrix_archives(repo: Path, archive_root: Path) -> dict:
+    """Create all executed sources from fixed commits; never reuse or repair a directory."""
+    if archive_root.exists() or archive_root.is_symlink():
+        raise SystemExit("Refusing to reuse existing archive directory: its content cannot be verified")
+    head = _git(repo, "rev-parse", "HEAD").decode().strip()
+    committed = {path: _git(repo, "show", f"{head}:{path}") for path in (PROBE_PATH, TOOLING_TARGET_NODE)}
+    running = {PROBE_PATH: inspect.getsourcefile(TimingProbe), TOOLING_TARGET_NODE: __file__}
+    for path, content in committed.items():
+        if (repo / path).read_bytes() != content or Path(running[path]).read_bytes() != content:
+            raise SystemExit(f"Refusing an uncommitted or different matrix tool: {path}")
+    probe = {PROBE_PATH: committed[PROBE_PATH]}
+    sources = {variant: MatrixSource(repo, sha, archive_root / variant, overlay) for variant, sha, overlay in (
+        ("submission", head, {}), ("baseline", BASELINE_SHA, probe), ("candidate", CANDIDATE_SHA, probe))}
+    harness = archive_root / ROLLBACK_HARNESS_NAME
+    harness.write_text(BASELINE_4MS_ROLLBACK_HARNESS, encoding="utf-8")
     return {
-        "probe_sha256": expected_probe_sha,
-        "rollback_harness_sha256": _file_sha256(harness_path),
+        "head": head,
+        "sources": sources,
+        "probe_sha256": hashlib.sha256(committed[PROBE_PATH]).hexdigest(),
+        "tooling_test_sha256": hashlib.sha256(committed[TOOLING_TARGET_NODE]).hexdigest(),
+        "rollback_harness_sha256": hashlib.sha256(BASELINE_4MS_ROLLBACK_HARNESS.encode()).hexdigest(),
     }
+
+
+def _matrix_environment(root: Path, dsn: str) -> dict[str, str]:
+    """The same settings for every group; ambient pytest/Python options cannot alter one."""
+    inherited = {k: v for k, v in os.environ.items() if not k.startswith(("PYTEST_", "PYTHON")) and k != "PGOPTIONS"}
+    return {**inherited, "INTAKE_TEST_DATABASE_URL": dsn, "PYTHONPATH": str(root), "PYTHONDONTWRITEBYTECODE": "1"}
+
+
+def _verify_import_origins(python: str, source: MatrixSource, dsn: str) -> None:
+    """An installed copy of the product must not stand in for the extracted commit."""
+    code = ("import importlib.util,json,sys;"
+        "print(json.dumps([getattr(importlib.util.find_spec(n),'origin',None) for n in sys.argv[1:]]))")
+    result = subprocess.run([python, "-c", code, *IMPORT_ORIGIN_MODULES], cwd=source.root,
+        env=_matrix_environment(source.root, dsn), capture_output=True, text=True, timeout=120)
+    origins = json.loads(result.stdout) if result.returncode == 0 else [None]
+    if not all(origin and Path(origin).is_relative_to(source.root) for origin in origins):
+        raise SystemExit(f"Matrix source {source.sha} is not what the interpreter would import")
+
+
+def _postgresql_preflight(python: str, root: Path, dsn: str) -> dict:
+    """Server version or a classified failure; the DSN and driver message are never printed."""
+    code = ("import json,os,psycopg\n"
+        "try:\n"
+        "    c=psycopg.connect(os.environ['INTAKE_TEST_DATABASE_URL'],connect_timeout=5)\n"
+        "    print(json.dumps({'server_version_num':int(c.execute('SHOW server_version_num').fetchone()[0])}))\n"
+        "except Exception as e:\n"
+        "    print(json.dumps({'error_class':type(e).__name__,'sqlstate':getattr(e,'sqlstate',None)}))\n")
+    result = subprocess.run([python, "-c", code], cwd=root, env=_matrix_environment(root, dsn),
+        capture_output=True, text=True, timeout=120)
+    try:
+        return json.loads(result.stdout)
+    except ValueError:
+        return {"error_class": "PreflightProcessFailed", "sqlstate": None}
+
+
+# --- Measurement evidence ---------------------------------------------------
+
+
+def _close(left: float, right: float, tolerance: float = 0.01) -> bool:
+    return abs(left - right) <= tolerance
+
+
+def _deadline_reached(op: dict) -> bool:
+    """Evidence inside the operation itself that a real deadline ended it."""
+    errors = [op["error"], *(s["error"] for s in op["stages"]), *(q["error"] for q in op["queries"])]
+    if any(error and error["sqlstate"] in DEADLINE_SQLSTATES for error in errors):
+        return True
+    # The SQL guard floors to whole milliseconds, less one, so it can refuse 2ms early.
+    limits = [op.get("root_remaining_end_ms")]
+    limits += [op["root_remaining_end_ms"] - b["sql_deadline_shortened_ms"] for b in (op.get("budgets") or [])[:1]
+        if op.get("root_remaining_end_ms") is not None and b["sql_deadline_shortened_ms"] is not None]
+    return any(value is not None and value <= 2.0 for value in limits)
+
+
+def _audit_operation(op: dict, delay_ms: float, audit: dict) -> list[str]:
+    """Return missing/inconsistent measurements; count deadline violations separately."""
+    problems: list[str] = []
+
+    def need(condition, reason):
+        if not condition and reason not in problems:
+            problems.append(reason)
+
+    if op["end_ms"] is None:
+        return ["unfinished_operation"]
+    queries, stages = op["queries"], {s["id"]: s for s in op["stages"]}
+    complete = [q for q in queries if None not in (
+        q["execute_start_ms"], q["execute_end_ms"], q["execute_ms"], q["observer_ms"], q["end_ms"])]
+    need(complete, "no_sql")
+    need(any(q["category"] == "deadline" for q in complete), "no_deadline_sql")
+    need(len(complete) == len(queries) and op["incomplete_sql_count"] == 0, "incomplete_sql")
+
+    def lineage(stage_id):
+        chain = set()
+        while stage_id is not None and stage_id in stages and stage_id not in chain:
+            chain.add(stage_id)
+            stage_id = stages[stage_id]["parent"]
+        return chain
+
+    owners = {id(q): lineage(q["stage"]) for q in complete}
+    for target in (op, *op["stages"]):
+        own = complete if target is op else [q for q in complete if target["id"] in owners[id(q)]]
+        need(target["sql_count"] == len(own)
+            and target["deadline_sql_count"] == sum(q["category"] == "deadline" for q in own)
+            and all(_close(target[f], sum(q[f] for q in own)) for f in ("injected_ms", "execute_ms", "observer_ms")),
+            "sql_totals_mismatch")
+    for query in complete:
+        need(query["stage"] is None or query["stage"] in stages, "unknown_sql_stage")
+        need(op["start_ms"] <= query["start_ms"] <= query["execute_start_ms"] <= query["execute_end_ms"]
+            <= query["end_ms"] and _close(query["execute_ms"], query["execute_end_ms"] - query["execute_start_ms"]),
+            "sql_clock_mismatch")
+        injected = query["injection_start_ms"] is not None and query["injection_end_ms"] is not None
+        need(injected and query["injected_ms"] >= delay_ms - 0.001 if delay_ms
+            else not injected and query["injected_ms"] == 0, "injection_mismatch")
+    for stage in op["stages"]:
+        need(stage["end_ms"] is not None, "unfinished_stage")
+
+    budgets = op.get("budgets") or []
+    need(budgets and budgets[0]["class"] == BUDGET_CLASS_BY_KIND[op["kind"]], "missing_root_budget")
+    for budget in budgets:
+        initial = budget["initial_monotonic_deadline_ms"]
+        extended = budget["monotonic_deadline_ms"] - initial
+        if (abs(extended) > 0.001 or initial - budget["init_start_ms"] < 749.999
+                or initial - budget["init_end_ms"] > 750.001):
+            audit["budget_violations"] += 1
+        shortened, past_root = budget["sql_deadline_shortened_ms"], budget["initial_sql_deadline_past_root_ms"]
+        if shortened is None or past_root is None:
+            need(False, "missing_sql_deadline")
+        elif shortened < -0.001 or past_root > 2.0:
+            audit["sql_deadline_violations"] += 1
+    if budgets:
+        deadline = budgets[0]["monotonic_deadline_ms"]
+        need(op.get("root_remaining_end_ms") is not None, "missing_root_remaining")
+        for item in (op, *op["stages"]):
+            for edge in ("start", "end"):
+                remaining = item.get(f"root_remaining_{edge}_ms")
+                if remaining is not None and item[f"{edge}_ms"] is not None \
+                        and not _close(item[f"{edge}_ms"] + remaining, deadline):
+                    audit["boundary_violations"] += 1
+    return problems
+
+
+def _wait_problems(op: dict, sampler: str) -> list[str]:
+    """Unknown stays unknown: a status must follow from its own retained samples."""
+    problems = set()
+    for wait in (q["wait"] for q in op["queries"]):
+        locks, known = wait["categories"].get("Lock", 0), wait["known_samples"]
+        supported = {"sampled_lock": locks > 0, "unknown": not locks and (known < wait["samples"] or not known),
+            "sampled_no_lock": not locks and 0 < known == wait["samples"]}[wait["status"]]
+        if not supported or known + wait["unknown_samples"] != wait["samples"] \
+                or sum(wait["categories"].values()) != known:
+            problems.add("wait_not_supported_by_samples")
+        if sampler != "live" and (known or wait["status"] != "unknown"):
+            problems.add("unknown_wait_promoted")
+        if sampler == "off" and wait["samples"]:
+            problems.add("sampler_off_activity")
+    return sorted(problems)
+
+
+def _assess_control(control: str, node: dict, ops: list[dict], sampler: dict | None) -> list[str]:
+    """Reasons why a control was NOT established; empty means its own evidence is present."""
+    waits = Counter(q["wait"]["status"] for op in ops for q in op["queries"])
+    passed = node["call_outcome"] == "passed"
+    missing = []
+    if control == "lock_wait":
+        if not any(q["wait"]["status"] == "sampled_lock" and q["error"]
+                and q["error"]["sqlstate"] in DEADLINE_SQLSTATES for op in ops for q in op["queries"]):
+            missing.append("no_lock_sample_on_the_refused_sql")
+        if not passed:  # the original assertion compares persisted state after the wait
+            missing.append("original_rollback_assertion_not_passed")
+    elif control == "no_lock":
+        if not waits["sampled_no_lock"]:
+            missing.append("no_known_sample")
+        if waits["sampled_lock"]:
+            missing.append("unexpected_lock_sample")
+    elif control == "sampling_failure":
+        if not sampler or not sampler["attempts"] or not sampler["errors"]:
+            missing.append("no_actual_sampling_failure")
+        if not any(q["wait"]["unknown_samples"] for op in ops for q in op["queries"]):
+            missing.append("no_failed_sample_on_product_sql")
+        if set(waits) - {"unknown"}:
+            missing.append("failed_sample_not_unknown")
+    elif control == "sampler_off":
+        if not sampler or sampler["attempts"] or sampler["errors"] or not ops or set(waits) - {"unknown"}:
+            missing.append("sampler_off_not_observed")
+    elif control == "unloaded":
+        if not passed:
+            missing.append("original_test_not_passed_without_probe")
+    elif control == "rollback":
+        if node["rollback"] != "unchanged":
+            missing.append("persisted_state_not_confirmed")
+    return missing
+
+
+def _expected_junit_classname(nodeid: str) -> str:
+    module_path = nodeid.split("::", 1)[0]
+    if module_path.endswith(".py"):
+        module_path = module_path[:-3]
+    return module_path.replace("/", ".")
+
+
+def _resolve_selected_labels(labels: list[str] | tuple[str, ...] | None) -> tuple[str, list[str]]:
+    """Validate optional matrix labels and return (run_scope, ordered_labels)."""
+    if not labels:
+        return "full", list(SUMMARY_ORDER)
+    unknown = list(dict.fromkeys(label for label in labels if label not in MATRIX_GROUP_BY_LABEL))
+    if unknown:
+        raise SystemExit(f"Unknown matrix label(s): {', '.join(unknown)}")
+    duplicates = [label for label, count in Counter(labels).items() if count > 1]
+    if duplicates:
+        raise SystemExit(f"Duplicate matrix label(s): {', '.join(duplicates)}")
+    selected = [label for label in SUMMARY_ORDER if label in labels]
+    return "full" if len(selected) == len(SUMMARY_ORDER) else "partial", selected
+
+
+def _expected_node_refs_for_spec(spec: dict) -> dict[str, str]:
+    nodes = spec["expected_nodes"] if spec["expected_nodes"] is not None else (TOOLING_TARGET_NODE,)
+    return {_node_ref(n): n for n in nodes}
+
+
+def _validate_run_meta(meta: dict, rejected: list[str]) -> list[str]:
+    errors = [f"meta_invalid{item}" for item in sorted(set(rejected))]
+    if meta.get("baseline_sha") != BASELINE_SHA:
+        errors.append("meta_baseline_sha_mismatch")
+    if meta.get("candidate_sha") != CANDIDATE_SHA:
+        errors.append("meta_candidate_sha_mismatch")
+    if meta.get("sample_ms") != MATRIX_SAMPLE_MS:
+        errors.append("meta_sample_ms_mismatch")
+    version = meta.get("pg_server_version_num")
+    if not _is_strict_int(version) or not 160000 <= version < 170000:
+        errors.append("meta_invalid_pg_version")
+    return errors
+
+
+def _add_unique_reason(reasons: list[str], reason: str) -> None:
+    if reason not in reasons:
+        reasons.append(reason)
+
+
+def _load_json(path: Path) -> object:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except ValueError:
+        return None
+
+
+def _selected_scope(meta: dict, expected_labels) -> tuple[str, list[str]]:
+    if expected_labels is not None:
+        return _resolve_selected_labels(expected_labels)
+    recorded = meta.get("selected_labels")
+    if recorded is not None and (not recorded or None in recorded):
+        raise SystemExit("Invalid selected_labels in run-meta.json")
+    run_scope, selected = _resolve_selected_labels(recorded)
+    if meta.get("run_scope") == "full" and run_scope != "full":
+        raise SystemExit("run_scope='full' requires all matrix labels in selected_labels")
+    return run_scope, selected
+
+
+def _check_identity(raw: dict, spec: dict, meta: dict, reasons: list[str]) -> bool:
+    """Compare what the group really executed with the one matrix contract."""
+    variant = spec["variant"]
+    source = {"baseline": BASELINE_SHA, "candidate": CANDIDATE_SHA}.get(variant, meta.get("head"))
+    plugin = spec["expects_plugin_receipt"]
+    rollback_sha = meta.get("rollback_harness_sha256") if spec["label"] == "baseline-4ms-rollback" else None
+    checks = {
+        f"label_mismatch:{raw.get('label')}!={spec['label']}": raw.get("label") == spec["label"],
+        "source_mismatch": raw.get("source") == source,
+        "source_tree_mismatch": raw.get("source_tree") == meta.get(f"tree_{variant}"),
+        "source_not_verified": raw.get("source_verified_before") is True and raw.get("source_verified_after") is True,
+        "head_mismatch": raw.get("head") == meta.get("head"),
+        "probe_sha_mismatch": raw.get("probe_sha256") == meta.get("probe_sha256"),
+        "tooling_test_sha_mismatch": raw.get("tooling_test_sha256")
+            == (meta.get("tooling_test_sha256") if variant == "submission" else None),
+        "rollback_harness_sha_mismatch": raw.get("rollback_harness_sha256") == rollback_sha,
+        "delay_mismatch": raw.get("delay_ms") == spec["delay_ms"],
+        "sample_ms_mismatch": raw.get("sample_ms") == (MATRIX_SAMPLE_MS if plugin else None),
+        "sampler_mismatch": raw.get("sampler") == spec["sampler"],
+        "node_refs_mismatch": raw.get("node_refs") == _expected_node_refs_for_spec(spec),
+    }
+    failed = [reason for reason, holds in checks.items() if not holds]
+    for reason in failed:
+        _add_unique_reason(reasons, reason)
+    return bool(failed)
+
+
+def _check_junit(raw: dict, spec: dict, reasons: list[str]) -> tuple[dict[str, dict], dict[str, int]]:
+    """Validate JUnit identity/counts; return {node_ref: case} only for an exact node match."""
+    counts, cases = raw.get("counts"), raw.get("cases")
+    if counts is None:
+        _add_unique_reason(reasons, "missing_junit_counts")
+    if cases is None:
+        _add_unique_reason(reasons, "missing_junit_cases")
+        cases = []
+    valid = [c for c in cases if c is not None and c["outcome"] is not None]
+    if len(valid) != len(cases):
+        _add_unique_reason(reasons, "malformed_junit_case")
+    recomputed = {k: sum(c["outcome"] == k for c in valid) for k in _OUTCOMES}
+    if counts is not None and counts != recomputed:
+        _add_unique_reason(reasons, "junit_counts_mismatch")
+    actual = Counter((c["classname"], c["name"]) for c in valid)
+    if any(None in key for key in actual):
+        _add_unique_reason(reasons, "missing_junit_classname")
+    if any(count > 1 for count in actual.values()):
+        _add_unique_reason(reasons, "junit_duplicate_nodes")
+    if spec["expected_nodes"] is None:
+        return {}, recomputed
+    expected = {(_expected_junit_classname(n), n.split("::", 1)[-1]): _node_ref(n) for n in spec["expected_nodes"]}
+    if set(expected) - set(actual):
+        _add_unique_reason(reasons, "junit_missing_expected_nodes")
+    if set(actual) - set(expected):
+        _add_unique_reason(reasons, "junit_unexpected_nodes")
+    if actual != Counter(expected.keys()):
+        return {}, recomputed
+    return {expected[c["classname"], c["name"]]: c for c in valid}, recomputed
+
+
+def _check_phases(rows: list[dict], session: dict | None, refs: dict[str, str], cases: dict[str, dict],
+        junit_counts: dict[str, int], reasons: list[str]) -> tuple[Counter, dict[str, str]]:
+    totals = Counter(f"{r['phase']}:{r['outcome']}" for r in rows)
+    if session is not None and session["phase_counts"] != dict(totals):
+        _add_unique_reason(reasons, "phase_counts_mismatch")
+    observed = Counter((r["node_ref"], r["phase"]) for r in rows)
+    seen = {ref for ref, _ in observed}
+    if seen - set(refs):
+        _add_unique_reason(reasons, "unexpected_phase_nodes")
+    if set(refs) - seen:
+        _add_unique_reason(reasons, "missing_phase_nodes")
+    if any(count > 1 for count in observed.values()):
+        _add_unique_reason(reasons, "duplicate_node_phase")
+    outcomes = {(r["node_ref"], r["phase"]): r["outcome"] for r in rows}
+    for ref in refs:
+        setup = outcomes.get((ref, "setup"))
+        if setup is None or (ref, "teardown") not in outcomes or (setup == "passed" and (ref, "call") not in outcomes):
+            _add_unique_reason(reasons, "missing_node_phase")
+    calls = {ref: outcome for (ref, phase), outcome in outcomes.items() if phase == "call"}
+    if (totals["call:passed"], totals["call:failed"], totals["setup:failed"] + totals["teardown:failed"],
+            totals["setup:skipped"] + totals["call:skipped"]) != tuple(junit_counts[k] for k in _OUTCOMES):
+        _add_unique_reason(reasons, "junit_phase_counts_mismatch")
+    for ref, outcome in calls.items():
+        if ref in cases and cases[ref]["outcome"] != {"failed": "failure"}.get(outcome, outcome):
+            _add_unique_reason(reasons, "junit_phase_outcome_mismatch")
+    return totals, calls
+
+
+def _check_sampler(record: dict, spec: dict, audit: dict, reasons: list[str]) -> None:
+    settings, sampler = record["settings"], record["sampler"]
+    if settings["delay_ms"] != spec["delay_ms"]:
+        _add_unique_reason(reasons, "receipt_delay_mismatch")
+    if settings["sampler"] != spec["sampler"]:
+        _add_unique_reason(reasons, "receipt_sampler_mismatch")
+    if settings["sample_ms"] != MATRIX_SAMPLE_MS:
+        _add_unique_reason(reasons, "receipt_sample_ms_mismatch")
+    if sampler["mode"] != spec["sampler"]:
+        _add_unique_reason(reasons, "receipt_sampler_mode_mismatch")
+    if sampler["stopped"] is not True:
+        audit["sampler_stop_failures"] += 1
+        _add_unique_reason(reasons, "sampler_stop_failure")
+    if spec["sampler"] == "off" and (sampler["attempts"] or sampler["errors"]):
+        _add_unique_reason(reasons, "sampler_off_activity")
+    if spec["sampler"] == "live" and sampler["errors"]:
+        _add_unique_reason(reasons, "live_sampler_error")
+
+
+def _assess_node(spec: dict, nodeid: str, outcome: str | None, record: dict | None, case: dict | None,
+        audit: dict, reasons: list[str]) -> tuple[dict, list[dict]]:
+    """Judge one original test node: measured, honestly not reached, or missing evidence."""
+    contract, name = NODE_CONTRACTS[nodeid], nodeid.split("::")[-1]
+    ops = [op for op in (record or {}).get("operations", ()) if op["phase"] == "call"]
+    own = [op for op in ops if op["kind"] == contract["kind"]]
+    called = outcome in ("passed", "failed")
+    problems: list[str] = []
+    not_reached: list[str] = []
+    ended = any(_deadline_reached(op) for op in own if op["end_ms"] is not None)
+    if called and spec["expects_plugin_receipt"]:
+        for op in ops:
+            for problem in [*_audit_operation(op, spec["delay_ms"], audit), *_wait_problems(op, spec["sampler"])]:
+                _add_unique_reason(problems, problem)
+        if contract["kind"] is not None:
+            if not ops:
+                problems.append("empty_call_operations")
+            elif not own:
+                problems.append("missing_expected_operation_kind")
+            reached = {stage["name"] for op in own for stage in op["stages"]}
+            not_reached = sorted(contract["stages"] - reached)
+            not_reached += [f"operation_{n}" for n in range(len(own) + 1, contract["operations"] + 1)]
+            if not_reached and not ended:
+                problems.append("missing_stage_without_deadline_evidence")
+            if len(own) > contract["operations"]:
+                problems.append("excess_operations")
+            if spec["sampler"] != "off" and record is not None and not record["sampler"]["attempts"]:
+                problems.append("no_sampling_attempt")
+    properties = (case or {}).get("properties") or {}
+    fault = _fault_properties(spec, nodeid)
+    enqueued = any(op["parser_enqueue_completed"] for op in own)
+    rollback = "not_observed"
+    if fault and called:
+        reached_faults, unchanged = (properties.get(key) for key in fault)
+        if reached_faults is None or unchanged is None:
+            problems.append("missing_rollback_evidence")
+        else:
+            rollback = "unchanged" if unchanged == "True" else "changed"
+            audit["rollback_violations"] += rollback == "changed"
+            if "key_after_enqueue" in reached_faults and own and not enqueued:
+                problems.append("fault_reached_without_enqueue")
+            if reached_faults == "[]" and enqueued and nodeid != ROOT_REGRESSION_NODES[5]:
+                problems.append("enqueue_without_fault_reached")
+    elif outcome == "passed" and contract["kind"] is not None:
+        rollback = "asserted_by_original_test"
+    node = {
+        "node_ref": _node_ref(nodeid),
+        "node": name,
+        "call_outcome": outcome,
+        "measurement_reasons": problems,
+        "operations_expected": contract["operations"],
+        "operations_observed": len(own),
+        "not_reached": not_reached,
+        "deadline_reached": ended,
+        "parser_enqueue_completed": enqueued if own else None,
+        "rollback": rollback,
+        "waits": dict(Counter(q["wait"]["status"] for op in ops for q in op["queries"])),
+        "sampler_attempts": record["sampler"]["attempts"] if record else None,
+        "sampler_errors": record["sampler"]["errors"] if record else [],
+        "control": None,
+    }
+    for problem in problems:
+        _add_unique_reason(reasons, f"{problem}:{name}")
+    control = spec["controls"].get(nodeid)
+    if control:
+        missing = _assess_control(control, node, own, record["sampler"] if record else None) if called else ["not_called"]
+        node["control"] = {"name": control, "established": not missing, "reasons": missing}
+    return node, ops
+
+
+def _operation_summary(op: dict, node: dict) -> dict:
+    def rounded(value):
+        return round(value, 2) if value is not None else None
+
+    def totals(item):
+        return {
+            **{key: item[key] for key in ("sql_count", "incomplete_sql_count", "deadline_sql_count")},
+            **{key: rounded(item[key]) for key in ("injected_ms", "execute_ms", "observer_ms")},
+            "total_ms": rounded(item["end_ms"] - item["start_ms"]) if item["end_ms"] is not None else None,
+            "root_remaining_end_ms": rounded(item.get("root_remaining_end_ms")),
+            "error": item["error"],
+        }
+
+    timed = [q for q in op["queries"] if q["execute_ms"] is not None]
+    longest = max(timed, key=lambda q: q["execute_ms"], default=None)
+    return {
+        "node_ref": node["node_ref"],
+        "node": node["node"],
+        "operation_id": op["id"],
+        "kind": op["kind"],
+        "http_status": op.get("http_status"),
+        **totals(op),
+        "parser_enqueue_attempted": op["parser_enqueue_attempted"],
+        "parser_enqueue_completed": op["parser_enqueue_completed"],
+        "wait_counts": dict(Counter(q["wait"]["status"] for q in op["queries"])),
+        "query_errors": [q["error"] for q in op["queries"] if q["error"]],
+        "longest_execute": None if longest is None else {"execute_ms": rounded(longest["execute_ms"]),
+            "wait": longest["wait"]["status"], "lock_wait_ms": None, "error": longest["error"]},
+        "budgets": [{key: (round(value, 3) if _is_finite_number(value) else value) for key, value in b.items()}
+            for b in op.get("budgets") or []],
+        "stages": [{"id": s["id"], "parent": s["parent"], "name": s["name"], **totals(s)} for s in op["stages"]],
+    }
+
+
+def _summarize_group(output_dir: Path, spec: dict, meta: dict, audit: dict) -> dict:
+    label, plugin = spec["label"], spec["expects_plugin_receipt"]
+    reasons: list[str] = []
+    rejected: list[str] = []
+    raw = _project(_load_json(output_dir / f"{label}-exit.json"), EXIT_SCHEMA, rejected)
+    if raw is None:
+        raw = {}
+        _add_unique_reason(reasons, "malformed_exit_record")
+    for item in sorted(set(rejected)):
+        _add_unique_reason(reasons, "exit_schema:" + item)
+    for item in raw.get("receipt_rejected_fields") or []:
+        _add_unique_reason(reasons, f"receipt_schema:{item}")
+    identity_mismatch = _check_identity(raw, spec, meta, reasons)
+    exit_code = raw.get("exit_code")
+    if exit_code is None:
+        _add_unique_reason(reasons, "process_timeout")
+    elif exit_code not in (0, 1):
+        _add_unique_reason(reasons, f"abnormal_exit_code:{exit_code}")
+    cases, counts = _check_junit(raw, spec, reasons)
+
+    receipt_path = output_dir / f"{label}.jsonl"
+    receipt_present = receipt_path.exists()
+    refs = _expected_node_refs_for_spec(spec)
+    session, records, calls = None, {}, {}
+    if plugin and not receipt_present:
+        _add_unique_reason(reasons, "missing_probe_receipt")
+    elif not plugin and receipt_present:
+        _add_unique_reason(reasons, "unexpected_probe_receipt")
+    elif plugin:
+        rows, dropped = [], []
+        for line in receipt_path.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                try:
+                    rows.append(_project_receipt_row(json.loads(line), dropped))
+                except ValueError:
+                    dropped.append("<malformed>")
+        for item in sorted(set(dropped)):
+            _add_unique_reason(reasons, f"receipt_schema:{item}")
+        # A partly rejected receipt cannot prove a measurement.
+        rows = [] if dropped else rows
+        sessions = [r for r in rows if r["type"] == "session"]
+        if not sessions:
+            _add_unique_reason(reasons, "missing_session_record")
+        elif len(sessions) > 1:
+            _add_unique_reason(reasons, "duplicate_session_record")
+        else:
+            session = sessions[0]
+        if rows and rows[-1]["type"] != "session":
+            _add_unique_reason(reasons, "session_not_last_record")
+        phase_totals, calls = _check_phases([r for r in rows if r["type"] == "phase"], session, refs, cases,
+            counts, reasons)
+        tests = [r for r in rows if r["type"] == "test"]
+        for ref, count in Counter(r["node_ref"] for r in tests).items():
+            if count > 1:
+                _add_unique_reason(reasons, "duplicate_test_nodes")
+            if ref not in refs:
+                _add_unique_reason(reasons, "unexpected_test_nodes")
+        records = {r["node_ref"]: r for r in tests}
+        if set(refs) - set(records):
+            _add_unique_reason(reasons, "missing_test_nodes")
+        for record in tests:
+            _check_sampler(record, spec, audit, reasons)
+            known: set[int] = set()
+            for op in record["operations"]:
+                if op["id"] <= 0 or op["id"] in known or (op["parent"] is not None and op["parent"] not in known):
+                    _add_unique_reason(reasons, "malformed_operation_record")
+                known.add(op["id"])
+    if not plugin:
+        calls = {ref: {"failure": "failed"}.get(c["outcome"], c["outcome"]) for ref, c in cases.items()
+            if c["outcome"] in ("passed", "failure")}
+
+    if plugin and session is not None:
+        effective = phase_totals["call:passed"] + phase_totals["call:failed"]
+        setup_errors, teardown_errors = phase_totals["setup:failed"], phase_totals["teardown:failed"]
+    else:
+        effective = counts["passed"] + counts["failure"]
+        teardown_errors = sum(1 for c in raw.get("cases") or [] if c and c.get("error_phase") == "teardown")
+        setup_errors = counts["setup_error"] - teardown_errors
+    if session is not None and session["exitstatus"] != exit_code:
+        _add_unique_reason(reasons, "session_exit_mismatch")
+    failed_items = counts["failure"] + counts["setup_error"] + teardown_errors
+    if exit_code == 0 and failed_items:
+        _add_unique_reason(reasons, "exit_code_junit_mismatch")
+    if exit_code == 1 and not failed_items:
+        _add_unique_reason(reasons, "nonzero_exit_without_test_failure")
+    if effective == 0:
+        _add_unique_reason(reasons, "all_setup_errors" if setup_errors else "no_effective_calls")
+    elif setup_errors:
+        _add_unique_reason(reasons, f"setup_errors:{setup_errors}")
+    if teardown_errors:
+        _add_unique_reason(reasons, f"teardown_errors:{teardown_errors}")
+    if counts["skipped"]:
+        _add_unique_reason(reasons, f"skipped_cases:{counts['skipped']}")
+    expected_calls = spec["expected_calls"]
+    if expected_calls is not None and effective != expected_calls:
+        kind = "partial_calls" if effective < expected_calls else "excess_calls"
+        _add_unique_reason(reasons, f"{kind}:{effective}/{expected_calls}")
+
+    nodes, operations = [], []
+    for nodeid in spec["expected_nodes"] or ():
+        ref = _node_ref(nodeid)
+        node, ops = _assess_node(spec, nodeid, calls.get(ref), records.get(ref), cases.get(ref), audit, reasons)
+        nodes.append(node)
+        operations += [_operation_summary(op, node) for op in ops]
+    carried = ("source", "source_tree", "source_verified_before", "source_verified_after", "head", "probe_sha256",
+        "tooling_test_sha256", "rollback_harness_sha256", "niceness", "delay_ms", "sample_ms", "sampler", "exit_code",
+        "elapsed_seconds", "waited_for_quiet_seconds", "host_cpu_busy_percent", "cpu_pressure_some_percent",
+        "load_before", "load_after", "counts", "cases")
+    return {
+        "label": label,
+        "declared_label": label,
+        "actual_label": raw.get("label"),
+        "identity_mismatch": identity_mismatch,
+        **{key: raw.get(key) for key in carried},
+        "test_exit": {
+            "exit_code": exit_code,
+            "status": "timeout" if exit_code is None else "passed" if exit_code == 0 else "nonzero",
+            "passed": counts["passed"],
+            "failed": counts["failure"],
+            "setup_error": counts["setup_error"],
+            "skipped": counts["skipped"],
+        },
+        "receipt_sha256": _file_sha256(receipt_path) if receipt_present else None,
+        "session": session,
+        "nodes": nodes,
+        "operations": operations,
+        "sampling": {
+            "expected_calls": expected_calls,
+            "effective_calls": effective,
+            "setup_errors": setup_errors,
+            "teardown_errors": teardown_errors,
+            "skipped": counts["skipped"],
+            "receipt_expected": plugin,
+            "receipt_present": receipt_present,
+            "session_exit_matches_process": session["exitstatus"] == exit_code if session is not None else None,
+            "call_operations": len(operations),
+            "complete": not reasons,
+            "reasons": reasons,
+        },
+    }
+
+
+def summarize_matrix_run(
+    output_dir: Path,
+    expected_labels: list[str] | tuple[str, ...] | None = None,
+    sensitive: dict[str, str] | None = None,
+) -> dict:
+    """Write the allow-listed summary, keeping test exits, measurement and controls apart."""
+    dest = output_dir / SUMMARY_NAME
+    if dest.exists():
+        raise SystemExit(f"Refusing to overwrite existing summary: {dest}")
+    rejected: list[str] = []
+    meta = _project(_load_json(output_dir / "run-meta.json"), META_SCHEMA, rejected) or {}
+    meta_errors = _validate_run_meta(meta, rejected)
+    run_scope, selected_labels = _selected_scope(meta, expected_labels)
+    audit = dict.fromkeys(("budget_violations", "sql_deadline_violations", "boundary_violations",
+        "rollback_violations", "sampler_stop_failures"), 0)
+    present = [label for label in selected_labels if (output_dir / f"{label}-exit.json").exists()]
+    missing_labels = [label for label in selected_labels if label not in present]
+    runs = [_summarize_group(output_dir, MATRIX_GROUP_BY_LABEL[label], meta, audit) for label in present]
+    label_counts = Counter(r["actual_label"] for r in runs if r["actual_label"] is not None)
+    duplicate_labels = sorted(label for label, count in label_counts.items() if count > 1)
+    for rec in runs:
+        if rec["actual_label"] in duplicate_labels:
+            _add_unique_reason(rec["sampling"]["reasons"], f"duplicate_actual_label:{rec['actual_label']}")
+            rec["sampling"]["complete"] = False
+            rec["identity_mismatch"] = True
+    controls = [{"label": r["label"], "node": n["node"], **n["control"]} for r in runs for n in r["nodes"] if n["control"]]
+    measurement_complete = not missing_labels and all(r["sampling"]["complete"] for r in runs)
+    controls_established = not missing_labels and all(c["established"] for c in controls)
+    exits = {r["label"]: r["test_exit"]["exit_code"] for r in runs}
+
+    def labels_with(prefix):
+        return [r["label"] for r in runs if any(x.startswith(prefix) for x in r["sampling"]["reasons"])]
+
+    abort_path = output_dir / "host-pressure-abort.json"
+    summary = {
+        **meta,
+        "run_scope": run_scope,
+        "selected_labels": selected_labels,
+        "executed_labels": present,
+        "missing_labels": missing_labels,
+        "unselected_matrix_labels": [label for label in SUMMARY_ORDER if label not in selected_labels],
+        "host_pressure_abort": _project(_load_json(abort_path), ABORT_SCHEMA, []) if abort_path.exists() else None,
+        "test_exit_summary": {
+            "all_zero": bool(runs) and all(code == 0 for code in exits.values()),
+            "nonzero_labels": [label for label, code in exits.items() if code != 0],
+            "by_label": exits,
+        },
+        "sampling_completeness": {
+            "run_scope": run_scope,
+            "measurement_complete": measurement_complete,
+            "controls_established": controls_established,
+            "missing_labels": missing_labels,
+            "incomplete_labels": [r["label"] for r in runs if not r["sampling"]["complete"]],
+            "duplicate_labels": duplicate_labels,
+            "identity_mismatch_labels": [r["label"] for r in runs if r["identity_mismatch"]],
+            "all_setup_error_labels": labels_with("all_setup_errors"),
+            "partial_call_labels": labels_with("partial_calls:"),
+        },
+        "controls": controls,
+        "matrix_cells": [
+            {"label": r["label"], "exit_code": r["exit_code"], "sample_ms": r["sample_ms"], **{key: n[key] for key in (
+                "node", "call_outcome", "deadline_reached", "parser_enqueue_completed", "rollback", "not_reached", "waits")},
+                "sql_counts": [[op["sql_count"], op["deadline_sql_count"]] for op in r["operations"]
+                    if op["node_ref"] == n["node_ref"]]}
+            for r in runs if r["label"] in {f"{v}-{d}ms" for v in ("baseline", "candidate") for d in (0, 2, 4)}
+            for n in r["nodes"]
+        ],
+        "audit": {**audit, "meta_errors": meta_errors, "forbidden_hits": []},
+        "runs": runs,
+    }
+
+    def conclude(forbidden_hits):
+        clean = not any(audit.values()) and not meta_errors and not forbidden_hits
+        complete = measurement_complete and controls_established and clean and len(runs) == len(selected_labels)
+        summary["audit"]["forbidden_hits"] = forbidden_hits
+        summary["sampling_completeness"].update(audit_clean=clean, selected_scope_complete=complete,
+            full_matrix_complete=complete and run_scope == "full")
+
+    conclude([])
+    with dest.open("x", encoding="utf-8") as stream:
+        stream.write(json.dumps(summary, indent=2, allow_nan=False))
+    hits = _scan_forbidden_tokens(output_dir, sensitive)
+    if hits:
+        conclude(hits)
+        dest.write_text(json.dumps(summary, indent=2, allow_nan=False), encoding="utf-8")
+    return summary
 
 
 def wait_for_quiet_cpu(
@@ -1747,817 +2718,118 @@ def wait_for_quiet_cpu(
 
     Inspects only host CPU pressure, never test outcomes, and never retries tests.
     """
-    psi_path = Path("/proc/pressure/cpu")
-    if max_psi is None or not psi_path.is_file():
+    if max_psi is None or not _cpu_pressure():
         return 0.0
     started = time.monotonic()
     deadline = started + timeout_seconds
     streak = 0
-    while streak < streak_needed:
-        line = psi_path.read_text(encoding="utf-8").splitlines()[0]
-        avg10 = float(line.split("avg10=", 1)[1].split()[0])
+    while True:
+        avg10 = _cpu_pressure()["avg10"]
         streak = streak + 1 if avg10 < max_psi else 0
         if streak >= streak_needed:
-            break
+            return round(time.monotonic() - started, 3)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError(
                 f"Host CPU pressure avg10 stayed >= {max_psi}% (last={avg10}%) for {timeout_seconds}s"
             )
         time.sleep(min(poll_seconds, remaining))
-    return round(time.monotonic() - started, 3)
 
 
-def _filter_allowlisted_properties(raw_props: dict) -> dict:
-    clean: dict = {}
-    for key, value in raw_props.items():
-        if key in SCALAR_PROPERTY_ALLOWLIST:
-            clean[key] = value
-        elif key in JSON_PROPERTY_KEY_ALLOWLIST:
+def _run_matrix_group(spec: dict, prepared: dict, out: Path, args: argparse.Namespace, sensitive: dict) -> dict:
+    """Run one group from its verified source and persist only allow-listed results."""
+    label, plugin, source = spec["label"], spec["expects_plugin_receipt"], prepared["sources"][spec["variant"]]
+    root, archive_root = source.root, source.root.parent
+    harness = archive_root / ROLLBACK_HARNESS_NAME
+    rollback = label == "baseline-4ms-rollback"
+
+    def source_matches():
+        return not source.differences() and (
+            not rollback or _file_sha256(harness) == prepared["rollback_harness_sha256"])
+
+    verified_before = source_matches()
+    if not verified_before:
+        raise SystemExit(f"Matrix source for {label} no longer matches its commit")
+    nodes = list(spec["expected_nodes"] or (TOOLING_TARGET_NODE,))
+    cmd = [args.python, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-o", "junit_family=legacy"]
+    if rollback:
+        nodes = [str(archive_root / BASELINE_4MS_ROLLBACK_NODE)]
+        cmd += ["-c", str(root / "pyproject.toml"), f"--rootdir={archive_root}"]
+    waited = wait_for_quiet_cpu(args.max_cpu_psi, args.wait_quiet_seconds)
+    junit = os.memfd_create("matrix-junit")
+    try:
+        with tempfile.TemporaryDirectory(prefix="parser-timing-") as private:
+            receipt = Path(private) / "receipt.jsonl"
+            cmd.append(f"--junitxml=/dev/fd/{junit}")
+            if plugin:
+                cmd += ["-p", "tests.support.native_intake_parser_timing", f"--parser-timing-output={receipt}",
+                    f"--parser-timing-delay-ms={spec['delay_ms']}", f"--parser-timing-sample-ms={MATRIX_SAMPLE_MS}",
+                    f"--parser-timing-sampler={spec['sampler']}"]
+            cpu, pressure = _read_cpu_ticks(), _cpu_pressure()
+            load, start = os.getloadavg(), time.monotonic()
             try:
-                parsed = json.loads(value) if isinstance(value, str) else value
-            except Exception:
-                continue
-            if isinstance(parsed, dict):
-                clean[key] = {k: parsed[k] for k in JSON_PROPERTY_KEY_ALLOWLIST[key] if k in parsed}
-    return clean
-
-
-def _scan_forbidden_tokens(output_dir: Path) -> list[dict[str, str]]:
-    hits: list[dict[str, str]] = []
-    targets = [output_dir / "deidentified-summary.json", *sorted(output_dir.glob("*.jsonl"))]
-    for path in targets:
-        if not path.is_file():
-            continue
-        text = path.read_text(encoding="utf-8")
-        for token in FORBIDDEN_SUMMARY_TOKENS:
-            if token in text:
-                hits.append({"file": path.name, "token": token})
-    return hits
-
-
-def _expected_node_refs_for_spec(spec: dict) -> dict[str, str]:
-    nodes = spec["expected_nodes"] if spec["expected_nodes"] is not None else (TOOLING_TARGET_NODE,)
-    return {hashlib.sha256(n.encode()).hexdigest(): n for n in nodes}
-
-
-def _validate_run_meta(meta: object) -> list[str]:
-    if not isinstance(meta, dict):
-        return ["meta_not_object"]
-    errors: list[str] = []
-    if meta.get("baseline_sha") != BASELINE_SHA:
-        errors.append("meta_baseline_sha_mismatch")
-    if meta.get("candidate_sha") != CANDIDATE_SHA:
-        errors.append("meta_candidate_sha_mismatch")
-    for key in ("head", "probe_sha256", "tooling_test_sha256", "rollback_harness_sha256"):
-        val = meta.get(key)
-        if not isinstance(val, str) or not val:
-            errors.append(f"meta_invalid_{key}")
-    pg_ver = meta.get("pg_server_version_num")
-    if not _is_strict_int(pg_ver) or not (160000 <= pg_ver < 170000):
-        errors.append("meta_invalid_pg_version")
-    return errors
-
-
-def _add_unique_reason(reasons: list[str], reason: str) -> None:
-    if reason not in reasons:
-        reasons.append(reason)
-
-
-def summarize_matrix_run(
-    output_dir: Path,
-    expected_labels: list[str] | tuple[str, ...] | None = None,
-) -> dict:
-    """Create strictly allowlisted deidentified-summary.json and audit completeness/tokens."""
-    meta = json.loads((output_dir / "run-meta.json").read_text(encoding="utf-8"))
-    meta_errors = _validate_run_meta(meta)
-    if expected_labels is not None:
-        run_scope, selected_labels = _resolve_selected_labels(expected_labels)
-    else:
-        raw_selected = meta.get("selected_labels") if isinstance(meta, dict) else None
-        if raw_selected is None:
-            selected_labels = list(SUMMARY_ORDER)
-        else:
-            if (
-                not isinstance(raw_selected, list)
-                or not raw_selected
-                or not all(isinstance(x, str) and x for x in raw_selected)
-            ):
-                raise SystemExit("Invalid selected_labels in run-meta.json")
-            _, selected_labels = _resolve_selected_labels(raw_selected)
-        raw_scope = meta.get("run_scope") if isinstance(meta, dict) else None
-        if raw_scope == "full":
-            if raw_selected is not None and set(selected_labels) != set(SUMMARY_ORDER):
-                raise SystemExit("run_scope='full' requires all matrix labels in selected_labels")
-            run_scope = "full"
-            selected_labels = list(SUMMARY_ORDER)
-        elif raw_scope in (None, "partial"):
-            run_scope = "full" if len(selected_labels) == len(SUMMARY_ORDER) else "partial"
-        else:
-            raise SystemExit(f"Invalid run_scope in run-meta.json: {raw_scope}")
-
-    runs = []
-    missing_labels: list[str] = []
-    actual_label_counts: Counter[str] = Counter()
-    identity_mismatch_labels: list[str] = []
-    budget_violations = 0
-    boundary_violations = 0
-    sampler_stop_failures = 0
-    valid_junit_outcomes = {"passed", "failure", "setup_error", "skipped"}
-    valid_phases = {"setup", "call", "teardown"}
-    valid_phase_outcomes = {"passed", "failed", "skipped"}
-    valid_op_kinds = {"parser_admit", "http"}
-
-    for declared_label in selected_labels:
-        spec = MATRIX_GROUP_BY_LABEL[declared_label]
-        expected_calls = spec["expected_calls"]
-        expected_nodes = spec["expected_nodes"]
-        expected_node_refs = _expected_node_refs_for_spec(spec)
-        expected_source = (
-            BASELINE_SHA
-            if spec["variant"] == "baseline"
-            else (CANDIDATE_SHA if spec["variant"] == "candidate" else meta.get("head"))
-        )
-        expects_plugin_receipt = spec["expects_plugin_receipt"]
-        zero_operation_nodes = spec["zero_operation_nodes"]
-        exit_json = output_dir / f"{declared_label}-exit.json"
-        if not exit_json.exists():
-            missing_labels.append(declared_label)
-            continue
-
-        reasons: list[str] = []
-        identity_mismatch = False
-        try:
-            raw = json.loads(exit_json.read_text(encoding="utf-8"))
-        except Exception:
-            raw = None
-        if not isinstance(raw, dict):
-            raw = {}
-            _add_unique_reason(reasons, "malformed_exit_record")
-            identity_mismatch = True
-
-        actual_label = raw.get("label")
-        if isinstance(actual_label, str):
-            actual_label_counts[actual_label] += 1
-        if actual_label != declared_label:
-            _add_unique_reason(reasons, f"label_mismatch:{actual_label}!={declared_label}")
-            identity_mismatch = True
-        if raw.get("source") != expected_source:
-            _add_unique_reason(reasons, "source_mismatch")
-            identity_mismatch = True
-        if raw.get("head") != meta.get("head"):
-            _add_unique_reason(reasons, "head_mismatch")
-            identity_mismatch = True
-        if raw.get("probe_sha256") != meta.get("probe_sha256"):
-            _add_unique_reason(reasons, "probe_sha_mismatch")
-            identity_mismatch = True
-        if declared_label == "tooling" and raw.get("tooling_test_sha256") != meta.get("tooling_test_sha256"):
-            _add_unique_reason(reasons, "tooling_test_sha_mismatch")
-            identity_mismatch = True
-        raw_delay = raw.get("delay_ms")
-        if not _is_finite_number(raw_delay) or float(raw_delay) != float(spec["delay_ms"]):
-            _add_unique_reason(reasons, "delay_mismatch")
-            identity_mismatch = True
-        if raw.get("sampler") != spec["sampler"]:
-            _add_unique_reason(reasons, "sampler_mismatch")
-            identity_mismatch = True
-        if raw.get("node_refs") != expected_node_refs:
-            _add_unique_reason(reasons, "node_refs_mismatch")
-            identity_mismatch = True
-
-        exit_code = raw.get("exit_code")
-        counts = raw.get("counts")
-        raw_cases = raw.get("cases")
-        load_before = raw.get("load_before")
-        load_after = raw.get("load_after")
-        rec = {
-            "label": declared_label,
-            "declared_label": declared_label,
-            "actual_label": actual_label,
-            "source": raw.get("source"),
-            "head": raw.get("head"),
-            "probe_sha256": raw.get("probe_sha256"),
-            "tooling_test_sha256": raw.get("tooling_test_sha256"),
-            "delay_ms": raw_delay,
-            "sampler": raw.get("sampler"),
-            "exit_code": exit_code,
-            "elapsed_seconds": raw.get("elapsed_seconds"),
-            "waited_for_quiet_seconds": raw.get("waited_for_quiet_seconds", 0.0),
-            "host_cpu_busy_percent": raw.get("host_cpu_busy_percent"),
-            "cpu_pressure_some_percent": raw.get("cpu_pressure_some_percent"),
-            "load_before": [round(x, 2) for x in load_before] if isinstance(load_before, list) else None,
-            "load_after": [round(x, 2) for x in load_after] if isinstance(load_after, list) else None,
-            "counts": counts if isinstance(counts, dict) else None,
-            "test_exit": {
-                "exit_code": exit_code,
-                "status": (
-                    "passed"
-                    if exit_code == 0 and not isinstance(exit_code, bool)
-                    else ("timeout" if exit_code is None else "nonzero")
-                ),
-                "passed": counts.get("passed") if isinstance(counts, dict) else None,
-                "failed": counts.get("failure") if isinstance(counts, dict) else None,
-                "setup_error": counts.get("setup_error") if isinstance(counts, dict) else None,
-                "skipped": counts.get("skipped") if isinstance(counts, dict) else None,
-            },
-            "cases": [
-                {
-                    "classname": c.get("classname"),
-                    "name": c.get("name"),
-                    "outcome": c.get("outcome"),
-                    "properties": _filter_allowlisted_properties(c.get("properties") or {}),
-                }
-                for c in (raw_cases if isinstance(raw_cases, list) else [])
-                if isinstance(c, dict)
-            ],
-            "operations": [],
-            "session": None,
-            "receipt_sha256": None,
-            "sampler_attempts": 0,
-            "sampler_stopped": [],
-            "sampler_errors": [],
-        }
-
-        if exit_code is None:
-            _add_unique_reason(reasons, "process_timeout")
-        elif not _is_strict_int(exit_code):
-            _add_unique_reason(reasons, "invalid_exit_code")
-        elif exit_code not in (0, 1):
-            _add_unique_reason(reasons, f"abnormal_exit_code:{exit_code}")
-
-        recomputed_counts = {"passed": 0, "failure": 0, "setup_error": 0, "skipped": 0}
-        valid_cases: list[dict] = []
-        if not isinstance(counts, dict):
-            _add_unique_reason(reasons, "missing_junit_counts")
-        if not isinstance(raw_cases, list):
-            _add_unique_reason(reasons, "missing_junit_cases")
-        else:
-            for case in raw_cases:
-                if not isinstance(case, dict) or case.get("outcome") not in valid_junit_outcomes:
-                    _add_unique_reason(reasons, "malformed_junit_case")
-                    continue
-                valid_cases.append(case)
-                recomputed_counts[case["outcome"]] += 1
-            if isinstance(counts, dict) and (
-                set(counts.keys()) != set(recomputed_counts.keys())
-                or any(
-                    not _is_strict_int(counts.get(k)) or counts.get(k) != recomputed_counts[k]
-                    for k in recomputed_counts
-                )
-            ):
-                _add_unique_reason(reasons, "junit_counts_mismatch")
-
-        junit_key_to_ref: dict[tuple[str, str], str] = {}
-        junit_outcome_by_ref: dict[str, str] = {}
-        junit_identity_clean = False
-        if expected_nodes is not None and isinstance(raw_cases, list):
-            expected_key_counts: Counter[tuple[str, str]] = Counter()
-            for nodeid in expected_nodes:
-                key = (_expected_junit_classname(nodeid), nodeid.split("::", 1)[-1])
-                expected_key_counts[key] += 1
-                junit_key_to_ref[key] = hashlib.sha256(nodeid.encode()).hexdigest()
-            missing_classname = any(
-                not isinstance(c.get("classname"), str) or not c.get("classname")
-                for c in valid_cases
-            )
-            if missing_classname:
-                _add_unique_reason(reasons, "missing_junit_classname")
-                expected_names = Counter(name for _, name in expected_key_counts)
-                actual_names = Counter(c.get("name") for c in valid_cases)
-                if any(cnt > 1 for cnt in actual_names.values()):
-                    _add_unique_reason(reasons, "junit_duplicate_nodes")
-                if set(expected_names) - set(actual_names):
-                    _add_unique_reason(reasons, "junit_missing_expected_nodes")
-                if set(actual_names) - set(expected_names):
-                    _add_unique_reason(reasons, "junit_unexpected_nodes")
-            else:
-                actual_key_counts = Counter((c["classname"], c.get("name")) for c in valid_cases)
-                if any(cnt > 1 for cnt in actual_key_counts.values()):
-                    _add_unique_reason(reasons, "junit_duplicate_nodes")
-                if set(expected_key_counts) - set(actual_key_counts):
-                    _add_unique_reason(reasons, "junit_missing_expected_nodes")
-                if set(actual_key_counts) - set(expected_key_counts):
-                    _add_unique_reason(reasons, "junit_unexpected_nodes")
-                if actual_key_counts == expected_key_counts:
-                    junit_identity_clean = True
-                    for c in valid_cases:
-                        ref = junit_key_to_ref[(c["classname"], c["name"])]
-                        junit_outcome_by_ref[ref] = c["outcome"]
-        elif declared_label == "tooling" and isinstance(raw_cases, list) and recomputed_counts["setup_error"] == 0:
-            tooling_keys = Counter((c.get("classname"), c.get("name")) for c in valid_cases)
-            if any(cnt > 1 for cnt in tooling_keys.values()):
-                _add_unique_reason(reasons, "junit_duplicate_nodes")
-
-        receipt_path = output_dir / f"{declared_label}.jsonl"
-        receipt_present = receipt_path.exists()
-        rows: list[dict] = []
-        session_rows: list[dict] = []
-        phase_rows: list[dict] = []
-        test_rows: list[dict] = []
-        recomputed_phase_counts: Counter[str] = Counter()
-        call_outcome_by_ref: dict[str, str] = {}
-        empty_operation_nodes: list[str] = []
-
-        if not expects_plugin_receipt:
-            if receipt_present:
-                _add_unique_reason(reasons, "unexpected_probe_receipt")
-        else:
-            if not receipt_present:
-                _add_unique_reason(reasons, "missing_probe_receipt")
-            else:
-                rec["receipt_sha256"] = _file_sha256(receipt_path)
-                parse_failed = False
-                for line in receipt_path.read_text(encoding="utf-8").splitlines():
-                    if not line.strip():
-                        continue
+                exit_code = subprocess.run([*cmd, *nodes], cwd=root, env=_matrix_environment(root, args.dsn),
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    pass_fds=(junit,), timeout=1500).returncode
+            except subprocess.TimeoutExpired:
+                exit_code = None
+            elapsed = max(0.001, time.monotonic() - start)
+            pressure_after = _cpu_pressure()
+            rejected: list[str] = []
+            if receipt.exists():
+                rows = []
+                for line in receipt.read_text(encoding="utf-8").splitlines():
                     try:
-                        parsed = json.loads(line)
-                    except Exception:
-                        parse_failed = True
-                        break
-                    if not isinstance(parsed, dict):
-                        parse_failed = True
-                        break
-                    rows.append(parsed)
-                if parse_failed:
-                    _add_unique_reason(reasons, "malformed_probe_receipt")
-                for row in rows:
-                    row_type = row.get("type")
-                    if row_type == "session":
-                        session_rows.append(row)
-                    elif row_type == "phase":
-                        phase_rows.append(row)
-                    elif row_type == "test":
-                        test_rows.append(row)
-                    else:
-                        _add_unique_reason(reasons, "unknown_receipt_record_type")
-
-                if len(session_rows) == 0:
-                    _add_unique_reason(reasons, "missing_session_record")
-                elif len(session_rows) > 1:
-                    _add_unique_reason(reasons, "duplicate_session_record")
-                else:
-                    rec["session"] = session_rows[0]
-                if rows and rows[-1].get("type") != "session":
-                    _add_unique_reason(reasons, "session_not_last_record")
-
-                # Validate phase records and cross-check against session.phase_counts and JUnit.
-                valid_phase_rows: list[dict] = []
-                for prow in phase_rows:
-                    p_ref = prow.get("node_ref")
-                    p_phase = prow.get("phase")
-                    p_outcome = prow.get("outcome")
-                    if (
-                        not isinstance(p_ref, str)
-                        or not p_ref
-                        or p_phase not in valid_phases
-                        or p_outcome not in valid_phase_outcomes
-                    ):
-                        _add_unique_reason(reasons, "malformed_phase_record")
-                        continue
-                    valid_phase_rows.append(prow)
-                    recomputed_phase_counts[f"{p_phase}:{p_outcome}"] += 1
-
-                if rec["session"] is not None:
-                    session_phase_counts = rec["session"].get("phase_counts")
-                    if (
-                        not isinstance(session_phase_counts, dict)
-                        or dict(recomputed_phase_counts) != session_phase_counts
-                    ):
-                        _add_unique_reason(reasons, "phase_counts_mismatch")
-
-                phase_node_refs = {r["node_ref"] for r in valid_phase_rows}
-                if phase_node_refs - set(expected_node_refs):
-                    _add_unique_reason(reasons, "unexpected_phase_nodes")
-                if set(expected_node_refs) - phase_node_refs:
-                    _add_unique_reason(reasons, "missing_phase_nodes")
-                phase_pair_counts = Counter((r["node_ref"], r["phase"]) for r in valid_phase_rows)
-                if any(cnt > 1 for cnt in phase_pair_counts.values()):
-                    _add_unique_reason(reasons, "duplicate_node_phase")
-
-                phases_by_ref: dict[str, dict[str, str]] = {}
-                for r in valid_phase_rows:
-                    phases_by_ref.setdefault(r["node_ref"], {})[r["phase"]] = r["outcome"]
-                for ref in expected_node_refs:
-                    p_map = phases_by_ref.get(ref, {})
-                    if "setup" not in p_map or "teardown" not in p_map:
-                        _add_unique_reason(reasons, "missing_node_phase")
-                    elif p_map["setup"] == "passed" and "call" not in p_map:
-                        _add_unique_reason(reasons, "missing_node_phase")
-                    if "call" in p_map:
-                        call_outcome_by_ref[ref] = p_map["call"]
-
-                if isinstance(counts, dict):
-                    if (
-                        recomputed_phase_counts.get("call:passed", 0) != counts.get("passed", 0)
-                        or recomputed_phase_counts.get("call:failed", 0) != counts.get("failure", 0)
-                        or (
-                            recomputed_phase_counts.get("setup:failed", 0)
-                            + recomputed_phase_counts.get("teardown:failed", 0)
-                        )
-                        != counts.get("setup_error", 0)
-                        or (
-                            recomputed_phase_counts.get("setup:skipped", 0)
-                            + recomputed_phase_counts.get("call:skipped", 0)
-                        )
-                        != counts.get("skipped", 0)
-                    ):
-                        _add_unique_reason(reasons, "junit_phase_counts_mismatch")
-
-                if junit_identity_clean:
-                    phase_to_junit = {"passed": "passed", "failed": "failure", "skipped": "skipped"}
-                    for ref, p_call_outcome in call_outcome_by_ref.items():
-                        if junit_outcome_by_ref.get(ref) != phase_to_junit[p_call_outcome]:
-                            _add_unique_reason(reasons, "junit_phase_outcome_mismatch")
-
-                # Validate every test record (node_ref uniqueness, settings, sampler, operations).
-                test_ref_counts: Counter[str] = Counter()
-                for r in test_rows:
-                    t_ref = r.get("node_ref")
-                    if not isinstance(t_ref, str) or not t_ref:
-                        _add_unique_reason(reasons, "malformed_test_record")
-                        continue
-                    test_ref_counts[t_ref] += 1
-
-                    settings = r.get("settings")
-                    if not isinstance(settings, dict):
-                        _add_unique_reason(reasons, "missing_receipt_settings")
-                    else:
-                        s_delay = settings.get("delay_ms")
-                        if not _is_finite_number(s_delay) or float(s_delay) != float(spec["delay_ms"]):
-                            _add_unique_reason(reasons, "receipt_delay_mismatch")
-                        if settings.get("sampler") != spec["sampler"]:
-                            _add_unique_reason(reasons, "receipt_sampler_mismatch")
-                        s_sample = settings.get("sample_ms")
-                        if not _is_finite_number(s_sample) or not (1 <= float(s_sample) <= 1000):
-                            _add_unique_reason(reasons, "receipt_sample_ms_invalid")
-
-                    sampler_obj = r.get("sampler")
-                    if not isinstance(sampler_obj, dict):
-                        _add_unique_reason(reasons, "missing_sampler_record")
-                        rec["sampler_stopped"].append(False)
-                        sampler_stop_failures += 1
-                    else:
-                        if sampler_obj.get("mode") != spec["sampler"]:
-                            _add_unique_reason(reasons, "receipt_sampler_mode_mismatch")
-                        attempts = sampler_obj.get("attempts")
-                        errors = sampler_obj.get("errors")
-                        stopped = sampler_obj.get("stopped")
-                        if not _is_strict_int(attempts) or attempts < 0 or not isinstance(errors, list):
-                            _add_unique_reason(reasons, "malformed_sampler_record")
-                        else:
-                            rec["sampler_attempts"] += attempts
-                            rec["sampler_errors"].extend(errors)
-                            if spec["sampler"] == "off" and (attempts != 0 or errors):
-                                _add_unique_reason(reasons, "sampler_off_activity")
-                        stopped_ok = stopped is True
-                        rec["sampler_stopped"].append(stopped_ok)
-                        if not stopped_ok:
-                            sampler_stop_failures += 1
-                            _add_unique_reason(reasons, "sampler_stop_failure")
-
-                    raw_ops = r.get("operations")
-                    if not isinstance(raw_ops, list):
-                        _add_unique_reason(reasons, "malformed_operation_record")
-                        continue
-                    seen_op_ids: set[int] = set()
-                    valid_ops: list[dict] = []
-                    for op in raw_ops:
-                        if not isinstance(op, dict):
-                            _add_unique_reason(reasons, "malformed_operation_record")
-                            continue
-                        op_id = op.get("id")
-                        op_parent = op.get("parent")
-                        op_phase = op.get("phase")
-                        op_kind = op.get("kind")
-                        if (
-                            not _is_strict_int(op_id)
-                            or op_id <= 0
-                            or op_id in seen_op_ids
-                            or (op_parent is not None and op_parent not in seen_op_ids)
-                            or op_phase not in valid_phases
-                            or op_kind not in valid_op_kinds
-                        ):
-                            _add_unique_reason(reasons, "malformed_operation_record")
-                            continue
-                        seen_op_ids.add(op_id)
-                        valid_ops.append(op)
-
-                    nodeid = expected_node_refs.get(t_ref)
-                    node = (nodeid or t_ref).split("::")[-1]
-                    call_ops = [op for op in valid_ops if op["phase"] == "call"]
-                    if (
-                        nodeid is not None
-                        and nodeid not in zero_operation_nodes
-                        and call_outcome_by_ref.get(t_ref) in {"passed", "failed"}
-                    ):
-                        if not call_ops:
-                            _add_unique_reason(reasons, f"empty_call_operations:{node}")
-                            empty_operation_nodes.append(nodeid)
-                        else:
-                            required_kinds = NODE_REQUIRED_CALL_KINDS.get(nodeid, frozenset())
-                            observed_kinds = {op["kind"] for op in call_ops}
-                            if required_kinds and not required_kinds.issubset(observed_kinds):
-                                _add_unique_reason(reasons, f"missing_expected_operation_kind:{node}")
-
-                    for op in call_ops:
-                        waits: dict[str, int] = {}
-                        for q in op["queries"]:
-                            st = q["wait"]["status"]
-                            waits[st] = waits.get(st, 0) + 1
-                        budgets = []
-                        for b in op.get("budgets") or []:
-                            ext = b["monotonic_deadline_ms"] - b["initial_monotonic_deadline_ms"]
-                            bounds = [
-                                b["initial_monotonic_deadline_ms"] - b["init_end_ms"],
-                                b["initial_monotonic_deadline_ms"] - b["init_start_ms"],
-                            ]
-                            if abs(ext) > 0.001 or bounds[1] < 749.999 or bounds[0] > 750.001:
-                                budget_violations += 1
-                            budgets.append({
-                                "class": b["class"],
-                                "init_start_ms": round(b["init_start_ms"], 3),
-                                "init_end_ms": round(b["init_end_ms"], 3),
-                                "initial_monotonic_deadline_ms": round(b["initial_monotonic_deadline_ms"], 3),
-                                "monotonic_deadline_ms": round(b["monotonic_deadline_ms"], 3),
-                                "sql_deadline_shortened_ms": (
-                                    round(b["sql_deadline_shortened_ms"], 3)
-                                    if b["sql_deadline_shortened_ms"] is not None
-                                    else None
-                                ),
-                                "root_ms_bounds": [round(bounds[0], 3), round(bounds[1], 3)],
-                                "extended_ms": round(ext, 3),
-                            })
-                        if (
-                            op.get("budgets")
-                            and op.get("end_ms") is not None
-                            and op.get("root_remaining_end_ms") is not None
-                        ):
-                            md = op["budgets"][0]["monotonic_deadline_ms"]
-                            if abs((op["end_ms"] + op["root_remaining_end_ms"]) - md) > 0.01:
-                                boundary_violations += 1
-                        stages = []
-                        for t in op["stages"]:
-                            if (
-                                op.get("budgets")
-                                and t.get("end_ms") is not None
-                                and t.get("root_remaining_end_ms") is not None
-                            ):
-                                md = op["budgets"][0]["monotonic_deadline_ms"]
-                                if abs((t["end_ms"] + t["root_remaining_end_ms"]) - md) > 0.01:
-                                    boundary_violations += 1
-                            stages.append({
-                                "id": t["id"],
-                                "parent": t["parent"],
-                                "name": t["name"],
-                                "sql_count": t["sql_count"],
-                                "incomplete_sql_count": t["incomplete_sql_count"],
-                                "deadline_sql_count": t["deadline_sql_count"],
-                                "injected_ms": round(t["injected_ms"], 2),
-                                "execute_ms": round(t["execute_ms"], 2),
-                                "observer_ms": round(t["observer_ms"], 2),
-                                "total_ms": (
-                                    round(t["end_ms"] - t["start_ms"], 2) if t["end_ms"] is not None else None
-                                ),
-                                "root_remaining_end_ms": (
-                                    round(t["root_remaining_end_ms"], 2)
-                                    if t.get("root_remaining_end_ms") is not None
-                                    else None
-                                ),
-                                "error": t["error"],
-                            })
-                        longest = max(
-                            (
-                                {
-                                    "execute_ms": round(q["execute_ms"], 2),
-                                    "wait": q["wait"]["status"],
-                                    "lock_wait_ms": None,
-                                    "error": q["error"],
-                                }
-                                for q in op["queries"]
-                                if q["execute_ms"] is not None
-                            ),
-                            key=lambda x: x["execute_ms"],
-                            default=None,
-                        )
-                        rec["operations"].append({
-                            "node_ref": t_ref,
-                            "node": node,
-                            "operation_id": op["id"],
-                            "kind": op["kind"],
-                            "sql_count": op["sql_count"],
-                            "incomplete_sql_count": op["incomplete_sql_count"],
-                            "deadline_sql_count": op["deadline_sql_count"],
-                            "injected_ms": round(op["injected_ms"], 2),
-                            "execute_ms": round(op["execute_ms"], 2),
-                            "observer_ms": round(op["observer_ms"], 2),
-                            "total_ms": (
-                                round(op["end_ms"] - op["start_ms"], 2) if op["end_ms"] is not None else None
-                            ),
-                            "root_remaining_end_ms": (
-                                round(op["root_remaining_end_ms"], 2)
-                                if op.get("root_remaining_end_ms") is not None
-                                else None
-                            ),
-                            "parser_enqueue_attempted": op["parser_enqueue_attempted"],
-                            "parser_enqueue_completed": op["parser_enqueue_completed"],
-                            "error": op["error"],
-                            "wait_counts": waits,
-                            "query_errors": [q["error"] for q in op["queries"] if q["error"]],
-                            "longest_execute": longest,
-                            "budgets": budgets,
-                            "stages": stages,
-                        })
-
-                if any(cnt > 1 for cnt in test_ref_counts.values()):
-                    _add_unique_reason(reasons, "duplicate_test_nodes")
-                if set(test_ref_counts) - set(expected_node_refs):
-                    _add_unique_reason(reasons, "unexpected_test_nodes")
-                if set(expected_node_refs) - set(test_ref_counts):
-                    _add_unique_reason(reasons, "missing_test_nodes")
-
-        session_exit_matches_process = (
-            rec["session"] is not None
-            and _is_strict_int(rec["session"].get("exitstatus"))
-            and rec["session"].get("exitstatus") == exit_code
-        )
-        if expects_plugin_receipt and rec["session"] is not None and not session_exit_matches_process:
-            _add_unique_reason(reasons, "session_exit_mismatch")
-
-        if expects_plugin_receipt and rec["session"] is not None:
-            effective_calls = (
-                int(recomputed_phase_counts.get("call:passed", 0))
-                + int(recomputed_phase_counts.get("call:failed", 0))
-            )
-            setup_errors = int(recomputed_phase_counts.get("setup:failed", 0))
-            teardown_errors = int(recomputed_phase_counts.get("teardown:failed", 0))
-            skipped = max(
-                int(recomputed_phase_counts.get("setup:skipped", 0))
-                + int(recomputed_phase_counts.get("call:skipped", 0)),
-                int((counts or {}).get("skipped", 0)) if isinstance(counts, dict) else 0,
-            )
-        elif isinstance(counts, dict):
-            effective_calls = int(counts.get("passed", 0) or 0) + int(counts.get("failure", 0) or 0)
-            setup_errors = int(counts.get("setup_error", 0) or 0)
-            teardown_errors = 0
-            skipped = int(counts.get("skipped", 0) or 0)
-        else:
-            effective_calls = 0
-            setup_errors = 0
-            teardown_errors = 0
-            skipped = 0
-
-        if isinstance(counts, dict) and exit_code in (0, 1):
-            has_failure = (
-                (counts.get("failure", 0) or 0) > 0
-                or (counts.get("setup_error", 0) or 0) > 0
-                or teardown_errors > 0
-            )
-            if exit_code == 0 and has_failure:
-                _add_unique_reason(reasons, "exit_code_junit_mismatch")
-            elif exit_code == 1 and not has_failure:
-                _add_unique_reason(reasons, "nonzero_exit_without_test_failure")
-
-        if expects_plugin_receipt and not rec["sampler_stopped"] and effective_calls > 0:
-            _add_unique_reason(reasons, "sampler_stop_failure")
-
-        if teardown_errors > 0:
-            _add_unique_reason(reasons, f"teardown_errors:{teardown_errors}")
-
-        if expected_calls is not None:
-            if effective_calls == 0 and setup_errors > 0:
-                _add_unique_reason(reasons, "all_setup_errors")
-            elif effective_calls < expected_calls:
-                _add_unique_reason(reasons, f"partial_calls:{effective_calls}/{expected_calls}")
-            elif effective_calls > expected_calls:
-                _add_unique_reason(reasons, f"excess_calls:{effective_calls}/{expected_calls}")
-            if setup_errors > 0 and "all_setup_errors" not in reasons:
-                _add_unique_reason(reasons, f"setup_errors:{setup_errors}")
-            if skipped > 0:
-                _add_unique_reason(reasons, f"skipped_cases:{skipped}")
-        else:
-            if effective_calls == 0 and setup_errors > 0:
-                _add_unique_reason(reasons, "all_setup_errors")
-            elif effective_calls == 0:
-                _add_unique_reason(reasons, "no_effective_calls")
-            if setup_errors > 0 and "all_setup_errors" not in reasons:
-                _add_unique_reason(reasons, f"setup_errors:{setup_errors}")
-            if skipped > 0:
-                _add_unique_reason(reasons, f"skipped_cases:{skipped}")
-
-        if identity_mismatch:
-            identity_mismatch_labels.append(declared_label)
-
-        rec["sampling"] = {
-            "expected_calls": expected_calls,
-            "effective_calls": effective_calls,
-            "setup_errors": setup_errors,
-            "teardown_errors": teardown_errors,
-            "skipped": skipped,
-            "receipt_expected": expects_plugin_receipt,
-            "receipt_present": receipt_present,
-            "session_exit_matches_process": session_exit_matches_process if expects_plugin_receipt else None,
-            "call_operations": len(rec["operations"]),
-            "empty_operation_nodes": empty_operation_nodes,
-            "complete": len(reasons) == 0,
-            "reasons": reasons,
-        }
-        runs.append(rec)
-
-    duplicate_labels = sorted(label for label, count in actual_label_counts.items() if count > 1)
-    if duplicate_labels:
-        dup_set = set(duplicate_labels)
-        for rec in runs:
-            actual_label = rec["actual_label"]
-            if actual_label in dup_set:
-                _add_unique_reason(rec["sampling"]["reasons"], f"duplicate_actual_label:{actual_label}")
-                rec["sampling"]["complete"] = False
-                if rec["declared_label"] not in identity_mismatch_labels:
-                    identity_mismatch_labels.append(rec["declared_label"])
-
-    executed_labels = [r["declared_label"] for r in runs]
-    unselected_matrix_labels = [label for label in SUMMARY_ORDER if label not in selected_labels]
-    incomplete_labels = [r["declared_label"] for r in runs if not r["sampling"]["complete"]]
-    all_setup_error_labels = [
-        r["declared_label"] for r in runs if "all_setup_errors" in r["sampling"]["reasons"]
-    ]
-    partial_call_labels = [
-        r["declared_label"]
-        for r in runs
-        if any(reason.startswith("partial_calls:") for reason in r["sampling"]["reasons"])
-    ]
-    by_label = {r["declared_label"]: r["test_exit"]["exit_code"] for r in runs}
-    test_exit_summary = {
-        "all_zero": bool(runs) and all(r["test_exit"]["exit_code"] == 0 for r in runs),
-        "nonzero_labels": [r["declared_label"] for r in runs if r["test_exit"]["exit_code"] != 0],
-        "by_label": by_label,
+                        rows.append(_project_receipt_row(json.loads(line), rejected))
+                    except ValueError:
+                        rejected.append("<malformed>")
+                with (out / f"{label}.jsonl").open("x", encoding="utf-8") as stream:
+                    stream.writelines(json.dumps(row, allow_nan=False) + "\n" for row in rows if row is not None)
+        with os.fdopen(os.dup(junit), "rb") as stream:
+            stream.seek(0)
+            parsed = _parse_junit(stream.read())
+    finally:
+        os.close(junit)
+    cases, counts, databases = parsed if parsed is not None else (None, None, {})
+    sensitive.update({f"{label}_{key}": value for key, value in databases.items()})
+    rec = {
+        "label": label,
+        "head": prepared["head"],
+        "source": source.sha,
+        "source_tree": source.tree,
+        "source_verified_before": verified_before,
+        "source_verified_after": source_matches(),
+        "probe_sha256": _file_sha256(root / PROBE_PATH),
+        "tooling_test_sha256": _file_sha256(root / TOOLING_TARGET_NODE) if spec["variant"] == "submission" else None,
+        "rollback_harness_sha256": _file_sha256(harness) if rollback else None,
+        "niceness": os.nice(0),
+        "delay_ms": spec["delay_ms"],
+        "sample_ms": MATRIX_SAMPLE_MS if plugin else None,
+        "sampler": spec["sampler"],
+        "exit_code": exit_code,
+        "elapsed_seconds": round(elapsed, 3),
+        "waited_for_quiet_seconds": waited,
+        "host_cpu_busy_percent": _cpu_busy_percent(cpu, _read_cpu_ticks()),
+        "cpu_pressure_some_percent": (round((pressure_after["total"] - pressure["total"]) / 1e4 / elapsed, 1)
+            if pressure and pressure_after else None),
+        "load_before": [round(x, 2) for x in load],
+        "load_after": [round(x, 2) for x in os.getloadavg()],
+        "node_refs": _expected_node_refs_for_spec(spec),
+        "counts": counts,
+        "cases": cases,
+        "receipt_rejected_fields": sorted(set(rejected)),
     }
-    audit = {
-        "budget_violations": budget_violations,
-        "boundary_violations": boundary_violations,
-        "sampler_stop_failures": sampler_stop_failures,
-        "meta_errors": meta_errors,
-        "forbidden_hits": [],
-    }
-    audit_clean = (
-        budget_violations == 0
-        and boundary_violations == 0
-        and sampler_stop_failures == 0
-        and not meta_errors
-    )
-    selected_scope_complete = (
-        not missing_labels
-        and not incomplete_labels
-        and not duplicate_labels
-        and not identity_mismatch_labels
-        and len(runs) == len(selected_labels)
-        and len(by_label) == len(runs)
-        and audit_clean
-    )
-    full_matrix_complete = (
-        run_scope == "full"
-        and len(selected_labels) == len(SUMMARY_ORDER)
-        and len(runs) == len(SUMMARY_ORDER)
-        and len({r["actual_label"] for r in runs if isinstance(r["actual_label"], str)}) == len(SUMMARY_ORDER)
-        and selected_scope_complete
-    )
+    _write_json(out / f"{label}-exit.json", rec, EXIT_SCHEMA)
+    print(f"{label}: exit={exit_code} pressure={rec['cpu_pressure_some_percent']}% waited={waited}s "
+        f"counts={counts} elapsed={elapsed:.1f}s load={load[0]:.1f} hostcpu={rec['host_cpu_busy_percent']}%", flush=True)
+    return rec
 
-    summary = {
-        **(meta if isinstance(meta, dict) else {}),
-        "run_scope": run_scope,
-        "selected_labels": selected_labels,
-        "executed_labels": executed_labels,
-        "missing_labels": missing_labels,
-        "unselected_matrix_labels": unselected_matrix_labels,
-        "test_exit_summary": test_exit_summary,
-        "sampling_completeness": {
-            "run_scope": run_scope,
-            "full_matrix_complete": full_matrix_complete,
-            "selected_scope_complete": selected_scope_complete,
-            "missing_labels": missing_labels,
-            "incomplete_labels": incomplete_labels,
-            "duplicate_labels": duplicate_labels,
-            "identity_mismatch_labels": identity_mismatch_labels,
-            "all_setup_error_labels": all_setup_error_labels,
-            "partial_call_labels": partial_call_labels,
-            "audit_clean": audit_clean,
-        },
-        "audit": audit,
-        "runs": runs,
-    }
-    dest = output_dir / "deidentified-summary.json"
-    if dest.exists():
-        raise SystemExit(f"Refusing to overwrite existing summary: {dest}")
-    with dest.open("x", encoding="utf-8") as fh:
-        fh.write(json.dumps(summary, indent=2))
-    forbidden_hits = _scan_forbidden_tokens(output_dir)
-    if forbidden_hits:
-        summary["audit"]["forbidden_hits"] = forbidden_hits
-        summary["sampling_completeness"]["audit_clean"] = False
-        summary["sampling_completeness"]["selected_scope_complete"] = False
-        summary["sampling_completeness"]["full_matrix_complete"] = False
-        dest.write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    return summary
+
+def _print_conclusion(out: Path, summary: dict) -> None:
+    print("run_scope:", summary["run_scope"], flush=True)
+    print("summary_sha256:", _file_sha256(out / SUMMARY_NAME), flush=True)
+    for key in ("test_exit_summary", "sampling_completeness", "controls", "audit"):
+        print(f"{key}:", json.dumps(summary[key]), flush=True)
 
 
 def run_matrix_cli(argv: list[str] | None = None) -> int:
@@ -2566,9 +2838,10 @@ def run_matrix_cli(argv: list[str] | None = None) -> int:
         description="Run the serial PG16 native parser admission timing matrix into a brand-new directory."
     )
     parser.add_argument("--output-dir", required=True, help="Brand-new directory (must not exist)")
-    parser.add_argument("--dsn", help="Isolated PG16 DSN (required unless --summarize-only)")
+    parser.add_argument("--dsn", default=os.environ.get("INTAKE_TEST_DATABASE_URL"),
+        help="Isolated PG16 DSN (default: INTAKE_TEST_DATABASE_URL, which keeps it out of process arguments)")
     parser.add_argument("--repo", default=str(ROOT), help="Worktree root at exact submission HEAD")
-    parser.add_argument("--archive-root", help="Directory for baseline/candidate archives and rollback harness")
+    parser.add_argument("--archive-root", help="Brand-new directory for the extracted commits (must not exist)")
     parser.add_argument("--python", default=sys.executable, help="Python interpreter (default: sys.executable)")
     parser.add_argument("--max-cpu-psi", type=float, default=None, help="Optional CPU pressure avg10 quiet gate")
     parser.add_argument("--wait-quiet-seconds", type=float, default=1800.0, help="Max wait for quiet CPU gate")
@@ -2577,214 +2850,74 @@ def run_matrix_cli(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     run_scope, selected_labels = _resolve_selected_labels(args.labels)
-    out = Path(args.output_dir)
+    # Every group runs in its own cwd, so resolve all paths against the caller's cwd first.
+    out = Path(args.output_dir).resolve()
     if args.summarize_only:
         summary = summarize_matrix_run(out, expected_labels=args.labels or None)
-        print("run_scope:", summary["run_scope"], flush=True)
-        print("summary_sha256:", _file_sha256(out / "deidentified-summary.json"), flush=True)
-        print("test_exit_summary:", json.dumps(summary["test_exit_summary"]), flush=True)
-        print("sampling_completeness:", json.dumps(summary["sampling_completeness"]), flush=True)
-        print("audit:", json.dumps(summary["audit"]), flush=True)
+        _print_conclusion(out, summary)
         return 0 if summary["sampling_completeness"]["selected_scope_complete"] else 1
 
     if out.exists():
         raise SystemExit(f"Refusing to reuse existing output directory: {out}")
     if not args.dsn:
-        raise SystemExit("--dsn is required unless --summarize-only is set")
+        raise SystemExit("--dsn or INTAKE_TEST_DATABASE_URL is required unless --summarize-only is set")
     if not args.archive_root:
         raise SystemExit("--archive-root is required unless --summarize-only is set")
+    repo, archive_root = Path(args.repo).resolve(), Path(args.archive_root).resolve()
+    if out.is_relative_to(archive_root) or archive_root.is_relative_to(out):
+        raise SystemExit("--output-dir and --archive-root must not contain each other")
+    if os.sep in args.python:
+        args.python = os.path.abspath(args.python)  # keep a virtualenv's symlink
 
-    out.mkdir(parents=True, exist_ok=False)
-    repo = Path(args.repo).resolve()
-    archive_root = Path(args.archive_root).resolve()
-    py = args.python
-
-    head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
-    tooling_test_sha = _file_sha256(repo / "tests/tooling/test_native_intake_parser_timing.py")
     prepared = prepare_matrix_archives(repo, archive_root)
-    expected_probe_sha = prepared["probe_sha256"]
-
-    ver_out = subprocess.check_output(
-        [
-            py,
-            "-c",
-            (
-                "import psycopg, sys; "
-                "c = psycopg.connect(sys.argv[1], connect_timeout=5); "
-                "print(c.execute('SHOW server_version_num').fetchone()[0]); "
-                "c.close()"
-            ),
-            args.dsn,
-        ],
-        text=True,
-    ).strip()
-    pg_version_num = int(ver_out)
-    if not (160000 <= pg_version_num < 170000):
-        raise SystemExit(f"Expected isolated PostgreSQL 16, got server_version_num={pg_version_num}")
-
+    sources = prepared["sources"]
+    out.mkdir(parents=True)
+    server = _postgresql_preflight(args.python, sources["submission"].root, args.dsn)
+    version = server.get("server_version_num")
+    if version is None or not 160000 <= version < 170000:
+        failure = {"stage": "postgresql_connect" if version is None else "postgresql_version",
+            "error_class": server.get("error_class"), "sqlstate": server.get("sqlstate"), "server_version_num": version}
+        _write_json(out / "preflight-failure.json", failure, PREFLIGHT_SCHEMA)
+        print(f"PREFLIGHT_FAILED: {json.dumps(failure)}\nMATRIX_INCOMPLETE", flush=True)
+        return 1
+    for source in sources.values():
+        _verify_import_origins(args.python, source, args.dsn)
     meta = {
-        "head": head,
-        "baseline_sha": BASELINE_SHA,
-        "candidate_sha": CANDIDATE_SHA,
-        "probe_sha256": expected_probe_sha,
-        "tooling_test_sha256": tooling_test_sha,
-        "rollback_harness_sha256": prepared["rollback_harness_sha256"],
-        "pg_server_version_num": pg_version_num,
+        "head": prepared["head"],
+        "baseline_sha": sources["baseline"].sha,
+        "candidate_sha": sources["candidate"].sha,
+        **{f"tree_{variant}": source.tree for variant, source in sources.items()},
+        **{key: prepared[key] for key in ("probe_sha256", "tooling_test_sha256", "rollback_harness_sha256")},
+        "sample_ms": MATRIX_SAMPLE_MS,
+        "pg_server_version_num": version,
         "run_scope": run_scope,
         "selected_labels": selected_labels,
     }
-    with (out / "run-meta.json").open("x", encoding="utf-8") as fh:
-        fh.write(json.dumps(meta, indent=2))
+    _write_json(out / "run-meta.json", meta, META_SCHEMA)
     print(f"Verified meta: {json.dumps(meta)}", flush=True)
 
-    variants = {"baseline": BASELINE_SHA, "candidate": CANDIDATE_SHA}
-
-    def execute_group(spec):
-        label = spec["label"]
-        variant = spec["variant"]
-        delay = spec["delay_ms"]
-        plugin = spec["expects_plugin_receipt"]
-        sampler = spec["sampler"]
-        if label == "baseline-4ms-rollback":
-            nodes = [
-                f"{archive_root / 'test_baseline_4ms_rollback.py'}::"
-                "test_baseline_key_after_enqueue_deadline_expiry_persisted_unchanged"
-            ]
-            extra_args = [
-                "-c",
-                str(archive_root / "baseline/pyproject.toml"),
-                f"--rootdir={archive_root}",
-            ]
-        elif spec["expected_nodes"] is not None:
-            nodes = list(spec["expected_nodes"])
-            extra_args = []
-        else:
-            nodes = [TOOLING_TARGET_NODE]
-            extra_args = []
-        cwd = archive_root / variant if variant else repo
-        xml = out / f"{label}.xml"
-        jsonl = out / f"{label}.jsonl"
-        log_path = out / f"{label}.log"
-        exit_json = out / f"{label}-exit.json"
-        for artifact in (xml, jsonl, log_path, exit_json):
-            if artifact.exists():
-                raise RuntimeError(f"Refusing to overwrite existing output artifact: {artifact}")
-        waited = wait_for_quiet_cpu(args.max_cpu_psi, args.wait_quiet_seconds)
-        cmd = [py, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-o", "junit_family=legacy", f"--junitxml={xml}"]
-        if extra_args:
-            cmd.extend(extra_args)
-        if plugin:
-            cmd += [
-                "-p",
-                "tests.support.native_intake_parser_timing",
-                f"--parser-timing-output={jsonl}",
-                f"--parser-timing-delay-ms={delay}",
-                f"--parser-timing-sampler={sampler}",
-            ]
-        cmd += nodes
-        env = {
-            **os.environ,
-            "INTAKE_TEST_DATABASE_URL": args.dsn,
-            "PYTHONPATH": str(cwd),
-            "PYTHONDONTWRITEBYTECODE": "1",
-        }
-        cpu0, psi0 = _read_cpu_ticks(), _cpu_pressure_total()
-        load, start = os.getloadavg(), time.monotonic()
-        with log_path.open("x", encoding="utf-8") as log:
-            try:
-                rc = subprocess.run(cmd, cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=1500).returncode
-            except subprocess.TimeoutExpired:
-                rc = None
-        elapsed = max(0.001, time.monotonic() - start)
-        psi1 = _cpu_pressure_total()
-        psi_pct = round((psi1 - psi0) / 1e4 / elapsed, 1) if psi0 is not None and psi1 is not None else None
-        rec = {
-            "label": label,
-            "head": head,
-            "probe_sha256": _probe_sha256(cwd),
-            "tooling_test_sha256": tooling_test_sha if variant is None else None,
-            "niceness": os.nice(0),
-            "source": variants.get(variant, head),
-            "delay_ms": delay,
-            "sampler": sampler if plugin else "not_loaded",
-            "command": cmd,
-            "exit_code": rc,
-            "elapsed_seconds": round(elapsed, 3),
-            "waited_for_quiet_seconds": waited,
-            "host_cpu_busy_percent": _cpu_busy_percent(cpu0, _read_cpu_ticks()),
-            "cpu_pressure_some_percent": psi_pct,
-            "load_before": load,
-            "load_after": os.getloadavg(),
-            "node_refs": _expected_node_refs_for_spec(spec),
-        }
-        if xml.exists():
-            tree = ET.parse(xml)
-            cases = []
-            for c in tree.iter("testcase"):
-                outcome = next(
-                    (
-                        o
-                        for t, o in (("error", "setup_error"), ("failure", "failure"), ("skipped", "skipped"))
-                        if c.find(t) is not None
-                    ),
-                    "passed",
-                )
-                props = {p.attrib["name"]: p.attrib.get("value") for p in c.findall("./properties/property")}
-                cases.append({
-                    "classname": c.attrib.get("classname"),
-                    "name": c.attrib["name"],
-                    "outcome": outcome,
-                    "properties": props,
-                })
-            rec["cases"] = cases
-            rec["counts"] = {
-                k: sum(c["outcome"] == k for c in cases)
-                for k in ("passed", "failure", "setup_error", "skipped")
-            }
-        with exit_json.open("x", encoding="utf-8") as fh:
-            fh.write(json.dumps(rec, indent=2))
-        print(
-            f"{label}: exit={rc} pressure={psi_pct}% waited={waited}s "
-            f"counts={rec.get('counts')} elapsed={elapsed:.1f}s load={load[0]:.1f} "
-            f"hostcpu={rec['host_cpu_busy_percent']}%",
-            flush=True,
-        )
-
-    selected_set = set(selected_labels)
+    sensitive = {"dsn": args.dsn, "output_path": str(out), "archive_path": str(archive_root), "repo_path": str(repo),
+        "host_name": os.uname().nodename}
     aborted_for_pressure = False
-    for spec in MATRIX_GROUP_SPECS:
-        label = spec["label"]
-        if label not in selected_set:
-            continue
+    for label in selected_labels:
         try:
-            execute_group(spec)
+            _run_matrix_group(MATRIX_GROUP_BY_LABEL[label], prepared, out, args, sensitive)
         except TimeoutError as exc:
-            psi_path = Path("/proc/pressure/cpu")
-            psi_line = psi_path.read_text(encoding="utf-8").splitlines()[0] if psi_path.is_file() else None
-            abort_receipt = {
+            _write_json(out / "host-pressure-abort.json", {
                 "label": label,
                 "max_cpu_psi": args.max_cpu_psi,
                 "wait_quiet_seconds": args.wait_quiet_seconds,
-                "cpu_pressure_line": psi_line,
+                "cpu_pressure": _cpu_pressure(),
                 "loadavg": [round(x, 2) for x in os.getloadavg()],
                 "error_class": type(exc).__name__,
-            }
-            with (out / "host-pressure-abort.json").open("x", encoding="utf-8") as fh:
-                fh.write(json.dumps(abort_receipt, indent=2))
+            }, ABORT_SCHEMA)
             aborted_for_pressure = True
-            print(
-                f"HOST_PRESSURE_ABORT: label={label} max_cpu_psi={args.max_cpu_psi} "
-                f"error_class={type(exc).__name__}",
-                flush=True,
-            )
+            print(f"HOST_PRESSURE_ABORT: label={label} max_cpu_psi={args.max_cpu_psi} "
+                f"error_class={type(exc).__name__}", flush=True)
             break
 
-    summary = summarize_matrix_run(out)
-    print("run_scope:", summary["run_scope"], flush=True)
-    print("summary_sha256:", _file_sha256(out / "deidentified-summary.json"), flush=True)
-    print("test_exit_summary:", json.dumps(summary["test_exit_summary"]), flush=True)
-    print("sampling_completeness:", json.dumps(summary["sampling_completeness"]), flush=True)
-    print("audit:", json.dumps(summary["audit"]), flush=True)
+    summary = summarize_matrix_run(out, sensitive=sensitive)
+    _print_conclusion(out, summary)
     completeness = summary["sampling_completeness"]
     if not aborted_for_pressure and completeness["full_matrix_complete"]:
         print("MATRIX_FULL_COMPLETE", flush=True)
@@ -2806,6 +2939,7 @@ def test_matrix_runner_has_no_hardcoded_host_paths_and_valid_rollback_harness():
     for source in (
         BASELINE_4MS_ROLLBACK_HARNESS,
         inspect.getsource(prepare_matrix_archives),
+        inspect.getsource(_run_matrix_group),
         inspect.getsource(run_matrix_cli),
     ):
         for marker in forbidden_host_markers:
@@ -2838,9 +2972,11 @@ def _write_synthetic_meta(
         "head": "deadbeef",
         "baseline_sha": BASELINE_SHA,
         "candidate_sha": CANDIDATE_SHA,
+        **SYNTHETIC_TREES,
         "probe_sha256": "a" * 64,
         "tooling_test_sha256": "b" * 64,
         "rollback_harness_sha256": "c" * 64,
+        "sample_ms": MATRIX_SAMPLE_MS,
         "pg_server_version_num": 160009,
     }
     if run_scope is not None:
@@ -2851,28 +2987,63 @@ def _write_synthetic_meta(
     return meta
 
 
-def _make_synthetic_operation(op_id: int, kind: str, phase: str = "call", parent: int | None = None) -> dict:
+SYNTHETIC_TREES = {"tree_submission": "1" * 40, "tree_baseline": "2" * 40, "tree_candidate": "3" * 40}
+
+
+def _make_synthetic_operation(op_id: int, kind: str, phase: str = "call", parent: int | None = None, *,
+        delay_ms: float = 0, sampler: str = "live", stages=(), lock: bool = False,
+        enqueued: bool = False, end_ms: float | None = None) -> dict:
+    """One internally consistent measured operation: a deadline SQL, then one SQL per stage."""
+    clock = 11.0
+    queries: list[dict] = []
+    totals = ("injected_ms", "execute_ms", "observer_ms")
+
+    def add_query(stage, category, wait="unknown"):
+        nonlocal clock
+        start = clock
+        execute = start + delay_ms
+        clock = execute + 1.0
+        samples = 0 if sampler == "off" else 1
+        known = samples if wait != "unknown" else 0
+        categories = {"Lock": 1} if wait == "sampled_lock" else {"no_wait_observed": 1} if known else {}
+        queries.append({"id": len(queries) + 1, "connection": 1, "stage": stage, "category": category,
+            "start_ms": start, "injection_start_ms": start if delay_ms else None,
+            "injection_end_ms": execute if delay_ms else None, "injected_ms": float(delay_ms),
+            "execute_start_ms": execute, "execute_end_ms": clock, "execute_ms": 1.0, "observer_ms": 0.0,
+            "end_ms": clock, "error": {"class": "QueryCanceled", "sqlstate": "57014"} if wait == "sampled_lock" else None,
+            "wait": {"status": wait, "samples": samples, "known_samples": known, "categories": categories,
+                "unknown_samples": samples - known, "lock_wait_ms": None}})
+
+    add_query(None, "deadline", "sampled_no_lock" if sampler == "live" and not lock else "unknown")
+    if lock:
+        add_query(None, "other", "sampled_lock" if sampler == "live" else "unknown")
+    stage_rows = []
+    for index, name in enumerate(sorted(stages), start=1):
+        start = clock
+        add_query(index, "other")
+        own = queries[-1]
+        stage_rows.append({"id": index, "name": name, "parent": None, "start_ms": start, "end_ms": clock,
+            "root_remaining_start_ms": 760.0 - start, "root_remaining_end_ms": 760.0 - clock, "error": None,
+            "sql_count": 1, "incomplete_sql_count": 0, "deadline_sql_count": 0, **{f: own[f] for f in totals}})
+    end = clock if end_ms is None else end_ms
     return {
-        "id": op_id,
-        "kind": kind,
-        "phase": phase,
-        "parent": parent,
-        "start_ms": 10.0,
-        "end_ms": 20.0,
-        "root_remaining_end_ms": None,
-        "queries": [],
-        "stages": [],
-        "budgets": [],
-        "error": None,
-        "parser_enqueue_attempted": kind == "parser_admit",
-        "parser_enqueue_completed": False,
-        "sql_count": 0,
-        "incomplete_sql_count": 0,
-        "deadline_sql_count": 0,
-        "injected_ms": 0.0,
-        "execute_ms": 0.0,
-        "observer_ms": 0.0,
+        "id": op_id, "kind": kind, "phase": phase, "parent": parent, "start_ms": 10.0, "end_ms": end,
+        "root_remaining_end_ms": 760.0 - end, "queries": queries, "stages": stage_rows,
+        "budgets": [{"class": BUDGET_CLASS_BY_KIND[kind], "init_start_ms": 10.0, "init_end_ms": 11.0,
+            "initial_monotonic_deadline_ms": 760.0, "monotonic_deadline_ms": 760.0,
+            "sql_deadline_shortened_ms": 0.0, "initial_sql_deadline_past_root_ms": -0.2}],
+        "error": None, "parser_enqueue_attempted": enqueued, "parser_enqueue_completed": enqueued,
+        "sql_count": len(queries), "incomplete_sql_count": 0, "deadline_sql_count": 1,
+        **{f: sum(q[f] for q in queries) for f in totals},
     }
+
+
+def _synthetic_operations(spec: dict, nodeid: str) -> list[dict]:
+    contract = NODE_CONTRACTS[nodeid]
+    return [_make_synthetic_operation(index, contract["kind"], delay_ms=spec["delay_ms"], sampler=spec["sampler"],
+        stages=contract["stages"], lock=nodeid == _LOCK_WAIT_NODE,
+        enqueued=bool(contract["stages"]) and contract["kind"] == "parser_admit")
+        for index in range(1, contract["operations"] + 1)]
 
 
 def _write_synthetic_group(
@@ -2883,7 +3054,6 @@ def _write_synthetic_group(
     head: str = "deadbeef",
     source: str | None = None,
     probe_sha256: str = "a" * 64,
-    tooling_test_sha256: str | None = None,
     delay_ms: float | None = None,
     sampler: str | None = None,
     exit_code: int | None = 0,
@@ -2892,14 +3062,14 @@ def _write_synthetic_group(
     setup_error: int = 0,
     skipped: int = 0,
     teardown_error: int = 0,
-    sampler_stopped: list[bool] | None = None,
     sampler_attempts: int | None = None,
     sampler_errors: list[dict] | None = None,
     sampler_mode: str | None = None,
     receipt_delay_ms: float | None = None,
     receipt_sampler: str | None = None,
-    receipt_sample_ms: float = 10.0,
-    properties: dict | None = None,
+    receipt_sample_ms: float = MATRIX_SAMPLE_MS,
+    exit_fields: dict | None = None,
+    properties_by_node: dict[str, dict] | None = None,
     extra_jsonl_field: dict | None = None,
     write_receipt: bool | None = None,
     write_session: bool = True,
@@ -2907,89 +3077,45 @@ def _write_synthetic_group(
     trailing_after_session: bool = False,
     session_exitstatus: int | None = None,
     session_phase_counts: dict | None = None,
-    node_ref: str | None = None,
     nodes: list[str] | tuple[str, ...] | None = None,
-    node_refs_override: dict[str, str] | None = None,
     cases_override: list[dict] | None = None,
-    counts_override: dict | None = None,
     operations_by_node: dict[str, list[dict]] | None = None,
 ) -> None:
     spec = MATRIX_GROUP_BY_LABEL[label]
-    expected_source = (
-        BASELINE_SHA
-        if spec["variant"] == "baseline"
-        else (CANDIDATE_SHA if spec["variant"] == "candidate" else head)
-    )
-    resolved_source = expected_source if source is None else source
+    variant, plugin = spec["variant"], spec["expects_plugin_receipt"]
+    expected_source = {"baseline": BASELINE_SHA, "candidate": CANDIDATE_SHA}.get(variant, head)
     resolved_delay = spec["delay_ms"] if delay_ms is None else delay_ms
     resolved_sampler = spec["sampler"] if sampler is None else sampler
-    resolved_tooling_sha = (
-        ("b" * 64 if label == "tooling" else None)
-        if tooling_test_sha256 is None
-        else tooling_test_sha256
-    )
-
-    total_outcomes = passed + failed + setup_error + skipped
+    outcomes = ["passed"] * passed + ["failure"] * failed + ["setup_error"] * setup_error + ["skipped"] * skipped
     if nodes is not None:
         selected_nodes = list(nodes)
-    elif node_ref is not None and spec["expected_nodes"] is not None:
-        selected_nodes = [spec["expected_nodes"][0]] * max(1, total_outcomes)
     elif spec["expected_nodes"] is not None:
         selected_nodes = list(spec["expected_nodes"])
     else:
-        count = max(1, total_outcomes)
-        selected_nodes = [f"{TOOLING_TARGET_NODE}::test_tooling_{idx}" for idx in range(count)]
+        selected_nodes = [f"{TOOLING_TARGET_NODE}::test_tooling_{idx}" for idx in range(max(1, len(outcomes)))]
+    outcomes += ["passed"] * (len(selected_nodes) - len(outcomes))
 
-    if node_refs_override is not None:
-        node_refs_map = node_refs_override
-    elif node_ref is not None:
-        node_refs_map = {node_ref: selected_nodes[0]}
-    else:
-        node_refs_map = _expected_node_refs_for_spec(spec)
-
-    # Assign outcomes across selected_nodes in deterministic order.
-    outcomes: list[str] = (
-        ["passed"] * passed
-        + ["failure"] * failed
-        + ["setup_error"] * setup_error
-        + ["skipped"] * skipped
-    )
-    while len(outcomes) < len(selected_nodes):
-        outcomes.append("passed")
-
-    def _node_ref_for(nodeid: str) -> str:
-        return node_ref if node_ref is not None else hashlib.sha256(nodeid.encode()).hexdigest()
-
-    if cases_override is not None:
-        cases = cases_override
-    else:
-        cases = []
-        for idx, nodeid in enumerate(selected_nodes):
-            outcome = outcomes[idx]
-            cases.append({
-                "classname": _expected_junit_classname(nodeid),
-                "name": nodeid.split("::", 1)[-1],
-                "outcome": outcome,
-                "properties": properties or {} if idx == 0 else {},
-            })
-
-    if counts_override is not None:
-        counts = counts_override
-    else:
-        counts = {
-            "passed": passed,
-            "failure": failed,
-            "setup_error": setup_error,
-            "skipped": skipped,
-        }
-
+    cases = []
+    for idx, nodeid in enumerate(selected_nodes):
+        fault = _fault_properties(spec, nodeid)
+        properties = {} if not fault or outcomes[idx] in ("setup_error", "skipped") else {
+            fault[0]: '["audit"]' if nodeid == ROOT_REGRESSION_NODES[5] else '["key_after_enqueue"]',
+            fault[1]: "True"}
+        cases.append({"classname": _expected_junit_classname(nodeid), "name": nodeid.split("::", 1)[-1],
+            "outcome": outcomes[idx], "properties": (properties_by_node or {}).get(nodeid, properties)})
     exit_record = {
         "label": label if actual_label is None else actual_label,
         "head": head,
-        "source": resolved_source,
+        "source": expected_source if source is None else source,
+        "source_tree": SYNTHETIC_TREES[f"tree_{variant}"],
+        "source_verified_before": True,
+        "source_verified_after": True,
         "probe_sha256": probe_sha256,
-        "tooling_test_sha256": resolved_tooling_sha,
+        "tooling_test_sha256": "b" * 64 if variant == "submission" else None,
+        "rollback_harness_sha256": "c" * 64 if label == "baseline-4ms-rollback" else None,
+        "niceness": 0,
         "delay_ms": resolved_delay,
+        "sample_ms": MATRIX_SAMPLE_MS if plugin else None,
         "sampler": resolved_sampler,
         "exit_code": exit_code,
         "elapsed_seconds": 1.0,
@@ -2998,171 +3124,392 @@ def _write_synthetic_group(
         "cpu_pressure_some_percent": 5.0,
         "load_before": [1.0, 1.0, 1.0],
         "load_after": [1.0, 1.0, 1.0],
-        "node_refs": node_refs_map,
-        "counts": counts,
-        "cases": cases,
+        "node_refs": _expected_node_refs_for_spec(spec),
+        "counts": {"passed": passed, "failure": failed, "setup_error": setup_error, "skipped": skipped},
+        "cases": cases if cases_override is None else cases_override,
+        "receipt_rejected_fields": [],
+        **(exit_fields or {}),
     }
     (directory / f"{label}-exit.json").write_text(json.dumps(exit_record), encoding="utf-8")
-
-    should_write_receipt = spec["expects_plugin_receipt"] if write_receipt is None else write_receipt
-    if not should_write_receipt:
+    if not (plugin if write_receipt is None else write_receipt):
         return
 
-    phase_lines: list[str] = []
-    test_lines: list[str] = []
-    phase_counts: Counter[str] = Counter()
-    r_delay = resolved_delay if receipt_delay_ms is None else receipt_delay_ms
-    r_sampler = resolved_sampler if receipt_sampler is None else receipt_sampler
-    r_mode = r_sampler if sampler_mode is None else sampler_mode
-    default_attempts = 0 if r_sampler == "off" else 1
-    r_attempts = default_attempts if sampler_attempts is None else sampler_attempts
-    r_errors = [] if sampler_errors is None else sampler_errors
-
+    phase_rows, test_rows = [], []
+    r_sampler = receipt_sampler or (resolved_sampler if plugin else "live")
+    default_errors = [{"class": "RuntimeError", "sqlstate": None}] if r_sampler == "fail" else []
     for idx, nodeid in enumerate(selected_nodes):
-        outcome = outcomes[idx] if idx < len(outcomes) else "passed"
-        ref = _node_ref_for(nodeid)
-        if outcome == "setup_error":
-            if teardown_error > 0 and idx == len(selected_nodes) - 1:
-                phases = [("setup", "passed"), ("call", "passed"), ("teardown", "failed")]
-            else:
-                phases = [("setup", "failed"), ("teardown", "passed")]
-        elif outcome == "skipped":
-            phases = [("setup", "skipped"), ("teardown", "passed")]
-        elif outcome == "failure":
-            phases = [("setup", "passed"), ("call", "failed"), ("teardown", "passed")]
-        else:
-            phases = [("setup", "passed"), ("call", "passed"), ("teardown", "passed")]
-
-        for phase_name, phase_outcome in phases:
-            phase_counts[f"{phase_name}:{phase_outcome}"] += 1
-            phase_lines.append(
-                json.dumps({
-                    "type": "phase",
-                    "node_ref": ref,
-                    "phase": phase_name,
-                    "outcome": phase_outcome,
-                    "duration_ms": 1.0,
-                })
-            )
-
-        if operations_by_node is not None and nodeid in operations_by_node:
-            ops = operations_by_node[nodeid]
-        elif any(p == "call" for p, _ in phases) and nodeid not in spec["zero_operation_nodes"]:
-            req_kinds = sorted(NODE_REQUIRED_CALL_KINDS.get(nodeid, frozenset()))
-            ops = [
-                _make_synthetic_operation(op_idx + 1, kind, phase="call")
-                for op_idx, kind in enumerate(req_kinds)
-            ]
-        else:
-            ops = []
-
-        stopped = sampler_stopped[idx] if sampler_stopped is not None and idx < len(sampler_stopped) else True
-        row = {
+        ref = _node_ref(nodeid)
+        phases = {
+            "setup_error": [("setup", "failed"), ("teardown", "passed")],
+            "skipped": [("setup", "skipped"), ("teardown", "passed")],
+            "failure": [("setup", "passed"), ("call", "failed"), ("teardown", "passed")],
+            "passed": [("setup", "passed"), ("call", "passed"), ("teardown", "passed")],
+        }[outcomes[idx]]
+        if outcomes[idx] == "setup_error" and teardown_error and idx == len(selected_nodes) - 1:
+            phases = [("setup", "passed"), ("call", "passed"), ("teardown", "failed")]
+        phase_rows += [{"type": "phase", "node_ref": ref, "phase": phase, "outcome": outcome, "duration_ms": 1.0}
+            for phase, outcome in phases]
+        operations = (operations_by_node or {}).get(nodeid)
+        if operations is None:
+            operations = _synthetic_operations(spec, nodeid) if any(p == "call" for p, _ in phases) else []
+        test_rows.append({
             "type": "test",
             "node_ref": ref,
-            "settings": {
-                "delay_ms": r_delay,
-                "sample_ms": receipt_sample_ms,
-                "sampler": r_sampler,
-            },
-            "operations": ops,
+            "settings": {"delay_ms": resolved_delay if receipt_delay_ms is None else receipt_delay_ms,
+                "sample_ms": receipt_sample_ms, "sampler": r_sampler},
+            "operations": operations,
             "sampler": {
-                "mode": r_mode,
-                "attempts": r_attempts,
+                "mode": sampler_mode or r_sampler,
+                "attempts": (0 if r_sampler == "off" else 1) if sampler_attempts is None else sampler_attempts,
                 "query_ms": 0.0,
-                "stopped": stopped,
-                "errors": list(r_errors),
+                "stopped": True,
+                "errors": default_errors if sampler_errors is None else sampler_errors,
             },
-        }
-        if idx == 0 and extra_jsonl_field:
-            row.update(extra_jsonl_field)
-        test_lines.append(json.dumps(row))
-
-    lines = phase_lines + test_lines
+            **(extra_jsonl_field if idx == 0 and extra_jsonl_field else {}),
+        })
+    rows = phase_rows + test_rows
     if write_session:
-        session_row = {
-            "type": "session",
-            "exitstatus": exit_code if session_exitstatus is None else session_exitstatus,
-            "phase_counts": dict(phase_counts) if session_phase_counts is None else session_phase_counts,
-        }
-        lines.append(json.dumps(session_row))
-        if extra_session:
-            lines.append(json.dumps(session_row))
+        session = {"type": "session", "exitstatus": exit_code if session_exitstatus is None else session_exitstatus,
+            "phase_counts": session_phase_counts or dict(Counter(f"{r['phase']}:{r['outcome']}" for r in phase_rows))}
+        rows += [session] * (2 if extra_session else 1)
         if trailing_after_session:
-            lines.append(json.dumps({"type": "phase", "node_ref": "trailing", "phase": "teardown", "outcome": "passed"}))
-    (directory / f"{label}.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+            rows.append({**phase_rows[-1]})
+    (directory / f"{label}.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
 
 
-def test_matrix_summary_enforces_allowlist_and_forbidden_token_audit(tmp_path):
-    _write_synthetic_meta(tmp_path, run_scope="partial", selected_labels=["candidate-controls"])
-    raw_props = {
+def _summarize_one(directory: Path, label: str, **group) -> dict:
+    """Write and summarize one synthetic group; every node is called unless told otherwise."""
+    _write_synthetic_meta(directory, run_scope="partial", selected_labels=[label])
+    group.setdefault("passed", len(MATRIX_GROUP_BY_LABEL[label]["expected_nodes"] or (0,)))
+    _write_synthetic_group(directory, label, **group)
+    return summarize_matrix_run(directory)
+
+
+RAW_LEAKS = ("oday_native_parser_p_123", "backend-pid-4242", "db-host.internal", "hunter2-password",
+    "raw exception detail")
+
+
+def _raw_junit(*cases: str) -> bytes:
+    return ('<testsuites><testsuite name="pytest" hostname="db-host.internal">' + "".join(cases)
+        + "</testsuite></testsuites>").encode()
+
+
+def test_matrix_junit_is_reduced_to_allowlisted_fields_including_teardown_and_connection_failures():
+    properties = {
         "parser_engineering_database": '{"name": "oday_native_parser_p_123", "oid": 99}',
-        "parser_normal_close_observations": '[{"sessions": [{"pid": 42}]}]',
+        "parser_normal_close_observations": '[{"sessions": [["backend-pid-4242", "client backend", "active"]]}]',
         "parser_normal_close_drain_seconds": "0.123",
         "baseline_fault_reached": "[]",
-        "baseline_raised_is_deadline": "True",
+        "baseline_raised_class": "postgresql://u:hunter2-password@db-host.internal",
         "baseline_rollback_unchanged": "True",
-        "parser_admission_lock_wait": json.dumps({
-            "duration_ms": 744.5,
-            "sqlstate": "57014",
-            "dsn": "postgresql://postgres@127.0.0.1:5432/postgres",
-            "pid": 42,
-        }),
+        "parser_admission_fault_reached": '["raw exception detail"]',
+        "parser_admission_lock_wait": json.dumps({"duration_ms": 744.5, "sqlstate": "57014",
+            "dsn": "postgresql://u:hunter2-password@db-host.internal", "pid": "backend-pid-4242"}),
     }
-    _write_synthetic_group(
-        tmp_path,
-        "candidate-controls",
-        exit_code=1,
-        passed=2,
-        failed=1,
-        setup_error=0,
-        skipped=0,
-        sampler_stopped=[True, True, True],
-        properties=raw_props,
-    )
-    summary = summarize_matrix_run(tmp_path)
-    assert summary["run_scope"] == "partial"
-    assert summary["selected_labels"] == ["candidate-controls"]
-    assert summary["sampling_completeness"]["selected_scope_complete"] is True
-    assert summary["sampling_completeness"]["full_matrix_complete"] is False
-    assert summary["audit"] == {
-        "budget_violations": 0,
-        "boundary_violations": 0,
-        "sampler_stop_failures": 0,
-        "meta_errors": [],
-        "forbidden_hits": [],
-    }
-    run_entry = summary["runs"][0]
-    assert run_entry["exit_code"] == 1
-    assert run_entry["sampling"]["complete"] is True
-    props = run_entry["cases"][0]["properties"]
-    assert props == {
-        "baseline_fault_reached": "[]",
-        "baseline_raised_is_deadline": "True",
-        "baseline_rollback_unchanged": "True",
-        "parser_admission_lock_wait": {"duration_ms": 744.5, "sqlstate": "57014"},
-    }
+    case = ET.Element("testcase", classname="tests.integration.test_x", name="test_a[key_after_enqueue]")
+    holder = ET.SubElement(case, "properties")
+    for name, value in properties.items():
+        ET.SubElement(holder, "property", name=name, value=value)
+    cases, counts, sensitive = _parse_junit(_raw_junit(
+        ET.tostring(case, encoding="unicode"),
+        '<testcase classname="tests.x" name="test_teardown"><error message="failed on teardown with '
+        '&quot;AssertionError: backend-pid-4242&quot;">raw exception detail</error></testcase>',
+        '<testcase classname="tests.x" name="test_setup"><error message="failed on setup with '
+        '&quot;psycopg.errors.ObjectInUse: raw exception detail&quot;"/></testcase>',
+        '<testcase classname="tests.x" name="test_assert"><failure message="assert \'raw exception detail\' == 1"/></testcase>',
+        '<testcase classname="tests.x" name="test_skip"><skipped message="INTAKE_TEST_DATABASE_URL unreachable: '
+        'connection to server at db-host.internal failed"/></testcase>',
+        '<testcase classname="tests.x" name="test_p[postgresql://db-host.internal]"/>',
+    ))
+    assert counts == {"passed": 2, "failure": 1, "setup_error": 2, "skipped": 1}
+    assert cases[0]["properties"] == {"baseline_fault_reached": "[]", "baseline_rollback_unchanged": "True",
+        "parser_admission_lock_wait": {"duration_ms": 744.5, "sqlstate": "57014"}}
+    assert (cases[1]["error_phase"], cases[1]["error_class"]) == ("teardown", "AssertionError")
+    assert (cases[2]["error_phase"], cases[2]["error_class"]) == ("setup", "ObjectInUse")
+    assert cases[3]["error_class"] == "AssertionError"
+    assert cases[4]["skip_category"] == "database_unreachable"
+    assert cases[5]["classname"] == "unlisted" and cases[5]["name"].startswith("test_unlisted_")
+    assert not any(leak in json.dumps(cases) for leak in RAW_LEAKS)
+    assert list(sensitive.values()) == ["oday_native_parser_p_123"]  # used by the audit, never written
+    assert _parse_junit(b"") is None
 
-    # Verify forbidden-token scan flags tainted jsonl receipts and fails completeness.
-    tainted = tmp_path / "tainted"
-    _write_synthetic_meta(tainted, run_scope="partial", selected_labels=["candidate-controls"])
-    _write_synthetic_group(
-        tainted,
-        "candidate-controls",
-        exit_code=1,
-        passed=2,
-        failed=1,
-        sampler_stopped=[True, True, True],
-        properties=raw_props,
-        extra_jsonl_field={"leak": "secret"},
-    )
-    tainted_summary = summarize_matrix_run(tainted)
-    assert tainted_summary["audit"]["forbidden_hits"] == [
-        {"file": "candidate-controls.jsonl", "token": "secret"}
-    ]
-    assert tainted_summary["sampling_completeness"]["audit_clean"] is False
-    assert tainted_summary["sampling_completeness"]["selected_scope_complete"] is False
-    assert tainted_summary["sampling_completeness"]["full_matrix_complete"] is False
+
+def test_matrix_audit_covers_every_file_and_refuses_unlisted_fields(tmp_path):
+    clean = _summarize_one(tmp_path / "clean", "candidate-controls", exit_code=1, passed=2, failed=1)
+    assert clean["audit"] == {"budget_violations": 0, "sql_deadline_violations": 0, "boundary_violations": 0,
+        "rollback_violations": 0, "sampler_stop_failures": 0, "meta_errors": [], "forbidden_hits": []}
+    assert clean["runs"][0]["exit_code"] == 1
+
+    # Every output kind the previous runner wrote raw is now an audit failure.
+    label = "candidate-unloaded"
+    for name, content in ((f"{label}.xml", "<x/>"), (f"{label}.log", "ok"), ("nested/raw.txt", "ok")):
+        directory = tmp_path / name.replace("/", "-")
+        (directory / name).parent.mkdir(parents=True)
+        (directory / name).write_text(content, encoding="utf-8")
+        summary = _summarize_one(directory, label)
+        assert [hit["token"] for hit in summary["audit"]["forbidden_hits"]] == ["unlisted_artifact"]
+        assert summary["sampling_completeness"]["selected_scope_complete"] is False
+    raw_case = [{"classname": _expected_junit_classname(n), "name": n.split("::", 1)[-1], "outcome": "passed",
+        "properties": {"parser_engineering_database": RAW_LEAKS[0]}} for n in MATRIX_NODES]
+    summary = _summarize_one(tmp_path / "raw-property", label, cases_override=raw_case)
+    tokens = {hit["token"] for hit in summary["audit"]["forbidden_hits"]}
+    assert {"oday_native_parser_", "parser_engineering_database"} <= tokens
+    assert RAW_LEAKS[0] not in json.dumps(summary)
+    meta_dir = tmp_path / "meta"
+    meta = _write_synthetic_meta(meta_dir, run_scope="partial", selected_labels=[label])
+    (meta_dir / "run-meta.json").write_text(json.dumps({**meta, "dsn": RAW_LEAKS[3]}), encoding="utf-8")
+    _write_synthetic_group(meta_dir, label, passed=3)
+    summary = summarize_matrix_run(meta_dir, sensitive={"dsn": RAW_LEAKS[3]})
+    assert {"file": "run-meta.json", "token": "dsn"} in summary["audit"]["forbidden_hits"]
+    assert RAW_LEAKS[3] not in json.dumps(summary) and "dsn" not in summary
+    with pytest.raises(RuntimeError, match="Refusing to persist unlisted fields"):
+        _write_json(tmp_path / "refused.json", {**meta, "dsn": RAW_LEAKS[3]}, META_SCHEMA)
+    assert not (tmp_path / "refused.json").exists()
+
+
+def _commit_matrix_repository(repo: Path, monkeypatch, product_tests: str = "") -> None:
+    """A tiny repository holding the ACTUAL probe/tool bytes and stand-in product files."""
+    files = {
+        PROBE_PATH: (ROOT / PROBE_PATH).read_bytes(),
+        TOOLING_TARGET_NODE: (ROOT / TOOLING_TARGET_NODE).read_bytes(),
+        "pyproject.toml": b"[tool.pytest.ini_options]\npythonpath = ['.']\n",
+        "tests/conftest.py": b"",
+        "modules/listing/application/native_intake_parser.py": b"",
+        "shared/infrastructure/persistence/postgresql.py": b"",
+        **{path: product_tests.encode() for path in {n.split("::")[0] for n in MATRIX_NODES}},
+    }
+    for path in list(files):
+        files.update({f"{parent}/__init__.py": b"" for parent in Path(path).parents if str(parent) != "."})
+    for path, content in files.items():
+        (repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (repo / path).write_bytes(content)
+
+    def commit(version):
+        (repo / "product.txt").write_text(version, encoding="utf-8")
+        _git(repo, "add", "--all")
+        _git(repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false",
+            "commit", "--quiet", "--no-verify", "-m", version)
+        return _git(repo, "rev-parse", "HEAD").decode().strip()
+
+    _git(repo, "init", "--quiet")
+    for constant, version in (("BASELINE_SHA", "baseline"), ("CANDIDATE_SHA", "candidate")):
+        monkeypatch.setattr(sys.modules[__name__], constant, commit(version))
+    commit("submission")
+
+
+def test_matrix_sources_are_fresh_exact_commits_and_reject_substitution(tmp_path, monkeypatch):
+    repo, archives = tmp_path / "repo", tmp_path / "archives"
+    _commit_matrix_repository(repo, monkeypatch)
+    prepared = prepare_matrix_archives(repo, archives)
+    sources = prepared["sources"]
+    assert {v: (s.root / "product.txt").read_text() for v, s in sources.items()} == {
+        "submission": "submission", "baseline": "baseline", "candidate": "candidate"}
+    assert [s.sha for s in sources.values()] == [prepared["head"], BASELINE_SHA, CANDIDATE_SHA]
+    assert len({s.tree for s in sources.values()}) == 3
+    assert {_file_sha256(s.root / PROBE_PATH) for s in sources.values()} == {prepared["probe_sha256"]}
+    # An earlier directory is never reused, even when it is currently intact.
+    with pytest.raises(SystemExit, match="Refusing to reuse existing archive directory"):
+        prepare_matrix_archives(repo, archives)
+
+    baseline, candidate = sources["baseline"], sources["candidate"]
+    product = baseline.root / "product.txt"
+    before = product.stat()
+    product.write_text("tampered", encoding="utf-8")  # same size, restored mtime
+    os.utime(product, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert baseline.differences() == ["product.txt"]
+    args = argparse.Namespace(python=sys.executable, dsn="unused", max_cpu_psi=None, wait_quiet_seconds=0)
+    with pytest.raises(SystemExit, match="no longer matches its commit"):
+        _run_matrix_group(MATRIX_GROUP_BY_LABEL["baseline-0ms"], prepared, tmp_path, args, {})
+    product.write_text("baseline", encoding="utf-8")
+    assert baseline.differences() == []
+    (baseline.root / "conftest.py").write_text("", encoding="utf-8")
+    product.unlink()
+    assert baseline.differences() == ["conftest.py", "product.txt"]
+    baseline.root.rename(archives / "held")
+    candidate.root.rename(archives / "baseline")
+    (archives / "held").rename(archives / "candidate")
+    assert "product.txt" in baseline.differences() and "product.txt" in candidate.differences()
+
+    for path in (PROBE_PATH, TOOLING_TARGET_NODE):
+        committed = (repo / path).read_bytes()
+        (repo / path).write_bytes(committed + b"\n# uncommitted\n")
+        with pytest.raises(SystemExit, match="uncommitted or different matrix tool"):
+            prepare_matrix_archives(repo, tmp_path / "uncommitted")
+        (repo / path).write_bytes(committed)
+    # A committed tool that is not the one running is refused as well.
+    (repo / PROBE_PATH).write_bytes(b"# other probe\n")
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false",
+        "commit", "--quiet", "--no-verify", "-am", "other")
+    with pytest.raises(SystemExit, match="uncommitted or different matrix tool"):
+        prepare_matrix_archives(repo, tmp_path / "other")
+    assert not (tmp_path / "uncommitted").exists() and not (tmp_path / "other").exists()
+
+
+STAND_IN_PRODUCT_TESTS = '''
+import json, pytest
+@pytest.fixture
+def case(record_property):
+    record_property("parser_engineering_database", json.dumps({"name": "oday_native_parser_p_123", "oid": 99}))
+    if MODE == "connection_failure":
+        pytest.skip("INTAKE_TEST_DATABASE_URL unreachable: raw exception detail db-host.internal hunter2-password")
+    yield
+    record_property("parser_normal_close_observations", json.dumps([{"sessions": [["backend-pid-4242"]]}]))
+    print("backend-pid-4242 db-host.internal")
+    assert MODE != "teardown_failure", "raw exception detail backend-pid-4242"
+@pytest.mark.parametrize("fault", ["key_after_enqueue"])
+def test_admission_writes_roll_back_together_when_final_authority_or_audit_is_lost(case, record_property, fault):
+    record_property("parser_admission_fault_reached", json.dumps([fault]))
+    record_property("parser_admission_fault_rollback_unchanged", True)
+@pytest.mark.parametrize("defect", ["changed_replay"])
+def test_closed_human_input_and_exact_replay_intent(case, defect): pass
+@pytest.mark.parametrize("value", [None], ids=["disabled-True"])
+def test_request_and_replay_require_both_current_human_and_current_manual_source(case, value): pass
+'''
+
+
+@pytest.mark.parametrize("mode,exit_code,counts,reason", [
+    ("normal", 0, {"passed": 3, "failure": 0, "setup_error": 0, "skipped": 0}, None),
+    ("teardown_failure", 1, {"passed": 0, "failure": 0, "setup_error": 3, "skipped": 0}, "teardown_errors:3"),
+    ("connection_failure", 0, {"passed": 0, "failure": 0, "setup_error": 0, "skipped": 3}, "skipped_cases:3"),
+])
+def test_matrix_cli_runs_real_pytest_from_relative_paths_without_raw_output(
+        tmp_path, monkeypatch, capsys, mode, exit_code, counts, reason):
+    repo, caller = tmp_path / "repo", tmp_path / "caller"
+    _commit_matrix_repository(repo, monkeypatch, f"MODE = {mode!r}\n" + STAND_IN_PRODUCT_TESTS)
+    caller.mkdir()
+    monkeypatch.chdir(caller)
+    monkeypatch.setenv("PYTEST_ADDOPTS", "--collect-only")  # ambient options must not alter a group
+    monkeypatch.setattr(sys.modules[__name__], "_postgresql_preflight", lambda *_: {"server_version_num": 160009})
+    rc = run_matrix_cli(["--output-dir", "out", "--archive-root", "archives", "--repo", "../repo",
+        "--dsn", "postgresql://u:hunter2-password@db-host.internal/x", "candidate-unloaded"])
+    out = caller / "out"
+    assert sorted(p.name for p in out.iterdir()) == [
+        "candidate-unloaded-exit.json", "deidentified-summary.json", "run-meta.json"]
+    persisted = "".join(p.read_text(encoding="utf-8") for p in out.iterdir()) + capsys.readouterr().out
+    assert not any(leak in persisted for leak in (*RAW_LEAKS, str(tmp_path), os.uname().nodename))
+    record = json.loads((out / "candidate-unloaded-exit.json").read_text(encoding="utf-8"))
+    summary = json.loads((out / SUMMARY_NAME).read_text(encoding="utf-8"))
+    assert (record["exit_code"], record["counts"], record["source"]) == (exit_code, counts, CANDIDATE_SHA)
+    assert record["source_verified_before"] is record["source_verified_after"] is True
+    assert summary["audit"]["forbidden_hits"] == []
+    assert rc == (0 if reason is None else 1)
+    reasons = summary["runs"][0]["sampling"]["reasons"]
+    assert reasons == [] if reason is None else reason in reasons
+    assert not list(caller.rglob("*.xml")) and not list(caller.rglob("*.log"))
+
+
+def test_matrix_preflight_failure_keeps_a_classified_receipt_without_connection_details(
+        tmp_path, monkeypatch, capsys):
+    source = SimpleNamespace(root=ROOT)
+    monkeypatch.setattr(sys.modules[__name__], "prepare_matrix_archives", lambda *_: {"sources": {"submission": source}})
+    rc = run_matrix_cli(["--output-dir", str(tmp_path / "out"), "--archive-root", str(tmp_path / "archives"),
+        "--dsn", "postgresql://user:hunter2-password@127.0.0.1:1/x", "candidate-unloaded"])
+    assert rc == 1
+    failure = json.loads((tmp_path / "out/preflight-failure.json").read_text(encoding="utf-8"))
+    assert failure == {"stage": "postgresql_connect", "error_class": "OperationalError", "sqlstate": None,
+        "server_version_num": None}
+    captured = capsys.readouterr()
+    assert "hunter2-password" not in captured.out + captured.err and "127.0.0.1" not in captured.out + captured.err
+
+
+def _edited(label: str, nodeid: str, edit) -> dict:
+    operations = _synthetic_operations(MATRIX_GROUP_BY_LABEL[label], nodeid)
+    edit(operations)
+    return {"operations_by_node": {nodeid: operations}}
+
+
+def _drop_sql(ops):
+    ops[0].update(queries=[], stages=[{**s, "sql_count": 0, "execute_ms": 0.0} for s in ops[0]["stages"]],
+        sql_count=0, deadline_sql_count=0, execute_ms=0.0)
+
+
+@pytest.mark.parametrize("label,nodeid,edit,reason", [
+    ("baseline-0ms", MATRIX_NODES[0], _drop_sql, "no_sql"),
+    ("candidate-0ms", MATRIX_NODES[1], lambda ops: ops[1].update(budgets=[]), "missing_root_budget"),
+    ("candidate-0ms", MATRIX_NODES[0], lambda ops: ops[0]["budgets"][0].update({"class": "Other"}), "missing_root_budget"),
+    ("candidate-0ms", MATRIX_NODES[0], lambda ops: ops[0]["budgets"][0].update(sql_deadline_shortened_ms=None),
+        "missing_sql_deadline"),
+    ("candidate-0ms", MATRIX_NODES[0], lambda ops: ops[0].update(sql_count=99), "sql_totals_mismatch"),
+    ("candidate-0ms", MATRIX_NODES[0], lambda ops: ops[0]["queries"][1].update(end_ms=None), "incomplete_sql"),
+    ("candidate-2ms", MATRIX_NODES[0], lambda ops: ops[0]["queries"][1].update(injected_ms=0.0), "injection_mismatch"),
+    ("candidate-0ms", MATRIX_NODES[0], lambda ops: ops[0]["stages"].pop(), "missing_stage_without_deadline_evidence"),
+    ("candidate-0ms", MATRIX_NODES[1], lambda ops: ops.pop(), "missing_stage_without_deadline_evidence"),
+    ("candidate-0ms", MATRIX_NODES[0], lambda ops: ops[0]["queries"][0]["wait"].update(status="sampled_lock"),
+        "wait_not_supported_by_samples"),
+    ("candidate-0ms", MATRIX_NODES[0], lambda ops: ops[0].update(parser_enqueue_completed=False),
+        "fault_reached_without_enqueue"),
+    ("sampling-failure", _LOCK_WAIT_NODE, lambda ops: ops[0]["queries"][0]["wait"].update(
+        status="sampled_no_lock", known_samples=1, unknown_samples=0, categories={"no_wait_observed": 1}),
+        "unknown_wait_promoted"),
+])
+def test_matrix_summary_rejects_missing_or_inconsistent_measurements(tmp_path, label, nodeid, edit, reason):
+    summary = _summarize_one(tmp_path, label, **_edited(label, nodeid, edit))
+    assert f"{reason}:{nodeid.split('::')[-1]}" in summary["runs"][0]["sampling"]["reasons"]
+    assert summary["test_exit_summary"]["all_zero"] is True  # the original exit stays separate
+    assert summary["sampling_completeness"]["measurement_complete"] is False
+    assert summary["sampling_completeness"]["selected_scope_complete"] is False
+
+
+@pytest.mark.parametrize("change,counter", [
+    ({"monotonic_deadline_ms": 5760.0}, "budget_violations"),
+    ({"initial_monotonic_deadline_ms": 5760.0, "monotonic_deadline_ms": 5760.0}, "budget_violations"),
+    ({"sql_deadline_shortened_ms": -5000.0}, "sql_deadline_violations"),
+    ({"initial_sql_deadline_past_root_ms": 5000.0}, "sql_deadline_violations"),
+])
+def test_matrix_summary_audits_both_deadlines(tmp_path, change, counter):
+    summary = _summarize_one(tmp_path, "baseline-0ms",
+        **_edited("baseline-0ms", MATRIX_NODES[0], lambda ops: ops[0]["budgets"][0].update(change)))
+    assert summary["audit"][counter] == 1
+    assert summary["sampling_completeness"]["audit_clean"] is False
+    assert summary["sampling_completeness"]["selected_scope_complete"] is False
+
+
+def test_matrix_summary_lists_unreached_stages_only_with_deadline_evidence(tmp_path):
+    node = MATRIX_NODES[0]
+    early = [_make_synthetic_operation(1, "parser_admit", delay_ms=4, end_ms=790.0,
+        stages={"NativeParserAdmissionPrerequisites.verify"})]
+    summary = _summarize_one(tmp_path, "baseline-4ms", exit_code=1, passed=0, failed=3,
+        operations_by_node={node: early})
+    run = summary["runs"][0]
+    assert run["sampling"]["complete"] is True and run["exit_code"] == 1
+    cell = next(c for c in summary["matrix_cells"] if c["node"] == node.split("::")[-1])
+    assert cell["deadline_reached"] is True and cell["parser_enqueue_completed"] is False
+    assert "NativeIntakeParserOwner._confirm" in cell["not_reached"]
+    assert cell["rollback"] == "not_observed"  # the b0c38536 node stops before its own comparison
+    assert cell["waits"] == {"sampled_no_lock": 1, "unknown": 1}
+
+
+@pytest.mark.parametrize("label,group,control,reason", [
+    ("candidate-controls", _edited("sampling-failure", _LOCK_WAIT_NODE, lambda ops: None), "lock_wait",
+        "no_lock_sample_on_the_refused_sql"),
+    ("sampling-failure", {"sampler_errors": []}, "sampling_failure", "no_actual_sampling_failure"),
+    ("candidate-unloaded", {"exit_code": 1, "passed": 2, "failed": 1}, "unloaded",
+        "original_test_not_passed_without_probe"),
+    ("baseline-4ms-rollback", {"exit_code": 1, "passed": 0, "failed": 1, "properties_by_node": {
+        BASELINE_4MS_ROLLBACK_NODE: {"baseline_fault_reached": '["key_after_enqueue"]',
+            "baseline_rollback_unchanged": "False"}}}, "rollback", "persisted_state_not_confirmed"),
+])
+def test_matrix_controls_need_their_own_evidence(tmp_path, label, group, control, reason):
+    summary = _summarize_one(tmp_path, label, **group)
+    failed = [c for c in summary["controls"] if not c["established"]]
+    assert failed and all(c["name"] == control and reason in c["reasons"] for c in failed)
+    # A missing Lock sample is an unestablished control, not a fabricated or failed measurement.
+    assert summary["sampling_completeness"]["measurement_complete"] is True
+    assert summary["sampling_completeness"]["controls_established"] is False
+    assert summary["sampling_completeness"]["selected_scope_complete"] is False
+
+
+def test_matrix_summary_requires_rollback_evidence_and_source_verification(tmp_path):
+    summary = _summarize_one(tmp_path / "rollback", "candidate-0ms", properties_by_node={MATRIX_NODES[0]: {}})
+    assert any(r.startswith("missing_rollback_evidence:") for r in summary["runs"][0]["sampling"]["reasons"])
+    changes = {"source_not_verified": {"source_verified_after": False}, "source_tree_mismatch": {"source_tree": "9" * 40},
+        "sample_ms_mismatch": {"sample_ms": 20}}
+    for reason, fields in changes.items():
+        summary = _summarize_one(tmp_path / reason, "candidate-0ms", exit_fields=fields)
+        assert reason in summary["runs"][0]["sampling"]["reasons"]
+        assert summary["sampling_completeness"]["identity_mismatch_labels"] == ["candidate-0ms"]
+    summary = _summarize_one(tmp_path / "interval", "candidate-0ms", receipt_sample_ms=20)
+    assert "receipt_sample_ms_mismatch" in summary["runs"][0]["sampling"]["reasons"]
 
 
 def _populate_full_synthetic_matrix(directory: Path, *, baseline_4ms_exit_code: int = 0) -> None:
@@ -3195,8 +3542,13 @@ def test_matrix_summary_full_13_group_positive_case(tmp_path):
     # candidate-controls legitimately has 0 call operations for CONTROL_NODES[0].
     controls = next(r for r in summary["runs"] if r["label"] == "candidate-controls")
     assert controls["sampling"]["complete"] is True
-    assert controls["sampling"]["call_operations"] == 2
-    assert controls["sampling"]["empty_operation_nodes"] == []
+    assert controls["sampling"]["call_operations"] == 3
+    assert controls["nodes"][0]["operations_expected"] == controls["nodes"][0]["operations_observed"] == 0
+    assert {c["name"] for c in summary["controls"]} == {
+        "rollback", "unloaded", "sampler_off", "lock_wait", "no_lock", "sampling_failure"}
+    assert all(c["established"] for c in summary["controls"])
+    assert len(summary["matrix_cells"]) == 18 and all(c["sql_counts"] for c in summary["matrix_cells"])
+    assert {c["sample_ms"] for c in summary["matrix_cells"]} == {MATRIX_SAMPLE_MS}
 
 
 def test_matrix_summary_rejects_mislabeled_and_duplicate_group(tmp_path):
@@ -3499,7 +3851,6 @@ def test_matrix_summary_flags_all_setup_errors(tmp_path):
         passed=0,
         failed=0,
         setup_error=3,
-        sampler_stopped=[True, True, True],
     )
     assert run_matrix_cli(["--summarize-only", "--output-dir", str(tmp_path)]) == 1
     summary = json.loads((tmp_path / "deidentified-summary.json").read_text(encoding="utf-8"))
@@ -3520,7 +3871,6 @@ def test_matrix_summary_flags_partial_calls(tmp_path):
         passed=0,
         failed=2,
         setup_error=1,
-        sampler_stopped=[True, True, True],
     )
     assert run_matrix_cli(["--summarize-only", "--output-dir", str(tmp_path)]) == 1
     summary = json.loads((tmp_path / "deidentified-summary.json").read_text(encoding="utf-8"))
@@ -3540,7 +3890,6 @@ def test_matrix_summary_separates_expected_deadline_failure_from_sampling_comple
         passed=0,
         failed=3,
         setup_error=0,
-        sampler_stopped=[True, True, True],
     )
     assert run_matrix_cli(["--summarize-only", "--output-dir", str(tmp_path)]) == 0
     summary = json.loads((tmp_path / "deidentified-summary.json").read_text(encoding="utf-8"))
@@ -3567,14 +3916,15 @@ def test_matrix_summary_flags_forbidden_token_and_fails_cli(tmp_path):
         passed=0,
         failed=3,
         setup_error=0,
-        sampler_stopped=[True, True, True],
         extra_jsonl_field={"db_leak": "oday_native_parser_abc"},
     )
     assert run_matrix_cli(["--summarize-only", "--output-dir", str(tmp_path)]) == 1
     summary = json.loads((tmp_path / "deidentified-summary.json").read_text(encoding="utf-8"))
     assert summary["audit"]["forbidden_hits"] == [
-        {"file": "baseline-4ms.jsonl", "token": "oday_native_parser_"}
+        {"file": "baseline-4ms.jsonl", "token": "oday_native_parser_"},
+        {"file": "baseline-4ms.jsonl", "token": "schema:test.<unexpected>"},
     ]
+    assert "receipt_schema:test.<unexpected>" in summary["runs"][0]["sampling"]["reasons"]
     assert summary["sampling_completeness"]["audit_clean"] is False
     assert summary["sampling_completeness"]["selected_scope_complete"] is False
 
@@ -3626,11 +3976,6 @@ def test_matrix_cli_subprocess_exit_codes_and_pressure_abort_receipt(tmp_path, m
     abort_out = tmp_path / "pressure-abort"
     executed = []
 
-    def fake_check_output(cmd, *args, **kwargs):
-        if "rev-parse" in cmd:
-            return "deadbeef\n"
-        return "160009\n"
-
     def fake_quiet(*args, **kwargs):
         raise TimeoutError("Host CPU pressure avg10 stayed >= 40%")
 
@@ -3639,15 +3984,16 @@ def test_matrix_cli_subprocess_exit_codes_and_pressure_abort_receipt(tmp_path, m
         raise AssertionError("subprocess.run must not be called after quiet gate timeout")
 
     current_module = sys.modules[__name__]
-    monkeypatch.setattr(subprocess, "check_output", fake_check_output)
+    sources = {variant: SimpleNamespace(sha=sha, tree=SYNTHETIC_TREES[f"tree_{variant}"], root=tmp_path / variant,
+        differences=list) for variant, sha in (
+            ("submission", "deadbeef"), ("baseline", BASELINE_SHA), ("candidate", CANDIDATE_SHA))}
     monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(
-        current_module,
-        "prepare_matrix_archives",
-        lambda repo, archive_root: {"probe_sha256": "a" * 64, "rollback_harness_sha256": "c" * 64},
-    )
+    monkeypatch.setattr(current_module, "prepare_matrix_archives", lambda repo, archive_root: {
+        "head": "deadbeef", "sources": sources, "probe_sha256": "a" * 64, "tooling_test_sha256": "b" * 64,
+        "rollback_harness_sha256": "c" * 64})
+    monkeypatch.setattr(current_module, "_postgresql_preflight", lambda *_: {"server_version_num": 160009})
+    monkeypatch.setattr(current_module, "_verify_import_origins", lambda *_: None)
     monkeypatch.setattr(current_module, "wait_for_quiet_cpu", fake_quiet)
-    monkeypatch.setattr(current_module, "_probe_sha256", lambda root: "a" * 64)
 
     rc = run_matrix_cli([
         "--output-dir",
@@ -3671,6 +4017,8 @@ def test_matrix_cli_subprocess_exit_codes_and_pressure_abort_receipt(tmp_path, m
     assert abort_receipt["max_cpu_psi"] == 40.0
     summary = json.loads((abort_out / "deidentified-summary.json").read_text(encoding="utf-8"))
     assert summary["missing_labels"] == ["candidate-unloaded", "candidate-sampler-off"]
+    assert summary["host_pressure_abort"] == abort_receipt
+    assert summary["audit"]["forbidden_hits"] == []
     assert summary["sampling_completeness"]["selected_scope_complete"] is False
 
 

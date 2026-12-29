@@ -37,7 +37,9 @@ cannot skew remaining budget against end_ms. Stage SQL aggregation follows each
 query's stage ID and ancestor chain (not wall-clock overlap), so parallel
 siblings never cross-count while parent stages remain inclusive. injected_ms is
 nonzero only for a delay really performed; any other gap before execute, such as
-host preemption, belongs to observer_ms. SQL still running or interrupted at the
+host preemption, belongs to observer_ms. Each budget keeps both
+deadlines: sql_deadline_shortened_ms is negative if the SQL deadline was extended,
+and initial_sql_deadline_past_root_ms is positive if it began beyond the root. SQL still running or interrupted at the
 receipt has null times and counts as incomplete_sql_count. Query and
 sampler overhead are reported; this probe perturbs timing and is not an SLO gate.
 Use sampler=off at 0ms and an unloaded run to bound that perturbation.
@@ -60,6 +62,7 @@ import time
 from collections import Counter
 from contextlib import contextmanager
 from contextvars import ContextVar
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -95,6 +98,19 @@ def connection_source(connection):
     if not isinstance(dbname, str) or not dbname:
         return None
     return ((host, port), dbname)
+
+
+def sql_deadline_past_root(budget):
+    """Lower bound (ms) by which the SQL deadline outlives the monotonic root, or None.
+
+    Isolated PG16 shares this host's clock. Reading monotonic time first means a
+    preempted observer can only understate, never invent, an extension.
+    """
+    deadline = getattr(budget, "deadline", None)
+    if not isinstance(deadline, datetime) or deadline.tzinfo is None:
+        return None
+    root_remaining = budget._monotonic_deadline - time.monotonic()
+    return ((deadline - datetime.now(UTC)).total_seconds() - root_remaining) * 1000
 
 
 def wait_observation(query, trusted=True, peer_intervals=()):
@@ -472,11 +488,13 @@ class TimingProbe:
                 operation = self.operation.get()
                 if operation is not None and hasattr(budget, "_monotonic_deadline"):
                     init_end = self.now()
+                    past_root = sql_deadline_past_root(budget)
                     with self.lock:
                         operation["_budgets"].append(budget)
                         self.budget_observations[budget] = {"init_start_ms": start,
                             "init_end_ms": init_end,
                             "initial_monotonic_deadline_ms": (budget._monotonic_deadline - self.origin) * 1000,
+                            "initial_sql_deadline_past_root_ms": past_root,
                             "_initial_sql_deadline": getattr(budget, "deadline", None)}
         self.patch.setattr(NativeIntakeCommandBudget, "__init__", budget_init)
 
