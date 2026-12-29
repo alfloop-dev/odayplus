@@ -448,11 +448,14 @@ def _nonce_reuse_errors(
 def _recognizable_issuance(record: Any) -> bool:
     """Recognize native receipts and pre-schema nonce audit records, never lost markers.
 
-    The older nonce audit writer omitted schema_version and receipt, but still
-    recorded state and both approval digests. An explicit damaged field is not
+    Older nonce audits omitted schema_version/receipt (and sometimes state),
+    but retained both approval digests. An explicit damaged field is not
     that legacy format. Reconciliation separately requires durable evidence.
     """
-    if not isinstance(record, dict) or record.get("state") not in ("issuing", *_NO_RETRY_STATES):
+    if not isinstance(record, dict):
+        return False
+    legacy_nonce_only = "schema_version" not in record and "state" not in record and "receipt" not in record
+    if not legacy_nonce_only and record.get("state") not in ("issuing", *_NO_RETRY_STATES):
         return False
     if not all(
         isinstance(record.get(field), str) and SHA256_DIGEST_PATTERN.fullmatch(record[field])
@@ -467,6 +470,8 @@ def _recognizable_issuance(record: Any) -> bool:
     if not isinstance(receipt, dict) or "lease_id" not in receipt:
         return False
     lease_id = receipt["lease_id"]
+    if "lease_state_uncertain" in receipt and not isinstance(receipt["lease_state_uncertain"], bool):
+        return False
     if "related_lease_ids" in receipt:
         ids = receipt["related_lease_ids"]
         if not isinstance(ids, list) or not ids or not all(
@@ -495,9 +500,11 @@ def _receipt_is_replaceable(task: dict[str, Any], fingerprint: str) -> bool:
     approval's receipt needs an intact history to be moved to.
     """
     current = task.get(ISSUANCE_FIELD)
-    if current is None:
+    if ISSUANCE_FIELD not in task:
         return True
-    if isinstance(current, dict) and current.get("request_fingerprint") == fingerprint:
+    if not _recognizable_issuance(current):
+        return False
+    if current.get("request_fingerprint") == fingerprint:
         return current.get("state") in ("issuing", *_NO_RETRY_STATES)
     return _issuance_history(task) is not None
 
@@ -1197,15 +1204,23 @@ def _record_blocked(
         previous_receipt = previous.get("receipt")
         if isinstance(previous_receipt, dict):
             lease_id = lease_id or previous_receipt.get("lease_id")
+            previous_ids = previous_receipt.get("related_lease_ids", [])
+            if isinstance(previous_ids, list):
+                lease_ids = [*(lease_ids or []), *previous_ids]
+            else:
+                lease_state_uncertain = True
             lease_state_uncertain = lease_state_uncertain or previous_receipt.get("lease_state_uncertain") is True
     safe_ids = sorted({
         value for value in [lease_id, *(lease_ids or [])]
         if isinstance(value, str) and LEASE_ID_PATTERN.fullmatch(value)
     })
-    if len(safe_ids) == 1:
-        record["receipt"]["lease_id"] = safe_ids[0]
-    elif safe_ids:
-        record["receipt"]["related_lease_ids"] = safe_ids
+    if isinstance(lease_id, str) and LEASE_ID_PATTERN.fullmatch(lease_id):
+        record["receipt"]["lease_id"] = lease_id
+    related_ids = [value for value in safe_ids if value != record["receipt"]["lease_id"]]
+    if related_ids:
+        # These are lookup pointers, not claims that another approval's lease
+        # has this refusal's request identity or signature/nonce digests.
+        record["receipt"]["related_lease_ids"] = related_ids
     if lease_state_uncertain:
         record["receipt"]["lease_state_uncertain"] = True
     if not _receipt_is_replaceable(task, fingerprint):
@@ -1824,9 +1839,7 @@ def process_release_lease_issuance(
                 state_store, task_id, task
             )
             known_lease_ids = [
-                lease_id for record in durable_records
-                if _has_exact_lease_ownership(record.get("lease"), task_id, request)
-                for lease_id in _claimed_lease_ids(record)
+                lease_id for record in durable_records for lease_id in _claimed_lease_ids(record)
             ]
         except (LeaseError, Exception):
             changed = _record_blocked(
@@ -2167,12 +2180,15 @@ def process_release_lease_issuance(
                             else request.get(LINEAGE_RECOVERY_FIELD)
                         ),
                     )
-                    known_lease_ids = [lease["lease_id"]]
+                    known_lease_ids.append(lease["lease_id"])
                     # Later checks compare with what the store really holds.
                     durable_record = state_store.get(lease["lease_id"])
                     if not _is_unused_record(durable_record) or durable_record["lease"] != lease:
                         raise LeaseError("durable record does not hold the issued lease")
-                except (LeaseError, ValueError):
+                except Exception:
+                    # Even a lost persistence acknowledgement is terminal for
+                    # this nonce. Keep the returned id, or explicit uncertainty
+                    # when issuance could not return one; never infer no write.
                     del private_key
                     changed = _record_blocked(
                         config,
@@ -2182,6 +2198,7 @@ def process_release_lease_issuance(
                         fingerprint,
                         settings,
                         ["lease issuance or durable GCS CAS failed"],
+                        lease_id=lease["lease_id"] if lease is not None else None,
                         lease_ids=known_lease_ids,
                         lease_state_uncertain=lease is None,
                         commit_status=commit_status,
@@ -2413,7 +2430,7 @@ def process_release_lease_issuance(
             continue
 
         if post_errors:
-            if _has_exact_lease_ownership(lease, task_id, request):
+            if any(error != _LEASE_LOOKUP_FAILED for error in post_errors) and _has_exact_lease_ownership(lease, task_id, request):
                 _revoke_unused_lease(state_store, durable_record, reason="approval or release preconditions changed before dispatch")
             blocked_record = dict(issued_record)
             blocked_record["state"] = "blocked"

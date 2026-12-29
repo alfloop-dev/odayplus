@@ -10,6 +10,8 @@ and one revoked.
 
 from __future__ import annotations
 
+import copy
+import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -345,8 +347,9 @@ def test_admission_refuses_a_state_directory_that_does_not_exist(tmp_path: Path)
     assert "refusing to create a throwaway store" in str(excinfo.value)
 
 
-def test_gcs_state_store_uses_generation_cas(monkeypatch, keys) -> None:
-    """Hosted admission and Supervisor share one remote, replay-safe store."""
+@pytest.fixture
+def gcs_store(monkeypatch):
+    """An isolated GCS transport; transitions use the native generation CAS."""
 
     class NotFound(Exception):
         pass
@@ -400,14 +403,103 @@ def test_gcs_state_store_uses_generation_cas(monkeypatch, keys) -> None:
     from google.cloud import storage
 
     monkeypatch.setattr(storage, "Client", Client)
+    return LeaseStateStore("gs://lease-bucket/release-leases"), records, Blob
+
+
+def test_gcs_state_store_uses_generation_cas(gcs_store, keys) -> None:
+    """Hosted admission and Supervisor share one remote, replay-safe store."""
+    store, _, _ = gcs_store
     private_key, _ = keys
-    store = LeaseStateStore("gs://lease-bucket/release-leases")
     lease = issued(private_key, store)
     assert store.get(lease["lease_id"])["state"] == STATE_ISSUED
     store.consume(lease, consumed_by="gha:staging")
     assert store.get(lease["lease_id"])["state"] == STATE_CONSUMED
     with pytest.raises(LeaseStateError, match="replay"):
         store.consume(lease, consumed_by="gha:staging-replay")
+
+
+@pytest.mark.parametrize("backend", ["local", "gcs"])
+@pytest.mark.parametrize("field", ["signature", "issued_by", "approval_id", "revoked_reason"])
+def test_revoke_compares_complete_observation_at_native_write_boundary(
+    keys, store, gcs_store, monkeypatch, backend, field,
+) -> None:
+    """A mutation after reconciliation must survive both rounds unchanged."""
+    if backend == "gcs":
+        store = gcs_store[0]
+    lease = issued(keys[0], store)
+    expected = copy.deepcopy(store.get(lease["lease_id"]))
+    twin = copy.deepcopy(expected)
+    if field == "signature":
+        twin["lease"]["signature"]["value"] = "00" * 64
+    else:
+        twin[field] = "concurrent-writer"
+    if backend == "local":
+        from delivery_toolchain.release import release_lease as native
+
+        flock = native.fcntl.flock
+        locks = []
+
+        def lock(fd, operation):
+            result = flock(fd, operation)
+            if operation == native.fcntl.LOCK_EX:
+                # Change only after the native transition has acquired its lock,
+                # not during an integration-layer guard get.
+                store._path(lease["lease_id"]).write_text(json.dumps(twin))
+                locks.append(True)
+            return result
+
+        monkeypatch.setattr(native.fcntl, "flock", lock)
+    else:
+        read = store._remote._read
+
+        def latest(lease_id):
+            # Change just before the native transition reads its generation.
+            blob = store._remote._blob(lease_id)
+            blob.reload()
+            blob.upload_from_string(json.dumps(twin), if_generation_match=blob.generation)
+            return read(lease_id)
+
+        monkeypatch.setattr(store._remote, "_read", latest)
+    for _ in range(2):
+        with pytest.raises(LeaseStateError, match="changed since reconciliation"):
+            store.revoke(lease, reason="stale judgment", expected_record=expected)
+        assert store.get(lease["lease_id"]) == twin
+    if backend == "local":
+        assert len(locks) == 2
+
+
+def test_revoke_preserves_a_gcs_write_after_the_observed_generation(keys, gcs_store, monkeypatch) -> None:
+    store, records, Blob = gcs_store
+    lease = issued(keys[0], store)
+    expected = store.get(lease["lease_id"])
+    name = store._remote._blob(lease["lease_id"]).name
+    twin = dict(expected, issued_by="concurrent-writer")
+    upload = Blob.upload_from_string
+
+    def raced_upload(blob, payload, **kwargs):
+        # A write AFTER the native read still must fail the original generation.
+        records[name] = (json.dumps(twin), records[name][1] + 1)
+        return upload(blob, payload, **kwargs)
+
+    monkeypatch.setattr(Blob, "upload_from_string", raced_upload)
+    for _ in range(2):
+        with pytest.raises(LeaseStateError, match="concurrently|since reconciliation"):
+            store.revoke(lease, reason="stale generation", expected_record=expected)
+        assert store.get(lease["lease_id"]) == twin
+
+
+@pytest.mark.parametrize("backend", ["local", "gcs"])
+def test_exact_observation_can_revoke_once(keys, store, gcs_store, backend) -> None:
+    if backend == "gcs":
+        store = gcs_store[0]
+    lease = issued(keys[0], store)
+    observed = copy.deepcopy(store.get(lease["lease_id"]))
+    revoked = store.revoke(lease, reason="confirmed", expected_record=observed)
+    assert revoked["state"] == STATE_REVOKED
+    assert observed["state"] == STATE_ISSUED
+    with pytest.raises(LeaseStateError):
+        store.revoke(lease, reason="again", expected_record=observed)
+    assert store.get(lease["lease_id"]) == revoked
 
 
 def test_gcs_state_store_fails_closed_when_bucket_is_missing(monkeypatch) -> None:
