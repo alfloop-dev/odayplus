@@ -1377,9 +1377,11 @@ def _merge_worktree_leases(base: dict[str, Any] | None, disk: Any, mem: Any) -> 
     """Merge worktree leases, keeping what any writer saw published under each.
 
     That a branch was on origin stays true for its lease however old the snapshot
-    is that gets saved next. It is a fact about that one lease: another task, or a
-    later lease of the same task, does not inherit it. Without a ``base`` nobody
-    knows what this writer changed, and its own leases stand.
+    is that gets saved next. It is a fact about that one lease, which is recognised
+    by everything its allocation recorded: another task does not inherit it, and
+    neither does a later lease of the same task, even one made for the same event
+    in the same second. Without a ``base`` nobody knows what this writer changed,
+    and its own leases stand.
     """
     disk = {task_id: lease for task_id, lease in disk.items() if isinstance(lease, dict)} if isinstance(disk, dict) else {}
     mem = {task_id: lease for task_id, lease in mem.items() if isinstance(lease, dict)} if isinstance(mem, dict) else {}
@@ -1392,10 +1394,7 @@ def _merge_worktree_leases(base: dict[str, Any] | None, disk: Any, mem: Any) -> 
             for other in (disk.get(task_id), mem.get(task_id))
             if other
             and other.get(REMOTE_BRANCH_OBSERVED_FIELD)
-            and all(
-                other.get(field) == lease.get(field)
-                for field in ("branch", "path", "last_queue_event_id", "last_used_at")
-            )
+            and _lease_version(other) == _lease_version(lease)
         ]
         if seen:
             lease[REMOTE_BRANCH_OBSERVED_FIELD] = min(seen, key=str)

@@ -1624,6 +1624,9 @@ class WorktreeLeasePublicationMergeTests(unittest.TestCase):
 
     SEEN = "2026-12-29T01:00:00Z"
     LATER = "2026-12-29T02:00:00Z"
+    OTHER_ALLOCATION = {
+        "base_sha": "b" * 40, "workspace_launch_head": "b" * 40, "repository_id": "odayplus", "base_ref": "origin/main",
+    }
 
     def setUp(self) -> None:
         tmpdir = tempfile.TemporaryDirectory()
@@ -1638,6 +1641,7 @@ class WorktreeLeasePublicationMergeTests(unittest.TestCase):
         return {
             "task_id": task_id, "branch": f"task/{task_id}", "path": f"/worktrees/{task_id}",
             "last_queue_event_id": f"evt-{task_id}", "last_used_at": "2026-12-29T00:00:00Z",
+            "repository_id": "pantheon", "base_ref": "origin/dev", "base_sha": "a" * 40,
             "workspace_launch_head": "a" * 40, **fields,
         }
 
@@ -1660,6 +1664,12 @@ class WorktreeLeasePublicationMergeTests(unittest.TestCase):
             ("observed", {"T-1": old, "T-2": other}, {"T-1": self._seen(old), "T-2": other}),
             ("observed, then leased again", {"T-1": self._seen(old)}, {"T-1": new}),
             ("observed, then the same event ran again", {"T-1": self._seen(old)}, {"T-1": same_event_again}),
+            # A lease made for the same event, branch and path within the same second.
+            *(
+                (f"observed, then a new lease with another {field}", {"T-1": self._seen(old)},
+                 {"T-1": self._lease(**{field: value})})
+                for field, value in self.OTHER_ALLOCATION.items()
+            ),
             ("observed, then cleared", {"T-1": self._seen(old), "T-2": other}, {"T-2": other}),
             ("leased and observed since", {"T-2": other}, {"T-1": self._seen(old), "T-2": other}),
         ):
@@ -1691,23 +1701,48 @@ class WorktreeLeasePublicationMergeTests(unittest.TestCase):
                             runtime_state.load_runtime_state(self.config)["worker_worktrees"]["leases"], now
                         )
 
-    def test_a_writer_keeps_its_own_change_and_the_other_observation(self) -> None:
+    def test_interleaved_writers_of_one_lease_keep_the_first_observation(self) -> None:
         lease, other = self._lease(), self._lease("T-2")
-        relaunched = self._lease(workspace_launch_head="b" * 40)
         self._write(lambda leases: leases.update({"T-1": lease, "T-2": other}))
         state = runtime_state.load_runtime_state(self.config)
         self._write(lambda leases: leases.update({"T-1": self._seen(lease, self.LATER)}))
-        state["worker_worktrees"]["leases"].update({"T-1": relaunched, "T-2": self._seen(other)})
+        state["worker_worktrees"]["leases"]["T-2"] = self._seen(other)
         runtime_state.save_runtime_state(self.config, state)
-        self.assertEqual(self._saved(), {"T-1": self._seen(relaunched, self.LATER), "T-2": self._seen(other)})
+        self.assertEqual(self._saved(), {"T-1": self._seen(lease, self.LATER), "T-2": self._seen(other)})
         # The first observation stands, and the saving writer sees the result.
         self._write(lambda leases: leases["T-1"].update({runtime_state.REMOTE_BRANCH_OBSERVED_FIELD: self.SEEN}))
         runtime_state.save_runtime_state(self.config, state)
-        self.assertEqual(state["worker_worktrees"]["leases"]["T-1"], self._seen(relaunched))
+        self.assertEqual(state["worker_worktrees"]["leases"]["T-1"], self._seen(lease))
+        self.assertEqual(
+            runtime_state.load_runtime_state(self.config)["worker_worktrees"]["leases"], self._saved()
+        )
         # Its own clearing stands as well.
         state["worker_worktrees"]["leases"].pop("T-1")
         runtime_state.save_runtime_state(self.config, state)
         self.assertEqual(self._saved(), {"T-2": self._seen(other)})
+
+    def test_a_new_lease_made_in_the_same_second_does_not_inherit_an_observation(self) -> None:
+        """The writer leases anew while another one records what it saw under the old lease."""
+        old = self._lease()
+        for field, value in self.OTHER_ALLOCATION.items():
+            for read_before in (True, False):
+                with self.subTest(field, read_before=read_before):
+                    self.state_path.unlink(missing_ok=True)
+                    self._write(lambda leases: leases.update({"T-1": old}))
+                    state = (
+                        runtime_state.load_runtime_state(self.config) if read_before else runtime_state.default_state()
+                    )
+                    self._write(lambda leases: leases.update({"T-1": self._seen(old)}))
+                    new = self._lease(**{field: value})
+                    state["worker_worktrees"]["leases"]["T-1"] = deepcopy(new)
+                    for _ in range(2):
+                        runtime_state.save_runtime_state(self.config, state)
+                        self.assertEqual(self._saved(), {"T-1": new})
+                        state = runtime_state.load_runtime_state(self.config)
+                    # What is seen under the new lease is its own, and stays.
+                    state["worker_worktrees"]["leases"]["T-1"] = self._seen(new, self.LATER)
+                    runtime_state.save_runtime_state(self.config, state)
+                    self.assertEqual(self._saved(), {"T-1": self._seen(new, self.LATER)})
 
     def test_a_writer_that_read_nothing_still_keeps_the_observation(self) -> None:
         self._write(lambda leases: leases.update({"T-1": self._seen(self._lease()), "T-2": self._lease("T-2")}))

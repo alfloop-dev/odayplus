@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import functools
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -11,7 +13,7 @@ import tempfile
 import time
 import unittest
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -1268,7 +1270,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             mock.patch.object(github_bus, "pr_merge_admission", self._pr_merge_admission_stub)
         )
 
-        real_run_gh_process = github_bus.run_gh_process
+        real_run_gh_process = self.real_run_gh_process = github_bus.run_gh_process
 
         def _run_gh_process(args: list[str], **kwargs: Any) -> Any:
             prefix = f"repos/{self.REPO_SLUG}/activity?"
@@ -2304,6 +2306,15 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         def request(**fields):
             return lambda state: state["workers"][run_id]["request_snapshot"]["metadata"].update(fields)
 
+        def dispatched(**fields):
+            return lambda state: state["workers"][run_id]["request_snapshot"].update(fields)
+
+        def event_with(**fields):
+            return lambda event: {**event, **fields}
+
+        def everywhere(**fields):
+            return both(lease(**fields), worker(**fields), request(**fields))
+
         def both(*edits):
             return lambda *args: [edit(*args) for edit in edits]
 
@@ -2337,7 +2348,10 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
 
         launch_head = self._git("rev-parse", "HEAD", cwd=worktree_path)
         past = "2020-01-01T00:00:00Z"
+        future = "2099-01-01T00:00:00Z"
         naive = "2099-01-01T00:00:00"
+        started_at = runtime_state._proven_time(ctx["state"]["workers"][run_id]["started_at"])
+        after_start = common.isoformat_utc(started_at + timedelta(seconds=1))
         self.assertEqual(reconciled_next(), note)
         refusals: dict[str, dict[str, Any]] = {
             "caller passes no runtime state": {"with_state": False},
@@ -2351,6 +2365,30 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             "event key empty": {"edit_event": lambda event: {**event, "event_key": ""}},
             "event for another agent": {
                 "edit_event": lambda event: {**event, "target_agent": "claude", "target_display_name": "Claude"}
+            },
+            # One field alone contradicts the rest of the same event and run.
+            "event launches another agent under this name": {"edit_event": event_with(target_agent="claude")},
+            "event names no agent": {"edit_event": event_with(target_agent="")},
+            "event names another agent than it launches": {"edit_event": event_with(target_display_name="Claude")},
+            "event has no agent name": {"edit_event": event_with(target_display_name=None)},
+            "run belongs to another agent": {"edit_state": worker(logical_agent_id="claude")},
+            "run was launched for another agent": {"edit_state": request(logical_agent_id="claude")},
+            "run was launched under another name": {"edit_state": request(target_display_name="Claude")},
+            "run was launched for another task": {"edit_state": dispatched(task_id="T-OTHER")},
+            "event carries another task": {"edit_event": queued(id="T-OTHER")},
+            "event and run carry different tasks": {"edit_event": queued(title="Another card")},
+            "event queued after its run started": {"edit_event": event_with(created_at=after_start)},
+            "event queued in the future": {"edit_event": event_with(created_at=future)},
+            "event queue time is malformed": {"edit_event": event_with(created_at="soon")},
+            "event queue time has no time zone": {"edit_event": event_with(created_at="2020-01-01T00:00:00")},
+            "attempted before it was queued": {"edit_state": record(last_attempt_at=past)},
+            "attempt time unknown": {"edit_state": record(last_attempt_at=None)},
+            "started before it was attempted": {"edit_state": worker(started_at=past)},
+            "started in the future": {"edit_state": worker(started_at=future)},
+            "leased before it started": {"edit_state": record(lease_acquired_at=past)},
+            "every time in the future": {
+                "edit_event": event_with(created_at=future),
+                "edit_state": both(worker(started_at=future), record(last_attempt_at=future, lease_acquired_at=future)),
             },
             "queued after the task had started": {"edit_event": queued(status="in_progress")},
             "queued with a published head": {"edit_event": queued(head="a" * 40)},
@@ -2388,17 +2426,25 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
             "run on another path": {"edit_state": worker(workspace_path=str(self.repo_root))},
             "launched on another branch": {"edit_state": request(workspace_branch="task/OTHER")},
             "launched on another path": {"edit_state": request(workspace_path=str(self.repo_root))},
+            **{
+                f"{name} {field} drifted": {"edit_state": edit(**{field: value})}
+                for field, value in (
+                    ("repository_id", "another-repository"), ("base_ref", "origin/main"), ("base_sha", "b" * 40),
+                )
+                for name, edit in (("lease", lease), ("run", worker), ("request", request))
+            },
+            "repository unknown everywhere": {"edit_state": everywhere(repository_id=None)},
+            "another repository everywhere": {"edit_state": everywhere(repository_id="another-repository")},
             "launch head unproven": {"edit_state": lease(workspace_launch_head=None)},
             "request launch head unproven": {"edit_state": request(workspace_launch_head=None)},
             "lease launch head drifted": {"edit_state": lease(workspace_launch_head="b" * 40)},
             "request launch head drifted": {"edit_state": request(workspace_launch_head="b" * 40)},
-            "request base drifted": {"edit_state": request(base_sha="b" * 40)},
             # All four agree, on something that names no commit of this checkout.
             **{
                 f"launch commits all {name}": {
                     "edit_state": both(
-                        lease(workspace_launch_head=value, base_sha=value),
-                        request(workspace_launch_head=value, base_sha=value),
+                        everywhere(base_sha=value), lease(workspace_launch_head=value),
+                        request(workspace_launch_head=value),
                     )
                 }
                 for name, value in (
@@ -2545,101 +2591,298 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         self._terminate_tracked_worker(ctx["pid"], ctx["child_pid"], timeout=5.0)
         self._assert_no_checkout_leakage()
 
-    def test_missing_branches_share_one_bounded_recheck_ahead_of_the_queue(self) -> None:
+    def test_a_first_execution_must_still_hold_when_its_excuse_is_used(self) -> None:
         note = "Working towards the first push"
-        ctx = self.launch_first_dispatch_before_first_push("T-COST", progress_note=note)
-        task_id, state = ctx["task_id"], ctx["state"]
-        self.run_dispatch_round(state)
-        others = [f"T-MISSING-{index}" for index in range(12)]
+        ctx = self.launch_first_dispatch_before_first_push("T-DURING", progress_note=note)
+        task_id, branch, run_id, event_id = (ctx[key] for key in ("task_id", "branch", "run_id", "event_id"))
+        warning = self._exact_missing_branch_warning(task_id)
         board_text = self.status_path.read_text(encoding="utf-8")
-        real_branches, real_process = dispatch_engine._remote_branch_names, github_bus.run_git_network_process
+        real_lists, real_gh = dispatch_engine._remote_branch_names, github_bus.run_gh_process
 
-        def cost(cards: list[str], case_state: dict[str, Any]) -> tuple[int, int]:
-            board = json.loads(board_text)
-            board["tasks"].extend(
-                self._make_task(card, status="blocked" if index % 2 else "in_progress")
-                for index, card in enumerate(cards)
+        def push(_state=None) -> None:
+            self._git("push", "origin", f"HEAD:refs/heads/{branch}", cwd=ctx["worktree_path"])
+
+        def push_and_delete(_state=None) -> None:
+            push()
+            self._git("push", "origin", f":refs/heads/{branch}")
+            self._git("update-ref", "-d", f"refs/remotes/origin/{branch}")
+
+        def run_field(**fields):
+            return lambda state: state["workers"][run_id].update(fields)
+
+        def record_field(**fields):
+            return lambda state: state["queue"]["events"][event_id].update(fields)
+
+        def second_holder(state) -> None:
+            state["workers"]["run-second"] = {**state["workers"][run_id], "run_id": "run-second"}
+
+        def new_lease(state) -> None:
+            state["worker_worktrees"]["leases"][task_id]["workspace_launch_head"] = "b" * 40
+
+        def leave_branch(_state) -> None:
+            self._git("checkout", "--detach", cwd=ctx["worktree_path"])
+
+        def nothing(_state) -> None:
+            return None
+
+        def poll(at: str, change, *, activity: str = "complete", failing_list: int = 0) -> tuple[str, list[str], bool]:
+            """One poll in which ``change`` happens right before the named remote read."""
+            state = copy.deepcopy(ctx["state"])
+            self.status_path.write_text(board_text, encoding="utf-8")
+            self.activity = activity
+            reads: list[str] = []
+
+            def before(kind: str) -> str:
+                reads.append(f"{kind} {sum(name.startswith(kind) for name in reads) + 1}")
+                if reads[-1] == at:
+                    change(state)
+                return reads[-1]
+
+            def lists(*args):
+                return None if before("list") == f"list {failing_list}" else real_lists(*args)
+
+            def gh(args, **kwargs):
+                before("history")
+                return real_gh(args, **kwargs)
+
+            with (
+                mock.patch.object(dispatch_engine, "_remote_branch_names", side_effect=lists),
+                mock.patch.object(github_bus, "run_gh_process", side_effect=gh),
+            ):
+                self._reality_round(state)
+            observed = "remote_branch_observed_at" in state["worker_worktrees"]["leases"][task_id]
+            # Back to a branch nobody ever pushed.
+            self._git("checkout", branch, cwd=ctx["worktree_path"])
+            if branch in self._remote_heads():
+                self._git("push", "origin", f":refs/heads/{branch}")
+            self._git("update-ref", "-d", f"refs/remotes/origin/{branch}")
+            self.origin_activity_path.unlink(missing_ok=True)
+            return self.task_record(task_id)["next"], reads, observed
+
+        calm = ["list 1", "list 2", "history 1", "history 2"]
+        settled = [*calm, "list 3"]
+        self.assertEqual(poll("never", nothing), (note, calm, False))
+        past = "2020-01-01T00:00:00Z"
+        for name, change in (
+            ("run lease expired", run_field(lease_expires_at=past)),
+            ("queue lease expired", record_field(lease_expires_at=past)),
+            ("process exited", run_field(pid=None)),
+            ("event moved to another run", record_field(run_id="run-other", lease_owner="run-other")),
+            ("a second run holds the event", second_holder),
+            ("the worktree was leased anew", new_lease),
+            ("the checkout left the branch", leave_branch),
+        ):
+            for at in ("list 2", "history 1", "history 2") if name == "process exited" else ("history 2",):
+                with self.subTest(name, during=at):
+                    self.assertEqual(poll(at, change), (warning, settled, False))
+        # Pushed and deleted at any moment before the record's last answer: it
+        # was published, it is gone, and the lease remembers that.
+        for at in ("list 2", "history 1", "history 2"):
+            with self.subTest("pushed and deleted", during=at):
+                self.assertEqual(poll(at, push_and_delete), (warning, settled, True))
+        with self.subTest("pushed and deleted, history unreadable"):
+            self.assertEqual(poll("history 1", push_and_delete, activity="unreadable"), (warning, settled, False))
+        # Pushed and still there is never called missing, whatever the record says.
+        self.assertEqual(poll("list 2", push), (note, calm, True))
+        for at in ("history 1", "history 2", "list 3"):
+            with self.subTest("pushed", during=at):
+                activity = "unreadable" if at == "list 3" else "complete"
+                self.assertEqual(poll(at, push, activity=activity), (note, settled, True))
+        with self.subTest("no list after an unproven history"):
+            self.assertEqual(
+                poll("never", nothing, activity="unreadable", failing_list=3), (note, settled, False)
             )
-            self.write_board(board)
-            self.activity_reads.clear()
-            with mock.patch.object(dispatch_engine, "_remote_branch_names", side_effect=real_branches) as lists:
-                self._reality_round(case_state)
-            for card in cards:
-                self.assertEqual(self.task_record(card)["next"], self._exact_missing_branch_warning(card))
-            return lists.call_count, len(self.activity_reads)
+        with self.subTest("no second list"):
+            self.assertEqual(poll("never", nothing, failing_list=2), (note, ["list 1", "list 2"], False))
 
-        # One more list for all missing branches; only a live first execution
-        # asks for a history. Cards without a run add no read at all.
-        self.assertEqual(cost([], copy.deepcopy(state)), (2, 2))
-        self.assertEqual(cost(others[:1], copy.deepcopy(state)), (2, 2))
-        self.assertEqual(cost(others, copy.deepcopy(state)), (2, 2))
-        self.assertEqual(self.task_record(task_id)["next"], note)
-        no_runs = copy.deepcopy(state)
-        no_runs["workers"].clear()
-        no_runs["worker_worktrees"]["leases"].clear()
-        self.assertEqual(cost(others, no_runs), (2, 0))
+        # The same with nothing simulated: leases that run out, and a process that
+        # exits, while the remote is being read.
+        with self.subTest("leases ran out for real"):
+            def let_it_expire(state) -> None:
+                soon = datetime.now(UTC).replace(microsecond=0) + timedelta(seconds=1)
+                run_field(lease_expires_at=common.isoformat_utc(soon))(state)
+                time.sleep(max(0.0, (soon - datetime.now(UTC)).total_seconds()) + 0.1)
 
-        # Now every read after the first list hangs until it is cut off. The wait
-        # is the same fixed budget for one card and for many, no card is reported
-        # from an unanswered list, and the same tick still starts new work and
-        # stamps its heartbeat.
+            self.assertEqual(poll("history 1", let_it_expire), (warning, settled, False))
+        with self.subTest("process exited for real"):
+            self.assertEqual(
+                poll(
+                    "history 2",
+                    lambda _state: self._terminate_tracked_worker(ctx["pid"], ctx["child_pid"], timeout=5.0),
+                ),
+                (warning, settled, False),
+            )
+        self._assert_no_checkout_leakage()
+
+    def test_remote_reads_share_one_deadline_however_many_first_executions_are_live(self) -> None:
+        # Every real `git ls-remote` of this process and its children goes through
+        # this wrapper, whichever helper starts it.
+        calls, hang_from = self.tmp_path / "ls-remote.log", self.tmp_path / "hang-from"
+        wrapper = self.bin_dir / "git"
+        real_git = shutil.which("git")
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            'case " $* " in *" ls-remote "*)\n'
+            f'  echo "$*" >> "{calls}"\n'
+            f'  if [ -f "{hang_from}" ] && [ "$(wc -l < "{calls}")" -ge "$(cat "{hang_from}")" ]; then sleep 120; fi;;\n'
+            "esac\n"
+            f'exec "{real_git}" "$@"\n',
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o755)
+        slots = [f"codex_slot_{index}" for index in range(1, 6)]
+        self.config["account_pools"]["codex_main"]["max_concurrent"] = len(slots)
+        self.config["agents"]["codex"]["worker_slots"] = slots
+        for slot in slots[3:]:
+            self.config["agents"][slot] = {**self.config["agents"]["codex_slot_1"], "id": slot, "slot_id": slot}
+        validated = common.validate_config(copy.deepcopy(self.config), source=self.config_path)
+        self.config_path.write_text(json.dumps(validated, indent=2) + "\n", encoding="utf-8")
+
+        note = "Working towards the first push"
+        first = self.launch_first_dispatch_before_first_push("T-LIVE-1", progress_note=note)
+        state = first["state"]
+        live = ["T-LIVE-1"]
+        # Cards without a run add no read at all. They are on the board only while
+        # it is reconciled: a dispatch round would start the ones in progress.
+        dead = [f"T-MISSING-{index}" for index in range(12)]
+        real_gh = github_bus.run_gh_process
+        real_reconcile = dispatch_engine.reconcile_task_reality
         hang = self.tmp_path / "hang.sh"
         hang.write_text("#!/bin/sh\nsleep 120\n", encoding="utf-8")
         hang.chmod(0o755)
-        self.status_path.write_text(board_text, encoding="utf-8")
+        budget = 6.0
+        measured: dict[str, Any] = {}
+
+        def reconcile(git_hangs_from: int | None, gh_hangs: bool, *args: Any) -> bool:
+            """The real reconcile, with its own remote reads slow and counted."""
+            calls.write_text("", encoding="utf-8")
+            self.activity_reads.clear()
+            hung_gh: list[float] = []
+
+            def gh(gh_args: list[str], *, timeout_seconds: float, **kwargs: Any) -> Any:
+                if not gh_hangs:
+                    return real_gh(gh_args, timeout_seconds=timeout_seconds, **kwargs)
+                hung_gh.append(timeout_seconds)
+                return subprocess_with_deadline([], timeout_seconds=timeout_seconds, gh_binary=str(hang))
+
+            if git_hangs_from:
+                hang_from.write_text(str(git_hangs_from), encoding="utf-8")
+            started = time.monotonic()
+            try:
+                with mock.patch.object(github_bus, "run_gh_process", side_effect=gh):
+                    return real_reconcile(*args)
+            finally:
+                measured.update(
+                    seconds=time.monotonic() - started,
+                    lists=len(calls.read_text(encoding="utf-8").splitlines()),
+                    history=len(hung_gh) if gh_hangs else len(self.activity_reads),
+                )
+                hang_from.unlink(missing_ok=True)
+
+        subprocess_with_deadline = self.real_run_gh_process
+        self._stack.enter_context(
+            mock.patch.dict(os.environ, {"PATH": f"{self.bin_dir}{os.pathsep}{os.environ['PATH']}"})
+        )
+        self.assertEqual(shutil.which("git"), str(wrapper))
+
+        def run_ids() -> dict[str, list[str]]:
+            return {
+                card: [run for run, worker in state["workers"].items() if worker.get("task_id") == card] for card in live
+            }
+
+        def seed_board_with_dead_cards() -> None:
+            self.status_path.write_text(board_text, encoding="utf-8")
+            self._seed_tasks(
+                *(
+                    self._make_task(card, status="blocked" if index % 2 else "in_progress")
+                    for index, card in enumerate(dead)
+                )
+            )
+
+        slowest: dict[tuple[int, str], float] = {}
+        for count in (1, 3):
+            while len(live) < count:
+                card = f"T-LIVE-{len(live) + 1}"
+                self._seed_tasks(self._make_task(card, status="todo"))
+                live.append(card)
+                self.run_dispatch_round(state)
+                worker = next(w for w in state["workers"].values() if w.get("task_id") == card)
+                self._wait_for_worker_ready(worker, timeout=30.0)
+                self.assertEqual(self.task_record(card)["status"], "in_progress")
+            board_text = self.status_path.read_text(encoding="utf-8")
+            launched = run_ids()
+            self.assertEqual([len(runs) for runs in launched.values()], [1] * count)
+            progress = {card: self.task_record(card)["next"] for card in live}
+            for name, git_hangs_from, gh_hangs, lists, history, kept in (
+                ("answering", None, False, 3, count + 1, True),
+                ("second list hangs", 2, False, 2, 0, True),
+                ("history hangs", None, True, 3, None, False),
+                ("history and last list hang", 3, True, 3, None, True),
+            ):
+                with (
+                    self.subTest(name, live=count),
+                    mock.patch.object(dispatch_engine, "TASK_REALITY_RECHECK_BUDGET_SECONDS", budget),
+                ):
+                    seed_board_with_dead_cards()
+                    supervisor.runtime_ai_status.clear_ai_status_caches()
+                    reconcile(git_hangs_from, gh_hangs, self.config, supervisor.load_status(self.config), state)
+                    self.assertEqual(measured["lists"], lists)
+                    if history is not None:
+                        self.assertEqual(measured["history"], history)
+                    else:
+                        # A hung read spends the shared part; the rest are not started.
+                        self.assertLessEqual(measured["history"], 2)
+                    for card in live:
+                        expected = progress[card] if kept else self._exact_missing_branch_warning(card)
+                        self.assertEqual(self.task_record(card)["next"], expected)
+                    slowest[count, name] = measured["seconds"]
+            self.status_path.write_text(board_text, encoding="utf-8")
+        with self.subTest("no live run"):
+            seed_board_with_dead_cards()
+            no_runs = copy.deepcopy(state)
+            no_runs["workers"].clear()
+            no_runs["worker_worktrees"]["leases"].clear()
+            reconcile(None, False, self.config, supervisor.load_status(self.config), no_runs)
+            self.assertEqual((measured["lists"], measured["history"]), (2, 0))
+            for card in (*live, *dead):
+                self.assertEqual(self.task_record(card)["next"], self._exact_missing_branch_warning(card))
+            self.status_path.write_text(board_text, encoding="utf-8")
+        print("reconcile seconds:", {f"{count} live, {name}": round(value, 1) for (count, name), value in slowest.items()})
+        for (count, name), seconds in slowest.items():
+            with self.subTest("bounded", live=count, remote=name):
+                # The budget, and the local reads of a loaded host on top of it.
+                self.assertLess(seconds, budget + max(6.0, 4 * slowest[count, "answering"]))
+
+        # A whole tick with three live executions: the remote hangs from the second
+        # list on, and the tick still starts new work and stamps its heartbeat.
+        control = "T-NEXT"
+        self._seed_tasks(
+            self._make_task(control, status="todo"), *(self._make_task(card, status="blocked") for card in dead)
+        )
         state.pop("task_reality_reconciled_at", None)
         runtime_state.save_runtime_state(self.config, state)
-        budget = {"TASK_REALITY_HISTORY_BUDGET_SECONDS": 1.0, "TASK_REALITY_RECHECK_BUDGET_SECONDS": 1.0}
-        for control, cards in (("T-NEXT-ONE", others[:1]), ("T-NEXT-MANY", others[1:])):
-            limits: list[float] = []
-            waited: list[float] = []
-
-            def hang_until_cut_off(timeout_seconds: float, waited=waited) -> Any:
-                # The child keeps its output open, as a stuck git remote helper does.
-                started = time.monotonic()
-                try:
-                    return real_process(["-c", f"alias.hang=!{hang}", "hang"], timeout_seconds=timeout_seconds)
-                finally:
-                    waited.append(time.monotonic() - started)
-
-            def slow_after_first(args: list[str], *, timeout_seconds: float, limits=limits) -> Any:
-                limits.append(timeout_seconds)
-                if len(limits) == 1:
-                    return real_process(args, timeout_seconds=timeout_seconds)
-                return hang_until_cut_off(timeout_seconds)
-
-            self._seed_tasks(
-                self._make_task(control, status="todo"),
-                *(self._make_task(card, status="blocked") for card in cards),
-            )
-            due = json.loads(self.state_path.read_text(encoding="utf-8"))
-            due.pop("task_reality_reconciled_at", None)
-            self.state_path.write_text(json.dumps(due), encoding="utf-8")
-            started_at = datetime.now(UTC).replace(microsecond=0)
-            with (
-                self.subTest(cards=len(cards)),
-                mock.patch.multiple(dispatch_engine, **budget),
-                mock.patch.object(
-                    github_bus, "run_gh_process",
-                    side_effect=lambda _args, *, timeout_seconds, **_kwargs: hang_until_cut_off(timeout_seconds),
-                ),
-                mock.patch.object(github_bus, "run_git_network_process", side_effect=slow_after_first),
-            ):
-                after, _capture, _reconciled = self._run_supervisor_boot_cycle()
-                self.assertEqual(limits, [60.0, 1.0])
-                self.assertEqual(len(waited), 2)
-                self.assertLess(sum(waited), 2 * sum(budget.values()))
-                self.assertEqual(self.task_record(task_id)["next"], note)
-                for card in cards:
-                    self.assertEqual(self.task_record(card)["next"], "Assignment created")
-                started = [run for run in after["workers"].values() if run.get("task_id") == control]
-                self.assertEqual([run["status"] for run in started], ["running"])
-                self.assertGreaterEqual(
-                    runtime_state._proven_time(after["supervisor"]["last_heartbeat_at"]), started_at
-                )
-                child_pid = self._wait_for_worker_ready(started[0], timeout=30.0)
-                self._terminate_tracked_worker(started[0]["pid"], child_pid, timeout=5.0)
-        self._terminate_tracked_worker(ctx["pid"], ctx["child_pid"], timeout=5.0)
+        started_at = datetime.now(UTC).replace(microsecond=0)
+        measured.clear()
+        with (
+            mock.patch.object(dispatch_engine, "TASK_REALITY_RECHECK_BUDGET_SECONDS", budget),
+            mock.patch.object(
+                dispatch_engine, "reconcile_task_reality", side_effect=functools.partial(reconcile, 2, False)
+            ) as slow,
+        ):
+            after, _capture, _reconciled = self._run_supervisor_boot_cycle()
+        self.assertEqual(slow.call_count, 1)
+        self.assertEqual((measured["lists"], measured["history"]), (2, 0))
+        for card in live:
+            self.assertEqual(self.task_record(card)["next"], progress[card])
+        for card in dead:
+            self.assertEqual(self.task_record(card)["next"], "Assignment created")
+        started = [run for run in after["workers"].values() if run.get("task_id") == control]
+        self.assertEqual([run["status"] for run in started], ["running"])
+        self.assertGreaterEqual(runtime_state._proven_time(after["supervisor"]["last_heartbeat_at"]), started_at)
+        state = after
+        self.assertEqual(run_ids(), launched)
+        self._wait_for_worker_ready(started[0], timeout=30.0)
+        self._cleanup_active_workers(timeout=5.0)
         self._assert_no_checkout_leakage()
 
     def test_a_published_branch_that_vanished_is_reported_whoever_saw_it(self) -> None:

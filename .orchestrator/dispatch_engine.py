@@ -105,11 +105,16 @@ MERGE_ROUTE_MAX_ATTEMPTS = 4
 #: Reconciling costs one `gh pr view` per task with a PR, so it runs on its own
 #: cadence rather than every tick. Drift is measured in hours, not seconds.
 TASK_REALITY_RECONCILE_INTERVAL_SECONDS = 900.0
-#: What one reconcile may spend, for all cards together, on asking GitHub whether
-#: a missing branch was ever published, and then on listing the branches again.
-#: Both run before this tick's queue and heartbeat.
-TASK_REALITY_HISTORY_BUDGET_SECONDS = 15.0
-TASK_REALITY_RECHECK_BUDGET_SECONDS = 15.0
+#: What one reconcile may spend, for all cards together, on checking the branches
+#: its first list did not have: a second list, GitHub's record of updates, and at
+#: most one last list. They share this one deadline, and none may use up the part
+#: of the next. All of it runs before this tick's queue and heartbeat.
+TASK_REALITY_RECHECK_BUDGET_SECONDS = 30.0
+
+#: Set on the copy of a card whose event key is rebuilt from a branch list already
+#: read this poll. Not a string, so no stored card can carry it: every other
+#: caller keeps asking origin for the current head.
+_OBSERVED_BRANCH_HEAD: Any = object()
 
 #: Records the exact submitted head a conflicted-review recovery already acted
 #: on. Written by the same canonical commit that moves the status, so repeated
@@ -401,6 +406,8 @@ def _remote_branch_names(timeout_seconds: float = 60.0) -> set[str] | None:
     from common import ROOT as _root
     from github_bus import parse_remote_head_names, run_git_network_process
 
+    if timeout_seconds <= 0:
+        return None
     try:
         proc = run_git_network_process(
             ["-C", str(_root), "ls-remote", "--heads", "origin"], timeout_seconds=timeout_seconds
@@ -526,28 +533,30 @@ def _branch_activity(repository: str, deadline: float, branch: str = "") -> list
     return updates
 
 
-def _branches_ever_published(repository: str, queued_at: dict[str, datetime]) -> dict[str, bool | None]:
+def _branches_ever_published(
+    repository: str, queued_at: dict[str, datetime], deadline: float
+) -> dict[str, bool | None]:
     """Whether each branch was ever on origin, by GitHub's record; None is unproven.
 
     An empty answer alone does not say the record is complete. It counts only
     when the repository's newest updates, read without a gap, reach back past the
     moment the branch's first execution was queued and do not name the branch.
+    Those are read last, so for every branch the answer holds until then.
     """
     if not queued_at:
         return {}
-    deadline = time.monotonic() + TASK_REALITY_HISTORY_BUDGET_SECONDS
+    now = time.monotonic()
+    each_deadline = now + (deadline - now) * 0.75
+    updates_of = {branch: _branch_activity(repository, each_deadline, branch) for branch in queued_at}
     recent = _branch_activity(repository, deadline) or []
     times = [runtime_state._proven_time(update.get("timestamp")) for update in recent]
     reaches_back_to = min(times) if times and None not in times else None
     recent_refs = {update["ref"] for update in recent}
     published: dict[str, bool | None] = {}
     for branch, since in queued_at.items():
-        updates = None
-        if f"refs/heads/{branch}" not in recent_refs:
-            updates = _branch_activity(repository, deadline, branch)
-        if updates or f"refs/heads/{branch}" in recent_refs:
+        if updates_of[branch] or f"refs/heads/{branch}" in recent_refs:
             published[branch] = True
-        elif updates is None or reaches_back_to is None or reaches_back_to > since:
+        elif updates_of[branch] is None or reaches_back_to is None or reaches_back_to > since:
             published[branch] = None
         else:
             published[branch] = False
@@ -555,13 +564,13 @@ def _branches_ever_published(repository: str, queued_at: dict[str, datetime]) ->
 
 
 @_entrypoint
-def _initial_execution_queued_at(
+def _initial_execution(
     config: dict[str, Any],
     state: dict[str, Any],
     task: dict[str, Any],
     task_map: dict[str, dict[str, Any]],
-) -> datetime | None:
-    """When a card's still running first execution was queued, or None if unproven.
+) -> tuple[str, datetime] | None:
+    """A card's still running first execution: its run and when it was queued.
 
     Proven means: the run its first dispatch started is still the live, leased
     owner of exactly this branch, and nothing recorded here shows a push. Every
@@ -569,7 +578,13 @@ def _initial_execution_queued_at(
     a missing one -- a pruned event, say -- is no proof, and neither is a run
     that took over an interrupted one. A push whose local traces are gone is
     left to GitHub's record; see ``_branches_ever_published``.
+
+    Asks nothing of the network: this poll's branch list, which does not have the
+    branch, is what the event key is rebuilt from. So it can be asked again, right
+    before its answer is used.
     """
+    from multi_repo_registry import canonical_repository_id_for_root
+
     task_id = str(task.get("id") or "")
     branch = str(task.get("branch") or "")
     lease = ((state.get("worker_worktrees") or {}).get("leases") or {}).get(task_id)
@@ -594,8 +609,28 @@ def _initial_execution_queued_at(
     queued = (event.get("metadata") or {}).get("task") or {}
     request = worker.get("request_snapshot") or {}
     launch = request.get("metadata") or {}
+    # Launch took the agent from the event's id, the event key names its display
+    # name, and the run recorded both: all of them have to be the card's owner.
+    target_agent = str(event.get("target_agent") or "")
+    owner = str(task.get((config.get("schema") or {}).get("assignee_field", "owner")) or "")
     if (
-        str(event.get("task_id") or "") != task_id
+        not target_agent
+        or {
+            normalize_agent_id(str(agent or ""))
+            for agent in (worker.get("logical_agent_id"), launch.get("logical_agent_id"))
+        }
+        != {normalize_agent_id(target_agent)}
+        or {
+            event.get("target_display_name"),
+            launch.get("target_display_name"),
+            display_name_for(config, target_agent),
+        }
+        != {owner}
+    ):
+        return None
+    if (
+        {event.get("task_id"), queued.get("id"), request.get("task_id")} != {task_id}
+        or launch.get("task") != queued
         or event.get("reason") != REASON_OWNED_READY
         or str(queued.get("status") or "").lower() != "todo"
         or queued.get("head")
@@ -622,6 +657,19 @@ def _initial_execution_queued_at(
         expires_at = runtime_state._proven_time(holder.get("lease_expires_at"))
         if expires_at is None or expires_at <= now:
             return None
+    # Queued, attempted, started, leased: in that order, and not in the future.
+    # The first of these is how far back GitHub's record has to reach.
+    history = [
+        runtime_state._proven_time(moment)
+        for moment in (
+            event.get("created_at"),
+            record.get("last_attempt_at"),
+            worker.get("started_at"),
+            record.get("lease_acquired_at"),
+        )
+    ]
+    if None in history or [*history, now] != sorted([*history, now]):
+        return None
 
     path = str(lease.get("path") or "")
     if (
@@ -629,6 +677,19 @@ def _initial_execution_queued_at(
         or {worker.get("workspace_path"), launch.get("workspace_path")} != {path}
         or worker.get("workspace_mode") != "isolated_worktree"
         or {lease.get("branch"), worker.get("workspace_branch"), launch.get("workspace_branch")} != {branch}
+    ):
+        return None
+    # One repository and base, by all three records of this checkout, and the
+    # repository is the one the registry gives this card now.
+    binding = worker_workspace.worker_task_repository_binding(config, task)
+    if (
+        not binding.resolved
+        or lease.get("repository_id")
+        != canonical_repository_id_for_root(config, binding.root, fallback=binding.repo_id or "pantheon")
+        or any(
+            not lease.get(field) or {worker.get(field), launch.get(field)} != {lease[field]}
+            for field in ("repository_id", "base_ref", "base_sha")
+        )
     ):
         return None
     # Started on its base, by the word of both records of that start: this branch
@@ -641,9 +702,8 @@ def _initial_execution_queued_at(
     if len(launched_from) != 1:
         return None
     launch_head = launched_from.pop()
-    repo_root, _source = worker_workspace.worker_task_repo_root(config, task)
-    checkout = repo_root and worker_workspace._existing_worktree_for_branch(
-        repo_root,
+    checkout = worker_workspace._existing_worktree_for_branch(
+        binding.root,
         branch,
         exclude_root=True,
         protected_paths=worker_workspace.task_protected_paths(task),
@@ -675,11 +735,13 @@ def _initial_execution_queued_at(
     # proves nothing. This is that rule alone, not the supervisor's wrapper: the
     # wrapper also asks whether a new run may start, which the worker's own
     # undecided note denies.
-    if stale_dispatch_skip_message(config, event, task_map) or not _owner_status_promotion_is_only_drift(
-        config, event, task, task_map
+    observed = {**task, _OBSERVED_BRANCH_HEAD: None}
+    observed_map = {**task_map, task_id: observed}
+    if stale_dispatch_skip_message(config, event, observed_map) or not _owner_status_promotion_is_only_drift(
+        config, event, observed, observed_map
     ):
         return None
-    return runtime_state._proven_time(event.get("created_at"))
+    return str(worker.get("run_id")), history[0]
 
 
 def reconcile_task_reality(
@@ -779,10 +841,9 @@ def reconcile_task_reality(
                 _pull_request_record(pr_number, str(this_repo)) if pr_number > 0 else None
             )
 
-    # A worker may push after the list, or even after the evidence of its first
-    # execution, was read. Ask once more, last and for every such card together,
-    # before calling a branch missing. Only that list says whether a branch is
-    # there: no answer is neither present nor missing, and the next poll asks
+    # A worker may push after that list. Ask once more, for every such card
+    # together, before calling a branch missing. Only a list says whether a branch
+    # is there: no answer is neither present nor missing, and the next poll asks
     # anew. An unreadable history merely proves no first execution.
     may_be_pushing = [
         task
@@ -793,31 +854,63 @@ def reconcile_task_reality(
         and str(task.get("status") or "").lower() in {"in_progress", "blocked"}
     ]
     recheck_ids = {str(task[task_id_field]) for task in may_be_pushing}
-    first_executions: dict[str, datetime] = {}
-    for task in may_be_pushing:
+
+    def first_execution(task: dict[str, Any]) -> tuple[str, datetime] | None:
         with contextlib.suppress(Exception):
-            if str(task["status"]).lower() == "in_progress" and (
-                queued_at := _initial_execution_queued_at(config, state, task, task_map)
-            ):
-                first_executions[str(task[task_id_field])] = queued_at
-    ever_published = _branches_ever_published(
-        str(this_repo),
-        {
-            str(task["branch"]): first_executions[str(task[task_id_field])]
+            if str(task["status"]).lower() == "in_progress":
+                return _initial_execution(config, state, task, task_map)
+        return None
+
+    first_executions = {
+        str(task[task_id_field]): execution for task in may_be_pushing if (execution := first_execution(task))
+    }
+    started = time.monotonic()
+    list_end, history_end, recheck_end = (
+        started + TASK_REALITY_RECHECK_BUDGET_SECONDS * share for share in (1 / 3, 2 / 3, 1)
+    )
+    current_branches = _remote_branch_names(list_end - started) if may_be_pushing else None
+    ever_published: dict[str, bool | None] = {}
+    unpublished: set[str] = set()
+    if current_branches is not None and first_executions:
+        # The history is read after the list, so "not there" and "never was" hold
+        # together at the moment it was read: a push and deletion in between is in
+        # it. Every other card is judged by a list again read after the history,
+        # which may have taken long enough for its worker to push.
+        branches = {str(task[task_id_field]): str(task["branch"]) for task in may_be_pushing}
+        ever_published = _branches_ever_published(
+            str(this_repo),
+            {branches[task_id]: queued_at for task_id, (_run_id, queued_at) in first_executions.items()},
+            history_end,
+        )
+        unpublished = {
+            str(task[task_id_field])
             for task in may_be_pushing
             if str(task[task_id_field]) in first_executions
-        },
-    )
-    current_branches = _remote_branch_names(TASK_REALITY_RECHECK_BUDGET_SECONDS) if may_be_pushing else None
+            and ever_published.get(str(task["branch"])) is False
+            and str(task["branch"]) not in current_branches
+            and first_execution(task) == first_executions[str(task[task_id_field])]
+        }
+        if any(
+            task_id not in unpublished and branch not in current_branches for task_id, branch in branches.items()
+        ):
+            current_branches = _remote_branch_names(recheck_end - time.monotonic())
 
     def probe(task: dict[str, Any]) -> dict[str, Any]:
         task_id = str(task[task_id_field])
         branch = str(task.get("branch") or "")
         branch_exists: bool | None = branch in remote_branches
-        published = ever_published.get(branch) if task_id in first_executions else None
-        if task_id in recheck_ids:
+        # Reading all that took time, in which the run may have ended or lost its
+        # lease: what excuses a missing branch has to hold now.
+        still_unpublished = (
+            task_id in unpublished
+            and branch not in (current_branches or ())
+            and first_execution(task) == first_executions[task_id]
+        )
+        if still_unpublished:
+            branch_exists = False
+        elif task_id in recheck_ids:
             branch_exists = None if current_branches is None else branch in current_branches
-        if state is not None and (branch_exists or published):
+        if state is not None and (branch_exists or (task_id in first_executions and ever_published.get(branch))):
             lease = ((state.get("worker_worktrees") or {}).get("leases") or {}).get(task_id)
             if isinstance(lease, dict) and lease.get("branch") == branch:
                 lease.setdefault(runtime_state.REMOTE_BRANCH_OBSERVED_FIELD, utc_now())
@@ -827,7 +920,7 @@ def reconcile_task_reality(
         reality: dict[str, Any] = {
             "pull_request": pull_requests[task_id],
             "branch_exists": branch_exists,
-            "unpublished_initial_execution": published is False,
+            "unpublished_initial_execution": still_unpublished,
             "merge_group_recovery": runtime_ai_status.merge_group_route_recovery_hold(
                 task, status.get("handoffs")
             ),
@@ -3483,6 +3576,13 @@ def stale_dispatch_skip_message(config: dict[str, Any], event: dict[str, Any], t
 
     return None
 
+def _dispatch_branch_head(task: dict[str, Any], task_id: str) -> str | None:
+    """The head an event key names: origin's now, or the one this poll already read."""
+    if _OBSERVED_BRANCH_HEAD in task:
+        return task[_OBSERVED_BRANCH_HEAD]
+    return resolve_task_progress_head(task_id)
+
+
 @_entrypoint
 
 def ready_dispatch_signature(task: dict[str, Any], reason: str, task_map: dict[str, dict[str, Any]]) -> str:
@@ -3504,7 +3604,7 @@ def ready_dispatch_signature(task: dict[str, Any], reason: str, task_map: dict[s
     # task per supervisor cycle, not per signature call.
     task_id = str(task.get("id") or "")
     try:
-        branch_head = resolve_task_progress_head(task_id) if task_id else None
+        branch_head = _dispatch_branch_head(task, task_id) if task_id else None
     except Exception:
         branch_head = None
     signature = {
@@ -3845,7 +3945,7 @@ def build_dispatch_event(task: dict[str, Any], target_agent: str, reason: str, t
     head = (
         str(task.get("head") or "").strip() or None
         if "head" in task
-        else resolve_task_progress_head(task_id)
+        else _dispatch_branch_head(task, task_id)
     )
     def _nonneg(val: Any) -> int:
         try:
