@@ -6,7 +6,9 @@ mocked. Recovery eligibility, persistence, canonical loads and CAS are real.
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
+import os
 import sys
 from contextlib import ExitStack, contextmanager
 from copy import deepcopy
@@ -2440,3 +2442,325 @@ def test_worker_note_on_recoverable_blocker_hands_over_once_and_dispatches_after
     assert len(events) == 1
     assert events[0]["task_id"] == "AUTHORITY-001"
     launch.assert_not_called()
+
+
+def test_misrepaired_wait_restores_decides_and_dispatches_once(board):
+    """Full sequence: misrepaired waiting_for -> restore_wait -> exact decision -> multi-round dispatch."""
+    config, status, path = board
+    seed_misrepaired_wait(config, status, path)
+    assert restore_wait(config, path)
+    restored = json.loads(path.read_text())
+    task = restored["tasks"][0]
+    protected = {key: deepcopy(task.get(key)) for key in ("owner", "reviewer", "branch")}
+    decision = {"legacy_event_id": ai_status._legacy_native_blocker_ref(task["id"], restored["blockers"][0])[1]}
+    assert_settles_and_dispatches_once(config, path, decision)
+    final_task = json.loads(path.read_text())["tasks"][0]
+    assert {key: final_task.get(key) for key in protected} == protected
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    [
+        "multi_clause_role_repair",
+        "role_issue_present",
+        "missing_restored_record",
+        "wrong_restore_agent",
+        "wrong_restore_repaired_ts",
+        "wrong_restore_blocker_ts",
+        "duplicate_unevented_repair",
+        "retargeted_blocker",
+    ],
+)
+def test_misrepaired_wait_negative_cases_stay_blocked_and_never_dispatch(board, tamper):
+    """Any ambiguity, role change, missing restore record or retarget keeps the wait blocked."""
+    config, status, path = board
+    log_path = activity_log_path(path)
+    seed_misrepaired_wait(config, status, path)
+    if tamper == "retargeted_blocker":
+        latest = json.loads(path.read_text())
+        latest["blockers"][0]["retargeted_at"] = "2026-12-27T21:26:45Z"
+        save(path, latest)
+        assert not restore_wait(config, path)
+        return
+    assert restore_wait(config, path)
+    latest = json.loads(path.read_text())
+    rows = [json.loads(line) for line in common.split_jsonl_lines(log_path.read_text(encoding="utf-8")) if line.strip()]
+    if tamper == "multi_clause_role_repair":
+        for row in rows:
+            if row.get("type") == ai_status.ASSIGNMENT_REPAIR_LOG_TYPE:
+                row["message"] = (
+                    "Auto-reconciled task assignment integrity: reviewer Claude -> Codex, "
+                    "waiting_for Orchestrator -> Codex."
+                )
+    elif tamper == "role_issue_present":
+        for row in rows:
+            if row.get("type") == ai_status.ASSIGNMENT_REPAIR_LOG_TYPE:
+                row["issues"].append("reviewer_unavailable:disabled")
+    elif tamper == "missing_restored_record":
+        rows = [row for row in rows if row.get("type") != "task_assignment_waiting_for_restored"]
+    elif tamper == "wrong_restore_agent":
+        for row in rows:
+            if row.get("type") == "task_assignment_waiting_for_restored":
+                row["agent"] = "Codex"
+    elif tamper == "wrong_restore_repaired_ts":
+        for row in rows:
+            if row.get("type") == "task_assignment_waiting_for_restored":
+                row["repaired_event_ts"] = "2026-12-27T21:27:05Z"
+    elif tamper == "wrong_restore_blocker_ts":
+        for row in rows:
+            if row.get("type") == "task_assignment_waiting_for_restored":
+                row["blocker_created_at"] = "2026-12-27T21:26:30Z"
+    elif tamper == "duplicate_unevented_repair":
+        repair = next(row for row in rows if row.get("type") == ai_status.ASSIGNMENT_REPAIR_LOG_TYPE)
+        restore_idx = next(i for i, row in enumerate(rows) if row.get("type") == "task_assignment_waiting_for_restored")
+        rows.insert(restore_idx, deepcopy(repair))
+    log_path.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8")
+    decision = {"legacy_event_id": ai_status._legacy_native_blocker_ref("AUTHORITY-001", latest["blockers"][0])[1]}
+    assert_refused_without_change(latest, path, decision, "roles changed after")
+    assert_never_dispatches(config, path)
+
+
+def test_persist_task_reassignment_receipt_survives_same_text_race_and_failure(board):
+    """Receipt carries the committed event copy for this transaction, never re-reading latest board."""
+    config, status, path = board
+    seed_assigned_card(config, status, path)
+    snapshot = json.loads(path.read_text())
+    failed_receipt = {"stale": "must_be_cleared"}
+    with mock.patch.object(supervisor, "sync_status_pipeline", return_value=False):
+        assert not worker_failure_policy.persist_task_reassignment(
+            config,
+            task_id="AUTHORITY-001",
+            new_owner="Codex",
+            new_reviewer="Claude",
+            message="Same text reassignment",
+            status_snapshot=snapshot,
+            assignment_event_receipt=failed_receipt,
+        )
+    assert failed_receipt == {}
+
+    snapshot = json.loads(path.read_text())
+    real_load = supervisor.load_status
+    seen = {"once": False}
+
+    def hijack_load(cfg):
+        res = real_load(cfg)
+        if not seen["once"]:
+            seen["once"] = True
+            t = res["tasks"][0]
+            ai_status.record_assignment_event(
+                t, task_id="AUTHORITY-001", from_owner="Codex", from_reviewer="Claude",
+                message="Same text reassignment", at="2026-12-27T21:00:00Z",
+            )
+            t["assignment_event"]["event_id"] = "concurrent-other-event"
+        return res
+
+    receipt = {}
+    with (
+        mock.patch.object(supervisor, "sync_status_pipeline", return_value=True),
+        mock.patch.object(supervisor, "load_status", side_effect=hijack_load),
+    ):
+        assert worker_failure_policy.persist_task_reassignment(
+            config,
+            task_id="AUTHORITY-001",
+            new_owner="Codex",
+            new_reviewer="Claude",
+            message="Same text reassignment",
+            status_snapshot=snapshot,
+            assignment_event_receipt=receipt,
+        )
+    assert receipt["assignment_event"]["event_id"] != "concurrent-other-event"
+    assert receipt["assignment_event"]["task_id"] == "AUTHORITY-001"
+
+
+@pytest.mark.parametrize(
+    "blocked_at, event_at, log_before, allowed",
+    [
+        ("2026-12-27T21:26:29.500000Z", "2026-12-27T21:26:29Z", False, False),
+        ("2026-12-27T21:26:29.500000Z", "2026-12-27T21:26:29Z", True, True),
+        ("2026-12-27T21:26:29Z", "2026-12-27T21:26:29.500000Z", False, False),
+        ("2026-12-27T21:26:29Z", "2026-12-27T21:26:29.500000Z", True, True),
+        ("2026-12-27T21:26:29.500000Z", "2026-12-27T21:26:28Z", False, True),
+        ("2026-12-27T21:26:29.500000Z", "2026-12-27T21:26:30Z", False, False),
+    ],
+)
+def test_reviewer_only_reassignment_mixed_timestamp_precision_dispatch(board, blocked_at, event_at, log_before, allowed):
+    config, status, path = board
+    log_path = activity_log_path(path)
+    seed_assigned_card(config, status, path)
+    words = "Reassigned review to Claude: Antigravity is unavailable"
+    event = {
+        "event_schema_version": 1, "event_id": "rev-prec-1", "task_id": "AUTHORITY-001",
+        "at": event_at, "from_owner": "Codex", "to_owner": "Codex",
+        "from_reviewer": "Antigravity", "to_reviewer": "Claude",
+        "message_sha256": hashlib.sha256(words.encode()).hexdigest(),
+    }
+    task = status["tasks"][0]
+    task.update(
+        status="blocked", waiting_for="Orchestrator",
+        assignment_note=words, assignment_event=event, role_change_event=event,
+    )
+    blocker = {
+        "task_id": "AUTHORITY-001", "owner": "Codex", "waiting_for": "Orchestrator",
+        "status": "open", "message": "Precision wait", "created_at": blocked_at,
+    }
+    status["blockers"] = [blocker]
+    status["handoffs"] = [{
+        "task_id": "AUTHORITY-001", "from": "Antigravity", "to": "Claude", "message": words,
+        "status": "done", "created_at": event_at, "assignment_event": event,
+    }]
+    save(path, status)
+    src = {"ts": blocked_at, "agent": "Codex", "type": "blocker", "task_id": "AUTHORITY-001",
+           "message": "Blocked on Orchestrator: Precision wait"}
+    rec = {"ts": event_at, "agent": "Orchestrator", "type": "task_reassigned",
+           "task_id": "AUTHORITY-001", "message": words, "to_reviewer": "Claude",
+           "assignment_event": event}
+    rows = [rec, src] if log_before else [src, rec]
+    log_path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    decision = {"legacy_event_id": ai_status._legacy_native_blocker_ref("AUTHORITY-001", blocker)[1]}
+    if allowed:
+        assert_settles_and_dispatches_once(config, path, decision)
+    else:
+        assert_refused_without_change(status, path, decision, "not proven unchanged|roles changed after")
+        assert_never_dispatches(config, path)
+
+
+def test_display_name_policy_matches_across_cli_dispatch_and_prelaunch(board, monkeypatch):
+    """Agents with id != display_name agree across CLI, assignment checks, dispatch and prelaunch."""
+    config, status, path = board
+    config["agents"] = {
+        "writer": {"id": "writer", "display_name": "AlphaWriter", "provider": "codex", "account_pool": "owner"},
+        "checker": {"id": "checker", "display_name": "CodeReviewer", "provider": "claude", "account_pool": "reviewer"},
+    }
+    config["providers"] = {"codex": {"delivery_mode": "codex"}, "claude": {"delivery_mode": "claude"}}
+    config["ready_dispatcher"]["role_provider_policy"] = {
+        "rules": [
+            {"roles": ["owner"], "providers": ["codex"], "agent_ids": ["writer"]},
+            {"roles": ["reviewer"], "providers": ["claude"], "agent_ids": ["checker"]},
+        ],
+        "unclassified_owned_work": "allow",
+    }
+    cfg_path = path.with_name("config.json")
+    cfg_path.write_text(json.dumps(config), encoding="utf-8")
+    monkeypatch.setenv("ORCH_CONFIG_PATH", str(cfg_path))
+    monkeypatch.setenv("PANTHEON_CONFIG_PATH", str(cfg_path))
+    ai_status.clear_ai_status_caches()
+
+    task = status["tasks"][0]
+    task.update(owner="AlphaWriter", reviewer="CodeReviewer", status="in_progress", priority="P1", task_class="dev")
+    task.pop("waiting_for", None)
+    status["blockers"] = []
+    status["handoffs"] = []
+    status["agents"] = []
+    save(path, status)
+    assert ai_status.role_provider_assignment_block_reason("CodeReviewer", role="reviewer", task=task) is None
+    assert supervisor.task_actor_assignment_block_reason(config, {"workers": {}}, task, "CodeReviewer", role="reviewer") is None
+    assert worker_failure_policy.agent_can_take_task(config, "CodeReviewer", task, role="reviewer", assignment_only=True)
+    owned_task = {**task, "status": "in_progress"}
+    assert dispatch_engine.stale_dispatch_skip_message(
+        config,
+        {"task_id": task["id"], "target_agent": "writer", "target_display_name": "AlphaWriter", "reason": "owned_in_progress_dispatch"},
+        {task["id"]: owned_task},
+    ) is None
+
+    # Ambiguous display name fails closed across all surfaces.
+    ambig = deepcopy(config)
+    ambig["agents"]["checker2"] = {"id": "checker2", "display_name": "CodeReviewer", "provider": "claude", "account_pool": "other"}
+    assert not worker_failure_policy.agent_can_take_task(ambig, "CodeReviewer", task, role="reviewer", assignment_only=True)
+    assert supervisor.task_actor_assignment_block_reason(ambig, {"workers": {}}, task, "CodeReviewer", role="reviewer") is not None
+    assert dispatch_engine.stale_dispatch_skip_message(
+        ambig,
+        {"task_id": task["id"], "target_agent": "checker", "target_display_name": "CodeReviewer", "reason": "review_ready_dispatch"},
+        {task["id"]: {**task, "status": "review"}},
+    ) is not None
+
+    with clock("2026-12-27T21:26:29Z"):
+        decision = native_blocker(status, path, "Display name wait", versioned=False, actor="AlphaWriter")
+    latest = json.loads(path.read_text())
+    runtime = {"workers": {}, "queue": {"events": {}}}
+    with dispatch_boundary(config) as (events, _audit, launch):
+        dispatch(config, agent_id="writer", state=runtime)
+        assert events == []
+        orchestrator_note(latest, path, "Exact decision", **decision)
+        dispatch(config, agent_id="writer", state=runtime)
+        dispatch(config, agent_id="writer", state=runtime)
+        assert_refused_without_change(latest, path, decision, "resolved")
+        dispatch(config, agent_id="writer", state=runtime)
+    assert [event["task_id"] for event in events] == ["AUTHORITY-001"]
+    launch.assert_not_called()
+
+
+def test_named_human_reviewer_stays_blocked_and_never_dispatches(board, monkeypatch):
+    config, status, path = board
+    seed_assigned_card(config, status, path)
+    config["agents"]["human_security"] = {
+        "id": "human_security", "display_name": "Human/Security", "provider": "codex", "account_pool": "sec",
+    }
+    cfg_path = path.with_name("config.json")
+    cfg_path.write_text(json.dumps(config), encoding="utf-8")
+    monkeypatch.setenv("ORCH_CONFIG_PATH", str(cfg_path))
+    monkeypatch.setenv("PANTHEON_CONFIG_PATH", str(cfg_path))
+    ai_status.clear_ai_status_caches()
+    status["tasks"][0]["reviewer"] = "Human/Security"
+    save(path, status)
+    with clock("2026-12-27T21:26:29Z"):
+        decision = native_blocker(status, path, "Human security wait", versioned=False)
+    assert_refused_without_change(status, path, decision, "not a worker actor")
+    assert_never_dispatches(config, path)
+
+
+@pytest.mark.parametrize("rotator", ["supervisor", "cli_0", "cli_2"])
+def test_mixed_version_mcp_legacy_append_survives_rotation(board, rotator):
+    """Legacy unlocked MCP append after EOF read is never lost during Supervisor or CLI rotation."""
+    import claude_permission_prompt_mcp
+
+    config, status, path = board
+    log_path = activity_log_path(path)
+    config["paths"]["activity_log_rotate_bytes"] = 1
+    initial = [{"type": "note", "message": f"old-{i}\u2028"} for i in range(4)]
+    log_path.write_text("\n".join(json.dumps(item, ensure_ascii=False) for item in initial), encoding="utf-8")
+
+    def legacy_unlocked_write(_cfg, entry):
+        payload = {"ts": "2026-12-27T21:26:30Z", "agent": "Orchestrator", **entry}
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write("\n" + json.dumps(payload, ensure_ascii=False) + "\n")
+
+    real_replace = os.replace
+    fired = {"done": False}
+
+    def hooked_replace(src, dst):
+        if not fired["done"] and Path(dst) == log_path:
+            fired["done"] = True
+            with (
+                mock.patch.object(claude_permission_prompt_mcp, "write_activity_log", side_effect=legacy_unlocked_write),
+                mock.patch.object(claude_permission_prompt_mcp, "evaluate_tool_request", return_value={"decision": "allow", "risk_class": "low"}),
+                mock.patch.object(claude_permission_prompt_mcp, "claude_approval_provider", return_value="claude"),
+                mock.patch.object(claude_permission_prompt_mcp, "provider_config", return_value={}),
+            ):
+                claude_permission_prompt_mcp.handle_tool_call(config, {"tool_name": "Read", "input": {"file_path": "a.py"}})
+        return real_replace(src, dst)
+
+    with (
+        mock.patch.object(common, "ROOT", path.parent),
+        mock.patch.object(os, "replace", side_effect=hooked_replace),
+        mock.patch.object(ai_status, "LOG_FILE", log_path),
+        mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 1),
+    ):
+        if rotator == "supervisor":
+            common._rotate_activity_log_if_needed(config, log_path)
+        else:
+            keep = int(rotator.split("_")[1])
+            with mock.patch.object(ai_status, "LOG_ROTATE_KEEP_LINES", keep):
+                ai_status.maybe_rotate_activity_log(log_path)
+
+    with mock.patch.object(ai_status, "LOG_FILE", log_path):
+        live_rows = ai_status.load_logs(strict=True)
+    archived_rows = [
+        json.loads(line)
+        for arch in path.parent.rglob("*.gz")
+        for line in common.split_jsonl_lines(gzip.decompress(arch.read_bytes()).decode("utf-8"))
+        if line.strip()
+    ]
+    all_messages = {r.get("message") for r in [*archived_rows, *live_rows]}
+    assert "Auto-approved Read" in all_messages
+    for item in initial:
+        assert item["message"] in all_messages

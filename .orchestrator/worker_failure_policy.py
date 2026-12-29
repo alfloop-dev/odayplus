@@ -30,6 +30,7 @@ from dispatch_policy import (
     ROLE_REVIEWER,
     dispatch_reason_role,
     normalized_status_set,
+    resolve_policy_actor_id,
     role_provider_block_reason,
 )
 from dispatch_policy import DEFAULT_FROZEN_CLOSEOUT_STATUSES, task_closeout_is_frozen, task_review_source_identity
@@ -2634,8 +2635,11 @@ def agent_can_take_task(
     name = str(agent_name or "").strip()
     if not name:
         return False
-    normalized = normalize_agent_id(name)
-    agent = (config.get("agents", {}) or {}).get(normalized) if isinstance(config.get("agents"), dict) else None
+    actor_id, actor_problem = resolve_policy_actor_id(config, name)
+    if actor_problem:
+        return False
+    normalized = actor_id or normalize_agent_id(name)
+    agent = (config.get("agents", {}) or {}).get(actor_id) if isinstance(config.get("agents"), dict) else None
     if isinstance(agent, dict) and agent_is_dispatch_slot(agent):
         return False
     # A task may contain historical/coordinator labels that are not worker
@@ -2674,10 +2678,20 @@ def agent_can_take_task(
     # own, as a helper or as a failover target, even when review-churn
     # handover automation is disabled. Naming it as owner again is a
     # decision, and that assignment is honoured.
+    owner_id, owner_problem = resolve_policy_actor_id(config, str(task.get("owner") or ""))
+    owner_match_keys = {normalize_agent_id(str(task.get("owner") or ""))}
+    if not owner_problem and owner_id:
+        owner_match_keys.add(owner_id)
+    failed_owner_keys: set[str] = set()
+    for item in _review_churn_failed_owners(task):
+        failed_owner_keys.add(normalize_agent_id(item))
+        item_id, item_problem = resolve_policy_actor_id(config, item)
+        if not item_problem and item_id:
+            failed_owner_keys.add(item_id)
     if (
         role != ROLE_REVIEWER
-        and (role == ROLE_HELPER or normalized != normalize_agent_id(str(task.get("owner") or "")))
-        and normalized in {normalize_agent_id(item) for item in _review_churn_failed_owners(task)}
+        and (role == ROLE_HELPER or normalized not in owner_match_keys)
+        and normalized in failed_owner_keys
     ):
         return False
     # Role/provider eligibility is asked here, once, for every lane that can
@@ -2693,7 +2707,7 @@ def agent_can_take_task(
     if (
         role != "reviewer"
         and is_capacity_sidecar(task)
-        and normalize_agent_id(name) != normalize_agent_id(str(task.get("owner") or ""))
+        and normalized not in owner_match_keys
     ):
         return False
     if task_is_sidecar(task):
@@ -3324,7 +3338,10 @@ def persist_task_reassignment(
     task_updates: dict[str, Any] | None = None,
     event_reference: dict[str, Any] | None = None,
     status_snapshot: dict[str, Any] | None = None,
+    assignment_event_receipt: dict[str, Any] | None = None,
 ) -> bool:
+    if assignment_event_receipt is not None:
+        assignment_event_receipt.clear()
     if status_snapshot is not None:
         # Recovery was authorized against this exact board. Do not load a new
         # board and resolve blockers which appeared after that decision. The
@@ -3422,6 +3439,7 @@ def persist_task_reassignment(
     role_change = runtime_ai_status.record_assignment_event(
         task, task_id=task_id, from_owner=old_owner, from_reviewer=old_reviewer, message=message, at=timestamp,
     )
+    committed_event_copy = deepcopy(task["assignment_event"])
     role_change_link = {"assignment_event": dict(role_change)} if role_change else {}
     if isinstance(task_updates, dict):
         task.update(task_updates)
@@ -3528,8 +3546,11 @@ def persist_task_reassignment(
             )
 
     committed = commit_canonical_task_transition(config, status)
-    if committed and status_snapshot is not None:
-        status_transition.sync_status_snapshot_dict(config, status_snapshot, deepcopy(status))
+    if committed:
+        if status_snapshot is not None:
+            status_transition.sync_status_snapshot_dict(config, status_snapshot, deepcopy(status))
+        if assignment_event_receipt is not None:
+            assignment_event_receipt["assignment_event"] = deepcopy(committed_event_copy)
     return committed
 
 

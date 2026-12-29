@@ -190,6 +190,36 @@ class ReviewSourceIdentity(NamedTuple):
         return not self.submitter or normalize_agent_id(self.submitter) == normalize_agent_id(owner or "")
 
 
+def resolve_policy_actor_id(config: dict[str, Any], name: str | None) -> tuple[str, str | None]:
+    """Resolve a board actor name to one configured agent id, or explain ambiguity.
+
+    The board records display names; pools, providers and role policies are keyed
+    by agent id. A match against an agent id does not outrank a match against a
+    non-slot agent's display name: if two configured agents answer to the same
+    name, return an error so every caller fails closed. An unconfigured name
+    keeps its normalized spelling so callers can treat it as unregistered or as
+    an out-of-band actor consistently.
+    """
+    agents = config.get("agents", {}) or {}
+    literal = str(name or "").strip()
+    wanted = literal.casefold()
+    if not wanted:
+        return "", None
+    normalized = normalize_agent_id(literal)
+    matches = {normalized} if normalized and isinstance(agents.get(normalized), dict) else set()
+    for key, agent in agents.items():
+        if not isinstance(agent, dict):
+            continue
+        is_slot = bool(str(agent.get("dispatch_slot_for") or agent.get("dispatch_slot_for_pool") or "").strip())
+        if not is_slot and str(agent.get("display_name") or agent.get("name") or "").strip().casefold() == wanted:
+            matches.add(normalize_agent_id(str(key)))
+    if len(matches) == 1:
+        return next(iter(matches)), None
+    if len(matches) > 1:
+        return "", f"actor name {literal!r} matches more than one configured agent"
+    return normalized, None
+
+
 def _registered_actor_id(config: dict[str, Any], name: str, *, source_author: bool = False) -> str:
     """The configured agent id a recorded actor name refers to, or empty.
 
@@ -717,8 +747,12 @@ def agent_account_pool_id(config: dict[str, Any], agent_id: str | None) -> str:
 
 
 def review_is_independent(config: dict[str, Any], owner: str | None, reviewer: str | None) -> bool:
-    owner_pool = agent_account_pool_id(config, owner)
-    reviewer_pool = agent_account_pool_id(config, reviewer)
+    owner_id, owner_problem = resolve_policy_actor_id(config, owner)
+    reviewer_id, reviewer_problem = resolve_policy_actor_id(config, reviewer)
+    if owner_problem or reviewer_problem:
+        return False
+    owner_pool = agent_account_pool_id(config, owner_id)
+    reviewer_pool = agent_account_pool_id(config, reviewer_id)
     return bool(owner_pool and reviewer_pool and owner_pool != reviewer_pool)
 
 
@@ -1051,6 +1085,22 @@ def role_provider_block_reason(
     error = role_provider_policy_error(config)
     if error:
         return f"role_provider_policy is enabled but malformed ({error}); dispatch fails closed"
+    name = str(agent_name or "").strip()
+    label = name or "(unnamed agent)"
+    actor_id, actor_problem = resolve_policy_actor_id(config, name)
+    if actor_problem:
+        direct_id = normalize_agent_id(name)
+        if direct_id and direct_id in (config.get("agents", {}) or {}):
+            direct_conflict = agent_provider_identity_conflict(config, direct_id)
+            if direct_conflict:
+                return (
+                    f"{label} provider identity is contradictory ({direct_conflict}), "
+                    f"so role {normalize_agent_id(role or '')} fails closed"
+                )
+        return (
+            f"{label} cannot be resolved ({actor_problem}), so "
+            f"role {normalize_agent_id(role or '')} fails closed"
+        )
     # A frozen closeout is outside the policy for the existing actor recorded on it.
     # Here the policy would not be choosing who should do the work -- the work is done and
     # its head is pinned. Applying it would evict the owner from finalizing its
@@ -1060,8 +1110,10 @@ def role_provider_block_reason(
     # evaluating a different actor that is not already recorded on the frozen task.
     if not grants_new_authority and task_closeout_is_frozen(config, task):
         recorded_actor = str((task or {}).get(role or "") or "").strip()
-        if recorded_actor and normalize_agent_id(recorded_actor) == normalize_agent_id(agent_name or ""):
-            return None
+        if recorded_actor:
+            recorded_id, recorded_problem = resolve_policy_actor_id(config, recorded_actor)
+            if not recorded_problem and recorded_id and recorded_id == actor_id:
+                return None
     if task_class is None and isinstance(task, dict):
         task_class = str(task.get("task_class") or "")
     task_id = _task_policy_id(task)
@@ -1077,13 +1129,11 @@ def role_provider_block_reason(
     allowed = allowed_role_provider_ids(config, role=role, task_class=task_class, task_id=task_id)
     if allowed is None:
         return None
-    name = str(agent_name or "").strip()
     # Resolve identity from the name as given. A display placeholder must never
     # reach the resolver: `normalize_agent_id` would turn it into a perfectly
     # ordinary-looking id, and an agent with no identity would stop failing
     # closed because it had acquired a fabricated one.
-    identities = agent_provider_identity_ids(config, name)
-    label = name or "(unnamed agent)"
+    identities = agent_provider_identity_ids(config, actor_id)
     scope = f"role {normalize_agent_id(role or '')}"
     if task_class:
         scope = f"{scope} on task_class {normalize_agent_id(task_class)}"
@@ -1095,7 +1145,7 @@ def role_provider_block_reason(
         # An agent whose provider cannot be resolved is an unknown provider, and
         # an unknown provider is not evidence of permission.
         return f"{label} has no resolvable provider identity, so {scope} fails closed"
-    conflict = agent_provider_identity_conflict(config, name)
+    conflict = agent_provider_identity_conflict(config, actor_id)
     if conflict:
         # Matching is a union over aliases, so a record that names two different
         # providers would be admitted by whichever of them the rule happens to

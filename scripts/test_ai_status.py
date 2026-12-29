@@ -10811,6 +10811,16 @@ class TaskEventPersistenceTests(unittest.TestCase):
             ("copies disagree", event, event, {**event, "to_reviewer": "Claude"}, [], [], "conflicting"),
             ("record names another reviewer", event, event, event,
              [{**row, "to_reviewer": "Claude", "assignment_event": event}], [], "conflicting"),
+            ("record author is not Orchestrator", event, event, event,
+             [{**row, "agent": "Codex", "assignment_event": event}], [], "conflicting"),
+            ("record task id disagrees", event, event, event,
+             [{**row, "task_id": self.OTHER_ID, "assignment_event": event}], [], ""),  # filtered as other card
+            ("record message digest disagrees", event, event, event,
+             [{**row, "message": "Different words", "assignment_event": event}], [], "conflicting"),
+            ("duplicate event_id in activity log", event, event, event,
+             [logged, logged], [], "conflicting"),
+            ("event on ordinary note entry", event, event, event,
+             [{**row, "type": "note", "assignment_event": event}], [], "conflicting"),
             ("another card's event", {**event, "task_id": self.OTHER_ID}, None, None, [], [], "malformed"),
             ("undated", {**event, "at": "today"}, None, None, [], [], "malformed"),
             ("no identity", {**event, "event_id": " "}, None, None, [], [], "malformed"),
@@ -10842,6 +10852,154 @@ class TaskEventPersistenceTests(unittest.TestCase):
                                                f"--legacy-event-id={legacy_id}")
                     self.assertEqual(settled["blockers"][-1]["status"], "resolved")
                     self.assertEqual(settled["handoffs"], state["handoffs"])
+
+    def test_assign_metadata_cannot_set_or_clear_scheduler_assignment_authority(self) -> None:
+        """assign TASK_METADATA_JSON must reject setting or clearing reassignment authority fields."""
+        initial, _ = self.seed_legacy_blocker()
+        valid_event = {
+            "event_schema_version": 1, "event_id": "auth-1", "task_id": self.TASK_ID,
+            "at": "2026-12-27T21:00:00Z", "from_owner": "Pi", "to_owner": "Pi",
+            "from_reviewer": "Claude", "to_reviewer": "Codex",
+            "message_sha256": hashlib.sha256(b"note").hexdigest(),
+        }
+        cases = (
+            ("set_assignment_event", {"assignment_event": valid_event}),
+            ("clear_assignment_event", {"assignment_event": None}),
+            ("set_role_change_event", {"role_change_event": valid_event}),
+            ("clear_role_change_event", {"role_change_event": None}),
+            ("set_assignment_note", {"assignment_note": "forged"}),
+            ("clear_assignment_note", {"assignment_note": ""}),
+            ("clear_assignment_note_none", {"assignment_note": None}),
+        )
+        for label, payload in cases:
+            with self.subTest(case=label):
+                ai_status.save_state(copy.deepcopy(initial))
+                before_board = ai_status.STATUS_FILE.read_bytes()
+                before_log = ai_status.LOG_FILE.read_bytes()
+                with (
+                    mock.patch.dict(os.environ, {"AI_NAME": "Orchestrator", "TASK_METADATA_JSON": json.dumps(payload)}),
+                    self.assertRaisesRegex(SystemExit, "review provenance"),
+                ):
+                    ai_status.main(["ai_status.py", "assign", self.TASK_ID, "Pi", "Codex"])
+                self.assertEqual(ai_status.STATUS_FILE.read_bytes(), before_board)
+                self.assertEqual(ai_status.LOG_FILE.read_bytes(), before_log)
+
+    def test_legacy_native_blocker_mixed_timestamp_precision_and_overlap(self) -> None:
+        """Whole-second and fractional-second intervals overlap when inside the same second."""
+        with mock.patch.object(ai_status, "iso_now", return_value="2026-12-28T01:00:00Z"):
+            self._run_legacy_native_blocker_mixed_timestamp_precision_and_overlap()
+
+    def _run_legacy_native_blocker_mixed_timestamp_precision_and_overlap(self) -> None:
+        words = "Reassigned review to Codex: Claude is unavailable"
+        digest = hashlib.sha256(words.encode()).hexdigest()
+        cases = (
+            ("frac_blocker_whole_event_after", "2026-12-27T21:26:29.500000Z", "2026-12-27T21:26:29Z", False, "not proven unchanged"),
+            ("frac_blocker_whole_event_before", "2026-12-27T21:26:29.500000Z", "2026-12-27T21:26:29Z", True, ""),
+            ("whole_blocker_frac_event_after", "2026-12-27T21:26:29Z", "2026-12-27T21:26:29.500000Z", False, "not proven unchanged"),
+            ("whole_blocker_frac_event_before", "2026-12-27T21:26:29Z", "2026-12-27T21:26:29.500000Z", True, ""),
+            ("cross_second_earlier", "2026-12-27T21:26:29.500000Z", "2026-12-27T21:26:28Z", False, ""),
+            ("cross_second_later", "2026-12-27T21:26:29.500000Z", "2026-12-27T21:26:30Z", False, "roles changed after"),
+            ("same_precision_earlier", "2026-12-27T21:26:29.500000Z", "2026-12-27T21:26:29.200000Z", False, ""),
+            ("same_precision_later", "2026-12-27T21:26:29.500000Z", "2026-12-27T21:26:29.800000Z", False, "roles changed after"),
+        )
+        for label, blocked_at, event_at, log_before, refusal in cases:
+            with self.subTest(case=label):
+                event = {
+                    "event_schema_version": 1, "event_id": f"prec-{label}", "task_id": self.TASK_ID,
+                    "at": event_at, "from_owner": "Pi", "to_owner": "Pi",
+                    "from_reviewer": "Claude", "to_reviewer": "Codex", "message_sha256": digest,
+                }
+                blocker = {"task_id": self.TASK_ID, "owner": "Pi", "waiting_for": "Orchestrator",
+                           "status": "open", "message": "Precision wait", "created_at": blocked_at}
+                task = {"id": self.TASK_ID, "title": "Precision", "status": "blocked", "owner": "Pi",
+                        "reviewer": "Codex", "waiting_for": "Orchestrator", "depends_on": [],
+                        "next": "Precision wait", "last_update": blocked_at,
+                        "assignment_note": words, "assignment_event": event, "role_change_event": event}
+                handoff = {"task_id": self.TASK_ID, "from": "Claude", "to": "Codex", "message": words,
+                           "status": "done", "created_at": event_at, "assignment_event": event}
+                state = {"tasks": [task], "blockers": [blocker], "handoffs": [handoff], "agents": []}
+                src = {"ts": blocked_at, "agent": "Pi", "type": "blocker", "task_id": self.TASK_ID,
+                       "message": "Blocked on Orchestrator: Precision wait"}
+                rec = {"ts": event_at, "agent": "Orchestrator", "type": "task_reassigned",
+                       "task_id": self.TASK_ID, "message": words, "to_reviewer": "Codex",
+                       "assignment_event": event}
+                rows = [rec, src] if log_before else [src, rec]
+                ai_status.save_state(state)
+                ai_status.LOG_FILE.write_text(
+                    "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8"
+                )
+                legacy_id = ai_status._legacy_native_blocker_ref(self.TASK_ID, blocker)[1]
+                if refusal:
+                    self.assert_legacy_decision_refused(legacy_id, refusal)
+                else:
+                    settled = self.run_command("Orchestrator", "note", self.TASK_ID, "Exact decision",
+                                               f"--legacy-event-id={legacy_id}")
+                    self.assertEqual(settled["blockers"][0]["status"], "resolved")
+
+    def test_legacy_native_blocker_rejects_overlapping_unevented_handoff_and_named_human_roles(self) -> None:
+        with mock.patch.object(ai_status, "iso_now", return_value="2026-12-28T01:00:00Z"):
+            self._run_legacy_native_blocker_rejects_overlapping_unevented_handoff_and_named_human_roles()
+
+    def _run_legacy_native_blocker_rejects_overlapping_unevented_handoff_and_named_human_roles(self) -> None:
+        words = "Reassigned review to Codex: Claude is unavailable"
+        blocked_at = "2026-12-27T21:26:29.500000Z"
+        blocker = {"task_id": self.TASK_ID, "owner": "Pi", "waiting_for": "Orchestrator",
+                   "status": "open", "message": "Overlap wait", "created_at": blocked_at}
+        task = {"id": self.TASK_ID, "title": "Overlap", "status": "blocked", "owner": "Pi",
+                "reviewer": "Codex", "waiting_for": "Orchestrator", "depends_on": [],
+                "next": "Overlap wait", "last_update": blocked_at}
+        handoff = {"task_id": self.TASK_ID, "from": "Claude", "to": "Codex", "message": words,
+                   "status": "done", "created_at": "2026-12-27T21:26:29Z"}
+        ai_status.save_state({"tasks": [task], "blockers": [blocker], "handoffs": [handoff], "agents": []})
+        ai_status.LOG_FILE.write_text(json.dumps(
+            {"ts": blocked_at, "agent": "Pi", "type": "blocker", "task_id": self.TASK_ID,
+             "message": "Blocked on Orchestrator: Overlap wait"}) + "\n", encoding="utf-8")
+        legacy_id = ai_status._legacy_native_blocker_ref(self.TASK_ID, blocker)[1]
+        self.assert_legacy_decision_refused(legacy_id, "not proven unchanged")
+
+        for human_role in ("Human/Security", "Human/Legal", "Human", "Ops"):
+            for field in ("reviewer", "owner"):
+                with self.subTest(human_role=human_role, field=field):
+                    self.use_roster({
+                        "pi": {"display_name": "Pi", "account_pool": "p1"},
+                        "codex": {"display_name": "Codex", "account_pool": "p2"},
+                        "human_actor": {"display_name": human_role, "account_pool": "human"},
+                    })
+                    b_owner = human_role if field == "owner" else "Pi"
+                    b = {"task_id": self.TASK_ID, "owner": b_owner, "waiting_for": "Orchestrator",
+                         "status": "open", "message": "Human wait", "created_at": "2026-12-27T21:26:29Z"}
+                    t = {"id": self.TASK_ID, "title": "Human", "status": "blocked",
+                         "owner": b_owner, "reviewer": human_role if field == "reviewer" else "Codex",
+                         "waiting_for": "Orchestrator", "depends_on": [], "next": "Human wait",
+                         "last_update": "2026-12-27T21:26:29Z"}
+                    ai_status.STATUS_FILE.write_text(json.dumps(
+                        {"tasks": [t], "blockers": [b], "handoffs": [], "agents": []}), encoding="utf-8")
+                    ai_status.LOG_FILE.write_text(json.dumps(
+                        {"ts": "2026-12-27T21:26:29Z", "agent": b_owner, "type": "blocker", "task_id": self.TASK_ID,
+                         "message": "Blocked on Orchestrator: Human wait"}) + "\n", encoding="utf-8")
+                    lid = ai_status._legacy_native_blocker_ref(self.TASK_ID, b)[1]
+                    self.assert_legacy_decision_refused(lid, "not a worker actor")
+
+    def test_legacy_native_blocker_handoff_message_digest_mismatch_refused(self) -> None:
+        initial, legacy_id = self.seed_legacy_blocker()
+        source = ai_status.load_logs()[-1]
+        words = "Reassigned review to Codex: Claude is unavailable"
+        event = {
+            "event_schema_version": 1, "event_id": "hd-1", "task_id": self.TASK_ID,
+            "at": "2026-12-27T21:00:00Z", "from_owner": "Pi", "to_owner": "Pi",
+            "from_reviewer": "Claude", "to_reviewer": "Codex",
+            "message_sha256": hashlib.sha256(words.encode()).hexdigest(),
+        }
+        state = copy.deepcopy(initial)
+        task = self.task(state)
+        task.update(assignment_note=words, assignment_event=event, role_change_event=event)
+        state["handoffs"] = [{
+            "task_id": self.TASK_ID, "from": "Claude", "to": "Codex", "message": "tampered words",
+            "status": "done", "created_at": event["at"], "assignment_event": event,
+        }]
+        ai_status.save_state(state)
+        ai_status.LOG_FILE.write_text(json.dumps(source, ensure_ascii=False) + "\n", encoding="utf-8")
+        self.assert_legacy_decision_refused(legacy_id, "conflicting")
 
     def use_roster(self, agents: dict[str, dict[str, Any]], *, extra: str = "", policy: Any = None) -> None:
         """Run the commands against a fleet whose agent ids differ from its display names."""
@@ -13961,17 +14119,20 @@ class ActivityLogRotationTests(unittest.TestCase):
             archived = fh.read().splitlines()
         self.assertEqual(len(archived), 100)
 
-    def test_rotation_preserves_inode_for_concurrent_appenders(self) -> None:
+    def test_rotation_replaces_inode_without_truncating_old_fd(self) -> None:
         log_path = self._make_log(line_count=80)
+        original = log_path.read_bytes()
         before_inode = log_path.stat().st_ino
-        with (
-            mock.patch.object(ai_status, "LOG_FILE", log_path),
-            mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 1),
-            mock.patch.object(ai_status, "LOG_ROTATE_KEEP_LINES", 3),
-        ):
-            ai_status.maybe_rotate_activity_log()
-        after_inode = log_path.stat().st_ino
-        self.assertEqual(before_inode, after_inode)
+        with log_path.open("rb") as old_fd:
+            with (
+                mock.patch.object(ai_status, "LOG_FILE", log_path),
+                mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 1),
+                mock.patch.object(ai_status, "LOG_ROTATE_KEEP_LINES", 3),
+            ):
+                ai_status.maybe_rotate_activity_log()
+            after_inode = log_path.stat().st_ino
+            self.assertNotEqual(before_inode, after_inode)
+            self.assertEqual(old_fd.read(), original)
 
     def test_append_log_triggers_rotation(self) -> None:
         log_path = self._make_log(size_per_line=200, line_count=50)  # ~10 KB
@@ -14153,17 +14314,21 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
                 os._exit(3)
 
         def run() -> None:
-            real_open, log_path = Path.open, self.log_path
+            real_open, real_replace, log_path = Path.open, os.replace, self.log_path
 
             def opened(path: Path, *args: Any, **kwargs: Any) -> Any:
                 handle = real_open(path, *args, **kwargs)
                 if path != log_path or step is None:
                     return handle
-                if step == "truncated" and (args or (kwargs.get("mode"),))[0] == "wb":
-                    pause()  # Opening for write has already truncated the log.
                 return _PausingLog(handle, step, pause)
 
-            with mock.patch.object(Path, "open", opened):
+            def replaced(src: Any, dst: Any) -> Any:
+                result = real_replace(src, dst)
+                if step == "replaced" and Path(dst) == log_path:
+                    pause()
+                return result
+
+            with mock.patch.object(Path, "open", opened), mock.patch.object(os, "replace", replaced):
                 action()
 
         process = self.processes.Process(target=run)
@@ -14220,7 +14385,7 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
             with self.subTest(rotator=rotator):
                 self.seed()
                 self.interleave(
-                    lambda rotator=rotator: self.rotate(rotator), "truncated",
+                    lambda rotator=rotator: self.rotate(rotator), "replaced",
                     lambda: self.supervisor_append("first"), lambda: self.supervisor_append("second"),
                 )
                 self.assert_everything_kept("first", "second")
@@ -14232,7 +14397,7 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
         def read() -> None:
             assert ai_status.load_logs(strict=True) == self.OLD[-2:]
 
-        self.interleave(lambda: self.rotate("2"), "truncated", read)
+        self.interleave(lambda: self.rotate("2"), "replaced", read)
 
     def seed_misrepaired_wait(self) -> Any:
         """The log and board of a wait the Supervisor can restore; returns its recovery read."""
@@ -14265,11 +14430,11 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
         return recover, lambda: json.loads(result.read_text(encoding="utf-8"))
 
     def test_supervisor_wait_recovery_waits_for_a_rotation_to_finish(self) -> None:
-        """It never decides on the empty file between truncation and write-back."""
+        """It never decides while a rotation holds the replacement log locked."""
         for rotator, expected in (("2", "Orchestrator"), ("1", None), ("0", None), ("supervisor", None)):
             with self.subTest(rotator=rotator):
                 recover, result = self.seed_misrepaired_wait()
-                self.interleave(lambda rotator=rotator: self.rotate(rotator), "truncated", recover)
+                self.interleave(lambda rotator=rotator: self.rotate(rotator), "replaced", recover)
                 self.assertEqual(result(), expected)
 
     def test_rotation_waits_for_the_supervisor_wait_recovery_to_read(self) -> None:
@@ -14289,6 +14454,44 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
             os.replace(self.log_path, self.root / "renamed.jsonl")
         self.finish(process)
         self.assertEqual([entry["message"] for entry in ai_status.load_logs(strict=True)], ["added"])
+
+    def test_legacy_unlocked_append_after_eof_is_preserved_across_rotators(self) -> None:
+        """Legacy writers without locked_jsonl keep every record through Supervisor and CLI rotation."""
+        for rotator in ("0", "2", "supervisor"):
+            with self.subTest(rotator=rotator):
+                self.seed()
+                # Also simulate a legacy handle opened before rotation starts.
+                legacy_fd = self.log_path.open("a", encoding="utf-8")
+                self.addCleanup(legacy_fd.close)
+                real_replace = os.replace
+                injected = {"before": False}
+
+                def hooked_replace(
+                    src: Any, dst: Any,
+                    _injected: dict[str, bool] = injected,
+                    _real_replace: Any = real_replace,
+                    _legacy_fd: Any = legacy_fd,
+                ) -> Any:
+                    if not _injected["before"] and Path(dst) == self.log_path:
+                        _injected["before"] = True
+                        with self.log_path.open("a", encoding="utf-8") as fh:
+                            fh.write("\n" + json.dumps({"type": "approval_auto_allow", "message": "legacy-before-replace"}, ensure_ascii=False) + "\n")
+                    res = _real_replace(src, dst)
+                    if Path(dst) == self.log_path:
+                        _legacy_fd.write(json.dumps({"type": "approval_auto_allow", "message": "legacy-after-replace-old-fd"}, ensure_ascii=False) + "\n")
+                        _legacy_fd.flush()
+                    return res
+
+                with mock.patch.object(os, "replace", side_effect=hooked_replace):
+                    self.rotate(rotator)
+                legacy_fd.close()
+                # Strictly validate every line of both archive and live log (Unicode + missing LF preserved).
+                for arch in self.root.rglob("*.gz"):
+                    lines = self.common.split_jsonl_lines(gzip.decompress(arch.read_bytes()).decode("utf-8"))
+                    for line in lines:
+                        if line.strip():
+                            json.loads(line)
+                self.assert_everything_kept("legacy-before-replace", "legacy-after-replace-old-fd")
 
     def test_many_writers_and_rotations_lose_and_join_nothing(self) -> None:
         self.seed()

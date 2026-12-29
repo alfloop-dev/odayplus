@@ -4,11 +4,13 @@ from __future__ import annotations
 import fcntl
 import gzip
 import hashlib
+import io
 import json
 import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1503,21 +1505,138 @@ def _activity_log_rotate_threshold(config: dict[str, Any]) -> int:
     return threshold if threshold > 0 else ACTIVITY_LOG_ROTATE_BYTES_DEFAULT
 
 
-def _rotate_activity_log_if_needed(config: dict[str, Any], log_path: Path) -> None:
-    threshold = _activity_log_rotate_threshold(config)
+def rotate_jsonl(
+    log_path: Path,
+    *,
+    threshold: int,
+    archive_dir: Path,
+    archive_stem: str,
+    archive_suffix: str,
+    keep_lines: int = 0,
+) -> Path | None:
+    """Atomically rotate a JSONL log without truncating the old inode.
+
+    An older process running without ``locked_jsonl`` can still append to the
+    inode it opened before rotation. Truncating that inode in place loses any
+    record appended after the archiver read EOF. Instead, swap in a fresh locked
+    inode via ``os.replace`` and drain the retired inode until EOF into the
+    archive so legacy in-flight appends are never discarded.
+    """
+    if threshold <= 0:
+        return None
     try:
         if log_path.stat().st_size <= threshold:
-            return
-        with locked_jsonl(log_path, "r+b") as handle:
-            if os.fstat(handle.fileno()).st_size <= threshold:
-                return  # Another writer rotated it first.
-            archive_dir = ROOT / ACTIVITY_LOG_ARCHIVE_SUBDIR
-            archive_dir.mkdir(parents=True, exist_ok=True)
-            stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-            archive_path = unused_archive_path(archive_dir, f"{log_path.stem}-{stamp}", ".jsonl.gz")
-            with gzip.open(archive_path, "wb") as dst:
-                shutil.copyfileobj(handle, dst, length=1024 * 1024)
-            handle.truncate(0)
+            return None
+    except FileNotFoundError:
+        return None
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    with locked_jsonl(log_path, "r+b") as old_handle:
+        old_stat = os.fstat(old_handle.fileno())
+        if old_stat.st_size <= threshold:
+            return None  # Another writer rotated it first.
+        archive_path = unused_archive_path(archive_dir, archive_stem, archive_suffix)
+        effective_keep = max(0, keep_lines)
+        if effective_keep > 0:
+            initial_data = old_handle.read()
+            # Cut only at physical LF boundaries; never splitlines() (bare CR / Unicode separators).
+            keep_bytes = b"".join(io.BytesIO(initial_data).readlines()[-effective_keep:])
+        else:
+            initial_data = b""
+            keep_bytes = b""
+
+        temp_fd: int | None = None
+        temp_path: Path | None = None
+        new_handle: BinaryIO | None = None
+        replaced = False
+        archive_tmp_fd: int | None = None
+        archive_tmp_path: Path | None = None
+        try:
+            temp_fd, raw_temp = tempfile.mkstemp(
+                prefix=f".{log_path.name}.rotating.",
+                dir=log_path.parent,
+            )
+            temp_path = Path(raw_temp)
+            try:
+                os.fchmod(temp_fd, stat.S_IMODE(old_stat.st_mode))
+            except OSError:
+                pass
+            new_handle = os.fdopen(temp_fd, "a+b")
+            temp_fd = None
+            fcntl.flock(new_handle.fileno(), fcntl.LOCK_EX)
+            if keep_bytes:
+                new_handle.write(keep_bytes)
+                new_handle.flush()
+            os.replace(temp_path, log_path)
+            replaced = True
+
+            archive_tmp_fd, raw_archive_tmp = tempfile.mkstemp(
+                prefix=f".{archive_stem}.tmp.",
+                dir=archive_dir,
+            )
+            os.close(archive_tmp_fd)
+            archive_tmp_fd = None
+            archive_tmp_path = Path(raw_archive_tmp)
+
+            tail_chunks: list[bytes] = []
+            with gzip.open(archive_tmp_path, "wb") as dst:
+                if initial_data:
+                    dst.write(initial_data)
+                while True:
+                    chunk = old_handle.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    dst.write(chunk)
+                    if effective_keep > 0:
+                        tail_chunks.append(chunk)
+            os.replace(archive_tmp_path, archive_path)
+            archive_tmp_path = None
+
+            if tail_chunks:
+                extra = b"".join(tail_chunks)
+                if new_handle.seek(0, os.SEEK_END):
+                    new_handle.seek(-1, os.SEEK_END)
+                    if new_handle.read(1) != b"\n" and not extra.startswith(b"\n"):
+                        extra = b"\n" + extra
+                new_handle.write(extra)
+                new_handle.flush()
+        finally:
+            if archive_tmp_fd is not None:
+                try:
+                    os.close(archive_tmp_fd)
+                except OSError:
+                    pass
+            if archive_tmp_path is not None:
+                archive_tmp_path.unlink(missing_ok=True)
+            if temp_fd is not None:
+                try:
+                    os.close(temp_fd)
+                except OSError:
+                    pass
+            if new_handle is not None:
+                try:
+                    new_handle.flush()
+                finally:
+                    try:
+                        fcntl.flock(new_handle.fileno(), fcntl.LOCK_UN)
+                    finally:
+                        new_handle.close()
+            if temp_path is not None and not replaced:
+                temp_path.unlink(missing_ok=True)
+        return archive_path
+
+
+def _rotate_activity_log_if_needed(config: dict[str, Any], log_path: Path) -> None:
+    threshold = _activity_log_rotate_threshold(config)
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    try:
+        rotate_jsonl(
+            log_path,
+            threshold=threshold,
+            archive_dir=ROOT / ACTIVITY_LOG_ARCHIVE_SUBDIR,
+            archive_stem=f"{log_path.stem}-{stamp}",
+            archive_suffix=".jsonl.gz",
+            keep_lines=0,
+        )
     except FileNotFoundError:
         return
 

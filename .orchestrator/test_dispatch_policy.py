@@ -8048,3 +8048,64 @@ def test_native_helper_claim_budget_shared_across_preemption_and_dispatch(
         ]
         lease = fleet.state["worker_worktrees"]["leases"]["P0-HELP-001"]
         assert fleet.launched[0]["metadata"]["workspace_path"] == lease["path"]
+
+
+def test_resolve_policy_actor_id_and_role_policy_handles_display_names_aliases_and_ambiguity() -> None:
+    """Shared dispatch_policy resolver handles id != display_name, pools, frozen closeouts, and ambiguity."""
+    from dispatch_policy import (
+        agent_account_pool_id,
+        resolve_policy_actor_id,
+        review_is_independent,
+        role_provider_block_reason,
+    )
+
+    config = {
+        "agents": {
+            "writer": {"id": "writer", "display_name": "AlphaWriter", "provider": "codex", "account_pool": "pool_a"},
+            "writer_alias": {"id": "writer_alias", "display_name": "BetaWriter", "provider": "codex", "account_pool": "pool_a"},
+            "checker": {"id": "checker", "display_name": "CodeReviewer", "provider": "claude", "account_pool": "pool_b"},
+            "slot_1": {"id": "slot_1", "display_name": "AlphaWriter", "provider": "codex", "dispatch_slot_for": "writer"},
+        },
+        "providers": {"codex": {"delivery_mode": "codex"}, "claude": {"delivery_mode": "claude"}},
+        "ready_dispatcher": {
+            "role_provider_policy": {
+                "rules": [
+                    {"roles": ["owner"], "providers": ["codex"], "agent_ids": ["writer"]},
+                    {"roles": ["reviewer"], "providers": ["claude"], "agent_ids": ["checker"]},
+                ],
+                "unclassified_owned_work": "allow",
+            }
+        },
+    }
+
+    # Display name resolves cleanly (ignoring dispatch slots sharing display_name)
+    actor_id, err = resolve_policy_actor_id(config, "AlphaWriter")
+    assert err is None and actor_id == "writer"
+    assert agent_account_pool_id(config, actor_id) == "pool_a"
+    assert resolve_policy_actor_id(config, "CodeReviewer") == ("checker", None)
+    assert role_provider_block_reason(config, "CodeReviewer", role="reviewer", task={"id": "T-1", "task_class": "dev"}) is None
+    assert not review_is_independent(config, "AlphaWriter", "BetaWriter")
+    assert review_is_independent(config, "AlphaWriter", "CodeReviewer")
+
+    # Frozen closeout exempts same logical actor across id/display_name, NOT new authority or different actor
+    frozen = {"id": "T-1", "status": "review_approved", "owner": "writer", "reviewer": "checker", "task_class": "dev"}
+    assert role_provider_block_reason(config, "AlphaWriter", role="owner", task=frozen, grants_new_authority=False) is None
+    assert role_provider_block_reason(config, "BetaWriter", role="owner", task=frozen, grants_new_authority=False) is not None
+    assert role_provider_block_reason(config, "BetaWriter", role="owner", task=frozen, grants_new_authority=True) is not None
+
+    # Unknown actor fails closed
+    assert resolve_policy_actor_id(config, "Ghost") == ("ghost", None)
+    assert role_provider_block_reason(config, "Ghost", role="reviewer", task={"id": "T-1", "task_class": "dev"}) is not None
+
+    # Ambiguous display name fails closed everywhere
+    ambiguous = {
+        **config,
+        "agents": {
+            **config["agents"],
+            "checker2": {"id": "checker2", "display_name": "CodeReviewer", "provider": "claude", "account_pool": "pool_c"},
+        },
+    }
+    actor_id, err = resolve_policy_actor_id(ambiguous, "CodeReviewer")
+    assert actor_id == "" and err and "more than one" in err
+    assert role_provider_block_reason(ambiguous, "CodeReviewer", role="reviewer", task={"id": "T-1", "task_class": "dev"}) is not None
+    assert not review_is_independent(ambiguous, "AlphaWriter", "CodeReviewer")

@@ -134,6 +134,7 @@ from dispatch_policy import (
     normalized_status_set,
     provider_dispatch_group_id,
     ready_dispatch_settings,
+    resolve_policy_actor_id,
     review_is_independent,
     role_provider_block_reason,
     review_source_block_reason,
@@ -3876,8 +3877,10 @@ def task_actor_assignment_block_reason(
         return "missing actor"
     if is_human_gate_agent(name):
         return None
-    normalized = normalize_agent_id(name)
-    agent = (config.get("agents", {}) or {}).get(normalized)
+    actor_id, actor_problem = resolve_policy_actor_id(config, name)
+    if actor_problem:
+        return actor_problem
+    agent = (config.get("agents", {}) or {}).get(actor_id)
     if not isinstance(agent, dict):
         return f"unregistered actor {name}"
     if agent_is_dispatch_slot(agent):
@@ -3890,7 +3893,7 @@ def task_actor_assignment_block_reason(
     # A pool cooldown affects availability, not the assigned role.
     if pool_reason and not pool_reason.partition(":")[0].endswith(" is cooldown"):
         return pool_reason
-    provider = str(agent.get("provider") or normalized)
+    provider = str(agent.get("provider") or actor_id)
     return provider_runtime_config_block_reason(config, provider)
 
 
@@ -4382,6 +4385,7 @@ def normalize_task_assignment_integrity(
             f"{recovery['to_waiting_for']} from consistent open blocker and "
             "assignment-integrity repair evidence."
         )
+        recovery_receipt: dict[str, Any] = {}
         if not persist_task_reassignment(
             config,
             task_id=task_id,
@@ -4394,6 +4398,7 @@ def normalize_task_assignment_integrity(
             handoff_from=None,
             resolve_open_blockers=False,
             status_snapshot=status,
+            assignment_event_receipt=recovery_receipt,
         ):
             return False
         write_activity_log(
@@ -4406,6 +4411,7 @@ def normalize_task_assignment_integrity(
                 "to_waiting_for": recovery["to_waiting_for"],
                 "blocker_created_at": recovery["blocker_created_at"],
                 "repaired_event_ts": recovery["repaired_event_ts"],
+                **recovery_receipt,
             },
         )
         return True
@@ -4558,6 +4564,7 @@ def normalize_task_assignment_integrity(
     handoff_source = (
         owner if new_owner != owner else (reviewer if new_reviewer != reviewer else None)
     )
+    repair_receipt: dict[str, Any] = {}
     if not persist_task_reassignment(
         config,
         task_id=task_id,
@@ -4568,6 +4575,7 @@ def normalize_task_assignment_integrity(
         handoff_to=handoff_target,
         handoff_from=handoff_source,
         status_snapshot=status,
+        assignment_event_receipt=repair_receipt,
     ):
         return False
     write_activity_log(
@@ -4577,7 +4585,7 @@ def normalize_task_assignment_integrity(
             "task_id": task_id,
             "message": message,
             "issues": issues,
-            **runtime_ai_status.committed_assignment_event(status, task_id, message),
+            **repair_receipt,
         },
     )
     return True
@@ -5161,6 +5169,7 @@ def normalize_mainline_task_assignment(
         message = f"{message} No unresolved dependency or human/external gate remains."
     handoff_target = new_owner if new_owner != owner else (new_reviewer if new_reviewer != reviewer else None)
     handoff_source = owner if new_owner != owner else (reviewer if new_reviewer != reviewer else None)
+    reassign_receipt: dict[str, Any] = {}
     if not persist_task_reassignment(
         config,
         task_id=task_id,
@@ -5172,6 +5181,7 @@ def normalize_mainline_task_assignment(
         handoff_from=handoff_source,
         resolve_open_blockers=reopen_blocked,
         status_snapshot=status_snapshot,
+        assignment_event_receipt=reassign_receipt,
     ):
         return False
     write_activity_log(
@@ -5185,7 +5195,7 @@ def normalize_mainline_task_assignment(
             "from_reviewer": reviewer,
             "to_reviewer": new_reviewer,
             "policy": "sidecar_only_agent_mainline_guard",
-            **runtime_ai_status.committed_assignment_event(status_snapshot, task_id, message),
+            **reassign_receipt,
         },
     )
     console_log(

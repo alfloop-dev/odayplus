@@ -2,9 +2,7 @@
 from __future__ import annotations
 
 import fcntl
-import gzip
 import hashlib
-import io
 import json
 import os
 import re
@@ -18,7 +16,7 @@ import uuid
 from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from copy import deepcopy
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -1894,6 +1892,8 @@ def _may_share_legacy_blocker_source(task_id: str, row: dict[str, Any], blocker:
 def _legacy_worker_role_error(
     raw: Any, role: str, registered: set[str],
 ) -> tuple[str, str | None]:
+    from dispatch_policy import is_human_gate_agent
+
     if not isinstance(raw, str) or not raw.strip():
         return "", f"task lacks a valid {role}"
     canonical = active_agent_name(raw)
@@ -1905,7 +1905,7 @@ def _legacy_worker_role_error(
     is_slot, _, _ = resolve_dispatch_slot_info(canonical)
     if is_slot:
         return canonical, f"task {role} {canonical!r} is a dispatch slot, not an assignable worker"
-    if canonical in NON_WORKER_ACTORS:
+    if canonical in NON_WORKER_ACTORS or is_human_gate_agent(canonical) or is_human_gate_agent(raw):
         return canonical, f"task {role} {canonical!r} is not a worker actor"
     if canonical not in registered:
         return canonical, f"task {role} {canonical!r} is not a registered worker"
@@ -1913,6 +1913,43 @@ def _legacy_worker_role_error(
 
 
 _ASSIGNMENT_EVENT_ROLE_FIELDS = ("from_owner", "to_owner", "from_reviewer", "to_reviewer")
+_FRACTIONAL_SECONDS_RE = re.compile(r"\.(\d+)(?:Z|[+-]\d{2}:?\d{2})?$")
+_WAITING_FOR_ONLY_REPAIR_MSG_RE = re.compile(
+    r"^Auto-reconciled task assignment integrity: waiting_for (?P<old>[^\s,]+) -> (?P<new>[^\s,.]+)\.$"
+)
+_ROLE_CHANGE_REPAIR_ISSUE_PREFIXES = ("owner_unavailable:", "reviewer_unavailable:")
+_ROLE_CHANGE_REPAIR_ISSUES = frozenset(
+    {"owner_reviewer_same_account_pool", "reviewer_shares_source_account_pool"}
+)
+
+
+class _UtcTimeInterval(NamedTuple):
+    """Half-open UTC interval ``[start, end)`` matching a timestamp's precision."""
+
+    start: datetime
+    end: datetime
+
+    def strictly_before(self, other: _UtcTimeInterval) -> bool:
+        return self.end <= other.start
+
+    def strictly_after(self, other: _UtcTimeInterval) -> bool:
+        return self.start >= other.end
+
+    def overlaps(self, other: _UtcTimeInterval) -> bool:
+        return self.start < other.end and other.start < self.end
+
+
+def _parse_utc_time_interval(value: Any) -> _UtcTimeInterval | None:
+    start = _parse_utc_timestamp(value)
+    if start is None:
+        return None
+    text = str(value).strip()
+    match = _FRACTIONAL_SECONDS_RE.search(text)
+    if not match:
+        return _UtcTimeInterval(start, start + timedelta(seconds=1))
+    digits = len(match.group(1))
+    step_us = 10 ** max(0, 6 - min(digits, 6))
+    return _UtcTimeInterval(start, start + timedelta(microseconds=step_us))
 
 
 def _assignment_note_digest(note: str) -> str:
@@ -1948,15 +1985,6 @@ def record_assignment_event(
     return event
 
 
-def committed_assignment_event(state: dict[str, Any], task_id: str, message: str) -> dict[str, Any]:
-    """The activity-entry fields that tie its record to the reassignment just committed with `message`."""
-    task = next((item for item in _dict_entries(state.get("tasks")) if item.get("id") == task_id), {})
-    event = task.get("assignment_event")
-    if not isinstance(event, dict) or event.get("message_sha256") != _assignment_note_digest(message):
-        return {}
-    return {"assignment_event": dict(event)}
-
-
 def _assignment_event_moves_role(event: dict[str, Any]) -> bool:
     return any(
         active_agent_name(event[f"from_{role}"]) != active_agent_name(event[f"to_{role}"])
@@ -1978,10 +2006,80 @@ def _assignment_event_is_valid(task_id: str, event: Any) -> bool:
     )
 
 
+def _is_proven_waiting_for_only_repair(
+    task_id: str,
+    entry: dict[str, Any],
+    entry_idx: int,
+    entries: list[dict[str, Any]],
+    blocker_idx: int,
+    created_at: datetime,
+    created_iv: _UtcTimeInterval,
+    current: dict[str, str],
+) -> bool:
+    """Whether an un-evented repair record provably only rewrote ``waiting_for``.
+
+    Earlier releases could rewrite an Orchestrator wait onto the task owner
+    without changing roles or stamping ``assignment_event``. Accept it only
+    when the repair message, issues list, author, timestamps and a subsequent
+    ``task_assignment_waiting_for_restored`` record all agree on that single
+    non-role wait repair.
+    """
+    if entry_idx <= blocker_idx or entry.get("task_id") != task_id:
+        return False
+    if entry.get("assignment_event") is not None:
+        return False
+    if any(field in entry for field in _ASSIGNMENT_EVENT_ROLE_FIELDS):
+        return False
+    if canonical_agent_name(entry.get("agent")) != "Orchestrator":
+        return False
+    message = entry.get("message")
+    if not isinstance(message, str):
+        return False
+    match = _WAITING_FOR_ONLY_REPAIR_MSG_RE.fullmatch(message)
+    if match is None:
+        return False
+    old_target, new_target = match.group("old"), match.group("new")
+    if canonical_agent_name(old_target) != "Orchestrator":
+        return False
+    if active_agent_name(new_target) != current["owner"]:
+        return False
+    issues = entry.get("issues")
+    if not isinstance(issues, list) or not all(isinstance(item, str) for item in issues):
+        return False
+    if f"waiting_for_unavailable:unregistered actor {old_target}" not in issues:
+        return False
+    if any(
+        item in _ROLE_CHANGE_REPAIR_ISSUES or item.startswith(_ROLE_CHANGE_REPAIR_ISSUE_PREFIXES)
+        for item in issues
+    ):
+        return False
+    repair_ts = _parse_utc_timestamp(entry.get("ts"))
+    repair_iv = _parse_utc_time_interval(entry.get("ts"))
+    if repair_ts is None or repair_iv is None or repair_iv.strictly_before(created_iv):
+        return False
+    restorations = [
+        item
+        for idx, item in enumerate(entries)
+        if idx > entry_idx
+        and item.get("type") == "task_assignment_waiting_for_restored"
+        and item.get("task_id") == task_id
+        and _parse_utc_timestamp(item.get("repaired_event_ts")) == repair_ts
+    ]
+    if not restorations:
+        return False
+    return all(
+        canonical_agent_name(item.get("agent")) == "Orchestrator"
+        and _legacy_actor_name(item.get("from_waiting_for")) == _legacy_actor_name(new_target)
+        and _legacy_actor_name(item.get("to_waiting_for")) == "Orchestrator"
+        and _parse_utc_timestamp(item.get("blocker_created_at")) == created_at
+        for item in restorations
+    )
+
+
 class _RolesSeen(NamedTuple):
     """Roles some record shows the task held before the blocker was written."""
 
-    at: datetime
+    at: _UtcTimeInterval
     idx: int | None  # Position in the activity log, if it was appended there.
     roles: dict[str, str | None]
     is_assign: bool = False
@@ -1991,7 +2089,7 @@ class _RolesSeen(NamedTuple):
         """Whether this record provably came after `earlier`, or the two agree."""
         return (
             earlier.roles == self.roles
-            or (self.exact and self.at > earlier.at)
+            or (self.exact and self.at.strictly_after(earlier.at))
             # `assign` logs as it changes the roles and nothing logs a change early,
             # so whatever was logged before it had happened before it.
             or (self.is_assign and earlier.idx is not None and self.idx is not None and earlier.idx < self.idx)
@@ -2000,7 +2098,7 @@ class _RolesSeen(NamedTuple):
 
 def _legacy_blocker_role_change(
     state: dict[str, Any], task: dict[str, Any], entries: list[dict[str, Any]], blocker_idx: int,
-    created_at: datetime, current: dict[str, str],
+    created_at: datetime, created_iv: _UtcTimeInterval, current: dict[str, str],
 ) -> str | None:
     """Why the current roles are not proven to be those of the blocker record, or None.
 
@@ -2009,9 +2107,10 @@ def _legacy_blocker_role_change(
     the log every later `assign` is there too. The scheduler commits the board
     first and logs afterwards, so its record can be missing or can follow a
     blocker it preceded. What orders its changes is the event that
-    `record_assignment_event` wrote with the roles: dated before the blocker,
-    or, within one second, already logged ahead of it. Text proves nothing here:
-    a later change repeats it word for word, and so can anybody's note.
+    `record_assignment_event` wrote with the roles: strictly before the blocker
+    (accounting for timestamp precision), or, when intervals overlap, already
+    logged ahead of it. Text proves nothing here: a later change repeats it
+    word for word, and so can anybody's note.
     """
     task_id = str(task.get("id") or "").strip()
     changed = "task assignment or roles changed after the original blocker record"
@@ -2024,6 +2123,10 @@ def _legacy_blocker_role_change(
     handoffs = [
         item for item in _dict_entries(state.get("handoffs")) if str(item.get("task_id") or "").strip() == task_id
     ]
+    event_log_types = ROLE_TRANSFER_LOG_TYPES | {
+        ASSIGNMENT_REPAIR_LOG_TYPE,
+        "task_assignment_waiting_for_restored",
+    }
 
     events: dict[str, dict[str, Any]] = {}
     logged_at: dict[str, int] = {}
@@ -2032,20 +2135,52 @@ def _legacy_blocker_role_change(
         return _assignment_event_is_valid(task_id, event) and events.setdefault(event["event_id"], event) == event
 
     note_event, last_change = task.get("assignment_event"), task.get("role_change_event")
-    for event in (note_event, last_change, *(item.get("assignment_event") for item in handoffs)):
+    for event in (note_event, last_change):
         if event is not None and not register(event):
+            return conflicting
+    for handoff in handoffs:
+        event = handoff.get("assignment_event")
+        if event is None:
+            continue
+        if (
+            not register(event)
+            or handoff.get("task_id") != task_id
+            or not isinstance(handoff.get("message"), str)
+            or _assignment_note_digest(handoff["message"]) != event["message_sha256"]
+        ):
             return conflicting
     on_board = set(events)
 
     reassigned: list[dict[str, Any]] = []
+    proven_wait_repairs = 0
     for idx, entry in enumerate(entries):
+        if idx == blocker_idx:
+            continue
         entry_type = str(entry.get("type") or "").strip()
-        if idx == blocker_idx or not (
+        event = entry.get("assignment_event")
+        if event is not None:
+            if (
+                entry_type not in event_log_types
+                or entry.get("task_id") != task_id
+                or canonical_agent_name(entry.get("agent")) != "Orchestrator"
+                or not isinstance(entry.get("message"), str)
+                or not register(event)
+                or _assignment_note_digest(entry["message"]) != event["message_sha256"]
+                or any(
+                    field in entry and _legacy_actor_name(entry[field]) != _legacy_actor_name(event[field])
+                    for field in _ASSIGNMENT_EVENT_ROLE_FIELDS
+                )
+                or event["event_id"] in logged_at
+            ):
+                return conflicting
+            logged_at[event["event_id"]] = idx
+            continue
+        if not (
             entry_type == "assign" or entry_type in ROLE_TRANSFER_LOG_TYPES or entry_type == ASSIGNMENT_REPAIR_LOG_TYPE
         ):
             continue
-        entry_ts = _parse_utc_timestamp(entry.get("ts"))
-        before = idx < blocker_idx and (entry_ts is None or entry_ts <= created_at)
+        entry_iv = _parse_utc_time_interval(entry.get("ts"))
+        before = idx < blocker_idx and (entry_iv is None or not entry_iv.strictly_after(created_iv))
         if entry_type == "assign":
             message = str(entry.get("message") or "").strip()
             named = re.match(rf"Assigned {re.escape(task_id)} to (\S+) with reviewer (\S+)(?: |$)", message)
@@ -2054,10 +2189,10 @@ def _legacy_blocker_role_change(
                 if named else {"owner": message, "reviewer": message}
             )
             if before:
-                seen.append(_RolesSeen(entry_ts or created_at, idx, assigned, True, entry_ts is not None))
+                seen.append(_RolesSeen(entry_iv or created_iv, idx, assigned, True, entry_iv is not None))
             elif (
-                entry_ts is None
-                or entry_ts < created_at
+                entry_iv is None
+                or entry_iv.strictly_before(created_iv)
                 or canonical_agent_name(entry.get("agent")) != "Orchestrator"
                 or assigned != current
             ):
@@ -2065,53 +2200,56 @@ def _legacy_blocker_role_change(
             else:
                 reassigned.append(entry)
             continue
-        event = entry.get("assignment_event")
-        if event is not None:
-            if not register(event) or any(
-                field in entry and _legacy_actor_name(entry[field]) != _legacy_actor_name(event[field])
-                for field in _ASSIGNMENT_EVENT_ROLE_FIELDS
+        if not before:
+            if (
+                entry_type == ASSIGNMENT_REPAIR_LOG_TYPE
+                and proven_wait_repairs == 0
+                and _is_proven_waiting_for_only_repair(
+                    task_id, entry, idx, entries, blocker_idx, created_at, created_iv, current
+                )
             ):
-                return conflicting
-            logged_at.setdefault(event["event_id"], idx)
-        elif not before:
+                proven_wait_repairs += 1
+                continue
             return changed
-        else:
-            # Logged before the blocker, so it happened before it; when exactly is not recorded.
-            moved: dict[str, str | None] = {
-                role: active_agent_name(entry.get(f"to_{role}")) or None for role in current
-            }
-            seen.append(_RolesSeen(entry_ts or created_at, idx, moved, exact=False))
+        # Logged before the blocker, so it happened before it; when exactly is not recorded.
+        moved: dict[str, str | None] = {
+            role: active_agent_name(entry.get(f"to_{role}")) or None for role in current
+        }
+        seen.append(_RolesSeen(entry_iv or created_iv, idx, moved, exact=False))
 
     for event_id, event in events.items():
-        at = _parse_utc_timestamp(event["at"])
-        assert at is not None
+        at_iv = _parse_utc_time_interval(event["at"])
+        assert at_iv is not None
         logged_first = logged_at.get(event_id, blocker_idx) < blocker_idx
         roles: dict[str, str | None] = {role: active_agent_name(event[f"to_{role}"]) for role in current}
-        if at > created_at:
+        if at_iv.strictly_after(created_iv):
             if _assignment_event_moves_role(event) or roles != current:
                 return changed
             continue  # The scheduler wrote to the card later and found the roles it still has.
-        if at < created_at and (event_id in on_board or logged_first) or at == created_at and logged_first:
-            seen.append(_RolesSeen(at, logged_at.get(event_id), roles))
-        elif _assignment_event_moves_role(event):
+        if (
+            (at_iv.strictly_before(created_iv) and (event_id in on_board or logged_first))
+            or (at_iv.overlaps(created_iv) and logged_first)
+        ):
+            seen.append(_RolesSeen(at_iv, logged_at.get(event_id), roles))
+        elif _assignment_event_moves_role(event) or roles != current:
             return unproven
 
     for handoff in handoffs:
         message = handoff.get("message")
         if handoff.get("assignment_event") is not None or not isinstance(message, str):
             continue
-        sent_at = _parse_utc_timestamp(handoff.get("created_at"))
-        if (sent_at is None or sent_at >= created_at) and (
+        sent_iv = _parse_utc_time_interval(handoff.get("created_at"))
+        if (sent_iv is None or not sent_iv.strictly_before(created_iv)) and (
             _recorded_role_transfer(task, handoff, entries)
             or _role_transfer_named_by(
                 message, canonical_agent_name(handoff.get("from")), canonical_agent_name(handoff.get("to"))
             )
         ):
             return unproven
-    if not _assignment_note_is_accounted_for(task, handoffs, entries, created_at):
+    if not _assignment_note_is_accounted_for(task, handoffs, entries, created_iv):
         return unproven
 
-    seen.sort(key=lambda item: (item.at, -1 if item.idx is None else item.idx))
+    seen.sort(key=lambda item: (item.at.start, item.at.end, -1 if item.idx is None else item.idx))
     if not seen:
         return changed if reassigned else None
     last = seen[-1]
@@ -2124,7 +2262,7 @@ def _legacy_blocker_role_change(
 
 
 def _assignment_note_is_accounted_for(
-    task: dict[str, Any], handoffs: list[dict[str, Any]], entries: list[dict[str, Any]], created_at: datetime,
+    task: dict[str, Any], handoffs: list[dict[str, Any]], entries: list[dict[str, Any]], created_iv: _UtcTimeInterval,
 ) -> bool:
     """Whether the reassignment that wrote the current `assignment_note` is known, or moved no role.
 
@@ -2144,7 +2282,7 @@ def _assignment_note_is_accounted_for(
         return all(
             # The scheduler gives a role to a worker; what it sends here asks for a decision.
             canonical_agent_name(item.get("to")) in NON_WORKER_ACTORS
-            or ((sent_at := _parse_utc_timestamp(item.get("created_at"))) is not None and sent_at < created_at)
+            or ((sent_iv := _parse_utc_time_interval(item.get("created_at"))) is not None and sent_iv.strictly_before(created_iv))
             for item in sent
         )
     return any(
@@ -2177,6 +2315,7 @@ def _verify_legacy_native_blocker_source(
     blocker_owner = ""
     blocker_waiting_for = ""
     blocker_created_at: datetime | None = None
+    blocker_created_iv: _UtcTimeInterval | None = None
     blocker_message: str | None = None
     if len(matches) != 1:
         error = "identity must match exactly one unversioned blocker"
@@ -2185,7 +2324,8 @@ def _verify_legacy_native_blocker_source(
         blocker_owner = active_agent_name(blocker["owner"]) if isinstance(blocker.get("owner"), str) else ""
         blocker_waiting_for = _legacy_actor_name(blocker.get("waiting_for"))
         blocker_created_at = _parse_utc_timestamp(blocker.get("created_at"))
-        now_utc = _parse_utc_timestamp(iso_now())
+        blocker_created_iv = _parse_utc_time_interval(blocker.get("created_at"))
+        now_iv = _parse_utc_time_interval(iso_now())
         blocker_message = _raw_legacy_blocker_message(blocker.get("message"))
         blocker_kind = blocker.get("kind")
         has_nonempty_kind = blocker_kind is not None and (
@@ -2238,7 +2378,8 @@ def _verify_legacy_native_blocker_source(
                 elif policy_reason:
                     error = f"task role is not permitted by the assignment policy ({policy_reason})"
                 elif (blocker_created_at is None
-                      or (now_utc is not None and blocker_created_at > now_utc)
+                      or blocker_created_iv is None
+                      or (now_iv is not None and blocker_created_iv.strictly_after(now_iv))
                       or blocker_message is None):
                     error = "blocker lacks a valid creation time or message"
                 elif any(row is not blocker and _may_share_legacy_blocker_source(task_id, row, blocker)
@@ -2246,7 +2387,12 @@ def _verify_legacy_native_blocker_source(
                     error = "another blocker row could come from the same original activity record"
     if error:
         raise SystemExit(f"Cannot decide legacy blocker for {task_id}: {error}")
-    assert blocker is not None and blocker_created_at is not None and blocker_message is not None
+    assert (
+        blocker is not None
+        and blocker_created_at is not None
+        and blocker_created_iv is not None
+        and blocker_message is not None
+    )
     try:
         logs = load_logs(strict=True)
     except ValueError as exc:
@@ -2283,7 +2429,7 @@ def _verify_legacy_native_blocker_source(
             "missing/rotated, duplicate or versioned source evidence is not authority"
         )
     role_change = _legacy_blocker_role_change(
-        state, task, task_entries, source_indices[0], blocker_created_at,
+        state, task, task_entries, source_indices[0], blocker_created_at, blocker_created_iv,
         {"owner": task_owner, "reviewer": task_reviewer},
     )
     if role_change:
@@ -4204,48 +4350,29 @@ def guard_cross_repo_delivery_gate(
 
 
 def maybe_rotate_activity_log(path: Path | None = None) -> Path | None:
-    """Archive + truncate ai-activity-log.jsonl when it exceeds LOG_ROTATE_MAX_BYTES.
+    """Atomically rotate ai-activity-log.jsonl when it exceeds LOG_ROTATE_MAX_BYTES.
 
     Returns the gzipped archive path on rotation, None when no rotation happened.
-    The active log file is rewritten in place (same inode), so concurrent
-    append-mode writers see the truncated file rather than a stale handle.
+    Delegates to ``orchestrator_common.rotate_jsonl`` so CLI and Supervisor share
+    one rotation contract without truncating an inode an older unlocked writer
+    may still append to.
     """
     log_path = path if path is not None else LOG_FILE
     if LOG_ROTATE_MAX_BYTES <= 0:
         return None
-    try:
-        size = log_path.stat().st_size
-    except FileNotFoundError:
-        return None
-    except OSError:
-        return None
-    if size <= LOG_ROTATE_MAX_BYTES:
-        return None
     archive_dir = log_path.parent / "archive" / "logs"
+    timestamp = datetime.now(UTC).strftime("%Y-%m-%dT%H%MZ")
     try:
-        archive_dir.mkdir(parents=True, exist_ok=True)
-        # One lock from the read to the write-back: a record appended by the
-        # Supervisor in between would be in neither the archive nor the log.
-        with orchestrator_common.locked_jsonl(log_path, "r+b") as handle:
-            data = handle.read()
-            if len(data) <= LOG_ROTATE_MAX_BYTES:
-                return None  # Another writer rotated it first.
-            timestamp = datetime.now(UTC).strftime("%Y-%m-%dT%H%MZ")
-            archive_path = orchestrator_common.unused_archive_path(
-                archive_dir, f"{log_path.name}-{timestamp}", ".gz"
-            )
-            # Cut only at LF, the record boundary readers use: a bare CR is damage,
-            # and cutting there could leave a valid-looking half of a bad record.
-            keep = io.BytesIO(data).readlines()[-LOG_ROTATE_KEEP_LINES:] if LOG_ROTATE_KEEP_LINES > 0 else []
-            with gzip.open(archive_path, "wb") as dst:
-                dst.write(data)
-            # Rewriting the same inode keeps every waiting writer on this file.
-            handle.seek(0)
-            handle.truncate(0)
-            handle.write(b"".join(keep))
+        return orchestrator_common.rotate_jsonl(
+            log_path,
+            threshold=LOG_ROTATE_MAX_BYTES,
+            archive_dir=archive_dir,
+            archive_stem=f"{log_path.name}-{timestamp}",
+            archive_suffix=".gz",
+            keep_lines=max(0, LOG_ROTATE_KEEP_LINES),
+        )
     except OSError:
         return None
-    return archive_path
 
 
 def append_log(entry: dict[str, Any]) -> None:
@@ -6100,6 +6227,11 @@ REVIEW_PROVENANCE_FIELDS = frozenset(
         "human_continuation_approval_history",
         "blocker_provenance",
         "blocker_provenance_history",
+        # Scheduler reassignment authority and wait-repair linkage fields are
+        # written only by the scheduler's atomic transition, never by assign metadata.
+        "assignment_event",
+        "role_change_event",
+        "assignment_note",
     }
 )
 
@@ -6131,27 +6263,6 @@ def task_metadata_from_env() -> dict[str, Any]:
     return metadata
 
 
-def _assignment_actor_id(config: dict[str, Any], name: str) -> tuple[str, str | None]:
-    """The agent id `dispatch_policy` must be asked about for a board name, or why there is none.
-
-    The board records display names; pools, providers and policy are keyed by
-    agent id, and a lookup by display name silently falls back to a provider
-    spelled like it. An actor registered only through AI_STATUS_EXTRA_AGENTS has
-    no configured id, so its own name remains the id; a name that two configured
-    agents answer to is nobody's.
-    """
-    from dispatch_policy import _registered_actor_id, normalize_agent_id
-
-    agent_id = _registered_actor_id(config, name)
-    if agent_id:
-        return agent_id, None
-    if normalize_agent_id(name) in (config.get("agents") or {}) or name.casefold() in {
-        configured.casefold() for configured in configured_agent_names()
-    }:
-        return "", f"actor name {name!r} matches more than one configured agent"
-    return normalize_agent_id(name), None
-
-
 def role_provider_assignment_block_reason(
     agent_name: str | None,
     *,
@@ -6177,9 +6288,10 @@ def role_provider_assignment_block_reason(
     reject an operator writing `Human/Ops` onto a gate, because a human has no
     provider identity at all and therefore fails closed.
     """
-    from dispatch_policy import normalize_agent_id, role_provider_block_reason
+    from dispatch_policy import is_human_gate_agent, role_provider_block_reason
 
-    if canonical_agent_name(agent_name) in NON_WORKER_ACTORS:
+    canonical = canonical_agent_name(agent_name)
+    if canonical in NON_WORKER_ACTORS or is_human_gate_agent(canonical) or is_human_gate_agent(agent_name):
         return None
     if isinstance(task, dict) and (
         str(task.get("task_class") or "").strip().lower() == "human_gate"
@@ -6189,18 +6301,9 @@ def role_provider_assignment_block_reason(
     ):
         return None
     config = merged_orchestrator_config()
-    actor_id, problem = _assignment_actor_id(config, canonical_agent_name(agent_name))
-    if problem:
-        return problem
-    if actor_id != normalize_agent_id(agent_name or ""):
-        # The policy reads agents by id. The recorded actor moves with the name,
-        # so a frozen closeout still recognises whom it already names.
-        if isinstance(task, dict) and canonical_agent_name(task.get(role)) == canonical_agent_name(agent_name):
-            task = {**task, role: actor_id}
-        agent_name = actor_id
     return role_provider_block_reason(
         config,
-        agent_name,
+        canonical,
         role=role,
         task_class=task_class,
         task=task,
@@ -6219,20 +6322,30 @@ def review_independence_block_reason(owner: str | None, reviewer: str | None) ->
     same leaf so a hand-written assignment cannot record what dispatch would
     refuse to produce.
     """
-    from dispatch_policy import agent_account_pool_id, review_is_independent
+    from dispatch_policy import (
+        agent_account_pool_id,
+        is_human_gate_agent,
+        resolve_policy_actor_id,
+        review_is_independent,
+    )
 
     owner_name = canonical_agent_name(owner)
     reviewer_name = canonical_agent_name(reviewer)
     if not owner_name or not reviewer_name:
         return None
-    if owner_name in NON_WORKER_ACTORS or reviewer_name in NON_WORKER_ACTORS:
+    if (
+        owner_name in NON_WORKER_ACTORS
+        or reviewer_name in NON_WORKER_ACTORS
+        or is_human_gate_agent(owner_name)
+        or is_human_gate_agent(reviewer_name)
+    ):
         return None
     config = merged_orchestrator_config()
-    owner_id, owner_problem = _assignment_actor_id(config, owner_name)
-    reviewer_id, reviewer_problem = _assignment_actor_id(config, reviewer_name)
+    owner_id, owner_problem = resolve_policy_actor_id(config, owner_name)
+    _, reviewer_problem = resolve_policy_actor_id(config, reviewer_name)
     if owner_problem or reviewer_problem:
         return owner_problem or reviewer_problem
-    if review_is_independent(config, owner_id, reviewer_id):
+    if review_is_independent(config, owner_name, reviewer_name):
         return None
     pool = agent_account_pool_id(config, owner_id) or "(unresolved)"
     return (
@@ -10723,6 +10836,9 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
         effective_task.pop("frozen_evidence_base_sha", None)
     if effective_task_class:
         effective_task["task_class"] = effective_task_class
+    from dispatch_policy import resolve_policy_actor_id
+
+    policy_config = merged_orchestrator_config()
     for actor_name, actor_role, field in (
         (owner, "owner", "owner"),
         (reviewer, "reviewer", "reviewer"),
@@ -10733,12 +10849,22 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
         # exemption -- otherwise an approved task would be a place where any lane
         # could be installed precisely because its head was already frozen.
         recorded = canonical_agent_name((task or {}).get(field))
+        actor_id, actor_problem = resolve_policy_actor_id(policy_config, actor_name)
+        recorded_id, recorded_problem = resolve_policy_actor_id(policy_config, recorded)
+        same_actor = (
+            bool(recorded)
+            and not actor_problem
+            and not recorded_problem
+            and actor_id == recorded_id
+            if (actor_id and recorded_id)
+            else (bool(recorded) and canonical_agent_name(actor_name) == recorded)
+        )
         block_reason = role_provider_assignment_block_reason(
             actor_name,
             role=actor_role,
             task_class=effective_task_class,
             task=effective_task,
-            grants_new_authority=canonical_agent_name(actor_name) != recorded,
+            grants_new_authority=not same_actor,
         )
         if block_reason:
             raise SystemExit(
