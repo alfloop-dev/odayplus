@@ -70,6 +70,20 @@ async function clickListing() {
 }
 
 describe("Radar navigation revalidates current reads and never writes", () => {
+  it.each(["listings", "radar"])("defers scoring on %s and blocks the candidate link if scoring is unavailable", async (tab) => {
+    nav.search = `ws=network&tab=${tab}`;
+    window.history.replaceState(null, "", `/operator?${nav.search}`);
+    const score = vi.fn(() => json({ detail: { code: "SITESCORE_RUNTIME_UNAVAILABLE" } }, 503));
+    reads(() => json(network(true)), score);
+    render(<NetworkFindAreasWorkspace activeRoleId="expansion-manager" />);
+    await screen.findByTestId(`listing-row-${listingId}`);
+    expect(score).not.toHaveBeenCalled();
+    await clickListing();
+    expect(await screen.findByRole("alert")).toHaveTextContent("指定候選點目前無法讀取");
+    expect(score).toHaveBeenCalledTimes(1);
+    expect(nav.push).not.toHaveBeenCalled();
+  });
+
   it("re-reads the exact relation before opening the existing durable intake", async () => {
     let count = 0;
     const fetchMock = reads(() => { count += 1; return json(network()); });
@@ -203,7 +217,13 @@ describe("Radar navigation lifetime and read ordering", () => {
     reads(() => json(network(true)), () => ++scoreReads === 1
       ? new Promise<Response>((resolve) => { release = resolve; })
       : json({ detail: "Current candidate read denied" }, 403));
-    render(<NetworkFindAreasWorkspace activeRoleId="expansion-manager" />);
+    nav.search = "ws=network&tab=candidates";
+    window.history.replaceState(null, "", `/operator?${nav.search}`);
+    const view = render(<NetworkFindAreasWorkspace activeRoleId="expansion-manager" />);
+    await waitFor(() => expect(scoreReads).toBe(1));
+    nav.search = "ws=network&tab=radar";
+    window.history.replaceState(null, "", `/operator?${nav.search}`);
+    view.rerender(<NetworkFindAreasWorkspace activeRoleId="expansion-manager" />);
     await clickListing();
     expect(await screen.findByRole("alert")).toHaveTextContent("指定候選點目前無法讀取");
     await act(async () => { release(json(scoring())); });

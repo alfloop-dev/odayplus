@@ -411,10 +411,8 @@ describe("NetworkFindAreasWorkspace route and gate behavior", () => {
     const createAuthenticatedReadGuard = (current: () => boolean) => async () => current();
     const props = { activeRoleId: "platform-admin" as const, selectedHeatZoneId: "live-zone", createAuthenticatedReadGuard };
     try {
-      if (change === "tenant context") {
-        navigation.search = "ws=network&tab=compare";
-        window.history.replaceState(null, "", "/operator?ws=network&tab=compare");
-      }
+      navigation.search = change === "tenant context" ? "ws=network&tab=compare" : "ws=network&tab=score";
+      window.history.replaceState(null, "", `/operator?${navigation.search}`);
       const view = render(<NetworkFindAreasWorkspace {...props} />);
       await waitFor(() => expect(paths.every(path => counts.get(path) === 1)).toBe(true));
       if (pendingStage === "JSON") await waitFor(() => expect(jsonReads).toBe(4));
@@ -499,15 +497,16 @@ describe("NetworkFindAreasWorkspace route and gate behavior", () => {
     navigation.search = "ws=network&tab=rebalance";
     render(<NetworkFindAreasWorkspace activeRoleId="pm-audit" selectedHeatZoneId="live-zone"
       allowedTabIds={["areas", "radar", "candidates", "score", "compare", "review"]} />);
-    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
     expect(screen.getAllByRole("tab")).toHaveLength(6);
     expect(screen.getByTestId("network-tab-0")).toHaveAttribute("aria-selected", "true");
     expect(screen.queryByTestId("network-tab-6")).toBeNull();
     expect(screen.queryByTestId("network-tab-7")).toBeNull();
     expect(vi.mocked(fetch).mock.calls.map(([url]) => String(url))).toEqual(expect.arrayContaining([
-      expect.stringContaining("network-listings?"), "/api/v1/operator/network-scoring",
-      "/api/v1/operator/network-reviews",
+      expect.stringContaining("network-listings?"), "/api/v1/operator/network-reviews",
     ]));
+    fireEvent.click(screen.getByTestId("network-tab-2"));
+    await waitFor(() => expect(fetch).toHaveBeenCalledWith("/api/v1/operator/network-scoring", expect.anything()));
   });
 
   it.each(["ready", "denied"])("withholds previous %s counts and failures when bootstrap revokes reads", async (previous) => {
@@ -543,6 +542,8 @@ describe("NetworkFindAreasWorkspace route and gate behavior", () => {
   });
 
   it("uses the active verified persona for every Network read without false fixture labels", async () => {
+    navigation.search = "ws=network&tab=score";
+    window.history.replaceState(null, "", `/operator?${navigation.search}`);
     const view = render(
       <NetworkFindAreasWorkspace activeRoleId="platform-admin" selectedHeatZoneId="live-zone"
         liveCandidates={unavailableCandidates} liveHeatZones={unavailableHeatZones} />,
