@@ -443,13 +443,18 @@ def test_report_refuses_an_audit_log_outside_its_transaction(owned, tmp_path) ->
 
 
 @pytest.mark.requires_live_env
+@pytest.mark.requires_postgis
 def test_postgresql_concurrent_reports_commit_one_event_and_roll_back_together(
     intake_blank_db, monkeypatch, tmp_path
 ) -> None:
     from shared.infrastructure.persistence import PostgresDocumentStore
+    from shared.infrastructure.persistence.assisted_listing_intake import (
+        apply_upgrade_to_database,
+    )
     from tests.integration.test_intake_registry_calendar_postgresql import _bundle, _upgrade
 
     _upgrade(intake_blank_db, "head")
+    apply_upgrade_to_database(intake_blank_db.url())
     monkeypatch.setenv("ODP_AUDIT_WORM_SINK_URI", (tmp_path / "synthetic-worm").as_uri())
     bundles = [_bundle(intake_blank_db, monkeypatch) for _ in range(2)]
 
