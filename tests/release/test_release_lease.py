@@ -419,7 +419,8 @@ def test_gcs_state_store_uses_generation_cas(gcs_store, keys) -> None:
 
 
 @pytest.mark.parametrize("backend", ["local", "gcs"])
-@pytest.mark.parametrize("field", ["signature", "issued_by", "approval_id", "revoked_reason"])
+@pytest.mark.parametrize("field", ["signature", "issued_by", "approval_id", "revoked_reason",
+                                   "bool_int", "float_int", "nested_bool_int", "nested_float_int"])
 def test_revoke_compares_complete_observation_at_native_write_boundary(
     keys, store, gcs_store, monkeypatch, backend, field,
 ) -> None:
@@ -428,8 +429,20 @@ def test_revoke_compares_complete_observation_at_native_write_boundary(
         store = gcs_store[0]
     lease = issued(keys[0], store)
     expected = copy.deepcopy(store.get(lease["lease_id"]))
+    if field.endswith("_int"):
+        expected["audit_counter"] = {"count": [1]} if field.startswith("nested_") else 1
+        if backend == "local":
+            store._path(lease["lease_id"]).write_text(json.dumps(expected))
+        else:
+            blob = store._remote._blob(lease["lease_id"])
+            blob.reload()
+            blob.upload_from_string(json.dumps(expected), if_generation_match=blob.generation)
+        expected = store.get(lease["lease_id"])
     twin = copy.deepcopy(expected)
-    if field == "signature":
+    if field.endswith("_int"):
+        value = True if "bool" in field else 1.0
+        twin["audit_counter"] = {"count": [value]} if field.startswith("nested_") else value
+    elif field == "signature":
         twin["lease"]["signature"]["value"] = "00" * 64
     else:
         twin[field] = "concurrent-writer"

@@ -5850,18 +5850,20 @@ def test_v63_native_history_requires_its_bearer_digests(
     assert default_entry["run"]()
     old = default_entry["dispatched"][0]
     store.consume(old, consumed_by="test-runner")
-    status = _read_status(harness)
-    receipt = status["tasks"][1][bridge.ISSUANCE_FIELD]["receipt"]
-    if value == "missing":
-        receipt.pop(field)
-    else:
-        receipt[field] = value
-    harness["status_path"].write_text(json.dumps(status))
     later = NOW + timedelta(minutes=6)
     request = _approve(harness, "b", later)
     if path == "recovery":
         _lease_for(harness, request, later)
         _interrupt_issuance(harness, request, later)
+    status = _read_status(harness)
+    task = status["tasks"][1]
+    old_entry = task[bridge.ISSUANCE_HISTORY_FIELD][0] if path == "recovery" else task[bridge.ISSUANCE_FIELD]
+    receipt = old_entry["receipt"]
+    if value == "missing":
+        receipt.pop(field)
+    else:
+        receipt[field] = value
+    harness["status_path"].write_text(json.dumps(status))
     durable, calls = store.list_records(), list(default_entry["calls"])
     default_entry["run"](now=later)
     assert default_entry["calls"] == calls and store.list_records() == durable
@@ -5940,4 +5942,3 @@ def test_v63_original_reservation_preserves_competing_writer(
     assert competing and _read_status(harness) == competing[0]
     assert default_entry["calls"] == []
     assert store.list_records() == before
-

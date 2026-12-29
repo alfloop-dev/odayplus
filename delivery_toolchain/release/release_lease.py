@@ -188,6 +188,26 @@ def canonical_bytes(lease: dict[str, Any]) -> bytes:
     ).encode("utf-8")
 
 
+def json_values_equal(left: Any, right: Any) -> bool:
+    """Compare complete JSON observations without Python's bool/int/float coercion.
+
+    Unlike canonical_bytes this includes unsigned envelope and audit fields.
+    Both reconciliation and native CAS must judge the same exact observation.
+    """
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(
+            isinstance(key, str) and json_values_equal(value, right[key])
+            for key, value in left.items()
+        )
+    if isinstance(left, list):
+        return len(left) == len(right) and all(
+            json_values_equal(a, b) for a, b in zip(left, right, strict=True)
+        )
+    return left == right and (left is None or type(left) in (str, bool, int, float))
+
+
 def public_key_id(public_key: Ed25519PublicKey) -> str:
     """Return a stable, non-secret identifier for a verification key."""
 
@@ -485,7 +505,7 @@ class _GCSLeaseStateStore:
         if result is None:
             raise LeaseStateError(f"lease {lease_id} is not present in the durable state store")
         record, generation = result
-        if expected_record is not None and record != expected_record:
+        if expected_record is not None and not json_values_equal(record, expected_record):
             raise LeaseStateError("lease record changed since reconciliation; refusing transition")
         if record.get("state") != STATE_ISSUED:
             raise LeaseStateError(
@@ -756,7 +776,7 @@ class LeaseStateStore:
                 if not isinstance(record, dict):
                     raise LeaseStateError(f"lease state record {path} is malformed")
 
-                if expected_record is not None and record != expected_record:
+                if expected_record is not None and not json_values_equal(record, expected_record):
                     raise LeaseStateError("lease record changed since reconciliation; refusing transition")
                 current = record.get("state")
                 if current != STATE_ISSUED:
