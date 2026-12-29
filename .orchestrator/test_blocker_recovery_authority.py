@@ -800,6 +800,26 @@ def native_blocker(status, path, message, *, versioned, actor="Codex"):
     return decision
 
 
+def drop_final_newline(log_path):
+    """Leave the last record complete but unterminated, which strict reads accept."""
+    raw = log_path.read_bytes()
+    assert raw.endswith(b"\n")
+    log_path.write_bytes(raw[:-1])
+
+
+@contextmanager
+def appends_one_record(log_path, message):
+    """Strictly read the log back: every earlier record intact, then one new one."""
+    raw = log_path.read_bytes()
+    with mock.patch.object(ai_status, "LOG_FILE", log_path):
+        earlier = ai_status.load_logs(strict=True)
+        yield
+        rows = ai_status.load_logs(strict=True)
+    assert log_path.read_bytes().startswith(raw)
+    assert rows[:-1] == earlier
+    assert rows[-1]["message"] == message
+
+
 @pytest.mark.parametrize("engineering_first", [True, False])
 @pytest.mark.parametrize("versioned_blocker", [True, False])
 @pytest.mark.parametrize("versioned_handover", [True, False])
@@ -1298,18 +1318,17 @@ def test_unicode_line_separators_legacy_blocker_dispatches_once_and_rejects_corr
     log_path.write_bytes(log_bytes)
     runtime = {"workers": {}, "queue": {"events": {}}}
     with dispatch_boundary(config) as (events, audit, launch):
-        # append_log appends verbatim without adding a separator newline, so
-        # ensure a newline before the ordinary note appends, then test the
-        # requested ending (including no_trailing_newline) on dispatch + decision.
-        if ending == "no_trailing_newline":
-            log_path.write_bytes(log_bytes + b"\n")
-        orchestrator_note(clean_status, path, "Approved, resume (ordinary note only)")
+        # Both notes append straight onto the requested ending, with no newline
+        # supplied for them; each must land as its own record.
+        with appends_one_record(log_path, "Approved, resume (ordinary note only)"):
+            orchestrator_note(clean_status, path, "Approved, resume (ordinary note only)")
         assert clean_status["tasks"][0]["status"] == "blocked"
         if ending == "no_trailing_newline":
-            log_path.write_bytes(log_path.read_bytes().rstrip(b"\n"))
+            drop_final_newline(log_path)
         dispatch(config, state=runtime)
         assert events == []
-        orchestrator_note(clean_status, path, "Exact Unicode engineering decision", **decision)
+        with appends_one_record(log_path, "Exact Unicode engineering decision"):
+            orchestrator_note(clean_status, path, "Exact Unicode engineering decision", **decision)
         assert clean_status["blockers"][-1]["status"] == "resolved"
         assert clean_status["tasks"][0]["status"] == "in_progress"
         for _ in range(3):
@@ -1325,6 +1344,63 @@ def test_unicode_line_separators_legacy_blocker_dispatches_once_and_rejects_corr
     for key, value in protected.items():
         assert latest.get(key) == value
     launch.assert_not_called()
+
+
+@pytest.mark.parametrize("both_open", [True, False])
+def test_decisions_on_an_unterminated_log_keep_the_next_blocker_decidable(board, both_open):
+    """A decision glued to the previous record would make every later one undecidable."""
+    config, status, path = board
+    task = status["tasks"][0]
+    task.update(status="in_progress", branch="task/AUTHORITY-001", artifacts=["preserved.py"],
+                review_reopen_history=[])
+    protected = {key: deepcopy(task.get(key)) for key in
+                 ("owner", "reviewer", "branch", "artifacts", "review_reopen_history")}
+    log_path = path.parent / "note.jsonl"
+
+    def file_blocker(message):
+        decision = native_blocker(status, path, message, versioned=False)
+        drop_final_newline(log_path)
+        return decision
+
+    runtime = {"workers": {}, "queue": {"events": {}}}
+
+    def decide_and_dispatch(message, decision, *, resumes):
+        with dispatch_boundary(config) as (events, audit, launch):
+            for _ in range(3):
+                dispatch(config, state=runtime)
+            assert events == []
+            with appends_one_record(log_path, message):
+                orchestrator_note(status, path, message, **decision)
+            for _ in range(3):
+                dispatch(config, state=runtime)
+            settled, log = deepcopy(status), log_path.read_bytes()
+            with pytest.raises(SystemExit, match="resolved"):
+                orchestrator_note(status, path, "Replay", **decision)
+            assert status == settled
+            assert log_path.read_bytes() == log
+            dispatch(config, state=runtime)
+        assert [event["task_id"] for event in events] == ([task["id"]] if resumes else [])
+        launch.assert_not_called()
+
+    first = file_blocker("First engineering wait")
+    if both_open:
+        second = file_blocker("Second engineering wait")
+    decide_and_dispatch("Decide the first", first, resumes=not both_open)
+    drop_final_newline(log_path)
+    if not both_open:
+        # The resumed worker finishes its run and files its next wait onto the
+        # unterminated record; an unfinished run would rightly hold dispatch.
+        (delivered,) = supervisor.load_event_queue(config)
+        supervisor.finalize_queue_event_record(
+            config, runtime, {"run_id": "first-run", "queue_event_id": delivered["event_id"]}, "completed")
+        second = file_blocker("Second engineering wait")
+    assert [b["status"] for b in status["blockers"]] == ["resolved", "open"]
+    decide_and_dispatch("Decide the second", second, resumes=True)
+
+    latest = json.loads(path.read_text())
+    assert [b["status"] for b in latest["blockers"]] == ["resolved", "resolved"]
+    for key, value in protected.items():
+        assert latest["tasks"][0].get(key) == value
 
 
 def test_multihop_retarget_ambiguous_legacy_blocker_never_dispatches(board):

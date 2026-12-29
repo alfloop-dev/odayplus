@@ -4,6 +4,7 @@ from __future__ import annotations
 import ast
 import contextlib
 import copy
+import gzip
 import io
 import json
 import os
@@ -6031,6 +6032,52 @@ class AssignmentAuditReaderTests(unittest.TestCase):
                 self.assertEqual(self.log_file.read_bytes(), payload)
 
 
+    def test_append_log_starts_a_new_record_on_any_existing_ending(self) -> None:
+        earlier = [{"type": "blocker", "message": "first"}, {"type": "note", "message": "a\u0085b\u2028c\u2029"}]
+        lines = [json.dumps(e, ensure_ascii=False).encode("utf-8") for e in earlier]
+        added = [{"type": "note", "message": "\u2028\u65b0\u589e"}, {"type": "note", "message": "again"}]
+        new_lines = [json.dumps(e, ensure_ascii=False).encode("utf-8") + b"\n" for e in added]
+        for label, existing, separator, rows in (
+            ("missing", None, b"", []),
+            ("empty", b"", b"", []),
+            ("lf", b"\n".join(lines) + b"\n", b"", earlier),
+            ("crlf", b"\r\n".join(lines) + b"\r\n", b"", earlier),
+            ("unterminated", b"\n".join(lines), b"\n", earlier),
+            ("unterminated_crlf", b"\r\n".join(lines), b"\n", earlier),
+            ("half_crlf", b"\r\n".join(lines) + b"\r", b"\n", earlier),
+            ("trailing_blank", b"\n".join(lines) + b" \t", b"\n", earlier),
+        ):
+            with self.subTest(ending=label):
+                self.log_file.unlink(missing_ok=True)
+                if existing is not None:
+                    self.log_file.write_bytes(existing)
+                expected = (existing or b"") + separator
+                for count, entry in enumerate(added, start=1):
+                    ai_status.append_log(entry)
+                    expected += new_lines[count - 1]
+                    self.assertEqual(self.log_file.read_bytes(), expected)
+                    self.assertEqual(ai_status.load_logs(strict=True), rows + added[:count])
+
+    def test_append_log_neither_repairs_nor_spreads_a_corrupt_ending(self) -> None:
+        good, added = {"type": "note", "message": "kept"}, {"type": "note", "message": "added"}
+        prefix = json.dumps(good).encode("utf-8") + b"\n"
+        for label, tail, pattern in (
+            ("truncated_json", b'{"type": "no', "malformed JSON in canonical activity log line 2"),
+            ("glued_records", b"{}{}", "malformed JSON in canonical activity log line 2"),
+            ("truncated_utf8", b'{"m": "\xe2\x80', "canonical activity log is unreadable"),
+        ):
+            with self.subTest(corrupt=label):
+                self.log_file.write_bytes(prefix + tail)
+                ai_status.append_log(added)
+                self.assertEqual(self.log_file.read_bytes(),
+                                 prefix + tail + b"\n" + json.dumps(added).encode("utf-8") + b"\n")
+                with self.assertRaisesRegex(ValueError, pattern):
+                    ai_status.load_logs(strict=True)
+                if label != "truncated_utf8":
+                    with mock.patch("sys.stderr", new_callable=io.StringIO):
+                        self.assertEqual(ai_status.load_logs(), [good, added])
+
+
 class AssignOptionalPinCorrectionTests(unittest.TestCase):
     TASK_ID = "ODP-G2-SCORING-READBACK-261025"
     VERIFICATION_DECLARATIONS = [
@@ -10236,8 +10283,12 @@ class TaskEventPersistenceTests(unittest.TestCase):
                         # Exact valid Unicode log settles cleanly, and replay fails atomically.
                         ai_status.save_state(copy.deepcopy(initial))
                         ai_status.LOG_FILE.write_bytes(log_bytes)
+                        earlier = ai_status.load_logs(strict=True)
                         settled = self.run_command("Orchestrator", "note", self.TASK_ID, "Exact Unicode decision",
                                                    f"--legacy-event-id={legacy_id}")
+                        rows = ai_status.load_logs(strict=True)
+                        self.assertEqual(rows[:-1], earlier)
+                        self.assertEqual(rows[-1]["message"], "Exact Unicode decision")
                         self.assertEqual(settled["blockers"][-1]["status"], "resolved")
                         self.assertEqual(self.task(settled)["status"], "in_progress")
                         self.assertNotIn("waiting_for", self.task(settled))
@@ -10247,6 +10298,36 @@ class TaskEventPersistenceTests(unittest.TestCase):
                                              f"--legacy-event-id={legacy_id}")
                         self.assertEqual(ai_status.STATUS_FILE.read_bytes(), board)
                         self.assertEqual(ai_status.LOG_FILE.read_bytes(), settled_log)
+
+    def test_native_commands_on_an_unterminated_log_keep_every_record(self) -> None:
+        """blocker, ordinary note and exact decision each append to a last record without LF."""
+        def run_unterminated(actor: str, command: str, *args: str) -> dict[str, Any]:
+            raw = ai_status.LOG_FILE.read_bytes()
+            self.assertTrue(raw.endswith(b"\n"))
+            ai_status.LOG_FILE.write_bytes(raw[:-1])
+            earlier = ai_status.load_logs(strict=True)
+            state = self.run_command(actor, command, *args)
+            rows = ai_status.load_logs(strict=True)
+            self.assertEqual(rows[:-1], earlier)
+            self.assertEqual((rows[-1]["type"], rows[-1]["agent"], rows[-1]["task_id"]), (command, actor, args[0]))
+            self.assertIn(args[1], rows[-1]["message"])
+            self.assertTrue(ai_status.LOG_FILE.read_bytes().startswith(raw))
+            return state
+
+        _, legacy_id = self.seed_legacy_blocker()
+        state = run_unterminated("Pi", "blocker", self.TASK_ID, "Separate versioned wait", "Orchestrator")
+        versioned = state["blockers"][-1]
+        state = run_unterminated("Orchestrator", "note", self.TASK_ID, "Approved, resume")
+        self.assertEqual([b["status"] for b in state["blockers"]], ["open", "open"])
+        state = run_unterminated("Orchestrator", "note", self.TASK_ID, "Decide legacy",
+                                 f"--legacy-event-id={legacy_id}")
+        self.assertEqual([b["status"] for b in state["blockers"]], ["resolved", "open"])
+        self.assertEqual(self.task(state)["status"], "blocked")
+        state = run_unterminated("Orchestrator", "note", self.TASK_ID, "Decide versioned",
+                                 f"--event-id={versioned['event_id']}",
+                                 f"--event-version={versioned['event_version']}")
+        self.assertEqual([b["status"] for b in state["blockers"]], ["resolved", "resolved"])
+        self.assertEqual(self.task(state)["status"], "in_progress")
 
     def test_legacy_native_blocker_multihop_retarget_sibling_uniqueness(self) -> None:
         """Multi-hop retarget overwrites original_waiting_for; ambiguous siblings must stay blocked."""
@@ -13423,6 +13504,39 @@ class ActivityLogRotationTests(unittest.TestCase):
         archive_dir = log_path.parent / "archive" / "logs"
         archives = list(archive_dir.glob("*.gz"))
         self.assertEqual(len(archives), 1)
+
+    def append_after_rotation(self, original: bytes, *, keep_lines: int, entry: dict[str, Any]) -> Path:
+        log_path = self._make_log(line_count=0)
+        log_path.write_bytes(original)
+        for name, value in (("LOG_FILE", log_path), ("LOG_ROTATE_MAX_BYTES", 1), ("LOG_ROTATE_KEEP_LINES", keep_lines)):
+            patcher = mock.patch.object(ai_status, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        ai_status.append_log(entry)
+        (archive,) = (log_path.parent / "archive" / "logs").glob("*.gz")
+        self.assertEqual(gzip.decompress(archive.read_bytes()), original)
+        return log_path
+
+    def test_append_after_rotation_keeps_the_last_retained_record_separate(self) -> None:
+        entries = [{"type": "note", "message": f"{n}\u0085\u2028\u2029"} for n in range(6)]
+        added = {"type": "note", "message": "added"}
+        for eol in (b"\n", b"\r\n"):
+            body = eol.join(json.dumps(e, ensure_ascii=False).encode("utf-8") for e in entries)
+            for terminated in (True, False):
+                for keep_lines in (0, 1, 3, 20):
+                    with self.subTest(eol=eol, terminated=terminated, keep_lines=keep_lines):
+                        self.append_after_rotation(
+                            body + (eol if terminated else b""), keep_lines=keep_lines, entry=added)
+                        kept = entries[-keep_lines:] if keep_lines else []
+                        self.assertEqual(ai_status.load_logs(strict=True), [*kept, added])
+                        self.doCleanups()
+
+    def test_rotation_does_not_cut_a_corrupt_record_into_a_valid_one(self) -> None:
+        corrupt = b'{"m": 1}\r{"m": 2}'
+        log_path = self.append_after_rotation(b'{"m": 0}\n' + corrupt, keep_lines=1, entry={"m": 3})
+        self.assertEqual(log_path.read_bytes(), corrupt + b'\n{"m": 3}\n')
+        with self.assertRaisesRegex(ValueError, "malformed JSON in canonical activity log line 1"):
+            ai_status.load_logs(strict=True)
 
 
 class StatusCheckEmissionTests(unittest.TestCase):

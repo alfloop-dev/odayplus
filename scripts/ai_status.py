@@ -4,6 +4,7 @@ from __future__ import annotations
 import fcntl
 import gzip
 import hashlib
+import io
 import json
 import os
 import re
@@ -3986,7 +3987,9 @@ def maybe_rotate_activity_log(path: Path | None = None) -> Path | None:
     except OSError:
         return None
     if LOG_ROTATE_KEEP_LINES > 0:
-        lines = data.splitlines(keepends=True)
+        # Cut only at LF, the record boundary readers use: a bare CR is damage,
+        # and cutting there could leave a valid-looking half of a bad record.
+        lines = io.BytesIO(data).readlines()
         keep = b"".join(lines[-LOG_ROTATE_KEEP_LINES:])
     else:
         keep = b""
@@ -4005,9 +4008,21 @@ def maybe_rotate_activity_log(path: Path | None = None) -> Path | None:
 
 
 def append_log(entry: dict[str, Any]) -> None:
+    """Append one record, first ending a last line that has no LF.
+
+    Readers accept a complete last record without LF, so writing straight after
+    it would glue two records into one unreadable line. Existing bytes are never
+    changed: a damaged last line stays damaged and strict reads still refuse it.
+    """
     maybe_rotate_activity_log()
-    with LOG_FILE.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    record = (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8")
+    with LOG_FILE.open("a+b") as handle:
+        if handle.seek(0, os.SEEK_END):
+            handle.seek(-1, os.SEEK_END)
+            if handle.read(1) != b"\n":
+                record = b"\n" + record
+        # Append mode puts this at the end whatever the read position.
+        handle.write(record)
 
 
 def ensure_agent(name: str) -> dict[str, Any]:
