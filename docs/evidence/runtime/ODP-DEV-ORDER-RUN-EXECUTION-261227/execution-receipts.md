@@ -1,0 +1,140 @@
+# dev 模擬訂單重讀第 23 至 57 步：執行收據
+
+> 資料標示：**SIMULATED**。只涉及 dev 的合成訂單。
+> 性質：2026-12-29 事後唯讀收證。只讀 GitHub Actions 日誌、git 與任務卡，沒有觸發 workflow、沒有連線 dev、沒有變更停止標籤。
+> 狀態：**第 58 步未執行，本卡未完成。**
+
+核准依據見 [approval-record.md](approval-record.md)，操作規則見[操作手冊](../ODP-DEV-ORDER-RUN-SETTLEMENT-261223/README.md)。逐步的完整欄位在 [run-receipts.json](run-receipts.json)；核准人姓名不在本次兩份檔案重複列出。
+
+## 1. 結論
+
+- 第 23 至 57 步共 35 步、21,610 筆，全部重讀成功，日誌沒有 `SKIP`、`PAUSED`、`FAILED` 或 `SETTLEMENT_REFUSED`，也沒有使用 `recover_run_id`。
+- 未結清由 70 筆降到 0 筆。最後一次唯讀 [check 52187437923](https://github.com/alfloop-dev/odayplus/actions/runs/52187437923/job/161379303196)（2026-12-27T23:23Z）讀回：未結清 0、第 1 至 57 步完成、`next_step=58`。
+- 這個 0 筆是 **2026-12-27T23:23Z 當時**的狀態。之後的每日餵送還沒有用 check 讀回（第 6 節）。
+- 停止標籤目前不存在，不符合本卡「批次結束後立刻重建」的條件（第 5 節第 2 項）。
+
+## 2. 逐批收據
+
+八批的實際 attempt 都是 1，工具版本都是 `seed-dev-data-backfill` 的 `0df15c8181e447b9f90a3029dc49571185664ee7`，`gate` 都是 `RESULT: OK (gate)`，`offline-check` 都是略過（手動觸發時本來就不執行）。時間為 UTC、2026 年，取自 run job 起訖。
+
+| 步驟 | Actions run / attempt | run job | 起訖 | 筆數 | RESULT | 未結清 | 記錄人 |
+|---|---|---|---|---:|---|---|---|
+| 23 | [52046734122](https://github.com/alfloop-dev/odayplus/actions/runs/52046734122) / 1 | [160929295059](https://github.com/alfloop-dev/odayplus/actions/runs/52046734122/job/160929295059) | 12-27 02:54 → 12-27 04:22 | 3,902 | `RESULT: OK (steps 23-23 complete)` | 70 → 69 | Antigravity2 |
+| 24 | [52065075871](https://github.com/alfloop-dev/odayplus/actions/runs/52065075871) / 1 | [160986883604](https://github.com/alfloop-dev/odayplus/actions/runs/52065075871/job/160986883604) | 12-27 05:51 → 12-27 07:01 | 3,131 | `RESULT: OK (steps 24-24 complete)` | 69 → 68 | Antigravity2 |
+| 25–32 | [52075386737](https://github.com/alfloop-dev/odayplus/actions/runs/52075386737) / 1 | [161021767671](https://github.com/alfloop-dev/odayplus/actions/runs/52075386737/job/161021767671) | 12-27 07:39 → 12-27 09:52 | 4,455 | `RESULT: OK (steps 25-32 complete)` | 68 → 60 | Antigravity2 |
+| 33 | [52149214353](https://github.com/alfloop-dev/odayplus/actions/runs/52149214353) / 1 | [161256211264](https://github.com/alfloop-dev/odayplus/actions/runs/52149214353/job/161256211264) | 12-27 18:02 → 12-27 18:37 | 1,363 | `RESULT: OK (steps 33-33 complete)` | 60 → 59 | Antigravity |
+| 34–52 | [52154429359](https://github.com/alfloop-dev/odayplus/actions/runs/52154429359) / 1 | [161272940447](https://github.com/alfloop-dev/odayplus/actions/runs/52154429359/job/161272940447) | 12-27 18:45 → 12-27 21:43 | 5,915 | `RESULT: OK (steps 34-52 complete)` | 59 → 40 | Antigravity |
+| 53 | [52176440821](https://github.com/alfloop-dev/odayplus/actions/runs/52176440821) / 1 | [161343809724](https://github.com/alfloop-dev/odayplus/actions/runs/52176440821/job/161343809724) | 12-27 21:48 → 12-27 21:59 | 335 | `RESULT: OK (steps 53-53 complete)` | 40 → 39 | Antigravity |
+| 54 | [52178005892](https://github.com/alfloop-dev/odayplus/actions/runs/52178005892) / 1 | [161348754726](https://github.com/alfloop-dev/odayplus/actions/runs/52178005892/job/161348754726) | 12-27 22:02 → 12-27 22:10 | 293 | `RESULT: OK (steps 54-54 complete)` | 39 → 38 | Antigravity |
+| 55–57 | [52179488284](https://github.com/alfloop-dev/odayplus/actions/runs/52179488284) / 1 | [161353473242](https://github.com/alfloop-dev/odayplus/actions/runs/52179488284/job/161353473242) | 12-27 22:14 → 12-27 23:19 | 2,216 | `RESULT: OK (steps 55-57 complete)` | 38 → 0 | Antigravity |
+
+SECTION6 五項在 35 步都是 0：`new_unsettled_runs`、`targets_still_unsettled`、`original_runs_changed`、`order_clocks_changed`、`approvals_changed`。
+
+**訂單時鐘**：每一步前後的 `order_clocks` 都是 34,451 筆，摘要都是 `f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984`，與三次 check 相同。
+
+**批次之間沒有其他變動**：前一次讀回的未結清清單、核准紀錄與 5 筆原 run 摘要，與下一次開始時逐項相同。
+
+三次相關的唯讀 check：
+
+| check run / attempt | 讀回時間 | 完成步驟 | next_step | 未結清 | 145 筆來源訂單 |
+|---|---|---|---:|---:|---|
+| [52045087101](https://github.com/alfloop-dev/odayplus/actions/runs/52045087101) / 1 | 12-27 02:37 | 1–22 | 23 | 70 | 缺 0、內容不同 0 |
+| [52059073485](https://github.com/alfloop-dev/odayplus/actions/runs/52059073485) / 1 | 12-27 04:58 | 1–23 | 24 | 69 | 缺 0、內容不同 0 |
+| [52187437923](https://github.com/alfloop-dev/odayplus/actions/runs/52187437923) / 1 | 12-27 23:23 | 1–57 | 58 | 0 | 缺 0、內容不同 0 |
+
+三次的 `unsettled_not_in_plan` 與 `planned_but_not_recorded` 都是空的。
+
+## 3. 核准對應
+
+最後一次 check 讀回 5 筆核准結清，都沒有撤回。本卡新增的 4 筆，重讀 run 與該步收據的 `run_id` 相同，佐證都是 `f209ffa3f12802e38ade4133ef8ab44d0135b815` 的 approval-record.md 固定網址，核准時間都是 `2026-12-26T21:50:48Z`，核准人與 approval-record.md 第 4 節相同。
+
+| 步驟 | 結清的原 run | 重讀 run | 記錄時間（UTC） | 記錄人 |
+|---:|---|---|---|---|
+| 24 | `80c261e1-7dc6-49e8-b42d-6314527d5c56` | `19788bb4-ac99-4c49-8650-70684024183e` | 12-27 07:01:37 | Antigravity2 |
+| 33 | `9903ec60-76d5-464c-a939-b1ea1b45dd3b` | `dd967188-1dd4-4a14-8d63-fa9c40b1790d` | 12-27 18:37:13 | Antigravity |
+| 53 | `a6a6ee0e-7a60-42d8-abe3-b4311658496d` | `f485cd87-4734-4f93-be9f-a4b325cca817` | 12-27 21:59:45 | Antigravity |
+| 54 | `4d1e4c36-fa3d-47fa-806c-c932117e5a8b` | `783e370e-dec5-4fde-b9f8-18c4a25be981` | 12-27 22:10:23 | Antigravity |
+
+第 5 筆是第 22 步的 `d665b471-3585-43d1-bf11-b40ffe5d6292`，不屬於本卡這次執行，內容未變；佐證連結的更正見 approval-record.md 第 3 節。
+
+四步都是單獨派出，理由都寫明對應的 run。其餘 31 步沒有帶入任何核准結清對象。
+
+## 4. 第 34 至 52 步：實際批次與預告不同
+
+- **日誌明載**：實際只有一批。[52154429359](https://github.com/alfloop-dev/odayplus/actions/runs/52154429359) 的輸入是 `from_step=34`、`to_step=52`，確認字串是 `reread 34-52`，19 步依序完成。
+- **預告**：任務卡的批次是 34–42 與 43–52 兩批，2026-12-27T18:09Z 的卡上紀錄仍這樣寫。但 18:02Z 派出第 33 步的紀錄已寫「完成後接續 34-52」。
+- **影響**：合併後不含第 24、33、53、54 步，沒有超出核准的步驟範圍；中間也沒有略過逐步核對。它仍偏離任務卡指定的批次，卡上**沒有寫明合併的理由或同意者**。
+- 筆數實際為 5,915，卡上預估 5,921。差 6 筆在第 52 步（計畫 262、實際 256）；日誌沒有說明原因。
+
+## 5. 缺證與偏差
+
+1. **next_step**：`reread` 成功時不印 `next_step`。日誌明載的只有三次 check 的 23、24、58。其他批次的下一步是推算：該批最後一步有 `DONE`，而且工具發現前面有未完成步驟就會拒絕，下一批都正常開始。
+2. **停止標籤**：2026-12-29T05:27Z 查詢，`seed-dev-orders-reread-stop` 不存在。每批 `gate` 通過，表示派出當時標籤也不存在。卡上沒有任何一批結束後重建標籤的紀錄，這次也沒有找到其他證據，所以不能認定曾重建。本次指示不得修改標籤，因此只回報。
+3. **記錄人是否為實際操作者**：九次執行的 GitHub 觸發帳號相同，無法用來分辨 worker。第 24 步與 25–32 批有 Antigravity2 自己的卡上紀錄；第 23 步沒有查到這樣的紀錄。第 33 步起的記錄人填 `Antigravity`，卡上的派出紀錄則由 Orchestrator 寫入，無法由現有證據確認實際操作者。
+4. **第 27、28 步**：第 27 步結清 2 筆，第 28 步結清 0 筆。第 28 步的對象 `2026-05-01__2026-05-08` 落在第 27 步的視窗內，已先被結清；第 28 步仍完整重讀，`targets_still_unsettled` 為 0。
+5. **第 23、24 步筆數**：各比計畫多 145 筆。數量與先前還原的 145 筆來源訂單相同，那些訂單的日期也在這兩個視窗內；這是推算，日誌沒有逐筆列出。第 54 步比計畫多 2 筆，日誌沒有說明原因。
+6. **時鐘基準**：開卡時的 [check 52007763083](https://github.com/alfloop-dev/odayplus/actions/runs/52007763083) 是 34,407 筆、摘要不同。差 44 筆，與 12-27 每日餵送 [52043040576](https://github.com/alfloop-dev/odayplus/actions/runs/52043040576) 載入的 44 筆相同。摘要不能證明原有 34,407 筆在那段期間未變；第 23 步起的不變則有逐步比對。
+7. **更正卡上紀錄**：25–32 批的 run job 由 07:39:05Z 開始，卡上寫 07:37:14Z。最後一次 check 的卡上紀錄寫「由原 92 筆歸零」；92 是手冊的推算值，本卡日誌能證明的是 70 → 0。
+
+## 6. 第 58 步停止原因與剩餘工作
+
+第 58 步是每日證明，**沒有派出**。2026-12-29 查證，前置仍未滿足：
+
+- 修正同一營業日多次中斷的工具提交 `448d9e2cd8771cae7c01e960864c12343757c9fd` 不在 `seed-dev-data-backfill`（目前 `78fa167d143d55c507f7711c69c483ee0aa27e5c`）。該分支自執行版本 `0df15c8181` 以來只多了每日餵送的 tick 檔。
+- 對應的文件 [PR #2195](https://github.com/alfloop-dev/odayplus/pull/2195) 尚未合併，`task-review-gate` 為失敗；`ODP-DEV-ORDER-DAY-RECOVERY-261227` 仍在進行中。文件 PR 合併不等於工具已進入 seed 分支，兩者要分開確認。
+
+最後一次 check 之後又有兩次每日餵送成功：[52208063752](https://github.com/alfloop-dev/odayplus/actions/runs/52208063752)（45 筆）與 [52431568936](https://github.com/alfloop-dev/odayplus/actions/runs/52431568936)（38 筆）。它們的收據都是 `SUCCEEDED`、對帳成功，但是否結清尚未由 check 讀回。
+
+接回順序：
+
+1. 工具修正經獨審並實際進入 `seed-dev-data-backfill`。
+2. 重新核對原授權、既有 run、停止標籤與其他載入，再單獨派出第 58 步。
+3. 以 check 讀回，確認未結清 0 筆，再依原卡永久刪除停止標籤。
+4. 補上第 58 步收據，交獨審。
+5. 回寫 `ODP-PRODUCTION-MODEL-REGISTRY-001`。本卡不執行訓練、登錄或其核准。
+
+未結清 0 筆不代表模型可以訓練，合格筆數要另外盤點。
+
+## 7. 逐步明細
+
+時間、對帳、隔離數、五項差異與結清的 run 在 [run-receipts.json](run-receipts.json)。每一步的 `status` 都是 `SUCCEEDED`、`reconciled=true`、`quarantined_count=0`、`sink_delete_drift=0`。視窗為 UTC，含起不含迄。
+
+| 步驟 | Actions run | 類型 | 視窗 | 筆數 | 未結清 | 重讀 run_id |
+|---:|---|---|---|---:|---|---|
+| 23 | [52046734122](https://github.com/alfloop-dev/odayplus/actions/runs/52046734122/job/160929295059) | 一般重讀 | 2026-02-23 → 2026-03-16 | 3,902 | 70 → 69 | `7c76d1da-5ded-4909-91d5-4e8b678d6716` |
+| 24 | [52065075871](https://github.com/alfloop-dev/odayplus/actions/runs/52065075871/job/160986883604) | 核准結清 | 2026-02-26 → 2026-03-12 | 3,131 | 69 → 68 | `19788bb4-ac99-4c49-8650-70684024183e` |
+| 25 | [52075386737](https://github.com/alfloop-dev/odayplus/actions/runs/52075386737/job/161021767671) | 一般重讀 | 2026-03-15 → 2026-04-05 | 875 | 68 → 67 | `b769faaf-5cf6-4f9c-8202-983ae090f31f` |
+| 26 | [52075386737](https://github.com/alfloop-dev/odayplus/actions/runs/52075386737/job/161021767671) | 一般重讀 | 2026-04-04 → 2026-04-25 | 897 | 67 → 66 | `f7b9c1c7-3409-4923-8d2d-fb107847218a` |
+| 27 | [52075386737](https://github.com/alfloop-dev/odayplus/actions/runs/52075386737/job/161021767671) | 一般重讀 | 2026-04-24 → 2026-05-15 | 916 | 66 → 64 | `24fdad62-7078-4be1-ba8d-d3160eb988e4` |
+| 28 | [52075386737](https://github.com/alfloop-dev/odayplus/actions/runs/52075386737/job/161021767671) | 一般重讀 | 2026-05-01 → 2026-05-09 | 349 | 64 → 64 | `bfba13b4-4db7-490c-a387-9ea673d06423` |
+| 29 | [52075386737](https://github.com/alfloop-dev/odayplus/actions/runs/52075386737/job/161021767671) | 一般重讀 | 2026-05-08 → 2026-05-16 | 352 | 64 → 63 | `28c87e51-39bf-4b72-bc6f-9a7b36c1fec5` |
+| 30 | [52075386737](https://github.com/alfloop-dev/odayplus/actions/runs/52075386737/job/161021767671) | 一般重讀 | 2026-05-15 → 2026-05-23 | 353 | 63 → 62 | `355e0af4-89eb-4bf5-90fd-03e4a1998fbc` |
+| 31 | [52075386737](https://github.com/alfloop-dev/odayplus/actions/runs/52075386737/job/161021767671) | 一般重讀 | 2026-05-22 → 2026-05-30 | 356 | 62 → 61 | `ef45aafa-a4a7-443c-b432-1c246a8dbc8a` |
+| 32 | [52075386737](https://github.com/alfloop-dev/odayplus/actions/runs/52075386737/job/161021767671) | 一般重讀 | 2026-05-29 → 2026-06-06 | 357 | 61 → 60 | `2377c698-a229-498d-81b7-fd194adf3ce6` |
+| 33 | [52149214353](https://github.com/alfloop-dev/odayplus/actions/runs/52149214353/job/161256211264) | 核准結清 | 2026-05-01 → 2026-06-01 | 1,363 | 60 → 59 | `dd967188-1dd4-4a14-8d63-fa9c40b1790d` |
+| 34 | [52154429359](https://github.com/alfloop-dev/odayplus/actions/runs/52154429359/job/161272940447) | 一般重讀 | 2026-06-05 → 2026-06-13 | 356 | 59 → 58 | `7667d3b8-a549-416e-91e8-31d0faf09517` |
+| 35 | [52154429359](https://github.com/alfloop-dev/odayplus/actions/runs/52154429359/job/161272940447) | 一般重讀 | 2026-06-12 → 2026-06-20 | 356 | 58 → 57 | `181be174-c367-4406-9ba3-c6e4cd8bf580` |
+| 36 | [52154429359](https://github.com/alfloop-dev/odayplus/actions/runs/52154429359/job/161272940447) | 一般重讀 | 2026-06-19 → 2026-06-27 | 353 | 57 → 56 | `0c7f61e4-2070-4b40-b248-9325ee28e729` |
+| 37 | [52154429359](https://github.com/alfloop-dev/odayplus/actions/runs/52154429359/job/161272940447) | 一般重讀 | 2026-06-26 → 2026-07-04 | 354 | 56 → 55 | `f8d58c48-d955-420f-a7cf-498b7379ab22` |
+| 38 | [52154429359](https://github.com/alfloop-dev/odayplus/actions/runs/52154429359/job/161272940447) | 一般重讀 | 2026-07-03 → 2026-07-11 | 355 | 55 → 54 | `840dee28-02bb-475d-b796-6a37fc1f1e88` |
+| 39 | [52154429359](https://github.com/alfloop-dev/odayplus/actions/runs/52154429359/job/161272940447) | 一般重讀 | 2026-07-10 → 2026-07-18 | 351 | 54 → 53 | `c76db738-7a18-47ac-9194-d95d6704db63` |
+| 40 | [52154429359](https://github.com/alfloop-dev/odayplus/actions/runs/52154429359/job/161272940447) | 一般重讀 | 2026-07-17 → 2026-07-25 | 338 | 53 → 52 | `4751f6f3-10e1-48e9-a006-d808a23d5eba` |
+| 41 | [52154429359](https://github.com/alfloop-dev/odayplus/actions/runs/52154429359/job/161272940447) | 一般重讀 | 2026-07-24 → 2026-08-01 | 333 | 52 → 51 | `be83a466-4155-4efc-85a9-d23045f37fbe` |
+| 42 | [52154429359](https://github.com/alfloop-dev/odayplus/actions/runs/52154429359/job/161272940447) | 一般重讀 | 2026-07-31 → 2026-08-08 | 319 | 51 → 50 | `dd956dc4-1454-41f2-bc02-fed41a792c27` |
+| 43 | [52154429359](https://github.com/alfloop-dev/odayplus/actions/runs/52154429359/job/161272940447) | 一般重讀 | 2026-08-07 → 2026-08-15 | 317 | 50 → 49 | `37d7a596-904d-459e-9110-42acba8df7b7` |
+| 44 | [52154429359](https://github.com/alfloop-dev/odayplus/actions/runs/52154429359/job/161272940447) | 一般重讀 | 2026-08-14 → 2026-08-22 | 303 | 49 → 48 | `816f3b97-811d-40ab-bfb0-21c38fff9023` |
+| 45 | [52154429359](https://github.com/alfloop-dev/odayplus/actions/runs/52154429359/job/161272940447) | 一般重讀 | 2026-08-21 → 2026-08-29 | 300 | 48 → 47 | `710c4543-6be3-43fd-b24d-374f6ed86dcc` |
+| 46 | [52154429359](https://github.com/alfloop-dev/odayplus/actions/runs/52154429359/job/161272940447) | 一般重讀 | 2026-08-28 → 2026-09-05 | 289 | 47 → 46 | `8c7881a4-1090-401a-a1b9-95adfa44fde2` |
+| 47 | [52154429359](https://github.com/alfloop-dev/odayplus/actions/runs/52154429359/job/161272940447) | 一般重讀 | 2026-09-04 → 2026-09-12 | 285 | 46 → 45 | `5f17200c-9afd-4320-b73b-e3ef891cda4e` |
+| 48 | [52154429359](https://github.com/alfloop-dev/odayplus/actions/runs/52154429359/job/161272940447) | 一般重讀 | 2026-09-11 → 2026-09-19 | 272 | 45 → 44 | `64066609-d65a-46cd-a15c-c37febac757b` |
+| 49 | [52154429359](https://github.com/alfloop-dev/odayplus/actions/runs/52154429359/job/161272940447) | 一般重讀 | 2026-09-18 → 2026-09-26 | 269 | 44 → 43 | `6a3796d9-04a9-4fb6-a134-949ea9e6b515` |
+| 50 | [52154429359](https://github.com/alfloop-dev/odayplus/actions/runs/52154429359/job/161272940447) | 一般重讀 | 2026-09-25 → 2026-10-03 | 256 | 43 → 42 | `0930a9fb-a58a-4643-8c87-ba63158382e2` |
+| 51 | [52154429359](https://github.com/alfloop-dev/odayplus/actions/runs/52154429359/job/161272940447) | 一般重讀 | 2026-10-02 → 2026-10-10 | 253 | 42 → 41 | `69d719f8-417e-4b67-b9b8-c19b1e8bb990` |
+| 52 | [52154429359](https://github.com/alfloop-dev/odayplus/actions/runs/52154429359/job/161272940447) | 一般重讀 | 2026-10-09 → 2026-10-17 | 256 | 41 → 40 | `ab2dd356-8545-4165-b47d-f1667c1e2433` |
+| 53 | [52176440821](https://github.com/alfloop-dev/odayplus/actions/runs/52176440821/job/161343809724) | 核准結清 | 2026-10-14 → 2026-10-23 | 335 | 40 → 39 | `f485cd87-4734-4f93-be9f-a4b325cca817` |
+| 54 | [52178005892](https://github.com/alfloop-dev/odayplus/actions/runs/52178005892/job/161348754726) | 核准結清 | 2026-10-16 → 2026-10-24 | 293 | 39 → 38 | `783e370e-dec5-4fde-b9f8-18c4a25be981` |
+| 55 | [52179488284](https://github.com/alfloop-dev/odayplus/actions/runs/52179488284/job/161353473242) | 一般重讀 | 2026-10-23 → 2026-11-12 | 600 | 38 → 37 | `28e16013-f682-42b7-8276-a73ad76d41e5` |
+| 56 | [52179488284](https://github.com/alfloop-dev/odayplus/actions/runs/52179488284/job/161353473242) | 一般重讀 | 2026-11-11 → 2026-12-10 | 1,043 | 37 → 12 | `aca5c412-0cee-47d2-b89b-ac143afd5c3e` |
+| 57 | [52179488284](https://github.com/alfloop-dev/odayplus/actions/runs/52179488284/job/161353473242) | 一般重讀 | 2026-12-09 → 2026-12-24 | 573 | 12 → 0 | `50e76468-6884-4a11-ac7a-88cc6c7cb86e` |
+
+查核方式：開啟該步的 run job 日誌，搜尋 `step <步驟>` 可看到 `START`、前後各四項 `SECTION6`、`SECTION6 diff` 與 `DONE`；`ODP_BACKFILL_RECEIPT` 是重讀收據，`RESULT` 是該批結果。也可用 `gh run view <run> --repo alfloop-dev/odayplus --log` 取得全文。

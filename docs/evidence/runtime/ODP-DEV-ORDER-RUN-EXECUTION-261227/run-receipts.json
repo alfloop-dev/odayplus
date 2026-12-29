@@ -1,0 +1,1864 @@
+{
+ "data_label": "SIMULATED",
+ "source": "GitHub Actions run logs, read 2026-12-29 (read-only)",
+ "note": "Approver name omitted; see approval-record.md. next_step is null where the log does not print it.",
+ "runs": [
+  {
+   "actions_run": 52045087101,
+   "attempt": 1,
+   "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52045087101",
+   "run_job": 160922992387,
+   "gate_job": 160922675555,
+   "offline_check": "skipped",
+   "tool_commit": "0df15c8181e447b9f90a3029dc49571185664ee7",
+   "dev_code_commit": "bf683659d769fc63d1bff33f550f8a67aa63e330",
+   "operation": "check",
+   "run_job_started": "2026-12-27T02:36:49Z",
+   "run_job_completed": "2026-12-27T02:37:49Z",
+   "gate_result": "RESULT: OK (gate)",
+   "result": "RESULT: OK (read-only; source orders complete)",
+   "result_at": "2026-12-27T02:37:44.7430699Z",
+   "next_step": 23,
+   "complete": "1-22",
+   "unsettled": 70,
+   "order_clocks": {
+    "orders": 34451,
+    "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+   },
+   "unsettled_not_in_plan": [],
+   "planned_but_not_recorded": [],
+   "source_gap": {
+    "missing": 0,
+    "expected": 145,
+    "different_content": 0,
+    "source_ids": []
+   },
+   "original_runs": [
+    [
+     "4d1e4c36-fa3d-47fa-806c-c932117e5a8b",
+     "RUNNING",
+     "fd834765c6cba2ef681d07d7ab95635aed6eb1b4f870efc93490f6e754308158"
+    ],
+    [
+     "80c261e1-7dc6-49e8-b42d-6314527d5c56",
+     "RUNNING",
+     "a5ed582bc7c2f99eda533ad05e369112c943996fffa692b3c80449c83fa23764"
+    ],
+    [
+     "9903ec60-76d5-464c-a939-b1ea1b45dd3b",
+     "RECONCILIATION_FAILED",
+     "4bddd02b852177998d2bd0e6124a84df13a0fb060c37821524dac26acd16994e"
+    ],
+    [
+     "a6a6ee0e-7a60-42d8-abe3-b4311658496d",
+     "RECONCILIATION_FAILED",
+     "c82c4a75f858dc83ace6d0f6619246a027c36151ade4c0cd377cde0d35712b41"
+    ],
+    [
+     "d665b471-3585-43d1-bf11-b40ffe5d6292",
+     "FAILED",
+     "fe17c8349294e641c5ddf30ad5bcea771c48d5394b7d586d1e6523ecc32e8d43"
+    ]
+   ],
+   "settlement_approvals": [
+    {
+     "run_id": "d665b471-3585-43d1-bf11-b40ffe5d6292",
+     "completion_run_id": "941832b2-8754-425d-98bc-2020999a89bc",
+     "run_status": "FAILED",
+     "evidence": "https://github.com/alfloop-dev/odayplus/pull/2170",
+     "approved_at": "2026-12-26 03:58:05+00:00",
+     "recorded_by": "Antigravity",
+     "recorded_at": "2026-12-26 18:37:16.234918+00:00",
+     "revoked_at": null
+    }
+   ]
+  },
+  {
+   "actions_run": 52046734122,
+   "attempt": 1,
+   "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52046734122",
+   "run_job": 160929295059,
+   "gate_job": 160928016712,
+   "offline_check": "skipped",
+   "tool_commit": "0df15c8181e447b9f90a3029dc49571185664ee7",
+   "dev_code_commit": "bf683659d769fc63d1bff33f550f8a67aa63e330",
+   "operation": "reread",
+   "run_job_started": "2026-12-27T02:54:41Z",
+   "run_job_completed": "2026-12-27T04:22:47Z",
+   "gate_result": "RESULT: OK (gate)",
+   "result": "RESULT: OK (steps 23-23 complete)",
+   "result_at": "2026-12-27T04:22:42.6629390Z",
+   "from_step": 23,
+   "to_step": 23,
+   "next_step": null,
+   "approved_at": "2026-12-26T21:50:48Z",
+   "reason": "ODP-DEV-ORDER-RUN-EXECUTION-261227 step 23 (2026-02-23..2026-03-16 regular reread)",
+   "evidence": "https://github.com/alfloop-dev/odayplus/blob/f209ffa3f12802e38ade4133ef8ab44d0135b815/docs/evidence/runtime/ODP-DEV-ORDER-RUN-EXECUTION-261227/approval-record.md",
+   "recorded_by": "Antigravity2",
+   "recover_run_id": "",
+   "steps": [
+    {
+     "step": 23,
+     "kind": "reread",
+     "window": "2026-02-23__2026-03-16",
+     "reread_run_id": "7c76d1da-5ded-4909-91d5-4e8b678d6716",
+     "status": "SUCCEEDED",
+     "processed_count": 3902,
+     "reconciled": true,
+     "quarantined_count": 0,
+     "sink_delete_drift": 0,
+     "unsettled_before": 70,
+     "unsettled_after": 69,
+     "settled": [
+      [
+       "aa61e526-9944-46d2-be7d-5dbbe3d63184",
+       "2026-02-23__2026-03-15"
+      ]
+     ],
+     "section6_diff": {
+      "new_unsettled_runs": 0,
+      "targets_still_unsettled": 0,
+      "original_runs_changed": 0,
+      "order_clocks_changed": 0,
+      "approvals_changed": 0
+     },
+     "order_clocks_before": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "order_clocks_after": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "started_at": "2026-12-27T02:55:41.1923036Z",
+     "done_at": "2026-12-27T04:22:42.6607636Z"
+    }
+   ]
+  },
+  {
+   "actions_run": 52059073485,
+   "attempt": 1,
+   "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52059073485",
+   "run_job": 160969564271,
+   "gate_job": 160967635282,
+   "offline_check": "skipped",
+   "tool_commit": "0df15c8181e447b9f90a3029dc49571185664ee7",
+   "dev_code_commit": "2d6dc66845bc7284ddd4d590bf2fd4bab32a902c",
+   "operation": "check",
+   "run_job_started": "2026-12-27T04:57:37Z",
+   "run_job_completed": "2026-12-27T04:58:42Z",
+   "gate_result": "RESULT: OK (gate)",
+   "result": "RESULT: OK (read-only; source orders complete)",
+   "result_at": "2026-12-27T04:58:38.1722710Z",
+   "next_step": 24,
+   "complete": "1-23",
+   "unsettled": 69,
+   "order_clocks": {
+    "orders": 34451,
+    "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+   },
+   "unsettled_not_in_plan": [],
+   "planned_but_not_recorded": [],
+   "source_gap": {
+    "missing": 0,
+    "expected": 145,
+    "different_content": 0,
+    "source_ids": []
+   },
+   "original_runs": [
+    [
+     "4d1e4c36-fa3d-47fa-806c-c932117e5a8b",
+     "RUNNING",
+     "fd834765c6cba2ef681d07d7ab95635aed6eb1b4f870efc93490f6e754308158"
+    ],
+    [
+     "80c261e1-7dc6-49e8-b42d-6314527d5c56",
+     "RUNNING",
+     "a5ed582bc7c2f99eda533ad05e369112c943996fffa692b3c80449c83fa23764"
+    ],
+    [
+     "9903ec60-76d5-464c-a939-b1ea1b45dd3b",
+     "RECONCILIATION_FAILED",
+     "4bddd02b852177998d2bd0e6124a84df13a0fb060c37821524dac26acd16994e"
+    ],
+    [
+     "a6a6ee0e-7a60-42d8-abe3-b4311658496d",
+     "RECONCILIATION_FAILED",
+     "c82c4a75f858dc83ace6d0f6619246a027c36151ade4c0cd377cde0d35712b41"
+    ],
+    [
+     "d665b471-3585-43d1-bf11-b40ffe5d6292",
+     "FAILED",
+     "fe17c8349294e641c5ddf30ad5bcea771c48d5394b7d586d1e6523ecc32e8d43"
+    ]
+   ],
+   "settlement_approvals": [
+    {
+     "run_id": "d665b471-3585-43d1-bf11-b40ffe5d6292",
+     "completion_run_id": "941832b2-8754-425d-98bc-2020999a89bc",
+     "run_status": "FAILED",
+     "evidence": "https://github.com/alfloop-dev/odayplus/pull/2170",
+     "approved_at": "2026-12-26 03:58:05+00:00",
+     "recorded_by": "Antigravity",
+     "recorded_at": "2026-12-26 18:37:16.234918+00:00",
+     "revoked_at": null
+    }
+   ]
+  },
+  {
+   "actions_run": 52065075871,
+   "attempt": 1,
+   "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52065075871",
+   "run_job": 160986883604,
+   "gate_job": 160986713939,
+   "offline_check": "skipped",
+   "tool_commit": "0df15c8181e447b9f90a3029dc49571185664ee7",
+   "dev_code_commit": "2d6dc66845bc7284ddd4d590bf2fd4bab32a902c",
+   "operation": "reread",
+   "run_job_started": "2026-12-27T05:51:22Z",
+   "run_job_completed": "2026-12-27T07:01:50Z",
+   "gate_result": "RESULT: OK (gate)",
+   "result": "RESULT: OK (steps 24-24 complete)",
+   "result_at": "2026-12-27T07:01:45.5016601Z",
+   "from_step": 24,
+   "to_step": 24,
+   "next_step": null,
+   "approved_at": "2026-12-26T21:50:48Z",
+   "reason": "ODP-DEV-ORDER-RUN-EXECUTION-261227 step 24 approved settlement for run 80c261e1-7dc6-49e8-b42d-6314527d5c56",
+   "evidence": "https://github.com/alfloop-dev/odayplus/blob/f209ffa3f12802e38ade4133ef8ab44d0135b815/docs/evidence/runtime/ODP-DEV-ORDER-RUN-EXECUTION-261227/approval-record.md",
+   "recorded_by": "Antigravity2",
+   "recover_run_id": "",
+   "steps": [
+    {
+     "step": 24,
+     "kind": "approved_settlement",
+     "window": "2026-02-26__2026-03-12",
+     "reread_run_id": "19788bb4-ac99-4c49-8650-70684024183e",
+     "status": "SUCCEEDED",
+     "processed_count": 3131,
+     "reconciled": true,
+     "quarantined_count": 0,
+     "sink_delete_drift": 0,
+     "unsettled_before": 69,
+     "unsettled_after": 68,
+     "settled": [
+      [
+       "80c261e1-7dc6-49e8-b42d-6314527d5c56",
+       "2026-02-26__2026-03-12"
+      ]
+     ],
+     "section6_diff": {
+      "new_unsettled_runs": 0,
+      "targets_still_unsettled": 0,
+      "original_runs_changed": 0,
+      "order_clocks_changed": 0,
+      "approvals_changed": 0
+     },
+     "order_clocks_before": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "order_clocks_after": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "started_at": "2026-12-27T05:52:14.8480150Z",
+     "done_at": "2026-12-27T07:01:45.5000808Z"
+    }
+   ]
+  },
+  {
+   "actions_run": 52075386737,
+   "attempt": 1,
+   "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52075386737",
+   "run_job": 161021767671,
+   "gate_job": 161019485710,
+   "offline_check": "skipped",
+   "tool_commit": "0df15c8181e447b9f90a3029dc49571185664ee7",
+   "dev_code_commit": "841b717cb3fb8865fb2f5f7faf57355b0d42c2d6",
+   "operation": "reread",
+   "run_job_started": "2026-12-27T07:39:05Z",
+   "run_job_completed": "2026-12-27T09:52:35Z",
+   "gate_result": "RESULT: OK (gate)",
+   "result": "RESULT: OK (steps 25-32 complete)",
+   "result_at": "2026-12-27T09:52:29.6285189Z",
+   "from_step": 25,
+   "to_step": 32,
+   "next_step": null,
+   "approved_at": "2026-12-26T21:50:48Z",
+   "reason": "ODP-DEV-ORDER-RUN-EXECUTION-261227 steps 25-32 general reread",
+   "evidence": "https://github.com/alfloop-dev/odayplus/blob/f209ffa3f12802e38ade4133ef8ab44d0135b815/docs/evidence/runtime/ODP-DEV-ORDER-RUN-EXECUTION-261227/approval-record.md",
+   "recorded_by": "Antigravity2",
+   "recover_run_id": "",
+   "steps": [
+    {
+     "step": 25,
+     "kind": "reread",
+     "window": "2026-03-15__2026-04-05",
+     "reread_run_id": "b769faaf-5cf6-4f9c-8202-983ae090f31f",
+     "status": "SUCCEEDED",
+     "processed_count": 875,
+     "reconciled": true,
+     "quarantined_count": 0,
+     "sink_delete_drift": 0,
+     "unsettled_before": 68,
+     "unsettled_after": 67,
+     "settled": [
+      [
+       "50551924-d3f1-4292-ade5-c45dab923c24",
+       "2026-03-15__2026-04-04"
+      ]
+     ],
+     "section6_diff": {
+      "new_unsettled_runs": 0,
+      "targets_still_unsettled": 0,
+      "original_runs_changed": 0,
+      "order_clocks_changed": 0,
+      "approvals_changed": 0
+     },
+     "order_clocks_before": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "order_clocks_after": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "started_at": "2026-12-27T07:39:59.0646768Z",
+     "done_at": "2026-12-27T08:05:30.1727915Z"
+    },
+    {
+     "step": 26,
+     "kind": "reread",
+     "window": "2026-04-04__2026-04-25",
+     "reread_run_id": "f7b9c1c7-3409-4923-8d2d-fb107847218a",
+     "status": "SUCCEEDED",
+     "processed_count": 897,
+     "reconciled": true,
+     "quarantined_count": 0,
+     "sink_delete_drift": 0,
+     "unsettled_before": 67,
+     "unsettled_after": 66,
+     "settled": [
+      [
+       "99d28e6a-ba14-4d99-aa24-f13fe63d121f",
+       "2026-04-04__2026-04-24"
+      ]
+     ],
+     "section6_diff": {
+      "new_unsettled_runs": 0,
+      "targets_still_unsettled": 0,
+      "original_runs_changed": 0,
+      "order_clocks_changed": 0,
+      "approvals_changed": 0
+     },
+     "order_clocks_before": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "order_clocks_after": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "started_at": "2026-12-27T08:05:33.8929556Z",
+     "done_at": "2026-12-27T08:31:37.6865189Z"
+    },
+    {
+     "step": 27,
+     "kind": "reread",
+     "window": "2026-04-24__2026-05-15",
+     "reread_run_id": "24fdad62-7078-4be1-ba8d-d3160eb988e4",
+     "status": "SUCCEEDED",
+     "processed_count": 916,
+     "reconciled": true,
+     "quarantined_count": 0,
+     "sink_delete_drift": 0,
+     "unsettled_before": 66,
+     "unsettled_after": 64,
+     "settled": [
+      [
+       "507439e2-8e77-4844-a2e8-32a072adc5fb",
+       "2026-05-01__2026-05-08"
+      ],
+      [
+       "2d4a1e6f-c46f-4d14-b3bb-c4a6a329f88c",
+       "2026-04-24__2026-05-14"
+      ]
+     ],
+     "section6_diff": {
+      "new_unsettled_runs": 0,
+      "targets_still_unsettled": 0,
+      "original_runs_changed": 0,
+      "order_clocks_changed": 0,
+      "approvals_changed": 0
+     },
+     "order_clocks_before": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "order_clocks_after": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "started_at": "2026-12-27T08:31:41.4508841Z",
+     "done_at": "2026-12-27T08:58:32.2071966Z"
+    },
+    {
+     "step": 28,
+     "kind": "reread",
+     "window": "2026-05-01__2026-05-09",
+     "reread_run_id": "bfba13b4-4db7-490c-a387-9ea673d06423",
+     "status": "SUCCEEDED",
+     "processed_count": 349,
+     "reconciled": true,
+     "quarantined_count": 0,
+     "sink_delete_drift": 0,
+     "unsettled_before": 64,
+     "unsettled_after": 64,
+     "settled": [],
+     "section6_diff": {
+      "new_unsettled_runs": 0,
+      "targets_still_unsettled": 0,
+      "original_runs_changed": 0,
+      "order_clocks_changed": 0,
+      "approvals_changed": 0
+     },
+     "order_clocks_before": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "order_clocks_after": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "started_at": "2026-12-27T08:58:36.2336833Z",
+     "done_at": "2026-12-27T09:09:03.7868339Z"
+    },
+    {
+     "step": 29,
+     "kind": "reread",
+     "window": "2026-05-08__2026-05-16",
+     "reread_run_id": "28c87e51-39bf-4b72-bc6f-9a7b36c1fec5",
+     "status": "SUCCEEDED",
+     "processed_count": 352,
+     "reconciled": true,
+     "quarantined_count": 0,
+     "sink_delete_drift": 0,
+     "unsettled_before": 64,
+     "unsettled_after": 63,
+     "settled": [
+      [
+       "936e4288-9543-4140-a984-4a60c08f2c0c",
+       "2026-05-08__2026-05-15"
+      ]
+     ],
+     "section6_diff": {
+      "new_unsettled_runs": 0,
+      "targets_still_unsettled": 0,
+      "original_runs_changed": 0,
+      "order_clocks_changed": 0,
+      "approvals_changed": 0
+     },
+     "order_clocks_before": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "order_clocks_after": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "started_at": "2026-12-27T09:09:07.5169619Z",
+     "done_at": "2026-12-27T09:19:42.3182073Z"
+    },
+    {
+     "step": 30,
+     "kind": "reread",
+     "window": "2026-05-15__2026-05-23",
+     "reread_run_id": "355e0af4-89eb-4bf5-90fd-03e4a1998fbc",
+     "status": "SUCCEEDED",
+     "processed_count": 353,
+     "reconciled": true,
+     "quarantined_count": 0,
+     "sink_delete_drift": 0,
+     "unsettled_before": 63,
+     "unsettled_after": 62,
+     "settled": [
+      [
+       "8fe862cc-aaa9-499c-91c9-2c5c04b1bfed",
+       "2026-05-15__2026-05-22"
+      ]
+     ],
+     "section6_diff": {
+      "new_unsettled_runs": 0,
+      "targets_still_unsettled": 0,
+      "original_runs_changed": 0,
+      "order_clocks_changed": 0,
+      "approvals_changed": 0
+     },
+     "order_clocks_before": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "order_clocks_after": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "started_at": "2026-12-27T09:19:46.1069489Z",
+     "done_at": "2026-12-27T09:30:17.2145137Z"
+    },
+    {
+     "step": 31,
+     "kind": "reread",
+     "window": "2026-05-22__2026-05-30",
+     "reread_run_id": "ef45aafa-a4a7-443c-b432-1c246a8dbc8a",
+     "status": "SUCCEEDED",
+     "processed_count": 356,
+     "reconciled": true,
+     "quarantined_count": 0,
+     "sink_delete_drift": 0,
+     "unsettled_before": 62,
+     "unsettled_after": 61,
+     "settled": [
+      [
+       "835ab6f4-7dd4-4947-b461-dd89aa9a7a13",
+       "2026-05-22__2026-05-29"
+      ]
+     ],
+     "section6_diff": {
+      "new_unsettled_runs": 0,
+      "targets_still_unsettled": 0,
+      "original_runs_changed": 0,
+      "order_clocks_changed": 0,
+      "approvals_changed": 0
+     },
+     "order_clocks_before": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "order_clocks_after": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "started_at": "2026-12-27T09:30:21.4062166Z",
+     "done_at": "2026-12-27T09:41:11.8805545Z"
+    },
+    {
+     "step": 32,
+     "kind": "reread",
+     "window": "2026-05-29__2026-06-06",
+     "reread_run_id": "2377c698-a229-498d-81b7-fd194adf3ce6",
+     "status": "SUCCEEDED",
+     "processed_count": 357,
+     "reconciled": true,
+     "quarantined_count": 0,
+     "sink_delete_drift": 0,
+     "unsettled_before": 61,
+     "unsettled_after": 60,
+     "settled": [
+      [
+       "67dd58bb-3ed3-4cf8-b06f-53c036e23248",
+       "2026-05-29__2026-06-05"
+      ]
+     ],
+     "section6_diff": {
+      "new_unsettled_runs": 0,
+      "targets_still_unsettled": 0,
+      "original_runs_changed": 0,
+      "order_clocks_changed": 0,
+      "approvals_changed": 0
+     },
+     "order_clocks_before": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "order_clocks_after": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "started_at": "2026-12-27T09:41:15.6075837Z",
+     "done_at": "2026-12-27T09:52:29.6264040Z"
+    }
+   ]
+  },
+  {
+   "actions_run": 52149214353,
+   "attempt": 1,
+   "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52149214353",
+   "run_job": 161256211264,
+   "gate_job": 161255947409,
+   "offline_check": "skipped",
+   "tool_commit": "0df15c8181e447b9f90a3029dc49571185664ee7",
+   "dev_code_commit": "ff600dbe748ccd3f67ef76012b8adf1cbc3fb724",
+   "operation": "reread",
+   "run_job_started": "2026-12-27T18:02:51Z",
+   "run_job_completed": "2026-12-27T18:37:27Z",
+   "gate_result": "RESULT: OK (gate)",
+   "result": "RESULT: OK (steps 33-33 complete)",
+   "result_at": "2026-12-27T18:37:21.8376046Z",
+   "from_step": 33,
+   "to_step": 33,
+   "next_step": null,
+   "approved_at": "2026-12-26T21:50:48Z",
+   "reason": "ODP-DEV-ORDER-RUN-EXECUTION-261227 step 33 approved settlement for run 9903ec60-76d5-464c-a939-b1ea1b45dd3b",
+   "evidence": "https://github.com/alfloop-dev/odayplus/blob/f209ffa3f12802e38ade4133ef8ab44d0135b815/docs/evidence/runtime/ODP-DEV-ORDER-RUN-EXECUTION-261227/approval-record.md",
+   "recorded_by": "Antigravity",
+   "recover_run_id": "",
+   "steps": [
+    {
+     "step": 33,
+     "kind": "approved_settlement",
+     "window": "2026-05-01__2026-06-01",
+     "reread_run_id": "dd967188-1dd4-4a14-8d63-fa9c40b1790d",
+     "status": "SUCCEEDED",
+     "processed_count": 1363,
+     "reconciled": true,
+     "quarantined_count": 0,
+     "sink_delete_drift": 0,
+     "unsettled_before": 60,
+     "unsettled_after": 59,
+     "settled": [
+      [
+       "9903ec60-76d5-464c-a939-b1ea1b45dd3b",
+       "2026-05-01__2026-06-01"
+      ]
+     ],
+     "section6_diff": {
+      "new_unsettled_runs": 0,
+      "targets_still_unsettled": 0,
+      "original_runs_changed": 0,
+      "order_clocks_changed": 0,
+      "approvals_changed": 0
+     },
+     "order_clocks_before": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "order_clocks_after": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "started_at": "2026-12-27T18:03:46.2598661Z",
+     "done_at": "2026-12-27T18:37:21.8362991Z"
+    }
+   ]
+  },
+  {
+   "actions_run": 52154429359,
+   "attempt": 1,
+   "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52154429359",
+   "run_job": 161272940447,
+   "gate_job": 161272697522,
+   "offline_check": "skipped",
+   "tool_commit": "0df15c8181e447b9f90a3029dc49571185664ee7",
+   "dev_code_commit": "c9f3fb74a5b7a5bc15e78dc32069612145db183e",
+   "operation": "reread",
+   "run_job_started": "2026-12-27T18:45:05Z",
+   "run_job_completed": "2026-12-27T21:43:34Z",
+   "gate_result": "RESULT: OK (gate)",
+   "result": "RESULT: OK (steps 34-52 complete)",
+   "result_at": "2026-12-27T21:43:29.2131861Z",
+   "from_step": 34,
+   "to_step": 52,
+   "next_step": null,
+   "approved_at": "2026-12-26T21:50:48Z",
+   "reason": "ODP-DEV-ORDER-RUN-EXECUTION-261227 steps 34-52 general reread",
+   "evidence": "https://github.com/alfloop-dev/odayplus/blob/f209ffa3f12802e38ade4133ef8ab44d0135b815/docs/evidence/runtime/ODP-DEV-ORDER-RUN-EXECUTION-261227/approval-record.md",
+   "recorded_by": "Antigravity",
+   "recover_run_id": "",
+   "steps": [
+    {
+     "step": 34,
+     "kind": "reread",
+     "window": "2026-06-05__2026-06-13",
+     "reread_run_id": "7667d3b8-a549-416e-91e8-31d0faf09517",
+     "status": "SUCCEEDED",
+     "processed_count": 356,
+     "reconciled": true,
+     "quarantined_count": 0,
+     "sink_delete_drift": 0,
+     "unsettled_before": 59,
+     "unsettled_after": 58,
+     "settled": [
+      [
+       "65527f0c-27fc-4871-9b50-8b0c90dcc402",
+       "2026-06-05__2026-06-12"
+      ]
+     ],
+     "section6_diff": {
+      "new_unsettled_runs": 0,
+      "targets_still_unsettled": 0,
+      "original_runs_changed": 0,
+      "order_clocks_changed": 0,
+      "approvals_changed": 0
+     },
+     "order_clocks_before": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "order_clocks_after": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "started_at": "2026-12-27T18:46:11.3817887Z",
+     "done_at": "2026-12-27T18:56:47.3109267Z"
+    },
+    {
+     "step": 35,
+     "kind": "reread",
+     "window": "2026-06-12__2026-06-20",
+     "reread_run_id": "181be174-c367-4406-9ba3-c6e4cd8bf580",
+     "status": "SUCCEEDED",
+     "processed_count": 356,
+     "reconciled": true,
+     "quarantined_count": 0,
+     "sink_delete_drift": 0,
+     "unsettled_before": 58,
+     "unsettled_after": 57,
+     "settled": [
+      [
+       "bbd4f653-d216-4f02-8cb8-60185ffc7d31",
+       "2026-06-12__2026-06-19"
+      ]
+     ],
+     "section6_diff": {
+      "new_unsettled_runs": 0,
+      "targets_still_unsettled": 0,
+      "original_runs_changed": 0,
+      "order_clocks_changed": 0,
+      "approvals_changed": 0
+     },
+     "order_clocks_before": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "order_clocks_after": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "started_at": "2026-12-27T18:56:52.4609251Z",
+     "done_at": "2026-12-27T19:07:24.1025190Z"
+    },
+    {
+     "step": 36,
+     "kind": "reread",
+     "window": "2026-06-19__2026-06-27",
+     "reread_run_id": "0c7f61e4-2070-4b40-b248-9325ee28e729",
+     "status": "SUCCEEDED",
+     "processed_count": 353,
+     "reconciled": true,
+     "quarantined_count": 0,
+     "sink_delete_drift": 0,
+     "unsettled_before": 57,
+     "unsettled_after": 56,
+     "settled": [
+      [
+       "51b36a6a-0668-413b-be7e-bb0b3ab46698",
+       "2026-06-19__2026-06-26"
+      ]
+     ],
+     "section6_diff": {
+      "new_unsettled_runs": 0,
+      "targets_still_unsettled": 0,
+      "original_runs_changed": 0,
+      "order_clocks_changed": 0,
+      "approvals_changed": 0
+     },
+     "order_clocks_before": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "order_clocks_after": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "started_at": "2026-12-27T19:07:29.2452666Z",
+     "done_at": "2026-12-27T19:18:12.2907418Z"
+    },
+    {
+     "step": 37,
+     "kind": "reread",
+     "window": "2026-06-26__2026-07-04",
+     "reread_run_id": "f8d58c48-d955-420f-a7cf-498b7379ab22",
+     "status": "SUCCEEDED",
+     "processed_count": 354,
+     "reconciled": true,
+     "quarantined_count": 0,
+     "sink_delete_drift": 0,
+     "unsettled_before": 56,
+     "unsettled_after": 55,
+     "settled": [
+      [
+       "a543b1ad-4cee-4c57-a091-3ca83f9f0736",
+       "2026-06-26__2026-07-03"
+      ]
+     ],
+     "section6_diff": {
+      "new_unsettled_runs": 0,
+      "targets_still_unsettled": 0,
+      "original_runs_changed": 0,
+      "order_clocks_changed": 0,
+      "approvals_changed": 0
+     },
+     "order_clocks_before": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "order_clocks_after": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "started_at": "2026-12-27T19:18:16.1562789Z",
+     "done_at": "2026-12-27T19:29:02.2452141Z"
+    },
+    {
+     "step": 38,
+     "kind": "reread",
+     "window": "2026-07-03__2026-07-11",
+     "reread_run_id": "840dee28-02bb-475d-b796-6a37fc1f1e88",
+     "status": "SUCCEEDED",
+     "processed_count": 355,
+     "reconciled": true,
+     "quarantined_count": 0,
+     "sink_delete_drift": 0,
+     "unsettled_before": 55,
+     "unsettled_after": 54,
+     "settled": [
+      [
+       "211ac64a-260a-480f-95ea-eb94cabea7e1",
+       "2026-07-03__2026-07-10"
+      ]
+     ],
+     "section6_diff": {
+      "new_unsettled_runs": 0,
+      "targets_still_unsettled": 0,
+      "original_runs_changed": 0,
+      "order_clocks_changed": 0,
+      "approvals_changed": 0
+     },
+     "order_clocks_before": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "order_clocks_after": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "started_at": "2026-12-27T19:29:07.4179177Z",
+     "done_at": "2026-12-27T19:39:38.0944646Z"
+    },
+    {
+     "step": 39,
+     "kind": "reread",
+     "window": "2026-07-10__2026-07-18",
+     "reread_run_id": "c76db738-7a18-47ac-9194-d95d6704db63",
+     "status": "SUCCEEDED",
+     "processed_count": 351,
+     "reconciled": true,
+     "quarantined_count": 0,
+     "sink_delete_drift": 0,
+     "unsettled_before": 54,
+     "unsettled_after": 53,
+     "settled": [
+      [
+       "5123f18f-8e9d-456c-8a04-7999e6383698",
+       "2026-07-10__2026-07-17"
+      ]
+     ],
+     "section6_diff": {
+      "new_unsettled_runs": 0,
+      "targets_still_unsettled": 0,
+      "original_runs_changed": 0,
+      "order_clocks_changed": 0,
+      "approvals_changed": 0
+     },
+     "order_clocks_before": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "order_clocks_after": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "started_at": "2026-12-27T19:39:43.2384497Z",
+     "done_at": "2026-12-27T19:50:08.3097509Z"
+    },
+    {
+     "step": 40,
+     "kind": "reread",
+     "window": "2026-07-17__2026-07-25",
+     "reread_run_id": "4751f6f3-10e1-48e9-a006-d808a23d5eba",
+     "status": "SUCCEEDED",
+     "processed_count": 338,
+     "reconciled": true,
+     "quarantined_count": 0,
+     "sink_delete_drift": 0,
+     "unsettled_before": 53,
+     "unsettled_after": 52,
+     "settled": [
+      [
+       "c111378e-7e92-4e87-90fb-7fb5a07c6036",
+       "2026-07-17__2026-07-24"
+      ]
+     ],
+     "section6_diff": {
+      "new_unsettled_runs": 0,
+      "targets_still_unsettled": 0,
+      "original_runs_changed": 0,
+      "order_clocks_changed": 0,
+      "approvals_changed": 0
+     },
+     "order_clocks_before": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "order_clocks_after": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "started_at": "2026-12-27T19:50:12.1549069Z",
+     "done_at": "2026-12-27T20:00:13.3827802Z"
+    },
+    {
+     "step": 41,
+     "kind": "reread",
+     "window": "2026-07-24__2026-08-01",
+     "reread_run_id": "be83a466-4155-4efc-85a9-d23045f37fbe",
+     "status": "SUCCEEDED",
+     "processed_count": 333,
+     "reconciled": true,
+     "quarantined_count": 0,
+     "sink_delete_drift": 0,
+     "unsettled_before": 52,
+     "unsettled_after": 51,
+     "settled": [
+      [
+       "564a5dc9-3eec-4922-8085-4c13a285b375",
+       "2026-07-24__2026-07-31"
+      ]
+     ],
+     "section6_diff": {
+      "new_unsettled_runs": 0,
+      "targets_still_unsettled": 0,
+      "original_runs_changed": 0,
+      "order_clocks_changed": 0,
+      "approvals_changed": 0
+     },
+     "order_clocks_before": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "order_clocks_after": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "started_at": "2026-12-27T20:00:18.5096736Z",
+     "done_at": "2026-12-27T20:10:10.9590666Z"
+    },
+    {
+     "step": 42,
+     "kind": "reread",
+     "window": "2026-07-31__2026-08-08",
+     "reread_run_id": "dd956dc4-1454-41f2-bc02-fed41a792c27",
+     "status": "SUCCEEDED",
+     "processed_count": 319,
+     "reconciled": true,
+     "quarantined_count": 0,
+     "sink_delete_drift": 0,
+     "unsettled_before": 51,
+     "unsettled_after": 50,
+     "settled": [
+      [
+       "53f27c7d-f12f-4594-ac89-24e9f3216722",
+       "2026-07-31__2026-08-07"
+      ]
+     ],
+     "section6_diff": {
+      "new_unsettled_runs": 0,
+      "targets_still_unsettled": 0,
+      "original_runs_changed": 0,
+      "order_clocks_changed": 0,
+      "approvals_changed": 0
+     },
+     "order_clocks_before": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "order_clocks_after": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "started_at": "2026-12-27T20:10:14.5762306Z",
+     "done_at": "2026-12-27T20:19:40.2147212Z"
+    },
+    {
+     "step": 43,
+     "kind": "reread",
+     "window": "2026-08-07__2026-08-15",
+     "reread_run_id": "37d7a596-904d-459e-9110-42acba8df7b7",
+     "status": "SUCCEEDED",
+     "processed_count": 317,
+     "reconciled": true,
+     "quarantined_count": 0,
+     "sink_delete_drift": 0,
+     "unsettled_before": 50,
+     "unsettled_after": 49,
+     "settled": [
+      [
+       "57342990-e2ef-42c5-8c11-2b7b5b617fec",
+       "2026-08-07__2026-08-14"
+      ]
+     ],
+     "section6_diff": {
+      "new_unsettled_runs": 0,
+      "targets_still_unsettled": 0,
+      "original_runs_changed": 0,
+      "order_clocks_changed": 0,
+      "approvals_changed": 0
+     },
+     "order_clocks_before": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "order_clocks_after": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "started_at": "2026-12-27T20:19:43.8590525Z",
+     "done_at": "2026-12-27T20:29:07.8775112Z"
+    },
+    {
+     "step": 44,
+     "kind": "reread",
+     "window": "2026-08-14__2026-08-22",
+     "reread_run_id": "816f3b97-811d-40ab-bfb0-21c38fff9023",
+     "status": "SUCCEEDED",
+     "processed_count": 303,
+     "reconciled": true,
+     "quarantined_count": 0,
+     "sink_delete_drift": 0,
+     "unsettled_before": 49,
+     "unsettled_after": 48,
+     "settled": [
+      [
+       "8ae84508-a5ab-4e43-a305-6fd84a9c7e2f",
+       "2026-08-14__2026-08-21"
+      ]
+     ],
+     "section6_diff": {
+      "new_unsettled_runs": 0,
+      "targets_still_unsettled": 0,
+      "original_runs_changed": 0,
+      "order_clocks_changed": 0,
+      "approvals_changed": 0
+     },
+     "order_clocks_before": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "order_clocks_after": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "started_at": "2026-12-27T20:29:11.9954397Z",
+     "done_at": "2026-12-27T20:38:10.9229594Z"
+    },
+    {
+     "step": 45,
+     "kind": "reread",
+     "window": "2026-08-21__2026-08-29",
+     "reread_run_id": "710c4543-6be3-43fd-b24d-374f6ed86dcc",
+     "status": "SUCCEEDED",
+     "processed_count": 300,
+     "reconciled": true,
+     "quarantined_count": 0,
+     "sink_delete_drift": 0,
+     "unsettled_before": 48,
+     "unsettled_after": 47,
+     "settled": [
+      [
+       "af1b88d9-3f29-455a-ad03-47b10766e30f",
+       "2026-08-21__2026-08-28"
+      ]
+     ],
+     "section6_diff": {
+      "new_unsettled_runs": 0,
+      "targets_still_unsettled": 0,
+      "original_runs_changed": 0,
+      "order_clocks_changed": 0,
+      "approvals_changed": 0
+     },
+     "order_clocks_before": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "order_clocks_after": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "started_at": "2026-12-27T20:38:14.9369671Z",
+     "done_at": "2026-12-27T20:47:06.3436224Z"
+    },
+    {
+     "step": 46,
+     "kind": "reread",
+     "window": "2026-08-28__2026-09-05",
+     "reread_run_id": "8c7881a4-1090-401a-a1b9-95adfa44fde2",
+     "status": "SUCCEEDED",
+     "processed_count": 289,
+     "reconciled": true,
+     "quarantined_count": 0,
+     "sink_delete_drift": 0,
+     "unsettled_before": 47,
+     "unsettled_after": 46,
+     "settled": [
+      [
+       "0e9f5b9e-2941-4b25-a675-4dc9272969b7",
+       "2026-08-28__2026-09-04"
+      ]
+     ],
+     "section6_diff": {
+      "new_unsettled_runs": 0,
+      "targets_still_unsettled": 0,
+      "original_runs_changed": 0,
+      "order_clocks_changed": 0,
+      "approvals_changed": 0
+     },
+     "order_clocks_before": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "order_clocks_after": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "started_at": "2026-12-27T20:47:10.2287973Z",
+     "done_at": "2026-12-27T20:55:42.2312901Z"
+    },
+    {
+     "step": 47,
+     "kind": "reread",
+     "window": "2026-09-04__2026-09-12",
+     "reread_run_id": "5f17200c-9afd-4320-b73b-e3ef891cda4e",
+     "status": "SUCCEEDED",
+     "processed_count": 285,
+     "reconciled": true,
+     "quarantined_count": 0,
+     "sink_delete_drift": 0,
+     "unsettled_before": 46,
+     "unsettled_after": 45,
+     "settled": [
+      [
+       "52d7b39d-bc1e-4e48-8460-3e7924d46f02",
+       "2026-09-04__2026-09-11"
+      ]
+     ],
+     "section6_diff": {
+      "new_unsettled_runs": 0,
+      "targets_still_unsettled": 0,
+      "original_runs_changed": 0,
+      "order_clocks_changed": 0,
+      "approvals_changed": 0
+     },
+     "order_clocks_before": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "order_clocks_after": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "started_at": "2026-12-27T20:55:47.3280219Z",
+     "done_at": "2026-12-27T21:04:13.8043129Z"
+    },
+    {
+     "step": 48,
+     "kind": "reread",
+     "window": "2026-09-11__2026-09-19",
+     "reread_run_id": "64066609-d65a-46cd-a15c-c37febac757b",
+     "status": "SUCCEEDED",
+     "processed_count": 272,
+     "reconciled": true,
+     "quarantined_count": 0,
+     "sink_delete_drift": 0,
+     "unsettled_before": 45,
+     "unsettled_after": 44,
+     "settled": [
+      [
+       "40986c7c-70f1-4d23-9877-947ae52740be",
+       "2026-09-11__2026-09-18"
+      ]
+     ],
+     "section6_diff": {
+      "new_unsettled_runs": 0,
+      "targets_still_unsettled": 0,
+      "original_runs_changed": 0,
+      "order_clocks_changed": 0,
+      "approvals_changed": 0
+     },
+     "order_clocks_before": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "order_clocks_after": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "started_at": "2026-12-27T21:04:17.7759473Z",
+     "done_at": "2026-12-27T21:12:31.2455985Z"
+    },
+    {
+     "step": 49,
+     "kind": "reread",
+     "window": "2026-09-18__2026-09-26",
+     "reread_run_id": "6a3796d9-04a9-4fb6-a134-949ea9e6b515",
+     "status": "SUCCEEDED",
+     "processed_count": 269,
+     "reconciled": true,
+     "quarantined_count": 0,
+     "sink_delete_drift": 0,
+     "unsettled_before": 44,
+     "unsettled_after": 43,
+     "settled": [
+      [
+       "82fcf5c0-7056-401f-b7a0-93afe066f34e",
+       "2026-09-18__2026-09-25"
+      ]
+     ],
+     "section6_diff": {
+      "new_unsettled_runs": 0,
+      "targets_still_unsettled": 0,
+      "original_runs_changed": 0,
+      "order_clocks_changed": 0,
+      "approvals_changed": 0
+     },
+     "order_clocks_before": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "order_clocks_after": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "started_at": "2026-12-27T21:12:35.1308300Z",
+     "done_at": "2026-12-27T21:20:38.2609489Z"
+    },
+    {
+     "step": 50,
+     "kind": "reread",
+     "window": "2026-09-25__2026-10-03",
+     "reread_run_id": "0930a9fb-a58a-4643-8c87-ba63158382e2",
+     "status": "SUCCEEDED",
+     "processed_count": 256,
+     "reconciled": true,
+     "quarantined_count": 0,
+     "sink_delete_drift": 0,
+     "unsettled_before": 43,
+     "unsettled_after": 42,
+     "settled": [
+      [
+       "1ebe74ea-e45c-4f73-8d7e-4ffee1751f9b",
+       "2026-09-25__2026-10-02"
+      ]
+     ],
+     "section6_diff": {
+      "new_unsettled_runs": 0,
+      "targets_still_unsettled": 0,
+      "original_runs_changed": 0,
+      "order_clocks_changed": 0,
+      "approvals_changed": 0
+     },
+     "order_clocks_before": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "order_clocks_after": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "started_at": "2026-12-27T21:20:42.4032362Z",
+     "done_at": "2026-12-27T21:28:23.4335532Z"
+    },
+    {
+     "step": 51,
+     "kind": "reread",
+     "window": "2026-10-02__2026-10-10",
+     "reread_run_id": "69d719f8-417e-4b67-b9b8-c19b1e8bb990",
+     "status": "SUCCEEDED",
+     "processed_count": 253,
+     "reconciled": true,
+     "quarantined_count": 0,
+     "sink_delete_drift": 0,
+     "unsettled_before": 42,
+     "unsettled_after": 41,
+     "settled": [
+      [
+       "9ec97cab-9609-4cae-a136-fc89c646df51",
+       "2026-10-02__2026-10-09"
+      ]
+     ],
+     "section6_diff": {
+      "new_unsettled_runs": 0,
+      "targets_still_unsettled": 0,
+      "original_runs_changed": 0,
+      "order_clocks_changed": 0,
+      "approvals_changed": 0
+     },
+     "order_clocks_before": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "order_clocks_after": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "started_at": "2026-12-27T21:28:28.5285331Z",
+     "done_at": "2026-12-27T21:35:55.8560153Z"
+    },
+    {
+     "step": 52,
+     "kind": "reread",
+     "window": "2026-10-09__2026-10-17",
+     "reread_run_id": "ab2dd356-8545-4165-b47d-f1667c1e2433",
+     "status": "SUCCEEDED",
+     "processed_count": 256,
+     "reconciled": true,
+     "quarantined_count": 0,
+     "sink_delete_drift": 0,
+     "unsettled_before": 41,
+     "unsettled_after": 40,
+     "settled": [
+      [
+       "80226aef-ad59-4035-a81f-a0a094ab787e",
+       "2026-10-09__2026-10-16"
+      ]
+     ],
+     "section6_diff": {
+      "new_unsettled_runs": 0,
+      "targets_still_unsettled": 0,
+      "original_runs_changed": 0,
+      "order_clocks_changed": 0,
+      "approvals_changed": 0
+     },
+     "order_clocks_before": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "order_clocks_after": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "started_at": "2026-12-27T21:35:59.5509442Z",
+     "done_at": "2026-12-27T21:43:29.2094975Z"
+    }
+   ]
+  },
+  {
+   "actions_run": 52176440821,
+   "attempt": 1,
+   "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52176440821",
+   "run_job": 161343809724,
+   "gate_job": 161343479871,
+   "offline_check": "skipped",
+   "tool_commit": "0df15c8181e447b9f90a3029dc49571185664ee7",
+   "dev_code_commit": "b0c385360760ced4fee41853db00d540374107c0",
+   "operation": "reread",
+   "run_job_started": "2026-12-27T21:48:51Z",
+   "run_job_completed": "2026-12-27T21:59:59Z",
+   "gate_result": "RESULT: OK (gate)",
+   "result": "RESULT: OK (steps 53-53 complete)",
+   "result_at": "2026-12-27T21:59:55.3179567Z",
+   "from_step": 53,
+   "to_step": 53,
+   "next_step": null,
+   "approved_at": "2026-12-26T21:50:48Z",
+   "reason": "ODP-DEV-ORDER-RUN-EXECUTION-261227 step 53 approved settlement for run a6a6ee0e-7a60-42d8-abe3-b4311658496d",
+   "evidence": "https://github.com/alfloop-dev/odayplus/blob/f209ffa3f12802e38ade4133ef8ab44d0135b815/docs/evidence/runtime/ODP-DEV-ORDER-RUN-EXECUTION-261227/approval-record.md",
+   "recorded_by": "Antigravity",
+   "recover_run_id": "",
+   "steps": [
+    {
+     "step": 53,
+     "kind": "approved_settlement",
+     "window": "2026-10-14__2026-10-23",
+     "reread_run_id": "f485cd87-4734-4f93-be9f-a4b325cca817",
+     "status": "SUCCEEDED",
+     "processed_count": 335,
+     "reconciled": true,
+     "quarantined_count": 0,
+     "sink_delete_drift": 0,
+     "unsettled_before": 40,
+     "unsettled_after": 39,
+     "settled": [
+      [
+       "a6a6ee0e-7a60-42d8-abe3-b4311658496d",
+       "2026-10-14__2026-10-23"
+      ]
+     ],
+     "section6_diff": {
+      "new_unsettled_runs": 0,
+      "targets_still_unsettled": 0,
+      "original_runs_changed": 0,
+      "order_clocks_changed": 0,
+      "approvals_changed": 0
+     },
+     "order_clocks_before": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "order_clocks_after": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "started_at": "2026-12-27T21:49:45.4224404Z",
+     "done_at": "2026-12-27T21:59:55.3166553Z"
+    }
+   ]
+  },
+  {
+   "actions_run": 52178005892,
+   "attempt": 1,
+   "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52178005892",
+   "run_job": 161348754726,
+   "gate_job": 161348544748,
+   "offline_check": "skipped",
+   "tool_commit": "0df15c8181e447b9f90a3029dc49571185664ee7",
+   "dev_code_commit": "b0c385360760ced4fee41853db00d540374107c0",
+   "operation": "reread",
+   "run_job_started": "2026-12-27T22:02:09Z",
+   "run_job_completed": "2026-12-27T22:10:38Z",
+   "gate_result": "RESULT: OK (gate)",
+   "result": "RESULT: OK (steps 54-54 complete)",
+   "result_at": "2026-12-27T22:10:32.8184617Z",
+   "from_step": 54,
+   "to_step": 54,
+   "next_step": null,
+   "approved_at": "2026-12-26T21:50:48Z",
+   "reason": "ODP-DEV-ORDER-RUN-EXECUTION-261227 step 54 approved settlement for run 4d1e4c36-fa3d-47fa-806c-c932117e5a8b",
+   "evidence": "https://github.com/alfloop-dev/odayplus/blob/f209ffa3f12802e38ade4133ef8ab44d0135b815/docs/evidence/runtime/ODP-DEV-ORDER-RUN-EXECUTION-261227/approval-record.md",
+   "recorded_by": "Antigravity",
+   "recover_run_id": "",
+   "steps": [
+    {
+     "step": 54,
+     "kind": "approved_settlement",
+     "window": "2026-10-16__2026-10-24",
+     "reread_run_id": "783e370e-dec5-4fde-b9f8-18c4a25be981",
+     "status": "SUCCEEDED",
+     "processed_count": 293,
+     "reconciled": true,
+     "quarantined_count": 0,
+     "sink_delete_drift": 0,
+     "unsettled_before": 39,
+     "unsettled_after": 38,
+     "settled": [
+      [
+       "4d1e4c36-fa3d-47fa-806c-c932117e5a8b",
+       "2026-10-16__2026-10-23"
+      ]
+     ],
+     "section6_diff": {
+      "new_unsettled_runs": 0,
+      "targets_still_unsettled": 0,
+      "original_runs_changed": 0,
+      "order_clocks_changed": 0,
+      "approvals_changed": 0
+     },
+     "order_clocks_before": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "order_clocks_after": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "started_at": "2026-12-27T22:03:14.0048976Z",
+     "done_at": "2026-12-27T22:10:32.8169158Z"
+    }
+   ]
+  },
+  {
+   "actions_run": 52179488284,
+   "attempt": 1,
+   "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52179488284",
+   "run_job": 161353473242,
+   "gate_job": 161353271567,
+   "offline_check": "skipped",
+   "tool_commit": "0df15c8181e447b9f90a3029dc49571185664ee7",
+   "dev_code_commit": "b0c385360760ced4fee41853db00d540374107c0",
+   "operation": "reread",
+   "run_job_started": "2026-12-27T22:14:04Z",
+   "run_job_completed": "2026-12-27T23:19:04Z",
+   "gate_result": "RESULT: OK (gate)",
+   "result": "RESULT: OK (steps 55-57 complete)",
+   "result_at": "2026-12-27T23:19:00.6333811Z",
+   "from_step": 55,
+   "to_step": 57,
+   "next_step": null,
+   "approved_at": "2026-12-26T21:50:48Z",
+   "reason": "ODP-DEV-ORDER-RUN-EXECUTION-261227 steps 55-57 general reread",
+   "evidence": "https://github.com/alfloop-dev/odayplus/blob/f209ffa3f12802e38ade4133ef8ab44d0135b815/docs/evidence/runtime/ODP-DEV-ORDER-RUN-EXECUTION-261227/approval-record.md",
+   "recorded_by": "Antigravity",
+   "recover_run_id": "",
+   "steps": [
+    {
+     "step": 55,
+     "kind": "reread",
+     "window": "2026-10-23__2026-11-12",
+     "reread_run_id": "28e16013-f682-42b7-8276-a73ad76d41e5",
+     "status": "SUCCEEDED",
+     "processed_count": 600,
+     "reconciled": true,
+     "quarantined_count": 0,
+     "sink_delete_drift": 0,
+     "unsettled_before": 38,
+     "unsettled_after": 37,
+     "settled": [
+      [
+       "2724c079-c41a-4a66-a510-59a73d78ec9e",
+       "2026-10-23__2026-11-11"
+      ]
+     ],
+     "section6_diff": {
+      "new_unsettled_runs": 0,
+      "targets_still_unsettled": 0,
+      "original_runs_changed": 0,
+      "order_clocks_changed": 0,
+      "approvals_changed": 0
+     },
+     "order_clocks_before": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "order_clocks_after": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "started_at": "2026-12-27T22:14:54.9000530Z",
+     "done_at": "2026-12-27T22:32:23.4524328Z"
+    },
+    {
+     "step": 56,
+     "kind": "reread",
+     "window": "2026-11-11__2026-12-10",
+     "reread_run_id": "aca5c412-0cee-47d2-b89b-ac143afd5c3e",
+     "status": "SUCCEEDED",
+     "processed_count": 1043,
+     "reconciled": true,
+     "quarantined_count": 0,
+     "sink_delete_drift": 0,
+     "unsettled_before": 37,
+     "unsettled_after": 12,
+     "settled": [
+      [
+       "3607abae-a245-45c0-a7cf-48a5c57bde33",
+       "2026-11-11__2026-11-12"
+      ],
+      [
+       "80a4b772-6880-4276-89ce-638587775df4",
+       "2026-11-12__2026-11-13"
+      ],
+      [
+       "e28a5d34-3cd4-495c-85fe-c249820c6abe",
+       "2026-11-13__2026-11-15"
+      ],
+      [
+       "4c5d6df6-b8c7-4a52-ad1c-9f965779acd8",
+       "2026-11-15__2026-11-17"
+      ],
+      [
+       "ae84360d-0292-4ae5-9356-92639637a0f6",
+       "2026-11-17__2026-11-18"
+      ],
+      [
+       "1f607cc2-58d5-431b-8030-34e4f38b06a5",
+       "2026-11-18__2026-11-19"
+      ],
+      [
+       "451f9442-603a-4c0f-93e9-424b3e13ecb6",
+       "2026-11-19__2026-11-20"
+      ],
+      [
+       "ce698937-f77d-4893-a3b2-f689857a29e3",
+       "2026-11-20__2026-11-21"
+      ],
+      [
+       "999fd33e-9b6f-43e5-ab19-a912df20f687",
+       "2026-11-21__2026-11-22"
+      ],
+      [
+       "027a9a5d-556e-4b0e-bbe8-98959b835320",
+       "2026-11-22__2026-11-23"
+      ],
+      [
+       "f3ca2508-b94d-4157-b792-b61852167db0",
+       "2026-11-23__2026-11-24"
+      ],
+      [
+       "153e0d85-7c5d-42b1-af3e-5fbb9f8d494c",
+       "2026-11-24__2026-11-25"
+      ],
+      [
+       "3b3d61b4-ab97-411f-ac33-781967a4ce99",
+       "2026-11-25__2026-11-26"
+      ],
+      [
+       "35b53823-cdbb-4b89-8f85-ee1fd2aeed02",
+       "2026-11-26__2026-11-28"
+      ],
+      [
+       "a8962aa6-2a06-40c9-99ba-c56aa04e3dd1",
+       "2026-11-28__2026-11-29"
+      ],
+      [
+       "3842256f-1376-4f32-a25d-ebc561dab9df",
+       "2026-11-29__2026-11-30"
+      ],
+      [
+       "3751f169-d16a-41dd-bfe1-7dfada1b029f",
+       "2026-11-30__2026-12-01"
+      ],
+      [
+       "238fe548-7a1d-4481-be6a-0e67de71d020",
+       "2026-12-01__2026-12-02"
+      ],
+      [
+       "79571e00-897d-4c76-b7ba-1c659f166942",
+       "2026-12-02__2026-12-03"
+      ],
+      [
+       "4a0338c2-16d0-4b94-98be-e303bbe41058",
+       "2026-12-03__2026-12-04"
+      ],
+      [
+       "2f8f970d-3660-4740-845d-1469a24006dd",
+       "2026-12-04__2026-12-05"
+      ],
+      [
+       "eb0088c1-4329-412a-9559-d8f18c77cc8f",
+       "2026-12-05__2026-12-06"
+      ],
+      [
+       "91a0f46b-604b-4d3f-b1ab-e6f8095ba22d",
+       "2026-12-06__2026-12-07"
+      ],
+      [
+       "6582def9-86e7-4b47-93ce-7efba450fc21",
+       "2026-12-07__2026-12-08"
+      ],
+      [
+       "797752a0-8990-4bcc-ad32-01e48259d20a",
+       "2026-12-08__2026-12-09"
+      ]
+     ],
+     "section6_diff": {
+      "new_unsettled_runs": 0,
+      "targets_still_unsettled": 0,
+      "original_runs_changed": 0,
+      "order_clocks_changed": 0,
+      "approvals_changed": 0
+     },
+     "order_clocks_before": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "order_clocks_after": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "started_at": "2026-12-27T22:32:26.9092267Z",
+     "done_at": "2026-12-27T23:02:17.1823979Z"
+    },
+    {
+     "step": 57,
+     "kind": "reread",
+     "window": "2026-12-09__2026-12-24",
+     "reread_run_id": "50e76468-6884-4a11-ac7a-88cc6c7cb86e",
+     "status": "SUCCEEDED",
+     "processed_count": 573,
+     "reconciled": true,
+     "quarantined_count": 0,
+     "sink_delete_drift": 0,
+     "unsettled_before": 12,
+     "unsettled_after": 0,
+     "settled": [
+      [
+       "ab45b36b-8c36-4f92-aa78-a2da11ff225e",
+       "2026-12-09__2026-12-12"
+      ],
+      [
+       "bccf57bc-43e5-41bd-a176-895598b3ebd7",
+       "2026-12-12__2026-12-13"
+      ],
+      [
+       "c212bf85-45c9-4b8b-ba78-681a0dbb9d6b",
+       "2026-12-13__2026-12-14"
+      ],
+      [
+       "d40904a4-16cb-4b7f-a25b-bb05735c61d3",
+       "2026-12-14__2026-12-15"
+      ],
+      [
+       "b21b98e2-8671-4e21-bf22-a0a7b7afae61",
+       "2026-12-15__2026-12-16"
+      ],
+      [
+       "45050341-412f-4440-85f7-01557cef2e3d",
+       "2026-12-16__2026-12-17"
+      ],
+      [
+       "4e51efa3-b459-4f7b-a3f7-9c8efcbd013f",
+       "2026-12-17__2026-12-18"
+      ],
+      [
+       "cf64f176-56d8-4d0b-98fb-150c22feb2c4",
+       "2026-12-18__2026-12-19"
+      ],
+      [
+       "3be5ac58-018e-4f37-a923-8667cdb68440",
+       "2026-12-19__2026-12-20"
+      ],
+      [
+       "884356b4-28ea-405e-8867-1477f8b89803",
+       "2026-12-20__2026-12-21"
+      ],
+      [
+       "b7ebf471-b0a7-4e01-83f9-259d3ea2a6da",
+       "2026-12-21__2026-12-22"
+      ],
+      [
+       "701359bf-97bb-4de5-b3d2-ad7ae8890d99",
+       "2026-12-22__2026-12-23"
+      ]
+     ],
+     "section6_diff": {
+      "new_unsettled_runs": 0,
+      "targets_still_unsettled": 0,
+      "original_runs_changed": 0,
+      "order_clocks_changed": 0,
+      "approvals_changed": 0
+     },
+     "order_clocks_before": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "order_clocks_after": {
+      "orders": 34451,
+      "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+     },
+     "started_at": "2026-12-27T23:02:20.4128155Z",
+     "done_at": "2026-12-27T23:19:00.6316954Z"
+    }
+   ]
+  },
+  {
+   "actions_run": 52187437923,
+   "attempt": 1,
+   "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52187437923",
+   "run_job": 161379303196,
+   "gate_job": 161379009920,
+   "offline_check": "skipped",
+   "tool_commit": "0df15c8181e447b9f90a3029dc49571185664ee7",
+   "dev_code_commit": "b0c385360760ced4fee41853db00d540374107c0",
+   "operation": "check",
+   "run_job_started": "2026-12-27T23:22:38Z",
+   "run_job_completed": "2026-12-27T23:23:46Z",
+   "gate_result": "RESULT: OK (gate)",
+   "result": "RESULT: OK (read-only; source orders complete)",
+   "result_at": "2026-12-27T23:23:42.1794612Z",
+   "next_step": 58,
+   "complete": "1-57",
+   "unsettled": 0,
+   "order_clocks": {
+    "orders": 34451,
+    "sha256": "f7830e0b7eb09e5f38973ab53579382cc3d7c12968fc2c14849f584378d94984"
+   },
+   "unsettled_not_in_plan": [],
+   "planned_but_not_recorded": [],
+   "source_gap": {
+    "missing": 0,
+    "expected": 145,
+    "different_content": 0,
+    "source_ids": []
+   },
+   "original_runs": [
+    [
+     "4d1e4c36-fa3d-47fa-806c-c932117e5a8b",
+     "RUNNING",
+     "fd834765c6cba2ef681d07d7ab95635aed6eb1b4f870efc93490f6e754308158"
+    ],
+    [
+     "80c261e1-7dc6-49e8-b42d-6314527d5c56",
+     "RUNNING",
+     "a5ed582bc7c2f99eda533ad05e369112c943996fffa692b3c80449c83fa23764"
+    ],
+    [
+     "9903ec60-76d5-464c-a939-b1ea1b45dd3b",
+     "RECONCILIATION_FAILED",
+     "4bddd02b852177998d2bd0e6124a84df13a0fb060c37821524dac26acd16994e"
+    ],
+    [
+     "a6a6ee0e-7a60-42d8-abe3-b4311658496d",
+     "RECONCILIATION_FAILED",
+     "c82c4a75f858dc83ace6d0f6619246a027c36151ade4c0cd377cde0d35712b41"
+    ],
+    [
+     "d665b471-3585-43d1-bf11-b40ffe5d6292",
+     "FAILED",
+     "fe17c8349294e641c5ddf30ad5bcea771c48d5394b7d586d1e6523ecc32e8d43"
+    ]
+   ],
+   "settlement_approvals": [
+    {
+     "run_id": "d665b471-3585-43d1-bf11-b40ffe5d6292",
+     "completion_run_id": "941832b2-8754-425d-98bc-2020999a89bc",
+     "run_status": "FAILED",
+     "evidence": "https://github.com/alfloop-dev/odayplus/pull/2170",
+     "approved_at": "2026-12-26 03:58:05+00:00",
+     "recorded_by": "Antigravity",
+     "recorded_at": "2026-12-26 18:37:16.234918+00:00",
+     "revoked_at": null
+    },
+    {
+     "run_id": "80c261e1-7dc6-49e8-b42d-6314527d5c56",
+     "completion_run_id": "19788bb4-ac99-4c49-8650-70684024183e",
+     "run_status": "RUNNING",
+     "evidence": "https://github.com/alfloop-dev/odayplus/blob/f209ffa3f12802e38ade4133ef8ab44d0135b815/docs/evidence/runtime/ODP-DEV-ORDER-RUN-EXECUTION-261227/approval-record.md",
+     "approved_at": "2026-12-26 21:50:48+00:00",
+     "recorded_by": "Antigravity2",
+     "recorded_at": "2026-12-27 07:01:37.568231+00:00",
+     "revoked_at": null
+    },
+    {
+     "run_id": "9903ec60-76d5-464c-a939-b1ea1b45dd3b",
+     "completion_run_id": "dd967188-1dd4-4a14-8d63-fa9c40b1790d",
+     "run_status": "RECONCILIATION_FAILED",
+     "evidence": "https://github.com/alfloop-dev/odayplus/blob/f209ffa3f12802e38ade4133ef8ab44d0135b815/docs/evidence/runtime/ODP-DEV-ORDER-RUN-EXECUTION-261227/approval-record.md",
+     "approved_at": "2026-12-26 21:50:48+00:00",
+     "recorded_by": "Antigravity",
+     "recorded_at": "2026-12-27 18:37:13.748065+00:00",
+     "revoked_at": null
+    },
+    {
+     "run_id": "a6a6ee0e-7a60-42d8-abe3-b4311658496d",
+     "completion_run_id": "f485cd87-4734-4f93-be9f-a4b325cca817",
+     "run_status": "RECONCILIATION_FAILED",
+     "evidence": "https://github.com/alfloop-dev/odayplus/blob/f209ffa3f12802e38ade4133ef8ab44d0135b815/docs/evidence/runtime/ODP-DEV-ORDER-RUN-EXECUTION-261227/approval-record.md",
+     "approved_at": "2026-12-26 21:50:48+00:00",
+     "recorded_by": "Antigravity",
+     "recorded_at": "2026-12-27 21:59:45.365134+00:00",
+     "revoked_at": null
+    },
+    {
+     "run_id": "4d1e4c36-fa3d-47fa-806c-c932117e5a8b",
+     "completion_run_id": "783e370e-dec5-4fde-b9f8-18c4a25be981",
+     "run_status": "RUNNING",
+     "evidence": "https://github.com/alfloop-dev/odayplus/blob/f209ffa3f12802e38ade4133ef8ab44d0135b815/docs/evidence/runtime/ODP-DEV-ORDER-RUN-EXECUTION-261227/approval-record.md",
+     "approved_at": "2026-12-26 21:50:48+00:00",
+     "recorded_by": "Antigravity",
+     "recorded_at": "2026-12-27 22:10:23.739867+00:00",
+     "revoked_at": null
+    }
+   ]
+  }
+ ]
+}
