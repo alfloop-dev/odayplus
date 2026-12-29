@@ -154,6 +154,34 @@ class EphemeralStagingModuleContractTests(unittest.TestCase):
         self.assertEqual(main_tf.count('egress = "ALL_TRAFFIC"'), 6)
         self.assertNotIn('egress = "PRIVATE_RANGES_ONLY"', main_tf)
 
+    def test_staging_services_stay_warm_and_all_run_resources_receive_manifest_digest(self) -> None:
+        main_tf = (MODULE_DIR / "main.tf").read_text(encoding="utf-8")
+
+        def resource_block(kind: str, name: str) -> str:
+            start = main_tf.index(f'resource "{kind}" "{name}"')
+            next_idx = main_tf.find("\nresource ", start + 1)
+            return main_tf[start:] if next_idx == -1 else main_tf[start:next_idx]
+
+        for service in ("staging_api", "staging_web"):
+            block = resource_block("google_cloud_run_v2_service", service)
+            self.assertIn("min_instance_count = 1", block, f"{service} must keep 1 warm instance")
+            self.assertNotIn("min_instance_count = 0", block, f"{service} must not scale to zero")
+
+        for kind, name in (
+            ("google_cloud_run_v2_service", "staging_api"),
+            ("google_cloud_run_v2_service", "staging_web"),
+            ("google_cloud_run_v2_job", "staging_migration"),
+            ("google_cloud_run_v2_job", "staging_worker"),
+            ("google_cloud_run_v2_job", "staging_scheduler"),
+            ("google_cloud_run_v2_job", "staging_admin_bootstrap"),
+        ):
+            block = resource_block(kind, name)
+            self.assertRegex(
+                block,
+                r'name\s*=\s*"ODP_RELEASE_MANIFEST_DIGEST"\s*\n\s*value\s*=\s*var\.manifest_digest',
+                f"{kind}.{name} must receive ODP_RELEASE_MANIFEST_DIGEST = var.manifest_digest",
+            )
+
     def test_module_variables_validation_rules(self) -> None:
         vars_tf = (MODULE_DIR / "variables.tf").read_text(encoding="utf-8")
 

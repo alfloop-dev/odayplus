@@ -476,6 +476,15 @@ class CustomDomainLoadBalancerContractTests(unittest.TestCase):
         self.assertIn("local.web_public_host != \"\"", monitoring)
         self.assertNotIn("regex(", monitoring.split("monitoring_web_uptime_host", 1)[1].split("monitoring_cloud_run_services", 1)[0])
 
+    def test_backend_services_enable_full_request_logging(self) -> None:
+        for name in ("web_lb", "web_lb_release", "api_lb"):
+            backend = self._resource(self.lb, "google_compute_backend_service", name)
+            self.assertRegex(
+                backend,
+                r"log_config\s*\{\s*\n\s*enable\s*=\s*true\s*\n\s*sample_rate\s*=\s*1\.0\s*\n\s*\}",
+                f"google_compute_backend_service.{name} must enable full request logging",
+            )
+
 
 class StagingDeployerIamWriteBackTests(unittest.TestCase):
     """The hand-granted staging github-deployer grants, written back exactly.
