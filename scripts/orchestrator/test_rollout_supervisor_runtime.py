@@ -107,8 +107,10 @@ def rollout_args(source: Path, parent: Path, link: Path, status_root: Path) -> l
 # Stands in for the real supervisor's startup contract only: the singleton lock,
 # the selection it was started for (common.py is real; test_supervisor.py holds
 # main() to the same order), the pid file and what one completed loop stamps
-# into the runtime state.  With ``orders`` its first loop goes on until the test
-# ends it, and it carries out what it reads from that file meanwhile.  The
+# into the runtime state.  It stamps that through the real runtime state writer,
+# as the supervisor does: what it read earlier never puts back a safe mode the
+# watchdog has taken back since.  With ``orders`` its first loop goes on until the
+# test ends it, and it carries out what it reads from that file meanwhile.  The
 # watchdog, its budget state and the process identity checks around it are real.
 FAKE_SUPERVISOR = """\
 import fcntl, hashlib, json, os, pathlib, subprocess, sys, time
@@ -116,6 +118,7 @@ import fcntl, hashlib, json, os, pathlib, subprocess, sys, time
 behaviour = json.loads(pathlib.Path(".orchestrator/fake-supervisor.json").read_text())
 if behaviour.get("exit_at_once"):
     sys.exit(0)
+sys.path.insert(0, ".orchestrator")
 orchestrator = pathlib.Path(os.environ["ORCH_STATUS_ROOT"]) / ".orchestrator"
 lock = open(orchestrator / "supervisor.lock", "a+")
 try:
@@ -123,7 +126,6 @@ try:
 except OSError:
     sys.exit(0)
 if "ORCH_RUNTIME_SELECTION" in os.environ:
-    sys.path.insert(0, ".orchestrator")
     import common
     if common.runtime_selection_refusal():
         sys.exit(75)
@@ -146,12 +148,12 @@ record = {
     "loaded_code_sha": behaviour["sha"],
     "loaded_config_digest": hashlib.sha256(pathlib.Path(os.environ["ORCH_CONFIG_PATH"]).read_bytes()).hexdigest()[:16],
 }
+import common, runtime_state
+config = common.load_config_for_status_root(common.authoritative_status_root())
 def save():
     state = json.loads(state_file.read_text()) if state_file.exists() else {}
     state["supervisor"] = record
-    scratch = state_file.with_name(f".state-{os.getpid()}")
-    scratch.write_text(json.dumps(state))
-    os.replace(scratch, state_file)
+    runtime_state.save_runtime_state(config, state)
 save()
 while orders:
     time.sleep(0.005)
@@ -425,6 +427,24 @@ class WatchdogRolloutTests(WatchdogRolloutHarness):
                 terminate.assert_not_called()
                 prepare.assert_not_called()
                 self.assert_untouched(old, config, recorded)
+
+    def test_budget_preflight_uses_only_started_attempts_without_writing_state(self) -> None:
+        self.write_config(backoff_schedule_seconds=[30])
+        context = rollout.load_watchdog_context(
+            rollout.SelectionClaim(self.link), self.target, self.status_root, self.config_file, self.pid_file,
+        )
+        now = datetime.now(UTC).replace(microsecond=0)
+        at = rollout.supervisor_watchdog.isoformat_utc(now - timedelta(seconds=10))
+        for recorded, expected in (
+            ({"new_pid": None}, None),
+            ({"new_pid": 123}, "restart_backoff_active"),
+            ({}, "restart_backoff_active"),  # Older watchdogs did not record new_pid.
+        ):
+            with self.subTest(recorded=recorded):
+                self.watchdog_state.write_text(json.dumps({"restart_attempts": [{"at": at, **recorded}]}))
+                before = self.watchdog_state.read_bytes()
+                self.assertEqual(rollout.budget_refusal(context, now), expected)
+                self.assertEqual(self.watchdog_state.read_bytes(), before)
 
     def test_relative_budget_state_is_read_where_the_target_watchdog_keeps_it(self) -> None:
         old = self.spawn_supervisor(self.previous)
@@ -1940,11 +1960,13 @@ class ConcurrentSelectionRolloutTests(SwitchOrderHarness):
         "supervisor holds the lock": (".orchestrator/supervisor.py", 'if "ORCH_RUNTIME_SELECTION" in os.environ:'),
         "supervisor serves, not proven": (".orchestrator/supervisor.py", "now = time.strftime("),
     }
+    # Where a supervisor has read the runtime state and not yet saved it.
+    SAVE_STAGE = {"supervisor has read its state": (".orchestrator/supervisor.py", "    runtime_state.save_runtime_state(")}
 
     def hold_start(self, runtime: Path, stage: str, name: str) -> tuple[Path, Path]:
         """Have the next start of ``runtime`` stop at ``stage``, touch the first path and wait for the second."""
         reached, go_on = self.root / f"{name}-reached", self.root / f"{name}-go-on"
-        relative, line = self.START_STAGES[stage]
+        relative, line = {**self.START_STAGES, **self.SAVE_STAGE}[stage]
         script = runtime / relative
         source = script.read_text()
         self.assertEqual(source.count("\n" + line), 1)
@@ -1957,9 +1979,15 @@ class ConcurrentSelectionRolloutTests(SwitchOrderHarness):
         script.write_text(source.replace("\n" + line, "\n" + pause + line))
         return reached, go_on
 
-    def assert_overtaken_start_leaves_no_trace(self, direction: str, stage: str, *, starts: bool) -> None:
-        """C is selected while the start this rollout asked for is held at ``stage``."""
-        name = f"{direction}-{stage}-{starts}".replace(" ", "-").replace(",", "")
+    def assert_overtaken_start_leaves_no_trace(
+        self, direction: str, stage: str, *, starts: bool, saved_late: bool = False,
+    ) -> None:
+        """C is selected while the start this rollout asked for is held at ``stage``.
+
+        With ``saved_late`` C's supervisor has read the runtime state before this
+        rollout takes its start back, and saves it only afterwards.
+        """
+        name = f"{direction}-{stage}-{starts}-{saved_late}".replace(" ", "-").replace(",", "")
         runtime = self.target if direction in {"switch", "reload"} else self.previous
         self.start_from(self.target if direction == "reload" else self.previous)
         # A single charge left behind would keep C from being started.
@@ -1969,11 +1997,35 @@ class ConcurrentSelectionRolloutTests(SwitchOrderHarness):
         state = json.loads(self.state_file.read_text())
         state.pop("watchdog", None)
         self.state_file.write_text(json.dumps(state))
-        for installed in (self.previous, self.target):
+        for installed in (self.previous, self.target, self.other):
             self.install_runtime(installed, starts=str(self.starts))
         checks: list[Callable[[], None]] = []
         errors: list[BaseException] = []
         overtaking: list[threading.Thread] = []
+        refunding = contextlib.nullcontext()
+        if saved_late:
+            self.assertTrue(starts)
+            read, saves = self.hold_start(self.other, "supervisor has read its state", f"{name}-save")
+            real_refund = rollout.refund_starts
+
+            def refund_while_read(*args: object) -> str:
+                self.wait_for(read)
+                try:
+                    # C has read the lost start's safe mode, not merely an empty
+                    # snapshot. Prove it was refunded before C can save it late.
+                    before = json.loads(self.state_file.read_text())["watchdog"]
+                    self.assertIsNotNone(before["safe_mode_until"])
+                    self.assertTrue(before["safe_mode_start_id"])
+                    result = real_refund(*args)
+                    self.assertEqual(result, "")
+                    after = json.loads(self.state_file.read_text())["watchdog"]
+                    for field in ("safe_mode_until", "safe_mode_reason", "safe_mode_started_at", "safe_mode_start_id"):
+                        self.assertIsNone(after[field], field)
+                    return result
+                finally:
+                    saves.touch()
+
+            refunding = mock.patch.object(rollout, "refund_starts", refund_while_read)
 
         def hold() -> None:
             reached, go_on = self.hold_start(runtime, stage, name)
@@ -2009,10 +2061,18 @@ class ConcurrentSelectionRolloutTests(SwitchOrderHarness):
         else:
             hold()
             injected = contextlib.nullcontext()
-        with injected, self.assertRaises(SystemExit) as caught:
+        with injected, refunding, self.assertRaises(SystemExit) as caught:
             self.roll_out()
         overtaking[0].join(timeout=PATIENCE_SECONDS)
+        self.assertFalse(overtaking[0].is_alive(), "overtaking selection did not finish")
         self.assertEqual(errors, [])
+        self.assertEqual(len(checks), 1)
+        if saved_late:
+            # What C's supervisor recorded of itself is kept.
+            self.assertEqual(
+                [json.loads(self.state_file.read_text())["supervisor"]["pid"]],
+                rollout.common.iter_supervisor_pids(self.other),
+            )
         message = str(caught.exception)
         self.assertIn("supervisor rollout abandoned", message)
         self.assertIn(f"{runtime.name} was stopped again", message)
@@ -2041,6 +2101,14 @@ class ConcurrentSelectionRolloutTests(SwitchOrderHarness):
     def test_other_starts_overtaken_by_another_selection_neither_start_it_nor_stay(self) -> None:
         for direction in ("reload", "kept"):
             self.overtake_every_stage(direction, "supervisor before the lock", "supervisor serves, not proven")
+
+    def test_late_save_of_another_selection_does_not_bring_back_a_refunded_safe_mode(self) -> None:
+        """Merge queue of #2224: C's supervisor read the safe mode of the lost start and saved after the refund."""
+        for direction in ("switch", "recovery", "reload", "kept"):
+            with self.subTest(direction):
+                self.assert_overtaken_start_leaves_no_trace(
+                    direction, "supervisor serves, not proven", starts=True, saved_late=True,
+                )
 
     def test_start_is_not_charged_to_a_selection_made_meanwhile(self) -> None:
         """Round 51: C could not be started, because the start that lost to it had used up the budget."""
@@ -2796,7 +2864,7 @@ class SlowFirstLoopTests(SwitchOrderHarness):
         self.assertEqual(self.waited[self.target], USUAL_DEADLINE)
 
     def test_progress_that_cannot_be_read_is_none(self) -> None:
-        real_mark = rollout.finished_commands_mark
+        real_mark = rollout.common.finished_commands_mark
         hidden: set[str] = set()
         for case, unread, last_command, waited, expected in (
             ("never", (0, 2000), 2000, USUAL_DEADLINE, "progress of its first loop cannot be read"),
@@ -2814,7 +2882,7 @@ class SlowFirstLoopTests(SwitchOrderHarness):
                     *self.commands(self.target, last=last_command), (unread[0], partial(hidden.add, "yes")),
                     (unread[1], hidden.clear), (380, partial(self.finish, self.target)),
                 ]
-                with mock.patch.object(rollout, "finished_commands_mark", lambda pid: None if hidden else real_mark(pid)):
+                with mock.patch.object(rollout.common, "finished_commands_mark", lambda pid: None if hidden else real_mark(pid)):
                     message = self.roll_out_slowly({self.target: plan})
                 if expected:
                     self.assert_rolled_back(message, expected)
@@ -2935,7 +3003,7 @@ class SlowFirstLoopTests(SwitchOrderHarness):
                 self.assertEqual(len(rollout.common.iter_supervisor_pids(self.previous)), 1)
 
     def test_only_a_command_that_finished_moves_the_mark(self) -> None:
-        mark = partial(rollout.finished_commands_mark, os.getpid())
+        mark = partial(rollout.common.finished_commands_mark, os.getpid())
         before = mark()
         self.assertIsNotNone(before)
         child = subprocess.Popen(["sleep", "600"])
@@ -2948,7 +3016,7 @@ class SlowFirstLoopTests(SwitchOrderHarness):
             child.kill()
             child.wait()
         self.assertNotEqual(mark(), before)
-        self.assertIsNone(rollout.finished_commands_mark(2**22 + 1))
+        self.assertIsNone(rollout.common.finished_commands_mark(2**22 + 1))
 
     def test_process_record_is_read_after_the_command_name_or_not_at_all(self) -> None:
         for record, expected in (
@@ -2961,7 +3029,7 @@ class SlowFirstLoopTests(SwitchOrderHarness):
             ("", None),
         ):
             with self.subTest(record), mock.patch.object(rollout.Path, "read_text", return_value=record):
-                self.assertEqual(rollout.finished_commands_mark(7), expected)
+                self.assertEqual(rollout.common.finished_commands_mark(7), expected)
 
 
 class ProtectedRolloutPreflightTests(unittest.TestCase):

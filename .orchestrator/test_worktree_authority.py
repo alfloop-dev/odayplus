@@ -2750,13 +2750,180 @@ class WorktreeAuthorityShapeTests(unittest.TestCase):
     def test_archive_script_requires_a_supervisor_lease(self) -> None:
         import auto_commit_archive
 
-        ok, message = auto_commit_archive.run_backfill_pr(
-            {"briefs": [".orchestrator/task-briefs/a.md"], "archives": [], "index_modified": False},
-            workspace_path=None,
-            task_id=None,
+        # Refused before any process starts, so the result cannot depend on
+        # whether gh is installed, signed in, or which PRs happen to be open.
+        for workspace_path, task_id in ((None, None), (None, "OPS-X"), (Path("/nonexistent"), None)):
+            with (
+                self.subTest(workspace_path=workspace_path, task_id=task_id),
+                mock.patch.object(subprocess, "run", side_effect=AssertionError("process started")),
+                mock.patch.object(subprocess, "Popen", side_effect=AssertionError("process started")),
+                mock.patch.object(auto_commit_archive.shutil, "copy2", side_effect=AssertionError("file written")),
+            ):
+                ok, message = auto_commit_archive.run_backfill_pr(
+                    {"briefs": [".orchestrator/task-briefs/a.md"], "archives": [], "index_modified": False},
+                    workspace_path=workspace_path,
+                    task_id=task_id,
+                )
+                self.assertFalse(ok)
+                self.assertIn("supervisor-leased", message)
+
+    ARCHIVE_BRANCH = "task/OPS-ARCHIVE-AUTO-COMMIT-20261227T000010Z"
+
+    def _archive_decisions(self, answer: object) -> tuple[str, str, dict, str]:
+        """Feed one synthetic ``gh pr list`` answer to both archive entry points.
+
+        ``answer`` is an exception to raise, a ``(returncode, stdout, stderr)``
+        tuple, or PR rows that are cut at the requested ``--limit`` as gh does.
+        The lease is always declined, and no file, process or remote is touched.
+        """
+        import auto_commit_archive as archive
+
+        def query(cmd: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(cmd[:3], ["gh", "pr", "list"])
+            self.assertEqual(cmd[cmd.index("--state") + 1], "open")
+            self.assertNotIn("--search", cmd)
+            self.assertGreater(options["timeout"], 0)
+            if isinstance(answer, BaseException):
+                raise answer
+            if isinstance(answer, tuple):
+                return subprocess.CompletedProcess(cmd, *answer)
+            limit = int(cmd[cmd.index("--limit") + 1])
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(answer[:limit]), "")
+
+        pending = {"briefs": [f"brief-{n}.md" for n in range(5)], "archives": [], "index_modified": False}
+        config = {"paths": {"status_file": str(THIS_DIR.parent / "ai-status.json")}}
+        state: dict = {}
+        with (
+            mock.patch.object(archive, "_run", side_effect=query),
+            mock.patch.object(archive, "detect_pending", return_value=pending),
+            mock.patch.object(archive.shutil, "copy2", side_effect=AssertionError("file written")),
+            mock.patch.object(subprocess, "run", side_effect=AssertionError("process started")),
+            mock.patch.object(supervisor, "prepare_worker_workspace", return_value=(False, "declined")) as lease,
+        ):
+            self.assertFalse(supervisor.maybe_auto_commit_archive(config, state))
+            ok, message = archive.run_backfill_pr(pending, workspace_path=None, task_id=None, dry_run=True)
+        bucket = state["auto_commit_archive"]
+        if lease.called:
+            scheduled = "proceed"
+            # The branch really leased must be one the lookup recognises.
+            self.assertTrue(archive._is_archive_branch(lease.call_args.args[2].metadata["task"]["branch"]))
+        else:
+            scheduled = {"existing archive PR": "skip", "archive PR lookup unknown": "unknown"}[bucket["last_result"]]
+        if ok:
+            direct = "skip" if message.startswith("skip: existing") else "proceed"
+        else:
+            direct = "unknown"
+        return scheduled, direct, bucket, message
+
+    def test_archive_entry_points_agree_on_open_archive_prs(self) -> None:
+        def pr(branch: object, **fields: object) -> dict[str, object]:
+            return {"number": 1, "headRefName": branch, "isCrossRepository": False, **fields}
+
+        hit = pr(self.ARCHIVE_BRANCH)
+        unrelated = pr(
+            "task/ODP-SUPERVISOR-REVIEW-RECOVERY-261214", title=self.ARCHIVE_BRANCH, body=self.ARCHIVE_BRANCH
         )
-        self.assertFalse(ok)
-        self.assertIn("supervisor-leased", message)
+        others = [pr(f"task/OTHER-{n}") for n in range(1000)]
+        cases: list[tuple[str, object, str]] = [
+            ("none open", [], "proceed"),
+            ("only #1950, which mentions the archive id", [unrelated], "proceed"),
+            ("archive", [hit], "skip"),
+            ("mixed", [unrelated, hit], "skip"),
+            ("no task/ prefix", [pr(self.ARCHIVE_BRANCH.removeprefix("task/"))], "proceed"),
+            ("suffix", [pr(self.ARCHIVE_BRANCH + "-fix")], "proceed"),
+            ("trailing newline", [pr(self.ARCHIVE_BRANCH + "\n")], "proceed"),
+            ("outer prefix", [pr("feature/" + self.ARCHIVE_BRANCH)], "proceed"),
+            ("lower case", [pr(self.ARCHIVE_BRANCH.lower())], "proceed"),
+            ("wrong separator", [pr(self.ARCHIVE_BRANCH.replace("27T", "27-"))], "proceed"),
+            ("no timestamp", [pr("task/OPS-ARCHIVE-AUTO-COMMIT")], "proceed"),
+            ("impossible date", [pr(self.ARCHIVE_BRANCH.replace("1227", "0230"))], "proceed"),
+            ("shortened time", [pr(self.ARCHIVE_BRANCH.replace("T000010Z", "T00010Z"))], "proceed"),
+            ("same name in a fork", [pr(self.ARCHIVE_BRANCH, isCrossRepository=True)], "proceed"),
+            ("31st result", [*others[:30], hit], "skip"),
+            ("101st result", [*others[:100], hit], "skip"),
+            ("999 others", others[:999], "proceed"),
+            ("last of a full result", [*others[:999], hit], "skip"),
+            ("full result without a hit", others, "unknown"),
+            ("cut off before the hit", [*others, hit], "unknown"),
+            ("gh missing", FileNotFoundError("gh"), "unknown"),
+            ("gh not executable", PermissionError("gh"), "unknown"),
+            ("timed out", subprocess.TimeoutExpired("gh", 30), "unknown"),
+            ("signed out", (4, "", "To get started,\nplease run: gh auth login"), "unknown"),
+            ("failed with an empty list", (1, "[]", ""), "unknown"),
+            ("empty output", (0, "", ""), "unknown"),
+            ("truncated", (0, "[", ""), "unknown"),
+            ("object", (0, "{}", ""), "unknown"),
+            ("null", (0, "null", ""), "unknown"),
+            ("row is not an object", [None], "unknown"),
+            ("row without a branch", [{"number": 1}], "unknown"),
+            ("branch is not text", [pr(18)], "unknown"),
+            ("blank branch", [pr(" ")], "unknown"),
+            ("damaged row before a hit", [None, hit], "unknown"),
+            ("damaged row after a hit", [hit, None], "unknown"),
+            ("mixed fork and own archive", [pr(self.ARCHIVE_BRANCH, isCrossRepository=True), hit], "skip"),
+        ]
+        # Only a real boolean says where a PR comes from; anything else is unknown.
+        no_origin = {"number": 1, "headRefName": self.ARCHIVE_BRANCH}
+        for label, damaged in (
+            ("missing", no_origin),
+            *((repr(value), pr(self.ARCHIVE_BRANCH, isCrossRepository=value))
+              for value in (None, "true", "false", "", 0, 1, [], {})),
+        ):
+            cases += [
+                (f"origin {label}", [damaged], "unknown"),
+                (f"origin {label}, before a hit", [damaged, hit], "unknown"),
+                (f"origin {label}, after a hit", [hit, damaged], "unknown"),
+                (f"origin {label}, among unrelated", [unrelated, damaged], "unknown"),
+            ]
+        cases.append(("unrelated branch without an origin", [{"number": 1, "headRefName": "task/OTHER"}], "unknown"))
+        for label, answer, expected in cases:
+            with self.subTest(label):
+                scheduled, direct, bucket, message = self._archive_decisions(answer)
+                self.assertEqual((scheduled, direct), (expected, expected))
+                if expected == "unknown":
+                    # Both name the same cause, on the single line the supervisor keeps.
+                    reason = bucket["last_error"].partition(": ")[2]
+                    self.assertTrue(reason.startswith("gh pr list "), reason)
+                    self.assertEqual(message.partition(": ")[2], reason)
+                    self.assertNotIn("\n", message)
+
+    def test_archive_run_with_a_lease_asks_again_before_writing(self) -> None:
+        import auto_commit_archive as archive
+
+        hit = json.dumps([{"number": 1, "headRefName": self.ARCHIVE_BRANCH, "isCrossRepository": False}])
+        with tempfile.TemporaryDirectory() as raw:
+            root, workspace = Path(raw) / "root", Path(raw) / "workspace"
+            root.mkdir()
+            workspace.mkdir()
+            (root / "brief.md").write_text("brief\n", encoding="utf-8")
+            pending = {"briefs": ["brief.md"], "archives": [], "index_modified": False}
+            for label, answer, expected_ok, expected_commands in (
+                ("opened since the lease", (0, hit, ""), True, ["gh"]),
+                ("unknown", (1, "", "HTTP 502"), False, ["gh"]),
+                ("unknown origin", (0, hit.replace("false", "null"), ""), False, ["gh"]),
+                ("none open", (0, "[]", ""), True, ["gh", "python3", "bash"]),
+            ):
+                commands: list[str] = []
+
+                def run(
+                    cmd: list[str],
+                    commands: list[str] = commands,
+                    answer: tuple[int, str, str] = answer,
+                    **_options: object,
+                ) -> subprocess.CompletedProcess[str]:
+                    commands.append(cmd[0])
+                    return subprocess.CompletedProcess(cmd, *(answer if cmd[0] == "gh" else (0, "", "")))
+
+                with (
+                    self.subTest(label),
+                    mock.patch.object(archive, "ROOT", root),
+                    mock.patch.object(archive, "_run", side_effect=run),
+                ):
+                    ok, message = archive.run_backfill_pr(
+                        pending, workspace_path=workspace, task_id=f"OPS-TEST-{Path(raw).name}"
+                    )
+                    self.assertEqual((ok, commands), (expected_ok, expected_commands), message)
+                    self.assertEqual((workspace / "brief.md").exists(), label == "none open")
 
     def test_config_migration_removes_only_retired_switches(self) -> None:
         with tempfile.TemporaryDirectory() as raw:

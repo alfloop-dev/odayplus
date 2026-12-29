@@ -1935,3 +1935,221 @@ def test_pure_manual_same_uuid_flows_through_parser_matcher_human_confirmation_a
     assert {f["field_path"]: f["effective"] for f in revised_body["resolution"]["fields"]} == third_fields
     assert all(f["effective"] is None for f in revised_body["source_info"]["url_fields"])
     assert graph.audit_sink.writer.verify_chain(ids["tenant"]).ok
+
+
+@pytest.mark.parametrize("matching_case", ["NEW"], indirect=True)
+@pytest.mark.parametrize("failure_mode", ["worker_exception", "job_failure", "browser_passed_without_sql"])
+def test_native_browser_worker_failure_terminates_browser_promptly(
+        matching_case, canonical_graph, case_api, monkeypatch, tmp_path, failure_mode):
+    import os
+    import subprocess
+    import sys
+    import time
+
+    from apps.worker.oday_worker.main import ODayWorker
+    from modules.listing.application.identity_delivery import (
+        IDENTITY_POLICY_ENV,
+        IDENTITY_SIGNING_KEY_ENV,
+    )
+    from shared.jobs.queue import JobStatus
+    from tests.integration.test_assisted_listing_identity import _execute
+    from tests.support.intake_score_synthetic import run_native_identity_browser
+
+    case, parsed, _, _, _, _, _ = matching_case
+    ids, database = case[1], case[2]
+    previous = _execute(canonical_graph)
+    current = canonical_graph[0].queue.get(previous["job_id"])
+    canonical_graph[0].queue.update_status(current.job_id, JobStatus.SUCCEEDED,
+        expected_version=current.version, fence_token=current.fence_token)
+    proposed = _match(matching_case)
+    _add_sql_manager(database, ids["tenant"], ids["reviewer"])
+    independent_reviewer = str(uuid4())
+    _add_sql_manager(database, ids["tenant"], independent_reviewer)
+    signing_secret = "Owned synthetic browser execution signing material only"
+    monkeypatch.setenv(IDENTITY_SIGNING_KEY_ENV, signing_secret)
+    monkeypatch.setenv(IDENTITY_POLICY_ENV, canonical_json({"policy_id": "owned-native-browser-identity", "version": 1,
+        "max_attempts": 3, "deadline_seconds": 120, "backoff_seconds": [1, 2]}))
+    failure_file = tmp_path / "native-worker-failure.json"
+    monkeypatch.setenv("ODP_NATIVE_WORKER_FAILURE_FILE", str(failure_file))
+    result_file = tmp_path / "native-result.json"
+    monkeypatch.setenv("ODP_NATIVE_VERIFICATION_RESULT_FILE", str(result_file))
+    for name in ("ODP_E2E_RUN_ID", "ODP_E2E_TESTED_SOURCE_SHA", "ODP_E2E_TESTED_TREE_SHA"):
+        monkeypatch.setenv(name, "synthetic-" + name.lower())
+    browser_program = "pass" if failure_mode == "browser_passed_without_sql" else "import time; time.sleep(120)"
+
+    original_popen = subprocess.Popen
+
+    def sleeping_browser_popen(command, *args, **kwargs):
+        if isinstance(command, list) and command and command[0] == "node" and "@playwright/test/cli.js" in " ".join(command):
+            return original_popen([sys.executable, "-c", browser_program], *args, **kwargs)
+        return original_popen(command, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", sleeping_browser_popen)
+
+    failed_job_id = str(uuid4())
+    intake_id = str(parsed["intake_id"])
+    if failure_mode == "worker_exception":
+        def raising_run_once(self):
+            raise RuntimeError("Synthetic worker boom " + os.environ["ODP_IDENTITY_TOKEN_SIGNING_KEY"])
+
+        monkeypatch.setattr(ODayWorker, "run_once", raising_run_once)
+    elif failure_mode == "job_failure":
+        with database.connect() as connection:
+            connection.execute(
+                "INSERT INTO odp_runtime.durable_jobs "
+                "(job_id, job_type, status, delivery_state, correlation_id, payload_json, created_at, error_message) "
+                "VALUES (%s, 'native-intake-assisted-entry', 'failed', 'dead_letter', %s, %s::jsonb, clock_timestamp(), %s)",
+                (failed_job_id, str(uuid4()), canonical_json({"tenant_id": ids["tenant"]}), "NATIVE_ASSISTED_FAILED"),
+            )
+            connection.execute(
+                "INSERT INTO workflow.jobs "
+                "(job_id, tenant_id, job_type, aggregate_type, aggregate_id, status, checkpoint, attempt, max_attempts, "
+                "timeout_at, payload, last_error, correlation_id) "
+                "VALUES (%s, %s, 'native-intake-assisted-entry', 'intake', %s, 'FAILED', 'AWAITING_ASSISTED_ENTRY', 1, 3, "
+                "clock_timestamp() + interval '5 minutes', '{}'::jsonb, %s::jsonb, %s)",
+                (failed_job_id, ids["tenant"], intake_id,
+                 canonical_json({"code": "NATIVE_ASSISTED_FAILED", "error_class": "NativeAssistedEntryConflict"}),
+                 str(uuid4())),
+            )
+        monkeypatch.setattr(ODayWorker, "run_once", lambda self: True)
+
+    started = time.monotonic()
+    with pytest.raises((AssertionError, FileNotFoundError)) as exc_info:
+        run_native_identity_browser(database, ids, parsed, proposed, tmp_path / "native-browser", monkeypatch,
+            worm_sink_uri=canonical_graph[0].audit_sink.delivery.sink.sink_id,
+            independent_reviewer=independent_reviewer)
+    # Neither a stopped worker nor a browser exit of 0 yields a native result.
+    assert not result_file.exists()
+    if failure_mode == "browser_passed_without_sql":
+        assert not failure_file.exists()
+        return
+    elapsed = time.monotonic() - started
+    assert elapsed < 45.0, f"Browser wait did not fail fast on {failure_mode}: {elapsed:.2f}s"
+    assert failure_file.is_file()
+    report = json.loads(failure_file.read_text(encoding="utf-8"))
+    first = report["first_failure"]
+    assert json.loads(str(exc_info.value)) == first
+    assert first["occurred_at"].endswith("Z")
+    assert signing_secret not in failure_file.read_text(encoding="utf-8")
+    assert "audit_backlog" in report
+    if failure_mode == "worker_exception":
+        assert first["kind"] == "worker_exception"
+        assert first["stage"] == "worker_run_once"
+        assert first["error_class"] == "RuntimeError"
+        assert "[REDACTED]" in first["detail"]
+    else:
+        assert first["kind"] == "job_failed"
+        assert first["stage"] == "check_terminal_jobs"
+        assert first["job_id"] == failed_job_id
+        assert first["job_type"] == "native-intake-assisted-entry"
+        assert first["job_status"] == "failed"
+        assert first["delivery_state"] == "dead_letter"
+        assert first["workflow_status"] == "FAILED"
+        assert first["error_code"] == "NATIVE_ASSISTED_FAILED"
+        assert first["error_class"] == "NativeAssistedEntryConflict"
+        assert first["intake_id"] == intake_id
+
+
+@pytest.mark.parametrize("cause", ["sink_unavailable", "backlog_blocked", "backlog_corrupt"])
+def test_canonical_audit_503_counterexamples_distinguish_causes(canonical_graph, native_api, monkeypatch, cause):
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from shared.audit.backlog import (
+        AuditBacklogBlocked,
+        AuditBacklogUnavailable,
+        CanonicalAuditBacklog,
+    )
+    from shared.audit.canonical_delivery import JOB_TYPE
+    from shared.audit.errors import CanonicalAuditUnavailable
+    from shared.auth import Principal, Role, Scope
+    from tests.integration.test_canonical_intakes_postgresql import command
+
+    graph, ids, _, database = canonical_graph
+    client, caller, _ = native_api
+    tenant, actor = ids["tenant"], ids["actor"]
+    caller["principal"] = Principal(actor, frozenset({Role.EXPANSION_USER}),
+        Scope(tenant_id=tenant, modules=frozenset({"listing"})))
+    headers = {"Idempotency-Key": "audit-503-counter-" + uuid4().hex}
+    backlog = CanonicalAuditBacklog(graph.engine)
+
+    # Clear pre-existing fixture rows through the real audit sink URI column? No:
+    # deliver them through the real audit-only worker so the tenant starts healthy.
+    from apps.worker.oday_worker.main import ODayWorker
+    from shared.jobs.queue import JobStatus
+
+    worker_bundle = SimpleNamespace(
+        engine=graph.engine, job_queue=graph.queue, audit_log=SimpleNamespace(_worm_sink=None),
+        canonical_audit_delivery=graph.audit_sink.delivery,
+    )
+    audit_worker = ODayWorker(worker_bundle, audit_only=True, worker_id="audit-503-test-worker")
+    for _ in range(100):
+        if not audit_worker.run_once():
+            break
+    with database.connect() as connection:
+        assert backlog.inspect(tenant).blocked is False
+
+    if cause == "sink_unavailable":
+        original_persist = graph.audit_sink.persist
+        assert backlog.inspect(tenant).pending == 0
+
+        def fail_sink(*args, **kwargs):
+            raise CanonicalAuditUnavailable("Synthetic canonical audit sink outage")
+
+        monkeypatch.setattr(graph.audit_sink, "persist", fail_sink)
+        response = client.post("/api/v1/canonical-intakes", headers=headers, json=command())
+        assert response.status_code == 503 and "CANONICAL_AUDIT_UNAVAILABLE" in response.text
+        monkeypatch.setattr(graph.audit_sink, "persist", original_persist)
+        health = backlog.inspect(tenant)
+        assert health.pending == 0 and health.blocked is False
+        with pytest.raises(CanonicalAuditUnavailable, match="sink outage"):
+            fail_sink()
+    else:
+        audit_id = str(uuid4())
+        with graph.transaction(tenant):
+            graph.audit_sink.persist({
+                "audit_event_id": audit_id,
+                "tenant_id": tenant,
+                "resource_type": "intake",
+                "resource_id": str(uuid4()),
+                "action": "intake.synthetic_audit_probe",
+                "result": "SUCCEEDED",
+                "actor_subject_id": actor,
+                "service_principal": None,
+                "actor_role": "EXPANSION_USER",
+                "correlation_id": str(uuid4()),
+                "causation_id": None,
+                "occurred_at": datetime.now(UTC).isoformat(),
+                "before_value": None,
+                "after_value": {"probe": True},
+                "reason": "Synthetic 503 counterexample audit row.",
+            }, {"tenant_id": tenant, "brand_id": None, "region_id": None, "assigned_area_id": None, "heat_zone_id": None})
+        delivery_key = f"canonical-audit:{tenant}:{audit_id}"
+        with database.connect() as connection:
+            if cause == "backlog_blocked":
+                connection.execute(
+                    "UPDATE odp_runtime.durable_jobs SET created_at = clock_timestamp() - interval '360 seconds' "
+                    "WHERE job_type = %s AND idempotency_key = %s",
+                    (JOB_TYPE, delivery_key),
+                )
+            else:
+                row = connection.execute(
+                    "SELECT payload_json FROM odp_runtime.durable_jobs WHERE job_type = %s AND idempotency_key = %s",
+                    (JOB_TYPE, delivery_key),
+                ).fetchone()
+                corrupted = {**row[0], "event_sha256": "0" * 64}
+                connection.execute(
+                    "UPDATE odp_runtime.durable_jobs SET payload_json = %s::jsonb "
+                    "WHERE job_type = %s AND idempotency_key = %s",
+                    (canonical_json(corrupted), JOB_TYPE, delivery_key),
+                )
+        expected_exc = AuditBacklogBlocked if cause == "backlog_blocked" else AuditBacklogUnavailable
+        with pytest.raises(expected_exc):
+            backlog.require_available(tenant)
+        response = client.post("/api/v1/canonical-intakes", headers=headers, json=command())
+        assert response.status_code == 503 and "CANONICAL_AUDIT_UNAVAILABLE" in response.text
+        with database.connect() as connection:
+            assert not connection.execute(
+                "SELECT 1 FROM odp_runtime.durable_jobs WHERE status = %s AND job_id = %s",
+                (JobStatus.RUNNING.value, audit_id),
+            ).fetchone()

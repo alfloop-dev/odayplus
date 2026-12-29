@@ -941,24 +941,133 @@ COMMENT ON VIEW model_ready.forecast_training_view IS
 
 CREATE OR REPLACE VIEW model_ready.candidate_site_view AS
 WITH authoritative_order_days AS (
-    SELECT tenant.tenant_id, day.partition_date, day.run_ids
+    SELECT day.partition_date, day.run_ids
     FROM model_ready.geographic_order_utc_days AS day
-    CROSS JOIN (
-        SELECT DISTINCT tenant_id
-        FROM core.stores
-    ) AS tenant
 ),
-transaction_source AS (
+materialized_order_days AS MATERIALIZED (
+    SELECT partition_date, run_ids
+    FROM authoritative_order_days
+),
+store_anchor AS MATERIALIZED (
+    SELECT
+        store.tenant_id,
+        store.store_id,
+        store.store_format_code AS target_format_code,
+        store.opened_on,
+        CASE
+            WHEN store.opened_on IS NOT NULL
+                THEN store.opened_on::timestamp AT TIME ZONE 'UTC'
+            ELSE NULL
+        END AS feature_cutoff_time,
+        geography.latitude::double precision AS latitude,
+        geography.longitude::double precision AS longitude,
+        geography.geocode_confidence::double precision AS geocode_confidence,
+        geography.h3_res_9 AS h3_index,
+        identity_source.source_snapshot_ids AS identity_snapshot_ids,
+        identity_source.store_only_snapshot_ids,
+        identity_source.identity_relation_count,
+        identity_source.lineage_complete AS identity_lineage_complete,
+        -- The store identity exists at the source from its as-of place
+        -- geography valid_from (the source place createdAt).
+        geography.valid_from AS identity_available_at
+    FROM core.stores AS store
+    LEFT JOIN LATERAL (
+        SELECT
+            place.source_snapshot_id,
+            place.run_id,
+            place.latitude,
+            place.longitude,
+            place.geocode_confidence,
+            place.h3_res_9,
+            place.valid_from
+        FROM data_plane.place_geography AS place
+        WHERE place.tenant_id = store.tenant_id
+          AND place.store_id = store.store_id
+          AND store.opened_on IS NOT NULL
+          AND place.valid_from <=
+                store.opened_on::timestamp AT TIME ZONE 'UTC'
+        ORDER BY place.valid_from DESC, place.observed_at DESC
+        LIMIT 1
+    ) AS geography ON TRUE
+    LEFT JOIN data_plane.ingestion_runs AS geography_run
+        ON geography_run.run_id = geography.run_id
+    LEFT JOIN LATERAL (
+        SELECT
+            array_agg(
+                DISTINCT lineage.source_snapshot_id::text
+                ORDER BY lineage.source_snapshot_id::text
+            ) AS store_only_snapshot_ids,
+            array_append(
+                array_agg(
+                    DISTINCT lineage.source_snapshot_id::text
+                    ORDER BY lineage.source_snapshot_id::text
+                ),
+                geography.source_snapshot_id::text
+            ) AS source_snapshot_ids,
+            count(DISTINCT lineage.canonical_table) + 1
+                AS identity_relation_count,
+            (
+                count(DISTINCT lineage.canonical_table) = 1
+                AND bool_and(
+                    ingestion.status = 'SUCCEEDED'
+                    AND ingestion.finished_at IS NOT NULL
+                )
+                AND geography_run.status = 'SUCCEEDED'
+                AND geography_run.finished_at IS NOT NULL
+            ) AS lineage_complete
+        FROM data_plane.canonical_lineage AS lineage
+        INNER JOIN data_plane.ingestion_runs AS ingestion
+            ON ingestion.run_id = lineage.run_id
+        WHERE lineage.tenant_id = store.tenant_id
+          AND (
+                (
+                    lineage.canonical_table = 'core.stores'
+                    AND lineage.canonical_id = store.store_id
+                )
+          )
+    ) AS identity_source ON TRUE
+),
+-- The only definition of both event windows. PostgreSQL resolves timestamptz
+-- +/- days in the session time zone, so across a DST change these instants are
+-- not UTC midnights; amounts, counts and snapshots must all use these columns.
+store_window AS MATERIALIZED (
+    SELECT
+        anchor.tenant_id,
+        anchor.store_id,
+        anchor.h3_index,
+        anchor.feature_cutoff_time,
+        -- Shift the 90-day prior window to [cutoff - 91d, cutoff - 1d) so day
+        -- cutoff - 2 closes at cutoff - 1d and its bounded EOF run can finish
+        -- strictly before feature_cutoff_time (avoiding physical deadlock with
+        -- closed_order_segments.started_at >= window_end on day cutoff - 1).
+        anchor.feature_cutoff_time - interval '91 days' AS prior_window_start,
+        anchor.feature_cutoff_time - interval '1 day' AS prior_window_end,
+        -- The label window is [feature_cutoff_time, label_window_end).
+        anchor.feature_cutoff_time + interval '90 days' AS label_window_end
+    FROM store_anchor AS anchor
+    WHERE anchor.feature_cutoff_time IS NOT NULL
+),
+tenant_window_bounds AS (
+    SELECT
+        tenant_id,
+        min(prior_window_start) AS min_event_time,
+        max(label_window_end) AS max_event_time
+    FROM store_window
+    GROUP BY tenant_id
+),
+transaction_source AS MATERIALIZED (
     SELECT
         store.tenant_id,
         txn.transaction_id,
         txn.store_id,
         txn.event_time,
+        (txn.event_time AT TIME ZONE 'UTC')::date AS event_date,
         txn.observation_time,
         txn.ingested_at,
         txn.net_amount,
         geography.h3_res_9 AS h3_index,
-        source.source_snapshot_ids,
+        geography.source_snapshot_id::text AS geo_snapshot_id,
+        source.txn_snapshot_ids,
         source.lineage_complete,
         -- Point-in-time availability is source time (when the order happened
         -- and was observed at the source, under the as-of store geography),
@@ -972,6 +1081,10 @@ transaction_source AS (
     FROM core.transactions AS txn
     INNER JOIN core.stores AS store
         ON store.store_id = txn.store_id
+    INNER JOIN tenant_window_bounds AS bounds
+        ON bounds.tenant_id = store.tenant_id
+       AND txn.event_time >= bounds.min_event_time
+       AND txn.event_time < bounds.max_event_time
     INNER JOIN data_plane.transaction_authority AS authority
         ON authority.transaction_id = txn.transaction_id
        AND authority.source_kind = 'orders'
@@ -992,13 +1105,12 @@ transaction_source AS (
         ON geography_run.run_id = geography.run_id
     LEFT JOIN LATERAL (
         SELECT
-            array_append(
-                array_agg(
-                    DISTINCT lineage.source_snapshot_id::text
-                    ORDER BY lineage.source_snapshot_id::text
-                ),
-                geography.source_snapshot_id::text
-            ) AS source_snapshot_ids,
+            array_agg(
+                DISTINCT lineage.source_snapshot_id::text
+                ORDER BY lineage.source_snapshot_id::text
+            ) FILTER (
+                WHERE lineage.canonical_table = 'core.transactions'
+            ) AS txn_snapshot_ids,
             (
                 count(DISTINCT lineage.canonical_table) = 2
                 AND bool_and(
@@ -1044,208 +1156,224 @@ transaction_source AS (
     WHERE txn.transaction_status = 'succeeded'
       AND txn.currency = 'TWD'
 ),
-transaction_snapshot_source AS (
+prior_agg AS (
+    SELECT
+        anchor.tenant_id,
+        anchor.store_id,
+        coalesce(sum(source_txn.net_amount), 0)::double precision
+            AS prior_90d_cell_net_revenue,
+        count(*)::bigint AS prior_90d_cell_transaction_count,
+        count(DISTINCT source_txn.store_id)::integer
+            AS prior_90d_cell_store_count,
+        (
+            count(*) > 0
+            AND bool_and(
+                source_txn.lineage_complete
+                AND source_txn.source_available_at <= anchor.feature_cutoff_time
+            )
+        ) AS lineage_complete,
+        max(source_txn.source_available_at) AS source_available_at
+    FROM store_window AS anchor
+    INNER JOIN transaction_source AS source_txn
+        ON source_txn.tenant_id = anchor.tenant_id
+       AND source_txn.h3_index = anchor.h3_index
+       AND source_txn.store_id <> anchor.store_id
+       AND source_txn.event_time >= anchor.prior_window_start
+       AND source_txn.event_time < anchor.prior_window_end
+    GROUP BY anchor.tenant_id, anchor.store_id
+),
+label_agg AS (
+    SELECT
+        anchor.tenant_id,
+        anchor.store_id,
+        coalesce(sum(source_txn.net_amount), 0)::double precision
+            AS realized_90d_net_revenue,
+        count(*)::bigint AS label_transaction_count,
+        (
+            count(*) = 0
+            OR bool_and(source_txn.lineage_complete)
+        ) AS lineage_complete,
+        max(source_txn.source_available_at) AS source_available_at
+    FROM store_window AS anchor
+    INNER JOIN transaction_source AS source_txn
+        ON source_txn.tenant_id = anchor.tenant_id
+       AND source_txn.store_id = anchor.store_id
+       AND source_txn.event_time >= anchor.feature_cutoff_time
+       AND source_txn.event_time < anchor.label_window_end
+    GROUP BY anchor.tenant_id, anchor.store_id
+),
+-- Deduplicate repeated snapshots before any window join. event_date only sizes
+-- the group; membership is decided by exact instants. A group spans at most one
+-- day and each window about 90, so a window can cut a group on one side only:
+-- last_event_time >= start AND first_event_time < end holds exactly when the
+-- group has an event inside [start, end).
+transaction_day_snapshots AS MATERIALIZED (
     SELECT
         source_txn.tenant_id,
-        source_txn.transaction_id,
         source_txn.store_id,
-        source_txn.event_time,
         source_txn.h3_index,
-        snapshot_id
+        snapshot_id,
+        min(source_txn.event_time) AS first_event_time,
+        max(source_txn.event_time) AS last_event_time
     FROM transaction_source AS source_txn
     CROSS JOIN LATERAL unnest(
-        coalesce(source_txn.source_snapshot_ids, ARRAY[]::text[])
+        array_append(
+            coalesce(source_txn.txn_snapshot_ids, ARRAY[]::text[]),
+            source_txn.geo_snapshot_id
+        )
+    ) AS snapshot_id
+    GROUP BY
+        source_txn.tenant_id,
+        source_txn.store_id,
+        source_txn.h3_index,
+        source_txn.event_date,
+        snapshot_id
+),
+prior_window_snapshots AS (
+    SELECT DISTINCT
+        anchor.tenant_id,
+        anchor.store_id,
+        snapshot.store_id AS peer_store_id,
+        snapshot.snapshot_id
+    FROM store_window AS anchor
+    INNER JOIN transaction_day_snapshots AS snapshot
+        ON snapshot.tenant_id = anchor.tenant_id
+       AND snapshot.h3_index = anchor.h3_index
+       AND snapshot.store_id <> anchor.store_id
+       AND snapshot.last_event_time >= anchor.prior_window_start
+       AND snapshot.first_event_time < anchor.prior_window_end
+),
+prior_snapshots AS (
+    SELECT tenant_id, store_id, snapshot_id
+    FROM prior_window_snapshots
+    UNION
+    -- Every transaction carries its geography snapshot, so each peer store with
+    -- an event in the window is present above and contributes its own lineage.
+    SELECT
+        peers.tenant_id,
+        peers.store_id,
+        snapshot_id
+    FROM (
+        SELECT DISTINCT tenant_id, store_id, peer_store_id
+        FROM prior_window_snapshots
+    ) AS peers
+    INNER JOIN store_anchor AS peer_anchor
+        ON peer_anchor.tenant_id = peers.tenant_id
+       AND peer_anchor.store_id = peers.peer_store_id
+    CROSS JOIN LATERAL unnest(
+        coalesce(peer_anchor.store_only_snapshot_ids, ARRAY[]::text[])
     ) AS snapshot_id
 ),
-store_anchor AS (
+label_snapshots AS (
+    SELECT DISTINCT
+        anchor.tenant_id,
+        anchor.store_id,
+        snapshot.snapshot_id
+    FROM store_window AS anchor
+    INNER JOIN transaction_day_snapshots AS snapshot
+        ON snapshot.tenant_id = anchor.tenant_id
+       AND snapshot.store_id = anchor.store_id
+       AND snapshot.last_event_time >= anchor.feature_cutoff_time
+       AND snapshot.first_event_time < anchor.label_window_end
+),
+store_snapshots AS (
     SELECT
-        store.tenant_id,
-        store.store_id,
-        store.store_format_code AS target_format_code,
-        store.opened_on,
-        CASE
-            WHEN store.opened_on IS NOT NULL
-                THEN store.opened_on::timestamp AT TIME ZONE 'UTC'
-            ELSE NULL
-        END AS feature_cutoff_time,
-        geography.latitude::double precision AS latitude,
-        geography.longitude::double precision AS longitude,
-        geography.geocode_confidence::double precision AS geocode_confidence,
-        geography.h3_res_9 AS h3_index,
-        identity_source.source_snapshot_ids AS identity_snapshot_ids,
-        identity_source.identity_relation_count,
-        identity_source.lineage_complete AS identity_lineage_complete,
-        -- The store identity exists at the source from its as-of place
-        -- geography valid_from (the source place createdAt).
-        geography.valid_from AS identity_available_at
-    FROM core.stores AS store
-    LEFT JOIN LATERAL (
+        tenant_id,
+        store_id,
+        array_agg(snapshot_id ORDER BY snapshot_id) AS source_snapshot_ids
+    FROM (
         SELECT
-            place.source_snapshot_id,
-            place.run_id,
-            place.latitude,
-            place.longitude,
-            place.geocode_confidence,
-            place.h3_res_9,
-            place.valid_from
-        FROM data_plane.place_geography AS place
-        WHERE place.tenant_id = store.tenant_id
-          AND place.store_id = store.store_id
-          AND store.opened_on IS NOT NULL
-          AND place.valid_from <=
-                store.opened_on::timestamp AT TIME ZONE 'UTC'
-        ORDER BY place.valid_from DESC, place.observed_at DESC
-        LIMIT 1
-    ) AS geography ON TRUE
-    LEFT JOIN data_plane.ingestion_runs AS geography_run
-        ON geography_run.run_id = geography.run_id
-    LEFT JOIN LATERAL (
-        SELECT
-            array_append(
-                array_agg(
-                    DISTINCT lineage.source_snapshot_id::text
-                    ORDER BY lineage.source_snapshot_id::text
-                ),
-                geography.source_snapshot_id::text
-            ) AS source_snapshot_ids,
-            count(DISTINCT lineage.canonical_table) + 1
-                AS identity_relation_count,
-            (
-                count(DISTINCT lineage.canonical_table) = 1
-                AND bool_and(
-                    ingestion.status = 'SUCCEEDED'
-                    AND ingestion.finished_at IS NOT NULL
-                )
-                AND geography_run.status = 'SUCCEEDED'
-                AND geography_run.finished_at IS NOT NULL
-            ) AS lineage_complete
-        FROM data_plane.canonical_lineage AS lineage
-        INNER JOIN data_plane.ingestion_runs AS ingestion
-            ON ingestion.run_id = lineage.run_id
-        WHERE lineage.tenant_id = store.tenant_id
-          AND (
-                (
-                    lineage.canonical_table = 'core.stores'
-                    AND lineage.canonical_id = store.store_id
-                )
-          )
-    ) AS identity_source ON TRUE
+            anchor.tenant_id,
+            anchor.store_id,
+            snapshot_id
+        FROM store_anchor AS anchor
+        CROSS JOIN LATERAL unnest(
+            coalesce(anchor.identity_snapshot_ids, ARRAY[]::text[])
+        ) AS snapshot_id
+        UNION
+        SELECT tenant_id, store_id, snapshot_id FROM prior_snapshots
+        UNION
+        SELECT tenant_id, store_id, snapshot_id FROM label_snapshots
+    ) AS all_snapshots
+    GROUP BY tenant_id, store_id
+),
+opening_day_coverage AS (
+    SELECT
+        anchor.opened_on,
+        count(DISTINCT day.partition_date) FILTER (
+            WHERE day.partition_date >= anchor.opened_on - 91
+              AND day.partition_date < anchor.opened_on - 1
+        )::integer AS prior_covered_days,
+        array_agg(DISTINCT run_id ORDER BY run_id) FILTER (
+            WHERE day.partition_date >= anchor.opened_on - 91
+              AND day.partition_date < anchor.opened_on - 1
+        ) AS prior_run_ids,
+        -- A UTC order day is available at the source once it closes.
+        max((day.partition_date + 1)::timestamp AT TIME ZONE 'UTC') FILTER (
+            WHERE day.partition_date >= anchor.opened_on - 91
+              AND day.partition_date < anchor.opened_on - 1
+        ) AS prior_run_available_at,
+        count(DISTINCT day.partition_date) FILTER (
+            WHERE day.partition_date >= anchor.opened_on
+              AND day.partition_date < anchor.opened_on + 90
+        )::integer AS label_covered_days,
+        array_agg(DISTINCT run_id ORDER BY run_id) FILTER (
+            WHERE day.partition_date >= anchor.opened_on
+              AND day.partition_date < anchor.opened_on + 90
+        ) AS label_run_ids,
+        max((day.partition_date + 1)::timestamp AT TIME ZONE 'UTC') FILTER (
+            WHERE day.partition_date >= anchor.opened_on
+              AND day.partition_date < anchor.opened_on + 90
+        ) AS label_run_available_at
+    FROM (
+        SELECT DISTINCT opened_on
+        FROM store_anchor
+        WHERE opened_on IS NOT NULL
+    ) AS anchor
+    INNER JOIN materialized_order_days AS day
+        ON day.partition_date >= anchor.opened_on - 91
+       AND day.partition_date < anchor.opened_on + 90
+    LEFT JOIN LATERAL unnest(day.run_ids) AS run_id ON TRUE
+    GROUP BY anchor.opened_on
 ),
 evaluated AS (
     SELECT
         anchor.*,
-        prior.prior_90d_cell_net_revenue,
-        prior.prior_90d_cell_transaction_count,
-        prior.prior_90d_cell_store_count,
-        prior_snapshots.source_snapshot_ids AS prior_snapshot_ids,
-        prior.lineage_complete AS prior_lineage_complete,
+        coalesce(prior.prior_90d_cell_net_revenue, 0)::double precision
+            AS prior_90d_cell_net_revenue,
+        coalesce(prior.prior_90d_cell_transaction_count, 0)::bigint
+            AS prior_90d_cell_transaction_count,
+        coalesce(prior.prior_90d_cell_store_count, 0)::integer
+            AS prior_90d_cell_store_count,
+        CASE
+            WHEN prior.store_id IS NULL THEN FALSE
+            ELSE prior.lineage_complete
+        END AS prior_lineage_complete,
         prior.source_available_at AS prior_available_at,
-        label.realized_90d_net_revenue,
-        label.label_transaction_count,
-        label_snapshots.source_snapshot_ids AS label_snapshot_ids,
-        label.lineage_complete AS label_lineage_complete,
+        coalesce(label.realized_90d_net_revenue, 0)::double precision
+            AS realized_90d_net_revenue,
+        coalesce(label.label_transaction_count, 0)::bigint
+            AS label_transaction_count,
+        CASE
+            WHEN label.store_id IS NULL THEN TRUE
+            ELSE label.lineage_complete
+        END AS label_lineage_complete,
         label.source_available_at AS label_available_at,
-        prior_coverage.covered_days AS prior_covered_days,
-        prior_coverage.run_ids AS prior_run_ids,
-        prior_coverage.source_available_at AS prior_run_available_at,
-        label_coverage.covered_days AS label_covered_days,
-        label_coverage.run_ids AS label_run_ids,
-        label_coverage.source_available_at AS label_run_available_at
+        coalesce(coverage.prior_covered_days, 0)::integer AS prior_covered_days,
+        coverage.prior_run_ids AS prior_run_ids,
+        coverage.prior_run_available_at AS prior_run_available_at,
+        coalesce(coverage.label_covered_days, 0)::integer AS label_covered_days,
+        coverage.label_run_ids AS label_run_ids,
+        coverage.label_run_available_at AS label_run_available_at
     FROM store_anchor AS anchor
-    LEFT JOIN LATERAL (
-        SELECT
-            coalesce(sum(source_txn.net_amount), 0)::double precision
-                AS prior_90d_cell_net_revenue,
-            count(*)::bigint AS prior_90d_cell_transaction_count,
-            count(DISTINCT source_txn.store_id)::integer
-                AS prior_90d_cell_store_count,
-            (
-                count(*) > 0
-                AND bool_and(
-                    source_txn.lineage_complete
-                    AND source_txn.source_available_at <= anchor.feature_cutoff_time
-                )
-            ) AS lineage_complete,
-            max(source_txn.source_available_at) AS source_available_at
-        FROM transaction_source AS source_txn
-        -- Shift the 90-day prior window to [cutoff - 91d, cutoff - 1d) so day
-        -- cutoff - 2 closes at cutoff - 1d and its bounded EOF run can finish
-        -- strictly before feature_cutoff_time (avoiding physical deadlock with
-        -- closed_order_segments.started_at >= window_end on day cutoff - 1).
-        WHERE source_txn.tenant_id = anchor.tenant_id
-          AND source_txn.h3_index = anchor.h3_index
-          AND source_txn.store_id <> anchor.store_id
-          AND source_txn.event_time >=
-                anchor.feature_cutoff_time - interval '91 days'
-          AND source_txn.event_time <
-                anchor.feature_cutoff_time - interval '1 day'
-    ) AS prior ON TRUE
-    LEFT JOIN LATERAL (
-        SELECT
-            array_agg(DISTINCT snapshot_id ORDER BY snapshot_id)
-                AS source_snapshot_ids
-        FROM transaction_snapshot_source AS snapshot
-        WHERE snapshot.tenant_id = anchor.tenant_id
-          AND snapshot.h3_index = anchor.h3_index
-          AND snapshot.store_id <> anchor.store_id
-          AND snapshot.event_time >=
-                anchor.feature_cutoff_time - interval '91 days'
-          AND snapshot.event_time <
-                anchor.feature_cutoff_time - interval '1 day'
-    ) AS prior_snapshots ON TRUE
-    LEFT JOIN LATERAL (
-        SELECT
-            coalesce(sum(source_txn.net_amount), 0)::double precision
-                AS realized_90d_net_revenue,
-            count(*)::bigint AS label_transaction_count,
-            (
-                count(*) = 0
-                OR bool_and(source_txn.lineage_complete)
-            ) AS lineage_complete,
-            max(source_txn.source_available_at) AS source_available_at
-        FROM transaction_source AS source_txn
-        WHERE source_txn.tenant_id = anchor.tenant_id
-          AND source_txn.store_id = anchor.store_id
-          AND source_txn.event_time >= anchor.feature_cutoff_time
-          AND source_txn.event_time <
-                anchor.feature_cutoff_time + interval '90 days'
-    ) AS label ON TRUE
-    LEFT JOIN LATERAL (
-        SELECT
-            array_agg(DISTINCT snapshot_id ORDER BY snapshot_id)
-                AS source_snapshot_ids
-        FROM transaction_snapshot_source AS snapshot
-        WHERE snapshot.tenant_id = anchor.tenant_id
-          AND snapshot.store_id = anchor.store_id
-          AND snapshot.event_time >= anchor.feature_cutoff_time
-          AND snapshot.event_time <
-                anchor.feature_cutoff_time + interval '90 days'
-    ) AS label_snapshots ON TRUE
-    LEFT JOIN LATERAL (
-        SELECT
-            count(DISTINCT day.partition_date)::integer AS covered_days,
-            array_agg(DISTINCT run_id ORDER BY run_id) AS run_ids,
-            -- A UTC order day is available at the source once it closes.
-            max((day.partition_date + 1)::timestamp AT TIME ZONE 'UTC')
-                AS source_available_at
-        FROM authoritative_order_days AS day
-        LEFT JOIN LATERAL unnest(day.run_ids) AS run_id ON TRUE
-        WHERE day.tenant_id = anchor.tenant_id
-          AND day.partition_date >= anchor.opened_on - 91
-          AND day.partition_date < anchor.opened_on - 1
-    ) AS prior_coverage ON TRUE
-    LEFT JOIN LATERAL (
-        SELECT
-            count(DISTINCT day.partition_date)::integer AS covered_days,
-            array_agg(DISTINCT run_id ORDER BY run_id) AS run_ids,
-            max((day.partition_date + 1)::timestamp AT TIME ZONE 'UTC')
-                AS source_available_at
-        FROM authoritative_order_days AS day
-        LEFT JOIN LATERAL unnest(day.run_ids) AS run_id ON TRUE
-        WHERE day.tenant_id = anchor.tenant_id
-          AND day.partition_date >= anchor.opened_on
-          AND day.partition_date < anchor.opened_on + 90
-    ) AS label_coverage ON TRUE
+    LEFT JOIN prior_agg AS prior
+        ON prior.tenant_id = anchor.tenant_id
+       AND prior.store_id = anchor.store_id
+    LEFT JOIN label_agg AS label
+        ON label.tenant_id = anchor.tenant_id
+       AND label.store_id = anchor.store_id
+    LEFT JOIN opening_day_coverage AS coverage
+        ON coverage.opened_on = anchor.opened_on
 ),
 materialized AS (
     SELECT
@@ -1265,23 +1393,9 @@ materialized AS (
         END AS label_maturity_time,
         provenance.source_snapshot_ids
     FROM evaluated
-    LEFT JOIN LATERAL (
-        SELECT array_agg(DISTINCT snapshot_id ORDER BY snapshot_id)
-            AS source_snapshot_ids
-        FROM (
-            SELECT unnest(
-                coalesce(evaluated.identity_snapshot_ids, ARRAY[]::text[])
-            ) AS snapshot_id
-            UNION ALL
-            SELECT unnest(
-                coalesce(evaluated.prior_snapshot_ids, ARRAY[]::text[])
-            ) AS snapshot_id
-            UNION ALL
-            SELECT unnest(
-                coalesce(evaluated.label_snapshot_ids, ARRAY[]::text[])
-            ) AS snapshot_id
-        ) AS snapshots
-    ) AS provenance ON TRUE
+    LEFT JOIN store_snapshots AS provenance
+        ON provenance.tenant_id = evaluated.tenant_id
+       AND provenance.store_id = evaluated.store_id
 )
 SELECT
     'candidate_site_view'::text AS view_name,
