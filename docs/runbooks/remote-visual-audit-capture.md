@@ -44,9 +44,9 @@ uv run python delivery_toolchain/e2e/check_chromium_prerequisites.py
 export ODP_VISUAL_AUDIT_USERNAME="<帳號>"
 export ODP_VISUAL_AUDIT_PASSWORD="<密碼>"
 
-# 1. 擷取原始稽核 JSON 與全寬度截圖
+# 1. 擷取原始稽核 JSON 與全寬度截圖（Staging 一律使用受治理公開 Web 入口）
 node delivery_toolchain/e2e/capture_visual_audit.mjs \
-  --base-url "https://<目標網址>" \
+  --base-url "https://console-staging.oday-plus.com.tw" \
   --expected-sha "<40碼小寫commit-sha>" \
   --output-dir "<輸出目錄>" \
   --environment "staging"
@@ -96,9 +96,13 @@ uv run python delivery_toolchain/e2e/build_visual_approval_receipt.py \
 
 ## 正式入口、候選版本、環境獨占與未驗證部署之證據界線
 
-- **正式公開入口**：Staging 正式視覺收證與 `live_e2e_gate` 一律使用受治理的公開網域 `https://console-staging.oday-plus.com.tw`（`STAGING_WEB_PUBLIC_ORIGIN`），**不得**以直接 Cloud Run 服務網址（`https://stg-*.a.run.app`）代替或作為 fallback。直接服務回 `307` 不代表公開網域的登入導向與落地頁面正常，也不得將直接服務網址傳給正式視覺收證。
+- **正式公開 Web 入口與 API 入口界線**：Staging 正式視覺收證（`capture_visual_audit.mjs --base-url`）與 `live_e2e_gate` 的 Web 登入／密碼流程（`web_url`）一律使用受治理的公開 Web 網域 `https://console-staging.oday-plus.com.tw`（`STAGING_WEB_PUBLIC_ORIGIN`）；`live_e2e_gate` 的正式 API 請求（`api_url`）仍使用私有 Cloud Run API 端點 `staging_api_uri`（攜帶 `X-Serverless-Authorization`）。**不得**以直接 Cloud Run Web 服務網址（`staging_web_uri`，`https://stg-*.a.run.app`）代替公開 Web 入口或作為 fallback，也不得混用 Web 與 API 入口。直接服務回 `307` 不代表公開網域的登入導向與落地頁面正常，也不得將直接服務網址傳給正式視覺收證。
 - **候選版本與同版對照**：執行擷取時 `--expected-sha` 須等於當次核准候選的 40 碼 SHA，收證結果須同時滿足 `release_identity.status == 200`、`api_release_sha == web_release_sha == expected_release_sha` 及 `production_fixture_count == 0`。`DEV-FIX-EE3D05FD80DCDF99` 同版查證基準：`origin/dev`（`df3b4c1f793daf566d8ef57a86f08b9eced39587`）對照 R6 發布分支 `a2406047910ea94f8b9ba32d33dcbdf895c7b9b2`（候選 `d00527660d7ad229597396ea8b34fb2b12fb578a`），`product_ops/deployment/staging_lifecycle.py`、`delivery_toolchain/e2e/check_live_e2e_gate.py`、`delivery_toolchain/e2e/capture_visual_audit.mjs`、`delivery_toolchain/e2e/build_visual_approval_receipt.py` 與本手冊皆無程式碼差異。
-- **環境獨占與安全執行前提**：遠端收證（含保留期內的準備性觀測）前必須確認目標環境沒有其他收證、部署、流量切換或資料異動，由單一收證者獨占執行；僅使用既有受控非管理員（非 `platform_admin`）帳號並透過 `ODP_VISUAL_AUDIT_USERNAME`、`ODP_VISUAL_AUDIT_PASSWORD` 安全注入，禁止取出憑證、禁止寫入真實資料、禁止提交含個資或憑證之截圖。無法同時核對身分、環境獨占或服務版本時，只交付離線同版回歸與缺件清單。
+- **環境獨占、可讀資料範圍與安全執行前提**：遠端收證（含保留期內的準備性觀測）前必須同時確認：
+  1. **環境獨占**：目標環境沒有其他收證、部署、流量切換或資料異動，由單一收證者獨占執行；
+  2. **可讀範圍全為虛構資料**：僅使用既有受控非管理員（非 `platform_admin`）帳號並透過 `ODP_VISUAL_AUDIT_USERNAME`、`ODP_VISUAL_AUDIT_PASSWORD` 安全注入，且須事前確認該帳號的**全部可讀範圍僅含虛構／合成測試資料**。因 `capture_visual_audit.mjs` 會查詢唯讀 intake 清單端點（探索可讀案件）並寫出整頁 PNG 截圖，僅「禁止寫入真實資料」與「禁止提交含個資截圖」**不足以**滿足資料限制；
+  3. **禁止事項**：禁止取出憑證、禁止寫入真實資料、禁止提交含個資或憑證之截圖。
+  無法同時核對身分、環境獨占、虛構可讀資料範圍或服務版本時，**立即停止遠端收證**，只交付離線同版回歸與缺件清單。
 - **未驗證部署之證據界線**：任一驗證階段失敗（例如 R6 run `52387924212` 於 `api_web_authenticated_smoke` 與 `web_custom_domain` 預檢通過後，在 `live_e2e_gate` 的 `auth:web_operator_requires_login` 收到 `/operator` `502`），整筆部署狀態維持 `verification_failed`，release 不得記為 `staging-verified`；後續人工重測回 `307` 或直接服務回 `307` 皆**不能**改寫失敗判決，亦不得為此新增重試、替代入口或放寬發布條件。保留期內於未驗證環境所作之截圖與差異比對僅屬準備性觀測草稿，**不得**代替原卡 `ODP-P10-REMOTE-VISUAL-APPROVAL-001` 正式重拍、**不得**更新 tier、**不得**充當 `F11`、`VDC-005` 或 staging admission 通過證據、**不得**重用已消耗租約或代行部署。
 
 ## 測試與 CI 實跑責任
