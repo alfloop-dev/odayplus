@@ -12,15 +12,27 @@ Verifies:
 
 from __future__ import annotations
 
+import json
 import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
 import yaml
 
 from delivery_toolchain.e2e.check_chromium_prerequisites import (
     check_chromium_prerequisites,
     main,
+)
+from tests.support.intake_score_synthetic import (
+    _wait_for_browser_or_worker_failure,
+    write_native_verification_result,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -184,3 +196,312 @@ def test_main_fails_when_prerequisites_missing() -> None:
             assert main() == 1
 
 
+def test_wait_for_browser_terminates_on_worker_failure() -> None:
+    browser = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        start_new_session=True,
+    )
+    worker_failed = threading.Event()
+    worker_thread = threading.Thread(target=lambda: (time.sleep(0.15), worker_failed.set()), daemon=True)
+    worker_thread.start()
+    try:
+        started = time.monotonic()
+        reason = _wait_for_browser_or_worker_failure(browser, worker_thread, worker_failed, timeout=30, poll_interval=0.05)
+        elapsed = time.monotonic() - started
+        assert reason == "worker_failed"
+        assert browser.poll() is not None
+        assert elapsed < 5.0
+    finally:
+        if browser.poll() is None:
+            browser.kill()
+            browser.wait(timeout=5)
+        worker_thread.join(timeout=5)
+
+
+def test_wait_for_browser_detects_unexpected_worker_exit() -> None:
+    browser = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        start_new_session=True,
+    )
+    worker_failed = threading.Event()
+    recorded: list[tuple[str, str, str]] = []
+    worker_thread = threading.Thread(target=lambda: None, daemon=True)
+    worker_thread.start()
+    worker_thread.join(timeout=5)
+    try:
+        reason = _wait_for_browser_or_worker_failure(
+            browser,
+            worker_thread,
+            worker_failed,
+            timeout=30,
+            on_unexpected_exit=lambda kind, stage, detail: recorded.append((kind, stage, detail)),
+            poll_interval=0.05,
+        )
+        assert reason == "worker_exited_unexpectedly"
+        assert browser.poll() is not None
+        assert len(recorded) == 1
+        assert recorded[0][0] == "worker_exited_unexpectedly"
+        assert recorded[0][1] == "worker_thread"
+    finally:
+        if browser.poll() is None:
+            browser.kill()
+            browser.wait(timeout=5)
+
+
+def test_wait_for_browser_detects_server_exit() -> None:
+    browser = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        start_new_session=True,
+    )
+    dead_server = subprocess.Popen([sys.executable, "-c", "raise SystemExit(7)"])
+    dead_server.wait(timeout=5)
+    worker_failed = threading.Event()
+    stop = threading.Event()
+    worker_thread = threading.Thread(target=stop.wait, daemon=True)
+    worker_thread.start()
+    recorded: list[tuple[str, str, str]] = []
+    try:
+        reason = _wait_for_browser_or_worker_failure(
+            browser,
+            worker_thread,
+            worker_failed,
+            timeout=30,
+            servers=(("api", dead_server),),
+            on_unexpected_exit=lambda kind, stage, detail: recorded.append((kind, stage, detail)),
+            poll_interval=0.05,
+        )
+        assert reason == "server_exited_unexpectedly"
+        assert browser.poll() is not None
+        assert len(recorded) == 1
+        assert recorded[0][0] == "server_exited_unexpectedly"
+        assert recorded[0][1] == "server:api"
+        assert "7" in recorded[0][2]
+    finally:
+        stop.set()
+        worker_thread.join(timeout=5)
+        if browser.poll() is None:
+            browser.kill()
+            browser.wait(timeout=5)
+
+
+def test_wait_for_browser_returns_on_normal_exit_and_enforces_timeout() -> None:
+    ok_browser = subprocess.Popen([sys.executable, "-c", "pass"])
+    worker_failed = threading.Event()
+    stop = threading.Event()
+    worker_thread = threading.Thread(target=stop.wait, daemon=True)
+    worker_thread.start()
+    hanging = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        start_new_session=True,
+    )
+    try:
+        assert _wait_for_browser_or_worker_failure(ok_browser, worker_thread, worker_failed, timeout=30, poll_interval=0.05) == "browser_exited"
+        assert ok_browser.returncode == 0
+        with pytest.raises(subprocess.TimeoutExpired):
+            _wait_for_browser_or_worker_failure(hanging, worker_thread, worker_failed, timeout=0.2, poll_interval=0.05)
+        assert hanging.poll() is not None
+    finally:
+        stop.set()
+        worker_thread.join(timeout=5)
+        if hanging.poll() is None:
+            hanging.kill()
+            hanging.wait(timeout=5)
+
+
+def test_runner_preserves_full_packet_flags_and_wires_diagnostics() -> None:
+    runner_content = RUNNER_SCRIPT.read_text(encoding="utf-8")
+    for flag in ("--workers=1", "--retries=0", "--trace=retain-on-failure", "--project=chromium", "--reporter=json"):
+        assert flag in runner_content, f"Missing required Playwright flag: {flag}"
+    assert "ODP_NATIVE_WORKER_FAILURE_FILE" in runner_content
+    assert 'rm -f "$NATIVE_WORKER_FAILURE_FILE"' in runner_content
+    assert "score-postgres-tail.log" in runner_content
+    spec_lines = [line.strip() for line in runner_content.splitlines() if line.strip().startswith("tests/e2e/") and line.strip().endswith(".spec.ts")]
+    assert len(spec_lines) == 18, f"Expected 18 canonical specs, found {len(spec_lines)}"
+
+
+def test_intake_score_pg_helper_observes_requestfailed_without_retrying() -> None:
+    helper = (REPO_ROOT / "tests" / "e2e" / "_intakeScorePg.ts").read_text(encoding="utf-8")
+    assert "export function observeGet(" in helper
+    assert 'page.on("requestfailed", onRequestFailed)' in helper
+    assert 'page.on("response", onResponse)' in helper
+    assert "issuedAfterReload.has(request)" in helper
+    assert "openPgScenario.inbox" in helper
+    assert "openPgScenario.intake" in helper
+    assert "openNativeIntakeList" in helper
+    assert "submitNativeURL.detail" in helper
+    assert "await observed.response.json()" in helper
+    assert "toContain(scenario.intake_id)" in helper
+    assert "page.waitForResponse" in helper  # still used for POST waits
+    assert "waitForResponse((candidate) => candidate.request().method() === \"GET\"" not in helper
+    assert "waitForResponse((response) => response.request().method() === \"GET\"" not in helper
+
+
+_RECONCILED = {
+    "web_mode": "production", "browser_returncode": 0, "worker_errors": [],
+    "confirmed_intake_id": "intake-1", "resolved_listing_id": "listing-1",
+    "new_url_manual_admissions": [{"job_id": "job-url", "intake_id": "intake-1", "delivery_generation": 1}],
+    "pure_manual_admissions": [{"job_id": "job-manual", "intake_id": "intake-2"}],
+    "new_url_parser_admissions": [{"job_id": "job-parser", "intake_id": "intake-1", "parser_run_id": "run-1"}],
+    "new_url_matches": [{"match_case_id": "case-1", "intake_id": "intake-1", "outcome": "NEW", "reason": "private text"}],
+    "initial_assignment": {"actor_id": "private-actor"}, "private_artifacts": "/private/path",
+}
+_RUN_ENVIRONMENT = {
+    "ODP_E2E_RUN_ID": "@run", "ODP_E2E_TESTED_SOURCE_SHA": "@source", "ODP_E2E_TESTED_TREE_SHA": "@tree"}
+
+
+def _write_result(path: Path, **changes: object) -> dict:
+    write_native_verification_result(
+        {**_RECONCILED, **changes}, profile="URL_MANUAL", destination=path, environ=_RUN_ENVIRONMENT)
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def test_native_result_carries_only_allow_listed_reconciled_fields(tmp_path: Path) -> None:
+    result = _write_result(tmp_path / "result.json")
+    assert result == {
+        "run_id": "@run", "source": {"commit_sha": "@source", "tree_sha": "@tree"},
+        "profile": "URL_MANUAL", "web_mode": "production", "browser_returncode": 0, "worker_errors": [],
+        "confirmed_intake_id": "intake-1", "resolved_listing_id": "listing-1",
+        "new_url_manual_admissions": [{"job_id": "job-url", "intake_id": "intake-1"}],
+        "pure_manual_admissions": [{"job_id": "job-manual", "intake_id": "intake-2"}],
+        "new_url_parser_admissions": [{"job_id": "job-parser", "intake_id": "intake-1", "parser_run_id": "run-1"}],
+        "new_url_matches": [{"match_case_id": "case-1", "intake_id": "intake-1", "outcome": "NEW"}],
+    }
+
+
+@pytest.mark.parametrize("changes", [
+    {"pure_manual_admissions": []}, {"new_url_matches": [{"reason": "no identifier"}]},
+    {"confirmed_intake_id": None}, {"worker_errors": ["RuntimeError"]},
+])
+def test_native_result_is_not_written_when_reconciliation_is_incomplete(tmp_path: Path, changes: dict) -> None:
+    with pytest.raises(AssertionError):
+        _write_result(tmp_path / "result.json", **changes)
+    assert list(tmp_path.iterdir()) == []
+
+
+# Runs the original runner; only docker, the browser phase and the scripts owned
+# by other steps are replaced. The recorder stand-in keeps what it was handed.
+_NATIVE_STAND_IN = """
+import json, os, sys
+from pathlib import Path
+plan = json.loads(Path(os.environ["PLAN_FILE"]).read_text())
+if plan["playwright"] is not None:
+    Path(os.environ["ODP_E2E_PLAYWRIGHT_EXIT_FILE"]).write_text(f"{plan['playwright']}\\n")
+if plan["worker_failure"]:
+    Path(os.environ["ODP_NATIVE_WORKER_FAILURE_FILE"]).write_text(json.dumps(plan["worker_failure"]))
+if plan["result"] is not None:
+    text = json.dumps(plan["result"])
+    for mark, name in (("@run", "ODP_E2E_RUN_ID"), ("@source", "ODP_E2E_TESTED_SOURCE_SHA"), ("@tree", "ODP_E2E_TESTED_TREE_SHA")):
+        text = text.replace(mark, os.environ[name])
+    Path(os.environ["ODP_NATIVE_VERIFICATION_RESULT_FILE"]).write_text(text)
+sys.exit(plan["native"])
+"""
+_RECORDER_STAND_IN = """
+import os
+from pathlib import Path
+Path(os.environ["RECORDER_SAW"]).write_text(Path(os.environ["ODP_E2E_NATIVE_VERIFICATION_FILE"]).read_text())
+"""
+
+
+@pytest.fixture
+def run_original_runner(tmp_path: Path):
+    checkout = tmp_path / "checkout"
+    scripts = checkout / "delivery_toolchain" / "e2e"
+    scripts.mkdir(parents=True)
+    shutil.copy2(RUNNER_SCRIPT, scripts / "run_product_e2e.sh")
+    for name in ("seed_product_e2e_data", "check_chromium_prerequisites", "run_python_e2e_tests", "generate_product_e2e_receipt"):
+        (scripts / f"{name}.py").write_text("")
+    (scripts / "record_playwright_results.py").write_text(_RECORDER_STAND_IN)
+    (tmp_path / "native.py").write_text(_NATIVE_STAND_IN)
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "core.hooksPath=/dev/null"]
+    for arguments in (["init", "-q"], ["add", "."], ["commit", "-q", "-m", "tested source"]):
+        subprocess.run([*git, *arguments], cwd=checkout, check=True, capture_output=True)
+
+    class Ready(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Ready)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    diagnostics = tmp_path / "diagnostics"
+    diagnostics.mkdir()
+    # A previous green run's record and a previous failure are already present.
+    stale = {**_write_result(tmp_path / "stale.json"), "native_exit_code": 0}
+    (diagnostics / "native-verification.json").write_text(json.dumps(stale))
+    (diagnostics / "native-worker-failure.json").write_text('{"first_failure": {"kind": "stale"}}')
+
+    def run(*, native=0, playwright=0, result=None, worker_failure=None, docker=0):
+        (tmp_path / "plan.json").write_text(json.dumps(
+            {"native": native, "playwright": playwright, "result": result, "worker_failure": worker_failure}))
+        saw = tmp_path / "recorder-saw.json"
+        completed = subprocess.run(["bash", str(scripts / "run_product_e2e.sh")], cwd=checkout, capture_output=True, text=True,
+            timeout=60, env={
+                "PATH": os.environ["PATH"], "HOME": str(tmp_path), "TMPDIR": str(tmp_path),
+                "BASH_FUNC_docker%%": '() { [[ " $* " != *" up "* ]] || return "$DOCKER_UP"; }',
+                "BASH_FUNC_npx%%": "() { echo 'Version 1.61.1'; }",
+                "BASH_FUNC_uv%%": '() { if [[ "$4" == -m ]]; then python3 "$NATIVE_STAND_IN"; else python3 "${@:4}"; fi; }',
+                "DOCKER_UP": str(docker), "NATIVE_STAND_IN": str(tmp_path / "native.py"),
+                "PLAN_FILE": str(tmp_path / "plan.json"), "RECORDER_SAW": str(saw),
+                "INTAKE_TEST_DATABASE_URL": "postgresql://unused.invalid/none",
+                "ODP_E2E_DIAGNOSTICS_DIR": str(diagnostics),
+                **{name: str(server.server_port) for name in ("ODP_E2E_WEB_PORT", "ODP_E2E_API_PORT",
+                    "ODP_SCORE_BROWSER_API_PORT", "ODP_SCORE_BROWSER_WEB_PORT")},
+            })
+        head = {key: subprocess.check_output(["git", "rev-parse", revision], cwd=checkout, text=True).strip()
+            for key, revision in (("commit_sha", "HEAD"), ("tree_sha", "HEAD^{tree}"))}
+        return completed, diagnostics / "native-verification.json", saw, head
+
+    yield run
+    server.shutdown()
+    server.server_close()
+
+
+def test_runner_hands_same_run_native_result_to_the_recorder(run_original_runner, tmp_path: Path) -> None:
+    result = _write_result(tmp_path / "result.json")
+    completed, handoff, saw, head = run_original_runner(result=result)
+    assert completed.returncode == 0, completed.stderr
+    record = json.loads(handoff.read_text())
+    assert json.loads(saw.read_text()) == record
+    assert record["source"] == head and record["run_id"] != "@run"
+    assert record["native_exit_code"] == 0 and "failure" not in record
+    assert {key: record[key] for key in result if key not in {"run_id", "source"}} == {
+        key: result[key] for key in result if key not in {"run_id", "source"}}
+
+
+@pytest.mark.parametrize(("case", "plan", "changes", "expected"), [
+    ("browser passed, SQL failed", {"native": 1}, None, "exited 1"),
+    ("result written, then native failed", {"native": 1}, {}, "exited 1"),
+    ("worker stopped", {"native": 1, "playwright": 143, "worker_failure": {"first_failure": {
+        "kind": "worker_exception", "stage": "worker_run_once", "error_class": "RuntimeError", "detail": "private text"}}},
+        None, "exited 1"),
+    ("no result", {}, None, "no readable result"),
+    ("missing field", {}, {"new_url_matches": None}, "missing or unexpected fields"),
+    ("empty evidence", {}, {"pure_manual_admissions": []}, "incomplete"),
+    ("other source", {}, {"source": {"commit_sha": "0" * 40, "tree_sha": "@tree"}}, "another run or source"),
+    ("other run", {}, {"run_id": "earlier-run"}, "another run or source"),
+    ("exits disagree", {"playwright": 1}, {}, "exits disagree"),
+])
+def test_runner_never_infers_native_success(run_original_runner, tmp_path: Path, case, plan, changes, expected) -> None:
+    result = None
+    if changes is not None:
+        result = {**_write_result(tmp_path / "result.json"), **changes}
+        result = {key: value for key, value in result.items() if value is not None}
+    completed, handoff, saw, head = run_original_runner(result=result, **plan)
+    assert completed.returncode != 0, case
+    record = json.loads(handoff.read_text())
+    assert json.loads(saw.read_text()) == record
+    assert expected in record["failure"] and expected in completed.stderr
+    assert record["source"] == head and record["native_exit_code"] == plan.get("native", 0)
+    assert set(record) == {"run_id", "source", "native_exit_code", "browser_returncode", "worker_errors", "failure"}
+    assert record["worker_errors"] == ([{"kind": "worker_exception", "stage": "worker_run_once",
+        "error_class": "RuntimeError"}] if "worker_failure" in plan else [])
+
+
+def test_runner_startup_failure_leaves_no_earlier_native_outcome(run_original_runner) -> None:
+    completed, handoff, saw, _ = run_original_runner(docker=7)
+    assert completed.returncode == 7
+    assert not saw.exists() and not handoff.exists()
+    assert not (handoff.parent / "native-worker-failure.json").exists()
