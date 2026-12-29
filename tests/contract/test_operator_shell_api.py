@@ -581,6 +581,22 @@ def test_franchisee_cannot_acknowledge_an_operator_only_notification(
     assert response.status_code == status.HTTP_404_NOT_FOUND
 
 
+def test_franchisee_report_text_stays_out_of_the_tenant_wide_audit_view(client: TestClient) -> None:
+    """Every store in a tenant can list its audit events, so they carry a digest."""
+    client.post(
+        "/api/v1/operator/shell/franchisee/reports",
+        headers=_write(FRANCHISEE_HEADERS, "fr-audit-view"),
+        json={"category": "supply", "message": "缺貨"},
+    )
+    other = {**FRANCHISEE_HEADERS, "x-subject-id": "franchisee-002", "x-store-ids": "STORE-002"}
+    events = client.get(
+        "/api/v1/audit/events?correlation_id=corr-fr-audit-view", headers=other
+    ).json()["events"]
+    [event] = [e for e in events if e["event_type"] == "operator.shell.franchisee.report"]
+    assert event["metadata"]["reasonDigest"].startswith("sha256:")
+    assert "缺貨" not in json.dumps(event, ensure_ascii=False)
+
+
 def test_franchisee_report_rejects_unknown_category_and_blank_message(
     client: TestClient,
 ) -> None:

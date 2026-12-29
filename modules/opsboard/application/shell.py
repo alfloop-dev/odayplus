@@ -40,6 +40,7 @@ from modules.opsboard.application.operator_state import (
     WORKSPACES,
     OperatorStateService,
 )
+from shared.audit import AuditEvent, InMemoryAuditLog
 from shared.domain.field_report_attachment import verified_attachment_bytes
 
 # ----------------------------------------------------------------------
@@ -55,6 +56,8 @@ FRANCHISEE_ACKS = "operator.shell_franchisee_acks"
 FRANCHISEE_REPORTS = "operator.shell_franchisee_reports"
 FRANCHISEE_REPORT_ATTACHMENTS = "operator.shell_franchisee_report_attachments"
 AUDIT_EVENTS = "operator.shell_audit_events"
+
+FRANCHISEE_REPORT_AUDIT_EVENT = "operator.shell.franchisee.report"
 
 SHELL_COLLECTIONS = (
     TASK_ASSIGNMENTS,
@@ -98,6 +101,9 @@ class ShellRepository(Protocol):
     or any other backing detail.
     """
 
+    #: Tenant this repository is bound to, or ``None`` when it is not tenant scoped.
+    tenant_id: str | None
+
     def list_records(self, collection: str) -> list[dict[str, Any]]: ...
 
     def save_record(self, collection: str, doc_id: str, record: dict[str, Any]) -> None: ...
@@ -111,6 +117,10 @@ class ShellRepository(Protocol):
     def get_attachment(self, report_id: str, attachment_id: str) -> dict[str, Any] | None: ...
 
     def report_transaction(self, *, lock_key: str) -> Iterator[None]: ...
+
+    def record_platform_audit(self, event: AuditEvent) -> AuditEvent:
+        """Append to the platform audit log inside ``report_transaction``."""
+        ...
 
     def list_idempotency_records(self) -> list[ShellIdempotencyRecord]: ...
 
@@ -127,6 +137,8 @@ class ShellRepository(Protocol):
 class InMemoryShellRepository:
     """Non-durable ShellRepository used when no document store is wired."""
 
+    audit_log: Any = field(default_factory=InMemoryAuditLog)
+    tenant_id: str | None = None
     _records: dict[str, dict[str, dict[str, Any]]] = field(default_factory=dict)
     _idempotency: dict[tuple[str, str | None, str], ShellIdempotencyRecord] = field(default_factory=dict)
 
@@ -187,6 +199,9 @@ class InMemoryShellRepository:
             self._records = records_snapshot
             self._idempotency = idempotency_snapshot
             raise
+
+    def record_platform_audit(self, event: AuditEvent) -> AuditEvent:
+        return self.audit_log.record(event)
 
     def list_idempotency_records(self) -> list[ShellIdempotencyRecord]:
         return [
@@ -547,6 +562,12 @@ def _franchisee_report_digest(
     return sha256(
         json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
+
+
+def _report_reason_digest(message: str) -> str:
+    """Digest the report text so audit readers can match it without reading it."""
+    canonical = json.dumps({"reason": message}, sort_keys=True, separators=(",", ":"))
+    return "sha256:" + sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _safe_descriptor_list(raw: Any) -> list[dict[str, Any]] | None:
@@ -1972,14 +1993,22 @@ class ShellService:
         attachments: list[dict[str, Any]] | None = None,
         subject_id: str | None = None,
         store_id: str | None = None,
+        tenant_id: str | None = None,
         correlation_id: str | None = None,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        """Record a franchisee field report."""
+        """Record a franchisee field report.
+
+        The report, its shell projection, the replay receipt and the platform
+        audit event describe one fact, so they commit or roll back together.
+        """
         subject = subject_id or "franchisee-unknown"
         store = (store_id or "").strip()
         if not store:
             raise ShellForbidden("加盟主門市範圍未經驗證。")
+        tenant = (tenant_id or self._repo.tenant_id or "").strip()
+        if not tenant:
+            raise ShellForbidden("加盟主租戶範圍未經驗證。")
         if category not in FRANCHISEE_REPORT_CATEGORIES:
             raise ShellPolicyError(
                 f"category must be one of {', '.join(sorted(FRANCHISEE_REPORT_CATEGORIES))}"
@@ -2082,11 +2111,26 @@ class ShellService:
             if descriptors:
                 audit_metadata["attachments"] = deepcopy(descriptors)
 
-            audit_event_id = str(uuid4())
+            platform_event = AuditEvent(
+                event_type=FRANCHISEE_REPORT_AUDIT_EVENT,
+                actor=subject,
+                action="report",
+                resource=f"operator/shell/franchisee/reports/{report_id}",
+                outcome="accepted",
+                correlation_id=correlation_id or "unknown",
+                metadata={
+                    "tenant_id": tenant,
+                    "reportId": report_id,
+                    "storeId": store,
+                    "category": category,
+                    "reasonDigest": _report_reason_digest(body),
+                },
+            )
+            audit_event_id = platform_event.event_id
             committed_audit = {
                 "id": f"AUD-SHELL-{audit_event_id}",
                 "auditEventId": audit_event_id,
-                "occurredAt": _now_iso(),
+                "occurredAt": platform_event.occurred_at.isoformat(),
                 "actorRoleId": "franchisee",
                 "actorSubjectId": subject,
                 "category": "shell.franchisee",
@@ -2114,6 +2158,8 @@ class ShellService:
                     request_digest=request_digest,
                 )
                 self._repo.save_idempotency_record(committed_idem)
+            # Last, so the platform audit chain lock is held only until commit.
+            self._repo.record_platform_audit(platform_event)
 
         if committed_audit is not None:
             self._audit_feed.insert(0, committed_audit)
@@ -2140,6 +2186,7 @@ __all__ = [
     "FRANCHISEE_ACKS",
     "FRANCHISEE_REPORTS",
     "FRANCHISEE_REPORT_ATTACHMENTS",
+    "FRANCHISEE_REPORT_AUDIT_EVENT",
     "FRANCHISEE_REPORT_ATTACHMENT_DESCRIPTOR_FIELDS",
     "FRANCHISEE_REPORT_ATTACHMENT_FILENAME_MAX_LEN",
     "FRANCHISEE_REPORT_ATTACHMENT_MAX_BYTES",
