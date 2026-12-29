@@ -2201,18 +2201,27 @@ def test_round7_import_needs_only_file_reads_under_permission_model(
     round7_dir: dict[str, Any], args: tuple[str, ...], record_property: pytest.RecordProperty
 ) -> None:
     """With only the caller and script directories readable, a plain import needs no worker."""
-    stable = subprocess.run(
-        ["node", "--permission", "--allow-fs-read=*", "-e", ""], capture_output=True, check=False
-    )
-    flag = "--permission" if stable.returncode == 0 else "--experimental-permission"
+    directories = [f"{round7_dir['dir']}/*", f"{CAPTURE_SCRIPT.parent}/*"]
+    # The flag was renamed, and Node before 20.10 or so takes one comma-separated list instead
+    # of repeated flags. A caller that does not import the script shows which form works.
+    forms = [
+        ["--no-warnings", flag, *reads]
+        for flag in ("--permission", "--experimental-permission")
+        for reads in (
+            [f"--allow-fs-read={directory}" for directory in directories],
+            [f"--allow-fs-read={','.join(directories)}"],
+        )
+    ]
+    control = round7_dir["dir"] / "control.mjs"
+    control.write_text('console.log("caller-resumed");\n', encoding="utf-8")
+    usable = [
+        form
+        for form in forms
+        if _run_launch([*form, "./control.mjs"], round7_dir, round7_dir["dir"]).returncode == 0
+    ]
+    assert bool(usable) == _node_capabilities()["permission_model"]
     _assert_import_resumes(
-        [
-            "--no-warnings",
-            flag,
-            f"--allow-fs-read={round7_dir['dir']}/*",
-            f"--allow-fs-read={CAPTURE_SCRIPT.parent}/*",
-            "./caller.mjs",
-        ],
+        [*(usable or forms)[0], "./caller.mjs"],
         round7_dir,
         round7_dir["dir"],
         args,
