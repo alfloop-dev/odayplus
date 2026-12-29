@@ -2320,7 +2320,10 @@ _MISMATCH = "attempt 0 error does not match the first entry of errors"
             {
                 "error": {"message": "Error: boom", "stack": _STACK, "snippet": "> 5 |"},
                 "errors": [
-                    {"message": f"Error: boom\n\n> 5 |\n{_STACK_FRAME}"},
+                    {
+                        "message": f"Error: boom\n\n> 5 |\n{_STACK_FRAME}",
+                        "location": _LOC,
+                    },
                     {"message": "later"},
                 ],
                 "errorLocation": _LOC,
@@ -2339,9 +2342,11 @@ _MISMATCH = "attempt 0 error does not match the first entry of errors"
                         "message": (
                             f"Error: boom\n\n\x1b[31m> 5 |\x1b[39m\n"
                             f"\x1b[2m{_STACK_FRAME}\x1b[22m"
-                        )
+                        ),
+                        "location": _LOC,
                     }
                 ],
+                "errorLocation": _LOC,
             },
             None,
         ),
@@ -2352,7 +2357,13 @@ _MISMATCH = "attempt 0 error does not match the first entry of errors"
                     "stack": _STACK,
                     "snippet": "\x1b[31m> 5 |\x1b[39m",
                 },
-                "errors": [{"message": f"Error: boom\n\n> 5 |\n{_STACK_FRAME}"}],
+                "errors": [
+                    {
+                        "message": f"Error: boom\n\n> 5 |\n{_STACK_FRAME}",
+                        "location": _LOC,
+                    }
+                ],
+                "errorLocation": _LOC,
             },
             None,
         ),
@@ -2378,8 +2389,12 @@ _MISMATCH = "attempt 0 error does not match the first entry of errors"
                     "cause": {"message": "Error: inner"},
                 },
                 "errors": [
-                    {"message": "Error: outer\n    at a.ts:1:1\n[cause]: Error: inner"}
+                    {
+                        "message": "Error: outer\n    at a.ts:1:1\n[cause]: Error: inner",
+                        "location": {"file": "a.ts", "line": 1, "column": 1},
+                    }
                 ],
+                "errorLocation": {"file": "a.ts", "line": 1, "column": 1},
             },
             None,
         ),
@@ -2391,27 +2406,39 @@ _MISMATCH = "attempt 0 error does not match the first entry of errors"
         ({"error": {"message": "boom"}, "errors": ["boom"]}, _MISMATCH),
         ({"error": {"message": ["boom"]}, "errors": [{"message": "boom"}]}, _MISMATCH),
         (
-            {"error": {"message": "Error: boom", "stack": _STACK}, "errors": [{"message": "x"}]},
-            _MISMATCH,
-        ),
-        (
             {
                 "error": {"message": "Error: boom", "stack": _STACK},
-                "errors": [{"message": "Error: boom DIFFERENT"}],
+                "errors": [{"message": "x", "location": _LOC}],
+                "errorLocation": _LOC,
             },
             _MISMATCH,
         ),
         (
             {
                 "error": {"message": "Error: boom", "stack": _STACK},
-                "errors": [{"message": "Error: boom"}],
+                "errors": [{"message": "Error: boom DIFFERENT", "location": _LOC}],
+                "errorLocation": _LOC,
             },
             _MISMATCH,
         ),
         (
             {
                 "error": {"message": "Error: boom", "stack": _STACK},
-                "errors": [{"message": "Error: boom\n    at /repo/tests/e2e/other.spec.ts:9:1"}],
+                "errors": [{"message": "Error: boom", "location": _LOC}],
+                "errorLocation": _LOC,
+            },
+            _MISMATCH,
+        ),
+        (
+            {
+                "error": {"message": "Error: boom", "stack": _STACK},
+                "errors": [
+                    {
+                        "message": "Error: boom\n    at /repo/tests/e2e/other.spec.ts:9:1",
+                        "location": _LOC,
+                    }
+                ],
+                "errorLocation": _LOC,
             },
             _MISMATCH,
         ),
@@ -2920,7 +2947,8 @@ def test_record_playwright_results_cli_exit_code_option_name_and_path_safety(
         text=True,
         check=False,
     )
-    assert r_proj.returncode == 2
+    assert r_proj.returncode == 1
+    assert "invalid --exit-code '--project'" in r_proj.stderr
     assert not output_a.exists()
 
     # Trailing --exit-code with no value removes stale output
@@ -2950,7 +2978,8 @@ def test_record_playwright_results_cli_exit_code_option_name_and_path_safety(
         text=True,
         check=False,
     )
-    assert r_out_val.returncode == 2
+    assert r_out_val.returncode == 1
+    assert "invalid --exit-code '--output'" in r_out_val.stderr
     assert not output_a.exists()
 
     # --output <green> --help exits 0 and preserves <green>
@@ -3591,3 +3620,393 @@ def test_playwright_error_location_and_errors_location_consistency() -> None:
     )
     assert r_eloc[0]["status"] == "malformed"
     assert errs_eloc == [f"{SINGLE_CASE}: attempt 0 error does not match the first entry of errors"]
+
+    # Omitting attempt.errorLocation when error.stack yields a location must be diagnosed
+    r_missing_eloc, _c, errs_missing_eloc = parse_playwright_payload(
+        make_payload(
+            error_obj={"message": "Error: boom", "stack": stack},
+            first_error={"message": stack, "location": expected_loc},
+            error_location=None,
+            include_error_location=False,
+        )
+    )
+    assert r_missing_eloc[0]["status"] == "malformed"
+    assert errs_missing_eloc == [f"{SINGLE_CASE}: attempt 0 errorLocation is missing"]
+
+    # Omitting both error.location and errors[0].location when error.stack yields a location
+    r_missing_both, _c, errs_missing_both = parse_playwright_payload(
+        make_payload(
+            error_obj={"message": "Error: boom", "stack": stack},
+            first_error={"message": stack},
+            error_location=expected_loc,
+        )
+    )
+    assert r_missing_both[0]["status"] == "malformed"
+    assert errs_missing_both == [
+        f"{SINGLE_CASE}: attempt 0 error does not match the first entry of errors"
+    ]
+
+    # Stack containing only node_modules / node: frames has no derived location:
+    # omitting both errorLocation and errors[0].location is valid; adding either fails.
+    internal_stack = (
+        "Error: boom\n"
+        "    at expect (/repo/node_modules/playwright/lib/matchers.js:10:5)\n"
+        "    at processTicksAndRejections (node:internal/process/task_queues:95:5)"
+    )
+    r_internal_ok, _c, errs_internal_ok = parse_playwright_payload(
+        make_payload(
+            error_obj={"message": "Error: boom", "stack": internal_stack},
+            first_error={"message": internal_stack},
+            error_location=None,
+            include_error_location=False,
+        )
+    )
+    assert r_internal_ok[0]["status"] == "failed"
+    assert errs_internal_ok == []
+
+    r_internal_extra_eloc, _c, errs_internal_extra_eloc = parse_playwright_payload(
+        make_payload(
+            error_obj={"message": "Error: boom", "stack": internal_stack},
+            first_error={"message": internal_stack},
+            error_location=expected_loc,
+        )
+    )
+    assert r_internal_extra_eloc[0]["status"] == "malformed"
+    assert errs_internal_extra_eloc == [
+        f"{SINGLE_CASE}: attempt 0 errorLocation does not match error stack"
+    ]
+
+    r_internal_extra_first, _c, errs_internal_extra_first = parse_playwright_payload(
+        make_payload(
+            error_obj={"message": "Error: boom", "stack": internal_stack},
+            first_error={"message": internal_stack, "location": expected_loc},
+            error_location=None,
+            include_error_location=False,
+        )
+    )
+    assert r_internal_extra_first[0]["status"] == "malformed"
+    assert errs_internal_extra_first == [
+        f"{SINGLE_CASE}: attempt 0 error does not match the first entry of errors"
+    ]
+
+    # Explicit error.location differing from stack frame: errors[0].location follows
+    # error.location while attempt.errorLocation follows prepareErrorStack(error.stack).
+    explicit_loc = {"file": "/repo/tests/e2e/declared.spec.ts", "line": 99, "column": 3}
+    r_split_ok, _c, errs_split_ok = parse_playwright_payload(
+        make_payload(
+            error_obj={"message": "Error: boom", "stack": stack, "location": explicit_loc},
+            first_error={"message": stack, "location": explicit_loc},
+            error_location=expected_loc,
+        )
+    )
+    assert r_split_ok[0]["status"] == "failed"
+    assert errs_split_ok == []
+
+    r_split_bad, _c, errs_split_bad = parse_playwright_payload(
+        make_payload(
+            error_obj={"message": "Error: boom", "stack": stack, "location": explicit_loc},
+            first_error={"message": stack, "location": expected_loc},
+            error_location=explicit_loc,
+        )
+    )
+    assert r_split_bad[0]["status"] == "malformed"
+    assert errs_split_bad == [
+        f"{SINGLE_CASE}: attempt 0 error does not match the first entry of errors",
+        f"{SINGLE_CASE}: attempt 0 errorLocation does not match error stack",
+    ]
+
+
+@pytest.mark.parametrize("corrupt_exit", ["--output=b", "--out=b", "--help", "-h"])
+def test_record_playwright_results_cli_corrupt_exit_code_never_keeps_green_or_touches_other(
+    tmp_path: Path, corrupt_exit: str
+) -> None:
+    script = ROOT / "delivery_toolchain/e2e/record_playwright_results.py"
+    payload_path = tmp_path / "payload.json"
+    output_a = tmp_path / "a.json"
+    output_b = tmp_path / "b"
+    output_b.write_text('{"unrelated": true}\n', encoding="utf-8")
+    bytes_b = output_b.read_bytes()
+    payload_path.write_text(_checked_in_playwright_report(), encoding="utf-8")
+
+    seed = subprocess.run(
+        [sys.executable, str(script), *_recorder_argv(payload_path, output_a, exit_code=0)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert seed.returncode == 0
+    assert output_a.is_file()
+
+    # Exact separated argv shape from run_product_e2e.sh:313-326
+    argv = [
+        "--payload",
+        str(payload_path),
+        "--output",
+        str(output_a),
+        "--source-sha",
+        "a" * 40,
+        "--tree-sha",
+        "b" * 40,
+        "--command",
+        "npx playwright test --project=chromium",
+        "--version",
+        "1.61.1",
+        "--started-at",
+        "2026-12-29T00:00:00Z",
+        "--ended-at",
+        "2026-12-29T00:00:05Z",
+        "--exit-code",
+        corrupt_exit,
+        "--project",
+        "chromium",
+        "--workers",
+        "1",
+        "--retries",
+        "0",
+    ]
+    res = subprocess.run(
+        [sys.executable, str(script), *argv],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 1
+    assert f"invalid --exit-code {corrupt_exit!r}" in res.stderr
+    assert not output_a.exists()
+    assert output_b.read_bytes() == bytes_b
+
+
+def test_record_playwright_results_cli_unified_output_reconciliation(
+    tmp_path: Path,
+) -> None:
+    script = ROOT / "delivery_toolchain/e2e/record_playwright_results.py"
+    payload_path = tmp_path / "payload.json"
+    bad_utf8_path = tmp_path / "bad_utf8.json"
+    output_a = tmp_path / "a.json"
+    output_b = tmp_path / "b.json"
+    payload_path.write_text(_checked_in_playwright_report(), encoding="utf-8")
+    bad_utf8_path.write_bytes(b"\xff\xfe")
+
+    def seed(path: Path) -> bytes:
+        res = subprocess.run(
+            [sys.executable, str(script), *_recorder_argv(payload_path, path, exit_code=0)],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0
+        return path.read_bytes()
+
+    def run_cli(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(script), *argv],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # Conflicting --output/--out paths must exit 2 and preserve both A and B
+    # across valid payload, invalid exit code, bad UTF-8, and unknown flags.
+    bytes_a = seed(output_a)
+    output_b.write_text('{"unrelated": true}\n', encoding="utf-8")
+    bytes_b = output_b.read_bytes()
+    conflict_cases = [
+        [*_recorder_argv(payload_path, output_a, exit_code=0), "--output", str(output_b)],
+        [
+            *_recorder_argv(payload_path, output_a, exit_code=0)[:-2],
+            "--exit-code",
+            "--not-an-exit",
+            "--output",
+            str(output_b),
+        ],
+        [*_recorder_argv(bad_utf8_path, output_a, exit_code=0), "--output", str(output_b)],
+        ["--output", str(output_a), "--out", str(output_b), "--unknown-flag"],
+        [f"--output={output_a}", f"--out={output_b}", "--unknown-flag"],
+        [
+            *_recorder_argv(payload_path, output_a, exit_code=0)[:-2],
+            "--exit-code",
+            "--output",
+            str(output_b),
+        ],
+    ]
+    for argv in conflict_cases:
+        res = run_cli(argv)
+        assert res.returncode == 2, f"expected rc=2 for {argv}, got {res.returncode}: {res.stderr}"
+        assert "conflicting --output paths" in res.stderr
+        assert output_a.read_bytes() == bytes_a
+        assert output_b.read_bytes() == bytes_b
+
+    # Missing/empty --output value makes the destination ambiguous -> preserve A
+    for bad_out_args in (
+        ["--output", str(output_a), "--output"],
+        ["--output", str(output_a), "--output="],
+        ["--output", str(output_a), "--out"],
+    ):
+        res = run_cli(bad_out_args)
+        assert res.returncode == 2
+        assert output_a.read_bytes() == bytes_a
+
+    # Help (including unambiguous abbreviation) exits 0 and preserves A byte-for-byte
+    for help_flag in ("--help", "-h", "--he"):
+        res = run_cli(["--output", str(output_a), help_flag])
+        assert res.returncode == 0
+        assert output_a.read_bytes() == bytes_a
+
+    # Duplicate same path (including normalized ./sub/../a.json and --out=) behaves as one destination
+    (tmp_path / "sub").mkdir()
+    equiv_a = str(tmp_path / "sub" / ".." / "a.json")
+    for dup_args in (
+        ["--output", str(output_a), "--output", str(output_a)],
+        ["--output", str(output_a), f"--out={output_a}"],
+        ["--output", str(output_a), "--output", equiv_a],
+    ):
+        seed(output_a)
+        res_ok = run_cli([*_recorder_argv(payload_path, output_a, exit_code=0), *dup_args[2:]])
+        assert res_ok.returncode == 0
+        assert output_a.is_file()
+
+        res_bad = run_cli([*dup_args, "--unknown-flag"])
+        assert res_bad.returncode == 2
+        assert not output_a.exists()
+
+    # Negative filename (--output -1 and --out -1) is a valid path and cleaned up on failure
+    neg_path = tmp_path / "-1"
+    for opt_name in ("--output", "--out"):
+        res_seed = run_cli(
+            [
+                "--payload",
+                str(payload_path),
+                opt_name,
+                "-1",
+                "--source-sha",
+                "a" * 40,
+                "--tree-sha",
+                "b" * 40,
+                "--command",
+                "pw",
+                "--version",
+                "1.61.1",
+                "--started-at",
+                "2026-12-29T00:00:00Z",
+                "--ended-at",
+                "2026-12-29T00:00:05Z",
+                "--exit-code",
+                "0",
+            ]
+        )
+        assert res_seed.returncode == 0
+        assert neg_path.is_file()
+
+        res_missing_exit = run_cli(
+            [
+                "--payload",
+                str(payload_path),
+                opt_name,
+                "-1",
+                "--source-sha",
+                "a" * 40,
+                "--tree-sha",
+                "b" * 40,
+                "--command",
+                "pw",
+                "--version",
+                "1.61.1",
+                "--started-at",
+                "2026-12-29T00:00:00Z",
+                "--ended-at",
+                "2026-12-29T00:00:05Z",
+                "--exit-code",
+            ]
+        )
+        assert res_missing_exit.returncode == 2
+        assert not neg_path.exists()
+
+
+@pytest.mark.parametrize(
+    "missing_field,expected_fragment",
+    [
+        ("retry", "attempt 0 retry is missing"),
+        ("errors", "attempt 0 errors is missing"),
+    ],
+)
+def test_checked_in_playwright_161_report_rejects_missing_retry_or_errors(
+    tmp_path: Path, missing_field: str, expected_fragment: str
+) -> None:
+    report = json.loads(_checked_in_playwright_report())
+    stripped_titles: list[str] = []
+
+    def strip_first(suite: dict[str, Any]) -> bool:
+        for spec in suite.get("specs", []):
+            for test in spec.get("tests", []):
+                for result in test.get("results", []):
+                    if result.get("status") == "passed" and missing_field in result:
+                        del result[missing_field]
+                        stripped_titles.append(spec["title"])
+                        return True
+        for child in suite.get("suites", []):
+            if strip_first(child):
+                return True
+        return False
+
+    assert any(strip_first(suite) for suite in report["suites"])
+    assert stripped_titles
+
+    source = {"commit_sha": "a" * 40, "tree_sha": "b" * 40}
+    payload_path = tmp_path / "payload.json"
+    output_path = tmp_path / "raw_playwright_results.json"
+    payload_path.write_text(json.dumps(report, ensure_ascii=False), encoding="utf-8")
+    assert record_playwright_main(_recorder_argv(payload_path, output_path, source=source)) == 1
+    artifact = json.loads(output_path.read_text(encoding="utf-8"))
+    assert len(artifact["integrity_errors"]) == 1
+    assert expected_fragment in artifact["integrity_errors"][0]
+    assert validate_raw_artifact(artifact, "playwright", require_success=False) == []
+    assert "raw playwright carries integrity errors" in validate_raw_artifact(
+        artifact, "playwright", require_success=True
+    )
+
+    # Resealing without integrity_errors is rejected.
+    artifact["integrity_errors"] = []
+    seal_normalized(artifact, "normalized_artifact_sha256")
+    assert "raw playwright integrity_errors do not exactly match parsed payload" in (
+        validate_raw_artifact(artifact, "playwright", require_success=True)
+    )
+
+
+def test_full_playwright_report_checks_retry_and_errors_on_later_attempts_and_keeps_legacy() -> None:
+    full_flaky = _single_playwright_payload(
+        declared="flaky",
+        attempts=[
+            {"status": "failed", "duration": 1, "retry": 0, "errors": []},
+            {"status": "passed", "duration": 1},
+        ],
+        stats={"expected": 0, "skipped": 0, "unexpected": 0, "flaky": 1},
+    )
+    full_flaky["config"] = {"version": "1.61.1", "projects": [{"name": "chromium"}]}
+    results, _counts_out, errors = parse_playwright_payload(full_flaky)
+    assert results[0]["status"] == "malformed"
+    assert errors == [
+        f"{SINGLE_CASE}: attempt 1 retry is missing",
+        f"{SINGLE_CASE}: attempt 1 errors is missing",
+    ]
+
+    # Legacy minimal format (no config metadata) omitting retry and errors stays accepted.
+    legacy = _single_playwright_payload(
+        declared="expected",
+        attempts=[{"status": "passed", "duration": 1}],
+    )
+    legacy_results, _lc, legacy_errors = parse_playwright_payload(legacy)
+    assert legacy_errors == []
+    assert legacy_results[0]["status"] == "passed"
+
+    legacy_projects_only = _single_playwright_payload(
+        declared="expected",
+        attempts=[{"status": "passed", "duration": 1}],
+    )
+    legacy_projects_only["config"] = {"projects": [{"name": "chromium"}]}
+    lp_results, _lpc, lp_errors = parse_playwright_payload(legacy_projects_only)
+    assert lp_errors == []
+    assert lp_results[0]["status"] == "passed"

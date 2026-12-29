@@ -9,6 +9,7 @@ import os
 import re
 import sys
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -29,24 +30,34 @@ from delivery_toolchain.e2e.product_e2e_receipt import (
 )
 
 _EXIT_CODE_RE = re.compile(r"^[+-]?[0-9]+$")
-_VALUE_OPTION_NAMES = frozenset(
-    {
-        "--payload",
-        "--output",
-        "--source-sha",
-        "--tree-sha",
-        "--command",
-        "--version",
-        "--started-at",
-        "--ended-at",
-        "--exit-code",
-        "--project",
-        "--workers",
-        "--retries",
-    }
+_NEGATIVE_NUMBER_RE = re.compile(r"^-(?:\d+|\d*\.\d+)$")
+_REQUIRED_VALUE_OPTIONS = (
+    "--payload",
+    "--source-sha",
+    "--tree-sha",
+    "--command",
+    "--version",
+    "--started-at",
+    "--ended-at",
+    "--exit-code",
 )
+_OPTIONAL_VALUE_OPTIONS = (
+    "--output",
+    "--project",
+    "--workers",
+    "--retries",
+)
+_VALUE_OPTION_NAMES = frozenset(_REQUIRED_VALUE_OPTIONS) | frozenset(_OPTIONAL_VALUE_OPTIONS)
 _HELP_OPTION_NAMES = frozenset({"-h", "--help"})
 _ALL_OPTION_NAMES = _VALUE_OPTION_NAMES | _HELP_OPTION_NAMES
+
+
+@dataclass(frozen=True)
+class _ParsedCLI:
+    namespace: argparse.Namespace | None
+    help_requested: bool
+    errors: tuple[str, ...]
+    identified_output: Path | None
 
 
 def build_artifact(
@@ -100,91 +111,165 @@ def _remove_stale_output(path: Path) -> None:
         path.unlink(missing_ok=True)
 
 
-def _is_value_option_assignment(token: str) -> bool:
-    return any(token.startswith(f"{opt}=") for opt in _VALUE_OPTION_NAMES)
+def _resolve_option(raw_name: str) -> tuple[str | None, str | None]:
+    if raw_name == "-h":
+        return "--help", None
+    if raw_name.startswith("--") and len(raw_name) > 2:
+        if raw_name in _ALL_OPTION_NAMES:
+            return raw_name, None
+        matches = sorted(opt for opt in _ALL_OPTION_NAMES if opt.startswith(raw_name))
+        if len(matches) == 1:
+            return matches[0], None
+        if len(matches) > 1:
+            return None, f"ambiguous option: {raw_name} could match {', '.join(matches)}"
+        return None, f"unrecognized option: {raw_name}"
+    return None, None
 
 
-def _normalize_argv(argv: Sequence[str]) -> list[str]:
-    """Attach separated non-option values (e.g. ``-1e400``, ``--not-an-exit``) to ``--exit-code``."""
-    normalized: list[str] = []
+def _looks_like_option_token(token: str) -> bool:
+    return (
+        token == "--"
+        or token.startswith("--")
+        or (
+            token.startswith("-")
+            and len(token) > 1
+            and not _NEGATIVE_NUMBER_RE.fullmatch(token)
+        )
+    )
+
+
+def _normalized_output_key(raw_path: str) -> str:
+    return os.path.normpath(os.path.abspath(raw_path))
+
+
+def _parse_cli_argv(raw_argv: Sequence[str]) -> _ParsedCLI:
+    """Parse CLI arguments once so execution and failure cleanup agree on ``--output``."""
+    values: dict[str, str] = {}
+    output_specs: list[tuple[str, str]] = []
+    output_ambiguous = False
+    errors: list[str] = []
+    help_requested = False
+
     i = 0
-    while i < len(argv):
-        token = argv[i]
+    while i < len(raw_argv):
+        token = raw_argv[i]
         if token == "--":
-            normalized.extend(argv[i:])
+            extra = raw_argv[i + 1 :]
+            if extra:
+                errors.append(f"unrecognized arguments: {' '.join(extra)}")
             break
-        if token == "--exit-code" and i + 1 < len(argv):
-            candidate = argv[i + 1]
-            if candidate not in _VALUE_OPTION_NAMES and not _is_value_option_assignment(
-                candidate
-            ):
-                normalized.append(f"--exit-code={candidate}")
+
+        if token.startswith("--") and "=" in token:
+            opt_name, opt_val = token.split("=", 1)
+            canonical, err = _resolve_option(opt_name)
+            if canonical == "--help":
+                errors.append(f"option {opt_name} does not take a value")
+            elif canonical in _VALUE_OPTION_NAMES:
+                if canonical == "--output":
+                    if opt_val == "":
+                        output_ambiguous = True
+                        errors.append("argument --output: expected a non-empty path")
+                    else:
+                        output_specs.append((opt_val, _normalized_output_key(opt_val)))
+                else:
+                    values[canonical] = opt_val
+            else:
+                errors.append(err or f"unrecognized argument: {token}")
+            i += 1
+            continue
+
+        canonical, err = _resolve_option(token)
+        if canonical == "--help":
+            help_requested = True
+            i += 1
+            continue
+        if canonical in _VALUE_OPTION_NAMES:
+            if canonical == "--exit-code":
+                if i + 1 >= len(raw_argv):
+                    errors.append(f"argument {token}: expected one argument")
+                    i += 1
+                    continue
+                nxt = raw_argv[i + 1]
+                # Only treat the next token as a separate option when it is "--"
+                # or a genuine value option followed by its own non-option value.
+                # Corrupted values like "--output=b", "--out=b", "--not-an-exit",
+                # "-1e400", "--help", "-h", or trailing "--output" stay bound to
+                # "--exit-code" so cleanup never mistakes them for another option.
+                if nxt == "--" or (
+                    "=" not in nxt
+                    and _resolve_option(nxt)[0] in _VALUE_OPTION_NAMES
+                    and i + 2 < len(raw_argv)
+                    and not _looks_like_option_token(raw_argv[i + 2])
+                ):
+                    errors.append(f"argument {token}: expected one argument")
+                    i += 1
+                    continue
+                values["--exit-code"] = nxt
                 i += 2
                 continue
-        if token in _VALUE_OPTION_NAMES:
-            normalized.append(token)
-            if (
-                i + 1 < len(argv)
-                and argv[i + 1] not in _ALL_OPTION_NAMES
-                and not _is_value_option_assignment(argv[i + 1])
-            ):
-                normalized.append(argv[i + 1])
-                i += 2
-            else:
+
+            if i + 1 >= len(raw_argv) or _looks_like_option_token(raw_argv[i + 1]):
+                errors.append(f"argument {token}: expected one argument")
+                if canonical == "--output":
+                    output_ambiguous = True
                 i += 1
+                continue
+            val = raw_argv[i + 1]
+            if canonical == "--output":
+                if val == "":
+                    output_ambiguous = True
+                    errors.append(f"argument {token}: expected a non-empty path")
+                else:
+                    output_specs.append((val, _normalized_output_key(val)))
+            else:
+                values[canonical] = val
+            i += 2
             continue
-        normalized.append(token)
+
+        errors.append(err or f"unrecognized argument: {token}")
         i += 1
-    return normalized
 
+    distinct_keys = {key for _, key in output_specs}
+    if len(distinct_keys) > 1:
+        output_ambiguous = True
+        unique_raw = ", ".join(dict.fromkeys(raw for raw, _ in output_specs))
+        errors.append(f"conflicting --output paths: {unique_raw}")
+    identified_output = (
+        Path(output_specs[0][0])
+        if (not output_ambiguous and len(distinct_keys) == 1)
+        else None
+    )
 
-def _extract_identified_output(argv: Sequence[str]) -> Path | None:
-    """Return the unique explicitly passed ``--output`` path, or ``None`` if ambiguous."""
-    outputs: list[str] = []
-    ambiguous = False
-    i = 0
-    while i < len(argv):
-        token = argv[i]
-        if token == "--":
-            break
-        if token == "--output":
-            if i + 1 < len(argv) and argv[i + 1] and not argv[i + 1].startswith("-"):
-                outputs.append(argv[i + 1])
-                i += 2
-            else:
-                ambiguous = True
-                i += 1
-        elif token.startswith("--output="):
-            value = token.split("=", 1)[1]
-            if value:
-                outputs.append(value)
-            else:
-                ambiguous = True
-            i += 1
-        elif token in _VALUE_OPTION_NAMES:
-            if (
-                token == "--exit-code"
-                and i + 1 < len(argv)
-                and argv[i + 1] == "--output"
-                and outputs
-                and (i + 2 >= len(argv) or argv[i + 2].startswith("-"))
-            ):
-                i += 2
-            elif (
-                i + 1 < len(argv)
-                and argv[i + 1] != "--output"
-                and not argv[i + 1].startswith("--output=")
-                and argv[i + 1] not in _VALUE_OPTION_NAMES
-                and not _is_value_option_assignment(argv[i + 1])
-            ):
-                i += 2
-            else:
-                i += 1
-        else:
-            i += 1
-    if ambiguous or len(set(outputs)) != 1:
-        return None
-    return Path(outputs[0])
+    missing = [opt for opt in _REQUIRED_VALUE_OPTIONS if opt not in values]
+    if missing:
+        errors.append("the following arguments are required: " + ", ".join(missing))
+
+    namespace: argparse.Namespace | None = None
+    if not help_requested and not errors:
+        namespace = argparse.Namespace(
+            payload=Path(values["--payload"]),
+            output=(
+                identified_output
+                if identified_output is not None
+                else ROOT / RAW_PLAYWRIGHT_PATH
+            ),
+            source_sha=values["--source-sha"],
+            tree_sha=values["--tree-sha"],
+            command=values["--command"],
+            version=values["--version"],
+            started_at=values["--started-at"],
+            ended_at=values["--ended-at"],
+            exit_code=values["--exit-code"],
+            project=values.get("--project", "chromium"),
+            workers=values.get("--workers", "1"),
+            retries=values.get("--retries", "0"),
+        )
+    return _ParsedCLI(
+        namespace=namespace,
+        help_requested=help_requested,
+        errors=tuple(errors),
+        identified_output=identified_output,
+    )
 
 
 def _parse_exit_code(raw: str) -> int:
@@ -285,7 +370,7 @@ def _load_native_verification(
     )
 
 
-def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+def _build_help_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--payload", required=True, type=Path)
     parser.add_argument("--output", type=Path, default=ROOT / RAW_PLAYWRIGHT_PATH)
@@ -299,8 +384,25 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--project", default="chromium")
     parser.add_argument("--workers", default="1")
     parser.add_argument("--retries", default="0")
+    return parser
+
+
+def _print_cli_error(errors: Sequence[str]) -> None:
+    parser = _build_help_parser()
+    parser.print_usage(sys.stderr)
+    print(f"{parser.prog}: error: {'; '.join(errors)}", file=sys.stderr)
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    return parser.parse_args(_normalize_argv(raw_argv))
+    parsed = _parse_cli_argv(raw_argv)
+    if parsed.help_requested:
+        _build_help_parser().print_help()
+        raise SystemExit(0)
+    if parsed.errors or parsed.namespace is None:
+        _print_cli_error(parsed.errors)
+        raise SystemExit(2)
+    return parsed.namespace
 
 
 def main(
@@ -309,15 +411,16 @@ def main(
     environ: Mapping[str, str] | None = None,
 ) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    try:
-        args = parse_args(raw_argv)
-    except SystemExit as exc:
-        code = exc.code if isinstance(exc.code, int) else 2
-        if code != 0:
-            identified_output = _extract_identified_output(raw_argv)
-            if identified_output is not None:
-                _remove_stale_output(identified_output)
-        return code
+    parsed = _parse_cli_argv(raw_argv)
+    if parsed.help_requested:
+        _build_help_parser().print_help()
+        return 0
+    if parsed.errors or parsed.namespace is None:
+        _print_cli_error(parsed.errors)
+        if parsed.identified_output is not None:
+            _remove_stale_output(parsed.identified_output)
+        return 2
+    args = parsed.namespace
     exit_code: int | None = None
     env = os.environ if environ is None else environ
     try:

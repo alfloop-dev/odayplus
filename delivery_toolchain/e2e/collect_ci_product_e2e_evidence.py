@@ -25,6 +25,7 @@ from delivery_toolchain.e2e.product_e2e_receipt import (
     RAW_PYTEST_PATH,
     RECEIPT_PATH,
     SCHEMA_VERSION,
+    decode_strict_json_bytes,
     iso_now,
     normalized_hash,
     sha256_bytes,
@@ -55,9 +56,11 @@ def collect_evidence(root: Path, output: Path, *, expect_complete: bool = False)
             continue
         raw = path.read_bytes()
         try:
-            payload = json.loads(raw)
-        except (ValueError, UnicodeError):
-            omitted.append({"path": relative, "reason": "malformed JSON"})
+            payload = decode_strict_json_bytes(raw)
+        except (ValueError, UnicodeError, RecursionError) as exc:
+            reason = f"malformed JSON: {exc}"
+            omitted.append({"path": relative, "reason": reason})
+            errors.append(f"{relative}: {reason}")
             continue
         source_field = "tested_source" if runner == "receipt" else "source"
         if not isinstance(payload, dict) or payload.get(source_field) != source:
@@ -67,13 +70,18 @@ def collect_evidence(root: Path, output: Path, *, expect_complete: bool = False)
             validation_errors = []
             if payload.get("schema_version") != SCHEMA_VERSION:
                 validation_errors.append("receipt schema mismatch")
-            if payload.get("normalized_receipt_sha256") != normalized_hash(
-                payload, "normalized_receipt_sha256"
-            ):
-                validation_errors.append("receipt normalized hash mismatch")
+            try:
+                computed_receipt_hash = normalized_hash(payload, "normalized_receipt_sha256")
+            except (TypeError, ValueError) as exc:
+                validation_errors.append(f"receipt cannot be canonically serialized: {exc}")
+            else:
+                if payload.get("normalized_receipt_sha256") != computed_receipt_hash:
+                    validation_errors.append("receipt normalized hash mismatch")
+            receipt_exit = payload.get("exit_code")
             if expect_complete and (
                 payload.get("status") != "passed"
-                or payload.get("exit_code") != 0
+                or isinstance(receipt_exit, bool)
+                or receipt_exit != 0
                 or payload.get("validation_errors") != []
             ):
                 validation_errors.append("receipt does not record a passing execution")
@@ -98,7 +106,11 @@ def collect_evidence(root: Path, output: Path, *, expect_complete: bool = False)
                 root, output, payload["payload"], source_hash=sha256_bytes(raw),
             )
     if expect_complete:
-        errors.extend(f"{item['path']}: {item['reason']}" for item in omitted)
+        errors.extend(
+            f"{item['path']}: {item['reason']}"
+            for item in omitted
+            if not item["reason"].startswith("malformed JSON:")
+        )
         if not omitted:
             errors.extend(validate_receipt_packet(root, allow_worktree_evidence=True))
     manifest = {
@@ -114,7 +126,10 @@ def collect_evidence(root: Path, output: Path, *, expect_complete: bool = False)
         "full_product_acceptance_claimed": False,
         "production_admission_claimed": False,
     }
-    (output / "collection.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    (output / "collection.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+        encoding="utf-8",
+    )
     return manifest
 
 

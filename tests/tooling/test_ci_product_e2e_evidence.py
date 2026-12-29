@@ -9,13 +9,21 @@ from pathlib import Path
 import pytest
 
 from delivery_toolchain.e2e import collect_ci_product_e2e_evidence as collector
+from delivery_toolchain.e2e.generate_product_e2e_receipt import generate_receipt
 from delivery_toolchain.e2e.product_e2e_receipt import (
+    CANONICAL_SPEC_INVENTORY,
+    E2E_SCENARIOS,
+    EXPECTED_PLAYWRIGHT_TEST_COUNT,
+    PYTEST_NODE_IDS,
     RAW_PLAYWRIGHT_PATH,
     RAW_PYTEST_PATH,
     RECEIPT_PATH,
+    SCHEMA_VERSION,
     canonical_json_bytes,
+    parse_pytest_payload,
     seal_normalized,
     sha256_bytes,
+    validate_receipt_packet,
 )
 from delivery_toolchain.e2e.record_playwright_results import build_artifact
 
@@ -260,3 +268,340 @@ def test_real_checkout_does_not_relabel_committed_historical_packet(tmp_path):
     assert packet["files"] == []
     assert len(packet["omitted"]) == 3
     assert all(x["reason"] == "not this checkout's source/tree" for x in packet["omitted"])
+
+
+def _init_same_source_packet_repo(base: Path) -> tuple[Path, dict[str, str]]:
+    repo = base / "repo"
+    repo.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=Evidence test",
+            "-c",
+            "user.email=evidence@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "isolated evidence checkout",
+        ],
+        cwd=repo,
+        check=True,
+    )
+    source = {
+        "commit_sha": subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=repo, text=True
+        ).strip(),
+        "tree_sha": subprocess.check_output(
+            ["git", "rev-parse", "HEAD^{tree}"], cwd=repo, text=True
+        ).strip(),
+    }
+    specs_by_file: dict[str, list[str]] = {
+        spec_file: [] for spec_file in CANONICAL_SPEC_INVENTORY
+    }
+    for scenario in E2E_SCENARIOS:
+        if scenario.is_manual:
+            continue
+        for ref in scenario.automation_refs:
+            if ".spec.ts::" not in ref:
+                continue
+            spec_file, title = ref.split("::", 1)
+            if title not in specs_by_file[spec_file]:
+                specs_by_file[spec_file].append(title)
+    for spec_file, titles in specs_by_file.items():
+        if not titles:
+            titles.append(f"canonical pass for {spec_file}")
+    seeded = sum(len(titles) for titles in specs_by_file.values())
+    first_file = CANONICAL_SPEC_INVENTORY[0]
+    for index in range(EXPECTED_PLAYWRIGHT_TEST_COUNT - seeded):
+        specs_by_file[first_file].append(f"synthetic pass {index}")
+
+    pw_payload: dict = {
+        "suites": [
+            {
+                "file": spec_file,
+                "specs": [
+                    {
+                        "file": spec_file,
+                        "title": title,
+                        "tests": [
+                            {
+                                "status": "expected",
+                                "expectedStatus": "passed",
+                                "projectName": "chromium",
+                                "results": [
+                                    {
+                                        "status": "passed",
+                                        "duration": 1,
+                                        "retry": 0,
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                    for title in titles
+                ],
+                "suites": [],
+            }
+            for spec_file, titles in specs_by_file.items()
+        ],
+        "stats": {
+            "expected": EXPECTED_PLAYWRIGHT_TEST_COUNT,
+            "skipped": 0,
+            "unexpected": 0,
+            "flaky": 0,
+        },
+    }
+    pw_artifact = build_artifact(
+        pw_payload,
+        source_sha=source["commit_sha"],
+        tree_sha=source["tree_sha"],
+        command="playwright test",
+        version="1.61.1",
+        started_at="2026-10-11T00:00:00Z",
+        ended_at="2026-10-11T00:00:01Z",
+        exit_code=0,
+        environment={"project": "chromium", "workers": "1", "retries": "0"},
+    )
+    pw_target = repo / RAW_PLAYWRIGHT_PATH
+    pw_target.parent.mkdir(parents=True, exist_ok=True)
+    pw_target.write_text(
+        json.dumps(pw_artifact, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+
+    py_payload: dict = {
+        "requested_node_ids": list(PYTEST_NODE_IDS),
+        "phase_reports": {
+            nodeid: [
+                {"phase": phase, "outcome": "passed", "duration_seconds": 0.001}
+                for phase in ("setup", "call", "teardown")
+            ]
+            for nodeid in PYTEST_NODE_IDS
+        },
+        "collection_errors": [],
+        "runner_start_source": source,
+    }
+    py_results, py_counts, py_errors = parse_pytest_payload(
+        py_payload, expected_source=source
+    )
+    py_artifact: dict = {
+        "schema_version": SCHEMA_VERSION,
+        "runner": "pytest",
+        "source": source,
+        "run": {
+            "command": "pytest",
+            "version": "test",
+            "started_at": "2026-10-11T00:00:00Z",
+            "ended_at": "2026-10-11T00:00:01Z",
+            "exit_code": 0,
+            "environment": {"python": "3.12"},
+        },
+        "payload": py_payload,
+        "payload_sha256": sha256_bytes(canonical_json_bytes(py_payload)),
+        "counts": py_counts,
+        "results": py_results,
+        "integrity_errors": py_errors,
+    }
+    seal_normalized(py_artifact, "normalized_artifact_sha256")
+    py_target = repo / RAW_PYTEST_PATH
+    py_target.write_text(
+        json.dumps(py_artifact, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    generate_receipt(repo)
+    assert validate_receipt_packet(repo, allow_worktree_evidence=True) == []
+    return repo, source
+
+
+@pytest.mark.parametrize("expect_complete", [False, True])
+def test_collector_normal_same_source_packet_writes_manifest(
+    tmp_path: Path, monkeypatch, expect_complete: bool
+) -> None:
+    repo, _source = _init_same_source_packet_repo(tmp_path)
+    output = tmp_path / "archive"
+    manifest = collector.collect_evidence(repo, output, expect_complete=expect_complete)
+    assert (output / "collection.json").is_file()
+    assert len(manifest["files"]) == 3
+    assert manifest["omitted"] == []
+    assert manifest["expected_complete_passing_packet"] is expect_complete
+    assert manifest["validation_errors"] == []
+
+    cli_output = tmp_path / "cli-archive"
+    argv = ["collect_ci_product_e2e_evidence.py", "--output", str(cli_output)]
+    if expect_complete:
+        argv.append("--expect-complete")
+    monkeypatch.setattr(collector, "ROOT", repo)
+    monkeypatch.setattr(collector.sys, "argv", argv)
+    assert collector.main() == 0
+    cli_manifest = json.loads((cli_output / "collection.json").read_text(encoding="utf-8"))
+    assert cli_manifest["validation_errors"] == []
+
+
+@pytest.mark.parametrize("expect_complete", [False, True])
+def test_collector_rejects_receipt_numeric_overflow_with_manifest(
+    tmp_path: Path, monkeypatch, expect_complete: bool
+) -> None:
+    repo, _source = _init_same_source_packet_repo(tmp_path)
+    receipt_path = repo / RECEIPT_PATH
+    text = receipt_path.read_text(encoding="utf-8")
+    mutated = text.replace(
+        '"status": "passed",',
+        '"status": "passed",\n  "numeric_overflow": 1e400,',
+        1,
+    )
+    assert mutated != text
+    receipt_path.write_text(mutated, encoding="utf-8")
+
+    output = tmp_path / "archive"
+    manifest = collector.collect_evidence(repo, output, expect_complete=expect_complete)
+    assert (output / "collection.json").is_file()
+    saved = json.loads((output / "collection.json").read_text(encoding="utf-8"))
+    assert saved == manifest
+    assert not any(item["path"] == RECEIPT_PATH for item in manifest["files"])
+    assert any(
+        item["path"] == RECEIPT_PATH and "outside the finite range" in item["reason"]
+        for item in manifest["omitted"]
+    )
+    assert len(manifest["validation_errors"]) == 1
+    assert RECEIPT_PATH in manifest["validation_errors"][0]
+    assert "outside the finite range" in manifest["validation_errors"][0]
+
+    cli_output = tmp_path / "cli-archive"
+    argv = ["collect_ci_product_e2e_evidence.py", "--output", str(cli_output)]
+    if expect_complete:
+        argv.append("--expect-complete")
+    monkeypatch.setattr(collector, "ROOT", repo)
+    monkeypatch.setattr(collector.sys, "argv", argv)
+    assert collector.main() == (1 if expect_complete else 0)
+    cli_manifest = json.loads((cli_output / "collection.json").read_text(encoding="utf-8"))
+    assert cli_manifest["validation_errors"] == manifest["validation_errors"]
+
+
+@pytest.mark.parametrize("expect_complete", [False, True])
+def test_collector_rejects_raw_duplicate_errors_key_and_skips_attachments(
+    tmp_path: Path, monkeypatch, expect_complete: bool
+) -> None:
+    trace_rel = Path("test-results") / "trace.zip"
+    repo, _source = _init_same_source_packet_repo(tmp_path)
+    trace = repo / trace_rel
+    trace.parent.mkdir(parents=True)
+    trace.write_bytes(b"must not be exported from invalid raw artifact")
+
+    # Create an attachment inside test-results/ and reference it from the raw artifact
+    # before injecting the duplicate errors key; collector must neither archive the
+    # malformed raw file nor export its attachment.
+    pw_path = repo / RAW_PLAYWRIGHT_PATH
+    pw_artifact = json.loads(pw_path.read_text(encoding="utf-8"))
+    pw_artifact["payload"]["suites"][0]["specs"][0]["tests"][0]["results"][0][
+        "attachments"
+    ] = [{"name": "trace", "contentType": "application/zip", "path": str(trace)}]
+    pw_artifact["payload_sha256"] = sha256_bytes(
+        canonical_json_bytes(pw_artifact["payload"])
+    )
+    seal_normalized(pw_artifact, "normalized_artifact_sha256")
+    text = json.dumps(pw_artifact, ensure_ascii=False, indent=2) + "\n"
+    mutated = text.replace(
+        '"stats": {',
+        '"errors": [{"message": "teardown boom"}], "errors": [],\n    "stats": {',
+        1,
+    )
+    assert mutated != text
+    pw_path.write_text(mutated, encoding="utf-8")
+
+    output = tmp_path / "archive"
+    manifest = collector.collect_evidence(repo, output, expect_complete=expect_complete)
+    assert (output / "collection.json").is_file()
+    assert not any(item["path"] == RAW_PLAYWRIGHT_PATH for item in manifest["files"])
+    assert not (output / "test-results").exists()
+    assert manifest["diagnostics"] == []
+    assert any(
+        item["path"] == RAW_PLAYWRIGHT_PATH and "duplicate JSON key 'errors'" in item["reason"]
+        for item in manifest["omitted"]
+    )
+    assert len(manifest["validation_errors"]) == 1
+    assert RAW_PLAYWRIGHT_PATH in manifest["validation_errors"][0]
+    assert "duplicate JSON key 'errors'" in manifest["validation_errors"][0]
+
+    cli_output = tmp_path / "cli-archive"
+    argv = ["collect_ci_product_e2e_evidence.py", "--output", str(cli_output)]
+    if expect_complete:
+        argv.append("--expect-complete")
+    monkeypatch.setattr(collector, "ROOT", repo)
+    monkeypatch.setattr(collector.sys, "argv", argv)
+    assert collector.main() == (1 if expect_complete else 0)
+    cli_manifest = json.loads((cli_output / "collection.json").read_text(encoding="utf-8"))
+    assert cli_manifest["validation_errors"] == manifest["validation_errors"]
+
+
+@pytest.mark.parametrize(
+    "raw_bytes,expected_fragment",
+    [
+        (b"\xff\xfe", "can't decode byte"),
+        (b'{"schema_version": "2.0.0", "bad": NaN}', "non-standard JSON constant NaN"),
+        (b'{"schema_version": "2.0.0", "bad": Infinity}', "non-standard JSON constant Infinity"),
+        (b"{broken json", "malformed JSON:"),
+    ],
+)
+@pytest.mark.parametrize("expect_complete", [False, True])
+def test_collector_rejects_strict_json_violations_in_receipt(
+    tmp_path: Path, raw_bytes: bytes, expected_fragment: str, expect_complete: bool
+) -> None:
+    repo, _source = _init_same_source_packet_repo(tmp_path)
+    (repo / RECEIPT_PATH).write_bytes(raw_bytes)
+    output = tmp_path / "archive"
+    manifest = collector.collect_evidence(repo, output, expect_complete=expect_complete)
+    assert (output / "collection.json").is_file()
+    assert not any(item["path"] == RECEIPT_PATH for item in manifest["files"])
+    assert any(
+        item["path"] == RECEIPT_PATH and expected_fragment in item["reason"]
+        for item in manifest["omitted"]
+    )
+    assert any(
+        RECEIPT_PATH in err and expected_fragment in err
+        for err in manifest["validation_errors"]
+    )
+
+
+def test_collector_rejects_boolean_exit_code_in_receipt(tmp_path: Path) -> None:
+    repo, source = _init_same_source_packet_repo(tmp_path)
+    receipt = {
+        "schema_version": collector.SCHEMA_VERSION,
+        "tested_source": source,
+        "status": "passed",
+        "exit_code": False,
+        "validation_errors": [],
+    }
+    seal_normalized(receipt, "normalized_receipt_sha256")
+    (repo / RECEIPT_PATH).write_text(json.dumps(receipt), encoding="utf-8")
+    manifest = collector.collect_evidence(repo, tmp_path / "archive", expect_complete=True)
+    assert any("receipt does not record a passing execution" in e for e in manifest["validation_errors"])
+
+
+@pytest.mark.parametrize("expect_complete", [False, True])
+def test_collector_cli_exit_code_and_manifest_on_invalid_input(
+    tmp_path: Path, monkeypatch, expect_complete: bool
+) -> None:
+    repo, _source = _init_same_source_packet_repo(tmp_path)
+    pw_path = repo / RAW_PLAYWRIGHT_PATH
+    text = pw_path.read_text(encoding="utf-8")
+    pw_path.write_text(
+        text.replace(
+            '"stats": {',
+            '"errors": [{"message": "teardown boom"}], "errors": [],\n    "stats": {',
+            1,
+        ),
+        encoding="utf-8",
+    )
+    output = tmp_path / "cli-archive"
+    argv = ["collect_ci_product_e2e_evidence.py", "--output", str(output)]
+    if expect_complete:
+        argv.append("--expect-complete")
+    monkeypatch.setattr(collector, "ROOT", repo)
+    monkeypatch.setattr(collector.sys, "argv", argv)
+    rc = collector.main()
+    assert rc == (1 if expect_complete else 0)
+    manifest = json.loads((output / "collection.json").read_text(encoding="utf-8"))
+    assert any(
+        RAW_PLAYWRIGHT_PATH in err and "duplicate JSON key 'errors'" in err
+        for err in manifest["validation_errors"]
+    )

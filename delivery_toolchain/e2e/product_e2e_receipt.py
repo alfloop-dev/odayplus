@@ -631,7 +631,7 @@ def _format_playwright_error_1_61(
         if "location" in current and location is not None and not isinstance(location, dict):
             return None
         chain.append(current)
-        if not raw_stack and not location:
+        if not raw_stack and location is None:
             break
         if "cause" in current and current["cause"] is not None:
             next_cause = current["cause"]
@@ -649,7 +649,7 @@ def _format_playwright_error_1_61(
         raw_snippet = node.get("snippet", "")
         location = node.get("location")
         head = raw_message or raw_value
-        if not raw_stack and not location:
+        if not raw_stack and location is None:
             cause_message = head
             continue
         if raw_stack:
@@ -685,11 +685,13 @@ def _playwright_error_is_first(error: dict[str, Any], first: Any) -> bool:
         else None
     )
     if error.get("location") is not None:
-        if not _locations_equal(first.get("location"), error["location"]):
+        if "location" not in first or not _locations_equal(first.get("location"), error["location"]):
+            return False
+    elif stack_location is not None:
+        if "location" not in first or not _is_exact_location(first["location"], stack_location):
             return False
     elif "location" in first:
-        if stack_location is None or not _is_exact_location(first["location"], stack_location):
-            return False
+        return False
     expected_plain = _format_playwright_error_1_61(error, colored=False)
     if expected_plain is None:
         return False
@@ -697,14 +699,31 @@ def _playwright_error_is_first(error: dict[str, Any], first: Any) -> bool:
     return message == expected_plain or message == expected_colored
 
 
-def _playwright_attempt_error_errors(attempt: dict[str, Any]) -> list[str]:
+def _is_full_playwright_report(payload: dict[str, Any]) -> bool:
+    """Identify full Playwright JSONReporter payloads where ``retry`` and ``errors`` are mandatory."""
+    config = payload.get("config")
+    return isinstance(config, dict) and any(
+        key in config for key in ("version", "rootDir", "configFile", "reporter")
+    )
+
+
+def _playwright_attempt_error_errors(
+    attempt: dict[str, Any],
+    *,
+    require_errors_field: bool = False,
+) -> list[str]:
     """Check ``error`` and ``errors``, which Playwright writes from one error list.
 
     ``error`` is the first entry and is left out when there is none, so its
     presence is what counts: a falsy value is still a value Playwright never writes.
     """
     problems: list[str] = []
-    listed = attempt.get("errors", [])
+    listed_present = "errors" in attempt
+    if require_errors_field and not listed_present:
+        problems.append("errors is missing")
+        listed: Any = []
+    else:
+        listed = attempt.get("errors", [])
     if not isinstance(listed, list):
         problems.append(f"errors must be a list, got {type(listed).__name__}")
     elif attempt.get("status") == "passed" and listed:
@@ -721,25 +740,32 @@ def _playwright_attempt_error_errors(attempt: dict[str, Any]) -> list[str]:
     elif attempt.get("status") == "passed":
         problems.append("passed with an error")
     else:
-        if isinstance(listed, list) and not (
-            listed and _playwright_error_is_first(error, listed[0])
-        ):
-            problems.append("error does not match the first entry of errors")
-        if "errorLocation" in attempt:
-            raw_stack = error.get("stack", "")
-            expected_error_location = (
-                _parse_playwright_error_stack(raw_stack)[2]
-                if isinstance(raw_stack, str) and raw_stack
-                else None
-            )
-            if expected_error_location is None or not _is_exact_location(
-                attempt["errorLocation"], expected_error_location
+        if not (require_errors_field and not listed_present):
+            if isinstance(listed, list) and not (
+                listed and _playwright_error_is_first(error, listed[0])
             ):
+                problems.append("error does not match the first entry of errors")
+        raw_stack = error.get("stack", "")
+        expected_error_location = (
+            _parse_playwright_error_stack(raw_stack)[2]
+            if isinstance(raw_stack, str) and raw_stack
+            else None
+        )
+        if expected_error_location is not None:
+            if "errorLocation" not in attempt:
+                problems.append("errorLocation is missing")
+            elif not _is_exact_location(attempt["errorLocation"], expected_error_location):
                 problems.append("errorLocation does not match error stack")
+        elif "errorLocation" in attempt:
+            problems.append("errorLocation does not match error stack")
     return problems
 
 
-def _playwright_result_status(test: dict[str, Any]) -> tuple[str, list[str]]:
+def _playwright_result_status(
+    test: dict[str, Any],
+    *,
+    require_attempt_fields: bool = False,
+) -> tuple[str, list[str]]:
     errors: list[str] = []
     if "results" not in test:
         return "malformed", ["test results is missing"]
@@ -764,7 +790,9 @@ def _playwright_result_status(test: dict[str, Any]) -> tuple[str, list[str]]:
         else:
             attempt_statuses.append(attempt_status)
         # Playwright numbers attempts by their position in ``results``.
-        if "retry" in item:
+        if require_attempt_fields and "retry" not in item:
+            errors.append(f"attempt {index} retry is missing")
+        elif "retry" in item:
             retry = item["retry"]
             if isinstance(retry, bool) or not isinstance(retry, int):
                 errors.append(
@@ -773,7 +801,10 @@ def _playwright_result_status(test: dict[str, Any]) -> tuple[str, list[str]]:
             elif retry != index:
                 errors.append(f"attempt {index} has retry {retry}, expected {index}")
         errors.extend(
-            f"attempt {index} {problem}" for problem in _playwright_attempt_error_errors(item)
+            f"attempt {index} {problem}"
+            for problem in _playwright_attempt_error_errors(
+                item, require_errors_field=require_attempt_fields
+            )
         )
 
     declared = test.get("status")
@@ -1109,6 +1140,7 @@ def parse_playwright_payload(
         payload
     )
     errors.extend(config_errors)
+    full_report = _is_full_playwright_report(payload)
 
     suites = payload.get("suites")
     if not isinstance(suites, list):
@@ -1181,7 +1213,9 @@ def parse_playwright_payload(
                     errors.append(f"duplicate normalized Playwright test id: {test_id}")
                     continue
                 seen_ids.add(test_id)
-                status, status_errors = _playwright_result_status(test)
+                status, status_errors = _playwright_result_status(
+                    test, require_attempt_fields=full_report
+                )
                 errors.extend(
                     f"{test_id}: {item}"
                     for item in (
