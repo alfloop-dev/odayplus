@@ -3094,7 +3094,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                 st = copy.deepcopy(state)
                 list_calls = [0]
 
-                def lists_1a(*args):
+                def lists_1a(*args, list_calls=list_calls, post_activity=post_activity):
                     list_calls[0] += 1
                     if list_calls[0] == 3:
                         self._git("push", "origin", f"HEAD:refs/heads/{branch_a}", cwd=ctx_a["worktree_path"])
@@ -3144,7 +3144,7 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
                 st = copy.deepcopy(ctx_b["state"])
                 list_calls = [0]
 
-                def lists_1b(*args, list3_result=list3_result):
+                def lists_1b(*args, list_calls=list_calls, list3_result=list3_result):
                     list_calls[0] += 1
                     if list_calls[0] == 2:
                         return {branch_a, "dev"}
