@@ -1256,14 +1256,23 @@ def entry_links(tmp_path: Path) -> dict[str, str]:
 
 
 def _run_launch(
-    command: str, links: dict[str, str], cwd: Path, *args: str, stdin: str = ""
+    command: str | list[str],
+    links: dict[str, str],
+    cwd: Path,
+    *args: str,
+    stdin: str = "",
+    env_extra: dict[str, str] | None = None,
+    uses_entry_url: bool = False,
 ) -> subprocess.CompletedProcess[str] | None:
     """Run ``node <command>``; None when this Node refuses ``--entry-url`` (Node 20)."""
-    node_args = [part.format(**links) for part in command.split(" ")]
+    raw_parts = command.split(" ") if isinstance(command, str) else command
+    node_args = [part.format(**links) for part in raw_parts]
     env = os.environ | {
         "ODP_VISUAL_AUDIT_USERNAME": SYNTH_USERNAME,
         "ODP_VISUAL_AUDIT_PASSWORD": SYNTH_PASSWORD,
     }
+    if env_extra:
+        env.update(env_extra)
     result = subprocess.run(
         ["node", *node_args, *args],
         input=stdin,
@@ -1275,13 +1284,30 @@ def _run_launch(
         timeout=60,
     )
     _assert_no_secrets_leaked(result.stdout, result.stderr)
-    if "--entry-url" in node_args and "bad option: --entry-url" in result.stderr:
+    # Only treat `--entry-url` refusal as unsupported when the option is actually enabled
+    # (never when `--entry-url` merely appears inside a quoted option value like NODE_OPTIONS).
+    if (
+        (uses_entry_url or "--entry-url" in node_args)
+        and result.returncode == 9
+        and result.stdout == ""
+        and (
+            "bad option: --entry-url" in result.stderr
+            or "--entry-url is not allowed in NODE_OPTIONS" in result.stderr
+        )
+    ):
         version = subprocess.run(["node", "--version"], capture_output=True, text=True, check=True)
         assert version.stdout.startswith("v20."), version.stdout
-        assert result.returncode == 9
-        assert result.stdout == ""
         return None
     return result
+
+
+def _expected_gate_contract() -> dict[str, Any]:
+    return {
+        "routes": sorted(GATE.REQUIRED_VISUAL_ROUTES),
+        "base_routes": sorted(GATE.REQUIRED_VISUAL_ROUTES - GATE.DATA_DEPENDENT_VISUAL_ROUTES),
+        "viewports": sorted(GATE.REQUIRED_VISUAL_VIEWPORTS),
+        "data_dependent_routes": sorted(GATE.DATA_DEPENDENT_VISUAL_ROUTES),
+    }
 
 
 @pytest.mark.parametrize(
@@ -1369,6 +1395,193 @@ def test_import_resumes_caller_whatever_argv_says(
     assert result.returncode == 0, result.stderr
     assert result.stdout == "caller-resumed\n"
     assert result.stderr == ""
+
+
+@pytest.fixture
+def round5_dirs(tmp_path: Path) -> dict[str, Any]:
+    """Paired A/B directories with colliding names, execArgv mutators, and #? symlinks."""
+    dir_a = tmp_path / "A"
+    dir_b = tmp_path / "B"
+    dir_a.mkdir()
+    dir_b.mkdir()
+
+    # Same-name collision (pure import): A/caller.mjs chdirs to B (where B/caller.mjs -> capture).
+    (dir_a / "caller.mjs").write_text(
+        f"process.chdir({json.dumps(str(dir_b))});\n"
+        f"await import({json.dumps(CAPTURE_SCRIPT.as_uri())});\n"
+        'console.log("caller-resumed");\n',
+        encoding="utf-8",
+    )
+    (dir_b / "caller.mjs").symlink_to(CAPTURE_SCRIPT)
+    (dir_a / "noop.mjs").write_text("", encoding="utf-8")
+
+    # Same-name collision (CLI): A/link.mjs -> capture, B/link.mjs is another file.
+    link_a = dir_a / "link.mjs"
+    link_a.symlink_to(CAPTURE_SCRIPT)
+    (dir_b / "link.mjs").write_text('console.log("other-file");\n', encoding="utf-8")
+    (dir_a / "preload-chdir.mjs").write_text(
+        f"process.chdir({json.dumps(str(dir_b))});\n"
+        f"await import({json.dumps(link_a.as_uri())});\n",
+        encoding="utf-8",
+    )
+
+    # execArgv mutations in both directions.
+    (dir_a / "preload-clear-exec.mjs").write_text(
+        "process.execArgv = [];\n"
+        f"await import({json.dumps(link_a.as_uri())});\n",
+        encoding="utf-8",
+    )
+    (dir_a / "preload-clear-and-chdir.mjs").write_text(
+        "process.execArgv = [];\n"
+        f"process.chdir({json.dumps(str(dir_b))});\n"
+        f"await import({json.dumps(link_a.as_uri())});\n",
+        encoding="utf-8",
+    )
+    (dir_a / "grow-exec.mjs").write_text(
+        'import { pathToFileURL } from "node:url";\n'
+        'process.execArgv.push("--dummy");\n'
+        "await import(pathToFileURL(process.argv[2]).href);\n"
+        'console.log("caller-resumed");\n',
+        encoding="utf-8",
+    )
+
+    # Special `#?` symlink and plain caller for NODE_OPTIONS / --entry-url cross-checks.
+    special_link = dir_a / "audit #?link.mjs"
+    special_link.symlink_to(CAPTURE_SCRIPT)
+    (dir_a / "plain.mjs").write_text('console.log("caller-resumed");\n', encoding="utf-8")
+
+    return {
+        "dir_a": dir_a,
+        "dir_b": dir_b,
+        "script": str(CAPTURE_SCRIPT),
+        "script_url": CAPTURE_SCRIPT.as_uri(),
+        "link_a": str(link_a),
+        "link_a_url": link_a.as_uri(),
+        "special_name": special_link.name,
+        "special_url": special_link.as_uri(),
+    }
+
+
+def test_round5_startup_identity_cli_modes(round5_dirs: dict[str, Any]) -> None:
+    """CLI startup stays authoritative across chdir, cleared execArgv, quoted flags, and entry-url."""
+    direct = _run_node_capture(["--print-contract"])
+    assert direct.returncode == 0, direct.stderr
+    assert direct.stderr == ""
+    expected_contract = _expected_gate_contract()
+    assert json.loads(direct.stdout) == expected_contract
+
+    dir_a: Path = round5_dirs["dir_a"]
+    special_name: str = round5_dirs["special_name"]
+    special_url: str = round5_dirs["special_url"]
+    script_url: str = round5_dirs["script_url"]
+
+    cli_cases: list[tuple[str, list[str], dict[str, str] | None, bool]] = [
+        ("preload-chdir-same-name", ["--import=./preload-chdir.mjs", "link.mjs"], None, False),
+        ("preload-clear-exec", ["--import=./preload-clear-exec.mjs", "link.mjs"], None, False),
+        (
+            "preload-clear-and-chdir",
+            ["--import=./preload-clear-and-chdir.mjs", "link.mjs"],
+            None,
+            False,
+        ),
+        (
+            "node-options-title-eq-quoted",
+            [f"--import={special_url}", special_name],
+            {"NODE_OPTIONS": '--title="review --entry-url title"'},
+            False,
+        ),
+        (
+            "node-options-title-space-quoted",
+            [f"--import={special_url}", special_name],
+            {"NODE_OPTIONS": '--title "review --entry-url title"'},
+            False,
+        ),
+        (
+            "cli-title-separate-arg",
+            ["--title", "review --entry-url title", f"--import={special_url}", special_name],
+            None,
+            False,
+        ),
+        (
+            "real-entry-url-env-special",
+            ["--no-warnings", f"--import={special_url}", special_url],
+            {"NODE_OPTIONS": "--entry-url"},
+            True,
+        ),
+        (
+            "real-entry-url-env-special-query-hash",
+            ["--no-warnings", f"--import={special_url}?q=1#h", f"{special_url}?q=1#h"],
+            {"NODE_OPTIONS": "--entry-url"},
+            True,
+        ),
+        (
+            "real-entry-url-env-negated",
+            ["--no-warnings", "--no-entry-url", f"--import={special_url}", special_name],
+            {"NODE_OPTIONS": "--entry-url"},
+            True,
+        ),
+        (
+            "preserve-symlinks-main-preload-distinct-url",
+            ["--preserve-symlinks-main", f"--import={script_url}", "link.mjs"],
+            None,
+            False,
+        ),
+    ]
+
+    for label, cmd, env_extra, uses_entry_url in cli_cases:
+        missing = _run_launch(
+            cmd, {}, dir_a, env_extra=env_extra, uses_entry_url=uses_entry_url
+        )
+        if missing is None:
+            continue
+        assert missing.returncode == 2, f"{label}: rc={missing.returncode} stderr={missing.stderr}"
+        assert missing.stdout == "", label
+        assert missing.stderr.startswith("capture_visual_audit: --base-url is required"), label
+
+        printed = _run_launch(
+            cmd,
+            {},
+            dir_a,
+            "--print-contract",
+            env_extra=env_extra,
+            uses_entry_url=uses_entry_url,
+        )
+        assert printed is not None, label
+        assert printed.returncode == 0, f"{label}: rc={printed.returncode} stderr={printed.stderr}"
+        assert printed.stderr == "", label
+        assert printed.stdout == direct.stdout, label
+        assert json.loads(printed.stdout) == expected_contract, label
+
+
+@pytest.mark.parametrize("args", [(), ("--print-contract",)], ids=["bare", "print-contract"])
+def test_round5_startup_identity_import_modes(
+    round5_dirs: dict[str, Any], args: tuple[str, ...]
+) -> None:
+    """Pure imports resume the caller across chdir collisions, grown execArgv, and entry-url."""
+    dir_a: Path = round5_dirs["dir_a"]
+    link_a_url: str = round5_dirs["link_a_url"]
+    import_cases: list[tuple[str, list[str], dict[str, str] | None, bool]] = [
+        ("caller-chdir-same-name", ["caller.mjs"], None, False),
+        ("caller-chdir-same-name-with-noop-preload", ["--import=./noop.mjs", "caller.mjs"], None, False),
+        ("grow-exec-script", ["grow-exec.mjs", round5_dirs["script"]], None, False),
+        ("grow-exec-link", ["grow-exec.mjs", round5_dirs["link_a"]], None, False),
+        (
+            "real-entry-url-env-plain-import",
+            ["--no-warnings", f"--import={link_a_url}", "./plain.mjs", link_a_url],
+            {"NODE_OPTIONS": "--entry-url"},
+            True,
+        ),
+    ]
+
+    for label, cmd, env_extra, uses_entry_url in import_cases:
+        result = _run_launch(
+            cmd, {}, dir_a, *args, env_extra=env_extra, uses_entry_url=uses_entry_url
+        )
+        if result is None:
+            continue
+        assert result.returncode == 0, f"{label}: rc={result.returncode} stderr={result.stderr}"
+        assert result.stdout == "caller-resumed\n", label
+        assert result.stderr == "", label
 
 
 def test_print_contract_matches_gate_without_duplicating_route_list() -> None:
