@@ -955,6 +955,77 @@ def _quota_exit_fences_itself(
     )
 
 
+def _stop_exiting_writers(config: dict[str, Any], state: dict[str, Any], worker: dict[str, Any]) -> None:
+    """Tell what is left of an ending run to stop, and record once that its exit waits."""
+    # Writers are also found by checkout, so another live run there is not ours to stop.
+    if not any(
+        isinstance(other, dict)
+        and other_id != worker.get("run_id")
+        and str(other.get("task_id") or "") == str(worker.get("task_id") or "")
+        and (pid_is_alive(other.get("pid")) or pid_is_alive(other.get("child_pid")))
+        for other_id, other in (state.get("workers") or {}).items()
+    ):
+        terminate_worker_writers(worker)
+    if not worker.get("exit_waits_for_writers_since"):
+        worker["exit_waits_for_writers_since"] = utc_now()
+        write_activity_log(
+            config,
+            {
+                "type": "worker_exit_waits_for_writers",
+                "provider": worker.get("provider"),
+                "task_id": worker.get("task_id"),
+                "message": "Run ended with writers still alive in its checkout; it stays active until they exit.",
+                "worker_run_id": worker.get("run_id"),
+            },
+        )
+
+
+def _has_pending_approval(config: dict[str, Any], worker: dict[str, Any]) -> bool:
+    """Whether a decision is open for this run now; the tick read the queue earlier."""
+    return any(
+        item.get("worker_run_id") == worker.get("run_id")
+        for item in load_approval_state(config).get("pending", [])
+    )
+
+
+def _stop_hung_worker(config: dict[str, Any], worker: dict[str, Any], reason: str) -> None:
+    """Ask a hung run to stop, without settling it.
+
+    It can still write until it is gone, so what it leaves is backed up, sealed
+    and settled by the path every dead stalled run takes. The request is stored
+    on the run: neither late output nor a restart withdraws it.
+    """
+    if _has_pending_approval(config, worker):
+        # It is waiting for a decision. The next poll parks it.
+        return
+    terminate_worker_pid(worker.get("pid"))
+    worker["status"] = "stalled"
+    worker["supervisor_stop_reason"] = reason
+    write_activity_log(
+        config,
+        {
+            "type": "worker_stop_requested",
+            "provider": worker.get("provider"),
+            "task_id": worker.get("task_id"),
+            "message": reason,
+            "worker_run_id": worker.get("run_id"),
+        },
+    )
+    console_log(
+        f"worker stop requested: task={worker.get('task_id')} provider={worker.get('provider')} "
+        f"run={worker.get('run_id')} reason={reason}",
+        quiet=SUPERVISOR_LOG_QUIET,
+    )
+
+
+def _stopped_run_is_held(config: dict[str, Any], state: dict[str, Any], worker: dict[str, Any]) -> bool:
+    """Whether a run told to stop may not be sealed or settled yet."""
+    if worker_writers_are_alive(worker):
+        _stop_exiting_writers(config, state, worker)
+        return True
+    return _has_pending_approval(config, worker)
+
+
 def _owner_exit_has_live_writers(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -974,27 +1045,7 @@ def _owner_exit_has_live_writers(
         or (worker.get("status") in OWNER_EXIT_STATUSES and _quota_exit_fences_itself(config, worker, task))
     ):
         return False
-    # Writers are also found by checkout, so another live run there is not ours to stop.
-    if not any(
-        isinstance(other, dict)
-        and other_id != worker.get("run_id")
-        and str(other.get("task_id") or "") == str(worker.get("task_id") or "")
-        and (pid_is_alive(other.get("pid")) or pid_is_alive(other.get("child_pid")))
-        for other_id, other in (state.get("workers") or {}).items()
-    ):
-        terminate_worker_writers(worker)
-    if not worker.get("exit_waits_for_writers_since"):
-        worker["exit_waits_for_writers_since"] = utc_now()
-        write_activity_log(
-            config,
-            {
-                "type": "worker_exit_waits_for_writers",
-                "provider": worker.get("provider"),
-                "task_id": worker.get("task_id"),
-                "message": "Owner run ended with writers still alive in its checkout; it stays active until they exit.",
-                "worker_run_id": worker.get("run_id"),
-            },
-        )
+    _stop_exiting_writers(config, state, worker)
     return True
 
 
@@ -1013,13 +1064,13 @@ def _proven_time(value: Any) -> datetime | None:
     return moment if moment is not None and moment.tzinfo is not None else None
 
 
-def _review_return_hold(
+def _owner_run_hold(
     config: dict[str, Any],
     state: dict[str, Any],
     worker: dict[str, Any],
     task: dict[str, Any],
 ) -> str | None:
-    """Why this run may not take its review back, whatever its seal says, or None.
+    """Why this run may not answer for its card and checkout, whatever its seal says, or None.
 
     Every answer comes from the canonical card, the queue, the approval store,
     the process table and Git as they are now. Anything unproven keeps the card
@@ -1027,7 +1078,8 @@ def _review_return_hold(
     """
     run_id = worker.get("run_id")
     task_id = str(worker.get("task_id") or "")
-    if str(task.get("approved_head") or "").strip() or runtime_ai_status.current_pre_review(task):
+    in_review = str(task.get("status") or "").lower() == "review"
+    if in_review and (str(task.get("approved_head") or "").strip() or runtime_ai_status.current_pre_review(task)):
         return "review_already_decided"
     if (
         task_is_human_gate(task)
@@ -1050,7 +1102,9 @@ def _review_return_hold(
     submitted_at = None
     # An exit this poll saw itself may leave a card that names no candidate at
     # all. A run settled earlier has to prove which submission its seal is about.
-    if submission is not None or str(worker.get("status") or "").lower() in TERMINAL_WORKER_STATUSES:
+    if in_review and (
+        submission is not None or str(worker.get("status") or "").lower() in TERMINAL_WORKER_STATUSES
+    ):
         if not review_submission_is_complete(config, task):
             return "submission_incomplete"
         # A helper submits under its own name and its claim is gone afterwards.
@@ -1220,7 +1274,7 @@ def _return_unsealed_review_to_owner(
         # Recorded even if something holds the card now, so that a later poll can
         # judge this same seal again once that is over.
         record_unsealed_worker_handoff(config, state, worker, task, seal)
-    refusal = _review_return_hold(config, state, worker, task)
+    refusal = _owner_run_hold(config, state, worker, task)
     if refusal is None and block is not None:
         seal, mismatch = _recorded_seal(config, state, worker, task, block)
         refusal = f"seal_mismatch:{mismatch}" if mismatch else None
@@ -1251,6 +1305,165 @@ def _return_unsealed_review_to_owner(
             },
         )
     return False, taken
+
+
+# Holds that end by themselves. Every other refusal of a settled run is final.
+_PASSING_OWNER_RUN_HOLDS = frozenset(
+    {"held_for_human", "helper_claim_present", "another_run_in_flight", "pending_approval", "writer_alive"}
+)
+
+
+def _settled_write_evidence_gap(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    worker: dict[str, Any],
+    task: dict[str, Any],
+) -> str | None:
+    """The missing or contradicted record that this run wrote the dirt now in its checkout, or None.
+
+    Nobody sealed that checkout when the run ended, so the seal taken now is only
+    as good as what was recorded while it ran: its lease, its protection, the
+    last verified observation, and its start and end. The change time of each
+    dirty file has to fall between those two; unlike mtime it cannot be set back.
+    """
+    metadata = (worker.get("request_snapshot") or {}).get("metadata")
+    metadata = metadata if isinstance(metadata, dict) else {}
+    if any(
+        not worker.get(field) or metadata.get(field) != worker[field]
+        for field in ("workspace_path", "workspace_branch")
+    ):
+        return "dispatch_workspace_mismatch"
+    workspace_task_id = str(metadata.get("workspace_task_id") or worker.get("task_id") or "")
+    lease = ((state.get("worker_worktrees") or {}).get("leases") or {}).get(workspace_task_id)
+    if not isinstance(lease, dict):
+        return "lease_record_missing"
+    if (
+        not worker.get("queue_event_id")
+        or lease.get("last_queue_event_id") != worker["queue_event_id"]
+        or lease.get("path") != worker["workspace_path"]
+        or lease.get("branch") != worker["workspace_branch"]
+    ):
+        return "lease_is_not_this_run"
+    try:
+        protected_paths = worker_workspace.normalize_protected_paths(metadata.get("protected_paths"))
+        if protected_paths != worker_workspace.task_protected_paths(task):
+            return "protected_policy_drift"
+        frozen_base = worker_workspace.frozen_task_base(task)
+    except worker_workspace.ProtectedPathPolicyError:
+        return "protected_policy_invalid"
+
+    started_at = _proven_time(worker.get("started_at"))
+    ended_at = _proven_time(worker.get("runner_finished_at")) or _proven_time(worker.get("last_event_at"))
+    if started_at is None or ended_at is None:
+        return "run_time_unproven"
+    observed = worker.get("worktree_activity")
+    if not isinstance(observed, dict) or observed.get("status") != "verified":
+        return "no_verified_observation"
+    if not observed.get("dirty_path_count") or not observed.get("dirty_mtime_at"):
+        return "no_dirt_observed"
+    probe = dict(worker)
+    observe_worker_worktree_activity(config, state, probe, task)
+    current = probe["worktree_activity"]
+    if current.get("status") != "verified":
+        return f"checkout_unverified:{current.get('reason')}"
+    for field in ("head_sha", "dirty_path_count", "dirty_mtime_at"):
+        if current.get(field) != observed.get(field):
+            return f"changed_since_observation:{field}"
+
+    workspace = Path(str(worker["workspace_path"]))
+    with worker_workspace._without_optional_git_locks():
+        inspection = worker_workspace.inspect_worktree(
+            workspace,
+            materialized_paths=worker_workspace._worker_materialized_context_paths(state, worker),
+            protected_paths=protected_paths,
+            frozen_base=frozen_base,
+        )
+    if inspection.kind != "owner_dirty":
+        return f"not_owner_dirt:{inspection.kind}"
+    for _code, rel_path in inspection.blocking_entries:
+        try:
+            changed_at = datetime.fromtimestamp((workspace / rel_path).lstat().st_ctime, tz=UTC)
+        except (OSError, OverflowError, ValueError):
+            # A deletion leaves nothing that says when it happened.
+            return f"write_time_unproven:{rel_path}"
+        # Records carry whole seconds.
+        if not started_at <= changed_at < ended_at + timedelta(seconds=1):
+            return f"written_outside_the_run:{rel_path}"
+    return None
+
+
+def _recover_settled_owner_work(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    worker: dict[str, Any],
+    task_map: dict[str, dict[str, Any]],
+) -> bool:
+    """Seal, once, what a run left that was settled before anything was saved.
+
+    Older polls settled a hung run in the tick that signalled it, so its owner
+    can never lease that dirty checkout again. The queue event is not needed and
+    never recreated; the board and the run's own outcome stay as they are.
+    """
+    task_id = str(worker.get("task_id") or "")
+    if (
+        str(worker.get("status") or "").lower() != "failed"
+        or worker.get("exit_preservation_judged")
+        or worker.get("progress_outcome") == "handoff_seal_rejected"
+        or str(worker.get("workspace_mode") or "") != "isolated_worktree"
+        or _own_handoff_block(state, worker) is not None
+        or str((task_map.get(task_id) or {}).get("status") or "").lower() not in {"todo", "in_progress"}
+        or not worker_workspace._dead_owner_continuation_eligible(config, worker, task_map.get(task_id))
+    ):
+        return False
+    started_at = _proven_time(worker.get("started_at"))
+    for other in (state.get("workers") or {}).values():
+        if other is worker or not isinstance(other, dict) or str(other.get("task_id") or "") != task_id:
+            continue
+        other_started_at = _proven_time(other.get("started_at"))
+        if (
+            started_at is not None
+            and other_started_at is not None
+            and other_started_at > started_at
+            and worker_workspace._dead_owner_continuation_eligible(config, other, task_map[task_id])
+        ):
+            # Plain history: the newer run answers for the checkout.
+            return False
+    # This poll's board may be older than the run's last write.
+    task = worker_workspace.canonical_task_record(config, task_id)
+    if (
+        not isinstance(task, dict)
+        or str(task.get("status") or "").lower() not in {"todo", "in_progress"}
+        or not worker_workspace._dead_owner_continuation_eligible(config, worker, task)
+    ):
+        return False
+    refusal = _owner_run_hold(config, state, worker, task)
+    if refusal is None:
+        refusal = _settled_write_evidence_gap(config, state, worker, task)
+        if refusal is None:
+            preserve_dead_worker_worktree(config, state, worker, task=task, trigger="settled_handoff_recovery")
+            if _own_handoff_block(state, worker) is None:
+                refusal = "seal_refused"
+    if refusal not in _PASSING_OWNER_RUN_HOLDS:
+        worker["exit_preservation_judged"] = True
+    if refusal is None:
+        worker["handoff_recovery_refusal"] = None
+        return True
+    if worker.get("handoff_recovery_refusal") == refusal:
+        return False
+    worker["handoff_recovery_refusal"] = refusal
+    if refusal != "no_dirt_observed":
+        write_activity_log(
+            config,
+            {
+                "type": "worker_handoff_recovery_refused",
+                "provider": worker.get("provider"),
+                "task_id": worker.get("task_id"),
+                "message": f"Unsaved work of a settled owner run was left as it is: {refusal}.",
+                "worker_run_id": worker.get("run_id"),
+                "reason": refusal,
+            },
+        )
+    return True
 
 
 @_entrypoint
@@ -1375,6 +1588,7 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
                         task=task_map.get(str(worker.get("task_id") or "")),
                         trigger="runner_failed",
                     )
+                    worker["exit_preservation_judged"] = True
                 failure_reason = str(worker.get("last_error") or GENERIC_WORKER_EXIT_REASON)
                 finalize_queue_event_record(config, state, worker, "failed", failure_reason)
                 changed = True
@@ -1393,6 +1607,8 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
                         or worker.get("handoff_return_refusal") != refusal
                     )
                 ):
+                    changed = True
+                elif _recover_settled_owner_work(config, state, worker, task_map):
                     changed = True
                 continue
         previous_last_event_at = worker.get("last_event_at")
@@ -1485,7 +1701,8 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
             # wrapper exits. Stop a lingering wrapper before preserving the
             # worktree so no process can write while it is being copied.
             terminate_worker_pid(worker.get("pid"))
-        alive = process_alive and not runner_reports_failure
+        stop_reason = worker.get("supervisor_stop_reason")
+        alive = process_alive and not runner_reports_failure and not stop_reason
         worktree_preserved = False
         observed_task = task_map.get(str(worker.get("task_id") or ""))
         writers_remain = False
@@ -1501,7 +1718,11 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
                 # processes exit instead of killing, reaping, or failing it.
                 writers_remain = True
             elif worker.get("status") in OWNER_EXIT_STATUSES:
-                writers_remain = _owner_exit_has_live_writers(config, state, worker, observed_task)
+                writers_remain = (
+                    _stopped_run_is_held(config, state, worker)
+                    if stop_reason
+                    else _owner_exit_has_live_writers(config, state, worker, observed_task)
+                )
                 if not writers_remain:
                     # This poll read the board before it saw the exit, and the run may
                     # have submitted in between. Its writers are gone, so what the
@@ -1584,6 +1805,7 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
                 trigger=trigger,
             )
             worktree_preserved = True
+            current_worker["exit_preservation_judged"] = True
 
         if writers_remain:
             changed = True
@@ -1683,7 +1905,9 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
                 queue_status = "completed"
             else:
                 worker["status"] = "failed"
-                message = "Reaped dead stalled worker with no durable task progress; capacity released for redispatch."
+                message = stop_reason or (
+                    "Reaped dead stalled worker with no durable task progress; capacity released for redispatch."
+                )
                 worker["last_error"] = message
                 queue_status = "failed"
             worker["last_event_at"] = utc_now()
@@ -2127,6 +2351,9 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
                     if resumed:
                         for field in ("runner_status", "exit_code", "runner_finished_at", "runner_signal", "signal"):
                             worker.pop(field, None)
+                        # None, not pop: the saved copy would bring them back.
+                        worker["supervisor_stop_reason"] = None
+                        worker["exit_preservation_judged"] = None
                         # Only a session that actually started again is reported
                         # as resumed; a refused one is failed below instead.
                         write_activity_log(
@@ -2247,28 +2474,11 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
             if hard_inactivity_after > 0 and disk_activity_dt is not None:
                 inactive_seconds = (now - disk_activity_dt.astimezone(UTC)).total_seconds()
                 if inactive_seconds >= hard_inactivity_after:
-                    terminate_worker_pid(worker.get("pid"))
-                    worker["status"] = "failed"
-                    worker["last_event_at"] = utc_now()
-                    worker["last_error"] = (
-                        f"Worker produced no storage activity for {int(inactive_seconds)} seconds "
-                        "while still reporting heartbeats; terminated for redispatch."
-                    )
-                    write_activity_log(
+                    _stop_hung_worker(
                         config,
-                        {
-                            "type": "worker_failed",
-                            "provider": worker.get("provider"),
-                            "task_id": worker.get("task_id"),
-                            "message": worker["last_error"],
-                            "worker_run_id": worker["run_id"],
-                        },
-                    )
-                    finalize_queue_event_record(config, state, worker, "failed", worker["last_error"])
-                    console_log(
-                        f"worker terminated after hard inactivity: task={worker.get('task_id')} "
-                        f"provider={worker.get('provider')} run={worker.get('run_id')}",
-                        quiet=SUPERVISOR_LOG_QUIET,
+                        worker,
+                        f"Worker produced no storage activity for {int(inactive_seconds)} seconds "
+                        "while still reporting heartbeats; terminated for redispatch.",
                     )
                     changed = True
                     continue
@@ -2285,24 +2495,11 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
                 last_dt = max(activity_times)
                 stalled_for_seconds = (now - last_dt).total_seconds()
                 if worker.get("status") == "stalled" and stalled_for_seconds >= stall_after * 2:
-                    terminate_worker_pid(worker.get("pid"))
-                    worker["status"] = "failed"
-                    worker["last_event_at"] = utc_now()
-                    worker["last_error"] = f"Worker remained stalled for {int(stalled_for_seconds)} seconds and was terminated for redispatch."
-                    write_activity_log(
+                    _stop_hung_worker(
                         config,
-                        {
-                            "type": "worker_failed",
-                            "provider": worker.get("provider"),
-                            "task_id": worker.get("task_id"),
-                            "message": worker["last_error"],
-                            "worker_run_id": worker["run_id"],
-                        },
-                    )
-                    finalize_queue_event_record(config, state, worker, "failed", worker["last_error"])
-                    console_log(
-                        f"worker terminated after extended stall: task={worker.get('task_id')} provider={worker.get('provider')} run={worker.get('run_id')}",
-                        quiet=SUPERVISOR_LOG_QUIET,
+                        worker,
+                        f"Worker remained stalled for {int(stalled_for_seconds)} seconds "
+                        "and was terminated for redispatch.",
                     )
                     changed = True
                     continue

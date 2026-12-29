@@ -109,8 +109,9 @@ class HardInactivityTerminationTests(unittest.TestCase):
         worker.update(overrides)
         return worker
 
-    def _poll(self, worker: dict, *, hard_inactivity_seconds=None) -> str:
-        state = {
+    def _poll(self, worker: dict, *, hard_inactivity_seconds=None, exits: bool = False) -> str:
+        """The status after one poll, or after the next one if the process ``exits`` in between."""
+        self.state = state = {
             "workers": {"run-1": copy.deepcopy(worker)},
             "queue": {"events": {"evt-1": {"status": "started"}}},
             "provider_guardrails": {"dispatch_pauses": {}, "task_failure_streaks": {}},
@@ -125,7 +126,7 @@ class HardInactivityTerminationTests(unittest.TestCase):
         patches = [
             # The check only applies to a live worker; a dead one is settled by
             # the existing missing-process path instead.
-            mock.patch.object(supervisor, "pid_is_alive", return_value=True),
+            mock.patch.object(supervisor, "pid_is_alive", side_effect=lambda pid: self.process_alive),
             mock.patch.object(supervisor, "terminate_worker_pid", return_value=True),
             mock.patch.object(supervisor, "load_status", return_value=STATUS),
             mock.patch.object(worker_lifecycle, "load_status", return_value=STATUS, create=True),
@@ -134,10 +135,14 @@ class HardInactivityTerminationTests(unittest.TestCase):
             mock.patch.object(supervisor, "write_activity_log"),
             mock.patch.object(supervisor, "console_log"),
         ]
+        self.process_alive = True
         for patch in patches:
             patch.start()
         try:
             supervisor.poll_workers(config, state)
+            if exits:
+                self.process_alive = False
+                supervisor.poll_workers(config, state)
         finally:
             for patch in patches:
                 patch.stop()
@@ -145,7 +150,14 @@ class HardInactivityTerminationTests(unittest.TestCase):
 
     def test_worker_silent_on_disk_for_an_hour_is_terminated(self) -> None:
         worker = self._worker(last_disk_activity_at=_ago(3700))
-        self.assertEqual(self._poll(worker, hard_inactivity_seconds=3600), "failed")
+        # Told to stop, but it may still write: the run and its event stay open.
+        self.assertEqual(self._poll(worker, hard_inactivity_seconds=3600), "stalled")
+        self.assertIn("no storage activity", self.state["workers"]["run-1"]["supervisor_stop_reason"])
+        self.assertEqual(self.state["queue"]["events"]["evt-1"]["status"], "started")
+        # Settled once it is gone, for the reason it was stopped.
+        self.assertEqual(self._poll(worker, hard_inactivity_seconds=3600, exits=True), "failed")
+        self.assertIn("no storage activity", self.state["workers"]["run-1"]["last_error"])
+        self.assertEqual(self.state["queue"]["events"]["evt-1"]["status"], "failed")
 
     def test_worker_writing_recently_survives(self) -> None:
         """A slow worker that still touches storage must not be reclaimed."""

@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import ExitStack
 from datetime import UTC, datetime, timedelta
@@ -7759,6 +7760,392 @@ class TerminalLocalHandoffPollTests(unittest.TestCase):
         self.assertEqual(classify(worker, ready, terminal_statuses={"done"}, local_handoff_verified=True), "no_progress")
         review = {"request_snapshot": {"reason": "review_ready_dispatch", "metadata": {"task": {"id": "T"}}}}
         self.assertEqual(classify(review, {**task, "status": "review"}, terminal_statuses={"done"}, local_handoff_verified=True), "no_progress")
+
+
+class HungOwnerExitTests(unittest.TestCase):
+    """A run stopped for being hung leaves its owner work that can be resumed.
+
+    First seen on DEV-FIX-566894C65FA2F9DD: the poll signalled the stalled owner
+    and settled its event in the same tick, so nobody backed up or sealed the two
+    edited files and every later lease was refused. Real checkout, real runner,
+    real lease gate.
+    """
+
+    TASK_ID = TerminalLocalHandoffPollTests.TASK_ID
+    BRANCH = TerminalLocalHandoffPollTests.BRANCH
+    setUp = TerminalLocalHandoffPollTests.setUp
+    _write_board = TerminalLocalHandoffPollTests._write_board
+    _set_task = TerminalLocalHandoffPollTests._set_task
+    _commit = TerminalLocalHandoffPollTests._commit
+    _prepare = TerminalLocalHandoffPollTests._dispatch
+    _poll = TerminalLocalHandoffPollTests._poll
+
+    KINDS = {
+        "stalled": ({"stall_after_seconds": 0, "hard_inactivity_seconds": 0}, "remained stalled"),
+        "silent on disk": ({"stall_after_seconds": 9000, "hard_inactivity_seconds": 0.001}, "no storage activity"),
+    }
+    # Two files change. After the stop signal it writes again, but only once the test lets it go.
+    HUNG_OWNER = (
+        "import pathlib, signal, sys, time\n"
+        "tree = pathlib.Path(sys.argv[1])\n"
+        "def stop(*_):\n"
+        "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "    while not pathlib.Path(sys.argv[3]).exists(): time.sleep(0.05)\n"
+        "    (tree / 'README.md').write_text('finished edit\\n'); (tree / 'late.py').write_text('late = 1\\n')\n"
+        "    sys.exit(143)\n"
+        "signal.signal(signal.SIGTERM, stop); (tree / 'README.md').write_text('half an edit\\n')\n"
+        "pathlib.Path(sys.argv[2]).touch(); time.sleep(120)\n"
+    )
+
+    # -- fixture ---------------------------------------------------------
+
+    @staticmethod
+    def _at(seconds: int) -> str:
+        return (datetime.now(UTC) + timedelta(seconds=seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def _in_progress_run(self, *, pushed: bool = True) -> None:
+        self._prepare()
+        self.worker["request_snapshot"]["reason"] = "owned_in_progress_dispatch"
+        self.worker["started_at"] = self._at(-5)
+        if pushed:
+            self._commit()
+            _git_run(self.worktree, "push", "--quiet", "origin", self.BRANCH)
+            supervisor.runtime_ai_status._TASK_SHA_CACHE.clear()
+        self.head = _git_run(self.worktree, "rev-parse", "HEAD")
+
+    def _start_hung_owner(self) -> None:
+        ready, self.may_exit = self.root / "ready", self.root / "may-exit"
+        marker = self.root / "hung-status.json"
+        env = {key: value for key, value in os.environ.items() if not key.startswith(("ORCH_", "PANTHEON_"))}
+        config = json.loads((THIS_DIR / "config.example.json").read_text(encoding="utf-8"))
+        (self.root / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        self.runner, _ = supervisor.spawn_background_process(
+            [sys.executable, "-c", self.HUNG_OWNER, str(self.worktree), str(ready), str(self.may_exit)],
+            cwd=self.worktree,
+            log_path=self.root / "hung.log",
+            env={**env, "ORCH_CONFIG_PATH": str(self.root / "config.json")},
+            run_id="run-1",
+            heartbeat_path=self.root / "hung-heartbeat.json",
+            status_path=marker,
+        )
+        self.addCleanup(self._end_hung_owner)
+        self.worker.update(
+            pid=self.runner.pid, runner_status_path=str(marker), last_event_at=self._at(-3600),
+            last_disk_activity_at=self._at(-7200),
+        )
+        deadline = time.monotonic() + 60
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(ready.exists())
+
+    def _end_hung_owner(self) -> None:
+        for pid in supervisor.worker_writer_pids({"pid": self.runner.pid, "workspace_path": str(self.worktree)}):
+            os.kill(pid, signal.SIGKILL)
+        self.runner.wait()
+
+    def _poll_until_stopped(self) -> None:
+        for _ in range(8):
+            self._poll()
+            if self.worker.get("supervisor_stop_reason") or self.worker["status"] == "failed":
+                return
+        self.fail(f"the hung run was never stopped: {self.worker['status']}")
+
+    def _wait_for_exit(self) -> None:
+        self.assertTrue(supervisor.worker_writers_are_alive(self.worker), "a writer must have outlived the stop so far")
+        self.may_exit.touch()
+        deadline = time.monotonic() + 60
+        while supervisor.worker_writers_are_alive(self.worker) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(supervisor.worker_writers_are_alive(self.worker))
+
+    def _activity(self, kind: str) -> list[dict[str, Any]]:
+        path = self.root / "activity.jsonl"
+        lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+        return [entry for entry in map(json.loads, lines) if entry.get("type") == kind]
+
+    def _backups(self) -> int:
+        folder = self.root / ".orchestrator" / "worktree-dirt-backups"
+        return len(list(folder.iterdir())) if folder.exists() else 0
+
+    def _block(self) -> dict[str, Any] | None:
+        return (self.state.get("worker_worktrees") or {}).get("handoff_blocks", {}).get(self.TASK_ID)
+
+    def _lease(self, agent: str = "Claude", reason: str = "owned_in_progress_dispatch") -> tuple[bool, str | None]:
+        request = DeliveryRequest(
+            agent_id=agent.lower(), provider=agent.lower(), delivery_mode="test", message="go",
+            task_id=self.TASK_ID, reason=reason, metadata={"task": dict(self.task)},
+        )
+        return supervisor.prepare_worker_workspace(
+            self.config, self.state, request, queue_event_id="evt-next", target_agent=agent, base_cache={}
+        )
+
+    def _assert_owner_alone_can_resume(self) -> None:
+        self.assertFalse(self._lease("Codex", "review_ready_dispatch")[0])
+        leased, message = self._lease()
+        self.assertTrue(leased, message)
+        self.assertEqual(_git_run(self.worktree, "rev-parse", "HEAD"), self.head)
+
+    def _queued(self) -> list[tuple[str, str]]:
+        lines = (self.root / "event_queue.jsonl").read_text(encoding="utf-8").splitlines()
+        return [(event["target_agent"], event["reason"]) for event in map(json.loads, lines)]
+
+    def _dispatch_round(self) -> None:
+        with (
+            mock.patch.object(supervisor, "scan_live_worker_pids_by_agent", return_value={}),
+            mock.patch.object(supervisor, "agent_auto_dispatch_block_reason", return_value=None),
+        ):
+            supervisor.dispatch_ready_tasks(self.config, self.state, provider_report={})
+
+    # -- the stop itself -------------------------------------------------
+
+    def test_hung_owner_is_settled_and_sealed_once_after_its_last_write(self) -> None:
+        for (kind, (limits, reason)), pushed in product(self.KINDS.items(), (True, False)):
+            with self.subTest(kind=kind, pushed=pushed):
+                self.setUp()
+                self.config["supervisor"] = limits
+                self._in_progress_run(pushed=pushed)
+                self._start_hung_owner()
+                self._poll_until_stopped()
+
+                # Told to stop, still writing: nothing is settled, saved or handed over.
+                for _ in range(2):
+                    self.assertEqual(self.worker["status"], "stalled")
+                    self.assertEqual(self.state["queue"]["events"]["evt-1"]["status"], "started")
+                    self.assertEqual((self._block(), self._backups()), (None, 0))
+                    self._poll()
+                self.assertFalse(self._lease()[0])
+
+                self._wait_for_exit()
+                backups = self._backups()  # a refused lease keeps its own copy
+                self._poll()
+                # A pushed commit is progress by the rule every dead stalled run is judged by.
+                outcome = "completed" if pushed else "failed"
+                self.assertEqual(self.worker["status"], outcome)
+                self.assertEqual(self.state["queue"]["events"]["evt-1"]["status"], outcome)
+                self.assertIn(reason, self.worker["supervisor_stop_reason"])
+                if not pushed:
+                    self.assertEqual(self.worker["last_error"], self.worker["supervisor_stop_reason"])
+                self.assertEqual((self.worktree / "README.md").read_text(encoding="utf-8"), "finished edit\n")
+                self.assertEqual((self._block()["reason"], self._block()["source_run_id"]), ("owner_dirty", "run-1"))
+                self.assertEqual(self._block()["head_sha"], self.head)
+
+                # Later polls and a restart add nothing.
+                sealed = dict(self._block())
+                self.state = json.loads(json.dumps(self.state))
+                supervisor.reconcile_runtime_on_boot(self.config, self.state)
+                for _ in range(3):
+                    self._poll()
+                self.assertEqual(self._block(), sealed)
+                self.assertEqual(self._backups(), backups + 1)
+                self.assertEqual(len(self._activity("worker_death_worktree_preserved")), 1)
+                self.assertEqual(len(self._activity("worker_stop_requested")), 1)
+                for _ in range(3):
+                    self._dispatch_round()
+                self.assertEqual(self._queued(), [("claude", "owned_in_progress_dispatch")])
+                self._assert_owner_alone_can_resume()
+
+    def test_restart_while_the_hung_owner_is_exiting_still_seals_it_once(self) -> None:
+        for exited_first in (True, False):
+            with self.subTest(exited_first=exited_first):
+                self.setUp()
+                self.config["supervisor"] = self.KINDS["stalled"][0]
+                self._in_progress_run()
+                self._start_hung_owner()
+                self._poll_until_stopped()
+                self.state = json.loads(json.dumps(self.state))
+                self.worker = self.state["workers"]["run-1"]
+                if exited_first:
+                    self._wait_for_exit()
+                supervisor.reconcile_runtime_on_boot(self.config, self.state)
+                self._poll()
+                if not exited_first:
+                    self.assertEqual((self.worker["status"], self._block()), ("stalled", None))
+                    self._wait_for_exit()
+                for _ in range(2):
+                    self._poll()
+                self.assertIn(self.worker["status"], {"completed", "failed"})
+                self.assertEqual(self._backups(), 1)
+                self._assert_owner_alone_can_resume()
+
+    def test_hung_run_waiting_for_a_decision_is_not_stopped_or_sealed(self) -> None:
+        self.config["supervisor"] = self.KINDS["silent on disk"][0]
+        pending = {"approval_id": "ap-1", "worker_run_id": "run-1", "status": "pending", "created_at": self._at(0)}
+        queue = self.root / "approval_queue.json"
+        undecided = json.dumps({"pending": [pending], "history": []})
+        self._in_progress_run()
+        self._start_hung_owner()
+        # The request lands after this tick read the queue.
+        read, first = supervisor.load_approval_state, [{"pending": [], "history": []}]
+        queue.write_text(undecided, encoding="utf-8")
+        with mock.patch.object(
+            supervisor, "load_approval_state", side_effect=lambda config: first.pop() if first else read(config)
+        ):
+            self._poll()
+        self.assertIsNone(self.worker.get("supervisor_stop_reason"))
+        self.assertEqual(self._activity("worker_stop_requested"), [])
+
+        # It lands after the stop: the run is held until someone decides.
+        queue.write_text(json.dumps({"pending": [], "history": []}), encoding="utf-8")
+        self._poll_until_stopped()
+        queue.write_text(undecided, encoding="utf-8")
+        self._wait_for_exit()
+        for _ in range(2):
+            self._poll()
+            self.assertEqual((self.worker["status"], self._block(), self._backups()), ("stalled", None, 0))
+            self.assertEqual(self.state["queue"]["events"]["evt-1"]["status"], "started")
+        denied = {**pending, "status": "resolved", "decision": "deny"}
+        queue.write_text(json.dumps({"pending": [], "history": [denied]}), encoding="utf-8")
+        self._poll()
+        self.assertEqual((self._block()["reason"], self._backups()), ("owner_dirty", 1))
+
+    def test_failed_backup_settles_the_run_without_a_seal(self) -> None:
+        self.config["supervisor"] = self.KINDS["stalled"][0]
+        self._in_progress_run(pushed=False)
+        self._start_hung_owner()
+        self._poll_until_stopped()
+        self._wait_for_exit()
+        refused = worker_workspace.QuarantineOutcome(False, "backup_failed", "disk full")
+        with mock.patch.object(supervisor, "_quarantine_and_preserve_dirty_worktree", return_value=refused) as copy:
+            for _ in range(3):
+                self._poll()
+        self.assertEqual(copy.call_count, 1)
+        self.assertEqual((self.worker["status"], self._block()), ("failed", None))
+        self.assertEqual(self._activity("worker_death_worktree_not_preserved")[0]["reason"], "backup_failed")
+        self.assertFalse(self._lease()[0])
+        self.assertEqual((self.worktree / "late.py").read_text(encoding="utf-8"), "late = 1\n")
+
+    # -- runs an older poll already settled ------------------------------
+
+    def _settled_by_an_older_poll(self) -> None:
+        """The record that poll left: event settled, two edited files, no backup, no seal."""
+        self._in_progress_run()
+        (self.worktree / "README.md").write_text("owner edit\n", encoding="utf-8")
+        (self.worktree / "anchor.txt").write_text("owner edit\n", encoding="utf-8")
+        supervisor.observe_worker_worktree_activity(self.config, self.state, self.worker, self.task)
+        self.worker.update(
+            status="failed", pid=None, exit_code=143, runner_signal=15, runner_status="failed",
+            runner_finished_at=self._at(0), last_event_at=self._at(0),
+            last_error="Worker remained stalled for 759 seconds and was terminated for redispatch.",
+        )
+        Path(self.worker["runner_status_path"]).write_text(
+            json.dumps({"status": "failed", "exit_code": 143, "signal": 15}), encoding="utf-8"
+        )
+        self.state["queue"]["events"]["evt-1"]["status"] = "failed"
+
+    def test_settled_unsealed_owner_is_refused_five_times_then_recovered_and_dispatched_once(self) -> None:
+        for event_pruned in (False, True):
+            with self.subTest(event_pruned=event_pruned):
+                self.setUp()
+                self._settled_by_an_older_poll()
+                if event_pruned:
+                    del self.state["queue"]["events"]["evt-1"]
+                for _ in range(5):
+                    leased, message = self._lease()
+                    self.assertFalse(leased)
+                    self.assertIn("2 dirty changes", message)
+                self.assertEqual(len(self._activity("dispatch_blocked_worktree_lease_escalated")), 1)
+                refusal_copies = self._backups()
+
+                self._poll()
+                self.assertEqual((self._block()["reason"], self._block()["source_run_id"]), ("owner_dirty", "run-1"))
+                self.assertEqual(self.worker["status"], "failed")
+                self.state = json.loads(json.dumps(self.state))
+                supervisor.reconcile_runtime_on_boot(self.config, self.state)
+                for _ in range(3):
+                    self._poll()
+                    self._dispatch_round()
+                self.assertEqual("evt-1" in self.state["queue"]["events"], not event_pruned)
+                self.assertEqual(self._backups(), refusal_copies + 1)
+                self.assertEqual(self._queued(), [("claude", "owned_in_progress_dispatch")])
+                self._assert_owner_alone_can_resume()
+
+    def test_settled_run_without_proof_keeps_its_checkout_and_names_what_is_missing(self) -> None:
+        def delete() -> None:
+            (self.worktree / "anchor.txt").unlink()
+            supervisor.observe_worker_worktree_activity(self.config, self.state, self.worker, self.task)
+
+        def set_mtimes_back() -> None:
+            for name in ("README.md", "anchor.txt"):
+                os.utime(self.worktree / name, (1, time.time() - 500))
+
+        def pending() -> None:
+            approval = {"approval_id": "ap-1", "task_id": self.TASK_ID, "status": "pending"}
+            (self.root / "approval_queue.json").write_text(json.dumps({"pending": [approval], "history": []}), encoding="utf-8")
+
+        def other_run(**fields: Any) -> None:
+            self.state["workers"]["run-2"] = {
+                **json.loads(json.dumps(self.worker)), "run_id": "run-2", "queue_event_id": "evt-2",
+                "exit_preservation_judged": True, **fields,
+            }
+
+        def in_flight() -> None:
+            sleeper = subprocess.Popen(["sleep", "300"], start_new_session=True)
+            self.addCleanup(lambda: (sleeper.kill(), sleeper.wait()))
+            other_run(
+                started_at=self._at(-900), status="waiting_approval", child_pid=sleeper.pid,
+                runner_status_path=None, runner_status=None, exit_code=None, runner_signal=None,
+            )
+
+        metadata = lambda: self.worker["request_snapshot"]["metadata"]  # noqa: E731
+        lease = lambda: self.state["worker_worktrees"]["leases"][self.TASK_ID]  # noqa: E731
+        activity = lambda: self.worker["worktree_activity"]  # noqa: E731
+        # None: not this owner's open work at all, so nothing is judged.
+        cases = {
+            ("another owner", None): lambda: self._set_task(owner="Codex", reviewer="Claude"),
+            ("reviewer run", None): lambda: self.worker["request_snapshot"].update(reason="review_ready_dispatch"),
+            ("card closed", None): lambda: self._set_task(status="blocked"),
+            ("dispatched for another owner", "owner_moved_since_dispatch"): lambda: metadata()["task"].update(owner="Codex"),
+            ("writer alive", "writer_alive"): lambda: self.worker.update(child_pid=os.getpid()),
+            ("approval pending", "pending_approval"): pending,
+            ("event moved", "queue_event_moved"): lambda: self.state["queue"]["events"]["evt-1"].update(run_id="run-9", lease_owner="run-9"),
+            ("newer owner run", None): lambda: other_run(started_at=self._at(5)),
+            ("owner run without a start", "newer_owner_run"): lambda: other_run(started_at=None),
+            ("run in flight", "another_run_in_flight"): in_flight,
+            ("no dispatch metadata", "dispatch_workspace_mismatch"): lambda: metadata().pop("workspace_path"),
+            ("another branch dispatched", "dispatch_workspace_mismatch"): lambda: metadata().update(workspace_branch="task/OTHER"),
+            ("lease gone", "lease_record_missing"): lambda: self.state["worker_worktrees"]["leases"].clear(),
+            ("leased again since", "lease_is_not_this_run"): lambda: lease().update(last_queue_event_id="evt-2"),
+            ("protection added", "protected_policy_drift"): lambda: self._set_task(protected_paths=["guarded/zone"]),
+            ("protection unreadable", "protected_policy_invalid"): lambda: metadata().update(protected_paths="guarded"),
+            ("no start", "run_time_unproven"): lambda: self.worker.update(started_at=None),
+            ("no observation", "no_verified_observation"): lambda: self.worker.pop("worktree_activity"),
+            ("unverified observation", "no_verified_observation"): lambda: activity().update(status="unverifiable"),
+            ("seen clean", "no_dirt_observed"): lambda: activity().update(dirty_path_count=0),
+            ("branch moved", "checkout_unverified:wrong_branch"): lambda: _git_run(self.worktree, "checkout", "--quiet", "-b", "other"),
+            ("head moved", "changed_since_observation:head_sha"): lambda: activity().update(head_sha=self.base),
+            ("file added", "changed_since_observation:dirty_path_count"): lambda: (self.worktree / "new.py").touch(),
+            ("file edited", "changed_since_observation:dirty_mtime_at"): set_mtimes_back,
+            ("deletion", "write_time_unproven:anchor.txt"): delete,
+            ("written before the run", "written_outside_the_run:README.md"): lambda: self.worker.update(started_at=self._at(60), runner_finished_at=self._at(90)),
+            ("written after the run", "written_outside_the_run:README.md"): lambda: self.worker.update(started_at=self._at(-900), runner_finished_at=self._at(-600)),
+        }
+        passing = {"writer_alive", "pending_approval", "another_run_in_flight"}
+        for (name, refusal), change in cases.items():
+            with self.subTest(case=name):
+                self.setUp()
+                self._settled_by_an_older_poll()
+                change()
+                status = _git_run(self.worktree, "status", "--porcelain")
+                board = self.status_file.read_bytes()
+                for _ in range(2):
+                    self._poll()
+                self.assertEqual(self.worker.get("handoff_recovery_refusal"), refusal)
+                self.assertEqual((self.worker["status"], self._block(), self._backups()), ("failed", None, 0))
+                logged = [entry["reason"] for entry in self._activity("worker_handoff_recovery_refused")]
+                self.assertEqual(logged, [] if refusal in {None, "no_dirt_observed"} else [refusal])
+                self.assertEqual(_git_run(self.worktree, "status", "--porcelain"), status)
+                self.assertEqual(self.status_file.read_bytes(), board)
+                self.assertEqual(bool(self.worker.get("exit_preservation_judged")), refusal is not None and refusal not in passing)
+
+    def test_recovery_waits_for_the_last_writer_and_then_seals(self) -> None:
+        self._settled_by_an_older_poll()
+        self.worker["child_pid"] = os.getpid()
+        self._poll()
+        self.assertIsNone(self._block())
+        self.worker["child_pid"] = None
+        self._poll()
+        self.assertEqual(self._block()["source_run_id"], "run-1")
+        self.assertIsNone(self.worker["handoff_recovery_refusal"])
 
 
 class DispatchFailureDecisionTests(unittest.TestCase):
