@@ -497,16 +497,15 @@ describe("NetworkFindAreasWorkspace route and gate behavior", () => {
     navigation.search = "ws=network&tab=rebalance";
     render(<NetworkFindAreasWorkspace activeRoleId="pm-audit" selectedHeatZoneId="live-zone"
       allowedTabIds={["areas", "radar", "candidates", "score", "compare", "review"]} />);
-    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(3));
     expect(screen.getAllByRole("tab")).toHaveLength(6);
     expect(screen.getByTestId("network-tab-0")).toHaveAttribute("aria-selected", "true");
     expect(screen.queryByTestId("network-tab-6")).toBeNull();
     expect(screen.queryByTestId("network-tab-7")).toBeNull();
     expect(vi.mocked(fetch).mock.calls.map(([url]) => String(url))).toEqual(expect.arrayContaining([
-      expect.stringContaining("network-listings?"), "/api/v1/operator/network-reviews",
+      expect.stringContaining("network-listings?"), "/api/v1/operator/network-scoring",
+      "/api/v1/operator/network-reviews",
     ]));
-    fireEvent.click(screen.getByTestId("network-tab-2"));
-    await waitFor(() => expect(fetch).toHaveBeenCalledWith("/api/v1/operator/network-scoring", expect.anything()));
   });
 
   it.each(["ready", "denied"])("withholds previous %s counts and failures when bootstrap revokes reads", async (previous) => {
