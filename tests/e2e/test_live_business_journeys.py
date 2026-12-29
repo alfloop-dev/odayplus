@@ -1814,11 +1814,13 @@ class BusinessWeb:
                 "franchise",
                 action="report",
                 resource=f"operator/shell/franchisee/reports/{report['reportId']}",
-                reason=str(report["message"]).strip(),
                 metadata={
                     "reportId": report["reportId"],
                     "storeId": report["storeId"],
                     "category": report["category"],
+                    "reasonDigest": bj.outcome_content_digest(
+                        {"reason": str(report["message"]).strip()}
+                    ),
                 },
             )
             audit = (
@@ -8141,9 +8143,11 @@ def test_noop_transfer_blocks_before_writes_and_wrong_owner_is_not_success() -> 
     assert receipt["journeys"]["operations"]["status"] == "FAILED"
 
 
-def test_runner_reads_this_real_shell_report_after_repository_restart() -> None:
+@pytest.mark.parametrize("platform_event", ["recorded", "missing"])
+def test_runner_reads_this_real_shell_report_after_repository_restart(platform_event: str) -> None:
     from modules.opsboard.application.shell import (
         AUDIT_EVENTS,
+        FRANCHISEE_REPORTS,
         InMemoryShellRepository,
         ShellService,
     )
@@ -8154,8 +8158,8 @@ def test_runner_reads_this_real_shell_report_after_repository_restart() -> None:
     class RealReportWeb(BusinessWeb):
         def __init__(self) -> None:
             super().__init__()
-            # Real ShellService only returns auditEvent in POST and writes to
-            # operator.shell_audit_events; it does not emit to /api/v1/audit/events.
+            # The double's own event is dropped: only what the real service
+            # recorded in the platform audit log is served below.
             self.write_response_audit_only.add("franchise")
 
         def request(self, method: str, path: str, **kwargs: Any) -> Resp:
@@ -8163,7 +8167,7 @@ def test_runner_reads_this_real_shell_report_after_repository_restart() -> None:
             if method == "POST" and path.endswith("/franchisee/reports") and response.status < 400:
                 body = kwargs["body"]
                 response = Resp(200, service.franchisee_report(
-                    subject_id=account_id(ACTORS["franchise"]["primary"]), store_id=body["storeId"],
+                    tenant_id=TENANT, subject_id=account_id(ACTORS["franchise"]["primary"]), store_id=body["storeId"],
                     category=body["category"], message=body["message"],
                     correlation_id=kwargs["headers"]["x-correlation-id"],
                     idempotency_key=kwargs["headers"]["idempotency-key"],
@@ -8172,19 +8176,32 @@ def test_runner_reads_this_real_shell_report_after_repository_restart() -> None:
                 self.store["reports"] = restarted.get_franchisee_view(
                     subject_id=account_id(ACTORS["franchise"]["primary"]), store_id=body["storeId"],
                 )["reports"]
+                if platform_event == "recorded":
+                    self.audit.extend(event.to_dict() for event in repo.audit_log.list_events())
             return response
 
     receipt, _, _ = run(web=RealReportWeb(), selection=["franchise"])
     result = receipt["journeys"]["franchise"]
-    assert result["captured"]["report_id"] == result["after"]["state"]["reports"][0]["reportId"]
+    assert "write:report" not in blockers(receipt, "franchise")
     checks = {c["name"]: c["ok"] for c in result["checks"]}
     assert checks["readback:written_record_identity"] is True
     assert checks["readback:durable_state_change"] is True
-    # Real ShellService persisted AUD-SHELL-* only in shell_audit_events;
-    # without a durable readback endpoint (/api/v1/audit/events or view),
-    # audit:report must stay FAILED and full gate must stay BLOCKED.
-    assert len(repo.list_records(AUDIT_EVENTS)) == 1
-    assert repo.list_records(AUDIT_EVENTS)[0]["id"].startswith("AUD-SHELL-")
+    # One business fact: the shell projection and the platform event share an id.
+    [local] = repo.list_records(AUDIT_EVENTS)
+    [platform] = repo.audit_log.list_events()
+    [saved] = repo.list_records(FRANCHISEE_REPORTS)
+    assert local["auditEventId"] == platform.event_id
+    assert saved["message"] not in str(platform.to_dict())
+    if platform_event == "recorded":
+        assert result["status"] == "PASSED"
+        [ref] = result["audit_refs"]
+        assert ref["event_id"] == platform.event_id
+        assert ref["reason_digest"] == platform.metadata["reasonDigest"]
+        assert ref["reason_digest"] == bj.outcome_content_digest({"reason": saved["message"]})
+        assert saved["message"] not in json.dumps(ref, ensure_ascii=False)
+        assert "business_journey:franchise" not in failing_checks(receipt)
+        return
+    # The shell projection alone is not business audit evidence.
     assert result["status"] == "FAILED"
     assert blockers(receipt, "franchise") == {"audit:report": "audit"}
     assert result["audit_refs"] == []
@@ -8201,6 +8218,7 @@ def test_franchise_contract_matches_real_shell_service() -> None:
     assert bj.dig(response, spec.record_id_path) == "ST-0412"
     assert bj.dig(response, "meta.scope.storeId") == "ST-0412"
     written = service.franchisee_report(
+        tenant_id=TENANT,
         subject_id="offline-owner",
         store_id="ST-0412",
         category="equipment",

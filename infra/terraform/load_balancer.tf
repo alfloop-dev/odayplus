@@ -102,6 +102,11 @@ resource "google_compute_backend_service" "web_lb" {
   backend {
     group = google_compute_region_network_endpoint_group.web_lb[0].id
   }
+
+  log_config {
+    enable      = true
+    sample_rate = 1.0
+  }
 }
 
 resource "google_compute_backend_service" "web_lb_release" {
@@ -111,6 +116,11 @@ resource "google_compute_backend_service" "web_lb_release" {
   load_balancing_scheme = "EXTERNAL_MANAGED"
   protocol              = "HTTPS"
   description           = "Serves the verified ephemeral staging release; staging_lifecycle.py owns the backend list."
+
+  log_config {
+    enable      = true
+    sample_rate = 1.0
+  }
 
   # The backend is the current release's serverless NEG, attached and
   # detached by staging_lifecycle.py. A foundation apply must not undo it.
@@ -145,6 +155,11 @@ resource "google_compute_backend_service" "api_lb" {
 
   backend {
     group = google_compute_region_network_endpoint_group.api_lb[0].id
+  }
+
+  log_config {
+    enable      = true
+    sample_rate = 1.0
   }
 }
 
