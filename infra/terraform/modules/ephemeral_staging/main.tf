@@ -837,7 +837,10 @@ resource "google_cloud_run_v2_service" "staging_api" {
     timeout               = "300s"
 
     scaling {
-      min_instance_count = 0
+      # Keep 1 warm instance while the TTL-bounded ephemeral staging release
+      # exists: cold API boot (~27s) exceeds the Web BFF 10s upstream timeout
+      # (WEB_API_UPSTREAM_TIMEOUT 504).
+      min_instance_count = 1
       max_instance_count = 2
     }
 
@@ -896,6 +899,10 @@ resource "google_cloud_run_v2_service" "staging_api" {
       env {
         name  = "ODAY_RELEASE_SHA"
         value = var.candidate_sha
+      }
+      env {
+        name  = "ODP_RELEASE_MANIFEST_DIGEST"
+        value = var.manifest_digest
       }
       env {
         name  = "ODP_DEPLOY_ENV"
@@ -1083,7 +1090,10 @@ resource "google_cloud_run_v2_service" "staging_web" {
     timeout               = "300s"
 
     scaling {
-      min_instance_count = 0
+      # Keep 1 warm Web instance behind oday-staging-web-lb to avoid
+      # scale-to-zero cold-start / Serverless NEG handoff 502s between
+      # web_custom_domain and live_e2e_gate within the release TTL.
+      min_instance_count = 1
       max_instance_count = 2
     }
 
@@ -1130,6 +1140,10 @@ resource "google_cloud_run_v2_service" "staging_web" {
       env {
         name  = "ODAY_RELEASE_SHA"
         value = var.candidate_sha
+      }
+      env {
+        name  = "ODP_RELEASE_MANIFEST_DIGEST"
+        value = var.manifest_digest
       }
       env {
         name  = "ODP_API_BASE_URL"
@@ -1345,6 +1359,10 @@ resource "google_cloud_run_v2_job" "staging_migration" {
           value = var.candidate_sha
         }
         env {
+          name  = "ODP_RELEASE_MANIFEST_DIGEST"
+          value = var.manifest_digest
+        }
+        env {
           name  = "ODP_DEPLOY_ENV"
           value = "staging"
         }
@@ -1463,6 +1481,10 @@ resource "google_cloud_run_v2_job" "staging_worker" {
           value = var.candidate_sha
         }
         env {
+          name  = "ODP_RELEASE_MANIFEST_DIGEST"
+          value = var.manifest_digest
+        }
+        env {
           name  = "ODP_DEPLOY_ENV"
           value = "staging"
         }
@@ -1576,6 +1598,10 @@ resource "google_cloud_run_v2_job" "staging_scheduler" {
         env {
           name  = "ODAY_RELEASE_SHA"
           value = var.candidate_sha
+        }
+        env {
+          name  = "ODP_RELEASE_MANIFEST_DIGEST"
+          value = var.manifest_digest
         }
         env {
           name  = "ODP_DEPLOY_ENV"
@@ -1700,6 +1726,10 @@ resource "google_cloud_run_v2_job" "staging_admin_bootstrap" {
         env {
           name  = "ODAY_RELEASE_SHA"
           value = var.candidate_sha
+        }
+        env {
+          name  = "ODP_RELEASE_MANIFEST_DIGEST"
+          value = var.manifest_digest
         }
         env {
           name  = "ODP_DEPLOY_ENV"

@@ -893,6 +893,21 @@ class SupervisorProcessIdentityTests(unittest.TestCase):
 
         self.assertIs(supervisor.cmdline_is_supervisor_process, common.cmdline_is_supervisor_process)
 
+    def test_stop_does_not_escalate_to_a_supervisor_that_reused_the_pid(self) -> None:
+        # The successor has a valid supervisor argv and cwd too. Only its start
+        # time distinguishes it from the process judged before SIGTERM.
+        with (
+            mock.patch.object(common, "pid_is_supervisor_process", return_value=True),
+            mock.patch.object(common, "process_started", side_effect=[100, 200, 200, 200]),
+            mock.patch.object(common.os, "kill") as kill,
+            mock.patch.object(common, "iter_supervisor_pids") as scan,
+        ):
+            stopped = common.terminate_supervisor_processes(common.ROOT, only={123: 100})
+
+        scan.assert_not_called()
+        kill.assert_called_once_with(123, common.signal.SIGTERM)
+        self.assertEqual(stopped, {123: True})
+
 
 class TaskArchiveSharesHardenedJsonIoTests(unittest.TestCase):
     """The archive used to carry a weaker private copy of the JSON helpers.
