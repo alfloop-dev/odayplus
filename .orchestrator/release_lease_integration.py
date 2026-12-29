@@ -27,7 +27,8 @@ import subprocess
 from collections import Counter
 from collections.abc import Callable
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -1220,7 +1221,7 @@ def _revalidate_reserved_admission(
     # The final durable read is also slow external I/O. Authorization and the
     # exact issued receipt must be reloaded AFTER it, not before it.
     durable_errors = (
-        _undispatchable_lease_errors(state_store, durable_record, current_time())
+        _undispatchable_lease_errors(state_store, durable_record, current_time)
         if state_store is not None and durable_record is not None else []
     )
     # A competing writer may add history without replacing the current receipt.
@@ -1238,10 +1239,12 @@ def _revalidate_reserved_admission(
     reconciled_history = deepcopy(reconciled_task.get(ISSUANCE_HISTORY_FIELD, []))
     reconciled_ids: list[str] = []
     reconciliation_errors: list[str] = []
+    history_uncertain = False
     if state_store is not None:
         try:
-            reconciliation = _reconcile_approval_leases(
-                state_store, task_id, reconciled_task, request, fingerprint, public_key, None, current_time,
+            snapshots, records, history_uncertain = _reconciled_durable_records(state_store, task_id, reconciled_task)
+            reconciliation = _classify_approval_leases(
+                snapshots, records, history_uncertain, task_id, request, fingerprint, public_key, None, current_time,
             )
             reconciled_ids = [value for row in reconciliation.snapshots for value in _claimed_lease_ids(row)]
             reconciliation_errors.extend(reconciliation.owned_errors)
@@ -1251,7 +1254,9 @@ def _revalidate_reserved_admission(
             if durable_record is None:
                 if reconciliation.owned:
                     reconciliation_errors.append(_CURRENT_LEASE_CONFLICT)
-            elif len(reconciliation.verified) != 1 or not json_values_equal(reconciliation.verified[0], durable_record):
+            elif not (
+                len(reconciliation.verified) == 1 and json_values_equal(reconciliation.verified[0], durable_record)
+            ) and durable_record["lease_id"] not in reconciliation.confirmed_current_ids:
                 reconciliation_errors.append(_HISTORICAL_RECORD_CORRUPTED)
         except Exception:
             reconciliation_errors.append(_LEASE_LOOKUP_FAILED)
@@ -1303,7 +1308,7 @@ def _revalidate_reserved_admission(
             root=root,
         )
     )
-    cleanup_allowed = _known_precondition_failure(errors)
+    cleanup_allowed = _known_precondition_failure(errors, history_uncertain=history_uncertain)
     if not json_values_equal(task.get(ISSUANCE_HISTORY_FIELD, []), reconciled_history):
         reconciliation_errors.append(_HISTORICAL_RECORD_CORRUPTED)
     if durable_record is not None and isinstance(manifest, dict) and durable_record["lease"].get("release_id") != manifest.get("release_id"):
@@ -1557,7 +1562,7 @@ def _revoke_unused_lease(state_store: LeaseStateStore, record: dict[str, Any], *
 
 
 def _undispatchable_lease_errors(
-    state_store: LeaseStateStore, record: dict[str, Any], now: datetime
+    state_store: LeaseStateStore, record: dict[str, Any], current_time: Callable[[], datetime]
 ) -> list[str]:
     """Read the durable record once more and say why its lease may no longer be sent."""
     try:
@@ -1569,7 +1574,7 @@ def _undispatchable_lease_errors(
     used = (
         latest is not None
         and _is_same_or_transitioned(record, latest)
-        and _terminal_transition_is_consistent(latest, latest["lease"], now)
+        and _terminal_transition_is_consistent(latest, latest["lease"], current_time())
     )
     return [_CURRENT_LEASE_CONFLICT, _CURRENT_LEASE_USED if used else _HISTORICAL_RECORD_CORRUPTED]
 
@@ -1877,21 +1882,20 @@ class _LeaseReconciliation:
 
     snapshots: list[dict[str, Any]]
     history_uncertain: bool
-    owned: list[dict[str, Any]] = field(default_factory=list)
-    verified: list[dict[str, Any]] = field(default_factory=list)
-    owned_errors: list[str] = field(default_factory=list)
-    unowned_errors: list[str] = field(default_factory=list)
+    owned: list[dict[str, Any]] = dataclass_field(default_factory=list)
+    verified: list[dict[str, Any]] = dataclass_field(default_factory=list)
+    owned_errors: list[str] = dataclass_field(default_factory=list)
+    unowned_errors: list[str] = dataclass_field(default_factory=list)
     active_unowned_count: int = 0
-    confirmed_current_ids: list[str] = field(default_factory=list)
+    confirmed_current_ids: list[str] = dataclass_field(default_factory=list)
 
 
-def _reconcile_approval_leases(
-    state_store: LeaseStateStore, task_id: str, task: dict[str, Any],
-    request: dict[str, Any], fingerprint: str, public_key: Any,
+def _classify_approval_leases(
+    snapshots: list[dict[str, Any]], records: list[tuple[dict[str, Any], list[dict[str, Any]]]],
+    uncertain: bool, task_id: str, request: dict[str, Any], fingerprint: str, public_key: Any,
     manifest: dict[str, Any] | None, current_time: Callable[[], datetime],
 ) -> _LeaseReconciliation:
     """Classify the same evidence at initial, pre-sign and final admission boundaries."""
-    snapshots, records, uncertain = _reconciled_durable_records(state_store, task_id, task)
     result = _LeaseReconciliation(snapshots, uncertain)
     if any(row.get("state") not in LEASE_STATES for row in snapshots):
         result.unowned_errors.append(_UNKNOWN_LEASE_STATE)
@@ -1928,12 +1932,13 @@ def _reconcile_approval_leases(
     return result
 
 
-def _known_precondition_failure(errors: list[str]) -> bool:
+def _known_precondition_failure(errors: list[str], *, history_uncertain: bool = False) -> bool:
     """History/lookup uncertainty refuses admission, but does not justify cleanup."""
     return any(
-        error not in _RECONCILIATION_DIAGNOSTICS
+        error not in _RECONCILIATION_DIAGNOSTICS and error != _LEASE_LOOKUP_FAILED
         and not error.startswith("release lease archive ")
         and "cannot be resolved" not in error
+        and not (history_uncertain and error.startswith("release_lease_request nonce "))
         for error in errors
     )
 
@@ -2103,12 +2108,9 @@ def process_release_lease_issuance(
 
         try:
             state_store = LeaseStateStore(settings["state_uri"], require_existing=True)
-            public_key = _resolve_public_key(public_key_loader, settings)
-            reconciliation = _reconcile_approval_leases(
-                state_store, task_id, task, request, fingerprint, public_key, manifest, current_time,
+            durable_records, reconciled_records, history_uncertain = _reconciled_durable_records(
+                state_store, task_id, task,
             )
-            durable_records = reconciliation.snapshots
-            history_uncertain = reconciliation.history_uncertain
             known_lease_ids = [
                 lease_id for record in durable_records for lease_id in _claimed_lease_ids(record)
             ]
@@ -2140,6 +2142,11 @@ def process_release_lease_issuance(
             ) or changed
             continue
 
+        public_key = _resolve_public_key(public_key_loader, settings)
+        reconciliation = _classify_approval_leases(
+            durable_records, reconciled_records, history_uncertain,
+            task_id, request, fingerprint, public_key, manifest, current_time,
+        )
         owned_records = reconciliation.owned
         verified_owned = reconciliation.verified
         owned_errors = reconciliation.owned_errors
@@ -2280,7 +2287,7 @@ def process_release_lease_issuance(
             if precondition_errors or owned_errors or unowned_conflicts:
                 # Uncertainty about another record refuses dispatch, but it is
                 # not a reason to revoke this approval's own verified lease.
-                known_precondition_failure = _known_precondition_failure(precondition_errors)
+                known_precondition_failure = _known_precondition_failure(precondition_errors, history_uncertain=history_uncertain)
                 sole_verified = verified_owned if len(owned_records) == 1 and known_precondition_failure else []
                 for owned_record in sole_verified or failed_owned:
                     _revoke_unused_lease(state_store, owned_record, reason="orphan lease expired, failed verification, or preconditions failed")
@@ -2579,8 +2586,9 @@ def process_release_lease_issuance(
                 or retry_lease_exp <= retry_now
                 or retry_req_exp <= retry_now
             ):
+                cleanup_allowed = cleanup_allowed or not retry_errors
                 retry_errors = retry_errors or ["lease or request expired before receipt CAS retry"]
-                if (cleanup_allowed or not retry_errors) and _has_exact_lease_ownership(lease, task_id, request):
+                if cleanup_allowed and _has_exact_lease_ownership(lease, task_id, request):
                     _revoke_unused_lease(state_store, durable_record, reason="approval changed or expired after receipt CAS rejection")
                 changed = _record_blocked(
                     config,

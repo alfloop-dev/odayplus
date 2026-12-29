@@ -4303,10 +4303,15 @@ def test_default_entry_lease_is_read_again_before_dispatch(
     broken.clear()
     record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
     assert record["state"] == "blocked"
-    assert record["receipt"]["errors"] == (
+    expected = (
         [_LOOKUP_FAILED] if change == "lookup_failed"
         else [_CONFLICT, _ALREADY_USED if change in {"consumed", "revoked"} else _HISTORICAL_CORRUPTED]
     )
+    # The final history pass uses the native verifier too, retaining its safe
+    # signature classification rather than collapsing it into a generic fault.
+    if change in {"bad_signature", "missing_signature"}:
+        expected.append(_BAD_SIGNATURE if change == "bad_signature" else _BAD_SIGNATURE_FORMAT)
+    assert record["receipt"]["errors"] == expected
     lease_id, twin = changed[0]
     assert record["receipt"]["lease_id"] == lease_id
     file = store._path(lease_id)

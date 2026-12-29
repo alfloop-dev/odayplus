@@ -7,14 +7,31 @@ from pathlib import Path
 
 import pytest
 import release_lease_integration as bridge
-from delivery_toolchain.release import release_lease as native_lease
-from delivery_toolchain.release.release_lease import LeaseStateStore, build_lease
+import test_release_lease_integration as integration_tests
 from test_release_lease_integration import (
-    CANDIDATE_SHA, DEPENDENCY_ID, NOW, RUN_ID, TASK_ID, _HISTORICAL_CORRUPTED, _PATHS,
-    _approve, _assert_settled, _count_revocations, _interrupt_issuance, _lease_for,
-    _read_status, default_entry, harness, isolated_native_store,
+    _HISTORICAL_CORRUPTED,
+    _PATHS,
+    CANDIDATE_SHA,
+    DEPENDENCY_ID,
+    NOW,
+    RUN_ID,
+    TASK_ID,
+    _approve,
+    _assert_settled,
+    _count_revocations,
+    _interrupt_issuance,
+    _lease_for,
+    _read_status,
 )
 
+from delivery_toolchain.release import release_lease as native_lease
+from delivery_toolchain.release.release_lease import LeaseStateStore, build_lease
+
+# Reuse the existing entrypoint/transport fixtures; do not maintain a second
+# imitation of the native stores or Supervisor's external I/O.
+harness = integration_tests.harness
+default_entry = integration_tests.default_entry
+isolated_native_store = integration_tests.isolated_native_store
 _UNKNOWN_STATE = bridge._UNKNOWN_LEASE_STATE
 
 
@@ -50,14 +67,15 @@ def test_historical_writer_receipts_survive_upgrade(
 ) -> None:
     store, _, _ = isolated_native_store
     fixture = historical_writer_output
-    entry = fixture[shape]
+    other_task = where in ("other_task", "archive")
+    entry = fixture[("other_" if other_task else "") + shape]
     assert "reservation_not_attempted" not in entry["receipt"]
     if shape.startswith("pre_lineage"):
         assert "lineage_recovery" not in entry["receipt"]
     if shape == "pre_lineage_full":
-        store.record_issued(fixture["lease"], issued_by=bridge.ISSUER_NAME)
+        store.record_issued(fixture["other_lease" if other_task else "lease"], issued_by=bridge.ISSUER_NAME)
     status = _read_status(harness)
-    owner = status["tasks"][1] if where in ("current", "history") else {"id": TASK_ID}
+    owner = status["tasks"][1] if where in ("current", "history") else {"id": entry["task_id"]}
     owner[bridge.ISSUANCE_HISTORY_FIELD if where == "history" else bridge.ISSUANCE_FIELD] = (
         [entry] if where == "history" else entry
     )
@@ -68,7 +86,7 @@ def test_historical_writer_receipts_survive_upgrade(
         archive.mkdir(parents=True)
         (archive / "historical.json").write_text(json.dumps({"task": owner}))
     harness["status_path"].write_text(json.dumps(status))
-    later = NOW + timedelta(minutes=6)
+    later = NOW + timedelta(hours=2)
     request = _approve(harness, "after-upgrade", later)
     if path == "recovery":
         _interrupt_issuance(harness, request, later)
@@ -260,14 +278,16 @@ def test_non_utf8_required_archived_dependency_is_terminally_refused(
         _lease_for(harness, request, NOW)
         _interrupt_issuance(harness, request, NOW)
     status = _read_status(harness)
-    status["tasks"].pop(0)
+    status["tasks"][0] = {"id": "UNRELATED-DONE-TASK", "status": "done"}
     harness["status_path"].write_text(json.dumps(status))
     from task_archive import archive_task_path
     archive = harness["root"] / "ai-task-archive/tasks"
     archive.mkdir(parents=True)
     (archive / archive_task_path(DEPENDENCY_ID).name).write_bytes(b"\xff\xfe")
-    _assert_settled(harness, default_entry, now=NOW,
-                    expected=["release archive contains an unreadable task snapshot", "required dependency expected 'done'"], calls=[])
+    expected = ["release archive contains an unreadable task snapshot"]
+    if path == "recovery":
+        expected.append("required dependency expected 'done'")
+    _assert_settled(harness, default_entry, now=NOW, expected=expected, calls=[])
 
 
 @pytest.mark.parametrize("path", _PATHS)
