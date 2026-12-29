@@ -309,10 +309,76 @@ def _damage_current_lease(harness: dict, lease: dict, condition: str) -> None:
             "expires_at": (NOW + timedelta(seconds=MAX_TTL_SECONDS, microseconds=1)).isoformat(),
         })
         record["lease"]["signature"] = sign_lease(record["lease"], private_key=harness["private_key"])
+    elif condition == "release_id_mismatch":
+        record["lease"]["release_id"] = "rel-test-only-wrong-manifest"
+        record["lease"]["signature"] = sign_lease(record["lease"], private_key=harness["private_key"])
+    elif condition == "release_id_mismatch_bad_signature":
+        record["lease"]["release_id"] = "rel-test-only-wrong-manifest"
     else:
         record["lease"].update(_SIGNED_BAD_WINDOWS[condition])
         record["lease"]["signature"] = sign_lease(record["lease"], private_key=harness["private_key"])
     harness["store"]._path(lease["lease_id"]).write_text(json.dumps(record), encoding="utf-8")
+
+
+def _record_other_task_lease(harness: dict, *, issued_at: datetime = NOW) -> tuple[dict, dict]:
+    """Persist an unrelated task's valid durable lease that must never be touched."""
+    lease = build_lease(
+        task_id="OTHER-TASK-999",
+        release_id=str(harness["manifest"]["release_id"]),
+        candidate_sha=CANDIDATE_SHA,
+        manifest_digest=harness["manifest"]["manifest_digest"],
+        target_environment="dev",
+        allowed_action="deploy",
+        private_key=harness["private_key"],
+        ttl_seconds=300,
+        issued_at=issued_at,
+        request_fingerprint="sha256:" + "c" * 64,
+        approval_id="other-task-approval",
+        approval_nonce_digest="sha256:" + "b" * 64,
+    )
+    record = harness["store"].record_issued(lease)
+    return lease, copy.deepcopy(record)
+
+
+def _mutate_historical_record(harness: dict, old_lease: dict, condition: str) -> dict:
+    """Apply a v20 historical-record damage or boundary mutation to *old_lease*."""
+    if condition == "consumed_intact":
+        return harness["store"].consume(old_lease, consumed_by="test-runner")
+    if condition == "revoked_intact":
+        return harness["store"].revoke(old_lease, reason="test-revoke")
+    if condition == "consumed_missing_lease":
+        prior = harness["store"].consume(old_lease, consumed_by="test-runner")
+        prior.pop("lease", None)
+    else:
+        prior = harness["store"].get(old_lease["lease_id"])
+        if condition == "missing_lease":
+            prior.pop("lease", None)
+        elif condition == "non_object_lease_str":
+            prior["lease"] = "test-only-not-an-object"
+        elif condition == "non_object_lease_list":
+            prior["lease"] = ["test-only"]
+        elif condition == "non_object_lease_none":
+            prior["lease"] = None
+        elif condition == "identity_mismatch_task_id_unsigned":
+            prior["lease"]["task_id"] = "OTHER-TASK-999"
+        elif condition in {"identity_mismatch_task_id_signed", "identity_mismatch_task_id_missing_key"}:
+            prior["lease"]["task_id"] = "OTHER-TASK-999"
+            prior["lease"]["signature"] = sign_lease(prior["lease"], private_key=harness["private_key"])
+        elif condition == "identity_mismatch_lease_id_signed":
+            prior["lease"]["lease_id"] = "lease-" + "f" * 32
+            prior["lease"]["signature"] = sign_lease(prior["lease"], private_key=harness["private_key"])
+        elif condition == "identity_mismatch_record_lease_id":
+            prior["lease_id"] = "lease-" + "f" * 32
+        elif condition == "identity_mismatch_approval_signed":
+            prior["lease"]["approval_id"] = "test-only-other-approval"
+            prior["lease"]["signature"] = sign_lease(prior["lease"], private_key=harness["private_key"])
+        elif condition == "unknown_state_missing_lease":
+            prior["state"] = "test-only-unknown-state"
+            prior.pop("lease", None)
+        else:
+            raise AssertionError(f"unexpected historical condition: {condition}")
+    harness["store"]._path(old_lease["lease_id"]).write_text(json.dumps(prior), encoding="utf-8")
+    return prior
 
 
 def test_disabled_config_is_inert_without_secret_gcs_or_dispatch(harness: dict) -> None:
@@ -2452,6 +2518,20 @@ _SIGNED_BAD_WINDOWS = {
         ("max_ttl_within_expired", None),
         ("max_ttl_equal_expired", None),
         ("max_ttl_exceeded_expired", "historical lease validity window is invalid"),
+        ("missing_lease", "historical durable lease record is malformed or inconsistent"),
+        ("non_object_lease_str", "historical durable lease record is malformed or inconsistent"),
+        ("non_object_lease_list", "historical durable lease record is malformed or inconsistent"),
+        ("non_object_lease_none", "historical durable lease record is malformed or inconsistent"),
+        ("identity_mismatch_task_id_unsigned", "historical lease signature cannot be verified"),
+        ("identity_mismatch_task_id_signed", "historical durable lease record is malformed or inconsistent"),
+        ("identity_mismatch_lease_id_signed", "historical durable lease record is malformed or inconsistent"),
+        ("identity_mismatch_record_lease_id", "historical durable lease record is malformed or inconsistent"),
+        ("identity_mismatch_approval_signed", "historical durable lease record is malformed or inconsistent"),
+        ("identity_mismatch_task_id_missing_key", "lease reconciliation verification material is unavailable"),
+        ("unknown_state_missing_lease", "durable lease state is unknown"),
+        ("consumed_intact", None),
+        ("revoked_intact", None),
+        ("consumed_missing_lease", "historical durable lease record is malformed or inconsistent"),
     ],
 )
 def test_default_entry_new_approval_after_dispatched_history(
@@ -2485,7 +2565,7 @@ def test_default_entry_new_approval_after_dispatched_history(
         )
         old_expiry = old_issued + timedelta(seconds=MAX_TTL_SECONDS) + ttl_offset
         later = old_expiry + (timedelta(microseconds=1) if condition.endswith("_expired") else timedelta(0))
-    if condition == "missing_key":
+    if condition in {"missing_key", "identity_mismatch_task_id_missing_key"}:
         monkeypatch.delenv("ODP_RELEASE_LEASE_PUBLIC_KEY")
     elif condition == "invalid_key":
         monkeypatch.setenv("ODP_RELEASE_LEASE_PUBLIC_KEY", "invalid-test-public-key")
@@ -2493,52 +2573,64 @@ def test_default_entry_new_approval_after_dispatched_history(
         _, other_public = generate_keypair()
         monkeypatch.setenv("ODP_RELEASE_LEASE_PUBLIC_KEY", other_public.decode())
 
-    prior = harness["store"].get(old_lease["lease_id"])
-    if condition == "bad_signature":
-        prior["lease"]["signature"]["value"] = "00" * 64
-    elif condition == "non_hex_signature_value":
-        prior["lease"]["signature"]["value"] = "test-only-not-hex-zzz"
-    elif condition == "non_object_signature":
-        prior["lease"]["signature"] = "test-only-raw-sig-block"
-    elif condition in {"bad_timestamp", "reversed_window"}:
-        prior["lease"]["expires_at"] = (
-            "test-only-invalid-time" if condition == "bad_timestamp" else old_lease["issued_at"]
-        )
-        # Sign deliberately malformed test timestamps so this reaches the time
-        # check rather than being rejected earlier by signature verification.
-        prior["lease"]["signature"] = sign_lease(prior["lease"], private_key=harness["private_key"])
-    elif condition in {"not_before_within", "not_before_equal", "not_before_exceeded"}:
-        skew_offset = (
-            timedelta(microseconds=-1) if condition.endswith("_within")
-            else timedelta(0) if condition.endswith("_equal")
-            else timedelta(microseconds=1)
-        )
-        prior["lease"]["issued_at"] = (
-            later + timedelta(seconds=NOT_BEFORE_SKEW_SECONDS) + skew_offset
-        ).isoformat()
-        prior["lease"]["expires_at"] = (later + timedelta(minutes=5)).isoformat()
-        prior["lease"]["signature"] = sign_lease(prior["lease"], private_key=harness["private_key"])
-    elif condition in {
-        "max_ttl_within_active", "max_ttl_equal_active", "max_ttl_exceeded_active",
-        "max_ttl_within_expired", "max_ttl_equal_expired", "max_ttl_exceeded_expired",
-    }:
-        prior["lease"]["expires_at"] = old_expiry.isoformat()
-        prior["lease"]["signature"] = sign_lease(prior["lease"], private_key=harness["private_key"])
-    elif condition in _SIGNED_BAD_WINDOWS:
-        prior["lease"].update(_SIGNED_BAD_WINDOWS[condition])
-        prior["lease"]["signature"] = sign_lease(prior["lease"], private_key=harness["private_key"])
-    elif condition == "unencodable_field":
-        prior["lease"]["release_id"] = _UNENCODABLE
-    elif condition.startswith("noncanonical_expired_state"):
-        prior["state"] = "expired"
-    elif condition == "unknown_state":
-        prior["state"] = "test-only-unknown-state"
-    elif condition == "malformed_state":
-        prior["state"] = {"test-only-unknown-state": True}
-    elif condition == "missing_state":
-        prior.pop("state")
-    harness["store"]._path(old_lease["lease_id"]).write_text(json.dumps(prior), encoding="utf-8")
-    prior_snapshot = copy.deepcopy(prior)
+    other_task_lease, other_task_snapshot = _record_other_task_lease(harness, issued_at=later)
+    v20_conditions = {
+        "missing_lease", "non_object_lease_str", "non_object_lease_list", "non_object_lease_none",
+        "identity_mismatch_task_id_unsigned", "identity_mismatch_task_id_signed",
+        "identity_mismatch_lease_id_signed", "identity_mismatch_record_lease_id",
+        "identity_mismatch_approval_signed", "identity_mismatch_task_id_missing_key",
+        "unknown_state_missing_lease", "consumed_intact", "revoked_intact", "consumed_missing_lease",
+    }
+    if condition in v20_conditions:
+        prior = _mutate_historical_record(harness, old_lease, condition)
+        prior_snapshot = copy.deepcopy(prior)
+    else:
+        prior = harness["store"].get(old_lease["lease_id"])
+        if condition == "bad_signature":
+            prior["lease"]["signature"]["value"] = "00" * 64
+        elif condition == "non_hex_signature_value":
+            prior["lease"]["signature"]["value"] = "test-only-not-hex-zzz"
+        elif condition == "non_object_signature":
+            prior["lease"]["signature"] = "test-only-raw-sig-block"
+        elif condition in {"bad_timestamp", "reversed_window"}:
+            prior["lease"]["expires_at"] = (
+                "test-only-invalid-time" if condition == "bad_timestamp" else old_lease["issued_at"]
+            )
+            # Sign deliberately malformed test timestamps so this reaches the time
+            # check rather than being rejected earlier by signature verification.
+            prior["lease"]["signature"] = sign_lease(prior["lease"], private_key=harness["private_key"])
+        elif condition in {"not_before_within", "not_before_equal", "not_before_exceeded"}:
+            skew_offset = (
+                timedelta(microseconds=-1) if condition.endswith("_within")
+                else timedelta(0) if condition.endswith("_equal")
+                else timedelta(microseconds=1)
+            )
+            prior["lease"]["issued_at"] = (
+                later + timedelta(seconds=NOT_BEFORE_SKEW_SECONDS) + skew_offset
+            ).isoformat()
+            prior["lease"]["expires_at"] = (later + timedelta(minutes=5)).isoformat()
+            prior["lease"]["signature"] = sign_lease(prior["lease"], private_key=harness["private_key"])
+        elif condition in {
+            "max_ttl_within_active", "max_ttl_equal_active", "max_ttl_exceeded_active",
+            "max_ttl_within_expired", "max_ttl_equal_expired", "max_ttl_exceeded_expired",
+        }:
+            prior["lease"]["expires_at"] = old_expiry.isoformat()
+            prior["lease"]["signature"] = sign_lease(prior["lease"], private_key=harness["private_key"])
+        elif condition in _SIGNED_BAD_WINDOWS:
+            prior["lease"].update(_SIGNED_BAD_WINDOWS[condition])
+            prior["lease"]["signature"] = sign_lease(prior["lease"], private_key=harness["private_key"])
+        elif condition == "unencodable_field":
+            prior["lease"]["release_id"] = _UNENCODABLE
+        elif condition.startswith("noncanonical_expired_state"):
+            prior["state"] = "expired"
+        elif condition == "unknown_state":
+            prior["state"] = "test-only-unknown-state"
+        elif condition == "malformed_state":
+            prior["state"] = {"test-only-unknown-state": True}
+        elif condition == "missing_state":
+            prior.pop("state")
+        harness["store"]._path(old_lease["lease_id"]).write_text(json.dumps(prior), encoding="utf-8")
+        prior_snapshot = copy.deepcopy(prior)
 
     fresh = dict(
         harness["request"], approval_id="approval-second-cycle", nonce="second-cycle-nonce",
@@ -2554,6 +2646,7 @@ def test_default_entry_new_approval_after_dispatched_history(
     record = task[bridge.ISSUANCE_FIELD]
     assert task[bridge.ISSUANCE_HISTORY_FIELD] == [old_issuance]
     assert harness["store"].get(old_lease["lease_id"]) == prior_snapshot
+    assert harness["store"].get(other_task_lease["lease_id"]) == other_task_snapshot
     if expected is None:
         assert record["state"] == "dispatched"
         assert record["approval_id"] == "approval-second-cycle"
@@ -2564,7 +2657,7 @@ def test_default_entry_new_approval_after_dispatched_history(
         assert record["state"] == "blocked"
         assert record["receipt"]["errors"] == [expected]
         assert default_entry["calls"] == ["secret", "dispatch"]
-        assert len(harness["store"].list_records()) == 1
+        assert len(harness["store"].list_records()) == 2
         public_output = json.dumps(record) + harness["activity_path"].read_text()
         assert old_lease["signature"]["value"] not in public_output
         assert "test-only-" not in public_output
@@ -2573,6 +2666,7 @@ def test_default_entry_new_approval_after_dispatched_history(
     monkeypatch.setenv("ODP_RELEASE_LEASE_PUBLIC_KEY", harness["public_pem"].decode())
     assert not run(now=later)
     assert before == (harness["status_path"].read_bytes(), harness["activity_path"].read_bytes())
+    assert harness["store"].get(other_task_lease["lease_id"]) == other_task_snapshot
 
 
 _CONFLICT = "current approval durable lease reconciliation conflict"
@@ -2584,6 +2678,8 @@ _INVALID_WINDOW = "lease validity window is invalid"
 _MAX_TTL_EXCEEDED = "lease validity window exceeds maximum TTL"
 _NOT_YET_VALID = "lease is not yet valid"
 _HISTORICAL_INVALID_WINDOW = "historical lease validity window is invalid"
+_HISTORICAL_CORRUPTED = "historical durable lease record is malformed or inconsistent"
+_RELEASE_ID_MISMATCH = "durable lease release_id does not match manifest"
 
 
 @pytest.mark.parametrize(
@@ -2605,6 +2701,8 @@ _HISTORICAL_INVALID_WINDOW = "historical lease validity window is invalid"
         ("reversed_window", [_CONFLICT, _INVALID_WINDOW]),
         ("not_before_exceeded", [_CONFLICT, _NOT_YET_VALID]),
         ("max_ttl_exceeded", [_CONFLICT, _MAX_TTL_EXCEEDED]),
+        ("release_id_mismatch", [_CONFLICT, _RELEASE_ID_MISMATCH]),
+        ("release_id_mismatch_bad_signature", [_CONFLICT, _BAD_SIGNATURE]),
         ("duplicate", [_CONFLICT, "multiple conflicting durable leases were found"]),
     ],
 )
@@ -2617,6 +2715,7 @@ def test_default_entry_interrupted_issuance_recovery(
     assert _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]["state"] == "issuing"
     assert default_entry["calls"] == ["secret"]
     lease = harness["store"].list_records()[0]["lease"]
+    other_task_lease, other_task_snapshot = _record_other_task_lease(harness)
     tampered_times: list[str] = []
     if condition == "missing_key":
         monkeypatch.delenv("ODP_RELEASE_LEASE_PUBLIC_KEY")
@@ -2634,6 +2733,7 @@ def test_default_entry_interrupted_issuance_recovery(
             ]
     assert run()
     record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
+    assert harness["store"].get(other_task_lease["lease_id"]) == other_task_snapshot
     if condition == "valid":
         assert record["state"] == "dispatched"
         assert default_entry["dispatched"][0]["lease_id"] == lease["lease_id"]
@@ -2643,13 +2743,17 @@ def test_default_entry_interrupted_issuance_recovery(
         assert record["receipt"]["errors"] == expected
         assert "lease validation failed" not in record["receipt"]["errors"]
         assert default_entry["calls"] == ["secret"]
+        if condition not in {"missing_key", "unencodable_field"}:
+            assert harness["store"].get(lease["lease_id"])["state"] == "revoked"
         public_output = json.dumps(record) + harness["activity_path"].read_text()
         assert "test-only-" not in public_output
+        assert "rel-test-only-wrong-manifest" not in public_output
         for raw_ts in tampered_times:
             assert raw_ts not in public_output
     before = harness["status_path"].read_bytes(), harness["activity_path"].read_bytes()
     assert not run()
     assert before == (harness["status_path"].read_bytes(), harness["activity_path"].read_bytes())
+    assert harness["store"].get(other_task_lease["lease_id"]) == other_task_snapshot
     assert default_entry["calls"] == (["secret", "dispatch"] if condition == "valid" else ["secret"])
 
 
@@ -2686,6 +2790,17 @@ _MULTIPLE = "multiple conflicting durable leases were found"
         ("active_and_duplicate", [_CONFLICT, _MULTIPLE, _OTHER_ACTIVE]),
         ("unknown_state", ["durable lease state is unknown"]),
         ("noncanonical_expired_state", ["durable lease state is unknown"]),
+        ("missing_lease", [_MULTIPLE, _HISTORICAL_CORRUPTED]),
+        ("non_object_lease_str", [_MULTIPLE, _HISTORICAL_CORRUPTED]),
+        ("non_object_lease_list", [_MULTIPLE, _HISTORICAL_CORRUPTED]),
+        ("non_object_lease_none", [_MULTIPLE, _HISTORICAL_CORRUPTED]),
+        ("identity_mismatch_task_id_unsigned", [_MULTIPLE, "historical lease signature cannot be verified"]),
+        ("identity_mismatch_task_id_signed", [_MULTIPLE, _HISTORICAL_CORRUPTED]),
+        ("identity_mismatch_lease_id_signed", [_MULTIPLE, _HISTORICAL_CORRUPTED]),
+        ("identity_mismatch_record_lease_id", [_MULTIPLE, _HISTORICAL_CORRUPTED]),
+        ("identity_mismatch_approval_signed", [_MULTIPLE, _HISTORICAL_CORRUPTED]),
+        ("unknown_state_missing_lease", ["durable lease state is unknown"]),
+        ("consumed_missing_lease", [_MULTIPLE, _HISTORICAL_CORRUPTED]),
     ],
 )
 def test_default_entry_interrupted_recovery_refuses_other_approval_conflict(
@@ -2707,32 +2822,42 @@ def test_default_entry_interrupted_recovery_refuses_other_approval_conflict(
     current = next(
         r["lease"] for r in harness["store"].list_records() if r["lease"]["lease_id"] != old_lease["lease_id"]
     )
-    other = harness["store"].get(old_lease["lease_id"])
-    if condition in {"active", "active_and_duplicate"}:
-        other["lease"]["expires_at"] = (later + timedelta(minutes=4)).isoformat()
-        other["lease"]["signature"] = sign_lease(other["lease"], private_key=harness["private_key"])
-        if condition == "active_and_duplicate":
-            _damage_current_lease(harness, current, "duplicate")
-    elif condition == "not_before_exceeded":
-        other["lease"]["issued_at"] = (later + timedelta(seconds=NOT_BEFORE_SKEW_SECONDS, microseconds=1)).isoformat()
-        other["lease"]["expires_at"] = (later + timedelta(minutes=5)).isoformat()
-        other["lease"]["signature"] = sign_lease(other["lease"], private_key=harness["private_key"])
-    elif condition == "max_ttl_exceeded_active":
-        other["lease"]["issued_at"] = (later - timedelta(seconds=MAX_TTL_SECONDS, microseconds=1)).isoformat()
-        other["lease"]["expires_at"] = later.isoformat()
-        other["lease"]["signature"] = sign_lease(other["lease"], private_key=harness["private_key"])
-    elif condition == "max_ttl_exceeded_expired":
-        other["lease"]["issued_at"] = (later - timedelta(seconds=MAX_TTL_SECONDS, microseconds=2)).isoformat()
-        other["lease"]["expires_at"] = (later - timedelta(microseconds=1)).isoformat()
-        other["lease"]["signature"] = sign_lease(other["lease"], private_key=harness["private_key"])
-    elif condition in _SIGNED_BAD_WINDOWS:
-        other["lease"].update(_SIGNED_BAD_WINDOWS[condition])
-        other["lease"]["signature"] = sign_lease(other["lease"], private_key=harness["private_key"])
-    elif condition == "unencodable_field":
-        other["lease"]["release_id"] = _UNENCODABLE
+    other_task_lease, other_task_snapshot = _record_other_task_lease(harness, issued_at=later)
+    v20_conditions = {
+        "missing_lease", "non_object_lease_str", "non_object_lease_list", "non_object_lease_none",
+        "identity_mismatch_task_id_unsigned", "identity_mismatch_task_id_signed",
+        "identity_mismatch_lease_id_signed", "identity_mismatch_record_lease_id",
+        "identity_mismatch_approval_signed", "unknown_state_missing_lease", "consumed_missing_lease",
+    }
+    if condition in v20_conditions:
+        other = _mutate_historical_record(harness, old_lease, condition)
     else:
-        other["state"] = "expired" if condition == "noncanonical_expired_state" else "test-only-unknown-state"
-    harness["store"]._path(old_lease["lease_id"]).write_text(json.dumps(other), encoding="utf-8")
+        other = harness["store"].get(old_lease["lease_id"])
+        if condition in {"active", "active_and_duplicate"}:
+            other["lease"]["expires_at"] = (later + timedelta(minutes=4)).isoformat()
+            other["lease"]["signature"] = sign_lease(other["lease"], private_key=harness["private_key"])
+            if condition == "active_and_duplicate":
+                _damage_current_lease(harness, current, "duplicate")
+        elif condition == "not_before_exceeded":
+            other["lease"]["issued_at"] = (later + timedelta(seconds=NOT_BEFORE_SKEW_SECONDS, microseconds=1)).isoformat()
+            other["lease"]["expires_at"] = (later + timedelta(minutes=5)).isoformat()
+            other["lease"]["signature"] = sign_lease(other["lease"], private_key=harness["private_key"])
+        elif condition == "max_ttl_exceeded_active":
+            other["lease"]["issued_at"] = (later - timedelta(seconds=MAX_TTL_SECONDS, microseconds=1)).isoformat()
+            other["lease"]["expires_at"] = later.isoformat()
+            other["lease"]["signature"] = sign_lease(other["lease"], private_key=harness["private_key"])
+        elif condition == "max_ttl_exceeded_expired":
+            other["lease"]["issued_at"] = (later - timedelta(seconds=MAX_TTL_SECONDS, microseconds=2)).isoformat()
+            other["lease"]["expires_at"] = (later - timedelta(microseconds=1)).isoformat()
+            other["lease"]["signature"] = sign_lease(other["lease"], private_key=harness["private_key"])
+        elif condition in _SIGNED_BAD_WINDOWS:
+            other["lease"].update(_SIGNED_BAD_WINDOWS[condition])
+            other["lease"]["signature"] = sign_lease(other["lease"], private_key=harness["private_key"])
+        elif condition == "unencodable_field":
+            other["lease"]["release_id"] = _UNENCODABLE
+        else:
+            other["state"] = "expired" if condition == "noncanonical_expired_state" else "test-only-unknown-state"
+        harness["store"]._path(old_lease["lease_id"]).write_text(json.dumps(other), encoding="utf-8")
 
     assert run(now=later)
     record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
@@ -2740,15 +2865,69 @@ def test_default_entry_interrupted_recovery_refuses_other_approval_conflict(
     assert record["receipt"]["errors"] == expected
     assert "test-only-" not in json.dumps(record) + harness["activity_path"].read_text()
     assert harness["store"].get(old_lease["lease_id"]) == other
+    assert harness["store"].get(other_task_lease["lease_id"]) == other_task_snapshot
     # Existing cleanup: this approval's undispatched lease is revoked, except
     # beside an unknown state, where no record is touched.
     unknown = expected == ["durable lease state is unknown"]
     assert harness["store"].get(current["lease_id"])["state"] == ("issued" if unknown else "revoked")
-    assert len(harness["store"].list_records()) == (3 if condition == "active_and_duplicate" else 2)
+    assert len(harness["store"].list_records()) == (4 if condition == "active_and_duplicate" else 3)
     before = harness["status_path"].read_bytes(), harness["activity_path"].read_bytes()
     assert not run(now=later)
     assert before == (harness["status_path"].read_bytes(), harness["activity_path"].read_bytes())
+    assert harness["store"].get(other_task_lease["lease_id"]) == other_task_snapshot
     assert default_entry["calls"] == ["secret", "dispatch", "secret"]
+
+
+@pytest.mark.parametrize(
+    "condition",
+    ["missing_lease", "non_object_lease_str", "identity_mismatch_task_id_signed"],
+)
+def test_default_entry_recovery_without_current_lease_refuses_damaged_history(
+    harness: dict, default_entry: dict, condition: str,
+) -> None:
+    """An issuing reservation with no current lease still sees damaged trusted history."""
+    run = default_entry["run"]
+    assert run()
+    old_lease = default_entry["dispatched"][0]
+    later = NOW + timedelta(minutes=6)
+    fresh = dict(
+        harness["request"], approval_id="approval-second-cycle", nonce="second-cycle-nonce",
+        approved_at=later.isoformat(), expires_at=(later + timedelta(minutes=5)).isoformat(),
+    )
+    _set_request(harness, fresh)
+    status = _read_status(harness)
+    task = status["tasks"][1]
+    old_issuance = task[bridge.ISSUANCE_FIELD]
+    task[bridge.ISSUANCE_HISTORY_FIELD] = [old_issuance]
+    task[bridge.ISSUANCE_FIELD] = bridge._issuance_record(
+        state="issuing",
+        task_id=TASK_ID,
+        request=fresh,
+        fingerprint=bridge.request_fingerprint(TASK_ID, fresh),
+        settings=harness["config"]["release_lease_issuer"],
+        receipt=bridge._receipt(None, errors=[], issued_at=later),
+        updated_at=later,
+    )
+    harness["status_path"].write_text(json.dumps(status), encoding="utf-8")
+
+    other_task_lease, other_task_snapshot = _record_other_task_lease(harness, issued_at=later)
+    damaged = _mutate_historical_record(harness, old_lease, condition)
+    assert run(now=later)
+    record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
+    assert record["state"] == "blocked"
+    assert record["receipt"]["errors"] == [
+        "durable lease does not match current request",
+        _HISTORICAL_CORRUPTED,
+    ]
+    assert "test-only-" not in json.dumps(record) + harness["activity_path"].read_text()
+    assert harness["store"].get(old_lease["lease_id"]) == damaged
+    assert harness["store"].get(other_task_lease["lease_id"]) == other_task_snapshot
+    assert default_entry["calls"] == ["secret", "dispatch"]
+    before = harness["status_path"].read_bytes(), harness["activity_path"].read_bytes()
+    assert not run(now=later)
+    assert before == (harness["status_path"].read_bytes(), harness["activity_path"].read_bytes())
+    assert harness["store"].get(other_task_lease["lease_id"]) == other_task_snapshot
+    assert default_entry["calls"] == ["secret", "dispatch"]
 
 
 def test_default_entry_new_request_without_history_needs_no_verification_key(
@@ -2779,6 +2958,8 @@ def test_default_entry_new_request_without_history_needs_no_verification_key(
         ("reversed_window", [_CONFLICT, _INVALID_WINDOW]),
         ("not_before_exceeded", [_CONFLICT, _NOT_YET_VALID]),
         ("max_ttl_exceeded", [_CONFLICT, _MAX_TTL_EXCEEDED]),
+        ("release_id_mismatch", [_CONFLICT, _RELEASE_ID_MISMATCH]),
+        ("release_id_mismatch_bad_signature", [_CONFLICT, _BAD_SIGNATURE]),
         ("duplicate", [_CONFLICT]),
     ],
 )
@@ -2791,6 +2972,7 @@ def test_default_entry_fresh_current_lease_conflict(
     task_status["tasks"][1].pop(bridge.ISSUANCE_FIELD)
     harness["status_path"].write_text(json.dumps(task_status), encoding="utf-8")
     lease = harness["store"].list_records()[0]["lease"]
+    other_task_lease, other_task_snapshot = _record_other_task_lease(harness)
     tampered_times: list[str] = []
     if condition == "missing_key":
         monkeypatch.delenv("ODP_RELEASE_LEASE_PUBLIC_KEY")
@@ -2811,14 +2993,19 @@ def test_default_entry_fresh_current_lease_conflict(
     assert result["state"] == "blocked"
     assert result["receipt"]["errors"] == expected
     assert "lease validation failed" not in result["receipt"]["errors"]
+    if condition != "unencodable_field":
+        assert harness["store"].get(lease["lease_id"])["state"] == "revoked"
+    assert harness["store"].get(other_task_lease["lease_id"]) == other_task_snapshot
     public_output = json.dumps(result) + harness["activity_path"].read_text()
     assert "test-only-" not in public_output
+    assert "rel-test-only-wrong-manifest" not in public_output
     for raw_ts in tampered_times:
         assert raw_ts not in public_output
     assert default_entry["calls"] == ["secret", "dispatch"]
     before = harness["status_path"].read_bytes(), harness["activity_path"].read_bytes()
     assert not default_entry["run"]()
     assert before == (harness["status_path"].read_bytes(), harness["activity_path"].read_bytes())
+    assert harness["store"].get(other_task_lease["lease_id"]) == other_task_snapshot
     assert default_entry["calls"] == ["secret", "dispatch"]
 
 
