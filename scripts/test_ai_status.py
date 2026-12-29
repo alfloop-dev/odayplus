@@ -14364,7 +14364,15 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
     def archived(self) -> list[dict[str, Any]]:
         stored = [gzip.decompress(path.read_bytes()) for path in self.root.rglob("*.gz")]
         stored += [path.read_bytes() for path in self.raw_logs()]
-        return [json.loads(line) for raw in stored for line in raw.decode("utf-8").split("\n") if line]
+        rows = []
+        for text in (raw.decode("utf-8") for raw in stored):
+            # Archives are verbatim: an earlier release joins its record to a last line without LF.
+            position = 0
+            while text[position:].strip("\n"):
+                position += len(text[position:]) - len(text[position:].lstrip("\n"))
+                row, position = json.JSONDecoder().raw_decode(text, position)
+                rows.append(row)
+        return rows
 
     def assert_everything_kept(self, *messages: str) -> None:
         """Each record is whole and stored; the live log is a strict, ordered suffix."""
@@ -14530,6 +14538,27 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
         self.settle("supervisor")
         self.assertEqual((self.raw_logs(), self.live()), ([], ["opened late"]))
         self.assert_everything_kept("opened late")
+
+    def test_half_visible_unlocked_write_is_not_cut_in_two(self) -> None:
+        for keep in ("0", "2"):
+            with self.subTest(keep=keep):
+                self.seed()
+                half = '\n{"type": "note", "mess'
+                with self.log_path.open("a", encoding="utf-8") as writer:
+                    writer.write(half)
+                real_chmod = os.fchmod
+
+                def finished(*args: Any, _real: Any = real_chmod) -> None:
+                    with self.log_path.open("a", encoding="utf-8") as writer:
+                        if not self.log_path.read_bytes().endswith(b"\n"):
+                            writer.write('age": "whole"}\n')
+                    _real(*args)
+
+                with mock.patch.object(os, "fchmod", side_effect=finished):
+                    self.rotate(keep)
+                self.settle(keep)
+                self.assertEqual(self.live(), [self.OLD[-1]["message"], "whole"] if keep == "2" else [])
+                self.assertEqual((self.raw_logs(), self.archived()), ([], [*self.OLD, {"type": "note", "message": "whole"}]))
 
     def test_unproven_writer_state_keeps_the_raw_log(self) -> None:
         self.seed()

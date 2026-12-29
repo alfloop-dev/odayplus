@@ -2746,7 +2746,7 @@ def test_mixed_version_mcp_legacy_append_survives_rotation(board, rotator):
     config, _status, path = board
     log_path = activity_log_path(path)
     initial = [{"type": "note", "message": f"old-{i}\u2028"} for i in range(4)]
-    log_path.write_text("\n".join(json.dumps(item, ensure_ascii=False) for item in initial), encoding="utf-8")
+    log_path.write_text("".join(json.dumps(item, ensure_ascii=False) + "\n" for item in initial), encoding="utf-8")
 
     with log_path.open("a", encoding="utf-8") as opened_before:
         def legacy_unlocked_write(_cfg, entry):

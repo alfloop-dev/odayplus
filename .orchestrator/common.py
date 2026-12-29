@@ -1689,10 +1689,17 @@ def rotate_jsonl(
             old_stat = os.fstat(old_handle.fileno())
             if old_stat.st_size <= threshold:
                 return None  # Another writer rotated it first.
-            _append_records(old_handle, b"")  # A late record must not join the last one.
+            mode = stat.S_IMODE(old_stat.st_mode)
             old_handle.seek(0)
             data = old_handle.read()
-            data = data[: data.rfind(b"\n") + 1]  # An unlocked writer may be mid-record.
+            while not data.endswith(b"\n"):
+                # Half of an unlocked write may be visible. A mode change waits for a
+                # write in progress, so a tail that did not grow after it is complete.
+                os.fchmod(old_handle.fileno(), mode)
+                rest = old_handle.read()
+                if not rest:
+                    break
+                data += rest
             retired_dir = _retired_log_dir(log_path)
             retired_dir.mkdir(parents=True, exist_ok=True)
             archive_name = unused_archive_path(
@@ -1703,7 +1710,7 @@ def rotate_jsonl(
             temp_fd, raw_temp = tempfile.mkstemp(prefix=".new.", dir=retired_dir)
             temp_path = Path(raw_temp)
             new_handle = os.fdopen(temp_fd, "a+b")
-            os.fchmod(temp_fd, stat.S_IMODE(old_stat.st_mode))
+            os.fchmod(temp_fd, mode)
             fcntl.flock(temp_fd, fcntl.LOCK_EX)
             if keep_lines > 0:
                 # Cut only at physical LF boundaries; never splitlines() (bare CR / Unicode separators).
