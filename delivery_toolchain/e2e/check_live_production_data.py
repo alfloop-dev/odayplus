@@ -86,9 +86,104 @@ LIBPQ_SCHEMES = frozenset({"postgres", "postgresql"})
 # These authorities are bucket names or ARNs, so a colon does not start a port.
 BUCKET_SCHEMES = frozenset({"gs", "s3"})
 ARTIFACT_SCHEMES = frozenset({"https", "gs", "s3", "mlflow-artifacts"})
-RUN_ID_PATTERN = re.compile(r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$", re.IGNORECASE)
-# A JSON key is echoed in a path only when it reads like a field name.
-FIELD_NAME = re.compile(r"[A-Za-z_]{1,48}[0-9]{0,4}[A-Za-z_]{0,24}")
+RECONCILED_FIELDS = (
+    "run_id",
+    "source_count",
+    "raw_count",
+    "valid_loaded",
+    "canonical_count",
+    "quarantined_count",
+    "source_checksum",
+    "raw_checksum",
+    "valid_checksum",
+    "canonical_checksum",
+)
+MODEL_BINDING_FIELDS = (
+    "model_name",
+    "model_version",
+    "artifact_uri",
+    "artifact_sha256",
+    "registry_run_id",
+    "feature_schema_version",
+    "dataset_snapshot_id",
+)
+# The only JSON keys a path may name: fields of the evidence, readiness, version
+# and receipt contracts. Any other key is untrusted text, whatever it looks like.
+PUBLIC_FIELDS = frozenset(
+    {
+        *REQUIRED_DATASETS,
+        *REQUIRED_SERVICES,
+        *RECONCILED_FIELDS,
+        *MODEL_BINDING_FIELDS,
+        # evidence manifest
+        "schema_version",
+        "generated_at",
+        "release_sha",
+        "api_url",
+        "data_mode",
+        "persistence",
+        "source_database",
+        "source_kind",
+        "datasets",
+        "runtime_receipts",
+        # service receipt
+        "receipt",
+        "receipt_id",
+        "status",
+        "occurred_at",
+        "data_origin",
+        "source_snapshot_ids",
+        "proof_path",
+        "model_binding",
+        "execution",
+        "engine",
+        "library",
+        "actual_model_invoked",
+        "fallback_used",
+        # readiness and version
+        "service",
+        "details",
+        "requireLiveData",
+        "deploymentMode",
+        "configuredMode",
+        "runtimeMode",
+        "durable",
+        "reachable",
+        "production_persistence_supported",
+        "provider",
+        "mode",
+        "configurationValid",
+        "healthy",
+        "live",
+        "models",
+        "productionBindingsReady",
+        "autoSeeded",
+        "error",
+        "data",
+        "origin",
+        "kind",
+        "sourceId",
+        "persistenceMode",
+        "liveReady",
+        "operatorRepositoryReady",
+        "operatorRepositoryProbe",
+        "ready",
+        "repository",
+        "errors",
+        "blockingReasons",
+        "database",
+        "external_providers",
+        "capabilities",
+        "connectivityHealthy",
+        "learninghubRegistryBound",
+        "probeEvidence",
+        "releaseProfile",
+        "requiredServices",
+        "api_version",
+        "correlation_id",
+        "time",
+    }
+)
 # The only evidence text a diagnostic may repeat; anything else is untrusted.
 REPORTABLE_VALUES = (
     SURROGATE_EXACT
@@ -499,10 +594,11 @@ def _contains_surrogate_marker(value: str) -> bool:
 
 
 def find_surrogate_values(value: Any, path: str = "$") -> list[str]:
+    """Locate rejected values; ``<key:N>`` is the Nth key (from 0) of its object."""
     findings: list[str] = []
     if isinstance(value, dict):
         for index, (key, child) in enumerate(value.items()):
-            name = str(key) if FIELD_NAME.fullmatch(str(key)) else f"<key:{index}>"
+            name = key if key in PUBLIC_FIELDS else f"<key:{index}>"
             findings.extend(find_surrogate_values(child, f"{path}.{name}"))
     elif isinstance(value, list):
         for index, child in enumerate(value):
@@ -529,12 +625,11 @@ def _shown(value: Any) -> str:
     return "unrecognized"
 
 
-def _shown_match(pattern: re.Pattern[str], value: Any) -> str:
-    """Repeat an identifier only when it has the expected shape."""
-    text = str(value or "")
-    if not text:
+def _shown_match(value: Any, expected: str) -> str:
+    """Compare an identifier without repeating it; its shape does not make it public."""
+    if not value:
         return "missing"
-    return text if pattern.fullmatch(text) else "unrecognized"
+    return "matched" if value == expected else "mismatch"
 
 
 def _count(value: Any) -> int:
@@ -795,7 +890,7 @@ def _validate_database(
             checks,
             bool(actual) and not actual.get("missing"),
             f"{prefix}:run_exists",
-            _shown_match(RUN_ID_PATTERN, actual.get("run_id")),
+            "present" if actual.get("run_id") else "missing",
         )
         source_count = _count(actual.get("source_count"))
         raw_count = _count(actual.get("raw_count"))
@@ -881,21 +976,9 @@ def _validate_database(
             f"{prefix}:no_surrogate_rows",
             f"count={_count(actual.get('surrogate_marker_count'))}",
         )
-        comparable_fields = (
-            "run_id",
-            "source_count",
-            "raw_count",
-            "valid_loaded",
-            "canonical_count",
-            "quarantined_count",
-            "source_checksum",
-            "raw_checksum",
-            "valid_checksum",
-            "canonical_checksum",
-        )
         mismatches = [
             field
-            for field in comparable_fields
+            for field in RECONCILED_FIELDS
             if declared.get(field)
             != (
                 actual.get("valid_computed_checksum")
@@ -986,16 +1069,7 @@ def _validate_receipts(
         if service in MODEL_SERVICES:
             binding = receipt.get("model_binding")
             binding = binding if isinstance(binding, dict) else {}
-            required_binding = (
-                "model_name",
-                "model_version",
-                "artifact_uri",
-                "artifact_sha256",
-                "registry_run_id",
-                "feature_schema_version",
-                "dataset_snapshot_id",
-            )
-            missing_binding = [field for field in required_binding if not binding.get(field)]
+            missing_binding = [field for field in MODEL_BINDING_FIELDS if not binding.get(field)]
             artifact_uri = str(binding.get("artifact_uri") or "")
             parsed_artifact = _safe_urlsplit(artifact_uri)
             artifact_scheme = parsed_artifact.scheme if parsed_artifact is not None else ""
@@ -1100,7 +1174,7 @@ def evaluate_gate(
         checks,
         evidence_payload.get("release_sha") == config.expected_sha,
         "evidence:release_sha",
-        _shown_match(SHA_PATTERN, evidence_payload.get("release_sha")),
+        _shown_match(evidence_payload.get("release_sha"), config.expected_sha),
     )
     evidence_api = str(evidence_payload.get("api_url") or "")
     try:
@@ -1149,7 +1223,7 @@ def evaluate_gate(
             checks,
             actual_sha == config.expected_sha,
             "api:release_sha",
-            _shown_match(SHA_PATTERN, actual_sha),
+            _shown_match(actual_sha, config.expected_sha),
         )
         marker_paths = find_surrogate_values(version)
         _check(
@@ -1198,7 +1272,9 @@ def evaluate_gate(
         "schema_version": 1,
         "generated_at": now.isoformat(),
         "ok": not blockers,
-        "expected_release_sha": _shown_match(SHA_PATTERN, config.expected_sha),
+        "expected_release_sha": (
+            config.expected_sha if SHA_PATTERN.fullmatch(config.expected_sha) else "missing/invalid SHA"
+        ),
         "expected_deployment": _shown(config.expected_deployment),
         "api_url": normalized_api or "<invalid>",
         "inputs": {

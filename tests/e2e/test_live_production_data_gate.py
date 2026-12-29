@@ -491,7 +491,7 @@ def test_gate_rejects_malformed_nested_url_and_preserves_controls(tmp_path: Path
     assert report["ok"] is False
     assert failed_names(checks) == {"evidence:no_surrogate_markers"}
     assert report["blockers"] == [
-        {"check": "evidence:no_surrogate_markers", "detail": "paths=['$.items[0]']"}
+        {"check": "evidence:no_surrogate_markers", "detail": "paths=['$.<key:9>[0]']"}
     ]
     assert len(malformed_http.requested) == 10
 
@@ -520,7 +520,7 @@ def test_gate_rejects_malformed_nested_url_and_preserves_controls(tmp_path: Path
     assert forbidden_report["ok"] is False
     assert failed_names(forbidden_checks) == {"evidence:no_surrogate_markers"}
     assert forbidden_report["blockers"] == [
-        {"check": "evidence:no_surrogate_markers", "detail": "paths=['$.items[0]']"}
+        {"check": "evidence:no_surrogate_markers", "detail": "paths=['$.<key:9>[0]']"}
     ]
 
 
@@ -551,7 +551,7 @@ def test_gate_locates_nested_malformed_urls_without_leaking_secrets(tmp_path: Pa
     assert report["blockers"] == [
         {
             "check": "evidence:no_surrogate_markers",
-            "detail": "paths=['$.items[0].nested[0]', '$.items[0].nested[1]']",
+            "detail": "paths=['$.<key:9>[0].<key:0>[0]', '$.<key:9>[0].<key:0>[1]']",
         }
     ]
     assert "manifest-secret" not in serialized
@@ -591,11 +591,11 @@ def test_gate_rejects_malformed_urls_in_readiness_version_and_receipts(tmp_path:
     failures = failed_names(checks)
     assert report["ok"] is False
     assert "api:readiness:no_surrogate_markers" in failures
-    assert "$.details.data.nested[0]" in by_name["api:readiness:no_surrogate_markers"].detail
+    assert "$.details.data.<key:6>[0]" in by_name["api:readiness:no_surrogate_markers"].detail
     assert by_name["api:readiness:status"].ok is True
     assert by_name["api:readiness:persistence"].ok is True
     assert "api:version:no_surrogate_markers" in failures
-    assert "$.links[0]" in by_name["api:version:no_surrogate_markers"].detail
+    assert "$.<key:3>[0]" in by_name["api:version:no_surrogate_markers"].detail
     assert by_name["api:release_sha"].ok is True
     assert "evidence:no_surrogate_markers" in failures
     assert "receipt:forecastops:no_surrogate_markers" in failures
@@ -608,7 +608,7 @@ def test_gate_rejects_malformed_urls_in_readiness_version_and_receipts(tmp_path:
     assert "receipt:sitescore:runtime_proof" in failures
     assert "receipt proof path" in by_name["receipt:sitescore:runtime_proof"].detail
     assert "receipt:operator:runtime_proof" in failures
-    assert "paths=['$.receipt.nested[0]']" in by_name["receipt:operator:runtime_proof"].detail
+    assert "paths=['$.receipt.<key:8>[0]']" in by_name["receipt:operator:runtime_proof"].detail
     assert by_name["receipt:learninghub:model_binding"].ok is True
     assert by_name["receipt:learninghub:runtime_proof"].ok is True
     for secret in (
@@ -738,7 +738,7 @@ def test_cli_main_writes_full_report_and_exits_nonzero_on_malformed_nested_url(
     }
     assert any(
         item["check"] == "evidence:no_surrogate_markers"
-        and item["detail"] == "paths=['$.items[0]']"
+        and item["detail"] == "paths=['$.<key:9>[0]']"
         for item in report["blockers"]
     )
     assert "cli-secret" not in report_text
@@ -823,7 +823,7 @@ def test_cli_subprocess_reports_malformed_evidence_url_without_traceback(tmp_pat
     assert report["ok"] is False
     assert any(
         item["check"] == "evidence:no_surrogate_markers"
-        and item["detail"] == "paths=['$.items[0]']"
+        and item["detail"] == "paths=['$.<key:9>[0]']"
         for item in report["blockers"]
     )
     assert "subproc-db-secret" not in report_text
@@ -907,10 +907,10 @@ def test_gate_rejects_unusable_port_wherever_the_scanner_runs(tmp_path: Path, ur
 
     assert report["ok"] is False
     assert {item["check"]: item["detail"] for item in report["blockers"]} == {
-        "evidence:no_surrogate_markers": "paths=['$.items[0]']",
-        "api:readiness:no_surrogate_markers": "paths=['$.links[0]']",
-        "api:version:no_surrogate_markers": "paths=['$.links[0]']",
-        "receipt:operator:runtime_proof": "matched=False paths=['$.links[0]']",
+        "evidence:no_surrogate_markers": "paths=['$.<key:9>[0]']",
+        "api:readiness:no_surrogate_markers": "paths=['$.<key:3>[0]']",
+        "api:version:no_surrogate_markers": "paths=['$.<key:3>[0]']",
+        "receipt:operator:runtime_proof": "matched=False paths=['$.<key:1>[0]']",
     }
     assert len(checks) == len(_run_gate(checker, tmp_path)[0])
 
@@ -982,28 +982,198 @@ def test_no_evidence_value_reaches_the_report(tmp_path: Path, source: str, marke
             assert report["ok"] is False, path
 
 
-@pytest.mark.parametrize("source", ["evidence", "readiness", "version", "proof"])
-def test_unsafe_keys_are_located_by_position(tmp_path: Path, source: str) -> None:
+# Made-up credentials used as JSON keys. Most of them read like a field name.
+UNTRUSTED_KEYS = {
+    "letters": "HumanMarkerCredential",
+    "snake": "human_marker_token",
+    "digits": "humanmarker2026",
+    "field_prefix": "status_human_marker",
+    "field_case": "RELEASE_SHA",
+    "hex": "c0ffee" * 6 + "c0ff",
+    "uuid": "c0ffee00-0000-4000-8000-000000000009",
+    "path": "x.y[0]",
+    "unicode": "\u4eba\u5de5\u6a19\u8a18",
+    "position": "<key:77>",
+    "url": MARKER_URL,
+}
+
+
+def _current_inputs() -> tuple[dict[str, Any], dict[str, dict[str, Any]], dict[str, Any]]:
+    """Accepted inputs whose timestamps are fresh for the CLI, which uses the real clock."""
+    manifest = _add_valid_checksums(evidence())
+    now = datetime.now(UTC).isoformat()
+    manifest["generated_at"] = now
+    for item in manifest["runtime_receipts"].values():
+        item["occurred_at"] = now
+    rows = database()
+    for item in rows["datasets"].values():
+        for field in ("finished_at", "latest_observed_at", "latest_projected_at"):
+            item[field] = now
+    return manifest, http_payloads(manifest), rows
+
+
+def _run_cli(
+    checker: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    manifest: dict[str, Any],
+    payloads: dict[str, dict[str, Any]],
+    rows: dict[str, Any],
+) -> tuple[int, str, str]:
+    """Run the CLI offline; return its exit code, report text and console text."""
+    evidence_path = tmp_path / "evidence.json"
+    evidence_path.write_text(json.dumps(manifest), encoding="utf-8")
+    output = tmp_path / "report.json"
+    monkeypatch.setattr(
+        checker, "UrllibHttpEvidenceClient", lambda *args, **kwargs: FakeHttp(payloads)
+    )
+    monkeypatch.setattr(
+        checker, "PsycopgDatabaseEvidenceClient", lambda *args, **kwargs: FakeDatabase(rows)
+    )
+    monkeypatch.setenv("ODP_LIVE_POSTGRES_DSN", "postgresql://app:pw@db1:5432,db2:5433/oday")
+    argv = ["--api-url", API_URL, "--evidence", str(evidence_path)]
+    argv += ["--expected-sha", EXPECTED_SHA, "--output", str(output)]
+    code = checker.main(argv)
+    captured = capsys.readouterr()
+    return code, output.read_text(encoding="utf-8"), captured.out + captured.err
+
+
+@pytest.mark.parametrize("key", UNTRUSTED_KEYS.values(), ids=UNTRUSTED_KEYS.keys())
+@pytest.mark.parametrize(
+    ("source", "path", "located"),
+    [
+        ("evidence", (), {"evidence:no_surrogate_markers": "$"}),
+        ("evidence", ("datasets",), {"evidence:no_surrogate_markers": "$.datasets"}),
+        (
+            "evidence",
+            ("runtime_receipts", "avm", "model_binding"),
+            {
+                "evidence:no_surrogate_markers": "$.runtime_receipts.avm.model_binding",
+                "receipt:avm:no_surrogate_markers": "$.model_binding",
+            },
+        ),
+        ("readiness", (), {"api:readiness:no_surrogate_markers": "$"}),
+        (
+            "readiness",
+            ("details", "data", "origin"),
+            {"api:readiness:no_surrogate_markers": "$.details.data.origin"},
+        ),
+        ("version", (), {"api:version:no_surrogate_markers": "$"}),
+        ("proof", (), {"receipt:operator:runtime_proof": "$"}),
+        ("proof", ("receipt",), {"receipt:operator:runtime_proof": "$.receipt"}),
+    ],
+)
+def test_untrusted_keys_are_located_by_position(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    source: str,
+    path: tuple[str, ...],
+    located: dict[str, str],
+    key: str,
+) -> None:
+    """The object, the serialized report and the console name the position, never the key."""
+    checker = load_checker()
+    baseline = [check.name for check in _run_gate(checker, tmp_path)[0]]
+    manifest, payloads, rows = _current_inputs()
+    target = _at(
+        {
+            "evidence": manifest,
+            "readiness": payloads["/readiness"],
+            "version": payloads["/platform/version"],
+            "proof": payloads[manifest["runtime_receipts"]["operator"]["proof_path"]],
+        }[source],
+        path,
+    )
+    position = len(target)
+    target[key] = [{key: ["https://example.org", "https://["]}]
+    expected = {
+        name: f"paths=['{prefix}.<key:{position}>[0].<key:0>[1]']"
+        for name, prefix in located.items()
+    }
+
+    checks, report = checker.evaluate_gate(
+        gate_config(checker, tmp_path),
+        http_client=FakeHttp(payloads),
+        database_client=FakeDatabase(rows),
+        evidence_payload=manifest,
+    )
+    code, text, console = _run_cli(
+        checker, tmp_path, monkeypatch, capsys, manifest, payloads, rows
+    )
+
+    assert code == 1
+    # Every later check still runs.
+    assert [check.name for check in checks] == baseline
+    for blockers in (report["blockers"], json.loads(text)["blockers"]):
+        assert {item["check"] for item in blockers} == set(expected)
+        for item in blockers:
+            assert item["detail"].endswith(expected[item["check"]])
+            assert f"- {item['check']}: {item['detail']}" in console
+    shown = [part for check in checks for part in (check.name, check.detail)]
+    for output in (*shown, json.dumps(report, ensure_ascii=False), text, console):
+        assert key not in output
+        assert json.dumps(key)[1:-1] not in output
+
+
+def test_contract_fields_keep_their_names_in_paths() -> None:
     checker = load_checker()
     manifest = _add_valid_checksums(evidence())
     payloads = http_payloads(manifest)
-    target, check_name = {
-        "evidence": (manifest, "evidence:no_surrogate_markers"),
-        "readiness": (payloads["/readiness"], "api:readiness:no_surrogate_markers"),
-        "version": (payloads["/platform/version"], "api:version:no_surrogate_markers"),
-        "proof": (
-            payloads[manifest["runtime_receipts"]["operator"]["proof_path"]],
-            "receipt:operator:runtime_proof",
-        ),
-    }[source]
-    position = len(target)
-    target[MARKER_URL] = {"nested": ["https://example.org", "https://["]}
 
-    checks, report = _run_gate(checker, tmp_path, manifest=manifest, payloads=payloads)
+    for payload in (manifest, *payloads.values()):
+        for path in _nodes(payload):
+            changed = deepcopy(payload)
+            _at(changed, path[:-1])[path[-1]] = "https://["
+            named = "".join(f"[{key}]" if isinstance(key, int) else f".{key}" for key in path)
+            assert checker.find_surrogate_values(changed) == [f"${named}"]
 
-    _assert_no_marker(checks, report)
-    assert [item["check"] for item in report["blockers"]] == [check_name]
-    assert f"paths=['$.<key:{position}>.nested[1]']" in report["blockers"][0]["detail"]
+
+def test_well_formed_identifiers_are_compared_not_repeated(tmp_path: Path) -> None:
+    """A credential can have the shape of a commit SHA or a run UUID."""
+    checker = load_checker()
+    manifest = _add_valid_checksums(evidence())
+    payloads = http_payloads(manifest)
+    rows = database()
+    manifest["release_sha"] = UNTRUSTED_KEYS["hex"]
+    payloads["/platform/version"]["release_sha"] = UNTRUSTED_KEYS["hex"]
+    rows["datasets"]["place"]["run_id"] = UNTRUSTED_KEYS["uuid"]
+
+    checks, report = _run_gate(
+        checker,
+        tmp_path,
+        manifest=manifest,
+        payloads=payloads,
+        database_client=FakeDatabase(rows),
+    )
+
+    assert {item["check"]: item["detail"] for item in report["blockers"]} == {
+        "evidence:release_sha": "mismatch",
+        "api:release_sha": "mismatch",
+        "database:place:evidence_agrees": "mismatches=['run_id']",
+    }
+    assert "c0ffee" not in json.dumps(report)
+    assert all("c0ffee" not in check.detail for check in checks)
+
+
+def test_live_e2e_gate_checks_share_the_key_rule() -> None:
+    name = "check_live_e2e_gate_key_rule"
+    spec = importlib.util.spec_from_file_location(name, CHECKER.with_name("check_live_e2e_gate.py"))
+    assert spec is not None and spec.loader is not None
+    gate = importlib.util.module_from_spec(spec)
+    sys.modules[name] = gate
+    spec.loader.exec_module(gate)
+
+    for key in UNTRUSTED_KEYS.values():
+        checks: list[Any] = []
+        payload = {"status": "ok", key: [{key: "https://["}]}
+        gate._check_no_surrogate_markers(
+            gate.HttpResponse(status=200, payload=payload), checks=checks
+        )
+        assert [(check.ok, check.detail) for check in checks] == [
+            (False, "paths=['$.<key:1>[0].<key:0>']")
+        ]
 
 
 def test_exceptions_are_reported_without_credentials_or_proof_path(tmp_path: Path) -> None:
@@ -1124,44 +1294,23 @@ def test_cli_prints_and_writes_every_blocker_without_evidence_text(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     checker = load_checker()
-    manifest = _add_valid_checksums(evidence())
-    now = datetime.now(UTC).isoformat()
-    manifest["generated_at"] = now
-    for item in manifest["runtime_receipts"].values():
-        item["occurred_at"] = now
-    rows = database()
-    for item in rows["datasets"].values():
-        for field in ("finished_at", "latest_observed_at", "latest_projected_at"):
-            item[field] = now
-    payloads = http_payloads(manifest)
-    evidence_path = tmp_path / "evidence.json"
-    output = tmp_path / "report.json"
-    monkeypatch.setattr(
-        checker, "UrllibHttpEvidenceClient", lambda *args, **kwargs: FakeHttp(payloads)
-    )
-    monkeypatch.setattr(
-        checker, "PsycopgDatabaseEvidenceClient", lambda *args, **kwargs: FakeDatabase(rows)
-    )
-    monkeypatch.setenv("ODP_LIVE_POSTGRES_DSN", "postgresql://app:pw@db1:5432,db2:5433/oday")
-    argv = ["--api-url", API_URL, "--evidence", str(evidence_path)]
-    argv += ["--expected-sha", EXPECTED_SHA, "--output", str(output)]
+    manifest, payloads, rows = _current_inputs()
 
-    evidence_path.write_text(json.dumps(manifest), encoding="utf-8")
-    assert checker.main(argv) == 0
-    assert json.loads(output.read_text(encoding="utf-8"))["ok"] is True
-    capsys.readouterr()
+    code, text, _ = _run_cli(checker, tmp_path, monkeypatch, capsys, manifest, payloads, rows)
+    assert code == 0
+    assert json.loads(text)["ok"] is True
 
     manifest["items"] = ["https://example.org:badport/resource"]
     manifest["runtime_receipts"]["forecastops"]["execution"]["engine"] = MARKER_URL
     payloads["/readiness"]["status"] = MARKER_URL
     payloads[manifest["runtime_receipts"]["operator"]["proof_path"]][MARKER_URL] = ["https://["]
-    evidence_path.write_text(json.dumps(manifest), encoding="utf-8")
-    assert checker.main(argv) == 1
+    code, text, console = _run_cli(
+        checker, tmp_path, monkeypatch, capsys, manifest, payloads, rows
+    )
+    assert code == 1
 
-    captured = capsys.readouterr()
-    text = output.read_text(encoding="utf-8")
     report = json.loads(text)
-    assert MARKER not in text + captured.out + captured.err
+    assert MARKER not in text + console
     assert {item["check"] for item in report["blockers"]} == {
         "evidence:no_surrogate_markers",
         "api:readiness:status",
@@ -1170,4 +1319,4 @@ def test_cli_prints_and_writes_every_blocker_without_evidence_text(
         "receipt:forecastops:no_surrogate_markers",
     }
     for item in report["blockers"]:
-        assert f"- {item['check']}: {item['detail']}" in captured.out
+        assert f"- {item['check']}: {item['detail']}" in console
