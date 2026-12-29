@@ -8064,7 +8064,9 @@ class HungOwnerExitTests(unittest.TestCase):
         self._reload()
         self.assertEqual((self._block()["reason"], self._block()["source_run_id"]), ("owner_dirty", "run-1"))
         self.assertEqual((self._backups(), launches), (1, []))
-        for boot in (False, True, False, False):
+        # The limit that stopped this run at once would stop its successor as well.
+        self.config["supervisor"] = {"stall_after_seconds": 9000, "hard_inactivity_seconds": 0}
+        for boot in (False, True, False, False, False, False):
             self._reload(boot=boot, ready=True)
         self.assertEqual([request.reason for _mode, request in launches], ["owned_in_progress_dispatch"])
         self.assertEqual(launches[0][1].metadata["workspace_path"], str(self.worktree))
