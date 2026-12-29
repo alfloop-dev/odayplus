@@ -822,7 +822,11 @@ export function NetworkFindAreasWorkspace({
   const requestedTab = overrideApplies ? tabOverride.requested : urlTab;
   const activeTab = allowedTabIndices.includes(requestedTab)
     ? requestedTab : allowedTabIndices[0] ?? -1;
-  const workflowCandidateId = isCandidateWorkflowTab(activeTab) && !intakeDetailOpen
+  const inCandidateWorkflow = isCandidateWorkflowTab(activeTab) && !intakeDetailOpen;
+  // Radar and intake do not render scores. Find Areas still does: its receipt
+  // adds a candidate to the canonical compare set carried by that snapshot.
+  const scoringDeferred = activeTab === 1 || intakeDetailOpen;
+  const workflowCandidateId = inCandidateWorkflow
     ? overrideApplies ? tabOverride.candidateId : urlCandidateSelection.id : null;
   // 「查看本區候選點」 scopes the Candidates tab to one HeatZone. The scope is
   // carried in the URL (`zone=<heatZoneId>`) so a reload or back/forward
@@ -1362,7 +1366,11 @@ export function NetworkFindAreasWorkspace({
   }, [activeRoleId, canReadListings, effectiveLens, effectiveSelectedId, fixturesAllowed, heatZoneRequestId, navigationContextKey, navigationLocationKey, fetchImpl]);
 
   useEffect(() => {
-    if (!canReadScoring) {
+    // While deferred, a candidate link still rechecks the exact listing and
+    // score together in navigateListing before routing.
+    if (!canReadScoring || scoringDeferred) {
+      setScoringNavigationGeneration(null);
+      setScoringWorkflowProvenance("unknown");
       setScoringSnapshot(null);
       setScoringLoadState("empty");
       setScoringLoadFailure(null);
@@ -1405,7 +1413,7 @@ export function NetworkFindAreasWorkspace({
     return () => {
       cancelled = true;
     };
-  }, [activeRoleId, canReadScoring, fixturesAllowed, navigationContextKey, navigationLocationKey, fetchImpl]);
+  }, [activeRoleId, canReadScoring, scoringDeferred, fixturesAllowed, navigationContextKey, navigationLocationKey, fetchImpl]);
 
   useEffect(() => {
     if (!canReadRebalance) {
@@ -2789,7 +2797,7 @@ export function NetworkFindAreasWorkspace({
     }
   }
 
-  const scoreJobRead = useCandidateScoreJobs(isCandidateWorkflowTab(activeTab)
+  const scoreJobRead = useCandidateScoreJobs(inCandidateWorkflow
     && scoringWorkflowProvenance === "canonical" && scoringLoadState === "ready" ? scoringSnapshot : null,
     NETWORK_OPERATOR_HEADERS, JSON.stringify([navigationContextKey, navigationLocationKey]),
     navigationContext.current.generation, `${scoreExecution?.executionRequestId}:${scoreExecution?.actualVersion}`, reloadScoringSnapshot, nativeReadFetch);
