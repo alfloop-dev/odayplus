@@ -3901,6 +3901,53 @@ def test_canonical_store_keeps_availability_only_for_exact_transaction_replays(
 
 
 @pytest.mark.requires_live_env
+def test_readback_cli_reports_unmeasured_quality_without_admitting_snapshot(
+    intake_pg_server, tmp_path
+) -> None:
+    """Use the actual forecast view, without a confidence fixture."""
+    import psycopg
+
+    with intake_pg_server.connect(intake_pg_server.admin_params["dbname"]) as connection:
+        if not connection.execute(
+            "SELECT 1 FROM pg_available_extensions WHERE name = 'postgis'"
+        ).fetchone():
+            pytest.skip("Readback CLI canonical migrations require PostGIS")
+    readback = _load_readback()
+    out = tmp_path / "rejected.json"
+    scratch = tmp_path / "scratch"
+    result = readback.main([
+        "--admin-dsn", psycopg.conninfo.make_conninfo(**intake_pg_server.admin_params),
+        "--stores", "2", "--order-days", "120", "--verify-rerun",
+        "--scratch", str(scratch), "--out", str(out),
+    ])
+
+    assert result == 1
+    receipt = json.loads(out.read_text())
+    assert receipt["canonical"]["every_order_landed_once"] is True
+    contract = receipt["training_contract"]
+    rows = contract["horizon_rows"]
+    assert rows == sum(contract["horizon_rows_by_weeks"].values()) > 0
+    assert receipt["dataset_snapshot"] == {
+        "status": "rejected",
+        "reason": "DATASET_QUALITY_ADMISSION_REJECTED",
+        "candidate_rows": rows,
+        "rows_with_missing_quality": rows,
+        "missing_field_counts": {"confidence": rows},
+        "admitted_horizon_rows": 0,
+    }
+    assert "DATASET_QUALITY_ADMISSION_REJECTED" in receipt["exit_failures"]
+    assert "DATASET_SNAPSHOT_NOT_REPRODUCED" in receipt["exit_failures"]
+    assert "RERUN_NOT_VERIFIED" in receipt["exit_failures"]
+    assert receipt["backfill_passes"]["second"] is None
+    assert "rerun_idempotency" not in receipt
+    assert "cross_module_reconciliation" not in receipt
+    assert "cohort_denominators" not in receipt
+    assert receipt["proves_training_or_model_quality"] is False
+    assert receipt["disposable_database_dropped"] is True
+    assert not list(scratch.glob("snapshot_*.sqlite3"))
+
+
+@pytest.mark.requires_live_env
 def test_readback_cli_full_replay_on_isolated_postgresql(
     intake_pg_server, tmp_path, monkeypatch
 ) -> None:
