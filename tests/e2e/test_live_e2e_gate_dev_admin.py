@@ -1613,6 +1613,12 @@ COMPLETE = {
     "temporalMax": "2025-06-30",
     "releaseRefusal": "MODEL_READY_SOURCE_UNKNOWN",
 }
+PARTIAL = {
+    **COMPLETE,
+    "measurementStatus": "PARTIAL",
+    "installerSha256": None,
+    "releaseRefusal": "MODEL_READY_MEASUREMENT_PARTIAL",
+}
 EMPTY = {
     **COMPLETE,
     "sourceSnapshotSha256": None,
@@ -1725,9 +1731,9 @@ def test_an_unqueried_model_never_supports_a_full_or_bound_release(
         # Version 2, measured.
         (0, 0, EMPTY, True),
         (3, 5, COMPLETE, True),
-        (3, 5, {**COMPLETE, "measurementStatus": "PARTIAL", "installerSha256": None}, True),
-        (3, 5, {**COMPLETE, "measurementStatus": "PARTIAL", "totalRowCount": None}, True),
-        (3, 5, {**COMPLETE, "measurementStatus": "PARTIAL", "qualityMeasuredRowCount": None}, True),
+        (3, 5, PARTIAL, True),
+        (3, 5, {**PARTIAL, "installerSha256": "b" * 64, "totalRowCount": None}, True),
+        (3, 5, {**PARTIAL, "installerSha256": "b" * 64, "qualityMeasuredRowCount": None}, True),
         (
             3,
             5,
@@ -1792,6 +1798,124 @@ def test_measured_counts_keep_passing_a_bound_release(receipt: Any, profile: str
         set_evidence(readiness, service, observed=3, eligible=5, receipt=receipt)
 
     assert gate_blockers(readiness, profile) == {}
+
+
+@pytest.mark.parametrize(
+    ("observed", "eligible", "receipt", "accepted"),
+    [
+        # Legal releaseRefusal precedence across PARTIAL, COMPLETE, and NOT_QUERIED.
+        (0, 0, {**EMPTY, "measurementStatus": "PARTIAL", "installerSha256": None, "releaseRefusal": "MODEL_READY_MEASUREMENT_PARTIAL"}, True),
+        (3, 5, {**PARTIAL, "databaseSnapshot": None}, True),
+        (3, 5, {**PARTIAL, "qualityMeasuredRowCount": 0, "blockedReason": "MODEL_READY_QUALITY_UNMEASURED"}, True),
+        (3, 5, {**PARTIAL, "sourceOrigin": "SIMULATED"}, True),
+        (3, 5, {**PARTIAL, "temporalMin": None}, True),
+        (3, 5, {**PARTIAL, "temporalMax": None}, True),
+        (3, 5, {**PARTIAL, "temporalMin": None, "temporalMax": None}, True),
+        (3, 5, {**COMPLETE, "databaseSnapshot": None, "releaseRefusal": "MODEL_READY_OBSERVATION_UNBOUND"}, True),
+        (3, 5, {**COMPLETE, "databaseSnapshot": None, "qualityMeasuredRowCount": 0, "blockedReason": "MODEL_READY_QUALITY_UNMEASURED", "releaseRefusal": "MODEL_READY_OBSERVATION_UNBOUND"}, True),
+        (3, 5, {**COMPLETE, "sourceOrigin": "SIMULATED", "releaseRefusal": "MODEL_READY_SOURCE_SIMULATED"}, True),
+        (3, 5, {**COMPLETE, "sourceOrigin": "SIMULATED", "qualityMeasuredRowCount": 0, "blockedReason": "MODEL_READY_QUALITY_UNMEASURED", "releaseRefusal": "MODEL_READY_QUALITY_UNMEASURED"}, True),
+        # Wrong but non-empty releaseRefusal must fail closed.
+        (3, 5, {**PARTIAL, "releaseRefusal": "MODEL_READY_SOURCE_UNKNOWN"}, False),
+        (3, 5, {**PARTIAL, "databaseSnapshot": None, "releaseRefusal": "MODEL_READY_OBSERVATION_UNBOUND"}, False),
+        (3, 5, {**PARTIAL, "qualityMeasuredRowCount": 0, "blockedReason": "MODEL_READY_QUALITY_UNMEASURED", "releaseRefusal": "MODEL_READY_QUALITY_UNMEASURED"}, False),
+        (3, 5, {**PARTIAL, "sourceOrigin": "SIMULATED", "releaseRefusal": "MODEL_READY_SOURCE_SIMULATED"}, False),
+        (3, 5, {**COMPLETE, "releaseRefusal": "MODEL_READY_MEASUREMENT_PARTIAL"}, False),
+        (3, 5, {**COMPLETE, "releaseRefusal": "MODEL_READY_MEASUREMENT_NOT_QUERIED"}, False),
+        (3, 5, {**COMPLETE, "releaseRefusal": "MODEL_READY_OBSERVATION_UNBOUND"}, False),
+        (3, 5, {**COMPLETE, "releaseRefusal": "MODEL_READY_SOURCE_SIMULATED"}, False),
+        (3, 5, {**COMPLETE, "sourceOrigin": "SIMULATED", "releaseRefusal": "MODEL_READY_SOURCE_UNKNOWN"}, False),
+        (3, 5, {**COMPLETE, "databaseSnapshot": None, "releaseRefusal": "MODEL_READY_SOURCE_UNKNOWN"}, False),
+        (3, 5, {**COMPLETE, "databaseSnapshot": None, "qualityMeasuredRowCount": 0, "blockedReason": "MODEL_READY_QUALITY_UNMEASURED", "releaseRefusal": "MODEL_READY_QUALITY_UNMEASURED"}, False),
+        (3, 5, {**COMPLETE, "qualityMeasuredRowCount": 0, "blockedReason": "MODEL_READY_QUALITY_UNMEASURED", "releaseRefusal": "MODEL_READY_SOURCE_UNKNOWN"}, False),
+        (3, 5, {**COMPLETE, "releaseRefusal": "SOME_OTHER_REFUSAL"}, False),
+        (None, None, {**NOT_QUERIED, "releaseRefusal": "MODEL_READY_MEASUREMENT_PARTIAL"}, False),
+        (None, None, {**NOT_QUERIED, "releaseRefusal": "MODEL_READY_OBSERVATION_UNBOUND"}, False),
+        (None, None, {**NOT_QUERIED, "releaseRefusal": "MODEL_READY_SOURCE_UNKNOWN"}, False),
+    ],
+)
+def test_receipt_release_refusal_must_match_contract_precedence(
+    observed: Any, eligible: Any, receipt: dict[str, Any], accepted: bool
+) -> None:
+    readiness = set_evidence(
+        missing_model_readiness(),
+        "sitescore",
+        observed=observed,
+        eligible=eligible,
+        receipt=receipt,
+    )
+    expected = {} if accepted else {"runtime:model_capability:sitescore": "mlflow"}
+    assert gate_blockers(readiness, "dev-admin") == expected
+
+
+@pytest.mark.parametrize(
+    ("observed_at", "observed", "eligible", "receipt", "accepted"),
+    [
+        # Valid UTC dates, exact boundaries, cross-timezone equality, and fractional seconds.
+        ("2026-07-25T15:20:00Z", 3, 5, {**COMPLETE, "temporalMin": "2025-01-01", "temporalMax": "2025-06-30"}, True),
+        ("2026-07-25T00:00:00Z", 3, 5, {**COMPLETE, "temporalMin": "2026-07-25", "temporalMax": "2026-07-25"}, True),
+        ("2026-07-25T15:20:00Z", 3, 5, {**COMPLETE, "temporalMin": "2026-07-25T15:20:00Z", "temporalMax": "2026-07-25T15:20:00+00:00"}, True),
+        ("2026-07-25T15:20:00Z", 3, 5, {**COMPLETE, "temporalMin": "2026-07-25T23:20:00+08:00", "temporalMax": "2026-07-25T10:20:00-05:00"}, True),
+        ("2026-07-25T15:20:00Z", 3, 5, {**COMPLETE, "temporalMin": "2026-07-25", "temporalMax": "2026-07-25T08:00:00+08:00"}, True),
+        ("2026-07-25T15:20:00Z", 3, 5, {**COMPLETE, "temporalMin": "2026-07-25T01:00:00+02:00", "temporalMax": "2026-07-25"}, True),
+        ("2026-07-25T15:20:00.500000+00:00", 3, 5, {**COMPLETE, "temporalMin": "2026-07-25T15:20:00.499999Z", "temporalMax": "2026-07-25T15:20:00.500000Z"}, True),
+        ("2026-07-25T15:20:00Z", 3, 5, {**PARTIAL, "temporalMin": None, "temporalMax": None}, True),
+        ("2026-07-25T15:20:00Z", 3, 5, {**PARTIAL, "temporalMin": "2025-01-01", "temporalMax": None}, True),
+        ("2026-07-25T15:20:00Z", 3, 5, {**PARTIAL, "temporalMin": None, "temporalMax": "2026-07-25T23:20:00+08:00"}, True),
+        # Unparseable dates.
+        ("2026-07-25T15:20:00Z", 3, 5, {**COMPLETE, "temporalMin": "not-a-date"}, False),
+        ("2026-07-25T15:20:00Z", 3, 5, {**COMPLETE, "temporalMax": "2025-02-30"}, False),
+        ("2026-07-25T15:20:00Z", 3, 5, {**COMPLETE, "temporalMin": "2025-01-01\n"}, False),
+        ("2026-07-25T15:20:00Z", 3, 5, {**COMPLETE, "temporalMin": " 2025-01-01"}, False),
+        ("2026-07-25T15:20:00Z", 3, 5, {**COMPLETE, "temporalMin": ""}, False),
+        # Naive timestamps without explicit offset.
+        ("2026-07-25T15:20:00Z", 3, 5, {**COMPLETE, "temporalMin": "2025-01-01T00:00:00"}, False),
+        ("2026-07-25T15:20:00Z", 3, 5, {**COMPLETE, "temporalMax": "2025-06-30T12:00:00"}, False),
+        ("2026-07-25T15:20:00Z", 3, 5, {**COMPLETE, "temporalMin": "2025-01-01 00:00:00"}, False),
+        # Reversed periods (same TZ and cross-TZ).
+        ("2026-07-25T15:20:00Z", 3, 5, {**COMPLETE, "temporalMin": "2025-06-30", "temporalMax": "2025-01-01"}, False),
+        ("2026-07-25T15:20:00Z", 3, 5, {**COMPLETE, "temporalMin": "2025-01-01T00:00:01Z", "temporalMax": "2025-01-01T00:00:00Z"}, False),
+        ("2026-07-25T15:20:00Z", 3, 5, {**COMPLETE, "temporalMin": "2026-07-25T10:00:00-05:00", "temporalMax": "2026-07-25T16:00:00+02:00"}, False),
+        ("2026-07-25T15:20:00Z", 3, 5, {**COMPLETE, "temporalMin": "2026-07-25", "temporalMax": "2026-07-25T01:00:00+02:00"}, False),
+        # Exceeding observedAt.
+        ("2026-07-25T15:20:00Z", 3, 5, {**COMPLETE, "temporalMax": "2026-07-25T15:20:01Z"}, False),
+        ("2026-07-25T15:20:00Z", 3, 5, {**COMPLETE, "temporalMax": "2026-07-25T15:20:00.000001Z"}, False),
+        ("2026-07-25T15:20:00Z", 3, 5, {**COMPLETE, "temporalMax": "2026-07-25T23:20:01+08:00"}, False),
+        ("2026-07-25T15:20:00Z", 3, 5, {**COMPLETE, "temporalMax": "2026-07-26"}, False),
+        ("2026-07-25T15:20:00Z", 3, 5, {**COMPLETE, "temporalMin": "2026-07-26", "temporalMax": "2026-07-27"}, False),
+        # PARTIAL invalid/naive/reversed/post-observedAt single and paired bounds.
+        ("2026-07-25T15:20:00Z", 3, 5, {**PARTIAL, "temporalMin": "bad-date", "temporalMax": None}, False),
+        ("2026-07-25T15:20:00Z", 3, 5, {**PARTIAL, "temporalMin": None, "temporalMax": "2025-06-30T12:00:00"}, False),
+        ("2026-07-25T15:20:00Z", 3, 5, {**PARTIAL, "temporalMin": "2025-06-30", "temporalMax": "2025-01-01"}, False),
+        ("2026-07-25T15:20:00Z", 3, 5, {**PARTIAL, "temporalMin": None, "temporalMax": "2026-07-25T15:20:01Z"}, False),
+        # Zero rows cannot carry a temporal bound in COMPLETE or PARTIAL.
+        ("2026-07-25T15:20:00Z", 0, 0, {**EMPTY, "temporalMin": "2025-01-01"}, False),
+        ("2026-07-25T15:20:00Z", 0, 0, {**EMPTY, "temporalMax": "2025-06-30"}, False),
+        ("2026-07-25T15:20:00Z", 0, 0, {**EMPTY, "measurementStatus": "PARTIAL", "installerSha256": None, "releaseRefusal": "MODEL_READY_MEASUREMENT_PARTIAL", "temporalMin": "2025-01-01"}, False),
+        ("2026-07-25T15:20:00Z", 0, 0, {**EMPTY, "measurementStatus": "PARTIAL", "installerSha256": None, "releaseRefusal": "MODEL_READY_MEASUREMENT_PARTIAL", "temporalMax": "2025-06-30"}, False),
+        # Invalid observedAt on v2 receipts across all statuses.
+        ("not-a-date", None, None, NOT_QUERIED, False),
+        ("2026-07-25", None, None, NOT_QUERIED, False),
+        ("2026-07-25T15:20:00", 3, 5, PARTIAL, False),
+        ("2026-07-25T23:20:00+08:00", 3, 5, COMPLETE, False),
+        ("2026-02-30T00:00:00Z", 3, 5, COMPLETE, False),
+    ],
+)
+def test_v2_receipt_temporal_period_and_observed_at_contract(
+    observed_at: str, observed: Any, eligible: Any, receipt: dict[str, Any], accepted: bool
+) -> None:
+    readiness = set_evidence(
+        missing_model_readiness(),
+        "sitescore",
+        observed=observed,
+        eligible=eligible,
+        receipt=receipt,
+    )
+    readiness["details"]["models"]["capabilities"]["sitescore"]["governedDisabledEvidence"][
+        "observedAt"
+    ] = observed_at
+    expected = {} if accepted else {"runtime:model_capability:sitescore": "mlflow"}
+    assert gate_blockers(readiness, "dev-admin") == expected
 
 
 @pytest.mark.parametrize("status", ["NOT_QUERIED", "COMPLETE"])
@@ -1993,39 +2117,59 @@ def _runtime_emits_version_2() -> bool:
     return getattr(model_ready_receipt, "RECEIPT_SCHEMA_VERSION", 1) == 2
 
 
-def _version_2_receipt(states: dict[str, str], *, simulated: bool) -> dict[str, Any]:
+def _version_2_receipt(
+    states: dict[str, str],
+    *,
+    simulated: bool,
+    bound: bool = False,
+    measured: bool = False,
+    quality_zero: bool = False,
+) -> dict[str, Any]:
     """The real generator and contract over SIMULATED inventories."""
+    from contextlib import nullcontext
     from dataclasses import replace
     from datetime import UTC, datetime
 
-    from models.model_ready.storage import ModelReadyInventory
+    from models.model_ready.storage import (
+        InventoryObservation,
+        ModelReadyInventory,
+        PostgresModelReadySource,
+    )
     from product_ops.modeling.model_ready_receipt import build_receipt
 
+    observed_at = datetime(2026, 1, 1, tzinfo=UTC)
+
     def inventory(spec: Any) -> Any:
-        empty = ModelReadyInventory(
+        base_inv = ModelReadyInventory(
             model_key=spec.key,
             relation=spec.relation,
             contract_registry_exists=True,
             contract_version=spec.expected_view_version,
             contract_trainable=True,
-            blocked_reason=None,
+            blocked_reason="MODEL_READY_QUALITY_UNMEASURED" if (measured and quality_zero) else None,
             relation_exists=True,
             available_columns=spec.required_columns,
             missing_columns=(),
-            eligible_row_count=0,
-            labeled_row_count=0,
-            temporal_min=None,
-            temporal_max=None,
-            source_snapshot_count=0,
-            total_row_count=0,
+            eligible_row_count=5 if measured else 0,
+            labeled_row_count=3 if measured else 0,
+            temporal_min="2025-12-31T23:00:00+02:00" if measured else None,
+            temporal_max="2026-01-01T08:00:00+08:00" if measured else None,
+            source_snapshot_count=1 if measured else 0,
+            total_row_count=5 if measured else 0,
             ineligible_row_count=0,
             unknown_eligibility_row_count=0,
-            eligible_unlabeled_row_count=0,
-            quality_measured_row_count=0,
+            eligible_unlabeled_row_count=2 if measured else 0,
+            quality_measured_row_count=(0 if quality_zero else 3) if measured else 0,
             installer_sha256="b" * 64,
+            source_snapshot_sha256="d" * 64 if measured else None,
         )
         unread = {
+            "labeled_row_count": 0,
+            "eligible_row_count": 0,
+            "temporal_min": None,
+            "temporal_max": None,
             "source_snapshot_count": None,
+            "source_snapshot_sha256": None,
             "total_row_count": None,
             "ineligible_row_count": None,
             "unknown_eligibility_row_count": None,
@@ -2033,7 +2177,7 @@ def _version_2_receipt(states: dict[str, str], *, simulated: bool) -> dict[str, 
             "quality_measured_row_count": None,
         }
         return replace(
-            empty,
+            base_inv,
             **{
                 "COMPLETE": {},
                 "PARTIAL": {"installer_sha256": None},
@@ -2045,12 +2189,22 @@ def _version_2_receipt(states: dict[str, str], *, simulated: bool) -> dict[str, 
             }[states.get(spec.key, "COMPLETE")],
         )
 
-    source = Mock(spec_set=["inventory"])
+    if bound:
+        source = Mock(spec=PostgresModelReadySource)
+        source.receipt_snapshot.return_value = nullcontext(
+            InventoryObservation(
+                observed_at=observed_at,
+                isolation="repeatable read",
+                snapshot="10:12:10,11",
+            )
+        )
+    else:
+        source = Mock(spec_set=["inventory"])
     source.inventory.side_effect = inventory
     return build_receipt(
         source,
         inventory_version="SIMULATED",
-        observed_at=datetime(2026, 1, 1, tzinfo=UTC),
+        observed_at=observed_at,
         simulated=simulated,
     )
 
@@ -2060,11 +2214,27 @@ def _version_2_receipt(states: dict[str, str], *, simulated: bool) -> dict[str, 
     reason="this source emits version 1 receipts only; version 2 arrives with PR #2225",
 )
 @pytest.mark.parametrize(
-    ("state", "simulated"),
-    [("NOT_QUERIED", False), ("NOT_QUERIED", True), ("PARTIAL", False), ("COMPLETE", True)],
+    ("state", "simulated", "bound", "measured", "quality_zero", "expected_refusal"),
+    [
+        ("NOT_QUERIED", False, False, False, False, "MODEL_READY_MEASUREMENT_NOT_QUERIED"),
+        ("NOT_QUERIED", True, True, False, False, "MODEL_READY_MEASUREMENT_NOT_QUERIED"),
+        ("PARTIAL", False, False, True, False, "MODEL_READY_MEASUREMENT_PARTIAL"),
+        ("PARTIAL", True, True, True, True, "MODEL_READY_MEASUREMENT_PARTIAL"),
+        ("COMPLETE", False, False, True, False, "MODEL_READY_OBSERVATION_UNBOUND"),
+        ("COMPLETE", True, False, True, False, "MODEL_READY_OBSERVATION_UNBOUND"),
+        ("COMPLETE", True, True, True, True, "MODEL_READY_QUALITY_UNMEASURED"),
+        ("COMPLETE", False, True, True, False, "MODEL_READY_SOURCE_UNKNOWN"),
+        ("COMPLETE", True, True, True, False, "MODEL_READY_SOURCE_SIMULATED"),
+    ],
 )
 def test_a_version_2_receipt_reaches_the_gate_through_the_real_runtime(
-    monkeypatch: pytest.MonkeyPatch, state: str, simulated: bool
+    monkeypatch: pytest.MonkeyPatch,
+    state: str,
+    simulated: bool,
+    bound: bool,
+    measured: bool,
+    quality_zero: bool,
+    expected_refusal: str,
 ) -> None:
     """Generator -> receipt contract -> capability registry -> /readiness -> gate.
 
@@ -2074,7 +2244,13 @@ def test_a_version_2_receipt_reaches_the_gate_through_the_real_runtime(
     from apps.api.oday_api import main as api_main
     from models.shared_ml import model_ready_receipt, production_contracts
 
-    receipt = _version_2_receipt(dict.fromkeys(DISABLED_SERVICES, state), simulated=simulated)
+    receipt = _version_2_receipt(
+        dict.fromkeys(DISABLED_SERVICES, state),
+        simulated=simulated,
+        bound=bound,
+        measured=measured,
+        quality_zero=quality_zero,
+    )
     spec = importlib.util.spec_from_file_location(
         "_live_e2e_version_2_contracts", production_contracts.__file__
     )
@@ -2097,17 +2273,20 @@ def test_a_version_2_receipt_reaches_the_gate_through_the_real_runtime(
         ODP_RELEASE_PROFILE="core-ops",
     )
     models = body["details"]["models"]
+    expected_observed = None if state == "NOT_QUERIED" else (3 if measured else 0)
+    expected_eligible = None if state == "NOT_QUERIED" else (5 if measured else 0)
     for service in DISABLED_SERVICES:
         evidence = models["capabilities"][service]["governedDisabledEvidence"]
         assert set(evidence["receiptEvidence"]) == gate._RECEIPT_EVIDENCE_FIELDS
         assert evidence["receiptEvidence"]["measurementStatus"] == state
-        expected = None if state == "NOT_QUERIED" else 0
-        assert evidence["observedCount"] is expected and evidence["eligibleCount"] is expected
+        assert evidence["receiptEvidence"]["releaseRefusal"] == expected_refusal
+        assert evidence["observedCount"] is expected_observed
+        assert evidence["eligibleCount"] is expected_eligible
 
     # Only the model block is under test; the fixture supplies the live database.
-    def judged(profile: str) -> dict[str, str]:
+    def judged(profile: str, mutated_models: dict[str, Any] = models) -> dict[str, str]:
         readiness = missing_model_readiness(profile)
-        readiness["details"]["models"] = deepcopy(models)
+        readiness["details"]["models"] = deepcopy(mutated_models)
         return gate_blockers(readiness, profile)
 
     assert judged("dev-admin") == {}
@@ -2118,6 +2297,20 @@ def test_a_version_2_receipt_reaches_the_gate_through_the_real_runtime(
     assert {name for name in full if name.startswith("runtime:model_capability:")} == {
         f"runtime:model_capability:{service}" for service in ("forecastops", *unread)
     }
+
+    # Mutating the real runtime projection fails closed.
+    if state == "PARTIAL":
+        tampered = deepcopy(models)
+        tampered["capabilities"]["sitescore"]["governedDisabledEvidence"]["receiptEvidence"][
+            "releaseRefusal"
+        ] = "MODEL_READY_SOURCE_UNKNOWN"
+        assert judged("dev-admin", tampered) == {"runtime:model_capability:sitescore": "mlflow"}
+    if measured and state != "NOT_QUERIED":
+        tampered = deepcopy(models)
+        tampered["capabilities"]["sitescore"]["governedDisabledEvidence"]["receiptEvidence"][
+            "temporalMax"
+        ] = "2026-01-01T08:00:01+08:00"
+        assert judged("dev-admin", tampered) == {"runtime:model_capability:sitescore": "mlflow"}
 
 
 @pytest.mark.parametrize(

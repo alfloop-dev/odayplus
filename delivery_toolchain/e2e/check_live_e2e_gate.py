@@ -46,6 +46,8 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
+from datetime import UTC, date, datetime
+from datetime import time as dt_time
 from pathlib import Path
 from typing import Any, Protocol
 from uuid import UUID
@@ -257,10 +259,15 @@ _RECEIPT_EVIDENCE_FIELDS = frozenset(
 _RECEIPT_SOURCE_ORIGINS = ("UNKNOWN", "SIMULATED")
 _RECEIPT_ROW_SCOPE = "ENTIRE_VIEW_VERSION"
 _RECEIPT_NOT_QUERIED = "NOT_QUERIED"
-_RECEIPT_NOT_QUERIED_REFUSAL = "MODEL_READY_MEASUREMENT_NOT_QUERIED"
+_RECEIPT_MEASUREMENT_REFUSAL_PREFIX = "MODEL_READY_MEASUREMENT_"
+_RECEIPT_OBSERVATION_UNBOUND_REFUSAL = "MODEL_READY_OBSERVATION_UNBOUND"
 _RECEIPT_QUALITY_UNMEASURED = "MODEL_READY_QUALITY_UNMEASURED"
 _RECEIPT_DIGEST = re.compile(r"[0-9a-f]{64}")
 _RECEIPT_PG_SNAPSHOT = re.compile(r"\d+:\d+:(?:\d+(?:,\d+)*)?")
+_RECEIPT_ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_RECEIPT_ISO_UTC = re.compile(
+    r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|\+00:00)"
+)
 PRODUCTION_ALIAS = "production"
 
 #: The worker lifecycle probe (enqueue, replay, drain, terminal state, audit) in
@@ -1322,6 +1329,54 @@ def _matches(pattern: re.Pattern[str], value: Any) -> bool:
     return isinstance(value, str) and pattern.fullmatch(value) is not None
 
 
+def _receipt_instant(value: Any) -> datetime | None:
+    """Parse a UTC date (midnight) or an ISO-8601 timestamp with explicit offset."""
+    if not isinstance(value, str):
+        return None
+    try:
+        if _RECEIPT_ISO_DATE.fullmatch(value):
+            return datetime.combine(date.fromisoformat(value), dt_time.min, UTC)
+        parsed = datetime.fromisoformat(value)
+        if parsed.utcoffset() is not None:
+            return parsed.astimezone(UTC)
+    except (ValueError, OverflowError):
+        return None
+    return None
+
+
+def _expected_receipt_release_refusal(receipt: Mapping[str, Any]) -> str:
+    """Mirror ``model_ready_receipt.receipt_release_refusal`` precedence for v2."""
+    status = receipt["measurementStatus"]
+    if status != "COMPLETE":
+        return f"{_RECEIPT_MEASUREMENT_REFUSAL_PREFIX}{status}"
+    if receipt["databaseSnapshot"] is None:
+        return _RECEIPT_OBSERVATION_UNBOUND_REFUSAL
+    if receipt["blockedReason"]:
+        return str(receipt["blockedReason"])
+    return f"MODEL_READY_SOURCE_{receipt['sourceOrigin']}"
+
+
+def _receipt_period_valid(
+    period: tuple[Any, Any], *, status: str, observed: int, observed_at: datetime
+) -> bool:
+    """Mirror ``model_ready_receipt._validate_v2_capability`` temporal checks."""
+    if observed == 0:
+        return period == (None, None)
+    if status == "COMPLETE" and (period[0] is None or period[1] is None):
+        return False
+    first = _receipt_instant(period[0]) if period[0] is not None else None
+    last = _receipt_instant(period[1]) if period[1] is not None else None
+    if (period[0] is not None and first is None) or (
+        period[1] is not None and last is None
+    ):
+        return False
+    if first is not None and first > observed_at:
+        return False
+    if last is not None and last > observed_at:
+        return False
+    return not (first is not None and last is not None and first > last)
+
+
 def _disablement_counts_valid(
     evidence: Mapping[str, Any], *, refused_in_scope: bool
 ) -> bool:
@@ -1337,6 +1392,15 @@ def _disablement_counts_valid(
     measured = _is_count(observed) and _is_count(eligible)
     if "receiptEvidence" not in evidence:
         return measured
+
+    observed_at_raw = evidence.get("observedAt")
+    observed_at = (
+        _receipt_instant(observed_at_raw)
+        if _matches(_RECEIPT_ISO_UTC, observed_at_raw)
+        else None
+    )
+    if observed_at is None:
+        return False
 
     receipt = _as_dict(evidence["receiptEvidence"])
     if not (
@@ -1366,7 +1430,7 @@ def _disablement_counts_valid(
             and eligible is None
             and all(receipt[field] is None for field in _RECEIPT_MEASURED_FIELDS)
             and _is_text(reason)
-            and receipt["releaseRefusal"] == _RECEIPT_NOT_QUERIED_REFUSAL
+            and receipt["releaseRefusal"] == _expected_receipt_release_refusal(receipt)
         )
 
     if status not in ("PARTIAL", "COMPLETE") or not measured:
@@ -1380,18 +1444,17 @@ def _disablement_counts_valid(
         and (quality is None or (_is_count(quality) and quality <= observed))
         and reason == (_RECEIPT_QUALITY_UNMEASURED if observed and quality == 0 else None)
         and (source_digest is None or _matches(_RECEIPT_DIGEST, source_digest))
-        and all(value is None or _is_text(value) for value in period)
         # No labeled rows, nothing they could cite or span.
-        and (observed > 0 or (source_digest, *period) == (None, None, None))
+        and (observed > 0 or source_digest is None)
         and (
             status == "PARTIAL"
-            or (
-                None not in (receipt["installerSha256"], total, quality)
-                and (observed == 0 or None not in period)
-            )
+            or None not in (receipt["installerSha256"], total, quality)
         )
-        # No version 2 receipt releases a model, so it must say why it does not.
-        and _is_text(receipt["releaseRefusal"])
+        and _receipt_period_valid(
+            period, status=status, observed=observed, observed_at=observed_at
+        )
+        # No version 2 receipt releases a model, so its refusal must match the contract.
+        and receipt["releaseRefusal"] == _expected_receipt_release_refusal(receipt)
     )
 
 
