@@ -771,7 +771,7 @@ def test_native_engineering_decision_dispatches_once_without_bypassing_other_obl
     launch.assert_not_called()
 
 
-def native_blocker(status, path, message, *, versioned):
+def native_blocker(status, path, message, *, versioned, actor="Codex"):
     """File the owner's engineering wait through the real command.
 
     An unversioned one is then reduced, on the board and in the log, to the
@@ -780,7 +780,7 @@ def native_blocker(status, path, message, *, versioned):
     log_path = path.parent / "note.jsonl"
     task = status["tasks"][0]
     before = {key: deepcopy(task[key]) for key in ("task_event_version", "last_task_event") if key in task}
-    with (mock.patch.object(ai_status, "current_actor_validated", return_value="Codex"),
+    with (mock.patch.object(ai_status, "current_actor_validated", return_value=actor),
           mock.patch.object(ai_status, "LOG_FILE", log_path)):
         ai_status.command_blocker(status, [task["id"], message, "Orchestrator"])
     blocker = status["blockers"][-1]
@@ -973,6 +973,124 @@ def test_retargeted_legacy_blocker_is_not_decided_or_dispatched_by_its_original_
     assert latest["tasks"][0]["waiting_for"] == "Orchestrator"
     assert latest["blockers"] == before["blockers"]
     assert log_path.read_bytes() == log
+    launch.assert_not_called()
+
+
+@pytest.mark.parametrize("role", ["owner", "reviewer"])
+def test_assign_round_trip_legacy_blocker_never_decides_or_dispatches(board, monkeypatch, role):
+    config, status, path = board
+    monkeypatch.setenv("AI_STATUS_EXTRA_AGENTS", "Pi")
+    config["agents"]["pi"] = {"id": "pi", "display_name": "Pi", "provider": "pi", "account_pool": "owner"}
+    config["providers"]["pi"] = {}
+    task = status["tasks"][0]
+    status.setdefault("agents", [])
+    task.update(status="in_progress", owner="Pi", reviewer="Codex",
+                branch="task/AUTHORITY-001", artifacts=["preserved.py"])
+    log_path = path.parent / "note.jsonl"
+    with (mock.patch.object(ai_status, "current_actor_validated", return_value="Orchestrator"),
+          mock.patch.object(ai_status, "LOG_FILE", log_path)):
+        ai_status.command_assign(status, [task["id"], "Pi", "Codex", "Initial assignment"])
+    decision = native_blocker(status, path, "NATIVE_PARSER_ROOT_DEADLINE_EXPIRED", versioned=False, actor="Pi")
+    status["handoffs"].append({"task_id": task["id"], "from": "Pi", "to": "Orchestrator",
+                               "status": "pending", "message": "pending handover",
+                               "created_at": "2026-12-27T21:20:00Z"})
+    pairs = (("Claude", "Codex"), ("Pi", "Codex")) if role == "owner" else (("Pi", "Claude"), ("Pi", "Codex"))
+    with (mock.patch.object(ai_status, "current_actor_validated", return_value="Orchestrator"),
+          mock.patch.object(ai_status, "LOG_FILE", log_path)):
+        for new_owner, new_reviewer in pairs:
+            ai_status.command_assign(status, [task["id"], new_owner, new_reviewer])
+    save(path, status)
+    before, log = deepcopy(status), log_path.read_bytes()
+    with dispatch_boundary(config) as (events, audit, launch):
+        with pytest.raises(SystemExit, match="assignment|roles"):
+            orchestrator_note(status, path, "Decision after assign round-trip", **decision)
+        assert status == before
+        assert log_path.read_bytes() == log
+        orchestrator_note(status, path, "Approved, resume (ordinary note only)")
+        assert status["tasks"][0]["status"] == "blocked"
+        runtime = {"workers": {}, "queue": {"events": {}}}
+        for _ in range(3):
+            dispatch(config, state=runtime)
+    latest = json.loads(path.read_text())
+    assert events == []
+    assert latest["tasks"][0]["status"] == "blocked"
+    assert latest["tasks"][0]["waiting_for"] == "Orchestrator"
+    assert latest["blockers"] == before["blockers"]
+    assert latest["handoffs"] == before["handoffs"]
+    launch.assert_not_called()
+
+
+def test_equivalent_timestamp_duplicate_legacy_source_never_dispatches(board):
+    config, status, path = board
+    task = status["tasks"][0]
+    task.update(status="in_progress", branch="task/AUTHORITY-001", artifacts=["preserved.py"])
+    decision = native_blocker(status, path, "NATIVE_PARSER_ROOT_DEADLINE_EXPIRED", versioned=False)
+    status["handoffs"].append({"task_id": task["id"], "from": "Codex", "to": "Orchestrator",
+                               "status": "pending", "message": "pending handover",
+                               "created_at": "2026-12-27T21:20:00Z"})
+    log_path = path.parent / "note.jsonl"
+    rows = [json.loads(line) for line in log_path.read_text().splitlines()]
+    dup = deepcopy(rows[-1])
+    dup["ts"] = dup["ts"].replace("Z", "+00:00")
+    rows.append(dup)
+    log_path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    save(path, status)
+    before, log = deepcopy(status), log_path.read_bytes()
+    with dispatch_boundary(config) as (events, audit, launch):
+        with pytest.raises(SystemExit, match="original unversioned activity record"):
+            orchestrator_note(status, path, "Decision on ambiguous timestamp", **decision)
+        assert status == before
+        assert log_path.read_bytes() == log
+        orchestrator_note(status, path, "Approved, resume (ordinary note only)")
+        assert status["tasks"][0]["status"] == "blocked"
+        runtime = {"workers": {}, "queue": {"events": {}}}
+        for _ in range(3):
+            dispatch(config, state=runtime)
+    latest = json.loads(path.read_text())
+    assert events == []
+    assert latest["tasks"][0]["status"] == "blocked"
+    assert latest["blockers"] == before["blockers"]
+    assert latest["handoffs"] == before["handoffs"]
+    launch.assert_not_called()
+
+
+def test_versioned_legacy_prefixed_blocker_settles_and_dispatches_once(board):
+    config, status, path = board
+    task = status["tasks"][0]
+    task.update(status="in_progress", branch="task/AUTHORITY-001", artifacts=["preserved.py"],
+                review_reopen_history=[])
+    decision = native_blocker(status, path, "Prefixed v1 blocker", versioned=True)
+    v1_id = "legacy:blocker:v1-authority"
+    v1_ver = decision["event_version"]
+    status["blockers"][-1]["event_id"] = v1_id
+    task["last_task_event"]["event_id"] = v1_id
+    log_path = path.parent / "note.jsonl"
+    rows = [json.loads(line) for line in log_path.read_text().splitlines()]
+    rows[-1]["event_id"] = v1_id
+    log_path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    save(path, status)
+    before, log = deepcopy(status), log_path.read_bytes()
+    protected = {key: deepcopy(task.get(key)) for key in
+                 ("owner", "reviewer", "branch", "artifacts", "review_reopen_history")}
+    runtime = {"workers": {}, "queue": {"events": {}}}
+    with dispatch_boundary(config) as (events, audit, launch):
+        with pytest.raises(SystemExit, match="Cannot decide legacy blocker|Unknown event reference"):
+            orchestrator_note(status, path, "Wrong legacy flag", legacy_event_id=v1_id)
+        assert status == before
+        assert log_path.read_bytes() == log
+        orchestrator_note(status, path, "Approved, resume (ordinary note only)")
+        assert status["tasks"][0]["status"] == "blocked"
+        dispatch(config, state=runtime)
+        assert events == []
+        orchestrator_note(status, path, "Exact v1 prefixed decision", event_id=v1_id, event_version=v1_ver)
+        assert status["blockers"][-1]["status"] == "resolved"
+        assert status["tasks"][0]["status"] == "in_progress"
+        for _ in range(3):
+            dispatch(config, state=runtime)
+    latest = json.loads(path.read_text())["tasks"][0]
+    assert [event["task_id"] for event in events] == [task["id"]]
+    for key, value in protected.items():
+        assert latest.get(key) == value
     launch.assert_not_called()
 
 

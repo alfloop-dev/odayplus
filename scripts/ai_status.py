@@ -1181,9 +1181,9 @@ def _record_matches_task_event_ref(record: Any, ref: tuple[str, str, int] | None
             and type(record.get("event_version")) is int
             and record.get("event_version") == ref[2]
         )
-    if ref[1].startswith("legacy:blocker:"):
+    if ref[2] == 0 and ref[1].startswith("legacy:blocker:"):
         return _legacy_native_blocker_ref(ref[0], record) == ref
-    if ref[1].startswith("legacy:"):
+    if ref[2] == 0 and ref[1].startswith("legacy:"):
         is_v1 = (
             record.get("event_schema_version") == 1
             and type(record.get("event_version")) is int
@@ -1830,6 +1830,11 @@ def _legacy_native_blocker_ref(task_id: str, blocker: dict[str, Any]) -> tuple[s
     return (task_id, f"legacy:blocker:{fingerprint}", 0)
 
 
+def _parse_utc_timestamp(value: Any) -> datetime | None:
+    parsed = parse_timestamp(value)
+    return parsed.astimezone(UTC) if parsed is not None else None
+
+
 def _may_share_legacy_blocker_source(task_id: str, row: dict[str, Any], blocker: dict[str, Any]) -> bool:
     """Whether ``row`` could come from the activity record that proves ``blocker``.
 
@@ -1845,7 +1850,7 @@ def _may_share_legacy_blocker_source(task_id: str, row: dict[str, Any], blocker:
         return bool(known) and normalize(expected) not in known
 
     return not (
-        distinct([row.get("created_at")], blocker["created_at"], parse_timestamp)
+        distinct([row.get("created_at")], blocker["created_at"], _parse_utc_timestamp)
         or distinct([row.get("message")], blocker["message"], lambda value: str(value or "").strip())
         or distinct([row.get("owner")], blocker["owner"], canonical_agent_name)
         # retarget_blocker keeps the target the original record named.
@@ -1867,10 +1872,20 @@ def _verify_legacy_native_blocker_source(
     matches = [b for b in _dict_entries(state.get("blockers"))
                if _legacy_native_blocker_ref(task_id, b) == ref]
     error = None
+    blocker: dict[str, Any] | None = None
+    task_owner = canonical_agent_name(task.get("owner"))
+    task_reviewer = canonical_agent_name(task.get("reviewer"))
+    blocker_owner = ""
+    blocker_created_at: datetime | None = None
+    blocker_message = ""
     if len(matches) != 1:
         error = "identity must match exactly one unversioned blocker"
     else:
         blocker = matches[0]
+        blocker_owner = canonical_agent_name(blocker.get("owner"))
+        blocker_created_at = _parse_utc_timestamp(blocker.get("created_at"))
+        now_utc = _parse_utc_timestamp(iso_now())
+        blocker_message = str(blocker.get("message") or "").strip()
         if str(blocker.get("status") or "").lower() != "open":
             error = "blocker is resolved or not open"
         elif (str(task.get("status") or "").lower() != "blocked"
@@ -1886,34 +1901,86 @@ def _verify_legacy_native_blocker_source(
             # away and back has the original fingerprint and activity record.
             error = "blocker was retargeted; its original record does not prove the current wait"
         elif (not str(blocker.get("owner") or "").strip()
-              or canonical_agent_name(blocker.get("owner")) in NON_WORKER_ACTORS
-              or canonical_agent_name(blocker.get("owner")) != canonical_agent_name(task.get("owner"))):
+              or blocker_owner in NON_WORKER_ACTORS
+              or blocker_owner != task_owner):
             error = "blocker owner does not match current task owner"
-        elif (parse_timestamp(blocker.get("created_at")) is None
-              or _timestamp_strictly_later(blocker.get("created_at"), iso_now())
-              or not str(blocker.get("message") or "").strip()):
+        elif (not str(task.get("reviewer") or "").strip()
+              or task_reviewer in NON_WORKER_ACTORS
+              or task_reviewer == task_owner):
+            error = "task lacks a valid distinct reviewer"
+        elif (blocker_created_at is None
+              or (now_utc is not None and blocker_created_at > now_utc)
+              or not blocker_message):
             error = "blocker lacks a valid creation time or message"
         elif any(row is not blocker and _may_share_legacy_blocker_source(task_id, row, blocker)
                  for row in _dict_entries(state.get("blockers"))):
             error = "another blocker row could come from the same original activity record"
     if error:
         raise SystemExit(f"Cannot decide legacy blocker for {task_id}: {error}")
+    assert blocker is not None and blocker_created_at is not None
     try:
         logs = load_logs(strict=True)
     except ValueError as exc:
         raise SystemExit(f"Cannot decide legacy blocker for {task_id}: {exc}") from exc
-    sources = [entry for entry in logs
-               if entry.get("task_id") == task_id and entry.get("type") == "blocker"
-               and entry.get("ts") == blocker["created_at"]
-               and entry.get("agent") == blocker["owner"]
-               and entry.get("message") == f"Blocked on {blocker['waiting_for']}: {blocker['message']}"]
-    if len(sources) != 1 or any(
-        field in sources[0] for field in ("event_schema_version", "event_id", "event_version", "legacy_event_id")
+    task_entries = [entry for entry in logs if str(entry.get("task_id") or "").strip() == task_id]
+    expected_message = f"Blocked on {canonical_agent_name(blocker.get('waiting_for'))}: {blocker_message}"
+    source_indices = [
+        idx
+        for idx, entry in enumerate(task_entries)
+        if str(entry.get("type") or "").strip() == "blocker"
+        and _parse_utc_timestamp(entry.get("ts")) == blocker_created_at
+        and canonical_agent_name(entry.get("agent")) == blocker_owner
+        and str(entry.get("message") or "").strip() == expected_message
+    ]
+    if len(source_indices) != 1 or any(
+        field in task_entries[source_indices[0]]
+        for field in ("event_schema_version", "event_id", "event_version", "legacy_event_id")
     ):
         raise SystemExit(
             f"Cannot decide legacy blocker for {task_id}: expected exactly one original unversioned "
             "activity record matching task, owner, created_at and full blocker message; "
             "missing/rotated, duplicate or versioned source evidence is not authority"
+        )
+    blocker_idx = source_indices[0]
+    expected_assign = f"Assigned {task_id} to {task_owner} with reviewer {task_reviewer}"
+
+    def _assign_matches_current_roles(message: Any) -> bool:
+        text = str(message or "").strip()
+        return text == expected_assign or text.startswith(f"{expected_assign} ")
+
+    last_pre_assign_matches: bool | None = None
+    for idx, entry in enumerate(task_entries):
+        if idx == blocker_idx:
+            continue
+        entry_type = str(entry.get("type") or "").strip()
+        entry_ts = _parse_utc_timestamp(entry.get("ts"))
+        if idx < blocker_idx and (entry_ts is None or entry_ts <= blocker_created_at):
+            if entry_type == "assign":
+                last_pre_assign_matches = _assign_matches_current_roles(entry.get("message"))
+            elif entry_type in ROLE_TRANSFER_LOG_TYPES or entry_type == ASSIGNMENT_REPAIR_LOG_TYPE:
+                last_pre_assign_matches = None
+            continue
+        if entry_type in ROLE_TRANSFER_LOG_TYPES or entry_type == ASSIGNMENT_REPAIR_LOG_TYPE:
+            raise SystemExit(
+                f"Cannot decide legacy blocker for {task_id}: "
+                "task assignment or roles changed after the original blocker record"
+            )
+        if entry_type == "assign":
+            if (
+                entry_ts is None
+                or entry_ts < blocker_created_at
+                or canonical_agent_name(entry.get("agent")) != "Orchestrator"
+                or not _assign_matches_current_roles(entry.get("message"))
+                or last_pre_assign_matches is not True
+            ):
+                raise SystemExit(
+                    f"Cannot decide legacy blocker for {task_id}: "
+                    "task assignment or roles changed after the original blocker record"
+                )
+    if last_pre_assign_matches is False:
+        raise SystemExit(
+            f"Cannot decide legacy blocker for {task_id}: "
+            "task roles no longer match the assignment active at the original blocker record"
         )
 
 
@@ -11049,7 +11116,9 @@ def _settle_orchestrator_decision_wait(
             and not str(blocker.get("kind") or "").strip()
             and not task_unresolved_human_or_independent_gate_reason(blocker)
         ]
-        if len(native_blockers) == 1 and (bound_ref[2] > 0 or bound_ref[1].startswith("legacy:blocker:")):
+        if len(native_blockers) == 1 and (
+            bound_ref[2] > 0 or (bound_ref[2] == 0 and bound_ref[1].startswith("legacy:blocker:"))
+        ):
             source = native_blockers[0]
             decision_event = build_orchestrator_decision_event(
                 task, TaskDecisionEvent("blocker", bound_ref[1], bound_ref[2],
@@ -11268,7 +11337,7 @@ def _parse_note_decision_binding_flags(
             raise SystemExit("--legacy-event-id must start with 'legacy:' and include a non-empty identifier")
         explicit_ref = (task_id, legacy_event_id, 0)
 
-    if explicit_ref[1].startswith("legacy:blocker:"):
+    if has_legacy and explicit_ref[2] == 0 and explicit_ref[1].startswith("legacy:blocker:"):
         _verify_legacy_native_blocker_source(state, task, explicit_ref)
     if explicit_ref not in _task_known_event_refs(state, task, task_id):
         raise SystemExit(f"Unknown event reference for {task_id}; refusing to record unbound decision")

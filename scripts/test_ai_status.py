@@ -9630,6 +9630,219 @@ class TaskEventPersistenceTests(unittest.TestCase):
         self.assertEqual(state["blockers"][-1]["status"], "resolved")
         self.assertEqual(self.task(state)["status"], "in_progress")
 
+    def test_legacy_native_blocker_refuses_assign_round_trip_and_role_changes(self) -> None:
+        """A wait filed under one assignment cannot be settled after roles change or round-trip."""
+        base_state, legacy_id = self.seed_legacy_blocker()
+        base_state["handoffs"].append({
+            "task_id": self.TASK_ID, "from": "Pi", "to": "Orchestrator",
+            "status": "pending", "message": "pending handover", "created_at": "2026-12-27T21:20:00Z",
+        })
+        ai_status.save_state(base_state)
+        base_logs_bytes = ai_status.LOG_FILE.read_bytes()
+
+        def reset() -> None:
+            ai_status.save_state(copy.deepcopy(base_state))
+            ai_status.LOG_FILE.write_bytes(base_logs_bytes)
+
+        # 1. Owner round-trip via real assign (Pi -> Claude -> Pi)
+        self.run_command("Orchestrator", "assign", self.TASK_ID, "Claude", "Codex")
+        state = self.run_command("Orchestrator", "assign", self.TASK_ID, "Pi", "Codex")
+        task = self.task(state)
+        self.assertEqual((task["status"], task["waiting_for"], task["owner"], task["reviewer"]),
+                         ("blocked", "Orchestrator", "Pi", "Codex"))
+        self.assertEqual(ai_status._legacy_native_blocker_ref(self.TASK_ID, state["blockers"][-1]),
+                         (self.TASK_ID, legacy_id, 0))
+        self.assertEqual(sum(entry.get("type") == "blocker" for entry in ai_status.load_logs()), 1)
+        board, log = ai_status.STATUS_FILE.read_bytes(), ai_status.LOG_FILE.read_bytes()
+        with self.assertRaisesRegex(SystemExit, "assignment|roles"):
+            self.run_command("Orchestrator", "note", self.TASK_ID, "Decision after owner round-trip",
+                             f"--legacy-event-id={legacy_id}")
+        self.assertEqual(ai_status.STATUS_FILE.read_bytes(), board)
+        self.assertEqual(ai_status.LOG_FILE.read_bytes(), log)
+        after_note = self.run_command("Orchestrator", "note", self.TASK_ID, "Approved, resume")
+        self.assertEqual(self.task(after_note)["status"], "blocked")
+        self.assertEqual(after_note["blockers"], state["blockers"])
+        self.assertEqual(after_note["handoffs"], state["handoffs"])
+
+        # 2. Reviewer round-trip via real assign (Codex -> Claude -> Codex)
+        reset()
+        self.run_command("Orchestrator", "assign", self.TASK_ID, "Pi", "Claude")
+        self.run_command("Orchestrator", "assign", self.TASK_ID, "Pi", "Codex")
+        board, log = ai_status.STATUS_FILE.read_bytes(), ai_status.LOG_FILE.read_bytes()
+        with self.assertRaisesRegex(SystemExit, "assignment|roles"):
+            self.run_command("Orchestrator", "note", self.TASK_ID, "Decision after reviewer round-trip",
+                             f"--legacy-event-id={legacy_id}")
+        self.assertEqual(ai_status.STATUS_FILE.read_bytes(), board)
+        self.assertEqual(ai_status.LOG_FILE.read_bytes(), log)
+
+        # 3. One-way reviewer change via real assign (Codex -> Claude)
+        reset()
+        self.run_command("Orchestrator", "assign", self.TASK_ID, "Pi", "Claude")
+        board, log = ai_status.STATUS_FILE.read_bytes(), ai_status.LOG_FILE.read_bytes()
+        with self.assertRaisesRegex(SystemExit, "assignment|roles"):
+            self.run_command("Orchestrator", "note", self.TASK_ID, "Decision after reviewer change",
+                             f"--legacy-event-id={legacy_id}")
+        self.assertEqual(ai_status.STATUS_FILE.read_bytes(), board)
+        self.assertEqual(ai_status.LOG_FILE.read_bytes(), log)
+
+        # 4. Post-source scheduler role transfer log entries
+        transfer_types = (
+            "task_reassigned",
+            "task_owner_reassigned",
+            "task_reviewer_reassigned",
+            "review_churn_reassigned",
+            "task_assignment_integrity_repaired",
+        )
+        for transfer_type in transfer_types:
+            with self.subTest(transfer_type=transfer_type):
+                reset()
+                logs = ai_status.load_logs()
+                logs.append({"ts": "2026-12-27T22:00:00Z", "agent": "Orchestrator",
+                             "type": transfer_type, "task_id": self.TASK_ID,
+                             "message": f"Post-source {transfer_type}"})
+                ai_status.LOG_FILE.write_text("".join(json.dumps(e) + "\n" for e in logs), encoding="utf-8")
+                board, log = ai_status.STATUS_FILE.read_bytes(), ai_status.LOG_FILE.read_bytes()
+                with self.assertRaisesRegex(SystemExit, "assignment|roles"):
+                    self.run_command("Orchestrator", "note", self.TASK_ID, "Decision after transfer",
+                                     f"--legacy-event-id={legacy_id}")
+                self.assertEqual(ai_status.STATUS_FILE.read_bytes(), board)
+                self.assertEqual(ai_status.LOG_FILE.read_bytes(), log)
+
+        # 5. Post-source same-role Orchestrator assign (no role change) still settles
+        reset()
+        clean = copy.deepcopy(base_state)
+        clean["handoffs"] = []
+        ai_status.save_state(clean)
+        self.run_command("Orchestrator", "assign", self.TASK_ID, "Pi", "Codex")
+        state = self.run_command("Orchestrator", "note", self.TASK_ID, "Decision after same-role assign",
+                                 f"--legacy-event-id={legacy_id}")
+        self.assertEqual(state["blockers"][-1]["status"], "resolved")
+        self.assertEqual(self.task(state)["status"], "in_progress")
+
+        # 6. Versioned v1 native blocker still settles after assign round-trip
+        clean = copy.deepcopy(base_state)
+        clean["blockers"] = []
+        clean["handoffs"] = []
+        self.task(clean)["status"] = "in_progress"
+        self.task(clean).pop("waiting_for", None)
+        ai_status.save_state(clean)
+        state = self.run_command("Pi", "blocker", self.TASK_ID, "Versioned wait", "Orchestrator")
+        event = state["blockers"][-1]
+        self.run_command("Orchestrator", "assign", self.TASK_ID, "Claude", "Codex")
+        self.run_command("Orchestrator", "assign", self.TASK_ID, "Pi", "Codex")
+        state = self.run_command("Orchestrator", "note", self.TASK_ID, "Exact v1 decision",
+                                 f"--event-id={event['event_id']}", f"--event-version={event['event_version']}")
+        self.assertEqual(state["blockers"][-1]["status"], "resolved")
+        self.assertEqual(self.task(state)["status"], "in_progress")
+
+    def test_legacy_native_blocker_refuses_equivalent_timestamp_duplicate_sources(self) -> None:
+        """Equivalent instant representations (Z, +00:00, +08:00, fractional) must count as duplicates."""
+        initial, legacy_id = self.seed_legacy_blocker()
+        initial["handoffs"].append({"task_id": self.TASK_ID, "from": "Pi", "to": "Orchestrator",
+                                    "status": "pending", "message": "pending handover", "created_at": "2026-12-27T21:20:00Z"})
+        ai_status.save_state(initial)
+        base_logs = ai_status.load_logs()
+        blocker_log = base_logs[-1]
+        for variant in (
+            "2026-12-27T21:26:29+00:00",
+            "2026-12-28T05:26:29+08:00",
+            "2026-12-27T21:26:29.000000Z",
+        ):
+            with self.subTest(ts=variant):
+                ai_status.save_state(copy.deepcopy(initial))
+                logs = copy.deepcopy(base_logs)
+                dup = copy.deepcopy(blocker_log)
+                dup["ts"] = variant
+                logs.append(dup)
+                ai_status.LOG_FILE.write_text("".join(json.dumps(e) + "\n" for e in logs), encoding="utf-8")
+                board, log = ai_status.STATUS_FILE.read_bytes(), ai_status.LOG_FILE.read_bytes()
+                with self.assertRaisesRegex(SystemExit, "original unversioned activity record"):
+                    self.run_command("Orchestrator", "note", self.TASK_ID, "Ambiguous timestamp",
+                                     f"--legacy-event-id={legacy_id}")
+                self.assertEqual(ai_status.STATUS_FILE.read_bytes(), board)
+                self.assertEqual(ai_status.LOG_FILE.read_bytes(), log)
+                after = self.run_command("Orchestrator", "note", self.TASK_ID, "Approved, resume")
+                self.assertEqual(self.task(after)["status"], "blocked")
+                self.assertEqual(after["blockers"], initial["blockers"])
+                self.assertEqual(after["handoffs"], initial["handoffs"])
+
+    def test_versioned_events_with_legacy_blocker_prefix_settle_normally(self) -> None:
+        """A valid v1 event_id may start with 'legacy:blocker:'; route by version and flag, not prefix."""
+        # 1. v1 native blocker with legacy:blocker: event_id
+        state = self.run_command("Pi", "blocker", self.TASK_ID, "Prefixed v1 wait", "Orchestrator")
+        v1_id = "legacy:blocker:v1-native"
+        blocker = state["blockers"][-1]
+        v1_ver = blocker["event_version"]
+        blocker["event_id"] = v1_id
+        self.task(state)["last_task_event"]["event_id"] = v1_id
+        ai_status.save_state(state)
+        logs = ai_status.load_logs()
+        logs[-1]["event_id"] = v1_id
+        ai_status.LOG_FILE.write_text("".join(json.dumps(e) + "\n" for e in logs), encoding="utf-8")
+
+        ordinary = self.run_command("Orchestrator", "note", self.TASK_ID, "Approved, resume")
+        self.assertEqual(self.task(ordinary)["status"], "blocked")
+        self.assertEqual(ordinary["blockers"][-1]["status"], "open")
+
+        board, log = ai_status.STATUS_FILE.read_bytes(), ai_status.LOG_FILE.read_bytes()
+        with self.assertRaisesRegex(SystemExit, "Cannot decide legacy blocker|Unknown event reference"):
+            self.run_command("Orchestrator", "note", self.TASK_ID, "Wrong legacy flag",
+                             f"--legacy-event-id={v1_id}")
+        self.assertEqual(ai_status.STATUS_FILE.read_bytes(), board)
+        self.assertEqual(ai_status.LOG_FILE.read_bytes(), log)
+
+        settled = self.run_command("Orchestrator", "note", self.TASK_ID, "Exact v1 prefixed decision",
+                                   f"--event-id={v1_id}", f"--event-version={v1_ver}")
+        self.assertEqual(settled["blockers"][-1]["status"], "resolved")
+        self.assertEqual(self.task(settled)["status"], "in_progress")
+        self.assertNotIn("waiting_for", self.task(settled))
+        self.assertEqual(self.task(settled)["note_history"][-1]["decided_event"],
+                         {"event_schema_version": 1, "task_id": self.TASK_ID,
+                          "event_id": v1_id, "event_version": v1_ver})
+
+        # 2. v1 worker note and v1 reviewer reopen with legacy:blocker: event_id
+        for kind, actor in (("note", "Pi"), ("reopen", "Codex")):
+            with self.subTest(kind=kind):
+                prefixed = f"legacy:blocker:v1-{kind}"
+                state = self.run_command(actor, kind, self.TASK_ID, f"Prefixed v1 {kind}")
+                task = self.task(state)
+                ver = task["last_task_event"]["event_version"]
+                task["last_task_event"]["event_id"] = prefixed
+                hist_key = "note_history" if kind == "note" else "review_reopen_history"
+                task[hist_key][-1]["event_id"] = prefixed
+                ai_status.save_state(state)
+                settled = self.run_command("Orchestrator", "note", self.TASK_ID, f"Decide v1 {kind}",
+                                           f"--event-id={prefixed}", f"--event-version={ver}")
+                self.assertEqual(self.task(settled)["note_history"][-1]["decided_event"],
+                                 {"event_schema_version": 1, "task_id": self.TASK_ID,
+                                  "event_id": prefixed, "event_version": ver})
+
+        # 3. Partial version fields with legacy:blocker: prefix stay rejected atomically
+        partial_cases = (
+            {"event_schema_version": 1, "event_id": "legacy:blocker:partial"},
+            {"event_schema_version": 1, "event_id": "legacy:blocker:partial", "event_version": 0},
+            {"event_id": "legacy:blocker:partial", "event_version": 1},
+        )
+        for fields in partial_cases:
+            with self.subTest(partial_fields=fields):
+                state = self.run_command("Pi", "blocker", self.TASK_ID, "Partial wait", "Orchestrator")
+                blocker = state["blockers"][-1]
+                for key in ("event_schema_version", "event_id", "event_version"):
+                    blocker.pop(key, None)
+                blocker.update(fields)
+                ai_status.save_state(state)
+                board, log = ai_status.STATUS_FILE.read_bytes(), ai_status.LOG_FILE.read_bytes()
+                for flags in (
+                    ("--event-id=legacy:blocker:partial", "--event-version=1"),
+                    ("--legacy-event-id=legacy:blocker:partial",),
+                ):
+                    with self.assertRaises(SystemExit):
+                        self.run_command("Orchestrator", "note", self.TASK_ID, "Reject partial", *flags)
+                    self.assertEqual(ai_status.STATUS_FILE.read_bytes(), board)
+                    self.assertEqual(ai_status.LOG_FILE.read_bytes(), log)
+                after = self.run_command("Orchestrator", "note", self.TASK_ID, "Ordinary note only")
+                self.assertEqual(self.task(after)["status"], "blocked")
+
     def test_legacy_native_blocker_same_message_other_time_and_unrelated_records(self) -> None:
         state, legacy_id = self.seed_legacy_blocker()
         other = copy.deepcopy(state["blockers"][-1])
