@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import AxeBuilder from "@axe-core/playwright";
-import { expect, type Page, type TestInfo } from "@playwright/test";
+import { expect, type Page, type Request, type TestInfo } from "@playwright/test";
 import { test, loginNativeSession, nativeBrowserInput, submitNativeURL } from "./_intakeScorePg";
 import { openOperatorWorkspace } from "./_operatorPersona";
 import type { OperatorHeatZone } from "../../apps/web/features/operator/types";
@@ -2124,6 +2124,12 @@ test.describe("Operator shared header layout", () => {
   });
 
   test("Listing inbox filters stay on one compact row", async ({ page }, testInfo) => {
+    // Radar, its listings alias and intake detail defer scoring until a
+    // candidate is opened, so the recorder starts before the first navigation.
+    const scoringReads: string[] = [];
+    page.on("request", (request: Request) => {
+      if (new URL(request.url()).pathname.startsWith("/api/v1/operator/network-scoring")) scoringReads.push(request.url());
+    });
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.addInitScript(() => window.sessionStorage.setItem("oday.operator.role", "expansion-manager"));
     await page.goto("/operator?ws=network&tab=radar");
@@ -2432,10 +2438,10 @@ test.describe("Operator shared header layout", () => {
         for (const testId of allRowTestIds) {
           await expect(page.getByTestId(testId)).toBeVisible({ timeout: 30_000 });
         }
-        // The workspace text also comes from three reads that settle on their own:
-        // the selected listing's history, scoring and reviews. Each element below
-        // renders only after its read succeeds, never while loading or on failure.
-        for (const testId of ["listing-value-history", "network-tab-count-4", "network-tab-count-5"]) {
+        // The workspace text also comes from two reads that settle on their own:
+        // the selected listing's history and reviews. Each element below renders
+        // only after its read succeeds, never while loading or on failure.
+        for (const testId of ["listing-value-history", "network-tab-count-5"]) {
           await expect(page.getByTestId(testId)).toBeVisible({ timeout: 30_000 });
         }
         await page.evaluate(() => document.fonts.ready);
@@ -2528,6 +2534,14 @@ test.describe("Operator shared header layout", () => {
             resetButton: resetButtonUrl.pathname + resetButtonUrl.search,
           },
         };
+        expect(scoringReads, `${routeTab} must not preload scoring at ${width}px`).toEqual([]);
+
+        await page.getByTestId("intake-row-open-IN-OFFLINE-REVIEW-1").click();
+        await expect(page.getByTestId("intake-detail-id")).toHaveText("IN-OFFLINE-REVIEW-1");
+        await expect(page.getByTestId("network-find-areas-workspace")).toHaveAttribute("data-intake-detail-open", "true");
+        await page.goBack();
+        await expect.poll(readIntakeTableRowIds).toEqual(allRowTestIds);
+        expect(scoringReads, `${routeTab} intake detail must not preload scoring at ${width}px`).toEqual([]);
       }
 
       const radar = snapshots.radar!;
@@ -2569,6 +2583,76 @@ test.describe("Operator shared header layout", () => {
     await guardStageSelect.selectOption("");
     expect((await restoreAfterEmptyGuard).status()).toBe(200);
     await expect.poll(readIntakeTableRowIds).toEqual(allRowTestIds);
+
+    // A direct detail link mounts without the inbox, so check it separately.
+    await page.goto("/intake/IN-OFFLINE-REVIEW-1?ws=network&tab=radar");
+    await expect(page.getByTestId("intake-detail-id")).toHaveText("IN-OFFLINE-REVIEW-1", { timeout: 30_000 });
+    expect(scoringReads, "direct intake detail must not preload scoring").toEqual([]);
+
+    // Opening a candidate is what reads scoring. Only the listing relation is
+    // synthetic here; the accepted score comes from the real endpoint.
+    let relationCurrent = true;
+    await page.route(/\/api\/v1\/operator\/network-listings(\?.*)?$/, async (route) => {
+      const response = await route.fetch();
+      const body = await response.json();
+      const candidate = { id: "CS-1001", listingId: "L-2024", heatZoneId: "HZ-01", title: "合成候選點", address: null,
+        status: "new", score: null, recommendation: null, modelVersion: null, datasetSnapshotId: null, missingData: [] };
+      await route.fulfill({ response, json: { ...body,
+        listings: body.listings.map((row: { id: string }) =>
+          row.id === "L-2024" ? { ...row, candidateId: relationCurrent ? candidate.id : null } : row),
+        candidates: [...body.candidates.filter((row: { id: string }) => row.id !== candidate.id),
+          ...(relationCurrent ? [candidate] : [])],
+      } });
+    });
+    const openCandidate = page.getByTestId("listing-navigate-L-2024");
+    const openRadar = async () => {
+      scoringReads.length = 0;
+      await page.goto("/operator?ws=network&tab=radar");
+      await expect(openCandidate).toHaveText("前往候選點", { timeout: 30_000 });
+      await expect(openCandidate).toBeEnabled();
+      await expect(page.getByTestId("network-tab-count-5")).toBeVisible({ timeout: 30_000 });
+      expect(scoringReads, "a listed candidate must not preload scoring").toEqual([]);
+    };
+    const expectRefused = async (message: string) => {
+      const reads = scoringReads.length;
+      await openCandidate.click();
+      await expect.poll(() => scoringReads.length).toBe(reads + 1);
+      await expect(openCandidate).not.toHaveText("處理中…");
+      await expect(page.getByRole("alert").filter({ hasText: message })).toBeVisible();
+      expect(new URL(page.url()).searchParams.get("tab")).toBe("radar");
+      await expect(page.getByTestId("network-tab-1")).toHaveAttribute("aria-selected", "true");
+    };
+    const scoringPath = /\/api\/v1\/operator\/network-scoring(\?.*)?$/;
+    type ScoringRow = { id: string; listingId: string };
+    await openRadar();
+    await page.route(scoringPath, (route) => route.fulfill({ status: 403, json: { detail: "synthetic scoring denial" } }));
+    await expectRefused("指定候選點目前無法讀取");
+    await page.unroute(scoringPath);
+    for (const rewrite of [
+      (rows: ScoringRow[]) => rows.map((row) => row.id === "CS-1001" ? { ...row, listingId: "L-2025" } : row),
+      (rows: ScoringRow[]) => rows.filter((row) => row.id !== "CS-1001"),
+    ]) {
+      await page.route(scoringPath, async (route) => {
+        const response = await route.fetch();
+        const body = await response.json();
+        await route.fulfill({ response, json: { ...body, candidates: rewrite(body.candidates) } });
+      });
+      await expectRefused("指定候選點目前無法讀取");
+      await page.unroute(scoringPath);
+    }
+    relationCurrent = false;
+    await expectRefused("關聯已變更或目前不可存取");
+
+    relationCurrent = true;
+    await openRadar();
+    const scoreResponse = page.waitForResponse((response) => scoringPath.test(response.url()));
+    await openCandidate.click();
+    const score = await scoreResponse;
+    expect(score.status()).toBe(200);
+    expect((await score.json()).candidates.map((row: ScoringRow) => [row.id, row.listingId])).toContainEqual(["CS-1001", "L-2024"]);
+    await expect(page).toHaveURL((url) => url.searchParams.get("tab") === "candidates"
+      && url.searchParams.get("candidate") === "CS-1001");
+    await expect(page.getByTestId("candidate-row-CS-1001")).toHaveAttribute("data-active", "true");
 
     await testInfo.attach("radar-vs-listings-alias-3widths.json", {
       body: JSON.stringify({
