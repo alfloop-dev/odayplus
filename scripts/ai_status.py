@@ -8552,7 +8552,7 @@ def _mirror_log_tail(source: Path, target: Path, max_lines: int) -> None:
     if not source.exists():
         return
     try:
-        with orchestrator_common.locked_jsonl(source, "rb") as handle:
+        with source.open("rb") as handle:
             handle.seek(0, os.SEEK_END)
             file_size = handle.tell()
             block_size = 1 << 16

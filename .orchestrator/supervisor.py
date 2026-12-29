@@ -5519,8 +5519,11 @@ def owner_notification_block_reason(
         return "task approval is frozen."
     if not owner or is_human_gate_agent(owner):
         return "task has no agent owner."
-    agent = agent_config_for(config, owner)
-    current_provider = str(agent.get("provider", owner))
+    owner_id, owner_problem = resolve_policy_actor_id(config, owner)
+    if owner_problem:
+        return f"task owner cannot be resolved: {owner_problem}."
+    agent = agent_config_for(config, owner_id)
+    current_provider = str(agent.get("provider", owner_id))
     if (
         normalize_agent_id(str(event.get("target_agent") or "")) != agent["id"]
         or str(event.get("target_display_name") or display_name_for(config, agent["id"])) != owner

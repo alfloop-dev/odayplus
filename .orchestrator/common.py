@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import ctypes
+import errno
 import fcntl
 import gzip
 import hashlib
@@ -23,7 +25,7 @@ from copy import deepcopy
 from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, NamedTuple
 
 try:  # PyYAML is optional; yaml_dump falls back to JSON without it.
     import yaml
@@ -256,30 +258,21 @@ def split_jsonl_lines(raw_text: str) -> list[str]:
 def read_jsonl_lines(path: Path) -> list[str]:
     """Every physical line of a JSONL file, read from the handle that holds its lock.
 
-    Records an unlocked writer added to a rotated-out log, and no rotation has
-    moved here yet, are read last. Evidence is never invisible while it waits.
+    What a rotated-out log received after its rotation is read last, from the
+    file it was written to, so evidence is never invisible while it waits there.
     """
-    with locked_jsonl(path, "rb") as handle:
-        raw = handle.read()
-        for retired_path, name in _retired_logs(path):
-            with retired_path.open("rb") as retired:
-                if os.path.samestat(os.fstat(retired.fileno()), os.fstat(handle.fileno())):
-                    continue  # Stopped before the swap: this is still the log itself.
-                late = _late_records(retired, name, handle)[1]
-            if late:
-                raw += (b"\n" if raw and not raw.endswith(b"\n") else b"") + late
-    return split_jsonl_lines(raw.decode("utf-8"))
-
-
-def _append_records(handle: BinaryIO, records: bytes) -> None:
-    """Append whole records through a locked append-mode handle, first ending a last line that has no LF."""
-    if handle.seek(0, os.SEEK_END):
-        handle.seek(-1, os.SEEK_END)
-        if handle.read(1) != b"\n":
-            records = b"\n" + records
-    # Append mode writes at EOF regardless of the read position.
-    handle.write(records)
-    handle.flush()
+    while True:
+        with _rotations_held(path, fcntl.LOCK_SH) as held, locked_jsonl(path, "rb") as handle:
+            if not held and _retired_log_dir(path).exists():
+                continue  # The first rotation began meanwhile, and nothing holds it back.
+            raw = handle.read()
+            for retired in _retired_logs(path, os.fstat(handle.fileno())) if held else []:
+                with retired.path.open("rb") as retired_handle:
+                    retired_handle.seek(retired.start)
+                    late = retired_handle.read()
+                if late:
+                    raw += (b"\n" if raw and not raw.endswith(b"\n") else b"") + late
+            return split_jsonl_lines(raw.decode("utf-8"))
 
 
 def append_jsonl(path: Path, payload: dict[str, Any]) -> None:
@@ -293,7 +286,12 @@ def append_jsonl(path: Path, payload: dict[str, Any]) -> None:
     ensure_parent(path)
     record = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
     with locked_jsonl(path, "a+b") as handle:
-        _append_records(handle, record)
+        if handle.seek(0, os.SEEK_END):
+            handle.seek(-1, os.SEEK_END)
+            if handle.read(1) != b"\n":
+                record = b"\n" + record
+        # Append mode writes at EOF regardless of the read position.
+        handle.write(record)
 
 
 def deep_merge(base: Any, overlay: Any) -> Any:
@@ -1525,11 +1523,22 @@ def _activity_log_rotate_threshold(config: dict[str, Any]) -> int:
     return threshold if threshold > 0 else ACTIVITY_LOG_ROTATE_BYTES_DEFAULT
 
 
-# A rotated-out log keeps its inode under `<archive name>.<start>.raw` until it is
-# archived. Bytes from `start` on arrived after the rotation and still have to
-# reach the live log. `<start>-<end>@<mark>` says that a move of those bytes to
-# the live log, at or after byte `mark`, began and may or may not have finished.
-RETIRED_LOG_NAME_RE = re.compile(r"(?P<archive>.+)\.(?P<start>\d+)(?:-(?P<end>\d+)@(?P<mark>\d+))?\.raw")
+# Rotation gives the log's name to a new file and keeps the old one, under a name in
+# `_retired_log_dir`, until its archive is published and nobody can write to it.
+# `<archive>.<start>.raw`: bytes from `start` on arrived after the rotation. They are
+# never copied anywhere. Strict readers read them here, and `<start>-<seen>` marks
+# that a later rotation already found the file `seen` bytes long.
+# `<archive>.<inode>.swap`: the name exchanged with the log's. It holds the file with
+# that inode, a copy nobody used, before the exchange, and what the log's name held after it.
+RETIRED_LOG_NAME_RE = re.compile(r"(?P<archive>.+)\.(?P<start>\d+)(?:-(?P<seen>\d+))?\.raw")
+SWAPPED_LOG_NAME_RE = re.compile(r"(?P<archive>.+)\.(?P<inode>\d+)\.swap")
+
+
+class _RetiredLog(NamedTuple):
+    path: Path
+    archive: str
+    start: int
+    seen: int | None = None
 
 
 def _retired_log_dir(log_path: Path) -> Path:
@@ -1537,26 +1546,52 @@ def _retired_log_dir(log_path: Path) -> Path:
     return log_path.parent / "archive" / "logs" / f"{log_path.name}.retired"
 
 
-def _retired_logs(log_path: Path) -> list[tuple[Path, re.Match[str]]]:
+@contextmanager
+def _rotations_held(log_path: Path, operation: int) -> Iterator[bool]:
+    """Lock the retired logs, always before the log itself; False when there never were any."""
+    try:
+        descriptor = os.open(_retired_log_dir(log_path), os.O_RDONLY | os.O_DIRECTORY)
+    except FileNotFoundError:
+        yield False
+        return
+    try:
+        fcntl.flock(descriptor, operation)
+        yield True
+    finally:
+        os.close(descriptor)
+
+
+def _retired_logs(log_path: Path, live: os.stat_result | None) -> list[_RetiredLog]:
+    """Each file that a rotation took off the log's name, once, whatever step it stopped at."""
     directory = _retired_log_dir(log_path)
     try:
         names = sorted(os.listdir(directory))
     except FileNotFoundError:
         return []
-    return [(directory / name, match) for name in names if (match := RETIRED_LOG_NAME_RE.fullmatch(name))]
-
-
-def _late_records(retired: BinaryIO, name: re.Match[str], live: BinaryIO) -> tuple[int, bytes]:
-    """The offset and bytes of a rotated-out log that the locked live log does not hold yet."""
-    start = int(name["start"])
-    retired.seek(start)
-    late = retired.read()
-    if name["mark"] is not None:
-        moved = int(name["end"]) - start
-        live.seek(int(name["mark"]))
-        if late[:moved] in live.read():
-            return start + moved, late[moved:]
-    return start, late
+    known = {(live.st_dev, live.st_ino)} if live is not None else set()
+    found: list[_RetiredLog] = []
+    for pattern in (RETIRED_LOG_NAME_RE, SWAPPED_LOG_NAME_RE):
+        for name in names:
+            match = pattern.fullmatch(name)
+            if match is None:
+                continue
+            path = directory / name
+            held = path.stat()
+            if pattern is SWAPPED_LOG_NAME_RE:
+                if held.st_ino == int(match["inode"]):
+                    continue  # Never exchanged: only a copy of retained records.
+                # Another release put this file in the log's place during the rotation.
+                retired = _RetiredLog(path, match["archive"], 0)
+            else:
+                start = int(match["start"])
+                retired = _RetiredLog(
+                    path, match["archive"], start if start <= held.st_size else 0,
+                    int(match["seen"]) if match["seen"] else None,
+                )
+            if (held.st_dev, held.st_ino) not in known:
+                known.add((held.st_dev, held.st_ino))
+                found.append(retired)
+    return found
 
 
 def _no_writer_left(retired: BinaryIO) -> bool:
@@ -1574,16 +1609,21 @@ def _no_writer_left(retired: BinaryIO) -> bool:
     return True
 
 
-def _publish_archive(data: bytes, archive_path: Path) -> Path:
-    """Durably store `data` as gzip under a name that never replaces other evidence."""
+def _publish_archive(data: bytes, archive_path: Path, other_dirs: tuple[Path, ...]) -> Path:
+    """Durably store `data` as gzip under a name that never replaces other evidence.
+
+    The two rotators store archives in different places and finish each other's
+    rotations, so one that stopped here may have published in `other_dirs`.
+    """
     archive_dir = archive_path.parent
     archive_dir.mkdir(parents=True, exist_ok=True)
-    if archive_path.exists():
+    for published in (archive_path, *(directory / archive_path.name for directory in other_dirs)):
         try:
-            if gzip.decompress(archive_path.read_bytes()) == data:
-                return archive_path  # Published before an earlier attempt stopped.
+            if gzip.decompress(published.read_bytes()) == data:
+                return published  # Before an earlier attempt stopped.
         except (OSError, EOFError, zlib.error):
-            pass
+            continue
+    if archive_path.exists():
         stem, suffix = archive_path.name.removesuffix(".gz"), ".gz"
         archive_path = unused_archive_path(archive_dir, stem, suffix)
     for leftover in archive_dir.glob(f".{archive_path.name}.*.tmp"):
@@ -1610,45 +1650,105 @@ def _fsync_path(path: Path) -> None:
         os.close(descriptor)
 
 
-def _settle_retired_log(retired_path: Path, name: re.Match[str], archive_dir: Path, live: BinaryIO) -> Path:
-    """Move late records to the live log, then archive the raw file once nobody can write to it."""
-    with retired_path.open("rb") as retired:
-        if os.path.samestat(os.fstat(retired.fileno()), os.fstat(live.fileno())):
-            retired_path.unlink()  # Stopped before the swap: the log still has its own name.
-            return retired_path
-        finished = _no_writer_left(retired)
-        start, late = _late_records(retired, name, live)
+def _exchange_names(left: Path, right: Path) -> None:
+    """Swap two names in one step, so that neither file is ever overwritten or unnamed."""
+    at_fdcwd, rename_exchange = -100, 2
+    renameat2 = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    if renameat2 is None:
+        raise OSError(errno.ENOSYS, "renameat2 is not available", str(right))
+    if renameat2(at_fdcwd, os.fsencode(left), at_fdcwd, os.fsencode(right), rename_exchange):
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), str(right))
+
+
+def _settle_retired_log(retired: _RetiredLog, archive_dir: Path, other_dirs: tuple[Path, ...], *, rotated: bool) -> Path:
+    """Archive one rotated-out log once nobody can write to it and its late records had their time.
+
+    Late records stay readable until a second rotation finds no more of them:
+    at least as long as a record that reached the live log at the same moment.
+    """
+    path = retired.path
+    with path.open("rb") as handle:
+        finished = _no_writer_left(handle)
+        size = os.fstat(handle.fileno()).st_size
+        if size > retired.start:
+            if rotated and size != retired.seen:
+                path = path.rename(path.with_name(f"{retired.archive}.{retired.start}-{size}.raw"))
+                finished = False
+            elif not rotated:
+                finished = False
         if not finished:
-            late = late[: late.rfind(b"\n") + 1]  # The rest may be a record still being written.
-        end = start + len(late)
-        if late:
-            mark = live.seek(0, os.SEEK_END)
-            retired_path = retired_path.rename(
-                retired_path.with_name(f"{name['archive']}.{start}-{end}@{mark}.raw"))
-            _append_records(live, late)
-        retired_path = retired_path.rename(retired_path.with_name(f"{name['archive']}.{end}.raw"))
-        if not finished:
-            return retired_path
-        retired.seek(0)
-        archive_path = _publish_archive(retired.read(), archive_dir / name["archive"])
-        if fcntl.fcntl(retired.fileno(), fcntl.F_GETLEASE) != fcntl.F_RDLCK:
-            return retired_path  # A writer is waiting to open it; what it adds is settled next time.
-        os.fsync(live.fileno())
-        retired_path.unlink()
+            return path
+        archive_path = _publish_archive(handle.read(), archive_dir / retired.archive, other_dirs)
+        if fcntl.fcntl(handle.fileno(), fcntl.F_GETLEASE) != fcntl.F_RDLCK:
+            return path  # A writer is waiting to open it; what it adds is settled next time.
+        path.unlink()
         return archive_path
 
 
-def _settle_retired_logs(log_path: Path, archive_dir: Path, live: BinaryIO) -> dict[str, Path]:
+def _settle_retired_logs(log_path: Path, archive_dir: Path, *, rotated: bool) -> dict[str, Path]:
     """Finish every rotation that is still open; a failure keeps its raw file for the next attempt."""
+    try:
+        live = log_path.stat()
+    except FileNotFoundError:
+        live = None
+    open_logs = _retired_logs(log_path, live)
+    needed = {retired.path for retired in open_logs}
+    for path in _retired_log_dir(log_path).iterdir():
+        if path not in needed and (path.suffix in {".raw", ".swap"} or path.name.startswith(".new.")):
+            path.unlink()  # A copy nobody used, or a second name of the log or of a file above.
+    archive_dirs = (log_path.parent / "archive" / "logs", log_path.parent / ACTIVITY_LOG_ARCHIVE_SUBDIR)
     kept: dict[str, Path] = {}
-    for leftover in _retired_log_dir(log_path).glob(".new.*"):
-        leftover.unlink(missing_ok=True)  # Only the holder of the log's lock has one in use.
-    for retired_path, name in _retired_logs(log_path):
+    for retired in open_logs:
         try:
-            kept[name["archive"]] = _settle_retired_log(retired_path, name, archive_dir, live)
+            kept.setdefault(retired.archive, _settle_retired_log(retired, archive_dir, archive_dirs, rotated=rotated))
         except OSError as exc:
-            print(f"Warning: {retired_path} is kept until it can be archived: {exc}", file=sys.stderr)
+            kept.setdefault(retired.archive, retired.path)
+            print(f"Warning: {retired.path} is kept until it can be archived: {exc}", file=sys.stderr)
     return kept
+
+
+def _swap_out_log(log_path: Path, old_handle: BinaryIO, archive_name: str, keep_lines: int) -> bool:
+    """Put a new file, holding the last `keep_lines` records, in the place of the locked log."""
+    retired_dir = _retired_log_dir(log_path)
+    old_stat = os.fstat(old_handle.fileno())
+    mode = stat.S_IMODE(old_stat.st_mode)
+    old_handle.seek(0)
+    data = old_handle.read()
+    while not data.endswith(b"\n"):
+        # Half of an unlocked write may be visible. A mode change waits for a
+        # write in progress, so a tail that did not grow after it is complete.
+        os.fchmod(old_handle.fileno(), mode)
+        rest = old_handle.read()
+        if not rest:
+            break
+        data += rest
+
+    # A second name for the log: from here on no other rotation can remove it.
+    retired_path = retired_dir / f"{archive_name}.{len(data)}.raw"
+    os.link(log_path, retired_path)
+    if not os.path.samestat(retired_path.stat(), old_stat):
+        retired_path.unlink()
+        return False  # An older rotator, which takes no lock, already moved the log away.
+
+    temp_fd, raw_temp = tempfile.mkstemp(prefix=".new.", dir=retired_dir)
+    with os.fdopen(temp_fd, "wb") as new_handle:
+        os.fchmod(temp_fd, mode)
+        if keep_lines > 0:
+            # Cut only at physical LF boundaries; never splitlines() (bare CR / Unicode separators).
+            retained = b"".join(io.BytesIO(data).readlines()[-keep_lines:])
+            # An older release appends without ending the last line first.
+            new_handle.write(retained + (b"\n" if retained and not retained.endswith(b"\n") else b""))
+        new_handle.flush()
+        os.fsync(temp_fd)
+        inode = os.fstat(temp_fd).st_ino
+    swap_path = Path(raw_temp).rename(retired_dir / f"{archive_name}.{inode}.swap")
+    _fsync_path(retired_dir)
+    # Whatever holds the log's name at this instant is kept, also a log that an older
+    # rotator started since the check above.
+    _exchange_names(swap_path, log_path)
+    _fsync_path(log_path.parent)
+    return True
 
 
 def rotate_jsonl(
@@ -1660,81 +1760,41 @@ def rotate_jsonl(
     archive_suffix: str,
     keep_lines: int = 0,
 ) -> Path | None:
-    """Rotate a JSONL log without ever leaving its only copy unnamed.
+    """Rotate a JSONL log without ever leaving a file that may hold records unnamed.
 
-    An older process running without ``locked_jsonl`` can append to the inode it
-    opened at any time, also after this one read EOF. So the old inode first gets
-    a second name, then a new inode takes the log's place, and the old one is
+    A process of an older release takes no lock. It can append to the file it
+    opened at any time, also after this one read EOF, and can rotate the log
+    itself. So the log changes by one exchange of names, and the old file is
     removed only after its archive is published and the kernel confirms that no
-    writer has it open. Until then every call, from either rotator, moves late
-    records to the live log and tries again.
+    writer has it open. Until then every call, from either rotator, tries again.
 
     Returns the archive, or the raw file while it cannot be archived yet, and
     None when nothing was rotated.
     """
     if threshold <= 0:
         return None
-    if _retired_logs(log_path):
-        with locked_jsonl(log_path, "a+b") as live:
-            _settle_retired_logs(log_path, archive_dir, live)
+    retired_dir = _retired_log_dir(log_path)
     try:
-        if log_path.stat().st_size <= threshold:
+        if log_path.stat().st_size > threshold:
+            retired_dir.mkdir(parents=True, exist_ok=True)
+        elif not retired_dir.exists() or not os.listdir(retired_dir):
             return None
     except FileNotFoundError:
         return None
-    temp_path: Path | None = None
-    new_handle: BinaryIO | None = None
-    try:
-        with locked_jsonl(log_path, "a+b") as old_handle:
-            old_stat = os.fstat(old_handle.fileno())
-            if old_stat.st_size <= threshold:
-                return None  # Another writer rotated it first.
-            mode = stat.S_IMODE(old_stat.st_mode)
-            old_handle.seek(0)
-            data = old_handle.read()
-            while not data.endswith(b"\n"):
-                # Half of an unlocked write may be visible. A mode change waits for a
-                # write in progress, so a tail that did not grow after it is complete.
-                os.fchmod(old_handle.fileno(), mode)
-                rest = old_handle.read()
-                if not rest:
-                    break
-                data += rest
-            retired_dir = _retired_log_dir(log_path)
-            retired_dir.mkdir(parents=True, exist_ok=True)
-            archive_name = unused_archive_path(
-                archive_dir, archive_stem, archive_suffix,
-                frozenset(name["archive"] for _, name in _retired_logs(log_path)),
-            ).name
-
-            temp_fd, raw_temp = tempfile.mkstemp(prefix=".new.", dir=retired_dir)
-            temp_path = Path(raw_temp)
-            new_handle = os.fdopen(temp_fd, "a+b")
-            os.fchmod(temp_fd, mode)
-            fcntl.flock(temp_fd, fcntl.LOCK_EX)
-            if keep_lines > 0:
-                # Cut only at physical LF boundaries; never splitlines() (bare CR / Unicode separators).
-                new_handle.write(b"".join(io.BytesIO(data).readlines()[-keep_lines:]))
-            new_handle.flush()
-            os.fsync(temp_fd)
-
-            retired_path = retired_dir / f"{archive_name}.{len(data)}.raw"
-            os.link(log_path, retired_path)
-            if not os.path.samestat(retired_path.stat(), old_stat):
-                retired_path.unlink()
-                return None  # An older rotator, which takes no lock, moved the log away.
-            _fsync_path(retired_dir)
-            os.replace(temp_path, log_path)
-        # The old handle is closed: it was itself open for writing.
-        kept = _settle_retired_logs(log_path, archive_dir, new_handle)
-        if archive_name in kept:
-            return kept[archive_name]
-        return next((path for path, name in _retired_logs(log_path) if name["archive"] == archive_name), None)
-    finally:
-        if new_handle is not None:
-            new_handle.close()
-        if temp_path is not None:
-            temp_path.unlink(missing_ok=True)
+    with _rotations_held(log_path, fcntl.LOCK_EX):
+        rotated, archive_name = False, ""
+        try:
+            with locked_jsonl(log_path, "a+b") as old_handle:
+                if os.fstat(old_handle.fileno()).st_size > threshold:  # Else another writer was first.
+                    archive_name = unused_archive_path(
+                        archive_dir, archive_stem, archive_suffix,
+                        frozenset(retired.archive for retired in _retired_logs(log_path, None)),
+                    ).name
+                    rotated = _swap_out_log(log_path, old_handle, archive_name, keep_lines)
+            # The old handle is closed by now: it was itself open for writing.
+        finally:
+            kept = _settle_retired_logs(log_path, archive_dir, rotated=rotated)
+    return kept.get(archive_name) if rotated else None
 
 
 def _rotate_activity_log_if_needed(config: dict[str, Any], log_path: Path) -> None:
@@ -2087,7 +2147,7 @@ def _recent_task_activity(config: dict[str, Any], task_id: str, *, limit: int = 
     max_scan_bytes = 16 * 1024 * 1024
     scanned = 0
 
-    with locked_jsonl(path, "rb") as handle:
+    with path.open("rb") as handle:
         handle.seek(0, os.SEEK_END)
         position = handle.tell()
         buffer = b""
@@ -2099,7 +2159,7 @@ def _recent_task_activity(config: dict[str, Any], task_id: str, *, limit: int = 
             chunk = handle.read(read_size)
             scanned += read_size
             buffer = chunk + buffer
-            lines = buffer.split(b"\n")  # LF is the only record boundary.
+            lines = buffer.splitlines()
 
             if position > 0:
                 buffer = lines[0] if lines else buffer

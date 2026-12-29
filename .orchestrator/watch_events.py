@@ -30,6 +30,7 @@ from common import (
     utc_now,
     write_activity_log,
 )
+from dispatch_policy import resolve_policy_actor_id
 from provider_runtime import provider_config
 from runtime_state import enqueue_event, load_runtime_state, save_runtime_state
 from task_archive import DEFAULT_RECENT_LIMIT, recent_terminal_summaries
@@ -440,10 +441,23 @@ def queue_delivery_event(config: dict[str, Any], event: dict[str, Any]) -> bool:
         )
         return False
 
-    agent = agent_config_for(config, target_agent)
+    # The board names actors by display name; the queue, its pool and its consumer use the agent id.
+    agent_id, problem = resolve_policy_actor_id(config, target_agent)
+    if problem:
+        write_activity_log(
+            config,
+            {
+                "type": "wake_skipped",
+                "task_id": event.get("task_id"),
+                "message": f"Skipped wake-up for reason {event.get('reason')}: {problem}.",
+            },
+        )
+        return False
+
+    agent = agent_config_for(config, agent_id)
     context_files = event.get("context_files") or execution_context_files(config, event.get("task_id"))
     event["context_files"] = context_files
-    message = render_wakeup_message(config, event, target_agent)
+    message = render_wakeup_message(config, event, agent["id"])
     queue_payload = {
         "event_key": event.get("key"),
         "task_id": event.get("task_id"),

@@ -24,6 +24,9 @@ import common
 import dispatch_engine
 import supervisor
 import worker_failure_policy
+from adapters.base import DeliveryResult
+
+START_WORKER = supervisor.start_worker_for_request
 
 
 def activity_log_path(status_path: Path) -> Path:
@@ -58,6 +61,9 @@ def board(tmp_path, monkeypatch):
     status = {"tasks": [task], "blockers": [], "handoffs": [], "_status_write_revision": "initial"}
     path = Path(config["paths"]["status_file"])
     Path(config["paths"]["event_queue"]).write_text("")
+    # The real queue writer renders the wake-up from the shipped template.
+    (tmp_path / ".orchestrator").mkdir()
+    (tmp_path / ".orchestrator" / "templates").symlink_to(THIS_DIR / "templates")
     try:
         yield config, status, path
     finally:
@@ -103,25 +109,16 @@ def orchestrator_note(status, path, message, *, event_id=None, event_version=Non
 
 
 @contextmanager
-def dispatch_boundary(config, *, mock_churn=True):
-    """Leave recovery and its full snapshot/persistence wiring unmocked."""
+def dispatch_boundary(config, *, mock_churn=True, real_availability=False):
+    """Leave recovery, its full snapshot/persistence wiring and the queue writer unmocked."""
     events = []
+    real_queue = supervisor.queue_delivery_event
+
     def _enqueue(_config, event):
-        target_agent = str(event.get("target_agent") or "")
-        agent = supervisor.agent_config_for(_config, target_agent)
-        supervisor.enqueue_event(
-            _config,
-            {
-                "event_key": event.get("key"),
-                "task_id": event.get("task_id"),
-                "target_agent": agent["id"],
-                "provider": str(agent.get("provider") or agent["id"]),
-                "reason": str(event.get("reason") or ""),
-                "message": str(event.get("message") or event.get("reason") or "dispatch"),
-            },
-        )
-        events.append(event)
-        return True
+        queued = real_queue(_config, event)
+        if queued:
+            events.append(event)
+        return queued
 
     patched_supervisor = [
         "repair_open_task_metadata",
@@ -138,7 +135,8 @@ def dispatch_boundary(config, *, mock_churn=True):
             stack.enter_context(mock.patch.object(dispatch_engine, name, return_value=False))
         stack.enter_context(mock.patch.object(supervisor, "sync_status_pipeline", return_value=True))
         stack.enter_context(mock.patch.object(supervisor, "provider_runtime_config_block_reason", return_value=None))
-        stack.enter_context(mock.patch.object(supervisor, "agent_auto_dispatch_block_reason", return_value=None))
+        if not real_availability:
+            stack.enter_context(mock.patch.object(supervisor, "agent_auto_dispatch_block_reason", return_value=None))
         stack.enter_context(mock.patch.object(supervisor, "resolve_task_progress_head", return_value=None))
         stack.enter_context(mock.patch.object(supervisor, "queue_delivery_event", side_effect=_enqueue))
         stack.enter_context(mock.patch.object(common, "ROOT", Path(config["paths"]["status_file"]).parent))
@@ -956,146 +954,6 @@ def test_engineering_and_handed_over_decisions_settle_separately_then_dispatch_o
     launch.assert_not_called()
 
 
-@pytest.mark.parametrize("copy_fields", [{"kind": ""}, {"event_version": 0}])
-def test_ambiguous_legacy_blocker_source_never_dispatches(board, copy_fields):
-    config, status, path = board
-    status["tasks"][0]["status"] = "in_progress"
-    native_blocker(status, path, "NATIVE_PARSER_ROOT_DEADLINE_EXPIRED", versioned=False)
-    status["blockers"].append({**deepcopy(status["blockers"][0]), **copy_fields})
-    save(path, status)
-    before, log = deepcopy(status), activity_log_path(path).read_bytes()
-    runtime = {"workers": {}, "queue": {"events": {}}}
-    with dispatch_boundary(config, mock_churn=False) as (events, audit, launch):
-        for row in before["blockers"]:
-            ref = ai_status._legacy_native_blocker_ref("AUTHORITY-001", row)
-            if ref is not None:
-                with pytest.raises(SystemExit, match="Cannot decide legacy blocker"):
-                    orchestrator_note(status, path, "Which of the two?", legacy_event_id=ref[1])
-                assert status == before
-        for _ in range(3):
-            dispatch(config, state=runtime)
-    latest = json.loads(path.read_text())
-    assert events == []
-    assert latest["tasks"] == before["tasks"]
-    assert latest["blockers"] == before["blockers"]
-    assert activity_log_path(path).read_bytes() == log
-    launch.assert_not_called()
-
-
-def test_retargeted_legacy_blocker_is_not_decided_or_dispatched_by_its_original_record(board):
-    config, status, path = board
-    task = status["tasks"][0]
-    blocker = hard_blocker(waiting_for="Orchestrator", message="NATIVE_PARSER_ROOT_DEADLINE_EXPIRED",
-                           created_at="2026-12-27T21:26:29Z")
-    task.update(waiting_for="Orchestrator", next=blocker["message"], branch="task/AUTHORITY-001")
-    status["blockers"] = [blocker]
-    log_path = activity_log_path(path)
-    log_path.write_text(json.dumps({
-        "task_id": task["id"], "type": "blocker", "agent": "Codex", "ts": blocker["created_at"],
-        "message": f"Blocked on Orchestrator: {blocker['message']}"}) + "\n")
-    legacy_id = ai_status._legacy_native_blocker_ref(task["id"], blocker)[1]
-    for actor, target in (("Orchestrator", "Codex"), ("Codex", "Orchestrator")):
-        with (mock.patch.object(ai_status, "current_actor_validated", return_value=actor),
-              mock.patch.object(ai_status, "LOG_FILE", log_path)):
-            ai_status.command_retarget_blocker(status, [task["id"], target, "handed over"])
-    assert task["waiting_for"] == blocker["waiting_for"] == "Orchestrator"
-    assert ai_status._legacy_native_blocker_ref(task["id"], blocker)[1] == legacy_id
-    save(path, status)
-    before, log = deepcopy(status), log_path.read_bytes()
-    with dispatch_boundary(config) as (events, audit, launch):
-        with pytest.raises(SystemExit, match="blocker was retargeted"):
-            orchestrator_note(status, path, "Decision on the original wait", legacy_event_id=legacy_id)
-        assert status == before
-        runtime = {"workers": {}, "queue": {"events": {}}}
-        for _ in range(3):
-            dispatch(config, state=runtime)
-    assert events == []
-    latest = json.loads(path.read_text())
-    assert latest["tasks"][0]["status"] == "blocked"
-    assert latest["tasks"][0]["waiting_for"] == "Orchestrator"
-    assert latest["blockers"] == before["blockers"]
-    assert log_path.read_bytes() == log
-    launch.assert_not_called()
-
-
-@pytest.mark.parametrize("role", ["owner", "reviewer"])
-def test_assign_round_trip_legacy_blocker_never_decides_or_dispatches(board, monkeypatch, role):
-    config, status, path = board
-    monkeypatch.setenv("AI_STATUS_EXTRA_AGENTS", "Pi")
-    config["agents"]["pi"] = {"id": "pi", "display_name": "Pi", "provider": "pi", "account_pool": "owner"}
-    config["providers"]["pi"] = {}
-    task = status["tasks"][0]
-    status.setdefault("agents", [])
-    task.update(status="in_progress", owner="Pi", reviewer="Codex",
-                branch="task/AUTHORITY-001", artifacts=["preserved.py"])
-    log_path = activity_log_path(path)
-    with (mock.patch.object(ai_status, "current_actor_validated", return_value="Orchestrator"),
-          mock.patch.object(ai_status, "LOG_FILE", log_path)):
-        ai_status.command_assign(status, [task["id"], "Pi", "Codex", "Initial assignment"])
-    decision = native_blocker(status, path, "NATIVE_PARSER_ROOT_DEADLINE_EXPIRED", versioned=False, actor="Pi")
-    status["handoffs"].append({"task_id": task["id"], "from": "Pi", "to": "Orchestrator",
-                               "status": "pending", "message": "pending handover",
-                               "created_at": "2026-12-27T21:20:00Z"})
-    pairs = (("Claude", "Codex"), ("Pi", "Codex")) if role == "owner" else (("Pi", "Claude"), ("Pi", "Codex"))
-    with (mock.patch.object(ai_status, "current_actor_validated", return_value="Orchestrator"),
-          mock.patch.object(ai_status, "LOG_FILE", log_path)):
-        for new_owner, new_reviewer in pairs:
-            ai_status.command_assign(status, [task["id"], new_owner, new_reviewer])
-    save(path, status)
-    before, log = deepcopy(status), log_path.read_bytes()
-    with dispatch_boundary(config) as (events, audit, launch):
-        with pytest.raises(SystemExit, match="assignment|roles"):
-            orchestrator_note(status, path, "Decision after assign round-trip", **decision)
-        assert status == before
-        assert log_path.read_bytes() == log
-        orchestrator_note(status, path, "Approved, resume (ordinary note only)")
-        assert status["tasks"][0]["status"] == "blocked"
-        runtime = {"workers": {}, "queue": {"events": {}}}
-        for _ in range(3):
-            dispatch(config, state=runtime)
-    latest = json.loads(path.read_text())
-    assert events == []
-    assert latest["tasks"][0]["status"] == "blocked"
-    assert latest["tasks"][0]["waiting_for"] == "Orchestrator"
-    assert latest["blockers"] == before["blockers"]
-    assert latest["handoffs"] == before["handoffs"]
-    launch.assert_not_called()
-
-
-def test_equivalent_timestamp_duplicate_legacy_source_never_dispatches(board):
-    config, status, path = board
-    task = status["tasks"][0]
-    task.update(status="in_progress", branch="task/AUTHORITY-001", artifacts=["preserved.py"])
-    decision = native_blocker(status, path, "NATIVE_PARSER_ROOT_DEADLINE_EXPIRED", versioned=False)
-    status["handoffs"].append({"task_id": task["id"], "from": "Codex", "to": "Orchestrator",
-                               "status": "pending", "message": "pending handover",
-                               "created_at": "2026-12-27T21:20:00Z"})
-    log_path = activity_log_path(path)
-    rows = [json.loads(line) for line in log_path.read_text().splitlines()]
-    dup = deepcopy(rows[-1])
-    dup["ts"] = dup["ts"].replace("Z", "+00:00")
-    rows.append(dup)
-    log_path.write_text("".join(json.dumps(row) + "\n" for row in rows))
-    save(path, status)
-    before, log = deepcopy(status), log_path.read_bytes()
-    with dispatch_boundary(config) as (events, audit, launch):
-        with pytest.raises(SystemExit, match="original unversioned activity record"):
-            orchestrator_note(status, path, "Decision on ambiguous timestamp", **decision)
-        assert status == before
-        assert log_path.read_bytes() == log
-        orchestrator_note(status, path, "Approved, resume (ordinary note only)")
-        assert status["tasks"][0]["status"] == "blocked"
-        runtime = {"workers": {}, "queue": {"events": {}}}
-        for _ in range(3):
-            dispatch(config, state=runtime)
-    latest = json.loads(path.read_text())
-    assert events == []
-    assert latest["tasks"][0]["status"] == "blocked"
-    assert latest["blockers"] == before["blockers"]
-    assert latest["handoffs"] == before["handoffs"]
-    launch.assert_not_called()
-
-
 def test_versioned_legacy_prefixed_blocker_settles_and_dispatches_once(board):
     config, status, path = board
     task = status["tasks"][0]
@@ -1133,151 +991,6 @@ def test_versioned_legacy_prefixed_blocker_settles_and_dispatches_once(board):
     assert [event["task_id"] for event in events] == [task["id"]]
     for key, value in protected.items():
         assert latest.get(key) == value
-    launch.assert_not_called()
-
-
-@pytest.mark.parametrize("raw_message", ["  原因", "原因  ", "\nline1\n  line2\n", "a  b\tc"])
-def test_raw_legacy_blocker_whitespace_exact_dispatch_and_diff_rejected(board, raw_message):
-    config, status, path = board
-    task = status["tasks"][0]
-    task.update(status="in_progress", branch="task/AUTHORITY-001", artifacts=["preserved.py"],
-                review_reopen_history=[])
-    decision = native_blocker(status, path, raw_message, versioned=False)
-    log_path = activity_log_path(path)
-    rows = [json.loads(line) for line in log_path.read_text().splitlines()]
-    # Match exact historical unversioned activity record shape (no waiting_for / blocker_message).
-    rows[-1].pop("waiting_for", None)
-    rows[-1].pop("blocker_message", None)
-    assert rows[-1]["message"] == f"Blocked on Orchestrator: {raw_message}"
-    real_log_bytes = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows).encode("utf-8")
-    protected = {key: deepcopy(task.get(key)) for key in
-                 ("owner", "reviewer", "branch", "artifacts", "review_reopen_history")}
-
-    # Differential log rows (stripped, minus one leading/trailing space, or collapsed internal whitespace)
-    # with a pending handover must never write or dispatch.
-    diff_messages: list[str] = []
-    if raw_message.strip() != raw_message:
-        diff_messages.append(f"Blocked on Orchestrator: {raw_message.strip()}")
-    if raw_message.startswith("  "):
-        diff_messages.append(f"Blocked on Orchestrator: {raw_message[1:]}")
-    if raw_message.endswith("  "):
-        diff_messages.append(f"Blocked on Orchestrator: {raw_message[:-1]}")
-    if "\n" in raw_message:
-        diff_messages.append(f"Blocked on Orchestrator: {raw_message.replace(chr(10), chr(13) + chr(10))}")
-    if "  " in raw_message.strip():
-        diff_messages.append(f"Blocked on Orchestrator: {raw_message.replace('  ', ' ')}")
-    if "\t" in raw_message:
-        diff_messages.append(f"Blocked on Orchestrator: {raw_message.replace(chr(9), ' ')}")
-    assert diff_messages
-    for bad_msg in diff_messages:
-        diff_status = deepcopy(status)
-        diff_status["handoffs"].append({
-            "task_id": task["id"], "from": "Codex", "to": "Orchestrator",
-            "status": "pending", "message": "pending handover", "created_at": "2026-12-27T21:20:00Z",
-        })
-        save(path, diff_status)
-        diff_rows = deepcopy(rows)
-        diff_rows[-1]["message"] = bad_msg
-        diff_log_bytes = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in diff_rows).encode("utf-8")
-        log_path.write_bytes(diff_log_bytes)
-        before = deepcopy(diff_status)
-        runtime = {"workers": {}, "queue": {"events": {}}}
-        with dispatch_boundary(config) as (events, audit, launch):
-            with pytest.raises(SystemExit, match="original unversioned activity record"):
-                orchestrator_note(diff_status, path, "Decision on drifted whitespace", **decision)
-            assert diff_status == before
-            assert log_path.read_bytes() == diff_log_bytes
-            orchestrator_note(diff_status, path, "Approved, resume (ordinary note only)")
-            assert diff_status["tasks"][0]["status"] == "blocked"
-            for _ in range(3):
-                dispatch(config, state=runtime)
-        latest = json.loads(path.read_text())
-        assert events == []
-        assert latest["tasks"][0]["status"] == "blocked"
-        assert latest["blockers"] == before["blockers"]
-        assert latest["handoffs"] == before["handoffs"]
-        launch.assert_not_called()
-
-    # Exact raw activity record without other obligations settles cleanly and dispatches exactly once.
-    clean_status = deepcopy(status)
-    save(path, clean_status)
-    log_path.write_bytes(real_log_bytes)
-    runtime = {"workers": {}, "queue": {"events": {}}}
-    with dispatch_boundary(config) as (events, audit, launch):
-        orchestrator_note(clean_status, path, "Approved, resume (ordinary note only)")
-        assert clean_status["tasks"][0]["status"] == "blocked"
-        dispatch(config, state=runtime)
-        assert events == []
-        orchestrator_note(clean_status, path, "Exact raw engineering decision", **decision)
-        assert clean_status["blockers"][-1]["status"] == "resolved"
-        assert clean_status["tasks"][0]["status"] == "in_progress"
-        for _ in range(3):
-            dispatch(config, state=runtime)
-    latest = json.loads(path.read_text())["tasks"][0]
-    assert [event["task_id"] for event in events] == [task["id"]]
-    for key, value in protected.items():
-        assert latest.get(key) == value
-    launch.assert_not_called()
-
-
-def test_raw_legacy_blocker_ambiguous_twin_and_distinct_sibling_dispatch(board):
-    config, status, path = board
-    task = status["tasks"][0]
-    task.update(status="in_progress", branch="task/AUTHORITY-001", artifacts=["preserved.py"],
-                review_reopen_history=[])
-    decision = native_blocker(status, path, "  原因", versioned=False)
-    log_path = activity_log_path(path)
-    rows = [json.loads(line) for line in log_path.read_text().splitlines()]
-    rows[-1].pop("waiting_for", None)
-    rows[-1].pop("blocker_message", None)
-    real_log_bytes = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows).encode("utf-8")
-
-    # Ambiguous twins (same raw message with partial event field, or missing/non-string message) never dispatch.
-    for twin_patch in ({"event_version": 0}, {"message": None}, {"message": 123}, {"__drop__": "message"}):
-        twin_status = deepcopy(status)
-        twin = deepcopy(twin_status["blockers"][-1])
-        if twin_patch.get("__drop__") == "message":
-            twin.pop("message", None)
-        else:
-            twin.update(twin_patch)
-        twin_status["blockers"].append(twin)
-        save(path, twin_status)
-        log_path.write_bytes(real_log_bytes)
-        before = deepcopy(twin_status)
-        runtime = {"workers": {}, "queue": {"events": {}}}
-        with dispatch_boundary(config) as (events, audit, launch):
-            with pytest.raises(SystemExit, match="Cannot decide legacy blocker"):
-                orchestrator_note(twin_status, path, "Ambiguous raw twin", **decision)
-            assert twin_status == before
-            assert log_path.read_bytes() == real_log_bytes
-            for _ in range(3):
-                dispatch(config, state=runtime)
-        assert events == []
-        launch.assert_not_called()
-
-    # Distinct whitespace sibling " 原因" stays open when "  原因" settles; " 原因" cannot borrow "  原因"'s log.
-    sibling_status = deepcopy(status)
-    sibling = {**deepcopy(sibling_status["blockers"][-1]), "message": " 原因"}
-    sibling_ref = ai_status._legacy_native_blocker_ref(task["id"], sibling)
-    sibling_status["blockers"].append(sibling)
-    save(path, sibling_status)
-    log_path.write_bytes(real_log_bytes)
-    before = deepcopy(sibling_status)
-    runtime = {"workers": {}, "queue": {"events": {}}}
-    with dispatch_boundary(config) as (events, audit, launch):
-        with pytest.raises(SystemExit, match="original unversioned activity record"):
-            orchestrator_note(sibling_status, path, "Wrong sibling", legacy_event_id=sibling_ref[1])
-        assert sibling_status == before
-        assert log_path.read_bytes() == real_log_bytes
-        orchestrator_note(sibling_status, path, "Exact raw blocker only", **decision)
-        assert [b["status"] for b in sibling_status["blockers"]] == ["resolved", "open"]
-        assert sibling_status["tasks"][0]["status"] == "blocked"
-        for _ in range(3):
-            dispatch(config, state=runtime)
-    latest = json.loads(path.read_text())
-    assert events == []
-    assert [b["status"] for b in latest["blockers"]] == ["resolved", "open"]
-    assert latest["tasks"][0]["status"] == "blocked"
     launch.assert_not_called()
 
 
@@ -1559,168 +1272,6 @@ def test_supervisor_activity_same_log_still_refuses_corrupt_or_ambiguous_legacy_
     launch.assert_not_called()
 
 
-def test_legacy_blocker_invalid_or_non_independent_roles_refuse_atomically_and_never_dispatch(board, monkeypatch):
-    """Legacy native decisions must enforce formal owner/reviewer registration, quarantine, and independence."""
-    config, status, path = board
-    log_path = activity_log_path(path)
-    known_snapshot = deepcopy(ai_status.KNOWN_AGENTS)
-    quarantined_snapshot = set(ai_status.QUARANTINED_AGENTS)
-    config_template = deepcopy(config)
-
-    def setup_case(owner, reviewer, *, extra_agents=None, register_loaded=False, quarantine_name=None, pending_handoff=True):
-        ai_status.KNOWN_AGENTS.clear()
-        ai_status.KNOWN_AGENTS.update(deepcopy(known_snapshot))
-        ai_status.QUARANTINED_AGENTS.clear()
-        ai_status.QUARANTINED_AGENTS.update(quarantined_snapshot)
-        if extra_agents is None:
-            monkeypatch.delenv("AI_STATUS_EXTRA_AGENTS", raising=False)
-        else:
-            monkeypatch.setenv("AI_STATUS_EXTRA_AGENTS", extra_agents)
-        ai_status.clear_ai_status_caches()
-        case_config = deepcopy(config_template)
-        for name in (owner, reviewer):
-            if isinstance(name, str) and name.strip() and name.casefold() not in case_config["agents"]:
-                case_config["agents"][name.casefold()] = {
-                    "id": name.casefold(),
-                    "display_name": name,
-                    "provider": "codex" if name != "Antigravity2" else "antigravity2",
-                    "account_pool": "codex_bjoe" if name == "Codex" else "other_pool",
-                }
-        created_at = "2026-12-27T21:26:29Z"
-        message = "Legacy role authority wait"
-        blocker = {
-            "task_id": "AUTHORITY-001",
-            "owner": owner,
-            "waiting_for": "Orchestrator",
-            "status": "open",
-            "message": message,
-            "created_at": created_at,
-        }
-        task = {
-            "id": "AUTHORITY-001",
-            "status": "blocked",
-            "owner": owner,
-            "reviewer": reviewer,
-            "waiting_for": "Orchestrator",
-            "depends_on": [],
-            "next": message,
-            "branch": "task/AUTHORITY-001",
-            "artifacts": ["preserved.py"],
-            "review_reopen_history": [],
-        }
-        agents = []
-        if register_loaded:
-            for name in (owner, reviewer):
-                if isinstance(name, str) and name.strip():
-                    ai_status.ensure_agent(name)
-                    agents.append({"name": name, "status": "idle"})
-        if quarantine_name is not None:
-            ai_status.QUARANTINED_AGENTS.add(quarantine_name)
-        handoffs = ([{
-            "task_id": "AUTHORITY-001", "from": "Codex", "to": "Orchestrator",
-            "status": "pending", "message": "pending handover", "created_at": "2026-12-27T21:20:00Z",
-        }] if pending_handoff else [])
-        case_status = {
-            "tasks": [task],
-            "blockers": [blocker],
-            "handoffs": handoffs,
-            "agents": agents,
-            "_status_write_revision": "initial",
-        }
-        log_rows = [
-            {
-                "ts": "2026-12-27T21:00:00Z",
-                "agent": "Orchestrator",
-                "type": "assign",
-                "task_id": "AUTHORITY-001",
-                "message": f"Assigned AUTHORITY-001 to {owner} with reviewer {reviewer}",
-            },
-            {
-                "ts": created_at,
-                "agent": owner,
-                "type": "blocker",
-                "task_id": "AUTHORITY-001",
-                "message": f"Blocked on Orchestrator: {message}",
-            },
-        ]
-        log_path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in log_rows), encoding="utf-8")
-        save(path, case_status)
-        ref = ai_status._legacy_native_blocker_ref("AUTHORITY-001", blocker)
-        assert ref is not None
-        return case_config, case_status, {"legacy_event_id": ref[1]}
-
-    negative_cases = [
-        ("reviewer_unknown", "Codex", "GhostReviewer", {}),
-        ("reviewer_unknown_loaded", "Codex", "GhostReviewer", {"register_loaded": True}),
-        ("reviewer_prose", "Codex", "please review this", {}),
-        ("reviewer_prose_loaded", "Codex", "待人工審查", {"register_loaded": True}),
-        ("reviewer_quarantined_extra", "Codex", "QuarantinedWorker",
-         {"extra_agents": "QuarantinedWorker", "quarantine_name": "QuarantinedWorker"}),
-        ("reviewer_non_worker_human", "Codex", "Human/Ops", {}),
-        ("reviewer_non_worker_orch", "Codex", "Orchestrator", {}),
-        ("reviewer_dispatch_slot", "Codex", "claude_slot_1", {}),
-        ("same_actor", "Codex", "Codex", {}),
-        ("same_pool_claude", "Claude", "Claude2", {}),
-        ("same_pool_antigravity", "Antigravity", "Antigravity2", {}),
-        ("owner_unknown_loaded", "GhostOwner", "Codex", {"register_loaded": True}),
-        ("owner_prose_loaded", "please own this", "Codex", {"register_loaded": True}),
-        ("owner_quarantined_extra", "QuarantinedOwner", "Codex",
-         {"extra_agents": "QuarantinedOwner", "quarantine_name": "QuarantinedOwner"}),
-        ("owner_non_worker", "Human/Ops", "Codex", {}),
-        ("owner_dispatch_slot", "claude_slot_1", "Codex", {}),
-    ]
-
-    try:
-        for _label, owner, reviewer, opts in negative_cases:
-            case_config, case_status, decision = setup_case(owner, reviewer, **opts)
-            before, log = deepcopy(case_status), log_path.read_bytes()
-            runtime = {"workers": {}, "queue": {"events": {}}}
-            queue_path = Path(case_config["paths"]["event_queue"])
-            queue_path.write_text("")
-            with dispatch_boundary(case_config) as (events, audit, launch):
-                with pytest.raises(SystemExit, match="Cannot decide legacy blocker"):
-                    orchestrator_note(case_status, path, "Refused role decision", **decision)
-                assert case_status == before
-                assert log_path.read_bytes() == log
-                dispatch(case_config, state=runtime)
-                dispatch(case_config, state=runtime)
-            latest = json.loads(path.read_text())
-            assert events == []
-            assert queue_path.read_text() == ""
-            assert latest["tasks"] == before["tasks"]
-            assert latest["blockers"] == before["blockers"]
-            assert latest["handoffs"] == before["handoffs"]
-            launch.assert_not_called()
-
-        # Positive contrast: valid registered independent roles settle and dispatch exactly once.
-        for owner, reviewer in (("Codex", "Claude"), ("Antigravity2", "Codex")):
-            case_config, case_status, decision = setup_case(owner, reviewer, pending_handoff=False)
-            if owner == "Antigravity2":
-                case_config["providers"]["antigravity2"] = {}
-                case_config["agents"]["antigravity2"]["account_pool"] = "antigravity_main"
-            Path(case_config["paths"]["event_queue"]).write_text("")
-            protected = {key: deepcopy(case_status["tasks"][0].get(key)) for key in
-                         ("owner", "reviewer", "branch", "artifacts", "review_reopen_history")}
-            runtime = {"workers": {}, "queue": {"events": {}}}
-            with dispatch_boundary(case_config) as (events, audit, launch):
-                orchestrator_note(case_status, path, "Valid role decision", **decision)
-                assert case_status["blockers"][-1]["status"] == "resolved"
-                assert case_status["tasks"][0]["status"] == "in_progress"
-                dispatch(case_config, agent_id=owner.casefold(), state=runtime)
-                dispatch(case_config, agent_id=owner.casefold(), state=runtime)
-            latest = json.loads(path.read_text())["tasks"][0]
-            assert [event["task_id"] for event in events] == ["AUTHORITY-001"]
-            for key, value in protected.items():
-                assert latest.get(key) == value
-            launch.assert_not_called()
-    finally:
-        ai_status.KNOWN_AGENTS.clear()
-        ai_status.KNOWN_AGENTS.update(known_snapshot)
-        ai_status.QUARANTINED_AGENTS.clear()
-        ai_status.QUARANTINED_AGENTS.update(quarantined_snapshot)
-        ai_status.clear_ai_status_caches()
-
-
 @contextmanager
 def clock(at):
     """One second for both writers: the native commands and the Supervisor."""
@@ -1940,6 +1491,86 @@ def one_change(path):
     assert sent["created_at"] == event["at"]
     assert row["message"] == sent["message"] == task["assignment_note"]
     return event
+
+
+def refused_source(config, status, path, case):
+    """Leave one recorded wait whose original record no longer proves it; returns the refusal."""
+    log_path = activity_log_path(path)
+    task, blocker = status["tasks"][0], status["blockers"][-1]
+
+    def command(actor, function, *args):
+        with (mock.patch.object(ai_status, "current_actor_validated", return_value=actor),
+              mock.patch.object(ai_status, "LOG_FILE", log_path)):
+            function(status, [task["id"], *args])
+
+    def last_record_again(**changes):
+        row = json.loads(log_path.read_text(encoding="utf-8").splitlines()[-1])
+        return {**row, **changes}
+
+    if case in {"twin with empty kind", "twin with a partial event", "twin retargeted twice"}:
+        status["blockers"].append(deepcopy(blocker))
+        if case == "twin with empty kind":
+            status["blockers"][-1]["kind"] = ""
+        elif case == "twin with a partial event":
+            status["blockers"][-1]["event_version"] = 0
+        else:
+            command("Orchestrator", ai_status.command_retarget_blocker, "Codex", "hop", "--index=1")
+            command("Codex", ai_status.command_retarget_blocker, "Claude", "hop", "--index=1")
+        return "another blocker row could come from the same original activity record"
+    if case == "retargeted and back":
+        command("Orchestrator", ai_status.command_retarget_blocker, "Codex", "answer first")
+        command("Codex", ai_status.command_retarget_blocker, "Orchestrator", "decide")
+        return "blocker was retargeted"
+    if case == "same instant recorded twice":
+        common.append_jsonl(log_path, last_record_again(ts="2026-12-28T05:26:29+08:00"))
+        return "original unversioned activity record"
+    if case == "record differs by one space":
+        rows = log_path.read_text(encoding="utf-8").splitlines()
+        rows[-1] = json.dumps(last_record_again(message="Blocked on Orchestrator:  Engineering wait"))
+        log_path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+        return "original unversioned activity record"
+    if case == "reviewer is the owner":
+        task["reviewer"] = "Codex"
+        return "reviewer cannot equal task owner"
+    if case == "reviewer is not registered":
+        task["reviewer"] = "GhostReviewer"
+        return "not a registered worker|is invalid"
+    away = ("Antigravity", "Claude") if case == "owner assigned away and back" else ("Codex", "Antigravity")
+    command("Orchestrator", ai_status.command_assign, *away)
+    command("Orchestrator", ai_status.command_assign, "Codex", "Claude")
+    return "assignment|roles"
+
+
+@pytest.mark.parametrize("case", [
+    "twin with empty kind", "twin with a partial event", "twin retargeted twice", "retargeted and back",
+    "same instant recorded twice", "record differs by one space", "reviewer is the owner",
+    "reviewer is not registered", "owner assigned away and back", "reviewer assigned away and back",
+])
+def test_refused_legacy_source_never_dispatches(board, case):
+    """One case per kind of refusal; `scripts/test_ai_status.py` holds every variant of each."""
+    config, status, path = board
+    seed_assigned_card(config, status, path)
+    with clock("2026-12-27T21:26:29Z"):
+        decision = native_blocker(status, path, "Engineering wait", versioned=False)
+    status["handoffs"].append({"task_id": "AUTHORITY-001", "from": "Codex", "to": "Orchestrator", "status": "pending",
+                               "message": "pending handover", "created_at": "2026-12-27T21:20:00Z"})
+    match = refused_source(config, status, path, case)
+    save(path, status)
+    assert_refused_without_change(status, path, decision, match)
+    assert_never_dispatches(config, path)
+    blockers, handoffs = deepcopy(status["blockers"]), deepcopy(status["handoffs"])
+    orchestrator_note(status, path, "Approved, resume (ordinary note only)")
+    assert (status["tasks"][0]["status"], status["blockers"], status["handoffs"]) == ("blocked", blockers, handoffs)
+    assert_never_dispatches(config, path)
+
+
+@pytest.mark.parametrize("message", ["  原因", "原因  ", "\nline1\n  line2\n", "a  b\tc"])
+def test_wait_is_decided_by_its_exact_text_and_dispatched_once(board, message):
+    config, status, path = board
+    seed_assigned_card(config, status, path)
+    with clock("2026-12-27T21:26:29Z"):
+        decision = native_blocker(status, path, message, versioned=False)
+    assert_settles_and_dispatches_once(config, path, decision)
 
 
 @pytest.mark.parametrize("decoy", ["earlier_repair", "ordinary_note"])
@@ -2290,93 +1921,6 @@ def test_invalid_wait_repair_does_not_hide_a_shared_source(board):
     launch.assert_not_called()
 
 
-def test_multihop_retarget_ambiguous_legacy_blocker_never_dispatches(board):
-    config, status, path = board
-    task = status["tasks"][0]
-    task.update(status="in_progress", branch="task/AUTHORITY-001", artifacts=["preserved.py"],
-                review_reopen_history=[])
-    decision = native_blocker(status, path, "NATIVE_PARSER_ROOT_DEADLINE_EXPIRED", versioned=False)
-    status["blockers"].append(deepcopy(status["blockers"][0]))
-    status["handoffs"].append({
-        "task_id": task["id"], "from": "Codex", "to": "Human/Ops",
-        "status": "pending", "message": "pending approval", "created_at": "2026-12-27T21:20:00Z",
-    })
-    log_path = activity_log_path(path)
-    for actor, target in (("Orchestrator", "Codex"), ("Codex", "Claude")):
-        with (mock.patch.object(ai_status, "current_actor_validated", return_value=actor),
-              mock.patch.object(ai_status, "LOG_FILE", log_path)):
-            ai_status.command_retarget_blocker(status, [task["id"], target, "retarget hop", "--index=1"])
-    sibling = status["blockers"][1]
-    assert task["waiting_for"] == "Orchestrator"
-    assert sibling["waiting_for"] == "Claude"
-    assert sibling["original_waiting_for"] == "Codex"
-    save(path, status)
-    before, log = deepcopy(status), log_path.read_bytes()
-    runtime = {"workers": {}, "queue": {"events": {}}}
-    with dispatch_boundary(config) as (events, audit, launch):
-        with pytest.raises(SystemExit, match="another blocker row could come from the same original activity record"):
-            orchestrator_note(status, path, "Ambiguous after multi-hop retarget", **decision)
-        assert status == before
-        assert log_path.read_bytes() == log
-        orchestrator_note(status, path, "Approved, resume (ordinary note only)")
-        assert status["tasks"][0]["status"] == "blocked"
-        for _ in range(3):
-            dispatch(config, state=runtime)
-    latest = json.loads(path.read_text())
-    assert events == []
-    assert latest["tasks"][0]["status"] == "blocked"
-    assert latest["tasks"][0]["waiting_for"] == "Orchestrator"
-    assert latest["blockers"] == before["blockers"]
-    assert latest["handoffs"] == before["handoffs"]
-    launch.assert_not_called()
-
-
-@pytest.mark.parametrize("diff_kind", ["created_at", "message", "owner", "task_id"])
-def test_multihop_retarget_independent_sibling_allows_candidate_decision(board, diff_kind):
-    config, status, path = board
-    task = status["tasks"][0]
-    task.update(status="in_progress", branch="task/AUTHORITY-001", artifacts=["preserved.py"],
-                review_reopen_history=[])
-    decision = native_blocker(status, path, "NATIVE_PARSER_ROOT_DEADLINE_EXPIRED", versioned=False)
-    sibling = deepcopy(status["blockers"][0])
-    if diff_kind == "created_at":
-        sibling["created_at"] = "2026-12-27T21:26:30Z"
-    elif diff_kind == "message":
-        sibling["message"] = sibling["original_message"] = "Separate independent blocker"
-    elif diff_kind == "owner":
-        sibling["owner"] = "Claude"
-    elif diff_kind == "task_id":
-        sibling["task_id"] = "OTHER-001"
-    sibling.update({
-        "waiting_for": "Claude",
-        "original_waiting_for": "Codex",
-        "retargeted_by": "Codex",
-        "retargeted_at": "2026-12-27T21:28:00Z",
-        "retarget_reason": "hop 2",
-    })
-    status["blockers"].append(sibling)
-    save(path, status)
-    protected = {key: deepcopy(task.get(key)) for key in
-                 ("owner", "reviewer", "branch", "artifacts", "review_reopen_history")}
-    runtime = {"workers": {}, "queue": {"events": {}}}
-    with dispatch_boundary(config) as (events, audit, launch):
-        orchestrator_note(status, path, "Exact candidate decision", **decision)
-        assert [b["status"] for b in status["blockers"]] == ["resolved", "open"]
-        expected_status = "in_progress" if diff_kind == "task_id" else "blocked"
-        assert status["tasks"][0]["status"] == expected_status
-        for _ in range(3):
-            dispatch(config, state=runtime)
-    latest = json.loads(path.read_text())
-    if diff_kind == "task_id":
-        assert [event["task_id"] for event in events] == [task["id"]]
-    else:
-        assert events == []
-    assert [b["status"] for b in latest["blockers"]] == ["resolved", "open"]
-    for key, value in protected.items():
-        assert latest["tasks"][0].get(key) == value
-    launch.assert_not_called()
-
-
 def test_worker_note_on_recoverable_blocker_hands_over_once_and_dispatches_after_decision(board):
     config, status, path = board
     status["tasks"][0]["depends_on"] = ["UPSTREAM-001"]
@@ -2714,8 +2258,8 @@ ROTATORS = ["supervisor", "cli_0", "cli_2"]
 def rotate_activity_log(config, path, rotator, *, limit=1):
     """Run one of the two entry points that rotate the shared activity log."""
     log_path = activity_log_path(path)
-    config["paths"]["activity_log_rotate_bytes"] = limit
     with (
+        mock.patch.dict(config["paths"], activity_log_rotate_bytes=limit),
         mock.patch.object(common, "ROOT", path.parent),
         mock.patch.object(ai_status, "LOG_FILE", log_path),
         mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", limit),
@@ -2736,6 +2280,13 @@ def activity_evidence(path):
         live = ai_status.load_logs(strict=True)
     archived = [row for item in sorted(path.parent.rglob("*.gz")) for row in rows(gzip.decompress(item.read_bytes()))]
     return live, archived, [row for item in sorted(path.parent.rglob("*.raw")) for row in rows(item.read_bytes())]
+
+
+def rotate_past_late_records(config, path):
+    """Two rotations of a log in use: the first still keeps late records readable, the second archives them."""
+    for rotator in ("supervisor", "cli_0"):
+        common.append_jsonl(activity_log_path(path), {"type": "note", "message": "later"})
+        rotate_activity_log(config, path, rotator)
 
 
 @pytest.mark.parametrize("rotator", ROTATORS)
@@ -2769,7 +2320,12 @@ def test_mixed_version_mcp_legacy_append_survives_rotation(board, rotator):
     rotate_activity_log(config, path, rotator, limit=10**9)
     live, archived, raw = activity_evidence(path)
     assert [row["message"] for row in live].count("Auto-approved Read") == 1
-    assert [row["message"] for row in archived] == [*(row["message"] for row in initial), "Auto-approved Read"]
+    assert (archived, len(raw)) == ([], 5)
+    rotate_past_late_records(config, path)
+    _live, archived, raw = activity_evidence(path)
+    messages = [row["message"] for row in archived]
+    assert messages.count("Auto-approved Read") == 1
+    assert {row["message"] for row in initial} <= set(messages)
     assert raw == []
 
 
@@ -2821,9 +2377,11 @@ def test_wait_logged_late_or_during_a_failed_archive_is_decided_and_dispatched_o
 
     rotate_activity_log(config, path, rotator, limit=10**9)
     live, archived, raw = activity_evidence(path)
-    assert raw == []
-    assert archived == [json.loads(line) for line in (*earlier, wait)]
+    assert (archived, raw) == ([], [json.loads(line) for line in (*earlier, wait)])
     assert live.count(json.loads(wait)) == 1
+    rotate_past_late_records(config, path)
+    _live, archived, raw = activity_evidence(path)
+    assert (archived.count(json.loads(wait)), raw) == (1, [])
 
 
 @pytest.mark.parametrize("writer_open", [True, False])
@@ -2846,6 +2404,129 @@ def test_role_change_logged_late_to_a_rotated_log_keeps_the_wait(board, rotator,
         if not writer_open:
             opened_before.close()
             rotate_activity_log(config, path, rotator, limit=10**9)
-            assert not list(path.parent.rglob("*.raw"))
         assert_refused_without_change(status, path, decision, "Cannot decide legacy blocker")
         assert_never_dispatches(config, path)
+
+
+@pytest.mark.parametrize("duplicated", [False, True])
+@pytest.mark.parametrize("rotator", ROTATORS)
+def test_wait_logged_after_an_older_supervisor_cut_into_a_rotation_is_decided_once(board, rotator, duplicated):
+    """The wait reaches the log that an older Supervisor started inside this rotation; a second record of it does not pass."""
+    config, status, path = board
+    log_path = activity_log_path(path)
+    seed_assigned_card(config, status, path)
+    with clock("2026-12-27T21:26:29Z"):
+        decision = native_blocker(status, path, "Engineering wait", versioned=False)
+    *earlier, wait = log_path.read_bytes().splitlines(keepends=True)
+    log_path.write_bytes(b"".join(earlier))
+    exchange = common._exchange_names
+
+    def cut_in(*names):
+        os.replace(log_path, path.parent / "old.rotating")
+        (path.parent / "old.gz").write_bytes(gzip.compress((path.parent / "old.rotating").read_bytes()))
+        (path.parent / "old.rotating").unlink()
+        with log_path.open("ab") as older_release:
+            older_release.write(wait)
+        exchange(*names)
+
+    with log_path.open("ab") as opened_before, mock.patch.object(common, "_exchange_names", cut_in):
+        rotate_activity_log(config, path, rotator)
+        if duplicated:
+            opened_before.write(wait)
+    assert activity_evidence(path)[0].count(json.loads(wait)) == 1 + duplicated
+    if duplicated:
+        assert_refused_without_change(status, path, decision, "exactly one original")
+        assert_never_dispatches(config, path)
+    else:
+        assert_settles_and_dispatches_once(config, path, decision)
+
+
+class RecordingAdapter:
+    """The provider process boundary: everything up to it is real."""
+
+    def __init__(self):
+        self.requests = []
+
+    def deliver(self, request):
+        self.requests.append(request)
+        return DeliveryResult(
+            ok=True, adapter="codex", mode="codex", target=request.agent_id, auto_delivered=True,
+            manual_confirmation_required=False, run_id=f"run-{len(self.requests)}", pid=os.getppid(),
+        )
+
+
+@pytest.mark.parametrize("pool_state", ["paused", "exhausted"])
+def test_display_name_owner_is_queued_and_consumed_once_by_its_own_agent(board, monkeypatch, pool_state):
+    """Agent `writer` shown as `AlphaWriter`: queue, pool, provider and the limited worker all use `writer`."""
+    config, status, path = board
+    config["agents"]["writer"] = {
+        "id": "writer", "display_name": "AlphaWriter", "provider": "codex", "account_pool": "owner", "adapter": "codex",
+    }
+    config["paths"]["state_file"] = str(path.parent / "state.json")
+    config["account_pools"] = {"owner": {"state": pool_state, "max_concurrent": 1}}
+    cfg_path = path.with_name("config.json")
+    cfg_path.write_text(json.dumps(config), encoding="utf-8")
+    monkeypatch.setenv("ORCH_CONFIG_PATH", str(cfg_path))
+    monkeypatch.setenv("PANTHEON_CONFIG_PATH", str(cfg_path))
+    ai_status.clear_ai_status_caches()
+    status["tasks"][0].update(owner="AlphaWriter", waiting_for=None)
+    with clock("2026-12-27T21:26:29Z"):
+        decision = native_blocker(status, path, "Display name wait", versioned=False, actor="AlphaWriter")
+    runtime = {"workers": {}, "queue": {"events": {}}}
+    adapter = RecordingAdapter()
+
+    def tick():
+        dispatch(config, agent_id="writer", state=runtime)
+        supervisor.process_queue(config, runtime, {}, agent_ids_override=["writer"])
+
+    with (
+        dispatch_boundary(config, real_availability=True) as (events, _audit, launch),
+        mock.patch.object(supervisor, "prepare_worker_workspace", return_value=(True, None)),
+        mock.patch.object(supervisor, "launch_protection_refusal", return_value=None),
+        mock.patch.object(supervisor, "build_adapter", return_value=adapter),
+    ):
+        launch.side_effect = START_WORKER
+        orchestrator_note(status, path, "Exact decision", **decision)
+        for _ in range(3):
+            tick()
+        assert (events, adapter.requests) == ([], []), "an unavailable pool takes nothing over"
+        config["account_pools"]["owner"]["state"] = "healthy"
+        dispatch(config, agent_id="writer", state=runtime)
+        (queued,) = supervisor.load_event_queue(config)
+        assert (queued["target_agent"], queued["target_display_name"], queued["provider"]) == (
+            "writer", "AlphaWriter", "codex")
+        assert supervisor.queued_quota_group_counts(config, runtime) == {"owner": 1}
+        supervisor.process_queue(config, runtime, {}, agent_ids_override=["codex"])
+        assert adapter.requests == [], "another worker leaves it alone"
+        for _ in range(3):
+            tick()
+    (request,) = adapter.requests
+    assert (request.agent_id, request.provider, request.task_id) == ("writer", "codex", "AUTHORITY-001")
+    assert "AI_NAME=AlphaWriter" in request.message
+    (worker,) = runtime["workers"].values()
+    assert (worker["agent_id"], worker["account_pool"], worker["status"]) == ("writer", "owner", "running")
+    assert len(events) == 1
+
+
+def test_ambiguous_display_name_is_never_queued(board):
+    config, status, path = board
+    for agent_id in ("writer", "author"):
+        config["agents"][agent_id] = {"id": agent_id, "display_name": "AlphaWriter", "provider": "codex", "account_pool": agent_id}
+    status["tasks"][0].update(owner="AlphaWriter", status="in_progress")
+    save(path, status)
+    event = {"key": "k", "task_id": "AUTHORITY-001", "target_agent": "AlphaWriter", "reason": "owned_in_progress_dispatch"}
+    assert supervisor.queue_delivery_event(config, event) is False
+    assert supervisor.load_event_queue(config) == []
+    for agent_id in ("writer", "author"):
+        with dispatch_boundary(config) as (events, _audit, _launch):
+            dispatch(config, agent_id=agent_id)
+        assert events == []
+    # The same names on a notification that is already queued no longer authorize its launch.
+    notification = {
+        "task_id": "AUTHORITY-001", "reason": "github_retry", "target_agent": "writer",
+        "target_display_name": "AlphaWriter", "provider": "codex",
+    }
+    tasks = {"AUTHORITY-001": status["tasks"][0]}
+    assert "more than one configured agent" in supervisor.owner_notification_block_reason(config, notification, tasks)
+    del config["agents"]["author"]
+    assert supervisor.owner_notification_block_reason(config, notification, tasks) is None

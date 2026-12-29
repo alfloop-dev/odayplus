@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -14264,12 +14265,6 @@ class _PausingLog:
             self._pause()
         return data
 
-    def truncate(self, *args: Any) -> int:
-        size = self._handle.truncate(*args)
-        if self._step == "truncated":
-            self._pause()
-        return size
-
 
 class ActivityLogConcurrentWriterTests(unittest.TestCase):
     """The CLI and the Supervisor are separate processes on one log; stop one mid-step and run the other."""
@@ -14319,7 +14314,7 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
                 os._exit(3)
 
         def run() -> None:
-            real_open, real_replace, log_path = Path.open, os.replace, self.log_path
+            real_open, real_exchange, log_path = Path.open, self.common._exchange_names, self.log_path
 
             def opened(path: Path, *args: Any, **kwargs: Any) -> Any:
                 handle = real_open(path, *args, **kwargs)
@@ -14327,13 +14322,14 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
                     return handle
                 return _PausingLog(handle, step, pause)
 
-            def replaced(src: Any, dst: Any) -> Any:
-                result = real_replace(src, dst)
-                if step == "replaced" and Path(dst) == log_path:
+            def exchanged(*names: Any) -> None:
+                if step == "exchanging":
                     pause()
-                return result
+                real_exchange(*names)
+                if step == "exchanged":
+                    pause()
 
-            with mock.patch.object(Path, "open", opened), mock.patch.object(os, "replace", replaced):
+            with mock.patch.object(Path, "open", opened), mock.patch.object(self.common, "_exchange_names", exchanged):
                 action()
 
         process = self.processes.Process(target=run)
@@ -14379,7 +14375,7 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
         live = [entry["message"] for entry in ai_status.load_logs(strict=True)]
         stored = {entry["message"] for entry in self.archived()} | set(live)
         self.assertEqual(stored, {entry["message"] for entry in self.OLD} | set(messages))
-        self.assertEqual(len(live), len(set(live)))
+        self.assertEqual(len(live), len(set(live)) + max(0, live.count("same") - 1))
         old = [entry["message"] for entry in self.OLD]
         kept = [message for message in live if message in old]
         self.assertEqual(kept, old[len(old) - len(kept):])
@@ -14395,12 +14391,12 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
                     self.interleave(append, "nonempty_seen", lambda rotator=rotator: self.rotate(rotator))
                     self.assert_everything_kept("added")
 
-    def test_append_waits_for_a_rotation_that_has_truncated_the_log(self) -> None:
+    def test_append_waits_for_a_rotation_to_put_the_new_log_in_place(self) -> None:
         for rotator, kept in (("0", 0), ("2", 2), ("supervisor", 0)):
             with self.subTest(rotator=rotator):
                 self.seed()
                 self.interleave(
-                    lambda rotator=rotator: self.rotate(rotator), "replaced",
+                    lambda rotator=rotator: self.rotate(rotator), "exchanging",
                     lambda: self.supervisor_append("first"), lambda: self.supervisor_append("second"),
                 )
                 self.assert_everything_kept("first", "second")
@@ -14412,7 +14408,7 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
         def read() -> None:
             assert ai_status.load_logs(strict=True) == self.OLD[-2:]
 
-        self.interleave(lambda: self.rotate("2"), "replaced", read)
+        self.interleave(lambda: self.rotate("2"), "exchanged", read)
 
     def seed_misrepaired_wait(self) -> Any:
         """The log and board of a wait the Supervisor can restore; returns its recovery read."""
@@ -14445,11 +14441,11 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
         return recover, lambda: json.loads(result.read_text(encoding="utf-8"))
 
     def test_supervisor_wait_recovery_waits_for_a_rotation_to_finish(self) -> None:
-        """It never decides while a rotation holds the replacement log locked."""
+        """It never decides while a rotation is still under way."""
         for rotator, expected in (("2", "Orchestrator"), ("1", None), ("0", None), ("supervisor", None)):
             with self.subTest(rotator=rotator):
                 recover, result = self.seed_misrepaired_wait()
-                self.interleave(lambda rotator=rotator: self.rotate(rotator), "replaced", recover)
+                self.interleave(lambda rotator=rotator: self.rotate(rotator), "exchanged", recover)
                 self.assertEqual(result(), expected)
 
     def test_rotation_waits_for_the_supervisor_wait_recovery_to_read(self) -> None:
@@ -14481,6 +14477,22 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
     def live(self) -> list[str]:
         return [entry["message"] for entry in ai_status.load_logs(strict=True)]
 
+    def rotations(self, *rotators: str) -> list[str]:
+        """Rotate once per entry point, each time with a new record in the log."""
+        added = []
+        for rotator in rotators:
+            added.append(f"later {uuid.uuid4().hex}")
+            self.supervisor_append(added[-1])
+            self.rotate(rotator)
+        return added
+
+    def assert_archived_once(self, *messages: str) -> None:
+        """Nothing is pending any more and each of these has exactly one stored copy per record written."""
+        self.assertEqual((self.raw_logs(), list(self.root.rglob("*.swap")), list(self.root.rglob(".new.*"))), ([], [], []))
+        stored = [entry["message"] for entry in self.archived()]
+        for message in set(messages):
+            self.assertEqual(stored.count(message), messages.count(message), message)
+
     def test_unlocked_append_after_the_archiver_reached_eof_is_kept(self) -> None:
         """The old writer opened the log first and writes only after the whole rotation is over."""
         for rotator, other in self.ROTATORS:
@@ -14493,25 +14505,98 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
                 self.assertEqual([path.stat().st_ino for path in self.raw_logs()], [inode])
                 self.assertEqual(list(self.root.rglob("*.gz")), [])
 
+                new_log = self.log_path.read_bytes()
                 self.late(writer, "after eof")
-                self.assertEqual(self.live(), [*kept, "after eof"], "unseen while it waits for a rotator")
-                for retry in (rotator, other, rotator):  # Moved once, however often either retries.
-                    self.settle(retry)
+                for retry in (rotator, other, rotator):
                     self.assertEqual(self.live(), [*kept, "after eof"])
+                    self.settle(retry)
                 writer.write('{"type": "approval_auto_allow", ')
                 writer.flush()
                 self.settle(other)
-                self.assertNotIn(b'{"type": "approval_auto_allow", ', self.log_path.read_bytes().splitlines())
+                with self.assertRaisesRegex(ValueError, "malformed JSON"):
+                    ai_status.load_logs(strict=True)
                 writer.write('"message": "second half"}\n')
-                writer.flush()
-                self.assertEqual(len(self.raw_logs()), 1)
                 writer.close()
-
                 self.settle(other)
                 self.assertEqual(self.live(), [*kept, "after eof", "second half"])
-                self.assertEqual(self.raw_logs(), [])
-                self.assertEqual(len(list(self.root.rglob("*.gz"))), 1)
-                self.assert_everything_kept("after eof", "second half")
+                self.assertEqual(self.log_path.read_bytes(), new_log, "a late record is never copied")
+                self.assertEqual([path.stat().st_ino for path in self.raw_logs()], [inode])
+
+                added = self.rotations(other)
+                self.assertEqual(self.live()[-2:], ["after eof", "second half"], "a later rotation keeps them readable once")
+                added += self.rotations(rotator)
+                self.assertNotIn("after eof", self.live())
+                self.assert_archived_once("after eof", "second half")
+                self.assert_everything_kept("after eof", "second half", *added)
+
+    def old_supervisor_rotates(self) -> None:
+        """Rotation as the release without a log lock does it."""
+        moved = self.log_path.with_suffix(".jsonl.rotating")
+        os.replace(self.log_path, moved)
+        archive = self.root / ".orchestrator" / "logs" / "activity-log-archive" / "old.jsonl.gz"
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        archive.write_bytes(gzip.compress(moved.read_bytes()))
+        moved.unlink()
+
+    def old_supervisor_appends(self, message: str) -> None:
+        with self.log_path.open("a", encoding="utf-8") as writer:
+            self.late(writer, message)
+
+    def test_older_supervisor_rotating_inside_a_rotation_loses_neither_file(self) -> None:
+        """It moves the log away and starts a new one between any two steps of either entry point."""
+        steps = {"before the link": (os, "link"), "before the exchange": (self.common, "_exchange_names")}
+        for rotator, other in self.ROTATORS:
+            for step, (owner, name) in steps.items():
+                for appends in (True, False):  # Its record can also still be on the way.
+                    with self.subTest(rotator=rotator, step=step, appends=appends):
+                        self.seed()
+                        first, real = self.log_path.open("a", encoding="utf-8"), getattr(owner, name)
+                        inodes = [os.fstat(first.fileno()).st_ino]
+
+                        def cut_in(
+                            *args: Any, _real: Any = real, _appends: bool = appends, _inodes: list[int] = inodes, **kwargs: Any,
+                        ) -> Any:
+                            self.old_supervisor_rotates()
+                            if _appends:
+                                self.old_supervisor_appends("new log")
+                                _inodes.append(self.log_path.stat().st_ino)
+                            return _real(*args, **kwargs)
+
+                        with mock.patch.object(owner, name, cut_in):
+                            self.rotate(rotator)
+                        if not appends:
+                            self.old_supervisor_appends("new log")
+                        self.assertEqual(self.live().count("new log"), 1)
+                        named = {path.stat().st_ino for path in self.root.rglob("*") if path.is_file()}
+                        self.assertIn(inodes[-1] if appends else self.log_path.stat().st_ino, named)
+                        messages = ["new log"]
+                        if step == "before the exchange":
+                            # The first file kept a name too, so what still arrives there counts.
+                            self.assertIn(inodes[0], named)
+                            self.late(first, "first log")
+                            self.assertEqual(self.live().count("first log"), 1)
+                            messages.append("first log")
+                        first.close()
+                        self.settle(other)
+                        self.assertEqual([m for m in self.live() if m in messages].count("new log"), 1)
+                        added = self.rotations("0", "supervisor")
+                        self.assert_archived_once(*messages)
+                        self.assert_everything_kept(*messages, *added)
+
+    def test_independent_records_with_the_same_text_stay_two(self) -> None:
+        """Same bytes do not make one record: the later one never stands in for the late one."""
+        for rotator, other in self.ROTATORS:
+            with self.subTest(rotator=rotator), self.log_path.open("a", encoding="utf-8") as writer:
+                self.seed()
+                self.rotate(rotator)
+                self.late(writer, "same")
+                writer.close()
+                self.old_supervisor_appends("same")
+                for retry in (other, rotator):
+                    self.finish(self.start(lambda retry=retry: self.settle(retry))[0])
+                    self.assertEqual(self.live().count("same"), 2)
+                self.rotations("supervisor", "0")
+                self.assert_archived_once("same", "same")
 
     def settle(self, rotator: str) -> None:
         """Let one entry point retry, below its size limit, without rotating again."""
@@ -14536,8 +14621,10 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
         with self.raw_logs()[0].open("a", encoding="utf-8") as writer:
             self.late(writer, "opened late")
         self.settle("supervisor")
-        self.assertEqual((self.raw_logs(), self.live()), ([], ["opened late"]))
-        self.assert_everything_kept("opened late")
+        self.assertEqual((len(self.raw_logs()), self.live()), (1, ["opened late"]))
+        added = self.rotations("0", "supervisor")
+        self.assert_archived_once("opened late")
+        self.assert_everything_kept("opened late", *added)
 
     def test_half_visible_unlocked_write_is_not_cut_in_two(self) -> None:
         for keep in ("0", "2"):
@@ -14609,14 +14696,16 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
                     self.assert_everything_kept("while failing")
 
     def test_failure_before_the_swap_still_records_the_new_entry(self) -> None:
-        self.seed()
-        with mock.patch.object(os, "link", side_effect=OSError("no second name")):
-            self.common.write_activity_log(self.config(1), {"type": "note", "message": "supervisor"})
-            ai_status.append_log({"type": "note", "message": "cli"})
-        self.assertEqual(self.live(), [entry["message"] for entry in self.OLD] + ["supervisor", "cli"])
-        self.assertEqual(list(self.root.rglob(".new.*")), [])
+        for owner, name in ((os, "link"), (tempfile, "mkstemp"), (self.common, "_exchange_names")):
+            with self.subTest(name=name), mock.patch.object(owner, name, side_effect=OSError("not here")):
+                self.seed()
+                self.common.write_activity_log(self.config(1), {"type": "note", "message": "supervisor"})
+                ai_status.append_log({"type": "note", "message": "cli"})
+                self.assertEqual(self.live(), [entry["message"] for entry in self.OLD] + ["supervisor", "cli"])
+                self.assertEqual([path for path in self.root.rglob("*") if path.is_file()], [self.log_path])
 
     def test_process_killed_at_any_step_loses_and_repeats_nothing(self) -> None:
+        """Each kill is followed by an independent record with the text of the late one."""
         def die(owner: Any, name: str, when: Any, *, after: bool) -> Any:
             real = getattr(owner, name)
 
@@ -14631,36 +14720,46 @@ class ActivityLogConcurrentWriterTests(unittest.TestCase):
 
             return mock.patch.object(owner, name, call)
 
-        to_log = lambda _src, dst: dst == str(self.log_path)  # noqa: E731
+        any_call = lambda *_: True  # noqa: E731
+        to_swap = lambda _src, dst: dst.endswith(".swap")  # noqa: E731
         to_archive = lambda _src, dst: dst.endswith(".gz")  # noqa: E731
-        intent = lambda _src, dst: "@" in dst  # noqa: E731
-        moved = lambda src, dst: "@" in src and "@" not in dst  # noqa: E731
+        seen = lambda _src, dst: "-" in dst.rsplit(".", 2)[-2] and raw(dst)  # noqa: E731
         raw = lambda path, *_: path.endswith(".raw")  # noqa: E731
-        swap = [(os, "link", lambda *_: True, True), (os, "replace", to_log, False), (os, "replace", to_log, True)]
-        settle = [(Path, "rename", intent, True), (Path, "rename", moved, False), (Path, "rename", moved, True),
-                  (os, "replace", to_archive, True), (Path, "unlink", raw, False), (Path, "unlink", raw, True)]
+        swapped = lambda path, *_: path.endswith(".swap")  # noqa: E731
+        # (how many rotations the late record has been through, step, before or after it)
+        steps = [
+            (0, os, "link", any_call, True), (0, tempfile, "mkstemp", any_call, True), (0, Path, "rename", to_swap, True),
+            (0, self.common, "_exchange_names", any_call, False), (0, self.common, "_exchange_names", any_call, True),
+            (0, Path, "unlink", swapped, True), (0, Path, "rename", seen, False), (0, Path, "rename", seen, True),
+            (1, self.common, "_exchange_names", any_call, True), (1, os, "replace", to_archive, False),
+            (1, os, "replace", to_archive, True), (1, Path, "unlink", raw, False), (1, Path, "unlink", raw, True),
+        ]
         for rotator, other in self.ROTATORS:
-            for number, (owner, name, when, after) in enumerate(swap + settle):
-                with self.subTest(rotator=rotator, step=number, name=name, after=after):
+            for rotations, owner, name, when, after in steps:
+                with self.subTest(rotator=rotator, rotations=rotations, name=name, after=after):
                     self.seed()
-                    messages: list[str] = []
-                    if number >= len(swap):
-                        with self.log_path.open("a", encoding="utf-8") as writer:
-                            self.rotate(rotator)
-                            self.late(writer, "late")
-                        messages = ["late"]
-                    act = (lambda rotator=rotator: self.rotate(rotator)) if number < len(swap) else (
-                        lambda other=other: self.settle(other))
+                    with self.log_path.open("a", encoding="utf-8") as writer:
+                        self.rotate(rotator)
+                        self.late(writer, "same")
+                    messages = ["same", *self.rotations(*[other] * rotations), "pending"]
+                    self.supervisor_append("pending")
                     with die(owner, name, when, after=after):
-                        process = self.start(act)[0]
+                        process = self.start(lambda rotator=rotator: self.rotate(rotator))[0]
                     process.join(self.MOVE_TIMEOUT)
                     self.assertEqual(process.exitcode, 9)
                     self.assert_everything_kept(*messages)
-                    self.common.append_jsonl(self.log_path, {"type": "note", "message": "restarted"})
-                    self.settle(other)
-                    self.assertEqual(self.raw_logs(), [])
-                    self.assert_everything_kept(*messages, "restarted")
-                    self.assertLessEqual(len(list(self.root.rglob("*.gz"))), 1)
+                    self.assertEqual(self.live().count("same"), 1 if self.raw_or_swapped("same") else 0)
+
+                    self.old_supervisor_appends("same")
+                    expected = self.live().count("same")
+                    self.finish(self.start(lambda other=other: self.settle(other))[0])
+                    self.assertEqual(self.live().count("same"), expected)
+                    messages += self.rotations("0", "supervisor")
+                    self.assert_archived_once("same", "same")
+                    self.assert_everything_kept(*messages)
+
+    def raw_or_swapped(self, message: str) -> bool:
+        return any(message.encode() in path.read_bytes() for path in self.raw_logs())
 
     def test_many_writers_and_rotations_lose_and_join_nothing(self) -> None:
         self.seed()
