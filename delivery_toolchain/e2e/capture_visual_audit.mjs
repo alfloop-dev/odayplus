@@ -24,7 +24,7 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { isMainThread } from "node:worker_threads";
 
 const SCRIPT_URL = new URL(import.meta.url);
@@ -1352,37 +1352,65 @@ async function main() {
   }
 }
 
-// `import.meta.main`, where Node has it, confirms an entry (including `--entry-url`,
-// whose argv[1] is a URL). It must not veto one: with `--import=<this script> <this script>`
-// the module is evaluated only once, during preload, when `import.meta.main` is false.
-// Otherwise compare real paths and exclude non-script launch modes:
-// - Worker threads (data URL, eval, or file workers) are never direct CLI entries.
-// - `node -e|-p|-pe|--eval|--print ...` puts user arguments in argv[1].
-// - `node -` (stdin) keeps literal "-" in argv[1], whereas executing a file
-//   named "-" (`node ./-` or an absolute path) resolves argv[1] to an absolute path.
-// - Imports with URL query/hash suffixes are never direct CLI entries.
-const isNonScriptExec = process.execArgv.some((arg) =>
-  /^(?:-e|-p|-pe|--eval|--print)(?:=|$)/.test(arg),
-);
-const entryArg = process.argv[1];
-const isDirectEntry =
-  isMainThread &&
-  (import.meta.main === true ||
-    (!isNonScriptExec &&
-      SCRIPT_URL.search === "" &&
-      SCRIPT_URL.hash === "" &&
-      typeof entryArg === "string" &&
-      entryArg.length > 0 &&
-      entryArg !== "-" &&
-      path.isAbsolute(entryArg) &&
-      (() => {
-        try {
-          return fs.realpathSync(entryArg) === SCRIPT_REALPATH;
-        } catch {
-          return false;
-        }
-      })()));
-if (isDirectEntry) {
+/**
+ * Whether `entryArg`, the script named by the launch command, is this module.
+ *
+ * Node takes the entry as a path (extension and directory lookup included) unless
+ * `--entry-url` makes it a URL, whose query and hash are part of the module identity.
+ */
+function namesThisModule(entryArg) {
+  const nodeOptions = [...process.execArgv, ...(process.env.NODE_OPTIONS || "").split(/\s+/)];
+  let entryUrl;
+  if (nodeOptions.some((option) => option.replaceAll("_", "-") === "--entry-url")) {
+    entryUrl = new URL(entryArg, pathToFileURL(`${process.cwd()}${path.sep}`));
+  } else {
+    let entryPath;
+    try {
+      entryPath = requireFromScript.resolve(path.resolve(entryArg));
+    } catch {
+      // The entry is running, so the working directory changed after startup. Node
+      // resolved argv[1] before that; use it only while it still ends with the entry.
+      const startupPath = process.argv[1] || "";
+      const entrySuffix = path.normalize(entryArg).replace(/^(?:\.\.[\\/])+/, "");
+      if (!path.isAbsolute(startupPath) || !startupPath.endsWith(path.sep + entrySuffix)) {
+        return false;
+      }
+      entryPath = requireFromScript.resolve(startupPath);
+    }
+    entryUrl = pathToFileURL(entryPath);
+  }
+  return (
+    entryUrl.search === SCRIPT_URL.search &&
+    entryUrl.hash === SCRIPT_URL.hash &&
+    fs.realpathSync(fileURLToPath(entryUrl)) === SCRIPT_REALPATH
+  );
+}
+
+/**
+ * Whether this process was launched to run this module.
+ *
+ * `import.meta.main`, where Node has it, confirms that. It cannot rule it out: a module
+ * that is both preloaded (`--import`) and the entry is evaluated once, as a preload.
+ * The launch command settles the rest. `process.argv` does not, because a caller may
+ * rewrite it before importing this module.
+ */
+function isDirectEntry() {
+  if (!isMainThread) return false;
+  if (import.meta.main === true) return true;
+  // Set for `-e`, `-p` and stdin programs, which take no entry script unless `-i` is given.
+  if (process._eval !== undefined && !process._forceRepl) return false;
+  const [, ...launchArgs] = process.report.getReport().header.commandLine;
+  const afterOptions = launchArgs.slice(process.execArgv.length);
+  const entryArg = afterOptions[0] === "--" ? afterOptions[1] : afterOptions[0];
+  if (!entryArg || entryArg === "-") return false;
+  try {
+    return namesThisModule(entryArg);
+  } catch {
+    return false;
+  }
+}
+
+if (isDirectEntry()) {
   const code = await main();
   process.exit(code);
 }

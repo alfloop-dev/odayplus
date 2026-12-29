@@ -828,29 +828,7 @@ def test_cli_entry_paths_and_module_import(tmp_path: Path) -> None:
         (special_link, ("--preserve-symlinks-main",), tmp_path),
         (dir_link / CAPTURE_SCRIPT.name, ("--preserve-symlinks-main",), tmp_path),
         (file_link, ("--preserve-symlinks",), tmp_path),
-        # Preloading the script that is also the entry evaluates it only once.
-        (CAPTURE_SCRIPT, (f"--import={CAPTURE_SCRIPT.as_uri()}",), ROOT),
-        (file_link, (f"--import={file_link.as_uri()}",), tmp_path),
     ]
-    # Node 20 has no --entry-url, so there is no such launch mode to check there.
-    entry_url_support = subprocess.run(
-        [
-            "node",
-            "--input-type=module",
-            "-e",
-            'console.log(process.allowedNodeEnvironmentFlags.has("--entry-url")'
-            ' && typeof import.meta.main === "boolean");',
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    if entry_url_support.stdout.strip() == "true":
-        entry_url = ("--no-warnings", "--entry-url")
-        entries += [
-            (CAPTURE_SCRIPT.as_uri(), entry_url, ROOT),
-            (special_link.as_uri(), entry_url, tmp_path),
-        ]
 
     for script, node_args, cwd in entries:
         label = f"node {' '.join(node_args)} {script} (cwd={cwd})"
@@ -1233,6 +1211,164 @@ def test_worker_and_tricky_imports_never_start_capture(tmp_path: Path) -> None:
             assert preload.stdout == "imported\n", label
             assert preload.stderr == "", label
             _assert_no_secrets_leaked(preload.stdout, preload.stderr)
+
+
+@pytest.fixture
+def entry_links(tmp_path: Path) -> dict[str, str]:
+    """Links to the capture script, and callers that import it, all in ``tmp_path``."""
+    for name in ("-audit.mjs", "link.mjs", "a #?b.mjs", "noext.js", "other/splice.mjs", "pkg/index.js"):
+        link = tmp_path / name
+        link.parent.mkdir(exist_ok=True)
+        link.symlink_to(CAPTURE_SCRIPT)
+    resume = (
+        "await import(pathToFileURL(target).href);\n"
+        'console.log("caller-resumed");\n'
+    )
+    header = 'import { pathToFileURL } from "node:url";\nconst target = process.argv[2];\n'
+    splice = "process.argv.splice(1, 1);\n"
+    files = {
+        "plain.mjs": 'console.log("caller-resumed");\n',
+        "splice.mjs": header + splice + resume,
+        "assign.mjs": header + "process.argv[1] = target;\n" + resume,
+        "chdir-splice.mjs": header + splice + 'process.chdir("/");\n' + resume,
+        "clear.mjs": header + splice + 'process.execArgv = [];\nprocess.title = "x";\n' + resume,
+        "splice.cjs": (
+            'process.argv.splice(1, 1);\nimport(require("node:url").pathToFileURL(process.argv[1]).href)'
+            '.then(() => console.log("caller-resumed"));\n'
+        ),
+        "chdir.mjs": 'process.chdir("/");\n',
+        "set-argv.mjs": 'process.argv[1] = "/nonexistent.mjs";\n',
+        "preload-importer.mjs": f'await import({json.dumps((tmp_path / "link.mjs").as_uri())});\n',
+    }
+    for name, content in files.items():
+        (tmp_path / name).write_text(content, encoding="utf-8")
+    return {
+        "script": str(CAPTURE_SCRIPT),
+        "script_url": CAPTURE_SCRIPT.as_uri(),
+        "link": str(tmp_path / "link.mjs"),
+        "link_url": (tmp_path / "link.mjs").as_uri(),
+        "special_url": (tmp_path / "a #?b.mjs").as_uri(),
+        "dash": str(tmp_path / "-audit.mjs"),
+        "dash_url": (tmp_path / "-audit.mjs").as_uri(),
+        "noext_url": (tmp_path / "noext.js").as_uri(),
+        "same_name": str(tmp_path / "other/splice.mjs"),
+    }
+
+
+def _run_launch(
+    command: str, links: dict[str, str], cwd: Path, *args: str, stdin: str = ""
+) -> subprocess.CompletedProcess[str] | None:
+    """Run ``node <command>``; None when this Node refuses ``--entry-url`` (Node 20)."""
+    node_args = [part.format(**links) for part in command.split(" ")]
+    env = os.environ | {
+        "ODP_VISUAL_AUDIT_USERNAME": SYNTH_USERNAME,
+        "ODP_VISUAL_AUDIT_PASSWORD": SYNTH_PASSWORD,
+    }
+    result = subprocess.run(
+        ["node", *node_args, *args],
+        input=stdin,
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    _assert_no_secrets_leaked(result.stdout, result.stderr)
+    if "--entry-url" in node_args and "bad option: --entry-url" in result.stderr:
+        version = subprocess.run(["node", "--version"], capture_output=True, text=True, check=True)
+        assert version.stdout.startswith("v20."), version.stdout
+        assert result.returncode == 9
+        assert result.stdout == ""
+        return None
+    return result
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # Node leaves a leading "-" entry unresolved in argv[1].
+        "-- -audit.mjs",
+        "./-audit.mjs",
+        "--import={dash_url} -- -audit.mjs",
+        "--import {dash_url} -- -audit.mjs",
+        "--preserve-symlinks-main -- -audit.mjs",
+        # A module that is both preload and entry is evaluated once, as a preload.
+        "--import={script_url} {script}",
+        "--import={link_url} {link}",
+        "--import={script_url} link.mjs",
+        "--import=./preload-importer.mjs link.mjs",
+        "--no-warnings --entry-url {script_url}",
+        "--no-warnings --entry-url {special_url}",
+        "--no-warnings --entry-url --import={script_url} {script_url}",
+        "--no-warnings --entry-url --import={link_url} {link_url}",
+        "--no-warnings --entry-url --import {special_url} {special_url}",
+        "--no-warnings --entry-url --import={link_url} ./link.mjs",
+        "--no-warnings --entry-url --import={link_url}?a#b {link_url}?a#b",
+        # Node finds these entries by extension and directory lookup.
+        "noext",
+        "pkg",
+        "--import={noext_url} noext",
+        # Preloads may change the working directory or argv before the entry runs.
+        "--import=./chdir.mjs link.mjs",
+        "--import=./chdir.mjs --import={link_url} ./link.mjs",
+        "--import=./set-argv.mjs link.mjs",
+        "-i -e 1 {link}",
+    ],
+)
+def test_every_launch_mode_starts_cli(
+    tmp_path: Path, entry_links: dict[str, str], command: str
+) -> None:
+    missing = _run_launch(command, entry_links, tmp_path)
+    if missing is None:
+        return
+    assert missing.returncode == 2, missing.stderr
+    assert missing.stdout == ""
+    assert missing.stderr.startswith("capture_visual_audit: --base-url is required")
+
+    printed = _run_launch(command, entry_links, tmp_path, "--print-contract")
+    assert printed is not None
+    assert printed.returncode == 0, printed.stderr
+    assert printed.stderr == ""
+    assert json.loads(printed.stdout) == {
+        "routes": sorted(GATE.REQUIRED_VISUAL_ROUTES),
+        "base_routes": sorted(GATE.REQUIRED_VISUAL_ROUTES - GATE.DATA_DEPENDENT_VISUAL_ROUTES),
+        "viewports": sorted(GATE.REQUIRED_VISUAL_VIEWPORTS),
+        "data_dependent_routes": sorted(GATE.DATA_DEPENDENT_VISUAL_ROUTES),
+    }
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "splice.mjs {link}",
+        "splice.mjs {script}",
+        "splice.mjs {dash}",
+        "splice.mjs {same_name}",
+        "splice.cjs {link}",
+        "assign.mjs {link}",
+        "chdir-splice.mjs {link}",
+        "--no-warnings clear.mjs {link}",
+        "--preserve-symlinks-main splice.mjs {link}",
+        "--import={link_url} splice.mjs {link}",
+        "--import={link_url} plain.mjs {link}",
+        "--import={link_url} - {link}",
+        "--no-warnings --entry-url ./splice.mjs {link}",
+        "--no-warnings --entry-url --import={link_url} ./plain.mjs {link_url}",
+    ],
+)
+@pytest.mark.parametrize("args", [(), ("--print-contract",)], ids=["bare", "print-contract"])
+def test_import_resumes_caller_whatever_argv_says(
+    tmp_path: Path, entry_links: dict[str, str], command: str, args: tuple[str, ...]
+) -> None:
+    result = _run_launch(
+        command, entry_links, tmp_path, *args, stdin='console.log("caller-resumed");\n'
+    )
+    if result is None:
+        return
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "caller-resumed\n"
+    assert result.stderr == ""
 
 
 def test_print_contract_matches_gate_without_duplicating_route_list() -> None:
