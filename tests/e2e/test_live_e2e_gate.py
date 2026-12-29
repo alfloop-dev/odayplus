@@ -2186,7 +2186,10 @@ def _runbook_preflight_child(replies_path: str, requests_path: str) -> None:
         )
 
     program = compile(sys.stdin.read(), "<runbook>", "exec")
-    with UrllibWireTransport(send).patch_urllib():
+    with (
+        UrllibWireTransport(send).patch_urllib(),
+        patch("socket.create_connection", side_effect=AssertionError("network forbidden")),
+    ):
         exec(program, {"__name__": "__main__"})  # noqa: S102 - the documented program itself
 
 
@@ -2291,6 +2294,11 @@ def _assert_runbook_output_is_deidentified(result: subprocess.CompletedProcess[s
 
 
 def test_visual_audit_runbook_preserves_injected_credentials(tmp_path: Path) -> None:
+    text = VISUAL_AUDIT_RUNBOOK.read_text(encoding="utf-8")
+    for name in ("ODP_VISUAL_AUDIT_USERNAME", "ODP_VISUAL_AUDIT_PASSWORD"):
+        # Check the entire manual, not only the extracted executable section.
+        assert f"export {name}=" not in text
+        assert f"{name}=\"<" not in text
     _result, _calls, sent = _run_runbook(tmp_path)
     assert sent[0]["body"] == {"username": RUNBOOK_USERNAME, "password": RUNBOOK_PASSWORD}
 
@@ -2412,6 +2420,30 @@ def test_visual_audit_runbook_preflight_failure_never_captures_or_builds_a_recei
     assert [row["call"] for row in sent] == expected_calls
     assert result.stdout == ""
     assert result.stderr.strip() == f"STOP: {expected_error}"
+    _assert_runbook_output_is_deidentified(result)
+
+
+@pytest.mark.parametrize("login_body", [
+    {"ok": False, "subject": RUNBOOK_USERNAME},
+    {"ok": True, "subject": "synthetic-other-account"},
+    {"ok": True},
+])
+def test_visual_audit_runbook_rejects_unconfirmed_login_but_still_cleans_up(
+    tmp_path: Path, login_body: dict[str, Any],
+) -> None:
+    result, calls, sent = _run_runbook(tmp_path, replies={
+        RUNBOOK_LOGIN: _runbook_reply(200, login_body, cookie=True),
+        RUNBOOK_REPLAY: [_runbook_session(), _runbook_reply(401)],
+    })
+    assert result.returncode == 1
+    assert calls == ["preflight"]
+    assert [row["call"] for row in sent] == [
+        RUNBOOK_LOGIN, RUNBOOK_REPLAY, RUNBOOK_LOGOUT, RUNBOOK_REPLAY,
+    ]
+    assert result.stderr.strip() == (
+        "STOP: login=failed(status=200) "
+        "session_revocation=unconfirmed(before=200,logout=200,replay=401)"
+    )
     _assert_runbook_output_is_deidentified(result)
 
 
