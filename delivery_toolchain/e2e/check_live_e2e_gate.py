@@ -229,6 +229,38 @@ _GOVERNED_DISABLED_TEXT_FIELDS = (
     "observedAt",
     "inventoryVersion",
 )
+# models.shared_ml.production_contracts._receipt_evidence, pinned for the same
+# reason: what a version 2 inventory receipt adds to the evidence above as
+# ``receiptEvidence``. A version 1 receipt never recorded these facts and emits
+# no such key. The composition cases in tests/e2e/test_live_e2e_gate_dev_admin.py
+# bind this to the runtime.
+_RECEIPT_MEASURED_FIELDS = (
+    "totalRowCount",
+    "qualityMeasuredRowCount",
+    "sourceSnapshotSha256",
+    "temporalMin",
+    "temporalMax",
+)
+_RECEIPT_EVIDENCE_FIELDS = frozenset(
+    {
+        "receiptSha256",
+        "sourceOrigin",
+        "databaseSnapshot",
+        "rowScope",
+        "measurementStatus",
+        "blockedReason",
+        "installerSha256",
+        "releaseRefusal",
+        *_RECEIPT_MEASURED_FIELDS,
+    }
+)
+_RECEIPT_SOURCE_ORIGINS = ("UNKNOWN", "SIMULATED")
+_RECEIPT_ROW_SCOPE = "ENTIRE_VIEW_VERSION"
+_RECEIPT_NOT_QUERIED = "NOT_QUERIED"
+_RECEIPT_NOT_QUERIED_REFUSAL = "MODEL_READY_MEASUREMENT_NOT_QUERIED"
+_RECEIPT_QUALITY_UNMEASURED = "MODEL_READY_QUALITY_UNMEASURED"
+_RECEIPT_DIGEST = re.compile(r"[0-9a-f]{64}")
+_RECEIPT_PG_SNAPSHOT = re.compile(r"\d+:\d+:(?:\d+(?:,\d+)*)?")
 PRODUCTION_ALIAS = "production"
 
 #: The worker lifecycle probe (enqueue, replay, drain, terminal state, audit) in
@@ -1277,6 +1309,92 @@ def _check_model_bindings(
     )
 
 
+def _is_count(value: Any) -> bool:
+    # bool is an int subclass in Python, so reject it explicitly.
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _is_text(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _matches(pattern: re.Pattern[str], value: Any) -> bool:
+    return isinstance(value, str) and pattern.fullmatch(value) is not None
+
+
+def _disablement_counts_valid(
+    evidence: Mapping[str, Any], *, refused_in_scope: bool
+) -> bool:
+    """Whether the counts are what the evidence's own receipt says they are.
+
+    Zero is a measurement and always needs real integers. Two explicit nulls are
+    accepted only from a version 2 receipt that states, completely, that the rows
+    were never queried, and only where absent models are in scope: an unknown
+    count can report a disabled model but cannot support a model release.
+    """
+
+    observed, eligible = evidence.get("observedCount"), evidence.get("eligibleCount")
+    measured = _is_count(observed) and _is_count(eligible)
+    if "receiptEvidence" not in evidence:
+        return measured
+
+    receipt = _as_dict(evidence["receiptEvidence"])
+    if not (
+        set(receipt) == _RECEIPT_EVIDENCE_FIELDS
+        and _matches(_RECEIPT_DIGEST, receipt["receiptSha256"])
+        and receipt["sourceOrigin"] in _RECEIPT_SOURCE_ORIGINS
+        and receipt["rowScope"] == _RECEIPT_ROW_SCOPE
+        # None is the contract's own spelling of "not one database snapshot" and
+        # "no installer digest was read"; the key itself is still required.
+        and (
+            receipt["databaseSnapshot"] is None
+            or _matches(_RECEIPT_PG_SNAPSHOT, receipt["databaseSnapshot"])
+        )
+        and (
+            receipt["installerSha256"] is None
+            or _matches(_RECEIPT_DIGEST, receipt["installerSha256"])
+        )
+    ):
+        return False
+
+    status, reason = receipt["measurementStatus"], receipt["blockedReason"]
+    if status == _RECEIPT_NOT_QUERIED:
+        return (
+            refused_in_scope
+            and {"observedCount", "eligibleCount"} <= set(evidence)
+            and observed is None
+            and eligible is None
+            and all(receipt[field] is None for field in _RECEIPT_MEASURED_FIELDS)
+            and _is_text(reason)
+            and receipt["releaseRefusal"] == _RECEIPT_NOT_QUERIED_REFUSAL
+        )
+
+    if status not in ("PARTIAL", "COMPLETE") or not measured:
+        return False
+    total, quality = receipt["totalRowCount"], receipt["qualityMeasuredRowCount"]
+    source_digest = receipt["sourceSnapshotSha256"]
+    period = (receipt["temporalMin"], receipt["temporalMax"])
+    return (
+        observed <= eligible
+        and (total is None or (_is_count(total) and eligible <= total))
+        and (quality is None or (_is_count(quality) and quality <= observed))
+        and reason == (_RECEIPT_QUALITY_UNMEASURED if observed and quality == 0 else None)
+        and (source_digest is None or _matches(_RECEIPT_DIGEST, source_digest))
+        and all(value is None or _is_text(value) for value in period)
+        # No labeled rows, nothing they could cite or span.
+        and (observed > 0 or (source_digest, *period) == (None, None, None))
+        and (
+            status == "PARTIAL"
+            or (
+                None not in (receipt["installerSha256"], total, quality)
+                and (observed == 0 or None not in period)
+            )
+        )
+        # No version 2 receipt releases a model, so it must say why it does not.
+        and _is_text(receipt["releaseRefusal"])
+    )
+
+
 def _check_model_capabilities(
     models: Mapping[str, Any], *, refused_in_scope: bool, checks: list[CheckResult]
 ) -> None:
@@ -1289,11 +1407,8 @@ def _check_model_capabilities(
             evidence = _as_dict(capability.get("governedDisabledEvidence"))
             reason_code = str(capability.get("reasonCode") or "").strip()
             evidence_reason = str(evidence.get("reasonCode") or "").strip()
-            counts_valid = all(
-                isinstance(evidence.get(field), int)
-                and not isinstance(evidence.get(field), bool)
-                and evidence[field] >= 0
-                for field in ("observedCount", "eligibleCount")
+            counts_valid = _disablement_counts_valid(
+                evidence, refused_in_scope=refused_in_scope
             )
             activation_threshold = evidence.get("activationThreshold")
             activation_threshold_valid = (
@@ -1316,8 +1431,8 @@ def _check_model_capabilities(
                 # autoSeeded=False in the evidence is a hard requirement;
                 # True means synthetic/fixture data was substituted.
                 and evidence.get("autoSeeded") is False
-                # bool is an int subclass in Python, so reject it explicitly.
-                # observedCount=0 remains valid receipt-backed evidence.
+                # observedCount=0 remains valid receipt-backed evidence; null is
+                # valid only as a receipt's own "not queried", in refused scope.
                 and counts_valid
                 and activation_threshold_valid
                 and text_fields_valid
@@ -1333,6 +1448,11 @@ def _check_model_capabilities(
                     f"evidenceReasonCode={evidence_reason or '<missing>'} "
                     f"evidenceComplete={evidence_complete} "
                     f"evidenceAutoSeeded={evidence.get('autoSeeded')} "
+                    f"observedCount={evidence.get('observedCount', '<missing>')} "
+                    f"eligibleCount={evidence.get('eligibleCount', '<missing>')} "
+                    "measurementStatus="
+                    f"{_as_dict(evidence.get('receiptEvidence')).get('measurementStatus') or 'none'} "
+                    f"countsValid={counts_valid} refusedInScope={refused_in_scope} "
                     f"inventoryVersion={evidence.get('inventoryVersion') or '<missing>'} "
                     f"observedAt={evidence.get('observedAt') or '<missing>'}"
                 ),
