@@ -1435,21 +1435,41 @@ ROOT_REGRESSION_NODES = [
         "test_admission_writes_roll_back_together_when_final_authority_or_audit_is_lost[audit]",
     )
 ]
-SUMMARY_ORDER = [
-    "tooling",
-    "baseline-0ms",
-    "candidate-0ms",
-    "baseline-2ms",
-    "candidate-2ms",
-    "baseline-4ms",
-    "candidate-4ms",
-    "baseline-4ms-rollback",
-    "candidate-unloaded",
-    "candidate-sampler-off",
-    "candidate-controls",
-    "sampling-failure",
-    "root-regressions",
-]
+MATRIX_GROUP_SPECS = (
+    {"label": "tooling", "expected_calls": None, "expects_plugin_receipt": False},
+    {"label": "baseline-0ms", "expected_calls": len(MATRIX_NODES), "expects_plugin_receipt": True},
+    {"label": "candidate-0ms", "expected_calls": len(MATRIX_NODES), "expects_plugin_receipt": True},
+    {"label": "baseline-2ms", "expected_calls": len(MATRIX_NODES), "expects_plugin_receipt": True},
+    {"label": "candidate-2ms", "expected_calls": len(MATRIX_NODES), "expects_plugin_receipt": True},
+    {"label": "baseline-4ms", "expected_calls": len(MATRIX_NODES), "expects_plugin_receipt": True},
+    {"label": "candidate-4ms", "expected_calls": len(MATRIX_NODES), "expects_plugin_receipt": True},
+    {"label": "baseline-4ms-rollback", "expected_calls": 1, "expects_plugin_receipt": True},
+    {"label": "candidate-unloaded", "expected_calls": len(MATRIX_NODES), "expects_plugin_receipt": False},
+    {"label": "candidate-sampler-off", "expected_calls": len(MATRIX_NODES), "expects_plugin_receipt": True},
+    {"label": "candidate-controls", "expected_calls": len(CONTROL_NODES), "expects_plugin_receipt": True},
+    {"label": "sampling-failure", "expected_calls": len(SAMPLING_FAILURE_NODES), "expects_plugin_receipt": True},
+    {"label": "root-regressions", "expected_calls": len(ROOT_REGRESSION_NODES), "expects_plugin_receipt": True},
+)
+SUMMARY_ORDER = [spec["label"] for spec in MATRIX_GROUP_SPECS]
+MATRIX_GROUP_BY_LABEL = {spec["label"]: spec for spec in MATRIX_GROUP_SPECS}
+
+
+def _resolve_selected_labels(labels: list[str] | tuple[str, ...] | None) -> tuple[str, list[str]]:
+    """Validate optional matrix labels and return (run_scope, ordered_labels)."""
+    if not labels:
+        return "full", list(SUMMARY_ORDER)
+    unknown: list[str] = []
+    seen_unknown: set[str] = set()
+    for label in labels:
+        if label not in MATRIX_GROUP_BY_LABEL and label not in seen_unknown:
+            unknown.append(label)
+            seen_unknown.add(label)
+    if unknown:
+        raise SystemExit(f"Unknown matrix label(s): {', '.join(unknown)}")
+    label_set = set(labels)
+    selected = [label for label in SUMMARY_ORDER if label in label_set]
+    run_scope = "full" if len(selected) == len(SUMMARY_ORDER) else "partial"
+    return run_scope, selected
 
 BASELINE_4MS_ROLLBACK_HARNESS = '''import json
 import pytest
@@ -1662,19 +1682,51 @@ def _scan_forbidden_tokens(output_dir: Path) -> list[dict[str, str]]:
     return hits
 
 
-def summarize_matrix_run(output_dir: Path) -> dict:
-    """Create strictly allowlisted deidentified-summary.json and audit forbidden tokens."""
+def summarize_matrix_run(
+    output_dir: Path,
+    expected_labels: list[str] | tuple[str, ...] | None = None,
+) -> dict:
+    """Create strictly allowlisted deidentified-summary.json and audit completeness/tokens."""
     meta = json.loads((output_dir / "run-meta.json").read_text(encoding="utf-8"))
+    if expected_labels is not None:
+        run_scope, selected_labels = _resolve_selected_labels(expected_labels)
+    else:
+        raw_selected = meta.get("selected_labels")
+        if raw_selected is None:
+            selected_labels = list(SUMMARY_ORDER)
+        else:
+            if (
+                not isinstance(raw_selected, list)
+                or not raw_selected
+                or not all(isinstance(x, str) for x in raw_selected)
+            ):
+                raise SystemExit("Invalid selected_labels in run-meta.json")
+            _, selected_labels = _resolve_selected_labels(raw_selected)
+        raw_scope = meta.get("run_scope")
+        if raw_scope == "full":
+            run_scope = "full"
+            selected_labels = list(SUMMARY_ORDER)
+        elif raw_scope in (None, "partial"):
+            run_scope = "full" if len(selected_labels) == len(SUMMARY_ORDER) else "partial"
+        else:
+            raise SystemExit(f"Invalid run_scope in run-meta.json: {raw_scope}")
+
     runs = []
+    missing_labels: list[str] = []
     budget_violations = 0
     boundary_violations = 0
     sampler_stop_failures = 0
 
-    for label in SUMMARY_ORDER:
+    for label in selected_labels:
+        spec = MATRIX_GROUP_BY_LABEL[label]
+        expected_calls = spec["expected_calls"]
+        expects_plugin_receipt = spec["expects_plugin_receipt"]
         exit_json = output_dir / f"{label}-exit.json"
         if not exit_json.exists():
+            missing_labels.append(label)
             continue
         raw = json.loads(exit_json.read_text(encoding="utf-8"))
+        counts = raw.get("counts")
         rec = {
             "label": raw["label"],
             "source": raw["source"],
@@ -1689,7 +1741,19 @@ def summarize_matrix_run(output_dir: Path) -> dict:
             "cpu_pressure_some_percent": raw["cpu_pressure_some_percent"],
             "load_before": [round(x, 2) for x in raw["load_before"]],
             "load_after": [round(x, 2) for x in raw["load_after"]],
-            "counts": raw.get("counts"),
+            "counts": counts,
+            "test_exit": {
+                "exit_code": raw["exit_code"],
+                "status": (
+                    "passed"
+                    if raw["exit_code"] == 0
+                    else ("timeout" if raw["exit_code"] is None else "nonzero")
+                ),
+                "passed": counts.get("passed") if counts is not None else None,
+                "failed": counts.get("failure") if counts is not None else None,
+                "setup_error": counts.get("setup_error") if counts is not None else None,
+                "skipped": counts.get("skipped") if counts is not None else None,
+            },
             "cases": [
                 {
                     "name": c["name"],
@@ -1707,7 +1771,8 @@ def summarize_matrix_run(output_dir: Path) -> dict:
         }
 
         receipt_path = output_dir / f"{label}.jsonl"
-        if receipt_path.exists():
+        receipt_present = receipt_path.exists()
+        if receipt_present:
             rows = [json.loads(line) for line in receipt_path.read_text(encoding="utf-8").splitlines()]
             rec["receipt_sha256"] = _file_sha256(receipt_path)
             rec["session"] = next((r for r in reversed(rows) if r.get("type") == "session"), None)
@@ -1828,16 +1893,128 @@ def summarize_matrix_run(output_dir: Path) -> dict:
                         "budgets": budgets,
                         "stages": stages,
                     })
+
+        session_exit_matches_process = (
+            rec["session"] is not None
+            and rec["session"].get("exitstatus") == raw["exit_code"]
+        )
+        if expects_plugin_receipt and rec["session"] is not None:
+            phase_counts = rec["session"].get("phase_counts") or {}
+            effective_calls = int(phase_counts.get("call:passed", 0)) + int(phase_counts.get("call:failed", 0))
+            setup_errors = int(phase_counts.get("setup:failed", 0))
+            teardown_errors = int(phase_counts.get("teardown:failed", 0))
+            skipped = max(
+                int(phase_counts.get("setup:skipped", 0)) + int(phase_counts.get("call:skipped", 0)),
+                int((counts or {}).get("skipped", 0)),
+            )
+        elif counts is not None:
+            effective_calls = int(counts.get("passed", 0)) + int(counts.get("failure", 0))
+            setup_errors = int(counts.get("setup_error", 0))
+            teardown_errors = 0
+            skipped = int(counts.get("skipped", 0))
+        else:
+            effective_calls = 0
+            setup_errors = 0
+            teardown_errors = 0
+            skipped = 0
+
+        reasons: list[str] = []
+        if raw["exit_code"] is None:
+            reasons.append("process_timeout")
+        if counts is None:
+            reasons.append("missing_junit_counts")
+        if expects_plugin_receipt:
+            if not receipt_present:
+                reasons.append("missing_probe_receipt")
+            elif rec["session"] is None:
+                reasons.append("missing_session_record")
+            elif not session_exit_matches_process:
+                reasons.append("session_exit_mismatch")
+            if (not all(rec["sampler_stopped"])) or (not rec["sampler_stopped"] and effective_calls > 0):
+                reasons.append("sampler_stop_failure")
+        if expected_calls is not None:
+            if effective_calls == 0 and setup_errors > 0:
+                reasons.append("all_setup_errors")
+            elif effective_calls < expected_calls:
+                reasons.append(f"partial_calls:{effective_calls}/{expected_calls}")
+            if setup_errors > 0 and "all_setup_errors" not in reasons:
+                reasons.append(f"setup_errors:{setup_errors}")
+            if skipped > 0:
+                reasons.append(f"skipped_cases:{skipped}")
+        else:
+            if effective_calls == 0 and setup_errors > 0:
+                reasons.append("all_setup_errors")
+            elif effective_calls == 0:
+                reasons.append("no_effective_calls")
+            if setup_errors > 0 and "all_setup_errors" not in reasons:
+                reasons.append(f"setup_errors:{setup_errors}")
+            if skipped > 0:
+                reasons.append(f"skipped_cases:{skipped}")
+
+        rec["sampling"] = {
+            "expected_calls": expected_calls,
+            "effective_calls": effective_calls,
+            "setup_errors": setup_errors,
+            "teardown_errors": teardown_errors,
+            "skipped": skipped,
+            "receipt_expected": expects_plugin_receipt,
+            "receipt_present": receipt_present,
+            "session_exit_matches_process": session_exit_matches_process if expects_plugin_receipt else None,
+            "call_operations": len(rec["operations"]),
+            "complete": len(reasons) == 0,
+            "reasons": reasons,
+        }
         runs.append(rec)
+
+    executed_labels = [r["label"] for r in runs]
+    unselected_matrix_labels = [label for label in SUMMARY_ORDER if label not in selected_labels]
+    incomplete_labels = [r["label"] for r in runs if not r["sampling"]["complete"]]
+    all_setup_error_labels = [
+        r["label"] for r in runs if "all_setup_errors" in r["sampling"]["reasons"]
+    ]
+    partial_call_labels = [
+        r["label"]
+        for r in runs
+        if any(reason.startswith("partial_calls:") for reason in r["sampling"]["reasons"])
+    ]
+    test_exit_summary = {
+        "all_zero": bool(runs) and all(r["test_exit"]["exit_code"] == 0 for r in runs),
+        "nonzero_labels": [r["label"] for r in runs if r["test_exit"]["exit_code"] != 0],
+        "by_label": {r["label"]: r["test_exit"]["exit_code"] for r in runs},
+    }
+    audit = {
+        "budget_violations": budget_violations,
+        "boundary_violations": boundary_violations,
+        "sampler_stop_failures": sampler_stop_failures,
+        "forbidden_hits": [],
+    }
+    audit_clean = (
+        budget_violations == 0
+        and boundary_violations == 0
+        and sampler_stop_failures == 0
+    )
+    selected_scope_complete = not missing_labels and not incomplete_labels and audit_clean
+    full_matrix_complete = run_scope == "full" and selected_scope_complete
 
     summary = {
         **meta,
-        "audit": {
-            "budget_violations": budget_violations,
-            "boundary_violations": boundary_violations,
-            "sampler_stop_failures": sampler_stop_failures,
-            "forbidden_hits": [],
+        "run_scope": run_scope,
+        "selected_labels": selected_labels,
+        "executed_labels": executed_labels,
+        "missing_labels": missing_labels,
+        "unselected_matrix_labels": unselected_matrix_labels,
+        "test_exit_summary": test_exit_summary,
+        "sampling_completeness": {
+            "run_scope": run_scope,
+            "full_matrix_complete": full_matrix_complete,
+            "selected_scope_complete": selected_scope_complete,
+            "missing_labels": missing_labels,
+            "incomplete_labels": incomplete_labels,
+            "all_setup_error_labels": all_setup_error_labels,
+            "partial_call_labels": partial_call_labels,
+            "audit_clean": audit_clean,
         },
+        "audit": audit,
         "runs": runs,
     }
     dest = output_dir / "deidentified-summary.json"
@@ -1848,6 +2025,9 @@ def summarize_matrix_run(output_dir: Path) -> dict:
     forbidden_hits = _scan_forbidden_tokens(output_dir)
     if forbidden_hits:
         summary["audit"]["forbidden_hits"] = forbidden_hits
+        summary["sampling_completeness"]["audit_clean"] = False
+        summary["sampling_completeness"]["selected_scope_complete"] = False
+        summary["sampling_completeness"]["full_matrix_complete"] = False
         dest.write_text(json.dumps(summary, indent=2), encoding="utf-8")
     return summary
 
@@ -1868,12 +2048,16 @@ def run_matrix_cli(argv: list[str] | None = None) -> int:
     parser.add_argument("labels", nargs="*", help="Optional subset of matrix labels to execute")
     args = parser.parse_args(argv)
 
+    run_scope, selected_labels = _resolve_selected_labels(args.labels)
     out = Path(args.output_dir)
     if args.summarize_only:
-        summary = summarize_matrix_run(out)
+        summary = summarize_matrix_run(out, expected_labels=args.labels or None)
+        print("run_scope:", summary["run_scope"], flush=True)
         print("summary_sha256:", _file_sha256(out / "deidentified-summary.json"), flush=True)
+        print("test_exit_summary:", json.dumps(summary["test_exit_summary"]), flush=True)
+        print("sampling_completeness:", json.dumps(summary["sampling_completeness"]), flush=True)
         print("audit:", json.dumps(summary["audit"]), flush=True)
-        return 0 if not summary["audit"]["forbidden_hits"] else 1
+        return 0 if summary["sampling_completeness"]["selected_scope_complete"] else 1
 
     if out.exists():
         raise SystemExit(f"Refusing to reuse existing output directory: {out}")
@@ -1918,6 +2102,8 @@ def run_matrix_cli(argv: list[str] | None = None) -> int:
         "tooling_test_sha256": tooling_test_sha,
         "rollback_harness_sha256": prepared["rollback_harness_sha256"],
         "pg_server_version_num": pg_version_num,
+        "run_scope": run_scope,
+        "selected_labels": selected_labels,
     }
     with (out / "run-meta.json").open("x", encoding="utf-8") as fh:
         fh.write(json.dumps(meta, indent=2))
@@ -2034,16 +2220,49 @@ def run_matrix_cli(argv: list[str] | None = None) -> int:
             ("root-regressions", "candidate", ROOT_REGRESSION_NODES, {}),
         ]
     )
-    only = set(args.labels)
+    selected_set = set(selected_labels)
+    aborted_for_pressure = False
     for label, variant, nodes, kwargs in jobs:
-        if not only or label in only:
+        if label not in selected_set:
+            continue
+        try:
             execute_group(label, variant, nodes, **kwargs)
+        except TimeoutError as exc:
+            psi_path = Path("/proc/pressure/cpu")
+            psi_line = psi_path.read_text(encoding="utf-8").splitlines()[0] if psi_path.is_file() else None
+            abort_receipt = {
+                "label": label,
+                "max_cpu_psi": args.max_cpu_psi,
+                "wait_quiet_seconds": args.wait_quiet_seconds,
+                "cpu_pressure_line": psi_line,
+                "loadavg": [round(x, 2) for x in os.getloadavg()],
+                "error_class": type(exc).__name__,
+            }
+            with (out / "host-pressure-abort.json").open("x", encoding="utf-8") as fh:
+                fh.write(json.dumps(abort_receipt, indent=2))
+            aborted_for_pressure = True
+            print(
+                f"HOST_PRESSURE_ABORT: label={label} max_cpu_psi={args.max_cpu_psi} "
+                f"error_class={type(exc).__name__}",
+                flush=True,
+            )
+            break
 
     summary = summarize_matrix_run(out)
+    print("run_scope:", summary["run_scope"], flush=True)
     print("summary_sha256:", _file_sha256(out / "deidentified-summary.json"), flush=True)
+    print("test_exit_summary:", json.dumps(summary["test_exit_summary"]), flush=True)
+    print("sampling_completeness:", json.dumps(summary["sampling_completeness"]), flush=True)
     print("audit:", json.dumps(summary["audit"]), flush=True)
-    print("MATRIX_DONE", flush=True)
-    return 0
+    completeness = summary["sampling_completeness"]
+    if not aborted_for_pressure and completeness["full_matrix_complete"]:
+        print("MATRIX_FULL_COMPLETE", flush=True)
+        return 0
+    if not aborted_for_pressure and run_scope == "partial" and completeness["selected_scope_complete"]:
+        print("MATRIX_PARTIAL_COMPLETE", flush=True)
+        return 0
+    print("MATRIX_INCOMPLETE", flush=True)
+    return 1
 
 
 def test_matrix_runner_has_no_hardcoded_host_paths_and_valid_rollback_harness():
@@ -2077,9 +2296,13 @@ def test_matrix_runner_refuses_existing_output_directory(tmp_path):
     assert marker.read_text(encoding="utf-8") == "keep"
 
 
-def test_matrix_summary_enforces_allowlist_and_forbidden_token_audit(tmp_path):
-    node = MATRIX_NODES[0]
-    node_ref = hashlib.sha256(node.encode()).hexdigest()
+def _write_synthetic_meta(
+    directory: Path,
+    *,
+    run_scope: str | None = None,
+    selected_labels: list[str] | None = None,
+) -> dict:
+    directory.mkdir(parents=True, exist_ok=True)
     meta = {
         "head": "deadbeef",
         "baseline_sha": BASELINE_SHA,
@@ -2089,52 +2312,134 @@ def test_matrix_summary_enforces_allowlist_and_forbidden_token_audit(tmp_path):
         "rollback_harness_sha256": "c" * 64,
         "pg_server_version_num": 160009,
     }
-    (tmp_path / "run-meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    if run_scope is not None:
+        meta["run_scope"] = run_scope
+    if selected_labels is not None:
+        meta["selected_labels"] = selected_labels
+    (directory / "run-meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    return meta
+
+
+def _write_synthetic_group(
+    directory: Path,
+    label: str,
+    *,
+    exit_code: int | None = 0,
+    passed: int = 0,
+    failed: int = 0,
+    setup_error: int = 0,
+    skipped: int = 0,
+    teardown_error: int = 0,
+    sampler_stopped: list[bool] | None = None,
+    properties: dict | None = None,
+    extra_jsonl_field: dict | None = None,
+    write_receipt: bool | None = None,
+    session_exitstatus: int | None = None,
+    node_ref: str | None = None,
+) -> None:
+    spec = MATRIX_GROUP_BY_LABEL[label]
+    if node_ref is None:
+        node_ref = hashlib.sha256(MATRIX_NODES[0].encode()).hexdigest()
+    cases = [
+        {
+            "name": f"test_case_{idx}",
+            "outcome": "failure" if failed else "passed",
+            "properties": properties or {},
+        }
+        for idx in range(max(1, passed + failed + setup_error + skipped))
+    ]
     exit_record = {
-        "label": "candidate-controls",
+        "label": label,
         "source": CANDIDATE_SHA,
         "probe_sha256": "a" * 64,
-        "tooling_test_sha256": None,
+        "tooling_test_sha256": "b" * 64 if label == "tooling" else None,
         "delay_ms": 0,
-        "sampler": "live",
-        "exit_code": 1,
-        "elapsed_seconds": 12.3,
-        "waited_for_quiet_seconds": 5.0,
-        "host_cpu_busy_percent": 50.0,
-        "cpu_pressure_some_percent": 20.0,
+        "sampler": "live" if spec["expects_plugin_receipt"] else "not_loaded",
+        "exit_code": exit_code,
+        "elapsed_seconds": 1.0,
+        "waited_for_quiet_seconds": 0.0,
+        "host_cpu_busy_percent": 20.0,
+        "cpu_pressure_some_percent": 5.0,
         "load_before": [1.0, 1.0, 1.0],
         "load_after": [1.0, 1.0, 1.0],
-        "node_refs": {node_ref: node},
-        "counts": {"passed": 0, "failure": 1, "setup_error": 0, "skipped": 0},
-        "cases": [
-            {
-                "name": "test_case",
-                "outcome": "failure",
-                "properties": {
-                    "parser_engineering_database": '{"name": "oday_native_parser_p_123", "oid": 99}',
-                    "parser_normal_close_observations": '[{"sessions": [{"pid": 42}]}]',
-                    "parser_normal_close_drain_seconds": "0.123",
-                    "baseline_fault_reached": "[]",
-                    "baseline_raised_is_deadline": "True",
-                    "baseline_rollback_unchanged": "True",
-                    "parser_admission_lock_wait": json.dumps({
-                        "duration_ms": 744.5,
-                        "sqlstate": "57014",
-                        "dsn": "postgresql://postgres@127.0.0.1:5432/postgres",
-                        "pid": 42,
-                    }),
-                },
-            }
-        ],
+        "node_refs": {node_ref: MATRIX_NODES[0]},
+        "counts": {
+            "passed": passed,
+            "failure": failed,
+            "setup_error": setup_error,
+            "skipped": skipped,
+        },
+        "cases": cases,
     }
-    (tmp_path / "candidate-controls-exit.json").write_text(json.dumps(exit_record), encoding="utf-8")
-    jsonl_path = tmp_path / "candidate-controls.jsonl"
-    jsonl_path.write_text(
-        json.dumps({"type": "test", "node_ref": node_ref, "operations": [], "sampler": {"attempts": 1, "stopped": True, "errors": []}}) + "\n"
-        + json.dumps({"type": "session", "exitstatus": 1, "phase_counts": {"call:failed": 1}}) + "\n",
-        encoding="utf-8",
+    (directory / f"{label}-exit.json").write_text(json.dumps(exit_record), encoding="utf-8")
+    should_write_receipt = spec["expects_plugin_receipt"] if write_receipt is None else write_receipt
+    if not should_write_receipt:
+        return
+    test_count = max(1, passed + failed + setup_error + skipped)
+    stopped_flags = sampler_stopped if sampler_stopped is not None else [True] * test_count
+    lines = []
+    for idx, stopped in enumerate(stopped_flags):
+        row = {
+            "type": "test",
+            "node_ref": node_ref,
+            "operations": [],
+            "sampler": {"attempts": 1, "stopped": stopped, "errors": []},
+        }
+        if idx == 0 and extra_jsonl_field:
+            row.update(extra_jsonl_field)
+        lines.append(json.dumps(row))
+    phase_counts = {
+        "call:passed": passed,
+        "call:failed": failed,
+        "setup:failed": setup_error,
+        "teardown:failed": teardown_error,
+        "setup:skipped": skipped,
+    }
+    lines.append(
+        json.dumps({
+            "type": "session",
+            "exitstatus": exit_code if session_exitstatus is None else session_exitstatus,
+            "phase_counts": phase_counts,
+        })
+    )
+    (directory / f"{label}.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def test_matrix_summary_enforces_allowlist_and_forbidden_token_audit(tmp_path):
+    node = MATRIX_NODES[0]
+    node_ref = hashlib.sha256(node.encode()).hexdigest()
+    _write_synthetic_meta(tmp_path, run_scope="partial", selected_labels=["candidate-controls"])
+    raw_props = {
+        "parser_engineering_database": '{"name": "oday_native_parser_p_123", "oid": 99}',
+        "parser_normal_close_observations": '[{"sessions": [{"pid": 42}]}]',
+        "parser_normal_close_drain_seconds": "0.123",
+        "baseline_fault_reached": "[]",
+        "baseline_raised_is_deadline": "True",
+        "baseline_rollback_unchanged": "True",
+        "parser_admission_lock_wait": json.dumps({
+            "duration_ms": 744.5,
+            "sqlstate": "57014",
+            "dsn": "postgresql://postgres@127.0.0.1:5432/postgres",
+            "pid": 42,
+        }),
+    }
+    _write_synthetic_group(
+        tmp_path,
+        "candidate-controls",
+        exit_code=1,
+        passed=2,
+        failed=1,
+        setup_error=0,
+        skipped=0,
+        sampler_stopped=[True, True, True],
+        properties=raw_props,
+        node_ref=node_ref,
     )
     summary = summarize_matrix_run(tmp_path)
+    assert summary["run_scope"] == "partial"
+    assert summary["selected_labels"] == ["candidate-controls"]
+    assert summary["sampling_completeness"]["selected_scope_complete"] is True
+    assert summary["sampling_completeness"]["full_matrix_complete"] is False
     assert summary["audit"] == {
         "budget_violations": 0,
         "boundary_violations": 0,
@@ -2143,6 +2448,7 @@ def test_matrix_summary_enforces_allowlist_and_forbidden_token_audit(tmp_path):
     }
     run_entry = summary["runs"][0]
     assert run_entry["exit_code"] == 1
+    assert run_entry["sampling"]["complete"] is True
     props = run_entry["cases"][0]["properties"]
     assert props == {
         "baseline_fault_reached": "[]",
@@ -2151,19 +2457,259 @@ def test_matrix_summary_enforces_allowlist_and_forbidden_token_audit(tmp_path):
         "parser_admission_lock_wait": {"duration_ms": 744.5, "sqlstate": "57014"},
     }
 
-    # Verify forbidden-token scan flags tainted jsonl receipts.
+    # Verify forbidden-token scan flags tainted jsonl receipts and fails completeness.
     tainted = tmp_path / "tainted"
-    tainted.mkdir()
-    (tainted / "run-meta.json").write_text(json.dumps(meta), encoding="utf-8")
-    (tainted / "candidate-controls-exit.json").write_text(json.dumps(exit_record), encoding="utf-8")
-    (tainted / "candidate-controls.jsonl").write_text(
-        json.dumps({"type": "test", "node_ref": node_ref, "operations": [], "sampler": {"attempts": 0, "stopped": True, "errors": []}, "leak": "secret"}) + "\n",
-        encoding="utf-8",
+    _write_synthetic_meta(tainted, run_scope="partial", selected_labels=["candidate-controls"])
+    _write_synthetic_group(
+        tainted,
+        "candidate-controls",
+        exit_code=1,
+        passed=2,
+        failed=1,
+        sampler_stopped=[True, True, True],
+        properties=raw_props,
+        extra_jsonl_field={"leak": "secret"},
+        node_ref=node_ref,
     )
     tainted_summary = summarize_matrix_run(tainted)
     assert tainted_summary["audit"]["forbidden_hits"] == [
         {"file": "candidate-controls.jsonl", "token": "secret"}
     ]
+    assert tainted_summary["sampling_completeness"]["audit_clean"] is False
+    assert tainted_summary["sampling_completeness"]["selected_scope_complete"] is False
+    assert tainted_summary["sampling_completeness"]["full_matrix_complete"] is False
+
+
+def test_matrix_summary_detects_missing_group_in_full_run(tmp_path):
+    run_dir = tmp_path / "missing-one"
+    _write_synthetic_meta(run_dir, run_scope="full", selected_labels=list(SUMMARY_ORDER))
+    for spec in MATRIX_GROUP_SPECS:
+        label = spec["label"]
+        if label == "root-regressions":
+            continue
+        expected = spec["expected_calls"] or 1
+        _write_synthetic_group(run_dir, label, exit_code=0, passed=expected)
+    summary = summarize_matrix_run(run_dir)
+    assert summary["run_scope"] == "full"
+    assert summary["missing_labels"] == ["root-regressions"]
+    assert summary["sampling_completeness"]["missing_labels"] == ["root-regressions"]
+    assert summary["sampling_completeness"]["full_matrix_complete"] is False
+    assert summary["sampling_completeness"]["selected_scope_complete"] is False
+
+    cli_dir = tmp_path / "missing-one-cli"
+    _write_synthetic_meta(cli_dir, run_scope="full", selected_labels=list(SUMMARY_ORDER))
+    for spec in MATRIX_GROUP_SPECS:
+        label = spec["label"]
+        if label == "root-regressions":
+            continue
+        expected = spec["expected_calls"] or 1
+        _write_synthetic_group(cli_dir, label, exit_code=0, passed=expected)
+    assert run_matrix_cli(["--summarize-only", "--output-dir", str(cli_dir)]) == 1
+
+
+def test_matrix_cli_rejects_unknown_label_before_creating_output(tmp_path):
+    new_dir = tmp_path / "should-not-exist"
+    with pytest.raises(SystemExit, match="Unknown matrix label"):
+        run_matrix_cli([
+            "--output-dir",
+            str(new_dir),
+            "--dsn",
+            "postgresql://postgres@127.0.0.1:5432/postgres",
+            "--archive-root",
+            str(tmp_path / "archives"),
+            "unknown-label",
+        ])
+    assert not new_dir.exists()
+
+    existing_dir = tmp_path / "existing-summary-dir"
+    _write_synthetic_meta(existing_dir, run_scope="partial", selected_labels=["baseline-0ms"])
+    with pytest.raises(SystemExit, match="Unknown matrix label"):
+        run_matrix_cli(["--summarize-only", "--output-dir", str(existing_dir), "unknown-label"])
+    assert not (existing_dir / "deidentified-summary.json").exists()
+
+
+def test_matrix_summary_flags_all_setup_errors(tmp_path):
+    _write_synthetic_meta(tmp_path, run_scope="partial", selected_labels=["baseline-0ms"])
+    _write_synthetic_group(
+        tmp_path,
+        "baseline-0ms",
+        exit_code=1,
+        passed=0,
+        failed=0,
+        setup_error=3,
+        sampler_stopped=[True, True, True],
+    )
+    assert run_matrix_cli(["--summarize-only", "--output-dir", str(tmp_path)]) == 1
+    summary = json.loads((tmp_path / "deidentified-summary.json").read_text(encoding="utf-8"))
+    rec = summary["runs"][0]
+    assert rec["sampling"]["complete"] is False
+    assert "all_setup_errors" in rec["sampling"]["reasons"]
+    assert summary["sampling_completeness"]["all_setup_error_labels"] == ["baseline-0ms"]
+    assert summary["sampling_completeness"]["selected_scope_complete"] is False
+    assert summary["sampling_completeness"]["full_matrix_complete"] is False
+
+
+def test_matrix_summary_flags_partial_calls(tmp_path):
+    _write_synthetic_meta(tmp_path, run_scope="partial", selected_labels=["candidate-2ms"])
+    _write_synthetic_group(
+        tmp_path,
+        "candidate-2ms",
+        exit_code=1,
+        passed=0,
+        failed=2,
+        setup_error=1,
+        sampler_stopped=[True, True, True],
+    )
+    assert run_matrix_cli(["--summarize-only", "--output-dir", str(tmp_path)]) == 1
+    summary = json.loads((tmp_path / "deidentified-summary.json").read_text(encoding="utf-8"))
+    rec = summary["runs"][0]
+    assert rec["sampling"]["complete"] is False
+    assert "partial_calls:2/3" in rec["sampling"]["reasons"]
+    assert summary["sampling_completeness"]["partial_call_labels"] == ["candidate-2ms"]
+    assert summary["sampling_completeness"]["selected_scope_complete"] is False
+
+
+def test_matrix_summary_separates_expected_deadline_failure_from_sampling_completeness(tmp_path):
+    _write_synthetic_meta(tmp_path, run_scope="partial", selected_labels=["baseline-4ms"])
+    _write_synthetic_group(
+        tmp_path,
+        "baseline-4ms",
+        exit_code=1,
+        passed=0,
+        failed=3,
+        setup_error=0,
+        sampler_stopped=[True, True, True],
+    )
+    assert run_matrix_cli(["--summarize-only", "--output-dir", str(tmp_path)]) == 0
+    summary = json.loads((tmp_path / "deidentified-summary.json").read_text(encoding="utf-8"))
+    rec = summary["runs"][0]
+    assert rec["test_exit"]["exit_code"] == 1
+    assert rec["test_exit"]["status"] == "nonzero"
+    assert summary["test_exit_summary"]["all_zero"] is False
+    assert summary["test_exit_summary"]["nonzero_labels"] == ["baseline-4ms"]
+    assert rec["sampling"]["complete"] is True
+    assert summary["run_scope"] == "partial"
+    assert summary["sampling_completeness"]["selected_scope_complete"] is True
+    assert summary["sampling_completeness"]["full_matrix_complete"] is False
+    assert summary["unselected_matrix_labels"] == [
+        label for label in SUMMARY_ORDER if label != "baseline-4ms"
+    ]
+
+
+def test_matrix_summary_flags_forbidden_token_and_fails_cli(tmp_path):
+    _write_synthetic_meta(tmp_path, run_scope="partial", selected_labels=["baseline-4ms"])
+    _write_synthetic_group(
+        tmp_path,
+        "baseline-4ms",
+        exit_code=1,
+        passed=0,
+        failed=3,
+        setup_error=0,
+        sampler_stopped=[True, True, True],
+        extra_jsonl_field={"db_leak": "oday_native_parser_abc"},
+    )
+    assert run_matrix_cli(["--summarize-only", "--output-dir", str(tmp_path)]) == 1
+    summary = json.loads((tmp_path / "deidentified-summary.json").read_text(encoding="utf-8"))
+    assert summary["audit"]["forbidden_hits"] == [
+        {"file": "baseline-4ms.jsonl", "token": "oday_native_parser_"}
+    ]
+    assert summary["sampling_completeness"]["audit_clean"] is False
+    assert summary["sampling_completeness"]["selected_scope_complete"] is False
+
+
+def test_matrix_cli_subprocess_exit_codes_and_pressure_abort_receipt(tmp_path, monkeypatch):
+    script = str(ROOT / "tests/tooling/test_native_intake_parser_timing.py")
+    sub_env = {**os.environ, "PYTHONPATH": str(ROOT)}
+    clean_cwd = tmp_path / "clean-cwd"
+    clean_cwd.mkdir()
+
+    ok_dir = tmp_path / "cli-ok"
+    _write_synthetic_meta(ok_dir, run_scope="partial", selected_labels=["candidate-unloaded"])
+    _write_synthetic_group(ok_dir, "candidate-unloaded", exit_code=0, passed=3)
+    res_ok = subprocess.run(
+        [sys.executable, script, "--summarize-only", "--output-dir", str(ok_dir)],
+        cwd=clean_cwd,
+        env=sub_env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
+
+    missing_dir = tmp_path / "cli-missing"
+    _write_synthetic_meta(missing_dir, run_scope="full", selected_labels=list(SUMMARY_ORDER))
+    _write_synthetic_group(missing_dir, "candidate-unloaded", exit_code=0, passed=3)
+    res_missing = subprocess.run(
+        [sys.executable, script, "--summarize-only", "--output-dir", str(missing_dir)],
+        cwd=clean_cwd,
+        env=sub_env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert res_missing.returncode == 1, res_missing.stdout + res_missing.stderr
+
+    res_unknown = subprocess.run(
+        [sys.executable, script, "--summarize-only", "--output-dir", str(ok_dir), "not-a-label"],
+        cwd=clean_cwd,
+        env=sub_env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert res_unknown.returncode != 0
+    assert "Unknown matrix label" in (res_unknown.stdout + res_unknown.stderr)
+
+    # Host-pressure timeout writes de-identified abort receipt, stops without retrying, returns 1.
+    abort_out = tmp_path / "pressure-abort"
+    executed = []
+
+    def fake_check_output(cmd, *args, **kwargs):
+        if "rev-parse" in cmd:
+            return "deadbeef\n"
+        return "160009\n"
+
+    def fake_quiet(*args, **kwargs):
+        raise TimeoutError("Host CPU pressure avg10 stayed >= 40%")
+
+    def fake_run(*args, **kwargs):
+        executed.append(args)
+        raise AssertionError("subprocess.run must not be called after quiet gate timeout")
+
+    current_module = sys.modules[__name__]
+    monkeypatch.setattr(subprocess, "check_output", fake_check_output)
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        current_module,
+        "prepare_matrix_archives",
+        lambda repo, archive_root: {"probe_sha256": "a" * 64, "rollback_harness_sha256": "c" * 64},
+    )
+    monkeypatch.setattr(current_module, "wait_for_quiet_cpu", fake_quiet)
+    monkeypatch.setattr(current_module, "_probe_sha256", lambda root: "a" * 64)
+
+    rc = run_matrix_cli([
+        "--output-dir",
+        str(abort_out),
+        "--dsn",
+        "postgresql://postgres@127.0.0.1:5432/postgres",
+        "--archive-root",
+        str(tmp_path / "archives"),
+        "--max-cpu-psi",
+        "40",
+        "--wait-quiet-seconds",
+        "5",
+        "candidate-unloaded",
+        "candidate-sampler-off",
+    ])
+    assert rc == 1
+    assert executed == []
+    abort_receipt = json.loads((abort_out / "host-pressure-abort.json").read_text(encoding="utf-8"))
+    assert abort_receipt["label"] == "candidate-unloaded"
+    assert abort_receipt["error_class"] == "TimeoutError"
+    assert abort_receipt["max_cpu_psi"] == 40.0
+    summary = json.loads((abort_out / "deidentified-summary.json").read_text(encoding="utf-8"))
+    assert summary["missing_labels"] == ["candidate-unloaded", "candidate-sampler-off"]
+    assert summary["sampling_completeness"]["selected_scope_complete"] is False
 
 
 if __name__ == "__main__":
