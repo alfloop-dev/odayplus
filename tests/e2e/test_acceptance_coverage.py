@@ -2187,11 +2187,11 @@ def _record_over_green(tmp_path: Path, payload: dict[str, Any]) -> tuple[int, di
 
 
 def _assert_refused_with(tmp_path: Path, payload: dict[str, Any], *problems: str) -> None:
-    """The recorder names every required problem; resealing cannot hide any diagnostics."""
+    """The recorder names exactly ``problems``, and resealing cannot hide them."""
     expected = [f"{SINGLE_CASE}: {problem}" for problem in problems]
     exit_code, artifact = _record_over_green(tmp_path, payload)
     assert exit_code == 1
-    assert all(problem in artifact["integrity_errors"] for problem in expected)
+    assert artifact["integrity_errors"] == expected
     assert validate_raw_artifact(artifact, "playwright", require_success=False) == []
     assert "raw playwright carries integrity errors" in validate_raw_artifact(
         artifact, "playwright"
@@ -2403,8 +2403,14 @@ _MISMATCH = "attempt 0 error does not match the first entry of errors"
         ({"error": {"message": "boom"}}, _MISMATCH),
         ({"error": {}, "errors": [{"message": "boom"}]}, _MISMATCH),
         ({"error": {"message": "boom"}, "errors": [{"message": "boom and more"}]}, _MISMATCH),
-        ({"error": {"message": "boom"}, "errors": ["boom"]}, _MISMATCH),
-        ({"error": {"message": ["boom"]}, "errors": [{"message": "boom"}]}, _MISMATCH),
+        (
+            {"error": {"message": "boom"}, "errors": ["boom"]},
+            ("attempt 0 errors[0] must be an object", _MISMATCH),
+        ),
+        (
+            {"error": {"message": ["boom"]}, "errors": [{"message": "boom"}]},
+            ("attempt 0 error.message must be a string", _MISMATCH),
+        ),
         (
             {
                 "error": {"message": "Error: boom", "stack": _STACK},
@@ -2468,7 +2474,7 @@ _MISMATCH = "attempt 0 error does not match the first entry of errors"
     ],
 )
 def test_playwright_error_is_the_first_of_errors(
-    tmp_path: Path, fields: dict[str, Any], problem: str | None
+    tmp_path: Path, fields: dict[str, Any], problem: str | tuple[str, ...] | None
 ) -> None:
     payload = _single_playwright_payload(
         declared="unexpected",
@@ -2476,7 +2482,8 @@ def test_playwright_error_is_the_first_of_errors(
         stats={"expected": 0, "skipped": 0, "unexpected": 1, "flaky": 0},
     )
     if problem:
-        _assert_refused_with(tmp_path, payload, problem)
+        problems = (problem,) if isinstance(problem, str) else problem
+        _assert_refused_with(tmp_path, payload, *problems)
         return
     exit_code, artifact = _record_over_green(tmp_path, payload)
     assert exit_code == 1
@@ -3987,6 +3994,7 @@ def test_full_playwright_report_checks_retry_and_errors_on_later_attempts_and_ke
     )
     full_flaky["config"] = {"version": "1.61.1", "projects": [{"name": "chromium", "id": "chromium"}]}
     full_flaky["errors"] = []
+    full_flaky["suites"][0]["specs"][0]["ok"] = True
     _single_test(full_flaky)["projectId"] = "chromium"
     results, _counts_out, errors = parse_playwright_payload(full_flaky)
     assert results[0]["status"] == "malformed"
