@@ -2,7 +2,7 @@
 
 > 資料標示：**SIMULATED**。只涉及 dev 的合成訂單。
 > 性質：2026-12-29 事後唯讀收證。只讀 GitHub Actions 日誌、git 與任務卡，沒有觸發 workflow、沒有連線 dev、沒有變更停止標籤。
-> 狀態：**第 58 步未執行，本卡未完成。**
+> 狀態：第 1 至 8 節寫於第 58 步派出之前。第 58 步已在 2026-12-29T21:32Z 派出，**結果尚未讀回，本卡未完成**，見第 9 節。
 
 核准依據見 [approval-record.md](approval-record.md)，操作規則見[操作手冊](../ODP-DEV-ORDER-RUN-SETTLEMENT-261223/README.md)。逐步的完整欄位在 [run-receipts.json](run-receipts.json)；核准人姓名不在本次兩份檔案重複列出。
 
@@ -79,6 +79,8 @@ SECTION6 五項在 35 步都是 0：`new_unsettled_runs`、`targets_still_unsett
 7. **更正卡上紀錄**：25–32 批的 run job 由 07:39:05Z 開始，卡上寫 07:37:14Z。最後一次 check 的卡上紀錄寫「由原 92 筆歸零」；92 是手冊的推算值，本卡日誌能證明的是 70 → 0。
 
 ## 6. 第 58 步停止原因與剩餘工作
+
+> 本節是第 58 步派出之前的狀態，後續見第 9 節。
 
 第 58 步是每日證明，**沒有派出**。2026-12-29 查證，前置仍未滿足：
 
@@ -175,3 +177,47 @@ SECTION6 五項在 35 步都是 0：`new_unsettled_runs`、`targets_still_unsett
 **先前那一項失敗的檢查**：`98ec6adf98` 唯一失敗的是 commit status `task-review-gate`，內容為「Review rejected or reopened. Task status is in_progress」，由退回審查造成。該提交的 CI check run 沒有失敗，只有成功或依條件略過。
 
 **審查者需知**：任務卡 2026-12-27T04:54Z 的紀錄由 Codex 寫入，內容是已送出唯讀 check 52059073485；05:02Z 的讀回也由 Codex 記錄。Codex 不是本 PR 的作者，但這一筆由 Codex 自行複核時並非完全獨立。可以改看不由它記錄的兩份日誌：52046734122（未結清 70 → 69）與 52065075871（開始時 69 筆、時鐘摘要相同）。
+
+## 9. 第 58 步：派出前核對與派出紀錄
+
+> 狀態：**已派出一次，結果尚未讀回。請勿重派。**
+
+**派出前的唯讀 check**：[52615324917](https://github.com/alfloop-dev/odayplus/actions/runs/52615324917/job/162818380977)，attempt 1，2026-12-29T21:20Z 讀回。任務卡由 Orchestrator 記錄這次 check；本文件沒有追查派出者。
+
+| 項目 | 讀回值 |
+|---|---|
+| RESULT | `RESULT: OK (read-only; source orders complete)` |
+| 完成步驟、`next_step` | 1–57、58 |
+| 未結清 | 0 筆 |
+| `unsettled_not_in_plan`、`planned_but_not_recorded` | 都是空的 |
+| 145 筆來源訂單 | 缺 0、內容不同 0 |
+| 5 筆原 run、5 筆核准結清 | 與 check 52187437923 逐項相同，沒有撤回 |
+| 訂單時鐘 | 34,534 筆，摘要 `de1f1a58cc6f6fef53bc542bff1c93f0173ee97548de0fa3d15f8aff0ac8b13e` |
+| 日誌 SHA-256 | `47d9bd614db87ea9fa6cd7bfe9962902ca71b431c08d47095a4d156878919501` |
+
+- 訂單時鐘比 34,451 筆多 83 筆，等於 12-28 與 12-29 兩次每日餵送的 45 筆加 38 筆。摘要不能證明原有 34,451 筆未變。
+- 未結清仍是 0，表示第 6 節所說的兩次餵送沒有留下未結清 run。
+
+**派出條件**（2026-12-29T21:32:51Z，與派出在同一個指令內查詢）
+
+| 條件 | 查到 |
+|---|---|
+| 工具版本 | `seed-dev-data-backfill` 為 `ebd44ba3822505611411a8596c9b8e879d32bdc2`，即 PR #2269 的合併提交，含 `887515ea969e40ca783013206d67f0d584d56f78`；離線檢查 [52564844910](https://github.com/alfloop-dev/odayplus/actions/runs/52564844910) 成功 |
+| dev 程式 | `1159b5cddabd20ef75854038305b0b2706fc83b8`，與 check 載入的相同 |
+| 停止標籤 | 不存在 |
+| 其他載入 | 沒有未結束的 seed、gapfill 或 Forecast 執行；最新的重讀 workflow run 就是上面的 check |
+| 每日餵送 | 12-29 已完成，下一次是 12-30T02:15Z |
+
+**派出**：[52618389699](https://github.com/alfloop-dev/odayplus/actions/runs/52618389699)，2026-12-29T21:32:54Z 建立，由看板 worker Claude 單獨派出一次。
+
+- 輸入：`operation=reread`、`from_step=58`、`to_step=58`、`recover_run_id` 空白，確認字串 `reread 58-58`。
+- 核准欄位沿用 approval-record.md 第 4 節，佐證是 `f209ffa3f1` 的固定網址，記錄人 `Claude`。理由是 `ODP-DEV-ORDER-RUN-EXECUTION-261227 step 58 daily proofs`。
+- `gate` 成功，寫入 job [162826922338](https://github.com/alfloop-dev/odayplus/actions/runs/52618389699/job/162826922338) 於 21:34:07Z 開始。
+- 預估 23:00–23:30Z 完成。這是依手冊的約 1.5 小時推估，不是實測。
+
+**接回時**
+
+1. 只讀回 52618389699：attempt、RESULT、SECTION6 五項、未結清與訂單時鐘。`PAUSED` 不算完成。
+2. 任何失敗、拒絕、差異不為零、新的未結清或要求 `recover_run_id`，都停止並回報使用者，不重試。
+3. `RESULT: OK (steps 58-58 complete)` 之後才跑一次唯讀 check，預期完成 1–58、未結清 0。
+4. 補上結果與日誌 SHA-256，交 Pi 獨審，再回寫 `ODP-PRODUCTION-MODEL-REGISTRY-001`。

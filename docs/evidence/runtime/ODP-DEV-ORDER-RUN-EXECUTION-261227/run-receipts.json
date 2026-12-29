@@ -1859,6 +1859,116 @@
      "revoked_at": null
     }
    ]
+  },
+  {
+   "actions_run": 52615324917,
+   "attempt": 1,
+   "url": "https://github.com/alfloop-dev/odayplus/actions/runs/52615324917",
+   "run_job": 162818380977,
+   "gate_job": 162815793593,
+   "offline_check": "skipped",
+   "tool_commit": "ebd44ba3822505611411a8596c9b8e879d32bdc2",
+   "dev_code_commit": "1159b5cddabd20ef75854038305b0b2706fc83b8",
+   "operation": "check",
+   "run_job_started": "2026-12-29T21:19:31Z",
+   "run_job_completed": "2026-12-29T21:20:39Z",
+   "gate_result": "RESULT: OK (gate)",
+   "result": "RESULT: OK (read-only; source orders complete)",
+   "result_at": "2026-12-29T21:20:33.7774887Z",
+   "next_step": 58,
+   "complete": "1-57",
+   "unsettled": 0,
+   "order_clocks": {
+    "orders": 34534,
+    "sha256": "de1f1a58cc6f6fef53bc542bff1c93f0173ee97548de0fa3d15f8aff0ac8b13e"
+   },
+   "unsettled_not_in_plan": [],
+   "planned_but_not_recorded": [],
+   "source_gap": {
+    "missing": 0,
+    "expected": 145,
+    "different_content": 0,
+    "source_ids": []
+   },
+   "original_runs": [
+    [
+     "4d1e4c36-fa3d-47fa-806c-c932117e5a8b",
+     "RUNNING",
+     "fd834765c6cba2ef681d07d7ab95635aed6eb1b4f870efc93490f6e754308158"
+    ],
+    [
+     "80c261e1-7dc6-49e8-b42d-6314527d5c56",
+     "RUNNING",
+     "a5ed582bc7c2f99eda533ad05e369112c943996fffa692b3c80449c83fa23764"
+    ],
+    [
+     "9903ec60-76d5-464c-a939-b1ea1b45dd3b",
+     "RECONCILIATION_FAILED",
+     "4bddd02b852177998d2bd0e6124a84df13a0fb060c37821524dac26acd16994e"
+    ],
+    [
+     "a6a6ee0e-7a60-42d8-abe3-b4311658496d",
+     "RECONCILIATION_FAILED",
+     "c82c4a75f858dc83ace6d0f6619246a027c36151ade4c0cd377cde0d35712b41"
+    ],
+    [
+     "d665b471-3585-43d1-bf11-b40ffe5d6292",
+     "FAILED",
+     "fe17c8349294e641c5ddf30ad5bcea771c48d5394b7d586d1e6523ecc32e8d43"
+    ]
+   ],
+   "settlement_approvals": [
+    {
+     "run_id": "d665b471-3585-43d1-bf11-b40ffe5d6292",
+     "completion_run_id": "941832b2-8754-425d-98bc-2020999a89bc",
+     "run_status": "FAILED",
+     "evidence": "https://github.com/alfloop-dev/odayplus/pull/2170",
+     "approved_at": "2026-12-26 03:58:05+00:00",
+     "recorded_by": "Antigravity",
+     "recorded_at": "2026-12-26 18:37:16.234918+00:00",
+     "revoked_at": null
+    },
+    {
+     "run_id": "80c261e1-7dc6-49e8-b42d-6314527d5c56",
+     "completion_run_id": "19788bb4-ac99-4c49-8650-70684024183e",
+     "run_status": "RUNNING",
+     "evidence": "https://github.com/alfloop-dev/odayplus/blob/f209ffa3f12802e38ade4133ef8ab44d0135b815/docs/evidence/runtime/ODP-DEV-ORDER-RUN-EXECUTION-261227/approval-record.md",
+     "approved_at": "2026-12-26 21:50:48+00:00",
+     "recorded_by": "Antigravity2",
+     "recorded_at": "2026-12-27 07:01:37.568231+00:00",
+     "revoked_at": null
+    },
+    {
+     "run_id": "9903ec60-76d5-464c-a939-b1ea1b45dd3b",
+     "completion_run_id": "dd967188-1dd4-4a14-8d63-fa9c40b1790d",
+     "run_status": "RECONCILIATION_FAILED",
+     "evidence": "https://github.com/alfloop-dev/odayplus/blob/f209ffa3f12802e38ade4133ef8ab44d0135b815/docs/evidence/runtime/ODP-DEV-ORDER-RUN-EXECUTION-261227/approval-record.md",
+     "approved_at": "2026-12-26 21:50:48+00:00",
+     "recorded_by": "Antigravity",
+     "recorded_at": "2026-12-27 18:37:13.748065+00:00",
+     "revoked_at": null
+    },
+    {
+     "run_id": "a6a6ee0e-7a60-42d8-abe3-b4311658496d",
+     "completion_run_id": "f485cd87-4734-4f93-be9f-a4b325cca817",
+     "run_status": "RECONCILIATION_FAILED",
+     "evidence": "https://github.com/alfloop-dev/odayplus/blob/f209ffa3f12802e38ade4133ef8ab44d0135b815/docs/evidence/runtime/ODP-DEV-ORDER-RUN-EXECUTION-261227/approval-record.md",
+     "approved_at": "2026-12-26 21:50:48+00:00",
+     "recorded_by": "Antigravity",
+     "recorded_at": "2026-12-27 21:59:45.365134+00:00",
+     "revoked_at": null
+    },
+    {
+     "run_id": "4d1e4c36-fa3d-47fa-806c-c932117e5a8b",
+     "completion_run_id": "783e370e-dec5-4fde-b9f8-18c4a25be981",
+     "run_status": "RUNNING",
+     "evidence": "https://github.com/alfloop-dev/odayplus/blob/f209ffa3f12802e38ade4133ef8ab44d0135b815/docs/evidence/runtime/ODP-DEV-ORDER-RUN-EXECUTION-261227/approval-record.md",
+     "approved_at": "2026-12-26 21:50:48+00:00",
+     "recorded_by": "Antigravity",
+     "recorded_at": "2026-12-27 22:10:23.739867+00:00",
+     "revoked_at": null
+    }
+   ]
   }
  ]
 }
