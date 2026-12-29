@@ -204,6 +204,8 @@ REQUIRED_TOKENS = {
         "ignore_changes = [backend]",
         "prevent_destroy = true",
         'web_lb_name    = "${local.name_prefix}-web-lb"',
+        "log_config {",
+        "sample_rate = 1.0",
     },
     "modules/runtime_foundation/network.tf": {
         'resource "google_compute_network" "runtime"',
