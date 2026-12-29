@@ -2653,6 +2653,9 @@ test.describe("Operator shared header layout", () => {
     await expect(page).toHaveURL((url) => url.searchParams.get("tab") === "candidates"
       && url.searchParams.get("candidate") === "CS-1001");
     await expect(page.getByTestId("candidate-row-CS-1001")).toHaveAttribute("data-active", "true");
+    // The candidate page re-reads the relation. Let that read finish here, or
+    // its failure at teardown is reported against the next test.
+    await page.unrouteAll({ behavior: "wait" });
 
     await testInfo.attach("radar-vs-listings-alias-3widths.json", {
       body: JSON.stringify({
