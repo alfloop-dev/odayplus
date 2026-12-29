@@ -2543,7 +2543,8 @@ def test_visual_audit_runbook_setting_failure_makes_zero_calls(
     tmp_path: Path, field: str, old_value: str,
 ) -> None:
     # A real pre-existing exported readonly variable, not an emulated export result.
-    block = f"readonly -x {field}={shlex.quote(old_value)}\n{_runbook_command_block()}"
+    block = (f"export {field}={shlex.quote(old_value)}\nreadonly {field}\n"
+             f"{_runbook_command_block()}")
     result, calls, sent = _run_runbook(tmp_path, block=block)
     assert result.returncode != 0
     assert calls == []
@@ -2671,8 +2672,11 @@ def test_visual_audit_runbook_normalized_empty_username_makes_zero_requests(
     _assert_runbook_output_is_deidentified(result)
 
 
-def test_visual_audit_runbook_refuses_an_invalid_candidate_before_signing_in(tmp_path: Path) -> None:
-    result, calls, sent = _run_runbook(tmp_path, expected_sha=RUNBOOK_OTHER_SHA.upper())
+@pytest.mark.parametrize("expected_sha", [RUNBOOK_OTHER_SHA.upper(), "", "a" * 39, "a" * 41, " " * 40])
+def test_visual_audit_runbook_refuses_an_invalid_candidate_before_signing_in(
+    tmp_path: Path, expected_sha: str,
+) -> None:
+    result, calls, sent = _run_runbook(tmp_path, expected_sha=expected_sha)
 
     assert (result.returncode, calls, sent) == (1, ["preflight"], [])
     assert result.stderr.strip() == "STOP: expected_sha=invalid"
