@@ -1766,6 +1766,7 @@ def test_playwright_empty_suites_still_reports_top_level_errors() -> None:
     ],
 )
 def test_playwright_payload_valid_status_matrix(
+    tmp_path: Path,
     declared: str,
     expected: str,
     attempt_statuses: list[str],
@@ -1781,11 +1782,77 @@ def test_playwright_payload_valid_status_matrix(
         ],
         stats=expected_stats,
     )
-    results, counts, errors = parse_playwright_payload(payload)
-    assert errors == []
-    assert len(results) == 1
-    assert results[0]["status"] == expected_result
-    assert counts["total_tests"] == 1
+    spec = payload["suites"][0]["specs"][0]
+    # Playwright writes ok=false only for "unexpected"; older inputs omit the field.
+    real_ok = declared != "unexpected"
+    for ok_field in ({}, {"ok": real_ok}):
+        spec.pop("ok", None)
+        spec.update(ok_field)
+        results, counts, errors = parse_playwright_payload(payload)
+        assert errors == []
+        assert len(results) == 1
+        assert results[0]["status"] == expected_result
+        assert counts["total_tests"] == 1
+
+    # The recorder applies the same reading over an earlier green artifact, even
+    # when the runner itself claims exit 0.
+    source = {"commit_sha": "a" * 40, "tree_sha": "b" * 40}
+    payload_path = tmp_path / "payload.json"
+    output_path = tmp_path / "raw_playwright_results.json"
+    argv = _recorder_argv(payload_path, output_path, source=source)
+    payload_path.write_text(json.dumps(_single_playwright_payload()), encoding="utf-8")
+    assert record_playwright_main(argv) == 0
+    payload_path.write_text(json.dumps(payload), encoding="utf-8")
+    assert record_playwright_main(argv) == (0 if expected_result == "passed" else 1)
+    artifact = json.loads(output_path.read_text(encoding="utf-8"))
+    assert [item["status"] for item in artifact["results"]] == [expected_result]
+    assert artifact["integrity_errors"] == []
+
+    spec["ok"] = not real_ok
+    assert parse_playwright_payload(payload)[2] == [
+        "tests/e2e/example.spec.ts::single case: "
+        f"spec ok={not real_ok} contradicts test statuses [{declared!r}]"
+    ]
+
+
+@pytest.mark.parametrize(
+    "bad_ok,expected_type",
+    [(None, "NoneType"), ("true", "str"), (1, "int"), (0, "int"), ([True], "list"), ({}, "dict")],
+)
+def test_playwright_payload_rejects_non_boolean_spec_ok(bad_ok: Any, expected_type: str) -> None:
+    payload = _single_playwright_payload()
+    payload["suites"][0]["specs"][0]["ok"] = bad_ok
+    assert parse_playwright_payload(payload)[2] == [
+        "tests/e2e/example.spec.ts::single case: "
+        f"spec ok must be a boolean, got {expected_type}"
+    ]
+
+
+def test_playwright_spec_ok_is_checked_against_every_test_in_the_spec() -> None:
+    payload = _single_playwright_payload(
+        stats={"expected": 1, "skipped": 0, "unexpected": 0, "flaky": 0}
+    )
+    spec = payload["suites"][0]["specs"][0]
+    second = copy.deepcopy(spec["tests"][0])
+    second.update(status="unexpected", projectName="firefox")
+    second["results"][0]["status"] = "failed"
+    spec["tests"].append(second)
+
+    contradiction = "contradicts test statuses ['expected', 'unexpected']"
+    spec["ok"] = True
+    assert any(f"spec ok=True {contradiction}" in e for e in parse_playwright_payload(payload)[2])
+    spec["ok"] = False
+    errors = parse_playwright_payload(payload)[2]
+    assert not any("spec ok" in e for e in errors)
+    # A second project result for one test id stays rejected on its own.
+    assert any("duplicate normalized Playwright test id" in e for e in errors)
+
+    # An unreadable status is reported once, by the status check itself.
+    second["status"] = ["unexpected"]
+    spec["tests"] = [second]
+    errors = parse_playwright_payload(payload)[2]
+    assert any("test status must be a string, got list" in e for e in errors)
+    assert not any("spec ok" in e for e in errors)
 
 
 def test_sibling_validators_handle_unhashable_types_without_crashing(tmp_path: Path) -> None:
@@ -1992,6 +2059,108 @@ def test_record_playwright_results_unprocessable_payload_removes_stale_green(
     assert record_playwright_main(_recorder_argv(payload_path, output_path, source=source)) == 1
     assert not output_path.exists()
     assert "missing or malformed" in capsys.readouterr().err
+
+
+def _checked_in_playwright_report() -> str:
+    """A complete report Playwright 1.61.1 wrote, as the recorder first received it."""
+    artifact = json.loads((ROOT / RAW_PLAYWRIGHT_PATH).read_text(encoding="utf-8"))
+    return json.dumps(artifact["payload"], ensure_ascii=False)
+
+
+@pytest.mark.parametrize(
+    "original,replacement,expected_error",
+    [
+        pytest.param(
+            '"errors": [], "stats"',
+            '"errors": [{"message": "globalTeardown failed"}], "errors": [], "stats"',
+            "duplicate JSON key 'errors'",
+            id="teardown-error-then-empty-errors",
+        ),
+        pytest.param(
+            '"stats": {',
+            '"stats": {"unexpected": 1, ',
+            "duplicate JSON key 'unexpected'",
+            id="stats",
+        ),
+        pytest.param(
+            '"status": "passed"',
+            '"status": "failed", "status": "passed"',
+            "duplicate JSON key 'status'",
+            id="attempt-status",
+        ),
+        pytest.param(
+            '"ok": true',
+            '"ok": false, "\\u006fk": true',
+            "duplicate JSON key 'ok'",
+            id="spec-ok-escaped",
+        ),
+        pytest.param(
+            '"duration": 2931',
+            '"duration": 1e400',
+            "JSON number 1e400 is outside the finite range",
+            id="overflow",
+        ),
+        pytest.param(
+            '"duration": 2931',
+            '"duration": -1e400',
+            "JSON number -1e400 is outside the finite range",
+            id="negative-overflow",
+        ),
+        pytest.param(
+            '"duration": 2931',
+            '"duration": -Infinity',
+            "non-standard JSON constant -Infinity",
+            id="negative-infinity",
+        ),
+    ],
+)
+def test_record_playwright_results_refuses_reports_that_lose_evidence_when_decoded(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    original: str,
+    replacement: str,
+    expected_error: str,
+) -> None:
+    source = {"commit_sha": "a" * 40, "tree_sha": "b" * 40}
+    payload_path = tmp_path / "payload.json"
+    output_path = tmp_path / "raw_playwright_results.json"
+    argv = _recorder_argv(payload_path, output_path, source=source)
+    report = _checked_in_playwright_report()
+    payload_path.write_text(report, encoding="utf-8")
+    assert record_playwright_main(argv) == 0
+    artifact = json.loads(output_path.read_text(encoding="utf-8"))
+    assert validate_raw_artifact(artifact, "playwright", require_success=True) == []
+
+    assert original in report
+    payload_path.write_text(report.replace(original, replacement, 1), encoding="utf-8")
+    assert record_playwright_main(argv) == 1
+    assert not output_path.exists()
+    assert expected_error in capsys.readouterr().err
+
+
+def test_record_playwright_results_rejects_contradictory_spec_ok_in_real_report(
+    tmp_path: Path,
+) -> None:
+    source = {"commit_sha": "a" * 40, "tree_sha": "b" * 40}
+    payload_path = tmp_path / "payload.json"
+    output_path = tmp_path / "raw_playwright_results.json"
+    argv = _recorder_argv(payload_path, output_path, source=source)
+    report = _checked_in_playwright_report()
+    payload_path.write_text(report, encoding="utf-8")
+    assert record_playwright_main(argv) == 0
+
+    payload_path.write_text(report.replace('"ok": true', '"ok": false', 1), encoding="utf-8")
+    assert record_playwright_main(argv) == 1
+    # The refused run stays readable, and names the spec that contradicts itself.
+    artifact = json.loads(output_path.read_text(encoding="utf-8"))
+    assert artifact["integrity_errors"] == [
+        f"{artifact['results'][0]['test_id']}: "
+        "spec ok=False contradicts test statuses ['expected']"
+    ]
+    assert validate_raw_artifact(artifact, "playwright", require_success=False) == []
+    assert validate_raw_artifact(artifact, "playwright", require_success=True) == [
+        "raw playwright carries integrity errors"
+    ]
 
 
 def test_record_playwright_results_cli_removes_stale_output_on_bad_utf8(tmp_path: Path) -> None:

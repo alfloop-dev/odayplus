@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -74,6 +75,34 @@ def _reject_json_constant(name: str) -> object:
     raise ValueError(f"non-standard JSON constant {name}")
 
 
+def _parse_finite_float(literal: str) -> float:
+    value = float(literal)
+    if not math.isfinite(value):
+        raise ValueError(f"JSON number {literal[:40]} is outside the finite range")
+    return value
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    # json keeps only the last value of a repeated key, which would silently drop
+    # evidence such as an earlier non-empty "errors" list.
+    decoded: dict[str, object] = {}
+    for key, value in pairs:
+        if key in decoded:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        decoded[key] = value
+    return decoded
+
+
+def _decode_payload(raw: bytes) -> object:
+    """Decode the raw report, refusing anything the artifact could not retain."""
+    return json.loads(
+        raw.decode("utf-8"),
+        object_pairs_hook=_reject_duplicate_keys,
+        parse_constant=_reject_json_constant,
+        parse_float=_parse_finite_float,
+    )
+
+
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--payload", required=True, type=Path)
@@ -100,7 +129,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             # Invalidate the previous run before interpreting this one, so that no
             # later failure can leave an earlier green artifact in place.
             _remove_stale_output(args.output)
-        payload = json.loads(raw_payload.decode("utf-8"), parse_constant=_reject_json_constant)
+        payload = _decode_payload(raw_payload)
         artifact = build_artifact(
             payload,
             source_sha=args.source_sha,
@@ -118,7 +147,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(
-            json.dumps(artifact, ensure_ascii=False, indent=2) + "\n",
+            json.dumps(artifact, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
             encoding="utf-8",
         )
     except (OSError, ValueError, RecursionError) as exc:

@@ -474,6 +474,29 @@ def _playwright_result_status(test: dict[str, Any]) -> tuple[str, list[str]]:
     return last, []
 
 
+def _playwright_spec_ok_errors(spec: dict[str, Any], tests: list[Any]) -> list[str]:
+    """Check ``spec.ok`` against the outcomes Playwright derives it from.
+
+    Playwright's ``TestCase.ok()`` is false only for the ``unexpected`` outcome.
+    Each declared status is itself checked against its attempts, so a spec holding
+    an unreadable one is already rejected and only the type of ``ok`` matters.
+    """
+    if "ok" not in spec:
+        return []
+    ok = spec["ok"]
+    if not isinstance(ok, bool):
+        return [f"spec ok must be a boolean, got {type(ok).__name__}"]
+    declared = [test.get("status") if isinstance(test, dict) else None for test in tests]
+    if any(
+        not isinstance(status, str) or status not in PLAYWRIGHT_DECLARED_STATUSES
+        for status in declared
+    ):
+        return []
+    if ok != ("unexpected" not in declared):
+        return [f"spec ok={ok} contradicts test statuses {declared!r}"]
+    return []
+
+
 def parse_playwright_payload(
     payload: Any,
 ) -> tuple[list[dict[str, Any]], dict[str, int], list[str]]:
@@ -550,6 +573,10 @@ def parse_playwright_payload(
             if not isinstance(tests, list) or not tests:
                 errors.append(f"{normalized_file}::{title} has zero project results")
                 continue
+            errors.extend(
+                f"{normalized_file}::{title}: {item}"
+                for item in _playwright_spec_ok_errors(spec, tests)
+            )
             for test in tests:
                 if not isinstance(test, dict):
                     errors.append(f"{normalized_file}::{title} has malformed test result")
