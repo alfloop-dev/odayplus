@@ -42,22 +42,28 @@ uv run python delivery_toolchain/e2e/check_chromium_prerequisites.py
 
 ```bash
 # 登入資料必須已由既有安全機制注入子程序環境；此處不設定、不覆蓋、不回顯。
-export EXPECTED_SHA="<40碼小寫commit-sha>"
-export BASE_URL="https://console-staging.oday-plus.com.tw"
+export EXPECTED_SHA="<40碼小寫commit-sha>" &&
+export BASE_URL="https://console-staging.oday-plus.com.tw" &&
 
 # 0. 擷取前必做：先確認環境獨占與帳號全可讀範圍均為虛構資料，再以同源 Web session 唯讀
 #    GET /api/v1/platform/release-identity，核對 API/Web 實際執行版本（原則同 core-ops.md §2.3 路徑 A）。
 #    --expected-sha 只是候選輸入；capture_visual_audit.mjs 在版本不符時仍會繼續探索與截圖，
-#    所以三個步驟以 && 串接：前一步明確成功（exit 0）才執行下一步，請整段一起執行，不要拆開貼上。
+#    所以變數設定及三個步驟全以 && 串接：前一步明確成功（exit 0）才執行下一步。
+#    請整段一起執行，不要拆開貼上；既有變數唯讀導致設定失敗時不得沿用舊值。
 #    本步驟會多建立一個 session，必須確認撤銷成功；憑證與 cookie 只留在記憶體，不跟隨任何導向。
 uv run python - <<'PY' &&
-import http.cookiejar, json, os, re, sys, urllib.error, urllib.request
+import http.cookiejar, json, os, re, sys, unicodedata, urllib.error, urllib.request
 
-base = os.environ.get("BASE_URL", "").rstrip("/")
+base = os.environ.get("BASE_URL", "")
 expected = os.environ.get("EXPECTED_SHA", "")
 username = os.environ.get("ODP_VISUAL_AUDIT_USERNAME", "")
 password = os.environ.get("ODP_VISUAL_AUDIT_PASSWORD", "")
-if not (base.startswith("https://") and username and password):
+# localAuth.ts 對輸入做 NFKC + ECMAScript trim，identityStore.ts 以 lower(username) 查找。
+# 不使用 Python 預設 strip（其空白範圍較廣）或 casefold（會擴大大小寫等價範圍）。
+trim_chars = "\u0009\u000a\u000b\u000c\u000d\u0020\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+lookup_username = unicodedata.normalize("NFKC", username).strip(trim_chars).lower()
+# 與 staging_lifecycle.py 的 STAGING_WEB_PUBLIC_ORIGIN 精確相同；不接受埠、路徑或其他 URL 部分。
+if not (base == "https://console-staging.oday-plus.com.tw" and lookup_username and password):
     sys.exit("STOP: input=missing_or_invalid")
 if not re.fullmatch(r"[0-9a-f]{40}", expected):
     sys.exit("STOP: expected_sha=invalid")
@@ -128,7 +134,11 @@ try:
     opener = urllib.request.build_opener(_NoRedirect)
     if not held_cookie and 400 <= login_status < 500:
         revocation = "not_needed"
-    login_ok = login_status == 200 and bool(login) and login.get("ok") is True and session_subject(login) == username
+    # /login 回傳資料庫中的 username，不一定與輸入逐字相同。
+    # 只將回傳值轉小寫與查找輸入比對，不對存放名稱再做 NFKC 或 trim（正式查找也不做）。
+    login_username = session_subject(login)
+    login_ok = (login_status == 200 and bool(login) and login.get("ok") is True
+                and login_username is not None and login_username.lower() == lookup_username)
     if login_ok and held_cookie:
         session_status, session = req("GET", "/auth/session")
         subject = session_subject(session) if session_status == 200 else None
@@ -174,6 +184,8 @@ uv run python delivery_toolchain/e2e/build_visual_approval_receipt.py \
 失敗即停與輸出規則：
 
 - 帳號密碼只由既有安全機制注入環境，不得在命令區塊內 export 佔位帳密、用文字替換注入，或啟用 shell trace。任一登入變數缺值或空值時，步驟 0 會在任何 HTTP 請求前停止，且保留已注入的原值。
+- `EXPECTED_SHA`、`BASE_URL` 的設定也必須成功；任一設定失敗（包含既有同名唯讀變數）時，預檢、擷取及收據均不執行。預檢在任何 HTTP 前精確核對 `BASE_URL == https://console-staging.oday-plus.com.tw`；拒絕其他 HTTPS 主機、直接服務網址、顯式埠（含 `:443`）、尾斜線或其他路徑、查詢、片段及使用者資訊，不清理或猜測修正輸入。
+- 登入仍原樣傳送安全注入的帳密，名稱比對才沿正式契約對輸入做 NFKC、ECMAScript 首尾空白移除與小寫查找；`/login` 的存放名稱只轉小寫，不額外正規化或移除空白，不採用 casefold。真正不同名稱仍停止並嘗試清理；名稱比對不取代後續權威 accountId 與固定 cookie 的核對。
 - 步驟 0 以 `/login` 當次簽發且適用同源路徑的 `__Host-oday_web_session` 為唯一 cookie；先以 `/auth/session` 的 HTTP `200` 與非空 accountId 確認有效，再讀版本；登出前再核對同一 accountId。版本讀回、登出前核對、登出及撤銷後讀回均固定重放同一 cookie，不採用其他 cookie 或中途 Set-Cookie。無有效 session、身分變動、登出空操作或任何無法確認的結果均不得視為撤銷成功。
 - 步驟 0 只要有一項不成立（輸入缺漏、登入失敗、session 無效或身分變動、HTTP 非 `200`、讀取失敗、版本缺失、任一側不符、session 撤銷未確認）就以非 `0` 結束，擷取與收據都不會執行；步驟 1 失敗時不產生收據。整段的退出碼就是首個失敗步驟的退出碼。
 - 步驟 0 只輸出 HTTP 狀態（`0` 代表連線或讀取失敗）與 `match`／`mismatch`／`missing`／`confirmed`／`unconfirmed`／`not_needed`（登入被拒、未建立 session）分類，不回顯伺服器回傳的版本值、回應內容、例外訊息、帳號、密碼或 cookie。需要實際版本值時，依 [core-ops.md](core-ops.md) §2.3 路徑 A 在瀏覽器讀回，不要改成把回應印出來。
