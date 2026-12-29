@@ -2762,6 +2762,48 @@ def _franchise_reports_in_scope(
     return True
 
 
+def _franchise_report_reason_digest(
+    metadata: Mapping[str, Any],
+    rows: Any,
+    *,
+    report_id: Any,
+    store_id: Any,
+    subject_id: Any,
+    correlation_id: Any,
+    outcomes: Mapping[str, Any],
+) -> str:
+    """The event's ``reasonDigest``, or ``""`` unless the own-store report proves it.
+
+    Every store in a tenant can list its platform events, so the event carries a
+    digest and never the text. The text is read from the one durable report the
+    event names, and must be the report the scope authorized.
+    """
+
+    matched = (
+        [row for row in rows if row.get("reportId") == report_id]
+        if _nonempty_str(report_id) and _object_rows(rows)
+        else []
+    )
+    if len(matched) != 1 or not _franchise_reports_in_scope(
+        matched, store_id=store_id, subject_id=subject_id
+    ):
+        return ""
+    row, digest = matched[0], metadata.get("reasonDigest")
+    if (
+        not _nonempty_str(row.get("message"))
+        or not _nonempty_str(correlation_id)
+        or row.get("correlationId") != correlation_id
+        or any(metadata.get(key) != row.get(key) for key in ("reportId", "storeId", "category"))
+        or outcome_content_digest({key: row.get(key) for key in ("category", "message")})
+        != outcomes.get("report_content_digest")
+        or not isinstance(digest, str)
+        or digest != outcome_content_digest({"reason": row["message"]})
+        or digest != outcomes.get("report_reason_digest")
+    ):
+        return ""
+    return digest
+
+
 #: Fields only the issue itself carries; a refusal that has one has served content.
 STORE_OPS_ISSUE_CONTENT_KEYS = frozenset({
     "issue", "tenantId", "storeId", "severity", "ownerRoleId", "ownerName", "slaDueAt",
@@ -11725,6 +11767,16 @@ class JourneyRunner:
                         "authorization_action": authorization["action"],
                         "authorization_resource": authorization["resource"],
                     }
+                    if self.spec.journey_id == "franchise" and step.name == "report":
+                        candidate["reason_digest"] = _franchise_report_reason_digest(
+                            meta,
+                            self.after_payload.get("reports"),
+                            report_id=self.captured.get("report_id"),
+                            store_id=self.scope.records.get("store_id"),
+                            subject_id=self.scope.account_ids.get("primary"),
+                            correlation_id=correlation_id,
+                            outcomes=_as_dict(scope_receipt.get("authorized_outcomes")),
+                        )
                     if self.spec.journey_id == "expansion" and step.name in {"solve", "submit", "decide"}:
                         candidate["scenario_id"] = (
                             meta.get("scenarioId") if step.name == "solve" else meta.get("scenario_id")
@@ -11750,7 +11802,11 @@ class JourneyRunner:
                         matched_ref = candidate
                         native_gap = ""
                         break
-                    gaps = [key for key in ("actor", "action", "entity", "reason") if not candidate[key]]
+                    # A digest-only event is judged on its digest; its text is never a gap.
+                    reason_key = "reason_digest" if expected.reason_as_digest_only else "reason"
+                    gaps = [
+                        key for key in ("actor", "action", "entity", reason_key) if not candidate[key]
+                    ]
                     if candidate["actor"] == "system":
                         gaps.insert(0, "authenticated actor")
                     if expected.require_decision_id and not candidate.get("decision_id"):
@@ -12793,6 +12849,7 @@ def expected_audit_binding(
             event_type_prefix="operator.shell.franchisee.report",
             reason_digest=str(outcomes.get("report_reason_digest") or "") or None,
             require_reason_digest=True,
+            reason_as_digest_only=True,
             allowed_outcomes=frozenset({"accepted"}),
         )
     if spec.journey_id == "intake" and step.name == "decide":

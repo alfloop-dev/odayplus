@@ -535,26 +535,98 @@ def test_write_response_only_audit_cannot_pass_runner_or_full_gate(
 
 @pytest.mark.parametrize(
     "tamper_kind",
-    ["actor", "action", "resource", "reason", "correlation_id"],
+    [
+        "actor", "action", "resource", "correlation_id", "outcome", "event_type",
+        "tenant_id", "storeId", "reportId", "category", "reasonDigest",
+        "digest_missing", "digest_not_text", "text_instead_of_digest", "text_beside_digest",
+    ],
 )
 def test_platform_audit_field_mismatch_fails_runner_and_gate(tamper_kind: str) -> None:
+    text = fixtures.scope_document()["journeys"]["franchise"]["writes"]["report"]["body"]["message"]
+
+    def tamper(event: dict[str, Any]) -> None:
+        metadata = event["metadata"]
+        if tamper_kind == "tenant_id":
+            metadata["tenant_id"] = fixtures.FOREIGN_TENANT
+        elif tamper_kind == "reasonDigest":
+            metadata["reasonDigest"] = fixtures.bj.outcome_content_digest({"reason": "another text"})
+        elif tamper_kind == "digest_not_text":
+            metadata["reasonDigest"] = [metadata["reasonDigest"]]
+        elif tamper_kind in {"storeId", "reportId", "category"}:
+            metadata[tamper_kind] = "tampered"
+        elif tamper_kind in {"digest_missing", "text_instead_of_digest"}:
+            metadata.pop("reasonDigest")
+        elif tamper_kind != "text_beside_digest":
+            event[tamper_kind] = "tampered"
+        if tamper_kind.startswith("text_"):
+            metadata["reason"] = text
+
     class TamperedAuditWeb(fixtures.BusinessWeb):
         def request(self, method: str, path: str, **kwargs: object) -> fixtures.Resp:
             resp = super().request(method, path, **kwargs)
             if method == "POST" and path.endswith("/franchisee/reports") and resp.status < 400:
                 for event in reversed(self.audit):
                     if event.get("event_type") == "operator.shell.franchisee.report":
-                        if tamper_kind == "reason":
-                            event["metadata"]["reason"] = "tampered reason"
-                        else:
-                            event[tamper_kind] = "tampered"
+                        tamper(event)
                         break
             return resp
 
     receipt, _, _ = fixtures.run(TamperedAuditWeb(), selection=["franchise"])
-    assert receipt["journeys"]["franchise"]["status"] == "FAILED"
+    entry = receipt["journeys"]["franchise"]
+    assert entry["status"] == "FAILED"
     assert fixtures.blockers(receipt, "franchise") == {"audit:report": "audit"}
+    assert entry["audit_refs"] == []
+    [check] = [row for row in entry["checks"] if row["name"] == "audit:report"]
+    assert text not in check["detail"]
     assert fixtures.gate_report(receipt)["full_acceptance"]["status"] == "BLOCKED"
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None, "row_missing", "row_duplicate", "rows_not_a_list", "store", "subject", "report",
+        "category", "message", "correlation", "content_outcome", "reason_outcome",
+    ],
+)
+def test_franchise_reason_digest_needs_the_one_authorized_own_store_report(
+    fault: str | None,
+) -> None:
+    subject = fixtures.account_id("franchisee.owner")
+    digest = fixtures.bj.outcome_content_digest
+    row: dict[str, Any] = {
+        "reportId": "FR-1", "storeId": "ST-0412", "subjectId": subject, "category": "equipment",
+        "message": "Freezer temperature alarm", "correlationId": "corr-report",
+    }
+    metadata = {
+        "reportId": "FR-1", "storeId": "ST-0412", "category": "equipment",
+        "reasonDigest": digest({"reason": row["message"]}),
+    }
+    outcomes = {
+        "report_content_digest": digest({"category": row["category"], "message": row["message"]}),
+        "report_reason_digest": metadata["reasonDigest"],
+    }
+    rows: Any = [{**row, "reportId": "FR-0", "message": "Earlier report"}, row]
+    changed = {
+        "store": ("storeId", "ST-0999"), "subject": ("subjectId", fixtures.FOREIGN_TENANT),
+        "report": ("reportId", "FR-2"), "category": ("category", "supply"),
+        "message": ("message", "Changed afterwards"), "correlation": ("correlationId", "corr-other"),
+    }
+    if fault in changed:
+        key, value = changed[fault]
+        row[key] = value
+    elif fault == "row_missing":
+        rows.pop()
+    elif fault == "row_duplicate":
+        rows.append(dict(row))
+    elif fault == "rows_not_a_list":
+        rows = {"FR-1": row}
+    elif fault is not None:
+        outcomes[f"report_{fault}".replace("_outcome", "_digest")] = digest({"reason": "other"})
+    served = fixtures.bj._franchise_report_reason_digest(
+        metadata, rows, report_id="FR-1", store_id="ST-0412", subject_id=subject,
+        correlation_id="corr-report", outcomes=outcomes,
+    )
+    assert served == ("" if fault else metadata["reasonDigest"])
 
 
 @pytest.mark.parametrize("tamper_kind", ["actorName", "reason"])
@@ -589,7 +661,7 @@ def test_resealed_audit_ref_source_and_fields_are_enforced_at_gate(
     if tamper_field == "source":
         ref["source"] = "write-response"
     elif tamper_field == "reason":
-        ref["reason"] = ""
+        ref["reason_digest" if journey_id == "franchise" else "reason"] = ""
     else:
         ref[tamper_field] = "tampered-value"
     fixtures.reseal(receipt)
@@ -618,19 +690,24 @@ def test_expansion_submit_nonempty_reason_mismatch_fails_runner_and_gate() -> No
     assert report["release_profile"]["full_product_acceptance_claimed"] is False
 
 
-@pytest.mark.parametrize("tamper_mode", ["drop_digest", "forge_digest", "reuse_authz_id"])
+@pytest.mark.parametrize(
+    "tamper_mode", ["drop_digest", "forge_digest", "forge_ref", "text_for_digest", "reuse_authz_id"]
+)
 def test_resealed_franchise_audit_reason_or_event_id_forgery_is_blocked(tamper_mode: str) -> None:
     receipt, _, _ = fixtures.run()
     franchise = receipt["journeys"]["franchise"]
     ref = franchise["audit_refs"][0]
+    unrelated = fixtures.bj.outcome_content_digest({"reason": "Unrelated non-empty reason"})
     if tamper_mode == "drop_digest":
-        ref["reason"] = "Unrelated non-empty reason"
         franchise["scope"]["authorized_outcomes"].pop("report_reason_digest")
     elif tamper_mode == "forge_digest":
-        ref["reason"] = "Unrelated non-empty reason"
-        franchise["scope"]["authorized_outcomes"]["report_reason_digest"] = (
-            fixtures.bj.outcome_content_digest({"reason": "Unrelated non-empty reason"})
-        )
+        ref["reason_digest"] = unrelated
+        franchise["scope"]["authorized_outcomes"]["report_reason_digest"] = unrelated
+    elif tamper_mode == "forge_ref":
+        ref["reason_digest"] = unrelated
+    elif tamper_mode == "text_for_digest":
+        ref.pop("reason_digest")
+        ref["reason"] = franchise["after"]["state"]["reports"][-1]["message"]
     else:
         ref["event_id"] = ref["authorization_event_id"]
 
