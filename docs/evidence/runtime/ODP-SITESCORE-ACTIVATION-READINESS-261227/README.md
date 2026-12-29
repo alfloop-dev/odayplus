@@ -1,7 +1,7 @@
 # SiteScore 啟用條件核對與交接
 
 - 任務：`ODP-SITESCORE-ACTIVATION-READINESS-261227`，接手 `ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001` 的 `dev-prerequisites.md` §4.5、§6.1
-- 原作者 Claude（`1c184d13be`、`71eb37c937`），前負責人 Antigravity3（第三輪修正 `5e86f5f577`、第四輪修正 `f2999ef645`），前負責人 Antigravity2（第五／六輪修正），原負責人 Pi（第七輪從 `f80318874e05e4276fb181ed8f997ce95cfcf5d0` 接手，第八至十二輪續修），第十三輪協助租約執行 Antigravity3（從 `0847ec8d945de1d8c992cb03c5de69983ca2b329` 接續 PR #2192，不改原負責人），前負責人 Antigravity4（第十四輪從 `11842f30e6341e894d0acb58116132bf0d917f48` 接續 PR #2192），前負責人 Claude（第十五輪從 `c5b2a10fc8393e9b3c7c9a714bbc6a1812f812be` 接續，見 §15；第十六輪從 `3d8f0e5335b2a0ac20276048d76f7b605f0c1ee8` 接續，見 §16；第十七輪從 `5f502225b38a8cbdeda141cdb94a6fcd2b8c58a4` 接續，見 §17），現任負責人 Claude2（第十八輪從 `0a1dc3e9d1a543bddd3abb76fba7fe1b98bd3bd4` 接續，見 §18；第十九輪從 `67d809b0a3cf10ca09290ce315e53a65b4f58c3b` 接續，見 §19），第二十輪協助租約執行 Antigravity4（從 `6cd0c76a9c5a74363690d1d4642fcb41f63b5be5` 接續 PR #2192，不改原負責人，見 §20），獨立審查 Codex；核對時間 2026-12-29，本輪程式基準 `1159b5cddabd`（正常 merge `06703c772`，見 §18；第十九與第二十輪送審前 `origin/dev` 均未變；先前各輪基準保留於歷史紀錄。下文標示基準 `b0c385360760` 的現行行為在新基準未變，依據見 §15–§20）
+- 原作者 Claude（`1c184d13be`、`71eb37c937`），前負責人 Antigravity3（第三輪修正 `5e86f5f577`、第四輪修正 `f2999ef645`），前負責人 Antigravity2（第五／六輪修正），原負責人 Pi（第七輪從 `f80318874e05e4276fb181ed8f997ce95cfcf5d0` 接手，第八至十二輪續修），第十三輪協助租約執行 Antigravity3（從 `0847ec8d945de1d8c992cb03c5de69983ca2b329` 接續 PR #2192，不改原負責人），前負責人 Antigravity4（第十四輪從 `11842f30e6341e894d0acb58116132bf0d917f48` 接續 PR #2192），前負責人 Claude（第十五輪從 `c5b2a10fc8393e9b3c7c9a714bbc6a1812f812be` 接續，見 §15；第十六輪從 `3d8f0e5335b2a0ac20276048d76f7b605f0c1ee8` 接續，見 §16；第十七輪從 `5f502225b38a8cbdeda141cdb94a6fcd2b8c58a4` 接續，見 §17），現任負責人 Claude2（第十八輪從 `0a1dc3e9d1a543bddd3abb76fba7fe1b98bd3bd4` 接續，見 §18；第十九輪從 `67d809b0a3cf10ca09290ce315e53a65b4f58c3b` 接續，見 §19），第二十輪協助租約執行 Antigravity4（從 `6cd0c76a9c5a74363690d1d4642fcb41f63b5be5` 接續 PR #2192，不改原負責人，見 §20），第二十一輪由 Claude2 接回並送審（見 §21），獨立審查 Codex；核對時間 2026-12-29，本輪程式基準 `b5f88a072368`（正常 merge `71b46d2e3055`，見 §21；第十八至二十輪基準為 `1159b5cddabd`；先前各輪基準保留於歷史紀錄。下文標示基準 `b0c385360760` 的現行行為在新基準未變，依據見 §15–§20）
 - 性質：離線核對與交接。測試全用合成資料。本卡沒有登入環境、查詢資料庫、簽核、啟用模型或建立決策
 - 第二輪修正 PR #2192 的退回事項：完整模擬核准的測試（第 3 節）、讀回入口與一致性（4.1、4.2）、PG16 標記與 Gate 2 的分界（4.3）、governance 指令與 scope（4.4）
 - 第三輪修正 PR #2192 的退回事項：補齊 §4.4 `writes.decision`（`action` 與 `body.action` 相等）及 `writes.export_evidence_package` 必驗欄位（`body.contents`、`body.reason`、`body.dateFrom`、`body.dateTo`、`body.format`），將 `--output` 改為 `"$ODP_LIVE_BUSINESS_JOURNEY_RECEIPT"`，並以既有 `parse_scope`／`journey_scope` 離線驗證合成 scope
@@ -440,9 +440,9 @@ Gate 2 報表的判讀由 `ODP-SITESCORE-GATE2-REPORT-261227` 處理，本卡不
 **正式 `full`／`LIVE` 接回指令（缺授權與 scope，僅供母卡備妥後參考；本卡未執行）：**
 
 ```bash
-# 單獨診斷 governance 仍不可替代完整六流程 full 驗收；正式驗收須省略 --journey 以產出完整六流程 LIVE 收據
+# 不加 --journey：正式驗收要求同一份收據涵蓋六個流程（business_journeys:complete_selection）
 python3 delivery_toolchain/e2e/live_business_journeys.py \
-  --journey governance --evidence-class LIVE \
+  --evidence-class LIVE \
   --api-url "$ODP_LIVE_E2E_API_URL" --web-url "$ODP_LIVE_E2E_WEB_URL" \
   --release-manifest "$ODP_RELEASE_MANIFEST_PATH" \
   --expected-sha "$ODAY_RELEASE_SHA" \
@@ -868,3 +868,15 @@ offline uv run --frozen pytest -q tests/ops/test_assisted_listing_intake_migrati
 - **仍未完成（外部條件）**：目標環境有效 `TimeZone`、PG16 合格標記現值（門檻 200）、同批來源快照／內容證明、具名獨立標記核准、正式模型放行與首版可執行回退、同版 `full` manifest／`LIVE` scope 授權及兩租戶正式決策終態與 governance。**SiteScore 維持停用。**
 
 **驗證**：最終 commit 後對 exact HEAD SHA 執行原宣告兩檔（`task_verification.py run`）、裸宣告 PG16 哨兵對照、相關 Gate 2／PG16／授權／治理／release／migration 回歸；完整收據 ID、退出碼、耗時、JUnit 路徑／雜湊／計數及新 CI 連結記於 PR #2192 留言與 canonical 送審紀錄，避免文件自引用 SHA。
+
+## 21. 第二十一輪：負責人接回、同步基準與送審（Claude2）
+
+- **接回**：第二十輪的提交 `21a49ec30cdd` 當時只在本機，未推送。其父提交就是遠端的 `6cd0c76a9c5a`，工作樹乾淨，三檔都在允許範圍內，因此原樣保留並接續，沒有重設或重套。
+- **基準**：正常 merge `origin/dev` `b5f88a072368`（#2273），得到 `71b46d2e3055`，無衝突。這次進來的只有 `apps/web` 與 `tests/e2e/*.spec.ts`，沒有改到本文引用的 Python 程式，行號不變。
+- **複核第二十輪後的修正**：
+  - §4.4 的正式 `full`／`LIVE` 指令原本帶 `--journey governance`，但正式驗收要求六個流程都在同一份收據（`live_business_journeys.py` 的 `business_journeys:complete_selection`），照原指令執行不可能通過。現已移除該選項，測試也加上只選 governance 會被這一項拒絕的斷言。
+  - registry 證據的兩個反例原本只斷言「無效」，現在分別核對拒絕原因：預測收據雜湊不符、缺少指定的模型版本。
+  - 修正第二十輪留下的三處 `ruff` 錯誤（匯入排序與未使用的匯入）。
+- **仍未完成**：與 §20 所列外部條件相同，本輪沒有取得任何一項。**SiteScore 維持停用。**
+
+**驗證**：對最終 SHA 的收據、JUnit 計數、退出碼與 CI 記於 PR 留言，不寫入本檔。

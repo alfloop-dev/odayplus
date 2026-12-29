@@ -46,6 +46,8 @@ from delivery_toolchain.e2e.live_business_journeys import (
     journey_scope,
     parse_scope,
     run_journeys,
+)
+from delivery_toolchain.e2e.live_business_journeys import (
     verify_receipt as verify_journey_receipt,
 )
 from models.model_ready.contracts import (
@@ -1036,6 +1038,7 @@ def test_gate2_prediction_source_authority_hashes_and_row_binding() -> None:
         records, model_registry_evidence=bad_reg_hash, provenance="authenticated_prediction_registry", **expected
     )
     assert res_reg_hash.is_valid is False
+    assert any("prediction_receipt_hash mismatch" in err for err in res_reg_hash.errors)
 
     bad_reg_ver = copy.deepcopy(registry_ev)
     bad_reg_ver["versions"][0]["version"] = "candidate-site-view-v1"
@@ -1043,6 +1046,7 @@ def test_gate2_prediction_source_authority_hashes_and_row_binding() -> None:
         records, model_registry_evidence=bad_reg_ver, provenance="authenticated_prediction_registry", **expected
     )
     assert res_reg_ver.is_valid is False
+    assert any("does not contain exact requested model version" in err for err in res_reg_ver.errors)
 
     # Per-row binding: prediction_as_of != opened_on, duplicate row, unmatched row.
     mismatched_asof = copy.deepcopy(records)
@@ -3988,6 +3992,8 @@ def test_governance_full_release_rejects_simulated_and_requires_live_binding() -
     )
     by_name = {c.name: c.ok for c in checks}
     assert by_name["business_journeys:evidence_class"] is False
+    # A governance-only command never stands in for the six-journey full acceptance.
+    assert by_name["business_journeys:complete_selection"] is False
     assert "sitescore" in production_contracts.governed_disabled_services()
 
 
@@ -4057,6 +4063,7 @@ _log("installed")
 def test_bare_declared_pg16_selection_ignores_inherited_dsn_and_libpq_sentinels(tmp_path) -> None:
     """Running the bare declared command with DSN, PGHOSTADDR and PGSERVICE makes 0 sentinel hits."""
     import xml.etree.ElementTree as ET
+
     import psycopg
 
     with _libpq_sentinel() as (port, hits):
@@ -4116,7 +4123,6 @@ def test_bare_declared_pg16_selection_ignores_inherited_dsn_and_libpq_sentinels(
 @pytest.mark.parametrize("outcome", ["success", "exception"])
 def test_isolated_intake_pg_server_restores_dsn_and_libpq_env(outcome, tmp_path) -> None:
     """isolated_intake_pg_server hides DSN and PG*, runs DDL locally, and restores env."""
-    import psycopg
 
     class _CaseFailed(Exception):
         pass
