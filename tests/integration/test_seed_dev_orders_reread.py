@@ -1761,6 +1761,173 @@ def test_driver_does_not_duplicate_transaction_insert_sql() -> None:
     assert "INSERT INTO core.transactions" not in DRIVER.read_text()
 
 
+@pytest.mark.parametrize("moment", ["before-the-cli", "before-the-read"])
+@pytest.mark.parametrize("order", ["projected-by-a-cut-off-run", "loaded-earlier"])
+def test_a_baseline_order_deleted_before_projection_is_refused_before_any_load(
+    dev: Dev, capsys, order, moment
+) -> None:
+    """Deleting a baseline order before projection must refuse before raw load and not recreate it."""
+    assert dev.operate("reread", capsys, "1-3")[0] == 0
+    cut = _cut_off_day(dev, "FAILED", "RECONCILIATION_FAILED")
+    target = _target_order(dev, cut, order)
+    new_order = dev._order(9, number=0)  # sorted first, verifies earlier new rows roll back too
+    saved_rows = {
+        table: dev.plane.sql(
+            f"SELECT to_jsonb(stored)::text FROM {table} AS stored WHERE transaction_id = {STORED_ORDER}",
+            target,
+        )[0][0]
+        for table in ("core.transactions", "data_plane.transaction_authority")
+    }
+    before = dev.runs()
+    snapshot: list[Any] = []
+
+    def remove_stored_order() -> None:
+        with dev.plane.connect() as conn, conn.transaction():
+            conn.execute(
+                f"DELETE FROM data_plane.transaction_authority WHERE transaction_id = {STORED_ORDER}",
+                (target,),
+            )
+            conn.execute("DELETE FROM core.transactions WHERE source_transaction_id = %s", (target,))
+        snapshot.append(_stored(dev, cut))
+
+    with _source_changes(dev, moment, remove_stored_order) as loads:
+        code, output = dev.operate("reread", capsys, "4-4", RECOVER_RUN_ID=",".join(cut))
+
+    assert code == 1 and "START step 4 recovery" in output, output
+    assert "JUDGED" not in output
+    assert f"baseline stored order '{target}' is missing before projection, nothing loaded" in output, output
+    assert loads == []
+    assert dev.plane.clocks().get(target) is None
+    assert dev.plane.sql(
+        "SELECT 1 FROM core.transactions WHERE source_transaction_id = %s", new_order
+    ) == []
+    assert len(snapshot) == 1 and _stored(dev, cut) == snapshot[0], output[output.index("SECTION6 diff"):]
+    assert set(cut) <= dev.plane.unsettled()
+    assert dev.runs()[:-1] == before and dev.runs()[-1][1] == "FAILED"
+    assert '"order_clocks_changed": {"count": 1' in output, output
+
+    for table, row in saved_rows.items():
+        dev.plane.sql(f"INSERT INTO {table} SELECT * FROM jsonb_populate_record(NULL::{table}, %s::jsonb)", row)
+    _recover_the_day(dev, capsys, cut)
+
+
+@pytest.mark.parametrize("moment", ["before-the-cli", "before-the-read"])
+@pytest.mark.parametrize("order", ["projected-by-a-cut-off-run", "loaded-earlier"])
+def test_a_baseline_order_clock_changed_before_projection_is_refused_before_any_load(
+    dev: Dev, capsys, order, moment
+) -> None:
+    """Altering a baseline order's clocks before projection must refuse before any raw load."""
+    assert dev.operate("reread", capsys, "1-3")[0] == 0
+    cut = _cut_off_day(dev, "FAILED", "RECONCILIATION_FAILED")
+    target = _target_order(dev, cut, order)
+    dev._order(9, number=0)
+    [(orig_obs, orig_ing)] = dev.plane.sql(
+        "SELECT observation_time, ingested_at FROM core.transactions WHERE source_transaction_id = %s",
+        target,
+    )
+    before = dev.runs()
+    snapshot: list[Any] = []
+
+    def shift_clocks() -> None:
+        with dev.plane.connect() as conn, conn.transaction():
+            conn.execute(
+                "UPDATE core.transactions "
+                "SET observation_time = observation_time + interval '1 second', "
+                "ingested_at = ingested_at + interval '1 second' "
+                "WHERE source_transaction_id = %s",
+                (target,),
+            )
+        snapshot.append(_stored(dev, cut))
+
+    with _source_changes(dev, moment, shift_clocks) as loads:
+        code, output = dev.operate("reread", capsys, "4-4", RECOVER_RUN_ID=",".join(cut))
+
+    assert code == 1 and "START step 4 recovery" in output, output
+    assert "JUDGED" not in output
+    assert loads == []
+    assert f"baseline stored order '{target}' clock changed before projection, nothing loaded" in output, output
+    assert len(snapshot) == 1 and _stored(dev, cut) == snapshot[0], output[output.index("SECTION6 diff"):]
+    assert set(cut) <= dev.plane.unsettled()
+    assert dev.runs()[:-1] == before and dev.runs()[-1][1] == "FAILED"
+
+    with dev.plane.connect() as conn, conn.transaction():
+        conn.execute(
+            "UPDATE core.transactions SET observation_time = %s, ingested_at = %s "
+            "WHERE source_transaction_id = %s",
+            (orig_obs, orig_ing, target),
+        )
+    _recover_the_day(dev, capsys, cut)
+
+
+@pytest.mark.parametrize("moment", ["before-the-cli", "before-the-read"])
+def test_a_concurrent_sql_insert_before_for_share_is_refused_before_any_load(
+    dev: Dev, capsys, moment
+) -> None:
+    """An order absent at baseline that appears before FOR SHARE is refused before raw load."""
+    from apps.data_platform.identifiers import store_id_for_place, transaction_id_for_source
+
+    assert dev.operate("reread", capsys, "1-3")[0] == 0
+    cut = _cut_off_day(dev, "FAILED", "RECONCILIATION_FAILED")
+    new_order = dev._order(9, number=0)
+    new_tx_id = transaction_id_for_source(new_order)
+    store_id = store_id_for_place(PLACE)
+    assert dev.plane.sql(
+        "SELECT 1 FROM core.transactions WHERE transaction_id = %s", new_tx_id
+    ) == []
+    external_obs = datetime(2026, 2, 1, 1, 2, 3, tzinfo=UTC)
+    external_ing = datetime(2026, 2, 1, 4, 5, 6, tzinfo=UTC)
+    external_amount = Decimal("777.00")
+    before, before_approvals = dev.runs(), dev.plane.approvals()
+    snapshot: list[Any] = []
+
+    def insert_externally() -> None:
+        with dev.plane.connect() as conn, conn.transaction():
+            _insert_external_transaction(
+                conn,
+                new_tx_id,
+                store_id,
+                new_order,
+                amount=external_amount,
+                observation_time=external_obs,
+                ingested_at=external_ing,
+            )
+        snapshot.append(_stored(dev, cut))
+
+    with _source_changes(dev, moment, insert_externally) as loads:
+        code, output = dev.operate("reread", capsys, "4-4", RECOVER_RUN_ID=",".join(cut))
+
+    assert code == 1 and "START step 4 recovery" in output, output
+    assert "JUDGED" not in output
+    assert loads == []
+    assert f"concurrent insert of stored order '{new_order}', nothing loaded" in output, output
+    assert dev.plane.sql(
+        "SELECT source_transaction_id, gross_amount, net_amount, observation_time, "
+        "ingested_at, source_system FROM core.transactions WHERE transaction_id = %s",
+        new_tx_id,
+    ) == [(new_order, external_amount, external_amount, external_obs, external_ing, "external_sql_writer")]
+    assert len(snapshot) == 1 and _stored(dev, cut) == snapshot[0], output[output.index("SECTION6 diff"):]
+    assert dev.plane.sql(
+        "SELECT 1 FROM data_plane.canonical_lineage WHERE source_id = %s", new_order
+    ) == []
+    assert dev.plane.sql(
+        "SELECT 1 FROM data_plane.transaction_authority WHERE transaction_id = %s", new_tx_id
+    ) == []
+    assert dev.plane.sql(
+        "SELECT 1 FROM fongniao_raw.raw_orders WHERE source_document->>'_id' = %s", new_order
+    ) == []
+    assert dev.plane.approvals() == before_approvals
+    assert set(cut) <= dev.plane.unsettled()
+    assert dev.runs()[:-1] == before and dev.runs()[-1][1] == "FAILED"
+
+    with dev.plane.connect() as conn, conn.transaction():
+        conn.execute("DELETE FROM core.transactions WHERE transaction_id = %s", (new_tx_id,))
+    _recover_the_day(dev, capsys, cut)
+    assert dev.plane.sql(
+        "SELECT source_system, net_amount FROM core.transactions WHERE transaction_id = %s",
+        new_tx_id,
+    ) == [("fongniao_prod", Decimal("102.25"))]
+
+
 def test_a_raw_load_failure_after_judgment_rolls_back_the_pending_projection(dev: Dev, capsys) -> None:
     """If raw loading fails after judgment, the open canonical transaction rolls back completely."""
     assert dev.operate("reread", capsys, "1-3")[0] == 0

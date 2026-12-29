@@ -32,9 +32,9 @@ import threading
 import time
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, closing, contextmanager, nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -800,6 +800,7 @@ class _PendingProjection:
     partition_key: str
     envelopes: tuple[Any, ...]
     valid: tuple[str, ...]
+    new_clocks: dict[str, tuple[Any, ...]] = field(default_factory=dict)
     offset: int = 0
     closed: bool = False
 
@@ -815,7 +816,11 @@ class _PendingProjection:
 
 
 @contextmanager
-def judged_read(connect: Callable[[], Any], write: Write) -> Iterator[None]:
+def judged_read(
+    connect: Callable[[], Any],
+    write: Write,
+    baseline_clocks: Mapping[str, tuple[Any, ...]],
+) -> Iterator[None]:
     """Hold one guarded canonical transaction from judgment through raw load to commit.
 
     Changing a stored order advances its clock, whatever the settlement decides
@@ -826,16 +831,20 @@ def judged_read(connect: Callable[[], Any], write: Write) -> Iterator[None]:
     settlement view's empty-failure rule (including quarantined-only FAILED
     runs that appeared after planning or source read), and non-empty reads are
     projected once inside a single canonical transaction that locks every
-    existing order row (FOR SHARE, strictly after the store's advisory locks)
-    and relies on ``store._upsert_transaction(...)`` returning ``True`` for a
-    genuinely inserted missing ``transaction_id``. If the store returns
-    ``False`` (concurrent same-key insert) or does not return a boolean insert
-    result (e.g. older dev store without PR #2211), or if any stored order row
-    changes or any order would be quarantined, that transaction is rolled back
-    before any raw load. Otherwise the row locks, advisory locks, and write
-    locks on newly inserted keys stay held across the raw load until the
-    pipeline's final apply_batch matches the judged envelopes and commits the
-    transaction (or any abort rolls it back).
+    existing order row (FOR SHARE, strictly after the store's advisory locks).
+    Baseline identity and ``(observation_time, ingested_at)`` clocks from
+    ``state.clocks`` are verified immediately after ``FOR SHARE`` and before
+    calling ``store._upsert_transaction``: missing baseline rows, baseline
+    clock mismatches, and unexpected concurrent inserts are all refused before
+    any write, raw load, approval, or settlement. ``store._upsert_transaction``
+    returning ``True`` is accepted only when the key was absent at baseline as
+    well; if the store returns ``False`` (concurrent same-key insert) or does
+    not return a boolean insert result (e.g. older dev store without PR #2211),
+    or if any stored order row changes or any order would be quarantined, that
+    transaction is rolled back before any raw load. Otherwise the row locks,
+    advisory locks, and write locks on newly inserted keys stay held across
+    the raw load until the pipeline's final apply_batch matches the judged
+    envelopes and commits the transaction (or any abort rolls it back).
     """
     from apps.data_platform.config import DataPlaneConfig
     from apps.data_platform.contracts import ProjectionBatchResult, SourceKind
@@ -845,6 +854,7 @@ def judged_read(connect: Callable[[], Any], write: Write) -> Iterator[None]:
     read = MongoSource.iter_envelopes
     real_apply_batch = PsycopgCanonicalStore.apply_batch
     owner_thread = threading.get_ident()
+    known_clocks = {str(tx_id).lower(): clock for tx_id, clock in baseline_clocks.items()}
     pending: _PendingProjection | None = None
 
     def project_and_lock(
@@ -897,14 +907,18 @@ def judged_read(connect: Callable[[], Any], write: Write) -> Iterator[None]:
                 # the key was initially missing.
                 tx_id = projection.transaction_id
                 if tx_id not in before_rows and tx_id not in new_rows:
+                    baseline_clock = known_clocks.get(str(tx_id).lower())
                     row = conn.execute(
                         "SELECT ctid::text, observation_time, ingested_at "
                         "FROM core.transactions WHERE transaction_id = %s FOR SHARE",
                         (tx_id,),
                     ).fetchone()
-                    if row is not None:
-                        before_rows[tx_id] = (row[0], row[1], row[2])
-                    else:
+                    if row is None:
+                        if baseline_clock is not None:
+                            raise Refused(
+                                f"{write.label}: baseline stored order {projection.source_id!r} "
+                                "is missing before projection, nothing loaded"
+                            )
                         inserted = upsert(conn, envelope, projection)
                         if inserted is False:
                             raise Refused(
@@ -918,6 +932,17 @@ def judged_read(connect: Callable[[], Any], write: Write) -> Iterator[None]:
                             )
                         new_rows.add(tx_id)
                         return True
+                    if baseline_clock is None:
+                        raise Refused(
+                            f"{write.label}: concurrent insert of stored order "
+                            f"{projection.source_id!r}, nothing loaded"
+                        )
+                    if (row[1], row[2]) != baseline_clock:
+                        raise Refused(
+                            f"{write.label}: baseline stored order {projection.source_id!r} "
+                            "clock changed before projection, nothing loaded"
+                        )
+                    before_rows[tx_id] = (row[0], row[1], row[2])
                 return bool(upsert(conn, envelope, projection))
 
             store._upsert_transaction = locking_upsert  # type: ignore[method-assign]
@@ -957,11 +982,22 @@ def judged_read(connect: Callable[[], Any], write: Write) -> Iterator[None]:
                 raise Refused(
                     f"{write.label}: projection did not account for every order, nothing loaded"
                 )
+            new_clocks: dict[str, tuple[Any, ...]] = {}
+            if new_rows:
+                new_clocks = {
+                    row[0].lower(): (row[1], row[2])
+                    for row in connection.execute(
+                        "SELECT transaction_id::text, observation_time, ingested_at "
+                        "FROM core.transactions WHERE transaction_id = ANY(%s::uuid[])",
+                        (list(new_rows),),
+                    ).fetchall()
+                }
             return _PendingProjection(
                 stack=stack,
                 partition_key=partition_key,
                 envelopes=tuple(envelopes),
                 valid=result.valid_snapshot_checksums,
+                new_clocks=new_clocks,
             )
         except BaseException:
             stack.__exit__(*sys.exc_info())
@@ -1030,6 +1066,7 @@ def judged_read(connect: Callable[[], Any], write: Write) -> Iterator[None]:
             active = pending
             pending = None
             active.commit()
+            known_clocks.update(active.new_clocks)
         return ProjectionBatchResult(valid_slice, {})
 
     MongoSource.iter_envelopes = judged
@@ -1094,7 +1131,7 @@ def reread(connect: Callable[[], Any], source: Any) -> str:
             report(f"before {write.label}", state)
             failure = None
             try:
-                with judged_read(connect, write) if judge else nullcontext():
+                with judged_read(connect, write, state.clocks) if judge else nullcontext():
                     code = backfill.main(write.argv())
                 failure = None if code == 0 else f"backfill exit code {code}"
             except (Exception, SystemExit) as exc:  # noqa: BLE001 -- reported below, then stops
