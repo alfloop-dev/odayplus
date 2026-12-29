@@ -21,6 +21,9 @@ vi.mock("../intake/AssistedIntakeSection", async (original) => ({
   ...await original<typeof import("../intake/AssistedIntakeSection")>(), AssistedIntakeSection: () => <div />,
 }));
 
+// Find Areas mounts the map; loading the real renderer here stalls the next case.
+vi.mock("../HeatZoneMap", () => ({ HeatZoneMap: () => null }));
+
 // Synthetic test responses with recorded relationships; these are not live acceptance evidence.
 const listingId = "6e7c4cc6-840a-451b-a54b-8d56a5930201";
 const intakeId = "6e7c4cc6-840a-451b-a54b-8d56a5930202";
