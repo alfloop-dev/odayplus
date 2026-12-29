@@ -300,18 +300,32 @@ def test_heatzone_sql_has_forward_cell_label_and_no_feature_leakage() -> None:
 
     assert "28::integer AS label_horizon_days" in body
     assert "AS realized_28d_cell_net_revenue" in body
-    assert "source_txn.event_time >= origin.feature_cutoff_time" in body
-    assert "origin.feature_cutoff_time + interval '28 days'" in body
-    assert "origin.feature_cutoff_time - interval '91 days'" in body
-    assert "origin.feature_cutoff_time - interval '29 days'" in body
-    assert "origin.feature_cutoff_time - interval '1 day'" in body
+    # One definition of each exact window bound; every measure uses its segment.
+    for bound in (
+        "origin.feature_cutoff_time - interval '91 days' AS prior_90d_start",
+        "origin.feature_cutoff_time - interval '29 days' AS prior_28d_start",
+        "origin.feature_cutoff_time - interval '1 day' AS prior_window_end",
+        "origin.feature_cutoff_time + interval '28 days' AS label_window_end",
+    ):
+        assert body.count(bound) == 1
+    assert body.count(" interval '") == 4
+    assert "width_bucket(source_txn.event_time, bounds.instants) AS event_segment" in body
+    assert "sales.event_segment < origin.prior_end_segment" in body
+    assert "sales.event_segment >= origin.label_first_segment" in body
+    assert "sales.event_segment < origin.label_end_segment" in body
+    # Origins join shared per-segment sets, never the raw transactions.
+    assert "transaction_snapshot_source" not in body
+    assert body.count("FROM transaction_source AS source_txn") == 1
     assert "origin.feature_cutoff_time - interval '90 days'" not in body
     assert "origin.feature_cutoff_time - interval '28 days'" not in body
     assert "day.partition_date >= origin.origin_date - 91" in body
     assert "day.partition_date < origin.origin_date - 1" in body
+    assert "day.partition_date >= origin.origin_date\n" in body
+    assert "day.partition_date < origin.origin_date + 28" in body
     assert "day.partition_date >= origin.origin_date - 90" not in body
-    assert "source_txn.tenant_id = origin.tenant_id" in body
-    assert "source_txn.h3_index = origin.h3_index" in body
+    for shared in ("sales", "sold", "snapshot"):
+        assert f"{shared}.tenant_id = origin.tenant_id" in body
+        assert f"{shared}.h3_index = origin.h3_index" in body
     assert "count(DISTINCT lineage.canonical_table) = 2" in body
     assert "FROM data_plane.place_geography AS place" in body
     assert "place.valid_from <= txn.event_time" in body
@@ -324,8 +338,9 @@ def test_heatzone_sql_has_forward_cell_label_and_no_feature_leakage() -> None:
     # HeatZone already lags its prior window by a day, so it keeps strict
     # before-origin comparisons on the same source-time availability.
     assert "max(geography.valid_from) AS identity_available_at" in body
-    assert "AND geography.valid_from <\n                day.partition_date::timestamp AT TIME ZONE 'UTC'" in body
-    assert "source_txn.source_available_at <\n                        origin.feature_cutoff_time" in body
+    assert "day.partition_date::timestamp AT TIME ZONE 'UTC'\n                AS feature_cutoff_time" in body
+    assert "AND geography.valid_from < origin.feature_cutoff_time" in body
+    assert "facts.prior_available_at < facts.feature_cutoff_time" in body
     assert "identity_available_at < feature_cutoff_time" in body
     assert "prior_available_at < feature_cutoff_time" in body
     assert "prior_run_available_at < feature_cutoff_time" in body
@@ -335,8 +350,8 @@ def test_heatzone_sql_has_forward_cell_label_and_no_feature_leakage() -> None:
     assert "label_maturity_time AS feature_snapshot_time" not in body
     assert "label_maturity_time + interval '1 microsecond'" not in body
     assert "label_maturity_time <= CURRENT_TIMESTAMP" in body
-    assert "count(*) = 0" in body
-    assert "coalesce(sum(source_txn.net_amount), 0)" in body
+    assert "coalesce(facts.label_transaction_count, 0) = 0" in body
+    assert "coalesce(facts.realized_28d_cell_net_revenue, 0)" in body
     assert "label_transaction_count > 0" not in body
     assert "REALIZED_CELL_REVENUE_LABEL_MISSING" not in body
     assert "POINT_IN_TIME_GEO_OUTCOME_RELATION_MISSING" not in sql
