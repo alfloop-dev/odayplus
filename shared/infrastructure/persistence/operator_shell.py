@@ -15,7 +15,7 @@ collection naming and blob layout stay an infrastructure detail.
 from __future__ import annotations
 
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from typing import Any
 
 from modules.opsboard.application.operator_live_repository import OperatorLiveRepositoryError
@@ -24,6 +24,9 @@ from modules.opsboard.application.shell import (
     SHELL_COLLECTIONS,
     ShellIdempotencyRecord,
 )
+from shared.audit.durable_delivery import DurableAuditDelivery
+from shared.audit.events import AuditEvent
+from shared.infrastructure.persistence.audit_log import DurableAuditLog
 from shared.infrastructure.persistence.document_store import SqliteDocumentStore
 
 
@@ -45,8 +48,39 @@ class DurableShellRepository:
 
     _IDEMPOTENCY = "operator.shell_idempotency"
 
-    def __init__(self, store: SqliteDocumentStore) -> None:
+    def __init__(
+        self,
+        store: SqliteDocumentStore,
+        *,
+        audit_log: Any | None = None,
+        job_queue: Any | None = None,
+    ) -> None:
         self._store = store
+        self._audit_log = audit_log
+        self._job_queue = job_queue
+
+    @property
+    def tenant_id(self) -> str | None:
+        return getattr(self._store, "tenant_id", None)
+
+    def _platform_audit(self) -> DurableAuditLog:
+        """Return the platform audit log that shares this store's SQL engine."""
+        engine = self._store.engine
+        if self._audit_log is None:
+            self._audit_log = DurableAuditLog(engine)
+        audit_log = self._audit_log
+        if not isinstance(audit_log, DurableAuditLog) or audit_log._engine is not engine:
+            raise OperatorLiveRepositoryError(
+                "franchisee reports require the platform audit log on the same database engine"
+            )
+        if (
+            audit_log._worm_sink is not None
+            and getattr(self._job_queue, "_engine", None) is not engine
+        ):
+            raise OperatorLiveRepositoryError(
+                "franchisee reports require a same-engine queue for audit delivery"
+            )
+        return audit_log
 
     def list_records(self, collection: str) -> list[dict[str, Any]]:
         return self._store.list_all(collection)
@@ -82,7 +116,8 @@ class DurableShellRepository:
             raise OperatorLiveRepositoryError(
                 "durable shell report transaction requires a database engine"
             )
-        tenant_scope = getattr(self._store, "tenant_id", None) or "default"
+        tenant_scope = self.tenant_id or "default"
+        self._platform_audit()
         advisory_key = f"operator.shell_franchisee_report:{tenant_scope}:{lock_key}"
         with engine.transaction():
             if getattr(engine, "dialect", None) == "postgresql":
@@ -93,6 +128,25 @@ class DurableShellRepository:
             elif hasattr(engine, "_conn") and not engine._conn.in_transaction:
                 engine.execute("BEGIN IMMEDIATE")
             yield
+
+    def record_platform_audit(self, event: AuditEvent) -> AuditEvent:
+        """Append ``event`` in the caller's transaction, WORM intent included."""
+        audit_log = self._platform_audit()
+        tenant_id = str(event.metadata.get("tenant_id") or "")
+        if not tenant_id or (self.tenant_id is not None and self.tenant_id != tenant_id):
+            raise OperatorLiveRepositoryError(
+                "franchisee report audit tenant differs from the shell store tenant"
+            )
+        with ExitStack() as stack:
+            if audit_log._worm_sink is not None:
+                stack.enter_context(
+                    audit_log.transactional_worm_sink(
+                        DurableAuditDelivery(
+                            self._store.engine, tenant_id, self._job_queue, audit_log._worm_sink
+                        )
+                    )
+                )
+            return audit_log.record(event)
 
     def list_idempotency_records(self) -> list[ShellIdempotencyRecord]:
         return self._store.list_all(self._IDEMPOTENCY)
