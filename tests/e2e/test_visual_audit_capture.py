@@ -18,12 +18,14 @@ that extra check stays off, so a developer may still select one case with ``-k``
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import importlib.util
 import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -1255,6 +1257,73 @@ def entry_links(tmp_path: Path) -> dict[str, str]:
     }
 
 
+@functools.lru_cache(maxsize=1)
+def _node_capabilities() -> dict[str, bool]:
+    """Probe the active ``node`` binary's real capabilities (never assume by major version)."""
+    def _probe(cmd: list[str], *, env_extra: dict[str, str] | None = None) -> bool:
+        env = os.environ.copy()
+        if env_extra:
+            env.update(env_extra)
+        res = subprocess.run(
+            ["node", *cmd],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        return res.returncode == 0
+
+    with tempfile.TemporaryDirectory() as td:
+        cfg_path = Path(td) / "empty.config.json"
+        cfg_path.write_text("{}", encoding="utf-8")
+        return {
+            "import_meta_main": _probe(
+                ["--input-type=module", "-e", 'process.exit(typeof import.meta.main === "boolean" ? 0 : 1)']
+            ),
+            "register_hooks": _probe(
+                [
+                    "--input-type=module",
+                    "-e",
+                    'import * as m from "node:module"; process.exit(typeof m.registerHooks === "function" ? 0 : 1)',
+                ]
+            ),
+            "entry_url_cli": _probe(["--no-warnings", "--entry-url", "-e", ""]),
+            "entry_url_env": _probe(
+                ["--no-warnings", "-e", ""],
+                env_extra={"NODE_OPTIONS": "--entry-url"},
+            ),
+            "experimental_config_file": _probe(
+                ["--no-warnings", f"--experimental-config-file={cfg_path}", "-e", ""]
+            ),
+            "specifier_resolution_cli": (
+                _probe(["--no-warnings", "--experimental-specifier-resolution", "-e", ""])
+                and _probe(["--no-warnings", "--es-module-specifier-resolution", "-e", ""])
+            ),
+        }
+
+
+def _assert_unsupported_flag_refused(
+    result: subprocess.CompletedProcess[str], capability: str
+) -> None:
+    expected_markers: dict[str, tuple[str, ...]] = {
+        "entry_url_cli": ("bad option: --entry-url",),
+        "entry_url_env": ("--entry-url is not allowed in NODE_OPTIONS", "bad option: --entry-url"),
+        "experimental_config_file": ("bad option: --experimental-config-file",),
+        "specifier_resolution_cli": (
+            "bad option: --experimental-specifier-resolution",
+            "bad option: --es-module-specifier-resolution",
+        ),
+    }
+    assert result.returncode == 9, f"{capability}: expected rc=9, got {result.returncode}: {result.stderr}"
+    assert result.stdout == "", f"{capability}: unexpected stdout: {result.stdout!r}"
+    markers = expected_markers[capability]
+    assert any(marker in result.stderr for marker in markers), (
+        f"{capability}: stderr missing {markers}: {result.stderr!r}"
+    )
+    _assert_no_secrets_leaked(result.stdout, result.stderr)
+
+
 def _run_launch(
     command: str | list[str],
     links: dict[str, str],
@@ -1262,9 +1331,8 @@ def _run_launch(
     *args: str,
     stdin: str = "",
     env_extra: dict[str, str] | None = None,
-    uses_entry_url: bool = False,
-) -> subprocess.CompletedProcess[str] | None:
-    """Run ``node <command>``; None when this Node refuses ``--entry-url`` (Node 20)."""
+) -> subprocess.CompletedProcess[str]:
+    """Run ``node <command>`` and return the CompletedProcess without masking errors."""
     raw_parts = command.split(" ") if isinstance(command, str) else command
     node_args = [part.format(**links) for part in raw_parts]
     env = os.environ | {
@@ -1284,20 +1352,6 @@ def _run_launch(
         timeout=60,
     )
     _assert_no_secrets_leaked(result.stdout, result.stderr)
-    # Only treat `--entry-url` refusal as unsupported when the option is actually enabled
-    # (never when `--entry-url` merely appears inside a quoted option value like NODE_OPTIONS).
-    if (
-        (uses_entry_url or "--entry-url" in node_args)
-        and result.returncode == 9
-        and result.stdout == ""
-        and (
-            "bad option: --entry-url" in result.stderr
-            or "--entry-url is not allowed in NODE_OPTIONS" in result.stderr
-        )
-    ):
-        version = subprocess.run(["node", "--version"], capture_output=True, text=True, check=True)
-        assert version.stdout.startswith("v20."), version.stdout
-        return None
     return result
 
 
@@ -1310,91 +1364,195 @@ def _expected_gate_contract() -> dict[str, Any]:
     }
 
 
-@pytest.mark.parametrize(
-    "command",
-    [
-        # Node leaves a leading "-" entry unresolved in argv[1].
-        "-- -audit.mjs",
-        "./-audit.mjs",
-        "--import={dash_url} -- -audit.mjs",
-        "--import {dash_url} -- -audit.mjs",
-        "--preserve-symlinks-main -- -audit.mjs",
-        # A module that is both preload and entry is evaluated once, as a preload.
-        "--import={script_url} {script}",
-        "--import={link_url} {link}",
-        "--import={script_url} link.mjs",
-        "--import=./preload-importer.mjs link.mjs",
-        "--no-warnings --entry-url {script_url}",
-        "--no-warnings --entry-url {special_url}",
-        "--no-warnings --entry-url --import={script_url} {script_url}",
-        "--no-warnings --entry-url --import={link_url} {link_url}",
-        "--no-warnings --entry-url --import {special_url} {special_url}",
-        "--no-warnings --entry-url --import={link_url} ./link.mjs",
-        "--no-warnings --entry-url --import={link_url}?a#b {link_url}?a#b",
-        # Node finds these entries by extension and directory lookup.
-        "noext",
-        "pkg",
-        "--import={noext_url} noext",
-        # Preloads may change the working directory or argv before the entry runs.
-        "--import=./chdir.mjs link.mjs",
-        "--import=./chdir.mjs --import={link_url} ./link.mjs",
-        "--import=./set-argv.mjs link.mjs",
-        "-i -e 1 {link}",
-    ],
-)
-def test_every_launch_mode_starts_cli(
-    tmp_path: Path, entry_links: dict[str, str], command: str
+def _assert_cli_launch_pair(
+    command: str | list[str],
+    links: dict[str, str],
+    cwd: Path,
+    required_capability: str | None,
+    record_property: pytest.RecordProperty,
+    *,
+    env_extra: dict[str, str] | None = None,
+    expected_stdout: str | None = None,
 ) -> None:
-    missing = _run_launch(command, entry_links, tmp_path)
-    if missing is None:
+    caps = _node_capabilities()
+    if required_capability is not None and not caps[required_capability]:
+        if required_capability in {
+            "entry_url_cli",
+            "entry_url_env",
+            "experimental_config_file",
+            "specifier_resolution_cli",
+        }:
+            record_property("capability_mode", "runtime_unsupported_flag")
+            record_property("unsupported_capability", required_capability)
+            missing = _run_launch(command, links, cwd, env_extra=env_extra)
+            _assert_unsupported_flag_refused(missing, required_capability)
+            return
+        record_property("capability_mode", f"requires_{required_capability}")
+        record_property("unsupported_capability", required_capability)
+        assert not caps[required_capability]
         return
+
+    record_property("capability_mode", "executed")
+    missing = _run_launch(command, links, cwd, env_extra=env_extra)
     assert missing.returncode == 2, missing.stderr
     assert missing.stdout == ""
     assert missing.stderr.startswith("capture_visual_audit: --base-url is required")
 
-    printed = _run_launch(command, entry_links, tmp_path, "--print-contract")
-    assert printed is not None
+    printed = _run_launch(command, links, cwd, "--print-contract", env_extra=env_extra)
     assert printed.returncode == 0, printed.stderr
     assert printed.stderr == ""
-    assert json.loads(printed.stdout) == {
-        "routes": sorted(GATE.REQUIRED_VISUAL_ROUTES),
-        "base_routes": sorted(GATE.REQUIRED_VISUAL_ROUTES - GATE.DATA_DEPENDENT_VISUAL_ROUTES),
-        "viewports": sorted(GATE.REQUIRED_VISUAL_VIEWPORTS),
-        "data_dependent_routes": sorted(GATE.DATA_DEPENDENT_VISUAL_ROUTES),
-    }
+    if expected_stdout is not None:
+        assert printed.stdout == expected_stdout
+    assert json.loads(printed.stdout) == _expected_gate_contract()
+
+
+def _assert_import_resumes(
+    command: str | list[str],
+    links: dict[str, str],
+    cwd: Path,
+    args: tuple[str, ...],
+    required_capability: str | None,
+    record_property: pytest.RecordProperty,
+    *,
+    stdin: str = "",
+    env_extra: dict[str, str] | None = None,
+) -> None:
+    caps = _node_capabilities()
+    if required_capability is not None and not caps[required_capability]:
+        if required_capability in {
+            "entry_url_cli",
+            "entry_url_env",
+            "experimental_config_file",
+            "specifier_resolution_cli",
+        }:
+            record_property("capability_mode", "runtime_unsupported_flag")
+            record_property("unsupported_capability", required_capability)
+            result = _run_launch(command, links, cwd, *args, stdin=stdin, env_extra=env_extra)
+            _assert_unsupported_flag_refused(result, required_capability)
+            return
+        record_property("capability_mode", f"requires_{required_capability}")
+        record_property("unsupported_capability", required_capability)
+        assert not caps[required_capability]
+        return
+
+    record_property("capability_mode", "executed")
+    result = _run_launch(command, links, cwd, *args, stdin=stdin, env_extra=env_extra)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "caller-resumed\n"
+    assert result.stderr == ""
 
 
 @pytest.mark.parametrize(
-    "command",
+    ("command", "required_capability"),
     [
-        "splice.mjs {link}",
-        "splice.mjs {script}",
-        "splice.mjs {dash}",
-        "splice.mjs {same_name}",
-        "splice.cjs {link}",
-        "assign.mjs {link}",
-        "chdir-splice.mjs {link}",
-        "--no-warnings clear.mjs {link}",
-        "--preserve-symlinks-main splice.mjs {link}",
-        "--import={link_url} splice.mjs {link}",
-        "--import={link_url} plain.mjs {link}",
-        "--import={link_url} - {link}",
-        "--no-warnings --entry-url ./splice.mjs {link}",
-        "--no-warnings --entry-url --import={link_url} ./plain.mjs {link_url}",
+        # Node leaves a leading "-" entry unresolved in argv[1].
+        pytest.param("-- -audit.mjs", None, id="double-dash-leading-dash"),
+        pytest.param("./-audit.mjs", None, id="dot-slash-leading-dash"),
+        pytest.param("--import={dash_url} -- -audit.mjs", None, id="preload-eq-double-dash"),
+        pytest.param("--import {dash_url} -- -audit.mjs", None, id="preload-space-double-dash"),
+        pytest.param("--preserve-symlinks-main -- -audit.mjs", None, id="preserve-double-dash"),
+        # A module that is both preload and entry is evaluated once, as a preload.
+        pytest.param("--import={script_url} {script}", None, id="preload-eq-script"),
+        pytest.param("--import={link_url} {link}", None, id="preload-eq-link-abs"),
+        pytest.param("--import={script_url} link.mjs", None, id="preload-eq-script-rel-link"),
+        pytest.param("--import=./preload-importer.mjs link.mjs", None, id="preload-importer-rel-link"),
+        pytest.param("--no-warnings --entry-url {script_url}", "entry_url_cli", id="entry-url-script"),
+        pytest.param("--no-warnings --entry-url {special_url}", "entry_url_cli", id="entry-url-special"),
+        pytest.param(
+            "--no-warnings --entry-url --import={script_url} {script_url}",
+            "entry_url_cli",
+            id="entry-url-preload-eq-script",
+        ),
+        pytest.param(
+            "--no-warnings --entry-url --import={link_url} {link_url}",
+            "entry_url_cli",
+            id="entry-url-preload-eq-link",
+        ),
+        pytest.param(
+            "--no-warnings --entry-url --import {special_url} {special_url}",
+            "entry_url_cli",
+            id="entry-url-preload-space-special",
+        ),
+        pytest.param(
+            "--no-warnings --entry-url --import={link_url} ./link.mjs",
+            "entry_url_cli",
+            id="entry-url-preload-rel-link",
+        ),
+        pytest.param(
+            "--no-warnings --entry-url --import={link_url}?a#b {link_url}?a#b",
+            "entry_url_cli",
+            id="entry-url-preload-query-hash",
+        ),
+        # Node finds these entries by extension and directory lookup.
+        pytest.param("noext", None, id="extensionless-entry"),
+        pytest.param("pkg", None, id="directory-index-entry"),
+        pytest.param("--import={noext_url} noext", None, id="preload-extensionless-entry"),
+        # Preloads may change the working directory or argv before the entry runs.
+        pytest.param("--import=./chdir.mjs link.mjs", None, id="preload-chdir-rel-link"),
+        pytest.param(
+            "--import=./chdir.mjs --import={link_url} ./link.mjs",
+            None,
+            id="preload-chdir-and-preload-link",
+        ),
+        pytest.param("--import=./set-argv.mjs link.mjs", "import_meta_main", id="preload-mutates-argv1"),
+        pytest.param("-i -e 1 {link}", None, id="interactive-eval-with-entry"),
+    ],
+)
+def test_every_launch_mode_starts_cli(
+    tmp_path: Path,
+    entry_links: dict[str, str],
+    command: str,
+    required_capability: str | None,
+    record_property: pytest.RecordProperty,
+) -> None:
+    _assert_cli_launch_pair(command, entry_links, tmp_path, required_capability, record_property)
+
+
+@pytest.mark.parametrize(
+    ("command", "required_capability"),
+    [
+        pytest.param("splice.mjs {link}", None, id="splice-link"),
+        pytest.param("splice.mjs {script}", None, id="splice-script"),
+        pytest.param("splice.mjs {dash}", None, id="splice-dash"),
+        pytest.param("splice.mjs {same_name}", None, id="splice-same-name"),
+        pytest.param("splice.cjs {link}", None, id="cjs-splice-link"),
+        pytest.param("assign.mjs {link}", None, id="assign-link"),
+        pytest.param("chdir-splice.mjs {link}", None, id="chdir-splice-link"),
+        pytest.param("--no-warnings clear.mjs {link}", None, id="clear-exec-splice-link"),
+        pytest.param("--preserve-symlinks-main splice.mjs {link}", None, id="preserve-splice-link"),
+        pytest.param("--import={link_url} splice.mjs {link}", None, id="preload-splice-link"),
+        pytest.param("--import={link_url} plain.mjs {link}", None, id="preload-plain-link"),
+        pytest.param("--import={link_url} - {link}", None, id="preload-stdin-link"),
+        pytest.param(
+            "--no-warnings --entry-url ./splice.mjs {link}",
+            "entry_url_cli",
+            id="entry-url-splice-link",
+        ),
+        pytest.param(
+            "--no-warnings --entry-url --import={link_url} ./plain.mjs {link_url}",
+            "entry_url_cli",
+            id="entry-url-preload-plain",
+        ),
     ],
 )
 @pytest.mark.parametrize("args", [(), ("--print-contract",)], ids=["bare", "print-contract"])
 def test_import_resumes_caller_whatever_argv_says(
-    tmp_path: Path, entry_links: dict[str, str], command: str, args: tuple[str, ...]
+    tmp_path: Path,
+    entry_links: dict[str, str],
+    command: str,
+    required_capability: str | None,
+    args: tuple[str, ...],
+    record_property: pytest.RecordProperty,
 ) -> None:
-    result = _run_launch(
-        command, entry_links, tmp_path, *args, stdin='console.log("caller-resumed");\n'
+    _assert_import_resumes(
+        command,
+        entry_links,
+        tmp_path,
+        args,
+        required_capability,
+        record_property,
+        stdin='console.log("caller-resumed");\n',
     )
-    if result is None:
-        return
-    assert result.returncode == 0, result.stderr
-    assert result.stdout == "caller-resumed\n"
-    assert result.stderr == ""
 
 
 @pytest.fixture
@@ -1462,126 +1620,471 @@ def round5_dirs(tmp_path: Path) -> dict[str, Any]:
     }
 
 
-def test_round5_startup_identity_cli_modes(round5_dirs: dict[str, Any]) -> None:
+@pytest.mark.parametrize(
+    "case_spec",
+    [
+        pytest.param(
+            ("preload-chdir-same-name", ["--import=./preload-chdir.mjs", "link.mjs"], None, None),
+            id="preload-chdir-same-name",
+        ),
+        pytest.param(
+            ("preload-clear-exec", ["--import=./preload-clear-exec.mjs", "link.mjs"], None, None),
+            id="preload-clear-exec",
+        ),
+        pytest.param(
+            (
+                "preload-clear-and-chdir",
+                ["--import=./preload-clear-and-chdir.mjs", "link.mjs"],
+                None,
+                None,
+            ),
+            id="preload-clear-and-chdir",
+        ),
+        pytest.param(
+            (
+                "node-options-title-eq-quoted",
+                ["--import={special_url}", "{special_name}"],
+                {"NODE_OPTIONS": '--title="review --entry-url title"'},
+                None,
+            ),
+            id="node-options-title-eq-quoted",
+        ),
+        pytest.param(
+            (
+                "node-options-title-space-quoted",
+                ["--import={special_url}", "{special_name}"],
+                {"NODE_OPTIONS": '--title "review --entry-url title"'},
+                None,
+            ),
+            id="node-options-title-space-quoted",
+        ),
+        pytest.param(
+            (
+                "cli-title-separate-arg",
+                ["--title", "review --entry-url title", "--import={special_url}", "{special_name}"],
+                None,
+                None,
+            ),
+            id="cli-title-separate-arg",
+        ),
+        pytest.param(
+            (
+                "real-entry-url-env-special",
+                ["--no-warnings", "--import={special_url}", "{special_url}"],
+                {"NODE_OPTIONS": "--entry-url"},
+                "entry_url_env",
+            ),
+            id="real-entry-url-env-special",
+        ),
+        pytest.param(
+            (
+                "real-entry-url-env-special-query-hash",
+                ["--no-warnings", "--import={special_url}?q=1#h", "{special_url}?q=1#h"],
+                {"NODE_OPTIONS": "--entry-url"},
+                "entry_url_env",
+            ),
+            id="real-entry-url-env-special-query-hash",
+        ),
+        pytest.param(
+            (
+                "real-entry-url-env-negated",
+                ["--no-warnings", "--no-entry-url", "--import={special_url}", "{special_name}"],
+                {"NODE_OPTIONS": "--entry-url"},
+                "entry_url_env",
+            ),
+            id="real-entry-url-env-negated",
+        ),
+        pytest.param(
+            (
+                "preserve-symlinks-main-preload-distinct-url",
+                ["--preserve-symlinks-main", "--import={script_url}", "link.mjs"],
+                None,
+                None,
+            ),
+            id="preserve-symlinks-main-preload-distinct-url",
+        ),
+    ],
+)
+def test_round5_startup_identity_cli_modes(
+    round5_dirs: dict[str, Any],
+    case_spec: tuple[str, list[str], dict[str, str] | None, str | None],
+    record_property: pytest.RecordProperty,
+) -> None:
     """CLI startup stays authoritative across chdir, cleared execArgv, quoted flags, and entry-url."""
     direct = _run_node_capture(["--print-contract"])
     assert direct.returncode == 0, direct.stderr
     assert direct.stderr == ""
-    expected_contract = _expected_gate_contract()
-    assert json.loads(direct.stdout) == expected_contract
+    assert json.loads(direct.stdout) == _expected_gate_contract()
 
-    dir_a: Path = round5_dirs["dir_a"]
-    special_name: str = round5_dirs["special_name"]
-    special_url: str = round5_dirs["special_url"]
-    script_url: str = round5_dirs["script_url"]
-
-    cli_cases: list[tuple[str, list[str], dict[str, str] | None, bool]] = [
-        ("preload-chdir-same-name", ["--import=./preload-chdir.mjs", "link.mjs"], None, False),
-        ("preload-clear-exec", ["--import=./preload-clear-exec.mjs", "link.mjs"], None, False),
-        (
-            "preload-clear-and-chdir",
-            ["--import=./preload-clear-and-chdir.mjs", "link.mjs"],
-            None,
-            False,
-        ),
-        (
-            "node-options-title-eq-quoted",
-            [f"--import={special_url}", special_name],
-            {"NODE_OPTIONS": '--title="review --entry-url title"'},
-            False,
-        ),
-        (
-            "node-options-title-space-quoted",
-            [f"--import={special_url}", special_name],
-            {"NODE_OPTIONS": '--title "review --entry-url title"'},
-            False,
-        ),
-        (
-            "cli-title-separate-arg",
-            ["--title", "review --entry-url title", f"--import={special_url}", special_name],
-            None,
-            False,
-        ),
-        (
-            "real-entry-url-env-special",
-            ["--no-warnings", f"--import={special_url}", special_url],
-            {"NODE_OPTIONS": "--entry-url"},
-            True,
-        ),
-        (
-            "real-entry-url-env-special-query-hash",
-            ["--no-warnings", f"--import={special_url}?q=1#h", f"{special_url}?q=1#h"],
-            {"NODE_OPTIONS": "--entry-url"},
-            True,
-        ),
-        (
-            "real-entry-url-env-negated",
-            ["--no-warnings", "--no-entry-url", f"--import={special_url}", special_name],
-            {"NODE_OPTIONS": "--entry-url"},
-            True,
-        ),
-        (
-            "preserve-symlinks-main-preload-distinct-url",
-            ["--preserve-symlinks-main", f"--import={script_url}", "link.mjs"],
-            None,
-            False,
-        ),
-    ]
-
-    for label, cmd, env_extra, uses_entry_url in cli_cases:
-        missing = _run_launch(
-            cmd, {}, dir_a, env_extra=env_extra, uses_entry_url=uses_entry_url
-        )
-        if missing is None:
-            continue
-        assert missing.returncode == 2, f"{label}: rc={missing.returncode} stderr={missing.stderr}"
-        assert missing.stdout == "", label
-        assert missing.stderr.startswith("capture_visual_audit: --base-url is required"), label
-
-        printed = _run_launch(
-            cmd,
-            {},
-            dir_a,
-            "--print-contract",
-            env_extra=env_extra,
-            uses_entry_url=uses_entry_url,
-        )
-        assert printed is not None, label
-        assert printed.returncode == 0, f"{label}: rc={printed.returncode} stderr={printed.stderr}"
-        assert printed.stderr == "", label
-        assert printed.stdout == direct.stdout, label
-        assert json.loads(printed.stdout) == expected_contract, label
+    _, cmd, env_extra, required_capability = case_spec
+    _assert_cli_launch_pair(
+        cmd,
+        round5_dirs,
+        round5_dirs["dir_a"],
+        required_capability,
+        record_property,
+        env_extra=env_extra,
+        expected_stdout=direct.stdout,
+    )
 
 
+@pytest.mark.parametrize(
+    "case_spec",
+    [
+        pytest.param(("caller-chdir-same-name", ["caller.mjs"], None, None), id="caller-chdir-same-name"),
+        pytest.param(
+            ("caller-chdir-same-name-with-noop-preload", ["--import=./noop.mjs", "caller.mjs"], None, None),
+            id="caller-chdir-same-name-with-noop-preload",
+        ),
+        pytest.param(("grow-exec-script", ["grow-exec.mjs", "{script}"], None, None), id="grow-exec-script"),
+        pytest.param(("grow-exec-link", ["grow-exec.mjs", "{link_a}"], None, None), id="grow-exec-link"),
+        pytest.param(
+            (
+                "real-entry-url-env-plain-import",
+                ["--no-warnings", "--import={link_a_url}", "./plain.mjs", "{link_a_url}"],
+                {"NODE_OPTIONS": "--entry-url"},
+                "entry_url_env",
+            ),
+            id="real-entry-url-env-plain-import",
+        ),
+    ],
+)
 @pytest.mark.parametrize("args", [(), ("--print-contract",)], ids=["bare", "print-contract"])
 def test_round5_startup_identity_import_modes(
-    round5_dirs: dict[str, Any], args: tuple[str, ...]
+    round5_dirs: dict[str, Any],
+    case_spec: tuple[str, list[str], dict[str, str] | None, str | None],
+    args: tuple[str, ...],
+    record_property: pytest.RecordProperty,
 ) -> None:
     """Pure imports resume the caller across chdir collisions, grown execArgv, and entry-url."""
-    dir_a: Path = round5_dirs["dir_a"]
-    link_a_url: str = round5_dirs["link_a_url"]
-    import_cases: list[tuple[str, list[str], dict[str, str] | None, bool]] = [
-        ("caller-chdir-same-name", ["caller.mjs"], None, False),
-        ("caller-chdir-same-name-with-noop-preload", ["--import=./noop.mjs", "caller.mjs"], None, False),
-        ("grow-exec-script", ["grow-exec.mjs", round5_dirs["script"]], None, False),
-        ("grow-exec-link", ["grow-exec.mjs", round5_dirs["link_a"]], None, False),
-        (
-            "real-entry-url-env-plain-import",
-            ["--no-warnings", f"--import={link_a_url}", "./plain.mjs", link_a_url],
-            {"NODE_OPTIONS": "--entry-url"},
-            True,
-        ),
-    ]
+    _, cmd, env_extra, required_capability = case_spec
+    _assert_import_resumes(
+        cmd,
+        round5_dirs,
+        round5_dirs["dir_a"],
+        args,
+        required_capability,
+        record_property,
+        env_extra=env_extra,
+    )
 
-    for label, cmd, env_extra, uses_entry_url in import_cases:
-        result = _run_launch(
-            cmd, {}, dir_a, *args, env_extra=env_extra, uses_entry_url=uses_entry_url
-        )
-        if result is None:
-            continue
-        assert result.returncode == 0, f"{label}: rc={result.returncode} stderr={result.stderr}"
-        assert result.stdout == "caller-resumed\n", label
-        assert result.stderr == "", label
+
+@pytest.fixture
+def round6_dirs(tmp_path: Path) -> dict[str, Any]:
+    """Paired A/B directories reproducing all round-6 counterexamples and edge modes."""
+    dir_a = tmp_path / "A"
+    dir_b = tmp_path / "B"
+    dir_a.mkdir()
+    dir_b.mkdir()
+
+    link_a = dir_a / "link.mjs"
+    link_a.symlink_to(CAPTURE_SCRIPT)
+    (dir_b / "link.mjs").write_text('console.log("other-file");\n', encoding="utf-8")
+
+    caller_b = dir_b / "caller.mjs"
+    caller_b.symlink_to(CAPTURE_SCRIPT)
+
+    plain_a = dir_a / "plain.mjs"
+    plain_a.write_text('console.log("caller-resumed");\n', encoding="utf-8")
+    (dir_a / "noop.mjs").write_text("", encoding="utf-8")
+    (dir_a / "clear-options.cjs").write_text("delete process.env.NODE_OPTIONS;\n", encoding="utf-8")
+
+    # Counterexample 1 (CLI): preload appends valid args, chdirs to B, imports A/link.mjs.
+    (dir_a / "preload-push-chdir.mjs").write_text(
+        'process.argv.push("--environment", "local-review");\n'
+        f"process.chdir({json.dumps(str(dir_b))});\n"
+        f"await import({json.dumps(link_a.as_uri())});\n",
+        encoding="utf-8",
+    )
+    # Counterexample 1 (Import): caller keeps argv length, rewrites argv[1] to B/caller.mjs, imports it.
+    (dir_a / "caller.mjs").write_text(
+        f"process.argv[1] = {json.dumps(str(caller_b))};\n"
+        f"await import({json.dumps(caller_b.as_uri())});\n"
+        'console.log("caller-resumed");\n',
+        encoding="utf-8",
+    )
+
+    # Counterexample 2 (CLI/Import): relative --entry-url with preload chdir to B.
+    (dir_a / "preload-chdir-only.mjs").write_text(
+        f"process.chdir({json.dumps(str(dir_b))});\n"
+        f"await import({json.dumps(link_a.as_uri())});\n",
+        encoding="utf-8",
+    )
+    (dir_a / "preload-chdir-bcaller.mjs").write_text(
+        f"process.chdir({json.dumps(str(dir_b))});\n"
+        f"await import({json.dumps(caller_b.as_uri())});\n",
+        encoding="utf-8",
+    )
+    (dir_a / "caller-plain.mjs").write_text('console.log("caller-resumed");\n', encoding="utf-8")
+
+    # Counterexample 3b: config file import source.
+    (dir_a / "node.config.json").write_text(
+        json.dumps({"nodeOptions": {"import": [link_a.as_uri()]}}),
+        encoding="utf-8",
+    )
+
+    # Preload timing: append --print-contract AFTER await import(A/link.mjs).
+    (dir_a / "preload-push-after-import.mjs").write_text(
+        f"await import({json.dumps(link_a.as_uri())});\n"
+        'process.argv.push("--print-contract");\n',
+        encoding="utf-8",
+    )
+
+    # Minimal import.meta.main capability boundary (Node < 22.18 cannot distinguish).
+    (dir_a / "set-argv-and-chdir.mjs").write_text(
+        'process.argv[1] = "/nonexistent.mjs";\n'
+        f"process.chdir({json.dumps(str(dir_b))});\n",
+        encoding="utf-8",
+    )
+    (dir_a / "mutate-argv-and-chdir.mjs").write_text(
+        f"process.argv[1] = {json.dumps(str(caller_b))};\n"
+        f"process.chdir({json.dumps(str(dir_b))});\n",
+        encoding="utf-8",
+    )
+    (dir_a / "static-mutator-caller.mjs").write_text(
+        'import "./mutate-argv-and-chdir.mjs";\n'
+        f"import {json.dumps(caller_b.as_uri())};\n"
+        'console.log("caller-resumed");\n',
+        encoding="utf-8",
+    )
+
+    # vm.runInThisContext isolation: hook must not confuse vm import() with run_main.
+    vm_code = f"import({json.dumps(link_a.as_uri())})"
+    (dir_a / "vm-import-caller.mjs").write_text(
+        'import vm from "node:vm";\n'
+        f"await import({json.dumps(link_a.as_uri())});\n"
+        f"await vm.runInThisContext({json.dumps(vm_code)}, {{\n"
+        "  importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER,\n"
+        "});\n"
+        'console.log("caller-resumed");\n',
+        encoding="utf-8",
+    )
+
+    return {
+        "dir_a": dir_a,
+        "dir_b": dir_b,
+        "link_a_url": link_a.as_uri(),
+        "plain_a_url": plain_a.as_uri(),
+    }
+
+
+@pytest.mark.parametrize(
+    ("cmd", "env_extra", "required_capability"),
+    [
+        pytest.param(
+            ["--import=./preload-push-chdir.mjs", "./link.mjs"],
+            None,
+            None,
+            id="preload-push-args-and-chdir-same-name",
+        ),
+        pytest.param(
+            ["--no-warnings", "--entry-url", "--import=./preload-chdir-only.mjs", "./link.mjs"],
+            None,
+            "entry_url_cli",
+            id="relative-entry-url-preload-chdir",
+        ),
+        pytest.param(
+            ["--require", "./clear-options.cjs", "./link.mjs"],
+            {"NODE_OPTIONS": "--import={link_a_url}"},
+            None,
+            id="cleared-node-options-import",
+        ),
+        pytest.param(
+            ["--no-warnings", "--require", "./clear-options.cjs", "{link_a_url}"],
+            {"NODE_OPTIONS": "--entry-url --import={link_a_url}"},
+            "entry_url_env",
+            id="cleared-node-options-entry-url-import",
+        ),
+        pytest.param(
+            ["--no-warnings", "--experimental-config-file=./node.config.json", "./link.mjs"],
+            None,
+            "experimental_config_file",
+            id="experimental-config-file-import",
+        ),
+        pytest.param(
+            ["--no-warnings", "--experimental-specifier-resolution", "--import={link_a_url}", "./link.mjs"],
+            None,
+            None,
+            id="experimental-specifier-resolution-preload",
+        ),
+        pytest.param(
+            ["--no-warnings", "--es-module-specifier-resolution", "--import={link_a_url}", "./link.mjs"],
+            None,
+            None,
+            id="es-module-specifier-resolution-preload",
+        ),
+        pytest.param(
+            ["--no-warnings", "--experimental-specifier-resolution", "./link.mjs"],
+            None,
+            None,
+            id="experimental-specifier-resolution-direct",
+        ),
+        pytest.param(
+            ["--no-warnings", "--es-module-specifier-resolution", "./link.mjs"],
+            None,
+            None,
+            id="es-module-specifier-resolution-direct",
+        ),
+        pytest.param(
+            ["--import=./set-argv-and-chdir.mjs", "./link.mjs"],
+            None,
+            "import_meta_main",
+            id="non-importing-preload-mutates-argv1-and-chdir",
+        ),
+        pytest.param(
+            ["--preserve-symlinks", "--preserve-symlinks-main", "--import={link_a_url}", "./link.mjs"],
+            None,
+            None,
+            id="dual-preserve-symlinks-preload",
+        ),
+    ],
+)
+def test_round6_paired_cli_modes(
+    round6_dirs: dict[str, Any],
+    cmd: list[str],
+    env_extra: dict[str, str] | None,
+    required_capability: str | None,
+    record_property: pytest.RecordProperty,
+) -> None:
+    """Round-6 counterexamples must fail with exit 2 (missing args) and print exact gate contract."""
+    direct = _run_node_capture(["--print-contract"])
+    assert direct.returncode == 0, direct.stderr
+    assert direct.stderr == ""
+    assert json.loads(direct.stdout) == _expected_gate_contract()
+
+    expanded_env = (
+        {k: v.format(**round6_dirs) for k, v in env_extra.items()} if env_extra else None
+    )
+    _assert_cli_launch_pair(
+        cmd,
+        round6_dirs,
+        round6_dirs["dir_a"],
+        required_capability,
+        record_property,
+        env_extra=expanded_env,
+        expected_stdout=direct.stdout,
+    )
+
+
+def test_round6_preload_timing_push_after_import(round6_dirs: dict[str, Any]) -> None:
+    """Args appended by preload after awaiting import(link) are visible when CLI main runs."""
+    direct = _run_node_capture(["--print-contract"])
+    assert direct.returncode == 0, direct.stderr
+    printed = _run_launch(
+        ["--import=./preload-push-after-import.mjs", "./link.mjs"],
+        round6_dirs,
+        round6_dirs["dir_a"],
+    )
+    assert printed.returncode == 0, printed.stderr
+    assert printed.stderr == ""
+    assert printed.stdout == direct.stdout
+    assert json.loads(printed.stdout) == _expected_gate_contract()
+
+
+@pytest.mark.parametrize(
+    ("cmd", "env_extra", "required_capability"),
+    [
+        pytest.param(
+            ["--import=./noop.mjs", "./caller.mjs"],
+            None,
+            None,
+            id="noop-preload-caller-rewrites-argv1-same-length",
+        ),
+        pytest.param(
+            ["--no-warnings", "--entry-url", "--import=./preload-chdir-bcaller.mjs", "./caller-plain.mjs"],
+            None,
+            "entry_url_cli",
+            id="relative-entry-url-preload-chdir-import-bcaller",
+        ),
+        pytest.param(
+            ["--require", "./clear-options.cjs", "./plain.mjs"],
+            {"NODE_OPTIONS": "--import={link_a_url}"},
+            None,
+            id="cleared-node-options-import-plain",
+        ),
+        pytest.param(
+            ["--no-warnings", "--require", "./clear-options.cjs", "{plain_a_url}"],
+            {"NODE_OPTIONS": "--entry-url --import={link_a_url}"},
+            "entry_url_env",
+            id="cleared-node-options-entry-url-import-plain",
+        ),
+        pytest.param(
+            ["--no-warnings", "--experimental-config-file=./node.config.json", "./plain.mjs"],
+            None,
+            "experimental_config_file",
+            id="experimental-config-file-import-plain",
+        ),
+        pytest.param(
+            ["--no-warnings", "--experimental-specifier-resolution", "--import={link_a_url}", "./plain.mjs"],
+            None,
+            None,
+            id="experimental-specifier-resolution-import-plain",
+        ),
+        pytest.param(
+            ["--no-warnings", "--es-module-specifier-resolution", "--import={link_a_url}", "./plain.mjs"],
+            None,
+            None,
+            id="es-module-specifier-resolution-import-plain",
+        ),
+        pytest.param(
+            ["./static-mutator-caller.mjs"],
+            None,
+            "import_meta_main",
+            id="sibling-static-mutator-import-bcaller",
+        ),
+        pytest.param(
+            ["--no-warnings", "./vm-import-caller.mjs"],
+            None,
+            "register_hooks",
+            id="vm-run-in-this-context-import-isolation",
+        ),
+    ],
+)
+@pytest.mark.parametrize("args", [(), ("--print-contract",)], ids=["bare", "print-contract"])
+def test_round6_paired_import_modes(
+    round6_dirs: dict[str, Any],
+    cmd: list[str],
+    env_extra: dict[str, str] | None,
+    required_capability: str | None,
+    args: tuple[str, ...],
+    record_property: pytest.RecordProperty,
+) -> None:
+    """Paired pure-import cases must always resume the caller without triggering CLI."""
+    expanded_env = (
+        {k: v.format(**round6_dirs) for k, v in env_extra.items()} if env_extra else None
+    )
+    _assert_import_resumes(
+        cmd,
+        round6_dirs,
+        round6_dirs["dir_a"],
+        args,
+        required_capability,
+        record_property,
+        env_extra=expanded_env,
+    )
+
+
+def test_node_runtime_capability_matrix_reports_executed_vs_unsupported(
+    record_property: pytest.RecordProperty,
+) -> None:
+    """Record exact runtime capability probe outcomes so executed vs unsupported stay visible."""
+    caps = _node_capabilities()
+    expected_keys = {
+        "import_meta_main",
+        "register_hooks",
+        "entry_url_cli",
+        "entry_url_env",
+        "experimental_config_file",
+        "specifier_resolution_cli",
+    }
+    assert set(caps.keys()) == expected_keys
+    assert all(isinstance(v, bool) for v in caps.values())
+    assert caps["specifier_resolution_cli"] is True
+
+    executed = sorted(k for k, v in caps.items() if v)
+    unsupported = sorted(k for k, v in caps.items() if not v)
+    record_property("node_capabilities_executed", ",".join(executed))
+    record_property("node_capabilities_unsupported", ",".join(unsupported))
 
 
 def test_print_contract_matches_gate_without_duplicating_route_list() -> None:

@@ -21,17 +21,17 @@
 import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
-import { createRequire } from "node:module";
+import * as nodeModule from "node:module";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { isMainThread } from "node:worker_threads";
+import { isMainThread, MessageChannel } from "node:worker_threads";
 
 const SCRIPT_URL = new URL(import.meta.url);
 const SCRIPT_REALPATH = fs.realpathSync(fileURLToPath(SCRIPT_URL));
 const SCRIPT_DIR = path.dirname(SCRIPT_REALPATH);
 const GATE_SCRIPT_PATH = path.resolve(SCRIPT_DIR, "check_product_grade_ci_gates.py");
-const requireFromScript = createRequire(SCRIPT_REALPATH);
+const requireFromScript = nodeModule.createRequire(SCRIPT_REALPATH);
 
 export const EXIT_OK = 0;
 export const EXIT_USAGE_ERROR = 2;
@@ -1352,189 +1352,6 @@ async function main() {
   }
 }
 
-const NODE_PRELOAD_OPTIONS = new Set(["--import", "--require", "--loader", "--experimental-loader"]);
-
-// Node 20/22 long options that consume the next argv token when written without `=`.
-// `--inspect`, `--inspect-brk`, and `--inspect-wait` accept only optional inline values.
-const NODE_VALUE_OPTIONS = new Set([
-  "--allow-fs-read",
-  "--allow-fs-write",
-  "--build-snapshot-config",
-  "--conditions",
-  "--cpu-prof-dir",
-  "--cpu-prof-interval",
-  "--cpu-prof-name",
-  "--debug-port",
-  "--diagnostic-dir",
-  "--disable-proto",
-  "--disable-warning",
-  "--dns-result-order",
-  "--env-file",
-  "--env-file-if-exists",
-  "--es-module-specifier-resolution",
-  "--eval",
-  "--experimental-config-file",
-  "--experimental-default-type",
-  "--experimental-loader",
-  "--experimental-policy",
-  "--experimental-sea-config",
-  "--experimental-specifier-resolution",
-  "--experimental-test-isolation",
-  "--heap-prof-dir",
-  "--heap-prof-interval",
-  "--heap-prof-name",
-  "--heapsnapshot-near-heap-limit",
-  "--heapsnapshot-signal",
-  "--icu-data-dir",
-  "--import",
-  "--input-type",
-  "--inspect-port",
-  "--inspect-publish-uid",
-  "--loader",
-  "--localstorage-file",
-  "--max-http-header-size",
-  "--max-old-space-size-percentage",
-  "--network-family-autoselection-attempt-timeout",
-  "--openssl-config",
-  "--policy-integrity",
-  "--print",
-  "--redirect-warnings",
-  "--report-dir",
-  "--report-directory",
-  "--report-filename",
-  "--report-signal",
-  "--require",
-  "--run",
-  "--secure-heap",
-  "--secure-heap-min",
-  "--snapshot-blob",
-  "--test-concurrency",
-  "--test-coverage-branches",
-  "--test-coverage-exclude",
-  "--test-coverage-functions",
-  "--test-coverage-include",
-  "--test-coverage-lines",
-  "--test-name-pattern",
-  "--test-reporter",
-  "--test-reporter-destination",
-  "--test-shard",
-  "--test-skip-pattern",
-  "--test-timeout",
-  "--title",
-  "--tls-cipher-list",
-  "--tls-keylog",
-  "--trace-event-categories",
-  "--trace-event-file-pattern",
-  "--trace-require-module",
-  "--unhandled-rejections",
-  "--use-largepages",
-  "--v8-pool-size",
-  "--watch-kill-signal",
-  "--watch-path",
-]);
-
-/**
- * Parse `NODE_OPTIONS` the way Node's `ParseNodeOptionsEnvVar` does:
- * only ASCII space splits tokens outside double quotes, quotes are stripped,
- * and backslash escapes apply only inside double quotes.
- */
-function parseNodeOptionsEnv(raw) {
-  const tokens = [];
-  let current = "";
-  let inToken = false;
-  let inQuotes = false;
-
-  for (let i = 0; i < raw.length; i += 1) {
-    const ch = raw[i];
-    if (ch === "\\" && inQuotes) {
-      if (i + 1 < raw.length) {
-        i += 1;
-        current += raw[i];
-      } else {
-        current += ch;
-      }
-      inToken = true;
-      continue;
-    }
-    if (ch === '"') {
-      inQuotes = !inQuotes;
-      inToken = true;
-      continue;
-    }
-    if (ch === " " && !inQuotes) {
-      if (inToken) {
-        tokens.push(current);
-        current = "";
-        inToken = false;
-      }
-      continue;
-    }
-    current += ch;
-    inToken = true;
-  }
-  if (inToken) {
-    tokens.push(current);
-  }
-  return tokens;
-}
-
-/**
- * Scan Node CLI/env option tokens by option boundary and value arity,
- * without relying on mutable `process.execArgv`.
- */
-function scanNodeOptions(tokens, state, { stopAtEntry }) {
-  for (let i = 0; i < tokens.length; i += 1) {
-    const token = tokens[i];
-    if (stopAtEntry) {
-      if (token === "--") {
-        const next = tokens[i + 1];
-        return {
-          entryArg: next && next !== "-" ? next : null,
-          scriptArgs: tokens.slice(i + 2),
-        };
-      }
-      if (token === "-" || !token.startsWith("-")) {
-        return {
-          entryArg: token === "-" ? null : token,
-          scriptArgs: tokens.slice(i + 1),
-        };
-      }
-    }
-
-    if (token.startsWith("--")) {
-      const eqIdx = token.indexOf("=");
-      const flag = (eqIdx >= 0 ? token.slice(0, eqIdx) : token).replaceAll("_", "-");
-      if (NODE_PRELOAD_OPTIONS.has(flag)) {
-        state.hasPreload = true;
-      }
-      if (flag === "--entry-url") {
-        state.entryUrl = true;
-      } else if (flag === "--no-entry-url") {
-        state.entryUrl = false;
-      } else if (flag === "--preserve-symlinks-main") {
-        state.preserveSymlinksMain = true;
-      } else if (flag === "--no-preserve-symlinks-main") {
-        state.preserveSymlinksMain = false;
-      }
-      if (eqIdx < 0 && NODE_VALUE_OPTIONS.has(flag)) {
-        i += 1;
-      }
-      continue;
-    }
-
-    if (token.startsWith("-") && token.length > 1) {
-      const shortFlags = token.slice(1);
-      if (shortFlags.includes("r")) {
-        state.hasPreload = true;
-      }
-      if (/[eprC]/.test(shortFlags)) {
-        i += 1;
-      }
-    }
-  }
-  return { entryArg: null, scriptArgs: [] };
-}
-
 function isExistingFile(filePath) {
   try {
     return fs.statSync(filePath).isFile();
@@ -1543,121 +1360,193 @@ function isExistingFile(filePath) {
   }
 }
 
-function matchesRelativeEntry(absPath, relEntry) {
-  if (!path.isAbsolute(absPath)) return false;
-  const normalizedAbs = path.normalize(absPath);
-  const trimmedRel =
-    relEntry.length > 1 ? relEntry.replace(/[\\/]+$/, "") : relEntry;
-  const normalizedRel = path.normalize(trimmedRel);
-  const suffix = normalizedRel.replace(/^(?:\.\.[\\/])+/, "");
-  if (!suffix || suffix === ".") return false;
-  return normalizedAbs === path.sep + suffix || normalizedAbs.endsWith(path.sep + suffix);
+function captureStackFrames() {
+  const prevLimit = Error.stackTraceLimit;
+  const prevPrepare = Error.prepareStackTrace;
+  try {
+    Error.stackTraceLimit = 40;
+    Error.prepareStackTrace = (_, frames) => frames;
+    const frames = new Error().stack;
+    return Array.isArray(frames) ? frames : [];
+  } finally {
+    Error.prepareStackTrace = prevPrepare;
+    Error.stackTraceLimit = prevLimit;
+  }
 }
 
-/**
- * Return Node's startup-resolved `process.argv[1]` only when it is still intact
- * (absolute, matching the relative launch entry, and with trailing script args unchanged).
- */
-function getIntactStartupArgv1(entryArg, scriptArgs) {
-  const startupArgv1 = process.argv[1];
-  if (typeof startupArgv1 !== "string" || !path.isAbsolute(startupArgv1)) {
-    return null;
+function isRunMainEntryResolveCall() {
+  const frames = captureStackFrames();
+  const firstLoaderIdx = frames.findIndex(
+    (frame) => frame.getFileName() === "node:internal/modules/esm/loader",
+  );
+  if (firstLoaderIdx < 0) return false;
+  let idx = firstLoaderIdx;
+  while (
+    idx < frames.length &&
+    (frames[idx].getFileName() === "node:internal/modules/esm/loader" ||
+      frames[idx].getFileName() === "node:diagnostics_channel")
+  ) {
+    idx += 1;
   }
-  if (process.argv.length !== 2 + scriptArgs.length) {
-    return null;
-  }
-  for (let i = 0; i < scriptArgs.length; i += 1) {
-    if (process.argv[2 + i] !== scriptArgs[i]) {
-      return null;
-    }
-  }
-  if (!matchesRelativeEntry(startupArgv1, entryArg)) {
-    return null;
-  }
-  return startupArgv1;
+  return Boolean(frames[idx] && frames[idx].getFileName() === "node:internal/modules/run_main");
 }
 
-/**
- * Whether `launch.entryArg`, parsed from the immutable launch command line,
- * resolves to this exact module URL (preserving query/hash identity and symlink mode).
- */
-function namesThisModule(launch) {
-  const { entryArg, scriptArgs, entryUrl, preserveSymlinksMain, hasPreload } = launch;
-  if (entryUrl) {
-    const parsed = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(entryArg)
-      ? new URL(entryArg)
-      : new URL(entryArg, pathToFileURL(`${process.cwd()}${path.sep}`));
-    if (parsed.protocol !== "file:") {
-      return false;
-    }
-    const fsPath = fileURLToPath(parsed);
-    const expectedUrl = pathToFileURL(
-      preserveSymlinksMain ? path.resolve(fsPath) : fs.realpathSync(fsPath),
-    );
-    expectedUrl.search = parsed.search;
-    expectedUrl.hash = parsed.hash;
-    return expectedUrl.href === SCRIPT_URL.href;
-  }
+function isEvaluatedFromRunMain() {
+  return captureStackFrames().some(
+    (frame) => frame.getFileName() === "node:internal/modules/run_main",
+  );
+}
 
+function matchesLegacyEntryArgv1() {
   if (SCRIPT_URL.search !== "" || SCRIPT_URL.hash !== "") {
     return false;
   }
-
+  const entryArg = process.argv[1];
+  if (typeof entryArg !== "string" || !entryArg || entryArg === "-") {
+    return false;
+  }
   const candidatePath = path.isAbsolute(entryArg)
     ? entryArg
-    : (getIntactStartupArgv1(entryArg, scriptArgs) ?? path.resolve(entryArg));
-
-  if (preserveSymlinksMain) {
-    if (isExistingFile(candidatePath)) {
-      return pathToFileURL(path.resolve(candidatePath)).href === SCRIPT_URL.href;
+    : entryArg.startsWith("-")
+      ? path.resolve(entryArg)
+      : null;
+  if (!candidatePath) {
+    return false;
+  }
+  const preservedSymlinkUrl = fileURLToPath(SCRIPT_URL) !== SCRIPT_REALPATH;
+  try {
+    if (preservedSymlinkUrl) {
+      if (isExistingFile(candidatePath)) {
+        return pathToFileURL(path.resolve(candidatePath)).href === SCRIPT_URL.href;
+      }
+      const resolvedPath = requireFromScript.resolve(candidatePath);
+      return (
+        pathToFileURL(resolvedPath).href === SCRIPT_URL.href ||
+        fs.realpathSync(resolvedPath) === SCRIPT_REALPATH
+      );
     }
     const resolvedPath = requireFromScript.resolve(candidatePath);
-    if (pathToFileURL(resolvedPath).href === SCRIPT_URL.href) {
-      return true;
-    }
-    // Node 20's createRequire.resolve dereferences symlinks on extensionless/dir entries.
-    return !hasPreload && fs.realpathSync(resolvedPath) === SCRIPT_REALPATH;
-  }
-
-  const resolvedPath = requireFromScript.resolve(candidatePath);
-  return pathToFileURL(fs.realpathSync(resolvedPath)).href === SCRIPT_URL.href;
-}
-
-/**
- * Whether this process was launched to run this module.
- *
- * `import.meta.main`, where Node has it, confirms that. It cannot rule it out
- * when a preload option is active: a module that is both preloaded and the entry
- * is evaluated once, as a preload. The immutable launch command line settles the
- * rest without trusting mutable `process.execArgv` or rewritten `process.argv`.
- */
-function isDirectEntry() {
-  if (!isMainThread) return false;
-  if (import.meta.main === true) return true;
-  // Set for `-e`, `-p` and stdin programs, which take no entry script unless `-i` is given.
-  if (process._eval !== undefined && !process._forceRepl) return false;
-  const [, ...launchArgs] = process.report.getReport().header.commandLine;
-  const state = {
-    entryUrl: false,
-    preserveSymlinksMain: process.env.NODE_PRESERVE_SYMLINKS_MAIN === "1",
-    hasPreload: false,
-  };
-  scanNodeOptions(parseNodeOptionsEnv(process.env.NODE_OPTIONS || ""), state, {
-    stopAtEntry: false,
-  });
-  const { entryArg, scriptArgs } = scanNodeOptions(launchArgs, state, {
-    stopAtEntry: true,
-  });
-  if (!entryArg) return false;
-  if (import.meta.main === false && !state.hasPreload) return false;
-  try {
-    return namesThisModule({ entryArg, scriptArgs, ...state });
+    return pathToFileURL(fs.realpathSync(resolvedPath)).href === SCRIPT_URL.href;
   } catch {
     return false;
   }
 }
 
+/**
+ * Whether this module is being evaluated directly as the process entry point.
+ *
+ * Support contract:
+ * - On Node >= 22.18 (`import.meta.main` + `node:module.registerHooks`), direct
+ *   entry and preload-evaluated entry are distinguished natively with zero
+ *   argv/cwd/env/flag heuristics.
+ * - On Node 20.x (`import.meta.main` absent), preload-evaluated entries are
+ *   detected via `node:module.register`, dynamic imports are excluded via the
+ *   `run_main` stack check, and direct entries fall back to `process.argv[1]`.
+ *   The minimal indistinguishable boundary on Node < 22.18 is a non-importing
+ *   preload or sibling static import that overwrites `process.argv[1]` before
+ *   entry evaluation, which requires native `import.meta.main`.
+ */
+function isDirectEntry() {
+  if (!isMainThread) return false;
+  if (process._eval !== undefined && !process._forceRepl) return false;
+  if (typeof import.meta.main === "boolean") {
+    return import.meta.main;
+  }
+  return isEvaluatedFromRunMain() && matchesLegacyEntryArgv1();
+}
+
+let cliMainStarted = false;
+
+function runMainAndExit() {
+  if (cliMainStarted) return;
+  cliMainStarted = true;
+  const secrets = [process.env[ENV_USERNAME] || "", process.env[ENV_PASSWORD] || ""];
+  return main().then(
+    (code) => process.exit(code),
+    (err) => {
+      const message = scrubSecrets(err?.message || String(err), secrets);
+      console.error(`capture_visual_audit: ${message}`);
+      process.exit(EXIT_CAPTURE_ERROR);
+    },
+  );
+}
+
+const DEFERRED_ENTRY_HOOK_SOURCE = `
+let port;
+let targetUrl;
+let settled = false;
+export function initialize(data) {
+  port = data.port;
+  targetUrl = data.targetUrl;
+  port.unref();
+}
+export async function resolve(specifier, context, nextResolve) {
+  const res = await nextResolve(specifier, context);
+  if (!settled && context.parentURL === undefined) {
+    settled = true;
+    if (res.url === targetUrl) {
+      await new Promise((done) => {
+        port.once("message", done);
+        port.postMessage({ matched: true });
+      });
+    } else {
+      port.postMessage({ matched: false });
+    }
+  }
+  return res;
+}
+`;
+
+function watchDeferredMainEntry() {
+  if (!isMainThread) return;
+  if (process._eval !== undefined && !process._forceRepl) return;
+
+  if (typeof nodeModule.registerHooks === "function") {
+    const hook = nodeModule.registerHooks({
+      resolve(specifier, context, nextResolve) {
+        const resolved = nextResolve(specifier, context);
+        if (context.parentURL === undefined && isRunMainEntryResolveCall()) {
+          hook.deregister();
+          if (resolved.url === SCRIPT_URL.href) {
+            queueMicrotask(() => {
+              void runMainAndExit();
+            });
+          }
+        }
+        return resolved;
+      },
+    });
+    return;
+  }
+
+  if (typeof nodeModule.register === "function") {
+    const { port1, port2 } = new MessageChannel();
+    port1.on("message", (msg) => {
+      if (msg && msg.matched) {
+        port1.ref();
+        port1.postMessage("ack");
+        port1.close();
+        void runMainAndExit();
+      } else {
+        port1.close();
+      }
+    });
+    port1.unref();
+    nodeModule.register(
+      `data:text/javascript,${encodeURIComponent(DEFERRED_ENTRY_HOOK_SOURCE)}`,
+      {
+        parentURL: SCRIPT_URL.href,
+        data: { port: port2, targetUrl: SCRIPT_URL.href },
+        transferList: [port2],
+      },
+    );
+  }
+}
+
 if (isDirectEntry()) {
+  cliMainStarted = true;
   const code = await main();
   process.exit(code);
+} else {
+  watchDeferredMainEntry();
 }
