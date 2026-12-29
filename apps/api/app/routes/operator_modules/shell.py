@@ -869,9 +869,15 @@ def create_shell_sub_router(
                 attachments=attachment_inputs,
                 subject_id=principal.subject_id,
                 store_id=effective_store_id,
+                tenant_id=principal.tenant_id,
                 idempotency_key=idempotency_key,
                 correlation_id=getattr(request.state, "correlation_id", None) or x_correlation_id,
             )
+        except OperatorLiveRepositoryError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail={"code": "FRANCHISEE_REPORT_AUDIT_UNAVAILABLE"},
+            ) from exc
         except _SHELL_ERRORS as exc:
             raise _translate(exc) from exc
 
