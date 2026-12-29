@@ -7,12 +7,14 @@ import copy
 import gzip
 import io
 import json
+import multiprocessing
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -10610,8 +10612,8 @@ class TaskEventPersistenceTests(unittest.TestCase):
         }
         independent_cases: dict[str, dict[str, Any]] = {
             "other created_at": {**retarget_meta, "created_at": "2026-12-27T21:26:30Z"},
-            "other message": {**retarget_meta, "message": "Another wait"},
-            "other raw whitespace": {**retarget_meta, "message": " 原因"},
+            "other message": {**retarget_meta, "message": "Another wait", "original_message": "Another wait"},
+            "other raw whitespace": {**retarget_meta, "message": " 原因", "original_message": " 原因"},
             "other owner": {**retarget_meta, "owner": "Codex"},
             "other task_id": {**retarget_meta, "task_id": self.OTHER_ID},
         }
@@ -10633,6 +10635,215 @@ class TaskEventPersistenceTests(unittest.TestCase):
                                      f"--legacy-event-id={legacy_id}")
                 self.assertEqual(ai_status.STATUS_FILE.read_bytes(), board)
                 self.assertEqual(ai_status.LOG_FILE.read_bytes(), log)
+
+    def assert_legacy_decision_refused(self, legacy_id: str, pattern: str) -> None:
+        """Refused with the board and log bytes unchanged, and no ordinary note releases the wait."""
+        state = ai_status.load_state()
+        board, log = ai_status.STATUS_FILE.read_bytes(), ai_status.LOG_FILE.read_bytes()
+        with self.assertRaisesRegex(SystemExit, pattern):
+            self.run_command("Orchestrator", "note", self.TASK_ID, "Refused", f"--legacy-event-id={legacy_id}")
+        self.assertEqual(ai_status.STATUS_FILE.read_bytes(), board)
+        self.assertEqual(ai_status.LOG_FILE.read_bytes(), log)
+        after = self.run_command("Orchestrator", "note", self.TASK_ID, "Approved, resume")
+        self.assertEqual(self.task(after)["status"], "blocked")
+        self.assertEqual(self.task(after)["waiting_for"], "Orchestrator")
+        self.assertEqual(after["blockers"], state["blockers"])
+        self.assertEqual(after["handoffs"], state["handoffs"])
+
+    def test_legacy_native_blocker_repaired_sibling_keeps_its_original_text(self) -> None:
+        """retarget_blocker rewrites the message of an invalid wait; the rewrite proves no difference."""
+        base_state, base_logs = ai_status.load_state(), ai_status.LOG_FILE.read_bytes()
+        shared, invalid = "  shared reason", "whoever runs the external approval desk"
+        # sibling message, extra hop after the repair, may be told apart from the candidate
+        cases = (
+            ("same text", shared, False, False),
+            ("same text, second hop", shared, True, False),
+            ("no text", "", False, False),
+            ("no text, second hop", "", True, False),
+            ("other text", "Another wait", False, True),
+            ("other text, second hop", "Another wait", True, True),
+            ("other whitespace", " shared reason", False, True),
+        )
+        for label, text, second_hop, distinct in cases:
+            for sibling_first in (False, True):
+                with self.subTest(sibling=label, sibling_first=sibling_first):
+                    ai_status.save_state(copy.deepcopy(base_state))
+                    ai_status.LOG_FILE.write_bytes(base_logs)
+                    state, legacy_id = self.seed_legacy_blocker(message=shared)
+                    index = 0 if sibling_first else 1
+                    state["blockers"].insert(
+                        index, {**copy.deepcopy(state["blockers"][-1]), "message": text, "waiting_for": invalid})
+                    ai_status.save_state(state)
+                    state = self.run_command("Orchestrator", "retarget_blocker", self.TASK_ID, "Claude",
+                                             "repair invalid wait", f"--index={index}")
+                    repaired = state["blockers"][index]
+                    self.assertIn(invalid, repaired["message"])
+                    self.assertNotEqual(repaired["message"], text)
+                    self.assertEqual(repaired["original_message"], text)
+                    if second_hop:
+                        state = self.run_command("Pi", "retarget_blocker", self.TASK_ID, "Codex", "hop 2",
+                                                 f"--index={index}")
+                        self.assertEqual(state["blockers"][index]["original_waiting_for"], "Claude")
+                        self.assertEqual(state["blockers"][index]["original_message"], text)
+                    self.assertEqual(state["blockers"][1 - index]["message"], shared)
+                    if distinct:
+                        settled = self.run_command("Orchestrator", "note", self.TASK_ID, "Exact decision",
+                                                   f"--legacy-event-id={legacy_id}")
+                        self.assertEqual(settled["blockers"][1 - index]["status"], "resolved")
+                        self.assertEqual(settled["blockers"][index], state["blockers"][index])
+                        self.assertEqual(self.task(settled)["status"], "blocked")
+                    else:
+                        self.assert_legacy_decision_refused(legacy_id, "same original activity record")
+
+    def test_legacy_native_blocker_sibling_retargeted_before_text_was_kept_is_refused(self) -> None:
+        """A row an earlier release retargeted has lost its text; a later hop must not invent one."""
+        state, legacy_id = self.seed_legacy_blocker()
+        state["blockers"].append({
+            **copy.deepcopy(state["blockers"][-1]), "message": "Possibly rewritten", "waiting_for": "Claude",
+            "original_waiting_for": "someone in the approval desk", "retargeted_by": "Orchestrator",
+            "retargeted_at": "2026-12-27T21:28:00Z", "retarget_reason": "repair",
+        })
+        ai_status.save_state(state)
+        self.assert_legacy_decision_refused(legacy_id, "same original activity record")
+        state = self.run_command("Pi", "retarget_blocker", self.TASK_ID, "Codex", "hop 2", "--index=1")
+        self.assertNotIn("original_message", state["blockers"][1])
+        self.assert_legacy_decision_refused(legacy_id, "same original activity record")
+
+    def test_legacy_native_blocker_weighs_board_reassignment_evidence(self) -> None:
+        """What the scheduler wrote on the board counts when the log does not say when it happened."""
+        initial, legacy_id = self.seed_legacy_blocker()
+        source = ai_status.load_logs()[-1]
+        moved = "Automatically reassigned reviewer to Codex while reviewer Claude is paused."
+        repaired = "Auto-reconciled task assignment integrity: reviewer Claude -> Codex."
+        asked = "Supervisor decision required on note event v2 by Pi."
+        early, same, late = "2026-12-27T21:00:00Z", "2026-12-27T21:26:29Z", "2026-12-27T22:00:00Z"
+
+        def sent(message: str, at: Any, to: str = "Codex", sender: str = "Claude") -> dict[str, Any]:
+            return {"task_id": self.TASK_ID, "from": sender, "to": to, "message": message, "status": "done",
+                    "created_at": at}
+
+        def logged(message: str, **fields: Any) -> dict[str, Any]:
+            return {"ts": early, "agent": "Orchestrator", "type": "task_reassigned", "task_id": self.TASK_ID,
+                    "message": message, **fields}
+
+        # assignment_note, handoffs, log rows before the source, whether the roles are proven
+        cases: tuple[tuple[str, Any, list[dict[str, Any]], list[dict[str, Any]], bool], ...] = (
+            ("never reassigned", None, [], [], True),
+            ("note without any record", moved, [], [], False),
+            ("sent before the blocker", moved, [sent(moved, early)], [], True),
+            ("sent after the blocker", moved, [sent(moved, late)], [], False),
+            ("sent in the blocker's second", moved, [sent(moved, same)], [], False),
+            ("same second, logged first", moved, [sent(moved, same)], [logged(moved)], True),
+            ("sent at an unknown time", moved, [sent(moved, None)], [], False),
+            ("same words sent before and after", moved, [sent(moved, early), sent(moved, late)], [logged(moved)], False),
+            ("later note hides the transfer", asked,
+             [sent(repaired, late), sent(asked, late, "Orchestrator", "Pi")], [], False),
+            ("decision request not logged yet", asked, [sent(asked, late, "Orchestrator", "Pi")], [], True),
+            ("logged to the current reviewer", moved, [], [logged(moved, to_owner="Pi", to_reviewer="Codex")], True),
+            ("logged to another reviewer", moved, [], [logged(moved, to_owner="Pi", to_reviewer="Claude")], False),
+            ("transfer on another card", None, [{**sent(moved, late), "task_id": self.OTHER_ID}], [], True),
+        )
+        for label, note, handoffs, rows, proven in cases:
+            with self.subTest(case=label):
+                state = copy.deepcopy(initial)
+                state["handoffs"] = copy.deepcopy(handoffs)
+                self.task(state).pop("assignment_note", None)
+                if note is not None:
+                    self.task(state)["assignment_note"] = note
+                ai_status.save_state(state)
+                ai_status.LOG_FILE.write_text(
+                    "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in [*rows, source]), encoding="utf-8")
+                if proven:
+                    settled = self.run_command("Orchestrator", "note", self.TASK_ID, "Exact decision",
+                                               f"--legacy-event-id={legacy_id}")
+                    self.assertEqual(settled["blockers"][-1]["status"], "resolved")
+                    self.assertEqual(settled["handoffs"], handoffs)
+                else:
+                    self.assert_legacy_decision_refused(legacy_id, "roles are not proven|roles no longer match")
+
+    def use_roster(self, agents: dict[str, dict[str, Any]], *, extra: str = "", policy: Any = None) -> None:
+        """Run the commands against a fleet whose agent ids differ from its display names."""
+        config = json.loads(_TEST_CONFIG.read_text(encoding="utf-8"))
+        config["agents"] = {
+            key: {"provider": "codex", "adapter": "codex", **agent} for key, agent in agents.items()
+        }
+        if policy is not None:
+            config["ready_dispatcher"]["role_provider_policy"] = policy
+        path = ai_status.STATUS_FILE.with_name("roster-config.json")
+        path.write_text(json.dumps(config), encoding="utf-8")
+        os.environ.update({
+            "ORCH_CONFIG_PATH": str(path), "PANTHEON_CONFIG_PATH": str(path), "AI_STATUS_EXTRA_AGENTS": extra,
+        })
+        ai_status.clear_ai_status_caches()
+
+    def test_legacy_native_blocker_resolves_roles_by_agent_id_not_display_name(self) -> None:
+        for patch in (
+            mock.patch.dict(os.environ),
+            mock.patch.object(ai_status, "iso_now", return_value="2026-12-28T01:00:00Z"),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+        writer = {"display_name": "Claude", "account_pool": "shared"}
+        checker = {"display_name": "CodeReviewer", "account_pool": "other"}
+        one_reviewer = {
+            "rules": [{"roles": ["reviewer"], "providers": ["codex"], "task_ids": [self.TASK_ID],
+                       "agent_ids": ["checker"]}],
+            "unclassified_owned_work": "allow",
+        }
+        # agents, reviewer on the card, AI_STATUS_EXTRA_AGENTS, policy, refusal (None: settles)
+        cases: tuple[tuple[str, dict[str, Any], str, str, Any, str | None], ...] = (
+            ("same pool under two display names",
+             {"writer": writer, "checker": {**checker, "account_pool": "shared"}}, "CodeReviewer", "", None,
+             "account pool shared"),
+            ("different pools", {"writer": writer, "checker": checker}, "CodeReviewer", "", None, None),
+            ("reviewer name shared by two agents",
+             {"writer": writer, "checker": checker, "second": {**checker, "account_pool": "third"}},
+             "CodeReviewer", "", None, "matches more than one configured agent"),
+            ("owner name is another agent's id",
+             {"writer": writer, "claude": {"display_name": "Other", "account_pool": "third"}, "checker": checker},
+             "CodeReviewer", "", None, "matches more than one configured agent"),
+            ("reviewer refused by the task policy",
+             {"writer": writer, "checker": checker, "third": {"display_name": "Auditor", "account_pool": "third"}},
+             "Auditor", "", one_reviewer, "assignment policy"),
+            ("reviewer named by the task policy",
+             {"writer": writer, "checker": checker}, "CodeReviewer", "", one_reviewer, None),
+            ("owner refused by the policy", {"writer": writer, "checker": checker}, "CodeReviewer", "",
+             {"rules": [{"roles": ["owner"], "providers": ["codex"], "agent_ids": ["checker"]}],
+              "unclassified_owned_work": "allow"}, "assignment policy"),
+            ("reviewer registered out of band", {"writer": writer}, "Pi", "Pi", None, None),
+            ("reviewer not registered", {"writer": writer}, "Pi", "", None, "not a registered worker"),
+        )
+        for label, agents, reviewer, extra, policy, refusal in cases:
+            with self.subTest(case=label):
+                self.use_roster(agents, extra=extra, policy=policy)
+                created_at, message = "2026-12-27T21:26:29Z", "Legacy engineering wait"
+                blocker = {"task_id": self.TASK_ID, "owner": "Claude", "waiting_for": "Orchestrator",
+                           "status": "open", "message": message, "created_at": created_at}
+                task = {"id": self.TASK_ID, "title": "Roles", "status": "blocked", "owner": "Claude",
+                        "reviewer": reviewer, "waiting_for": "Orchestrator", "depends_on": [], "next": message,
+                        "last_update": created_at}
+                ai_status.STATUS_FILE.write_text(json.dumps(
+                    {"tasks": [task], "blockers": [blocker], "handoffs": [], "agents": []}), encoding="utf-8")
+                ai_status.LOG_FILE.write_text(json.dumps(
+                    {"ts": created_at, "agent": "Claude", "type": "blocker", "task_id": self.TASK_ID,
+                     "message": f"Blocked on Orchestrator: {message}"}) + "\n", encoding="utf-8")
+                legacy_id = ai_status._legacy_native_blocker_ref(self.TASK_ID, blocker)[1]
+                if refusal:
+                    self.assert_legacy_decision_refused(legacy_id, refusal)
+                else:
+                    settled = self.run_command("Orchestrator", "note", self.TASK_ID, "Exact decision",
+                                               f"--legacy-event-id={legacy_id}")
+                    self.assertEqual(settled["blockers"][0]["status"], "resolved")
+                    self.assertEqual(self.task(settled)["status"], "in_progress")
+                # `assign` asks the same question and must answer it the same way.
+                os.environ["AI_NAME"] = "Orchestrator"
+                before = ai_status.STATUS_FILE.read_bytes()
+                if refusal:
+                    with self.assertRaises(SystemExit):
+                        ai_status.main(["ai_status.py", "assign", self.TASK_ID, "Claude", reviewer])
+                    self.assertEqual(ai_status.STATUS_FILE.read_bytes(), before)
+                else:
+                    ai_status.main(["ai_status.py", "assign", self.TASK_ID, "Claude", reviewer])
 
     def test_legacy_native_blocker_same_message_other_time_and_unrelated_records(self) -> None:
         state, legacy_id = self.seed_legacy_blocker()
@@ -13696,6 +13907,23 @@ class ActivityLogRotationTests(unittest.TestCase):
         archives = list(archive_dir.glob("*.gz"))
         self.assertEqual(len(archives), 1)
 
+    def test_rotations_within_one_archive_stamp_keep_every_record(self) -> None:
+        log_path = self._make_log(line_count=0)
+        entries = [{"type": "note", "message": str(n)} for n in range(4)]
+        with (
+            mock.patch.object(ai_status, "LOG_FILE", log_path),
+            mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 1),
+            mock.patch.object(ai_status, "LOG_ROTATE_KEEP_LINES", 0),
+            mock.patch.object(ai_status, "datetime", wraps=datetime) as clock,
+        ):
+            clock.now.return_value = datetime(2026, 12, 29, 10, 0, tzinfo=UTC)
+            for entry in entries:
+                ai_status.append_log(entry)
+        archives = sorted((log_path.parent / "archive" / "logs").glob("*.gz"))
+        self.assertEqual(len(archives), 3)
+        stored = b"".join(gzip.decompress(path.read_bytes()) for path in archives) + log_path.read_bytes()
+        self.assertCountEqual([json.loads(line) for line in stored.splitlines()], entries)
+
     def append_after_rotation(self, original: bytes, *, keep_lines: int, entry: dict[str, Any]) -> Path:
         log_path = self._make_log(line_count=0)
         log_path.write_bytes(original)
@@ -13759,6 +13987,196 @@ class ActivityLogRotationTests(unittest.TestCase):
                             "message": "after rotation",
                         }],
                     )
+
+
+class _PausingLog:
+    """A log handle that stops its process at one step until the test lets it go on."""
+
+    def __init__(self, handle: Any, step: str, pause: Any) -> None:
+        self._handle, self._step, self._pause = handle, step, pause
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._handle, name)
+
+    def __enter__(self) -> _PausingLog:
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self._handle.close()
+
+    def seek(self, *args: Any) -> int:
+        position = self._handle.seek(*args)
+        if self._step == "nonempty_seen" and position and args == (0, os.SEEK_END):
+            self._pause()
+        return position
+
+    def truncate(self, *args: Any) -> int:
+        size = self._handle.truncate(*args)
+        if self._step == "truncated":
+            self._pause()
+        return size
+
+
+class ActivityLogConcurrentWriterTests(unittest.TestCase):
+    """The CLI and the Supervisor are separate processes on one log; stop one mid-step and run the other."""
+
+    OLD = [{"type": "note", "message": f"old {n}\u2028"} for n in range(5)]
+    MOVE_TIMEOUT = 60
+
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory(prefix="activity-log-writers-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.log_path = self.root / "ai-activity-log.jsonl"
+        self.processes = multiprocessing.get_context("fork")
+        self.common = ai_status.orchestrator_common
+        for module, name, value in (
+            (ai_status, "LOG_FILE", self.log_path), (ai_status, "LOG_ROTATE_MAX_BYTES", 1), (self.common, "ROOT", self.root),
+        ):
+            patcher = mock.patch.object(module, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def seed(self) -> None:
+        shutil.rmtree(self.root / "archive", ignore_errors=True)
+        shutil.rmtree(self.root / ".orchestrator", ignore_errors=True)
+        # No final LF: the append must still start a record of its own.
+        self.log_path.write_text("\n".join(json.dumps(e, ensure_ascii=False) for e in self.OLD), encoding="utf-8")
+
+    def config(self, limit: int) -> dict[str, Any]:
+        return {"paths": {"activity_log": str(self.log_path), "activity_log_rotate_bytes": limit}}
+
+    def supervisor_append(self, message: str) -> None:
+        self.common.write_activity_log(self.config(10**9), {"type": "wake_queued", "message": message})
+
+    def rotate(self, rotator: str) -> None:
+        if rotator == "supervisor":
+            self.common._rotate_activity_log_if_needed(self.config(1), self.log_path)
+        else:
+            with mock.patch.object(ai_status, "LOG_ROTATE_KEEP_LINES", int(rotator)):
+                ai_status.maybe_rotate_activity_log()
+
+    def start(self, action: Any, *, step: str | None = None) -> tuple[Any, Any, Any]:
+        reached, go_on = self.processes.Event(), self.processes.Event()
+
+        def pause() -> None:
+            reached.set()
+            if not go_on.wait(self.MOVE_TIMEOUT):
+                os._exit(3)
+
+        def run() -> None:
+            real_open, log_path = Path.open, self.log_path
+
+            def opened(path: Path, *args: Any, **kwargs: Any) -> Any:
+                handle = real_open(path, *args, **kwargs)
+                if path != log_path or step is None:
+                    return handle
+                if step == "truncated" and (args or (kwargs.get("mode"),))[0] == "wb":
+                    pause()  # Opening for write has already truncated the log.
+                return _PausingLog(handle, step, pause)
+
+            with mock.patch.object(Path, "open", opened):
+                action()
+
+        process = self.processes.Process(target=run)
+        process.start()
+        self.addCleanup(process.join)
+        self.addCleanup(process.kill)
+        return process, reached, go_on
+
+    def finish(self, process: Any) -> None:
+        process.join(self.MOVE_TIMEOUT)
+        self.assertEqual(process.exitcode, 0)
+
+    def interleave(self, first: Any, step: str, *others: Any) -> None:
+        paused, reached, go_on = self.start(first, step=step)
+        self.assertTrue(reached.wait(self.MOVE_TIMEOUT))
+        waiting = [self.start(other)[0] for other in others]
+        for process in waiting:
+            process.join(0.3)
+            self.assertTrue(process.is_alive(), "it moved inside another writer's step")
+        go_on.set()
+        for process in (paused, *waiting):
+            self.finish(process)
+
+    def archived(self) -> list[dict[str, Any]]:
+        return [
+            json.loads(line)
+            for path in self.root.rglob("*.gz")
+            for line in gzip.decompress(path.read_bytes()).decode("utf-8").split("\n") if line
+        ]
+
+    def assert_everything_kept(self, *messages: str) -> None:
+        """Each record is whole and stored; the live log is a strict, ordered suffix."""
+        live = [entry["message"] for entry in ai_status.load_logs(strict=True)]
+        stored = {entry["message"] for entry in self.archived()} | set(live)
+        self.assertEqual(stored, {entry["message"] for entry in self.OLD} | set(messages))
+        self.assertEqual(len(live), len(set(live)))
+        old = [entry["message"] for entry in self.OLD]
+        kept = [message for message in live if message in old]
+        self.assertEqual(kept, old[len(old) - len(kept):])
+
+    def test_rotation_waits_for_an_append_that_has_seen_a_nonempty_log(self) -> None:
+        for rotator in ("0", "2", "supervisor"):
+            for writer, append in (
+                ("supervisor", lambda: self.supervisor_append("added")),
+                ("cli", lambda: self.common.append_jsonl(self.log_path, {"type": "note", "message": "added"})),
+            ):
+                with self.subTest(rotator=rotator, writer=writer):
+                    self.seed()
+                    self.interleave(append, "nonempty_seen", lambda rotator=rotator: self.rotate(rotator))
+                    self.assert_everything_kept("added")
+
+    def test_append_waits_for_a_rotation_that_has_truncated_the_log(self) -> None:
+        for rotator, kept in (("0", 0), ("2", 2), ("supervisor", 0)):
+            with self.subTest(rotator=rotator):
+                self.seed()
+                self.interleave(
+                    lambda rotator=rotator: self.rotate(rotator), "truncated",
+                    lambda: self.supervisor_append("first"), lambda: self.supervisor_append("second"),
+                )
+                self.assert_everything_kept("first", "second")
+                self.assertEqual(len(ai_status.load_logs(strict=True)), kept + 2)
+
+    def test_strict_read_waits_for_the_retained_records(self) -> None:
+        self.seed()
+
+        def read() -> None:
+            assert ai_status.load_logs(strict=True) == self.OLD[-2:]
+
+        self.interleave(lambda: self.rotate("2"), "truncated", read)
+
+    def test_append_follows_a_log_replaced_while_it_waited(self) -> None:
+        """A Supervisor still running an earlier release rotates by renaming the log away."""
+        self.seed()
+        with self.common.locked_jsonl(self.log_path, "r+b"):
+            process, _, _ = self.start(lambda: self.supervisor_append("added"))
+            process.join(0.3)
+            self.assertTrue(process.is_alive())
+            os.replace(self.log_path, self.root / "renamed.jsonl")
+        self.finish(process)
+        self.assertEqual([entry["message"] for entry in ai_status.load_logs(strict=True)], ["added"])
+
+    def test_many_writers_and_rotations_lose_and_join_nothing(self) -> None:
+        self.seed()
+        names = [f"{writer}-{n}" for writer in ("cli", "keep", "sup", "plain") for n in range(15)]
+
+        def write(writer: str) -> None:
+            for name in (name for name in names if name.startswith(f"{writer}-")):
+                if writer == "sup":
+                    self.common.write_activity_log(self.config(400), {"type": "note", "message": name})
+                elif writer == "plain":
+                    self.supervisor_append(name)
+                else:
+                    with (
+                        mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 300),
+                        mock.patch.object(ai_status, "LOG_ROTATE_KEEP_LINES", 0 if writer == "cli" else 3),
+                    ):
+                        ai_status.append_log({"type": "note", "message": name})
+
+        for process in [self.start(lambda w=w: write(w))[0] for w in ("cli", "keep", "sup", "plain")]:
+            self.finish(process)
+        self.assert_everything_kept(*names)
 
 
 class StatusCheckEmissionTests(unittest.TestCase):

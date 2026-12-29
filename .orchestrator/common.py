@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import fcntl
 import gzip
 import hashlib
 import json
@@ -13,12 +14,13 @@ import sys
 import tempfile
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from copy import deepcopy
 from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 try:  # PyYAML is optional; yaml_dump falls back to JSON without it.
     import yaml
@@ -207,6 +209,35 @@ def load_jsonl(path: Path) -> list[dict[str, Any]]:
     return []
 
 
+@contextmanager
+def locked_jsonl(path: Path, mode: str) -> Iterator[BinaryIO]:
+    """Open a JSONL file and hold its one cross-process lock.
+
+    Appending, rotating and reading a log all go through here, so none of them
+    can see the file between another's truncation and write-back. The lock is
+    on the file itself, not on the `<name>.lock` the event queue already holds
+    around `append_jsonl`, and a reader needs no write permission for it. Never
+    nest two of these on one path: each open is a separate lock holder.
+    """
+    while True:
+        handle = path.open(mode)
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_SH if mode == "rb" else fcntl.LOCK_EX)
+            try:
+                current = os.path.samestat(os.fstat(handle.fileno()), path.stat())
+            except FileNotFoundError:
+                current = False
+            if not current:
+                continue  # Replaced while waiting; what was locked is no longer the log.
+            yield handle
+            if mode != "rb":
+                handle.flush()  # Before the lock goes, not when the file closes.
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            return
+        finally:
+            handle.close()
+
+
 def append_jsonl(path: Path, payload: dict[str, Any]) -> None:
     """Append one JSONL record, first ending a last line that has no LF.
 
@@ -217,7 +248,7 @@ def append_jsonl(path: Path, payload: dict[str, Any]) -> None:
     """
     ensure_parent(path)
     record = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
-    with path.open("a+b") as handle:
+    with locked_jsonl(path, "a+b") as handle:
         if handle.seek(0, os.SEEK_END):
             handle.seek(-1, os.SEEK_END)
             if handle.read(1) != b"\n":
@@ -1434,6 +1465,16 @@ ACTIVITY_LOG_ROTATE_BYTES_DEFAULT = 50 * 1024 * 1024  # 50 MiB
 ACTIVITY_LOG_ARCHIVE_SUBDIR = Path(".orchestrator") / "logs" / "activity-log-archive"
 
 
+def unused_archive_path(archive_dir: Path, stem: str, suffix: str) -> Path:
+    """An archive name no earlier rotation took; stamps repeat within their resolution."""
+    archive_path = archive_dir / f"{stem}{suffix}"
+    counter = 1
+    while archive_path.exists():
+        archive_path = archive_dir / f"{stem}-{counter}{suffix}"
+        counter += 1
+    return archive_path
+
+
 def _activity_log_rotate_threshold(config: dict[str, Any]) -> int:
     raw = (config.get("paths") or {}).get("activity_log_rotate_bytes")
     try:
@@ -1444,33 +1485,22 @@ def _activity_log_rotate_threshold(config: dict[str, Any]) -> int:
 
 
 def _rotate_activity_log_if_needed(config: dict[str, Any], log_path: Path) -> None:
+    threshold = _activity_log_rotate_threshold(config)
     try:
-        size = log_path.stat().st_size
+        if log_path.stat().st_size <= threshold:
+            return
+        with locked_jsonl(log_path, "r+b") as handle:
+            if os.fstat(handle.fileno()).st_size <= threshold:
+                return  # Another writer rotated it first.
+            archive_dir = ROOT / ACTIVITY_LOG_ARCHIVE_SUBDIR
+            archive_dir.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+            archive_path = unused_archive_path(archive_dir, f"{log_path.stem}-{stamp}", ".jsonl.gz")
+            with gzip.open(archive_path, "wb") as dst:
+                shutil.copyfileobj(handle, dst, length=1024 * 1024)
+            handle.truncate(0)
     except FileNotFoundError:
         return
-    if size <= _activity_log_rotate_threshold(config):
-        return
-    archive_dir = ROOT / ACTIVITY_LOG_ARCHIVE_SUBDIR
-    archive_dir.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    archive_path = archive_dir / f"{log_path.stem}-{stamp}.jsonl.gz"
-    counter = 1
-    while archive_path.exists():
-        archive_path = archive_dir / f"{log_path.stem}-{stamp}-{counter}.jsonl.gz"
-        counter += 1
-    rotating_path = log_path.with_suffix(log_path.suffix + ".rotating")
-    try:
-        os.replace(log_path, rotating_path)
-    except FileNotFoundError:
-        return
-    try:
-        with rotating_path.open("rb") as src, gzip.open(archive_path, "wb") as dst:
-            shutil.copyfileobj(src, dst, length=1024 * 1024)
-    finally:
-        try:
-            rotating_path.unlink()
-        except FileNotFoundError:
-            pass
 
 
 def write_activity_log(config: dict[str, Any], entry: dict[str, Any]) -> None:
@@ -1806,7 +1836,7 @@ def _recent_task_activity(config: dict[str, Any], task_id: str, *, limit: int = 
     max_scan_bytes = 16 * 1024 * 1024
     scanned = 0
 
-    with path.open("rb") as handle:
+    with locked_jsonl(path, "rb") as handle:
         handle.seek(0, os.SEEK_END)
         position = handle.tell()
         buffer = b""
