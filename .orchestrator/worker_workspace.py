@@ -38,6 +38,7 @@ from task_archive import archive_task_path, load_archived_task
 
 # Compatibility aliases remain exports while Supervisor callers migrate to the
 # shared policy module. The runtime's scope injector resolves these names.
+import worktree_cleanliness
 from worktree_cleanliness import (
     ProtectedPathPolicyError,
     WorktreeInspection,
@@ -398,6 +399,91 @@ def _remaining_timeout(deadline: float | None) -> float | None:
     return deadline - time.monotonic()
 
 
+_BASE_WC_GIT_METADATA = _git_metadata
+_BOUNDED_GIT_METADATA_LOCAL = threading.local()
+_BOUNDED_GIT_METADATA_LOCK = threading.RLock()
+_BOUNDED_GIT_METADATA_DEPTH = 0
+_BOUNDED_GIT_METADATA_ORIGINAL: Any = _BASE_WC_GIT_METADATA
+
+
+def _active_git_metadata_deadline() -> float | None:
+    stack = getattr(_BOUNDED_GIT_METADATA_LOCAL, "stack", None)
+    if not stack:
+        return None
+    return stack[-1][0]
+
+
+def _dispatch_bounded_git_metadata(cwd: Path, *args: str) -> subprocess.CompletedProcess[bytes] | None:
+    stack = getattr(_BOUNDED_GIT_METADATA_LOCAL, "stack", None)
+    if not stack:
+        return _BOUNDED_GIT_METADATA_ORIGINAL(cwd, *args)
+    deadline, env, wrapped = stack[-1]
+    remaining = _remaining_timeout(deadline)
+    if remaining is not None and remaining <= 0:
+        return None
+    if wrapped is not _BASE_WC_GIT_METADATA:
+        return wrapped(cwd, *args)
+    try:
+        return subprocess.run(
+            ["git", *args],
+            cwd=cwd,
+            capture_output=True,
+            check=False,
+            env={**os.environ, **env} if env else None,
+            timeout=remaining,
+        )
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+@contextmanager
+def _bounded_git_metadata(
+    *,
+    deadline: float | None = None,
+    env: dict[str, str] | None = None,
+) -> Iterator[None]:
+    """Bound ``worktree_cleanliness._git_metadata`` calls on the current thread."""
+    global _BOUNDED_GIT_METADATA_DEPTH, _BOUNDED_GIT_METADATA_ORIGINAL
+    if deadline is None and env is None:
+        yield
+        return
+    stack = getattr(_BOUNDED_GIT_METADATA_LOCAL, "stack", None)
+    if stack is None:
+        stack = []
+        _BOUNDED_GIT_METADATA_LOCAL.stack = stack
+    with _BOUNDED_GIT_METADATA_LOCK:
+        current = worktree_cleanliness._git_metadata
+        if _BOUNDED_GIT_METADATA_DEPTH == 0:
+            _BOUNDED_GIT_METADATA_ORIGINAL = current
+            worktree_cleanliness._git_metadata = _dispatch_bounded_git_metadata
+        _BOUNDED_GIT_METADATA_DEPTH += 1
+        wrapped = current if current is not _dispatch_bounded_git_metadata else (
+            stack[-1][2] if stack else _BOUNDED_GIT_METADATA_ORIGINAL
+        )
+    stack.append((deadline, env, wrapped))
+    try:
+        yield
+    finally:
+        stack.pop()
+        with _BOUNDED_GIT_METADATA_LOCK:
+            _BOUNDED_GIT_METADATA_DEPTH -= 1
+            if _BOUNDED_GIT_METADATA_DEPTH == 0:
+                worktree_cleanliness._git_metadata = _BOUNDED_GIT_METADATA_ORIGINAL
+
+
+def _repository_source_refusal_bounded(
+    repo_root: Path,
+    *,
+    protected_paths: tuple[str, ...] = (),
+    deadline: float | None = None,
+    env: dict[str, str] | None = None,
+) -> str | None:
+    if deadline is not None and time.monotonic() >= deadline:
+        return "deadline_exceeded"
+    with _bounded_git_metadata(deadline=deadline, env=env):
+        return git_repository_source_refusal(repo_root, protected_paths=protected_paths)
+
+
 @_entrypoint
 def _git_worktree_records(
     repo_root: Path,
@@ -488,11 +574,16 @@ def _worktree_matches_repo_common_dir(
 ) -> bool:
     if deadline is None and env is None:
         return shares_git_common_dir(repo_root, path, protected_paths=protected_paths)
+    if deadline is not None and time.monotonic() >= deadline:
+        return False
     try:
         repo_root = Path(repo_root)
         path = Path(path).resolve()
-        if any(git_metadata_source_refusal(place, protected_paths=protected_paths) for place in (repo_root, path)):
-            return False
+        for place in (repo_root, path):
+            if deadline is not None and time.monotonic() >= deadline:
+                return False
+            if git_metadata_source_refusal(place, protected_paths=protected_paths):
+                return False
 
         def _git_path(cwd: Path, *args: str) -> Path | None:
             if not cwd.exists():
@@ -539,6 +630,15 @@ def _existing_worktree_for_branch(
         match_kwargs["env"] = env
     if deadline is not None:
         match_kwargs["deadline"] = deadline
+
+    if deadline is not None and time.monotonic() >= deadline:
+        return None
+    if _repository_source_refusal_bounded(
+        repo_root, protected_paths=protected_paths, deadline=deadline, env=env
+    ):
+        return None
+    if deadline is not None and time.monotonic() >= deadline:
+        return None
 
     records = _git_worktree_records(repo_root, **_git_kwargs())
     for record in records:
@@ -2300,8 +2400,18 @@ def _lease_move_lock_refusal(worktree_path: Path, action: str, branch: str) -> s
     return _held_git_lock(worktree_path, names)
 
 
-def _attached_branch(worktree_path: Path) -> str | None:
-    returncode, branch = _git_output(worktree_path, "symbolic-ref", "--quiet", "--short", "HEAD")
+def _attached_branch(
+    worktree_path: Path,
+    *,
+    env: dict[str, str] | None = None,
+    timeout: float | None = None,
+) -> str | None:
+    kwargs: dict[str, Any] = {}
+    if env is not None:
+        kwargs["env"] = env
+    if timeout is not None:
+        kwargs["timeout"] = timeout
+    returncode, branch = _git_output(worktree_path, "symbolic-ref", "--quiet", "--short", "HEAD", **kwargs)
     return branch if returncode == 0 else None
 
 
@@ -3850,6 +3960,15 @@ def _resolve_worker_lease_target(
         fallback=binding.repo_id or "pantheon",
     )
     recorded_branch = str((task_record or {}).get("branch") or "").strip()
+    if isinstance(task_metadata, dict) and "branch" in task_metadata and canonical_record is not None:
+        queued_branch = str(task_metadata.get("branch") or "").strip()
+        canonical_branch = str(canonical_record.get("branch") or "").strip()
+        if queued_branch != canonical_branch:
+            return None, (
+                f"Cannot lease isolated worker worktree for {workspace_task_id}: "
+                f"canonical branch {canonical_branch or '(unset)'} drifted from "
+                f"queued event branch {queued_branch or '(unset)'}."
+            ), None
     branch = recorded_branch or worker_task_branch(config, workspace_task_id, task_record)
     if not branch_name_is_usable(branch):
         return None, "Cannot lease isolated worker worktree: invalid task branch.", None

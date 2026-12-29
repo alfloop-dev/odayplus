@@ -7,6 +7,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 from collections.abc import Callable
 from contextlib import contextmanager
 from copy import deepcopy
@@ -1611,8 +1612,35 @@ def save_runtime_state(config: dict[str, Any], state: dict[str, Any], *, enters_
     _remember_read_base(state, evidence)
 
 
-def load_event_queue(config: dict[str, Any]) -> list[dict[str, Any]]:
-    return load_jsonl(config_path(config, "event_queue"))
+def load_event_queue(config: dict[str, Any], *, deadline: float | None = None) -> list[dict[str, Any]]:
+    path = config_path(config, "event_queue")
+    if deadline is None:
+        return load_jsonl(path)
+    if time.monotonic() >= deadline:
+        raise TimeoutError("event queue read deadline exceeded")
+    if not path.exists():
+        return []
+    last_error: json.JSONDecodeError | None = None
+    for attempt in range(10):
+        rows: list[dict[str, Any]] = []
+        try:
+            for line in path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if line:
+                    rows.append(json.loads(line))
+            return rows
+        except json.JSONDecodeError as exc:
+            last_error = exc
+            if attempt < 9:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("event queue read deadline exceeded") from exc
+                time.sleep(min(0.05 * (attempt + 1), remaining))
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("event queue read deadline exceeded") from exc
+    if last_error is not None:
+        raise last_error
+    return []
 
 
 EVENT_REQUIRED_FIELDS = ("target_agent", "provider", "reason", "message")

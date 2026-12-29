@@ -10,6 +10,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
@@ -166,6 +167,21 @@ class LoadRuntimeStateTests(unittest.TestCase):
 
         self.assertNotIn("chair_rotation", state)
         self.assertNotIn("chair_review", state["supervisor"]["mode_occupancy"])
+
+    def test_load_event_queue_honors_deadline_on_corrupt_jsonl(self) -> None:
+        queue_path = self.root / "event-queue.jsonl"
+        queue_path.write_text("{corrupt json\n", encoding="utf-8")
+        started = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            runtime_state.load_event_queue(self.config, deadline=started + 0.25)
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 0.8)
+
+        # Already-expired deadline raises immediately without touching the file loop.
+        started_expired = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            runtime_state.load_event_queue(self.config, deadline=started_expired - 0.01)
+        self.assertLess(time.monotonic() - started_expired, 0.2)
 
     def test_load_runtime_state_preserves_watchdog_safe_mode(self) -> None:
         self._write_json(

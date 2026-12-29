@@ -468,6 +468,45 @@ class BranchDriftTests(unittest.TestCase):
                 self.assertEqual(candidate, before)
                 self.assertFalse(any(r["applied"] for r in results))
 
+    def test_unknown_branch_preserves_existing_warning_and_native_progress(self) -> None:
+        task = _todo_task(status="in_progress")
+        missing = task_reality.task_reality_findings(
+            task, pull_request=None, branch_exists=False,
+        )
+        warning = task_reality.unrepairable_summary(task["id"], missing)
+
+        with_warning = {**task, "next": warning}
+        before_warning = deepcopy(with_warning)
+        self.assertEqual(
+            task_reality.reconcile_tasks(
+                [with_warning],
+                probe=lambda t: {
+                    **_board_verdict(t),
+                    "branch_exists": None,
+                    "pull_request": None,
+                    "unpublished_initial_execution": False,
+                },
+            ),
+            [],
+        )
+        self.assertEqual(with_warning, before_warning)
+
+        with_note = {**task, "next": "Local progress before remote check"}
+        before_note = deepcopy(with_note)
+        self.assertEqual(
+            task_reality.reconcile_tasks(
+                [with_note],
+                probe=lambda t: {
+                    **_board_verdict(t),
+                    "branch_exists": None,
+                    "pull_request": None,
+                    "unpublished_initial_execution": False,
+                },
+            ),
+            [],
+        )
+        self.assertEqual(with_note, before_note)
+
         def failing_probe(_t):
             raise RuntimeError("remote lookup failed")
 
