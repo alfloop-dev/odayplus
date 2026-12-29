@@ -2114,7 +2114,10 @@ RUNBOOK_LOGIN = "POST /login"
 RUNBOOK_IDENTITY = "GET /api/v1/platform/release-identity"
 RUNBOOK_LOGOUT = "POST /auth/logout"
 RUNBOOK_REPLAY = "GET /auth/session"
-RUNBOOK_FULL_PREFLIGHT = [RUNBOOK_LOGIN, RUNBOOK_IDENTITY, RUNBOOK_LOGOUT, RUNBOOK_REPLAY]
+RUNBOOK_ACCOUNT_ID = "synthetic-account-id"
+RUNBOOK_FULL_PREFLIGHT = [
+    RUNBOOK_LOGIN, RUNBOOK_REPLAY, RUNBOOK_IDENTITY, RUNBOOK_REPLAY, RUNBOOK_LOGOUT, RUNBOOK_REPLAY,
+]
 
 
 def _runbook_reply(status: int, body: Any = None, *, cookie: bool = False) -> dict[str, Any]:
@@ -2132,11 +2135,15 @@ def _runbook_identity(**overrides: Any) -> dict[str, Any]:
     return {key: value for key, value in body.items() if value is not ...}
 
 
-RUNBOOK_PASSING_REPLIES: dict[str, dict[str, Any]] = {
+def _runbook_session(subject: Any = RUNBOOK_ACCOUNT_ID) -> dict[str, Any]:
+    return _runbook_reply(200, {"subject": subject, "expiresAt": 9999999999, "note": RUNBOOK_CANARY})
+
+
+RUNBOOK_PASSING_REPLIES: dict[str, Any] = {
     RUNBOOK_LOGIN: _runbook_reply(200, {"ok": True, "subject": RUNBOOK_USERNAME}, cookie=True),
     RUNBOOK_IDENTITY: _runbook_reply(200, _runbook_identity()),
     RUNBOOK_LOGOUT: _runbook_reply(200, {"ok": True, "summary": RUNBOOK_CANARY}),
-    RUNBOOK_REPLAY: _runbook_reply(401),
+    RUNBOOK_REPLAY: [_runbook_session(), _runbook_session(), _runbook_reply(401)],
 }
 RUNBOOK_TRANSPORT_ERROR = {"status": 0, "raw": "", "cookie": False}
 
@@ -2156,12 +2163,18 @@ def _runbook_preflight_child(replies_path: str, requests_path: str) -> None:
             "origin": f"{parts.scheme}://{parts.netloc}",
             "headers": {name.lower(): value for name, value in request.header_items()},
         }
+        record["body"] = json.loads(request.data) if request.data else None
+        # Only synthetic credentials; retain them for the injection assertion, not stdout.
         with Path(requests_path).open("a", encoding="utf-8") as log:
             log.write(json.dumps(record) + "\n")
         reply = replies[key]
+        if isinstance(reply, list):
+            reply = reply.pop(0)
         if not reply["status"]:
             raise gate.urllib.error.URLError(RUNBOOK_CANARY)
-        cookies = {RUNBOOK_COOKIE_NAME: f"{RUNBOOK_COOKIE}; Secure"} if reply["cookie"] else {}
+        cookies = reply["cookie"] if isinstance(reply["cookie"], dict) else (
+            {RUNBOOK_COOKIE_NAME: f"{RUNBOOK_COOKIE}; Secure; Path=/"} if reply["cookie"] else {}
+        )
         return build_urllib_response(
             request,
             SimpleNamespace(
@@ -2187,17 +2200,16 @@ def _run_runbook(
     tmp_path: Path,
     *,
     block: str | None = None,
-    replies: dict[str, dict[str, Any]] | None = None,
+    replies: dict[str, Any] | None = None,
     expected_sha: str = RUNBOOK_SHA,
     capture_exit: int = 0,
     receipt_exit: int = 0,
+    credentials: dict[str, str] | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], list[str], list[dict[str, Any]]]:
     """Paste the whole block into a plain Bash whose ``uv`` and ``node`` are stand-ins."""
 
     block = _runbook_command_block() if block is None else block
     for placeholder, value in {
-        "<帳號>": RUNBOOK_USERNAME,
-        "<密碼>": RUNBOOK_PASSWORD,
         "<40碼小寫commit-sha>": expected_sha,
         "<輸出目錄>": str(tmp_path / "out"),
     }.items():
@@ -2209,9 +2221,10 @@ def _run_runbook(
     )
     calls.touch()
     requests.touch()
-    replies_path.write_text(
-        json.dumps({**RUNBOOK_PASSING_REPLIES, **(replies or {})}), encoding="utf-8"
-    )
+    answers = {**RUNBOOK_PASSING_REPLIES, **(replies or {})}
+    if isinstance(answers[RUNBOOK_REPLAY], dict):
+        answers[RUNBOOK_REPLAY] = [_runbook_session(), _runbook_session(), answers[RUNBOOK_REPLAY]]
+    replies_path.write_text(json.dumps(answers), encoding="utf-8")
     child = (
         "import importlib.util, sys; "
         f"spec = importlib.util.spec_from_file_location('runbook_wire', {str(Path(__file__))!r}); "
@@ -2247,7 +2260,11 @@ sys.exit(97)
         ["bash", "--noprofile", "--norc"],
         input=block,
         cwd=tmp_path,
-        env={"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(tmp_path), "LANG": "C.UTF-8"},
+        env={
+            "PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(tmp_path), "LANG": "C.UTF-8",
+            **({"ODP_VISUAL_AUDIT_USERNAME": RUNBOOK_USERNAME,
+                "ODP_VISUAL_AUDIT_PASSWORD": RUNBOOK_PASSWORD} if credentials is None else credentials),
+        },
         capture_output=True,
         text=True,
         timeout=60,
@@ -2265,9 +2282,26 @@ def _assert_runbook_output_is_deidentified(result: subprocess.CompletedProcess[s
         RUNBOOK_COOKIE,
         RUNBOOK_CANARY,
         RUNBOOK_OTHER_SHA,
+        RUNBOOK_ACCOUNT_ID,
+        "synthetic-other-account",
+        "synthetic-rotated-session",
         "Traceback",
     ):
         assert forbidden not in output, output
+
+
+def test_visual_audit_runbook_preserves_injected_credentials(tmp_path: Path) -> None:
+    _result, _calls, sent = _run_runbook(tmp_path)
+    assert sent[0]["body"] == {"username": RUNBOOK_USERNAME, "password": RUNBOOK_PASSWORD}
+
+
+def test_visual_audit_runbook_unrelated_cookie_is_not_a_session(tmp_path: Path) -> None:
+    reply = _runbook_reply(200, {"ok": True, "subject": RUNBOOK_USERNAME})
+    reply["cookie"] = {"unrelated": "synthetic-unrelated; Secure; Path=/"}
+    result, calls, _sent = _run_runbook(tmp_path, replies={RUNBOOK_LOGIN: reply})
+    assert result.returncode == 1
+    assert calls == ["preflight"]
+    _assert_runbook_output_is_deidentified(result)
 
 
 def test_visual_audit_runbook_runs_each_step_only_after_the_previous_succeeds(
@@ -2280,7 +2314,7 @@ def test_visual_audit_runbook_runs_each_step_only_after_the_previous_succeeds(
     assert [row["call"] for row in sent] == RUNBOOK_FULL_PREFLIGHT
     assert {row["origin"] for row in sent} == {"https://console-staging.oday-plus.com.tw"}
     cookie = f"{RUNBOOK_COOKIE_NAME}={RUNBOOK_COOKIE}"
-    assert [row["headers"].get("cookie") for row in sent] == [None, cookie, cookie, cookie]
+    assert [row["headers"].get("cookie") for row in sent] == [None, cookie, cookie, cookie, cookie, cookie]
     for row in sent:
         assert "authorization" not in row["headers"]
         assert "x-serverless-authorization" not in row["headers"]
@@ -2338,9 +2372,10 @@ def test_visual_audit_runbook_runs_each_step_only_after_the_previous_succeeds(
             id="login-without-session",
         ),
         pytest.param(
-            {RUNBOOK_LOGIN: _runbook_reply(303, cookie=True)},
-            [RUNBOOK_LOGIN, RUNBOOK_LOGOUT, RUNBOOK_REPLAY],
-            "login=failed(status=303) session_revocation=confirmed",
+            {RUNBOOK_LOGIN: _runbook_reply(303, cookie=True),
+             RUNBOOK_REPLAY: [_runbook_session(), _runbook_reply(401)]},
+            [RUNBOOK_LOGIN, RUNBOOK_REPLAY, RUNBOOK_LOGOUT, RUNBOOK_REPLAY],
+            "login=failed(status=303) session_revocation=unconfirmed(before=200,logout=200,replay=401)",
             id="login-redirect-still-revokes",
         ),
         *(
@@ -2348,7 +2383,7 @@ def test_visual_audit_runbook_runs_each_step_only_after_the_previous_succeeds(
                 {call: reply},
                 RUNBOOK_FULL_PREFLIGHT,
                 "release_identity(status=200) api=match web=match "
-                f"session_revocation=unconfirmed(logout={logout},replay={replay})",
+                f"session_revocation=unconfirmed(before=200,logout={logout},replay={replay})",
                 id=f"revocation-{label}",
             )
             for label, call, reply, logout, replay in (
@@ -2366,7 +2401,7 @@ def test_visual_audit_runbook_runs_each_step_only_after_the_previous_succeeds(
 )
 def test_visual_audit_runbook_preflight_failure_never_captures_or_builds_a_receipt(
     tmp_path: Path,
-    replies: dict[str, dict[str, Any]],
+    replies: dict[str, Any],
     expected_calls: list[str],
     expected_error: str,
 ) -> None:
@@ -2377,6 +2412,83 @@ def test_visual_audit_runbook_preflight_failure_never_captures_or_builds_a_recei
     assert [row["call"] for row in sent] == expected_calls
     assert result.stdout == ""
     assert result.stderr.strip() == f"STOP: {expected_error}"
+    _assert_runbook_output_is_deidentified(result)
+
+
+@pytest.mark.parametrize("field", ["ODP_VISUAL_AUDIT_USERNAME", "ODP_VISUAL_AUDIT_PASSWORD"])
+@pytest.mark.parametrize("value", [None, ""], ids=["missing", "empty"])
+def test_visual_audit_runbook_missing_credentials_make_zero_requests(
+    tmp_path: Path, field: str, value: str | None,
+) -> None:
+    credentials = {"ODP_VISUAL_AUDIT_USERNAME": RUNBOOK_USERNAME,
+                   "ODP_VISUAL_AUDIT_PASSWORD": RUNBOOK_PASSWORD}
+    credentials.pop(field)
+    if value is not None:
+        credentials[field] = value
+    result, calls, sent = _run_runbook(tmp_path, credentials=credentials)
+    assert (result.returncode, calls, sent) == (1, ["preflight"], [])
+    assert result.stderr.strip() == "STOP: input=missing_or_invalid"
+    _assert_runbook_output_is_deidentified(result)
+
+
+@pytest.mark.parametrize(
+    ("sessions", "error", "version_read"),
+    [
+        pytest.param([_runbook_reply(401)] * 3, "session=invalid(status=401)", False,
+                     id="invalid-from-login-logout-noop-and-401"),
+        pytest.param([_runbook_reply(503), _runbook_reply(401), _runbook_reply(401)],
+                     "session=invalid(status=503)", False, id="initial-unavailable"),
+        pytest.param([RUNBOOK_TRANSPORT_ERROR, _runbook_reply(401), _runbook_reply(401)],
+                     "session=invalid(status=0)", False, id="initial-transport-error"),
+        *[pytest.param([_runbook_session(value), _runbook_session(), _runbook_reply(401)],
+                       "session=invalid(status=200)", False, id=f"invalid-subject-{label}")
+          for label, value in (("missing", None), ("empty", ""), ("blank", " "), ("type", 5))],
+        pytest.param([_runbook_session(), _runbook_reply(401), _runbook_reply(401)],
+                     "session_revocation=unconfirmed(before=401,logout=200,replay=401)", True,
+                     id="expired-before-logout-noop-and-401"),
+        pytest.param([_runbook_session(), _runbook_session("synthetic-other-account"), _runbook_reply(401)],
+                     "session_revocation=unconfirmed(before=200,logout=200,replay=401)", True,
+                     id="subject-changed-before-logout"),
+        pytest.param([_runbook_session(), RUNBOOK_TRANSPORT_ERROR, _runbook_reply(401)],
+                     "session_revocation=unconfirmed(before=0,logout=200,replay=401)", True,
+                     id="unavailable-before-logout"),
+    ],
+)
+def test_visual_audit_runbook_requires_the_same_valid_session_before_revocation(
+    tmp_path: Path, sessions: list[dict[str, Any]], error: str, version_read: bool,
+) -> None:
+    result, calls, sent = _run_runbook(tmp_path, replies={RUNBOOK_REPLAY: sessions})
+    assert result.returncode == 1
+    assert calls == ["preflight"]
+    expected = RUNBOOK_FULL_PREFLIGHT if version_read else [
+        RUNBOOK_LOGIN, RUNBOOK_REPLAY, RUNBOOK_REPLAY, RUNBOOK_LOGOUT, RUNBOOK_REPLAY,
+    ]
+    assert [row["call"] for row in sent] == expected
+    assert error in result.stderr
+    assert "session_revocation=unconfirmed" in result.stderr
+    _assert_runbook_output_is_deidentified(result)
+
+
+@pytest.mark.parametrize("call", [RUNBOOK_IDENTITY, RUNBOOK_LOGOUT, RUNBOOK_REPLAY])
+def test_visual_audit_runbook_never_switches_cookie_during_version_or_revocation(
+    tmp_path: Path, call: str,
+) -> None:
+    # The login also sets an unrelated cookie. Later answers attempt to replace or
+    # delete the Web cookie; every request must still replay the original one.
+    login = _runbook_reply(200, {"ok": True, "subject": RUNBOOK_USERNAME})
+    login["cookie"] = {RUNBOOK_COOKIE_NAME: f"{RUNBOOK_COOKIE}; Secure; Path=/",
+                       "unrelated": "synthetic-unrelated; Secure; Path=/"}
+    replacement = {RUNBOOK_COOKIE_NAME: "synthetic-rotated-session; Secure; Path=/"}
+    answers = json.loads(json.dumps(RUNBOOK_PASSING_REPLIES))
+    target = answers[call][0] if call == RUNBOOK_REPLAY else answers[call]
+    target["cookie"] = replacement
+    answers[RUNBOOK_LOGIN] = login
+    result, calls, sent = _run_runbook(tmp_path, replies=answers)
+    assert result.returncode == 0, result.stderr
+    assert calls == ["preflight", "capture", "receipt"]
+    assert [row["call"] for row in sent] == RUNBOOK_FULL_PREFLIGHT
+    assert all(row["headers"].get("cookie") == f"{RUNBOOK_COOKIE_NAME}={RUNBOOK_COOKIE}"
+               for row in sent[1:])
     _assert_runbook_output_is_deidentified(result)
 
 

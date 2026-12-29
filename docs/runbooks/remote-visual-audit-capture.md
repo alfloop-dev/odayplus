@@ -41,8 +41,7 @@ uv run python delivery_toolchain/e2e/check_chromium_prerequisites.py
 `--base-url`、`--expected-sha` 與 `--output-dir` 皆為必填，**不設預設遠端網址或預設版本 SHA**。
 
 ```bash
-export ODP_VISUAL_AUDIT_USERNAME="<帳號>"
-export ODP_VISUAL_AUDIT_PASSWORD="<密碼>"
+# 登入資料必須已由既有安全機制注入子程序環境；此處不設定、不覆蓋、不回顯。
 export EXPECTED_SHA="<40碼小寫commit-sha>"
 export BASE_URL="https://console-staging.oday-plus.com.tw"
 
@@ -76,6 +75,9 @@ opener = urllib.request.build_opener(_NoRedirect, urllib.request.HTTPCookieProce
 def req(method, path, body=None, **headers):
     """回傳 (status, JSON 物件或 None)。連線或讀取失敗的 status 為 0；例外與回應內容一律不輸出。"""
     headers = {"Accept": "application/json", "Origin": base, **headers}
+    if held_cookie:
+        # 登入後只重放當次簽發的 Web session；忽略後續 Set-Cookie，不讓 cookie jar 換身分。
+        headers["Cookie"] = held_cookie
     data = None
     if body is not None:
         data = json.dumps(body).encode("utf-8")
@@ -104,28 +106,51 @@ def classify(payload, field):
     return "match" if value == expected else "mismatch"
 
 
+def session_subject(payload):
+    # /login 的 subject 是 username；/auth/session 的 subject 才是權威 accountId，兩者不可混比。
+    value = payload.get("subject") if payload else None
+    return value if isinstance(value, str) and value.strip() else None
+
+
 login_status, identity_status, identity, held_cookie = 0, 0, None, ""
+login_ok, session_status, subject = False, 0, None
 revocation = "unconfirmed"
 try:
-    login_status, _ = req("POST", "/login", {"username": username, "password": password})
-    held_cookie = "; ".join(f"{cookie.name}={cookie.value}" for cookie in jar)
+    login_status, login = req("POST", "/login", {"username": username, "password": password})
+    # 僅採用正式 Web cookie 且必須適用於同源路徑；其他 cookie 不是登入證明。
+    cookie_request = urllib.request.Request(f"{base}/auth/session")
+    jar.add_cookie_header(cookie_request)
+    held_cookie = "; ".join(
+        item.strip() for item in cookie_request.get_header("Cookie", "").split(";")
+        if item.strip().startswith("__Host-oday_web_session=") and item.strip().split("=", 1)[1]
+    )
+    # 後續完全不使用 jar，自始至終固定同一份 Cookie（包含登出及撤銷後重放）。
+    opener = urllib.request.build_opener(_NoRedirect)
     if not held_cookie and 400 <= login_status < 500:
         revocation = "not_needed"
-    if login_status == 200 and held_cookie:
-        identity_status, identity = req("GET", "/api/v1/platform/release-identity")
+    login_ok = login_status == 200 and bool(login) and login.get("ok") is True and session_subject(login) == username
+    if login_ok and held_cookie:
+        session_status, session = req("GET", "/auth/session")
+        subject = session_subject(session) if session_status == 200 else None
+        if subject:
+            identity_status, identity = req("GET", "/api/v1/platform/release-identity")
 finally:
-    # 只要拿到 cookie 就撤銷，不論前面成功與否。/auth/session 在 session 儲存庫故障時也回 401，
-    # 因此必須「登出明確回 200 ok」且「舊 cookie 重放回 401」兩者都成立才算撤銷成功。
+    # 有正式 session cookie 就嘗試清理，即使登入、session 或版本核對已失敗。
+    # 401 也可能是儲存庫故障或原本無效：必須先確認同一 accountId 仍有效，再登出及重放。
     if held_cookie:
+        before_status, before = req("GET", "/auth/session")
+        same_subject = subject is not None and before_status == 200 and session_subject(before) == subject
         logout_status, logout = req("POST", "/auth/logout")
-        replay_status, _ = req("GET", "/auth/session", Cookie=held_cookie)
-        if logout_status == 200 and logout and logout.get("ok") is True and replay_status == 401:
+        replay_status, _ = req("GET", "/auth/session")
+        if same_subject and logout_status == 200 and logout and logout.get("ok") is True and replay_status == 401:
             revocation = "confirmed"
         else:
-            revocation = f"unconfirmed(logout={logout_status},replay={replay_status})"
+            revocation = f"unconfirmed(before={before_status},logout={logout_status},replay={replay_status})"
 
-if login_status != 200 or not held_cookie:
+if not login_ok or not held_cookie:
     sys.exit(f"STOP: login=failed(status={login_status}) session_revocation={revocation}")
+if subject is None:
+    sys.exit(f"STOP: session=invalid(status={session_status}) session_revocation={revocation}")
 api, web = classify(identity, "release_sha"), classify(identity, "web_release_sha")
 summary = f"release_identity(status={identity_status}) api={api} web={web} session_revocation={revocation}"
 if identity_status != 200 or (api, web) != ("match", "match") or revocation != "confirmed":
@@ -148,7 +173,9 @@ uv run python delivery_toolchain/e2e/build_visual_approval_receipt.py \
 
 失敗即停與輸出規則：
 
-- 步驟 0 只要有一項不成立（輸入缺漏、登入失敗、HTTP 非 `200`、讀取失敗、版本缺失、任一側不符、session 撤銷未確認）就以非 `0` 結束，擷取與收據都不會執行；步驟 1 失敗時不產生收據。整段的退出碼就是首個失敗步驟的退出碼。
+- 帳號密碼只由既有安全機制注入環境，不得在命令區塊內 export 佔位帳密、用文字替換注入，或啟用 shell trace。任一登入變數缺值或空值時，步驟 0 會在任何 HTTP 請求前停止，且保留已注入的原值。
+- 步驟 0 以 `/login` 當次簽發且適用同源路徑的 `__Host-oday_web_session` 為唯一 cookie；先以 `/auth/session` 的 HTTP `200` 與非空 accountId 確認有效，再讀版本；登出前再核對同一 accountId。版本讀回、登出前核對、登出及撤銷後讀回均固定重放同一 cookie，不採用其他 cookie 或中途 Set-Cookie。無有效 session、身分變動、登出空操作或任何無法確認的結果均不得視為撤銷成功。
+- 步驟 0 只要有一項不成立（輸入缺漏、登入失敗、session 無效或身分變動、HTTP 非 `200`、讀取失敗、版本缺失、任一側不符、session 撤銷未確認）就以非 `0` 結束，擷取與收據都不會執行；步驟 1 失敗時不產生收據。整段的退出碼就是首個失敗步驟的退出碼。
 - 步驟 0 只輸出 HTTP 狀態（`0` 代表連線或讀取失敗）與 `match`／`mismatch`／`missing`／`confirmed`／`unconfirmed`／`not_needed`（登入被拒、未建立 session）分類，不回顯伺服器回傳的版本值、回應內容、例外訊息、帳號、密碼或 cookie。需要實際版本值時，依 [core-ops.md](core-ops.md) §2.3 路徑 A 在瀏覽器讀回，不要改成把回應印出來。
 - 出現 `session_revocation=unconfirmed` 時（例如登出回 `503`，或登入連線中斷而不知道 session 是否已建立），即使版本相符也必須停止並回報，不得自行重跑步驟 0 直到通過；該 session 會依伺服器閒置 `30` 分鐘、最長 `8` 小時的限制失效。
 - 步驟 1 的擷取工具另以正式表單建立自己的 session；它的只讀防護不允許登出請求，所以該 session 不會主動撤銷，同樣依上述時限失效。步驟 0 的撤銷結果不涵蓋這個 session。
