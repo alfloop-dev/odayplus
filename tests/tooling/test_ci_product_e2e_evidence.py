@@ -130,7 +130,7 @@ def test_malformed_current_receipt_seal_is_retained_and_rejected(tmp_path, monke
     path.write_text(
         json.dumps(
             {
-                "schema_version": collector.SCHEMA_VERSION,
+                "schema_version": SCHEMA_VERSION,
                 "tested_source": SOURCE,
                 "status": "passed",
                 "exit_code": 0,
@@ -635,7 +635,7 @@ def test_review_matrix_malformed_diagnostics_always_leave_manifest(tmp_path: Pat
 def test_collector_rejects_boolean_exit_code_in_receipt(tmp_path: Path) -> None:
     repo, source = _init_same_source_packet_repo(tmp_path)
     receipt = {
-        "schema_version": collector.SCHEMA_VERSION,
+        "schema_version": SCHEMA_VERSION,
         "tested_source": source,
         "status": "passed",
         "exit_code": False,
@@ -644,7 +644,7 @@ def test_collector_rejects_boolean_exit_code_in_receipt(tmp_path: Path) -> None:
     seal_normalized(receipt, "normalized_receipt_sha256")
     (repo / RECEIPT_PATH).write_text(json.dumps(receipt), encoding="utf-8")
     manifest = collector.collect_evidence(repo, tmp_path / "archive", expect_complete=True)
-    assert any("receipt does not record a passing execution" in e for e in manifest["validation_errors"])
+    assert any("receipt does not record a passing aggregate execution" in e for e in manifest["validation_errors"])
 
 
 @pytest.mark.parametrize("expect_complete", [False, True])

@@ -139,7 +139,9 @@ def _looks_like_option_token(token: str) -> bool:
 
 
 def _normalized_output_key(raw_path: str) -> str:
-    return os.path.normpath(os.path.abspath(raw_path))
+    # Resolve symlinks before '..': lexical normalization aliases link/../a to
+    # ./a even when the OS will actually open physical/a.
+    return str(Path(raw_path).resolve())
 
 
 def _parse_cli_argv(raw_argv: Sequence[str]) -> _ParsedCLI:
@@ -149,6 +151,7 @@ def _parse_cli_argv(raw_argv: Sequence[str]) -> _ParsedCLI:
     output_ambiguous = False
     errors: list[str] = []
     help_requested = False
+    exit_code_seen = False
 
     i = 0
     while i < len(raw_argv):
@@ -165,6 +168,10 @@ def _parse_cli_argv(raw_argv: Sequence[str]) -> _ParsedCLI:
             if canonical == "--help":
                 errors.append(f"option {opt_name} does not take a value")
             elif canonical in _VALUE_OPTION_NAMES:
+                if canonical == "--exit-code":
+                    if exit_code_seen:
+                        errors.append("argument --exit-code must be supplied exactly once")
+                    exit_code_seen = True
                 if canonical == "--output":
                     if opt_val == "":
                         output_ambiguous = True
@@ -185,6 +192,9 @@ def _parse_cli_argv(raw_argv: Sequence[str]) -> _ParsedCLI:
             continue
         if canonical in _VALUE_OPTION_NAMES:
             if canonical == "--exit-code":
+                if exit_code_seen:
+                    errors.append("argument --exit-code must be supplied exactly once")
+                exit_code_seen = True
                 if i + 1 >= len(raw_argv):
                     errors.append(f"argument {token}: expected one argument")
                     i += 1
@@ -234,11 +244,15 @@ def _parse_cli_argv(raw_argv: Sequence[str]) -> _ParsedCLI:
         output_ambiguous = True
         unique_raw = ", ".join(dict.fromkeys(raw for raw, _ in output_specs))
         errors.append(f"conflicting --output paths: {unique_raw}")
-    identified_output = (
-        Path(output_specs[0][0])
-        if (not output_ambiguous and len(distinct_keys) == 1)
-        else None
-    )
+    identified_output = None
+    if not output_ambiguous:
+        if output_specs:
+            identified_output = Path(output_specs[0][0])
+        elif "--payload" in values:
+            # A recording attempt with no explicit output owns the default too,
+            # including when its terminal argument is missing. A bare unknown
+            # option/help invocation does not establish recording intent.
+            identified_output = ROOT / RAW_PLAYWRIGHT_PATH
 
     missing = [opt for opt in _REQUIRED_VALUE_OPTIONS if opt not in values]
     if missing:

@@ -24,12 +24,11 @@ from delivery_toolchain.e2e.product_e2e_receipt import (
     RAW_PLAYWRIGHT_PATH,
     RAW_PYTEST_PATH,
     RECEIPT_PATH,
-    SCHEMA_VERSION,
     decode_strict_json_bytes,
     iso_now,
-    normalized_hash,
     sha256_bytes,
     source_identity,
+    validate_aggregate_receipt,
     validate_raw_artifact,
     validate_receipt_packet,
 )
@@ -67,24 +66,7 @@ def collect_evidence(root: Path, output: Path, *, expect_complete: bool = False)
             omitted.append({"path": relative, "reason": "not this checkout's source/tree"})
             continue
         if runner == "receipt":
-            validation_errors = []
-            if payload.get("schema_version") != SCHEMA_VERSION:
-                validation_errors.append("receipt schema mismatch")
-            try:
-                computed_receipt_hash = normalized_hash(payload, "normalized_receipt_sha256")
-            except (TypeError, ValueError) as exc:
-                validation_errors.append(f"receipt cannot be canonically serialized: {exc}")
-            else:
-                if payload.get("normalized_receipt_sha256") != computed_receipt_hash:
-                    validation_errors.append("receipt normalized hash mismatch")
-            receipt_exit = payload.get("exit_code")
-            if expect_complete and (
-                payload.get("status") != "passed"
-                or isinstance(receipt_exit, bool)
-                or receipt_exit != 0
-                or payload.get("validation_errors") != []
-            ):
-                validation_errors.append("receipt does not record a passing execution")
+            validation_errors = validate_aggregate_receipt(payload, require_success=expect_complete)
         else:
             validation_errors = validate_raw_artifact(
                 payload, runner, require_success=expect_complete
@@ -127,7 +109,9 @@ def collect_evidence(root: Path, output: Path, *, expect_complete: bool = False)
         "production_admission_claimed": False,
     }
     (output / "collection.json").write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+        # Escaped JSON also preserves lone surrogate diagnostics from invalid
+        # input without failing UTF-8 encoding after truncating the manifest.
+        json.dumps(manifest, ensure_ascii=True, indent=2, allow_nan=False) + "\n",
         encoding="utf-8",
     )
     return manifest
@@ -161,16 +145,20 @@ def _copy_playwright_diagnostics(root: Path, output: Path, payload: Any, *, sour
         if str(path) in seen:
             continue
         seen.add(str(path))
-        resolved = path.resolve()
-        if (not resolved.is_relative_to(allowed) or path.is_symlink()
-                or not path.is_file() or any(parent.is_symlink() for parent in path.parents)):
-            omitted.append({"path": attachment["path"], "reason": "missing, symlink or outside test-results"})
+        try:
+            resolved = path.resolve()
+            if (not resolved.is_relative_to(allowed) or path.is_symlink()
+                    or not path.is_file() or any(parent.is_symlink() for parent in path.parents)):
+                omitted.append({"path": attachment["path"], "reason": "missing, symlink or outside test-results"})
+                continue
+            relative = resolved.relative_to(allowed)
+            destination = output / "test-results" / relative
+            raw = path.read_bytes()
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(raw)
+        except (OSError, ValueError, RuntimeError) as exc:
+            omitted.append({"path": attachment["path"], "reason": f"unreadable attachment path: {exc}"})
             continue
-        relative = resolved.relative_to(allowed)
-        destination = output / "test-results" / relative
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        raw = path.read_bytes()
-        destination.write_bytes(raw)
         copied.append({
             "path": str(Path("test-results") / relative),
             "archive_path": destination.relative_to(output).as_posix(),
