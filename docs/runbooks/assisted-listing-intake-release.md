@@ -135,12 +135,16 @@ Phases run in this fixed order; each emits `<phase>.json` evidence:
    - the runner exited nonzero or reported a top-level error;
    - the sealed artifact lacks same-run `native_verification` proving
      `native_exit_code == 0`, `browser_returncode == 0`, `profile == "URL_MANUAL"`,
-     `web_mode == "production"`, empty `worker_errors`, matching `source`/`tree`,
-     and non-empty persisted URL/manual/no-URL admission and match records
-     (note: current `origin/dev` `run_product_e2e.sh` /
-     `record_playwright_results.py` do **not** yet seal `native_verification`
-     into `raw_playwright_results.json`; wiring that producer is tracked outside
-     DEV-14 under `DEV-FIX-616B9C8B365363B0` / `DEV-FIX-566894C65FA2F9DD`);
+     `web_mode == "production"`, empty `worker_errors`, a non-empty `run_id`,
+     matching `source`/`tree`, and non-empty persisted URL/manual/no-URL
+     admission and match records. The record must hold exactly the fields that
+     `run_product_e2e.sh` writes for a verified run; a `failure` record, an
+     extra or missing field, or an empty or unknown row is refused.
+     `uat.json` keeps the id as `evidence.native_run_id`.
+     `run_product_e2e.sh` writes this record since PR #2257 (`9ab4911380`), and
+     compares its `run_id` with the run. `record_playwright_results.py` seals it
+     only from PR #2244 (`DEV-FIX-566894C65FA2F9DD`) on. Until that PR is in the
+     tested commit, every real product artifact fails this check, as intended;
    - the tested commit is not this checkout. Later commits are accepted only
      in the E2E evidence files, `live_runtime_evidence.yaml`,
      `release_authority.yaml` and this release's completion evidence directory;
@@ -490,10 +494,73 @@ cumulative import time (`shared.infrastructure.persistence` accounted for
 `56.0s`), so the child timed out during module import before executing SQLite
 rollback work. Do not claim this suite is fully green.
 
-Open external blockers preventing review submission:
+Open external blockers at that time (superseded by the Round-3 record below):
 1. `DEV-FIX-616B9C8B365363B0` (`blocked`) still owns `run_product_e2e.sh` /
    `intake_score_synthetic.py` / `test_native_matching_case_command_postgresql.py`;
    no existing `origin/dev` producer seals same-run `native_verification` into
    `raw_playwright_results.json`.
 2. `DEV-FIX-566894C65FA2F9DD` (`in_progress`) is not yet merged to `origin/dev`
    (branch tip observed at `1a49f795f24525cd35dab914131c74230b93c553`).
+
+### DEV-14 Round-3 anchor record (2026-12-29)
+
+Tested code: `8124c5dd6d5e463fe59510827b58130bd5db0671`, which contains
+`origin/dev` `1159b5cddabd20ef75854038305b0b2706fc83b8` (PR #2257 included).
+Later commits in this round change this document only.
+
+**The 30-second timeout is host load on a heavy import, not a DEV-14
+regression.** The limit, the assertions and the CLI are unchanged.
+
+| Check of `test_original_migration_cleanup_cli_uses_new_copy_and_preserves_wal_source` | Result |
+|---|---|
+| candidate and `origin/dev` copy, same time, same host (load 24-34 on 4 cores) | both fail at the first CLI call, `TimeoutExpired` at 30 s |
+| CLI `--help`, 3 runs each, candidate / `origin/dev` | wall 72-103 s / 88-160 s; CPU 10.2-10.5 s / 12.0-13.0 s; waiting for a CPU 59-93 s / 76-145 s |
+| CI on `a5b83ee82c` (run 52414643150, `product-lint-unit (1)`) | executed (its id is in the shard receipt) and passed within 30 s |
+
+The import itself is also heavier than the CLI needs. With pandas, scipy,
+sklearn, evidently and mlflow replaced by stubs it takes 3.6 s of CPU instead of
+about 9-13 s. All of them are loaded at the top of one file outside this card:
+`modules/learninghub/infrastructure/__init__.py` (lines 3 and 8). It is reached
+from `shared/infrastructure/persistence/model_ready.py:32` and
+`repositories.py:92,100`. `modules/learninghub/application/release.py:70` takes
+the same names at import time, so a fix there must defer both. DEV-14 does not
+change these files.
+
+**Native record contract.** Before this round the gate accepted nine records
+that the producer never writes for a verified run: missing, blank or non-string
+`run_id`, a `failure` text, an extra field, an empty row, an unknown row key, a
+null row value, and an extra `source` key. All nine are now refused, with
+formal `uat` and `all` CLI regressions.
+
+**Isolated composition with PR #2244** (`6dcbb72866570e469dbc810fbd44b807865f48b0`,
+not merged; a private clone, so not evidence for a merged version). The real
+`write_native_verification_result`, the handoff block taken from
+`run_product_e2e.sh`, the #2244 recorder and `run.py --phase uat` were chained.
+The browser report was synthetic:
+
+| Case | Recorder / UAT exit | UAT passed |
+|---|---|---|
+| same run | 0 / 0, `native_run_id` equals the run's id | true |
+| native exit 1; worker failure file; other `run_id`; other tree; empty matches | 1 / 1 | false |
+| recorder called without the native record | 0 / 1 | false |
+
+The #2244 `validate_native_verification` and this gate agree on all ten probe
+records. After #2244 merges, the shared function replaces the local check.
+
+**Regression** (Python 3.12, one BLAS/OMP thread, original limits, three
+parallel parts whose totals match the collected count):
+
+| Files | Candidate `8124c5dd` | Composition with #2244 |
+|---|---|---|
+| `test_assisted_listing_intake_release.py` (315) | 314 passed, 1 failed | 314 passed, 1 failed (2 Playwright `--list` cases needed a second call with Node modules) |
+| `test_acceptance_coverage.py` (69) | 69 passed | not run here, belongs to #2244 |
+| `test_ci_product_e2e_evidence.py` (14) | 14 passed | not run here, belongs to #2244 |
+| `test_product_e2e_bootstrap_contract.py` (34) | 34 passed | not run here |
+
+The one failure in each column is the 30-second timeout above. The local suite
+is therefore not fully green; CI on the pushed commit decides that case.
+
+Before review submission: PR #2244 must merge, this branch must take the new
+`dev`, the shared validator must replace the local one, and one real
+`run_product_e2e.sh` artifact from that commit must be checked. None of the
+above is formal UAT, migration acceptance or cutover authorization.
