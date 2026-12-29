@@ -3535,6 +3535,48 @@ class FirstPushRuntimeIntegrationTests(unittest.TestCase):
         self._cleanup_active_workers(timeout=5.0)
         self._assert_no_checkout_leakage()
 
+    def test_existing_worktree_for_branch_recomputes_remaining_timeout_per_git_call(self) -> None:
+        branch = "task/ODP-DEADLINE-RECOMPUTE"
+        wt_path = self.tmp_path / "deadline-wt"
+        wt_path.mkdir()
+        (wt_path / ".git").write_text("gitdir: /dev/null\n", encoding="utf-8")
+
+        clock = [100.0]
+        deadline = 105.0
+        list_timeouts: list[float | None] = []
+        git_output_timeouts: list[tuple[tuple[str, ...], float | None]] = []
+        real_git_output = worker_workspace._git_output
+
+        def fake_records(_repo_root: Path, **kwargs: Any) -> list[dict[str, str]]:
+            list_timeouts.append(kwargs.get("timeout"))
+            clock[0] = 106.0
+            return [{"worktree": str(wt_path), "branch": f"refs/heads/{branch}"}]
+
+        def spy_git_output(cwd: Path, *args: str, **kwargs: Any) -> tuple[int, str]:
+            git_output_timeouts.append((args, kwargs.get("timeout")))
+            return real_git_output(cwd, *args, **kwargs)
+
+        with (
+            mock.patch.object(time, "monotonic", side_effect=lambda: clock[0]),
+            mock.patch.object(supervisor, "_git_worktree_records", side_effect=fake_records) as patched_records,
+            mock.patch.object(worker_workspace, "_git_worktree_records", patched_records),
+            mock.patch.object(supervisor, "_worktree_matches_repo_common_dir", return_value=True) as patched_match,
+            mock.patch.object(worker_workspace, "_worktree_matches_repo_common_dir", patched_match),
+            mock.patch.object(supervisor, "_git_output", side_effect=spy_git_output) as patched_git,
+            mock.patch.object(worker_workspace, "_git_output", patched_git),
+        ):
+            found = worker_workspace._existing_worktree_for_branch(
+                self.repo_root,
+                branch,
+                exclude_root=True,
+                deadline=deadline,
+                env=worker_workspace.NO_NETWORK_GIT_ENV,
+            )
+
+        self.assertIsNone(found)
+        self.assertEqual(list_timeouts, [5.0])
+        self.assertEqual(git_output_timeouts, [(("rev-parse", "--is-inside-work-tree"), -1.0)])
+
     def test_git_isolation_ignores_caller_git_repository_and_config_env(self) -> None:
         self.assertEqual(
             Path(self._git("rev-parse", "--show-toplevel")).resolve(),

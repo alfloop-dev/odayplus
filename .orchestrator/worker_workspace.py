@@ -526,18 +526,21 @@ def _existing_worktree_for_branch(
     env: dict[str, str] | None = None,
 ) -> Path | None:
     resolved_repo_root = repo_root.resolve()
-    git_kwargs: dict[str, Any] = {}
-    if env is not None:
-        git_kwargs["env"] = env
-    if deadline is not None:
-        git_kwargs["timeout"] = _remaining_timeout(deadline)
+    def _git_kwargs() -> dict[str, Any]:
+        kwargs: dict[str, Any] = {}
+        if env is not None:
+            kwargs["env"] = env
+        if deadline is not None:
+            kwargs["timeout"] = _remaining_timeout(deadline)
+        return kwargs
+
     match_kwargs: dict[str, Any] = {"protected_paths": protected_paths}
     if env is not None:
         match_kwargs["env"] = env
     if deadline is not None:
         match_kwargs["deadline"] = deadline
 
-    records = _git_worktree_records(repo_root, **git_kwargs)
+    records = _git_worktree_records(repo_root, **_git_kwargs())
     for record in records:
         if _worktree_record_branch(record) != branch:
             continue
@@ -553,7 +556,7 @@ def _existing_worktree_for_branch(
             continue
         if not _worktree_matches_repo_common_dir(repo_root, path, **match_kwargs):
             continue
-        if _git_output(path, "rev-parse", "--is-inside-work-tree", **git_kwargs)[0] != 0:
+        if _git_output(path, "rev-parse", "--is-inside-work-tree", **_git_kwargs())[0] != 0:
             continue
         return path
 
@@ -570,7 +573,7 @@ def _existing_worktree_for_branch(
             return None
         if not _worktree_matches_repo_common_dir(repo_root, resolved_expected, **match_kwargs):
             return None
-        if _git_output(resolved_expected, "rev-parse", "--is-inside-work-tree", **git_kwargs)[0] != 0:
+        if _git_output(resolved_expected, "rev-parse", "--is-inside-work-tree", **_git_kwargs())[0] != 0:
             return None
         for record in records:
             rec_path = record.get("worktree")
