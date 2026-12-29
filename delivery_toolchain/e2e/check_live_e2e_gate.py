@@ -209,12 +209,17 @@ REQUIRED_MODEL_BINDINGS: Mapping[str, str] = {
 # Must stay in sync with production_contracts.governed_disabled_services();
 # anti-drift tests in tests/e2e/test_live_e2e_gate.py enforce this.
 GOVERNED_DISABLED_SERVICES: frozenset[str] = frozenset({"avm", "heatzone", "sitescore"})
-_GOVERNED_DISABLED_RELATIONS: Mapping[str, str] = {
-    "avm": "model_ready.valuation_view",
-    "heatzone": "model_ready.heatzone_training_view",
-    "sitescore": "model_ready.candidate_site_view",
+# relation and expected_view_version of models.model_ready.contracts.MODEL_SPECS,
+# pinned for the same reason; the dev-admin suite binds them to the runtime.
+_GOVERNED_DISABLED_SOURCES: Mapping[str, tuple[str, str]] = {
+    "avm": ("model_ready.valuation_view", "valuation-view-v1"),
+    "heatzone": ("model_ready.heatzone_training_view", "heatzone-training-view-v2"),
+    "sitescore": ("model_ready.candidate_site_view", "candidate-site-view-v2"),
 }
 _RUNTIME_REGISTRY_UNAVAILABLE = "PRODUCTION_MODEL_REGISTRY_UNAVAILABLE"
+# Historical v1 fixture spelling of "no registry configured", retained for
+# version 1 receipts only (e.g. tests/ops/test_ephemeral_staging_lifecycle.py).
+_LEGACY_REGISTRY_UNCONFIGURED = "MLFLOW_TRACKING_URI_REQUIRED"
 _ACTIVE_MODEL_RUNTIME_REFUSALS: frozenset[str] = frozenset(
     {
         _RUNTIME_REGISTRY_UNAVAILABLE,
@@ -222,11 +227,22 @@ _ACTIVE_MODEL_RUNTIME_REFUSALS: frozenset[str] = frozenset(
         "PRODUCTION_MODEL_NOT_APPROVED",
         "PRODUCTION_MODEL_LINEAGE_INCOMPLETE",
         "PRODUCTION_MODEL_ARTIFACT_UNAVAILABLE",
-        # Historical v1 fixture spelling retained for version 1 receipts only
-        # (e.g. tests/ops/test_ephemeral_staging_lifecycle.py).
-        "MLFLOW_TRACKING_URI_REQUIRED",
     }
 )
+# Every diagnosis the API composition gives when no registry client could be
+# built (create_app and MlflowProductionModelRuntime.__init__). No model is then
+# resolved and Learning Hub is never bound.
+_REGISTRY_INIT_ERRORS: frozenset[str] = frozenset(
+    {
+        "MLFLOW_TRACKING_URI is required for production model execution",
+        "MLflow registry identity configuration is invalid",
+        "cannot initialize the configured MLflow registry",
+    }
+)
+# production_runtime.require_production_receipt_release: code and diagnosis are
+# both written from the one refusal.
+_RECEIPT_REFUSAL_ERROR = "model-ready inventory receipt refuses production release"
+_LEARNINGHUB_BINDING_ERROR = "LEARNINGHUB_PRODUCTION_BINDING_REQUIRED: "
 # Required evidence fields that every governed-disabled capability must expose.
 # Counts are receipt-backed observations (observedAt + inventoryVersion carry
 # the lineage); activationThreshold is the separate policy gate, never a count.
@@ -286,6 +302,7 @@ _RECEIPT_NOT_QUERIED = "NOT_QUERIED"
 _RECEIPT_MEASUREMENT_REFUSAL_PREFIX = "MODEL_READY_MEASUREMENT_"
 _RECEIPT_OBSERVATION_UNBOUND_REFUSAL = "MODEL_READY_OBSERVATION_UNBOUND"
 _RECEIPT_QUALITY_UNMEASURED = "MODEL_READY_QUALITY_UNMEASURED"
+_RECEIPT_VERSION_MISMATCH = "MODEL_READY_CONTRACT_VERSION_MISMATCH"
 _RECEIPT_DIGEST = re.compile(r"[0-9a-f]{64}")
 _RECEIPT_PG_SNAPSHOT = re.compile(r"\d+:\d+:(?:\d+(?:,\d+)*)?", re.ASCII)
 _RECEIPT_ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}", re.ASCII)
@@ -1500,33 +1517,65 @@ def _v2_receipt_refusals_for(receipt: Mapping[str, Any]) -> frozenset[str]:
     return frozenset(refusals)
 
 
-def _models_error_has_exact_service_entry(
-    models_error: Any, *, service: str, reason_code: str, error_text: str
-) -> bool:
-    """Confirm ``models.error`` projects this exact single entry for ``service``."""
-    if not isinstance(models_error, str):
+def _composition_error_valid(models: Mapping[str, Any], entry: str | None) -> bool:
+    """Whether ``models.error`` is what the API composition joins from ``entry``.
+
+    Once a registry client exists, Learning Hub is either bound, which adds
+    nothing, or refused, which appends its own entry. An absent flag proves
+    neither, so it never explains an error the service did not cause.
+    """
+    error = models.get("error")
+    if models.get("learninghubRegistryBound") is not False:
+        return entry is not None and error == entry
+    head = f"{entry}; {_LEARNINGHUB_BINDING_ERROR}" if entry else _LEARNINGHUB_BINDING_ERROR
+    if not isinstance(error, str) or not error.startswith(head):
         return False
-    expected = f"{service}: {reason_code}: {error_text}"
-    if models_error == expected:
-        return True
-    if models_error.startswith(f"{expected}; "):
-        remainder = models_error[len(expected) + 2 :]
-    elif models_error.endswith(f"; {expected}"):
-        remainder = models_error[: -(len(expected) + 2)]
-    else:
-        token = f"; {expected}; "
-        idx = models_error.find(token)
-        if idx == -1:
-            return False
-        remainder = models_error[:idx] + "; " + models_error[idx + len(token) :]
-    return not any(
-        segment.startswith(f"{service}: ") for segment in remainder.split("; ")
+    cause = error[len(head) :]
+    return bool(cause.strip()) and not any(
+        segment.startswith(f"{service}: ")
+        for segment in cause.split("; ")
+        for service in REQUIRED_MODEL_BINDINGS
     )
 
 
-def _models_error_mentions_service(models_error: Any, *, service: str) -> bool:
-    return isinstance(models_error, str) and any(
-        segment.startswith(f"{service}: ") for segment in models_error.split("; ")
+def _active_refusal_valid(
+    models: Mapping[str, Any],
+    *,
+    service: str,
+    receipts: Sequence[Mapping[str, Any]],
+    version_2: bool,
+) -> bool:
+    """Whether an unavailable active service reports one real runtime refusal.
+
+    The reason, the service's own diagnosis, ``models.error`` and the registry
+    flag are four projections of one exception, so they must name the same one.
+    """
+    capability = _as_dict(_as_dict(models.get("capabilities")).get(service))
+    reason, error = capability.get("reasonCode"), capability.get("error")
+    if not (_is_text(reason) and _is_text(error)):
+        return False
+    entry = f"{service}: {reason}: {error}"
+    if error in _REGISTRY_INIT_ERRORS:
+        return (
+            reason == _RUNTIME_REGISTRY_UNAVAILABLE
+            and models.get("learninghubRegistryBound") is not True
+            and models.get("error") == entry
+        )
+    if version_2:
+        # The receipt refuses before any alias is read, so nothing else can fail.
+        return (
+            all(reason in _v2_receipt_refusals_for(receipt) for receipt in receipts if receipt)
+            and any(receipts)
+            and error == f"{service}: {_RECEIPT_REFUSAL_ERROR} ({reason})"
+            and _composition_error_valid(models, entry)
+        )
+    if reason == _LEGACY_REGISTRY_UNCONFIGURED:
+        return _RECEIPT_REFUSAL_ERROR not in error and models.get("error") == entry
+    return (
+        reason in _ACTIVE_MODEL_RUNTIME_REFUSALS
+        # A version 1 receipt refuses nothing.
+        and _RECEIPT_REFUSAL_ERROR not in error
+        and _composition_error_valid(models, entry)
     )
 
 
@@ -1569,6 +1618,23 @@ def _check_model_capabilities(
             "version 2 inventory cannot support productionBindingsReady",
             "mlflow",
         )
+    # The API always states this as a boolean. Only a version 1 projection may
+    # predate the field; unknown is never read as "not bound".
+    registry_bound = models.get("learninghubRegistryBound")
+    _check(
+        checks,
+        (
+            isinstance(registry_bound, bool)
+            and (registry_bound or models.get("productionBindingsReady") is not True)
+        )
+        or ("learninghubRegistryBound" not in models and not version_2),
+        "runtime:model_registry_binding",
+        (
+            f"learninghubRegistryBound={models.get('learninghubRegistryBound', '<missing>')!r} "
+            f"productionBindingsReady={models.get('productionBindingsReady')}"
+        ),
+        "mlflow",
+    )
     for service in sorted(REQUIRED_MODEL_BINDINGS):
         capability = _as_dict(capabilities.get(service))
         if service in GOVERNED_DISABLED_SERVICES:
@@ -1577,21 +1643,23 @@ def _check_model_capabilities(
             evidence = _as_dict(capability.get("governedDisabledEvidence"))
             reason_code = capability.get("reasonCode")
             evidence_reason = evidence.get("reasonCode")
-            # production_contracts projects relation and view_version, both
-            # required strings, as relation@view_version. Split only on the
-            # first "@" so a truthful NOT_QUERIED contract-version mismatch
-            # (e.g. legacy@import) retains its full view_version while the
-            # relation stays pinned to this service.
+            # production_contracts projects relation@view_version, both required
+            # strings; the relation has no "@", a version may (legacy@import).
             source_contract = evidence.get("sourceContract")
-            if isinstance(source_contract, str):
-                relation, sep, view_version = source_contract.partition("@")
-            else:
-                relation, sep, view_version = "", "", ""
-            source_valid = (
-                sep == "@"
-                and relation == _GOVERNED_DISABLED_RELATIONS[service]
-                and _is_text(view_version)
-            )
+            relation, _, view_version = (
+                source_contract if isinstance(source_contract, str) else ""
+            ).partition("@")
+            expected_relation, expected_version = _GOVERNED_DISABLED_SOURCES[service]
+            source_valid = relation == expected_relation and _is_text(view_version)
+            if "receiptEvidence" in evidence:
+                # Another version is refused before its rows are read: it can be
+                # reported as that mismatch, but never as a measurement.
+                receipt = _as_dict(evidence["receiptEvidence"])
+                mismatch = (
+                    receipt.get("measurementStatus") == _RECEIPT_NOT_QUERIED
+                    and receipt.get("blockedReason") == _RECEIPT_VERSION_MISMATCH
+                )
+                source_valid = source_valid and (view_version != expected_version) is mismatch
             counts_valid = _disablement_counts_valid(
                 evidence, refused_in_scope=refused_in_scope
             )
@@ -1654,7 +1722,6 @@ def _check_model_capabilities(
             available = capability.get("available")
             reason_code = capability.get("reasonCode")
             cap_error = capability.get("error")
-            models_error = models.get("error")
             not_disabled = (
                 capability.get("governedDisabled") is False
                 and capability.get("governedDisabledEvidence") is None
@@ -1665,38 +1732,17 @@ def _check_model_capabilities(
                     and not version_2
                     and reason_code is None
                     and cap_error is None
-                    and not _models_error_mentions_service(models_error, service=service)
-                )
-            elif available is False:
-                if version_2:
-                    non_empty = [r for r in receipts if r]
-                    v2_refusals = (
-                        frozenset.intersection(
-                            *(_v2_receipt_refusals_for(r) for r in non_empty)
-                        )
-                        if non_empty
-                        else frozenset()
-                    )
-                    if models.get("learninghubRegistryBound") is True:
-                        allowed_reasons = v2_refusals
-                    else:
-                        allowed_reasons = v2_refusals | {_RUNTIME_REGISTRY_UNAVAILABLE}
-                else:
-                    allowed_reasons = _ACTIVE_MODEL_RUNTIME_REFUSALS
-                truthful = (
-                    not_disabled
-                    and isinstance(reason_code, str)
-                    and reason_code in allowed_reasons
-                    and _is_text(cap_error)
-                    and _models_error_has_exact_service_entry(
-                        models_error,
-                        service=service,
-                        reason_code=reason_code,
-                        error_text=cap_error,
-                    )
+                    # Only an unbound Learning Hub explains missing bindings here.
+                    and _composition_error_valid(models, None)
                 )
             else:
-                truthful = False
+                truthful = (
+                    available is False
+                    and not_disabled
+                    and _active_refusal_valid(
+                        models, service=service, receipts=receipts, version_2=version_2
+                    )
+                )
             _check(
                 checks,
                 truthful,

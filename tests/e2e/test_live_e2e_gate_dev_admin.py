@@ -11,6 +11,7 @@ is re-run against the same missing-model runtime to prove it still refuses.
 from __future__ import annotations
 
 import importlib.util
+import itertools
 import json
 import sys
 from copy import deepcopy
@@ -65,6 +66,7 @@ def missing_model_readiness(profile: str = "dev-admin") -> dict[str, Any]:
         {
             "mode": "mlflow-production-unverified",
             "productionBindingsReady": False,
+            "learninghubRegistryBound": False,
             "autoSeeded": False,
             "error": MODEL_ERROR,
             "blockingReasons": ["PRODUCTION_MODEL_BINDINGS_UNVERIFIED"],
@@ -1593,7 +1595,7 @@ NOT_QUERIED = {
     "databaseSnapshot": "10:12:10,11",
     "rowScope": "ENTIRE_VIEW_VERSION",
     "measurementStatus": "NOT_QUERIED",
-    "blockedReason": "MODEL_READY_CONTRACT_VERSION_MISMATCH",
+    "blockedReason": "MODEL_READY_CONTRACT_BLOCKED",
     "installerSha256": "b" * 64,
     "sourceSnapshotSha256": None,
     "totalRowCount": None,
@@ -1627,7 +1629,24 @@ EMPTY = {
     "temporalMin": None,
     "temporalMax": None,
 }
+VERSION_MISMATCH = {**NOT_QUERIED, "blockedReason": "MODEL_READY_CONTRACT_VERSION_MISMATCH"}
 MISSING = object()
+REGISTRY_UNAVAILABLE = "PRODUCTION_MODEL_REGISTRY_UNAVAILABLE"
+#: Every diagnosis the API gives before any registry client exists.
+REGISTRY_INIT_ERRORS = (
+    "MLFLOW_TRACKING_URI is required for production model execution",
+    "MLflow registry identity configuration is invalid",
+    "cannot initialize the configured MLflow registry",
+)
+LEARNINGHUB_REFUSED = (
+    "LEARNINGHUB_PRODUCTION_BINDING_REQUIRED: Learning Hub production rejects local file or "
+    "SQLite MLflow tracking"
+)
+
+
+def receipt_refusal_error(refusal: str) -> str:
+    """``production_runtime.require_production_receipt_release``'s own message."""
+    return f"forecastops: model-ready inventory receipt refuses production release ({refusal})"
 
 
 def set_evidence(
@@ -1700,6 +1719,7 @@ def bound_readiness(profile: str) -> dict[str, Any]:
     readiness["details"]["releaseProfile"] = missing_model_readiness(profile)["details"][
         "releaseProfile"
     ]
+    readiness["details"]["models"]["learninghubRegistryBound"] = True
     return readiness
 
 
@@ -2174,7 +2194,7 @@ def test_model_projection_does_not_coerce_source_or_governance(
     evidence = capability["governedDisabledEvidence"]
     relation, _, version = evidence["sourceContract"].partition("@")
     other_service = DISABLED_SERVICES[(DISABLED_SERVICES.index(service) + 1) % len(DISABLED_SERVICES)]
-    other_relation = gate._GOVERNED_DISABLED_RELATIONS[other_service]
+    other_relation = gate._GOVERNED_DISABLED_SOURCES[other_service][0]
     sources = {
         "no-relation": f"@{version}", "no-version": f"{relation}@",
         "blank-relation": f"  @{version}", "blank-version": f"{relation}@  ",
@@ -2234,9 +2254,10 @@ def test_forecastops_requires_a_string_refusal_or_a_null_success_reason(
 def test_not_queried_preserves_view_version_with_extra_at_signs(
     service: str, version: str
 ) -> None:
-    relation = gate._GOVERNED_DISABLED_RELATIONS[service]
+    relation = gate._GOVERNED_DISABLED_SOURCES[service][0]
     for profile in ("dev-admin", "core-ops"):
         readiness = receipt_readiness(profile)
+        set_evidence(readiness, service, receipt=VERSION_MISMATCH)
         evidence = readiness["details"]["models"]["capabilities"][service][
             "governedDisabledEvidence"
         ]
@@ -2249,6 +2270,7 @@ def test_not_queried_preserves_view_version_with_extra_at_signs(
         ("core-ops", True),
     ):
         readiness = receipt_readiness(profile, bound=bound)
+        set_evidence(readiness, service, receipt=VERSION_MISMATCH)
         evidence = readiness["details"]["models"]["capabilities"][service][
             "governedDisabledEvidence"
         ]
@@ -2317,7 +2339,7 @@ def test_swapped_service_source_contract_always_blocks(
         (
             "MODEL_READY_MEASUREMENT_PARTIAL",
             "forecastops: model-ready inventory receipt refuses production release (MODEL_READY_MEASUREMENT_PARTIAL)",
-            "LEARNINGHUB_PRODUCTION_BINDING_REQUIRED: Learning Hub production rejects local file or SQLite MLflow tracking",
+            LEARNINGHUB_REFUSED,
             False,
             PARTIAL,
         ),
@@ -2359,21 +2381,21 @@ def test_swapped_service_source_contract_always_blocks(
         (
             "PRODUCTION_MODEL_NOT_APPROVED",
             "forecastops: production alias is not approved",
-            None,
+            LEARNINGHUB_REFUSED,
             False,
             MISSING,
         ),
         (
             "PRODUCTION_MODEL_LINEAGE_INCOMPLETE",
             "forecastops: lineage incomplete",
-            None,
+            LEARNINGHUB_REFUSED,
             False,
             MISSING,
         ),
         (
             "PRODUCTION_MODEL_ARTIFACT_UNAVAILABLE",
             "forecastops: artifact unavailable",
-            None,
+            LEARNINGHUB_REFUSED,
             False,
             MISSING,
         ),
@@ -2534,6 +2556,237 @@ def test_forecastops_rejects_contradictory_or_arbitrary_refusals(
     assert failed["runtime:model_capability:forecastops"] == "mlflow"
 
 
+# Every projection the API can truthfully publish while its models are absent,
+# and the same projections with several fields falsified together (review v29).
+MEASURED = [(PARTIAL, 3, 5), (COMPLETE, 3, 5), (EMPTY, 0, 0)]
+RESTRICTED = ["dev-admin", "core-ops"]
+
+
+def refused_by_receipt(
+    profile: str, refusal: str, *, bound: bool, receipt: Any = NOT_QUERIED,
+    observed: Any = None, eligible: Any = None,
+) -> dict[str, Any]:
+    return set_forecastops_refusal(
+        receipt_readiness(profile, receipt=receipt, observed=observed, eligible=eligible),
+        reason_code=refusal,
+        error=receipt_refusal_error(refusal),
+        extra_models_error=None if bound else LEARNINGHUB_REFUSED,
+        registry_bound=bound,
+    )
+
+
+@pytest.mark.parametrize("profile", RESTRICTED)
+@pytest.mark.parametrize("service", DISABLED_SERVICES)
+@pytest.mark.parametrize("receipt,observed,eligible", MEASURED)
+@pytest.mark.parametrize("version", ["wrong-version-v9", "legacy@import", "{expected}@import", "{expected} "])
+def test_a_measurement_of_another_view_version_blocks(
+    profile: str, service: str, receipt: Any, observed: Any, eligible: Any, version: str,
+) -> None:
+    readiness = receipt_readiness(profile, receipt=receipt, observed=observed, eligible=eligible)
+    assert gate_blockers(readiness, profile) == {}
+    evidence = readiness["details"]["models"]["capabilities"][service]["governedDisabledEvidence"]
+    relation, expected = gate._GOVERNED_DISABLED_SOURCES[service]
+    evidence["sourceContract"] = f"{relation}@{version.format(expected=expected)}"
+    assert gate_blockers(readiness, profile) == {f"runtime:model_capability:{service}": "mlflow"}
+
+
+@pytest.mark.parametrize("profile", RESTRICTED)
+@pytest.mark.parametrize("service", DISABLED_SERVICES)
+@pytest.mark.parametrize("registered,receipt,accepted", [
+    ("expected", NOT_QUERIED, True),
+    ("legacy@import", VERSION_MISMATCH, True),
+    # The inventory names a version mismatch exactly when there is one.
+    ("expected", VERSION_MISMATCH, False),
+    ("legacy@import", NOT_QUERIED, False),
+])
+def test_an_unqueried_version_agrees_with_its_blocked_reason(
+    profile: str, service: str, registered: str, receipt: Any, accepted: bool,
+) -> None:
+    readiness = set_evidence(receipt_readiness(profile), service, receipt=receipt)
+    evidence = readiness["details"]["models"]["capabilities"][service]["governedDisabledEvidence"]
+    relation, expected = gate._GOVERNED_DISABLED_SOURCES[service]
+    evidence["sourceContract"] = f"{relation}@{expected if registered == 'expected' else registered}"
+    assert gate_blockers(readiness, profile) == (
+        {} if accepted else {f"runtime:model_capability:{service}": "mlflow"}
+    )
+
+
+@pytest.mark.parametrize("profile", RESTRICTED)
+@pytest.mark.parametrize("receipt,observed,eligible", [
+    (NOT_QUERIED, None, None), *MEASURED, (MISSING, 0, 0),
+])
+@pytest.mark.parametrize("flag", [MISSING, None, 0, 1, 0.0, "", "false", "true", [], {}])
+@pytest.mark.parametrize("refusal", ["registry", "receipt"])
+def test_an_unknown_registry_binding_is_not_an_unbound_one(
+    profile: str, receipt: Any, observed: Any, eligible: Any, flag: Any, refusal: str,
+) -> None:
+    readiness = receipt_readiness(profile, receipt=receipt, observed=observed, eligible=eligible)
+    if refusal == "receipt" and receipt is not MISSING:
+        readiness = refused_by_receipt(
+            profile, receipt["releaseRefusal"], bound=True,
+            receipt=receipt, observed=observed, eligible=eligible,
+        )
+    models = readiness["details"]["models"]
+    assert gate_blockers(readiness, profile) == {}
+    del models["learninghubRegistryBound"]
+    if flag is not MISSING:
+        models["learninghubRegistryBound"] = flag
+    # Version 1 projections from before the API published the flag omit it.
+    historical = receipt is MISSING and flag is MISSING
+    assert gate_blockers(readiness, profile) == (
+        {} if historical else {"runtime:model_registry_binding": "mlflow"}
+    )
+
+
+@pytest.mark.parametrize("profile", ["full", *RESTRICTED])
+@pytest.mark.parametrize("flag", [False, None, "true", 1])
+def test_verified_bindings_need_a_bound_registry(profile: str, flag: Any) -> None:
+    readiness = bound_readiness(profile)
+    assert gate_blockers(readiness, profile) == {}
+    readiness["details"]["models"]["learninghubRegistryBound"] = flag
+    assert gate_blockers(readiness, profile) == {"runtime:model_registry_binding": "mlflow"}
+
+
+@pytest.mark.parametrize("profile", RESTRICTED)
+@pytest.mark.parametrize("bound,registry,accepted", [
+    (False, registry_refused(), True),
+    (False, base.response(200, {"items": [], "count": 0}), False),
+    (True, registry_refused(), True),
+    (True, base.response(200, {"items": [], "count": 0}), True),
+    (True, base.response(200, base.models_payload()), False),
+])
+def test_the_stated_binding_decides_what_the_registry_may_answer(
+    profile: str, bound: bool, registry: Any, accepted: bool,
+) -> None:
+    readiness = refused_by_receipt(profile, NOT_QUERIED["releaseRefusal"], bound=bound)
+    api = api_routes(**{
+        "anon GET /readiness": base.response(200, readiness),
+        "GET /api/v1/learninghub/models": registry,
+    })
+    report = (
+        run_dev_admin(api=api)[1] if profile == "dev-admin"
+        else base.run_gate(api, cfg=core_ops_config())[1]
+    )
+    assert blockers(report) == ({} if accepted else {"models:registry_refused": "mlflow"})
+
+
+@pytest.mark.parametrize("profile", RESTRICTED)
+@pytest.mark.parametrize("receipt,observed,eligible", [(NOT_QUERIED, None, None), (MISSING, 0, 0)])
+@pytest.mark.parametrize("error", REGISTRY_INIT_ERRORS)
+def test_a_registry_that_never_started_reports_one_error_and_no_binding(
+    profile: str, receipt: Any, observed: Any, eligible: Any, error: str,
+) -> None:
+    def blocked(**changes: Any) -> dict[str, str]:
+        values = {"reason_code": REGISTRY_UNAVAILABLE, "error": error, "registry_bound": False}
+        return gate_blockers(set_forecastops_refusal(
+            receipt_readiness(profile, receipt=receipt, observed=observed, eligible=eligible),
+            **{**values, **changes},
+        ), profile)
+
+    failed = {"runtime:model_capability:forecastops": "mlflow"}
+    assert blocked() == {}
+    assert blocked(registry_bound=True) == failed
+    # Learning Hub is only tried after a registry client exists.
+    assert blocked(extra_models_error=LEARNINGHUB_REFUSED) == failed
+    assert blocked(reason_code="PRODUCTION_MODEL_NOT_APPROVED") == failed
+    assert blocked(reason_code="MODEL_READY_MEASUREMENT_NOT_QUERIED") == failed
+
+
+@pytest.mark.parametrize("profile", RESTRICTED)
+@pytest.mark.parametrize("bound", [True, False])
+@pytest.mark.parametrize("receipt,observed,eligible", [(NOT_QUERIED, None, None), *MEASURED])
+@pytest.mark.parametrize("error", [
+    receipt_refusal_error("MODEL_READY_SOURCE_SIMULATED"),
+    receipt_refusal_error("MODEL_READY_OBSERVATION_UNBOUND"),
+    "avm" + receipt_refusal_error("{refusal}").removeprefix("forecastops"),
+    receipt_refusal_error("{refusal}") + " ",
+    "MODEL_READY_SOURCE_UNKNOWN",
+    "forecast_revenue_interval: configured MLflow registry has no production alias",
+    *REGISTRY_INIT_ERRORS,
+])
+def test_a_receipt_refusal_cannot_carry_another_diagnosis(
+    profile: str, bound: bool, receipt: Any, observed: Any, eligible: Any, error: str,
+) -> None:
+    refusal = receipt["releaseRefusal"]
+    readiness = refused_by_receipt(
+        profile, refusal, bound=bound, receipt=receipt, observed=observed, eligible=eligible
+    )
+    assert gate_blockers(readiness, profile) == {}
+    set_forecastops_refusal(
+        readiness, reason_code=refusal, error=error.replace("{refusal}", refusal),
+        extra_models_error=None if bound else LEARNINGHUB_REFUSED,
+    )
+    assert gate_blockers(readiness, profile) == {"runtime:model_capability:forecastops": "mlflow"}
+
+
+@pytest.mark.parametrize("profile", RESTRICTED)
+@pytest.mark.parametrize("receipt,observed,eligible", [(NOT_QUERIED, None, None), (COMPLETE, 3, 5)])
+@pytest.mark.parametrize("bound,extra", [
+    (True, LEARNINGHUB_REFUSED),
+    (False, None),
+    (False, "LEARNINGHUB_PRODUCTION_BINDING_REQUIRED: "),
+    (False, "unexplained"),
+    (False, f"{LEARNINGHUB_REFUSED}; forecastops: {REGISTRY_UNAVAILABLE}: again"),
+    (False, f"{LEARNINGHUB_REFUSED}; avm: AVM_PRODUCTION_EXECUTION_UNAVAILABLE: stale"),
+])
+def test_the_learning_hub_error_agrees_with_the_stated_binding(
+    profile: str, receipt: Any, observed: Any, eligible: Any, bound: bool, extra: str | None,
+) -> None:
+    refusal = receipt["releaseRefusal"]
+    readiness = set_forecastops_refusal(
+        receipt_readiness(profile, receipt=receipt, observed=observed, eligible=eligible),
+        reason_code=refusal, error=receipt_refusal_error(refusal),
+        extra_models_error=extra, registry_bound=bound,
+    )
+    assert gate_blockers(readiness, profile) == {"runtime:model_capability:forecastops": "mlflow"}
+
+
+@pytest.mark.parametrize("profile", RESTRICTED)
+def test_a_version_1_runtime_never_reports_a_receipt_refusal(profile: str) -> None:
+    for reason in ("PRODUCTION_MODEL_NOT_APPROVED", "MLFLOW_TRACKING_URI_REQUIRED"):
+        readiness = set_forecastops_refusal(
+            receipt_readiness(profile, receipt=MISSING, observed=0, eligible=0),
+            reason_code=reason, error=receipt_refusal_error("MODEL_READY_SOURCE_UNKNOWN"),
+            registry_bound=True,
+        )
+        assert gate_blockers(readiness, profile) == {
+            "runtime:model_capability:forecastops": "mlflow"
+        }
+
+
+@pytest.mark.parametrize("profile", RESTRICTED)
+def test_a_resolved_model_is_unverified_only_while_learning_hub_is_refused(profile: str) -> None:
+    readiness = receipt_readiness(profile, receipt=MISSING, observed=0, eligible=0)
+    models = readiness["details"]["models"]
+    models["capabilities"]["forecastops"].update(available=True, reasonCode=None, error=None)
+    models["error"] = LEARNINGHUB_REFUSED
+    assert gate_blockers(readiness, profile) == {}
+    failed = {"runtime:model_capability:forecastops": "mlflow"}
+    models["learninghubRegistryBound"] = True
+    assert gate_blockers(readiness, profile) == failed
+    del models["learninghubRegistryBound"]
+    assert gate_blockers(readiness, profile) == failed
+
+
+@pytest.mark.parametrize("profile", RESTRICTED)
+@pytest.mark.parametrize("bound", [True, False])
+@pytest.mark.parametrize("states", list(itertools.permutations(("NOT_QUERIED", "PARTIAL", "COMPLETE"))))
+def test_mixed_measurements_pass_and_each_service_keeps_its_own_version(
+    profile: str, bound: bool, states: tuple[str, ...],
+) -> None:
+    by_status = {"NOT_QUERIED": NOT_QUERIED, "PARTIAL": PARTIAL, "COMPLETE": COMPLETE}
+    readiness = refused_by_receipt(profile, "MODEL_READY_MEASUREMENT_PARTIAL", bound=bound)
+    for service, status in zip(DISABLED_SERVICES, states, strict=True):
+        counts = {} if status == "NOT_QUERIED" else {"observed": 3, "eligible": 5}
+        set_evidence(readiness, service, receipt=by_status[status], **counts)
+    assert gate_blockers(readiness, profile) == {}
+    for service in DISABLED_SERVICES:
+        tampered = deepcopy(readiness)
+        evidence = tampered["details"]["models"]["capabilities"][service]["governedDisabledEvidence"]
+        evidence["sourceContract"] = f"{gate._GOVERNED_DISABLED_SOURCES[service][0]}@legacy@import"
+        assert gate_blockers(tampered, profile) == {f"runtime:model_capability:{service}": "mlflow"}
+
+
 @pytest.mark.parametrize("profile", ["dev-admin", "core-ops"])
 @pytest.mark.parametrize("receipt,observed,eligible", [
     (MISSING, 0, 0), (NOT_QUERIED, None, None), (COMPLETE, 3, 5),
@@ -2553,9 +2806,9 @@ def test_projection_checks_match_the_production_contract(
             contract.unavailable_reason
         ) == "DATA_CONTRACT_NOT_MATURE"
         assert evidence["sourceContract"] == contract.governed_disabled_binding.source_contract
-        assert gate._GOVERNED_DISABLED_RELATIONS[service] == (
-            contract.governed_disabled_binding.source_contract.partition("@")[0]
-        ) == MODEL_SPECS[service].relation
+        assert gate._GOVERNED_DISABLED_SOURCES[service] == (
+            MODEL_SPECS[service].relation, MODEL_SPECS[service].expected_view_version
+        ) == tuple(contract.governed_disabled_binding.source_contract.split("@", 1))
     # Mutating only reasonCode while leaving models.error stale must fail closed.
     capabilities["forecastops"]["reasonCode"] = "PRODUCTION_MODEL_REGISTRY_UNAVAILABLE"
     if receipt is MISSING:
@@ -2686,6 +2939,57 @@ def test_the_real_runtime_reports_missing_models_the_way_dev_admin_requires(
         "runtime:model_bindings",
         "runtime:model_capability:forecastops",
     }
+
+
+@pytest.mark.parametrize(("case", "uri", "bound"), [
+    ("registry-unconfigured", None, False),
+    ("registry-identity-invalid", "https://mlflow.example.run.app", False),
+    ("registry-client-failed", "https://mlflow.example.test", False),
+    ("no-alias", "https://mlflow.example.test", True),
+    ("no-alias-and-learning-hub-refused", "http://127.0.0.1:5000", False),
+])
+def test_the_gate_accepts_every_registry_failure_the_real_runtime_reports(
+    monkeypatch: pytest.MonkeyPatch, case: str, uri: str | None, bound: bool,
+) -> None:
+    """Bind the pinned diagnoses to the API; no case opens a connection."""
+    import mlflow.tracking
+
+    from apps.api.oday_api import main as api_main
+    from modules.learninghub.runtime import LearningHubRuntimeConfigurationError
+
+    client = Mock(name="mlflow_client")
+    client.get_model_version_by_alias.side_effect = RuntimeError("no alias")
+    factory = Mock(return_value=client)
+    if case == "registry-client-failed":
+        factory.side_effect = RuntimeError("client refused")
+    monkeypatch.setattr(mlflow.tracking, "MlflowClient", factory)
+    monkeypatch.setattr(
+        api_main, "configure_cloud_run_mlflow_auth",
+        Mock(side_effect=LearningHubRuntimeConfigurationError("no identity")), raising=False,
+    )
+    _, body = _real_readiness(
+        monkeypatch,
+        **({"MLFLOW_TRACKING_URI": uri} if uri else {}),
+        ODP_REQUIRE_LIVE_DATA="true",
+        ODP_DEPLOY_ENV="dev",
+        ODP_EXTERNAL_PROVIDER_MODE="disabled",
+        ODP_RELEASE_PROFILE="core-ops",
+    )
+    models = body["details"]["models"]
+    forecastops = models["capabilities"]["forecastops"]
+    assert models["learninghubRegistryBound"] is bound
+    assert forecastops["reasonCode"] == REGISTRY_UNAVAILABLE
+    started = case.startswith("no-alias")
+    assert (forecastops["error"] in gate._REGISTRY_INIT_ERRORS) is not started
+    assert (gate._LEARNINGHUB_BINDING_ERROR in models["error"]) is (started and not bound)
+    for profile in RESTRICTED:
+        readiness = missing_model_readiness(profile)
+        readiness["details"]["models"] = deepcopy(models)
+        assert gate_blockers(readiness, profile) == {}
+        readiness["details"]["models"]["learninghubRegistryBound"] = not bound
+        assert gate_blockers(readiness, profile) == {
+            "runtime:model_capability:forecastops": "mlflow"
+        }
 
 
 @pytest.mark.parametrize("profile,bound", [
@@ -3150,7 +3454,7 @@ def test_version_2_not_queried_legacy_import_version_reaches_the_gate(
     assert spy_client.mock_calls == []
     models = body["details"]["models"]
     for service in DISABLED_SERVICES:
-        expected_source = f"{gate._GOVERNED_DISABLED_RELATIONS[service]}@legacy@import"
+        expected_source = f"{gate._GOVERNED_DISABLED_SOURCES[service][0]}@legacy@import"
         assert (
             models["capabilities"][service]["governedDisabledEvidence"]["sourceContract"]
             == expected_source
