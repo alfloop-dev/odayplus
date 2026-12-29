@@ -5,6 +5,10 @@ No command receipt, candidate, job state or result is manufactured by this seed.
 """
 from __future__ import annotations
 
+import os
+import signal
+import subprocess
+import time
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from typing import Literal
@@ -80,6 +84,104 @@ def prepare_database(database_url):
             _insert_policy(conn, row, TENANT, APPROVER, now)
 
 
+def _terminate_process_group(process):
+    if process.poll() is not None:
+        return
+    os.killpg(process.pid, signal.SIGTERM)
+    try:
+        process.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait(timeout=5)
+
+
+def _wait_for_browser_or_worker_failure(
+    browser,
+    worker_thread,
+    worker_failed,
+    *,
+    timeout,
+    servers=(),
+    on_unexpected_exit=None,
+    terminate_process_group=_terminate_process_group,
+    poll_interval=0.1,
+):
+    """Wait for the browser while failing fast if the owned worker or servers exit."""
+    deadline = None if timeout is None else time.monotonic() + timeout
+    while True:
+        if browser.poll() is not None:
+            return "browser_exited"
+        if worker_failed.is_set():
+            terminate_process_group(browser)
+            return "worker_failed"
+        if not worker_thread.is_alive():
+            if worker_failed.is_set():
+                terminate_process_group(browser)
+                return "worker_failed"
+            if on_unexpected_exit is not None:
+                on_unexpected_exit(
+                    "worker_exited_unexpectedly",
+                    "worker_thread",
+                    "Owned browser worker thread exited without recording a failure",
+                )
+            terminate_process_group(browser)
+            return "worker_exited_unexpectedly"
+        for name, process in servers:
+            if process.poll() is not None:
+                if on_unexpected_exit is not None:
+                    on_unexpected_exit(
+                        "server_exited_unexpectedly",
+                        f"server:{name}",
+                        f"Owned browser server {name} exited with code {process.returncode}",
+                    )
+                terminate_process_group(browser)
+                return "server_exited_unexpectedly"
+        if deadline is not None and time.monotonic() >= deadline:
+            terminate_process_group(browser)
+            raise subprocess.TimeoutExpired(browser.args, timeout)
+        wait_slice = poll_interval if deadline is None else max(0.0, min(poll_interval, deadline - time.monotonic()))
+        worker_failed.wait(wait_slice)
+
+
+NATIVE_VERIFICATION_ADMISSION_KEYS = (
+    "new_url_manual_admissions", "pure_manual_admissions", "new_url_parser_admissions", "new_url_matches")
+_NATIVE_VERIFICATION_ROW_KEYS = ("intake_id", "job_id", "parser_run_id", "match_case_id", "outcome")
+
+
+def write_native_verification_result(evidence, *, profile, destination, environ=os.environ):
+    """Hand the reconciled SQL result back to the product run that asked for it.
+
+    Only called after persisted reconciliation. The pytest exit is not known
+    here, so the runner adds it; this record alone never claims native success.
+    Row identifiers are copied by allow-list: no account, tenant, key or input.
+    """
+    import json
+    from pathlib import Path
+
+    record = {
+        "run_id": environ["ODP_E2E_RUN_ID"],
+        "source": {"commit_sha": environ["ODP_E2E_TESTED_SOURCE_SHA"], "tree_sha": environ["ODP_E2E_TESTED_TREE_SHA"]},
+        "profile": profile,
+        "web_mode": evidence["web_mode"],
+        "browser_returncode": evidence["browser_returncode"],
+        "worker_errors": list(evidence["worker_errors"]),
+        "confirmed_intake_id": evidence["confirmed_intake_id"],
+        "resolved_listing_id": evidence["resolved_listing_id"],
+        **{name: [{key: str(row[key]) for key in _NATIVE_VERIFICATION_ROW_KEYS if row.get(key) is not None}
+                  for row in evidence[name]] for name in NATIVE_VERIFICATION_ADMISSION_KEYS},
+    }
+    missing = [key for key, value in record.items() if key != "worker_errors" and value in (None, "", [])]
+    missing += [name for name in NATIVE_VERIFICATION_ADMISSION_KEYS if not all(record[name])]
+    assert not missing, f"Native verification is incomplete: {missing}"
+    assert all(record["source"].values()), "Native verification has no tested source"
+    assert record["worker_errors"] == [], "Native worker errors cannot be handed over as verified"
+    destination = Path(destination)
+    temporary = destination.with_name(destination.name + ".tmp")
+    temporary.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    temporary.chmod(0o600)
+    temporary.replace(destination)
+
+
 def run_native_identity_browser(database, ids, parsed, match_case, private_dir, monkeypatch, *, worm_sink_uri,
         manager_region_id=None, independent_reviewer=None, append_receipt_probe=True, url_manual_capture=None,
         url_manual_parser_registry=None, url_manual_parser_release=None,
@@ -96,7 +198,6 @@ def run_native_identity_browser(database, ids, parsed, match_case, private_dir, 
     import os
     import re
     import secrets
-    import signal
     import socket
     import subprocess
     import threading
@@ -312,7 +413,9 @@ def run_native_identity_browser(database, ids, parsed, match_case, private_dir, 
         "ODP_API_SERVICE_AUDIENCE": api_url,
         "ODP_DATA_BINDING_MODE": "live", "NEXT_PUBLIC_ODP_DATA_BINDING_MODE": "live",
         "ODP_REQUIRE_LIVE_DATA": "true", "ODP_E2E_MODE": "false", "NEXT_PUBLIC_ODP_E2E_MODE": "false"}
-    processes, streams, worker_errors = [], [], []
+    processes, streams, worker_errors, worker_failures = [], [], [], []
+    worker_lock = threading.Lock()
+    worker_failed = threading.Event()
     stop = threading.Event()
     worker_bundle = None
     worker_thread = None
@@ -327,6 +430,147 @@ def run_native_identity_browser(database, ids, parsed, match_case, private_dir, 
     fetch_io = None
     assignment_controls = []
     assignment_control_phases = ("target-revoked", "target-restored", "actor-revoked", "actor-restored")
+    secrets_to_redact = (password, signing, session_secret, metadata_secret, metadata_token, database.url())
+
+    def _redact(text):
+        redacted = str(text)
+        for value in secrets_to_redact:
+            if value:
+                redacted = redacted.replace(value, "[REDACTED]")
+        return redacted
+
+    def record_worker_failure(*, kind, stage, error_class, detail, job_id=None, job_type=None,
+            job_status=None, delivery_state=None, workflow_status=None, error_code=None, intake_id=None):
+        entry = {
+            "kind": str(kind),
+            "stage": str(stage),
+            "occurred_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+            "error_class": str(error_class)[:96],
+            "detail": _redact(detail)[:500],
+        }
+        for key, value in (
+            ("job_id", job_id),
+            ("job_type", job_type),
+            ("job_status", job_status),
+            ("delivery_state", delivery_state),
+            ("workflow_status", workflow_status),
+            ("error_code", _redact(error_code)[:128] if error_code is not None else None),
+            ("intake_id", intake_id),
+        ):
+            if value is not None:
+                entry[key] = str(value)
+        summary = f"{entry['error_class']}: {entry['detail']} (kind={entry['kind']}, stage={entry['stage']})"
+        if job_id is not None:
+            summary += f" [job_id={job_id}, job_type={job_type}, status={workflow_status or job_status}]"
+        with worker_lock:
+            worker_failures.append(entry)
+            worker_errors.append(summary)
+        worker_failed.set()
+
+    def _audit_backlog_snapshot():
+        if worker_bundle is None:
+            return {"status": "not_initialized"}
+        from shared.audit.backlog import (
+            AuditBacklogBlocked,
+            AuditBacklogUnavailable,
+            CanonicalAuditBacklog,
+        )
+
+        try:
+            health = CanonicalAuditBacklog(worker_bundle.engine).inspect(ids["tenant"])
+            return {
+                "status": "blocked" if health.blocked else "observed",
+                "pending": health.pending,
+                "oldest_seconds": round(health.oldest_seconds, 3),
+                "blocked": health.blocked,
+            }
+        except (AuditBacklogBlocked, AuditBacklogUnavailable) as exc:
+            return {"status": "blocked" if isinstance(exc, AuditBacklogBlocked) else "unavailable",
+                    "error_class": type(exc).__name__}
+        except Exception as exc:
+            return {"status": "error", "error_class": type(exc).__name__}
+
+    def write_worker_failure_report():
+        with worker_lock:
+            if not worker_failures:
+                return
+            payload = {
+                "first_failure": worker_failures[0],
+                "failures": list(worker_failures),
+                "audit_backlog": _audit_backlog_snapshot(),
+            }
+        serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+        targets = [private_dir / "worker-failure.json"]
+        if extra := os.environ.get("ODP_NATIVE_WORKER_FAILURE_FILE"):
+            targets.append(Path(extra))
+        for target in targets:
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(serialized, encoding="utf-8")
+                target.chmod(0o600)
+            except OSError:
+                pass
+
+    class _ObservedJobFailure(Exception):
+        def __init__(self, record):
+            super().__init__(record["detail"])
+            self.record = record
+
+    def _inspect_terminal_job_failure(connection, *, stage, job_id=None, intake_id=None):
+        if job_id is not None:
+            row = connection.execute(
+                "SELECT d.job_id, d.job_type, d.status, d.delivery_state, d.error_message, "
+                "w.status, w.last_error, w.aggregate_id "
+                "FROM odp_runtime.durable_jobs d "
+                "LEFT JOIN workflow.jobs w ON w.job_id::text = d.job_id AND w.tenant_id = %s "
+                "WHERE d.job_id = %s AND ("
+                "d.status IN ('failed', 'cancelled') OR d.delivery_state = 'dead_letter' "
+                "OR w.status IN ('FAILED', 'DEAD_LETTER', 'CANCELLED')) LIMIT 1",
+                (ids["tenant"], str(job_id)),
+            ).fetchone()
+        else:
+            row = connection.execute(
+                "SELECT d.job_id, d.job_type, d.status, d.delivery_state, d.error_message, "
+                "w.status, w.last_error, w.aggregate_id "
+                "FROM odp_runtime.durable_jobs d "
+                "LEFT JOIN workflow.jobs w ON w.job_id::text = d.job_id "
+                "WHERE (w.tenant_id = %s OR d.payload_json->>'tenant_id' = %s) AND ("
+                "d.status IN ('failed', 'cancelled') OR d.delivery_state = 'dead_letter' "
+                "OR w.status IN ('FAILED', 'DEAD_LETTER', 'CANCELLED')) "
+                "ORDER BY d.created_at ASC, d.job_id ASC LIMIT 1",
+                (ids["tenant"], ids["tenant"]),
+            ).fetchone()
+        if not row:
+            return None
+        row_job_id, row_job_type, d_status, delivery_state, d_error, w_status, w_last_error, aggregate_id = row
+        error_code = None
+        error_class = "TerminalJobFailure"
+        if isinstance(w_last_error, str):
+            try:
+                w_last_error = json.loads(w_last_error)
+            except ValueError:
+                w_last_error = None
+        if isinstance(w_last_error, dict):
+            raw_code = w_last_error.get("code")
+            raw_class = w_last_error.get("error_class")
+            if raw_code is not None:
+                error_code = str(raw_code)
+            if isinstance(raw_class, str) and raw_class:
+                error_class = raw_class
+        detail = d_error or error_code or f"job settled to {w_status or d_status}"
+        return {
+            "kind": "job_failed",
+            "stage": stage,
+            "error_class": error_class,
+            "detail": detail,
+            "job_id": str(row_job_id),
+            "job_type": str(row_job_type) if row_job_type is not None else None,
+            "job_status": str(d_status) if d_status is not None else None,
+            "delivery_state": str(delivery_state) if delivery_state is not None else None,
+            "workflow_status": str(w_status) if w_status is not None else None,
+            "error_code": error_code,
+            "intake_id": str(intake_id) if intake_id is not None else (str(aggregate_id) if aggregate_id is not None else None),
+        }
 
     if url_manual_capture is not None:
         from modules.listing.application.native_intake_parser import NativeIntakeParserOwner
@@ -379,7 +623,7 @@ def run_native_identity_browser(database, ids, parsed, match_case, private_dir, 
         admissions = [worker_bundle.canonical_intake_start, worker_bundle.canonical_intake_identity,
             worker_bundle.canonical_intake_source_policy, worker_bundle.canonical_intake_assisted_entry]
 
-        def admit_browser_event(connection, locator, receipts, phases, *, retrieval=False, column="original_url"):
+        def admit_browser_event(connection, locator, receipts, phases, *, retrieval=False, column="original_url", stage="admit_browser_event"):
             if len(receipts) == phases:
                 return
             if not receipts:
@@ -400,6 +644,10 @@ def run_native_identity_browser(database, ids, parsed, match_case, private_dir, 
                     "ON w.job_id::text=d.job_id WHERE w.tenant_id=%s AND w.job_id=%s",
                     (ids["tenant"], previous["job_id"])).fetchone()
                 if not job or job[0] != JobStatus.SUCCEEDED.value or job[1] is None:
+                    failure = _inspect_terminal_job_failure(connection, stage=stage,
+                        job_id=previous["job_id"], intake_id=intake_id)
+                    if failure is not None:
+                        raise _ObservedJobFailure(failure)
                     return
                 result = job[1]
                 assert result["intake_id"] == intake_id
@@ -429,6 +677,10 @@ def run_native_identity_browser(database, ids, parsed, match_case, private_dir, 
             job = connection.execute("SELECT status FROM odp_runtime.durable_jobs WHERE job_id=%s",
                 (str(url_admissions[-1]["job_id"]),)).fetchone()
             if not job or job[0] != JobStatus.SUCCEEDED.value:
+                failure = _inspect_terminal_job_failure(connection, stage="match_browser_manual:assisted_entry",
+                    job_id=url_admissions[-1]["job_id"], intake_id=url_admissions[-1].get("intake_id"))
+                if failure is not None:
+                    raise _ObservedJobFailure(failure)
                 return
             rows = connection.execute("SELECT i.intake_id,s.source_snapshot_id,i.version,i.processing_state "
                 "FROM intake.intakes i JOIN intake.source_snapshots s "
@@ -447,6 +699,10 @@ def run_native_identity_browser(database, ids, parsed, match_case, private_dir, 
             parser_job = connection.execute("SELECT status FROM odp_runtime.durable_jobs WHERE job_id=%s",
                 (str(url_parser_admissions[0]["job_id"]),)).fetchone()
             if not parser_job or parser_job[0] != JobStatus.SUCCEEDED.value:
+                failure = _inspect_terminal_job_failure(connection, stage="match_browser_manual:parser",
+                    job_id=url_parser_admissions[0]["job_id"], intake_id=intake_id)
+                if failure is not None:
+                    raise _ObservedJobFailure(failure)
                 return
             assert state == "MATCHING"
             proposal = worker_bundle.canonical_match_cases().match_parser_result(
@@ -483,28 +739,60 @@ def run_native_identity_browser(database, ids, parsed, match_case, private_dir, 
             temporary.write_text(json.dumps(phase))
             temporary.replace(ack)
 
-        with database.connect() as connection:
-            connection.autocommit = True
-            while not stop.is_set():
-                try:
-                    assignment_revocation_control(connection)
-                    if credentials["url_manual"] is not None:
-                        admit_browser_event(connection, credentials["url_manual"]["original_url"], url_admissions, 4)
-                        match_browser_manual(connection)
-                    if credentials["pure_manual"] is not None:
-                        admit_browser_event(connection, credentials["pure_manual"]["source_id"], pure_manual_admissions, 4,
-                            column="source_id")
-                    for policy, receipts in policy_admissions.items():
-                        admit_browser_event(connection, policy_sources[policy]["original_url"], receipts, 3)
-                    for policy, receipts in fetch_policy_admissions.items():
-                        retrieval = policy == "APPROVED_RETRIEVAL"
-                        admit_browser_event(connection, policy_sources[policy]["original_url"] + "/FetchPolicy", receipts,
-                            4 if retrieval else 3, retrieval=retrieval)
-                    if not worker.run_once():
-                        stop.wait(0.1)
-                except Exception as error:
-                    worker_errors.append(type(error).__name__ + ": " + str(error))
-                    return
+        current_stage = "worker_connect"
+        try:
+            with database.connect() as connection:
+                connection.autocommit = True
+                while not stop.is_set():
+                    try:
+                        current_stage = "assignment_revocation_control"
+                        assignment_revocation_control(connection)
+                        if credentials["url_manual"] is not None:
+                            current_stage = "admit_url_manual"
+                            admit_browser_event(connection, credentials["url_manual"]["original_url"], url_admissions, 4,
+                                stage=current_stage)
+                            current_stage = "match_browser_manual"
+                            match_browser_manual(connection)
+                        if credentials["pure_manual"] is not None:
+                            current_stage = "admit_pure_manual"
+                            admit_browser_event(connection, credentials["pure_manual"]["source_id"], pure_manual_admissions, 4,
+                                column="source_id", stage=current_stage)
+                        for policy, receipts in policy_admissions.items():
+                            current_stage = f"admit_policy:{policy}"
+                            admit_browser_event(connection, policy_sources[policy]["original_url"], receipts, 3,
+                                stage=current_stage)
+                        for policy, receipts in fetch_policy_admissions.items():
+                            retrieval = policy == "APPROVED_RETRIEVAL"
+                            current_stage = f"admit_fetch_policy:{policy}"
+                            admit_browser_event(connection, policy_sources[policy]["original_url"] + "/FetchPolicy", receipts,
+                                4 if retrieval else 3, retrieval=retrieval, stage=current_stage)
+                        current_stage = "worker_run_once"
+                        executed = worker.run_once()
+                        current_stage = "check_terminal_jobs"
+                        if executed:
+                            failure = _inspect_terminal_job_failure(connection, stage=current_stage)
+                            if failure is not None:
+                                raise _ObservedJobFailure(failure)
+                        else:
+                            stop.wait(0.1)
+                    except _ObservedJobFailure as observed:
+                        record_worker_failure(**observed.record)
+                        return
+                    except Exception as error:
+                        record_worker_failure(
+                            kind="worker_exception",
+                            stage=current_stage,
+                            error_class=type(error).__name__,
+                            detail=str(error),
+                        )
+                        return
+        except Exception as error:
+            record_worker_failure(
+                kind="worker_exception",
+                stage=current_stage,
+                error_class=type(error).__name__,
+                detail=str(error),
+            )
 
     try:
         worker_bundle = build_persistence(mode="postgresql")
@@ -566,11 +854,24 @@ def run_native_identity_browser(database, ids, parsed, match_case, private_dir, 
         browser = launch(browser_command, browser_env, "browser")
         # Native5 keeps its original per-profile deadline. The full packet is
         # governed by the original product job's 45-minute boundary instead.
-        browser.wait(timeout=None if product_browser_phase else 240)
-        browser_log = (private_dir / "browser.log").read_text()
-        for value in (password, signing, session_secret, metadata_secret, metadata_token, database.url()):
-            browser_log = browser_log.replace(value, "[REDACTED]")
-        assert not worker_errors, worker_errors
+        _wait_for_browser_or_worker_failure(
+            browser,
+            worker_thread,
+            worker_failed,
+            timeout=None if product_browser_phase else 240,
+            servers=(("api", api), ("web", web)),
+            on_unexpected_exit=lambda kind, stage, detail: record_worker_failure(
+                kind=kind,
+                stage=stage,
+                error_class=kind,
+                detail=detail,
+            ),
+        )
+        if worker_failures:
+            write_worker_failure_report()
+        browser_log_path = private_dir / "browser.log"
+        browser_log = _redact(browser_log_path.read_text()) if browser_log_path.exists() else ""
+        assert not worker_failures, json.dumps(worker_failures[0], sort_keys=True)
         assert browser.returncode == 0, browser_log[-12000:]
         assert metadata_counts["accepted"] > 0 and metadata_counts["rejected"] == 2
         reload = json.loads((private_dir / "native-receipt-reload.json").read_text())
@@ -998,7 +1299,13 @@ def run_native_identity_browser(database, ids, parsed, match_case, private_dir, 
                     (ids["tenant"], parsed["intake_id"])).fetchone()[0] == 1
                 assert connection.execute("SELECT count(*) FROM audit.audit_events WHERE tenant_id=%s "
                     "AND action='match.manual_context_added.v1'", (ids["tenant"],)).fetchone()[0] == 1
-        return {"scope": SCOPE, "web_mode": "production", "api_auth": "actual-local-JWT-SQL-identity",
+        # The worker kept running during reconciliation. Stop it here so that a
+        # late exit or failed job is part of this result, not lost in cleanup.
+        stop.set()
+        worker_thread.join(timeout=10)
+        assert not worker_thread.is_alive(), "Owned browser worker did not stop"
+        assert not worker_failures, json.dumps(worker_failures[0], sort_keys=True)
+        evidence = {"scope": SCOPE, "web_mode": "production", "api_auth": "actual-local-JWT-SQL-identity",
             "service_identity_transport": "isolated-loopback-metadata-emulator", "cloud_run_iam_verified": False,
             "metadata_requests": dict(metadata_counts),
             "browser_returncode": browser.returncode, "active_real_sessions": sessions,
@@ -1016,14 +1323,17 @@ def run_native_identity_browser(database, ids, parsed, match_case, private_dir, 
             "fresh_url_submissions": [{"intake_id": entry["receipt"]["intake_id"], "processing_state": "SUBMITTED",
                 "key": entry["key"]} for entry in fresh_commands],
             "private_artifacts": str(private_dir)}
+        if destination := os.environ.get("ODP_NATIVE_VERIFICATION_RESULT_FILE"):
+            write_native_verification_result(evidence, destination=destination,
+                profile="URL_MANUAL" if url_manual_capture is not None else None)
+        return evidence
     except BaseException:
+        if worker_failures:
+            write_worker_failure_report()
         for label in ("api", "web", "browser"):
             log = private_dir / (label + ".log")
             if log.exists():
-                tail = log.read_text()[-6000:]
-                for value in (password, signing, session_secret, metadata_secret, metadata_token, database.url()):
-                    tail = tail.replace(value, "[REDACTED]")
-                print(label + " diagnostics:\n" + tail)
+                print(label + " diagnostics:\n" + _redact(log.read_text()[-6000:]))
         raise
     finally:
         stop.set()
@@ -1032,13 +1342,7 @@ def run_native_identity_browser(database, ids, parsed, match_case, private_dir, 
         if worker_bundle:
             worker_bundle.engine.close()
         for process in reversed(processes):
-            if process.poll() is None:
-                os.killpg(process.pid, signal.SIGTERM)
-                try:
-                    process.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    os.killpg(process.pid, signal.SIGKILL)
-                    process.wait(timeout=5)
+            _terminate_process_group(process)
         for stream in streams:
             stream.close()
         if metadata_server:
