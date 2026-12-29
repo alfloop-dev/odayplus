@@ -1,7 +1,7 @@
 # SiteScore 啟用條件核對與交接
 
 - 任務：`ODP-SITESCORE-ACTIVATION-READINESS-261227`，接手 `ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001` 的 `dev-prerequisites.md` §4.5、§6.1
-- 原作者 Claude（`1c184d13be`、`71eb37c937`），前負責人 Antigravity3（第三輪修正 `5e86f5f577`、第四輪修正 `f2999ef645`），前負責人 Antigravity2（第五／六輪修正），原負責人 Pi（第七輪從 `f80318874e05e4276fb181ed8f997ce95cfcf5d0` 接手，第八至十二輪續修），第十三輪協助租約執行 Antigravity3（從 `0847ec8d945de1d8c992cb03c5de69983ca2b329` 接續 PR #2192，不改原負責人），前負責人 Antigravity4（第十四輪從 `11842f30e6341e894d0acb58116132bf0d917f48` 接續 PR #2192），前負責人 Claude（第十五輪從 `c5b2a10fc8393e9b3c7c9a714bbc6a1812f812be` 接續，見 §15；第十六輪從 `3d8f0e5335b2a0ac20276048d76f7b605f0c1ee8` 接續，見 §16；第十七輪從 `5f502225b38a8cbdeda141cdb94a6fcd2b8c58a4` 接續，見 §17），現任負責人 Claude2（第十八輪從 `0a1dc3e9d1a543bddd3abb76fba7fe1b98bd3bd4` 接續，見 §18；第十九輪從 `67d809b0a3cf10ca09290ce315e53a65b4f58c3b` 接續，見 §19），獨立審查 Codex；核對時間 2026-12-29，本輪程式基準 `1159b5cddabd`（正常 merge `06703c772`，見 §18；第十九輪送審前 `origin/dev` 未變；先前各輪基準保留於歷史紀錄。下文標示基準 `b0c385360760` 的現行行為在新基準未變，依據見 §15–§18）
+- 原作者 Claude（`1c184d13be`、`71eb37c937`），前負責人 Antigravity3（第三輪修正 `5e86f5f577`、第四輪修正 `f2999ef645`），前負責人 Antigravity2（第五／六輪修正），原負責人 Pi（第七輪從 `f80318874e05e4276fb181ed8f997ce95cfcf5d0` 接手，第八至十二輪續修），第十三輪協助租約執行 Antigravity3（從 `0847ec8d945de1d8c992cb03c5de69983ca2b329` 接續 PR #2192，不改原負責人），前負責人 Antigravity4（第十四輪從 `11842f30e6341e894d0acb58116132bf0d917f48` 接續 PR #2192），前負責人 Claude（第十五輪從 `c5b2a10fc8393e9b3c7c9a714bbc6a1812f812be` 接續，見 §15；第十六輪從 `3d8f0e5335b2a0ac20276048d76f7b605f0c1ee8` 接續，見 §16；第十七輪從 `5f502225b38a8cbdeda141cdb94a6fcd2b8c58a4` 接續，見 §17），現任負責人 Claude2（第十八輪從 `0a1dc3e9d1a543bddd3abb76fba7fe1b98bd3bd4` 接續，見 §18；第十九輪從 `67d809b0a3cf10ca09290ce315e53a65b4f58c3b` 接續，見 §19），第二十輪協助租約執行 Antigravity4（從 `6cd0c76a9c5a74363690d1d4642fcb41f63b5be5` 接續 PR #2192，不改原負責人，見 §20），獨立審查 Codex；核對時間 2026-12-29，本輪程式基準 `1159b5cddabd`（正常 merge `06703c772`，見 §18；第十九與第二十輪送審前 `origin/dev` 均未變；先前各輪基準保留於歷史紀錄。下文標示基準 `b0c385360760` 的現行行為在新基準未變，依據見 §15–§20）
 - 性質：離線核對與交接。測試全用合成資料。本卡沒有登入環境、查詢資料庫、簽核、啟用模型或建立決策
 - 第二輪修正 PR #2192 的退回事項：完整模擬核准的測試（第 3 節）、讀回入口與一致性（4.1、4.2）、PG16 標記與 Gate 2 的分界（4.3）、governance 指令與 scope（4.4）
 - 第三輪修正 PR #2192 的退回事項：補齊 §4.4 `writes.decision`（`action` 與 `body.action` 相等）及 `writes.export_evidence_package` 必驗欄位（`body.contents`、`body.reason`、`body.dateFrom`、`body.dateTo`、`body.format`），將 `--output` 改為 `"$ODP_LIVE_BUSINESS_JOURNEY_RECEIPT"`，並以既有 `parse_scope`／`journey_scope` 離線驗證合成 scope
@@ -51,6 +51,7 @@
 | 模型放行核准與首版可執行回退候選／機制 | **缺**。首版 `FULL` 前尚無先前已核准的 `PREVIOUS_PRODUCTION` 別名可執行實際 `ROLLBACK`（見第 3 節、步驟 5） |
 | 兩租戶各一筆正式決策 | **缺**（0／0）；亦缺兩租戶各自合格送審、獨立決定及跨入口讀回人員；須逐項滿足 4.4 共用前置清單（含 `CONFIDENTIAL`、execution-context 的 `operator_console` 與 UUID 身分、原生讀回的 `sitescore` 模組及候選／listing 授權）（外租戶 `e34f2117` 在原卡所列皆為其他流程位置：`governance.foreign_exporter` 見 `dev-prerequisites.md` §4.4 `:179`、`:208`，`operations.foreign_reader` 見 §4.4 `:175`、`:209`；既有的 5 個 `platform_admin` 禁止擔任業務位置且該兩位置不可共用同一帳號，見 §4.4 `:186, :191–195`；皆不代表此流程已備妥步驟 8／8a 人員），見 4.4 |
 | 兩租戶各一筆待核准的 `approval_id`、具名核准的 `approval_ref`、已核准的 governance scope | **缺**，沒有找到紀錄；主租戶 `records.approval_id` 須為可經 `POST /api/v1/operator/governance/decisions` 決定的 `pending` 項目（不得為他模組 canonical 投影），且 `primary` 須具 `intervention:APPROVE`（單一 `executive` 無此權限），見 4.4 |
+| `full` release manifest、同版 `LIVE` 授權與 `LIVE` scope、兩租戶逐筆終態讀回 | **缺**；正式驗收（`full`／`LIVE`）須同版 `full` manifest、`evidence_class: "LIVE"` scope 與兩租戶各自授權終態讀回。Dev 專用的 `acceptance-prerequisite-counts.json` 僅在 `ODP_DEPLOY_ENV == "dev"` 產生（`cloud_run_job_entrypoint.py:352–360`），`SIMULATED` 收據亦僅限 `dev-admin` 診斷，**不可**用於或綁定 `full` 正式驗收，見 4.4 |
 
 ### 2.3 不可沿用
 
@@ -90,8 +91,9 @@
 | **完整模擬（單一 SiteScore 合成訓練證據）**：同一份 205 筆合成 `model_ready.candidate_site_view`（`candidate-site-view-v2`、`realized_90d_net_revenue`）配合 `observed_at = 2026-10-17T00:00:00Z` 與強制成熟度截止（`label_maturity_time <= observed_at`）及半開 SQL 區間（`bounds.start <= opened_on < bounds.end`）的 `_TemporalSiteScoreQueryClient`，流經 `PostgresModelReadySource` → `build_receipt` → `inventory` → `train(spec=SITESCORE, data_origin="simulated")` → `promote`（核准時間亦對齊 `2026-10-17T00:00:00Z`） | 驗證時點一致性與截止排除：提前一日（`2026-10-16`）僅 199 筆成熟不可訓練；於 `2026-10-17` 恰計入 200 筆成熟列（`2026-01-01..2026-07-19`）並排除 5 筆逾期未成熟列（`2026-07-20..2026-07-24`）。實證半開查詢 `[temporal_min, temporal_max)`（`[2026-01-01, 2026-07-19)`）會漏掉最後一天跌至 199 筆並遭 `train` 拒絕，較寬上界仍只載入 200 筆成熟列；改以 `[2026-01-01, 2026-07-20)`（`temporal_max + 1 day`）完成訓練與快照對齊。舊 `2026-01-01` 收據案例保留為獨立反例。另驗證 SiteScore 候選快照與來源／版本對齊（`candidate-site-view-v2`、`sitescore-realized-90d-net-revenue-v1`、`SIMULATED`，未使用 ForecastOps `prepare_candidate`／`w4_revenue`）。兩次訓練快照一致，普通模型放行核准沿既有 `require_approval_document` 通過版本／角色／獨立性解析；但兩候選各經 `promote` 的 SHADOW／CANARY／FULL／ROLLBACK **全被現行 SiteScore gate 拒絕**，8 次拒絕前後，**兩個各自獨立的儲存**均維持不變：其一是 `LearningHubService` 未注入 repository 時使用的 `InMemoryLearningHubRepository`（隨程序消失，**不是持久儲存**），核對全部 7 個 `ModelAlias`（`CHAMPION`、`CHALLENGER`、`SHADOW`、`CANARY`、`PRODUCTION`、`PREVIOUS_PRODUCTION`、`ARCHIVED`）；其二是本機 SQLite MLflow registry，讀回 `get_registered_model(name).aliases == {}` 且逐一 `_get_remote_alias` 皆為 `None`。正式 PostgreSQL 的 `DurableLearningHubRepository` **未驗**。模型卡與記憶體 GCS 物件亦不變（僅限 `BoundedModelTrainingRelease.promote` 方法層，不外推為正式 CLI 初始化／saga 復原或 `LearningHubService.request_release` API）。不把完整合成證據當已放行，也不啟用 spec 重造舊正例 |
 | 第七輪補驗實際查詢／快照（替身把 `opened_on` 固定當成 UTC 午夜，只證明 UTC 連線；其他時區見下方 PG16 列） | `_TemporalSiteScoreQueryClient` 在過濾前核對收到的完整 SELECT（正式欄位、relation、資格與非空標記、`opened_on >= ? AND opened_on < ?`、排序、LIMIT）；獨立四組案例核對真正 start/end/max_rows 傳參、反序輸入排序、下界包含、上界排除、199／200 及限 7 列，保留未成熟／不合格／缺標記負例。完整 train 經測試來源固定 `as_of_time=observed_at`，核對實際快照每列截止、成熟度、features、labels、lineage，兩次訓練（`sim-1`／`sim-2`）內容及 snapshot ID 相同 |
 | 相同來源版本、相同半開查詢區間但內容遭變動 | `PostgresModelReadySource.load` 回傳完全相同的 `query_sha256` 而 `rows` 不同，證實 `query_sha256` 只綁查詢參數、無法證明可變 view 的同一批資料內容 |
-| **PG16 連線時區**（隔離 PG16、正式 `PostgresEngine`、同一 `REPEATABLE READ READ ONLY` 交易；`[2026-01-01T00:00Z, 2026-07-20T00:00Z)`、同一批 205 列） | 資料庫預設 `UTC`：選到 `2026-01-01..2026-07-19` 共 200 筆。預設 `Asia/Taipei`：漏掉 `2026-01-01`；截止為 `2026-10-17` 時剩 199 筆，截止為 `2026-10-18` 時多收 `2026-07-20`，**仍是 200 筆但不是同一批店**。兩種時區的 inventory、v1 收據與 `query_sha256` 完全相同，看不出差異。見 4.2 |
-| **Gate 2 反例**（既有評估、收據與驗證入口；每例都有收據） | 其他條件全過、來源自身一致的 `candidate-site-view-v1` 仍因來源不符失敗；三期各自的零營收配對得 0 或 999；M6／M12 的配對與誤差、實際結果覆蓋率分別使用不同母體。見 4.3 |
+| **PG16 連線時區與裸命令隔離**（`isolated_intake_blank_db` → `isolated_intake_pg_server`、正式 `PostgresEngine`、同一 `REPEATABLE READ READ ONLY` 交易；`[2026-01-01T00:00Z, 2026-07-20T00:00Z)`、同一批 205 列） | 資料庫預設 `UTC`：選到 `2026-01-01..2026-07-19` 共 200 筆。預設 `Asia/Taipei`：漏掉 `2026-01-01`；截止為 `2026-10-17` 時剩 199 筆，截止為 `2026-10-18` 時多收 `2026-07-20`，**仍是 200 筆但不是同一批店**。兩種時區的 inventory、v1 收據與 `query_sha256` 完全相同，看不出差異。第二十輪改綁 `isolated_intake_blank_db`（與 `intake_pg_server` 共用 `_ephemeral_intake_pg_server` 生命週期），在子程序注入合成 `INTAKE_TEST_DATABASE_URL`、`PGHOSTADDR`、`PGSERVICE` 並攔截非 `AF_UNIX` 連線重跑裸宣告選取，證明外部端點 0 次連線、DDL 僅落暫存叢集，正常與異常退出（含啟動失敗）均還原環境並刪除暫存目錄。其他使用 `intake_pg_server` 的測試仍保留明確 DSN 能力（見 §8）。見 4.2 |
+| **Gate 2 反例與正式報表裁決**（`prediction_source`、`opening_outcome`、`sitescore_outcome_benchmark.write_evidence_markdown` → `evaluate_sitescore_gate2_receipt_for_report`） | 涵蓋：(1) 來源自身一致的 `candidate-site-view-v1` 仍因版本不符被 verifier 與正式報表拒絕（`UNTRUSTED_EVIDENCE`／`UNVERIFIED (UNTRUSTED_EVIDENCE)`）；(2) 三期各自零營收配對得 `0.000` 或 `999.000`（90 日全 0 另因 `y_pred=y_true substitution` 轉 `UNTRUSTED_EVIDENCE`）；(3) M6／M12 配對與誤差 vs 嚴格 90 日實際結果覆蓋率使用不同母體；(4) 權威收據／registry、attestation／provider、雙雜湊與逐列 `(entity_id, prediction_as_of, model_version, horizon_code)` 綁定（含重複與缺配）；(5) 區間覆蓋率達 99.5%（≥ 70%）但單筆缺 `p10/p90`、負界線、倒置或 `p50` 越界仍整體失去 lineage（`MALFORMED_INTERVAL_BOUNDS` → 報表 `REJECTED_GOVERNED_DISABLED`／`MISSING_GOVERNED_LINEAGE`）；(6) 零成熟與零配對在正式報表顯示 `UNVERIFIED (NO_MATURE_LABELS)`／`UNVERIFIED (NO_MATCHED_PREDICTIONS)`（非 `PASS`）；(7) Gate 2 時效邊界（30 日／未來 300 秒）vs model-ready v1 不檢查時效。見 4.3 |
+| **full／LIVE 與 Dev SIMULATED 治理分流**（`ReleaseBinding`、`parse_scope`、`run_journeys`、`verify_receipt`） | `full` manifest 配 `--evidence-class SIMULATED` 於寫入前被 `preflight:simulated_isolation` 阻斷（0 筆寫入）；`full` 下 `parse_scope(..., evidence_class="LIVE")` 接受 `LIVE` scope 並拒絕 `SIMULATED` scope；`verify_receipt(..., release_profile="full")` 以 `business_journeys:evidence_class` 拒絕 `SIMULATED` 收據；`sitescore` 仍停用。見 4.4 |
 | 拿前一版的核准放行新版，或沒有回退版本 | 現行 SiteScore gate 在普通核准／回退檢查前拒絕；新版版本綁定由原核准解析反例保留，記憶體 `InMemoryLearningHubRepository` 與本機 SQLite MLflow registry 的 `production` 別名皆不存在；正式持久 repository 未驗（僅限 `promote` 方法層，見上列與 §14） |
 | 標明為合成的 200 筆收據 | 拒絕載入 |
 | 收據檔或必要欄位缺失 | v1 loader 拒絕；**整個 SiteScore 項目缺失**則先由 v1 loader 接受，再由 production registry 拒絕，測試分開核對兩層，不以包含 load＋compose 的 RuntimeError 斷言混淆 |
@@ -120,8 +122,8 @@
 | 5. 模型放行核准 | `model-review-board` 或 `model-risk-owner`，不可是申請人；既有模型 release owner 負責實際 wiring | **`BoundedModelTrainingRelease.promote` 方法目前被 #2204 封閉，經該方法連 SHADOW 亦會拒絕；這不是正式 LearningHub API 的全入口封閉證明**。所有入口均維持操作禁令；後續仍須先補下述 SiteScore 專屬治理及 FULL／CANARY 的 durable flag owner／queue 綁定缺件，不可用 CLI 試跑確認。先由既有標記／升階 owner 完成真實標記核准與同批快照綁定，經獨審的後續變更解除 release block 後，才可依原程序以 `SHADOW` 驗證（`product_ops/modeling/README.md:204–218`）；執行環境只使用 production 別名，所以之後還要一份綁同模型版本的 `FULL` 具名核准，並附**不同且已核准的可執行回退版本**。第一版沒有先前的 `PREVIOUS_PRODUCTION` 別名，實際 `ROLLBACK` 會失敗（`modules/learninghub/application/release.py:975–1009, 1026–1034`），**首版可執行回退為放行前缺件**；標記核准機器檢核另由 `ODP-SITESCORE-LABEL-PROMOTION-GATE-261227` 接回 | 核准檔、可執行回退方案與放行紀錄 |
 | 6. 解除停用 | `sitescore-platform-team`，另由獨立審查者審查 | 更新內附收據、`production_contracts.py`、`check_live_e2e_gate.py` 的 `GOVERNED_DISABLED_SERVICES` 及相關測試 | 已合併的 PR |
 | 7. 部署後驗證 | 部署負責人 | SiteScore 顯示 `available=true` 且綁定步驟 5 的版本；`governedDisabled=false`；live gate 通過 | 同一 SHA 的部署產物 |
-| 8. 兩租戶各一筆決策 | 各租戶的業務人員 | **任何寫入前**先滿足 4.4 共用兩租戶前置清單，再經 8a 原始報告及綁定送審／獨立決定 | 各租戶授權終態讀回及計數收據都 ≥ 1（計數不是標記數） |
-| 9. 回到原卡 | `ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001` | 依 4.4 備妥已核准的 scope，執行 governance | 原卡的驗收收據 |
+| 8. 兩租戶各一筆決策 | 各租戶的業務人員 | **任何寫入前**先滿足 4.4 共用兩租戶前置清單，再經 8a 原始報告及綁定送審／獨立決定 | 各租戶逐筆授權終態讀回（`GET /api/v1/sitescore/decisions/{id}`、`GET /api/v1/operator/network-reviews`、跨租戶 `404` 及 `GET /api/v1/audit/evidence/sources` 唯一來源且 `version >= 3`）。**禁止要求或綁定 Dev 專用的 `acceptance-prerequisite-counts.json`**（僅 `ODP_DEPLOY_ENV == "dev"` 產生，`cloud_run_job_entrypoint.py:352–360`，非 `full` release 證據，也不是標記數） |
+| 9. 回到原卡 | `ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001` | 依 4.4 區分兩條路線：**正式驗收（`full`／`LIVE`）**須備妥同版 `full` manifest、同版 `LIVE` scope 授權與 `--evidence-class LIVE`；**Dev 診斷（`dev-admin`／`SIMULATED`）**僅限 Dev。兩者不可混用；目前 `full`／`LIVE` 授權與 scope 均缺，禁止實跑 | `full`／`LIVE`：同版完整六流程 `LIVE` 收據經 `check_live_e2e_gate.py` → `verify_receipt` 通過（**缺件，待母卡取得授權與 scope**）。Dev 診斷：`SIMULATED` 收據不可替代 `full` 驗收 |
 
 **步驟 5：逐入口證據界線（基準 `b0c385360760`；不是試跑指令）**
 
@@ -268,6 +270,30 @@
 
 除上述數值條件外，交接包另要求資料快照 ID 與 SHA-256、成熟母體雜湊、具名證據負責人與截止時點，目前同樣**未驗**。
 
+**預測來源權威、雜湊、逐列綁定與單筆畸形區間（`models/sitescore/prediction_source.py:281–369, 595–679, 753–782`）：**
+
+- **權威來源與身分**：必須提供 `prediction_receipt` 或 `model_registry_evidence`（兩者皆無即 `MISSING_GOVERNED_LINEAGE`），`provenance` 須在允許清單內，且 `authority_attestation`／`provider_identity` 須為核准值（不可含 caller／self-attested／unverified）。
+- **完整性雜湊與筆數**：核對 `integrity.content_sha256`、`records_sha256` 與 `record_count`（須等於實際評估列數）；`model_registry_evidence` 另須含精確目標模型版本與權威預測列讀回。
+- **逐列綁定**：每筆以 `(entity_id, prediction_as_of, model_version, horizon_code)` 對回權威收據／registry；`prediction_as_of` 必須等於 `opened_on` 且不可為未來日期，重複（`DUPLICATE_PREDICTION_SOURCE`）或缺配（`UNMATCHED_PREDICTION_SOURCE`）皆拒。
+- **單筆畸形區間即整體失去 lineage**：**即使 99.5%（≥ 70%）預測區間覆蓋率已達門檻**，只要其餘任一筆缺 `p10`／`p90`、非有限數值、負界線、`p10 > p90` 或 `p50` 超出 `[p10, p90]`，`verify_sitescore_prediction_source` 即回 `MALFORMED_INTERVAL_BOUNDS`，Gate 2 整體失去 lineage（`MISSING_GOVERNED_LINEAGE`）並維持停用。
+
+**Gate 2 收據時效 vs model-ready v1 收據：**
+
+| 項目 | Gate 2 收據驗證（`opening_outcome.py:2352–2416`） | model-ready v1 收據（`models/shared_ml/model_ready_receipt.py:60–65`） |
+| --- | --- | --- |
+| 時區與格式 | 頂層 `observed_at`、`benchmark_summary.observed_at`、`model_card.created_at` 皆須為有時區 ISO-8601 | `observed_at` 須符合 ISO-8601 UTC 格式 |
+| 最大年齡 | **30 日**（超過 30 日即拒） | **不檢查** |
+| 未來容忍 | **+300 秒**（超過即拒） | **不檢查** |
+| 交叉一致 | 頂層與 summary `observed_at` 相等；與 `model_card.created_at` 差 ≤ 300 秒 | 不適用 |
+
+**正式報表入口與分項裁決（`product_ops/modeling/sitescore_outcome_benchmark.py:92–104` → `evaluate_sitescore_gate2_receipt_for_report`，`opening_outcome.py:3818–3844, 3896–3905`）：**
+
+- 數值門檻旗標不等於正式報表裁決。正式 Markdown 報表經 `write_evidence_markdown` 呼叫 `evaluate_sitescore_gate2_receipt_for_report`：
+  - **零成熟母體**（如空 inventory 或僅 90 日成熟無 M6／M12 成熟列）：對應 M6／M12 預測配對覆蓋率、MAE 與 `Normalized MAE Summary` 顯示 **`UNVERIFIED (NO_MATURE_LABELS)`（`N/A (0 mature)`）**，不會將空集合判定為 `PASS`。
+  - **零配對預測**（有成熟列但 0 筆配對預測）：三期 MAE 與 `Normalized MAE Summary` 顯示 **`UNVERIFIED (NO_MATCHED_PREDICTIONS)`（`N/A (0 matched)`）**，不會顯示 `PASS`。
+  - **驗證錯誤**（如跨版 `candidate-site-view-v1` vs `v2`、時效超界、雜湊不符、`y_pred=y_true substitution`）：整份報表標為 **`Gate Status: REJECTED_GOVERNED_DISABLED`**、**`Reason Code: UNTRUSTED_EVIDENCE`**、各指標為 **`UNVERIFIED (UNTRUSTED_EVIDENCE)`**。
+  - **僅單筆畸形區間**（不破壞 MAE 配對但毀損 lineage）：報表維持各列實際數值（例如 `Interval Bounds Coverage` 顯示 `PASS`），但整體仍為 **`REJECTED_GOVERNED_DISABLED`／`MISSING_GOVERNED_LINEAGE`**。
+
 Gate 2 報表的判讀由 `ODP-SITESCORE-GATE2-REPORT-261227` 處理，本卡不改。
 
 ### 4.4 決策與 governance 如何接回原卡
@@ -399,7 +425,33 @@ Gate 2 報表的判讀由 `ODP-SITESCORE-GATE2-REPORT-261227` 處理，本卡不
 | 核准窗口完整涵蓋主來源期間 | scope 核准的 `[dateFrom, dateTo]`（`[from_time, to_time]`）須完整涵蓋主租戶來源期間（`req_from <= period_start <= period_end <= req_to`）；來源期間早於 `dateFrom` 或晚於 `dateTo` 一律在寫入前被拒 |
 | Ledger 與既有歷史一致性 | 兩租戶 `GET /api/v1/audit/evidence/ledger` 須回傳本租戶 UUID、非負整數 `tenant_retained_count`、64 位小寫 hex `tenant_retained_digest` 與完整 `observer_coverage`；既有 `exports`／`evidence-packages` 須通過 `evaluate_governance_export_history` |
 
-**指令**（由原卡執行；本卡沒有執行）：
+**Dev 診斷與 `full`／`LIVE` 正式治理驗收分流（不可混用）**
+
+| 項目 | 正式驗收（`full`／`LIVE`，接回步驟 1–8 的同一 `full` release） | Dev 診斷（保留母卡既有授權，僅限 Dev 環境） |
+| --- | --- | --- |
+| Release manifest | Sealed `full` manifest（`release_profile == "full"`） | Sealed `dev-admin` manifest（`ODP_DEPLOY_ENV == "dev"`） |
+| `--evidence-class`／scope | `--evidence-class LIVE`；scope `evidence_class: "LIVE"`、同版 `release_sha` 與 `manifest_digest`、具名 `authorized_by`／`authorization_ref` | `--evidence-class SIMULATED`；scope `evidence_class: "SIMULATED"`（僅限 `SIMULATED_TENANT_ID`） |
+| 跨模式拒絕 | `full` manifest 搭配 `--evidence-class SIMULATED` 會於寫入前被 `preflight:simulated_isolation` 拒絕（`live_business_journeys.py:12423–12438`） | `SIMULATED` 收據無法通過 `verify_receipt(..., release_profile="full")` 的 `business_journeys:evidence_class`（`live_business_journeys.py:15055–15063`） |
+| 兩租戶決策佐證 | 兩租戶各自逐筆授權終態讀回（`GET /api/v1/sitescore/decisions/{id}`、`GET /api/v1/operator/network-reviews`、跨租戶 `404`、`GET /api/v1/audit/evidence/sources` 唯一來源且 `version >= 3`）。**不得綁定或要求 Dev 專用的 `acceptance-prerequisite-counts.json`**（僅 `ODP_DEPLOY_ENV == "dev"` 產生，`cloud_run_job_entrypoint.py:352–360`） | 可另參考 Dev `acceptance-prerequisite-counts.json` 作診斷參考（非標記數，不可綁他環境） |
+| 輸出收據 | `business-journeys-receipt.json`（`schema_version: 3`、`evidence_class: "LIVE"`、`offline_fixture: false`） | 專用 `SIMULATED` 收據（`_simulated_output_conflict` 禁止覆寫 `LIVE` 路徑） |
+| 母卡接回入口 | `delivery_toolchain/e2e/check_live_e2e_gate.py` → `live_business_journeys.verify_receipt`（`:15031–15175`；要求 `LIVE` 並涵蓋完整六流程收據） | 不構成 `full` 正式驗收，僅供 Dev 診斷 |
+| 現況 | **缺件（待母卡取得同版 `full` manifest、`LIVE` scope 授權、兩租戶合格人員與逐筆終態；禁止實跑、禁止啟用）** | 既有母卡授權範圍內診斷，不影響本卡未實跑限制 |
+
+**正式 `full`／`LIVE` 接回指令（缺授權與 scope，僅供母卡備妥後參考；本卡未執行）：**
+
+```bash
+# 單獨診斷 governance 仍不可替代完整六流程 full 驗收；正式驗收須省略 --journey 以產出完整六流程 LIVE 收據
+python3 delivery_toolchain/e2e/live_business_journeys.py \
+  --journey governance --evidence-class LIVE \
+  --api-url "$ODP_LIVE_E2E_API_URL" --web-url "$ODP_LIVE_E2E_WEB_URL" \
+  --release-manifest "$ODP_RELEASE_MANIFEST_PATH" \
+  --expected-sha "$ODAY_RELEASE_SHA" \
+  --expected-manifest-digest "$ODP_RELEASE_MANIFEST_DIGEST" \
+  --scope "$ODP_LIVE_JOURNEY_SCOPE_PATH" \
+  --output "$ODP_LIVE_BUSINESS_JOURNEY_RECEIPT"
+```
+
+**Dev `SIMULATED` 診斷指令（僅限 `dev-admin` release，嚴禁接往 `full` release 或當成正式驗收；本卡未執行）：**
 
 ```bash
 python3 delivery_toolchain/e2e/live_business_journeys.py \
@@ -412,9 +464,8 @@ python3 delivery_toolchain/e2e/live_business_journeys.py \
   --output "$ODP_LIVE_BUSINESS_JOURNEY_RECEIPT"
 ```
 
-- `ODP_LIVE_BUSINESS_JOURNEY_RECEIPT` 須指向專用的 SIMULATED 收據路徑（不可指向 LIVE 預設路徑或既有非 SIMULATED 檔案，見 `_simulated_output_conflict`），或省略 `--output` 以使用預設 SIMULATED 收據路徑。
-- scope 內的 `evidence_class` 也必須是 `SIMULATED`，否則程式拒絕執行。SIMULATED 收據不能當成 LIVE 驗收。
-- 帳號密碼只放在既有的環境變數，不寫進 scope、指令或收據。
+- **Dev 路徑限制**：`ODP_LIVE_BUSINESS_JOURNEY_RECEIPT` 須指向專用的 SIMULATED 收據路徑（不可指向 LIVE 預設路徑或既有非 SIMULATED 檔案，見 `_simulated_output_conflict`），或省略 `--output` 以使用預設 SIMULATED 收據路徑；scope 內的 `evidence_class` 也必須是 `SIMULATED`。`SIMULATED` 收據與 Dev 計數收據皆**不可**拿來接 `full` 正式驗收。
+- **共同界線**：帳號密碼只放在既有的環境變數，不寫進 scope、指令或收據。
 - 零異動請求保證只適用於**已實作且在 `writes_armed` 前執行的 preflight**（scope／身分／release／讀回／grants／UI 等）拒絕。上述主項目實際 owner 與 foreign pending 存在須由原卡在**啟動 runner 前**另證；不能稱 runner 已覆蓋所有 scope 缺件。
 - `JourneyRunner._run`（`live_business_journeys.py:12084–12143`）通過上述檢查後設定 `preflight_passed=true`、`http.writes_armed=true`，接著送跨租戶／拒絕角色等 **mutation probes**（即使預期拒絕，也已送異動請求），然後才做正式 decision／export。後段失敗不代表零請求，應按原收據記錄請求與副作用並停止，不自行重試或補決策。本卡沒有執行 runner。
 
@@ -432,7 +483,7 @@ python3 delivery_toolchain/e2e/live_business_journeys.py \
 | 指派並授權步驟 4 真實資料訓練之負責人與來源快照／內容對照機制（既有 `ODP-PRODUCTION-MODEL-REGISTRY-001` 僅獲准 `SIMULATED` Dev 候選；`query_sha256` 僅綁參數無法證成可變 view 內容相同；真實來源 `release_sha` 須取目標環境部署／安裝證據） | Supervisor 與專案負責人 |
 | 依 4.4 **共用兩租戶前置清單**補齊步驟 8a：授權 READY Intake／listing、**兩租戶各自兩名具備已驗證 `expansion-manager` persona 與各自後端權限的不同人員（單獨 `expansion_user` 僅映射 `expansion-staff`，不可憑後端可接受的角色證成 retained UI 可用）**、**retained UI 僅開放 `READY` 無決議或 `REJECTED` 重提（`FAILED` 須交既有授權 owner，缺入口即停）**、**`validate_score_admission` 全部准入前置（同版來源政策與效期、同租戶 snapshot、`MANUAL_ENTRY` 例外與 production parser release／run／schema；缺授權證據即停並保留 `enqueue` 原重驗；`purge_after` 為 `NULL` 是合格值）**、**worker 領取後的正式模型讀取、綁定與重驗（`SCORE_QUEUED` 不證明模型准入）**、**retained UI 的 gateSnapshots 不可借給原生詳情；native promotion UI／caller digest 接回未證即缺件**、原始 job 成功，execution-context 的 `operator_console`、`CONFIDENTIAL`、VIEW、UUID 身分及 Intake／候選範圍；原始＝predecessor 的報告 pin 及原生 retained reports 的 `sitescore` 模組／同租戶候選＋listing 授權。送出前兩組 report pin 都須對回原始報告並帶完整 target CAS；缺件不得改選 latest、用一般原生 POST／直接 score-jobs、重算或 fixture 替代 | Supervisor 與專案負責人；由原卡接回 |
 | 依同一共用清單補齊步驟 8 兩租戶各自兩位合格送審與獨立決定人員（Network `submission-context` GET 與 submit POST 均須 EXECUTE；decision-context／清單才是 VIEW）；**寫入前另確認原生終態讀回者**具 `sitescore` 模組、VIEW、`CONFIDENTIAL` 及同租戶候選／listing 範圍，為同一雙模組登入者或另一已授權本租戶人員（只有 operator_console 的寫入不足；原卡所列外租戶 `governance.foreign_exporter` §4.4 `:179, :208` 與 `operations.foreign_reader` §4.4 `:175, :209` 皆屬其他流程，5 個 `platform_admin` 亦禁任業務位置 §4.4 `:186, :191–195`，不可算成此流程已備妥） | Supervisor 與專案負責人；由原卡接回 |
-| 核准 governance scope，確認 `approval_ref` 涵蓋同一筆可由 `POST /api/v1/operator/governance/decisions` 決定的 `pending` 項目（非他模組 canonical 投影）、`primary` 具 `intervention:APPROVE`（`operations_manager`，非單一 `executive`），依 `dev-prerequisites.md` §4.4 備妥兩租戶匯出帳號（`auditor`+`site_reviewer` 或 `compliance_officer`+`site_reviewer`、`HIGHLY_RESTRICTED`），並在**啟動 runner 前**保存主項目實際 owner 可由該入口決定與另一租戶項目存在且 pending 的人工／受控查證（4.4）；runner 不證明這兩項，`writes_armed` 後包含 mutation probes，不保證所有缺件零異動請求 | 專案負責人；由原卡接回 |
+| 核准 governance scope（區分 `full`／`LIVE` 與 Dev `SIMULATED`），確認 `approval_ref` 涵蓋同一筆可由 `POST /api/v1/operator/governance/decisions` 決定的 `pending` 項目（非他模組 canonical 投影）、`primary` 具 `intervention:APPROVE`（`operations_manager`，非單一 `executive`），依 `dev-prerequisites.md` §4.4 備妥兩租戶匯出帳號（`auditor`+`site_reviewer` 或 `compliance_officer`+`site_reviewer`、`HIGHLY_RESTRICTED`），並在**啟動 runner 前**保存主項目實際 owner 可由該入口決定與另一租戶項目存在且 pending 的人工／受控查證（4.4）；正式驗收須同版 `full` manifest、`LIVE` scope、兩租戶逐筆終態讀回與完整六流程 `LIVE` 收據接回 `check_live_e2e_gate.py` → `verify_receipt`，**禁止拿 Dev `SIMULATED` 或 Dev `acceptance-prerequisite-counts.json` 接 `full`**。runner 不證明上述主 owner 與 foreign pending，`writes_armed` 後包含 mutation probes，不保證所有缺件零異動請求 | 專案負責人；由原卡接回 |
 | 沿原 release／標記 owner 核證所有入口的 SiteScore 隔離、標記主管核准與訓練快照／選取範圍／實際截止對回步驟 2／3 同批來源內容 | `ODP-SITESCORE-LABEL-PROMOTION-GATE-261227-DEV` 的 #2204 **只封閉 BoundedModelTrainingRelease.promote 方法**；正式 LearningHub API 的 `LearningHubService.request_release` 未接此 gate，交既有 `ODP-SITESCORE-LABEL-PROMOTION-GATE-261227-DEV-2`／父卡及 release owner 核證，未合併的修改不算生效。禁止試放行；本卡不啟用 spec、不新增准入、不代簽 |
 | 依歷史 receipt＋兩個授權 GET 核對 retained 晉升穩定 ID／歸屬；保存舊 receipt 版本，只以一致的最新 GET 判定狀態／版本與 candidate／job | 原卡及既有 Intake／promotion owner 依 8a：只 review PENDING_REVIEW，SCORE_QUEUED（只代表已排隊，不代表模型准入）／COMPLETED 接原始 job／報告，拒絕／失敗依原契約；202 不是 pending 證明，不重送既有決議 |
 
@@ -516,10 +567,10 @@ offline uv run --frozen pytest -q tests/integration/test_model_ready_materializa
 offline uv run --frozen pytest -q tests/ops/test_assisted_listing_intake_migration.py
 ```
 
-**PG16 選取的界線**（第十八輪更新）：
+**PG16 選取的界線**（第二十輪更新）：
 
-- `intake_pg_server` 沒有收到 `INTAKE_TEST_DATABASE_URL` 時，以 `pgserver` 啟動本機暫時的 PostgreSQL 16，結束時停止並刪除資料目錄。從啟動到清理完成，它會隱藏所有繼承的 `PG*` 變數，包含 `PGHOSTADDR` 與 `PGSERVICE`，之後還原；就算漏掉 `offline`，也不會連到別的伺服器。
-- 有收到 `INTAKE_TEST_DATABASE_URL` 時，該伺服器就是管理端點，會在上面建立及刪除測試資料庫。這是 CI 使用的明確入口，`PG*` 設定保持原樣；離線重現時必須清除它，`offline` 已包含。
+- 本卡的兩組 PG16 時區案例改用 `isolated_intake_blank_db` → `isolated_intake_pg_server`（與 `intake_pg_server` 共用 `tests/conftest.py` 的 `_ephemeral_intake_pg_server` 與 `_scratch_intake_database` 生命週期）。即使以裸宣告命令執行且外層繼承 `INTAKE_TEST_DATABASE_URL`、`PGHOSTADDR`、`PGSERVICE` 等設定，它也會在選取端點前隱藏 `INTAKE_TEST_DATABASE_URL` 與全部 `PG*` 變數，僅啟動本機暫存 PostgreSQL 16 叢集，並於正常／異常退出（含啟動失敗）還原環境與刪除暫存目錄。
+- 其他使用 `intake_pg_server` 的測試在收到 `INTAKE_TEST_DATABASE_URL` 時，仍保留 CI 的明確 DSN 入口，**但該分支保留繼承的 `PG*` 變數**。因此 libpq 仍會採用未被 DSN 釘住的參數（例如 `PGHOSTADDR` 或 `PGSERVICE`）；**單獨指定 `INTAKE_TEST_DATABASE_URL` 並不保證最終連線端點**，離線重現時仍必須經 `offline` 清除 `INTAKE_TEST_DATABASE_URL` 與 `PG*`。
 - `tests/ops/test_assisted_listing_intake_migration.py` 用自己的 fixture 啟動叢集，不讀 `INTAKE_TEST_DATABASE_URL`，但也**沒有**上述 `PG*` 隔離，必須經 `offline` 執行（見 §18）。
 - 缺少依賴時會 skip，因此須核對 JUnit 的實跑數與 0 skipped，不能只看退出碼。
 
@@ -790,3 +841,30 @@ offline uv run --frozen pytest -q tests/ops/test_assisted_listing_intake_migrati
 **仍未完成（外部條件）**：目標環境的有效 `TimeZone`、PG16 合格標記現值（門檻 200）、同批來源與資料時點證明、具名獨立標記核准、正式模型放行、首版可執行回退，以及兩租戶正式報告、決策與 governance。#2225（head `1154098b8eb2`）仍 OPEN，合併後三處 v1 斷言須重寫。本輪沒有讀取任何真實計數或目標環境設定，**SiteScore 維持停用**。
 
 **驗證**：commit 後對最終 SHA 執行 §8 全部命令。收據 ID、JUnit 計數、退出碼與 CI 記於 PR 留言，不寫入本檔以免自引用 SHA。
+
+## 20. 第二十輪：PG16 裸宣告隔離、Gate 2 正式報表與 `full`／`LIVE` 治理分流（Antigravity4 協助租約；原負責人 Claude2）
+
+- **接手與基準**：依 Orchestrator 裁定 v108 協助租約，沿 `task/ODP-SITESCORE-ACTIVATION-READINESS-261227` 從 `6cd0c76a9c5a74363690d1d4642fcb41f63b5be5` 接續 PR #2192（不改原負責人 Claude2），起始工作樹乾淨。`git fetch origin dev` 確認 `origin/dev` 仍為 `1159b5cddabd20ef75854038305b0b2706fc83b8`（0 behind / 38 ahead，無須 merge），`model_ready_views.sql` SHA-256 仍為 `aee60e2196ceb380b579ea429213ec87d0686555a337ca8e4f945d6f9b313c74`。僅修改三份允許檔案（`tests/conftest.py`、`tests/models/test_model_ready_receipt.py`、本 README），不改產品程式、契約或正式環境。
+
+**問題 1：PG16 裸宣告選取隔離與 DSN 保證更正**
+
+- **修改前重現**：以本機 loopback TCP 哨兵同時注入合成 `INTAKE_TEST_DATABASE_URL`、`PGHOSTADDR`、`PGPORT` 與 `PGSERVICE`／`PGSERVICEFILE`，執行未包裝 `offline` 的裸宣告選取（`-k test_pg16_session_time_zone_changes_the_selected_first_and_last_day`）：退出碼 `0`、**哨兵命中 `1` 次**、JUnit 2 筆全數 `skipped`（`INTAKE_TEST_DATABASE_URL unreachable`）。
+- **修正**：在 `tests/conftest.py` 抽取共用的 `_ephemeral_intake_pg_server`（同時隱藏 `PG*` 與 `INTAKE_TEST_DATABASE_URL`，`server = None` 防護確保啟動失敗亦清理 `data_dir` 並還原環境）與 `_scratch_intake_database`，讓 `intake_pg_server`（保留其他測試明確 DSN 能力）與新增的 `isolated_intake_pg_server`／`isolated_intake_blank_db`（module-scoped，跳過 DSN 讀取）共用同一生命週期，移除重複流程。本卡兩組時區案例改綁 `isolated_intake_blank_db`。
+- **測試與文件更正**：新增裸宣告子程序哨兵測試（攔截非 `AF_UNIX` 連線，斷言哨兵 0 次命中、2 筆實跑 0 失敗／錯誤／略過）、`isolated_intake_pg_server` 正常／異常退出還原與暫存目錄刪除測試，以及明確 DSN 缺乏 `hostaddr=` 時仍跟隨繼承 `PGHOSTADDR` 的對照案例。§8 已更正 DSN 端點保證說明。
+
+**問題 2：Gate 2 預測來源驗證、正式報表入口與時效差異**
+
+- **測試與報表實跑**：將 `_gate2_report` 接上既有正式報表入口 `product_ops/modeling/sitescore_outcome_benchmark.py:write_evidence_markdown` → `evaluate_sitescore_gate2_receipt_for_report`，逐列核對輸出 Markdown 與結構化分項判決完全一致，並重驗跨版（`v1` vs `v2`）、零營收配對（`0.000`／`999.000`）、M6／M12 不同母體。另新增：(1) 權威來源／registry、attestation／provider、雙雜湊與逐列 `(entity_id, prediction_as_of, model_version, horizon_code)` 綁定（重複、缺配、`prediction_as_of != opened_on`）；(2) 單筆畸形區間（缺 `p10/p90`、負界線、倒置、`p50` 越界）在 99.5% 覆蓋率（≥ 70%）下仍導致 `MALFORMED_INTERVAL_BOUNDS` 與報表 `REJECTED_GOVERNED_DISABLED`／`MISSING_GOVERNED_LINEAGE`；(3) 空母體、僅 90 日成熟及零配對在正式報表顯示 `UNVERIFIED (NO_MATURE_LABELS)`／`UNVERIFIED (NO_MATCHED_PREDICTIONS)`（非 `PASS`）；(4) Gate 2 時效邊界（30 日／未來 300 秒）vs model-ready v1 不檢查時效。
+- **文件補齊**：§4.3 已補上述預測來源、單筆區間、時效差異及正式報表分項判決說明，SiteScore 維持停用。
+
+**問題 3：`full`／`LIVE` 與 Dev `SIMULATED` 治理交接分流**
+
+- **文件更正**：全面搜尋 README 治理命令與交接文字，移除將 Dev `SIMULATED` 或 Dev 專用 `acceptance-prerequisite-counts.json` 接往 `full` release 的指示。§2.2、§4（步驟 8／9）、§4.4 與 §5 已分列正式驗收（`full`／`LIVE`、`LIVE` scope、兩租戶逐筆終態讀回、`check_live_e2e_gate.py` → `verify_receipt`；明記缺件，禁止實跑）與 Dev 診斷（僅限 `dev-admin`／`SIMULATED`）。
+- **測試**：新增 `test_governance_full_release_rejects_simulated_and_requires_live_binding`，沿既有 `ReleaseBinding`、`parse_scope`、`run_journeys`、`verify_receipt` 驗證 `full` 拒絕 `SIMULATED`（`preflight:simulated_isolation`、0 筆寫入）、要求 `LIVE` scope 及 `business_journeys:evidence_class` 拒絕 `SIMULATED` 收據。
+
+**保留歷史逾時紀錄與外部缺件**
+
+- 先前 `6cd0c76a9c5a` 的本機 Intake inventory 收據 `f4574c83583e4c0b`（exit 1、34 筆中 18 筆原 CLI 45 秒逾時）與同版 CI `product-db (2)`（run `52574850446`、migration 248 筆含 inventory 34 筆全數通過、0 略過）維持分別記錄，不改記為本機通過。
+- **仍未完成（外部條件）**：目標環境有效 `TimeZone`、PG16 合格標記現值（門檻 200）、同批來源快照／內容證明、具名獨立標記核准、正式模型放行與首版可執行回退、同版 `full` manifest／`LIVE` scope 授權及兩租戶正式決策終態與 governance。**SiteScore 維持停用。**
+
+**驗證**：最終 commit 後對 exact HEAD SHA 執行原宣告兩檔（`task_verification.py run`）、裸宣告 PG16 哨兵對照、相關 Gate 2／PG16／授權／治理／release／migration 回歸；完整收據 ID、退出碼、耗時、JUnit 路徑／雜湊／計數及新 CI 連結記於 PR #2192 留言與 canonical 送審紀錄，避免文件自引用 SHA。

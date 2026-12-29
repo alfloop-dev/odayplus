@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -35,6 +36,7 @@ from apps.api.app.routes.sitescore import create_sitescore_router
 from apps.api.oday_api.security import dependencies as security_dependencies
 from apps.api.oday_api.security.dependencies import operator_permission_decision
 from delivery_toolchain.e2e.live_business_journeys import (
+    EVIDENCE_LIVE,
     EVIDENCE_SIMULATED,
     JOURNEYS_BY_ID,
     Credential,
@@ -43,6 +45,8 @@ from delivery_toolchain.e2e.live_business_journeys import (
     ReleaseBinding,
     journey_scope,
     parse_scope,
+    run_journeys,
+    verify_receipt as verify_journey_receipt,
 )
 from models.model_ready.contracts import (
     MODEL_SPECS,
@@ -583,7 +587,7 @@ def _install_simulated_candidate_site_view(connection, rows, *, observed_at) -> 
     ids=["taipei-falls-to-199", "both-200-but-different-stores"],
 )
 def test_pg16_session_time_zone_changes_the_selected_first_and_last_day(
-    intake_blank_db, cutoff_day, taipei_indices
+    isolated_intake_blank_db, cutoff_day, taipei_indices
 ) -> None:
     """The same rows, bounds and production client select other stores in another session zone.
 
@@ -601,16 +605,21 @@ def test_pg16_session_time_zone_changes_the_selected_first_and_last_day(
     observed_at = datetime(2026, 10, cutoff_day, tzinfo=UTC)
     bounds = DataBounds(datetime(2026, 1, 1, tzinfo=UTC), datetime(2026, 7, 20, tzinfo=UTC), 1000)
     observed = {}
-    with intake_blank_db.connect() as connection:
+    with isolated_intake_blank_db.connect() as connection:
         assert connection.info.server_version // 10_000 == 16
+        directory, address = connection.execute(
+            "SELECT current_setting('data_directory'), inet_server_addr()"
+        ).fetchone()
+        assert address is None
+        assert Path(directory).name.startswith("intake-pg16-")
         _install_simulated_candidate_site_view(
             connection, list(reversed(_simulated_sitescore_rows(205))), observed_at=observed_at
         )
     for zone, other in (("UTC", "Asia/Taipei"), ("Asia/Taipei", "UTC")):
-        with intake_blank_db.connect(autocommit=True) as connection:
-            connection.execute(f"ALTER DATABASE \"{intake_blank_db.dbname}\" SET timezone = '{zone}'")
+        with isolated_intake_blank_db.connect(autocommit=True) as connection:
+            connection.execute(f"ALTER DATABASE \"{isolated_intake_blank_db.dbname}\" SET timezone = '{zone}'")
         engine = PostgresEngine(
-            intake_blank_db.url(), min_pool_size=1, max_pool_size=1, bootstrap=False, validate_schema=False
+            isolated_intake_blank_db.url(), min_pool_size=1, max_pool_size=1, bootstrap=False, validate_schema=False
         )
         try:
             source = _SharedSiteScoreSource(PostgresModelReadySource(engine), observed_at=observed_at)
@@ -696,35 +705,102 @@ def _gate2_records(count: int = 200, **changes) -> list[dict]:
     ]
 
 
-def _gate2_report(records, monkeypatch, *, model_version: str = "candidate-site-view-v2"):
-    """Run the existing report entry points: source receipt, evaluation, Gate 2 receipt, verifier."""
+_REPORT_LABELS = (
+    ("mature_label_count", "Mature Labels"),
+    ("matched_prediction_count", "Matched Predictions"),
+    ("prediction_coverage_ratio", "Prediction Coverage (90d)"),
+    ("m6_prediction_coverage_ratio", "M6 Prediction Coverage"),
+    ("m12_prediction_coverage_ratio", "M12 Prediction Coverage"),
+    ("interval_bounds_coverage_ratio", "Interval Bounds Coverage"),
+    ("m6_coverage_ratio", "M6 Horizon Coverage"),
+    ("m12_coverage_ratio", "M12 Horizon Coverage"),
+    ("p80_coverage", "P80 Coverage Ratio"),
+    ("normalized_mae", "Normalized MAE (90d)"),
+    ("m6_normalized_mae", "M6 Normalized MAE"),
+    ("m12_normalized_mae", "M12 Normalized MAE"),
+    ("mae_summary", "Normalized MAE Summary"),
+)
+
+
+def _assert_markdown_matches_report(report, headers, rows) -> None:
+    assert headers["Gate Status"] == report.gate_status
+    assert headers["Reason Code"] == report.reason_code
+    assert headers["Is Governed Disabled"] == str(not report.is_gate2_passed)
+    assert headers["Handback Required"] == str(not report.is_gate2_passed)
+    for item_name, label in _REPORT_LABELS:
+        obs, _req, status = rows[label]
+        assert obs == report.items[item_name].observed
+        assert status == report.items[item_name].status
+
+
+def _gate2_report(
+    records,
+    monkeypatch,
+    tmp_path,
+    *,
+    model_version: str = "candidate-site-view-v2",
+    provenance: str = "authenticated_governed_records",
+    prediction_receipt="build",
+    observed_at: datetime = _GATE2_OBSERVED_AT,
+    verify_now: datetime | None = None,
+    supply_manifest: bool = True,
+    supply_card: bool = True,
+    mutate_source=None,
+    mutate_receipt=None,
+):
+    """Run benchmark, receipt verifier, report evaluator, and write_evidence_markdown."""
     from models.sitescore.opening_outcome import (
+        evaluate_sitescore_gate2_receipt_for_report,
         evaluate_sitescore_opening_outcome_benchmark,
         verify_sitescore_gate2_receipt,
     )
     from models.sitescore.prediction_source import build_sitescore_prediction_source_receipt
-    from tests.models.test_sitescore_opening_outcome import _freeze_verifier_clock, _json_receipt
+    from product_ops.modeling.sitescore_outcome_benchmark import write_evidence_markdown
+    from tests.models.test_sitescore_opening_outcome import (
+        _freeze_verifier_clock,
+        _json_receipt,
+        _parse_markdown_report,
+    )
 
-    _freeze_verifier_clock(monkeypatch, _GATE2_OBSERVED_AT)
-    observed_at = _GATE2_OBSERVED_AT.isoformat().replace("+00:00", "Z")
+    _freeze_verifier_clock(monkeypatch, verify_now or observed_at)
+    obs_str = observed_at.isoformat().replace("+00:00", "Z")
     lineage = {**_GATE2_LINEAGE, "model_version": model_version}
     records = [{**row, "model_version": model_version} for row in records]
-    source = build_sitescore_prediction_source_receipt(records, **lineage, observed_at=observed_at)
+    if prediction_receipt == "build":
+        source = build_sitescore_prediction_source_receipt(records, **lineage, observed_at=obs_str)
+        if mutate_source is not None:
+            mutate_source(source)
+    else:
+        source = prediction_receipt
     result = evaluate_sitescore_opening_outcome_benchmark(
-        records, prediction_receipt=source, provenance="authenticated_governed_records",
-        **lineage, observed_at=observed_at,
+        records,
+        prediction_receipt=source,
+        provenance=provenance,
+        **lineage,
+        observed_at=obs_str,
     )
     receipt, card = _json_receipt(result, source)
+    if mutate_receipt is not None:
+        receipt, card = mutate_receipt(receipt, card)
+    card_arg = card if supply_card else None
+    manifest_arg = records if supply_manifest else None
     errors = verify_sitescore_gate2_receipt(
-        receipt, model_card_artifact=card, dataset_manifest=records
+        receipt, model_card_artifact=card_arg, dataset_manifest=manifest_arg
     ).errors
+    report = evaluate_sitescore_gate2_receipt_for_report(
+        receipt, model_card_artifact=card_arg, dataset_manifest=manifest_arg
+    )
+    md_path = tmp_path / f"gate2-{uuid.uuid4().hex[:8]}.md"
+    write_evidence_markdown(receipt, md_path, model_card=card_arg, dataset_manifest=manifest_arg)
+    headers, rows = _parse_markdown_report(md_path.read_text(encoding="utf-8"))
+    _assert_markdown_matches_report(report, headers, rows)
     summary = receipt["benchmark_summary"]
     assert (summary["is_gate2_passed"], summary["reason_code"]) == (
         result.is_gate2_passed, result.reason_code
     )
     # No Gate 2 outcome, not even a pass, enables the capability.
     assert "sitescore" in production_contracts.governed_disabled_services()
-    return result, errors
+    return result, errors, report, headers, rows
 
 
 @pytest.mark.parametrize(
@@ -735,15 +811,26 @@ def _gate2_report(records, monkeypatch, *, model_version: str = "candidate-site-
     ],
 )
 def test_gate2_refuses_a_consistent_source_of_another_model_version(
-    model_version, passed, reason, monkeypatch
+    model_version, passed, reason, monkeypatch, tmp_path
 ) -> None:
     """A non-empty version is not enough: v1 verifies as a source and still fails."""
-    result, errors = _gate2_report(_gate2_records(), monkeypatch, model_version=model_version)
+    result, errors, report, headers, rows = _gate2_report(
+        _gate2_records(), monkeypatch, tmp_path, model_version=model_version
+    )
     if passed:
         assert errors == ()
+        assert report.gate_status == "PASSED"
+        assert report.reason_code == "GATE2_CRITERIA_MET"
+        assert rows["Mature Labels"][2] == "PASS"
+        assert rows["Normalized MAE Summary"][2] == "PASS"
     else:
-        # The verifier refuses the v1 receipt as well, naming the expected version.
+        # The verifier and formal report both refuse the v1 receipt.
         assert any(model_version in error and "candidate-site-view-v2" in error for error in errors)
+        assert report.gate_status == "REJECTED_GOVERNED_DISABLED"
+        assert report.reason_code == "UNTRUSTED_EVIDENCE"
+        assert headers["Evidence Verification"] == "UNTRUSTED"
+        assert rows["Mature Labels"][2] == "UNVERIFIED (UNTRUSTED_EVIDENCE)"
+        assert rows["Normalized MAE Summary"][2] == "UNVERIFIED (UNTRUSTED_EVIDENCE)"
     assert result.prediction_source_verified is True
     assert result.model_version == model_version
     assert result.is_lineage_governed is passed
@@ -756,7 +843,7 @@ def test_gate2_refuses_a_consistent_source_of_another_model_version(
 @pytest.mark.parametrize(("predicted", "error"), [(0.0, 0.0), (1.0, 999.0)])
 @pytest.mark.parametrize("horizon", ["90d", *_GATE2_HORIZONS])
 def test_gate2_zero_revenue_pairs_score_zero_or_999_per_horizon(
-    horizon, predicted, error, monkeypatch
+    horizon, predicted, error, monkeypatch, tmp_path
 ) -> None:
     """The denominator is the paired rows' revenue, not the whole mature population's."""
     records = _gate2_records()
@@ -769,25 +856,39 @@ def test_gate2_zero_revenue_pairs_score_zero_or_999_per_horizon(
             paired = index >= 50
             row[f"realized_{horizon}_net_revenue"] = 0.0 if paired else 1_000_000.0
             row[f"predicted_{horizon}_revenue"] = predicted if paired else None
-    result, errors = _gate2_report(records, monkeypatch)
+    result, errors, report, headers, rows = _gate2_report(records, monkeypatch, tmp_path)
     scores = {"90d": result.normalized_mae, "m6": result.m6_normalized_mae, "m12": result.m12_normalized_mae}
     assert scores.pop(horizon) == error
     assert all(0 < value <= 0.25 for value in scores.values())
     assert result.is_mae_passed is (error == 0.0)
+    mae_label = {
+        "90d": "Normalized MAE (90d)",
+        "m6": "M6 Normalized MAE",
+        "m12": "M12 Normalized MAE",
+    }[horizon]
     if horizon == "90d" and predicted == 0.0:
         # Equal 90d values on five or more stores count as the outcome itself.
         assert result.prediction_source_verified is False
         assert result.reason_code == "MISSING_GOVERNED_LINEAGE"
         assert len(errors) == 1 and "y_pred=y_true substitution" in errors[0]
+        assert report.gate_status == "REJECTED_GOVERNED_DISABLED"
+        assert report.reason_code == "UNTRUSTED_EVIDENCE"
+        assert headers["Evidence Verification"] == "UNTRUSTED"
+        assert rows[mae_label][2] == "UNVERIFIED (UNTRUSTED_EVIDENCE)"
     else:
         assert errors == ()
-        assert result.reason_code == ("GATE2_CRITERIA_MET" if error == 0.0 else "NORMALIZED_MAE_EXCEEDED")
+        expected_reason = "GATE2_CRITERIA_MET" if error == 0.0 else "NORMALIZED_MAE_EXCEEDED"
+        assert result.reason_code == expected_reason
+        assert report.reason_code == expected_reason
+        assert report.gate_status == ("PASSED" if error == 0.0 else "REJECTED_GOVERNED_DISABLED")
+        assert rows[mae_label][0] == f"{error:.3f}"
+        assert rows[mae_label][2] == ("PASS" if error == 0.0 else "FAIL")
 
 
 @pytest.mark.parametrize("horizon", _GATE2_HORIZONS)
 @pytest.mark.parametrize("case", ["unpredicted", "inaccurate", "not-yet-reached"])
 def test_gate2_horizon_pairs_and_outcome_coverage_use_different_populations(
-    horizon, case, monkeypatch
+    horizon, case, monkeypatch, tmp_path
 ) -> None:
     """M6/M12 pairs and errors count every store mature for that horizon.
 
@@ -810,8 +911,10 @@ def test_gate2_horizon_pairs_and_outcome_coverage_use_different_populations(
         opened = (_GATE2_OBSERVED_AT.date() - timedelta(days=age)).isoformat()
         for row in strict[:70]:
             row.update(opened_on=opened, prediction_as_of=opened, m6_days=min(age, 180), m12_days=age)
-    result, errors = _gate2_report(records, monkeypatch)
+    result, errors, report, _headers, rows = _gate2_report(records, monkeypatch, tmp_path)
     assert errors == ()
+    assert report.gate_status == "REJECTED_GOVERNED_DISABLED"
+    tag = horizon.upper()
     mature = {"m6": result.m6_mature_count, "m12": result.m12_mature_count}[horizon]
     pairs = {"m6": result.m6_prediction_coverage_ratio, "m12": result.m12_prediction_coverage_ratio}[horizon]
     outcomes = {"m6": result.m6_coverage_ratio, "m12": result.m12_coverage_ratio}[horizon]
@@ -821,15 +924,316 @@ def test_gate2_horizon_pairs_and_outcome_coverage_use_different_populations(
     if case == "unpredicted":
         assert (mature, pairs, outcomes) == (300, 200 / 300, 1.0)
         assert error <= 0.25
-        assert result.reason_code == "PREDICTION_EVIDENCE_MISSING"
+        assert result.reason_code == report.reason_code == "PREDICTION_EVIDENCE_MISSING"
+        assert rows[f"{tag} Prediction Coverage"][2] == "FAIL"
+        assert rows[f"{tag} Horizon Coverage"][2] == "PASS"
+        assert rows[f"{tag} Normalized MAE"][2] == "PASS"
     elif case == "inaccurate":
         assert (mature, pairs, outcomes) == (300, 1.0, 1.0)
         assert result.normalized_mae <= 0.25 < error
-        assert result.reason_code == "NORMALIZED_MAE_EXCEEDED"
+        assert result.reason_code == report.reason_code == "NORMALIZED_MAE_EXCEEDED"
+        assert rows[f"{tag} Prediction Coverage"][2] == "PASS"
+        assert rows[f"{tag} Horizon Coverage"][2] == "PASS"
+        assert rows[f"{tag} Normalized MAE"][2] == "FAIL"
+        assert rows["Normalized MAE (90d)"][2] == "PASS"
     else:
         assert (mature, pairs, outcomes) == (230, 1.0, 130 / 200)
         assert error <= 0.25
-        assert result.reason_code == "M6_M12_COVERAGE_INSUFFICIENT"
+        assert result.reason_code == report.reason_code == "M6_M12_COVERAGE_INSUFFICIENT"
+        assert rows[f"{tag} Prediction Coverage"][2] == "PASS"
+        assert rows[f"{tag} Horizon Coverage"][2] == "FAIL"
+        assert rows[f"{tag} Normalized MAE"][2] == "PASS"
+
+
+def test_gate2_prediction_source_authority_hashes_and_row_binding() -> None:
+    """Exercise authoritative receipt/registry, hashes, and per-row binding checks."""
+    from models.sitescore.prediction_source import (
+        build_sitescore_prediction_source_receipt,
+        compute_prediction_source_receipt_sha256,
+        verify_sitescore_prediction_source,
+    )
+
+    records = _gate2_records(10)
+    obs_str = _GATE2_OBSERVED_AT.isoformat().replace("+00:00", "Z")
+    lineage = {**_GATE2_LINEAGE, "model_version": "candidate-site-view-v2"}
+    valid = build_sitescore_prediction_source_receipt(records, **lineage, observed_at=obs_str)
+    expected = {
+        "expected_snapshot_id": lineage["dataset_snapshot_id"],
+        "expected_model_version": lineage["model_version"],
+        "expected_lineage_id": lineage["artifact_lineage_id"],
+    }
+
+    # Missing both authoritative sources.
+    missing = verify_sitescore_prediction_source(records, **expected)
+    assert (missing.is_valid, missing.reason_code) == (False, "MISSING_GOVERNED_LINEAGE")
+
+    # Unauthenticated provenance.
+    unauth = verify_sitescore_prediction_source(
+        records, prediction_receipt=valid, provenance="provided_records", **expected
+    )
+    assert (unauth.is_valid, unauth.reason_code) == (False, "UNAUTHENTICATED_PREDICTION_PROVENANCE")
+
+    # Invalid authority attestation / provider identity.
+    bad_auth = copy.deepcopy(valid)
+    bad_auth["authority_attestation"] = "caller-self-attested"
+    bad_auth["integrity"]["content_sha256"] = compute_prediction_source_receipt_sha256(bad_auth)
+    res_auth = verify_sitescore_prediction_source(records, prediction_receipt=bad_auth, **expected)
+    assert (res_auth.is_valid, res_auth.reason_code) == (False, "UNAUTHENTICATED_PREDICTION_PROVENANCE")
+
+    bad_prov = copy.deepcopy(valid)
+    bad_prov["provider_identity"] = "caller-unverified"
+    bad_prov["integrity"]["content_sha256"] = compute_prediction_source_receipt_sha256(bad_prov)
+    res_prov = verify_sitescore_prediction_source(records, prediction_receipt=bad_prov, **expected)
+    assert (res_prov.is_valid, res_prov.reason_code) == (False, "UNAUTHENTICATED_PREDICTION_PROVENANCE")
+
+    # Tampered content_sha256 and records_sha256.
+    bad_content = copy.deepcopy(valid)
+    bad_content["integrity"]["content_sha256"] = "0" * 64
+    res_content = verify_sitescore_prediction_source(records, prediction_receipt=bad_content, **expected)
+    assert (res_content.is_valid, res_content.reason_code) == (False, "INTEGRITY_HASH_MISMATCH")
+
+    bad_records_sha = copy.deepcopy(valid)
+    bad_records_sha["records_sha256"] = "f" * 64
+    bad_records_sha["integrity"]["records_sha256"] = "f" * 64
+    bad_records_sha["integrity"]["content_sha256"] = compute_prediction_source_receipt_sha256(bad_records_sha)
+    res_rsha = verify_sitescore_prediction_source(records, prediction_receipt=bad_records_sha, **expected)
+    assert (res_rsha.is_valid, res_rsha.reason_code) == (False, "INTEGRITY_HASH_MISMATCH")
+
+    # Valid model_registry_evidence positive control, plus tampered hash and wrong version.
+    registry_ev = {
+        "model_name": "sitescore_propensity",
+        "authority_attestation": "authenticated_prediction_registry",
+        "provider_identity": "authenticated_prediction_registry",
+        "observed_at": obs_str,
+        "prediction_receipt_hash": valid["integrity"]["content_sha256"],
+        "record_count": len(records),
+        "prediction_records": copy.deepcopy(valid["records"]),
+        "versions": [
+            {
+                "version": "candidate-site-view-v2",
+                "dataset_snapshot_id": lineage["dataset_snapshot_id"],
+                "artifacts": [{"content_sha256": lineage["artifact_lineage_id"]}],
+            }
+        ],
+    }
+    # Align hash with registry's authority_attestation / provider_identity.
+    reg_receipt = build_sitescore_prediction_source_receipt(
+        records,
+        **lineage,
+        observed_at=obs_str,
+        provider_identity="authenticated_prediction_registry",
+        authority_attestation="authenticated_prediction_registry",
+    )
+    registry_ev["prediction_receipt_hash"] = reg_receipt["integrity"]["content_sha256"]
+    res_reg = verify_sitescore_prediction_source(
+        records, model_registry_evidence=registry_ev, provenance="authenticated_prediction_registry", **expected
+    )
+    assert res_reg.is_valid is True and res_reg.reason_code == "PREDICTION_SOURCE_VERIFIED"
+
+    bad_reg_hash = copy.deepcopy(registry_ev)
+    bad_reg_hash["prediction_receipt_hash"] = "1" * 64
+    res_reg_hash = verify_sitescore_prediction_source(
+        records, model_registry_evidence=bad_reg_hash, provenance="authenticated_prediction_registry", **expected
+    )
+    assert res_reg_hash.is_valid is False
+
+    bad_reg_ver = copy.deepcopy(registry_ev)
+    bad_reg_ver["versions"][0]["version"] = "candidate-site-view-v1"
+    res_reg_ver = verify_sitescore_prediction_source(
+        records, model_registry_evidence=bad_reg_ver, provenance="authenticated_prediction_registry", **expected
+    )
+    assert res_reg_ver.is_valid is False
+
+    # Per-row binding: prediction_as_of != opened_on, duplicate row, unmatched row.
+    mismatched_asof = copy.deepcopy(records)
+    mismatched_asof[0]["prediction_as_of"] = "2025-01-02"
+    res_asof = verify_sitescore_prediction_source(mismatched_asof, prediction_receipt=valid, **expected)
+    assert res_asof.is_valid is False
+    assert any("prediction_as_of" in err for err in res_asof.errors)
+
+    dup_records = [*records, copy.deepcopy(records[0])]
+    dup_receipt = build_sitescore_prediction_source_receipt(dup_records, **lineage, observed_at=obs_str)
+    res_dup = verify_sitescore_prediction_source(dup_records, prediction_receipt=dup_receipt, **expected)
+    assert (res_dup.is_valid, res_dup.reason_code) == (False, "DUPLICATE_PREDICTION_SOURCE")
+
+    unmatched_records = copy.deepcopy(records)
+    unmatched_records[0]["entity_id"] = "tenant-001:store-unmatched"
+    unmatched_records[0]["store_id"] = "store-unmatched"
+    res_unmatched = verify_sitescore_prediction_source(unmatched_records, prediction_receipt=valid, **expected)
+    assert (res_unmatched.is_valid, res_unmatched.reason_code) == (False, "UNMATCHED_PREDICTION_SOURCE")
+
+
+@pytest.mark.parametrize(
+    ("mutation", "label"),
+    [
+        ({"p10": None, "p90": None}, "missing-bounds"),
+        ({"p10": -1.0}, "negative-p10"),
+        ({"p10": 600_000.0, "p90": 400_000.0, "p50": None}, "inverted-bounds"),
+        ({"p50": 100.0}, "p50-below-p10"),
+        ({"p50": 999_999_999.0}, "p50-above-p90"),
+    ],
+    ids=["missing-bounds", "negative-p10", "inverted-bounds", "p50-below-p10", "p50-above-p90"],
+)
+def test_gate2_single_malformed_interval_loses_lineage_despite_70pct_coverage(
+    mutation, label, monkeypatch, tmp_path
+) -> None:
+    """199/200 (99.5%) valid bounds still lose lineage when one record has bad bounds."""
+    from models.sitescore.prediction_source import (
+        build_sitescore_prediction_source_receipt,
+        verify_sitescore_prediction_source,
+    )
+
+    records = _gate2_records(200)
+    records[0].update(mutation)
+    obs_str = _GATE2_OBSERVED_AT.isoformat().replace("+00:00", "Z")
+    lineage = {**_GATE2_LINEAGE, "model_version": "candidate-site-view-v2"}
+    source = build_sitescore_prediction_source_receipt(records, **lineage, observed_at=obs_str)
+    verif = verify_sitescore_prediction_source(
+        records,
+        prediction_receipt=source,
+        expected_snapshot_id=lineage["dataset_snapshot_id"],
+        expected_model_version=lineage["model_version"],
+        expected_lineage_id=lineage["artifact_lineage_id"],
+    )
+    assert (verif.is_valid, verif.reason_code, verif.malformed_interval_count) == (
+        False, "MALFORMED_INTERVAL_BOUNDS", 1
+    ), label
+
+    result, errors, report, _headers, rows = _gate2_report(records, monkeypatch, tmp_path)
+    assert result.interval_bounds_coverage_ratio >= 0.70
+    assert result.is_interval_bounds_passed is True
+    assert result.prediction_source_verified is False
+    assert result.is_lineage_governed is False
+    assert result.is_gate2_passed is False
+    assert result.reason_code == "MISSING_GOVERNED_LINEAGE"
+    assert errors
+    assert report.gate_status == "REJECTED_GOVERNED_DISABLED"
+    assert report.reason_code == "MISSING_GOVERNED_LINEAGE"
+    assert rows["Interval Bounds Coverage"][2] == "PASS"
+
+
+def test_gate2_formal_report_marks_zero_mature_and_zero_matched_unverified(
+    monkeypatch, tmp_path
+) -> None:
+    """Formal report renders UNVERIFIED for zero mature or zero matched instead of PASS."""
+    from models.sitescore.opening_outcome import (
+        evaluate_sitescore_gate2_receipt_for_report,
+        evaluate_sitescore_opening_outcome_benchmark,
+    )
+    from product_ops.modeling.sitescore_outcome_benchmark import (
+        run_benchmark_from_inventory,
+        write_evidence_markdown,
+    )
+    from tests.models.test_sitescore_opening_outcome import (
+        _freeze_verifier_clock,
+        _generate_candidate_records,
+        _json_receipt,
+        _parse_markdown_report,
+    )
+
+    _freeze_verifier_clock(monkeypatch, _GATE2_OBSERVED_AT)
+    obs_str = _GATE2_OBSERVED_AT.isoformat().replace("+00:00", "Z")
+
+    def run_md(result, name):
+        receipt, _ = _json_receipt(result)
+        report = evaluate_sitescore_gate2_receipt_for_report(receipt)
+        out = tmp_path / f"{name}.md"
+        write_evidence_markdown(receipt, out)
+        headers, rows = _parse_markdown_report(out.read_text(encoding="utf-8"))
+        _assert_markdown_matches_report(report, headers, rows)
+        assert "sitescore" in production_contracts.governed_disabled_services()
+        return report, headers, rows
+
+    # 1. Empty inventory (0 mature).
+    empty_res = run_benchmark_from_inventory(records=[], observed_at=obs_str)
+    report, headers, rows = run_md(empty_res, "empty")
+    assert headers["Gate Status"] == "REJECTED_GOVERNED_DISABLED"
+    assert headers["Reason Code"] == "NO_SOURCE_INVENTORY"
+    for label in (
+        "M6 Prediction Coverage",
+        "M12 Prediction Coverage",
+        "Normalized MAE (90d)",
+        "M6 Normalized MAE",
+        "M12 Normalized MAE",
+        "Normalized MAE Summary",
+    ):
+        assert rows[label][2] == "UNVERIFIED (NO_MATURE_LABELS)"
+
+    # 2. 90d-only mature (m6_mature_count == 0, m12_mature_count == 0).
+    young = (_GATE2_OBSERVED_AT.date() - timedelta(days=120)).isoformat()
+    only_90d = _generate_candidate_records(200, revenue=10000.0, pred_revenue=12500.0, include_m6_m12_realized=False)
+    for rec in only_90d:
+        rec.update(opened_on=young, store_age_days=120, m6_days=120, m12_days=120, **{"90d_days": 90})
+    res_90d = evaluate_sitescore_opening_outcome_benchmark(only_90d, provenance="provided_records", observed_at=obs_str)
+    assert (res_90d.mature_label_count, res_90d.m6_mature_count, res_90d.m12_mature_count) == (200, 0, 0)
+    report, _headers, rows = run_md(res_90d, "only-90d")
+    assert report.gate_status == "REJECTED_GOVERNED_DISABLED"
+    assert rows["M6 Horizon Coverage"][2] == "FAIL"
+    assert rows["M12 Horizon Coverage"][2] == "FAIL"
+    assert rows["Normalized MAE (90d)"][2] == "PASS"
+    for label in ("M6 Prediction Coverage", "M12 Prediction Coverage", "M6 Normalized MAE", "M12 Normalized MAE"):
+        assert rows[label][0] == "N/A (0 mature)"
+        assert rows[label][2] == "UNVERIFIED (NO_MATURE_LABELS)"
+    assert rows["Normalized MAE Summary"][0] == "90d=PASS, M6=UNVERIFIED, M12=UNVERIFIED"
+    assert rows["Normalized MAE Summary"][2] == "UNVERIFIED (NO_MATURE_LABELS)"
+
+    # 3. 200 mature stores, zero matched predictions.
+    unmatched = _generate_candidate_records(200, revenue=10000.0, pred_revenue=None, include_m6_m12_realized=True)
+    for rec in unmatched:
+        rec["predicted_revenue"] = None
+        rec["predicted_m6_revenue"] = None
+        rec["predicted_m12_revenue"] = None
+    res_unmatched = evaluate_sitescore_opening_outcome_benchmark(
+        unmatched, provenance="provided_records", observed_at=obs_str
+    )
+    assert (res_unmatched.mature_label_count, res_unmatched.matched_prediction_count) == (200, 0)
+    report, _headers, rows = run_md(res_unmatched, "zero-matched")
+    assert report.gate_status == "REJECTED_GOVERNED_DISABLED"
+    for label in ("Normalized MAE (90d)", "M6 Normalized MAE", "M12 Normalized MAE"):
+        assert rows[label][0] == "N/A (0 matched)"
+        assert rows[label][2] == "UNVERIFIED (NO_MATCHED_PREDICTIONS)"
+    assert rows["Normalized MAE Summary"][2] == "UNVERIFIED (NO_MATCHED_PREDICTIONS)"
+
+
+@pytest.mark.parametrize(
+    ("obs_offset", "accepted", "error_fragment"),
+    [
+        (timedelta(days=-30), True, None),
+        (timedelta(seconds=300), True, None),
+        (timedelta(days=-30, seconds=-1), False, "older than maximum evidence age (30 days)"),
+        (timedelta(seconds=301), False, "timestamp is in the future"),
+    ],
+    ids=["age-30d-exact", "future-300s-exact", "age-30d-plus-1s", "future-301s"],
+)
+def test_gate2_receipt_freshness_boundaries_differ_from_model_ready_v1(
+    obs_offset, accepted, error_fragment, monkeypatch, tmp_path
+) -> None:
+    """Gate 2 enforces 30d age and +300s future skew; model-ready v1 enforces neither."""
+    now = _GATE2_OBSERVED_AT
+    receipt_time = now + obs_offset
+    _result, errors, report, _headers, rows = _gate2_report(
+        _gate2_records(), monkeypatch, tmp_path, observed_at=receipt_time, verify_now=now
+    )
+    if accepted:
+        assert errors == ()
+        assert report.gate_status == "PASSED"
+    else:
+        assert any(error_fragment in err for err in errors)
+        assert report.gate_status == "REJECTED_GOVERNED_DISABLED"
+        assert report.reason_code == "UNTRUSTED_EVIDENCE"
+        assert rows["Mature Labels"][2] == "UNVERIFIED (UNTRUSTED_EVIDENCE)"
+
+    # Contrast: model-ready v1 loader accepts both out-of-window timestamps if UTC ISO + hash match.
+    v1_receipt = build_receipt(
+        _InventorySource(eligible_row_count=200, labeled_row_count=200),
+        inventory_version="SIMULATED-freshness-v1",
+        observed_at=receipt_time,
+    )
+    v1_path = tmp_path / "v1-receipt.json"
+    write_receipt(v1_receipt, v1_path)
+    loaded_v1 = load_model_ready_receipt(v1_path)
+    assert loaded_v1["observed_at"] == receipt_time.isoformat().replace("+00:00", "Z")
+    assert "sitescore" in production_contracts.governed_disabled_services()
 
 
 @pytest.fixture
@@ -3507,21 +3911,84 @@ def test_ephemeral_pg16_ignores_inherited_libpq_endpoint(sources, outcome, tmp_p
 def test_ephemeral_pg16_startup_failure_restores_libpq_settings(tmp_path, monkeypatch) -> None:
     import pgserver
 
-    monkeypatch.delenv(root_conftest._ENV_DSN, raising=False)
+    dsn = "postgresql://sentinel@127.0.0.1:1/sentinel_db"
+    monkeypatch.setenv(root_conftest._ENV_DSN, dsn)
     monkeypatch.setenv("PGHOSTADDR", "192.0.2.1")
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
-    inherited, seen = _inherited_pg_settings(), []
+    inherited, seen, created = _inherited_pg_settings(), [], []
 
-    def fail_to_start(_directory):
-        seen.append(_inherited_pg_settings())
+    def fail_to_start(directory):
+        seen.append((os.environ.get(root_conftest._ENV_DSN), _inherited_pg_settings()))
+        created.append(Path(directory))
         raise RuntimeError("synthetic start failure")
 
     monkeypatch.setattr(pgserver, "get_server", fail_to_start)
     with pytest.raises(RuntimeError, match="synthetic start failure"):
-        with contextmanager(root_conftest.intake_pg_server.__wrapped__)():
+        with contextmanager(root_conftest.isolated_intake_pg_server.__wrapped__)():
             pytest.fail("the cluster must not start")
-    assert seen == [{}]
+    assert seen == [(None, {})]
+    assert os.environ.get(root_conftest._ENV_DSN) == dsn
     assert _inherited_pg_settings() == inherited
+    assert created and [p.exists() for p in created] == [False]
+
+
+def test_governance_full_release_rejects_simulated_and_requires_live_binding() -> None:
+    """Full releases reject SIMULATED execution and require matching LIVE bindings."""
+    live_scope = copy.deepcopy(_simulated_governance_scope())
+    live_scope["evidence_class"] = EVIDENCE_LIVE
+    full_binding = ReleaseBinding(
+        release_sha=live_scope["release_sha"],
+        manifest_digest=live_scope["manifest_digest"],
+        profile="full",
+        caller_profile="full",
+    )
+
+    # Full binding accepts LIVE scope and rejects SIMULATED scope under LIVE mode.
+    _journeys, header, errors = parse_scope(
+        live_scope, binding=full_binding, evidence_class=EVIDENCE_LIVE
+    )
+    assert errors == [] and header["evidence_class"] == EVIDENCE_LIVE
+
+    sim_scope = _simulated_governance_scope()
+    _j2, _h2, sim_errors = parse_scope(
+        sim_scope, binding=full_binding, evidence_class=EVIDENCE_LIVE
+    )
+    assert any("evidence_class" in err for err in sim_errors)
+
+    # Runner refuses SIMULATED execution on a full manifest before any request.
+    receipt = run_journeys(
+        binding=full_binding,
+        scope_document=sim_scope,
+        selection=["governance"],
+        web=SimpleNamespace(),
+        web_origin="https://web.invalid",
+        api=None,
+        environ={},
+        command=[
+            "delivery_toolchain/e2e/live_business_journeys.py",
+            "--journey", "governance",
+            "--evidence-class", EVIDENCE_SIMULATED,
+            "--expected-sha", full_binding.release_sha,
+            "--expected-manifest-digest", full_binding.manifest_digest,
+        ],
+        now="2026-12-29T00:00:00Z",
+        evidence_class=EVIDENCE_SIMULATED,
+    )
+    gov = receipt["journeys"]["governance"]
+    assert gov["status"] == "BLOCKED"
+    assert [b["check"] for b in gov["blockers"]] == ["preflight:simulated_isolation"]
+    assert gov["requests"]["business_writes"] == 0
+
+    # Full acceptance verifier refuses SIMULATED receipts even for full profile.
+    checks = verify_journey_receipt(
+        receipt,
+        expected_sha=full_binding.release_sha,
+        expected_digest=full_binding.manifest_digest,
+        release_profile="full",
+    )
+    by_name = {c.name: c.ok for c in checks}
+    assert by_name["business_journeys:evidence_class"] is False
+    assert "sitescore" in production_contracts.governed_disabled_services()
 
 
 def test_explicit_intake_dsn_still_selects_the_given_server(monkeypatch) -> None:
@@ -3542,6 +4009,160 @@ def test_explicit_intake_dsn_still_selects_the_given_server(monkeypatch) -> None
         assert server.admin_params == expected
         assert _inherited_pg_settings() == inherited
     assert calls == [{"autocommit": True, **expected}]
+
+
+def test_explicit_intake_dsn_without_hostaddr_still_follows_inherited_pghostaddr(tmp_path) -> None:
+    """Documented caveat: explicit DSN keeps PG*, so PGHOSTADDR overrides an unpinned DSN."""
+    import psycopg
+
+    with _libpq_sentinel() as (port, hits), pytest.MonkeyPatch.context() as worker:
+        for name in _inherited_pg_settings():
+            worker.delenv(name)
+        worker.setenv(root_conftest._ENV_DSN, "postgresql://ci@ci.sentinel.invalid/ci_db")
+        worker.setenv("PGHOSTADDR", "127.0.0.1")
+        worker.setenv("PGPORT", str(port))
+        dsn_params = psycopg.conninfo.conninfo_to_dict(os.environ[root_conftest._ENV_DSN])
+        assert "hostaddr" not in dsn_params and "port" not in dsn_params
+        # Because explicit DSN keeps PG*, libpq dials PGHOSTADDR/PGPORT even with host= in DSN.
+        with pytest.raises(psycopg.OperationalError):
+            psycopg.connect(autocommit=True, **dsn_params)
+        assert hits
+
+
+_BARE_PG16_SITECUSTOMIZE = """
+import os, socket
+_real_connect = socket.socket.connect
+_real_connect_ex = socket.socket.connect_ex
+_real_getaddrinfo = socket.getaddrinfo
+def _log(kind):
+    with open(os.environ["BARE_PG16_NET_LOG"], "a") as fh:
+        fh.write(kind + "\\n")
+def _deny_dns(*args, **kwargs):
+    _log("dns")
+    raise OSError("external dns blocked")
+def _guard_connect(real, kind):
+    def wrapped(self, address):
+        if self.family == socket.AF_UNIX:
+            return real(self, address)
+        _log(f"{kind}:{address!r}")
+        raise OSError("external connect blocked")
+    return wrapped
+socket.getaddrinfo = _deny_dns
+socket.socket.connect = _guard_connect(_real_connect, "connect")
+socket.socket.connect_ex = _guard_connect(_real_connect_ex, "connect_ex")
+_log("installed")
+"""
+
+
+def test_bare_declared_pg16_selection_ignores_inherited_dsn_and_libpq_sentinels(tmp_path) -> None:
+    """Running the bare declared command with DSN, PGHOSTADDR and PGSERVICE makes 0 sentinel hits."""
+    import xml.etree.ElementTree as ET
+    import psycopg
+
+    with _libpq_sentinel() as (port, hits):
+        service_file = tmp_path / "pg_service.conf"
+        service_file.write_text(f"[sentinel]\nhostaddr=127.0.0.1\nport={port}\n", encoding="utf-8")
+        dsn = f"postgresql://sentinel@127.0.0.1:{port}/sentinel_db"
+        with pytest.MonkeyPatch.context() as worker:
+            for name in _inherited_pg_settings():
+                worker.delenv(name)
+            worker.setenv(root_conftest._ENV_DSN, dsn)
+            worker.setenv("PGHOSTADDR", "127.0.0.1")
+            worker.setenv("PGPORT", str(port))
+            worker.setenv("PGSERVICE", "sentinel")
+            worker.setenv("PGSERVICEFILE", str(service_file))
+            # Control: the inherited DSN branch really does hit the sentinel.
+            with pytest.raises(psycopg.OperationalError):
+                psycopg.connect(autocommit=True, **psycopg.conninfo.conninfo_to_dict(dsn))
+            assert hits
+            hits.clear()
+
+        guard = tmp_path / "guard"
+        guard.mkdir()
+        (guard / "sitecustomize.py").write_text(_BARE_PG16_SITECUSTOMIZE, encoding="utf-8")
+        net_log = tmp_path / "net.log"
+        junit = tmp_path / "bare-pg16.xml"
+        env = os.environ.copy()
+        env.update({
+            root_conftest._ENV_DSN: dsn,
+            "PGHOSTADDR": "127.0.0.1",
+            "PGPORT": str(port),
+            "PGSERVICE": "sentinel",
+            "PGSERVICEFILE": str(service_file),
+            "PYTHONPATH": str(guard),
+            "BARE_PG16_NET_LOG": str(net_log),
+        })
+        proc = subprocess.run(
+            [
+                sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+                f"--basetemp={tmp_path / 'basetemp'}",
+                f"--junitxml={junit}",
+                "tests/models/test_model_ready_receipt.py",
+                "tests/models/test_model_ready_geo_contracts.py",
+                "-k", "test_pg16_session_time_zone_changes_the_selected_first_and_last_day",
+            ],
+            cwd=_REPO_ROOT, env=env, text=True, capture_output=True, check=False,
+        )
+        assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+        assert hits == []
+        events = net_log.read_text(encoding="utf-8").split()
+        assert events[:1] == ["installed"]
+        assert [event for event in events if event != "installed"] == []
+        cases = list(ET.parse(junit).getroot().iter("testcase"))
+        assert len(cases) == 2
+        assert [child.tag for case in cases for child in case if child.tag != "properties"] == []
+
+
+@pytest.mark.parametrize("outcome", ["success", "exception"])
+def test_isolated_intake_pg_server_restores_dsn_and_libpq_env(outcome, tmp_path) -> None:
+    """isolated_intake_pg_server hides DSN and PG*, runs DDL locally, and restores env."""
+    import psycopg
+
+    class _CaseFailed(Exception):
+        pass
+
+    with _libpq_sentinel() as (port, hits), pytest.MonkeyPatch.context() as worker:
+        service_file = tmp_path / "pg_service.conf"
+        service_file.write_text(f"[sentinel]\nhostaddr=127.0.0.1\nport={port}\n", encoding="utf-8")
+        dsn = f"postgresql://sentinel@127.0.0.1:{port}/sentinel_db"
+        for name in _inherited_pg_settings():
+            worker.delenv(name)
+        worker.setenv(root_conftest._ENV_DSN, dsn)
+        worker.setenv("PGHOSTADDR", "127.0.0.1")
+        worker.setenv("PGPORT", str(port))
+        worker.setenv("PGSERVICE", "sentinel")
+        worker.setenv("PGSERVICEFILE", str(service_file))
+        expected_pg = _inherited_pg_settings()
+        directories = []
+
+        def use_isolated():
+            with contextmanager(root_conftest.isolated_intake_pg_server.__wrapped__)() as server:
+                assert root_conftest._ENV_DSN not in os.environ
+                assert _inherited_pg_settings() == {}
+                with root_conftest._scratch_intake_database(server) as db:
+                    with db.connect() as conn:
+                        directory, address = conn.execute(
+                            "SELECT current_setting('data_directory'), inet_server_addr()"
+                        ).fetchone()
+                        directories.append(Path(directory))
+                        assert address is None
+                        assert Path(directory).name.startswith("intake-pg16-")
+                        conn.execute("CREATE SCHEMA isolated_ddl_probe")
+                    dbname = db.dbname
+                with server.connect("postgres") as conn:
+                    assert (dbname,) not in conn.execute("SELECT datname FROM pg_database").fetchall()
+                if outcome == "exception":
+                    raise _CaseFailed
+
+        if outcome == "exception":
+            with pytest.raises(_CaseFailed):
+                use_isolated()
+        else:
+            use_isolated()
+        assert hits == []
+        assert os.environ.get(root_conftest._ENV_DSN) == dsn
+        assert _inherited_pg_settings() == expected_pg
+        assert [path.exists() for path in directories] == [False]
 
 
 def test_verification_runner_child_inherits_telemetry_flags(tmp_path) -> None:
